@@ -21,6 +21,7 @@ import subprocess
 import shutil
 import stat
 import uuid
+from time import monotonic
 from typing import Iterable
 
 from .common import canonical_json, executable_identity, read_fasta, sha256_file, stable_id, write_fasta
@@ -890,6 +891,22 @@ def prepare_evidence(root: Path, *, threads: int = 1, minimap2: str = "minimap2"
     return manifest
 
 
+def _partial_hits(root, catalog, tasks, *, progress):
+    # One clock check per exhausted file, not per CIGAR or PAF record. Elapsed
+    # includes downstream consumption; files are counted only after valid EOF.
+    total = len(tasks)
+    started = last = monotonic()
+    progress(f"projected PAFs consumed=0/{total}")
+    for done, task in enumerate(tasks, 1):
+        yield from read_paf(artifact_path(root, task["paf"]),
+            query_lengths={key: catalog.parts[key].interval.length for key in task["query_ids"]},
+            target_lengths={key: catalog.parts[key].interval.length for key in task["target_ids"]}, artifact=task["paf"])
+        now = monotonic()
+        if done == total or now - last >= 60:
+            progress(f"projected PAFs consumed={done}/{total}; elapsed={now-started:.1f}s")
+            last = now
+
+
 def _prepare_evidence_pass(root: Path, *, threads, minimap2, supplement_scope,
                            requested_scope=None, scope_decision=None,
                            draft=False, frontier_override=None, repair_round=0, fallback_reason=None,
@@ -1076,13 +1093,10 @@ def _prepare_evidence_pass(root: Path, *, threads, minimap2, supplement_scope,
             # One discovery round, not one full catalog rebuild per window.
             # Keep each PAF's own declared geometry/artifact while accumulating
             # candidates against the same anchor snapshot as the native round.
-            def partial_hits():
-                for task in partial_tasks:
-                    yield from read_paf(artifact_path(root, task["paf"]),
-                        query_lengths={key: catalog.parts[key].interval.length for key in task["query_ids"]},
-                        target_lengths={key: catalog.parts[key].interval.length for key in task["target_ids"]}, artifact=task["paf"])
             if partial_tasks and not partial_consumed:
-                add_pairwise_candidates(catalog, observe_part_hits(catalog, partial_hits(), known_pairs),
+                progress = lambda msg: print(f"LGZ q0 candidate merge: {msg}", flush=True)
+                hits = _partial_hits(root, catalog, partial_tasks, progress=progress)
+                add_pairwise_candidates(catalog, observe_part_hits(catalog, hits, known_pairs),
                     {key for task in partial_tasks for key in task["query_ids"]},
                     {key for task in partial_tasks for key in task["target_ids"]},
                     include_placed=True, known_pairs=known_pairs)
