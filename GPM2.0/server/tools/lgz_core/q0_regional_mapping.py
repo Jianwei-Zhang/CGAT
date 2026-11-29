@@ -121,13 +121,27 @@ def _source(catalog, segment_id):
     return sequence,part
 
 
+class _FastaWriter:
+    """Bind the bytes emitted by the FASTA formatter without reopening the file."""
+    def __init__(self, stream):
+        self.stream = stream
+        self.digest = sha256()
+
+    def write(self, text):
+        block = text.encode("utf-8")
+        self.stream.write(block)
+        self.digest.update(block)
+
+
 def _write_windows(path, catalog, windows):
-    with path.open("w", encoding="utf-8", newline="") as f:
+    with path.open("wb") as stream:
+        writer = _FastaWriter(stream)
         for window in windows:
             sequence, part = _source(catalog, window.segment_id)
-            f.write(f">{window.window_id}\n")
-            write_wrapped_sequence(f, sequence, part.interval.start + window.start,
+            writer.write(f">{window.window_id}\n")
+            write_wrapped_sequence(writer, sequence, part.interval.start + window.start,
                                    part.interval.start + window.end, uppercase=True)
+        return {"size": stream.tell(), "sha256": writer.digest.hexdigest()}
 
 
 def target_batches(targets):
@@ -239,9 +253,9 @@ def _context(root, catalog, query, targets, tool, preset):
         return relative,stored
     if directory.exists():directory=_fresh_directory(root,relative)
     else:directory.mkdir(parents=True)
-    _write_windows(directory/"query.fa", catalog, [query])
-    _write_windows(directory/"target.fa", catalog, sorted(targets,key=lambda w:w.window_id))
-    record={"spec":spec,"inputs":_outputs(root,[relative+"/query.fa",relative+"/target.fa"]),
+    inputs = [{"path": f"{relative}/{name}", **_write_windows(directory/name, catalog, windows)}
+              for name, windows in (("query.fa", [query]), ("target.fa", sorted(targets, key=lambda w: w.window_id)))]
+    record={"spec":spec,"inputs":inputs,
             "input_fastas_reconstructible_from_bound_windows":True}
     _ops().atomic_write_json(path,record)
     return relative,record
@@ -253,13 +267,13 @@ def _ensure_fastas(root,relative,context,catalog,query,targets):
         path=directory/(name+".fa")
         expected=next(r for r in context["inputs"] if r["path"]==relative+"/"+name+".fa")
         if path.is_symlink():raise Q0EvidenceError("linked generated FASTA is forbidden")
-        if path.is_file():
-            if _ops().identity(root,expected["path"]) != expected:
-                raise Q0EvidenceError("existing regional input changed; preserve it for diagnosis")
-        else:
-            _write_windows(path, catalog, windows)
-            if _ops().identity(root,expected["path"]) != expected:
+        # The mapper's existing post-run guard checks the on-disk bytes before
+        # publishing a result; do not read both FASTAs back before launch too.
+        if not path.is_file():
+            written = _write_windows(path, catalog, windows)
+            if {"path": expected["path"], **written} != expected:
                 raise Q0EvidenceError("regenerated window FASTA differs from bound input")
+
 
 
 _CHILD_LOADER_POLICY = "clear_same_dependencies_v1"

@@ -33,6 +33,43 @@ class RegionalMappingTests(unittest.TestCase):
         return prepare_regional_mapping(self.root,self.catalog,query or self.query,[self.target],self.tool,
                                         reference_bases=5_000_000_000,threads=1,**kwargs)
 
+    def test_generated_fastas_are_not_read_back_before_mapper(self):
+        import hashlib
+        from server.tools.lgz_core import q0_regional_mapping as m
+        with mock.patch.object(m._ops(), "identity", side_effect=AssertionError("fresh FASTA readback")):
+            relative, context = m._context(self.root, self.catalog, self.query, [self.target], self.tool, "asm10")
+        # Identical historical receipt shape/bytes, including headers and wrapping.
+        for row in context["inputs"]:
+            data = (self.root / row["path"]).read_bytes()
+            self.assertEqual(row, {"path": row["path"], "size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+            (self.root / row["path"]).unlink()  # also exercise regeneration on resume
+        with mock.patch.object(m._ops(), "identity", side_effect=AssertionError("pre-launch FASTA readback")):
+            m._ensure_fastas(self.root, relative, context, self.catalog, self.query, [self.target])
+            m._ensure_fastas(self.root, relative, context, self.catalog, self.query, [self.target])
+        identity = m._ops().identity
+        launched = False
+        popen = m.subprocess.Popen
+        def observe_launch(*args, **kwargs):
+            nonlocal launched
+            launched = True
+            return popen(*args, **kwargs)
+        def observe_identity(root, path):
+            if path.endswith(("/target.fa", "/query.fa")):
+                self.assertTrue(launched, "FASTA was read before mapper launch")
+            return identity(root, path)
+        with (mock.patch.object(m._ops(), "identity", side_effect=observe_identity),
+              mock.patch.object(m.subprocess, "Popen", side_effect=observe_launch)):
+            self.run_mapping()
+
+    def test_damaged_window_cannot_publish_mapper_success(self):
+        from server.tools.lgz_core import q0_regional_mapping as m
+        relative, _ = m._context(self.root, self.catalog, self.query, [self.target], self.tool, "asm10")
+        target = self.root / relative / "target.fa"
+        target.write_bytes(target.read_bytes().replace(b"A", b"C"))  # same size, different bytes
+        with self.assertRaisesRegex(Q0EvidenceError, "inputs changed during execution"):
+            self.run_mapping()
+        self.assertFalse(list((self.root / relative).rglob("success.json")))
+
     def test_target_batches_preserve_scope_order_receipts_and_real_raw_reuse(self):
         from server.tools.lgz_core import q0_regional_mapping as m
         target = self.target
