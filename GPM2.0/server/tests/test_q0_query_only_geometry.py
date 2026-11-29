@@ -39,6 +39,9 @@ class QueryOnlyGeometryTests(unittest.TestCase):
             for strand in ('+','-'):
                 hit=alignment(cigar,strand)
                 self.assertEqual(tuple(hit.paired_query_intervals()),tuple(b.query for b in hit.aligned_blocks()))
+                old = catalog.merged_intervals(catalog.Interval(b.start+13,b.end+13) for b in hit.paired_query_intervals())
+                new = tuple(catalog._candidate_query_intervals(hit,13))
+                self.assertEqual(new if strand == '+' else tuple(reversed(new)), old)
                 for same_dataset in (False,True):
                     q=SourceKey('a','q');t=SourceKey('a' if same_dataset else 'b','t')
                     lengths={q:hit.query_length+13,t:hit.target_length+31}

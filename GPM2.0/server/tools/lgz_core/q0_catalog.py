@@ -349,6 +349,23 @@ def build_catalog(root: Path, sequences: Mapping[SourceKey, str],
     return catalog
 
 
+def _candidate_query_intervals(hit: PafAlignment, offset: int):
+    """Union of paired bases on the query only; do not apply to target or evidence geometry."""
+    forward = hit.strand == "+"
+    origin = offset + (hit.query.start if forward else hit.query.end)
+    pos = start = 0
+    for length, op in hit.cigar:
+        if op in "M=X":
+            pos += length
+        elif op == "I":  # Only query insertions can separate two query-coverage runs.
+            if start < pos:
+                yield Interval(origin+start, origin+pos) if forward else Interval(origin-pos, origin-start)
+            pos += length
+            start = pos
+    if start < pos:
+        yield Interval(origin+start, origin+pos) if forward else Interval(origin-pos, origin-start)
+
+
 def add_pairwise_candidates(catalog: CandidateCatalog, hits: Iterable[PafAlignment],
                             query_ids: set[str], target_ids: set[str], *, include_placed: bool = False,
                             known_pairs: set | None = None) -> set[str]:
@@ -369,9 +386,7 @@ def add_pairwise_candidates(catalog: CandidateCatalog, hits: Iterable[PafAlignme
         if hit.query_name == hit.target_name or (hit.query_name in before and not include_placed):
             continue
         query = catalog.parts[hit.query_name]
-        query_intervals = [interval if query.interval.start == 0 else
-                           Interval(query.interval.start+interval.start,query.interval.start+interval.end)
-                           for interval in hit.paired_query_intervals()]
+        query_intervals = list(_candidate_query_intervals(hit, query.interval.start))
         if not query_intervals:
             continue
         # The caller supplies only a successfully committed, validated PAF.

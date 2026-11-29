@@ -46,6 +46,23 @@ Path(args[args.index('-o')+1]).write_text(f'{{qn}}\\t{{len(q[qn])}}\\t0\\t{{n}}\
         return prep.read_paf(self.root/task['paf'],query_lengths={self.ids['q']:1000},
                              target_lengths={self.ids['t']:1000},artifact=task['paf'])
 
+    def test_partial_file_counts_include_empty_but_not_failed_paf(self):
+        valid = self.task
+        empty = {**valid, 'paf': 'empty.paf'}
+        bad = {**valid, 'paf': 'bad.paf'}
+        (self.root/'empty.paf').write_bytes(b'')
+        (self.root/'bad.paf').write_text('malformed\n')
+        log=[]
+        with mock.patch.object(prep,'monotonic',side_effect=[0,61,62]):
+            self.assertEqual(list(prep._partial_hits(self.root,self.catalog,[empty, valid],progress=log.append)),
+                             list(self.hits(valid)))
+        self.assertEqual(log,['projected PAFs consumed=0/2','projected PAFs consumed=1/2; elapsed=61.0s',
+                              'projected PAFs consumed=2/2; elapsed=62.0s'])
+        log.clear()
+        with self.assertRaises(Q0EvidenceError):
+            list(prep._partial_hits(self.root,self.catalog,[bad],progress=log.append))
+        self.assertEqual(log,['projected PAFs consumed=0/1'])
+
     def test_single_parse_matches_old_two_pass_evidence_and_cross_coverage(self):
         before=copy.deepcopy(self.catalog);after=copy.deepcopy(self.catalog)
         lengths={key:len(seq) for key,seq in before.sequences.items()}
