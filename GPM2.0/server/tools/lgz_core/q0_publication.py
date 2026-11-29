@@ -33,6 +33,7 @@ FREEZE_SCHEMA = "lgz_q0_donor_freeze_v2"
 
 def publication_identity():
     return stable_id("q0-publication", [selector_identity(), sha256_file(Path(__file__)),
+                                      sha256_file(Path(__file__).with_name("q0_freeze_workers.py")),
                                       sha256_file(Path(__file__).with_name("stage_replay.py")),
                                       sha256_file(Path(__file__).with_name("q0_published_handoff.py")),
                                       sha256_file(Path(__file__).parent.parent / "lgz_prepare_inputs.py")])
@@ -56,17 +57,21 @@ def source_occupancy(construction: Construction):
             for row in construction.decisions["occupied_intervals"]}
 
 
+def source_profile(key, sequence):
+    try:
+        index = split_source(SourceKey(*key), sequence)
+    except Q0EvidenceError:
+        return False, sha256_bytes(sequence.encode("ascii")), ()
+    return True, index.sequence_sha256, tuple(part.interval for part in index.segments)
+
+
+def unoccupied(informative, occupied):
+    return {key: tuple(i for part in spans for i in subtract_intervals(part, occupied.get(SourceKey(*key), ())))
+            for key, spans in informative.items()}
+
+
 def available_intervals(sequences, occupied):
-    result = {}
-    for key, sequence in sequences.items():
-        source = SourceKey(*key)
-        try:
-            parts = split_source(source, sequence).segments
-        except Q0EvidenceError:
-            parts = ()
-        result[key] = tuple(interval for part in parts
-                            for interval in subtract_intervals(part.interval, occupied.get(source, ())))
-    return result
+    return unoccupied({key: source_profile(key, seq)[2] for key, seq in sequences.items()}, occupied)
 
 
 def q0_rows(decisions, assignments):
@@ -151,13 +156,13 @@ def stage_selection(server_dir, stage_root, construction, datasets, assignments)
     return rows, evidence
 
 
-def freeze_manifest(stage_root, construction, sequences, datasets, donor_sets, members, available, evidence_rows):
+def freeze_manifest(stage_root, construction, sequences, datasets, donor_sets, members, available, evidence_rows, digests, informative):
     occupied = source_occupancy(construction)
     source_rows = [{"source": asdict(SourceKey(*key)), "length": len(sequence),
-                    "sequence_sha256": sha256_bytes(sequence.encode("ascii")),
+                    "sequence_sha256": digests[key],
                     "occupied": [asdict(i) for i in occupied.get(SourceKey(*key), ())],
                     "available": [asdict(i) for i in available[key]],
-                    "informative_intervals": [asdict(i) for i in available_intervals({key: sequence}, {})[key]]}
+                    "informative_intervals": [asdict(i) for i in informative[key]]}
                    for key, sequence in sorted(sequences.items())]
     member_rows = []
     for member in members:
@@ -186,13 +191,16 @@ def freeze_manifest(stage_root, construction, sequences, datasets, donor_sets, m
     return payload
 
 
-def validate_prepared_q0(root: Path, *, source_root: Path | None = None, expected: Construction | None = None):
+def validate_prepared_q0(root: Path, *, source_root: Path | None = None, expected: Construction | None = None, workers=None, log=lambda _: None):
     """Check a serialized freeze and reconstruct q0. This is not q4 delivery validation."""
     root = root.resolve()
     source_root = (source_root or root).resolve()
+    staged_outputs = {FREEZE, "metadata/grt_donor_sets.tsv"}
     def resolve(relative):
         local = artifact_path(root, relative)
-        return local if local.is_file() else artifact_path(source_root, relative)
+        if relative in staged_outputs or local.is_file():
+            return local
+        return artifact_path(source_root, relative)
     def load(relative):
         try:
             value = json.loads(resolve(relative).read_text(encoding="utf-8"))
@@ -212,6 +220,7 @@ def validate_prepared_q0(root: Path, *, source_root: Path | None = None, expecte
                           "metadata/grt_donor_sets.tsv", "metadata/grt_donor_members.tsv", "metadata/grt_donor_fragments.tsv",
                           "metadata/grt_contig_quality.tsv", "metadata/grt_telomere_rules.tsv"}
     required_artifacts.update(row[field] for row in donor_sets for field in ("fasta_relpath", "manifest_relpath"))
+    staged_outputs.update(required_artifacts | {"metadata/grt_q_segments.tsv", "metadata/grt_evidence_registry.tsv"})
     if set(frozen["artifacts"]) != required_artifacts:
         raise Q0EvidenceError("incomplete frozen artifact inventory")
     # Added project datasets are not retroactive inputs to the locked q0 run.
@@ -260,11 +269,16 @@ def validate_prepared_q0(root: Path, *, source_root: Path | None = None, expecte
                     or item["length"] != len(sources[(primary,source.contig)])):
                 raise Q0EvidenceError("primary scaffold is not the complete original source record")
     actual_occupied = defaultdict(list)
-    by_source = {}
-    for row in frozen["sources"]:
+    by_source, informative = {}, {}
+    def inspect_source(key):
+        return source_profile(key, sources[key])
+    keys = [(row["source"]["dataset"], row["source"]["contig"]) for row in frozen["sources"]]
+    profiles = workers.ordered(keys, inspect_source, log, "verify frozen sources") if workers else map(inspect_source, keys)
+    for (_, digest, spans), row in zip(profiles, frozen["sources"]):
         source = SourceKey(**row["source"])
         sequence = sources[(source.dataset, source.contig)]
-        if row["length"] != len(sequence) or row["sequence_sha256"] != sha256_bytes(sequence.encode("ascii")):
+        informative[(source.dataset, source.contig)] = spans
+        if row["length"] != len(sequence) or row["sequence_sha256"] != digest:
             raise Q0EvidenceError("q0 frozen source changed")
         by_source[source] = row
     assignments = read_tsv(resolve("metadata/chr_assignments.tsv"), CHR_ASSIGNMENT_FIELDS)
@@ -299,10 +313,10 @@ def validate_prepared_q0(root: Path, *, source_root: Path | None = None, expecte
                 actual_occupied[source].append(interval)
     if {chromosome: "".join(parts) for chromosome, parts in reconstructed.items()} != dict(read_fasta(resolve("grt/q/q0.fa"))):
         raise Q0EvidenceError("q0 cannot be reconstructed from selected original sources")
-    available = available_intervals(sources, actual_occupied)
+    available = unoccupied(informative, actual_occupied)
     for source, row in by_source.items():
         key = (source.dataset, source.contig)
-        if row.get("informative_intervals") != [asdict(i) for i in available_intervals({key: sources[key]}, {})[key]]:
+        if row.get("informative_intervals") != [asdict(i) for i in informative[key]]:
             raise Q0EvidenceError("frozen informative source intervals differ from original sequence")
         if row["occupied"] != [asdict(i) for i in merged_intervals(actual_occupied[source])] or row["available"] != [asdict(i) for i in available[(source.dataset, source.contig)]]:
             raise Q0EvidenceError("q0 donor availability differs from actual source occupancy")
@@ -336,7 +350,7 @@ def validate_prepared_q0(root: Path, *, source_root: Path | None = None, expecte
         sequence = sources[(source.dataset, source.contig)]
         if (member["source_start"] != "1" or member["source_end"] != str(len(sequence)) or member["orientation"] != "+"
                 or donor_records[key[0]].get(member["fasta_record_name"]) != sequence
-                or member["sequence_sha256"] != sha256_bytes(sequence.encode("ascii"))):
+                or member["sequence_sha256"] != by_source[source]["sequence_sha256"]):
             raise Q0EvidenceError("donor context differs from complete original source")
         if row["available_member_intervals"] != [asdict(i) for i in available[(source.dataset, source.contig)]]:
             raise Q0EvidenceError("q0 donor member authorization differs from source availability")

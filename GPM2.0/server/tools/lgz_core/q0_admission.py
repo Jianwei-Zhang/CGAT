@@ -16,6 +16,8 @@ from functools import lru_cache
 import math
 from operator import attrgetter
 from pathlib import Path
+from contextlib import contextmanager
+from . import q0_freeze_workers
 from threading import Event, Lock, Thread
 from time import monotonic, strftime
 from typing import Callable, Mapping
@@ -502,6 +504,20 @@ class _PlacementProgress:
             self.thread = Thread(target=self._heartbeat, name="q0-placement-progress", daemon=True)
             self.thread.start()
 
+    @contextmanager
+    def fork_window(self):
+        thread = self.thread
+        if thread is not None:
+            self.stop.set()
+            thread.join()
+        try:
+            yield
+        finally:
+            if thread is not None:
+                self.stop.clear()
+                self.thread = Thread(target=self._heartbeat, name="q0-placement-progress", daemon=True)
+                self.thread.start()
+
     def completed(self, count):
         if self.log is not _quiet:
             with self.lock:
@@ -801,7 +817,14 @@ def _admit_placements(data, policy, path_policy, quality_pass, screen_threads, p
     allowed = {key for key in data.parts if quality_pass is None or quality_pass[data.parts[key].source]}
     ordered = sorted(data.parts.items())
     screen = _request_reference_screen if first_request else _reference_screen
-    if screen_threads > 1:
+    scheduler = q0_freeze_workers.current.get()
+    if scheduler is not None:
+        def evaluate(key):
+            return screen(data, data.parts[key], policy) if key in allowed else None
+        keys = [key for key, _ in ordered]
+        results = scheduler.ordered(keys, evaluate, screen_progress, "reference screen", fork_window=phases.fork_window)
+        screened = ((key, part, result) for result, (key, part) in zip(results, ordered))
+    elif screen_threads > 1:
         from .q0_source_screen import ordered_screens
         screened = ordered_screens(data, ordered, allowed, policy, screen_threads, screen, screen_progress)
     else:
@@ -1011,9 +1034,15 @@ def _admit_placements(data, policy, path_policy, quality_pass, screen_threads, p
                 old_neighbors[other] += len(anchors)
         screen_progress(f"placement pair round={round_number}: old_relations_not_recomputed={prior}")
         phases.start(f"anchor unplaced segments round={round_number}", len(candidates))
-        deltas = ordered_deltas(candidates, data, groups, ambiguous, placed_neighbors, policy,
-                                path_policy, screen_threads, owner, screen_progress, round_number,
-                                time_phases=screen_progress is not _quiet)
+        if scheduler is not None:
+            def evaluate_delta(key):
+                return key, owner(key, placed_neighbors.for_source(data.parts[key].source))[0]
+            deltas = scheduler.ordered(candidates, evaluate_delta, screen_progress, f"placement pair work round={round_number}",
+                                       fork_window=phases.fork_window)
+        else:
+            deltas = ordered_deltas(candidates, data, groups, ambiguous, placed_neighbors, policy,
+                                    path_policy, screen_threads, owner, screen_progress, round_number,
+                                    time_phases=screen_progress is not _quiet)
         for n, (key, delta) in enumerate(deltas, 1):
             for group, row in delta.items():
                 item = proposed[key].get(group)
@@ -1395,7 +1424,8 @@ def construct_q0(data: EvidenceInput, *, admission_policy: AdmissionPolicy = Adm
 
 def selector_identity() -> str:
     root = Path(__file__).parent
-    return stable_id("q0-selector", [(name, sha256_file(root / name)) for name in
+    from .q0_published_handoff import producer_digest
+    return stable_id("q0-selector", [(name, producer_digest(name, sha256_file(root / name))) for name in
                                     ("q0_admission.py", "q0_reference_competition.py", "q0_source_screen.py", "q0_pair_lanes.py", "q0_pair_transport.py", "q0_paths.py", "q0_coverage.py", "q0_collinear.py", "q0_interval_index.py", "q0_reference_locus.py", "q0_backbone.py", "q0_threshold_questions.py", "q0_junction_review.py", "q0_sources.py", "q0_alignments.py", "q0_paf_io.py", "q0_selection_cache.py", "q0_frontier_scope.py", "common.py")])
 
 
@@ -1406,7 +1436,7 @@ def build_q0(root: Path, *, progress: Callable[[str], None] = _quiet, screen_thr
     from .q0_retained_hits import EvidenceRows
     # The bounded worker packets support retained hits. The legacy full loader uses
     # unpacked alignments; do not set up pools whose packets would all fall back.
-    budget = screen_threads if isinstance(data.evidence, EvidenceRows) else 1
+    budget = screen_threads if q0_freeze_workers.current.get() is not None or isinstance(data.evidence, EvidenceRows) else 1
     progress(f"Q0 placement thread budget={budget}")
     from .q0_selection_cache import load as load_selection
     accepted = load_selection(root, data.verified_manifest, data) if data.verified_manifest is not None else None

@@ -104,9 +104,19 @@ class Q0PublicationTests(unittest.TestCase):
     def test_main_entry_publishes_cross_dataset_q0_not_first_ds(self):
         fixture, truth = bridge_fixture()
         root = complete_workspace(fixture, self.directory)
+        sentinel = root / "grt/evidence/q0_prepare/unused-batch-cache/leaf"
+        sentinel.parent.mkdir(parents=True); sentinel.write_text("producer only")
+        evidence_manifest = root / "metadata/grt_q0_evidence.json"
+        def signature(path):
+            st = path.stat(); return (st.st_ino, st.st_ctime_ns, st.st_nlink)
+        before = [signature(p) for p in (sentinel, evidence_manifest)]
         completed = run_prepare(root, threads=4)
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertIn("Q0 placement thread budget=1", completed.stdout)  # Unpacked legacy evidence: don't start empty pools.
+        self.assertEqual(before, [signature(p) for p in (sentinel, evidence_manifest)])
+        checkpoint = json.loads((root / "grt/checkpoints/donor_freeze.json").read_text())
+        self.assertFalse(any("q0_prepare" in rel or rel == "metadata/grt_q0_evidence.json"
+                             for rel in [*checkpoint["output_hashes"], *checkpoint["required_directories"]]))
+        self.assertIn("Q0 placement thread budget=4", completed.stdout)
         self.assertEqual(dict(read_fasta(root / "grt/q/q0.fa")), {"chr1": truth})
         selected = read_tsv(root / "metadata/grt_q_segments.tsv")
         self.assertEqual([r["dataset_name"] for r in selected], ["a", "c", "b"])

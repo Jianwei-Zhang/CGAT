@@ -33,20 +33,22 @@ from typing import Callable, Iterable
 
 try:
     from lgz_core.common import *
+    from lgz_core.q0_freeze_workers import scheduling
     from lgz_core.q0_published_handoff import published_handoff
     from lgz_core.q0_preparation import MANIFEST as Q0_EVIDENCE_MANIFEST, load_verified_evidence
     from lgz_core.q0_sources import Q0EvidenceError, SourceKey
     from lgz_core.q0_admission import build_q0
     from lgz_core.q0_publication import (PACKAGE_SCHEMA_VERSION, publication_identity, source_occupancy,
-        available_intervals, stage_selection, freeze_manifest, validate_prepared_q0)
+        source_profile, unoccupied, stage_selection, freeze_manifest, validate_prepared_q0)
 except ModuleNotFoundError:  # Imported as server.tools.grt_prepare_inputs.
     from .lgz_core.common import *
+    from .lgz_core.q0_freeze_workers import scheduling
     from .lgz_core.q0_published_handoff import published_handoff
     from .lgz_core.q0_preparation import MANIFEST as Q0_EVIDENCE_MANIFEST, load_verified_evidence
     from .lgz_core.q0_sources import Q0EvidenceError, SourceKey
     from .lgz_core.q0_admission import build_q0
     from .lgz_core.q0_publication import (PACKAGE_SCHEMA_VERSION, publication_identity, source_occupancy,
-        available_intervals, stage_selection, freeze_manifest, validate_prepared_q0)
+        source_profile, unoccupied, stage_selection, freeze_manifest, validate_prepared_q0)
 
 
 # Q0 evidence and this producer consume some of the same files. Share a digest
@@ -558,21 +560,30 @@ def quality_rank(
     craq_scores: dict[tuple[str, str], float],
     source_rank: dict[tuple[str, str], tuple[str, str]],
     reads_qc_enabled: bool,
+    n_fraction: float,
 ) -> tuple[object, ...]:
-    n_fraction = sequence.count("N") / max(len(sequence), 1)
     stable = source_rank[key]
     if reads_qc_enabled:
         return (-qv_scores[key], -craq_scores.get(key, 0.0), n_fraction, -len(sequence), *stable)
     return (-len(sequence), n_fraction, *stable)
 
 
-def commit_numbered_prepared_outputs(stage_grt: Path, stage_metadata: Path, server_dir: Path) -> None:
-    """Publish the same frozen q0 bytes across numbered physical namespaces.
+def _publish_groups(live, staged, root, protected):
+    """Descend only to namespace boundaries; never list a producer-owned tree."""
+    children = {p.name for base in (live, staged) if (base / root).is_dir()
+                for p in (base / root).iterdir()}
+    for name in sorted(children):
+        child = root / name
+        if child in protected:
+            if (staged / child).exists():
+                fail(f"staged LGZ outputs overlap reserved input: {child}")
+        elif any(child in keep.parents for keep in protected):
+            yield from _publish_groups(live, staged, child, protected)
+        else:
+            yield child
 
-    Legacy scientific proof paths remain readable through the layout resolver;
-    this operation does not rewrite their content hashes or invent new evidence.
-    The staged q0 is already validated before any current output is replaced.
-    """
+
+def _numbered_stage(stage_grt):
     converted = stage_grt.parent / "numbered_outputs"
     converted.mkdir()
     for path in sorted(stage_grt.rglob("*")):
@@ -585,24 +596,31 @@ def commit_numbered_prepared_outputs(stage_grt: Path, stage_metadata: Path, serv
             os.replace(path, target)
         else:
             fail(f"unsupported staged LGZ artifact: {path}")
-    # Annotation inputs are frozen by prepare.sh, not produced by this LGZ
-    # transaction. Replacing all of 03_lgz would silently delete that snapshot.
-    scientific_root = server_dir / "03_lgz"
-    incoming_root = converted / "03_lgz"
-    reserved = canonical_relative("tel").rsplit("/", 1)[0]
-    if (converted / reserved).exists():
-        fail("staged LGZ outputs overlap reserved annotation inputs")
-    names = {path.name for root in (scientific_root, incoming_root) if root.is_dir()
-             for path in root.iterdir()}
-    groups = tuple("03_lgz/" + name for name in sorted(names)
-                   if "03_lgz/" + name != reserved) + (
-        ".runtime/checkpoints/lgz", ".runtime/cache/lgz", ".runtime/history/lgz_failed")
-    backup = stage_grt.parent / "previous_numbered"
+    return converted
+
+
+def commit_prepared_outputs(stage_grt: Path, stage_metadata: Path, server_dir: Path) -> None:
+    """Replace Step 20 and old downstream products; leave Step 19 in place."""
+    numbered = WorkspaceLayout.detect(server_dir).version == 2
+    converted = _numbered_stage(stage_grt) if numbered else stage_grt.parent
+    root = Path("03_lgz" if numbered else "grt")
+    upstream = "grt/evidence/q0_prepare"
+    protected = {Path(canonical_relative(upstream) if numbered else upstream)}
+    if numbered:
+        protected.add(Path(canonical_relative("tel")).parent)
+    groups = list(_publish_groups(server_dir, converted, root, protected))
+    if numbered:
+        groups.extend((".runtime/checkpoints/lgz", ".runtime/cache/lgz", ".runtime/history/lgz_failed"))
+    backup = stage_grt.parent / "previous"
     backup.mkdir()
     metadata = workspace_join(server_dir, "metadata")
     metadata.mkdir(parents=True, exist_ok=True)
     staged_names = {path.name for path in stage_metadata.iterdir() if path.is_file()}
     old_names = {path.name for path in metadata.glob("grt_*") if path.is_file()} | staged_names
+    evidence_name = Path(Q0_EVIDENCE_MANIFEST).name
+    if evidence_name in staged_names:
+        fail(f"staged LGZ metadata overlaps reserved input: {evidence_name}")
+    old_names.discard(evidence_name)
     moved, installed, saved_metadata, installed_metadata = [], [], [], []
     try:
         for relative in groups:
@@ -641,57 +659,12 @@ def commit_numbered_prepared_outputs(stage_grt: Path, stage_metadata: Path, serv
         raise
 
 
-def commit_prepared_outputs(stage_grt: Path, stage_metadata: Path, server_dir: Path) -> None:
-    """Replace LGZ outputs as one rollback-safe filesystem transaction."""
-    if WorkspaceLayout.detect(server_dir).version == 2:
-        return commit_numbered_prepared_outputs(stage_grt, stage_metadata, server_dir)
-    target_grt = workspace_join(server_dir, "grt")
-    target_metadata = workspace_join(server_dir, "metadata")
-    backup_root = stage_grt.parent / "previous"
-    backup_metadata = backup_root / "metadata"
-    backup_metadata.mkdir(parents=True)
-    backup_grt = backup_root / "grt"
-    moved_metadata: list[str] = []
-    installed_metadata: list[str] = []
-    moved_grt = False
-    installed_grt = False
-    try:
-        if target_grt.exists():
-            os.replace(target_grt, backup_grt)
-            moved_grt = True
-        for existing in sorted(target_metadata.glob("grt_*")):
-            if not existing.is_file():
-                continue
-            os.replace(existing, backup_metadata / existing.name)
-            moved_metadata.append(existing.name)
-
-        os.replace(stage_grt, target_grt)
-        installed_grt = True
-        for staged in sorted(stage_metadata.iterdir()):
-            os.replace(staged, target_metadata / staged.name)
-            installed_metadata.append(staged.name)
-    except BaseException:
-        if installed_grt and target_grt.exists():
-            shutil.rmtree(target_grt)
-        for name in installed_metadata:
-            installed = target_metadata / name
-            if installed.exists():
-                installed.unlink()
-        if moved_grt and backup_grt.exists():
-            os.replace(backup_grt, target_grt)
-        for name in moved_metadata:
-            backup = backup_metadata / name
-            if backup.exists():
-                os.replace(backup, target_metadata / name)
-        raise
-
-
 def prepare(args: argparse.Namespace) -> None:
-    with published_handoff(args.server_dir.resolve()) as handoff:
-        _prepare(args, handoff)
+    with published_handoff(args.server_dir.resolve()) as handoff, scheduling(execution_threads(args.threads)) as workers:
+        _prepare(args, handoff, workers)
 
 
-def _prepare(args: argparse.Namespace, handoff) -> None:
+def _prepare(args: argparse.Namespace, handoff, workers) -> None:
     server_dir = args.server_dir.resolve()
     metadata_dir = workspace_join(server_dir, "metadata")
     if not server_dir.is_dir():
@@ -938,11 +911,8 @@ def _prepare(args: argparse.Namespace, handoff) -> None:
         stage_grt = workspace_join(stage_root, "grt")
         stage_metadata = workspace_join(stage_root, "metadata")
         stage_metadata.mkdir(parents=True)
-        # Evidence preparation is an earlier stage. Preserve its content-bound
-        # artifacts when the q0/donor transaction replaces the grt/ tree.
-        shutil.copytree(workspace_join(server_dir, "grt/evidence/q0_prepare"), stage_grt / "evidence/q0_prepare",
-                        copy_function=link_or_copy_file, symlinks=True)
-        shutil.copy2(workspace_join(server_dir, Q0_EVIDENCE_MANIFEST), stage_metadata / Path(Q0_EVIDENCE_MANIFEST).name)
+        # Step 19 owns its published manifest and evidence tree. Read them in place.
+        stage_grt.mkdir(parents=True)
         qv_scores: dict[tuple[str, str], float] = {}
         craq_scores: dict[tuple[str, str], float] = {}
         if reads_qc_enabled:
@@ -964,17 +934,18 @@ def _prepare(args: argparse.Namespace, handoff) -> None:
         qc_pass: dict[tuple[str, str], bool] = {}
         valid_sequence: dict[tuple[str, str], bool] = {}
         tel_signal: dict[tuple[str, str], bool] = {}
-        for key, sequence in sequences.items():
-            valid_sequence[key] = bool(sequence) and not (set(sequence) - DNA_ALPHABET)
-            qc_pass[key] = (
-                not reads_qc_enabled
-                or len(sequence) >= MIN_QC_LENGTH
-                or qv_scores[key] >= MIN_QV
-            )
-            tel_signal[key] = valid_sequence[key] and has_telomere_signal(sequence, telomere_rules)
-
         def progress(message):
             print(f"LGZ prepare phase: {message}", flush=True)
+
+        def metrics(key):
+            sequence = sequences[key]
+            valid, digest, spans = source_profile(key, sequence)
+            return valid, digest, spans, sequence.count("N") / max(len(sequence), 1), valid and has_telomere_signal(sequence, telomere_rules)
+
+        digests, informative, n_fraction = {}, {}, {}
+        for values, key in zip(workers.ordered(list(sequences), metrics, progress, "source metrics"), sequences):
+            valid_sequence[key], digests[key], informative[key], n_fraction[key], tel_signal[key] = values
+            qc_pass[key] = not reads_qc_enabled or len(sequences[key]) >= MIN_QC_LENGTH or qv_scores[key] >= MIN_QV
 
         try:
             construction = build_q0(server_dir, progress=progress, screen_threads=execution_threads(args.threads), quality_pass=(
@@ -987,7 +958,7 @@ def _prepare(args: argparse.Namespace, handoff) -> None:
         write_fasta(q0_path, q_records)
         q_rows, evidence_rows = stage_selection(server_dir, stage_root, construction, datasets, assignments)
         occupied = source_occupancy(construction)
-        available = available_intervals(sequences, occupied)
+        available = unoccupied(informative, occupied)
         q_used_keys = {(source.dataset, source.contig) for source, intervals in occupied.items() if intervals}
         assignment_engine = options.get("alignment_engine", "minimap2")
 
@@ -1047,7 +1018,7 @@ def _prepare(args: argparse.Namespace, handoff) -> None:
                     "dataset_name": key[0],
                     "contig_name": key[1],
                     "length_bp": len(sequence),
-                    "n_fraction": f"{sequence.count('N') / max(len(sequence), 1):.9f}",
+                    "n_fraction": f"{n_fraction[key]:.9f}",
                     "qv": "" if not reads_qc_enabled else f"{qv_scores[key]:.6f}",
                     "craq": "" if not reads_qc_full else f"{craq_scores[key]:.6f}",
                     "reads_qc_pass": "not_run" if not reads_qc_enabled else str(qc_pass[key]).lower(),
@@ -1056,7 +1027,7 @@ def _prepare(args: argparse.Namespace, handoff) -> None:
 
         ordinary_keys.sort(
             key=lambda key: quality_rank(
-                key, sequences[key], qv_scores, craq_scores, source_rank, reads_qc_enabled
+                key, sequences[key], qv_scores, craq_scores, source_rank, reads_qc_enabled, n_fraction[key]
             )
         )
         telomere_keys.sort(key=lambda key: source_rank[key])
@@ -1069,7 +1040,7 @@ def _prepare(args: argparse.Namespace, handoff) -> None:
                     "start": 1,
                     "end": len(sequences[key]),
                     "orientation": "+",
-                    "sequence_sha256": sha256_bytes(sequences[key].encode("ascii")),
+                    "sequence_sha256": digests[key],
                 }
                 for key in keys
             ]
@@ -1242,9 +1213,9 @@ def _prepare(args: argparse.Namespace, handoff) -> None:
             ["tool", "version", "executable"],
             tool_rows,
         )
-        freeze_manifest(stage_root, construction, sequences, datasets, donor_sets, donor_members, available, evidence_rows)
+        freeze_manifest(stage_root, construction, sequences, datasets, donor_sets, donor_members, available, evidence_rows, digests, informative)
         try:
-            validate_prepared_q0(stage_root, source_root=server_dir, expected=construction)
+            validate_prepared_q0(stage_root, source_root=server_dir, expected=construction, workers=workers, log=progress)
         except Q0EvidenceError as exc:
             fail(f"q0/donor freeze validation failed: {exc}")
         if publication_identity() != fingerprint_payload["q0_publication_identity"]:
@@ -1262,19 +1233,9 @@ def _prepare(args: argparse.Namespace, handoff) -> None:
             if path.name not in mutable_stage_metadata
         )
 
-        output_files = [
-            q0_path,
-            *[workspace_join(stage_root, row["fasta_relpath"]) for row in donor_sets],
-            *[workspace_join(stage_root, row["manifest_relpath"]) for row in donor_sets],
-            *metadata_outputs,
-            *[path for path in stage_grt.rglob("*") if path.is_file()],
-        ]
-        output_hashes = path_hashes(output_files, stage_root)
-        required_directories = [
-            path.relative_to(stage_root).as_posix()
-            for path in sorted(stage_grt.rglob("*"), key=lambda value: value.as_posix())
-            if path.is_dir()
-        ]
+        owned = sorted(stage_grt.rglob("*"))
+        output_hashes = path_hashes([*metadata_outputs, *(p for p in owned if p.is_file())], stage_root)
+        required_directories = [p.relative_to(stage_root).as_posix() for p in owned if p.is_dir()]
         checkpoint = {
             "workflow": WORKFLOW,
             "stage": "donor_freeze",

@@ -12,6 +12,9 @@ def producer_digest(name, digest):
     # Preserve pre-existing producer manifests; any later code change still misses.
     if name == 'q0_preparation.py' and digest == '1c8efd0bd21284e26835783db2384db9afadcba5d0c4ee57565d0a88fb5a0358':
         return '3de3acc5fc0afecf63962d87d2c6d91f04704ba50b8c0aafc0b354fce7bca7df'
+    # Only Step 20 opts into the new worker dispatcher; Step 19 is unchanged.
+    if name == "q0_admission.py" and digest == "bdc966a066abf479433693e487e877c820ba3395ea0f1211ad2f37b323ea4328":
+        return "be4328a929c39ad1911394d5d4d8c6c0f6f239f788ed04f6cf3b7488963231a4"
     return digest
 
 
@@ -47,8 +50,7 @@ class PublishedHandoff:
         self.members[rel] = (path, stamp, row)
 
     def confirm_inputs(self):
-        # Stage creation can hardlink inputs (changing ctime). Only re-read a
-        # changed signature, and never follow dependencies back into raw CIGARs.
+        # Re-read only a changed signature, not the raw CIGAR dependencies.
         self.require_same_generation()
         for rel, (path, stamp, row) in self.members.items():
             if self.signature(path) != stamp and self.prep.identity(self.root, rel) != row:

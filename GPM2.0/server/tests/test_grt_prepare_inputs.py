@@ -367,7 +367,7 @@ class GrtPrepareInputsTests(unittest.TestCase):
             # Per-source and per-pair progress can appear between the stable milestones.
             messages = [line.split(" ·")[0].split(" started_at=")[0] for line in lines]
             self.assertEqual([msg for msg in messages if msg in milestones], milestones)
-            self.assertIn("LGZ prepare phase: Q0 placement thread budget=1", messages)
+            self.assertIn("LGZ prepare phase: Q0 placement thread budget=10", messages)
             from server.tools.lgz_core.common import read_fasta
             self.assertEqual(dict(read_fasta(server / "grt/q/q0.fa")), {"chr1": truth})
             frozen = validate_prepared_q0(server)
