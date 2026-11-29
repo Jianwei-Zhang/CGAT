@@ -26,34 +26,52 @@ def validate_sha256(value, label):
     if not SHA256_RE.fullmatch(value or ""):
         fail("INVALID_VALUE", f"{label} must be a lowercase SHA-256")
 
+_DNA = re.compile(r"[ACGTRYSWKMBDHVN]+")
+
+
 def read_fasta(path, label, allow_empty=False):
     records = {}
     current_name = None
-    chunks = []
+    chunks, lines = [], []
+
+    def flush():
+        if not lines:
+            return
+        sequence = "".join("".join(lines).split()).upper()
+        if sequence and not _DNA.fullmatch(sequence):
+            for i, line in enumerate(lines, block_start):
+                bases = "".join(line.split()).upper()
+                if bases and not _DNA.fullmatch(bases):
+                    fail("INVALID_FASTA", f"{label}:{i} has unsupported bases")
+        chunks.append(sequence)
+        lines.clear()
+
     try:
         with path.open("r", encoding="utf-8") as handle:
             for line_number, line in enumerate(handle, start=1):
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                if stripped.startswith(">"):
+                if line.lstrip().startswith(">"):
+                    flush()
                     if current_name is not None:
-                        records[current_name] = "".join(chunks).upper()
-                    current_name = stripped[1:].split()[0]
-                    if not current_name or current_name in records:
+                        records[current_name] = "".join(chunks)
+                        chunks.clear()
+                    fields = line.lstrip()[1:].split(None, 1)
+                    if not fields or fields[0] in records:
                         fail("INVALID_FASTA", f"{label}:{line_number} has an empty or duplicate record")
-                    chunks = []
-                else:
-                    if current_name is None:
+                    current_name = fields[0]
+                elif current_name is None:
+                    if line.strip():
                         fail("INVALID_FASTA", f"{label}:{line_number} has sequence before header")
-                    sequence = "".join(stripped.split()).upper()
-                    if not re.fullmatch(r"[ACGTRYSWKMBDHVN]+", sequence):
-                        fail("INVALID_FASTA", f"{label}:{line_number} has unsupported bases")
-                    chunks.append(sequence)
+                else:
+                    if not lines:
+                        block_start = line_number
+                    lines.append(line)
+                    if len(lines) == 1024 or len(line) >= 8192:
+                        flush()
+            flush()
     except UnicodeDecodeError as exc:
         fail("INVALID_FASTA", f"{label} is not UTF-8: {exc}")
     if current_name is not None:
-        records[current_name] = "".join(chunks).upper()
+        records[current_name] = "".join(chunks)
     if not records and allow_empty:
         return records
     if not records or any(not sequence for sequence in records.values()):

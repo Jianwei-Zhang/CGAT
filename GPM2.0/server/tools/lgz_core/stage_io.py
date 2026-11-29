@@ -123,10 +123,11 @@ def load_q_paths(
     q_version: str,
     q_rows: list[dict[str, str]],
     sources: dict[tuple[str, str], str],
+    *, record_map: dict[str, str] | None = None,
 ) -> tuple[list[str], dict[str, list[dict[str, object]]], dict[str, str]]:
-    q_records = read_fasta(workspace_join(server_dir, f"grt/q/{q_version}.fa"))
-    record_order = [name for name, _sequence in q_records]
-    record_map = dict(q_records)
+    if record_map is None:
+        record_map = dict(read_fasta(workspace_join(server_dir, f"grt/q/{q_version}.fa")))
+    record_order = list(record_map)
     grouped: dict[str, list[dict[str, str]]] = defaultdict(list)
     for row in q_rows:
         if row["q_version"] == q_version:

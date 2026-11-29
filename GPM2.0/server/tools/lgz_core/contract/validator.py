@@ -352,7 +352,8 @@ def _validate_contract(bundle_root, schema_path, publication):
         try:
             authorization = SourceAuthorization.load(bundle_root, sources, frozen=q0_freeze)
             for version in q_versions:
-                _, paths, _ = load_q_paths(bundle_root, version, tables["metadata/grt_q_segments.tsv"], sources)
+                _, paths, _ = load_q_paths(bundle_root, version, q_segment_rows, sources,
+                                           record_map=q_fasta_cache.get(version))
                 authorization.validate_paths(paths)
         except (Q0EvidenceError, KeyError, TypeError, ValueError, OSError, SystemExit) as exc:
             fail("INVALID_SOURCE_PATH", f"invalid live source mapping: {exc}")

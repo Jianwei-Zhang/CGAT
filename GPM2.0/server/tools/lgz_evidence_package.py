@@ -673,7 +673,9 @@ def execute(args: argparse.Namespace) -> None:
     ):
         fail("unsupported package workflow/schema; evidence packaging has no legacy fallback")
 
-    if package["schema_version"] in {"3", "4"}:
+    defer_validation = (os.environ.get(DEFER_ENV) == "1" and os.environ.get("GPM_REPORT_UNIT_ID") == "finalize_evidence"
+            and os.environ.get("GPM_REPORT_RUN_ID"))
+    if not defer_validation and package["schema_version"] in {"3", "4"}:
         try:
             from lgz_core.q0_publication import validate_prepared_q0
         except ModuleNotFoundError:
@@ -831,8 +833,7 @@ def execute(args: argparse.Namespace) -> None:
     atomic_write_tsv(metadata / "grt_tool_versions.tsv", TOOL_FIELDS, tool_rows)
     # The caller still validates everything before reporting success. Standalone
     # calls (including add_dataset) validate and publish their own summary.
-    if (os.environ.get(DEFER_ENV) == "1" and os.environ.get("GPM_REPORT_UNIT_ID") == "finalize_evidence"
-            and os.environ.get("GPM_REPORT_RUN_ID")):
+    if defer_validation:
         print(READY, flush=True)
         return
     try:

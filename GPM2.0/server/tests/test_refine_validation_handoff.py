@@ -93,6 +93,21 @@ with patch("lgz_contract.validate_contract", wraps=validate_contract) as check, 
         self.assertFalse(self.manager.publish_validated_evidence(other, "owner")[0])
         self.assertFalse(other.exists())
 
+    def test_publication_reuses_parsed_q_records_for_path_authorization(self):
+        from lgz_core import stage_io
+        with mock.patch.object(stage_io, "read_fasta", side_effect=AssertionError("reopened Q FASTA")):
+            self.publish()
+
+    def test_contract_fasta_preserves_normalization_and_error_line_across_blocks(self):
+        from lgz_core.contract.artifacts import read_fasta
+        path = self.root / "wrapped.fa"
+        path.write_text(">a\n" + " a c g t \n" * 1024 + "n\n>b\nvy\n")
+        self.assertEqual(read_fasta(path, "input"), {"a": "ACGT" * 1024 + "N", "b": "VY"})
+        with path.open("a") as f:
+            f.write("X\n")
+        with self.assertRaisesRegex(ContractError, "input:1029 has unsupported bases"):
+            read_fasta(path, "input")
+
     def test_runner_not_a_child_ready_line_authorizes_publication(self):
         from refinement_config import save_request
         self.layout.path("metadata/prepare_options.tsv").write_text("key\tvalue\nthreads\t1\n")
