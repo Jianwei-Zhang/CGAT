@@ -114,7 +114,6 @@ class _ThresholdInputs(prep._ProofRepairInputs):
     first = None
     matrices = None
     native_decisions = None
-    regional_observations = None
     sparse_decisions = None
     threads = 1
 
@@ -262,23 +261,16 @@ def initial_generation(root, snapshot, mapper, *, threads=1):
             return request, old, True, None
     native = not prep.regional_enabled(lengths, options.get("minimap_preset", "asm10"))
     need, have_path = initial_questions(root, seqs, lengths, assignments, alignments, matrices=snapshot.matrices, threads=threads,
-                                        retain_native=snapshot if native else None)
+                                        retain_native=snapshot)
     snapshot.matrices = None
-    # Fixed-size ordinary/selective regimes are distinct: promote only a sparse positive
-    # request for asm10. Keep the original inputs for native full fallback and repairs.
-    state = snapshot.native_decisions
-    if (state is not None and options.get('minimap_preset', 'asm10') == prep.REGIONAL_POLICY['preset']
-            and options.get('skip_self') != 'true' and sparse_routing(need, snapshot.source_lengths)
-            and all(state.data.reference_hits.get(source) for source in need)):
-        observed = prep.ObservedSourcePairs(snapshot.source_lengths)
-        observed.update(initial[6])  # all validated base pairs, including self
-        for link in state.data.pair_links:
-            if link.query_source.dataset != link.target_source.dataset:
-                observed.observe_alignment(_CoverageRow(link.hit), link.query_source, link.target_source)
-        if observed != initial[6]:
-            raise Q0EvidenceError('regional coverage differs from the initial pair inventory')
-        snapshot.regional_observations = observed
-        snapshot.sparse_decisions, snapshot.native_decisions = state, None
+    # The initial pass already collected exact cross-source coverage for regional
+    # presets. Retain decision state only when it can narrow the next pass.
+    if not native:
+        state, snapshot.native_decisions = snapshot.native_decisions, None
+        if (state is not None and options.get('skip_self') != 'true'
+                and sparse_routing(need, snapshot.source_lengths)
+                and all(state.data.reference_hits.get(source) for source in need)):
+            snapshot.sparse_decisions = state
     snapshot.verify()
     if need != {}:
         snapshot.first = initial

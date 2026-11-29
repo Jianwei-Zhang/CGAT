@@ -847,8 +847,7 @@ def _automatic_scope_decision(root: Path) -> ScopeDecision:
         reads_qc_enabled = {"true": True, "false": False}.get(reads_value)
         paf_bytes, base_alignment_count = _scope_paf_inventory(layout, refs, datasets)
         workload = ScopeWorkload(
-            regional_enabled=(preset == REGIONAL_POLICY["preset"]
-                              and reference_bp >= REGIONAL_POLICY["reference_bases_at_least"]),
+            regional_enabled=regional_enabled(refs, preset),
             reads_qc_enabled=reads_qc_enabled,
             reference_bp=reference_bp,
             source_bp=source_bp,
@@ -928,13 +927,11 @@ def _prepare_evidence_pass(root: Path, *, threads, minimap2, supplement_scope,
             pass
     use_regional = regional_enabled(lengths, options.get("minimap_preset", "asm10"))
     sparse = None
-    if (not use_regional and supplement_scope == "positive_threshold" and draft and fallback_reason is None
-            and getattr(repair_inputs, "regional_observations", None) is not None):
+    if (use_regional and supplement_scope == "positive_threshold" and draft and fallback_reason is None
+            and getattr(repair_inputs, "sparse_decisions", None) is not None):
         from .q0_threshold_prepare import sparse_routing
         sparse = sparse_routing(frontier_override, repair_inputs.source_lengths)
         if sparse is not None:
-            use_regional = True
-            known_pairs = repair_inputs.regional_observations.fork()
             print(f"LGZ q0 sparse windows: requested={sparse['request_bp']} padded={sparse['padded_request_bp']} "
                   f"source_bp={sparse['source_bp']}", flush=True)
     reference_pafs = {f"runs/{key.dataset}_vs_ref/result.paf" for key in sources}

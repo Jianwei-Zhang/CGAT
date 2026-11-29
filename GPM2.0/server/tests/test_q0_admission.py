@@ -494,22 +494,25 @@ class Q0AdmissionTests(unittest.TestCase):
         minimap = shutil.which("minimap2")
         if not minimap:
             self.skipTest("requires minimap2 for partial-source evidence discovery")
-        f = EvidenceFixture({"chr1": 5000, "chr2": 5000})
-        f.reference_sequences = {"chr1": dna(5000), "chr2": dna(5000, 42)}
-        main, tail = dna(1000), dna(1500, 42)
-        a, b = f.source("a", main + tail[:600]), f.source("b", tail)
-        f.ref(a, (0, 1000), (0, 1000)); f.ref(b, (0, 1500), (0, 1500), chromosome="chr2")
-        # No pair PAF is supplied: different original chr groups have no base
-        # pair operation. Preparation itself must discover this missing link.
-        with tempfile.TemporaryDirectory() as directory:
-            root = f.workspace(directory)
-            with contextlib.redirect_stdout(io.StringIO()):
-                prepare_evidence(root, minimap2=minimap)
-            data = load_evidence_input(root)
-            self.assertTrue(any(task["kind"] == "partial_source_discovery" for task in data.catalog["supplementary_alignments"]))
-            self.assertTrue(any({link.query_source, link.target_source} == {a, b} for link in data.pair_links))
-            result = build_q0(root)
-            self.assertEqual(result.records, {"chr1": main, "chr2": tail})
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                f = EvidenceFixture({"chr1": 5000, "chr2": 5000})
+                f.reference_sequences = {"chr1": dna(5000), "chr2": dna(5000, 42)}
+                main, tail = dna(1000), dna(1500, 42)
+                a, b = f.source("a", main + (reverse_complement(tail[:600]) if reverse else tail[:600])), f.source("b", tail)
+                f.ref(a, (0, 1000), (0, 1000)); f.ref(b, (0, 1500), (0, 1500), chromosome="chr2")
+                # No pair PAF is supplied: different original chr groups have no base
+                # pair operation. Preparation itself must discover this missing link.
+                with tempfile.TemporaryDirectory() as directory:
+                    root = f.workspace(directory)
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        prepare_evidence(root, minimap2=minimap)
+                    data = load_evidence_input(root)
+                    self.assertGreater(data.catalog["regional_partial_discovery"]["unlocalized_windows"], 0)
+                    self.assertTrue(any({link.query_source, link.target_source} == {a, b}
+                                            and link.hit.strand == ("-" if reverse else "+") for link in data.pair_links))
+                    result = build_q0(root)
+                    self.assertEqual(result.records, {"chr1": main, "chr2": tail})
 
     def test_invalid_admission_policy_fails(self):
         for kwargs in ({"minimum_reference_identity": 0}, {"minimum_reference_mapq": 255}, {"kmer_size": 0}):

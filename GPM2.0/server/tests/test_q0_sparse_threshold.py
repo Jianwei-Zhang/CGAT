@@ -22,7 +22,7 @@ class SparseThresholdTests(unittest.TestCase):
         self.assertIsNone(threshold.sparse_routing({a:(Interval(10,100),)},{a:2000}))
         self.assertIsNone(threshold.sparse_routing({},sizes));self.assertIsNone(threshold.sparse_routing(None,sizes))
 
-    def test_medium_mixed_workspace_uses_regional_only_for_bounded_request_and_full_repair_is_native(self):
+    def test_medium_mixed_workspace_uses_regional_for_sparse_and_full_without_bounding_full(self):
         f,_=bridge_fixture();f.links.clear();f.raw={p:v for p,v in f.raw.items() if "_vs_ref/" in p}
         a,b=(next(s for s in f.sources if s.contig==k) for k in "ab");f.pair(b,a,(0,100),(0,100))
         bulk=3_200_000;f.reference_lengths["other"]=bulk;s=f.source("independent",dna(bulk,222));f.ref(s,(0,bulk),(0,bulk),chromosome="other")
@@ -49,10 +49,10 @@ class SparseThresholdTests(unittest.TestCase):
                     if len(attempts)==1: raise UnsearchedQ0Context("controlled refusal by selector")
                     return real(data,selection)
                 with patch.object(threshold,"audit",side_effect=demand_full),patch.object(prep,"LocalReferenceCache",wraps=prep.LocalReferenceCache) as indexed:
-                    fixed=prep.prepare_evidence(root,**opts);self.assertEqual(indexed.call_count,1)
+                    fixed=prep.prepare_evidence(root,**opts);self.assertEqual(indexed.call_count,2)
                 report=prep.json_file(root/fixed["catalog"])["supplement_scope"]
                 self.assertEqual(attempts,["decision_frontier","full"]);self.assertNotIn("routing",report);self.assertEqual(report["unsearched_part_intervals"],[])
-                with patch.object(prep,"LocalReferenceCache",side_effect=AssertionError("exhaustive mode routed through sparse profile")):
+                with patch.object(threshold,"sparse_routing",side_effect=AssertionError("exhaustive mode routed through sparse profile")):
                     full=prep.prepare_evidence(root,minimap2=opts["minimap2"])
                 self.assertNotIn("supplement_scope",prep.json_file(root/full["catalog"]))
 

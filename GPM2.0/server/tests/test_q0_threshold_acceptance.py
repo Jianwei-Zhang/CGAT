@@ -125,7 +125,7 @@ class ThresholdAcceptanceTests(unittest.TestCase):
                     receipt = prep.prepare_evidence(root, **options)
                     self.assertEqual(prep.load_verified_evidence(root), receipt)
                     catalog = prep.json_file(layout.path(receipt['catalog']))
-                    self.assertEqual(catalog['supplement_scope']['effective'], 'base_only' if supported else 'full')
+                    self.assertEqual(catalog['supplement_scope']['effective'], 'base_only' if supported else 'decision_frontier')
                     self.assertFalse((root/'grt').exists())
                     timestamp = ready.stat().st_mtime_ns
                     with patch('server.tools.lgz_core.q0_threshold_prepare.initial_questions', side_effect=AssertionError('repeated draft')):
@@ -204,8 +204,8 @@ class ThresholdAcceptanceTests(unittest.TestCase):
                   patch.object(prep,'_dataset_sequences',wraps=prep._dataset_sequences) as reads):
                 manifest=prep.prepare_evidence(root,minimap2=str(fake/'minimap2'),supplement_scope=SCOPE)
                 self.assertEqual(catalogs.call_count,1); self.assertEqual(reads.call_count,1)
-                report=prep.json_file(root/manifest['catalog'])['supplement_scope']; self.assertEqual(report['effective'],'full')
-                out=adm.build_q0(root); self.assertEqual(out.decisions['supplement_acceptance']['decision_counts'],{'full_discovery':True})
+                report=prep.json_file(root/manifest['catalog'])['supplement_scope']; self.assertEqual(report['effective'],'decision_frontier')
+                out=adm.build_q0(root); self.assertTrue(out.decisions['supplement_acceptance']['decision_counts']['unproven_join'])
 
     def test_no_reference_seed_does_not_publish_a_successful_selection(self):
         f=EvidenceFixture(); f.source('not_on_reference',dna(700))

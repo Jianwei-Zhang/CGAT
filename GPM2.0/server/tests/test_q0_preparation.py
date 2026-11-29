@@ -302,6 +302,10 @@ class EvidencePreparationTests(unittest.TestCase):
 
     def test_large_route_prefers_completed_native_partial_result(self):
         from server.tools.lgz_core import q0_preparation as prep
+        # Seed an actual legacy native receipt before switching to the regional route.
+        (self.server/MANIFEST).unlink()
+        with mock.patch.object(prep, "regional_enabled", return_value=False):
+            self.run_prepare()
         (self.server/MANIFEST).unlink()  # only the disposable synthetic ready manifest
         with mock.patch.object(prep, "regional_enabled", return_value=True), \
              mock.patch.object(prep, "prepare_partial", side_effect=AssertionError("must reuse completed native mapping")):
@@ -528,7 +532,7 @@ def fasta(path):
                     path=self.server/first[0]["paf"];path.write_bytes(path.read_bytes()+b"\n")
                 elif not first:first.append(task)
             return task
-        with mock.patch.object(prep,"_supplement",side_effect=supplement):
+        with mock.patch.object(prep,"regional_enabled",return_value=False), mock.patch.object(prep,"_supplement",side_effect=supplement):
             with self.assertRaisesRegex(Q0EvidenceError,"output changed before publication"):
                 self.run_prepare(mapper)
         self.assertEqual((self.server/MANIFEST).read_bytes(),before)

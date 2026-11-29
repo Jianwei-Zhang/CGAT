@@ -1,14 +1,12 @@
-"""Large-reference partial discovery: exact local lookup, bounded mapper work.
+"""Regional partial discovery: exact local lookup, bounded mapper work.
 
 Search contexts/covered-base subtraction are explicit recall tradeoffs, not
-claims of lossless whole-source alignment. Unroutable source parts retain the
-native full-context fallback; no partial mapper output is accepted.
+claims of lossless whole-source alignment. An unlocalized window searches the original request targets without
+remapping its siblings. No partial mapper output is accepted.
 """
 from __future__ import annotations
-from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
-from heapq import nlargest
 import itertools
 from pathlib import Path
 import shutil
@@ -25,20 +23,21 @@ from .q0_regional_execution import ParentRequest, RegionalExecutor, completed_re
 from .q0_sources import Interval, Q0EvidenceError
 
 REGIONAL_POLICY = {
-    "version": 2, "reference_bases_at_least": 5_000_000_000, "preset": "asm10",
+    "version": 3, "preset": "asm10",
     "core_bases": 100_000, "query_context_bases": 10_000,
     "minimum_uncovered_bases": 100, "anchor_context_bases": 1_000_000,
     "reference_context_bases": 10_000, "target_context_bases": 10_000,
     "target_batching": TARGET_BATCH_POLICY,
     "covered_cross_bases": "subtract_complete_identity_ge_0.95_paired_ge_100",
-    "unroutable": "whole_source_cache_only_keep_routable_siblings",
+    "unroutable": "window_against_original_anchors",
     "later_candidate_chr": "regional_execution_with_exact_legacy_query_selection",
     "whole_source_equivalence": False,
 }
 
 
 def enabled(reference_lengths, preset):
-    return preset == REGIONAL_POLICY["preset"] and sum(reference_lengths.values()) >= REGIONAL_POLICY["reference_bases_at_least"]
+    """Keep the replay API; reference size no longer selects the mapper route."""
+    return preset == REGIONAL_POLICY["preset"]
 
 
 class LocalReferenceCache:
@@ -141,7 +140,7 @@ def plan_parent(catalog, index, windows):
 
 
 def prepare_partial(root, catalog, index, observed, tool, *, reference_lengths, preset, threads, skip_self=False, complete_tasks=(), required_target_ids=None, regional_frontier=None, unsearched=None):
-    """Return complete regional tasks and a declared full-native fallback set.
+    """Map qualified holes; widen the target side only for windows without a local target.
 
     With a verified allocation bound, fresh metadata-only planners share the
     run CPU/memory budget with <=2-thread/4GiB mappers. Unknown memory keeps
@@ -165,20 +164,21 @@ def prepare_partial(root, catalog, index, observed, tool, *, reference_lengths, 
     print(f"LGZ q0 regional execution: phase=partial planners={execution.budget.planner_workers} "
           f"mappers={workers} mapper_threads={mapper_threads} total_threads={threads} "
           "dispatch=completion_order result_order=original", flush=True)
-    tasks, fallback, pending = [], set(), {}
-    parent_order = {}
+    tasks, pending = [], {}
     report = {"policy": dict(REGIONAL_POLICY), "window_policy": asdict(policy), "planned_windows": len(windows),
               "residual_source_parts": len(holes), "parents_satisfied_by_complete_native_matrices": 0, "parents_satisfied_by_scoped_approximate_matrices": 0,
               "approximate_scope_task_ids":native_scopes.approximate_scope_task_ids if native_scopes else [], "residual_bases": sum(i.length for values in holes.values() for i in values),
               "mapper_threads": mapper_threads, "maximum_workers": workers,
               "address_space_bytes_per_mapper": 4*1024**3, "fallback_sources": [],
               "frontier_scope": regional_frontier is not None, "frontier_omitted_windows": 0, "target_batch_splits": 0}
+    report["unlocalized_windows"] = 0
+    report["window_query_bp"] = sum(w.length for w in windows)
     def consume():
         ordinal, task = completed_result(pending)
         tasks.append((ordinal, task))
         if len(tasks)%100 == 0:
             work.emit("progress")
-            print(f"LGZ q0 regional progress: completed={len(tasks)} planned={len(windows)} fallback_sources={len(fallback)}", flush=True)
+            print(f"LGZ q0 regional progress: completed={len(tasks)} planned={len(windows)} unlocalized_windows={report['unlocalized_windows']}", flush=True)
     def requests():
         for segment_id, group in itertools.groupby(windows, key=lambda w: w.segment_id):
             if native_scopes is not None and native_scopes.remaining_targets(segment_id,required_mask) == 0:
@@ -190,10 +190,20 @@ def prepare_partial(root, catalog, index, observed, tool, *, reference_lengths, 
     with RegionalWorkLog("partial") as work, execution, ThreadPoolExecutor(max_workers=workers, thread_name_prefix="q0-region") as pool:
         for parent_number, request, (planned, _, reason) in execution.completed(requests()):
             segment_id = request.segment_id
-            parent_order[segment_id] = parent_number
-            if reason is not None:
-                fallback.add(segment_id); report["fallback_sources"].append({"segment_id":segment_id,"reason":reason})
+            if reason == "no_reference_targets":
+                # Localized siblings keep their targets. Only missing windows search
+                # the original anchor inventory, minus self and verified matrix hits.
+                keys = (native_scopes.keys(native_scopes.remaining_targets(segment_id, required_mask))
+                        if native_scopes is not None else
+                        (required_target_ids if required_target_ids is not None else sorted(catalog.parts)))
+                anchors = [TargetWindow(key, catalog.parts[key].interval.length, 0, catalog.parts[key].interval.length)
+                           for key in keys if key != segment_id]
+                localized = dict(planned)
+                report["unlocalized_windows"] += len(request.windows) - len(localized)
+                planned = [(w, localized.get(w, anchors)) for w in request.windows]
             for window_number, (query, targets) in enumerate(planned):
+                if not targets:
+                    continue
                 work.add("candidates")
                 if skip_self and any(catalog.parts[t.segment_id].source.dataset == catalog.parts[query.segment_id].source.dataset for t in targets):
                     raise Q0EvidenceError("--skip-self conflicts with required regional supplementary comparisons")
@@ -216,14 +226,6 @@ def prepare_partial(root, catalog, index, observed, tool, *, reference_lengths, 
         while pending: consume()
     report.update(execution.report)
     report["completed_regional_tasks"] = len(tasks)
-    report["fallback_sources"].sort(key=lambda row:parent_order[row["segment_id"]])
-    if fallback:
-        # This decision precedes the regional frontier filter; it is not a fresh mapper receipt.
-        rows = report["fallback_sources"]
-        reasons = Counter(row["reason"] for row in rows)
-        largest = nlargest(3, ((catalog.parts[r["segment_id"]].interval.length, r["segment_id"], r["reason"])
-                               for r in rows))
-        print(f"LGZ q0 partial native fallback planned: parents={len(rows)} "
-              f"regional_frontier={regional_frontier is not None} reasons={dict(sorted(reasons.items()))} "
-              f"largest_bp_id_reason={largest}", flush=True)
-    return [task for _ordinal, task in sorted(tasks, key=lambda row:row[0])], sorted(fallback), report
+    # Keep the return shape of the incident replay API. Partial discovery no longer
+    # schedules whole-parent fallback; candidate discovery has a separate contract.
+    return [task for _ordinal, task in sorted(tasks, key=lambda row:row[0])], [], report

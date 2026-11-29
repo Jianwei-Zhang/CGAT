@@ -26,8 +26,8 @@ class RegionalDiscoveryTests(unittest.TestCase):
         self.catalog=CandidateCatalog({'candidates':[]},self.sources,self.parts)
         self.observed=ObservedSourcePairs({key:len(seq) for key,seq in self.sources.items()})
 
-    def test_internal_trigger_is_large_reference_and_calibrated_preset_only(self):
-        self.assertFalse(regional.enabled({'c':4999999999},'asm10'))
+    def test_regional_route_depends_on_preset_not_reference_size(self):
+        self.assertTrue(regional.enabled({'c':5000},'asm10'))
         self.assertFalse(regional.enabled({'c':5000000000},'asm5'))
         self.assertTrue(regional.enabled({'c':5000000000},'asm10'))
 
@@ -72,10 +72,17 @@ class RegionalDiscoveryTests(unittest.TestCase):
         index=mock.Mock(); index.parts=self.parts; index.regions.return_value={'chr':(Interval(0,100),)}
         index.targets.side_effect=[{self.ids['t']:(Interval(0,1000),)}, {}, {self.ids['t']:(Interval(1000,2000),)}]
         holes={self.ids['q']:(Interval(0,300000),)}
+        seen = []
+        def mapper(root,catalog,query,targets,*args,**kwargs):
+            seen.append([(w.segment_id, w.start, w.end) for w in targets])
+            return query.cores[0][0]
         with mock.patch.object(regional,'partial_source_intervals',return_value=holes), \
-             mock.patch.object(regional,'prepare_regional_mapping',side_effect=lambda r,c,q,t,*args,**kwargs:q.cores[0][0]):
-            tasks,fallback,report=regional.prepare_partial(self.root,self.catalog,index,self.observed,{},reference_lengths={'chr':5_000_000_000},preset='asm10',threads=1)
-        self.assertEqual(tasks,[0,200000]);self.assertEqual(fallback,[self.ids['q']]);self.assertEqual(report['fallback_sources'][0]['reason'],'no_reference_targets')
+             mock.patch.object(regional,'prepare_regional_mapping',side_effect=mapper):
+            tasks,fallback,report=regional.prepare_partial(self.root,self.catalog,index,self.observed,{},reference_lengths={'chr':5000},preset='asm10',threads=1,
+                                                          required_target_ids=[self.ids['q'],self.ids['t']])
+        t=self.ids['t']
+        self.assertEqual(seen,[[(t,0,1000)],[(t,0,300000)],[(t,1000,2000)]])
+        self.assertEqual(tasks,[0,100000,200000]);self.assertEqual(fallback,[]);self.assertEqual(report['unlocalized_windows'],1)
         index.verify_inputs.assert_called_once()
 
     def test_pool_never_multiplies_run_thread_budget_and_keeps_order(self):
@@ -140,19 +147,22 @@ class RegionalDiscoveryTests(unittest.TestCase):
         self.assertEqual([row['core'] for row in tasks],[0,100000,200000])
         self.assertEqual(fallback,[])
 
-    def test_completion_parent_fallback_restores_original_report_order(self):
+    def test_unlocalized_windows_restore_parent_order_and_exclude_self(self):
         index=mock.Mock();index.parts=self.parts
         holes={key:(Interval(0,100),) for key in self.parts}
         def reversed_plans(runner,requests):
-            values=list(enumerate(requests))
-            for ordinal,request in reversed(values):yield ordinal,request,([],0,'no_reference_targets')
+            for ordinal,request in reversed(list(enumerate(requests))):
+                yield ordinal,request,([],0,'no_reference_targets')
+        def mapper(root,catalog,query,targets,*args,**kwargs):
+            self.assertEqual({t.segment_id for t in targets},set(self.parts)-{query.segment_id})
+            return query.segment_id
         with mock.patch.object(regional,'partial_source_intervals',return_value=holes), \
              mock.patch.object(regional.RegionalExecutor,'completed',reversed_plans), \
-             mock.patch.object(regional,'prepare_regional_mapping',side_effect=AssertionError('fallback cannot map')):
-            tasks,fallback,report=regional.prepare_partial(self.root,self.catalog,index,self.observed,{},
-                reference_lengths={'chr':5_000_000_000},preset='asm10',threads=6)
-        self.assertEqual(tasks,[]);self.assertEqual(fallback,sorted(self.parts))
-        self.assertEqual([row['segment_id'] for row in report['fallback_sources']],sorted(self.parts))
+             mock.patch.object(regional,'prepare_regional_mapping',side_effect=mapper):
+            tasks,fallback,report=regional.prepare_partial(self.root,self.catalog,index,self.observed,{},reference_lengths={'chr':10000},preset='asm10',threads=6)
+        self.assertEqual(tasks,sorted(self.parts)); self.assertEqual(fallback,[])
+        self.assertEqual(report['unlocalized_windows'],len(self.parts))
+
 
     def test_one_thread_never_overlaps_owner_planning_with_mapper(self):
         index=mock.Mock();index.parts=self.parts
@@ -165,7 +175,7 @@ class RegionalDiscoveryTests(unittest.TestCase):
                 self.assertTrue(started.wait(2))
                 self.assertFalse(active.is_set(), 'one CPU cannot plan while mapper computes')
             query=next(iter(windows))
-            return [(query,[])],None  # The fake mapper never reads DNA/targets.
+            return [(query,[mock.Mock()])],None  # The fake mapper never reads DNA/targets.
         def mapper(*args,**kwargs):
             self.assertEqual(kwargs['threads'],1)
             active.set();started.set();time.sleep(.03);active.clear()

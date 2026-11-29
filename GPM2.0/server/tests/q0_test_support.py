@@ -52,7 +52,7 @@ def seed_q0_evidence(server: Path) -> None:
     minimap = fake_bin / "minimap2"
     minimap.write_text(f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
                        "if '--version' in sys.argv: print('q0-fixture-empty-aligner')\n"
-                       "else: Path(sys.argv[sys.argv.index('-o')+1]).write_text('')\n")
+                       "elif '-o' in sys.argv: Path(sys.argv[sys.argv.index('-o')+1]).write_text('')\n")
     minimap.chmod(0o755)
     with mock.patch.dict(os.environ, {"PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", "")}):
         manager = OuterCheckpointManager(server)

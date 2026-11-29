@@ -20,6 +20,11 @@ def candidate(chromosome, q, t):
 
 
 class NativeThresholdTests(unittest.TestCase):
+    def setUp(self):
+        # This suite exercises the non-regional preset's native dispatcher.
+        gate = patch.object(prep, "regional_enabled", return_value=False)
+        gate.start(); self.addCleanup(gate.stop)
+
     def test_actual_paired_evidence_stops_a_pending_rival_only_after_both_joins_are_supported(self):
         for reverse in (False, True):
             with self.subTest(reverse=reverse), tempfile.TemporaryDirectory() as tmp:

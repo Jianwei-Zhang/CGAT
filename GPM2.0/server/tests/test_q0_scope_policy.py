@@ -105,6 +105,16 @@ class ScopeInventoryTests(unittest.TestCase):
         put("runs/chr_ghost/q0_alignment_inputs.json", "unrelated stale descriptor")
         return ref_paf, matrix, descriptor, empty
 
+    def test_small_reference_routes_regionally_without_forcing_bounded_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.workspace(root)
+            (root / 'data/ref.fa.fai').write_text('1A\t5000\nUn\t1000\n')
+            decision = prep._automatic_scope_decision(root)
+            self.assertTrue(decision.workload.regional_enabled)
+            self.assertEqual(decision.effective_scope, FULL_SCOPE)
+            self.assertEqual(decision.reason, 'paf_inventory_below_complexity_gate')
+
     def test_only_declared_files_count_in_legacy_and_numbered_layouts(self):
         records = []
         real_open = Path.open
