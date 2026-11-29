@@ -44,12 +44,11 @@ def build_flanks(
                 query_map[query_name] = (gap, side)
     return fasta_records, gaps, query_map
 
-def parse_paf(
+def iter_paf(
     path: Path,
     query_map: dict[str, tuple[dict[str, object], str]],
     target_lengths: dict[str, int],
-) -> list[dict[str, object]]:
-    rows: list[dict[str, object]] = []
+) -> Iterable[dict[str, object]]:
     with path.open(encoding="utf-8") as handle:
         for line_number, raw_line in enumerate(handle, start=1):
             line = raw_line.rstrip("\n")
@@ -78,28 +77,32 @@ def parse_paf(
             if tlen != target_lengths[target] or block_length < 1 or matches < 0 or matches > block_length:
                 fail(f"Step1 PAF has inconsistent lengths at {path}:{line_number}")
             gap, side = query_map[query]
-            rows.append(
-                {
-                    "line_number": line_number,
-                    "raw": line,
-                    "query": query,
-                    "side": side,
-                    "object_id": gap["object_id"],
-                    "chr": gap["chr"],
-                    "qlen": qlen,
-                    "qstart": qstart,
-                    "qend": qend,
-                    "strand": strand,
-                    "target": target,
-                    "tstart": tstart,
-                    "tend": tend,
-                    "matches": matches,
-                    "block_length": block_length,
-                    "mapq": mapq,
-                    "identity": matches / block_length,
-                }
-            )
-    return rows
+            yield {
+                "line_number": line_number,
+                "raw": line,
+                "query": query,
+                "side": side,
+                "object_id": gap["object_id"],
+                "chr": gap["chr"],
+                "qlen": qlen,
+                "qstart": qstart,
+                "qend": qend,
+                "strand": strand,
+                "target": target,
+                "tstart": tstart,
+                "tend": tend,
+                "matches": matches,
+                "block_length": block_length,
+                "mapq": mapq,
+                "identity": matches / block_length,
+            }
+
+def validate_paf(path, query_map, target_lengths):
+    for _ in iter_paf(path, query_map, target_lengths):
+        pass
+
+def parse_paf(path, query_map, target_lengths) -> list[dict[str, object]]:
+    return list(iter_paf(path, query_map, target_lengths))
 
 def member_source_interval(member: dict[str, str], local_start: int, local_end: int) -> tuple[int, int]:
     if member["orientation"] == "+":

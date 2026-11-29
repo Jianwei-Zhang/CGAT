@@ -23,6 +23,7 @@ except ModuleNotFoundError:
     from ..project_minimap import mapping_flags
 
 from contextlib import contextmanager
+from itertools import groupby
 import json
 import os
 from pathlib import Path
@@ -34,7 +35,7 @@ import time
 
 from .common import fail, sha256_bytes, sha256_file
 from .stage_io import json_hash
-from .stage_alignment import parse_paf
+from .stage_alignment import validate_paf
 from .stage_cache import fasta_bytes
 from .stage_schema import PRESET
 
@@ -86,11 +87,11 @@ class RefillBatchAlignment:
         self.query_map = query_map
         self.target_lengths = target_lengths
         self.artifact_dir = Path(artifact_dir)
-        self.rows = None
+        self.shards = {}
         self.cache_dir = None
         self.provenance = None
 
-    def _prepare(self):
+    def _prepare(self, *, cache_only=False):
         query_payload = fasta_bytes(self.flank_records)
         names = [name for name, _sequence in self.flank_records]
         if len(names) != len(set(names)) or set(names) != set(self.query_map):
@@ -110,11 +111,14 @@ class RefillBatchAlignment:
         with cache_lock(parent / f"{key}.lock"):
             if valid_cache(destination, key, outputs):
                 try:
-                    parse_paf(destination / "result.paf", self.query_map, self.target_lengths)
+                    validate_paf(destination / "result.paf", self.query_map, self.target_lengths)
                     self.cache_dir = destination
                 except SystemExit:
                     pass
-            if self.cache_dir is None:
+            raw_hit = self.cache_dir is not None
+            if not raw_hit:
+                if cache_only:
+                    return False
                 temporary = Path(tempfile.mkdtemp(prefix=f".{key}.", dir=parent))
                 try:
                     (temporary / "flanks.fa").write_bytes(query_payload)
@@ -147,7 +151,7 @@ class RefillBatchAlignment:
                         try:
                             with (temporary / "stdout.log").open("wb") as stdout, (temporary / "stderr.log").open("wb") as stderr:
                                 subprocess.run(command, stdout=stdout, stderr=stderr, check=True)
-                            parse_paf(temporary / "result.paf", self.query_map, self.target_lengths)
+                            validate_paf(temporary / "result.paf", self.query_map, self.target_lengths)
                             if index_temporary is not None:
                                 if not (index_temporary / "target.mmi").is_file():
                                     fail("minimap2 did not publish the requested refill index")
@@ -173,23 +177,41 @@ class RefillBatchAlignment:
         self.provenance = json.loads((self.cache_dir / "provenance.json").read_text())
         self.provenance["batch_cache_relpath"] = self.cache_dir.relative_to(self.server_dir).as_posix()
         self.provenance["batch_fingerprint"] = key
-        self.rows = []
-        known_names = set(names)
-        with (self.cache_dir / "result.paf").open("rb") as handle:
-            for line in handle:
-                if not line.strip():
-                    continue
-                query = line.split(b"\t", 1)[0].decode("utf-8")
-                if query not in known_names:
-                    fail(f"unexpected refill batch query: {query}")
-                self.rows.append((query, line))
         self.artifact_dir.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(self.cache_dir, self.artifact_dir)
         print(f"LGZ {self.stage}: same-target batch queries={len(names)} "
-              f"index_cache_hit={self.provenance['index_cache_hit']}", flush=True)
+              f"raw_cache={'hit' if raw_hit else 'mapped'}", flush=True)
+        return True
+
+    def prepare_missing(self, missing, split_dir):
+        """Prefer the exact existing full batch; never compute it for a partial miss."""
+        by_query = {name: gap["chr"] for name, (gap, _side) in self.query_map.items()}
+        wanted = set(missing)
+        if wanted == set(by_query.values()) or not self._prepare(cache_only=True):
+            self.flank_records = [(name, seq) for name, seq in self.flank_records if by_query[name] in wanted]
+            self.query_map = {name: self.query_map[name] for name, _seq in self.flank_records}
+            self._prepare()
+        self.shards = {chrom: split_dir / str(n) for n, chrom in enumerate(missing)}
+        for path in self.shards.values():
+            path.touch()  # An actual mapped chromosome may have zero hits.
+        with (self.cache_dir / "result.paf").open("rb") as raw:
+            def chromosome(line):
+                return by_query[line.split(b"\t", 1)[0].decode("utf-8")]
+            # A split index can revisit the same chromosome. Append each run in
+            # mapper order, without keeping a handle per scaffold or a raw row list.
+            for chrom, lines in groupby((line for line in raw if line.strip()), chromosome):
+                if chrom in self.shards:
+                    with self.shards[chrom].open("ab") as shard:
+                        shard.writelines(lines)
+
+    def runner_for(self, chromosome):
+        def materialize(_query_fasta, paf_path, stage_dir):
+            shutil.move(self.shards[chromosome], paf_path)
+            self._write_provenance(stage_dir)
+        return materialize
 
     def __call__(self, query_fasta: Path, paf_path: Path, stage_dir: Path):
-        if self.rows is None:
+        if self.cache_dir is None:
             self._prepare()
         # Select from the original PAF stream, not query-grouped rows. With a
         # multi-part minimap2 index the original order is part1(q1,q1), then
@@ -200,10 +222,13 @@ class RefillBatchAlignment:
         expected = [name for name, _sequence in self.flank_records if name in selected]
         if len(names) != len(selected) or names != expected:
             fail("refill chromosome queries must retain original unique record order")
-        with paf_path.open("wb") as handle:
-            for query, line in self.rows:
-                if query in selected:
+        with (self.cache_dir / "result.paf").open("rb") as raw, paf_path.open("wb") as handle:
+            for line in raw:
+                if line.split(b"\t", 1)[0].decode("utf-8") in selected:
                     handle.write(line)
+        self._write_provenance(stage_dir)
+
+    def _write_provenance(self, stage_dir):
         for name in ("command.txt", "stdout.log", "stderr.log"):
             shutil.copyfile(self.cache_dir / name, stage_dir / name)
         (stage_dir / "batch_provenance.json").write_text(json.dumps(self.provenance, indent=2, sort_keys=True) + "\n")

@@ -102,7 +102,77 @@ Path(args[args.index('-o')+1]).write_text('\n'.join(rows)+'\n')
             self.assertEqual(hit, number == 2)
             self.assertTrue((path / "result.paf").is_file())
             if hit:
-                self.assertIsNone(batch.rows)
+                self.assertIsNone(batch.cache_dir)
+        self.assertEqual(len(self.calls()), 1)
+
+    def run_round(self, label, records, *, round_name="round1", members=None, reuse_sources=True):
+        from server.tools.lgz_core.step2_engine import run_refill_alignment
+        return run_refill_alignment(
+            self.root, self.root / label, label, "same-q1", list(records), records, [], self.donor,
+            [{"fasta_record_name": "donor"}] if members is None else members,
+            self.minimap, 2, round_name=round_name,
+            loaded_donor_records={"donor": "A" * 1000} if reuse_sources else None,
+        )
+
+    def test_step2_partial_resume_maps_only_missing_queries_and_uses_new_budget(self):
+        seq = "A" * 100 + "N" * 100 + "C" * 100
+        records = {"chr2": seq, "terminal": "N" * 100 + "C", "chr1": seq, "ungapped": "AC"}
+        with patch.dict(os.environ, {"FAKE_SPLIT_INDEX": "1", "GPM_RUN_THREADS": "1"}):
+            self.run_round("seed", {"chr1": seq})
+        with patch.dict(os.environ, {"FAKE_SPLIT_INDEX": "1", "GPM_RUN_THREADS": "4"}):
+            gaps, _, artifacts, _ = self.run_round("partial", records)
+        self.assertEqual(len(self.calls()), 2)
+        cmd = self.calls()[1]
+        available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+        self.assertEqual(int(cmd[cmd.index("-t") + 1]), min(4, available))
+        self.assertIn("-P", cmd)
+        self.assertNotIn("-d", cmd)
+        self.assertEqual(list(artifacts), ["chr2", "chr1"])
+        self.assertIn("missing_terminal_flank", [g["invalid_flank_reason"] for g in gaps])
+        partial = self.root / "partial/refill/round1"
+        raw = partial / "batch"
+        self.assertEqual(json.loads((raw / "provenance.json").read_bytes())["query_count"], 2)
+        self.assertEqual((raw / "flanks.fa").read_bytes(), (self.root / artifacts["chr2"]["query_relpath"]).read_bytes())
+        for chrom in artifacts:
+            paf = self.root / artifacts[chrom]["raw_relpath"]
+            sides = [line.split(b"\t")[0][-1:] for line in paf.read_bytes().splitlines()]
+            self.assertEqual(sides, [b"L", b"R", b"L", b"R"])
+        merged = (partial / "result.paf").read_bytes()
+        self.assertEqual(merged, b"".join((self.root / a["raw_relpath"]).read_bytes() for a in artifacts.values()))
+        self.run_round("all-hit", records)
+        self.assertEqual(len(self.calls()), 2)
+        self.assertFalse((self.root / "all-hit/refill/round1/batch").exists())
+        self.assertEqual(merged, (self.root / "all-hit/refill/round1/result.paf").read_bytes())
+
+    def test_step2_recreates_missing_leaf_from_complete_raw_batch_without_mapping(self):
+        seq = "A" * 100 + "N" * 100 + "C" * 100
+        records = {chrom: seq for chrom in ("chr2", "chr1", "chr3")}
+        with patch.dict(os.environ, {"FAKE_SPLIT_INDEX": "1"}):
+            _, _, cold, _ = self.run_round("cold", records)
+        key = Path(cold["chr1"]["raw_relpath"]).parent.name
+        shutil.rmtree(self.root / "grt/cache/step12/step2_refill_round1" / key)
+        _, _, restored, _ = self.run_round("restored", records)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(json.loads((self.root / "restored/refill/round1/batch/provenance.json").read_bytes())["query_count"], 6)
+        self.assertEqual((self.root / cold["chr1"]["raw_relpath"]).read_bytes(), (self.root / restored["chr1"]["raw_relpath"]).read_bytes())
+        self.assertEqual((self.root / "cold/refill/round1/result.paf").read_bytes(), (self.root / "restored/refill/round1/result.paf").read_bytes())
+
+    def test_step2_empty_round_skips_io_but_not_terminal_reason_or_independent_round2(self):
+        seq = "A" * 100 + "N" * 100 + "C" * 100
+        with patch("server.tools.lgz_core.step2_engine.read_fasta_allow_empty", side_effect=AssertionError("D0 parsed")):
+            for label, record, members, reason in [("terminal", "N" * 100 + "A", None, "no_valid_flank_queries"),
+                                                   ("no-gap", "ACGT", None, "no_valid_flank_queries"),
+                                                   ("no-donor", seq, [], "empty_donor_set")]:
+                gaps, candidates, artifacts, rejections = self.run_round(label, {"chr1": record}, members=members, reuse_sources=False)
+                self.assertEqual((candidates, artifacts, rejections), ([], {}, []))
+                if label == "terminal":
+                    self.assertEqual(gaps[0]["invalid_flank_reason"], "missing_terminal_flank")
+                folder = self.root / label / "refill/round1"
+                self.assertEqual([p.name for p in folder.iterdir()], ["status.json"])
+                self.assertEqual(json.loads((folder / "status.json").read_text())["reason"], reason)
+        self.assertFalse((self.root / "grt/cache").exists())
+        self.assertEqual(self.calls(), [])
+        self.run_round("terminal", {"chr1": seq}, round_name="round2")
         self.assertEqual(len(self.calls()), 1)
 
     def test_baseline_refill_requests_same_all_chain_policy_as_batch(self):
@@ -142,6 +212,41 @@ Path(args[args.index('-o')+1]).write_text('\n'.join(rows)+'\n')
 
 @unittest.skipUnless(shutil.which("minimap2"), "real minimap2 is not installed")
 class RealRefillContextTests(unittest.TestCase):
+    def test_real_partial_refill_matches_cold_batch_paf_candidates_and_rejections(self):
+        from server.tests.test_q0_admission import dna
+        from server.tools.lgz_core.step2_engine import run_refill_alignment
+        exe = shutil.which("minimap2")
+        tool = {"resolved": exe, "version": subprocess.check_output([exe, "--version"], text=True).strip()}
+        records, donors = {}, {}
+        for n, chrom in enumerate(("chrB", "chrA")):
+            left, right = dna(3000, 501+n), dna(3000, 601+n)
+            records[chrom] = left + "N" * 100 + right
+            # Two genuine competing donor contexts per chromosome.
+            for k in (1, 2):
+                donors[f"donor{n}_{k}"] = left + dna(400, 700+10*n+k) + right
+        members = [dict(fasta_record_name=k, member_id=k, dataset_name="ds", contig_name=k,
+                        source_start="1", source_end=str(len(seq)), orientation="+") for k, seq in donors.items()]
+        with tempfile.TemporaryDirectory() as tmp:
+            def run(workspace, label, query):
+                root = Path(tmp) / workspace
+                root.mkdir(exist_ok=True)
+                target = root / "d0.fa"
+                target.write_bytes(fasta_bytes(donors.items()))
+                donor = {"donor_set_id": "D0", "fasta_relpath": target.name, "fasta_sha256": sha256_file(target)}
+                _, candidates, _, rejections = run_refill_alignment(
+                    root, root / label, label, "q1", list(query), query, [], donor, members, tool, 2,
+                    loaded_donor_records=donors)
+                directory = root / label / "refill/round1"
+                count = json.loads((directory / "batch/provenance.json").read_bytes())["query_count"]
+                return count, (directory / "result.paf").read_bytes(), candidates, rejections
+            cold = run("all", "cold", records)
+            run("partial", "seed", {"chrA": records["chrA"]})
+            partial = run("partial", "resumed", records)
+            self.assertEqual((cold[0], partial[0]), (4, 2))
+            self.assertEqual(partial[1:], cold[1:])
+            self.assertEqual({r["source_contig"] for r in cold[2]}, set(donors))
+            self.assertTrue(any(r["reason"] == "anchors_on_different_donor_members" for r in cold[3]))
+
     def test_all_chains_retain_more_than_five_competing_full_source_contexts(self):
         from server.tests.test_q0_admission import dna
         with tempfile.TemporaryDirectory() as directory:

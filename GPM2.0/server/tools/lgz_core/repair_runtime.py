@@ -17,7 +17,7 @@ except ModuleNotFoundError:
 
 from .repair_common import *
 from .source_intervals import SourceAuthorization
-from .q0_publication import FREEZE, FREEZE_SCHEMA, SELECTION, row_hash, validate_prepared_q0
+from .q0_publication import FREEZE, FREEZE_SCHEMA, SELECTION, row_hash
 
 
 def publish_repair_metadata(
@@ -138,7 +138,7 @@ def publish_repair_metadata(
 
 
 
-def _verify_step1_sources(sources, rows, threads):
+def _verify_repair_sources(sources, rows, threads):
     # Check the already loaded strings, not the source files. Bound temporary
     # ASCII buffers per active thread even for a chromosome-sized contig.
     from hashlib import sha256
@@ -154,7 +154,7 @@ def _verify_step1_sources(sources, rows, threads):
             for start in range(0, len(sequence), 1 << 20):
                 digest.update(sequence[start:start + (1 << 20)].encode("ascii"))
             if digest.hexdigest() != row["sequence_sha256"]:
-                fail(f"Step1 original source differs from frozen sequence: {key}")
+                fail(f"LGZ repair original source differs from frozen sequence: {key}")
 
     slots = min(threads, len(rows))
     if slots < 2:
@@ -164,8 +164,8 @@ def _verify_step1_sources(sources, rows, threads):
             task.result()
 
 
-def _step1_freeze(root, stage_row, recipe, q0_rows, sources, threads):
-    """Consume the sealed inputs used by Step1, not the Step19 alignment tree or Dtel."""
+def _published_repair_freeze(root, stage_row, recipe, q0_rows, sources, threads):
+    """Consume the sealed inputs used by staged repair, not the Step19 alignment tree or Dtel."""
     checkpoint = json.loads(workspace_join(root, stage_row["checkpoint_relpath"]).read_bytes())
     freeze_path = workspace_join(root, FREEZE)
     payload = freeze_path.read_bytes()
@@ -173,20 +173,20 @@ def _step1_freeze(root, stage_row, recipe, q0_rows, sources, threads):
     if (checkpoint["status"] != "success" or checkpoint["stage"] != "donor_freeze"
             or checkpoint["recipe_id"] != recipe["recipe_id"] or checkpoint["donor_set_id"] != recipe["donor_set_id"]
             or outputs.get(FREEZE, outputs.get(freeze_path.relative_to(root).as_posix())) != sha256_bytes(payload)):
-        fail("Step1 requires the published donor freeze for this recipe")
+        fail("LGZ repair requires the published donor freeze for this recipe")
     frozen = json.loads(payload)
     if frozen["schema"] != FREEZE_SCHEMA or frozen["selection"] != SELECTION:
-        fail("unsupported Step1 donor freeze")
+        fail("unsupported LGZ repair donor freeze")
     # Immutable consumer inputs only. The per-version rows live in two mutable
     # registries: Q1/Q2 may already exist on resume, so bind only their Q0 rows.
     for name in (SELECTION, "metadata/grt_recipe.tsv", "metadata/grt_donor_sets.tsv",
                  "metadata/grt_donor_members.tsv", "metadata/grt_donor_fragments.tsv", "grt/q/q0.fa"):
         if sha256_file(workspace_join(root, name)) != frozen["artifacts"][name]:
-            fail(f"Step1 frozen input changed: {name}")
+            fail(f"LGZ repair frozen input changed: {name}")
     evidence = [r for r in read_tsv(workspace_join(root, "metadata/grt_evidence_registry.tsv"), EVIDENCE_FIELDS)
                 if r["stage"] == "q0_construction"]
     if row_hash(q0_rows, Q_SEGMENT_FIELDS) != frozen["q0_rows_sha256"] or row_hash(evidence, EVIDENCE_FIELDS) != frozen["q0_evidence_sha256"]:
-        fail("Step1 frozen Q0 segment or evidence rows changed")
+        fail("LGZ repair frozen Q0 segment or evidence rows changed")
     domains = {recipe["primary_dataset"], *json.loads(recipe["support_datasets_json"])}
     frozen_paths = {name: workspace_join(root, path) for name, path in frozen["source_fastas"].items()}
     current_paths = {r["dataset_name"]: workspace_join(root, r["fasta_relpath"])
@@ -194,12 +194,12 @@ def _step1_freeze(root, stage_row, recipe, q0_rows, sources, threads):
     if (set(current_paths) != domains or current_paths != frozen_paths
             or {(r["source"]["dataset"], r["source"]["contig"]) for r in frozen["sources"]}
                 != {key for key in sources if key[0] in domains}):
-        fail("Step1 original source inventory differs from frozen recipe")
-    _verify_step1_sources(sources, frozen["sources"], threads)
+        fail("LGZ repair original source inventory differs from frozen recipe")
+    _verify_repair_sources(sources, frozen["sources"], threads)
     return frozen
 
 
-def execution_context(args: argparse.Namespace, *, step1: bool = False) -> dict[str, object]:
+def execution_context(args: argparse.Namespace, *, load_q0: bool = True) -> dict[str, object]:
     server_dir = args.server_dir.resolve()
     package = read_single(workspace_join(server_dir, "metadata/package.tsv"))
     if (
@@ -222,19 +222,22 @@ def execution_context(args: argparse.Namespace, *, step1: bool = False) -> dict[
             "final_q_relpath",
         ],
     )
-    donor_set, donor_members, stage_row = verify_donor_freeze(server_dir, recipe, verify_fragments=not step1)
-    frozen_q0 = None if step1 else validate_prepared_q0(server_dir)
+    donor_set, donor_members, stage_row = verify_donor_freeze(server_dir, recipe, verify_fragments=False)
     sources = source_catalog(server_dir)
     all_q_rows = read_tsv(workspace_join(server_dir, "metadata/grt_q_segments.tsv"), Q_SEGMENT_FIELDS)
     q0_rows = [row for row in all_q_rows if row["q_version"] == "q0"]
-    if step1:
-        frozen_q0 = _step1_freeze(server_dir, stage_row, recipe, q0_rows, sources, execution_threads(args.threads))
+    if not q0_rows:
+        fail("LGZ repair requires a prepared q0 mapping")
+    frozen_q0 = _published_repair_freeze(
+        server_dir, stage_row, recipe, q0_rows, sources, execution_threads(getattr(args, "threads", 1))
+    )
     authorization = SourceAuthorization.load(server_dir, sources, frozen=frozen_q0)
     assignments = assignment_map(server_dir)
-    if not q0_rows or not (workspace_join(server_dir, "grt/q/q0.fa")).is_file():
-        fail("Step1 requires a prepared q0 mapping")
-    chromosome_order, q0_paths, q0_records = load_q_paths(server_dir, "q0", q0_rows, sources)
-    authorization.validate_paths(q0_paths)
+    q0_context = {}
+    if load_q0:
+        order, paths, records = load_q_paths(server_dir, "q0", q0_rows, sources)
+        authorization.validate_paths(paths)
+        q0_context = {"chromosome_order": order, "q0_paths": paths, "q0_records": records}
     tools = {
         "nucmer": executable_identity(args.nucmer),
         "delta-filter": executable_identity(args.delta_filter),
@@ -265,9 +268,7 @@ def execution_context(args: argparse.Namespace, *, step1: bool = False) -> dict[
         "source_authorization": authorization,
         "assignments": assignments,
         "q0_rows": q0_rows,
-        "chromosome_order": chromosome_order,
-        "q0_paths": q0_paths,
-        "q0_records": q0_records,
+        **q0_context,
         "tools": tools,
         "minimap": minimap,
         "q0_sha256": q0_digest,

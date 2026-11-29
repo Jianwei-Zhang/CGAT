@@ -1902,11 +1902,22 @@ else:
             before = (root / "mummer.log").read_text()
             checkpoint = server / "grt/checkpoints/step1.json"
             from server.tools.grt_core.stage_cache import completed_stage_result
-            completed_stage_result(server, "step1")
-            q1 = server / "grt/q/q1.fa"
-            q1.write_text(q1.read_text() + "\n")
+            def handoff():
+                return completed_stage_result(server, "step1", consumed_outputs=("grt/q/q1.fa",))
+            handoff()
+            with self.assertRaisesRegex(SystemExit, "different frozen source authorization"):
+                completed_stage_result(server, "step1", consumed_outputs=("grt/q/q1.fa",), source_authorization="other")
+            diagnostic = server / "grt/evidence/step1/mummer/alignments.tsv"
+            diagnostic.unlink()
+            handoff()  # Step2 does not replay producer-only diagnostics.
             with self.assertRaisesRegex(SystemExit, "checkpoint output is missing or changed"):
-                completed_stage_result(server, "step1")
+                completed_stage_result(server, "step1")  # The full producer audit still does.
+            for path in (server / "grt/q/q1.fa", server / "grt/evidence/step1/result.json"):
+                before_edit = path.read_bytes()
+                path.write_bytes(before_edit + b"\n")
+                with self.assertRaisesRegex(SystemExit, "checkpoint output is missing or changed"):
+                    handoff()
+                path.write_bytes(before_edit)
             checkpoint.unlink()
             with self.assertRaisesRegex(SystemExit, "cannot load completed step1 result"):
                 completed_stage_result(server, "step1")

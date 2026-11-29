@@ -24,11 +24,11 @@ class Step1HandoffTests(unittest.TestCase):
         self.assertEqual(prepared.returncode, 0, prepared.stderr)
         return root, truth
 
-    def context(self, root):
+    def context(self, root, *, load_q0=True):
         args = argparse.Namespace(server_dir=root, nucmer='nucmer', delta_filter='delta-filter',
                                   show_coords='show-coords', minimap2='minimap2', threads=2)
         with mock.patch.object(context, 'executable_identity', side_effect=lambda name: dict(resolved=name, version='fixture', sha256='0'*64)):
-            return context.execution_context(args, step1=True)
+            return context.execution_context(args, load_q0=load_q0)
 
     def test_consumes_only_step1_data_and_parses_each_input_assembly_once(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -39,13 +39,25 @@ class Step1HandoffTests(unittest.TestCase):
             def guard(p, *args, **kw):
                 self.assertFalse(any(p.is_relative_to(f) for f in forbidden), p)
                 return original(p, *args, **kw)
-            with mock.patch.object(Path, 'open', guard), mock.patch.object(context, 'validate_prepared_q0', side_effect=AssertionError('publication replay')), \
+            with mock.patch.object(Path, 'open', guard), mock.patch('server.tools.lgz_core.q0_publication.validate_prepared_q0', side_effect=AssertionError('publication replay')), \
                     mock.patch.object(stage_io, 'read_fasta', wraps=stage_io.read_fasta) as parses:
                 data = self.context(root)
             counts = Counter(call.args[0] for call in parses.call_args_list)
             for row in read_tsv(root/'metadata/datasets.tsv'):
                 self.assertEqual(counts[root/row['fasta_relpath']], 1)
             self.assertEqual(data['q0_records'], {'chr1': truth})
+
+    def test_step2_context_skips_q0_path_reconstruction_and_retains_frozen_occupancy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, _ = self.prepared(Path(tmp))
+            expected = self.context(root)['source_authorization']
+            with (mock.patch.object(context, 'load_q_paths', side_effect=AssertionError('Q0 reconstruction')),
+                  mock.patch('server.tools.lgz_core.q0_publication.validate_prepared_q0', side_effect=AssertionError('Q0 replay'))):
+                data = self.context(root, load_q0=False)
+            self.assertNotIn('q0_paths', data)
+            self.assertNotIn('q0_records', data)
+            self.assertEqual(data['source_authorization'].fingerprint, expected.fingerprint)
+            self.assertEqual(data['source_authorization'].q0_intervals, expected.q0_intervals)
 
     def test_mismatched_consumed_inputs_are_rejected_before_q1(self):
         with tempfile.TemporaryDirectory() as tmp:

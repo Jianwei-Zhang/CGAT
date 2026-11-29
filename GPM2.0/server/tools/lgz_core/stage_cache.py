@@ -16,6 +16,7 @@ try:
 except ModuleNotFoundError:
     from ..project_minimap import mapping_flags
 
+from dataclasses import dataclass
 import json
 import os
 import re
@@ -76,7 +77,7 @@ def checkpoint_result(
         return None
 
 
-def completed_stage_result(server_dir: Path, stage: str) -> dict[str, object]:
+def completed_stage_result(server_dir: Path, stage: str, *, consumed_outputs=None, source_authorization=None) -> dict[str, object]:
     """Load one completed stage without recomputing its producer fingerprint."""
     checkpoint_path = workspace_join(server_dir, f"grt/checkpoints/{stage}.json")
     try:
@@ -92,11 +93,25 @@ def completed_stage_result(server_dir: Path, stage: str) -> dict[str, object]:
         output_hashes = checkpoint.get("output_hashes")
         if not isinstance(output_hashes, dict) or not output_hashes:
             fail(f"{stage} checkpoint has no validated outputs")
-        for relpath, expected_hash in output_hashes.items():
-            path = workspace_join(server_dir, str(relpath))
-            if not path.is_file() or sha256_file(path) != expected_hash:
-                fail(f"{stage} checkpoint output is missing or changed: {relpath}")
+        if source_authorization is not None and checkpoint["fingerprint_payload"]["source_authorization"] != source_authorization:
+            fail(f"{stage} checkpoint belongs to a different frozen source authorization")
         result_path = workspace_join(server_dir, str(checkpoint["result_relpath"]))
+        if consumed_outputs is None:
+            required = output_hashes.items()
+        else:
+            # The result carries the source rows and accepted intervals. Other
+            # files (PAF, logs, diagnostics) belong to the producer's full audit.
+            logical_result = f"grt/evidence/{stage}/result.json"
+            if result_path != workspace_join(server_dir, logical_result):
+                fail(f"{stage} checkpoint points to an unexpected result")
+            required = []
+            for rel in (logical_result, *consumed_outputs):
+                physical = workspace_join(server_dir, rel).relative_to(server_dir).as_posix()
+                required.append((rel, output_hashes.get(rel, output_hashes.get(physical))))
+        for relpath, expected_hash in required:
+            path = workspace_join(server_dir, str(relpath))
+            if not expected_hash or not path.is_file() or sha256_file(path) != expected_hash:
+                fail(f"{stage} checkpoint output is missing or changed: {relpath}")
         result = json.loads(result_path.read_text(encoding="utf-8"))
         if not isinstance(result, dict):
             fail(f"{stage} result must be an object")
@@ -207,25 +222,16 @@ def run_minimap(
     if not paf_path.is_file():
         fail(f"minimap2 did not create the expected PAF: {paf_path}")
 
-def cached_chromosome_alignment(
-    server_dir: Path,
-    stage: str,
-    chromosome: str,
-    q_input_sha256: str,
-    q_chromosome_sha256: str,
-    q_segment_rows: list[dict[str, object]],
-    flank_records: list[tuple[str, str]],
-    query_map: dict[str, tuple[dict[str, object], str]],
-    donor_set: dict[str, str],
-    donor_has_records: bool,
-    target_lengths: dict[str, int],
-    minimap: dict[str, str],
-    parameters: dict[str, object],
-    threads: int,
-    cache_scope: str = "step1",
-    alignment_runner=None,
-) -> tuple[Path, bool, str]:
-    flank_payload = fasta_bytes(flank_records)
+@dataclass(frozen=True)
+class ChromosomeAlignmentPlan:
+    directory: Path
+    payload: dict
+    hit: bool
+
+
+def plan_chromosome_alignment(server_dir, stage, chromosome, q_input_sha256, q_chromosome_sha256,
+                              q_segment_rows, flank_records, query_map, donor_set, target_lengths,
+                              minimap, parameters, cache_scope):
     fingerprint_payload = {
         "workflow": WORKFLOW,
         "engine_version": ENGINE_VERSION,
@@ -234,7 +240,7 @@ def cached_chromosome_alignment(
         "q_source_sha256": q_input_sha256,
         "q_chromosome_sha256": q_chromosome_sha256,
         "q_segments_sha256": json_hash(q_segment_rows),
-        "flank_query_sha256": sha256_bytes(flank_payload),
+        "flank_query_sha256": sha256_bytes(fasta_bytes(flank_records)),
         "donor_set_id": donor_set["donor_set_id"],
         "donor_target_sha256": donor_set["fasta_sha256"],
         "tool": minimap,
@@ -260,17 +266,54 @@ def cached_chromosome_alignment(
                 )
             ):
                 try:
-                    parse_paf(cache_dir / "result.paf", query_map, target_lengths)
-                    return cache_dir, True, chromosome_key
+                    validate_paf(cache_dir / "result.paf", query_map, target_lengths)
+                    return ChromosomeAlignmentPlan(cache_dir, fingerprint_payload, True)
                 except SystemExit:
                     pass
         except (OSError, TypeError, ValueError, json.JSONDecodeError):
             pass
+    return ChromosomeAlignmentPlan(cache_dir, fingerprint_payload, False)
+
+
+def cached_chromosome_alignment(
+    server_dir: Path,
+    stage: str,
+    chromosome: str,
+    q_input_sha256: str,
+    q_chromosome_sha256: str,
+    q_segment_rows: list[dict[str, object]],
+    flank_records: list[tuple[str, str]],
+    query_map: dict[str, tuple[dict[str, object], str]],
+    donor_set: dict[str, str],
+    donor_has_records: bool,
+    target_lengths: dict[str, int],
+    minimap: dict[str, str],
+    parameters: dict[str, object],
+    threads: int,
+    cache_scope: str = "step1",
+    alignment_runner=None,
+) -> tuple[Path, bool, str]:
+    plan = plan_chromosome_alignment(server_dir, stage, chromosome, q_input_sha256, q_chromosome_sha256,
+                                     q_segment_rows, flank_records, query_map, donor_set, target_lengths,
+                                     minimap, parameters, cache_scope)
+    return materialize_chromosome_alignment(plan, server_dir, flank_records, query_map, donor_set,
+                                            donor_has_records, target_lengths, minimap, threads, alignment_runner)
+
+
+def materialize_chromosome_alignment(plan, server_dir, flank_records, query_map, donor_set, donor_has_records,
+                                     target_lengths, minimap, threads, alignment_runner=None):
+    cache_dir, fingerprint_payload = plan.directory, plan.payload
+    cache_parent, fingerprint = cache_dir.parent, cache_dir.name
+    chromosome_key = cache_parent.name
+    if plan.hit:
+        return cache_dir, True, chromosome_key
+    stage, chromosome = fingerprint_payload["stage"], fingerprint_payload["chr"]
+    parameters = fingerprint_payload["parameters"]
     cache_parent.mkdir(parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(prefix=f".{fingerprint}.", dir=cache_parent))
     try:
         flank_path = temporary / "flanks.fa"
-        flank_path.write_bytes(flank_payload)
+        flank_path.write_bytes(fasta_bytes(flank_records))
         paf_path = temporary / "result.paf"
         if flank_records and donor_has_records and alignment_runner is not None:
             alignment_runner(flank_path, paf_path, temporary)
@@ -294,7 +337,7 @@ def cached_chromosome_alignment(
             )
             (temporary / "stdout.log").write_text("", encoding="utf-8")
             (temporary / "stderr.log").write_text("", encoding="utf-8")
-        parse_paf(paf_path, query_map, target_lengths)
+        validate_paf(paf_path, query_map, target_lengths)
         output_names = ["flanks.fa", "result.paf", "command.txt", "stdout.log", "stderr.log"]
         if (temporary / "batch_provenance.json").is_file():
             output_names.append("batch_provenance.json")

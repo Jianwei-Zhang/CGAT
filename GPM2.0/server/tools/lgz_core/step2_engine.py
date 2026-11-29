@@ -12,6 +12,7 @@ from .repair_common import *
 from .source_intervals import SourceAuthorization, attach_authorizations
 from .structural_support import OverlapSupport, ReferenceSupport, POLICY as SOURCE_SUPPORT_POLICY
 from .refill_batch import RefillBatchAlignment
+from .stage_cache import materialize_chromosome_alignment, plan_chromosome_alignment
 from .repair_mummer import (
     collect_mummer,
     lgz_mummer_parameters,
@@ -124,6 +125,8 @@ def write_refill_projection(
     q_rows: list[dict[str, object]],
     flank_records: list[tuple[str, str]],
     query_map: dict[str, tuple[dict[str, object], str]],
+    *,
+    chromosome_sha256: str | None = None,
 ) -> Path:
     """Freeze the real pre-edit path used by these flank queries, not q1/q2."""
     queries = {}
@@ -138,7 +141,7 @@ def write_refill_projection(
         "schema_version": "grt_refill_flank_projection_v1",
         "chr": chromosome,
         "query_sha256": sha256_file(destination / "flanks.fa"),
-        "q_chromosome_sha256": sha256_bytes(sequence.encode("ascii")),
+        "q_chromosome_sha256": chromosome_sha256 or sha256_bytes(sequence.encode("ascii")),
         "q_length": len(sequence),
         "queries": queries,
         "working_q_rows": q_rows,
@@ -161,6 +164,7 @@ def run_refill_alignment(
     minimap: dict[str, str],
     threads: int,
     *,
+    loaded_donor_records: dict[str, str] | None = None,
     round_name: str = "round1",
     max_fill_length: int = REFILL_MAX_LENGTH,
     execution_profile: str = DEFAULT_EXECUTION_PROFILE,
@@ -174,7 +178,17 @@ def run_refill_alignment(
     flank_records, gaps, query_map = build_flanks(
         working_q_version, chromosome_order, records
     )
-    donor_records = dict(read_fasta_allow_empty(workspace_join(server_dir, donor_set["fasta_relpath"])))
+    round_dir = temporary / "refill" / round_name
+    round_dir.mkdir(parents=True, exist_ok=True)
+    if not flank_records or not donor_members:
+        reason = "no_valid_flank_queries" if not flank_records else "empty_donor_set"
+        (round_dir / "status.json").write_text(canonical_json({
+            "status": "skipped", "reason": reason, "gaps": len(gaps), "queries": len(flank_records),
+        }) + "\n", encoding="utf-8")
+        print(f"LGZ step2 refill {round_name}: skipped ({reason}, gaps={len(gaps)})", flush=True)
+        return gaps, [], {}, []
+    donor_records = (loaded_donor_records if loaded_donor_records is not None else
+                     dict(read_fasta_allow_empty(workspace_join(server_dir, donor_set["fasta_relpath"]))))
     members_by_record = {row["fasta_record_name"]: row for row in donor_members}
     target_lengths = {name: len(sequence) for name, sequence in donor_records.items()}
     parameters = {
@@ -193,75 +207,59 @@ def run_refill_alignment(
     }
     artifact_identities: dict[str, dict[str, str]] = {}
     paf_rows: list[dict[str, object]] = []
-    paf_parts: list[bytes] = []
-    batch = (RefillBatchAlignment(
-        server_dir, f"step2_refill_{round_name}", donor_set, minimap, threads,
-        flank_records, query_map, target_lengths,
-        temporary / "refill" / round_name / "batch",
-    ) if execution_profile == "optimized" else None)
+    flanks_by_chr = defaultdict(list)
+    rows_by_chr = defaultdict(list)
+    for name, sequence in flank_records:
+        flanks_by_chr[query_map[name][0]["chr"]].append((name, sequence))
+    for row in internal_q_rows:
+        rows_by_chr[row["chr"]].append(row)
+    stage = f"step2_refill_{round_name}"
+    plans = {}
     for chromosome in chromosome_order:
-        chromosome_flanks = [
-            (name, sequence)
-            for name, sequence in flank_records
-            if query_map[name][0]["chr"] == chromosome
-        ]
-        chromosome_query_map = {name: query_map[name] for name, _sequence in chromosome_flanks}
-        chromosome_rows = [row for row in internal_q_rows if row["chr"] == chromosome]
-        cache_dir, cache_hit, chromosome_key = cached_chromosome_alignment(
-            server_dir,
-            f"step2_refill_{round_name}",
-            chromosome,
-            q_source_sha256,
-            sha256_bytes(records[chromosome].encode("ascii")),
-            chromosome_rows,
-            chromosome_flanks,
-            chromosome_query_map,
-            donor_set,
-            bool(donor_records),
-            target_lengths,
-            minimap,
-            parameters,
-            threads,
-            cache_scope="step12",
-            alignment_runner=batch,
+        flanks = flanks_by_chr.get(chromosome)
+        if not flanks:
+            continue
+        query_subset = {name: query_map[name] for name, _seq in flanks}
+        plan = plan_chromosome_alignment(
+            server_dir, stage, chromosome, q_source_sha256, sha256_bytes(records[chromosome].encode("ascii")),
+            rows_by_chr[chromosome], flanks, query_subset, donor_set, target_lengths, minimap, parameters, "step12",
         )
-        print(
-            f"LGZ step2 refill {round_name} {chromosome}: "
-            f"{'cache hit' if cache_hit else 'computed'}"
-        )
-        destination = temporary / "refill" / round_name / "by_chr" / chromosome_key
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(cache_dir, destination)
-        projection = write_refill_projection(
-            destination, chromosome, records[chromosome], chromosome_rows,
-            chromosome_flanks, chromosome_query_map,
-        )
-        paf = destination / "result.paf"
-        paf_parts.append(paf.read_bytes())
-        paf_rows.extend(parse_paf(paf, chromosome_query_map, target_lengths))
-        artifact_identities[chromosome] = {
-            "query_relpath": (
-                f"{artifact_relpath}/refill/{round_name}/by_chr/"
-                f"{chromosome_key}/flanks.fa"
-            ),
-            "query_sha256": sha256_file(destination / "flanks.fa"),
-            "raw_relpath": (
-                f"{artifact_relpath}/refill/{round_name}/by_chr/"
-                f"{chromosome_key}/result.paf"
-            ),
-            "raw_sha256": sha256_file(paf),
-            "flank_projection_relpath": (
-                f"{artifact_relpath}/refill/{round_name}/by_chr/"
-                f"{chromosome_key}/flank_projection.json"
-            ),
-            "flank_projection_sha256": sha256_file(projection),
-        }
-    (temporary / "refill" / round_name / "flanks.fa").write_bytes(
-        fasta_bytes(flank_records)
-    )
-    (temporary / "refill" / round_name / "result.paf").write_bytes(
-        b"".join(paf_parts)
-    )
+        plans[chromosome] = (plan, query_subset)
+    missing = [chrom for chrom, (plan, _) in plans.items() if not plan.hit]
+    print(f"LGZ step2 refill {round_name}: {len(plans) - len(missing)}/{len(plans)} active chromosomes cached", flush=True)
+    with tempfile.TemporaryDirectory(dir=round_dir, prefix=".split-") as split, (round_dir / "result.paf").open("wb") as merged:
+        batch = None
+        if missing and execution_profile == "optimized":
+            batch = RefillBatchAlignment(server_dir, stage, donor_set, minimap, threads,
+                                         flank_records, query_map, target_lengths, round_dir / "batch")
+            batch.prepare_missing(missing, Path(split))
+        for chromosome, (plan, query_subset) in plans.items():
+            flanks = flanks_by_chr[chromosome]
+            cache_dir, cache_hit, chromosome_key = materialize_chromosome_alignment(
+                plan, server_dir, flanks, query_subset, donor_set, True, target_lengths, minimap, threads,
+                alignment_runner=batch.runner_for(chromosome) if batch is not None and not plan.hit else None,
+            )
+            print(f"LGZ step2 refill {round_name} {chromosome}: {'cache hit' if cache_hit else 'computed'}")
+            destination = round_dir / "by_chr" / chromosome_key
+            shutil.copytree(cache_dir, destination)
+            projection = write_refill_projection(
+                destination, chromosome, records[chromosome], rows_by_chr[chromosome], flanks, query_subset,
+                chromosome_sha256=plan.payload["q_chromosome_sha256"],
+            )
+            paf = destination / "result.paf"
+            with paf.open("rb") as raw:
+                shutil.copyfileobj(raw, merged)
+            paf_rows.extend(iter_paf(paf, query_subset, target_lengths))
+            prefix = f"{artifact_relpath}/refill/{round_name}/by_chr/{chromosome_key}"
+            artifact_identities[chromosome] = {
+                "query_relpath": f"{prefix}/flanks.fa",
+                "query_sha256": plan.payload["flank_query_sha256"],
+                "raw_relpath": f"{prefix}/result.paf",
+                "raw_sha256": sha256_file(paf),
+                "flank_projection_relpath": f"{prefix}/flank_projection.json",
+                "flank_projection_sha256": sha256_file(projection),
+            }
+    write_fasta(round_dir / "flanks.fa", flank_records)
     candidates, rejections = build_candidates(
         "step2", paf_rows, gaps, members_by_record, donor_records,
         max_fill_length=max_fill_length,
@@ -891,6 +889,7 @@ def run_step2(
     temporary = Path(tempfile.mkdtemp(prefix=".step2.", dir=artifact_dir.parent))
     q_output_temporary = workspace_join(server_dir, f"grt/q/.q2.fa.tmp.{os.getpid()}")
     try:
+        donor_records = {r["fasta_record_name"]: sources[r["dataset_name"], r["contig_name"]] for r in donor_members}
         alignments, mummer_identities, _tasks = collect_mummer(
             server_dir,
             temporary,
@@ -904,6 +903,7 @@ def run_step2(
             donor_members,
             tools,
             threads,
+            loaded_target_records=donor_records,
             mummer_scope=mummer_scope,
             execution_profile=execution_profile,
         )
@@ -1025,6 +1025,7 @@ def run_step2(
             minimap,
             threads,
             round_name="round1",
+            loaded_donor_records=donor_records,
             max_fill_length=refill_max_length,
             execution_profile=execution_profile,
         )
@@ -1137,6 +1138,7 @@ def run_step2(
             minimap,
             threads,
             round_name="round2",
+            loaded_donor_records=donor_records,
             max_fill_length=refill_max_length,
             execution_profile=execution_profile,
         )
@@ -1887,15 +1889,22 @@ def reconcile_step1_events_with_step2(
 
 
 def execute_step2(args: argparse.Namespace) -> dict[str, object]:
-    context = execution_context(args)
+    context = execution_context(args, load_q0=False)
     server_dir = context["server_dir"]
-    step1 = completed_stage_result(server_dir, "step1")
+    step1 = completed_stage_result(
+        server_dir, "step1", consumed_outputs=("grt/q/q1.fa",),
+        source_authorization=context["source_authorization"].fingerprint,
+    )
     if (
         step1.get("engine_version") != ENGINE_VERSION
         or step1.get("engine_sha256") != ENGINE_SHA256
     ):
         fail("Step1 was produced by a different staged engine; rerun Step1 first")
-    _, q1_paths, q1_records = load_q_paths(
+    if (step1["q_input_sha256"] != context["q0_sha256"]
+            or step1["donor_set_id"] != context["donor_set"]["donor_set_id"]
+            or step1["target_sha256"] != context["donor_set"]["fasta_sha256"]):
+        fail("Step1 does not belong to this frozen Q0/D0 generation")
+    chromosome_order, q1_paths, q1_records = load_q_paths(
         server_dir, "q1", step1["q_rows"], context["sources"]
     )
     step2_consumed = [
@@ -1905,7 +1914,7 @@ def execute_step2(args: argparse.Namespace) -> dict[str, object]:
     step2, _step2_cached = run_step2(
         server_dir,
         context["run_id"],
-        context["chromosome_order"],
+        chromosome_order,
         q1_paths,
         q1_records,
         step1["q_rows"],

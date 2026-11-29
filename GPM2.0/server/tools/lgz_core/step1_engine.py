@@ -1577,7 +1577,7 @@ def build_step1_structural_events(
 
 
 def execute_step1(args: argparse.Namespace) -> dict[str, object]:
-    context = execution_context(args, step1=True)
+    context = execution_context(args)
     step1, _step1_cached = run_step1(
         context["server_dir"],
         context["run_id"],

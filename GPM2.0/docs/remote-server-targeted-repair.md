@@ -233,3 +233,12 @@ self 并发的结论。同类 self 的完整峰值、规模和余量可以支持
 `validation/by_chr/<key>/command.txt` 标注 `skipped: no eligible patch flanks` 时，该染色体没有派发 minimap2，不应期待 `target.fa`、PAF 或该验证的缓存。验证前即被拒绝的候选保留原拒绝原因及真实 MUMmer 证据；已有 flank 的候选仍按候选 ID、左右端、原命中排序规则选优。此项不改变 MUMmer 分块和线程分配。
 
 与 `eedb58e6` 的本地受控对照：独立 bridge/clone 样本使用 MUMmer 4.0.1、minimap2 2.31-r1302（12 个候选，接受 1 个）；固定 flank 命中的样本接受 1 个候选。两例的 Q1 字节、候选判决、拒绝原因、策略和获用供体区间相同。事件和最终路径片段 ID 绑定修复引擎版本，不用它们跨版本比对判决。此结果不是生产项目耗时数据。
+
+### Step2（Q1 → Q2）：怎样判断 refill 是否在重复计算
+
+- Step2 读取本代普通供体冻结记录、Step1 已发布的 `result.json` 和 Q1。Q1 路径与源序列仍须一致，Q0 已占用区间与 Step1 接受的区间仍生效。进入 Step2 不重放上游比对、不重建 Q0 路径、不重新审计 Step1 的全部 PAF 和日志；完整审计入口保留。gap-screen 的 MUMmer 在判断 Q1 是否与 Q0 相同时仍会读取 Q0 FASTA。
+- 每一轮先列出有有效 flank 的染色体并查询其缓存。日志 `N/M active chromosomes cached` 的分母只含有查询的染色体。全命中不启动 mapper；部分命中优先从已有的同身份完整原始 PAF 提取缺项。没有完整原始批时，只把缺失染色体的 flank 按原顺序交给一个使用本次有效 `-t` 的 minimap2。`raw_cache=hit` 表示复用已完成批，`raw_cache=mapped` 才表示本次实际运行了 mapper。批次的 `flanks.fa` 和 `provenance.json` 反映实际查询范围，不把部分批伪装成全量批。
+- `refill/round{1,2}/status.json` 的 `skipped` 仅表示该轮无有效 flank 或 D0 为空，不是所有 gap 均已修复。末端单侧缺失等原因保留；过滤可能产生新 gap，第二轮根据过滤后的路径独立决定是否运行。没有查询的染色体不生成虚拟 PAF；**做了比对但确实零命中**的染色体保留空 PAF。分块索引每次回访同一染色体的行按原次序追加，最后按 Q1 染色体顺序汇总。
+- 不修改 `-P`、候选配对和拒绝规则，也不改变 MUMmer 并发。恢复时复用有效的数值比对缓存，但新旧引擎的阶段决策回执不能互相冒用。
+
+本地与 `8db2746d` 的两组同输入对照，分别从各自版本的 Step1 开始：固定命中的样本得到相同 Q2，保留一次纠错被一次已接受回填替代的关系；真实 MUMmer/minimap2 的 bridge/clone 样本同样得到相同 Q2，两版均没有 Step2 回填候选。另用真实 minimap2 和两条染色体、四个竞争供体测试非空回填：冷跑提交四条 flank，复用一条染色体后只提交两条；汇总 PAF 字节、候选和拒绝项相同。这些是受控等价及工作量证据，不是集群用时。
