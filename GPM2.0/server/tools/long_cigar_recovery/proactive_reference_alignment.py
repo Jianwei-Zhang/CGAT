@@ -115,10 +115,17 @@ def experiment(args, *, prepared_workspace=None, admit_output=True, resume_ident
     report.update(oc.pilot.quality.assignment_identity(assignment_limits))
     try:
         catalog = pp.scan_query(args.query)
-        plan = pp.make_plan(catalog)
+        reference_windows = prepared_workspace is not None and getattr(args, "approximate_initial_reference", False)
+        if reference_windows:
+            catalog = catalog.with_reference_windows(True)
+            plan = pp.make_plan(catalog, pp.WindowPolicy(ap.CORE_BASES, ap.CONTEXT_BASES))
+        else:
+            plan = pp.make_plan(catalog)
         cache.bind("query", query_identity(catalog))
         policy = {"target": str(args.target), "threads": args.threads,
                   "window": plan["window_policy"], "threshold": plan["risk_threshold"]}
+        if reference_windows:
+            policy["initial_reference_window_min_bp"] = pp.INITIAL_REFERENCE_WINDOW_MIN_BP
         fraction = getattr(args,"minimap_filter",None)
         if fraction is not None:
             policy["minimap_filter"] = mo.seed_fraction(fraction)
@@ -147,11 +154,10 @@ def experiment(args, *, prepared_workspace=None, admit_output=True, resume_ident
         if prepared_workspace is not None:
             native_args.timeout = None  # Preserve the original Server native command's unlimited wall time.
         ordinary_budget = oc.automatic_budget()
-        ordinary_probe = oc.pilot.plan(ordinary_budget.reference_bases,
-            [{"name": r.name, "length": r.length} for r in catalog.records],
-            explicit_filter=fraction, budget=ordinary_budget)
+        ordinary_lengths = catalog.ordinary_lengths()
         ordinary_requested = (prepared_workspace is not None and getattr(args, "adaptive_ordinary", False)
-                              and ordinary_probe["enabled"])
+            and bool(ordinary_lengths) and oc.pilot.plan(ordinary_budget.reference_bases, ordinary_lengths,
+                explicit_filter=fraction, budget=ordinary_budget)["enabled"])
         def normal_native():
             if execution_tool is not None:
                 raise wa.ExperimentError("cross-tool continuation cannot restart a whole native mapping")
@@ -194,15 +200,12 @@ def experiment(args, *, prepared_workspace=None, admit_output=True, resume_ident
             return bundle
         target = cache.store(args.target, root / "target.bases", "target-store")
         try:
-            ordinary_plan = oc.pilot.plan(sum(r["length"] for r in target.records.values()),
-                [{"name": r.name, "length": r.length} for r in catalog.records],
-                explicit_filter=fraction, budget=ordinary_budget)
-            ordinary_enabled = ordinary_requested and ordinary_plan["enabled"]
+            ordinary_enabled = ordinary_requested and oc.pilot.plan(sum(r["length"] for r in target.records.values()),
+                ordinary_lengths, explicit_filter=fraction, budget=ordinary_budget)["enabled"]
             if not plan["long_queries"] and not ordinary_enabled:
                 return normal_native()
             report["reference"] = target.identity
-            approximate = (bool(plan["long_queries"]) and prepared_workspace is not None
-                           and getattr(args, "approximate_initial_reference", False))
+            approximate = bool(plan["long_queries"]) and reference_windows
             ordinary_only = not plan["long_queries"] and ordinary_enabled
             approximate = approximate or ordinary_only
             ordinary_enabled = ordinary_enabled and approximate

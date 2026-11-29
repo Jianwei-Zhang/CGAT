@@ -215,6 +215,21 @@ class AutomaticOrdinaryServerTests(unittest.TestCase):
                 resumed=sa.run_reference(args,runtime_root=runtime)
             self.assertTrue(resumed["attempt_reused"])
 
+    def test_performance_windows_are_excluded_from_ordinary_calibration_and_units(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runtime, args = self.fixture(Path(directory), mixed=True)
+            with (self.controls(), patch.object(pp, "MAX_OPERATION", (1 << 28) - 1),
+                  patch.object(rp, "PROACTIVE_QUERY_LIMIT", (1 << 28) - 1),
+                  patch.object(pp, "INITIAL_REFERENCE_WINDOW_MIN_BP", 90_000)):
+                first = sa.run_reference(args, runtime_root=runtime)
+                path = Path(first["attempt"]) / "selective/proactive-candidate.json"
+                report = pr.read_json(path)
+                self.assertEqual(first["approximate_query_part_cells"], 2)
+                planned = report["ordinary_adaptive"]["identity"]["plan"]["ordinary_records"]
+                self.assertEqual([r["name"] for r in planned], report["plan"]["native_queries"])
+                self.assertEqual(len(planned), 40)
+                self.assertEqual(report["combination"]["original_cells"], 42)
+
     def test_small_ordinary_input_stays_on_original_native_fast_path(self):
         with tempfile.TemporaryDirectory() as directory:
             runtime,args=self.fixture(Path(directory));args.query.write_bytes(b">small\n"+b"ACGT"*1000+b"\n")

@@ -57,6 +57,24 @@ class AutomaticServerTests(old.RealResumeTests):
             self.assertEqual(resumed["cache_reused"]["long_cells"], 2)
             self.assertEqual((args.run_dir / "result.paf").read_bytes(), data)
 
+    def test_performance_route_publishes_and_resumes_below_packed_limit(self):
+        # Use the real Server / mapper with a scaled performance threshold only.
+        with tempfile.TemporaryDirectory() as directory:
+            runtime, args = self.automatic_fixture(Path(directory))
+            with (self.automatic_controls(), patch.object(old.pp, "MAX_OPERATION", (1 << 28) - 1),
+                  patch.object(old.rp, "PROACTIVE_QUERY_LIMIT", (1 << 28) - 1),
+                  patch.object(old.pp, "INITIAL_REFERENCE_WINDOW_MIN_BP", 90_000)):
+                first = sa.run_reference(args, runtime_root=runtime)
+                self.assertTrue(first["result_published"])
+                self.assertEqual(first["approximate_query_part_cells"], 2)
+                plan = json.loads((Path(first["attempt"]) / "selective/routing-plan.json").read_text())
+                self.assertEqual(plan["native_queries"], ["short"])
+                self.assertEqual(plan["long_queries"], ["long1", "long2"])
+                with patch.object(wa, "run_command", side_effect=AssertionError("completed mapping repeated")):
+                    resumed = sa.run_reference(args, runtime_root=runtime)
+                self.assertTrue(resumed["result_published"])
+                self.assertEqual(resumed["cache_reused"]["long_cells"], 2)
+
     def interrupted(self, stage):
         with tempfile.TemporaryDirectory() as directory:
             runtime, args = self.automatic_fixture(Path(directory))

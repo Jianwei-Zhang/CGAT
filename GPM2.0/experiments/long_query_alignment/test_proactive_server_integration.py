@@ -74,6 +74,7 @@ class ProactiveServerIntegrationTests(unittest.TestCase):
             def plan(catalog,policy=None): return make_plan(catalog,policy or pp.WindowPolicy(20000,4000))
             with patch.dict(os.environ,{"PATH":str(Path(self.mm).parent)+os.pathsep+os.environ["PATH"]}), \
                     patch.object(pp,"MAX_OPERATION",64000),patch.object(rp,"PROACTIVE_QUERY_LIMIT",64000), \
+                    patch.object(sa.ap,"CORE_BASES",20000),patch.object(sa.ap,"CONTEXT_BASES",4000), \
                     patch.object(pp,"make_plan",side_effect=plan),patch.object(wa,"run_command",wraps=wa.run_command) as commands,redirect_stderr(io.StringIO()):
                 if mode=="native":
                     # No helper lookup on the all-normal path, even in an enabled package.
@@ -96,6 +97,13 @@ class ProactiveServerIntegrationTests(unittest.TestCase):
                 admission=json.loads((attempt/"recovery-admission.json").read_bytes())
                 self.assertEqual(admission["no_candidate_cells"],1)
                 self.assertEqual(admission["recovered_cells"],0)
+            elif packaged:
+                # The shipped Server publishes projected windows, not legacy native confidence.
+                self.assertEqual(report["approximate_query_part_cells"], 1)
+                self.assertFalse(report["recovered_native_confidence_published"])
+                fields = [line.split(b"\t") for line in (run/"result.paf").read_bytes().splitlines()]
+                self.assertEqual({r[0] for r in fields}, {b"short", b"long"})
+                self.assertEqual({r[11] for r in fields if r[0] == b"long"}, {b"255"})
             elif mode=="mixed":
                 self.assertTrue(report["recovered_native_confidence_published"])
                 admission=json.loads((attempt/"recovery-admission.json").read_bytes())

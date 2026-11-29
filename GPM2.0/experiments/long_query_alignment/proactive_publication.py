@@ -129,8 +129,13 @@ def admit(report, root, *, bundle, ordinary_catalog=None):
             "routing catalog/plan/source/threshold changed")
     records = catalog["records"]
     names = [r["name"] for r in records]
-    ordinary = [r["name"] for r in records if r["length"] <= pp.MAX_OPERATION]
-    long_names = [r["name"] for r in records if r["length"] > pp.MAX_OPERATION]
+    reference_windows = "initial_reference_window_min_bp" in plan
+    if reference_windows:
+        require(approximate and plan["initial_reference_window_min_bp"] == pp.INITIAL_REFERENCE_WINDOW_MIN_BP,
+                "initial-reference window policy changed")
+    ordinary, long_names = [], []
+    for record in records:
+        (long_names if pp.window_query(record["length"], reference_windows) else ordinary).append(record["name"])
     require(names and len(names) == len(set(names)) and long_names == plan["long_queries"]
             and ordinary == plan["native_queries"] and (bool(long_names) or ordinary_only and bool(ordinary)), "proactive query routing changed")
     require(groups["all_original_records_accounted"] is True and groups["original_sequence_order"] == names,
@@ -159,6 +164,7 @@ def admit(report, root, *, bundle, ordinary_catalog=None):
         if report.get("ordinary_adaptive") is not None:
             require(report.get("minimap_filter") is None, "explicit filter cannot be replaced by automatic policy")
             current_catalog = ordinary_catalog if ordinary_catalog is not None else pp.scan_query(catalog["source"])
+            current_catalog = current_catalog.with_reference_windows(reference_windows)
             current_catalog.require_unchanged()
             require(current_catalog.source == catalog["source"]
                     and current_catalog.source_sha256 == catalog["source_sha256"]

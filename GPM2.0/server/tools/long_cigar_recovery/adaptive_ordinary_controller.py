@@ -49,7 +49,7 @@ def execute(root, catalog, index, tool, args, *, budget=None,
     def progress(message):
         if not readonly and getattr(args, "report_progress", False):
             print("CGAT automatic ordinary: " + message, file=sys.stderr, flush=True)
-    records = [{"name": r.name, "length": r.length} for r in catalog.records]
+    records = catalog.ordinary_lengths()
     reference_bases = sum(r["length"] for part in index["parts"] for r in part["records"])
     plan = pilot.plan(reference_bases, records, explicit_filter=getattr(args, "minimap_filter", None), budget=budget)
     if not plan["enabled"]:

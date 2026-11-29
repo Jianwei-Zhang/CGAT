@@ -381,15 +381,13 @@ Newly added datasets inherit the prepared filter and saved batch setting.
 
 ### Ultra-long initial-reference alignments
 
-Initial-reference `asm10` mapping inspects query lengths before mapping. Ordinary
-queries keep the native minimap2 path; queries longer than 268,435,455 bases use
-overlapping windows, original-coordinate reconstruction and checked candidate/
-confidence evidence. The whole batch is not deliberately run until it crashes,
-and ordinary queries are not split. No FASTA splitting or user configuration is
-needed. The installed minimap2 executable is never patched or replaced.
+For initial-reference `asm10` mapping, the Server keeps queries shorter than **100,000,000 bp** whole.
+At or above that length it uses 5 Mb window cores with 100 kb of context, regardless of reference size.
+It projects the alignments back onto the original query coordinates and keeps the whole-record review
+for ambiguous results. This is a performance threshold, separate from the 268,435,455-base packed-CIGAR
+operation limit. It does not change self, assembly-to-assembly or Q0 supplementary mapping or require a new option.
 
-Long-query handling requires minimap2 `2.31-r1302`. For ultra-long queries, the prepared Server uses
-5 Mb window cores with 100 kb of context regardless of total reference length, with whole-record checks and limited risk review;
+Long-query handling requires minimap2 `2.31-r1302`;
 this route supports Linux ARM64 without the x86 companion. The legacy confidence
 reconstruction route still requires the bundled companion for the host architecture (Linux x86_64 or ARM64, glibc 2.17).
 Ordinary mapping does not require that companion. Unsupported recovery fails explicitly

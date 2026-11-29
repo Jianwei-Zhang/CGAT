@@ -143,7 +143,7 @@ def plan_units(records, pilot_names, selected_filter, *, default_below=0,
 
 def materialize_units(catalog, plan, root, *, ordinals=None):
     """Plain FASTA uses byte extents; gzip is streamed at most ONCE for all units."""
-    records = [{"name": r.name, "length": r.length} for r in catalog.records]
+    records = catalog.ordinary_lengths()
     expected = plan_units(records, plan["pilot_names"], plan["selected_filter"],
         default_below=plan["default_below"], unit_bases=plan["unit_bases"], max_records=plan["max_records"])
     if plan != expected:raise wa.ExperimentError("ordinary unit plan changed")
@@ -490,7 +490,7 @@ def adopt_calibration(root, catalog, query, index, tool, *, assignment_coverage=
     limits = pilot.quality.assignment_limits(assignment_coverage)
     if identity.get("assignment_coverage", .60) != limits.assignment_coverage:
         raise wa.ExperimentError("completed calibration assignment threshold differs from current project")
-    records = [{"name": r.name, "length": r.length} for r in catalog.records]
+    records = catalog.ordinary_lengths()
     plan = pilot.plan(identity["plan"]["reference_bases"], records, budget=pilot.Budget(**identity["budget"]))
     if plan != identity["plan"]:raise wa.ExperimentError("calibration does not describe this ordinary workload")
     full = {r.name: r for r in catalog.records}

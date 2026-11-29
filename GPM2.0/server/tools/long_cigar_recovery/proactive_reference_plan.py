@@ -21,7 +21,7 @@ except ModuleNotFoundError:
 
 import argparse
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import gzip
 import hashlib
 import io
@@ -34,6 +34,7 @@ import tempfile
 import windowed_alignment as wa
 
 MAX_OPERATION = (1 << 28) - 1
+INITIAL_REFERENCE_WINDOW_MIN_BP = 100_000_000
 MAX_COORDINATE = (1 << 31) - 1
 CHUNK = 1024 * 1024
 MAX_RECORDS = 1_000_000
@@ -91,6 +92,10 @@ class Record:
     sha256: str
 
 
+def window_query(length, initial_reference_windows):
+    return length > MAX_OPERATION or (initial_reference_windows and length >= INITIAL_REFERENCE_WINDOW_MIN_BP)
+
+
 @dataclass(frozen=True)
 class Catalog:
     source: str
@@ -100,6 +105,14 @@ class Catalog:
     decoded_bytes: int
     physical_bytes_read: int
     records: tuple[Record, ...]
+    initial_reference_windows: bool = False
+
+    def with_reference_windows(self, enabled):
+        return replace(self, initial_reference_windows=enabled)
+
+    def ordinary_lengths(self):
+        return [{"name": r.name, "length": r.length} for r in self.records
+                if not window_query(r.length, self.initial_reference_windows)]
 
     def require_unchanged(self):
         current = fingerprint(self.source)
@@ -195,7 +208,7 @@ def make_plan(catalog, policy=WindowPolicy()):
     policy.validate()
     rows = []
     for record in catalog.records:
-        special = record.length > MAX_OPERATION
+        special = window_query(record.length, catalog.initial_reference_windows)
         rows.append({"ordinal": record.ordinal, "query": record.name, "length": record.length,
                      "route": "long_query" if special else "native",
                      "work": window_work(record.length, policy) if special else
@@ -209,6 +222,7 @@ def make_plan(catalog, policy=WindowPolicy()):
             "source": catalog.source, "source_sha256": catalog.source_sha256,
             "source_identity": list(catalog.identity), "encoding": catalog.encoding,
             "records": rows, "native_queries": native, "long_queries": long_queries,
+            **({"initial_reference_window_min_bp": INITIAL_REFERENCE_WINDOW_MIN_BP} if catalog.initial_reference_windows else {}),
             "window_policy": asdict(policy), "risk_rule": "query_length_exceeds_packed_operation_limit",
             "risk_threshold": MAX_OPERATION, "all_failures_predicted": False,
             "scope_exclusions": ["long_target_only_deletion", "non_target_minimap2_failures"],

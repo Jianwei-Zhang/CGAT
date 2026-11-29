@@ -35,6 +35,23 @@ class PlanTests(unittest.TestCase):
         result = p.materialize(catalog, plan, self.root / "groups")
         return catalog, plan, result
 
+    def test_initial_reference_window_boundary_is_inclusive_and_not_the_packed_limit(self):
+        self.fixture((8, 8, 8, 8))
+        c = p.scan_query(self.source)
+        lengths = (99_999_999, 100_000_000, 268_435_455, 268_435_456)
+        c = replace(c, records=tuple(replace(r, length=n) for r, n in zip(c.records, lengths)))
+        with patch.object(p, "MAX_OPERATION", (1 << 28) - 1):
+            policy = p.WindowPolicy(5_000_000, 100_000)
+            original = p.make_plan(c, policy)
+            self.assertEqual(original["long_queries"], ["q3"])
+            initial = c.with_reference_windows(True)
+            plan = p.make_plan(initial, policy)
+            self.assertEqual(plan["initial_reference_window_min_bp"], 100_000_000)
+            self.assertEqual(plan["risk_threshold"], 268_435_455)
+            self.assertEqual(plan["long_queries"], ["q1", "q2", "q3"])
+            self.assertEqual(plan["native_queries"], [r["name"] for r in initial.ordinary_lengths()])
+            self.assertEqual(plan["records"][1]["work"]["windows"], 20)
+
     def test_one_scan_combines_encoded_hash_lengths_offsets_and_record_hashes(self):
         raw = self.fixture()
         c = p.scan_query(self.source)
