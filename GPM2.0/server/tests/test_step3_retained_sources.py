@@ -111,12 +111,8 @@ class Step2RetainedSourceTests(unittest.TestCase):
                 q0 = {"Chr01": "A" * 10 + "N" * 100 + "G" * 10}
                 self.assertEqual(replay_round_records(q0, s2["events"], sources), q1)
                 events = s2["events"] + s3["events"]
-                with tempfile.TemporaryDirectory() as tmp:
-                    root = Path(tmp)
-                    (root / "grt/q").mkdir(parents=True)
-                    (root / "grt/q/q2.fa").write_text(">Chr01\n" + q2["Chr01"] + "\n")
-                    reconcile_terminal_supersession(root, s3["q_rows"], paths, events,
-                                                   s2["evidence_rows"], s2["usage_rows"] + s3["usage_rows"])
+                reconcile_terminal_supersession(q2, s3["q_rows"], paths, events,
+                                               s2["evidence_rows"], s2["usage_rows"] + s3["usage_rows"])
                 final_path = build_final_path(["Chr01"], paths, q2, events)
                 verify_final_path(final_path, q2, sources)
                 self.assertEqual(final_path["chromosomes"][0]["segments"][1]["event_id"], child["event_id"])
@@ -175,13 +171,9 @@ class Step2RetainedSourceTests(unittest.TestCase):
                "status": "accepted", "action": "extend_telomere",
                "edit": {"terminal": "5prime", "q2_cut_after": 27}}
         events = s2["events"] + s3["events"] + [tel]
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "grt/q").mkdir(parents=True)
-            (root / "grt/q/q2.fa").write_text(">Chr01\n" + q2["Chr01"] + "\n")
-            reconcile_terminal_supersession(
-                root, s3["q_rows"], {"Chr01": [paths["Chr01"][-1]]}, events,
-                s2["evidence_rows"], s2["usage_rows"] + s3["usage_rows"])
+        reconcile_terminal_supersession(
+            q2, s3["q_rows"], {"Chr01": [paths["Chr01"][-1]]}, events,
+            s2["evidence_rows"], s2["usage_rows"] + s3["usage_rows"])
         self.assertEqual(child["status"], "superseded")
         self.assertEqual(child["superseded_event_ids"], [])
         self.assertEqual(s2["events"][0]["superseded_by_event_id"], "terminal")

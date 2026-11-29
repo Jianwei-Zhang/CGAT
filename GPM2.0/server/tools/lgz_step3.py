@@ -2075,7 +2075,7 @@ def verify_final_path(
 
 
 def reconcile_terminal_supersession(
-    server_dir: Path,
+    q2_records: dict[str, str],
     q2_rows: list[dict[str, object]],
     q3_paths: dict[str, list[dict[str, object]]],
     events: list[dict[str, object]],
@@ -2093,7 +2093,6 @@ def reconcile_terminal_supersession(
             tel_events[str(replacing_id)].setdefault("superseded_event_ids", []).append(
                 event["event_id"]
             )
-    q2_records = dict(read_fasta(workspace_join(server_dir, "grt/q/q2.fa")))
     for event in events:
         if event.get("status") != "accepted" or not event_is_path_producing(event):
             continue
@@ -2219,6 +2218,8 @@ def publish_metadata_and_finalize(
     sources: dict[tuple[str, str], str],
     tools: dict[str, dict[str, str]],
     minimap: dict[str, str],
+    *,
+    q2_records: dict[str, str],
 ) -> dict[str, object]:
     metadata = workspace_join(server_dir, "metadata")
     q_rows: list[dict[str, object]] = [
@@ -2299,13 +2300,12 @@ def publish_metadata_and_finalize(
         ]
     )
     q3_rows = [row for row in q_rows if row["q_version"] == "q3"]
-    chromosome_order, q3_paths, q3_record_list = load_q_paths(
+    chromosome_order, q3_paths, q3_records = load_q_paths(
         server_dir, "q3", q3_rows, sources
     )
-    q3_records = q3_record_list
     q2_rows = [row for row in q_rows if row["q_version"] == "q2"]
     reconcile_terminal_supersession(
-        server_dir,
+        q2_records,
         q2_rows,
         q3_paths,
         events,
@@ -2331,10 +2331,12 @@ def publish_metadata_and_finalize(
     atomic_write_json(metadata / "grt_final_path.json", final_path, pretty=True)
     verify_final_path(
         json.loads((metadata / "grt_final_path.json").read_text(encoding="utf-8")),
-        dict(read_fasta(workspace_join(server_dir, "grt/q/q3.fa"))),
+        q3_records,
         sources,
     )
     q3_sha256 = sha256_file(workspace_join(server_dir, "grt/q/q3.fa"))
+    if q3_sha256 != result["q_output_sha256"]:
+        fail("published Q3 FASTA differs from the completed Step3 result")
     finalize_checkpoint = write_finalize_checkpoint(
         server_dir,
         q3_sha256,
@@ -2457,12 +2459,12 @@ def execute(args: argparse.Namespace) -> None:
         q2_sha256=q2_sha256,
     )
     final_path = publish_metadata_and_finalize(
-        server_dir, result, sources, tools, minimap
+        server_dir, result, sources, tools, minimap, q2_records=q2_records
     )
     print(
         f"LGZ q3 finalized: run={run_id}, Dtel={donor_set['donor_set_id']}, "
         f"chromosomes={len(final_path['chromosomes'])}, "
-        f"q3_sha256={sha256_file(workspace_join(server_dir, 'grt/q/q3.fa'))}"
+        f"q3_sha256={result['q_output_sha256']}"
     )
 
 

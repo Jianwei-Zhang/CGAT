@@ -74,6 +74,47 @@ class Step3HandoffTests(unittest.TestCase):
                 self.assertEqual((root/"grt/q/q2.fa").read_bytes(), (root/"grt/q/q3.fa").read_bytes())
                 self.assertTrue((root/"grt/checkpoints/finalize.json").is_file())
 
+    def test_finalize_reuses_loaded_sequences_but_reads_published_json_and_q3_digest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, args = self.prepared(Path(directory), present=True)
+            publish, open_path = step3.publish_metadata_and_finalize, Path.open
+            reads = Counter()
+            def count(path, mode="r", *args, **kwargs):
+                if "r" in mode:
+                    reads[path, mode] += 1
+                return open_path(path, mode, *args, **kwargs)
+            def observed(*args, **kwargs):
+                with patch.object(Path, "open", count):
+                    return publish(*args, **kwargs)
+            with patch.object(step3, "publish_metadata_and_finalize", observed):
+                step3.execute(args)
+            q2, q3 = (root / f"grt/q/{version}.fa" for version in ("q2", "q3"))
+            self.assertFalse(any(path == q2 for path, _ in reads))
+            self.assertEqual((reads[q3, "r"], reads[q3, "rb"]), (1, 1))
+            self.assertEqual(reads[root / "metadata/grt_final_path.json", "r"], 1)
+
+    def test_finalize_does_not_seal_changed_path_or_changed_q3(self):
+        for corrupt in ("path", "q3"):
+            with self.subTest(corrupt=corrupt), tempfile.TemporaryDirectory() as directory:
+                root, args = self.prepared(Path(directory), present=True)
+                write = step3.atomic_write_json
+                def change(path, payload, **kwargs):
+                    write(path, payload, **kwargs)
+                    if path.name != "grt_final_path.json":
+                        return
+                    if corrupt == "path":
+                        published = json.loads(path.read_bytes())
+                        published["chromosomes"][0]["q4_length"] += 1
+                        path.write_text(json.dumps(published))
+                    else:
+                        # Simulate a different FASTA after Q3 has been parsed.
+                        with (root/"grt/q/q3.fa").open("ab") as handle:
+                            handle.write(b"A\n")
+                message = "does not exactly reconstruct" if corrupt == "path" else "published Q3 FASTA differs"
+                with patch.object(step3, "atomic_write_json", change), self.assertRaisesRegex(SystemExit, message):
+                    step3.execute(args)
+                self.assertFalse((root/"grt/checkpoints/finalize.json").exists())
+
     def test_changed_consumed_inputs_fail_before_q3(self):
         with tempfile.TemporaryDirectory() as directory:
             root, args = self.prepared(Path(directory), present=True)

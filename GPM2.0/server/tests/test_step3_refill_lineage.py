@@ -3,8 +3,6 @@
 import copy
 import json
 import unittest
-from pathlib import Path
-from unittest.mock import patch
 
 from server.tools.grt_core.common import reverse_complement
 from server.tools.grt_core.stage_io import path_sequence, q_rows_for_paths
@@ -91,11 +89,9 @@ class RefillLineageTests(unittest.TestCase):
             "object_id": "second-gap", "q1_start": start, "q1_end": end}}])
 
     def assert_exact_path(self, case, events):
-        with patch("server.tools.grt_step3.read_fasta",
-                   return_value=list(case["output_records"].items())):
-            reconcile_terminal_supersession(
-                Path("unused"), q_rows_for_paths("q2", ["Chr01"], case["output"]),
-                case["output"], events, case["evidence"], case["r1usage"] + case["r2usage"])
+        reconcile_terminal_supersession(
+            case["output_records"], q_rows_for_paths("q2", ["Chr01"], case["output"]),
+            case["output"], events, case["evidence"], case["r1usage"] + case["r2usage"])
         final_path = build_final_path(["Chr01"], case["output"], case["output_records"], events)
         verify_final_path(final_path, case["output_records"], case["sources"])
         return final_path
