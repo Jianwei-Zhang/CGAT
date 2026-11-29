@@ -185,7 +185,7 @@ class ActualNativeTests(unittest.TestCase):
             changed = json.loads((out / pilot.STATE).read_text())
             self.assertGreaterEqual(changed["spent_seconds"], old_spent + 25)
 
-    def test_controlled_timing_pair_selects_weakest_candidate_without_stronger_trials(self):
+    def test_single_comparison_selects_weakest_candidate_without_timing_repeats(self):
         # Actual PAFs/commands, SYNTHETIC times: this is decision coverage, not a
         # scientific performance measurement or a claimed real speedup.
         with tempfile.TemporaryDirectory() as directory:
@@ -200,11 +200,32 @@ class ActualNativeTests(unittest.TestCase):
             with patch.object(pilot, "_verify_case", side_effect=timing), patch.object(nf, "attempt", wraps=nf.attempt) as commands:
                 result = pilot.execute(out, *inputs)
             self.assertEqual(result["selected_filter"], "0.005")
-            self.assertEqual(commands.call_count, 4)
+            self.assertEqual([Path(c.args[3]).name for c in commands.call_args_list], ["baseline-0", "f0.005-0"])
+            self.assertEqual(result["reason"], "weakest_completed_candidate")
+            self.assertEqual(result["candidates"][0]["speedups"], [5])
             self.assertTrue(all(c.args[4].minimap_filter != "0.01" for c in commands.call_args_list))
             selected = pilot.materialize_selection(out, result, inputs[0]["pilot_records"])
             self.assertTrue(all(r["source"] == "candidate" for r in selected["queries"]))
             self.assertFalse(selected["whole_workload_approved"])
+
+    def test_stronger_candidate_runs_once_only_after_weaker_candidate_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); inputs = list(self.fixture(root)); out = root / "calibration"
+            budget = replace(pilot.Budget(**inputs[0]["budget"]), minimum_speedup=2.0)
+            inputs[0] = pilot.plan(160000, inputs[0]["ordinary_records"], budget=budget)
+            verify = pilot._verify_case
+            def timing(*args, **kwargs):
+                result = verify(*args, **kwargs)
+                result["wall_seconds"] = {None: 10, "0.005": 8, "0.01": 2}[args[6]]
+                return result
+            with patch.object(pilot, "_verify_case", side_effect=timing):
+                with patch.object(nf, "attempt", wraps=nf.attempt) as calls:
+                    decision = pilot.execute(out, *inputs)
+                self.assertEqual([Path(c.args[3]).name for c in calls.call_args_list],
+                                 ["baseline-0", "f0.005-0", "f0.01-0"])
+                self.assertEqual(decision["selected_filter"], "0.01")
+                with patch.object(nf, "attempt", side_effect=AssertionError("warm resume launched a trial")):
+                    self.assertEqual(pilot.execute(out, *inputs, readonly=True), decision)
 
     def test_complete_no_hit_query_is_explicit_in_selected_manifest(self):
         with tempfile.TemporaryDirectory() as directory:

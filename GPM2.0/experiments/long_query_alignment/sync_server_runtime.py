@@ -173,6 +173,12 @@ def expected_files(server, canonical, bundle):
         [[_PYTHON310_SOURCE_PROFILE, profile]] if profile == _REVIEW_TIMEOUT_SOURCE_PROFILE else
         [[old, profile] for old in (_PYTHON310_SOURCE_PROFILE, _REVIEW_TIMEOUT_SOURCE_PROFILE)]
         if profile == _PRIMARY_LONG_SOURCE_PROFILE else [])
+    if profile == "7de98a30b38f5d622e62e07698e5e89d99f10e679fbb9a78665225298165bad0":
+        paired_pilot = "4a06bbe958840b996ec572e64a76e6d5c6d3a8651d13e2d3b50afa7e991adf92"
+        manifest["native_resume_source_profiles"] = [[old,profile] for old in (
+            "1f7f5a5a9d0f0ffd2a044501452871f3a491a9c3e240da923258d4bc92720e58",
+            "77b61eef90bc777a1379c7a20a477ce2515f02d3b16a5eb05feb0332b131b907", paired_pilot)]
+        manifest["completed_reference_resume_source_profiles"] = [[paired_pilot,profile]]
     files[adapter.MANIFEST] = (encoded(manifest), 0o644)
     return files
 

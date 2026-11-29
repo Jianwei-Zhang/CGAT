@@ -100,6 +100,10 @@ def _compatible_runtime(candidate, old_key, key, runtime, state, *, cross_tool=F
                 and previous.get("ordinary_output_admission") == runtime.get("ordinary_output_admission"))
     profile = hashlib.sha256(json.dumps(old_files, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     current_profile = hashlib.sha256(json.dumps(new_files, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    # A sealed pilot keeps its legacy selection; unfinished pilots reuse the
+    # same baseline/candidate commands. Only the reviewed rollout pair qualifies.
+    if profile == "4a06bbe958840b996ec572e64a76e6d5c6d3a8651d13e2d3b50afa7e991adf92":
+        return not cross_tool and [profile,current_profile] in runtime.get("native_resume_source_profiles", [])
     # The reviewed baseline-timeout change can reopen preparation only, not
     # admit any alignment. Normal stage-specific input and index checks follow.
     if profile in {"1f7f5a5a9d0f0ffd2a044501452871f3a491a9c3e240da923258d4bc92720e58",

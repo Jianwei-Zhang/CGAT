@@ -2,7 +2,7 @@
 
 This executor does not authorize an entire assembly from its small pilot. It
 performs the real bounded work needed before that decision: automatic complete-
-record selection, amortization admission, checkpointed paired native executions,
+record selection, amortization admission, checkpointed native executions,
 and one source per pilot record. No failed/partial PAF is ever profiled.
 """
 from __future__ import annotations
@@ -212,10 +212,10 @@ def _verify_case(root, row, query, index, tool, records, fraction, options):
 
 
 def execute(root, pilot_plan, query, index, tool, args, *, readonly=False, primary_baseline=False):
-    """Run at most six complete-native cases with a cumulative resume-safe budget.
+    """Measure the default and each eligible candidate once, weaker filter first.
 
-    baseline0 / candidate0 / candidate1 / baseline1 allow early rejection of an
-    obviously slow first candidate. Reuse baseline1 for a stronger candidate.
+    Only sealed historical decisions replay the earlier paired timing policy;
+    replay reads committed results and never launches another timing repeat.
     Saved complete cases survive cancellation; failed cases are never rerun.
     A chosen policy still needs bounded workload-unit execution and review.
     """
@@ -273,6 +273,14 @@ def execute(root, pilot_plan, query, index, tool, args, *, readonly=False, prima
                 or not ((label == "baseline-0" and reserved is None) or
                         (type(reserved) in (int, float) and math.isfinite(reserved) and 0 < reserved <= budget.case_seconds + 5))):
             raise wa.ExperimentError("ordinary pilot case ledger changed")
+    # A sealed decision can already own downstream units. Replay its original
+    # selection rule instead of silently promoting a previously rejected filter.
+    legacy_replay = state.get("status") == "complete" and "timing_policy" not in state
+    if legacy_replay:
+        readonly = True
+        snapshot = state_path.read_bytes()
+    else:
+        state["timing_policy"] = "single_pass"
     def guard():
         for path, digest in ((query["path"], query["sha256"]), (index["path"], index["sha256"]), (tool["path"], tool["sha256"])):
             if wa.verified_sha256(Path(path)) != digest:raise wa.ExperimentError("ordinary pilot source content changed")
@@ -315,7 +323,7 @@ def execute(root, pilot_plan, query, index, tool, args, *, readonly=False, prima
             # quality implementation re-evaluates the verified complete PAF.
             old.update(status="complete", **checked); save()
             return checked
-        if options.timeout is not None and options.timeout <= 0:return None
+        if legacy_replay or (options.timeout is not None and options.timeout <= 0):return None
         if readonly:raise wa.ExperimentError("read-only calibration needs an unexecuted native case")
         directory = root / label
         row = {"status": "started", "directory": str(directory), "fraction": fraction, "reserved_seconds": options.timeout + 5 if options.timeout is not None else None}
@@ -376,17 +384,22 @@ def execute(root, pilot_plan, query, index, tool, args, *, readonly=False, prima
                 entry["reason"] = "review_cost_or_quality_failed"; continue
             if speed0 < budget.minimum_speedup:
                 entry["reason"] = "first_completed_speedup_insufficient"; continue
-            second = case("f" + fraction + "-1", fraction)
-            reference_repeat = case("baseline-1", None)
-            if second is None or reference_repeat is None:
-                entry["reason"] = "complete_paired_repeat_missing"; continue
-            speed1 = reference_repeat["wall_seconds"] / second["wall_seconds"]
-            if (first["sha256"] != second["sha256"] or baseline["sha256"] != reference_repeat["sha256"]):
-                entry["reason"] = "same_recipe_output_not_repeatable"; continue
-            if speed1 < budget.minimum_speedup:
-                entry["reason"] = "second_completed_speedup_insufficient"; continue
-            entry.update(eligible=True, speedups=[speed0, speed1], review=review)
-            result.update(selected_filter=fraction, reason="weakest_repeatable_completed_candidate",
+            speedups = [speed0]
+            reason = "weakest_completed_candidate"
+            if legacy_replay:
+                second = case("f" + fraction + "-1", fraction)
+                reference_repeat = case("baseline-1", None)
+                if second is None or reference_repeat is None:
+                    entry["reason"] = "complete_paired_repeat_missing"; continue
+                speed1 = reference_repeat["wall_seconds"] / second["wall_seconds"]
+                if (first["sha256"] != second["sha256"] or baseline["sha256"] != reference_repeat["sha256"]):
+                    entry["reason"] = "same_recipe_output_not_repeatable"; continue
+                if speed1 < budget.minimum_speedup:
+                    entry["reason"] = "second_completed_speedup_insufficient"; continue
+                speedups.append(speed1)
+                reason = "weakest_repeatable_completed_candidate"
+            entry.update(eligible=True, speedups=speedups, review=review)
+            result.update(selected_filter=fraction, reason=reason,
                           candidate=first, queries=review["queries"])
             break
         guard()

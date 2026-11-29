@@ -362,9 +362,11 @@ Without `-f`, ordinary inputs normally keep preset filtering. For initial-refere
 and at least one ordinary contig of 20 Mb, Server may automatically calibrate a
 small set of **complete contigs**. The pilot must fit within 128 Mb and the full
 ordinary workload must contain at least 64 times its bases; size alone does not
-change sensitivity. Calibration is bounded (at most six native cases, 20 minutes
-per case and 80 minutes in total) and tries the weaker `0.005` filter first. A
-candidate is used only after repeatable speed and assignment/coverage checks.
+change sensitivity. Server runs the default baseline once, without a wall timeout. It tests each
+optional filter at most once (`0.005` first, then `0.01` only if needed), with
+a 20-minute per-trial limit and the remaining 80-minute calibration budget.
+A filter must be at least twice as fast on the pilot and pass assignment and
+coverage checks; otherwise Server keeps the default.
 Small inputs and explicit user filters do not enter this path.
 
 This is an internal decision: no manual classification, FASTA splitting or new
