@@ -15,9 +15,10 @@ class CigarPolicyTests(unittest.TestCase):
 
     def test_size_preset_and_exact_threshold_boundaries(self):
         work=ChainWork(1,1,10_000_000_000)
-        for ref,query,preset in [(4_999_999_999,20000,"asm10"),(5_000_000_000,19999,"asm10"),(5_000_000_000,20000,"asm20")]:
+        for ref,query,preset in [(5_000_000_000,19999,"asm10"),(5_000_000_000,20000,"asm20")]:
             self.assertEqual(select_cigar_profile(ref,query,work,complete=True,preset=preset)["additional_flags"],[])
-        self.assertEqual(select_cigar_profile(5_000_000_000,20000,work,complete=True)["additional_flags"],["-m","2000"])
+        for ref in (161_631_083,4_999_999_999,5_000_000_000):
+            self.assertEqual(select_cigar_profile(ref,20000,work,complete=True)["additional_flags"],["-m","2000"])
         self.assertEqual(select_cigar_profile(5_000_000_000,20000,ChainWork(1,1,9_999_999_999),complete=True)["additional_flags"],[])
 
     def test_chain_accumulation_is_cost_not_identity_or_actual_paired_coverage(self):

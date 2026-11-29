@@ -341,7 +341,7 @@ class RegionalMappingTests(unittest.TestCase):
         self.assertEqual(paths.count(task["paf"]),1)
         raw_leaf=[p for p in paths if "/q0-regional-raw-" in p and p.endswith("/result.paf")]
         coarse_leaf=[p for p in paths if "/chaining/" in p and p.endswith("/result.paf")]
-        self.assertEqual((len(raw_leaf),len(coarse_leaf)),(2,2))  # leaf acceptance and complete replay
+        self.assertEqual((len(raw_leaf),len(coarse_leaf)),(1,1))  # complete projection accepts both leaves in one pass
 
     def test_cached_projection_with_matching_hash_but_wrong_geometry_fails_closed(self):
         from server.tools.lgz_core import q0_preparation as prep
@@ -374,6 +374,27 @@ class RegionalMappingTests(unittest.TestCase):
         self.catalog.sequences[key]="C"*30000
         with self.assertRaises(Q0EvidenceError):self.run_mapping()
         with self.assertRaises(RegionalFallbackRequired):prepare_regional_mapping(self.root,self.catalog,self.query,[],self.tool,reference_bases=5_000_000_000)
+
+    def test_small_reference_screens_new_work_but_reuses_completed_legacy_mapping(self):
+        def run(query, policy):
+            return prepare_regional_mapping(self.root,self.catalog,query,[self.target],self.tool,
+                                            reference_bases=161_631_083,policy=policy)
+        def decision(task):
+            spec=verify_regional_task(self.root,task)["spec"]
+            return json.loads((self.root/spec["decision"]["path"]).read_text())
+        policy=CigarWorkPolicy(minimum_query_bases=1)
+        old=run(self.query,CigarWorkPolicy(minimum_reference_bases=5_000_000_000,minimum_query_bases=1))
+        self.assertEqual(decision(old)["reason"],"screening_not_needed")
+        with mock.patch("subprocess.Popen",side_effect=AssertionError("must reuse completed native mapping")):
+            self.assertEqual(run(self.query,policy),old)
+            changed_cores=QueryWindow(self.query.segment_id,30000,8500,12500,((10000,11000),))
+            self.assertNotEqual(run(changed_cores,policy)["task_id"],old["task_id"])
+        # A historical decision alone is not a completed native comparison.
+        raw=verify_regional_task(self.root,old)["spec"]["raw_receipt"]["path"]
+        (self.root/raw).unlink()
+        self.assertIn("chaining_receipt",decision(run(self.query,policy)))
+        fresh=QueryWindow(self.query.segment_id,30000,8400,12500,((9000,12000),))
+        self.assertIn("chaining_receipt",decision(run(fresh,policy)))
 
     def test_complete_chaining_selects_profile_and_is_not_adopted_as_scientific_paf(self):
         # Exercise the small fixture through the same complete-chaining branch.

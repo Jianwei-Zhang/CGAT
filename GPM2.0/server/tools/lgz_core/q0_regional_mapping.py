@@ -8,7 +8,7 @@ No diagnostic wall-clock cutoff is installed in production.
 from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import json
 from hashlib import sha256
 import os
@@ -460,6 +460,54 @@ def _projected_lines(source, query, targets, *, artifact):
             yield projected + "\n"
 
 
+def _projection_task(root, context_identity, decision_path, raw_receipt, query, targets):
+    projection_spec=_normal({"schema":PROJECTION_SCHEMA,"raw_receipt":_ops().identity(root,raw_receipt),
+        "context":context_identity,"decision":_ops().identity(root,decision_path),"query":query.record(),
+        "targets":[w.record() for w in sorted(targets,key=lambda w:w.window_id)],
+        "projector_sha256":_stable_runtime_sha256(Path(__file__).with_name("q0_query_windows.py")),
+        "validator_sha256":_stable_runtime_sha256(Path(__file__).with_name("q0_alignments.py"))})
+    task_id=stable_id("q0-regional-project",projection_spec);project_rel=f"grt/evidence/q0_prepare/regional/projects/{task_id}"
+    receipt=project_rel+"/success.json";paf=project_rel+"/result.paf"
+    task={"task_id":task_id,"kind":"regional_discovery","paf":paf,"receipt":receipt,
+          "query_ids":[query.segment_id],"target_ids":sorted({w.segment_id for w in targets})}
+    return projection_spec,task
+
+
+def _finish_regional(root, relative, task):
+    # Only owned generated inputs are removed after success, never original genomes.
+    for name in ("query.fa","target.fa"):
+        (_ops().workspace_artifact_path(root, relative)/name).unlink(missing_ok=True)
+    return task
+
+
+def _resume_regional(root, relative, context_id, query, targets, members, reference_bases, policy):
+    """Resolve only this window's decisions. Never scan the workspace's projection inventory."""
+    directory=_ops().workspace_artifact_path(root,relative)
+    legacy=replace(policy,minimum_reference_bases=5_000_000_000) if policy.minimum_reference_bases==0 else policy
+    for path in sorted(directory.glob("q0-regional-decision-*.json")):
+        decision=_ops().json_file(path)
+        recorded=decision.get("policy")
+        if (recorded not in (asdict(policy),asdict(legacy)) or decision.get("reference_bases")!=reference_bases
+                or decision.get("query_bases")!=query.length or path.stem!=stable_id("q0-regional-decision",decision)):
+            continue
+        raw_spec={"schema":"lgz_q0_regional_raw_v1","context":context_id,"flags":["-c",*BASE_FLAGS,*decision["additional_flags"]]}
+        raw=relative+"/"+stable_id("q0-regional-raw",raw_spec);receipt=raw+"/success.json"
+        if not _ops().workspace_artifact_path(root,receipt).is_file():continue
+        spec,task=_projection_task(root,context_id,relative+"/"+path.name,receipt,query,targets)
+        if _ops().workspace_artifact_path(root,task["receipt"]).is_file():
+            try:
+                if verify_regional_task(root,task,members=members)["spec"]==spec:
+                    _work_event("raw_reused");_work_event("projection_reused")
+                    if "chaining_receipt" in decision:_work_event("chain_reused")
+                    return task,policy
+            except Q0EvidenceError:
+                pass  # Normal leaf recovery distinguishes damaged files from invalid geometry.
+        # An old raw mapping can also finish a missing or changed-core projection.
+        if recorded!=asdict(policy) and _reuse(root,receipt,raw_spec,{raw+"/"+n for n in ("result.paf","command.json","guard.py")}) is not None:
+            return None,legacy
+    return None,policy
+
+
 def prepare_regional_mapping(root, catalog, query: QueryWindow, targets: list[TargetWindow], tool: dict,
                              *, reference_bases: int, preset="asm10", threads=2,
                              address_space_bytes=4*1024**3, policy=CigarWorkPolicy()):
@@ -473,11 +521,14 @@ def prepare_regional_mapping(root, catalog, query: QueryWindow, targets: list[Ta
     with _lock(_ops().workspace_artifact_path(root, context_hint)):
         relative,context=_context(root,catalog,query,targets,tool,preset)
         context_path=relative+"/context.json";context_identity=_ops().identity(root,context_path)
+        if not context.materialized:
+            hit,policy=_resume_regional(root,relative,context_identity,query,targets,catalog.parts,reference_bases,policy)
+            if hit is not None:return _finish_regional(root,relative,hit)
         toolargv=[tool["resolved"],"-x",preset,*BASE_FLAGS,"-t",str(threads),str(_ops().workspace_artifact_path(root, relative)/"target.fa"),str(_ops().workspace_artifact_path(root, relative)/"query.fa")]
         target_lengths={w.window_id:w.length for w in targets}
         closure={context_path}
         new_chain = False
-        if preset=="asm10" and reference_bases>=policy.minimum_reference_bases and query.length>=policy.minimum_query_bases:
+        if policy.needs_screening(preset,reference_bases,query.length):
             pre_spec={"schema":"lgz_q0_regional_chaining_v1","context":context_identity,"flags":BASE_FLAGS}
             pre_rel=relative+"/chaining";pre_receipt=pre_rel+"/success.json"
             required={pre_rel+"/"+name for name in ("result.paf","command.json","guard.py")}
@@ -520,15 +571,8 @@ def prepare_regional_mapping(root, catalog, query: QueryWindow, targets: list[Ta
         # every raw record's CIGAR and window identity, including on a cache
         # hit. Do not insert another full, identical geometry scan here.
         closure.update(required|{raw_receipt})
-        projection_spec=_normal({"schema":PROJECTION_SCHEMA,"raw_receipt":_ops().identity(root,raw_receipt),
-            "context":context_identity,"decision":_ops().identity(root,decision_path),"query":query.record(),
-            "targets":[w.record() for w in sorted(targets,key=lambda w:w.window_id)],
-            "projector_sha256":_stable_runtime_sha256(Path(__file__).with_name("q0_query_windows.py")),
-            "validator_sha256":_stable_runtime_sha256(Path(__file__).with_name("q0_alignments.py"))})
-        task_id=stable_id("q0-regional-project",projection_spec);project_rel=f"grt/evidence/q0_prepare/regional/projects/{task_id}"
-        receipt=project_rel+"/success.json";paf=project_rel+"/result.paf";required=closure|{paf}
-        task={"task_id":task_id,"kind":"regional_discovery","paf":paf,"receipt":receipt,
-              "query_ids":[query.segment_id],"target_ids":sorted({w.segment_id for w in targets})}
+        projection_spec,task=_projection_task(root,context_identity,decision_path,raw_receipt,query,targets)
+        paf=task["paf"];receipt=task["receipt"];project_rel=receipt.rsplit("/",1)[0];required=closure|{paf}
         if _verified_projection_hit(root,task,projection_spec,required,members=catalog.parts) is None:
             directory=_fresh_directory(root,project_rel)
             try:
@@ -544,10 +588,7 @@ def prepare_regional_mapping(root, catalog, query: QueryWindow, targets: list[Ta
                 _work_event("projection_only")
         else:
             _work_event("projection_reused")
-        # Only owned generated inputs are removed, after success. Original
-        # genomes, native task FASTAs, failed inputs and complete PAFs are kept.
-        for name in ("query.fa","target.fa"):(_ops().workspace_artifact_path(root, relative)/name).unlink(missing_ok=True)
-        return task
+        return _finish_regional(root,relative,task)
 
 
 def _verify_command(root, relative, context_relative, context_spec, flags):
@@ -640,7 +681,7 @@ def verify_regional_task(root, task, *, members=None):
         else:
             if (decision.get("reason")!="screening_not_needed" or decision.get("additional_flags")!=[]
                     or decision["query_bases"]!=query.length
-                    or (context_spec["preset"]=="asm10" and decision["reference_bases"]>=policy.minimum_reference_bases and query.length>=policy.minimum_query_bases)):
+                    or policy.needs_screening(context_spec["preset"],decision["reference_bases"],query.length)):
                 raise Q0EvidenceError("required chaining work was not measured")
         raw_spec={"schema":"lgz_q0_regional_raw_v1","context":context_identity,"flags":["-c",*BASE_FLAGS,*decision["additional_flags"]]}
         raw_rel=context_rel+"/"+stable_id("q0-regional-raw",raw_spec);raw_path=raw_rel+"/success.json"

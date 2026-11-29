@@ -161,7 +161,7 @@ class RegionalDiscoveryTests(unittest.TestCase):
         launches = []; execute = mapping._execute
         def interrupt(*args):
             launches.append(args[5].window_id)
-            if len(launches) == 2: raise KeyboardInterrupt()
+            if len(launches) == 4: raise KeyboardInterrupt()  # second window: chain done, exact not run
             return execute(*args)
         def run(n):
             with mock.patch.dict(os.environ,{run_resources.ENV_KEYS['threads']:str(n)}):
@@ -172,7 +172,7 @@ class RegionalDiscoveryTests(unittest.TestCase):
             receipt, = self.root.rglob('projects/*/success.json'); before = receipt.read_bytes()
             with mock.patch.object(mapping,'_execute',wraps=execute) as remaining:
                 tasks,_,report = run(4)
-                self.assertEqual(remaining.call_count,2)
+                self.assertEqual(remaining.call_count,3)  # second exact + third chain and exact
             self.assertEqual(report['mapper_threads'],1); self.assertEqual(len(tasks),3)
             self.assertEqual(receipt.read_bytes(),before)
             with mock.patch.object(mapping,'_execute',side_effect=AssertionError('warm resume remapped')):

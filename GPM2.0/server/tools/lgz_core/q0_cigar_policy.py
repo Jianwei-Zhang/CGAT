@@ -3,7 +3,8 @@
 The weak-chain span product is a cost proxy, not DP work measured in cells and
 not base identity. Approximate chaining output never becomes scientific PAF
 evidence. Ordinary/small/unvalidated-preset work retains native parameters.
-This policy is an opt-in building block until preparation receipts integrate it.
+The reference floor is persisted for replay of historical decisions, not an
+admission gate for new regional work.
 """
 from __future__ import annotations
 from dataclasses import asdict, dataclass
@@ -13,7 +14,7 @@ from .q0_sources import Q0EvidenceError
 @dataclass(frozen=True)
 class CigarWorkPolicy:
     version: int = 1
-    minimum_reference_bases: int = 5_000_000_000
+    minimum_reference_bases: int = 0  # historical receipts carry their original floor
     minimum_query_bases: int = 20_000
     minimum_weak_span: int = 1000
     weak_density_numerator: int = 1
@@ -22,10 +23,15 @@ class CigarWorkPolicy:
     filtered_minimum_chain_score: int = 2000
 
     def __post_init__(self):
-        if self.version != 1 or any(type(value) is not int or value < 1 for value in asdict(self).values()):
+        if self.version != 1 or any(type(v) is not int or v < (0 if k == "minimum_reference_bases" else 1)
+                                    for k,v in asdict(self).items()):
             raise Q0EvidenceError("invalid regional CIGAR work policy")
         if self.weak_density_numerator >= self.weak_density_denominator:
             raise Q0EvidenceError("invalid weak-chain density ratio")
+
+    def needs_screening(self, preset, reference_bases, query_bases):
+        return (preset == "asm10" and query_bases >= self.minimum_query_bases
+                and reference_bases >= self.minimum_reference_bases)
 
 
 @dataclass

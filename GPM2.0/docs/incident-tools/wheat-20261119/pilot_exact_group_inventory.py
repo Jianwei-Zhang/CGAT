@@ -26,7 +26,7 @@ def audit(root,lookup,tool,rb,category,name,stamp,*,locators=False,derive_missin
     require(sha256(pack_context(name,spec,lookup)).hexdigest()==stamp and spec["tool"]==tool and spec["targets"]==sorted(spec["targets"],key=lambda v:v["window_id"]),"different frozen context/order/tool")
     ctx=m._ops().identity(root,rel+"/context.json");require(ctx["sha256"]==sha256(raw).hexdigest(),"context changed")
     targets={x["window_id"]:x["end"]-x["start"] for x in spec["targets"]};require(len(targets)==len(spec["targets"]),"duplicate targets")
-    q=QueryWindow(w["segment_id"],w["segment_length"],w["start"],w["end"],((w["start"],w["end"]),));policy=CigarWorkPolicy();need_chain=rb>=policy.minimum_reference_bases and q.length>=policy.minimum_query_bases
+    q=QueryWindow(w["segment_id"],w["segment_length"],w["start"],w["end"],((w["start"],w["end"]),));policy=CigarWorkPolicy(minimum_reference_bases=5_000_000_000);need_chain=rb>=policy.minimum_reference_bases and q.length>=policy.minimum_query_bases
     def verify(sub,specification):
         receipt=sub+"/success.json"
         if not (root/receipt).is_file():return None
