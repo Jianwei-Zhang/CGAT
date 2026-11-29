@@ -834,9 +834,10 @@ def prepare(args: argparse.Namespace) -> None:
     except Q0EvidenceError as exc:
         fail(f"q0 evidence is not ready; run prepare_q0_evidence.sh first: {exc}")
 
+    # The verified manifest already binds every Q0 output. Bind it once,
+    # rather than reopening every regional artifact to fingerprint this recipe.
     input_files = [
         workspace_join(server_dir, Q0_EVIDENCE_MANIFEST),
-        *[workspace_join(server_dir, row["path"]) for row in q0_evidence["outputs"]],
         metadata_dir / "package.tsv",
         metadata_dir / "datasets.tsv",
         metadata_dir / "reference.tsv",

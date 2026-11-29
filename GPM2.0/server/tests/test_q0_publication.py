@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -198,9 +199,19 @@ class Q0PublicationTests(unittest.TestCase):
     def test_complete_cache_reuses_freeze_but_changed_availability_is_detected(self):
         fixture, _ = bridge_fixture()
         root = complete_workspace(fixture, self.directory)
-        self.assertEqual(run_prepare(root).returncode, 0)
+        self.assertEqual(run_prepare(root, threads=10).returncode, 0)
         stamp = (root / FREEZE).stat().st_mtime_ns
-        completed = run_prepare(root)
+        # Bind the manifest, not all its members a second time. Changing the
+        # execution budget must not invalidate this completed donor freeze.
+        manifest_path = producer.Q0_EVIDENCE_MANIFEST
+        outputs = {r["path"] for r in json.loads((root / manifest_path).read_text())["outputs"]}
+        checkpoint = json.loads((root / "grt/checkpoints/donor_freeze.json").read_text())
+        inputs = {r["path"] for r in checkpoint["fingerprint_payload"]["inputs"]}
+        self.assertIn(manifest_path, inputs)
+        self.assertTrue(outputs)
+        self.assertTrue(outputs.isdisjoint(inputs))
+        with mock.patch.dict(os.environ, {"GPM_RUN_THREADS": "64"}):
+            completed = run_prepare(root, threads=10)
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertIn("are current", completed.stdout)
         self.assertEqual((root / FREEZE).stat().st_mtime_ns, stamp)
