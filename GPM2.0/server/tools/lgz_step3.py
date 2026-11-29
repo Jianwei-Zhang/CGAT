@@ -34,6 +34,7 @@ import re
 import shutil
 import tempfile
 from collections import defaultdict
+from itertools import groupby
 from pathlib import Path
 
 try:
@@ -579,8 +580,10 @@ def extract_terminal_candidates(
             extract_start = aligned_start
             extract_end = min(record_length, aligned_start + MAX_EXTRACT_LENGTH - 1)
         orientation = str(selected["orientation"])
-        oriented_record = record_sequence if orientation == "+" else reverse_complement(record_sequence)
-        extract_sequence = oriented_record[extract_start - 1 : extract_end]
+        lo, hi = oriented_interval_to_record(record_length, orientation, extract_start, extract_end)
+        extract_sequence = record_sequence[lo - 1:hi]
+        if orientation == "-":
+            extract_sequence = reverse_complement(extract_sequence)
         telomere = candidate_terminal_signal(extract_sequence, terminal, rules)
         member = members_by_record[ref_record]
         source_start, source_end, source_orientation = source_interval_for_oriented_record(
@@ -711,33 +714,20 @@ def parse_candidate_paf(
     return rows
 
 
-def cached_candidate_minimap(
-    server_dir: Path,
-    candidate: dict[str, object],
-    chromosome_sequence: str,
-    q2_sha256: str,
-    minimap: dict[str, str],
-    threads: int,
-) -> tuple[Path, bool, list[dict[str, object]], dict[str, object]]:
-    terminal = str(candidate["terminal"])
-    if terminal == "5prime":
-        target_offset0 = 0
-        target_sequence = chromosome_sequence[:ALIGNMENT_QUERY_WINDOW]
-    else:
-        target_offset0 = max(0, len(chromosome_sequence) - ALIGNMENT_QUERY_WINDOW)
-        target_sequence = chromosome_sequence[target_offset0:]
-    target_name = f"{candidate['chr']}__{terminal}__q2"
-    query_name = str(candidate["candidate_id"])
-    query_payload = fasta_bytes([(query_name, str(candidate["extract_sequence"]))])
-    target_payload = fasta_bytes([(target_name, target_sequence)])
-    fingerprint_payload = {
+MINIMAP_LOGS = ("minimap2.command.txt", "minimap2.stdout.log", "minimap2.stderr.log")
+CANDIDATE_FILES = ("query.fa", "target.fa", "result.paf", *MINIMAP_LOGS)
+
+
+def candidate_minimap_recipe(candidate, target_sha, target_offset0, q2_sha256, minimap, threads):
+    # Keep the historical per-candidate cache identity, independent of batch membership.
+    return {
         "workflow": WORKFLOW,
         "engine_version": ENGINE_VERSION,
         "stage": "step3",
         "candidate_id": candidate["candidate_id"],
         "q2_sha256": q2_sha256,
-        "query_sha256": sha256_bytes(query_payload),
-        "target_sha256": sha256_bytes(target_payload),
+        "query_sha256": sha256_bytes(fasta_bytes([(candidate["candidate_id"], candidate["extract_sequence"])])),
+        "target_sha256": target_sha,
         "target_offset0": target_offset0,
         "tool": command_identity(minimap),
         "parameters": {
@@ -750,114 +740,111 @@ def cached_candidate_minimap(
             "min_mapq": MINIMAP_MIN_MAPQ,
         },
     }
-    fingerprint = json_hash(fingerprint_payload)
-    candidate_key = stable_id("candidate", candidate["candidate_id"], 18)
-    cache_parent = workspace_join(server_dir, f"grt/cache/telomere/minimap/{candidate_key}")
-    cache_dir = cache_parent / fingerprint
-    output_names = [
-        "query.fa",
-        "target.fa",
-        "result.paf",
-        "minimap2.command.txt",
-        "minimap2.stdout.log",
-        "minimap2.stderr.log",
-    ]
-    checkpoint_path = cache_dir / "cache.json"
-    if checkpoint_path.is_file():
-        try:
-            checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-            hashes = checkpoint.get("output_hashes", {})
-            if (
-                checkpoint.get("status") == "success"
-                and checkpoint.get("input_fingerprint") == fingerprint
-                and set(hashes) == set(output_names)
-                and all(
-                    (cache_dir / name).is_file()
-                    and sha256_file(cache_dir / name) == expected
-                    for name, expected in hashes.items()
-                )
-            ):
-                rows = parse_candidate_paf(
-                    cache_dir / "result.paf",
-                    candidate,
-                    target_name,
-                    len(target_sequence),
-                    target_offset0,
-                    len(chromosome_sequence),
-                )
-                return cache_dir, True, rows, {
-                    "candidate_key": candidate_key,
-                    "target_offset0": target_offset0,
-                    "target_name": target_name,
-                }
-        except (OSError, TypeError, ValueError, json.JSONDecodeError, SystemExit):
-            pass
-    cache_parent.mkdir(parents=True, exist_ok=True)
-    temporary = Path(tempfile.mkdtemp(prefix=f".{fingerprint}.", dir=cache_parent))
+
+
+def candidate_cache_rows(directory, candidate, target):
     try:
-        (temporary / "query.fa").write_bytes(query_payload)
-        (temporary / "target.fa").write_bytes(target_payload)
-        run_logged(
-            [
-                minimap["resolved"],
-                "-x",
-                MINIMAP_PRESET,
-                *mapping_flags(minimap),
-                "-c",
-                "--secondary=no",
-                "-t",
-                str(execution_threads(threads)),
-                "-o",
-                str(temporary / "result.paf"),
-                str(temporary / "target.fa"),
-                str(temporary / "query.fa"),
-            ],
-            temporary,
-            temporary / "minimap2.command.txt",
-            temporary / "minimap2.stdout.log",
-            temporary / "minimap2.stderr.log",
-        )
-        if not (temporary / "result.paf").is_file():
-            fail(f"minimap2 did not create a PAF for {candidate['candidate_id']}")
-        rows = parse_candidate_paf(
-            temporary / "result.paf",
-            candidate,
-            target_name,
-            len(target_sequence),
-            target_offset0,
-            len(chromosome_sequence),
-        )
-        checkpoint = {
-            "workflow": WORKFLOW,
-            "engine_version": ENGINE_VERSION,
-            "stage": "step3",
-            "status": "success",
-            "input_fingerprint": fingerprint,
-            "fingerprint_payload": fingerprint_payload,
-            "output_hashes": {name: sha256_file(temporary / name) for name in output_names},
-        }
-        (temporary / "cache.json").write_text(
-            json.dumps(checkpoint, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-            newline="",
-        )
-        if cache_dir.exists():
-            shutil.rmtree(cache_dir)
-        os.replace(temporary, cache_dir)
-        return cache_dir, False, rows, {
-            "candidate_key": candidate_key,
-            "target_offset0": target_offset0,
-            "target_name": target_name,
-        }
+        checkpoint = json.loads((directory / "cache.json").read_bytes())
+        hashes = checkpoint["output_hashes"]
+        if (checkpoint["status"] == "success" and checkpoint["input_fingerprint"] == directory.name
+                and set(hashes) == set(CANDIDATE_FILES)
+                and all(sha256_file(directory / name) == hashes[name] for name in CANDIDATE_FILES)):
+            return parse_candidate_paf(directory / "result.paf", candidate, *target)
+    except (OSError, KeyError, ValueError, TypeError, SystemExit):
+        pass
+    return None  # [] is a valid cached zero-hit search.
+
+
+def map_missing_end_candidates(server_dir, plans, target, target_payload, minimap, threads):
+    """One mapper; publish each validated query independently, without changing its PAF line order."""
+    cache_root = workspace_join(server_dir, "grt/cache/telomere/minimap")
+    cache_root.mkdir(parents=True, exist_ok=True)
+    scratch = Path(tempfile.mkdtemp(prefix=".step3-minimap-", dir=cache_root))
+    try:
+        shards = {}
+        with (scratch / "query.fa").open("wb") as queries:
+            for candidate, directory, _recipe in plans:
+                name = candidate["candidate_id"]
+                leaf = scratch / directory.parent.name
+                leaf.mkdir()
+                payload = fasta_bytes([(name, candidate["extract_sequence"])])
+                (leaf / "query.fa").write_bytes(payload)
+                queries.write(payload)
+                shards[name] = leaf / "result.paf"
+                shards[name].touch()
+        (scratch / "target.fa").write_bytes(target_payload)
+        raw = scratch / "result.paf"
+        effective = execution_threads(threads)
+        command = [minimap["resolved"], "-x", MINIMAP_PRESET, *mapping_flags(minimap), "-c", "--secondary=no",
+                   "-t", str(effective), "-o", str(raw), str(scratch / "target.fa"), str(scratch / "query.fa")]
+        run_logged(command, scratch, *(scratch / name for name in MINIMAP_LOGS))
+        # Preserve a query's byte order even if its rows are interleaved. Only one shard is open at a time.
+        with raw.open("rb") as mapped:
+            for name, lines in groupby(mapped, key=lambda line: line.partition(b"\t")[0].decode("utf-8")):
+                if name not in shards:
+                    fail(f"unexpected query in terminal batch PAF: {name}")
+                with shards[name].open("ab") as out:
+                    out.writelines(lines)
+        results = {}
+        members = list(shards)
+        for candidate, directory, recipe in plans:
+            name = candidate["candidate_id"]
+            leaf = shards[name].parent
+            rows = parse_candidate_paf(shards[name], candidate, *target)
+            for file in ("target.fa", *MINIMAP_LOGS):
+                shutil.copyfile(scratch / file, leaf / file)
+            checkpoint = {
+                "workflow": WORKFLOW, "engine_version": ENGINE_VERSION, "stage": "step3", "status": "success",
+                "input_fingerprint": directory.name, "fingerprint_payload": recipe,
+                "mapping_batch": {"queries": members, "threads": effective},
+                "output_hashes": {file: sha256_file(leaf / file) for file in CANDIDATE_FILES},
+            }
+            (leaf / "cache.json").write_text(json.dumps(checkpoint, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            directory.parent.mkdir(exist_ok=True)
+            if directory.exists():
+                shutil.rmtree(directory)
+            os.replace(leaf, directory)
+            results[name] = directory, False, rows
     except BaseException:
-        if temporary.exists():
-            failed_root = workspace_join(server_dir, "grt/failed")
-            failed_root.mkdir(parents=True, exist_ok=True)
-            failed_dir = failed_root / f"step3-minimap-{candidate_key}-{os.getpid()}"
-            if failed_dir.exists():
-                shutil.rmtree(failed_dir)
-            os.replace(temporary, failed_dir)
+        failed_root = workspace_join(server_dir, "grt/failed")
+        failed_root.mkdir(parents=True, exist_ok=True)
+        os.replace(scratch, failed_root / scratch.name.lstrip("."))
         raise
+    shutil.rmtree(scratch)
+    return results
+
+
+def terminal_candidate_alignments(server_dir, candidates, input_records, q2_sha256, minimap, threads):
+    groups = defaultdict(list)
+    for candidate in candidates:
+        if candidate["outcome"] == "candidate":
+            groups[candidate["chr"], candidate["terminal"]].append(candidate)
+        else:
+            candidate["minimap_evidence_id"] = ""
+    for (chromosome, terminal), group in groups.items():
+        sequence = input_records[chromosome]
+        offset = 0 if terminal == "5prime" else max(0, len(sequence) - ALIGNMENT_QUERY_WINDOW)
+        window = sequence[offset:offset + ALIGNMENT_QUERY_WINDOW]
+        name = f"{chromosome}__{terminal}__q2"
+        target = (name, len(window), offset, len(sequence))
+        payload = fasta_bytes([(name, window)])
+        target_sha = sha256_bytes(payload)
+        results, missing = {}, []
+        for candidate in group:
+            recipe = candidate_minimap_recipe(candidate, target_sha, offset, q2_sha256, minimap, threads)
+            key = stable_id("candidate", candidate["candidate_id"], 18)
+            directory = workspace_join(server_dir, f"grt/cache/telomere/minimap/{key}/{json_hash(recipe)}")
+            rows = candidate_cache_rows(directory, candidate, target)
+            if rows is None:
+                missing.append((candidate, directory, recipe))
+            else:
+                results[candidate["candidate_id"]] = directory, True, rows
+        print(f"LGZ Step3 minimap2 {chromosome}:{terminal}: cached={len(results)} to_map={len(missing)}", flush=True)
+        if missing:
+            results.update(map_missing_end_candidates(server_dir, missing, target, payload, minimap, threads))
+        for candidate in group:
+            directory, hit, rows = results.pop(candidate["candidate_id"])
+            yield candidate, directory, hit, rows, directory.parent.name
 
 
 def validate_candidate_alignment(
@@ -1576,33 +1563,24 @@ def run_step3(
                 candidates.extend(terminal_candidates)
                 terminal_rows.append(row)
 
-        for candidate in candidates:
-            if candidate["outcome"] != "candidate":
-                candidate["minimap_evidence_id"] = ""
-                continue
-            cache_dir, cache_hit, paf_rows, identity = cached_candidate_minimap(
-                server_dir,
-                candidate,
-                input_records[str(candidate["chr"])],
-                q2_sha256,
-                minimap,
-                threads,
-            )
+        for candidate, cache_dir, cache_hit, paf_rows, candidate_key in terminal_candidate_alignments(
+            server_dir, candidates, input_records, q2_sha256, minimap, threads,
+        ):
             print(
                 f"LGZ Step3 minimap2 {candidate['candidate_id']}: "
                 f"{'cache hit' if cache_hit else 'computed'}"
             )
-            destination = temporary / "minimap" / "by_candidate" / str(identity["candidate_key"])
+            destination = temporary / "minimap" / "by_candidate" / candidate_key
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(cache_dir, destination)
             candidate["minimap_query_relpath"] = (
-                f"{artifact_relpath}/minimap/by_candidate/{identity['candidate_key']}/query.fa"
+                f"{artifact_relpath}/minimap/by_candidate/{candidate_key}/query.fa"
             )
             candidate["minimap_target_relpath"] = (
-                f"{artifact_relpath}/minimap/by_candidate/{identity['candidate_key']}/target.fa"
+                f"{artifact_relpath}/minimap/by_candidate/{candidate_key}/target.fa"
             )
             candidate["minimap_paf_relpath"] = (
-                f"{artifact_relpath}/minimap/by_candidate/{identity['candidate_key']}/result.paf"
+                f"{artifact_relpath}/minimap/by_candidate/{candidate_key}/result.paf"
             )
             candidate["minimap_query_sha256"] = sha256_file(destination / "query.fa")
             candidate["minimap_target_sha256"] = sha256_file(destination / "target.fa")

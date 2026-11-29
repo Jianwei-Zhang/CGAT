@@ -248,3 +248,9 @@ self 并发的结论。同类 self 的完整峰值、规模和余量可以支持
 - Step3 消费已发布的 Step2 回执、Q2 FASTA 和 Q2 路径表；它不重新打开 Q0 FASTA、普通供体 D0、原始比对或 Step2 的候选诊断。端粒规则、端粒供体 Dtel 和来源占用仍绑定到同一次冻结。Dtel 的实际 FASTA 与冻结记录对应；Python 处理候选时直接引用已载入的完整正向源序列，不再解析一份 Dtel。
 - 对每个末端独立判断。日志 `skipped (telomere_signal_already_present)` 表示端粒已存在；`skipped (empty_telomere_donor_set)` 表示缺端粒且没有供体，末端、尝试和事件仍记为 `unresolved`。两种跳过都没有本次 MUMmer 任务、查询文件或原始比对证据。若实际搜索过但没有可接受的候选，则保留真实的搜索文件与证据引用，不能按空供体处理。旧缓存不必删除。
 - 跳过搜索不跳过 Q3、Final Path 与来源核对。本地与 `0ab72850` 在相同已发布 Q2 上分别运行 Step3：两端已存在、Dtel 为空、一端实际恢复三种样本的 Q3 和 Final Path 均逐字节相同。前两例每个样本的 MUMmer 缓存和证据从各 28 个文件降为 0；有实际恢复的一例保留两个末端的真实搜索。未更改比对参数、候选排序或线程调度，这不是生产加速比。
+
+**Step3 有候选时的 minimap2。** 日志 `LGZ Step3 minimap2 <chr>:<terminal>: cached=N to_map=M` 只统计通过初筛的候选。`M=0` 不启动 mapper；否则这一端的 `M` 条查询共用一个目标、一次 minimap2 和本次有效 `-t`。不跨染色体或两端合批，仍用 `asm5 -c --secondary=no` 与项目 `-f`，不套用 Step2 的 `-P`。目标窗口最多 5 Mb；负链候选仅对截出的供体区间做反向互补。
+
+候选证据仍按 `minimap/by_candidate` 独立发布，含候选自己的 query、target 和 PAF；行号以候选自己的文件为准，零命中也是有效结果。新缓存的 `cache.json` 额外记录本次 mapper 的查询列表和有效线程，不改旧缓存身份。换 `-t` 续跑只补未发布的候选；**mapper 仍在运行时退出**，未发布的那一批要重算，不把不完整的 PAF 当作完成。
+
+本地受控对照（基线 `46ed846f`）：同一 Q2 的同一末端有 3 个竞争候选，冷跑从 3 次 minimap2 变为 1 次；预置 1 个旧版候选缓存时，只映射其余 2 条。三份候选 PAF、候选与末端判决表、Q3 和 Final Path 在两种场景下都与基线逐字节一致。未更改 Final Path 发布或候选排序；这不是集群生产耗时结论。

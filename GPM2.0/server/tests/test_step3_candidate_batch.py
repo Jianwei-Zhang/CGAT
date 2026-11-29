@@ -1,0 +1,114 @@
+"""Same-end batching retains individual PAF line numbers and restartable evidence."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from server.tools import lgz_step3 as st
+from server.tests.test_q0_admission import dna
+
+
+class TerminalBatchTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.calls = []
+        self.tool = dict(resolved="minimap2", sha256="fixture", version="fixture", minimap_filter="0.005")
+        self.records = {"C": "A" * 20000, "D": "T" * 20000}
+
+    def candidate(self, name, chrom="C", end="5prime", outcome="candidate"):
+        return dict(candidate_id=name, extract_sequence="A" * 10000, chr=chrom, terminal=end, outcome=outcome)
+
+    def mapper(self, cmd, cwd, *logs):
+        target, sequence = st.read_fasta(Path(cmd[-2]))[0]
+        names = [name for name, _seq in st.read_fasta(Path(cmd[-1]))]
+        self.calls.append((target, names, cmd))
+        # Interleaved equal-score hits: the first local row wins, even in a batch.
+        rows = [f"{n}\t10000\t0\t4000\t+\t{target}\t{len(sequence)}\t{i}\t{i+4000}\t4000\t4000\t60\tcg:Z:4000M\n"
+                for i in (12, 0) for n in names if n != "empty"]
+        (cwd / "result.paf").write_text("".join(rows))
+        for log in logs:
+            log.touch()
+
+    def align(self, candidates):
+        return list(st.terminal_candidate_alignments(self.root, candidates, self.records, "q2", self.tool, 2))
+
+    def test_partial_resume_preserves_local_order_zero_hits_and_execution_budget(self):
+        a, b, empty = [self.candidate(n) for n in ("a", "b", "empty")]
+        other = self.candidate("other", end="3prime")
+        other_chr = self.candidate("other-chr", chrom="D")
+        rejected = self.candidate("rejected", outcome="rejected")
+        with patch.object(st, "run_logged", self.mapper), patch.dict(os.environ, {"GPM_RUN_THREADS": "1"}):
+            old = self.align([a])[0][1]
+            receipt = (old / "cache.json").read_bytes()
+            with patch.dict(os.environ, {"GPM_RUN_THREADS": "4"}):
+                got = self.align([a, b, empty, other, other_chr, rejected])
+                self.assertEqual(self.calls[1][2][self.calls[1][2].index("-t") + 1], str(st.execution_threads(2)))
+            self.assertEqual([c[:2] for c in self.calls], [("C__5prime__q2", ["a"]), ("C__5prime__q2", ["b", "empty"]),
+                            ("C__3prime__q2", ["other"]), ("D__5prime__q2", ["other-chr"])])
+            self.assertEqual((old / "cache.json").read_bytes(), receipt)
+            self.assertEqual(got[1][3][0]["target_start"], 13)
+            self.assertEqual([r["line_number"] for r in got[1][3]], [1, 2])
+            self.assertEqual(got[2][3], [])
+            self.assertEqual(rejected["minimap_evidence_id"], "")
+            for cmd in [c[2] for c in self.calls]:
+                self.assertIn("--secondary=no", cmd)
+                self.assertIn("-c", cmd)
+                self.assertNotIn("-P", cmd)
+                self.assertEqual(cmd[cmd.index("-f")+1], "0.005")
+            self.assertEqual(json.loads((got[1][1]/"cache.json").read_bytes())["mapping_batch"]["queries"], ["b", "empty"])
+            self.assertTrue(all(row[2] for row in self.align([a, b, empty, other, other_chr])))
+            self.assertEqual(len(self.calls), 4)
+
+    def test_retry_only_picks_up_unpublished_leaf(self):
+        cand = [self.candidate(n) for n in ("a", "b", "c")]
+        parse = st.parse_candidate_paf
+        def stop(path, c, *args):
+            if c["candidate_id"] == "b":
+                raise KeyboardInterrupt()
+            return parse(path, c, *args)
+        with patch.object(st, "run_logged", self.mapper):
+            with patch.object(st, "parse_candidate_paf", stop), self.assertRaises(KeyboardInterrupt):
+                self.align(cand)
+            self.assertEqual(len(list((self.root/"grt/cache").rglob("cache.json"))), 1)
+            self.assertEqual(len(list((self.root/"grt/failed").glob("*/result.paf"))), 1)
+            self.assertEqual([r[2] for r in self.align(cand)], [True, False, False])
+            self.assertEqual([c[1] for c in self.calls], [["a", "b", "c"], ["b", "c"]])
+
+    @unittest.skipUnless(shutil.which("minimap2"), "real minimap2 not installed")
+    def test_real_mapper_matches_individual_candidate_evidence(self):
+        target = dna(26000, 981)
+        self.records["C"] = target
+        self.tool["resolved"] = shutil.which("minimap2")
+        candidates = [self.candidate(n, end="3prime") for n in ("a", "b", "c")]
+        for i, c in enumerate(candidates):
+            c["extract_sequence"] = target[-15000+i*100:] + dna(600, 986+i)
+        with patch.object(st, "run_logged", wraps=st.run_logged) as runs:
+            results = self.align(candidates)
+        self.assertEqual(runs.call_count, 1)
+        for candidate, leaf, hit, rows, _key in results:
+            self.assertFalse(hit)
+            self.assertTrue(rows)
+            raw = subprocess.check_output([self.tool["resolved"], "-x", "asm5", "-f", "0.005", "-c", "--secondary=no",
+                                           "-t", "2", str(leaf/"target.fa"), str(leaf/"query.fa")], stderr=subprocess.DEVNULL)
+            self.assertEqual(raw, (leaf/"result.paf").read_bytes(), candidate["candidate_id"])
+
+    def test_minus_extraction_reverses_only_the_selected_bases(self):
+        sequence = dna(42000, 50)
+        member = dict(member_id="m", dataset_name="s", contig_name="ctg", source_start=1,
+                      source_end=len(sequence), orientation="+")
+        hit = dict(ref_record="r", ref_aligned=20000, query_aligned=20000, ref_min=4001,
+                   ref_max=24000, query_min=1, query_max=20000, identity=1.0, orientation="-", line_number=7)
+        reverse = st.reverse_complement
+        for end in ("5prime", "3prime"):
+            with patch.object(st, "MAX_EXTRACT_LENGTH", 18000), patch.object(st, "reverse_complement", wraps=reverse) as rc:
+                c, = st.extract_terminal_candidates("C", end, "end", [hit], {"r": member}, {"r": sequence}, [])
+            start, stop = c["extract_record_start"], c["extract_record_end"]
+            self.assertEqual(c["extract_sequence"], reverse(sequence)[start-1:stop])
+            self.assertEqual((c["extract_source_start"], c["extract_source_end"]), (len(sequence)-stop+1, len(sequence)-start+1))
+            self.assertEqual([len(call.args[0]) for call in rc.call_args_list], [18000])
