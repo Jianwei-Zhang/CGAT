@@ -283,6 +283,48 @@ class OuterCheckpointTests(unittest.TestCase):
                 chromosome_result.write_text(PAF_LINE, encoding="utf-8")
                 self.assertFalse(manager.validate(chromosome)[0])
 
+    def test_explicit_empty_annotation_plan_does_not_read_fasta_inputs(self):
+        from server.tools.alignment_tasks import write_manifest
+
+        with tempfile.TemporaryDirectory() as temporary:
+            server, _fake_bin = self.make_server(Path(temporary))
+            run = server / "runs/chr_Chr1"
+            write(run / "q0_command.sh", "#!/usr/bin/env bash\n")
+            write(run / "q0_alignment_inputs.json", json.dumps({"version": 1, "chromosome": "Chr1", "alignments": []}))
+            write(run / "generated_command.sh", "# no annotation jobs\n")
+            manifest = run / "alignment_tasks.json"
+            write_manifest(manifest, server, [], checkpoint_without_tasks=True)
+            manager = OuterCheckpointManager(server)
+            def prepare():
+                return manager.prepare("chr:Chr1", "runs/chr_Chr1/command.sh")
+
+            original_open = Path.open
+            def guard_open(path, *args, **kwargs):
+                if path.suffix == ".fa":
+                    raise AssertionError(f"empty annotation unit read FASTA: {path}")
+                return original_open(path, *args, **kwargs)
+
+            with mock.patch.object(Path, "open", guard_open), mock.patch.object(
+                    Path, "rglob", side_effect=AssertionError("unexpected recursive scan")):
+                empty = prepare()
+                self.assertEqual(empty.kind, "chromosome_annotation_no_work")
+                manager.commit(empty, expect_no_outputs=True)
+            write(run / "datasets/ds.fa", ">changed\nACGT\n")
+            with mock.patch.object(Path, "open", guard_open):
+                self.assertTrue(manager.validate(prepare())[0])
+
+            scan = run / "tel_scan/command.sh"
+            write(scan, "# fixture\n")
+            write_manifest(manifest, server, [(scan, 1, 0)])
+            active = prepare()
+            self.assertEqual(active.kind, "chromosome_local")
+            self.assertFalse(manager.validate(active)[0])
+            output = server / "tel/chr_Chr1/ds.tsv"
+            write(output, "original\n")
+            manager.commit(active)
+            write(output, "changed\n")
+            self.assertFalse(manager.validate(active)[0])
+
     def test_grt_stage_mapping_requires_checkpoint_status_and_output_hashes(self):
         with tempfile.TemporaryDirectory() as temporary:
             server, _fake_bin = self.make_server(Path(temporary))

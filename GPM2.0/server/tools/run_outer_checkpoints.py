@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Iterable
 
 try:
+    from alignment_tasks import load_task_plan
     from delivery_archive import validate_delivery_staging
     from lgz_contract import ContractError, validate_contract
     from lgz_core.contract.validation_pass import write_handoff
@@ -35,6 +36,7 @@ try:
         paf_file_identity,
     )
 except ModuleNotFoundError:  # Imported as server.tools.run_outer_checkpoints.
+    from .alignment_tasks import load_task_plan
     from .delivery_archive import validate_delivery_staging
     from .lgz_contract import ContractError, validate_contract
     from .lgz_core.contract.validation_pass import write_handoff
@@ -92,8 +94,23 @@ class OuterCheckpointManager:
             kind = "q0_chromosome_alignments"
             inputs = self._chromosome_inputs(unit_id.split(":", 1)[1], command_relpath, alignment_only=True)
         elif unit_id.startswith("chr:") and unit_id.count(":") == 1:
-            kind = "chromosome_local"
-            inputs = self._chromosome_inputs(unit_id.removeprefix("chr:"), command_relpath)
+            chromosome = unit_id.removeprefix("chr:")
+            run_dir = workspace_join(self.server_dir, f"runs/chr_{chromosome}")
+            command = workspace_join(self.server_dir, command_relpath)
+            # Only a split workspace with manifest-defined operations can declare
+            # the annotation unit empty. Legacy wrappers keep the full proof.
+            plan = None
+            if (command.parent == run_dir and (run_dir / "q0_command.sh").is_file()
+                    and (run_dir / "q0_alignment_inputs.json").is_file()):
+                plan = load_task_plan(self.server_dir, unit_id, command_relpath)
+            if plan is not None and plan.checkpoint_without_tasks:
+                kind = "chromosome_annotation_no_work"
+                inputs = {"inputs": self._identities([
+                    command, run_dir / "generated_command.sh", run_dir / "alignment_tasks.json",
+                ])}
+            else:
+                kind = "chromosome_local"
+                inputs = self._chromosome_inputs(chromosome, command_relpath)
         else:
             return None
         input_payload = {
@@ -684,6 +701,8 @@ class OuterCheckpointManager:
         elif prepared.kind == "chromosome_local":
             chromosome = prepared.unit_id.removeprefix("chr:")
             paths = self._chromosome_output_paths(chromosome)
+        elif prepared.kind == "chromosome_annotation_no_work":
+            return []
         else:
             raise OrchestrationContractError(f"unsupported checkpoint kind: {prepared.kind}")
         return self._identities(paths, validate_paf_geometry=True)
