@@ -1004,11 +1004,9 @@ def _prepare_evidence_pass(root: Path, *, threads, minimap2, supplement_scope,
         if bounded_native:
             scope_report['native_fallback_policy'] = CACHE_ONLY
 
-        def native_fallbacks(phase, requests):
-            def probe(request):
-                return _supplement(root,catalog,request,tool,options.get('minimap_preset','asm10'),threads,
-                                   skip_self=options.get('skip_self')=='true',cache_only=True)
-            return native_gate.dispatch(phase,requests,probe)
+        def probe_native(request):
+            return _supplement(root,catalog,request,tool,options.get("minimap_preset","asm10"),threads,
+                               skip_self=options.get("skip_self")=="true",cache_only=True)
         tasks = []
         state = (getattr(repair_inputs, "native_decisions", None)
                  if supplement_scope == "positive_threshold" and cache is None and frontier_override and not fallback_reason else None)
@@ -1087,7 +1085,7 @@ def _prepare_evidence_pass(root: Path, *, threads, minimap2, supplement_scope,
                 catalog.payload["regional_partial_discovery"] = report
                 if fallback_ids:
                     fallback_request = {**request, "query_ids": fallback_ids}
-                    whole = native_fallbacks('regional_partial_discovery',[fallback_request])
+                    whole = native_gate.dispatch('regional_partial_discovery',[fallback_request],probe_native)
                     partial_tasks = prefer_cached_whole(partial_tasks,whole,report)
             if not partial_consumed:tasks.extend(partial_tasks)
             # One discovery round, not one full catalog rebuild per window.
@@ -1154,16 +1152,24 @@ def _prepare_evidence_pass(root: Path, *, threads, minimap2, supplement_scope,
                         seed_misses += 1
                         continue
                     tasks.append(seed);seed_ids.append(seed["task_id"]);planner.add_complete_tasks([seed])
+                # The planner and the final scope ledger consult the same validated
+                # grouped receipt; do not re-read its PAF and FASTAs a second time.
+                native_probes = {}
+                def probe_candidate(request):
+                    key = (tuple(request["query_ids"]), tuple(request["target_ids"]))
+                    if key not in native_probes:
+                        native_probes[key] = probe_native(request)
+                    return native_probes[key]
                 regional_tasks, native_requests, report = prepare_candidates(
                     root,catalog,index,pending_candidates,known_pairs,tasks,tool,reference_lengths=lengths,
-                    preset=preset,threads=threads,skip_self=options.get("skip_self") == "true",planner=planner,
+                    preset=preset,threads=threads,skip_self=options.get("skip_self") == "true",planner=planner, probe_whole=probe_candidate,
                     regional_frontier=candidate_frontier, unsearched=unsearched)
                 report["unroutable_seed_task_ids"] = seed_ids
                 if seed_misses:
                     print(f"LGZ q0 candidate seed: direct_cache_misses={seed_misses}; missing relationships remain unsearched",flush=True)
             catalog.payload["regional_candidate_discovery"] = report
             if native_requests:
-                whole = native_fallbacks('regional_candidate_discovery',native_requests)
+                whole = native_gate.dispatch('regional_candidate_discovery',native_requests,probe_candidate)
                 regional_tasks = prefer_cached_whole(regional_tasks,whole,report)
             tasks.extend(regional_tasks)
         if bounded_native:

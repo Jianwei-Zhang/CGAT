@@ -1,4 +1,6 @@
 import json
+import random
+import shutil
 from pathlib import Path
 import tempfile
 import unittest
@@ -69,19 +71,76 @@ class RegionalCandidatesTests(unittest.TestCase):
         rows,native,reason=plan_request(ParentRequest('candidate','q',windows,('chr',),1,0,1),index)
         self.assertEqual(([q.start for q,_ in rows],native,reason),([0,2000],1,'query_window_without_qualified_reference'))
 
-    def test_cold_optional_seed_does_not_block_routable_candidate_targets(self):
-        from server.tools.lgz_core.q0_native_frontier import RegionalFallbackCache,PHASES
+    def test_only_unanchored_target_is_widened_and_warm_matrix_wins(self):
         a,b,c=(self.ids[k] for k in 'abc');self.catalog.reference_routable_parts=frozenset((a,b))
-        planner=self.plan();self.assertIsNotNone(planner.next_unroutable_seed())
-        def local(root,catalog,q,targets,tool,**kw):
-            self.assertEqual(q.segment_id,a);self.assertEqual({t.segment_id for t in targets},{b});return {'paf':'actual-local'}
-        with mock.patch.object(candidates,'prepare_regional_mapping',side_effect=local):
-            tasks,missing,report=prepare_candidates(self.root,self.catalog,self.index,self.requests,(),[],{},
-                 reference_lengths=self.refs,preset='asm10',threads=1,planner=planner)
-        self.assertEqual(tasks,[{'paf':'actual-local'}]);self.assertEqual(report['completed_regional_tasks'],1)
-        self.assertEqual([(r['query_ids'],r['target_ids']) for r in missing],[([a],[c])])
-        gate=RegionalFallbackCache(bounded=True);self.assertEqual(gate.dispatch(PHASES[1],missing,lambda _:None),[])
-        self.assertEqual(gate.omissions[0]['target_ids'],[c]);self.assertNotEqual(planner.remaining_targets(c,planner.mask([a])),0)
+        planner=self.plan()
+        def frame(root,catalog,q,targets,tool,**kw):
+            self.assertEqual(q.segment_id,a)
+            return [(t.segment_id,t.start,t.end) for t in targets]
+        for warm in (False,True):
+            probe=mock.Mock(return_value={'status':'validated'} if warm else None)
+            with self.subTest(warm=warm), mock.patch.object(candidates,'prepare_regional_mapping',side_effect=frame):
+                tasks,pending,report=prepare_candidates(self.root,self.catalog,self.index,self.requests,(),[],{},
+                    reference_lengths=self.refs,preset='asm10',threads=1,planner=planner,probe_whole=probe)
+                group,=probe.call_args.args;self.assertEqual((group['query_ids'],group['target_ids']),([a],[c]))
+                self.assertEqual(tasks[0][0][0],b)
+                self.assertEqual(tasks[1:],[] if warm else [[(c,0,10000)]])
+                self.assertEqual(pending,[group] if warm else [])
+                self.assertEqual(report['unanchored_target_windows'],int(not warm))
+                self.assertEqual(report['fallback_parents'],int(warm))
+                self.assertNotEqual(planner.remaining_targets(c,planner.mask([a])),0)
+
+    def test_cold_mixed_matrix_only_retains_queries_without_windows(self):
+        from server.tools.lgz_core.q0_native_frontier import RegionalFallbackCache, PHASES
+        a,b,c=(self.ids[k] for k in 'abc');self.catalog.reference_routable_parts=frozenset((a,))
+        requests=[dict(kind='candidate_chr',chromosome='chr1',query_ids=[a,b],target_ids=[c])]
+        probe=mock.Mock(return_value=None)
+        with mock.patch.object(candidates,'prepare_regional_mapping',return_value={'kind':'regional_discovery'}) as mapper:
+            tasks,native,report=prepare_candidates(self.root,self.catalog,self.index,requests,(),[],{},
+                reference_lengths=self.refs,preset='asm10',threads=1,probe_whole=probe)
+        self.assertEqual(probe.call_args.args[0]['query_ids'],sorted([a,b]));self.assertEqual(mapper.call_args.args[2].segment_id,a)
+        self.assertEqual((len(tasks),report['fallback_parents'],report['unanchored_target_windows']),(1,1,1))
+        self.assertEqual([(r['query_ids'],r['target_ids']) for r in native],[([b],[c])])
+        bounded=RegionalFallbackCache(bounded=True);bounded.dispatch(PHASES[1],native,lambda _:None)
+        self.assertEqual(bounded.omissions[0]['query_ids'],[b]);self.assertEqual(bounded.omissions[0]['target_ids'],[c])
+        with self.assertRaisesRegex(Q0EvidenceError,'full Q0 evidence unavailable'):
+            RegionalFallbackCache(bounded=False).dispatch(PHASES[1],native,lambda _:None)
+
+    def test_real_candidate_core_against_unanchored_target_not_a_native_matrix(self):
+        from server.tools.lgz_core.common import executable_identity
+        from server.tools.lgz_core.q0_frontier_scope import UnsearchedWindows
+        from server.tools.lgz_core.q0_regional_mapping import verify_regional_task
+        mapper=shutil.which('minimap2')
+        if not mapper:self.skipTest('requires minimap2')
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td); seq=''.join(random.Random(317).choices('ACGT',k=80000)); rc=seq[35000:39000].translate(str.maketrans('ACGT','TGCA'))[::-1]
+            q=SourceKey('ds','q'); t=SourceKey('ds','t'); sources={q:seq,t:'C'*1000+rc+'A'*2000}
+            p=root/'runs/ds_vs_ref/result.paf';p.parent.mkdir(parents=True)
+            p.write_text('q\t80000\t35000\t39000\t-\tchr1\t100000\t100\t4100\t4000\t4000\t60\tcg:Z:4000M\n')
+            db=root/'refs.sqlite';cat=build_catalog(root,sources,self.refs,[],regional_factory=lambda parts,refs:ReferenceIndex.create(db,root,parts,refs))
+            ix=ReferenceIndex.open(db,root,cat.parts,self.refs)
+            try:
+                ids={p.source:k for k,p in cat.parts.items()}; req=[dict(kind='candidate_chr',chromosome='chr1',query_ids=[ids[q]],target_ids=[ids[t]])];tool=executable_identity(mapper)
+                def probe(group): return prep._supplement(root,cat,group,tool,'asm10',1,cache_only=True)
+                def run(**kw):return prepare_candidates(root,cat,ix,req,(),[],tool,reference_lengths=self.refs,preset='asm10',threads=1,probe_whole=probe,**kw)
+                tasks,pending,report=run();self.assertEqual(pending,[]);self.assertEqual(report['unanchored_target_windows'],1)
+                task,=tasks;self.assertEqual(task['kind'],'regional_discovery');verify_regional_task(root,task)
+                paf=(root/task['paf']).read_text().splitlines();self.assertTrue(any(l.split('\t')[4]=='-' and int(l.split('\t')[2])>=34990 for l in paf))
+                with mock.patch('server.tools.lgz_core.q0_regional_mapping._execute',side_effect=AssertionError('valid raw not reused')):
+                    self.assertEqual(run()[0][0]['task_id'],task['task_id'])
+                omissions=UnsearchedWindows();self.assertEqual(run(regional_frontier={},unsearched=omissions)[2]['frontier_omitted_windows'],1)
+                self.assertEqual({k for k,_ in omissions.record()},{ids[q],ids[t]})
+                with self.assertRaisesRegex(Q0EvidenceError,'skip-self'):run(skip_self=True)
+                # A complete exact matrix produced by the old mapper wins even over
+                # a reusable regional raw. A changed PAF is not such a matrix.
+                whole=prep._supplement(root,cat,req[0],tool,'asm10',1)
+                with mock.patch.object(candidates,'prepare_regional_mapping',side_effect=AssertionError('valid whole ignored')):
+                    regional,original,report=run()
+                self.assertEqual(regional,[]);self.assertEqual(report['unanchored_target_windows'],0)
+                self.assertEqual(probe(original[0])['task_id'],whole['task_id'])
+                (root/whole['paf']).write_text('corrupt')
+                self.assertEqual(run()[0][0]['task_id'],task['task_id'])
+            finally:ix.close()
 
     def test_known_sources_are_excluded_before_paf_decode_and_no_local_targets_is_not_failure(self):
         known={(SourceKey('ds','a'),SourceKey('ds','b'))};plan=self.plan(known)
@@ -191,7 +250,7 @@ class RegionalCandidatesTests(unittest.TestCase):
     def test_coordinator_maps_only_local_remaining_work(self):
         def mapper(root,catalog,query,targets,tool,**kwargs):return {'query':query.segment_id,'targets':sorted({t.segment_id for t in targets})}
         with mock.patch('server.tools.lgz_core.q0_regional_candidates.prepare_regional_mapping',side_effect=mapper) as run:
-            tasks,native,report=prepare_candidates(self.root,self.catalog,self.index,self.requests,set(),[],{},reference_lengths=self.refs,preset='asm10',threads=4)
+            tasks,native,report=prepare_candidates(self.root,self.catalog,self.index,self.requests,set(),[],{},reference_lengths=self.refs,preset='asm10',threads=4,probe_whole=lambda _:None)
         self.assertEqual(run.call_count,1);self.assertEqual(native,[]);self.assertEqual(tasks[0]['targets'],[self.ids['b']])
         self.assertEqual(report['regional_windows'],1)
 
@@ -214,7 +273,7 @@ class RegionalCandidatesTests(unittest.TestCase):
         with mock.patch.object(candidates.RegionalExecutor,'completed',completed), \
              mock.patch.object(candidates,'prepare_regional_mapping',side_effect=lambda *args,**kwargs:{'query':args[2].segment_id}):
             tasks,native,report=prepare_candidates(self.root,self.catalog,self.index,[],set(),[],{},
-                reference_lengths=self.refs,preset='asm10',threads=6,planner=planner)
+                reference_lengths=self.refs,preset='asm10',threads=6,planner=planner,probe_whole=lambda _:None)
         self.assertEqual([row['query'] for row in tasks],keys)
         self.assertEqual([row['query_ids'] for row in native],[[keys[0],keys[2]],[keys[1]]])
         self.assertEqual([row['target_ids'] for row in native],[[keys[0]],[keys[1]]])

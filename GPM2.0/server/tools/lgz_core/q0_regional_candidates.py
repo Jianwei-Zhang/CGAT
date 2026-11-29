@@ -2,8 +2,7 @@
 
 Query selection remains unchanged. Large-input mapper scope changes explicitly:
 actual source footprints are united across chromosomes, completed native source
-matrices and observed unsplit source pairs are reused, and only reference-local
-unknown relationships are mapped. These are not exhaustive all-source searches.
+matrices and observed unsplit source pairs are reused, and qualified query windows search local or unanchored targets. These are not exhaustive all-source searches.
 """
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -20,14 +19,14 @@ from .q0_regional_execution import ParentRequest, RegionalExecutor, plan_request
 from .q0_cigar_policy import WEAK_GLOBAL_SEED_POLICY, weak_global_seed_scope
 
 CANDIDATE_POLICY = {
-    "version": 3, "target_batching": TARGET_BATCH_POLICY, "weak_unroutable_global_profile": WEAK_GLOBAL_SEED_POLICY, "core_bases": 100000, "context_bases": 10000, "query_selection": "exact_legacy_missing_neighbor_and_expanded_split",
+    "version": 4, "target_batching": TARGET_BATCH_POLICY, "weak_unroutable_global_profile": WEAK_GLOBAL_SEED_POLICY, "core_bases": 100000, "context_bases": 10000, "query_selection": "exact_legacy_missing_neighbor_and_expanded_split",
     "query_context": "union_qualified_M_equal_reference_footprints_across_requested_chromosomes",
     "reference_identity": DISCOVERY_REFERENCE_IDENTITY, "minimum_query_footprint_bases": 100,
     "weak_only_alternatives": "keep_input_evidence_without_new_expansion_if_source_has_qualified_anchors",
-    "targets": "unobserved_reference_local_candidate_parts",
+    "targets": "unobserved_local_or_full_unanchored_target_parts",
     "reuse": "observed_unsplit_source_pairs_and_complete_native_part_matrices",
     "native_matrix_direction": "completed_unordered_relationship_not_both_direction_exhaustiveness",
-    "missing_reference_target": "whole_source_cache_only_keep_routable_siblings",
+    "missing_reference_target": "prefer_complete_native_else_qualified_query_windows_against_full_unanchored_targets",
     "native_seed_reuse": "complete_matrices_before_regional_planning_not_per_large_parent",
     "whole_source_equivalence": False,
 }
@@ -307,16 +306,13 @@ class CandidatePlan(CompletedNativeScopes):
         return plan_request(self.planning_request(key, eligible), self.index)
 
 
-def prepare_candidates(root, catalog, index, requests, observed, complete_tasks, tool, *, reference_lengths, preset, threads, skip_self=False, planner=None, regional_frontier=None, unsearched=None):
+def prepare_candidates(root, catalog, index, requests, observed, complete_tasks, tool, *, reference_lengths, preset, threads, probe_whole, skip_self=False, planner=None, regional_frontier=None, unsearched=None):
     if type(threads) is not int or threads < 1:
         raise Q0EvidenceError("candidate thread budget must be positive")
     if planner is None:
         planner = CandidatePlan(root,catalog,index,requests,observed,complete_tasks,tool,preset)
     elif planner.catalog is not catalog or planner.index is not index or planner.root != root or planner.tool != tool or planner.preset != preset:
         raise Q0EvidenceError("candidate planner belongs to another preparation")
-    # Seed lookup is opportunistic. planning_request() keeps every still-eligible
-    # unroutable target in the explicit native mask; the cache-only dispatcher,
-    # not a global completion prerequisite here, handles that unsearched scope.
     execution = RegionalExecutor(index, threads)
     mapper_threads = execution.budget.mapper_threads; workers = execution.budget.mapper_workers
     print(f"LGZ q0 regional execution: phase=candidate planners={execution.budget.planner_workers} "
@@ -327,7 +323,7 @@ def prepare_candidates(root, catalog, index, requests, observed, complete_tasks,
     report = {"policy":CANDIDATE_POLICY,"requested_parents":len(planner.query_chromosomes),
               "completed_native_scope_task_ids":planner.scope_task_ids,
               "approximate_scope_task_ids":planner.approximate_scope_task_ids,"requested_part_pairs":0,
-              "reused_part_pairs":0,"regional_windows":0,"fallback_parents":0,"weak_only_parents_not_expanded":0,"weak_only_parent_ids":[],
+              "reused_part_pairs":0,"regional_windows":0,"fallback_parents":0,"unanchored_target_windows":0,"weak_only_parents_not_expanded":0,"weak_only_parent_ids":[],
               "maximum_workers":workers,"mapper_threads":mapper_threads,
               "frontier_scope": regional_frontier is not None, "frontier_omitted_windows": 0, "target_batch_splits": 0}
     def consume(): tasks.append(completed_result(pending))
@@ -339,6 +335,28 @@ def prepare_candidates(root, catalog, index, requests, observed, complete_tasks,
             if eligible:
                 yield planner.planning_request(key, eligible)
     with RegionalWorkLog("candidate") as work, execution, ThreadPoolExecutor(max_workers=workers,thread_name_prefix="q0-candidate") as pool:
+        def dispatch(query, targets, ordinal):
+            work.add("candidates")
+            if skip_self and any(catalog.parts[t.segment_id].source.dataset == catalog.parts[query.segment_id].source.dataset for t in targets):
+                raise Q0EvidenceError("--skip-self conflicts with required regional candidate comparisons")
+            if regional_frontier is not None and not window_touches_frontier(query, targets, catalog.parts, regional_frontier):
+                if unsearched is None:
+                    raise Q0EvidenceError("q0 frontier omissions require a bound scope recorder")
+                unsearched.observe(query, targets, catalog.parts)
+                report["frontier_omitted_windows"] += 1
+                work.add("frontier_omitted")
+                return
+            report["regional_windows"] += 1
+            # Gate the original window, then dispatch every target of an accepted frame.
+            for batch_number, batch in enumerate(target_batches(targets)):
+                if batch_number:
+                    report["target_batch_splits"] += 1
+                if len(pending) >= workers: consume()
+                future = pool.submit(work.run, prepare_regional_mapping,root,catalog,query,batch,tool,
+                                     reference_bases=sum(reference_lengths.values()),preset=preset,threads=mapper_threads)
+                pending[future] = (*ordinal, batch_number)
+                if threads == 1: consume()  # Owner planning cannot overlap the one granted mapper CPU.
+
         for number, (parent_number, request, (planned,native,reason)) in enumerate(execution.completed(requests()), 1):
             key = request.segment_id
             parent_order[key] = parent_number
@@ -351,38 +369,39 @@ def prepare_candidates(root, catalog, index, requests, observed, complete_tasks,
                 targets = tuple(planner.keys(native))
                 item = fallback.setdefault(targets,{"kind":"candidate_chr","query_ids":[],"target_ids":list(targets),"regional_fallback":[]})
                 item["query_ids"].append(key);item["regional_fallback"].append({"query":key,"reason":reason})
-                report["fallback_parents"] += 1
-            for window_number, (query, targets) in enumerate(planned):
-                work.add("candidates")
-                if skip_self and any(catalog.parts[t.segment_id].source.dataset == catalog.parts[query.segment_id].source.dataset for t in targets):
-                    raise Q0EvidenceError("--skip-self conflicts with required regional candidate comparisons")
-                if regional_frontier is not None and not window_touches_frontier(query, targets, catalog.parts, regional_frontier):
-                    if unsearched is None:
-                        raise Q0EvidenceError("q0 frontier omissions require a bound scope recorder")
-                    unsearched.observe(query, targets, catalog.parts)
-                    report["frontier_omitted_windows"] += 1
-                    work.add("frontier_omitted")
-                    continue
-                report["regional_windows"] += 1
-                # Gate the original window, then dispatch every target of an accepted frame.
-                for batch_number, batch in enumerate(target_batches(targets)):
-                    if batch_number:
-                        report["target_batch_splits"] += 1
-                    if len(pending) >= workers: consume()
-                    future = pool.submit(work.run, prepare_regional_mapping,root,catalog,query,batch,tool,
-                                         reference_bases=sum(reference_lengths.values()),preset=preset,threads=mapper_threads)
-                    pending[future] = (parent_number, window_number, batch_number)
-                    if threads == 1: consume()  # Owner planning cannot overlap the one granted mapper CPU.
+            for i, (query, local_targets) in enumerate(planned):
+                dispatch(query, local_targets, (parent_number, 0, i))
             if number%100 == 0:
                 work.emit("progress")
-                print(f"LGZ q0 candidate regions: eligible_parents_completed={number} requested_parents={report['requested_parents']} completed={len(tasks)} fallback={report['fallback_parents']}",flush=True)
+                print(f"LGZ q0 candidate regions: eligible_parents_completed={number} requested_parents={report['requested_parents']} completed={len(tasks)}",flush=True)
+        # Probe the original grouped matrix, not one cache key per parent. On a
+        # miss, only a target lacking reference placement takes this new route.
+        groups = sorted(fallback.values(), key=lambda g: min(parent_order[k] for k in g["query_ids"]))
+        native_groups = []
+        for group in groups:
+            rows = sorted(group["regional_fallback"], key=lambda r: parent_order[r["query"]])
+            group.update(query_ids=[r["query"] for r in rows], regional_fallback=rows)
+            if any(r["reason"] == "target_without_qualified_reference" for r in rows) and probe_whole(group) is None:
+                full_targets = [TargetWindow(k, catalog.parts[k].interval.length, 0, catalog.parts[k].interval.length)
+                                for k in group["target_ids"]]
+                unresolved = []
+                for row in rows:
+                    key = row["query"]
+                    windows = planner.windows(key) if row["reason"] == "target_without_qualified_reference" else ()
+                    if not windows:
+                        unresolved.append(row)
+                        continue
+                    for i, query in enumerate(windows):
+                        report["unanchored_target_windows"] += 1
+                        dispatch(query, full_targets, (parent_order[key], 1, i))
+                if not unresolved:
+                    continue
+                group = {**group, "query_ids": [r["query"] for r in unresolved], "regional_fallback": unresolved}
+            native_groups.append(group)
+            report["fallback_parents"] += len(group["query_ids"])
+        native_groups.sort(key=lambda g: parent_order[g["query_ids"][0]])
         while pending: consume()
     report.update(execution.report)
     report["completed_regional_tasks"] = len(tasks)
     report["weak_only_parent_ids"].sort(key=parent_order.__getitem__)
-    native_groups = list(fallback.values())
-    for item in native_groups:
-        item["query_ids"].sort(key=parent_order.__getitem__)
-        item["regional_fallback"].sort(key=lambda row:parent_order[row["query"]])
-    native_groups.sort(key=lambda item:min(parent_order[key] for key in item["query_ids"]))
     return [task for _ordinal, task in sorted(tasks, key=lambda row:row[0])], native_groups, report

@@ -331,6 +331,8 @@ Rerun the same `run.sh` command, or use `bash "$SERVER/run.sh" -o ./gpm_server` 
 
 With `asm10`, Q0 regional supplementary mapping applies regardless of reference size. A partially placed segment is searched in windows. If a window has no localized target, only that window searches the remaining original candidate targets; its siblings keep their localized searches. A verified complete native result is reused first. This routing does not by itself select a reduced evidence scope or change minimap2 filtering.
 
+In the subsequent candidate-chromosome search, a target without reference placement does not invalidate a query’s anchored windows. On a complete-matrix cache miss, only those query windows are mapped against that target’s full sequence. Local targets keep their existing search. These results are regional evidence, not a complete whole-segment matrix. A query without usable windows retains the existing cache-only fallback.
+
 For non-regional Q0 candidate-chromosome alignments, `--threads N` is a shared budget: independent minimap2 jobs can overlap, while identical requests share a verified PAF. Discovery rounds still run in dependency order. Concurrency also requires a known job memory budget; otherwise mapping stays serial. On Donau, request memory as well as CPUs in the scheduler job (not a new CGAT flag). A small memory reservation is not treated as the node's free RAM.
 
 On compute nodes where update sources are unreachable, startup verifies the local installation and aligns `.lib/` (or legacy `.prepare_lib/` / `.runtime/prepared/` compatibility runtimes) without downloading. Detailed failed checks are saved in `.runtime/run_all/update-check.log`; offline startup does not imply that the local version is the latest.
