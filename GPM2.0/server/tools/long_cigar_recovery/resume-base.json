@@ -100,6 +100,7 @@
         "tools/grt_core/q0_paths.py": "6779130194d3107c32f70b3b7d4bfe3f667499e19b31234fee1c9f691323251d",
         "tools/grt_core/q0_preparation.py": "6779130194d3107c32f70b3b7d4bfe3f667499e19b31234fee1c9f691323251d",
         "tools/grt_core/q0_publication.py": "6779130194d3107c32f70b3b7d4bfe3f667499e19b31234fee1c9f691323251d",
+        "tools/grt_core/q0_published_handoff.py": "6779130194d3107c32f70b3b7d4bfe3f667499e19b31234fee1c9f691323251d",
         "tools/grt_core/q0_query_windows.py": "6779130194d3107c32f70b3b7d4bfe3f667499e19b31234fee1c9f691323251d",
         "tools/grt_core/q0_reference_competition.py": "6779130194d3107c32f70b3b7d4bfe3f667499e19b31234fee1c9f691323251d",
         "tools/grt_core/q0_reference_index.py": "6779130194d3107c32f70b3b7d4bfe3f667499e19b31234fee1c9f691323251d",

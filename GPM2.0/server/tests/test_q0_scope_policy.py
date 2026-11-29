@@ -67,7 +67,7 @@ class AutomaticQ0ScopeTests(unittest.TestCase):
         for extra, scope in (([], "full"), (["--supplement-scope", "auto"], "auto"),
                              (["--supplement-scope", "positive_threshold"], "positive_threshold")):
             with self.subTest(scope=scope), mock.patch("sys.argv", ["q0", "--server-dir", ".", *extra]), \
-                    mock.patch.object(cli, "prepare_evidence") as prepare:
+                    mock.patch.object(cli.prep, "prepare_evidence") as prepare:
                 cli.main()
                 self.assertEqual(prepare.call_args.kwargs["supplement_scope"], scope)
 
