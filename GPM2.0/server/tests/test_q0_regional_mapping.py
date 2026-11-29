@@ -441,6 +441,35 @@ class RegionalMappingTests(unittest.TestCase):
         self.assertTrue(data.pair_links)
         self.assertTrue(all(link.hit.artifact==task["paf"] for link in data.pair_links))
         self.assertTrue(all(link.hit.mapq==255 for link in data.pair_links))
+        # Normal step 20 must select from the same projected rows without opening
+        # raw/chaining receipts or re-projecting raw CIGARs (including nested reads).
+        from server.tools.lgz_core import q0_regional_mapping as mapping
+        from server.tools.lgz_core.q0_published_handoff import published_handoff, producer_digest
+        digest = prep.sha256_file(Path(prep.__file__))
+        self.assertEqual(producer_digest('q0_preparation.py', digest),
+                         '3de3acc5fc0afecf63962d87d2c6d91f04704ba50b8c0aafc0b354fce7bca7df')
+        self.assertEqual(producer_digest('q0_preparation.py', 'future-edit'), 'future-edit')
+        with published_handoff(self.root) as handoff, \
+             mock.patch.object(mapping, 'verify_regional_task', side_effect=AssertionError('replaying raw CIGAR')), \
+             mock.patch.object(prep, 'identity', wraps=prep.identity) as checked:
+            selected = load_evidence_input(self.root)
+            self.assertEqual(selected.pair_links, data.pair_links)
+            self.assertEqual(selected.ready_manifest_identity, data.ready_manifest_identity)
+            self.assertEqual(set(c.args[1] for c in checked.call_args_list), set(paths) | {relative, task['paf']})
+            n = checked.call_count
+            self.assertIs(prep.load_verified_evidence(self.root), selected.verified_manifest)
+            handoff.confirm_inputs()
+            self.assertEqual(checked.call_count, n)
+            projected = self.root / task['paf']
+            original = projected.read_bytes(); projected.write_bytes(b'!' + original[1:])
+            with self.assertRaisesRegex(Q0EvidenceError, 'changed'):
+                handoff.confirm_inputs()
+            with published_handoff(self.root), self.assertRaisesRegex(Q0EvidenceError, 'changed'):
+                prep.load_verified_evidence(self.root)
+            projected.write_bytes(original)
+            prep.atomic_write_json(self.root/prep.MANIFEST, manifest)
+            with self.assertRaisesRegex(Q0EvidenceError, 'changed'):
+                prep.load_verified_evidence(self.root)
         # Removing any raw/chaining dependency is not a valid ready manifest.
         manifest["outputs"]=[row for row in manifest["outputs"] if not row["path"].endswith("/chaining/result.paf")]
         prep.atomic_write_json(self.root/prep.MANIFEST,manifest)

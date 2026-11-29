@@ -33,6 +33,7 @@ from typing import Callable, Iterable
 
 try:
     from lgz_core.common import *
+    from lgz_core.q0_published_handoff import published_handoff
     from lgz_core.q0_preparation import MANIFEST as Q0_EVIDENCE_MANIFEST, load_verified_evidence
     from lgz_core.q0_sources import Q0EvidenceError, SourceKey
     from lgz_core.q0_admission import build_q0
@@ -40,6 +41,7 @@ try:
         available_intervals, stage_selection, freeze_manifest, validate_prepared_q0)
 except ModuleNotFoundError:  # Imported as server.tools.grt_prepare_inputs.
     from .lgz_core.common import *
+    from .lgz_core.q0_published_handoff import published_handoff
     from .lgz_core.q0_preparation import MANIFEST as Q0_EVIDENCE_MANIFEST, load_verified_evidence
     from .lgz_core.q0_sources import Q0EvidenceError, SourceKey
     from .lgz_core.q0_admission import build_q0
@@ -685,6 +687,11 @@ def commit_prepared_outputs(stage_grt: Path, stage_metadata: Path, server_dir: P
 
 
 def prepare(args: argparse.Namespace) -> None:
+    with published_handoff(args.server_dir.resolve()) as handoff:
+        _prepare(args, handoff)
+
+
+def _prepare(args: argparse.Namespace, handoff) -> None:
     server_dir = args.server_dir.resolve()
     metadata_dir = workspace_join(server_dir, "metadata")
     if not server_dir.is_dir():
@@ -829,8 +836,9 @@ def prepare(args: argparse.Namespace) -> None:
         alignment_versions[dataset_name] = version_path.read_text(encoding="utf-8").strip().splitlines()[0]
 
 
+    print("LGZ prepare phase: reading published Q0 evidence (no regional CIGAR replay)", flush=True)
     try:
-        q0_evidence = load_verified_evidence(server_dir)
+        load_verified_evidence(server_dir)
     except Q0EvidenceError as exc:
         fail(f"q0 evidence is not ready; run prepare_q0_evidence.sh first: {exc}")
 
@@ -1305,8 +1313,7 @@ def prepare(args: argparse.Namespace) -> None:
             ],
         )
 
-        if q0_evidence != load_verified_evidence(server_dir):
-            fail("q0 evidence changed while building q0/donors")
+        handoff.confirm_inputs()
         commit_prepared_outputs(stage_grt, stage_metadata, server_dir)
         print(
             f"Prepared LGZ q0/D0/Dtel: recipe={recipe_id}, "

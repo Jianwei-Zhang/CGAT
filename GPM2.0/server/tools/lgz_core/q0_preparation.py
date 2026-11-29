@@ -32,6 +32,7 @@ from .q0_catalog import (CATALOG_SCHEMA, CandidateCatalog, DISCOVERY_REFERENCE_I
 from .q0_regional_discovery import REGIONAL_POLICY, LocalReferenceCache, enabled as regional_enabled, observe_part_hits, prepare_partial
 from .q0_regional_candidates import CANDIDATE_POLICY, CandidatePlan, CompletedNativeScopes, prepare_candidates
 from .q0_cigar_policy import WEAK_GLOBAL_SEED_POLICY, weak_global_seed_scope
+from .q0_published_handoff import consumer_for, producer_digest
 from .q0_sources import Q0EvidenceError, SourceKey
 from .q0_scope_policy import (AUTO_SCOPE, FULL_SCOPE, PROOF_REPAIR_SCOPE, AutoScopePolicy, ScopeDecision,
                               ScopeWorkload, decide_scope)
@@ -138,7 +139,7 @@ def table(root: Path, relative: str, fields: Iterable[str]) -> list[dict[str, st
 def builder_identity() -> str:
     root = Path(__file__).parent
     return stable_id("q0-evidence-builder", [
-        [name, sha256_file(root / name)] for name in (
+        [name, producer_digest(name, sha256_file(root / name))] for name in (
             "q0_preparation.py", "q0_candidate_schedule.py", "q0_catalog.py", "q0_sources.py", "q0_alignments.py", "q0_paf_io.py", "q0_selection_cache.py", "common.py",
             "q0_query_windows.py", "q0_reference_index.py", "q0_regional_mapping.py",
             "q0_cigar_policy.py", "q0_mapper_guard.py", "q0_native_frontier.py", "q0_frontier_scope.py", "q0_scope_policy.py",
@@ -174,6 +175,11 @@ def _request_identity(inputs, tool, policy, builder, scope_decision=None):
 def load_verified_evidence(root: Path, *, _draft=None) -> dict:
     """No fallback: consumers must reject missing, stale, or damaged evidence."""
     root = root.resolve()
+    handoff = consumer_for(root) if _draft is None else None
+    if handoff is not None:
+        handoff.require_same_generation()
+        if handoff.manifest is not None:
+            return handoff.manifest
     # Repair verifies complete private in-memory manifests through the same
     # consumer. Canonical callers never see intermediate scoped generations.
     manifest = json_file(workspace_artifact_path(root, MANIFEST)) if _draft is None else _draft
@@ -195,12 +201,16 @@ def load_verified_evidence(root: Path, *, _draft=None) -> dict:
         for row in rows:
             if not isinstance(row, dict) or not isinstance(row.get("path"), str):
                 raise Q0EvidenceError(f"invalid q0 {field} identity")
-            if row["path"] in paths or identity(root, row["path"]) != row:
+            if row["path"] in paths or (handoff is None and identity(root, row["path"]) != row):
                 raise Q0EvidenceError(f"q0 evidence changed or duplicated: {row['path']}")
+            if handoff is not None and field == "inputs":
+                handoff.bind(row)
             paths.add(row["path"])
     outputs = {row["path"]: row for row in manifest["outputs"]}
     if manifest.get("catalog") not in outputs:
         raise Q0EvidenceError("q0 candidate catalog is not bound to its manifest")
+    if handoff is not None:
+        handoff.bind(outputs[manifest["catalog"]])
     catalog = json_file(artifact_path(root, manifest["catalog"]))
     if catalog.get("schema") != CATALOG_SCHEMA:
         raise Q0EvidenceError("unsupported q0 candidate catalog")
@@ -274,6 +284,22 @@ def load_verified_evidence(root: Path, *, _draft=None) -> dict:
         for row in catalog["base_alignments"]:
             if not {row["query_fasta"], row["target_fasta"], row["paf"]} <= inputs:
                 raise Q0EvidenceError("q0 base alignment is not bound to its inputs")
+        # Both inventories are already indexed by path. Rebuilding their
+        # union for every PAF record turns a linear check into evidence × files.
+        for row in catalog["evidence"].values():
+            artifact = row["artifact"]
+            if artifact not in inputs and artifact not in outputs:
+                raise Q0EvidenceError("q0 candidate references an unbound alignment artifact")
+        if handoff is not None:
+            # The producer already verified raw-to-projected geometry before publication.
+            # The selector consumes the committed PAF, not raw mapper/context/guard files.
+            for relative in dict.fromkeys(task["paf"] for task in catalog["supplementary_alignments"]):
+                handoff.bind(outputs[relative])
+            if selection_output is not None:
+                handoff.bind(outputs[selection_output])
+            handoff.require_same_generation()
+            handoff.manifest = manifest
+            return manifest
         regional_members = None
         junction_ids = set(report.get('junction_review_task_ids', ())) if scope == threshold_scope else set()
         for task in catalog["supplementary_alignments"]:
@@ -308,12 +334,6 @@ def load_verified_evidence(root: Path, *, _draft=None) -> dict:
             expected_outputs.update(required | {receipt_path})
         if set(outputs) != expected_outputs:
             raise Q0EvidenceError("q0 output inventory differs from the catalog's requirements")
-        # Both inventories are already indexed by path. Rebuilding their
-        # union for every PAF record turns a linear check into evidence × files.
-        for row in catalog["evidence"].values():
-            artifact = row["artifact"]
-            if artifact not in inputs and artifact not in outputs:
-                raise Q0EvidenceError("q0 candidate references an unbound alignment artifact")
     except (KeyError, TypeError) as exc:
         raise Q0EvidenceError(f"invalid q0 evidence dependency inventory: {exc}") from exc
     return manifest
