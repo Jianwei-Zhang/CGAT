@@ -17,7 +17,7 @@ except ModuleNotFoundError:
 
 from .repair_common import *
 from .source_intervals import SourceAuthorization
-from .q0_publication import FREEZE, FREEZE_SCHEMA, SELECTION, row_hash
+from .stage_metadata import published_repair_freeze
 
 
 def publish_repair_metadata(
@@ -138,67 +138,6 @@ def publish_repair_metadata(
 
 
 
-def _verify_repair_sources(sources, rows, threads):
-    # Check the already loaded strings, not the source files. Bound temporary
-    # ASCII buffers per active thread even for a chromosome-sized contig.
-    from hashlib import sha256
-    todo, lock = iter(rows), Lock()
-    def worker():
-        while True:
-            with lock:
-                row = next(todo, None)
-            if row is None:
-                return
-            key = row["source"]["dataset"], row["source"]["contig"]
-            sequence, digest = sources[key], sha256()
-            for start in range(0, len(sequence), 1 << 20):
-                digest.update(sequence[start:start + (1 << 20)].encode("ascii"))
-            if digest.hexdigest() != row["sequence_sha256"]:
-                fail(f"LGZ repair original source differs from frozen sequence: {key}")
-
-    slots = min(threads, len(rows))
-    if slots < 2:
-        return worker()
-    with ThreadPoolExecutor(max_workers=slots) as pool:
-        for task in [pool.submit(worker) for _ in range(slots)]:
-            task.result()
-
-
-def _published_repair_freeze(root, stage_row, recipe, q0_rows, sources, threads):
-    """Consume the sealed inputs used by staged repair, not the Step19 alignment tree or Dtel."""
-    checkpoint = json.loads(workspace_join(root, stage_row["checkpoint_relpath"]).read_bytes())
-    freeze_path = workspace_join(root, FREEZE)
-    payload = freeze_path.read_bytes()
-    outputs = checkpoint["output_hashes"]
-    if (checkpoint["status"] != "success" or checkpoint["stage"] != "donor_freeze"
-            or checkpoint["recipe_id"] != recipe["recipe_id"] or checkpoint["donor_set_id"] != recipe["donor_set_id"]
-            or outputs.get(FREEZE, outputs.get(freeze_path.relative_to(root).as_posix())) != sha256_bytes(payload)):
-        fail("LGZ repair requires the published donor freeze for this recipe")
-    frozen = json.loads(payload)
-    if frozen["schema"] != FREEZE_SCHEMA or frozen["selection"] != SELECTION:
-        fail("unsupported LGZ repair donor freeze")
-    # Immutable consumer inputs only. The per-version rows live in two mutable
-    # registries: Q1/Q2 may already exist on resume, so bind only their Q0 rows.
-    for name in (SELECTION, "metadata/grt_recipe.tsv", "metadata/grt_donor_sets.tsv",
-                 "metadata/grt_donor_members.tsv", "metadata/grt_donor_fragments.tsv", "grt/q/q0.fa"):
-        if sha256_file(workspace_join(root, name)) != frozen["artifacts"][name]:
-            fail(f"LGZ repair frozen input changed: {name}")
-    evidence = [r for r in read_tsv(workspace_join(root, "metadata/grt_evidence_registry.tsv"), EVIDENCE_FIELDS)
-                if r["stage"] == "q0_construction"]
-    if row_hash(q0_rows, Q_SEGMENT_FIELDS) != frozen["q0_rows_sha256"] or row_hash(evidence, EVIDENCE_FIELDS) != frozen["q0_evidence_sha256"]:
-        fail("LGZ repair frozen Q0 segment or evidence rows changed")
-    domains = {recipe["primary_dataset"], *json.loads(recipe["support_datasets_json"])}
-    frozen_paths = {name: workspace_join(root, path) for name, path in frozen["source_fastas"].items()}
-    current_paths = {r["dataset_name"]: workspace_join(root, r["fasta_relpath"])
-                     for r in read_tsv(workspace_join(root, "metadata/datasets.tsv")) if r["dataset_name"] in domains}
-    if (set(current_paths) != domains or current_paths != frozen_paths
-            or {(r["source"]["dataset"], r["source"]["contig"]) for r in frozen["sources"]}
-                != {key for key in sources if key[0] in domains}):
-        fail("LGZ repair original source inventory differs from frozen recipe")
-    _verify_repair_sources(sources, frozen["sources"], threads)
-    return frozen
-
-
 def execution_context(args: argparse.Namespace, *, load_q0: bool = True) -> dict[str, object]:
     server_dir = args.server_dir.resolve()
     package = read_single(workspace_join(server_dir, "metadata/package.tsv"))
@@ -228,7 +167,7 @@ def execution_context(args: argparse.Namespace, *, load_q0: bool = True) -> dict
     q0_rows = [row for row in all_q_rows if row["q_version"] == "q0"]
     if not q0_rows:
         fail("LGZ repair requires a prepared q0 mapping")
-    frozen_q0 = _published_repair_freeze(
+    frozen_q0 = published_repair_freeze(
         server_dir, stage_row, recipe, q0_rows, sources, execution_threads(getattr(args, "threads", 1))
     )
     authorization = SourceAuthorization.load(server_dir, sources, frozen=frozen_q0)

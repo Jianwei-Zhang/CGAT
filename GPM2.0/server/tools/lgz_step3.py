@@ -40,13 +40,11 @@ try:
     from lgz_core import *
     from lgz_core.common import *
     from lgz_core.source_intervals import SourceAuthorization, attach_authorizations
-    from lgz_core.q0_publication import validate_prepared_q0
     from lgz_core.mummer import command_identity, mummer_parameters, parse_mummer_coords, run_logged
 except ModuleNotFoundError:  # Imported as server.tools.grt_step3.
     from .lgz_core import *
     from .lgz_core.common import *
     from .lgz_core.source_intervals import SourceAuthorization, attach_authorizations
-    from .lgz_core.q0_publication import validate_prepared_q0
     from .lgz_core.mummer import command_identity, mummer_parameters, parse_mummer_coords, run_logged
 
 
@@ -301,10 +299,10 @@ def source_interval_for_oriented_record(
     )
 
 
-def verify_telomere_donor_freeze(
+def load_telomere_donors(
     server_dir: Path,
     recipe: dict[str, str],
-) -> tuple[dict[str, str], list[dict[str, str]], dict[str, str]]:
+) -> tuple[dict[str, str], list[dict[str, str]]]:
     donor_sets = read_tsv(
         workspace_join(server_dir, "metadata/grt_donor_sets.tsv"),
         [
@@ -333,20 +331,9 @@ def verify_telomere_donor_freeze(
     manifest = read_tsv(workspace_join(server_dir, donor_set["manifest_relpath"]), DONOR_MEMBER_FIELDS)
     if members != manifest or len(members) != int(donor_set["member_count"]):
         fail("frozen Dtel manifest differs from its member registry")
-    records = dict(read_fasta_allow_empty(donor_path))
-    if set(records) != {row["fasta_record_name"] for row in members}:
-        fail("frozen Dtel FASTA records differ from its manifest")
-    for member in members:
-        if sha256_bytes(records[member["fasta_record_name"]].encode("ascii")) != member[
-            "sequence_sha256"
-        ]:
-            fail(f"frozen Dtel member checksum changed: {member['member_id']}")
-    donor_freeze = json.loads(
-        (workspace_join(server_dir, "grt/checkpoints/donor_freeze.json")).read_text(encoding="utf-8")
-    )
-    if donor_freeze.get("tel_donor_set_id") != donor_set["donor_set_id"]:
-        fail("donor-freeze checkpoint does not reference the recipe Dtel")
-    return donor_set, members, donor_freeze
+    # Publication proved each Dtel member is its complete, forward source.
+    # Its bound registry, actual FASTA digest and the loaded sources are unchanged.
+    return donor_set, members
 
 
 def cached_terminal_mummer(
@@ -360,7 +347,6 @@ def cached_terminal_mummer(
     donor_lengths: dict[str, int],
     tools: dict[str, dict[str, str]],
     threads: int,
-    should_align: bool,
 ) -> tuple[Path, bool, dict[str, object]]:
     if terminal == "5prime":
         query_offset = 0
@@ -384,7 +370,7 @@ def cached_terminal_mummer(
         "donor_target_sha256": donor_set["fasta_sha256"],
         "tools": {name: command_identity(identity) for name, identity in tools.items()},
         "parameters": mummer_parameters(threads),
-        "should_align": should_align,
+        "should_align": True,
     }
     fingerprint = json_hash(fingerprint_payload)
     terminal_key = stable_id("terminal", [chromosome, terminal], 16)
@@ -443,69 +429,57 @@ def cached_terminal_mummer(
         delta = temporary / "result.delta"
         filtered = temporary / "result.filtered.delta"
         coords = temporary / "result.coords"
-        if should_align:
-            donor_path = workspace_join(server_dir, donor_set["fasta_relpath"])
-            prefix = temporary / "result"
-            run_logged(
-                [
-                    tools["nucmer"]["resolved"],
-                    "--maxmatch",
-                    "-c",
-                    str(MUMMER_MIN_CLUSTER),
-                    "-l",
-                    str(MUMMER_MIN_MATCH),
-                    "--batch=500000000",
-                    "-t",
-                    str(execution_threads(threads)),
-                    "-p",
-                    str(prefix),
-                    str(donor_path),
-                    str(temporary / "query.fa"),
-                ],
-                temporary,
-                temporary / "nucmer.command.txt",
-                temporary / "nucmer.stdout.log",
-                temporary / "nucmer.stderr.log",
-            )
-            if not delta.is_file() or delta.stat().st_size == 0:
-                fail(f"nucmer did not create a non-empty delta for {chromosome}:{terminal}")
-            run_logged(
-                [
-                    tools["delta-filter"]["resolved"],
-                    "-r",
-                    "-l",
-                    str(MUMMER_MIN_ALIGNMENT),
-                    str(delta),
-                ],
-                temporary,
-                temporary / "delta_filter.command.txt",
-                temporary / "delta_filter.stdout.log",
-                temporary / "delta_filter.stderr.log",
-                filtered,
-            )
-            if not filtered.is_file():
-                fail(f"delta-filter did not create output for {chromosome}:{terminal}")
-            run_logged(
-                [tools["show-coords"]["resolved"], "-r", "-l", str(filtered)],
-                temporary,
-                temporary / "show_coords.command.txt",
-                temporary / "show_coords.stdout.log",
-                temporary / "show_coords.stderr.log",
-                coords,
-            )
-            if not coords.is_file():
-                fail(f"show-coords did not create output for {chromosome}:{terminal}")
-        else:
-            for path in (delta, filtered, coords):
-                path.write_bytes(b"")
-            for prefix in ("nucmer", "delta_filter", "show_coords"):
-                (temporary / f"{prefix}.command.txt").write_text(
-                    "skipped: terminal is present or frozen Dtel is empty\n",
-                    encoding="utf-8",
-                    newline="",
-                )
-                (temporary / f"{prefix}.stdout.log").write_text("", encoding="utf-8")
-                (temporary / f"{prefix}.stderr.log").write_text("", encoding="utf-8")
+        donor_path = workspace_join(server_dir, donor_set["fasta_relpath"])
+        prefix = temporary / "result"
+        run_logged(
+            [
+                tools["nucmer"]["resolved"],
+                "--maxmatch",
+                "-c",
+                str(MUMMER_MIN_CLUSTER),
+                "-l",
+                str(MUMMER_MIN_MATCH),
+                "--batch=500000000",
+                "-t",
+                str(execution_threads(threads)),
+                "-p",
+                str(prefix),
+                str(donor_path),
+                str(temporary / "query.fa"),
+            ],
+            temporary,
+            temporary / "nucmer.command.txt",
+            temporary / "nucmer.stdout.log",
+            temporary / "nucmer.stderr.log",
+        )
+        if not delta.is_file() or delta.stat().st_size == 0:
+            fail(f"nucmer did not create a non-empty delta for {chromosome}:{terminal}")
+        run_logged(
+            [
+                tools["delta-filter"]["resolved"],
+                "-r",
+                "-l",
+                str(MUMMER_MIN_ALIGNMENT),
+                str(delta),
+            ],
+            temporary,
+            temporary / "delta_filter.command.txt",
+            temporary / "delta_filter.stdout.log",
+            temporary / "delta_filter.stderr.log",
+            filtered,
+        )
+        if not filtered.is_file():
+            fail(f"delta-filter did not create output for {chromosome}:{terminal}")
+        run_logged(
+            [tools["show-coords"]["resolved"], "-r", "-l", str(filtered)],
+            temporary,
+            temporary / "show_coords.command.txt",
+            temporary / "show_coords.stdout.log",
+            temporary / "show_coords.stderr.log",
+            coords,
+        )
+        if not coords.is_file():
+            fail(f"show-coords did not create output for {chromosome}:{terminal}")
         parse_mummer_coords(
             coords,
             "step3",
@@ -1302,7 +1276,7 @@ def build_events_usage_attempts(
                 reason = (
                     "all_terminal_candidates_conflicted"
                     if status == "conflicted"
-                    else "no_valid_terminal_candidate"
+                    else terminal_row["reason"] or "no_valid_terminal_candidate"
                 )
                 terminal_row["final_status"] = "unresolved"
                 terminal_row["reason"] = reason
@@ -1457,11 +1431,12 @@ def run_step3(
     tools: dict[str, dict[str, str]],
     minimap: dict[str, str],
     threads: int,
-    source_authorization=None,
+    *,
+    source_authorization,
+    q2_sha256: str,
 ) -> tuple[dict[str, object], bool]:
-    authorization = source_authorization or SourceAuthorization.load(server_dir, sources)
+    authorization = source_authorization
     authorization.validate_paths(input_paths)
-    q2_sha256 = sha256_file(workspace_join(server_dir, "grt/q/q2.fa"))
     fingerprint_payload = {
         "workflow": WORKFLOW,
         "engine_version": ENGINE_VERSION,
@@ -1505,7 +1480,7 @@ def run_step3(
     temporary = Path(tempfile.mkdtemp(prefix=".step3.", dir=artifact_dir.parent))
     q3_temporary = workspace_join(server_dir, f"grt/q/.q3.fa.tmp.{os.getpid()}")
     members_by_record = {row["fasta_record_name"]: row for row in donor_members}
-    donor_records = dict(read_fasta_allow_empty(workspace_join(server_dir, donor_set["fasta_relpath"])))
+    donor_records = {r["fasta_record_name"]: sources[r["dataset_name"], r["contig_name"]] for r in donor_members}
     donor_lengths = {name: len(sequence) for name, sequence in donor_records.items()}
     terminal_rows: list[dict[str, object]] = []
     candidates: list[dict[str, object]] = []
@@ -1532,7 +1507,12 @@ def run_step3(
                     "accepted_event_id": "",
                     "reason": "telomere_signal_already_present" if signal["present"] else "",
                 }
-                should_align = not bool(signal["present"]) and bool(donor_records)
+                if signal["present"] or not donor_members:
+                    if not signal["present"]:
+                        row["reason"] = "empty_telomere_donor_set"
+                    terminal_rows.append(row)
+                    print(f"LGZ Step3 {chromosome}:{terminal}: skipped ({row['reason']})", flush=True)
+                    continue
                 cache_dir, cache_hit, identity = cached_terminal_mummer(
                     server_dir,
                     chromosome,
@@ -1544,7 +1524,6 @@ def run_step3(
                     donor_lengths,
                     tools,
                     threads,
-                    should_align,
                 )
                 print(
                     f"LGZ Step3 MUMmer {chromosome}:{terminal}: "
@@ -1571,18 +1550,8 @@ def run_step3(
                     members_by_record,
                     donor_lengths,
                 )
-                terminal_candidates = (
-                    extract_terminal_candidates(
-                        chromosome,
-                        terminal,
-                        object_id,
-                        alignments,
-                        members_by_record,
-                        donor_records,
-                        rules,
-                    )
-                    if not signal["present"]
-                    else []
+                terminal_candidates = extract_terminal_candidates(
+                    chromosome, terminal, object_id, alignments, members_by_record, donor_records, rules,
                 )
                 row["candidate_count"] = len(terminal_candidates)
                 row["mummer_query_relpath"] = query_relpath
@@ -1689,9 +1658,9 @@ def run_step3(
             if row["outcome"] == "accepted"
         }
         for row in terminal_rows:
-            if row["initial_status"] == "present":
-                status = "background"
-            elif (str(row["chr"]), str(row["terminal"])) in accepted_by_terminal:
+            if "task_evidence_id" not in row:
+                continue  # No MUMmer search was performed for this end.
+            if (str(row["chr"]), str(row["terminal"])) in accepted_by_terminal:
                 status = "accepted"
             else:
                 status = "rejected"
@@ -2413,6 +2382,26 @@ def publish_metadata_and_finalize(
     return final_path
 
 
+def published_q2_input(server_dir, donor_set_id, authorization, q2_rows):
+    """Consume only the published Q2 sequence and segment rows, not Step2 candidate diagnostics."""
+    row = published_stage_row(server_dir, "step2", donor_set_id)
+    checkpoint = json.loads(workspace_join(server_dir, row["checkpoint_relpath"]).read_bytes())
+    if (checkpoint["stage"] != "step2" or checkpoint["status"] != "success" or
+            checkpoint["fingerprint_payload"]["source_authorization"] != authorization.fingerprint):
+        fail("Step2 is not complete for this frozen source authorization")
+    hashes = checkpoint["output_hashes"]
+    q2 = "grt/q/q2.fa"
+    q2_sha = row["q_output_sha256"]
+    if hashes.get(q2) != q2_sha or sha256_file(workspace_join(server_dir, q2)) != q2_sha:
+        fail("published Q2 FASTA differs from the completed Step2 result")
+    logical = "grt/evidence/step2/q_segments.tsv"
+    segments = workspace_join(server_dir, logical)
+    expected = hashes.get(logical, hashes.get(segments.relative_to(server_dir).as_posix()))
+    if sha256_file(segments) != expected or read_tsv(segments, Q_SEGMENT_FIELDS) != q2_rows:
+        fail("published Q2 segment registry differs from the completed Step2 result")
+    return q2_sha
+
+
 def execute(args: argparse.Namespace) -> None:
     server_dir = args.server_dir.resolve()
     package = read_single(workspace_join(server_dir, "metadata/package.tsv"))
@@ -2436,17 +2425,17 @@ def execute(args: argparse.Namespace) -> None:
             "final_q_relpath",
         ],
     )
-    donor_set, donor_members, _donor_freeze = verify_telomere_donor_freeze(
-        server_dir, recipe
-    )
-    frozen_q0 = validate_prepared_q0(server_dir) if package["schema_version"] in Q0_PACKAGE_SCHEMA_VERSIONS else None
     sources = source_catalog(server_dir)
-    authorization = SourceAuthorization.load(server_dir, sources, frozen=frozen_q0)
-    assignments = assignment_map(server_dir)
     q_rows = read_tsv(workspace_join(server_dir, "metadata/grt_q_segments.tsv"), Q_SEGMENT_FIELDS)
-    q2_rows = [row for row in q_rows if row["q_version"] == "q2"]
-    if not q2_rows or not (workspace_join(server_dir, "grt/q/q2.fa")).is_file():
-        fail("Step3 requires a completed q2/Step1-3 mapping")
+    frozen = published_repair_freeze(
+        server_dir, published_stage_row(server_dir, "donor_freeze", recipe["donor_set_id"]), recipe,
+        [r for r in q_rows if r["q_version"] == "q0"], sources, execution_threads(args.threads), telomere=True,
+    )
+    authorization = SourceAuthorization.load(server_dir, sources, frozen=frozen)
+    donor_set, donor_members = load_telomere_donors(server_dir, recipe)
+    assignments = assignment_map(server_dir)
+    q2_rows = [r for r in q_rows if r["q_version"] == "q2"]
+    q2_sha256 = published_q2_input(server_dir, recipe["donor_set_id"], authorization, q2_rows)
     chromosome_order, q2_paths, q2_records = load_q_paths(
         server_dir, "q2", q2_rows, sources
     )
@@ -2462,7 +2451,7 @@ def execute(args: argparse.Namespace) -> None:
         {
             "recipe_id": recipe["recipe_id"],
             "tel_donor_set_id": donor_set["donor_set_id"],
-            "q2_sha256": sha256_file(workspace_join(server_dir, "grt/q/q2.fa")),
+            "q2_sha256": q2_sha256,
             "engine_version": ENGINE_VERSION,
             "tools": {
                 name: command_identity(identity)
@@ -2487,6 +2476,7 @@ def execute(args: argparse.Namespace) -> None:
         minimap,
         args.threads,
         source_authorization=authorization,
+        q2_sha256=q2_sha256,
     )
     final_path = publish_metadata_and_finalize(
         server_dir, result, sources, tools, minimap

@@ -9,6 +9,8 @@ except ModuleNotFoundError:
 import os
 import re
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 from pathlib import Path
 
 from .common import *
@@ -146,16 +148,83 @@ def verify_donor_freeze(
             member_rows,
             dict(read_fasta_allow_empty(donor_path)),
         )
-    stage_rows = read_tsv(workspace_join(server_dir, "metadata/grt_stage_status.tsv"), STAGE_FIELDS)
-    donor_rows = [row for row in stage_rows if row["stage"] == "donor_freeze"]
-    if len(donor_rows) != 1:
-        fail("donor_freeze stage row is missing or duplicated")
-    donor_freeze = donor_rows[0]
-    checkpoint_path = workspace_join(server_dir, donor_freeze["checkpoint_relpath"])
-    if (
-        not checkpoint_path.is_file()
-        or sha256_file(checkpoint_path) != donor_freeze["checkpoint_sha256"]
-        or donor_freeze["donor_set_id"] != donor_set["donor_set_id"]
-    ):
-        fail("donor_freeze checkpoint identity is invalid")
-    return donor_set, member_rows, donor_freeze
+    return donor_set, member_rows, published_stage_row(server_dir, "donor_freeze", recipe["donor_set_id"])
+
+
+def _verify_repair_sources(sources, rows, threads):
+    # Check the already loaded strings, not the source files. Bound temporary
+    # ASCII buffers per active thread even for a chromosome-sized contig.
+    from hashlib import sha256
+    todo, lock = iter(rows), Lock()
+    def worker():
+        while True:
+            with lock:
+                row = next(todo, None)
+            if row is None:
+                return
+            key = row["source"]["dataset"], row["source"]["contig"]
+            sequence, digest = sources[key], sha256()
+            for start in range(0, len(sequence), 1 << 20):
+                digest.update(sequence[start:start + (1 << 20)].encode("ascii"))
+            if digest.hexdigest() != row["sequence_sha256"]:
+                fail(f"LGZ repair original source differs from frozen sequence: {key}")
+
+    slots = min(threads, len(rows))
+    if slots < 2:
+        return worker()
+    with ThreadPoolExecutor(max_workers=slots) as pool:
+        for task in [pool.submit(worker) for _ in range(slots)]:
+            task.result()
+
+
+def published_repair_freeze(root, stage_row, recipe, q0_rows, sources, threads, *, telomere=False):
+    """Bind the inputs this stage consumes; raw alignment trees belong to Q0 publication."""
+    from .q0_publication import FREEZE, FREEZE_SCHEMA, SELECTION, row_hash
+
+    checkpoint = json.loads(workspace_join(root, stage_row["checkpoint_relpath"]).read_bytes())
+    freeze_path = workspace_join(root, FREEZE)
+    payload = freeze_path.read_bytes()
+    outputs = checkpoint["output_hashes"]
+    if (checkpoint["status"] != "success" or checkpoint["stage"] != "donor_freeze"
+            or checkpoint["recipe_id"] != recipe["recipe_id"] or checkpoint["donor_set_id"] != recipe["donor_set_id"]
+            or (telomere and checkpoint["tel_donor_set_id"] != recipe["tel_donor_set_id"])
+            or outputs.get(FREEZE, outputs.get(freeze_path.relative_to(root).as_posix())) != sha256_bytes(payload)):
+        fail("LGZ repair requires the published donor freeze for this recipe")
+    frozen = json.loads(payload)
+    if frozen["schema"] != FREEZE_SCHEMA or frozen["selection"] != SELECTION:
+        fail("unsupported LGZ repair donor freeze")
+    # Immutable consumer inputs only. The per-version rows live in two mutable
+    # registries: Q1/Q2 may already exist on resume, so bind only their Q0 rows.
+    stage_inputs = ("metadata/grt_telomere_rules.tsv",) if telomere else ("metadata/grt_donor_fragments.tsv", "grt/q/q0.fa")
+    for name in (SELECTION, "metadata/grt_recipe.tsv", "metadata/grt_donor_sets.tsv",
+                 "metadata/grt_donor_members.tsv", *stage_inputs):
+        if sha256_file(workspace_join(root, name)) != frozen["artifacts"][name]:
+            fail(f"LGZ repair frozen input changed: {name}")
+    evidence = [r for r in read_tsv(workspace_join(root, "metadata/grt_evidence_registry.tsv"), EVIDENCE_FIELDS)
+                if r["stage"] == "q0_construction"]
+    if row_hash(q0_rows, Q_SEGMENT_FIELDS) != frozen["q0_rows_sha256"] or row_hash(evidence, EVIDENCE_FIELDS) != frozen["q0_evidence_sha256"]:
+        fail("LGZ repair frozen Q0 segment or evidence rows changed")
+    domains = {recipe["primary_dataset"], *json.loads(recipe["support_datasets_json"])}
+    frozen_paths = {name: workspace_join(root, path) for name, path in frozen["source_fastas"].items()}
+    current_paths = {r["dataset_name"]: workspace_join(root, r["fasta_relpath"])
+                     for r in read_tsv(workspace_join(root, "metadata/datasets.tsv")) if r["dataset_name"] in domains}
+    if (set(current_paths) != domains or current_paths != frozen_paths
+            or {(r["source"]["dataset"], r["source"]["contig"]) for r in frozen["sources"]}
+                != {key for key in sources if key[0] in domains}):
+        fail("LGZ repair original source inventory differs from frozen recipe")
+    _verify_repair_sources(sources, frozen["sources"], threads)
+    return frozen
+
+
+def published_stage_row(server_dir: Path, stage: str, donor_set_id: str) -> dict[str, str]:
+    rows = [r for r in read_tsv(workspace_join(server_dir, "metadata/grt_stage_status.tsv"), STAGE_FIELDS)
+            if r["stage"] == stage]
+    if len(rows) != 1:
+        fail(f"{stage} stage row is missing or duplicated")
+    row = rows[0]
+    checkpoint = workspace_join(server_dir, f"grt/checkpoints/{stage}.json")
+    if (row["status"] != "success" or row["donor_set_id"] != donor_set_id
+            or workspace_join(server_dir, row["checkpoint_relpath"]) != checkpoint
+            or not checkpoint.is_file() or sha256_file(checkpoint) != row["checkpoint_sha256"]):
+        fail(f"{stage} checkpoint identity is invalid")
+    return row

@@ -175,6 +175,26 @@ class RealSourceStructuralPipelineTests(unittest.TestCase):
             self.assertEqual(len(retained), 1)
             self.assertEqual(retained[0]["edit"]["q0_protection"]["retained_components"], [[130101, 131300]])
 
+    def test_telomere_search_with_no_hits_retains_real_search_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = EvidenceFixture({"chr1": 60000})
+            sequence = dna(50000, 601)
+            source = fixture.source("backbone", sequence)
+            fixture.ref(source, (0, len(sequence)), (0, len(sequence)))
+            fixture.source("unrelated_tel", dna(25000, 602) + "TTTAGGG" * 80)
+            root = complete_workspace(fixture, Path(directory))
+            prepared = run_prepare(root)
+            self.assertEqual(prepared.returncode, 0, prepared.stderr)
+            self.assertEqual(self.run_pipeline(root), {"chr1": sequence})
+            result = json.loads((root/"grt/evidence/step3/result.json").read_bytes())
+            searches = {r["evidence_id"]: r for r in result["evidence_rows"] if r["evidence_type"] == "mummer_terminal_search"}
+            self.assertEqual(len(searches), 2)
+            for terminal in result["terminal_rows"]:
+                self.assertEqual((terminal["final_status"], terminal["reason"], terminal["candidate_count"]),
+                                 ("unresolved", "no_valid_terminal_candidate", 0))
+                self.assertTrue((root/searches[terminal["task_evidence_id"]]["raw_artifact_relpath"]).is_file())
+            self.assertEqual({eid for e in result["events"] for eid in e["evidence_ids"]}, set(searches))
+
     def test_real_terminal_extension_uses_frozen_dtel_and_live_source_guard(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = EvidenceFixture({"chr1": 60000})
