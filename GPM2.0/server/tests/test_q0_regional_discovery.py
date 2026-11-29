@@ -141,11 +141,42 @@ class RegionalDiscoveryTests(unittest.TestCase):
         with mock.patch.object(regional,'partial_source_intervals',return_value={self.ids['q']:(Interval(0,300000),)}), \
              mock.patch.object(regional,'prepare_regional_mapping',side_effect=mapper):
             tasks,fallback,report=regional.prepare_partial(self.root,self.catalog,index,self.observed,{},
-                reference_lengths={'chr':5_000_000_000},preset='asm10',threads=6)
+                reference_lengths={'chr':5_000_000_000},preset='asm10',threads=2)
         self.assertEqual(report['maximum_workers'],2)
         self.assertEqual(finished[0],100000)
         self.assertEqual([row['core'] for row in tasks],[0,100000,200000])
         self.assertEqual(fallback,[])
+
+    def test_interrupted_region_resumes_with_new_thread_budget_and_partial_receipts(self):
+        from server.tools.lgz_core import q0_regional_mapping as mapping
+        from server.tools.lgz_core.common import executable_identity
+        from server.tools import run_resources
+        import os
+        binary = shutil.which('minimap2')
+        if not binary: self.skipTest('requires minimap2')
+        index = mock.Mock(); index.parts = self.parts
+        index.regions.return_value = {'chr':(Interval(0,100),)}
+        index.targets.return_value = {self.ids['t']:(Interval(0,100),)}
+        tool = executable_identity(binary); holes = {self.ids['q']:(Interval(0,300000),)}
+        launches = []; execute = mapping._execute
+        def interrupt(*args):
+            launches.append(args[5].window_id)
+            if len(launches) == 2: raise KeyboardInterrupt()
+            return execute(*args)
+        def run(n):
+            with mock.patch.dict(os.environ,{run_resources.ENV_KEYS['threads']:str(n)}):
+                return regional.prepare_partial(self.root,self.catalog,index,self.observed,tool,
+                    reference_lengths={'chr':10000},preset='asm10',threads=run_resources.execution_threads(8))
+        with mock.patch.object(regional,'partial_source_intervals',return_value=holes):
+            with mock.patch.object(mapping,'_execute',side_effect=interrupt),self.assertRaises(KeyboardInterrupt):run(1)
+            receipt, = self.root.rglob('projects/*/success.json'); before = receipt.read_bytes()
+            with mock.patch.object(mapping,'_execute',wraps=execute) as remaining:
+                tasks,_,report = run(4)
+                self.assertEqual(remaining.call_count,2)
+            self.assertEqual(report['mapper_threads'],1); self.assertEqual(len(tasks),3)
+            self.assertEqual(receipt.read_bytes(),before)
+            with mock.patch.object(mapping,'_execute',side_effect=AssertionError('warm resume remapped')):
+                self.assertEqual(run(1)[0],tasks)
 
     def test_unlocalized_windows_restore_parent_order_and_exclude_self(self):
         index=mock.Mock();index.parts=self.parts

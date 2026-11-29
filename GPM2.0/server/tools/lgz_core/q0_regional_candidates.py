@@ -5,7 +5,6 @@ actual source footprints are united across chromosomes, completed native source
 matrices and observed unsplit source pairs are reused, and qualified query windows search local or unanchored targets. These are not exhaustive all-source searches.
 """
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 import re
 
 from .common import stable_id
@@ -15,7 +14,7 @@ from .q0_query_windows import WindowPolicy, plan_query_windows, TargetWindow
 from .q0_regional_mapping import BASE_FLAGS, TARGET_BATCH_POLICY, target_batches, RegionalWorkLog, prepare_regional_mapping
 from .q0_frontier_scope import window_touches_frontier
 from .q0_sources import Interval, Q0EvidenceError
-from .q0_regional_execution import ParentRequest, RegionalExecutor, plan_request, completed_result
+from .q0_regional_execution import ParentRequest, RegionalExecutor, plan_request
 from .q0_cigar_policy import WEAK_GLOBAL_SEED_POLICY, weak_global_seed_scope
 
 CANDIDATE_POLICY = {
@@ -316,9 +315,10 @@ def prepare_candidates(root, catalog, index, requests, observed, complete_tasks,
     execution = RegionalExecutor(index, threads)
     mapper_threads = execution.budget.mapper_threads; workers = execution.budget.mapper_workers
     print(f"LGZ q0 regional execution: phase=candidate planners={execution.budget.planner_workers} "
-          f"mappers={workers} mapper_threads={mapper_threads} total_threads={threads} "
+          f"max_batches={workers} mapper_threads={mapper_threads} total_threads={threads} budget={execution.budget.reason} "
           "dispatch=completion_order result_order=original", flush=True)
-    tasks, pending, fallback = [], {}, {}
+    tasks, fallback = [], {}
+    reference_bases = sum(reference_lengths.values())
     parent_order = {}
     report = {"policy":CANDIDATE_POLICY,"requested_parents":len(planner.query_chromosomes),
               "completed_native_scope_task_ids":planner.scope_task_ids,
@@ -326,7 +326,7 @@ def prepare_candidates(root, catalog, index, requests, observed, complete_tasks,
               "reused_part_pairs":0,"regional_windows":0,"fallback_parents":0,"unanchored_target_windows":0,"weak_only_parents_not_expanded":0,"weak_only_parent_ids":[],
               "maximum_workers":workers,"mapper_threads":mapper_threads,
               "frontier_scope": regional_frontier is not None, "frontier_omitted_windows": 0, "target_batch_splits": 0}
-    def consume(): tasks.append(completed_result(pending))
+    def consume(ordinal, task): tasks.append((ordinal, task))
     def requests():
         for key in sorted(planner.query_chromosomes):
             requested,eligible = planner.eligible(key)
@@ -334,7 +334,7 @@ def prepare_candidates(root, catalog, index, requests, observed, complete_tasks,
             report["reused_part_pairs"] += (requested & ~eligible).bit_count()
             if eligible:
                 yield planner.planning_request(key, eligible)
-    with RegionalWorkLog("candidate") as work, execution, ThreadPoolExecutor(max_workers=workers,thread_name_prefix="q0-candidate") as pool:
+    with RegionalWorkLog("candidate") as work, execution, execution.mapping(consume) as slots:
         def dispatch(query, targets, ordinal):
             work.add("candidates")
             if skip_self and any(catalog.parts[t.segment_id].source.dataset == catalog.parts[query.segment_id].source.dataset for t in targets):
@@ -351,11 +351,9 @@ def prepare_candidates(root, catalog, index, requests, observed, complete_tasks,
             for batch_number, batch in enumerate(target_batches(targets)):
                 if batch_number:
                     report["target_batch_splits"] += 1
-                if len(pending) >= workers: consume()
-                future = pool.submit(work.run, prepare_regional_mapping,root,catalog,query,batch,tool,
-                                     reference_bases=sum(reference_lengths.values()),preset=preset,threads=mapper_threads)
-                pending[future] = (*ordinal, batch_number)
-                if threads == 1: consume()  # Owner planning cannot overlap the one granted mapper CPU.
+                slots.submit((*ordinal, batch_number), work.run, prepare_regional_mapping, root, catalog,
+                                 query, batch, tool, reference_bases=reference_bases, preset=preset, threads=mapper_threads,
+                                 address_space_bytes=execution.budget.mapper_space)
 
         for number, (parent_number, request, (planned,native,reason)) in enumerate(execution.completed(requests()), 1):
             key = request.segment_id
@@ -373,12 +371,13 @@ def prepare_candidates(root, catalog, index, requests, observed, complete_tasks,
                 dispatch(query, local_targets, (parent_number, 0, i))
             if number%100 == 0:
                 work.emit("progress")
-                print(f"LGZ q0 candidate regions: eligible_parents_completed={number} requested_parents={report['requested_parents']} completed={len(tasks)}",flush=True)
+                print(f"LGZ q0 candidate regions: eligible_parents_completed={number} requested_parents={report['requested_parents']} completed_batches={len(tasks)}",flush=True)
         # Probe the original grouped matrix, not one cache key per parent. On a
         # miss, only a target lacking reference placement takes this new route.
         groups = sorted(fallback.values(), key=lambda g: min(parent_order[k] for k in g["query_ids"]))
         native_groups = []
         for group in groups:
+            slots.room()  # the owner may probe a complete matrix
             rows = sorted(group["regional_fallback"], key=lambda r: parent_order[r["query"]])
             group.update(query_ids=[r["query"] for r in rows], regional_fallback=rows)
             if any(r["reason"] == "target_without_qualified_reference" for r in rows) and probe_whole(group) is None:
@@ -400,7 +399,6 @@ def prepare_candidates(root, catalog, index, requests, observed, complete_tasks,
             native_groups.append(group)
             report["fallback_parents"] += len(group["query_ids"])
         native_groups.sort(key=lambda g: parent_order[g["query_ids"][0]])
-        while pending: consume()
     report.update(execution.report)
     report["completed_regional_tasks"] = len(tasks)
     report["weak_only_parent_ids"].sort(key=parent_order.__getitem__)

@@ -7,7 +7,8 @@ Unknown job memory retains the earlier serial-planner/four-mapper ceiling.
 from __future__ import annotations
 
 from collections import deque
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from contextlib import contextmanager
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import asdict, dataclass
 import multiprocessing
@@ -16,6 +17,7 @@ import json
 import os
 import re
 import socket
+import subprocess
 from pathlib import Path
 import pickle
 try:
@@ -48,9 +50,15 @@ class ExecutionBudget:
     reserved_bytes: int
     reason: str
 
+    @property
+    def mapper_space(self):
+        if self.reason == "small_budget_serial":
+            return min(MAPPER_ADDRESS_SPACE, self.memory_limit_bytes-self.parent_peak_bytes)
+        return MAPPER_ADDRESS_SPACE
+
     def record(self):
         return {**asdict(self), "start_method": "spawn", "planner_address_space_bytes": PLANNER_ADDRESS_SPACE,
-                "mapper_address_space_bytes": MAPPER_ADDRESS_SPACE, "result_limit_bytes": MAX_RESULT_BYTES}
+                "mapper_address_space_bytes": self.mapper_space, "result_limit_bytes": MAX_RESULT_BYTES}
 
 
 def choose_budget(threads, memory_limit_bytes=None, parent_peak_bytes=0):
@@ -61,25 +69,26 @@ def choose_budget(threads, memory_limit_bytes=None, parent_peak_bytes=0):
         raise Q0EvidenceError("invalid regional owner memory measurement")
     if memory_limit_bytes is not None and (type(memory_limit_bytes) is not int or memory_limit_bytes < 1):
         raise Q0EvidenceError("invalid regional allocation memory bound")
-    mt = min(2, max(1, threads-1))
-    conservative = max(1, min(4, (threads-1)//mt))
-    # Headroom also covers the owner's index/cache growth after this sample.
-    headroom = max(16*GIB, parent_peak_bytes//2)
-    fixed = parent_peak_bytes+headroom
-    if memory_limit_bytes is not None and threads >= 8:
-        for planners in range(min(3, max(1, (threads-1)//8)), 0, -1):
-            cpu_workers = (threads-1-planners)//mt
-            available = memory_limit_bytes-fixed-planners*(PLANNER_ADDRESS_SPACE+2*PLAN_RESERVATION)
-            workers = min(cpu_workers, available//MAPPER_RESERVATION)
-            if workers >= 1:
-                reserved = fixed+planners*(PLANNER_ADDRESS_SPACE+2*PLAN_RESERVATION)+workers*MAPPER_RESERVATION
-                return ExecutionBudget(planners, workers, mt, threads, memory_limit_bytes,
-                                       parent_peak_bytes, reserved, "verified_memory_parallel_planning")
-    if memory_limit_bytes is not None:
-        conservative = max(1, min(conservative, (memory_limit_bytes-fixed)//MAPPER_RESERVATION))
-    return ExecutionBudget(0, conservative, mt, threads, memory_limit_bytes, parent_peak_bytes,
-                           fixed+conservative*MAPPER_RESERVATION,
-                           "unknown_memory_conservative" if memory_limit_bytes is None else "small_budget_conservative")
+    # These are independent pool ceilings, not static CPU partitions. A window
+    # has exactly one query. All runnable jobs share total_threads at dispatch.
+    fixed = parent_peak_bytes + max(16*GIB, parent_peak_bytes//2)
+    if memory_limit_bytes is None:
+        planners, maps, reason = 0, min(4, threads), "unknown_memory_conservative"
+    else:
+        room = max(0, memory_limit_bytes - fixed)
+        # A spawned index reader can stay resident even after its CPU is free.
+        reader = PLANNER_ADDRESS_SPACE + 2*PLAN_RESERVATION
+        planners = max(0, min(3, threads-1, (room-MAPPER_RESERVATION)//reader))
+        maps = min(threads, (room-planners*reader)//MAPPER_RESERVATION)
+        reason = "verified_memory_shared_slots"
+        if not maps and memory_limit_bytes-parent_peak_bytes >= 16*1024**2:
+            # The growth/headroom reservation is for parallel dispatch, not a
+            # new minimum workspace size. Preserve a single bounded mapper.
+            room = memory_limit_bytes-parent_peak_bytes
+            return ExecutionBudget(0, 1, 1, threads, memory_limit_bytes, parent_peak_bytes,
+                                   parent_peak_bytes+min(room,MAPPER_ADDRESS_SPACE), "small_budget_serial")
+    reserved = fixed + planners*(PLANNER_ADDRESS_SPACE+2*PLAN_RESERVATION) + maps*MAPPER_RESERVATION
+    return ExecutionBudget(planners, maps, 1, threads, memory_limit_bytes, parent_peak_bytes, reserved, reason)
 
 
 def cgroup_memory_limit(proc=Path("/proc"), cgroups=Path("/sys/fs/cgroup")):
@@ -119,6 +128,20 @@ SCHEDULER_PROOF_ENV = "_GPM_Q0_SCHEDULER_PROOF"
 SCHEDULER_SHA_ENV = "_GPM_Q0_SCHEDULER_SHA256"
 
 
+def _donau_job_id(proc):
+    ids = set()
+    try:
+        lines = (proc/"self/cgroup").read_text().splitlines()
+    except OSError:
+        return None
+    for row in lines:
+        _, controllers, relative = row.split(":", 2)
+        match = re.fullmatch(r"/batch/container_([0-9]+)_rg0_[A-Za-z0-9_]+(?:/.*)?", relative)
+        if match and (not controllers or set(controllers.split(",")) & {"memory", "cpu"}):
+            ids.add(match[1])
+    return next(iter(ids)) if len(ids) == 1 else None
+
+
 def checked_job_allocation(job, *, proc=Path("/proc"), host=None, user=None):
     """Trust only a live single-node grant matching this process, host and user."""
     import pwd
@@ -132,18 +155,12 @@ def checked_job_allocation(job, *, proc=Path("/proc"), host=None, user=None):
     if (type(allocated["cpu"]) is not int or allocated["cpu"] < 1
             or any(type(n) is not int or n < 1 for n in (allocated["mem"], limited["mem"]))):
         raise ValueError("allocation proof lacks the requested CPU/memory bound")
-    matches = False
-    for row in (proc/"self/cgroup").read_text().splitlines():
-        _, controllers, relative = row.split(":", 2)
-        if (not controllers or set(controllers.split(",")) & {"memory", "cpu"}) and re.fullmatch(
-                r"/batch/container_"+job_id+r"_rg0_[A-Za-z0-9_]+(?:/.*)?", relative):
-            matches = True
-    if not matches:
+    if _donau_job_id(proc) != job_id:
         raise ValueError("allocation proof does not own this process's job cgroup")
     return allocated["cpu"], min(allocated["mem"], limited["mem"])*1024**2
 
 
-def allocation_memory_limit(threads, *, environ=None, proc=Path("/proc"), host=None, user=None):
+def allocation_memory_limit(threads, *, environ=None, proc=Path("/proc"), host=None, user=None, discover=False):
     """Read an internal resource-ready receipt bound to THIS Donau job.
 
     The incident gate supplies both path and digest after checking djob. A raw
@@ -154,7 +171,21 @@ def allocation_memory_limit(threads, *, environ=None, proc=Path("/proc"), host=N
     env = os.environ if environ is None else environ
     path, expected = env.get(SCHEDULER_PROOF_ENV), env.get(SCHEDULER_SHA_ENV)
     if path is None and expected is None:
-        return None
+        # New submission, new allocation. Never reuse the last job's resources
+        # from the workspace. Non-Donau runs never invoke a scheduler command.
+        job_id = _donau_job_id(proc) if discover else None
+        if job_id is None:
+            return None
+        try:
+            response = subprocess.run(["djob", "-ll", "-J", job_id], capture_output=True,
+                                      check=True, timeout=10)
+            row, = json.loads(response.stdout)["data"]["successData"]
+            cpu, memory = checked_job_allocation(row, proc=proc, host=host, user=user)
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            return None  # No trusted scheduler bound; still check the cgroup limit.
+        if cpu < threads:
+            raise Q0EvidenceError(f"regional thread budget {threads} exceeds current Donau grant {cpu}")
+        return memory
     try:
         proof = Path(path)
         if (not proof.is_absolute() or proof.is_symlink() or not proof.is_file()
@@ -177,9 +208,9 @@ def allocation_memory_limit(threads, *, environ=None, proc=Path("/proc"), host=N
         raise Q0EvidenceError("invalid current-job scheduler allocation proof") from exc
 
 
-def execution_memory_limit(threads):
+def execution_memory_limit(threads, *, discover=False):
     cgroup = cgroup_memory_limit()
-    allocation = allocation_memory_limit(threads)
+    allocation = allocation_memory_limit(threads, discover=True) if discover else allocation_memory_limit(threads)
     known = [n for n in (cgroup, allocation) if n is not None]
     return min(known) if known else None
 
@@ -265,22 +296,58 @@ def completed_result(pending):
     return ordinal, future.result()
 
 
+class RegionalSlots:
+    """Single owner dispatches whole batches. Never queue work beyond its grant."""
+    def __init__(self, budget, pool, on_result):
+        self.budget, self.pool, self.on_result = budget, pool, on_result
+        self.plans = set()  # separate from the bounded plan-result reorder buffer
+        self.maps = {}
+        self.peak = 0
+
+    def room(self, *, mapping=False):
+        if mapping and not self.budget.mapper_workers:
+            raise Q0EvidenceError("job memory budget is insufficient for one regional mapper")
+        while True:
+            for future in tuple(self.maps):
+                if future.done():
+                    ordinal = self.maps.pop(future)
+                    self.on_result(ordinal, future.result())
+            self.plans = {f for f in self.plans if not f.done()}
+            if mapping and len(self.maps) >= self.budget.mapper_workers:
+                active = self.maps  # Memory only comes back when a batch finishes.
+            elif len(self.maps) + len(self.plans) >= (1 if self.budget.reason == "small_budget_serial" else self.budget.total_threads):
+                active = self.plans.union(self.maps)
+            else:
+                return
+            wait(active, return_when=FIRST_COMPLETED)
+
+    def submit(self, ordinal, fn, *args, **kwargs):
+        self.room(mapping=True)
+        future = self.pool.submit(fn, *args, **kwargs)
+        self.maps[future] = ordinal
+        self.peak = max(self.peak, len(self.maps))
+
+    def drain(self):
+        while self.maps:
+            self.on_result(*completed_result(self.maps))
+
+
 class RegionalExecutor:
     def __init__(self, index, threads, *, budget=None):
         if type(threads) is not int or threads < 1:
             raise Q0EvidenceError("regional thread budget must be positive")
         self.index = index
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss*1024 if resource else 0
-        memory = execution_memory_limit(threads) if budget is None and resource and isinstance(index, ReferenceIndex) else None
+        memory = execution_memory_limit(threads, discover=True) if budget is None and resource and isinstance(index, ReferenceIndex) else None
         self.budget = budget or choose_budget(threads, memory, peak)
         b = self.budget
         if (b.total_threads != threads or b.planner_workers < 0 or b.mapper_workers < 0
-                or b.mapper_threads < 0 or b.planner_workers+b.mapper_workers*b.mapper_threads+int(threads > 1) > threads
+                or b.mapper_threads < 0 or max(b.planner_workers, b.mapper_workers*b.mapper_threads) > threads
                 or (b.planner_workers and (b.memory_limit_bytes is None or b.reserved_bytes > b.memory_limit_bytes))):
             raise Q0EvidenceError("regional executor budget exceeds allocation")
         self.report = {"execution_budget": self.budget.record(), "parallel_parents": 0,
                        "serial_parents": 0, "exact_owner_replans": 0, "pool_failure": None}
-        self.pool = None; self.snapshot = None
+        self.pool = None; self.snapshot = None; self.slots = None
 
     def __enter__(self):
         if self.budget.planner_workers:
@@ -299,6 +366,18 @@ class RegionalExecutor:
         if self.snapshot is not None:
             self.snapshot.verify()
         self.index.verify_inputs()
+
+    @contextmanager
+    def mapping(self, on_result):
+        pool = ThreadPoolExecutor(max_workers=max(1, self.budget.mapper_workers), thread_name_prefix="q0-region")
+        slots = self.slots = RegionalSlots(self.budget, pool, on_result)
+        try:
+            yield slots
+            slots.drain()
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+            self.report["peak_mapping_batches"] = slots.peak
+            self.slots = None
 
     def _submit(self, request):
         if self.pool is not None and not self.report["pool_failure"] and request.ready is None:
@@ -353,15 +432,23 @@ class RegionalExecutor:
         of its windows can map; failures retain the same exact-owner replan.
         """
         pending = {}; requests = enumerate(requests); exhausted = False
-        limit = max(1, 2*self.budget.planner_workers)
+        limit = max(1, self.budget.planner_workers * (1 if self.slots else 2))
         while pending or not exhausted:
             while not exhausted and len(pending) < limit:
+                if self.slots:
+                    # Prefer an already prepared parent to more prefetch.
+                    if any(f is None or f.done() for _, f in pending.values()):
+                        break
+                    self.slots.room()
                 try:
                     ordinal, request = next(requests)
                 except StopIteration:
                     exhausted = True
                     break
-                pending[ordinal] = (request, self._submit(request))
+                future = self._submit(request)
+                pending[ordinal] = (request, future)
+                if self.slots and future is not None:
+                    self.slots.plans.add(future)
             if not pending:
                 continue
             ready = [ordinal for ordinal, (request, future) in pending.items()
@@ -374,4 +461,6 @@ class RegionalExecutor:
                 ready = [ordinal for ordinal, (_request, future) in pending.items() if future.done()]
             ordinal = min(ready)
             request, future = pending.pop(ordinal)
+            if self.slots:
+                self.slots.room()  # the owner may have to replan this parent itself
             yield ordinal, request, self._result(request, future)

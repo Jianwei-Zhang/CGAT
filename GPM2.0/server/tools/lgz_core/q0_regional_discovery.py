@@ -5,7 +5,6 @@ claims of lossless whole-source alignment. An unlocalized window searches the or
 remapping its siblings. No partial mapper output is accepted.
 """
 from __future__ import annotations
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 import itertools
 from pathlib import Path
@@ -19,7 +18,7 @@ from .q0_query_windows import WindowPolicy, TargetWindow, plan_query_windows
 from .q0_reference_index import ReferenceIndex, _signature
 from .q0_regional_mapping import TARGET_BATCH_POLICY, target_batches, RegionalWorkLog, prepare_regional_mapping
 from .q0_frontier_scope import window_touches_frontier
-from .q0_regional_execution import ParentRequest, RegionalExecutor, completed_result
+from .q0_regional_execution import ParentRequest, RegionalExecutor
 from .q0_sources import Interval, Q0EvidenceError
 
 REGIONAL_POLICY = {
@@ -162,23 +161,23 @@ def prepare_partial(root, catalog, index, observed, tool, *, reference_lengths, 
     execution = RegionalExecutor(index, threads)
     mapper_threads = execution.budget.mapper_threads; workers = execution.budget.mapper_workers
     print(f"LGZ q0 regional execution: phase=partial planners={execution.budget.planner_workers} "
-          f"mappers={workers} mapper_threads={mapper_threads} total_threads={threads} "
+          f"max_batches={workers} mapper_threads={mapper_threads} total_threads={threads} budget={execution.budget.reason} "
           "dispatch=completion_order result_order=original", flush=True)
-    tasks, pending = [], {}
+    tasks = []
+    reference_bases = sum(reference_lengths.values())
     report = {"policy": dict(REGIONAL_POLICY), "window_policy": asdict(policy), "planned_windows": len(windows),
               "residual_source_parts": len(holes), "parents_satisfied_by_complete_native_matrices": 0, "parents_satisfied_by_scoped_approximate_matrices": 0,
               "approximate_scope_task_ids":native_scopes.approximate_scope_task_ids if native_scopes else [], "residual_bases": sum(i.length for values in holes.values() for i in values),
               "mapper_threads": mapper_threads, "maximum_workers": workers,
-              "address_space_bytes_per_mapper": 4*1024**3, "fallback_sources": [],
+              "address_space_bytes_per_mapper": execution.budget.mapper_space, "fallback_sources": [],
               "frontier_scope": regional_frontier is not None, "frontier_omitted_windows": 0, "target_batch_splits": 0}
     report["unlocalized_windows"] = 0
     report["window_query_bp"] = sum(w.length for w in windows)
-    def consume():
-        ordinal, task = completed_result(pending)
+    def consume(ordinal, task):
         tasks.append((ordinal, task))
         if len(tasks)%100 == 0:
             work.emit("progress")
-            print(f"LGZ q0 regional progress: completed={len(tasks)} planned={len(windows)} unlocalized_windows={report['unlocalized_windows']}", flush=True)
+            print(f"LGZ q0 regional progress: completed_batches={len(tasks)} planned_query_windows={len(windows)} unlocalized_windows={report['unlocalized_windows']}", flush=True)
     def requests():
         for segment_id, group in itertools.groupby(windows, key=lambda w: w.segment_id):
             if native_scopes is not None and native_scopes.remaining_targets(segment_id,required_mask) == 0:
@@ -187,7 +186,7 @@ def prepare_partial(root, catalog, index, observed, tool, *, reference_lengths, 
                 report[field] += 1
                 continue  # Tested relationships, not an invented coverage/placement assertion.
             yield ParentRequest("partial", segment_id, tuple(group))
-    with RegionalWorkLog("partial") as work, execution, ThreadPoolExecutor(max_workers=workers, thread_name_prefix="q0-region") as pool:
+    with RegionalWorkLog("partial") as work, execution, execution.mapping(consume) as slots:
         for parent_number, request, (planned, _, reason) in execution.completed(requests()):
             segment_id = request.segment_id
             if reason == "no_reference_targets":
@@ -218,12 +217,9 @@ def prepare_partial(root, catalog, index, observed, tool, *, reference_lengths, 
                 for batch_number, batch in enumerate(target_batches(targets)):
                     if batch_number:
                         report["target_batch_splits"] += 1
-                    if len(pending) >= workers: consume()
-                    future = pool.submit(work.run, prepare_regional_mapping, root,catalog,query,batch,tool,
-                                         reference_bases=sum(reference_lengths.values()),preset=preset,threads=mapper_threads)
-                    pending[future] = (parent_number, window_number, batch_number)
-                    if threads == 1: consume()  # Owner planning cannot overlap the one granted mapper CPU.
-        while pending: consume()
+                    slots.submit((parent_number, window_number, batch_number), work.run, prepare_regional_mapping, root, catalog,
+                                 query, batch, tool, reference_bases=reference_bases, preset=preset, threads=mapper_threads,
+                                 address_space_bytes=execution.budget.mapper_space)
     report.update(execution.report)
     report["completed_regional_tasks"] = len(tasks)
     # Keep the return shape of the incident replay API. Partial discovery no longer

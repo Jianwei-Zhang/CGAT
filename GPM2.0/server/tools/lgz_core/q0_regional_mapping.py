@@ -230,6 +230,11 @@ def _fresh_directory(root, relative):
     return directory
 
 
+class _WindowContext(dict):
+    # Process-local only. Never persist ownership of scratch files in a receipt.
+    materialized = False
+
+
 def _context(root, catalog, query, targets, tool, preset):
     windows=[query,*targets];ids=sorted({w.segment_id for w in windows})
     if any(w.segment_id not in catalog.parts or w.segment_length != catalog.parts[w.segment_id].interval.length for w in windows):
@@ -250,7 +255,7 @@ def _context(root, catalog, query, targets, tool, preset):
         if (stored.get("spec") != spec or len(stored.get("inputs",[])) != 2
                 or {r.get("path") for r in stored["inputs"]} != {relative+"/query.fa",relative+"/target.fa"}):
             raise Q0EvidenceError("regional context identity or input inventory changed")
-        return relative,stored
+        return relative,_WindowContext(stored)
     if directory.exists():directory=_fresh_directory(root,relative)
     else:directory.mkdir(parents=True)
     inputs = [{"path": f"{relative}/{name}", **_write_windows(directory/name, catalog, windows)}
@@ -258,7 +263,9 @@ def _context(root, catalog, query, targets, tool, preset):
     record={"spec":spec,"inputs":inputs,
             "input_fastas_reconstructible_from_bound_windows":True}
     _ops().atomic_write_json(path,record)
-    return relative,record
+    live = _WindowContext(record)
+    live.materialized = True
+    return relative,live
 
 
 def _ensure_fastas(root,relative,context,catalog,query,targets):
@@ -267,12 +274,17 @@ def _ensure_fastas(root,relative,context,catalog,query,targets):
         path=directory/(name+".fa")
         expected=next(r for r in context["inputs"] if r["path"]==relative+"/"+name+".fa")
         if path.is_symlink():raise Q0EvidenceError("linked generated FASTA is forbidden")
-        # The mapper's existing post-run guard checks the on-disk bytes before
-        # publishing a result; do not read both FASTAs back before launch too.
-        if not path.is_file():
-            written = _write_windows(path, catalog, windows)
+        # Only scratch written under this invocation's context lock is trusted.
+        # After interruption regenerate from bound sources, not from leftover
+        # bytes. Atomic replacement also keeps old hard links untouched.
+        if not getattr(context, "materialized", False) or not path.is_file():
+            tmp = path.with_name(path.name + ".tmp-" + uuid.uuid4().hex)
+            written = _write_windows(tmp, catalog, windows)
             if {"path": expected["path"], **written} != expected:
                 raise Q0EvidenceError("regenerated window FASTA differs from bound input")
+            tmp.replace(path)
+    if isinstance(context, _WindowContext):
+        context.materialized = True
 
 
 
@@ -413,8 +425,6 @@ def _execute(root,directory,context,relative,catalog,query,targets,argv,tool,add
                 except subprocess.TimeoutExpired:process.kill();process.wait()
             raise
     if code:raise Q0EvidenceError(f"regional mapper failed ({code}); retain {directory}/stderr.log")
-    if context["inputs"] != _outputs(root,[r["path"] for r in context["inputs"]]):
-        raise Q0EvidenceError("regional mapping inputs changed during execution")
     if _stable_runtime_sha256(Path(tool["resolved"])) != tool["sha256"]: raise Q0EvidenceError("regional mapper changed during execution")
 
 

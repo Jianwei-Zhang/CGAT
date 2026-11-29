@@ -25,13 +25,13 @@ def reader_probe():
 class BudgetTests(unittest.TestCase):
     def test_total_budget_and_memory_bound_for_large_allocation(self):
         budget = execution.choose_budget(32, 320*execution.GIB, 34*execution.GIB)
-        self.assertEqual((budget.planner_workers, budget.mapper_workers, budget.mapper_threads), (3, 14, 2))
-        self.assertLessEqual(1+budget.planner_workers+budget.mapper_workers*budget.mapper_threads, 32)
+        self.assertEqual((budget.planner_workers, budget.mapper_workers, budget.mapper_threads), (3, 32, 1))
+        self.assertLessEqual(max(budget.planner_workers,budget.mapper_workers*budget.mapper_threads), 32)
         self.assertLessEqual(budget.reserved_bytes, 320*execution.GIB)
         for threads in (1, 3, 8, 16, 32, 64, 128):
             for memory in (None, 8, 48, 80, 320):
                 b = execution.choose_budget(threads, memory*execution.GIB if memory else None, 8*execution.GIB)
-                self.assertLessEqual(b.mapper_threads*b.mapper_workers+b.planner_workers+int(threads > 1), threads)
+                self.assertLessEqual(max(b.mapper_threads*b.mapper_workers,b.planner_workers), threads)
                 if b.planner_workers:
                     self.assertLessEqual(b.reserved_bytes, b.memory_limit_bytes)
                 if memory is None:
@@ -88,8 +88,36 @@ class AllocationProofTests(unittest.TestCase):
             self.assertIsNone(execution.allocation_memory_limit(32,environ={}))
             with self.assertRaises(Q0EvidenceError):execution.allocation_memory_limit(32,environ={execution.SCHEDULER_SHA_ENV:'0'*64})
 
+    def test_discover_live_grant_for_new_job_without_inheriting_old_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp); (proc/'self').mkdir()
+            def check(job, cpu, gib):
+                (proc/'self/cgroup').write_text(f'2:cpu:/batch/container_{job}_rg0_x\n')
+                row = {'jobId':job,'state':'RUNNING','taskExecNodesCount':1,'taskExecNodes':'host','user':'user',
+                       'resGroups':[{'resAlloc':{'mem':gib*1024,'cpu':cpu},'resLimit':{'mem':gib*1024}}]}
+                with mock.patch.object(execution.subprocess,'run', return_value=mock.Mock(stdout=json.dumps(
+                        {'data':{'successData':[row]}}))) as djob:
+                    size = execution.allocation_memory_limit(cpu, proc=proc, environ={}, host='host', user='user', discover=True)
+                    self.assertEqual(djob.call_args.args[0], ['djob','-ll','-J',job]); return size
+            self.assertEqual(check('123',16,96),96*execution.GIB)
+            self.assertEqual(check('124',32,160),160*execution.GIB)
+
 
 class CompletionTests(unittest.TestCase):
+    def test_mapping_borrows_finished_planner_slot_but_not_resident_memory(self):
+        budget = execution.choose_budget(3, 96*execution.GIB)
+        pool = mock.Mock(); pending = [Future() for _ in range(3)]
+        pool.submit.side_effect = pending
+        done = []; slots = execution.RegionalSlots(budget, pool, lambda i,x:done.append((i,x)))
+        planner = Future(); slots.plans.add(planner)
+        slots.submit(0, int); slots.submit(1, int)
+        def finish(fs, **kwargs):
+            self.assertEqual(set(fs), {planner, *pending[:2]}); planner.set_result(None)
+        with mock.patch.object(execution,'wait',side_effect=finish) as wait:
+            slots.submit(2, int); wait.assert_called_once()
+        self.assertEqual(slots.peak,3)
+        for i,f in enumerate(pending): f.set_result(i)
+        slots.drain(); self.assertEqual(done,[(0,0),(1,1),(2,2)])
     def test_mapper_reclaims_ready_slot_instead_of_waiting_for_oldest(self):
         first, second, third = Future(), Future(), Future()
         third.set_result('third'); second.set_result('second')
