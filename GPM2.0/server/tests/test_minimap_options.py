@@ -73,6 +73,11 @@ class PublicMinimapOptionsTests(unittest.TestCase):
                 path.write_text(json.dumps({"schema_version":1,"effective":{"minimap_batch":value},"history":[]}))
                 with self.subTest(value=value),self.assertRaises(ValueError):resources.read_resources(Path(tmp))
 
+    def test_project_scope_is_not_inferred_from_legacy_reference_override(self):
+        from project_minimap import from_options, mapping_flags
+        for scope, expected in (({}, []), ({"minimap_filter_scope":"project"}, ["-f", "0.005"])):
+            self.assertEqual(mapping_flags(from_options({**scope, "minimap_filter":"0.0050"})), expected)
+
     def test_generated_reference_script_uses_k_but_pairwise_and_self_do_not(self):
         text=(TOOLS.parent/"prepare.sh").read_text()
         body=text[text.index("write_alignment_command_script() {"):text.index("\nresolve_required_command() {")]
@@ -97,15 +102,15 @@ write_alignment_command_script "$1/self.sh" "$1" target.fa query.fa true
             self.assertIn('-K "${GPM_RUN_MINIMAP_BATCH:-1G}" -f 0.01',ref)
             for name in ("pair.sh","self.sh"):
                 command=(root/name).read_text()
-                self.assertNotIn("-K",command);self.assertNotIn("-f 0.01",command)
+                self.assertNotIn("-K",command);self.assertIn("-f 0.01",command)
 
     def test_help_describes_default_batch_and_explicit_fast_filter(self):
         result=subprocess.run(["bash",str(TOOLS.parent/"prepare.sh"),"--help"],text=True,capture_output=True,check=True)
         self.assertIn("defaults to 1G",result.stdout)
         self.assertIn("500M",result.stdout)
         self.assertIn("may change alignments",result.stdout)
-        self.assertIn("bypasses automatic calibration",result.stdout)
-        self.assertIn("bounded internal calibration",result.stdout)
+        self.assertIn("defaults to 0.005",result.stdout)
+        self.assertIn("No automatic calibration",result.stdout)
 
     def test_incremental_reference_inherits_frozen_filter_and_persisted_k(self):
         # No user config is introduced: these are the existing prepared metadata

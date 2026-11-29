@@ -15,6 +15,11 @@ try:
 except ModuleNotFoundError:  # Imported through server.tools.
     from .run_resources import execution_threads
 
+try:
+    from project_minimap import project_policy, mapping_flags
+except ModuleNotFoundError:
+    from .project_minimap import project_policy, mapping_flags
+
 import argparse
 import json
 import os
@@ -487,6 +492,7 @@ def run_display_minimap(
         executable["resolved"],
         "-x",
         DISPLAY_PRESET,
+        *mapping_flags(executable),
         "-c",
         "--secondary=no",
         "-t",
@@ -731,7 +737,7 @@ def execute(args: argparse.Namespace) -> None:
         card["placement_mode"] in {"grt_promoted", "cross_chr_grt_usage"}
         for card in cards
     )
-    minimap = executable_identity(args.minimap2) if needs_supplement else None
+    minimap = {**executable_identity(args.minimap2), **project_policy(server_dir)} if needs_supplement else None
     output_cards: list[dict[str, object]] = []
     for card in cards:
         source_key = (str(card["dataset_name"]), str(card["contig_name"]))

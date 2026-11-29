@@ -11,6 +11,11 @@ try:
 except ModuleNotFoundError:  # Imported through server.tools.
     from ..run_resources import execution_threads
 
+try:
+    from project_minimap import mapping_flags
+except ModuleNotFoundError:
+    from ..project_minimap import mapping_flags
+
 import json
 import os
 import re
@@ -172,11 +177,13 @@ def run_minimap(
     stage_dir: Path,
     *,
     keep_all_chains: bool = False,
+    seed_flags=(),
 ) -> None:
     command = [
         executable,
         "-x",
         PRESET,
+        *seed_flags,
         "-t",
         str(execution_threads(threads)),
         "-c",
@@ -276,6 +283,7 @@ def cached_chromosome_alignment(
                 paf_path,
                 temporary,
                 keep_all_chains=bool(parameters.get("keep_all_chains", False)),
+                seed_flags=mapping_flags(minimap),
             )
         else:
             paf_path.write_bytes(b"")

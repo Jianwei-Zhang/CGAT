@@ -11,6 +11,11 @@ except ModuleNotFoundError:
     from ..workspace_layout import LayoutError, WorkspaceLayout
 
 
+try:
+    from project_minimap import project_policy, mapping_flags
+except ModuleNotFoundError:
+    from ..project_minimap import project_policy, mapping_flags
+
 from collections import defaultdict
 from contextlib import nullcontext, closing
 import csv
@@ -675,7 +680,7 @@ def _supplement(root: Path, catalog: CandidateCatalog, request: dict, tool: dict
     else:
         target_reuse = _copy_prepared_target(root,catalog,target_ids,target,prepared_target)
     temporary = directory / "result.paf.tmp"
-    command = [tool["resolved"], "-c", "-x", preset, *flags, "-t", str(threads),
+    command = [tool["resolved"], "-c", "-x", preset, *mapping_flags(tool), *flags, "-t", str(threads),
                "-o", str(temporary), str(target), str(query)]
     command_record = {"argv": command, "spec": spec}
     if target_reuse is not None: command_record["prepared_target_reuse"] = target_reuse
@@ -957,7 +962,7 @@ def _prepare_evidence_pass(root: Path, *, threads, minimap2, supplement_scope,
         raise Q0EvidenceError("set experimental q0 scope on the evidence command, not prepare_options.tsv")
     if supplement_scope == PROOF_REPAIR_SCOPE:
         _readless_package(root)
-    tool = executable_identity(minimap2)
+    tool = {**executable_identity(minimap2), **project_policy(root)}
     request_identity = _request_identity(inputs, tool, run_policy, builder,
                                          scope_decision.record() if scope_decision else None)
     if expected_input is not None and expected_input != request_identity:

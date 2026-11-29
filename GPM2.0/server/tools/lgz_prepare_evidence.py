@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """Prepare validated global, chr-local and supplementary q0 alignment evidence."""
 from __future__ import annotations
+try:
+    from project_minimap import project_policy
+except ModuleNotFoundError:
+    from .project_minimap import project_policy
+
 import argparse
 import os
 from pathlib import Path
@@ -34,7 +39,7 @@ def published_request(root, mapper, scope):
         effective = decision.effective_scope if decision else scope
         policy = prep.supplement_policy(effective)
         builder = prep.builder_identity()
-        tool = prep.executable_identity(mapper)
+        tool = {**prep.executable_identity(mapper), **project_policy(root)}
         inputs = manifest["inputs"]
         request = prep._request_identity(inputs, tool, policy, builder, decision.record() if decision else None)
         if (not inputs or request != manifest.get("input_fingerprint") or tool != manifest.get("tool")

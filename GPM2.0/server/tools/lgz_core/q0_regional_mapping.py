@@ -6,6 +6,11 @@ bound original sources. Failed mapping inputs/logs and all complete PAFs remain.
 No diagnostic wall-clock cutoff is installed in production.
 """
 from __future__ import annotations
+try:
+    from project_minimap import mapping_flags
+except ModuleNotFoundError:
+    from ..project_minimap import mapping_flags
+
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
@@ -524,7 +529,7 @@ def prepare_regional_mapping(root, catalog, query: QueryWindow, targets: list[Ta
         if not context.materialized:
             hit,policy=_resume_regional(root,relative,context_identity,query,targets,catalog.parts,reference_bases,policy)
             if hit is not None:return _finish_regional(root,relative,hit)
-        toolargv=[tool["resolved"],"-x",preset,*BASE_FLAGS,"-t",str(threads),str(_ops().workspace_artifact_path(root, relative)/"target.fa"),str(_ops().workspace_artifact_path(root, relative)/"query.fa")]
+        toolargv=[tool["resolved"],"-x",preset,*mapping_flags(tool),*BASE_FLAGS,"-t",str(threads),str(_ops().workspace_artifact_path(root, relative)/"target.fa"),str(_ops().workspace_artifact_path(root, relative)/"query.fa")]
         target_lengths={w.window_id:w.length for w in targets}
         closure={context_path}
         new_chain = False
@@ -559,7 +564,7 @@ def prepare_regional_mapping(root, catalog, query: QueryWindow, targets: list[Ta
         raw_missing = _reuse(root,raw_receipt,raw_spec,required) is None
         if raw_missing:
             directory=_fresh_directory(root,raw_rel)
-            argv=[tool["resolved"],"-c","-x",preset,*BASE_FLAGS,*decision["additional_flags"],"-t",str(threads),str(_ops().workspace_artifact_path(root, relative)/"target.fa"),str(_ops().workspace_artifact_path(root, relative)/"query.fa")]
+            argv=[tool["resolved"],"-c","-x",preset,*mapping_flags(tool),*BASE_FLAGS,*decision["additional_flags"],"-t",str(threads),str(_ops().workspace_artifact_path(root, relative)/"target.fa"),str(_ops().workspace_artifact_path(root, relative)/"query.fa")]
             _execute(root,directory,context,relative,catalog,query,targets,argv,tool,address_space_bytes)
             for _ in read_paf(directory/"result.paf.tmp",query_lengths={query.window_id:query.length},target_lengths=target_lengths):pass
             (directory/"result.paf.tmp").replace(directory/"result.paf")
@@ -608,7 +613,7 @@ def _verify_command(root, relative, context_relative, context_spec, flags):
         raise Q0EvidenceError("invalid regional execution record")
     exact=flags[:1]==["-c"];alignment_flags=flags[1:] if exact else flags
     expected=[context_spec["tool"]["resolved"],*(["-c"] if exact else []),"-x",context_spec["preset"],
-              *alignment_flags,"-t",argv[-3],str(producer/physical_context/"target.fa"),str(producer/physical_context/"query.fa")]
+              *mapping_flags(context_spec["tool"]),*alignment_flags,"-t",argv[-3],str(producer/physical_context/"target.fa"),str(producer/physical_context/"query.fa")]
     if (argv!=expected or command["executed_argv"][1:]!=[str(producer/physical_task/"guard.py"),
             "--address-space-bytes",str(command["address_space_bytes"]),"--",*argv]
             or command["wall_clock_limit_added"] is not False

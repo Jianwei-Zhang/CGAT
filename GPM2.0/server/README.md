@@ -353,36 +353,16 @@ validated reference mappings. Q0 and later LGZ stages keep their existing schedu
 
 New workspaces default to `-K 1G` (query batch size, **not a RAM limit**).
 If memory is insufficient, try `-K 500M`; this does not guarantee the task will fit.
-Use `-f 0.01` explicitly for faster, more aggressive seed filtering, which **may change alignment results**;
-an explicit `-f` is preserved and bypasses automatic filter calibration. These options apply only to initial-reference mapping.
-Long aliases are `--minimap-batch` and `--minimap-filter`.
+New projects use a single minimap2 seed filter across CGAT mappings: `-f 0.005`.
+Override it at creation, e.g. `-f 0.001` (long form `--minimap-filter`). The same
+value applies to initial reference (including long-query windows), cross-assembly,
+self and Q0 supplemental mapping, and to minimap2 calls in subsequent LGZ and managed refinement stages. Other aligners are unchanged. Window projection inherits the effective occurrence
+threshold from the original index. There is no species/size gate or filter pilot for
+new projects. Filtering may change alignments, including secondary hits. Existing
+workspaces retain their prepared policy; change scientific settings in a new output
+directory, not by resuming a partially mapped workspace. `-K`/`--minimap-batch`
+remains an initial-reference resource option, independent of `-f`.
 
-Without `-f`, ordinary inputs normally keep preset filtering. For initial-reference
-`asm10` tasks with a reference of at least 5 Gb, at least 1 Gb of ordinary queries,
-and at least one ordinary contig of 20 Mb, Server may automatically calibrate a
-small set of **complete contigs**. The pilot must fit within 128 Mb and the full
-ordinary workload must contain at least 64 times its bases; size alone does not
-change sensitivity. Server runs the default baseline once, without a wall timeout. It tests each
-optional filter at most once (`0.005` first, then `0.01` only if needed), with
-a 20-minute per-trial limit and the remaining 80-minute calibration budget.
-A filter must be at least twice as fast on the pilot and pass assignment and
-coverage checks; otherwise Server keeps the default.
-Small inputs and explicit user filters do not enter this path.
-
-This is an internal decision: no manual classification, FASTA splitting or new
-configuration is needed. Startup calibration and subsequent work units are
-reported in the log. The completed default pilot is retained. Flagged contigs get
-limited full-record default review; if its allowance is exhausted, remaining
-unresolved/current and future work returns to default filtering **without
-restarting the whole assembly or discarding completed sources**. Actual failed or
-corrupt native work is not silently accepted. Primary mapping retains its normal
-batch/thread/resource settings; calibration/review bounds are not job-wide RAM
-or runtime promises. Automatic choices are local to the current input and do not
-overwrite the prepared filter default.
-
-Assignment checks use the project's actual `--score`, including non-default
-thresholds, rather than assuming 60%. These checks limit observed changes; they
-do not establish biological accuracy or predict the full assembly's speedup.
 Each newly published reference PAF has an output-hash-bound
 `result.alignment.json` companion recording the policy and actual source options.
 Full and no-FASTA delivery packages retain these records in

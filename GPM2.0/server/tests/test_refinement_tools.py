@@ -147,6 +147,26 @@ class NativeRecipeTests(unittest.TestCase):
         return make_invocation(name, Path("/work/baseline.fa"), groups or self.reads, Path("/work/native/attempt"), 4,
                                prefix=Path("/env"), runtime=self.runtime, lock=self.lock)
 
+    def test_native_recipes_apply_one_project_filter(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); (root / "metadata").mkdir()
+            (root / "metadata/prepare_options.tsv").write_text("key\tvalue\nminimap_filter_scope\tproject\nminimap_filter\t0.005\n")
+            prefix = root / "env"; (prefix / "bin").mkdir(parents=True)
+            mapper = prefix / "bin/minimap2"; mapper.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n'); mapper.chmod(0o700)
+            def recipe(name, **options):
+                return make_invocation(name, root / "ref.fa", self.reads, root / "native", 4, project_root=root,
+                                       prefix=prefix, runtime=self.runtime, lock=self.lock, tool_parameters=options)
+            native = recipe("degap")
+            self.assertEqual(subprocess.check_output(["minimap2", "-x", "asm5"], env=native.environment, text=True).splitlines(),
+                             ["-f", "0.005", "-x", "asm5"])
+            for name, key in (("quartet", "--minimapoption"), ("tgsgapcloser", "--minmap_arg")):
+                invocation = recipe(name, minimap="-x asm5 -f 0.01", hifi_minimap="-x asm5 -f0.01")
+                flags = invocation.command[invocation.command.index(key) + 1].split()
+                self.assertEqual(flags[-2:], ["-f", "0.005"])
+                self.assertEqual(flags.count("-f"), 1)
+                self.assertNotIn("0.01", " ".join(flags))
+
     def test_defaults_and_fixed_order_require_no_final_tool_parameter(self):
         self.assertEqual(select_tools(None, has_reads=False), ())
         self.assertEqual(select_tools(None, has_reads=True), ("degap",))

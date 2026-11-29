@@ -166,9 +166,11 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
               "tool_lock_sha256": identity(lock), "reads": reads_manifest,
               "baseline_source_files": catalog.baseline_bindings(), "baseline_sha256": digest(baseline_fasta), "baseline_final_path_sha256": baseline_digest,
               "adapter_sources": {name: digest(tools_root / name) for name in ADAPTER_FILES}}
-    atomic_json(paths["01_inputs"] / "recipe.json", recipe)
     native_invocation = make_invocation("degap", baseline_fasta, groups, paths["03_native"], threads,
-                                        runtime=runtime, lock=lock, degap_parameters=parameters)
+                                        runtime=runtime, lock=lock, project_root=root, jobs_dir=paths["02_jobs"], degap_parameters=parameters)
+    if "minimap_filter" in native_invocation.recipe:
+        recipe["minimap_filter"] = native_invocation.recipe["minimap_filter"]
+    atomic_json(paths["01_inputs"] / "recipe.json", recipe)
     command = list(native_invocation.command)
     for relative in engine_manifest["files"]:
         path = engine_root / relative

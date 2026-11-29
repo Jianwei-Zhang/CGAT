@@ -204,6 +204,10 @@ class TgsUnits:
         if argv.count("-t") != 1 or option(argv,"-t") != expected_threads:
             raise PathError("TGS command changed the native thread budget")
         real = Path(self.request["command"][1]).parent/kind
+        # Correction substeps in the native driver do not all forward --minmap_arg.
+        fraction = self.request["session"]["native_binding"].get("native_recipe", {}).get("minimap_filter")
+        if kind == "minimap2" and fraction and "-f" not in argv:
+            argv = ["-f", fraction, *argv]
         count = 2 if kind == "minimap2" else 3
         if len(argv) < count:
             raise PathError("TGS command lacks its native input files")

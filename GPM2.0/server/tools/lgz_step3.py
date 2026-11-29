@@ -22,6 +22,11 @@ try:
 except ModuleNotFoundError:  # Imported through server.tools.
     from .run_resources import execution_threads
 
+try:
+    from project_minimap import project_policy, mapping_flags
+except ModuleNotFoundError:
+    from .project_minimap import project_policy, mapping_flags
+
 import argparse
 import json
 import os
@@ -823,6 +828,7 @@ def cached_candidate_minimap(
                 minimap["resolved"],
                 "-x",
                 MINIMAP_PRESET,
+                *mapping_flags(minimap),
                 "-c",
                 "--secondary=no",
                 "-t",
@@ -2450,7 +2456,7 @@ def execute(args: argparse.Namespace) -> None:
         "delta-filter": executable_identity(args.delta_filter),
         "show-coords": executable_identity(args.show_coords),
     }
-    minimap = executable_identity(args.minimap2)
+    minimap = {**executable_identity(args.minimap2), **project_policy(server_dir)}
     run_id = stable_id(
         "grt-run",
         {

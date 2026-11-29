@@ -14,6 +14,11 @@ except ModuleNotFoundError:
     from .workspace_layout import workspace_join
 
 
+try:
+    from project_minimap import project_policy, mapping_flags
+except ModuleNotFoundError:
+    from .project_minimap import project_policy, mapping_flags
+
 import csv
 import hashlib
 import json
@@ -263,9 +268,10 @@ def write_run_command_script(
     self_minimizers=None,
     self_name_map=None,
     self_restore_script=None,
+    mapper_policy=None,
 ):
     lines = ["#!/usr/bin/env bash", "set -euo pipefail", f"cd {shlex.quote(str(run_dir))}"]
-    args = ["minimap2", "-c", "-x", minimap_preset]
+    args = ["minimap2", "-c", "-x", minimap_preset, *mapping_flags(mapper_policy or {})]
     if self_mode:
         if self_name_map is None or self_restore_script is None:
             fail("self alignment command requires canonical-name restoration inputs")
@@ -311,6 +317,7 @@ def write_self_batch_scripts(
     minimap_preset,
     self_min_chain_score,
     self_minimizers,
+    mapper_policy=None,
 ):
     target_lengths = fasta_lengths(target_fasta)
     target_bases = sum(target_lengths.values())
@@ -372,6 +379,7 @@ def write_self_batch_scripts(
                 "name_map": identities["name_map"],
                 "restore": identities["restore"],
                 "runner": identities["batch_runner"],
+                **(mapper_policy or {}),
                 "preset": minimap_preset,
                 "min_chain_score": self_min_chain_score,
                 "minimizers": self_minimizers,
@@ -418,6 +426,7 @@ def write_self_batch_scripts(
         "restore": str(restore_script),
         "output": str(run_dir / "result.paf"),
         "cache": str(run_dir / ".self_batch_cache" / index_key),
+        **(mapper_policy or {}),
         "preset": minimap_preset,
         "min_chain_score": int(self_min_chain_score),
         "minimizers": int(self_minimizers),
@@ -496,6 +505,7 @@ def write_generated_command_script(path, command_paths, chr_name):
 
 
 work_root = Path(os.environ["GPM_FAST_WORK_ROOT"])
+mapper_policy = project_policy(work_root)
 threads = os.environ["GPM_FAST_THREADS"]
 minimap_preset = os.environ["GPM_FAST_MINIMAP_PRESET"]
 try:
@@ -807,6 +817,7 @@ for chr_name in reference_chr_names:
                 workspace_join(work_root, ".lib/tools/self_alignment_batches.py"),
                 threads=threads,
                 minimap_preset=minimap_preset,
+                mapper_policy=mapper_policy,
                 self_min_chain_score=self_min_chain_score,
                 self_minimizers=self_minimizers,
             )
@@ -826,6 +837,7 @@ for chr_name in reference_chr_names:
                 self_mode=False,
                 threads=threads,
                 minimap_preset=minimap_preset,
+                mapper_policy=mapper_policy,
             )
             command_paths.append(command_path)
             task_caps[command_path] = query_threads(right_fasta, "minimap2", int(threads))

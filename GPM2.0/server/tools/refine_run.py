@@ -204,7 +204,7 @@ def run_tool(layout, batch_dir, locus, tool, seeds, prepared, groups, reads_bind
     if locus["kind"] != "gap":
         # Reuse the same validated environment and read selection as DEGAP Gap.
         invocation = make_invocation(tool, seeds / "endpoint.fa", converted["prepared"], native, threads,
-                                     runtime=runtime, lock=lock, degap_parameters=profile)
+                                     runtime=runtime, lock=lock, project_root=layout.root, jobs_dir=attempt, degap_parameters=profile)
         entry = Path(__file__).with_name("degap_core") / "bin" / "DEGAP.py"
         if entry.is_symlink() or not entry.is_file():
             raise PathError("pinned TelSeeker entry point is missing")
@@ -230,7 +230,7 @@ def run_tool(layout, batch_dir, locus, tool, seeds, prepared, groups, reads_bind
         cwd = attempt
     else:
         invocation = make_invocation(tool, seeds / "local.fa", converted["prepared"], native, threads,
-                                     runtime=runtime, lock=lock, jobs_dir=attempt, degap_parameters=profile,
+                                     runtime=runtime, lock=lock, project_root=layout.root, jobs_dir=attempt, degap_parameters=profile,
                                      tool_parameters=override_params or None)
         command, cwd = invocation.command, invocation.cwd
         driver = materialize_native_driver(invocation)

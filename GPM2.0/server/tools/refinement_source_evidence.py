@@ -1,6 +1,11 @@
 """Content-bound measurements of accepted patch sources, not a new native run."""
 from __future__ import annotations
 
+try:
+    from project_minimap import from_options, mapping_flags
+except ModuleNotFoundError:
+    from .project_minimap import from_options, mapping_flags
+
 import csv
 from collections import Counter
 from contextlib import contextmanager
@@ -287,7 +292,7 @@ def context(root, result, threads):
             raise ValueError("required source evidence tool is missing: " + name)
         tools[name] = binding(value)
     recipe = {"schema": "cgat.refinement-source-evidence-recipe", "schema_version": 1, "tool": tool, "run_id": run_id,
-              "provenance_sha256": content_digest(paths[0]), "threads": threads, "preset": preset,
+              "provenance_sha256": content_digest(paths[0]), "threads": threads, "preset": preset, **from_options(options),
               "preset_source": "prepared_options" if "minimap_preset" in options else "legacy_default_asm10",
               "alignment_policy": {"cigar": True, "cs": "long", "secondary": True, "batch_bases": "1G",
                                    "status": "actual_alignment_presence_not_assignment_or_accuracy"},
@@ -344,7 +349,7 @@ def build(root, result, threads):
                 write_source_fasta(query, rows, catalog)
                 run = work / "02_reference" / (dataset + "_vs_ref")
                 run.mkdir(parents=True)
-                command = [recipe["tools"]["minimap2"]["resolved"], "-x", recipe["preset"], "-c", "--cs=long", "--secondary=yes",
+                command = [recipe["tools"]["minimap2"]["resolved"], "-x", recipe["preset"], *mapping_flags(recipe), "-c", "--cs=long", "--secondary=yes",
                            "-K", "1G", "-t", str(threads), str(reference), str(query)]
                 record = {"kind": "source_reference_alignment", "dataset": dataset, "command": command, "cwd": str(Path.cwd()),
                           "validation": "pending", "query_sha256": content_digest(query), "reference_sha256": content_digest(reference),

@@ -13,6 +13,11 @@ try:
 except ModuleNotFoundError:  # Imported through server.tools.
     from ..run_resources import execution_threads
 
+try:
+    from project_minimap import mapping_flags
+except ModuleNotFoundError:
+    from ..project_minimap import mapping_flags
+
 from .repair_common import *
 from .source_intervals import SourceAuthorization, attach_authorizations
 from .structural_support import OverlapSupport, ReferenceSupport, POLICY as SOURCE_SUPPORT_POLICY
@@ -198,6 +203,7 @@ def cached_validation_alignment(
                 minimap["resolved"],
                 "-x",
                 MINIMAP_PRESET,
+                *mapping_flags(minimap),
                 "-t",
                 str(execution_threads(threads)),
                 "-c",

@@ -6,6 +6,11 @@ try:
 except ModuleNotFoundError:
     from .workspace_layout import workspace_join
 
+try:
+    from project_minimap import from_options, mapping_flags
+except ModuleNotFoundError:
+    from .project_minimap import from_options, mapping_flags
+
 import argparse
 import csv
 import hashlib
@@ -289,7 +294,7 @@ def write_alignment_command(path, run_dir, target_fa, query_fa, options, self_mo
     minimap_preset = options.get("minimap_preset", "asm10")
 
     lines = ["#!/usr/bin/env bash", "set -euo pipefail", f"cd {shlex.quote(str(run_dir))}"]
-    args = ["minimap2", "-c", "-x", minimap_preset]
+    args = ["minimap2", "-c", "-x", minimap_preset, *mapping_flags(from_options(options))]
     if self_mode:
         args.append("-X")
     args.extend(["-t", threads, "-o", "result.paf", str(target_fa), str(query_fa)])

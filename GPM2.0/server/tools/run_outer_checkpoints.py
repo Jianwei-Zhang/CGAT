@@ -388,7 +388,10 @@ class OuterCheckpointManager:
 
     def _selected_options(self, keys: Iterable[str]) -> dict[str, str]:
         options = self._read_options()
-        return {key: options.get(key, "") for key in keys}
+        selected = {key: options.get(key, "") for key in keys}
+        if "minimap_preset" in selected and options.get("minimap_filter_scope") == "project":
+            selected["minimap_filter"] = options["minimap_filter"]
+        return selected
 
     def _read_single_tsv(self, relpath: str) -> dict[str, str]:
         path = workspace_join(self.server_dir, relpath)

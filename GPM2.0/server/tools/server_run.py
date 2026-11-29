@@ -164,6 +164,8 @@ def prepare_workspace(script: Path, argv: list[str], root: Path) -> int:
     log = log_path.open("a", encoding="utf-8")
     owner = json.loads((workspace_join(root, ".run_all/lock/owner.json")).read_text())
     environment = {**os.environ, "GPM_SERVER_PREPARE_RUN_ID": owner["run_id"]}
+    launch = json.loads(workspace_join(root, ".run_all/launch.json").read_text())
+    environment["GPM_REPLAY_REFERENCE_ONLY_FILTER"] = "0" if launch.get("minimap_filter_scope") == "project" else "1"
     child = subprocess.Popen(["bash", str(script), *argv], start_new_session=True,
                              env=environment, stdout=log, stderr=subprocess.STDOUT)
     received = []
@@ -236,10 +238,11 @@ def execute(argv: list[str], server_source: Path) -> int:
                     raise RunnerError(f"Output directory is not an empty or prepared Server workspace: {root}")
                 # Store absolute input paths so preparation can also resume from another cwd.
                 options.setdefault("--q0-supplement-scope", [["auto"]])
+                options.setdefault("--minimap-filter", [["0.005"]])
                 absolute_argv = [item for key, groups in options.items() if key not in REFINEMENT_OPTIONS for values in groups for item in [key, *values]]
                 if "--out" not in options:
                     absolute_argv += ["--out", str(root)]
-                saved = {"schema_version": 1, "prepared": False, "argv": absolute_argv,
+                saved = {"schema_version": 1, "minimap_filter_scope": "project", "prepared": False, "argv": absolute_argv,
                          "options": {key: value for key, value in options.items() if key not in REFINEMENT_OPTIONS}, "inputs": input_identities(options)}
                 atomic_write_json(manifest_path, saved)
             prepare_argv = saved["argv"]

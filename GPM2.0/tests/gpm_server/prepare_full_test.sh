@@ -271,14 +271,14 @@ test_minimap_options_set_preset_and_threads() {
     --threads 12 \
     -o "$output_root" >/dev/null
 
-  grep -F 'minimap2 -c -x asm5 -K "${GPM_RUN_MINIMAP_BATCH:-1G}" -t "${GPM_TASK_THREADS:-12}" -o result.paf' "${output_root}/02_alignments/ds_a_vs_ref/command.sh" >/dev/null || {
+  grep -F 'minimap2 -c -x asm5 -K "${GPM_RUN_MINIMAP_BATCH:-1G}" -f 0.005 -t "${GPM_TASK_THREADS:-12}" -o result.paf' "${output_root}/02_alignments/ds_a_vs_ref/command.sh" >/dev/null || {
     echo "expected ds-vs-ref command to emit CIGAR (-c), use asm5, default K1G and 12 threads" >&2
     cat "${output_root}/02_alignments/ds_a_vs_ref/command.sh" >&2
     exit 1
   }
 
   grep -Fx $'minimap_batch\t1G' "${output_root}/.runtime/metadata/prepare_options.tsv" >/dev/null
-  grep -Fx $'minimap_filter\tdefault' "${output_root}/.runtime/metadata/prepare_options.tsv" >/dev/null
+  grep -Fx $'minimap_filter\t0.005' "${output_root}/.runtime/metadata/prepare_options.tsv" >/dev/null
 
   cat > "${output_root}/02_alignments/ds_a_vs_ref/result.paf" <<'EOF'
 tig_a1	10	0	6	+	Chr01	6	0	6	6	6	60
@@ -300,6 +300,7 @@ run = root / "02_alignments/chr_Chr01/ds_a_vs_self"
 manifest_path = run / "self_batch_manifest.json"
 manifest = json.loads(manifest_path.read_text())
 assert manifest["preset"] == "asm5"
+assert manifest["minimap_filter"] == "0.005"
 assert manifest["min_chain_score"] == 200
 assert manifest["minimizers"] == 100
 assert Path(manifest["restore"]) == run / "restore_self_paf.py"
@@ -325,7 +326,7 @@ PYBATCH
     echo "expected the one-contig ds_b track not to schedule a self run" >&2
     exit 1
   }
-  grep -F 'minimap2 -c -x asm5 -t "${GPM_TASK_THREADS:-12}" -o result.paf' "${output_root}/02_alignments/chr_Chr01/ds_a_vs_ds_b/command.sh" >/dev/null || {
+  grep -F 'minimap2 -c -x asm5 -f 0.005 -t "${GPM_TASK_THREADS:-12}" -o result.paf' "${output_root}/02_alignments/chr_Chr01/ds_a_vs_ds_b/command.sh" >/dev/null || {
     echo "expected chr-local pair command to emit CIGAR (-c), use asm5 and 12 threads" >&2
     cat "${output_root}/02_alignments/chr_Chr01/ds_a_vs_ds_b/command.sh" >&2
     exit 1

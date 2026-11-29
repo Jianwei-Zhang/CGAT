@@ -3,6 +3,11 @@
 
 from __future__ import annotations
 
+try:
+    from project_minimap import mapping_flags
+except ModuleNotFoundError:
+    from .project_minimap import mapping_flags
+
 import argparse
 import contextlib
 import fcntl
@@ -251,7 +256,7 @@ def run_batch(manifest_path: Path, batch_index: int) -> None:
             (output.parent / "self_batch_result.json").unlink(missing_ok=True)
         attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=directory))
         command = [
-            str(tool), "-c", "-x", manifest["preset"], "-X", "--no-hash-name",
+            str(tool), "-c", "-x", manifest["preset"], *mapping_flags(manifest), "-X", "--no-hash-name",
             "-m", str(manifest["min_chain_score"]),
             "-n", str(manifest["minimizers"]),
             "-t", str(min(threads, len(query_lengths))), str(index), str(query),

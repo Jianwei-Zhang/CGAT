@@ -9,6 +9,7 @@ from .common import fail
 
 def command_identity(identity: dict[str, str]) -> dict[str, str]:
     return {
+        **({"minimap_filter": identity["minimap_filter"]} if "minimap_filter" in identity else {}),
         "resolved": identity["resolved"],
         "sha256": identity["sha256"],
         "version": identity["version"],

@@ -243,13 +243,14 @@ class RegionalDiscoveryTests(unittest.TestCase):
         package=self.root/'package';(package/'lgz_core').mkdir(parents=True)
         tools=Path(prep.__file__).parent
         names=['common','q0_sources','q0_alignments','q0_catalog','q0_preparation','q0_candidate_schedule','q0_reference_index',
-               'q0_query_windows','q0_cigar_policy','q0_regional_mapping','q0_mapper_guard','q0_regional_discovery','q0_neighbor_requests','q0_regional_candidates','q0_regional_execution','q0_frontier_scope','q0_scope_policy']
+               'q0_query_windows','q0_cigar_policy','q0_regional_mapping','q0_mapper_guard','q0_regional_discovery','q0_neighbor_requests','q0_published_handoff','q0_regional_candidates','q0_regional_execution','q0_frontier_scope','q0_scope_policy']
         (package/'lgz_core/__init__.py').write_text('')
         for name in names:shutil.copyfile(tools/f'{name}.py',package/f'lgz_core/{name}.py')
-        for name in ('run_orchestration.py', 'workspace_layout.py'):
+        for name in ('run_orchestration.py', 'workspace_layout.py', 'project_minimap.py'):
             shutil.copyfile(tools.parent/name, package/name)
         code="import sys;sys.path.insert(0,sys.argv[1]);from lgz_core import q0_preparation as p;assert callable(p.OuterCheckpointManager);assert 'run_outer_checkpoints' not in sys.modules"
-        subprocess.run([sys.executable,'-I','-c',code,str(package)],check=True,capture_output=True,text=True)
+        child = subprocess.run([sys.executable,'-I','-c',code,str(package)],capture_output=True,text=True)
+        self.assertEqual(child.returncode, 0, child.stderr)
 
 
 if __name__=='__main__':unittest.main()

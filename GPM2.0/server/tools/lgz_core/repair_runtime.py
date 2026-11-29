@@ -8,6 +8,11 @@ except ModuleNotFoundError:
     from ..workspace_layout import workspace_join
 
 
+try:
+    from project_minimap import project_policy
+except ModuleNotFoundError:
+    from ..project_minimap import project_policy
+
 from .repair_common import *
 from .source_intervals import SourceAuthorization
 from .q0_publication import validate_prepared_q0
@@ -170,7 +175,7 @@ def execution_context(args: argparse.Namespace) -> dict[str, object]:
         "delta-filter": executable_identity(args.delta_filter),
         "show-coords": executable_identity(args.show_coords),
     }
-    minimap = executable_identity(args.minimap2)
+    minimap = {**executable_identity(args.minimap2), **project_policy(server_dir)}
     # q0 occupancy is enforced by SourceAuthorization, not synthetic Step1 usage.
     initial_consumed = []
     run_id = stable_id(

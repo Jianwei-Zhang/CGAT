@@ -11,12 +11,15 @@ import os
 import hashlib
 from pathlib import Path
 import re
+import shlex
 import sys
 
 try:
+    from project_minimap import project_policy
     from refinement_tools import TOOLS, ToolError, load_lock, source_location, validate_runtime, fingerprint
     from refinement_presets import defaults as default_degap, degap_args
 except ModuleNotFoundError:
+    from .project_minimap import project_policy
     from .refinement_tools import TOOLS, ToolError, load_lock, source_location, validate_runtime, fingerprint
     from .refinement_presets import defaults as default_degap, degap_args
 
@@ -68,9 +71,24 @@ def native_safe_path(path: Path):
         raise ToolError("native refinement workspace/runtime paths cannot contain spaces or shell metacharacters")
 
 
+def filtered_options(options, fraction):
+    # Pinned refinement drivers accept one native option string. Replace, never stack -f.
+    if not fraction:
+        return options
+    words = shlex.split(options)
+    result = []
+    while words:
+        arg = words.pop(0)
+        if arg == "-f":
+            words.pop(0)
+        elif not arg.startswith("-f"):
+            result.append(arg)
+    return shlex.join([*result, "-f", fraction])
+
+
 def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir: Path, threads: int,
                     *, prefix: Path | None = None, runtime: dict | None = None, lock=None, jobs_dir: Path | None = None,
-                    degap_parameters: dict | None = None, tool_parameters: dict | None = None) -> Invocation:
+                    project_root: Path | None = None, degap_parameters: dict | None = None, tool_parameters: dict | None = None) -> Invocation:
     prefix = Path(prefix or sys.prefix).resolve()
     lock = lock or load_lock()
     runtime = runtime or validate_runtime(prefix, lock, tool=tool)
@@ -99,7 +117,19 @@ def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir:
     # not substitute the pinned native tool or its declared scientific dependencies.
     if not Path(bash).is_file():
         bash = "/bin/bash"
+    policy = project_policy(project_root) if project_root is not None and tool != "lrgapcloser" else {}
+    recipe.update(policy)
+    fraction = policy.get("minimap_filter")
     if tool == "degap":
+        if fraction:
+            # The pinned engine finds minimap2 on PATH; do not modify the engine or conda bin.
+            bindir = (jobs_dir or native_dir.parent) / "mapper-bin"
+            bindir.mkdir(parents=True, exist_ok=True)
+            wrapper = bindir / "minimap2"
+            with wrapper.open("x") as stream:
+                stream.write("#!/bin/sh\nexec " + shlex.join([str(prefix / "bin/minimap2"), "-f", fraction]) + ' "$@"\n')
+            wrapper.chmod(0o700)
+            environment["PATH"] = str(bindir) + os.pathsep + environment["PATH"]
         engine = Path(__file__).resolve().parent / "degap_core/bin/AutoGapfiller.py"
         native_safe_path(engine)
         command = [python, "-B", str(engine), "--genome", str(baseline), "--output", str(native_dir),
@@ -132,7 +162,9 @@ def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir:
         if "minimap" in overrides:
             effective_quartet["minimap"] = overrides["minimap"]
         recipe["parameters"] = effective_quartet
-        minimap_option = effective_quartet.get("minimap", "-x asm5")
+        minimap_option = filtered_options(effective_quartet.get("minimap", "-x asm5"), fraction)
+        if fraction:
+            effective_quartet["minimap"] = minimap_option
         command = [python, "-I", "-B", str(source_location(prefix, definition) / "quartet_runner.py"), "GapFiller",
                    "-d", str(baseline), "-g", *reads["hifi"], *reads["ont"], "-t", str(threads),
                    "-a", "minimap2", "--minimapoption", minimap_option, "--noplot", "-p", "quartet"]
@@ -151,6 +183,7 @@ def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir:
                 parameters["racon_rounds"] = overrides[f"{mode}_racon_rounds"]
             if f"{mode}_minimap" in overrides:
                 parameters["minimap"] = overrides[f"{mode}_minimap"]
+            parameters["minimap"] = filtered_options(parameters["minimap"], fraction)
             effective_all = dict(definition.get("parameters", {}))
             effective_all[mode] = parameters
             recipe["parameters"] = effective_all

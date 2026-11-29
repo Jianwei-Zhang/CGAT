@@ -33,6 +33,21 @@ class RegionalMappingTests(unittest.TestCase):
         return prepare_regional_mapping(self.root,self.catalog,query or self.query,[self.target],self.tool,
                                         reference_bases=5_000_000_000,threads=1,**kwargs)
 
+    def test_filter_binds_both_native_commands_and_separates_cache(self):
+        seen = set()
+        for fraction in ("0.005", "0.01"):
+            self.tool["minimap_filter"] = fraction
+            task = self.run_mapping(policy=CigarWorkPolicy(minimum_query_bases=1))
+            verify_regional_task(self.root, task, members=self.catalog.parts)
+            commands = set(self.root.rglob("command.json")) - seen
+            self.assertEqual(len(commands), 2)
+            argv = [json.loads(p.read_text())["argv"] for p in commands]
+            self.assertEqual(sorted("-c" in cmd for cmd in argv), [False, True])
+            for cmd in argv:
+                self.assertEqual(cmd.count("-f"), 1)
+                self.assertEqual(cmd[cmd.index("-f") + 1], fraction)
+            seen.update(commands)
+
     def test_generated_fastas_are_not_read_back_before_mapper(self):
         import hashlib
         from server.tools.lgz_core import q0_regional_mapping as m
@@ -446,9 +461,9 @@ class RegionalMappingTests(unittest.TestCase):
         from server.tools.lgz_core import q0_regional_mapping as mapping
         from server.tools.lgz_core.q0_published_handoff import published_handoff, producer_digest
         digest = prep.sha256_file(Path(prep.__file__))
-        self.assertEqual(producer_digest('q0_preparation.py', digest),
+        self.assertEqual(producer_digest('q0_preparation.py', '1c8efd0bd21284e26835783db2384db9afadcba5d0c4ee57565d0a88fb5a0358'),
                          '3de3acc5fc0afecf63962d87d2c6d91f04704ba50b8c0aafc0b354fce7bca7df')
-        self.assertEqual(producer_digest('q0_preparation.py', 'future-edit'), 'future-edit')
+        self.assertEqual(producer_digest('q0_preparation.py', digest), digest)
         with published_handoff(self.root) as handoff, \
              mock.patch.object(mapping, 'verify_regional_task', side_effect=AssertionError('replaying raw CIGAR')), \
              mock.patch.object(prep, 'identity', wraps=prep.identity) as checked:

@@ -1,6 +1,11 @@
 """Prepare a supported Q0 backbone; publish only a generation the independent consumer can verify."""
 from __future__ import annotations
 
+try:
+    from project_minimap import project_policy
+except ModuleNotFoundError:
+    from ..project_minimap import project_policy
+
 from collections import defaultdict
 from pathlib import Path
 from time import monotonic
@@ -251,7 +256,7 @@ def initial_generation(root, snapshot, mapper, *, threads=1):
     snapshot.junction_preset = options.get('minimap_preset','asm10')
     if 'q0_supplement_scope' in options:
         raise Q0EvidenceError('set threshold scope on the evidence command')
-    tool = prep.executable_identity(mapper); policy = prep.supplement_policy(SCOPE); builder = prep.builder_identity()
+    tool = {**prep.executable_identity(mapper), **project_policy(root)}; policy = prep.supplement_policy(SCOPE); builder = prep.builder_identity()
     request = stable_id('q0-evidence-input', {'inputs':inputs, 'tool':tool, 'policy':policy, 'builder':builder})
     ready = prep.workspace_artifact_path(root, prep.MANIFEST)
     if ready.is_file():

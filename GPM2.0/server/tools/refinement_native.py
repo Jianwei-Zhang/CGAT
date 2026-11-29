@@ -184,7 +184,7 @@ def _stage(root, tool, groups, threads, run_id):
                                  "revision": definition["revision"], "runtime_sha256": fingerprint(runtime),
                                  "parameters": definition["parameters"], "threads": threads})
     else:
-        invocation = make_invocation(tool, actual_input, prepared["prepared"], native_directory, threads, runtime=runtime, lock=lock, jobs_dir=paths["02_jobs"])
+        invocation = make_invocation(tool, actual_input, prepared["prepared"], native_directory, threads, runtime=runtime, lock=lock, project_root=root, jobs_dir=paths["02_jobs"])
     recipe = {**invocation.recipe, "original_selection": prepared["original_selection"], "reads": reads_manifest,
               "conversions": {kind: {key: value for key, value in conversion.items() if key != "cache_hit"}
                               for kind, conversion in prepared["conversions"].items()},

@@ -20,7 +20,8 @@ THREADS="10"
 ARCHIVE_FORMAT="tar.gz"
 MINIMAP_PRESET="asm10"
 MINIMAP_BATCH="1G"
-MINIMAP_FILTER="default"
+MINIMAP_FILTER="0.005"
+if [[ ${GPM_REPLAY_REFERENCE_ONLY_FILTER:-0} == 1 ]]; then MINIMAP_FILTER="default"; fi
 SELF_MIN_CHAIN_SCORE="200"
 SELF_MINIMIZERS="100"
 SKIP_SELF=false
@@ -89,8 +90,6 @@ Behavior:
   - Uses Minimap2 for reference/pairwise alignments; MUMmer --maxmatch for cen repeats
   - Supports --minimap-preset, default: asm10
   - Initial-reference mapping: -K/--minimap-batch defaults to 1G; try 500M if memory is insufficient (not a RAM limit)
-  - Explicit -f/--minimap-filter 0.01 preserves the chosen filter and bypasses automatic calibration; may change alignments
-  - Without -f, eligible large initial-reference asm10 tasks use bounded internal calibration; other inputs keep preset filtering
   - Supports --threads/-t to choose the total compute-thread budget, default: 10
   - Independent reference and chromosome-local alignments share this budget
   - Default delivery: tar.gz compressed with pigz using the thread budget; --archive-format zip keeps ZIP output
@@ -111,6 +110,7 @@ Behavior:
   - Q0 supplement scope is selected automatically from bound workload complexity; simple workloads retain full search, while large no-reads-QC regional workloads may use bounded proof repair and full fallback
     --q0-supplement-scope remains a diagnostic override and is not needed for normal users. This is not a resume resource option.
   - --lgz-step2-mummer-scope full restores the complete Step2 MUMmer alignment scope
+  - Project-wide -f/--minimap-filter defaults to 0.005; an override may change alignments. No automatic calibration for new projects.
   - Discovers minimap2, nucmer, delta-filter, and show-coords from PATH and records their resolved paths
   - No reads: LGZ-only; later append with bash run_all.sh --hifi reads.fq.gz [--ont reads.fq.gz]
   - --reads, --reads-type and --reads-qc are legacy resume options, not accepted for new preparation
@@ -232,9 +232,9 @@ write_alignment_command_script() {
     printf 'minimap2 -c -x %s ' "$(shell_quote "$MINIMAP_PRESET")"
     if [[ "$initial_reference" == "true" ]]; then
       printf -- '-K "${GPM_RUN_MINIMAP_BATCH:-%s}" ' "$MINIMAP_BATCH"
-      if [[ "$MINIMAP_FILTER" != "default" ]]; then
-        printf -- '-f %s ' "$(shell_quote "$MINIMAP_FILTER")"
-      fi
+    fi
+    if [[ "$MINIMAP_FILTER" != default && ( "$initial_reference" == true || ${GPM_REPLAY_REFERENCE_ONLY_FILTER:-0} != 1 ) ]]; then
+      printf -- '-f %s ' "$(shell_quote "$MINIMAP_FILTER")"
     fi
     if [[ "$self_mode" == "true" ]]; then
       printf -- '-X '
@@ -444,6 +444,7 @@ write_prepare_options_metadata() {
     printf 'alignment_engine\t%s\n' "minimap2"
     printf 'minimap_preset\t%s\n' "$MINIMAP_PRESET"
     printf 'minimap_batch\t%s\n' "$MINIMAP_BATCH"
+    if [[ ${GPM_REPLAY_REFERENCE_ONLY_FILTER:-0} != 1 ]]; then printf 'minimap_filter_scope\tproject\n'; fi
     printf 'minimap_filter\t%s\n' "$MINIMAP_FILTER"
     printf 'self_min_chain_score\t%s\n' "$SELF_MIN_CHAIN_SCORE"
     printf 'self_minimizers\t%s\n' "$SELF_MINIMIZERS"
