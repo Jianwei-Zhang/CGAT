@@ -276,6 +276,31 @@ class EvidencePreparationTests(unittest.TestCase):
         self.assertEqual(report["decision"]["effective_scope"], "full")
         self.assertEqual(load_verified_evidence(self.server), manifest)
 
+    def test_runner_handoff_reuses_published_request_across_thread_budgets(self):
+        from server.tools import lgz_prepare_evidence as cli
+        m = prepare_evidence(self.server, threads=10, minimap2=str(self.minimap), supplement_scope="auto")
+        argv = ["prepare", "--server-dir", str(self.server), "--threads", "64", "--minimap2", str(self.minimap),
+                "--supplement-scope", "auto"]
+        with mock.patch.object(sys, "argv", argv), mock.patch.dict(os.environ, {"GPM_REPORT_UNIT_ID": "q0_evidence"}), \
+             mock.patch.object(cli.prep, "prepare_evidence", side_effect=AssertionError("no preparation on hit")), \
+             mock.patch.object(cli.prep, "identity", wraps=cli.prep.identity) as bound, \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            cli.main()
+        self.assertIn(m["input_fingerprint"], output.getvalue())
+        self.assertEqual([c.args[1] for c in bound.call_args_list], [r["path"] for r in m["inputs"]])
+        self.assertIsNone(cli.published_request(self.server, str(self.minimap), "full"))
+        with mock.patch.object(sys, "argv", argv), mock.patch.dict(os.environ, {"GPM_REPORT_UNIT_ID": ""}), \
+             mock.patch.object(cli.prep, "prepare_evidence") as ordinary:
+            cli.main()
+            ordinary.assert_called_once()
+        # Same-size scientific input edit must miss. A missing published catalog must miss too.
+        p = self.server / "metadata/track_member_orders.tsv"
+        old = p.read_bytes(); p.write_bytes(b"!" + old[1:])
+        self.assertIsNone(cli.published_request(self.server, str(self.minimap), "auto"))
+        p.write_bytes(old)
+        (self.server / m["catalog"]).unlink()
+        self.assertIsNone(cli.published_request(self.server, str(self.minimap), "auto"))
+
     def test_cached_full_and_auto_report_the_actual_request(self):
         with contextlib.redirect_stdout(io.StringIO()):
             explicit = prepare_evidence(self.server, minimap2=str(self.minimap), supplement_scope="full")
