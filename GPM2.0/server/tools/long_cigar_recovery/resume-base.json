@@ -10,7 +10,7 @@
         "tools/add_dataset_stage.py": "dd6396b01c91a0de71401a840172400755e56890aa67ce9c8b3c3c3b6a895285",
         "tools/alignment_tasks.py": "cf21ac20dbadeab8fb8893c4b5b83bd43f4b63b9aa60ed6cde0b2c268d8d954e",
         "tools/annotation_library.py": "a948fa8abb5f0d2816d1c78c8a00b9be9143564d629f1d12c5a29e67ae3bc9b5",
-        "tools/assign_chr_groups.py": "529796f3e92ccd0ab52c7de0cab4f7020d025d7fa744e93b98568162b6aa4225",
+        "tools/assign_chr_groups.py": "a8513e2a564beddc0554b7d38449528dc4e0e079e792d65a44fc50ae4a78a98d",
         "tools/cen_reference_metadata.py": "fa2622e0cc7424719b5d263155a6e908211290b0f2865ae32e9327f801bedaef",
         "tools/cen_scan.py": "efbf94ed45fa4e17fd480441c4210fcc0ce457255d5edba5ea89f2ac3b717e0c",
         "tools/compact_refinement.py": "c6a0b48bc8be0a7e6d2a17ee61a0a30337e58d69e67ae9039c5dd5277e13fb68",

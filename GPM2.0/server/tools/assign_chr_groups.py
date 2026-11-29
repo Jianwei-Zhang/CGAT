@@ -445,13 +445,12 @@ def write_self_batch_scripts(
     return master, task_rows
 
 
-def write_tel_scan_command_script(path, run_dir, work_root, chr_name, selected_dataset_fastas,
-                                  threads=1):
+def write_tel_scan_command_script(path, run_dir, work_root, chr_name, selected_dataset_fastas):
     args = ["python3", "-B", str(workspace_join(work_root, ".lib/tools/tel_scan.py")),
             "--root", str(work_root), "--chr=" + chr_name]
     for dataset, fasta in selected_dataset_fastas:
         args.append(f"--dataset={dataset}={fasta}")
-    args.append(f"--threads={int(threads)}")
+    args.extend(["--threads", THREAD_ARGUMENT])
     command = " ".join(quote_command_arg(part) for part in args)
     path.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + command + "\n", encoding="utf-8")
 
@@ -885,10 +884,9 @@ for chr_name in reference_chr_names:
             work_root,
             chr_name,
             selected_dataset_fastas,
-            min(int(threads), len(selected_dataset_fastas)),
         )
         command_paths.append(command_path)
-        task_caps[command_path] = min(int(threads), len(selected_dataset_fastas))
+        task_caps[command_path] = len(selected_dataset_fastas)
 
     cen_reference_path = workspace_join(work_root, "cen", "reference.tsv")
     if cen_reference_path.exists() and selected_dataset_fastas:

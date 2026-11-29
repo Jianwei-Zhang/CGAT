@@ -2,12 +2,15 @@
 import csv
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import shutil
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ProcessPoolExecutor
+from unittest.mock import patch
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS))
@@ -75,11 +78,19 @@ class TelScanTests(unittest.TestCase):
             run.mkdir(parents=True)
             script = run / "command.sh"
             namespace = load_command_writer()
-            namespace["write_tel_scan_command_script"](script, run, root, "-chr", [("-ds", fasta)])
+            namespace["threads"] = "10"
+            datasets = [(f"-ds{i}", fasta) for i in range(12)]
+            namespace["write_tel_scan_command_script"](script, run, root, "-chr", datasets)
             self.assertIn("/.lib/tools/tel_scan.py", script.read_text())
-            completed = subprocess.run(["bash", str(script)], capture_output=True, text=True)
+            # Generate once at -t 10; resume at -t 64 with other active scans.
+            from alignment_tasks import allocate_threads
+            grant = allocate_threads([len(datasets)] * 32, 64)[0]
+            self.assertEqual(grant, 2)
+            env = {**os.environ, "GPM_RUN_THREADS": "64", "GPM_TASK_THREADS": str(grant)}
+            completed = subprocess.run(["bash", "-x", str(script)], env=env, capture_output=True, text=True)
             self.assertEqual(completed.returncode, 0, completed.stderr)
-            self.assertTrue(layout.path("tel/chr_-chr/-ds.tsv").is_file())
+            self.assertIn("--threads 2\n", completed.stderr)
+            self.assertEqual(len(list(layout.path("tel/chr_-chr").glob("*.tsv"))), len(datasets))
             self.assertFalse((root / "tel").exists())
 
     def test_dataset_scans_can_use_multiple_workers_without_changing_outputs(self):
@@ -93,7 +104,13 @@ class TelScanTests(unittest.TestCase):
             first.write_text(">p\nAGAGNNCTCT\n")
             second.write_text(">q\nCTCTNNAGAG\n")
 
-            scan(root, "Chr1", [f"first={first}", f"second={second}"], threads=2)
+            datasets = [f"first={first}", f"second={second}", f"third={first}"]
+            scan(root, "Chr1", datasets, threads=1)
+            expected = {p: p.read_bytes() for p in (root / "tel/chr_Chr1").glob("*.tsv")}
+            with patch("tel_scan.ProcessPoolExecutor", wraps=ProcessPoolExecutor) as pool:
+                scan(root, "Chr1", datasets, threads=2)
+            pool.assert_called_once_with(max_workers=2)
+            self.assertEqual({p: p.read_bytes() for p in expected}, expected)
 
             self.assertIn("known\tfirst\tp\tChr1", (root / "tel/chr_Chr1/first.tsv").read_text())
             self.assertIn("known\tsecond\tq\tChr1", (root / "tel/chr_Chr1/second.tsv").read_text())
