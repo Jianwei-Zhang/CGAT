@@ -279,7 +279,7 @@ for command in sys.argv[1:]:
         missing.append(command)
     else:
         rows.append((command, resolved))
-for module in ("Bio", "pysam", "numpy", "matplotlib", "scipy"):
+for module in ("tomllib", "Bio", "pysam", "numpy", "matplotlib", "scipy"):
     try:
         loaded = importlib.import_module(module)
         rows.append(("python:" + module, str(loaded.__file__)))

@@ -377,6 +377,7 @@ test_check_is_read_only_and_detects_stale_spec() {
   run_installer_with_args "$case_dir" "$bin_dir" --check > "${case_dir}/check.out"
   grep -F 'GPM Server environment check: READY' "${case_dir}/check.out" >/dev/null
   grep -F 'Commands:    21/21 verified' "${case_dir}/check.out" >/dev/null
+  grep -F '"tomllib"' "${case_dir}/manager.log" >/dev/null
   grep -F 'refinement_tools.py --check' "${case_dir}/manager.log" >/dev/null
   if grep -E $'\t(create|install|env remove) |refinement_tools.py --install' "${case_dir}/manager.log" >/dev/null; then
     echo "--check must not change the environment" >&2
