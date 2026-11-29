@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 try:
@@ -111,8 +112,33 @@ def output_name(value):
     relative_path("name_" + value)
     return value
 
-def scan(work_root, chr_name, datasets):
+def _scan_dataset(dataset_name, fasta_path, output_dir, chr_name, rules, with_provenance):
+    output_path = output_dir / f"{dataset_name}.tsv"
+    header = [
+        "rule_id", "dataset_name", "seq_name", "assigned_chr_name", "motif",
+        "min_repeat", "repeat_count", "start_bp", "end_bp", "strand",
+    ]
+    if with_provenance:
+        header.append("provenance")
+    with output_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
+        writer.writerow(header)
+        for seq_name, sequence in read_fasta_records(fasta_path):
+            for rule in rules:
+                for start_bp, end_bp, repeat_count, strand in iter_rule_hits(sequence, rule):
+                    writer.writerow(
+                        [
+                            rule["rule_id"], dataset_name, seq_name, chr_name,
+                            rule["motif"], rule["min_repeat"], repeat_count,
+                            start_bp, end_bp, strand,
+                        ] + ([rule["provenance"]] if with_provenance else [])
+                    )
+
+
+def scan(work_root, chr_name, datasets, threads=1):
     work_root = Path(work_root).resolve()
+    if type(threads) is not int or threads < 1:
+        fail("threads must be a positive integer")
     dataset_specs = parse_dataset_specs(datasets)
     for name in [chr_name, *(name for name, _ in dataset_specs)]:
         output_name(name)
@@ -121,43 +147,19 @@ def scan(work_root, chr_name, datasets):
     with_provenance = workspace_join(work_root, "metadata/annotation_library_snapshot.json").is_file()
     output_dir = workspace_join(work_root, "tel", f"chr_{chr_name}")
     output_dir.mkdir(parents=True, exist_ok=True)
-    header = [
-        "rule_id",
-        "dataset_name",
-        "seq_name",
-        "assigned_chr_name",
-        "motif",
-        "min_repeat",
-        "repeat_count",
-        "start_bp",
-        "end_bp",
-        "strand",
+    arguments = [
+        (dataset_name, fasta_path, output_dir, chr_name, rules, with_provenance)
+        for dataset_name, fasta_path in dataset_specs
     ]
-    if with_provenance:
-        header.append("provenance")
-
-    for dataset_name, fasta_path in dataset_specs:
-        output_path = output_dir / f"{dataset_name}.tsv"
-        with output_path.open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
-            writer.writerow(header)
-            for seq_name, sequence in read_fasta_records(fasta_path):
-                for rule in rules:
-                    for start_bp, end_bp, repeat_count, strand in iter_rule_hits(sequence, rule):
-                        writer.writerow(
-                            [
-                                rule["rule_id"],
-                                dataset_name,
-                                seq_name,
-                                chr_name,
-                                rule["motif"],
-                                rule["min_repeat"],
-                                repeat_count,
-                                start_bp,
-                                end_bp,
-                                strand,
-                            ] + ([rule["provenance"]] if with_provenance else [])
-                        )
+    workers = min(threads, len(arguments))
+    if workers <= 1:
+        for argument in arguments:
+            _scan_dataset(*argument)
+        return
+    with ProcessPoolExecutor(max_workers=workers) as executor:
+        futures = [executor.submit(_scan_dataset, *argument) for argument in arguments]
+        for future in futures:
+            future.result()
 
 
 def main():
@@ -165,9 +167,10 @@ def main():
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--chr", required=True)
     parser.add_argument("--dataset", action="append", required=True)
+    parser.add_argument("--threads", type=int, default=1)
     args = parser.parse_args()
     try:
-        scan(args.root, args.chr, args.dataset)
+        scan(args.root, args.chr, args.dataset, args.threads)
     except (OSError, ValueError) as error:
         parser.exit(2, "ERROR: " + str(error) + "\n")
 

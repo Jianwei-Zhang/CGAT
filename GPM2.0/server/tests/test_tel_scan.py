@@ -82,6 +82,22 @@ class TelScanTests(unittest.TestCase):
             self.assertTrue(layout.path("tel/chr_-chr/-ds.tsv").is_file())
             self.assertFalse((root / "tel").exists())
 
+    def test_dataset_scans_can_use_multiple_workers_without_changing_outputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "workspace"
+            root.mkdir()
+            (root / "tel").mkdir()
+            (root / "tel/rules.tsv").write_text("rule_id\tmotif\tmin_repeat\nknown\tAG\t2\n")
+            first = root / "first.fa"
+            second = root / "second.fa"
+            first.write_text(">p\nAGAGNNCTCT\n")
+            second.write_text(">q\nCTCTNNAGAG\n")
+
+            scan(root, "Chr1", [f"first={first}", f"second={second}"], threads=2)
+
+            self.assertIn("known\tfirst\tp\tChr1", (root / "tel/chr_Chr1/first.tsv").read_text())
+            self.assertIn("known\tsecond\tq\tChr1", (root / "tel/chr_Chr1/second.tsv").read_text())
+
     def test_unmarked_legacy_rules_keep_legacy_header_and_reject_path_names(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
