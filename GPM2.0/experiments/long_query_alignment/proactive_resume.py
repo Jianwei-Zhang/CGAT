@@ -100,6 +100,12 @@ def _compatible_runtime(candidate, old_key, key, runtime, state, *, cross_tool=F
                 and previous.get("ordinary_output_admission") == runtime.get("ordinary_output_admission"))
     profile = hashlib.sha256(json.dumps(old_files, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     current_profile = hashlib.sha256(json.dumps(new_files, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    # The reviewed baseline-timeout change can reopen preparation only, not
+    # admit any alignment. Normal stage-specific input and index checks follow.
+    if profile in {"1f7f5a5a9d0f0ffd2a044501452871f3a491a9c3e240da923258d4bc92720e58",
+                   "77b61eef90bc777a1379c7a20a477ce2515f02d3b16a5eb05feb0332b131b907"}:
+        return (not cross_tool and [profile,current_profile] in runtime.get("native_resume_source_profiles", [])
+                and set(state["stages"]) == {"groups", "target-store", "index"})
     approved = (profile in {_REVIEWED_LEGACY_RUNTIME, _REVIEWED_METADATA_RUNTIME, _REVIEWED_PARAMETER_RUNTIME, _REVIEWED_PARTITION_RUNTIME, _REVIEWED_PARTITION_RESUME_RUNTIME, _REVIEWED_RESOURCE_RUNTIME, _REVIEWED_NATIVE_STREAM_RUNTIME, _REVIEWED_BUFFERED_RUNTIME, _REVIEWED_AUTOMATIC_WINDOW_RUNTIME, _REVIEWED_WINDOW_SUBSTAGE_RUNTIME, _REVIEWED_ORDINARY_CONTROLLER_RUNTIME, _REVIEWED_ASSIGNMENT_POLICY_RUNTIME, _REVIEWED_DISK_PROFILE_RUNTIME, _REVIEWED_STREAM_METADATA_RUNTIME, _REVIEWED_CROSS_TOOL_RUNTIME, _REVIEWED_PYTHON310_RUNTIME, _REVIEWED_REVIEW_TIMEOUT_RUNTIME}
                 and [profile, current_profile] in runtime.get("native_resume_source_profiles", []))
     if not approved:

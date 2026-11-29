@@ -265,7 +265,7 @@ class AutomaticOrdinaryServerTests(unittest.TestCase):
                 resumed=sa.run_reference(args,runtime_root=runtime)
             self.assertEqual(resumed["ordinary_default_continuation"],fallback)
 
-    def test_primary_server_work_keeps_native_batch_resources_while_calibration_is_bounded(self):
+    def test_primary_baseline_has_no_deadline_while_optional_trials_stay_bounded(self):
         with tempfile.TemporaryDirectory() as directory:
             runtime,args=self.fixture(Path(directory))
             with self.controls(),patch.object(nf,"attempt",wraps=nf.attempt) as commands:
@@ -273,7 +273,11 @@ class AutomaticOrdinaryServerTests(unittest.TestCase):
             calibration=[c for c in commands.call_args_list if "calibration" in Path(c.args[3]).parts]
             primary=[c for c in commands.call_args_list if "units" in Path(c.args[3]).parts]
             self.assertTrue(calibration and primary)
-            self.assertTrue(all(c.args[4].timeout<=20 and c.args[4].memory_gib==36 for c in calibration))
+            baseline, = [c for c in calibration if Path(c.args[3]).name == "baseline-0"]
+            self.assertIsNone(baseline.args[4].timeout)
+            trials = [c for c in calibration if c is not baseline]
+            self.assertTrue(trials); self.assertTrue(all(0 < c.args[4].timeout <= 20 for c in trials))
+            self.assertTrue(all(c.args[4].memory_gib == 36 for c in calibration))
             self.assertTrue(all(c.args[4].timeout is None and c.args[4].memory_gib==0 and c.args[4].max_output_bytes is None for c in primary))
             state=pr.read_json(Path(result["attempt"])/"selective/ordinary-adaptive"/oc.STATE)
             self.assertEqual(state["identity"]["plan"]["unit_bases"],1000000000)

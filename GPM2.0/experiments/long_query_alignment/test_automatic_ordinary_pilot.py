@@ -275,6 +275,28 @@ class ActualNativeTests(unittest.TestCase):
             with self.assertRaisesRegex(wa.ExperimentError, "current verified decision"):
                 pilot.materialize_selection(out, again, inputs[0]["pilot_records"])
 
+    def test_primary_baseline_resumes_timeout_with_no_deadline_and_no_partial_adoption(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); inputs = self.fixture(root); out = root / "calibration"
+            def timed_out(mm, target, query, case, args):
+                self.assertGreater(args.timeout, 0)
+                case.mkdir(); (case / "native.partial.paf").write_bytes(b"incomplete")
+                execution = {"interrupted": "TimeoutExpired", "returncode": -15}
+                wa.write_json(case / "native.execution.json", execution)
+                return {"execution": execution, "status": "other_failure"}
+            with patch.object(nf, "attempt", side_effect=timed_out):
+                self.assertEqual(pilot.execute(out, *inputs)["status"], "incomplete_no_baseline")
+            ledger = json.loads((out / pilot.STATE).read_text())
+            ledger["spent_seconds"] = 5000  # even an exhausted experimental budget cannot veto baseline
+            wa.write_json(out / pilot.STATE, ledger)
+            with patch.object(nf, "attempt", wraps=nf.attempt) as commands:
+                result = pilot.execute(out, *inputs, primary_baseline=True)
+                self.assertEqual(commands.call_count, 1); self.assertIsNone(commands.call_args.args[-1].timeout)
+            self.assertEqual((result["status"],result["selected_filter"]), ("complete","default"))
+            self.assertEqual(next(out.glob("baseline-0.previous-*/native.partial.paf")).read_bytes(), b"incomplete")
+            with patch.object(nf, "attempt", side_effect=AssertionError("completed baseline was rerun")):
+                self.assertEqual(pilot.execute(out, *inputs, primary_baseline=True, readonly=True), result)
+
     def test_uninformative_complete_baseline_does_not_spend_filter_trials(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory); inputs = self.fixture(root, nohit="all"); out = root / "calibration"

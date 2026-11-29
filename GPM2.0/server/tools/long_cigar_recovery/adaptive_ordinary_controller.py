@@ -102,7 +102,7 @@ def execute(root, catalog, index, tool, args, *, budget=None,
             identity = pr.read_json(calibration_root / pilot.STATE)["identity"]
             options.threads = identity["threads"]; options.memory_gib = identity["memory_gib"]
             options.minimap_batch = identity["batch"]
-        decision = pilot.execute(calibration_root, plan, calibration_query, index, tool, options, readonly=readonly or tool_transition is not None)
+        decision = pilot.execute(calibration_root, plan, calibration_query, index, tool, options, readonly=readonly or tool_transition is not None, primary_baseline=primary_work)
         if decision["status"] != "complete":
             return {"status": "calibration_incomplete", "decision": decision, "output_published": False}
     if pr.read_json(calibration_root / pilot.STATE)["identity"]["plan"] != plan:

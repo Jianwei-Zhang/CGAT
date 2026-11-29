@@ -211,7 +211,7 @@ def _verify_case(root, row, query, index, tool, records, fraction, options):
             "profile": quality.coverage_profile(path, records)}
 
 
-def execute(root, pilot_plan, query, index, tool, args, *, readonly=False):
+def execute(root, pilot_plan, query, index, tool, args, *, readonly=False, primary_baseline=False):
     """Run at most six complete-native cases with a cumulative resume-safe budget.
 
     baseline0 / candidate0 / candidate1 / baseline1 allow early rejection of an
@@ -267,10 +267,11 @@ def execute(root, pilot_plan, query, index, tool, args, *, readonly=False):
     if not state["cases"].keys() <= allowed_cases:
         raise wa.ExperimentError("unknown ordinary calibration case")
     for label, row in state["cases"].items():
+        reserved = row.get("reserved_seconds")
         if (row.get("directory") != str(root / label)
                 or row.get("status") not in ("started", "interrupted_no_retry", "pending_validation", "failed", "complete")
-                or type(row.get("reserved_seconds")) not in (int, float)
-                or not math.isfinite(row["reserved_seconds"]) or not 0 < row["reserved_seconds"] <= budget.case_seconds + 5):
+                or not ((label == "baseline-0" and reserved is None) or
+                        (type(reserved) in (int, float) and math.isfinite(reserved) and 0 < reserved <= budget.case_seconds + 5))):
             raise wa.ExperimentError("ordinary pilot case ledger changed")
     def guard():
         for path, digest in ((query["path"], query["sha256"]), (index["path"], index["sha256"]), (tool["path"], tool["sha256"])):
@@ -282,7 +283,7 @@ def execute(root, pilot_plan, query, index, tool, args, *, readonly=False):
     # admitted slice on resume rather than silently resetting the total budget.
     for row in state["cases"].values():
         if row.get("status") == "started":
-            state["spent_seconds"] += row["reserved_seconds"]
+            state["spent_seconds"] += row["reserved_seconds"] or 0
             receipt_path = Path(row["directory"]) / "native-attempt.json"
             complete = (receipt_path.exists() and pr.read_json(publication.regular_under(receipt_path, root)).get("status") == "native_success")
             row.update(status="pending_validation" if complete else "interrupted_no_retry")
@@ -295,6 +296,15 @@ def execute(root, pilot_plan, query, index, tool, args, *, readonly=False):
         options.max_output_bytes = budget.output_bytes
         options.memory_gib = min(36, args.memory_gib) if args.memory_gib else 36
         options.timeout = min(budget.case_seconds, getattr(args, "timeout", None) or budget.case_seconds, max(0.0, budget.total_seconds - spent_before - (time.monotonic() - invocation)))
+        # This one native result is required even when no filter qualifies. An
+        # experimental wall budget may decline trials, not kill primary work.
+        if primary_baseline and label == "baseline-0" and getattr(args, "timeout", None) is None:
+            options.timeout = None
+            if old and not readonly and old["status"] == "failed" and old["reserved_seconds"] is not None:
+                execution_path = root / label / "native.execution.json"
+                if execution_path.is_file() and pr.read_json(execution_path).get("interrupted") == "TimeoutExpired":
+                    pr.archive_partial(root / label)  # never consume an interrupted PAF
+                    old = None
         if old:
             if old.get("status") not in ("complete", "pending_validation"):return None
             checked = _verify_case(root, old, query, index, tool, records, fraction, options)
@@ -305,10 +315,10 @@ def execute(root, pilot_plan, query, index, tool, args, *, readonly=False):
             # quality implementation re-evaluates the verified complete PAF.
             old.update(status="complete", **checked); save()
             return checked
-        if options.timeout <= 0:return None
+        if options.timeout is not None and options.timeout <= 0:return None
         if readonly:raise wa.ExperimentError("read-only calibration needs an unexecuted native case")
         directory = root / label
-        row = {"status": "started", "directory": str(directory), "fraction": fraction, "reserved_seconds": options.timeout + 5}
+        row = {"status": "started", "directory": str(directory), "fraction": fraction, "reserved_seconds": options.timeout + 5 if options.timeout is not None else None}
         state["cases"][label] = row
         # Seal preflight/verification time before starting the child, too. A
         # hard kill must not erase the cost already spent in this invocation.
@@ -316,7 +326,8 @@ def execute(root, pilot_plan, query, index, tool, args, *, readonly=False):
         save()
         try:
             if getattr(args, "report_progress", False):
-                print(f"CGAT ordinary calibration: {label}, {len(records)} complete records, budget {options.timeout:.1f}s", file=sys.stderr, flush=True)
+                time_policy = "no wall timeout" if options.timeout is None else f"budget {options.timeout:.1f}s"
+                print(f"CGAT ordinary calibration: {label}, {len(records)} complete records, {time_policy}", file=sys.stderr, flush=True)
             native = nf.attempt(tool["path"], Path(index["path"]), Path(query["path"]), directory, options)
             if getattr(args, "report_progress", False):
                 print(f"CGAT ordinary calibration: {label} {native['status']}", file=sys.stderr, flush=True)

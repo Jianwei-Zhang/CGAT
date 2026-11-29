@@ -165,7 +165,10 @@ def expected_files(server, canonical, bundle):
                                     _REVIEWED_INITIAL_WINDOW_PROFILE, _AUTOMATIC_WINDOW_SOURCE_PROFILE, _AUTOMATIC_ORDINARY_SOURCE_PROFILE,
                                     _ASSIGNMENT_POLICY_SOURCE_PROFILE, _DISK_PROFILE_SOURCE_PROFILE, _STREAM_METADATA_SOURCE_PROFILE,
                                     _CROSS_TOOL_SOURCE_PROFILE, _PYTHON310_SOURCE_PROFILE, _REVIEW_TIMEOUT_SOURCE_PROFILE)]
-        if profile == _PRIMARY_LONG_SOURCE_PROFILE else [])
+        if profile == _PRIMARY_LONG_SOURCE_PROFILE else
+        [[old,profile] for old in ("1f7f5a5a9d0f0ffd2a044501452871f3a491a9c3e240da923258d4bc92720e58",
+                                   "77b61eef90bc777a1379c7a20a477ce2515f02d3b16a5eb05feb0332b131b907")]
+        if profile == "4a06bbe958840b996ec572e64a76e6d5c6d3a8651d13e2d3b50afa7e991adf92" else [])
     manifest["completed_reference_resume_source_profiles"] = (
         [[_PYTHON310_SOURCE_PROFILE, profile]] if profile == _REVIEW_TIMEOUT_SOURCE_PROFILE else
         [[old, profile] for old in (_PYTHON310_SOURCE_PROFILE, _REVIEW_TIMEOUT_SOURCE_PROFILE)]

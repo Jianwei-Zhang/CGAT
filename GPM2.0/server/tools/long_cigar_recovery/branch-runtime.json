@@ -8,13 +8,13 @@
     "adaptive_screening.py": "73b41d3a5fb6111a094d9cdacfe1e7054e27f959d706d8829ca88b1b7e3072bc",
     "metadata_json.py": "7ac3656a00955ebd8c061468b23bb340d47efd822ebb0e3e23efbda86142df06",
     "ordinary_tool_transition.py": "845363e695ce73e192d8b344811e672b60a60257bb3ad4e8241833c2c624aa80",
-    "adaptive_ordinary_controller.py": "3a6c676e4351b9f1edf66544fa66f25af95dfbb6d00e906609e72d625bfd8e44",
+    "adaptive_ordinary_controller.py": "6e28c6ece72a8ba946df3048543a8079341896c007f2020a58ffee1dd4bfb278",
     "adaptive_ordinary_units.py": "2ad975dba6c26eb3e0fda507197467f8825d1346745cc7a9d8b464ce5a786c76",
-    "automatic_ordinary_pilot.py": "9a7277c8994d80a317ff2e2d8b79f64a946948d96f248ec87552ee91156835ca",
+    "automatic_ordinary_pilot.py": "d1f98767791aa662dc5715d5acefae8e994e39a7c3ff90b0a87d9f3a2a8c9d96",
     "proactive_reference_plan.py": "7f73b09e377249d1a2db26ee14200e72b72c5a3e3fa82c438a6fb2069d15c171",
     "proactive_reference_alignment.py": "f9bfe0085986b02fc33e2061ea9202777e55cea166765c141a1fa4fa482a39ca",
     "proactive_publication.py": "9bb8e4eb6c94038707637bc3aa32dac0b9588cd428ca1f797aa0a0057be25f51",
-    "proactive_resume.py": "2bc421494f971aeed0ac6671aacdfc0f7d58a5639ef259e6b6d3deff4ff0455c",
+    "proactive_resume.py": "a32c7c6e1285623786ef357944dd31ee603ebfc0de10dbbfbfe3b65a05d385a2",
     "server_alignment.py": "7f6f9b641f66fb139367a5384d8226fa2e34216134249aa8528891f44b455656",
     "selective_reference_alignment.py": "2107419a9951b7837609e250bfc990f3d203e6b9528de9c4674a7fc1b16a68a8",
     "guided_alignment.py": "a5b0832555cd306093e840559765e9790b72fd940c389ea787227cd210802acf",
@@ -52,12 +52,21 @@
       "manifest_sha256": "e439368c7ed88fbbdeec92911a8752c574ae2db48a0564ecaa103a27c26738ed"
     }
   },
-  "handoff_base_sha256": "aca70a9d41031cc5cc7da7cc3fb7f89c062830fdbed3f8d93fcd95b4b305041e",
+  "handoff_base_sha256": "8e018a9e2a415c88a568c6b0813d621f55f86e119802559b821012097e401d83",
   "production_ready": false,
   "customer_configuration_required": false,
   "approximate_output_admission": "bounded_native_window_projection_v1",
   "ordinary_output_admission": "automatic-ordinary-controller-v1",
   "generated_from": "GPM2.0/experiments/long_query_alignment; sync_server_runtime.py",
-  "native_resume_source_profiles": [],
+  "native_resume_source_profiles": [
+    [
+      "1f7f5a5a9d0f0ffd2a044501452871f3a491a9c3e240da923258d4bc92720e58",
+      "4a06bbe958840b996ec572e64a76e6d5c6d3a8651d13e2d3b50afa7e991adf92"
+    ],
+    [
+      "77b61eef90bc777a1379c7a20a477ce2515f02d3b16a5eb05feb0332b131b907",
+      "4a06bbe958840b996ec572e64a76e6d5c6d3a8651d13e2d3b50afa7e991adf92"
+    ]
+  ],
   "completed_reference_resume_source_profiles": []
 }
