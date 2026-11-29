@@ -1154,6 +1154,7 @@ def collect_mummer(
     target_set: dict[str, str] | None = None,
     target_members: list[dict[str, str]] | None = None,
     target_kind: str = "ordinary_donor",
+    loaded_target_records: dict[str, str] | None = None,
     mummer_scope: str = DEFAULT_MUMMER_SCOPE,
     execution_profile: str = DEFAULT_EXECUTION_PROFILE,
 ) -> tuple[list[dict[str, object]], dict[str, dict[str, str]], list[dict[str, object]]]:
@@ -1164,7 +1165,8 @@ def collect_mummer(
     active_set = donor_set if target_set is None else target_set
     active_members = donor_members if target_members is None else target_members
     members_by_record = {row["fasta_record_name"]: row for row in active_members}
-    donor_records = dict(read_fasta_allow_empty(workspace_join(server_dir, active_set["fasta_relpath"])))
+    donor_records = (loaded_target_records if loaded_target_records is not None else
+                     dict(read_fasta_allow_empty(workspace_join(server_dir, active_set["fasta_relpath"]))))
     if set(members_by_record) != set(donor_records):
         fail(f"{target_kind} FASTA records differ from its alignment target manifest")
     donor_lengths = {name: len(sequence) for name, sequence in donor_records.items()}

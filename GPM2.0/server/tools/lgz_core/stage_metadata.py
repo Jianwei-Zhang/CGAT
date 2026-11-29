@@ -82,6 +82,7 @@ def read_donor_fragments(
 def verify_donor_freeze(
     server_dir: Path,
     recipe: dict[str, str],
+    *, verify_fragments: bool = True,
 ) -> tuple[dict[str, str], list[dict[str, str]], dict[str, str]]:
     donor_sets = read_tsv(
         workspace_join(server_dir, "metadata/grt_donor_sets.tsv"),
@@ -138,12 +139,13 @@ def verify_donor_freeze(
     ])
     if manifest_rows != member_rows:
         fail("frozen ordinary donor manifest differs from member registry")
-    read_donor_fragments(
-        server_dir,
-        donor_set,
-        member_rows,
-        dict(read_fasta_allow_empty(donor_path)),
-    )
+    if verify_fragments:
+        read_donor_fragments(
+            server_dir,
+            donor_set,
+            member_rows,
+            dict(read_fasta_allow_empty(donor_path)),
+        )
     stage_rows = read_tsv(workspace_join(server_dir, "metadata/grt_stage_status.tsv"), STAGE_FIELDS)
     donor_rows = [row for row in stage_rows if row["stage"] == "donor_freeze"]
     if len(donor_rows) != 1:

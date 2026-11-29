@@ -198,38 +198,32 @@ def cached_validation_alignment(
         (temporary / "queries.fa").write_bytes(query_payload)
         (temporary / "target.fa").write_bytes(target_payload)
         paf_path = temporary / "result.paf"
-        if query_records:
-            command = [
-                minimap["resolved"],
-                "-x",
-                MINIMAP_PRESET,
-                *mapping_flags(minimap),
-                "-t",
-                str(execution_threads(threads)),
-                "-c",
-                "-r",
-                "100",
-                "-N",
-                "5",
-                "-o",
-                str(paf_path),
-                str(temporary / "target.fa"),
-                str(temporary / "queries.fa"),
-            ]
-            run_logged(
-                command,
-                temporary,
-                temporary / "command.txt",
-                temporary / "stdout.log",
-                temporary / "stderr.log",
-            )
-            if not paf_path.is_file():
-                fail(f"minimap2 did not create candidate-validation PAF for {chromosome}")
-        else:
-            paf_path.write_bytes(b"")
-            (temporary / "command.txt").write_text("skipped: no MUMmer patch candidate\n", encoding="utf-8")
-            (temporary / "stdout.log").write_text("", encoding="utf-8")
-            (temporary / "stderr.log").write_text("", encoding="utf-8")
+        command = [
+            minimap["resolved"],
+            "-x",
+            MINIMAP_PRESET,
+            *mapping_flags(minimap),
+            "-t",
+            str(execution_threads(threads)),
+            "-c",
+            "-r",
+            "100",
+            "-N",
+            "5",
+            "-o",
+            str(paf_path),
+            str(temporary / "target.fa"),
+            str(temporary / "queries.fa"),
+        ]
+        run_logged(
+            command,
+            temporary,
+            temporary / "command.txt",
+            temporary / "stdout.log",
+            temporary / "stderr.log",
+        )
+        if not paf_path.is_file():
+            fail(f"minimap2 did not create candidate-validation PAF for {chromosome}")
         parse_validation_paf(paf_path, query_map, chromosome, len(q_sequence))
         checkpoint = {
             "workflow": WORKFLOW,
@@ -263,32 +257,28 @@ def cached_validation_alignment(
 
 
 def best_validation_alignment(
-    rows: list[dict[str, object]],
+    rows: Iterable[dict[str, object]],
     candidate: dict[str, object],
-    side: str,
 ) -> dict[str, object] | None:
+    """Choose within one (candidate ID, flank) bucket, retaining original tie order."""
     gap_start0 = int(candidate["target_start"]) - 1
-    eligible = [
+    eligible = (
         row
         for row in rows
-        if row["candidate_id"] == candidate["candidate_id"]
-        and row["side"] == side
-        and int(row["mapq"]) >= PATCH_MIN_MAPQ
+        if int(row["mapq"]) >= PATCH_MIN_MAPQ
         and float(row["identity"]) >= PATCH_MIN_SCORE
         and int(row["qend"]) - int(row["qstart"]) >= PATCH_MIN_MATCH
         and abs(int(row["tstart"]) - gap_start0) <= PATCH_SEARCH_RANGE
-    ]
-    if not eligible:
-        return None
-    return sorted(
-        eligible,
+    )
+    return min(
+        eligible, default=None,
         key=lambda row: (
             -float(row["identity"]),
             -(int(row["qend"]) - int(row["qstart"])),
             -int(row["mapq"]),
             int(row["line_number"]),
         ),
-    )[0]
+    )
 
 
 def validate_step1_candidates(
@@ -297,11 +287,14 @@ def validate_step1_candidates(
     members_by_record: dict[str, dict[str, str]],
     rejections: list[dict[str, object]],
 ) -> None:
+    by_flank = defaultdict(list)
+    for row in validation_rows:
+        by_flank[row["candidate_id"], row["side"]].append(row)
     for candidate in candidates:
         if candidate["reason"]:
             continue
-        left = best_validation_alignment(validation_rows, candidate, "L")
-        right = best_validation_alignment(validation_rows, candidate, "R")
+        left = best_validation_alignment(by_flank.get((candidate["candidate_id"], "L"), ()), candidate)
+        right = best_validation_alignment(by_flank.get((candidate["candidate_id"], "R"), ()), candidate)
         reason = ""
         if left is None or right is None:
             reason = "candidate_validation_missing_flank"
@@ -675,6 +668,7 @@ def run_step1(
     mummer_scope: str = DEFAULT_MUMMER_SCOPE,
     execution_profile: str = DEFAULT_EXECUTION_PROFILE,
     source_authorization=None,
+    frozen_q0_digest=None,
 ) -> tuple[dict[str, object], bool]:
     stage = "step1"
     authorization = source_authorization or SourceAuthorization.load(server_dir, sources)
@@ -683,7 +677,7 @@ def run_step1(
         fail(f"unsupported Step1 repair mode: {repair_mode}")
     if mummer_scope not in MUMMER_SCOPES:
         fail(f"unsupported Step1 MUMmer scope: {mummer_scope}")
-    q_input_sha256 = sha256_file(workspace_join(server_dir, "grt/q/q0.fa"))
+    q_input_sha256 = frozen_q0_digest or sha256_file(workspace_join(server_dir, "grt/q/q0.fa"))
     if execution_profile not in EXECUTION_PROFILES:
         fail(f"unsupported execution profile: {execution_profile}")
     fingerprint_payload = {
@@ -737,6 +731,9 @@ def run_step1(
     temporary = Path(tempfile.mkdtemp(prefix=".step1.", dir=artifact_dir.parent))
     q_output_temporary = workspace_join(server_dir, f"grt/q/.q1.fa.tmp.{os.getpid()}")
     try:
+        # Published D0 members are whole, forward source records. Reuse their
+        # original strings; the entry context already bound the D0 FASTA and registry.
+        donor_records = {r["fasta_record_name"]: sources[r["dataset_name"], r["contig_name"]] for r in donor_members}
         alignments, mummer_identities, _tasks = collect_mummer(
             server_dir,
             temporary,
@@ -750,11 +747,11 @@ def run_step1(
             donor_members,
             tools,
             threads,
+            loaded_target_records=donor_records,
             mummer_scope=mummer_scope,
             execution_profile=execution_profile,
         )
         members_by_record = {row["fasta_record_name"]: row for row in donor_members}
-        donor_records = dict(read_fasta_allow_empty(workspace_join(server_dir, donor_set["fasta_relpath"])))
         fragment_rows = [
             row
             for row in read_tsv(
@@ -775,6 +772,13 @@ def run_step1(
         for chromosome in chromosome_order:
             chromosome_candidates = [row for row in candidates if row["chr"] == chromosome]
             query_records, query_map = build_validation_queries(chromosome_candidates, donor_records)
+            if not query_records:
+                # No mapper input, so no target FASTA, PAF, or alignment cache entry.
+                skipped = temporary / "validation" / "by_chr" / stable_id("chr", chromosome, 16)
+                skipped.mkdir(parents=True, exist_ok=True)
+                (skipped / "command.txt").write_text("skipped: no eligible patch flanks\n", encoding="utf-8")
+                print(f"LGZ step1 validation {chromosome}: skipped (no eligible patch flanks)")
+                continue
             cache_dir, cache_hit, chromosome_key = cached_validation_alignment(
                 server_dir,
                 chromosome,
@@ -931,8 +935,9 @@ def run_step1(
         for candidate in candidates:
             mummer_evidence_id = stable_id("ev-step1-mummer", candidate["candidate_id"], 22)
             validation_evidence_id = stable_id("ev-step1-validation", candidate["candidate_id"], 22)
-            candidate["evidence_id"] = validation_evidence_id
-            candidate["evidence_ids"] = [mummer_evidence_id, validation_evidence_id]
+            has_validation = bool(candidate.get("fallback") or candidate.get("validation_flank_length"))
+            candidate["evidence_ids"] = [mummer_evidence_id, validation_evidence_id] if has_validation else [mummer_evidence_id]
+            candidate["evidence_id"] = candidate["evidence_ids"][-1]
             mummer_identity = mummer_identities[str(candidate["chr"])]
             evidence_rows.append(
                 evidence_row(
@@ -957,7 +962,6 @@ def run_step1(
                     coordinate_system="mummer_1_based_closed",
                 )
             )
-            validation_identity = validation_identities[str(candidate["chr"])]
             if candidate.get("fallback"):
                 evidence_rows.append(
                     evidence_row(
@@ -996,7 +1000,8 @@ def run_step1(
                         coordinate_system="mummer_1_based_closed",
                     )
                 )
-            else:
+            elif has_validation:
+                validation_identity = validation_identities[str(candidate["chr"])]
                 evidence_rows.append(
                     evidence_row(
                         evidence_id=validation_evidence_id,
@@ -1572,7 +1577,7 @@ def build_step1_structural_events(
 
 
 def execute_step1(args: argparse.Namespace) -> dict[str, object]:
-    context = execution_context(args)
+    context = execution_context(args, step1=True)
     step1, _step1_cached = run_step1(
         context["server_dir"],
         context["run_id"],
@@ -1592,6 +1597,7 @@ def execute_step1(args: argparse.Namespace) -> dict[str, object]:
         getattr(args, "step1_mummer_scope", DEFAULT_MUMMER_SCOPE),
         getattr(args, "execution_profile", DEFAULT_EXECUTION_PROFILE),
         source_authorization=context["source_authorization"],
+        frozen_q0_digest=context["q0_sha256"],
     )
     publish_repair_metadata(
         context["server_dir"], [step1], context["tools"], context["minimap"]
