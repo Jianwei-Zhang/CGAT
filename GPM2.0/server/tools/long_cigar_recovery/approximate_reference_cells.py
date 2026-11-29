@@ -1,4 +1,4 @@
-"""Bounded native-window cells for automatic LARGE initial-reference tasks.
+"""Bounded native-window cells for ultra-long initial-reference queries.
 
 Separate from whole-query native-confidence recovery. Every =/X base is checked;
 projected rows retain original coordinates, unknown MAPQ, no inherited scores.
@@ -14,6 +14,7 @@ import math
 from pathlib import Path
 import re
 import signal
+import sys
 import time
 
 import minimap_index_context as mic
@@ -23,7 +24,6 @@ import selective_reference_alignment as sr
 import windowed_alignment as wa
 
 POLICY = "bounded_native_window_projection_v1"
-MIN_REFERENCE_BASES = 5_000_000_000
 CORE_BASES = 5_000_000
 CONTEXT_BASES = 100_000
 MAP_SECONDS = 900
@@ -60,10 +60,6 @@ def deadline(seconds):
             signal.setitimer(signal.ITIMER_REAL, remaining - elapsed, interval)
         elif remaining and not failed:
             raise KeyboardInterrupt("parent wall budget exhausted during approximate cell")
-
-
-def eligible(target, *, enabled):
-    return enabled and sum(row["length"] for row in target.records.values()) >= MIN_REFERENCE_BASES
 
 
 def identity(name, length, query_sha256, reference_sha256, tool, part):
@@ -205,6 +201,8 @@ def run(root, query, target, tool, part, args, *, tool_transition=None, primary_
                 manifest_sha = _hash(root / "windows.json", root)
                 command = [tool["path"], "-c", "--eqx", "-x", "asm10", "-f", str(part["mid_occ"]),
                     "-t", str(args.threads), "-o", str(root / "raw.windows.paf"), part["path"], str(root / "windows.fa")]
+                print(f"Initial reference: native-window projection query={name} part={part['part_index']} "
+                      f"core_bp={CORE_BASES} windows={len(windows)} threads={args.threads}", file=sys.stderr, flush=True)
                 execution = wa.run_command(command, root, "map", map_seconds, cap, max_file_bytes=output_bytes)
                 raw_proof = {"threads": args.threads, "execution": execution,
                     "sha256": _hash(root / "raw.windows.paf", root), "windows_sha256": windows_sha,

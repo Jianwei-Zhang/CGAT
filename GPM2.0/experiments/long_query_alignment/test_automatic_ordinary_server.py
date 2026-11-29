@@ -61,7 +61,6 @@ class AutomaticOrdinaryServerTests(unittest.TestCase):
         budget=oc.pilot.Budget(reference_bases=100000,workload_bases=1000000,long_ordinary_bases=20000,
             pilot_bases=128000,minimum_workload_multiple=4,case_seconds=20,total_seconds=120,minimum_speedup=2.0)
         stack.enter_context(patch.object(oc,"automatic_budget",return_value=budget))
-        stack.enter_context(patch.object(ap,"MIN_REFERENCE_BASES",100000))
         stack.enter_context(patch.object(ap,"CORE_BASES",20000))
         stack.enter_context(patch.object(ap,"CONTEXT_BASES",4000))
         stack.enter_context(patch.object(nst,"validate_bundle",side_effect=AssertionError("automatic native/window path invoked companion")))

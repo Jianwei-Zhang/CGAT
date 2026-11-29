@@ -154,9 +154,6 @@ def admit(report, root, *, bundle, ordinary_catalog=None):
         require(part["reference_sha256"] == report["reference"]["sha256"]
                 and part["tool_sha256"] == report["tool"]["sha256"] and part["preset"] == "asm10"
                 and wa.verified_sha256(rp.regular_under(part["path"], root)) == part["sha256"], "original index part changed")
-    if approximate and not ordinary_only:
-        require(sum(r["length"] for p in parts for r in p["records"]) >= ap.MIN_REFERENCE_BASES,
-                "approximate route not eligible for this reference size")
     expected_sources = []
     if ordinary:
         if report.get("ordinary_adaptive") is not None:

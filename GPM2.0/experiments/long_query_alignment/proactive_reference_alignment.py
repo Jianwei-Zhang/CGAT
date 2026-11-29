@@ -201,8 +201,8 @@ def experiment(args, *, prepared_workspace=None, admit_output=True, resume_ident
             if not plan["long_queries"] and not ordinary_enabled:
                 return normal_native()
             report["reference"] = target.identity
-            approximate = ap.eligible(target, enabled=prepared_workspace is not None
-                and getattr(args, "approximate_initial_reference", False))
+            approximate = (bool(plan["long_queries"]) and prepared_workspace is not None
+                           and getattr(args, "approximate_initial_reference", False))
             ordinary_only = not plan["long_queries"] and ordinary_enabled
             approximate = approximate or ordinary_only
             ordinary_enabled = ordinary_enabled and approximate

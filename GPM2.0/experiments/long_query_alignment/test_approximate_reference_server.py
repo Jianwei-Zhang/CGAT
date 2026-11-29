@@ -30,7 +30,6 @@ class AutomaticServerTests(old.RealResumeTests):
 
     def automatic_controls(self):
         stack = self.controls()
-        stack.enter_context(patch.object(ap, "MIN_REFERENCE_BASES", 100000))
         stack.enter_context(patch.object(ap, "CORE_BASES", 20000))
         stack.enter_context(patch.object(ap, "CONTEXT_BASES", 4000))
         stack.enter_context(patch.object(nst, "validate_bundle", side_effect=AssertionError("approximation must not invoke native companion")))
