@@ -78,8 +78,10 @@ def choose_budget(threads, memory_limit_bytes=None, parent_peak_bytes=0):
         room = max(0, memory_limit_bytes - fixed)
         # A spawned index reader can stay resident even after its CPU is free.
         reader = PLANNER_ADDRESS_SPACE + 2*PLAN_RESERVATION
-        planners = max(0, min(3, threads-1, (room-MAPPER_RESERVATION)//reader))
-        maps = min(threads, (room-planners*reader)//MAPPER_RESERVATION)
+        maps = min(threads, room//MAPPER_RESERVATION)
+        # Planning can always run in the owner. Do not evict mapping capacity
+        # to keep idle index readers resident on a memory-limited Donau job.
+        planners = min(3, threads-1, (room-maps*MAPPER_RESERVATION)//reader)
         reason = "verified_memory_shared_slots"
         if not maps and memory_limit_bytes-parent_peak_bytes >= 16*1024**2:
             # The growth/headroom reservation is for parallel dispatch, not a

@@ -28,6 +28,8 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual((budget.planner_workers, budget.mapper_workers, budget.mapper_threads), (3, 32, 1))
         self.assertLessEqual(max(budget.planner_workers,budget.mapper_workers*budget.mapper_threads), 32)
         self.assertLessEqual(budget.reserved_bytes, 320*execution.GIB)
+        limited = execution.choose_budget(12, 60*execution.GIB)
+        self.assertEqual((limited.planner_workers, limited.mapper_workers), (0, 8))
         for threads in (1, 3, 8, 16, 32, 64, 128):
             for memory in (None, 8, 48, 80, 320):
                 b = execution.choose_budget(threads, memory*execution.GIB if memory else None, 8*execution.GIB)
