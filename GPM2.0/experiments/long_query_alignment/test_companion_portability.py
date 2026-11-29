@@ -45,10 +45,13 @@ class CompanionPortabilityTests(unittest.TestCase):
             with self.subTest(args=args),self.assertRaises(wa.ExperimentError):
                 build.portable_options(args)
 
-    def inspect(self,symbols,dynamic,*,legacy=True):
+    def inspect(self,symbols,dynamic,*,legacy=True,machine=62):
+        # readelf output is mocked, but architecture is read from the ELF itself.
+        binary=self.root/"mock-binary"
+        binary.write_bytes(b"\x7fELF\x02\x01" + bytes(12) + machine.to_bytes(2,"little"))
         with patch.object(build.shutil,"which",return_value="mock-readelf"), \
              patch.object(build.subprocess,"check_output",side_effect=[symbols,dynamic]):
-            return build.inspect_elf(self.root/"mock-binary",legacy=legacy)
+            return build.inspect_elf(binary,legacy=legacy)
 
     def test_old_abi_is_measured_from_binary_not_host_distribution(self):
         dynamic=" 0x1 (NEEDED) Shared library: [libm.so.6]\n 0x1 (NEEDED) Shared library: [libc.so.6]\n"
@@ -57,6 +60,14 @@ class CompanionPortabilityTests(unittest.TestCase):
         self.assertEqual(report["needed_libraries"],["libm.so.6","libc.so.6"])
         self.assertTrue(report["legacy_2_17_checked"])
         self.assertEqual(report["runtime_paths"],[])
+
+    def test_arm_loader_is_allowed_only_on_aarch64(self):
+        symbols="foo@GLIBC_2.17"
+        dynamic=" 0x1 (NEEDED) Shared library: [ld-linux-aarch64.so.1]"
+        report=self.inspect(symbols,dynamic,machine=183)
+        self.assertTrue(report["legacy_2_17_checked"])
+        with self.assertRaisesRegex(wa.ExperimentError,"glibc 2.17"):
+            self.inspect(symbols,dynamic,machine=62)
 
     def test_new_abi_no_symbol_receipt_or_embedded_build_path_cannot_claim_legacy(self):
         cases=[("foo@GLIBC_2.34",""),("no version information",""),
