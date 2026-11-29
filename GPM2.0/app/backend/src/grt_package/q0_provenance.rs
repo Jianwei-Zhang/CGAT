@@ -55,6 +55,7 @@ struct Freeze {
     q0_rows_sha256: String,
     q0_evidence_sha256: String,
     artifacts: BTreeMap<String, String>,
+    primary_fallback_dataset: Option<String>,
     source_fastas: BTreeMap<String, String>,
     sources: Vec<FrozenSource>,
     members: Vec<FrozenMember>,
@@ -91,7 +92,19 @@ fn required_selected_path<'de, D: serde::Deserializer<'de>>(
     Option::<SelectedPath>::deserialize(deserializer)
 }
 #[derive(Deserialize)]
+struct OriginalScaffold {
+    record: String,
+    source: Source,
+    length: usize,
+}
+#[derive(Deserialize)]
+struct PrimaryFallback {
+    dataset: String,
+    records: Vec<OriginalScaffold>,
+}
+#[derive(Deserialize)]
 struct Construction {
+    primary_fallback: Option<PrimaryFallback>,
     selector_identity: String,
     searches: BTreeMap<String, Search>,
     evidence: BTreeMap<String, Value>,
@@ -126,7 +139,7 @@ pub(super) fn canonical(value: &impl Serialize) -> Result<String> {
     }
     Ok(output)
 }
-fn stable_id(prefix: &str, value: &impl Serialize) -> Result<String> {
+pub(super) fn stable_id(prefix: &str, value: &impl Serialize) -> Result<String> {
     Ok(format!(
         "{prefix}-{}",
         &sha256_bytes(canonical(value)?.as_bytes())[..24]
@@ -453,6 +466,62 @@ pub(super) fn validate_q0(
             }
         }
     }
+    let fallback = selection.construction.primary_fallback.as_ref();
+    if fallback.map(|f| &f.dataset) != freeze.primary_fallback_dataset.as_ref() {
+        return invalid("primary Q0 inventory differs from freeze");
+    }
+    if let Some(f) = fallback {
+        if !expected_rows.is_empty()
+            || f.records.is_empty()
+            || f.dataset != field(recipe, "primary_dataset")?
+        {
+            return invalid(
+                "original scaffolds require the locked primary dataset and no chromosome path",
+            );
+        }
+        for scaffold in &f.records {
+            let Source { dataset, contig } = &scaffold.source;
+            let n = scaffold.length;
+            if dataset != &f.dataset
+                || n == 0
+                || sources.get(&scaffold.source.key()).map(String::len) != Some(n)
+                || scaffold.record != stable_id("q0-primary", &json!([dataset, contig]))?
+            {
+                return invalid("Q0 original scaffold differs from its complete primary source");
+            }
+            let segment = stable_id(
+                "q0-original-source",
+                &json!([{"dataset": dataset, "contig": contig}, n]),
+            )?;
+            let evidence = stable_id("ev-q0-original", &json!([scaffold.record, segment]))?;
+            let row = [
+                ("q_version", "q0".into()),
+                ("chr", scaffold.record.clone()),
+                ("segment_id", segment),
+                ("segment_kind", "source".into()),
+                ("q_start", "1".into()),
+                ("q_end", n.to_string()),
+                ("dataset_name", dataset.clone()),
+                ("contig_name", contig.clone()),
+                ("source_start", "1".into()),
+                ("source_end", n.to_string()),
+                ("orientation", "+".into()),
+                (
+                    "source_card_key",
+                    card_key(dataset, contig, &scaffold.record, assignments),
+                ),
+                ("evidence_ids_json", canonical(&[evidence])?),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect::<TsvRow>();
+            expected_rows.push(row);
+            occupied
+                .entry(scaffold.source.key())
+                .or_default()
+                .push(Span { start: 0, end: n });
+        }
+    }
     if expected_rows.iter().collect::<Vec<_>>() != actual_q0 {
         return invalid("q0 rows differ from selected paths");
     }
@@ -538,18 +607,26 @@ pub(super) fn validate_q0(
             let ev = evidence_index
                 .get(id.as_str())
                 .ok_or_else(|| grt_anyhow("INVALID_Q0_SELECTION", "unknown q0 source evidence"))?;
+            let (kind, projection, target) = if fallback.is_some() {
+                if field(ev, "preset")? != "unlocalized_primary_scaffold" {
+                    return invalid("invalid original scaffold evidence preset");
+                }
+                ("primary_source_sequence", "native", "")
+            } else {
+                ("q0_path_selection", "projected", field(row, "chr")?)
+            };
             if field(ev, "stage")? != "q0_construction"
-                || field(ev, "evidence_type")? != "q0_path_selection"
+                || field(ev, "evidence_type")? != kind
                 || field(ev, "status")? != "accepted"
                 || field(ev, "coordinate_system")? != "source_0_based_half_open"
-                || field(ev, "projection_status")? != "projected"
+                || field(ev, "projection_status")? != projection
                 || field(ev, "q_version")? != "q0"
                 || field(ev, "query_artifact_relpath")?
                     != freeze.source_fastas[&row["dataset_name"]]
                 || field(ev, "raw_artifact_relpath")? != SELECTION
                 || field(ev, "source_dataset")? != field(row, "dataset_name")?
                 || field(ev, "source_contig")? != field(row, "contig_name")?
-                || field(ev, "target_chr")? != field(row, "chr")?
+                || field(ev, "target_chr")? != target
                 || field(ev, "orientation")? != field(row, "orientation")?
                 || field(ev, "source_start")? != field(row, "source_start")?
                 || field(ev, "source_end")? != field(row, "source_end")?

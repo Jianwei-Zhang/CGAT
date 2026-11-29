@@ -29,7 +29,7 @@ class ContinuousAdmissionPolicy:
     unplaced_reference_groups: str = "Un,chrUn"
 
     def is_unplaced(self, chromosome):
-        return chromosome in self.unplaced_reference_groups.split(",")
+        return chromosome.casefold() in self.unplaced_reference_groups.casefold().split(",")
 
     def __post_init__(self):
         import math

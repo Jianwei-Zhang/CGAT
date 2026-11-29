@@ -260,7 +260,7 @@ def initial_generation(root, snapshot, mapper, *, threads=1):
             old = prep.load_verified_evidence(root); snapshot.verify()
             return request, old, True, None
     native = not prep.regional_enabled(lengths, options.get("minimap_preset", "asm10"))
-    need, have_path = initial_questions(root, seqs, lengths, assignments, alignments, matrices=snapshot.matrices, threads=threads,
+    need, _ = initial_questions(root, seqs, lengths, assignments, alignments, matrices=snapshot.matrices, threads=threads,
                                         retain_native=snapshot)
     snapshot.matrices = None
     # The initial pass already collected exact cross-source coverage for regional
@@ -275,8 +275,6 @@ def initial_generation(root, snapshot, mapper, *, threads=1):
     if need != {}:
         snapshot.first = initial
         return request, None, False, need
-    if not have_path:
-        raise Q0EvidenceError('no chromosome has a trustworthy q0 path')
     # A publishable base generation needs a real catalog; a discarded planning draft does not.
     base = prep.build_catalog(root,seqs,lengths,assignments,min_gap=prep.POLICY['min_gap'])
     base.payload['supplement_scope'] = {'requested':SCOPE,'effective':'base_only','acceptance':SEMANTICS,
@@ -353,8 +351,6 @@ def prepare(root, threads, mapper):
             if full: raise
             need = None
         else:
-            if not any(r.path is not None for r in selection.paths.values()):
-                raise Q0EvidenceError('no chromosome has a trustworthy q0 path')
             snapshot.verify(); prep.load_verified_evidence(root,_draft=receipt)
             if (prep._partition_sha256(Path(receipt['tool']['resolved'])) != receipt['tool']['sha256']
                     or receipt['policy'] != prep.supplement_policy(SCOPE) or receipt['builder'] != prep.builder_identity()):

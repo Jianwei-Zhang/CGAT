@@ -548,14 +548,19 @@ def _validate_contract(bundle_root, schema_path, publication):
                 row["source_end"], f"evidence {evidence_id}.source_end", 1
             )
             if extension is not None:
-                if (row["stage"] != "q0_construction" or row["evidence_type"] != extension["q0_evidence_type"]
+                primary = q0_freeze.get("primary_fallback_dataset")
+                evidence_type = extension["q0_primary_evidence_type"] if primary else extension["q0_evidence_type"]
+                if (primary and (source_key[0] != primary or source_start != 1 or source_end != len(sources[source_key])
+                                 or source_orientation != "+" or row["preset"] != "unlocalized_primary_scaffold")):
+                    fail("BROKEN_REFERENCE", f"q0 primary scaffold {segment_id} is not a complete original source")
+                if (row["stage"] != "q0_construction" or row["evidence_type"] != evidence_type
                         or row["status"] != "accepted"
                         or row["coordinate_system"] != "source_0_based_half_open"
-                        or row["projection_status"] != "projected" or row["q_version"] != "q0"
+                        or row["projection_status"] != ("native" if primary else "projected") or row["q_version"] != "q0"
                         or row["orientation"] != source_orientation
                         or not same_artifact(row["query_artifact_relpath"], q0_freeze["source_fastas"][source_key[0]])
                         or (row["source_dataset"], row["source_contig"]) != source_key
-                        or row["target_chr"] != chr_name
+                        or row["target_chr"] != ("" if primary else chr_name)
                         or evidence_source_start != source_start or evidence_source_end != source_end
                         or not same_artifact(row["raw_artifact_relpath"], "metadata/grt_q0_selection.json")):
                     fail("BROKEN_REFERENCE", f"q0 segment {segment_id} is not backed by its frozen source selection")
@@ -596,10 +601,12 @@ def _validate_contract(bundle_root, schema_path, publication):
         if row["status"] in {"accepted", "consumed"} and not row["event_id"]:
             fail("BROKEN_REFERENCE", f"usage {usage_id} accepted/consumed row lacks event")
 
+    # Repair strategies and objects belong to the verified working assembly, not necessarily the reference.
+    working_records = q0_records if extension is not None else reference_records
     strategy_chromosomes = set()
     for row in tables["metadata/grt_step2_strategies.tsv"]:
         chromosome = row["chr"]
-        if chromosome not in reference_records or chromosome in strategy_chromosomes:
+        if chromosome not in working_records or chromosome in strategy_chromosomes:
             fail("BROKEN_REFERENCE", f"invalid or duplicate Step2 strategy chromosome: {chromosome}")
         if row["strategy"] not in enums["step2_strategy"]:
             fail("INVALID_VALUE", f"Step2 strategy for {chromosome} has invalid strategy")
@@ -630,7 +637,7 @@ def _validate_contract(bundle_root, schema_path, publication):
         candidate_id = row["candidate_id"]
         if not candidate_id or candidate_id in classification_candidates:
             fail("DUPLICATE_ID", f"duplicate Step3 classification candidate {candidate_id}")
-        if row["chr"] not in reference_records or not row["object_id"]:
+        if row["chr"] not in working_records or not row["object_id"]:
             fail("BROKEN_REFERENCE", f"Step3 classification {candidate_id} has invalid target")
         if row["error_type"] not in enums["step3_error_type"]:
             fail("INVALID_VALUE", f"Step3 classification {candidate_id} has invalid error type")

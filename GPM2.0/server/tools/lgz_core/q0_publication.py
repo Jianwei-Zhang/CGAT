@@ -101,6 +101,15 @@ def q0_rows(decisions, assignments):
                                 "q_start": cursor, "q_end": cursor + join["n_bp"] - 1, "evidence_ids_json": "[]"})
                     result.append(row)
                     cursor += join["n_bp"]
+    for item in decisions.get("primary_fallback", {}).get("records", ()):
+        source = item["source"]
+        name = item["record"]
+        segment = stable_id("q0-original-source", [source, item["length"]])
+        _, _, card = source_assignment(assigned, {"source_dataset":source["dataset"], "source_contig":source["contig"], "chr":name})
+        result.append({"q_version":"q0", "chr":name, "segment_id":segment, "segment_kind":"source",
+                       "q_start":1, "q_end":item["length"], "dataset_name":source["dataset"], "contig_name":source["contig"],
+                       "source_start":1, "source_end":item["length"], "orientation":"+", "source_card_key":card,
+                       "evidence_ids_json":canonical_json([stable_id("ev-q0-original", [name,segment])])})
     return canonical_rows(result, Q_SEGMENT_FIELDS)
 
 
@@ -134,6 +143,9 @@ def stage_selection(server_dir, stage_root, construction, datasets, assignments)
                                                          "q_segment_id": row["segment_id"]}),
                      "raw_artifact_relpath": SELECTION, "raw_artifact_sha256": selection_hash,
                      "coordinate_system": "source_0_based_half_open", "projection_status": "projected"})
+        if construction.decisions.get("primary_fallback"):
+            item.update(evidence_type="primary_source_sequence", preset="unlocalized_primary_scaffold",
+                        projection_status="native", target_chr="")
         evidence.append(item)
     return rows, evidence
 
@@ -167,6 +179,8 @@ def freeze_manifest(stage_root, construction, sequences, datasets, donor_sets, m
                "sources": source_rows, "members": member_rows,
                "source_fastas": {row["dataset_name"]: row["fasta_relpath"] for row in datasets},
                "artifacts": {name: sha256_file(workspace_join(stage_root, name)) for name in sorted(set(immutable_paths))}}
+    if construction.decisions.get("primary_fallback"):
+        payload["primary_fallback_dataset"] = construction.decisions["primary_fallback"]["dataset"]
     write_json(workspace_join(stage_root, FREEZE), payload)
     return payload
 
@@ -233,6 +247,17 @@ def validate_prepared_q0(root: Path, *, source_root: Path | None = None, expecte
                for name, sequence in read_fasta(resolve(relative))}
     if len(frozen["sources"]) != len(sources) or {(r["source"]["dataset"], r["source"]["contig"]) for r in frozen["sources"]} != set(sources):
         raise Q0EvidenceError("q0 freeze sources do not cover original FASTAs")
+    fallback = decisions.get("primary_fallback")
+    if fallback is not None or "primary_fallback_dataset" in frozen:
+        primary = recipe["primary_dataset"]
+        if (not fallback or fallback.get("dataset") != primary or frozen.get("primary_fallback_dataset") != primary
+                or any(s["path"] is not None for s in decisions["searches"].values())):
+            raise Q0EvidenceError("primary scaffold inventory differs from frozen recipe or claims a chromosome path")
+        for item in fallback["records"]:
+            source = SourceKey(**item["source"])
+            if (source.dataset != primary or item["record"] != stable_id("q0-primary", [primary, source.contig])
+                    or item["length"] != len(sources[(primary,source.contig)])):
+                raise Q0EvidenceError("primary scaffold is not the complete original source record")
     actual_occupied = defaultdict(list)
     by_source = {}
     for row in frozen["sources"]:

@@ -20,6 +20,7 @@
         "source_0_based_half_open"
       ],
       "q0_evidence_type": "q0_path_selection",
+      "q0_primary_evidence_type": "primary_source_sequence",
       "q0_selection_schema": "lgz_q0_selection_artifact_v1",
       "q0_freeze_schema": "lgz_q0_donor_freeze_v2"
     },
@@ -40,6 +41,7 @@
         "source_0_based_half_open"
       ],
       "q0_evidence_type": "q0_path_selection",
+      "q0_primary_evidence_type": "primary_source_sequence",
       "q0_selection_schema": "lgz_q0_selection_artifact_v1",
       "q0_freeze_schema": "lgz_q0_donor_freeze_v2",
       "stage_transitions": [

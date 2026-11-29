@@ -129,6 +129,46 @@ class FrontierScopeTests(unittest.TestCase):
             q0_admission.construct_q0(replace(data, catalog={
                 "supplement_scope": {"unsearched_part_intervals": omitted.record()}}))
 
+    def test_un_group_is_evidence_only_in_both_planners(self):
+        f=EvidenceFixture({'Un':5000,'chrun':5000,'chrUnrelated':5000}); k=f.source('a',dna(800)); other=f.source('b',dna(500,44))
+        f.ref(k,(0,800),(0,800),chromosome='Un');f.ref(other,(0,500),(200,700),chromosome='chrUnrelated')
+        data=f.data()
+        for fn in (q0_admission.select_request_paths,q0_admission.select_q0_paths):
+            with patch.object(q0_admission,'PathGraph',wraps=q0_admission.PathGraph) as graph:
+                selected=fn(data);self.assertIsNone(selected.paths['Un'].path);self.assertIsNone(selected.paths['chrun'].path)
+                self.assertIsNotNone(selected.paths['chrUnrelated'].path);self.assertEqual(graph.call_count,1)
+        self.assertIn(k,data.reference_hits)
+
+    def test_final_scoped_pass_retires_only_unsupported_overlap(self):
+        from server.tools.lgz_core.q0_frontier_scope import missing_proof_frontier, audit_selected_scope
+        f,_=bridge_fixture();d=f.data(); c=next(p for p in d.parts.values() if p.source.contig=='c')
+        d=replace(d,catalog={'supplement_scope':{'proof_repair_rounds':2,'unsearched_part_intervals':[[c.segment_id,[[0,100]]]]}})
+        candidate=q0_admission.select_q0_paths(d)
+        self.assertEqual(missing_proof_frontier(d,candidate),{c.source:(Interval(0,100),)})
+        out=q0_admission.construct_q0(d);self.assertTrue(out.records);audit_selected_scope(d,out.admission,out.paths)
+        rejected=next(link.hit.evidence_id for link in d.pair_links if link.query_source==c.source and link.hit.query.start==0)
+        kept={e for r in out.paths.values() if r.path for j in r.path.joins if j.kind=='sequence_overlap' for e in j.evidence_ids}
+        self.assertNotIn(rejected,kept); self.assertTrue(kept)
+
+    def test_two_scoped_repairs_never_schedule_a_full_fourth_pass(self):
+        from server.tools.lgz_core import q0_frontier_scope as scope
+        f,_=bridge_fixture(); source=next(s for s in f.sources if s.contig=='c')
+        with tempfile.TemporaryDirectory() as td, redirect_stdout(StringIO()):
+            root=f.workspace(td); (root/'metadata/package.tsv').write_text('reads_qc_enabled\nfalse\n')
+            mapper=Path(td)/'q0-fixture-bin/minimap2'; audit=scope.audit_selected_scope; rounds=[]
+            def veto(data, admission, paths):
+                n=data.catalog['supplement_scope']['proof_repair_rounds']
+                if n not in rounds:
+                    rounds.append(n); raise UnsearchedQ0Context('controlled changing selected proof')
+                return audit(data,admission,paths)
+            with patch.dict(os.environ,{'PATH':str(mapper.parent)+os.pathsep+os.environ['PATH']}), \
+                 patch.object(q0_preparation,'_provisional_frontier',return_value={}), \
+                 patch.object(scope,'missing_proof_frontier',side_effect=lambda d,s:{source:(Interval(0,len(rounds)),)}), \
+                 patch.object(scope,'audit_selected_scope',side_effect=veto):
+                m=q0_preparation.prepare_evidence(root,minimap2=str(mapper),supplement_scope=q0_preparation.PROOF_REPAIR_SCOPE)
+            self.assertEqual(rounds,[0,1,2]);self.assertEqual(m,q0_preparation.load_verified_evidence(root))
+            self.assertEqual(q0_preparation.json_file(root/m['catalog'])['supplement_scope']['effective'],'decision_frontier')
+
     def test_proof_repair_covers_pairwise_placement_and_both_offset_evidence_axes(self):
         a, b = SourceKey("a", "a"), SourceKey("b", "b")
         placement = SimpleNamespace(placement_id="p", source=a, interval=Interval(108, 160),
@@ -173,6 +213,7 @@ class FrontierScopeTests(unittest.TestCase):
 
             with (patch.dict(os.environ, env), patch.object(q0_preparation, "regional_enabled", return_value=True),
                   patch.object(scope, "audit_selected_scope", side_effect=require_once),
+                  patch.object(scope, "missing_proof_frontier", side_effect=lambda d,s: selected_proof_frontier(d,s.admission,s.paths)),
                   patch.object(q0_preparation, "_initial_inputs", wraps=q0_preparation._initial_inputs) as initial):
                 ready = q0_preparation.prepare_evidence(root, minimap2=mapper,
                                                         supplement_scope=q0_preparation.PROOF_REPAIR_SCOPE)

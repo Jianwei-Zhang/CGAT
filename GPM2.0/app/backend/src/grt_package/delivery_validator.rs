@@ -423,11 +423,23 @@ where
     }
 
     check_grt_validation_cancel(should_cancel)?;
+    let final_path = read_json(bundle_root, "metadata/grt_final_path.json")?;
+    validate_app_final_path_manifest_hash(&final_path, manifest_object)?;
+    let mut work_records = reference_records.clone();
+    if q0_v3 || refined {
+        add_q0_work_records(
+            &mut work_records,
+            &reference_records,
+            primary_dataset,
+            &sources,
+            &final_path,
+        )?;
+    }
     validate_app_source_cards_for_mode(
         table(&tables, "metadata/grt_used_contigs.tsv")?,
         &sources,
         &assignment_baselines,
-        &reference_records,
+        &work_records,
         refined,
     )?;
     if q0_v3 {
@@ -459,13 +471,11 @@ where
         "validate_grt_app_final_path",
         "validating App Final Path and q4 payload",
     );
-    let final_path = read_json(bundle_root, "metadata/grt_final_path.json")?;
-    validate_app_final_path_manifest_hash(&final_path, manifest_object)?;
     let (q4_lengths, _q4_records) = validate_app_final_path_with_cancel(
         bundle_root,
         &final_path,
         AppFinalPathValidationContext {
-            reference_records: &reference_records,
+            reference_records: &work_records,
             sources: &sources,
             manifest: manifest_object,
             fasta_available,
@@ -581,6 +591,40 @@ pub(super) fn validate_app_final_path_manifest_hash(
             "HASH_MISMATCH",
             "App manifest Final Path hash does not match metadata/grt_final_path.json",
         );
+    }
+    Ok(())
+}
+
+// Only the Final Path and its usage cards may address these additional records.
+// Alignment assignments above are still checked against the reference FAI alone.
+pub(super) fn add_q0_work_records(
+    work: &mut BTreeMap<String, usize>,
+    refs: &BTreeMap<String, usize>,
+    primary: &str,
+    sources: &HashMap<(String, String), usize>,
+    path: &Value,
+) -> Result<()> {
+    for chr in path["chromosomes"].as_array().into_iter().flatten() {
+        let Some(origin) = chr.get("q0_origin") else {
+            continue;
+        };
+        let expected = if let Some(contig) = origin["primary_contig"].as_str() {
+            if !sources.contains_key(&(primary.to_string(), contig.to_string())) {
+                return grt_err("BROKEN_REFERENCE", "unknown primary Q0 scaffold");
+            }
+            q0_provenance::stable_id("q0-primary", &serde_json::json!([primary, contig]))?
+        } else {
+            let group = origin["reference_group"].as_str().unwrap_or_default();
+            let index = origin["piece_index"].as_u64();
+            let path_id = origin["path_id"].as_str().unwrap_or_default();
+            if !refs.contains_key(group) || index.is_none() || !path_id.starts_with("q0-path-") {
+                return grt_err("BROKEN_REFERENCE", "invalid split Q0 origin");
+            }
+            q0_provenance::stable_id("q0-piece", &serde_json::json!([group, index, path_id]))?
+        };
+        if chr["chr"].as_str() != Some(&expected) || work.insert(expected, 0).is_some() {
+            return grt_err("BROKEN_REFERENCE", "Q0 work record differs from its origin");
+        }
     }
     Ok(())
 }

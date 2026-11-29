@@ -71,7 +71,7 @@ def prefer_cached_whole(regional, whole, report):
 
 def omitted(report, parts):
     rows = report.get('deferred_native_matrices', [])
-    if not isinstance(rows,list) or (rows and report.get('effective')!='decision_frontier'):
+    if not isinstance(rows,list) or (rows and report.get('effective') not in ('decision_frontier','supported_backbone')):
         raise Q0EvidenceError('invalid threshold native omission mode')
     seen = set()
     for row in rows:
@@ -95,7 +95,7 @@ def validate_inventory(catalog):
                 catalog.get(PHASES[1],{}).get('fallback_parents')):
             raise Q0EvidenceError('unaccounted threshold native fallback')
         return
-    if report['effective']!='decision_frontier': raise Q0EvidenceError('unexpected threshold native plan')
+    if report['effective'] not in ('decision_frontier','supported_backbone'): raise Q0EvidenceError('unexpected threshold native plan')
     pending = omitted(report,{s['segment_id'] for s in catalog['segments']})
     accounted = {phase:{} for phase in PHASES}
     for row in pending:

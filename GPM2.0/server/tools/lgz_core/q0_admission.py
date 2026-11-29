@@ -20,7 +20,7 @@ from threading import Event, Lock, Thread
 from time import monotonic, strftime
 from typing import Callable, Mapping
 
-from .common import read_fasta, sha256_file, stable_id
+from .common import DNA_ALPHABET, read_fasta, sha256_file, stable_id
 from .q0_alignments import PafAlignment, read_paf
 from .q0_catalog import evidence_ref
 from .q0_reference_competition import reference_masks
@@ -73,6 +73,7 @@ class EvidenceInput:
     ready_manifest_identity: str = ""
     threshold_scope: object | None = None
     verified_manifest: dict | None = field(default=None, repr=False, compare=False)
+    primary_dataset: str | None = None
 
 
 @dataclass
@@ -221,7 +222,7 @@ def load_evidence_input(root: Path, *, _draft=None) -> EvidenceInput:
     if manifest != verified():
         raise Q0EvidenceError("q0 evidence changed during admission loading")
     return EvidenceInput(sources, parts, lengths, dict(reference_hits), tuple(links), tuple(adjacencies),
-                         evidence, manifest["input_fingerprint"], catalog, ready_id, binding, manifest)
+                         evidence, manifest["input_fingerprint"], catalog, ready_id, binding, manifest, datasets[0]["dataset_name"])
 
 
 _DNA = frozenset("ACGT")
@@ -1204,21 +1205,29 @@ def _select_paths(data, admission_policy, path_policy, quality_pass, progress, s
         admission = admit_placements(data, policy=admission_policy, path_policy=path_policy, quality_pass=quality_pass,
                                      screen_threads=screen_threads, screen_progress=progress)
     groups = defaultdict(list)
+    group_policy = admission_policy.continuous or ContinuousAdmissionPolicy()
+    un_groups = {c for c in data.reference_lengths if group_policy.is_unplaced(c)}
     for placement in admission.placements:
-        groups[placement.chromosome].append(placement)
+        if placement.chromosome not in un_groups:
+            groups[placement.chromosome].append(placement)
     searches, occupied = {}, defaultdict(list)
     progress(f"building chromosome paths · placements={len(admission.placements)}")
     index_started = monotonic()
+    graph_placements = [p for group in groups.values() for p in group]
     if first_request:
         # Admission is already global and complete. Pairwise or adjacency-only
         # neighbors cannot start a path. Keep them all in any group WITH a seed.
-        seeded = {p.chromosome for p in admission.placements if p.seed_eligible}
-        graph_links = (_links_for_path_graphs((p for p in admission.placements if p.chromosome in seeded), data.pair_links)
+        seeded = {p.chromosome for p in graph_placements if p.seed_eligible}
+        graph_links = (_links_for_path_graphs((p for p in graph_placements if p.chromosome in seeded), data.pair_links)
                        if seeded else {})
     else:
-        graph_links = _links_for_path_graphs(admission.placements, data.pair_links)
+        graph_links = _links_for_path_graphs(graph_placements, data.pair_links)
     progress(f"chromosome path link index ready: index_s={monotonic()-index_started:.2f}")
     for index, chromosome in enumerate(sorted(data.reference_lengths), 1):
+        if chromosome in un_groups:
+            searches[chromosome] = (RequestPathResult(None) if first_request else
+                                    SearchResult(None, (), [], {"stop_reasons": ["unplaced_reference_group"]}))
+            continue
         progress(f"chromosome path {index}/{len(data.reference_lengths)}: {chromosome} started_at={strftime('%Y-%m-%dT%H:%M:%S%z')}")
         search = checkpoint.load_group(index, chromosome) if checkpoint is not None else None
         restored = search is not None
@@ -1290,22 +1299,46 @@ def construct_q0(data: EvidenceInput, *, admission_policy: AdmissionPolicy = Adm
         selection = _accepted.for_data(data, admission_policy, path_policy, quality_pass)
         progress('reusing accepted Q0 selection; placement/graph/ranking skipped')
     admission, searches, occupied = selection.admission, selection.paths, selection.occupied
-    if not any(search.path is not None for search in searches.values()):
-        raise Q0EvidenceError("no chromosome has a trustworthy q0 path")
     report = data.catalog.get("supplement_scope")
     threshold = data.threshold_scope is not None or (isinstance(report, dict) and report.get("requested") == "positive_threshold")
+    have_path = any(r.path is not None for r in searches.values())
     if threshold:
         from .q0_threshold_acceptance import audit
         threshold_counts = audit(data, selection, admission_policy=admission_policy, path_policy=path_policy, quality_pass=quality_pass)
     elif "supplement_scope" in data.catalog:
-        from .q0_frontier_scope import audit_selected_scope
-        audit_selected_scope(data, admission, searches)
+        from .q0_frontier_scope import UnsearchedQ0Context, audit_selected_scope, conservative_selection
+        from .q0_preparation import MAX_PROOF_REPAIRS
+        try:
+            audit_selected_scope(data, admission, searches)
+        except UnsearchedQ0Context:
+            if report.get("proof_repair_rounds") != MAX_PROOF_REPAIRS and not report.get("deferred_native_matrices"): raise
+            selection = conservative_selection(data, selection, path_policy)
+            searches, occupied = selection.paths, selection.occupied
+            have_path = any(r.path for r in searches.values())
+    primary_records = []
+    if not have_path:
+        occupied = defaultdict(list, occupied)
+        if not data.primary_dataset:
+            raise Q0EvidenceError("no chromosome has a trustworthy q0 path and no bound primary assembly")
+        for source, sequence in data.sources.items():
+            if source.dataset != data.primary_dataset or (quality_pass is not None and not quality_pass.get(source, False)):
+                continue
+            if not sequence or set(sequence) - DNA_ALPHABET or not sequence.strip("N"):
+                continue
+            # Keep original records intact, including internal assembly gaps. A
+            # namespaced FASTA ID is a scaffold, never a reference assignment.
+            name = stable_id("q0-primary", [source.dataset, source.contig])
+            primary_records.append({"record": name, "source": asdict(source), "length": len(sequence)})
+            occupied[source] = [Interval(0, len(sequence))]
+        if not primary_records:
+            raise Q0EvidenceError("no usable primary assembly records for Q0")
     progress("reconstructing Q0 sequences and recording decisions")
     records, chromosomes = {}, []
     by_id = {p.placement_id: p for p in admission.placements}
     for chromosome, search in searches.items():
         if search.path is None:
-            chromosomes.append({"chromosome": chromosome, "status": "not_constructed"})
+            skipped = "unplaced_reference_group" in search.diagnostics.get("stop_reasons", ())
+            chromosomes.append({"chromosome": chromosome, "status": "not_required_unplaced" if skipped else "not_constructed"})
             continue
         ref_coverage = []
         for item in search.path.slices:
@@ -1315,11 +1348,13 @@ def construct_q0(data: EvidenceInput, *, admission_policy: AdmissionPolicy = Adm
                 if overlap:
                     ref_coverage.append(_project(anchor.source, anchor.reference, item.orientation, overlap))
         records[chromosome] = reconstruct(search.path, data.sources)
-        length = data.reference_lengths[chromosome]
-        chromosomes.append({"chromosome": chromosome, "status": "partial_path",
+        length = data.reference_lengths[search.path.chromosome]
+        chromosomes.append({"chromosome": chromosome, "reference_group":search.path.chromosome, "status": "partial_path",
                             "reference_unrepresented": [asdict(i) for i in subtract_intervals(Interval(0, length), ref_coverage)],
                             "unknown_joins": sum(j.kind == "reference_unknown" for j in search.path.joins),
                             "input_gap_joins": sum(j.kind == "input_assembly_gap" for j in search.path.joins)})
+    for row in primary_records:
+        records[row["record"]] = data.sources[SourceKey(**row["source"])]
     decisions = {"schema": "lgz_q0_construction_v1", "input_fingerprint": data.input_fingerprint,
                  "admission_policy": asdict(admission_policy), "path_policy": asdict(path_policy),
                  "selector_identity": selector_identity(), "ready_manifest_identity": data.ready_manifest_identity,
@@ -1333,6 +1368,8 @@ def construct_q0(data: EvidenceInput, *, admission_policy: AdmissionPolicy = Adm
                  "unselected_source_intervals": [{"source": asdict(source), "intervals": [asdict(i) for i in (subtract_intervals(Interval(0, len(sequence)), occupied[source]) if sequence else ())]}
                                                  for source, sequence in sorted(data.sources.items())],
                  "qc": "not_measured" if quality_pass is None else "supplied_source_decisions"}
+    if primary_records:
+        decisions["primary_fallback"] = {"reason":"no_supported_chromosome_path", "dataset":data.primary_dataset, "records":primary_records}
     if threshold:
         decisions["supplement_acceptance"] = {"semantics": report["acceptance"], "search_mode": report["effective"],
                                             "alternatives_exhaustive": False, "decision_counts": threshold_counts}

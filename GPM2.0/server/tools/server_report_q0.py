@@ -72,8 +72,8 @@ def collect_q0_decisions(root: Path):
         name = chromosome["chromosome"]
         search = construction["searches"][name]
         path = search["path"]  # Missing is corrupt; explicit null means not built.
-        if (chromosome["status"] not in {"partial_path", "not_constructed"}
-                or (path is None) != (chromosome["status"] == "not_constructed")):
+        if (chromosome["status"] not in {"partial_path", "not_constructed", "not_required_unplaced"}
+                or (path is None) != (chromosome["status"] != "partial_path")):
             raise ValueError("q0 chromosome status disagrees with selected path")
         source_bp = {dataset: values["source_bp"] for (chr_name, dataset), values in contributions.items() if chr_name == name}
         reference_missing = chromosome.get("reference_unrepresented")
@@ -111,8 +111,9 @@ def collect_q0_decisions(root: Path):
                   "ambiguous_interval_count": len(row.get("ambiguous_intervals", [])),
                   "evidence_count": len(row.get("evidence_ids", []))} for row in construction["admission"]]
     summary = {"unplaced_component_count": len(construction["unplaced_segment_ids"]),
-        "selected_chromosomes": sum(row["status"] != "not_constructed" for row in chromosome_rows),
+        "selected_chromosomes": len({r.get("reference_group",r["chromosome"]) for r in construction["chromosomes"] if r["status"]=="partial_path"}),
         "not_constructed_chromosomes": sum(row["status"] == "not_constructed" for row in chromosome_rows),
+        "unplaced_groups_skipped": sum(r["status"] == "not_required_unplaced" for r in chromosome_rows),
         "selected_datasets": len({row["dataset_name"] for row in sources}),
         "selected_source_bp": sum(row["source_bp"] for row in sources),
         "input_gap_joins": joins_by_kind["input_assembly_gap"], "input_gap_n_bp": n_by_kind["input_assembly_gap"],
@@ -121,14 +122,18 @@ def collect_q0_decisions(root: Path):
     source_totals = Counter()
     for row in sources:
         source_totals[row["dataset_name"]] += row["source_bp"]
-    return {"source_bp_by_dataset": dict(source_totals), "mode": MODE, "source": SELECTION, "source_sha256": selection_hash, "q0_sha256": q0_hash,
+    fallback = construction.get("primary_fallback")
+    if fallback:
+        summary["primary_scaffolds"] = len(fallback["records"])
+    return {"source_bp_by_dataset": dict(source_totals), "mode": "unlocalized_primary_scaffolds" if fallback else MODE, "source": SELECTION, "source_sha256": selection_hash, "q0_sha256": q0_hash,
         "summary": summary, "policy": construction["path_policy"],
         "tables": {name: bounded_table(value) for name, value in {
             "q0_chromosomes": chromosome_rows, "q0_source_composition": sources, "q0_retained_joins": joins,
             "q0_reference_unrepresented": reference_ranges, "q0_source_unrepresented": source_ranges,
             "q0_search": searches, "q0_unused_source_intervals": unused,
             "q0_candidate_admission": admission}.items()},
-        "notes": ["多组装候选 → q0：所有 ds 提供候选来源，项目 primary_dataset 不作为选择优先级。",
+        "notes": [("Q0 使用 primary 原始 scaffold 保底，未作染色体定位或跨 contig 拼接。" if fallback else
+                   "多组装候选 → q0：所有 ds 提供候选来源，项目 primary_dataset 不作为选择优先级。"),
                   "partial_path 只表示已有可用路径，不等同于完整染色体；not_constructed 表示未构建。",
                   "输入原有 N 连接与新增未知连接分别统计；保留的 overlap 连接有序列证据，不是补齐缺失序列的计数。",
                   "参考未被选中锚点覆盖的范围不等于生物学缺失，也不等于已经插入 N 的 gap。坐标为 0-based half-open。",

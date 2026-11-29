@@ -1,8 +1,8 @@
 """Loss-aware Q0 supplement scope derived from unresolved path decisions.
 
-This module only selects mapper work. It never edits a PAF, removes a target
-from a retained window, or turns an unsearched region into a negative result.
-When no provisional path exists callers must use the full supplement fallback.
+Select mapper work and audit the evidence used by published paths. Never edit
+a PAF, drop targets from a retained window, or treat an unsearched region as a
+negative result. A bounded repair can publish only independently supported pieces.
 """
 from __future__ import annotations
 
@@ -103,13 +103,18 @@ class UnsearchedWindows:
         return [[key, [[v.start, v.end] for v in spans]] for key, spans in sorted(self._parts.items())]
 
 
-def _unsearched_axes(report, parts):
+def _unsearched_axes(report, parts, *, include_native=True):
     if not isinstance(report, dict):
         raise Q0EvidenceError("q0 scope is not a bound report")
     rows = report.get("unsearched_part_intervals")
     if not isinstance(rows, list):
         raise Q0EvidenceError("q0 scope has no bound unsearched intervals")
     by_source = defaultdict(list)
+    if include_native and report.get('deferred_native_matrices') and report.get('requested') != 'positive_threshold':
+        from .q0_native_frontier import omitted
+        keys = {key for matrix in omitted(report,parts) for side in ('query_ids','target_ids') for key in matrix[side]}
+        for key in keys:
+            part = parts[key]; by_source[part.source].append(part.interval)
     seen = set()
     for row in rows:
         if not isinstance(row, list) or len(row) != 2 or not isinstance(row[0], str):
@@ -199,4 +204,88 @@ def audit_selected_scope(data, admission, searches):
         starts, intervals = axis
         i = bisect_right(starts, span.end - 1) - 1
         if i >= 0 and intervals[i].end > span.start:
-            raise UnsearchedQ0Context(f"q0 scoped {kind} has unsearched competing context; rerun with full supplemental evidence")
+            raise UnsearchedQ0Context(f"q0 scoped {kind} has unsearched competing context; additional proof required")
+
+
+def _intersections(axes, source, span):
+    if source not in axes:
+        return
+    starts, intervals = axes[source]
+    i = max(0, bisect_right(starts, span.start) - 1)
+    while i < len(intervals) and intervals[i].start < span.end:
+        overlap = intervals[i].intersection(span)
+        if overlap: yield overlap
+        i += 1
+
+
+def missing_proof_frontier(data, selection):
+    axes = _unsearched_axes(data.catalog['supplement_scope'], data.parts, include_native=False)
+    spans = defaultdict(_IntervalUnion)
+    for _, source, span in _selected_proof_axes(data, selection.admission, selection.paths):
+        for overlap in _intersections(axes, source, span): spans[source].append(overlap)
+    return {source:tuple(values) for source,values in spans.items()}
+
+
+def conservative_selection(data, selection, policy):
+    """Remove unsupported claims from the winner, never search for new competitors."""
+    from .q0_admission import PathSelection, _links_for_path_graphs, _occupy_path, _intervals_only
+    from .q0_paths import PathGraph, SearchResult
+    from .common import stable_id
+    axes = _unsearched_axes(data.catalog["supplement_scope"], data.parts)
+    placed = {p.placement_id:p for p in selection.admission.placements}
+    used = {node for r in selection.paths.values() if r.path for node in r.path.nodes}
+    links = None
+    wanted = {e for r in selection.paths.values() if r.path for j in r.path.joins if j.kind=='sequence_overlap' for e in j.evidence_ids}
+    wanted.update(e for n in used if placed[n].localization_kind=='pairwise' for e in placed[n].evidence_ids)
+    unsafe = set()
+    for link in data.pair_links:
+        if link.hit.evidence_id not in wanted: continue
+        for src, iv, offset in ((link.query_source,link.hit.query,link.query_offset),(link.target_source,link.hit.target,link.target_offset)):
+            if any(_intersections(axes,src,Interval(iv.start+offset,iv.end+offset))):
+                unsafe.add(link.hit.evidence_id); break
+    results = {}; occupied = defaultdict(list)
+    for chrom, result in selection.paths.items():
+        path = result.path
+        rejected = {n for n in path.nodes if placed[n].localization_kind=='pairwise' and
+                    (unsafe.intersection(placed[n].evidence_ids) or any(_intersections(axes,placed[n].source,placed[n].interval)))} if path else set()
+        if not rejected and not (path and any(j.kind=='sequence_overlap' and unsafe.intersection(j.evidence_ids) for j in path.joins)):
+            results[chrom] = result; _occupy_path(data,result,occupied); continue
+        # Recreate the original graph (including observed competitors); only
+        # materialize nodes from the winner, never choose a new placement.
+        if links is None:
+            active = {name for name, result in selection.paths.items() if result.path}
+            links = _links_for_path_graphs((p for p in selection.admission.placements if p.chromosome in active),
+                                          data.pair_links)
+        graph = PathGraph([p for p in selection.admission.placements if p.chromosome == chrom],
+                          links.get(chrom,()), data.original_adjacencies, policy)
+        pieces = []; nodes = []; joins = []
+        def finish():
+            if nodes:
+                piece = graph.materialize(tuple(nodes),tuple(joins))
+                if piece: pieces.append(piece)
+                else:  # Restoring an uncut end can make a combined path redundant.
+                    pieces.extend(p for n in nodes if (p := graph.materialize((n,),())))
+            nodes.clear(); joins.clear()
+        for i,n in enumerate(path.nodes):
+            if n in rejected:
+                finish(); continue
+            if nodes:
+                join = path.joins[i-1]
+                if join.kind=='sequence_overlap' and unsafe.intersection(join.evidence_ids):
+                    # Only an ordinary, independently justified original/reference-order gap may replace a cut.
+                    join = next((j for j in graph.joins(nodes[-1],n) if j.kind!='sequence_overlap'),None)
+                if join is None: finish()
+                else: joins.append(join)
+            nodes.append(n)
+        finish()
+        if not pieces: results[chrom] = SearchResult(None,(),[],{'stop_reasons':['insufficient_local_proof']})
+        for i,piece in enumerate(pieces):
+            key = chrom if len(pieces)==1 else stable_id('q0-piece',[chrom,i,piece.path_id])
+            if key != chrom and key in data.reference_lengths: raise Q0EvidenceError('Q0 piece ID collides with reference')
+            r = SearchResult(piece,(),[],{'stop_reasons':['conservative_local_proof'],'reference_group':chrom})
+            if key != chrom:
+                r.diagnostics['piece_index'] = i
+                r.diagnostics['path_id'] = piece.path_id
+            _occupy_path(data,r,occupied); results[key]=r
+    audit_selected_scope(data,selection.admission,results)
+    return PathSelection(selection.admission,results,_intervals_only(occupied))

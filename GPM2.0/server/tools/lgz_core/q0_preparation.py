@@ -157,7 +157,7 @@ def supplement_policy(scope: str) -> dict:
     frontier = {"version": 2, "flank_bp": FRONTIER_FLANK_BP,
                 "selector": selector_identity(), "whole_source_equivalence": False}
     if scope == PROOF_REPAIR_SCOPE:
-        frontier["repair"] = {"version": 1, "maximum_rounds": MAX_PROOF_REPAIRS, "requires_no_reads_qc": True}
+        frontier["repair"] = {"version": 2, "on_exhaustion":"conservative_selection", "maximum_rounds": MAX_PROOF_REPAIRS, "requires_no_reads_qc": True}
     if scope == threshold_scope:
         from .q0_threshold_acceptance import contract
         frontier["threshold"] = contract()
@@ -208,7 +208,7 @@ def load_verified_evidence(root: Path, *, _draft=None) -> dict:
     if scoped:
         allowed_requests = (scope, AUTO_SCOPE) if scope == PROOF_REPAIR_SCOPE else (scope,)
         if (not isinstance(report, dict) or report.get("requested") not in allowed_requests
-                or report.get("effective") not in (("full", "decision_frontier", "base_only", "supported_after_discovery") if scope == threshold_scope else ("full", "decision_frontier"))
+                or report.get("effective") not in (("full", "decision_frontier", "base_only", "supported_after_discovery") if scope == threshold_scope else (("full", "decision_frontier", "supported_backbone") if scope == PROOF_REPAIR_SCOPE else ("full", "decision_frontier")))
                 or not isinstance(report.get("unsearched_part_intervals"), list)):
             raise Q0EvidenceError("q0 supplemental catalog lacks its bound scope")
         if report.get("requested") == AUTO_SCOPE:
@@ -234,7 +234,7 @@ def load_verified_evidence(root: Path, *, _draft=None) -> dict:
             raise Q0EvidenceError("q0 scope and its omitted intervals disagree")
     elif report is not None:
         if (not isinstance(report, dict) or report.get("requested") != AUTO_SCOPE
-                or report.get("effective") != FULL_SCOPE
+                or report.get("effective") not in (FULL_SCOPE,"supported_backbone")
                 or report.get("unsearched_part_intervals") != []):
             raise Q0EvidenceError("full q0 manifest cannot attest scoped supplemental work")
         decision = report.get("decision")
@@ -242,6 +242,14 @@ def load_verified_evidence(root: Path, *, _draft=None) -> dict:
                 or decision.get("schema") != "lgz_q0_scope_decision_v1"
                 or decision.get("effective_scope") != FULL_SCOPE):
             raise Q0EvidenceError("automatic full-scope decision is not bound")
+    if report and scope != threshold_scope:
+        if report['effective'] == 'supported_backbone' and not report.get('deferred_native_matrices'):
+            raise Q0EvidenceError('conservative Q0 requires recorded missing native evidence')
+        if report.get('deferred_native_matrices') or 'native_fallback_policy' in report:
+            from .q0_native_frontier import CACHE_ONLY, validate_inventory
+            if report.get('native_fallback_policy') != CACHE_ONLY or not report.get('deferred_native_matrices'):
+                raise Q0EvidenceError('unbound conservative Q0 native scope')
+            validate_inventory(catalog)
     decision_record = report["decision"] if report and report.get("requested") == AUTO_SCOPE else None
     if manifest.get("input_fingerprint") != _request_identity(
             manifest["inputs"], manifest.get("tool"), policy, manifest["builder"], decision_record):
@@ -984,6 +992,8 @@ def _prepare_evidence_pass(root: Path, *, threads, minimap2, supplement_scope,
             else:
                 regional_frontier = (frontier_override if frontier_override is not None else
                                      _provisional_frontier(root, sources, lengths, catalog, base_alignments))
+                if regional_frontier is None and supplement_scope == PROOF_REPAIR_SCOPE:
+                    regional_frontier = {}  # No provisional path authorizes no extra regional search.
                 if regional_frontier is not None:
                     if scope_report is None:
                         scope_report = {"requested": supplement_scope, "effective": FULL_SCOPE}
@@ -1000,7 +1010,8 @@ def _prepare_evidence_pass(root: Path, *, threads, minimap2, supplement_scope,
             catalog.payload["supplement_scope"] = scope_report
         from .q0_native_frontier import CACHE_ONLY, RegionalFallbackCache, prefer_cached_whole
         bounded_native = supplement_scope == 'positive_threshold' and bool(regional_frontier)
-        native_gate = RegionalFallbackCache(bounded=bounded_native)
+        allow_abstention = requested_scope == AUTO_SCOPE or supplement_scope == PROOF_REPAIR_SCOPE
+        native_gate = RegionalFallbackCache(bounded=bounded_native or allow_abstention)
         if bounded_native:
             scope_report['native_fallback_policy'] = CACHE_ONLY
 
@@ -1172,7 +1183,10 @@ def _prepare_evidence_pass(root: Path, *, threads, minimap2, supplement_scope,
                 whole = native_gate.dispatch('regional_candidate_discovery',native_requests,probe_candidate)
                 regional_tasks = prefer_cached_whole(regional_tasks,whole,report)
             tasks.extend(regional_tasks)
-        if bounded_native:
+        if bounded_native or (allow_abstention and native_gate.omissions):
+            if allow_abstention:
+                scope_report['native_fallback_policy'] = CACHE_ONLY
+                if scope_report['effective'] == FULL_SCOPE: scope_report['effective'] = 'supported_backbone'
             if native_gate.omissions:
                 scope_report['deferred_native_matrices'] = native_gate.omissions
             for phase, matrix_ids in native_gate.planned.items():
@@ -1222,19 +1236,18 @@ def _prepare_evidence_pass(root: Path, *, threads, minimap2, supplement_scope,
 
 def _prepare_with_proof_repair(root, *, threads, minimap2, requested_scope=PROOF_REPAIR_SCOPE, scope_decision=None):
     from .q0_admission import load_evidence_input, select_q0_paths
-    from .q0_frontier_scope import UnsearchedQ0Context, audit_selected_scope, selected_proof_frontier
+    from .q0_frontier_scope import UnsearchedQ0Context, audit_selected_scope, missing_proof_frontier, conservative_selection
     from .q0_sources import merged_intervals
 
     _readless_package(root)
     repair_inputs = _ProofRepairInputs(root)
     expected_input, frontier = None, None
-    fallback_reason = None
-    for iteration in range(MAX_PROOF_REPAIRS + 2):
+    for iteration in range(MAX_PROOF_REPAIRS + 1):
         manifest, planned, cached = _prepare_evidence_pass(
             root, threads=threads, minimap2=minimap2, supplement_scope=PROOF_REPAIR_SCOPE,
             requested_scope=requested_scope, scope_decision=scope_decision,
             draft=True, expected_input=expected_input, frontier_override=frontier,
-            repair_round=min(iteration, MAX_PROOF_REPAIRS), fallback_reason=fallback_reason, repair_inputs=repair_inputs)
+            repair_round=iteration, repair_inputs=repair_inputs)
         if cached:
             return manifest
         expected_input = manifest["input_fingerprint"]
@@ -1248,22 +1261,23 @@ def _prepare_with_proof_repair(root, *, threads, minimap2, requested_scope=PROOF
         data = load_evidence_input(root, _draft=manifest)
         selection = select_q0_paths(data)
         if not any(row.path is not None for row in selection.paths.values()):
-            fallback_reason = "scoped_q0_has_no_path"
-        else:
-            try:
-                audit_selected_scope(data, selection.admission, selection.paths)
-            except UnsearchedQ0Context:
-                proof = selected_proof_frontier(data, selection.admission, selection.paths)
-                frontier = {source: merged_intervals((*planned.get(source, ()), *proof.get(source, ())))
-                            for source in planned.keys() | proof.keys()}
-                if frontier == planned:
-                    raise Q0EvidenceError("q0 proof repair found omissions inside an already requested frontier")
-                if iteration >= MAX_PROOF_REPAIRS:
-                    fallback_reason = "proof_repair_budget_exhausted"
-            else:
+            break  # The normal constructor emits source scaffolds from the bound primary.
+        try:
+            audit_selected_scope(data, selection.admission, selection.paths)
+        except UnsearchedQ0Context:
+            repair_inputs.verify()
+            proof = missing_proof_frontier(data, selection)
+            if iteration == MAX_PROOF_REPAIRS or (not proof and data.catalog["supplement_scope"].get("deferred_native_matrices")):
+                from .q0_paths import PathPolicy
+                conservative_selection(data, selection, PathPolicy())  # ordinary reader repeats this decision
                 break
-        action = fallback_reason or "expand_selected_proof_frontier"
-        print(f"LGZ q0 proof repair: pass={iteration} next={action}", flush=True)
+            frontier = {source: merged_intervals((*planned.get(source, ()), *proof.get(source, ())))
+                        for source in planned.keys() | proof.keys()}
+            if frontier == planned:
+                raise Q0EvidenceError("q0 proof repair found omissions inside an already requested frontier")
+        else:
+            break
+        print(f"LGZ q0 proof repair: pass={iteration} next=expand_selected_proof_frontier", flush=True)
         del data, selection
     else:
         raise Q0EvidenceError("q0 proof repair produced no publishable evidence")

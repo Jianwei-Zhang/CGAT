@@ -299,3 +299,48 @@ fn accepts_direct_q0_pipeline_without_identity_artifacts() {
     let error = validate_grt_package(temp.path()).unwrap_err().to_string();
     assert!(error.contains("stage transition"), "{error}");
 }
+
+#[test]
+fn compact_q0_records_require_the_bound_primary_or_original_reference_group() {
+    use crate::grt_package::delivery_validator::add_q0_work_records;
+    use serde_json::json;
+    let refs = BTreeMap::from([("chr1".to_owned(), 12)]);
+    let sources = HashMap::from([(("primary".to_owned(), "ctg".to_owned()), 12)]);
+    let primary = q0_provenance::stable_id("q0-primary", &json!(["primary", "ctg"])).unwrap();
+    let path = "q0-path-aabbcc112233aabbcc112233";
+    let piece = q0_provenance::stable_id("q0-piece", &json!(["chr1", 0, path])).unwrap();
+    let mut final_path = json!({"chromosomes":[
+        {"chr":primary,"q0_origin":{"primary_contig":"ctg"}},
+        {"chr":piece,"q0_origin":{"reference_group":"chr1","piece_index":0,"path_id":path}}
+    ]});
+    let mut work = refs.clone();
+    add_q0_work_records(&mut work, &refs, "primary", &sources, &final_path).unwrap();
+    assert!(work.contains_key(&primary) && work.contains_key(&piece));
+    assert_eq!(refs.len(), 1);
+    assert!(add_q0_work_records(&mut refs.clone(), &refs, "other", &sources, &final_path).is_err());
+    final_path["chromosomes"][1]["q0_origin"]["reference_group"] = json!("chr2");
+    assert!(
+        add_q0_work_records(&mut refs.clone(), &refs, "primary", &sources, &final_path).is_err()
+    );
+}
+
+#[test]
+#[ignore = "requires a real Server original-primary fixture and its compact projection"]
+fn validates_generated_unlocalized_primary_delivery() {
+    let root = PathBuf::from(std::env::var_os("GPM_TEST_Q0_PRIMARY_ROOT").unwrap());
+    for relative in ["run/gpm_server", "compact"] {
+        let package = validate_grt_delivery_package_with_progress_and_cancel(
+            &root.join(relative),
+            &mut |_, _| {},
+            &mut || false,
+        )
+        .unwrap();
+        let records = package.final_path["chromosomes"].as_array().unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(
+            records
+                .iter()
+                .all(|r| r["chr"].as_str().unwrap().starts_with("q0-primary-"))
+        );
+    }
+}

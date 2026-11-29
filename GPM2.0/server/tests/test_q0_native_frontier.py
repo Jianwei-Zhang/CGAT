@@ -91,6 +91,18 @@ class NativeFrontierTests(unittest.TestCase):
                 prep.prepare_evidence(root,threads=1,minimap2=mapper,supplement_scope='full')
             self.assertEqual(prep.load_verified_evidence(root),receipt)
 
+            # Ordinary auto keeps the 2 GiB scope decision but cannot certify a missing whole matrix.
+            with patch.object(prep,'regional_enabled',return_value=True), patch.object(prep,'partial_source_request',return_value=whole), \
+                 patch.object(prep,'prepare_partial',side_effect=partial), patch.object(prep,'supplemental_groups',return_value=[]), \
+                 patch.object(prep,'_supplement',side_effect=intercept):
+                auto=prep.prepare_evidence(root,threads=1,minimap2=mapper,supplement_scope='auto')
+            self.assertEqual(auto,prep.load_verified_evidence(root))
+            report=prep.json_file(root/auto['catalog'])['supplement_scope']
+            self.assertEqual((report['decision']['effective_scope'],report['effective']),('full','supported_backbone'))
+            self.assertEqual(report['deferred_native_matrices'],[descriptor(PHASES[0],[self.a.segment_id],all_targets)])
+            result=adm.build_q0(root);self.assertTrue(result.records)
+            self.assertFalse(any(j.kind=='sequence_overlap' for r in result.paths.values() if r.path for j in r.path.joins))
+
     def test_cold_whole_matrix_can_publish_a_bounded_q0_with_its_real_gap_left_open(self):
         from server.tools.run_outer_checkpoints import OuterCheckpointManager
         f,_=bridge_fixture(reverse=True);f.links.clear();f.raw={k:v for k,v in f.raw.items() if '_vs_ref/' in k}

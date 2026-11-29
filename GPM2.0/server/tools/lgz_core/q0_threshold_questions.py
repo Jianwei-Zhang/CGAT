@@ -3,6 +3,7 @@
 Draft routing cannot authorize a placement/cut, convert an unknown join to an exact join,
 or certify search completeness. It consumes the shared selector's winner, not its report.
 """
+from .q0_collinear import ContinuousAdmissionPolicy
 from .q0_paths import REFERENCE_ROOT_KINDS, LOCALIZED_ANCHOR_KINDS
 from collections import Counter, defaultdict
 from dataclasses import replace
@@ -93,12 +94,14 @@ def questions(data, draft, assignments, *, reach=2000, policy=PathPolicy(), issu
     if type(reach) is not int or reach < minimum:
         raise ValueError('question shoulders shorter than the required paired support')
     stats = Counter(); needed = defaultdict(list)
+    is_unplaced = ContinuousAdmissionPolicy().is_unplaced
     if draft is None or not any(r.path for r in draft.paths.values()):
         # Fixed reference hits + fixed sources, with the ordinary admission defaults. Pairwise
         # expansion and input adjacency inherit an existing chromosome; they cannot name one.
         # Lack of a selected path alone is NOT evidence that a chromosome has no reference root.
         direct = draft.admission if draft is not None else admit_placements(replace(data, pair_links=(), original_adjacencies=()))
-        if not any(p.localization_kind in REFERENCE_ROOT_KINDS for p in direct.placements):
+        if not any(p.localization_kind in REFERENCE_ROOT_KINDS and not is_unplaced(p.chromosome)
+                   for p in direct.placements):
             return {}, {'no_reference_seed_no_backbone': 1}
         return None, {'rooted_no_path_full_fallback': 1}
     placed = {p.placement_id: p for p in draft.admission.placements}
@@ -108,7 +111,7 @@ def questions(data, draft, assignments, *, reach=2000, policy=PathPolicy(), issu
         c = row['assigned_chr_name']; s = sources.get((row['dataset_name'], row['seq_name']))
         if s is None:
             raise Q0EvidenceError('assignment source not in blind draft input')
-        if c in data.reference_lengths:
+        if c in data.reference_lengths and not is_unplaced(c):
             required[c].add(s)
     roots = {p.chromosome for p in placed.values() if p.localization_kind in REFERENCE_ROOT_KINDS}
     # A tail split retains its original reference seed; the new tail inherits another

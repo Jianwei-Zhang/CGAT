@@ -334,7 +334,23 @@ def project_final_path(
     payload["q4_relpath"] = logical_relative(payload["q4_relpath"])
     payload["workflow"] = APP_WORKFLOW
     payload["schema_version"] = FINAL_PATH_SCHEMA_VERSION
+    # Reference assignments and Q0 work records are different namespaces. The
+    # compact importer no longer has the full frozen selection, so carry just
+    # the origin of non-reference records inside its hash-bound Final Path.
+    origins = {}
+    if any(name.startswith(("q0-primary-", "q0-piece-")) for name in q4_lengths):
+        selection = workspace_join(source_root, "metadata/grt_q0_selection.json")
+        if selection.is_file():
+            decisions = json.loads(selection.read_text())["construction"]
+            for row in decisions.get("primary_fallback", {}).get("records", ()):
+                origins[row["record"]] = {"primary_contig": row["source"]["contig"]}
+            for name, search in decisions["searches"].items():
+                diag = search["diagnostics"]
+                if "piece_index" in diag:
+                    origins[name] = {k: diag[k] for k in ("reference_group", "piece_index", "path_id")}
     for chromosome in payload["chromosomes"]:
+        if chromosome["chr"] in origins:
+            chromosome["q0_origin"] = origins[chromosome["chr"]]
         chromosome["display_evidence"] = display_evidence_by_chr.get(
             str(chromosome.get("chr", "")),
             [],

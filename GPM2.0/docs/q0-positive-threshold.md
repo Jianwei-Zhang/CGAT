@@ -14,6 +14,12 @@ The first request uses the ordinary ranking rules but consumes only each winning
 
 If preliminary chromosome coverage exceeds the boundary budget, ambiguity alone can be checked one independent region at a time. Maps belong to the same region if their coordinates overlap or touch on either source, directly or through another map. Only the original evidence IDs proven ambiguous are excluded. The scorer still requires one complete chromosome model under the original budget; an oversized irreducible region or final model fails rather than yielding an empty request.
 
+## Automatic proof-repair handoff
+
+The automatic 2 GiB PAF scope gate is unchanged. In `decision_frontier_repair` each retry adds only intersections of selected proof with omitted windows on either source axis. The initial pass and at most two expansions can produce a conservative backbone; exhausting those expansions does not request an unrestricted fourth pass. Reconstruct supported joins, use an original or reference-ordered gap only when independently justified, and keep disconnected pieces separate. Missing native matrices remain recorded, never negative evidence. Explicit strict full discovery still requires its complete evidence.
+
+`Un` and `chrUn` (exact names, case-insensitive) remain evidence groups, not required Q0 paths. If no chromosome path is supported, the verified primary assembly supplies independent unlocalized records. These have source-sequence receipts and frozen occupied intervals, not reference-placement evidence. This is not recovery from invalid inputs or changed outputs.
+
 ## Supplementary scopes
 
 - **`base_only`**: no supplementary planner ran. The normal consumer must regenerate an empty request from the selected evidence. An empty omission list is not evidence of a full search.

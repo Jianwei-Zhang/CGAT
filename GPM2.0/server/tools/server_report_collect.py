@@ -352,6 +352,8 @@ def final_summary(root: Path, report_root: Path) -> dict:
                     final["q0_construction"] = facts.get("q0_construction")
     else:
         q0 = sequence_stats(root, workspace_join(root, "grt/q/q0.fa"))
+    if (final.get("q0_construction") or {}).get("mode") == "unlocalized_primary_scaffolds":
+        final["q0_mode"] = "unlocalized_primary_scaffolds"
     if q0:
         final.setdefault("sequence_versions", {})["q0"] = q0
     input_facts = read_json(report_root / "inputs.json", {}).get("facts", {})
@@ -368,6 +370,8 @@ def final_summary(root: Path, report_root: Path) -> dict:
         t2t_status = "unavailable"
     elif len(terminal_rows) != expected_ends:
         t2t_status = "unknown"
+    elif final["q0_mode"] == "unlocalized_primary_scaffolds":
+        t2t_status = "unknown"  # Original scaffold ends are not chromosome ends.
     elif q4.get("gap_count") == 0 and q4.get("n_bp") == 0 and telomeres_complete:
         t2t_status = "achieved"
     else:

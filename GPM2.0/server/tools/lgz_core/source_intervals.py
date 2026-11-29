@@ -113,6 +113,7 @@ class SourceAuthorization:
             selection = json.loads((workspace_join(root, frozen["selection"])).read_text())["construction"]
             reference_placements = selection["placements"]
             chromosomes = {chr_name for chr_name, search in selection["searches"].items() if search["path"] is not None}
+            chromosomes.update(r["record"] for r in selection.get("primary_fallback", {}).get("records", ()))
             fingerprint = stable_id(POLICY_VERSION, [sha256_file(workspace_join(root, FREEZE)), sorted(chromosomes)])
         elif package["schema_version"] == "2":
             # Historical input decoding, not the removed first-dataset q0

@@ -207,14 +207,17 @@ class ThresholdAcceptanceTests(unittest.TestCase):
                 report=prep.json_file(root/manifest['catalog'])['supplement_scope']; self.assertEqual(report['effective'],'decision_frontier')
                 out=adm.build_q0(root); self.assertTrue(out.decisions['supplement_acceptance']['decision_counts']['unproven_join'])
 
-    def test_no_reference_seed_does_not_publish_a_successful_selection(self):
+    def test_no_reference_seed_preserves_primary_without_inventing_a_placement(self):
         f=EvidenceFixture(); f.source('not_on_reference',dna(700))
         with tempfile.TemporaryDirectory() as t:
             root=f.workspace(t); (root/'metadata/package.tsv').write_text('reads_qc_enabled\nfalse\n'); old=(root/prep.MANIFEST).read_bytes()
             fake=Path(t)/'q0-fixture-bin'
-            with patch.dict(os.environ,{'PATH':str(fake)+os.pathsep+os.environ['PATH']}), self.assertRaisesRegex(Q0EvidenceError,'no chromosome'):
+            with patch.dict(os.environ,{'PATH':str(fake)+os.pathsep+os.environ['PATH']}):
                 prep.prepare_evidence(root,minimap2=str(fake/'minimap2'),supplement_scope=SCOPE)
-            self.assertEqual((root/prep.MANIFEST).read_bytes(),old)
+                result=adm.build_q0(root)
+            self.assertEqual(list(result.records.values()),list(f.sources.values()))
+            self.assertEqual(result.decisions['primary_fallback']['dataset'],'not_on_reference')
+            self.assertTrue(all(r.path is None for r in result.paths.values()))
 
     def test_new_scope_is_not_a_resume_resource_switch(self):
         code = """from pathlib import Path

@@ -296,6 +296,51 @@ class NumberedWorkspaceTests(unittest.TestCase):
 class NumberedScientificPipelineTests(unittest.TestCase):
     setUpClass = classmethod(real_fixture.RealSourceStructuralPipelineTests.setUpClass.__func__)
 
+    def test_only_un_reference_preserves_two_original_primary_scaffolds_through_steps(self):
+        from server.tests.test_q0_admission import EvidenceFixture, dna
+        from server.tests.test_q0_publication import complete_workspace, run_prepare, PROJECT
+        from server.tools.lgz_core.common import read_fasta
+        from server.tools.server_report_q0 import collect_q0_decisions
+        with tempfile.TemporaryDirectory() as directory:
+            f = EvidenceFixture({"chrUn": 60000})
+            a = f.source("scaf_a", dna(12000) + "N" * 120 + dna(10000, 17), "A")
+            b = f.source("scaf_b", dna(3000, 21), "A")
+            f.ref(a, (0, 12000), (0, 12000), chromosome="chrUn")
+            f.source("unused", dna(2000, 87), "Z")
+            root = complete_workspace(f, Path(directory) / "run")
+            p = run_prepare(root)
+            self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+            seq = dict(read_fasta(root / "grt/q/q0.fa"))
+            self.assertCountEqual(seq.values(), [f.sources[a], f.sources[b]])
+            self.assertNotIn("chrUn", seq)
+            self.assertEqual(collect_q0_decisions(root)["mode"], "unlocalized_primary_scaffolds")
+            frozen = json.loads((root / "metadata/grt_q0_freeze.json").read_text())
+            for src in frozen["sources"]:
+                if src["source"]["dataset"] == "A":
+                    self.assertEqual(src["available"], [])
+            for step in ("lgz_step1.py", "lgz_step2.py", "lgz_step3.py"):
+                cmd = [sys.executable, "-B", str(PROJECT/"server/tools"/step), "--server-dir", str(root), "--threads", "1"]
+                for name, value in self.tools.items():
+                    cmd.extend(["--" + name, value])
+                result = subprocess.run(cmd, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertEqual(set(seq), set(dict(read_fasta(root / "grt/q/q3.fa"))))
+            result = subprocess.run([sys.executable, "-B", str(PROJECT/"server/tools/lgz_evidence_package.py"),
+                                     "--server-dir", str(root), "--threads", "1", "--minimap2", shutil.which("minimap2")],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            validate_contract(root)
+            # These display tables are normally written during initial alignment.
+            (root/"metadata/reference_chr_locator.tsv").write_text("reference_chr_name\tfasta_relpath\nchrUn\tdata/reference/ref.fa\n")
+            (root/"metadata/source_seq_n_regions.tsv").write_text("dataset_name\tseq_name\tstart_bp\tend_bp\tlength_bp\nA\tscaf_a\t12001\t12120\t120\n")
+            with (root/"metadata/track_member_orders.tsv").open("a") as fh:
+                fh.write("A\tchrUn\tA\tscaf_a\t1\n")
+            from lgz_app_package import build
+            compact = Path(directory) / "compact"
+            build(root, compact, include_fasta=False)
+            final = json.loads((compact/"metadata/grt_final_path.json").read_text())
+            self.assertCountEqual([r["q0_origin"]["primary_contig"] for r in final["chromosomes"]], [a.contig, b.contig])
+
     def test_numbered_q0_to_q3_matches_legacy_sequence_and_reuses_completed_stages(self):
         from server.tests.test_q0_admission import EvidenceFixture, dna
         from server.tests.test_q0_publication import complete_workspace, run_prepare, PROJECT
