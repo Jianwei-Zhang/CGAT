@@ -14,6 +14,7 @@ except ModuleNotFoundError:
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
+import errno
 import json
 from hashlib import sha256
 import os
@@ -63,7 +64,7 @@ class RegionalWorkLog:
         self._lock = threading.Lock()
         self.counts = dict.fromkeys(("candidates", "frontier_omitted", "dispatched", "chain_started",
                                      "raw_started", "chain_reused", "raw_reused", "projection_reused",
-                                     "projection_built", "projection_only"), 0)
+                                     "projection_built", "projection_only", "target_fasta_built", "target_fasta_shared"), 0)
 
     def add(self, key):
         with self._lock:
@@ -147,6 +148,69 @@ def _write_windows(path, catalog, windows):
             write_wrapped_sequence(writer, sequence, part.interval.start + window.start,
                                    part.interval.start + window.end, uppercase=True)
         return {"size": stream.tell(), "sha256": writer.digest.hexdigest()}
+
+
+class SharedTargetFastas:
+    """Ephemeral read-only targets for grouped queries, never part of evidence identity."""
+    def __init__(self, root, slots):
+        self.root = root
+        self.locks = [threading.Lock() for _ in range(max(1, slots))]
+        self.entries = {}
+        self.setup = threading.Lock()
+        self.directory = None
+        self.disabled = False
+
+    def __enter__(self):
+        return self
+
+    def _directory(self):
+        with self.setup:
+            if self.directory is None:
+                path = _private_directory(self.root, "grt/evidence/q0_prepare/regional/.shared-targets")
+                path.mkdir(exist_ok=True)
+                # Under the workspace lock: discard anchors left by an interrupted job,
+                # even if it used a different -t. Never reuse unverified scratch.
+                for old in path.glob("slot-*.fa"):
+                    old.unlink()
+                self.directory = path
+            return self.directory
+
+    def __exit__(self, *exc):
+        if self.directory is not None:
+            for anchor in self.directory.glob("slot-*.fa"):
+                anchor.unlink()
+            self.directory.rmdir()
+
+    def write(self, path, catalog, windows):
+        # windows are in FASTA order. Exact coordinates plus source identity,
+        # not just target names. A hash collision only evicts a slot.
+        key = tuple((w, catalog.parts[w.segment_id].sequence_sha256) for w in windows)
+        slot = hash(key) % len(self.locks)
+        with self.locks[slot]:
+            if self.disabled:
+                return _write_windows(path, catalog, windows)
+            anchor = self._directory() / f"slot-{slot}.fa"
+            previous = self.entries.get(slot)
+            hit = previous is not None and previous[0] == key
+            if not hit:
+                written = _write_windows(path, catalog, windows)
+                _work_event("target_fasta_built")
+                anchor.unlink(missing_ok=True)
+            try:
+                source, dest = (anchor, path) if hit else (path, anchor)
+                os.link(source, dest)
+            except OSError as exc:
+                if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV, errno.EMLINK):
+                    raise
+                self.disabled = True
+                return _write_windows(path, catalog, windows) if hit else written
+            if hit:
+                _work_event("target_fasta_shared")
+                return previous[1]
+            if os.name == "posix":
+                path.chmod(0o400)
+            self.entries[slot] = key, written
+            return written
 
 
 def target_batches(targets):
@@ -238,9 +302,10 @@ def _fresh_directory(root, relative):
 class _WindowContext(dict):
     # Process-local only. Never persist ownership of scratch files in a receipt.
     materialized = False
+    shared_targets = None
 
 
-def _context(root, catalog, query, targets, tool, preset):
+def _context(root, catalog, query, targets, tool, preset, shared_targets=None):
     windows=[query,*targets];ids=sorted({w.segment_id for w in windows})
     if any(w.segment_id not in catalog.parts or w.segment_length != catalog.parts[w.segment_id].interval.length for w in windows):
         raise Q0EvidenceError("regional window source frame differs")
@@ -263,8 +328,9 @@ def _context(root, catalog, query, targets, tool, preset):
         return relative,_WindowContext(stored)
     if directory.exists():directory=_fresh_directory(root,relative)
     else:directory.mkdir(parents=True)
-    inputs = [{"path": f"{relative}/{name}", **_write_windows(directory/name, catalog, windows)}
-              for name, windows in (("query.fa", [query]), ("target.fa", sorted(targets, key=lambda w: w.window_id)))]
+    target_writer = shared_targets.write if shared_targets is not None else _write_windows
+    inputs = [{"path": relative+"/query.fa", **_write_windows(directory/"query.fa", catalog, [query])},
+              {"path": relative+"/target.fa", **target_writer(directory/"target.fa", catalog, sorted(targets, key=lambda w:w.window_id))}]
     record={"spec":spec,"inputs":inputs,
             "input_fastas_reconstructible_from_bound_windows":True}
     _ops().atomic_write_json(path,record)
@@ -284,7 +350,8 @@ def _ensure_fastas(root,relative,context,catalog,query,targets):
         # bytes. Atomic replacement also keeps old hard links untouched.
         if not getattr(context, "materialized", False) or not path.is_file():
             tmp = path.with_name(path.name + ".tmp-" + uuid.uuid4().hex)
-            written = _write_windows(tmp, catalog, windows)
+            shared = getattr(context, "shared_targets", None) if name == "target" else None
+            written = shared.write(tmp, catalog, windows) if shared is not None else _write_windows(tmp, catalog, windows)
             if {"path": expected["path"], **written} != expected:
                 raise Q0EvidenceError("regenerated window FASTA differs from bound input")
             tmp.replace(path)
@@ -515,7 +582,7 @@ def _resume_regional(root, relative, context_id, query, targets, members, refere
 
 def prepare_regional_mapping(root, catalog, query: QueryWindow, targets: list[TargetWindow], tool: dict,
                              *, reference_bases: int, preset="asm10", threads=2,
-                             address_space_bytes=4*1024**3, policy=CigarWorkPolicy()):
+                             address_space_bytes=4*1024**3, policy=CigarWorkPolicy(), shared_targets=None):
     root=Path(root).resolve(strict=True)
     if threads<1 or query.length>MAX_QUERY_BASES: raise Q0EvidenceError("uncalibrated regional query/resource budget")
     if not targets:
@@ -524,7 +591,8 @@ def prepare_regional_mapping(root, catalog, query: QueryWindow, targets: list[Ta
     # projection/coverage-selection repair without a new alignment.
     context_hint=stable_id("regional-lock",[_window_context(query),[_window_context(w) for w in sorted(targets,key=lambda w:w.window_id)],tool,preset])
     with _lock(_ops().workspace_artifact_path(root, context_hint)):
-        relative,context=_context(root,catalog,query,targets,tool,preset)
+        relative,context=_context(root,catalog,query,targets,tool,preset,shared_targets)
+        context.shared_targets = shared_targets
         context_path=relative+"/context.json";context_identity=_ops().identity(root,context_path)
         if not context.materialized:
             hit,policy=_resume_regional(root,relative,context_identity,query,targets,catalog.parts,reference_bases,policy)

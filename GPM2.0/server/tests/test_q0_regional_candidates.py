@@ -76,6 +76,7 @@ class RegionalCandidatesTests(unittest.TestCase):
         planner=self.plan()
         def frame(root,catalog,q,targets,tool,**kw):
             self.assertEqual(q.segment_id,a)
+            self.assertEqual(kw["shared_targets"] is not None, targets[0].segment_id == c)
             return [(t.segment_id,t.start,t.end) for t in targets]
         for warm in (False,True):
             probe=mock.Mock(return_value={'status':'validated'} if warm else None)

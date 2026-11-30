@@ -11,7 +11,7 @@ from .common import stable_id
 from .q0_catalog import _IntervalUnion, DISCOVERY_REFERENCE_IDENTITY
 from .q0_neighbor_requests import known_neighbors
 from .q0_query_windows import WindowPolicy, plan_query_windows, TargetWindow
-from .q0_regional_mapping import BASE_FLAGS, TARGET_BATCH_POLICY, target_batches, RegionalWorkLog, prepare_regional_mapping
+from .q0_regional_mapping import BASE_FLAGS, TARGET_BATCH_POLICY, target_batches, RegionalWorkLog, SharedTargetFastas, prepare_regional_mapping
 from .q0_frontier_scope import window_touches_frontier
 from .q0_sources import Interval, Q0EvidenceError
 from .q0_regional_execution import ParentRequest, RegionalExecutor, plan_request
@@ -334,8 +334,8 @@ def prepare_candidates(root, catalog, index, requests, observed, complete_tasks,
             report["reused_part_pairs"] += (requested & ~eligible).bit_count()
             if eligible:
                 yield planner.planning_request(key, eligible)
-    with RegionalWorkLog("candidate") as work, execution, execution.mapping(consume) as slots:
-        def dispatch(query, targets, ordinal):
+    with SharedTargetFastas(root, workers) as shared, RegionalWorkLog("candidate") as work, execution, execution.mapping(consume) as slots:
+        def dispatch(query, targets, ordinal, *, shared_batches=None):
             work.add("candidates")
             if skip_self and any(catalog.parts[t.segment_id].source.dataset == catalog.parts[query.segment_id].source.dataset for t in targets):
                 raise Q0EvidenceError("--skip-self conflicts with required regional candidate comparisons")
@@ -348,12 +348,13 @@ def prepare_candidates(root, catalog, index, requests, observed, complete_tasks,
                 return
             report["regional_windows"] += 1
             # Gate the original window, then dispatch every target of an accepted frame.
-            for batch_number, batch in enumerate(target_batches(targets)):
+            for batch_number, batch in enumerate(target_batches(targets) if shared_batches is None else shared_batches):
                 if batch_number:
                     report["target_batch_splits"] += 1
                 slots.submit((*ordinal, batch_number), work.run, prepare_regional_mapping, root, catalog,
                                  query, batch, tool, reference_bases=reference_bases, preset=preset, threads=mapper_threads,
-                                 address_space_bytes=execution.budget.mapper_space)
+                                 address_space_bytes=execution.budget.mapper_space,
+                                 shared_targets=shared if shared_batches is not None else None)
 
         for number, (parent_number, request, (planned,native,reason)) in enumerate(execution.completed(requests()), 1):
             key = request.segment_id
@@ -383,6 +384,7 @@ def prepare_candidates(root, catalog, index, requests, observed, complete_tasks,
             if any(r["reason"] == "target_without_qualified_reference" for r in rows) and probe_whole(group) is None:
                 full_targets = [TargetWindow(k, catalog.parts[k].interval.length, 0, catalog.parts[k].interval.length)
                                 for k in group["target_ids"]]
+                full_batches = list(target_batches(full_targets))
                 unresolved = []
                 for row in rows:
                     key = row["query"]
@@ -392,7 +394,7 @@ def prepare_candidates(root, catalog, index, requests, observed, complete_tasks,
                         continue
                     for i, query in enumerate(windows):
                         report["unanchored_target_windows"] += 1
-                        dispatch(query, full_targets, (parent_order[key], 1, i))
+                        dispatch(query, full_targets, (parent_order[key], 1, i), shared_batches=full_batches)
                 if not unresolved:
                     continue
                 group = {**group, "query_ids": [r["query"] for r in unresolved], "regional_fallback": unresolved}

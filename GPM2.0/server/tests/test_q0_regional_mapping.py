@@ -33,6 +33,55 @@ class RegionalMappingTests(unittest.TestCase):
         return prepare_regional_mapping(self.root,self.catalog,query or self.query,[self.target],self.tool,
                                         reference_bases=5_000_000_000,threads=1,**kwargs)
 
+    def test_shared_targets_keep_independent_exact_results_and_old_thread_resume(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from server.tools.lgz_core import q0_regional_mapping as m
+        queries = [self.query, QueryWindow(self.query.segment_id, 30000, 8600, 12600, ((9100,12100),))]
+        def results(tasks):
+            return [(t, (self.root/t["receipt"]).read_bytes(), (self.root/t["paf"]).read_bytes()) for t in tasks]
+        baseline = results([self.run_mapping(q) for q in queries])
+        self.assertNotEqual(baseline[0][0]["task_id"], baseline[1][0]["task_id"])
+        region = self.root/"grt/evidence/q0_prepare/regional"
+        with m.SharedTargetFastas(self.root, 2) as shared, mock.patch.object(m, "_execute", side_effect=AssertionError("remapped")):
+            warm = [m.prepare_regional_mapping(self.root, self.catalog, q, [self.target], self.tool,
+                    reference_bases=5_000_000_000, threads=8, shared_targets=shared) for q in queries]
+            self.assertEqual(results(warm), baseline)
+            self.assertIsNone(shared.directory)
+        region.rename(self.root/"baseline-regional")
+        log = m.RegionalWorkLog("candidate")
+        with m.SharedTargetFastas(self.root, 2) as shared, ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(log.run, self.run_mapping, q, shared_targets=shared) for q in queries]
+            tasks = [f.result() for f in futures]
+            self.assertEqual(results(tasks), baseline)
+            for t in tasks:
+                verify_regional_task(self.root, t, members=self.catalog.parts)
+        self.assertEqual((log.counts["target_fasta_built"], log.counts["target_fasta_shared"]), (1, 1))
+        self.assertFalse((region/".shared-targets").exists())
+
+    def test_eviction_does_not_change_inflight_file_or_share_different_coordinates(self):
+        from server.tools.lgz_core import q0_regional_mapping as m
+        region = self.root/"grt/evidence/q0_prepare/regional"; region.mkdir(parents=True)
+        stale = region/".shared-targets"; stale.mkdir(); (stale/"slot-0.fa").write_bytes(b"interrupted")
+        other = TargetWindow(self.target.segment_id, self.target.segment_length, self.target.start+1, self.target.end)
+        with m.SharedTargetFastas(self.root, 1) as shared:
+            first = shared.write(self.root/"first", self.catalog, [self.target]); original = (self.root/"first").read_bytes()
+            self.assertEqual(shared.write(self.root/"second", self.catalog, [self.target]), first)
+            self.assertTrue((self.root/"first").samefile(self.root/"second"))
+            self.assertNotEqual(first, shared.write(self.root/"third", self.catalog, [other]))
+            self.assertEqual(original, (self.root/"first").read_bytes())
+            self.assertFalse((self.root/"first").samefile(self.root/"third"))
+        self.assertEqual(original, (self.root/"second").read_bytes()); self.assertFalse(stale.exists())
+
+    def test_unsupported_hardlink_keeps_independent_exact_inputs(self):
+        import errno
+        from server.tools.lgz_core import q0_regional_mapping as m
+        (self.root/"grt/evidence/q0_prepare/regional").mkdir(parents=True)
+        with m.SharedTargetFastas(self.root, 2) as shared, mock.patch.object(os, "link", side_effect=OSError(errno.EXDEV, "no link")) as link:
+            self.assertEqual(shared.write(self.root/"one", self.catalog, [self.target]),
+                             shared.write(self.root/"two", self.catalog, [self.target]))
+            self.assertEqual(link.call_count, 1)
+            self.assertFalse((self.root/"one").samefile(self.root/"two"))
+
     def test_filter_binds_both_native_commands_and_separates_cache(self):
         seen = set()
         for fraction in ("0.005", "0.01"):
