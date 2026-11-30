@@ -60,6 +60,7 @@ END_SEARCH_WINDOW = 2_000
 PROFILE_WINDOW = 5_000
 PROFILE_BIN_BP = 200
 ALIGNMENT_QUERY_WINDOW = 5_000_000
+TERMINAL_REFERENCE_BATCH = mummer_parameters(1)["nucmer"]["batch"]
 MAX_EXTRACT_LENGTH = 5_000_000
 MUMMER_MIN_CLUSTER = 1_000
 MUMMER_MIN_MATCH = 100
@@ -343,13 +344,28 @@ def load_telomere_donors(
     return donor_set, members
 
 
+def terminal_index_span(lengths, batch_size):
+    """Largest adjacent pair of nucmer reference chunks, in frozen FASTA order."""
+    previous = current = peak = 0
+    for length in lengths:
+        # MUMmer 4 reads the whole record (including its one-byte separator)
+        # before testing the batch limit. Each finished chunk has a final sentinel.
+        current += 1 + length
+        if current >= batch_size:
+            current += 1
+            peak = max(peak, previous + current)
+            previous, current = current, 0
+    # FileAligner constructs the next index before releasing the previous one.
+    return max(peak, previous + current + 1) if current else peak
+
+
 def terminal_searches(missing, search, donor_lengths, threads):
     if not missing:
         return
-    # Every process builds a donor index. Charge the entire donor reference for each search.
-    workers = mummer_partition_workers(threads, [sum(donor_lengths.values())] * len(missing), ALIGNMENT_QUERY_WINDOW)
+    index_bp = terminal_index_span(donor_lengths.values(), TERMINAL_REFERENCE_BATCH)
+    workers = mummer_partition_workers(threads, [index_bp] * len(missing), ALIGNMENT_QUERY_WINDOW)
     print(f"LGZ Step3 terminal MUMmer: missing={len(missing)} workers={workers} "
-          f"nucmer_threads=1 thread_budget={execution_threads(threads)}", flush=True)
+          f"nucmer_threads=1 thread_budget={execution_threads(threads)} index_budget_bp={index_bp}", flush=True)
     with ThreadPoolExecutor(workers) if workers > 1 else nullcontext() as pool:
         yield from zip(missing, pool.map(search, missing) if pool else map(search, missing))
 
@@ -463,7 +479,7 @@ def cached_terminal_mummer(
                 str(MUMMER_MIN_CLUSTER),
                 "-l",
                 str(MUMMER_MIN_MATCH),
-                "--batch=500000000",
+                f"--batch={TERMINAL_REFERENCE_BATCH}",
                 "-t",
                 "1",  # One query record; independent ends share the CPU budget.
                 "-p",

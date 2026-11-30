@@ -228,7 +228,7 @@
         "tools/lgz_prepare_inputs.py": "0bd9bb4cb109a5177474b4de33bf06656030fd67acc261496e7bcc7b19f8214f",
         "tools/lgz_step1.py": "04cf6c3b93f03246a187f326244e729d4bf2110b9dd484938fc638fb75a572ac",
         "tools/lgz_step2.py": "9b3695ad775901b423d97ec39dab8b22b347df8a0513b5aa3adb004812a5978d",
-        "tools/lgz_step3.py": "f0eaf231272f9219191012183812a9e825f6eeeb0d22430cb2d0c4f39dbb668d",
+        "tools/lgz_step3.py": "b2c9e390f5082a2db5127323585c6b3c32cdeda45753e2085471ba42c531e36d",
         "tools/lgz_telomere_finalize.py": "c2230936fdbbe836acd0940c1de646ca703d38bac7b77a1e6596dda0ade81dfe",
         "tools/manual_genome.py": "9be3641343bc029ce7350f5f32947b89b8a2e30943395aa73d653d541b269900",
         "tools/manual_snapshot.py": "9dd8f44f20e0388af41ab2d03aebf92ef3deeeced29223f3950a7bc2b1ad0fa5",

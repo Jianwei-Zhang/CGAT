@@ -34,7 +34,29 @@ class TerminalBatchTests(unittest.TestCase):
         with patch.object(st, "mummer_partition_workers", return_value=2) as budget:
             self.assertEqual(list(st.terminal_searches(ends, search, {"a": 30, "b": 90}, 2)),
                              list(zip(ends, map(str.lower, ends))))
-            budget.assert_called_once_with(2, [120]*4, st.ALIGNMENT_QUERY_WINDOW)
+            budget.assert_called_once_with(2, [123]*4, st.ALIGNMENT_QUERY_WINDOW)
+
+    def test_index_budget_preserves_whole_records_and_adjacent_chunk_peak(self):
+        span = st.terminal_index_span
+        self.assertEqual(span([], 10), 0)
+        self.assertEqual(span([30], 10), 32)  # Never split an oversized donor.
+        self.assertEqual(span([4, 4, 7], 10), 20)  # Exact boundary, short tail: 11 + 9.
+        self.assertEqual(span([30, 9, 9, 35], 10), 48)  # Last two, not two largest.
+        self.assertEqual(span([8, 8, 9, 1], 10), 30)  # First chunk overshoots: 19 + 11.
+
+    def test_solanum_sized_chunks_allow_three_searches_not_one(self):
+        # One synthetic record per observed chunk; no genome data needed.
+        lengths = [n - 2 for n in (511119543, 624160360, 510238386, 547788841, 332778060)]
+        span = st.terminal_index_span(lengths, st.TERMINAL_REFERENCE_BATCH)
+        self.assertEqual(span, 1135279903)
+        def slots(reference, room):
+            return st.mummer_partition_workers(3, [reference]*3, st.ALIGNMENT_QUERY_WINDOW,
+                                               available_memory=room << 30)
+        with patch.object(os, "sched_getaffinity", return_value={0, 1, 2}, create=True), \
+                patch.dict(os.environ, {"GPM_RUN_THREADS": "3"}):
+            self.assertEqual(slots(sum(lengths), 149), 1)
+            self.assertEqual(slots(span, 149), 3)
+            self.assertEqual(slots(span, 0), 1)
 
     def mapper(self, cmd, cwd, *logs):
         target, sequence = st.read_fasta(Path(cmd[-2]))[0]
