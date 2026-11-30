@@ -8,8 +8,9 @@ import multiprocessing
 import os
 from pathlib import Path
 import sys
+import time
 
-from . import q0_regional_execution as resources
+from . import job_headroom, q0_regional_execution as resources
 
 try:
     from long_cigar_recovery.ordinary_resource_grant import cgroup_envelopes
@@ -60,28 +61,40 @@ class FreezeWorkers:
         if not self.discovered:
             self.limit = resources.execution_memory_limit(self.threads, discover=True)
             self.in_job = resources._donau_job_id(Path('/proc')) is not None or any(
-                k in os.environ for k in ('SLURM_JOB_ID', 'LSB_JOBID', 'PBS_JOBID', 'JOB_ID'))
+                k in os.environ for k in ('CCS_JOB_ID', 'GPM_JOB_MEMORY_PROBE', 'SLURM_JOB_ID', 'LSB_JOBID', 'PBS_JOBID', 'JOB_ID'))
             self.discovered = True
         cpu = min(count, self.threads, len(os.sched_getaffinity(0)))
         envelopes, reason = cgroup_envelopes()
         rss, swap = _owner_memory()
-        bounds = [r['available_bytes'] for r in envelopes]
-        if self.limit is not None:
-            bounds.append(self.limit - rss)
-        if not self.in_job:
-            bounds.extend(int(row.split()[1]) * 1024 for row in Path('/proc/meminfo').read_text().splitlines()
-                          if row.startswith('MemAvailable:'))
-        if not bounds or (self.in_job and reason == 'cgroup_memory_envelope_unavailable_or_ambiguous'):
+        room, source = job_headroom.live_headroom(envelopes, reason)
+        if room is None and not self.in_job:
+            room = job_headroom.host_available()
+            source = 'host'
+        if room is None:
             self.memory_reason = 'unknown_headroom'
             return 1
-        room = min(bounds)
+        if self.limit is not None:
+            room = min(room, max(0, self.limit - rss))
         lanes, reserve = fork_lanes(cpu, room, rss, swap, self.immutable_bytes, self.scratch_bytes)
-        self.memory_reason = f'headroom_mib={room >> 20} worker_reserve_mib={reserve >> 20}'
+        self.memory_reason = f'memory_source={source} headroom_mib={room >> 20} worker_reserve_mib={reserve >> 20}'
         return lanes
 
     def ordered(self, keys, evaluate, log, label, *, fork_window=nullcontext):
         lanes = self.lanes(len(keys))
         it = iter(enumerate(keys))
+        if self.memory_reason == 'unknown_headroom':
+            log(f"{label}: parts={len(keys)} cpu_budget={self.threads} lanes=1 unknown_headroom; will retry")
+            retry_at = time.monotonic() + job_headroom.RETRY_SECONDS
+            for index, key in it:
+                yield evaluate(key)
+                remaining = len(keys) - index - 1
+                if remaining > 1 and time.monotonic() >= retry_at:
+                    lanes = self.lanes(remaining)
+                    if self.memory_reason != 'unknown_headroom':
+                        break
+                    retry_at = time.monotonic() + job_headroom.RETRY_SECONDS
+            else:
+                return
         # The owner consumes and reduces results, and takes a share of the CPU
         # work itself. This leaves at most -t - 1 additional compute processes.
         def submit(item):

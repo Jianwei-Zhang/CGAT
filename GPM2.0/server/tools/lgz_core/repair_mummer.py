@@ -16,6 +16,8 @@ except ModuleNotFoundError:  # Imported through server.tools.
     from ..run_resources import execution_threads
 
 from .repair_common import *
+from . import job_headroom
+from threading import Condition
 
 
 MUMMER_LOG_NAMES = [
@@ -105,6 +107,17 @@ class MummerExecution:
     cancel_event: Event
     cache_locks: dict[Path, object] = field(default_factory=dict, init=False, repr=False)
     cache_locks_guard: object = field(default_factory=Lock, init=False, repr=False)
+
+    recovery: RecoveringAdmission | None = None
+
+    @property
+    def admitted_workers(self):
+        return self.recovery.limit if self.recovery else self.workers
+
+    def submit(self, fn, *args):
+        if self.recovery is not None:
+            return self.pool.submit(self.recovery.run, 'partition', fn, *args)
+        return self.pool.submit(fn, *args)
 
     def cache_lock(self, directory: Path):
         # Screen records intentionally omit chromosome names. Equal windows in
@@ -365,27 +378,41 @@ def step1_screen_partition_relevant(
 
 def mummer_available_memory() -> tuple[int | None, str]:
     """Live additional bytes available to this job, never node RAM alone."""
-    envelopes, reason = cgroup_envelopes()
-    limits = [(row["available_bytes"], row["source"]) for row in envelopes]
-    # Optional launcher-owned executable; not a CLI option or a persisted budget.
-    probe = os.environ.get("GPM_JOB_MEMORY_PROBE")
-    if probe and os.path.isabs(probe):
+    return job_headroom.live_headroom(*cgroup_envelopes())
+
+
+class RecoveringAdmission:
+    """Only used after an unknown first sample. Waiting callers share one retry clock."""
+    def __init__(self, admit):
+        self.admit = admit
+        self.limit = 1
+        self.active = {'chromosome': 0, 'partition': 0}
+        self.changed = Condition()
+        self.retry_at = time.monotonic() + job_headroom.RETRY_SECONDS
+
+    def run(self, kind, fn, *args):
+        with self.changed:
+            while self.active[kind] >= self.limit:
+                timeout = None
+                if self.retry_at is not None:
+                    timeout = self.retry_at - time.monotonic()
+                    if timeout <= 0:
+                        room, source = mummer_available_memory()
+                        if room is not None:
+                            self.limit = self.admit(room, source)
+                            self.retry_at = None
+                            self.changed.notify_all()
+                        else:
+                            self.retry_at = time.monotonic() + job_headroom.RETRY_SECONDS
+                        continue
+                self.changed.wait(timeout)
+            self.active[kind] += 1
         try:
-            raw = subprocess.check_output([probe], timeout=5, stderr=subprocess.DEVNULL).strip()
-            if raw.isdigit() and len(raw) <= 20:
-                limits.append((int(raw), "launcher"))
-        except (OSError, subprocess.SubprocessError):
-            pass
-    if not limits:
-        return None, "launcher_unavailable" if probe else (reason or "none")
-    try:
-        for line in Path("/proc/meminfo").read_text().splitlines():
-            if line.startswith("MemAvailable:"):
-                limits.append((int(line.split()[1]) * 1024, "host_cap"))
-                break
-    except (OSError, ValueError, IndexError):
-        pass
-    return min(limits)
+            return fn(*args)
+        finally:
+            with self.changed:
+                self.active[kind] -= 1
+                self.changed.notify_all()
 
 
 def mummer_partition_workers(
@@ -394,9 +421,13 @@ def mummer_partition_workers(
 ) -> int:
     if not partition_sizes:
         return 1
+    sample = mummer_available_memory() if available_memory is None else (available_memory, "supplied")
+    return _partition_admission(threads, partition_sizes, query_size, *sample)
+
+
+def _partition_admission(threads, partition_sizes, query_size, available, source):
     cpu_count = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
     budget = min(execution_threads(threads), cpu_count)
-    available, source = (mummer_available_memory() if available_memory is None else (available_memory, "supplied"))
     # Admission estimate, not a hard RSS guarantee; keep the existing 30% reserve.
     per_job = max(512 * 1024**2, 32 * max(partition_sizes) + 4 * query_size)
     memory_workers = max(1, available * 7 // (10 * per_job)) if available is not None else 1
@@ -721,7 +752,7 @@ def screen_mummer_partitions(
     (screen_root / "query.fa").write_bytes(query_payload)
     q_version = "q0" if stage == "step1" else "q1"
     gaps = gap_objects(chromosome, q_version, q_sequence)
-    workers = execution.workers if execution is not None else mummer_partition_workers(
+    workers = execution.admitted_workers if execution is not None else mummer_partition_workers(
         threads,
         [sum(len(sequence) for _name, sequence in part) for part in target_partitions],
         sum(len(sequence) for _name, sequence in query_records),
@@ -738,7 +769,7 @@ def screen_mummer_partitions(
     futures = {}
     try:
         futures = {
-            pool.submit(
+            (execution or pool).submit(
                 cached_mummer_screen_partition,
                 server_dir,
                 screen_root,
@@ -999,7 +1030,7 @@ def cached_mummer_chromosome(
                 for tool_name in ("nucmer", "delta_filter", "show_coords")
                 for suffix in ("command.txt", "stdout.log", "stderr.log")
             }
-            workers = execution.workers if execution is not None else mummer_partition_workers(
+            workers = execution.admitted_workers if execution is not None else mummer_partition_workers(
                 threads,
                 [
                     sum(len(seq) for _name, seq in target_partitions[index - 1])
@@ -1018,7 +1049,7 @@ def cached_mummer_chromosome(
             query_sha256 = sha256_bytes(query_payload)
             try:
                 futures = {
-                    pool.submit(
+                    (execution or pool).submit(
                         cached_mummer_partition, server_dir, temporary, stage, chromosome,
                         index, len(target_partitions), target_partitions[index - 1], query_sha256,
                         len(q_sequence), target_kind, members_by_record, donor_lengths,
@@ -1226,21 +1257,36 @@ def collect_mummer(
         )
         manifest = mummer_partition_manifest(target_partitions)
         input_seconds = time.monotonic() - input_started
-        workers = mummer_partition_workers(
-            threads,
-            [sum(len(seq) for _name, seq in part) for part in target_partitions] * len(chromosome_order),
-            max(len(records[chromosome]) for chromosome in chromosome_order),
-        )
+        sizes = [sum(len(seq) for _name, seq in part) for part in target_partitions] * len(chromosome_order)
+        query_size = max(len(records[chromosome]) for chromosome in chromosome_order)
+        def admit(room, source):
+            return _partition_admission(threads, sizes, query_size, room, source)
+
+        room, source = mummer_available_memory()
+        workers = admit(room, source)
+        capacity = workers
+        recovery = None
+        if room is None:
+            cpu = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
+            capacity = min(execution_threads(threads), len(sizes), cpu)
+            if capacity > 1:
+                def recovered(room, source):
+                    count = admit(room, source)
+                    print(f"LGZ {stage} execution: profile=optimized shared_workers={count} "
+                          f"memory_source={source} recovered=true", flush=True)
+                    return count
+                recovery = RecoveringAdmission(recovered)
         print(f"LGZ {stage} execution: profile=optimized shared_workers={workers} "
               f"chromosomes={len(chromosome_order)} order=largest-target-first", flush=True)
         cancel_event = Event()
         # Separate coordinators never execute nucmer. Only this shared pool does;
         # screen and full-query jobs together cannot exceed the global budget.
-        with ThreadPoolExecutor(max_workers=workers) as pool:
+        with ThreadPoolExecutor(max_workers=capacity) as pool:
             execution = MummerExecution(donor_records, target_partitions, manifest,
-                                        inputs, pool, workers, cancel_event)
-            with ThreadPoolExecutor(max_workers=min(len(chromosome_order), workers)) as coordinators:
-                futures = {coordinators.submit(align, chromosome): chromosome
+                                        inputs, pool, workers, cancel_event, recovery)
+            with ThreadPoolExecutor(max_workers=min(len(chromosome_order), capacity)) as coordinators:
+                futures = {(coordinators.submit(recovery.run, "chromosome", align, chromosome) if recovery
+                            else coordinators.submit(align, chromosome)): chromosome
                            for chromosome in chromosome_order}
                 try:
                     for future in as_completed(futures):

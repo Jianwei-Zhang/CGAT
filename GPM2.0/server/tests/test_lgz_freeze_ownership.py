@@ -26,16 +26,38 @@ class FreezeTests(unittest.TestCase):
     def test_scheduler_uses_remaining_group_room_and_never_borrows_node_ram(self):
         scheduler = cpu.FreezeWorkers(32)
         scheduler.discovered, scheduler.in_job = True, True
-        with patch.object(cpu, '_owner_memory', return_value=(20 << 30, 0)), \
+        with patch.object(cpu.job_headroom, 'host_available', return_value=200 << 30), \
+                patch.object(cpu.job_headroom, 'scheduler_headroom', return_value=(None, 'unknown')) as probe, \
+                patch.object(cpu, '_owner_memory', return_value=(20 << 30, 0)), \
                 patch.object(cpu.os, 'sched_getaffinity', return_value=set(range(32))):
             scheduler.immutable_bytes = 18 << 30
             with patch.object(cpu, 'cgroup_envelopes', return_value=([], 'no_visible_finite_cgroup_memory_limit')):
                 self.assertEqual(scheduler.lanes(32), 1)
             scheduler.limit = 128 << 30
-            with patch.object(cpu, 'cgroup_envelopes', return_value=([{'available_bytes': 1 << 30}], None)):
+            with patch.object(cpu, 'cgroup_envelopes', return_value=([{'source': 'cgroup_v2', 'available_bytes': 1 << 30}], None)):
                 self.assertEqual(scheduler.lanes(32), 1)
-            with patch.object(cpu, 'cgroup_envelopes', return_value=([{'available_bytes': 40 << 30}], None)):
+            with patch.object(cpu, 'cgroup_envelopes', return_value=([{'source': 'cgroup_v2', 'available_bytes': 40 << 30}], None)):
                 self.assertEqual(scheduler.lanes(32), 15)
+
+            with patch.object(cpu, 'cgroup_envelopes', return_value=([], 'cgroup_memory_envelope_unavailable_or_ambiguous')):
+                self.assertEqual(scheduler.lanes(32), 1)  # The allocation alone is not free memory.
+                probe.return_value = 40 << 30, 'donau'
+                self.assertEqual(scheduler.lanes(32), 15)
+                self.assertIn('memory_source=donau', scheduler.memory_reason)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'fork worker')
+    def test_late_memory_resumes_remaining_keys_in_order(self):
+        worker = cpu.FreezeWorkers(3)
+        samples = iter([(1, 'unknown_headroom'), (3, 'memory_source=donau')])
+        def lanes(_count):
+            count, worker.memory_reason = next(samples)
+            return count
+        log = []
+        with patch.object(worker, 'lanes', side_effect=lanes), patch.object(cpu.job_headroom, 'RETRY_SECONDS', 0):
+            rows = list(worker.ordered(list(range(8)), lambda k: (k, os.getpid()), log.append, 'screen'))
+        self.assertEqual([k for k, _ in rows], list(range(8)))
+        self.assertEqual(rows[0][1], os.getpid())
+        self.assertGreater(len({pid for _, pid in rows}), 1)
 
     def test_publish_never_visits_or_replaces_upstream_in_either_layout(self):
         for numbered in (False, True):

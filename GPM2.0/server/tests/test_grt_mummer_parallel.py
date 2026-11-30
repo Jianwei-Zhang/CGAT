@@ -31,6 +31,33 @@ class MummerJobMemoryTests(unittest.TestCase):
                 (group / "memory.usage_in_bytes").unlink()
                 self.assertIsNone(engine.mummer_available_memory()[0])
 
+    def test_native_donau_headroom_without_launcher_uses_own_job_usage(self):
+        import getpass
+        import socket
+        provider = engine.job_headroom
+        node = socket.gethostname()
+        usage = {'execNode': node, 'memReal': 4096}
+        group = {'resAlloc': {'cpu': 32, 'mem': 196608}, 'resLimit': {'mem': 163840},
+                 'nodeResUsages': [usage]}
+        job = {'jobId': '123', 'state': 'RUNNING', 'taskExecNodesCount': 1,
+               'taskExecNodes': node, 'user': getpass.getuser(), 'resGroups': [group]}
+        with patch.dict(os.environ, {'GPM_JOB_MEMORY_PROBE': ''}), \
+                patch.object(provider.resources, '_donau_job_id', return_value='123') as job_id, \
+                patch.object(provider.subprocess, 'check_output', side_effect=lambda *a, **k:
+                             json.dumps({'data': {'successData': [job]}})) as read:
+            self.assertEqual(provider.scheduler_headroom(), (156 << 30, 'donau'))
+            usage['memReal'] = 0  # No accounting sample yet, not an empty job.
+            self.assertIsNone(provider.scheduler_headroom()[0])
+            usage.update(memReal=8192, execNode='wrong-node')
+            self.assertIsNone(provider.scheduler_headroom()[0])
+            usage['execNode'] = node
+            job['jobId'] = '456'
+            self.assertIsNone(provider.scheduler_headroom()[0])
+            job_id.return_value = None
+            read.reset_mock()
+            self.assertIsNone(provider.scheduler_headroom()[0])
+            read.assert_not_called()
+
     def test_launcher_reads_live_bytes_and_clamps_to_cgroup(self):
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "job headroom"; value = Path(tmp) / "bytes"
@@ -448,6 +475,21 @@ while not Path({str(self.root)!r}, 'started-' + other).exists():
         self.collect_alignment("optimized", label="repaired-input")
         self.assertEqual(len(self.calls()), before)
         self.assertEqual(paths[0].read_bytes(), engine.fasta_bytes(self.records))
+
+    def test_late_job_sample_expands_live_pool_without_replaying_partitions(self):
+        self.memory_probe.side_effect = [(None, 'launcher_unavailable'), (4 << 30, 'donau')]
+        with patch.object(engine.job_headroom, 'RETRY_SECONDS', 0.03):
+            rows, _, tasks = self.collect_alignment('optimized', threads=3)
+        calls = self.calls()
+        self.assertEqual(len([e for _, e, _ in calls if e == 'start']), 6)
+        active = peak = 0
+        for _, event, _ in sorted(calls, key=lambda row: row[2]):
+            active += 1 if event == 'start' else -1
+            peak = max(peak, active)
+        self.assertIn(peak, (2, 3))
+        self.assertEqual([r['chr'] for r in tasks], ['Chr01', 'Chr02'])
+        self.assertEqual([r['chr'] for r in rows], ['Chr01'] * 3 + ['Chr02'] * 3)
+        self.assertEqual(self.memory_probe.call_count, 2)
 
     def test_optimized_execution_matches_baseline_without_new_numerical_keys(self):
         baseline, _, _ = self.collect_alignment("baseline", label="baseline")
