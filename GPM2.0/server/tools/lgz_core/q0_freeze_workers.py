@@ -37,6 +37,17 @@ def fork_lanes(cpu, room, rss, swap, immutable_bytes, scratch_bytes=0):
     return min(cpu, 1 + max(0, room) * 7 // (10 * reserve)), reserve
 
 
+def _single_task_owner():
+    # A joined reporter or executor thread can remain in /proc until its
+    # kernel teardown finishes. Retry briefly; never fork on a timeout.
+    for attempt in range(6):
+        if len(os.listdir('/proc/self/task')) == 1:
+            return True
+        if attempt < 5:
+            time.sleep(0.005)
+    return False
+
+
 def _initialize(evaluate):
     global _evaluate
     _evaluate = evaluate
@@ -111,7 +122,7 @@ class FreezeWorkers:
                 with fork_window():
                     # Never fork a multi-threaded owner. ProcessPoolExecutor with
                     # the fork context launches all workers at its first submit.
-                    if len(os.listdir('/proc/self/task')) == 1:
+                    if _single_task_owner():
                         pool = ProcessPoolExecutor(lanes - 1, mp_context=multiprocessing.get_context('fork'),
                                                    initializer=_initialize, initargs=(evaluate,))
                         pending = deque(map(submit, islice(it, 2 * lanes)))

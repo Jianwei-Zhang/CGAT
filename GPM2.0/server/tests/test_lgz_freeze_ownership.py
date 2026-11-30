@@ -59,6 +59,20 @@ class FreezeTests(unittest.TestCase):
         self.assertEqual(rows[0][1], os.getpid())
         self.assertGreater(len({pid for _, pid in rows}), 1)
 
+    def test_fork_check_rechecks_exiting_tasks_but_never_forks_a_busy_owner(self):
+        with patch.object(cpu.os, 'listdir', side_effect=[['owner', 'exiting'], ['owner']]), \
+                patch.object(cpu.time, 'sleep') as wait:
+            self.assertTrue(cpu._single_task_owner())
+            wait.assert_called_once()
+        scheduler = cpu.FreezeWorkers(2)
+        log = []
+        with patch.object(scheduler, 'lanes', return_value=2), \
+                patch.object(cpu.os, 'listdir', return_value=['owner', 'busy']), \
+                patch.object(cpu.time, 'sleep'), patch.object(cpu, 'ProcessPoolExecutor') as pool:
+            self.assertEqual(list(scheduler.ordered([1, 2], lambda k: k, log.append, 'probe')), [1, 2])
+            pool.assert_not_called()
+        self.assertIn('lanes=1 multithreaded_owner', log[0])
+
     def test_publish_never_visits_or_replaces_upstream_in_either_layout(self):
         for numbered in (False, True):
             for abort in (False, True):
