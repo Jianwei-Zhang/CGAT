@@ -16,6 +16,8 @@ from functools import lru_cache
 import math
 from operator import attrgetter
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from .q0_pair_store import PairEvidence, PairStore
 from contextlib import contextmanager
 from . import q0_freeze_workers
 from threading import Event, Lock, Thread
@@ -67,7 +69,7 @@ class EvidenceInput:
     parts: dict[str, SourceSegment]
     reference_lengths: dict[str, int]
     reference_hits: dict[SourceKey, list[PafAlignment]]
-    pair_links: tuple[PairLink, ...]
+    pair_links: tuple[PairLink, ...] | PairStore
     original_adjacencies: tuple[OriginalAdjacency, ...]
     evidence: Mapping[str, dict]
     input_fingerprint: str
@@ -133,7 +135,7 @@ def _project(source: Interval, target: Interval, strand: str, interval: Interval
     return Interval(target.end - (interval.end - source.start), target.end - (interval.start - source.start))
 
 
-def load_evidence_input(root: Path, *, _draft=None) -> EvidenceInput:
+def load_evidence_input(root: Path, *, _draft=None, pair_store=None, progress=lambda _: None) -> EvidenceInput:
     root = root.resolve()
     def verified():
         return load_verified_evidence(root) if _draft is None else load_verified_evidence(root, _draft=_draft)
@@ -169,7 +171,17 @@ def load_evidence_input(root: Path, *, _draft=None) -> EvidenceInput:
             != sorted(catalog["original_connections"], key=lambda e: e["adjacency_id"])):
         raise Q0EvidenceError("q0 catalog source geometry differs from original FASTAs")
     threshold = 'threshold' in manifest['policy'].get('decision_frontier', {})
+    def load_progress(message):
+        from .q0_regional_execution import resource
+        import sys
+        if resource and sys.platform.startswith('linux'):
+            message += f" owner_peak_mib={resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024}"
+        progress(message)
+
     stored, links, reference_hits = {}, [], defaultdict(list)
+    if pair_store is not None:
+        links = pair_store
+        load_progress(f"Q0 evidence loaded source geometry: sources={len(sources)} parts={len(parts)}")
     if threshold:
         from .q0_retained_hits import EvidenceRows, RetainedHit
         keys = {(s.dataset, s.contig): s for s in sources}
@@ -186,6 +198,8 @@ def load_evidence_input(root: Path, *, _draft=None) -> EvidenceInput:
                 hit = RetainedHit.from_validated(hit, source.contig, ref_names[hit.target_name])
             reference_hits[source].append(hit)
             stored[hit.evidence_id] = hit if threshold else evidence_ref(hit)
+    if pair_store is not None:
+        load_progress(f"Q0 reference alignments loaded: records={len(stored)}")
     for descriptor in catalog["base_alignments"]:
         query, target = descriptor["query_dataset"], descriptor["target_dataset"]
         for hit in read_paf(artifact_path(root, descriptor["paf"]), query_lengths={k: len(v) for k, v in by_dataset[query].items()},
@@ -196,7 +210,10 @@ def load_evidence_input(root: Path, *, _draft=None) -> EvidenceInput:
             else:
                 q, t = SourceKey(query, hit.query_name), SourceKey(target, hit.target_name)
             links.append(PairLink(hit, q, t))
-            stored[hit.evidence_id] = hit if threshold else evidence_ref(hit)
+            if pair_store is None:
+                stored[hit.evidence_id] = hit if threshold else evidence_ref(hit)
+        if pair_store is not None:
+            load_progress(f"Q0 base pair evidence: {descriptor['paf']} cumulative_links={len(links)}")
     visited = set()
     for task in catalog["supplementary_alignments"]:
         if task["paf"] in visited:
@@ -208,7 +225,14 @@ def load_evidence_input(root: Path, *, _draft=None) -> EvidenceInput:
             if threshold:
                 hit = RetainedHit.from_validated(hit, query.segment_id, target.segment_id)
             links.append(PairLink(hit, query.source, target.source, query.interval.start, target.interval.start))
-            stored[hit.evidence_id] = hit if threshold else evidence_ref(hit)
+            if pair_store is None:
+                stored[hit.evidence_id] = hit if threshold else evidence_ref(hit)
+        if pair_store is not None and len(visited) % 128 == 0:
+            load_progress(f"Q0 supplement evidence: files={len(visited)} cumulative_links={len(links)}")
+    if pair_store is not None:
+        pair_store.seal()
+        evidence = PairEvidence(pair_store, evidence)
+        load_progress(f"Q0 pair evidence indexed: links={len(links)} source_pairs={len(pair_store.groups)}")
     for key, row in catalog["evidence"].items():
         if evidence.get(key) != row:
             raise Q0EvidenceError("q0 catalog evidence record differs from the bound PAF")
@@ -223,7 +247,7 @@ def load_evidence_input(root: Path, *, _draft=None) -> EvidenceInput:
                                 stable_id("threshold-search", catalog["supplement_scope"]))
     if manifest != verified():
         raise Q0EvidenceError("q0 evidence changed during admission loading")
-    return EvidenceInput(sources, parts, lengths, dict(reference_hits), tuple(links), tuple(adjacencies),
+    return EvidenceInput(sources, parts, lengths, dict(reference_hits), pair_store if pair_store is not None else tuple(links), tuple(adjacencies),
                          evidence, manifest["input_fingerprint"], catalog, ready_id, binding, manifest, datasets[0]["dataset_name"])
 
 
@@ -430,6 +454,8 @@ def _placement(part, chromosome, strand, interval, anchors, reference_blocks, ev
 
 def _pair_neighbors(links):
     """Share one encounter-ordered link list between the two source directions."""
+    if isinstance(links, PairStore):
+        return links.neighbors
     neighbors = defaultdict(dict)
     for link in links:
         a, b = link.query_source, link.target_source
@@ -1192,6 +1218,8 @@ def _admit_placements(data, policy, path_policy, quality_pass, screen_threads, p
 
 
 def _links_for_path_graphs(placements, links):
+    if isinstance(links, PairStore):
+        return links.for_graphs(placements)
     # A graph's lookup and coverage model only consume pairs where both
     # endpoints have a placement on its chromosome. Keep all such records in
     # original order (including conflicts and same-source non-overlap links).
@@ -1435,13 +1463,18 @@ def selector_identity() -> str:
 
 
 def build_q0(root: Path, *, progress: Callable[[str], None] = _quiet, screen_threads: int = 1, **kwargs) -> Construction:
+    from contextlib import closing
+    with TemporaryDirectory(prefix='.q0-pairs-', dir=root) as scratch, closing(PairStore(Path(scratch).resolve() / 'pairs.db')) as store:
+        return _build_q0(root, store, progress, screen_threads, kwargs)
+
+
+def _build_q0(root, store, progress, screen_threads, kwargs):
     before = selector_identity()
     progress("loading Q0 alignment evidence")
-    data = load_evidence_input(root)
-    from .q0_retained_hits import EvidenceRows
+    data = load_evidence_input(root, pair_store=store, progress=progress)
     # The bounded worker packets support retained hits. The legacy full loader uses
     # unpacked alignments; do not set up pools whose packets would all fall back.
-    budget = screen_threads if q0_freeze_workers.current.get() is not None or isinstance(data.evidence, EvidenceRows) else 1
+    budget = screen_threads if q0_freeze_workers.current.get() is not None or data.threshold_scope is not None else 1
     progress(f"Q0 placement thread budget={budget}")
     from .q0_selection_cache import load as load_selection
     accepted = load_selection(root, data.verified_manifest, data) if data.verified_manifest is not None else None
