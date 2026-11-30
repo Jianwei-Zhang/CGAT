@@ -61,7 +61,7 @@ bash "$SERVER/run.sh" \
 ### 2. 在 GPM2.0 桌面端复核与编辑（Windows / macOS）
 
 1. 从 [CGAT 在线下载页](https://riceome.hzau.edu.cn/cgat/zh/downloads)（免 GitHub 直连）或 [GitHub Releases](https://github.com/Jianwei-Zhang/CGAT/releases) 下载对应架构的桌面端安装包（`win-x86`、`win-arm64`、`mac-arm64`、`mac-x86`）。
-2. 导入 `gpm_server.tar.gz`、`gpm_server.light.tar.gz` 或官方演示包 `test_data.zip`。
+2. 导入 `gpm_server.tar.gz`、`gpm_server.light.tar.gz` 或官方演示包 `1_MH63.light.tar.gz`。
 3. 在 **Preview** 中浏览各染色体来源与缺口分布，进入 **Assembly** 与 **Subview** 核对共线性证据，在 **Final Path** 中编辑路径并导出 PNG、TSV、日志或 FASTA。
 
 ### 3. 使用 DEGAP2.0 进行长读段补洞与端粒延伸（按需）

@@ -268,7 +268,7 @@ The package preserves the primary and auxiliary dataset roles established during
 
 | Workspace View | Purpose |
 | --- | --- |
-| **1. Project & Datasets** | Import Full/Light archives or `test_data.zip`, manage local workspaces, inspect per-dataset sequence counts, total lengths, N50, and N90, and check automatic/manual **Refinement** status. |
+| **1. Project & Datasets** | Import Full/Light archives or `1_MH63.light.tar.gz`, manage local workspaces, inspect per-dataset sequence counts, total lengths, N50, and N90, and check automatic/manual **Refinement** status. |
 | **2. Preview** | Inspect chromosome-level Final Path source contributions and remaining gaps at a glance before entering a chromosome workspace. |
 | **3. Assembly & Subview** | Examine chromosome-wide collinearity ribbons, filter alignments, manipulate contig cards, and zoom in on local pairwise evidence in Subview. |
 | **4. Final Path & Export** | Reorder, flip, or insert contig slices and gaps (with per-chromosome baseline restore and Final Path Log contribution summary), queue and export **Refinement Tasks** (`refinement_tasks.zip` for current chromosome or all queued project loci, paired with `refine.py`) or **Legacy DEGAP-JOBS (scripts)**, or export PNG, TSV, LOG, AGP, and FASTA files. |

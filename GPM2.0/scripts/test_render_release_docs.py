@@ -127,7 +127,8 @@ class ReleaseDocsTests(unittest.TestCase):
                 for locale in ("en", "zh"):
                     content = release[locale]
                     self.assertLess(content.index("### Server"), content.index("### App"))
-                    self.assertIn("`test_data.zip`", content)
+                    example = "1_MH63.light.tar.gz" if tuple(map(int, path.stem[1:].split("."))) >= (2, 0, 22) else "test_data.zip"
+                    self.assertIn(f"`{example}`", content)
                     self.assertIn(content, body)
                     self.assertIn(content, pages[f"{locale}/changelog/{path.stem}.md"])
 

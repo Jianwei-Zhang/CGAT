@@ -61,7 +61,7 @@ This produces `gpm_server.tar.gz` (Full package), `gpm_server.light.tar.gz` (Lig
 ### 2. Inspect and Edit in GPM2.0 Desktop (Windows / macOS)
 
 1. Download the installer for your platform (`win-x86`, `win-arm64`, `mac-arm64`, or `mac-x86`) from [CGAT Downloads](https://riceome.hzau.edu.cn/cgat/downloads) or [GitHub Releases](https://github.com/Jianwei-Zhang/CGAT/releases).
-2. Import `gpm_server.tar.gz`, `gpm_server.light.tar.gz`, or the precomputed demo package `test_data.zip`.
+2. Import `gpm_server.tar.gz`, `gpm_server.light.tar.gz`, or the precomputed demo package `1_MH63.light.tar.gz`.
 3. Review chromosome sources in **Preview**, inspect collinearity evidence in **Assembly** and **Subview**, edit the **Final Path**, and export PNG, TSV, LOG, or FASTA files.
 
 ### 3. Fill Gaps or Extend Telomeres with DEGAP2.0 (Optional)

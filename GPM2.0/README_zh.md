@@ -255,7 +255,7 @@ xattr -dr com.apple.quarantine /Applications/GPM2.0.app
 
 | 工作区模块 | 功能说明 |
 | --- | --- |
-| **1. 项目导入、数据集表与精修** | 导入 Full / Light 交付包或 `test_data.zip`，管理本地工作区，汇总查看参考、主/辅组装及派生数据集的序列数、总长度、N50 与 N90，并查看自动/手动 **精修** 状态。 |
+| **1. 项目导入、数据集表与精修** | 导入 Full / Light 交付包或 `1_MH63.light.tar.gz`，管理本地工作区，汇总查看参考、主/辅组装及派生数据集的序列数、总长度、N50 与 N90，并查看自动/手动 **精修** 状态。 |
 | **2. Preview（来源总览）** | 全局浏览各染色体 Final Path 的来源数据集分布与剩余 Gap 位置，快速定位待复核染色体。 |
 | **3. Assembly 与 Subview** | 在染色体尺度检查共线性比对色带、调整筛选条件、移动/翻转/隐藏/镜像 contig，并在 Subview 中放大核对局部成对比对与锚点证据。 |
 | **4. Final Path 编辑与导出** | 编辑染色体片段顺序与方向（支持按染色体一键恢复服务端预计算基线及 Final Path 日志贡献表），按当前染色体或本项目全部已选范围登记并**导出精修任务**（`refinement_tasks.zip`，配合 `refine.py`）或**旧版 DEGAP-JOBS（脚本包）**，或导出 PNG、TSV、日志、AGP 与 FASTA。 |
