@@ -133,13 +133,28 @@ class _BoundaryLimit(CoverageBoundaryLimit):
                          f"largest_component_cuts={max(sizes, default=0)}")
 
 
+class _RequiredSpans:
+    """Containment in each source's sorted, disjoint (already merged) domains."""
+
+    def __init__(self, required):
+        self.by_source = {source: (tuple(iv.start for iv in spans), spans)
+                          for source, spans in required.items()}
+
+    def contains(self, source, span):
+        starts, domains = self.by_source.get(source, ((), ()))
+        # Only the last domain starting at or before this span can cover it.
+        i = bisect_right(starts, span.start) - 1
+        return i >= 0 and span.end <= domains[i].end
+
+
 def _close_cuts(required, maps, limit, *, fewer_seeds_than=None, progress=None):
     points = {key: {p for i in value for p in (i.start, i.end)} for key, value in required.items()}
     incident = defaultdict(list)
+    domains = _RequiredSpans(required)
     for r in maps:
         for source, interval, other, dest in ((r.left_source, r.left, r.right_source, r.right),
                                                (r.right_source, r.right, r.left_source, r.left)):
-            if source not in required or not any(i.contains(interval) for i in required[source]):
+            if not domains.contains(source, interval):
                 raise Q0EvidenceError("homology relation escapes required source intervals")
             points[source].update((interval.start, interval.end))
             incident[source].append((interval, other, dest, r.reverse))
@@ -287,9 +302,10 @@ def preliminary_ambiguity(required, relations, *, maximum_boundaries=None, progr
     # Validate even rows skipped by the affine proof or excluded from the final
     # model. Required intervals were normalized by PathGraph. Within a mapped
     # span no required interval can introduce an interior seed of its own.
+    domains = _RequiredSpans(required)
     for r in relations:
         for source, span in ((r.left_source, r.left), (r.right_source, r.right)):
-            if not any(i.contains(span) for i in required.get(source, ())):
+            if not domains.contains(source, span):
                 raise Q0EvidenceError("homology relation escapes required source intervals")
     islands = _relation_islands(relations)
     if progress:

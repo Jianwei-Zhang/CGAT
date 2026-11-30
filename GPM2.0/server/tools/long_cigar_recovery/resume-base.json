@@ -173,7 +173,7 @@
         "tools/lgz_core/q0_catalog.py": "19015affe1ebf01c4e768db5619b67d89e944b1adcdd38bb12adf0ed850a9f69",
         "tools/lgz_core/q0_cigar_policy.py": "0f775fc27db8d9ca1f28dec551aacd75a74783ad0946740dc97d033443265f20",
         "tools/lgz_core/q0_collinear.py": "051b5f428ed4429e2b59dd55c79dfce98ae649aba31249b7205019d3054f225f",
-        "tools/lgz_core/q0_coverage.py": "8b3a5917b7a4418f69354fb32476fdd156bf999baa13d2aa51b190f8155eb77a",
+        "tools/lgz_core/q0_coverage.py": "8b7a1f638f83634f6f4b8eaf8b947cb074e85384c653a5205859b78fe10e2d26",
         "tools/lgz_core/q0_freeze_workers.py": "524568a42c8ebc2c0ad7acc1fd11dca238701b956b9e272c50e7273964144202",
         "tools/lgz_core/q0_frontier_scope.py": "b14651d0f801cced74ebd0c023a3679d55ff42b77a62386cb814002c945b447f",
         "tools/lgz_core/q0_interval_index.py": "f5c5d7d3b49e71edc637535fda0a6d66f8ac50f718dbd454ea08557efa462e18",

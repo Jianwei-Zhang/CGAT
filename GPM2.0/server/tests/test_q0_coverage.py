@@ -3,13 +3,32 @@ from __future__ import annotations
 import random
 import unittest
 
-from server.tools.lgz_core.q0_coverage import CoverageModel, Equivalence, preliminary_ambiguity
+from server.tools.lgz_core.q0_coverage import CoverageModel, Equivalence, _RequiredSpans, preliminary_ambiguity
 from server.tools.lgz_core.q0_sources import Interval, Q0EvidenceError, SourceKey
 
 
 class CoverageEquivalenceTests(unittest.TestCase):
     def setUp(self):
         self.a, self.b, self.c = [SourceKey(name, name) for name in "abc"]
+
+    def test_index_matches_scan_including_gaps_and_boundaries(self):
+        required = {self.a: (Interval(3, 6), Interval(8, 12), Interval(15, 16)), self.b: ()}
+        index = _RequiredSpans(required)
+        for source in (self.a, self.b, self.c):
+            for start in range(19):
+                for end in range(start + 1, 20):
+                    span = Interval(start, end)
+                    self.assertEqual(index.contains(source, span),
+                                     any(iv.contains(span) for iv in required.get(source, ())))
+
+    def test_cross_gap_relation_is_rejected_in_both_coverage_paths(self):
+        required = {self.a: (Interval(1, 5), Interval(6, 12)), self.b: (Interval(0, 20),)}
+        for reverse in (False, True):
+            row = Equivalence(self.b, Interval(0, 3), self.a, Interval(4, 7), reverse, 'cross-gap')
+            for build in (preliminary_ambiguity, CoverageModel):
+                for compact in (False, True):
+                    with self.assertRaisesRegex(Q0EvidenceError, 'escapes required'):
+                        build(required, [row], compact_first=compact)
 
     def test_island_proof_matches_global_ambiguity_on_mixed_domains(self):
         rng = random.Random(301193)
