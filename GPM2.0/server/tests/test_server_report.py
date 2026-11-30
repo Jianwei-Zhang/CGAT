@@ -26,6 +26,27 @@ import test_run_all_runner as runner_fixture
 
 
 class ServerReportTests(unittest.TestCase):
+    def test_live_diagnostics_are_linked_without_hashing(self):
+        from report_inventory import pickup
+        from workspace_layout import WorkspaceLayout
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            layout = WorkspaceLayout(root, 1)
+            (root / "logs").mkdir()
+            for name in ("run_all.log", "status.tsv"):
+                (root / "logs" / name).write_text("active\n")
+            for verify in (False, True):
+                with self.subTest(verify=verify), patch("report_inventory.sha256_file", side_effect=AssertionError):
+                    rows = [r for r in pickup(layout, None, [], verify) if r["category"] == "diagnostics"]
+                    self.assertEqual(len(rows), 2)
+                    for row in rows:
+                        self.assertEqual(row["status"], "observed")
+                        self.assertTrue(row["href"])
+                        self.assertEqual(row["size_bytes"], 7)
+                        self.assertIsNone(row["sha256"])
+                        self.assertIsNone(row["checksum_source"])
+
     def test_gap_legend_uses_the_same_hatching_as_path_segments(self):
         source = (TOOLS / "render_server_report.py").read_text()
         legend = re.search(r"\.legend-dot\.gap\{([^}]+)\}", source).group(1)

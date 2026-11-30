@@ -302,7 +302,7 @@
         "tools/render_terminal_story.py": "ad8fe043db1f0ce102165b9f6359751e1b62560dee5f1464721db98ded483fd5",
         "tools/report_final_story.py": "138a9c06c26a90b1e17af86bb7bbf6dc8777c0087ba396cdc15dc23d9dd4f3f2",
         "tools/report_gap_story.py": "d80f95b168d7e206370a7b86a688ba242da420aaba0b0f766b2ce4b311792c74",
-        "tools/report_inventory.py": "ed658f605d33b90037be8adfc9e4f2b37796cdc6ebc001c5a280e350b93cf30e",
+        "tools/report_inventory.py": "90f92a8183bc25f6e78c461dd1fd319207f7fced1feebf1b928fe296c8cbe9c7",
         "tools/report_lgz_data.py": "b8c3787dafd61ebc55fa1ee127f7dd24a24defcb5b17fa4b0f7024b6f7f73382",
         "tools/report_manual_story.py": "95411e4a083efa625ac439eb1b71c732bbc13704f142de911d050d521d0528d9",
         "tools/report_overview_data.py": "2bcb2f2bee1ac8e46257fe0119a0069bfe4ba1ed80fc8a166273e3de77b4ca3d",

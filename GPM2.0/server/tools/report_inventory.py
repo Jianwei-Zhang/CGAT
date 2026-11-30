@@ -186,7 +186,9 @@ def pickup(layout, batch, manual, verify_content):
         href = file_href(root, rel) if rel else None
         exists = href is not None
         actual_size = (root / rel).stat().st_size if exists else None
-        sha = sha256_file(root / rel) if exists and (verify_content or small) else expected if exists else None
+        # Runner diagnostics remain writable while this report is generated.
+        hash_content = exists and category != "diagnostics" and (verify_content or small)
+        sha = sha256_file(root / rel) if hash_content else expected if exists else None
         valid = bool(
             exists
             and expected
@@ -221,7 +223,7 @@ def pickup(layout, batch, manual, verify_content):
                 sha256=sha,
                 sha256_short=sha[:12] if sha else None,
                 publication_verified=valid,
-                checksum_source="content" if exists and (verify_content or small) else "receipt" if sha else None,
+                checksum_source="content" if hash_content else "receipt" if sha else None,
             )
         )
 
@@ -350,5 +352,5 @@ def pickup(layout, batch, manual, verify_content):
             committed=m["publication_verified"],
         )
     for key, logical in [("runner_log", "logs/run_all.log"), ("run_status", "logs/status.tsv")]:
-        add("diagnostics", key, layout.relative(logical), small=True)
+        add("diagnostics", key, layout.relative(logical))
     return rows
