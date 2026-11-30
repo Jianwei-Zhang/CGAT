@@ -12,6 +12,24 @@ from server.tools.grt_core import repair_mummer as engine
 from server.tools.grt_core.repair_structural import _step2_anchor_pairs
 
 
+class MummerJobMemoryTests(unittest.TestCase):
+    def test_worker_admission_uses_remaining_job_memory_on_v1(self):
+        # Host free RAM does not give a worker permission to use the whole node.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); proc = root / "proc"; mount = root / "memory"
+            (proc / "self").mkdir(parents=True); group = mount / "job"; group.mkdir(parents=True)
+            (proc / "self/cgroup").write_text("10:memory:/job\n")
+            (proc / "self/mountinfo").write_text(f"43 31 0:40 / {mount} rw - cgroup cgroup rw,memory\n")
+            (group / "memory.limit_in_bytes").write_text(str(160 << 30))
+            (group / "memory.usage_in_bytes").write_text(str(159 << 30))
+            read = engine.cgroup_envelopes
+            with patch.object(engine, "cgroup_envelopes", side_effect=lambda: read(proc=proc)):
+                self.assertLessEqual(engine.mummer_available_memory(), 1 << 30)
+                self.assertEqual(engine.mummer_partition_workers(32, [1_000_000]*32, 40_000_000), 1)
+                (group / "memory.usage_in_bytes").unlink()
+                self.assertEqual(engine.mummer_available_memory(), 0)
+
+
 class MummerParallelTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()

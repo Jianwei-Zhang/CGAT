@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 try:
+    from long_cigar_recovery.ordinary_resource_grant import cgroup_envelopes
     from workspace_layout import workspace_join
 except ModuleNotFoundError:
+    from ..long_cigar_recovery.ordinary_resource_grant import cgroup_envelopes
     from ..workspace_layout import workspace_join
 
 
@@ -372,28 +374,13 @@ def mummer_available_memory() -> int:
         available = int(values["MemAvailable"].split()[0]) * 1024
     except (OSError, KeyError, ValueError):
         pass
-    try:
-        # The visible root covers containers; the relative group covers hosts
-        # with nested systemd limits. Include every visible ancestor limit.
-        relative = next(
-            line.split(":", 2)[2]
-            for line in Path("/proc/self/cgroup").read_text().splitlines()
-            if line.startswith("0::")
-        )
-        root = Path("/sys/fs/cgroup")
-        group = workspace_join(root, relative.lstrip("/"))
-        groups = [root, *[p for p in [group, *group.parents] if root in p.parents]]
-        for path in groups:
-            try:
-                limit = int((path / "memory.max").read_text().strip())
-                current = int((path / "memory.current").read_text().strip())
-                remaining = max(0, limit - current)
-                available = min(available, remaining) if available is not None else remaining
-            except (OSError, ValueError):
-                continue
-    except (OSError, StopIteration):
-        pass
-    return available if available is not None else 0
+    envelopes, reason = cgroup_envelopes()
+    if reason == "cgroup_memory_envelope_unavailable_or_ambiguous":
+        return 0  # Unknown job headroom: admit one worker, not a node-sized pool.
+    limits = [row["available_bytes"] for row in envelopes]
+    if available is not None:
+        limits.append(available)
+    return min(limits, default=0)
 
 
 
