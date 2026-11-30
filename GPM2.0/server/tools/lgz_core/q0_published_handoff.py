@@ -13,8 +13,13 @@ def producer_digest(name, digest):
     if name == 'q0_preparation.py' and digest == '1c8efd0bd21284e26835783db2384db9afadcba5d0c4ee57565d0a88fb5a0358':
         return '3de3acc5fc0afecf63962d87d2c6d91f04704ba50b8c0aafc0b354fce7bca7df'
     # Only Step 20 opts into the new worker dispatcher; Step 19 is unchanged.
-    if name == "q0_admission.py" and digest == "bdc966a066abf479433693e487e877c820ba3395ea0f1211ad2f37b323ea4328":
+    if name == "q0_admission.py" and digest in (
+            "bdc966a066abf479433693e487e877c820ba3395ea0f1211ad2f37b323ea4328",
+            "53027815435e2f3109bd4edf4a8beac46ea0518a8709ac9537d6a05a455eec3e"):
         return "be4328a929c39ad1911394d5d4d8c6c0f6f239f788ed04f6cf3b7488963231a4"
+    # Shared qualification kernel; Step 19 still uses a fresh context per call.
+    if name == "q0_paths.py" and digest == "d638a13f56b8a6ae6beebb2da716a2ebea3e8330de92b9ff8c3a8f207b8daaa5":
+        return "e2f196a09b29d9f16377a6732cb58678e994f79fddbef2b52921ab77d84120ff"
     return digest
 
 

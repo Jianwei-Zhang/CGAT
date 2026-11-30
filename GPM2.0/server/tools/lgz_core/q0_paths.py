@@ -328,6 +328,21 @@ def _incident_placement_pairs(lefts, rights, links):
     return tuple((lefts[i], rights[j]) for i, j in sorted(found))
 
 
+class SourcePairEvidence:
+    """One source pair and policy; keep every eligible competitor on both axes."""
+
+    def __init__(self, links, policy):
+        self.minimum = policy.minimum_anchor_bp
+        self.links = tuple(link for link in links if link.hit.matches / link.hit.block_length >= policy.minimum_pair_identity)
+        self._axes = {}
+
+    def axes(self, left, right):
+        key = left, right
+        if key not in self._axes:
+            self._axes[key] = _competing_axes(self.links, left, right, self.minimum)
+        return self._axes[key]
+
+
 def qualify_pair_blocks(left: Placement, right: Placement, links: Iterable[PairLink], policy: PathPolicy,
                         *, require_supported: bool = True) -> tuple[tuple[Block, str], ...]:
     """Retain coordinate-unique blocks; all observed loci compete, even outside
@@ -335,12 +350,15 @@ def qualify_pair_blocks(left: Placement, right: Placement, links: Iterable[PairL
     require_supported=False only proposes anchors to the admission layer; it is
     not an authorization to edit or to bypass that layer's sequence checks.
     """
-    links = tuple(link for link in links if link.hit.matches / link.hit.block_length >= policy.minimum_pair_identity)
+    return _qualify_pair_blocks(left, right, SourcePairEvidence(links, policy), require_supported)
+
+
+def _qualify_pair_blocks(left, right, evidence, require_supported):
     result = []
     axes = None
-    minimum = policy.minimum_anchor_bp
+    minimum = evidence.minimum
     reverse = left.orientation != right.orientation
-    for link in links:
+    for link in evidence.links:
         blocks = pair_blocks(link, left, right)
         if not blocks or any(not reference_consistent(block, left, right) for block in blocks):
             continue
@@ -350,12 +368,12 @@ def qualify_pair_blocks(left: Placement, right: Placement, links: Iterable[PairL
                 supported.append(block.left)
                 continue
             supported.extend(_anchor_supported(block, left, right))
-        if _size(supported) < policy.minimum_anchor_bp:
+        if _size(supported) < minimum:
             continue
         for block in blocks:
             if block.left.length >= minimum:
                 if axes is None:
-                    axes = _competing_axes(links, left.source, right.source, minimum)
+                    axes = evidence.axes(left.source, right.source)
                 left_global = left.source_interval(block.left)
                 right_global = right.source_interval(block.right)
                 mapping = _paired_map(reverse, left_global, right_global)

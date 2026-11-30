@@ -1121,17 +1121,22 @@ def _admit_placements(data, policy, path_policy, quality_pass, screen_threads, p
     additions = defaultdict(list)
     addition_ids = defaultdict(set)
     placed_list = sorted(accepted.values(), key=lambda p: p.placement_id)
-    placed_neighbors = _PlacementNeighbors(placed_list, pair_neighbors)
-    for i, left in enumerate(phases.items("extend localized anchors", placed_list)):
-        for right, links in placed_neighbors.for_source(left.source, after=i):
-            if left.chromosome != right.chromosome:
-                continue
-            for block, evidence_id in qualify_pair_blocks(left, right, links, path_policy, require_supported=False):
-                for placement, interval in ((left, left.source_interval(block.left)), (right, right.source_interval(block.right))):
-                    part = data.parts[placement.segment_id]
-                    clean = clean_intervals(part, (interval,))
-                    additions[placement.placement_id].extend(clean)
-                    addition_ids[placement.placement_id].add(evidence_id)
+    if scheduler is not None:
+        from .q0_anchor_extensions import collect_extensions
+        additions, addition_ids = collect_extensions(placed_list, pair_neighbors, path_policy,
+            lambda p, iv: clean_intervals(data.parts[p.segment_id], (iv,)), scheduler, phases, screen_progress)
+    else:
+        placed_neighbors = _PlacementNeighbors(placed_list, pair_neighbors)
+        for i, left in enumerate(phases.items("extend localized anchors", placed_list)):
+            for right, links in placed_neighbors.for_source(left.source, after=i):
+                if left.chromosome != right.chromosome:
+                    continue
+                for block, evidence_id in qualify_pair_blocks(left, right, links, path_policy, require_supported=False):
+                    for placement, interval in ((left, left.source_interval(block.left)), (right, right.source_interval(block.right))):
+                        part = data.parts[placement.segment_id]
+                        clean = clean_intervals(part, (interval,))
+                        additions[placement.placement_id].extend(clean)
+                        addition_ids[placement.placement_id].add(evidence_id)
     for key, intervals in phases.items("merge anchor extensions", additions.items()):
         p = accepted[key]
         accepted[key] = replace(p, anchor_intervals=merged_intervals((*p.anchor_intervals, *intervals)),

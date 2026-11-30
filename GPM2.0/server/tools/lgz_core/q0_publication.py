@@ -34,6 +34,7 @@ FREEZE_SCHEMA = "lgz_q0_donor_freeze_v2"
 def publication_identity():
     return stable_id("q0-publication", [selector_identity(), sha256_file(Path(__file__)),
                                       sha256_file(Path(__file__).with_name("q0_freeze_workers.py")),
+                                      sha256_file(Path(__file__).with_name("q0_anchor_extensions.py")),
                                       sha256_file(Path(__file__).with_name("stage_replay.py")),
                                       sha256_file(Path(__file__).with_name("q0_published_handoff.py")),
                                       sha256_file(Path(__file__).parent.parent / "lgz_prepare_inputs.py")])

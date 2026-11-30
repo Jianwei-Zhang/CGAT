@@ -97,7 +97,7 @@ class FreezeTests(unittest.TestCase):
                 self.assertEqual(len({pid for _, pid in replies}), 2)
                 got = adm.construct_q0(data, screen_threads=2, progress=log.append)
             self.assertEqual(got, expected)
-            for label in ('reference screen:', 'placement pair work round=1:'):
+            for label in ('reference screen:', 'placement pair work round=1:', 'anchor extension batches:'):
                 self.assertTrue(any(label in row and 'lanes=2' in row for row in log), log)
 
     def test_scoped_step19_identity_changes_for_unreviewed_edits(self):
