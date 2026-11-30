@@ -31,11 +31,13 @@ from pathlib import Path
 
 try:
     from lgz_contract import ContractError, validate_contract
+    from lgz_display_schedule import ordered_display_map, reservation
     from lgz_core.contract.validation_pass import DEFER_ENV, READY
     from lgz_core import *
     from lgz_core.common import *
 except ModuleNotFoundError:  # Imported as server.tools.grt_evidence_package.
     from .lgz_contract import ContractError, validate_contract
+    from .lgz_display_schedule import ordered_display_map, reservation
     from .lgz_core.contract.validation_pass import DEFER_ENV, READY
     from .lgz_core import *
     from .lgz_core.common import *
@@ -480,6 +482,7 @@ def run_display_minimap(
     run_dir: Path,
     target_records: list[tuple[str, str]],
     query_record: tuple[str, str],
+    *, mapper_threads: int | None = None,
 ) -> tuple[Path, Path, Path]:
     run_dir.mkdir(parents=True, exist_ok=True)
     target_path = run_dir / "target.fa"
@@ -525,7 +528,7 @@ def run_display_minimap(
             cached = False
     if not cached:
         # Preserve the prepared command in the historical cache identity.
-        command[command.index("-t") + 1] = str(execution_threads(threads))
+        command[command.index("-t") + 1] = str(execution_threads(threads) if mapper_threads is None else mapper_threads)
         (run_dir / "command.txt").write_text(shlex.join(command) + "\n", encoding="utf-8", newline="")
         with (run_dir / "stdout.log").open("w", encoding="utf-8") as stdout_handle, (
             run_dir / "stderr.log"
@@ -552,77 +555,81 @@ def run_display_minimap(
     return query_path, target_path, result_path
 
 
-def supplemental_display_evidence(
-    server_dir: Path,
-    card: dict[str, object],
-    source_sequence: str,
-    dataset_rows: list[dict[str, str]],
-    visible: dict[tuple[str, str], list[tuple[str, str]]],
-    minimap: dict[str, str],
-    threads: int,
-) -> list[dict[str, object]]:
-    card_dir = stable_id("card", card["source_card_key"], 20)
-    results: list[dict[str, object]] = []
-    for dataset_row in dataset_rows:
-        target_dataset = dataset_row["dataset_name"]
-        target_records = [
-            (name, sequence)
-            for name, sequence in visible.get((str(card["target_chr"]), target_dataset), [])
-            if (target_dataset, name) != (card["dataset_name"], card["contig_name"])
-        ]
-        if not target_records:
+def supplemental_rows_by_card(server_dir, cards, sources, dataset_rows, visible, minimap, threads):
+    jobs = []
+    for card in cards:
+        if card["placement_mode"] == "normal":
             continue
-        run_dir = workspace_join(server_dir, f"grt/evidence/display/by_card/{card_dir}/{target_dataset}")
-        query_path, target_path, paf_path = run_display_minimap(
-            minimap,
-            threads,
-            run_dir,
-            target_records,
-            (str(card["contig_name"]), source_sequence),
-        )
-        parameters = {
-            "provenance": "grt_supplement",
-            "role": "display_pairwise",
-            "target_dataset": target_dataset,
-            "target_members": [name for name, _sequence in target_records],
-        }
-        evidence_id = stable_id(
-            "grt-display-supplement",
-            [card["source_card_key"], target_dataset, sha256_file(paf_path)],
-            24,
-        )
-        results.append(
-            {
-                "evidence_id": evidence_id,
-                "stage": "display_pairwise",
-                "evidence_type": "grt_usage_display_pairwise",
-                "status": "accepted",
-                "q_version": "",
-                "q_source_sha256": "",
-                "query_artifact_relpath": relative(server_dir, query_path),
-                "query_sha256": sha256_file(query_path),
-                "donor_set_id": "",
-                "target_artifact_relpath": relative(server_dir, target_path),
-                "target_sha256": sha256_file(target_path),
-                "source_dataset": card["dataset_name"],
-                "source_contig": card["contig_name"],
-                "source_start": 1,
-                "source_end": len(source_sequence),
-                "orientation": card["orientation"],
-                "target_chr": card["target_chr"],
-                "target_start": "",
-                "target_end": "",
-                "tool": "minimap2",
-                "tool_version": minimap["version"],
-                "preset": DISPLAY_PRESET,
-                "parameters_json": canonical_json(parameters),
-                "raw_artifact_relpath": relative(server_dir, paf_path),
-                "raw_artifact_sha256": sha256_file(paf_path),
-                "coordinate_system": "paf_0_based_half_open",
-                "projection_status": "native",
-            }
-        )
-    return results
+        source_key = (card["dataset_name"], card["contig_name"])
+        for dataset_row in dataset_rows:
+            dataset = dataset_row["dataset_name"]
+            targets = [(name, seq) for name, seq in visible.get((card["target_chr"], dataset), ())
+                       if (dataset, name) != source_key]
+            if targets:
+                jobs.append((card, sources[source_key], dataset, targets))
+
+    def cost(job):
+        return reservation(len(job[1]), sum(len(seq) for _, seq in job[3]))
+
+    def run(job):
+        return supplemental_pair(server_dir, minimap, threads, *job)
+
+    by_card = defaultdict(list)
+    for job, row in zip(jobs, ordered_display_map(jobs, cost, run, execution_threads(threads))):
+        by_card[job[0]["source_card_key"]].append(row)
+    return by_card
+
+
+def supplemental_pair(server_dir, minimap, threads, card, source_sequence, target_dataset, target_records):
+    card_dir = stable_id("card", card["source_card_key"], 20)
+    run_dir = workspace_join(server_dir, f"grt/evidence/display/by_card/{card_dir}/{target_dataset}")
+    query_path, target_path, paf_path = run_display_minimap(
+        minimap,
+        threads,
+        run_dir,
+        target_records,
+        (str(card["contig_name"]), source_sequence), mapper_threads=1,
+    )
+    parameters = {
+        "provenance": "grt_supplement",
+        "role": "display_pairwise",
+        "target_dataset": target_dataset,
+        "target_members": [name for name, _sequence in target_records],
+    }
+    evidence_id = stable_id(
+        "grt-display-supplement",
+        [card["source_card_key"], target_dataset, sha256_file(paf_path)],
+        24,
+    )
+    return {
+        "evidence_id": evidence_id,
+        "stage": "display_pairwise",
+        "evidence_type": "grt_usage_display_pairwise",
+        "status": "accepted",
+        "q_version": "",
+        "q_source_sha256": "",
+        "query_artifact_relpath": relative(server_dir, query_path),
+        "query_sha256": sha256_file(query_path),
+        "donor_set_id": "",
+        "target_artifact_relpath": relative(server_dir, target_path),
+        "target_sha256": sha256_file(target_path),
+        "source_dataset": card["dataset_name"],
+        "source_contig": card["contig_name"],
+        "source_start": 1,
+        "source_end": len(source_sequence),
+        "orientation": card["orientation"],
+        "target_chr": card["target_chr"],
+        "target_start": "",
+        "target_end": "",
+        "tool": "minimap2",
+        "tool_version": minimap["version"],
+        "preset": DISPLAY_PRESET,
+        "parameters_json": canonical_json(parameters),
+        "raw_artifact_relpath": relative(server_dir, paf_path),
+        "raw_artifact_sha256": sha256_file(paf_path),
+        "coordinate_system": "paf_0_based_half_open",
+        "projection_status": "native",
+    }
 
 
 def visible_members(
@@ -740,6 +747,7 @@ def execute(args: argparse.Namespace) -> None:
         for card in cards
     )
     minimap = {**executable_identity(args.minimap2), **project_policy(server_dir)} if needs_supplement else None
+    supplements = supplemental_rows_by_card(server_dir, cards, sources, dataset_rows, visible, minimap, args.threads)
     output_cards: list[dict[str, object]] = []
     for card in cards:
         source_key = (str(card["dataset_name"]), str(card["contig_name"]))
@@ -771,16 +779,7 @@ def execute(args: argparse.Namespace) -> None:
             )
         else:
             anchor = evidence_anchor
-            assert minimap is not None
-            pairwise_rows = supplemental_display_evidence(
-                server_dir,
-                card,
-                source_sequence,
-                dataset_rows,
-                visible,
-                minimap,
-                args.threads,
-            )
+            pairwise_rows = supplements[card["source_card_key"]]
         if not pairwise_rows and (q0_lineage is None or display_peer_keys(card, assignments, cards)):
             fail(
                 f"used source {card['source_card_key']} has no display-pairwise target; "

@@ -45,6 +45,7 @@ LGZ_ENTRYPOINTS = {
     "tools/lgz_compat.py",
     "tools/lgz_contract.py",
     "tools/lgz_display_evidence.py",
+    "tools/lgz_display_schedule.py",
     "tools/lgz_evidence_package.py",
     "tools/lgz_prepare_inputs.py",
     "tools/lgz_prepare_evidence.py",
