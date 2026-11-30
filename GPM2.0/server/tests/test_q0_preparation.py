@@ -25,6 +25,58 @@ from server.tools.lgz_core.q0_preparation import MANIFEST, prepare_evidence, loa
 run_orchestration = sys.modules[_q0_prep._file_identity.__module__]
 
 
+class Q0PublicationInventoryTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        (self.root / "catalog.json").write_text("{}")
+        (self.root / "empty.paf").write_bytes(b"")
+        (self.root / "mapped.paf").write_bytes(b"mapped")
+        shared = identity(self.root, "empty.paf")
+        self.write_receipt("a.json", [shared])
+        self.write_receipt("b.json", [shared, identity(self.root, "mapped.paf")])
+        self.tasks = [{"receipt": r} for r in ("b.json", "a.json", "a.json")]
+
+    def write_receipt(self, name, rows):
+        (self.root / name).write_text(json.dumps({"outputs": rows}))
+
+    def publish(self, threads):
+        return _q0_prep._publication_outputs(self.root, "catalog.json", self.tasks, threads)
+
+    def test_same_sorted_manifest_as_serial_identities_one_read_per_receipt(self):
+        expected = [identity(self.root, k) for k in ("a.json", "b.json", "catalog.json", "empty.paf", "mapped.paf")]
+        for threads in (1, 4):
+            seen = []
+            read = Path.read_bytes
+            def observe(path):
+                seen.append(path.name)
+                return read(path)
+            with mock.patch.object(Path, "read_bytes", observe), mock.patch.object(
+                    _q0_prep, "_path_identity", wraps=_q0_prep._path_identity) as bind:
+                self.assertEqual(self.publish(threads), expected)
+            self.assertCountEqual(seen, ["a.json", "b.json"])
+            self.assertCountEqual([c.args[1] for c in bind.call_args_list], ["catalog.json", "empty.paf", "mapped.paf"])
+
+    def test_conflicting_shared_output_rejected(self):
+        row = dict(identity(self.root, "empty.paf"), size=1)
+        self.write_receipt("a.json", [row])
+        with self.assertRaisesRegex(Q0EvidenceError, "conflicting supplementary"):
+            self.publish(4)
+
+    def test_replaced_receipt_after_collection_is_not_admitted(self):
+        def on_progress(*args, **kwargs):
+            if "inventory_elapsed" in args[0]:
+                self.write_receipt("b.json", [])
+        with mock.patch("builtins.print", side_effect=on_progress), self.assertRaisesRegex(
+                Q0EvidenceError, "receipt changed before publication"):
+            self.publish(4)
+
+    def test_no_tasks_still_binds_catalog(self):
+        self.tasks = []
+        self.assertEqual(self.publish(4), [identity(self.root, "catalog.json")])
+
+
 class Q0ArtifactIdentityTests(unittest.TestCase):
     def test_receipt_label_and_byte_identity_with_one_signature_pair(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -16,7 +16,10 @@ try:
 except ModuleNotFoundError:
     from ..project_minimap import project_policy, mapping_flags
 
-from collections import defaultdict
+from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+from itertools import islice
 from contextlib import nullcontext, closing
 import csv
 import inspect
@@ -37,7 +40,8 @@ from .q0_catalog import (CATALOG_SCHEMA, CandidateCatalog, DISCOVERY_REFERENCE_I
 from .q0_regional_discovery import REGIONAL_POLICY, LocalReferenceCache, enabled as regional_enabled, observe_part_hits, prepare_partial
 from .q0_regional_candidates import CANDIDATE_POLICY, CandidatePlan, CompletedNativeScopes, prepare_candidates
 from .q0_cigar_policy import WEAK_GLOBAL_SEED_POLICY, weak_global_seed_scope
-from .q0_published_handoff import consumer_for, producer_digest
+from .q0_published_handoff import consumer_for
+from .q0_producer_compat import producer_digest
 from .q0_sources import Q0EvidenceError, SourceKey
 from .q0_scope_policy import (AUTO_SCOPE, FULL_SCOPE, PROOF_REPAIR_SCOPE, AutoScopePolicy, ScopeDecision,
                               ScopeWorkload, decide_scope)
@@ -100,7 +104,10 @@ _IDENTITY_HAS_WITHIN = 'within' in inspect.signature(_file_identity).parameters
 
 
 def identity(root: Path, relative: str) -> dict:
-    path = workspace_artifact_path(root, relative)
+    return _path_identity(root, relative, workspace_artifact_path(root, relative))
+
+
+def _path_identity(root, relative, path):
     try:
         if _IDENTITY_HAS_WITHIN:
             bound = _file_identity(path, within=root)
@@ -128,6 +135,86 @@ def json_file(path: Path) -> dict:
     if not isinstance(value, dict):
         raise Q0EvidenceError(f"q0 JSON must be an object: {path}")
     return value
+
+
+def _publication_outputs(root, catalog_name, tasks, threads):
+    # These are independent reads inside the same locked workspace. Resolve its
+    # layout once, not once per output (over a million times on some projects).
+    layout = WorkspaceLayout.detect(root)
+    receipts = sorted({task["receipt"] for task in tasks})
+    declared = {catalog_name: None}
+    stamps = {}
+
+    def receipt_stamp(path):
+        try:
+            return file_signature(path)
+        except OrchestrationContractError as exc:
+            raise Q0EvidenceError(f"cannot bind supplementary receipt: {path}") from exc
+
+    def read_receipt(relative):
+        path = layout.path(_artifact_member(relative))
+        before = receipt_stamp(path)
+        if not Path(before[0]).is_relative_to(root):
+            raise Q0EvidenceError(f"q0 artifact escapes workspace: {relative}")
+        data = Path(before[0]).read_bytes()
+        if receipt_stamp(path) != before:
+            raise Q0EvidenceError(f"supplementary receipt changed during publication: {relative}")
+        row = {"path": relative, "size": len(data), "sha256": sha256(data).hexdigest()}
+        try:
+            outputs = json.loads(data)["outputs"]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise Q0EvidenceError(f"invalid supplementary receipt: {relative}") from exc
+        return row, before, outputs
+
+    def check(relative):
+        path = layout.path(_artifact_member(relative))
+        expected = declared[relative]
+        if relative in stamps:
+            if receipt_stamp(path) != stamps[relative]:
+                raise Q0EvidenceError(f"supplementary receipt changed before publication: {relative}")
+            return expected
+        actual = _path_identity(root, relative, path)
+        if expected is not None and actual != expected:
+            raise Q0EvidenceError(f"completed supplementary output changed before publication: {relative}")
+        return actual if expected is None else expected
+
+    def declare(row):
+        path = row["path"]
+        previous = declared.get(path)
+        if previous is not None and previous != row:
+            raise Q0EvidenceError(f"conflicting supplementary output declarations: {path}")
+        declared[path] = row
+
+    with ThreadPoolExecutor(max_workers=threads) if threads > 1 else nullcontext(None) as pool:
+        def ordered(fn, paths):
+            if pool is None or len(paths) < 2:
+                yield from map(fn, paths)
+                return
+            # Keep at most -t batches in flight; never enqueue one Future per file.
+            size = min(32, max(1, len(paths) // threads))
+            it = iter(paths)
+            pending = deque()
+            def batch(keys):
+                return [fn(key) for key in keys]
+            while True:
+                while len(pending) < threads and (keys := tuple(islice(it, size))):
+                    pending.append(pool.submit(batch, keys))
+                if not pending:
+                    return
+                yield from pending.popleft().result()
+
+        started = monotonic()
+        for row, stamp, outputs in ordered(read_receipt, receipts):
+            declare(row)
+            stamps[row["path"]] = stamp
+            for output in outputs:
+                declare(output)
+        print(f"LGZ q0 publication: receipts={len(receipts)} unique_outputs={len(declared)} "
+              f"threads={threads} inventory_elapsed={monotonic() - started:.1f}s", flush=True)
+        started = monotonic()
+        rows = list(ordered(check, sorted(declared)))
+        print(f"LGZ q0 publication: outputs ready={len(rows)} elapsed={monotonic() - started:.1f}s", flush=True)
+        return rows
 
 
 def table(root: Path, relative: str, fields: Iterable[str]) -> list[dict[str, str]]:
@@ -1236,17 +1323,7 @@ def _prepare_evidence_pass(root: Path, *, threads, minimap2, supplement_scope,
         payload["supplementary_alignments"] = tasks
         catalog_name = f"grt/evidence/q0_prepare/{stable_id('catalog', payload)}.json"
         atomic_write_json(workspace_artifact_path(root, catalog_name), payload)
-        output_paths = {catalog_name}
-        for task in tasks:
-            output_paths.add(task["receipt"])
-            output_paths.update(row["path"] for row in json_file(artifact_path(root, task["receipt"]))["outputs"])
-        outputs = [identity(root, relative) for relative in sorted(output_paths)]
-        output_identities = {row["path"]: row for row in outputs}
-        # A long later phase must not publish success if any reused earlier
-        # output changed after its validation. Reuse the final hashes above.
-        for task in tasks:
-            if any(output_identities.get(row["path"]) != row for row in json_file(artifact_path(root, task["receipt"]))["outputs"]):
-                raise Q0EvidenceError("completed supplementary output changed before publication")
+        outputs = _publication_outputs(root, catalog_name, tasks, threads)
         manifest = {"schema": SCHEMA, "status": "success", "policy": run_policy, "builder": builder,
                     "input_fingerprint": request_identity, "inputs": inputs,
                     "outputs": outputs,
