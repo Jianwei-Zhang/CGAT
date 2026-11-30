@@ -28,21 +28,27 @@ except ModuleNotFoundError:
     from .project_minimap import project_policy, mapping_flags
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import json
 import os
 import re
+import shlex
 import shutil
 import tempfile
+from hashlib import sha256
 from collections import defaultdict
 from itertools import groupby
 from pathlib import Path
 
 try:
+    from lgz_core.repair_mummer import mummer_partition_workers
     from lgz_core import *
     from lgz_core.common import *
     from lgz_core.source_intervals import SourceAuthorization, attach_authorizations
     from lgz_core.mummer import command_identity, mummer_parameters, parse_mummer_coords, run_logged
 except ModuleNotFoundError:  # Imported as server.tools.grt_step3.
+    from .lgz_core.repair_mummer import mummer_partition_workers
     from .lgz_core import *
     from .lgz_core.common import *
     from .lgz_core.source_intervals import SourceAuthorization, attach_authorizations
@@ -337,6 +343,17 @@ def load_telomere_donors(
     return donor_set, members
 
 
+def terminal_searches(missing, search, donor_lengths, threads):
+    if not missing:
+        return
+    # Every process builds a donor index. Charge the entire donor reference for each search.
+    workers = mummer_partition_workers(threads, [sum(donor_lengths.values())] * len(missing), ALIGNMENT_QUERY_WINDOW)
+    print(f"LGZ Step3 terminal MUMmer: missing={len(missing)} workers={workers} "
+          f"nucmer_threads=1 thread_budget={execution_threads(threads)}", flush=True)
+    with ThreadPoolExecutor(workers) if workers > 1 else nullcontext() as pool:
+        yield from zip(missing, pool.map(search, missing) if pool else map(search, missing))
+
+
 def cached_terminal_mummer(
     server_dir: Path,
     chromosome: str,
@@ -357,6 +374,11 @@ def cached_terminal_mummer(
         query_sequence = chromosome_sequence[query_offset:]
     query_name = f"{chromosome}__{terminal}"
     query_payload = fasta_bytes([(query_name, query_sequence)])
+    # Keep historical leaf identities without allocating a chromosome-sized
+    # ASCII copy in each concurrent terminal search.
+    chrom_digest = sha256()
+    for start in range(0, len(chromosome_sequence), 1 << 20):
+        chrom_digest.update(chromosome_sequence[start:start + (1 << 20)].encode("ascii"))
     fingerprint_payload = {
         "workflow": WORKFLOW,
         "engine_version": ENGINE_VERSION,
@@ -364,12 +386,13 @@ def cached_terminal_mummer(
         "chr": chromosome,
         "terminal": terminal,
         "q2_sha256": q2_sha256,
-        "q2_chromosome_sha256": sha256_bytes(chromosome_sequence.encode("ascii")),
+        "q2_chromosome_sha256": chrom_digest.hexdigest(),
         "query_offset0": query_offset,
         "query_sha256": sha256_bytes(query_payload),
         "donor_set_id": donor_set["donor_set_id"],
         "donor_target_sha256": donor_set["fasta_sha256"],
         "tools": {name: command_identity(identity) for name, identity in tools.items()},
+        # Prepared settings are the legacy cache identity, not the live CPU grant.
         "parameters": mummer_parameters(threads),
         "should_align": True,
     }
@@ -442,7 +465,7 @@ def cached_terminal_mummer(
                 str(MUMMER_MIN_MATCH),
                 "--batch=500000000",
                 "-t",
-                str(execution_threads(threads)),
+                "1",  # One query record; independent ends share the CPU budget.
                 "-p",
                 str(prefix),
                 str(donor_path),
@@ -1473,6 +1496,7 @@ def run_step3(
     candidates: list[dict[str, object]] = []
     evidence_rows: list[dict[str, object]] = []
     try:
+        missing = []
         for chromosome in chromosome_order:
             for terminal in ("5prime", "3prime"):
                 signal = terminal_signal(input_records[chromosome], terminal, rules)
@@ -1494,74 +1518,75 @@ def run_step3(
                     "accepted_event_id": "",
                     "reason": "telomere_signal_already_present" if signal["present"] else "",
                 }
+                terminal_rows.append(row)
                 if signal["present"] or not donor_members:
                     if not signal["present"]:
                         row["reason"] = "empty_telomere_donor_set"
-                    terminal_rows.append(row)
                     print(f"LGZ Step3 {chromosome}:{terminal}: skipped ({row['reason']})", flush=True)
                     continue
-                cache_dir, cache_hit, identity = cached_terminal_mummer(
-                    server_dir,
-                    chromosome,
-                    terminal,
-                    q2_sha256,
-                    input_records[chromosome],
-                    donor_set,
-                    members_by_record,
-                    donor_lengths,
-                    tools,
-                    threads,
+                missing.append(row)
+
+        def search(row):
+            chromosome = row["chr"]
+            return cached_terminal_mummer(server_dir, chromosome, row["terminal"], q2_sha256,
+                                          input_records[chromosome], donor_set, members_by_record,
+                                          donor_lengths, tools, threads)
+
+        for row, (cache_dir, cache_hit, identity) in terminal_searches(missing, search, donor_lengths, threads):
+            chromosome, terminal, object_id = row["chr"], row["terminal"], row["object_id"]
+            print(
+                f"LGZ Step3 MUMmer {chromosome}:{terminal}: "
+                f"{'cache hit' if cache_hit else 'computed'}"
+            )
+            destination = temporary / "mummer" / "by_terminal" / str(identity["terminal_key"])
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(cache_dir, destination)
+            query_relpath = (
+                f"{artifact_relpath}/mummer/by_terminal/{identity['terminal_key']}/query.fa"
+            )
+            coords_relpath = (
+                f"{artifact_relpath}/mummer/by_terminal/{identity['terminal_key']}/result.coords"
+            )
+            task_evidence_id = stable_id(
+                "ev-step3-task", [chromosome, terminal, fingerprint], 22
+            )
+            row["task_evidence_id"] = task_evidence_id
+            command = shlex.split((cache_dir / "nucmer.command.txt").read_text())
+            # A reused leaf may have been created by the older multi-thread command.
+            row["nucmer_threads"] = int(command[command.index("-t") + 1])
+            alignments = parse_mummer_coords(
+                destination / "result.coords",
+                "step3",
+                str(identity["query_name"]),
+                int(identity["query_length"]),
+                members_by_record,
+                donor_lengths,
+            )
+            terminal_candidates = extract_terminal_candidates(
+                chromosome, terminal, object_id, alignments, members_by_record, donor_records, rules,
+            )
+            row["candidate_count"] = len(terminal_candidates)
+            row["mummer_query_relpath"] = query_relpath
+            row["mummer_query_sha256"] = sha256_file(destination / "query.fa")
+            row["mummer_coords_relpath"] = coords_relpath
+            row["mummer_coords_sha256"] = sha256_file(destination / "result.coords")
+            row["query_offset0"] = int(identity["query_offset0"])
+            for candidate in terminal_candidates:
+                candidate["nucmer_threads"] = row["nucmer_threads"]
+                candidate["mummer_query_relpath"] = query_relpath
+                candidate["mummer_query_sha256"] = row["mummer_query_sha256"]
+                candidate["mummer_coords_relpath"] = coords_relpath
+                candidate["mummer_coords_sha256"] = row["mummer_coords_sha256"]
+                candidate["mummer_target_start"] = int(identity["query_offset0"]) + int(
+                    candidate["mummer_query_start"]
                 )
-                print(
-                    f"LGZ Step3 MUMmer {chromosome}:{terminal}: "
-                    f"{'cache hit' if cache_hit else 'computed'}"
+                candidate["mummer_target_end"] = int(identity["query_offset0"]) + int(
+                    candidate["mummer_query_end"]
                 )
-                destination = temporary / "mummer" / "by_terminal" / str(identity["terminal_key"])
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(cache_dir, destination)
-                query_relpath = (
-                    f"{artifact_relpath}/mummer/by_terminal/{identity['terminal_key']}/query.fa"
+                candidate["mummer_evidence_id"] = stable_id(
+                    "ev-step3-mummer", candidate["candidate_id"], 22
                 )
-                coords_relpath = (
-                    f"{artifact_relpath}/mummer/by_terminal/{identity['terminal_key']}/result.coords"
-                )
-                task_evidence_id = stable_id(
-                    "ev-step3-task", [chromosome, terminal, fingerprint], 22
-                )
-                row["task_evidence_id"] = task_evidence_id
-                alignments = parse_mummer_coords(
-                    destination / "result.coords",
-                    "step3",
-                    str(identity["query_name"]),
-                    int(identity["query_length"]),
-                    members_by_record,
-                    donor_lengths,
-                )
-                terminal_candidates = extract_terminal_candidates(
-                    chromosome, terminal, object_id, alignments, members_by_record, donor_records, rules,
-                )
-                row["candidate_count"] = len(terminal_candidates)
-                row["mummer_query_relpath"] = query_relpath
-                row["mummer_query_sha256"] = sha256_file(destination / "query.fa")
-                row["mummer_coords_relpath"] = coords_relpath
-                row["mummer_coords_sha256"] = sha256_file(destination / "result.coords")
-                row["query_offset0"] = int(identity["query_offset0"])
-                for candidate in terminal_candidates:
-                    candidate["mummer_query_relpath"] = query_relpath
-                    candidate["mummer_query_sha256"] = row["mummer_query_sha256"]
-                    candidate["mummer_coords_relpath"] = coords_relpath
-                    candidate["mummer_coords_sha256"] = row["mummer_coords_sha256"]
-                    candidate["mummer_target_start"] = int(identity["query_offset0"]) + int(
-                        candidate["mummer_query_start"]
-                    )
-                    candidate["mummer_target_end"] = int(identity["query_offset0"]) + int(
-                        candidate["mummer_query_end"]
-                    )
-                    candidate["mummer_evidence_id"] = stable_id(
-                        "ev-step3-mummer", candidate["candidate_id"], 22
-                    )
-                candidates.extend(terminal_candidates)
-                terminal_rows.append(row)
+            candidates.extend(terminal_candidates)
 
         for candidate, cache_dir, cache_hit, paf_rows, candidate_key in terminal_candidate_alignments(
             server_dir, candidates, input_records, q2_sha256, minimap, threads,
@@ -1663,7 +1688,7 @@ def run_step3(
                     ),
                     preset="nucmer-maxmatch-c1000-l100;delta-filter-r-l10000;show-coords-r-l",
                     parameters={
-                        **mummer_parameters(threads),
+                        **mummer_parameters(row["nucmer_threads"]),
                         "terminal": row["terminal"],
                         "query_offset0": row["query_offset0"],
                     },
@@ -1699,7 +1724,7 @@ def run_step3(
                     ),
                     preset="nucmer-maxmatch-c1000-l100;delta-filter-r-l10000;show-coords-r-l",
                     parameters={
-                        **mummer_parameters(threads),
+                        **mummer_parameters(candidate["nucmer_threads"]),
                         "candidate_min_identity": CANDIDATE_MIN_IDENTITY,
                         "candidate_min_alignment": CANDIDATE_MIN_ALIGNMENT,
                         "mummer_line": candidate["mummer_line"],

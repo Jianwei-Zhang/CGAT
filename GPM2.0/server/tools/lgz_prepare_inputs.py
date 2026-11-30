@@ -20,6 +20,7 @@ import csv
 import hashlib
 import json
 import os
+import sys
 import re
 import shlex
 import shutil
@@ -835,6 +836,8 @@ def _prepare(args: argparse.Namespace, handoff, workers) -> None:
     ]
     if (workspace_join(server_dir, "tel", "rules.tsv")).is_file():
         input_files.append(workspace_join(server_dir, "tel", "rules.tsv"))
+    # Only paths/IDs are consumed below; release duplicate FASTA bases before fork.
+    del locator_fasta_cache, reference_records
     input_identity = []
     input_sha256: dict[Path, str] = {}
     for path in input_files:
@@ -942,6 +945,12 @@ def _prepare(args: argparse.Namespace, handoff, workers) -> None:
             valid, digest, spans = source_profile(key, sequence)
             return valid, digest, spans, sequence.count("N") / max(len(sequence), 1), valid and has_telomere_signal(sequence, telomere_rules)
 
+        # These immutable ASCII payloads are inherited read-only. Exclude the
+        # first page (object header/refcount) and boundary pages from the credit.
+        page_slack = 2 * os.sysconf("SC_PAGE_SIZE") if sys.platform == "linux" else 0
+        workers.immutable_bytes = sum(max(0, len(seq) - page_slack) for seq in sequences.values())
+        # A source profile can materialize normalized, sliced and encoded bases.
+        workers.scratch_bytes = 3 * max(map(len, sequences.values()), default=0)
         digests, informative, n_fraction = {}, {}, {}
         for values, key in zip(workers.ordered(list(sequences), metrics, progress, "source metrics"), sequences):
             valid_sequence[key], digests[key], informative[key], n_fraction[key], tel_signal[key] = values

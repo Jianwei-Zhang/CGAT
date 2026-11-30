@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+from threading import Barrier
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -23,6 +24,17 @@ class TerminalBatchTests(unittest.TestCase):
 
     def candidate(self, name, chrom="C", end="5prime", outcome="candidate"):
         return dict(candidate_id=name, extract_sequence="A" * 10000, chr=chrom, terminal=end, outcome=outcome)
+
+    def test_terminal_searches_overlap_but_publish_in_order(self):
+        ends = ["C5", "C3", "D5", "D3"]
+        barrier = Barrier(2)
+        def search(end):
+            barrier.wait(timeout=5)
+            return end.lower()
+        with patch.object(st, "mummer_partition_workers", return_value=2) as budget:
+            self.assertEqual(list(st.terminal_searches(ends, search, {"a": 30, "b": 90}, 2)),
+                             list(zip(ends, map(str.lower, ends))))
+            budget.assert_called_once_with(2, [120]*4, st.ALIGNMENT_QUERY_WINDOW)
 
     def mapper(self, cmd, cwd, *logs):
         target, sequence = st.read_fasta(Path(cmd[-2]))[0]

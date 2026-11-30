@@ -11,7 +11,29 @@ import sys
 
 from . import q0_regional_execution as resources
 
+try:
+    from long_cigar_recovery.ordinary_resource_grant import cgroup_envelopes
+except ModuleNotFoundError:
+    from ..long_cigar_recovery.ordinary_resource_grant import cgroup_envelopes
+
+
 current = ContextVar("q0_freeze_workers", default=None)
+
+
+def _owner_memory():
+    values = {row.split()[0]: int(row.split()[1]) * 1024
+              for row in Path('/proc/self/status').read_text().splitlines()
+              if row.startswith(('VmRSS:', 'VmSwap:'))}
+    return values['VmRSS:'], values.get('VmSwap:', 0)
+
+
+def fork_lanes(cpu, room, rss, swap, immutable_bytes, scratch_bytes=0):
+    # Before fork an immutable Python string is still reported as private RSS.
+    # Discount only its known payload, not all anonymous pages. Charge everything
+    # else (including Python objects, geometry and COW) once per additional lane.
+    shared = max(0, immutable_bytes - swap)
+    reserve = max(512 << 20, rss - shared, scratch_bytes)
+    return min(cpu, 1 + max(0, room) * 7 // (10 * reserve)), reserve
 
 
 def _initialize(evaluate):
@@ -28,27 +50,34 @@ class FreezeWorkers:
         self.threads = threads
         self.limit = None
         self.discovered = False
+        self.immutable_bytes = self.scratch_bytes = 0
+        self.memory_reason = ''
 
     def lanes(self, count):
+        self.memory_reason = 'serial'
         if min(count, self.threads) < 2 or sys.platform != 'linux':
             return 1
         if not self.discovered:
             self.limit = resources.execution_memory_limit(self.threads, discover=True)
-            # A normal Linux workstation need not have a finite cgroup limit.
-            # Do not substitute node RAM for an unknown scheduler allocation.
-            if self.limit is None and resources._donau_job_id(Path('/proc')) is None and not any(
-                    k in os.environ for k in ('SLURM_JOB_ID', 'LSB_JOBID', 'PBS_JOBID', 'JOB_ID')):
-                for line in Path('/proc/meminfo').read_text().splitlines():
-                    if line.startswith('MemAvailable:'):
-                        self.limit = int(line.split()[1]) * 1024
-                        break
+            self.in_job = resources._donau_job_id(Path('/proc')) is not None or any(
+                k in os.environ for k in ('SLURM_JOB_ID', 'LSB_JOBID', 'PBS_JOBID', 'JOB_ID'))
             self.discovered = True
-        if not self.limit:
+        cpu = min(count, self.threads, len(os.sched_getaffinity(0)))
+        envelopes, reason = cgroup_envelopes()
+        rss, swap = _owner_memory()
+        bounds = [r['available_bytes'] for r in envelopes]
+        if self.limit is not None:
+            bounds.append(self.limit - rss)
+        if not self.in_job:
+            bounds.extend(int(row.split()[1]) * 1024 for row in Path('/proc/meminfo').read_text().splitlines()
+                          if row.startswith('MemAvailable:'))
+        if not bounds or (self.in_job and reason == 'cgroup_memory_envelope_unavailable_or_ambiguous'):
+            self.memory_reason = 'unknown_headroom'
             return 1
-        # Fork shares sequences and alignment rows. Allow for private caches,
-        # temporary geometry and COW by reserving a whole owner peak per worker.
-        peak = max(resources.resource.getrusage(resources.resource.RUSAGE_SELF).ru_maxrss * 1024, 64 << 20)
-        return max(1, min(count, self.threads, len(os.sched_getaffinity(0)), self.limit // peak - 1))
+        room = min(bounds)
+        lanes, reserve = fork_lanes(cpu, room, rss, swap, self.immutable_bytes, self.scratch_bytes)
+        self.memory_reason = f'headroom_mib={room >> 20} worker_reserve_mib={reserve >> 20}'
+        return lanes
 
     def ordered(self, keys, evaluate, log, label, *, fork_window=nullcontext):
         lanes = self.lanes(len(keys))
@@ -73,7 +102,10 @@ class FreezeWorkers:
                         pool = ProcessPoolExecutor(lanes - 1, mp_context=multiprocessing.get_context('fork'),
                                                    initializer=_initialize, initargs=(evaluate,))
                         pending = deque(map(submit, islice(it, 2 * lanes)))
-            log(f"{label}: parts={len(keys)} cpu_budget={self.threads} lanes={lanes if pool else 1}")
+            log(
+                f"{label}: parts={len(keys)} cpu_budget={self.threads} "
+                f"lanes={lanes if pool else 1} {self.memory_reason if pool or lanes == 1 else 'multithreaded_owner'}"
+            )
             if pool is None:
                 yield from (evaluate(key) for _, key in it)
             else:

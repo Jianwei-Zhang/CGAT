@@ -16,6 +16,27 @@ from server.tools.lgz_core.q0_retained_hits import RetainedHit
 
 
 class FreezeTests(unittest.TestCase):
+    def test_readonly_payload_charged_once_and_job_headroom_not_exceeded(self):
+        gib = 1 << 30
+        self.assertEqual(cpu.fork_lanes(32, 40*gib, 20*gib, 0, 18*gib), (15, 2*gib))
+        self.assertEqual(cpu.fork_lanes(32, gib, 20*gib, 0, 18*gib)[0], 1)
+        self.assertEqual(cpu.fork_lanes(32, 40*gib, 20*gib, 8*gib, 18*gib), (3, 10*gib))
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux cgroup admission')
+    def test_scheduler_uses_remaining_group_room_and_never_borrows_node_ram(self):
+        scheduler = cpu.FreezeWorkers(32)
+        scheduler.discovered, scheduler.in_job = True, True
+        with patch.object(cpu, '_owner_memory', return_value=(20 << 30, 0)), \
+                patch.object(cpu.os, 'sched_getaffinity', return_value=set(range(32))):
+            scheduler.immutable_bytes = 18 << 30
+            with patch.object(cpu, 'cgroup_envelopes', return_value=([], 'no_visible_finite_cgroup_memory_limit')):
+                self.assertEqual(scheduler.lanes(32), 1)
+            scheduler.limit = 128 << 30
+            with patch.object(cpu, 'cgroup_envelopes', return_value=([{'available_bytes': 1 << 30}], None)):
+                self.assertEqual(scheduler.lanes(32), 1)
+            with patch.object(cpu, 'cgroup_envelopes', return_value=([{'available_bytes': 40 << 30}], None)):
+                self.assertEqual(scheduler.lanes(32), 15)
+
     def test_publish_never_visits_or_replaces_upstream_in_either_layout(self):
         for numbered in (False, True):
             for abort in (False, True):

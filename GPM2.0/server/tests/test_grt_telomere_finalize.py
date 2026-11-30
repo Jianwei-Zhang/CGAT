@@ -427,6 +427,8 @@ print(
                 )
             )
             for row in tel_evidence:
+                if row["evidence_type"].startswith("mummer_"):
+                    self.assertEqual(json.loads(row["parameters_json"])["nucmer"]["threads"], 1)
                 self.assertEqual(
                     row["raw_artifact_sha256"],
                     prepare_fixture.sha256(server / row["raw_artifact_relpath"]),
