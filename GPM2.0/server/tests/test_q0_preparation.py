@@ -136,6 +136,42 @@ class Q0ArtifactIdentityTests(unittest.TestCase):
 
 
 class CandidateDiscoveryTests(unittest.TestCase):
+    def test_reference_packets_match_sequential_on_cold_sealed_and_unindexed_scans(self):
+        import sqlite3
+        from server.tools.lgz_core import q0_catalog as cat
+        from server.tools.lgz_core.q0_reference_index import ReferenceIndex
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp); path = root/"runs/ds_vs_ref/result.paf"; path.parent.mkdir(parents=True)
+            sources = {SourceKey("ds", "ctg"): "A"*100 + "N"*100 + "C"*100}; refs = {"chr1":500,"chr2":500}
+            rows = [f"ctg\t300\t0\t230\t{strand}\t{chrom}\t500\t10\t240\t220\t234\t{mq}\tcg:Z:85=4I10X4D131M"
+                    for chrom in refs for strand in ("+", "-") for mq in (0,60,255)]
+            rows += ["ctg\t300\t120\t130\t+\tchr1\t500\t10\t20\t10\t10\t60\tcg:Z:10=",
+                     "ctg\t300\t10\t30\t-\tchr2\t500\t10\t30\t0\t40\t0\tcg:Z:20I20D"]
+            path.write_bytes(("#测\r\n\n"+"\r\n".join(rows*90)+"\r").encode())
+            def build(workers, factory):
+                with mock.patch.object(cat, "_scan_workers", return_value=workers):
+                    return build_catalog(root,sources,refs,[],regional_factory=factory,threads=workers+1)
+            def same(a,b):
+                self.assertEqual(a.payload,b.payload)
+                self.assertEqual(a.reference_routable_parts,b.reference_routable_parts)
+                self.assertEqual(a.reference_routable_footprints,b.reference_routable_footprints)
+                self.assertEqual(a.regional_index_report,b.regional_index_report)
+            def cold(name):return lambda parts,refs:ReferenceIndex.create(root/name,root,parts,refs)
+            baseline = build(0,cold("serial")); parallel = build(2,cold("parallel")); same(baseline,parallel)
+            with contextlib.closing(sqlite3.connect(root/"serial")) as a, contextlib.closing(sqlite3.connect(root/"parallel")) as b:
+                for table in ("records","boxes"):
+                    sql = f"select * from {table} order by id"
+                    self.assertEqual(list(a.execute(sql)),list(b.execute(sql)))
+            same(baseline,build(2,lambda parts,refs:ReferenceIndex.open(root/"parallel",root,parts,refs)))
+            plain = build(0,None)
+            same(plain,build(2,None))
+            # Pool unavailable: consume precisely the original packets in the owner.
+            with mock.patch('concurrent.futures.ProcessPoolExecutor', side_effect=OSError('unavailable')):
+                same(plain,build(2,None))
+            path.write_bytes(path.read_bytes()+b"bad record\n")
+            with self.assertRaisesRegex(Q0EvidenceError,"PAF requires at least 12 fields"):
+                build(2,None)
+
     def test_split_sources_keep_original_links_and_all_chr_alternatives(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

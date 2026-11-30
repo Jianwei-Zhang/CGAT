@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from .q0_regional_index import RegionalIndex
 
 from .common import stable_id
-from .q0_alignments import PafAlignment, PafObservation, read_paf
+from .q0_alignments import open_paf_text, parse_paf_line, PafAlignment, PafObservation, read_paf
 from .q0_sources import Interval, Q0EvidenceError, SourceKey, SourceSegment, merged_intervals, split_source
 
 CATALOG_SCHEMA = "lgz_q0_candidates_v1"
@@ -206,9 +206,177 @@ def _reference_blocks(hit, parts, ends):
             yield part, overlap, Interval(start, start + overlap.length), block.operation
 
 
+def _scan_workers(path, threads, dataset_parts):
+    import multiprocessing
+    import os
+    import sys
+    mib = 1 << 20
+    if threads < 2 or not sys.platform.startswith("linux") or multiprocessing.current_process().daemon:
+        return 0
+    size = path.stat().st_size
+    if size < 8*mib:
+        return 0
+    from . import job_headroom
+    try:
+        from long_cigar_recovery.ordinary_resource_grant import cgroup_envelopes
+    except ModuleNotFoundError:
+        from ..long_cigar_recovery.ordinary_resource_grant import cgroup_envelopes
+    room, _ = job_headroom.live_headroom(*cgroup_envelopes())
+    if room is None:
+        if any(k in os.environ for k in ('CCS_JOB_ID', 'GPM_JOB_MEMORY_PROBE', 'SLURM_JOB_ID', 'LSB_JOBID', 'PBS_JOBID')):
+            return 0
+        room = job_headroom.host_available()
+    # Spawned workers own only source part boundaries and one bounded PAF packet,
+    # never the FASTAs, global candidate tables or the writable SQLite connection.
+    reserve = 256*mib + 1024*(len(dataset_parts) + sum(len(p) for p, _ in dataset_parts.values()))
+    return max(0, min(threads-1, len(os.sched_getaffinity(0))-1, size//mib, (room or 0)//(2*reserve)))
+
+
+_scan_config = None
+
+
+def _init_scan(config):
+    global _scan_config
+    _scan_config = config
+
+
+def _reduce_packet(first, offset, lines, config=None):
+    relative, lengths, refs, parts, with_footprints, cold = config or _scan_config
+    rows, evidence, routable = {}, {}, set()
+    footprints = {} if with_footprints else None
+    records = []
+    count = 0
+    for number, line in enumerate(lines, first):
+        size = len(line.encode('utf-8')) if cold else 0
+        start = offset
+        offset += size
+        if line.startswith('#') or not line.strip():
+            continue
+        count += 1
+        hit = parse_paf_line(line, artifact=relative, line_number=number)
+        if lengths.get(hit.query_name) != hit.query_length or refs.get(hit.target_name) != hit.target_length:
+            raise Q0EvidenceError(f"{relative}:{number}: PAF names/lengths differ from inputs")
+        if cold and hit.matches/hit.block_length >= DISCOVERY_REFERENCE_IDENTITY and any(op in 'M=' for _,op in hit.cigar):
+            records.append((hit.query_name,hit.target_name,hit.target_length,hit.query.start,hit.query.end,
+                            hit.target.start,hit.target.end,start,size,number,hit.record_sha256))
+        _accumulate_reference(hit, parts, rows, evidence, routable, footprints)
+    def coords(union):
+        return [(i.start,i.end) for i in union]
+    return (count,
+            {k:(coords(v['query']),coords(v['target']),coords(v['discovery_query']),v['evidence'],v['maximum_mapq'])
+             for k,v in rows.items()}, [(k,v['line_number'],v['record_sha256']) for k,v in evidence.items()],
+            routable, {k:coords(v) for k,v in (footprints or {}).items()}, records)
+
+
+def _scan_packets(path, config, workers, progress):
+    from collections import deque
+    from concurrent.futures import ProcessPoolExecutor
+    from concurrent.futures.process import BrokenProcessPool
+    import multiprocessing
+    from .q0_paf_chunks import _blocks, BLOCK_CHARS
+    pending = deque()
+    pool = None
+    available = True
+    def use_owner(exc):
+        nonlocal available
+        if available and progress:
+            progress(f"reference scan reverting to owner: {type(exc).__name__}")
+        available = False
+
+    def consume(first, offset, lines, future):
+        if future is not None:
+            try:
+                return future.result()
+            except (BrokenProcessPool, MemoryError) as exc:
+                use_owner(exc)
+        return _reduce_packet(first, offset, lines, config)
+    try:
+        try:
+            pool = ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context('spawn'),
+                                       initializer=_init_scan, initargs=(config,))
+        except (OSError, RuntimeError) as exc:
+            use_owner(exc)
+        offset = 0
+        with open_paf_text(path, newline='') as handle:
+            for first, lines in _blocks(handle):
+                if len(pending) >= workers+1:
+                    yield consume(*pending.popleft())
+                future = None
+                if available and not (len(lines)==1 and len(lines[0])>BLOCK_CHARS):
+                    try:
+                        future = pool.submit(_reduce_packet,first,offset,lines)
+                    except (OSError, RuntimeError) as exc:
+                        use_owner(exc)
+                if future is None:
+                    while pending:
+                        yield consume(*pending.popleft())
+                    yield _reduce_packet(first,offset,lines,config)
+                else:
+                    pending.append((first,offset,lines,future))
+                if config[-1]:
+                    offset += sum(len(l) if l.isascii() else len(l.encode('utf-8')) for l in lines)
+        while pending:
+            yield consume(*pending.popleft())
+    except (OSError, UnicodeError) as exc:
+        raise Q0EvidenceError(f"cannot read q0 alignment evidence {path}: {exc}") from exc
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
+
+
+def _candidate_row():
+    return {"query": _IntervalUnion(), "target": _IntervalUnion(), "discovery_query": _IntervalUnion(),
+            "maximum_mapq": None, "evidence": set()}
+
+
+def _accumulate_reference(hit, dataset_parts, accumulated, evidence, reference_routable_parts,
+                          reference_routable_footprints, block_observer=None):
+    source = dataset_parts.get(hit.query_name)
+    if source is None:
+        return
+    previous_part = None
+    mapq = hit.mapping_quality
+    qualified_reference = hit.matches / hit.block_length >= DISCOVERY_REFERENCE_IDENTITY
+    qualified_discovery = qualified_reference and mapq is not None and mapq >= DISCOVERY_REFERENCE_MAPQ
+    for part, overlap, target, operation in _reference_blocks(hit, *source):
+        if part is not previous_part:
+            # Consecutive CIGAR blocks in the same source part
+            # share this row; evidence/MAPQ need recording once.
+            identity = (part.segment_id, hit.target_name, hit.strand)
+            row = accumulated.get(identity)
+            if row is None:
+                row = _candidate_row()
+                accumulated[identity] = row
+            row["evidence"].add(hit.evidence_id)
+            if mapq is not None and (row["maximum_mapq"] is None or mapq > row["maximum_mapq"]):
+                row["maximum_mapq"] = mapq
+            previous_part = part
+            footprint = None
+        row["query"].append(overlap)
+        row["target"].append(target)
+        if operation == "X" or not qualified_reference:
+            continue
+        if reference_routable_footprints is not None and footprint is None:
+            footprint_key = (part.segment_id, hit.target_name)
+            footprint = reference_routable_footprints.get(footprint_key)
+            if footprint is None:
+                footprint = reference_routable_footprints[footprint_key] = _IntervalUnion()
+        if reference_routable_footprints is not None:
+            footprint.append(overlap)
+        reference_routable_parts.add(part.segment_id)
+        if block_observer is not None:
+            block_observer(part.segment_id, hit.target_name,
+                            Interval(overlap.start-part.interval.start, overlap.end-part.interval.start),
+                            target, hit.strand)
+        if qualified_discovery:
+            row["discovery_query"].append(overlap)
+    if previous_part is not None:
+        evidence[hit.evidence_id] = evidence_ref(hit)
+
+
 def build_catalog(root: Path, sequences: Mapping[SourceKey, str],
                   reference_lengths: Mapping[str, int],
-                  assignments: Iterable[dict[str, str]], *, min_gap: int = 100,
+                  assignments: Iterable[dict[str, str]], *, min_gap: int = 100, threads: int = 1,
                   progress: Callable[[str], None] | None = None,
                   regional_factory: Callable[[Mapping[str, SourceSegment], Mapping[str, int]], RegionalIndex] | None = None) -> CandidateCatalog:
     if type(min_gap) is not int or min_gap < 1:
@@ -236,6 +404,8 @@ def build_catalog(root: Path, sequences: Mapping[SourceKey, str],
         payload["original_connections"].extend(asdict(edge) for edge in index.adjacencies)
         parts.update((part.segment_id, part) for part in index.segments)
         by_dataset[key.dataset][key.contig] = (index.segments, [part.interval.end for part in index.segments])
+    if progress:
+        progress(f"source index ready sequences={len(sequences)} segments={len(parts)} elapsed={monotonic()-started:.1f}s")
     accumulated = {}
     reference_routable_parts = set()
     reference_routable_footprints = {} if regional_factory else None
@@ -246,7 +416,10 @@ def build_catalog(root: Path, sequences: Mapping[SourceKey, str],
 
     # Optional routing index is fed in the same validated reference scan. Its
     # grid/hulls never enter candidate coverage or scientific evidence payload.
+    routing_start = monotonic()
     routing = regional_factory(parts, reference_lengths) if regional_factory else None
+    if routing is not None and progress:
+        progress(f"routing index open sealed={routing.sealed} elapsed={monotonic()-routing_start:.1f}s")
     routing_report = None
     try:
         for dataset, lengths in sorted(lengths_by_dataset.items()):
@@ -260,54 +433,62 @@ def build_catalog(root: Path, sequences: Mapping[SourceKey, str],
             report_blocks = routing is not None and not records_index and not routing.sealed
             scan_sealed = records_index and routing.sealed
             paf = routing.reference_scan_path(relative) if scan_sealed else artifact_path(root, relative)
-            for hit in read_paf(paf, query_lengths=lengths,
-                                target_lengths=reference_lengths, artifact=relative, record_observer=observer):
-                source = dataset_parts.get(hit.query_name)
-                if source is None:
-                    continue
-                previous_part = None
-                mapq = hit.mapping_quality
-                qualified_reference = hit.matches / hit.block_length >= DISCOVERY_REFERENCE_IDENTITY
-                qualified_discovery = qualified_reference and mapq is not None and mapq >= DISCOVERY_REFERENCE_MAPQ
-                for part, overlap, target, operation in _reference_blocks(hit, *source):
-                    if part is not previous_part:
-                        # Consecutive CIGAR blocks in the same source part
-                        # share this row; evidence/MAPQ need recording once.
-                        identity = (part.segment_id, hit.target_name, hit.strand)
-                        row = accumulated.get(identity)
+            scan_start = monotonic()
+            # A legacy block observer consumes individual CIGAR blocks in order.
+            # Production SQLite accepts the ordered record descriptors from workers.
+            can_parallel = observer is None or hasattr(routing, "append_qualified_record")
+            workers = _scan_workers(paf, threads, dataset_parts) if can_parallel and not report_blocks else 0
+            if progress:
+                progress(f"reference scan start dataset={dataset} workers={workers} plus_owner=1")
+            count = 0
+            last_report = scan_start
+            def scan_progress():
+                nonlocal last_report
+                now = monotonic()
+                if progress and now - last_report >= 60:
+                    progress(f"reference scan dataset={dataset} records={count} elapsed={now-scan_start:.1f}s")
+                    last_report = now
+            if workers:
+                config = (relative, lengths, reference_lengths, dataset_parts, routing is not None, observer is not None)
+                for n, rows, evid, routable, footprints, records in _scan_packets(paf, config, workers, progress):
+                    count += n
+                    for key, (q, t, d, ids, mq) in rows.items():
+                        row = accumulated.get(key)
                         if row is None:
-                            row = {"query": _IntervalUnion(), "target": _IntervalUnion(),
-                                   "evidence": set(), "maximum_mapq": None, "discovery_query": _IntervalUnion()}
-                            accumulated[identity] = row
-                        row["evidence"].add(hit.evidence_id)
-                        if mapq is not None and (row["maximum_mapq"] is None or mapq > row["maximum_mapq"]):
-                            row["maximum_mapq"] = mapq
-                        previous_part = part
-                        footprint = None
-                    row["query"].append(overlap)
-                    row["target"].append(target)
-                    if operation == "X" or not qualified_reference:
-                        continue
-                    if reference_routable_footprints is not None and footprint is None:
-                        footprint_key = (part.segment_id, hit.target_name)
-                        footprint = reference_routable_footprints.get(footprint_key)
-                        if footprint is None:
-                            footprint = reference_routable_footprints[footprint_key] = _IntervalUnion()
-                    if reference_routable_footprints is not None:
-                        footprint.append(overlap)
-                    reference_routable_parts.add(part.segment_id)
-                    if report_blocks:
-                        routing.observe(part.segment_id, hit.target_name,
-                                        Interval(overlap.start-part.interval.start, overlap.end-part.interval.start),
-                                        target, hit.strand)
-                    if qualified_discovery:
-                        row["discovery_query"].append(overlap)
-                if previous_part is not None:
-                    payload["evidence"][hit.evidence_id] = evidence_ref(hit)
+                            row = accumulated[key] = _candidate_row()
+                        for axis, coords in (("query", q), ("target", t), ("discovery_query", d)):
+                            row[axis].extend(Interval(lo, hi) for lo, hi in coords)
+                        row["evidence"].update(ids)
+                        if mq is not None and (row["maximum_mapq"] is None or mq > row["maximum_mapq"]):
+                            row["maximum_mapq"] = mq
+                    for eid, line, digest in evid:
+                        payload["evidence"][eid] = {"evidence_id":eid, "artifact":relative, "line_number":line, "record_sha256":digest}
+                    reference_routable_parts.update(routable)
+                    for key, coords in footprints.items():
+                        union = reference_routable_footprints.get(key)
+                        if union is None:
+                            union = reference_routable_footprints[key] = _IntervalUnion()
+                        union.extend(Interval(lo, hi) for lo, hi in coords)
+                    for record in records:
+                        routing.append_qualified_record(dataset, relative, *record)
+                    scan_progress()
+            else:
+                for hit in read_paf(paf, query_lengths=lengths,
+                                    target_lengths=reference_lengths, artifact=relative, record_observer=observer):
+                    count += 1
+                    if not count % 4096:
+                        scan_progress()
+                    _accumulate_reference(hit, dataset_parts, accumulated, payload["evidence"], reference_routable_parts,
+                                          reference_routable_footprints, routing.observe if report_blocks else None)
             if scan_sealed:
                 routing.verify_inputs()
+            if progress:
+                progress(f"reference scan done dataset={dataset} records={count} elapsed={monotonic()-scan_start:.1f}s")
         if routing is not None:
+            seal_start = monotonic()
             routing_report = routing.build_report() if routing.sealed else routing.seal()
+            if progress:
+                progress(f"routing index ready elapsed={monotonic()-seal_start:.1f}s")
     finally:
         if routing is not None:
             routing.close()

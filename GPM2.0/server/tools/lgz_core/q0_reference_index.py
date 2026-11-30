@@ -133,21 +133,25 @@ class ReferenceIndex:
     def observe_record(self, dataset: str, hit: PafAlignment, offset: int, size: int):
         if self.sealed: raise Q0EvidenceError("sealed reference index is immutable")
         self.register_artifact(hit.artifact)
-        source = SourceKey(dataset, hit.query_name)
-        if source not in self.source_ids or hit.matches/hit.block_length < DISCOVERY_REFERENCE_IDENTITY or not any(op in "M=" for _, op in hit.cigar):
+        if hit.matches/hit.block_length >= DISCOVERY_REFERENCE_IDENTITY and any(op in "M=" for _, op in hit.cigar):
+            self.append_qualified_record(dataset, hit.artifact, hit.query_name, hit.target_name, hit.target_length,
+                                         hit.query.start, hit.query.end, hit.target.start, hit.target.end,
+                                         offset, size, hit.line_number, hit.record_sha256)
+
+    def append_qualified_record(self, dataset, artifact, query_name, target_name, target_length,
+                                qs, qe, ts, te, offset, size, line_number, digest):
+        # Called by the owner only, after strict PAF validation and registration.
+        source = SourceKey(dataset, query_name)
+        if source not in self.source_ids:
             return
         if type(offset) is not int or type(size) is not int or offset < 0 or size < 1:
             raise Q0EvidenceError("invalid PAF record extent")
-        if offset+size > self.signatures[hit.artifact][2] or self.reference_lengths.get(hit.target_name) != hit.target_length:
+        if offset+size > self.signatures[artifact][2] or self.reference_lengths.get(target_name) != target_length:
             raise Q0EvidenceError("indexed PAF extent/reference differs")
         self.count += 1
-        sid, rid = self.source_ids[source], self.reference_ids[hit.target_name]
-        self.pending.append((self.count, sid, rid, hit.query.start, hit.query.end, hit.target.start, hit.target.end,
-                             self.files[hit.artifact], offset, size, hit.line_number, bytes.fromhex(hit.record_sha256)))
-        # R-tree coordinates round outwards. Exact integer bounds/CIGAR are
-        # checked after retrieval, including at coordinates beyond 2^31.
-        self.boxes.append((self.count, sid, sid, hit.query.start, hit.query.end-1,
-                           rid, rid, hit.target.start, hit.target.end-1))
+        sid, rid = self.source_ids[source], self.reference_ids[target_name]
+        self.pending.append((self.count, sid, rid, qs, qe, ts, te, self.files[artifact], offset, size, line_number, bytes.fromhex(digest)))
+        self.boxes.append((self.count, sid, sid, qs, qe-1, rid, rid, ts, te-1))
         if len(self.pending) >= 5000: self._flush()
 
     def _flush(self):
