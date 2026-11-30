@@ -16,7 +16,8 @@ def producer_digest(name, digest):
     if name == "q0_admission.py" and digest in (
             "0ff242a3a6303c09c7c58a4bc9c1d5e787f0d3c29b8919d4cdd7b68542e06e9e",
             "bdc966a066abf479433693e487e877c820ba3395ea0f1211ad2f37b323ea4328",
-            "53027815435e2f3109bd4edf4a8beac46ea0518a8709ac9537d6a05a455eec3e"):
+            "53027815435e2f3109bd4edf4a8beac46ea0518a8709ac9537d6a05a455eec3e",
+            "c788970d8d45fcb4e5ae4641b831973368da774677111607601dc7330a64cf65"):
         return "be4328a929c39ad1911394d5d4d8c6c0f6f239f788ed04f6cf3b7488963231a4"
     # Shared qualification kernel; Step 19 still uses a fresh context per call.
     if name == "q0_paths.py" and digest == "d638a13f56b8a6ae6beebb2da716a2ebea3e8330de92b9ff8c3a8f207b8daaa5":

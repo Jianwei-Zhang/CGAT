@@ -12,7 +12,9 @@ def producer_digest(name, digest):
     if name == "q0_regional_mapping.py" and digest == "793ccc2ed28aeef40c96b1f0a7cecfe4057508c14817deb4ce0bcc17c26903c3":
         return "e91420b90b9a33b95b15e51512b170f72988e908d49a1f64ddc935c17bcde9df"
     # Ordered reference packets preserve candidates, evidence IDs, geometry and index rows.
-    if name == "q0_preparation.py" and digest == "d204e7760232a47a974a9d1533181d5c087d4c5e08b8396feb7f896ce4e8e8bd":
+    if name == "q0_preparation.py" and digest in (
+            "d204e7760232a47a974a9d1533181d5c087d4c5e08b8396feb7f896ce4e8e8bd",
+            "a149d108c5a73221972cc97b722a837029983bde413f86a2e4f3244290f78891"):
         return "3dff06cc69d1ca337396a0a8cd759d85690355b605d944bd5e2df6f0ff716d20"
     if name == "q0_catalog.py" and digest == "c42a09a8f337e66bcd1af962878386809150cdc908cdc0771bb765d7e6da4b67":
         return "19015affe1ebf01c4e768db5619b67d89e944b1adcdd38bb12adf0ed850a9f69"

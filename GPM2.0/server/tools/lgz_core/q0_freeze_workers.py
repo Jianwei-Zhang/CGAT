@@ -1,6 +1,6 @@
 """Step 20 CPU scheduling. Workers inherit a read-only round; only keys cross the queue."""
 from collections import deque
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from itertools import islice
@@ -89,6 +89,56 @@ class FreezeWorkers:
         lanes, reserve = fork_lanes(cpu, room, rss, swap, self.immutable_bytes, self.scratch_bytes)
         self.memory_reason = f'memory_source={source} headroom_mib={room >> 20} worker_reserve_mib={reserve >> 20}'
         return lanes
+
+    def completed_batches(self, keys, evaluate, log, label, *, fork_window=nullcontext):
+        """Reduce independent batches as they finish, with one in flight per lane."""
+        lanes = self.lanes(len(keys))
+        it = iter(keys)
+        if self.memory_reason == 'unknown_headroom':
+            log(f"{label}: parts={len(keys)} cpu_budget={self.threads} lanes=1 unknown_headroom; will retry")
+            retry_at = time.monotonic() + job_headroom.RETRY_SECONDS
+            for index, key in enumerate(it, 1):
+                yield key, evaluate(key)
+                if len(keys) - index > 1 and time.monotonic() >= retry_at:
+                    lanes = self.lanes(len(keys) - index)
+                    if self.memory_reason != 'unknown_headroom':
+                        break
+                    retry_at = time.monotonic() + job_headroom.RETRY_SECONDS
+            else:
+                return
+        pool = None
+        in_flight = {}
+        try:
+            if lanes > 1:
+                with fork_window():
+                    if _single_task_owner():
+                        pool = ProcessPoolExecutor(lanes - 1, mp_context=multiprocessing.get_context('fork'),
+                                                   initializer=_initialize, initargs=(evaluate,))
+                        for key in islice(it, lanes - 1):
+                            in_flight[pool.submit(_run, key)] = (key, pool, _run)
+            log(f"{label}: parts={len(keys)} cpu_budget={self.threads} lanes={lanes if pool else 1} "
+                f"{self.memory_reason if pool or lanes == 1 else 'multithreaded_owner'}")
+            if pool is None:
+                for key in it:
+                    yield key, evaluate(key)
+                return
+            # Fork before starting this thread. The owner contributes one compute
+            # lane while its main thread dispatches and reduces ready batches.
+            with ThreadPoolExecutor(1) as owner:
+                key = next(it)
+                in_flight[owner.submit(evaluate, key)] = (key, owner, evaluate)
+                while in_flight:
+                    ready, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                    for future in ready:
+                        key, executor, run = in_flight.pop(future)
+                        result = future.result()
+                        for following in it:
+                            in_flight[executor.submit(run, following)] = (following, executor, run)
+                            break
+                        yield key, result
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True, cancel_futures=True)
 
     def ordered(self, keys, evaluate, log, label, *, fork_window=nullcontext):
         lanes = self.lanes(len(keys))

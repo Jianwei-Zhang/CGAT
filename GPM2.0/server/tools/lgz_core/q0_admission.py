@@ -857,7 +857,9 @@ def _admit_placements(data, policy, path_policy, quality_pass, screen_threads, p
         screened = ((key, part, screen(data, part, policy) if key in allowed else None)
                     for key, part in ordered)
     direct_groups, direct_high = {}, {}
-    for key, part, result in screened:
+    phases.start("reference screen", len(ordered))
+    for index, (key, part, result) in enumerate(screened, 1):
+        phases.completed(index)
         if key not in allowed:
             if not first_request:
                 records.append({"segment_id": key, "status": "rejected", "reason": "failed_reads_qc"})

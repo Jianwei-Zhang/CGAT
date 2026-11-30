@@ -18,6 +18,8 @@ except ModuleNotFoundError:
 
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
+import os
+import sys
 from hashlib import sha256
 from itertools import islice
 from contextlib import nullcontext, closing
@@ -559,7 +561,7 @@ def _initial_inputs(root: Path, *, matrix_reader=None):
 _native_initial_inputs = _initial_inputs
 
 
-def _provisional_frontier(root: Path, sources, reference_lengths, catalog, base_alignments):
+def _provisional_frontier(root: Path, sources, reference_lengths, catalog, base_alignments, *, threads=1):
     """Build a base-only Q0 graph for an explicit lossy supplement scope.
 
     Select path coordinates without materializing DNA or a decision report.
@@ -602,7 +604,15 @@ def _provisional_frontier(root: Path, sources, reference_lengths, catalog, base_
     data = EvidenceInput(dict(sources), dict(catalog.parts), dict(reference_lengths),
                          dict(reference_hits), tuple(pair_links), tuple(adjacencies), {},
                          "provisional-not-published")
-    return decision_frontier(select_q0_paths(data))
+    from .q0_freeze_workers import scheduling
+    def progress(message):
+        print(f"LGZ q0 provisional frontier: {message}", flush=True)
+
+    with scheduling(threads) as workers:
+        # Inherited FASTA payload pages stay read-only during placement.
+        slack = 2 * os.sysconf("SC_PAGE_SIZE") if sys.platform == "linux" else 0
+        workers.immutable_bytes = sum(max(0, len(seq) - slack) for seq in sources.values())
+        return decision_frontier(select_q0_paths(data, screen_threads=threads, progress=progress))
 
 
 def _copy_prepared_target(root, catalog, target_ids, destination, template):
@@ -1103,7 +1113,7 @@ def _prepare_evidence_pass(root: Path, *, threads, minimap2, supplement_scope,
                 scope_report["reason"] = "regional_route_disabled"
             else:
                 regional_frontier = (frontier_override if frontier_override is not None else
-                                     _provisional_frontier(root, sources, lengths, catalog, base_alignments))
+                                     _provisional_frontier(root, sources, lengths, catalog, base_alignments, threads=threads))
                 if regional_frontier is None and supplement_scope == PROOF_REPAIR_SCOPE:
                     regional_frontier = {}  # No provisional path authorizes no extra regional search.
                 if regional_frontier is not None:

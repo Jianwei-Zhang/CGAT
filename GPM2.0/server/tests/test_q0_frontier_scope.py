@@ -57,6 +57,12 @@ class FrontierScopeTests(unittest.TestCase):
                   patch.object(q0_admission, "selector_identity", side_effect=AssertionError("draft report"))):
                 frontier = q0_preparation._provisional_frontier(
                     root, data.sources, data.reference_lengths, catalog, descriptors)
+            with redirect_stdout(StringIO()) as log:
+                parallel = q0_preparation._provisional_frontier(
+                    root, data.sources, data.reference_lengths, catalog, descriptors, threads=3)
+            self.assertEqual(parallel, control)
+            self.assertIn("cpu_budget=3", log.getvalue())
+            self.assertIn("placement reference screen", log.getvalue())
             self.assertEqual(frontier, control)
             self.assertEqual(set(frontier), {SourceKey("a", "a"), SourceKey("b", "b")})
             self.assertEqual(set(root.rglob("*")), before)

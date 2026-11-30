@@ -60,14 +60,16 @@ def collect_extensions(placements, neighbors, policy, clean, scheduler, phases, 
         return [row for i in range(lo, hi) for row in evaluate(pairs[i])]
 
     phases.start('extend localized anchors by source pair', len(pairs))
-    updates = scheduler.ordered(batches, batch, log, 'anchor extension batches', fork_window=phases.fork_window)
+    updates = scheduler.completed_batches(batches, batch, log, 'anchor extension batches', fork_window=phases.fork_window)
     spans, ids, first = defaultdict(list), defaultdict(set), {}
-    for (_, stop), rows in zip(batches, updates):
+    completed = 0
+    for (start, stop), rows in updates:
         for key, order, intervals, evidence_ids in rows:
             spans[key].extend(intervals)
             ids[key].update(evidence_ids)
             first[key] = min(first.get(key, order), order)
-        phases.completed(stop)
+        completed += stop - start
+        phases.completed(completed)
     # The legacy placement walk publishes records in first-contribution order,
     # not by task completion or placement ID alone.
     return {key: spans[key] for key in sorted(first, key=first.__getitem__)}, ids

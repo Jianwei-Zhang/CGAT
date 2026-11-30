@@ -59,6 +59,22 @@ class FreezeTests(unittest.TestCase):
         self.assertEqual(rows[0][1], os.getpid())
         self.assertGreater(len({pid for _, pid in rows}), 1)
 
+    @unittest.skipUnless(sys.platform == 'linux', 'fork worker')
+    def test_ready_lane_processes_later_batches_while_first_is_busy(self):
+        from multiprocessing import get_context
+        unblock = get_context('fork').Event()
+        def work(key):
+            if key == 0 and not unblock.wait(5):
+                raise AssertionError('slow first batch blocked all later work')
+            if key == 3:
+                unblock.set()
+            return key * 2
+        workers = cpu.FreezeWorkers(2)
+        with patch.object(workers, 'lanes', return_value=2):
+            results = list(workers.completed_batches(range(6), work, lambda msg: None, 'fixture'))
+        self.assertNotEqual(results[0][0], 0)
+        self.assertEqual(sorted(results), [(k, k * 2) for k in range(6)])
+
     def test_fork_check_rechecks_exiting_tasks_but_never_forks_a_busy_owner(self):
         with patch.object(cpu.os, 'listdir', side_effect=[['owner', 'exiting'], ['owner']]), \
                 patch.object(cpu.time, 'sleep') as wait:
