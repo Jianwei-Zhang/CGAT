@@ -1,3 +1,5 @@
+import contextlib
+import io
 import hashlib
 import json
 import os
@@ -23,11 +25,32 @@ class MummerJobMemoryTests(unittest.TestCase):
             (group / "memory.limit_in_bytes").write_text(str(160 << 30))
             (group / "memory.usage_in_bytes").write_text(str(159 << 30))
             read = engine.cgroup_envelopes
-            with patch.object(engine, "cgroup_envelopes", side_effect=lambda: read(proc=proc)):
-                self.assertLessEqual(engine.mummer_available_memory(), 1 << 30)
+            with patch.dict(os.environ, {"GPM_JOB_MEMORY_PROBE": ""}), patch.object(engine, "cgroup_envelopes", side_effect=lambda: read(proc=proc)):
+                self.assertLessEqual(engine.mummer_available_memory()[0], 1 << 30)
                 self.assertEqual(engine.mummer_partition_workers(32, [1_000_000]*32, 40_000_000), 1)
                 (group / "memory.usage_in_bytes").unlink()
-                self.assertEqual(engine.mummer_available_memory(), 0)
+                self.assertIsNone(engine.mummer_available_memory()[0])
+
+    def test_launcher_reads_live_bytes_and_clamps_to_cgroup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "job headroom"; value = Path(tmp) / "bytes"
+            probe.write_text('#!/bin/sh\ncat "$(dirname "$0")/bytes"\n'); probe.chmod(0o700)
+            with patch.dict(os.environ, {"GPM_JOB_MEMORY_PROBE": str(probe)}), patch.object(engine, "cgroup_envelopes") as cg:
+                cg.return_value = ([], "cgroup_memory_envelope_unavailable_or_ambiguous")
+                value.write_text("1234\n")
+                self.assertEqual(engine.mummer_available_memory(), (1234, "launcher"))
+                cg.return_value = ([{"source": "cgroup_v2", "available_bytes": 100}], None)
+                self.assertEqual(engine.mummer_available_memory(), (100, "cgroup_v2"))
+                value.write_text("0")
+                self.assertEqual(engine.mummer_available_memory(), (0, "launcher"))
+                value.write_text("192GiB")
+                self.assertEqual(engine.mummer_available_memory(), (100, "cgroup_v2"))
+                cg.return_value = ([], "no_visible_finite_cgroup_memory_limit")
+                value.unlink()  # Nonzero exit, no fallback to host RAM.
+                with contextlib.redirect_stdout(io.StringIO()) as log:
+                    self.assertEqual(engine.mummer_partition_workers(32, [123]*3, 10), 1)
+                self.assertIn("available_gib=unknown", log.getvalue())
+                self.assertIn("reason=job_memory_unknown", log.getvalue())
 
 
 class MummerParallelTests(unittest.TestCase):
@@ -82,8 +105,8 @@ print(f'1 10000 | 1 10000 | 10000 10000 | 99.00 | {length} {qlength} | {name} {q
         self.tools = {name: self.identity(path) for name, path in [
             ("nucmer", nucmer), ("delta-filter", filter_tool), ("show-coords", coords_tool)
         ]}
-        self.memory = patch.object(engine, "mummer_available_memory", return_value=16 * 1024**3)
-        self.memory.start()
+        self.memory = patch.object(engine, "mummer_available_memory", return_value=(16 * 1024**3, "fixture"))
+        self.memory_probe = self.memory.start()
         self.addCleanup(self.memory.stop)
         self.cpu = patch.object(engine.os, "sched_getaffinity", return_value=set(range(8)), create=True)
         self.cpu.start()
@@ -441,6 +464,7 @@ while not Path({str(self.root)!r}, 'started-' + other).exists():
 
     def test_shared_screen_and_full_jobs_obey_one_global_budget(self):
         self.collect_alignment("optimized", scope="gap-screen")
+        self.memory_probe.assert_called_once_with()
         active = peak = 0
         for _name, event, _at in sorted(self.calls(), key=lambda row: row[2]):
             active += 1 if event == "start" else -1

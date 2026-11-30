@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""Private single-node Donau launcher adapter: print current job headroom in bytes."""
+import json
+import os
+import socket
+import subprocess
+import sys
+
+
+def headroom(job, job_id, node):
+    if str(job["jobId"]) != job_id or job["state"] != "RUNNING" or job["taskExecNodes"] != node:
+        raise ValueError("not the current single-node job")
+    group, = job["resGroups"]
+    usage, = group["nodeResUsages"]
+    allocated, hard, used = (int(x) for x in (group["resAlloc"]["mem"], group["resLimit"]["mem"], usage["memReal"]))
+    if usage["execNode"] != node or min(allocated, hard, used) <= 0:
+        raise ValueError("no usable job memory sample")
+    return max(0, min(allocated, hard) - used) * 1024**2
+
+
+if __name__ == "__main__":
+    try:
+        job_id = os.environ["CCS_JOB_ID"]
+        if not job_id.isdecimal():
+            raise ValueError("not a job ID")
+        data = json.loads(subprocess.check_output(["djob", "-ll", "-J", job_id], timeout=3))
+        job, = data["data"]["successData"]
+        print(headroom(job, job_id, socket.gethostname()))
+    except (KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as exc:
+        sys.exit(str(exc))

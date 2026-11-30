@@ -363,25 +363,29 @@ def step1_screen_partition_relevant(
 
 
 
-def mummer_available_memory() -> int:
-    """Available bytes, also respecting the current Linux cgroup limit."""
-    available = None
-    try:
-        values = dict(
-            line.split(":", 1)
-            for line in Path("/proc/meminfo").read_text().splitlines()
-        )
-        available = int(values["MemAvailable"].split()[0]) * 1024
-    except (OSError, KeyError, ValueError):
-        pass
+def mummer_available_memory() -> tuple[int | None, str]:
+    """Live additional bytes available to this job, never node RAM alone."""
     envelopes, reason = cgroup_envelopes()
-    if reason == "cgroup_memory_envelope_unavailable_or_ambiguous":
-        return 0  # Unknown job headroom: admit one worker, not a node-sized pool.
-    limits = [row["available_bytes"] for row in envelopes]
-    if available is not None:
-        limits.append(available)
-    return min(limits, default=0)
-
+    limits = [(row["available_bytes"], row["source"]) for row in envelopes]
+    # Optional launcher-owned executable; not a CLI option or a persisted budget.
+    probe = os.environ.get("GPM_JOB_MEMORY_PROBE")
+    if probe and os.path.isabs(probe):
+        try:
+            raw = subprocess.check_output([probe], timeout=5, stderr=subprocess.DEVNULL).strip()
+            if raw.isdigit() and len(raw) <= 20:
+                limits.append((int(raw), "launcher"))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if not limits:
+        return None, "launcher_unavailable" if probe else (reason or "none")
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                limits.append((int(line.split()[1]) * 1024, "host_cap"))
+                break
+    except (OSError, ValueError, IndexError):
+        pass
+    return min(limits)
 
 
 def mummer_partition_workers(
@@ -391,13 +395,17 @@ def mummer_partition_workers(
     if not partition_sizes:
         return 1
     cpu_count = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
-    available = mummer_available_memory() if available_memory is None else available_memory
-    # Conservative admission estimate, not a hard RSS guarantee. Keep 30% of
-    # current headroom for Python, other pipeline processes and the OS.
+    budget = min(execution_threads(threads), cpu_count)
+    available, source = (mummer_available_memory() if available_memory is None else (available_memory, "supplied"))
+    # Admission estimate, not a hard RSS guarantee; keep the existing 30% reserve.
     per_job = max(512 * 1024**2, 32 * max(partition_sizes) + 4 * query_size)
-    memory_workers = max(1, int(available * 0.7) // per_job) if available else 1
-    return max(1, min(execution_threads(threads), cpu_count, len(partition_sizes), memory_workers))
-
+    memory_workers = max(1, available * 7 // (10 * per_job)) if available is not None else 1
+    workers = max(1, min(budget, len(partition_sizes), memory_workers))
+    gib = "unknown" if available is None else f"{available / 2**30:.2f}"
+    note = " reason=job_memory_unknown" if available is None else ""
+    print(f"LGZ MUMmer admission: threads={budget} pending={len(partition_sizes)} memory_source={source} "
+          f"available_gib={gib} per_worker_gib={per_job / 2**30:.2f} workers={workers}{note}", flush=True)
+    return workers
 
 
 def valid_mummer_cache(directory: Path, fingerprint: str, names: list[str]) -> bool:
@@ -713,7 +721,7 @@ def screen_mummer_partitions(
     (screen_root / "query.fa").write_bytes(query_payload)
     q_version = "q0" if stage == "step1" else "q1"
     gaps = gap_objects(chromosome, q_version, q_sequence)
-    workers = mummer_partition_workers(
+    workers = execution.workers if execution is not None else mummer_partition_workers(
         threads,
         [sum(len(sequence) for _name, sequence in part) for part in target_partitions],
         sum(len(sequence) for _name, sequence in query_records),
@@ -991,7 +999,7 @@ def cached_mummer_chromosome(
                 for tool_name in ("nucmer", "delta_filter", "show_coords")
                 for suffix in ("command.txt", "stdout.log", "stderr.log")
             }
-            workers = mummer_partition_workers(
+            workers = execution.workers if execution is not None else mummer_partition_workers(
                 threads,
                 [
                     sum(len(seq) for _name, seq in target_partitions[index - 1])
