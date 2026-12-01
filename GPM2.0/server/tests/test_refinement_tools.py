@@ -187,9 +187,10 @@ class NativeRecipeTests(unittest.TestCase):
     def test_tgs_hifi_and_ont_have_explicit_distinct_native_correction_recipes(self):
         hifi = self.invocation("tgsgapcloser")
         self.assertIn("--ne", hifi.command)
-        self.assertIn(" -x asm20", hifi.command)
+        self.assertEqual(hifi.command[hifi.command.index("--minmap_arg") + 1], " -x asm20 -I 2G")
         self.assertNotIn("--racon", hifi.command)
         ont = self.invocation("tgsgapcloser", {"hifi": [], "ont": ["/reads/ont.fa"]})
+        self.assertEqual(ont.command[ont.command.index("--minmap_arg") + 1], " -x ava-ont -I 2G")
         self.assertIn("--racon", ont.command)
         self.assertIn("/env/bin/racon", ont.command)
         self.assertNotIn("--ne", ont.command)

@@ -50,13 +50,13 @@
         "hifi": {
           "tgstype": "pb",
           "correction": "none",
-          "minimap": "-x asm20"
+          "minimap": "-x asm20 -I 2G"
         },
         "ont": {
           "tgstype": "ont",
           "correction": "native_racon",
           "racon_rounds": 1,
-          "minimap": "-x ava-ont"
+          "minimap": "-x ava-ont -I 2G"
         },
         "distribution": {
           "upstream_release_variant": "1.2.1_ml",
