@@ -128,6 +128,10 @@ def bound_tracks(layout, q0, refs, q0_stats):
         envelope = json.load(stream)
     if file_signature(file) != before or envelope["schema"] != SELECTION_SCHEMA:
         raise ValueError("q0 selection changed or is unsupported")
+    if envelope["construction"]["schema"] == "lgz_q0_dataset_backbone_v1":
+        # This format records PAF offsets, not drawable reference intervals.
+        # The caller has the frozen segment snapshot for the actual path.
+        return None
     sizes = ({r["sequence"]: r["length_bp"] for r in q0_stats["sequences"]} if "sequences" in q0_stats else None)
     return project(envelope["construction"], refs, sizes)
 

@@ -52,7 +52,8 @@ def collect_q0_decisions(root: Path):
             or row_hash(rows, Q_SEGMENT_FIELDS) != frozen["q0_rows_sha256"]):
         raise ValueError("q0 report selection/source mapping differs from the published freeze")
     construction = envelope["construction"]
-    if construction.get("schema") != "lgz_q0_construction_v1":
+    backbone = construction.get("schema") == "lgz_q0_dataset_backbone_v1"
+    if not backbone and construction.get("schema") != "lgz_q0_construction_v1":
         raise ValueError("unsupported q0 construction report schema")
     contributions = defaultdict(Counter)
     contigs = defaultdict(set)
@@ -65,6 +66,19 @@ def collect_q0_decisions(root: Path):
     sources = [{"chr": chr_name, "dataset_name": dataset, **counts,
                 "source_contig_count": len(contigs[(chr_name, dataset)])}
                for (chr_name, dataset), counts in sorted(contributions.items())]
+    if backbone:
+        searches = construction["searches"]
+        selected = [name for name, search in searches.items() if search["path"] is not None]
+        fallback = construction.get("primary_fallback")
+        summary = {"selected_chromosomes": len(selected),
+                   "not_constructed_chromosomes": len(searches) - len(selected),
+                   "selected_source_bp": sum(row["source_bp"] for row in sources),
+                   "selected_datasets": len({row["dataset_name"] for row in sources})}
+        if fallback:
+            summary["primary_scaffolds"] = len(fallback["records"])
+        return {"mode": "unlocalized_primary_scaffolds" if fallback else "dataset_backbone",
+                "source": SELECTION, "source_sha256": selection_hash, "q0_sha256": q0_hash,
+                "summary": summary, "tables": {"q0_source_composition": bounded_table(sources)}}
     chromosome_rows, joins, reference_ranges, source_ranges, searches = [], [], [], [], []
     joins_by_kind = Counter()
     n_by_kind = Counter()
