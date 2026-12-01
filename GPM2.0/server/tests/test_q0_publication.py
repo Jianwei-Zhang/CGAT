@@ -180,8 +180,9 @@ class Q0PublicationTests(unittest.TestCase):
         self.assertEqual(frozen["sources"][0]["available"], [])
         decisions = json.loads((root / SELECTION).read_text())["construction"]
         path = decisions["searches"]["chr1"]["path"]
-        self.assertEqual(path['joins'], [])
-        self.assertEqual(path['slices'][0]['interval'], {'start':0, 'end':2837})
+        self.assertEqual([j['kind'] for j in path['joins']], ['input_assembly_gap'])
+        self.assertEqual(path['joins'][0]['gap_interval'], {'start':1200, 'end':1337})
+        self.assertEqual([p['interval'] for p in path['slices']], [{'start':0,'end':1200},{'start':1337,'end':2837}])
 
     def test_expanded_source_is_not_forged_into_an_original_assignment(self):
         fixture = EvidenceFixture({"chr1": 5000, "chr2": 5000})

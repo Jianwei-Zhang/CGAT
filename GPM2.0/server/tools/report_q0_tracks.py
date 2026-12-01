@@ -46,6 +46,59 @@ def references(stats):
     return result
 
 
+GAP_KINDS = frozenset(('gap', 'input_assembly_gap', 'unspecified_gap', 'reference_gap', 'reference_unknown', 'unknown'))
+
+
+def overlay_gaps(parts, gaps, *, final=False):
+    """Overlay maximal FASTA runs once, retaining source coordinates on both flanks."""
+    out = []; i = 0
+    for part in parts:
+        start, end = part['start'], part['end']
+        pos = start
+        while pos < end:
+            inside = i < len(gaps) and gaps[i][0] <= pos < gaps[i][1]
+            stop = min(end, gaps[i][1 if inside else 0]) if i < len(gaps) else end
+            if stop <= pos:
+                raise ValueError('gap inventory outside ordered path')
+            if inside:
+                if pos == gaps[i][0]:
+                    kind = 'gap' if final else part['kind'] if part['kind'] in GAP_KINDS else 'input_assembly_gap'
+                    gap = dict(start=pos, end=gaps[i][1], kind=kind)
+                    if final:
+                        gap.update(source=None, edit=part['edit'], gaps=part['gaps'])
+                    out.append(gap)
+                elif not final and part['kind'] == 'reference_unknown':
+                    # A placeholder touching source Ns is one mixed-origin FASTA run.
+                    out[-1]['kind'] = 'unspecified_gap'
+                if stop == gaps[i][1]:
+                    i += 1
+            else:
+                if part['kind'] in GAP_KINDS:
+                    raise ValueError('path Gap disagrees with FASTA')
+                piece = dict(part, start=pos, end=stop)
+                if 'source_start' in part:
+                    lo, hi = part['source_start'], part['source_end']
+                    piece['source_start'],piece['source_end'] = ((lo+pos-start,lo+stop-start) if part['strand']=='+' else (hi-(stop-start),hi-(pos-start)))
+                if final and part['source']:
+                    src = part['source']; lo,hi = src['span']
+                    piece['source'] = dict(src, span=([lo+pos-start,lo+stop-start] if src['strand']=='+' else [hi-(stop-start),hi-(pos-start)]))
+                out.append(piece)
+            pos = stop
+    if i != len(gaps):
+        raise ValueError('incomplete path for FASTA gap inventory')
+    return out
+
+
+def overlay_tracks(tracks, stats, *, final=False):
+    for track in tracks or ():
+        row = stats.get(track['chr'])
+        if row and row['gaps'] is not None:
+            if row['length_bp'] != track.get('length' if final else 'length_bp'):
+                raise ValueError('gap inventory and path length differ')
+            track['parts'] = overlay_gaps(track['parts'], row['gaps'], final=final)
+    return tracks
+
+
 def project(construction, refs, sizes=None):
     if construction["schema"] != "lgz_q0_construction_v1":
         raise ValueError("unknown q0 construction")
@@ -282,8 +335,10 @@ def bound_tracks(layout, q0, refs, q0_stats):
         raise ValueError("q0 selection changed or is unsupported")
     sizes = ({r["sequence"]: r["length_bp"] for r in q0_stats["sequences"]} if "sequences" in q0_stats else None)
     if envelope["construction"]["schema"] == "lgz_q0_dataset_backbone_v1":
-        return project_backbone(layout, envelope, refs, sizes)
-    return project(envelope["construction"], refs, sizes)
+        tracks = project_backbone(layout, envelope, refs, sizes)
+    else:
+        tracks = project(envelope["construction"], refs, sizes)
+    return overlay_tracks(tracks, references(q0_stats))
 
 
 def snapshot_tracks(table, refs, q0_stats, version="q0"):
@@ -326,4 +381,4 @@ def snapshot_tracks(table, refs, q0_stats, version="q0"):
             return None
         tracks.append({"chr": name, "length_bp": sizes.get(name), "ref": refs.get(name), "parts": ordered,
                        "bands": [], "status": "layout_only" if ordered else None})
-    return tracks
+    return overlay_tracks(tracks, references(q0_stats))

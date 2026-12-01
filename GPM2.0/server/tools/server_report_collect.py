@@ -243,7 +243,7 @@ def collect_lgz_inputs(root: Path) -> dict:
     return {"summary": {"reads_qc": "measured" if qc_enabled else "not_enabled"},
             "q0_construction": q0_decisions,
             "parameters": read_json(workspace_join(root, "grt/checkpoints/donor_freeze.json"), {}).get("fingerprint_payload"),
-            "sequence_versions": {"q0": sequence_stats(root, workspace_join(root, "grt/q/q0.fa"))},
+            "sequence_versions": {"q0": sequence_stats(root, workspace_join(root, "grt/q/q0.fa"), gap_positions=True)},
             "tables": {name: table(root, f"metadata/{filename}.tsv") for name, filename in {
                 "recipe": "grt_recipe", "quality": "grt_contig_quality",
                 "selection": "grt_contig_roles", "donor_sets": "grt_donor_sets",
@@ -268,7 +268,7 @@ def collect_lgz_result(root: Path, result: dict) -> dict:
     if evidence_dir:
         for path in sorted((workspace_join(root, evidence_dir)).glob("*.tsv")):
             tables[path.stem] = table(root, path.relative_to(root).as_posix(), row_limit=REPORT_PREVIEW_ROWS)
-    versions = {key: sequence_stats(root, workspace_join(root, f"grt/q/{key}.fa"))
+    versions = {key: sequence_stats(root, workspace_join(root, f"grt/q/{key}.fa"), gap_positions=True)
                 for key in (result["q_input_version"], result["q_output_version"])}
     notes = ["这里保留本阶段发布时的事件；最终保留情况见最终结果。"]
     if stage.startswith("step1_") and result.get("q_input_sha256") == result.get("q_output_sha256"):

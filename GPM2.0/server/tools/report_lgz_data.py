@@ -7,7 +7,7 @@ import re
 from report_repair_story import repair_stage, output_layout
 from report_structural_story import structural_stage
 from report_terminal_story import terminal_scene
-from report_q0_tracks import bound_tracks, references, snapshot_tracks
+from report_q0_tracks import GAP_KINDS, bound_tracks, overlay_gaps, references, snapshot_tracks
 from report_inventory import file_href, obj, physical
 from server_report_io import SCHEMA, timing_summary
 from render_server_report import REPORT_PREVIEW_ROWS
@@ -70,11 +70,17 @@ def _extract_version_tracks(facts, stage_id):
         )
     result = {}
     for qv, by_chr in grouped.items():
+        inventory = references((facts.get('sequence_versions') or {}).get(qv) or {})
         chroms = {}
         for chrom, segs in by_chr.items():
             segs.sort(key=lambda s: (s["start"], s["end"]))
             length_bp = max((s["end"] for s in segs), default=0)
-            gap_count = sum(1 for s in segs if s["kind"] == "gap")
+            row = inventory.get(chrom)
+            complete = (row and length_bp == row['length_bp'] and segs[0]['start'] == 0
+                        and all(a['end'] == b['start'] for a,b in zip(segs,segs[1:])))
+            if complete and row['gaps'] is not None:
+                segs = overlay_gaps(segs,row['gaps'])
+            gap_count = sum(1 for s in segs if s['kind'] in GAP_KINDS)
             patch_count = sum(1 for s in segs if s["patch"])
             chroms[chrom] = dict(
                 length_bp=length_bp,
@@ -367,7 +373,7 @@ def chromosome_rows(final):
     return rows
 
 
-def collect(layout):
+def collect(layout, *, recover_gap_positions=False):
     base = layout.relative("report")
     root = layout.root
     errors = []
@@ -467,11 +473,27 @@ def collect(layout):
     q0_stats = {}
     q0_table = None
 
+    recovered = {}
+
     def versions(facts):
         nonlocal q0_stats
         for k, v in facts.get("sequence_versions", {}).items():
             if re.fullmatch(r"q[0-4]", k) and v:
+                if recover_gap_positions and any(r.get('gap_count') and 'gap_intervals' not in r for r in v.get('sequences', ())):
+                    from server_report_io import fasta_stats
+                    sha = v.get('sha256')
+                    if sha not in recovered:
+                        path = physical(root, layout.relative(f'grt/q/{k}.fa'))
+                        if path.is_file():
+                            full = fasta_stats(path, gap_positions=True)
+                            if full['sha256'] != sha:
+                                raise ValueError('stage FASTA differs from historical report')
+                            recovered[sha] = full
+                    if sha in recovered:
+                        v = facts['sequence_versions'][k] = recovered[sha]
                 out["sequence_versions"][k] = stats(v)
+                if v.get('sha256') and any('gap_intervals' in row for row in v.get('sequences', ())):
+                    out.setdefault('gap_inventory', {})[v['sha256']] = references(v)
                 if k == "q0":
                     q0_stats = v
 

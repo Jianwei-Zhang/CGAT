@@ -23,7 +23,7 @@ _SHORT_TOOL = {
     "quartet": "quarTeT",
 }
 
-_GAP_KINDS = frozenset({"gap", "unspecified_gap", "reference_gap", "reference_unknown", "unknown"})
+from report_q0_tracks import GAP_KINDS as _GAP_KINDS
 
 
 def _calc_n50(lengths):
@@ -301,7 +301,7 @@ def _build_stage_tracks(vm, chr_order, colors, winning_v, winning_tool_rec, tel_
                 continue
             segs = []
             gaps = 0
-            for s in c.get("q0_segments") or c.get("segments") or []:
+            for s in c.get("parts") or c.get("q0_segments") or c.get("segments") or []:
                 a = int(s.get("start") if s.get("start") is not None else (s.get("q0_start") or 0))
                 b = int(s.get("end") if s.get("end") is not None else (s.get("q0_end") or 0))
                 if b <= a:
@@ -377,10 +377,10 @@ def _build_stage_tracks(vm, chr_order, colors, winning_v, winning_tool_rec, tel_
             rows[cname] = {"len": int(c.get("length") or 0), "gaps": gaps, "segs": segs}
         return rows if rows else None
 
-    q0_rows = _from_vt("q0") or _from_q0_scene()
-    q1_rows = _from_vt("q1") or _from_stage_paths("q1")
-    q2_rows = _from_vt("q2") or _from_stage_paths("q2")
-    q3_rows = _from_vt("q3") or _from_stage_paths("q3") or _from_chromosomes()
+    q0_rows = _from_q0_scene() or _from_vt("q0")
+    q1_rows = _from_stage_paths("q1") or _from_vt("q1")
+    q2_rows = _from_stage_paths("q2") or _from_vt("q2")
+    q3_rows = _from_stage_paths("q3") or _from_vt("q3") or _from_chromosomes()
     final_rows = _from_final()
     if not auto and not q3_rows and final_rows:
         q3_rows = final_rows

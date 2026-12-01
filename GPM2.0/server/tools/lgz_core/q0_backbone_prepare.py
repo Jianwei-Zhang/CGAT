@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from .common import Q_GAP_LENGTH, reverse_complement, stable_id, merged_intervals
 from .q0_dataset_backbone import PathScore, select
-from .q0_sources import Q0EvidenceError
+from .q0_sources import Interval, Q0EvidenceError, SourceKey, split_source
 
 
 def covered_bp(intervals):
@@ -73,7 +73,7 @@ def host_intervals(host, candidate, strand, sequence):
 SOURCE_GAP = re.compile(r'N{%d,}' % Q_GAP_LENGTH)
 
 
-def dataset_paths(ds, paf, refs, eligible, sequences, internal=None, row_index=None):
+def dataset_paths(ds, paf, refs, eligible, sequences, internal=None, row_index=None, informative=None):
     queries = defaultdict(list)
     indexed = defaultdict(list)
     with paf.open('rb') as stream:
@@ -123,7 +123,8 @@ def dataset_paths(ds, paf, refs, eligible, sequences, internal=None, row_index=N
                     raw.append(hit[4:6])
                     if hit[2] == st and 10 <= hit[6] < 255:
                         oriented.append(hit[4:6])
-        result[t] = PathScore(ds, tuple(parts), covered_bp(raw), covered_bp(oriented))
+        n_gaps = sum(len(informative[ds,q])-1 for q, _ in parts) if informative else 0
+        result[t] = PathScore(ds, tuple(parts), covered_bp(raw), covered_bp(oriented), n_gaps)
     return result
 
 
@@ -133,12 +134,15 @@ class Backbone:
     decisions: dict
 
 
-def build_backbone(root, refs, pafs, sequences, eligible):
+def build_backbone(root, refs, pafs, sequences, eligible, informative=None):
+    if informative is None:
+        informative = {k: tuple(s.interval for s in split_source(SourceKey(*k), sequences[k]).segments) for k in eligible}
+    eligible = {k for k in eligible if informative[k] and sequences[k].strip('N')}
     excluded = secondary_refs(root, refs)
     primary = {t:n for t,n in refs.items() if t not in excluded}
     internal = []
     indices = {ds: {} for ds in pafs}
-    pools = [dataset_paths(ds, paf, primary, eligible, sequences, internal, indices[ds]) for ds,paf in pafs.items()]
+    pools = [dataset_paths(ds, paf, primary, eligible, sequences, internal, indices[ds], informative) for ds,paf in pafs.items()]
     records, searches, occupied = {}, {}, []
     decisions = dict(schema='lgz_q0_dataset_backbone_v1', selector_identity='cgat-coverage-backbone-v1',
                      excluded_references=sorted(excluded), internal_candidates=internal,
@@ -149,28 +153,44 @@ def build_backbone(root, refs, pafs, sequences, eligible):
         interval = dict(start=0, end=len(sequences[ds,q]))
         occupied.append(dict(source=source, intervals=[interval]))
         return source, interval
+    def append_component(t, ds, q, st, slices, joins):
+        source, whole = occupy(ds, q)
+        spans = informative[ds,q]
+        if slices:
+            joins.append(dict(kind='reference_unknown', join_id=[t, slices[-1]['source'], source], n_bp=Q_GAP_LENGTH))
+        # End runs have no neighbour beyond the end. Keep them in the outer
+        # slice (and therefore in the original FASTA); only internal runs join slices.
+        for i, span in enumerate(spans if st == '+' else reversed(spans)):
+            lo = 0 if span == spans[0] else span.start
+            hi = whole['end'] if span == spans[-1] else span.end
+            if i:
+                a,b = (previous.end,span.start) if st == '+' else (span.end,previous.start)
+                joins.append(dict(kind='input_assembly_gap', join_id=[t,ds,q,a,b], n_bp=b-a,
+                                  gap_source=source, gap_interval=dict(start=a,end=b)))
+            slices.append(dict(source=source, interval=dict(start=lo,end=hi), placement_id=[t,ds,q], orientation=st))
+            previous = span
+
     for t, length in primary.items():
         p = select([pool[t] for pool in pools], length)
         slices, joins, pieces = [], [], []
         for q, st in p.components:
-            source, interval = occupy(p.ds, q)
-            if slices:
-                joins.append(dict(kind='unknown', join_id=[t, slices[-1]['source'], source], n_bp=100))
-            slices.append(dict(source=source, interval=interval, placement_id=[t,p.ds,q], orientation=st))
+            append_component(t,p.ds,q,st,slices,joins)
             seq = sequences[p.ds,q]
             pieces.append(seq if st == '+' else reverse_complement(seq))
         searches[t] = dict(dataset=p.ds, raw_ref_bp=p.footprint, oriented_ref_bp=p.oriented,
                            path=dict(slices=slices, joins=joins) if slices else None)
         if pieces:
-            records[t] = ('N'*100).join(pieces)
+            records[t] = ('N'*Q_GAP_LENGTH).join(pieces)
     if not records:
         first = next(iter(pafs))
         fallback = []
         for ds,q in sequences:
             if ds == first and (ds,q) in eligible and sequences[ds,q].strip('N'):
                 name = stable_id('q0-primary', [ds,q])
-                source, interval = occupy(ds,q)
-                fallback.append(dict(record=name, source=source, length=interval['end']))
+                slices, joins = [], []
+                append_component(name,ds,q,'+',slices,joins)
+                fallback.append(dict(record=name, source=slices[0]['source'], length=len(sequences[ds,q]),
+                                     path=dict(slices=slices, joins=joins)))
                 records[name] = sequences[ds,q]
         if not fallback:
             raise Q0EvidenceError('no usable primary assembly records for Q0')

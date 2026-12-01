@@ -80,7 +80,9 @@ def q0_rows(decisions, assignments):
     for row in assignments:
         assigned[(row["dataset_name"], row["seq_name"])].add(row["assigned_chr_name"])
     result = []
-    for chromosome, search in sorted(decisions["searches"].items()):
+    searches = dict(decisions['searches'])
+    searches.update((item['record'], item) for item in decisions.get('primary_fallback', {}).get('records', ()) if 'path' in item)
+    for chromosome, search in sorted(searches.items()):
         path = search["path"]
         if path is None:
             continue
@@ -109,6 +111,8 @@ def q0_rows(decisions, assignments):
                     result.append(row)
                     cursor += join["n_bp"]
     for item in decisions.get("primary_fallback", {}).get("records", ()):
+        if 'path' in item:
+            continue
         source = item["source"]
         name = item["record"]
         segment = stable_id("q0-original-source", [source, item["length"]])
@@ -302,7 +306,7 @@ def validate_prepared_q0(root: Path, *, source_root: Path | None = None, expecte
         actual_occupied[source].append(interval)
         piece = sequence[interval.start:interval.end]
         reconstructed[row["chr"]].append(piece if row["orientation"] == "+" else reverse_complement(piece))
-    for search in decisions["searches"].values():
+    for search in [*decisions['searches'].values(), *(r for r in (fallback or {}).get('records', ()) if 'path' in r)]:
         if search["path"] is None:
             continue
         for join in search["path"]["joins"]:

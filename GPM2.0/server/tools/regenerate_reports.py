@@ -173,7 +173,7 @@ def detach(vm, destination):
     walk(vm)
 
 
-def regenerate(root, output):
+def regenerate(root, output, *, recover_gap_positions=False):
     layout = WorkspaceLayout.detect(root)
     root = layout.root
     output = Path(output).absolute()
@@ -191,7 +191,7 @@ def regenerate(root, output):
         and not physical(root, "06_report/report.html").is_file()
     ):
         raise ValueError("no existing Server report to regenerate")
-    vm = build_overview_view_model(root)
+    vm = build_overview_view_model(root, recover_gap_positions=recover_gap_positions)
     private = private_paths(layout)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
@@ -299,6 +299,7 @@ def regenerate(root, output):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server-dir", type=Path, required=True)
+    parser.add_argument('--recover-gap-positions', action='store_true', help='With --out-dir, read published FASTAs when historical statistics lack gap coordinates')
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--out-dir", type=Path)
     group.add_argument(
@@ -308,8 +309,10 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
     if args.out_dir:
-        print(regenerate(args.server_dir, args.out_dir))
+        print(regenerate(args.server_dir, args.out_dir, recover_gap_positions=args.recover_gap_positions))
         return
+    if args.recover_gap_positions:
+        parser.error('--recover-gap-positions requires --out-dir')
     from run_all_runner import WorkspaceLock, new_run_id
     from refinement_jobs_index import refresh_after_delivery
 

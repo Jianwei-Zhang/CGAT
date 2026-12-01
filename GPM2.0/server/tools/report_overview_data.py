@@ -532,9 +532,9 @@ def refinement(layout, batch):
     return out
 
 
-def build_overview_view_model(root, batch=None, *, mode=None, verify_content=False, generated_at=None):
+def build_overview_view_model(root, batch=None, *, mode=None, verify_content=False, generated_at=None, recover_gap_positions=False):
     layout = WorkspaceLayout.detect(root)
-    lgz = collect(layout)
+    lgz = collect(layout, recover_gap_positions=recover_gap_positions)
     manual = manual_batches(layout, verify_content)
     if len(lgz["diagnostics"]) > 200:
         lgz["diagnostics"] = lgz["diagnostics"][:200]
@@ -580,12 +580,13 @@ def build_overview_view_model(root, batch=None, *, mode=None, verify_content=Fal
         )
     from report_final_story import final_versions
     pickups = pickup(layout, batch, manual, verify_content)
-    finals = final_versions(layout, lgz, ref, batch, pickups, mode, verify_content)
+    finals = final_versions(layout, lgz, ref, batch, pickups, mode, verify_content, recover_gap_positions)
     if detect_mode and mode=='manual_only' and lgz.get('final_fasta_sha256'):
         # Older LGZ-only runs have no automatic-refinement completion. Preserve
         # their verified baseline before appending 08, but never borrow stale q3.
-        finals=final_versions(layout,lgz,ref,batch,pickups,'lgz_only',verify_content)
+        finals=final_versions(layout,lgz,ref,batch,pickups,'lgz_only',verify_content,recover_gap_positions)
         if finals:mode='lgz_only'
+    lgz.pop('gap_inventory', None)
     return dict(
         meta=dict(
             schema_version="cgat.report-overview.v1",

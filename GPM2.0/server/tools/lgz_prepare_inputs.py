@@ -946,7 +946,7 @@ def _prepare(args: argparse.Namespace, workers) -> None:
         try:
             progress('selecting chromosome backbones from existing reference PAFs')
             eligible = {key for key in sequences if valid_sequence[key] and qc_pass[key]}
-            construction = build_backbone(server_dir, reference_lengths, paf_paths, sequences, eligible)
+            construction = build_backbone(server_dir, reference_lengths, paf_paths, sequences, eligible, informative)
         except Q0EvidenceError as exc:
             fail(f"q0 selection failed: {exc}")
         progress("writing Q0 and freezing ordinary and telomere donors")
