@@ -393,32 +393,77 @@ def mummer_available_memory() -> tuple[int | None, str]:
 
 
 class MemoryGate:
-    """Reserve bytes before submission, across chromosomes and query modes."""
+    """Reserve bytes before submission, gated by both calibrated estimates and live headroom."""
+
+    LIVE_REFRESH_SECONDS = 10.0
+    WARMUP_SECONDS = 30.0
+    THROTTLE_LOG_SECONDS = 60.0
 
     def __init__(self, pool, capacity, sizes, room):
         self.pool, self.capacity, self.sizes = pool, capacity, sizes
         self.budget = None if room is None else room * 7 // 10
-        self.retry_at = time.monotonic() + job_headroom.RETRY_SECONDS
+        self.reserve = 0 if room is None else room - self.budget
+        now = time.monotonic()
+        self.live_room = room
+        self.live_checked_at = now
+        self.retry_at = now + job_headroom.RETRY_SECONDS
+        self.probing = False
+        self.last_throttle_log = 0.0
         self.lock = Lock()
         self.pending = []
         self.running = {}
+        self.started_at = {}
         self.failure = None
         self.heavy = max(sizes)
         self.calibrated = False
+        self.observed_heavy = 0
         self.scale = 1024
 
     @staticmethod
     def base(size, query):
         return max(512 << 20, 32 * size + 4 * query)
 
+    def _estimate(self, base):
+        return (base * self.scale + 1023) // 1024
+
     def observe(self, size, query, peak):
-        if peak and size * 2 >= self.heavy:
+        if peak:
             base = self.base(size, query)
             with self.lock:
                 self.scale = max(self.scale, (1024 * peak + base - 1) // base)
-                self.calibrated = True
+                if size * 2 >= self.heavy:
+                    self.observed_heavy += 1
+                    self.calibrated = True
+
+    def _refresh_live(self):
+        now = time.monotonic()
+        with self.lock:
+            if self.probing:
+                return
+            if self.budget is None:
+                if now < self.retry_at:
+                    return
+            elif now - self.live_checked_at < self.LIVE_REFRESH_SECONDS:
+                return
+            self.probing = True
+        room = None
+        try:
+            room, _ = mummer_available_memory()
+        finally:
+            refreshed = time.monotonic()
+            with self.lock:
+                self.probing = False
+                self.live_checked_at = refreshed
+                if self.budget is None:
+                    self.retry_at = refreshed + job_headroom.RETRY_SECONDS
+                    if room is not None:
+                        self.budget = room * 7 // 10
+                        self.reserve = room - self.budget
+                if room is not None:
+                    self.live_room = room
 
     def submit(self, size, query, fn, args):
+        self._refresh_live()
         future = Future()
         with self.lock:
             if self.failure is None:
@@ -429,24 +474,57 @@ class MemoryGate:
         return future
 
     def dispatch(self):
-        # Called under lock. Reprice even in-flight reservations after calibration.
-        if self.budget is None and time.monotonic() >= self.retry_at:
+        # Called under lock. Reprice in-flight reservations and brake on live headroom.
+        now = time.monotonic()
+        if self.budget is None and now >= self.retry_at:
             room, _ = mummer_available_memory()
-            self.budget = None if room is None else room * 7 // 10
-            self.retry_at = time.monotonic() + job_headroom.RETRY_SECONDS
-        width = 1 if self.budget is None else self.capacity if self.calibrated else min(2, self.capacity)
+            self.live_checked_at = now
+            self.retry_at = now + job_headroom.RETRY_SECONDS
+            if room is not None:
+                self.budget = room * 7 // 10
+                self.reserve = room - self.budget
+                self.live_room = room
+        if self.budget is None:
+            width = 1
+        elif not self.calibrated:
+            width = min(2, self.capacity)
+        else:
+            width = min(self.capacity, 2 << min(self.observed_heavy, 6))
         reserved = sum(self.running.values())
+        warmup = sum(self._estimate(b) for f, b in self.running.items()
+                     if now - self.started_at.get(f, 0.0) < self.WARMUP_SECONDS)
         while self.pending and len(self.running) < width:
+            live_blocked = False
             for i, (base, future, fn, args) in enumerate(self.pending):
-                if not self.running or (reserved + base) * self.scale <= (self.budget or 0) * 1024:
+                if not self.running:
                     break
+                if (reserved + base) * self.scale > (self.budget or 0) * 1024:
+                    continue
+                est = self._estimate(base)
+                if self.live_room is not None and self.live_room - warmup - est < self.reserve:
+                    live_blocked = True
+                    continue
+                break
             else:
+                if live_blocked and now - self.last_throttle_log >= self.THROTTLE_LOG_SECONDS:
+                    self.last_throttle_log = now
+                    print(
+                        f"LGZ MUMmer memory gate: throttling dispatch "
+                        f"(running={len(self.running)} pending={len(self.pending)} "
+                        f"live_avail_gib={self.live_room / 2**30:.2f} "
+                        f"warmup_gib={warmup / 2**30:.2f} "
+                        f"reserve_gib={self.reserve / 2**30:.2f} "
+                        f"scale={self.scale / 1024:.2f}x)",
+                        flush=True,
+                    )
                 return
             self.pending.pop(i)
             if not future.set_running_or_notify_cancel():
                 continue
             self.running[future] = base
+            self.started_at[future] = now
             reserved += base
+            warmup += self._estimate(base)
             self.pool.submit(self.run, future, fn, args)
 
     def run(self, future, fn, args):
@@ -463,8 +541,10 @@ class MemoryGate:
         else:
             future.set_result(result)
         finally:
+            self._refresh_live()
             with self.lock:
-                del self.running[future]
+                self.running.pop(future, None)
+                self.started_at.pop(future, None)
                 self.dispatch()
 
 

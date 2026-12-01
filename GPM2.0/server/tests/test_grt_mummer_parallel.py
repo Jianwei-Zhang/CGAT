@@ -33,6 +33,51 @@ class MummerJobMemoryTests(unittest.TestCase):
         self.assertEqual(set(gate.running), {second, small})
         self.assertFalse(third.running())
 
+    def test_memory_gate_throttles_on_live_headroom_drop_and_recovers(self):
+        from unittest.mock import Mock
+        pool = Mock()
+        big = 64 << 20  # base = 2 GiB
+        clock = [100.0]
+        live = [160 << 30]
+        with patch.object(engine.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(engine, "mummer_available_memory", side_effect=lambda: (live[0], "cgroup_v2")):
+            gate = engine.MemoryGate(pool, 32, [big] * 10, 160 << 30)
+            for _ in range(4):
+                gate.observe(big, 0, 2 << 30)
+            # Static budget = 112 GiB, reserve = 48 GiB; 10 * 2 GiB = 20 GiB << 112 GiB.
+            f1 = gate.submit(big, 0, lambda: None, ())
+            f2 = gate.submit(big, 0, lambda: None, ())
+            self.assertEqual(set(gate.running), {f1, f2})
+            # Advance past refresh + warmup and simulate a repeat-heavy RSS spike leaving only 40 GiB.
+            clock[0] += 40.0
+            live[0] = 40 << 30
+            f3 = gate.submit(big, 0, lambda: None, ())
+            self.assertNotIn(f3, gate.running)
+            self.assertFalse(f3.running())
+            # When live headroom recovers above reserve + est, completing a worker resumes dispatch.
+            clock[0] += 15.0
+            live[0] = 90 << 30
+            fn, *args = pool.submit.call_args_list[0].args
+            fn(*args)
+            self.assertIn(f3, gate.running)
+
+    def test_memory_gate_ramps_smoothly_and_tightens_scale_on_late_spike(self):
+        from unittest.mock import Mock
+        pool = Mock()
+        big = 32 << 20  # base = 1 GiB
+        gate = engine.MemoryGate(pool, 32, [big, 1], 160 << 30)
+        gate.observe(big, 0, 1 << 30)
+        # First calibration caps width at 4 rather than jumping straight from 2 to 32.
+        submitted = [gate.submit(big, 0, lambda: None, ()) for _ in range(10)]
+        self.assertEqual(len(gate.running), 4)
+        # Even a smaller partition with a high-repeat peak tightens scale monotonically.
+        gate.observe(1, 0, 4 << 30)
+        self.assertGreaterEqual(gate.scale, 8 * 1024)
+        # Subsequent heavy observations ramp concurrency smoothly.
+        gate.observe(big, 0, 1 << 30)
+        gate.observe(big, 0, 1 << 30)
+        self.assertEqual(gate.observed_heavy, 3)
+
     def test_worker_admission_uses_remaining_job_memory_on_v1(self):
         # Host free RAM does not give a worker permission to use the whole node.
         with tempfile.TemporaryDirectory() as tmp:
