@@ -653,8 +653,10 @@ def q0_card(lgz):
         bands = []
         for band in track["bands"]:
             v, q, n = band["ref"], band["q"], band["bp"]
-            points = f"{pct(v)},0 {pct(v+n)},0 {pct(q+n+q_offset)},1 {pct(q+q_offset)},1"
-            bands.append(f'<polygon points="{points}"><title>Ref {v+1:,}–{v+n:,} → q0 {q+1:,}–{q+n:,} · {esc(band["via"])}</title></polygon>')
+            ref_n = band.get("ref_bp", n)
+            q_n = band.get("q_bp", n)
+            points = f"{pct(v)},0 {pct(v+ref_n)},0 {pct(q+q_n+q_offset)},1 {pct(q+q_offset)},1"
+            bands.append(f'<polygon points="{points}"><title>Ref {v+1:,}–{v+ref_n:,} → q0 {q+1:,}–{q+q_n:,} · {esc(band["via"])}</title></polygon>')
         parts = []
         chr_gaps = 0
         for seg in track["parts"]:

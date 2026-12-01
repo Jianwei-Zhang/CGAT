@@ -246,3 +246,79 @@ class Q0ReportTests(unittest.TestCase):
         self.assertIn("Gap 数净变化", html)
         self.assertNotIn("关闭 Gap", html)
         self.assertIn("减少不等于真实缺失序列闭合", html)
+
+    def test_backbone_q0_scene_projects_paf_bands_and_handles_missing_or_tampered_paf(self):
+        from report_q0_tracks import bound_tracks
+        from render_path_story import q0_card
+        from run_orchestration import sha256_file
+        from workspace_layout import WorkspaceLayout
+        from lgz_core.q0_backbone_prepare import build_backbone
+
+        ws = self.directory / "backbone_ws"
+        paf = ws / "runs/dsA_vs_ref/result.paf"
+        paf.parent.mkdir(parents=True, exist_ok=True)
+        # Two contigs on chr1: ctg1 (+, len 2000, ref 0..2050 -> indel width diff),
+        # ctg2 (-, len 1500, ref 2150..3650); plus unconstructed chr2.
+        paf.write_text(
+            "ctg1\t2000\t10\t1990\t+\tchr1\t4000\t0\t2050\t1950\t2050\t60\n"
+            "ctg2\t1500\t50\t1450\t-\tchr1\t4000\t2150\t3600\t1380\t1450\t60\n",
+            encoding="utf-8",
+        )
+        seqs = {("dsA", "ctg1"): "A" * 2000, ("dsA", "ctg2"): "C" * 1500}
+        refs = {"chr1": 4000, "chr2": 2000}
+        built = build_backbone(ws, refs, {"dsA": paf}, seqs, set(seqs))
+        sel_rel = "metadata/grt_q0_selection.json"
+        sel_path = ws / sel_rel
+        sel_path.parent.mkdir(parents=True, exist_ok=True)
+        paf_rel = "runs/dsA_vs_ref/result.paf"
+        envelope = {
+            "schema": "lgz_q0_selection_artifact_v1",
+            "construction": built.decisions,
+            "artifact_hashes": {paf_rel: sha256_file(paf)},
+        }
+        sel_path.write_text(json.dumps(envelope, sort_keys=True), encoding="utf-8")
+
+        layout = WorkspaceLayout.detect(ws)
+        q0_info = {
+            "source": sel_rel,
+            "source_sha256": sha256_file(sel_path),
+            "q0_sha256": "0" * 64,
+        }
+        ref_tracks = {
+            "chr1": {"length_bp": 4000, "gaps": []},
+            "chr2": {"length_bp": 2000, "gaps": []},
+        }
+        q0_stats = {
+            "sha256": "0" * 64,
+            "sequences": [{"sequence": "chr1", "length_bp": 3600}],
+        }
+        tracks = bound_tracks(layout, q0_info, ref_tracks, q0_stats)
+        self.assertIsNotNone(tracks)
+        chr1, chr2 = tracks
+        self.assertEqual(chr1["status"], "partial_path")
+        self.assertEqual(chr1["length_bp"], 3600)
+        self.assertEqual(chr1["parts"][1], {"start": 2000, "end": 2100, "kind": "reference_unknown"})
+        self.assertEqual(
+            chr1["bands"],
+            [
+                {"q": 10, "ref": 0, "bp": 1980, "q_bp": 1980, "ref_bp": 2050, "via": "reference"},
+                {"q": 2150, "ref": 2150, "bp": 1400, "q_bp": 1400, "ref_bp": 1450, "via": "reference"},
+            ],
+        )
+        self.assertEqual(chr2["status"], "not_constructed")
+        self.assertIsNone(chr2["length_bp"])
+
+        html = q0_card({"q0_scene": tracks, "inputs": {"assemblies": [{"name": "dsA"}]}})
+        self.assertEqual(html.count("<polygon "), 2)
+        self.assertNotIn("仅有路径；未记录对应比对", html)
+        self.assertIn("Ref 1–2,050 → q0 11–1,990", html)
+        self.assertIn("Ref 2,151–3,600 → q0 2,151–3,550", html)
+
+        # Tampered PAF is rejected rather than drawing unverified alignments.
+        paf.write_text(paf.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "no longer belongs"):
+            bound_tracks(layout, q0_info, ref_tracks, q0_stats)
+
+        # Missing PAF falls back cleanly (returns None so caller can use snapshot_tracks).
+        paf.unlink()
+        self.assertIsNone(bound_tracks(layout, q0_info, ref_tracks, q0_stats))

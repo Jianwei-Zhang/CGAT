@@ -5,6 +5,7 @@ FASTA synthesis or re-use of coordinates from an unrelated stage is permitted.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 
 from report_inventory import SHA, physical
@@ -112,6 +113,151 @@ def project(construction, refs, sizes=None):
     return result
 
 
+def _backbone_join_kind(kind):
+    if kind == "unknown":
+        return "reference_unknown"
+    if kind in ("sequence_overlap", "input_assembly_gap", "reference_unknown"):
+        return kind
+    raise ValueError("invalid q0 join")
+
+
+def _clip_paf_interval(qs, qe, ts, te, lo, hi, strand):
+    l, r = max(lo, qs), min(hi, qe)
+    if l >= r:
+        return None
+    if l == qs and r == qe:
+        return l, r, ts, te
+    span_q, span_r = qe - qs, te - ts
+    if strand == "+":
+        ref_start = ts + ((l - qs) * span_r) // span_q
+        ref_end = ts + ((r - qs) * span_r) // span_q
+    else:
+        ref_start = ts + ((qe - r) * span_r) // span_q
+        ref_end = ts + ((qe - l) * span_r) // span_q
+    if ref_end <= ref_start:
+        return None
+    return l, r, ref_start, ref_end
+
+
+def project_backbone(layout, envelope, refs, sizes=None):
+    construction = envelope["construction"]
+    if construction["schema"] != "lgz_q0_dataset_backbone_v1":
+        raise ValueError("unknown q0 backbone construction")
+    if construction.get("primary_fallback"):
+        return None
+    searches = construction.get("searches")
+    evidence = construction.get("evidence")
+    row_index = construction.get("reference_row_index")
+    if not isinstance(searches, dict) or not isinstance(evidence, dict) or not isinstance(row_index, dict):
+        return None
+    artifact_hashes = envelope.get("artifact_hashes")
+    if artifact_hashes is None:
+        artifact_hashes = {}
+    if not isinstance(artifact_hashes, dict):
+        raise ValueError("invalid q0 artifact hashes")
+
+    used_datasets = {
+        piece["source"]["dataset"]
+        for search in searches.values()
+        if isinstance(search, dict) and search.get("path")
+        for piece in search["path"]["slices"]
+    }
+    paf_paths = {}
+    paf_signatures = {}
+    for ds in sorted(used_datasets):
+        entry = evidence.get(ds)
+        rel = entry.get("artifact") if isinstance(entry, dict) else None
+        if not rel:
+            return None
+        paf = physical(layout.root, layout.relative(rel))
+        if not paf.is_file():
+            return None
+        before = file_signature(paf)
+        expected_hash = artifact_hashes.get(rel)
+        if expected_hash is not None:
+            if not SHA.fullmatch(expected_hash):
+                raise ValueError("invalid q0 alignment hash")
+            if sha256_file(paf) != expected_hash:
+                raise ValueError("q0 alignment artifact no longer belongs to this report")
+        paf_paths[ds] = paf
+        paf_signatures[ds] = before
+
+    result = []
+    with contextlib.ExitStack() as stack:
+        streams = {ds: stack.enter_context(paf.open("rb")) for ds, paf in paf_paths.items()}
+        for chrom in dict.fromkeys([*refs, *searches]):
+            label(chrom)
+            ref = refs.get(chrom)
+            search = searches.get(chrom)
+            path = search["path"] if isinstance(search, dict) else None
+            status = ("partial_path" if path is not None else "not_constructed") if search is not None else None
+            track = {"chr": chrom, "ref": ref, "status": status, "length_bp": None, "parts": [], "bands": []}
+            result.append(track)
+            if path is None:
+                if sizes and chrom in sizes:
+                    raise ValueError("unexpected q0 FASTA record")
+                continue
+            slices, joins = path["slices"], path["joins"]
+            if not slices or len(joins) + 1 != len(slices):
+                raise ValueError("invalid q0 slice order")
+            cursor = 0
+            for i, piece in enumerate(slices):
+                lo, hi = interval(piece["interval"])
+                strand = piece["orientation"]
+                if strand not in ("+", "-"):
+                    raise ValueError("invalid q0 slice orientation")
+                dataset, name = (label(piece["source"][k]) for k in ("dataset", "contig"))
+                track["parts"].append({"start": cursor, "end": cursor + hi - lo, "kind": "source", "dataset": dataset,
+                                       "name": name, "source_start": lo, "source_end": hi, "strand": strand})
+                ds_rows = row_index.get(dataset)
+                rows = ds_rows.get(name) if isinstance(ds_rows, dict) else None
+                if ref and rows:
+                    stream = streams[dataset]
+                    for entry in rows:
+                        if not isinstance(entry, (list, tuple)) or len(entry) != 3 or not all(type(v) is int for v in entry):
+                            raise ValueError("invalid q0 backbone PAF index entry")
+                        rec_qs, rec_qe, offset = entry
+                        if offset < 0:
+                            raise ValueError("invalid q0 backbone PAF offset")
+                        stream.seek(offset)
+                        raw_line = stream.readline()
+                        fields = raw_line.split(None, 12)
+                        if len(fields) < 12:
+                            raise ValueError("truncated q0 backbone PAF row")
+                        q, ql_s, qs_s, qe_s, st_s, t, tl_s, ts_s, te_s, _, _, mq_s = (v.decode("utf-8") for v in fields[:12])
+                        ql, qs, qe, tl, ts, te, mq = int(ql_s), int(qs_s), int(qe_s), int(tl_s), int(ts_s), int(te_s), int(mq_s)
+                        if (q != name or t != chrom or st_s != strand or qs != rec_qs or qe != rec_qe
+                                or not (0 <= qs < qe <= ql) or not (0 <= ts < te <= tl)
+                                or not (10 <= mq < 255) or tl != ref["length_bp"]):
+                            raise ValueError("q0 backbone PAF row disagrees with published selection")
+                        clipped = _clip_paf_interval(qs, qe, ts, te, lo, hi, strand)
+                        if clipped is None:
+                            continue
+                        l, r, ref_start, ref_end = clipped
+                        q_start = cursor + (l - lo if strand == "+" else hi - r)
+                        q_bp = r - l
+                        ref_bp = ref_end - ref_start
+                        track["bands"].append({"q": q_start, "ref": ref_start, "bp": q_bp,
+                                               "q_bp": q_bp, "ref_bp": ref_bp, "via": "reference"})
+                cursor += hi - lo
+                if i < len(joins):
+                    join = joins[i]
+                    n, kind = join["n_bp"], _backbone_join_kind(join["kind"])
+                    if type(n) is not int or n < 0 or (n == 0) != (kind == "sequence_overlap"):
+                        raise ValueError("invalid q0 join")
+                    if n:
+                        track["parts"].append({"start": cursor, "end": cursor + n, "kind": kind})
+                        cursor += n
+            track["bands"].sort(key=lambda b: (b["ref"], b["q"], b["ref_bp"], b["q_bp"]))
+            if sizes is not None and sizes.get(chrom) != cursor:
+                raise ValueError("q0 plot differs from recorded FASTA length")
+            track["length_bp"] = cursor
+    for ds, paf in paf_paths.items():
+        if file_signature(paf) != paf_signatures[ds]:
+            raise ValueError("q0 alignment artifact changed during report projection")
+    return result
+
+
 def bound_tracks(layout, q0, refs, q0_stats):
     expected = q0.get("source_sha256")
     if not expected or q0.get("source") != SELECTION:
@@ -128,11 +274,9 @@ def bound_tracks(layout, q0, refs, q0_stats):
         envelope = json.load(stream)
     if file_signature(file) != before or envelope["schema"] != SELECTION_SCHEMA:
         raise ValueError("q0 selection changed or is unsupported")
-    if envelope["construction"]["schema"] == "lgz_q0_dataset_backbone_v1":
-        # This format records PAF offsets, not drawable reference intervals.
-        # The caller has the frozen segment snapshot for the actual path.
-        return None
     sizes = ({r["sequence"]: r["length_bp"] for r in q0_stats["sequences"]} if "sequences" in q0_stats else None)
+    if envelope["construction"]["schema"] == "lgz_q0_dataset_backbone_v1":
+        return project_backbone(layout, envelope, refs, sizes)
     return project(envelope["construction"], refs, sizes)
 
 
