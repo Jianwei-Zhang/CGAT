@@ -13,6 +13,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -62,6 +63,33 @@ def gate(request,iteration,body):
             'if [ "$cgat_lr_state" -eq 1 ]; then\n'+body+"\n"+callback("commit")+"\nfi\n")
 
 
+def best_match(script, source, target=256 << 20, *, stdout=None):
+    """The native vote uses all tags of one read (field before the first colon)."""
+    source = Path(source)
+    def run(batch):
+        subprocess.run(['perl', script, batch], stdout=stdout, check=True)
+    if source.stat().st_size <= target:
+        run(source)
+        return
+    with tempfile.TemporaryDirectory(prefix='.lr-best-', dir=source.parent) as tmp:
+        ordered, batch = Path(tmp)/'ordered', Path(tmp)/'batch'
+        subprocess.run(['sort', '-s', '-t:', '-k1,1', '-S', '128M', '--parallel=1',
+                        '-T', tmp, '-o', ordered, '--', source], env={**os.environ, 'LC_ALL':'C'}, check=True)
+        with ordered.open('rb') as rows, batch.open('w+b') as part:
+            previous = None
+            for line in rows:
+                key = line.partition(b':')[0]
+                if previous != key and part.tell() >= target:
+                    part.flush()
+                    run(batch)
+                    part.seek(0)
+                    part.truncate()
+                part.write(line)
+                previous = key
+            part.flush()
+            run(batch)
+
+
 def generated_driver(request):
     source = Path(request["command"][4])
     if digest(source) != request["source_sha256"]:
@@ -76,6 +104,11 @@ def generated_driver(request):
     next_end = text.index(last)+len(last)
     text = text[:next_start]+gate(request,'"$j"',text[next_start:next_end])+text[next_end:]
     text = text[:first_start]+gate(request,"1",text[first_start:first_end])+text[first_end:]
+    vote = 'perl $program/best-match-LR.pl '
+    if text.count(vote) != 2:
+        raise PathError('LR best-match sites differ from their pin')
+    wrapper = shlex.join([request['python'], '-I', '-B', str(Path(__file__).resolve()), '--best-match'])
+    text = text.replace(vote, wrapper + ' "$program/best-match-LR.pl" ')
     # Preserve concurrency, but native bare wait must not hide child errors.
     coverage = "perl $program/coverage_calculator.pl $FILE $FILE.coverage &"
     if text.count(coverage) != 2:
@@ -358,6 +391,9 @@ def capture_units(root,run_id,code,*,required=False):
 
 def main():
     args = sys.argv[1:]
+    if len(args) == 3 and args[0] == '--best-match':
+        best_match(*args[1:])
+        return 0
     if len(args)<2 or args[0] != "--request": raise PathError("LR wrapper requires its sealed request")
     request_path = Path(args[1]).absolute(); root = native_request_root(request_path)
     request = checked_json(root,request_path)

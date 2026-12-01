@@ -70,6 +70,22 @@ with Path(os.environ['CGAT_TEST_LR_CALLS']).open('a') as out: out.write(args[0]+
 '''
 
 
+class BestMatchTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('CGAT_TEST_LR_DRIVER'), 'requires pinned LR program directory')
+    def test_native_votes_keep_nonadjacent_tags_ties_and_duplicates(self):
+        helper = Path(os.environ['CGAT_TEST_LR_DRIVER']).with_name('best-match-LR.pl')
+        rows = [('R2:7','b'), ('R1:4','a'), ('R3:9','b'), ('R2:3','a'),
+                ('R1:2','a'), ('R3:9','b'), ('R1:8','b'), ('R4:0','a')]
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp)/'hits'; out = Path(tmp)/'result'
+            src.write_text(''.join(f'{tag}\t1\t2\t3\t{ctg}\t4\t5\n' for tag,ctg in rows))
+            expected = subprocess.check_output(['perl',helper,src]).splitlines()
+            self.assertEqual(len(expected),3)
+            with out.open('wb') as stream:
+                lr.best_match(helper,src,target=1,stdout=stream)
+            self.assertCountEqual(out.read_bytes().splitlines(),expected)
+
+
 @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("perl") and os.environ.get("CGAT_TEST_LR_DRIVER"),
                      "opt-in pinned LR shell driver with controlled binaries")
 class LrUnitTests(unittest.TestCase):
