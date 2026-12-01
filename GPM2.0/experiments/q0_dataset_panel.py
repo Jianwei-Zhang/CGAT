@@ -78,6 +78,17 @@ def dominant_chain(anchors, strand):
     return path[::-1]
 
 
+def extending_path(rows):
+    """Keep advancing reference envelopes. An overlap is not a source trim."""
+    ordered = sorted(rows, key=lambda a: (a.intervals[0][0], -a.intervals[-1][1],
+                                           -width(a.intervals), a.name))
+    path = []
+    for row in ordered:
+        if not path or row.intervals[-1][1] > path[-1].intervals[-1][1]:
+            path.append(row)
+    return path
+
+
 def reference_roles(root, refs):
     """NCBI assembly report beside the run, otherwise explicit FASTA id tokens only."""
     roles = {}
@@ -182,7 +193,7 @@ def candidates(root, refs, rescue, roles=None):
     return datasets, old, new
 
 
-def compare(root, out, rescue=False, role_aware=False):
+def compare(root, out, rescue=False, role_aware=False, overlap=False):
     with (root / "01_inputs/01_reference/ref.fa.fai").open() as f:
         refs = {r[0]: int(r[1]) for r in csv.reader(f, delimiter="\t")}
     roles = reference_roles(root, refs) if role_aware else None
@@ -196,8 +207,9 @@ def compare(root, out, rescue=False, role_aware=False):
         if roles is not None and roles[t] in SECONDARY:
             emit("excluded_" + roles[t], "", [])
             continue
-        paths = [chain(new[ds, t]) for ds in datasets]
-        bp = [sum(width(a.intervals) for a in p) for p in paths]
+        build = extending_path if overlap else chain
+        paths = [build(new[ds, t]) for ds in datasets]
+        bp = [width(iv for a in p for iv in a.intervals) for p in paths]
         for pct in (0, 1, 2):
             viable = [i for i, p in enumerate(paths) if p and max(bp) - bp[i] <= length * pct / 100]
             i = min(viable, key=lambda i: (len(paths[i]), -bp[i], i)) if viable else 0
@@ -208,10 +220,11 @@ if __name__ == "__main__":
     import sys
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--role-aware", action="store_true", help="use strongest primary collinear placement, exclude un/alt")
+    parser.add_argument("--overlap", action="store_true", help="allow advancing contigs to overlap; do not infer a source trim")
     parser.add_argument("--dominant-chain", action="store_true", help="compare a 95%% dominant-chain panel")
     parser.add_argument("runs", type=Path, nargs="+")
     out = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
     out.writerow("run chr ref_bp strategy dataset components footprint_bp oriented_contigs".split())
     args = parser.parse_args()
     for run in args.runs:
-        compare(run, out, args.dominant_chain, args.role_aware)
+        compare(run, out, args.dominant_chain, args.role_aware, args.overlap)
