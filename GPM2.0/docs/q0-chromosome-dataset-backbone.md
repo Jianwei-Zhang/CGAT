@@ -34,3 +34,14 @@
 2026-12-01 对照：`uv run --no-project --with ragtag==2.1.0 --with "numpy<2" python GPM2.0/experiments/q0_ragtag_panel.py RUN...` 仅消费现有参考 PAF，不启动 mapper。输出各 DS 的 RagTag 排布及逐组获选路径。以首份 DS 为基线，只有原始参考覆盖并集和同向 MAPQ≥10（排除 255）覆盖并集均不下降、未知接头不增加时才自动换 DS；否则保留基线与备选。首份没有路径则允许其他 DS 提供。这里比较覆盖量而非逐区间一致性，不证明局部无错接。ZS11 C08 确认 6 组件、56,449,876 bp 参考覆盖、5 个未验证接头；A09 与果蝇 X 均保留单组件。此实验没有生成 Final FASTA 或宣称接头闭合。
 
 两项目路径验收通过后接入正式 Server 并固定版本。八项目在独立输出目录从匹配的参考/组装比对继续，重建 Q0、供体冻结、LGZ 与依赖新 LGZ 的精修。禁止复用旧 Q0 或下游完成标记；旧工作区和 142 已交付版本保留到新结果验收。每项目分别登记输入、复用步骤、新版本和作业号。
+
+### 实际 Q0 与 Q1 读取验收（2026-12-01）
+
+`experiments/q0_materialize_panel.py RUN PANEL.tsv NEW_DIR` 使用选中的整条 contig 和未知接头的 100 N 生成 `q0.fa`、`grt_q_segments.tsv` 和来源区间表 `source_intervals.tsv`。在 180 的独立目录 `~/cgat-reads-debug/q0-backbone-panel.p8WsIX/` 使用项目冻结的 `.lib/tools`，逐染色体调用 `load_q_paths` 重建 FASTA，并用 `gap_objects` 检查每处未知接头可见。只验收输入读取，不生成正式冻结回执，也未运行 Q1 修复或 Final。
+
+| 项目（Donau 作业） | 主记录 | 来源组件 | Q0 长度（bp） | 新增未知接头 | Q1 可见缺口 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ZS11（43294318） | 19 | 30 | 1,010,653,942 | 11 | 11 |
+| Dm（43294319） | 7 | 7 | 149,900,326 | 0 | 12 |
+
+C08 为一条 57,072,365 bp 的序列，末端 `ptg000027l:-`，5 处未知接头均可见。Dm 的 12 处均为来源内缺口。独立回读来源区间表：两项目 Q0 来源与 available 来源交集均为空；available 分别涉及 5,683 和 805 条来源 contig，不等于它们均能用于修复。
