@@ -19,6 +19,8 @@ from .repair_common import *
 from . import job_headroom
 from threading import Condition
 from queue import Queue
+from concurrent.futures import Future
+from functools import partial
 
 
 MUMMER_LOG_NAMES = [
@@ -110,6 +112,7 @@ class MummerExecution:
     cache_locks_guard: object = field(default_factory=Lock, init=False, repr=False)
 
     recovery: RecoveringAdmission | None = None
+    gate: MemoryGate | None = None
     partition_tail: object = field(default=None, init=False, repr=False)
 
     @property
@@ -120,6 +123,12 @@ class MummerExecution:
         if self.recovery is not None:
             return self.pool.submit(self.recovery.run, 'partition', fn, *args)
         return self.pool.submit(fn, *args)
+
+    def submit_part(self, index, query_bp, fn, *args):
+        if self.gate is None:
+            return self.submit(fn, *args)
+        size = self.gate.sizes[index - 1]
+        return self.gate.submit(size, query_bp, fn, args)
 
     def cache_lock(self, directory: Path):
         # Screen records intentionally omit chromosome names. Equal windows in
@@ -383,6 +392,82 @@ def mummer_available_memory() -> tuple[int | None, str]:
     return job_headroom.live_headroom(*cgroup_envelopes())
 
 
+class MemoryGate:
+    """Reserve bytes before submission, across chromosomes and query modes."""
+
+    def __init__(self, pool, capacity, sizes, room):
+        self.pool, self.capacity, self.sizes = pool, capacity, sizes
+        self.budget = None if room is None else room * 7 // 10
+        self.retry_at = time.monotonic() + job_headroom.RETRY_SECONDS
+        self.lock = Lock()
+        self.pending = []
+        self.running = {}
+        self.failure = None
+        self.heavy = max(sizes)
+        self.calibrated = False
+        self.scale = 1024
+
+    @staticmethod
+    def base(size, query):
+        return max(512 << 20, 32 * size + 4 * query)
+
+    def observe(self, size, query, peak):
+        if peak and size * 2 >= self.heavy:
+            base = self.base(size, query)
+            with self.lock:
+                self.scale = max(self.scale, (1024 * peak + base - 1) // base)
+                self.calibrated = True
+
+    def submit(self, size, query, fn, args):
+        future = Future()
+        with self.lock:
+            if self.failure is None:
+                self.pending.append((self.base(size, query), future, fn, args))
+                self.dispatch()
+            else:
+                future.set_exception(self.failure)
+        return future
+
+    def dispatch(self):
+        # Called under lock. Reprice even in-flight reservations after calibration.
+        if self.budget is None and time.monotonic() >= self.retry_at:
+            room, _ = mummer_available_memory()
+            self.budget = None if room is None else room * 7 // 10
+            self.retry_at = time.monotonic() + job_headroom.RETRY_SECONDS
+        width = 1 if self.budget is None else self.capacity if self.calibrated else min(2, self.capacity)
+        reserved = sum(self.running.values())
+        while self.pending and len(self.running) < width:
+            for i, (base, future, fn, args) in enumerate(self.pending):
+                if not self.running or (reserved + base) * self.scale <= (self.budget or 0) * 1024:
+                    break
+            else:
+                return
+            self.pending.pop(i)
+            if not future.set_running_or_notify_cancel():
+                continue
+            self.running[future] = base
+            reserved += base
+            self.pool.submit(self.run, future, fn, args)
+
+    def run(self, future, fn, args):
+        try:
+            result = fn(*args)
+        except BaseException as exc:
+            with self.lock:
+                self.failure = exc
+                for _, waiting, _, _ in self.pending:
+                    if waiting.set_running_or_notify_cancel():
+                        waiting.set_exception(exc)
+                self.pending.clear()
+            future.set_exception(exc)
+        else:
+            future.set_result(result)
+        finally:
+            with self.lock:
+                del self.running[future]
+                self.dispatch()
+
+
 class RecoveringAdmission:
     """Only used after an unknown first sample. Waiting callers share one retry clock."""
     def __init__(self, admit):
@@ -592,6 +677,7 @@ def cached_mummer_partition(
             ("show_coords", [tools["show-coords"]["resolved"], "-r", "-l", str(filtered)], coords),
         ]
         print(f"LGZ {stage} MUMmer {chromosome} {index}/{total}: START", flush=True)
+        peaks = {}
         header_only_delta = False
         for tool_name, command, output in commands:
             logs = [work / f"{tool_name}.{suffix}" for suffix in ("command.txt", "stdout.log", "stderr.log")]
@@ -603,16 +689,18 @@ def cached_mummer_partition(
                 output.write_bytes(delta.read_bytes() if tool_name == "delta_filter" else b"")
                 write_skipped_command_logs(command, *logs, "nucmer produced no alignments")
             else:
-                run_logged(command, work, *logs, output, cancel_event=cancel_event)
+                peaks[tool_name] = run_logged(command, work, *logs, output, cancel_event=cancel_event)
         if not filtered.is_file() or not coords.is_file():
             fail(f"partitioned MUMmer did not create filtered coordinates for {stage}:{chromosome}:{label}")
         parse_mummer_coords(coords, stage, chromosome, query_length, members_by_record, donor_lengths)
         elapsed = time.monotonic() - started
         checkpoint = {
             "status": "success", "input_fingerprint": fingerprint,
-            "fingerprint_payload": payload, "elapsed_seconds": elapsed,
+            "fingerprint_payload": payload, "elapsed_seconds": elapsed, "peak_rss_bytes": peaks,
             "output_hashes": {name: sha256_file(work / name) for name in names},
         }
+        if execution and execution.gate:
+            execution.gate.observe(execution.gate.sizes[index - 1], query_length, max((v or 0 for v in peaks.values()), default=0))
         # Publish only a fully validated partition. A failed neighbour never
         # removes this checkpoint; partial work remains in the stage diagnostics.
         for path in work.iterdir():
@@ -721,6 +809,7 @@ def cached_mummer_screen_partition(
             ),
         ]
         print(f"LGZ {stage} screen {chromosome} {index}/{total}: START", flush=True)
+        peaks = {}
         header_only_delta = False
         for tool_name, command, output in commands:
             logs = [
@@ -738,19 +827,23 @@ def cached_mummer_screen_partition(
                 output.write_bytes(delta.read_bytes() if tool_name == "delta_filter" else b"")
                 write_skipped_command_logs(command, *logs, "nucmer screen produced no alignments")
             else:
-                run_logged(command, work, *logs, output, cancel_event=cancel_event)
+                peaks[tool_name] = run_logged(command, work, *logs, output, cancel_event=cancel_event)
         if not filtered.is_file() or not coords.is_file():
             fail(
                 f"partitioned MUMmer screen did not create filtered coordinates for "
                 f"{stage}:{chromosome}:{label}"
             )
         rows = parse_mummer_screen_coords(coords, windows, members_by_record, donor_lengths)
+        if execution and execution.gate:
+            query_bp = sum(w['end'] - w['start'] + 1 for w in windows.values())
+            execution.gate.observe(execution.gate.sizes[index - 1], query_bp, max((v or 0 for v in peaks.values()), default=0))
         elapsed = time.monotonic() - started
         checkpoint = {
             "status": "success",
             "input_fingerprint": fingerprint,
             "fingerprint_payload": payload,
             "elapsed_seconds": elapsed,
+            "peak_rss_bytes": peaks,
             "output_hashes": {name: sha256_file(work / name) for name in names},
         }
         for path in work.iterdir():
@@ -809,9 +902,11 @@ def screen_mummer_partitions(
     pool = execution.pool if execution is not None else ThreadPoolExecutor(max_workers=workers)
     indices = execution.indices() if execution is not None else range(1, len(target_partitions) + 1)
     futures = {}
+    query_bp = sum(len(seq) for _, seq in query_records)
+    query_digest = sha256_bytes(query_payload)
     try:
         futures = {
-            (execution or pool).submit(
+            (partial(execution.submit_part, index, query_bp) if execution else pool.submit)(
                 cached_mummer_screen_partition,
                 server_dir,
                 screen_root,
@@ -820,7 +915,7 @@ def screen_mummer_partitions(
                 index,
                 len(target_partitions),
                 target_partitions[index - 1],
-                sha256_bytes(query_payload),
+                query_digest,
                 windows,
                 members_by_record,
                 donor_lengths,
@@ -1092,7 +1187,7 @@ def cached_mummer_chromosome(
             futures = {}
             try:
                 futures = {
-                    (execution or pool).submit(
+                    (partial(execution.submit_part, index, len(q_sequence)) if execution else pool.submit)(
                         cached_mummer_partition, server_dir, temporary, stage, chromosome,
                         index, len(target_partitions), target_partitions[index - 1], query_sha256,
                         len(q_sequence), target_kind, members_by_record, donor_lengths,
@@ -1304,25 +1399,12 @@ def collect_mummer(
         )
         manifest = mummer_partition_manifest(target_partitions)
         input_seconds = time.monotonic() - input_started
-        sizes = [sum(len(seq) for _name, seq in part) for part in target_partitions] * len(chromosome_order)
+        sizes = [sum(len(seq) for _name, seq in part) for part in target_partitions]
         query_size = max(len(records[chromosome]) for chromosome in chromosome_order)
-        def admit(room, source):
-            return _partition_admission(threads, sizes, query_size, room, source)
-
         room, source = mummer_available_memory()
-        workers = admit(room, source)
-        capacity = workers
-        recovery = None
-        if room is None:
-            cpu = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
-            capacity = min(execution_threads(threads), len(sizes), cpu)
-            if capacity > 1:
-                def recovered(room, source):
-                    count = admit(room, source)
-                    print(f"LGZ {stage} execution: profile=optimized shared_workers={count} "
-                          f"memory_source={source} recovered=true", flush=True)
-                    return count
-                recovery = RecoveringAdmission(recovered)
+        cpu = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
+        capacity = min(cpu, execution_threads(threads), len(sizes) * len(chromosome_order))
+        workers = capacity
         print(f"LGZ {stage} execution: profile=optimized shared_workers={workers} "
               f"chromosomes={len(chromosome_order)} order=largest-target-first", flush=True)
         cancel_event = Event()
@@ -1330,15 +1412,15 @@ def collect_mummer(
         # screen and full-query jobs together cannot exceed the global budget.
         with ThreadPoolExecutor(max_workers=capacity) as pool:
             execution = MummerExecution(donor_records, target_partitions, manifest,
-                                        inputs, pool, workers, cancel_event, recovery)
+                                        inputs, pool, workers, cancel_event, gate=MemoryGate(pool, capacity, sizes, room))
             if stage == 'step1' and mummer_scope == 'full' and len(target_partitions) > 1:
                 reserve = max(512 * 1024**2, 32 * max(sizes) + 4 * query_size)
                 collect_full_chromosomes(chromosome_order, align, execution,
                                          capacity, reserve, collected)
             else:
-                with ThreadPoolExecutor(max_workers=min(len(chromosome_order), capacity)) as coordinators:
-                    futures = {(coordinators.submit(recovery.run, "chromosome", align, chromosome) if recovery
-                                else coordinators.submit(align, chromosome)): chromosome
+                coordinator_cap = min(capacity, max(1, (room or 0) * 7 // (10 * max(512 << 20, 4 * query_size))))
+                with ThreadPoolExecutor(max_workers=min(len(chromosome_order), coordinator_cap)) as coordinators:
+                    futures = {coordinators.submit(align, chromosome): chromosome
                                for chromosome in chromosome_order}
                     try:
                         for future in as_completed(futures):

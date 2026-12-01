@@ -5,11 +5,11 @@ import csv
 from pathlib import Path
 
 try:
-    from post_lgz_degap import IndexedFasta, digest, stat_key
+    from post_lgz_degap import IndexedFasta, digest, stat_key, matches_binding
     from workspace_layout import workspace_join
     from refinement_path import PathError, identity
 except ModuleNotFoundError:
-    from .post_lgz_degap import IndexedFasta, digest, stat_key
+    from .post_lgz_degap import IndexedFasta, digest, stat_key, matches_binding
     from .workspace_layout import workspace_join
     from .refinement_path import PathError, identity
 
@@ -32,6 +32,7 @@ class FastaCatalog:
             before = stat_key(resolved)
             sha256 = digest(resolved)
             index = IndexedFasta(resolved, self.index_directory / (identity(str(resolved)) + ".fa"))
+            index.bound_sha = sha256
             if stat_key(resolved) != before:
                 raise PathError("source changed while being registered")
             self.files[resolved] = {"index": index, "sha256": sha256, "identity": before}
@@ -61,7 +62,7 @@ class FastaCatalog:
 
     def verify_unchanged(self):
         for path, info in self.files.items():
-            if stat_key(path) != info["identity"]:
+            if not matches_binding(path, info["identity"], info["sha256"]):
                 raise PathError(f"registered source changed: {path}")
         for source in self.sources.values():
             if source["path"].resolve(strict=True) != source["resolved"]:

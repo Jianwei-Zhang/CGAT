@@ -39,6 +39,22 @@ def workspace(root, *, gap=100, name="chr1"):
 
 @unittest.skipUnless(shutil.which("samtools"), "real samtools indexing required")
 class NativeStageTests(unittest.TestCase):
+    def test_tgs_finishes_after_archiving_baseline_with_hardlinks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'workspace'
+            groups, genome, metadata = workspace(root)
+
+            def archive_after_native(command, **kwargs):
+                result = self.fake('tgsgapcloser', command, **kwargs)
+                if Path(command[0]).name != 'samtools':
+                    for path in (genome, metadata):
+                        (Path(directory) / path.name).hardlink_to(path)
+                return result
+
+            with mock.patch.object(native.subprocess, 'run', side_effect=archive_after_native):
+                result = native.stage_refinement(root, 'tgsgapcloser', groups, 2)
+            self.assertEqual((Path(result['staging']) / 'assembly.fa').read_text(), '>chr1\nAAAAGTCCCC\n')
+
     def setUp(self):
         # These fixtures simulate the producer, not subprocess resource collection.
         self.enterContext(mock.patch(

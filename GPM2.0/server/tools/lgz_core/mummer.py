@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+import sys
+import time
 import shlex
 import subprocess
 from pathlib import Path
@@ -81,14 +84,27 @@ def run_logged(
     stderr_path: Path,
     stdout_redirect: Path | None = None,
     cancel_event: Event | None = None,
-) -> None:
+) -> int | None:
+    peak = None
     def execute(stdout_handle, stderr_handle) -> int:
+        nonlocal peak
         if cancel_event is not None and cancel_event.is_set():
             fail("MUMmer partition cancelled")
         process = subprocess.Popen(
             command, cwd=cwd, stdout=stdout_handle, stderr=stderr_handle
         )
         try:
+            if hasattr(os, 'wait4'):
+                while True:
+                    pid, status, usage = os.wait4(process.pid, os.WNOHANG)
+                    if pid:
+                        process.returncode = os.waitstatus_to_exitcode(status)
+                        peak = usage.ru_maxrss * (1 if sys.platform == 'darwin' else 1024)
+                        return process.returncode
+                    if cancel_event is None:
+                        time.sleep(0.05)
+                    elif cancel_event.wait(0.05):
+                        fail('MUMmer partition cancelled')
             while True:
                 try:
                     return process.wait(timeout=0.2)
@@ -121,6 +137,7 @@ def run_logged(
             f"command failed with exit code {returncode}; "
             f"command={command_path}, stderr={stderr_path}{stderr_detail}"
         )
+    return peak
 
 def parse_mummer_coords(
     path: Path,

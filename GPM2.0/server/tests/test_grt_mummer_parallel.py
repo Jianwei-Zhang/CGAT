@@ -15,6 +15,24 @@ from server.tools.grt_core.repair_structural import _step2_anchor_pairs
 
 
 class MummerJobMemoryTests(unittest.TestCase):
+    def test_reservations_cold_start_repricing_and_small_backfill(self):
+        from unittest.mock import Mock
+        pool = Mock()
+        big = 32 << 20
+        gate = engine.MemoryGate(pool, 8, [big, 1], 5 << 30)
+        insert = lambda size: gate.submit(size, 0, lambda: None, ())
+        first, second, third, small = [insert(size) for size in (big, big, big, 1)]
+        self.assertEqual(set(gate.running), {first, second})
+        gate.observe(big, 0, 2 << 30)
+        gate.observe(1, 0, 1)
+        gate.observe(big, 0, 1)
+        self.assertEqual(gate.scale, 2048)
+        # Only 1.5 GiB remains after repricing the second heavy partition.
+        fn, *args = pool.submit.call_args_list[0].args
+        fn(*args)
+        self.assertEqual(set(gate.running), {second, small})
+        self.assertFalse(third.running())
+
     def test_worker_admission_uses_remaining_job_memory_on_v1(self):
         # Host free RAM does not give a worker permission to use the whole node.
         with tempfile.TemporaryDirectory() as tmp:
@@ -577,6 +595,8 @@ while not Path({str(self.root)!r}, 'started-' + other).exists():
         self.assertEqual(starts(), 4)
         self.assertEqual(repaired, first)
         checkpoint = json.loads((screen / "cache.json").read_text())
+        if hasattr(os, 'wait4'):
+            self.assertGreater(checkpoint['peak_rss_bytes']['nucmer'], 0)
         self.assertTrue(original_valid(screen, checkpoint["input_fingerprint"], list(checkpoint["output_hashes"])))
 
     def test_largest_partition_first_keeps_original_aggregation_order(self):

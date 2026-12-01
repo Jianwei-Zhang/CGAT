@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 
 try:
     from workspace_layout import automatic_dir, WorkspaceLayout, TOOL_DIRECTORIES, workspace_join
-    from post_lgz_degap import IndexedFasta, atomic_json, digest, stat_key
+    from post_lgz_degap import IndexedFasta, atomic_json, digest, stat_key, matches_binding
     from refinement_tools import load_lock, validate_runtime, fingerprint, source_location, ToolError, verify_directory_links
     from refinement_recipes import Invocation, make_invocation, prepare_native_reads, select_reads, materialize_native_driver
     from refinement_sources import FastaCatalog
@@ -30,7 +30,7 @@ try:
     from refinement_native_checkpoint import execute as execute_native, quartet_empty_outcome
 except ModuleNotFoundError:
     from .workspace_layout import automatic_dir, WorkspaceLayout, TOOL_DIRECTORIES, workspace_join
-    from .post_lgz_degap import IndexedFasta, atomic_json, digest, stat_key
+    from .post_lgz_degap import IndexedFasta, atomic_json, digest, stat_key, matches_binding
     from .refinement_tools import load_lock, validate_runtime, fingerprint, source_location, ToolError, verify_directory_links
     from .refinement_recipes import Invocation, make_invocation, prepare_native_reads, select_reads, materialize_native_driver
     from .refinement_sources import FastaCatalog
@@ -199,6 +199,15 @@ def _stage(root, tool, groups, threads, run_id):
     native_artifacts, result_file, result_genome = {}, None, None
     native_executed, returncode, completion = False, None, None
     traces = {name: [retained(0, row[0])] for name, row in baseline.records.items()}
+    baseline.bound_sha = recipe['baseline_sha256']
+    input_hashes = {row['path']: row['sha256'] for row in reads_manifest if 'sha256' in row}
+    input_hashes.update({str(actual_input): recipe['native_input_sha256'], str(baseline_path): baseline.bound_sha,
+                         str(final_path_file): recipe['baseline_final_path_sha256']})
+
+    def inputs_changed():
+        return any(not matches_binding(path, expected, input_hashes.get(str(path)))
+                   for path, expected in identities.items())
+
     if skip:
         outcome = skip
         receipt = paths["02_jobs"] / "native_noop.json"
@@ -208,10 +217,8 @@ def _stage(root, tool, groups, threads, run_id):
         def verify_inputs():
             verify_directory_links(runtime)
             catalog.verify_unchanged()
-            if any(stat_key(path) != expected for path, expected in identities.items()):
+            if inputs_changed():
                 raise PathError("refinement inputs, runtime or native evidence changed during execution")
-        input_hashes = {row["path"]: row["sha256"] for row in reads_manifest}
-        input_hashes[str(actual_input)] = recipe["native_input_sha256"]
         names_file = paths["01_inputs"] / "chromosome_names.json"
         input_hashes[str(names_file)] = digest(names_file)
         identities[names_file] = stat_key(names_file)
@@ -297,7 +304,7 @@ def _stage(root, tool, groups, threads, run_id):
         edits = materialize_patches(edits, catalog, paths["04_accepted"], tool=tool)
     catalog.verify_unchanged()
     verify_directory_links(runtime)
-    if any(stat_key(path) != expected for path, expected in identities.items()):
+    if inputs_changed():
         raise PathError("refinement inputs/native evidence changed during execution")
     invocation_record["timing"].update(before_publication_seconds=time.monotonic() - stage_started,
                                        admission_finished_at=datetime.now(timezone.utc).isoformat())
@@ -315,7 +322,7 @@ def _stage(root, tool, groups, threads, run_id):
     staging = private / "final"
     provenance = prepare_publication(staging, baseline_payload, baseline_path, catalog, edits, execution, rejected)
     verify_directory_links(runtime)
-    if any(stat_key(path) != expected for path, expected in identities.items()):
+    if inputs_changed():
         raise PathError("refinement inputs/native evidence changed during final reconstruction")
     atomic_json(paths["05_report"] / "report.json", provenance)
     atomic_json(paths["02_jobs"] / "invocation.json", {**invocation_record, "status": "staged", "native_outcome": outcome,
