@@ -114,6 +114,18 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None):
         return {"batch": batch, "staged_results": {}, "exit_code": 0}
     for tool in selected:
         select_reads(tool, groups)
+    layout = WorkspaceLayout.detect(root)
+    final = json.loads(layout.path('metadata/grt_final_path.json').read_text())
+    with layout.path(final['q4_relpath']).open('rb') as fasta:
+        # LGZ has already validated this FASTA. Headers are not sequence.
+        has_gap = any(not line.startswith(b'>') and (b'N' in line or b'n' in line) for line in fasta)
+    if not has_gap:
+        print('[REFINEMENT] 0 gaps in LGZ baseline; skipping all requested tools', flush=True)
+        batch = {'schema': 'cgat.refinement-batch', 'schema_version': 1, 'batch_id': batch_id,
+                 'status': 'no_remaining_gaps', 'gap_count': 0, 'exit_code': 0,
+                 'tools': {tool: {'status': 'no_remaining_gaps', 'native_executed': False} for tool in selected}}
+        atomic_json(target, batch)
+        return {'batch': batch, 'staged_results': {}, 'exit_code': 0}
     sealed = baseline_seal(root)
     shared_reads, staged = {}, {}
     batch = {"schema": "cgat.refinement-batch", "schema_version": 1, "batch_id": batch_id,
@@ -236,7 +248,7 @@ def publish_batch(root, lock, batch_result):
         from .refinement_delivery import build_delivery, validate_delivery, delivery_generation
     layout = layout_and_lock(root, lock)
     batch = batch_result["batch"]
-    if not batch["tools"]:
+    if not batch["tools"] or batch['status'] == 'no_remaining_gaps':
         return batch_result
     results = batch_result["staged_results"]
     if batch["status"] == "invalidated":

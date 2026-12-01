@@ -33,6 +33,16 @@ class RefinementBatchTests(unittest.TestCase):
         return {"tool": tool, "run_id": run_id, "staging": str(root / ".runtime" / tool / run_id / "final"),
                 "provenance": {"execution": {"recipe": {"reads": []}}}}
 
+    def test_zero_gaps_skip_all_tools_before_runtime_or_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'workspace'
+            groups, _, _ = fixture.workspace(root, gap=0, name='chrN')
+            with mock.patch.object(batch, 'stage_refinement', side_effect=AssertionError), mock.patch.object(batch, 'find_completed', side_effect=AssertionError):
+                result = batch.execute_batch(root, groups, 4, tools='degap,quartet,tgsgapcloser,lrgapcloser')
+            self.assertEqual(result['batch']['gap_count'], 0)
+            self.assertEqual(len(result['batch']['tools']), 4)
+            self.assertFalse(result['staged_results'])
+
     def test_failed_tool_does_not_prevent_other_selected_tools(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "workspace"

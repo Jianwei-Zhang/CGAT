@@ -215,7 +215,7 @@ def execute(argv: list[str], server_source: Path) -> int:
         elif ready and any(key not in {"--out", "--max-fill", *RESOURCE_OPTIONS, *REFINEMENT_OPTIONS} for key in options):
             raise RunnerError("Resume this existing workspace with run.sh -o <workspace>; its original launch settings were not recorded by run.sh.")
         _, refinement_request = resolve_refinement(root, options, saved_reads=saved["options"] if saved else None)
-        refinement_preflight(refinement_request)
+        refinement_preflight(refinement_request, runtime=False)
         # Persist downstream settings before preparation/handoff so an interrupted
         # first launch can resume with only -o, without losing its supplied reads.
         save_request(root, options, run_id, saved_reads=saved["options"] if saved else None)

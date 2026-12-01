@@ -190,6 +190,8 @@ def validate_completion(root, run_id):
         check_seal(batch.get("baseline_inputs", {}))
         check_seal(batch.get("reads_inputs", {}))
         for tool, row in batch["tools"].items():
+            if batch['status'] == 'no_remaining_gaps' and row['status'] == 'no_remaining_gaps' and batch.get('gap_count') == 0:
+                continue
             publication = current_publication(root, tool)
             if row["status"] != "published" or not publication or publication["run_id"] != row["run_id"]:
                 return False, "refinement final/report/App delivery is not committed for this invocation"
@@ -333,7 +335,7 @@ def main():
                 _, candidate = resolve(root, supplied)
                 if candidate is None:
                     raise ValueError("legacy workspaces require explicit numbered-layout migration")
-                preflight(candidate)
+                preflight(candidate, runtime=False)
             if args.threads is not None:
                 if args.threads < 1:
                     raise ValueError("--threads must be positive")

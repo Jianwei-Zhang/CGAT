@@ -175,7 +175,7 @@ def render_overview(root, batch, results):
                      "reads": [{k:r[k] for k in ("technology", "sha256") if k in r} for r in recipe.get("reads", []) if isinstance(r,dict)],
                      "recipe": recipe.get("name", recipe.get("schema")), "revision": recipe.get("revision"),
                      "native_vs_accepted": summary.get("chromosomes")})
-    if compare and original is None and not invalidated:
+    if compare and original is None and not invalidated and batch['status'] != 'no_remaining_gaps':
         original = baseline_gaps(layout)
     original = original or []
     comparison = {"schema": "cgat.refinement-comparison", "schema_version": 1, "batch_id": batch["batch_id"],

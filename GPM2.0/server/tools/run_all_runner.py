@@ -1129,7 +1129,7 @@ def main() -> int:
         if args.gapfill_tools is not None:
             supplied["--gapfill-tools"] = [[args.gapfill_tools]]
         _, request = resolve(server_dir, supplied)
-        preflight(request)
+        preflight(request, runtime=False)
         if args.threads is not None:
             if args.threads < 1:
                 raise RunnerError("--threads must be positive")
