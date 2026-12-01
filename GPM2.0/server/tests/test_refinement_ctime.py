@@ -4,6 +4,8 @@ import unittest
 from pathlib import Path
 
 import post_lgz_degap as binding
+from refinement_reads import file_identity
+from refinement_scratch import identity
 
 
 class RefinementBindingTests(unittest.TestCase):
@@ -12,7 +14,10 @@ class RefinementBindingTests(unittest.TestCase):
             path = Path(tmp) / 'q3.fa'
             path.write_bytes(b'AAAA')
             before = binding.stat_key(path)
+            prepared, scratch = file_identity(path), identity(path.stat())
             os.link(path, path.with_suffix('.archive'))
+            self.assertEqual(file_identity(path), prepared)
+            self.assertEqual(identity(path.stat()), scratch)
             self.assertEqual(binding.stat_key(path), before)
             os.utime(path, ns=(before[3], before[3] + 2_000_000_000))
             self.assertNotEqual(binding.stat_key(path), before)

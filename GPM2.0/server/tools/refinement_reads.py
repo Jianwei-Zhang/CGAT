@@ -1,6 +1,6 @@
 """Content-bound FASTA preparation for tools that do not consume FASTQ.
 
-DEGAP keeps its native typed inputs. Other tools reuse these conversions across
+All four automatic refinement tools reuse these conversions across
 runs; FASTA/FASTQ (plain or gzip) and wrapping are detected from content. No read
 correction, filtering or sequence trimming is performed. Reversible record IDs
 avoid cross-file collisions in native tools that use FASTA names as map keys.
@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import csv
 import gzip
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import re
 import tempfile
+import subprocess
 
 try:
     from run_orchestration import sha256_file
@@ -28,7 +30,7 @@ RECIPE = "cgat.reads-to-fasta.v2"
 
 def file_identity(path):
     stat = path.stat()
-    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
 
 
 def open_reads(path):
@@ -122,11 +124,11 @@ def prepare_fasta(inputs: list[str], destination_root: Path) -> dict:
     index_name = fasta_name + ".fai"
     if destination.exists() or destination.is_symlink():
         receipt_path = destination / "conversion.json"
-        if not receipt_path.is_file():
+        if destination.is_symlink() or receipt_path.is_symlink() or not receipt_path.is_file():
             raise ToolError("incomplete existing reads conversion; preserve it for inspection instead of silently reusing")
         saved = json.loads(receipt_path.read_text())
         if (saved.get("binding") != binding or set(saved.get("outputs", {})) != {fasta_name, index_name, "read_ids.tsv.gz"}
-                or any(sha256_file(destination / name) != digest for name, digest in saved["outputs"].items())):
+                or any((destination / name).is_symlink() or sha256_file(destination / name) != digest for name, digest in saved["outputs"].items())):
             raise ToolError("existing reads conversion content changed; not reusable")
         if any(file_identity(path) != expected for path, expected in identities.items()):
             raise ToolError("reads changed while validating converted cache")
@@ -164,7 +166,75 @@ def prepare_fasta(inputs: list[str], destination_root: Path) -> dict:
         (temporary / "conversion.json").write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n")
         if destination.exists() or destination.is_symlink():
             raise ToolError("reads conversion appeared concurrently; rerun under the workspace lock")
+        for product in temporary.iterdir():
+            product.chmod(product.stat().st_mode & ~0o222)
         # Move the complete directory as a unit. TemporaryDirectory only cleans up
         # its old path; the published conversion is retained for other tools.
         os.rename(temporary, destination)
     return {**receipt, "fasta": str(destination / fasta_name), "cache_hit": False}
+
+
+def shared_cache(layout):
+    """Keep permanent native evidence in the workspace; relocate only rebuildable inputs."""
+    base = os.environ.get('CGAT_REFINEMENT_SCRATCH')
+    if base:
+        base = Path(base).expanduser().resolve()
+        if base.is_relative_to(layout.root):
+            raise ToolError('Refinement scratch must be outside the workspace')
+        directory = base / ('cgat-refinement-' + fingerprint(str(layout.root))[:24])
+    else:
+        directory = layout.path('data/reads')
+    cache = directory / 'converted'
+    if directory.is_symlink() or cache.is_symlink():
+        raise ToolError('Refusing redirected shared reads cache')
+    return cache
+
+
+def prepare_degap_parts(conversion):
+    fasta = Path(conversion['fasta'])
+    parent = fasta.parent
+    destination = parent / 'degap-parts-v1'
+    seal = sha256_file(parent / 'conversion.json')
+    if destination.is_symlink():
+        raise ToolError('linked DEGAP cache directory')
+    if not destination.exists():
+        with tempfile.TemporaryDirectory(dir=parent, prefix='.split-') as work:
+            work = Path(work)
+            alias = work / 'reads.fa'
+            alias.symlink_to(fasta)
+            chunks = work / 'parts'
+            subprocess.run(['seqkit', 'split', str(alias), '-O', str(chunks), '--by-size',
+                            '100000', '--two-pass', '-w', '0'], check=True)
+            files = sorted(chunks.glob('*.fa*'), key=lambda p: int(p.stem.rsplit('_', 1)[1]))
+            if len(files) != (conversion['reads'] + 99999)//100000:
+                raise ToolError('Incomplete DEGAP split')
+            combined = hashlib.sha256()
+            outputs = {}
+            for index, path in enumerate(files, 1):
+                sha = hashlib.sha256()
+                with path.open('rb') as stream:
+                    for block in iter(lambda: stream.read(4*1024**2), b''):
+                        combined.update(block)
+                        sha.update(block)
+                name = f'chunk-{index:08d}.fa'
+                path.rename(chunks/name)
+                outputs[name] = sha.hexdigest()
+            if combined.hexdigest() != conversion['outputs'][fasta.name]:
+                raise ToolError('DEGAP split does not reproduce normalized FASTA')
+            receipt = dict(schema='cgat.degap-parts.v1', size=100000, conversion_sha256=seal, outputs=outputs)
+            (chunks/'parts.json').write_text(json.dumps(receipt, sort_keys=True) + '\n')
+            for product in chunks.iterdir():
+                product.chmod(product.stat().st_mode & ~0o222)
+            chunks.rename(destination)
+    else:
+        manifest = destination / 'parts.json'
+        if manifest.is_symlink() or not manifest.is_file():
+            raise ToolError('Invalid DEGAP parts receipt')
+        receipt = json.loads(manifest.read_text())
+        files = sorted(p for p in destination.iterdir() if p != manifest)
+        if (receipt.get('schema') != 'cgat.degap-parts.v1' or receipt.get('size') != 100000 or
+                receipt.get('conversion_sha256') != seal or len(files) != (conversion['reads']+99999)//100000 or
+                any(p.is_symlink() or not p.is_file() or p.name != f'chunk-{i:08d}.fa'
+                    for i, p in enumerate(files, 1)) or {p.name:sha256_file(p) for p in files} != receipt['outputs']):
+            raise ToolError('Existing DEGAP parts changed; preserve them for inspection')
+    return destination

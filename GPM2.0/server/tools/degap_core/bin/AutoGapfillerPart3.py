@@ -1214,7 +1214,8 @@ Note: This script requires preprocessing and gap detection to be completed first
 
     # DEGAP.py 可选参数
     parser.add_argument('-t', '--thread', type=str, help='Number of threads (default: 20)')
-    parser.add_argument('--remove', type=int, help='File cleanup level (1/2/3, default: 2)')
+    from OutputRetention import HELP
+    parser.add_argument('--remove', type=int, choices=(1, 2, 3), help=HELP)
     parser.add_argument('--edge', type=int, help='Max edge length for misassembly detection (default: 500)')
     parser.add_argument('--filterDepthHifi', type=float,
                         help='Filter HiFi reads by mapped depth. '

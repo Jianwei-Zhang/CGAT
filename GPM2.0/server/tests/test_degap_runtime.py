@@ -27,6 +27,10 @@ class DegapRuntimeTests(unittest.TestCase):
         actual = {p.relative_to(root).as_posix() for p in root.rglob("*")
                   if p.is_file() and "__pycache__" not in p.parts and p.name != "SOURCE.json"}
         self.assertEqual(actual, set(info["files"]))
+        registry = json.loads((SERVER / 'contracts/legacy_lgz_engines.json').read_text())['current_degap_core']
+        self.assertEqual(registry['revision'], info['revision'])
+        self.assertEqual(registry['files_sha256'], {'tools/degap_core/' + n: hashlib.sha256((root / n).read_bytes()).hexdigest()
+                                                   for n in actual | {'SOURCE.json'}})
         for name, digest in info["files"].items():
             self.assertEqual(hashlib.sha256((root / name).read_bytes()).hexdigest(), digest, name)
 

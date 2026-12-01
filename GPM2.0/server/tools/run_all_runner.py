@@ -1057,6 +1057,9 @@ class Runner:
                             refresh_after_delivery(self.server_dir, self.run_id, self.workspace_lock)
                         else:
                             artifacts = finalize_delivery_archives_from_staging(self.server_dir, deliveries)
+                        if WorkspaceLayout.detect(self.server_dir).version == 2:
+                            from post_lgz_refinement import compact_after_delivery
+                            compact_after_delivery(self.server_dir, self.run_id, self.workspace_lock)
                     except Exception as exc:
                         message = f"failed to build final delivery archives: {exc}"
                         self.report.delivery_failure(message)

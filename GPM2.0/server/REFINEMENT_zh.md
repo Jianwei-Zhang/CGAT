@@ -30,6 +30,10 @@ bash "$SERVER/run.sh" --ref /data/reference.fa --ds /data/assembly.fa \
 
 `--hifi`、`--ont` 各自可以接多个文件，也能重复提供。直接提供原始 reads，不会因此开启 LGZ 前的旧 Meryl/Merqury/CRAQ QC 流程。工具需要的 FASTA 转换按内容绑定，不校正、裁剪或过滤 reads。同一文件不能重复提供，也不能同时标为两种技术。工具本身仍可按其固定配方处理数据，例如 TGS-GapCloser 的 ONT Racon 轮次。
 
+**自动精修的磁盘使用。** 每种测序技术只生成一份按内容绑定的 FASTA、`.fai` 和可逆的 read ID 对照表。只有 DEGAP 需要每 100,000 条 reads 的分片，同时获得原始路径（用于溯源与 ONT 质量值）、共享 FASTA、分片目录和 manifest。另三种工具只读整份 FASTA。这套缓存不会随 native 中间文件清理；请保留原路径，供续跑与证据校验使用。
+
+运行 `run_all.sh` 前可设置 `CGAT_REFINEMENT_SCRATCH=/scratch/my_user`，直接调用 `post_lgz_refinement.py` 时也可用 `--scratch-dir /scratch/my_user`。只有共享输入迁移到工作区外按工作区隔离的目录，`03_native` 与交付结果仍在原处。默认 DEGAP 使用 `--remove 1`（整合前子任务用 `2`）。整批成功且 Full/Light 交付通过 SHA 校验后，CGAT 仅清理生产者记录过且无人引用的中间文件，保留 checkpoint 引用的证据、日志、验收序列、报告及失败尝试。调试时用 `--keep-native-intermediates`（runner 可设 `CGAT_KEEP_NATIVE_INTERMEDIATES=1`），使 DEGAP 用 `3` 并关闭发布后清理；此选项不会恢复之前已删除的文件。
+
 ## 2. 在已完成 LGZ 后追加或选择工具
 
 已经完成的**编号布局** LGZ-only 工作区可以原地追加：
@@ -55,7 +59,7 @@ bash /work/lgz_only/run_all.sh --gapfill-tools none
 
 | 顺序 / 参数标识 | 同时提供两种技术时 | 固定源码/分发版本 |
 | --- | --- | --- |
-| `01_degap` / `degap` | 一次原生混合输入运行 | DEGAP 2.0，revision `ec26a174c0bbb84f2a48affa6e4f50ad14adf465` |
+| `01_degap` / `degap` | 一次原生混合输入运行 | DEGAP 2.0，revision `ca623c38961fbd803672597e6af3da518c012b47` |
 | `02_tgsgapcloser` / `tgsgapcloser` | 仅用 HiFi；没有 HiFi 时使用 ONT | TGS-GapCloser `1.2.1`，分发变体 `1.2.1_ml`、build 4；revision `52818b3e464209477baec506ade3240be43b4fa8` |
 | `03_quartet` / `quartet` | 一次 GapFiller 运行消费两组输入 | quarTeT `1.3.1`，revision `a44d8c87e3f4bcefaf43dc4134e88b6a21890265` |
 | `04_lrgapcloser` / `lrgapcloser` | 仅用 HiFi；没有 HiFi 时使用 ONT | LR_Gapcloser `1.0`、build `pl5321hdfd78af_0`；revision `156381adec01a5c664edbf5df1d866b5c70e82a1` |

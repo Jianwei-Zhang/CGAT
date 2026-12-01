@@ -154,12 +154,24 @@ def alias_targets(root,candidates):
     return hits
 
 
+def retained_copy(source, sha, protected):
+    """Digest-only references remain satisfiable from a separately retained path."""
+    if not source:
+        return False
+    path = Path(source)
+    return (path.is_absolute() and path in protected and path.resolve() == path
+            and path.is_file() and sha256_file(path) == sha)
+
+
 def inspect_tool(layout,tool,journal,delivered,protected,hashes):
     if not journal: return [],'no committed tool publication'
     # A repeated run id alone does not identify the published tool projection.
-    manifest_sha = journal['areas']['delivery']['new']['files'].get('light/' + TOOL_MANIFEST)
+    delivery = journal['areas']['delivery']['new']['files']
+    member = 'light/' + TOOL_MANIFEST if layout.project_delivery else 'delivery.json'
+    key = 'light_manifest' if layout.project_delivery else 'delivery_manifest'
+    manifest_sha = delivery.get(member)
     if (not isinstance(manifest_sha, str) or not HEX.fullmatch(manifest_sha)
-            or delivered != {'run_id': journal['run_id'], 'light_manifest': manifest_sha}):
+            or delivered != {'run_id': journal['run_id'], key: manifest_sha}):
         raise PublicationError(f'{tool} is not the generation in the committed Full/Light pair')
     path=targets(layout,tool)['final']/'provenance.json'
     prov=read_json(bound(layout,path,journal['areas']['final']['new']['files']['provenance.json']))
@@ -176,6 +188,7 @@ def inspect_tool(layout,tool,journal,delivered,protected,hashes):
         or proof['attempt_paths']['03_native']!=str(layout.path(native)) or proof['attempt_paths']['02_jobs']!=str(layout.path(jobs))):
         raise PublicationError('invalid native scratch owner')
     artifacts=proof['result']['artifacts'];collect_refs(layout,proof['input_dependencies'],protected,hashes)
+    sources = {sha: name for name, sha in proof['input_dependencies'].items()}
     copies={};known={}
     for name,sha in artifacts.items():
         if not (name.startswith(jobs+'/') or name.startswith(native+'/')): raise PublicationError('foreign native artifact')
@@ -200,8 +213,15 @@ def inspect_tool(layout,tool,journal,delivered,protected,hashes):
         if fact and fact.get('identity')!=stamp and name not in known: continue
         sha=sha256_file(p)
         if identity(p.lstat())!=stamp or (name in known and sha!=known[name]): raise PublicationError('unstable native scratch member')
-        op='unlink' if complete and fact and fact.get('kind')==policy=='rebuild' and p not in protected and sha not in hashes else 'share'
+        rebuild = complete and fact and fact.get('kind') == policy == 'rebuild' and p not in protected
+        # LR.fasta / x00 can be byte-identical to the one shared input. Never
+        # keep a redundant private copy merely because its SHA is protected;
+        # retain it if the named source does not independently verify.
+        backup = sources.get(sha) if rebuild and sha in hashes else None
+        op = 'unlink' if rebuild and (sha not in hashes or retained_copy(backup, sha, protected)) else 'share'
         entry={'tool':tool,'run':run,'path':full,'op':op,'sha256':sha,'identity':stamp,'size_bytes':st.st_size,'allocated_bytes':st.st_blocks*512}
+        if op == 'unlink' and backup:
+            entry['retained_copy'] = backup
         if op=='share':
             if sha not in copies: continue
             src=layout.path(copies[sha]); other=src.lstat()
@@ -213,9 +233,22 @@ def inspect_tool(layout,tool,journal,delivered,protected,hashes):
 
 def build_plan(root,lock,tools,*,quarantined=()):
     layout=layout_and_lock(root,lock)
-    if not layout.project_delivery: raise PublicationError('compaction is only supported for new project-delivery workspaces')
-    project,seal=project_state(layout)
     protected,hashes,versions,journals=protected_assets(layout)
+    if layout.project_delivery:
+        project,seal=project_state(layout)
+    else:
+        # Older numbered workspaces publish one Full/Light pair per tool rather
+        # than a project pair. Bind both real archives to the current journal.
+        from refinement_delivery import validate_delivery
+        delivered = {}
+        for tool in tools:
+            if tool not in versions:
+                continue
+            areas = targets(layout, tool)
+            validate_delivery(areas['delivery'], areas['final'])
+            delivered[tool] = {'run_id': versions[tool]['run_id'],
+                               'delivery_manifest': sha256_file(areas['delivery']/'delivery.json')}
+        project, seal = {'tools':delivered}, {'delivery_sets':delivered}
     seal['tool_publications']=journals
     registered_refs(layout,protected,hashes)
     files=[];notes={}
@@ -225,9 +258,12 @@ def build_plan(root,lock,tools,*,quarantined=()):
     # Include references to scratch in other selected origins before admitting any unlink.
     targets_to_check={layout.path(f['path']) for f in chain(files,quarantined) if f['op']=='unlink'}
     unsafe=alias_targets(root,targets_to_check)|protected
-    if any(layout.path(f['path']) in unsafe or f['sha256'] in hashes for f in quarantined if f['op']=='unlink'):
+    def still_safe(row):
+        return (layout.path(row['path']) not in unsafe and (row['sha256'] not in hashes
+                or retained_copy(row.get('retained_copy'), row['sha256'], protected)))
+    if any(not still_safe(f) for f in quarantined if f['op']=='unlink'):
         raise PublicationError('a retained source now references a quarantined file')
-    files=[f for f in files if f['op']!='unlink' or (layout.path(f['path']) not in unsafe and f['sha256'] not in hashes)]
+    files=[f for f in files if f['op']!='unlink' or still_safe(f)]
     plan={'schema':'cgat.native-compaction-plan.v1','root':str(root),'tools':sorted(tools),'publication':seal,'files':files}
     return {'plan_sha256':fingerprint(plan),'impact':WARNING,'notes':notes,
             'unlink_allocated_bytes':sum(f['allocated_bytes'] for f in files if f['op']=='unlink'),

@@ -57,10 +57,11 @@ class RefinementReadsTests(unittest.TestCase):
             reads = root / "reads.fa"
             reads.write_text(">r\nAAA\n")
             first = prepare_fasta([str(reads)], root / "cache")
+            Path(first["fasta"]).chmod(0o600)  # simulate out-of-band tampering
             Path(first["fasta"]).write_text(">fake\nCCC\n")
             with self.assertRaisesRegex(ToolError, "content changed"):
                 prepare_fasta([str(reads)], root / "cache")
-            reads.write_text(">r\nTTT\n")
+            reads.write_text(">r\nTTTT\n")
             second = prepare_fasta([str(reads)], root / "cache")
             self.assertNotEqual(first["fasta"], second["fasta"])
 

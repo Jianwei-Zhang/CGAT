@@ -163,11 +163,12 @@ def finish(layout,home,state):
     return result
 
 
-def compact(root,tools,apply=None,recover=None):
+def compact(root,tools,apply=None,recover=None,*,held_lock=None,after_delivery=False):
     root=Path(root).resolve(); layout=WorkspaceLayout.detect(root)
-    if not layout.project_delivery:raise PublicationError('this command only operates on new project-delivery jobs')
+    if layout.version != 2:raise PublicationError('compaction requires a numbered workspace')
     home=layout.path(HOME); active=layout.path(HOME+'/pending.json')
-    lock=WorkspaceLock(root,new_run_id());lock.acquire()
+    lock = held_lock or WorkspaceLock(root,new_run_id())
+    if held_lock is None: lock.acquire()
     try:
         layout_and_lock(root,lock)
         if active.exists() or active.is_symlink():
@@ -179,6 +180,9 @@ def compact(root,tools,apply=None,recover=None):
             return finish(layout,home,state)
         if recover:raise PublicationError('no pending compaction operation')
         plan=build_plan(root,lock,tools)
+        if after_delivery:
+            if held_lock is None: raise PublicationError('automatic compaction requires delivery lock')
+            apply = plan['plan_sha256']
         if not apply:return plan
         if apply!=plan['plan_sha256']:raise PublicationError('preview no longer matches this job/tool set; nothing changed, preview again')
         if not plan['files']:return {'state':'nothing_to_compact','plan_sha256':apply}
@@ -202,7 +206,8 @@ def compact(root,tools,apply=None,recover=None):
             finish(layout,home,state);raise
         state['state']='committed';durable_json(active,state)
         return finish(layout,home,state)
-    finally: lock.release()
+    finally:
+        if held_lock is None: lock.release()
 
 
 def main():
@@ -214,8 +219,8 @@ def main():
     try:
         if any(v is not None and not HEX.fullmatch(v) for v in (args.apply,args.recover)):raise ValueError('use the full 64-character plan SHA-256')
         layout=WorkspaceLayout.detect(args.out)
-        if not layout.project_delivery or layout.path('.lib/tools/compact_refinement.py')!=Path(__file__).resolve():
-            raise PublicationError("use this project's own .lib/tools/compact_refinement.py on a new project-delivery job")
+        if layout.version != 2 or layout.path('.prepare_lib/tools/compact_refinement.py')!=Path(__file__).resolve():
+            raise PublicationError("use the numbered workspace's own runtime copy of compact_refinement.py")
         print(json.dumps(compact(args.out,set(args.tool or TOOL_DIRECTORIES),args.apply,args.recover),indent=2,ensure_ascii=False));return 0
     except (OSError,ValueError,RunnerError,KeyError,TypeError) as exc:
         print(f'compaction refused: {exc}',file=sys.stderr);return 2

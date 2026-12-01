@@ -35,7 +35,7 @@ except ModuleNotFoundError:
 
 NO_FILL = "Job execution completed but did not produce expected results"
 LOGS = ("process.log", "run.stdout.log", "run.stderr.log")
-ENGINE_REVISION = "ec26a174c0bbb84f2a48affa6e4f50ad14adf465"
+ENGINE_REVISION = "ca623c38961fbd803672597e6af3da518c012b47"
 FAMILY = "family-result.json"
 FAMILY_NO_FILL = frozenset({"terminal", "round_limit", "length_limit", "exhausted"})
 FAMILY_FILES = {"connection-diagnostics.json", "family-components.fa", "family-report.html", "process.agp",
@@ -155,7 +155,7 @@ def prepared_index_fact(path):
             time.sleep(delay)
 
 
-def input_binding(root, native, job):
+def input_binding(root, native, job, request=None):
     directory = owned(root, native / "03.gap_filling" / job["job_name"])
     if Path(job["job_dir"]).absolute() != directory:
         raise PathError("DEGAP configured job leaves its native attempt")
@@ -187,10 +187,33 @@ def input_binding(root, native, job):
         normalized.append(value)
     files = {"flanks/" + name: owned(root, directory / name) for name in ("seqleft.fasta", "seqright.fasta")}
     preprocessor = owned(root, native / "01.reads_preprocessor")
+    # Only accept the exact aliases from the sealed native launch, never a
+    # user-selected link under processed_reads or an arbitrary linked directory.
+    aliases = {}
+    command = (request or {}).get('command', [])
+    sealed = (request or {}).get('session', {}).get('native_binding', {}).get('native_inputs', {})
+    for kind in ('hifi', 'ont'):
+        flag = f'--prepared-{kind}-fasta'
+        if flag in command:
+            fasta = Path(command[command.index(flag)+1])
+            parts = Path(command[command.index(f'--prepared-{kind}-parts')+1])
+            aliases[preprocessor/'processed_reads'/f'{kind}_reads.fa'] = fasta
+            aliases[preprocessor/'processed_reads'/f'{kind}_reads.fa.fai'] = Path(str(fasta)+'.fai')
+            aliases[preprocessor/f'{kind}_reads_part'] = parts
+    external_facts, external_stamps = {}, {}
+    for link, target in aliases.items():
+        if not link.is_symlink() or link.resolve(strict=True) != target:
+            raise PathError('DEGAP shared reads alias differs from native launch')
+        for member in sorted(target.iterdir()) if target.is_dir() else [target]:
+            if member.is_symlink() or not member.is_file() or str(member) not in sealed:
+                raise PathError('Unsealed DEGAP shared reads member')
+            external_facts['shared/'+str(member)] = sealed[str(member)]
+            external_stamps[member] = stat_key(member)
     for entry in sorted(preprocessor.iterdir()):
         if entry.name == "preprocessing_config.json":
             continue
-        entry = owned(root, entry)
+        if entry not in aliases:
+            entry = owned(root, entry)
         if entry.name == "preprocessing-inputs.json" and direction == "bidirectional":
             # The new upstream manager intentionally does not link this parent
             # receipt. Bind it as evidence without requiring a nonexistent link.
@@ -199,11 +222,15 @@ def input_binding(root, native, job):
         linked = directory / entry.name
         if not linked.is_symlink() or linked.resolve() != entry.resolve():
             raise PathError("DEGAP job lacks its fresh prepared-read input link")
+        if entry in aliases:
+            continue
         for path in ([entry] if not entry.is_dir() else sorted(entry.rglob("*"))):
+            if path in aliases:
+                continue
             path = owned(root, path)
             if path.is_file():
                 files["prepared/" + path.relative_to(preprocessor).as_posix()] = path
-    facts, identities = {}, {}
+    facts, identities = external_facts, external_stamps
     for role, path in files.items():
         if not path.exists():
             facts[role], identities[path] = {"missing": True}, None
@@ -264,7 +291,7 @@ class DegapUnits:
 
     def run(self, executor, job_info):
         job = job_info["job"]
-        directory, unit, facts, identities = input_binding(self.root, self.native, job)
+        directory, unit, facts, identities = input_binding(self.root, self.native, job, self.request)
         if output_names(directory) or any((directory / name).exists() or (directory / name).is_symlink()
                                           for name in ("checkpoint.info", ".skip_right")):
             raise PathError("unsealed DEGAP outputs already exist in fresh job")

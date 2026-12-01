@@ -41,6 +41,13 @@ def prepare_context(base, overlap_contract):
     if "ont" in platforms:
         from ONTAssemblyReads import original_ont, source_contract
         base.ont_quality_sources = source_contract(original_ont(base))
+        receipt = Path(base.out) / 'processed_reads' / 'manifest.json'
+        if receipt.is_file():
+            from ExtensionFamilies import read_json
+            prefix = read_json(receipt).get('normalized_ids', {}).get('ont')
+            if prefix:
+                for source in base.ont_quality_sources:
+                    source['id_prefix'] = prefix
         base.ont_quality_cache = str(Path(base.out).resolve() / "ont-quality-cache")
         for source in base.ont_quality_sources:
             files[source["path"]] = source["sha256"]

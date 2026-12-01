@@ -89,7 +89,7 @@ def filtered_options(options, fraction):
 
 def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir: Path, threads: int,
                     *, prefix: Path | None = None, runtime: dict | None = None, lock=None, jobs_dir: Path | None = None,
-                    project_root: Path | None = None, degap_parameters: dict | None = None, tool_parameters: dict | None = None) -> Invocation:
+                    shared_degap=None, project_root: Path | None = None, degap_parameters: dict | None = None, tool_parameters: dict | None = None) -> Invocation:
     prefix = Path(prefix or sys.prefix).resolve()
     lock = lock or load_lock()
     runtime = runtime or validate_runtime(prefix, lock, tool=tool)
@@ -134,7 +134,8 @@ def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir:
         engine = Path(__file__).resolve().parent / "degap_core/bin/AutoGapfiller.py"
         native_safe_path(engine)
         command = [python, "-B", str(engine), "--genome", str(baseline), "--output", str(native_dir),
-                   "--work", "1", "--thread", str(threads)]
+                   "--work", "1", "--thread", str(threads), "--remove",
+                   "3" if os.environ.get("CGAT_KEEP_NATIVE_INTERMEDIATES") == "1" else "1"]
         effective_degap = dict(default_degap() if degap_parameters is None else degap_parameters)
         if overrides:
             effective_degap.update(overrides)
@@ -153,6 +154,11 @@ def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir:
         for kind, paths in reads.items():
             if paths:
                 command += ["--" + kind, *paths]
+        for kind, conversion in (shared_degap or {}).items():
+            fasta = Path(conversion['fasta'])
+            for key, path in [('fasta', fasta), ('parts', Path(conversion['parts'])), ('manifest', fasta.parent/'conversion.json')]:
+                native_safe_path(path)
+                command.extend([f'--prepared-{kind}-{key}', str(path)])
         outputs = ("03.gap_filling/gap_filling_results.json", "04.genome_integration/genome.filled.fasta")
         cwd = native_dir.parent
     elif tool == "quartet":
@@ -252,19 +258,21 @@ def quartet_inputs(fasta, target_bytes=4 * 1024**3):
     return [str(p) for p in parts]
 
 
-def prepare_native_reads(tool: str, groups: dict, cache_root: Path) -> dict:
+def prepare_native_reads(tool: str, groups: dict, cache_root: Path, *, shared_degap=False) -> dict:
     try:
-        from refinement_reads import prepare_fasta
+        from refinement_reads import prepare_fasta, prepare_degap_parts
     except ModuleNotFoundError:
-        from .refinement_reads import prepare_fasta
+        from .refinement_reads import prepare_fasta, prepare_degap_parts
     selection = select_reads(tool, groups)
-    if tool == "degap":
+    if tool == "degap" and not shared_degap:
         return {"original_selection": selection, "prepared": selection["selected"], "conversions": {}}
     prepared, conversions = {"hifi": [], "ont": []}, {}
     for kind, paths in selection["selected"].items():
         if paths:
             conversion = prepare_fasta(paths, cache_root)
-            prepared[kind] = quartet_inputs(conversion['fasta']) if tool == 'quartet' else [conversion['fasta']]
+            prepared[kind] = paths if tool == 'degap' else [conversion['fasta']]
+            if tool == 'degap':
+                conversion['parts'] = str(prepare_degap_parts(conversion))
             conversions[kind] = conversion
     return {"original_selection": selection, "prepared": prepared, "conversions": conversions}
 

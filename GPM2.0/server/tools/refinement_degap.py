@@ -16,6 +16,7 @@ import time
 from datetime import datetime, timezone
 
 try:
+    from refinement_reads import shared_cache
     from workspace_layout import automatic_dir, WorkspaceLayout, workspace_join
     from post_lgz_degap import IndexedFasta, check_environment, digest, stat_key, atomic_json, read_groups
     from refinement_path import identity, source_blocks, PathError
@@ -24,11 +25,12 @@ try:
     from refinement_native_trace import CLOSED_GAP_POLICY, closed_gap_edits
     from refinement_publication import prepare_publication, verify_baseline
     from refinement_tools import validate_runtime, load_lock, verify_directory_links
-    from refinement_recipes import make_invocation
+    from refinement_recipes import make_invocation, prepare_native_reads
     from refinement_presets import effective as effective_degap
     from refinement_degap_units import ENGINE_REVISION as PIN, FAMILY, family_result
     from refinement_native_checkpoint import execute as execute_native, validate_native_job_summary
 except ModuleNotFoundError:
+    from .refinement_reads import shared_cache
     from .workspace_layout import automatic_dir, WorkspaceLayout, workspace_join
     from .post_lgz_degap import IndexedFasta, check_environment, digest, stat_key, atomic_json, read_groups
     from .refinement_path import identity, source_blocks, PathError
@@ -37,7 +39,7 @@ except ModuleNotFoundError:
     from .refinement_native_trace import CLOSED_GAP_POLICY, closed_gap_edits
     from .refinement_publication import prepare_publication, verify_baseline
     from .refinement_tools import validate_runtime, load_lock, verify_directory_links
-    from .refinement_recipes import make_invocation
+    from .refinement_recipes import make_invocation, prepare_native_reads
     from .refinement_presets import effective as effective_degap
     from .refinement_degap_units import ENGINE_REVISION as PIN, FAMILY, family_result
     from .refinement_native_checkpoint import execute as execute_native, validate_native_job_summary
@@ -45,7 +47,7 @@ except ModuleNotFoundError:
 RECIPE = "cgat.degap.family-junction.v3"
 ADAPTER_FILES = ("refinement_degap.py", "refinement_admission.py", "refinement_path.py",
                  "refinement_sources.py", "refinement_publication.py", "refinement_tools.py",
-                 "refinement_recipes.py", "refinement_presets.py", "refinement_native_trace.py", "refinement_native_checkpoint.py",
+                 "refinement_recipes.py", "refinement_reads.py", "refinement_presets.py", "refinement_native_trace.py", "refinement_native_checkpoint.py",
                  "refinement_native_units.py", "refinement_native_runner.py", "refinement_degap_units.py", "refinement_tgs_units.py", "refinement_lr_units.py")
 
 
@@ -166,8 +168,17 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
               "tool_lock_sha256": identity(lock), "reads": reads_manifest,
               "baseline_source_files": catalog.baseline_bindings(), "baseline_sha256": digest(baseline_fasta), "baseline_final_path_sha256": baseline_digest,
               "adapter_sources": {name: digest(tools_root / name) for name in ADAPTER_FILES}}
+    shared = prepare_native_reads('degap', groups, shared_cache(layout), shared_degap=True)['conversions'] if gaps else {}
+    dependencies = {}
+    for conversion in shared.values():
+        parent = Path(conversion['fasta']).parent
+        parts = Path(conversion['parts'])
+        for path in [*(parent/name for name in conversion['outputs']), parent/'conversion.json', *parts.iterdir()]:
+            identities[path] = stat_key(path)
+            dependencies[str(path)] = digest(path)
+    recipe['shared_reads'] = dependencies
     native_invocation = make_invocation("degap", baseline_fasta, groups, paths["03_native"], threads,
-                                        runtime=runtime, lock=lock, project_root=root, jobs_dir=paths["02_jobs"], degap_parameters=parameters)
+                                        runtime=runtime, lock=lock, project_root=root, jobs_dir=paths["02_jobs"], degap_parameters=parameters, shared_degap=shared)
     if "minimap_filter" in native_invocation.recipe:
         recipe["minimap_filter"] = native_invocation.recipe["minimap_filter"]
     atomic_json(paths["01_inputs"] / "recipe.json", recipe)
@@ -194,6 +205,7 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
             if any(stat_key(path) != expected for path, expected in identities.items()):
                 raise PathError("baseline, reads, runtime or native evidence changed during refinement")
         input_hashes = {row["path"]: row["sha256"] for row in reads_manifest}
+        input_hashes.update(dependencies)
         input_hashes[str(baseline_fasta)] = recipe["baseline_sha256"]
         completion = execute_native(root, native_invocation, recipe, paths, invocation, identities, verify_inputs,
                                     chromosomes=set(fasta.records), parameters=lock["tools"]["degap"].get("parameters", {}),

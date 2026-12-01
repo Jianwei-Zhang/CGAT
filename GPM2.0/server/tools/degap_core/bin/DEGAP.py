@@ -107,7 +107,7 @@ def usage():
 	print ("\nBasic Options:")
 	print ("-o | --out ./path/               Output directory")
 	print ("-t | --thread num                Number of threads (default: 20)")
-	print ("--remove 1|2|3                   Legacy cleanup level; family recovery files are retained (default: 2)")
+	print ("--remove 1|2|3                   Cleanup after verified gapfiller/ctglinker publication (default: 2)")
 	print ("                                 1: only keep final result")
 	print ("                                 2: keep every round basic result")
 	print ("                                 3: keep all files")
@@ -178,8 +178,8 @@ def getoptions():
 	parser.add_argument('--hifi', nargs='+', help='HiFi reads file(s) (FASTA/FASTQ format, multiple files supported)')
 	parser.add_argument('--ont', nargs='+', help='ONT reads file(s); FASTQ(.gz) with original qualities required for ONT-only assembly; FASTA allowed as mixed --ul input')
 
-	parser.add_argument('--remove', type=int, default=2,
-	                   help='Legacy cleanup level (1/2/3); family histories, prepared reads and verified stages are always retained')
+	from OutputRetention import HELP
+	parser.add_argument('--remove', type=int, choices=(1, 2, 3), default=2, help=HELP)
 	parser.add_argument('--edge', type=int, default=500, help='Edge Controller set max Edge length')
 	parser.add_argument('--filterDepthHifi', type=float, default=None, help='Filter HiFi reads by mapped depth. if num==0.3 means: mapped HiFi reads on depth>=0.3*avgdepth and depth<=(2-0.3)*avgdepth will be filtered')
 	parser.add_argument('--filterDepthOnt', type=float, default=None, help='Filter ONT reads by mapped depth. if num==0.2 means: mapped ONT reads on depth>=0.2*avgdepth and depth<=(2-0.2)*avgdepth will be filtered')
@@ -1332,9 +1332,8 @@ elif parameter[0] == "telseeker_ctg":
     from TelSeekerCtg import TelSeekerCtg
     telseeker_ctg = TelSeekerCtg(parameter, kparameters)
     telseeker_ctg.run()
-# Prepared reads/parts and their indices are part of the verified recovery
-# contract and are shared by all families. Do not delete them after publication.
-if parameter[1] in [1, 2]:
-    print("Family recovery: retaining prepared reads, indices, histories and verified stages despite --remove.")
+if parameter[0] in ('gapfiller', 'ctglinker'):
+    from OutputRetention import clean_job
+    clean_job(parameter[4], parameter[1], parameter[0])
 
 print('welldone')

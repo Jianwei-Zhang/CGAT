@@ -8,12 +8,14 @@ import os
 import sys
 import subprocess
 import math
+import tempfile
 from pathlib import Path
 from Bio import SeqIO
 import json
 
 from ExtensionFamilies import atomic_json, read_json
 from PreparedReads import contract as reads_contract, prepare as prepare_reads
+import ExternalReads
 
 
 class ReadsPreprocessor:
@@ -50,7 +52,9 @@ class ReadsPreprocessor:
         self.ont_stats = {}
         self.data_type = None
     
-    def process(self, hifi_reads=None, ont_reads=None):
+    def process(self, hifi_reads=None, ont_reads=None, *, prepared_hifi_fasta=None,
+                prepared_ont_fasta=None, prepared_hifi_parts=None, prepared_ont_parts=None,
+                prepared_hifi_manifest=None, prepared_ont_manifest=None):
         """
         处理reads文件
 
@@ -61,6 +65,18 @@ class ReadsPreprocessor:
         Returns:
             dict: 包含处理结果的字典
         """
+        external = {}
+        for kind, raw, fasta, parts, depth in (
+                ('hifi', hifi_reads, prepared_hifi_fasta, prepared_hifi_parts, self.filterDepthHifi),
+                ('ont', ont_reads, prepared_ont_fasta, prepared_ont_parts, self.filterDepthOnt)):
+            if fasta and depth:
+                raise ValueError(f'Depth filtering cannot be combined with prepared {kind} input')
+            info = ExternalReads.validate(kind, raw, fasta, parts, self.main_output_dir,
+                                          prepared_hifi_manifest if kind == "hifi" else prepared_ont_manifest)
+            if info:
+                external[kind] = info
+        hifi_reads = hifi_reads or prepared_hifi_fasta
+        ont_reads = ont_reads or prepared_ont_fasta
         if not hifi_reads and not ont_reads:
             raise ValueError("At least one of hifi_reads or ont_reads must be provided")
 
@@ -69,12 +85,23 @@ class ReadsPreprocessor:
         input_contract = {"reads": reads_contract(hifi_reads, ont_reads),
                           "depth_hifi": self.filterDepthHifi, "depth_ont": self.filterDepthOnt}
         config = read_json(config_file) if config_file.exists() else None
+        if external:
+            input_contract['external'] = external
         if ((config is not None and config.get("input_contract") != input_contract) or
                 (pending.exists() and read_json(pending) != input_contract)):
             raise ValueError("AutoGapfiller preprocessing inputs or depth options changed; use a new output directory")
-        prepared = prepare_reads(self.processed_dir, input_contract["reads"])
         if not pending.exists():
             atomic_json(pending, input_contract)
+        prepared = prepare_reads(self.processed_dir, input_contract['reads'], external)
+        for kind, info in external.items():
+            ExternalReads.bind(prepared[kind], info['path'])
+            # Never run an index writer on the source pathname. The FASTA alias
+            # is local; an existing faidx can be referenced through a second alias.
+            source_index = Path(info['path'] + '.fai')
+            if source_index.is_file() and source_index.stat().st_size:
+                ExternalReads.bind(Path(str(prepared[kind]) + '.fai'), source_index.resolve())
+            if 'parts' in info:
+                ExternalReads.bind(self.output_dir / f'{kind}_reads_part', info['parts'])
         if config is not None:
             print(f"Using verified preprocessing: {config_file}")
             return {
@@ -122,9 +149,9 @@ class ReadsPreprocessor:
 
         # 分割 reads（默认总是执行，与 DEGAP.py 一致）
         print("\n[5/5] Splitting reads file...")
-        if self.hifi_fasta:
+        if self.hifi_fasta and 'parts' not in external.get('hifi', {}):
             self._split_reads(self.hifi_fasta, 'hifi')
-        if self.ont_fasta:
+        if self.ont_fasta and 'parts' not in external.get('ont', {}):
             self._split_reads(self.ont_fasta, 'ont')
 
         # 保存配置
@@ -435,24 +462,22 @@ class ReadsPreprocessor:
             print(f"  ✓ Found {len(split_files)} existing {reads_type.upper()} split files, skipping")
             return
 
-        # 创建输出目录
-        split_dir.mkdir(parents=True, exist_ok=True)
+        if split_dir.is_symlink():
+            raise ValueError(f'Refusing to split into a linked directory: {split_dir}')
 
         print(f"  Splitting {reads_type.upper()} reads into chunks (100,000 reads per file)...")
         print(f"    Input:  {fasta_file}")
         print(f"    Output: {split_dir}/")
 
         try:
-            cmd = [
-                'seqkit', 'split',
-                str(fasta_file),
-                '-O', str(split_dir),
-                '--force',
-                '--by-size', '100000',
-                '--two-pass',
-                '-w', '0'
-            ]
-            subprocess.run(cmd, check=True, capture_output=True, text=True)
+            with tempfile.TemporaryDirectory(dir=self.output_dir, prefix='.split-') as work:
+                chunks = Path(work) / 'chunks'
+                cmd = ['seqkit', 'split', str(fasta_file), '-O', str(chunks),
+                       '--by-size', '100000', '--two-pass', '-w', '0']
+                subprocess.run(cmd, check=True, capture_output=True, text=True)
+                if not any(chunks.glob('*.fa*')):
+                    raise ValueError(f'No {reads_type} FASTA parts produced')
+                os.replace(chunks, split_dir)
 
             # 统计生成的文件数
             split_files = list(split_dir.glob('*.fa*'))
@@ -461,8 +486,7 @@ class ReadsPreprocessor:
         except subprocess.CalledProcessError as e:
             print(f"  ✗ Error splitting {reads_type.upper()} reads:")
             print(f"    {e.stderr}")
-            # 不退出，分割失败不应该阻止整个流程
-            print(f"  ⚠ Warning: Continuing without split files")
+            raise
 
     def _save_config(self, input_contract):
         """保存预处理配置到JSON文件（使用绝对路径）"""
@@ -510,16 +534,17 @@ Supported formats: .fa, .fasta, .fq, .fastq (with optional .gz compression)
     parser.add_argument('--hifi', nargs='+', help='HiFi reads file(s) (FASTA/FASTQ, .gz supported; multiple files supported)')
     parser.add_argument('--ont', nargs='+', help='ONT reads file(s) (FASTA/FASTQ, .gz supported; multiple files supported)')
     parser.add_argument('--output', '-o', required=True, help='Output directory')
+    ExternalReads.add_options(parser)
 
     args = parser.parse_args()
 
-    if not args.hifi and not args.ont:
+    if not any((args.hifi, args.ont, args.prepared_hifi_fasta, args.prepared_ont_fasta)):
         print("Error: At least one of --hifi or --ont must be specified")
         parser.print_help()
         sys.exit(1)
 
     preprocessor = ReadsPreprocessor(args.output)
-    result = preprocessor.process(args.hifi, args.ont)
+    result = preprocessor.process(args.hifi, args.ont, **ExternalReads.options(args))
 
     print("\nPreprocessing result:")
     print(json.dumps(result, indent=2, default=str))

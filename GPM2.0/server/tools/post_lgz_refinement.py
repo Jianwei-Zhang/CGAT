@@ -284,6 +284,25 @@ def run_child_group(command, *, environment, cwd=None, output=None, rusage_out=N
             signal.signal(number, handler)
 
 
+def compact_after_delivery(root, run_id, lock):
+    layout = WorkspaceLayout.detect(root)
+    completion = layout.path(f'.runtime/refinement/completions/{run_id}.json')
+    if not completion.is_file() or os.environ.get('CGAT_KEEP_NATIVE_INTERMEDIATES') == '1':
+        return
+    receipt = json_file(completion)
+    if receipt.get('exit_code') != 0:
+        return
+    ok, reason = validate_completion(root, run_id)
+    if not ok:
+        raise ValueError('Cannot compact unverified refinement publication: ' + reason)
+    batch = json_file(layout.path(f".runtime/refinement/batches/{receipt['batch_id']}.json"))
+    tools = [tool for tool, row in batch['tools'].items() if row['status'] == 'published']
+    if tools:
+        from compact_refinement import compact
+        result = compact(root, tools, held_lock=lock, after_delivery=True)
+        print(f"[REFINEMENT SCRATCH] {result['state']} ({result.get('unlink_count', 0)} files)", flush=True)
+
+
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server-dir", required=True, type=Path)
@@ -291,6 +310,8 @@ def arguments():
     parser.add_argument("--ont", nargs="+", action="extend", default=None)
     parser.add_argument("--gapfill-tools")
     parser.add_argument("--threads", type=int)
+    parser.add_argument("--scratch-dir", type=Path, help="Shared reads cache location (or CGAT_REFINEMENT_SCRATCH); native evidence remains in the workspace")
+    parser.add_argument("--keep-native-intermediates", action="store_true", help="Keep full DEGAP stages and skip post-delivery compaction")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check-environment", action="store_true")
     mode.add_argument("--configure-prepare", action="store_true")
@@ -300,6 +321,10 @@ def arguments():
 
 def main():
     args = arguments()
+    if args.scratch_dir:
+        os.environ['CGAT_REFINEMENT_SCRATCH'] = str(args.scratch_dir.resolve())
+    if args.keep_native_intermediates:
+        os.environ['CGAT_KEEP_NATIVE_INTERMEDIATES'] = '1'
     root = args.server_dir.resolve()
     supplied = {"--" + kind: [[str(Path(path).resolve())] for path in getattr(args, kind)]
                 for kind in ("hifi", "ont") if getattr(args, kind) is not None}
@@ -358,6 +383,8 @@ def main():
                             print(f"[PROJECT APP DELIVERY] {file['path']}", flush=True)
                         from refinement_jobs_index import refresh_after_delivery
                         refresh_after_delivery(root, run_id, lock)
+                if code == 0:
+                    compact_after_delivery(root, run_id, lock)
                 return code
             for number in (signal.SIGINT, signal.SIGTERM):
                 previous[number] = signal.signal(number, lambda n, _frame: (_ for _ in ()).throw(Terminated(n)))

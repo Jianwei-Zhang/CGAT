@@ -17,6 +17,7 @@ import time
 from datetime import datetime, timezone
 
 try:
+    from refinement_reads import shared_cache
     from workspace_layout import automatic_dir, WorkspaceLayout, TOOL_DIRECTORIES, workspace_join
     from post_lgz_degap import IndexedFasta, atomic_json, digest, stat_key
     from refinement_tools import load_lock, validate_runtime, fingerprint, source_location, ToolError, verify_directory_links
@@ -29,6 +30,7 @@ try:
     from refinement_native_formats import CandidateStore, parse_tgs, parse_quartet, parse_lr_rows, apply_lr_round
     from refinement_native_checkpoint import execute as execute_native, quartet_empty_outcome
 except ModuleNotFoundError:
+    from .refinement_reads import shared_cache
     from .workspace_layout import automatic_dir, WorkspaceLayout, TOOL_DIRECTORIES, workspace_join
     from .post_lgz_degap import IndexedFasta, atomic_json, digest, stat_key
     from .refinement_tools import load_lock, validate_runtime, fingerprint, source_location, ToolError, verify_directory_links
@@ -167,7 +169,7 @@ def _stage(root, tool, groups, threads, run_id):
             identities[path] = before
             reads_manifest.append({"technology": technology, "path": str(path), "sha256": sha})
     prepared = ({"original_selection": selection, "prepared": selection["selected"], "conversions": {}} if skip
-                else prepare_native_reads(tool, groups, layout.path("data/reads") / "converted"))
+                else prepare_native_reads(tool, groups, shared_cache(layout)))
     for conversion in prepared["conversions"].values():
         parent = Path(conversion["fasta"]).parent
         for relative in (*conversion["outputs"], "conversion.json"):

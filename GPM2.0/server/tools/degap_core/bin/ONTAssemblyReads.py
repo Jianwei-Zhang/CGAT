@@ -57,15 +57,15 @@ def _quality_index(contract, directory):
             try:
                 connection.execute("CREATE TABLE reads (id TEXT PRIMARY KEY, record BLOB NOT NULL)")
                 count = 0
-                for source in contract:
+                for input_index, source in enumerate(contract, 1):
                     path = source["path"]
                     opener = gzip.open if path.endswith((".gz", ".bgz")) else open
                     with opener(path, "rt") as stream:
                         try:
-                            for title, sequence, quality in FastqGeneralIterator(stream):
+                            for index, (title, sequence, quality) in enumerate(FastqGeneralIterator(stream), 1):
                                 if not sequence or any(not 33 <= ord(c) <= 126 for c in quality):
                                     raise ValueError("Invalid ONT sequence or Phred+33 quality: " + title)
-                                read_id = title.split()[0]
+                                read_id = (f"{source['id_prefix']}_{input_index}_{index}" if 'id_prefix' in source else title.split()[0])
                                 payload = zlib.compress((sequence + "\n" + quality).encode("ascii"))
                                 try:
                                     connection.execute("INSERT INTO reads VALUES (?, ?)", (read_id, payload))

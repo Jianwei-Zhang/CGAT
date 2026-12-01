@@ -112,9 +112,13 @@ class SourceAuthorization:
             q0_intervals = {SourceKey(**row["source"]): tuple(Interval(**i) for i in row["occupied"])
                             for row in frozen["sources"]}
             selection = json.loads((workspace_join(root, frozen["selection"])).read_text())["construction"]
-            reference_placements = ReferenceRows(
-                {ds: workspace_join(root, row['artifact']) for ds, row in selection['evidence'].items()},
-                selection['reference_row_index'])
+            if selection['schema'] == 'lgz_q0_construction_v1':
+                # Historical, hash-validated delivery packages store exact blocks inline.
+                reference_placements = selection['placements']
+            else:
+                reference_placements = ReferenceRows(
+                    {ds: workspace_join(root, row['artifact']) for ds, row in selection['evidence'].items()},
+                    selection['reference_row_index'])
             chromosomes = {chr_name for chr_name, search in selection["searches"].items() if search["path"] is not None}
             chromosomes.update(r["record"] for r in selection.get("primary_fallback", {}).get("records", ()))
             fingerprint = stable_id(POLICY_VERSION, [sha256_file(workspace_join(root, FREEZE)), sorted(chromosomes)])

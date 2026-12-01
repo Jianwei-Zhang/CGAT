@@ -30,6 +30,10 @@ bash "$SERVER/run.sh" --ref /data/reference.fa --ds /data/assembly.fa \
 
 `--hifi` and `--ont` accept multiple files and can be repeated. Supply raw reads; they do not enable the legacy pre-LGZ Meryl/Merqury/CRAQ QC pipeline. Required FASTA conversions are content-bound and do not correct, trim or filter reads. Do not supply one file twice or label it as both technologies. A native engine may still perform its own documented processing, such as TGS-GapCloser's ONT Racon round.
 
+**Automatic refinement storage.** Each technology has one shared, content-bound FASTA, `.fai` and reversible read-ID table. Only DEGAP requests 100,000-read chunks; it receives the raw paths for provenance/ONT qualities, plus the prepared FASTA, chunks and manifest. The other three tools read the full FASTA. These caches are reused, not pruned with native intermediates. Keep them available at the same paths for resume and evidence validation.
+
+Set `CGAT_REFINEMENT_SCRATCH=/scratch/my_user` before `run_all.sh`, or pass `--scratch-dir /scratch/my_user` directly to `post_lgz_refinement.py`. This relocates the shared inputs only, to a workspace-specific directory outside the workspace; `03_native` and published results stay in place. By default, DEGAP uses `--remove 1` (workers use `2` until integration). After a successful batch and SHA-verified Full/Light delivery, CGAT removes only producer-recorded, unreferenced intermediates. Referenced checkpoint evidence, logs, accepted sequences, reports, and failed attempts are retained. `--keep-native-intermediates` (or `CGAT_KEEP_NATIVE_INTERMEDIATES=1` for the runner) requests DEGAP level `3` and disables post-delivery compaction. It cannot restore files deleted in earlier runs.
+
 ## 2. Append or select refinement
 
 A completed **numbered** LGZ-only workspace can append reads in place:
@@ -55,7 +59,7 @@ Use exactly the lowercase comma-separated identifiers shown above, without dupli
 
 | Order / identifier | Both technologies supplied | Pinned source/distribution |
 | --- | --- | --- |
-| `01_degap` / `degap` | One native mixed-input run | DEGAP 2.0, revision `ec26a174c0bbb84f2a48affa6e4f50ad14adf465` |
+| `01_degap` / `degap` | One native mixed-input run | DEGAP 2.0, revision `ca623c38961fbd803672597e6af3da518c012b47` |
 | `02_tgsgapcloser` / `tgsgapcloser` | HiFi only; otherwise ONT | TGS-GapCloser `1.2.1`, distribution variant `1.2.1_ml`, build 4; revision `52818b3e464209477baec506ade3240be43b4fa8` |
 | `03_quartet` / `quartet` | One GapFiller run consuming both groups | quarTeT `1.3.1`, revision `a44d8c87e3f4bcefaf43dc4134e88b6a21890265` |
 | `04_lrgapcloser` / `lrgapcloser` | HiFi only; otherwise ONT | LR_Gapcloser `1.0`, build `pl5321hdfd78af_0`; revision `156381adec01a5c664edbf5df1d866b5c70e82a1` |

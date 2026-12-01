@@ -15,6 +15,7 @@ AutoGapfiller v2.0 - Main Pipeline Script
 """
 
 import sys
+import OutputRetention
 import json
 from pathlib import Path
 from datetime import datetime
@@ -130,6 +131,7 @@ class AutoGapfiller:
             self._generate_summary()
 
             # 显示最终结果
+            OutputRetention.clean_auto(self.output_dir, self.args.remove)
             self._display_final_results()
 
         except Exception as e:
@@ -155,7 +157,8 @@ class AutoGapfiller:
             filterDepthHifi=self.args.filterDepthHifi,
             filterDepthOnt=self.args.filterDepthOnt
         )
-        result = preprocessor.process(self.args.hifi, self.args.ont)
+        import ExternalReads
+        result = preprocessor.process(self.args.hifi, self.args.ont, **ExternalReads.options(self.args))
         
         step_end = datetime.now()
         step_duration = step_end - step_start
@@ -340,15 +343,16 @@ class AutoGapfiller:
         NOTE: 不包含 filterDepthHifi/Ont，因为深度过滤已在 Step 1 统一完成
         """
         params = {
-            'hifi': self.args.hifi,
-            'ont': self.args.ont,
+            'hifi': self.args.hifi or getattr(self.args, 'prepared_hifi_fasta', None),
+            'ont': self.args.ont or getattr(self.args, 'prepared_ont_fasta', None),
         }
         
         # 添加可选参数（只添加用户指定的）
         if self.args.thread is not None:
             params['thread'] = str(self.args.thread)
         if self.args.remove is not None:
-            params['remove'] = self.args.remove
+            # A completed worker can release alignments before the next gap starts.
+            params['remove'] = self.args.remove if self.args.setup_only else max(2, self.args.remove)
         if self.args.edge is not None:
             params['edge'] = self.args.edge
         # filterDepthHifi/Ont 已在 Step 1 完成，不再传递给 DEGAP.py
@@ -570,6 +574,8 @@ For more information, visit: https://github.com/your-repo/DEGAPv2
     
     # Reads 文件（至少一个）
     reads = parser.add_argument_group('reads files (at least one required)')
+    import ExternalReads
+    ExternalReads.add_options(reads)
     reads.add_argument('--hifi', nargs='+',
                       help='HiFi reads file(s) (FASTA/FASTQ, .gz supported; multiple files supported)')
     reads.add_argument('--ont', nargs='+',
@@ -601,12 +607,12 @@ For more information, visit: https://github.com/your-repo/DEGAPv2
     advanced.add_argument('--edge', type=int, default=500,
                          help='Edge length for misassembly detection (default: 500)')
     advanced.add_argument('--remove', type=int, choices=[1, 2, 3], default=2,
-                         help='Legacy cleanup level; family recovery inputs, histories and verified stages are retained (default: 2)')
+                         help=OutputRetention.HELP)
     
     args = parser.parse_args()
     
     # 验证至少指定了 HiFi 或 ONT
-    if not args.hifi and not args.ont:
+    if not any((args.hifi, args.ont, args.prepared_hifi_fasta, args.prepared_ont_fasta)):
         parser.error("At least one of --hifi or --ont must be specified")
     
     # 运行流程

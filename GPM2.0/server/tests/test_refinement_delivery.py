@@ -59,6 +59,13 @@ class RefinedDeliveryTests(unittest.TestCase):
                 self.assertEqual(digest(root / "06_report/02_refinement/01_degap/report.html"),
                                  digest(Path(report["report"])))
                 validate_delivery(delivery, root / "05_final/01_degap")
+                # Older numbered jobs publish per-tool archives, not a project pair.
+                from compact_refinement import compact
+                self.assertEqual(compact(root, ['degap'], held_lock=lock, after_delivery=True)['state'], 'nothing_to_compact')
+                with (delivery / archives['light']['file']).open('ab') as stream:
+                    stream.write(b'changed after publication')
+                with self.assertRaises(ValueError):
+                    compact(root, ['degap'], held_lock=lock, after_delivery=True)
             finally:
                 lock.release()
 

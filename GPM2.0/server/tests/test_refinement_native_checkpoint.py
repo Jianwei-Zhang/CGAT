@@ -53,7 +53,7 @@ class NativeCheckpointTests(unittest.TestCase):
 
     def degap_producer(self, calls, *, failed_child=False):
         def run(command, **kwargs):
-            if Path(command[0]).name == "samtools":
+            if Path(command[0]).name in ("samtools", "seqkit"):
                 return self.real_run(command, **kwargs)
             calls.append(command)
             output = Path(command[command.index("--output") + 1])
@@ -82,7 +82,7 @@ class NativeCheckpointTests(unittest.TestCase):
             root = Path(directory) / "workspace"
             groups, _, _ = fixture.workspace(root)
             def run(command, **kwargs):
-                if Path(command[0]).name == "samtools":
+                if Path(command[0]).name in ("samtools", "seqkit"):
                     return self.real_run(command, **kwargs)
                 return subprocess.CompletedProcess(command, -signal.SIGTERM)
             with mock.patch.object(checkpoints, "launch", side_effect=lambda root, invocation, *args: (invocation.command, True)), \
