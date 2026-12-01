@@ -61,7 +61,7 @@ def project(construction, refs, sizes=None):
         ref = refs.get(chrom)
         status = by_chr.get(chrom)
         path = construction["searches"][chrom]["path"] if status else None
-        if status not in (None, "partial_path", "not_constructed") or (status == "partial_path") != (path is not None):
+        if status not in (None, "partial_path", "not_constructed", "not_required_unplaced") or (status == "partial_path") != (path is not None):
             raise ValueError("inconsistent q0 path status")
         track = {"chr": chrom, "ref": ref, "status": status, "length_bp": None, "parts": [], "bands": []}
         result.append(track)
@@ -182,6 +182,7 @@ def project_backbone(layout, envelope, refs, sizes=None):
         paf_paths[ds] = paf
         paf_signatures[ds] = before
 
+    excluded = set(construction.get("excluded_references") or ())
     result = []
     with contextlib.ExitStack() as stack:
         streams = {ds: stack.enter_context(paf.open("rb")) for ds, paf in paf_paths.items()}
@@ -190,7 +191,12 @@ def project_backbone(layout, envelope, refs, sizes=None):
             ref = refs.get(chrom)
             search = searches.get(chrom)
             path = search["path"] if isinstance(search, dict) else None
-            status = ("partial_path" if path is not None else "not_constructed") if search is not None else None
+            if search is not None:
+                status = "partial_path" if path is not None else "not_constructed"
+            elif chrom in excluded:
+                status = "not_required_unplaced"
+            else:
+                status = None
             track = {"chr": chrom, "ref": ref, "status": status, "length_bp": None, "parts": [], "bands": []}
             result.append(track)
             if path is None:

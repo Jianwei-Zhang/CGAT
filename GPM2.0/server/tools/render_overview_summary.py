@@ -1391,13 +1391,22 @@ def overview_summary_card(vm):
     )
     fstats = _final_track_stats(winning_v, winning_tool_rec) if (winning_v and winning_v.get("tracks")) else None
 
+    excluded_chrs = {
+        r["chr"]
+        for r in (lgz.get("q0_scene") or [])
+        if isinstance(r, dict) and r.get("chr") and r.get("status") == "not_required_unplaced"
+    }
     chr_order = []
     if winning_v and winning_v.get("tracks"):
         chr_order = [c["chr"] for c in winning_v["tracks"]]
     elif chrs:
-        chr_order = [c["chromosome"] for c in chrs]
+        chr_order = [c["chromosome"] for c in chrs if c.get("chromosome") not in excluded_chrs]
     elif isinstance(lgz.get("q0_scene"), list):
-        chr_order = [r["chr"] for r in lgz["q0_scene"] if isinstance(r, dict) and r.get("chr")]
+        chr_order = [
+            r["chr"]
+            for r in lgz["q0_scene"]
+            if isinstance(r, dict) and r.get("chr") and r.get("status") != "not_required_unplaced"
+        ]
 
     ds_names = [r["name"] for r in ((lgz.get("inputs") or {}).get("assemblies") or [])]
     if winning_v and winning_v.get("tracks"):
@@ -1413,7 +1422,7 @@ def overview_summary_card(vm):
 
     domain = max(
         [1]
-        + [int(r.get("length_bp") or 0) for r in (lgz.get("reference_tracks") or {}).values()]
+        + [int(r.get("length_bp") or 0) for k, r in (lgz.get("reference_tracks") or {}).items() if k not in excluded_chrs]
         + [int(row["len"]) for st in stages if st["rows"] for row in st["rows"].values()]
     )
 

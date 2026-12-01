@@ -322,3 +322,78 @@ class Q0ReportTests(unittest.TestCase):
         # Missing PAF falls back cleanly (returns None so caller can use snapshot_tracks).
         paf.unlink()
         self.assertIsNone(bound_tracks(layout, q0_info, ref_tracks, q0_stats))
+
+    def test_excluded_unplaced_references_are_annotated_and_omitted_from_stats(self):
+        from report_q0_tracks import bound_tracks
+        from render_path_story import q0_card
+        from render_overview_summary import overview_summary_card
+        from run_orchestration import sha256_file
+        from workspace_layout import WorkspaceLayout
+        from lgz_core.q0_backbone_prepare import build_backbone
+
+        ws = self.directory / "unplaced_ws"
+        paf = ws / "runs/dsA_vs_ref/result.paf"
+        paf.parent.mkdir(parents=True, exist_ok=True)
+        paf.write_text(
+            "ctg1\t2000\t0\t2000\t+\tchr1\t2000\t0\t2000\t1990\t2000\t60\n",
+            encoding="utf-8",
+        )
+        # Declare scf_un1 as unplaced-scaffold via assembly_report.txt, matching NCBI Dm layout.
+        (ws / "assembly_report.txt").write_text(
+            "# Sequence-Name\tSequence-Role\tAssigned-Molecule\tAssigned-Molecule-Location/Type\tGenBank-Accn\tRelationship\tRefSeq-Accn\tAssembly-Unit\tSequence-Length\tUCSC-style-name\n"
+            "chr1\tassembled-molecule\t1\tChromosome\tchr1\t=\tna\tPrimary\t2000\tna\n"
+            "scf_un1\tunplaced-scaffold\tna\tna\tscf_un1\t=\tna\tPrimary\t500\tna\n",
+            encoding="utf-8",
+        )
+        seqs = {("dsA", "ctg1"): "A" * 2000}
+        refs = {"chr1": 2000, "scf_un1": 500}
+        built = build_backbone(ws, refs, {"dsA": paf}, seqs, set(seqs))
+        self.assertEqual(built.decisions["excluded_references"], ["scf_un1"])
+
+        sel_rel = "metadata/grt_q0_selection.json"
+        sel_path = ws / sel_rel
+        sel_path.parent.mkdir(parents=True, exist_ok=True)
+        paf_rel = "runs/dsA_vs_ref/result.paf"
+        envelope = {
+            "schema": "lgz_q0_selection_artifact_v1",
+            "construction": built.decisions,
+            "artifact_hashes": {paf_rel: sha256_file(paf)},
+        }
+        sel_path.write_text(json.dumps(envelope, sort_keys=True), encoding="utf-8")
+
+        layout = WorkspaceLayout.detect(ws)
+        q0_info = {"source": sel_rel, "source_sha256": sha256_file(sel_path), "q0_sha256": "0" * 64}
+        ref_tracks = {
+            "chr1": {"length_bp": 2000, "gaps": []},
+            "scf_un1": {"length_bp": 500, "gaps": []},
+        }
+        q0_stats = {"sha256": "0" * 64, "sequences": [{"sequence": "chr1", "length_bp": 2000}]}
+        tracks = bound_tracks(layout, q0_info, ref_tracks, q0_stats)
+        self.assertEqual([t["status"] for t in tracks], ["partial_path", "not_required_unplaced"])
+
+        q0_html = q0_card({"q0_scene": tracks, "inputs": {"assemblies": [{"name": "dsA"}]}})
+        self.assertIn("1 条染色体", q0_html)
+        self.assertNotIn("2 条染色体", q0_html)
+        self.assertIn("另 1 条未定位参考未计入", q0_html)
+        self.assertIn("未定位参考 · 不参与构建", q0_html)
+        self.assertIn("未定位 scaffold，按策略排除（非构建失败）", q0_html)
+        self.assertNotIn("q0 未记录", q0_html)
+        self.assertNotIn("q0 未构建", q0_html)
+
+        vm = {
+            "meta": {"mode": "lgz_only"},
+            "final_versions": [],
+            "refinement_summary": {"tools": []},
+            "lgz_summary": {
+                "sequence_versions": {"q0": {"sequence_count": 1, "length_bp": 2000, "gap_count": 0},
+                                      "q3": {"sequence_count": 1, "length_bp": 2000, "gap_count": 0}},
+                "chromosomes": [],
+                "q0_scene": tracks,
+                "reference_tracks": ref_tracks,
+                "inputs": {"assemblies": [{"name": "dsA"}]},
+            },
+        }
+        ov_html = overview_summary_card(vm)
+        self.assertIn("1 条染色体", ov_html)
+        self.assertNotIn("2 条染色体", ov_html)
+        self.assertNotIn("scf_un1", ov_html)

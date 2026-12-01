@@ -70,8 +70,10 @@ def collect_q0_decisions(root: Path):
         searches = construction["searches"]
         selected = [name for name, search in searches.items() if search["path"] is not None]
         fallback = construction.get("primary_fallback")
+        excluded = construction.get("excluded_references") or []
         summary = {"selected_chromosomes": len(selected),
                    "not_constructed_chromosomes": len(searches) - len(selected),
+                   "unplaced_groups_skipped": len(excluded),
                    "selected_source_bp": sum(row["source_bp"] for row in sources),
                    "selected_datasets": len({row["dataset_name"] for row in sources})}
         if fallback:

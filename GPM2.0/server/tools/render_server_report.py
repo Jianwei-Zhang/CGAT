@@ -68,6 +68,8 @@ LABELS = {
     "reference": "参考序列", "primary": "主组装", "support": "辅助组装",
     "assembly_candidate": "候选组装", "not_measured": "未测量",
     "partial_path": "可用路径（完整性未确认）", "not_constructed": "未构建",
+    "not_required_unplaced": "未定位参考（已排除，不参与构建）",
+    "unplaced_groups_skipped": "已排除的未定位参考数",
     "input_assembly_gap": "输入原有 N 连接", "reference_unknown": "新增未知连接",
     "sequence_overlap": "序列证据支持的 overlap",
     "q0_unused_source_intervals": "未选区间（包括冗余或未通过筛选的来源）",

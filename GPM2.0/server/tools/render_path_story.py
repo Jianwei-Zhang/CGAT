@@ -578,16 +578,20 @@ def q0_card(lgz):
 .q0-row{padding:.68rem .85rem;border-bottom:1px solid var(--border-subtle);transition:background .12s}
 .q0-row:last-of-type{border-bottom:0}
 .q0-row:hover{background:var(--surface-subtle)}
+.q0-row.is-excluded{background:var(--surface-subtle);opacity:.82}
 .q0-chr-meta{min-width:0}
 .q0-chr-head{display:flex;align-items:center;gap:.4rem;flex-wrap:wrap}
 .q0-chr-meta b{font:600 .85rem/1.25 var(--font-mono);color:var(--text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .q0-gap-pill{display:inline-flex;align-items:center;padding:1px 6px;border-radius:999px;font-size:.71rem;font-weight:500;font-variant-numeric:tabular-nums;border:1px solid var(--border-subtle);background:var(--surface-subtle);color:var(--text-muted);white-space:nowrap}
 .q0-gap-pill.is-clean{border-color:var(--tone-ok-line);background:var(--tone-ok-bg);color:var(--tone-ok-ink)}
+.q0-gap-pill.is-excluded{border-style:dashed;border-color:var(--border-default);background:var(--surface-panel);color:var(--text-secondary)}
 .q0-chr-meta small{display:block;margin-top:.16rem;font-size:.75rem;color:var(--text-muted);font-variant-numeric:tabular-nums;line-height:1.35}
 .q0-chr-meta small.q0-warn{color:var(--tone-warn-ink);font-weight:500}
+.q0-chr-meta small.q0-excluded{color:var(--text-secondary);font-weight:500}
 .q0-role-col{display:flex;flex-direction:column;justify-content:space-between;height:56px;font:600 .7rem/1.1 var(--font-mono);color:var(--text-muted);text-align:right;user-select:none}
 .q0-rails{position:relative;overflow:hidden;padding:1px 0;background-image:linear-gradient(to right,var(--border-subtle) 1px,transparent 1px);background-size:25% 100%}
 .q0-rail{position:relative;height:14px;border-radius:2px}
+.q0-rail-excluded{display:flex;align-items:center;height:14px;padding:0 7px;border:1px dashed var(--border-default);border-radius:2px;background:var(--surface-panel);color:var(--text-muted);font-size:.71rem;line-height:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .q0-mark{position:absolute;display:block;height:100%;border-radius:2px}
 .q0-mark:hover{filter:brightness(1.08);z-index:4}
 .q0-mark.ctg{min-width:6px;z-index:1;box-shadow:inset 0 0 0 .7px rgba(255,255,255,.5)}
@@ -608,11 +612,12 @@ def q0_card(lgz):
 .story-zoom-stage .q0-axis .story-ruler{margin:.55rem 1rem .45rem .75rem;min-width:0}
 .story-zoom-stage .q0-chr-meta{position:sticky;left:0;z-index:5;background:var(--surface-panel);padding:.9rem .6rem .9rem 1rem;display:flex;flex-direction:column;justify-content:center;box-shadow:1px 0 0 var(--surface-panel)}
 .story-zoom-stage .q0-role-col{position:sticky;left:196px;z-index:5;height:auto;background:var(--surface-panel);padding:.95rem .65rem .95rem .25rem;font-size:.75rem;border-right:1px solid var(--border-subtle);box-shadow:4px 0 8px -4px rgba(15,23,42,.12)}
-.story-zoom-stage .q0-row:hover .q0-chr-meta{background:var(--surface-subtle);box-shadow:1px 0 0 var(--surface-subtle)}
-.story-zoom-stage .q0-row:hover .q0-role-col{background:var(--surface-subtle)}
+.story-zoom-stage .q0-row:hover .q0-chr-meta,.story-zoom-stage .q0-row.is-excluded .q0-chr-meta{background:var(--surface-subtle);box-shadow:1px 0 0 var(--surface-subtle)}
+.story-zoom-stage .q0-row:hover .q0-role-col,.story-zoom-stage .q0-row.is-excluded .q0-role-col{background:var(--surface-subtle)}
 .story-zoom-stage .q0-chr-meta b{font-size:.9rem}
 .story-zoom-stage .q0-rails{margin:.9rem 1rem .9rem .75rem;z-index:1}
-.story-zoom-stage .q0-rail{height:18px}
+.story-zoom-stage .q0-rail,.story-zoom-stage .q0-rail-excluded{height:18px}
+.story-zoom-stage .q0-rail-excluded{font-size:.75rem}
 .story-zoom-stage .q0-bands{height:46px}
 .story-zoom-stage .q0-mark.ctg{min-width:7px}
 .story-zoom-stage .q0-mark.input-gap,.story-zoom-stage .q0-mark.ref-gap,.story-zoom-stage .q0-mark.unknown-gap,.story-zoom-stage .q0-mark.unspecified-gap{min-width:6px}
@@ -642,8 +647,12 @@ def q0_card(lgz):
     total_q0_bp = 0
     total_gaps = 0
     constructed = 0
+    excluded_count = 0
     for track in tracks:
         name, ref = track["chr"], track["ref"]
+        is_excluded = track.get("status") == "not_required_unplaced"
+        if is_excluded:
+            excluded_count += 1
         q_offset = _q0_visual_offset(track, domain)
         ref_marks = ""
         if ref:
@@ -668,41 +677,56 @@ def q0_card(lgz):
                 chr_gaps += 1
                 cls_name = {"input_assembly_gap": "input-gap", "reference_unknown": "unknown-gap", "unspecified_gap": "unspecified-gap"}[kind]
                 parts.append(mark(a, b, cls_name, f"{gap_kind_tip[kind]} · q0 {a+1:,}–{b:,} · {b-a:,} N", shift=q_offset))
-        if isinstance(track.get("length_bp"), int):
+        if isinstance(track.get("length_bp"), int) and not is_excluded:
             total_q0_bp += track["length_bp"]
             constructed += 1
-        total_gaps += chr_gaps
+            total_gaps += chr_gaps
         notes = []
-        if track["status"] == "not_constructed":
-            notes.append(bi("q0 未构建", "q0 not constructed"))
-        elif track["status"] == "layout_only":
-            notes.append(bi("仅有路径；未记录对应比对", "Path only; no recorded alignment"))
-        elif track["length_bp"] is None:
-            notes.append(bi("q0 未记录", "q0 not recorded"))
-        if ref is None:
-            notes.append(bi("参考长度未记录", "Reference length not recorded"))
-        elif ref["gaps"] is None:
-            notes.append(bi("参考 Gap 位置未记录", "Reference gap positions not recorded"))
-        note_html = f'<small class="q0-warn">{" · ".join(notes)}</small>' if notes else ""
-        gap_pill = ""
-        if isinstance(track.get("length_bp"), int):
-            if chr_gaps == 0:
-                gap_pill = f'<span class="q0-gap-pill is-clean">{bi("无 Gap", "0 gaps")}</span>'
-            else:
-                gap_pill = f'<span class="q0-gap-pill">{bi(f"{chr_gaps} Gap", f"{chr_gaps} gap" + ("s" if chr_gaps != 1 else ""))}</span>'
+        if is_excluded:
+            note_html = f'<small class="q0-excluded">{bi("按策略排除，不计入 Q0 统计", "Excluded by policy; omitted from Q0 stats")}</small>'
+            gap_pill = f'<span class="q0-gap-pill is-excluded">{bi("未定位参考 · 不参与构建", "Unplaced ref · Excluded")}</span>'
+        else:
+            if track["status"] == "not_constructed":
+                notes.append(bi("q0 未构建", "q0 not constructed"))
+            elif track["status"] == "layout_only":
+                notes.append(bi("仅有路径；未记录对应比对", "Path only; no recorded alignment"))
+            elif track["length_bp"] is None:
+                notes.append(bi("q0 未记录", "q0 not recorded"))
+            if ref is None:
+                notes.append(bi("参考长度未记录", "Reference length not recorded"))
+            elif ref["gaps"] is None:
+                notes.append(bi("参考 Gap 位置未记录", "Reference gap positions not recorded"))
+            note_html = f'<small class="q0-warn">{" · ".join(notes)}</small>' if notes else ""
+            gap_pill = ""
+            if isinstance(track.get("length_bp"), int):
+                if chr_gaps == 0:
+                    gap_pill = f'<span class="q0-gap-pill is-clean">{bi("无 Gap", "0 gaps")}</span>'
+                else:
+                    gap_pill = f'<span class="q0-gap-pill">{bi(f"{chr_gaps} Gap", f"{chr_gaps} gap" + ("s" if chr_gaps != 1 else ""))}</span>'
         ref_len_txt = fmt_bp_short(ref["length_bp"] if ref else None)
         q0_len_txt = fmt_bp_short(track["length_bp"])
+        meta_line = (
+            f'<small>Ref {esc(ref_len_txt)} · {bi("不参与 q0", "excluded from q0")}</small>'
+            if is_excluded
+            else f'<small>Ref {esc(ref_len_txt)} · q0 {esc(q0_len_txt)}</small>'
+        )
         title = (
             f'<div class="q0-chr-meta">'
             f'<div class="q0-chr-head"><b>{esc(name)}</b>{gap_pill}</div>'
-            f'<small>Ref {esc(ref_len_txt)} · q0 {esc(q0_len_txt)}</small>'
+            f'{meta_line}'
             f'{note_html}</div>'
         )
         roles = '<div class="q0-role-col" aria-hidden="true"><span>Ref</span><span>q0</span></div>'
+        q0_rail_html = (
+            f'<div class="q0-rail-excluded">{bi("未定位 scaffold，按策略排除（非构建失败）", "Unplaced scaffold excluded by policy (not a failure)")}</div>'
+            if is_excluded
+            else '<div class="q0-rail">' + "".join(parts) + "</div>"
+        )
+        row_cls = "q0-row is-excluded" if is_excluded else "q0-row"
         rows_html.append(
-            f'<div class="q0-row">{title}{roles}<div class="q0-rails"><div class="q0-rail">{ref_marks}</div>'
+            f'<div class="{row_cls}">{title}{roles}<div class="q0-rails"><div class="q0-rail">{ref_marks}</div>'
             '<svg class="q0-bands" viewBox="0 0 100 1" preserveAspectRatio="none" aria-hidden="true">' + "".join(bands) + "</svg>"
-            '<div class="q0-rail">' + "".join(parts) + "</div></div></div>"
+            + q0_rail_html + "</div></div>"
         )
 
     axis_html = (
@@ -720,9 +744,12 @@ def q0_card(lgz):
         + '<div class="story-toolbar"><div class="legend-row" style="margin:0">' + "".join(legend) + "</div></div>"
         + frame_html
     )
-    right_bits = [bi(f"{len(tracks)} 条染色体", f"{len(tracks)} chrs")]
+    primary_count = len(tracks) - excluded_count
+    right_bits = [bi(f"{primary_count} 条染色体", f"{primary_count} chrs")]
     if constructed:
         right_bits.append(bi(f"q0 总长 {fmt_bp_short(total_q0_bp)}", f"q0 {fmt_bp_short(total_q0_bp)}"))
         right_bits.append(bi(f"{total_gaps} Gap", f"{total_gaps} gaps"))
+    if excluded_count:
+        right_bits.append(bi(f"另 {excluded_count} 条未定位参考未计入", f"{excluded_count} unplaced ref(s) excluded"))
     return section("alignment-q0", "03", "初始路径", "Initial Path", body_html,
                    sub_zh="q0", sub_en="q0", right=" · ".join(right_bits))
