@@ -477,7 +477,7 @@ while not Path({str(self.root)!r}, 'started-' + other).exists():
         self.assertEqual(paths[0].read_bytes(), engine.fasta_bytes(self.records))
 
     def test_late_job_sample_expands_live_pool_without_replaying_partitions(self):
-        self.memory_probe.side_effect = [(None, 'launcher_unavailable'), (4 << 30, 'donau')]
+        self.memory_probe.side_effect = [(None, 'launcher_unavailable'), (4 << 30, 'donau'), (4 << 30, 'donau')]
         with patch.object(engine.job_headroom, 'RETRY_SECONDS', 0.03):
             rows, _, tasks = self.collect_alignment('optimized', threads=3)
         calls = self.calls()
@@ -489,7 +489,33 @@ while not Path({str(self.root)!r}, 'started-' + other).exists():
         self.assertIn(peak, (2, 3))
         self.assertEqual([r['chr'] for r in tasks], ['Chr01', 'Chr02'])
         self.assertEqual([r['chr'] for r in rows], ['Chr01'] * 3 + ['Chr02'] * 3)
-        self.assertEqual(self.memory_probe.call_count, 2)
+        self.assertEqual(self.memory_probe.call_count, 3)
+
+    def test_full_chromosome_tail_admission_uses_live_room(self):
+        from threading import Event
+        for room, overlap in ((0, False), (None, False), (2 << 30, True)):
+            with self.subTest(room=room):
+                sampled, second = Event(), Event()
+                def sample():
+                    sampled.set()
+                    return room, 'fixture'
+                self.memory_probe.side_effect = sample
+                execution = engine.MummerExecution({}, [None] * 365, [], {}, None, 14, Event())
+                def align(chromosome):
+                    if chromosome == 'first':
+                        self.assertFalse(second.is_set())
+                        execution.partition_tail(chromosome)
+                        self.assertTrue(sampled.wait(3))
+                        if overlap:
+                            self.assertTrue(second.wait(3))
+                        else:
+                            self.assertFalse(second.is_set())
+                    else:
+                        second.set()
+                    return chromosome
+                collected = {}
+                engine.collect_full_chromosomes(['first', 'next'], align, execution, 14, 1 << 30, collected)
+                self.assertEqual(collected, {'first': 'first', 'next': 'next'})
 
     def test_optimized_execution_matches_baseline_without_new_numerical_keys(self):
         baseline, _, _ = self.collect_alignment("baseline", label="baseline")

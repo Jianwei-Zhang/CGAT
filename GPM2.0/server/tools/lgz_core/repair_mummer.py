@@ -18,6 +18,7 @@ except ModuleNotFoundError:  # Imported through server.tools.
 from .repair_common import *
 from . import job_headroom
 from threading import Condition
+from queue import Queue
 
 
 MUMMER_LOG_NAMES = [
@@ -109,6 +110,7 @@ class MummerExecution:
     cache_locks_guard: object = field(default_factory=Lock, init=False, repr=False)
 
     recovery: RecoveringAdmission | None = None
+    partition_tail: object = field(default=None, init=False, repr=False)
 
     @property
     def admitted_workers(self):
@@ -437,6 +439,46 @@ def _partition_admission(threads, partition_sizes, query_size, available, source
     print(f"LGZ MUMmer admission: threads={budget} pending={len(partition_sizes)} memory_source={source} "
           f"available_gib={gib} per_worker_gib={per_job / 2**30:.2f} workers={workers}{note}", flush=True)
     return workers
+
+
+def collect_full_chromosomes(order, align, execution, capacity, reserve, collected):
+    """Keep enough queries resident to feed the shared pool, plus a tail overlap."""
+    partitions = len(execution.partitions)
+    events = Queue()
+    execution.partition_tail = lambda chromosome: events.put((chromosome, 'tail'))
+    waiting = iter(order)
+    active = {}
+    with ThreadPoolExecutor(max_workers=min(capacity, len(order))) as coordinators:
+        def launch():
+            chromosome = next(waiting, None)
+            if chromosome is None:
+                return
+            future = coordinators.submit(align, chromosome)
+            active[chromosome] = future
+            future.add_done_callback(lambda _: events.put((chromosome, 'done')))
+
+        def fill():
+            width = (execution.admitted_workers + partitions - 1) // partitions
+            for _ in range(width - len(active)):
+                launch()
+
+        try:
+            fill()
+            while active:
+                chromosome, event = events.get()
+                if event == 'done':
+                    collected[chromosome] = active.pop(chromosome).result()
+                    fill()
+                elif (len(active) == 1 and execution.admitted_workers > 1
+                      and len(collected) + len(active) < len(order)):
+                    room, _ = mummer_available_memory()
+                    if room is not None and room * 7 // 10 >= reserve:
+                        launch()
+        except BaseException:
+            execution.cancel_event.set()
+            raise
+        finally:
+            execution.partition_tail = None
 
 
 def valid_mummer_cache(directory: Path, fingerprint: str, names: list[str]) -> bool:
@@ -878,6 +920,7 @@ def cached_mummer_chromosome(
     if mummer_scope == "gap-screen" and stage not in {"step1", "step2"}:
         fail("gap-screen MUMmer scope is only supported for Step1/Step2")
     query_payload = fasta_bytes([(chromosome, q_sequence)])
+    query_sha256 = sha256_bytes(query_payload)
     parameters = lgz_mummer_parameters(threads)
     target_records = execution.records if execution is not None else dict(
         read_fasta_allow_empty(workspace_join(server_dir, donor_set["fasta_relpath"]))
@@ -893,7 +936,7 @@ def cached_mummer_chromosome(
         "q_source_sha256": q_source_sha256,
         "q_chromosome_sha256": sha256_bytes(q_sequence.encode("ascii")),
         "q_segments_sha256": json_hash(q_segment_rows),
-        "query_artifact_sha256": sha256_bytes(query_payload),
+        "query_artifact_sha256": query_sha256,
         "target_kind": target_kind,
         "target_id": donor_set["donor_set_id"],
         "target_sha256": donor_set["fasta_sha256"],
@@ -982,6 +1025,7 @@ def cached_mummer_chromosome(
     temporary = Path(tempfile.mkdtemp(prefix=f".{fingerprint}.", dir=cache_parent))
     try:
         (temporary / "query.fa").write_bytes(query_payload)
+        del query_payload
         coords = temporary / "result.coords"
         if should_align:
             selected_partitions = set(range(1, len(target_partitions) + 1))
@@ -1046,7 +1090,6 @@ def cached_mummer_chromosome(
             pool = execution.pool if execution is not None else ThreadPoolExecutor(max_workers=workers)
             indices = execution.indices(selected_partitions) if execution is not None else sorted(selected_partitions)
             futures = {}
-            query_sha256 = sha256_bytes(query_payload)
             try:
                 futures = {
                     (execution or pool).submit(
@@ -1061,6 +1104,10 @@ def cached_mummer_chromosome(
                 }
                 for future in as_completed(futures):
                     results[futures[future]] = future.result()
+                    if (execution is not None and execution.partition_tail is not None
+                            and len(futures) - len(results) == execution.admitted_workers - 1
+                            and len(futures) >= execution.admitted_workers):
+                        execution.partition_tail(chromosome)
             except BaseException:
                 cancel_event.set()
                 for future in futures:
@@ -1284,18 +1331,23 @@ def collect_mummer(
         with ThreadPoolExecutor(max_workers=capacity) as pool:
             execution = MummerExecution(donor_records, target_partitions, manifest,
                                         inputs, pool, workers, cancel_event, recovery)
-            with ThreadPoolExecutor(max_workers=min(len(chromosome_order), capacity)) as coordinators:
-                futures = {(coordinators.submit(recovery.run, "chromosome", align, chromosome) if recovery
-                            else coordinators.submit(align, chromosome)): chromosome
-                           for chromosome in chromosome_order}
-                try:
-                    for future in as_completed(futures):
-                        collected[futures[future]] = future.result()
-                except BaseException:
-                    cancel_event.set()
-                    for future in futures:
-                        future.cancel()
-                    raise
+            if stage == 'step1' and mummer_scope == 'full' and len(target_partitions) > 1:
+                reserve = max(512 * 1024**2, 32 * max(sizes) + 4 * query_size)
+                collect_full_chromosomes(chromosome_order, align, execution,
+                                         capacity, reserve, collected)
+            else:
+                with ThreadPoolExecutor(max_workers=min(len(chromosome_order), capacity)) as coordinators:
+                    futures = {(coordinators.submit(recovery.run, "chromosome", align, chromosome) if recovery
+                                else coordinators.submit(align, chromosome)): chromosome
+                               for chromosome in chromosome_order}
+                    try:
+                        for future in as_completed(futures):
+                            collected[futures[future]] = future.result()
+                    except BaseException:
+                        cancel_event.set()
+                        for future in futures:
+                            future.cancel()
+                        raise
     else:
         for chromosome in chromosome_order:
             collected[chromosome] = align(chromosome)
