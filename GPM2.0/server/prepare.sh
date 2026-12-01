@@ -42,7 +42,6 @@ LGZ_QC_MEMORY_GB="80"
 LGZ_KMER_SIZE="21"
 LGZ_REFILL_MAX_LENGTH="1000000"
 LGZ_EXECUTION_PROFILE="optimized"
-Q0_SUPPLEMENT_SCOPE="auto"
 LGZ_STEP2_MUMMER_SCOPE="gap-screen"
 
 usage() {
@@ -70,7 +69,6 @@ Usage:
     [--lgz-kmer-size <kmer_size>] \
     [--max-fill <bp>] \
     [--lgz-execution-profile optimized|baseline] \
-    [--q0-supplement-scope auto|full|decision_frontier_repair|positive_threshold] \
     [--lgz-step2-mummer-scope gap-screen|full] \
     [--ds [<dataset_name>] <dataset_fasta_path> ...]
 
@@ -106,9 +104,7 @@ Behavior:
   - Legacy --grt-* options remain accepted aliases for --lgz-* options
   - LGZ defaults: optimized execution, full Step1, anchor-safe gap-screen Step2
   - --lgz-execution-profile baseline restores legacy scheduling and per-chromosome refill
-  - positive_threshold uses a supported Q0 backbone without claiming exhaustive alternatives (no reads QC).
-  - Q0 supplement scope is selected automatically from bound workload complexity; simple workloads retain full search, while large no-reads-QC regional workloads may use bounded proof repair and full fallback
-    --q0-supplement-scope remains a diagnostic override and is not needed for normal users. This is not a resume resource option.
+  - Q0 selects one assembly backbone per chromosome using existing dataset-to-reference alignments.
   - --lgz-step2-mummer-scope full restores the complete Step2 MUMmer alignment scope
   - Project-wide -f/--minimap-filter defaults to 0.005; an override may change alignments. No automatic calibration for new projects.
   - Discovers minimap2, nucmer, delta-filter, and show-coords from PATH and records their resolved paths
@@ -524,22 +520,6 @@ write_assignment_script() {
   make_executable_if_supported "$output_path"
 }
 
-write_q0_evidence_script() {
-  local output_path="$1"
-  local work_root="$2"
-  {
-    printf '#!/usr/bin/env bash\nset -euo pipefail\n'
-    printf 'exec python3 %s --server-dir %s --threads %s --minimap2 %s' \
-      "$(shell_quote "$(cgat_workspace_path "${work_root}" ".lib/tools/lgz_prepare_evidence.py")")" \
-      "$(shell_quote "$work_root")" "$(shell_quote "$THREADS")" "$(shell_quote "$LGZ_MINIMAP2")"
-    if [[ "$Q0_SUPPLEMENT_SCOPE" != "full" ]]; then
-      printf ' --supplement-scope %s' "$(shell_quote "$Q0_SUPPLEMENT_SCOPE")"
-    fi
-    printf '\n'
-  } > "$output_path"
-  make_executable_if_supported "$output_path"
-}
-
 write_lgz_prepare_script() {
   local output_path="$1"
   local work_root="$2"
@@ -827,11 +807,6 @@ while [[ $# -gt 0 ]]; do
       SELF_MINIMIZERS="$2"
       shift 2
       ;;
-    --q0-supplement-scope)
-      [[ $# -ge 2 ]] || die "$1 requires auto, full, decision_frontier_repair or positive_threshold"
-      case "$2" in auto|full|decision_frontier_repair|positive_threshold) Q0_SUPPLEMENT_SCOPE="$2" ;; *) die "Invalid $1 '$2'." ;; esac
-      shift 2
-      ;;
     --lgz-execution-profile|--grt-execution-profile)
       [[ $# -ge 2 ]] || die "$1 requires optimized or baseline"
       case "$2" in optimized|baseline) LGZ_EXECUTION_PROFILE="$2" ;; *) die "Invalid $1 '$2'." ;; esac
@@ -1106,7 +1081,6 @@ mapfile -t REFERENCE_CHR_NAMES < <(collect_reference_chr_names "$REF_DST")
   || die "Reference FASTA contains no sequence records: $REF_DST"
 
 TOTAL_COMMANDS=$(( DATASET_COUNT + 9 + 2 * ${#REFERENCE_CHR_NAMES[@]} ))
-TOTAL_COMMANDS=$((TOTAL_COMMANDS + 1))
 COMMAND_INDEX=1
 
 for ((i = 0; i < DATASET_COUNT; i++)); do
@@ -1140,13 +1114,6 @@ for chr_name in "${REFERENCE_CHR_NAMES[@]}"; do
   printf 'bash %s\n\n' "${run_chr_dir}/q0_command.sh"
   COMMAND_INDEX=$((COMMAND_INDEX + 1))
 done
-
-write_q0_evidence_script "$(cgat_workspace_path "${WORK_ROOT}" "prepare_q0_evidence.sh")" "$WORK_ROOT"
-append_run_all_unit "q0_evidence" "prepare_q0_evidence.sh" "logs/run_all.log"
-printf '[%s/%s] %s\n' "$COMMAND_INDEX" "$TOTAL_COMMANDS" "prepare_q0_evidence"
-printf 'cd %s\n' "$WORK_ROOT"
-printf 'bash %s\n\n' "$(cgat_workspace_path "${WORK_ROOT}" "prepare_q0_evidence.sh")"
-COMMAND_INDEX=$((COMMAND_INDEX + 1))
 
 write_lgz_prepare_script "$(cgat_workspace_path "${WORK_ROOT}" "prepare_lgz_inputs.sh")" "$WORK_ROOT"
 append_run_all_unit "lgz_prepare" "prepare_lgz_inputs.sh" "logs/run_all.log"

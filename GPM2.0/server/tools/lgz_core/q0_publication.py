@@ -19,7 +19,7 @@ from pathlib import Path
 
 from .common import (CHR_ASSIGNMENT_FIELDS, DONOR_MEMBER_FIELDS, EVIDENCE_FIELDS, Q_SEGMENT_FIELDS, canonical_json, read_fasta, read_tsv,
                      reverse_complement, sha256_bytes, sha256_file, stable_id, write_tsv)
-from .q0_admission import Construction, selector_identity
+from .q0_backbone_prepare import Backbone
 from .q0_preparation import artifact_path
 from .q0_sources import Interval, Q0EvidenceError, SourceKey, merged_intervals, split_source, subtract_intervals
 from .stage_replay import source_assignment
@@ -32,12 +32,11 @@ FREEZE_SCHEMA = "lgz_q0_donor_freeze_v2"
 
 
 def publication_identity():
-    return stable_id("q0-publication", [selector_identity(), sha256_file(Path(__file__)),
+    return stable_id("q0-publication", [sha256_file(Path(__file__).with_name("q0_backbone_prepare.py")),
+                                      sha256_file(Path(__file__).with_name("q0_dataset_backbone.py")),
+                                      sha256_file(Path(__file__)),
                                       sha256_file(Path(__file__).with_name("q0_freeze_workers.py")),
-                                      sha256_file(Path(__file__).with_name("q0_anchor_extensions.py")),
-                                      sha256_file(Path(__file__).with_name("q0_pair_store.py")),
                                       sha256_file(Path(__file__).with_name("stage_replay.py")),
-                                      sha256_file(Path(__file__).with_name("q0_published_handoff.py")),
                                       sha256_file(Path(__file__).parent.parent / "lgz_prepare_inputs.py")])
 
 
@@ -54,7 +53,7 @@ def row_hash(rows, fields):
     return sha256_bytes(canonical_json(canonical_rows(rows, fields)).encode("utf-8"))
 
 
-def source_occupancy(construction: Construction):
+def source_occupancy(construction: Backbone):
     return {SourceKey(**row["source"]): tuple(Interval(**i) for i in row["intervals"])
             for row in construction.decisions["occupied_intervals"]}
 
@@ -193,7 +192,7 @@ def freeze_manifest(stage_root, construction, sequences, datasets, donor_sets, m
     return payload
 
 
-def validate_prepared_q0(root: Path, *, source_root: Path | None = None, expected: Construction | None = None, workers=None, log=lambda _: None):
+def validate_prepared_q0(root: Path, *, source_root: Path | None = None, expected: Backbone | None = None, workers=None, log=lambda _: None):
     """Check a serialized freeze and reconstruct q0. This is not q4 delivery validation."""
     root = root.resolve()
     source_root = (source_root or root).resolve()

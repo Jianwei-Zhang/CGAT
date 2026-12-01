@@ -129,7 +129,7 @@ def _unique_names(values: Iterable[str], label: str) -> tuple[str, ...]:
 
 
 def build_unit_plan(
-    dataset_names: Iterable[str], chromosome_names: Iterable[str], *, degap_enabled: bool = False
+    dataset_names: Iterable[str], chromosome_names: Iterable[str], *, degap_enabled: bool = False,
 ) -> tuple[UnitPlanItem, ...]:
     datasets = _unique_names(dataset_names, "dataset name")
     chromosomes = _unique_names(chromosome_names, "chromosome name")
@@ -146,8 +146,7 @@ def build_unit_plan(
         [
             UnitPlanItem(ASSIGN_UNIT_ID, reference_ids),
             *(UnitPlanItem(unit_id, (ASSIGN_UNIT_ID,)) for unit_id in q0_chromosome_ids),
-            UnitPlanItem(Q0_EVIDENCE_UNIT_ID, q0_chromosome_ids),
-            UnitPlanItem(LGZ_PREPARE_UNIT_ID, (Q0_EVIDENCE_UNIT_ID,)),
+            UnitPlanItem(LGZ_PREPARE_UNIT_ID, q0_chromosome_ids),
             UnitPlanItem(LGZ_STEP1_UNIT_ID, (LGZ_PREPARE_UNIT_ID,)),
             UnitPlanItem(LGZ_STEP2_UNIT_ID, (LGZ_STEP1_UNIT_ID,)),
             UnitPlanItem(

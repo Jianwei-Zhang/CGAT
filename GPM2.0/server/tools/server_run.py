@@ -39,7 +39,7 @@ SINGLE_OPTIONS = {
     "--minimap-preset", "--minimap-batch", "--minimap-filter", "--cen", "--cen-min-len",
     "--cen-min-identity", "--reads", "--reads-type", "--reads-qc", "--grt-qc-memory-gb",
     "--grt-kmer-size", "--max-fill", "--self-m", "--self-n",
-    "--grt-execution-profile", "--grt-step2-mummer-scope", "--q0-supplement-scope",
+    "--grt-execution-profile", "--grt-step2-mummer-scope",
 }
 TYPED_READ_OPTIONS = {"--hifi", "--ont"}
 PATH_OPTIONS = {"--ref", "--ds", "--reads", "--cen"} | TYPED_READ_OPTIONS
@@ -78,8 +78,7 @@ def parse_options(argv: list[str], cwd: Path) -> dict[str, list[list[str]]]:
             except ValueError as exc:
                 raise RunnerError(str(exc)) from exc
         allowed = {"--reads-type": {"hifi", "ont"}, "--grt-execution-profile": {"baseline", "optimized"},
-                   "--grt-step2-mummer-scope": {"full", "gap-screen"},
-                   "--q0-supplement-scope": {"auto", "full", "decision_frontier_repair", "positive_threshold"}}
+                   "--grt-step2-mummer-scope": {"full", "gap-screen"}}
         if key in allowed and values[0] not in allowed[key]:
             raise RunnerError(f"Invalid {key}: {values[0]}")
         if key in TYPED_READ_OPTIONS:
@@ -107,7 +106,7 @@ def check_resume_options(requested: dict, saved: dict, identities: dict) -> None
     for key, value in requested.items():
         if key in {"--out", "--max-fill", *RESOURCE_OPTIONS, *REFINEMENT_OPTIONS}:
             continue
-        prepared = saved.get(key, [["full"]] if key == "--q0-supplement-scope" else None)
+        prepared = saved.get(key)
         if value != prepared:
             raise RunnerError(f"{key} differs from the prepared workspace. Use a new -o directory for changed inputs/settings.")
     for path, identity in input_identities({k: v for k, v in requested.items() if k in LGZ_PATH_OPTIONS}).items():
@@ -237,7 +236,6 @@ def execute(argv: list[str], server_source: Path) -> int:
                 if any(path.name != (".runtime" if WorkspaceLayout.detect(root).version == 2 else ".run_all") for path in root.iterdir()):
                     raise RunnerError(f"Output directory is not an empty or prepared Server workspace: {root}")
                 # Store absolute input paths so preparation can also resume from another cwd.
-                options.setdefault("--q0-supplement-scope", [["auto"]])
                 options.setdefault("--minimap-filter", [["0.005"]])
                 absolute_argv = [item for key, groups in options.items() if key not in REFINEMENT_OPTIONS for values in groups for item in [key, *values]]
                 if "--out" not in options:
@@ -253,10 +251,6 @@ def execute(argv: list[str], server_source: Path) -> int:
                 if prepare_argv[i + 1:i + 2] not in (["shared"], ["exclusive"]):
                     raise RunnerError("Invalid saved reference schedule")
                 prepare_argv = prepare_argv[:i] + prepare_argv[i + 2:]
-            # Pre-auto launches did not record the implicit full search. An
-            # interrupted preparation still belongs to that original scope.
-            if "--q0-supplement-scope" not in saved["options"]:
-                prepare_argv = [*prepare_argv, "--q0-supplement-scope", "full"]
             status = prepare_workspace(server_source / "prepare.sh", prepare_argv, root)
             if status:
                 return record_early_failure(root, lock, run_id, status)

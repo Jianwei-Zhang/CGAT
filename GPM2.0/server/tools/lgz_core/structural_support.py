@@ -12,6 +12,7 @@ import re
 from .common import reverse_complement, sha256_bytes
 from .q0_sources import Interval, SourceKey
 from .source_intervals import source_spans
+from .reference_rows import ReferenceRows
 from .stage_io import path_sequence
 
 POLICY = {
@@ -96,6 +97,9 @@ class ReferenceSupport:
     def __init__(self, placements=(), *, authority=""):
         self.authority = authority
         self.anchors = defaultdict(list)
+        self.rows = placements if isinstance(placements, ReferenceRows) else None
+        if self.rows is not None:
+            return
         for placement in placements:
             source = SourceKey(**placement["source"])
             for block in placement["reference_blocks"]:
@@ -112,7 +116,8 @@ class ReferenceSupport:
         origin = matched.start if forward else matched.end - 1
         source = SourceKey(segment["dataset_name"], segment["contig_name"])
         result = []
-        for interval, reference, chromosome, orientation, evidence_id in self.anchors[source]:
+        anchors = self.rows.blocks(source, matched) if self.rows is not None else self.anchors[source]
+        for interval, reference, chromosome, orientation, evidence_id in anchors:
             shared = matched.intersection(interval)
             if shared is None:
                 continue
@@ -126,8 +131,9 @@ class ReferenceSupport:
 
     def compare(self, left, right, overlap):
         evidence = set()
+        right_blocks = self._local_blocks(right, overlap, tail=False)
         for li, lc, ls, lo, le in self._local_blocks(left, overlap, tail=True):
-            for ri, rc, rs, ro, re in self._local_blocks(right, overlap, tail=False):
+            for ri, rc, rs, ro, re in right_blocks:
                 shared = li.intersection(ri)
                 if shared is None:
                     continue

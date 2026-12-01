@@ -35,19 +35,15 @@ from typing import Callable, Iterable
 try:
     from lgz_core.common import *
     from lgz_core.q0_freeze_workers import scheduling
-    from lgz_core.q0_published_handoff import published_handoff
-    from lgz_core.q0_preparation import MANIFEST as Q0_EVIDENCE_MANIFEST, load_verified_evidence
     from lgz_core.q0_sources import Q0EvidenceError, SourceKey
-    from lgz_core.q0_admission import build_q0
+    from lgz_core.q0_backbone_prepare import build_backbone
     from lgz_core.q0_publication import (PACKAGE_SCHEMA_VERSION, publication_identity, source_occupancy,
         source_profile, unoccupied, stage_selection, freeze_manifest, validate_prepared_q0)
 except ModuleNotFoundError:  # Imported as server.tools.grt_prepare_inputs.
     from .lgz_core.common import *
     from .lgz_core.q0_freeze_workers import scheduling
-    from .lgz_core.q0_published_handoff import published_handoff
-    from .lgz_core.q0_preparation import MANIFEST as Q0_EVIDENCE_MANIFEST, load_verified_evidence
     from .lgz_core.q0_sources import Q0EvidenceError, SourceKey
-    from .lgz_core.q0_admission import build_q0
+    from .lgz_core.q0_backbone_prepare import build_backbone
     from .lgz_core.q0_publication import (PACKAGE_SCHEMA_VERSION, publication_identity, source_occupancy,
         source_profile, unoccupied, stage_selection, freeze_manifest, validate_prepared_q0)
 
@@ -618,10 +614,7 @@ def commit_prepared_outputs(stage_grt: Path, stage_metadata: Path, server_dir: P
     metadata.mkdir(parents=True, exist_ok=True)
     staged_names = {path.name for path in stage_metadata.iterdir() if path.is_file()}
     old_names = {path.name for path in metadata.glob("grt_*") if path.is_file()} | staged_names
-    evidence_name = Path(Q0_EVIDENCE_MANIFEST).name
-    if evidence_name in staged_names:
-        fail(f"staged LGZ metadata overlaps reserved input: {evidence_name}")
-    old_names.discard(evidence_name)
+    old_names.discard('grt_q0_evidence.json')  # Never replace unrelated artifacts from previous runs.
     moved, installed, saved_metadata, installed_metadata = [], [], [], []
     try:
         for relative in groups:
@@ -661,11 +654,11 @@ def commit_prepared_outputs(stage_grt: Path, stage_metadata: Path, server_dir: P
 
 
 def prepare(args: argparse.Namespace) -> None:
-    with published_handoff(args.server_dir.resolve()) as handoff, scheduling(execution_threads(args.threads)) as workers:
-        _prepare(args, handoff, workers)
+    with scheduling(execution_threads(args.threads)) as workers:
+        _prepare(args, workers)
 
 
-def _prepare(args: argparse.Namespace, handoff, workers) -> None:
+def _prepare(args: argparse.Namespace, workers) -> None:
     server_dir = args.server_dir.resolve()
     metadata_dir = workspace_join(server_dir, "metadata")
     if not server_dir.is_dir():
@@ -773,7 +766,7 @@ def _prepare(args: argparse.Namespace, handoff, workers) -> None:
     reference_fasta = workspace_join(server_dir, reference["fasta_relpath"])
     reference_records = read_fasta(reference_fasta)
     chromosome_order = [name for name, _sequence in reference_records]
-    known_chromosomes = set(chromosome_order)
+    reference_lengths = {name: len(seq) for name, seq in reference_records}
     reads = [path.resolve() for path in args.reads]
     for path in reads:
         if not path.is_file() or not os.access(path, os.R_OK):
@@ -810,16 +803,7 @@ def _prepare(args: argparse.Namespace, handoff, workers) -> None:
         alignment_versions[dataset_name] = version_path.read_text(encoding="utf-8").strip().splitlines()[0]
 
 
-    print("LGZ prepare phase: reading published Q0 evidence (no regional CIGAR replay)", flush=True)
-    try:
-        load_verified_evidence(server_dir)
-    except Q0EvidenceError as exc:
-        fail(f"q0 evidence is not ready; run prepare_q0_evidence.sh first: {exc}")
-
-    # The verified manifest already binds every Q0 output. Bind it once,
-    # rather than reopening every regional artifact to fingerprint this recipe.
     input_files = [
-        workspace_join(server_dir, Q0_EVIDENCE_MANIFEST),
         metadata_dir / "package.tsv",
         metadata_dir / "datasets.tsv",
         metadata_dir / "reference.tsv",
@@ -834,6 +818,8 @@ def _prepare(args: argparse.Namespace, handoff, workers) -> None:
         *[path.parent / "tool_version.txt" for path in paf_paths.values()],
         *reads,
     ]
+    if (server_dir / 'assembly_report.txt').is_file():
+        input_files.append(server_dir / 'assembly_report.txt')
     if (workspace_join(server_dir, "tel", "rules.tsv")).is_file():
         input_files.append(workspace_join(server_dir, "tel", "rules.tsv"))
     # Only paths/IDs are consumed below; release duplicate FASTA bases before fork.
@@ -849,6 +835,7 @@ def _prepare(args: argparse.Namespace, handoff, workers) -> None:
             input_sha256[resolved_path] = digest
         input_identity.append({"path": label, "sha256": digest})
     fingerprint_payload = {
+        'q0_strategy': 'dataset_backbone',
         "workflow": WORKFLOW,
         "builder_version": 5,
         "q0_publication_identity": publication_identity(),
@@ -957,8 +944,9 @@ def _prepare(args: argparse.Namespace, handoff, workers) -> None:
             qc_pass[key] = not reads_qc_enabled or len(sequences[key]) >= MIN_QC_LENGTH or qv_scores[key] >= MIN_QV
 
         try:
-            construction = build_q0(server_dir, progress=progress, screen_threads=execution_threads(args.threads), quality_pass=(
-                {SourceKey(*key): passed for key, passed in qc_pass.items()} if reads_qc_enabled else None))
+            progress('selecting chromosome backbones from existing reference PAFs')
+            eligible = {key for key in sequences if valid_sequence[key] and qc_pass[key]}
+            construction = build_backbone(server_dir, reference_lengths, paf_paths, sequences, eligible)
         except Q0EvidenceError as exc:
             fail(f"q0 selection failed: {exc}")
         progress("writing Q0 and freezing ordinary and telomere donors")
@@ -1283,7 +1271,6 @@ def _prepare(args: argparse.Namespace, handoff, workers) -> None:
             ],
         )
 
-        handoff.confirm_inputs()
         commit_prepared_outputs(stage_grt, stage_metadata, server_dir)
         print(
             f"Prepared LGZ q0/D0/Dtel: recipe={recipe_id}, "

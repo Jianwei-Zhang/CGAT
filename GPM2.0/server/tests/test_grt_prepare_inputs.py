@@ -338,8 +338,6 @@ class GrtPrepareInputsTests(unittest.TestCase):
         return server
 
     def run_tool(self, server, *extra, env=None):
-        from server.tests.q0_test_support import seed_q0_evidence
-        seed_q0_evidence(server)
         return subprocess.run(
             [sys.executable, str(TOOL), "--server-dir", str(server), *map(str, extra)],
             check=False,
@@ -349,31 +347,28 @@ class GrtPrepareInputsTests(unittest.TestCase):
         )
 
     def test_no_reads_builds_traceable_q0_and_frozen_global_donors(self):
-        from server.tests.test_q0_admission import bridge_fixture
-        from server.tests.test_q0_publication import complete_workspace
         from server.tools.lgz_core.q0_publication import validate_prepared_q0
         with tempfile.TemporaryDirectory() as temporary_dir:
-            fixture, truth = bridge_fixture()
-            server = complete_workspace(fixture, Path(temporary_dir))
+            server = self.make_server(Path(temporary_dir))
             completed = self.run_tool(server)
             self.assertEqual(completed.returncode, 0, completed.stderr)
             lines = [line for line in completed.stdout.splitlines() if line.startswith("LGZ prepare phase: ")]
             milestones = [
-                "LGZ prepare phase: loading Q0 alignment evidence", "LGZ prepare phase: placing candidate segments",
-                "LGZ prepare phase: building chromosome paths", "LGZ prepare phase: chromosome path 1/1: chr1",
-                "LGZ prepare phase: reconstructing Q0 sequences and recording decisions",
+                "LGZ prepare phase: selecting chromosome backbones from existing reference PAFs",
                 "LGZ prepare phase: writing Q0 and freezing ordinary and telomere donors",
             ]
             # Per-source and per-pair progress can appear between the stable milestones.
             messages = [line.split(" ·")[0].split(" started_at=")[0] for line in lines]
             self.assertEqual([msg for msg in messages if msg in milestones], milestones)
-            self.assertIn("LGZ prepare phase: Q0 placement thread budget=10", messages)
             from server.tools.lgz_core.common import read_fasta
-            self.assertEqual(dict(read_fasta(server / "grt/q/q0.fa")), {"chr1": truth})
+            self.assertEqual(dict(read_fasta(server / "grt/q/q0.fa")), {
+                "Chr01": "A" * 1200 + "N" * 100 + "G" * 1200,
+                "Chr02": "G" * 600 + "T" * 600,
+            })
             frozen = validate_prepared_q0(server)
             self.assertEqual(frozen["package_schema_version"], "4")
             roles = {row["contig_name"]: row for row in read_tsv(server / "metadata/grt_contig_roles.tsv")}
-            self.assertEqual(roles["a"]["donor_eligible"], "true")
+            self.assertEqual(roles["s_unplaced"]["donor_eligible"], "true")
             self.assertTrue(all(row["stage"] == "q0_construction" for row in read_tsv(server / "metadata/grt_evidence_registry.tsv")))
             before = sha256(server / "grt/q/q0.fa")
             repeated = self.run_tool(server)
@@ -386,21 +381,42 @@ class GrtPrepareInputsTests(unittest.TestCase):
             self.assertEqual(sha256(server / "grt/q/q0.fa"), before)
 
     def test_q0_uses_interval_alignment_orientation_not_whole_assignment(self):
-        from server.tests.test_q0_admission import bridge_fixture
-        from server.tests.test_q0_publication import complete_workspace
         with tempfile.TemporaryDirectory() as temporary_dir:
-            fixture, truth = bridge_fixture(reverse=True)
-            server = complete_workspace(fixture, Path(temporary_dir))
+            server = self.make_server(Path(temporary_dir))
             path = server / "metadata/chr_assignments.tsv"
             assignments = read_tsv(path)
-            next(row for row in assignments if row["seq_name"] == "c")["source_orientation"] = "+"
+            next(row for row in assignments if row["seq_name"] == "p_reverse")["source_orientation"] = "+"
             write_tsv(path, list(assignments[0]), assignments)
             original = path.read_bytes()
             completed = self.run_tool(server)
             self.assertEqual(completed.returncode, 0, completed.stderr)
-            row = next(row for row in read_tsv(server / "metadata/grt_q_segments.tsv") if row["contig_name"] == "c")
+            row = next(row for row in read_tsv(server / "metadata/grt_q_segments.tsv") if row["contig_name"] == "p_reverse")
             self.assertEqual(row["orientation"], "-")
             self.assertEqual(path.read_bytes(), original)
+
+    def test_reverse_host_internal_gap_reaches_q1_without_consuming_candidate(self):
+        from server.tools.lgz_core.common import read_fasta
+        from server.tools.lgz_core.stage_io import gap_objects, load_q_paths
+        with tempfile.TemporaryDirectory() as tmp:
+            server = self.make_server(Path(tmp))
+            fasta = server / 'data/datasets/primary.fa'
+            primary = dict(read_fasta(fasta))
+            primary['p_cover'] = 'A'*400 + 'N'*150 + 'C'*650
+            write_fasta(fasta, primary.items())
+            (server / 'runs/primary_vs_ref/result.paf').write_text(
+                'p_cover\t1200\t550\t1200\t-\tChr01\t5000\t0\t650\t650\t650\t60\n'
+                'p_cover\t1200\t0\t400\t-\tChr01\t5000\t1300\t1700\t400\t400\t60\n'
+                'p_redundant\t1100\t0\t1100\t+\tChr01\t5000\t400\t1500\t1100\t1100\t60\n')
+            (server / 'runs/support_vs_ref/result.paf').write_text('')
+            result = self.run_tool(server)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            selection = json.loads((server/'metadata/grt_q0_selection.json').read_text())['construction']
+            self.assertEqual(selection['internal_candidates'][0]['host_intervals'], [
+                dict(reference=[650,1300], source=[400,550], source_gaps=[[400,550]])])
+            sources = {(ds,q): s for ds in ('primary','support') for q,s in read_fasta(server/f'data/datasets/{ds}.fa')}
+            _, _, assembled = load_q_paths(server,'q0',read_tsv(server/'metadata/grt_q_segments.tsv'),sources)
+            self.assertEqual([(g['start0'],g['end0']) for g in gap_objects('Chr01','q0',assembled['Chr01'])], [(650,800)])
+            self.assertEqual([r['source']['contig'] for r in selection['occupied_intervals']], ['p_cover'])
 
     def test_reads_default_skips_craq_and_full_mode_runs_it(self):
         with tempfile.TemporaryDirectory() as temporary_dir:

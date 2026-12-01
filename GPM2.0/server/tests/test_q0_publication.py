@@ -84,14 +84,12 @@ class Q0PublicationTests(unittest.TestCase):
         # Patch the module the producer actually uses, and independently verify
         # that the evidence validator is wired to that very same cache.
         checksums = sys.modules[producer.sha256_file.__module__]
-        evidence = sys.modules[producer.load_verified_evidence.__module__]
 
         fixture, truth = bridge_fixture()
         root = complete_workspace(fixture, self.directory)
         args = argparse.Namespace(server_dir=root, reads=[], reads_qc="standard", meryl="meryl", merqury="merqury.sh",
                                   craq="craq", threads=1, memory_gb=80, kmer_size=21)
         inputs = [root / "data/reference/ref.fa", root / "data/datasets/a.fa", root / "runs/a_vs_ref/result.paf"]
-        self.assertIs(producer.sha256_file, evidence._partition_sha256)
         with (mock.patch.object(checksums, "_SHA256_CACHE", OrderedDict()),
               mock.patch.object(checksums, "_sha256_read", wraps=checksums._sha256_read) as content_reads,
               contextlib.redirect_stdout(io.StringIO())):
@@ -99,9 +97,9 @@ class Q0PublicationTests(unittest.TestCase):
         reads = Counter(call.args[0][0] for call in content_reads.call_args_list)
         for path in inputs:
             self.assertEqual(reads[str(path.resolve())], 1, path)
-        self.assertEqual(dict(read_fasta(root / "grt/q/q0.fa")), {"chr1": truth})
+        self.assertEqual(dict(read_fasta(root / "grt/q/q0.fa")), {"chr1": truth[2600:]})
 
-    def test_main_entry_publishes_cross_dataset_q0_not_first_ds(self):
+    def test_main_entry_publishes_single_dataset_path_not_first_ds(self):
         fixture, truth = bridge_fixture()
         root = complete_workspace(fixture, self.directory)
         sentinel = root / "grt/evidence/q0_prepare/unused-batch-cache/leaf"
@@ -116,10 +114,10 @@ class Q0PublicationTests(unittest.TestCase):
         checkpoint = json.loads((root / "grt/checkpoints/donor_freeze.json").read_text())
         self.assertFalse(any("q0_prepare" in rel or rel == "metadata/grt_q0_evidence.json"
                              for rel in [*checkpoint["output_hashes"], *checkpoint["required_directories"]]))
-        self.assertIn("Q0 placement thread budget=4", completed.stdout)
-        self.assertEqual(dict(read_fasta(root / "grt/q/q0.fa")), {"chr1": truth})
+        self.assertIn("selecting chromosome backbones from existing reference PAFs", completed.stdout)
+        self.assertEqual(dict(read_fasta(root / "grt/q/q0.fa")), {"chr1": truth[2600:]})
         selected = read_tsv(root / "metadata/grt_q_segments.tsv")
-        self.assertEqual([r["dataset_name"] for r in selected], ["a", "c", "b"])
+        self.assertEqual([r["dataset_name"] for r in selected], ["b"])
         evidence = read_tsv(root / "metadata/grt_evidence_registry.tsv")
         self.assertTrue(all(r["stage"] == "q0_construction" and r["raw_artifact_relpath"] == SELECTION for r in evidence))
         self.assertTrue(all(r["evidence_type"] == "q0_path_selection" for r in evidence))
@@ -132,8 +130,9 @@ class Q0PublicationTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         frozen = validate_prepared_q0(root)
         available = {r["source"]["contig"]: r["available"] for r in frozen["sources"]}
-        self.assertEqual(available["a"], [{"start": 2000, "end": 2200}])
-        self.assertEqual(available["c"], [{"start": 0, "end": 200}, {"start": 1000, "end": 1200}])
+        self.assertEqual(available["a"], [{"start": 0, "end": 2200}])
+        self.assertEqual(available["c"], [{"start": 0, "end": 1200}])
+        self.assertEqual(available["b"], [])
         sets = read_tsv(root / "metadata/grt_donor_sets.tsv")
         ordinary = next(row for row in sets if row["donor_kind"] == "ordinary")
         self.assertEqual(ordinary["member_count"], "3")
@@ -143,7 +142,7 @@ class Q0PublicationTests(unittest.TestCase):
             source = next(s for s in fixture.sources if s.dataset == member["dataset_name"])
             self.assertEqual(records[member["fasta_record_name"]], fixture.sources[source])
         roles = {r["contig_name"]: r for r in read_tsv(root / "metadata/grt_contig_roles.tsv")}
-        self.assertEqual((roles["a"]["q_eligible"], roles["a"]["donor_eligible"]), ("true", "true"))
+        self.assertEqual(roles["a"]["donor_eligible"], "true")
 
     def test_reordering_dataset_metadata_preserves_q0_source_choices(self):
         fixture, truth = bridge_fixture()
@@ -160,7 +159,7 @@ class Q0PublicationTests(unittest.TestCase):
         seed_q0_evidence(root)
         completed = run_prepare(root)
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertEqual(dict(read_fasta(root / "grt/q/q0.fa")), {"chr1": truth})
+        self.assertEqual(dict(read_fasta(root / "grt/q/q0.fa")), {"chr1": truth[2600:]})
         self.assertEqual((root / "metadata/grt_q_segments.tsv").read_bytes(), before)
         self.assertEqual(read_tsv(root / "metadata/grt_recipe.tsv")[0]["primary_dataset"], "c")
         self.assertFalse(stale.exists())
@@ -171,6 +170,7 @@ class Q0PublicationTests(unittest.TestCase):
         sequence = dna(1200) + "N" * 137 + dna(1500, 71)
         source = fixture.source("assembly", sequence)
         fixture.ref(source, (0, 1200), (0, 1200))
+        fixture.ref(source, (1337, 2837), (1337, 2837))
         root = complete_workspace(fixture, self.directory)
         completed = run_prepare(root)
         self.assertEqual(completed.returncode, 0, completed.stderr)
@@ -179,9 +179,9 @@ class Q0PublicationTests(unittest.TestCase):
         self.assertEqual(frozen["sources"][0]["occupied"], [{"start": 0, "end": len(sequence)}])
         self.assertEqual(frozen["sources"][0]["available"], [])
         decisions = json.loads((root / SELECTION).read_text())["construction"]
-        join = decisions["searches"]["chr1"]["path"]["joins"][0]
-        self.assertEqual(join["kind"], "input_assembly_gap")
-        self.assertEqual(join["n_bp"], 137)
+        path = decisions["searches"]["chr1"]["path"]
+        self.assertEqual(path['joins'], [])
+        self.assertEqual(path['slices'][0]['interval'], {'start':0, 'end':2837})
 
     def test_expanded_source_is_not_forged_into_an_original_assignment(self):
         fixture = EvidenceFixture({"chr1": 5000, "chr2": 5000})
@@ -197,13 +197,16 @@ class Q0PublicationTests(unittest.TestCase):
         validate_prepared_q0(root)
 
     def test_reverse_slice_and_no_reads_metadata_are_truthful(self):
-        fixture, truth = bridge_fixture(reverse=True)
+        from server.tools.lgz_core.common import reverse_complement
+        fixture = EvidenceFixture()
+        truth = dna(1700)
+        fixture.ref(fixture.source('c', reverse_complement(truth)), (0,1700), (0,1700), strand='-')
         root = complete_workspace(fixture, self.directory)
         completed = run_prepare(root)
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(dict(read_fasta(root / "grt/q/q0.fa")), {"chr1": truth})
         source = next(r for r in read_tsv(root / "metadata/grt_q_segments.tsv") if r["contig_name"] == "c")
-        self.assertEqual((source["orientation"], source["source_start"], source["source_end"]), ("-", "201", "1000"))
+        self.assertEqual((source["orientation"], source["source_start"], source["source_end"]), ("-", "1", "1700"))
         self.assertTrue(all(row["qv"] == "" and row["reads_qc_pass"] == "not_run" for row in read_tsv(root / "metadata/grt_contig_quality.tsv")))
 
     def test_complete_cache_reuses_freeze_but_changed_availability_is_detected(self):
@@ -213,20 +216,18 @@ class Q0PublicationTests(unittest.TestCase):
         stamp = (root / FREEZE).stat().st_mtime_ns
         # Bind the manifest, not all its members a second time. Changing the
         # execution budget must not invalidate this completed donor freeze.
-        manifest_path = producer.Q0_EVIDENCE_MANIFEST
-        outputs = {r["path"] for r in json.loads((root / manifest_path).read_text())["outputs"]}
         checkpoint = json.loads((root / "grt/checkpoints/donor_freeze.json").read_text())
         inputs = {r["path"] for r in checkpoint["fingerprint_payload"]["inputs"]}
-        self.assertIn(manifest_path, inputs)
-        self.assertTrue(outputs)
-        self.assertTrue(outputs.isdisjoint(inputs))
+        self.assertNotIn('metadata/grt_q0_evidence.json', inputs)
+        self.assertIn('runs/b_vs_ref/result.paf', inputs)
         with mock.patch.dict(os.environ, {"GPM_RUN_THREADS": "64"}):
             completed = run_prepare(root, threads=10)
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertIn("are current", completed.stdout)
         self.assertEqual((root / FREEZE).stat().st_mtime_ns, stamp)
         payload = json.loads((root / FREEZE).read_text())
-        payload["sources"][0]["available"] = [{"start": 0, "end": payload["sources"][0]["length"]}]
+        selected = next(s for s in payload['sources'] if s['occupied'])
+        selected['available'] = [{'start':0,'end':selected['length']}]
         (root / FREEZE).write_text(json.dumps(payload))
         with self.assertRaisesRegex(Q0EvidenceError, "availability differs"):
             validate_prepared_q0(root)
@@ -275,7 +276,7 @@ class Q0PublicationTests(unittest.TestCase):
         with mock.patch("server.tools.lgz_core.repair_runtime.executable_identity",
                         side_effect=lambda name: {"resolved": name, "version": "fixture", "sha256": "0" * 64}):
             context = execution_context(args)
-        self.assertEqual(context["q0_records"], {"chr1": truth})
+        self.assertEqual(context["q0_records"], {"chr1": truth[2600:]})
         self.assertEqual(context["initial_consumed"], [])
         self.assertFalse((root / "grt/q/q1.fa").exists())
         after = [r for r in read_tsv(root / "metadata/grt_evidence_registry.tsv") if r["stage"] == "q0_construction"]

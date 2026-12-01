@@ -61,8 +61,8 @@ class ServerRunTests(unittest.TestCase):
                 self.assertEqual(preparation.call_count, 1)
                 launch = json.loads(layout.path(".run_all/launch.json").read_text())
                 self.assertEqual(launch["options"]["--threads"], [["10"]])
-                self.assertEqual(launch["options"]["--q0-supplement-scope"], [["auto"]])
-                self.assertIn("--q0-supplement-scope", launch["argv"])
+                self.assertNotIn("--q0-supplement-scope", launch["options"])
+                self.assertNotIn("--q0-supplement-scope", launch["argv"])
                 self.assertEqual((output / "run-count.txt").read_text(), "run\n")
                 self.assertEqual(layout.path("metadata/prepare_options.tsv").read_bytes(), original_metadata)
                 self.assertIn("[SKIP_VALID] [ref:ds]", layout.path("logs/run_all.log").read_text())
@@ -155,7 +155,7 @@ class ServerRunTests(unittest.TestCase):
         self.assertNotIn("-sm", options)
         self.assertNotIn("-sn", options)
 
-    def test_interrupted_legacy_preparation_keeps_full_search(self):
+    def test_interrupted_preparation_does_not_inject_supplement_scope(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             ref = root / "ref.fa"
@@ -166,10 +166,8 @@ class ServerRunTests(unittest.TestCase):
                 self.assertEqual(server_run.execute(argv, root), 7)
                 manifest = WorkspaceLayout.detect(output).path(".run_all/launch.json")
                 legacy = json.loads(manifest.read_text())
-                self.assertEqual(legacy["options"].pop("--q0-supplement-scope"), [["auto"]])
-                offset = legacy["argv"].index("--q0-supplement-scope")
-                del legacy["argv"][offset:offset + 2]
-                expected = [*legacy["argv"], "--q0-supplement-scope", "full"]
+                expected = list(legacy["argv"])
+                self.assertNotIn("--q0-supplement-scope", expected)
                 legacy["options"]["--reference-schedule"] = [["shared"]]
                 legacy["argv"][2:2] = ["--reference-schedule", "shared"]
                 manifest.write_text(json.dumps(legacy))
@@ -177,18 +175,9 @@ class ServerRunTests(unittest.TestCase):
                 self.assertEqual(prepare.call_args.args[1], expected)
                 self.assertEqual(json.loads(manifest.read_text()), legacy)
 
-    def test_q0_supplement_scope_is_explicit_and_not_a_resume_resource(self):
-        key = "--q0-supplement-scope"
-        full = server_run.parse_options([key, "full"], Path.cwd())
-        repair = server_run.parse_options([key, "decision_frontier_repair"], Path.cwd())
-        server_run.check_resume_options(full, {}, {})
-        server_run.check_resume_options(repair, repair, {})
-        with self.assertRaisesRegex(server_run.RunnerError, "differs from the prepared workspace"):
-            server_run.check_resume_options(repair, {}, {})
-        with self.assertRaisesRegex(server_run.RunnerError, "differs from the prepared workspace"):
-            server_run.check_resume_options(full, repair, {})
-        with self.assertRaisesRegex(server_run.RunnerError, "Invalid --q0-supplement-scope"):
-            server_run.parse_options([key, "decision_frontier"], Path.cwd())
+    def test_removed_q0_supplement_scope_is_rejected(self):
+        with self.assertRaisesRegex(server_run.RunnerError, "q0-supplement-scope"):
+            server_run.parse_options(["--q0-supplement-scope", "full"], Path.cwd())
 
     def test_invalid_limit_and_unknown_resume_options_fail(self):
         for option in ["--max-fill", "--self-m", "--self-n", "-sm", "-sn"]:
