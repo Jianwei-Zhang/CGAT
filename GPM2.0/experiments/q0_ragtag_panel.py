@@ -2,32 +2,14 @@
 import argparse
 import csv
 from collections import defaultdict
-from dataclasses import dataclass
 from importlib.metadata import distribution
 from pathlib import Path
 import runpy
 import sys
 
 from q0_dataset_panel import SECONDARY, reference_roles, width
-
-
-@dataclass(frozen=True)
-class PathScore:
-    ds: str
-    components: tuple
-    footprint: int
-    oriented: int
-
-
-def select(paths, ref_length):
-    base = paths[0]
-    viable = [p for p in paths if p.components and p.footprint >= base.footprint and p.oriented >= base.oriented
-              and (not base.components or len(p.components) <= len(base.components))]
-    if not viable:
-        return base
-    best = max(p.oriented for p in viable)
-    return min((p for p in viable if (best - p.oriented) * 100 <= ref_length),
-               key=lambda p: (len(p.components), -p.oriented, -p.footprint))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server/tools'))
+from lgz_core.q0_dataset_backbone import PathScore, select
 
 
 def replay(root, ds, roles, api):
