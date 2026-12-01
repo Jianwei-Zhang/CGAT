@@ -1,6 +1,7 @@
 """Compare legacy DS1 placement and conservative per-chromosome DS scaffolds on saved PAFs."""
 import argparse
 import csv
+import re
 from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
@@ -77,7 +78,47 @@ def dominant_chain(anchors, strand):
     return path[::-1]
 
 
-def candidates(root, refs, rescue):
+def reference_roles(root, refs):
+    """NCBI assembly report beside the run, otherwise explicit FASTA id tokens only."""
+    roles = {}
+    report = root / "assembly_report.txt"
+    if report.exists():
+        with report.open() as f:
+            for row in csv.reader((line for line in f if line.strip() and not line.startswith("#")), delimiter="\t"):
+                for name in (row[0], row[4], row[6], row[9]):
+                    if name != "na" and name in refs:
+                        roles[name] = row[1]
+    for name in refs:
+        if name not in roles:
+            tokens = re.split(r"[_.:-]+", name.lower())
+            roles[name] = ("unplaced-scaffold" if {"un", "chrun", "unplaced"}.intersection(tokens)
+                           else "alt-scaffold" if "alt" in tokens else "unspecified")
+    return roles
+
+
+SECONDARY = {"unplaced-scaffold", "alt-scaffold"}
+
+
+def reference_chain(hits, length, roles):
+    groups = defaultdict(list)
+    for h in hits:
+        if 30 <= h[6] < 255 and h[0] in roles and roles[h[0]] not in SECONDARY:
+            groups[h[:2]].append(h)
+    ranked = []
+    for (target, strand), anchors in groups.items():
+        path = dominant_chain(sorted(anchors, key=lambda x: (x[2], x[3], x[4], x[5])), strand)
+        bp = sum(h[3] - h[2] for h in path)
+        ranked.append((bp, target, strand, path, width((h[2], h[3]) for h in anchors)))
+    if not ranked:
+        return []
+    ranked.sort(reverse=True)
+    bp, _, _, path, aligned = ranked[0]
+    if bp < max(.8 * length, .95 * aligned) or (len(ranked) > 1 and ranked[1][0] > .05 * bp):
+        return []
+    return path
+
+
+def candidates(root, refs, rescue, roles=None):
     def table(name):
         with (root / ".runtime/metadata" / (name + ".tsv")).open() as f:
             return list(csv.DictReader(f, delimiter="\t"))
@@ -98,6 +139,14 @@ def candidates(root, refs, rescue):
                 if int(bl) >= 1000 or 4 * int(bl) >= int(ql):
                     hits[q].append((t, st, int(qs), int(qe), int(ts), int(te), int(mq)))
         for q, h in hits.items():
+            i, qc = quality[ds, q]
+            if qc["reads_qc_pass"] == "false":
+                continue
+            if roles is not None:
+                path = reference_chain(h, int(qc["length_bp"]), roles)
+                if path:
+                    target, strand = path[0][:2]
+                    new[ds, target].append(Placement(q, strand, union((x[4], x[5]) for x in path), 0, ()))
             options = assigns[ds, q]
             if not options:
                 continue
@@ -105,8 +154,7 @@ def candidates(root, refs, rescue):
                                              list(refs).index(x["assigned_chr_name"])))
             t, st = r["assigned_chr_name"], r["source_orientation"]
             own = [x for x in h if x[0] == t]
-            i, qc = quality[ds, q]
-            if not own or qc["reads_qc_pass"] == "false":
+            if not own:
                 continue
             rank = (-int(qc["length_bp"]), float(qc["n_fraction"]), i)
             if qc["reads_qc_pass"] != "not_run":
@@ -114,6 +162,8 @@ def candidates(root, refs, rescue):
             order = orders[ds, q, t]
             if ds == datasets[0]:
                 old[t].append(Placement(q, st, union((x[4], x[5]) for x in own), order, rank))
+            if roles is not None:
+                continue
             strong = [x for x in h if 30 <= x[6] < 255]
             anchors = sorted([x for x in strong if x[:2] == (t, st)], key=lambda x: x[2])
             aligned = width((x[2], x[3]) for x in anchors)
@@ -132,16 +182,20 @@ def candidates(root, refs, rescue):
     return datasets, old, new
 
 
-def compare(root, out, rescue=False):
+def compare(root, out, rescue=False, role_aware=False):
     with (root / "01_inputs/01_reference/ref.fa.fai").open() as f:
         refs = {r[0]: int(r[1]) for r in csv.reader(f, delimiter="\t")}
-    datasets, old, new = candidates(root, refs, rescue)
+    roles = reference_roles(root, refs) if role_aware else None
+    datasets, old, new = candidates(root, refs, rescue, roles)
     for t, length in refs.items():
         def emit(label, ds, p):
             bp = width(iv for a in p for iv in a.intervals)
             out.writerow([root.name, t, length, label, ds if p else "", len(p), bp,
                           ",".join(a.name + ":" + a.strand for a in p)])
         emit("ds1_replay", datasets[0], legacy(old[t]))
+        if roles is not None and roles[t] in SECONDARY:
+            emit("excluded_" + roles[t], "", [])
+            continue
         paths = [chain(new[ds, t]) for ds in datasets]
         bp = [sum(width(a.intervals) for a in p) for p in paths]
         for pct in (0, 1, 2):
@@ -153,10 +207,11 @@ def compare(root, out, rescue=False):
 if __name__ == "__main__":
     import sys
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--role-aware", action="store_true", help="use strongest primary collinear placement, exclude un/alt")
     parser.add_argument("--dominant-chain", action="store_true", help="compare a 95%% dominant-chain panel")
     parser.add_argument("runs", type=Path, nargs="+")
     out = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
     out.writerow("run chr ref_bp strategy dataset components footprint_bp oriented_contigs".split())
     args = parser.parse_args()
     for run in args.runs:
-        compare(run, out, args.dominant_chain)
+        compare(run, out, args.dominant_chain, args.role_aware)
