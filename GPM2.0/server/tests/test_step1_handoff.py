@@ -12,7 +12,7 @@ from unittest import mock
 from server.tests.test_q0_admission import bridge_fixture
 from server.tests.test_q0_publication import complete_workspace, run_prepare
 from server.tools.lgz_core import repair_runtime as context, stage_io, step1_engine as engine
-from server.tools.lgz_core.common import read_tsv
+from server.tools.lgz_core.common import read_fasta, read_tsv
 from server.tools.lgz_core.q0_publication import FREEZE, SELECTION
 
 
@@ -32,7 +32,8 @@ class Step1HandoffTests(unittest.TestCase):
 
     def test_consumes_only_step1_data_and_parses_each_input_assembly_once(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root, truth = self.prepared(Path(tmp))
+            root, _ = self.prepared(Path(tmp))
+            published = dict(read_fasta(root/'grt/q/q0.fa'))
             dtel, = [root / row['fasta_relpath'] for row in read_tsv(root/'metadata/grt_donor_sets.tsv') if row['donor_kind']=='telomere']
             forbidden = [root/'runs', root/'grt/evidence/q0_prepare', dtel]
             original = Path.open
@@ -45,7 +46,7 @@ class Step1HandoffTests(unittest.TestCase):
             counts = Counter(call.args[0] for call in parses.call_args_list)
             for row in read_tsv(root/'metadata/datasets.tsv'):
                 self.assertEqual(counts[root/row['fasta_relpath']], 1)
-            self.assertEqual(data['q0_records'], {'chr1': truth})
+            self.assertEqual(data['q0_records'], published)
 
     def test_step2_context_skips_q0_path_reconstruction_and_retains_frozen_occupancy(self):
         with tempfile.TemporaryDirectory() as tmp:

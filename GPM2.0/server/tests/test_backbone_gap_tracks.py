@@ -9,6 +9,7 @@ from lgz_core.q0_backbone_prepare import build_backbone
 from lgz_core.q0_dataset_backbone import PathScore, select
 from lgz_core.common import reverse_complement
 from report_q0_tracks import project_backbone, overlay_tracks, references, snapshot_tracks
+from report_lgz_data import _extract_version_tracks
 from render_overview_summary import _build_stage_tracks, _GAP_KINDS
 from workspace_layout import WorkspaceLayout
 
@@ -46,6 +47,9 @@ class GapTrackTests(unittest.TestCase):
                 if i==3:
                     final.append(dict(chr=c,length=700,parts=[dict(kind='source',start=0,end=700,source={'dataset':'DS1','name':c,'span':[0,700],'strand':'+'},edit=None,gaps=[])]))
             tracks=snapshot_tracks({'available':True,'rows':rows},{},stats,ver)
+            fallback = _extract_version_tracks({'tables':{'q_segments':{'rows':rows}},'sequence_versions':{ver:stats}},ver)
+            for c,ns in counts.items():
+                self.assertEqual(fallback[ver]['chromosomes'][c]['gap_count'],ns[i])
             if i==0: lgz['q0_scene']=tracks
             else: lgz['stage_paths'][ver]={'tracks':tracks}
         overlay_tracks(final,references(stats),final=True)

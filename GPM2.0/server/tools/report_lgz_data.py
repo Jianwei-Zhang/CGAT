@@ -81,7 +81,7 @@ def _extract_version_tracks(facts, stage_id):
             if complete and row['gaps'] is not None:
                 segs = overlay_gaps(segs,row['gaps'])
             gap_count = sum(1 for s in segs if s['kind'] in GAP_KINDS)
-            patch_count = sum(1 for s in segs if s["patch"])
+            patch_count = sum(1 for s in segs if s.get("patch"))
             chroms[chrom] = dict(
                 length_bp=length_bp,
                 segment_count=len(segs),
