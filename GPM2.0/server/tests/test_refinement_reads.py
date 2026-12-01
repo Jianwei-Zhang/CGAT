@@ -6,9 +6,23 @@ from pathlib import Path
 import tempfile
 import unittest
 from server.tools.refinement_reads import ToolError, prepare_fasta, read_records
+from server.tools.refinement_recipes import quartet_inputs
 
 
 class RefinementReadsTests(unittest.TestCase):
+    def test_quartet_parts_preserve_records_and_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            raw = root / 'input.fa'
+            raw.write_text('>a\nAAAA\n>b\nCCCCCCCCCCCCCCCC\n>c\nGGG\n')
+            fasta = Path(prepare_fasta([raw], root / 'cache')['fasta'])
+            self.assertEqual(quartet_inputs(fasta), [str(fasta)])
+            parts = quartet_inputs(fasta, target_bytes=8)
+            self.assertEqual(len(parts), 3)
+            self.assertTrue(all(Path(p).read_bytes().startswith(b'>') for p in parts))
+            self.assertEqual(b''.join(Path(p).read_bytes() for p in parts), fasta.read_bytes())
+            self.assertEqual(quartet_inputs(fasta, target_bytes=8), parts)
+
     def test_wrapped_fastq_and_fasta_preserve_sequence_and_duplicate_original_ids(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

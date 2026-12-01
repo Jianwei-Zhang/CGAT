@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import shlex
 import sys
+import tempfile
 
 try:
     from project_minimap import project_policy
@@ -217,6 +218,40 @@ def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir:
     return Invocation(tool, tuple(command), cwd, environment, outputs, recipe)
 
 
+def quartet_inputs(fasta, target_bytes=4 * 1024**3):
+    """Split the immutable converted FASTA only between complete reads."""
+    fasta = Path(fasta)
+    if fasta.stat().st_size <= target_bytes:
+        return [str(fasta)]
+    # Keep derivatives outside the sealed conversion (which may be mounted read-only).
+    dest = fasta.parent.parent / f'quartet-v1-{fasta.parent.name}-{target_bytes}'
+    if not dest.exists():
+        with tempfile.TemporaryDirectory(dir=dest.parent, prefix='.quartet-') as tmp:
+            staged = Path(tmp) / 'parts'
+            staged.mkdir()
+            part = None
+            try:
+                with fasta.open('rb') as source:
+                    size = number = 0
+                    for line in source:
+                        if line.startswith(b'>') and (part is None or size >= target_bytes):
+                            if part is not None:
+                                part.close()
+                            number += 1
+                            part = (staged / f'{fasta.stem}.part{number:08d}.fa').open('xb')
+                            size = 0
+                        part.write(line)
+                        size += len(line)
+            finally:
+                if part is not None:
+                    part.close()
+            staged.rename(dest)
+    parts = sorted(dest.glob('*.fa'))
+    if sum(p.stat().st_size for p in parts) != fasta.stat().st_size:
+        raise ToolError('incomplete quarTeT input partitions')
+    return [str(p) for p in parts]
+
+
 def prepare_native_reads(tool: str, groups: dict, cache_root: Path) -> dict:
     try:
         from refinement_reads import prepare_fasta
@@ -229,7 +264,7 @@ def prepare_native_reads(tool: str, groups: dict, cache_root: Path) -> dict:
     for kind, paths in selection["selected"].items():
         if paths:
             conversion = prepare_fasta(paths, cache_root)
-            prepared[kind] = [conversion["fasta"]]
+            prepared[kind] = quartet_inputs(conversion['fasta']) if tool == 'quartet' else [conversion['fasta']]
             conversions[kind] = conversion
     return {"original_selection": selection, "prepared": prepared, "conversions": conversions}
 

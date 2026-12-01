@@ -244,7 +244,7 @@ def quartet_request(raw, prepared, directory):
     raise TraceError("quarTeT filler is outside the actual selected reads")
 
 
-def parse_quartet(directory, baseline, gaps, names, prepared, store):
+def parse_quartet(directory, baseline, gaps, names, prepared, store, *, sources=None):
     rows, requests = defaultdict(list), []
     with (directory / "quartet.genome.filled.modified.agp").open() as stream:
         for line_number, line in enumerate(stream, 1):
@@ -254,6 +254,8 @@ def parse_quartet(directory, baseline, gaps, names, prepared, store):
             row = {"fields": fields, "line": line_number}
             if fields[4] == "W":
                 row["request"] = quartet_request(fields[5], prepared, directory)
+                if sources:
+                    row['request']['path'] = sources[str(row['request']['path'])]
                 requests.append(row["request"])
             rows[names[fields[0]]].append(row)
     lookup = ReadLookup(requests)

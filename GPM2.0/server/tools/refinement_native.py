@@ -221,6 +221,14 @@ def _stage(root, tool, groups, threads, run_id):
                 file = parent / relative
                 input_hashes[str(file)] = digest(file)
         files = [path for values in prepared["prepared"].values() for path in values]
+        quartet_sources = {}
+        if tool == 'quartet':
+            for kind, conversion in prepared['conversions'].items():
+                for file in prepared['prepared'][kind]:
+                    quartet_sources[file] = conversion['fasta']
+                    if file != conversion['fasta']:
+                        identities[Path(file)] = stat_key(Path(file))
+                        input_hashes[file] = digest(Path(file))
         completion = execute_native(root, invocation, recipe, paths, invocation_record, identities, verify_inputs,
                                     chromosomes=set(original_to_native.values()), parameters=lock["tools"][tool]["parameters"],
                                     input_hashes=input_hashes, prepared_files=files, driver_factory=materialize_native_driver)
@@ -266,7 +274,8 @@ def _stage(root, tool, groups, threads, run_id):
                     if tool == "tgsgapcloser":
                         traces, original_traces = parse_tgs(native_directory, baseline, native_to_original, store)
                     else:
-                        traces = parse_quartet(native_directory, baseline, gaps, native_to_original, files, store)
+                        traces = parse_quartet(native_directory, baseline, gaps, native_to_original, files, store,
+                                               sources=quartet_sources)
                     store.finish()
                 finally:
                     store.close()
