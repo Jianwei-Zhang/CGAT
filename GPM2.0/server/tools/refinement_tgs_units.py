@@ -258,7 +258,7 @@ class TgsUnits:
                 os.link(streams[name],temporary/stream_file(kind,name))
             except OSError:
                 shutil.copyfile(streams[name],temporary/stream_file(kind,name))
-            if digest(temporary/stream_file(kind,name)) != fact["sha256"] or stat_key(streams[name])[:4] != before[:4]:
+            if digest(temporary/stream_file(kind,name)) != fact["sha256"] or stat_key(streams[name]) != before:
                 raise PathError("TGS command stream changed while sealing")
             artifacts[stream_file(kind,name)] = fact["sha256"]
         if origin:

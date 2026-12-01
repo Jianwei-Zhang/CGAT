@@ -81,13 +81,8 @@ def load_json(path: Path) -> dict:
 
 def stat_key(path: Path) -> tuple:
     stat = path.stat()
-    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
-
-
-def matches_binding(path, before, sha):
-    now = stat_key(path)
-    return (now == before or (sha is not None and now[:4] == before[:4]
-                              and digest(path) == sha and stat_key(path) == now))
+    # Archiving with a hard link changes inode metadata, not the refinement input.
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
 def read_groups(config: dict) -> dict[str, list[str]]:
@@ -130,7 +125,7 @@ def input_binding(root: Path, engine: Path) -> tuple[str, dict[Path, tuple]]:
         hashes.append([str(path), digest(path)])
         if stat_key(path) != before:
             raise ValueError(f"input changed during hashing: {path}")
-        identities[path] = (before, hashes[-1][1])
+        identities[path] = before
     signature = hashlib.sha256(json.dumps([PURPOSE, config, hashes, tool_paths, sys.version, sys.executable], sort_keys=True).encode()).hexdigest()
     return signature, identities
 
@@ -155,7 +150,7 @@ class IndexedFasta:
             raise ValueError("FASTA changed during indexing")
 
     def fetch(self, name: str, start: int, end: int) -> bytes:
-        if not matches_binding(self.path, self.identity, getattr(self, 'bound_sha', None)):
+        if stat_key(self.path) != self.identity:
             raise ValueError("FASTA changed after indexing")
         length, offset, bases, width = self.records[name]
         if not 0 <= start <= end <= length or end - start > CHUNK:
@@ -291,7 +286,6 @@ def run(root: Path, threads: int) -> dict:
     # Retain old artifacts for diagnosis, but do not report/deliver them as this attempt.
     atomic_json(workspace_join(root, CHECKPOINT), {"schema_version": 1, "signature": signature, "status": "running"})
     genome = IndexedFasta(workspace_join(root, "grt/q/q3.fa"), attempt / "input.fa")
-    genome.bound_sha = identities[genome.path][1]
     gaps = list(genome.gaps())
     config = load_json(workspace_join(root, "metadata/degap_inputs.json"))
     groups = read_groups(config)
@@ -365,7 +359,7 @@ def run(root: Path, threads: int) -> dict:
             for block in genome.blocks(name, cursor, length):
                 stream.write(block)
             stream.write(b"\n")
-    if any(not matches_binding(path, before, sha) for path, (before, sha) in identities.items()):
+    if any(stat_key(path) != expected for path, expected in identities.items()):
         raise ValueError("inputs changed while DEGAP was running; result not published")
     report = {"schema_version": 1, "purpose": PURPOSE, "input_signature": signature,
               "coordinates": "0-based half-open in original LGZ q3", "lgz_unchanged": True,
