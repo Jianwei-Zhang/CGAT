@@ -43,3 +43,52 @@ class BackboneTests(unittest.TestCase):
                              contig='inside', orientation='-', enclosing_contig='main', additional_ref_bp=20,
                              host_intervals=[dict(reference=[60,80], source=[60,80], source_gaps=[])])])
             self.assertEqual(len(result.decisions['occupied_intervals']), 1)
+
+    def test_distant_split_tail_does_not_swallow_intermediate_contigs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paf = root / 'ref.paf'
+            # Mirrors 6_Mishima-AB NC_141024.2: a small contig with a distant 2.5 kb tail
+            # must place at its primary collinear block and never swallow intermediate contigs.
+            paf.write_text(
+                'left\t1200\t0\t1200\t-\tchr\t80000000\t45780000\t46982000\t1200\t1200\t60\n'
+                'small_split\t220\t0\t200\t+\tchr\t80000000\t46961000\t46982000\t200\t200\t60\n'
+                'small_split\t220\t195\t220\t+\tchr\t80000000\t76970000\t76972500\t25\t25\t49\n'
+                'mid1\t1000\t0\t1000\t+\tchr\t80000000\t48019000\t58493000\t1000\t1000\t60\n'
+                'mid2\t800\t0\t800\t-\tchr\t80000000\t59473000\t67967000\t800\t800\t60\n'
+                'right\t500\t0\t500\t+\tchr\t80000000\t76970000\t79292000\t500\t500\t60\n'
+            )
+            seq = {
+                ('ds', 'left'): 'A' * 1200,
+                ('ds', 'small_split'): 'C' * 220,
+                ('ds', 'mid1'): 'G' * 1000,
+                ('ds', 'mid2'): 'T' * 800,
+                ('ds', 'right'): 'A' * 500,
+            }
+            result = build_backbone(root, {'chr': 80_000_000}, {'ds': paf}, seq, set(seq))
+            placed = [s['source']['contig'] for s in result.decisions['searches']['chr']['path']['slices']]
+            self.assertEqual(placed, ['left', 'mid1', 'mid2', 'right'])
+
+    def test_reverse_strand_collinear_blocks_merge_symmetrically_without_far_tail(self):
+        # Reverse-strand collinear hits: as ref increases, query decreases.
+        hits = [
+            (800_000, 1_500_000, '-', 'chr', 10_000_000, 10_700_000, 60),
+            (0, 750_000, '-', 'chr', 10_750_000, 11_500_000, 60),
+            (0, 5_000, '-', 'chr', 50_000_000, 50_005_000, 45),
+        ]
+        self.assertEqual(place_contig(hits, 1_500_000), ('chr', '-', 10_000_000, 11_500_000))
+
+    def test_gpm_window_mapq_255_is_trusted_while_generic_mapq_255_is_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paf = root / 'ref.paf'
+            paf.write_text(
+                'win_ctg\t2000\t0\t1000\t+\tchr\t5000\t0\t1000\t1000\t1000\t255\tzw:Z:gpm_window_00000000\n'
+                'win_ctg\t2000\t1000\t2000\t+\tchr\t5000\t1000\t2000\t1000\t1000\t255\tzw:Z:gpm_window_00000001\n'
+                'raw_255\t1000\t0\t1000\t+\tchr\t5000\t3000\t4000\t1000\t1000\t255\n'
+            )
+            seq = {('ds', 'win_ctg'): 'A' * 2000, ('ds', 'raw_255'): 'G' * 1000}
+            result = build_backbone(root, {'chr': 5000}, {'ds': paf}, seq, set(seq))
+            placed = [s['source']['contig'] for s in result.decisions['searches']['chr']['path']['slices']]
+            self.assertEqual(placed, ['win_ctg'])
+            self.assertEqual(len(result.decisions['reference_row_index']['ds']['win_ctg']), 2)

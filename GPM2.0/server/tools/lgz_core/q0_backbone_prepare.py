@@ -9,15 +9,93 @@ from .q0_dataset_backbone import PathScore, select
 from .q0_sources import Interval, Q0EvidenceError, SourceKey, split_source
 
 
+MERGE_DIST = 100_000
+MAX_MERGE_DIST = 1_000_000
+
+
 def covered_bp(intervals):
     return sum(end - start + 1 for start, end in merged_intervals((s+1, e) for s, e in intervals))
 
 
+def _trusted_hit(mq, is_window=False):
+    return (10 <= mq < 255) or (mq == 255 and is_window)
+
+
+def _can_merge_blocks(left, right, strand):
+    r_gap = right[2] - left[3]
+    q_gap = (right[0] - left[1]) if strand == '+' else (left[0] - right[1])
+    limit = min(MAX_MERGE_DIST, max(MERGE_DIST, min(left[1] - left[0], right[1] - right[0])))
+    return r_gap >= -limit and q_gap >= -limit and abs(r_gap - q_gap) <= limit
+
+
+def merge_collinear_blocks(spans, strand):
+    """Merge collinear query/reference hits symmetrically on '+' and '-' strands."""
+    ordered = sorted(spans, key=lambda row: (row[2], row[3], row[0], row[1]))
+    blocks = []  # [qs, qe, rs, re, q_ivs, r_ivs]
+    for qs, qe, rs, re in ordered:
+        cand = [qs, qe, rs, re, [(qs, qe)], [(rs, re)]]
+        best_idx = None
+        best_key = None
+        for idx in range(len(blocks) - 1, -1, -1):
+            block = blocks[idx]
+            if rs - block[3] > 50_000_000:
+                continue
+            if _can_merge_blocks(block, cand, strand):
+                r_gap = rs - block[3]
+                q_gap = (qs - block[1]) if strand == '+' else (block[0] - qe)
+                key = (-(block[1] - block[0]), abs(r_gap - q_gap), abs(r_gap))
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_idx = idx
+        if best_idx is not None:
+            block = blocks[best_idx]
+            block[0] = min(block[0], qs)
+            block[1] = max(block[1], qe)
+            block[2] = min(block[2], rs)
+            block[3] = max(block[3], re)
+            block[4].append((qs, qe))
+            block[5].append((rs, re))
+        else:
+            blocks.append(cand)
+    changed = True
+    while changed and len(blocks) > 1:
+        changed = False
+        blocks.sort(key=lambda block: (block[2], -block[3]))
+        merged = []
+        for block in blocks:
+            best_idx = None
+            best_key = None
+            for idx in range(len(merged) - 1, -1, -1):
+                left = merged[idx]
+                if _can_merge_blocks(left, block, strand):
+                    r_gap = block[2] - left[3]
+                    q_gap = (block[0] - left[1]) if strand == '+' else (left[0] - block[1])
+                    key = (-(left[1] - left[0]), abs(r_gap - q_gap), abs(r_gap))
+                    if best_key is None or key < best_key:
+                        best_key = key
+                        best_idx = idx
+            if best_idx is not None:
+                left = merged[best_idx]
+                left[0] = min(left[0], block[0])
+                left[1] = max(left[1], block[1])
+                left[2] = min(left[2], block[2])
+                left[3] = max(left[3], block[3])
+                left[4].extend(block[4])
+                left[5].extend(block[5])
+                changed = True
+            else:
+                merged.append(block)
+        blocks = merged
+    return blocks
+
+
 def place_contig(hits, length):
-    """Choose a locus by supported query bases; a tied chromosome or strand is unresolved."""
+    """Choose a locus by supported query bases and bound placement to the primary collinear block."""
     groups = defaultdict(list)
-    for qs, qe, strand, target, start, end, mq in hits:
-        if 10 <= mq < 255:
+    for hit in hits:
+        qs, qe, strand, target, start, end, mq = hit[:7]
+        is_window = bool(hit[7]) if len(hit) > 7 else False
+        if _trusted_hit(mq, is_window):
             groups[target, strand].append((qs, qe, start, end))
     if not groups:
         return None
@@ -27,8 +105,9 @@ def place_contig(hits, length):
     if len(winners) != 1 or 2 * best <= length:
         return None
     target, strand = winners[0]
-    spans = groups[target, strand]
-    return target, strand, min(s for _, _, s, _ in spans), max(e for _, _, _, e in spans)
+    blocks = merge_collinear_blocks(groups[target, strand], strand)
+    primary = max(blocks, key=lambda block: (covered_bp(block[4]), covered_bp(block[5]), -block[2], block[3]))
+    return target, strand, primary[2], primary[3]
 
 
 def secondary_refs(root, refs):
@@ -47,7 +126,8 @@ def secondary_refs(root, refs):
 def host_intervals(host, candidate, strand, sequence):
     """Project only fully spanned reference holes with unambiguous flanking query ends."""
     left, right = defaultdict(set), defaultdict(set)
-    for qs, qe, _, _, start, end, _ in host:
+    for hit in host:
+        qs, qe, _, _, start, end = hit[:6]
         left[end].add(qe if strand == '+' else qs)
         right[start].add(qs if strand == '+' else qe)
     union = merged_intervals((h[4] + 1, h[5]) for h in host)
@@ -86,8 +166,10 @@ def dataset_paths(ds, paf, refs, eligible, sequences, internal=None, row_index=N
                 continue
             if int(ql) != len(sequences[ds,q]) or int(tl) != refs[t]:
                 raise Q0EvidenceError(f'PAF length differs from FASTA: {ds}:{q} vs {t}')
-            queries[q].append((int(qs), int(qe), st, t, int(ts), int(te), int(mq)))
-            if row_index is not None and 10 <= int(mq) < 255:
+            mq_int = int(mq)
+            is_window = b'\tzw:Z:gpm_window_' in raw_line
+            queries[q].append((int(qs), int(qe), st, t, int(ts), int(te), mq_int, is_window))
+            if row_index is not None and _trusted_hit(mq_int, is_window):
                 indexed[q,t,st].append((int(qs), int(qe), pos))
     placed = defaultdict(list)
     for q, hits in queries.items():
@@ -106,7 +188,7 @@ def dataset_paths(ds, paf, refs, eligible, sequences, internal=None, row_index=N
                 if internal is not None:
                     parent, direction = parts[-1]
                     def supported(name, strand):
-                        return [h for h in queries[name] if (h[3], h[2]) == (t, strand) and 10 <= h[6] < 255]
+                        return [h for h in queries[name] if (h[3], h[2]) == (t, strand) and _trusted_hit(h[6], h[7])]
                     hits = supported(parent, direction)
                     host = [h[4:6] for h in hits]
                     candidate = [h[4:6] for h in supported(q, st)]
@@ -121,7 +203,7 @@ def dataset_paths(ds, paf, refs, eligible, sequences, internal=None, row_index=N
             for hit in queries[q]:
                 if hit[3] == t:
                     raw.append(hit[4:6])
-                    if hit[2] == st and 10 <= hit[6] < 255:
+                    if hit[2] == st and _trusted_hit(hit[6], hit[7]):
                         oriented.append(hit[4:6])
         n_gaps = sum(len(informative[ds,q])-1 for q, _ in parts) if informative else 0
         result[t] = PathScore(ds, tuple(parts), covered_bp(raw), covered_bp(oriented), n_gaps)
