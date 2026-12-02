@@ -397,6 +397,8 @@ class MemoryGate:
 
     LIVE_REFRESH_SECONDS = 10.0
     WARMUP_SECONDS = 30.0
+    UNCALIBRATED_WAVE_SECONDS = 120.0
+    MAX_UNCALIBRATED_WIDTH = 8
     THROTTLE_LOG_SECONDS = 60.0
 
     def __init__(self, pool, capacity, sizes, room):
@@ -514,22 +516,26 @@ class MemoryGate:
         if self.budget is None:
             width = 1
         else:
+            max_width = self.capacity if self.calibrated else min(self.capacity, self.MAX_UNCALIBRATED_WIDTH)
+            wave_wait = self.WARMUP_SECONDS if self.calibrated else self.UNCALIBRATED_WAVE_SECONDS
             waves = max(self.observed_heavy, self.warmup_waves)
-            width = min(self.capacity, 2 << min(waves, 6))
+            width = min(max_width, 2 << min(waves, 6))
             # Allow long-running heavy partitions to unlock the next concurrency wave once
-            # all active workers have passed warmup and a post-warmup live sample is in hand.
-            if (self.pending and self.running and width < self.capacity
+            # all active workers have settled and a fresh post-wave live sample is in hand,
+            # while capping uncalibrated width at MAX_UNCALIBRATED_WIDTH until a real peak
+            # is observed via observe().
+            if (self.pending and self.running and width < max_width
                     and len(self.running) >= width and self.live_room is not None):
                 latest_start = max(self.started_at.get(f, 0.0) for f in self.running)
-                if (now - latest_start >= self.WARMUP_SECONDS
-                        and self.live_checked_at >= latest_start + self.WARMUP_SECONDS):
+                if (now - latest_start >= wave_wait
+                        and self.live_checked_at >= latest_start + wave_wait):
                     reserved_now = sum(self.running.values())
                     if self.initial_room is not None and reserved_now > 0:
                         used_delta = max(0, self.initial_room - self.live_room)
                         if used_delta > 0:
                             self.scale = max(self.scale, (1024 * used_delta + reserved_now - 1) // reserved_now)
                     self.warmup_waves = waves + 1
-                    width = min(self.capacity, 2 << min(self.warmup_waves, 6))
+                    width = min(max_width, 2 << min(self.warmup_waves, 6))
         reserved = sum(self.running.values())
         warmup = sum(self._estimate(b) for f, b in self.running.items()
                      if now - self.started_at.get(f, 0.0) < self.WARMUP_SECONDS)
@@ -570,9 +576,11 @@ class MemoryGate:
         if not self.pending:
             self._cancel_wake()
         elif self.budget is not None and self.running:
-            if len(self.running) >= width and width < self.capacity:
+            max_width = self.capacity if self.calibrated else min(self.capacity, self.MAX_UNCALIBRATED_WIDTH)
+            wave_wait = self.WARMUP_SECONDS if self.calibrated else self.UNCALIBRATED_WAVE_SECONDS
+            if len(self.running) >= width and width < max_width:
                 latest_start = max(self.started_at.get(f, 0.0) for f in self.running)
-                self._arm_wake(max(0.05, (latest_start + self.WARMUP_SECONDS) - now + 0.05))
+                self._arm_wake(max(0.05, (latest_start + wave_wait) - now + 0.05))
             elif live_blocked:
                 self._arm_wake(max(0.05, self.LIVE_REFRESH_SECONDS))
 

@@ -92,22 +92,25 @@ class MummerJobMemoryTests(unittest.TestCase):
                 for _ in range(12):
                     gate.submit(big, 0, lambda: None, ())
                 self.assertEqual(len(gate.running), 2)
-                # Before warmup completes, live wake does not prematurely expand.
-                clock[0] += 15.0
+                # Before uncalibrated wave wait completes, live wake does not prematurely expand.
+                clock[0] += 60.0
                 live[0] = 308 << 30
                 gate._wake()
                 self.assertEqual(len(gate.running), 2)
-                # After warmup completes with ample live headroom (only 12 GiB used), wave ramps 2 -> 4.
-                clock[0] += 20.0
+                # After uncalibrated wave wait completes with ample live headroom, wave ramps 2 -> 4.
+                clock[0] += 65.0
                 gate._wake()
                 self.assertEqual(len(gate.running), 4)
-                # Another settled warmup wave ramps 4 -> 8.
-                clock[0] += 35.0
+                # Another settled wave ramps 4 -> 8, and caps at MAX_UNCALIBRATED_WIDTH (8) until calibrated.
+                clock[0] += 125.0
                 live[0] = 296 << 30
                 gate._wake()
                 self.assertEqual(len(gate.running), 8)
-                # If a wave suddenly consumes 220 GiB (27.5 GiB/worker across 8 workers, leaving
-                # only 100 GiB vs 96 GiB reserve), scale tightens and brakes with 0 new launches.
+                clock[0] += 125.0
+                gate._wake()
+                self.assertEqual(len(gate.running), 8)
+                # Once calibrated with a true peak, live headroom still tightens scale and brakes on spikes.
+                gate.observe(big, 0, 2 << 30)
                 clock[0] += 35.0
                 live[0] = 100 << 30
                 gate._wake()
