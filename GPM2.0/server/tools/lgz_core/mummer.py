@@ -4,6 +4,8 @@ import os
 import sys
 import time
 import shlex
+import signal
+import tempfile
 import subprocess
 from pathlib import Path
 from threading import Event
@@ -90,6 +92,36 @@ def run_logged(
         nonlocal peak
         if cancel_event is not None and cancel_event.is_set():
             fail("MUMmer partition cancelled")
+        if sys.platform.startswith('linux') and hasattr(os, 'wait4'):
+            # A direct wait4 also charges the huge Python coordinator's RSS at
+            # fork/exec. Measure the unchanged argv from a small, fresh parent.
+            with tempfile.TemporaryFile() as meter:
+                worker = subprocess.Popen(
+                    [sys.executable, '-I', '-S', str(Path(__file__).with_name('mummer_rss.py')),
+                     str(meter.fileno()), *command], cwd=cwd, stdout=stdout_handle,
+                    stderr=stderr_handle, pass_fds=(meter.fileno(),), start_new_session=True)
+                try:
+                    while worker.poll() is None:
+                        if cancel_event is None:
+                            worker.wait()
+                        elif cancel_event.wait(0.05):
+                            fail('MUMmer partition cancelled')
+                    if worker.returncode:
+                        return worker.returncode
+                    meter.seek(0)
+                    returncode, peak = map(int, meter.read().split())
+                    return returncode
+                except BaseException:
+                    try:
+                        os.killpg(worker.pid, signal.SIGTERM)
+                        try:
+                            worker.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            os.killpg(worker.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    worker.wait()
+                    raise
         process = subprocess.Popen(
             command, cwd=cwd, stdout=stdout_handle, stderr=stderr_handle
         )

@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+from typing import NamedTuple
 
 from . import q0_regional_execution as resources
 
@@ -32,17 +33,32 @@ def scheduler_headroom():
     return None, 'launcher_unavailable' if probe else 'scheduler_unavailable'
 
 
-def live_headroom(envelopes, reason):
+class Sample(NamedTuple):
+    # Cgroup ancestors and host RAM may be shared. Only the verified scheduler
+    # or launcher signal is eligible for attributing growth to this job.
+    bound: int | None
+    source: str
+    host: int | None
+    own: int | None
+    own_source: str
+
+    def effective(self):
+        if self.bound is not None and self.host is not None and self.host < self.bound:
+            return self.host, 'host_cap'
+        return self.bound, self.source
+
+
+def sample(envelopes, reason):
     limits = [(r['available_bytes'], r['source']) for r in envelopes]
     room, source = scheduler_headroom()
     if room is not None:
         limits.append((room, source))
-    if not limits:
-        return None, source if source == 'launcher_unavailable' else reason or source
-    host = host_available()
-    if host is not None:
-        limits.append((host, 'host_cap'))
-    return min(limits)
+    bound, kind = min(limits) if limits else (None, source if source == 'launcher_unavailable' else reason or source)
+    return Sample(bound, kind, host_available(), room, source)
+
+
+def live_headroom(envelopes, reason):
+    return sample(envelopes, reason).effective()
 
 
 def host_available():

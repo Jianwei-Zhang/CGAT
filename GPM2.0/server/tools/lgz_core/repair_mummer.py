@@ -387,9 +387,21 @@ def step1_screen_partition_relevant(
 
 
 
+def mummer_memory_sample():
+    return job_headroom.sample(*cgroup_envelopes())
+
+
 def mummer_available_memory() -> tuple[int | None, str]:
     """Live additional bytes available to this job, never node RAM alone."""
-    return job_headroom.live_headroom(*cgroup_envelopes())
+    return mummer_memory_sample().effective()
+
+
+def _gib(value):
+    return 'unknown' if value is None else f'{value / 2**30:.2f}'
+
+
+def _job_reserve(room):
+    return min(32 << 30, room * 30 // 100, max(8 << 30, room * 15 // 100))
 
 
 class MemoryGate:
@@ -403,11 +415,11 @@ class MemoryGate:
 
     def __init__(self, pool, capacity, sizes, room):
         self.pool, self.capacity, self.sizes = pool, capacity, sizes
-        self.budget = None if room is None else room * 7 // 10
-        self.reserve = 0 if room is None else room - self.budget
+        self.budget = self.initial_room = self.initial_own = self.host_floor = None
+        self.reserve = 0
+        self.own_source = None
+        self._set_sample(room)
         now = time.monotonic()
-        self.initial_room = room
-        self.live_room = room
         self.live_checked_at = now
         self.retry_at = now + job_headroom.RETRY_SECONDS
         self.probing = False
@@ -417,12 +429,38 @@ class MemoryGate:
         self.running = {}
         self.started_at = {}
         self.failure = None
-        self.heavy = max(sizes)
+        # A single giant target must not prevent representative native tasks
+        # from calibrating the much larger ordinary population. Every outlier
+        # is still priced with its own full target/query size and measured peak.
+        self.heavy = sorted(sizes)[(3 * len(sizes) - 1) // 4]
+        self.burst_cap = min(capacity, 4)
+        self.burst_at = now
         self.calibrated = False
         self.observed_heavy = 0
         self.warmup_waves = 0
         self._wake_timer = None
-        self.scale = 1024
+        self.observed_scale = self.wave_scale = 1024
+        self.high_concurrency = 0
+
+    @property
+    def scale(self):
+        return self.observed_scale if self.calibrated else max(self.observed_scale, self.wave_scale)
+
+    def _set_sample(self, sample):
+        if not isinstance(sample, job_headroom.Sample):
+            sample = job_headroom.Sample(sample, 'supplied', None, None, '')
+        self.sample = sample
+        self.live_room = sample.effective()[0]
+        if sample.bound is not None and (self.initial_room is None or sample.bound > self.initial_room):
+            self.initial_room = sample.bound
+            self.reserve = _job_reserve(sample.bound)
+            self.budget = sample.bound - self.reserve
+        if sample.host is not None:
+            floor = min(16 << 30, (self.initial_room or sample.host) * 15 // 100)
+            self.host_floor = max(self.host_floor or 0, floor)
+        if sample.own is not None and self.initial_own is None:
+            self.initial_own, self.own_source = sample.own, sample.own_source
+
 
     def _cancel_wake(self):
         timer = self._wake_timer
@@ -456,8 +494,8 @@ class MemoryGate:
         if peak:
             base = self.base(size, query)
             with self.lock:
-                self.scale = max(self.scale, (1024 * peak + base - 1) // base)
-                if size * 2 >= self.heavy:
+                self.observed_scale = max(self.observed_scale, (1024 * peak + base - 1) // base)
+                if size * 2 >= self.heavy or 4 * query >= 32 * self.heavy:
                     self.observed_heavy += 1
                     self.calibrated = True
 
@@ -473,22 +511,16 @@ class MemoryGate:
                 elif now - self.live_checked_at < self.LIVE_REFRESH_SECONDS:
                     return
             self.probing = True
-        room = None
+        sample = None
         try:
-            room, _ = mummer_available_memory()
+            sample = mummer_memory_sample()
         finally:
-            refreshed = time.monotonic()
             with self.lock:
                 self.probing = False
-                self.live_checked_at = refreshed
-                if self.budget is None:
-                    self.retry_at = refreshed + job_headroom.RETRY_SECONDS
-                    if room is not None:
-                        self.initial_room = room
-                        self.budget = room * 7 // 10
-                        self.reserve = room - self.budget
-                if room is not None:
-                    self.live_room = room
+                self.live_checked_at = time.monotonic()
+                self.retry_at = self.live_checked_at + job_headroom.RETRY_SECONDS
+                if sample is not None:
+                    self._set_sample(sample)
 
     def submit(self, size, query, fn, args):
         self._refresh_live()
@@ -504,16 +536,11 @@ class MemoryGate:
     def dispatch(self):
         # Called under lock. Reprice in-flight reservations and brake on live headroom.
         now = time.monotonic()
-        if self.budget is None and now >= self.retry_at:
-            room, _ = mummer_available_memory()
+        if self.sample.bound is None and now >= self.retry_at:
+            self._set_sample(mummer_memory_sample())
             self.live_checked_at = now
             self.retry_at = now + job_headroom.RETRY_SECONDS
-            if room is not None:
-                self.initial_room = room
-                self.budget = room * 7 // 10
-                self.reserve = room - self.budget
-                self.live_room = room
-        if self.budget is None:
+        if self.sample.bound is None:
             width = 1
         else:
             max_width = self.capacity if self.calibrated else min(self.capacity, self.MAX_UNCALIBRATED_WIDTH)
@@ -530,12 +557,20 @@ class MemoryGate:
                 if (now - latest_start >= wave_wait
                         and self.live_checked_at >= latest_start + wave_wait):
                     reserved_now = sum(self.running.values())
-                    if self.initial_room is not None and reserved_now > 0:
-                        used_delta = max(0, self.initial_room - self.live_room)
-                        if used_delta > 0:
-                            self.scale = max(self.scale, (1024 * used_delta + reserved_now - 1) // reserved_now)
+                    if (not self.calibrated and reserved_now and self.sample.own is not None
+                            and self.sample.own_source == self.own_source and self.initial_own is not None):
+                        growth = max(0, self.initial_own - self.sample.own)
+                        self.wave_scale = max(1024, (1024 * growth + reserved_now - 1) // reserved_now)
                     self.warmup_waves = waves + 1
                     width = min(max_width, 2 << min(self.warmup_waves, 6))
+            # Short completed workers cannot admit an entire node in a single
+            # stale sampling interval while repeat-heavy siblings are growing.
+            if self.calibrated and width > self.burst_cap:
+                if (len(self.running) >= self.burst_cap and
+                        self.live_checked_at >= self.burst_at + self.WARMUP_SECONDS):
+                    self.burst_cap = min(self.capacity, 2 * self.burst_cap)
+                    self.burst_at = now
+                width = min(width, self.burst_cap)
         reserved = sum(self.running.values())
         warmup = sum(self._estimate(b) for f, b in self.running.items()
                      if now - self.started_at.get(f, 0.0) < self.WARMUP_SECONDS)
@@ -543,12 +578,11 @@ class MemoryGate:
         while self.pending and len(self.running) < width:
             live_blocked = False
             for i, (base, future, fn, args) in enumerate(self.pending):
-                if not self.running:
-                    break
-                if (reserved + base) * self.scale > (self.budget or 0) * 1024:
+                if self.running and self.budget is not None and (reserved + base) * self.scale > self.budget * 1024:
                     continue
                 est = self._estimate(base)
-                if self.live_room is not None and self.live_room - warmup - est < self.reserve:
+                if ((self.sample.bound is not None and self.sample.bound - warmup - est < self.reserve)
+                        or (self.sample.host is not None and self.sample.host - warmup - est < self.host_floor)):
                     live_blocked = True
                     continue
                 break
@@ -558,7 +592,7 @@ class MemoryGate:
                     print(
                         f"LGZ MUMmer memory gate: throttling dispatch "
                         f"(running={len(self.running)} pending={len(self.pending)} "
-                        f"live_avail_gib={self.live_room / 2**30:.2f} "
+                        f"job_avail_gib={_gib(self.sample.bound)} host_avail_gib={_gib(self.sample.host)} "
                         f"warmup_gib={warmup / 2**30:.2f} "
                         f"reserve_gib={self.reserve / 2**30:.2f} "
                         f"scale={self.scale / 1024:.2f}x)",
@@ -573,8 +607,18 @@ class MemoryGate:
             reserved += base
             warmup += self._estimate(base)
             self.pool.submit(self.run, future, fn, args)
+        if len(self.running) > self.high_concurrency:
+            self.high_concurrency = len(self.running)
+            if self.high_concurrency >= self.burst_cap:
+                self.burst_at = now
+            if self.high_concurrency in (2, 4, 8, 16, 24, 32, 48, 64):
+                print(f"LGZ MUMmer admission: in_flight={self.high_concurrency} scale={self.scale/1024:.2f}x "
+                      f"calibrated={self.calibrated} job_avail_gib={_gib(self.sample.bound)} "
+                      f"host_avail_gib={_gib(self.sample.host)}", flush=True)
         if not self.pending:
             self._cancel_wake()
+        elif live_blocked and not self.running:
+            self._arm_wake(self.LIVE_REFRESH_SECONDS)
         elif self.budget is not None and self.running:
             max_width = self.capacity if self.calibrated else min(self.capacity, self.MAX_UNCALIBRATED_WIDTH)
             wave_wait = self.WARMUP_SECONDS if self.calibrated else self.UNCALIBRATED_WAVE_SECONDS
@@ -653,9 +697,9 @@ def mummer_partition_workers(
 def _partition_admission(threads, partition_sizes, query_size, available, source):
     cpu_count = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
     budget = min(execution_threads(threads), cpu_count)
-    # Admission estimate, not a hard RSS guarantee; keep the existing 30% reserve.
+    # Admission estimate, not a hard RSS guarantee.
     per_job = max(512 * 1024**2, 32 * max(partition_sizes) + 4 * query_size)
-    memory_workers = max(1, available * 7 // (10 * per_job)) if available is not None else 1
+    memory_workers = max(1, (available - _job_reserve(available)) // per_job) if available is not None else 1
     workers = max(1, min(budget, len(partition_sizes), memory_workers))
     gib = "unknown" if available is None else f"{available / 2**30:.2f}"
     note = " reason=job_memory_unknown" if available is None else ""
@@ -1539,7 +1583,8 @@ def collect_mummer(
         input_seconds = time.monotonic() - input_started
         sizes = [sum(len(seq) for _name, seq in part) for part in target_partitions]
         query_size = max(len(records[chromosome]) for chromosome in chromosome_order)
-        room, source = mummer_available_memory()
+        sample = mummer_memory_sample()
+        room, source = sample.effective()
         cpu = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 1)
         capacity = min(cpu, execution_threads(threads), len(sizes) * len(chromosome_order))
         workers = capacity
@@ -1550,7 +1595,7 @@ def collect_mummer(
         # screen and full-query jobs together cannot exceed the global budget.
         with ThreadPoolExecutor(max_workers=capacity) as pool:
             execution = MummerExecution(donor_records, target_partitions, manifest,
-                                        inputs, pool, workers, cancel_event, gate=MemoryGate(pool, capacity, sizes, room))
+                                        inputs, pool, workers, cancel_event, gate=MemoryGate(pool, capacity, sizes, sample))
             if stage == 'step1' and mummer_scope == 'full' and len(target_partitions) > 1:
                 reserve = max(512 * 1024**2, 32 * max(sizes) + 4 * query_size)
                 collect_full_chromosomes(chromosome_order, align, execution,

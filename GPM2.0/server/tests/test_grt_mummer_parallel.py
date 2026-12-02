@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 import tempfile
 import time
 import unittest
@@ -15,6 +16,13 @@ from server.tools.grt_core.repair_structural import _step2_anchor_pairs
 
 
 class MummerJobMemoryTests(unittest.TestCase):
+    def setUp(self):
+        # These gates use inert worker pools / synthetic clocks; tests explicitly
+        # advance the wave. Never leak a real timer into a subsequent test.
+        wake = patch.object(engine.MemoryGate, '_arm_wake')
+        wake.start()
+        self.addCleanup(wake.stop)
+
     def test_reservations_cold_start_repricing_and_small_backfill(self):
         from unittest.mock import Mock
         pool = Mock()
@@ -40,17 +48,17 @@ class MummerJobMemoryTests(unittest.TestCase):
         clock = [100.0]
         live = [160 << 30]
         with patch.object(engine.time, "monotonic", side_effect=lambda: clock[0]), \
-                patch.object(engine, "mummer_available_memory", side_effect=lambda: (live[0], "cgroup_v2")):
+                patch.object(engine, "mummer_memory_sample", side_effect=lambda: engine.job_headroom.Sample(live[0], "donau", None, live[0], "donau")):
             gate = engine.MemoryGate(pool, 32, [big] * 10, 160 << 30)
             for _ in range(4):
                 gate.observe(big, 0, 2 << 30)
-            # Static budget = 112 GiB, reserve = 48 GiB; 10 * 2 GiB = 20 GiB << 112 GiB.
+            # Static job budget leaves a 24 GiB reserve; 10 * 2 GiB = 20 GiB << 112 GiB.
             f1 = gate.submit(big, 0, lambda: None, ())
             f2 = gate.submit(big, 0, lambda: None, ())
             self.assertEqual(set(gate.running), {f1, f2})
-            # Advance past refresh + warmup and simulate a repeat-heavy RSS spike leaving only 40 GiB.
+            # Advance past refresh + warmup and simulate a repeat-heavy RSS spike leaving only 20 GiB.
             clock[0] += 40.0
-            live[0] = 40 << 30
+            live[0] = 20 << 30
             f3 = gate.submit(big, 0, lambda: None, ())
             self.assertNotIn(f3, gate.running)
             self.assertFalse(f3.running())
@@ -86,7 +94,7 @@ class MummerJobMemoryTests(unittest.TestCase):
         clock = [100.0]
         live = [320 << 30]
         with patch.object(engine.time, "monotonic", side_effect=lambda: clock[0]), \
-                patch.object(engine, "mummer_available_memory", side_effect=lambda: (live[0], "cgroup_v2")):
+                patch.object(engine, "mummer_memory_sample", side_effect=lambda: engine.job_headroom.Sample(live[0], "donau", None, live[0], "donau")):
             gate = engine.MemoryGate(pool, 32, [big] * 12, 320 << 30)
             try:
                 for _ in range(12):
@@ -109,15 +117,73 @@ class MummerJobMemoryTests(unittest.TestCase):
                 clock[0] += 125.0
                 gate._wake()
                 self.assertEqual(len(gate.running), 8)
-                # Once calibrated with a true peak, live headroom still tightens scale and brakes on spikes.
+                # Once calibrated with a true peak, a transient wave no longer inflates the measured peak; low headroom still brakes.
                 gate.observe(big, 0, 2 << 30)
                 clock[0] += 35.0
-                live[0] = 100 << 30
+                live[0] = 20 << 30
                 gate._wake()
-                self.assertGreaterEqual(gate.scale, 13 * 1024)
+                self.assertEqual(gate.scale, 1024)
                 self.assertEqual(len(gate.running), 8)
             finally:
                 gate._cancel_wake()
+
+    def test_shared_node_drop_is_a_brake_not_a_worker_rss_measurement(self):
+        from unittest.mock import Mock
+        G = 1 << 30
+        clock = [100.0]
+        sample = engine.job_headroom.Sample
+        start = sample(320*G, 'donau', 240*G, 320*G, 'donau')
+        with patch.object(engine.time, 'monotonic', side_effect=lambda: clock[0]), patch.object(engine, 'mummer_memory_sample') as read:
+            gate = engine.MemoryGate(Mock(), 64, [64 << 20]*64, start)
+            self.addCleanup(gate._cancel_wake)
+            for i in range(64): gate.submit(64 << 20, 0, lambda: None, ())
+            self.assertEqual(len(gate.running), 2)
+            clock[0] += 125
+            read.return_value = sample(318*G, 'donau', 90*G, 318*G, 'donau')
+            gate._wake()
+            self.assertEqual(gate.scale, 1024)
+            self.assertEqual(len(gate.running), 4)
+            clock[0] += 125
+            read.return_value = sample(289*G, 'donau', 90*G, 289*G, 'donau')
+            gate._wake()
+            self.assertGreater(gate.wave_scale, 3*1024)
+            for _ in range(4): gate.observe(64 << 20, 0, 2*G)
+            clock[0] += 35
+            read.return_value = sample(307*G, 'donau', 90*G, 307*G, 'donau')
+            gate._wake()
+            self.assertEqual(gate.scale, 1024)
+            self.assertEqual(len(gate.running), 8)
+            clock[0] += 35
+            gate._wake()
+            self.assertGreaterEqual(len(gate.running), 16)
+            self.assertEqual(gate.reserve, 32*G)
+            for bound, host in ((15*G, 90*G), (310*G, 15*G)):
+                before=len(gate.running); clock[0] += 35
+                read.return_value=sample(bound,'donau',host,bound,'donau'); gate._wake()
+                self.assertEqual(len(gate.running), before)
+
+    def test_host_only_is_not_a_grant_and_low_host_brakes_an_empty_pool(self):
+        from unittest.mock import Mock
+        G = 1 << 30
+        with patch.object(engine.job_headroom, 'scheduler_headroom', return_value=(None, 'unavailable')), \
+                patch.object(engine.job_headroom, 'host_available', return_value=90*G):
+            sample = engine.job_headroom.sample([], 'unknown')
+            self.assertEqual(sample.effective(), (None, 'unknown'))
+        gate = engine.MemoryGate(Mock(), 64, [1], engine.job_headroom.Sample(320*G, 'donau', G, 320*G, 'donau'))
+        future = gate.submit(1, 0, lambda: None, ())
+        self.assertNotIn(future, gate.running)
+        with patch.object(engine, 'mummer_memory_sample', return_value=engine.job_headroom.Sample(310*G, 'donau', 30*G, 310*G, 'donau')):
+            gate._wake()
+        self.assertIn(future, gate.running)
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux wait4 accounting')
+    def test_native_peak_excludes_large_python_parent(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); resident=bytearray(96 << 20)
+            peak=engine.run_logged(['/bin/true'],root,*(root/n for n in ('cmd','out','err')))
+            self.assertLess(peak,len(resident)//2)
+            peak=engine.run_logged([sys.executable,'-c','x=bytearray(64<<20)'],root,*(root/n for n in ('cmd','out','err')))
+            self.assertGreater(peak,64<<20)
 
     def test_worker_admission_uses_remaining_job_memory_on_v1(self):
         # Host free RAM does not give a worker permission to use the whole node.
@@ -236,7 +302,7 @@ print(f'1 10000 | 1 10000 | 10000 10000 | 99.00 | {length} {qlength} | {name} {q
         self.tools = {name: self.identity(path) for name, path in [
             ("nucmer", nucmer), ("delta-filter", filter_tool), ("show-coords", coords_tool)
         ]}
-        self.memory = patch.object(engine, "mummer_available_memory", return_value=(16 * 1024**3, "fixture"))
+        self.memory = patch.object(engine, "mummer_memory_sample", return_value=engine.job_headroom.Sample(16 << 30, "fixture", None, None, ""))
         self.memory_probe = self.memory.start()
         self.addCleanup(self.memory.stop)
         self.cpu = patch.object(engine.os, "sched_getaffinity", return_value=set(range(8)), create=True)
@@ -581,7 +647,7 @@ while not Path({str(self.root)!r}, 'started-' + other).exists():
         self.assertEqual(paths[0].read_bytes(), engine.fasta_bytes(self.records))
 
     def test_late_job_sample_expands_live_pool_without_replaying_partitions(self):
-        self.memory_probe.side_effect = [(None, 'launcher_unavailable'), (4 << 30, 'donau'), (4 << 30, 'donau')]
+        self.memory_probe.side_effect = [engine.job_headroom.Sample(n, 'donau', None, n, 'donau') for n in (None, 4 << 30, 4 << 30)]
         with patch.object(engine.job_headroom, 'RETRY_SECONDS', 0.03):
             rows, _, tasks = self.collect_alignment('optimized', threads=3)
         calls = self.calls()
@@ -602,7 +668,7 @@ while not Path({str(self.root)!r}, 'started-' + other).exists():
                 sampled, second = Event(), Event()
                 def sample():
                     sampled.set()
-                    return room, 'fixture'
+                    return engine.job_headroom.Sample(room, 'fixture', None, None, '')
                 self.memory_probe.side_effect = sample
                 execution = engine.MummerExecution({}, [None] * 365, [], {}, None, 14, Event())
                 def align(chromosome):
