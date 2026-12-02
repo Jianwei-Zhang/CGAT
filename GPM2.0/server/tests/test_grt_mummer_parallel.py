@@ -73,7 +73,7 @@ class MummerJobMemoryTests(unittest.TestCase):
         from unittest.mock import Mock
         pool = Mock()
         big = 32 << 20  # base = 1 GiB
-        gate = engine.MemoryGate(pool, 32, [big, 1], 160 << 30)
+        gate = engine.MemoryGate(pool, 32, [big] * 10 + [1], 160 << 30)
         gate.observe(big, 0, 1 << 30)
         # First calibration caps width at 4 rather than jumping straight from 2 to 32.
         submitted = [gate.submit(big, 0, lambda: None, ()) for _ in range(10)]
@@ -155,12 +155,261 @@ class MummerJobMemoryTests(unittest.TestCase):
             self.assertEqual(len(gate.running), 8)
             clock[0] += 35
             gate._wake()
+            self.assertEqual(len(gate.running), 8)  # one light wave is not a wide-wave plateau
+            clock[0] += 125
+            gate._wake()
             self.assertGreaterEqual(len(gate.running), 16)
             self.assertEqual(gate.reserve, 32*G)
             for bound, host in ((15*G, 90*G), (310*G, 15*G)):
                 before=len(gate.running); clock[0] += 35
                 read.return_value=sample(bound,'donau',host,bound,'donau'); gate._wake()
                 self.assertEqual(len(gate.running), before)
+
+    def test_late_job_surge_stops_ramp_and_replacement_until_settled(self):
+        from unittest.mock import Mock
+        G = 1 << 30
+        clock = [100.0]
+        sample = lambda used: engine.job_headroom.Sample((320-used)*G, 'donau', 500*G, (320-used)*G, 'donau')
+        with patch.object(engine.time, 'monotonic', side_effect=lambda: clock[0]), patch.object(engine, 'mummer_memory_sample') as read:
+            gate = engine.MemoryGate(Mock(), 64, [64 << 20]*64, sample(20))
+            self.addCleanup(gate._cancel_wake)
+            for _ in range(8):
+                gate.observe(64 << 20, 0, 2*G)
+            for _ in range(64):
+                gate.submit(64 << 20, 0, lambda: None, ())
+            def tick(seconds, used):
+                clock[0] += seconds
+                read.return_value = sample(used)
+                gate._wake()
+            tick(35, 20)
+            self.assertEqual(len(gate.running), 8)
+            tick(125, 196)
+            self.assertEqual(len(gate.running), 8)
+            tick(60, 295)
+            self.assertGreaterEqual(gate.growth_reserve, 99*G)
+            future = next(iter(gate.running))
+            del gate.running[future], gate.started_at[future]
+            gate.dispatch()
+            self.assertEqual(len(gate.running), 7)
+            self.assertEqual(gate.scale, 1024)
+            clock[0] += 15
+            read.return_value = engine.job_headroom.Sample(300*G, 'cgroup', 500*G, None, 'unavailable')
+            gate._wake()
+            self.assertEqual(len(gate.running), 7)  # no expansion on loss of telemetry
+            tick(130, 140)
+            self.assertEqual(gate.growth_reserve, 0)
+            tick(120, 140)
+            self.assertLessEqual(len(gate.running), 15)  # no instant return to old width
+            tick(120, 140)
+            self.assertGreaterEqual(len(gate.running), 16)
+
+    def test_query_size_does_not_certify_a_tiny_target(self):
+        from unittest.mock import Mock
+        gate = engine.MemoryGate(Mock(), 64, [64 << 20] * 20 + [1], 320 << 30)
+        gate.observe(1, 1 << 30, 2 << 30)
+        self.assertFalse(gate.calibrated)
+
+    def test_residual_is_not_released_on_birthday_or_missing_proc(self):
+        from unittest.mock import Mock
+        G = 1 << 30
+        gate = engine.MemoryGate(Mock(), 8, [64 << 20]*8, 20*G)
+        for _ in range(4):
+            gate.observe(64 << 20, 0, 4*G)
+        first = gate.submit(64 << 20, 0, lambda: None, ())
+        gate._register(first, 123)
+        gate.started_at[first] -= 1800
+        gate._set_sample(engine.job_headroom.Sample(12*G, 'limit', None, None, ''))
+        second = gate.submit(64 << 20, 0, lambda: None, ())
+        self.assertNotIn(second, gate.running)  # 12 - 4 - 4 < reserve (6)
+        gate._apply_native([(first, 123, None)], time.monotonic())
+        gate.dispatch()
+        self.assertNotIn(second, gate.running)
+        gate._apply_native([(first, 123, (3*G, 4*G))], time.monotonic())
+        gate.dispatch()
+        self.assertIn(second, gate.running)  # charge only the remaining 1 GiB
+
+    def test_active_long_pilot_keeps_reserve_after_cheap_siblings_finish(self):
+        from unittest.mock import Mock
+        G, M = 1 << 30, 1 << 20
+        sample = engine.job_headroom.Sample(290*G, 'donau', 400*G, 290*G, 'donau', 320*G)
+        gate = engine.MemoryGate(Mock(), 64, [2*M]*20 + [128*M]*4, sample)
+        f = gate.submit(128*M, 0, lambda: None, ())
+        for _ in range(3):
+            gate.observe(128*M, 0, 2*G)
+        self.assertEqual(gate._estimate(gate.running[f]), 320*G//3)
+        new = engine.WorkerCharge(128*M, gate.base(128*M, 0))
+        self.assertEqual(gate._estimate(new), 4*G)
+
+    def test_live_high_water_reprices_only_matching_class_and_group(self):
+        from unittest.mock import Mock
+        G, size = 1 << 30, 64 << 20
+        sample = engine.job_headroom.Sample(290*G, 'donau', 350*G, 290*G, 'donau', 320*G)
+        gate = engine.MemoryGate(Mock(), 64, [size] * 10, sample)
+        f = gate.submit(size, 0, lambda: None, ())
+        gate._register(f, 123)
+        with patch.object(engine, 'mummer_memory_sample', return_value=sample), \
+                patch.object(engine.mummer_rss, 'group_memory', return_value=(20*G, 30*G)) as read:
+            gate._refresh_live(force=True)
+            read.assert_called_once_with(123)
+        self.assertFalse(gate.calibrated)  # still running; not a completed representative
+        self.assertEqual(gate.observed_scale, 15*1024)
+        self.assertEqual(gate.live_pool_rss, 20*G)
+        self.assertEqual(gate._estimate(gate.running[f]), 30*G)
+        small = engine.WorkerCharge(1, gate.base(1, 0))
+        self.assertEqual(gate._estimate(small), small.base)
+        gate._register(f, 124)
+        gate._apply_native([(f, 123, (90*G, 90*G))], time.monotonic())
+        self.assertEqual(gate.observed_scale, 15*1024)  # stale group is not this command
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'requires native Linux /proc')
+    def test_live_child_before_completion_and_cancelled_group(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        G = 1 << 30
+        sample = engine.job_headroom.Sample(320*G, 'test', None, 320*G, 'test', 320*G)
+        with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(1) as pool, \
+                patch.object(engine, 'mummer_memory_sample', return_value=sample):
+            root = Path(tmp); stop = Event(); gate = engine.MemoryGate(pool, 1, [1], sample)
+            cmd = [sys.executable, '-c', "import os,time; x=bytearray(64<<20); open('pid','w').write(str(os.getpid())); time.sleep(20)"]
+            f = gate.submit(1, 0, engine.run_logged, (cmd, root, root/'cmd', root/'out', root/'err', None, stop))
+            try:
+                for _ in range(100):
+                    gate._refresh_live(force=True)
+                    if gate.live_pool_rss >= 60 << 20 and (root/'pid').exists():
+                        break
+                    time.sleep(0.02)
+                self.assertFalse(f.done())
+                self.assertGreaterEqual(gate.live_pool_rss, 60 << 20)
+                c = gate.running[f]; self.assertGreaterEqual(c.peak, c.rss)
+                pid = int((root/'pid').read_text()); group = c.group
+                self.assertEqual(os.getpgid(pid), group)
+            finally:
+                stop.set()
+            with self.assertRaisesRegex(SystemExit, 'cancelled'):
+                f.result(timeout=5)
+            for p in (pid, group):
+                self.assertFalse(Path(f'/proc/{p}').exists())
+
+    def _simulate(self, profile):
+        """Drive the production gate in five-second ticks, including real exits
+        and per-group samples; scheduler accounting lags native RSS by one tick.
+        Tasks know their eventual peaks; admission never sees that oracle.
+        """
+        from unittest.mock import Mock
+        G, M = 1 << 30, 1 << 20
+        clock = [1000.0]; baseline = 44; limit = 320
+        # Deliberately queue maize outliers adjacent, and include mhaESC repeats
+        # indistinguishable by target length from ordinary partitions.
+        def task(i):
+            if profile == 'maize' and 600 <= i < 606:
+                return 192*M, (100, 70, 30)[i % 3], 2100
+            if profile == 'mhaESC' and i % 7 == 3:
+                return 32*M, 30, 360
+            return 32*M, (1.5, 1.8, 2.0, 2.2)[i % 4], 100 + 10*(i % 5)
+        specs = [task(i) for i in range(2800 if profile == 'maize' else 1100)]
+        def sample(used):
+            host = 350 if profile == 'shared' and clock[0] >= 1400 else 500
+            return engine.job_headroom.Sample(int((limit-used)*G), 'donau', host*G, int((limit-used)*G), 'donau', limit*G)
+        tail_finished = 0
+        trace = []; seen_live = False; groups = {}; futures = {}; submitted = 0; lag = baseline
+        with patch.object(engine.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(engine, 'mummer_memory_sample') as probe, \
+                patch.object(engine.mummer_rss, 'group_memory', side_effect=lambda g: groups[g]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            gate = engine.MemoryGate(Mock(), 64, [s for s, _, _ in specs], sample(baseline))
+            for tick in range(1, 7001):
+                while submitted < len(specs) and len(gate.pending) < 80:
+                    # A short following chromosome becomes available after the heavy tail drains.
+                    if profile == 'maize' and submitted >= len(specs) - 200 and tail_finished < 6:
+                        break
+                    size, _, _ = specs[submitted]
+                    f = gate.submit(size, 256*M, lambda: None, ())
+                    futures[f] = submitted; submitted += 1
+                clock[0] += 5
+                done = []; groups.clear()
+                for f, c in gate.running.items():
+                    i = futures[f]; size, peak, duration = specs[i]; age = clock[0] - gate.started_at[f]
+                    if peak > 3:
+                        delay = 900 if profile == 'maize' else 90
+                        rss = 1 + (peak-1)*min(1, max(0, age-delay)/((duration-delay)*0.8))
+                    else:
+                        rss = peak*min(1, age/25)
+                    gate._register(f, i+1); groups[i+1] = (int(rss*G), int(rss*G))
+                    if age >= duration:
+                        done.append(f)
+                actual = baseline + sum(r for r, _ in groups.values()) / G
+                probe.return_value = sample(lag); lag = actual
+                gate._wake()
+                seen_live |= any(c.peak >= 15*G and clock[0]-gate.started_at[f] < specs[futures[f]][2] for f,c in gate.running.items())
+                tail = sum(c.size >= gate.tail for c in gate.running.values())
+                trace.append((tick*5, actual, len(groups), tail, gate.pressure))
+                for f in done:
+                    size, peak, _ = specs[futures[f]]
+                    tail_finished += size >= gate.tail
+                    gate.observe(size, 256*M, int(peak*G)); del gate.running[f], gate.started_at[f]
+                gate.dispatch()
+                if submitted == len(specs) and not gate.running and not gate.pending:
+                    break
+            self.assertEqual(submitted, len(specs)); self.assertFalse(gate.running or gate.pending)
+        max_used = max(r[1] for r in trace); high = max(r[2] for r in trace)
+        self.assertLess(max_used, 320)
+        print(f'{profile}: peak_job_gib={max_used:.2f} max_native={high} duration_s={trace[-1][0]}')
+        return trace, seen_live, gate.observed_scale
+
+    def test_simulate_wheat(self):
+        trace, _, scale = self._simulate('wheat')
+        shared, _, shared_scale = self._simulate('shared')
+        self.assertEqual(shared_scale, scale)
+        self.assertEqual(shared, trace)  # the other user did not change any admission
+        self.assertGreaterEqual(sum(r[2] >= 48 for r in trace)*5, 120)
+
+    def test_simulate_maize(self):
+        trace, seen_live, _ = self._simulate('maize')
+        self.assertTrue(seen_live)
+        self.assertLessEqual(max(r[3] for r in trace), 2)
+        self.assertTrue(any(r[4] for r in trace))
+        first, last = min(r[0] for r in trace if r[3]), max(r[0] for r in trace if r[3])
+        self.assertGreaterEqual(max(r[2] for r in trace if r[0] < first), 48)
+        self.assertGreaterEqual(max(r[2] for r in trace if r[0] > last and not r[4]), 16)
+
+    def test_simulate_mhaesc(self):
+        trace, seen_live, _ = self._simulate('mhaESC')
+        self.assertTrue(seen_live)
+        steady = trace[120:-90]  # exclude startup and final drain
+        self.assertGreater(len(steady), 20)
+        self.assertGreaterEqual(min(r[2] for r in steady), 4)
+        print(f'mhaESC steady workers: {min(r[2] for r in steady)}–{max(r[2] for r in steady)}')
+
+    def test_empty_pool_oversized_band_projection_can_probe_but_never_cross_floors(self):
+        from unittest.mock import Mock
+        G, size = 1 << 30, 64 << 20
+        sample = lambda room, host: engine.job_headroom.Sample(room*G, 'donau', host*G, room*G, 'donau', 320*G)
+        gate = engine.MemoryGate(Mock(), 64, [size]*64, sample(320, 400))
+        gate.observe(size, 0, 200*G)
+        target = 2*size-1  # same length band, almost twice the base price
+        self.assertGreater(gate._estimate(engine.WorkerCharge(target, gate.base(target, 0))), gate.budget)
+        gate._set_sample(sample(31, 400))
+        f = gate.submit(target, 0, lambda: None, ())
+        self.assertFalse(gate.running)
+        gate._set_sample(sample(320, 15)); gate.dispatch()
+        self.assertFalse(gate.running)
+        gate._set_sample(sample(320, 400)); gate.dispatch()
+        self.assertIn(f, gate.running)
+        other = gate.submit(target, 0, lambda: None, ())
+        self.assertNotIn(other, gate.running)
+
+    def test_native_exit_drops_only_its_rss_without_a_new_probe(self):
+        from unittest.mock import Mock
+        G = 1 << 30
+        gate = engine.MemoryGate(Mock(), 4, [1, 1], 320*G)
+        a, b = [gate.submit(1, 0, lambda: None, ()) for _ in range(2)]
+        gate._register(a, 123); gate._register(b, 124)
+        gate._apply_native([(a, 123, (30*G, 31*G)), (b, 124, (G, G))], time.monotonic())
+        gate._register(a, None)
+        self.assertEqual(gate.live_pool_rss, G)
+        with patch.object(gate, '_refresh_live'):
+            gate.run(b, lambda: None, ())
+        self.assertEqual(gate.live_pool_rss, 0)
 
     def test_host_only_is_not_a_grant_and_low_host_brakes_an_empty_pool(self):
         from unittest.mock import Mock

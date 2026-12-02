@@ -16,7 +16,8 @@ except ModuleNotFoundError:  # Imported through server.tools.
     from ..run_resources import execution_threads
 
 from .repair_common import *
-from . import job_headroom
+from . import job_headroom, mummer_rss
+from .mummer import active_group_observer
 from threading import Condition, Timer
 from queue import Queue
 from concurrent.futures import Future
@@ -404,12 +405,32 @@ def _job_reserve(room):
     return min(32 << 30, room * 30 // 100, max(8 << 30, room * 15 // 100))
 
 
+@dataclass
+class WorkerCharge:
+    size: int
+    base: int
+    group: int | None = None
+    rss: int = 0
+    peak: int = 0
+    pilot_reserve: int = 0
+
+
+def _growth_debt(history, now, used, window, interval):
+    """Maximum recent net growth rate projected one window ahead, in bytes."""
+    while len(history) >= 2 and history[1][0] <= now - window:
+        history.pop(0)
+    if not history or now > history[-1][0]:
+        history.append((now, used))
+    return max((int((used - old) * window / (now - at)) for at, old in history
+                if used > old and now - at >= interval), default=0)
+
+
 class MemoryGate:
     """Reserve bytes before submission, gated by both calibrated estimates and live headroom."""
 
-    LIVE_REFRESH_SECONDS = 10.0
+    LIVE_REFRESH_SECONDS = 5.0
     WARMUP_SECONDS = 30.0
-    UNCALIBRATED_WAVE_SECONDS = 120.0
+    SURGE_WINDOW_SECONDS = 120.0
     MAX_UNCALIBRATED_WIDTH = 8
     THROTTLE_LOG_SECONDS = 60.0
 
@@ -417,7 +438,15 @@ class MemoryGate:
         self.pool, self.capacity, self.sizes = pool, capacity, sizes
         self.budget = self.initial_room = self.initial_own = self.host_floor = None
         self.reserve = 0
+        self.job_limit = None
         self.own_source = None
+        self.own_history = []
+        self.history_source = None
+        self.growth_reserve = self.pool_debt = self.live_pool_rss = 0
+        self.pool_history = []
+        self.pressure = self.braked = False
+        self.class_scale = {}
+        self.tail_completions = {}
         self._set_sample(room)
         now = time.monotonic()
         self.live_checked_at = now
@@ -432,12 +461,15 @@ class MemoryGate:
         # A single giant target must not prevent representative native tasks
         # from calibrating the much larger ordinary population. Every outlier
         # is still priced with its own full target/query size and measured peak.
-        self.heavy = sorted(sizes)[(3 * len(sizes) - 1) // 4]
-        self.burst_cap = min(capacity, 4)
+        ordered = sorted(sizes)
+        self.heavy = ordered[(3 * len(sizes) - 1) // 4]
+        # Only *outliers* occupy scarce tail slots. A uniform wheat population
+        # must not all be labelled heavy merely because P90 equals the median.
+        self.tail = max(2 * ordered[(len(sizes)-1)//2] + 1, ordered[(9*len(sizes)-1)//10])
+        self.burst_cap = min(capacity, 2)
         self.burst_at = now
         self.calibrated = False
         self.observed_heavy = 0
-        self.warmup_waves = 0
         self._wake_timer = None
         self.observed_scale = self.wave_scale = 1024
         self.high_concurrency = 0
@@ -449,18 +481,28 @@ class MemoryGate:
     def _set_sample(self, sample):
         if not isinstance(sample, job_headroom.Sample):
             sample = job_headroom.Sample(sample, 'supplied', None, None, '')
+        # Completed light partitions do not bound the unfinished repeat-heavy
+        # siblings. Project their recent *job-only* net growth one wave ahead.
+        # This is temporary admission debt, never a native-RSS measurement.
+        now = time.monotonic()
+        if sample.own is not None:
+            if sample.own_source != self.history_source:
+                self.own_history.clear()
+                self.history_source = sample.own_source
+            self.growth_reserve = _growth_debt(self.own_history, now, -sample.own,
+                                               self.SURGE_WINDOW_SECONDS, self.WARMUP_SECONDS)
+        if sample.limit is not None:
+            self.job_limit = sample.limit
         self.sample = sample
-        self.live_room = sample.effective()[0]
-        if sample.bound is not None and (self.initial_room is None or sample.bound > self.initial_room):
-            self.initial_room = sample.bound
-            self.reserve = _job_reserve(sample.bound)
-            self.budget = sample.bound - self.reserve
+        if sample.bound is not None:
+            self.initial_room = max(self.initial_room or 0, sample.bound)
+            self.reserve = max(self.reserve, _job_reserve(self.job_limit or self.initial_room))
+            self.budget = max(0, self.initial_room - self.reserve)
         if sample.host is not None:
-            floor = min(16 << 30, (self.initial_room or sample.host) * 15 // 100)
+            floor = min(16 << 30, (self.job_limit or self.initial_room or sample.host) * 15 // 100)
             self.host_floor = max(self.host_floor or 0, floor)
         if sample.own is not None and self.initial_own is None:
             self.initial_own, self.own_source = sample.own, sample.own_source
-
 
     def _cancel_wake(self):
         timer = self._wake_timer
@@ -480,24 +522,66 @@ class MemoryGate:
         self._refresh_live(force=True)
         with self.lock:
             self._wake_timer = None
-            if self.failure is None and self.pending:
+            if self.failure is None and (self.running or self.pending):
                 self.dispatch()
 
     @staticmethod
     def base(size, query):
         return max(512 << 20, 32 * size + 4 * query)
 
-    def _estimate(self, base):
-        return (base * self.scale + 1023) // 1024
+    def _estimate(self, charge):
+        band = charge.size.bit_length()
+        factor = self.class_scale.get(band, 1024)
+        if not self.calibrated:
+            factor = max(factor, self.wave_scale)
+        return max(charge.pilot_reserve, self._pilot_reserve(charge), charge.peak,
+                   (charge.base * factor + 1023) // 1024)
+
+    def _pilot_reserve(self, charge):
+        # An unseen rare long target can grow long after cheap workers finish.
+        # Price only actual candidates, not an idle blanket reserve. Once
+        # admitted, siblings finishing cheaply cannot refund its pilot credit.
+        if (self.job_limit and charge.size >= self.tail and
+                self.tail_completions.get(charge.size.bit_length(), 0) < 3):
+            return self.job_limit // 3
+        return 0
+
+    def _learn(self, size, base, peak):
+        band = size.bit_length()
+        factor = (1024 * peak + base - 1) // base
+        self.class_scale[band] = max(self.class_scale.get(band, 1024), factor)
+        self.observed_scale = max(self.observed_scale, factor)
 
     def observe(self, size, query, peak):
         if peak:
-            base = self.base(size, query)
             with self.lock:
-                self.observed_scale = max(self.observed_scale, (1024 * peak + base - 1) // base)
-                if size * 2 >= self.heavy or 4 * query >= 32 * self.heavy:
+                self._learn(size, self.base(size, query), peak)
+                if size >= self.tail:
+                    band = size.bit_length()
+                    self.tail_completions[band] = self.tail_completions.get(band, 0) + 1
+                if size * 2 >= self.heavy:
                     self.observed_heavy += 1
                     self.calibrated = True
+
+    def _register(self, future, group):
+        with self.lock:
+            charge = self.running[future]
+            charge.group, charge.rss = group, 0
+            if group is None:
+                self.live_pool_rss = sum(c.rss for c in self.running.values())
+
+    def _apply_native(self, readings, now):
+        for future, group, reading in readings:
+            charge = self.running.get(future)
+            if charge is None or charge.group != group:
+                continue  # command or partition exited while the sample was read
+            charge.rss, peak = reading or (0, 0)  # unknown gets NO residual credit
+            if peak > charge.peak:
+                charge.peak = peak
+                self._learn(charge.size, charge.base, peak)
+        self.live_pool_rss = sum(c.rss for c in self.running.values())
+        self.pool_debt = _growth_debt(self.pool_history, now, self.live_pool_rss,
+                                      self.SURGE_WINDOW_SECONDS, self.WARMUP_SECONDS)
 
     def _refresh_live(self, force=False):
         now = time.monotonic()
@@ -511,9 +595,12 @@ class MemoryGate:
                 elif now - self.live_checked_at < self.LIVE_REFRESH_SECONDS:
                     return
             self.probing = True
+            groups = [(f, c.group) for f, c in self.running.items() if c.group is not None]
         sample = None
+        readings = []
         try:
             sample = mummer_memory_sample()
+            readings = [(f, g, mummer_rss.group_memory(g)) for f, g in groups]
         finally:
             with self.lock:
                 self.probing = False
@@ -521,79 +608,104 @@ class MemoryGate:
                 self.retry_at = self.live_checked_at + job_headroom.RETRY_SECONDS
                 if sample is not None:
                     self._set_sample(sample)
+                    self._apply_native(readings, self.live_checked_at)
 
     def submit(self, size, query, fn, args):
         self._refresh_live()
         future = Future()
         with self.lock:
             if self.failure is None:
-                self.pending.append((self.base(size, query), future, fn, args))
+                self.pending.append((WorkerCharge(size, self.base(size, query)), future, fn, args))
                 self.dispatch()
             else:
                 future.set_exception(self.failure)
         return future
 
+    def _wave_width(self, now):
+        if self.sample.bound is None:
+            return 1
+        # An early representative completion may open a small pilot, never a
+        # wide pool. Beyond eight, require several completions AND a full
+        # fresh wave without dangerous growth. Add at most eight workers.
+        if self.calibrated and self.burst_cap < min(4, self.capacity):
+            self.burst_cap = min(4, self.capacity)
+            self.burst_at = now
+        wide = self.burst_cap >= self.MAX_UNCALIBRATED_WIDTH
+        maximum = self.capacity if self.calibrated else min(self.capacity, self.MAX_UNCALIBRATED_WIDTH)
+        settle = self.SURGE_WINDOW_SECONDS if wide or not self.calibrated else self.WARMUP_SECONDS
+        if (self.braked or not self.pending or self.burst_cap >= maximum or len(self.running) < self.burst_cap or
+                self.live_checked_at < self.burst_at + settle):
+            return self.burst_cap
+        if wide and (self.observed_heavy < 3 or (self.history_source and self.sample.own is None) or
+                     max(self.pool_debt, self.growth_reserve) * 4 > max(0, self.sample.bound - self.reserve)):
+            return self.burst_cap
+        if (not self.calibrated and self.sample.own is not None and self.sample.own_source == self.own_source
+                and self.initial_own is not None):
+            reserved = sum(c.base for c in self.running.values())
+            growth = max(0, self.initial_own - self.sample.own)
+            self.wave_scale = max(1024, (1024 * growth + reserved - 1) // reserved)
+        self.burst_cap = min(maximum, self.burst_cap + min(8, self.burst_cap))
+        self.burst_at = now
+        return self.burst_cap
+
     def dispatch(self):
         # Called under lock. Reprice in-flight reservations and brake on live headroom.
+        if self.probing or self.failure is not None:
+            return
         now = time.monotonic()
         if self.sample.bound is None and now >= self.retry_at:
             self._set_sample(mummer_memory_sample())
             self.live_checked_at = now
             self.retry_at = now + job_headroom.RETRY_SECONDS
-        if self.sample.bound is None:
-            width = 1
-        else:
-            max_width = self.capacity if self.calibrated else min(self.capacity, self.MAX_UNCALIBRATED_WIDTH)
-            wave_wait = self.WARMUP_SECONDS if self.calibrated else self.UNCALIBRATED_WAVE_SECONDS
-            waves = max(self.observed_heavy, self.warmup_waves)
-            width = min(max_width, 2 << min(waves, 6))
-            # Allow long-running heavy partitions to unlock the next concurrency wave once
-            # all active workers have settled and a fresh post-wave live sample is in hand,
-            # while capping uncalibrated width at MAX_UNCALIBRATED_WIDTH until a real peak
-            # is observed via observe().
-            if (self.pending and self.running and width < max_width
-                    and len(self.running) >= width and self.live_room is not None):
-                latest_start = max(self.started_at.get(f, 0.0) for f in self.running)
-                if (now - latest_start >= wave_wait
-                        and self.live_checked_at >= latest_start + wave_wait):
-                    reserved_now = sum(self.running.values())
-                    if (not self.calibrated and reserved_now and self.sample.own is not None
-                            and self.sample.own_source == self.own_source and self.initial_own is not None):
-                        growth = max(0, self.initial_own - self.sample.own)
-                        self.wave_scale = max(1024, (1024 * growth + reserved_now - 1) // reserved_now)
-                    self.warmup_waves = waves + 1
-                    width = min(max_width, 2 << min(self.warmup_waves, 6))
-            # Short completed workers cannot admit an entire node in a single
-            # stale sampling interval while repeat-heavy siblings are growing.
-            if self.calibrated and width > self.burst_cap:
-                if (len(self.running) >= self.burst_cap and
-                        self.live_checked_at >= self.burst_at + self.WARMUP_SECONDS):
-                    self.burst_cap = min(self.capacity, 2 * self.burst_cap)
-                    self.burst_at = now
-                width = min(width, self.burst_cap)
-        reserved = sum(self.running.values())
-        warmup = sum(self._estimate(b) for f, b in self.running.items()
-                     if now - self.started_at.get(f, 0.0) < self.WARMUP_SECONDS)
-        live_blocked = False
+        width = self._wave_width(now)
+        reserved = sum(self._estimate(c) for c in self.running.values())
+        residual = sum(max(0, self._estimate(c) - c.rss) for c in self.running.values())
+        tail_count = sum(c.size >= self.tail for c in self.running.values())
+        bound = self.sample.bound
+        if self.running and self.sample.own is None and self.own_history and bound is not None:
+            bound = min(bound, -self.own_history[-1][1])
+        limit = self.job_limit or self.initial_room
+        if limit and (self.sample.own is not None or self.live_pool_rss):
+            used = max(limit - self.sample.own if self.sample.own is not None else 0, self.live_pool_rss)
+            self.pressure = used * 100 >= limit * (55 if self.pressure else 65)
+        debt = max(self.pool_debt, self.growth_reserve) if self.running else 0
+        climbing = bound is not None and debt * 4 > max(0, bound - self.reserve)
+        lost_own = self.history_source is not None and self.sample.own is None
+        self.braked = self.pressure or climbing or lost_own
+        if self.braked:
+            # Do not keep a permit for a formerly full node. As workers drain,
+            # ratchet down: release from the brake must itself be a paced ramp.
+            ceiling = max(2, len(self.running)) + (0 if self.pressure else 8)
+            if self.pressure or ceiling < self.burst_cap:
+                self.burst_cap = min(self.burst_cap, ceiling)
+                self.burst_at = now
+            width = min(width, self.burst_cap)
         while self.pending and len(self.running) < width:
-            live_blocked = False
-            for i, (base, future, fn, args) in enumerate(self.pending):
-                if self.running and self.budget is not None and (reserved + base) * self.scale > self.budget * 1024:
+            paused = self.running and self.braked
+            for i, (charge, future, fn, args) in enumerate(() if paused else self.pending):
+                est = self._estimate(charge)
+                if self.running and ((charge.size >= self.tail and tail_count >= 2) or
+                        (self.budget is not None and reserved + est > self.budget)):
                     continue
-                est = self._estimate(base)
-                if ((self.sample.bound is not None and self.sample.bound - warmup - est < self.reserve)
-                        or (self.sample.host is not None and self.sample.host - warmup - est < self.host_floor)):
-                    live_blocked = True
+                # Nothing can finish to disprove a band extrapolation larger
+                # than the entire pool budget. Allow one pilot, never a second,
+                # and never waive the actual job/host floors.
+                solo_probe = (not self.running and self.budget is not None and est > self.budget
+                              and est > max(charge.base, self._pilot_reserve(charge)))
+                needed = residual + debt + (0 if solo_probe else est)
+                if ((bound is not None and bound - needed < self.reserve)
+                        or (self.sample.host is not None and self.sample.host - needed < self.host_floor)):
                     continue
                 break
             else:
-                if live_blocked and now - self.last_throttle_log >= self.THROTTLE_LOG_SECONDS:
+                if now - self.last_throttle_log >= self.THROTTLE_LOG_SECONDS:
                     self.last_throttle_log = now
                     print(
                         f"LGZ MUMmer memory gate: throttling dispatch "
                         f"(running={len(self.running)} pending={len(self.pending)} "
                         f"job_avail_gib={_gib(self.sample.bound)} host_avail_gib={_gib(self.sample.host)} "
-                        f"warmup_gib={warmup / 2**30:.2f} "
+                        f"residual_gib={_gib(residual)} pool_rss_gib={_gib(self.live_pool_rss)} "
+                        f"growth_reserve_gib={_gib(debt)} soft_brake={self.braked} "
                         f"reserve_gib={self.reserve / 2**30:.2f} "
                         f"scale={self.scale / 1024:.2f}x)",
                         flush=True,
@@ -602,10 +714,12 @@ class MemoryGate:
             self.pending.pop(i)
             if not future.set_running_or_notify_cancel():
                 continue
-            self.running[future] = base
+            charge.pilot_reserve = self._pilot_reserve(charge)
+            self.running[future] = charge
             self.started_at[future] = now
-            reserved += base
-            warmup += self._estimate(base)
+            reserved += est
+            residual += est
+            tail_count += charge.size >= self.tail
             self.pool.submit(self.run, future, fn, args)
         if len(self.running) > self.high_concurrency:
             self.high_concurrency = len(self.running)
@@ -615,20 +729,13 @@ class MemoryGate:
                 print(f"LGZ MUMmer admission: in_flight={self.high_concurrency} scale={self.scale/1024:.2f}x "
                       f"calibrated={self.calibrated} job_avail_gib={_gib(self.sample.bound)} "
                       f"host_avail_gib={_gib(self.sample.host)}", flush=True)
-        if not self.pending:
+        if self.running or self.pending:
+            self._arm_wake(self.LIVE_REFRESH_SECONDS if self.sample.bound is not None else job_headroom.RETRY_SECONDS)
+        else:
             self._cancel_wake()
-        elif live_blocked and not self.running:
-            self._arm_wake(self.LIVE_REFRESH_SECONDS)
-        elif self.budget is not None and self.running:
-            max_width = self.capacity if self.calibrated else min(self.capacity, self.MAX_UNCALIBRATED_WIDTH)
-            wave_wait = self.WARMUP_SECONDS if self.calibrated else self.UNCALIBRATED_WAVE_SECONDS
-            if len(self.running) >= width and width < max_width:
-                latest_start = max(self.started_at.get(f, 0.0) for f in self.running)
-                self._arm_wake(max(0.05, (latest_start + wave_wait) - now + 0.05))
-            elif live_blocked:
-                self._arm_wake(max(0.05, self.LIVE_REFRESH_SECONDS))
 
     def run(self, future, fn, args):
+        token = active_group_observer.set(partial(self._register, future))
         try:
             result = fn(*args)
         except BaseException as exc:
@@ -643,9 +750,11 @@ class MemoryGate:
         else:
             future.set_result(result)
         finally:
+            active_group_observer.reset(token)
             self._refresh_live()
             with self.lock:
                 self.running.pop(future, None)
+                self.live_pool_rss = sum(c.rss for c in self.running.values())
                 self.started_at.pop(future, None)
                 self.dispatch()
 

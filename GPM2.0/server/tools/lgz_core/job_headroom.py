@@ -11,13 +11,13 @@ from . import q0_regional_execution as resources
 RETRY_SECONDS = 30
 
 
-def scheduler_headroom():
+def _scheduler_sample():
     probe = os.environ.get('GPM_JOB_MEMORY_PROBE')
     try:
         if probe and os.path.isabs(probe):
             raw = subprocess.check_output([probe], timeout=5, stderr=subprocess.DEVNULL).strip()
             if raw.isdigit() and len(raw) <= 20:
-                return int(raw), 'launcher'
+                return int(raw), 'launcher', None
         else:
             job_id = resources._donau_job_id(Path('/proc'))
             if job_id:
@@ -27,10 +27,15 @@ def scheduler_headroom():
                 usage, = job['resGroups'][0]['nodeResUsages']
                 used = int(usage['memReal'])
                 if used > 0 and usage['execNode'] == job['taskExecNodes']:
-                    return max(0, limit - (used << 20)), 'donau'
+                    return max(0, limit - (used << 20)), 'donau', limit
     except (OSError, TypeError, ValueError, KeyError, subprocess.SubprocessError):
         pass
-    return None, 'launcher_unavailable' if probe else 'scheduler_unavailable'
+    return None, 'launcher_unavailable' if probe else 'scheduler_unavailable', None
+
+
+def scheduler_headroom(*, include_limit=False):
+    row = _scheduler_sample()
+    return row if include_limit else row[:2]
 
 
 class Sample(NamedTuple):
@@ -41,6 +46,8 @@ class Sample(NamedTuple):
     host: int | None
     own: int | None
     own_source: str
+    # Verified total allocation, not additional available bytes.
+    limit: int | None = None
 
     def effective(self):
         if self.bound is not None and self.host is not None and self.host < self.bound:
@@ -50,11 +57,11 @@ class Sample(NamedTuple):
 
 def sample(envelopes, reason):
     limits = [(r['available_bytes'], r['source']) for r in envelopes]
-    room, source = scheduler_headroom()
+    room, source, *limit = scheduler_headroom(include_limit=True)
     if room is not None:
         limits.append((room, source))
     bound, kind = min(limits) if limits else (None, source if source == 'launcher_unavailable' else reason or source)
-    return Sample(bound, kind, host_available(), room, source)
+    return Sample(bound, kind, host_available(), room, source, limit[0] if limit else None)
 
 
 def live_headroom(envelopes, reason):

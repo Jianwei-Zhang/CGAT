@@ -9,6 +9,40 @@ import subprocess
 import sys
 
 
+def group_memory(group, proc='/proc'):
+    """RSS/HWM in bytes of this supervisor's direct native child, or unknown.
+
+    Use only the registered session leader's child list, never a node-wide PID
+    scan. Pin the child's proc directory across the stat and status reads so a
+    PID reuse cannot splice two processes' evidence together.
+    """
+    try:
+        leader = os.open(f'{proc}/{group}', os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with os.fdopen(os.open('stat', os.O_RDONLY, dir_fd=leader), 'rb') as stat:
+                fields = stat.read().rsplit(b')', 1)[1].split()
+                if tuple(map(int, fields[1:4])) != (os.getpid(), group, group):
+                    return None
+            with os.fdopen(os.open(f'task/{group}/children', os.O_RDONLY, dir_fd=leader), 'rb') as children:
+                pid, = map(int, children.read().split())
+        finally:
+            os.close(leader)
+        fd = os.open(f'{proc}/{pid}', os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with os.fdopen(os.open('stat', os.O_RDONLY, dir_fd=fd), 'rb') as stat:
+                fields = stat.read().rsplit(b')', 1)[1].split()
+                if tuple(map(int, fields[1:4])) != (group, group, group):
+                    return None
+            with os.fdopen(os.open('status', os.O_RDONLY, dir_fd=fd), 'rb') as status:
+                sizes = {k: int(v) * 1024 for k, v, unit in
+                         (line.split() for line in status if line.startswith((b'VmRSS:', b'VmHWM:')))
+                         if unit == b'kB'}
+            return sizes[b'VmRSS:'], sizes[b'VmHWM:']
+        finally:
+            os.close(fd)
+    except (OSError, KeyError, IndexError, ValueError):  # Not spawned, exited, or /proc restricted.
+        return None
+
 def main():
     fd = int(sys.argv[1])
     child = None

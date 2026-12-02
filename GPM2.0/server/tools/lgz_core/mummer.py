@@ -7,10 +7,15 @@ import shlex
 import signal
 import tempfile
 import subprocess
+from contextvars import ContextVar
 from pathlib import Path
 from threading import Event
 
 from .common import fail
+
+# Bound only inside a MemoryGate worker. Other run_logged callers need no meter.
+active_group_observer = ContextVar('mummer_active_group_observer', default=None)
+
 
 def command_identity(identity: dict[str, str]) -> dict[str, str]:
     return {
@@ -100,7 +105,10 @@ def run_logged(
                     [sys.executable, '-I', '-S', str(Path(__file__).with_name('mummer_rss.py')),
                      str(meter.fileno()), *command], cwd=cwd, stdout=stdout_handle,
                     stderr=stderr_handle, pass_fds=(meter.fileno(),), start_new_session=True)
+                observer = active_group_observer.get()
                 try:
+                    if observer is not None:
+                        observer(worker.pid)
                     while worker.poll() is None:
                         if cancel_event is None:
                             worker.wait()
@@ -122,6 +130,9 @@ def run_logged(
                         pass
                     worker.wait()
                     raise
+                finally:
+                    if observer is not None:
+                        observer(None)
         process = subprocess.Popen(
             command, cwd=cwd, stdout=stdout_handle, stderr=stderr_handle
         )
