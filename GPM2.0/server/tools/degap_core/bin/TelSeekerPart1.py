@@ -118,6 +118,45 @@ def _exact_units(patterns, width):
     return re.compile('|'.join(re.escape(p) for p in sorted(patterns) if len(p) == width) or '(?!)')
 
 
+@lru_cache(maxsize=64)
+def _one_mismatch_units(patterns, width):
+    # One wildcard describes the entire exact Hamming-1 neighbourhood,
+    # including ambiguous bases. All alternatives consume exactly one unit.
+    variants = {re.escape(p[:i]) + '(?s:.)' + re.escape(p[i+1:])
+                for p in patterns for i in range(width)}
+    return re.compile('|'.join(sorted(variants)) or '(?!)')
+
+
+@lru_cache(maxsize=64)
+def _screen_words(patterns, width, mismatch):
+    """Each admissible non-overlapping unit contains at least one screen word."""
+    q = width // 2
+    if mismatch:
+        # At most one of these two disjoint exact halves can be damaged.
+        return tuple(sorted({w for p in patterns for w in (p[:q], p[q:])}))
+    choices = {p: {p[i:i+q] for i in range(width-q+1)} for p in patterns}
+    words = []
+    while choices:
+        word = min(set.union(*choices.values()), key=lambda w: (-sum(w in v for v in choices.values()), w))
+        words.append(word)
+        choices = {p:v for p,v in choices.items() if word not in v}
+    return tuple(words)
+
+
+def _cannot_pass(left, right, motif, repeats, ratio, mismatch):
+    # This is a pass/fail upper bound ONLY. Never substitute it for exact
+    # counts in classify_read_by_terminal_telomere or the second filter.
+    width = len(motif)
+    if not (2 <= width <= 12 and mismatch in (0, 1) and repeats > 0 and 0 < ratio <= 1):
+        return False
+    threshold = math.ceil(repeats * ratio)
+    for pats in _strand_patterns(motif):
+        words = _screen_words(pats, width, mismatch)
+        if any(sum(term.count(w) for w in words) >= threshold for term in (left, right)):
+            return False
+    return True
+
+
 def count_terminal_telomere_hits(sequence: str, patterns: set,
                                  motif_length: int, mismatch: int = 0) -> int:
     """
@@ -132,6 +171,9 @@ def count_terminal_telomere_hits(sequence: str, patterns: set,
     seq_str = (sequence or "").upper()
     if mismatch == 0:
         return sum(1 for _ in _exact_units(frozenset(patterns), motif_length).finditer(seq_str))
+    if mismatch == 1 and motif_length <= 12 and all(len(p) == motif_length for p in patterns):
+        regex = _one_mismatch_units(frozenset(patterns), motif_length)
+        return sum(1 for _ in regex.finditer(seq_str))
     hits = 0
     pos = 0
     while pos + motif_length <= len(seq_str):
@@ -243,8 +285,12 @@ def scan_shard(source, directory, motif, tel_n, tel_r, tel_mm):
     total = left = right = both = 0
     with (directory / ('left_' + name)).open('w') as left_out, (directory / ('right_' + name)).open('w') as right_out:
         for record in SeqIO.parse(source, 'fasta'):
-            result = classify_read_by_terminal_telomere(str(record.seq), motif, tel_n, tel_r, tel_mm)
             total += 1
+            width = tel_n * len(motif)
+            if _cannot_pass(str(record.seq[:width]).upper(), str(record.seq[-width:]).upper(),
+                            motif.upper(), tel_n, tel_r, tel_mm):
+                continue
+            result = classify_read_by_terminal_telomere(str(record.seq), motif, tel_n, tel_r, tel_mm)
             if result['left_pass']:
                 SeqIO.write(record, left_out, 'fasta')
                 left += 1

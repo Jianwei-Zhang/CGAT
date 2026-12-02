@@ -9,7 +9,7 @@ import subprocess
 import shutil
 from pathlib import Path
 from typing import List, Tuple, Optional, Dict
-from multiprocessing import Pool, Manager
+from multiprocessing import Pool, Value
 from Bio import SeqIO
 
 
@@ -472,7 +472,7 @@ class ConnectionChecker:
             return False
 
 
-def check_single_chr_end(chr_end: str, work_path: Path, edge: int = 500) -> Dict:
+def check_single_chr_end(chr_end: str, work_path: Path, edge: int = 500, threads: int = 1) -> Dict:
     """
     Check direct connection for a single chromosome end (seed vs all telomeric reads).
     This function is designed to be called in parallel.
@@ -525,7 +525,7 @@ def check_single_chr_end(chr_end: str, work_path: Path, edge: int = 500) -> Dict
         check_dir.mkdir(parents=True, exist_ok=True)
         
         checker = TelomereExtensionChecker(
-            edge=edge, cache_directory=work_path / "telomere-alignments",
+            edge=edge, threads=threads, cache_directory=work_path / "telomere-alignments",
             shared_directory=work_path.parent / ".telomere-target-cache")
         try:
             connection = checker.check_with_telo_reads(seed_file, telo_reads_file, check_dir, end_type, 0)
@@ -572,11 +572,50 @@ def check_single_chr_end(chr_end: str, work_path: Path, edge: int = 500) -> Dict
         return result
 
 
+def stage_budget(work, threads, ends):
+    workers = max(1, min(work, len(ends)))
+    return workers, max(1, work * threads // workers)
+
+
+# Initialized only inside an endpoint pool process. Remaining includes queued
+# ends: a slot cannot lend its CPUs while another end can still claim them.
+_stage_grant = None
+
+
+def _init_grant(remaining, slots, total):
+    global _stage_grant
+    _stage_grant = remaining, slots, total
+
+
+def _current_threads(default):
+    if _stage_grant is None:
+        return default
+    remaining, slots, total = _stage_grant
+    return max(1, total // max(1, min(slots, remaining.value)))
+
+
+def _run_end(fn, args):
+    try:
+        return fn(*args)
+    finally:
+        remaining = _stage_grant[0]
+        with remaining.get_lock():
+            remaining.value -= 1
+
+
+def _map_ends(fn, args, slots, total):
+    if slots == 1 or len(args) <= 1:
+        return [fn(*a) for a in args]
+    remaining = Value('i', len(args))
+    with Pool(processes=slots, initializer=_init_grant, initargs=(remaining, slots, total)) as pool:
+        return pool.starmap(_run_end, [(fn, a) for a in args], chunksize=1)
+
+
 class DirectConnectionChecker:
     """Performs direct connection checking for all chromosome ends in parallel."""
     
     def __init__(self, work_base_dir: Path, chr_ends: List[str], work_paths: Dict[str, Path],
-                 max_workers: int = 4, edge: int = 500):
+                 max_workers: int = 4, edge: int = 500, threads: int = 1, total_cpus=None):
         """
         Initialize direct connection checker.
         
@@ -589,6 +628,8 @@ class DirectConnectionChecker:
         """
         self.work_base_dir = work_base_dir
         self.chr_ends = chr_ends
+        self.threads = threads
+        self.total_cpus = total_cpus or max_workers * threads
         self.work_paths = work_paths
         self.max_workers = max_workers
         self.edge = edge
@@ -608,20 +649,10 @@ class DirectConnectionChecker:
         check_args = []
         for chr_end in self.chr_ends:
             work_path = self.work_paths[chr_end]
-            check_args.append((chr_end, work_path, self.edge))
+            check_args.append((chr_end, work_path, self.edge, self.threads))
         
-        # Run checks in parallel
-        if self.max_workers == 1:
-            # Serial processing
-            results = []
-            for args in check_args:
-                result = check_single_chr_end(*args)
-                results.append(result)
-        else:
-            # Parallel processing
-            with Pool(processes=self.max_workers) as pool:
-                results = pool.starmap(check_single_chr_end, check_args)
-        
+        results = _map_ends(check_single_chr_end, check_args, self.max_workers, self.total_cpus)
+
         # Store results
         for result in results:
             self.results[result['chr_end']] = result
@@ -1016,7 +1047,7 @@ class TelomereExtender:
 
         # Initialize checker
         self.extension_checker = TelomereExtensionChecker(
-            edge=edge, min_alignment_length=10000, min_identity=80.0,
+            edge=edge, min_alignment_length=10000, min_identity=80.0, threads=threads,
             cache_directory=self.work_path / "telomere-alignments",
             shared_directory=self.work_path.parent / ".telomere-target-cache")
 
@@ -1035,6 +1066,10 @@ class TelomereExtender:
             kmer_filter=kmer_filter
         )
     
+    def refresh_round_threads(self):
+        # SingleRound takes a fresh copy of this base for each new round.
+        self.base.thread = _current_threads(self.threads)
+
     def run_extension(self) -> Dict:
         """Run one real endpoint through shared rounds, budgets and checkpoints."""
         from FamilyTelomere import run_telomere
@@ -1213,12 +1248,13 @@ class TelomereExtensionChecker:
     """
     
     def __init__(self, edge=500, min_alignment_length=10000, min_identity=80.0,
-                 *, cache_directory=None, shared_directory=None):
+                 *, cache_directory=None, shared_directory=None, threads=1):
         self.edge = edge
         self.min_alignment_length = min_alignment_length
         self.min_identity = min_identity
         self.cache_directory = Path(cache_directory) if cache_directory is not None else None
         self.shared_directory = Path(shared_directory) if shared_directory is not None else None
+        self.threads = threads
         self.targets = None
         self.last_diagnostics = {}
 
@@ -1235,7 +1271,9 @@ class TelomereExtensionChecker:
         shared = self.shared_directory or check_dir.parent / ".telomere-target-cache"
         if self.targets is None:
             self.targets = TelomereTargets(telo_reads_file, shared, cache, edge=self.edge,
-                minimum_length=self.min_alignment_length, minimum_identity=self.min_identity)
+                minimum_length=self.min_alignment_length, minimum_identity=self.min_identity,
+                threads=_stage_grant[2] if _stage_grant else self.threads,
+                available_threads=(lambda: _current_threads(self.threads)) if _stage_grant else None)
         if Path(telo_reads_file).resolve() != self.targets.index.pool:
             raise ValueError("Telomere checker target pool changed; use a new checker")
         result = publish_check(self.targets, extended_seq_file, end_type, check_dir, round_num)
@@ -1647,7 +1685,7 @@ def extend_single_chr_end(chr_end: str, work_path: Path, out_dir: Path,
         marker = direct_dir / 'telomere-check.json'
         if marker.is_file():
             verifier = TelomereExtensionChecker(
-                edge=edge, cache_directory=work_path / "telomere-alignments",
+                edge=edge, threads=threads, cache_directory=work_path / "telomere-alignments",
                 shared_directory=work_path.parent / ".telomere-target-cache")
             try:
                 connection = verifier.check_with_telo_reads(seed_file,telo_reads_file,direct_dir,end_type,0)
@@ -1755,7 +1793,7 @@ class ParallelExtensionManager:
                  original_ont: Optional[str] = None,
                  kmer_filter: bool = False,
                  motif: Optional[str] = None,
-                 terminal_telomere_min_bp: int = 500):
+                 terminal_telomere_min_bp: int = 500, total_cpus=None):
         self.chr_ends = chr_ends
         self.work_paths = work_paths
         self.out_dir = out_dir
@@ -1763,6 +1801,7 @@ class ParallelExtensionManager:
         self.kmer_size = kmer_size
         self.threads = threads
         self.edge = edge
+        self.total_cpus = total_cpus or max_workers * threads
         self.max_workers = max_workers
         self.max_rounds = max_rounds
         self.max_extension_length = max_extension_length
@@ -1804,18 +1843,8 @@ class ParallelExtensionManager:
                 self.terminal_telomere_min_bp
             ))
         
-        # Execute in parallel
-        if self.max_workers == 1:
-            # Serial execution
-            results = []
-            for args in extension_args:
-                result = extend_single_chr_end(*args)
-                results.append(result)
-        else:
-            # Parallel execution
-            with Pool(processes=self.max_workers) as pool:
-                results = pool.starmap(extend_single_chr_end, extension_args)
-        
+        results = _map_ends(extend_single_chr_end, extension_args, self.max_workers, self.total_cpus)
+
         # Collect results
         for result in results:
             self.results[result['chr_end']] = result
@@ -1947,11 +1976,12 @@ def main():
     
     # Step 2: Run direct connection checking
     logger.info("Stage 2: Running direct connection checks...")
+    workers, per_end = stage_budget(args.work, args.threads, builder.chr_ends)
     checker = DirectConnectionChecker(
         work_base_dir=builder.work_base_dir,
         chr_ends=builder.chr_ends,
         work_paths=builder.work_paths,
-        max_workers=args.work,
+        max_workers=workers, threads=per_end, total_cpus=args.work * args.threads,
         edge=args.edge
     )
     results = checker.run_checks()
@@ -1967,15 +1997,16 @@ def main():
         logger.info("  All chromosome ends connected in Round0; skipping GapFiller extension.")
         return
 
+    workers, per_end = stage_budget(args.work, args.threads, extension_chr_ends)
     ext_manager = ParallelExtensionManager(
         chr_ends=extension_chr_ends,
         work_paths=builder.work_paths,
         out_dir=Path(args.out),
         kmer_num=args.kmer_num,
         kmer_size=args.kmer_size,
-        threads=args.threads,
+        threads=per_end,
         edge=args.edge,
-        max_workers=args.work,
+        max_workers=workers, total_cpus=args.work * args.threads,
         max_rounds=args.max_rounds,
         max_extension_length=args.max_extension_length,
         original_hifi=args.hifi,

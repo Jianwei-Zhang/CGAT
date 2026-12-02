@@ -13,6 +13,13 @@ import Bio
 from Bio import SeqIO
 from collections import defaultdict
 
+# Keep the longest FASTA record, not the first two physical lines of seqkit's
+# wrapped output. Drain the sort so that pipefail reports genuine tool errors.
+TOP_READ_COMMAND = ("    set -o pipefail\n"
+                    "    seqkit sort -l -r -w 0 \"$TEMP_OUT\" | "
+                    "awk '/^>/{n++} n==1' > \"$TOP1_OUT\"\n")
+
+
 class FindExtensionReads(object):
 	def __init__(self,roundInput,lastRoundUsedReads,usedReads,kmer_size=41,kmer_num=300,out=None):
 		# Import required modules
@@ -1625,10 +1632,7 @@ class FindExtensionReads(object):
 				f.write("rg -f \"$KMER_FILE\" -F -B 1 -N -I \"$PART_FILE\" | grep -v '^--$' > \"$TEMP_OUT\" || true\n")
 			f.write("if [ -s \"$TEMP_OUT\" ]; then\n")
 			f.write("    cp \"$TEMP_OUT\" \"$RG_OUT\"\n")
-			if self.strict_tools:
-				f.write('    set -o pipefail\n    seqkit sort -l -r "$TEMP_OUT" | awk \'NR <= 2\' > "$TOP1_OUT"\n')
-			else:
-				f.write("    seqkit sort -l -r \"$TEMP_OUT\" | head -n 2 > \"$TOP1_OUT\"\n")
+			f.write(TOP_READ_COMMAND)
 			f.write("    rm \"$TEMP_OUT\"\n")
 			f.write("else\n")
 			f.write("    touch \"$RG_OUT\"\n")

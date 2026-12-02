@@ -2,7 +2,8 @@
 
 The exact sampled-seed index is an admissibility filter, not an approximate
 nearest-neighbour/top-N search. Every locally unique, complex query 21-mer is
-looked up. All retrieved records enter one multi-query MUMmer comparison.
+used to preserve legacy retrieval. Native batches keep full context unless a
+terminal-window certificate proves a crop cannot change the decision.
 """
 import csv
 import fcntl
@@ -15,14 +16,18 @@ import sqlite3
 import subprocess
 import tempfile
 from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+
+import numpy as np
 from functools import lru_cache
+from itertools import groupby
 
 from Bio import SeqIO
 from ExtensionFamilies import atomic_json, fingerprint, read_json
 from FamilyTools import content_hash
 from FamilyOverlap import MummerOverlap
 
-POLICY = {"version": "telomere-targets-v1", "k": 21, "stride": 20,
+POLICY = {"version": "telomere-targets-v2-certified-window", "k": 21, "stride": 20,
           "anchor_span": 500, "anchor_seeds": 3, "min_support": 2,
           "support_bases": 200, "support_identity": 80.0, "projection_limit": 1000,
           "batch_records":256, "batch_bases":8*1024*1024, "anchor_grid":50,
@@ -60,6 +65,142 @@ def query_seeds(sequence):
         else:
             keys[code] = pos
     return keys
+
+
+def terminal_window(n, length, end, edge, identity):
+    # IDY is printed to two decimals. Above 50.01%, the alignment columns
+    # (hence ref span) cannot exceed twice the read length: every match uses
+    # a query base. At permissive thresholds use the entire reference.
+    width = min(n, edge + 2*length + 2000) if identity >= 50.01 else n
+    return (0, width) if end == 'L' else (n-width, n)
+
+
+_BASES = bytes('ACGT'.find(chr(i)) % 4 for i in range(256))
+
+
+_RC = str.maketrans('ACGT', 'TGCA')
+
+
+@lru_cache(maxsize=8)
+def _known_extension_limit(executable, digest):
+    version = subprocess.run([executable, '--version'], capture_output=True, text=True)
+    return 10000 if version.returncode == 0 and (version.stdout+version.stderr).strip() == '4.0.1' else None
+
+
+class CropCertificate:
+    """Sufficient (not necessary) proof that a MUMmer 4.0.1 crop is inert.
+
+    postnuc.cc caps extension at MAX_ALIGNMENT_LENGTH=10000; cluster target
+    selection also takes min(distance to reference end, distance to query end).
+    Keep both guards. Fail closed for other tools, ambiguous input or large
+    auxiliary maps. Do NOT use complexity-filtered or unique words here.
+    """
+    def __init__(self, ref, end, limit):
+        self.end, self.limit = end, limit
+        self.extreme = None
+        if limit and len(ref) <= 2000000 and not set(ref).difference('ACGT'):
+            # The occurrence closest to the discarded flank suffices.
+            order = range(len(ref)-20)
+            if end == 'R': order = reversed(order)
+            self.extreme = {ref[i:i+21]:i for i in order}
+
+    def permits(self, batch, lo, hi):
+        if self.extreme is None:
+            return False
+        for row, seq in batch:  # all legacy competitors, on BOTH orientations
+            if set(seq).difference('ACGT'):
+                return False
+            guard = max(self.limit, len(seq)) + 40
+            for strand in (seq, seq.translate(_RC)[::-1]):
+                for i in range(0, len(seq)-20, 20):
+                    pos = self.extreme.get(strand[i:i+21])
+                    if pos is not None and (pos >= hi-guard if self.end=='L' else pos <= lo+guard):
+                        return False
+        # Every exact seed of length >=40 contains a read-stride-20 word of
+        # length 21. Thus no seed or competing occurrence can touch the cut,
+        # and native extension cannot even inspect the artificial boundary.
+        return True
+
+
+def lift_delta(source, dest, full_fasta, pool, offset, width, length):
+    """Restore original coordinates *before* the global delta-filter -m LIS."""
+    with source.open() as inp, dest.open('w') as out:
+        inp.readline()
+        if inp.readline().strip() != 'NUCMER': raise ValueError('Invalid window delta header')
+        out.write(f'{full_fasta} {pool}\nNUCMER\n')
+        for line in inp:
+            fields = line.split()
+            if line.startswith('>'):
+                if len(fields)!=4 or fields[0]!='>chromosome' or int(fields[2])!=width:
+                    raise ValueError('Invalid window delta sequence dimensions')
+                fields[2] = str(length)
+            elif len(fields)==7:
+                for i in (0,1):
+                    pos = int(fields[i])
+                    if not 1<=pos<=width: raise ValueError('Out-of-window delta block')
+                    fields[i] = str(offset+pos)
+            else:
+                out.write(line); continue
+            out.write(' '.join(fields)+'\n')
+
+
+class ReachableGrid:
+    """Necessary, not sufficient: unique full-reference anchor words on the
+    same reference grid used by _eligible, at *any* read offset. An 8-mer
+    lookup shortlists offsets in C; full word equality decides membership.
+    """
+    def __init__(self, reference, keys, window):
+        lo, hi = window
+        self.positions = {reference[pos:pos+POLICY['k']]:pos for pos in keys.values()
+                          if lo <= pos < hi and pos % POLICY['anchor_grid'] == 0}
+        self.prefix = np.zeros(65536, dtype=bool)
+        for word in self.positions:
+            self.prefix[int(word[:8].translate(_TRANS), 4)] = True
+
+    def matches(self, seq, lo, hi):
+        k = POLICY['k']
+        if not self.positions or len(seq) < k:
+            return
+        a = np.frombuffer(seq.encode('ascii').translate(_BASES), dtype=np.uint8).astype(np.uint16)
+        for j in (1, 2, 4):
+            a = (a[:-j] << (2*j)) | a[j:]
+        for i in np.flatnonzero(self.prefix[a[:len(seq)-k+1]]):
+            pos = self.positions.get(seq[i:i+k])
+            if pos is not None and lo <= pos < hi:
+                yield pos, int(i)
+
+    def possible(self, seq, lo, hi):
+        hits = set()
+        for pos, _ in self.matches(seq, lo, hi):
+            hits.add(pos)
+            if len(hits) >= POLICY['anchor_seeds'] and max(hits)-min(hits)+POLICY['k'] >= POLICY['anchor_span']:
+                return True
+        return False
+
+    def compatible_diagonal(self, seq, window, n, end, edge, min_length):
+        # All _eligible grid anchors in ONE block share d=(s2-1)-(s1-1).
+        # Overestimate its permissible interval for each occurrence; never
+        # assume uniform indels, monotonic read offsets, or seed-index phase.
+        lo, hi = window
+        low, high = ((-edge, len(seq)-min_length) if end == 'L' else
+                     (-(n-min_length), edge-lo))
+        events = []
+        for pos, q in self.matches(seq, lo, hi):
+            tolerance = max(edge, (pos-lo+4)//5)
+            a, b = max(low, q-pos-tolerance), min(high, q-pos+tolerance)
+            if a <= b:
+                events.extend(((a, pos, 1), (b+1, pos, -1)))
+                if len(events) > 8192:
+                    return True  # inconclusive is never a rejection
+        active = Counter()
+        # Group ties: a closed integer interval ends immediately before b+1.
+        for _, group in groupby(sorted(events), key=lambda row: row[0]):
+            for _, pos, change in group:
+                active[pos] += change
+                if not active[pos]: del active[pos]
+            if len(active) >= POLICY['anchor_seeds'] and max(active)-min(active)+POLICY['k'] >= POLICY['anchor_span']:
+                return True
+        return False
 
 
 def prefix_projection(reference, query, *, unique=True):
@@ -186,6 +327,43 @@ class TargetIndex:
             numbers.update(row[0] for row in self.db.execute(statement, chunk))
         return sorted(numbers)
 
+    def plan(self, ref, keys, end, edge, identity, min_length):
+        """Recover the exact legacy batch membership as well as safe survivors.
+
+        Only reachable postings are queried. A legacy sampled hit can be far
+        away while the genuine terminal grid anchors are off the sampling phase;
+        rescue those cases from the immutable reads, not from an approximate index.
+        """
+        if not keys:
+            return [], set(), None
+        n = len(ref)
+        shortest, longest = self.db.execute('SELECT min(length), max(length) FROM reads').fetchone()
+        if shortest is None:
+            return [], set(), None
+        if terminal_window(n, shortest, end, edge, identity) == (0, n):
+            numbers = self.candidates(keys)
+            return numbers, set(numbers), None
+        lo, hi = terminal_window(n, longest, end, edge, identity)
+        reachable = [(code, pos if end=='L' else n-1-pos) for code,pos in keys.items() if lo<=pos<hi]
+        near = set()
+        for i in range(0, len(reachable), 350):
+            chunk = reachable[i:i+350]
+            sql = ('WITH w(code,d) AS (VALUES '+','.join(['(?,?)']*len(chunk))+') '
+                   'SELECT DISTINCT s.number FROM w JOIN seeds s ON w.code=s.code '
+                   'JOIN reads r ON r.number=s.number WHERE w.d < ?+2*r.length')
+            near.update(row[0] for row in self.db.execute(sql, [v for pair in chunk for v in pair]+[edge+2000]))
+        words = {ref[p:p+POLICY['k']] for p in keys.values()}
+        grid = ReachableGrid(ref, keys, (lo, hi)); numbers = []; possible = set()
+        for number, offset, length in self.db.execute('SELECT number,offset,length FROM reads ORDER BY number'):
+            self.fasta.seek(offset); seq = self.fasta.read(length).decode()
+            if number not in near and not any(seq[p:p+POLICY['k']] in words
+                    for p in range(0, length-POLICY['k']+1, POLICY['stride'])):
+                continue  # would not have entered any legacy batch
+            numbers.append(number)
+            if length >= min_length and grid.possible(seq, *terminal_window(n, length, end, edge, identity)):
+                possible.add(number)
+        return numbers, possible, grid
+
     def metadata(self, number):
         row = self.db.execute("SELECT * FROM reads WHERE number=?", (number,)).fetchone()
         if row is None:
@@ -197,17 +375,17 @@ class TargetIndex:
         self.fasta.seek(row["offset"])
         return row,self.fasta.read(row["length"]).decode()
 
-    def batches(self, numbers):
-        batch,bases = [],0
+    def batch_plan(self, numbers):
+        """Stable numeric batch IDs without materializing the entire FASTA."""
+        lengths = dict(self.db.execute('SELECT number,length FROM reads'))
+        plan, batch, bases = [], [], 0
         for number in numbers:
-            record,sequence = self.record(number)
-            if batch and (len(batch)>=POLICY["batch_records"] or bases+len(sequence)>POLICY["batch_bases"]):
-                yield batch
-                batch,bases = [],0
-            batch.append((record,sequence))
-            bases += len(sequence)
-        if batch:
-            yield batch
+            length = lengths[number]
+            if batch and (len(batch) >= POLICY['batch_records'] or bases+length > POLICY['batch_bases']):
+                plan.append(batch); batch, bases = [], 0
+            batch.append(number); bases += length
+        if batch: plan.append(batch)
+        return plan
 
 
 def alignment_rank(item):
@@ -302,19 +480,25 @@ def nucmer_thread_options(executable, executable_hash):
 
 class TelomereTargets:
     def __init__(self, pool, shared_directory, cache_directory, *, edge=500,
-                 minimum_length=10000, minimum_identity=80.0):
+                 minimum_length=10000, minimum_identity=80.0, threads=1, available_threads=None):
         if type(minimum_length) is not int or minimum_length <= 0:
             raise ValueError("Minimum telomere overlap must be a positive integer")
         if not math.isfinite(minimum_identity) or not 0 <= minimum_identity <= 100:
             raise ValueError("Invalid minimum telomere identity")
         if type(edge) is not int or edge < 0:
             raise ValueError("Invalid telomere edge tolerance")
+        if type(threads) is not int or threads < 1:
+            raise ValueError("Telomere batch threads must be positive")
+        self.threads = threads
+        self.available_threads = available_threads
         self.index = TargetIndex(pool, shared_directory)
         self.edge, self.minimum_length, self.minimum_identity = edge, minimum_length, minimum_identity
         self.directory = Path(cache_directory).resolve()
         self.aligner = MummerOverlap(self.directory, edge)
         self.thread_options = nucmer_thread_options(self.aligner.tools["nucmer"],
                             self.aligner.contract["tools"]["nucmer"]["sha256"])
+        self.extension_limit = _known_extension_limit(self.aligner.tools['nucmer'],
+                                      self.aligner.contract['tools']['nucmer']['sha256'])
         self.contract = {"policy": POLICY, "edge": edge, "minimum_length": minimum_length,
                          "minimum_identity": minimum_identity, "index": self.index.identity,
                          "code_sha256": content_hash(__file__), "tools": self.aligner.contract["tools"]}
@@ -365,19 +549,16 @@ class TelomereTargets:
 
     def _search(self, root, reference, end_type):
         keys = query_seeds(reference)
-        numbers = self.index.candidates(keys)
+        numbers, possible, grid = self.index.plan(reference, keys, end_type, self.edge,
+                                             self.minimum_identity, self.minimum_length)
         query = root / "chromosome.fa"
         query.write_text(">chromosome\n"+reference+"\n")
-        rejections = Counter()
-        record_rejections = {}
-        eligible = {}
-        blocks = batches = 0
-        for batch_number,batch in enumerate(self.index.batches(numbers),1):
-            batches += 1
-            directory = root / f"batch-{batch_number:06d}"
+        certificate = CropCertificate(reference, end_type, self.extension_limit) if grid is not None else None
+        rejections = Counter(); record_rejections = {}; eligible = {}
+        blocks = batches = refined = cropped = fallbacks = skipped = certified = 0
+
+        def align(directory, batch, native_ref, offset, window_len):
             directory.mkdir(exist_ok=True)
-            metadata = {row["number"]:row for row,_ in batch}
-            sequences = {row["number"]:seq for row,seq in batch}
             pool = directory / "candidates.fa"
             with pool.open("w") as stream:
                 for row,sequence in batch:
@@ -387,9 +568,21 @@ class TelomereTargets:
             filtered = directory / "alignment.filtered.delta"
             coords = directory / "alignment.coords"
             self.aligner._stage(directory, "nucmer", [self.aligner.tools["nucmer"], *self.thread_options, "-c","90","-l","40",
-                "-p",str(out),str(query),str(pool)], [query,pool], delta, generated=delta)
+                "-p",str(out),str(native_ref),str(pool)], [native_ref,pool], delta, generated=delta)
+            if window_len != len(reference):
+                lifted = directory / 'alignment.full-coordinates.delta'
+                lift_delta(delta, lifted, query, pool, offset, window_len, len(reference))
+                delta = lifted
             self.aligner._stage(directory, "delta-filter", [self.aligner.tools["delta-filter"],"-m",str(delta)], [delta], filtered)
             self.aligner._stage(directory, "coords", [self.aligner.tools["show-coords"],"-TrHcl",str(filtered)], [filtered], coords)
+            return coords, [r["number"] for r,_ in batch], offset, window_len
+
+        def parse(artifact):
+            coords, ids, offset, window_len = artifact
+            batch = [self.index.record(n) for n in ids]
+            blocks = 0; eligible = {}; rejections = Counter(); record_rejections = {}
+            metadata = {row['number']:row for row,_ in batch}
+            sequences = {row['number']:seq for row,seq in batch}
             with coords.open() as stream:
                 for line in stream:
                     if not line.strip():
@@ -406,7 +599,7 @@ class TelomereTargets:
                         raise ValueError("Invalid batched telomere alignment") from error
                     if (not math.isfinite(a["identity"]) or not 0 <= a["identity"] <= 100 or
                             a["ref_len"] != len(reference) or a["qry_len"] != metadata[number]["length"] or
-                            any(not 1 <= a[k] <= a["ref_len"] for k in ("s1","e1")) or
+                            any(not offset < a[k] <= offset+window_len for k in ("s1","e1")) or
                             any(not 1 <= a[k] <= a["qry_len"] for k in ("s2","e2")) or
                             a["len1"] != abs(a["e1"]-a["s1"])+1 or a["len2"] != abs(a["e2"]-a["s2"])+1):
                         raise ValueError("Inconsistent batched telomere coordinates")
@@ -419,6 +612,71 @@ class TelomereTargets:
                     item.update(metadata[number])
                     if number not in eligible or alignment_rank(item) < alignment_rank(eligible[number]):
                         eligible[number] = item
+            return eligible, rejections, record_rejections, blocks
+
+        def run_batch(batch_number, batch):
+            selected = [(r,seq) for r,seq in batch if r['number'] in possible]
+            if not selected:
+                return None
+            directory = root / f"batch-{batch_number:06d}"
+            lo, hi = terminal_window(len(reference), max(r['length'] for r,_ in selected),
+                                     end_type, self.edge, self.minimum_identity)
+            if hi-lo == len(reference):
+                return align(directory, batch, query, 0, len(reference)), 'full'
+            # No speculative double native run. If the original seed/extension
+            # context cannot be certified, retain the complete legacy batch.
+            if certificate.permits(batch, lo, hi):
+                cohort, mode = batch, 'window'
+            elif any(grid.compatible_diagonal(seq,
+                    terminal_window(len(reference), r['length'], end_type, self.edge, self.minimum_identity),
+                    len(reference), end_type, self.edge, self.minimum_length) for r,seq in selected):
+                return align(directory, batch, query, 0, len(reference)), 'fallback'
+            else:
+                cohort, mode = selected, 'certified_negative'
+            directory.mkdir(exist_ok=True)
+            window = directory / 'terminal.fa'
+            window.write_text('>chromosome\n'+reference[lo:hi]+'\n')
+            return align(directory, cohort, window, lo, hi-lo), mode
+
+        # Workers run disjoint native stages. The owner reads FASTA/SQL,
+        # parses coords, resolves ties and aggregates evidence in batch order.
+        def collect(result):
+            nonlocal blocks, batches, refined, cropped, fallbacks, skipped, certified
+            if result is None:
+                skipped += 1
+                return
+            artifact, mode = result
+            items, reasons, by_record, count = parse(artifact)
+            if not items.keys() <= possible or (mode == 'certified_negative' and items):
+                raise ValueError('Reachability certificate contradicted by native coordinates')
+            size = len(artifact[1]); cropped += size if mode in ('window','certified_negative') else 0
+            fallbacks += mode == 'fallback'; certified += mode == 'certified_negative'
+            eligible.update(items); rejections.update(reasons); record_rejections.update(by_record)
+            blocks += count; batches += 1; refined += size
+        plan = self.index.batch_plan(numbers)
+        workers = min(self.threads, max(1, len(plan)))
+        # Release a native slot on ANY completion; do not idle behind a slow
+        # first batch. Finished out-of-order results contain paths/IDs, not reads.
+        active, ready = {}, {}
+        launch = reduce = 0
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            while reduce < len(plan):
+                grant = self.available_threads() if self.available_threads else workers
+                while launch < len(plan) and len(active) < min(workers, max(1, grant)):
+                    ids = plan[launch]
+                    if any(n in possible for n in ids):
+                        batch = [self.index.record(n) for n in ids]
+                        active[pool.submit(run_batch, launch+1, batch)] = launch
+                    else:
+                        ready[launch] = None
+                    launch += 1
+                while reduce in ready:
+                    collect(ready.pop(reduce)); reduce += 1
+                if active:
+                    done, _ = wait(active, timeout=1 if self.available_threads else None,
+                                   return_when=FIRST_COMPLETED)
+                    for f in done:
+                        ready[active.pop(f)] = f.result()
         ranked = sorted(eligible.values(), key=alignment_rank)
         winner = None
         attempted = []
@@ -449,16 +707,18 @@ class TelomereTargets:
                     item["alignment"]["identity"] if item else "",min(item["alignment"]["len1"],item["alignment"]["len2"]) if item else "",
                     item["overhang"] if item else "",*(anchor_stats(item["anchors"]) if item else ("","")),
                     item["novel_bases"] if item else "",statuses.get(number,"ranked_below_winner" if item and winner else "alignment_rejected"),
-                    ";".join(sorted(record_rejections.get(number,()))) if not item else ""])
+                    (";".join(sorted(record_rejections.get(number,()))) or ("unreachable_anchor_grid" if number not in possible else "")) if not item else ""])
         reason = ("connected" if winner else "insufficient_read_support" if ranked else
                   "no_eligible_alignment" if numbers else "no_sampled_nonrepeat_anchor")
         best_support = (attempted[-1] if winner else max(attempted,
                         key=lambda row:len(row["supporting_read_ids"]),default=None))
-        diagnostics = {"schema":"telomere-target-search-v1","strategy":"shared-exact-seed-index-batched-mummer",
+        diagnostics = {"schema":"telomere-target-search-v2","strategy":"certified-terminal-grid-ordered-batched-mummer",
             "policy":POLICY,"end_type":end_type,"pool_sha256":self.index.source_hash,"index_identity":self.index.identity,
             "pool_records":self.index.manifest["raw_records"],"indexed_records":self.index.manifest["indexed_records"],
             "distinct_read_ids":self.index.manifest["distinct_read_ids"],"query_bases":len(reference),
-            "query_anchor_keys":len(keys),"retrieved_records":len(numbers),"refined_records":len(numbers),
+            "query_anchor_keys":len(keys),"retrieved_records":len(numbers),"refined_records":refined, "reachable_records":len(possible),
+            "skipped_batches":skipped,"cropped_records":cropped,"full_context_fallback_batches":fallbacks,
+            "certified_crop_negatives":certified,
             "alignment_blocks":blocks,"alignment_batches":batches,"eligible_records":len(ranked),"rejection_counts":dict(rejections),
             "candidate_cap":None,"global_grouping":False,"target_extension":False,
             "selection_scope":"all_index_retrieved_records_with_qualifying_anchor_and_read_support",

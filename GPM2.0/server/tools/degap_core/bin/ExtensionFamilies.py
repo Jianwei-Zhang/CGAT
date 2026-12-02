@@ -440,10 +440,14 @@ class FamilySearch:
                     version.path == old.path for f in self.families.values() for old in f.versions):
                 raise ValueError("Extension output must not overwrite a historical sequence")
             if version and version.length <= family.current.length:
-                if version.length < family.current.length:
-                    raise ValueError("Extension shortened the cumulative sequence")
+                # A local assembly is a proposal, not a new family version.
+                # Never convert damage to the last committed sequence to a stop.
+                family.current.verify()
+                stop_reason = ("shortened_proposal" if version.length < family.current.length
+                               else result.stop_reason or "no_growth")
+                if result.terminal_reason or result.retry_reason:
+                    raise ValueError("Non-growing proposal cannot establish a terminal or retry objective")
                 version = None
-                stop_reason = result.stop_reason or "no_growth"
             else:
                 stop_reason = result.stop_reason
             if result.retry_reason and (version or result.stop_reason or result.terminal_reason or family.anchor_backoff):

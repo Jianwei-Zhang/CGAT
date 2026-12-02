@@ -218,6 +218,8 @@ def run_telomere(extender, *, extend=None):
         return runner._stage(Path(directory), "telomere", identity, detect)["connection"]
 
     def attempt(family, directory):
+        if extend is None:  # Real GapFiller; do not change an in-flight native invocation.
+            extender.refresh_round_threads()
         result = extension(family, directory)
         if result.sequence_path:
             # Local reassembly can clip more of the seed than it adds. Keep

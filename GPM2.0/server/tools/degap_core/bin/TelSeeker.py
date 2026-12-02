@@ -472,7 +472,7 @@ class TelSeeker:
             extractor = TeloReadsExtractor(
                 output_dir=str(self.out),           # TelSeeker output directory
                 motif=self.motif,                    # Telomere motif
-                threads=self.thread,                 # Use thread parameter for parallel processing
+                threads=max(self.thread, int(getattr(self, 'work', 1) or 1) * self.thread),  # all end slots are idle in Part 1
                 batch_size=1000,                     # Batch size (default 1000 reads)
                 overlapping=False,                   # Non-overlapping count
                 tel_n=self.tel_n,
