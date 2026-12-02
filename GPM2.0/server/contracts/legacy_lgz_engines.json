@@ -2,7 +2,7 @@
   "current_degap_core": {
     "files_sha256": {
       "tools/degap_core/README.md": "d8b8abbb2d0309381f2d341e710e58ebe82a89e50802b66a0a22f9e114de7386",
-      "tools/degap_core/SOURCE.json": "97c3e9de5bff052f84d4295f89e12be43c6311d90c14632a1db0b8735210f97b",
+      "tools/degap_core/SOURCE.json": "a399ad757d75b572b56fe0dc9d79bee6fe32f54438c59d9ded85731e4555f466",
       "tools/degap_core/bin/AutoGapfiller.py": "db9a5733d8bd7631370d866a2b5f720b765c9e140b3c00cc4f66b70162a3216e",
       "tools/degap_core/bin/AutoGapfillerPart1.py": "e13fe8868522a0ff7754cd7f883d2408afb918cf0aa4bf261d8d8e19b7122354",
       "tools/degap_core/bin/AutoGapfillerPart2.py": "4d888aaee3d013de21df7c4d52d4009c019217bf971ba2cb866c3ef07af8e53e",
@@ -12,7 +12,7 @@
       "tools/degap_core/bin/CtgLinker.py": "4fc1146d7116c5f324aece8c0230a1dcffb4370bb7e781d8a5ded9bfcf451fa6",
       "tools/degap_core/bin/CtgLinkerCheck.py": "d23d03b917a34c8239e233ceffe6edcfb63329df334306b59208acd9397eccfa",
       "tools/degap_core/bin/CtgLinkerVisualizer.py": "b2acee0739bbf830f3384f854824f62f9e3164f3d7ffad2ce3baba4291812477",
-      "tools/degap_core/bin/DEGAP.py": "96dd8c58055f95fccb44ba122730e2ad9e771bcf799a5c5f7b82a925250a7798",
+      "tools/degap_core/bin/DEGAP.py": "9bcaad34f174a845a2887140cc70588311f78f72de413ea808e0a1fd3789c102",
       "tools/degap_core/bin/DirectBridge.py": "461d67c022fd254d237335ceb3f1cbe47bc95a861544d8790087b1b36d39b1c6",
       "tools/degap_core/bin/ExtensionFamilies.py": "f1d50111c6b1f0d4cfed56ef68b1d735d1e64e4db3f1e56131434d2659650680",
       "tools/degap_core/bin/ExternalReads.py": "a2faee53d429e75440377073eace2686d59bda090bee514ad9097e13d09adf15",
@@ -23,7 +23,7 @@
       "tools/degap_core/bin/FamilyReportStyle.py": "84b0282eadc486e5bdb6ccfc1acbd8c01dc05860ebf05c40aa1b852bd76b8fde",
       "tools/degap_core/bin/FamilyResult.py": "14ee8268c3eeefd5220595f540a803e5dc317d2f495a54d5d68db9ca13e3630d",
       "tools/degap_core/bin/FamilyRound.py": "1f153672886fbb5565dbf9905a8c7e2d7e5054c0e2dce6b44d005fb865289ad9",
-      "tools/degap_core/bin/FamilyTelomere.py": "72e63bc6784ced997c31ca641357a0b2e41799ccc2c27b26619389a79dffabdb",
+      "tools/degap_core/bin/FamilyTelomere.py": "248b59f8a5c9e26c24cd604e083ef40c25353b1c4f5567c06dc0d65056c0e8b4",
       "tools/degap_core/bin/FamilyTools.py": "a7074549f28dcbc1222c4d92f8e66731361143c6a5f0bda20d7ef39590fa18ff",
       "tools/degap_core/bin/FindExtensionContigs.py": "feff744c9000d8817c9d40ae15e85d5fc2ca24bc858937270d11714ab9f54931",
       "tools/degap_core/bin/FindExtensionReads.py": "87983a9607cdb13307f17528f5a3fd78701bd6c089f827451d30a09886639490",
@@ -35,15 +35,15 @@
       "tools/degap_core/bin/JunctionReport.py": "b80d1afc4d016a1d7769a5542e9082df11affd94e49372ea325f6df6330ea296",
       "tools/degap_core/bin/N50Check.py": "5dae8de90340a47c9268e442d59e0493d803c302b3f0edf2174b7dd11f8c3207",
       "tools/degap_core/bin/ONTAssemblyReads.py": "65a64bd25bfed7ecf3af6217dd13721a4b7695b0c5345d73dd9c2b33111b37ba",
-      "tools/degap_core/bin/OutputRetention.py": "cfac5d40dc22d8b489d94343a0b02f9810bb266dd268829ca1bb840717c98447",
+      "tools/degap_core/bin/OutputRetention.py": "aea641f475e112aca3cad3071b5e6c9dfc275a803c9105846f4b1cc34989643d",
       "tools/degap_core/bin/PreparedReads.py": "450ef8fcf38ef45177e003ffa163b19aacf9b88de457bcf3376c032d21380973",
       "tools/degap_core/bin/ReportStyle.py": "a2966a0361a14b2a2e965a8e5ff70726206af9f1ffe8c4841b49c5e685c06109",
-      "tools/degap_core/bin/TelSeeker.py": "2ba16a44d9bc94bef24167305e15626b12f35d84bf4ad994ef2269364e69ac3a",
+      "tools/degap_core/bin/TelSeeker.py": "94198e278ea5e8013a13a412b2220b8354756aeb18a8ff132371620236d5069f",
       "tools/degap_core/bin/TelSeekerCheck.py": "11bcc2fcfde6c983426e218e224326a1918982ad588ed5d11973fddf816e2f99",
       "tools/degap_core/bin/TelSeekerCtg.py": "935ecd0c9a869152740f0ee55e66929ac741937e65d352f16bed77d688e49379",
       "tools/degap_core/bin/TelSeekerMotifPlot.py": "7a48eea96bc850f218a400f3ba262a71ac8d9b11a4e0da720495b8978d4a27a5",
-      "tools/degap_core/bin/TelSeekerPart1.py": "cf10c4872915bcd79071c4b43d6d44406b82a07e8eade4c24ca3f3ca9b2b133b",
-      "tools/degap_core/bin/TelSeekerPart2.py": "50affacb46cc12c4c9139d02efc56b88c3ce106c1e4436e1d333f481a76f5a02",
+      "tools/degap_core/bin/TelSeekerPart1.py": "dab57aadeb8167a9489829e85c14b718c42a49233bdbda6cd3e6190a326e1398",
+      "tools/degap_core/bin/TelSeekerPart2.py": "234d5307276e0ad00e851ddc2ec89f86b8db27797c904e6428e53bdb9768e748",
       "tools/degap_core/bin/TelSeekerTargets.py": "953c048ebc81f0de39744f20c4a0b067cb3bf6ceebd1131a3aff232b6dd54d21",
       "tools/degap_core/bin/TelSeekerVisualizer.py": "883ccf55c093792ff8d3a114ab7f2fb305f4b35b742db4b12d0320e1c0ad3dea",
       "tools/degap_core/bin/TelomereReport.py": "666a8b82a645ed95ba92b0dd8c06bfcdb3a9687342fd63c5ba27bdb927daf44d",
@@ -52,7 +52,7 @@
       "tools/degap_core/bin/selectRawReads.py": "22a174b574d44772c20269798c6bdfc3641de13db482ffa81f371a8d3e0e59b4",
       "tools/degap_core/environment.yml": "8bdc2cf1c077ba273a81912b92f9e8fc03f53d4d93b2b49896db99521350c7a8"
     },
-    "revision": "4ddd7798581aca37dcb869b9f862c0a4b3d78b02"
+    "revision": "5e36357cfda8c952cf06bef892e0ebeff71c46f2"
   },
   "engines": [
     {

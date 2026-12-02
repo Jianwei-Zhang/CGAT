@@ -1,6 +1,8 @@
 import re
 import os
 import sys
+import ExternalReads
+from pathlib import Path
 import argparse  # Replace getopt
 import pysam
 from pysam import AlignmentFile
@@ -59,7 +61,7 @@ def generate_stats_with_seqkit(input_file, output_file):
 		sys.exit(1)
 
 
-def preprocess_reads_files(hifi_reads, ont_reads, out, data_type):
+def preprocess_reads_files(hifi_reads, ont_reads, out, data_type, external=None):
     """Prepare or verify the FASTA used by the workflow while retaining source formats."""
     from pathlib import Path
     from PreparedReads import contract, prepare
@@ -83,7 +85,25 @@ def preprocess_reads_files(hifi_reads, ont_reads, out, data_type):
         hifi_reads, ont_reads = None, hifi_reads
     hifi_files, hifi_original, hifi_format = describe(hifi_reads)
     ont_files, ont_original, ont_format = describe(ont_reads)
-    outputs = prepare(Path(out) / 'processed_reads', contract(hifi_files, ont_files))
+    external = external or {}
+    directory = Path(out) / 'processed_reads'
+    if external and directory.is_symlink():
+        raise ValueError('Native external read binding requires a job-owned processed_reads directory')
+    receipt = directory / 'manifest.json'
+    if external and receipt.exists():
+        from ExtensionFamilies import read_json
+        saved = read_json(receipt)
+        if saved.get('artifacts') is not None and any(
+                saved.get('normalized_ids', {}).get(k) != info.get('id_prefix') for k, info in external.items()):
+            raise ValueError('Prepared normalized IDs changed; use a new output directory')
+    outputs = prepare(directory, contract(hifi_files, ont_files), external)
+    for kind, info in external.items():
+        ExternalReads.bind(outputs[kind], info['path'])
+        fai = Path(info['path'] + '.fai')
+        if fai.is_file():
+            ExternalReads.bind(Path(str(outputs[kind]) + '.fai'), fai.resolve())
+        if 'parts' in info:
+            ExternalReads.bind(Path(out) / (kind + '_reads_part'), info['parts'])
     return (str(outputs['hifi']) if 'hifi' in outputs else None, hifi_original, hifi_format,
             str(outputs['ont']) if 'ont' in outputs else None, ont_original, ont_format)
 
@@ -101,13 +121,14 @@ def usage():
 	print ("\nData Input Options:")
 	print ("--hifi file1 [file2 ...]         HiFi read file(s) (FASTA/FASTQ, supports multiple files)")
 	print ("--ont file1 [file2 ...]          ONT read file(s) (FASTQ required for ONT-only assembly; multiple files supported)")
+	print ("--prepared-{hifi,ont}-{fasta,parts,manifest}  Reuse validated external reads; retain raw ONT FASTQ for qualities")
 	print ("Note: Use --hifi alone for HiFi-only mode")
 	print ("      Use --ont alone for ONT-only mode")
 	print ("      Use both --hifi and --ont for Mixed mode")
 	print ("\nBasic Options:")
 	print ("-o | --out ./path/               Output directory")
 	print ("-t | --thread num                Number of threads (default: 20)")
-	print ("--remove 1|2|3                   Cleanup after verified gapfiller/ctglinker publication (default: 2)")
+	print ("--remove 1|2|3                   Cleanup after verified gapfiller/ctglinker/telseeker publication (default: 2)")
 	print ("                                 1: only keep final result")
 	print ("                                 2: keep every round basic result")
 	print ("                                 3: keep all files")
@@ -225,6 +246,7 @@ def getoptions():
 		sys.exit()
 
 	parser.add_argument("--bridge-plan", help=argparse.SUPPRESS)
+	ExternalReads.add_options(parser)
 	args = parser.parse_args()
 	resolve_defaults(args, gapfill=args.mode == "gapfiller")
 
@@ -260,6 +282,18 @@ def getoptions():
 	if not args.mode:
 		print("Mode must be specified (gapfiller or ctglinker or telseeker or telseeker_ctg)")
 		sys.exit()
+
+	external = {}
+	for kind in ('hifi', 'ont'):
+		fasta = getattr(args, f'prepared_{kind}_fasta')
+		if fasta and getattr(args, 'filterDepth' + ('Hifi' if kind == 'hifi' else 'Ont')) is not None:
+			parser.error('Depth filtering cannot be combined with prepared ' + kind + ' input')
+		info = ExternalReads.validate(kind, getattr(args, kind), fasta, getattr(args, f'prepared_{kind}_parts'),
+		                              Path(args.out or '.'), getattr(args, f'prepared_{kind}_manifest'))
+		if info:
+			external[kind] = info
+			if not getattr(args, kind):
+				setattr(args, kind, [info['path']])
 
 	# Determine mode based on parameter combination
 	# args.hifi and args.ont are now lists (nargs='+') or None
@@ -343,7 +377,7 @@ def getoptions():
 
 		return [args.mode, args.remove, args.thread or '20', reads_file, args.out,
 		        seqleft, seqright, args.flag, args.edge, args.filterDepthHifi, args.filterDepthOnt,
-		        args.MaximumExtensionLength, args.MaximumExtensionRound, data_type, ont_reads], kparameters, resume_params
+		        args.MaximumExtensionLength, args.MaximumExtensionRound, data_type, ont_reads], kparameters, resume_params, external
 	elif args.mode == "telseeker":
 		# Validate required parameters for telseeker
 		# Support both --genome (new) and --chr (deprecated)
@@ -397,7 +431,7 @@ def getoptions():
 		        genome_file, motif, work, args.edge, args.filterDepthHifi, args.filterDepthOnt,
 		        args.MaximumExtensionLength, args.MaximumExtensionRound, data_type, ont_reads,
 		        target_ends,
-		        {'tel_n': args.tel_n, 'tel_r': args.tel_r, 'tel_mm': args.tel_mm}], kparameters, resume_params
+		        {'tel_n': args.tel_n, 'tel_r': args.tel_r, 'tel_mm': args.tel_mm}], kparameters, resume_params, external
 
 	elif args.mode == "telseeker_ctg":
 		if not args.ctg:
@@ -436,7 +470,7 @@ def getoptions():
 		return [args.mode, args.remove, args.thread or '20', reads_file, args.out,
 		        args.ctg, motif, work, args.edge, args.filterDepthHifi, args.filterDepthOnt,
 		        args.MaximumExtensionLength, args.MaximumExtensionRound, data_type, ont_reads,
-		        {'tel_n': args.tel_n, 'tel_r': args.tel_r, 'tel_mm': args.tel_mm}, read_inputs], kparameters, resume_params
+		        {'tel_n': args.tel_n, 'tel_r': args.tel_r, 'tel_mm': args.tel_mm}, read_inputs], kparameters, resume_params, external
 
 	elif args.mode == "ctglinker":
 		# Check files required for ctglinker mode
@@ -452,13 +486,13 @@ def getoptions():
 
 		return [args.mode, args.remove, args.thread or '20', reads_file, args.out,
 		        seqfile, args.edge, args.filterDepthHifi, args.filterDepthOnt,
-		        args.MaximumExtensionLength, args.MaximumExtensionRound, data_type, ont_reads], kparameters, resume_params
+		        args.MaximumExtensionLength, args.MaximumExtensionRound, data_type, ont_reads], kparameters, resume_params, external
 
 	else:
 		print("You should use gapfiller or ctglinker or telseeker or telseeker_ctg!")
 		sys.exit()
 
-parameter, kparameters, resume_params = getoptions()
+parameter, kparameters, resume_params, external = getoptions()
 
 #parameter: mode,remove,thread,reads,out,seqleft,seqright,flag,edge,filterDepthHifi,filterDepthOnt,MaximumExtensionLength,MaximumExtensionRound,data_type,ont_reads
 
@@ -561,7 +595,7 @@ elif len(parameter) >= 14 and parameter[0] in ["telseeker", "telseeker_ctg"]:
 hifi_reads = reads  # Rename for clarity
 (hifi_working_fa, hifi_original, hifi_fmt,
  ont_working_fa, ont_original, ont_fmt) = preprocess_reads_files(
-	hifi_reads, ont_reads, out, data_type
+	hifi_reads, ont_reads, out, data_type, external
 )
 
 # After preprocessing, we have:
@@ -1103,6 +1137,8 @@ if mean_length is None:
             else:
                 print("Creating ONT read length statistics file using seqkit...")
                 ont_n, ont_total_length, ont_lenmax, ont_mean_length, ont_seedlen = generate_stats_with_seqkit(final_ont_fa, ont_stats_path)
+                if external:
+                    ontseedlen = ont_seedlen
                 print(f"ONT statistics complete using seqkit: average read length {ont_mean_length:.2f} bp, maximum read length {ont_lenmax} bp")
         else:
             print("No ONT reads available for statistics generation")
@@ -1139,8 +1175,8 @@ else:
 # Note: Depth filtering was already performed earlier if enabled
 # The main_readsdict was built using the filtered reads (if filtering was enabled)
 if parameter[0] in ["telseeker", "telseeker_ctg"]:
-	# For telseeker, pass HiFi index path string instead of object
-	parameter.append(out+"/hifi_reads.idx")
+	# TelSeeker workers open their primary index by path.
+	parameter.append(out + ("/ont_reads.idx" if data_type == 'ont' else "/hifi_reads.idx"))
 else:
 	# For other modes, pass the readsdict object
 	parameter.append(main_readsdict)
@@ -1325,7 +1361,9 @@ elif parameter[0] == "telseeker":
     print(f"[DEGAP] Using TelSeeker for genome-wide processing ({chr_count} chromosome(s), {work_param} parallel workers)")
     from TelSeeker import TelSeeker
     telseeker = TelSeeker(parameter, kparameters)
-    telseeker.run()
+    if telseeker.run() != 'skipped':
+        from OutputRetention import clean_job
+        clean_job(out, parameter[1], 'telseeker')
 elif parameter[0] == "telseeker_ctg":
     print(f"TelSeekerCtg parameter list length: {len(parameter)}")
     print(f"TelSeekerCtg parameters: {[str(p)[:50] + '...' if isinstance(p, str) and len(str(p)) > 50 else p for p in parameter]}")

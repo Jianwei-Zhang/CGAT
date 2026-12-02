@@ -120,6 +120,20 @@ def parse_arguments():
         help='Enable k-mer filtering to reduce reads before alignment (default: disabled)'
     )
 
+    parser.add_argument(
+        '--motif',
+        type=str,
+        default=None,
+        help='Telomere motif (uppercase A/T/C/G) for Q3-aligned assembled terminal telomere detection'
+    )
+
+    parser.add_argument(
+        '--terminal_telomere_min_bp',
+        type=int,
+        default=500,
+        help='Minimum tandem telomere repeat length in bp within the outermost 2,000 bp window for assembled_telomere_reached (default: 500)'
+    )
+
     return parser.parse_args()
 
 
@@ -828,39 +842,27 @@ class WorkspaceBuilder:
             sys.exit(1)
         
         logger.info(f"  → Reading genome: {self.genome_file}")
-        genome_sequences = read_fasta(self.genome_file)
-        logger.info(f"  → Loaded {len(genome_sequences)} sequences")
-        
-        for chr_end in self.chr_ends:
-            self._extract_single_seed(chr_end, genome_sequences)
-        
-        logger.info("")
-    
-    def _extract_single_seed(self, chr_end: str, genome_sequences: Dict[str, str]):
-        """Extract seed sequence for a single chromosome end."""
-        parts = chr_end.rsplit('.', 1)
-        if len(parts) != 2:
-            logger.warning(f"  ⚠ Invalid chromosome end format: {chr_end}")
-            return
-        
-        chr_name, end_type = parts
-        
-        if chr_name not in genome_sequences:
-            logger.warning(f"  ⚠ Chromosome {chr_name} not found in genome")
-            return
-        
-        chr_seq = genome_sequences[chr_name]
-        chr_len = len(chr_seq)
-        
-        # Extract seed based on end type
-        if end_type == 'L':
-            seed_seq = chr_seq[:min(self.seed_length, chr_len)]
-        elif end_type == 'R':
-            seed_seq = chr_seq[max(0, chr_len - self.seed_length):]
-        else:
-            logger.warning(f"  ⚠ Unknown end type: {end_type}")
-            return
-        
+        wanted = {}
+        for end in self.chr_ends:
+            chrom, side = end.rsplit('.', 1)
+            wanted.setdefault(chrom, []).append((side, end))
+        # Never retain the entire assembly to extract a few terminal seeds.
+        seen = set()
+        for record in SeqIO.parse(self.genome_file, 'fasta'):
+            if record.id not in wanted:
+                continue
+            if record.id in seen:
+                raise ValueError(f'Duplicate target chromosome: {record.id}')
+            seen.add(record.id)
+            for side, end in wanted[record.id]:
+                if side not in ('L', 'R'):
+                    raise ValueError(f'Invalid chromosome end: {end}')
+                seed = record.seq[:self.seed_length] if side == 'L' else record.seq[-self.seed_length:]
+                self._write_seed(end, str(seed))
+        if seen != wanted.keys():
+            raise ValueError(f'Missing target chromosomes: {sorted(wanted.keys() - seen)}')
+
+    def _write_seed(self, chr_end, seed_seq):
         # Write seed to file
         seed_file = self.work_paths[chr_end] / 'seed.fa'
         with open(seed_file, 'w') as f:
@@ -979,7 +981,8 @@ class TelomereExtender:
                  kmer_num: int, kmer_size: int, threads: int, edge: int,
                  max_rounds: int = 30, max_extension_length: int = 1000000,
                  original_hifi: Optional[str] = None, original_ont: Optional[str] = None,
-                 kmer_filter: bool = False):
+                 kmer_filter: bool = False, motif: Optional[str] = None,
+                 terminal_telomere_min_bp: int = 500):
         self.chr_end = chr_end
         self.work_path = work_path
         self.out_dir = Path(out_dir)
@@ -990,6 +993,8 @@ class TelomereExtender:
         self.max_rounds = max_rounds
         self.max_extension_length = max_extension_length
         self.kmer_filter = kmer_filter
+        self.motif = motif
+        self.terminal_telomere_min_bp = terminal_telomere_min_bp
 
         # Parse end type
         parts = chr_end.rsplit('.', 1)
@@ -1539,13 +1544,18 @@ def finalize_chr_end_result(chr_end: str, work_path: Path, result: Dict) -> bool
                 f.write(f"Total Extension Length: 0 bp\n")
                 if 'connection_info' in result and 'read_id' in result['connection_info']:
                     f.write(f"Connected Read: {result['connection_info']['read_id']}\n")
-            elif method == 'extension':
-                f.write(f"Status: Extension connection found\n")
+            elif method in ('extension', 'assembled_telomere'):
+                status_label = (
+                    "Assembled terminal telomere reached"
+                    if method == 'assembled_telomere'
+                    else "Extension connection found"
+                )
+                f.write(f"Status: {status_label}\n")
                 rounds = result.get('rounds', 0)
                 ext_len = result.get('total_extension_length', 0)
                 f.write(f"Extension Rounds: {rounds}\n")
                 f.write(f"Total Extension Length: {ext_len} bp\n")
-                # Record connected read for extension connection
+                # Record connected read or assembled_telomere marker
                 if 'connection_info' in result and 'read_id' in result['connection_info']:
                     f.write(f"Connected Read: {result['connection_info']['read_id']}\n")
         
@@ -1561,7 +1571,9 @@ def extend_single_chr_end(chr_end: str, work_path: Path, out_dir: Path,
                           max_rounds: int = 30, max_extension_length: int = 1000000,
                           original_hifi: Optional[str] = None,
                           original_ont: Optional[str] = None,
-                          kmer_filter: bool = False) -> Dict:
+                          kmer_filter: bool = False,
+                          motif: Optional[str] = None,
+                          terminal_telomere_min_bp: int = 500) -> Dict:
     """
     Entry function for extending a single chromosome end (for parallel execution).
 
@@ -1667,7 +1679,9 @@ def extend_single_chr_end(chr_end: str, work_path: Path, out_dir: Path,
                 max_extension_length=max_extension_length,
                 original_hifi=original_hifi,
                 original_ont=original_ont,
-                kmer_filter=kmer_filter
+                kmer_filter=kmer_filter,
+                motif=motif,
+                terminal_telomere_min_bp=terminal_telomere_min_bp
             )
             
             ext_result = extender.run_extension()
@@ -1739,7 +1753,9 @@ class ParallelExtensionManager:
                  max_workers: int = 4, max_rounds: int = 30, max_extension_length: int = 1000000,
                  original_hifi: Optional[str] = None,
                  original_ont: Optional[str] = None,
-                 kmer_filter: bool = False):
+                 kmer_filter: bool = False,
+                 motif: Optional[str] = None,
+                 terminal_telomere_min_bp: int = 500):
         self.chr_ends = chr_ends
         self.work_paths = work_paths
         self.out_dir = out_dir
@@ -1754,6 +1770,8 @@ class ParallelExtensionManager:
         self.original_hifi = original_hifi
         self.original_ont = original_ont
         self.kmer_filter = kmer_filter
+        self.motif = motif
+        self.terminal_telomere_min_bp = terminal_telomere_min_bp
     
     def run_parallel_extension(self) -> Dict[str, Dict]:
         """Execute parallel extension for all chromosome ends."""
@@ -1781,7 +1799,9 @@ class ParallelExtensionManager:
                 self.max_extension_length,
                 self.original_hifi,
                 self.original_ont,
-                self.kmer_filter
+                self.kmer_filter,
+                self.motif,
+                self.terminal_telomere_min_bp
             ))
         
         # Execute in parallel
@@ -1960,7 +1980,9 @@ def main():
         max_extension_length=args.max_extension_length,
         original_hifi=args.hifi,
         original_ont=args.ont,
-        kmer_filter=args.kmer_filter
+        kmer_filter=args.kmer_filter,
+        motif=args.motif,
+        terminal_telomere_min_bp=args.terminal_telomere_min_bp
     )
     ext_results = ext_manager.run_parallel_extension()
 

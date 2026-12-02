@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Standalone Q3/TelSeeker experiment. Never updates a Final Path or a project delivery.
+
+Run with the native DEGAP environment active. The CLI acquires the project lock;
+callers of evaluate_locked must already own it. Use a fresh evaluation directory.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import csv
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+
+if __package__:
+    from . import lgz_step3 as q3
+    from .project_minimap import project_policy
+    from .refinement_presets import defaults, degap_args
+    from .refinement_recipes import native_safe_path, prepare_native_reads
+    from .refinement_tools import fingerprint
+    from .workspace_layout import WorkspaceLayout
+else:
+    import lgz_step3 as q3
+    from project_minimap import project_policy
+    from refinement_presets import defaults, degap_args
+    from refinement_recipes import native_safe_path, prepare_native_reads
+    from refinement_tools import fingerprint
+    from workspace_layout import WorkspaceLayout
+
+SIDES = {'5prime': 'L', '3prime': 'R'}
+ENGINE = Path(__file__).resolve().parent / 'degap_core/bin/DEGAP.py'
+
+
+def plan(rows, rules):
+    motifs = {r['rule_id']: r['motif'] for r in rules}
+    counts, ends, targets = Counter(), {}, []
+    for row in rows:
+        chrom, terminal, status = row['chr'], row['terminal'], row['final_status']
+        if not re.fullmatch(r'[A-Za-z0-9_.-]+', chrom) or terminal not in SIDES:
+            raise ValueError(f'Invalid Q3 chromosome/end: {chrom} {terminal}')
+        name = f'{chrom}.{SIDES[terminal]}'
+        if name in ends or status not in ('unresolved', 'recovered', 'already_present'):
+            raise ValueError(f'Duplicate end or invalid Q3 status: {name} {status}')
+        ends[name] = (chrom, terminal)
+        ids = json.loads(row['matched_rule_ids_json'])
+        if not isinstance(ids, list) or any(rid not in motifs for rid in ids):
+            raise ValueError(f'Unknown or malformed Q3 rule IDs: {name}')
+        if status == 'unresolved':
+            targets.append(name)
+        else:
+            counts.update({motifs.get(rid.removesuffix('-rc'), motifs[rid]) for rid in ids})
+    if not ends or any(f'{chrom}.{side}' not in ends for chrom, _ in ends.values() for side in SIDES.values()):
+        raise ValueError('Incomplete Q3 terminal census')
+    top = [m for m, n in counts.items() if n == max(counts.values())]
+    return ends, targets, counts, top[0] if len(top) == 1 else None
+
+
+def scan_ends(fasta, ends, rules):
+    """Keep only the Q3 windows (not two whole assemblies); use the real Q3 caller."""
+    signals, seen = {}, set()
+    chrom = None
+    width = q3.END_SEARCH_WINDOW
+
+    def finish():
+        if chrom is None:
+            return
+        if not length:
+            raise ValueError(f'Empty FASTA chromosome: {chrom}')
+        for term, chunk in [('5prime', left), ('3prime', right)]:
+            sig = q3.terminal_signal(chunk, term, rules)
+            signals[f'{chrom}.{SIDES[term]}'] = {k: sig[k] for k in ('present', 'max_telomere_bp', 'max_repeat_count', 'matched_rule_ids')}
+            signals[f'{chrom}.{SIDES[term]}']['chromosome_bp'] = length
+
+    with Path(fasta).open() as stream:
+        for line in stream:
+            if line.startswith('>'):
+                finish()
+                chrom = line[1:].split()[0]
+                if chrom in seen:
+                    raise ValueError(f'Duplicate FASTA chromosome: {chrom}')
+                seen.add(chrom)
+                length, left, right = 0, '', ''
+            else:
+                if chrom is None:
+                    raise ValueError('Sequence before first FASTA header')
+                seq = line.strip()
+                length += len(seq)
+                left += seq[:width - len(left)]
+                right = (right + seq[-width:])[-width:]
+    finish()
+    if signals.keys() != ends.keys():
+        raise ValueError(f'{fasta}: FASTA chromosomes and Q3 census differ')
+    return signals
+
+
+def invocation(run, out, genome, motif, prepared, target_count, threads, work, remove):
+    if min(target_count, threads, work) < 1 or remove not in (1, 2, 3):
+        raise ValueError('Invalid TelSeeker resource/retention budget')
+    workers = min(target_count, work, max(1, threads // 8))
+    per_worker = threads // workers
+    env = dict(os.environ, LC_ALL='C', LANG='C', OMP_NUM_THREADS=str(per_worker), OPENBLAS_NUM_THREADS='1',
+               MKL_NUM_THREADS='1', NUMEXPR_NUM_THREADS='1', PYTHONDONTWRITEBYTECODE='1')
+    policy = project_policy(run)
+    if fraction := policy.get('minimap_filter'):
+        mapper = shutil.which('minimap2')
+        if not mapper:
+            raise FileNotFoundError('project minimap2 policy requires minimap2 on PATH')
+        bindir = out / 'mapper-bin'
+        bindir.mkdir()
+        wrapper = bindir / 'minimap2'
+        wrapper.write_text('#!/bin/sh\nexec ' + shlex.join([str(Path(mapper).resolve()), '-f', fraction]) + ' "$@"\n')
+        wrapper.chmod(0o700)
+        env['PATH'] = str(bindir) + os.pathsep + env['PATH']
+    command = [sys.executable, '-B', str(ENGINE), '--mode', 'telseeker', '--genome', str(genome),
+               '--motif', motif, '--target_ends', str(out / 'target_ends.txt'), '-o', str(out / 'native'),
+               '--work', str(workers), '-t', str(per_worker), '--remove', str(remove), *degap_args(defaults())]
+    for kind, conversion in prepared['conversions'].items():
+        raw = prepared['prepared'][kind]
+        fasta = Path(conversion['fasta'])
+        for path in (*raw, fasta, conversion['parts']):
+            native_safe_path(Path(path))
+        command.extend(['--' + kind, *raw, f'--prepared-{kind}-fasta', str(fasta),
+                        f'--prepared-{kind}-parts', conversion['parts'],
+                        f'--prepared-{kind}-manifest', str(fasta.parent / 'conversion.json')])
+    return command, env, {**policy, 'workers': workers, 'threads_per_worker': per_worker}
+
+
+def native_output(native, targets):
+    """Only an explicit, complete negative result may reuse the baseline."""
+    part3 = native / 'part3.integration.results'
+    genome = part3 / 'final.genome.fa'
+    if not part3.exists():
+        pools = [native / 'part1.telo.reads' / f'Global.{side}.telo.reads.fa' for side in ('left', 'right')]
+        if ((native / 'part1.telo.reads/part1.log').is_file() and all(p.is_file() and p.stat().st_size == 0 for p in pools)):
+            return None, 'no_telomeric_reads'
+        raise ValueError('TelSeeker integration is missing')
+    with (part3 / 'check_part2_jobs.csv').open(newline='') as stream:
+        rows = list(csv.DictReader(stream))
+    if (len(rows) != len(targets) or {r['Chr_end'] for r in rows} != set(targets) or
+            any(r['Extended'] not in ('yes', 'no') for r in rows)):
+        raise ValueError('Incomplete TelSeeker integration census')
+    if any(r['Extended'] == 'yes' for r in rows):
+        if not genome.is_file() or not genome.stat().st_size:
+            raise ValueError('Missing extended genome')
+        return genome, 'completed'
+    if genome.exists():
+        raise ValueError('Unexpected final genome without any published linker')
+    return None, 'no_connections'
+
+
+def evaluate_locked(run, out, scratch, reads, *, threads=8, work=4, remove=1):
+    run, out, scratch = (Path(p).resolve() for p in (run, out, scratch))
+    if (out.is_relative_to(run) or scratch.is_relative_to(run) or out.is_relative_to(scratch)
+            or scratch.is_relative_to(out)):
+        raise ValueError('Use separate evaluation and scratch directories outside the run')
+    layout = WorkspaceLayout.detect(run)
+    genome = layout.path('05_final/' + (layout.result_prefix or run.name) + '.lgz.fa')
+    rules = q3.load_locked_telomere_rules(run)
+    ends, targets, counts, motif = plan(q3.read_tsv(layout.path('grt/evidence/step3/terminal_status.tsv')), rules)
+    out.mkdir(parents=True, exist_ok=False)
+    before, after = {}, {}
+    output, recipe = None, {}
+    if not targets:
+        status = 'no_unresolved_ends'
+    elif not motif:
+        status = 'ambiguous_motif' if counts else 'no_canonical_hits'
+    else:
+        before = after = scan_ends(genome, ends, rules)
+        for path in (run, genome, ENGINE, scratch, out):
+            native_safe_path(path)
+        cache = scratch / ('cgat-refinement-' + fingerprint(str(run))[:24]) / 'converted'
+        if cache.is_symlink() or cache.parent.is_symlink():
+            raise ValueError('Redirected refinement cache')
+        prepared = prepare_native_reads('degap', reads, cache, shared_degap=True)
+        (out / 'target_ends.txt').write_text(''.join(end + '\n' for end in targets))
+        cmd, env, recipe = invocation(run, out, genome, motif, prepared, len(targets), threads, work, remove)
+        recipe['argv'] = cmd
+        with (out / 'native.log').open('x') as log:
+            subprocess.run(cmd, cwd=out, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
+        output, status = native_output(out / 'native', targets)
+        if output:
+            after = scan_ends(output, ends, rules)
+    n_before = sum(s['present'] for s in before.values()) if before else None
+    n_after = sum(s['present'] for s in after.values()) if after else None
+    summary = dict(schema='cgat.telseeker-evaluation.v1', species=layout.result_prefix or run.name, status=status, run=str(run), baseline=str(genome),
+                   final_genome=str(output) if output else None, motif=motif, motif_counts=dict(counts),
+                   target_ends=targets, recipe=recipe, total_ends=len(ends), q3_unresolved=len(targets),
+                   q3_reported_present=len(ends)-len(targets), before_present=n_before, after_present=n_after,
+                   gain=n_after-n_before if after else None,
+                   ends={k: {'before': before[k], 'after': after[k]} for k in before})
+    fields = ('species', 'status', 'motif', 'total_ends', 'q3_reported_present', 'q3_unresolved', 'before_present', 'after_present', 'gain')
+    with (out / 'summary.tsv').open('x', newline='') as stream:
+        writer = csv.DictWriter(stream, fields, delimiter='\t', extrasaction='ignore', lineterminator='\n')
+        writer.writeheader()
+        writer.writerow(summary)
+    (out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+    return summary
+
+
+def main():
+    from run_all_runner import WorkspaceLock, new_run_id
+    parser = argparse.ArgumentParser(description=__doc__)
+    for flag in ('run-dir', 'out-dir', 'scratch-dir'):
+        parser.add_argument('--' + flag, required=True, type=Path)
+    for kind in ('hifi', 'ont'):
+        parser.add_argument('--' + kind, nargs='+', default=[])
+    parser.add_argument('--threads', type=int, default=8, help='Total CPU budget, not threads per end')
+    parser.add_argument('--work', type=int, default=4, help='Maximum concurrent ends')
+    parser.add_argument('--remove', type=int, choices=(1, 2, 3), default=1)
+    args = parser.parse_args()
+    root = args.run_dir.resolve(strict=True)
+    lock = WorkspaceLock(root, new_run_id())
+    lock.acquire()
+    try:
+        result = evaluate_locked(root, args.out_dir, args.scratch_dir, {'hifi': args.hifi, 'ont': args.ont},
+                                 threads=args.threads, work=args.work, remove=args.remove)
+        print(result['status'], args.out_dir / 'summary.json')
+    finally:
+        lock.release()
+
+
+if __name__ == '__main__':
+    main()

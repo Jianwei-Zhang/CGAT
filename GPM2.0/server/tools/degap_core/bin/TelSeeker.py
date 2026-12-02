@@ -314,7 +314,7 @@ class TelSeeker:
                 print(f"\n[TelSeeker] No target chromosome ends were provided.")
                 print(f"[TelSeeker] Skipping telomeric read extraction, extension, integration, and visualization.")
                 print(f"Output directory: {self.out}")
-                return
+                return 'skipped'
 
             # Step 1: Extract telomeric reads
             self._step1_extract_telomeric_reads()
@@ -324,7 +324,7 @@ class TelSeeker:
                 print(f"\n[TelSeeker] No telomeric reads found after Step 1.")
                 print(f"[TelSeeker] Skipping chromosome end extension, integration, and visualization.")
                 print(f"Output directory: {self.out}")
-                return
+                return 'skipped'
 
             # Step 2: Extend chromosome ends
             self._step2_extend_chromosome_ends()
@@ -631,25 +631,10 @@ class TelSeeker:
             print(f"  Command: {' '.join(cmd[:5])}... ({len(cmd)} args total)")
             print()
 
-            # Execute TelSeekerPart2.py
+            # Inherit stdout/stderr so long jobs are visible live and the parent
+            # does not retain every round log in RAM until Part2 exits.
             import subprocess
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True
-            )
-
-            # Print Part2 output
-            if result.stdout:
-                print(result.stdout)
-
-            # Check execution result
-            if result.returncode != 0:
-                print(f"\n[Step 2/4] ERROR: TelSeekerPart2.py failed with exit code {result.returncode}")
-                if result.stderr:
-                    print(f"\nError output:")
-                    print(result.stderr)
-                raise RuntimeError(f"TelSeekerPart2.py failed")
+            subprocess.run(cmd, check=True)
 
             print(f"\n[Step 2/4] Chromosome end extension complete ✓")
             print()
@@ -686,7 +671,8 @@ class TelSeeker:
             '--kmer_size', str(self.kmer_size),
             '--work', str(self.work),
             '-t', str(self.thread),
-            '--edge', str(self.edge)
+            '--edge', str(self.edge),
+            '--motif', str(self.motif),
         ]
 
         # Add kmer_filter flag if enabled
@@ -783,7 +769,7 @@ class TelSeeker:
         results = []
         
         # Get all subdirectories
-        chr_end_dirs = sorted([d for d in part2_dir.iterdir() if d.is_dir()])
+        chr_end_dirs = sorted(d for d in part2_dir.iterdir() if d.is_dir() and not d.name.startswith("."))
         
         print(f"[Step 3/4] Found {len(chr_end_dirs)} chromosome ends to analyze")
         print()

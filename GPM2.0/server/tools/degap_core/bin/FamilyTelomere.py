@@ -7,12 +7,95 @@ import copy
 from dataclasses import replace
 import json
 from pathlib import Path
+import re
 import shutil
 
-from ExtensionFamilies import FamilySearch, atomic_json, fingerprint, read_json
+from ExtensionFamilies import AttemptResult, FamilySearch, sequence_identity, atomic_json, fingerprint, read_json
 from FamilyGap import prepare_context
 from FamilyRound import SingleRound
 from FamilyTools import content_hash
+
+ASSEMBLED_TELOMERE_WINDOW_BP = 2000
+ASSEMBLED_TELOMERE_MIN_REPEAT = 5
+ASSEMBLED_TELOMERE_MIN_BP = 500
+_COMPLEMENT = str.maketrans("ACGTacgt", "TGCAtgca")
+
+
+def _reverse_complement(sequence: str) -> str:
+    return sequence.translate(_COMPLEMENT)[::-1]
+
+
+def _read_single_fasta(path: Path) -> str:
+    chunks = []
+    headers = 0
+    with Path(path).open("r", encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith(">"):
+                headers += 1
+                if headers > 1:
+                    raise ValueError(f"Expected single-record FASTA for terminal telomere check: {path}")
+            else:
+                chunks.append(line.upper())
+    return "".join(chunks)
+
+
+def detect_assembled_terminal_telomere(
+    sequence_path: Path,
+    end_type: str,
+    motif: str,
+    *,
+    window_bp: int = ASSEMBLED_TELOMERE_WINDOW_BP,
+    min_repeat: int = ASSEMBLED_TELOMERE_MIN_REPEAT,
+    min_telomere_bp: int = ASSEMBLED_TELOMERE_MIN_BP,
+):
+    """Q3-donor-aligned terminal telomere detector for newly assembled extension ends.
+
+    Requires strict strand orientation (RC motif at 5'/L, forward motif at 3'/R),
+    outermost terminal window placement (default 2,000 bp), and a tandem repeat
+    tract of at least min_telomere_bp (default 500 bp) to prevent premature stops
+    on short subtelomeric interstitial telomeric sequences (ITS).
+    """
+    if not motif or end_type not in ("L", "R"):
+        return None
+    motif_upper = motif.strip().upper()
+    if not motif_upper or re.search(r"[^ACGT]", motif_upper):
+        raise ValueError(f"Invalid telomere motif: {motif}")
+    if window_bp < 1 or min_repeat < 1 or min_telomere_bp < 1:
+        raise ValueError("Assembled telomere thresholds must be positive")
+    sequence = _read_single_fasta(sequence_path)
+    if not sequence:
+        return None
+    expected_motif = _reverse_complement(motif_upper) if end_type == "L" else motif_upper
+    width = min(window_bp, len(sequence))
+    offset = 0 if end_type == "L" else len(sequence) - width
+    window = sequence[offset : offset + width]
+    best = None
+    pattern = f"(?:{re.escape(expected_motif)}){{{min_repeat},}}"
+    for match in re.finditer(pattern, window):
+        length = match.end() - match.start()
+        if length < min_telomere_bp:
+            continue
+        candidate = {
+            "motif": motif_upper,
+            "expected_motif": expected_motif,
+            "end_type": end_type,
+            "window_bp": window_bp,
+            "min_repeat": min_repeat,
+            "min_telomere_bp": min_telomere_bp,
+            "start1": offset + match.start() + 1,
+            "end1": offset + match.end(),
+            "max_telomere_bp": length,
+            "repeat_count": length // len(expected_motif),
+            "sequence_length": len(sequence),
+        }
+        if best is None or (candidate["max_telomere_bp"], -candidate["start1"]) > (
+            best["max_telomere_bp"], -best["start1"]
+        ):
+            best = candidate
+    return best
 
 
 def reject_legacy_telomere(directory):
@@ -61,6 +144,8 @@ def run_telomere(extender, *, extend=None):
     for name in ("nucmer", "delta-filter", "show-coords"):
         path = shutil.which(name)
         tools[name] = {"path": path, "sha256": content_hash(path) if path else None}
+    motif = getattr(extender, "motif", None)
+    terminal_min_bp = int(getattr(extender, "terminal_telomere_min_bp", ASSEMBLED_TELOMERE_MIN_BP))
     context = prepare_context(base, {"objective": "telomere", "tools": tools})
     context.update({
         "driver": "family-telomere-v2", "end_type": extender.end_type,
@@ -69,6 +154,18 @@ def run_telomere(extender, *, extend=None):
         "telomere_code": {name: content_hash(Path(__file__).parent / name)
                           for name in ("FamilyTelomere.py", "TelSeekerPart2.py", "TelomereTargets.py")},
     })
+    if motif:
+        context["assembled_telomere"] = {
+            "motif": motif.strip().upper(),
+            "window_bp": ASSEMBLED_TELOMERE_WINDOW_BP,
+            "min_repeat": ASSEMBLED_TELOMERE_MIN_REPEAT,
+            "min_telomere_bp": terminal_min_bp,
+        }
+    seed_has_assembled = bool(
+        motif and detect_assembled_terminal_telomere(
+            Path(extender.seed_file), extender.end_type, motif, min_telomere_bp=terminal_min_bp
+        )
+    )
     runner = SingleRound(base, context=context)
     extension = extend or runner
     search = FamilySearch(root, [("end", "leftward" if extender.end_type == "L" else "rightward",
@@ -85,6 +182,36 @@ def run_telomere(extender, *, extend=None):
                 raise ValueError("Missing completed telomere detection receipt")
             extender.round_num = attempt
             result = extender._check_connection(work, Path(sequence))
+            if result is None and motif and not seed_has_assembled:
+                matched = detect_assembled_terminal_telomere(
+                    Path(sequence), extender.end_type, motif, min_telomere_bp=terminal_min_bp
+                )
+                if matched:
+                    check_dir = Path(work) / "connection_check"
+                    check_dir.mkdir(parents=True, exist_ok=True)
+                    linker_out = (check_dir / f"round{attempt}.linker.fa").resolve()
+                    shutil.copy2(Path(sequence), linker_out)
+                    evidence_path = check_dir / "assembled-telomere.json"
+                    atomic_json(evidence_path, matched)
+                    result = {
+                        "success": True,
+                        "method": "assembled_telomere",
+                        "read_id": "assembled_telomere",
+                        "linker_file": str(linker_out),
+                        "alignment": {
+                            "identity": 100.0,
+                            "len1": matched["max_telomere_bp"],
+                            "s1": matched["start1"],
+                            "e1": matched["end1"],
+                            "s2": 1,
+                            "e2": matched["max_telomere_bp"],
+                        },
+                        "assembled_telomere": matched,
+                        "supporting_read_ids": [],
+                        "support_count_lower_bound": 0,
+                        "checked_reads": 0,
+                        "total_reads": 0,
+                    }
             # Paths occur in the existing Part2 connection result contract.
             return {"connection": json.loads(json.dumps(result, default=str))}
 
@@ -93,9 +220,19 @@ def run_telomere(extender, *, extend=None):
     def attempt(family, directory):
         result = extension(family, directory)
         if result.sequence_path:
+            # Local reassembly can clip more of the seed than it adds. Keep
+            # the last accepted version; never test a non-growing proposal for closure.
+            length = sequence_identity(result.sequence_path)[2]
+            if length <= family.current.length:
+                return AttemptResult(stop_reason=('shortened_proposal' if length < family.current.length else 'no_growth'))
             connection = check(result.sequence_path, family.attempts, directory)
             if connection:
-                result = replace(result, terminal_reason="telomere_connected")
+                term_reason = (
+                    "assembled_telomere_reached"
+                    if connection.get("method") == "assembled_telomere"
+                    else "telomere_connected"
+                )
+                result = replace(result, terminal_reason=term_reason)
         return result
 
     def no_opposite(left, right):
@@ -152,7 +289,12 @@ def run_telomere(extender, *, extend=None):
     extender.total_extension_length = search.total_length
     extender.connection_result = connection
     extender.end_signal = True
-    stop_reason = {"terminal": "telomere_connected", "round_limit": "max_rounds_reached",
+    terminal_reason = (
+        "assembled_telomere_reached"
+        if connection and connection.get("method") == "assembled_telomere"
+        else "telomere_connected"
+    )
+    stop_reason = {"terminal": terminal_reason, "round_limit": "max_rounds_reached",
                    "length_limit": "max_length_reached"}.get(search.status, family.stop_reason)
     result = extender._generate_result(Path(family.current.path), stop_reason)
     (root / "extension.log").write_text(

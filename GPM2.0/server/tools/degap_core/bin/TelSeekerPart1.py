@@ -31,14 +31,19 @@ import subprocess
 import tempfile
 import shutil
 import math
+import re
+from functools import lru_cache
 from pathlib import Path
 from typing import List
 from Bio import SeqIO
 from Bio.SeqRecord import SeqRecord
 from Bio.Seq import Seq
 
-# Import TRC calculation functions from TelSeekerCheck
-from TelSeekerCheck import calculate_trc
+
+def calculate_trc(*args, **kwargs):
+    # Compatibility entry point; read-shard workers do not need plotting dependencies.
+    from TelSeekerCheck import calculate_trc as calculate
+    return calculate(*args, **kwargs)
 
 
 # ===== Motif Filtering Functions =====
@@ -106,6 +111,13 @@ def _matches_any_motif_unit(kmer: str, patterns: set, mismatch: int) -> bool:
     return any(_hamming_distance(kmer, pattern) <= mismatch for pattern in patterns)
 
 
+@lru_cache(maxsize=64)
+def _exact_units(patterns, width):
+    # All alternatives have the same width. finditer makes exactly the same
+    # leftmost, non-overlapping choices as a slide-one / jump-width scan.
+    return re.compile('|'.join(re.escape(p) for p in sorted(patterns) if len(p) == width) or '(?!)')
+
+
 def count_terminal_telomere_hits(sequence: str, patterns: set,
                                  motif_length: int, mismatch: int = 0) -> int:
     """
@@ -118,6 +130,8 @@ def count_terminal_telomere_hits(sequence: str, patterns: set,
         return 0
 
     seq_str = (sequence or "").upper()
+    if mismatch == 0:
+        return sum(1 for _ in _exact_units(frozenset(patterns), motif_length).finditer(seq_str))
     hits = 0
     pos = 0
     while pos + motif_length <= len(seq_str):
@@ -128,6 +142,12 @@ def count_terminal_telomere_hits(sequence: str, patterns: set,
         else:
             pos += 1
     return hits
+
+
+@lru_cache(maxsize=32)
+def _strand_patterns(motif):
+    return (frozenset(motif_rotations(motif)),
+            frozenset(motif_rotations(get_reverse_complement(motif))))
 
 
 def classify_read_by_terminal_telomere(sequence: str, motif: str,
@@ -147,7 +167,7 @@ def classify_read_by_terminal_telomere(sequence: str, motif: str,
     if tel_mm not in {0, 1}:
         raise ValueError("tel_mm must be 0 or 1")
 
-    seq_str = (sequence or "").upper()
+    seq_str = sequence or ""
     motif_forward = (motif or "").upper()
     motif_length = len(motif_forward)
     if motif_length == 0:
@@ -168,8 +188,7 @@ def classify_read_by_terminal_telomere(sequence: str, motif: str,
     left_terminal = seq_str[:terminal_len]
     right_terminal = seq_str[-terminal_len:] if terminal_len > 0 else ""
 
-    forward_patterns = set(motif_rotations(motif_forward))
-    reverse_patterns = set(motif_rotations(get_reverse_complement(motif_forward)))
+    forward_patterns, reverse_patterns = _strand_patterns(motif_forward)
     required_hits = math.ceil(tel_n * tel_r)
 
     terminal_sequences = [left_terminal]
@@ -212,6 +231,30 @@ def classify_read_by_terminal_telomere(sequence: str, motif: str,
     }
 
 
+def shard_name(path):
+    path = Path(path)
+    # CGAT deliberately uses identical ordered chunk names for both technologies.
+    parent = path.parent.name
+    return f'{parent}-{path.name}' if parent in ('hifi_reads_part', 'ont_reads_part') else path.name
+
+
+def scan_shard(source, directory, motif, tel_n, tel_r, tel_mm):
+    name = shard_name(source)
+    total = left = right = both = 0
+    with (directory / ('left_' + name)).open('w') as left_out, (directory / ('right_' + name)).open('w') as right_out:
+        for record in SeqIO.parse(source, 'fasta'):
+            result = classify_read_by_terminal_telomere(str(record.seq), motif, tel_n, tel_r, tel_mm)
+            total += 1
+            if result['left_pass']:
+                SeqIO.write(record, left_out, 'fasta')
+                left += 1
+            if result['right_pass']:
+                SeqIO.write(record, right_out, 'fasta')
+                right += 1
+            both += int(result['left_pass'] and result['right_pass'])
+    (directory / ('stats_' + name + '.txt')).write_text(f'total={total}\nleft={left}\nright={right}\nboth={both}\n')
+
+
 class TeloReadsExtractor:
     """Extract telomeric reads from split read files using terminal read-end ratios."""
     
@@ -234,7 +277,7 @@ class TeloReadsExtractor:
             threads: Number of threads for parallel processing (-t parameter)
             trc_threshold: Compatibility option; terminal-ratio mode ignores it
             check_length: Compatibility option; terminal-ratio mode ignores it
-            batch_size: Number of reads to read at once (default: 1000)
+            batch_size: Compatibility option; each worker now streams records
             enable_second_filter: Enable second-level terminal-ratio filtering
             min_motif_count: Compatibility option; terminal-ratio mode ignores it
             overlapping: Compatibility option; terminal-ratio mode ignores it
@@ -329,7 +372,7 @@ class TeloReadsExtractor:
         print(f"  Terminal mismatch (--tel-mm): {self.tel_mm}")
         print(f"  Terminal length per end: {self.tel_n * len(self.motif)} bp")
         print(f"  Threads: {self.threads}")
-        print(f"  Batch size: {self.batch_size} reads")
+        print("  Shard scan: streaming one record at a time")
         print(f"  Output order: Platform-grouped, reads sorted by ID within each platform")
         print()
         
@@ -397,323 +440,48 @@ class TeloReadsExtractor:
         temp_dir = os.path.join(self.telo_reads_dir, "temp_parallel")
         os.makedirs(temp_dir, exist_ok=True)
 
-        try:
-            # Create processing script
-            script_path = self._create_processing_script(temp_dir)
+        script = self._create_processing_script(temp_dir)
+        file_list = Path(temp_dir) / 'file_list.txt'
+        file_list.write_text(''.join(f'{p}\n' for p in split_files))
+        subprocess.run(['parallel', '--will-cite', '-j', str(self.threads), sys.executable,
+                        script, '{}', '::::', str(file_list)], check=True)
 
-            # Create file list
-            file_list_path = os.path.join(temp_dir, "file_list.txt")
-            with open(file_list_path, 'w') as f:
-                for file_path in split_files:
-                    f.write(f"{file_path}\n")
-
-            # Run GNU parallel
-            parallel_cmd = [
-                'parallel', '--will-cite', '-j', str(self.threads),
-                sys.executable, script_path, '{}',
-                '::::', file_list_path
-            ]
-            
-            print(f"[Part1-NEW] Running parallel processing...")
-            result = subprocess.run(parallel_cmd, capture_output=True, text=True)
-            
-            if result.returncode != 0:
-                print(f"[Part1-NEW] Warning: parallel processing had issues")
-                print(f"  Return code: {result.returncode}")
-                if result.stderr:
-                    print(f"  Stderr: {result.stderr[:500]}")
-            
-            print("[Part1-NEW] Parallel processing completed")
-            
-        finally:
-            pass  # Keep temp_dir for merging
-    
     def _create_processing_script(self, temp_dir):
-        """Create Python script for processing single split file with window-based algorithm"""
-        script_path = os.path.join(temp_dir, "process_single_file.py")
-        
-        # Embed terminal-ratio functions directly to avoid import issues.
-        script_content = f'''#!/usr/bin/env python3
-import sys
-import os
-import math
-import re
-from Bio import SeqIO
-from Bio.Seq import Seq
+        # Import the same classifier used by pass two; do not generate a second
+        # implementation of motif matching or retain batches of long reads.
+        path = Path(temp_dir) / 'process_single_file.py'
+        path.write_text(f"""import sys
+from pathlib import Path
+sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})
+from TelSeekerPart1 import scan_shard
 
-# ===== Embedded terminal-ratio functions =====
-def _pattern_scramble_telo(pattern, cut_length):
-    pattern = (pattern or "").upper()
-    if not pattern:
-        return []
-    cut_length = max(1, cut_length)
-    extended = pattern * 2
-    kmers = set()
-    for i in range(len(pattern)):
-        fragment = extended[i:i + cut_length]
-        if len(fragment) == cut_length:
-            kmers.add(fragment)
-    kmers.update(str(Seq(kmer).reverse_complement()) for kmer in list(kmers))
-    return sorted(kmers)
+def patterns_to_search_topsicle(*args):
+    from TelSeekerCheck import patterns_to_search_topsicle as patterns
+    return patterns(*args)
 
-def patterns_to_search_topsicle(motif, cut_length):
-    kmers = _pattern_scramble_telo(motif, cut_length)
-    return [re.escape(kmer) for kmer in kmers]
+if __name__ == '__main__':
+    scan_shard(sys.argv[1], Path({str(temp_dir)!r}), {self.motif!r}, {self.tel_n}, {self.tel_r}, {self.tel_mm})
+""")
+        return str(path)
 
-def motif_rotations(motif):
-    motif = (motif or "").upper()
-    if not motif:
-        return []
-    doubled = motif + motif
-    return sorted(set(doubled[i:i + len(motif)] for i in range(len(motif))))
-
-def _hamming_distance(seq1, seq2):
-    return sum(base1 != base2 for base1, base2 in zip(seq1, seq2))
-
-def _matches_any_motif_unit(kmer, patterns, mismatch):
-    if mismatch == 0:
-        return kmer in patterns
-    return any(_hamming_distance(kmer, pattern) <= mismatch for pattern in patterns)
-
-def count_terminal_telomere_hits(sequence, patterns, motif_length, mismatch=0):
-    if motif_length <= 0:
-        return 0
-    seq_str = (sequence or "").upper()
-    hits = 0
-    pos = 0
-    while pos + motif_length <= len(seq_str):
-        kmer = seq_str[pos:pos + motif_length]
-        if _matches_any_motif_unit(kmer, patterns, mismatch):
-            hits += 1
-            pos += motif_length
-        else:
-            pos += 1
-    return hits
-
-def classify_read_by_terminal_telomere(sequence, motif, tel_n=100, tel_r=0.6, tel_mm=0):
-    seq_str = (sequence or "").upper()
-    motif_forward = (motif or "").upper()
-    motif_length = len(motif_forward)
-    if motif_length == 0:
-        return dict(passed=False, side=None, right_pass=False, left_pass=False)
-
-    terminal_len = min(len(seq_str), tel_n * motif_length)
-    left_terminal = seq_str[:terminal_len]
-    right_terminal = seq_str[-terminal_len:] if terminal_len > 0 else ""
-    terminal_sequences = [left_terminal]
-    if right_terminal != left_terminal:
-        terminal_sequences.append(right_terminal)
-
-    forward_patterns = set(motif_rotations(motif_forward))
-    reverse_patterns = set(motif_rotations(str(Seq(motif_forward).reverse_complement())))
-    required_hits = math.ceil(tel_n * tel_r)
-
-    best_forward_hits = max(
-        count_terminal_telomere_hits(term, forward_patterns, motif_length, tel_mm)
-        for term in terminal_sequences
-    )
-    best_reverse_hits = max(
-        count_terminal_telomere_hits(term, reverse_patterns, motif_length, tel_mm)
-        for term in terminal_sequences
-    )
-
-    right_pass = best_forward_hits >= required_hits
-    left_pass = best_reverse_hits >= required_hits
-
-    if right_pass and (not left_pass or best_forward_hits >= best_reverse_hits):
-        side = "right"
-    elif left_pass:
-        side = "left"
-    else:
-        side = None
-
-    return dict(
-        passed=right_pass or left_pass,
-        side=side,
-        right_pass=right_pass,
-        left_pass=left_pass,
-    )
-
-def process_file(input_file, motif, temp_dir, batch_size=1000,
-                 tel_n=100, tel_r=0.6, tel_mm=0):
-    """Process a single split file to extract terminal telomeric reads."""
-    base_name = os.path.basename(input_file)
-    left_output = os.path.join(temp_dir, "left_" + base_name)
-    right_output = os.path.join(temp_dir, "right_" + base_name)
-    stats_output = os.path.join(temp_dir, "stats_" + base_name + ".txt")
-    
-    left_reads = []
-    right_reads = []
-    total = 0
-    both_telo = 0
-
-    try:
-        with open(input_file, 'r') as handle:
-            record_iter = SeqIO.parse(handle, 'fasta')
-            
-            while True:
-                # Read a batch of reads
-                batch = []
-                for _ in range(batch_size):
-                    try:
-                        batch.append(next(record_iter))
-                    except StopIteration:
-                        break
-                
-                if not batch:
-                    break  # No more reads
-                
-                # Process each read in the batch
-                for record in batch:
-                    total += 1
-                    seq_str = str(record.seq).upper()
-
-                    terminal_result = classify_read_by_terminal_telomere(
-                        seq_str,
-                        motif,
-                        tel_n,
-                        tel_r,
-                        tel_mm
-                    )
-                    if terminal_result["right_pass"]:
-                        right_reads.append(record)
-                    if terminal_result["left_pass"]:
-                        left_reads.append(record)
-                    if terminal_result["right_pass"] and terminal_result["left_pass"]:
-                        both_telo += 1
-        
-        # Write results
-        with open(left_output, 'w') as f:
-            SeqIO.write(left_reads, f, 'fasta')
-        
-        with open(right_output, 'w') as f:
-            SeqIO.write(right_reads, f, 'fasta')
-        
-        # Write statistics
-        with open(stats_output, 'w') as f:
-            f.write("total=" + str(total) + "\\n")
-            f.write("left=" + str(len(left_reads)) + "\\n")
-            f.write("right=" + str(len(right_reads)) + "\\n")
-            f.write("both=" + str(both_telo) + "\\n")
-        
-        print("Processed " + input_file + ": L=" + str(len(left_reads)) + ", R=" + str(len(right_reads)))
-        
-    except Exception as e:
-        print("Error processing " + input_file + ": " + str(e))
-
-if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        print("Usage: python process_single_file.py <input_file>")
-        sys.exit(1)
-    
-    input_file = sys.argv[1]
-    process_file(
-        input_file,
-        motif="{self.motif}",
-        temp_dir="{temp_dir}",
-        batch_size={self.batch_size},
-        tel_n={self.tel_n},
-        tel_r={self.tel_r},
-        tel_mm={self.tel_mm}
-    )
-'''
-        
-        with open(script_path, 'w') as f:
-            f.write(script_content)
-        
-        return script_path
-    
     def _merge_results(self):
-        """Merge results from all parallel processes, ordered by platform (HiFi first, ONT second)"""
-        print(f"\n[Part1-NEW] Merging results...")
-        
-        temp_dir = os.path.join(self.telo_reads_dir, "temp_parallel")
-        
-        # Collect statistics
-        stats_files = glob.glob(os.path.join(temp_dir, "stats_*.txt"))
-        for stats_file in stats_files:
-            try:
-                with open(stats_file, 'r') as f:
-                    for line in f:
-                        if '=' in line:
-                            key, value = line.strip().split('=')
-                            if key == 'total':
-                                self.stats['total_reads'] += int(value)
-                            elif key == 'left':
-                                self.stats['left_telo'] += int(value)
-                            elif key == 'right':
-                                self.stats['right_telo'] += int(value)
-                            elif key == 'both':
-                                self.stats['both_telo'] += int(value)
-            except Exception as e:
-                print(f"Warning: Error reading stats from {stats_file}: {e}")
-        
-        # Calculate non-telomeric
-        self.stats['non_telo'] = (
-            self.stats['total_reads']
-            - self.stats['left_telo']
-            - self.stats['right_telo']
-            + self.stats['both_telo']
-        )
-        
-        # Merge left telomeric reads to temp1 file (platform-ordered)
-        print(f"[Part1-NEW] Merging left telomeric reads (HiFi first, ONT second)...")
-        with open(self.temp_left_output, 'w') as outfile, \
-             open(self.temp_left_hifi, 'w') as hifi_out, \
-             open(self.temp_left_ont, 'w') as ont_out:
-            # First: HiFi reads
-            for input_file in self.hifi_files:
-                base_name = os.path.basename(input_file)
-                left_file = os.path.join(temp_dir, f"left_{base_name}")
-                if os.path.exists(left_file) and os.path.getsize(left_file) > 0:
-                    try:
-                        for record in SeqIO.parse(left_file, 'fasta'):
-                            SeqIO.write(record, outfile, 'fasta')
-                            SeqIO.write(record, hifi_out, 'fasta')  # Also save to HiFi-specific file
-                    except Exception as e:
-                        print(f"Warning: Error reading {left_file}: {e}")
-            
-            # Second: ONT reads
-            for input_file in self.ont_files:
-                base_name = os.path.basename(input_file)
-                left_file = os.path.join(temp_dir, f"left_{base_name}")
-                if os.path.exists(left_file) and os.path.getsize(left_file) > 0:
-                    try:
-                        for record in SeqIO.parse(left_file, 'fasta'):
-                            SeqIO.write(record, outfile, 'fasta')
-                            SeqIO.write(record, ont_out, 'fasta')  # Also save to ONT-specific file
-                    except Exception as e:
-                        print(f"Warning: Error reading {left_file}: {e}")
-        
-        # Merge right telomeric reads to temp1 file (platform-ordered)
-        print(f"[Part1-NEW] Merging right telomeric reads (HiFi first, ONT second)...")
-        with open(self.temp_right_output, 'w') as outfile, \
-             open(self.temp_right_hifi, 'w') as hifi_out, \
-             open(self.temp_right_ont, 'w') as ont_out:
-            # First: HiFi reads
-            for input_file in self.hifi_files:
-                base_name = os.path.basename(input_file)
-                right_file = os.path.join(temp_dir, f"right_{base_name}")
-                if os.path.exists(right_file) and os.path.getsize(right_file) > 0:
-                    try:
-                        for record in SeqIO.parse(right_file, 'fasta'):
-                            SeqIO.write(record, outfile, 'fasta')
-                            SeqIO.write(record, hifi_out, 'fasta')  # Also save to HiFi-specific file
-                    except Exception as e:
-                        print(f"Warning: Error reading {right_file}: {e}")
-            
-            # Second: ONT reads
-            for input_file in self.ont_files:
-                base_name = os.path.basename(input_file)
-                right_file = os.path.join(temp_dir, f"right_{base_name}")
-                if os.path.exists(right_file) and os.path.getsize(right_file) > 0:
-                    try:
-                        for record in SeqIO.parse(right_file, 'fasta'):
-                            SeqIO.write(record, outfile, 'fasta')
-                            SeqIO.write(record, ont_out, 'fasta')  # Also save to ONT-specific file
-                    except Exception as e:
-                        print(f"Warning: Error reading {right_file}: {e}")
-        
+        temp_dir = Path(self.telo_reads_dir) / 'temp_parallel'
+        # Read only expected shards, not stale scratch from an interrupted run.
+        for path in self.hifi_files + self.ont_files:
+            stats = dict(line.split('=') for line in (temp_dir / ('stats_' + shard_name(path) + '.txt')).read_text().splitlines())
+            for key, name in [('total', 'total_reads'), ('left', 'left_telo'), ('right', 'right_telo'), ('both', 'both_telo')]:
+                self.stats[name] += int(stats[key])
+        self.stats['non_telo'] = self.stats['total_reads'] - self.stats['left_telo'] - self.stats['right_telo'] + self.stats['both_telo']
+        for side in ('left', 'right'):
+            with open(getattr(self, f'temp_{side}_output'), 'wb') as combined:
+                for kind in ('hifi', 'ont'):
+                    with open(getattr(self, f'temp_{side}_{kind}'), 'wb') as platform:
+                        for path in getattr(self, f'{kind}_files'):
+                            with (temp_dir / (side + '_' + shard_name(path))).open('rb') as src:
+                                for block in iter(lambda: src.read(1024 * 1024), b''):
+                                    combined.write(block)
+                                    platform.write(block)
+
         # Clean up temporary directory
         try:
             shutil.rmtree(temp_dir)
@@ -1213,7 +981,7 @@ def main():
         '--batch-size',
         type=int,
         default=1000,
-        help='Number of reads to read at once for each batch (default: 1000)'
+        help='Compatibility option; shards are scanned one record at a time'
     )
     
     parser.add_argument(

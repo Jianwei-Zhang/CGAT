@@ -1,4 +1,5 @@
 """Delete only known work products, after validating the entire publication."""
+import csv
 import json
 import re
 import shutil
@@ -67,10 +68,85 @@ def _gap(root):
     return set(result['artifacts'])
 
 
+def _clean_telomere(root, level):
+    from ExtensionFamilies import fingerprint
+    from FamilyTelomere import load_telomere_result
+    from FamilyTools import content_hash
+
+    part2 = _owned_directory(root / 'part2.chr.end.job')
+    part3 = _owned_directory(root / 'part3.integration.results')
+    targets = (root / 'genome.telomere.check/need_extension_chr_end.txt').read_text().splitlines()
+    with (part3 / 'check_part2_jobs.csv').open(newline='') as stream:
+        rows = list(csv.DictReader(stream))
+    if (not targets or len(targets) != len(set(targets)) or len(rows) != len(targets) or
+            {r['Chr_end'] for r in rows} != set(targets)):
+        raise ValueError('Incomplete TelSeeker endpoint publication')
+    _nonempty(root / 'visual.report/Global.report.html')
+    jobs = []
+    # Verify every end before removing anything. Round-zero successes have a
+    # direct check receipt instead of a family result. Negative ends have both.
+    for row in rows:
+        end = row['Chr_end']
+        if Path(end).name != end or not end.endswith(('.L', '.R')):
+            raise ValueError(f'Invalid endpoint: {end}')
+        job = _owned_directory(part2 / end)
+        direct = _owned_directory(job / 'direct.check')
+        receipt = json.loads((direct / 'telomere-check.json').read_text())
+        digest = receipt.pop('payload_sha256')
+        if (receipt['schema'] != 'telomere-check-v1' or digest != fingerprint(receipt) or
+                any(Path(n).name != n or content_hash(direct / n) != h for n, h in receipt['files'].items())):
+            raise ValueError(f'Invalid direct check receipt: {end}')
+        connection = receipt['connection']
+        if not connection:
+            result = load_telomere_result(_owned_directory(job / 'extension'))['result']
+            if result['chr_end'] != end or result['success'] != bool(result['connection_info']):
+                raise ValueError(f'Inconsistent extension result: {end}')
+            connection = result['connection_info']
+        if row['Extended'] != ('yes' if connection else 'no'):
+            raise ValueError(f'Inconsistent integration result: {end}')
+        if connection:
+            _nonempty(job / 'linker.info')
+            _fasta(job / 'linker.fa')
+            if content_hash(job / 'linker.fa') != content_hash(connection['linker_file']):
+                raise ValueError(f'Published linker differs from evidence: {end}')
+        jobs.append((job, bool(receipt['connection'])))
+    if any(r['Extended'] == 'yes' for r in rows):
+        _fasta(part3 / 'final.genome.fa')
+
+    for job, direct_only in jobs:
+        _prune(job, level, set())
+        if direct_only:
+            cache = job / 'telomere-alignments'
+            if level == 1 and cache.exists():
+                _remove(cache)
+            continue
+        # Only touch known scratch siblings of immutable version FASTAs and
+        # check receipts. Never traverse a symlink anywhere along the walk.
+        attempts = job / 'extension/attempts'
+        if attempts.is_dir() and not attempts.is_symlink():
+            for family in attempts.iterdir():
+                if not family.is_dir() or family.is_symlink():
+                    continue
+                for attempt in family.iterdir():
+                    if not attempt.is_dir() or attempt.is_symlink():
+                        continue
+                    for name in ('assembler', 'mapping', 'reads'):
+                        path = attempt / name
+                        if level == 1 and (path.exists() or path.is_symlink()):
+                            _remove(path)
+                        elif path.is_dir() and not path.is_symlink():
+                            _heavy(path)
+    if level == 1 and (part2 / '.telomere-target-cache').exists():
+        _remove(part2 / '.telomere-target-cache')
+    _prune(root, level, set())
+
+
 def clean_job(directory, level, mode):
     if level == 3:
         return
     root = _owned_directory(Path(directory).absolute())
+    if mode == 'telseeker':
+        return _clean_telomere(root, level)
     if mode == 'gapfiller':
         jobs = [(root, _gap(root))]
     else:
