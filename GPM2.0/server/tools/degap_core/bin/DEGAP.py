@@ -224,6 +224,7 @@ def getoptions():
 		print("Use '-h | --help' for same information")
 		sys.exit()
 
+	parser.add_argument("--bridge-plan", help=argparse.SUPPRESS)
 	args = parser.parse_args()
 	resolve_defaults(args, gapfill=args.mode == "gapfiller")
 
@@ -315,7 +316,7 @@ def getoptions():
 	kparameters = [args.kmer_size, args.kmer_num, args.kmer_filter]
 
 	# Resume functionality parameters
-	resume_params = (args.resume, args.resume_auto)
+	resume_params = (args.resume, args.resume_auto, getattr(args, "bridge_contigs", None), args.bridge_plan)
 
 	# Build return values (maintain same return format as original function)
 	if args.mode == "gapfiller":
@@ -1210,7 +1211,7 @@ print(f"Parameter list length: {len(parameter)}")  # Print parameter length for 
 print(parameter)
 
 # Unpack resume parameters
-resume_round, resume_auto = resume_params
+resume_round, resume_auto, bridge_contigs, bridge_plan = resume_params
 
 # Set up resume functionality
 if resume_auto:
@@ -1234,11 +1235,11 @@ if parameter[0] == "gapfiller":
     if resume_round is not None:
         # If specified which round to continue from, set resume_round attribute
         print(f"Preparing to continue from round{resume_round}...")
-        gapfiller = GapFiller(parameter, kparameters)
+        gapfiller = GapFiller(parameter, kparameters, bridge_contigs=bridge_contigs, bridge_plan=bridge_plan)
         gapfiller.resume_round = resume_round
     else:
         # Normal startup
-        GapFiller(parameter, kparameters)
+        GapFiller(parameter, kparameters, bridge_contigs=bridge_contigs, bridge_plan=bridge_plan)
 
     # 生成可视化报告
     output_dir = parameter[4]  # parameter[4] is the output directory

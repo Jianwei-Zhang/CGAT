@@ -1886,8 +1886,9 @@ def render(result, checked):
             '<div class="fr-lr-track" aria-hidden="true">'
             f'<span class="fr-id-fill" style="width:{id_pct:.1f}%"></span></div>'
         )
+        overhang_bp = bp(w.get("overhang") or 0)
         ovh_note = (
-            f' · {bi(f"{bp(w["overhang"])} overhang", f"悬垂 {bp(w["overhang"])}")}'
+            f' · {bi(f"{overhang_bp} overhang", f"悬垂 {overhang_bp}")}'
             if w.get("overhang")
             else ""
         )

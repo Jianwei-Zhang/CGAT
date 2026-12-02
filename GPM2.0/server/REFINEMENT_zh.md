@@ -59,7 +59,7 @@ bash /work/lgz_only/run_all.sh --gapfill-tools none
 
 | 顺序 / 参数标识 | 同时提供两种技术时 | 固定源码/分发版本 |
 | --- | --- | --- |
-| `01_degap` / `degap` | 一次原生混合输入运行 | DEGAP 2.0，revision `78993663dfd0211ca93958a7b3d72a525286373b` |
+| `01_degap` / `degap` | 一次原生混合输入运行 | DEGAP 2.0，revision `a5ad9fd8b7f688e912ff6d30d4007bd11582877c` |
 | `02_tgsgapcloser` / `tgsgapcloser` | 仅用 HiFi；没有 HiFi 时使用 ONT | TGS-GapCloser `1.2.1`，分发变体 `1.2.1_ml`、build 4；revision `52818b3e464209477baec506ade3240be43b4fa8` |
 | `03_quartet` / `quartet` | 一次 GapFiller 运行消费两组输入 | quarTeT `1.3.1`，revision `a44d8c87e3f4bcefaf43dc4134e88b6a21890265` |
 | `04_lrgapcloser` / `lrgapcloser` | 仅用 HiFi；没有 HiFi 时使用 ONT | LR_Gapcloser `1.0`、build `pl5321hdfd78af_0`；revision `156381adec01a5c664edbf5df1d866b5c70e82a1` |
@@ -109,6 +109,8 @@ FASTA 前缀取创建时的输出目录名。补跑失败不会替换上次成�
 缺口闭合和已有侧翼的变化分开判定。唯一的缺口边界锚能区分两者时，CGAT 可以接纳补丁，
 同时保留缺乏独立证据的 LGZ 原侧翼，缺口详情会列出保留区间及原生长度差。边界不确定时不猜切点，
 保留原生证据但不接纳不可分离的候选。与参考不同本身不是拒收理由。
+
+LGZ 有待补缺口时，CGAT 从各份组装中收集未用于 LGZ Final Path 的整条 contig，组成所有缺口共享的候选池。配方绑定数据集限定的 contig ID 和候选池摘要。外部 contig 桥必须能按原始数据集、坐标及方向逐碱基还原；读段桥则按派生序列交付，family 回执记录原始分子、双翼锚点、抛光方式及备选长度。可在 `final_path.json` 的接纳记录和 `sources.tsv` 中查看来源，原生临时目录清理后仍可追溯。
 
 新版 DEGAP 对每个原生缺口尝试运行一个双向任务。CGAT 校验已封存的 `family-result.json`，用原始侧翼核对候选，且只接纳有证据的接点区间，而不是整段候选。未补上的任务保留原因，不当成执行异常或 App 候选。升级时用新版 Server 的 `install.sh` 刷新同一个受管环境的工具锁，不必单建 DEGAP 环境；旧运行保留为历史，不当作新版任务复用。
 

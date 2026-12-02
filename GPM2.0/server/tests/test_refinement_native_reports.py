@@ -175,7 +175,12 @@ handlers.click(click);assert(click.prevented);assert.equal(frame.src,`pages/${na
             value["gaps"].append({"chromosome":"chr1", "gap_id":2, "gap_start":14, "gap_end":20, "filled":False})
             dump(gaps, value)
             result["provenance"]["execution"]["artifacts"][gaps.relative_to(root).as_posix()] = reports.digest(gaps)
-            dump(Path(result["staging"]) / "provenance.json", result["provenance"])
+            # Match publication semantics: replace the sealed artifact rather than
+            # rewriting a same-size JSON in the same filesystem clock tick.
+            provenance_path = Path(result['staging']) / 'provenance.json'
+            pending = provenance_path.with_suffix('.tmp')
+            dump(pending, result['provenance'])
+            pending.replace(provenance_path)
             marker = root / "04_refinement/01_degap/02_jobs" / result["run_id"] / "invocation.json"
             payload = json.loads(marker.read_text());payload["provenance_sha256"] = reports.digest(Path(result["staging"]) / "provenance.json");dump(marker, payload)
             native_fixture.create(home)

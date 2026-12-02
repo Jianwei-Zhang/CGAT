@@ -87,6 +87,10 @@ class JobManager:
         
         print(f"\n[2/3] Creating working directories...")
         self._create_working_directories(gaps_by_chromosome)
+        if self.degap_params.get('bridge_contigs'):
+            from DirectBridge import batch_plan
+            batch_plan(self.job_dirs, self.degap_params['bridge_contigs'], self.degap_params.get('edge',500),
+                       self.degap_params.get('MaximumExtensionLength'), self.degap_params.get('thread',1), self.output_dir)
         
         print(f"\n[3/3] Saving job configuration...")
         self._save_config()
@@ -262,6 +266,9 @@ class JobManager:
             if param_key in self.degap_params and self.degap_params[param_key] is not None:
                 cmd_parts.append(f"    {param_flag} {self.degap_params[param_key]} \\")
 
+        if self.degap_params.get('bridge_contigs'):
+            import shlex
+            cmd_parts.append("    --bridge-plan " + shlex.quote(str(job_dir.resolve() / 'bridge-input.json')) + " " + chr(92))
         for option in format_options(self.degap_params):
             cmd_parts.append("    " + " ".join(option) + " \\")
 
@@ -432,6 +439,7 @@ class GapFillingAnalyzer:
             'fill_length': final_result['fill_length'],
             'rounds': final_result['rounds'],
             'final_sequence_file': integration_file or final_result.get('final_sequence_file', ''),
+            **({'bridge': final_result['bridge']} if final_result.get('bridge') else {}),
             'junction': junction,
             'anchor_retries': final_result.get('anchor_retries', []),
             'connection_diagnostics': final_result.get('connection_diagnostics', []),
@@ -458,6 +466,7 @@ class GapFillingAnalyzer:
                         for f in result['families']}
             return {
                 'filled': closed,
+                **({'bridge': result['bridge']} if result.get('bridge') else {}),
                 'junction': result.get('junction'),
                 'anchor_retries': result.get('anchor_retries', []),
                 'connection_diagnostics': result.get('connection_diagnostics', []),

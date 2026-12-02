@@ -360,6 +360,8 @@ class AutoGapfiller:
         #     params['filterDepthHifi'] = self.args.filterDepthHifi
         # if self.args.filterDepthOnt is not None:
         #     params['filterDepthOnt'] = self.args.filterDepthOnt
+        if getattr(self.args, 'bridge_contigs', None):
+            params['bridge_contigs'] = str(Path(self.args.bridge_contigs).resolve(strict=True))
         params.update(MaximumExtensionLength=self.args.MaximumExtensionLength,
                       MaximumExtensionRound=self.args.MaximumExtensionRound,
                       kmer_filter=self.args.kmer_filter)

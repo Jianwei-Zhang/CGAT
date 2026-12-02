@@ -59,7 +59,7 @@ Use exactly the lowercase comma-separated identifiers shown above, without dupli
 
 | Order / identifier | Both technologies supplied | Pinned source/distribution |
 | --- | --- | --- |
-| `01_degap` / `degap` | One native mixed-input run | DEGAP 2.0, revision `78993663dfd0211ca93958a7b3d72a525286373b` |
+| `01_degap` / `degap` | One native mixed-input run | DEGAP 2.0, revision `a5ad9fd8b7f688e912ff6d30d4007bd11582877c` |
 | `02_tgsgapcloser` / `tgsgapcloser` | HiFi only; otherwise ONT | TGS-GapCloser `1.2.1`, distribution variant `1.2.1_ml`, build 4; revision `52818b3e464209477baec506ade3240be43b4fa8` |
 | `03_quartet` / `quartet` | One GapFiller run consuming both groups | quarTeT `1.3.1`, revision `a44d8c87e3f4bcefaf43dc4134e88b6a21890265` |
 | `04_lrgapcloser` / `lrgapcloser` | HiFi only; otherwise ONT | LR_Gapcloser `1.0`, build `pl5321hdfd78af_0`; revision `156381adec01a5c664edbf5df1d866b5c70e82a1` |
@@ -113,6 +113,8 @@ reports the retained interval and the native difference. If the boundary cannot
 be established, CGAT retains the native evidence but does not guess a cut or
 publish the inseparable edit. A mismatch to the reference is not itself a reason
 to reject an edit.
+
+When an LGZ chromosome contains a gap, the automatic DEGAP adapter builds one shared pool from assembly contigs not used in the LGZ Final Path. The recipe binds dataset-qualified contig IDs and the pool digest. For an external bridge, CGAT reconstructs the inserted interval from its original dataset, coordinates and strand before publication. For a read bridge, the patch is a derived sequence: the family result records the original molecules, anchor coordinates, polishing method and competing lengths. See the accepted edit in `final_path.json`, with source records in `sources.tsv`; these records survive native temporary-file cleanup.
 
 The pinned DEGAP revision runs one bidirectional job per native gap attempt. CGAT validates the sealed `family-result.json`, checks the candidate against the original flanks and admits only the evidenced junction interval, not the entire candidate. An unresolved job retains its reason and is neither an execution exception nor an App candidate. On upgrade, run the new Server `install.sh` to refresh the tool lock in the same managed environment; no separate DEGAP environment is needed. Old runs remain accessible as history and are not reused as results of the new recipe.
 

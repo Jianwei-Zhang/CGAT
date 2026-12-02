@@ -253,6 +253,7 @@ def binding(invocation, recipe, paths, input_hashes):
             "runtime_sha256": recipe["runtime_sha256"], "reads": recipe["reads"],
             "baseline_sha256": recipe["baseline_sha256"], "baseline_final_path_sha256": recipe["baseline_final_path_sha256"],
             "baseline_source_files": recipe["baseline_source_files"],
+            **({'bridge_pool': {'sha256':recipe['bridge_pool']['sha256'], 'members_sha256':fingerprint(recipe['bridge_pool']['members'])}} if recipe.get('bridge_pool') else {}),
             "native_input_sha256": recipe.get("native_input_sha256", recipe["baseline_sha256"]),
             "chromosome_names": recipe.get("chromosome_names"),
             "conversions": recipe.get("conversions", {}),
@@ -363,6 +364,7 @@ def capture(root, tool, run_id, native_directory, invocation, code, log, chromos
                 closed = family["status"] == "closed"
                 candidate = directory / (family.get("integration_sequence") or family["final_sequence"])
                 if ((row.get("filled") is True) != closed or row.get("junction") != family.get("junction")
+                        or row.get("bridge") != family.get("bridge")
                         or (closed and Path(row.get("final_sequence_file") or "") != candidate)):
                     raise PathError("DEGAP family gap row does not bind the sealed integration result")
                 continue  # Manifest-owned sequence can be empty for verified overlap deletion.

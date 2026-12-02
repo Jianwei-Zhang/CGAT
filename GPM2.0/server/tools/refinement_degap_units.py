@@ -35,7 +35,7 @@ except ModuleNotFoundError:
 
 NO_FILL = "Job execution completed but did not produce expected results"
 LOGS = ("process.log", "run.stdout.log", "run.stderr.log")
-ENGINE_REVISION = "78993663dfd0211ca93958a7b3d72a525286373b"
+ENGINE_REVISION = "a5ad9fd8b7f688e912ff6d30d4007bd11582877c"
 FAMILY = "family-result.json"
 FAMILY_NO_FILL = frozenset({"terminal", "round_limit", "length_limit", "exhausted"})
 FAMILY_FILES = {"connection-diagnostics.json", "family-components.fa", "family-report.html", "process.agp",
@@ -108,7 +108,7 @@ def outcome(directory, result, *, selected=None, family=False):
         if selected is not None and chosen != selected:
             raise PathError("DEGAP family selected result changed")
         return {"outcome": "completed" if closed else "completed_without_native_fill",
-                "analysis": {"rounds": rounds, "fill_type": ("extension" if rounds else "direct_connection") if closed else "unfilled",
+                "analysis": {**({"bridge": value["bridge"]} if "bridge" in value else {}), "rounds": rounds, "fill_type": ("extension" if rounds else "direct_connection") if closed else "unfilled",
                              "fill_length": value.get("gap_length", 0), "selected": chosen, "family_status": value["status"]},
                 "selected_fasta": {"name": chosen, "sha256": value["artifacts"][chosen]} if chosen else None,
                 "recoverable": True}
@@ -182,10 +182,27 @@ def input_binding(root, native, job, request=None):
     for value in argv:
         for prefix, role in ((str(directory), "@job"), (str(native), "@native")):
             if value == prefix or value.startswith(prefix + "/"):
-                value = role + value[len(prefix):]
+                value = role + value[len(prefix) :]
                 break
         normalized.append(value)
-    files = {"flanks/" + name: owned(root, directory / name) for name in ("seqleft.fasta", "seqright.fasta")}
+    files = {
+        "flanks/" + name: owned(root, directory / name)
+        for name in ("seqleft.fasta", "seqright.fasta")
+    }
+    launch_command = (request or {}).get("command", [])
+    if request and ("--bridge-plan" in argv) != ("--bridge-contigs" in launch_command):
+        raise PathError("DEGAP bridge input differs from sealed invocation")
+    if "--bridge-plan" in argv:
+        plan = owned(root, directory / "bridge-input.json")
+        if argv[argv.index("--bridge-plan") + 1] != str(plan):
+            raise PathError("Unexpected DEGAP bridge plan")
+        if (
+            request
+            and json.loads(plan.read_text()).get("pool")
+            != launch_command[launch_command.index("--bridge-contigs") + 1]
+        ):
+            raise PathError("DEGAP bridge donor pool differs from sealed invocation")
+        files["bridge/plan.json"] = plan
     preprocessor = owned(root, native / "01.reads_preprocessor")
     # Only accept the exact aliases from the sealed native launch, never a
     # user-selected link under processed_reads or an arbitrary linked directory.

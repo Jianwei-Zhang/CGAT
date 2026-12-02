@@ -97,3 +97,94 @@ class FastaCatalog:
             key = row["path_scope"], row["fasta_path"]
             unique[key] = {name: row[name] for name in ("path_scope", "fasta_path", "fasta_sha256")}
         return [unique[key] for key in sorted(unique)]
+
+
+def unused_bridge_pool(catalog, baseline, cache):
+    """Materialize one immutable, dataset-qualified pool shared by all gap workers."""
+    import fcntl
+    import hashlib
+    import json
+    import os
+    import tempfile
+
+    used = {(row["dataset"], row["contig"]) for row in catalog.manifest_rows(baseline)}
+    members = {}
+    # Canonical whole assemblies, not derived chromosome partitions. Old fixtures
+    # without a dataset table already register their original FASTAs directly.
+    table = workspace_join(catalog.root, "metadata/datasets.tsv")
+    originals = {}
+    if table.exists():
+        with table.open(newline="", encoding="utf-8") as stream:
+            originals = {
+                r["dataset_name"]: workspace_join(catalog.root, r["fasta_relpath"])
+                for r in csv.DictReader(stream, delimiter="\t")
+            }
+    file_hashes = {}
+    input_indexes = {}
+    for ds, ctg in sorted(set(catalog.sources) - used):
+        record = catalog.sources[ds, ctg]
+        if record["origin"] != "lgz":
+            continue
+        path = originals.get(ds, record["path"])
+        if path not in file_hashes:
+            file_hashes[path] = digest(path)
+        members["src_" + identity([ds, ctg])] = {
+            "dataset": ds,
+            "contig": ctg,
+            "fasta_relpath": path.relative_to(catalog.root).as_posix(),
+            "fasta_sha256": file_hashes[path],
+        }
+    if not members:
+        return None
+    root = Path(cache) / "bridge-contigs"
+    root.mkdir(exist_ok=True, parents=True)
+    name = identity(members)
+    receipt = root / (name + ".json")
+    with (root / (name + ".lock")).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if receipt.is_file():
+            payload = json.loads(receipt.read_text())
+            sha = payload["sha256"]
+            pool = root / (sha + ".fa")
+            if payload["members"] != members or digest(pool) != sha:
+                raise PathError("Changed shared bridge pool")
+        else:
+            h = hashlib.sha256()
+            with tempfile.NamedTemporaryFile(dir=root, delete=False) as stream:
+                tmp = Path(stream.name)
+                try:
+                    for key, m in members.items():
+                        ds, ctg = m["dataset"], m["contig"]
+                        header = (">" + key + "\n").encode()
+                        stream.write(header)
+                        h.update(header)
+                        path = catalog.root / m["fasta_relpath"]
+                        resolved = path.resolve()
+                        if resolved not in input_indexes:
+                            input_indexes[resolved] = (
+                                catalog.files[resolved]["index"]
+                                if resolved in catalog.files
+                                else IndexedFasta(
+                                    path,
+                                    catalog.index_directory
+                                    / ("bridge-" + identity(str(resolved)) + ".fa"),
+                                )
+                            )
+                        idx = input_indexes[resolved]
+                        for block in idx.blocks(ctg, 0, idx.records[ctg][0]):
+                            data = block.upper()
+                            stream.write(data)
+                            h.update(data)
+                        stream.write(b"\n")
+                        h.update(b"\n")
+                    stream.flush()
+                    sha = h.hexdigest()
+                    pool = root / (sha + ".fa")
+                    os.replace(tmp, pool)
+                finally:
+                    tmp.unlink(missing_ok=True)
+            payload = {"members": members, "sha256": sha}
+            tmp = receipt.with_suffix(".pending")
+            tmp.write_text(json.dumps(payload, sort_keys=True))
+            tmp.replace(receipt)
+    return {"path": str(pool), **payload}

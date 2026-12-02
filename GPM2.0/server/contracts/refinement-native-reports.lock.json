@@ -1,6 +1,6 @@
 {
   "basis": "The pinned family overview and detail use inline CSS/SVG/JS without an external script.",
-  "degap_revision": "78993663dfd0211ca93958a7b3d72a525286373b",
+  "degap_revision": "a5ad9fd8b7f688e912ff6d30d4007bd11582877c",
   "inline_data_images": [
     "data:image/svg+xml;charset=US-ASCII,%3Csvg%20width%3D%2214%22%20height%3D%228%22%20viewBox%3D%220%200%2014%208%22%20fill%3D%22none%22%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%3E%3Cpath%20d%3D%22M1%201L7%207L13%201%22%20stroke%3D%22%23495057%22%20stroke-width%3D%222%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22/%3E%3C/svg%3E",
     "data:image/svg+xml;charset=US-ASCII,%3Csvg%20width%3D%2212%22%20height%3D%227%22%20viewBox%3D%220%200%2012%207%22%20fill%3D%22none%22%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%3E%3Cpath%20d%3D%22M1%201L6%206L11%201%22%20stroke%3D%22%23334155%22%20stroke-width%3D%221.6%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22/%3E%3C/svg%3E"
@@ -23,9 +23,9 @@
   ],
   "visualizer_files_sha256": {
     "AutoGapfillerVisualizer.py": "1259474a2f5503b7e46677041c17c2e989395ebe9072ec26468a0aafdf99eb96",
-    "FamilyReport.py": "6ce16ea349ff56380472bec80175262af6e1f0da09c278d9522bebd3b33f406e",
+    "FamilyReport.py": "ab7d00b792a37e8e9665865abd87dcc0bc78538f2677f5bbc7a781006a57fb38",
     "FamilyReportStyle.py": "84b0282eadc486e5bdb6ccfc1acbd8c01dc05860ebf05c40aa1b852bd76b8fde",
-    "FamilyResult.py": "0c6fdfdc2221dd33f2d17534829c98d77bd545bece40f71aa12331298c9e7ac5",
+    "FamilyResult.py": "14ee8268c3eeefd5220595f540a803e5dc317d2f495a54d5d68db9ca13e3630d",
     "JunctionReport.py": "b80d1afc4d016a1d7769a5542e9082df11affd94e49372ea325f6df6330ea296",
     "ReportStyle.py": "a2966a0361a14b2a2e965a8e5ff70726206af9f1ffe8c4841b49c5e685c06109"
   }

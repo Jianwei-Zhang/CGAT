@@ -1426,6 +1426,11 @@ def render_tool_pages(summary, provenance, final, assets, *, page_size=PAGE_SIZE
                         ng_filled_html += '<br><small class="muted">' + esc(" · ".join(flank_statuses)) + '</small>'
                     ng_rows.append((f'<code>{esc(ng.get("gap_id", ""))}</code>', f'<span class="num">{esc(ng_coords)}</span>', ng_filled_html, esc(ng.get("fill_direction") or "—"), esc(ng_reason_cell)))
                 card += table([bi("原生 ID", "Native ID"), bi("坐标 (1-based 闭)", "Coords (1-based incl.)"), bi("原生判定", "Judgment"), bi("方向", "Dir"), bi("原因", "Reason")], ng_rows)
+            for edit in g_edits:
+                evidence = edit.get('evidence', {})
+                bridge = evidence.get('bridge')
+                if bridge:
+                    card += '<details><summary>' + esc(bridge['bridge_method']) + ' · ' + esc(bridge['confidence_tier']) + '</summary><pre>' + esc(json.dumps({'source':evidence.get('assembly_bridge_source'), **bridge},ensure_ascii=False,indent=2)) + '</pre></details>'
             if g_edits:
                 card += '<h3>' + bi("接纳修改", "Accepted changes") + '</h3>' + _summarize_reasons_html(g_edits)
             flanks = retained_flanks(g_edits) + [

@@ -12,6 +12,7 @@ import hashlib
 from pathlib import Path
 import re
 import shlex
+import shutil
 import sys
 import tempfile
 
@@ -140,7 +141,7 @@ def degap_worker_budget(
 
 def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir: Path, threads: int,
                     *, prefix: Path | None = None, runtime: dict | None = None, lock=None, jobs_dir: Path | None = None,
-                    shared_degap=None, project_root: Path | None = None, degap_parameters: dict | None = None, tool_parameters: dict | None = None) -> Invocation:
+                    shared_degap=None, bridge_pool=None, project_root: Path | None = None, degap_parameters: dict | None = None, tool_parameters: dict | None = None) -> Invocation:
     prefix = Path(prefix or sys.prefix).resolve()
     lock = lock or load_lock()
     runtime = runtime or validate_runtime(prefix, lock, tool=tool)
@@ -190,6 +191,14 @@ def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir:
         command = [python, "-B", str(engine), "--genome", str(baseline), "--output", str(native_dir),
                    "--work", str(degap_workers), "--thread", str(degap_threads), "--remove",
                    "3" if os.environ.get("CGAT_KEEP_NATIVE_INTERMEDIATES") == "1" else "1"]
+        polisher=shutil.which('racon', path=environment['PATH'])
+        if polisher:
+            path=Path(polisher).resolve()
+            recipe['bridge_polisher']={'path':str(path),'sha256':hashlib.sha256(path.read_bytes()).hexdigest()}
+        if bridge_pool:
+            native_safe_path(Path(bridge_pool['path']))
+            command.extend(('--bridge-contigs', bridge_pool['path']))
+            recipe['bridge_pool_sha256'] = bridge_pool['sha256']
         effective_degap = dict(default_degap() if degap_parameters is None else degap_parameters)
         if overrides:
             effective_degap.update(overrides)

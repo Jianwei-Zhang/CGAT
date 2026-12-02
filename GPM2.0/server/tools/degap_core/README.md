@@ -53,6 +53,8 @@ Optional chromosome-end review plots and 2 kb end FASTAs can be prepared before 
 
 In `GapFiller` and `AutoGapfiller`, candidate-read k-mer filtering is now enabled by default and can be disabled with `--no-kmer-filter`. For each gap, left and right extensions share a default cap of 10 total extension attempts (including normal failed attempts) and a 500,000 bp cumulative extension budget; a final completed attempt may exceed this length budget, and the budget is not an input gap size cutoff. Both limits can be customized via `--MaximumExtensionRound` and `--MaximumExtensionLength`, each of which accepts `unlimited` to remove its limit.
 
+For a single gap or a whole genome, optionally pass `--bridge-contigs donors.fa`. After testing direct flank overlap, DEGAP checks the unused contigs for exact dual-flank bridges before read extension. Whole-genome runs search the pool once for all gaps. When both families stop without an extension contig, selected reads can also bridge the gap: one strong molecule requires ≥3 kb/MAPQ 30 per flank, multiple independent molecules ≥2 kb/MAPQ 20. The family manifest records source/strand/cuts, confidence, support, alternatives and the decision; `--remove 1` retains this evidence. Closure does not certify the biological copy number of a repeat.
+
 Fill one gap between left and right flanking sequences (`gapfiller`):
 
 ```bash

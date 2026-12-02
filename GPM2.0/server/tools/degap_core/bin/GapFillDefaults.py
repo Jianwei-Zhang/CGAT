@@ -21,6 +21,8 @@ def extension_limit(value):
 
 def add_options(limits, filtering, *, gapfill=None):
     """gapfill=None defers defaults until DEGAP.py has resolved its mode."""
+    filtering.add_argument('--bridge-contigs', metavar='FASTA', default=argparse.SUPPRESS,
+                          help='Unused assembly contigs for exact dual-flank gap bridges')
     limits.add_argument('--' + ROUNDS, type=extension_limit, metavar='N|unlimited',
                         default=argparse.SUPPRESS,
                         help='Shared left/right attempts per gap, including unsuccessful attempts (GapFiller default: 10)')

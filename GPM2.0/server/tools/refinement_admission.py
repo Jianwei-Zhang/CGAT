@@ -143,6 +143,8 @@ def degap_family_proposal(row, baseline, integration, full_candidate, gaps, *, s
     elif (mode != "gap" or trim != 0 or min(gap_len, lcut + rcut + delta) < 0
           or max(lcut, rcut) > max_flank_replacement_bp):
         return None, "native_flank_replacement_exceeds_policy"
+    if row.get('bridge') and mode == 'gap' and (lcut or rcut or delta):
+        return None, 'bridge_must_preserve_original_flanks'
     bridge_len = lcut + rcut + gap_len + delta
     if len(full_candidate.records) != 1 or (integration is not None and len(integration.records) != 1):
         return None, "ambiguous_candidate_records"
@@ -164,6 +166,7 @@ def degap_family_proposal(row, baseline, integration, full_candidate, gaps, *, s
     edit_id = "degap-" + identity([name, start, end, native_job, artifact_sha256])[:24]
     return Edit(edit_id, "degap", name, start, end, replacement, tuple(g.gap_id for g in distinct), native_job,
                 {"method": method, "candidate_sha256": artifact_sha256, "native_gap_id": row.get("gap_id"),
+                 **({"bridge": row["bridge"]} if "bridge" in row else {}),
                  "native_coordinates": {key: row[key] for key in fields}, "junction": junction,
                  "anchors": {"left_bp": a, "right_bp": b},
                  "claim": "traceable native edit; not independent biological validation"}), "accepted"

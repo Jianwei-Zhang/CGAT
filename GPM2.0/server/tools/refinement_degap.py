@@ -20,7 +20,7 @@ try:
     from workspace_layout import automatic_dir, WorkspaceLayout, workspace_join
     from post_lgz_degap import IndexedFasta, check_environment, digest, stat_key, atomic_json, read_groups
     from refinement_path import identity, source_blocks, PathError
-    from refinement_sources import FastaCatalog
+    from refinement_sources import FastaCatalog, unused_bridge_pool
     from refinement_admission import degap_proposal, degap_family_proposal, exclude_conflicts, preserve_joint_sources
     from refinement_native_trace import CLOSED_GAP_POLICY, closed_gap_edits
     from refinement_publication import prepare_publication, verify_baseline
@@ -34,7 +34,7 @@ except ModuleNotFoundError:
     from .workspace_layout import automatic_dir, WorkspaceLayout, workspace_join
     from .post_lgz_degap import IndexedFasta, check_environment, digest, stat_key, atomic_json, read_groups
     from .refinement_path import identity, source_blocks, PathError
-    from .refinement_sources import FastaCatalog
+    from .refinement_sources import FastaCatalog, unused_bridge_pool
     from .refinement_admission import degap_proposal, degap_family_proposal, exclude_conflicts, preserve_joint_sources
     from .refinement_native_trace import CLOSED_GAP_POLICY, closed_gap_edits
     from .refinement_publication import prepare_publication, verify_baseline
@@ -65,6 +65,27 @@ def verify_engine(engine_root: Path) -> dict:
     if actual_python != {name for name in files if name.endswith(".py")}:
         raise PathError("DEGAP runtime contains unpinned Python source")
     return manifest
+
+
+def verify_external_bridge(source, pool, catalog, candidate):
+    member = (pool or {}).get('members', {}).get(source['id'])
+    if not member:
+        raise PathError('Bridge source absent from sealed candidate pool')
+    locator = dict(dataset=member['dataset'], contig=member['contig'], start=source['start']+1,
+                   end=source['end'], orientation=source['strand'])
+    h = hashlib.sha256()
+    for block in source_blocks(locator, catalog):
+        h.update(block)
+    if h.hexdigest() != source['sha256']:
+        raise PathError('Bridge source interval does not reconstruct')
+    if candidate:
+        candidate_hash = hashlib.sha256()
+        cname, (size, *_) = next(iter(candidate.records.items()))
+        for block in candidate.blocks(cname, 0, size):
+            candidate_hash.update(block.upper())
+        if h.digest() != candidate_hash.digest():
+            raise PathError('External bridge differs from native integration')
+    return locator
 
 
 def materialize_patches(edits, catalog, accepted_dir, *, tool="degap"):
@@ -114,13 +135,17 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
     root = root.resolve()
     layout = WorkspaceLayout.detect(root)
     if layout.version != 2:
-        raise PathError("post-LGZ refinement requires explicit migration to the numbered workspace")
+        raise PathError(
+            "post-LGZ refinement requires explicit migration to the numbered workspace"
+        )
     if type(threads) is not int or threads < 1:
         raise PathError("refinement thread budget must be positive")
     run_id = run_id or uuid.uuid4().hex
     if len(run_id) != 32 or any(c not in "0123456789abcdef" for c in run_id):
         raise PathError("invalid refinement run identity")
-    groups = read_groups({"schema_version": 2, "purpose": "post_lgz_degap_v1", **groups})
+    groups = read_groups(
+        {"schema_version": 2, "purpose": "post_lgz_degap_v1", **groups}
+    )
     check_environment(root, groups["hifi"] + groups["ont"])
     tools_root = Path(__file__).resolve().parent
     engine_root = tools_root / "degap_core"
@@ -169,16 +194,26 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
               "baseline_source_files": catalog.baseline_bindings(), "baseline_sha256": digest(baseline_fasta), "baseline_final_path_sha256": baseline_digest,
               "adapter_sources": {name: digest(tools_root / name) for name in ADAPTER_FILES}}
     shared = prepare_native_reads('degap', groups, shared_cache(layout), shared_degap=True)['conversions'] if gaps else {}
+    pool = unused_bridge_pool(catalog, baseline, shared_cache(layout)) if gaps else None
     dependencies = {}
+    if pool:
+        recipe['bridge_pool'] = pool
+        dependencies[pool['path']] = pool['sha256']
+        identities[Path(pool['path'])] = stat_key(Path(pool['path']))
     for conversion in shared.values():
         parent = Path(conversion['fasta']).parent
         parts = Path(conversion['parts'])
         for path in [*(parent/name for name in conversion['outputs']), parent/'conversion.json', *parts.iterdir()]:
             identities[path] = stat_key(path)
             dependencies[str(path)] = digest(path)
-    recipe['shared_reads'] = dependencies
+    recipe['shared_reads'] = {k:v for k,v in dependencies.items() if not pool or k != pool['path']}
     native_invocation = make_invocation("degap", baseline_fasta, groups, paths["03_native"], threads,
-                                        runtime=runtime, lock=lock, project_root=root, jobs_dir=paths["02_jobs"], degap_parameters=parameters, shared_degap=shared)
+                                        runtime=runtime, lock=lock, project_root=root, jobs_dir=paths["02_jobs"], degap_parameters=parameters, shared_degap=shared, bridge_pool=pool)
+    if 'bridge_polisher' in native_invocation.recipe:
+        polisher=native_invocation.recipe['bridge_polisher']
+        dependencies[polisher['path']]=polisher['sha256']
+        identities[Path(polisher['path'])]=stat_key(Path(polisher['path']))
+        recipe['bridge_polisher']=polisher
     if "minimap_filter" in native_invocation.recipe:
         recipe["minimap_filter"] = native_invocation.recipe["minimap_filter"]
     atomic_json(paths["01_inputs"] / "recipe.json", recipe)
@@ -265,7 +300,7 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
             full_path = candidate_path.parent / manifest["final_sequence"]
             full_before = stat_key(full_path)
             if (native_artifacts.get(full_path.relative_to(root).as_posix()) != digest(full_path)
-                    or row["junction"] != manifest["junction"]):
+                    or row.get("bridge") != manifest.get("bridge") or row["junction"] != manifest["junction"]):
                 raise PathError("DEGAP full candidate changed after native completion")
             full = IndexedFasta(full_path, catalog.index_directory / f"full-candidate-{index}.fa")
             with candidate_path.open("rb") as file:
@@ -274,6 +309,9 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
             candidate = None if empty else IndexedFasta(candidate_path, catalog.index_directory / f"candidate-{index}.fa")
             edit, reason = degap_family_proposal(row, fasta, candidate, full, gaps, **evidence_args,
                                                 **lock["tools"]["degap"]["parameters"])
+            if edit and row.get('bridge', {}).get('bridge_method') == 'external_contig_bridge':
+                locator = verify_external_bridge(row['bridge']['source'], pool, catalog, candidate)
+                edit = replace(edit, evidence={**edit.evidence, 'assembly_bridge_source': locator})
             if stat_key(full_path) != full_before:
                 raise PathError("DEGAP full candidate changed during admission")
         else:

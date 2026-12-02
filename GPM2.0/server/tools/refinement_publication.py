@@ -94,7 +94,9 @@ def prepare_publication(staging: Path, baseline: dict, baseline_fasta: Path, cat
     write_assembly(final, catalog, staging / "assembly.fa", remaining=remaining)
     write_json(staging / "final_path.json", final)
     write_table(staging / "sources.tsv", ["dataset", "contig", "length", "fasta_path", "path_scope", "origin", "fasta_sha256"],
-                catalog.manifest_rows(final))
+                catalog.source_rows({(r['dataset'],r['contig']) for r in catalog.manifest_rows(final)} |
+                                    set(trace_source_keys([e.evidence['assembly_bridge_source'] for e in edits
+                                                           if 'assembly_bridge_source' in e.evidence]))))
     write_table(staging / "remaining_gaps.tsv", ["chromosome", "start", "end", "original_gap_ids", "attribution"],
                 [{**row, "original_gap_ids": json.dumps(row["original_gap_ids"], separators=(",", ":"))} for row in remaining])
     original_gaps = final["original_gaps"]
@@ -128,6 +130,8 @@ def prepare_publication(staging: Path, baseline: dict, baseline_fasta: Path, cat
                   "execution": execution, "baseline": final["baseline"], "accepted_edit_count": len(edits),
                   "trace_sources": [{**row, "availability": "server_audit_artifact"}
                                     for row in catalog.source_rows(set(trace_source_keys([edit.evidence for edit in edits])))],
+                  **({'bridges':[{'edit_id':e.edit_id,'evidence':e.evidence['bridge']} for e in edits if 'bridge' in e.evidence]}
+                     if any('bridge' in e.evidence for e in edits) else {}),
                   "original_gap_count": len(original_gaps), "gap_outcomes": outcomes, "rejected_candidates": rejected,
                   "counts": {status: sum(g["status"] == status for g in outcomes) for status in ("closed", "partial", "unfilled", "rejected")},
                   "sequence_validation": "reconstructed_from_sources",

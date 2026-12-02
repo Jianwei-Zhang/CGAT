@@ -59,7 +59,7 @@ def load_result(directory):
     return result
 
 
-def publish_search(search, name=None, *, unclosed_families=None):
+def publish_search(search, name=None, *, unclosed_families=None, bridge=None):
     """Export one joined sequence, or separate unclosed family sequences.
 
     AGP components are actual exported cumulative sequences, not invented reads
@@ -78,7 +78,7 @@ def publish_search(search, name=None, *, unclosed_families=None):
     result_file = directory / "family-result.json"
     if result_file.exists():
         result = load_result(directory)
-        if (result["search_contract"] != search.contract_id or result["status"] != search.status or
+        if (result["search_contract"] != search.contract_id or result.get("family_search_status", result["status"]) != search.status or
                 result.get("unclosed_exports", list(search.families)) != exported):
             raise ValueError("Published result belongs to a different search")
         return result
@@ -126,9 +126,83 @@ def publish_search(search, name=None, *, unclosed_families=None):
             result["components"][key] = asdict(version)
         return key
 
-    if search.winner:
+    if bridge:
+        from JunctionRepair import POLICY
+
+        candidate, evidence = bridge
+        left0, right0 = (search.families[k].versions[0] for k in ("L", "R"))
+        left, right = read_sequence(left0.path), read_sequence(right0.path)
+        trim = max(0, -candidate["length"])
+        insert = "" if trim else candidate["seq"]
+        if trim and not (
+            left.endswith(candidate["seq"]) and right.startswith(candidate["seq"])
+        ):
+            raise ValueError(
+                "Overlapping bridge does not reconstruct both original ends"
+            )
+        sequence = left + insert + right[trim:]
+        final_text = f">{name}\n{sequence}\n"
+        result.update(
+            status="closed",
+            family_search_status=search.status,
+            winner={
+                "left_family": "L",
+                "right_family": "R",
+                "left_version": 0,
+                "right_version": 0,
+                "bridge_method": evidence["bridge_method"],
+            },
+            bridge=evidence,
+            gap_length=-trim if trim else len(insert),
+        )
+        for field in (
+            "bridge_method",
+            "confidence_tier",
+            "selection_reason",
+            "support_reads",
+            "alternative_candidates",
+            "alternative_clusters",
+        ):
+            if field in evidence:
+                result[field] = evidence[field]
+        result["junction"] = dict(
+            mode="overlap" if trim else "gap",
+            policy=POLICY,
+            gap_length=result["gap_length"],
+            left_replace_bases=0,
+            right_replace_bases=trim,
+            overlap_trim=trim,
+            flank_length_delta=0,
+            flanks={},
+            repairs=[],
+            warnings=[],
+        )
+        pieces = []
+        pos = 0
+        for key, full, start in [
+            ("left", left, 0),
+            ("bridge", insert, 0),
+            ("right", right, trim),
+        ]:
+            length = len(full) - start
+            if not length:
+                continue
+            pieces.append(dict(component=key, start=start, end=len(full)))
+            components.append(f">{key}\n{full}\n")
+            result["components"][key] = dict(
+                length=len(full), kind="original" if key != "bridge" else "bridge"
+            )
+            agp.append(
+                f"{name}\t{pos + 1}\t{pos + length}\t{len(pieces)}\tW\t{key}\t{start + 1}\t{len(full)}\t+"
+            )
+            pos += length
+        plan = dict(summary=result["junction"], bridge=evidence, pieces=pieces)
+    elif search.winner:
         winner = search.winner
-        left_family, right_family = search.families[winner.left_family], search.families[winner.right_family]
+        left_family, right_family = (
+            search.families[winner.left_family],
+            search.families[winner.right_family],
+        )
         left, right = left_family.versions[winner.left_version], right_family.versions[winner.right_version]
         sequence = joined_sequence(winner, left, right)
         final_text = f">{name}\n{sequence}\n"
@@ -169,9 +243,11 @@ def publish_search(search, name=None, *, unclosed_families=None):
     for family in search.families.values():
         summary.append("\t".join(map(str, (family.key, family.direction, family.attempts,
                                            len(family.versions), family.added_bases, family.stop_reason or ""))))
-    log = ["DEGAP extension-family search", f"Status: {search.status}",
+    log = ["DEGAP extension-family search", f"Status: {result['status']}",
            f"Total attempted rounds: {search.total_rounds}", f"totalExtensionLength: {search.total_length}"]
-    if search.winner:
+    if bridge:
+        log += ["GAP can be closed!", "Bridge method: " + result["bridge_method"]]
+    elif search.winner:
         log += ["GAP can be closed!", f"GAP Length: {result['gap_length']}",
                 f"Selected families: {search.winner.left_family}/{search.winner.left_version} + "
                 f"{search.winner.right_family}/{search.winner.right_version}"]
@@ -205,8 +281,8 @@ def publish_search(search, name=None, *, unclosed_families=None):
     }
     if result["junction"]:
         junction = result["junction"]
-        left0 = search.families[search.winner.left_family].versions[0].length
-        right0 = search.families[search.winner.right_family].versions[0].length
+        left0 = search.families[result["winner"]["left_family"]].versions[0].length
+        right0 = search.families[result["winner"]["right_family"]].versions[0].length
         first = left0-junction["left_replace_bases"]
         last = len(sequence)-(right0-junction["right_replace_bases"])
         outputs["junction-integration.fa"] = f">{name}.junction\n{sequence[first:last]}\n"
@@ -1179,7 +1255,8 @@ def render_family_report_from_data(result, families=None, junction_evidence=None
     checkpoint = families or {}
     if checkpoint.get("contract_id") and checkpoint["contract_id"] != result.get("search_contract"):
         raise ValueError("Checkpoint belongs to a different family search")
-    if any(key in checkpoint and checkpoint[key] != result.get(key) for key in ("status", "winner")):
+    expected = dict(status=result.get('family_search_status',result['status']), winner=None if result.get('bridge') else result.get('winner'))
+    if any(key in checkpoint and checkpoint[key] != expected[key] for key in ("status", "winner")):
         raise ValueError("Checkpoint does not match the published outcome")
     if "families" in checkpoint:
         def history(records):
@@ -1197,4 +1274,11 @@ def render_family_report_from_data(result, families=None, junction_evidence=None
         if data.get("connection_diagnostics") is not None and data["connection_diagnostics"] != connection_diagnostics:
             raise ValueError("Conflicting connection diagnostics")
         data["connection_diagnostics"] = connection_diagnostics
+    if data.get('bridge'):
+        # Do not draw a contig-overlap ribbon for a spanning molecule.
+        from html import escape
+        evidence=data['bridge']
+        return ('<!doctype html><html><head><meta charset="utf-8"><title>DEGAP bridge</title></head><body><h1>Closed · '+escape(data['final_sequence'])+
+                '</h1><p>'+escape(evidence['bridge_method'])+' · '+str(data['gap_length'])+' bp</p><p>'+escape(evidence['selection_reason'])+
+                '</p><h2>Dual-anchor evidence and alternatives / 双翼证据与备选</h2><pre>'+escape(json.dumps(evidence,indent=2))+'</pre></body></html>')
     return render(data, checkpoint.get("checked"))

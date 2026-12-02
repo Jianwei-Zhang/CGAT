@@ -97,14 +97,49 @@ def run_gap(base):
     job_started_at = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
     overlap = MummerOverlap(Path(local.out) / "family-overlaps", int(local.edge))
     context = prepare_context(local, overlap.contract)
+    from DirectBridge import windows, scan, external_winners, read_bridge, plan_winner
+    from ExtensionFamilies import read_json
+
+    context["code"]["DirectBridge.py"] = content_hash(
+        Path(__file__).with_name("DirectBridge.py")
+    )
+    racon = shutil.which("racon")
+    if racon:
+        context["tools"]["racon"] = {"path": racon, "sha256": content_hash(racon)}
+    wing_pair = None
+    budget = getattr(local, "MaximunExtensionLength", None)
+    bridge = None
+    if getattr(local, "bridge_plan", None) or getattr(local, "bridge_contigs", None):
+        wing_pair = windows(local.seqleft, local.seqright, int(local.edge))
+    if getattr(local, "bridge_plan", None):
+        context["bridge_plan"] = content_hash(local.bridge_plan)
+        plan = read_json(Path(local.bridge_plan))
+        bridge = plan_winner(plan, wing_pair, int(local.edge), budget)
+    elif getattr(local, "bridge_contigs", None):
+        context["bridge_pool"] = content_hash(local.bridge_contigs)
+        bridge = external_winners(
+            scan(
+                local.bridge_contigs,
+                {"gap": wing_pair},
+                "external",
+                int(local.edge),
+                budget,
+                local.thread,
+                local.out,
+            )
+        ).get("gap")
     seeds = [("L", "rightward", local.seqleft), ("R", "leftward", local.seqright)]
     overlap.configure_boundaries(local, seeds)
     prep_elapsed = round(max(0.0, time.monotonic() - t_job0), 3)
     prep_ended_at = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-    search = FamilySearch(local.out, seeds,
-                          primary="L", context=context,
-                          max_rounds=getattr(local, "MaximumExtensionRound", None),
-                          max_length=getattr(local, "MaximunExtensionLength", None))
+    search = FamilySearch(
+        local.out,
+        seeds,
+        primary="L",
+        context=context,
+        max_rounds=0 if bridge else getattr(local, "MaximumExtensionRound", None),
+        max_length=getattr(local, "MaximunExtensionLength", None),
+    )
     search.job_started_at = job_started_at
     search.job_start_mono = t_job0
     search.prep_timing = {
@@ -126,8 +161,17 @@ def run_gap(base):
         "edge": getattr(local, "edge", None),
     }
     search.run(SingleRound(local, context=context), overlap)
-    result = publish_search(search)
-    return SimpleNamespace(search=search, result=result,
-                           finalSeq=str(Path(local.out) / result["final_sequence"]),
-                           roundNum=search.total_rounds, extensionLen=search.total_length,
-                           endSignal=True, status=search.status)
+    if search.winner:
+        bridge = None
+    elif not bridge and not (Path(local.out) / "family-result.json").is_file():
+        bridge = read_bridge(search, local, wing_pair)
+    result = publish_search(search, bridge=bridge)
+    return SimpleNamespace(
+        search=search,
+        result=result,
+        finalSeq=str(Path(local.out) / result["final_sequence"]),
+        roundNum=search.total_rounds,
+        extensionLen=search.total_length,
+        endSignal=True,
+        status=result["status"],
+    )
