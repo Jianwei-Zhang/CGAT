@@ -39,7 +39,8 @@ def read_sequence(path):
 
 
 def parse_coords(path, left, right, *, left_offset, left_tail_length,
-                 right_tail_length, edge, min_overlap=10000, allow_containment=False, diagnostics=None):
+                 right_tail_length, edge, min_overlap=10000, allow_containment=False, diagnostics=None,
+                 block_sink=None):
     """Reference is right prefix; query is left suffix, as in old linkgap.
 
     Reject inverted overlaps. Return full sequence, zero-based half-open
@@ -74,7 +75,25 @@ def parse_coords(path, left, right, *, left_offset, left_tail_length,
             stats["blocks"] += 1
             if a > b or c > d:
                 stats["inverted"] += 1
+                if block_sink is not None:
+                    block_sink.append({
+                        "left_start": min(c, d) - 1 + left_offset,
+                        "left_end": max(c, d) + left_offset,
+                        "right_start": min(a, b) - 1,
+                        "right_end": max(a, b),
+                        "identity": round(identity, 2),
+                        "strand": "-",
+                    })
                 continue
+            if block_sink is not None:
+                block_sink.append({
+                    "left_start": c - 1 + left_offset,
+                    "left_end": d + left_offset,
+                    "right_start": a - 1,
+                    "right_end": b,
+                    "identity": round(identity, 2),
+                    "strand": "+",
+                })
             if initial and identity < 80:
                 continue
             blocks.append((c - 1 + left_offset, d + left_offset, a - 1, b, identity))
@@ -128,7 +147,13 @@ def parse_coords(path, left, right, *, left_offset, left_tail_length,
                                   first[0], last[1], first[2], last[3],
                                   {"alignment_type": "collinear_chain", "blocks": len(chain),
                                    "unresolved_bases": sum(max(b[0]-a[1], b[2]-a[3])
-                                                           for a, b in zip(chain, chain[1:]))}))
+                                                           for a, b in zip(chain, chain[1:])),
+                                   "chain_blocks": [
+                                       {"left_start": blk[0], "left_end": blk[1],
+                                        "right_start": blk[2], "right_end": blk[3],
+                                        "identity": round(blk[4], 2)}
+                                       for blk in chain
+                                   ]}))
     return matches
 
 
@@ -209,13 +234,25 @@ class MummerOverlap:
     def __call__(self, left, right):
         stages = []
         accepted = []
+        last_top_blocks = []
         # An empty clipped comparison is not proof of no full-sequence overlap.
         for full in (False, True):
-            matches, directory, stats = self._compare(left, right, full=full)
+            matches, directory, stats, raw_blocks = self._compare(left, right, full=full)
+            top_blocks = sorted(
+                raw_blocks,
+                key=lambda blk: (
+                    -min(blk["left_end"] - blk["left_start"], blk["right_end"] - blk["right_start"]),
+                    blk["left_start"],
+                    blk["right_start"],
+                ),
+            )[:32]
+            last_top_blocks = top_blocks
             reasons = []
             for candidate in matches:
                 details = dict(candidate.evidence or {})
                 details.update(stage="full" if full else "fast", adapter=self.contract["adapter"])
+                if top_blocks:
+                    details["alignment_blocks"] = top_blocks
                 candidate = replace(candidate, evidence=details)
                 if self.validator:
                     candidate, reason = self.validator(candidate, left, right, directory)
@@ -235,6 +272,8 @@ class MummerOverlap:
                 "right_family": right.family, "right_version": right.number,
                 "stages": stages, "status": "eligible" if accepted else "rejected",
                 "reason": stages[-1]["reason"]}
+        if last_top_blocks:
+            info["alignment_blocks"] = last_top_blocks[:16]
         self.diagnostics[(left, right)] = info
         return accepted
 
@@ -273,10 +312,12 @@ class MummerOverlap:
         self._stage(directory, "show-coords",
                     [self.tools["show-coords"], "-TrHcl", str(filtered)], [filtered], coords)
         stats = {}
+        raw_blocks = []
         matches = parse_coords(coords, left, right, left_offset=offset,
                                left_tail_length=len(left_tail), right_tail_length=len(right_tail),
-                               edge=self.edge, allow_containment=(full or (offset == 0 and len(right_tail) == right.length)), diagnostics=stats)
-        return matches, directory, stats
+                               edge=self.edge, allow_containment=(full or (offset == 0 and len(right_tail) == right.length)),
+                               diagnostics=stats, block_sink=raw_blocks)
+        return matches, directory, stats, raw_blocks
 
 
 def joined_sequence(connection, left, right):

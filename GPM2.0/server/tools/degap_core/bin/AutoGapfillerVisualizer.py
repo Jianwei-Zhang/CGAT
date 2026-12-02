@@ -444,125 +444,10 @@ class GapFillingVisualizer:
                     out[key] = [0, rounds]
         return out
 
-    def _build_gap_boundary_notes(self):
-        """Extract compact flank status & anchor backoff metadata per gap (without altering gapsByChrom)."""
-        gaps = self.gap_filling_results.get("gaps", []) if isinstance(self.gap_filling_results, dict) else []
-        out = {}
-        for g in gaps:
-            if not isinstance(g, dict):
-                continue
-            chrom = g.get("chromosome")
-            gid = g.get("gap_id")
-            if not chrom or gid is None:
-                continue
-            info = {}
-            j = g.get("junction")
-            if isinstance(j, dict):
-                flanks = j.get("flanks")
-                if isinstance(flanks, dict):
-                    st_map = {}
-                    for side in ("L", "R", "left", "right"):
-                        fd = flanks.get(side)
-                        if isinstance(fd, dict) and fd.get("status"):
-                            sk = "L" if side.upper().startswith("L") else "R"
-                            st_map[sk] = str(fd["status"]).strip().lower()
-                    if st_map:
-                        info["flanks"] = st_map
-                repairs = j.get("repairs")
-                if isinstance(repairs, list) and repairs:
-                    acc = sum(1 for r in repairs if isinstance(r, dict) and str(r.get("status", "")).lower() == "accepted")
-                    ret = sum(1 for r in repairs if isinstance(r, dict) and str(r.get("status", "")).lower() == "retained")
-                    prot = sum(1 for r in repairs if isinstance(r, dict) and str(r.get("status", "")).lower() == "protected")
-                    info["arp"] = [acc, ret, prot]
-            retries = g.get("anchor_retries")
-            if retries is None and isinstance(j, dict):
-                retries = j.get("anchor_retries")
-            if isinstance(retries, list) and retries:
-                info["backoff"] = len(retries)
-            if info:
-                out[f"{chrom}:{gid}"] = info
-        return out
-
-    def _build_boundary_summary_html(self):
-        """Render a compact 1-line global boundary/backoff summary below the 02 tasks table."""
-        gaps = self.gap_filling_results.get("gaps", []) if isinstance(self.gap_filling_results, dict) else []
-        f_pres = f_rep = f_conf = 0
-        e_acc = e_ret = e_prot = 0
-        bo_total = bo_gaps = 0
-        for g in gaps:
-            if not isinstance(g, dict):
-                continue
-            j = g.get("junction")
-            if isinstance(j, dict):
-                flanks = j.get("flanks")
-                if isinstance(flanks, dict):
-                    seen_sides = set()
-                    for side in ("L", "R", "left", "right"):
-                        fd = flanks.get(side)
-                        if isinstance(fd, dict) and fd.get("status"):
-                            sk = "L" if side.upper().startswith("L") else "R"
-                            if sk in seen_sides:
-                                continue
-                            seen_sides.add(sk)
-                            st = str(fd["status"]).strip().lower()
-                            if st == "preserved":
-                                f_pres += 1
-                            elif st == "repaired":
-                                f_rep += 1
-                            elif st == "conflict":
-                                f_conf += 1
-                repairs = j.get("repairs")
-                if isinstance(repairs, list):
-                    for r in repairs:
-                        if not isinstance(r, dict):
-                            continue
-                        rst = str(r.get("status", "")).lower()
-                        if rst == "accepted":
-                            e_acc += 1
-                        elif rst == "retained":
-                            e_ret += 1
-                        elif rst == "protected":
-                            e_prot += 1
-            retries = g.get("anchor_retries")
-            if retries is None and isinstance(j, dict):
-                retries = j.get("anchor_retries")
-            if isinstance(retries, list) and retries:
-                bo_total += len(retries)
-                bo_gaps += 1
-        parts = []
-        if f_pres or f_rep or f_conf:
-            parts.append(
-                '<span><span class="lang-en">Flanks (preserved / repaired / conflict)</span>'
-                '<span class="lang-zh">侧翼（保持 / 修订 / 冲突）</span> '
-                f'<b class="num">{f_pres} / {f_rep} / {f_conf}</b></span>'
-            )
-        if e_acc or e_ret or e_prot:
-            parts.append(
-                '<span><span class="lang-en">Terminal edits (A / R / P)</span>'
-                '<span class="lang-zh">末端修订（采用 / 保留 / 保护）</span> '
-                f'<b class="num">{e_acc} / {e_ret} / {e_prot}</b></span>'
-            )
-        if bo_total:
-            parts.append(
-                '<span><span class="lang-en">Anchor backoff</span>'
-                '<span class="lang-zh">锚点回退</span> '
-                f'<b class="num">{bo_total}</b> '
-                f'<span class="lang-en">({bo_gaps} gaps)</span>'
-                f'<span class="lang-zh">（{bo_gaps} 个缺口）</span></span>'
-            )
-        if not parts:
-            return ""
-        return (
-            '\n                <div class="reads-bar" style="margin-top:10px;">'
-            + "".join(parts)
-            + '</div>'
-        )
-
     def _create_full_html(self):
         """创建完整的 HTML 内容"""
         summary = self.gap_filling_results.get('summary', {})
 
-        boundary_summary_html = self._build_boundary_summary_html()
         current_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         header_time = current_time[:16]
         total_gaps = summary.get('total_gaps', 0)
@@ -614,14 +499,12 @@ class GapFillingVisualizer:
             }
         slim_runtime = self._build_slim_runtime()
         gap_ext_rounds = self._build_gap_ext_rounds()
-        gap_boundary_notes = self._build_gap_boundary_notes()
         js_summary = json.dumps(summary, separators=(',', ':'))
         js_gaps_by_chrom = json.dumps(slim_gaps_by_chrom, separators=(',', ':'), default=str)
         js_preprocessing_config = json.dumps(self.preprocessing_config if self.preprocessing_config else {}, separators=(',', ':'))
         js_integration_config = json.dumps(self.integration_config if self.integration_config else {}, separators=(',', ':'))
         js_runtime_summary = json.dumps(slim_runtime, separators=(',', ':'), default=str)
         js_gap_ext_rounds = json.dumps(gap_ext_rounds, separators=(',', ':'))
-        js_gap_boundary_notes = json.dumps(gap_boundary_notes, separators=(',', ':'))
 
         extra_css = """
         .table-toggle-container {
@@ -2019,6 +1902,62 @@ class GapFillingVisualizer:
         .reads-bar { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); font-size: var(--text-xs); color: var(--ink-muted); }
         .reads-bar b { color: var(--ink); font-weight: 600; }
         table.hide-uniform-dir [data-col="dir"] { display: none; }
+
+        /* 02 Gap Filling Tasks Table (aligned with 01 dataset-table & CGAT table rhythm) */
+        #tasks-table-container {
+            border: 1px solid var(--border);
+            border-radius: var(--radius-sm);
+            background: var(--surface);
+        }
+
+        #gapFillingTasksTable {
+            width: 100%;
+            table-layout: auto;
+            border-collapse: collapse;
+            font-size: var(--text-sm);
+        }
+
+        #gapFillingTasksTable thead th {
+            background: var(--surface-subtle);
+            color: var(--ink-secondary);
+            font-size: var(--text-xs);
+            font-weight: 600;
+            padding: 9px 14px;
+            border-bottom: 1px solid var(--border);
+            white-space: nowrap;
+            position: sticky;
+            top: 0;
+            z-index: 2;
+        }
+
+        #gapFillingTasksTable tbody td {
+            padding: 9px 14px;
+            vertical-align: middle;
+            border-bottom: 1px solid var(--border-subtle, var(--border));
+        }
+
+        #gapFillingTasksTable tbody tr:last-child td {
+            border-bottom: 0;
+        }
+
+        #gapFillingTasksTable [data-col="chr"] { width: 16%; text-align: left; white-space: nowrap; }
+        #gapFillingTasksTable td[data-col="chr"] { font-weight: 600; color: var(--ink); }
+        #gapFillingTasksTable [data-col="gid"] { width: 10%; text-align: left; white-space: nowrap; }
+        #gapFillingTasksTable [data-col="region"] { width: 26%; text-align: left; }
+        #gapFillingTasksTable td[data-col="region"] .region-main { color: var(--ink); font-weight: 500; }
+        #gapFillingTasksTable td[data-col="region"] .region-span { color: var(--ink-muted); font-weight: 400; font-size: 0.78rem; margin-left: 6px; }
+        #gapFillingTasksTable [data-col="status"] { width: 15%; text-align: left; white-space: nowrap; }
+        #gapFillingTasksTable [data-col="dir"] { width: 11%; text-align: left; white-space: nowrap; }
+        #gapFillingTasksTable [data-col="rounds"] { width: 12%; text-align: left; white-space: nowrap; }
+        #gapFillingTasksTable [data-col="len"] { width: 12%; text-align: left; white-space: nowrap; }
+        #gapFillingTasksTable [data-col="action"] { width: 9%; text-align: right; white-space: nowrap; }
+
+        @media (max-width: 760px) {
+            #gapFillingTasksTable thead th,
+            #gapFillingTasksTable tbody td {
+                padding: 8px 10px;
+            }
+        }
         """
 
         css = report_css(extra_css)
@@ -2208,36 +2147,34 @@ class GapFillingVisualizer:
                     <table id="gapFillingTasksTable">
                         <thead>
                             <tr>
-                                <th class="lang-en">
+                                <th data-col="chr" class="lang-en">
                                     Chromosome
                                     <span class="chrom-filter-icon" tabindex="0" role="button" aria-label="Filter chromosome" onclick="toggleFilterMenu('tasks', event)" onkeydown="if(event.key==='Enter'||event.key===' '){{event.preventDefault();toggleFilterMenu('tasks', event);}}">
                                         ▼
                                         <div id="tasks-chrom-filter" class="chrom-filter-menu"></div>
                                     </span>
                                 </th>
-                                <th class="lang-zh">
+                                <th data-col="chr" class="lang-zh">
                                     染色体
                                     <span class="chrom-filter-icon" tabindex="0" role="button" aria-label="筛选染色体" onclick="toggleFilterMenu('tasks', event)" onkeydown="if(event.key==='Enter'||event.key===' '){{event.preventDefault();toggleFilterMenu('tasks', event);}}">
                                         ▼
                                         <div id="tasks-chrom-filter-zh" class="chrom-filter-menu"></div>
                                     </span>
                                 </th>
-                                <th class="lang-en">Gap ID</th>
-                                <th class="lang-zh">Gap ID</th>
-                                <th class="lang-en">Region</th>
-                                <th class="lang-zh">原始区域</th>
-                                <th class="lang-en">Filled</th>
-                                <th class="lang-zh">状态</th>
+                                <th data-col="gid" class="lang-en">Gap ID</th>
+                                <th data-col="gid" class="lang-zh">Gap ID</th>
+                                <th data-col="region" class="lang-en">Region</th>
+                                <th data-col="region" class="lang-zh">原始区域</th>
+                                <th data-col="status" class="lang-en">Filled</th>
+                                <th data-col="status" class="lang-zh">状态</th>
                                 <th data-col="dir" class="lang-en">Direction</th>
                                 <th data-col="dir" class="lang-zh">方向/模式</th>
-                                <th class="lang-en">Rounds</th>
-                                <th class="lang-zh">轮次</th>
-                                <th class="lang-en">Fill Length</th>
-                                <th class="lang-zh">填补长度</th>
-                                <th class="lang-en">Boundary / Backoff</th>
-                                <th class="lang-zh">边界 / 回退</th>
-                                <th class="lang-en">Details</th>
-                                <th class="lang-zh">详情</th>
+                                <th data-col="rounds" class="lang-en">Rounds</th>
+                                <th data-col="rounds" class="lang-zh">轮次</th>
+                                <th data-col="len" class="lang-en">Fill Length</th>
+                                <th data-col="len" class="lang-zh">填补长度</th>
+                                <th data-col="action" class="lang-en">Details</th>
+                                <th data-col="action" class="lang-zh">详情</th>
                             </tr>
                         </thead>
                         <tbody id="gapFillingTasksTableBody">
@@ -2247,7 +2184,7 @@ class GapFillingVisualizer:
                     <div class="table-toggle-container">
                         <button type="button" id="tasks-toggle-btn" class="table-toggle-btn" onclick="toggleTableExpand('tasks')"><span class="lang-en">Expand</span><span class="lang-zh">展开</span></button>
                     </div>
-                </div>{boundary_summary_html}
+                </div>
 
                 <!-- Hidden coordinate table anchors retained for script/test compatibility -->
                 <div class="sec-appendices" hidden>
@@ -2365,7 +2302,6 @@ class GapFillingVisualizer:
         const integrationConfig = {js_integration_config};
         const runtimeSummary = {js_runtime_summary};
         const gapExtRounds = {js_gap_ext_rounds};
-        const gapBoundaryNotes = {js_gap_boundary_notes};
 
         // Current language & chart view state (default: EN + Light theme)
         let currentLang = 'en';
@@ -2934,36 +2870,7 @@ class GapFillingVisualizer:
             }}
         }}
 
-        function formatBoundaryBadge(chrom, gap) {{
-            const note = gapBoundaryNotes && gapBoundaryNotes[`${{chrom}}:${{gap.gap_id}}`];
-            if (!note) return '<span class="muted">—</span>';
-            const pills = [];
-            if (note.flanks) {{
-                const lSt = note.flanks.L, rSt = note.flanks.R;
-                const conflicts = [];
-                const repaired = [];
-                if (lSt === 'conflict') conflicts.push('L');
-                if (rSt === 'conflict') conflicts.push('R');
-                if (lSt === 'repaired') repaired.push('L');
-                if (rSt === 'repaired') repaired.push('R');
-                const arpTip = Array.isArray(note.arp) ? ` · A/R/P ${{note.arp.join('/')}}` : '';
-                if (conflicts.length > 0) {{
-                    const sideLbl = conflicts.join('/');
-                    pills.push(`<span class="rt-badge tone-warn" title="Original flank retained${{escapeHtml(arpTip)}}">${{bilingualSpan(`${{sideLbl}} conflict`, `${{sideLbl}} 冲突保留`)}}</span>`);
-                }} else if (repaired.length > 0) {{
-                    const sideLbl = repaired.join('/');
-                    pills.push(`<span class="rt-badge tone-info" title="Flank repaired${{escapeHtml(arpTip)}}">${{bilingualSpan(`${{sideLbl}} repaired`, `${{sideLbl}} 已修订`)}}</span>`);
-                }} else if (lSt === 'preserved' || rSt === 'preserved') {{
-                    pills.push(`<span class="rt-badge tone-ok" title="Flanks preserved${{escapeHtml(arpTip)}}">${{bilingualSpan('Preserved', '末端保持')}}</span>`);
-                }}
-            }}
-            if (note.backoff && note.backoff > 0) {{
-                pills.push(`<span class="rt-badge tone-warn">${{bilingualSpan(`Backoff ${{note.backoff}}×`, `回退 ${{note.backoff}} 次`)}}</span>`);
-            }}
-            return pills.length ? pills.join(' ') : '<span class="muted">—</span>';
-        }}
-
-        // Populate Gap Filling Tasks Table (includes projected final coords & boundary/backoff summary)
+        // Populate Gap Filling Tasks Table (includes projected final coords for unfilled gaps)
         function populateGapFillingTasksTable() {{
             const tbody = document.getElementById('gapFillingTasksTableBody');
             const table = document.getElementById('gapFillingTasksTable');
@@ -2990,12 +2897,13 @@ class GapFillingVisualizer:
                 sortedGaps.forEach(gap => {{
                     const region = `${{formatNumber(gap.gap_start)}} - ${{formatNumber(gap.gap_end)}}`;
                     const origSpan = getOriginalGapLength(gap);
-                    let regionSub = origSpan > 0 ? `<span class="cell-subnote">${{escapeHtml(formatBP(origSpan))}}</span>` : '';
+                    const regionSpan = origSpan > 0 ? `<span class="region-span">· ${{escapeHtml(formatBP(origSpan))}}</span>` : '';
+                    let regionSub = '';
                     if (!gap.filled) {{
                         const proj = projByGapId[String(gap.gap_id)];
                         if (proj && proj.offset !== 0) {{
                             const finalRange = `${{formatNumber(proj.finalStart)}} - ${{formatNumber(proj.finalEnd)}}`;
-                            regionSub += `<span class="cell-subnote">${{bilingualSpan(
+                            regionSub = `<span class="cell-subnote">${{bilingualSpan(
                                 `Final: ${{escapeHtml(finalRange)}} (${{escapeHtml(formatSignedBP(proj.offset))}})`,
                                 `终版：${{escapeHtml(finalRange)}}（${{escapeHtml(formatSignedBP(proj.offset))}}）`
                             )}}</span>`;
@@ -3006,14 +2914,14 @@ class GapFillingVisualizer:
                     let statusBadge;
                     if (gap.filled) {{
                         if (gap.fill_type === 'direct_connection') {{
-                            statusBadge = '<span class="rt-badge tone-ok" data-i18n-en="Filled · Direct" data-i18n-zh="已填补 · 直连">已填补 · 直连</span>';
+                            statusBadge = '<span class="rt-badge tone-ok" data-i18n-en="Filled · Direct" data-i18n-zh="已填补 · 直连">Filled · Direct</span>';
                         }} else if (gap.fill_type === 'extension') {{
-                            statusBadge = '<span class="rt-badge tone-ok" data-i18n-en="Filled · Ext" data-i18n-zh="已填补 · 延伸">已填补 · 延伸</span>';
+                            statusBadge = '<span class="rt-badge tone-ok" data-i18n-en="Filled · Ext" data-i18n-zh="已填补 · 延伸">Filled · Ext</span>';
                         }} else {{
-                            statusBadge = '<span class="rt-badge tone-ok" data-i18n-en="Filled" data-i18n-zh="已填补">已填补</span>';
+                            statusBadge = '<span class="rt-badge tone-ok" data-i18n-en="Filled" data-i18n-zh="已填补">Filled</span>';
                         }}
                     }} else {{
-                        statusBadge = '<span class="rt-badge tone-err" data-i18n-en="Unfilled" data-i18n-zh="未填补">未填补</span>';
+                        statusBadge = '<span class="rt-badge tone-err" data-i18n-en="Unfilled" data-i18n-zh="未填补">Unfilled</span>';
                     }}
 
                     // Direction column (auto-hidden when uniform across all gaps)
@@ -3025,24 +2933,22 @@ class GapFillingVisualizer:
 
                     // Fill length - distinguish 0 bp, negative overlap trimming, and flank delta
                     const fillCell = formatFillLengthCell(gap);
-                    const boundaryCell = formatBoundaryBadge(chrom, gap);
 
                     // Details - View link to sub-task report
                     const linkFlag = gap.report_direction || (gap.filled && gap.fill_direction ? gap.fill_direction : 'left');
                     const reportFile = `${{chrom}}.${{gap.gap_id}}.${{linkFlag}}.html`;
-                    const details = `<a class="table-link" href="${{escapeHtml(reportFile)}}" target="_blank" rel="noopener" title="View details for ${{escapeHtml(chrom)}} Gap ${{escapeHtml(gap.gap_id)}}" data-i18n-en="View ↗" data-i18n-zh="查看 ↗">查看 ↗</a>`;
+                    const details = `<a class="table-link" href="${{escapeHtml(reportFile)}}" target="_blank" rel="noopener" title="View details for ${{escapeHtml(chrom)}} Gap ${{escapeHtml(gap.gap_id)}}" data-i18n-en="View ↗" data-i18n-zh="查看 ↗">View ↗</a>`;
 
                     html += `
                         <tr data-filled="${{gap.filled ? 'filled' : 'unfilled'}}">
-                            <td class="mono">${{escapeHtml(chrom)}}</td>
-                            <td class="num">${{escapeHtml(gap.gap_id)}}</td>
-                            <td class="num muted">${{escapeHtml(region)}}${{regionSub}}</td>
-                            <td>${{statusBadge}}</td>
+                            <td data-col="chr" class="mono">${{escapeHtml(chrom)}}</td>
+                            <td data-col="gid" class="num">${{escapeHtml(gap.gap_id)}}</td>
+                            <td data-col="region" class="num muted"><span class="region-main">${{escapeHtml(region)}}</span>${{regionSpan}}${{regionSub}}</td>
+                            <td data-col="status">${{statusBadge}}</td>
                             <td data-col="dir" class="mono">${{escapeHtml(displayFlag)}}</td>
-                            <td class="num mono">${{escapeHtml(rounds)}}</td>
-                            <td class="${{fillCell.className}}">${{fillCell.html}}</td>
-                            <td>${{boundaryCell}}</td>
-                            <td>${{details}}</td>
+                            <td data-col="rounds" class="num mono">${{escapeHtml(rounds)}}</td>
+                            <td data-col="len" class="${{fillCell.className}}">${{fillCell.html}}</td>
+                            <td data-col="action">${{details}}</td>
                         </tr>
                     `;
                     rowCount++;
@@ -3054,7 +2960,7 @@ class GapFillingVisualizer:
             }}
 
             if (rowCount === 0) {{
-                html = '<tr><td colspan="9" class="empty-state"><span class="lang-en">No gap filling tasks recorded</span><span class="lang-zh">暂无 Gap 填充任务记录</span></td></tr>';
+                html = '<tr><td colspan="8" class="empty-state"><span class="lang-en">No gap filling tasks recorded</span><span class="lang-zh">暂无 Gap 填充任务记录</span></td></tr>';
             }}
 
             tbody.innerHTML = html;

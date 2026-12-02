@@ -116,11 +116,12 @@ html:not([data-lang]) .jr-root .t-zh { color: var(--jr-muted); font-weight: 400;
 .jr-root .jr-details > summary:focus-visible, .jr-root .jr-table-wrap:focus-visible, .jr-root a:focus-visible { outline: 2px solid var(--jr-accent); outline-offset: 2px; border-radius: 3px; }
 .jr-root .jr-details-summary-main { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; flex: 1 1 auto; }
 .jr-root .jr-details-body { padding: 4px 0 10px; }
-.jr-root .jr-table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
-.jr-root table { width: 100%; border-collapse: collapse; font-size: 0.83rem; }
-.jr-root thead th { background: transparent; color: var(--jr-muted); font-weight: 600; font-size: 0.76rem; text-align: left; padding: 7px 9px; border-top: 1px solid var(--jr-border-strong); border-bottom: 1px solid var(--jr-border-strong); white-space: nowrap; }
-.jr-root td { padding: 7px 9px; border-bottom: 1px solid var(--jr-border); color: var(--jr-ink); vertical-align: top; overflow-wrap: anywhere; word-break: break-word; }
-.jr-root tbody tr:last-child td { border-bottom: 1px solid var(--jr-border-strong); }
+.jr-root .jr-table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--jr-border); border-radius: 4px; background: var(--jr-bg); }
+.jr-root table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+.jr-root thead th { background: var(--jr-subtle); color: var(--jr-ink-2); font-weight: 600; font-size: 0.75rem; text-align: left; padding: 8px 11px; border-top: 0; border-bottom: 1px solid var(--jr-border); white-space: nowrap; }
+.jr-root td { padding: 8px 11px; border-bottom: 1px solid var(--jr-border); color: var(--jr-ink); vertical-align: middle; overflow-wrap: anywhere; word-break: break-word; }
+.jr-root tbody tr:last-child td { border-bottom: 0; }
+.jr-root tbody tr:hover td { background: var(--jr-subtle); }
 .jr-root .jr-allele { font-family: var(--jr-mono); font-size: 0.79rem; background: var(--jr-subtle); border: 1px solid var(--jr-border); border-radius: 3px; padding: 1px 4px; display: inline-block; max-width: 100%; overflow-wrap: anywhere; }
 .jr-root .jr-seq-full { font-family: var(--jr-mono); font-size: 0.76rem; background: var(--jr-subtle); border: 1px solid var(--jr-border); border-radius: 3px; padding: 4px 6px; display: block; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-all; max-height: 160px; overflow-y: auto; }
 .jr-root .jr-empty-allele { font-style: italic; color: var(--jr-muted); font-size: 0.79rem; }

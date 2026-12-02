@@ -4,6 +4,7 @@ Adapters supply one extension attempt and eligible overlap candidates; the
 scheduler owns budgets, history, deterministic selection and recovery.
 """
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 import fcntl
 import hashlib
 import json
@@ -11,7 +12,34 @@ import math
 import os
 from pathlib import Path
 import tempfile
+import time
 from typing import List, Optional, Tuple
+
+try:
+    import resource as _resource
+except ImportError:
+    _resource = None
+
+
+def _now_iso():
+    return datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _peak_rss_mb():
+    if _resource is None:
+        return None
+    try:
+        self_ru = _resource.getrusage(_resource.RUSAGE_SELF).ru_maxrss
+        child_ru = _resource.getrusage(_resource.RUSAGE_CHILDREN).ru_maxrss
+        peak_kb = max(self_ru, child_ru)
+        if peak_kb > 0:
+            # Linux reports KiB; macOS reports bytes.
+            import sys as _sys
+            div = (1024.0 * 1024.0) if _sys.platform == "darwin" else 1024.0
+            return round(peak_kb / div, 1)
+    except Exception:
+        return None
+    return None
 
 SCHEMA_VERSION = 1
 
@@ -193,6 +221,7 @@ class FamilySearch:
         self.cursor = 0
         self.pending = None
         self.checked = {}
+        self.timings = []
         self.status = "running"
         self.winner = None
         self.completed_attempts = 0
@@ -231,7 +260,8 @@ class FamilySearch:
             "families": [asdict(f) for f in self.families.values()],
             "cursor": self.cursor, "pending": self.pending,
             "completed_attempts": self.completed_attempts,
-            "checked": self.checked, "checked_diagnostics": getattr(self, "checked_diagnostics", {}), "status": self.status,
+            "checked": self.checked, "checked_diagnostics": getattr(self, "checked_diagnostics", {}),
+            "timings": getattr(self, "timings", []), "status": self.status,
             "winner": asdict(self.winner) if self.winner else None,
         })
 
@@ -242,6 +272,8 @@ class FamilySearch:
                 state.get("contract") != self.contract):
             raise ValueError("Family checkpoint inputs, parameters or schema changed; use a new directory")
         self.checked_diagnostics = state.get("checked_diagnostics", {})
+        raw_timings = state.get("timings")
+        self.timings = list(raw_timings) if isinstance(raw_timings, list) else []
         try:
             restored = {}
             for item in state["families"]:
@@ -332,9 +364,13 @@ class FamilySearch:
 
     def _check_connections(self, compare):
         candidates = []
+        new_pairs = 0
+        t0 = time.monotonic()
+        started_at = _now_iso()
         for left, right in self._pairs():
             key = self._pair_key(left, right)
             if key not in self.checked:
+                new_pairs += 1
                 # Finish every comparison before choosing. Save each comparison so
                 # interrupted scans do not recompute already validated pairs.
                 matches = list(compare(left, right))
@@ -350,6 +386,19 @@ class FamilySearch:
         if candidates:
             self.winner = min(candidates, key=lambda c: c.rank(self.order))
             self.status = "closed"
+        if new_pairs > 0:
+            self.timings.append({
+                "kind": "direct_check" if self.completed_attempts == 0 else "overlap_check",
+                "pairs": new_pairs,
+                "after_round": self.completed_attempts,
+                "elapsed_s": round(max(0.0, time.monotonic() - t0), 3),
+                "started_at": started_at,
+                "ended_at": _now_iso(),
+                "peak_rss_mb": _peak_rss_mb(),
+                "status": "closed" if self.status == "closed" else "completed",
+            })
+            self._save()
+        elif candidates:
             self._save()
 
     def _next_family(self):
@@ -375,7 +424,12 @@ class FamilySearch:
             view = Family(family.key, family.direction, list(family.versions),
                           family.attempts, family.added_bases, list(family.used_reads),
                           list(family.last_reads), family.stop_reason, family.anchor_backoff)
+            t0 = time.monotonic()
+            started_at = _now_iso()
             result = extend(view, attempt_dir)
+            elapsed_s = round(max(0.0, time.monotonic() - t0), 3)
+            ended_at = _now_iso()
+            peak_rss = _peak_rss_mb()
             if not isinstance(result, AttemptResult):
                 raise TypeError("Extension adapter must return AttemptResult")
             if result.terminal_reason and len(self.families) != 1:
@@ -400,6 +454,8 @@ class FamilySearch:
                 "receipt_id": receipt_id, "version": asdict(version) if version else None,
                 "used_reads": sorted(set(result.used_reads)), "stop_reason": stop_reason,
                 "terminal_reason": result.terminal_reason, "retry_reason": result.retry_reason,
+                "elapsed_s": elapsed_s, "started_at": started_at, "ended_at": ended_at,
+                "peak_rss_mb": peak_rss,
             }
             atomic_json(receipt_path, receipt)
         # Verify reused artifacts before accepting their sequence and budget.
@@ -413,6 +469,7 @@ class FamilySearch:
             raise ValueError("Unexpected terminal objective in a paired search")
         if not version and not receipt["stop_reason"] and not receipt["terminal_reason"] and not receipt.get("retry_reason"):
             raise ValueError("Attempt receipt is missing its stop reason")
+        prev_len = family.current.length
         if receipt.get("retry_reason"):
             if receipt["retry_reason"] != "terminal_anchor_backoff" or family.anchor_backoff:
                 raise ValueError("Invalid terminal-anchor retry receipt")
@@ -425,6 +482,23 @@ class FamilySearch:
             family.used_reads = sorted(set(family.used_reads).union(family.last_reads))
         family.stop_reason = receipt["stop_reason"] or receipt["terminal_reason"]
         self.completed_attempts += 1
+        delta_bp = (version.length - prev_len) if version else 0
+        if receipt.get("elapsed_s") is not None:
+            r_status = "extended" if version else ("backoff" if receipt.get("retry_reason") else "stopped")
+            self.timings.append({
+                "kind": "round",
+                "round_index": self.completed_attempts,
+                "family": family.key,
+                "attempt": family.attempts,
+                "version": version.number if version else family.current.number,
+                "delta_bp": delta_bp,
+                "elapsed_s": receipt["elapsed_s"],
+                "started_at": receipt.get("started_at"),
+                "ended_at": receipt.get("ended_at"),
+                "peak_rss_mb": receipt.get("peak_rss_mb"),
+                "status": r_status,
+                "reason": receipt.get("retry_reason") or receipt.get("stop_reason") or receipt.get("terminal_reason"),
+            })
         self.pending = None
         if receipt["terminal_reason"]:
             self.status = "terminal"

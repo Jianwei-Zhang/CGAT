@@ -1,11 +1,13 @@
 """Sequence/AGP/provenance publication for a completed family search."""
 from dataclasses import asdict
+from datetime import datetime
 import json
 import os
 from pathlib import Path
 import tempfile
+import time
 
-from ExtensionFamilies import atomic_json, fingerprint, read_json
+from ExtensionFamilies import atomic_json, fingerprint, read_json, _peak_rss_mb
 from FamilyOverlap import joined_sequence, read_sequence
 from FamilyTools import content_hash
 from ReportStyle import (
@@ -82,6 +84,8 @@ def publish_search(search, name=None, *, unclosed_families=None):
         return result
 
     final_file = name + ".final.fa"
+    pub_t0 = time.monotonic()
+    pub_started_at = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
     result = {
         "schema": SCHEMA, "search_contract": search.contract_id,
         "status": search.status, "total_rounds": search.total_rounds,
@@ -212,7 +216,41 @@ def publish_search(search, name=None, *, unclosed_families=None):
     result["evidence_artifacts"] = {"Connection diagnostics / 连接诊断": "connection-diagnostics.json"}
     if result["junction"]:
         result["evidence_artifacts"]["Junction composition / 连接组成与修订证据"] = "junction-evidence.json"
-    outputs["family-report.html"] = render_report(search, result)
+    # Assemble real measured runtime telemetry (prep + rounds + overlap checks + publish)
+    rt_units = []
+    prep_timing = getattr(search, "prep_timing", None)
+    if isinstance(prep_timing, dict) and prep_timing.get("elapsed_s") is not None:
+        rt_units.append(dict(prep_timing))
+    for item in (getattr(search, "timings", None) or []):
+        if isinstance(item, dict) and item.get("elapsed_s") is not None:
+            rt_units.append(dict(item))
+    if rt_units:
+        pub_elapsed = round(max(0.0, time.monotonic() - pub_t0), 3)
+        pub_ended_at = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+        rt_units.append({
+            "kind": "publish",
+            "elapsed_s": pub_elapsed,
+            "started_at": pub_started_at,
+            "ended_at": pub_ended_at,
+            "peak_rss_mb": _peak_rss_mb(),
+            "status": "completed",
+        })
+        sum_s = round(sum(float(u.get("elapsed_s") or 0.0) for u in rt_units), 3)
+        job_mono = getattr(search, "job_start_mono", None)
+        wall_s = round(max(sum_s, time.monotonic() - job_mono), 3) if job_mono is not None else sum_s
+        rss_vals = [float(u["peak_rss_mb"]) for u in rt_units if isinstance(u.get("peak_rss_mb"), (int, float))]
+        result["runtime"] = {
+            "total_s": wall_s,
+            "started_at": getattr(search, "job_started_at", None) or rt_units[0].get("started_at"),
+            "ended_at": pub_ended_at,
+            "peak_rss_mb": max(rss_vals) if rss_vals else _peak_rss_mb(),
+            "params": {k: v for k, v in (getattr(search, "runtime_params", None) or {}).items() if v is not None},
+            "units": rt_units,
+        }
+    if set(search.families) == {"L", "R"}:
+        outputs["family-report.html"] = render_family_report_from_data(result, {"checked": search.checked})
+    else:
+        outputs["family-report.html"] = render_report(search, result)
     for relative, text in outputs.items():
         atomic_text(directory / relative, text)
         result["artifacts"][relative] = content_hash(directory / relative)

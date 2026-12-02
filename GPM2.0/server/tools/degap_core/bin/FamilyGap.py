@@ -1,10 +1,12 @@
 """Public two-boundary gap filling through the shared family engine."""
 import copy
+from datetime import datetime
 from pathlib import Path
 import shutil
+import time
 from types import SimpleNamespace
 
-from ExtensionFamilies import FamilySearch
+from ExtensionFamilies import FamilySearch, _peak_rss_mb
 from FamilyOverlap import MummerOverlap
 from FamilyResult import publish_search
 from FamilyRound import SingleRound
@@ -91,14 +93,38 @@ def run_gap(base):
     local.out = str(Path(base.out).resolve())
     local.thread = int(local.thread)
     local.allow_terminal_backoff = True
+    t_job0 = time.monotonic()
+    job_started_at = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
     overlap = MummerOverlap(Path(local.out) / "family-overlaps", int(local.edge))
     context = prepare_context(local, overlap.contract)
     seeds = [("L", "rightward", local.seqleft), ("R", "leftward", local.seqright)]
     overlap.configure_boundaries(local, seeds)
+    prep_elapsed = round(max(0.0, time.monotonic() - t_job0), 3)
+    prep_ended_at = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
     search = FamilySearch(local.out, seeds,
                           primary="L", context=context,
                           max_rounds=getattr(local, "MaximumExtensionRound", None),
                           max_length=getattr(local, "MaximunExtensionLength", None))
+    search.job_started_at = job_started_at
+    search.job_start_mono = t_job0
+    search.prep_timing = {
+        "kind": "prep",
+        "elapsed_s": prep_elapsed,
+        "started_at": job_started_at,
+        "ended_at": prep_ended_at,
+        "peak_rss_mb": _peak_rss_mb(),
+        "status": "completed",
+    }
+    search.runtime_params = {
+        "threads": local.thread,
+        "data_type": getattr(local, "data_type", None),
+        "kmer_filter": bool(getattr(local, "kmer_filter", False)),
+        "kmer_size": getattr(local, "kmer_size", None),
+        "kmer_num": getattr(local, "kmer_num", None),
+        "max_rounds": getattr(local, "MaximumExtensionRound", None),
+        "max_length": getattr(local, "MaximunExtensionLength", None),
+        "edge": getattr(local, "edge", None),
+    }
     search.run(SingleRound(local, context=context), overlap)
     result = publish_search(search)
     return SimpleNamespace(search=search, result=result,

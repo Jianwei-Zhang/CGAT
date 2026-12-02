@@ -10,8 +10,8 @@
       "version": "2.0",
       "distribution": "bundled",
       "repository": "https://github.com/Jianwei-Zhang/DEGAP",
-      "revision": "c2aee430c66dcc85d6a312eec6171fceb5546ac5",
-      "manifest_sha256": "418a36b232ec3c3917b34031a90bfd93ce36f951c76eb75b98cbd58795d77bd1",
+      "revision": "78993663dfd0211ca93958a7b3d72a525286373b",
+      "manifest_sha256": "54d83866b9cf681be77198c549986c1b65e9d56fbbadb641e384be58c72b3a73",
       "read_policy": "native_mixed",
       "recipe": "cgat.degap.family-junction.v3",
       "license": {

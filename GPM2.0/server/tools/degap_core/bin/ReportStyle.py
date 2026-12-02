@@ -289,7 +289,7 @@ code {
 .container, .report-shell {
     max-width: 1200px;
     margin: 0 auto;
-    padding: 18px 20px 44px;
+    padding: 20px 24px 40px;
 }
 
 /* Sticky Single-Row Topbar (aligned with CGAT Server Report) */
@@ -309,7 +309,7 @@ code {
     max-width: 1200px;
     margin: 0 auto;
     min-height: 48px;
-    padding: 7px 20px;
+    padding: 7px 24px;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -825,14 +825,14 @@ a[aria-disabled="true"] {
     border: 1px solid var(--border);
     border-radius: var(--radius-md);
     box-shadow: var(--shadow-xs);
-    margin-bottom: 14px;
+    margin-bottom: 16px;
     overflow: hidden;
 }
 
 .card-header, .section-header {
     background: transparent;
     border-bottom: 1px solid var(--border);
-    padding: 12px 18px;
+    padding: 12px 20px;
     display: flex;
     justify-content: space-between;
     align-items: center;
@@ -856,7 +856,7 @@ a[aria-disabled="true"] {
 .section-title {
     background: transparent;
     border-bottom: 1px solid var(--border);
-    padding: 12px 18px;
+    padding: 12px 20px;
     font-size: 0.96rem;
     font-weight: 600;
     color: var(--ink);
@@ -864,7 +864,7 @@ a[aria-disabled="true"] {
 }
 
 .card-content, .section-body {
-    padding: 14px 18px;
+    padding: 16px 20px;
 }
 
 .section-note {
@@ -1138,10 +1138,19 @@ tr.row-selected:hover {
     .metrics-grid-six { grid-template-columns: repeat(6, minmax(0, 1fr)); }
 }
 
+@media (max-width: 1024px) {
+    .degap-topbar-inner {
+        padding: 7px 16px;
+    }
+    .container, .report-shell {
+        padding: 16px 16px 32px;
+    }
+}
+
 @media (max-width: 768px) {
     .metrics-grid-six { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .container, .report-shell {
-        padding: 12px 12px 28px;
+        padding: 12px 14px 28px;
     }
 
     .header, .report-header {
