@@ -10,7 +10,6 @@ from .q0_sources import Interval, Q0EvidenceError, SourceKey, split_source
 
 
 MERGE_DIST = 100_000
-MAX_MERGE_DIST = 1_000_000
 
 
 def covered_bp(intervals):
@@ -24,26 +23,24 @@ def _trusted_hit(mq, is_window=False):
 def _can_merge_blocks(left, right, strand):
     r_gap = right[2] - left[3]
     q_gap = (right[0] - left[1]) if strand == '+' else (left[0] - right[1])
-    limit = min(MAX_MERGE_DIST, max(MERGE_DIST, min(left[1] - left[0], right[1] - right[0])))
+    limit = max(MERGE_DIST, min(left[6], right[6]))
     return r_gap >= -limit and q_gap >= -limit and abs(r_gap - q_gap) <= limit
 
 
 def merge_collinear_blocks(spans, strand):
     """Merge collinear query/reference hits symmetrically on '+' and '-' strands."""
     ordered = sorted(spans, key=lambda row: (row[2], row[3], row[0], row[1]))
-    blocks = []  # [qs, qe, rs, re, q_ivs, r_ivs]
+    blocks = []  # [qs, qe, rs, re, q_ivs, r_ivs, q_cov]
     for qs, qe, rs, re in ordered:
-        cand = [qs, qe, rs, re, [(qs, qe)], [(rs, re)]]
+        cand = [qs, qe, rs, re, [(qs, qe)], [(rs, re)], qe - qs]
         best_idx = None
         best_key = None
         for idx in range(len(blocks) - 1, -1, -1):
             block = blocks[idx]
-            if rs - block[3] > 50_000_000:
-                continue
             if _can_merge_blocks(block, cand, strand):
                 r_gap = rs - block[3]
                 q_gap = (qs - block[1]) if strand == '+' else (block[0] - qe)
-                key = (-(block[1] - block[0]), abs(r_gap - q_gap), abs(r_gap))
+                key = (-block[6], abs(r_gap - q_gap), abs(r_gap))
                 if best_key is None or key < best_key:
                     best_key = key
                     best_idx = idx
@@ -55,6 +52,7 @@ def merge_collinear_blocks(spans, strand):
             block[3] = max(block[3], re)
             block[4].append((qs, qe))
             block[5].append((rs, re))
+            block[6] = covered_bp(block[4])
         else:
             blocks.append(cand)
     changed = True
@@ -70,7 +68,7 @@ def merge_collinear_blocks(spans, strand):
                 if _can_merge_blocks(left, block, strand):
                     r_gap = block[2] - left[3]
                     q_gap = (block[0] - left[1]) if strand == '+' else (left[0] - block[1])
-                    key = (-(left[1] - left[0]), abs(r_gap - q_gap), abs(r_gap))
+                    key = (-left[6], abs(r_gap - q_gap), abs(r_gap))
                     if best_key is None or key < best_key:
                         best_key = key
                         best_idx = idx
@@ -82,6 +80,7 @@ def merge_collinear_blocks(spans, strand):
                 left[3] = max(left[3], block[3])
                 left[4].extend(block[4])
                 left[5].extend(block[5])
+                left[6] = covered_bp(left[4])
                 changed = True
             else:
                 merged.append(block)
@@ -106,7 +105,7 @@ def place_contig(hits, length):
         return None
     target, strand = winners[0]
     blocks = merge_collinear_blocks(groups[target, strand], strand)
-    primary = max(blocks, key=lambda block: (covered_bp(block[4]), covered_bp(block[5]), -block[2], block[3]))
+    primary = max(blocks, key=lambda block: (block[6], covered_bp(block[5]), -block[2], block[3]))
     return target, strand, primary[2], primary[3]
 
 

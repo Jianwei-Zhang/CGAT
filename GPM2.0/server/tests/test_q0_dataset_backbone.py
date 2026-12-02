@@ -92,3 +92,13 @@ class BackboneTests(unittest.TestCase):
             placed = [s['source']['contig'] for s in result.decisions['searches']['chr']['path']['slices']]
             self.assertEqual(placed, ['win_ctg'])
             self.assertEqual(len(result.decisions['reference_row_index']['ds']['win_ctg']), 2)
+
+    def test_large_deletion_in_continuous_contig_stays_merged_and_absorbs_internal_repeat(self):
+        # Mirrors 2_ZS11 A01 ptg000012l (18.4 Mb + 20.7 Mb across a 5 Mb centromere contraction):
+        # both large collinear arms must merge so a small internal repeat at 21.6 Mb is not
+        # mis-ordered before position 0.
+        hits = [
+            (0, 18_400_000, '+', 'A01', 0, 18_400_000, 60),
+            (18_402_000, 39_140_000, '+', 'A01', 23_370_000, 44_100_000, 60),
+        ]
+        self.assertEqual(place_contig(hits, 39_140_000), ('A01', '+', 0, 44_100_000))
