@@ -233,6 +233,56 @@ class NativeRecipeTests(unittest.TestCase):
         self.assertEqual(lr.command[lr.command.index("-r") + 1], "3")
         self.assertNotIn("/reads/ont.fa", lr.command)
 
+    def test_quartet_streaming_patches_preserve_fasta_semantics(self):
+        import gzip
+        import os
+        from unittest import mock
+        patches = {p["id"]: p for p in self.lock["tools"]["quartet"]["patches"]}
+        self.assertIn("util-streaming-fasta-helpers-v1", patches)
+        self.assertIn("gapfiller-stream-gapfill-split-v1", patches)
+        self.assertIn("gapfiller-load-aligned-subset-v1", patches)
+        self.assertEqual(
+            patches["gapfiller-stream-gapfill-split-v1"]["after_sha256"],
+            patches["gapfiller-load-aligned-subset-v1"]["before_sha256"],
+        )
+        ns = {"os": os, "gzip": gzip}
+        exec(
+            "def openread(file):\n"
+            "    with open(file, 'rb') as fh:\n"
+            "        magic = fh.read(2)\n"
+            "    return gzip.open(file, 'rt') if magic == b'\\x1f\\x8b' else open(file, 'r')\n"
+            + patches["util-streaming-fasta-helpers-v1"]["new"],
+            ns,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plain = root / "reads.fa"
+            # Multi-line wrapped, lowercase, header description, and header-only 100 Ns (no sequence gap)
+            plain.write_text(
+                f">r1 desc {'N'*100}\nacgt\nTGCA\n"
+                ">r2 second\nGGCC\nAATT\n"
+            )
+            self.assertFalse(ns["fastaHasLongGap"](str(plain), 100))
+            self.assertEqual(ns["readFastaAsDict"](str(plain)), {"r1": "ACGTTGCA", "r2": "GGCCAATT"})
+            # Build matching .fai for r1 and r2 and verify indexed lookup avoids full streaming scan
+            r1_off = plain.read_bytes().index(b"acgt")
+            r2_off = plain.read_bytes().index(b"GGCC")
+            (root / "reads.fa.fai").write_text(f"r1\t8\t{r1_off}\t4\t5\nr2\t8\t{r2_off}\t4\t5\n")
+            with mock.patch.dict(ns, {"iterFasta": mock.MagicMock(side_effect=AssertionError("should use .fai"))}):
+                self.assertEqual(ns["readFastaSubset"](str(plain), {"r2"}), {"r2": "GGCCAATT"})
+            # Stale .fai falls back cleanly to streaming
+            (root / "reads.fa.fai").write_text("r2\t99\t0\t4\t5\n")
+            self.assertEqual(ns["readFastaSubset"](str(plain), {"r1"}), {"r1": "ACGTTGCA"})
+            # Wrapped lowercase n*100 across lines is detected in both plain and gzipped inputs
+            gapped = root / "gapped.fa"
+            gapped.write_text(">c1\nACGT\n" + ("n" * 40 + "\n") * 3 + "TGCA\n")
+            self.assertTrue(ns["fastaHasLongGap"](str(gapped), 100))
+            gapped_gz = root / "gapped.fa.gz"
+            with gzip.open(gapped_gz, "wt") as handle:
+                handle.write(gapped.read_text())
+            self.assertTrue(ns["fastaHasLongGap"](str(gapped_gz), 100))
+            self.assertEqual(ns["readFastaSubset"](str(gapped_gz), {"c1"})["c1"], "ACGT" + "N" * 120 + "TGCA")
+
 
 if __name__ == "__main__":
     unittest.main()
