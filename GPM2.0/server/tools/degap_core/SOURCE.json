@@ -11,7 +11,7 @@
     "bin/CtgLinkerCheck.py": "d23d03b917a34c8239e233ceffe6edcfb63329df334306b59208acd9397eccfa",
     "bin/CtgLinkerVisualizer.py": "b2acee0739bbf830f3384f854824f62f9e3164f3d7ffad2ce3baba4291812477",
     "bin/DEGAP.py": "96dd8c58055f95fccb44ba122730e2ad9e771bcf799a5c5f7b82a925250a7798",
-    "bin/DirectBridge.py": "d7759546e166b3be970d52606699aa0826296dd0e11df2354ccf9e1dd3ffadc2",
+    "bin/DirectBridge.py": "461d67c022fd254d237335ceb3f1cbe47bc95a861544d8790087b1b36d39b1c6",
     "bin/ExtensionFamilies.py": "f1d50111c6b1f0d4cfed56ef68b1d735d1e64e4db3f1e56131434d2659650680",
     "bin/ExternalReads.py": "a2faee53d429e75440377073eace2686d59bda090bee514ad9097e13d09adf15",
     "bin/FamilyCtgLinker.py": "cb18bdf660b0f0f752efcdae4c1f4b21f92022401da8b367dc55fd7cb7280664",
@@ -51,6 +51,6 @@
     "environment.yml": "8bdc2cf1c077ba273a81912b92f9e8fc03f53d4d93b2b49896db99521350c7a8"
   },
   "repository": "https://github.com/Jianwei-Zhang/DEGAP",
-  "revision": "a5ad9fd8b7f688e912ff6d30d4007bd11582877c",
+  "revision": "4ddd7798581aca37dcb869b9f862c0a4b3d78b02",
   "schema": "gpm.degap.runtime.v1"
 }

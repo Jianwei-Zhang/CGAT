@@ -4,12 +4,56 @@ Coordinates in the evidence are zero-based half-open, including on reverse hits.
 The reference of a PAF is the set of original gap-facing windows.
 """
 
+import difflib
 import hashlib
 import re
 import subprocess
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
+
+MAX_REPEAT_CLIP = 20000
+REPEAT_BOUNDARY_BP = 1000
+REPEAT_TOP_KMER_FRAC = 0.60
+REPEAT_COSINE_FLOOR = 0.85
+
+
+def _short_clip_similarity(a, b):
+    if a == b:
+        return 1.0
+    if not a or not b:
+        return 0.0
+    return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio()
+
+
+def _top_kmer_fraction(seq, k=5, top=10):
+    if len(seq) < k:
+        return 0.0
+    counts = Counter(seq[i : i + k] for i in range(len(seq) - k + 1))
+    total = sum(counts.values())
+    if not total:
+        return 0.0
+    return sum(n for _, n in counts.most_common(top)) / total
+
+
+def _has_unique_region(seq, window=1000):
+    if len(seq) < window:
+        return _top_kmer_fraction(seq) < REPEAT_TOP_KMER_FRAC
+    return any(
+        _top_kmer_fraction(seq[i : i + window]) < REPEAT_TOP_KMER_FRAC
+        for i in range(0, len(seq) - window + 1, window)
+    )
+
+
+def _kmer_cosine(a, b, k=7):
+    if len(a) < k or len(b) < k:
+        return 0.0
+    ca = Counter(a[i : i + k] for i in range(len(a) - k + 1))
+    cb = Counter(b[i : i + k] for i in range(len(b) - k + 1))
+    dot = sum(v * cb.get(m, 0) for m, v in ca.items())
+    na = sum(v * v for v in ca.values()) ** 0.5
+    nb = sum(v * v for v in cb.values()) ** 0.5
+    return dot / (na * nb) if na and nb else 0.0
 
 
 def fasta(path):
@@ -76,6 +120,11 @@ def project(fields, query, wing, side, edge, platform):
     bases = sum(n for n, o in ops)
     if aligned < 2000:
         return
+    if (
+        _top_kmer_fraction(wing[ts:te]) >= REPEAT_TOP_KMER_FRAC
+        and _has_unique_region(wing)
+    ):
+        return
     floor = 0.90 if platform == "ont" else 0.95
     ident = sum(n for n, o in ops if o == "=") / bases
     terminal = ops[::-1] if side == "L" else ops
@@ -95,16 +144,44 @@ def project(fields, query, wing, side, edge, platform):
         return query[x:y] if strand == "+" else rc(query[qlen - y : qlen - x])
 
     a, b = (qs, qe) if strand == "+" else (qlen - qe, qlen - qs)
-    # Only extend a clipped endpoint through an exact ungapped original match.
     if side == "L":
         clip = tlen - te
         cut = b + clip
-        if clip > edge or cut > qlen or subseq(b, cut) != wing[te:]:
+        if cut > qlen:
             return
+        wing_tail = wing[te:]
+        read_tail = subseq(b, cut)
     else:
         clip = ts
         cut = a - clip
-        if clip > edge or cut < 0 or subseq(cut, a) != wing[:ts]:
+        if cut < 0:
+            return
+        wing_tail = wing[:ts]
+        read_tail = subseq(cut, a)
+
+    clip_mode = "exact"
+    if clip > 0:
+        if clip <= edge:
+            if read_tail != wing_tail:
+                min_sim = max(0.80, floor - 0.05)
+                if _short_clip_similarity(read_tail, wing_tail) < min_sim:
+                    return
+                clip_mode = "tolerant_clip"
+        elif clip <= MAX_REPEAT_CLIP and aligned >= 3000 and mq >= 30:
+            boundary = (
+                wing_tail[:REPEAT_BOUNDARY_BP]
+                if side == "L"
+                else wing_tail[-REPEAT_BOUNDARY_BP:]
+            )
+            if (
+                _top_kmer_fraction(boundary) < REPEAT_TOP_KMER_FRAC
+                or _top_kmer_fraction(wing_tail) < REPEAT_TOP_KMER_FRAC
+                or _top_kmer_fraction(read_tail) < REPEAT_TOP_KMER_FRAC
+                or _kmer_cosine(wing_tail, read_tail) < REPEAT_COSINE_FLOOR
+            ):
+                return
+            clip_mode = "repeat_tail"
+        else:
             return
     return dict(
         cut=cut,
@@ -115,6 +192,7 @@ def project(fields, query, wing, side, edge, platform):
         query=[qs, qe],
         target=[ts, te],
         clip=clip,
+        clip_mode=clip_mode,
         cigar=cg,
     )
 
@@ -129,12 +207,13 @@ def rank(c):
 
 
 def scan(pool, wings, platform, edge, budget, threads, work):
-    """One mapping pass for the entire pool × all gaps, then stream input records."""
+    """Two-pass mapping (fast dual-flank screen, then exact CIGAR only on dual-flank hits)."""
     found = defaultdict(list)
     seen = set()
-    hits = defaultdict(list)
+    preset = {"external": "asm20", "ont": "map-ont", "hifi": "map-hifi"}[platform]
     with TemporaryDirectory(dir=work) as tmp:
         target = Path(tmp) / "wings.fa"
+        screen_paf = Path(tmp) / "screen.paf"
         paf = Path(tmp) / "align.paf"
         names = {}
         with target.open("w") as out:
@@ -143,16 +222,13 @@ def scan(pool, wings, platform, edge, budget, threads, work):
                     key = f"w{i}{side}"
                     names[key] = (gap, side, seq)
                     out.write(f">{key}\n{seq}\n")
-        with paf.open("w") as out:
+        # Pass 1: fast PAF screen without expensive base-level CIGAR DP.
+        with screen_paf.open("w") as out:
             subprocess.run(
                 [
                     "minimap2",
                     "-x",
-                    {"external": "asm20", "ont": "map-ont", "hifi": "map-hifi"}[
-                        platform
-                    ],
-                    "-c",
-                    "--eqx",
+                    preset,
                     "-t",
                     str(threads),
                     str(target),
@@ -161,18 +237,68 @@ def scan(pool, wings, platform, edge, budget, threads, work):
                 stdout=out,
                 check=True,
             )
+        side_seen = defaultdict(lambda: defaultdict(set))
+        with screen_paf.open() as stream:
+            for line in stream:
+                f = line.rstrip().split("\t")
+                if (
+                    20 <= int(f[11]) < 255
+                    and min(int(f[3]) - int(f[2]), int(f[8]) - int(f[7])) >= 1800
+                ):
+                    gap, side, _ = names[f[5]]
+                    side_seen[f[0]][(gap, f[4])].add(side)
+        dual_ids = {
+            q
+            for q, gap_sides in side_seen.items()
+            if any(len(sides) == 2 for sides in gap_sides.values())
+        }
+        if not dual_ids:
+            # Still validate no duplicate IDs in pool for external/read integrity.
+            for name, _seq, _offset in located_fasta(pool):
+                if name in seen:
+                    raise ValueError("Duplicate bridge molecule ID: " + name)
+                seen.add(name)
+            return found
+
+        # Stream pool once: validate IDs, cache dual-flank records, and write exact-CIGAR subset.
+        dual_records = {}
+        subset = Path(tmp) / "dual.fa"
+        with subset.open("w") as out:
+            for name, seq, offset in located_fasta(pool):
+                if name in seen:
+                    raise ValueError("Duplicate bridge molecule ID: " + name)
+                seen.add(name)
+                if name in dual_ids:
+                    dual_records[name] = (seq, offset)
+                    out.write(f">{name}\n{seq}\n")
+
+        # Pass 2: exact base-level CIGAR (--eqx) only on molecules hitting both flanks.
+        with paf.open("w") as out:
+            subprocess.run(
+                [
+                    "minimap2",
+                    "-x",
+                    preset,
+                    "-c",
+                    "--eqx",
+                    "-t",
+                    str(threads),
+                    str(target),
+                    str(subset),
+                ],
+                stdout=out,
+                check=True,
+            )
+        hits = defaultdict(list)
         with paf.open() as stream:
             for line in stream:
                 f = line.rstrip().split("\t")
                 if (
                     20 <= int(f[11]) < 255
-                    and min(int(f[3]) - int(f[2]), int(f[8]) - int(f[7])) >= 2000
+                    and min(int(f[3]) - int(f[2]), int(f[8]) - int(f[7])) >= 1800
                 ):
                     hits[f[0]].append(f)
-        for name, seq, offset in located_fasta(pool):
-            if name in seen:
-                raise ValueError("Duplicate bridge molecule ID: " + name)
-            seen.add(name)
+        for name, (seq, offset) in dual_records.items():
             grouped = defaultdict(lambda: defaultdict(list))
             for f in hits.pop(name, []):
                 gap, side, wing = names[f[5]]
@@ -200,10 +326,14 @@ def scan(pool, wings, platform, edge, budget, threads, work):
                         )
                         if not re.fullmatch("[ACGT]+", text):
                             continue
-                        if b < a and not (
-                            a - b <= edge
-                            and wings[gap][0].endswith(text)
-                            and wings[gap][1].startswith(text)
+                        if b < a and (
+                            l.get("clip_mode") == "repeat_tail"
+                            or r.get("clip_mode") == "repeat_tail"
+                            or not (
+                                a - b <= edge
+                                and wings[gap][0].endswith(text)
+                                and wings[gap][1].startswith(text)
+                            )
                         ):
                             continue
                         start, end = (
@@ -341,7 +471,7 @@ def external_winners(found):
 
 
 def windows(left, right, edge):
-    n = edge + 20000
+    n = edge + 50000
     return next(fasta(left))[1][-n:], next(fasta(right))[1][:n]
 
 
@@ -528,9 +658,47 @@ def polish(seed, group, local, threads, work, rejected=()):
         ]
         if not queries:
             return seq, "no_independent_polishing_reads"
+        if _top_kmer_fraction(seq) >= REPEAT_TOP_KMER_FRAC:
+            return seq, "low_complexity_not_polished"
         with q.open("w") as out:
             for i, s in enumerate(queries):
                 out.write(f">m{i}\n{s}\n")
+        # Pass 1: fast screen without base-level CIGAR DP to pick unique polishing reads.
+        screen = d / "screen.paf"
+        with screen.open("w") as out:
+            subprocess.run(
+                [
+                    "minimap2",
+                    "-x",
+                    "map-ont",
+                    "-t",
+                    str(threads),
+                    str(ref),
+                    str(q),
+                ],
+                stdout=out,
+                check=True,
+            )
+        pre = defaultdict(list)
+        for line in screen.read_text().splitlines():
+            f = line.split("\t")
+            i = int(f[0][1:])
+            a, b = map(int, f[7:9])
+            if (
+                20 <= int(f[11]) < 255
+                and (i >= len(others) or (b - a) >= 0.8 * len(seq))
+            ):
+                pre[i].append(f)
+        chosen = sorted(
+            (i for i, v in pre.items() if len(v) == 1),
+            key=lambda i: (i >= len(others), -int(pre[i][0][10]), i),
+        )[:60]
+        if not chosen:
+            return seq, "no_unique_polishing_alignments"
+        q_sub = d / "queries_sub.fa"
+        with q_sub.open("w") as out:
+            for i in chosen:
+                out.write(f">m{i}\n{queries[i]}\n")
         with paf.open("w") as out:
             subprocess.run(
                 [
@@ -542,7 +710,7 @@ def polish(seed, group, local, threads, work, rejected=()):
                     "-t",
                     str(threads),
                     str(ref),
-                    str(q),
+                    str(q_sub),
                 ],
                 stdout=out,
                 check=True,
@@ -554,8 +722,7 @@ def polish(seed, group, local, threads, work, rejected=()):
             a, b = map(int, f[7:9])
             if (
                 20 <= int(f[11]) < 255
-                and int(f[9]) >= 0.9 * int(f[10])
-                and (i >= len(others) or (a == 0 and b == len(seq)))
+                and (i >= len(others) or (b - a) >= 0.8 * len(seq))
             ):
                 aligned[i].append(f)
         hits = [(i, v[0]) for i, v in aligned.items() if len(v) == 1]
@@ -567,15 +734,16 @@ def polish(seed, group, local, threads, work, rejected=()):
             out = d / "consensus.fa"
             with out.open("w") as stream:
                 res = subprocess.run(
-                    [mapper, "-t", str(threads), str(q), str(paf), str(ref)],
+                    [mapper, "-t", str(threads), str(q_sub), str(paf), str(ref)],
                     stdout=stream,
                 )
             polished = list(fasta(out)) if res.returncode == 0 else []
             if (
                 len(polished) == 1
                 and re.fullmatch("[ACGT]+", polished[0][1])
-                and polished[0][1][:32] == seq[:32]
-                and polished[0][1][-32:] == seq[-32:]
+                and 0.85 * len(seq) <= len(polished[0][1]) <= 1.15 * len(seq)
+                and _short_clip_similarity(polished[0][1][:64], seq[:64]) >= 0.80
+                and _short_clip_similarity(polished[0][1][-64:], seq[-64:]) >= 0.80
             ):
                 return polished[0][1], "racon"
         # A target-anchored partial order graph. An insertion is ONE allele
@@ -678,46 +846,65 @@ def original_molecules(rows, base):
     return list(unique.values())
 
 
+def _platform_from_filename(name, default_platform):
+    if name.startswith("hifi."):
+        return "hifi"
+    if name.startswith("ont."):
+        return "ont"
+    return default_platform if default_platform in ("hifi", "ont") else "ont"
+
+
 def read_bridge(search, base, wings):
     from ExtensionFamilies import read_json
 
-    # The scheduler tests the round budget before checking whether both sides
-    # have stopped. A completed last backoff can therefore report round_limit.
-    completed = search.status == "exhausted" or (
-        search.status == "round_limit"
-        and all(f.stop_reason for f in search.families.values())
-    )
-    if not completed or any(f.current.number for f in search.families.values()):
+    if search.winner or search.status not in {
+        "exhausted",
+        "round_limit",
+        "length_limit",
+        "terminal",
+    }:
         return None
     directory = Path(base.out)
     local = {}
-    no_contigs = False
+    default_platform = getattr(base, "data_type", "ont")
+    patterns = (
+        "*.extensionReads.*.fa",
+        "extensionReads.*.fa",
+        "*.minimumThresholdExtensionReads.*.fa",
+        "minimumThresholdExtensionReads.*.fa",
+        "*.kmer.Reads.*.fa",
+        "kmer.Reads.*.fa",
+    )
     for family in search.families.values():
         for n in range(1, family.attempts + 1):
             attempt = directory / "attempts" / str(search.order[family.key]) / str(n)
-            stage = attempt / "assembly" / "stage.json"
-            if not stage.is_file():
-                continue
-            if read_json(stage)["state"].get("stop_reason") != "no_extension_contigs":
-                continue
-            no_contigs = True
             reads = attempt / "reads"
-            receipt = read_json(reads / "stage.json")
-            for file in sorted(reads.glob("*.extensionReads.*.fa")):
-                from FamilyTools import content_hash
+            reads_stage = reads / "stage.json"
+            if not reads_stage.is_file():
+                continue
+            receipt = read_json(reads_stage)
+            seen_files = set()
+            for pattern in patterns:
+                for file in sorted(reads.glob(pattern)):
+                    if file in seen_files or not file.is_file() or file.stat().st_size == 0:
+                        continue
+                    seen_files.add(file)
+                    from FamilyTools import content_hash
 
-                if receipt["files"].get(file.name) != content_hash(file):
-                    raise ValueError("Changed selected reads")
-                platform = file.name.split(".")[0]
-                for k, s in fasta(file):
-                    if (platform, k) in local and local[platform, k] not in (s, rc(s)):
-                        raise ValueError("Conflicting molecule sequences: " + k)
-                    local.setdefault((platform, k), s)
-    if not no_contigs or not local:
+                    expected = receipt.get("files", {}).get(file.name)
+                    if expected != content_hash(file):
+                        raise ValueError("Changed selected reads")
+                    platform = _platform_from_filename(file.name, default_platform)
+                    for k, s in fasta(file):
+                        if (platform, k) in local and local[platform, k] not in (
+                            s,
+                            rc(s),
+                        ):
+                            raise ValueError("Conflicting molecule sequences: " + k)
+                        local.setdefault((platform, k), s)
+    if not local:
         return None
-    remaining = (
-        None if search.max_length is None else search.max_length - search.total_length
-    )
+    budget = search.max_length
     if wings is None:
         wings = windows(base.seqleft, base.seqright, int(base.edge))
     with TemporaryDirectory(dir=directory) as tmp:
@@ -734,7 +921,7 @@ def read_bridge(search, base, wings):
                     {"gap": wings},
                     platform,
                     int(base.edge),
-                    remaining,
+                    budget,
                     base.thread,
                     tmp,
                 ).get("gap", [])
@@ -750,7 +937,7 @@ def read_bridge(search, base, wings):
             tmp,
             [k for a in alt for k in a["molecules"]],
         )
-        if remaining is not None and len(text) > remaining:
+        if budget is not None and len(text) > budget:
             text, method = seed["seq"], "over_budget_consensus"
         done = method in (
             "racon",
