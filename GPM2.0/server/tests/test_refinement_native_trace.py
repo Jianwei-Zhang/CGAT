@@ -5,9 +5,12 @@ import tempfile
 import unittest
 
 from server.tools import refinement_path as paths
-from server.tools.refinement_native_trace import closed_gap_edits, retained, inserted, normalized_edits, verify_trace, trace_slice, TraceError
+from server.tools.refinement_native_trace import (
+    closed_gap_edits, filter_unanchored_lr_edits, retained, inserted, normalized_edits,
+    verify_trace, trace_slice, TraceError, UNANCHORED_PARTIAL_CLOSURE,
+)
 from server.tools import refinement_native_formats as native_formats
-from server.tools.refinement_native_formats import ReadLookup, parse_lr_rows, apply_lr_round, parse_quartet
+from server.tools.refinement_native_formats import ReadLookup, parse_lr_rows, apply_lr_round, parse_quartet, lr_manual_closure_anchored
 from server.tools.refinement_reads import prepare_fasta
 from server.tests.test_refinement_path import MemoryCatalog, source, segment, baseline
 
@@ -227,14 +230,14 @@ class NativeTraceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             raw = root / "reads.fa"
-            raw.write_text(">a\nTT\n>b\nCC\n>c\nAG\n")
+            raw.write_text(">a\nATT\n>b\nCCG\n>c\nTAGC\n")
             converted = Path(prepare_fasta([str(raw)], root / "cache")["fasta"])
             first, second = root / "first.tsv", root / "second.tsv"
-            first.write_text("chr1(:3-6\tLR1(:1-2(:+\tchr1(:3-4\nchr1(:3-6\tLR2(:1-2(:+\tchr1(:5-6\n")
-            second.write_text("chr1(:5-104\tLR3(:1-2(:+\tchr1(:5-104\n")
+            first.write_text("chr1(:3-6\tLR1(:1-3(:+\tchr1(:2-4\nchr1(:3-6\tLR2(:1-3(:+\tchr1(:5-7\n")
+            second.write_text("chr1(:5-104\tLR3(:1-4(:+\tchr1(:4-105\n")
             rounds, lookup = parse_lr_rows([first, second], {"chr1": "chr1"}, converted)
             data = self.setup_case("AANNNNGG", "AATTAGCCGG")
-            catalog, _, _, original, final_native = data
+            catalog, _, gaps, original, final_native = data
             store = Store(catalog)
             trace = {"chr1": [retained(0, 8)]}
             trace = apply_lr_round(trace, rounds[0], original, original, {}, lookup, store, 1)
@@ -242,8 +245,67 @@ class NativeTraceTests(unittest.TestCase):
             verify_trace(trace["chr1"], "chr1", original, catalog, intermediate)
             trace = apply_lr_round(trace, rounds[1], original, intermediate, {}, lookup, store, 2)
             edits, final = self.project(*data, trace["chr1"])
+            kept, unanchored = filter_unanchored_lr_edits(edits, tool="lrgapcloser")
+            self.assertEqual(len(kept), 1)
+            self.assertEqual(unanchored, [])
             self.assertEqual((edits[0].start, edits[0].end), (2, 6))
             self.assertEqual(len(final["original_gaps"]), 1)
+
+    def test_lr_unanchored_close1_close2_and_two_round_partial_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            raw = root / "reads.fa"
+            # LR1="ATT"(3), LR2="CAG"(3, rc="CTG"), LR3="CGG"(3), LR4="TGG"(3)
+            raw.write_text(">r1\nATT\n>r2\nCAG\n>r3\nCGG\n>r4\nTGG\n")
+            converted = Path(prepare_fasta([str(raw)], root / "cache")["fasta"])
+            fixed_cases = [
+                ("close1_left", ["chr1(:3-6\tLR1(:1-3(:+\tchr1(:2-6\n"], "AATTGG", None),
+                ("close1_right", ["chr1(:3-6\tLR3(:1-3(:+\tchr1(:3-7\n"], "AACGGG", None),
+                ("close2_neg", ["chr1(:3-6\tLR1(:1-3(:+\tchr1(:2-4\nchr1(:3-6\tLR2(:1-3(:-\tchr1(:5-7\n"], "AATTCTGG", None),
+                ("two_round_open_then_close1", [
+                    "chr1(:3-6\tLR1(:1-3(:+\tchr1(:2-4\n",
+                    "chr1(:5-6\tLR4(:1-2(:+\tchr1(:4-6\n",
+                ], "AATTGGG", "AATTNNGG"),
+            ]
+            for label, round_texts, final_seq, mid_seq in fixed_cases:
+                with self.subTest(case=label):
+                    files = []
+                    for idx, text in enumerate(round_texts, 1):
+                        p = root / f"{label}_{idx}.tsv"
+                        p.write_text(text)
+                        files.append(p)
+                    rounds, lookup = parse_lr_rows(files, {"chr1": "chr1"}, converted)
+                    catalog, _, gaps, original, final_native = self.setup_case("AANNNNGG", final_seq)
+                    store = Store(catalog)
+                    trace = {"chr1": [retained(0, 8)]}
+                    prev = original
+                    for idx, rows in enumerate(rounds, 1):
+                        trace = apply_lr_round(trace, rows, original, prev, {}, lookup, store, idx)
+                        if idx < len(rounds):
+                            prev = Genome(mid_seq)
+                            verify_trace(trace["chr1"], "chr1", original, catalog, prev)
+                    verify_trace(trace["chr1"], "chr1", original, catalog, final_native)
+                    edits, _ = normalized_edits("lrgapcloser", trace, original, final_native, gaps,
+                                                native_dataset="native", native_names={"chr1": "chr1"}, job="job")
+                    edits, withheld = closed_gap_edits(edits, gaps, catalog, tool="lrgapcloser")
+                    self.assertEqual(withheld, [])
+                    self.assertEqual(len(edits), 1)
+                    kept, unanchored = filter_unanchored_lr_edits(edits, tool="lrgapcloser")
+                    self.assertEqual(kept, [])
+                    self.assertEqual(len(unanchored), 1)
+                    self.assertEqual(unanchored[0]["reason"], UNANCHORED_PARTIAL_CLOSURE)
+
+            # Manual helper check: complete_all passes, close1 fails
+            locus = {"gap_bp": 4, "witnesses": {"seqleft": {"start": 1, "end": 2}, "seqright": {"start": 1, "end": 2}}}
+            for name, info, expected in (
+                ("complete", "locus(:3-6\tLR1(:1-4(:+\tlocus(:2-7\n", True),
+                ("close1", "locus(:3-6\tLR1(:1-3(:+\tlocus(:2-6\n", False),
+            ):
+                d = root / f"manual_{name}"
+                (d / "iteration-1/tmp").mkdir(parents=True)
+                (d / "iteration-1/gapclosed.fasta").write_text(">locus\nAATTGG\n")
+                (d / "iteration-1/tmp/info_filter2").write_text(info)
+                self.assertEqual(lr_manual_closure_anchored(d, 3, locus), expected)
 
     def test_quartet_small_gap_numbering_mismatch_is_not_silently_adopted(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -365,6 +365,72 @@ def normalized_edits(tool, traces, baseline, native, gaps, *, native_dataset, na
 
 
 CLOSED_GAP_POLICY = "closed_original_gaps_only"
+UNANCHORED_PARTIAL_CLOSURE = "unanchored_partial_closure"
+
+
+def lr_pieces_anchored(pieces) -> bool:
+    """Return False when LR_Gapcloser pieces leave an outer flank or internal seam unanchored."""
+    annotated = [p for p in pieces if isinstance(p.get("evidence"), dict) and "lr_anchored_flanks" in p["evidence"]]
+    if not annotated:
+        return True
+    if len(annotated) != len(pieces) or any(p.get("kind") == "gap" for p in pieces):
+        return False
+    anchors = [(bool(p["evidence"]["lr_anchored_flanks"].get("left")),
+                bool(p["evidence"]["lr_anchored_flanks"].get("right"))) for p in annotated]
+    if not anchors[0][0] or not anchors[-1][1]:
+        return False
+    return all(anchors[i][1] or anchors[i + 1][0] for i in range(len(anchors) - 1))
+
+
+def _lr_evidence_anchored(evidence) -> bool:
+    if not isinstance(evidence, dict):
+        return True
+    if "parents" in evidence:
+        return all(_lr_evidence_anchored(parent) for parent in evidence["parents"])
+    native_trace = evidence.get("native_trace")
+    if isinstance(native_trace, dict) and isinstance(native_trace.get("pieces"), list):
+        return lr_pieces_anchored(native_trace["pieces"])
+    return True
+
+
+def filter_unanchored_lr_edits(edits, *, tool):
+    """Reject LR_Gapcloser close1/close2 fills that erased Ns without anchoring both flanks."""
+    if tool != "lrgapcloser" or not edits:
+        return edits, []
+    links = defaultdict(list)
+    for i, edit in enumerate(edits):
+        for gid in edit.gap_ids:
+            links[gid].append(i)
+    kept, rejected, seen = set(), [], set()
+    for i, edit in enumerate(edits):
+        if i in seen:
+            continue
+        queue, indices, comp_gaps = [i], set(), set()
+        while queue:
+            idx = queue.pop()
+            if idx in indices:
+                continue
+            indices.add(idx)
+            for gid in edits[idx].gap_ids:
+                comp_gaps.add(gid)
+                for neighbor in links[gid]:
+                    if neighbor not in indices:
+                        queue.append(neighbor)
+        seen.update(indices)
+        comp_edits = [edits[idx] for idx in sorted(indices)]
+        if all(_lr_evidence_anchored(item.evidence) for item in comp_edits):
+            kept.update(indices)
+        else:
+            rejected.append({
+                "gap_ids": sorted(comp_gaps),
+                "native_job": comp_edits[0].native_job,
+                "chromosome": comp_edits[0].chromosome,
+                "baseline_interval": [min(item.start for item in comp_edits), max(item.end for item in comp_edits)],
+                "native_interval": [min(item.evidence["native_interval"][0] for item in comp_edits),
+                                    max(item.evidence["native_interval"][1] for item in comp_edits)],
+                "reason": UNANCHORED_PARTIAL_CLOSURE,
+            })
+    return [edit for i, edit in enumerate(edits) if i in kept], rejected
 
 
 def closed_gap_edits(edits, gaps, catalog, *, tool):

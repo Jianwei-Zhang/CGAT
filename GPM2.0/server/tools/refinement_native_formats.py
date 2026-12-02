@@ -352,35 +352,42 @@ def lr_interval(text, names=None, read=False):
     return names[fields[0]], a - 1, b
 
 
+def parse_lr_info_file(path, names, *, prepared=None):
+    rows, first, prefix, requests = [], {}, set(), []
+    with path.open() as stream:
+        for number, line in enumerate(stream, 1):
+            fields = line.rstrip("\n").split("\t")
+            if len(fields) != 3:
+                raise TraceError("malformed LR_Gapcloser replacement record")
+            gap = lr_interval(fields[0], names)
+            read = lr_interval(fields[1], read=True)
+            region = lr_interval(fields[2], names)
+            if gap[0] != region[0]:
+                raise TraceError("LR_Gapcloser gap and replacement chromosome differ")
+            request = {"path": Path(prepared), "ordinal": read[0]} if prepared is not None else None
+            if request is not None:
+                requests.append(request)
+            row = {"fields": fields, "gap": gap, "read": read, "region": region,
+                   "request": request, "line": number}
+            # Reproduce the pinned writer's duplicate-gap prefix selection.
+            if fields[0] not in first:
+                first[fields[0]] = row
+            elif region[2] > first[fields[0]]["region"][2]:
+                prefix.add(fields[1])
+            else:
+                prefix.add(first[fields[0]]["fields"][1])
+            rows.append(row)
+    for row in rows:
+        # Pinned negative-strand branch stores its pre-prefix reverse result.
+        row["prefix_n"] = 100 if row["fields"][1] in prefix and row["read"][3] == "+" else 0
+    return rows, requests
+
+
 def parse_lr_rows(paths, names, prepared):
     rounds, requests = [], []
     for path in paths:
-        rows, first, prefix = [], {}, set()
-        with path.open() as stream:
-            for number, line in enumerate(stream, 1):
-                fields = line.rstrip("\n").split("\t")
-                if len(fields) != 3:
-                    raise TraceError("malformed LR_Gapcloser replacement record")
-                gap = lr_interval(fields[0], names)
-                read = lr_interval(fields[1], read=True)
-                region = lr_interval(fields[2], names)
-                if gap[0] != region[0]:
-                    raise TraceError("LR_Gapcloser gap and replacement chromosome differ")
-                request = {"path": Path(prepared), "ordinal": read[0]}
-                requests.append(request)
-                row = {"fields": fields, "gap": gap, "read": read, "region": region,
-                       "request": request, "line": number}
-                # Reproduce the pinned writer's duplicate-gap prefix selection.
-                if fields[0] not in first:
-                    first[fields[0]] = row
-                elif region[2] > first[fields[0]]["region"][2]:
-                    prefix.add(fields[1])
-                else:
-                    prefix.add(first[fields[0]]["fields"][1])
-                rows.append(row)
-        for row in rows:
-            # Pinned negative-strand branch stores its pre-prefix reverse result.
-            row["prefix_n"] = 100 if row["fields"][1] in prefix and row["read"][3] == "+" else 0
+        rows, path_requests = parse_lr_info_file(path, names, prepared=prepared)
+        requests.extend(path_requests)
         rounds.append(rows)
     return rounds, ReadLookup(requests)
 
@@ -399,8 +406,12 @@ def apply_lr_round(trace, rows, baseline, previous, names, lookup, store, round_
                 raise TraceError("LR_Gapcloser gap identity is not an N interval")
         _, a, b, strand = row["read"]
         sequence, origin = lookup.fetch(row["request"], a, b, strand)
+        # In LR_Gapcloser's info_formatter.pl, complete_all (single-read two-flank bridge)
+        # always strictly encloses the gap (start < gap_start and end > gap_end), whereas
+        # close1/close2/open partial fills leave at least one boundary unanchored at/inside the gap.
         evidence = {"file": f"iteration-{round_number}/tmp/info_filter2", "line": row["line"],
                     "native_gap": list(row["gap"]), "native_replacement": list(row["region"]),
+                    "lr_anchored_flanks": {"left": start < gap_start, "right": end > gap_end},
                     "read_origin": origin, "native_prefix_n": row["prefix_n"],
                     "replaced_parent_trace": trace_slice(trace[chromosome], start, end)}
         pieces = []
@@ -409,3 +420,38 @@ def apply_lr_round(trace, rows, baseline, previous, names, lookup, store, round_
         pieces.append(inserted(store.add([round_number, row["line"]], sequence), evidence))
         changes[chromosome].append((start, end, pieces))
     return {name: apply_changes(pieces, changes.get(name, [])) for name, pieces in trace.items()}
+
+
+def lr_manual_closure_anchored(native_directory, max_iterations, locus):
+    """Verify a single-locus manual LR_Gapcloser closure is anchored to both flanks."""
+    try:
+        from refinement_native_trace import lr_pieces_anchored
+    except ModuleNotFoundError:
+        from .refinement_native_trace import lr_pieces_anchored
+    iterations = [i for i in range(1, max_iterations + 1) if (native_directory / f"iteration-{i}/gapclosed.fasta").is_file()]
+    if not iterations or iterations != list(range(1, len(iterations) + 1)):
+        return False
+    start_len = abs(locus["witnesses"]["seqleft"]["start"] - locus["witnesses"]["seqleft"]["end"]) + 1
+    tail_len = abs(locus["witnesses"]["seqright"]["start"] - locus["witnesses"]["seqright"]["end"]) + 1
+    trace = [retained(0, start_len + locus["gap_bp"] + tail_len)]
+    for number in iterations:
+        row_file = native_directory / f"iteration-{number}/tmp/info_filter2"
+        if not row_file.is_file():
+            return False
+        rows, _ = parse_lr_info_file(row_file, {"locus": "locus"})
+        changes = []
+        for row in rows:
+            _, r0, r1 = row["region"]
+            _, g0, g1 = row["gap"]
+            _, a, b, _ = row["read"]
+            read_len = abs(b - a) + 1
+            evidence = {"lr_anchored_flanks": {"left": r0 < g0, "right": r1 > g1}}
+            pieces = []
+            if row["prefix_n"]:
+                pieces.append({"kind": "gap", "length": row["prefix_n"], "evidence": evidence})
+            pieces.append({"kind": "source", "length": read_len, "source": {"dataset": "lr", "contig": "r", "start": 1, "end": read_len, "orientation": "+"}, "evidence": evidence})
+            changes.append((r0, r1, pieces))
+        if changes:
+            trace = apply_changes(trace, changes)
+    non_baseline = [piece for piece in trace if piece["kind"] != "baseline"]
+    return bool(non_baseline) and lr_pieces_anchored(non_baseline)

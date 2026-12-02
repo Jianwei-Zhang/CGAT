@@ -26,7 +26,7 @@ try:
     from refinement_publication import verify_baseline, prepare_publication
     from refinement_path import PathError
     from refinement_degap import materialize_patches, stage_degap
-    from refinement_native_trace import retained, verify_trace, normalized_edits, CLOSED_GAP_POLICY, closed_gap_edits, TraceError
+    from refinement_native_trace import retained, verify_trace, normalized_edits, CLOSED_GAP_POLICY, closed_gap_edits, filter_unanchored_lr_edits, TraceError
     from refinement_native_formats import CandidateStore, parse_tgs, parse_quartet, parse_lr_rows, apply_lr_round
     from refinement_native_checkpoint import execute as execute_native, quartet_empty_outcome
 except ModuleNotFoundError:
@@ -39,7 +39,7 @@ except ModuleNotFoundError:
     from .refinement_publication import verify_baseline, prepare_publication
     from .refinement_path import PathError
     from .refinement_degap import materialize_patches, stage_degap
-    from .refinement_native_trace import retained, verify_trace, normalized_edits, CLOSED_GAP_POLICY, closed_gap_edits, TraceError
+    from .refinement_native_trace import retained, verify_trace, normalized_edits, CLOSED_GAP_POLICY, closed_gap_edits, filter_unanchored_lr_edits, TraceError
     from .refinement_native_formats import CandidateStore, parse_tgs, parse_quartet, parse_lr_rows, apply_lr_round
     from .refinement_native_checkpoint import execute as execute_native, quartet_empty_outcome
 
@@ -296,6 +296,8 @@ def _stage(root, tool, groups, threads, run_id):
         edits, rejected = normalized_edits(tool, traces, baseline, result_genome, gaps, native_dataset=dataset,
                                           native_names=original_to_native, job=native_directory.relative_to(root).as_posix())
         edits, withheld = closed_gap_edits(edits, gaps, catalog, tool=tool)
+        edits, unanchored = filter_unanchored_lr_edits(edits, tool=tool)
+        rejected.extend(unanchored)
         edits = materialize_patches(edits, catalog, paths["04_accepted"], tool=tool)
     catalog.verify_unchanged()
     verify_directory_links(runtime)

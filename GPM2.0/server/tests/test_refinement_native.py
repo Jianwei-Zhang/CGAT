@@ -101,7 +101,7 @@ class NativeStageTests(unittest.TestCase):
             folder = output / "iteration-1/tmp"
             folder.mkdir(parents=True)
             (output / "iteration-1/gapclosed.fasta").write_text(">" + name + "\nAAAAGTCCCC\n")
-            (folder / "info_filter2").write_text(f"{name}(:5-104\tLR1(:5-6(:+\t{name}(:5-104\n")
+            (folder / "info_filter2").write_text(f"{name}(:5-104\tLR1(:4-7(:+\t{name}(:4-105\n")
         return subprocess.CompletedProcess(command, 0)
 
     def test_all_three_native_formats_build_real_refined_paths(self):
@@ -150,6 +150,30 @@ class NativeStageTests(unittest.TestCase):
             final = json.loads((stage / "final_path.json").read_text())
             self.assertEqual(final["edits"], [])
             self.assertEqual(final["chromosomes"][0]["segments"][0]["segment_id"], "old")
+            self.assertEqual(b"".join((stage / "assembly.fa").read_bytes().splitlines()[1:]),
+                             b"".join(genome.read_bytes().splitlines()[1:]))
+            self.assertFalse(list((root / "04_refinement").rglob("patches.fa")))
+
+    def test_lr_close1_unanchored_partial_closure_is_rejected_not_admitted_as_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "workspace"
+            groups, genome, _ = workspace(root)
+            def close1(command, **kwargs):
+                result = self.fake("lrgapcloser", command, **kwargs)
+                if Path(command[0]).name != "samtools":
+                    out = Path(command[max(i for i, v in enumerate(command) if v == "-o") + 1]) / "iteration-1"
+                    # Left-only close1 (R=NULL): anchors left flank at pos 4, stops at gap_end 104 with 0 Ns left.
+                    (out / "gapclosed.fasta").write_text(">chr1\nAAAAGTCCCC\n")
+                    (out / "tmp/info_filter2").write_text("chr1(:5-104\tLR1(:4-6(:+\tchr1(:4-104\n")
+                return result
+            with mock.patch.object(native.subprocess, "run", side_effect=close1):
+                result = native.stage_refinement(root, "lrgapcloser", groups, 2)
+            stage = Path(result["staging"])
+            p = result["provenance"]
+            self.assertEqual(p["accepted_edit_count"], 0)
+            self.assertEqual(p["status"], "completed_zero_accepted")
+            self.assertEqual(p["counts"], {"closed": 0, "partial": 0, "rejected": 1, "unfilled": 0})
+            self.assertEqual(p["rejected_candidates"][0]["reason"], "unanchored_partial_closure")
             self.assertEqual(b"".join((stage / "assembly.fa").read_bytes().splitlines()[1:]),
                              b"".join(genome.read_bytes().splitlines()[1:]))
             self.assertFalse(list((root / "04_refinement").rglob("patches.fa")))

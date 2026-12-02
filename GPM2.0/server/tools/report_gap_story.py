@@ -220,7 +220,7 @@ def gap_evidence(rows, tool, prov, final):
     return out
 
 
-REASONS = {"incomplete_gap_kept_original", "native_change_not_bound_to_an_original_gap", "projected_gap_unchanged",
+REASONS = {"incomplete_gap_kept_original", "unanchored_partial_closure", "native_change_not_bound_to_an_original_gap", "projected_gap_unchanged",
            "native_anchor_absent", "native_anchor_not_unique", "gap_and_flank_cannot_be_separated",
            "missing_native_candidate", "candidate_shorter_than_anchors", "native_anchors_do_not_reconstruct_baseline",
            "native_junction_exterior_does_not_reconstruct_baseline", "native_integration_slice_disagrees_with_full_candidate",

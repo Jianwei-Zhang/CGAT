@@ -279,6 +279,11 @@ def run_tool(layout, batch_dir, locus, tool, seeds, prepared, groups, reads_bind
                 status, reason, payload = "no_candidate", capture_result["outcome"], None
             else:
                 status, reason, payload = gap_patch(attempt, locus, seeds, layout.path(terminal))
+                if status == "closed" and tool == "lrgapcloser":
+                    from refinement_native_formats import lr_manual_closure_anchored
+                    from refinement_native_trace import UNANCHORED_PARTIAL_CLOSURE
+                    if not lr_manual_closure_anchored(native_result_dir, capture_parameters.get("iterations", 3), locus):
+                        status, reason, payload = "rejected", UNANCHORED_PARTIAL_CLOSURE, None
         check_identities(identities)
         verify_directory_links(runtime)
         if any(path.is_symlink() or sha256_file(path) != expected for path, expected in artifacts.items()):

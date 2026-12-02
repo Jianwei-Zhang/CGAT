@@ -19,6 +19,7 @@ REASONS={
     'original_gap_unchanged':('候选与原 gap 相同。','The candidate left the gap unchanged.'),
     'native_candidate_contains_only_ns':('候选仍全为 N。','The candidate contains only Ns.'),
     'incomplete_gap_kept_original':('候选含残留 N，整个原 gap 保留。','The candidate still contained Ns; the entire original gap was kept.'),
+    'unanchored_partial_closure':('候选未同时锚定左右两翼（单侧局部填补或无桥接拼接），未采用。','Candidate was not anchored to both flanks (one-sided partial fill or unbridged join) and was not admitted.'),
     'native_candidate_requires_flank_change':('候选改变了侧翼，未采用。','The candidate changed a flank and was not admitted.'),
     'no_positive_terminal_extension':('没有产生正长度的延伸。','There was no positive terminal extension.'),
     'native_candidate_changes_original_endpoint':('候选改变了原始末端。','The candidate changed the original endpoint.'),
