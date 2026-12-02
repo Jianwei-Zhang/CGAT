@@ -77,6 +77,44 @@ class MummerJobMemoryTests(unittest.TestCase):
         gate.observe(big, 0, 1 << 30)
         gate.observe(big, 0, 1 << 30)
         self.assertEqual(gate.observed_heavy, 3)
+        gate._cancel_wake()
+
+    def test_memory_gate_warmup_ramp_unlocks_long_running_heavy_waves_and_reprices(self):
+        from unittest.mock import Mock
+        pool = Mock()
+        big = 64 << 20  # base = 2 GiB
+        clock = [100.0]
+        live = [320 << 30]
+        with patch.object(engine.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(engine, "mummer_available_memory", side_effect=lambda: (live[0], "cgroup_v2")):
+            gate = engine.MemoryGate(pool, 32, [big] * 12, 320 << 30)
+            try:
+                for _ in range(12):
+                    gate.submit(big, 0, lambda: None, ())
+                self.assertEqual(len(gate.running), 2)
+                # Before warmup completes, live wake does not prematurely expand.
+                clock[0] += 15.0
+                live[0] = 308 << 30
+                gate._wake()
+                self.assertEqual(len(gate.running), 2)
+                # After warmup completes with ample live headroom (only 12 GiB used), wave ramps 2 -> 4.
+                clock[0] += 20.0
+                gate._wake()
+                self.assertEqual(len(gate.running), 4)
+                # Another settled warmup wave ramps 4 -> 8.
+                clock[0] += 35.0
+                live[0] = 296 << 30
+                gate._wake()
+                self.assertEqual(len(gate.running), 8)
+                # If a wave suddenly consumes 220 GiB (27.5 GiB/worker across 8 workers, leaving
+                # only 100 GiB vs 96 GiB reserve), scale tightens and brakes with 0 new launches.
+                clock[0] += 35.0
+                live[0] = 100 << 30
+                gate._wake()
+                self.assertGreaterEqual(gate.scale, 13 * 1024)
+                self.assertEqual(len(gate.running), 8)
+            finally:
+                gate._cancel_wake()
 
     def test_worker_admission_uses_remaining_job_memory_on_v1(self):
         # Host free RAM does not give a worker permission to use the whole node.

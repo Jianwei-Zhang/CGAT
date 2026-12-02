@@ -17,7 +17,7 @@ except ModuleNotFoundError:  # Imported through server.tools.
 
 from .repair_common import *
 from . import job_headroom
-from threading import Condition
+from threading import Condition, Timer
 from queue import Queue
 from concurrent.futures import Future
 from functools import partial
@@ -404,6 +404,7 @@ class MemoryGate:
         self.budget = None if room is None else room * 7 // 10
         self.reserve = 0 if room is None else room - self.budget
         now = time.monotonic()
+        self.initial_room = room
         self.live_room = room
         self.live_checked_at = now
         self.retry_at = now + job_headroom.RETRY_SECONDS
@@ -417,7 +418,30 @@ class MemoryGate:
         self.heavy = max(sizes)
         self.calibrated = False
         self.observed_heavy = 0
+        self.warmup_waves = 0
+        self._wake_timer = None
         self.scale = 1024
+
+    def _cancel_wake(self):
+        timer = self._wake_timer
+        if timer is not None:
+            self._wake_timer = None
+            timer.cancel()
+
+    def _arm_wake(self, delay):
+        if self._wake_timer is not None or self.failure is not None:
+            return
+        timer = Timer(max(0.05, delay), self._wake)
+        timer.daemon = True
+        self._wake_timer = timer
+        timer.start()
+
+    def _wake(self):
+        self._refresh_live(force=True)
+        with self.lock:
+            self._wake_timer = None
+            if self.failure is None and self.pending:
+                self.dispatch()
 
     @staticmethod
     def base(size, query):
@@ -435,16 +459,17 @@ class MemoryGate:
                     self.observed_heavy += 1
                     self.calibrated = True
 
-    def _refresh_live(self):
+    def _refresh_live(self, force=False):
         now = time.monotonic()
         with self.lock:
             if self.probing:
                 return
-            if self.budget is None:
-                if now < self.retry_at:
+            if not force:
+                if self.budget is None:
+                    if now < self.retry_at:
+                        return
+                elif now - self.live_checked_at < self.LIVE_REFRESH_SECONDS:
                     return
-            elif now - self.live_checked_at < self.LIVE_REFRESH_SECONDS:
-                return
             self.probing = True
         room = None
         try:
@@ -457,6 +482,7 @@ class MemoryGate:
                 if self.budget is None:
                     self.retry_at = refreshed + job_headroom.RETRY_SECONDS
                     if room is not None:
+                        self.initial_room = room
                         self.budget = room * 7 // 10
                         self.reserve = room - self.budget
                 if room is not None:
@@ -481,18 +507,33 @@ class MemoryGate:
             self.live_checked_at = now
             self.retry_at = now + job_headroom.RETRY_SECONDS
             if room is not None:
+                self.initial_room = room
                 self.budget = room * 7 // 10
                 self.reserve = room - self.budget
                 self.live_room = room
         if self.budget is None:
             width = 1
-        elif not self.calibrated:
-            width = min(2, self.capacity)
         else:
-            width = min(self.capacity, 2 << min(self.observed_heavy, 6))
+            waves = max(self.observed_heavy, self.warmup_waves)
+            width = min(self.capacity, 2 << min(waves, 6))
+            # Allow long-running heavy partitions to unlock the next concurrency wave once
+            # all active workers have passed warmup and a post-warmup live sample is in hand.
+            if (self.pending and self.running and width < self.capacity
+                    and len(self.running) >= width and self.live_room is not None):
+                latest_start = max(self.started_at.get(f, 0.0) for f in self.running)
+                if (now - latest_start >= self.WARMUP_SECONDS
+                        and self.live_checked_at >= latest_start + self.WARMUP_SECONDS):
+                    reserved_now = sum(self.running.values())
+                    if self.initial_room is not None and reserved_now > 0:
+                        used_delta = max(0, self.initial_room - self.live_room)
+                        if used_delta > 0:
+                            self.scale = max(self.scale, (1024 * used_delta + reserved_now - 1) // reserved_now)
+                    self.warmup_waves = waves + 1
+                    width = min(self.capacity, 2 << min(self.warmup_waves, 6))
         reserved = sum(self.running.values())
         warmup = sum(self._estimate(b) for f, b in self.running.items()
                      if now - self.started_at.get(f, 0.0) < self.WARMUP_SECONDS)
+        live_blocked = False
         while self.pending and len(self.running) < width:
             live_blocked = False
             for i, (base, future, fn, args) in enumerate(self.pending):
@@ -517,7 +558,7 @@ class MemoryGate:
                         f"scale={self.scale / 1024:.2f}x)",
                         flush=True,
                     )
-                return
+                break
             self.pending.pop(i)
             if not future.set_running_or_notify_cancel():
                 continue
@@ -526,6 +567,14 @@ class MemoryGate:
             reserved += base
             warmup += self._estimate(base)
             self.pool.submit(self.run, future, fn, args)
+        if not self.pending:
+            self._cancel_wake()
+        elif self.budget is not None and self.running:
+            if len(self.running) >= width and width < self.capacity:
+                latest_start = max(self.started_at.get(f, 0.0) for f in self.running)
+                self._arm_wake(max(0.05, (latest_start + self.WARMUP_SECONDS) - now + 0.05))
+            elif live_blocked:
+                self._arm_wake(max(0.05, self.LIVE_REFRESH_SECONDS))
 
     def run(self, future, fn, args):
         try:
@@ -533,6 +582,7 @@ class MemoryGate:
         except BaseException as exc:
             with self.lock:
                 self.failure = exc
+                self._cancel_wake()
                 for _, waiting, _, _ in self.pending:
                     if waiting.set_running_or_notify_cancel():
                         waiting.set_exception(exc)
