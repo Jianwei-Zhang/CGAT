@@ -145,6 +145,24 @@ class NativeUnitTests(unittest.TestCase):
             units.capture_units(self.root, "quartet", "2" * 32, 1, required=True)
         self.assertEqual(original_bytes, original_receipt.read_bytes())
 
+    def test_quartet_accepts_sealed_external_scratch_reads_and_rejects_unsealed(self):
+        scratch = self.root.parent / "external_scratch"
+        scratch.mkdir()
+        external = [scratch / name for name in ("ext_a.fa", "ext_b.fa")]
+        for i, path in enumerate(external):
+            path.write_text(">read\n" + ("ACGT" if i else "AAAA") + "\n")
+            path.chmod(0o444)
+        self.reads = external
+        completed = self.execute(4)
+        self.assertEqual(completed["execution"]["native_substeps"]["completed"], 2)
+        self.assertEqual(self.calls.read_text().splitlines(), ["ext_a.fa", "ext_b.fa"])
+        # Symlinked external reference must still be rejected even if its path is listed.
+        link = scratch / "linked.fa"
+        link.symlink_to(external[0])
+        self.reads = [link]
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.execute(5)
+
     def test_nonempty_paf_is_restored_without_relabeling_native_no_candidate(self):
         source = self.entrypoint.parent / "source/quartet/util.py"
         paf = "flank\t4\t0\t4\t+\tread\t4\t0\t4\t4\t4\t60\tcg:Z:4M\n"

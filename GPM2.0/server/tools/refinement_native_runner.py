@@ -34,13 +34,18 @@ def install_quartet_hook(util, store, native_directory):
             owned(store.root, path)
             if path.exists() or path.is_symlink():
                 raise PathError("unsealed native PAF already exists in fresh attempt")
+        sealed = store.session.get("native_binding", {}).get("native_inputs", {})
         inputs = {"reference": Path(reffasta).absolute(), "query": Path(qryfasta).absolute()}
-        for path in inputs.values():
-            owned(store.root, path)
-            # Native input FASTAs may be content-bound files in 01_inputs or
-            # native-generated flank/split files; no output-tree symlink reuse.
-            if not path.is_file():
-                raise PathError("native alignment input is not a regular file")
+        for role, path in inputs.items():
+            if role == "reference" and str(path) in sealed:
+                if path.is_symlink() or not path.is_file() or path.resolve(strict=True) != path:
+                    raise PathError("native alignment input must be a sealed regular file")
+            else:
+                owned(store.root, path)
+                # Native input FASTAs may be content-bound files in 01_inputs or
+                # native-generated flank/split files; no output-tree symlink reuse.
+                if not path.is_file():
+                    raise PathError("native alignment input is not a regular file")
         unit = {"kind": "quartet.minimap", "prefix": prefix, "suffix": suffix,
                 "options": minimapoption, "plot": plot, "overwrite": overwrite,
                 "aligner": aligner, "allow_empty": allow_empty}
