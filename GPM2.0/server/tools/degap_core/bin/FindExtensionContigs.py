@@ -777,8 +777,8 @@ class FindExtensionContigs(object):
 					os.system(commendline)
 		else:
 			self.extensionSeqNote='onlyOneRead'
-			for gseq in SeqIO.parse(self.extensionReads.extensionReads,'fasta'):
-				l='>'+gseq.id+"\n"+gseq.seq+"\n"
+			for gseq in SeqIO.parse(extension_reads_file,'fasta'):
+				l='>'+gseq.id+"\n"+str(gseq.seq)+"\n"
 				file1.writelines(l)
 		file1.close()
 

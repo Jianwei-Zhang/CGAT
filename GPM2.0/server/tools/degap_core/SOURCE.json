@@ -22,7 +22,7 @@
     "bin/FamilyRound.py": "1f153672886fbb5565dbf9905a8c7e2d7e5054c0e2dce6b44d005fb865289ad9",
     "bin/FamilyTelomere.py": "72e63bc6784ced997c31ca641357a0b2e41799ccc2c27b26619389a79dffabdb",
     "bin/FamilyTools.py": "a7074549f28dcbc1222c4d92f8e66731361143c6a5f0bda20d7ef39590fa18ff",
-    "bin/FindExtensionContigs.py": "bb35069e3ee1e924306ce6f0d4b05873760ad5a8278d2d9d218abb4935b7823a",
+    "bin/FindExtensionContigs.py": "feff744c9000d8817c9d40ae15e85d5fc2ca24bc858937270d11714ab9f54931",
     "bin/FindExtensionReads.py": "87983a9607cdb13307f17528f5a3fd78701bd6c089f827451d30a09886639490",
     "bin/GapFillDefaults.py": "9d737ebe2a481334b573183f8a43f959ae91acb3ac63f14f7aa2f7a507550602",
     "bin/GapFiller.py": "75b108bda7df682bee74af6bc539c275fbdab62c7f381f0d361d37f04af7229b",
@@ -31,7 +31,7 @@
     "bin/JunctionRepair.py": "97febd735d22673d2712df6a9c850daf3b61804fd2e7f09453bf4bf66a0edf7a",
     "bin/JunctionReport.py": "d1ab35e0ef4308b00f6fe280815f3fb70cef7e4ff2ae59ae0f610d7e2322eec8",
     "bin/N50Check.py": "5dae8de90340a47c9268e442d59e0493d803c302b3f0edf2174b7dd11f8c3207",
-    "bin/ONTAssemblyReads.py": "3ff342617b2f83c407f4bcb81736d5d05781f80f29ac0c4452ef4246dd6a615f",
+    "bin/ONTAssemblyReads.py": "65a64bd25bfed7ecf3af6217dd13721a4b7695b0c5345d73dd9c2b33111b37ba",
     "bin/OutputRetention.py": "cfac5d40dc22d8b489d94343a0b02f9810bb266dd268829ca1bb840717c98447",
     "bin/PreparedReads.py": "450ef8fcf38ef45177e003ffa163b19aacf9b88de457bcf3376c032d21380973",
     "bin/ReportStyle.py": "8c6f26c420637e87b22f29f69312717ca1daba6af5ed6fac86138005a83500f8",
@@ -50,6 +50,6 @@
     "environment.yml": "8bdc2cf1c077ba273a81912b92f9e8fc03f53d4d93b2b49896db99521350c7a8"
   },
   "repository": "https://github.com/Jianwei-Zhang/DEGAP",
-  "revision": "ca623c38961fbd803672597e6af3da518c012b47",
+  "revision": "c2aee430c66dcc85d6a312eec6171fceb5546ac5",
   "schema": "gpm.degap.runtime.v1"
 }
