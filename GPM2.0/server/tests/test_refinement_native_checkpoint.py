@@ -276,6 +276,37 @@ class NativeCheckpointTests(unittest.TestCase):
             self.assertTrue(row["native_reused"])
             self.assertEqual(row["native_origin"]["run_id"], failed["batch"]["tools"]["tgsgapcloser"]["run_id"])
 
+    def test_degap_multi_worker_budget_binds_and_reuses_across_thread_budgets(self):
+        from refinement_recipes import Invocation
+        from refinement_path import PathError
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "workspace"
+            paths = {name: root / name for name in ("01_inputs", "02_jobs", "03_native")}
+            for p in paths.values():
+                p.mkdir(parents=True)
+            base_recipe = {"threads": 32, "runtime_sha256": "r" * 64, "reads": [], "baseline_sha256": "b" * 64,
+                           "baseline_final_path_sha256": "f" * 64, "baseline_source_files": {}}
+
+            def make_inv(total_threads, workers, per_worker):
+                cmd = ("python", "-B", "AutoGapfiller.py", "--genome", str(paths["01_inputs"] / "b.fa"),
+                       "--output", str(paths["03_native"]), "--work", str(workers), "--thread", str(per_worker))
+                return Invocation("degap", cmd, paths["03_native"].parent, {}, ("out.fa",),
+                                  {"threads": total_threads, "name": "degap"})
+
+            b32 = checkpoints.binding(make_inv(32, 4, 8), {**base_recipe, "threads": 32}, paths, {})
+            b16 = checkpoints.binding(make_inv(16, 2, 8), {**base_recipe, "threads": 16}, paths, {})
+            b8 = checkpoints.binding(make_inv(8, 1, 8), {**base_recipe, "threads": 8}, paths, {})
+            b32_w3 = checkpoints.binding(make_inv(32, 3, 10), {**base_recipe, "threads": 32}, paths, {})
+            self.assertEqual(b32, b16)
+            self.assertEqual(b32, b8)
+            self.assertEqual(b32, b32_w3)
+            self.assertIn("@native_workers", b32["command"])
+            self.assertIn("@native_threads", b32["command"])
+            for bad_args in ((32, 1, 8), (32, 4, 16), (32, 0, 32), (32, 64, 1)):
+                with self.assertRaises(PathError):
+                    checkpoints.binding(make_inv(*bad_args), {**base_recipe, "threads": bad_args[0]}, paths, {})
+
 
 class NativeReportAssetPolicyTests(unittest.TestCase):
     def test_native_wire_records_embed_but_driver_source_and_sequences_stay_server_side(self):

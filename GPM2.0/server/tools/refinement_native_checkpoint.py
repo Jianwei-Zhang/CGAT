@@ -207,10 +207,30 @@ def binding(invocation, recipe, paths, input_hashes):
     aliases = [(str(paths[name]), "@" + name) for name in ("01_inputs", "02_jobs", "03_native")]
     command, i = [], 0
     thread_option = "--thread" if invocation.tool in {"degap", "tgsgapcloser"} else "-t"
+    total_threads = recipe.get("threads", invocation.recipe["threads"])
+    if type(total_threads) is not int or total_threads < 1:
+        raise PathError("unexpected native thread argument")
+    degap_workers = None
+    if invocation.tool == "degap" and "--work" in invocation.command:
+        if invocation.command.count("--work") != 1:
+            raise PathError("unexpected native worker argument")
+        work_index = invocation.command.index("--work")
+        if work_index + 1 >= len(invocation.command) or not invocation.command[work_index + 1].isdigit():
+            raise PathError("unexpected native worker argument")
+        degap_workers = int(invocation.command[work_index + 1])
+        if degap_workers < 1 or degap_workers > total_threads:
+            raise PathError("unexpected native worker argument")
+    expected_threads = max(1, total_threads // degap_workers) if degap_workers is not None else total_threads
     while i < len(invocation.command):
         item = invocation.command[i]
+        if invocation.tool == "degap" and item == "--work":
+            if i + 1 >= len(invocation.command) or invocation.command[i + 1] != str(degap_workers):
+                raise PathError("unexpected native worker argument")
+            command += [item, "@native_workers"]
+            i += 2
+            continue
         if item == thread_option:
-            if i + 1 >= len(invocation.command) or invocation.command[i + 1] != str(recipe.get("threads", invocation.recipe["threads"])):
+            if i + 1 >= len(invocation.command) or invocation.command[i + 1] != str(expected_threads):
                 raise PathError("unexpected native thread argument")
             command += [item, "@native_threads"]
             i += 2
