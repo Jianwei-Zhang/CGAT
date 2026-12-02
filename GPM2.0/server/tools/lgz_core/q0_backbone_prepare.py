@@ -225,7 +225,7 @@ def build_backbone(root, refs, pafs, sequences, eligible, informative=None):
     indices = {ds: {} for ds in pafs}
     pools = [dataset_paths(ds, paf, primary, eligible, sequences, internal, indices[ds], informative) for ds,paf in pafs.items()]
     records, searches, occupied = {}, {}, []
-    decisions = dict(schema='lgz_q0_dataset_backbone_v1', selector_identity='cgat-coverage-backbone-v1',
+    decisions = dict(schema='lgz_q0_dataset_backbone_v1', selector_identity='cgat-coverage-backbone-v2',
                      excluded_references=sorted(excluded), internal_candidates=internal,
                      searches=searches, occupied_intervals=occupied, reference_row_index=indices,
                      evidence={ds:{'artifact':p.relative_to(root).as_posix()} for ds,p in pafs.items()})

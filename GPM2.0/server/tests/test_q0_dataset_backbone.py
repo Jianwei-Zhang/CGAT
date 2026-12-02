@@ -3,6 +3,43 @@ import unittest
 from pathlib import Path
 
 from server.tools.lgz_core.q0_backbone_prepare import build_backbone, place_contig
+from server.tools.lgz_core.q0_dataset_backbone import PathScore, select
+
+
+class SelectionTests(unittest.TestCase):
+    def test_extra_components_can_restore_missing_coverage(self):
+        short = PathScore("short", ('a',), 10_000, 8_430)
+        longer = PathScore("long", ('b', 'c', 'd'), 9_960, 9_960)
+        for paths in ([short, longer], [longer, short]):
+            self.assertIs(select(paths, 10_000), longer)
+
+    def test_inclusive_band_then_oriented_footprint_and_input_order(self):
+        top = PathScore("top", ('x', 'y'), 10_000, 10_000)
+        near = PathScore("near", ('a',), 9_950, 9_900)
+        lower_raw = PathScore("other", ('b',), 9_900, 9_900)
+        tie = PathScore("tie", ('c',), 9_950, 9_900)
+        for first, second in ((near, tie), (tie, near)):
+            self.assertIs(select([top, lower_raw, first, second], 10_000), first)
+        outside = PathScore("outside", ('z',), 10_000, 9_899)
+        self.assertIs(select([outside, top], 10_000), top)
+
+    def test_marginal_gain_cannot_buy_pathological_fragmentation(self):
+        simple = PathScore("simple", ('a',), 9_800, 9_800)
+        fragments = PathScore("fragments", tuple(range(51)), 9_910, 9_910)
+        scaffold = PathScore("scaffold", ('s',), 9_910, 9_910, 50)
+        for fragmented in (fragments, scaffold):
+            self.assertIs(select([fragmented, simple], 10_000), simple)
+
+    def test_empty_candidates_are_fallback_only(self):
+        a = PathScore("empty", (), 0, 0)
+        b = PathScore("also-empty", (), 0, 0)
+        c = PathScore("nonempty", ("x",), 15, 10)
+        self.assertIs(select([a, b], 100), a)
+        self.assertIs(select([a, c], 100), c)
+
+    def test_split_contig_without_strict_majority_stays_unplaced(self):
+        hits = [(0, 50, '+', '3L', 0, 50, 60), (50, 99, '+', '3R', 0, 49, 60)]
+        self.assertIsNone(place_contig(hits, 100))
 
 
 class BackboneTests(unittest.TestCase):

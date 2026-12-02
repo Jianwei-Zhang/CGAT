@@ -15,13 +15,23 @@ class PathScore:
         return max(0, len(self.components) - 1) + self.internal_gaps
 
 
+# Charge one chromosome percentage point per four additional reported gaps.
+# Compare *differences*: a fragmented but much more complete assembly can win.
+GAP_SCALE = 400
+
+
 def select(paths, ref_length):
-    """Use dataset order for ties; never trade away baseline coverage for fewer joins."""
-    base = paths[0]
-    viable = [p for p in paths if p.components and p.footprint >= base.footprint and p.oriented >= base.oriented
-              and (not base.components or p.gaps <= base.gaps)]
-    if not viable:
-        return base
+    """Choose a coverage leader unless a similarly complete path has fewer gaps."""
+    nonempty = [p for p in paths if p.components]
+    if not nonempty:
+        return paths[0]
+
+    # A simpler path disqualifies this one only when each extra gap buys
+    # <= 1/400 of the chromosome on average. No dataset has a veto.
+    viable = [p for p in nonempty if not any(
+        q.gaps < p.gaps and (p.oriented - q.oriented) * GAP_SCALE <= (p.gaps - q.gaps) * ref_length
+        for q in nonempty)]
     best = max(p.oriented for p in viable)
+    # Integer, inclusive 1% band; min is stable in original dataset order.
     return min((p for p in viable if (best - p.oriented) * 100 <= ref_length),
                key=lambda p: (p.gaps, -p.oriented, -p.footprint))

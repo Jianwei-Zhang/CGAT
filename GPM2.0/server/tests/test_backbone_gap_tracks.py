@@ -65,4 +65,5 @@ class GapTrackTests(unittest.TestCase):
         self.assertIs(select([a,b],100),b)
         clean=PathScore('c',('w',),100,100)
         self.assertIs(select([b,clean],100),clean)
-        self.assertIs(select([a,PathScore('c',('w',),99,99)],100),a)
+        near = PathScore('c', ('w',), 99, 99)
+        self.assertIs(select([a, near], 100), near)
