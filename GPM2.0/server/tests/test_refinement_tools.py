@@ -283,6 +283,30 @@ class NativeRecipeTests(unittest.TestCase):
             self.assertTrue(ns["fastaHasLongGap"](str(gapped_gz), 100))
             self.assertEqual(ns["readFastaSubset"](str(gapped_gz), {"c1"})["c1"], "ACGT" + "N" * 120 + "TGCA")
 
+    def test_degap_multi_gap_splits_workers_without_oversubscribing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            one_gap = root / "one.fa"
+            one_gap.write_text(">c1\n" + "A" * 500 + "N" * 100 + "C" * 500 + "\n")
+            two_gaps = root / "two.fa"
+            two_gaps.write_text(">c1\n" + ("A" * 200 + "N" * 120) * 2 + "C" * 200 + "\n")
+            many_gaps = root / "many.fa"
+            many_gaps.write_text(">c1\n" + ("A" * 100 + "n" * 100) * 10 + "C" * 100 + "\n")
+            inv = lambda fa, t: make_invocation("degap", fa, self.reads, root / "native", t,
+                                                prefix=Path("/env"), runtime=self.runtime, lock=self.lock)
+            for fa, threads, exp_w, exp_t in (
+                (Path("/work/nonexistent.fa"), 32, "1", "32"),
+                (many_gaps, 8, "1", "8"),
+                (one_gap, 32, "1", "32"),
+                (two_gaps, 32, "2", "16"),
+                (many_gaps, 32, "4", "8"),
+            ):
+                res = inv(fa, threads)
+                self.assertEqual(res.command[res.command.index("--work") + 1], exp_w)
+                self.assertEqual(res.command[res.command.index("--thread") + 1], exp_t)
+                self.assertEqual(res.environment["OMP_NUM_THREADS"], exp_t)
+                self.assertLessEqual(int(exp_w) * int(exp_t), threads)
+
 
 if __name__ == "__main__":
     unittest.main()

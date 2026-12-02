@@ -87,6 +87,57 @@ def filtered_options(options, fraction):
     return shlex.join([*result, "-f", fraction])
 
 
+def _count_baseline_gaps(baseline: Path, limit: int) -> int | None:
+    """Count >=100 bp N-gaps in baseline FASTA, stopping once limit is reached."""
+    if not baseline.is_file():
+        return None
+    gaps = 0
+    n_run = 0
+    in_gap = False
+    with baseline.open("rb") as handle:
+        for line in handle:
+            if line.startswith(b">"):
+                n_run = 0
+                in_gap = False
+                continue
+            if b"N" not in line and b"n" not in line:
+                n_run = 0
+                in_gap = False
+                continue
+            for ch in line.rstrip(b"\r\n"):
+                if ch in (78, 110):  # N, n
+                    n_run += 1
+                    if not in_gap and n_run >= 100:
+                        gaps += 1
+                        in_gap = True
+                        if gaps >= limit:
+                            return gaps
+                else:
+                    n_run = 0
+                    in_gap = False
+    return gaps
+
+
+def degap_worker_budget(
+    baseline: Path,
+    threads: int,
+    *,
+    max_workers: int = 4,
+    min_threads_per_worker: int = 8,
+) -> tuple[int, int]:
+    """Split DEGAP thread budget across parallel gap workers without oversubscribing."""
+    if threads < min_threads_per_worker * 2:
+        return 1, threads
+    cap = min(max_workers, threads // min_threads_per_worker)
+    if cap <= 1:
+        return 1, threads
+    gap_count = _count_baseline_gaps(baseline, cap)
+    if gap_count is None or gap_count <= 1:
+        return 1, threads
+    workers = min(gap_count, cap)
+    return workers, max(1, threads // workers)
+
+
 def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir: Path, threads: int,
                     *, prefix: Path | None = None, runtime: dict | None = None, lock=None, jobs_dir: Path | None = None,
                     shared_degap=None, project_root: Path | None = None, degap_parameters: dict | None = None, tool_parameters: dict | None = None) -> Invocation:
@@ -133,8 +184,11 @@ def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir:
             environment["PATH"] = str(bindir) + os.pathsep + environment["PATH"]
         engine = Path(__file__).resolve().parent / "degap_core/bin/AutoGapfiller.py"
         native_safe_path(engine)
+        degap_workers, degap_threads = degap_worker_budget(baseline, threads)
+        if degap_workers > 1:
+            environment["OMP_NUM_THREADS"] = str(degap_threads)
         command = [python, "-B", str(engine), "--genome", str(baseline), "--output", str(native_dir),
-                   "--work", "1", "--thread", str(threads), "--remove",
+                   "--work", str(degap_workers), "--thread", str(degap_threads), "--remove",
                    "3" if os.environ.get("CGAT_KEEP_NATIVE_INTERMEDIATES") == "1" else "1"]
         effective_degap = dict(default_degap() if degap_parameters is None else degap_parameters)
         if overrides:
