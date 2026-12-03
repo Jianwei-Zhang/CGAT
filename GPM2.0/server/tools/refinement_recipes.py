@@ -41,7 +41,7 @@ def select_tools(value: str | None, *, has_reads: bool) -> tuple[str, ...]:
         return ("degap",) if has_reads else ()
     if value == "none":
         return ()
-    selected = value.split(",")
+    selected = list(TOOLS) if value == "all" else value.split(",")
     if not selected or any(name not in TOOLS for name in selected) or len(set(selected)) != len(selected):
         raise ToolError("--gapfill-tools requires unique comma-separated degap,tgsgapcloser,quartet,lrgapcloser or none")
     if not has_reads:

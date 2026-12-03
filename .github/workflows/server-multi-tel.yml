@@ -1,0 +1,26 @@
+name: Native Server terminal refinement
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    env:
+      MAMBA_ROOT_PREFIX: ${{ github.workspace }}/.mamba
+      CGAT_SERVER_MICROMAMBA_ROOT_PREFIX: ${{ github.workspace }}/.mamba
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install selected locked runtimes
+        run: bash GPM2.0/server/install.sh --manager micromamba --telomere-tools all
+      - name: Check installation, run native smoke and full Server regression
+        shell: bash
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          bash GPM2.0/server/install.sh --manager micromamba --check --telomere-tools all
+          micromamba run -n cgat-server python -B GPM2.0/server/validation/multi_tel/native_smoke.py "$RUNNER_TEMP/tel-smoke"
+          micromamba run -n cgat-server bash GPM2.0/scripts/quality-gate-server.sh

@@ -81,6 +81,9 @@ def automatic_overview_digest(path: Path) -> str:
         _, separator, suffix = tail.partition(end)
         if separator and suffix.startswith(b"</main>"):
             data = prefix + suffix
+    if b'<!-- CGAT:TELOMERE_SECTION:' in data:
+        from telomere_report import strip_block
+        data=strip_block(data.decode('utf-8')).encode('utf-8')
     return hashlib.sha256(data).hexdigest()
 
 

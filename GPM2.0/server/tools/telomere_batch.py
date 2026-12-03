@@ -1,0 +1,320 @@
+"""Run independent engines, then atomically expose a common-parent generation."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+import uuid
+from contextlib import ExitStack
+from job_final_catalog import _read_catalog, _manual_rows, _encode, _inspect_entry, OWNERS
+from refine_report import automatic_overview_digest
+from refinement_batch import check_seal
+from refinement_commit import layout_and_lock, inventory
+from refinement_tools import fingerprint
+from run_orchestration import sha256_file
+from workspace_migration import durable_json
+from telomere_config import HOME
+from telomere_baseline import resolve, census, scan
+from telomere_admission import admit
+from telomere_catalog import current, valid_key, catalog_rows
+from telomere_commit import Transaction, identity, recover
+from telomere_delivery import build
+from telomere_path import Genome, write_assembly
+from telomere_recipes import execute
+from telomere_report import end_rows, table, write, overlay
+
+
+def materialize(directory, patch, parent, lineage, key, accepted, decisions, rules, rows, recipe, attempt):
+    directory.mkdir()
+    patch.parent.mkdir(parents=True, exist_ok=False)
+    desc = {}
+    with patch.open("xb") as f:
+        for i, (end, seq) in enumerate(accepted.items()):
+            name = f"{key}.{attempt}.p{i + 1}"
+            f.write(b">" + name.encode() + b"\n" + seq + b"\n")
+            desc[end] = dict(id=name, length=len(seq), sha256=hashlib.sha256(seq).hexdigest())
+    durable_json(
+        directory / "final_path.json",
+        dict(
+            schema="cgat.telomere-path.v1",
+            key=key,
+            parent=lineage,
+            additions=desc,
+            chromosomes=[
+                dict(
+                    id=c,
+                    length=n,
+                    segments=([desc[c + ".L"]] if c + ".L" in desc else [])
+                    + [dict(parent_sha256=lineage["assembly_sha256"], chromosome=c, start0=0, end0=n)]
+                    + ([desc[c + ".R"]] if c + ".R" in desc else []),
+                )
+                for c, (_, n, _) in parent.records.items()
+            ],
+        ),
+    )
+    with (directory / "sources.tsv").open("x") as f:
+        f.write(
+            "origin\tid\tsha256\nparent\t" + lineage["parent_id"] + "\t" + lineage["assembly_sha256"] + "\n"
+        )
+        for record in desc.values():
+            f.write("addition\t" + record["id"] + "\t" + record["sha256"] + "\n")
+    table(directory / "ends.tsv", rows)
+    write_assembly(parent, accepted, directory / "assembly.fa")
+    with Genome(directory / "assembly.fa", directory) as result:
+        signals = scan(result, rules)
+        for c, (_, n, header) in parent.records.items():
+            l = len(accepted.get(c + ".L", b""))
+            r = len(accepted.get(c + ".R", b""))
+            m = result.records[c][1]
+            if result.records[c][2] != header or m != n + l + r:
+                raise ValueError("invalid delivered header or extent")
+            for a in range(0, n, 1 << 20):
+                b = min(n, a + (1 << 20))
+                if parent.seq(c, a, b) != result.seq(c, l + a, l + b):
+                    raise ValueError("delivered body changed")
+            for s in "LR":
+                if signals[c + "." + s]["present"] != decisions[c + "." + s]["after"]["present"]:
+                    raise ValueError("delivered terminal signal differs from admission")
+                decisions[c + "." + s]["after"] = signals[c + "." + s]
+    durable_json(
+        directory / "provenance.json",
+        dict(
+            schema="cgat.telomere-provenance.v1",
+            key=key,
+            parent=lineage,
+            recipe=recipe,
+            attempt=attempt,
+            accepted_edits=len(accepted),
+            ends=decisions,
+            status="extended" if accepted else "unchanged_from_parent",
+        ),
+    )
+
+
+def run(layout, lock, request, threads, *, integrated=True):
+    layout_and_lock(layout.root, lock)
+    recover(layout, lock)
+    run_id = request["run_id"]
+    rid = fingerprint(request)
+    done = layout.path(f"{HOME}/completions/{run_id}.json")
+    if not request["selected"]:
+        durable_json(
+            done,
+            dict(
+                schema="cgat.telomere-completion.v1", request_sha256=rid, status="not_requested", exit_code=0
+            ),
+        )
+        return 0
+    batch = uuid.uuid4().hex
+    progress = layout.path(f"{HOME}/batches/{batch}.json")
+    try:
+        parent_dir, lineage, seal = resolve(layout, request, integrated)
+    except (OSError, ValueError, KeyError) as e:
+        durable_json(progress, dict(status="blocked_parent", request_sha256=rid, error=str(e)))
+        raise
+    state = current(layout) or {}
+    catalog = {r[0]: r for r in catalog_rows(layout)}
+    published = dict(state.get("publications", {}))
+    base = lineage["parent_id"]
+    variants = {}
+    tools = {}
+    all_rows = []
+    progress.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=progress.parent) as tmp, ExitStack() as stack:
+        temp = Path(tmp)
+        parent = stack.enter_context(Genome(parent_dir / "assembly.fa", temp))
+        q3 = (
+            parent
+            if base == "lgz"
+            else stack.enter_context(Genome(layout.path("05_final/00_lgz/assembly.fa"), temp))
+        )
+        rules, counts = census(layout, q3, parent)
+        if not counts["skip"]:
+            for group in request["groups"].values():
+                for f in group:
+                    seal[f] = sha256_file(Path(f))
+        for tool in request["selected"]:
+            key = f"tel-{base}-{tool}"
+            attempt = uuid.uuid4().hex
+            decisions = {}
+            job = None
+            check_seal(seal)
+            record = tools[tool] = dict(status="running", attempt=attempt, native_executed=False)
+            durable_json(
+                progress, dict(batch=batch, status="running", request_sha256=rid, parent=lineage, tools=tools)
+            )
+            try:
+                if counts["skip"]:
+                    record.update(status=counts["skip"])
+                    native_status = counts["skip"]
+                else:
+                    work = layout.path(f"04_refinement/automatic/telomere/{base}/{tool}")
+                    job = work / "02_jobs" / attempt
+                    job = layout.path(job.relative_to(layout.root).as_posix())
+                    job.mkdir(parents=True, exist_ok=False)
+                    proposal, native_status, evidence, recipe = execute(
+                        tool, layout, job, parent, counts, request["groups"], threads
+                    )
+                    record.update(native_executed=True, native_status=native_status)
+                    if proposal == parent.path:
+                        decisions, accepted = admit(parent, parent, evidence, counts["targets"], rules)
+                    else:
+                        with Genome(proposal, temp) as candidate:
+                            decisions, accepted = admit(parent, candidate, evidence, counts["targets"], rules)
+                    final = temp / key
+                    patch = layout.path(
+                        f"04_refinement/automatic/telomere/{base}/{tool}/04_accepted/{attempt}/patches.fa"
+                    )
+                    rows = end_rows(batch, lineage, tool, counts, native_status, decisions)
+                    materialize(
+                        final, patch, parent, lineage, key, accepted, decisions, rules, rows, recipe, attempt
+                    )
+                    durable_json(
+                        job / "invocation.json",
+                        dict(
+                            status="staged",
+                            attempt=attempt,
+                            parent=lineage,
+                            request_sha256=rid,
+                            recipe=recipe,
+                            provenance_sha256=sha256_file(final / "provenance.json"),
+                        ),
+                    )
+                    variants[key] = (final, patch)
+                    record.update(status="published", accepted=len(accepted))
+            except Exception as e:
+                # No raw path, molecule ID or native command in the portable failure reason.
+                durable_json(
+                    layout.path(f"{HOME}/errors/{attempt}.json"), dict(type=type(e).__name__, message=str(e))
+                )
+                record.update(
+                    status="failed",
+                    native_executed=bool(job and (job / "native-started").is_file()),
+                    error_type=type(e).__name__,
+                )
+                native_status = "failed"
+                decisions = {}
+            all_rows.extend(end_rows(batch, lineage, tool, counts, native_status, decisions))
+            old = catalog.get(key, [key, "", "", "", "", "", "", ""])
+            catalog[key] = [key, attempt, record["status"], *old[3:]]
+        try:
+            check_seal(seal)
+        except (OSError, ValueError):
+            durable_json(progress, dict(batch=batch, status="invalidated", request_sha256=rid))
+            raise
+        code = int(any(r["status"] == "failed" for r in tools.values()))
+        report = temp / "report"
+        write(report, batch, lineage, counts, tools, all_rows)
+        collection = f"07_delivery/{layout.result_prefix}.telomere.{batch}.zip"
+        archive = temp / "collection.zip"
+        build(archive, parent_dir, variants, report, lineage)
+        tx = Transaction(layout, lock, batch)
+        report_rel = "06_report/04_telomere/" + batch
+        tx.add(report_rel, report)
+        archive_sha = sha256_file(archive)
+        tx.add(collection, archive)
+        for key, (final, patch) in variants.items():
+            inv = inventory(final)
+            rel = "05_final/details/telomere/" + key
+            name = layout.result_prefix + "." + key + ".fa"
+            sha = inv["files"]["assembly.fa"]
+            prior = published.get(key)
+            expected = prior["inventory"] if prior else None
+            _inspect_entry(layout, name, sha, final / "assembly.fa")
+            direct = temp / name
+            os.link(final / "assembly.fa", direct)
+            tx.add(rel, final, expected)
+            tx.add("05_final/" + name, direct, expected["files"]["assembly.fa"] if expected else None)
+            owner = f"{OWNERS}/{name}.json"
+            staged = temp / (key + ".owner")
+            durable_json(staged, {"next": sha})
+            tx.add(owner, staged, identity(layout.path(owner)))
+            pub = dict(transaction=batch, inventory=inv, parent=lineage)
+            private = f"{HOME}/publication/{key}.json"
+            previous = layout.path(private)
+            if prior and json.loads(previous.read_bytes()) != prior:
+                raise ValueError("changed prior telomere publication")
+            staged = temp / (key + ".pub")
+            durable_json(staged, pub)
+            tx.add(private, staged, identity(previous) if prior else None)
+            published[key] = pub
+            n = tools[key.rsplit("-", 1)[1]]["accepted"]
+            catalog[key][3:] = ["extended" if n else "unchanged_from_parent", str(n), name, sha, batch]
+        auto, manual = _read_catalog(layout)
+        if manual != _manual_rows(layout) or [r for r in auto if valid_key(r[0])] != catalog_rows(layout):
+            raise ValueError("catalog projection changed")
+        data = _encode(
+            [r for r in auto if not valid_key(r[0])] + [catalog[k] for k in sorted(catalog)] + manual
+        )
+        catsha = hashlib.sha256(data).hexdigest()
+        _inspect_entry(layout, "results.tsv", catsha, None)
+        staged = temp / "catalog"
+        staged.write_bytes(data)
+        tx.add("05_final/results.tsv", staged, identity(layout.path("05_final/results.tsv")))
+        owner = OWNERS + "/results.tsv.json"
+        staged = temp / "owner"
+        durable_json(staged, {"next": catsha})
+        tx.add(owner, staged, identity(layout.path(owner)))
+        overview = layout.path("06_report/report.html")
+        from report_overview_data import current_completion
+
+        if not current_completion(layout):
+            raise ValueError("cannot attach telomere report to unowned overview")
+        staged = temp / "overview"
+        from telomere_report import strip_block
+
+        html = overview.read_text()
+        expected_prior = overlay(html, state["batch"]) if state else strip_block(html)
+        if html != expected_prior:
+            raise ValueError("unowned/modified prior telomere overview block")
+        staged.write_text(overlay(html, batch))
+        if automatic_overview_digest(staged) != automatic_overview_digest(overview):
+            raise ValueError("telomere block changed gap overview")
+        tx.add("06_report/report.html", staged, identity(overview))
+        proof = dict(
+            schema="cgat.telomere-batch.v1",
+            batch=batch,
+            request_sha256=rid,
+            run_id=run_id,
+            parent=lineage,
+            seal=seal,
+            report=report_rel,
+            report_files=tx.entries[0]["next"],
+            collection=collection,
+            archive_sha256=archive_sha,
+            catalog=catalog,
+            publications=published,
+            tools=tools,
+            exit_code=code,
+        )
+        staged = temp / "proof"
+        durable_json(staged, proof)
+        proof_sha = sha256_file(staged)
+        tx.add(f"{HOME}/batch-publication/{batch}.json", staged)
+        pointer = dict(batch=batch, sha256=proof_sha)
+        cur = HOME + "/current.json"
+        staged = temp / "current"
+        durable_json(staged, pointer)
+        tx.add(cur, staged, identity(layout.path(cur)))
+        durable_json(
+            temp / "done",
+            dict(schema="cgat.telomere-completion.v1", request_sha256=rid, **pointer, exit_code=code),
+        )
+        tx.add(done.relative_to(layout.root).as_posix(), temp / "done")
+        tx.commit(lambda: check_seal(seal))
+        durable_json(
+            progress,
+            dict(
+                batch=batch,
+                status="partial_failure"
+                if code and variants
+                else "failed"
+                if code
+                else counts["skip"] or "published",
+                tools=tools,
+                request_sha256=rid,
+            ),
+        )
+        print("[TELOMERE]", base, collection, flush=True)
+        return code

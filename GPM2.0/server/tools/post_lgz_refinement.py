@@ -84,6 +84,9 @@ def run(root, lock, request):
     layout = WorkspaceLayout.detect(root)
     if layout.version != 2:
         raise ValueError("post-LGZ refinement requires explicit legacy workspace migration")
+    if layout.project_delivery and layout.path('.runtime/telomere/publishing.json').exists():
+        from telomere_commit import recover
+        recover(layout,lock)
     # Existing scientific proof is checked, not rewritten to the new engine.
     channel = refinement_channel() if isinstance(lock, ParentLock) and lock.acquired else None
     started = time.monotonic()
@@ -308,7 +311,7 @@ def arguments():
     parser.add_argument("--server-dir", required=True, type=Path)
     parser.add_argument("--hifi", nargs="+", action="extend", default=None)
     parser.add_argument("--ont", nargs="+", action="extend", default=None)
-    parser.add_argument("--gapfill-tools")
+    parser.add_argument("--gap-tools", "-gt", "--gapfill-tools", dest="gapfill_tools", help="gap tools: CSV, all or none (default degap with reads)")
     parser.add_argument("--threads", type=int)
     parser.add_argument("--scratch-dir", type=Path, help="Shared reads cache location (or CGAT_REFINEMENT_SCRATCH); native evidence remains in the workspace")
     parser.add_argument("--keep-native-intermediates", action="store_true", help="Keep full DEGAP stages and skip post-delivery compaction")

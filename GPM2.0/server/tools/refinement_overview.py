@@ -101,7 +101,7 @@ def overview_html(layout, batch=None, *, mode=None, verify_content=False):
     from report_overview_data import build_overview_view_model
     from render_overview_report import render_overview as render_page
     vm = build_overview_view_model(layout.root, batch, mode=mode, verify_content=verify_content)
-    return render_page(vm)
+    return render_page(vm)  # Optional telomere link comes from the verified workspace view model.
 
 
 def refresh_diagnostic_overview(layout):

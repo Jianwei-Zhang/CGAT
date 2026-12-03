@@ -517,10 +517,10 @@ With `--hifi` and/or `--ont`, `run_all.sh` runs DEGAP after LGZ by default; no r
 
 ```bash
 bash ./gpm_server/run_all.sh --hifi /reads/hifi.fq.gz --ont /reads/ont.fq.gz
-bash ./gpm_server/run_all.sh --gapfill-tools degap,tgsgapcloser,quartet,lrgapcloser
+bash ./gpm_server/run_all.sh --gap-tools degap,tgsgapcloser,quartet,lrgapcloser
 ```
 
-The four engines run sequentially and independently from the same LGZ baseline. `--gapfill-tools none` disables only this invocation; no `--final-tool` is needed. See the [full guide](REFINEMENT.md) for read allocation, exact pins/disclosed patches, saved-setting replacement and recovery boundaries. Unnumbered old workspaces need explicit migration first; do not re-prepare them or delete valid results.
+The four engines run sequentially and independently from the same LGZ baseline. `--gap-tools none` disables only this invocation; no `--final-tool` is needed. See the [full guide](REFINEMENT.md) for read allocation, exact pins/disclosed patches, saved-setting replacement and recovery boundaries. Unnumbered old workspaces need explicit migration first; do not re-prepare them or delete valid results.
 
 On a new job, `05_final/results.tsv` lists the direct LGZ, automatic-tool and manual-batch FASTAs; details are in `06_report/report.html`. `07_delivery/` publishes one project Full/Light pair. Adding automatic results updates the pair and produces a cumulative automatic patch. Project import does not require picking a tool version.
 
@@ -539,3 +539,17 @@ python .lib/tools/refine.py refinement_tasks.zip --prepare-only
 New workspaces expose their public runtime at `.lib/`; legacy `.prepare_lib/` and older numbered-workspace `.runtime/prepared/` are compatibility read/migration paths only. `~/bin/refine.py` may also be used as a global entrypoint; it resolves the current project's runtime first (`.lib/`, falling back only for compatibility to `.prepare_lib/` or `.runtime/prepared/`) without mixing versions across projects.
 
 Manual batch reports are under `04_refinement/manual/<full-batch-digest>/03_report/`. With a new task snapshot, use `05_final/<out>.manual-<batch16>.fa` directly and import `07_delivery/manual/<out>.manual-<batch16>.patch.zip` into the original App project via **Refinement**. The project Full/Light pair is unchanged. Legacy tasks without snapshots return only local patches. Each Gap may use multiple tools; complete closures take precedence, with ties resolved by DEGAP, LR_Gapcloser, TGS-GapCloser, then quarTeT. Telomere tasks still use DEGAP TelSeeker.
+
+### Terminal refinement (Server results)
+
+On a new project, supplying HiFi and/or ONT reads without a tool selection runs DEGAP, then TelSeeker. Existing gap-only jobs do not acquire this stage on upgrade. Use `--gap-tools` / `-gt` (alias `--gapfill-tools`) and `--tel-tools` / `-tt` (alias `--telomere-tools`); each accepts `all`, `none` or a comma-separated subset. The defaults with reads are `degap` and `telseeker`. Explicit gap selection alone remains gap-only on a job not previously enrolled. `--tel MOTIF MIN_REPEAT` configures LGZ motif rules, **not** tool selection.
+
+```bash
+bash run.sh -o JOB --hifi hifi.fq.gz -gt all -tt telseeker,teloclip,telocomp
+bash run.sh -o JOB -gt none -tt telseeker  # telomeres from LGZ only
+bash install.sh --telomere-tools all      # provision missing optional runtimes
+```
+
+All selected tel tools use the **same parent**: among the current successful gap publications choose most closed gaps, then most accepted edits, then DEGAP, TGS-GapCloser, quarTeT, LR_Gapcloser. If no gap tool was requested or no gaps remain, use LGZ. If every requested gap tool failed, report `blocked_parent`. No unique supported canonical motif means a verified skip, not a measured zero. Only additions that independently score positive at the intended end are delivered; the parent sequence is never replaced. A positive signal is not a T2T claim.
+
+Find each genome in `05_final/results.tsv`, end-by-end comparisons in `06_report/04_telomere/<batch>/`, and the portable Server collection in `07_delivery/<prefix>.telomere.<batch>.zip`. Verify the bundle with `python3 validation/multi_tel/verify_delivery.py BUNDLE` in a Server checkout. This ZIP is **not an App patch**. Full/Light App packages keep their existing gap versions. For reproducible standalone runs: `python3 tools/post_lgz_telomere_refinement.py --server-dir JOB --baseline gap:degap -tt telseeker`. Public launchers choose the parent automatically.

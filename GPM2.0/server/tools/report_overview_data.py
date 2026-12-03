@@ -587,7 +587,12 @@ def build_overview_view_model(root, batch=None, *, mode=None, verify_content=Fal
         finals=final_versions(layout,lgz,ref,batch,pickups,'lgz_only',verify_content,recover_gap_positions)
         if finals:mode='lgz_only'
     lgz.pop('gap_inventory', None)
+    downstream = {}
+    if layout.project_delivery and layout.path('.runtime/telomere/current.json').exists():
+        from telomere_catalog import current
+        downstream['telomere_batch'] = current(layout)['batch']
     return dict(
+        **downstream,
         meta=dict(
             schema_version="cgat.report-overview.v1",
             workspace_name=layout.root.name,

@@ -240,7 +240,10 @@ def pickup(layout, batch, manual, verify_content):
             raise ValueError("invalid catalog hash")
         add("catalog", "genome_catalog", catalog, expected=binding, committed=True, small=True)
         found = set()
+        from telomere_catalog import valid_key
         for version, attempt, state, _, _, name, sha, transaction in automatic + other:
+            if valid_key(version):
+                continue  # Dedicated terminal report: these are not gap or App versions.
             if name != f"{prefix}.{version}.fa" or not SHA.fullmatch(sha) or "/" in name:
                 continue
             found.add(version)

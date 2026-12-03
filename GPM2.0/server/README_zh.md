@@ -433,10 +433,10 @@ reads 路径仍需填写实际远端位置。自定义 DEGAP 路径保留在高�
 
 ```bash
 bash ./gpm_server/run_all.sh --hifi /reads/hifi.fq.gz --ont /reads/ont.fq.gz
-bash ./gpm_server/run_all.sh --gapfill-tools degap,tgsgapcloser,quartet,lrgapcloser
+bash ./gpm_server/run_all.sh --gap-tools degap,tgsgapcloser,quartet,lrgapcloser
 ```
 
-四工具从同一 LGZ 基线串行、独立运行；`--gapfill-tools none` 只关闭本次精修，不需要 `--final-tool`。reads 分配、固定版本/兼容补丁、保存参数替换规则与恢复边界见[完整指南](REFINEMENT_zh.md)。未编号旧目录必须先显式迁移；不要覆盖 prepare 或删除有效结果。
+四工具从同一 LGZ 基线串行、独立运行；`--gap-tools none` 只关闭本次精修，不需要 `--final-tool`。reads 分配、固定版本/兼容补丁、保存参数替换规则与恢复边界见[完整指南](REFINEMENT_zh.md)。未编号旧目录必须先显式迁移；不要覆盖 prepare 或删除有效结果。
 
 新建作业从 `05_final/results.tsv` 查直接可用的基线、自动工具和手动批次 FASTA，详情见 `06_report/report.html`。`07_delivery/` 只发布一对项目 Full/Light；补跑自动精修时更新这对包，并提供一份累计自动补丁。导入项目包无需选工具版本。
 
@@ -455,3 +455,17 @@ python .lib/tools/refine.py refinement_tasks.zip --prepare-only
 新项目公开运行时目录为 `.lib/`，旧项目 `.prepare_lib/` 与旧版编号工作区的 `.runtime/prepared/` 仅作为兼容读取/迁移路径。`~/bin/refine.py` 也可作为全局入口，但严格遵循当前项目运行时优先（先 `.lib/`，再兼容旧 `.prepare_lib/` 或 `.runtime/prepared/`），不混用不同项目的运行时版本。
 
 手动批次报告在 `04_refinement/manual/<批次完整摘要>/03_report/`。使用新任务快照时，`05_final/<out>.manual-<批次前16位>.fa` 可直接使用；`07_delivery/manual/<out>.manual-<批次前16位>.patch.zip` 用于在原 App 项目右上角的精修补丁入口导回，不重打项目 Full/Light。无完整快照的历史任务只返回局部补丁。每个 Gap 可多选工具，优先采用完整闭合，同为闭合时按 DEGAP、LR_Gapcloser、TGS-GapCloser、quarTeT；端粒仍固定用 DEGAP TelSeeker。
+
+### 端粒精修（Server 结果）
+
+新建项目只提供 HiFi / ONT reads 而不指定工具时，默认先运行 `degap`，再运行 `telseeker`。旧的仅补 gap 项目升级后不会自动添加端粒步骤。`--gap-tools` / `-gt`（兼容 `--gapfill-tools`）和 `--tel-tools` / `-tt`（兼容 `--telomere-tools`）都接受 `all`、`none` 或逗号分隔的工具名。未启用过端粒步骤的项目仅显式选择 gap 工具时仍只补 gap。`--tel MOTIF MIN_REPEAT` 设置 LGZ 端粒基序，不是选择工具。
+
+```bash
+bash run.sh -o JOB --hifi hifi.fq.gz -gt all -tt telseeker,teloclip,telocomp
+bash run.sh -o JOB -gt none -tt telseeker   # 直接从 LGZ 做端粒精修
+bash install.sh --telomere-tools all        # 显式安装缺少的运行环境
+```
+
+本次成功发布的 gap 结果中，先选完全闭合 gap 最多的，再看已接受编辑数，仍相同时按 DEGAP、TGS-GapCloser、quarTeT、LR_Gapcloser 排序。所有端粒工具在同一输入上独立比较。未要求补 gap 或已确认没有 gap 时使用 LGZ；要求的 gap 工具全部失败则报告 `blocked_parent`，不使用旧结果。没有唯一受支持基序时记录跳过，不把它算作回收率零。只交付经过独立末端基序验证的新增序列，保留输入基因组的全部原始碱基；阳性信号不等于已达到 T2T。
+
+到 `05_final/results.tsv` 查找基因组，到 `06_report/04_telomere/<batch>/` 查看逐末端比较。`07_delivery/<prefix>.telomere.<batch>.zip` 是独立 Server 交付包，**不是 App 补丁**，可用 `python3 validation/multi_tel/verify_delivery.py BUNDLE` 重建校验。App Full/Light 仍使用原有 gap 版本。独立重放可用 `python3 tools/post_lgz_telomere_refinement.py --server-dir JOB --baseline gap:degap -tt telseeker`；公开启动命令自动选择输入。
