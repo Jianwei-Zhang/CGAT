@@ -101,8 +101,9 @@ class DeliveryCatalog:
 def validate_payload(root, *, full=None):
     root = Path(root).resolve()
     manifest = json.loads(safe_file(root, MANIFEST).read_text())
+    version = "7" if (root / "metadata/backbone_entry.json").is_file() else PACKAGE_VERSION
     if (manifest.get("schema") != SCHEMA or manifest.get("schema_version") != 1
-            or manifest.get("package_version") != PACKAGE_VERSION or manifest.get("final_path_version") != PATH_VERSION
+            or manifest.get("package_version") != version or manifest.get("final_path_version") != PATH_VERSION
             or manifest.get("package_mode") not in {"full", "light"}):
         raise BundleError("unsupported refined App delivery schema")
     available = manifest["package_mode"] == "full"
@@ -143,12 +144,18 @@ def validate_payload(root, *, full=None):
         raise BundleError("archived refinement report inventory/provenance mismatch")
     _, packages = read_table(root / "metadata/package.tsv")
     if len(packages) != 1 or any(packages[0].get(key) != value for key, value in {
-            "workflow": "gpm_grt_app_precomputed_v2", "schema_version": PACKAGE_VERSION,
+            "workflow": "gpm_grt_app_precomputed_v2", "schema_version": version,
             "final_path_schema_version": PATH_VERSION, "package_mode": "full" if available else "no_fasta"}.items()):
         raise BundleError("refined package table disagrees with delivery manifest")
     app = json.loads(safe_file(root, "metadata/grt_app_manifest.json").read_text())
+    if version == "7":
+        from backbone_entry import origin
+        from backbone_comparison import INDEX
+        if (any(app.get(k) != v for k,v in origin(root).items()) or
+                app.get("backbone_comparison") != {"relpath":INDEX, "sha256":digest(safe_file(root, INDEX))}):
+            raise BundleError("User backbone provenance mismatch in refined delivery")
     expected_lengths = {row["chr"]: row["length"] for row in server["chromosomes"]}
-    if (app.get("schema_version") != PACKAGE_VERSION or app.get("fasta_available") is not available
+    if (app.get("schema_version") != version or app.get("fasta_available") is not available
             or app.get("workflow") != "gpm_grt_app_precomputed_v2"
             or app.get("package_kind") != ("full" if available else "no_fasta")
             or app.get("q4_artifact_sha256") != provenance["artifacts"]["assembly.fa"]

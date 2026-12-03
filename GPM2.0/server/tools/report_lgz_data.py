@@ -573,7 +573,7 @@ def collect(layout, *, recover_gap_positions=False):
                 unassigned_info = extract_unassigned(facts.get("tables", {}).get("unassigned"))
                 if unassigned_info is not None:
                     out["assignment"]["unassigned"] = unassigned_info
-            if q0_table is None and unit in ("grt_prepare", "lgz_prepare"):
+            if q0_table is None and unit in ("grt_prepare", "lgz_prepare", "backbone_q0"):
                 q0_table = facts.get("tables", {}).get("q_segments")
             q0 = facts.get("q0_construction") or q0
             for key in ("donor_sets", "donor_members"):

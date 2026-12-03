@@ -48,6 +48,8 @@ def baseline_gaps(layout):
             raise ReportError("LGZ baseline sequence changed while constructing report denominator")
         seen.add(name)
         for start, end in intervals:
+            if payload.get("backbone_mode") == "user_supplied" and end - start < 100:
+                continue
             gaps.append({"gap_id": "gap-" + fingerprint([name, sequence_sha, start, end])[:24],
                          "chromosome": name, "start": start, "end": end})
     with fasta.open("rb") as stream:

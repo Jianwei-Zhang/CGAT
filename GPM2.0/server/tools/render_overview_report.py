@@ -87,6 +87,36 @@ def _run_notices(vm):
     return top_alert + warn_unconst
 
 
+def backbone_views(vm):
+    from html import escape
+    cfg = vm.get("backbone_entry")
+    if not cfg: return ""
+    data = vm.get("backbone_comparison") or {}
+    label = "外部比较参考 / External comparison reference" if cfg["reference_mode"]=="external" else "初始骨架 / Initial backbone"
+    rows=[]
+    def offsets(records):
+        result={}; total=0
+        for r in records:
+            result[r["id"]]=total; total+=r["length"]
+        return result,max(1,total)
+    offsets_t,nt=offsets(data.get("target_records",[]))
+    for v in data.get("views",[]):
+        title=escape(v["version_id"]); status=v["status"]
+        if status=="identity_by_construction": detail="序列相同 / Identical bases (not an independent alignment)"
+        elif status=="no_hits": detail="无匹配 / No measured hits"
+        else:
+            offsets_q,nq=offsets(v["query_records"]); strokes=[]
+            for block in v["blocks"]:
+                r=block["representative"]; x1=(offsets_t[r["target"]]+r["target_start0"])*400/nt; x2=(offsets_t[r["target"]]+r["target_end0"])*400/nt
+                y1=160-(offsets_q[r["query"]]+r["start0"])*160/nq; y2=160-(offsets_q[r["query"]]+r["end0"])*160/nq
+                if r["strand"]=="-": y1,y2=y2,y1
+                desc=escape(f"{r['query']} → {r['target']} ({r['strand']}); {block['count']} block(s)")
+                strokes.append(f'<line x1="{x1:.3f}" x2="{x2:.3f}" y1="{y1:.3f}" y2="{y2:.3f}" stroke="currentColor"><title>{desc}</title></line>')
+            detail=f'<figure><svg viewBox="0 0 400 160" role="img" aria-label="{title} vs {label}" style="max-width:32em">'+''.join(strokes)+f'</svg><figcaption>X: {label} (0–{nt:,} bp); Y: {title} (0–{nq:,} bp). {len(strokes):,} / {v["total_blocks"]:,} blocks shown.</figcaption></figure>'
+        rows.append(f"<h4>{title}</h4>"+detail)
+    return '<section class="panel"><h3>骨架比较 / Backbone comparison</h3><p>'+label+' · '+escape(cfg["comparison"]["label"])+"</p>"+"".join(rows)+"</section>"
+
+
 def render_overview(vm):
     meta = vm["meta"]
     ws_name = meta.get("workspace_name") or "CGAT Workspace"
@@ -99,6 +129,7 @@ def render_overview(vm):
         body = (
             _run_notices(vm)
             + overview_summary_card(vm)
+            + backbone_views(vm)
             + input_card(lgz["inputs"])
             + assignment_card(
                 lgz.get("assignment", {}),
@@ -107,9 +138,8 @@ def render_overview(vm):
                 funnel=lgz.get("funnel"),
             )
             + q0_card(lgz)
-            + repair_card(lgz)
-            + repair_card(lgz, structural=True)
-            + terminal_card(lgz)
+            + ("" if vm.get("backbone_entry", {}).get("entry_mode") == "C" else repair_card(lgz) + repair_card(lgz, structural=True))
+            + ("" if vm.get("backbone_entry", {}).get("entry_mode") == "C" else terminal_card(lgz))
             + gap_card(vm)
             + final_card(vm)
             + DIALOG

@@ -723,7 +723,7 @@ def build_display_evidence(
         q_rows[(row.get("q_version", ""), row.get("chr", ""))].append(row)
 
     package = _read_tsv(workspace_join(source_root, "metadata/package.tsv"))[0]
-    current = package["schema_version"] == "4"
+    current = package["schema_version"] in {"4", "6"}
     patch_stage, correction_stage = ("step1", "step2") if current else ("step2", "step3")
     candidates_by_stage: dict[str, dict[str, dict[str, str]]] = {}
     for stage, relpath in (

@@ -28,6 +28,7 @@ from telomere_config import OPTIONS as TEL_OPTIONS, save as save_tel, ensure_pla
 REFINEMENT_OPTIONS = GAP_OPTIONS | TEL_OPTIONS
 
 ALIASES = {
+    "-b": "--backbone",
     "-gt": "--gapfill-tools", "--gap-tools": "--gapfill-tools",
     "-tt": "--telomere-tools", "--tel-tools": "--telomere-tools",
     "-o": "--out", "--output": "--out", "-t": "--threads",
@@ -39,7 +40,7 @@ ALIASES = {
     "--lgz-execution-profile": "--grt-execution-profile",
     "--lgz-step2-mummer-scope": "--grt-step2-mummer-scope",
 }
-SINGLE_OPTIONS = {*TEL_OPTIONS,
+SINGLE_OPTIONS = {*TEL_OPTIONS, "--backbone",
     "--out", "--threads", "--score", "--archive-format", "--gapfill-tools",
     "--minimap-preset", "--minimap-batch", "--minimap-filter", "--cen", "--cen-min-len",
     "--cen-min-identity", "--reads", "--reads-type", "--reads-qc", "--grt-qc-memory-gb",
@@ -47,7 +48,7 @@ SINGLE_OPTIONS = {*TEL_OPTIONS,
     "--grt-execution-profile", "--grt-step2-mummer-scope",
 }
 TYPED_READ_OPTIONS = {"--hifi", "--ont"}
-PATH_OPTIONS = {"--ref", "--ds", "--reads", "--cen"} | TYPED_READ_OPTIONS
+PATH_OPTIONS = {"--backbone", "--ref", "--ds", "--reads", "--cen"} | TYPED_READ_OPTIONS
 LGZ_PATH_OPTIONS = PATH_OPTIONS - TYPED_READ_OPTIONS
 
 
@@ -71,6 +72,8 @@ def parse_options(argv: list[str], cwd: Path) -> dict[str, list[list[str]]]:
         values = argv[index + 1:index + count + 1]
         if len(values) != count or any(value.startswith("--") for value in values):
             raise RunnerError(f"{key} requires a value; see run.sh --help")
+        if key == "--backbone" and (key in options or values[0].startswith("-")):
+            raise RunnerError("--backbone requires exactly one FASTA and may occur only once")
         if key in TYPED_READ_OPTIONS:
             values = [str((cwd / value).resolve()) for value in values]
         elif key in PATH_OPTIONS or key == "--out":
@@ -128,6 +131,10 @@ def update_fill_limit(root: Path, limit: str) -> None:
         ) if (workspace_join(root, filename)).is_file()),
         (workspace_join(root, "run_lgz_step2.sh"), "lgz_step2.py"),
     )
+    if workspace_join(root, "metadata/backbone_entry.json").is_file():
+        from backbone_entry import entry
+        if entry(root)["entry_mode"] == "C": raise RunnerError("--max-fill requires donor LGZ")
+        runtime_name = "backbone_repair.py"
     runtime = workspace_join(root, ".prepare_lib/tools", runtime_name)
     if not script.is_file() or not runtime.is_file():
         raise RunnerError("This workspace has no staged LGZ Step2 runtime; update its Server runtime before changing the limit.")
@@ -206,7 +213,15 @@ def execute(argv: list[str], server_source: Path) -> int:
     root = Path(options.get("--out", [[str(Path.cwd() / "gpm_server")]])[-1][0])
     fresh = not root.exists() or not any(root.iterdir())
     if fresh:
-        if "--ref" not in options or "--ds" not in options:
+        if "--backbone" in options:
+            from backbone_entry import fresh as validate_entry
+            validate_entry(options)
+            # Validate typed reads even when downstream tools are explicitly disabled.
+            for key in TYPED_READ_OPTIONS:
+                for group in options.get(key, []):
+                    if not Path(group[0]).is_file() or not os.access(group[0],os.R_OK):
+                        raise RunnerError(f"Unreadable typed read input: {group[0]}")
+        elif "--ref" not in options or "--ds" not in options:
             raise RunnerError("A new workspace requires --ref and --ds; see run.sh --help")
         initialize_workspace(root, prepared_runtime=".lib", job_outputs=True, project_delivery=True)
     manifest_path = workspace_join(root, ".run_all/launch.json")
@@ -218,6 +233,17 @@ def execute(argv: list[str], server_source: Path) -> int:
         ready = saved.get("prepared", False) if saved else (workspace_join(root, "run_all.sh")).is_file()
         if saved:
             check_resume_options(options, saved["options"], saved["inputs"])
+            if "--backbone" in saved["options"]:
+                from run_orchestration import sha256_file
+                for key in ("--backbone", "--ds", "--ref"):
+                    for group in options.get(key, []):
+                        if sha256_file(Path(group[-1])) != saved["science_sha256"][group[-1]]:
+                            raise RunnerError(f"{key} content changed; use a new -o workspace")
+                if ready:
+                    from backbone_entry import verify, entry
+                    verify(root)
+                    if entry(root)["entry_mode"] == "C" and "--max-fill" in options:
+                        raise RunnerError("--max-fill requires donor LGZ")
         elif ready and any(key not in {"--out", "--max-fill", *RESOURCE_OPTIONS, *REFINEMENT_OPTIONS} for key in options):
             raise RunnerError("Resume this existing workspace with run.sh -o <workspace>; its original launch settings were not recorded by run.sh.")
         _, refinement_request = resolve_refinement(root, options, saved_reads=saved["options"] if saved else None)
@@ -237,18 +263,21 @@ def execute(argv: list[str], server_source: Path) -> int:
             handoff_report = handoff(root, server_source, run_id, load_plan(root), OuterCheckpointManager(root))
             print("[REFERENCE HANDOFF] " + json.dumps(handoff_report, ensure_ascii=True), flush=True)
         if not ready:
-            if saved is None and ("--ref" not in options or "--ds" not in options):
+            if saved is None and "--backbone" not in options and ("--ref" not in options or "--ds" not in options):
                 raise RunnerError("A new workspace requires --ref and --ds; see run.sh --help")
             if saved is None:
                 if any(path.name != (".runtime" if WorkspaceLayout.detect(root).version == 2 else ".run_all") for path in root.iterdir()):
                     raise RunnerError(f"Output directory is not an empty or prepared Server workspace: {root}")
                 # Store absolute input paths so preparation can also resume from another cwd.
                 options.setdefault("--minimap-filter", [["0.005"]])
-                absolute_argv = [item for key, groups in options.items() if key not in REFINEMENT_OPTIONS for values in groups for item in [key, *values]]
+                absolute_argv = [item for key, groups in options.items() if (key not in REFINEMENT_OPTIONS or "--backbone" in options) for values in groups for item in [key, *values]]
                 if "--out" not in options:
                     absolute_argv += ["--out", str(root)]
                 saved = {"schema_version": 1, "minimap_filter_scope": "project", "prepared": False, "argv": absolute_argv,
                          "options": {key: value for key, value in options.items() if key not in REFINEMENT_OPTIONS}, "inputs": input_identities(options)}
+                if "--backbone" in options:
+                    from run_orchestration import sha256_file
+                    saved["science_sha256"] = {group[-1]:sha256_file(Path(group[-1])) for key in ("--backbone", "--ds", "--ref") for group in options.get(key, [])}
                 atomic_write_json(manifest_path, saved)
             prepare_argv = saved["argv"]
             # Replay an interrupted launch without its retired scheduling hint.

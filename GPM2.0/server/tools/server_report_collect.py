@@ -162,8 +162,10 @@ def inputs(root: Path) -> dict:
         rows.append({"name": entry.get("reference_name", entry.get("dataset_name")),
                      "role": role, "file": entry["fasta_relpath"], "stats": sequence_stats(root, path, gap_positions=is_reference)})
     package = table(root, "metadata/package.tsv")
-    current = any(row.get("schema_version") == "4" for row in package["rows"])
-    return {"datasets": rows, "q0_mode": Q0_MODE if modern_q0 else "legacy_primary",
+    current = any(row.get("schema_version") in {"4", "6"} for row in package["rows"])
+    cfg = read_json(workspace_join(root, "metadata/backbone_entry.json"), {})
+    return {**({"backbone_entry":cfg, "reference_mode":cfg["reference_mode"],"backbone_mode":"user_supplied"} if cfg else {}),
+            "datasets": rows, "q0_mode": "user_supplied" if cfg else Q0_MODE if modern_q0 else "legacy_primary",
             "final_q_version": "q3" if current else "q4",
             "parameters": options(root),
             "telomere_rules": table(root, "tel/rules.tsv"),
@@ -344,7 +346,7 @@ def final_summary(root: Path, report_root: Path) -> dict:
         if q0 is None:
             for relative in manifest.get("steps", []):
                 record = read_json(local_path(report_root, relative), {})
-                if record.get("stage_id") in LGZ_PREPARE_IDS and record.get("status") == "success":
+                if (record.get("stage_id") in LGZ_PREPARE_IDS or record.get("stage_id") == "backbone_q0") and record.get("status") == "success":
                     if record.get("run_id") != manifest["run_id"] or record.get("schema_version") != SCHEMA:
                         raise ValueError("q0 snapshot belongs to another invocation or schema")
                     facts = record.get("facts", {})
@@ -464,7 +466,7 @@ def _project_centromere_markers(root: Path, final_path: dict) -> list[dict]:
 
 def final_annotations(root: Path, final_path: dict) -> dict:
     package = read_tsv(workspace_join(root, "metadata/package.tsv"))
-    terminal_stage = "step3" if package and package[0].get("schema_version") == "4" else "step4_telomere"
+    terminal_stage = "step3" if package and package[0].get("schema_version") in {"4", "6"} else "step4_telomere"
     step4 = read_json(workspace_join(root, f"grt/evidence/{terminal_stage}/result.json"), {})
     telomere_rules = workspace_join(root, "tel/rules.tsv")
     centromere_reference = workspace_join(root, "cen/reference.tsv")
@@ -484,7 +486,7 @@ def final_annotations(root: Path, final_path: dict) -> dict:
 def capture_final(root: Path) -> dict:
     final_path = read_json(workspace_join(root, "metadata/grt_final_path.json"), {})
     package = read_tsv(workspace_join(root, "metadata/package.tsv"))
-    final_version = "q3" if package and package[0].get("schema_version") == "4" else "q4"
+    final_version = "q3" if package and package[0].get("schema_version") in {"4", "6"} else "q4"
     q_rows = read_tsv(workspace_join(root, "metadata/grt_q_segments.tsv"))
     contribution = Counter()
     connectors = Counter()
@@ -545,7 +547,7 @@ def collect_unit(root: Path, unit_id: str, input_data: dict) -> dict:
                 "tables": {"gap_decisions": {"available": bool(report), "rows": report.get("decisions", [])}},
                 "outputs": [{"file": report.get("output_fasta"), "sha256": report.get("output_sha256")}],
                 "notes": ["仅补剩余内部 gap；独立输出，不修改 LGZ / App Final Path。双侧序列检查不等于独立生物学验证。"]}
-    if unit_id in LGZ_PREPARE_IDS:
+    if unit_id == "backbone_q0" or unit_id in LGZ_PREPARE_IDS:
         return collect_lgz_inputs(root)
     if unit_id.startswith(("chr:", "q0_chr:")):
         relative = f"runs/chr_{unit_id.split(':', 1)[1]}"

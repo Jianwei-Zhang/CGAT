@@ -1162,7 +1162,7 @@ def _runtime_modal_html(units, buckets, total_sec, wall_span, max_rss):
             f'<td class="numeric">{esc(_fmt_dur(sec_f)) if sec is not None else "—"}</td>'
             f'<td class="numeric">{esc(pct)}</td>'
             f'<td class="numeric">{esc(rss)}</td>'
-            f'<td><span class="badge {st_cls}">{esc(st_txt)}</span></td></tr>'
+            f'<td><span class="badge {st_cls}">{esc(st_txt)}</span>{(" · " + esc(u.get("reason") or "")) if u.get("execution") == "not_run" else ""}</td></tr>'
         )
     table_html = (
         '<div class="project-dataset-scroll" style="margin-top:.85rem">'
@@ -1336,7 +1336,7 @@ def _runtime_bar_html(vm):
         if t1 is not None:
             ends.append(t1)
     total = sum(sums.values())
-    if total <= 0:
+    if total <= 0 and not any(u.get("execution") == "not_run" for u in units):
         return ""
 
     max_rss = max(rss_vals) if rss_vals else timing.get("peak_rss_mb")
@@ -1357,11 +1357,17 @@ def _runtime_bar_html(vm):
 
     mem_bit = f'<span class="ov-rt-mem">{bi("峰值内存", "Peak")} <b>{esc(_fmt_mem(max_rss))}</b></span>' if max_rss else ""
     modal = _runtime_modal_html(units, buckets, total, wall_span, max_rss)
+    skipped = [u for u in units if u.get("execution") == "not_run"]
+    role = ""
+    if skipped:
+        cfg = vm.get("backbone_entry", {})
+        role = bi("初始骨架", "Input backbone") + " · " + (bi("外部比较参考", "External comparison reference") if cfg.get("reference_mode")=="external" else bi("自身骨架坐标", "Initial backbone comparison"))
+        role += " · " + bi("未运行", "Not run") + f": {len(skipped)}"
     return (
         '<button type="button" class="ov-runtime-bar" data-story-open="ov-runtime-modal" '
         'title="点击查看各任务与工具耗时、时间轴及内存详情 / Click for per-unit & per-tool runtime details">'
         f'<span class="ov-rt-head">{bi("运行耗时", "Runtime")} <b>{esc(_fmt_dur(total))}</b></span>'
-        f"{mem_bit}"
+        f"{role}{mem_bit}"
         f'<span class="ov-rt-track" aria-hidden="true">{"".join(segs)}</span>'
         f'<span class="ov-rt-legend">{"".join(legs)}</span>'
         f'<span class="ov-rt-more">{bi("详情 ↗", "Details ↗")}</span>'

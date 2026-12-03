@@ -64,6 +64,8 @@ def baseline_seal(root):
         if path.exists() or path.is_symlink():
             paths.add(path)
     paths.update(row["path"] for row in annotation_inputs(root, [row["chr"] for row in payload.get("chromosomes", [])]))
+    if payload.get("backbone_mode") == "user_supplied":
+        paths.update(workspace_join(root, name) for name in ("metadata/backbone_entry.json", "metadata/backbone_comparison.json", "metadata/grt_q0_freeze.json"))
     sealed = {str(path): content_digest(path) for path in sorted(paths)}
     sealed.update({str(final_path): hashlib.sha256(final_bytes).hexdigest(), str(locator): hashlib.sha256(locator_bytes).hexdigest()})
     check_seal(sealed)
@@ -118,7 +120,11 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None):
     final = json.loads(layout.path('metadata/grt_final_path.json').read_text())
     with layout.path(final['q4_relpath']).open('rb') as fasta:
         # LGZ has already validated this FASTA. Headers are not sequence.
-        has_gap = any(not line.startswith(b'>') and (b'N' in line or b'n' in line) for line in fasta)
+        if final.get('backbone_mode') == 'user_supplied':
+            from backbone_refinement import has_gap as has_structural_gap
+            has_gap = has_structural_gap(fasta)
+        else:
+            has_gap = any(not line.startswith(b'>') and (b'N' in line or b'n' in line) for line in fasta)
     if not has_gap:
         print('[REFINEMENT] 0 gaps in LGZ baseline; skipping all requested tools', flush=True)
         batch = {'schema': 'cgat.refinement-batch', 'schema_version': 1, 'batch_id': batch_id,
@@ -153,6 +159,9 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None):
                 result = find_completed(root, tool, groups)
                 if result is None:
                     result = stage_refinement(root, tool, groups, threads, run_id=attempt)
+                    if final.get("backbone_mode") == "user_supplied":
+                        from backbone_refinement import admit
+                        admit(root, result)
                 else:
                     record["reused_from"] = result["run_id"]
                     record["requested_reads"] = select_reads(tool, groups)

@@ -315,6 +315,7 @@ def arguments():
     parser.add_argument("--threads", type=int)
     parser.add_argument("--scratch-dir", type=Path, help="Shared reads cache location (or CGAT_REFINEMENT_SCRATCH); native evidence remains in the workspace")
     parser.add_argument("--keep-native-intermediates", action="store_true", help="Keep full DEGAP stages and skip post-delivery compaction")
+    parser.add_argument("--defer-native-check", action="store_true", help=argparse.SUPPRESS)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check-environment", action="store_true")
     mode.add_argument("--configure-prepare", action="store_true")
@@ -339,7 +340,7 @@ def main():
             tools = select_tools(args.gapfill_tools, has_reads=any(groups.values()))
             if any(groups.values()):
                 select_reads("degap", groups)
-            preflight({"groups": groups, "selected": tools})
+            preflight({"groups": groups, "selected": tools}, runtime=not args.defer_native_check)
             return 0
         if args.configure_prepare:
             stable, _ = resolve(root, supplied)

@@ -131,6 +131,10 @@ class ReportSession:
             filename = f"steps/{index:03d}.json"
             record = step_record(run_id, unit.unit_id, order=index, status="pending",
                                  command=unit.command_relpath, execution="not_started", history=[])
+            if self.layout.path("metadata/backbone_entry.json").is_file():
+                labels = {"backbone_q0":"初始骨架 / Input backbone", "backbone_baseline":"输入骨架交接 / Direct backbone handoff", "backbone_comparison":"骨架比较 / Backbone comparison"}
+                if unit.unit_id.startswith("q0_chr:"): record["title"] = "染色体展示比对 / Display alignments: " + unit.unit_id.split(":",1)[1]
+                elif unit.unit_id in labels: record["title"] = labels[unit.unit_id]
             record["command_text"] = local_path(root, unit.command_relpath).read_text(encoding="utf-8")
             self.records[unit.unit_id] = (filename, record)
             self.manifest["steps"].append(filename)
@@ -176,7 +180,7 @@ class ReportSession:
                     substage["execution"] = ("frozen_original_lgz" if event == "SKIP_MIGRATED_LGZ" else
                                              "cache_reused" if substage["stage_id"] in cached else "computed")
                     write_json(path, substage)
-            if unit.unit_id == "grt_step3":
+            if unit.unit_id in ("grt_step3", "backbone_baseline"):
                 write_json(self.report / "final_snapshot.json", {
                     "schema_version": SCHEMA, "run_id": self.run_id,
                     **capture_final(self.root)})
@@ -198,8 +202,29 @@ class ReportSession:
             self.cached_stages_by_unit.setdefault(unit_id, set()).add(parts[1])
 
     def snapshot_extensions(self):
-        return {"workspace_layout": layout_descriptor(self.layout),
-                      "stage_timing_summary": timing_summary(self.layout, (r for _,r in self.records.values())),
+        timing = timing_summary(self.layout, (r for _,r in self.records.values()))
+        extra = {}
+        if self.layout.path("metadata/backbone_entry.json").is_file():
+            from backbone_entry import entry
+            cfg = entry(self.root)
+            extra = {"backbone_entry":cfg, "backbone_mode":cfg["backbone_mode"], "reference_mode":cfg["reference_mode"]}
+            from backbone_report import stages
+            ledger = stages(cfg, timing, self.manifest["status"])
+            completion = self.layout.path(f".runtime/refinement/completions/{self.run_id}.json")
+            if completion.is_file():
+                done = read_json(completion)
+                batch = self.layout.path(f".runtime/refinement/batches/{done['batch_id']}.json")
+                if batch.is_file() and digest(batch) == done.get("batch_sha256"):
+                    result = read_json(batch); stage = ledger["stages"][4]
+                    stage["tools"] = {k:r["status"] for k,r in result["tools"].items()}
+                    if result["status"] == "not_requested": stage.update(status="skipped",execution="not_run",reason="not_requested")
+                    elif result["status"] == "no_remaining_gaps": stage.update(status="success",execution="computed",reason="no_remaining_gaps")
+            extra["backbone_stages"] = {"run_id":self.run_id, **ledger}
+            write_json(self.layout.path(".run_all/backbone_stages.json"),extra["backbone_stages"])
+            comparison = self.layout.path("metadata/backbone_comparison.json")
+            if comparison.is_file(): extra["backbone_comparison"] = read_json(comparison)
+        return {**extra,"workspace_layout": layout_descriptor(self.layout),
+                      "stage_timing_summary": timing,
                       "delivery_summary": {"boundary": "before_archive_commit", "workspace_paths": {
                           "lgz_report": self.layout.relative("report"),
                           "final_directory": "05_final" if self.layout.version == 2 else None,
@@ -465,6 +490,11 @@ def prepare_start(root: Path, argv: list[str]):
                 if candidate.startswith("-"):
                     break
                 originals.append((value[2:], candidate))
+        elif value in {"--backbone", "-b"} and index + 1 < len(argv):
+            originals = [("Input backbone", argv[index + 1])]
+        elif ("-b" in argv or "--backbone" in argv) and value in {"--ref", "--ds"} and index+1 < len(argv):
+            named = index+2 < len(argv) and not argv[index+2].startswith("-")
+            originals = [(argv[index+1] if named else Path(argv[index+1]).name, argv[index+2 if named else index+1])]
         elif value in {"--ref", "--ds"} and index + 2 < len(argv):
             originals = [tuple(argv[index + 1:index + 3])]
         elif value in {"--reads", "--cen"} and index + 1 < len(argv):

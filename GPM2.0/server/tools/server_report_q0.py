@@ -37,6 +37,10 @@ def bounded_table(rows):
 
 
 def collect_q0_decisions(root: Path):
+    cfg = read_json(workspace_join(root, "metadata/backbone_entry.json"), {})
+    if cfg:
+        return {"mode":"user_supplied", "source":"metadata/backbone_entry.json", "source_sha256":digest(workspace_join(root,"metadata/backbone_entry.json")),
+                "q0_sha256":digest(workspace_join(root,"grt/q/q0.fa")), "summary":{"selected_chromosomes":len(cfg["target_order"]), "selected_datasets":1, "selected_source_bp":sum(r["length"] for r in cfg["records"])}, "tables":{}}
     if not is_evidence_guided(root):
         return None
     envelope = read_json(workspace_join(root, SELECTION))

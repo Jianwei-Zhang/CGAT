@@ -33,6 +33,11 @@ def hide_paths(value, paths):
 
 def public_inputs(data, paths):
     safe = hide_paths(data, paths)
+    if any(a in {"-b", "--backbone"} for a in data.get("argv", [])):
+        # Only private intake retains original filenames, argv and paths. The
+        # public source catalog and comparison axes are the portable provenance.
+        safe.pop("argv", None)
+        safe["sources"] = [{k:r[k] for k in ("option","name","sha256") if k in r} for r in safe.get("sources", [])]
     return {
         **safe,
         "sources": [
