@@ -344,3 +344,38 @@ fn validates_generated_unlocalized_primary_delivery() {
         );
     }
 }
+
+#[test]
+#[ignore = "uses the generated Python certified split fixture and its two App projections"]
+fn verifies_certified_slice_and_rejects_forged_freeze_mask() {
+    let dir = PathBuf::from(std::env::var_os("GPM_TEST_Q0_CERTIFIED_ROOT").unwrap());
+    for name in ["gpm_server", "full", "light"] {
+        let package = validate_grt_delivery_package_with_progress_and_cancel(
+            &dir.join(name),
+            &mut |_, _| {},
+            &mut || false,
+        )
+        .unwrap();
+        let chrs = package.final_path["chromosomes"].as_array().unwrap();
+        assert_eq!(chrs.len(), 2);
+        let source = &chrs[1]["segments"][0]["source"];
+        assert_eq!(source["contig"], "fusion");
+        assert_eq!(source["start"], 2005);
+        assert_eq!(source["orientation"], "-");
+    }
+    let corrupt = tempdir().unwrap();
+    copy_tree(&dir.join("gpm_server"), corrupt.path());
+    edit_json(corrupt.path(), "metadata/grt_q0_freeze.json", |v| {
+        let row = v["sources"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|r| r["source"]["contig"] == "fusion")
+            .unwrap();
+        row["forbidden_edges"] = serde_json::json!([]);
+    });
+    let error = validate_grt_package(corrupt.path())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("forbidden junction"), "{error}");
+}

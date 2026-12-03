@@ -345,7 +345,7 @@ def project_final_path(
             for row in decisions.get("primary_fallback", {}).get("records", ()):
                 origins[row["record"]] = {"primary_contig": row["source"]["contig"]}
             for name, search in decisions["searches"].items():
-                diag = search["diagnostics"]
+                diag = search.get("diagnostics", {})  # Dataset backbones use explicit selection diagnostics.
                 if "piece_index" in diag:
                     origins[name] = {k: diag[k] for k in ("reference_group", "piece_index", "path_id")}
     for chromosome in payload["chromosomes"]:

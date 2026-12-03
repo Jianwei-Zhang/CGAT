@@ -655,6 +655,8 @@ def extract_terminal_candidates(
                 "ref_record": ref_record,
                 "source_dataset": member["dataset_name"],
                 "source_contig": member["contig_name"],
+                "anchor_source_interval": member_source_interval(member,
+                    min(lo,int(selected['ref_min'])), max(hi,int(selected['ref_max']))),
                 "extract_source_start": source_start,
                 "extract_source_end": source_end,
                 "extract_record_start": extract_start,

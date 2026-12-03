@@ -3,6 +3,7 @@
 //! input bytes, selected original intervals and exact source/evidence rows.
 use super::*;
 use serde_json::json;
+mod breakpoints;
 
 const SELECTION: &str = "metadata/grt_q0_selection.json";
 const FREEZE: &str = "metadata/grt_q0_freeze.json";
@@ -38,6 +39,7 @@ struct FrozenSource {
     occupied: Vec<Span>,
     available: Vec<Span>,
     informative_intervals: Vec<Span>,
+    forbidden_edges: Option<Vec<[usize; 2]>>,
 }
 #[derive(Deserialize)]
 struct FrozenMember {
@@ -65,12 +67,12 @@ struct Slice {
     source: Source,
     interval: Span,
     orientation: String,
-    placement_id: String,
+    placement_id: Value,
 }
 #[derive(Deserialize)]
 struct Join {
     kind: String,
-    join_id: String,
+    join_id: Value,
     n_bp: usize,
     gap_source: Option<Source>,
     gap_interval: Option<Span>,
@@ -96,6 +98,7 @@ struct OriginalScaffold {
     record: String,
     source: Source,
     length: usize,
+    path: Option<SelectedPath>,
 }
 #[derive(Deserialize)]
 struct PrimaryFallback {
@@ -103,7 +106,17 @@ struct PrimaryFallback {
     records: Vec<OriginalScaffold>,
 }
 #[derive(Deserialize)]
+struct Occupancy {
+    source: Source,
+    intervals: Vec<Span>,
+}
+#[derive(Deserialize)]
 struct Construction {
+    schema: String,
+    certificate: Option<breakpoints::Certificate>,
+    occupied_intervals: Option<Vec<Occupancy>>,
+    #[serde(default)]
+    breakpoint_reviews: Vec<breakpoints::Review>,
     primary_fallback: Option<PrimaryFallback>,
     selector_identity: String,
     searches: BTreeMap<String, Search>,
@@ -258,7 +271,18 @@ pub(super) fn validate_q0(
 ) -> Result<Q0Proof> {
     let freeze: Freeze = decode(root, FREEZE)?;
     let selection: Selection = decode(root, SELECTION)?;
-    if freeze.schema != "lgz_q0_donor_freeze_v2"
+    let new = freeze.schema == "lgz_q0_donor_freeze_v3";
+    let backbone = match selection.construction.schema.as_str() {
+        "lgz_q0_dataset_backbone_v2"
+            if new && selection.construction.selector_identity == "cgat-coverage-backbone-v3" =>
+        {
+            true
+        }
+        "lgz_q0_dataset_backbone_v1" if !new => true,
+        "lgz_q0_construction_v1" if !new => false,
+        _ => return invalid("unknown or mismatched q0 construction"),
+    };
+    if (!new && freeze.schema != "lgz_q0_donor_freeze_v2")
         || freeze.package_schema_version
             != field(one_row(tables, "metadata/package.tsv")?, "schema_version")?
         || selection.schema != "lgz_q0_selection_artifact_v1"
@@ -355,10 +379,25 @@ pub(super) fn validate_q0(
     }
     let mut expected_rows = Vec::new();
     let mut occupied: HashMap<(String, String), Vec<Span>> = HashMap::new();
-    for (chr, search) in &selection.construction.searches {
-        let Some(path) = &search.path else {
-            continue;
-        };
+    let mut paths: BTreeMap<_, _> = selection
+        .construction
+        .searches
+        .iter()
+        .filter_map(|(name, search)| search.path.as_ref().map(|path| (name, path)))
+        .collect();
+    if let Some(fallback) = &selection.construction.primary_fallback {
+        if !paths.is_empty() {
+            return invalid("mixed reference and primary paths");
+        }
+        for record in &fallback.records {
+            if let Some(path) = &record.path {
+                if !backbone || paths.insert(&record.record, path).is_some() {
+                    return invalid("invalid primary scaffold path");
+                }
+            }
+        }
+    }
+    for (chr, path) in paths {
         if path.slices.is_empty() || path.joins.len() != path.slices.len() - 1 {
             return invalid("invalid selected q0 path shape");
         }
@@ -370,6 +409,11 @@ pub(super) fn validate_q0(
             let span = slice.interval.check(sequence.len())?;
             orientation(&slice.orientation, "q0 selected orientation")?;
             occupied.entry(slice.source.key()).or_default().push(span);
+            if (backbone && !slice.placement_id.is_array())
+                || (!backbone && !slice.placement_id.is_string())
+            {
+                return invalid("invalid versioned q0 placement identity");
+            }
             let segment_id = stable_id(
                 "q0-source",
                 &json!([
@@ -420,6 +464,11 @@ pub(super) fn validate_q0(
             expected_rows.push(row);
             cursor = next;
             if let Some(join) = path.joins.get(index) {
+                if (backbone && !join.join_id.is_array())
+                    || (!backbone && !join.join_id.is_string())
+                {
+                    return invalid("invalid versioned q0 join identity");
+                }
                 if join.kind == "input_assembly_gap" {
                     let source = join
                         .gap_source
@@ -471,10 +520,7 @@ pub(super) fn validate_q0(
         return invalid("primary Q0 inventory differs from freeze");
     }
     if let Some(f) = fallback {
-        if !expected_rows.is_empty()
-            || f.records.is_empty()
-            || f.dataset != field(recipe, "primary_dataset")?
-        {
+        if f.records.is_empty() || f.dataset != field(recipe, "primary_dataset")? {
             return invalid(
                 "original scaffolds require the locked primary dataset and no chromosome path",
             );
@@ -488,6 +534,16 @@ pub(super) fn validate_q0(
                 || scaffold.record != stable_id("q0-primary", &json!([dataset, contig]))?
             {
                 return invalid("Q0 original scaffold differs from its complete primary source");
+            }
+            if scaffold.path.is_some() {
+                let spans = occupied
+                    .get(&scaffold.source.key())
+                    .cloned()
+                    .unwrap_or_default();
+                if merge(spans) != vec![Span { start: 0, end: n }] {
+                    return invalid("incomplete primary scaffold");
+                }
+                continue;
             }
             let segment = stable_id(
                 "q0-original-source",
@@ -528,6 +584,26 @@ pub(super) fn validate_q0(
     for spans in occupied.values_mut() {
         unique_spans(spans)?;
     }
+    let cuts = breakpoints::bound_fences(new, root, tables, sources, &freeze, &selection)?;
+    let mut declared = HashMap::new();
+    if new {
+        let rows = selection
+            .construction
+            .occupied_intervals
+            .as_deref()
+            .ok_or_else(|| grt_anyhow("INVALID_Q0_SELECTION", "absent source occupancy"))?;
+        for row in rows {
+            let mut intervals = row.intervals.clone();
+            unique_spans(&mut intervals)?;
+            if intervals.is_empty()
+                || declared
+                    .insert(row.source.key(), merge(intervals))
+                    .is_some()
+            {
+                return invalid("duplicate or empty source occupancy");
+            }
+        }
+    }
     let mut frozen_sources = HashMap::new();
     for frozen in &freeze.sources {
         let key = frozen.source.key();
@@ -538,12 +614,53 @@ pub(super) fn validate_q0(
             return invalid("duplicate frozen source");
         }
         let domain = informative(sequence);
-        let used = merge(occupied.remove(&key).unwrap_or_default());
+        let atomic = occupied.remove(&key).unwrap_or_default();
+        let edges = cuts.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+        if frozen.forbidden_edges.as_deref() != new.then_some(edges)
+            || edges.windows(2).any(|x| x[0][1] >= x[1][0])
+            || edges.iter().any(|&[a, b]| {
+                a == 0
+                    || b >= sequence.len()
+                    || a > b
+                    || atomic.iter().any(|s| s.start < b && a < s.end)
+            })
+        {
+            return invalid("invalid frozen forbidden junction");
+        }
+        let used = merge(atomic);
+        if new && declared.remove(&key).unwrap_or_default() != used {
+            return invalid("selection occupancy differs from selected slices");
+        }
+
+        let mut available = subtract(&domain, &used);
+        for &[a, b] in edges {
+            available = available
+                .into_iter()
+                .flat_map(|s| {
+                    if s.start >= b || s.end <= a {
+                        return vec![s];
+                    }
+                    [
+                        Span {
+                            start: s.start,
+                            end: a,
+                        },
+                        Span {
+                            start: b,
+                            end: s.end,
+                        },
+                    ]
+                    .into_iter()
+                    .filter(|v| v.start < v.end)
+                    .collect()
+                })
+                .collect();
+        }
         if frozen.length != sequence.len()
             || frozen.sequence_sha256 != sha256_bytes(sequence.as_bytes())
             || frozen.informative_intervals != domain
             || frozen.occupied != used
-            || frozen.available != subtract(&domain, &used)
+            || frozen.available != available
         {
             return invalid(
                 "frozen source identity/availability disagrees with original sequence and q0",
@@ -554,7 +671,10 @@ pub(super) fn validate_q0(
         .keys()
         .filter(|(dataset, _)| initial_datasets.contains(dataset))
         .collect::<HashSet<_>>();
-    if frozen_sources.keys().collect::<HashSet<_>>() != initial_sources || !occupied.is_empty() {
+    if frozen_sources.keys().collect::<HashSet<_>>() != initial_sources
+        || !occupied.is_empty()
+        || !declared.is_empty()
+    {
         return invalid("q0 freeze does not cover original sources");
     }
     let members = &table(tables, "metadata/grt_donor_members.tsv")?.rows;
@@ -655,6 +775,7 @@ pub(super) fn validate_q0(
         .collect::<HashSet<_>>();
     for &version in q_versions {
         let mut by_source: HashMap<(String, String), Vec<Span>> = HashMap::new();
+        let mut placed = BTreeMap::<String, Vec<(i64, i64, (String, String), Span)>>::new();
         let mut chrs = HashSet::new();
         for row in q_rows.iter().filter(|row| row["q_version"] == version) {
             chrs.insert(row["chr"].clone());
@@ -671,10 +792,37 @@ pub(super) fn validate_q0(
             {
                 return invalid("non-canonical q source card key");
             }
-            by_source
-                .entry((row["dataset_name"].clone(), row["contig_name"].clone()))
-                .or_default()
-                .push(source_span(row)?);
+            let src = (row["dataset_name"].clone(), row["contig_name"].clone());
+            let span = source_span(row)?;
+            if cuts
+                .get(&src)
+                .is_some_and(|edges| edges.iter().any(|&[a, b]| span.start < b && a < span.end))
+            {
+                return invalid("q path crosses forbidden junction");
+            }
+            let (start, end) = interval(row, "q_start", "q_end", "q segment")?;
+            if cuts.contains_key(&src) {
+                placed
+                    .entry(row["chr"].clone())
+                    .or_default()
+                    .push((start, end, src.clone(), span));
+            }
+            by_source.entry(src).or_default().push(span);
+        }
+        for entries in placed.values_mut() {
+            entries.sort();
+            for pair in entries.windows(2) {
+                let (_, end, key, l) = &pair[0];
+                let (start, _, other, r) = &pair[1];
+                if end.checked_add(1) == Some(*start)
+                    && key == other
+                    && cuts[key]
+                        .iter()
+                        .any(|&[a, b]| (l.end <= a && r.start >= b) || (r.end <= a && l.start >= b))
+                {
+                    return invalid("q path rejoins forbidden junction");
+                }
+            }
         }
         if chrs != expected_chrs {
             return invalid("q stage chromosome set differs from selected q0");

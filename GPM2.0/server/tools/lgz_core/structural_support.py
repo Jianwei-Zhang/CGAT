@@ -94,7 +94,8 @@ def equivalent_sequence_context(left, right, member, source_start, source_end, r
 
 class ReferenceSupport:
     """Exact paired reference blocks frozen by the q0 selection, not ref hulls."""
-    def __init__(self, placements=(), *, authority=""):
+    def __init__(self, placements=(), *, authority="", fences=None):
+        self.fences = fences or {}
         self.authority = authority
         self.anchors = defaultdict(list)
         self.rows = placements if isinstance(placements, ReferenceRows) else None
@@ -228,6 +229,9 @@ class OverlapSupport:
         start, end = left_pos, right_pos + flank
         if orientation == "-":
             start, end = len(guide) - end, len(guide) - start
+        from .q0_breakpoints import crosses
+        if crosses(start,end,self.reference.fences.get(SourceKey(*guide_key), ())):
+            return reject('guide_crosses_forbidden_junction')
         if start < int(candidate.get("source_start", 0)) - 1 or end > int(candidate.get("source_end", 0)):
             return reject("guide_support_outside_alignment_evidence")
         proof.update(status="supported", guide_source={"dataset": guide_key[0], "contig": guide_key[1]},

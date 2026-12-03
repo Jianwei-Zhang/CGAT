@@ -20,6 +20,7 @@ from pathlib import Path
 from .common import (CHR_ASSIGNMENT_FIELDS, DONOR_MEMBER_FIELDS, EVIDENCE_FIELDS, Q_SEGMENT_FIELDS, canonical_json, read_fasta, read_tsv,
                      reverse_complement, sha256_bytes, sha256_file, stable_id, write_tsv)
 from .q0_backbone_prepare import Backbone
+from .q0_breakpoints import CONSTRUCTION, SELECTOR, crosses, review, require, validate_arm_index
 from .q0_preparation import artifact_path
 from .q0_sources import Interval, Q0EvidenceError, SourceKey, merged_intervals, split_source, subtract_intervals
 from .stage_replay import source_assignment
@@ -28,12 +29,15 @@ PACKAGE_SCHEMA_VERSION = "4"
 SELECTION = "metadata/grt_q0_selection.json"
 FREEZE = "metadata/grt_q0_freeze.json"
 SELECTION_SCHEMA = "lgz_q0_selection_artifact_v1"
-FREEZE_SCHEMA = "lgz_q0_donor_freeze_v2"
+LEGACY_FREEZE = "lgz_q0_donor_freeze_v2"
+FREEZE_SCHEMA = "lgz_q0_donor_freeze_v3"
+FREEZE_SCHEMAS = {LEGACY_FREEZE, FREEZE_SCHEMA}
 
 
 def publication_identity():
     return stable_id("q0-publication", [sha256_file(Path(__file__).with_name("q0_backbone_prepare.py")),
                                       sha256_file(Path(__file__).with_name("q0_dataset_backbone.py")),
+                                      sha256_file(Path(__file__).with_name("q0_breakpoints.py")),
                                       sha256_file(Path(__file__)),
                                       sha256_file(Path(__file__).with_name("q0_freeze_workers.py")),
                                       sha256_file(Path(__file__).with_name("stage_replay.py")),
@@ -54,8 +58,18 @@ def row_hash(rows, fields):
 
 
 def source_occupancy(construction: Backbone):
-    return {SourceKey(**row["source"]): tuple(Interval(**i) for i in row["intervals"])
-            for row in construction.decisions["occupied_intervals"]}
+    occupied = defaultdict(list)
+    for row in construction.decisions['occupied_intervals']:
+        occupied[SourceKey(**row['source'])].extend(Interval(**i) for i in row['intervals'])
+    for intervals in occupied.values():
+        intervals.sort()
+        require(all(a.end <= b.start for a,b in zip(intervals, intervals[1:])), 'overlapping source occupancy')
+    return {key: merged_intervals(v) for key,v in occupied.items()}
+
+
+def cut_map(decisions):
+    return {(r['dataset'], r['contig']): [tuple(sorted((j['left']['edge'],j['right']['edge'])))
+            for j in r['junctions']] for r in decisions.get('breakpoint_reviews', ()) if r['status']=='certified_misjoin'}
 
 
 def source_profile(key, sequence):
@@ -66,9 +80,16 @@ def source_profile(key, sequence):
     return True, index.sequence_sha256, tuple(part.interval for part in index.segments)
 
 
-def unoccupied(informative, occupied):
-    return {key: tuple(i for part in spans for i in subtract_intervals(part, occupied.get(SourceKey(*key), ())))
-            for key, spans in informative.items()}
+def unoccupied(informative, occupied, cuts=None):
+    available = {}
+    for key, spans in informative.items():
+        pieces = [i for part in spans for i in subtract_intervals(part, occupied.get(SourceKey(*key), ()))]
+        for lo,hi in (cuts or {}).get(key, ()):
+            pieces = [part for i in pieces for part in (
+                (i,) if not crosses(i.start,i.end,[(lo,hi)]) else
+                tuple(Interval(a,b) for a,b in ((i.start,lo),(hi,i.end)) if a<b))]
+        available[key] = tuple(pieces)
+    return available
 
 
 def available_intervals(sequences, occupied):
@@ -163,7 +184,8 @@ def stage_selection(server_dir, stage_root, construction, datasets, assignments)
 
 def freeze_manifest(stage_root, construction, sequences, datasets, donor_sets, members, available, evidence_rows, digests, informative):
     occupied = source_occupancy(construction)
-    source_rows = [{"source": asdict(SourceKey(*key)), "length": len(sequence),
+    cuts = cut_map(construction.decisions)
+    source_rows = [{"forbidden_edges": [list(pair) for pair in cuts.get(key, ())],"source": asdict(SourceKey(*key)), "length": len(sequence),
                     "sequence_sha256": digests[key],
                     "occupied": [asdict(i) for i in occupied.get(SourceKey(*key), ())],
                     "available": [asdict(i) for i in available[key]],
@@ -218,7 +240,7 @@ def validate_prepared_q0(root: Path, *, source_root: Path | None = None, expecte
     if len(package) != 1 or package[0]["schema_version"] not in {"3", PACKAGE_SCHEMA_VERSION}:
         raise Q0EvidenceError("q0 publication requires evidence-guided package schema 3 or 4")
     frozen = load(FREEZE)
-    if frozen.get("schema") != FREEZE_SCHEMA or frozen.get("package_schema_version") != package[0]["schema_version"]:
+    if frozen.get("schema") not in FREEZE_SCHEMAS or frozen.get("package_schema_version") != package[0]["schema_version"]:
         raise Q0EvidenceError("unsupported q0 donor freeze schema")
     donor_sets = read_tsv(resolve("metadata/grt_donor_sets.tsv"))
     required_artifacts = {SELECTION, "grt/q/q0.fa", "metadata/grt_recipe.tsv", "metadata/grt_contig_roles.tsv",
@@ -249,6 +271,12 @@ def validate_prepared_q0(root: Path, *, source_root: Path | None = None, expecte
     if envelope.get("schema") != SELECTION_SCHEMA or frozen["selection"] != SELECTION or sha256_file(resolve(SELECTION)) != frozen["selection_sha256"]:
         raise Q0EvidenceError("invalid q0 selection artifact identity")
     decisions = envelope["construction"]
+    current = frozen['schema']==FREEZE_SCHEMA
+    require(current == (decisions['schema']==CONSTRUCTION), 'freeze/selector schema mismatch')
+    if not current:
+        require(decisions['schema'] in {'lgz_q0_dataset_backbone_v1','lgz_q0_construction_v1'}, 'unknown historical construction')
+    if current:
+        require(decisions['selector_identity']==SELECTOR, 'wrong selector identity')
     if expected is not None and canonical_json(decisions) != canonical_json(expected.decisions):
         raise Q0EvidenceError("serialized q0 decision differs from the actual selection")
     raw_evidence = {record.get("artifact") or record.get("catalog") for record in decisions["evidence"].values()}
@@ -286,6 +314,22 @@ def validate_prepared_q0(root: Path, *, source_root: Path | None = None, expecte
         if row["length"] != len(sequence) or row["sequence_sha256"] != digest:
             raise Q0EvidenceError("q0 frozen source changed")
         by_source[source] = row
+    cuts = {}
+    if current:
+        cert = decisions['certificate']
+        if cert is not None:
+            ref = read_tsv(resolve('metadata/reference.tsv'))[0]
+            ref_digest = sha256_file(resolve(ref['fasta_relpath']))
+            fasta_digests = {ds:sha256_file(resolve(path)) for ds,path in expected_fastas.items()}
+            paf_digests = {ds:envelope['artifact_hashes'][z['artifact']] for ds,z in decisions['evidence'].items()}
+            cuts, reviews = review(cert, ref_digest, fasta_digests, paf_digests,
+                                   {k:len(v) for k,v in sources.items()}, decisions['searches'])
+        else:
+            reviews = []
+        require(reviews==decisions['breakpoint_reviews'], 'reviews differ from bound certificates')
+        validate_arm_index(decisions,cuts,{k:len(v) for k,v in sources.items()},resolve)
+        for key,row in by_source.items():
+            require(row['forbidden_edges']==[list(z) for z in cuts.get((key.dataset,key.contig),())], 'freeze fences changed')
     assignments = read_tsv(resolve("metadata/chr_assignments.tsv"), CHR_ASSIGNMENT_FIELDS)
     rows = [row for row in read_tsv(resolve("metadata/grt_q_segments.tsv"), Q_SEGMENT_FIELDS) if row["q_version"] == "q0"]
     if rows != q0_rows(decisions, assignments) or row_hash(rows, Q_SEGMENT_FIELDS) != frozen["q0_rows_sha256"]:
@@ -318,7 +362,12 @@ def validate_prepared_q0(root: Path, *, source_root: Path | None = None, expecte
                 actual_occupied[source].append(interval)
     if {chromosome: "".join(parts) for chromosome, parts in reconstructed.items()} != dict(read_fasta(resolve("grt/q/q0.fa"))):
         raise Q0EvidenceError("q0 cannot be reconstructed from selected original sources")
-    available = unoccupied(informative, actual_occupied)
+    if current:
+        published = source_occupancy(Backbone({}, decisions))
+        require(published=={k:merged_intervals(v) for k,v in actual_occupied.items()}, 'selection occupancy differs from paths')
+        for key, intervals in actual_occupied.items():
+            require(not any(crosses(i.start,i.end,cuts.get((key.dataset,key.contig),())) for i in intervals), 'occupied forbidden junction')
+    available = unoccupied(informative, actual_occupied, cuts)
     for source, row in by_source.items():
         key = (source.dataset, source.contig)
         if row.get("informative_intervals") != [asdict(i) for i in informative[key]]:

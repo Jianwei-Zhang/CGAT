@@ -1,0 +1,98 @@
+{
+  "schema": "lgz_q0_reviewed_breakpoints_v1",
+  "reference_sha256": "8fdc4088ac56f179bb1235eacfdd8f042931dd49b9e1bd8df815ff22dc97a136",
+  "junctions": [
+    {
+      "dataset": "DS2_hifiasm_bp_p_ctg",
+      "contig": "ptg000031l",
+      "source_fasta_sha256": "c9cc91ee6f0ebc901f32d730c71c7fc976154649ea26c2e48ef2370f0081a5c4",
+      "paf_sha256": "9fc93acb61df27c3956d1ac60376feb0864d8ba8e30e7429bb34deb0968416a6",
+      "left": {
+        "target": "NC_141036.1",
+        "strand": "-",
+        "edge": 16893425
+      },
+      "right": {
+        "target": "NC_141024.2",
+        "strand": "+",
+        "edge": 16891291
+      },
+      "shared_junction": false,
+      "opposing_assemblies": [
+        {
+          "dataset": "DS1_verkko_all",
+          "method": "verkko",
+          "fasta_sha256": "68b2937c57441c9bb17f0e8c161e4a6e4b4e9d6b317033398a895f7e7f372c41",
+          "left_contig": "contig-0000245",
+          "right_contig": "contig-0000316"
+        },
+        {
+          "dataset": "DS3_nextdenovo",
+          "method": "nextdenovo",
+          "fasta_sha256": "ddd46f7753429af10a94add4b82b750272d3a3b69e34e0ce07f99e9ff4ca545e",
+          "left_contig": "ctg001020",
+          "right_contig": "ctg001810"
+        }
+      ],
+      "assay": {
+        "powered": true,
+        "libraries": [
+          "aff85e689e55fc017769353af80344aa8ca4e305a00a30b6d8b15744c2637f30",
+          "5b92165b1ef529210da217cd3407a69185345ea2709f0bfbe4c4f4c04358c5fd"
+        ],
+        "evidence_sha256": "484e027a9a656eccf59edf893216bbc1fd6ab96744de52a8990a7d6227d8c6ee",
+        "credible_spans": 0,
+        "left_controls": 58,
+        "right_controls": 51,
+        "left_alternative": 30,
+        "right_alternative": 55
+      }
+    },
+    {
+      "dataset": "DS2_hifiasm_bp_p_ctg",
+      "contig": "ptg000006l",
+      "source_fasta_sha256": "c9cc91ee6f0ebc901f32d730c71c7fc976154649ea26c2e48ef2370f0081a5c4",
+      "paf_sha256": "9fc93acb61df27c3956d1ac60376feb0864d8ba8e30e7429bb34deb0968416a6",
+      "left": {
+        "target": "NC_141022.1",
+        "strand": "-",
+        "edge": 50038020
+      },
+      "right": {
+        "target": "NC_141042.1",
+        "strand": "-",
+        "edge": 50032559
+      },
+      "shared_junction": false,
+      "opposing_assemblies": [
+        {
+          "dataset": "DS1_verkko_all",
+          "method": "verkko",
+          "fasta_sha256": "68b2937c57441c9bb17f0e8c161e4a6e4b4e9d6b317033398a895f7e7f372c41",
+          "left_contig": "contig-0000045",
+          "right_contig": "contig-0000010"
+        },
+        {
+          "dataset": "DS3_nextdenovo",
+          "method": "nextdenovo",
+          "fasta_sha256": "ddd46f7753429af10a94add4b82b750272d3a3b69e34e0ce07f99e9ff4ca545e",
+          "left_contig": "ctg001830",
+          "right_contig": "ctg002860"
+        }
+      ],
+      "assay": {
+        "powered": true,
+        "libraries": [
+          "aff85e689e55fc017769353af80344aa8ca4e305a00a30b6d8b15744c2637f30",
+          "5b92165b1ef529210da217cd3407a69185345ea2709f0bfbe4c4f4c04358c5fd"
+        ],
+        "evidence_sha256": "484e027a9a656eccf59edf893216bbc1fd6ab96744de52a8990a7d6227d8c6ee",
+        "credible_spans": 0,
+        "left_controls": 23,
+        "right_controls": 57,
+        "left_alternative": 7,
+        "right_alternative": 40
+      }
+    }
+  ]
+}

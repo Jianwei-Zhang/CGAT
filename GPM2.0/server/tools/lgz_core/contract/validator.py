@@ -551,7 +551,7 @@ def _validate_contract(bundle_root, schema_path, publication):
             if extension is not None:
                 primary = q0_freeze.get("primary_fallback_dataset")
                 evidence_type = extension["q0_primary_evidence_type"] if primary else extension["q0_evidence_type"]
-                if (primary and (source_key[0] != primary or source_start != 1 or source_end != len(sources[source_key])
+                if (primary and (source_key[0] != primary or (q0_freeze["schema"] != "lgz_q0_donor_freeze_v3" and (source_start != 1 or source_end != len(sources[source_key])))
                                  or source_orientation != "+" or row["preset"] != "unlocalized_primary_scaffold")):
                     fail("BROKEN_REFERENCE", f"q0 primary scaffold {segment_id} is not a complete original source")
                 if (row["stage"] != "q0_construction" or row["evidence_type"] != evidence_type

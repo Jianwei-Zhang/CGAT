@@ -43,7 +43,8 @@
       "q0_evidence_type": "q0_path_selection",
       "q0_primary_evidence_type": "primary_source_sequence",
       "q0_selection_schema": "lgz_q0_selection_artifact_v1",
-      "q0_freeze_schema": "lgz_q0_donor_freeze_v2",
+      "q0_freeze_schema": "lgz_q0_donor_freeze_v3",
+      "readable_q0_freeze_schemas": ["lgz_q0_donor_freeze_v2", "lgz_q0_donor_freeze_v3"],
       "stage_transitions": [
         [
           "donor_freeze",

@@ -34,6 +34,16 @@ class FrozenQ0ContractTests(unittest.TestCase):
         self.assertEqual(summary["schema_version"], "3")
         validate_prepared_q0(self.root)
 
+    def test_prepare_does_not_rewrite_a_frozen_historical_selector(self):
+        from server.tests.test_q0_publication import run_prepare
+        before = {p.relative_to(self.root): (sha256_file(p), p.stat().st_mtime_ns)
+                  for p in self.root.rglob('*') if p.is_file()}
+        result = run_prepare(self.root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Preserved validated frozen Q0', result.stdout)
+        self.assertEqual(before, {p.relative_to(self.root): (sha256_file(p), p.stat().st_mtime_ns)
+                                  for p in self.root.rglob('*') if p.is_file()})
+
     def test_direct_q0_pipeline_and_legacy_pipeline_preserve_final_sequence(self):
         from server.tools.lgz_core.common import read_fasta, read_tsv, write_tsv
         legacy = dict(read_fasta(self.root / "grt/q/q4.fa"))

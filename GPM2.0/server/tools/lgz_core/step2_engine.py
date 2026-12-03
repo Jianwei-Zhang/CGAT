@@ -924,7 +924,7 @@ def run_step2(
             correction_candidates,
             input_paths,
             sources,
-            support=OverlapSupport(sources, ReferenceSupport(authorization.reference_placements, authority=authorization.fingerprint)),
+            support=OverlapSupport(sources, ReferenceSupport(authorization.reference_placements, authority=authorization.fingerprint, fences=authorization.fences)),
         )
         reject_candidates_spanning_other_gaps(correction_candidates, gaps)
         annotate_candidate_fragments(
