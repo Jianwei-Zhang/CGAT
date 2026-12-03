@@ -1,0 +1,85 @@
+{
+  "schema": "cgat.unified-refinement-invalid-fixtures.v1",
+  "cases": [
+    {
+      "name": "unknown_policy_id",
+      "kind": "policy_order",
+      "family": "gap",
+      "policy_id": "locus-priority-v99"
+    },
+    {
+      "name": "duplicate_alias_and_canonical_tel",
+      "kind": "validate_tool_list",
+      "family": "tel",
+      "tools": [
+        "degap",
+        "telseeker"
+      ],
+      "allow_alias": true
+    },
+    {
+      "name": "wrong_v2_gap_order_lr_before_tgs",
+      "kind": "validate_tool_list",
+      "family": "gap",
+      "tools": [
+        "degap",
+        "lrgapcloser",
+        "tgsgapcloser"
+      ],
+      "policy_id": "locus-priority-v2"
+    },
+    {
+      "name": "empty_locus_tool_list",
+      "kind": "validate_tool_list",
+      "family": "tel",
+      "tools": [],
+      "policy_id": "locus-priority-v2"
+    },
+    {
+      "name": "gap_tool_in_tel_family",
+      "kind": "validate_tool_list",
+      "family": "tel",
+      "tools": [
+        "quartet"
+      ],
+      "policy_id": "locus-priority-v2"
+    },
+    {
+      "name": "tel_tool_in_gap_family",
+      "kind": "validate_tool_list",
+      "family": "gap",
+      "tools": [
+        "teloclip"
+      ],
+      "policy_id": "locus-priority-v2"
+    },
+    {
+      "name": "float_in_identity_descriptor",
+      "kind": "canonical_json",
+      "value": {
+        "score": 1.5
+      }
+    },
+    {
+      "name": "unknown_generation_schema",
+      "kind": "generation_id",
+      "descriptor": {
+        "schema": "cgat.refinement-generation.v99",
+        "policy_id": "locus-priority-v2"
+      }
+    },
+    {
+      "name": "alias_collision_in_candidates",
+      "kind": "select_winner",
+      "family": "tel",
+      "candidates": {
+        "degap": {
+          "eligible": true
+        },
+        "telseeker": {
+          "eligible": true
+        }
+      }
+    }
+  ]
+}

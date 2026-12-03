@@ -188,7 +188,7 @@ def output_row(locus, tool, status, *, reason=None, patch=None, **run):
 
 
 def run_tool(layout, batch_dir, locus, tool, seeds, prepared, groups, reads_binding, read_ids, threads, lock, runtime,
-             tool_override=None):
+             tool_override=None, *, v3=False):
     attempt_id = uuid.uuid4().hex
     attempt = layout.path((batch_dir / "02_jobs" / locus["id"] / tool / attempt_id).relative_to(layout.root).as_posix())
     attempt.mkdir(parents=True, exist_ok=False)
@@ -293,11 +293,14 @@ def run_tool(layout, batch_dir, locus, tool, seeds, prepared, groups, reads_bind
             operation, original_length, original_sha, sequence = payload
             if sequence and re.fullmatch(rb"[ACGTRYSWKMBDHVN]+", sequence) is None:
                 raise PathError("native patch is not IUPAC DNA")
+            seq_sha = hashlib.sha256(sequence).hexdigest()
+            patch_rel = f"patches/{seq_sha}.seq" if v3 else f"patches/{locus['id']}.{tool}.seq"
             patch = {"operation": operation, "original_length": original_length, "original_sha256": original_sha,
-                     "path": f"patches/{locus['id']}.{tool}.seq", "length": len(sequence),
-                     "sha256": hashlib.sha256(sequence).hexdigest()}
+                     "path": patch_rel, "length": len(sequence),
+                     "sha256": seq_sha}
             (attempt / "patch.seq").write_bytes(sequence)
-        row = output_row(locus, tool, status, reason=reason, patch=patch, version=version, revision=revision, attempt_id=attempt_id)
+        extra = {"family": "gap"} if v3 else {}
+        row = output_row(locus, tool, status, reason=reason, patch=patch, version=version, revision=revision, attempt_id=attempt_id, **extra)
         durable_json(attempt / "completion.json", {"schema": "cgat.manual-refinement-completion.v1", "row": row,
                      "native_exit": code, "timing": timing_rec,
                      "artifacts": {str(path.relative_to(layout.root)): sha for path, sha in artifacts.items()}})
@@ -314,11 +317,13 @@ def run_tool(layout, batch_dir, locus, tool, seeds, prepared, groups, reads_bind
             **({"peak_rss_mb": rusage_info["peak_rss_mb"]} if "peak_rss_mb" in rusage_info else {}),
         }
         durable_json(attempt / "failure.json", {"type": type(exc).__name__, "reason": str(exc), "tool": tool, "timing": timing_rec})
+        extra = {"family": "gap"} if v3 else {}
         return output_row(locus, tool, "failed", reason="native_execution_or_evidence_failed", version=version,
-                          revision=revision, attempt_id=attempt_id), None
+                          revision=revision, attempt_id=attempt_id, **extra), None
 
 
-def write_result_zip(staged,data,rows,patches):
+def write_result_zip(staged, data, rows, patches):
+    written = {}
     with ZipFile(staged, "x", compression=ZIP_DEFLATED) as archive:
         archive.writestr(MANIFEST, json.dumps(data, ensure_ascii=False, sort_keys=True).encode("utf-8"))
         for row in rows:
@@ -327,16 +332,21 @@ def write_result_zip(staged,data,rows,patches):
                 payload = patches[patch["path"]].read_bytes()
                 if len(payload) != patch["length"] or hashlib.sha256(payload).hexdigest() != patch["sha256"]:
                     raise PathError("admitted patch changed before packaging")
+                if patch["path"] in written:
+                    if written[patch["path"]] != patch["sha256"]:
+                        raise PathError("conflicting patch blob for shared archive path")
+                    continue
                 archive.writestr(patch["path"], payload)
+                written[patch["path"]] = patch["sha256"]
     with staged.open("rb") as stream:
         os.fsync(stream.fileno())
 
 
 def publish_results(layout, batch_dir, batch, rows, patches, *, manifest, reads):
-    from manual_snapshot import TASKS
-    if manifest["schema"] == TASKS:
+    from manual_snapshot import SNAPSHOT_TASK_SCHEMAS
+    if manifest["schema"] in SNAPSHOT_TASK_SCHEMAS:
         from manual_genome import publish
-        return publish(layout,batch_dir,batch,manifest,rows,patches,reads)
+        return publish(layout, batch_dir, batch, manifest, rows, patches, reads)
     data = {"schema": RESULTS, "batch_sha256": batch, "results": rows}
     from refine_report import manual_patch_path
     output = manual_patch_path(layout, batch)
@@ -381,13 +391,13 @@ def publish_results(layout, batch_dir, batch, rows, patches, *, manifest, reads)
     return {"delivery": str(output), **report_paths, "results": rows}
 
 
-def existing_manual_delivery(layout,batch_dir,batch,manifest,override):
+def existing_manual_delivery(layout, batch_dir, batch, manifest, override):
     if not layout.project_delivery:
         return None
-    from manual_snapshot import TASKS
-    if manifest["schema"] == TASKS:
+    from manual_snapshot import SNAPSHOT_TASK_SCHEMAS
+    if manifest["schema"] in SNAPSHOT_TASK_SCHEMAS:
         from manual_genome import finish
-        return finish(layout,batch_dir,batch,manifest,override=override)
+        return finish(layout, batch_dir, batch, manifest, override=override)
     from refine_report import manual_patch_path, publish_manual_report
     receipt = batch_dir / "manual-delivery.json"
     patch = manual_patch_path(layout,batch)
@@ -419,6 +429,7 @@ def existing_manual_delivery(layout,batch_dir,batch,manifest,override):
 
 
 def execute_manual(layout, batch_dir, preparation, manifest, override, threads):
+    from manual_snapshot import TASKS_V3
     from refine import verify_prepared
     budget = threads or prepared_resources(layout.root)["threads"]
     budget = min(execution_threads(budget, root=layout.root), len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1)
@@ -427,6 +438,57 @@ def execute_manual(layout, batch_dir, preparation, manifest, override, threads):
     rows, patches = [], {}
     batch = preparation["batch_sha256"]
     by_id = {row["id"]: row for row in preparation["loci"]}
+    is_v3 = manifest["schema"] == TASKS_V3
+    if is_v3:
+        gap_rows_by_pair = {}
+        tel_loci = []
+        for locus in manifest["loci"]:
+            if locus["kind"] != "gap":
+                tel_loci.append(locus)
+                continue
+            state = by_id[locus["id"]]
+            for tool in locus["tools"]:
+                cache_key = ("gap", tool)
+                def execute_one_gap():
+                    if state["status"] != "prepared":
+                        return output_row(locus, tool, "input_unavailable", reason="locus_preparation_failed", family="gap"), None
+                    if cache_key not in checks:
+                        checks[cache_key] = select_checked_reads(tool, manifest["reads"], override)
+                    if cache_key not in runtimes:
+                        runtimes[cache_key] = validate_runtime(lock=lock, tool=tool)
+                        if tool == "degap":
+                            verify_engine(Path(__file__).with_name("degap_core"))
+                    seeds = layout.path(state["receipt"]).parent
+                    prepared = verify_prepared(seeds, batch, locus)
+                    tool_override = (manifest.get("tool_parameters") or {}).get(tool)
+                    return run_tool(layout, batch_dir, locus, tool, seeds, prepared, *checks[cache_key], budget, lock, runtimes[cache_key],
+                                    tool_override=tool_override, v3=True)
+                try:
+                    row, patch_file = execute_one_gap()
+                except ReadsUnavailable as exc:
+                    row, patch_file = output_row(locus, tool, "missing_reads", reason=str(exc), family="gap"), None
+                except (OSError, ValueError, KeyError, TypeError, ToolError) as exc:
+                    print(f"[MANUAL REFINEMENT] {locus['id']} gap:{tool}: {exc}", file=sys.stderr, flush=True)
+                    row, patch_file = output_row(locus, tool, "failed", reason="runtime_or_input_check_failed", family="gap"), None
+                gap_rows_by_pair[(locus["id"], tool)] = row
+                if patch_file is not None:
+                    patches[row["patch"]["path"]] = patch_file
+        from manual_telomere import execute_manual_tel_loci
+        tel_rows_by_pair, tel_patches, tel_reads = execute_manual_tel_loci(
+            layout, batch_dir, batch, manifest, tel_loci, by_id, override, budget
+        )
+        patches.update(tel_patches)
+        combined = {**gap_rows_by_pair, **tel_rows_by_pair}
+        expected_pairs = [(locus["id"], tool) for locus in manifest["loci"] for tool in locus["tools"]]
+        if set(combined.keys()) != set(expected_pairs) or len(combined) != len(expected_pairs):
+            raise PathError("manual v3 execution did not produce the exact requested (locus, tool) result matrix")
+        rows = [combined[pair] for pair in expected_pairs]
+        reads = {
+            **{f"gap:{tool}": checked[1] for (_, tool), checked in checks.items()},
+            **tel_reads,
+        }
+        return publish_results(layout, batch_dir, batch, rows, patches, manifest=manifest, reads=reads)
+
     for locus in manifest["loci"]:
         state = by_id[locus["id"]]
         for tool in locus["tools"]:

@@ -5,8 +5,9 @@ import hashlib
 from zipfile import BadZipFile, ZipFile
 
 from manual_genome import names, winners
-from manual_snapshot import FILE, LIMIT, load_snapshot
+from manual_snapshot import FILE, LIMIT, TASKS_V3, load_snapshot
 from refine import MANIFEST, MAX_MANIFEST, check_manifest
+from refinement_policy import LEGACY_POLICY_ID, family_for_kind, policy_order
 from refinement_tools import fingerprint
 from report_gap_story import PRIORITY, checked_json
 from report_final_story import check_fasta
@@ -27,6 +28,13 @@ REASONS={
     'native_patch_exceeds_size_limit':('候选超过接纳长度上限。','The candidate exceeded the admission size limit.'),
     'native_execution_or_evidence_failed':('工具执行或证据检查失败。','Tool execution or evidence validation failed.'),
     'runtime_or_input_check_failed':('运行环境或输入检查失败。','The runtime or input check failed.'),
+    'protected_end':('该末端已有端粒信号，受保护未覆盖。','This end already has a telomere signal and is protected.'),
+    'no_new_terminal_signal':('延伸片段中未检测到新的有效端粒信号。','No new qualifying telomere signal intersected the addition.'),
+    'unverified_read_support':('缺乏可验证的 reads 支持证据。','Missing verifiable read support evidence.'),
+    'unverified_multi_molecule_support':('多分子支持不足。','Insufficient distinct-molecule support.'),
+    'rejected_terminal_replacement':('候选替换了原始末端序列，未采用。','Candidate replaced original terminal bases and was rejected.'),
+    'coupled_terminal_windows':('短染色体两端窗口耦合冲突，未采用。','Short-chromosome coupled terminal window conflict; left unchanged.'),
+    'unresolvable_motif_rule':('指定端粒基序未匹配到锁定的规则集。','Requested telomere motif did not resolve to a locked rule.'),
 }
 
 
@@ -43,12 +51,16 @@ def attempt_row(row):
 def project_snapshot(snapshot, manifest, selection, rows):
     chosen=winners(manifest,rows); selected={k:r['tool'] if r else None for k,r in chosen.items()}
     if selected!=selection['selected']:raise ValueError('selection differs from admitted task results')
+    is_v3 = manifest.get('schema') == TASKS_V3
+    policy_id = manifest.get('policy_id', LEGACY_POLICY_ID) if is_v3 else LEGACY_POLICY_ID
     by_target=defaultdict(dict); by_locus=defaultdict(list); scenes={};tracks=[]
     for r in rows:by_locus[r['locus_id']].append(attempt_row(r))
     for l in manifest['loci']:
         lid=l['id'];by_target[l['chr'],l['target']][l['kind']]=lid
+        fam = family_for_kind(l['kind'])
+        order = policy_order(fam, policy_id) if is_v3 else (PRIORITY if fam == 'gap' else ('degap',))
         scenes[lid]=dict(id=lid,chr=label(l['chr']),target=label(l['target']),kind=l['kind'],selected=selected[lid],
-                         attempts=sorted(by_locus[lid],key=lambda r:(r['status'] not in ('closed','extended'),PRIORITY.index(r['tool']))))
+                         attempts=sorted(by_locus[lid],key=lambda r:(r['status'] not in ('closed','extended'), order.index(r['tool']) if r['tool'] in order else len(order))))
     for c in snapshot['chromosomes']:
         chrom=label(c['chr']);old=new=0;original=[];after=[];loci=[];changed=0
         for part in c['segments']:

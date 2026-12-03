@@ -10,6 +10,7 @@ try:
     from render_terminal_story import _axis, _rect
     from report_gap_story import NAMES, tool_order
     from report_manual_story import REASONS
+    from refinement_policy import load_policy
 except ModuleNotFoundError:
     from .render_final_story import STYLE as PREVIEW_STYLE, _part
     from .render_gap_story import STYLE as GAP_STYLE, SCRIPT as GAP_SCRIPT
@@ -19,6 +20,10 @@ except ModuleNotFoundError:
     from .render_terminal_story import _axis, _rect
     from .report_gap_story import NAMES, tool_order
     from .report_manual_story import REASONS
+    from .refinement_policy import load_policy
+
+
+TOOL_NAMES = {**NAMES, **load_policy().get("tool_labels", {})}
 
 
 OUTCOMES = {
@@ -75,8 +80,9 @@ def _terminal(sc, retained):
     for r in sc['attempts']:
         p = r['patch']
         msg = REASONS.get(r['reason'])
+        tlabel = TOOL_NAMES.get(r['tool'], r['tool'])
         details.append(
-            '<p><b>DEGAP / TelSeeker</b> · ' + outcome(r['status'])
+            f'<p><b>{esc(tlabel)}</b> · ' + outcome(r['status'])
             + (' · ' + bi(*msg) if msg else '')
             + (f' · {p["length"]:,} bp · <code>{esc(p["sha256"][:12])}</code>' if p else '')
             + '</p>'
@@ -147,7 +153,8 @@ def _batch(batch, number):
                 changed = p.get('adopted')
                 attr = attributes(p['loci'][0]) if p['loci'] and (changed or p['kind'] == 'gap') else ''
                 if not p['members']:
-                    desc = f'{p["id"]} · [{a:,}, {b:,})' + (' · ' + NAMES[scenes[p['loci'][0]]['selected']] if changed else '')
+                    sel_tool = scenes[p['loci'][0]]['selected'] if changed else None
+                    desc = f'{p["id"]} · [{a:,}, {b:,})' + (' · ' + TOOL_NAMES.get(sel_tool, sel_tool) if changed else '')
                     cls = 'adopted refined' if changed else 'path-gap'
                     shade = 'background:var(--gen-closed);' if changed else ''
                     boxes.append(_part(a, b, domain, cls, desc, attrs=attr, shade=shade))

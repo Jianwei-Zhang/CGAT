@@ -37,12 +37,36 @@ def validate_completion(root, run_id):
             or set(p["tools"]) not in (set(req["selected"]), {canonical_tool(t) for t in req["selected"]})
         ):
             raise ValueError("not current batch")
+        schema = p.get("schema")
+        if schema not in ("cgat.telomere-batch.v1", "cgat.telomere-batch.v2"):
+            raise ValueError("unsupported telomere batch schema")
         if (
             inventory(layout.path(p["report"])) != p["report_files"]
-            or sha256_file(layout.path(p["collection"])) != p["archive_sha256"]
             or done["sha256"] != sha256_file(layout.path(f"{HOME}/batch-publication/{p['batch']}.json"))
         ):
             raise ValueError("changed batch artifacts")
+        if schema == "cgat.telomere-batch.v1":
+            if sha256_file(layout.path(p["collection"])) != p["archive_sha256"]:
+                raise ValueError("changed v1 telomere collection")
+        else:
+            if p.get("collection") is not None or p.get("archive_sha256") is not None:
+                raise ValueError("v2 telomere batch must not bind a separate public collection")
+            imm_map = p.get("immutable_variants")
+            if not isinstance(imm_map, dict):
+                raise ValueError("missing immutable telomere variants")
+            expected_keys = {
+                "tel-" + p["parent"]["parent_id"] + "-" + tool
+                for tool, r in p["tools"].items()
+                if r["status"] == "published"
+            }
+            if set(imm_map) != expected_keys:
+                raise ValueError("immutable telomere variants disagree with published tools")
+            for k, imm in imm_map.items():
+                if inventory(layout.path(imm["dir"])) != imm["inventory"]:
+                    raise ValueError("changed immutable telomere publication: " + k)
+                if imm.get("patch_sha256") is not None:
+                    if not imm.get("patch_rel") or sha256_file(layout.path(imm["patch_rel"])) != imm["patch_sha256"]:
+                        raise ValueError("changed immutable telomere patch FASTA: " + k)
         from job_final_catalog import _read_catalog
         from telomere_catalog import valid_key
 
@@ -64,6 +88,24 @@ def validate_completion(root, run_id):
                     raise ValueError("changed genome details")
         check_seal(p["seal"])
         return True, "verified telomere batch"
+    except (OSError, ValueError, TypeError, KeyError) as e:
+        return False, str(e)
+
+
+def validate_projection(root, batch):
+    """Verify the separate projection receipt binding a Tel batch to committed project delivery."""
+    try:
+        layout = WorkspaceLayout.detect(root)
+        receipt = json_file(layout.path(f"{HOME}/projection/{batch}.json"))
+        if receipt.get("schema") != "cgat.telomere-projection.v1" or receipt.get("batch") != batch:
+            raise ValueError("invalid telomere projection receipt")
+        committed = json_file(layout.path(".runtime/refinement/project-delivery/committed.json"))
+        if (
+            committed.get("generation") != receipt.get("generation")
+            or committed.get("files", {}).get("auto", {}).get("sha256") != receipt.get("auto_patch_sha256")
+        ):
+            raise ValueError("telomere projection receipt disagrees with committed project delivery")
+        return True, "verified telomere project delivery projection"
     except (OSError, ValueError, TypeError, KeyError) as e:
         return False, str(e)
 

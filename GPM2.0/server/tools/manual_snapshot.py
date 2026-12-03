@@ -17,6 +17,10 @@ from workspace_migration import rename_synced, sync_directories
 FILE = "assembly_snapshot.json"
 TASKS = "cgat.app-refinement-tasks.v2"
 RESULTS = "cgat.app-refinement-results.v2"
+TASKS_V3 = "cgat.app-refinement-tasks.v3"
+RESULTS_V3 = "cgat.app-refinement-results.v3"
+SNAPSHOT_TASK_SCHEMAS = frozenset({TASKS, TASKS_V3})
+SNAPSHOT_RESULT_SCHEMAS = frozenset({RESULTS, RESULTS_V3})
 LIMIT = 128 * 1024 * 1024
 MAX_OBJECT = 512 * 1024 * 1024
 DNA = re.compile(b"[^ACGTRYSWKMBDHVN]")

@@ -595,7 +595,10 @@ def build_overview_view_model(root, batch=None, *, mode=None, verify_content=Fal
     downstream = {}
     if layout.project_delivery and layout.path('.runtime/telomere/current.json').exists():
         from telomere_catalog import current
-        downstream['telomere_batch'] = current(layout)['batch']
+        from project_delivery_publish import tel_links
+        tel_state = current(layout)
+        downstream['telomere_batch'] = tel_state['batch']
+        downstream['telomere_delivery_links'] = tel_links(layout, tel_state['batch'])
     return dict(
         **downstream,
         meta=dict(

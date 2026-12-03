@@ -1,0 +1,265 @@
+{
+  "schema": "cgat.unified-refinement-contract-vectors.v1",
+  "policy_id": "locus-priority-v2",
+  "unicode_canonical": {
+    "input": {
+      "chrom": "染色体.1.α",
+      "side": "R",
+      "cut": 1000
+    },
+    "canonical_utf8": "{\"chrom\":\"染色体.1.α\",\"cut\":1000,\"side\":\"R\"}",
+    "sha256": "8fcade6c2b44bcb44e09e06d2d181dca40448597b15ef1e05e60af60c4cb1b07"
+  },
+  "auto_descriptors": [
+    {
+      "name": "mode_a_gap_and_tel",
+      "descriptor": {
+        "schema": "cgat.refinement-generation.v2",
+        "policy_id": "locus-priority-v2",
+        "baseline": {
+          "final_path_sha256": "00cac11d2ccab7df83177db8c0f681b11b30ccd518a0ca8ff8c36fd1a7ca905b",
+          "final_path_file_sha256": "9d53b34e3c6583b8c7f4eb6e52195ddb3a3f1d4e4fe0d0d562de250308a7820f",
+          "assembly_sha256": "8f40198b8250ff4f1c60d0a153f6debd029e711aec5e9d3e15c14505cda50f07"
+        },
+        "baseline_app_path": "f81964673457f70342c3e1688897f59d3f4c123668126382078a5e2fae64309b",
+        "origin": {
+          "mode": "A",
+          "backbone_mode": "reference_guided",
+          "reference_mode": "reference"
+        },
+        "gap_variants": {
+          "degap": {
+            "run_id": "11111111111111111111111111111111",
+            "light_manifest": "b3ab2c011190df59db6f301e9d080490762569c5be0d7eca51807a5085f1c8c4",
+            "accepted_sequence_objects": [
+              "6a7eaf16c6fa6b0de961b728fd8bc63a04cdcf19e61443534423f647d68ae0f8"
+            ]
+          },
+          "tgsgapcloser": {
+            "run_id": "22222222222222222222222222222222",
+            "light_manifest": "5d123c6e88da231a8be83aa5c46be2374ea71661554bf20f963d3f6c5338a8d6",
+            "accepted_sequence_objects": [
+              "b20b8048d92941c24a366ad5a29131e6655aad62687ae8a45f263c5adab7808e"
+            ]
+          }
+        },
+        "tel_versions": {
+          "1296b63a95cd43cee39a470dcdf7bd62097354215ab0903523a0a96590d16a50": {
+            "family": "tel",
+            "tool": "teloclip",
+            "original_key": "tel-degap-teloclip",
+            "batch": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "attempt": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "parent": {
+              "parent_id": "degap",
+              "parent_tx": "cccccccccccccccccccccccccccccccc",
+              "path_file_sha256": "f1b7820c9a60188f6e4652ff8455b7a488f2581970e6f10b7b129b8693f0c203",
+              "assembly_file_sha256": "d973c855204aa2f46e2730224c22b59a5f46f566a8ca195d215e7fe835f2dcb0",
+              "provenance_sha256": "d247b62a4ab2f9a0d884e9b9ad090d7f66989079d77b5e69d210ff0e90cdd627",
+              "lgz_sha256": "8f40198b8250ff4f1c60d0a153f6debd029e711aec5e9d3e15c14505cda50f07"
+            },
+            "admission_version": 1,
+            "rule_set_sha256": "b58fd0c26a5ac8e17596c8fc553fb7bf3ce98eb8b114d16a5a679e63c6c2df03",
+            "recipe_sha256": "26a7955fd29a30a58d2dc9130d9e206cd60972fba6e99f60ce8663abfeca1d4c",
+            "server_provenance_sha256": "25a14422f534ed6c45d783b752c8df1e72dcccec8f7e6afd48ff37c5f60ffccf",
+            "output_fasta_sha256": "d3e954c760dbdd7a190d05923331027af9861d18cacb89f5fb652ba2b406bfbe",
+            "status": "extended",
+            "accepted_edits": 1,
+            "version_object": "e53dc0fb06b5d38de9d5a1437afefa3625327d4e5e4a6d9f280742784aae76f9",
+            "anchor_certificate": "900edd3988421946ff0689873bd07a383681d991de077ec21593f6ce87142d7a",
+            "candidate_rows": "3913d32064be1155d70eeda58f4f08712807a2e969fea7d3e6eb7b3e31223c35",
+            "accepted_sequence_objects": [
+              "6e84ccafb78b340c48243bbd3ca50569e673acb996d934e964f09c351ba4aac2"
+            ]
+          }
+        },
+        "active_versions": {
+          "gap:degap": {
+            "family": "gap",
+            "tool": "degap",
+            "version_id": "11111111111111111111111111111111"
+          },
+          "gap:tgsgapcloser": {
+            "family": "gap",
+            "tool": "tgsgapcloser",
+            "version_id": "22222222222222222222222222222222"
+          },
+          "tel:teloclip": {
+            "family": "tel",
+            "tool": "teloclip",
+            "version_id": "1296b63a95cd43cee39a470dcdf7bd62097354215ab0903523a0a96590d16a50"
+          }
+        },
+        "attempts": {
+          "gap": {
+            "batch_id": "dddddddddddddddddddddddddddddddd",
+            "status": "completed",
+            "tools": {
+              "degap": {
+                "status": "published",
+                "run_id": "11111111111111111111111111111111"
+              },
+              "tgsgapcloser": {
+                "status": "published",
+                "run_id": "22222222222222222222222222222222"
+              }
+            }
+          },
+          "tel": {
+            "batch_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "parent_id": "degap",
+            "parent_tx": "cccccccccccccccccccccccccccccccc",
+            "status": "published",
+            "tools": {
+              "teloclip": {
+                "status": "published",
+                "attempt": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "version_sha256": "1296b63a95cd43cee39a470dcdf7bd62097354215ab0903523a0a96590d16a50",
+                "origin": "current_batch"
+              }
+            }
+          }
+        }
+      },
+      "generation": "eaa402f7b2ea3aa36a4636c998690e695ae3ba2f540c53c22d820bde981738fb",
+      "canonical_len_bytes": 3390
+    },
+    {
+      "name": "mode_c_unicode_baseline_only",
+      "descriptor": {
+        "schema": "cgat.refinement-generation.v2",
+        "policy_id": "locus-priority-v2",
+        "baseline": {
+          "final_path_sha256": "f7a4a7518b4e9ef79852cdea6d13f7e6b2d673abc989212f85e181cf75a1524e",
+          "final_path_file_sha256": "6da2fbb661920ceb715b631ed1bd47ff3309688ea985948563dfe89739482dc2",
+          "assembly_sha256": "d34ec390b082639bd8f330d78f7f35b88931116a5571d5ba855cc36b28316d69"
+        },
+        "baseline_app_path": "58ca4fc35dcb71124f96e90b6c3c97f21b4d6e0ec95028139677db97d2e44643",
+        "origin": {
+          "mode": "C",
+          "backbone_mode": "user_supplied",
+          "reference_mode": "self_backbone",
+          "backbone_entry": {
+            "relpath": "metadata/backbone_entry.json",
+            "sha256": "9d22fa8f378c932f919e8afa39eef98ce355ef765603b639f959c7743917cae0"
+          },
+          "working_axis": {
+            "role": "initial_backbone",
+            "dataset": "cgat_backbone",
+            "records_sha256": "b815a5283ae863bbaf210d46161ab6571da429cd183e2ccc30908e64a5b4067e"
+          },
+          "comparison": {
+            "role": "initial_backbone",
+            "label": "初始骨架 染色体.1·α",
+            "records_sha256": "b815a5283ae863bbaf210d46161ab6571da429cd183e2ccc30908e64a5b4067e"
+          }
+        },
+        "gap_variants": {},
+        "tel_versions": {},
+        "active_versions": {},
+        "attempts": {
+          "gap": {
+            "batch_id": null,
+            "status": null,
+            "tools": {}
+          },
+          "tel": {
+            "batch_id": null,
+            "parent_id": null,
+            "parent_tx": null,
+            "status": "not_requested",
+            "tools": {}
+          }
+        }
+      },
+      "generation": "7090a044387495c0f8cd66c1df284271dc935397ece47f20eb12b93bd0ea330b",
+      "canonical_len_bytes": 1191
+    }
+  ],
+  "priority_elections": [
+    {
+      "name": "gap_v2_tgs_beats_lr",
+      "policy_id": "locus-priority-v2",
+      "family": "gap",
+      "candidates": {
+        "lrgapcloser": {
+          "status": "closed"
+        },
+        "tgsgapcloser": {
+          "status": "closed"
+        }
+      },
+      "expected_winner": "tgsgapcloser"
+    },
+    {
+      "name": "gap_v1_lr_beats_tgs_preserved",
+      "policy_id": "locus-priority-v1",
+      "family": "gap",
+      "candidates": {
+        "lrgapcloser": {
+          "status": "closed"
+        },
+        "tgsgapcloser": {
+          "status": "closed"
+        }
+      },
+      "expected_winner": "lrgapcloser"
+    },
+    {
+      "name": "tel_v2_degap_beats_longer_teloclip",
+      "policy_id": "locus-priority-v2",
+      "family": "tel",
+      "candidates": {
+        "degap": {
+          "eligible": true,
+          "accepted_delta_bp": 60
+        },
+        "teloclip": {
+          "eligible": true,
+          "accepted_delta_bp": 480
+        },
+        "telocomp": {
+          "eligible": true,
+          "accepted_delta_bp": 900
+        }
+      },
+      "expected_winner": "degap"
+    },
+    {
+      "name": "tel_v2_presence_first_skips_ineligible_degap",
+      "policy_id": "locus-priority-v2",
+      "family": "tel",
+      "candidates": {
+        "degap": {
+          "eligible": false,
+          "accepted_delta_bp": 0
+        },
+        "teloclip": {
+          "eligible": true,
+          "accepted_delta_bp": 120
+        },
+        "telocomp": {
+          "eligible": true,
+          "accepted_delta_bp": 300
+        }
+      },
+      "expected_winner": "teloclip"
+    },
+    {
+      "name": "tel_v2_alias_telseeker_canonicalizes_to_degap",
+      "policy_id": "locus-priority-v2",
+      "family": "tel",
+      "candidates": {
+        "telseeker": {
+          "eligible": true,
+          "accepted_delta_bp": 80
+        },
+        "teloclip": {
+          "eligible": true,
+          "accepted_delta_bp": 200
+        }
+      },
+      "expected_winner": "degap"
+    }
+  ]
+}

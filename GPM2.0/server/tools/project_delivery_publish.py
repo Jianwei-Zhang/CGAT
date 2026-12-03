@@ -17,8 +17,16 @@ import uuid
 import zipfile
 
 from delivery_archive import archive_options, create_archive
-from project_auto_patch import INDEX as PATCH_INDEX
-from project_delivery import INDEX, VERSION_DIR, generation, project_payload
+from project_auto_patch import INDEX as PATCH_INDEX, _origin_descriptor
+from project_delivery import (
+    FINAL_PATH,
+    INDEX,
+    VERSION_DIR,
+    baseline_only_descriptor,
+    generation,
+    generation_v2,
+    project_payload,
+)
 from refinement_commit import PublicationError, inventory, layout_and_lock, read_json
 from refinement_tools import fingerprint
 from run_orchestration import sha256_file
@@ -46,7 +54,7 @@ def _checked_receipt(proof, names):
     if not proof:
         return {}
     files = proof.get("files", {})
-    if (proof.get("schema") != SCHEMA or proof.get("schema_version") != 1
+    if (proof.get("schema") != SCHEMA or proof.get("schema_version") not in (1, 2)
             or set(files) not in ({"full", "light"}, set(names))
             or not re.fullmatch(r"[0-9a-f]{64}", proof.get("generation", ""))):
         raise PublicationError("invalid project delivery receipt")
@@ -91,20 +99,37 @@ def _recover(home, dest, names):
                     target.unlink()
                 sync_directories(dest)
         for key, name in names.items():
-            if _identity(dest/name) != actual.get(key):
+            if _identity(dest / name) != actual.get(key):
                 raise PublicationError(f"cannot close recovery with a changed project archive: {name}")
         journal.unlink()
         sync_directories(home)
         shutil.rmtree(backup)
         return prior
     for key, name in names.items():
-        if _identity(dest/name) != actual.get(key):
+        if _identity(dest / name) != actual.get(key):
             raise PublicationError(f"unowned, missing or changed project delivery: {name}")
     return prior
 
 
 def _rows(dest, proof):
     return [{**proof["files"][key], "path": str(dest / proof["files"][key]["file"])} for key in ("full", "light")]
+
+
+def _record_tel_projection(layout, tel_batch, key, files):
+    if not tel_batch:
+        return
+    receipt_path = layout.path(f".runtime/telomere/projection/{tel_batch}.json")
+    ensure_directory(receipt_path.parent)
+    durable_json(
+        receipt_path,
+        {
+            "schema": "cgat.telomere-projection.v1",
+            "batch": tel_batch,
+            "generation": key,
+            "auto_patch_sha256": files.get("auto", {}).get("sha256"),
+            "files": {mode: row["sha256"] for mode, row in files.items()},
+        },
+    )
 
 
 def publish_pair(root, lock, stages, patch, patch_sha):
@@ -121,58 +146,86 @@ def publish_pair(root, lock, stages, patch, patch_sha):
     path = layout.path("metadata/grt_final_path.json")
     if (baseline_receipt.get("state") != "committed" or _identity(path) != baseline_receipt["binding"]["final_path_sha256"]):
         raise PublicationError("project deliveries require a committed immutable LGZ baseline")
-    baseline = {"final_path_sha256": fingerprint(read_json(path)), "assembly_sha256": baseline_receipt["binding"]["assembly_sha256"]}
-    variants = {}
+    baseline = {
+        "final_path_sha256": fingerprint(read_json(path)),
+        "final_path_file_sha256": baseline_receipt["binding"]["final_path_sha256"],
+        "assembly_sha256": baseline_receipt["binding"]["assembly_sha256"],
+    }
+    if set(stages) != {"full", "light"}:
+        raise PublicationError("both project delivery stages are required")
+
+    gap_variants = {}
+    tel_versions = {}
+    tel_batch = None
     if patch is not None:
         if _identity(patch) != patch_sha or not patch_sha:
             raise PublicationError("project delivery automatic patch identity changed")
         with zipfile.ZipFile(patch) as archive:
-            patch_index = json.loads(archive.read(PATCH_INDEX))
-            if patch_index["baseline"] != baseline:
+            patch_index = json.loads(archive.read(PATCH_INDEX).decode("utf-8"))
+        version = patch_index.get("schema_version")
+        if version == 2:
+            descriptor = patch_index.get("descriptor") or {}
+            if descriptor.get("baseline") != baseline or generation_v2(descriptor) != patch_index.get("generation"):
+                raise PublicationError("automatic patch v2 belongs to another LGZ job or is corrupted")
+            key = patch_index["generation"]
+            gap_variants = descriptor.get("gap_variants") or {}
+            tel_versions = descriptor.get("tel_versions") or {}
+            tel_batch = (descriptor.get("attempts") or {}).get("tel", {}).get("batch_id")
+        elif version == 1:
+            v1_baseline = {"final_path_sha256": baseline["final_path_sha256"], "assembly_sha256": baseline["assembly_sha256"]}
+            if patch_index.get("baseline") != v1_baseline:
                 raise PublicationError("automatic patch belongs to another LGZ job")
-            variants = patch_index["variants"]
+            gap_variants = patch_index["variants"]
+            key = generation(v1_baseline, gap_variants)
+        else:
+            raise PublicationError(f"unsupported automatic patch schema_version: {version!r}")
     elif patch_sha is not None or prev and "auto" in prev["files"]:
         raise PublicationError("missing previously committed automatic patch")
-    key = generation(baseline, variants)
-    if set(stages) != {"full", "light"}:
-        raise PublicationError("both project delivery stages are required")
+    else:
+        app_base_sha = sha256_file(stages["full"] / FINAL_PATH)
+        key = generation_v2(baseline_only_descriptor(baseline, app_base_sha, _origin_descriptor(layout)))
+
     # Report timestamps do not make a new scientific generation. Baseline input/metadata
     # drift, however, cannot be silently adopted under the old immutable version.
-    inputs = {mode: fingerprint(inventory(stage)["files"]) for mode,stage in stages.items()}
+    inputs = {mode: fingerprint(inventory(stage)["files"]) for mode, stage in stages.items()}
     if prev and prev["inputs"] != inputs:
         raise PublicationError("LGZ delivery payload changed since this job was published")
     if prev and prev["generation"] == key:
         if patch_sha != prev["files"].get("auto", {}).get("sha256"):
             raise PublicationError("automatic patch bytes differ for a published generation")
+        _record_tel_projection(layout, tel_batch, key, prev["files"])
         return _rows(dest, prev)
+
     from server_source_identity import read_rows
-    reference_sources={row["reference_chr_name"]:sha256_file(layout.path(row["fasta_relpath"]))
-                       for row in read_rows(layout.path("metadata/reference_chr_locator.tsv"))}
+    reference_sources = {
+        row["reference_chr_name"]: sha256_file(layout.path(row["fasta_relpath"]))
+        for row in read_rows(layout.path("metadata/reference_chr_locator.tsv"))
+    }
     report, report_files, required = _final_report_files(layout.root)
     members = {f"{layout.root.name}/report/{p.relative_to(report).as_posix()}" for p in required}
     members.add(f"{layout.root.name}/{INDEX}")
     files = {}
-    with tempfile.TemporaryDirectory(dir=home,prefix="build-") as tmp:
+    with tempfile.TemporaryDirectory(dir=home, prefix="build-") as tmp:
         pending = Path(tmp)
         for mode in ("full", "light"):
             stage = stages[mode]
-            if stage.name != layout.root.name or (stage/VERSION_DIR).exists() or (stage/"report").exists():
+            if stage.name != layout.root.name or (stage / VERSION_DIR).exists() or (stage / "report").exists():
                 raise PublicationError("invalid LGZ staging for project publication")
             with tempfile.TemporaryDirectory(dir=pending) as scratch:
                 staged = Path(scratch) / layout.root.name
-                shutil.copytree(stage,staged,copy_function=os.link,symlinks=True)
-                manifest = project_payload(staged,mode,baseline,patch,patch_sha=patch_sha,reference_sources=reference_sources)
+                shutil.copytree(stage, staged, copy_function=os.link, symlinks=True)
+                manifest = project_payload(staged, mode, baseline, patch, patch_sha=patch_sha, reference_sources=reference_sources)
                 if manifest["generation"] != key:
                     raise PublicationError("Full and Light do not represent the same project generation")
-                _stage_final_report(layout.root,staged,report,report_files)
+                _stage_final_report(layout.root, staged, report, report_files)
                 archive = pending / names[mode]
-                create_archive(staged,archive,fmt,threads)
-                proof = _validate_delivery_archive(archive,members,fmt)
+                create_archive(staged, archive, fmt, threads)
+                proof = _validate_delivery_archive(archive, members, fmt)
                 files[mode] = {"file": names[mode], "size_bytes": archive.stat().st_size, "sha256": proof.sha256}
         if patch is not None:
-            os.link(patch,pending / names["auto"])
-            files["auto"] = {"file":names["auto"],"size_bytes":patch.stat().st_size,"sha256":patch_sha}
-        if {m: fingerprint(inventory(s)["files"]) for m,s in stages.items()} != inputs:
+            os.link(patch, pending / names["auto"])
+            files["auto"] = {"file": names["auto"], "size_bytes": patch.stat().st_size, "sha256": patch_sha}
+        if {m: fingerprint(inventory(s)["files"]) for m, s in stages.items()} != inputs:
             raise PublicationError("LGZ staging changed during project archive construction")
         for mode, row in files.items():
             file = pending / names[mode]
@@ -181,38 +234,50 @@ def publish_pair(root, lock, stages, patch, patch_sha):
             with file.open("rb") as stream:
                 os.fsync(stream.fileno())
         layout_and_lock(root, lock)
-        current = _recover(home,dest,names)
+        current = _recover(home, dest, names)
         if current != prev:
             raise PublicationError("project delivery changed during construction")
-        next_proof = {"schema":SCHEMA,"schema_version":1,"generation":key,"inputs":inputs,"files":files,
-                      "tools":{tool:{k:v[k] for k in ("run_id","light_manifest")} for tool,v in variants.items()}}
+        next_proof = {
+            "schema": SCHEMA,
+            "schema_version": 2,
+            "generation": key,
+            "inputs": inputs,
+            "files": files,
+            "tools": {tool: {k: v[k] for k in ("run_id", "light_manifest")} for tool, v in gap_variants.items()},
+            "tel_versions": {
+                vsha: {k: v[k] for k in ("tool", "original_key", "batch", "attempt")}
+                for vsha, v in tel_versions.items()
+            },
+            "tel_batch": tel_batch,
+        }
         txid = uuid.uuid4().hex
         backup = home / txid
         ensure_directory(backup)
-        for mode, row in prev.get("files",{}).items():
+        for mode, row in prev.get("files", {}).items():
             os.link(dest / row["file"], backup / mode)
-        sync_directories(backup,home)
-        durable_json(home / "publishing.json", {"id":txid,"old":prev,"new":next_proof})
+        sync_directories(backup, home)
+        durable_json(home / "publishing.json", {"id": txid, "old": prev, "new": next_proof})
         try:
             for mode in files:
                 target = dest / names[mode]
-                if mode in prev.get("files",{}):
+                if mode in prev.get("files", {}):
                     if _identity(target) != prev["files"][mode]["sha256"]:
                         raise PublicationError("project archive changed during replacement")
                     os.replace(pending / names[mode], target)
                 else:
                     os.link(pending / names[mode], target)
                 sync_directories(dest)
-            if any(_identity(dest / names[m]) != row["sha256"] for m,row in files.items()):
+            if any(_identity(dest / names[m]) != row["sha256"] for m, row in files.items()):
                 raise PublicationError("project delivery did not verify before commit")
-            durable_json(home / "committed.json",next_proof)
+            durable_json(home / "committed.json", next_proof)
         except Exception:
-            _recover(home,dest,names)
+            _recover(home, dest, names)
             raise
         (home / "publishing.json").unlink()
         sync_directories(home)
         shutil.rmtree(backup)
-        return _rows(dest,next_proof)
+        _record_tel_projection(layout, tel_batch, key, files)
+        return _rows(dest, next_proof)
 
 
 def publish_current(root, lock, *, runner_staging=False):
@@ -225,7 +290,7 @@ def publish_current(root, lock, *, runner_staging=False):
     patch_sha = publish_auto_patch(layout.root, lock)
     patch = patch_path(layout) if patch_sha else None
     if runner_staging:
-        stages = {mode:delivery_staging_path(layout.root,mode) for mode in ("full","light")}
+        stages = {mode: delivery_staging_path(layout.root, mode) for mode in ("full", "light")}
         rows = publish_pair(layout.root, lock, stages, patch, patch_sha)
         # These are exact private builder-owned trees, not the workspace or user archives.
         for stage in stages.values():
@@ -237,8 +302,8 @@ def publish_current(root, lock, *, runner_staging=False):
         return rows
     home = layout.path(HOME)
     ensure_directory(home)
-    with tempfile.TemporaryDirectory(prefix="projection-",dir=home) as tmp:
-        stages = {mode:Path(tmp)/mode/layout.root.name for mode in ("full","light")}
+    with tempfile.TemporaryDirectory(prefix="projection-", dir=home) as tmp:
+        stages = {mode: Path(tmp) / mode / layout.root.name for mode in ("full", "light")}
         build(layout.root, stages["full"], True, standalone_delivery=True)
         _derive_light(stages["full"], stages["light"], _pair_inventory(stages["full"]))
         return publish_pair(layout.root, lock, stages, patch, patch_sha)
@@ -247,28 +312,53 @@ def publish_current(root, lock, *, runner_staging=False):
 def publish_standalone(root):
     from run_all_runner import WorkspaceLock, new_run_id
     root = Path(root).resolve()
-    lock = WorkspaceLock(root,new_run_id())
+    lock = WorkspaceLock(root, new_run_id())
     lock.acquire()
     try:
-        return publish_current(root,lock)
+        return publish_current(root, lock)
     finally:
         lock.release()
 
 
-def tool_links(layout,tool,run_id,light_manifest):
-    """Resolve a whole-project pair only if this exact tool generation went into it."""
+def _committed_links(layout):
     home = layout.path(HOME)
     pointer = home / "committed.json"
     journal = home / "publishing.json"
     if journal.exists() or journal.is_symlink() or not pointer.exists():
-        return {}
+        return None, {}
     proof = read_json(pointer)
-    if proof.get("tools",{}).get(tool) != {"run_id":run_id,"light_manifest":light_manifest}:
-        return {}
-    names = _names(layout,archive_options(layout.root)[0])
-    hashes = _checked_receipt(proof,names)
+    names = _names(layout, archive_options(layout.root)[0])
+    hashes = _checked_receipt(proof, names)
     for mode in hashes:
         target = layout.path("07_delivery/" + names[mode])
         if target.is_symlink() or not target.is_file() or target.stat().st_size != proof["files"][mode]["size_bytes"]:
+            return None, {}
+    return proof, {m: "07_delivery/" + names[m] for m in hashes}
+
+
+def auto_delivery_links(layout):
+    """Return committed Full/Light/auto links, or {} while publishing is in progress."""
+    _, links = _committed_links(layout)
+    return links
+
+
+def tool_links(layout, tool, run_id, light_manifest):
+    """Resolve a whole-project pair only if this exact Gap tool generation went into it."""
+    proof, links = _committed_links(layout)
+    if not proof or proof.get("tools", {}).get(tool) != {"run_id": run_id, "light_manifest": light_manifest}:
+        return {}
+    return links
+
+
+def tel_links(layout, batch, version_sha=None):
+    """Resolve a whole-project pair only if this exact Tel batch/version went into it."""
+    proof, links = _committed_links(layout)
+    if not proof:
+        return {}
+    if version_sha is not None:
+        if version_sha not in (proof.get("tel_versions") or {}):
             return {}
-    return {m:"07_delivery/" + names[m] for m in hashes}
+        return links
+    if proof.get("tel_batch") != batch:
+        return {}
+    return links

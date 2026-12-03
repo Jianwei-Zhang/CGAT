@@ -73,8 +73,9 @@ def bounded_number(value, minimum, maximum, *, exclusive_min=False, exclusive_ma
     return True
 
 
-def check_tool_parameters(value):
-    if not isinstance(value, dict) or not set(value).issubset(set(TOOLS)):
+def check_tool_parameters(value, *, allow_tel_tools=False):
+    allowed_tools = set(TOOLS) | ({"teloclip", "telocomp"} if allow_tel_tools else set())
+    if not isinstance(value, dict) or not set(value).issubset(allowed_tools):
         raise ValueError("invalid tool_parameters section")
     degap = value.get("degap")
     if degap is not None:
@@ -148,6 +149,11 @@ def check_tool_parameters(value):
         if "minimap" in quartet and quartet["minimap"] not in QUARTET_MINIMAP_PRESETS:
             raise ValueError("invalid quartet minimap")
 
+    for tel_tool in ("teloclip", "telocomp"):
+        if tel_tool in value:
+            if not allow_tel_tools or not isinstance(value[tel_tool], dict) or value[tel_tool]:
+                raise ValueError(f"invalid {tel_tool} tool_parameters")
+
 
 def unique_keys(pairs):
     value = {}
@@ -178,14 +184,40 @@ def checked_plan(value, witness):
 
 
 def check_manifest(value):
-    from manual_snapshot import TASKS
-    snap = isinstance(value,dict) and value.get("schema") == TASKS
-    keys = {"schema", "export_id", "origin_fasta_sha256", "reads", "loci"} | ({"snapshot_sha256"} if snap else set())
-    if (not isinstance(value, dict) or not keys.issubset(value) or set(value) - (keys | {"tool_parameters"}) or (snap and not sha(value["snapshot_sha256"]))
-            or value["schema"] not in {SCHEMA,TASKS} or not sha(value["export_id"]) or not sha(value["origin_fasta_sha256"])):
+    from manual_snapshot import SNAPSHOT_TASK_SCHEMAS, TASKS_V3
+    from refinement_policy import family_for_kind, known_policies, validate_tool_list
+
+    if not isinstance(value, dict):
         raise ValueError("not a supported project refinement task manifest")
+    schema = value.get("schema")
+    if schema not in ({SCHEMA} | SNAPSHOT_TASK_SCHEMAS):
+        raise ValueError("not a supported project refinement task manifest")
+    snap = schema in SNAPSHOT_TASK_SCHEMAS
+    is_v3 = schema == TASKS_V3
+    keys = {"schema", "export_id", "origin_fasta_sha256", "reads", "loci"}
+    optional = {"tool_parameters"}
+    if snap:
+        keys.add("snapshot_sha256")
+    if is_v3:
+        keys.add("policy_id")
+        optional |= {"origin", "settings_id", "recipe_ids"}
+    if (not keys.issubset(value) or set(value) - (keys | optional)
+            or (snap and not sha(value["snapshot_sha256"]))
+            or not sha(value["export_id"]) or not sha(value["origin_fasta_sha256"])):
+        raise ValueError("not a supported project refinement task manifest")
+    policy_id = None
+    if is_v3:
+        policy_id = value["policy_id"]
+        if not isinstance(policy_id, str) or policy_id not in known_policies():
+            raise ValueError("unsupported manual refinement policy_id")
+        if "origin" in value and not isinstance(value["origin"], dict):
+            raise ValueError("invalid v3 origin binding")
+        if "settings_id" in value and value["settings_id"] is not None and not text(value["settings_id"]):
+            raise ValueError("invalid v3 settings_id")
+        if "recipe_ids" in value and value["recipe_ids"] is not None and not isinstance(value["recipe_ids"], dict):
+            raise ValueError("invalid v3 recipe_ids")
     if "tool_parameters" in value:
-        check_tool_parameters(value["tool_parameters"])
+        check_tool_parameters(value["tool_parameters"], allow_tel_tools=is_v3)
     reads, used = value["reads"], set()
     if not isinstance(reads, dict) or set(reads) != {"hifi", "ont"}:
         raise ValueError("invalid reads groups")
@@ -202,8 +234,8 @@ def check_manifest(value):
     if not isinstance(value["loci"], list) or not value["loci"]:
         raise ValueError("no refinement loci")
     for locus in value["loci"]:
-        keys = {"id", "chr", "kind", "target", "tools", "witnesses", "seed_plans"}
-        if not isinstance(locus, dict) or not keys.issubset(locus) or locus["kind"] not in ("gap", "tel_left", "tel_right"):
+        lkeys = {"id", "chr", "kind", "target", "tools", "witnesses", "seed_plans"}
+        if not isinstance(locus, dict) or not lkeys.issubset(locus) or locus["kind"] not in ("gap", "tel_left", "tel_right"):
             raise ValueError("invalid refinement locus")
         kind = locus["kind"]
         identity = json.dumps([locus["chr"], kind, locus["target"]], ensure_ascii=False, separators=(",", ":"))
@@ -212,9 +244,13 @@ def check_manifest(value):
             raise ValueError("invalid or duplicate locus identity")
         ids.add(locus["id"])
         tools = locus["tools"]
-        if (not isinstance(tools, list) or not tools or tools != [tool for tool in TOOLS if tool in tools]
-                or (kind != "gap" and tools != ["degap"])):
-            raise ValueError("invalid or duplicate locus tool")
+        if is_v3:
+            family = family_for_kind(kind)
+            validate_tool_list(family, tools, policy_id=policy_id, allow_alias=False, require_order=True)
+        else:
+            if (not isinstance(tools, list) or not tools or tools != [tool for tool in TOOLS if tool in tools]
+                    or (kind != "gap" and tools != ["degap"])):
+                raise ValueError("invalid or duplicate locus tool")
         witnesses, plans = locus["witnesses"], locus["seed_plans"]
         labels = {"seqleft", "seqright"} if kind == "gap" else {"endpoint"}
         if (not isinstance(witnesses, dict) or not isinstance(plans, dict) or set(plans) != labels
@@ -227,14 +263,14 @@ def check_manifest(value):
                 raise ValueError("invalid contig witness")
             assembly = set(w) == common | {"assembly_ctg_id"} and positive(w["assembly_ctg_id"])
             source = set(w) == common | {"dataset", "contig"} and all(text(w[key]) for key in ("dataset", "contig"))
-            extra = snap and (set(w)==common|{"patch_sha256"} or set(w)==common|{"reference","member_start","member_end"})
+            extra = snap and (set(w) == common | {"patch_sha256"} or set(w) == common | {"reference", "member_start", "member_end"})
             if (not (assembly or source or extra) or w["kind"] != "ctg" or not text(w["segment_id"])
                     or not all(positive(w[key]) for key in ("start", "end"))):
                 raise ValueError("invalid contig witness")
             checked_plan(plans[label], w)
             if extra or (source and snap):
                 from manual_snapshot import check_witness
-                check_witness(w,plans[label])
+                check_witness(w, plans[label])
             if source and not snap:
                 members = plans[label]["members"]
                 if (len(members) != 1 or members[0]["dataset"] != w["dataset"] or members[0]["name"] != w["contig"]
@@ -242,13 +278,18 @@ def check_manifest(value):
                     raise ValueError("seed plan does not match the source witness")
         if kind == "gap":
             size = locus.get("gap_bp")
-            if (set(locus) != keys | {"gap_bp"} or not positive(size) or size > MAX_GAP_BP
+            if (set(locus) != lkeys | {"gap_bp"} or not positive(size) or size > MAX_GAP_BP
                     or witnesses["target"] != {"segment_id": locus["target"], "kind": "gap", "gap_bp": size}
                     or len({witnesses[name]["segment_id"] for name in labels} | {locus["target"]}) != 3):
                 raise ValueError("invalid original N run or duplicated Gap witness")
-        elif (set(locus) != keys | {"motif"} or not isinstance(locus["motif"], str)
-              or not re.fullmatch(r"[ACGT]+", locus["motif"]) or witnesses["endpoint"]["segment_id"] != locus["target"]):
-            raise ValueError("invalid terminal witness or motif")
+        else:
+            allowed_tel_keys = lkeys | {"motif"} | ({"rule_id"} if is_v3 else set())
+            if (not (lkeys | {"motif"}).issubset(locus) or set(locus) - allowed_tel_keys
+                    or not isinstance(locus["motif"], str)
+                    or not re.fullmatch(r"[ACGT]+", locus["motif"])
+                    or ("rule_id" in locus and locus["rule_id"] is not None and not text(locus["rule_id"]))
+                    or witnesses["endpoint"]["segment_id"] != locus["target"]):
+                raise ValueError("invalid terminal witness or motif")
 
 
 def _read_task_archive(archive):
@@ -311,10 +352,18 @@ def check_origin(layout, expected):
     if layout.project_delivery:
         from refinement_commit import committed_final_history
         for tool in TOOLS:
-            for home, files in committed_final_history(layout,tool):
+            for home, files in committed_final_history(layout, tool):
                 fasta = home / "assembly.fa"
                 if files.get("assembly.fa") == expected and fasta.is_file() and not fasta.is_symlink() and digest(fasta) == expected:
                     return tool
+        if layout.path(".runtime/telomere/current.json").exists():
+            from telomere_catalog import current as current_tel
+            tel_state = current_tel(layout)
+            for key, pub in (tel_state.get("publications") or {}).items():
+                if pub.get("inventory", {}).get("files", {}).get("assembly.fa") == expected:
+                    direct = layout.path(f"05_final/{layout.result_prefix}.{key}.fa")
+                    if direct.is_file() and not direct.is_symlink() and digest(direct) == expected:
+                        return key
     raise ValueError("task batch does not match the Server workspace's LGZ or committed refined origin")
 
 
@@ -414,6 +463,13 @@ def prepare_batch(root, archive, *, run=False, reads_override=None, threads=None
             from job_final_catalog import _read_catalog
             if not layout.project_delivery: raise ValueError("this manual snapshot requires a Server job with project deliveries")
             _read_catalog(layout,recover=True)  # A complete manual delivery cannot be appended before the baseline exists.
+            if value.get("origin") is not None:
+                from project_auto_patch import _origin_descriptor
+                ws_origin = _origin_descriptor(layout)
+                req_origin = value["origin"]
+                for k in ("mode", "backbone_mode", "reference_mode", "backbone_entry"):
+                    if k in req_origin and req_origin[k] != ws_origin.get(k):
+                        raise ValueError("manual task origin binding does not match this Server workspace")
         origin = check_origin(layout, value["origin_fasta_sha256"])
         directory = (layout.path(f"08_refinement_jobs/02_manual/{batch}/01_inputs") if layout.version == 2
                      else layout.path(f".run_all/manual_refinement/{batch}/01_inputs"))
@@ -474,7 +530,7 @@ def main():
         else:
             area = ".prepare_lib"
         tools = root / area / "tools"
-        for name in ("workspace_layout.py", "refine.py", "refine_run.py", "refine_report.py", "render_manual_report.py", "render_refinement_report.py", "manual_snapshot.py", "manual_genome.py"):
+        for name in ("workspace_layout.py", "refine.py", "refine_run.py", "refine_report.py", "render_manual_report.py", "render_refinement_report.py", "manual_snapshot.py", "manual_genome.py", "refinement_policy.py", "manual_telomere.py"):
             source = tools / name
             if (source.is_symlink() or not source.is_file()
                     or any(parent.is_symlink() for parent in source.parents if parent.is_relative_to(root))):

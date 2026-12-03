@@ -9,8 +9,9 @@ import re
 import tempfile
 from zipfile import ZipFile
 
-from manual_snapshot import Sources, read_saved, RESULTS, DNA
+from manual_snapshot import Sources, read_saved, RESULTS, RESULTS_V3, TASKS_V3, DNA
 from refinement_commit import read_json
+from refinement_policy import family_for_kind, policy_order
 from refinement_tools import fingerprint
 from run_orchestration import sha256_file as digest
 from workspace_migration import durable_json, ensure_directory, rename_synced, sync_directories
@@ -27,20 +28,41 @@ def names(layout,batch):
             "patch":manual_patch_path(layout,batch)}
 
 
-def winners(manifest,rows):
-    lookup={(r["locus_id"],r["tool"]):r for r in rows}
-    if len(lookup)!=len(rows): raise ValueError("duplicate manual task result")
-    selected={}
+def winners(manifest, rows):
+    lookup = {(r["locus_id"], r["tool"]): r for r in rows}
+    if len(lookup) != len(rows):
+        raise ValueError("duplicate manual task result")
+    is_v3 = manifest.get("schema") == TASKS_V3
+    policy_id = manifest.get("policy_id") if is_v3 else None
+    selected = {}
     for locus in manifest["loci"]:
-        lid=locus["id"]; selected[lid]=None
-        eligible="closed" if locus["kind"]=="gap" else "extended"
-        for tool in PRIORITY:
-            if tool not in locus["tools"]: continue
-            row=lookup.pop((lid,tool))
-            if row["status"]==eligible:
-                if not row.get("patch"): raise ValueError("successful task is missing its admitted patch")
-                if selected[lid] is None: selected[lid]=row
-    if lookup: raise ValueError("manual result does not belong to an exported task")
+        lid = locus["id"]
+        selected[lid] = None
+        kind = locus["kind"]
+        family = family_for_kind(kind)
+        eligible = "closed" if kind == "gap" else "extended"
+        expected_op = {"gap": "replace_gap", "tel_left": "prepend_tel", "tel_right": "append_tel"}[kind]
+        order = policy_order(family, policy_id) if is_v3 else (PRIORITY if family == "gap" else ("degap",))
+        for tool in order:
+            if tool not in locus["tools"]:
+                continue
+            if (lid, tool) not in lookup:
+                raise ValueError("missing manual task result")
+            row = lookup.pop((lid, tool))
+            if is_v3 and row.get("family") not in (None, family):
+                raise ValueError("manual result family mismatch")
+            if row["status"] == eligible:
+                patch = row.get("patch")
+                if not patch:
+                    raise ValueError("successful task is missing its admitted patch")
+                if patch.get("operation") != expected_op:
+                    raise ValueError("admitted patch operation does not match locus kind")
+                if kind != "gap" and (type(patch.get("length")) is not int or patch["length"] <= 0):
+                    raise ValueError("admitted telomere patch requires positive length")
+                if selected[lid] is None:
+                    selected[lid] = row
+    if lookup:
+        raise ValueError("manual result does not belong to an exported task")
     return selected
 
 
@@ -61,9 +83,16 @@ class Record:
         return {"length":self.size,"sha256":self.hash.hexdigest()}
 
 
-def patch_bytes(row,patches):
-    p=row["patch"]; data=patches[p["path"]].read_bytes()
-    if len(data)!=p["length"] or hashlib.sha256(data).hexdigest()!=p["sha256"] or DNA.search(data) or b"N" in data:
+def patch_bytes(row, patches, *, allow_empty=True):
+    p = row["patch"]
+    data = patches[p["path"]].read_bytes()
+    if (
+        len(data) != p["length"]
+        or (not allow_empty and len(data) == 0)
+        or hashlib.sha256(data).hexdigest() != p["sha256"]
+        or DNA.search(data)
+        or b"N" in data
+    ):
         raise ValueError("chosen patch no longer contains the admitted closed sequence")
     return data
 
@@ -85,7 +114,7 @@ def assemble(layout,batch_dir,manifest,rows,patches,stage):
                     for block in src.blocks(part): out.add(block)
                     continue
                 # Check the same frozen original even when both ends of one contig extend.
-                if "tel_left" in changes: out.add(patch_bytes(changes["tel_left"],patches))
+                if "tel_left" in changes: out.add(patch_bytes(changes["tel_left"], patches, allow_empty=False))
                 old=hashlib.sha256(); size=0
                 for block in src.blocks(part):
                     old.update(block);size+=len(block)
@@ -96,7 +125,7 @@ def assemble(layout,batch_dir,manifest,rows,patches,stage):
                             or p["original_length"]!=size or p["original_sha256"]!=old.hexdigest()):
                         raise ValueError("admitted patch disagrees with the frozen original interval")
                 for kind in ("gap","tel_right"):
-                    if kind in changes: out.add(patch_bytes(changes[kind],patches))
+                    if kind in changes: out.add(patch_bytes(changes[kind], patches, allow_empty=(kind == "gap")))
             stats[chr]=out.finish()
         src.check();stream.flush();os.fsync(stream.fileno())
     if by_target: raise ValueError("manual edit targets are missing from exported assembly")
@@ -155,9 +184,12 @@ def publish(layout,batch_dir,batch,manifest,rows,patches,reads):
         stage=Path(temp)/"stage";stage.mkdir()
         selected,stats=assemble(layout,batch_dir,manifest,rows,patches,stage)
         fasta_sha=digest(stage/"fasta")
+        is_v3 = manifest["schema"] == TASKS_V3
+        result_schema = RESULTS_V3 if is_v3 else RESULTS
+        policy_extra = {"policy_id": manifest["policy_id"]} if is_v3 else {}
         outcome={"snapshot_sha256":manifest["snapshot_sha256"],"genome_sha256":fasta_sha,"selected":selected}
-        data={"schema":RESULTS,"batch_sha256":batch,"results":rows,"assembly":outcome}
-        durable_json(stage/"details",{"schema":"cgat.manual-genome-selection.v1","batch_sha256":batch,"origin_fasta_sha256":manifest["origin_fasta_sha256"],**outcome,"chromosomes":stats})
+        data={"schema":result_schema,**policy_extra,"batch_sha256":batch,"results":rows,"assembly":outcome}
+        durable_json(stage/"details",{"schema":"cgat.manual-genome-selection.v1",**policy_extra,"batch_sha256":batch,"origin_fasta_sha256":manifest["origin_fasta_sha256"],**outcome,"chromosomes":stats})
         write_result_zip(stage/"patch",data,rows,patches)
         st=(stage/"fasta").stat()
         durable_json(stage/"prepared.json",{"fasta_stat":[st.st_size,st.st_mtime_ns],"schema":SCHEMA,"batch":batch,"snapshot_sha256":manifest["snapshot_sha256"],

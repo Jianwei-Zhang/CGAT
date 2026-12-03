@@ -14,15 +14,20 @@ from refinement_commit import layout_and_lock, inventory
 from refinement_tools import fingerprint
 from run_orchestration import sha256_file
 from workspace_migration import durable_json
+from telomere_anchor import (
+    build_portable_tel_artifacts,
+    certify_parent_anchors,
+    compute_coupled_end_matrix,
+)
 from telomere_config import HOME, canonical_tool
 from telomere_baseline import resolve, census, scan
 from telomere_admission import admit
 from telomere_catalog import current, valid_key, catalog_rows
 from telomere_commit import Transaction, identity, recover
-from telomere_delivery import build
 from telomere_path import Genome, write_assembly
 from telomere_recipes import execute
 from telomere_report import end_rows, table, write, overlay
+from refinement_policy import canonical_utf8_json
 
 
 def materialize(directory, patch, parent, lineage, key, accepted, decisions, rules, rows, recipe, attempt):
@@ -90,6 +95,7 @@ def materialize(directory, patch, parent, lineage, key, accepted, decisions, rul
             status="extended" if accepted else "unchanged_from_parent",
         ),
     )
+    return desc
 
 
 def run(layout, lock, request, threads, *, integrated=True):
@@ -121,6 +127,8 @@ def run(layout, lock, request, threads, *, integrated=True):
         lineage.update(origin(layout.root))
     base = lineage["parent_id"]
     variants = {}
+    variant_meta = {}
+    accepted_by_tool = {}
     tools = {}
     all_rows = []
     progress.parent.mkdir(parents=True, exist_ok=True)
@@ -171,7 +179,7 @@ def run(layout, lock, request, threads, *, integrated=True):
                         f"04_refinement/automatic/telomere/{base}/{tool}/04_accepted/{attempt}/patches.fa"
                     )
                     rows = end_rows(batch, lineage, tool, counts, native_status, decisions)
-                    materialize(
+                    desc = materialize(
                         final, patch, parent, lineage, key, accepted, decisions, rules, rows, recipe, attempt
                     )
                     durable_json(
@@ -186,6 +194,8 @@ def run(layout, lock, request, threads, *, integrated=True):
                         ),
                     )
                     variants[key] = (final, patch)
+                    accepted_by_tool[tool] = dict(accepted)
+                    variant_meta[key] = (tool, attempt, decisions, desc, recipe, native_status, patch)
                     record.update(status="published", accepted=len(accepted))
             except Exception as e:
                 # No raw path, molecule ID or native command in the portable failure reason.
@@ -216,19 +226,61 @@ def run(layout, lock, request, threads, *, integrated=True):
             durable_json(report / "backbone_entry.json", entry(layout.root))
             for key,(directory,_) in variants.items():
                 measure(layout.root, directory/"assembly.fa", key, output=report/(key+".comparison.json"), threads=threads)
-        collection = f"07_delivery/{layout.result_prefix}.telomere.{batch}.zip"
-        archive = temp / "collection.zip"
-        build(archive, parent_dir, variants, report, lineage)
+        coupled_matrix = compute_coupled_end_matrix(parent, accepted_by_tool, counts["before"], rules)
+        anchor_cert = certify_parent_anchors(parent_dir, parent, lineage, coupled_end_matrix=coupled_matrix)
         tx = Transaction(layout, lock, batch)
         report_rel = "06_report/04_telomere/" + batch
         tx.add(report_rel, report)
-        archive_sha = sha256_file(archive)
-        tx.add(collection, archive)
+        immutable_variants = {}
         for key, (final, patch) in variants.items():
             inv = inventory(final)
             rel = "05_final/details/telomere/" + key
             name = layout.result_prefix + "." + key + ".fa"
             sha = inv["files"]["assembly.fa"]
+            tool_name, attempt_id, decisions_map, desc_map, recipe_map, n_status, patch_file = variant_meta[key]
+            patch_sha = sha256_file(patch_file) if desc_map else None
+            portable = build_portable_tel_artifacts(
+                key=key,
+                tool=tool_name,
+                batch=batch,
+                attempt=attempt_id,
+                lineage=lineage,
+                parent_genome=parent,
+                decisions=decisions_map,
+                additions_desc=desc_map,
+                rules=rules,
+                recipe=recipe_map,
+                native_status=n_status,
+                server_provenance_sha256=inv["files"]["provenance.json"],
+                output_fasta_sha256=sha,
+                patch_fasta_sha256=patch_sha,
+                anchor_certificate=anchor_cert,
+            )
+            imm_stage = temp / ("imm-" + key)
+            imm_stage.mkdir()
+            (imm_stage / "portable_version.json").write_bytes(canonical_utf8_json(portable["version_object"]))
+            (imm_stage / "candidate_rows.json").write_bytes(canonical_utf8_json(portable["candidate_rows"]))
+            if portable["anchor_certificate"] is not None:
+                (imm_stage / "anchor_certificate.json").write_bytes(
+                    canonical_utf8_json(portable["anchor_certificate"])
+                )
+            for fname in ("provenance.json", "final_path.json", "sources.tsv", "ends.tsv"):
+                os.link(final / fname, imm_stage / fname)
+            if patch_sha is not None:
+                os.link(patch_file, imm_stage / "patches.fa")
+            imm_inv = inventory(imm_stage)
+            imm_rel = f"{HOME}/publications/{batch}/{key}"
+            tx.add(imm_rel, imm_stage)
+            immutable_variants[key] = dict(
+                tool=tool_name,
+                attempt=attempt_id,
+                dir=imm_rel,
+                inventory=imm_inv,
+                patch_rel=(imm_rel + "/patches.fa") if patch_sha is not None else None,
+                patch_sha256=patch_sha,
+                has_anchor_certificate=portable["anchor_certificate"] is not None,
+                output_fasta_sha256=sha,
+            )
             prior = published.get(key)
             expected = prior["inventory"] if prior else None
             _inspect_entry(layout, name, sha, final / "assembly.fa")
@@ -240,7 +292,17 @@ def run(layout, lock, request, threads, *, integrated=True):
             staged = temp / (key + ".owner")
             durable_json(staged, {"next": sha})
             tx.add(owner, staged, identity(layout.path(owner)))
-            pub = dict(transaction=batch, inventory=inv, parent=lineage)
+            pub = dict(
+                transaction=batch,
+                attempt=attempt_id,
+                tool=tool_name,
+                inventory=inv,
+                parent=lineage,
+                immutable_dir=imm_rel,
+                immutable_inventory=imm_inv,
+                patch_sha256=patch_sha,
+                has_anchor_certificate=portable["anchor_certificate"] is not None,
+            )
             private = f"{HOME}/publication/{key}.json"
             previous = layout.path(private)
             if prior and json.loads(previous.read_bytes()) != prior:
@@ -283,7 +345,7 @@ def run(layout, lock, request, threads, *, integrated=True):
             raise ValueError("telomere block changed gap overview")
         tx.add("06_report/report.html", staged, identity(overview))
         proof = dict(
-            schema="cgat.telomere-batch.v1",
+            schema="cgat.telomere-batch.v2",
             batch=batch,
             request_sha256=rid,
             run_id=run_id,
@@ -291,8 +353,10 @@ def run(layout, lock, request, threads, *, integrated=True):
             seal=seal,
             report=report_rel,
             report_files=tx.entries[0]["next"],
-            collection=collection,
-            archive_sha256=archive_sha,
+            collection=None,
+            archive_sha256=None,
+            anchor_certified=anchor_cert is not None,
+            immutable_variants=immutable_variants,
             catalog=catalog,
             publications=published,
             tools=tools,
@@ -326,5 +390,19 @@ def run(layout, lock, request, threads, *, integrated=True):
                 request_sha256=rid,
             ),
         )
-        print("[TELOMERE]", base, collection, flush=True)
+        # Standalone Tel updates the unified project delivery under the existing lock
+        # (never acquiring a second WorkspaceLock). Integrated runs publish at final delivery.
+        if not integrated and layout.project_delivery and anchor_cert is not None:
+            baseline_receipt = layout.path(".runtime/refinement/lgz_baseline.json")
+            report_dir = layout.path("report")
+            if (
+                baseline_receipt.is_file()
+                and (report_dir / "manifest.json").is_file()
+                and (report_dir / "report.html").is_file()
+                and (report_dir / "render_report.py").is_file()
+            ):
+                from project_delivery_publish import publish_current
+
+                publish_current(layout.root, lock)
+        print("[TELOMERE]", base, report_rel, flush=True)
         return code

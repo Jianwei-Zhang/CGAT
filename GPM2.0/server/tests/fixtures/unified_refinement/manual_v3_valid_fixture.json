@@ -1,0 +1,356 @@
+{
+  "snapshot": {
+    "schema": "cgat.manual-assembly-snapshot.v1",
+    "origin_fasta_sha256": "99b1559b021d8837a3289c12fc9253a88beed25273cb72aaff9dbf7aaaa5ba18",
+    "objects": {
+      "b28b7e7e6b70661dfee15d5290c4bca097ca145f721c4fbc4de73ad1d1660b8b": 8,
+      "bf18f66fe5d8a7864459083710c7fc316033310a36c33830dabe0cb30aec42e5": 8
+    },
+    "chromosomes": [
+      {
+        "chr": "染色体.1",
+        "segments": [
+          {
+            "witness": {
+              "segment_id": "ctg-left",
+              "kind": "ctg",
+              "dataset": "App-assembly",
+              "contig": "ctg-left",
+              "start": 1,
+              "end": 8
+            },
+            "plan": {
+              "start": 1,
+              "end": 8,
+              "members": [
+                {
+                  "dataset": "App-assembly",
+                  "name": "ctg-left",
+                  "length": 8,
+                  "start": 1,
+                  "end": 8,
+                  "fasta_sha256": null,
+                  "interval_sha256": "b28b7e7e6b70661dfee15d5290c4bca097ca145f721c4fbc4de73ad1d1660b8b"
+                }
+              ]
+            }
+          },
+          {
+            "witness": {
+              "segment_id": "gap-1",
+              "kind": "gap",
+              "gap_bp": 10
+            },
+            "plan": null
+          },
+          {
+            "witness": {
+              "segment_id": "ctg-right",
+              "kind": "ctg",
+              "dataset": "App-assembly",
+              "contig": "ctg-right",
+              "start": 8,
+              "end": 1
+            },
+            "plan": {
+              "start": 8,
+              "end": 1,
+              "members": [
+                {
+                  "dataset": "App-assembly",
+                  "name": "ctg-right",
+                  "length": 8,
+                  "start": 1,
+                  "end": 8,
+                  "fasta_sha256": null,
+                  "interval_sha256": "bf18f66fe5d8a7864459083710c7fc316033310a36c33830dabe0cb30aec42e5"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "tasks": {
+    "schema": "cgat.app-refinement-tasks.v3",
+    "policy_id": "locus-priority-v2",
+    "export_id": "d51da8b622ae3bb1a85bfaca1c95969409ee1ff8cd550e43f0b70aa590a1fdcb",
+    "origin_fasta_sha256": "99b1559b021d8837a3289c12fc9253a88beed25273cb72aaff9dbf7aaaa5ba18",
+    "snapshot_sha256": "40c3c0544a623534335a116204dffd37016b6d34c86c7313ad148eec1d75f0f9",
+    "reads": {
+      "hifi": [],
+      "ont": []
+    },
+    "loci": [
+      {
+        "id": "8aa4029e758dc371e007f86e5df036a7bd53d6a8b49393f40adc0139145e5dd0",
+        "chr": "染色体.1",
+        "kind": "gap",
+        "target": "gap-1",
+        "gap_bp": 10,
+        "tools": [
+          "degap",
+          "tgsgapcloser",
+          "quartet",
+          "lrgapcloser"
+        ],
+        "witnesses": {
+          "seqleft": {
+            "segment_id": "ctg-left",
+            "kind": "ctg",
+            "dataset": "App-assembly",
+            "contig": "ctg-left",
+            "start": 1,
+            "end": 8
+          },
+          "target": {
+            "segment_id": "gap-1",
+            "kind": "gap",
+            "gap_bp": 10
+          },
+          "seqright": {
+            "segment_id": "ctg-right",
+            "kind": "ctg",
+            "dataset": "App-assembly",
+            "contig": "ctg-right",
+            "start": 8,
+            "end": 1
+          }
+        },
+        "seed_plans": {
+          "seqleft": {
+            "start": 1,
+            "end": 8,
+            "members": [
+              {
+                "dataset": "App-assembly",
+                "name": "ctg-left",
+                "length": 8,
+                "start": 1,
+                "end": 8,
+                "fasta_sha256": null,
+                "interval_sha256": "b28b7e7e6b70661dfee15d5290c4bca097ca145f721c4fbc4de73ad1d1660b8b"
+              }
+            ]
+          },
+          "seqright": {
+            "start": 8,
+            "end": 1,
+            "members": [
+              {
+                "dataset": "App-assembly",
+                "name": "ctg-right",
+                "length": 8,
+                "start": 1,
+                "end": 8,
+                "fasta_sha256": null,
+                "interval_sha256": "bf18f66fe5d8a7864459083710c7fc316033310a36c33830dabe0cb30aec42e5"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "d3619a384ec00a7bf34d6ac53fece276484be4b12b375a6420766c23def3e38a",
+        "chr": "染色体.1",
+        "kind": "tel_left",
+        "target": "ctg-left",
+        "motif": "CCCTAA",
+        "tools": [
+          "degap",
+          "teloclip",
+          "telocomp"
+        ],
+        "witnesses": {
+          "endpoint": {
+            "segment_id": "ctg-left",
+            "kind": "ctg",
+            "dataset": "App-assembly",
+            "contig": "ctg-left",
+            "start": 1,
+            "end": 8
+          }
+        },
+        "seed_plans": {
+          "endpoint": {
+            "start": 1,
+            "end": 8,
+            "members": [
+              {
+                "dataset": "App-assembly",
+                "name": "ctg-left",
+                "length": 8,
+                "start": 1,
+                "end": 8,
+                "fasta_sha256": null,
+                "interval_sha256": "b28b7e7e6b70661dfee15d5290c4bca097ca145f721c4fbc4de73ad1d1660b8b"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "3192a1efb550a0e13e3aed67e1be267e38a808cb1aeb59e060c9447a4153d119",
+        "chr": "染色体.1",
+        "kind": "tel_right",
+        "target": "ctg-right",
+        "motif": "TTAGGG",
+        "tools": [
+          "teloclip",
+          "telocomp"
+        ],
+        "witnesses": {
+          "endpoint": {
+            "segment_id": "ctg-right",
+            "kind": "ctg",
+            "dataset": "App-assembly",
+            "contig": "ctg-right",
+            "start": 8,
+            "end": 1
+          }
+        },
+        "seed_plans": {
+          "endpoint": {
+            "start": 8,
+            "end": 1,
+            "members": [
+              {
+                "dataset": "App-assembly",
+                "name": "ctg-right",
+                "length": 8,
+                "start": 1,
+                "end": 8,
+                "fasta_sha256": null,
+                "interval_sha256": "bf18f66fe5d8a7864459083710c7fc316033310a36c33830dabe0cb30aec42e5"
+              }
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "results": {
+    "schema": "cgat.app-refinement-results.v3",
+    "policy_id": "locus-priority-v2",
+    "batch_sha256": "85625c8d8330f94af9952db1f281adb663c497749d2a78c336dfebb5a222c539",
+    "results": [
+      {
+        "locus_id": "8aa4029e758dc371e007f86e5df036a7bd53d6a8b49393f40adc0139145e5dd0",
+        "family": "gap",
+        "tool": "degap",
+        "status": "no_candidate",
+        "reason": "original_gap_unchanged",
+        "patch": null
+      },
+      {
+        "locus_id": "8aa4029e758dc371e007f86e5df036a7bd53d6a8b49393f40adc0139145e5dd0",
+        "family": "gap",
+        "tool": "tgsgapcloser",
+        "status": "closed",
+        "reason": null,
+        "patch": {
+          "operation": "replace_gap",
+          "original_length": 10,
+          "original_sha256": "b76ac919aadfed281b69d8b9ec86aa1b0c3a0cd45b654a9ceee8b951d69c0bc7",
+          "path": "patches/a271161b5f1667f3ce3c3969761c6c65e1974a6e907cc42b1b7e5a772efa30b8.seq",
+          "length": 6,
+          "sha256": "a271161b5f1667f3ce3c3969761c6c65e1974a6e907cc42b1b7e5a772efa30b8"
+        }
+      },
+      {
+        "locus_id": "8aa4029e758dc371e007f86e5df036a7bd53d6a8b49393f40adc0139145e5dd0",
+        "family": "gap",
+        "tool": "quartet",
+        "status": "no_candidate",
+        "reason": "original_gap_unchanged",
+        "patch": null
+      },
+      {
+        "locus_id": "8aa4029e758dc371e007f86e5df036a7bd53d6a8b49393f40adc0139145e5dd0",
+        "family": "gap",
+        "tool": "lrgapcloser",
+        "status": "closed",
+        "reason": null,
+        "patch": {
+          "operation": "replace_gap",
+          "original_length": 10,
+          "original_sha256": "b76ac919aadfed281b69d8b9ec86aa1b0c3a0cd45b654a9ceee8b951d69c0bc7",
+          "path": "patches/a271161b5f1667f3ce3c3969761c6c65e1974a6e907cc42b1b7e5a772efa30b8.seq",
+          "length": 6,
+          "sha256": "a271161b5f1667f3ce3c3969761c6c65e1974a6e907cc42b1b7e5a772efa30b8"
+        }
+      },
+      {
+        "locus_id": "d3619a384ec00a7bf34d6ac53fece276484be4b12b375a6420766c23def3e38a",
+        "family": "tel",
+        "tool": "degap",
+        "status": "extended",
+        "reason": null,
+        "patch": {
+          "operation": "prepend_tel",
+          "original_length": 8,
+          "original_sha256": "b28b7e7e6b70661dfee15d5290c4bca097ca145f721c4fbc4de73ad1d1660b8b",
+          "path": "patches/88b283ccf1c115fdb3628d92a351f02de64a995fbd4e2427c44cace270bb2f61.seq",
+          "length": 24,
+          "sha256": "88b283ccf1c115fdb3628d92a351f02de64a995fbd4e2427c44cace270bb2f61"
+        }
+      },
+      {
+        "locus_id": "d3619a384ec00a7bf34d6ac53fece276484be4b12b375a6420766c23def3e38a",
+        "family": "tel",
+        "tool": "teloclip",
+        "status": "rejected",
+        "reason": "no_new_terminal_signal",
+        "patch": null
+      },
+      {
+        "locus_id": "d3619a384ec00a7bf34d6ac53fece276484be4b12b375a6420766c23def3e38a",
+        "family": "tel",
+        "tool": "telocomp",
+        "status": "no_candidate",
+        "reason": "no_candidate",
+        "patch": null
+      },
+      {
+        "locus_id": "3192a1efb550a0e13e3aed67e1be267e38a808cb1aeb59e060c9447a4153d119",
+        "family": "tel",
+        "tool": "teloclip",
+        "status": "extended",
+        "reason": null,
+        "patch": {
+          "operation": "append_tel",
+          "original_length": 8,
+          "original_sha256": "bf18f66fe5d8a7864459083710c7fc316033310a36c33830dabe0cb30aec42e5",
+          "path": "patches/c8d76de0cf369866c360e6dcd8d0b503c5510c0db08dfe210a9e006f77cc9a3b.seq",
+          "length": 24,
+          "sha256": "c8d76de0cf369866c360e6dcd8d0b503c5510c0db08dfe210a9e006f77cc9a3b"
+        }
+      },
+      {
+        "locus_id": "3192a1efb550a0e13e3aed67e1be267e38a808cb1aeb59e060c9447a4153d119",
+        "family": "tel",
+        "tool": "telocomp",
+        "status": "extended",
+        "reason": null,
+        "patch": {
+          "operation": "append_tel",
+          "original_length": 8,
+          "original_sha256": "bf18f66fe5d8a7864459083710c7fc316033310a36c33830dabe0cb30aec42e5",
+          "path": "patches/c8d76de0cf369866c360e6dcd8d0b503c5510c0db08dfe210a9e006f77cc9a3b.seq",
+          "length": 24,
+          "sha256": "c8d76de0cf369866c360e6dcd8d0b503c5510c0db08dfe210a9e006f77cc9a3b"
+        }
+      }
+    ],
+    "assembly": {
+      "snapshot_sha256": "40c3c0544a623534335a116204dffd37016b6d34c86c7313ad148eec1d75f0f9",
+      "genome_sha256": "cf991fb5eb01bdbba59a3aff4b8419361d54f02baeaf0ec741a8994c517c630f",
+      "selected": {
+        "8aa4029e758dc371e007f86e5df036a7bd53d6a8b49393f40adc0139145e5dd0": "tgsgapcloser",
+        "d3619a384ec00a7bf34d6ac53fece276484be4b12b375a6420766c23def3e38a": "degap",
+        "3192a1efb550a0e13e3aed67e1be267e38a808cb1aeb59e060c9447a4153d119": "teloclip"
+      }
+    }
+  }
+}
