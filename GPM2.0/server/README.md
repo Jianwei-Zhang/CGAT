@@ -530,7 +530,7 @@ Pinned-runtime limitation: GapFiller requires a maximum round count of at least 
 
 ### Automatic post-LGZ refinement (current source)
 
-With `--hifi` and/or `--ont`, the default gap tool is `degap`; a project-output v2 workspace also enables `telseeker` on first supplying reads without tool flags. With no reads, a new run is LGZ only. A completed numbered LGZ-only workspace can append reads in place without rerunning valid LGZ/reference work.
+With `--hifi` and/or `--ont`, the default gap tool is `degap`; a project-output v2 workspace also enables DEGAP TelSeeker on first supplying reads without tool flags. With no reads, a new run is LGZ only. A completed numbered LGZ-only workspace can append reads in place without rerunning valid LGZ/reference work.
 
 ```bash
 bash ./gpm_server/run_all.sh --hifi /reads/hifi.fq.gz --ont /reads/ont.fq.gz
@@ -559,14 +559,16 @@ Manual batch reports are under `04_refinement/manual/<full-batch-digest>/03_repo
 
 ### Terminal refinement (Server results)
 
-On a new project or when adding HiFi or ONT reads for the first time to an existing LGZ-only project-output v2 workspace (`bash run.sh -o JOB --hifi reads.fq.gz`), omitting both tool flags runs `degap`, then `telseeker`. Use `-tt none` to skip telomere refinement. If you opted out before adding reads, use `-tt telseeker` to opt in. A plain `-o JOB` resume enables nothing new; a workspace already configured for gap refinement alone stays gap-only even if you supply its reads again. Use `--gap-tools` / `-gt` (alias `--gapfill-tools`) and `--tel-tools` / `-tt` (alias `--telomere-tools`); each accepts `all`, `none` or a comma-separated subset. The defaults with reads are `degap` and `telseeker`. Explicit gap selection alone remains gap-only on a job not previously enrolled. `--tel MOTIF MIN_REPEAT` configures LGZ motif rules, **not** tool selection.
+On a new project or when adding HiFi or ONT reads for the first time to an existing LGZ-only project-output v2 workspace (`bash run.sh -o JOB --hifi reads.fq.gz`), omitting both tool flags runs DEGAP GapFiller, then DEGAP TelSeeker. Use `-tt none` to skip telomere refinement. If you opted out before adding reads, use `-tt degap` to opt in. A plain `-o JOB` resume enables nothing new; a workspace already configured for gap refinement alone stays gap-only even if you supply its reads again. Use `--gap-tools` / `-gt` (alias `--gapfill-tools`) and `--tel-tools` / `-tt` (alias `--telomere-tools`); each accepts `all`, `none` or a comma-separated subset. Both flags default to `degap` with reads: `-gt degap` selects GapFiller and `-tt degap` selects TelSeeker. `-tt telseeker` remains an alias. Explicit gap selection alone remains gap-only on a job not previously enrolled. `--tel MOTIF MIN_REPEAT` configures LGZ motif rules, **not** tool selection.
 
 ```bash
-bash run.sh -o JOB --hifi hifi.fq.gz -gt all -tt telseeker,teloclip,telocomp
-bash run.sh -o JOB -gt none -tt telseeker  # telomeres from LGZ only
-bash install.sh --telomere-tools all      # provision missing optional runtimes
+bash run.sh -o JOB --hifi hifi.fq.gz -gt all -tt degap,teloclip,telocomp
+bash run.sh -o JOB -gt none -tt degap  # telomeres from LGZ only
+bash install.sh --telomere-tools all      # install or refresh the locked telomere runtimes
 ```
 
 All selected tel tools use the **same parent**: among the current successful gap publications choose most closed gaps, then most accepted edits, then DEGAP, TGS-GapCloser, quarTeT, LR_Gapcloser. If no gap tool was requested or no gaps remain, use LGZ. If every requested gap tool failed, report `blocked_parent`. No unique supported canonical motif means a verified skip, not a measured zero. Only additions that independently score positive at the intended end are delivered; the parent sequence is never replaced. A positive signal is not a T2T claim.
 
-Find each genome in `05_final/results.tsv`, end-by-end comparisons in `06_report/04_telomere/<batch>/`, and the portable Server collection in `07_delivery/<prefix>.telomere.<batch>.zip`. Verify the bundle with `python3 validation/multi_tel/verify_delivery.py BUNDLE` in a Server checkout. This ZIP is **not an App patch**. Full/Light App packages keep their existing gap versions. For reproducible standalone runs: `python3 tools/post_lgz_telomere_refinement.py --server-dir JOB --baseline gap:degap -tt telseeker`. Public launchers choose the parent automatically.
+New Server results use `tel-<parent>-degap`, for example `tel-lgz-degap`. Published `tel-<parent>-telseeker` files keep their names and remain verifiable. After updating Server, refresh the managed telomere runtime receipts with the installer above if the lock changed.
+
+Find each genome in `05_final/results.tsv`, end-by-end comparisons in `06_report/04_telomere/<batch>/`, and the portable Server collection in `07_delivery/<prefix>.telomere.<batch>.zip`. Verify the bundle with `python3 validation/multi_tel/verify_delivery.py BUNDLE` in a Server checkout. This ZIP is **not an App patch**. Full/Light App packages keep their existing gap versions. For reproducible standalone runs: `python3 tools/post_lgz_telomere_refinement.py --server-dir JOB --baseline gap:degap -tt degap`. Public launchers choose the parent automatically.

@@ -22,12 +22,12 @@ from refinement_tools import (
     safe_path,
     validate_runtime,
 )
+from telomere_config import TOOLS, canonical_tool
 from workspace_migration import durable_json, rename_synced
 from refinement_commit import inventory, sync_tree
 
 LOCK = Path(__file__).resolve().parents[1] / "contracts/telomere-tools.lock.json"
 PLATFORMS = {"linux-64", "linux-aarch64"}
-TOOLS = ("telseeker", "teloclip", "telocomp")
 
 
 def load_lock():
@@ -117,6 +117,7 @@ def python_command(home, tool, code, *args):
 
 
 def resolve(tool, *, install=False, prefix=None, lock=None):
+    tool = canonical_tool(tool)
     if tool not in TOOLS:
         raise ToolError("unknown telomere tool")
     lock = lock or load_lock()
@@ -150,14 +151,14 @@ def resolve(tool, *, install=False, prefix=None, lock=None):
         ):
             raise ToolError("refusing to replace unknown telomere receipt")
         if (
-            tool != "telseeker"
+            tool != "degap"
             and inventory(safe_path(prefix, f"share/cgat/telomere/{tool}/{tag}")) != old["files"]
         ):
             raise ToolError("prior runtime changed; refusing to replace its receipt")
     adapters = {n: digest(safe_path(Path(__file__).parent, n)) for n in definition["adapter_files"]}
     if adapters != definition["adapter_files"]:
         raise ToolError("telomere adapter differs from lock")
-    if tool == "telseeker":
+    if tool == "degap":
         managed = validate_runtime(prefix, tool="degap")
         source = managed["tools"]["degap"]
         if (

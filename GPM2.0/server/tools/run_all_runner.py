@@ -1111,7 +1111,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--hifi", nargs="+", action="extend")
     parser.add_argument("--ont", nargs="+", action="extend")
     parser.add_argument("--gap-tools", "-gt", "--gapfill-tools", dest="gapfill_tools", help="gap tools: CSV, all or none (default degap with reads)")
-    parser.add_argument("--tel-tools", "-tt", "--telomere-tools", dest="telomere_tools", help="telomere tools: CSV, all or none (default telseeker when enabled)")
+    parser.add_argument("--tel-tools", "-tt", "--telomere-tools", dest="telomere_tools", help="telomere tools: CSV, all or none (default degap; alias telseeker)")
     parser.add_argument("--threads", "-t", type=int)
     return parser.parse_args()
 

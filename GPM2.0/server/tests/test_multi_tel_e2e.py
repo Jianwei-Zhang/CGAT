@@ -60,7 +60,7 @@ class Pipeline(Case):
         def engine(tool, layout, job, g, *args):
             if tool == "telocomp":
                 raise ValueError("native failure")
-            ext = TRACT if tool == "telseeker" else b"C" * 500
+            ext = TRACT if tool == "degap" else b"C" * 500
             f = job / "native.fa"
             f.write_bytes(g.path.read_bytes().rstrip() + ext + b"\n")
             return f, "completed", {"chr.R": dict(net=len(ext), **SUPPORT)}, {}
@@ -71,10 +71,10 @@ class Pipeline(Case):
         ):
             self.assertEqual(run(self.layout, self.lock, req, 1), 1)
         proof = current(self.layout)
-        self.assertEqual(proof["tools"]["telseeker"]["new_positive"], 1)
+        self.assertEqual(proof["tools"]["degap"]["new_positive"], 1)
         self.assertEqual(proof["tools"]["teloclip"]["accepted_bp"], 0)
         manifest = verify(self.layout.path(proof["collection"]))
-        self.assertEqual(len(manifest["variants"]), 2)
+        self.assertEqual(set(manifest["variants"]), {"tel-lgz-degap", "tel-lgz-teloclip"})
         self.assertEqual(
             self.layout.path("05_final/job.tel-lgz-teloclip.fa").read_bytes(),
             (parent / "assembly.fa").read_bytes(),

@@ -28,9 +28,49 @@ class Cli(Case):
         root = self.layout.root
         self.assertIsNone(save(root, {}, "historical", groups))
         self.assertIsNone(save(root, {"--gapfill-tools": [["all"]]}, "gaponly", groups, fresh=True))
-        self.assertEqual(save(root, {}, "fresh", groups, fresh=True)["selected"], ["telseeker"])
+        self.assertEqual(save(root, {}, "fresh", groups, fresh=True)["selected"], ["degap"])
         self.assertEqual(save(root, {"--telomere-tools": [["none"]]}, "disabled", groups)["selected"], [])
-        self.assertEqual(save(root, {}, "resume", groups)["selected"], ["telseeker"])
+        self.assertEqual(save(root, {}, "resume", groups)["selected"], ["degap"])
+
+    def test_canonical_selection_and_compatibility_alias(self):
+        from refinement_config import ConfigError
+
+        for spelling, expected in [("degap", ["degap"]), ("telseeker", ["degap"]),
+                                   ("degap,teloclip", ["degap", "teloclip"]),
+                                   ("all", ["degap", "teloclip", "telocomp"])]:
+            with self.subTest(spelling=spelling):
+                self.assertEqual(selection(spelling), expected)
+        for duplicate in ("degap,telseeker", "telseeker,degap"):
+            with self.assertRaisesRegex(ConfigError, "unique"):
+                selection(duplicate)
+
+    def test_resume_authenticates_legacy_request_and_writes_canonical_new_request(self):
+        from refinement_tools import fingerprint
+        from refinement_config import ConfigError, json_file
+        from run_orchestration import atomic_write_json
+        from telomere_config import HOME, load, load_record
+
+        home = self.layout.path(HOME)
+        groups = {"hifi": ["/reads"], "ont": []}
+        cfg = dict(schema="cgat.telomere-config.v1", tools="telseeker,teloclip", groups=groups)
+        sha = fingerprint(cfg)
+        req = dict(schema="cgat.telomere-request.v1", run_id="legacy", configuration_sha256=sha,
+                   selected=["telseeker", "teloclip"], groups=groups, baseline="auto")
+        snap = home / "configurations" / (sha + ".json")
+        record = home / "requests/legacy.json"
+        for path, value in [(snap, cfg), (home / "config.json", cfg), (record, req)]:
+            atomic_write_json(path, value)
+        old_bytes = (snap.read_bytes(), record.read_bytes())
+        self.assertEqual(load_record(self.layout, "legacy"), req)
+        self.assertEqual(load(self.layout, "legacy")["selected"], ["degap", "teloclip"])
+        new = save(self.layout.root, {}, "resume", groups)
+        self.assertEqual(load_record(self.layout, "resume"), new)
+        self.assertEqual(new["selected"], ["degap", "teloclip"])
+        self.assertEqual(json_file(home / "config.json")["tools"], "degap,teloclip")
+        self.assertEqual((snap.read_bytes(), record.read_bytes()), old_bytes)
+        atomic_write_json(record, dict(req, selected=["degap", "teloclip"]))
+        with self.assertRaisesRegex(ConfigError, "binding"):
+            load(self.layout, "legacy")
 
     def test_prepared_plan_and_public_help(self):
         import subprocess
@@ -61,7 +101,7 @@ class Cli(Case):
         text = subprocess.check_output(
             ["bash", str(Path(__file__).resolve().parents[1] / "prepare.sh"), "--help"], text=True
         )
-        for flag in ("--gap-tools / -gt", "--tel-tools / -tt", "default degap", "default telseeker"):
+        for flag in ("--gap-tools / -gt", "--tel-tools / -tt", "default degap", "alias telseeker"):
             self.assertIn(flag, text)
         for flag in ("--tel-base", "--telomere-baseline", "-tb"):
             self.assertNotIn(flag, text)
@@ -102,8 +142,8 @@ class Resume(unittest.TestCase):
 
     def test_first_reads_enroll_both_and_plain_resume_preserves_choice(self):
         self.assertEqual(self.launch(), ([], None))
-        self.assertEqual(self.launch("--hifi", self.read), (["degap"], ["telseeker"]))
-        self.assertEqual(self.launch(), (["degap"], ["telseeker"]))
+        self.assertEqual(self.launch("--hifi", self.read), (["degap"], ["degap"]))
+        self.assertEqual(self.launch(), (["degap"], ["degap"]))
 
     def test_explicit_gap_only_stays_gap_only_even_with_replacement_reads(self):
         self.assertEqual(self.launch("--hifi", self.read, "-gt", "degap"), (["degap"], None))
@@ -131,7 +171,7 @@ class Resume(unittest.TestCase):
             self.assertEqual(run_all_runner.main(), 0)
         run = runner.call_args.args[2].run_id
         self.assertEqual(load_request(root, run)["selected"], ["degap"])
-        self.assertEqual(load(self.workspace, run)["selected"], ["telseeker"])
+        self.assertEqual(load(self.workspace, run)["selected"], ["degap"])
 
     def test_historical_launch_with_reads_but_no_gap_config_is_not_lgz_only(self):
         from telomere_config import save_run_requests

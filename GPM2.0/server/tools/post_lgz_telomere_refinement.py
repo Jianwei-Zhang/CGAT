@@ -17,13 +17,13 @@ from run_resources import execution_threads
 from workspace_layout import WorkspaceLayout
 from telomere_batch import run
 from telomere_catalog import current, catalog_rows
-from telomere_config import HOME, save, load
+from telomere_config import HOME, save, load_record, canonical_tool
 
 
 def validate_completion(root, run_id):
     try:
         layout = WorkspaceLayout.detect(root)
-        req = load(layout, run_id)
+        req = load_record(layout, run_id)
         done = json_file(layout.path(f"{HOME}/completions/{run_id}.json"))
         if done.get("request_sha256") != fingerprint(req) or done["exit_code"] != 0:
             raise ValueError("request not completed")
@@ -34,7 +34,7 @@ def validate_completion(root, run_id):
             not p
             or p["batch"] != done["batch"]
             or p["run_id"] != run_id
-            or set(p["tools"]) != set(req["selected"])
+            or set(p["tools"]) not in (set(req["selected"]), {canonical_tool(t) for t in req["selected"]})
         ):
             raise ValueError("not current batch")
         if (
@@ -72,7 +72,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--server-dir", required=True, type=Path)
     ap.add_argument("--threads", "-t", type=int)
-    ap.add_argument("--tel-tools", "-tt", "--telomere-tools", help="CSV, all, or none (default telseeker)")
+    ap.add_argument("--tel-tools", "-tt", "--telomere-tools", help="degap (default; alias telseeker), teloclip, telocomp; CSV, all, or none")
     ap.add_argument("--baseline", help="auto (default), lgz, or gap:<tool>")
     ap.add_argument("--gap-tools", "-gt", "--gapfill-tools", help=argparse.SUPPRESS)
     for kind in ("hifi", "ont"):
@@ -106,7 +106,7 @@ def main(argv=None):
         lock.acquire()
     try:
         if a.runner_owned:
-            request = load(layout, run_id)
+            request = load_record(layout, run_id)
             options = layout.path("metadata/prepare_options.tsv")
             with options.open() as f:
                 meta = {r["key"]: r["value"] for r in csv.DictReader(f, delimiter="\t")}

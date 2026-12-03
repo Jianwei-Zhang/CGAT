@@ -206,7 +206,7 @@ def execute(argv: list[str], server_source: Path) -> int:
               "Resume with a new thread budget: bash server/run.sh -o <workspace> --threads 64\n"
               "Change only the Step2 refill limit: bash server/run.sh -o <workspace> --max-fill 2000000\n"
               "Append refinement: bash server/run.sh -o <workspace> --hifi reads.fq.gz [--ont ont.fq.gz]\n"
-              "Select stages: --gap-tools / -gt and --tel-tools / -tt; each takes all, none, or CSV")
+              "Select stages: --gap-tools / -gt and --tel-tools / -tt; both default to degap with reads; each takes all, none, or CSV")
         return result.returncode
     options = parse_options(argv, Path.cwd())
     root = Path(options.get("--out", [[str(Path.cwd() / "gpm_server")]])[-1][0])

@@ -68,7 +68,7 @@ def execute(tool, layout, job, parent, census, groups, threads):
             )
 
     (job / "native-started").touch(exist_ok=False)
-    if tool == "telseeker":
+    if tool == "degap":
         from telomere_telseeker import execute as seek
 
         proposal, status, evidence = seek(layout.root, job, parent, motif, targets, prepared, threads)

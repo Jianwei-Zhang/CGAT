@@ -105,7 +105,7 @@ Behavior:
   - The first --ds remains project-primary metadata; q0 is selected across all initial datasets using alignment evidence
   - --hifi and/or --ont register post-LGZ refinement reads; each accepts multiple files and can repeat
   - --gap-tools / -gt (alias --gapfill-tools): all, none, or CSV; default degap with reads.
-  - --tel-tools / -tt (alias --telomere-tools): all, none, or CSV; default telseeker on first typed reads in a project-output v2 workspace without tool flags.
+  - --tel-tools / -tt (alias --telomere-tools): all, none, or CSV; default degap (DEGAP TelSeeker; alias telseeker) on first typed reads in a project-output v2 workspace without tool flags.
   - --gapfill-tools chooses independent refinement tools (default: DEGAP with reads; no reads: LGZ-only)
   - Reads do not filter q0 or rank LGZ donors in new workspaces; original LGZ outputs stay unchanged
   - --max-fill sets the Step2 optimized refill length limit in bp, default: 1000000

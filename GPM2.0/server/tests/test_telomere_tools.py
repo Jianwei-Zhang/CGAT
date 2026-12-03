@@ -27,7 +27,7 @@ class Lock(Case):
         from refinement_tools import fingerprint
 
         lock = load_lock()
-        tool = "telseeker"
+        tool = "degap"
         d = lock["tools"][tool]
         mocked = {"tools": {"degap": {"revision": d["revision"], "manifest_sha256": d["source"]["sha256"]}}}
         prefix = self.dir / "p"
@@ -48,6 +48,7 @@ class Lock(Case):
             actual = resolve(tool, install=True, prefix=prefix, lock=new)
             self.assertNotEqual(actual, old)
             self.assertTrue(
-                (prefix / "share/cgat/telomere/telseeker/receipts" / (fingerprint(old) + ".json")).is_file()
+                (prefix / "share/cgat/telomere/degap/receipts" / (fingerprint(old) + ".json")).is_file()
             )
             self.assertEqual(resolve(tool, prefix=prefix, lock=new), actual)
+            self.assertEqual(resolve("telseeker", prefix=prefix, lock=new), actual)

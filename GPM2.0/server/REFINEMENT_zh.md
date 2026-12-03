@@ -228,14 +228,16 @@ python -B .lib/tools/compact_refinement.py --tool lrgapcloser --apply "$plan_sha
 
 ### 端粒精修（Server 结果）
 
-新建项目时提供 HiFi 或 ONT reads，或首次向仅做过 LGZ 的 project-output v2 工作区追加 reads（如 `bash run.sh -o JOB --hifi reads.fq.gz`），若不指定两类工具，默认先运行 `degap`，再运行 `telseeker`。要跳过端粒精修，请用 `-tt none`；如果在添加 reads 之前已明确禁用，之后可用 `-tt telseeker` 启用。仅用 `-o JOB` 续跑不会启用新工具；已配置为仅补 gap 的项目，即使再次传入 reads，也不会自动启用端粒精修。`--gap-tools` / `-gt`（兼容 `--gapfill-tools`）和 `--tel-tools` / `-tt`（兼容 `--telomere-tools`）都接受 `all`、`none` 或逗号分隔的工具名。未启用过端粒步骤的项目仅显式选择 gap 工具时仍只补 gap。`--tel MOTIF MIN_REPEAT` 设置 LGZ 端粒基序，不是选择工具。
+新建项目时提供 HiFi 或 ONT reads，或首次向仅做过 LGZ 的 project-output v2 工作区追加 reads（如 `bash run.sh -o JOB --hifi reads.fq.gz`），若不指定两类工具，默认先运行 DEGAP GapFiller，再运行 DEGAP TelSeeker。要跳过端粒精修，请用 `-tt none`；如果在添加 reads 之前已明确禁用，之后可用 `-tt degap` 启用。仅用 `-o JOB` 续跑不会启用新工具；已配置为仅补 gap 的项目，即使再次传入 reads，也不会自动启用端粒精修。`--gap-tools` / `-gt`（兼容 `--gapfill-tools`）和 `--tel-tools` / `-tt`（兼容 `--telomere-tools`）都接受 `all`、`none` 或逗号分隔的工具名。有 reads 时，两者默认都是 `degap`：`-gt degap` 选用 GapFiller，`-tt degap` 选用 TelSeeker；`-tt telseeker` 仍是兼容别名。未启用过端粒步骤的项目仅显式选择 gap 工具时仍只补 gap。`--tel MOTIF MIN_REPEAT` 设置 LGZ 端粒基序，不是选择工具。
 
 ```bash
-bash run.sh -o JOB --hifi hifi.fq.gz -gt all -tt telseeker,teloclip,telocomp
-bash run.sh -o JOB -gt none -tt telseeker   # 直接从 LGZ 做端粒精修
+bash run.sh -o JOB --hifi hifi.fq.gz -gt all -tt degap,teloclip,telocomp
+bash run.sh -o JOB -gt none -tt degap   # 直接从 LGZ 做端粒精修
 bash install.sh --telomere-tools all        # 显式安装缺少的运行环境
 ```
 
 本次成功发布的 gap 结果中，先选完全闭合 gap 最多的，再看已接受编辑数，仍相同时按 DEGAP、TGS-GapCloser、quarTeT、LR_Gapcloser 排序。所有端粒工具在同一输入上独立比较。未要求补 gap 或已确认没有 gap 时使用 LGZ；要求的 gap 工具全部失败则报告 `blocked_parent`，不使用旧结果。没有唯一受支持基序时记录跳过，不把它算作回收率零。只交付经过独立末端基序验证的新增序列，保留输入基因组的全部原始碱基；阳性信号不等于已达到 T2T。
 
-到 `05_final/results.tsv` 查找基因组，到 `06_report/04_telomere/<batch>/` 查看逐末端比较。`07_delivery/<prefix>.telomere.<batch>.zip` 是独立 Server 交付包，**不是 App 补丁**，可用 `python3 validation/multi_tel/verify_delivery.py BUNDLE` 重建校验。App Full/Light 仍使用原有 gap 版本。独立重放可用 `python3 tools/post_lgz_telomere_refinement.py --server-dir JOB --baseline gap:degap -tt telseeker`；公开启动命令自动选择输入。
+新的 Server 结果使用 `tel-<parent>-degap`（例如 `tel-lgz-degap`）；已发布的 `tel-<parent>-telseeker` 文件保留原名，仍可校验。更新 Server 后，若运行环境锁文件已变更，请用上面的安装命令刷新端粒工具环境。
+
+到 `05_final/results.tsv` 查找基因组，到 `06_report/04_telomere/<batch>/` 查看逐末端比较。`07_delivery/<prefix>.telomere.<batch>.zip` 是独立 Server 交付包，**不是 App 补丁**，可用 `python3 validation/multi_tel/verify_delivery.py BUNDLE` 重建校验。App Full/Light 仍使用原有 gap 版本。独立重放可用 `python3 tools/post_lgz_telomere_refinement.py --server-dir JOB --baseline gap:degap -tt degap`；公开启动命令自动选择输入。

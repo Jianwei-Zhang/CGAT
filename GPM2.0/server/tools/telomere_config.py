@@ -27,17 +27,21 @@ def durable_bytes(path, data):
             tmp.unlink(missing_ok=True)
 
 
-TOOLS = ("telseeker", "teloclip", "telocomp")
+TOOLS = ("degap", "teloclip", "telocomp")
 OPTIONS = {"--telomere-tools"}
 HOME = ".runtime/telomere"
 UNIT = "telomere_refinement"
 COMMAND = ".runtime/commands/run_telomere_refinement.sh"
 
 
+def canonical_tool(name):
+    return "degap" if name == "telseeker" else name
+
+
 def selection(value):
     if value == "none":
         return []
-    parts = TOOLS if value == "all" else value.split(",")
+    parts = TOOLS if value == "all" else [canonical_tool(name) for name in value.split(",")]
     if len(set(parts)) != len(parts) or set(parts) - set(TOOLS):
         raise ConfigError("expected unique telomere tools: " + ",".join(TOOLS) + " or none")
     return [t for t in TOOLS if t in parts]
@@ -82,7 +86,7 @@ def save(root, options, run, groups, *, fresh=False, standalone=False, previous_
         raise ConfigError("telomere refinement requires a project-output v2 workspace")
     if old and (old.get("schema") != "cgat.telomere-config.v1" or not selection(old["tools"])):
         raise ConfigError("invalid saved telomere configuration")
-    pick = options.get("--telomere-tools", [[(old or {}).get("tools", "telseeker")]])[-1][0]
+    pick = options.get("--telomere-tools", [[(old or {}).get("tools", "degap")]])[-1][0]
     base = selector(options.get("--baseline", [["auto"]])[-1][0]) if standalone else "auto"
     selected = selection(pick)
     if selected and not any(groups.values()):
@@ -95,7 +99,7 @@ def save(root, options, run, groups, *, fresh=False, standalone=False, previous_
         return None
     config = dict(
         schema="cgat.telomere-config.v1",
-        tools=",".join(selected) if selected else old["tools"],
+        tools=",".join(selected or selection(old["tools"])),
         groups=groups,
     )
     sha = fingerprint(config)
@@ -119,22 +123,31 @@ def save(root, options, run, groups, *, fresh=False, standalone=False, previous_
     return request
 
 
-def load(layout, run):
+def load_record(layout, run):
+    """Validate the stored spelling before hashing or interpreting a historical receipt."""
     req = json_file(layout.path(f"{HOME}/requests/{run}.json"))
     sha = req["configuration_sha256"]
     if not re.fullmatch("[a-f0-9]{64}", sha):
         raise ConfigError("invalid config fingerprint")
     cfg = json_file(layout.path(f"{HOME}/configurations/{sha}.json"))
+    expected = selection(cfg["tools"])
+    if "telseeker" in cfg["tools"].split(","):
+        expected = ["telseeker" if name == "degap" else name for name in expected]
     if (
         req["schema"] != "cgat.telomere-request.v1"
         or req["run_id"] != run
         or fingerprint(cfg) != sha
         or req["groups"] != cfg["groups"]
         or req["baseline"] != selector(req["baseline"])
-        or req["selected"] not in ([], selection(cfg["tools"]))
+        or req["selected"] not in ([], expected)
     ):
         raise ConfigError("invalid telomere request binding")
     return req
+
+
+def load(layout, run):
+    req = load_record(layout, run)
+    return dict(req, selected=[canonical_tool(tool) for tool in req["selected"]])
 
 
 def ensure_plan(root):

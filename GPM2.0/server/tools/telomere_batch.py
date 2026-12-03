@@ -14,7 +14,7 @@ from refinement_commit import layout_and_lock, inventory
 from refinement_tools import fingerprint
 from run_orchestration import sha256_file
 from workspace_migration import durable_json
-from telomere_config import HOME
+from telomere_config import HOME, canonical_tool
 from telomere_baseline import resolve, census, scan
 from telomere_admission import admit
 from telomere_catalog import current, valid_key, catalog_rows
@@ -137,7 +137,8 @@ def run(layout, lock, request, threads, *, integrated=True):
             for group in request["groups"].values():
                 for f in group:
                     seal[f] = sha256_file(Path(f))
-        for tool in request["selected"]:
+        for stored_tool in request["selected"]:
+            tool = canonical_tool(stored_tool)
             key = f"tel-{base}-{tool}"
             attempt = uuid.uuid4().hex
             decisions = {}

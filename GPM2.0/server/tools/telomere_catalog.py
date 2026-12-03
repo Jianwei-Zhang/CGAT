@@ -9,7 +9,8 @@ from run_orchestration import sha256_file
 
 
 def valid_key(key):
-    return key in {"tel-" + b + "-" + t for b in ("lgz", *GAP) for t in TOOLS}
+    # Historical catalog keys and FASTA names are immutable publication identities.
+    return key in {"tel-" + b + "-" + t for b in ("lgz", *GAP) for t in (*TOOLS, "telseeker")}
 
 
 def current(layout):

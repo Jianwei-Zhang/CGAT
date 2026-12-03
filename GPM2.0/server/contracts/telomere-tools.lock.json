@@ -6,7 +6,9 @@
     "linux-aarch64"
   ],
   "tools": {
-    "telseeker": {
+    "degap": {
+      "label": "DEGAP",
+      "engine": "DEGAP TelSeeker",
       "version": "2.0",
       "repository": "https://github.com/Jianwei-Zhang/DEGAP",
       "revision": "8dd077196beed7db5ff07062cfd5562a1b948bc1",
@@ -38,7 +40,7 @@
       "wheel_dependencies": [],
       "adapter_files": {
         "telomere_telseeker.py": "508083fe265f6dcd5cf9f5912c6cb7795cb49db97d9a93bfc7d04bfd088f4d57",
-        "telomere_recipes.py": "2d0b70bf4fb982318efc9561985e0b58ee4d0f2f61b6b9c43c9a512e6640de65",
+        "telomere_recipes.py": "0c7e92f1a07be5f48c79841f0e7eebe5d68afc8ae29f15ab9d792e7149615f37",
         "post_lgz_telseeker.py": "9eef921dc3764eba55b59765aa83ea518b56eeaa59aa99151b5eddca00524951"
       },
       "upstream_patches": [],
@@ -86,7 +88,7 @@
       ],
       "adapter_files": {
         "telomere_teloclip.py": "03144ecb8aff8e56cc274c05b3cbea06fa9a4912e52788da342e55ffd57a153b",
-        "telomere_recipes.py": "2d0b70bf4fb982318efc9561985e0b58ee4d0f2f61b6b9c43c9a512e6640de65"
+        "telomere_recipes.py": "0c7e92f1a07be5f48c79841f0e7eebe5d68afc8ae29f15ab9d792e7149615f37"
       },
       "upstream_patches": [],
       "license": {
@@ -136,7 +138,7 @@
       ],
       "adapter_files": {
         "telomere_telocomp.py": "93bdc0191c2968e462b3456781b3dbe3ed94d041660cc933436a2fe627c8c889",
-        "telomere_recipes.py": "2d0b70bf4fb982318efc9561985e0b58ee4d0f2f61b6b9c43c9a512e6640de65"
+        "telomere_recipes.py": "0c7e92f1a07be5f48c79841f0e7eebe5d68afc8ae29f15ab9d792e7149615f37"
       },
       "upstream_patches": [],
       "license": {
