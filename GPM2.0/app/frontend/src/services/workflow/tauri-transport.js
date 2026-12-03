@@ -43,6 +43,15 @@ export function createTauriTransport({
     previewProjectRefinementVersion({ workspaceRoot, projectId, tool, versionId, stateOrLocale = "zh" }) {
       return invokeNormalized("preview_project_refinement_version", { workspaceRoot, projectId, tool, versionId }, stateOrLocale);
     },
+    listProjectRefinementScopes({ workspaceRoot, projectId, stateOrLocale = "zh" }) {
+      return invokeNormalized("list_project_refinement_scopes", { workspaceRoot, projectId }, stateOrLocale);
+    },
+    previewRefinementSelection({ workspaceRoot, projectId, request, stateOrLocale = "zh" }) {
+      return invokeNormalized("preview_refinement_selection", { workspaceRoot, projectId, request }, stateOrLocale);
+    },
+    commitRefinementSelection({ workspaceRoot, projectId, request, stateOrLocale = "zh" }) {
+      return invokeNormalized("commit_refinement_selection", { workspaceRoot, projectId, request }, stateOrLocale);
+    },
     getGrtProjectView({ workspaceRoot, projectId }) {
       return invokeNormalized("get_grt_project_view", { workspaceRoot, projectId });
     },

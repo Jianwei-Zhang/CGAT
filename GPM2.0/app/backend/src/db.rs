@@ -6,7 +6,7 @@ use rusqlite::Connection;
 #[path = "db_migrations.rs"]
 mod migrations;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 16;
+pub const CURRENT_SCHEMA_VERSION: i64 = 17;
 
 pub fn open_workspace_db(project_db_path: &Path) -> Result<Connection> {
     let mut conn = Connection::open(project_db_path).with_context(|| {
@@ -696,7 +696,99 @@ pub(super) fn create_current_schema(conn: &Connection) -> Result<()> {
     create_project_auto_versions(conn)?;
     create_package_auto_versions(conn)?;
     create_project_delivery_identity(conn)?;
-    create_auto_adoptions(conn)
+    create_auto_adoptions(conn)?;
+    create_unified_refinement_tables(conn)
+}
+
+pub(super) fn create_unified_refinement_tables(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ref_generation (
+            generation TEXT PRIMARY KEY CHECK(length(generation) = 64),
+            kind TEXT NOT NULL CHECK(kind IN ('auto', 'manual')),
+            policy TEXT NOT NULL,
+            descriptor_json TEXT NOT NULL,
+            origin_json TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS package_ref_generation (
+            package_id INTEGER PRIMARY KEY REFERENCES grt_package(id) ON DELETE CASCADE,
+            generation TEXT NOT NULL REFERENCES ref_generation(generation)
+        );
+        CREATE TABLE IF NOT EXISTS project_ref_scope (
+            project_id INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+            scope_id TEXT NOT NULL,
+            generation TEXT NOT NULL REFERENCES ref_generation(generation),
+            active INTEGER NOT NULL CHECK(active IN (0, 1)),
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY(project_id, scope_id, generation)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_project_ref_scope_active
+            ON project_ref_scope(project_id, scope_id) WHERE active = 1;
+        CREATE TABLE IF NOT EXISTS ref_candidate (
+            generation TEXT NOT NULL REFERENCES ref_generation(generation) ON DELETE CASCADE,
+            candidate_id TEXT NOT NULL,
+            family TEXT NOT NULL CHECK(family IN ('gap', 'tel')),
+            tool TEXT NOT NULL,
+            version_sha TEXT NOT NULL,
+            locus_key TEXT NOT NULL,
+            chr TEXT NOT NULL,
+            op TEXT NOT NULL,
+            status TEXT NOT NULL,
+            proof_json TEXT NOT NULL,
+            source_sha TEXT,
+            PRIMARY KEY(generation, candidate_id),
+            UNIQUE(generation, version_sha, locus_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_ref_candidate_lookup
+            ON ref_candidate(generation, locus_key, family, tool);
+        CREATE TABLE IF NOT EXISTS project_ref_mask (
+            project_id INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+            scope_id TEXT NOT NULL,
+            family TEXT NOT NULL CHECK(family IN ('gap', 'tel')),
+            tool TEXT NOT NULL,
+            enabled INTEGER NOT NULL CHECK(enabled IN (0, 1)),
+            PRIMARY KEY(project_id, scope_id, family, tool)
+        );
+        CREATE TABLE IF NOT EXISTS project_ref_slot (
+            project_id INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+            physical_slot TEXT NOT NULL,
+            owner_scope TEXT NOT NULL,
+            generation TEXT REFERENCES ref_generation(generation),
+            candidate_id TEXT,
+            mode TEXT NOT NULL CHECK(mode IN ('priority', 'pin', 'none', 'legacy_locked')),
+            preimage_json TEXT NOT NULL,
+            postimage_json TEXT NOT NULL,
+            dependencies_json TEXT NOT NULL DEFAULT '[]',
+            revision INTEGER NOT NULL CHECK(revision >= 0),
+            PRIMARY KEY(project_id, physical_slot),
+            FOREIGN KEY(generation, candidate_id) REFERENCES ref_candidate(generation, candidate_id)
+        );
+        CREATE TABLE IF NOT EXISTS project_ref_revision (
+            project_id INTEGER PRIMARY KEY REFERENCES project(id) ON DELETE CASCADE,
+            revision INTEGER NOT NULL DEFAULT 0 CHECK(revision >= 0)
+        );
+        CREATE TABLE IF NOT EXISTS project_ref_event (
+            project_id INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+            revision INTEGER NOT NULL CHECK(revision >= 0),
+            physical_slot TEXT NOT NULL,
+            action TEXT NOT NULL,
+            scope_id TEXT NOT NULL,
+            prior_json TEXT NOT NULL,
+            next_json TEXT NOT NULL,
+            reason TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY(project_id, revision, physical_slot)
+        );
+        CREATE TABLE IF NOT EXISTS project_ref_hydrated (
+            project_id INTEGER NOT NULL REFERENCES project(id) ON DELETE CASCADE,
+            object_sha TEXT NOT NULL CHECK(length(object_sha) = 64)
+                REFERENCES project_auto_version_object(sha256),
+            PRIMARY KEY(project_id, object_sha)
+        );
+        INSERT OR IGNORE INTO project_ref_revision(project_id, revision)
+            SELECT id, 0 FROM project;",
+    )
+    .context("failed to create unified refinement tables (schema 17)")
 }
 
 fn create_auto_adoptions(conn: &Connection) -> Result<()> {

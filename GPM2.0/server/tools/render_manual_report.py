@@ -103,7 +103,8 @@ def _locus_cell(locus_id: str, meta: dict[str, Any]) -> str:
 
 def _tool_cell(row: dict[str, Any]) -> str:
     ver = f' <small class="muted">v{esc(row["version"])}</small>' if row.get("version") else ""
-    return f'<strong>{esc(row.get("tool") or "—")}</strong>{ver}'
+    fam = f' <small class="muted">({esc(row["family"])})</small>' if row.get("family") else ""
+    return f'<strong>{esc(row.get("tool") or "—")}</strong>{fam}{ver}'
 
 
 def _patch_cell(patch: Any) -> str:
@@ -156,6 +157,8 @@ def render_batch(summary: dict[str, Any], links: dict[str, str] | None) -> str:
     ]
     read_rows = _read_rows(reads)
     kv = [("Batch SHA-256", f"<code>{esc(batch_sha)}</code> " + copy_btn(batch_sha, zh="复制", en="Copy"))]
+    if summary.get("policy_id"):
+        kv.append((bi("优先级策略", "Priority policy"), f'<code>{esc(summary["policy_id"])}</code>'))
     if summary.get("export_id"):
         kv.append(("Export ID", f'<code>{esc(summary["export_id"])}</code>'))
     if summary.get("origin_fasta_sha256"):

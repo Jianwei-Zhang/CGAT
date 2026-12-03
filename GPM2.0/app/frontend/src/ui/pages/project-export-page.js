@@ -26,6 +26,7 @@ import {
   getProjectOverviewSources,
   listManualRefinementExports,
   listManualRefinementResults,
+  listProjectRefinementScopes,
   writeFinalPathExportBinaryFile,
   writeFinalPathExportTextFile,
 } from "../../services/workflow-api.js";
@@ -1811,7 +1812,8 @@ async function loadProjectExportData(host, store, deps = {}, attempt = 0) {
     const getGrtView = deps.getGrtProjectView || getGrtProjectView;
     const listRefinementResults = deps.listManualRefinementResults || listManualRefinementResults;
     const listRefinementExports = deps.listManualRefinementExports || listManualRefinementExports;
-    const [viewState, rawGrtProjectView, manualRefinementResults, manualRefinementExports] = await Promise.all([
+    const listRefinementScopes = deps.listProjectRefinementScopes || listProjectRefinementScopes;
+    const [viewState, rawGrtProjectView, manualRefinementResults, manualRefinementExports, refinementScopes] = await Promise.all([
       getViewState(args),
       typeof deps.getGrtProjectView === "function" || typeof window !== "undefined"
         ? getGrtView(args) : store.getState().assembly?.grtProjectView || {},
@@ -1820,6 +1822,9 @@ async function loadProjectExportData(host, store, deps = {}, attempt = 0) {
         : Promise.resolve([]),
       (typeof deps.listManualRefinementExports === "function" || Boolean(globalThis.window?.__TAURI__?.core?.invoke))
         ? Promise.resolve(listRefinementExports(args)).catch(() => null)
+        : Promise.resolve(null),
+      (typeof deps.listProjectRefinementScopes === "function" || Boolean(globalThis.window?.__TAURI__?.core?.invoke))
+        ? Promise.resolve(listRefinementScopes(args)).catch(() => null)
         : Promise.resolve(null),
     ]);
     if(preparedSources && !(await validatePreparedOverviewSources(store,args,preparedSources))) {
@@ -1881,6 +1886,7 @@ async function loadProjectExportData(host, store, deps = {}, attempt = 0) {
         manualRefinementResults: Array.isArray(manualRefinementResults) ? manualRefinementResults : [],
         manualRefinementExports: Array.isArray(manualRefinementExports)
           ? manualRefinementExports : getScopedProjectExportState(store.getState()).manualRefinementExports || [],
+        refinementScopes: refinementScopes && typeof refinementScopes === "object" ? refinementScopes : null,
       },
     });
     refreshProjectDataSurface(host, store);

@@ -1326,9 +1326,9 @@ test("buildAssemblyContextMenuItems exposes Add Gap Refinement Task with 4 tools
   assert.deepEqual(items.map((item) => item.label), ["删除", "添加 Gap 精修任务"]);
   assert.deepEqual(items[1].children.map((item) => item.label), [
     "✓ DEGAP",
-    "LR_Gapcloser",
     "TGS-GapCloser",
     "quarTeT",
+    "LR_Gapcloser",
   ]);
   assert.equal(items[1].children[0].disabled, false);
   assert.equal(items[1].children[0].selected, true);
@@ -1341,7 +1341,7 @@ test("buildAssemblyContextMenuItems exposes Add Gap Refinement Task with 4 tools
     name: "deleteFinalPathSegment",
     args: [host, store, { segmentId: "seg-2" }],
   });
-  await items[1].children[2].run();
+  await items[1].children[1].run();
   assert.deepEqual(calls.at(-1), {
     name: "registerManualRefinementLocus",
     args: [host, store, {
@@ -1395,23 +1395,28 @@ test("buildAssemblyContextMenuItems places DEGAP TelSeeker directly in top-level
     "翻转",
     "添加 Gap",
     "添加 Contig",
-    "DEGAP TelSeeker（左端粒）",
+    "添加左端粒精修任务",
   ]);
-  assert.equal(leftItems.at(-1).children, undefined);
-  await leftItems.at(-1).run();
+  assert.deepEqual(
+    leftItems.at(-1).children.map((item) => item.label),
+    ["DEGAP TelSeeker", "Teloclip", "Telocomp"],
+  );
+  await leftItems.at(-1).children[1].run();
   assert.deepEqual(calls.at(-1), {
     name: "registerManualRefinementLocus",
     args: [host, store, {
       chrName: "Chr01",
       kind: "tel_left",
       segmentId: "left",
+      tool: "teloclip",
+      toggle: true,
     }],
   });
 
-  assert.doesNotMatch(buildItems("middle").map((item) => item.label).join("|"), /DEGAP/);
+  assert.doesNotMatch(buildItems("middle").map((item) => item.label).join("|"), /端粒/);
 });
 
-test("buildAssemblyContextMenuItems exposes both top-level DEGAP TelSeeker ends for a single-contig path", async () => {
+test("buildAssemblyContextMenuItems exposes both left and right multi-tool telomere submenus for a single-contig path", async () => {
   const calls = [];
   const host = {};
   const store = createStore({
@@ -1439,16 +1444,18 @@ test("buildAssemblyContextMenuItems exposes both top-level DEGAP TelSeeker ends 
     },
   });
   assert.deepEqual(items.slice(-2).map((item) => item.label), [
-    "DEGAP TelSeeker（左端粒）",
-    "DEGAP TelSeeker（右端粒）",
+    "添加左端粒精修任务",
+    "添加右端粒精修任务",
   ]);
-  await items.at(-1).run();
+  await items.at(-1).children[2].run();
   assert.deepEqual(calls.at(-1), {
     name: "registerManualRefinementLocus",
     args: [host, store, {
       chrName: "Chr01",
       kind: "tel_right",
       segmentId: "only",
+      tool: "telocomp",
+      toggle: true,
     }],
   });
 });

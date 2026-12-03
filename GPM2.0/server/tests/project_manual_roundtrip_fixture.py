@@ -43,16 +43,21 @@ def manual(root, archive):
     rows, patches = [], {}
     lock = WorkspaceLock(root, 'manual-roundtrip-admission'); lock.acquire()
     try:
+        is_v3 = task.get('schema') == 'cgat.app-refinement-tasks.v3'
         for locus in task['loci']:
             for tool in locus['tools']:
                 data = {'degap':b'GATTACA', 'lrgapcloser':b'CCC'}[tool]
-                name = f"patches/{locus['id']}.{tool}.seq"
+                seq_sha = hashlib.sha256(data).hexdigest()
+                name = f"patches/{seq_sha}.seq" if is_v3 else f"patches/{locus['id']}.{tool}.seq"
                 source = directory / (tool+'.seq'); source.write_bytes(data); patches[name] = source
                 n = locus['gap_bp']
-                rows.append({'locus_id':locus['id'], 'tool':tool, 'status':'closed', 'reason':None,
-                             'version':'controlled', 'revision':'controlled', 'attempt_id':tool+'-fixture',
-                             'patch':{'operation':'replace_gap', 'original_length':n, 'original_sha256':hashlib.sha256(b'N'*n).hexdigest(),
-                                      'path':name, 'length':len(data), 'sha256':hashlib.sha256(data).hexdigest()}})
+                row = {'locus_id':locus['id'], 'tool':tool, 'status':'closed', 'reason':None,
+                       'version':'controlled', 'revision':'controlled', 'attempt_id':tool+'-fixture',
+                       'patch':{'operation':'replace_gap', 'original_length':n, 'original_sha256':hashlib.sha256(b'N'*n).hexdigest(),
+                                'path':name, 'length':len(data), 'sha256':seq_sha}}
+                if is_v3:
+                    row['family'] = 'gap'
+                rows.append(row)
         out = publish_results(layout, directory, batch, rows, patches, manifest=task, reads={})
         assert Path(out['delivery']) == layout.path(f'07_delivery/manual/job.manual-{batch[:16]}.patch.zip')
         assert before == public_pair() and len(before)==3

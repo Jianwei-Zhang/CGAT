@@ -154,7 +154,7 @@ def publish_manual_report(layout, batch_dir: Path, manifest: dict, data: dict, r
         "Result bundle / 结果包": _relative(batch_report, delivery),
         "Machine-readable summary / 机器摘要": "summary.json",
     }
-    if data.get("schema") == "cgat.app-refinement-results.v2":
+    if data.get("schema") in ("cgat.app-refinement-results.v2", "cgat.app-refinement-results.v3"):
         from manual_genome import names
         genome=names(layout,batch)["fasta"]
         if not genome.is_file() or sha256_file(genome)!=data["assembly"]["genome_sha256"]:

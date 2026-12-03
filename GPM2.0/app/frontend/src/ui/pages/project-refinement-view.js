@@ -2,15 +2,21 @@ import { renderBackboneComparison } from "./backbone-comparison-view.js";
 import { projectIcon } from "./project-icons.js";
 import { pickZipFilePath } from "../../services/backend-api.js";
 import {
+  commitRefinementSelection,
   getGrtProjectView,
   previewProjectRefinementVersion,
+  previewRefinementSelection,
   getProjectAssemblyViewState,
   importManualRefinementResults,
   listManualRefinementResults,
+  listProjectRefinementScopes,
   undoManualRefinementLocus,
 } from "../../services/workflow-api.js";
 import { clearAssemblySessionCache } from "../shell/assembly-session-cache.js";
 import {
+  MANUAL_REFINEMENT_GAP_TOOLS,
+  MANUAL_REFINEMENT_TEL_TOOLS,
+  MANUAL_REFINEMENT_TEL_TOOL_LABELS,
   MANUAL_REFINEMENT_TOOL_LABELS,
   buildManualRefinementServerCommand,
   normalizeManualRefinementState,
@@ -39,9 +45,31 @@ const COPY = {
     recordHeaders: ["染色体", "长度 (bp)", "片段数", "Gap 片段数"],
     importAction: "导入精修补丁",
     autoPatchImported: "已导入自动精修结果，本次按闭合与工具优先级采用 {n} 个 Gap。",
+    autoPatchImportedV2: "已导入统一自动精修结果（Gap + Telomere），本次按优先级采用 {n} 个位点。",
     projectAdoptions: "项目采用过 {n} 个 Gap",
     autoPatchHydrated: "已补齐已导入工具的来源序列，现有组装未变。",
     autoPatchDuplicate: "这些自动精修结果已在项目中，未重复导入。",
+    unifiedScopesTitle: "统一精修选择（Gap + Telomere）",
+    gapToolsLabel: "Gap 工具",
+    telToolsLabel: "端粒工具",
+    hydrationMissingBanner: "当前为 Light 包（可预览结果），尚缺 {n} 个序列对象；在导入匹配的 .auto.patch.zip 前，含序列的 FASTA/AGP 导出将被阻止。",
+    hydratedBadge: "已就绪",
+    missingBytesBadge: "待补齐序列",
+    lociToggleLabel: "位点详情",
+    previewLoading: "正在计算变更预览…",
+    previewSummary: "预览变更：新增 {gained} · 移除 {lost} · 切换 {switched}（涉及 {chrs}）",
+    previewNoChanges: "当前选择与项目已生效状态一致。",
+    previewProtected: "受保护位点：{n} 个（手动/已撤销/其他作用域不受影响）",
+    previewApply: "应用选择",
+    previewCancel: "取消",
+    previewClearPinAndApply: "解除锁定并应用",
+    commitSuccessMsg: "已应用精修选择（新增 {gained} · 移除 {lost} · 切换 {switched}，版本 r{rev}）。",
+    stalePreviewMsg: "项目精修状态已被其他操作更新，已重新载入最新数据，请重新预览确认。",
+    pinAction: "锁定此候选",
+    undoSlotAction: "撤销位点",
+    resumePriorityAction: "恢复按优先级",
+    modeLabels: { priority: "优先级", pin: "已锁定", none: "已撤销", legacy_locked: "旧版锁定" },
+    scopeCountsSummary: "Gap {ga}/{gad} · Tel {ta}/{tad}",
     tableColumns: ["来源 / 批次", "工具", "闭合或延伸 / 总数", "涉及 Chr", ""],
     importingAction: "正在导入精修结果...",
     workingAction: "正在更新精修状态...",
@@ -94,9 +122,31 @@ const COPY = {
     sectionTitle: "Refinement",
     importAction: "Import refinement patch",
     autoPatchImported: "Automatic results imported; {n} gap closures adopted in this import.",
+    autoPatchImportedV2: "Unified automatic results imported (Gap + Telomere); {n} locus edit(s) adopted in this import.",
     projectAdoptions: "{n} gaps adopted by project",
     autoPatchHydrated: "Added missing sequences for existing tool results. The assembly is unchanged.",
     autoPatchDuplicate: "These automatic results are already in this project.",
+    unifiedScopesTitle: "Unified Refinement Selection (Gap + Telomere)",
+    gapToolsLabel: "Gap tools",
+    telToolsLabel: "Telomere tools",
+    hydrationMissingBanner: "Light package active (preview available); {n} sequence object(s) missing. Sequence-bearing FASTA/AGP export stays blocked until the matching .auto.patch.zip is imported.",
+    hydratedBadge: "Hydrated",
+    missingBytesBadge: "Bytes missing",
+    lociToggleLabel: "Locus details",
+    previewLoading: "Computing selection preview…",
+    previewSummary: "Preview: +{gained} gained · -{lost} removed · {switched} switched (chrs: {chrs})",
+    previewNoChanges: "Selection matches the active project state.",
+    previewProtected: "Protected slots: {n} (manual / undone / other scope preserved)",
+    previewApply: "Apply selection",
+    previewCancel: "Cancel",
+    previewClearPinAndApply: "Clear pin & apply",
+    commitSuccessMsg: "Applied refinement selection (+{gained} / -{lost} / {switched} switched, rev r{rev}).",
+    stalePreviewMsg: "Refinement state changed concurrently; reloaded latest scopes. Please review and apply again.",
+    pinAction: "Pin",
+    undoSlotAction: "Undo slot",
+    resumePriorityAction: "Resume priority",
+    modeLabels: { priority: "Priority", pin: "Pinned", none: "Undone", legacy_locked: "Legacy locked" },
+    scopeCountsSummary: "Gap {ga}/{gad} · Tel {ta}/{tad}",
     tableColumns: ["Source / Batch", "Tool", "Closed or extended / Total", "Chr", ""],
     importingAction: "Importing refinement results...",
     workingAction: "Updating refinement state...",
@@ -240,6 +290,14 @@ function resolveImportedResults(state) {
     return scoped.manualRefinementResults;
   }
   return [];
+}
+
+function resolveRefinementScopes(state) {
+  const scoped = resolveScopedProjectExport(state);
+  if (scoped?.refinementScopes && typeof scoped.refinementScopes === "object") {
+    return scoped.refinementScopes;
+  }
+  return null;
 }
 
 function formatToolLabel(tool) {
@@ -576,11 +634,15 @@ async function reloadAuthoritativeProjectStateAfterRefinement(host, store, { wor
   const getViewState = deps.getProjectAssemblyViewState || getProjectAssemblyViewState;
   const getGrtView = deps.getGrtProjectView || getGrtProjectView;
   const listResults = deps.listManualRefinementResults || listManualRefinementResults;
+  const listScopes = deps.listProjectRefinementScopes || listProjectRefinementScopes;
   const args = { workspaceRoot, projectId };
-  const [viewState, rawGrtView, results] = await Promise.all([
+  const [viewState, rawGrtView, results, scopes] = await Promise.all([
     getViewState(args),
     getGrtView(args).catch(() => ({})),
     listResults(args).catch(() => []),
+    (typeof deps.listProjectRefinementScopes === "function" || Boolean(globalThis.window?.__TAURI__?.core?.invoke))
+      ? Promise.resolve(listScopes(args)).catch(() => null)
+      : Promise.resolve(null),
   ]);
   if (!isSameProjectSession(store.getState(), { workspaceRoot, projectId })) {
     return false;
@@ -614,6 +676,7 @@ async function reloadAuthoritativeProjectStateAfterRefinement(host, store, { wor
       degapProjectState: viewState?.degapProjectState || {},
       grtProjectView: authoritativeGrtView,
       manualRefinementResults: Array.isArray(results) ? results : [],
+      refinementScopes: scopes && typeof scopes === "object" ? scopes : currentState.projectExport?.refinementScopes || null,
     },
   });
   await (deps.reloadProjectOverviewData || reloadProjectOverviewData)(host, store);
@@ -669,7 +732,7 @@ export async function runImportManualRefinementResults(host, store, rerender, de
     if (rawResult?.kind === "automatic") {
       notice = rawResult.duplicate ? copy.autoPatchDuplicate
         : rawResult.sequenceObjectsAdded > 0 && !rawResult.applied && !rawResult.addedTools?.length ? copy.autoPatchHydrated
-          : fmt(copy.autoPatchImported, { n: rawResult.applied ?? 0 });
+          : fmt(rawResult.schemaVersion === 2 ? copy.autoPatchImportedV2 : copy.autoPatchImported, { n: rawResult.applied ?? 0 });
     } else if (result?.isLegacyOnly) {
       notice = fmt(copy.importLegacyOnlyMsg, { sha: shortSha });
     } else if (result?.duplicate) {
@@ -1116,9 +1179,360 @@ function summarizeRefinementGroups(groups, copy, locale) {
   return parts.join(" · ");
 }
 
+let selectionPreviewSeq = 0;
+
+function formatScopeToolLabel(family, tool) {
+  const key = normalizeString(tool).toLowerCase();
+  if (family === "tel") {
+    return MANUAL_REFINEMENT_TEL_TOOL_LABELS[key] || MANUAL_REFINEMENT_TOOL_LABELS[key] || tool;
+  }
+  return MANUAL_REFINEMENT_TOOL_LABELS[key] || tool;
+}
+
+function buildEffectiveScopeMasks(scope, ui) {
+  const base = {};
+  for (const [k, v] of Object.entries(scope?.masks || {})) {
+    base[k] = Boolean(v);
+  }
+  const gapTools = Array.isArray(scope?.tools?.gap) ? scope.tools.gap : [];
+  const telTools = Array.isArray(scope?.tools?.tel) ? scope.tools.tel : [];
+  for (const item of gapTools) {
+    const key = `gap:${item.tool}`;
+    if (!(key in base)) base[key] = Boolean(item.enabled);
+  }
+  for (const item of telTools) {
+    const key = `tel:${item.tool}`;
+    if (!(key in base)) base[key] = Boolean(item.enabled);
+  }
+  if (ui?.selectionScopeId === scope?.scopeId && ui?.selectionMasks && typeof ui.selectionMasks === "object") {
+    return { ...base, ...ui.selectionMasks };
+  }
+  return base;
+}
+
+export async function runPreviewRefinementSelection(host, store, payload, rerender, deps = {}) {
+  const initialState = store.getState();
+  const identity = {
+    workspaceRoot: normalizeString(initialState?.session?.workspacePath),
+    projectId: Number(initialState?.session?.projectId || 0),
+  };
+  if (!buildProjectSessionKey(identity)) return null;
+  const scopeId = normalizeString(payload?.scopeId);
+  if (!scopeId) return null;
+  const masks = payload?.masks && typeof payload.masks === "object" ? { ...payload.masks } : {};
+  const overrides = Array.isArray(payload?.overrides) ? payload.overrides : [];
+  const generation = payload?.generation || null;
+  const seq = ++selectionPreviewSeq;
+
+  setRefinementUi(store, {
+    selectionScopeId: scopeId,
+    selectionGeneration: generation,
+    selectionMasks: masks,
+    selectionOverrides: overrides,
+    selectionPreviewSeq: seq,
+    selectionPreviewLoading: true,
+    selectionPreview: null,
+    selectionError: "",
+  }, identity);
+  rerender?.(host, store);
+
+  const isCurrent = () => (
+    isSameProjectSession(store.getState(), identity)
+    && readScopedRefinementUi(store.getState()).selectionPreviewSeq === seq
+  );
+  try {
+    const previewFn = deps.previewRefinementSelection || previewRefinementSelection;
+    const preview = await previewFn({
+      ...identity,
+      request: {
+        scopeId,
+        ...(generation ? { generation } : {}),
+        masks,
+        overrides,
+      },
+      stateOrLocale: initialState?.locale,
+    });
+    if (!isCurrent()) return null;
+    setRefinementUi(store, {
+      selectionPreviewLoading: false,
+      selectionPreview: preview,
+      selectionError: "",
+    }, identity);
+    rerender?.(host, store);
+    return preview;
+  } catch (error) {
+    if (!isCurrent()) return null;
+    setRefinementUi(store, {
+      selectionPreviewLoading: false,
+      selectionPreview: null,
+      selectionError: String(error?.message || error || "Failed to preview refinement selection."),
+    }, identity);
+    rerender?.(host, store);
+    return null;
+  }
+}
+
+export async function runCommitRefinementSelection(host, store, payload, rerender, deps = {}) {
+  const initialState = store.getState();
+  const copy = COPY[initialState?.locale === "en" ? "en" : "zh"];
+  const identity = {
+    workspaceRoot: normalizeString(initialState?.session?.workspacePath),
+    projectId: Number(initialState?.session?.projectId || 0),
+  };
+  if (!buildProjectSessionKey(identity)) return false;
+  const ui = readScopedRefinementUi(initialState);
+  const preview = payload?.preview || ui.selectionPreview;
+  const scopeId = normalizeString(payload?.scopeId || ui.selectionScopeId || preview?.scopeId);
+  if (!preview?.previewToken || !scopeId) return false;
+  const masks = payload?.masks || ui.selectionMasks || {};
+  const overrides = Array.isArray(payload?.overrides)
+    ? payload.overrides
+    : (Array.isArray(ui.selectionOverrides) ? ui.selectionOverrides : []);
+  const generation = payload?.generation ?? ui.selectionGeneration ?? null;
+
+  setRefinementUi(store, {
+    inFlight: true,
+    busyLabel: copy.workingAction,
+    error: "",
+    notice: "",
+    selectionError: "",
+  }, identity);
+  rerender?.(host, store);
+
+  try {
+    await (deps.flushAssemblyProjectState || flushAssemblyProjectState)(host, store);
+    if (!isSameProjectSession(store.getState(), identity)) return false;
+    const commitFn = deps.commitRefinementSelection || commitRefinementSelection;
+    const committed = await commitFn({
+      ...identity,
+      request: {
+        previewToken: preview.previewToken,
+        expectedRevision: Number(preview.expectedRevision ?? 0),
+        scopeId,
+        ...(generation ? { generation } : {}),
+        masks,
+        overrides,
+      },
+      stateOrLocale: initialState?.locale,
+    });
+    if (!isSameProjectSession(store.getState(), identity)) return false;
+    await reloadAuthoritativeProjectStateAfterRefinement(host, store, identity, deps);
+    if (!isSameProjectSession(store.getState(), identity)) return false;
+    setRefinementUi(store, {
+      inFlight: false,
+      busyLabel: "",
+      selectionScopeId: "",
+      selectionGeneration: null,
+      selectionMasks: null,
+      selectionOverrides: [],
+      selectionPreview: null,
+      selectionPreviewLoading: false,
+      selectionError: "",
+      error: "",
+      notice: fmt(copy.commitSuccessMsg, {
+        gained: committed?.gained ?? 0,
+        lost: committed?.lost ?? 0,
+        switched: committed?.switched ?? 0,
+        rev: committed?.revision ?? "",
+      }),
+    }, identity);
+    rerender?.(host, store);
+    return true;
+  } catch (error) {
+    if (!isSameProjectSession(store.getState(), identity)) return false;
+    const msg = String(error?.message || error || "Failed to commit refinement selection.");
+    const isStale = msg.includes("CONFLICT_STALE_PREVIEW");
+    if (isStale) {
+      await reloadAuthoritativeProjectStateAfterRefinement(host, store, identity, deps).catch(() => {});
+    }
+    setRefinementUi(store, {
+      inFlight: false,
+      busyLabel: "",
+      selectionPreview: isStale ? null : ui.selectionPreview,
+      selectionError: isStale ? copy.stalePreviewMsg : msg,
+      error: isStale ? copy.stalePreviewMsg : msg,
+    }, identity);
+    rerender?.(host, store);
+    return false;
+  }
+}
+
+function renderScopeToolGroup(scope, family, toolsOrder, label, effectiveMasks, busy, copy) {
+  const declared = Array.isArray(scope?.tools?.[family]) ? scope.tools[family] : [];
+  if (!declared.length) return "";
+  const declaredByTool = new Map(declared.map((item) => [item.tool, item]));
+  const orderedTools = toolsOrder.filter((t) => declaredByTool.has(t));
+  for (const item of declared) {
+    if (!orderedTools.includes(item.tool)) orderedTools.push(item.tool);
+  }
+  const boxes = orderedTools.map((tool) => {
+    const key = `${family}:${tool}`;
+    const checked = Boolean(effectiveMasks[key]);
+    return `<label class="project-refinement-tool-check${checked ? " is-checked" : ""}">
+      <input
+        type="checkbox"
+        data-ref-scope-tool-checkbox
+        data-scope-id="${escapeAttr(scope.scopeId)}"
+        data-tool-key="${escapeAttr(key)}"
+        ${checked ? "checked" : ""}
+        ${busy ? "disabled" : ""}
+      />
+      <span>${escapeHtml(formatScopeToolLabel(family, tool))}</span>
+    </label>`;
+  }).join("");
+  return `<div class="project-refinement-tool-group" data-ref-tool-group="${escapeAttr(family)}">
+    <span class="project-refinement-tool-group-label">${escapeHtml(label)}</span>
+    <div class="project-refinement-tool-checks">${boxes}</div>
+  </div>`;
+}
+
+function renderScopeLociList(scope, busy, copy) {
+  const loci = Array.isArray(scope?.loci) ? scope.loci : [];
+  if (!loci.length) return "";
+  const items = loci.map((locus) => {
+    const modeLabel = copy.modeLabels?.[locus.mode] || locus.mode || "";
+    const activeToolLabel = locus.activeTool ? formatScopeToolLabel(locus.family, locus.activeTool) : "—";
+    const candidates = (Array.isArray(locus.candidates) ? locus.candidates : []).map((cand) => {
+      const toolLabel = formatScopeToolLabel(locus.family, cand.tool);
+      const proof = cand.proof || {};
+      const deltaBp = proof.accepted_delta_bp ?? proof.patch?.length ?? null;
+      const repeats = proof.after?.repeat_count ?? proof.tel_evidence?.repeat_count ?? null;
+      const tier = proof.support_tier ?? proof.tel_evidence?.support_tier ?? "";
+      const metaParts = [
+        cand.status,
+        deltaBp != null ? `+${deltaBp} bp` : "",
+        repeats != null ? `${repeats}x` : "",
+        tier,
+      ].filter(Boolean);
+      const hydrationBadge = cand.hydrated === false
+        ? `<span class="project-refinement-badge is-warn">${escapeHtml(copy.missingBytesBadge)}</span>`
+        : `<span class="project-refinement-badge is-ok">${escapeHtml(copy.hydratedBadge)}</span>`;
+      const canPin = (cand.status === "closed" || cand.status === "extended") && (!cand.applied || locus.mode !== "pin");
+      const pinBtn = canPin
+        ? `<button type="button" class="button ghost project-refinement-locate" data-ref-locus-pin data-scope-id="${escapeAttr(scope.scopeId)}" data-slot="${escapeAttr(locus.slot)}" data-candidate-id="${escapeAttr(cand.candidateId)}" ${busy ? "disabled" : ""}>${escapeHtml(copy.pinAction)}</button>`
+        : "";
+      return `<div class="project-refinement-cand-row${cand.applied ? " is-active" : ""}" data-ref-cand-tool="${escapeAttr(cand.tool)}">
+        <span class="project-refinement-tag">${escapeHtml(toolLabel)}</span>
+        <span class="muted">${escapeHtml(metaParts.join(" · "))}</span>
+        ${hydrationBadge}
+        ${pinBtn}
+      </div>`;
+    }).join("");
+    const slotControls = [
+      locus.activeCandidateId
+        ? `<button type="button" class="button ghost project-refinement-locate" data-ref-locus-undo data-scope-id="${escapeAttr(scope.scopeId)}" data-slot="${escapeAttr(locus.slot)}" ${busy ? "disabled" : ""}>${escapeHtml(copy.undoSlotAction)}</button>`
+        : "",
+      locus.mode === "pin" || locus.mode === "none"
+        ? `<button type="button" class="button ghost project-refinement-locate" data-ref-locus-resume data-scope-id="${escapeAttr(scope.scopeId)}" data-slot="${escapeAttr(locus.slot)}" ${busy ? "disabled" : ""}>${escapeHtml(copy.resumePriorityAction)}</button>`
+        : "",
+    ].filter(Boolean).join("");
+    return `<li class="project-refinement-item" data-ref-slot="${escapeAttr(locus.slot)}">
+      <div class="project-refinement-item-main">
+        <span class="project-refinement-chr">${escapeHtml(locus.chr)}</span>
+        <span>${escapeHtml(locus.slot)}</span>
+        <span class="project-refinement-badge is-neutral">${escapeHtml(modeLabel)}</span>
+        <span class="project-refinement-tag">${escapeHtml(`${copy.activeToolPrefix}: ${activeToolLabel}`)}</span>
+        ${slotControls}
+      </div>
+      <div class="project-refinement-cands">${candidates}</div>
+    </li>`;
+  }).join("");
+  return `<ul class="project-refinement-sublist" data-ref-scope-loci-list="${escapeAttr(scope.scopeId)}">${items}</ul>`;
+}
+
+function renderScopePreviewBanner(scope, ui, busy, copy) {
+  if (ui.selectionScopeId !== scope.scopeId) return "";
+  if (ui.selectionPreviewLoading) {
+    return `<div class="project-refinement-notice" role="status" data-ref-selection-preview><p>${escapeHtml(copy.previewLoading)}</p></div>`;
+  }
+  if (ui.selectionError) {
+    return `<div class="project-refinement-notice is-error" role="alert" data-ref-selection-preview><p>${escapeHtml(ui.selectionError)}</p></div>`;
+  }
+  const preview = ui.selectionPreview;
+  if (!preview) return "";
+  const gained = preview.gained?.length || 0;
+  const lost = preview.lost?.length || 0;
+  const switched = preview.switched?.length || 0;
+  const chrs = (preview.changedChromosomes || []).join(", ") || "—";
+  const conflicts = Array.isArray(preview.conflicts) ? preview.conflicts : [];
+  const pinConflicts = conflicts.filter((c) => c.kind === "pinned_tool_disabled" && c.blocking);
+  const protectedCount = preview.protected?.length || 0;
+  return `<div class="project-refinement-notice${conflicts.some((c) => c.blocking) ? " is-error" : ""}" role="status" data-ref-selection-preview>
+    <div>
+      <p>${escapeHtml(gained + lost + switched > 0
+        ? fmt(copy.previewSummary, { gained, lost, switched, chrs })
+        : copy.previewNoChanges)}</p>
+      ${protectedCount > 0 ? `<p class="muted">${escapeHtml(fmt(copy.previewProtected, { n: protectedCount }))}</p>` : ""}
+      ${conflicts.map((c) => `<p role="alert">${escapeHtml(c.message)}</p>`).join("")}
+    </div>
+    <div class="project-refinement-item-actions">
+      ${pinConflicts.length
+        ? `<button type="button" class="button primary project-refinement-locate" data-ref-selection-clear-pin data-scope-id="${escapeAttr(scope.scopeId)}" ${busy ? "disabled" : ""}>${escapeHtml(copy.previewClearPinAndApply)}</button>`
+        : ""}
+      ${preview.canCommit
+        ? `<button type="button" class="button primary project-refinement-locate" data-ref-selection-commit data-scope-id="${escapeAttr(scope.scopeId)}" ${busy ? "disabled" : ""}>${escapeHtml(copy.previewApply)}</button>`
+        : ""}
+      <button type="button" class="button ghost project-refinement-locate" data-ref-selection-cancel ${busy ? "disabled" : ""}>${escapeHtml(copy.previewCancel)}</button>
+    </div>
+  </div>`;
+}
+
+function renderUnifiedRefinementScopes(refinementScopes, ui, busy, copy) {
+  const scopes = Array.isArray(refinementScopes?.scopes) ? refinementScopes.scopes : [];
+  if (!scopes.length) return "";
+  const missingObjs = Array.isArray(refinementScopes?.hydration?.missingSequenceObjects)
+    ? refinementScopes.hydration.missingSequenceObjects
+    : [];
+  const hydrationBanner = refinementScopes?.hydration?.patchBytesAvailable === false
+    ? `<div class="project-refinement-notice is-warn" role="status" data-ref-hydration-banner>
+        <p>${escapeHtml(fmt(copy.hydrationMissingBanner, { n: missingObjs.length }))}</p>
+      </div>`
+    : "";
+  const expandedScopeId = normalizeString(ui.expandedScopeLociId);
+  const cards = scopes.map((scope) => {
+    const isAuto = scope.kind === "auto" || scope.scopeId === "auto";
+    const title = isAuto
+      ? copy.autoTitle
+      : `${copy.manualTitle} #${String(scope.scopeId || "").replace(/^manual:/, "").slice(0, 8)}`;
+    const genShort = String(scope.activeGeneration || "").slice(0, 8);
+    const counts = scope.counts || {};
+    const countsText = fmt(copy.scopeCountsSummary, {
+      ga: counts.gap?.applied ?? 0,
+      gad: counts.gap?.admitted ?? 0,
+      ta: counts.tel?.applied ?? 0,
+      tad: counts.tel?.admitted ?? 0,
+    });
+    const effectiveMasks = buildEffectiveScopeMasks(scope, ui);
+    const lociOpen = expandedScopeId === scope.scopeId;
+    const hasLoci = Array.isArray(scope.loci) && scope.loci.length > 0;
+    return `<div class="project-refinement-scope-card" data-ref-scope-card="${escapeAttr(scope.scopeId)}">
+      <div class="project-refinement-scope-head">
+        <strong>${escapeHtml(title)}</strong>
+        ${genShort ? `<code class="project-refinement-batch-id">${escapeHtml(genShort)}</code>` : ""}
+        <span class="muted">${escapeHtml(countsText)}</span>
+        ${hasLoci
+          ? `<button type="button" class="button ghost project-refinement-locate" data-ref-scope-toggle-loci="${escapeAttr(scope.scopeId)}" aria-expanded="${lociOpen ? "true" : "false"}">${escapeHtml(copy.lociToggleLabel)} ${lociOpen ? "▴" : "▾"}</button>`
+          : ""}
+      </div>
+      <div class="project-refinement-scope-tools">
+        ${renderScopeToolGroup(scope, "gap", MANUAL_REFINEMENT_GAP_TOOLS, copy.gapToolsLabel, effectiveMasks, busy, copy)}
+        ${renderScopeToolGroup(scope, "tel", MANUAL_REFINEMENT_TEL_TOOLS, copy.telToolsLabel, effectiveMasks, busy, copy)}
+      </div>
+      ${renderScopePreviewBanner(scope, ui, busy, copy)}
+      ${lociOpen ? renderScopeLociList(scope, busy, copy) : ""}
+    </div>`;
+  }).join("");
+  return `<div class="project-refinement-unified-scopes" data-ref-unified-scopes>
+    ${hydrationBanner}
+    ${cards}
+  </div>`;
+}
+
 export function renderProjectRefinementCard(state) {
   const copy = COPY[state?.locale === "en" ? "en" : "zh"];
   const model = buildProjectRefinementModel(state);
+  const refinementScopes = resolveRefinementScopes(state);
+  const scopeCount = Array.isArray(refinementScopes?.scopes) ? refinementScopes.scopes.length : 0;
   const ui = readScopedRefinementUi(state);
   const inFlightForCurrentProject = Boolean(ui.inFlight);
   const busy = Boolean(state?.importer?.inFlight || state?.initializer?.autoPipelineRunning || inFlightForCurrentProject);
@@ -1126,14 +1540,16 @@ export function renderProjectRefinementCard(state) {
 
   const groups = buildRefinementOverviewGroups(model, copy);
   const rowCount = groups.reduce((sum, group) => sum + group.rows.length, 0);
-  const formattedRowCount = rowCount.toLocaleString(state?.locale === "en" ? "en-US" : "zh-CN");
+  const displayCount = rowCount || scopeCount;
+  const formattedRowCount = displayCount.toLocaleString(state?.locale === "en" ? "en-US" : "zh-CN");
   const importLabel = inFlightForCurrentProject ? (ui.busyLabel || copy.importingAction) : copy.importAction;
-  const defaultExpanded = rowCount > 0 && rowCount <= AUTO_COLLAPSE_REFINEMENT_THRESHOLD;
+  const defaultExpanded = displayCount > 0 && displayCount <= AUTO_COLLAPSE_REFINEMENT_THRESHOLD;
   const expanded = isOverviewSectionExpanded(state, "refinement", {
     defaultExpanded,
-    forceExpanded: Boolean(ui.error || ui.notice || ui.copyFeedback || expandedBatchKey || ui.previewId),
+    forceExpanded: Boolean(ui.error || ui.notice || ui.copyFeedback || expandedBatchKey || ui.previewId || ui.selectionScopeId || ui.expandedScopeLociId),
   });
   const summary = !expanded ? summarizeRefinementGroups(groups, copy, state?.locale) : "";
+  const unifiedScopesMarkup = renderUnifiedRefinementScopes(refinementScopes, ui, busy, copy);
 
   const feedbackBanner = ui.error
     ? `<div class="project-refinement-notice is-error" role="alert" data-project-refinement-notice>
@@ -1220,12 +1636,13 @@ export function renderProjectRefinementCard(state) {
     <div id="project-refinement-body" class="project-section-body"${expanded ? "" : " hidden"}>
       ${feedbackBanner}
       ${copyFeedbackMarkup}
+      ${unifiedScopesMarkup}
       ${groups.length
         ? `<div class="project-refinement-table-scroll" tabindex="0" role="region" aria-label="${escapeAttr(copy.sectionTitle)}"><table class="project-refinement-table" aria-labelledby="project-refinement-title">
             <thead><tr>${copy.tableColumns.map((col) => `<th scope="col">${escapeHtml(col)}</th>`).join("")}</tr></thead>
             <tbody>${tbodyMarkup}</tbody>
           </table></div>`
-        : `<p class="muted project-refinement-note">${escapeHtml(copy.emptyNote)}</p>`}
+        : (!unifiedScopesMarkup ? `<p class="muted project-refinement-note">${escapeHtml(copy.emptyNote)}</p>` : "")}
     </div>
   </section>`;
 }
@@ -1304,6 +1721,112 @@ export function bindProjectRefinementCard(host, store, rerender, deps = {}) {
       return;
     }
 
+    const toggleScopeLociBtn = event.target?.closest?.("[data-ref-scope-toggle-loci]");
+    if (toggleScopeLociBtn) {
+      const sid = normalizeString(toggleScopeLociBtn.dataset.refScopeToggleLoci);
+      const current = normalizeString(readScopedRefinementUi(store.getState()).expandedScopeLociId);
+      setRefinementUi(store, { expandedScopeLociId: current === sid ? "" : sid });
+      rerender?.(host, store);
+      return;
+    }
+
+    const commitSelBtn = event.target?.closest?.("[data-ref-selection-commit]");
+    if (commitSelBtn) {
+      void runCommitRefinementSelection(host, store, { scopeId: commitSelBtn.dataset.scopeId }, rerender, deps);
+      return;
+    }
+
+    const clearPinBtn = event.target?.closest?.("[data-ref-selection-clear-pin]");
+    if (clearPinBtn) {
+      const state = store.getState();
+      const ui = readScopedRefinementUi(state);
+      const conflicts = Array.isArray(ui.selectionPreview?.conflicts) ? ui.selectionPreview.conflicts : [];
+      const clearOverrides = [
+        ...(Array.isArray(ui.selectionOverrides) ? ui.selectionOverrides : []),
+        ...conflicts
+          .filter((c) => c.kind === "pinned_tool_disabled" && c.slot)
+          .map((c) => ({ slot: c.slot, action: "clear_pin" })),
+      ];
+      void runPreviewRefinementSelection(host, store, {
+        scopeId: clearPinBtn.dataset.scopeId || ui.selectionScopeId,
+        generation: ui.selectionGeneration,
+        masks: ui.selectionMasks || {},
+        overrides: clearOverrides,
+      }, rerender, deps).then((preview) => {
+        if (preview?.canCommit) {
+          return runCommitRefinementSelection(host, store, {
+            scopeId: preview.scopeId,
+            preview,
+            masks: ui.selectionMasks || {},
+            overrides: clearOverrides,
+          }, rerender, deps);
+        }
+        return false;
+      });
+      return;
+    }
+
+    const cancelSelBtn = event.target?.closest?.("[data-ref-selection-cancel]");
+    if (cancelSelBtn) {
+      setRefinementUi(store, {
+        selectionScopeId: "",
+        selectionGeneration: null,
+        selectionMasks: null,
+        selectionOverrides: [],
+        selectionPreview: null,
+        selectionPreviewLoading: false,
+        selectionError: "",
+      });
+      rerender?.(host, store);
+      return;
+    }
+
+    const pinLocusBtn = event.target?.closest?.("[data-ref-locus-pin]");
+    if (pinLocusBtn) {
+      const state = store.getState();
+      const scopeId = normalizeString(pinLocusBtn.dataset.scopeId);
+      const slot = normalizeString(pinLocusBtn.dataset.slot);
+      const candidateId = normalizeString(pinLocusBtn.dataset.candidateId);
+      const scope = resolveRefinementScopes(state)?.scopes?.find((s) => s.scopeId === scopeId);
+      const masks = buildEffectiveScopeMasks(scope, readScopedRefinementUi(state));
+      void runPreviewRefinementSelection(host, store, {
+        scopeId,
+        masks,
+        overrides: [{ slot, action: "pin", candidateId }],
+      }, rerender, deps);
+      return;
+    }
+
+    const undoSlotBtn = event.target?.closest?.("[data-ref-locus-undo]");
+    if (undoSlotBtn) {
+      const state = store.getState();
+      const scopeId = normalizeString(undoSlotBtn.dataset.scopeId);
+      const slot = normalizeString(undoSlotBtn.dataset.slot);
+      const scope = resolveRefinementScopes(state)?.scopes?.find((s) => s.scopeId === scopeId);
+      const masks = buildEffectiveScopeMasks(scope, readScopedRefinementUi(state));
+      void runPreviewRefinementSelection(host, store, {
+        scopeId,
+        masks,
+        overrides: [{ slot, action: "undo" }],
+      }, rerender, deps);
+      return;
+    }
+
+    const resumeSlotBtn = event.target?.closest?.("[data-ref-locus-resume]");
+    if (resumeSlotBtn) {
+      const state = store.getState();
+      const scopeId = normalizeString(resumeSlotBtn.dataset.scopeId);
+      const slot = normalizeString(resumeSlotBtn.dataset.slot);
+      const scope = resolveRefinementScopes(state)?.scopes?.find((s) => s.scopeId === scopeId);
+      const masks = buildEffectiveScopeMasks(scope, readScopedRefinementUi(state));
+      void runPreviewRefinementSelection(host, store, {
+        scopeId,
+        masks,
+        overrides: [{ slot, action: "resume_priority" }],
+      }, rerender, deps);
+      return;
+    }
+
     const locateBtn = event.target?.closest?.("[data-project-refinement-locate-chr]");
     if (locateBtn) {
       const chrName = normalizeString(locateBtn.dataset.projectRefinementLocateChr);
@@ -1322,6 +1845,24 @@ export function bindProjectRefinementCard(host, store, rerender, deps = {}) {
       });
       globalThis.window?.dispatchEvent?.(new Event("gpm-next:route-refresh"));
     }
+  });
+  host.addEventListener("change", (event) => {
+    const checkbox = event.target?.closest?.("[data-ref-scope-tool-checkbox]");
+    if (!checkbox) return;
+    const state = store.getState();
+    const scopeId = normalizeString(checkbox.dataset.scopeId);
+    const toolKey = normalizeString(checkbox.dataset.toolKey);
+    if (!scopeId || !toolKey) return;
+    const ui = readScopedRefinementUi(state);
+    const scope = resolveRefinementScopes(state)?.scopes?.find((s) => s.scopeId === scopeId);
+    const masks = buildEffectiveScopeMasks(scope, ui);
+    masks[toolKey] = Boolean(checkbox.checked);
+    void runPreviewRefinementSelection(host, store, {
+      scopeId,
+      generation: ui.selectionScopeId === scopeId ? ui.selectionGeneration : null,
+      masks,
+      overrides: ui.selectionScopeId === scopeId && Array.isArray(ui.selectionOverrides) ? ui.selectionOverrides : [],
+    }, rerender, deps);
   });
   host[PROJECT_REFINEMENT_BOUND] = true;
 }

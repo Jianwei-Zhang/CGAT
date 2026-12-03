@@ -73,8 +73,10 @@ class Pipeline(Case):
         proof = current(self.layout)
         self.assertEqual(proof["tools"]["degap"]["new_positive"], 1)
         self.assertEqual(proof["tools"]["teloclip"]["accepted_bp"], 0)
-        manifest = verify(self.layout.path(proof["collection"]))
-        self.assertEqual(set(manifest["variants"]), {"tel-lgz-degap", "tel-lgz-teloclip"})
+        self.assertEqual(proof["schema"], "cgat.telomere-batch.v2")
+        self.assertIsNone(proof["collection"])
+        self.assertEqual(list(self.layout.path("07_delivery").glob("*.telomere.*")), [])
+        self.assertEqual(set(proof["immutable_variants"]), {"tel-lgz-degap", "tel-lgz-teloclip"})
         self.assertEqual(
             self.layout.path("05_final/job.tel-lgz-teloclip.fa").read_bytes(),
             (parent / "assembly.fa").read_bytes(),
@@ -95,8 +97,10 @@ class Pipeline(Case):
             native.assert_not_called()
         self.assertTrue(validate_completion(self.layout.root, "mock")[0])
         validate_catalog(self.layout, gapsha)
-        manifest = verify(self.layout.path(current(self.layout)["collection"]))
-        self.assertFalse(manifest["variants"])
+        proof = current(self.layout)
+        self.assertEqual(proof["schema"], "cgat.telomere-batch.v2")
+        self.assertIsNone(proof["collection"])
+        self.assertFalse(proof["immutable_variants"])
 
     def test_successful_three_way_and_rerun(self):
         parent, req, gapsha = self.setup_job()
@@ -122,7 +126,8 @@ class Pipeline(Case):
             self.assertEqual(a, dict.fromkeys(req["selected"], 2))
             self.assertTrue(validate_completion(self.layout.root, "again")[0])
             self.assertNotEqual(current(self.layout)["batch"], first["batch"])
-            self.assertEqual(len(verify(self.layout.path(first["collection"]))["variants"]), 3)
+            self.assertEqual(len(first["immutable_variants"]), 3)
+            self.assertEqual(list(self.layout.path("07_delivery").glob("*.telomere.*")), [])
         validate_catalog(self.layout, gapsha)
 
     def test_input_drift_cannot_publish_good_sibling(self):

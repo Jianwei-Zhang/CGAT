@@ -74,7 +74,7 @@ test("renderManualRefinementCard renders separate Gap and Tel blocks, per-tool g
   assert.doesNotMatch(bothHtml, /manual-ref-gap-tool-stack|manual-ref-feedback/);
   assert.doesNotMatch(bothHtml, /data-manual-ref-gap-row="Chr02\tgap\tgap-9"/);
   assert.match(bothHtml, /data-app-tooltip="ctg_left_very_long_identifier_001 ↔ ctg_right_very_long_identifier_002"[\s\S]*?data-app-tooltip-overflow/);
-  assert.match(bothHtml, /manual-ref-fixed-tool[\s\S]*?>DEGAP TelSeeker<\/span>/);
+  assert.match(bothHtml, /data-manual-ref-tel-tools[\s\S]*?>DEGAP TelSeeker<\/span>[\s\S]*?>Teloclip<\/span>[\s\S]*?>Telocomp<\/span>/);
   assert.match(bothHtml, /data-manual-ref-motif-input[\s\S]*?value="TTTAGGG"/);
   assert.match(bothHtml, /data-manual-ref-settings-open/);
   assert.match(bothHtml, /button primary tiny manual-ref-export-primary"[\s\S]*?data-manual-ref-export="current-chr"[\s\S]*?导出 \(3\)/);

@@ -169,6 +169,21 @@ export async function previewProjectRefinementVersion(args) {
   return tauri.previewProjectRefinementVersion(args);
 }
 
+export async function listProjectRefinementScopes(args) {
+  if (!isTauriRuntime()) throw new Error(args.stateOrLocale === "en" ? "Refinement scopes require the desktop App." : "精修作用域需要桌面 App。");
+  return tauri.listProjectRefinementScopes(args);
+}
+
+export async function previewRefinementSelection(args) {
+  if (!isTauriRuntime()) throw new Error(args.stateOrLocale === "en" ? "Refinement selection preview requires the desktop App." : "精修选择预览需要桌面 App。");
+  return tauri.previewRefinementSelection(args);
+}
+
+export async function commitRefinementSelection(args) {
+  if (!isTauriRuntime()) throw new Error(args.stateOrLocale === "en" ? "Refinement selection commit requires the desktop App." : "提交精修选择需要桌面 App。");
+  return tauri.commitRefinementSelection(args);
+}
+
 export async function getGrtProjectView({ workspaceRoot, projectId }) {
   if (isTauriRuntime()) {
     return tauri.getGrtProjectView({ workspaceRoot, projectId });

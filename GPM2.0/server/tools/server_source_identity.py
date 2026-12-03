@@ -93,6 +93,50 @@ def completed_refinement_sources(root, dataset, contig):
                 continue
 
 
+def completed_telomere_sources(root, dataset, contig):
+    """Discover immutable committed automatic Tel accepted sequences, never mutable 05_final paths."""
+    layout = WorkspaceLayout.detect(root)
+    if not layout.project_delivery:
+        return
+    pubs_dir = layout.path(".runtime/telomere/batch-publication")
+    if not pubs_dir.is_dir() or pubs_dir.is_symlink():
+        return
+    for proof_path in sorted(pubs_dir.glob("*.json")):
+        try:
+            if proof_path.is_symlink() or not proof_path.is_file():
+                continue
+            proof = read_object(proof_path)
+            if proof.get("schema") != "cgat.telomere-batch.v2":
+                continue
+            imm_map = proof.get("immutable_variants") or {}
+            for key, imm in sorted(imm_map.items()):
+                patch_sha = imm.get("patch_sha256")
+                patch_rel = imm.get("patch_rel")
+                imm_dir = imm.get("dir")
+                if not patch_sha or not patch_rel or not imm_dir:
+                    continue
+                ver_path = layout.path(imm_dir + "/portable_version.json")
+                if ver_path.is_symlink() or not ver_path.is_file():
+                    continue
+                ver = read_object(ver_path)
+                if ver.get("original_key") != key:
+                    continue
+                tool = ver.get("tool")
+                expected_datasets = {
+                    f"tel:{tool}",
+                    f"refinement:tel:{tool}",
+                    f"telomere:{key}",
+                    key,
+                }
+                if dataset not in expected_datasets:
+                    continue
+                if any(a.get("record_id") == contig and a.get("fasta_object_sha256") == patch_sha for a in (ver.get("additions") or [])):
+                    source = layout.path(relative_path(patch_rel))
+                    yield source, patch_sha, "completed_telomere:" + str(ver.get("attempt", ""))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+
+
 def candidates(root, member):
     layout = WorkspaceLayout.detect(root)
     dataset, contig = member["dataset"], member["name"]
@@ -100,6 +144,7 @@ def candidates(root, member):
         if (row["dataset_name"], row["seq_name"]) == (dataset, contig):
             yield layout.path(relative_path(row["fasta_relpath"])), None, "original"
     yield from completed_refinement_sources(root, dataset, contig)
+    yield from completed_telomere_sources(root, dataset, contig)
     if layout.version == 2:
         from degap_manual_catalog import bound_current
         catalog, manifest, pointer = bound_current(root)

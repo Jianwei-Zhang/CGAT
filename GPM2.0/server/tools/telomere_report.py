@@ -1,5 +1,6 @@
 import csv
 import re
+from refinement_policy import DEFAULT_POLICY_ID, policy_order
 from render_telomere_report import page
 from telomere_admission import molecule_count
 from run_orchestration import sha256_file
@@ -97,11 +98,17 @@ def write(directory, batch, parent, census, tools, rows):
         )
         (target / "report.html").write_text(page(parent, subset, tool))
         links.append((tool + "/report.html", tool))
+    tel_order = policy_order("tel", DEFAULT_POLICY_ID)
+    default_by_end = {
+        end_key: next((t for t in tel_order if t in winners), None)
+        for end_key, winners in positives.items()
+    }
     durable_json(
         directory / "comparison.json",
         dict(
             schema="cgat.telomere-comparison",
             schema_version=1,
+            policy_id=DEFAULT_POLICY_ID,
             batch=batch,
             parent=parent,
             census=census,
@@ -110,6 +117,7 @@ def write(directory, batch, parent, census, tools, rows):
             attempted=0 if census["skip"] else len(census["targets"]),
             tools=tools,
             accepted_by_end=positives,
+            server_default_by_end=default_by_end,
             ends=rows,
         ),
     )

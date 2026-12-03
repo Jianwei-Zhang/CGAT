@@ -28,6 +28,7 @@ pub use results::{
 
 const SCHEMA: &str = "cgat.app-refinement-tasks.v1";
 const SNAPSHOT_TASKS: &str = "cgat.app-refinement-tasks.v2";
+const TASKS_V3: &str = "cgat.app-refinement-tasks.v3";
 const MANIFEST: &str = "refinement_tasks.json";
 const TOOLS: &[&str] = &["degap", "lrgapcloser", "tgsgapcloser", "quartet"];
 const MAX_MANIFEST: usize = 8 * 1024 * 1024;
@@ -103,6 +104,10 @@ struct ToolParametersRequest {
     lrgapcloser: Option<LrGapcloserToolParametersRequest>,
     tgsgapcloser: Option<TgsGapcloserToolParametersRequest>,
     quartet: Option<QuartetToolParametersRequest>,
+    #[serde(default)]
+    teloclip: Option<Map<String, Value>>,
+    #[serde(default)]
+    telocomp: Option<Map<String, Value>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -125,6 +130,8 @@ struct LocusRequest {
     #[serde(default)]
     tools: Vec<String>,
     motif: Option<String>,
+    #[serde(default)]
+    rule_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -383,7 +390,27 @@ fn locate<'a>(rows: &'a [Value], req: &LocusRequest) -> Result<Vec<(&'static str
     }
 }
 
-fn tools_for(req: &LocusRequest) -> Result<Vec<String>> {
+fn tools_for(req: &LocusRequest, v3: bool) -> Result<Vec<String>> {
+    if v3 {
+        if req.tools.is_empty() {
+            bail!("select at least one refinement tool for {}", req.segment_id);
+        }
+        let family = if req.kind == LocusKind::Gap {
+            "gap"
+        } else {
+            "tel"
+        };
+        let policy = crate::refinement_policy::DEFAULT_POLICY_ID;
+        let canonical =
+            crate::refinement_policy::validate_tool_list(family, &req.tools, policy, true, false)?;
+        let order = crate::refinement_policy::policy_order(family, policy)?;
+        let ordered: Vec<String> = order
+            .iter()
+            .filter(|t| canonical.iter().any(|c| c == *t))
+            .cloned()
+            .collect();
+        return Ok(ordered);
+    }
     if req.tools.is_empty() {
         return Ok(vec!["degap".to_owned()]);
     }
@@ -618,6 +645,17 @@ fn validate_tool_parameters(params: &ToolParametersRequest) -> Result<Option<Val
             root.insert("quartet".into(), Value::Object(out));
         }
     }
+    for (name, opt) in [
+        ("teloclip", &params.teloclip),
+        ("telocomp", &params.telocomp),
+    ] {
+        if let Some(map) = opt {
+            if !map.is_empty() {
+                bail!("invalid {name} tool_parameters: expected empty object");
+            }
+            root.insert(name.into(), Value::Object(Map::new()));
+        }
+    }
     if root.is_empty() {
         Ok(None)
     } else {
@@ -644,6 +682,14 @@ fn build_manifest(
         .map(validate_tool_parameters)
         .transpose()?
         .flatten();
+    let is_v3 = snapshot.is_some();
+    if !is_v3
+        && tool_parameters
+            .as_ref()
+            .is_some_and(|p| p.get("teloclip").is_some() || p.get("telocomp").is_some())
+    {
+        bail!("teloclip/telocomp parameters require a project snapshot v3 batch");
+    }
     let origin: String = conn
         .query_row(
             "SELECT q4_artifact_sha256 FROM grt_package WHERE id=1",
@@ -695,7 +741,7 @@ fn build_manifest(
         if !ids.insert(id.clone()) {
             bail!("duplicate selected locus {}", req.segment_id);
         }
-        let tools = tools_for(req)?;
+        let tools = tools_for(req, is_v3)?;
         task_count += tools.len();
         let mut witnesses = Map::new();
         let mut plans = Map::new();
@@ -716,6 +762,9 @@ fn build_manifest(
             if req.motif.is_some() {
                 bail!("a Gap does not accept a telomere motif");
             }
+            if req.rule_id.is_some() {
+                bail!("a Gap does not accept a telomere rule_id");
+            }
             let gap_bp = positive(&locus["witnesses"]["target"], "gap_bp")?;
             if gap_bp > MAX_GAP_BP {
                 bail!("original Gap N run exceeds 100 Mb at {}", req.segment_id);
@@ -723,6 +772,13 @@ fn build_manifest(
             locus["gap_bp"] = json!(gap_bp);
         } else {
             locus["motif"] = json!(motif_for(conn, req)?);
+            if is_v3 && let Some(rule_id) = &req.rule_id {
+                let rid = rule_id.trim();
+                if rid.is_empty() || rid.chars().any(char::is_control) {
+                    bail!("invalid telomere rule_id");
+                }
+                locus["rule_id"] = json!(rid);
+            }
         }
         loci.push(locus);
     }
@@ -733,7 +789,8 @@ fn build_manifest(
     };
     let mut manifest = json!({"schema":SCHEMA,"export_id":export_id,"origin_fasta_sha256":origin,"reads":reads,"loci":loci});
     if let Some(snapshot) = snapshot {
-        manifest["schema"] = json!(SNAPSHOT_TASKS);
+        manifest["schema"] = json!(TASKS_V3);
+        manifest["policy_id"] = json!(crate::refinement_policy::DEFAULT_POLICY_ID);
         manifest["snapshot_sha256"] = json!(snapshot.digest);
     }
     if let Some(params) = tool_parameters {

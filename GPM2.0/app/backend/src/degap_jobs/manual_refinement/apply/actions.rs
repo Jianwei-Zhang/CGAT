@@ -145,7 +145,7 @@ fn candidate(
     tool: &str,
     origin: &str,
 ) -> Result<(String, Value, ResultRow)> {
-    if !is_sha(result) || !TOOLS.contains(&tool) {
+    if !is_sha(result) || !(TOOLS.contains(&tool) || matches!(tool, "teloclip" | "telocomp")) {
         bail!("invalid refinement candidate identity");
     }
     let (batch, raw): (String, String) = conn.query_row(
@@ -187,7 +187,8 @@ fn candidate(
     if !matches!(row.status, ResultStatus::Closed | ResultStatus::Extended) {
         bail!("only closed Gap or verified telomere extension candidates can be adopted");
     }
-    check_patch_binding(&row, &locus, &mut HashMap::new())?;
+    let is_v3 = export["schema"] == TASKS_V3;
+    check_patch_binding(&row, &locus, is_v3, &mut HashMap::new())?;
     Ok((batch, locus, row))
 }
 

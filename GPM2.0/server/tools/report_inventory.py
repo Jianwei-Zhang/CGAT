@@ -298,7 +298,7 @@ def pickup(layout, batch, manual, verify_content):
             rel,
             expected=committed.get(mode),
             committed=mode in committed,
-            enabled=mode != "auto" or bool((batch or {}).get("tools")),
+            enabled=mode != "auto" or bool((batch or {}).get("tools")) or "auto" in committed or bool(proof.get("tel_batch")),
             size=proof.get("files", {}).get(mode, {}).get("size_bytes"),
         )
         if layout.version == 1 and mode in ("full", "light"):

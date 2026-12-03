@@ -1,0 +1,215 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  MANUAL_REFINEMENT_GAP_TOOLS,
+  MANUAL_REFINEMENT_TEL_TOOLS,
+  addManualRefinementTelTool,
+  buildManualRefinementExportRequest,
+  countManualRefinementJobs,
+  normalizeManualRefinementTools,
+  removeManualRefinementTelTool,
+  resolveManualRefinementTelCandidate,
+} from "../assembly/manual-refinement-state.js";
+import { renderManualRefinementCard } from "../assembly/manual-refinement-card.js";
+import {
+  renderProjectRefinementCard,
+  runCommitRefinementSelection,
+  runPreviewRefinementSelection,
+} from "../project-refinement-view.js";
+
+function createStore(initial) {
+  let state = initial;
+  return {
+    getState: () => state,
+    setState: (patch) => {
+      state = { ...state, ...(typeof patch === "function" ? patch(state) : patch) };
+    },
+  };
+}
+
+test("manual refinement enforces locus-priority-v2 ordering and multi-tool Tel selection without silent DEGAP fallback", () => {
+  assert.deepEqual(MANUAL_REFINEMENT_GAP_TOOLS, ["degap", "tgsgapcloser", "quartet", "lrgapcloser"]);
+  assert.deepEqual(MANUAL_REFINEMENT_TEL_TOOLS, ["degap", "teloclip", "telocomp"]);
+
+  // Canonicalizes telseeker alias in Tel namespace and orders by locus-priority-v2.
+  assert.deepEqual(
+    normalizeManualRefinementTools(["telocomp", "telseeker", "teloclip"], "tel_right"),
+    ["degap", "teloclip", "telocomp"],
+  );
+
+  const entry = {
+    chrName: "Chr01",
+    segments: [
+      { segmentId: "ctg-L", type: "ctg", assemblyCtgId: 1, ctgName: "ctg-L", start: 1, end: 100, overallLen: 100 },
+      { segmentId: "gap-1", type: "gap", gapSizeBp: 100 },
+      { segmentId: "ctg-R", type: "ctg", assemblyCtgId: 2, ctgName: "ctg-R", start: 1, end: 100, overallLen: 100 },
+    ],
+  };
+  const telCand = resolveManualRefinementTelCandidate(entry, "ctg-R", "right", "teloclip");
+  let loci = addManualRefinementTelTool([], telCand, "teloclip").loci;
+  loci = addManualRefinementTelTool(loci, telCand, "telocomp").loci;
+  assert.deepEqual(loci[0].tools, ["teloclip", "telocomp"]);
+  assert.equal(countManualRefinementJobs(loci), 2);
+
+  const built = buildManualRefinementExportRequest({ loci }, { scope: "all", locale: "en" });
+  assert.equal(built.ok, true);
+  assert.deepEqual(built.request.loci, [
+    { chr: "Chr01", kind: "tel_right", segment_id: "ctg-R", tools: ["teloclip", "telocomp"] },
+  ]);
+
+  // Removing all tools from a Tel locus removes the locus cleanly (never silently re-enables DEGAP).
+  loci = removeManualRefinementTelTool(loci, telCand.locusKey, "teloclip");
+  assert.deepEqual(loci[0].tools, ["telocomp"]);
+  loci = removeManualRefinementTelTool(loci, telCand.locusKey, "telocomp");
+  assert.equal(loci.length, 0);
+
+  // Manual task card renders Tel multi-tool checkboxes for DEGAP TelSeeker, Teloclip, Telocomp.
+  const html = renderManualRefinementCard(
+    {
+      chrName: "Chr01",
+      locale: "en",
+      manualRefinement: {
+        panelOpen: true,
+        loci: [
+          { chr: "Chr01", kind: "tel_right", segmentId: "ctg-R", label: "ctg-R", tools: ["teloclip", "telocomp"], motif: "TTAGGG" },
+        ],
+      },
+    },
+    { escapeAttr: (s) => String(s), escapeHtml: (s) => String(s) },
+  );
+  assert.match(html, /DEGAP TelSeeker/);
+  assert.match(html, /Teloclip/);
+  assert.match(html, /Telocomp/);
+});
+
+test("unified Project -> Refinement card renders Gap + Tel tool scopes, Light hydration banner, and preview->commit with stale guard", async () => {
+  const scopesPayload = {
+    projectId: 7,
+    revision: 3,
+    policyId: "locus-priority-v2",
+    hydration: {
+      preview: true,
+      patchBytesAvailable: false,
+      missingSequenceObjects: ["a".repeat(64)],
+    },
+    scopes: [
+      {
+        scopeId: "auto",
+        kind: "auto",
+        policy: "locus-priority-v2",
+        activeGeneration: "1".repeat(64),
+        masks: {
+          "gap:tgsgapcloser": true,
+          "gap:quartet": true,
+          "tel:degap": true,
+          "tel:teloclip": true,
+        },
+        tools: {
+          gap: [
+            { tool: "tgsgapcloser", enabled: true },
+            { tool: "quartet", enabled: true },
+          ],
+          tel: [
+            { tool: "degap", enabled: true },
+            { tool: "teloclip", enabled: true },
+          ],
+        },
+        counts: {
+          gap: { scheduled: 2, admitted: 2, applied: 2 },
+          tel: { scheduled: 2, admitted: 1, applied: 1 },
+        },
+        loci: [
+          {
+            slot: "tel:Chr01:R",
+            chr: "Chr01",
+            family: "tel",
+            ownerScope: "auto",
+            mode: "priority",
+            activeCandidateId: "cid-degap",
+            activeTool: "degap",
+            candidates: [
+              { candidateId: "cid-degap", tool: "degap", status: "extended", hydrated: false, applied: true, proof: { accepted_delta_bp: 30, support_tier: "high" } },
+              { candidateId: "cid-tc", tool: "teloclip", status: "extended", hydrated: false, applied: false, proof: { accepted_delta_bp: 42, support_tier: "medium" } },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  const store = createStore({
+    locale: "en",
+    session: { workspacePath: "/ws", projectId: 7 },
+    initializer: { projectRefinementUi: {} },
+    assembly: { finalPathByChr: {} },
+    projectExport: {
+      projectId: 7,
+      workspacePath: "/ws",
+      grtProjectView: { recipe: {}, autoRefinementEffects: [] },
+      manualRefinementResults: [],
+      refinementScopes: scopesPayload,
+    },
+  });
+
+  const html = renderProjectRefinementCard(store.getState());
+  // ONE unified Import Patch button; no separate Tel tab or second import button.
+  assert.equal((html.match(/data-project-refinement-import/g) || []).length, 1);
+  assert.match(html, /data-ref-hydration-banner/);
+  assert.match(html, /TGS-GapCloser/);
+  assert.match(html, /quarTeT/);
+  assert.match(html, /DEGAP TelSeeker/);
+  assert.match(html, /Teloclip/);
+
+  // Preview -> Commit flow with stale-request guard: slow first preview must not clobber newer preview.
+  let resolveSlow;
+  let callIndex = 0;
+  const previewFn = ({ request }) => {
+    callIndex += 1;
+    if (callIndex === 1) {
+      return new Promise((res) => { resolveSlow = res; });
+    }
+    return Promise.resolve({
+      previewToken: "tok-new",
+      scopeId: request.scopeId,
+      expectedRevision: 3,
+      canCommit: true,
+      changedChromosomes: ["Chr01"],
+      gained: [],
+      lost: [],
+      switched: [{ slot: "tel:Chr01:R", chr: "Chr01", fromTool: "degap", toTool: "teloclip" }],
+      protected: [],
+      conflicts: [],
+      missingBytes: [],
+    });
+  };
+  const slowPromise = runPreviewRefinementSelection({}, store, {
+    scopeId: "auto",
+    masks: { "tel:degap": false, "tel:teloclip": false },
+  }, () => {}, { previewRefinementSelection: previewFn });
+  const fastResult = await runPreviewRefinementSelection({}, store, {
+    scopeId: "auto",
+    masks: { "tel:degap": false, "tel:teloclip": true },
+  }, () => {}, { previewRefinementSelection: previewFn });
+  resolveSlow({ previewToken: "tok-stale", scopeId: "auto", expectedRevision: 3, canCommit: true, changedChromosomes: [], gained: [], lost: [], switched: [], protected: [], conflicts: [] });
+  await slowPromise;
+  assert.equal(fastResult.previewToken, "tok-new");
+  assert.equal(store.getState().initializer.projectRefinementUi.selectionPreview.previewToken, "tok-new");
+
+  let committedReq = null;
+  const ok = await runCommitRefinementSelection({}, store, { scopeId: "auto" }, () => {}, {
+    flushAssemblyProjectState: async () => {},
+    commitRefinementSelection: async ({ request }) => {
+      committedReq = request;
+      return { revision: 4, changedChromosomes: ["Chr01"], gained: 0, lost: 0, switched: 1, idempotent: false, missingBytes: [] };
+    },
+    getProjectAssemblyViewState: async () => ({ finalPathByChr: {} }),
+    getGrtProjectView: async () => ({}),
+    listManualRefinementResults: async () => [],
+    listProjectRefinementScopes: async () => ({ ...scopesPayload, revision: 4 }),
+    reloadProjectOverviewData: async () => {},
+  });
+  assert.equal(ok, true);
+  assert.equal(committedReq.previewToken, "tok-new");
+  assert.equal(committedReq.expectedRevision, 3);
+});

@@ -1,0 +1,74 @@
+{
+  "schema": "cgat.refinement-policy",
+  "schema_version": 1,
+  "default_policy_id": "locus-priority-v2",
+  "legacy_policy_id": "locus-priority-v1",
+  "policies": {
+    "locus-priority-v2": {
+      "gap": [
+        "degap",
+        "tgsgapcloser",
+        "quartet",
+        "lrgapcloser"
+      ],
+      "tel": [
+        "degap",
+        "teloclip",
+        "telocomp"
+      ]
+    },
+    "locus-priority-v1": {
+      "gap": [
+        "degap",
+        "lrgapcloser",
+        "tgsgapcloser",
+        "quartet"
+      ],
+      "tel": [
+        "degap"
+      ]
+    }
+  },
+  "aliases": {
+    "gap": {},
+    "tel": {
+      "telseeker": "degap"
+    }
+  },
+  "tool_labels": {
+    "degap": "DEGAP",
+    "tgsgapcloser": "TGS-GapCloser",
+    "quartet": "quarTeT",
+    "lrgapcloser": "LR_Gapcloser",
+    "teloclip": "Teloclip",
+    "telocomp": "TeloComp"
+  },
+  "schemas": {
+    "auto_patch": {
+      "name": "cgat.project-auto-refinement-patch",
+      "legacy_version": 1,
+      "current_version": 2
+    },
+    "project_delivery": {
+      "name": "cgat.project-delivery",
+      "legacy_version": 1,
+      "current_version": 2,
+      "legacy_workflow": "gpm_grt_app_project_v1",
+      "current_workflow": "gpm_grt_app_project_v2"
+    },
+    "generation_descriptor": "cgat.refinement-generation.v2",
+    "tel_version": "cgat.telomere-auto-version.v1",
+    "tel_anchor_certificate": "cgat.telomere-anchor-certificate.v1",
+    "tel_candidate_rows": "cgat.telomere-candidate-rows.v1",
+    "manual_tasks": {
+      "v1": "cgat.app-refinement-tasks.v1",
+      "v2": "cgat.app-refinement-tasks.v2",
+      "v3": "cgat.app-refinement-tasks.v3"
+    },
+    "manual_results": {
+      "v1": "cgat.app-refinement-results.v1",
+      "v2": "cgat.app-refinement-results.v2",
+      "v3": "cgat.app-refinement-results.v3"
+    }
+  }
+}

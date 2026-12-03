@@ -29,7 +29,13 @@ pub(crate) fn load_auto_records(conn: &Connection, sha: &str) -> Result<BTreeMap
     if !is_hash(sha) {
         bail!("invalid automatic source object identity");
     }
-    let id:i64=conn.query_row("SELECT rowid FROM project_auto_version_object WHERE sha256=?1",[sha],|r|r.get(0)).context("automatic sequence is unavailable; import the matching automatic patch or Full package")?;
+    let id: i64 = conn
+        .query_row(
+            "SELECT rowid FROM project_auto_version_object WHERE sha256=?1",
+            [sha],
+            |r| r.get(0),
+        )
+        .context("automatic sequence is unavailable; import the matching automatic patch or Full package")?;
     let blob = conn.blob_open(
         DatabaseName::Main,
         "project_auto_version_object",
@@ -49,6 +55,33 @@ pub(crate) fn load_auto_records(conn: &Connection, sha: &str) -> Result<BTreeMap
     use std::io::Seek;
     input.rewind()?;
     read_fasta_records(&mut input, "adopted automatic source", false, &mut || false)
+}
+
+/// Project-authorized read of an automatic sequence object: prevents a Light project
+/// from silently reading an object blob hydrated only in another project of the same DB.
+pub(crate) fn load_auto_records_for_project(
+    conn: &Connection,
+    project_id: i64,
+    sha: &str,
+) -> Result<BTreeMap<String, String>> {
+    let has_v2_scope: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM project_ref_scope WHERE project_id = ?1)",
+        [project_id],
+        |r| r.get(0),
+    )?;
+    if has_v2_scope {
+        let hydrated: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM project_ref_hydrated WHERE project_id = ?1 AND object_sha = ?2)",
+            params![project_id, sha],
+            |r| r.get(0),
+        )?;
+        if !hydrated {
+            bail!(
+                "automatic sequence object {sha} is not hydrated for project {project_id}; import the matching automatic patch or Full package before exporting sequence"
+            );
+        }
+    }
+    load_auto_records(conn, sha)
 }
 
 /// Light and Full must make the same decisions. The per-source N table is in both

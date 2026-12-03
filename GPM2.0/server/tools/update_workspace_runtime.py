@@ -142,6 +142,8 @@ def verified_source(root: Path, revision: str) -> dict[str, dict]:
         required.add("tools/gapfill.default.toml")
     if "tools/post_lgz_telomere_refinement.py" in manifest:
         required.update({"contracts/telomere-tools.lock.json", "tools/telomere_tools.py", "tools/telomere_batch.py", "tools/telomere_config.py"})
+    if "tools/refinement_policy.py" in manifest:
+        required.add("contracts/refinement-policy.json")
     for relative in required:
         if relative not in manifest:
             raise ValueError(f"source manifest is incomplete: {relative}")
@@ -285,7 +287,7 @@ def update(source: Path, workspace: Path, tools_root: Path, revision: str, *, ap
     runtime = workspace_join(workspace, ".prepare_lib")
     canonical = "tools/lgz_core/__init__.py" in manifest
     selected = {relative: record for relative, record in manifest.items()
-                if relative in {"SOURCE.json", "tools/gapfill.default.toml", "contracts/telomere-tools.lock.json"} or relative in ENTRYPOINTS | LGZ_ENTRYPOINTS
+                if relative in {"SOURCE.json", "tools/gapfill.default.toml", "contracts/telomere-tools.lock.json", "contracts/refinement-policy.json"} or relative in ENTRYPOINTS | LGZ_ENTRYPOINTS
                 or relative.startswith(("tools/grt_core/", "tools/lgz_core/", "tools/degap_core/"))
                 or canonical and relative.startswith("tools/") and (
                     len(PurePosixPath(relative).parts) == 2 and relative.endswith(".py")

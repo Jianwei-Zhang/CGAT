@@ -1,5 +1,7 @@
 import {
   MANUAL_REFINEMENT_GAP_TOOLS,
+  MANUAL_REFINEMENT_TEL_TOOLS,
+  MANUAL_REFINEMENT_TEL_TOOL_LABELS,
   MANUAL_REFINEMENT_TOOL_LABELS,
   QUARTET_MINIMAP_OPTIONS,
   TGS_HIFI_MINIMAP_OPTIONS,
@@ -249,6 +251,21 @@ function renderTelRow(locus, { chrName, showChrPill, exporting, copy, escapeAttr
   const kindText = kindLabel(locus.kind, copy);
   const displayTarget = locus.label || locus.segmentId;
   const removeLabel = fmt(copy.removeLocus, { target: `${locus.chr} ${kindText} ${displayTarget}` });
+  const toolToggles = MANUAL_REFINEMENT_TEL_TOOLS.map((tool) => {
+    const label = MANUAL_REFINEMENT_TEL_TOOL_LABELS[tool] || MANUAL_REFINEMENT_TOOL_LABELS[tool] || tool;
+    const checked = locus.tools.includes(tool);
+    return `<label class="manual-ref-tool-check${checked ? " is-checked" : ""}">
+      <input
+        type="checkbox"
+        value="${escapeAttr(tool)}"
+        data-manual-ref-tool-select
+        data-manual-ref-locus-key="${escapeAttr(key)}"
+        ${checked ? "checked" : ""}
+        ${exporting ? "disabled" : ""}
+      />
+      <span>${escapeHtml(label)}</span>
+    </label>`;
+  }).join("");
 
   return `<div
     class="manual-ref-tel-row${isCurrentChr ? " is-current-chr" : ""}"
@@ -265,10 +282,7 @@ function renderTelRow(locus, { chrName, showChrPill, exporting, copy, escapeAttr
       >${escapeHtml(displayTarget)}</span>
     </div>
     <div class="manual-ref-tel-controls">
-      <span
-        class="manual-ref-fixed-tool"
-        data-app-tooltip="${escapeAttr(copy.telToolFull)}"
-      >${escapeHtml(copy.telToolShort)}</span>
+      <div class="manual-ref-tel-tools" data-manual-ref-tel-tools>${toolToggles}</div>
       <label class="manual-ref-motif-field">
         <span class="manual-ref-motif-label">${escapeHtml(copy.motifLabel)}</span>
         <input
@@ -700,11 +714,12 @@ export function renderManualRefinementCard(
       </div>`
     : "";
 
+  const telJobsCount = countManualRefinementJobs(telLoci);
   const telSectionMarkup = telLoci.length
     ? `<div class="manual-ref-block is-tel" data-manual-ref-tel-section>
         <div class="manual-ref-block-head">
           <span class="manual-ref-block-title">${escapeHtml(copy.telBlockTitle)}</span>
-          <span class="manual-ref-block-count">${escapeHtml(String(telLoci.length))}</span>
+          <span class="manual-ref-block-count">${escapeHtml(String(telJobsCount))}</span>
         </div>
         <div class="manual-ref-block-list" role="list">
           ${telLoci.map((locus) => renderTelRow(locus, { chrName: normalizedChrName, showChrPill, exporting: state.exporting, copy, escapeAttr, escapeHtml })).join("")}
