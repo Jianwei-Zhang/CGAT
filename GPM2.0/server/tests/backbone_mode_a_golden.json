@@ -1,8 +1,10 @@
 {
+  "ENGINE_SHA256": "0b56cbd015a470060e91f67e6f88784f89b2e4e6f36860ac9e454054cced7b36",
   "alignment_tasks.py": "cf21ac20dbadeab8fb8893c4b5b83bd43f4b63b9aa60ed6cde0b2c268d8d954e",
   "annotation_library.py": "a948fa8abb5f0d2816d1c78c8a00b9be9143564d629f1d12c5a29e67ae3bc9b5",
   "assign_chr_groups.py": "a8513e2a564beddc0554b7d38449528dc4e0e079e792d65a44fc50ae4a78a98d",
   "cen_scan.py": "efbf94ed45fa4e17fd480441c4210fcc0ce457255d5edba5ea89f2ac3b717e0c",
+  "lgz_core/repair_mummer.py": "47d7643df5fd0099f89a71f8c8cea1bee6ef75d55f8992567b6bfc8afb86a996",
   "refinement_degap.py": "838e5238646806dc22a0063fd140d308fbc96913608bda6e297c0f47a81bf5a4",
   "refinement_degap_units.py": "651642ff2afe1d13b1b40260a30e75d6437143b150a8bf91c77002f2e284d623",
   "refinement_lr_units.py": "96812685c792e96853d14f53aa10e6a1723ed361c17055d6bbf3a96d42c62bbf",
