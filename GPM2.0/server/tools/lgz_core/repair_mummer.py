@@ -431,6 +431,7 @@ class MemoryGate:
     LIVE_REFRESH_SECONDS = 5.0
     WARMUP_SECONDS = 30.0
     SURGE_WINDOW_SECONDS = 120.0
+    TAIL_PILOT_COMPLETIONS = 3
     MAX_UNCALIBRATED_WIDTH = 8
     THROTTLE_LOG_SECONDS = 60.0
 
@@ -447,6 +448,7 @@ class MemoryGate:
         self.pressure = self.braked = False
         self.class_scale = {}
         self.tail_completions = {}
+        self.tail_admitted_at = None
         self._set_sample(room)
         now = time.monotonic()
         self.live_checked_at = now
@@ -542,7 +544,7 @@ class MemoryGate:
         # Price only actual candidates, not an idle blanket reserve. Once
         # admitted, siblings finishing cheaply cannot refund its pilot credit.
         if (self.job_limit and charge.size >= self.tail and
-                self.tail_completions.get(charge.size.bit_length(), 0) < 3):
+                self.tail_completions.get(charge.size.bit_length(), 0) < self.TAIL_PILOT_COMPLETIONS):
             return self.job_limit // 3
         return 0
 
@@ -684,8 +686,15 @@ class MemoryGate:
             paused = self.running and self.braked
             for i, (charge, future, fn, args) in enumerate(() if paused else self.pending):
                 est = self._estimate(charge)
-                if self.running and ((charge.size >= self.tail and tail_count >= 2) or
-                        (self.budget is not None and reserved + est > self.budget)):
+                # Ordinary partitions may already have opened every global slot.
+                # Above two tails, require measured peers in this band AND a
+                # fresh warmup sample since the last tail admission. No saved
+                # permits accumulate while the tail queue is empty or braked.
+                if charge.size >= self.tail and tail_count >= 2:
+                    if (self.tail_completions.get(charge.size.bit_length(), 0) < self.TAIL_PILOT_COMPLETIONS or
+                            self.live_checked_at < self.tail_admitted_at + self.WARMUP_SECONDS):
+                        continue
+                if self.running and self.budget is not None and reserved + est > self.budget:
                     continue
                 # Nothing can finish to disprove a band extrapolation larger
                 # than the entire pool budget. Allow one pilot, never a second,
@@ -719,7 +728,15 @@ class MemoryGate:
             self.started_at[future] = now
             reserved += est
             residual += est
-            tail_count += charge.size >= self.tail
+            if charge.size >= self.tail:
+                tail_count += 1
+                self.tail_admitted_at = now
+                if tail_count > 2:
+                    print(f"LGZ MUMmer tail admission: tail_in_flight={tail_count} band={charge.size.bit_length()} "
+                          f"measured={self.tail_completions[charge.size.bit_length()]} "
+                          f"job_avail_gib={_gib(bound)} host_avail_gib={_gib(self.sample.host)} "
+                          f"residual_gib={_gib(residual)} growth_reserve_gib={_gib(debt)} "
+                          f"soft_brake={self.braked}", flush=True)
             self.pool.submit(self.run, future, fn, args)
         if len(self.running) > self.high_concurrency:
             self.high_concurrency = len(self.running)

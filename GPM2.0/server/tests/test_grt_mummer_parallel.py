@@ -240,6 +240,55 @@ class MummerJobMemoryTests(unittest.TestCase):
         new = engine.WorkerCharge(128*M, gate.base(128*M, 0))
         self.assertEqual(gate._estimate(new), 4*G)
 
+    def _tail_gate(self, measured, peak_gib):
+        from unittest.mock import Mock
+        G, size = 1 << 30, 128 << 20
+        room = engine.job_headroom.Sample(320*G, 'donau', 400*G, 320*G, 'donau', 320*G)
+        gate = engine.MemoryGate(Mock(), 64, [1]*100+[size]*10, room)
+        gate.burst_cap = 64  # already opened by ordinary partitions
+        for _ in range(measured):
+            gate.observe(size, 0, peak_gib*G)
+        with patch.object(gate, '_refresh_live'):
+            for _ in range(60):
+                gate.submit(size, 0, lambda: None, ())
+        return gate, size
+
+    def test_uncalibrated_tails_keep_two_pilots_and_their_reserve(self):
+        gate, size = self._tail_gate(2, 2)
+        gate.live_checked_at += 10000
+        gate.dispatch()
+        self.assertEqual(len(gate.running), 2)
+        self.assertTrue(all(c.pilot_reserve == gate.job_limit//3 for c in gate.running.values()))
+        # Even if calibration arrives behind an already-wide pool, just one
+        # new tail can enter, not all the waiting siblings at this timestamp.
+        gate.observe(size, 0, 2 << 30)
+        with patch.object(engine.time, 'monotonic', return_value=gate.live_checked_at):
+            for _ in range(10):
+                gate.dispatch()
+        self.assertEqual(len(gate.running), 3)
+        self.assertEqual(sum(bool(c.pilot_reserve) for c in gate.running.values()), 2)
+
+    def _step_tail_wave(self, gate):
+        gate.live_checked_at = max(gate.live_checked_at, gate.tail_admitted_at) + gate.WARMUP_SECONDS
+        with patch.object(engine.time, 'monotonic', return_value=gate.live_checked_at):
+            gate.dispatch(); gate.dispatch()
+
+    def test_calibrated_light_tail_expands_one_per_live_warmup(self):
+        gate, _ = self._tail_gate(3, 2)
+        self.assertEqual(len(gate.running), 2)
+        for count in range(3, 11):
+            self._step_tail_wave(gate)
+            self.assertEqual(len(gate.running), count)
+            self.assertLessEqual(sum(gate._estimate(c) for c in gate.running.values()), gate.budget)
+
+    def test_calibrated_65_gib_tail_cannot_overfill_320_gib_job(self):
+        gate, _ = self._tail_gate(3, 65)
+        for _ in range(15):
+            self._step_tail_wave(gate)
+            self.assertLessEqual(sum(gate._estimate(c) for c in gate.running.values()), gate.budget)
+        self.assertEqual(len(gate.running), 4)
+        self.assertTrue(gate.pending)
+
     def test_live_high_water_reprices_only_matching_class_and_group(self):
         from unittest.mock import Mock
         G, size = 1 << 30, 64 << 20
