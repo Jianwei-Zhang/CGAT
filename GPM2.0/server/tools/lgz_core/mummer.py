@@ -12,6 +12,7 @@ from pathlib import Path
 from threading import Event
 
 from .common import fail
+from . import mummer_attempt
 
 # Bound only inside a MemoryGate worker. Other run_logged callers need no meter.
 active_group_observer = ContextVar('mummer_active_group_observer', default=None)
@@ -97,6 +98,10 @@ def run_logged(
         nonlocal peak
         if cancel_event is not None and cancel_event.is_set():
             fail("MUMmer partition cancelled")
+        attempt = mummer_attempt.current.get()
+        if attempt is not None:
+            code, peak = attempt.execute(command, cwd, stdout_handle, stderr_handle, cancel_event)
+            return code
         if sys.platform.startswith('linux') and hasattr(os, 'wait4'):
             # A direct wait4 also charges the huge Python coordinator's RSS at
             # fork/exec. Measure the unchanged argv from a small, fresh parent.
