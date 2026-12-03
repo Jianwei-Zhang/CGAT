@@ -5,8 +5,10 @@ pub fn load_grt_locked_recipe(project_db_path: &Path) -> Result<GrtLockedRecipe>
     conn.query_row(
         "SELECT workflow, schema_version, final_path_schema_version, recipe_id, primary_dataset,
                 support_datasets_json, reads_qc_enabled, donor_set_id, tel_donor_set_id,
-                q0_relpath, final_q_relpath, q0_artifact_sha256, q4_artifact_sha256
-         FROM grt_package WHERE id = 1",
+                q0_relpath, final_q_relpath, q0_artifact_sha256, q4_artifact_sha256,
+                CASE WHEN schema_version IN ('6','7') THEN json_extract(backbone_json,'$.entry.backbone_mode') ELSE 'de_novo' END,
+                CASE WHEN schema_version IN ('6','7') THEN json_extract(backbone_json,'$.entry.reference_mode') ELSE 'external' END
+         FROM grt_package LEFT JOIN grt_backbone_axes ON package_id=id WHERE id = 1",
         [],
         |row| {
             let support_json: String = row.get(5)?;
@@ -24,6 +26,7 @@ pub fn load_grt_locked_recipe(project_db_path: &Path) -> Result<GrtLockedRecipe>
                 row.get::<_, String>(10)?,
                 row.get::<_, String>(11)?,
                 row.get::<_, String>(12)?,
+                row.get::<_, String>(13)?,row.get::<_,String>(14)?,
             ))
         },
     )
@@ -33,6 +36,7 @@ pub fn load_grt_locked_recipe(project_db_path: &Path) -> Result<GrtLockedRecipe>
     .and_then(|row| {
         Ok(GrtLockedRecipe {
             workflow: row.0,
+            backbone_mode: row.13, reference_mode: row.14,
             schema_version: row.1,
             final_path_schema_version: row.2,
             recipe_id: row.3,
@@ -113,10 +117,17 @@ fn load_grt_final_path_by_chr_with_connection(
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    let user_axis: bool =
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM grt_backbone_axes)", [], |r| {
+            r.get(0)
+        })?;
     rows.into_iter()
         .map(|(chr_name, json)| {
-            let chromosome: Value = serde_json::from_str(&json)
+            let mut chromosome: Value = serde_json::from_str(&json)
                 .context("persisted LGZ Final Path chromosome JSON is invalid")?;
+            if user_axis {
+                backbone_entry::project_short_masks(&mut chromosome)?;
+            }
             let projected =
                 project_grt_final_path_chromosome(chromosome, &chr_name, source_lengths)?;
             let projected = if let Some(placements) = placements {
@@ -688,7 +699,7 @@ fn load_auto_effects(path: &Path, project: Option<i64>) -> Result<Vec<AutoRefine
         // history. Missing/invalid evidence remains unknown, not zero or edit count.
         let projected: Option<String> = conn
             .query_row(
-                "SELECT final_path_json FROM grt_package WHERE id=1 AND schema_version='5'",
+                "SELECT final_path_json FROM grt_package WHERE id=1 AND schema_version IN ('5','7')",
                 [],
                 |row| row.get(0),
             )
@@ -712,6 +723,7 @@ fn load_auto_effects(path: &Path, project: Option<i64>) -> Result<Vec<AutoRefine
 
 pub fn load_grt_project_view(project_db_path: &Path) -> Result<GrtProjectView> {
     Ok(GrtProjectView {
+        backbone: backbone_entry::load(project_db_path)?,
         auto_refinement_effects: load_auto_effects(project_db_path, None)?,
         recipe: load_grt_locked_recipe(project_db_path)?,
         final_path_by_chr: load_grt_final_path_by_chr(project_db_path)?,
@@ -725,6 +737,7 @@ pub fn load_grt_project_view_for_project(
     project_id: i64,
 ) -> Result<GrtProjectView> {
     Ok(GrtProjectView {
+        backbone: backbone_entry::load(project_db_path)?,
         auto_refinement_effects: load_auto_effects(project_db_path, Some(project_id))?,
         recipe: load_grt_locked_recipe(project_db_path)?,
         final_path_by_chr: load_grt_final_path_by_chr_for_project(project_db_path, project_id)?,

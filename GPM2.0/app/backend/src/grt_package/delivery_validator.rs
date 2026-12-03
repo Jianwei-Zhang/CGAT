@@ -76,8 +76,9 @@ where
         1,
         Some(1),
     )?;
-    let q0_v3 = is_q0_package_schema(field(&package_table.rows[0], "schema_version")?);
-    let refined = field(&package_table.rows[0], "schema_version")? == GRT_REFINEMENT_SCHEMA_VERSION;
+    let schema = field(&package_table.rows[0], "schema_version")?;
+    let q0_v3 = is_q0_package_schema(schema) || schema == "6";
+    let refined = matches!(schema, GRT_REFINEMENT_SCHEMA_VERSION | "7");
     let core_specs: &[(&str, &[&str], usize, Option<usize>)] = &[
         ("metadata/package.tsv", PACKAGE_HEADER, 1, Some(1)),
         ("metadata/reference.tsv", REFERENCE_HEADER, 1, Some(1)),
@@ -148,7 +149,7 @@ where
     {
         return grt_err(
             "UNSUPPORTED_SCHEMA",
-            "expected App schema 2/3/4 or refined schema 5 (Final Path 4); upgrade the App for new delivery formats",
+            "expected App schema 2/3/4/6 or refined schema 5/7 (Final Path 4); upgrade the App for new delivery formats",
         );
     }
     if q0_v3
@@ -425,6 +426,8 @@ where
     check_grt_validation_cancel(should_cancel)?;
     let final_path = read_json(bundle_root, "metadata/grt_final_path.json")?;
     validate_app_final_path_manifest_hash(&final_path, manifest_object)?;
+    let backbone =
+        backbone_entry::validate(bundle_root, &manifest, &final_path, &tables, should_cancel)?;
     let mut work_records = reference_records.clone();
     if q0_v3 || refined {
         add_q0_work_records(
@@ -548,6 +551,7 @@ where
         should_cancel,
     )?;
     Ok(ValidatedGrtPackage {
+        backbone,
         tables,
         events: Vec::new(),
         final_path,

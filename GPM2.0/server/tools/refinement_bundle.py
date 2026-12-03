@@ -200,6 +200,10 @@ def build_full(root, result, report, target):
         close_source_payload(root, target, Path(private))
         metadata = target / "metadata"
         baseline_view = json.loads((metadata / "grt_final_path.json").read_text())
+        version = "7" if baseline_view.get("backbone_mode") == "user_supplied" else PACKAGE_VERSION
+        if version == "7":
+            from backbone_comparison import measure, INDEX
+            measure(root, final_dir / "assembly.fa", result["tool"], output=target / INDEX)
         projected, evidence = project_path(server, baseline_view)
         fields, datasets = read_table(metadata / "datasets.tsv")
         locator_fields, locators = read_table(metadata / "source_seq_locator.tsv")
@@ -288,7 +292,7 @@ def build_full(root, result, report, target):
         recipes[0]["recipe_id"] += ":refinement:" + result["tool"] + ":" + result["run_id"]
         write_table(metadata / "grt_recipe.tsv", recipe_fields, recipes)
         package_fields, packages = read_table(metadata / "package.tsv")
-        packages[0].update(schema_version=PACKAGE_VERSION, final_path_schema_version=PATH_VERSION)
+        packages[0].update(schema_version=version, final_path_schema_version=PATH_VERSION)
         write_table(metadata / "package.tsv", package_fields, packages)
         (target / SERVER_PATH).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(final_dir / "final_path.json", target / SERVER_PATH)
@@ -304,7 +308,7 @@ def build_full(root, result, report, target):
         for suffix in ("", ".fai"):
             (target / (old_relative + suffix)).unlink(missing_ok=True)
         lengths = {row["chr"]: row["length"] for row in server["chromosomes"]}
-        lgz_app_package.write_manifest(target, "full", True, projected, digest(output), lengths, schema_version=PACKAGE_VERSION)
+        lgz_app_package.write_manifest(target, "full", True, projected, digest(output), lengths, schema_version=version)
         report_directory = Path(report["directory"])
         if digest(safe_file(report_directory, "manifest.json")) != report["manifest_sha256"]:
             raise BundleError("portable refinement report changed before delivery")
@@ -321,7 +325,7 @@ def build_full(root, result, report, target):
             if digest(final_dir / name) != expected:
                 raise BundleError("admitted result changed during delivery construction")
         manifest = {"schema": SCHEMA, "schema_version": 1, "tool": result["tool"], "run_id": result["run_id"],
-                    "package_version": PACKAGE_VERSION, "final_path_version": PATH_VERSION, "package_mode": "full",
+                    "package_version": version, "final_path_version": PATH_VERSION, "package_mode": "full",
                     "server_final_path_sha256": provenance["artifacts"]["final_path.json"],
                     "provenance_sha256": digest(final_dir / "provenance.json"), "baseline": server["baseline"],
                     "sources": [{k: v for k, v in row.items() if k not in {"fasta_path", "path_scope"}} for row in sources],

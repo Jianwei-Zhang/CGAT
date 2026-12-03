@@ -1,3 +1,4 @@
+import { previewLabels } from "../i18n/index.js";
 import { markerFields, markerVisibilityAttrs } from "./assembly/end-marker-projection.js";
 import { projectPreviewSession, toggleProjectPreviewChromosome, setProjectPreviewExpandedAll } from "./project-preview-session.js";
 import { cardHasGaps, filterPreviewCards, getPreviewFilterState, setPreviewFilterState } from "./project-overview-sections.js";
@@ -155,7 +156,7 @@ export function renderProjectPreviewControls(state) {
   if (!key || !preview || !previewStateIsApplicable(state) || preview.loading || preview.error || !Array.isArray(preview.cards) || !preview.cards.length) {
     return "";
   }
-  const labels = getMessages(state, "projectPreview");
+  const labels = previewLabels(state);
   const filter = getPreviewFilterState(key);
   const gapCardCount = preview.cards.filter(cardHasGaps).length;
   const visibleCards = filterPreviewCards(preview.cards, filter);
@@ -182,7 +183,7 @@ export function syncProjectPreviewControls(host, state) {
     const key = previewProjectKey(state);
     const preview = state.projectPreview?.key === key ? state.projectPreview : null;
     const cards = Array.isArray(preview?.cards) ? preview.cards : [];
-    const labels = getMessages(state, "projectPreview");
+    const labels = previewLabels(state);
     const filter = getPreviewFilterState(key);
     const visibleCards = filterPreviewCards(cards, filter);
     const expanded = projectPreviewSession(key).expanded;
@@ -205,7 +206,7 @@ export function syncProjectPreviewControls(host, state) {
 
 export function renderProjectPreviewPage(state, options = {}) {
   const heading = options.embedded ? "h3" : "h2";
-  const labels = getMessages(state, "projectPreview"), key = previewProjectKey(state);
+  const labels = previewLabels(state), key = previewProjectKey(state);
   const preview = state.projectPreview?.key === key ? state.projectPreview : {};
   const displayCards = preview.cards?.length ? projectPreviewDisplayCards(preview.cards) : [];
   const filter = options.embedded ? getPreviewFilterState(key) : { query: "", gapsOnly: false };
@@ -239,7 +240,7 @@ function updatePreviewDom(host, state, store) {
       let node = existing.get(card.chrName);
       if (nodeModels.get(node) !== card) {
         const wrapper = host.ownerDocument.createElement("div");
-        wrapper.innerHTML = renderProjectPreviewCard(card, getMessages(state, "projectPreview"), false, projectPreviewSession(preview.key).expanded.has(card.chrName));
+        wrapper.innerHTML = renderProjectPreviewCard(card, previewLabels(state), false, projectPreviewSession(preview.key).expanded.has(card.chrName));
         const replacement = wrapper.firstElementChild;
         const header = node?.querySelector?.(".project-preview-card-heading");
         if (header) {
@@ -380,11 +381,12 @@ async function readPreviewSources(state, args, metadata, deps, deltaBase = null)
       }
     }));
   }
-  const baseline = normalizeGrtProjectView(rawGrt).baselineFinalPathByChr;
+  const grt = normalizeGrtProjectView(rawGrt);
+  const baseline = grt.baselineFinalPathByChr;
   const savedPaths = canonicalizeFinalPathOverallLengths({ ...baseline, ...normalizeFinalPathByChr(view?.finalPathByChr) }, baseline);
   return compactPreviewInputs({ chromosomes: chromosomes.items || [], referenceGenomeId: chromosomes.referenceGenomeId,
     ctgs: ctgResult.items || [], datasets: metadata?.sourceMetadata?.datasets || state.initializer?.datasets || [],
-    project, phasedChrTracksByChr, baseline, savedPaths });
+    project, phasedChrTracksByChr, baseline, savedPaths, backbone: grt.backbone ? { entry: {backbone_mode: grt.backbone.entry.backbone_mode, entry_mode: grt.backbone.entry.entry_mode, reference_mode: grt.backbone.entry.reference_mode, target_order: grt.backbone.entry.target_order}, fasta_available: grt.backbone.fasta_available } : null });
 }
 
 export function loadProjectPreviewData(host, store, deps = {}, options = {}) {
@@ -416,7 +418,7 @@ export function loadProjectPreviewData(host, store, deps = {}, options = {}) {
     rememberPreviewEntry(store, key, entry);
     store.setState({ projectPreview: { key, loading: false, loaded: true, error: "",
       modelVersion: PREVIEW_MODEL_VERSION, identity: entry.identity, revision: entry.revision,
-      chromosomes: entry.payload.chromosomes, cards: entry.cards,
+      backbone: entry.payload.backbone, chromosomes: entry.payload.chromosomes, cards: entry.cards,
       savedPathSignatures: entry.payload.savedPathSignatures,
       localSignature: entry.localSignature, mutationStamp: entry.mutationStamp, cacheSource: entry.cacheSource } });
     // No paint/await between restoring the old foundation and replacing the
@@ -616,7 +618,7 @@ export function bindProjectPreviewPage(host, store, deps = {}) {
       },
       mount: node => {
         const card = nodeModels.get(node);
-        if (card) mountCardDetails(node, card, getMessages(binding.store.getState(), "projectPreview"));
+        if (card) mountCardDetails(node, card, previewLabels(binding.store.getState()));
       },
       unmount: unmountCardDetails,
       geometry: nodes => syncProjectPreviewCards(nodes.map(node => [node, nodeModels.get(node)]).filter(([, card]) => card)),

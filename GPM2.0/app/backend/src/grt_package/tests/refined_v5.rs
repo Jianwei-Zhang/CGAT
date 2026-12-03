@@ -70,7 +70,7 @@ fn reseal(root: &Path, mode: Option<&str>) {
 fn validate(root: &Path) -> Result<ValidatedGrtPackage> {
     validate_grt_delivery_package_with_progress_and_cancel(root, &mut |_, _| {}, &mut || false)
 }
-fn records(projected: &Value) -> Vec<FinalPathFastaRecord> {
+pub(super) fn records(projected: &Value) -> Vec<FinalPathFastaRecord> {
     projected["chromosomes"]
         .as_array()
         .unwrap()

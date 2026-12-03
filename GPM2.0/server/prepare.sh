@@ -83,6 +83,9 @@ Example:
     --score 60
 
 Behavior:
+  - Alternative: -b / --backbone <chromosomes.fa> (pre-filtered; every record is a target).
+    With --ds, donors are those explicit assemblies only. Without --ds, typed reads are required and LGZ repair is never run.
+    Optional --ref is a comparison genome, not the working chromosome axis.
   - --ref and --ds accept either <name> <fasta> or just <fasta>
   - When name is omitted, derives it from the FASTA basename, removes .gz and one .fa/.fasta/.fna suffix, and replaces runs outside A-Z, a-z, 0-9, dot, underscore, and hyphen with _
   - Uses default work root: ./gpm_server under the current working directory
@@ -408,7 +411,7 @@ write_package_metadata() {
     printf 'workflow\tschema_version\tpackage_mode\tsequence_layout\tpreassigned_chr\tself_alignment_scope\tcross_alignment_scope\tchr_assignment_min_coverage_percent\tgrt_precompute_enabled\trecipe_locked\tfinal_path_schema_version\treads_qc_enabled\n'
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
       "gpm_grt_precomputed_v2" \
-      "4" \
+      "${PACKAGE_SCHEMA:-4}" \
       "$package_mode" \
       "$sequence_layout" \
       "$preassigned_chr" \
@@ -553,6 +556,15 @@ write_lgz_prepare_script() {
   make_executable_if_supported "$output_path"
 }
 
+repair_entry() {
+  local root="$1" stage="$2"
+  if [[ -n "$BACKBONE" ]]; then
+    printf '%s --stage %s' "$(shell_quote "$(cgat_workspace_path "$root" .lib/tools/backbone_repair.py)")" "$stage"
+  else
+    shell_quote "$(cgat_workspace_path "$root" ".lib/tools/lgz_step${stage}.py")"
+  fi
+}
+
 write_lgz_step1_script() {
   local output_path="$1"
   local work_root="$2"
@@ -561,7 +573,7 @@ write_lgz_step1_script() {
     printf '#!/usr/bin/env bash\n'
     printf 'set -euo pipefail\n'
     printf 'python3 %s --server-dir %s --threads %s --minimap2 %s --nucmer %s --delta-filter %s --show-coords %s --execution-profile %s --step1-mummer-scope full\n' \
-      "$(shell_quote "$(cgat_workspace_path "${work_root}" ".lib/tools/lgz_step1.py")")" \
+      "$(repair_entry "$work_root" 1)" \
       "$(shell_quote "$work_root")" \
       "$(shell_quote "$THREADS")" \
       "$(shell_quote "$LGZ_MINIMAP2")" \
@@ -581,7 +593,7 @@ write_lgz_step2_script() {
     printf '#!/usr/bin/env bash\n'
     printf 'set -euo pipefail\n'
     printf 'python3 %s --server-dir %s --threads %s --minimap2 %s --nucmer %s --delta-filter %s --show-coords %s --max-fill %s --execution-profile %s --step2-mummer-scope %s\n' \
-      "$(shell_quote "$(cgat_workspace_path "${work_root}" ".lib/tools/lgz_step2.py")")" \
+      "$(repair_entry "$work_root" 2)" \
       "$(shell_quote "$work_root")" \
       "$(shell_quote "$THREADS")" \
       "$(shell_quote "$LGZ_MINIMAP2")" \
@@ -603,7 +615,7 @@ write_lgz_step3_script() {
     printf '#!/usr/bin/env bash\n'
     printf 'set -euo pipefail\n'
     printf 'python3 %s --server-dir %s --threads %s --minimap2 %s --nucmer %s --delta-filter %s --show-coords %s\n' \
-      "$(shell_quote "$(cgat_workspace_path "${work_root}" ".lib/tools/lgz_step3.py")")" \
+      "$(repair_entry "$work_root" 3)" \
       "$(shell_quote "$work_root")" \
       "$(shell_quote "$THREADS")" \
       "$(shell_quote "$LGZ_MINIMAP2")" \
@@ -728,6 +740,9 @@ append_run_all_unit() {
     "$detail_log_relpath" >> "$RUN_ALL_PLAN"
 }
 
+BACKBONE=""
+PACKAGE_SCHEMA=4
+EXPLICIT_MAX_FILL=false
 REF_NAME=""
 REF_SRC=""
 declare -a DATASET_NAMES=()
@@ -738,6 +753,9 @@ declare -a ONT_SRCS=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    -b|--backbone)
+      [[ $# -ge 2 && "$2" != -* && -z "$BACKBONE" ]] || die "--backbone requires exactly one FASTA and may occur only once"
+      BACKBONE="$(resolve_path "$2")"; shift 2 ;;
     --ref)
       [[ $# -ge 2 ]] || die "--ref requires <reference_fasta_path> or <reference_name> <reference_fasta_path>"
       [[ -z "$REF_NAME" ]] || die "--ref may only be provided once"
@@ -823,6 +841,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --max-fill|-m)
+      EXPLICIT_MAX_FILL=true
       [[ $# -ge 2 ]] || die "--max-fill requires <bp>"
       [[ "$2" =~ ^[1-9][0-9]*$ ]] || die "Invalid --max-fill '$2'. Use a positive integer."
       LGZ_REFILL_MAX_LENGTH="$2"
@@ -901,6 +920,22 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ -n "$BACKBONE" ]]; then
+  PACKAGE_SCHEMA=6
+  EXTERNAL_SRC="$REF_SRC"; EXTERNAL_NAME="$REF_NAME"
+  INTAKE_ARGS=()
+  if [[ -n "$EXTERNAL_SRC" ]]; then INTAKE_ARGS+=(--external "$EXTERNAL_SRC" --label "$EXTERNAL_NAME"); fi
+  if (( ${#DATASET_NAMES[@]} == 0 && ${#HIFI_SRCS[@]} == 0 && ${#ONT_SRCS[@]} == 0 )); then die "--backbone without --ds requires --hifi and/or --ont"; fi
+  for i in "${!DATASET_NAMES[@]}"; do
+    [[ "${DATASET_NAMES[$i],,}" != cgat_backbone && ! "${DATASET_SRCS[$i]}" -ef "$BACKBONE" ]] || die "Backbone cannot also be an explicit donor"
+    INTAKE_ARGS+=(--donor "${DATASET_NAMES[$i]}")
+  done
+  if (( ${#DATASET_NAMES[@]} == 0 )) && [[ "$EXPLICIT_MAX_FILL" == true ]]; then die "--max-fill requires donor LGZ"; fi
+  for file in "${HIFI_SRCS[@]}" "${ONT_SRCS[@]}"; do ensure_readable_file "$file"; done
+  python3 -B "$SCRIPT_DIR/tools/backbone_entry.py" "$BACKBONE"
+  REF_NAME=Initial_user_backbone; REF_SRC="$BACKBONE"
+  DATASET_NAMES=(cgat_backbone "${DATASET_NAMES[@]}"); DATASET_SRCS=("$BACKBONE" "${DATASET_SRCS[@]}")
+fi
 [[ -n "$REF_NAME" ]] || die "Missing --ref"
 [[ "${#DATASET_NAMES[@]}" -gt 0 ]] || die "At least one --ds is required"
 
@@ -919,16 +954,19 @@ selection(sys.argv[2])
 PYTELSELECT
 fi
 LGZ_MINIMAP2="$(resolve_required_command minimap2)"
+if [[ -z "$BACKBONE" || ${#DATASET_NAMES[@]} -gt 1 ]]; then
 LGZ_NUCMER="$(resolve_required_command nucmer)"
 LGZ_DELTA_FILTER="$(resolve_required_command delta-filter)"
 LGZ_SHOW_COORDS="$(resolve_required_command show-coords)"
 validate_mummer4_capabilities \
   "$LGZ_NUCMER" "$LGZ_DELTA_FILTER" "$LGZ_SHOW_COORDS"
+fi
 require_cmd minimap2
 REFINEMENT_CHECK_ARGS=(--check-environment --server-dir "$WORK_ROOT")
 if [[ "${#HIFI_SRCS[@]}" -gt 0 ]]; then REFINEMENT_CHECK_ARGS+=(--hifi "${HIFI_SRCS[@]}"); fi
 if [[ "${#ONT_SRCS[@]}" -gt 0 ]]; then REFINEMENT_CHECK_ARGS+=(--ont "${ONT_SRCS[@]}"); fi
 if [[ -n "$GAPFILL_TOOLS" ]]; then REFINEMENT_CHECK_ARGS+=(--gapfill-tools "$GAPFILL_TOOLS"); fi
+if [[ -n "$BACKBONE" ]]; then REFINEMENT_CHECK_ARGS+=(--defer-native-check); fi
 python3 "${SCRIPT_DIR}/tools/post_lgz_refinement.py" "${REFINEMENT_CHECK_ARGS[@]}"
 
 
@@ -950,6 +988,10 @@ for i in "${!DATASET_NAMES[@]}"; do
 done
 
 
+# Never reinterpret an existing prepared job as the other entry mode.
+if [[ -f "$WORK_ROOT/.runtime/metadata/backbone_entry.json" || ( -n "$BACKBONE" && -f "$WORK_ROOT/.runtime/metadata/package.tsv" ) ]]; then
+  [[ -n "$BACKBONE" && -n "${GPM_SERVER_PREPARE_RUN_ID:-}" && -f "$WORK_ROOT/.runtime/metadata/backbone_entry.json" ]] || die "Resume the prepared workspace with run.sh -o or use a new output directory"
+fi
 # A brand-new preparation uses real numbered paths from its first write.
 [[ -e "$WORK_ROOT/.runtime/workspace.json" || -e "$WORK_ROOT/run_all.sh" ]] || TEL_FRESH=1
 python3 - "$WORK_ROOT" "${SCRIPT_DIR}/tools" <<'PYLAYOUT'
@@ -1013,6 +1055,10 @@ done
 if [[ -n "$CEN_SRC" ]]; then LIBRARY_ARGS+=(--cen "$CEN_SRC"); fi
 python3 "${SCRIPT_DIR}/tools/annotation_library.py" "${LIBRARY_ARGS[@]}"
 
+if [[ -n "$BACKBONE" ]]; then
+  python3 -B "$SCRIPT_DIR/tools/backbone_entry.py" "$BACKBONE" --root "$WORK_ROOT" "${INTAKE_ARGS[@]}"
+  REF_SRC="$WORK_ROOT/.runtime/backbone/targets.fa"; DATASET_SRCS[0]="$REF_SRC"
+fi
 REF_DST="$(cgat_workspace_path "${WORK_ROOT}" "data/reference/${REF_NAME}.fa")"
 materialize_fasta_input "$REF_SRC" "$REF_DST"
 ensure_fai "$REF_DST"
@@ -1032,7 +1078,9 @@ REFINEMENT_CONFIG_ARGS=(--configure-prepare --server-dir "$WORK_ROOT")
 if [[ "${#HIFI_SRCS[@]}" -gt 0 ]]; then REFINEMENT_CONFIG_ARGS+=(--hifi "${HIFI_SRCS[@]}"); fi
 if [[ "${#ONT_SRCS[@]}" -gt 0 ]]; then REFINEMENT_CONFIG_ARGS+=(--ont "${ONT_SRCS[@]}"); fi
 if [[ -n "$GAPFILL_TOOLS" ]]; then REFINEMENT_CONFIG_ARGS+=(--gapfill-tools "$GAPFILL_TOOLS"); fi
-python3 "${SCRIPT_DIR}/tools/post_lgz_refinement.py" "${REFINEMENT_CONFIG_ARGS[@]}"
+if [[ -z "$BACKBONE" || -z "${GPM_SERVER_PREPARE_RUN_ID:-}" ]]; then
+  python3 "${SCRIPT_DIR}/tools/post_lgz_refinement.py" "${REFINEMENT_CONFIG_ARGS[@]}"
+fi
 if [[ -z "${GPM_SERVER_PREPARE_RUN_ID:-}" ]]; then
   python3 "${SCRIPT_DIR}/tools/post_lgz_telomere_refinement.py" --configure-prepare --server-dir "$WORK_ROOT" --fresh "$TEL_FRESH" "${REFINEMENT_CONFIG_ARGS[@]:3}" "${TEL_OPTIONS[@]}"
 fi
@@ -1086,6 +1134,7 @@ write_prepare_options_metadata \
   done
 } > "$(cgat_workspace_path "${WORK_ROOT}" "metadata/datasets.tsv")"
 
+if [[ -n "$BACKBONE" ]]; then python3 -B "$SCRIPT_DIR/tools/backbone_entry.py" "$BACKBONE" --root "$WORK_ROOT" --seal-datasets; fi
 RUN_ALL="$(cgat_workspace_path "${WORK_ROOT}" "run_all.sh")"
 RUN_ALL_STATE_DIR="$(cgat_workspace_path "${WORK_ROOT}" ".run_all")"
 RUN_ALL_PLAN="${RUN_ALL_STATE_DIR}/plan.tsv"
@@ -1136,6 +1185,18 @@ for chr_name in "${REFERENCE_CHR_NAMES[@]}"; do
   COMMAND_INDEX=$((COMMAND_INDEX + 1))
 done
 
+append_backbone_unit() {
+  local unit="$1" operation="$2" script
+  script="${WORK_ROOT}/.runtime/commands/${unit}.sh"
+  printf '#!/usr/bin/env bash\nset -eu\nexec python3 -B %q %q %q\n' \
+    "$(cgat_workspace_path "$WORK_ROOT" .lib/tools/backbone_plan.py)" "$WORK_ROOT" "$operation" > "$script"
+  make_executable_if_supported "$script"
+  append_run_all_unit "$unit" ".runtime/commands/${unit}.sh" "logs/run_all.log"
+}
+if [[ -n "$BACKBONE" ]]; then
+  append_backbone_unit backbone_q0 freeze
+  if [[ ${#DATASET_NAMES[@]} -eq 1 ]]; then append_backbone_unit backbone_baseline baseline; fi
+else
 write_lgz_prepare_script "$(cgat_workspace_path "${WORK_ROOT}" "prepare_lgz_inputs.sh")" "$WORK_ROOT"
 append_run_all_unit "lgz_prepare" "prepare_lgz_inputs.sh" "logs/run_all.log"
 printf '[%s/%s] %s\n' "$COMMAND_INDEX" "$TOTAL_COMMANDS" "prepare_lgz_inputs"
@@ -1143,6 +1204,9 @@ printf 'cd %s\n' "$WORK_ROOT"
 printf 'bash %s\n\n' "$(cgat_workspace_path "${WORK_ROOT}" "prepare_lgz_inputs.sh")"
 COMMAND_INDEX=$((COMMAND_INDEX + 1))
 
+fi
+
+if [[ -z "$BACKBONE" || ${#DATASET_NAMES[@]} -gt 1 ]]; then
 write_lgz_step1_script "$(cgat_workspace_path "${WORK_ROOT}" "run_lgz_step1.sh")" "$WORK_ROOT"
 append_run_all_unit "grt_step1" "run_lgz_step1.sh" "logs/run_all.log"
 printf '[%s/%s] %s\n' "$COMMAND_INDEX" "$TOTAL_COMMANDS" "run_lgz_step1"
@@ -1169,6 +1233,8 @@ COMMAND_INDEX=$((COMMAND_INDEX + 1))
 
 
 
+fi
+
 for chr_name in "${REFERENCE_CHR_NAMES[@]}"; do
   run_chr_dir="$(cgat_workspace_path "${WORK_ROOT}" "runs/chr_${chr_name}")"
   append_run_all_unit \
@@ -1181,6 +1247,7 @@ for chr_name in "${REFERENCE_CHR_NAMES[@]}"; do
   COMMAND_INDEX=$((COMMAND_INDEX + 1))
 done
 
+if [[ -n "$BACKBONE" ]]; then append_backbone_unit backbone_comparison compare; fi
 write_lgz_evidence_package_script "$(cgat_workspace_path "${WORK_ROOT}" "finalize_lgz_evidence.sh")" "$WORK_ROOT"
 append_run_all_unit "finalize_evidence" "finalize_lgz_evidence.sh" "logs/run_all.log"
 printf '[%s/%s] %s\n' "$COMMAND_INDEX" "$TOTAL_COMMANDS" "finalize_lgz_evidence"
@@ -1217,6 +1284,7 @@ COMMAND_INDEX=$((COMMAND_INDEX + 1))
 make_executable_if_supported "$RUN_ALL"
 write_package_scripts "$WORK_ROOT"
 write_prepare_lib "$WORK_ROOT"
+
 write_export_final_path_fasta_script "$WORK_ROOT"
 write_add_dataset_script "$WORK_ROOT"
 write_add_ctg_script "$WORK_ROOT"
@@ -1235,10 +1303,15 @@ echo "  - $(cgat_workspace_path "$WORK_ROOT" "cen/reference.tsv")"
 echo "  - $(cgat_workspace_path "$WORK_ROOT" "metadata/annotation_library_snapshot.json")"
 echo "  - $(cgat_workspace_path "$WORK_ROOT" "add_dataset.sh")"
 echo "  - $(cgat_workspace_path "$WORK_ROOT" "add_ctg.sh")"
+if [[ -n "$BACKBONE" ]]; then
+  echo "  - ${WORK_ROOT}/.runtime/commands/backbone_q0.sh (declared chromosomes)"
+  if [[ ${#DATASET_NAMES[@]} -eq 1 ]]; then echo "  - Direct refinement: backbone_baseline; no donor LGZ"; fi
+else
 echo "  - $(cgat_workspace_path "$WORK_ROOT" "prepare_lgz_inputs.sh")"
 echo "  - $(cgat_workspace_path "$WORK_ROOT" "run_lgz_step1.sh")"
 echo "  - $(cgat_workspace_path "$WORK_ROOT" "run_lgz_step2.sh")"
 echo "  - $(cgat_workspace_path "$WORK_ROOT" "run_lgz_step3.sh")"
+fi
 echo "  - $(cgat_workspace_path "$WORK_ROOT" "finalize_lgz_evidence.sh")"
 echo "  - $(cgat_workspace_path "$WORK_ROOT" "export_final_path_fasta.sh")"
 echo "  - $(cgat_workspace_path "$WORK_ROOT" ".lib/lib")"
@@ -1255,6 +1328,7 @@ for pair in \
   finalize_grt_evidence:finalize_lgz_evidence; do
   legacy="${pair%%:*}"
   canonical="${pair#*:}"
+  if [[ -n "$BACKBONE" && ! -f "$(cgat_workspace_path "$WORK_ROOT" "${canonical}.sh")" ]]; then continue; fi
   {
     printf '#!/usr/bin/env bash\nset -euo pipefail\n'
     printf 'exec bash "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/%s.sh" "$@"\n' "$canonical"

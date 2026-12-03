@@ -1,3 +1,5 @@
+import { projectBackbone, backboneRoles } from "../../services/backbone-entry.js";
+import { renderBackboneComparison } from "./backbone-comparison-view.js";
 import { consumePreparedOverviewSources, hasPreparedOverviewSources, validatePreparedOverviewSources } from "./project-overview-preparation.js";
 import { groupProjectOverviewSources } from "./project-overview-sources.js";
 import { previewMutationStamp } from "../../services/preview-content-events.js";
@@ -447,7 +449,7 @@ function getLabels(state) {
       primaryDataset: "Primary dataset",
       auxiliaryDatasets: "Auxiliary datasets",
       noAuxiliaryDatasets: "Not configured",
-      reference: "Reference",
+      reference: backboneRoles(projectBackbone(state), "en").working,
       loadFailed: "Failed to load overview data.",
       loading: "Loading overview data...",
       refresh: "Refresh",
@@ -509,7 +511,7 @@ function getLabels(state) {
     primaryDataset: "主数据集",
     auxiliaryDatasets: "辅助数据集",
     noAuxiliaryDatasets: "未配置",
-    reference: "参考",
+    reference: backboneRoles(projectBackbone(state), "zh").working,
     loadFailed: "概览数据加载失败。",
     loading: "正在加载概览数据...",
     refresh: "刷新",
@@ -598,6 +600,7 @@ function isDatasetFastaAvailable(datasets, datasetId) {
 }
 
 function canProjectExportFasta(state) {
+  if (projectBackbone(state)?.fasta_available === false) return false;
   const currentProject = getCurrentProject(state);
   if (!currentProject) {
     return false;
@@ -1230,6 +1233,8 @@ function getFinalPathPreviewEntries(state) {
     : Array.isArray(state?.assembly?.chromosomes)
       ? state.assembly.chromosomes
       : [];
+  const targetOrder = backboneRoles(projectBackbone(state)).targetOrder;
+  targetOrder.forEach(addChromosomeName);
   sourceChromosomes.forEach((chr) => addChromosomeName(chr?.chrName));
   Object.keys(phasedTracksByChr).forEach(addChromosomeName);
   rawEntries.forEach((row) => {
@@ -1237,7 +1242,7 @@ function getFinalPathPreviewEntries(state) {
       addChromosomeName(row.chrName);
     }
   });
-  const chromosomeOrder = buildProjectExportChromosomeOrder(chromosomeNames);
+  const chromosomeOrder = targetOrder.length ? new Map(chromosomeNames.map((name,index)=>[name,index])) : buildProjectExportChromosomeOrder(chromosomeNames);
   const phasedSort = new Map();
   Object.entries(phasedTracksByChr).forEach(([parentChrName, tracks]) => {
     const parentOrder = chromosomeOrder.has(parentChrName)
@@ -1450,6 +1455,7 @@ function renderProjectOverviewSummary(state) {
       })}
       ${renderManualRefinementExportPreviewModal(exportState.refinementExportModal, state)}
       ${fresh ? renderStats(model, labels, normalizeDetailTableState(state)) : ""}
+      ${fresh ? renderBackboneComparison(exportState.grtProjectView?.backbone, state.locale, escapeAttr) : ""}
       </section>
   `;
 }

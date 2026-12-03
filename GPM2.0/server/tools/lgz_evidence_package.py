@@ -674,7 +674,7 @@ def execute(args: argparse.Namespace) -> None:
     package = read_single(workspace_join(server_dir, "metadata/package.tsv"))
     if (
         package.get("workflow") != WORKFLOW
-        or package.get("schema_version") not in {SCHEMA_VERSION, "3", "4"}
+        or package.get("schema_version") not in {SCHEMA_VERSION, "3", "4", "6"}
         or package.get("grt_precompute_enabled") != "true"
         or package.get("recipe_locked") != "true"
     ):
@@ -724,7 +724,7 @@ def execute(args: argparse.Namespace) -> None:
         (workspace_join(server_dir, "metadata/grt_final_path.json")).read_text(encoding="utf-8")
     )
     q0_lineage = None
-    if package["schema_version"] in {"3", "4"}:
+    if package["schema_version"] in {"3", "4", "6"}:
         try:
             from lgz_core.q0_lineage import Q0Lineage, display_peer_keys
         except ModuleNotFoundError:
@@ -832,7 +832,7 @@ def execute(args: argparse.Namespace) -> None:
     atomic_write_tsv(metadata / "grt_tool_versions.tsv", TOOL_FIELDS, tool_rows)
     # The caller still validates everything before reporting success. Standalone
     # calls (including add_dataset) validate and publish their own summary.
-    if defer_validation:
+    if defer_validation and package["schema_version"] != "6":
         print(READY, flush=True)
         return
     try:

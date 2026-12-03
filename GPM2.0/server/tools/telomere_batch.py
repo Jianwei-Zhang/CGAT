@@ -116,6 +116,9 @@ def run(layout, lock, request, threads, *, integrated=True):
     state = current(layout) or {}
     catalog = {r[0]: r for r in catalog_rows(layout)}
     published = dict(state.get("publications", {}))
+    if layout.path("metadata/backbone_entry.json").is_file():
+        from backbone_entry import origin
+        lineage.update(origin(layout.root))
     base = lineage["parent_id"]
     variants = {}
     tools = {}
@@ -206,6 +209,12 @@ def run(layout, lock, request, threads, *, integrated=True):
         code = int(any(r["status"] == "failed" for r in tools.values()))
         report = temp / "report"
         write(report, batch, lineage, counts, tools, all_rows)
+        if "backbone_entry" in lineage:
+            from backbone_comparison import measure
+            from backbone_entry import entry
+            durable_json(report / "backbone_entry.json", entry(layout.root))
+            for key,(directory,_) in variants.items():
+                measure(layout.root, directory/"assembly.fa", key, output=report/(key+".comparison.json"), threads=threads)
         collection = f"07_delivery/{layout.result_prefix}.telomere.{batch}.zip"
         archive = temp / "collection.zip"
         build(archive, parent_dir, variants, report, lineage)

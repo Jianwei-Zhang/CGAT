@@ -1,5 +1,20 @@
 # GPM2.0 Server
 
+## Start from draft chromosomes (Server schema 6)
+
+Pass a **pre-filtered, chromosome-only FASTA** with `-b` / `--backbone`. Every record becomes a target chromosome, in FASTA order. The first header token must be a unique, portable ID; empty and all-N chromosomes are rejected. No record is automatically reassigned. Keep the usual `--ref REF --ds DATA` launch for de novo scaffolding.
+
+```bash
+# Fixed chromosomes, assembly-assisted LGZ. Extra unplaced scaffolds are ordinary explicit donors.
+bash run.sh -o draft-donors -b chromosomes.fa --ds unplaced scaffolds.fa --ds donor donor.fa --ref external.fa
+# Direct read refinement; no --ds means LGZ Steps 1–3 never run.
+bash run.sh -o draft-reads -b chromosomes.fa --hifi reads.fq.gz -gt all -tt all
+# Resume the saved job. Use another output for changed chromosome/science inputs.
+bash run.sh -o draft-reads
+```
+
+Both modes keep the original target axis. `--ref` adds an **external comparison**, not replacement chromosomes or a donor. Without it, comparison is against the initial backbone (`self_backbone`); matching the input is not independent validation. See `REFINEMENT.md` and `REPORT.md`. These packages require schema‑6/7-aware App readers; see the Desktop release notes before importing.
+
 [中文](README_zh.md) | **English**
 
 The automated assembly-repair engine is **LGZ** (**Linking Inter-assembly Units for Genome Zipping**).

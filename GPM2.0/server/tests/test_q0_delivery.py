@@ -86,17 +86,17 @@ class Q0DeliveryTests(unittest.TestCase):
     def test_q0_only_sources_have_cards_without_fake_repair_events(self):
         for promoted, reverse in ((False, False), (True, False), (False, True)):
             with self.subTest(promoted=promoted, reverse=reverse), tempfile.TemporaryDirectory() as directory:
-                fixture, _truth = bridge_fixture(reverse=reverse)
-                source = next(source for source in fixture.sources if source.dataset == "a")
+                # The v4 selector retains one dataset backbone; the old three-dataset
+                # bridge did not select 'a' even on c510a66c. Keep normal/promoted,
+                # reverse orientation, peer evidence and two distinct retained roots.
+                fixture = EvidenceFixture()
+                seq = dna(1800) + "N" * 137 + dna(1800, 72)
+                source = fixture.source("a", seq)
+                fixture.ref(source, (0, len(seq)), (0, len(seq)), strand="-" if reverse else "+")
+                peer = fixture.source("c", dna(600, 71))
+                fixture.ref(peer, (0, 600), (0, 600))
+                fixture.pair(peer, source, (0, 100), (0, 100))
                 root = complete_workspace(fixture, Path(directory), unassign={source} if promoted else ())
-                if reverse:
-                    assignment_path = root / "metadata/chr_assignments.tsv"
-                    rows = read_tsv(assignment_path)
-                    for row in rows:
-                        if row["dataset_name"] == "c":
-                            row["source_orientation"] = "+"
-                    write_tsv(assignment_path, list(rows[0]), rows)
-                    seed_q0_evidence(root)
                 prepared = run_prepare(root)
                 self.assertEqual(prepared.returncode, 0, prepared.stderr)
                 self.assertEqual(self.run_pipeline(root), dict(read_fasta(root / "grt/q/q0.fa")))
@@ -113,7 +113,7 @@ class Q0DeliveryTests(unittest.TestCase):
                 card = next(card for card in cards if card["dataset_name"] == "a")
                 self.assertEqual(card["placement_mode"], "grt_promoted" if promoted else "normal")
                 if reverse:
-                    self.assertEqual(next(card["orientation"] for card in cards if card["dataset_name"] == "c"), "+")
+                    self.assertEqual(card["orientation"], "-")
                 # Missing comparison output is not the same as having no peer.
                 cards_path = root / "metadata/grt_used_contigs.tsv"
                 original_cards = cards_path.read_bytes()
@@ -135,7 +135,9 @@ class Q0DeliveryTests(unittest.TestCase):
                 path = root / "metadata/grt_final_path.json"
                 document = json.loads(path.read_text())
                 segments = document["chromosomes"][0]["segments"]
-                segments[0]["evidence_ids"] = segments[1]["evidence_ids"]
+                sources = [segment for segment in segments if segment["kind"] == "source"]
+                self.assertGreaterEqual(len(sources), 2)
+                sources[0]["evidence_ids"] = sources[1]["evidence_ids"]
                 path.write_text(json.dumps(document))
                 with self.assertRaisesRegex(ContractError, "q4 source mapping|frozen q0 provenance"):
                     validate_contract(root)

@@ -79,6 +79,9 @@ def validate_candidate(root, tool, groups, directory, runtime, lock):
         if (digest(baseline_path) != recipe.get("baseline_final_path_sha256")
                 or digest(workspace_join(root, baseline["q4_relpath"])) != recipe.get("baseline_sha256")):
             return None
+        if baseline.get("backbone_mode") == "user_supplied":
+            from backbone_refinement import binding
+            if provenance.get("backbone_admission") != binding(root): return None
         selection = select_reads(tool, groups)["selected"]
         requested = [(kind, path) for kind in ("hifi", "ont") for path in selection[kind]]
         saved = recipe.get("reads", [])

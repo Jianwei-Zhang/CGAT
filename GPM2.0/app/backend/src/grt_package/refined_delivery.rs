@@ -283,7 +283,8 @@ where
     let manifest = read_json(root, MANIFEST)?;
     if manifest["schema"] != "cgat.refinement-app-delivery"
         || manifest["schema_version"] != 1
-        || manifest["package_version"] != GRT_REFINEMENT_SCHEMA_VERSION
+        || manifest["package_version"]
+            != field(one_row(tables, "metadata/package.tsv")?, "schema_version")?
         || manifest["final_path_version"] != GRT_REFINED_FINAL_PATH_SCHEMA_VERSION
         || manifest["package_mode"] != (if full { "full" } else { "light" })
     {
@@ -517,7 +518,12 @@ pub(super) fn recover_legacy_effect(
     let manifest = read_json(root, MANIFEST)?;
     if manifest["schema"] != "cgat.refinement-app-delivery"
         || manifest["schema_version"] != 1
-        || manifest["package_version"] != GRT_REFINEMENT_SCHEMA_VERSION
+        || manifest["package_version"]
+            != if projected.get("backbone_admission").is_some() {
+                "7"
+            } else {
+                GRT_REFINEMENT_SCHEMA_VERSION
+            }
         || manifest["final_path_version"] != GRT_REFINED_FINAL_PATH_SCHEMA_VERSION
     {
         return fail("unsupported legacy refinement manifest");

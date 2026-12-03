@@ -131,7 +131,7 @@ LABELS = {
     "alignments": "比对任务", "telomeres": "端粒注释", "centromeres": "着丝粒候选区域",
     "used_contigs": "最终使用的 Contig", "evidence": "证据记录", "usage": "供体使用记录",
 }
-PREPARE_IDS = ("lgz_prepare", "grt_prepare")
+PREPARE_IDS = ("lgz_prepare", "grt_prepare", "backbone_q0")
 
 METHODS = {
     "prepare": "记录原始文件身份与统计。",
@@ -281,7 +281,7 @@ def pipeline_map_html(records: list[dict], input_facts: dict, final: dict) -> st
     assignment = next((row for row in records if row.get("stage_id") == "assign"), {})
     prepare_record = next((row for row in records if row.get("stage_id") in PREPARE_IDS), {})
     q0 = prepare_record.get("facts", {}).get("sequence_versions", {}).get("q0", {})
-    q_final = final.get("sequence_versions", {}).get(final.get("final_q_version", "q4"), {})
+    q_final = final.get("sequence_versions", {}).get(final.get("final_q_version", "q4")) or {}
     assigned = assignment.get("facts", {}).get("summary", {}).get("assigned_unique_contigs")
     chain = "q0 → q1 → q2 → q3" if final.get("final_q_version") == "q3" else "q0 → q1 → q2 → q3 → q4"
     stages = [
@@ -824,6 +824,8 @@ def render(root: Path) -> Path:
     def q0_summary_html(value):
         if not value:
             return '<p class="note">本次运行尚无成功发布的 q0 构建摘要。</p>'
+        if value.get("mode") == "user_supplied":
+            return "<p>" + bi("初始骨架：按输入顺序保留全部染色体，未运行从头构建。", "Input backbone: all chromosomes retained in FASTA order; no de novo scaffolding.") + "</p>" + key_values(value["summary"])
         summary = dict(value["summary"])
         summary["qc"] = label(summary.get("qc"))
         core_keys = ("selected_chromosomes", "not_constructed_chromosomes", "selected_datasets", "selected_source_bp", "input_gap_joins", "unknown_joins", "sequence_overlap_joins")
@@ -894,10 +896,13 @@ def render(root: Path) -> Path:
         hint = f"（{'、'.join(non_ok_stages)}）" if non_ok_stages else ""
         topline_reason_html = f'<p class="warn">本次运行未完成{esc(hint)}，未测量指标不计入结果。</p>'
 
+    direct_backbone = (manifest.get("backbone_entry") or {}).get("entry_mode") == "C"
+    baseline_title = bi("初始骨架", "Input backbone") if direct_backbone else bi("LGZ 基线（非精修结果）", "LGZ Baseline (Non-Refined)")
+    tab_title = "初始骨架 / Input backbone" if direct_backbone else "LGZ 基线"
     header_html = (
         '<header><div class="header-inner">'
         '<div class="header-title-row"><div>'
-        f'<h1>{esc(manifest["workspace_name"])} · {bi("LGZ 基线（非精修结果）", "LGZ Baseline (Non-Refined)")}</h1>'
+        f'<h1>{esc(manifest["workspace_name"])} · {baseline_title}</h1>'
         f'<p>Run <code>{esc(manifest["run_id"])}</code> · {completed_stages}/{len(records)} 阶段 · 缓存 {cached_stages}'
         + (f' · {esc(manifest.get("ended_at"))}' if manifest.get("ended_at") else "") + '</p></div>'
         '<div class="wb-controls">'
@@ -918,6 +923,9 @@ def render(root: Path) -> Path:
     )
 
     body = header_html + '<div class="wb-shell">' + sidebar_html + "<main>"
+    if final.get("backbone_entry"):
+        cfg = final["backbone_entry"]
+        body += "<section><h2>" + bi("初始骨架", "Input backbone") + "</h2><p>" + (bi("外部比较参考", "External comparison reference") if cfg["reference_mode"]=="external" else bi("初始序列自身比较，不是独立参考验证", "Initial backbone comparison, not independent reference validation")) + "</p></section>"
     body += (
         '<section id="summary">'
         + topline_reason_html
@@ -1006,7 +1014,7 @@ def render(root: Path) -> Path:
         '<!doctype html><html lang="en" data-lang="en" data-theme="light"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data:; connect-src \'none\'; base-uri \'none\'">'
-        f'<title>{esc(manifest["workspace_name"])} · LGZ 基线</title><style>' + CSS + "</style></head><body>"
+        f'<title>{esc(manifest["workspace_name"])} · {tab_title}</title><style>' + CSS + "</style></head><body>"
         + body
         + '<noscript>汇总可直接阅读；搜索与导出需启用 JavaScript。</noscript>'
         + '<script id="report-data" type="application/json">' + embedded + '</script>'

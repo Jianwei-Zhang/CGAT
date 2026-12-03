@@ -140,7 +140,13 @@ def layout_descriptor(layout):
 
 def stage_location(layout, unit):
     prefix = unit.partition(":")[0]
-    if prefix in {"ref", "assign", "chr", "q0_chr", "q0_evidence"}:
+    if prefix in {"backbone_q0", "backbone_baseline"}:
+        stage, directory = "q0", "03_lgz/01_q0" if prefix == "backbone_q0" else "03_lgz/04_step3"
+    elif prefix == "backbone_comparison":
+        stage, directory = "alignment", "runs/backbone_comparison"
+    elif prefix == "telomere_refinement" and layout.path("metadata/backbone_entry.json").is_file():
+        stage, directory = "refinement", "06_report/04_telomere"
+    elif prefix in {"ref", "assign", "chr", "q0_chr", "q0_evidence"}:
         stage, directory = "alignment", "runs"
     elif unit.startswith("package_"):
         stage, directory = "delivery", "07_delivery" if layout.version == 2 else None
@@ -196,6 +202,16 @@ def timing_summary(layout, records):
         groups[('stage', stage)].append(row)
         if group:
             groups[('parallel', group)].append(row)
+    if layout.path("metadata/backbone_entry.json").is_file():
+        cfg = read_json(layout.path("metadata/backbone_entry.json"))
+        skipped = [("de_novo_q0", "q0", "user_fixed_chromosomes")]
+        if cfg["entry_mode"] == "C":
+            skipped += [("grt_step"+str(i), "lgz", "no_explicit_donors") for i in (1,2,3)]
+        for unit, stage, reason in skipped:
+            row = dict(unit=unit, stage=stage, status="skipped", execution="not_run", reason=reason,
+                       elapsed_seconds=None, peak_rss_mb=None, started_at=None, ended_at=None, exit_code=None,
+                       parallel_group=None, output_directory=None)
+            units.append(row); groups[('stage',stage)].append(row)
     def aggregate(key, rows):
         starts = [r['started_at'] for r in rows if r['started_at']]
         ends = [r['ended_at'] for r in rows if r['ended_at']]

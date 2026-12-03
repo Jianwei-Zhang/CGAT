@@ -1,5 +1,9 @@
 # Post-LGZ refinement and numbered workspaces
 
+## Refining a user backbone
+
+`run.sh -b chromosomes.fa --ont reads.fq.gz -gt all -tt all` publishes the verified **Input backbone** through the existing internal `lgz` baseline slot. With no explicit `--ds`, there is no donor search or LGZ repair. Typed reads are required. With `--ds`, only those assemblies supply LGZ donors. The working sequence is uppercase; maximal N runs ≥100 bp (including terminal runs) retain their actual length. Shorter runs remain source bases. Native gap proposals that touch short masks or join gaps without proving internal islands stay intact are not adopted. No structural gaps: skip gap natives, record `no_remaining_gaps`, and still evaluate chromosome ends. Each gap tool starts from the same baseline; telomere tools use the normal current-publication ranking/zero-change and motif checks, not a fabricated repaired assembly. The telomere collection remains `07_delivery/<prefix>.telomere.<batch>.zip`, separate from project Full/Light.
+
 **English** | [中文](REFINEMENT_zh.md) · [Server manual](README.md)
 
 This guide describes the current source implementation, not a feature retroactively added to published v2.0.21 archives. Earlier native refinement work (not the new output layout or compaction) was verified for the shared environment and all four pinned tools with synthetic inputs on native Linux x86_64 and ARM64. The repository’s `GPM2.0/docs/server-refinement-final-acceptance-20261122.md` records scope and evidence. Use the installer and App built from the matching source; do not overwrite an active installation or update an environment while jobs use it.

@@ -106,6 +106,13 @@ def project_payload(staging, mode, baseline, patch=None, *, patch_sha=None, refe
     manifest = {"schema": SCHEMA, "schema_version": 1, "mode": mode, "baseline": baseline,
                 "generation": generation(baseline, variants), "baseline_app_path": app_base_sha,
                 "variants": variants, "objects": locators, "omitted_sequences": sorted(withheld)}
+    if app.get("schema_version") == "6":
+        from backbone_entry import origin
+        fields = origin(staging)
+        final_origin = read_json(app_base)
+        if any(app.get(k) != v or final_origin.get(k) != v for k,v in fields.items()):
+            raise PublicationError("Project baseline lost backbone entry binding")
+        manifest.update(fields)
     ref = staging / "metadata/project_reference_sources.json"
     if reference_sources is not None:
         # Extend only the isolated generation; never alter the immutable LGZ staging inventory.

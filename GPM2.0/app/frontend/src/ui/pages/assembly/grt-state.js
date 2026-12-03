@@ -45,6 +45,8 @@ export function normalizeGrtRecipe(value) {
   const source = value && typeof value === "object" && !Array.isArray(value) ? value : {};
   return {
     workflow: normalizeString(source.workflow),
+    backboneMode: firstDefined(source,"backboneMode","backbone_mode") || "de_novo",
+    referenceMode: firstDefined(source,"referenceMode","reference_mode") || "external",
     schemaVersion: normalizeString(firstDefined(source, "schemaVersion", "schema_version")),
     finalPathSchemaVersion: normalizeString(
       firstDefined(source, "finalPathSchemaVersion", "final_path_schema_version"),
@@ -261,6 +263,7 @@ export function normalizeGrtProjectView(value) {
     : []).map(normalizeSourceCard);
   const verificationSource = firstDefined(source, "verification") || {};
   return {
+    ...(source.backbone ? { backbone: source.backbone } : {}),
     autoRefinementEffects: Array.isArray(source.autoRefinementEffects ?? source.auto_refinement_effects)
       ? (source.autoRefinementEffects ?? source.auto_refinement_effects) : [],
     recipe: normalizeGrtRecipe(source.recipe),

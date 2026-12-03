@@ -144,7 +144,7 @@ def project_package_table(source: Path, target: Path, package_mode: str) -> str:
             raise ValueError("metadata/package.tsv must contain exactly one row")
         fieldnames = list(rows[0])
     source_schema = rows[0].get("schema_version")
-    if rows[0].get("workflow") != "gpm_grt_precomputed_v2" or source_schema not in {APP_SCHEMA_VERSION, Q0_APP_SCHEMA_VERSION, CURRENT_APP_SCHEMA_VERSION}:
+    if rows[0].get("workflow") != "gpm_grt_precomputed_v2" or source_schema not in {APP_SCHEMA_VERSION, Q0_APP_SCHEMA_VERSION, CURRENT_APP_SCHEMA_VERSION, "6"}:
         raise ValueError("unsupported Server package schema for App projection")
     rows[0]["workflow"] = APP_WORKFLOW
     rows[0]["schema_version"] = source_schema
@@ -401,6 +401,11 @@ def write_manifest(staging_root: Path, package_mode: str, include_fasta: bool, f
         "q4_chromosome_lengths": q4_lengths,
         "final_path_sha256": hashlib.sha256(json.dumps(final_path, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
     }
+    if schema_version in {"6", "7"}:
+        from backbone_entry import origin
+        manifest.update(origin(staging_root))
+        rel = "metadata/backbone_comparison.json"
+        manifest["backbone_comparison"] = {"relpath": rel, "sha256": sha256_file(workspace_join(staging_root, rel))}
     target = workspace_join(staging_root, "metadata/grt_app_manifest.json")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -470,9 +475,9 @@ def build(source_root: Path, staging_root: Path, include_fasta: bool, *, include
     with (workspace_join(source_root, "metadata/package.tsv")).open(newline="", encoding="utf-8") as handle:
         package_rows = list(csv.DictReader(handle, delimiter="\t"))
     if (len(package_rows) != 1 or package_rows[0].get("workflow") != "gpm_grt_precomputed_v2"
-            or package_rows[0].get("schema_version") not in {APP_SCHEMA_VERSION, Q0_APP_SCHEMA_VERSION, CURRENT_APP_SCHEMA_VERSION}):
+            or package_rows[0].get("schema_version") not in {APP_SCHEMA_VERSION, Q0_APP_SCHEMA_VERSION, CURRENT_APP_SCHEMA_VERSION, "6"}):
         raise ValueError("unsupported Server package schema for App projection")
-    if standalone_delivery or package_rows[0]["schema_version"] in {Q0_APP_SCHEMA_VERSION, CURRENT_APP_SCHEMA_VERSION}:
+    if standalone_delivery or package_rows[0]["schema_version"] in {Q0_APP_SCHEMA_VERSION, CURRENT_APP_SCHEMA_VERSION, "6"}:
         # One authority per build, before any staging is touched. The delivery CLI
         # also validates legacy v2; internal v2 projections keep their old contract.
         from lgz_contract import validate_contract
@@ -553,6 +558,9 @@ def build(source_root: Path, staging_root: Path, include_fasta: bool, *, include
     project_locator_paths(staging_root)
     from server_source_identity import original_bindings, write_map
     write_map(staging_root, original_bindings(source_root, source_lengths) if server_sources is None else server_sources)
+    if app_schema == "6":
+        for rel in ("metadata/backbone_entry.json", "metadata/backbone_comparison.json"):
+            copy_file(source_root, staging_root, rel)
     write_manifest(staging_root, "full" if include_fasta else "no_fasta", include_fasta, final_path, q4_hash, q4_lengths, schema_version=app_schema)
 
 

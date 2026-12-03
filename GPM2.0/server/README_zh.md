@@ -1,5 +1,19 @@
 # GPM2.0 Server
 
+## 从已有染色体开始（Server schema 6）
+
+`-b` / `--backbone` 接受**预先筛好的染色体 FASTA**。程序按文件顺序使用每一条记录；名称取标题首个字段，必须唯一、可安全用作文件名。空序列、全 N 染色体不接受。不自动筛选或回收序列。原有 `--ref REF --ds DATA` 从头构建方式不变。
+
+```bash
+# 指定供体；未挂载的 scaffold 若要参与填补，单独作为 --ds 传入
+bash run.sh -o draft-donors -b chromosomes.fa --ds unplaced scaffolds.fa --ref external.fa
+# 没有 --ds 时绝不执行 LGZ 三步，直接用读段精修
+bash run.sh -o draft-reads -b chromosomes.fa --hifi reads.fq.gz -gt all -tt all
+bash run.sh -o draft-reads
+```
+
+两种模式都固定输入染色体坐标系。`--ref` 仅提供独立的外部比较序列，不能提供填补碱基；不传时标记为 `self_backbone`，即与初始骨架比较，并非外部参考验证。新包需要支持 schema 6/7 的桌面端。详见 `REFINEMENT_zh.md`、`REPORT.md`。
+
 **中文** | [English](README.md)
 
 自动修复引擎 **LGZ** 的全称是 **Linking Inter-assembly Units for Genome Zipping**。

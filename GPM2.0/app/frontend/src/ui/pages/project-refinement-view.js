@@ -1,3 +1,4 @@
+import { renderBackboneComparison } from "./backbone-comparison-view.js";
 import { projectIcon } from "./project-icons.js";
 import { pickZipFilePath } from "../../services/backend-api.js";
 import {
@@ -393,7 +394,7 @@ export function buildProjectRefinementModel(state) {
   const grtView = resolveGrtProjectView(state);
   const recipe = grtView?.recipe || state?.initializer?.grtRecipe || {};
   const schemaVersion = normalizeString(recipe.schemaVersion || recipe.schema_version);
-  const isRefinementSchema = schemaVersion === "5";
+  const isRefinementSchema = ["5", "7"].includes(schemaVersion);
   const baselineByChr = grtView?.baselineFinalPathByChr || {};
   const currentByChr = resolveFinalPathByChr(state);
 
@@ -1052,7 +1053,7 @@ function toolPreviewDetails(version, ui, copy, locale) {
   const details = ui.previewError ? `<span role="alert">${escapeHtml(ui.previewError)}</span>`
     : !data ? `<span role="status">${escapeHtml(copy.loadingVersion)}</span>`
     : `<p class="muted">${escapeHtml(copy.previewHint)} <code>${escapeHtml(version.id.slice(0, 12))}</code></p>${decisions ? `<p>${escapeHtml(decisions)}</p>` : ""}<table><thead><tr>${copy.recordHeaders.map((h) => `<th scope="col">${escapeHtml(h)}</th>`).join("")}</tr></thead><tbody>${data.chromosomes.map((c) => `<tr><th scope="row">${escapeHtml(c.chr)}</th>${[c.bp,c.segments,c.gapSegments].map((n) => `<td>${escapeHtml(counts.format(n))}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
-  return `<tr class="project-refinement-detail-row"><td colspan="5">${details}</td></tr>`;
+  return `<tr class="project-refinement-detail-row"><td colspan="5">${details}${renderBackboneComparison(data?.backbone, locale, escapeAttr)}</td></tr>`;
 }
 
 let previewRequest = 0;

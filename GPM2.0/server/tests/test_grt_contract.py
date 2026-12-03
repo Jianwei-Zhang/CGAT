@@ -172,7 +172,10 @@ class GrtContractTests(unittest.TestCase):
     def test_repeated_artifact_and_q_references_are_read_once(self):
         hash_reads = Counter()
         fasta_reads = Counter()
-        validator_globals = GRT_CONTRACT.validate_contract.__globals__
+        # Instrument the v2 implementation, not the outer v6 dispatch facade;
+        # exercise the public entrypoint below in both cases.
+        from inspect import unwrap
+        validator_globals = unwrap(GRT_CONTRACT.validate_contract).__globals__
         original_sha256_file = validator_globals["sha256_file"]
         original_read_fasta = validator_globals["read_fasta"]
 

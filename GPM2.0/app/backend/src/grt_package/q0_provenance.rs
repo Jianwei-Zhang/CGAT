@@ -390,10 +390,10 @@ pub(super) fn validate_q0(
             return invalid("mixed reference and primary paths");
         }
         for record in &fallback.records {
-            if let Some(path) = &record.path {
-                if !backbone || paths.insert(&record.record, path).is_some() {
-                    return invalid("invalid primary scaffold path");
-                }
+            if let Some(path) = &record.path
+                && (!backbone || paths.insert(&record.record, path).is_some())
+            {
+                return invalid("invalid primary scaffold path");
             }
         }
     }

@@ -532,6 +532,11 @@ def refinement(layout, batch):
     return out
 
 
+def json_file_backbone(layout):
+    from backbone_entry import entry
+    return entry(layout.root)
+
+
 def build_overview_view_model(root, batch=None, *, mode=None, verify_content=False, generated_at=None, recover_gap_positions=False):
     layout = WorkspaceLayout.detect(root)
     lgz = collect(layout, recover_gap_positions=recover_gap_positions)
@@ -606,6 +611,7 @@ def build_overview_view_model(root, batch=None, *, mode=None, verify_content=Fal
             or datetime.now(timezone.utc).isoformat(timespec="seconds"),
             mode=mode,
         ),
+        **({"backbone_entry":json_file_backbone(layout), "backbone_comparison":(obj(layout.root, layout.relative("metadata/backbone_comparison.json")) if layout.path("metadata/backbone_comparison.json").is_file() else None)} if layout.path("metadata/backbone_entry.json").is_file() else {}),
         lgz_summary=lgz,
         refinement_summary=ref,
         manual_summary=dict(batches=manual),

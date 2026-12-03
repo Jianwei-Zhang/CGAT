@@ -741,14 +741,14 @@ function createRenderTracksRenderer(deps = {}) {
           primaryDatasetId: normalizeSupportDatasetId(currentProject?.primaryDatasetId),
           supportDatasetId,
           selectedChrName,
-          refTrackLabel: resolveReferenceTrackLabel(assembly.selectedChrName),
+          refTrackLabel: i18n.workingAxis ? `${i18n.workingAxis} · ${assembly.selectedChrName}` : resolveReferenceTrackLabel(assembly.selectedChrName),
           primaryCtgs: assembly.chrCtgs,
           supportCtgs: supportSubviewCtgs,
           supportMirrorCtgs: normalizeSupportMirroredCtgs(supportMirroredCtgs),
           phasedCtgs: phasedSubviewCtgs,
         },
       }),
-      refTrackLabel: resolveReferenceTrackLabel(assembly.selectedChrName),
+      refTrackLabel: i18n.workingAxis ? `${i18n.workingAxis} · ${assembly.selectedChrName}` : resolveReferenceTrackLabel(assembly.selectedChrName),
       compositionCandidates: assembly.subviewCompositionCandidates || [],
       compositionCandidatesLoaded: assembly.subviewCompositionCandidatesLoaded === true,
       compositionViewport: assembly.subviewCompositionViewport || {},
@@ -1290,7 +1290,7 @@ function renderAssemblyTracks(args) {
   // Halve the ruler-to-first-track gap: 30 instead of 60 scaled pixels.
   let cursorY = rulerTop + 15 * TRACK_HEIGHT_SCALE - TRACK_ROW_PADDING_TOP;
   const rowLayouts = [];
-  const refLabel = resolveReferenceTrackLabel(selectedChrName);
+  const refLabel = i18n.workingAxis ? `${i18n.workingAxis} · ${selectedChrName}` : resolveReferenceTrackLabel(selectedChrName);
   const refRowLayout = {
     id: "ref",
     role: "ref",
@@ -1815,6 +1815,7 @@ function renderAssemblyTracks(args) {
       maskVisibleCtgs: true,
       layers: grtResultContext.mainLayers,
       escapeHtml,
+      resultName: i18n.grtResult.resultName,
       gapLabel: i18n.grtResult.gapLabel,
     })
     : { hasVisibleResult: false, overlaysByKey: new Map(), junctionMarkup: "", evidenceMarkup: "" };

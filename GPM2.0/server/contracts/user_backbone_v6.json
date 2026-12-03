@@ -1,0 +1,56 @@
+{
+  "schema": "cgat.user-backbone-contract.v1",
+  "workflow": "gpm_grt_precomputed_v2",
+  "schema_version": "6",
+  "refined_app_version": "7",
+  "gap_policy": "user_backbone_structural_n100_v1",
+  "working_dataset": "cgat_backbone",
+  "entry": "metadata/backbone_entry.json",
+  "comparison": "metadata/backbone_comparison.json",
+  "modes": {
+    "B": [
+      [
+        "donor_freeze",
+        "q0",
+        "q0"
+      ],
+      [
+        "step1",
+        "q0",
+        "q1"
+      ],
+      [
+        "step2",
+        "q1",
+        "q2"
+      ],
+      [
+        "step3",
+        "q2",
+        "q3"
+      ],
+      [
+        "finalize",
+        "q3",
+        "q3"
+      ]
+    ],
+    "C": [
+      [
+        "donor_freeze",
+        "q0",
+        "q0"
+      ],
+      [
+        "backbone_baseline",
+        "q0",
+        "q3"
+      ],
+      [
+        "finalize",
+        "q3",
+        "q3"
+      ]
+    ]
+  }
+}

@@ -1,5 +1,11 @@
 # Server reports
 
+## User-backbone evidence and portable files
+
+For a schema 6 baseline, `metadata/reference.tsv` names the **working axis**, not necessarily the external comparison genome. `metadata/backbone_entry.json` binds chromosome order, source record hashes, explicit donor set, `entry_mode`, `backbone_mode`, `reference_mode` and gap policy. `metadata/backbone_comparison.json` identifies both axes for each view. `identity_by_construction` means equal ordered sequence hashes, not a measured external alignment. Real PAFs stay in `02_alignments/backbone_comparison/`; portable views carry ≤2,000 representative blocks, total block count and bin counts. Reverse-strand segments retain orientation. Provenance and indices remain in Light; private original FASTA/descriptions and reads do not. A derived gap-tool delivery uses schema 7 and its own comparison and parent binding.
+
+`06_report/01_lgz/{manifest,inputs,final_summary}.json`, `06_report/report.html` and `.runtime/run_all/backbone_stages.json` distinguish direct handoff and measured end census from skipped LGZ repair. A skipped stage has no elapsed time or RSS; it is not a cache hit. `05_final/results.tsv` and committed receipts identify available versions. The separate telomere collection is a Server deliverable, not an App project patch.
+
 In the current numbered workspace, start at `06_report/report.html`. This page explains how the delivered sequence was assembled. The original LGZ process report (`06_report/01_lgz/`), per-tool diagnostics (`06_report/02_refinement/<tool>/`) and frozen comparison (`06_report/03_comparison/<batch>/`) remain available separately. The directory contract below describes the
 LGZ process-report family, not the separate `cgat.refinement-report` schema.
 See the [refinement guide](REFINEMENT.md) ([中文](REFINEMENT_zh.md)) for the complete
