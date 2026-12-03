@@ -238,11 +238,11 @@ class MummerJobMemoryTests(unittest.TestCase):
             gate.observe(128*M, 0, 2*G)
         self.assertEqual(gate._estimate(gate.running[f]), 320*G//3)
         new = engine.WorkerCharge(128*M, gate.base(128*M, 0))
-        self.assertEqual(gate._estimate(new), 4*G)
+        self.assertEqual(gate._estimate(new), gate.GIANT_POOL_SURGE_FACTOR * 4*G)
 
     def _tail_gate(self, measured, peak_gib):
         from unittest.mock import Mock
-        G, size = 1 << 30, 128 << 20
+        G, size = 1 << 30, 64 << 20  # small-target (Mishima-like) population
         room = engine.job_headroom.Sample(320*G, 'donau', 400*G, 320*G, 'donau', 320*G)
         gate = engine.MemoryGate(Mock(), 64, [1]*100+[size]*10, room)
         gate.burst_cap = 64  # already opened by ordinary partitions
@@ -288,6 +288,41 @@ class MummerJobMemoryTests(unittest.TestCase):
             self.assertLessEqual(sum(gate._estimate(c) for c in gate.running.values()), gate.budget)
         self.assertEqual(len(gate.running), 4)
         self.assertTrue(gate.pending)
+
+    def test_giant_pool_prices_delayed_cross_query_growth_before_first_dispatch(self):
+        from unittest.mock import Mock
+        G, giant, peer = 1 << 30, 239_556_303, 9_957_016
+        def sample(used):
+            return engine.job_headroom.Sample(320*G-used, 'donau', 430*G-used, 320*G-used, 'donau', 320*G)
+        # Both admission orders matter: an ordinary wave must not acquire
+        # cheap slots before the first giant makes this a mixed pool.
+        for first in (giant, peer):
+            clock = [1000.0]; groups = {}; submitted = set(); baseline = 12*G
+            with patch.object(engine.time, 'monotonic', side_effect=lambda: clock[0]):
+                gate = engine.MemoryGate(Mock(), 64, [giant]*13 + [peer]*200, sample(baseline))
+                for size in (giant, peer):
+                    for _ in range(13):  # chr1: cheap, genuinely measured, same bands
+                        gate.observe(size, 310_968_907, gate.base(size, 310_968_907))
+                gate.burst_cap = 64
+                with patch.object(gate, '_refresh_live'):
+                    for size in [first, (peer if first == giant else giant)] + [peer]*26 + [giant]*13:
+                        gate.submit(size, 283_789_315, lambda: None, ())
+                # Keep every admitted worker alive throughout the slow surge;
+                # no timely completion, instantaneous RSS or brake can save us.
+                for tick in range(101):
+                    rss = {}; eventual = 0
+                    for f, c in gate.running.items():
+                        submitted.add(c.size); peak = c.base * (1065 if c.size == giant else 1824)//100
+                        eventual += peak
+                        groups.setdefault(f, len(groups)+1); gate._register(f, groups[f])
+                        rss[f] = peak * min(80, max(0, tick-20)) // 80
+                    self.assertLessEqual(baseline+eventual, 320*G-gate.reserve)
+                    self.assertLessEqual(sum(c.size == giant for c in gate.running.values()), 2)
+                    clock[0] += 30; gate.live_checked_at = clock[0]
+                    gate._set_sample(sample(baseline+sum(rss.values())))
+                    gate._apply_native([(f,groups[f],(n,n)) for f,n in rss.items()], clock[0]); gate.dispatch()
+                self.assertEqual(submitted, {giant, peer}); self.assertTrue(gate.pending)
+                self.assertGreater(gate.class_scale[giant.bit_length()], 10*1024)
 
     def test_live_high_water_reprices_only_matching_class_and_group(self):
         from unittest.mock import Mock
@@ -366,7 +401,7 @@ class MummerJobMemoryTests(unittest.TestCase):
                 patch.object(engine.mummer_rss, 'group_memory', side_effect=lambda g: groups[g]), \
                 contextlib.redirect_stdout(io.StringIO()):
             gate = engine.MemoryGate(Mock(), 64, [s for s, _, _ in specs], sample(baseline))
-            for tick in range(1, 7001):
+            for tick in range(1, 20001 if profile == 'maize' else 7001):
                 while submitted < len(specs) and len(gate.pending) < 80:
                     # A short following chromosome becomes available after the heavy tail drains.
                     if profile == 'maize' and submitted >= len(specs) - 200 and tail_finished < 6:
@@ -416,10 +451,12 @@ class MummerJobMemoryTests(unittest.TestCase):
         trace, seen_live, _ = self._simulate('maize')
         self.assertTrue(seen_live)
         self.assertLessEqual(max(r[3] for r in trace), 2)
-        self.assertTrue(any(r[4] for r in trace))
+        self.assertLess(max(r[1] for r in trace), 320 * 0.65)  # no pressure brake needed
         first, last = min(r[0] for r in trace if r[3]), max(r[0] for r in trace if r[3])
-        self.assertGreaterEqual(max(r[2] for r in trace if r[0] < first), 48)
-        self.assertGreaterEqual(max(r[2] for r in trace if r[0] > last and not r[4]), 16)
+        # 244 GiB usable / (24 * 2 GiB base) = five ordinary workers,
+        # even before/after the giant wave; no banked ordinary permits.
+        for wave in ([r for r in trace if r[0] < first], [r for r in trace if r[0] > last and not r[4]]):
+            self.assertEqual(max(r[2] for r in wave), 5)
 
     def test_simulate_mhaesc(self):
         trace, seen_live, _ = self._simulate('mhaESC')

@@ -431,6 +431,8 @@ class MemoryGate:
     LIVE_REFRESH_SECONDS = 5.0
     WARMUP_SECONDS = 30.0
     SURGE_WINDOW_SECONDS = 120.0
+    GIANT_TARGET_BP = 1 << 27  # bit-length band 28 and up
+    GIANT_POOL_SURGE_FACTOR = 24  # ordinary native peaks also exceeded 18x base
     TAIL_PILOT_COMPLETIONS = 3
     MAX_UNCALIBRATED_WIDTH = 8
     THROTTLE_LOG_SECONDS = 60.0
@@ -464,6 +466,13 @@ class MemoryGate:
         # from calibrating the much larger ordinary population. Every outlier
         # is still priced with its own full target/query size and measured peak.
         ordered = sorted(sizes)
+        # One gate spans all chromosomes. Cheap exits on one query cannot
+        # retire reservations for a different, repeat-rich query. Reserve for
+        # ordinary peers too, even if queued before the first giant arrives.
+        self.surge_factor = self.GIANT_POOL_SURGE_FACTOR if ordered[-1] >= self.GIANT_TARGET_BP else 1
+        if self.surge_factor > 1:
+            print(f"LGZ MUMmer giant-pool admission: all worker estimates >= {self.surge_factor}x base "
+                  f"(max_target_bp={ordered[-1]})", flush=True)
         self.heavy = ordered[(3 * len(sizes) - 1) // 4]
         # Only *outliers* occupy scarce tail slots. A uniform wheat population
         # must not all be labelled heavy merely because P90 equals the median.
@@ -533,7 +542,7 @@ class MemoryGate:
 
     def _estimate(self, charge):
         band = charge.size.bit_length()
-        factor = self.class_scale.get(band, 1024)
+        factor = max(self.class_scale.get(band, 1024), self.surge_factor * 1024)
         if not self.calibrated:
             factor = max(factor, self.wave_scale)
         return max(charge.pilot_reserve, self._pilot_reserve(charge), charge.peak,

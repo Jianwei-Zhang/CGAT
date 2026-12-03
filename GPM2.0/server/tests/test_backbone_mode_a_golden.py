@@ -1,4 +1,4 @@
-"""Byte fences from d051d264; never regenerate these to accommodate B/C."""
+"""Byte fences from 80e7f851; never regenerate these to accommodate B/C."""
 
 import hashlib
 import json
