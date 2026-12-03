@@ -22,9 +22,9 @@ from run_all_runner import RunnerError, WorkspaceLock, load_plan, new_run_id, ru
 from run_orchestration import OrchestrationContractError, atomic_write_json
 from run_resources import RESOURCE_OPTIONS, update_resources
 from long_cigar_recovery.minimap_options import batch_size, seed_fraction
-from refinement_config import OPTIONS as GAP_OPTIONS, save_request, ensure_plan, resolve as resolve_refinement, preflight as refinement_preflight
+from refinement_config import OPTIONS as GAP_OPTIONS, TYPED_READ_OPTIONS, save_request, ensure_plan, resolve as resolve_refinement, preflight as refinement_preflight
 
-from telomere_config import OPTIONS as TEL_OPTIONS, save as save_tel, ensure_plan as ensure_tel_plan
+from telomere_config import OPTIONS as TEL_OPTIONS, save_run_requests, ensure_plan as ensure_tel_plan
 REFINEMENT_OPTIONS = GAP_OPTIONS | TEL_OPTIONS
 
 ALIASES = {
@@ -47,7 +47,6 @@ SINGLE_OPTIONS = {*TEL_OPTIONS, "--backbone",
     "--grt-kmer-size", "--max-fill", "--self-m", "--self-n",
     "--grt-execution-profile", "--grt-step2-mummer-scope",
 }
-TYPED_READ_OPTIONS = {"--hifi", "--ont"}
 PATH_OPTIONS = {"--backbone", "--ref", "--ds", "--reads", "--cen"} | TYPED_READ_OPTIONS
 LGZ_PATH_OPTIONS = PATH_OPTIONS - TYPED_READ_OPTIONS
 
@@ -250,8 +249,7 @@ def execute(argv: list[str], server_source: Path) -> int:
         refinement_preflight(refinement_request, runtime=False)
         # Persist downstream settings before preparation/handoff so an interrupted
         # first launch can resume with only -o, without losing its supplied reads.
-        save_request(root, options, run_id, saved_reads=saved["options"] if saved else None)
-        save_tel(root, options, run_id, (refinement_request or {}).get("groups",{}), fresh=fresh)
+        save_run_requests(root, options, run_id, fresh=fresh, saved_reads=saved["options"] if saved else None)
         from migrated_lgz import verified_baseline
         frozen = verified_baseline(root) if ready else None
         if frozen is not None and "--max-fill" in options:

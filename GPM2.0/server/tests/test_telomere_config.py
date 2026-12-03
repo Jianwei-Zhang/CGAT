@@ -1,3 +1,8 @@
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
 from telomere_fixture import Case
 from telomere_config import save, selection
 from refinement_recipes import select_tools
@@ -29,7 +34,6 @@ class Cli(Case):
 
     def test_prepared_plan_and_public_help(self):
         import subprocess
-        from pathlib import Path
         from telomere_config import ensure_plan
 
         layout = self.layout
@@ -61,3 +65,93 @@ class Cli(Case):
             self.assertIn(flag, text)
         for flag in ("--tel-base", "--telomere-baseline", "-tb"):
             self.assertNotIn(flag, text)
+
+
+class Resume(unittest.TestCase):
+    """Exercise the public launcher and sealed requests; do not run native workers."""
+
+    def launch(self, *flags):
+        import server_run
+        from refinement_config import load_request
+        from telomere_config import load
+
+        root = self.workspace.root
+        with patch.object(server_run, "run_locked_plan", return_value=0) as runner:
+            self.assertEqual(server_run.execute(["-o", str(root), *flags], Path(server_run.__file__).parents[1]), 0)
+        _, units, lock = runner.call_args.args
+        tel = load(self.workspace, lock.run_id)["selected"] if any(u.unit_id == "telomere_refinement" for u in units) else None
+        return load_request(root, lock.run_id)["selected"], tel
+
+    def setUp(self):
+        from workspace_layout import initialize_workspace
+        from refinement_config import save_request
+
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.dir = Path(temporary.name)
+        self.workspace = initialize_workspace(self.dir / "prepared", job_outputs=True, project_delivery=True)
+        self.workspace.path("run_all.sh").touch()
+        self.workspace.path(".run_all").mkdir(exist_ok=True)
+        self.workspace.path(".run_all/plan.tsv").write_text(
+            "unit_id\tcommand_relpath\tdetail_log_relpath\nfinalize_evidence\tfinish.sh\tlog\n"
+        )
+        self.workspace.path("finish.sh").touch()
+        save_request(self.workspace.root, {}, "prepared_lgz_only")
+        self.read = str(self.dir / "reads.fa")
+        (self.dir / "reads.fa").write_text(">r\nACGT\n")
+
+    def test_first_reads_enroll_both_and_plain_resume_preserves_choice(self):
+        self.assertEqual(self.launch(), ([], None))
+        self.assertEqual(self.launch("--hifi", self.read), (["degap"], ["telseeker"]))
+        self.assertEqual(self.launch(), (["degap"], ["telseeker"]))
+
+    def test_explicit_gap_only_stays_gap_only_even_with_replacement_reads(self):
+        self.assertEqual(self.launch("--hifi", self.read, "-gt", "degap"), (["degap"], None))
+        self.assertEqual(self.launch(), (["degap"], None))
+        self.assertEqual(self.launch("--ont", self.read), (["degap"], None))
+
+    def test_telomere_opt_out_on_append(self):
+        self.assertEqual(self.launch("--hifi", self.read, "-tt", "none"), (["degap"], None))
+        self.assertEqual(self.launch(), (["degap"], None))
+
+    def test_opt_out_before_first_reads_allows_later_explicit_enrollment(self):
+        self.assertEqual(self.launch("-tt", "none"), ([], None))
+        self.assertEqual(self.launch("--ont", self.read), (["degap"], None))
+        self.assertEqual(self.launch("-tt", "teloclip"), (["degap"], ["teloclip"]))
+
+    def test_direct_run_all_first_ont_uses_same_default(self):
+        import sys
+        import run_all_runner
+        from refinement_config import load_request
+        from telomere_config import load
+
+        root = self.workspace.root
+        argv = ["run_all.sh", "--server-dir", str(root), "--ont", self.read]
+        with patch.object(sys, "argv", argv), patch.object(run_all_runner, "run_locked_plan", return_value=0) as runner:
+            self.assertEqual(run_all_runner.main(), 0)
+        run = runner.call_args.args[2].run_id
+        self.assertEqual(load_request(root, run)["selected"], ["degap"])
+        self.assertEqual(load(self.workspace, run)["selected"], ["telseeker"])
+
+    def test_historical_launch_with_reads_but_no_gap_config_is_not_lgz_only(self):
+        from telomere_config import save_run_requests
+        from workspace_layout import initialize_workspace
+
+        layout = initialize_workspace(self.dir / "older", job_outputs=True, project_delivery=True)
+        self.assertIsNone(save_run_requests(layout.root, {"--ont": [[self.read]]}, "again",
+                                            saved_reads={"--hifi": [[self.read]]}))
+
+    def test_non_project_layouts_never_infer_telomeres(self):
+        from refinement_config import ConfigError
+        from telomere_config import save_run_requests
+        from workspace_layout import initialize_workspace
+
+        opts = {"--hifi": [[self.read]]}
+        v1 = self.dir / "legacy"
+        v1.mkdir()
+        self.assertIsNone(save(v1, opts, "legacy", {"hifi": [self.read], "ont": []}))
+        # Existing typed-read Gap migration error, not a new telomere error.
+        with self.assertRaisesRegex(ConfigError, "requires explicit numbered-layout migration"):
+            save_run_requests(v1, opts, "legacy")
+        numbered = initialize_workspace(self.dir / "numbered")
+        self.assertIsNone(save_run_requests(numbered.root, opts, "gap_only"))

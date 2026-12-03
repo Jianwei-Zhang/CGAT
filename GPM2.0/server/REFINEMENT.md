@@ -239,7 +239,7 @@ After interruption use `python -B .lib/tools/compact_refinement.py --recover "$p
 
 ### Terminal refinement (Server results)
 
-On a new project, supplying HiFi and/or ONT reads without a tool selection runs DEGAP, then TelSeeker. Existing gap-only jobs do not acquire this stage on upgrade. Use `--gap-tools` / `-gt` (alias `--gapfill-tools`) and `--tel-tools` / `-tt` (alias `--telomere-tools`); each accepts `all`, `none` or a comma-separated subset. The defaults with reads are `degap` and `telseeker`. Explicit gap selection alone remains gap-only on a job not previously enrolled. `--tel MOTIF MIN_REPEAT` configures LGZ motif rules, **not** tool selection.
+On a new project or when adding HiFi or ONT reads for the first time to an existing LGZ-only project-output v2 workspace (`bash run.sh -o JOB --hifi reads.fq.gz`), omitting both tool flags runs `degap`, then `telseeker`. Use `-tt none` to skip telomere refinement. If you opted out before adding reads, use `-tt telseeker` to opt in. A plain `-o JOB` resume enables nothing new; a workspace already configured for gap refinement alone stays gap-only even if you supply its reads again. Use `--gap-tools` / `-gt` (alias `--gapfill-tools`) and `--tel-tools` / `-tt` (alias `--telomere-tools`); each accepts `all`, `none` or a comma-separated subset. The defaults with reads are `degap` and `telseeker`. Explicit gap selection alone remains gap-only on a job not previously enrolled. `--tel MOTIF MIN_REPEAT` configures LGZ motif rules, **not** tool selection.
 
 ```bash
 bash run.sh -o JOB --hifi hifi.fq.gz -gt all -tt telseeker,teloclip,telocomp

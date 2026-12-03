@@ -228,7 +228,7 @@ python -B .lib/tools/compact_refinement.py --tool lrgapcloser --apply "$plan_sha
 
 ### 端粒精修（Server 结果）
 
-新建项目只提供 HiFi / ONT reads 而不指定工具时，默认先运行 `degap`，再运行 `telseeker`。旧的仅补 gap 项目升级后不会自动添加端粒步骤。`--gap-tools` / `-gt`（兼容 `--gapfill-tools`）和 `--tel-tools` / `-tt`（兼容 `--telomere-tools`）都接受 `all`、`none` 或逗号分隔的工具名。未启用过端粒步骤的项目仅显式选择 gap 工具时仍只补 gap。`--tel MOTIF MIN_REPEAT` 设置 LGZ 端粒基序，不是选择工具。
+新建项目时提供 HiFi 或 ONT reads，或首次向仅做过 LGZ 的 project-output v2 工作区追加 reads（如 `bash run.sh -o JOB --hifi reads.fq.gz`），若不指定两类工具，默认先运行 `degap`，再运行 `telseeker`。要跳过端粒精修，请用 `-tt none`；如果在添加 reads 之前已明确禁用，之后可用 `-tt telseeker` 启用。仅用 `-o JOB` 续跑不会启用新工具；已配置为仅补 gap 的项目，即使再次传入 reads，也不会自动启用端粒精修。`--gap-tools` / `-gt`（兼容 `--gapfill-tools`）和 `--tel-tools` / `-tt`（兼容 `--telomere-tools`）都接受 `all`、`none` 或逗号分隔的工具名。未启用过端粒步骤的项目仅显式选择 gap 工具时仍只补 gap。`--tel MOTIF MIN_REPEAT` 设置 LGZ 端粒基序，不是选择工具。
 
 ```bash
 bash run.sh -o JOB --hifi hifi.fq.gz -gt all -tt telseeker,teloclip,telocomp

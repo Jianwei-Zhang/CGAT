@@ -1,9 +1,9 @@
-"""Optional, downstream-only enrollment. Never inferred on an existing workspace."""
+"""Downstream telomere enrollment and immutable per-invocation requests."""
 
 import csv
 import io
 import re
-from refinement_config import ConfigError, json_file, SCRIPT
+from refinement_config import ConfigError, json_file, resolve, save_request, SCRIPT, TYPED_READ_OPTIONS
 from refinement_tools import TOOLS as GAP, fingerprint
 from run_orchestration import atomic_write_json, sha256_file
 from workspace_layout import WorkspaceLayout
@@ -49,17 +49,35 @@ def selector(value):
     return value
 
 
-def save(root, options, run, groups, *, fresh=False, standalone=False):
+def save_run_requests(root, options, run, *, fresh=False, saved_reads=None):
+    # Capture the old Gap settings under the launcher lock: save_request replaces
+    # them with this invocation's reads. Keep the Gap-before-telomere write order.
+    previous_gap = None
+    if not fresh and TYPED_READ_OPTIONS.intersection(options) and not (OPTIONS | {"--gapfill-tools"}).intersection(options):
+        previous_gap, _ = resolve(root, {}, saved_reads=saved_reads)
+    gap = save_request(root, options, run, saved_reads=saved_reads)
+    return save(root, options, run, (gap or {}).get("groups", {}), fresh=fresh, previous_gap=previous_gap)
+
+
+def save(root, options, run, groups, *, fresh=False, standalone=False, previous_gap=None):
     layout = WorkspaceLayout.detect(root)
     if not re.fullmatch(r"[\w.-]+", run) or run in (".", ".."):
         raise ConfigError("invalid telomere run id")
     path = layout.path(HOME + "/config.json")
     old = json_file(path) if path.exists() or path.is_symlink() else None
     explicit = bool(OPTIONS & options.keys())
-    if not (
-        old or explicit or standalone or (fresh and any(groups.values()) and "--gapfill-tools" not in options)
-    ):
-        return None
+    opt_out = layout.path(HOME + "/default-opt-out.json")
+    if old is None and not explicit and not standalone:
+        if "--gapfill-tools" in options or not any(groups.values()):
+            return None
+        if not fresh:
+            if (not layout.project_delivery or not TYPED_READ_OPTIONS.intersection(options)
+                    or opt_out.exists() or opt_out.is_symlink()):
+                return None
+            if previous_gap is None:
+                previous_gap, _ = resolve(root, {})
+            if any(previous_gap["groups"].values()) or previous_gap["tools"] is not None:
+                return None  # An established Gap-only workspace must opt in explicitly.
     if not layout.project_delivery:
         raise ConfigError("telomere refinement requires a project-output v2 workspace")
     if old and (old.get("schema") != "cgat.telomere-config.v1" or not selection(old["tools"])):
@@ -70,6 +88,10 @@ def save(root, options, run, groups, *, fresh=False, standalone=False):
     if selected and not any(groups.values()):
         raise ConfigError("selected telomere tools require typed reads")
     if not selected and not old:
+        # With no reads yet, the Gap settings alone cannot distinguish -tt none
+        # from an ordinary LGZ-only launch. Do not enroll or add a plan unit.
+        if explicit and not any(groups.values()) and not (opt_out.exists() or opt_out.is_symlink()):
+            atomic_write_json(opt_out, {"run_id": run})
         return None
     config = dict(
         schema="cgat.telomere-config.v1",

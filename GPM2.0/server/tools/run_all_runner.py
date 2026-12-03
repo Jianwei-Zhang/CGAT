@@ -1130,7 +1130,7 @@ def main() -> int:
         return 2
     try:
         lock.acquire()
-        from refinement_config import save_request, ensure_plan, resolve, preflight
+        from refinement_config import ensure_plan, resolve, preflight
         supplied = {"--" + kind: [[str(Path(path).resolve())] for path in getattr(args, kind)]
                     for kind in ("hifi", "ont") if getattr(args, kind) is not None}
         if args.gapfill_tools is not None:
@@ -1142,12 +1142,10 @@ def main() -> int:
                 raise RunnerError("--threads must be positive")
             from run_resources import update_resources
             update_resources(server_dir, {"--threads": [[str(args.threads)]]}, run_id)
-        save_request(server_dir, supplied, run_id)
-        from telomere_config import save, ensure_plan as ensure_tel_plan
-        for name in ("telomere-tools",):
-            value = getattr(args, name.replace("-","_"))
-            if value is not None: supplied["--"+name]=[[value]]
-        save(server_dir,supplied,run_id,(request or {}).get("groups",{}))
+        from telomere_config import save_run_requests, ensure_plan as ensure_tel_plan
+        if args.telomere_tools is not None:
+            supplied["--telomere-tools"] = [[args.telomere_tools]]
+        save_run_requests(server_dir, supplied, run_id)
         ensure_plan(server_dir)
         ensure_tel_plan(server_dir)
         units = load_plan(server_dir)

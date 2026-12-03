@@ -17,7 +17,8 @@ except ModuleNotFoundError:
     from .refinement_tools import fingerprint, validate_runtime
     from .run_orchestration import atomic_write_json, sha256_file
 
-OPTIONS = {"--hifi", "--ont", "--gapfill-tools"}
+TYPED_READ_OPTIONS = {"--hifi", "--ont"}
+OPTIONS = TYPED_READ_OPTIONS | {"--gapfill-tools"}
 CONFIG = ".runtime/refinement/config.json"
 SCHEMA = "cgat.refinement-config"
 REQUEST = "cgat.refinement-request"

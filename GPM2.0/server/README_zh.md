@@ -445,7 +445,7 @@ reads 路径仍需填写实际远端位置。自定义 DEGAP 路径保留在高�
 
 ### LGZ 后自动精修（当前源码）
 
-提供 `--hifi` 和/或 `--ont` 后，`run_all.sh` 在 LGZ 完成后默认运行 DEGAP；无 reads 时只运行 LGZ。已完成的编号 LGZ-only 工作区可以原地追加 reads，不重跑有效的 LGZ/参考比对。
+提供 `--hifi` 或 `--ont` 时，默认补 gap 工具是 `degap`；project-output v2 工作区首次提供 reads 且未指定工具时，还会启用 `telseeker`。新建任务未提供 reads 时只运行 LGZ。已完成的编号 LGZ-only 工作区可以原地追加 reads，不重跑有效的 LGZ/参考比对。
 
 ```bash
 bash ./gpm_server/run_all.sh --hifi /reads/hifi.fq.gz --ont /reads/ont.fq.gz
@@ -474,7 +474,7 @@ python .lib/tools/refine.py refinement_tasks.zip --prepare-only
 
 ### 端粒精修（Server 结果）
 
-新建项目只提供 HiFi / ONT reads 而不指定工具时，默认先运行 `degap`，再运行 `telseeker`。旧的仅补 gap 项目升级后不会自动添加端粒步骤。`--gap-tools` / `-gt`（兼容 `--gapfill-tools`）和 `--tel-tools` / `-tt`（兼容 `--telomere-tools`）都接受 `all`、`none` 或逗号分隔的工具名。未启用过端粒步骤的项目仅显式选择 gap 工具时仍只补 gap。`--tel MOTIF MIN_REPEAT` 设置 LGZ 端粒基序，不是选择工具。
+新建项目时提供 HiFi 或 ONT reads，或首次向仅做过 LGZ 的 project-output v2 工作区追加 reads（如 `bash run.sh -o JOB --hifi reads.fq.gz`），若不指定两类工具，默认先运行 `degap`，再运行 `telseeker`。要跳过端粒精修，请用 `-tt none`；如果在添加 reads 之前已明确禁用，之后可用 `-tt telseeker` 启用。仅用 `-o JOB` 续跑不会启用新工具；已配置为仅补 gap 的项目，即使再次传入 reads，也不会自动启用端粒精修。`--gap-tools` / `-gt`（兼容 `--gapfill-tools`）和 `--tel-tools` / `-tt`（兼容 `--telomere-tools`）都接受 `all`、`none` 或逗号分隔的工具名。未启用过端粒步骤的项目仅显式选择 gap 工具时仍只补 gap。`--tel MOTIF MIN_REPEAT` 设置 LGZ 端粒基序，不是选择工具。
 
 ```bash
 bash run.sh -o JOB --hifi hifi.fq.gz -gt all -tt telseeker,teloclip,telocomp
