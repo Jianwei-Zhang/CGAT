@@ -69,7 +69,8 @@ def project_state(layout):
         raise PublicationError('inconsistent automatic tool set in project delivery receipt')
     for kind,sha in hashes.items(): bound(layout,layout.path('07_delivery/'+names[kind]),sha)
     rows,_=_read_catalog(layout)
-    validate_catalog(layout,hashlib.sha256(_encode(rows)).hexdigest())
+    from telomere_catalog import valid_key
+    validate_catalog(layout,hashlib.sha256(_encode([r for r in rows if not valid_key(r[0])])).hexdigest())
     return proof,{'pair_sha256':sha256_file(pointer),'catalog_sha256':sha256_file(layout.path('05_final/results.tsv'))}
 
 

@@ -1,0 +1,316 @@
+{
+  "schema": "cgat.telomere-tool-lock",
+  "schema_version": 1,
+  "platforms": [
+    "linux-64",
+    "linux-aarch64"
+  ],
+  "tools": {
+    "telseeker": {
+      "version": "2.0",
+      "repository": "https://github.com/Jianwei-Zhang/DEGAP",
+      "revision": "8dd077196beed7db5ff07062cfd5562a1b948bc1",
+      "distribution": "bundled",
+      "source": {
+        "manifest": "degap_core/SOURCE.json",
+        "sha256": "b69bbe65ef24d86be440525db88dc9003b5581d681317ab767e6b8c4dd32a5c2"
+      },
+      "recipe": "cgat.tel.telseeker.v1",
+      "read_policy": "native_mixed",
+      "managed_dependencies": [
+        "python",
+        "samtools",
+        "minimap2",
+        "numpy",
+        "biopython",
+        "pysam",
+        "matplotlib-base",
+        "scipy",
+        "hifiasm",
+        "seqkit",
+        "parallel",
+        "ripgrep",
+        "perl"
+      ],
+      "entrypoints": [
+        "bin/DEGAP.py --mode telseeker"
+      ],
+      "wheel_dependencies": [],
+      "adapter_files": {
+        "telomere_telseeker.py": "508083fe265f6dcd5cf9f5912c6cb7795cb49db97d9a93bfc7d04bfd088f4d57",
+        "telomere_recipes.py": "2d0b70bf4fb982318efc9561985e0b58ee4d0f2f61b6b9c43c9a512e6640de65",
+        "post_lgz_telseeker.py": "9eef921dc3764eba55b59765aa83ea518b56eeaa59aa99151b5eddca00524951"
+      },
+      "upstream_patches": [],
+      "license": {
+        "basis": "No LICENSE file in the pinned upstream tree; preserve the existing bundled-source attribution, do not invent a license.",
+        "file": null,
+        "sha256": null
+      }
+    },
+    "teloclip": {
+      "version": "0.1.dev1+gd0bc01dfb",
+      "repository": "https://github.com/Adamtaranto/teloclip",
+      "revision": "d0bc01dfb55d52299b6d2165b67f18c678ce24b7",
+      "distribution": "source",
+      "source": {
+        "url": "https://codeload.github.com/Adamtaranto/teloclip/tar.gz/d0bc01dfb55d52299b6d2165b67f18c678ce24b7",
+        "sha256": "90d575c7a63567036e4d77f14d2d9b92eb1df58a428c75e37beeb0a035329f07",
+        "include": [
+          "src/teloclip",
+          "pyproject.toml",
+          "LICENSE"
+        ]
+      },
+      "recipe": "cgat.tel.clip.additions.v1",
+      "read_policy": "native_mixed",
+      "managed_dependencies": [
+        "python",
+        "samtools",
+        "minimap2",
+        "numpy",
+        "biopython",
+        "pysam"
+      ],
+      "entrypoints": [
+        "teloclip.cli:main"
+      ],
+      "wheel_dependencies": [
+        "click",
+        "pyfaidx",
+        "packaging",
+        "rich",
+        "markdown-it-py",
+        "mdurl",
+        "pygments"
+      ],
+      "adapter_files": {
+        "telomere_teloclip.py": "03144ecb8aff8e56cc274c05b3cbea06fa9a4912e52788da342e55ffd57a153b",
+        "telomere_recipes.py": "2d0b70bf4fb982318efc9561985e0b58ee4d0f2f61b6b9c43c9a512e6640de65"
+      },
+      "upstream_patches": [],
+      "license": {
+        "basis": "Upstream LICENSE; preserve notices",
+        "file": "LICENSE",
+        "sha256": "b0e896b8d6a7a8db3e3db30423bc265b5869fe3c20d659564146fe6ff3ba7dc4"
+      }
+    },
+    "telocomp": {
+      "version": "cb759d99e54cd96eec432dcda93fd335dd451ad8",
+      "repository": "https://github.com/lxie-0709/TeloComp",
+      "revision": "cb759d99e54cd96eec432dcda93fd335dd451ad8",
+      "distribution": "source",
+      "source": {
+        "url": "https://codeload.github.com/lxie-0709/TeloComp/tar.gz/cb759d99e54cd96eec432dcda93fd335dd451ad8",
+        "sha256": "833516af990da0c8e67795b67c26958e7d3fa3fb107bede10e008557086ce58e",
+        "include": [
+          "bin/telocomp_Filter_1.py",
+          "bin/telocomp_Det_Ext.py",
+          "bin/telocomp_maxmin.py",
+          "bin/telocomp_Complement.py",
+          "LICENSE"
+        ]
+      },
+      "recipe": "cgat.tel.comp.max.v1",
+      "read_policy": "native_mixed",
+      "managed_dependencies": [
+        "python",
+        "samtools",
+        "minimap2",
+        "numpy",
+        "biopython",
+        "pysam",
+        "matplotlib-base"
+      ],
+      "entrypoints": [
+        "bin/telocomp_Filter_1.py",
+        "bin/telocomp_Det_Ext.py",
+        "bin/telocomp_maxmin.py",
+        "bin/telocomp_Complement.py"
+      ],
+      "wheel_dependencies": [
+        "pandas",
+        "python-dateutil",
+        "six",
+        "tzdata"
+      ],
+      "adapter_files": {
+        "telomere_telocomp.py": "93bdc0191c2968e462b3456781b3dbe3ed94d041660cc933436a2fe627c8c889",
+        "telomere_recipes.py": "2d0b70bf4fb982318efc9561985e0b58ee4d0f2f61b6b9c43c9a512e6640de65"
+      },
+      "upstream_patches": [],
+      "license": {
+        "basis": "Upstream LICENSE; preserve notices",
+        "file": "LICENSE",
+        "sha256": "90671907ddf6151a1b29526ff0d13bd157b0d9b1fc83edb1eb185d83902f0b54"
+      }
+    }
+  },
+  "wheels": {
+    "click": {
+      "version": "8.5.1",
+      "packages": {
+        "linux-64": {
+          "filename": "click-8.5.1-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/31/7d/164b7ffc8624fe9efb4221bf9af485d5c1e41b9ae118045d2b6dc5457d8b/click-8.5.1-py3-none-any.whl",
+          "sha256": "8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37"
+        },
+        "linux-aarch64": {
+          "filename": "click-8.5.1-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/31/7d/164b7ffc8624fe9efb4221bf9af485d5c1e41b9ae118045d2b6dc5457d8b/click-8.5.1-py3-none-any.whl",
+          "sha256": "8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37"
+        }
+      }
+    },
+    "pyfaidx": {
+      "version": "0.9.4",
+      "packages": {
+        "linux-64": {
+          "filename": "pyfaidx-0.9.4-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/89/30/77635625ad16c1461a80fcbfb7b2ad7653ddd71769157121c1ccdaf1f135/pyfaidx-0.9.4-py3-none-any.whl",
+          "sha256": "157c72e6cd857a473b683aa051d3dcd0a30305454f4c5a71a537c11a96ae5f16"
+        },
+        "linux-aarch64": {
+          "filename": "pyfaidx-0.9.4-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/89/30/77635625ad16c1461a80fcbfb7b2ad7653ddd71769157121c1ccdaf1f135/pyfaidx-0.9.4-py3-none-any.whl",
+          "sha256": "157c72e6cd857a473b683aa051d3dcd0a30305454f4c5a71a537c11a96ae5f16"
+        }
+      }
+    },
+    "packaging": {
+      "version": "26.4",
+      "packages": {
+        "linux-64": {
+          "filename": "packaging-26.4-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl",
+          "sha256": "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2"
+        },
+        "linux-aarch64": {
+          "filename": "packaging-26.4-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl",
+          "sha256": "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2"
+        }
+      }
+    },
+    "rich": {
+      "version": "15.0.0",
+      "packages": {
+        "linux-64": {
+          "filename": "rich-15.0.0-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/82/3b/64d4899d73f91ba49a8c18a8ff3f0ea8f1c1d75481760df8c68ef5235bf5/rich-15.0.0-py3-none-any.whl",
+          "sha256": "33bd4ef74232fb73fe9279a257718407f169c09b78a87ad3d296f548e27de0bb"
+        },
+        "linux-aarch64": {
+          "filename": "rich-15.0.0-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/82/3b/64d4899d73f91ba49a8c18a8ff3f0ea8f1c1d75481760df8c68ef5235bf5/rich-15.0.0-py3-none-any.whl",
+          "sha256": "33bd4ef74232fb73fe9279a257718407f169c09b78a87ad3d296f548e27de0bb"
+        }
+      }
+    },
+    "markdown-it-py": {
+      "version": "4.3.0",
+      "packages": {
+        "linux-64": {
+          "filename": "markdown_it_py-4.3.0-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/c9/31/5f0ac2f1a1c67423c995c731a11cd4ad05d081a2be969d74f868bdb9cc70/markdown_it_py-4.3.0-py3-none-any.whl",
+          "sha256": "7aa1511a46c39138de78d9eba92ce47e63124d8003fc98b3a351909e04239efa"
+        },
+        "linux-aarch64": {
+          "filename": "markdown_it_py-4.3.0-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/c9/31/5f0ac2f1a1c67423c995c731a11cd4ad05d081a2be969d74f868bdb9cc70/markdown_it_py-4.3.0-py3-none-any.whl",
+          "sha256": "7aa1511a46c39138de78d9eba92ce47e63124d8003fc98b3a351909e04239efa"
+        }
+      }
+    },
+    "mdurl": {
+      "version": "0.1.2",
+      "packages": {
+        "linux-64": {
+          "filename": "mdurl-0.1.2-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/b3/38/89ba8ad64ae25be8de66a6d463314cf1eb366222074cfda9ee839c56a4b4/mdurl-0.1.2-py3-none-any.whl",
+          "sha256": "84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8"
+        },
+        "linux-aarch64": {
+          "filename": "mdurl-0.1.2-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/b3/38/89ba8ad64ae25be8de66a6d463314cf1eb366222074cfda9ee839c56a4b4/mdurl-0.1.2-py3-none-any.whl",
+          "sha256": "84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8"
+        }
+      }
+    },
+    "pygments": {
+      "version": "2.21.0",
+      "packages": {
+        "linux-64": {
+          "filename": "pygments-2.21.0-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/71/46/17f022dd3e953bf20a04a028a21ec746d942f8d2af30fa0f124fa0e6a684/pygments-2.21.0-py3-none-any.whl",
+          "sha256": "2363c69b61c4a97c838da3b130dcd6468f4848992b21a82f2a63ec34377137d9"
+        },
+        "linux-aarch64": {
+          "filename": "pygments-2.21.0-py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/71/46/17f022dd3e953bf20a04a028a21ec746d942f8d2af30fa0f124fa0e6a684/pygments-2.21.0-py3-none-any.whl",
+          "sha256": "2363c69b61c4a97c838da3b130dcd6468f4848992b21a82f2a63ec34377137d9"
+        }
+      }
+    },
+    "pandas": {
+      "version": "3.1.2",
+      "packages": {
+        "linux-aarch64": {
+          "filename": "pandas-3.1.2-cp311-cp311-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl",
+          "url": "https://files.pythonhosted.org/packages/d2/7c/c0f07ef497e774a4a61c19923cea97881b9c99a43c11db981b67a23711fc/pandas-3.1.2-cp311-cp311-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl",
+          "sha256": "70f54e6b3903ee68121387aad456d7a4949f31271e5ea42c23358078e6d4a7fb"
+        },
+        "linux-64": {
+          "filename": "pandas-3.1.2-cp311-cp311-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+          "url": "https://files.pythonhosted.org/packages/de/69/7062050d295addc084c5fe1890b74ae24ff2d84a3ac4b94a86766d54b673/pandas-3.1.2-cp311-cp311-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+          "sha256": "430246ff24c68d22e83a00976928095bee4bf82885ce5123ef71baa0f303dbbd"
+        }
+      }
+    },
+    "python-dateutil": {
+      "version": "2.9.0.post0",
+      "packages": {
+        "linux-64": {
+          "filename": "python_dateutil-2.9.0.post0-py2.py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/ec/57/56b9bcc3c9c6a792fcbaf139543cee77261f3651ca9da0c93f5c1221264b/python_dateutil-2.9.0.post0-py2.py3-none-any.whl",
+          "sha256": "a8b2bc7bffae282281c8140a97d3aa9c14da0b136dfe83f850eea9a5f7470427"
+        },
+        "linux-aarch64": {
+          "filename": "python_dateutil-2.9.0.post0-py2.py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/ec/57/56b9bcc3c9c6a792fcbaf139543cee77261f3651ca9da0c93f5c1221264b/python_dateutil-2.9.0.post0-py2.py3-none-any.whl",
+          "sha256": "a8b2bc7bffae282281c8140a97d3aa9c14da0b136dfe83f850eea9a5f7470427"
+        }
+      }
+    },
+    "six": {
+      "version": "1.17.0",
+      "packages": {
+        "linux-64": {
+          "filename": "six-1.17.0-py2.py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/b7/ce/149a00dd41f10bc29e5921b496af8b574d8413afcd5e30dfa0ed46c2cc5e/six-1.17.0-py2.py3-none-any.whl",
+          "sha256": "4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274"
+        },
+        "linux-aarch64": {
+          "filename": "six-1.17.0-py2.py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/b7/ce/149a00dd41f10bc29e5921b496af8b574d8413afcd5e30dfa0ed46c2cc5e/six-1.17.0-py2.py3-none-any.whl",
+          "sha256": "4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274"
+        }
+      }
+    },
+    "tzdata": {
+      "version": "2026.6",
+      "packages": {
+        "linux-64": {
+          "filename": "tzdata-2026.6-py2.py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/0a/66/9a06c2227fedfd4919f0eaaa8b94377d9730882a7e4f95823c9a331ab5e1/tzdata-2026.6-py2.py3-none-any.whl",
+          "sha256": "0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec"
+        },
+        "linux-aarch64": {
+          "filename": "tzdata-2026.6-py2.py3-none-any.whl",
+          "url": "https://files.pythonhosted.org/packages/0a/66/9a06c2227fedfd4919f0eaaa8b94377d9730882a7e4f95823c9a331ab5e1/tzdata-2026.6-py2.py3-none-any.whl",
+          "sha256": "0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec"
+        }
+      }
+    }
+  }
+}

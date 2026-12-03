@@ -22,9 +22,14 @@ from run_all_runner import RunnerError, WorkspaceLock, load_plan, new_run_id, ru
 from run_orchestration import OrchestrationContractError, atomic_write_json
 from run_resources import RESOURCE_OPTIONS, update_resources
 from long_cigar_recovery.minimap_options import batch_size, seed_fraction
-from refinement_config import OPTIONS as REFINEMENT_OPTIONS, save_request, ensure_plan, resolve as resolve_refinement, preflight as refinement_preflight
+from refinement_config import OPTIONS as GAP_OPTIONS, save_request, ensure_plan, resolve as resolve_refinement, preflight as refinement_preflight
+
+from telomere_config import OPTIONS as TEL_OPTIONS, save as save_tel, ensure_plan as ensure_tel_plan
+REFINEMENT_OPTIONS = GAP_OPTIONS | TEL_OPTIONS
 
 ALIASES = {
+    "-gt": "--gapfill-tools", "--gap-tools": "--gapfill-tools",
+    "-tt": "--telomere-tools", "--tel-tools": "--telomere-tools",
     "-o": "--out", "--output": "--out", "-t": "--threads",
     "-s": "--score", "-m": "--max-fill",
     "-K": "--minimap-batch", "-f": "--minimap-filter",
@@ -34,7 +39,7 @@ ALIASES = {
     "--lgz-execution-profile": "--grt-execution-profile",
     "--lgz-step2-mummer-scope": "--grt-step2-mummer-scope",
 }
-SINGLE_OPTIONS = {
+SINGLE_OPTIONS = {*TEL_OPTIONS,
     "--out", "--threads", "--score", "--archive-format", "--gapfill-tools",
     "--minimap-preset", "--minimap-batch", "--minimap-filter", "--cen", "--cen-min-len",
     "--cen-min-identity", "--reads", "--reads-type", "--reads-qc", "--grt-qc-memory-gb",
@@ -195,11 +200,12 @@ def execute(argv: list[str], server_source: Path) -> int:
               "Resume with a new thread budget: bash server/run.sh -o <workspace> --threads 64\n"
               "Change only the Step2 refill limit: bash server/run.sh -o <workspace> --max-fill 2000000\n"
               "Append refinement: bash server/run.sh -o <workspace> --hifi reads.fq.gz [--ont ont.fq.gz]\n"
-              "Select tools: --gapfill-tools degap,tgsgapcloser,quartet,lrgapcloser; none disables this run")
+              "Select stages: --gap-tools / -gt and --tel-tools / -tt; each takes all, none, or CSV")
         return result.returncode
     options = parse_options(argv, Path.cwd())
     root = Path(options.get("--out", [[str(Path.cwd() / "gpm_server")]])[-1][0])
-    if not root.exists() or not any(root.iterdir()):
+    fresh = not root.exists() or not any(root.iterdir())
+    if fresh:
         if "--ref" not in options or "--ds" not in options:
             raise RunnerError("A new workspace requires --ref and --ds; see run.sh --help")
         initialize_workspace(root, prepared_runtime=".lib", job_outputs=True, project_delivery=True)
@@ -219,6 +225,7 @@ def execute(argv: list[str], server_source: Path) -> int:
         # Persist downstream settings before preparation/handoff so an interrupted
         # first launch can resume with only -o, without losing its supplied reads.
         save_request(root, options, run_id, saved_reads=saved["options"] if saved else None)
+        save_tel(root, options, run_id, (refinement_request or {}).get("groups",{}), fresh=fresh)
         from migrated_lgz import verified_baseline
         frozen = verified_baseline(root) if ready else None
         if frozen is not None and "--max-fill" in options:
@@ -266,6 +273,7 @@ def execute(argv: list[str], server_source: Path) -> int:
                 atomic_write_json(manifest_path, saved)
         save_request(root, options, run_id, saved_reads=saved["options"] if saved else None)
         ensure_plan(root)
+        ensure_tel_plan(root)
         units = load_plan(root)
         return run_locked_plan(root, units, lock)
     finally:

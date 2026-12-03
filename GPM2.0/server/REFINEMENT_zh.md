@@ -48,14 +48,14 @@ bash "$SERVER/run.sh" --out /work/lgz_only --hifi /reads/hifi.fq.gz
 
 ```bash
 # 每种工具均从同一 LGZ 结果出发，按下表固定顺序独立运行。
-bash /work/lgz_only/run_all.sh --gapfill-tools degap,tgsgapcloser,quartet,lrgapcloser
+bash /work/lgz_only/run_all.sh --gap-tools degap,tgsgapcloser,quartet,lrgapcloser
 # 也可以只选一部分，不要求包含 DEGAP。
-bash /work/lgz_only/run_all.sh --gapfill-tools quartet,lrgapcloser
+bash /work/lgz_only/run_all.sh --gap-tools quartet,lrgapcloser
 # 仅本次关闭精修，保留已保存的设置和历史结果。
-bash /work/lgz_only/run_all.sh --gapfill-tools none
+bash /work/lgz_only/run_all.sh --gap-tools none
 ```
 
-工具名使用上面的小写标识，以逗号分隔且不重复；`none` 只能单独使用。没有可用 typed reads 却选择工具会报错。省略工具参数时沿用保存的选择；新的有 reads 任务默认 `degap`。仅准备而不执行的 `prepare.sh --gapfill-tools none` 则初始化为关闭精修。**不提供 `--final-tool` 参数**：每个成功工具各保留一份独立 FASTA，App 则将所有工具结果读入同一项目。
+工具名使用上面的小写标识，以逗号分隔且不重复；`none` 只能单独使用。没有可用 typed reads 却选择工具会报错。省略工具参数时沿用保存的选择；新的有 reads 任务默认 `degap`。仅准备而不执行的 `prepare.sh --gap-tools none` 则初始化为关闭精修。**不提供 `--final-tool` 参数**：每个成功工具各保留一份独立 FASTA，App 则将所有工具结果读入同一项目。
 
 | 顺序 / 参数标识 | 同时提供两种技术时 | 固定源码/分发版本 |
 | --- | --- | --- |
@@ -221,3 +221,17 @@ python -B .lib/tools/compact_refinement.py --tool lrgapcloser --apply "$plan_sha
 省略 `--tool` 检查所有工具。`unlink` 只针对原生成功时登记、现在仍可重建且无引用的 reads 副本、分片或索引；手动重放原生流程可能要重新预处理。`share` 只让支持的文件系统共享两个已核对文件的相同数据块，保留两条路径及写时复制语义；不支持时跳过，不改用硬链接或强删。清单为空也是正常结果。逻辑大小、文件占块和共享范围并不等于磁盘实际释放量。
 
 若操作被中断，按提示运行 `python -B .lib/tools/compact_refinement.py --recover "$plan_sha256"`：提交前恢复暂存文件，提交后只清掉已获授权的暂存副本。操作回执在 `.runtime/refinement/compaction/`。不要手动删除 `.runtime`、失败现场或 `04_accepted/`。旧布局不支持这个入口；没有登记清单的原生尝试不允许按文件名补猜删除。
+
+### 端粒精修（Server 结果）
+
+新建项目只提供 HiFi / ONT reads 而不指定工具时，默认先运行 `degap`，再运行 `telseeker`。旧的仅补 gap 项目升级后不会自动添加端粒步骤。`--gap-tools` / `-gt`（兼容 `--gapfill-tools`）和 `--tel-tools` / `-tt`（兼容 `--telomere-tools`）都接受 `all`、`none` 或逗号分隔的工具名。未启用过端粒步骤的项目仅显式选择 gap 工具时仍只补 gap。`--tel MOTIF MIN_REPEAT` 设置 LGZ 端粒基序，不是选择工具。
+
+```bash
+bash run.sh -o JOB --hifi hifi.fq.gz -gt all -tt telseeker,teloclip,telocomp
+bash run.sh -o JOB -gt none -tt telseeker   # 直接从 LGZ 做端粒精修
+bash install.sh --telomere-tools all        # 显式安装缺少的运行环境
+```
+
+本次成功发布的 gap 结果中，先选完全闭合 gap 最多的，再看已接受编辑数，仍相同时按 DEGAP、TGS-GapCloser、quarTeT、LR_Gapcloser 排序。所有端粒工具在同一输入上独立比较。未要求补 gap 或已确认没有 gap 时使用 LGZ；要求的 gap 工具全部失败则报告 `blocked_parent`，不使用旧结果。没有唯一受支持基序时记录跳过，不把它算作回收率零。只交付经过独立末端基序验证的新增序列，保留输入基因组的全部原始碱基；阳性信号不等于已达到 T2T。
+
+到 `05_final/results.tsv` 查找基因组，到 `06_report/04_telomere/<batch>/` 查看逐末端比较。`07_delivery/<prefix>.telomere.<batch>.zip` 是独立 Server 交付包，**不是 App 补丁**，可用 `python3 validation/multi_tel/verify_delivery.py BUNDLE` 重建校验。App Full/Light 仍使用原有 gap 版本。独立重放可用 `python3 tools/post_lgz_telomere_refinement.py --server-dir JOB --baseline gap:degap -tt telseeker`；公开启动命令自动选择输入。

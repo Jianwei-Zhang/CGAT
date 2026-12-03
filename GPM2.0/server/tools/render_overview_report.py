@@ -150,4 +150,7 @@ def render_overview(vm):
         from refine_report import _with_manual_section
         from render_manual_story import manual_card
         html=_with_manual_section(html,manual_card(batches,html))
+    if vm.get('telomere_batch'):
+        from telomere_report import overlay
+        html = overlay(html, vm['telomere_batch'])
     return html

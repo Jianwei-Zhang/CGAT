@@ -34,6 +34,8 @@ LGZ_MERQURY="merqury.sh"
 LGZ_CRAQ=""
 LGZ_READS_QC_MODE="standard"
 GAPFILL_TOOLS=""
+TEL_OPTIONS=()
+TEL_FRESH=0
 LGZ_MINIMAP2="minimap2"
 LGZ_NUCMER="nucmer"
 LGZ_DELTA_FILTER="delta-filter"
@@ -64,7 +66,8 @@ Usage:
     [--cen-min-identity <min_identity_percent>] \
     [--hifi <reads_file> ...] \
     [--ont <reads_file> ...] \
-    [--gapfill-tools degap,tgsgapcloser,quartet,lrgapcloser|none] \
+    [--tel-tools all|none|CSV] \
+    [--gap-tools all|none|CSV] \
     [--lgz-qc-memory-gb <memory_gb>] \
     [--lgz-kmer-size <kmer_size>] \
     [--max-fill <bp>] \
@@ -98,6 +101,8 @@ Behavior:
   - Manage local entries with library.sh list/add-tel/add-cen/remove; updates leave local/ unchanged
   - The first --ds remains project-primary metadata; q0 is selected across all initial datasets using alignment evidence
   - --hifi and/or --ont register post-LGZ refinement reads; each accepts multiple files and can repeat
+  - --gap-tools / -gt (alias --gapfill-tools): all, none, or CSV; default degap with reads.
+  - --tel-tools / -tt (alias --telomere-tools): all, none, or CSV; default telseeker for fresh auto with reads.
   - --gapfill-tools chooses independent refinement tools (default: DEGAP with reads; no reads: LGZ-only)
   - Reads do not filter q0 or rank LGZ donors in new workspaces; original LGZ outputs stay unchanged
   - --max-fill sets the Step2 optimized refill length limit in bp, default: 1000000
@@ -854,7 +859,10 @@ while [[ $# -gt 0 ]]; do
       CEN_MIN_IDENTITY="$2"
       shift 2
       ;;
-    --gapfill-tools)
+    --tel-tools|-tt|--telomere-tools)
+      [[ $# -ge 2 && -n "$2" ]] || die "$1 requires a value"
+      TEL_OPTIONS+=("$1" "$2"); shift 2 ;;
+    --gap-tools|-gt|--gapfill-tools)
       [[ "$#" -ge 2 ]] || die "--gapfill-tools requires a value"
       GAPFILL_TOOLS="$2"
       shift 2
@@ -901,6 +909,15 @@ require_cmd zip
 require_cmd gzip
 if [[ "$ARCHIVE_FORMAT" == "tar.gz" ]]; then require_cmd pigz; fi
 require_cmd python3
+if [[ ${#TEL_OPTIONS[@]} -gt 0 ]]; then
+  # Shape-only validation: native dependencies are checked after the sealed motif census.
+  python3 -B - "${SCRIPT_DIR}/tools" "${TEL_OPTIONS[-1]}" <<'PYTELSELECT'
+import sys
+sys.path.insert(0, sys.argv[1])
+from telomere_config import selection
+selection(sys.argv[2])
+PYTELSELECT
+fi
 LGZ_MINIMAP2="$(resolve_required_command minimap2)"
 LGZ_NUCMER="$(resolve_required_command nucmer)"
 LGZ_DELTA_FILTER="$(resolve_required_command delta-filter)"
@@ -934,6 +951,7 @@ done
 
 
 # A brand-new preparation uses real numbered paths from its first write.
+[[ -e "$WORK_ROOT/.runtime/workspace.json" || -e "$WORK_ROOT/run_all.sh" ]] || TEL_FRESH=1
 python3 - "$WORK_ROOT" "${SCRIPT_DIR}/tools" <<'PYLAYOUT'
 import sys
 from pathlib import Path
@@ -1015,6 +1033,9 @@ if [[ "${#HIFI_SRCS[@]}" -gt 0 ]]; then REFINEMENT_CONFIG_ARGS+=(--hifi "${HIFI_
 if [[ "${#ONT_SRCS[@]}" -gt 0 ]]; then REFINEMENT_CONFIG_ARGS+=(--ont "${ONT_SRCS[@]}"); fi
 if [[ -n "$GAPFILL_TOOLS" ]]; then REFINEMENT_CONFIG_ARGS+=(--gapfill-tools "$GAPFILL_TOOLS"); fi
 python3 "${SCRIPT_DIR}/tools/post_lgz_refinement.py" "${REFINEMENT_CONFIG_ARGS[@]}"
+if [[ -z "${GPM_SERVER_PREPARE_RUN_ID:-}" ]]; then
+  python3 "${SCRIPT_DIR}/tools/post_lgz_telomere_refinement.py" --configure-prepare --server-dir "$WORK_ROOT" --fresh "$TEL_FRESH" "${REFINEMENT_CONFIG_ARGS[@]:3}" "${TEL_OPTIONS[@]}"
+fi
 
 
 
@@ -1175,6 +1196,8 @@ from pathlib import Path
 sys.path.insert(0, sys.argv[2])
 from refinement_config import ensure_plan
 ensure_plan(Path(sys.argv[1]))
+from telomere_config import ensure_plan as ensure_tel
+ensure_tel(Path(sys.argv[1]))
 PYREFINEMENT
 printf '[%s/%s] post_lgz_refinement (saved/new reads; default DEGAP)\nbash %s\n\n' "$COMMAND_INDEX" "$TOTAL_COMMANDS" "$WORK_ROOT/.runtime/commands/run_refinement.sh"
 COMMAND_INDEX=$((COMMAND_INDEX + 1))

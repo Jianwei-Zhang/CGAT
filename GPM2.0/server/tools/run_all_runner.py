@@ -635,6 +635,9 @@ class Runner:
         return str(self.contract_channel.with_name(f"app-pair-{first}.json"))
 
     def _terminal_validation(self, unit_id: str) -> tuple[bool, str]:
+        if unit_id == "telomere_refinement":
+            from post_lgz_telomere_refinement import validate_completion
+            return validate_completion(self.server_dir, self.run_id)
         if unit_id == "refinement":
             from post_lgz_refinement import validate_completion
             return validate_completion(self.server_dir, self.run_id)
@@ -929,7 +932,7 @@ class Runner:
                              **({"GPM_TASK_THREADS": str(child_threads)} if threads != "unknown" else {})},
                     )
                     self.active_child = child
-                    self.refinement_child = child if unit.unit_id == "refinement" else None
+                    self.refinement_child = child if unit.unit_id in ("refinement", "telomere_refinement") else None
                     if self.received_signal is not None:
                         self._handle_signal(self.received_signal, None)
                     self._stream_child(unit, child)
@@ -970,8 +973,8 @@ class Runner:
                             f"rerun='bash {workspace_join(self.server_dir, 'run_all.sh')}'"
                             + self._failure_hint(unit, failure_logs),
                         )
-                        if unit.unit_id == "refinement":
-                            self.refinement_exit_code = exit_code
+                        if unit.unit_id in ("telomere_refinement", "refinement"):
+                            self.refinement_exit_code = self.refinement_exit_code or exit_code
                             continue
                         return exit_code
                     try:
@@ -995,8 +998,8 @@ class Runner:
                             f"detail={unit.detail_log_relpath} "
                             f"rerun='bash {workspace_join(self.server_dir, 'run_all.sh')}'",
                         )
-                        if unit.unit_id == "refinement":
-                            self.refinement_exit_code = 2
+                        if unit.unit_id in ("telomere_refinement", "refinement"):
+                            self.refinement_exit_code = self.refinement_exit_code or 2
                             continue
                         return 2
                     cache_markers = STAGE_CACHE_MARKERS.get(unit.unit_id, ())
@@ -1107,7 +1110,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--color", choices=("auto", "always", "never"), default="auto")
     parser.add_argument("--hifi", nargs="+", action="extend")
     parser.add_argument("--ont", nargs="+", action="extend")
-    parser.add_argument("--gapfill-tools")
+    parser.add_argument("--gap-tools", "-gt", "--gapfill-tools", dest="gapfill_tools", help="gap tools: CSV, all or none (default degap with reads)")
+    parser.add_argument("--tel-tools", "-tt", "--telomere-tools", dest="telomere_tools", help="telomere tools: CSV, all or none (default telseeker when enabled)")
     parser.add_argument("--threads", "-t", type=int)
     return parser.parse_args()
 
@@ -1139,7 +1143,13 @@ def main() -> int:
             from run_resources import update_resources
             update_resources(server_dir, {"--threads": [[str(args.threads)]]}, run_id)
         save_request(server_dir, supplied, run_id)
+        from telomere_config import save, ensure_plan as ensure_tel_plan
+        for name in ("telomere-tools",):
+            value = getattr(args, name.replace("-","_"))
+            if value is not None: supplied["--"+name]=[[value]]
+        save(server_dir,supplied,run_id,(request or {}).get("groups",{}))
         ensure_plan(server_dir)
+        ensure_tel_plan(server_dir)
         units = load_plan(server_dir)
         runtime = workspace_join(server_dir, ".prepare_lib/tools/long_cigar_recovery")
         from migrated_lgz import verified_baseline

@@ -72,6 +72,9 @@ def _owned_entry(layout, name, expected, *, source=None, contents=None):
 
 def publish_catalog(root, lock, attempt, attempts, *, baseline_status='published'):
     layout = layout_and_lock(root, lock)
+    if layout.project_delivery and layout.path('.runtime/telomere/publishing.json').exists():
+        from telomere_commit import recover
+        recover(layout,lock)
     if layout.result_prefix is None:
         return None
     if set(attempts) - TOOL_DIRECTORIES.keys():
@@ -111,7 +114,8 @@ def publish_catalog(root, lock, attempt, attempts, *, baseline_status='published
             continue
         rows.append(row)
     automatic_sha = hashlib.sha256(_encode(rows)).hexdigest()
-    data = _encode(rows + _manual_rows(layout))
+    from telomere_catalog import catalog_rows
+    data = _encode(rows + catalog_rows(layout) + _manual_rows(layout))
     digest = hashlib.sha256(data).hexdigest()
     # Do not advance any public name if another entry (including the TSV) is
     # already known to be unowned or modified. Recheck at each replace as well.
@@ -164,7 +168,8 @@ def _read_catalog(layout,*,recover=False):
         rows=list(reader)
     if any(len(r)!=len(COLUMNS) for r in rows): raise PublicationError('malformed job result row')
     automatic=[r for r in rows if not r[0].startswith('manual-')]
-    if any(r[0] not in ('lgz',*TOOL_DIRECTORIES) for r in automatic): raise PublicationError('unknown automatic result')
+    from telomere_catalog import valid_key
+    if any(r[0] not in ('lgz',*TOOL_DIRECTORIES) and not valid_key(r[0]) for r in automatic): raise PublicationError('unknown automatic result')
     return automatic, [r for r in rows if r[0].startswith('manual-')]
 
 
@@ -176,7 +181,9 @@ def refresh_manual_catalog(layout):
 
 def validate_catalog(layout, expected):
     automatic,manual=_read_catalog(layout)
-    if not expected or hashlib.sha256(_encode(automatic)).hexdigest()!=expected or manual!=_manual_rows(layout):
+    from telomere_catalog import valid_key, catalog_rows
+    if ([r for r in automatic if valid_key(r[0])] != catalog_rows(layout) or not expected or
+        hashlib.sha256(_encode([r for r in automatic if not valid_key(r[0])])).hexdigest()!=expected or manual!=_manual_rows(layout)):
         raise PublicationError('job result catalog changed after publication')
     for version,_,_,_,_,file,sha,_ in automatic:
         if not file: continue

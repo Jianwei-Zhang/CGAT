@@ -48,14 +48,14 @@ Validated completed LGZ/reference results are reused; changing downstream reads/
 
 ```bash
 # Independent branches from the same LGZ result, in the fixed order below.
-bash /work/lgz_only/run_all.sh --gapfill-tools degap,tgsgapcloser,quartet,lrgapcloser
+bash /work/lgz_only/run_all.sh --gap-tools degap,tgsgapcloser,quartet,lrgapcloser
 # A subset; it need not include DEGAP.
-bash /work/lgz_only/run_all.sh --gapfill-tools quartet,lrgapcloser
+bash /work/lgz_only/run_all.sh --gap-tools quartet,lrgapcloser
 # Disable refinement only for this invocation; retain saved settings and history.
-bash /work/lgz_only/run_all.sh --gapfill-tools none
+bash /work/lgz_only/run_all.sh --gap-tools none
 ```
 
-Use exactly the lowercase comma-separated identifiers shown above, without duplicates; `none` must stand alone. Selecting an engine without available typed reads is an error. Omitting the tool flag reuses the saved choice; a new reads-backed task defaults to `degap`. A direct preparation-only `prepare.sh --gapfill-tools none` instead seeds a disabled configuration. There is **no `--final-tool`**: each successful engine has its own FASTA, but the App imports all tool results into one project.
+Use exactly the lowercase comma-separated identifiers shown above, without duplicates; `none` must stand alone. Selecting an engine without available typed reads is an error. Omitting the tool flag reuses the saved choice; a new reads-backed task defaults to `degap`. A direct preparation-only `prepare.sh --gap-tools none` instead seeds a disabled configuration. There is **no `--final-tool`**: each successful engine has its own FASTA, but the App imports all tool results into one project.
 
 | Order / identifier | Both technologies supplied | Pinned source/distribution |
 | --- | --- | --- |
@@ -232,3 +232,17 @@ python -B .lib/tools/compact_refinement.py --tool lrgapcloser --apply "$plan_sha
 Omit `--tool` to inspect all tools. `unlink` removes only unreferenced, producer-recorded, rebuildable read copies, partitions or indices. Replaying a native command manually may require preprocessing again. `share` asks a capable filesystem to share verified identical extents while retaining both paths and independent writes. If unsupported it is skipped; there is no hard-link or deletion fallback. An empty plan is valid. File sizes, allocated blocks and shared ranges do not measure actual disk space recovered.
 
 After interruption use `python -B .lib/tools/compact_refinement.py --recover "$plan_sha256"`. Before commit this restores held files; after commit it finishes only the authorized purge. Receipts are in `.runtime/refinement/compaction/`. Do not remove `.runtime`, failed attempts or `04_accepted/` by hand. Older layouts are excluded; a native attempt without a producer inventory never authorizes filename-based deletion.
+
+### Terminal refinement (Server results)
+
+On a new project, supplying HiFi and/or ONT reads without a tool selection runs DEGAP, then TelSeeker. Existing gap-only jobs do not acquire this stage on upgrade. Use `--gap-tools` / `-gt` (alias `--gapfill-tools`) and `--tel-tools` / `-tt` (alias `--telomere-tools`); each accepts `all`, `none` or a comma-separated subset. The defaults with reads are `degap` and `telseeker`. Explicit gap selection alone remains gap-only on a job not previously enrolled. `--tel MOTIF MIN_REPEAT` configures LGZ motif rules, **not** tool selection.
+
+```bash
+bash run.sh -o JOB --hifi hifi.fq.gz -gt all -tt telseeker,teloclip,telocomp
+bash run.sh -o JOB -gt none -tt telseeker  # telomeres from LGZ only
+bash install.sh --telomere-tools all      # provision missing optional runtimes
+```
+
+All selected tel tools use the **same parent**: among the current successful gap publications choose most closed gaps, then most accepted edits, then DEGAP, TGS-GapCloser, quarTeT, LR_Gapcloser. If no gap tool was requested or no gaps remain, use LGZ. If every requested gap tool failed, report `blocked_parent`. No unique supported canonical motif means a verified skip, not a measured zero. Only additions that independently score positive at the intended end are delivered; the parent sequence is never replaced. A positive signal is not a T2T claim.
+
+Find each genome in `05_final/results.tsv`, end-by-end comparisons in `06_report/04_telomere/<batch>/`, and the portable Server collection in `07_delivery/<prefix>.telomere.<batch>.zip`. Verify the bundle with `python3 validation/multi_tel/verify_delivery.py BUNDLE` in a Server checkout. This ZIP is **not an App patch**. Full/Light App packages keep their existing gap versions. For reproducible standalone runs: `python3 tools/post_lgz_telomere_refinement.py --server-dir JOB --baseline gap:degap -tt telseeker`. Public launchers choose the parent automatically.

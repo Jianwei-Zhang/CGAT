@@ -1,0 +1,225 @@
+"""Explicit installer and read-only runtime verifier for terminal refiners."""
+
+import json
+import os
+import shutil
+import re
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.request
+import zipfile
+from pathlib import Path, PurePosixPath
+from refinement_tools import (
+    ToolError,
+    current_platform,
+    digest,
+    fingerprint,
+    load_lock as gap_lock,
+    package_receipt,
+    safe_path,
+    validate_runtime,
+)
+from workspace_migration import durable_json, rename_synced
+from refinement_commit import inventory, sync_tree
+
+LOCK = Path(__file__).resolve().parents[1] / "contracts/telomere-tools.lock.json"
+PLATFORMS = {"linux-64", "linux-aarch64"}
+TOOLS = ("telseeker", "teloclip", "telocomp")
+
+
+def load_lock():
+    lock = json.loads(LOCK.read_text())
+    if (
+        lock["schema"] != "cgat.telomere-tool-lock"
+        or lock["schema_version"] != 1
+        or set(lock["tools"]) != set(TOOLS)
+        or set(lock["platforms"]) != PLATFORMS
+        or any(set(w["packages"]) != PLATFORMS for w in lock["wheels"].values())
+    ):
+        raise ToolError("unsupported telomere lock")
+    return lock
+
+
+def runtime_path(prefix, tool, lock):
+    return safe_path(prefix, f"share/cgat/telomere/{tool}/{fingerprint(lock)}")
+
+
+def artifact(pin, temp):
+    cache = os.environ.get("CGAT_TELOMERE_ARCHIVES")
+    if cache:
+        path = Path(cache) / pin["sha256"]
+    else:
+        if not pin["url"].startswith("https://"):
+            raise ToolError("unlocked download protocol")
+        path = temp / pin["sha256"]
+        with urllib.request.urlopen(pin["url"], timeout=90) as source, path.open("xb") as target:
+            shutil.copyfileobj(source, target)
+    if path.is_symlink() or digest(path) != pin["sha256"]:
+        raise ToolError("telomere archive checksum mismatch")
+    return path
+
+
+def unpack(defn, lock, arch, stage, tmp):
+    def copy(rel, src):
+        path = safe_path(stage, rel)
+        path.parent.mkdir(exist_ok=True, parents=True)
+        with path.open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+
+    pin = defn["source"]
+    included = set()
+    with tarfile.open(artifact(pin, tmp)) as archive:
+        roots = set()
+        for member in archive:
+            parts = PurePosixPath(member.name).parts
+            if not parts or ".." in parts or parts[0] == "/":
+                raise ToolError("unsafe source member")
+            roots.add(parts[0])
+            name = "/".join(parts[1:])
+            match = next((p for p in pin["include"] if name == p or name.startswith(p + "/")), None)
+            if match and not member.isdir():
+                if not member.isfile():
+                    raise ToolError("linked source member")
+                with archive.extractfile(member) as src:
+                    copy("source/" + name, src)
+                included.add(match)
+    if len(roots) != 1 or included != set(pin["include"]):
+        raise ToolError("incomplete source archive")
+    if digest(stage / "source/LICENSE") != defn["license"]["sha256"]:
+        raise ToolError("license changed")
+    if defn["distribution"] == "source" and "src/teloclip" in included:
+        with (stage / "source/src/teloclip/_version.py").open("x") as f:
+            f.write("__version__ = " + repr(defn["version"]) + "\n")
+    for dep in defn["wheel_dependencies"]:
+        pin = lock["wheels"][dep]["packages"][arch]
+        with zipfile.ZipFile(artifact(pin, tmp)) as archive:
+            for m in archive.infolist():
+                if m.is_dir():
+                    continue
+                if stat.S_ISLNK(m.external_attr >> 16) or ".data/" in m.filename:
+                    raise ToolError("unsupported wheel member")
+                with archive.open(m) as src:
+                    copy("overlay/" + m.filename, src)
+
+
+def python_command(home, tool, code, *args):
+    paths = [str(home / "overlay"), str(home / ("source/src" if tool == "teloclip" else "source/bin"))]
+    return [
+        sys.executable,
+        "-IB",
+        "-c",
+        "import sys; sys.path[:0]=" + repr(paths) + "; " + code,
+        *map(str, args),
+    ]
+
+
+def resolve(tool, *, install=False, prefix=None, lock=None):
+    if tool not in TOOLS:
+        raise ToolError("unknown telomere tool")
+    lock = lock or load_lock()
+    prefix = Path(prefix or sys.prefix).resolve()
+    arch = current_platform()
+    if not (prefix / "conda-meta").is_dir():
+        raise ToolError("activate managed cgat-server environment")
+    definition = lock["tools"][tool]
+    home = runtime_path(prefix, tool, lock)
+    receipt = safe_path(prefix, "conda-meta/cgat-telomere-" + tool + ".json")
+    if not install and (not receipt.is_file() or receipt.is_symlink()):
+        raise ToolError(f"missing or linked {tool} runtime receipt; run install.sh --telomere-tools {tool}")
+    if (
+        not shutil.which("minimap2")
+        or Path(shutil.which("minimap2")).resolve() != (prefix / "bin/minimap2").resolve()
+    ):
+        raise ToolError("telomere refinement requires managed minimap2")
+    if receipt.is_symlink():
+        raise ToolError("linked telomere receipt")
+    old = json.loads(receipt.read_bytes()) if receipt.exists() else None
+    upgrade = old is not None and old.get("lock_sha256") != fingerprint(lock)
+    if upgrade:
+        if not install:
+            raise ToolError("telomere lock changed; run install.sh --telomere-tools " + tool)
+        tag = old.get("lock_sha256", "")
+        if (
+            not re.fullmatch("[0-9a-f]{64}", tag)
+            or old.get("tool") != tool
+            or old.get("platform") != arch
+            or old.get("schema") != "cgat.telomere-runtime.v1"
+        ):
+            raise ToolError("refusing to replace unknown telomere receipt")
+        if (
+            tool != "telseeker"
+            and inventory(safe_path(prefix, f"share/cgat/telomere/{tool}/{tag}")) != old["files"]
+        ):
+            raise ToolError("prior runtime changed; refusing to replace its receipt")
+    adapters = {n: digest(safe_path(Path(__file__).parent, n)) for n in definition["adapter_files"]}
+    if adapters != definition["adapter_files"]:
+        raise ToolError("telomere adapter differs from lock")
+    if tool == "telseeker":
+        managed = validate_runtime(prefix, tool="degap")
+        source = managed["tools"]["degap"]
+        if (
+            source["revision"] != definition["revision"]
+            or source["manifest_sha256"] != definition["source"]["sha256"]
+        ):
+            raise ToolError("TelSeeker bundled source differs from telomere pin")
+        files = {}
+    else:
+        deps = gap_lock()["dependencies"]
+        managed = {d: package_receipt(prefix, d, deps[d], arch) for d in definition["managed_dependencies"]}
+        for name in ("samtools", "minimap2"):
+            if (
+                not shutil.which(name)
+                or Path(shutil.which(name)).resolve() != (prefix / "bin" / name).resolve()
+            ):
+                raise ToolError("unmanaged " + name)
+        if install and (old is None or upgrade):
+            if home.exists() or home.is_symlink():
+                raise ToolError("unowned telomere installation")
+            home.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=home.parent) as tmp:
+                tmp = Path(tmp)
+                stage = tmp / "stage"
+                stage.mkdir()
+                unpack(definition, lock, arch, stage, tmp)
+                code = (
+                    "from teloclip.cli import main; main()"
+                    if tool == "teloclip"
+                    else "import telocomp_Filter_1,telocomp_Det_Ext,telocomp_maxmin,telocomp_Complement"
+                )
+                subprocess.run(
+                    python_command(stage, tool, code, *(["extend", "--help"] if tool == "teloclip" else [])),
+                    check=True,
+                    env={**os.environ, "MPLCONFIGDIR": str(tmp / "mpl")},
+                    stdout=subprocess.DEVNULL,
+                )
+                sync_tree(stage)
+                rename_synced(stage, home)
+        files = inventory(home)
+    actual = dict(
+        schema="cgat.telomere-runtime.v1",
+        tool=tool,
+        platform=arch,
+        revision=definition["revision"],
+        lock_sha256=fingerprint(lock),
+        managed=managed,
+        adapter_files=adapters,
+        files=files,
+    )
+    if receipt.is_symlink():
+        raise ToolError("linked telomere receipt")
+    if install and (old is None or upgrade):
+        if old is not None:
+            backup = safe_path(prefix, f"share/cgat/telomere/{tool}/receipts/{fingerprint(old)}.json")
+            if backup.exists() and (backup.is_symlink() or json.loads(backup.read_bytes()) != old):
+                raise ToolError("changed runtime backup")
+            if not backup.exists():
+                durable_json(backup, old)
+        if (json.loads(receipt.read_bytes()) if receipt.exists() else None) != old:
+            raise ToolError("telomere install raced against another writer")
+        durable_json(receipt, actual)
+    if not receipt.is_file() or json.loads(receipt.read_text()) != actual:
+        raise ToolError("missing or stale telomere receipt; run install.sh")
+    return actual

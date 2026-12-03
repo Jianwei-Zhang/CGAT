@@ -326,8 +326,16 @@ def main():
     mode.add_argument("--install", action="store_true")
     mode.add_argument("--check", action="store_true")
     parser.add_argument("--quartet-archive", type=Path, help="installer-only offline copy; checksum still required")
+    parser.add_argument("--telomere-tools", help="verify/install only these terminal refiners, or all")
     args = parser.parse_args()
     try:
+        if args.telomere_tools is not None:
+            from telomere_config import selection
+            from telomere_tools import TOOLS as TEL, resolve
+            if args.quartet_archive: raise ToolError("--quartet-archive is gap-only")
+            names = TEL if args.telomere_tools == "all" else selection(args.telomere_tools)
+            print(json.dumps({name:fingerprint(resolve(name,install=args.install)) for name in names},sort_keys=True))
+            return
         if args.quartet_archive and not args.install:
             raise ToolError("--quartet-archive requires --install")
         receipt = install_runtime(archive=args.quartet_archive) if args.install else validate_runtime()

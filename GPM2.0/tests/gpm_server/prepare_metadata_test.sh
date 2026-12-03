@@ -440,6 +440,7 @@ printf 'reads\n' > "$reads"
 PATH="${FAKE_BIN}:$PATH" "$PREPARE_BASH" "$SCRIPT" --archive-format zip \
   --ref ref_reads_qc "$ref" \
   --ds ds_reads_qc "$ds" \
+  -tt none \
   --hifi "$reads" \
   -o "$reads_output_root" >/dev/null
 reads_metadata_path="${reads_output_root}/.runtime/metadata/prepare_options.tsv"

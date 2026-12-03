@@ -42,6 +42,7 @@ def project_at(cwd):
 
 
 def runtime_file(name):
+    # Includes optional downstream telomere contracts/modules; never fold these into LGZ engine identity.
     return (name == "tools/gapfill.default.toml" or name.startswith("lib/") or name.startswith(("tools/long_cigar_recovery/", "tools/degap_core/")) or
             (name.startswith("contracts/") and name.endswith(".json")) or
             (name.startswith("tools/") and name.endswith(".py") and

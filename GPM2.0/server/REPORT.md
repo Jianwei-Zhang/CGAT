@@ -133,3 +133,17 @@ python3 -B /path/to/current/server/tools/regenerate_reports.py \
 Use an absent or empty destination outside the workspace. Open `report/report.html` there. The export includes `overview_view_model.json`, refreshed `01_lgz/` with its stand-alone renderer, available tool reports under `02_refinement/`, existing comparison tables, and `manual/<batch>/` when applicable. It checks report/provenance receipts, reads small catalog and audit data, **does not** open original genome FASTAs, invoke native tools, update a completion, or edit source files. `checksum_source: receipt` means the published SHA was read, not independently recomputed. Workspace pickup paths remain visible text; only copied report pages/files are linked. Original on-disk LGZ events keep complete evidence/usage lists; only the HTML projection is bounded. The manual worker’s legacy Python `report` return value points to a mode-0600 private audit outside `03_report/`; `public_summary` and the HTML link point to the path-free `03_report/summary.json`. Historical preparation source paths remain in private workspace metadata; portable typed-read identities omit private paths.
 
 `--in-place` instead of `--out-dir` obtains the workspace lock and refreshes **only the receipt-bound overview and automatic job index**. Use the detached export for a complete template upgrade: replacing the published tool report pages in place would invalidate tool-publication receipts and already-delivered archives. No mode silently republishes archives or declares prior App imports.
+
+### Terminal refinement (Server results)
+
+On a new project, supplying HiFi and/or ONT reads without a tool selection runs DEGAP, then TelSeeker. Existing gap-only jobs do not acquire this stage on upgrade. Use `--gap-tools` / `-gt` (alias `--gapfill-tools`) and `--tel-tools` / `-tt` (alias `--telomere-tools`); each accepts `all`, `none` or a comma-separated subset. The defaults with reads are `degap` and `telseeker`. Explicit gap selection alone remains gap-only on a job not previously enrolled. `--tel MOTIF MIN_REPEAT` configures LGZ motif rules, **not** tool selection.
+
+```bash
+bash run.sh -o JOB --hifi hifi.fq.gz -gt all -tt telseeker,teloclip,telocomp
+bash run.sh -o JOB -gt none -tt telseeker  # telomeres from LGZ only
+bash install.sh --telomere-tools all      # provision missing optional runtimes
+```
+
+All selected tel tools use the **same parent**: among the current successful gap publications choose most closed gaps, then most accepted edits, then DEGAP, TGS-GapCloser, quarTeT, LR_Gapcloser. If no gap tool was requested or no gaps remain, use LGZ. If every requested gap tool failed, report `blocked_parent`. No unique supported canonical motif means a verified skip, not a measured zero. Only additions that independently score positive at the intended end are delivered; the parent sequence is never replaced. A positive signal is not a T2T claim.
+
+Find each genome in `05_final/results.tsv`, end-by-end comparisons in `06_report/04_telomere/<batch>/`, and the portable Server collection in `07_delivery/<prefix>.telomere.<batch>.zip`. Verify the bundle with `python3 validation/multi_tel/verify_delivery.py BUNDLE` in a Server checkout. This ZIP is **not an App patch**. Full/Light App packages keep their existing gap versions. For reproducible standalone runs: `python3 tools/post_lgz_telomere_refinement.py --server-dir JOB --baseline gap:degap -tt telseeker`. Public launchers choose the parent automatically.

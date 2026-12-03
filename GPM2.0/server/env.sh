@@ -22,6 +22,7 @@ AUTO_INSTALLED_MICROMAMBA="false"
 BOOTSTRAP_TMP_DIR=""
 REQUESTED_MANAGER=""
 MODE="install"
+TELOMERE_TOOLS=""
 INSTALL_ENTRYPOINT="${CGAT_SERVER_INSTALL_ENTRYPOINT:-${SCRIPT_DIR}/env.sh}"
 readonly -a REQUIRED_COMMANDS=(
   python
@@ -68,6 +69,7 @@ Usage:
 Options:
   --manager <name>  Use a specific installed environment manager.
                     If omitted, the order is mamba, micromamba, then conda.
+  --telomere-tools <all|none|csv>  Select locked terminal refiners (fresh install: all).
   --check           Verify the existing managed environment without changing it.
   -h, --help        Show this help message.
 
@@ -88,6 +90,9 @@ parse_args() {
         esac
         shift 2
         ;;
+      --telomere-tools)
+        [[ $# -ge 2 && -n "$2" ]] || die "--telomere-tools needs all, none, or a tool list"
+        TELOMERE_TOOLS="$2"; shift 2 ;;
       --check)
         MODE="check"
         shift
@@ -303,6 +308,9 @@ for command, resolved in rows:
     rm -f "$temporary_path"
     return 1
   fi
+  if [[ -n "$TELOMERE_TOOLS" && "$TELOMERE_TOOLS" != none ]]; then
+    "$ENV_MANAGER" run -n "$ENV_NAME" python -B "$SCRIPT_DIR/tools/refinement_tools.py" --check --telomere-tools "$TELOMERE_TOOLS" || { rm -f "$temporary_path"; return 1; }
+  fi
   mv -f "$temporary_path" "$report_path"
 }
 
@@ -441,6 +449,10 @@ main() {
   echo "Installing/verifying locked refinement runtimes in '$ENV_NAME'..."
   "$ENV_MANAGER" run -n "$ENV_NAME" python -B "$SCRIPT_DIR/tools/refinement_tools.py" --install \
     || die "failed to install the locked refinement runtimes; the environment is not marked verified"
+  if [[ -z "$TELOMERE_TOOLS" && "$created" == true ]]; then TELOMERE_TOOLS=all; fi
+  if [[ -n "$TELOMERE_TOOLS" && "$TELOMERE_TOOLS" != none ]]; then
+    "$ENV_MANAGER" run -n "$ENV_NAME" python -B "$SCRIPT_DIR/tools/refinement_tools.py" --install --telomere-tools "$TELOMERE_TOOLS" || die "telomere runtime installation failed"
+  fi
   echo "Verifying required commands in '$ENV_NAME'..."
   if ! verify_environment "$tools_report"; then
     if [[ "$created" == "true" ]]; then
