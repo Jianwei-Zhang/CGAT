@@ -472,7 +472,7 @@ class ConnectionChecker:
             return False
 
 
-def check_single_chr_end(chr_end: str, work_path: Path, edge: int = 500, threads: int = 1) -> Dict:
+def check_single_chr_end(chr_end: str, work_path: Path, edge: int = 500, threads: int = 1, motif=None) -> Dict:
     """
     Check direct connection for a single chromosome end (seed vs all telomeric reads).
     This function is designed to be called in parallel.
@@ -525,7 +525,7 @@ def check_single_chr_end(chr_end: str, work_path: Path, edge: int = 500, threads
         check_dir.mkdir(parents=True, exist_ok=True)
         
         checker = TelomereExtensionChecker(
-            edge=edge, threads=threads, cache_directory=work_path / "telomere-alignments",
+            edge=edge, threads=threads, motif=motif, cache_directory=work_path / "telomere-alignments",
             shared_directory=work_path.parent / ".telomere-target-cache")
         try:
             connection = checker.check_with_telo_reads(seed_file, telo_reads_file, check_dir, end_type, 0)
@@ -615,7 +615,7 @@ class DirectConnectionChecker:
     """Performs direct connection checking for all chromosome ends in parallel."""
     
     def __init__(self, work_base_dir: Path, chr_ends: List[str], work_paths: Dict[str, Path],
-                 max_workers: int = 4, edge: int = 500, threads: int = 1, total_cpus=None):
+                 max_workers: int = 4, edge: int = 500, threads: int = 1, total_cpus=None, motif=None):
         """
         Initialize direct connection checker.
         
@@ -627,6 +627,7 @@ class DirectConnectionChecker:
             edge: Edge tolerance for alignment boundary checking
         """
         self.work_base_dir = work_base_dir
+        self.motif = motif
         self.chr_ends = chr_ends
         self.threads = threads
         self.total_cpus = total_cpus or max_workers * threads
@@ -649,7 +650,7 @@ class DirectConnectionChecker:
         check_args = []
         for chr_end in self.chr_ends:
             work_path = self.work_paths[chr_end]
-            check_args.append((chr_end, work_path, self.edge, self.threads))
+            check_args.append((chr_end, work_path, self.edge, self.threads,self.motif))
         
         results = _map_ends(check_single_chr_end, check_args, self.max_workers, self.total_cpus)
 
@@ -709,6 +710,7 @@ class DirectConnectionChecker:
                     'skip_reason': 'direct_connection_found',
                     'connection_info': {
                         'method': 'direct',
+                        'support_tier':result.get('support_tier','multi_molecule'),
                         'read_id': result.get('read_id'),
                         'linker_file': str(work_path / 'direct.check' / 'direct.linker.fa')
                     }
@@ -894,7 +896,11 @@ class WorkspaceBuilder:
             raise ValueError(f'Missing target chromosomes: {sorted(wanted.keys() - seen)}')
 
     def _write_seed(self, chr_end, seed_seq):
-        # Write seed to file
+        # Immutable source for validating clustered locus anchors on both strands.
+        genome_link=self.work_paths[chr_end]/'source.genome.fa'
+        if genome_link.is_symlink() and genome_link.resolve()!=self.genome_file.resolve():
+            raise ValueError('Genome binding changed for chromosome end')
+        if not genome_link.is_symlink():genome_link.symlink_to(self.genome_file.resolve())
         seed_file = self.work_paths[chr_end] / 'seed.fa'
         with open(seed_file, 'w') as f:
             f.write(f">{chr_end}_seed\n")
@@ -1047,7 +1053,7 @@ class TelomereExtender:
 
         # Initialize checker
         self.extension_checker = TelomereExtensionChecker(
-            edge=edge, min_alignment_length=10000, min_identity=80.0, threads=threads,
+            edge=edge, min_alignment_length=10000, min_identity=80.0, threads=threads, motif=motif,
             cache_directory=self.work_path / "telomere-alignments",
             shared_directory=self.work_path.parent / ".telomere-target-cache")
 
@@ -1248,7 +1254,8 @@ class TelomereExtensionChecker:
     """
     
     def __init__(self, edge=500, min_alignment_length=10000, min_identity=80.0,
-                 *, cache_directory=None, shared_directory=None, threads=1):
+                 *, cache_directory=None, shared_directory=None, threads=1, motif=None):
+        self.motif=motif
         self.edge = edge
         self.min_alignment_length = min_alignment_length
         self.min_identity = min_identity
@@ -1270,7 +1277,10 @@ class TelomereExtensionChecker:
         cache = self.cache_directory or check_dir.parent / "telomere-alignments"
         shared = self.shared_directory or check_dir.parent / ".telomere-target-cache"
         if self.targets is None:
-            self.targets = TelomereTargets(telo_reads_file, shared, cache, edge=self.edge,
+            work=Path(self.cache_directory).parent if self.cache_directory else check_dir.parent
+            genome=work/'source.genome.fa'
+            self.targets = TelomereTargets(telo_reads_file, shared, cache, edge=self.edge, motif=self.motif,
+                genome=genome if genome.is_file() else None, chromosome=work.name.rsplit('.',1)[0],
                 minimum_length=self.min_alignment_length, minimum_identity=self.min_identity,
                 threads=_stage_grant[2] if _stage_grant else self.threads,
                 available_threads=(lambda: _current_threads(self.threads)) if _stage_grant else None)
@@ -1573,10 +1583,12 @@ def finalize_chr_end_result(chr_end: str, work_path: Path, result: Dict) -> bool
         with open(metadata_file, 'w') as f:
             f.write(f"Chromosome End: {chr_end}\n")
             f.write(f"Connection Method: {method}\n")
+            if conn_info.get("support_tier"):
+                f.write(f"Support Tier: {conn_info['support_tier']}\n")
             f.write(f"Source File: {source_linker}\n")
             f.write(f"Final File: {final_linker}\n")
             
-            if method == 'direct':
+            if method in ('direct','direct_single_best'):
                 f.write(f"Status: Direct connection found\n")
                 f.write(f"Extension Rounds: 0\n")
                 f.write(f"Total Extension Length: 0 bp\n")
@@ -1685,7 +1697,7 @@ def extend_single_chr_end(chr_end: str, work_path: Path, out_dir: Path,
         marker = direct_dir / 'telomere-check.json'
         if marker.is_file():
             verifier = TelomereExtensionChecker(
-                edge=edge, threads=threads, cache_directory=work_path / "telomere-alignments",
+                edge=edge, threads=threads, motif=motif, cache_directory=work_path / "telomere-alignments",
                 shared_directory=work_path.parent / ".telomere-target-cache")
             try:
                 connection = verifier.check_with_telo_reads(seed_file,telo_reads_file,direct_dir,end_type,0)
@@ -1982,7 +1994,7 @@ def main():
         chr_ends=builder.chr_ends,
         work_paths=builder.work_paths,
         max_workers=workers, threads=per_end, total_cpus=args.work * args.threads,
-        edge=args.edge
+        edge=args.edge, motif=args.motif
     )
     results = checker.run_checks()
     

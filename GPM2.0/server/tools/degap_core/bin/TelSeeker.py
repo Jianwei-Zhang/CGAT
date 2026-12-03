@@ -798,6 +798,7 @@ class TelSeeker:
                 result['connected_read'] = info.get('connected_read', 'NA')
                 result['round_num'] = info.get('round_num', 'NA')
                 result['connection_type'] = info.get('connection_type', 'NA')
+                result['support_tier'] = info.get('support_tier', 'NA')
             
             results.append(result)
         
@@ -840,7 +841,8 @@ class TelSeeker:
             elif 'Extension connection' in status:
                 info['connection_type'] = 'extension'
 
-            if info['connection_type'] == 'direct':
+            info['support_tier'] = fields.get('Support Tier','NA')
+            if info['connection_type'] in ('direct','direct_single_best'):
                 info['round_num'] = '0'
             elif 'Extension Rounds' in fields:
                 info['round_num'] = fields['Extension Rounds']
@@ -867,8 +869,10 @@ class TelSeeker:
         
         with open(csv_file, 'w', newline='') as f:
             writer = csv.writer(f)
-            # Write header
-            writer.writerow(['Chr_end', 'Extended', 'Connected_read', 'Round_num', 'Connection_type'])
+            # Preserve the legacy CSV shape for receipts predating support tiers.
+            has_tiers = any(row.get('support_tier') not in (None, '', 'NA') for row in results)
+            header = ['Chr_end', 'Extended', 'Connected_read', 'Round_num', 'Connection_type']
+            writer.writerow(header + (['Support_tier'] if has_tiers else []))
             
             # Write data rows
             for result in results:
@@ -877,8 +881,8 @@ class TelSeeker:
                     result['extended'],
                     result['connected_read'],
                     result['round_num'],
-                    result['connection_type']
-                ])
+                    result['connection_type'],
+                ] + ([result.get('support_tier', 'NA')] if has_tiers else []))
     
     def _integrate_genome_sequences(self, part2_dir: Path, results: list, part3_dir: Path) -> Path:
         """
@@ -1079,7 +1083,7 @@ class TelSeeker:
         extended_yes = sum(1 for r in results if r['extended'] == 'yes')
         extended_no = total - extended_yes
         
-        direct = sum(1 for r in results if r['connection_type'] == 'direct')
+        direct = sum(1 for r in results if r['connection_type'] in ('direct','direct_single_best'))
         extension = sum(1 for r in results if r['connection_type'] == 'extension')
         
         print(f"\n[Step 3/4] Summary Statistics:")

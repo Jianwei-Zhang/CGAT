@@ -130,6 +130,24 @@ def load_telomere_result(directory):
     return payload
 
 
+def deferred_direct(work, artifacts):
+    """Only consult a sealed round-zero check after verified family exhaustion."""
+    direct=Path(work)/'direct.check'; marker=direct/'telomere-check.json'
+    if not marker.is_file():return None
+    receipt=read_json(marker)
+    if receipt.get('payload_sha256')!=fingerprint({k:v for k,v in receipt.items() if k!='payload_sha256'}):
+        raise ValueError('Changed deferred direct receipt')
+    if 'single-best.fa' not in receipt['files']:return None
+    for name in ('single-best.fa','connection-support.json'):
+        if content_hash(direct/name)!=receipt['files'].get(name):raise ValueError('Changed deferred direct artifact')
+        artifacts.append(direct/name)
+    artifacts.append(marker)
+    item=read_json(direct/'connection-support.json')['deferred_clean_candidate']
+    if item['method']!='direct_single_best' or item['support_tier']!='single_molecule_best':
+        raise ValueError('Unexpected deferred direct tier')
+    return dict(item,success=True,linker_file=str(direct/'single-best.fa'))
+
+
 def run_telomere(extender, *, extend=None):
     root = Path(extender.extension_dir).resolve()
     reject_legacy_telomere(root)
@@ -152,7 +170,7 @@ def run_telomere(extender, *, extend=None):
         "telomeric_reads": {"path": str(Path(extender.telo_reads_file).resolve()),
                             "sha256": content_hash(extender.telo_reads_file)},
         "telomere_code": {name: content_hash(Path(__file__).parent / name)
-                          for name in ("FamilyTelomere.py", "TelSeekerPart2.py", "TelomereTargets.py")},
+                          for name in ("FamilyTelomere.py", "TelSeekerPart2.py", "TelomereTargets.py", "TelomereEvidence.py")},
     })
     if motif:
         context["assembled_telomere"] = {
@@ -298,7 +316,19 @@ def run_telomere(extender, *, extend=None):
     )
     stop_reason = {"terminal": terminal_reason, "round_limit": "max_rounds_reached",
                    "length_limit": "max_length_reached"}.get(search.status, family.stop_reason)
-    result = extender._generate_result(Path(family.current.path), stop_reason)
+    final_path=Path(family.current.path)
+    if not connection and motif:
+        single=deferred_direct(extender.work_path, artifacts)
+        if single:
+            extender.connection_result=single
+            single['family_extension_bp_attempted']=search.total_length
+            extender.total_extension_length=0
+            single['family_stop_reason']=stop_reason
+            stop_reason=single['method']; final_path=Path(single['linker_file'])
+    result = extender._generate_result(final_path, stop_reason)
+    if stop_reason=='direct_single_best':
+        result.update(method=stop_reason,support_tier='single_molecule_best',family_extension_bp_attempted=search.total_length,
+                      total_extension_length=0)
     (root / "extension.log").write_text(
         f"Chromosome End: {extender.chr_end}\nEngine: single-ended extension family\n"
         f"Total rounds: {search.total_rounds}\nTotal extension length: {search.total_length} bp\n"

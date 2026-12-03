@@ -5,6 +5,8 @@ nearest-neighbour/top-N search. Every locally unique, complex query 21-mer is
 used to preserve legacy retrieval. Native batches keep full context unless a
 terminal-window certificate proves a crop cannot change the decision.
 """
+from TelomereEvidence import terminal_array, chained_tail, landmarks, relaxed_witness, locus_probes, unique_on_chromosome, chain_probes
+import TelomereEvidence
 import csv
 import fcntl
 import hashlib
@@ -394,7 +396,16 @@ def alignment_rank(item):
             item["read_id"], item["digest"], a["s1"], a["e1"], a["s2"], a["e2"])
 
 
-def _eligible(alignment, reference, query, keys, edge, minimum_length, minimum_identity):
+def candidate_rank(item):
+    return (bool(item.get("relaxed")), alignment_rank(item))
+
+
+def novel_tail(item, sequence):
+    cut=item['projected_read_cut']
+    return sequence[:cut] if item['alignment']['end_type']=='L' else sequence[cut:]
+
+
+def _eligible(alignment, reference, query, keys, edge, minimum_length, minimum_identity, *, motif=None, blocks=()):
     a = alignment
     if a["s1"] > a["e1"] or a["s2"] > a["e2"]:
         return None, "inverted_alignment"
@@ -409,7 +420,11 @@ def _eligible(alignment, reference, query, keys, edge, minimum_length, minimum_i
         terminal = a["s1"]-1 <= edge and a["qry_len"]-a["e2"] <= edge
     else:
         terminal = a["ref_len"]-a["e1"] <= edge and a["s2"]-1 <= edge
-    if not terminal:
+    ref_gap = a["s1"]-1 if end_type=="L" else a["ref_len"]-a["e1"]
+    chain = None
+    if not terminal and motif and ref_gap<=edge:
+        chain = chained_tail(a, blocks, edge, minimum_identity)
+    if not terminal and not chain:
         return None, "nonterminal_alignment"
     k = POLICY["k"]
     anchors = 0
@@ -428,7 +443,8 @@ def _eligible(alignment, reference, query, keys, edge, minimum_length, minimum_i
                 abs((found-lo)-(pos-(a["s1"]-1))) <= max(edge, .2*(pos-(a["s1"]-1)))):
             anchors |= 1 << (pos//grid)
     count,span = anchor_stats(anchors)
-    if count < POLICY["anchor_seeds"] or span < POLICY["anchor_span"]:
+    weak = count < POLICY["anchor_seeds"] or span < POLICY["anchor_span"]
+    if weak and (not motif or not count):
         return None, "insufficient_nonrepeat_anchor"
     if end_type == "R":
         unaligned, rest = reference[a["e1"]:], query[a["e2"]:]
@@ -442,7 +458,14 @@ def _eligible(alignment, reference, query, keys, edge, minimum_length, minimum_i
     # outward is oriented away from the chromosome for either end. Reversal
     # (not complementation) is sufficient because all same-end targets agree.
     outward = rest[cut:]
-    return {"alignment": a, "anchors": anchors, "overhang": distance,
+    evidence = {}
+    if motif:
+        tail = outward if end_type=="R" else outward[::-1]
+        array = terminal_array(tail, end_type, motif)
+        if not array: return None, "no_oriented_terminal_array"
+        evidence = {"array":array, "relaxed":bool(chain or weak), "inward_chain":chain or [],
+                    "clustered_anchor":weak}
+    return {**evidence, "alignment": a, "anchors": anchors, "overhang": distance,
             "outward": outward[:POLICY["support_bases"]*6//5], "novel_bases":len(outward), "projected_read_cut": (a["e2"]+cut if end_type == "R" else a["s2"]-1-cut)}, None
 
 
@@ -452,19 +475,22 @@ def anchor_stats(mask):
     return mask.bit_count(),(mask.bit_length()-(mask & -mask).bit_length())*POLICY["anchor_grid"]+POLICY["k"]
 
 
-def _support(leader, other):
+def _support(leader, other, *, distal=None):
     """Read-ID-independent evidence for the same anchor and junction, not polishing."""
     if leader["read_id"] == other["read_id"]:
         return False
     shared = leader["anchors"] & other["anchors"]
     count,span = anchor_stats(shared)
-    if count < POLICY["anchor_seeds"] or span < POLICY["anchor_span"]:
+    relaxed = leader.get("relaxed") or other.get("relaxed")
+    if not count or (not relaxed and (count < POLICY["anchor_seeds"] or span < POLICY["anchor_span"])):
         return False
     n = min(POLICY["support_bases"], len(leader["outward"]))
     if n and (len(other["outward"]) < n or prefix_projection(
             leader["outward"][:n], other["outward"][:n+max(1,n//5)], unique=False) is None):
         return None
-    return {"read_id":other["read_id"], "common_anchor_seeds":count,
+    extra = distal(leader, other) if relaxed and distal is not None else {}
+    if relaxed and not extra: return None
+    return {**extra, "read_id":other["read_id"], "common_anchor_seeds":count,
             "common_anchor_span":span,
             "junction_bases_tested":n,"minimum_identity":POLICY["support_identity"]}
 
@@ -480,7 +506,10 @@ def nucmer_thread_options(executable, executable_hash):
 
 class TelomereTargets:
     def __init__(self, pool, shared_directory, cache_directory, *, edge=500,
-                 minimum_length=10000, minimum_identity=80.0, threads=1, available_threads=None):
+                 minimum_length=10000, minimum_identity=80.0, threads=1, available_threads=None, motif=None, genome=None, chromosome=None):
+        self.genome=Path(genome).resolve() if genome else None
+        self.chromosome=chromosome
+        self.motif = motif
         if type(minimum_length) is not int or minimum_length <= 0:
             raise ValueError("Minimum telomere overlap must be a positive integer")
         if not math.isfinite(minimum_identity) or not 0 <= minimum_identity <= 100:
@@ -501,7 +530,7 @@ class TelomereTargets:
                                       self.aligner.contract['tools']['nucmer']['sha256'])
         self.contract = {"policy": POLICY, "edge": edge, "minimum_length": minimum_length,
                          "minimum_identity": minimum_identity, "index": self.index.identity,
-                         "code_sha256": content_hash(__file__), "tools": self.aligner.contract["tools"]}
+                         "motif": motif, "genome":content_hash(self.genome) if self.genome else None, "chromosome":chromosome, "evidence_code":content_hash(TelomereEvidence.__file__), "code_sha256": content_hash(__file__), "tools": self.aligner.contract["tools"]}
         self.aligner.contract = self.contract
 
     def close(self):
@@ -515,6 +544,8 @@ class TelomereTargets:
         for name, digest in self.index.manifest["files"].items():
             if content_hash(self.index.directory/name) != digest:
                 raise ValueError(f"Changed completed telomere index: {name}")
+        if self.genome and content_hash(self.genome)!=self.contract["genome"]:
+            raise ValueError("Chromosome assignment genome changed")
         query_hash = content_hash(sequence_file)
         with Path(sequence_file).open() as stream:
             records = list(SeqIO.parse(stream, "fasta"))
@@ -549,11 +580,24 @@ class TelomereTargets:
 
     def _search(self, root, reference, end_type):
         keys = query_seeds(reference)
-        numbers, possible, grid = self.index.plan(reference, keys, end_type, self.edge,
-                                             self.minimum_identity, self.minimum_length)
+        if self.motif:
+            # The old three-anchor/crop-negative certificates do not apply to split reads.
+            # Use the union with sampled seed hits (including off-diagonal chains).
+            # Rescue locally unique terminal grid hits even when they fall between
+            # the read index sampling phases. No per-read prior on split position.
+            numbers=self.index.candidates(keys)
+            grid=ReachableGrid(reference,keys,(0,len(reference)))
+            possible=set()
+            for number in numbers:
+                _,seq=self.index.record(number)
+                if len(seq)<self.minimum_length:continue
+                if next(grid.matches(seq,0,len(reference)),None) is not None:possible.add(number)
+        else:
+            numbers, possible, grid = self.index.plan(reference, keys, end_type, self.edge,
+                                                     self.minimum_identity, self.minimum_length)
         query = root / "chromosome.fa"
         query.write_text(">chromosome\n"+reference+"\n")
-        certificate = CropCertificate(reference, end_type, self.extension_limit) if grid is not None else None
+        certificate = CropCertificate(reference, end_type, self.extension_limit) if grid is not None and not self.motif else None
         rejections = Counter(); record_rejections = {}; eligible = {}
         blocks = batches = refined = cropped = fallbacks = skipped = certified = 0
 
@@ -583,6 +627,7 @@ class TelomereTargets:
             blocks = 0; eligible = {}; rejections = Counter(); record_rejections = {}
             metadata = {row['number']:row for row,_ in batch}
             sequences = {row['number']:seq for row,seq in batch}
+            by_number = {}
             with coords.open() as stream:
                 for line in stream:
                     if not line.strip():
@@ -604,13 +649,18 @@ class TelomereTargets:
                             a["len1"] != abs(a["e1"]-a["s1"])+1 or a["len2"] != abs(a["e2"]-a["s2"])+1):
                         raise ValueError("Inconsistent batched telomere coordinates")
                     blocks += 1
-                    item, reason = _eligible(a, reference, sequences[number], keys, self.edge, self.minimum_length, self.minimum_identity)
+                    by_number.setdefault(number,[]).append(a)
+            for number, alignments in by_number.items():
+                evidence = {"motif": self.motif, "blocks": alignments} if self.motif else {}
+                for a in alignments:
+                    item, reason = _eligible(a, reference, sequences[number], keys, self.edge, self.minimum_length,
+                                             self.minimum_identity, **evidence)
                     if item is None:
                         rejections[reason] += 1
                         record_rejections.setdefault(number,set()).add(reason)
                         continue
                     item.update(metadata[number])
-                    if number not in eligible or alignment_rank(item) < alignment_rank(eligible[number]):
+                    if number not in eligible or candidate_rank(item) < candidate_rank(eligible[number]):
                         eligible[number] = item
             return eligible, rejections, record_rejections, blocks
 
@@ -621,8 +671,8 @@ class TelomereTargets:
             directory = root / f"batch-{batch_number:06d}"
             lo, hi = terminal_window(len(reference), max(r['length'] for r,_ in selected),
                                      end_type, self.edge, self.minimum_identity)
-            if hi-lo == len(reference):
-                return align(directory, batch, query, 0, len(reference)), 'full'
+            if self.motif or hi-lo == len(reference):
+                return align(directory, selected if self.motif else batch, query, 0, len(reference)), 'full'
             # No speculative double native run. If the original seed/extension
             # context cannot be certified, retain the complete legacy batch.
             if certificate.permits(batch, lo, hi):
@@ -677,18 +727,48 @@ class TelomereTargets:
                                    return_when=FIRST_COMPLETED)
                     for f in done:
                         ready[active.pop(f)] = f.result()
-        ranked = sorted(eligible.values(), key=alignment_rank)
+        if any(item.get('relaxed') for item in eligible.values()):
+            all_probes=set()
+            for item in eligible.values():
+                if item.get('relaxed'):
+                    seq=self.index.record(item['number'])[1]
+                    item['probes']=locus_probes(item,seq,reference,POLICY['anchor_grid'])
+                    all_probes.update(item['probes'])
+                    item['chain_probes']=chain_probes(item,seq,reference)
+                    for group in item['chain_probes']:all_probes.update(group)
+            unique=unique_on_chromosome(self.genome,self.chromosome,all_probes)
+            for number,item in list(eligible.items()):
+                if not item.get('relaxed'):continue
+                item['unique_locus_probes']=sorted(unique.intersection(item['probes']))
+                item['chain_loci']=[sorted(unique.intersection(g)) for g in item['chain_probes']]
+                if not item['unique_locus_probes'] or not all(item['chain_loci']):
+                    del eligible[number];record_rejections.setdefault(number,set()).add('unverified_genomic_locus')
+                    rejections['unverified_genomic_locus']+=1
+        ranked = sorted(eligible.values(), key=candidate_rank)
+        def tail(item): return novel_tail(item, self.index.record(item['number'])[1])
+        def distal(leader, other):
+            if 'landmarks' not in leader:
+                leader['landmarks']=landmarks(tail(leader),end_type,reference)
+            # A relaxed witness must independently carry this same composite marker.
+            lp=leader.get('unique_locus_probes') or other.get('unique_locus_probes',[])
+            for it in (leader,other):
+                if not it.get('unique_locus_probes'):
+                    lp=set(lp).intersection(locus_probes(it,self.index.record(it['number'])[1],reference,POLICY['anchor_grid']))
+                else:lp=set(lp).intersection(it['unique_locus_probes'])
+            if not lp:return None
+            seq=tail(other)
+            return relaxed_witness(leader['landmarks'],seq if end_type=='L' else seq[::-1])
         winner = None
         attempted = []
         for item in ranked:
             witnesses = []
             seen = {item["read_id"]}
             for other in ranked:
-                support = _support(item,other) if other["read_id"] not in seen else None
+                support = _support(item,other,distal=distal) if other["read_id"] not in seen else None
                 if support:
                     witnesses.append(support)
                     seen.add(other["read_id"])
-                    if len(seen) >= POLICY["min_support"]:
+                    if not self.motif and len(seen) >= POLICY["min_support"]:
                         break
             attempted.append({"read_id":item["read_id"],"number":item["number"],
                               "status":"supported" if len(seen)>=POLICY["min_support"] else "insufficient_support",
@@ -712,7 +792,7 @@ class TelomereTargets:
                   "no_eligible_alignment" if numbers else "no_sampled_nonrepeat_anchor")
         best_support = (attempted[-1] if winner else max(attempted,
                         key=lambda row:len(row["supporting_read_ids"]),default=None))
-        diagnostics = {"schema":"telomere-target-search-v2","strategy":"certified-terminal-grid-ordered-batched-mummer",
+        diagnostics = {"schema":"telomere-target-search-v2","strategy":("v4-full-context-locus-verified" if self.motif else "certified-terminal-grid-ordered-batched-mummer"),
             "policy":POLICY,"end_type":end_type,"pool_sha256":self.index.source_hash,"index_identity":self.index.identity,
             "pool_records":self.index.manifest["raw_records"],"indexed_records":self.index.manifest["indexed_records"],
             "distinct_read_ids":self.index.manifest["distinct_read_ids"],"query_bases":len(reference),
@@ -730,17 +810,45 @@ class TelomereTargets:
             "junction_bases_tested":min(POLICY["support_bases"],winner["novel_bases"]) if winner else 0,
             "support_covers":"common_nonrepeat_anchor_and_junction_proximal_sequence_not_full_telomere_length",
             "chromosome_sequence_retained":True}
+        single = None
+        if self.motif and not winner and ranked and not ranked[0]['relaxed']:
+            item = ranked[0]
+            a=item['alignment']
+            if min(a['len1'],a['len2'])>=10000 and a['identity']>=80 and item['overhang']<=1000 and max(
+                    (a['s1']-1,a['qry_len']-a['e2']) if end_type=='L' else (a['ref_len']-a['e1'],a['s2']-1))<=500:
+                ext=tail(item)
+                trim=item['array']['distal_offset']
+                trim=trim if 0<trim<=200 else 0
+                if trim:ext=ext[trim:] if end_type=='L' else ext[:-trim]
+                (root/'single-best.fa').write_text('>chromosome_linked\n'+(ext+reference if end_type=='L' else reference+ext)+'\n')
+                single={'method':'direct_single_best','support_tier':'single_molecule_best','read_id':item['read_id'],
+                        'alignment':a,'novel_bases':len(ext),'leader_trim_bp':trim,'array':item['array'],'support_count_lower_bound':1,'supporting_read_ids':[item['read_id']]}
+        if winner and self.motif:
+            chosen=tail(winner); witnesses=set(best_support['supporting_read_ids'])-{winner['read_id']}
+            offset=winner['array']['distal_offset']; trim=0
+            if 0<offset<=200:
+                # Include motif context; a short coincidental leader alone is not a witness.
+                n=offset+len(self.motif)*5
+                prefix=(chosen[:n] if end_type=='L' else chosen[-n:])
+                match=lambda s: s.startswith(prefix) if end_type=='L' else s.endswith(prefix)
+                if not any(match(tail(other)) for other in ranked if other['read_id'] in witnesses):trim=offset
+            diagnostics.update(support_tier='multi_molecule',inward_chain=winner['inward_chain'],
+                               clustered_anchor=winner['clustered_anchor'],chain_loci=winner.get('chain_loci',[]),leader_trim_bp=trim,
+                               representative_read=winner['read_id'],array=winner['array'],unique_locus_probes=winner.get('unique_locus_probes',[]),
+                               supporting_tail_lengths_bp={i['read_id']:i['novel_bases'] for i in ranked if i['read_id'] in witnesses},
+                               selected_tail_bases=len(chosen)-trim)
         atomic_json(root / "connection-diagnostics.json",diagnostics)
-        atomic_json(root / "connection-support.json",{"schema":"telomere-support-v1","attempted":attempted})
+        atomic_json(root / "connection-support.json",{"schema":"telomere-support-v1","attempted":attempted,"deferred_clean_candidate":single})
         if not winner:
             return None
         _, selected_sequence = self.index.record(winner["number"])
         cut = winner["projected_read_cut"]
         outward = selected_sequence[cut:] if end_type == "R" else selected_sequence[:cut][::-1]
+        if diagnostics.get("leader_trim_bp"): outward=outward[:-diagnostics["leader_trim_bp"]]
         linked = reference+outward if end_type == "R" else outward[::-1]+reference
         linker = root / "linker.fa"
         linker.write_text(">chromosome_linked\n"+linked+"\n")
-        return {"success":True,"read_id":winner["read_id"],"alignment":winner["alignment"],
+        return {"success":True,"support_tier":"multi_molecule","read_id":winner["read_id"],"alignment":winner["alignment"],
                 "linker_file":str(linker),"checked_reads":len(numbers),"total_reads":self.index.manifest["raw_records"],
                 "support_count_lower_bound":diagnostics["support_count_lower_bound"],
                 "supporting_read_ids":diagnostics["supporting_read_ids"],"novel_bases":len(outward),
@@ -766,6 +874,8 @@ def publish_check(targets, sequence_file, end_type, directory, round_number):
                 raise ValueError(f"Changed published telomere evidence: {name}")
         return receipt["connection"]
     names = ["connection-diagnostics.json","connection-support.json","candidates.tsv"]
+    if round_number==0 and read_json(root/"connection-support.json").get("deferred_clean_candidate"):
+        names.append("single-best.fa")
     for name in names:
         shutil.copyfile(root/name,directory/name)
     if connection:

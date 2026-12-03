@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from ExtensionConsensus import anchored_consensus
 
 class HifiasmExecutionError(RuntimeError):
 	"""A tool error must never become a normal exhausted-family result."""
@@ -79,25 +80,22 @@ class FindExtensionContigs(object):
 			else:
 				self.readCommon()
 				self.extensionContigs=self.readCommonResult
-			logLine+='extensionSeqNote\t'+self.extensionSeqNote+"\n"
-			logLine+='readCommonResult\t'+self.readCommonResult+"\n"
-			logLine+='extensionContigs\t'+self.extensionContigs+"\n"
 			self.selectContigNote=''
 			self.selectContigNote=self.selectContig()
-			if self.strict_tools and 'No extension contigs or reads found' in self.selectContigNote:
-				# Normal exhaustion has no selected-alignment metrics to serialize.
-				logfilet.write(logLine + 'selectContigNote\t' + self.selectContigNote + '\n')
-				logfilet.close()
-				return
-			if 'hifiasmHasNoAccurateAssembly' in self.selectContigNote:
-				print (self.selectContigNote)
+			if not self.selectExtensionContigsAln and self.extensionContigs == self.hifiasmResult:
 				self.readCommon()
 				self.extensionContigs=self.readCommonResult
 				self.selectContigNote=self.selectContig()
-				if len(self.selectExtensionContigsAln)==0:
-					self.selectContigNote+='No extension contigs or reads found\n'
-				logLine+='selectContigNote\t'+self.selectContigNote+"\n"
+			if not self.selectExtensionContigsAln:
+				consensus=self.localConsensus()
+				if not consensus:
+					self.selectContigNote='No extension contigs or reads found'
+					logfilet.write(logLine+'selectContigNote\t'+self.selectContigNote+'\n'); logfilet.close()
+					return
+				self.selectContigNote=self.extensionSeqNote='anchored_multi_read_consensus'
+				logLine+='consensus_support\t'+';'.join(self.extensionContigID)+'\n'
 
+			logLine+='extensionSeqNote\t'+self.extensionSeqNote+'\nreadCommonResult\t'+self.readCommonResult+'\nextensionContigs\t'+self.extensionContigs+'\n'
 			logLine+='potentialExtensionContigsAln\t'+self.potentialExtensionContigsAln+"\n"
 			logLine+='selectContigIdentity\t'+str(self.selectContigIdentity)+"\n"
 			logLine+='selectContigDistance\t'+str(self.selectContigDistance)+"\n"
@@ -150,11 +148,30 @@ class FindExtensionContigs(object):
 			logfilet.writelines(logLine)
 			logfilet.close()
 
+	def localConsensus(self):
+		seed=str(self.extensionReads.roundInput.inputSeedSequence.seq)
+		prepend=self.extensionReads.roundInput.elongation.base.flag!='left'
+		path=getattr(self,'consensusReads',None)
+		if not path or not Path(path).is_file():return False
+		call=anchored_consensus(seed,((r.id,str(r.seq)) for r in SeqIO.parse(path,'fasta')),prepend)
+		if not call:return False
+		tail,self.extensionContigID=call
+		self.extensionLength=len(tail)
+		Path(self.extensionSequence).write_text('>anchored_multi_read_consensus\n'+(tail+seed if prepend else seed+tail)+'\n')
+		return True
+
+	def netGrowth(self,row):
+		# Mirror the materialized extensionSeq splice, including reverse-strand indices.
+		f=row.split('\t');a,b,c,d=map(int,f[:4]); q=int(f[8]); n=len(self.extensionReads.roundInput.inputSeedSequence.seq)
+		if self.extensionReads.roundInput.elongation.base.flag!='left':
+			return (c-1 if c<=d else q-c)-(a-1)
+		return (q-d if c<=d else d-1)-(n-b)
+
 	def selectContig(self):
 		self.potentialExtensionContigsAln=self.extensionReads.roundInput.elongation.roundDir+"/potentialExtensionContigs.asm."+self.extensionReads.roundInput.elongation.base.tag+"seq.mummer"
 
 		# Check if extension contigs file exists and is not empty
-		if not os.path.exists(self.extensionContigs) or os.path.getsize(self.extensionContigs) == 0:
+		if not self.extensionContigs or not os.path.exists(self.extensionContigs) or os.path.getsize(self.extensionContigs) == 0:
 			print(f"Warning: Extension contigs file does not exist or is empty: {self.extensionContigs}")
 			print("Skipping mummer analysis and setting termination condition")
 			# Set proper termination condition instead of creating empty files
@@ -198,13 +215,13 @@ class FindExtensionContigs(object):
 					self.contigAlnMergeIdentity-=1.0
 					print (self.contigAlnMergeIdentity)
 				self.contigAlnFilter(self.contigAlnMergeIdentity)
-				self.FuzzyAln=self.mergeContig()
+				self.FuzzyAln=[entry for entry in self.mergeContig() if self.netGrowth(entry[0])>0]
 				print (self.FuzzyAln)
 				self.selectExtensionContigsAln=self.FuzzyAln
 				
 				#self.contigAlnFilter(self.contigAlnMergeIdentity)
 				
-			if len(self.selectExtensionContigsAln)<=0 and self.contigAlnMergeIdentity<=80.0:
+			if not self.selectExtensionContigsAln:
 				self.selectContigNote+='hifiasmHasNoAccurateAssembly Use readsCommonSequence\n'
 				return self.selectContigNote
 		else:
@@ -249,10 +266,8 @@ class FindExtensionContigs(object):
 			self.selectContigNote+=note1
 			self.extensionContigID=self.extensionContigID+name2
 			ext_len = len(outseq) - len(self.extensionReads.roundInput.inputSeedSequence.seq)
-			if ext_len < 0:
-				# Guard against negative extension due to reverse/edge-case alignment
-				self.selectContigNote += '\nselectContigNote\tNegative extension length corrected from ' + str(ext_len) + ' to 0\n'
-				ext_len = 0
+			if ext_len <= 0:
+				raise ValueError('Selected splice does not extend the current seed')
 			self.extensionLength = ext_len
 		file1.close()
 		return self.selectContigNote
@@ -270,7 +285,7 @@ class FindExtensionContigs(object):
 		for gseq in SeqIO.parse(self.extensionContigs,'fasta'):
 			if gseq.id==name1:
 				if flag!='left':
-					if d>=int(row1[8])-10:
+					if c<=d:
 						extensionseq=gseq.seq[:c-1]
 						note1=note1+'selectContigNote\tExtensionseq alignment:'+row
 					else:
@@ -279,7 +294,7 @@ class FindExtensionContigs(object):
 						note1=note1+'selectContigNote\tExtensionseq alignment reverse:'+row
 						extensionseq=extensionseq1[:nend]
 				else:
-					if c<=10:
+					if c<=d:
 						extensionseq=gseq.seq[d:]
 						note1=note1+'selectContigNote\tExtensionseq alignment:'+row
 					else:
@@ -463,7 +478,7 @@ class FindExtensionContigs(object):
 					self.maxextensionLen=extensionLen
 				if queryDistance<=self.selectContigDistance and refDistance<=self.selectContigDistance:
 					maxAlnLen=max([int(row1[4]),int(row1[5])])
-					if maxAlnLen>=self.selectContigAlnLength and extensionLen>=0:
+					if maxAlnLen>=self.selectContigAlnLength and self.netGrowth(row)>0:
 						self.selectExtensionContigsAln.append([row,extensionLen])
 		file1.close()
 
@@ -482,6 +497,7 @@ class FindExtensionContigs(object):
 		else:
 			extension_reads_file = self.extensionReads.extensionReads
 
+		self.consensusReads=extension_reads_file
 		# Check if extension reads file exists
 		if extension_reads_file is None or not os.path.exists(extension_reads_file):
 			print("Warning: No extension reads file available for readsCommon analysis")

@@ -74,7 +74,7 @@ def prepare_context(base, overlap_contract):
         # Initial direct closure needs no assembly tools. If extension is needed,
         # checked execution reports a missing tool rather than a biological stop.
         tools[name] = {"path": path, "sha256": content_hash(path) if path else None}
-    code_files = ["FamilyGap.py", "ExtensionFamilies.py", "FamilyOverlap.py", "FamilyRound.py", "FamilyTools.py",
+    code_files = ["ExtensionConsensus.py", "FamilyGap.py", "ExtensionFamilies.py", "FamilyOverlap.py", "FamilyRound.py", "FamilyTools.py",
                   "FindExtensionReads.py", "FindExtensionContigs.py", "GapFillerClass.py", "ONTAssemblyReads.py", "JunctionRepair.py",
                   "PreparedReads.py", "FamilyResult.py", "FamilyReport.py", "FamilyReportStyle.py",
                   "JunctionReport.py", "ReportStyle.py"]
