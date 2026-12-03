@@ -314,6 +314,8 @@ export function createMainTrackStateController({
       datasetName,
       chrName: String(state.assembly.selectedChrName || "").trim(),
       assemblyCtgId: normalizedAssemblyCtgId,
+      telomereMarks: liveCtg.telomereMarks,
+      centromereMarks: liveCtg.centromereMarks,
       name: String(liveCtg?.name || `Ctg${normalizedAssemblyCtgId}`),
       totalLength: Math.max(
         1,

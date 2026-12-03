@@ -1,7 +1,8 @@
+import { renderEndMarkers } from "./end-markers.js";
 import { resolveReferenceHitDisplayReversed } from "./subview-band-orientation.js";
 import { sourceIntervalProjectionAttrs } from "./source-interval-projection.js";
 import { localGrtProjection, projectLocalGrtEvidence } from "./subview-fragment-grt.js";
-import { memberAnchorEndpointKey, memberBackingIds, memberSourceInterval, projectLocalAlignment, memberCoordinateToSource, projectLocalNRegions } from "./subview-fragment-model.js";
+import { memberAnchorEndpointKey, memberBackingIds, memberSourceInterval, projectLocalAlignment, memberCoordinateToSource, projectLocalNRegions, projectLocalMarks } from "./subview-fragment-model.js";
 import { sourceFragmentDragAttrs, resolveManualSplitSourceCuts, renderSourceSplitMarkers } from "./source-fragment-layout.js";
 import { resolveFullRangeVisibleSpan } from "./view-navigation-state.js";
 import { renderNRegionMarkersForTrackCtg } from "./n-region-markers.js";
@@ -467,6 +468,12 @@ function renderMember(member, candidate, candidatesLoaded, cuts, y, labels, {
     ${renderSourceSplitMarkers(splitSourceCuts, { ...memberSourceInterval(member), orient }, member, y, BAR_HEIGHT, escapeHtml)}
     ${renderMemberFragments(member, cuts, y, { escapeHtml, escapeAttr })}
     ${labelMarkup}
+    ${renderEndMarkers({
+      ctg: candidate?.ctg, rect: member, y, barHeight: BAR_HEIGHT,
+      i18n: labels,
+      flipped: member.localFragment ? member.flipped : Boolean(member.flipped) !== Boolean(candidate?.ctg?.subviewPhasedOrientFlipped),
+      escapeAttr, escapeHtml,
+    })}
   </g>`;
 }
 
@@ -589,6 +596,8 @@ export function renderSubviewCompositionAlignmentCard({
   const renderCandidate = (member) => {
     const candidate = resolveSubviewCompositionCandidate(candidates, member);
     return candidate && member.localFragment ? { ...candidate, ctg: { ...candidate.ctg,
+      telomereMarks: projectLocalMarks(member, candidates, (item) => isSubviewCompositionSourceCompatible(item, member), "telomereMarks"),
+      centromereMarks: projectLocalMarks(member, candidates, (item) => isSubviewCompositionSourceCompatible(item, member), "centromereMarks"),
       totalLength: member.lengthBp, lengthBp: member.lengthBp, nRegions: projectLocalNRegions(member, candidates, (item) => isSubviewCompositionSourceCompatible(item, member)),
     } } : candidate;
   };

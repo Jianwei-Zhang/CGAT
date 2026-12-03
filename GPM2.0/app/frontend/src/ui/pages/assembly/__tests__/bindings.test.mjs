@@ -111,6 +111,8 @@ test("marker toggles persist independently without replacing track geometry or s
   state.assembly.chromosomes = [{ chrName: "Chr01" }];
   const store = createStore(state);
   const panel = { dataset: {}, scrollLeft: 317 };
+  const panels = [panel, { dataset: {}, scrollLeft: 90 }, { dataset: {}, scrollLeft: 12 }];
+  const peers = [{ checked: true }, { checked: true }];
   const handlers = {};
   let listenerCount = 0;
   const inputs = ["showTelomeres", "showCentromeres"].map((field) => ({
@@ -121,7 +123,8 @@ test("marker toggles persist independently without replacing track geometry or s
   const saved = [];
   const host = {
     querySelector: () => null,
-    querySelectorAll: (selector) => selector === "[data-track-marker-visibility]" ? inputs : [],
+    querySelectorAll: (selector) => selector === "[data-track-marker-visibility]" ? inputs
+      : selector.includes(".assembly-final-path-svg") ? panels : selector.includes('="showTelomeres"') ? peers : [],
     addEventListener() {},
   };
   const deps = createBindingDeps({
@@ -139,7 +142,9 @@ test("marker toggles persist independently without replacing track geometry or s
   assert.equal(saved[1].showTelomeres, false);
   assert.equal(panel.dataset.showTelomeres, "false");
   assert.equal(panel.dataset.showCentromeres, "false");
-  assert.equal(panel.scrollLeft, 317);
+  assert.deepEqual(panels.map(p=>p.scrollLeft),[317,90,12]);
+  assert.ok(panels.every(p=>p.dataset.showTelomeres === "false" && p.dataset.showCentromeres === "false"));
+  assert.ok(peers.every(p=>p.checked === false));
 });
 
 test("bindings dispatch Subview clear and history actions", () => {

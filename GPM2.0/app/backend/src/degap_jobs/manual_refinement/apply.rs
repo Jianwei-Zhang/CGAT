@@ -306,6 +306,7 @@ fn applied_segment(
             "mode":"manual", "tool":row.tool, "version":row.version, "revision":row.revision,
             "batchSha256":batch, "resultSha256":result, "attemptId":row.attempt_id, "locusId":row.locus_id,
             "parentSegmentId":target, "parentInterval":[0,patch.original_length],
+            "operation":patch.operation,
             "originalGapIds":if patch.operation == PatchOperation::ReplaceGap { vec![target] } else { Vec::new() },
         }
     })))

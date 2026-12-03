@@ -372,6 +372,7 @@ async function listProjectChromosomes(payload) {
     "list-project-chromosomes",
     workspaceRoot,
     String(projectId),
+    ...(payload.includeMarkerSources ? ["--include-marker-sources"] : []),
   ]);
   const lines = output.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   const record = parseKeyValueLines(output.stdout);
@@ -397,6 +398,7 @@ async function listProjectChromosomes(payload) {
     unplacedCtgCount: Number(record.unplaced_ctg_count || 0),
     unplacedBp: Number(record.unplaced_bp || 0),
     items,
+    ...(payload.includeMarkerSources ? { markerSources: JSON.parse(lines.find(l => l.startsWith("marker_sources="))?.slice(15) || "[]") } : {}),
   };
 }
 

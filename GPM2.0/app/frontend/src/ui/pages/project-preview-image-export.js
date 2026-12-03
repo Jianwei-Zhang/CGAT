@@ -1,3 +1,5 @@
+import { markerColors, markerFields } from "./assembly/end-marker-projection.js";
+import { projectPreviewSession } from "./project-preview-session.js";
 import { pickSaveFilePath } from "../../services/backend-api.js";
 import { writeFinalPathExportBinaryFile } from "../../services/workflow-api.js";
 import { getMessages } from "../i18n/index.js";
@@ -47,6 +49,7 @@ export function captureProjectPreviewImage(host, state) {
 export function buildProjectPreviewSvgSnapshot(state, { width = 1440, style = readProjectPreviewImageStyle(), palette = style.palette,
   highlightAdopted = true } = {}) {
   if (!canExportPreviewImage(state)) throw new Error("Preview is not ready");
+  const visibility = projectPreviewSession(previewProjectKey(state));
   const labels = getMessages(state, "projectPreview");
   // Keep the measured on-screen plot width, including minimum-pixel parts.
   // Only require enough room for the label column and a nonempty plot.
@@ -95,6 +98,11 @@ export function buildProjectPreviewSvgSnapshot(state, { width = 1440, style = re
       if (name && measure(name, style.graphSize) + 6 <= w - 2) content.push(text(sx + 4, yy + 12, name,
         `fill="${xml(colors.text)}" font-size="${style.graphSize}"`));
     };
+    const endMarks = (layout, yy) => {
+      for (const m of layout.marks || []) if (visibility[markerFields[m.kind]] && m.width > 0) {
+        content.push(rect(left + m.x, yy + (m.kind === "tel" ? 1 : 10), m.width, 5, markerColors[m.kind], "none", `data-preview-mark="${m.kind}"`));
+      }
+    };
     const used = (layout, yy, role, height) => {
       if (!highlightAdopted || !(layout.width > 0)) return;
       const stroke = Math.min(2, layout.width / 2, height / 2);
@@ -111,6 +119,7 @@ export function buildProjectPreviewSvgSnapshot(state, { width = 1440, style = re
         const name = part.gap ? "" : `${resolveFinalPathSegmentDisplayName(part.segment)}${(part.source?.orient || part.segment.orient) === "-" ? " (−)" : ""}`;
         bar(layouts[index], y + 2, part.gap ? style.gap : roleColors(part.role), name, 16, style.finalRadius);
         if (!part.gap) used(layouts[index], y + 2, part.role, 16);
+        endMarks(layouts[index], y + 2);
       });
       y += Math.max(rowHeight, (named ? lineHeight * 2 : lineHeight) + 4);
     }
@@ -129,6 +138,7 @@ export function buildProjectPreviewSvgSnapshot(state, { width = 1440, style = re
         const name = item.highlights.length ? `${item.name}${(item.displayOrient || (item.reverse ? "-" : "+")) === "-" ? " (−)" : ""}` : "";
         bar(layout, y + 2, colors, name, 16, style.sourceRadius, `data-source-length="${item.length}"`);
         layout.highlights.forEach(patch => used(patch, y + 2, track.role, 16));
+        endMarks(layout, y + 2);
       });
       if (!track.positioned.length) content.push(text(left, y + 14, "—", `fill="${xml(style.axisText)}"`));
       y += rowHeight;

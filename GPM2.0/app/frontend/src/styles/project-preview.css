@@ -90,3 +90,9 @@
   .project-preview-card-heading .project-preview-card-header { margin: 0; width: auto; }
   .project-preview-card-heading .project-preview-open { padding: 8px 6px; }
 }
+
+.project-preview-page [data-preview-mark] { position: absolute; min-width: 2px; height: 5px; z-index: 4; pointer-events: none; }
+.project-preview-page [data-preview-mark="tel"] { top: 0; background: #b33f4a; }
+.project-preview-page [data-preview-mark="cen"] { bottom: 0; background: #0f766e; }
+.project-preview-page[data-show-telomeres="false"] [data-preview-mark="tel"],
+.project-preview-page[data-show-centromeres="false"] [data-preview-mark="cen"] { display: none; }

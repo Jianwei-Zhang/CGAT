@@ -1,3 +1,5 @@
+import { markerCheckboxes, markerVisibilityAttrs } from "./end-marker-projection.js";
+import { renderEndMarkers } from "./end-markers.js";
 import { renderToolbarGroup } from "./toolbar-groups.js";
 import { renderTrackIdentity } from "./track-identity.js";
 import { resolveReferenceHitDisplayReversed as resolveTrackHitDisplayReversed, resolveSubviewSegmentPairReversed } from "./subview-band-orientation.js";
@@ -880,7 +882,7 @@ function renderSubviewSelectionPanel(assembly, supportContext, trackPrefs, i18n)
     ? `<div class="grt-result-toast" role="status">${escapeHtml(i18n.grtResult.noSubviewLinks)}</div>`
     : "";
   return `
-    <article class="subview-selection-panel" data-subview-panel="1">
+    <article class="subview-selection-panel" data-subview-panel="1" ${markerVisibilityAttrs(assembly.trackView)}>
       <div class="subview-panel-head${assembly.subviewWindowRendering ? " subview-window-header" : ""}"${assembly.subviewWindowRendering ? ' data-local-view-drag="1"' : ""}>
         ${renderSubviewWindowChrome(assembly, i18n.subview)}
         <h4 class="assembly-view-title">${escapeHtml(i18n.subview.panelTitle)}${sameContigWarning ? ` <span class="subview-same-contig-warning">${escapeHtml(sameContigWarning)}</span>` : ""}</h4>
@@ -890,6 +892,7 @@ function renderSubviewSelectionPanel(assembly, supportContext, trackPrefs, i18n)
         </div>
         <div class="subview-panel-title-row assembly-track-inline-controls${alignmentCard ? " subview-track-inline-controls" : ""}" data-subview-toolbar data-grt-result-card="subview" role="group" aria-label="${escapeAttr(i18n.subview.trackControlsAria)}">
           ${!alignmentCard ? `<p class="muted subview-empty-guide" data-app-tooltip="${escapeAttr(i18n.subview.guide)}" data-app-tooltip-overflow>${escapeHtml(i18n.subview.guide)}</p>` : ""}
+          ${alignmentCard ? `<span class="end-marker-controls">${markerCheckboxes(assembly.trackView, i18n.trackControls, escapeHtml)}</span>` : ""}
           ${alignmentCard ? renderSubviewTrackInlineControls(trackPrefs, i18n, grtResultContext, history, assembly.subviewWindowRendering) : ""}
         </div>
         ${renderSubviewWindowChrome(assembly, i18n.subview, true)}
@@ -2008,6 +2011,12 @@ function renderSubviewAlignmentCard(
                     phasedHaplotypeKey: topCtg?.phasedHaplotypeKey,
                   })
                 : ""}
+              ${renderEndMarkers({
+                ctg: topCtg,
+                rect: { x: svgModel.topBarX, width: svgModel.topBarWidth },
+                y: svgModel.topBarY, barHeight: svgModel.barHeight,
+                flipped: isSubviewPairwiseRangeMirrored(topCtg), i18n, escapeAttr, escapeHtml,
+              })}
             </g>
             <g
               class="subview-track-ctg-group${bottomRowClass}"
@@ -2072,6 +2081,12 @@ function renderSubviewAlignmentCard(
                     phasedHaplotypeKey: bottomCtg?.phasedHaplotypeKey,
                   })
                 : ""}
+              ${renderEndMarkers({
+                ctg: bottomCtg,
+                rect: { x: svgModel.bottomBarX, width: svgModel.bottomBarWidth },
+                y: svgModel.bottomBarY, barHeight: svgModel.barHeight,
+                flipped: isSubviewPairwiseRangeMirrored(bottomCtg), i18n, escapeAttr, escapeHtml,
+              })}
             </g>
             ${renderSubviewAnchorLines(renderedAnchorEdges, {
               topY: svgModel.topBarY,
@@ -3198,6 +3213,10 @@ function renderSubviewTrackPairAlignmentCard(
                   })
                 : ""}
               ${labelMarkup}
+              ${renderEndMarkers({
+                ctg, rect, y, barHeight: TRACK_BAR_HEIGHT,
+                flipped: isSubviewPairwiseRangeMirrored(ctg), i18n, escapeAttr, escapeHtml,
+              })}
             </g>`,
         };
       })

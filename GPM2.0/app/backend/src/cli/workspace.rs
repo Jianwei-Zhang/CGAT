@@ -285,9 +285,17 @@ pub(super) fn dispatch(command: Commands) -> Result<Option<Commands>> {
         Commands::ListProjectChromosomes {
             workspace_root,
             project_id,
+            include_marker_sources,
         } => {
             let project_db_path = workspace_root.join("project.sqlite");
             let chromosomes = list_project_chromosomes(&project_db_path, project_id)?;
+            if include_marker_sources {
+                let sources = gpm_next_backend::main_view::project_marker_sources(
+                    &project_db_path,
+                    project_id,
+                )?;
+                println!("marker_sources={}", serde_json::to_string(&sources)?);
+            }
             println!("project_id={}", chromosomes.project_id);
             println!("reference_genome_id={}", chromosomes.reference_genome_id);
             println!(

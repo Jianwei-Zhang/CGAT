@@ -264,6 +264,8 @@ fn full_schema_installs_invalidation_for_every_semantic_source() -> Result<()> {
         "dataset",
         "source_seq",
         "source_seq_n_region",
+        "source_seq_telomere_mark",
+        "source_seq_centromere_mark",
         "reference_chr",
         "imported_chr_assignment",
         "ref_alignment_hit",
@@ -488,7 +490,7 @@ fn cache_v2_upgrade_resets_identity_and_reinstalls_n_gap_tracking() -> Result<()
     let upgraded = metadata(&db)?;
     assert_ne!(upgraded["identity"], before["identity"]);
     assert_eq!(upgraded["valid"], false);
-    assert_eq!(upgraded["trackingVersion"], 3);
+    assert_eq!(upgraded["trackingVersion"], 4);
     conn.execute("INSERT INTO source_seq_n_region(source_seq_id,start_bp,end_bp,length_bp) VALUES(1,401,450,50)", [])?;
     assert!(metadata(&db)?["revision"].as_i64() > upgraded["revision"].as_i64());
     assert_eq!(

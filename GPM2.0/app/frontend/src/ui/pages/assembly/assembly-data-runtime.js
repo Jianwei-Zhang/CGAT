@@ -426,7 +426,7 @@ export async function loadAssemblyView(host, store, options, deps) {
       typeof deps.getGrtProjectView === "function"
         ? Promise.resolve().then(() => deps.getGrtProjectView(projectArgs))
         : state.assembly.grtProjectView || {},
-      Promise.resolve().then(() => deps.listProjectChromosomes(projectArgs)),
+      Promise.resolve().then(() => deps.listProjectChromosomes({ ...projectArgs, includeMarkerSources: true })),
     ]);
     if (!isCurrentRequest()) return;
     const grtProjectView = typeof deps.normalizeGrtProjectView === "function"
@@ -638,6 +638,7 @@ export async function loadAssemblyView(host, store, options, deps) {
         unplacedCtgCount: chromosomeResult.unplacedCtgCount || 0,
         unplacedBp: chromosomeResult.unplacedBp || 0,
         chromosomes: chromosomeResult.items,
+        finalPathMarkerSources: chromosomeResult.markerSources || [],
         chrPickerOpen: false,
         selectedChrName,
         mainViewHistory,

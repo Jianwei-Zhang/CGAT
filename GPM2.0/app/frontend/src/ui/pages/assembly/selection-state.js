@@ -110,6 +110,8 @@ export function normalizeSupportMirrorEntry(entry) {
     assemblyCtgId,
     name: String(entry?.name || `Ctg${assemblyCtgId}`),
     originId,
+    ...(entry?.telomereMarks?.length ? { telomereMarks: entry.telomereMarks } : {}),
+    ...(entry?.centromereMarks?.length ? { centromereMarks: entry.centromereMarks } : {}),
     ...(entry?.sourceFragment ? { sourceFragment: { ...entry.sourceFragment } } : {}),
     totalLength,
     anchorStart: normalizeNonNegativeInt(entry?.anchorStart),

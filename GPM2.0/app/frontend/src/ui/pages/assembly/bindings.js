@@ -1,3 +1,4 @@
+import { getNativeSubviewManager } from "./subview-native-windows.js";
 import { syncToolbarControlWidth } from "./toolbar-control-sizing.js";
 import { bindAssemblyScopePopovers } from "./scope-popover-runtime.js";
 import { bindFinalPathSelection } from "./final-path-selection-runtime.js";
@@ -475,16 +476,31 @@ export function bindAssemblyPage(host, store, deps, options = {}) {
   const queryHostAll = typeof host.querySelectorAll === "function"
     ? host.querySelectorAll.bind(host)
     : () => [];
+  const markerPanels = ".assembly-track-unified, [data-subview-panel], .assembly-final-path-svg";
+  const rootStore = store.localViewRootStore || store;
+  const paintVisibility = (root, field, checked) => {
+    for (const view of root?.querySelectorAll?.(markerPanels) || []) view.dataset[field] = String(checked);
+    if (root?.matches?.(markerPanels)) root.dataset[field] = String(checked);
+    for (const control of root?.querySelectorAll?.(`[data-track-marker-visibility="${field}"]`) || []) control.checked = checked;
+  };
+  // A background Local renderer can finish after a click in another window.
+  // Bind the freshly mounted nodes to live project prefs, never to stale markup.
+  for (const field of ["showTelomeres", "showCentromeres"]) {
+    paintVisibility(host, field, rootStore.getState().assembly.trackView?.[field] !== false);
+  }
   queryHostAll("[data-track-marker-visibility]").forEach((input) => {
     const onChange = () => {
       const field = input.dataset.trackMarkerVisibility;
       if (field !== "showTelomeres" && field !== "showCentromeres") return;
-      const current = store.getState();
-      const nextPrefs = resolveTrackPrefs({ ...current.assembly.trackView, [field]: input.checked });
-      store.setState({ ...current, assembly: { ...current.assembly, trackView: nextPrefs } });
-      const panel = input.closest?.(".assembly-track-unified");
-      if (panel?.dataset) panel.dataset[field] = String(input.checked);
-      void persistMainTrackViewState(host, store);
+      const current = rootStore.getState();
+      const nextPrefs = { ...resolveTrackPrefs(current.assembly.trackView), ...current.assembly.trackView, [field]: input.checked };
+      rootStore.setState({ assembly: { ...current.assembly, trackView: nextPrefs } });
+      // The parent and native Local Views have separate documents but one owner.
+      const roots = new Set([host.ownerDocument || host, globalThis.document]);
+      const manager = getNativeSubviewManager(rootStore);
+      for (const item of current.assembly.subviewWorkspace?.windows || []) roots.add(manager?.node(item.id));
+      for (const root of roots) paintVisibility(root, field, input.checked);
+      void persistMainTrackViewState(host, rootStore);
     };
     if (!input[MARKER_VISIBILITY_BOUND]) {
       input.addEventListener("change", () => input[MARKER_VISIBILITY_BOUND]());

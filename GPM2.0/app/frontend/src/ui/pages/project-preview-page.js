@@ -1,3 +1,4 @@
+import { markerFields, markerVisibilityAttrs } from "./assembly/end-marker-projection.js";
 import { projectPreviewSession, toggleProjectPreviewChromosome, setProjectPreviewExpandedAll } from "./project-preview-session.js";
 import { cardHasGaps, filterPreviewCards, getPreviewFilterState, setPreviewFilterState } from "./project-overview-sections.js";
 import {planPreviewSourceDelta,mergePreviewSourceDelta} from "./project-preview-source-delta.js";
@@ -47,6 +48,10 @@ function renderHighlight(patch, length, labels) {
   return `<span class="project-preview-used" style="left:${percent(patch.start / length * 100)}%;width:${percent((patch.end - patch.start) / length * 100)}%;--source-color:${contigColorToken(patch.part.role, "stroke")}" data-app-tooltip="${html(`${labels.used}: ${partTitle(patch.part, labels)}`)}"></span>`;
 }
 
+function previewMarkHtml(marks, length, offset = 0) {
+  return (marks || []).map(mark => `<i aria-hidden="true" data-preview-mark="${html(mark.kind)}" style="left:${percent((mark.start-offset)/length*100)}%;width:${percent((mark.end-mark.start)/length*100)}%"></i>`).join("");
+}
+
 function renderContig(item, track, domain, labels) {
   // Initial markup retains complete source bodies. Once measured, source
   // intervals follow the Final Path display through syncPreviewGeometry.
@@ -62,6 +67,7 @@ function renderContig(item, track, domain, labels) {
   const title = [item.name, `${labels.length}: ${number(item.length)} bp`,
     item.highlights.length ? `${labels.used}: ${item.highlights.map(patch => partTitle(patch.part, labels)).join("; ")}` : ""].filter(Boolean).join("\n");
   return `<span class="project-preview-contig${item.highlights.length ? " is-adopted" : " is-context"}" data-preview-source-length="${item.length}" style="left:${percent(start)}%;width:${percent(width)}%;top:2px;background:${contigColorToken(track.role)};border-color:${contigColorToken(track.role, "stroke")};--preview-source-stroke:${contigColorToken(track.role, "stroke")};color:${contigColorToken(track.role, "text")}" data-app-tooltip="${html(title)}">
+    ${previewMarkHtml(item.marks, visibleLength, clipped)}
     ${item.highlights.map(patch => renderHighlight({ ...patch, start: Math.max(0, patch.start - clipped), end: Math.min(visibleLength, patch.end - clipped) }, visibleLength, labels)).join("")}
     ${item.highlights.length ? `<span class="project-preview-contig-label" data-preview-source-fit-label="1">${html(item.name)}${(item.displayOrient || (item.reverse ? "-" : "+")) === "-" ? " (−)" : ""}</span>` : ""}
   </span>`;
@@ -97,7 +103,7 @@ export function renderProjectPreviewCard(card, labels, details = true, expanded 
     </div></div>`).join("");
   const paths = card.paths.map(path => path.parts.length ? `<div class="project-preview-path" data-preview-path="${html(path.name)}">
     <div class="project-preview-row"><span class="project-preview-track-label project-preview-final-label" data-app-tooltip="${html(path.name)}" data-app-tooltip-overflow="small">Final Path${path.name !== card.chrName ? `<small>${html(path.name)}</small>` : ""}</span>
-      <span class="project-preview-plot project-preview-final-plot" data-final-path-strip="1" data-final-path-name="${html(path.name)}" data-final-path-domain="${domain.end - domain.start}"${path.name !== card.chrName ? ` data-app-tooltip="${html(path.name)}"` : ""} data-preview-linear="1" data-preview-domain-start="${domain.start}" style="height:20px">${(details ? path.parts : []).map(part => `<span class="project-preview-final-part${part.gap ? " is-gap" : ""}" data-final-path-segment="1" data-final-path-kind="${part.gap ? "gap" : "ctg"}" data-final-path-length="${part.length}" style="left:${percent((part.start - (expanded ? domain.start : 0)) / (domain.end - domain.start) * 100)}%;width:${percent(part.length / (domain.end - domain.start) * 100)}%;background:${part.gap ? "var(--gap-marker-fill, #ffffff)" : contigColorToken(part.role)};border-color:${part.gap ? "var(--border-strong)" : contigColorToken(part.role, "stroke")};color:${part.gap ? "var(--gap-marker-text, #1b1b1b)" : contigColorToken(part.role, "text")}" data-app-tooltip="${html(`${partTitle(part, labels)}\n${labels.length}: ${number(part.length)} bp`)}"><span data-final-path-fit-label>${html(part.gap ? "" : resolveFinalPathSegmentDisplayName(part.segment))}${!part.gap && (part.source?.orient === "-" || part.segment.orient === "-") ? " (−)" : ""}</span></span>`).join("")}</span>
+      <span class="project-preview-plot project-preview-final-plot" data-final-path-strip="1" data-final-path-name="${html(path.name)}" data-final-path-domain="${domain.end - domain.start}"${path.name !== card.chrName ? ` data-app-tooltip="${html(path.name)}"` : ""} data-preview-linear="1" data-preview-domain-start="${domain.start}" style="height:20px">${(details ? path.parts : []).map(part => `<span class="project-preview-final-part${part.gap ? " is-gap" : ""}" data-final-path-segment="1" data-final-path-kind="${part.gap ? "gap" : "ctg"}" data-final-path-length="${part.length}" style="left:${percent((part.start - (expanded ? domain.start : 0)) / (domain.end - domain.start) * 100)}%;width:${percent(part.length / (domain.end - domain.start) * 100)}%;background:${part.gap ? "var(--gap-marker-fill, #ffffff)" : contigColorToken(part.role)};border-color:${part.gap ? "var(--border-strong)" : contigColorToken(part.role, "stroke")};color:${part.gap ? "var(--gap-marker-text, #1b1b1b)" : contigColorToken(part.role, "text")}" data-app-tooltip="${html(`${partTitle(part, labels)}\n${labels.length}: ${number(part.length)} bp`)}">${previewMarkHtml(part.marks, part.length)}<span data-final-path-fit-label>${html(part.gap ? "" : resolveFinalPathSegmentDisplayName(part.segment))}${!part.gap && (part.source?.orient === "-" || part.segment.orient === "-") ? " (−)" : ""}</span></span>`).join("")}</span>
     </div></div>` : `<div class="project-preview-row"><span class="project-preview-track-label project-preview-final-label">Final Path${path.name !== card.chrName ? `<small>${html(path.name)}</small>` : ""}</span><span class="project-preview-empty-track">${html(labels.noPath)}</span></div>`).join("");
   const pathSummary = card.paths.filter(path => path.parts.length).map(path => bpLabel(path.length)).join(" / ");
   const summary = [card.hasReference ? `Ref ${bpLabel(card.refLength)}` : "", pathSummary ? `Final Path ${pathSummary}` : ""].filter(Boolean).join(" · ");
@@ -158,8 +164,12 @@ export function renderProjectPreviewControls(state) {
   const showSearch = preview.cards.length >= PREVIEW_SEARCH_MIN_CARDS || Boolean(filter.query);
   const showGapsToggle = gapCardCount > 0 || filter.gapsOnly;
   const showToggleAll = preview.cards.length >= 2;
-  if (!showSearch && !showGapsToggle && !showToggleAll) return "";
-  return `${showSearch ? `<input type="search" class="project-preview-filter-input" data-preview-filter-input value="${html(filter.query)}" placeholder="${html(labels.filterPlaceholder)}" aria-label="${html(labels.filterPlaceholder)}" autocomplete="off" spellcheck="false" />` : ""}${showGapsToggle ? `<button type="button" class="button ghost project-preview-control-btn${filter.gapsOnly ? " is-active" : ""}" data-preview-filter-gaps aria-pressed="${Boolean(filter.gapsOnly)}">${html(labels.gapsOnly)} (${gapCardCount})</button>` : ""}${showToggleAll ? `<button type="button" class="button ghost project-preview-control-btn" data-preview-toggle-all data-preview-all-expanded="${allVisibleExpanded}"${visibleCards.length ? "" : " disabled"}>${html(allVisibleExpanded ? labels.collapseAll : labels.expandAll)}</button>` : ""}`;
+  const markerLabels = getMessages(state, "assembly").trackControls;
+  const markers = Object.entries(markerFields).map(([kind,field]) => {
+    const label = kind === "tel" ? markerLabels.telomereMarkers : markerLabels.centromereMarkers;
+    return `<button type="button" class="button ghost project-preview-control-btn${projectPreviewSession(key)[field] ? " is-active" : ""}" data-preview-marker-toggle="${field}" aria-pressed="${projectPreviewSession(key)[field]}" aria-label="${html(label)}">${kind === "tel" ? "Tel" : "Cen"}</button>`;
+  }).join("");
+  return `${markers}${showSearch ? `<input type="search" class="project-preview-filter-input" data-preview-filter-input value="${html(filter.query)}" placeholder="${html(labels.filterPlaceholder)}" aria-label="${html(labels.filterPlaceholder)}" autocomplete="off" spellcheck="false" />` : ""}${showGapsToggle ? `<button type="button" class="button ghost project-preview-control-btn${filter.gapsOnly ? " is-active" : ""}" data-preview-filter-gaps aria-pressed="${Boolean(filter.gapsOnly)}">${html(labels.gapsOnly)} (${gapCardCount})</button>` : ""}${showToggleAll ? `<button type="button" class="button ghost project-preview-control-btn" data-preview-toggle-all data-preview-all-expanded="${allVisibleExpanded}"${visibleCards.length ? "" : " disabled"}>${html(allVisibleExpanded ? labels.collapseAll : labels.expandAll)}</button>` : ""}`;
 }
 
 export function syncProjectPreviewControls(host, state) {
@@ -210,7 +220,7 @@ export function renderProjectPreviewPage(state, options = {}) {
   const count = preview.loaded && !preview.error && previewStateIsApplicable(state) && preview.cards?.length
     ? `<span class="project-section-count"><span aria-hidden="true">·</span>${html(preview.cards.length.toLocaleString(state.locale === "en" ? "en-US" : "zh-CN"))}</span>` : "";
   const embeddedHeading = `<header class="project-section-divider"><h3 id="overview-preview-title">${html(labels.sectionTitle)}</h3>${count}</header>`;
-  return `<section class="project-preview-page" data-preview-project="${html(key)}" data-preview-locale="${html(state.locale)}" aria-busy="${Boolean(preview.loading)}"${options.embedded ? ' aria-labelledby="overview-preview-title"' : ""}>${options.hideHeading ? "" : options.embedded ? embeddedHeading : `<header class="project-preview-heading"><${heading}>${html(labels.title)}</${heading}><span class="project-preview-subtitle" data-app-tooltip="${html(labels.subtitle)}">${html(labels.subtitle)}</span>
+  return `<section class="project-preview-page" data-preview-project="${html(key)}" ${markerVisibilityAttrs(projectPreviewSession(key))} data-preview-locale="${html(state.locale)}" aria-busy="${Boolean(preview.loading)}"${options.embedded ? ' aria-labelledby="overview-preview-title"' : ""}>${options.hideHeading ? "" : options.embedded ? embeddedHeading : `<header class="project-preview-heading"><${heading}>${html(labels.title)}</${heading}><span class="project-preview-subtitle" data-app-tooltip="${html(labels.subtitle)}">${html(labels.subtitle)}</span>
     <details class="project-preview-legend"><summary aria-label="${html(labels.legend)}" data-app-tooltip="${html(labels.legend)}">i</summary><div class="project-preview-hint">${html(labels.hint)}</div></details></header>`}
     <p class="error-text" data-preview-export-error role="alert" hidden></p>${content}</section>`;
 }
@@ -268,6 +278,7 @@ function updatePreviewDom(host, state, store) {
     focused.focus?.({ preventScroll: true });
   }
   const currentPage = host.querySelector?.(".project-preview-page");
+  if (currentPage?.dataset) Object.assign(currentPage.dataset, { showTelomeres: String(projectPreviewSession(preview?.key).showTelomeres), showCentromeres: String(projectPreviewSession(preview?.key).showCentromeres) });
   currentPage?.setAttribute?.("aria-busy", String(Boolean(preview?.loading)));
   const refresh = host.querySelector?.("[data-preview-refresh]");
   if (refresh) refresh.disabled = Boolean(preview?.loading);
@@ -285,6 +296,17 @@ export function applyProjectPreviewFilter(host, store, patch) {
   if (!key) return;
   setPreviewFilterState(key, patch);
   if (host) updatePreviewDom(host, store.getState(), store);
+}
+
+export function togglePreviewMarkers(host, state, button) {
+  const field = button?.dataset.previewMarkerToggle;
+  if (!Object.values(markerFields).includes(field)) return;
+  const session = projectPreviewSession(previewProjectKey(state));
+  session[field] = !session[field];
+  button.setAttribute("aria-pressed", String(session[field]));
+  button.classList?.toggle("is-active", session[field]);
+  const page = host?.querySelector?.(".project-preview-page");
+  if (page) page.dataset[field] = String(session[field]);
 }
 
 export function toggleAllProjectPreviewChromosomes(host, store) {

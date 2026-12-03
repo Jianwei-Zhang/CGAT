@@ -5,6 +5,7 @@ export function normalizeRefinementTrace(value) {
   const first = (...keys) => keys.map((key) => value[key]).find((item) => item !== undefined);
   const text = (item) => typeof item === "string" ? item.trim() : "";
   const result = {};
+  if (["prepend_tel", "append_tel"].includes(value.operation)) result.operation = value.operation;
   const parent = text(first("parentSegmentId", "parent_segment_id"));
   const edit = text(first("editId", "refinement_edit_id"));
   const mode = text(first("mode", "origin", "refinement_mode", "refinement_origin")).toLowerCase();

@@ -81,41 +81,6 @@ pub async fn list_chr_view_ctgs(
                             })
                         })
                         .collect::<Vec<_>>();
-                    let telomere_marks = item
-                        .telomere_marks
-                        .into_iter()
-                        .map(|mark| {
-                            json!({
-                                "ruleId": mark.rule_id,
-                                "motif": mark.motif,
-                                "minRepeat": mark.min_repeat,
-                                "repeatCount": mark.repeat_count,
-                                "startBp": mark.start_bp,
-                                "endBp": mark.end_bp,
-                                "strand": mark.strand,
-                                "ctgStart": mark.ctg_start,
-                                "ctgEnd": mark.ctg_end
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    let centromere_marks = item
-                        .centromere_marks
-                        .into_iter()
-                        .map(|mark| {
-                            json!({
-                                "cenId": mark.cen_id,
-                                "queryName": mark.query_name,
-                                "startBp": mark.start_bp,
-                                "endBp": mark.end_bp,
-                                "strand": mark.strand,
-                                "alignLength": mark.align_length,
-                                "identity": mark.identity,
-                                "mapq": mark.mapq,
-                                "ctgStart": mark.ctg_start,
-                                "ctgEnd": mark.ctg_end
-                            })
-                        })
-                        .collect::<Vec<_>>();
                     let mut payload = json!({
                         "assemblyCtgId": item.assembly_ctg_id,
                         "name": item.name,
@@ -131,7 +96,10 @@ pub async fn list_chr_view_ctgs(
                         "datasetName": item.dataset_name,
                         "sourceFragment": item.source_fragment
                     });
-                    if preview_only { payload["originSourceSeqId"] = json!(item.origin_source_seq_id); }
+                    if preview_only {
+                        payload["originSourceSeqId"] = json!(item.origin_source_seq_id);
+                        if !item.preview_marks.is_empty() { payload["previewMarks"] = json!(item.preview_marks); }
+                    }
                     if !preview_only {
                         payload["chrOrder"] = json!(item.chr_order);
                         payload["placementMode"] = json!(item.placement_mode);
@@ -141,8 +109,8 @@ pub async fn list_chr_view_ctgs(
                             json!(item.derived_target_dataset_name);
                         payload["hits"] = json!(hits);
                         payload["nRegions"] = json!(n_regions);
-                        payload["telomereMarks"] = json!(telomere_marks);
-                        payload["centromereMarks"] = json!(centromere_marks);
+                        payload["telomereMarks"] = json!(item.telomere_marks);
+                        payload["centromereMarks"] = json!(item.centromere_marks);
                     }
                     payload
                 })

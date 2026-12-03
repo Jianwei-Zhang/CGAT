@@ -357,12 +357,13 @@ export async function setProjectAutoPipelineDone({ workspaceRoot, projectId, don
   return setProjectAutoPipelineDoneMock({ workspaceRoot, projectId, done });
 }
 
-export async function listProjectChromosomes({ workspaceRoot, projectId }) {
+export async function listProjectChromosomes({ workspaceRoot, projectId, includeMarkerSources = false }) {
   if (isTauriRuntime()) {
-    return listProjectChromosomesTauri({ workspaceRoot, projectId });
+    return listProjectChromosomesTauri({ workspaceRoot, projectId, includeMarkerSources });
   }
   try {
     return await callDevBridge("/api/list-project-chromosomes", {
+      ...(includeMarkerSources ? { includeMarkerSources } : {}),
       workspaceRoot,
       projectId,
     });

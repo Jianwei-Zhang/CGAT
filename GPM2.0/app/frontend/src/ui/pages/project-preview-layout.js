@@ -1,3 +1,4 @@
+import { markerBarRect } from "./assembly/end-marker-projection.js";
 import { layoutProjectPreviewPath } from "./assembly/final-path-visual-layout.js";
 
 // Display-only wrappers: the cached scientific model and its local domains stay
@@ -29,6 +30,11 @@ export function layoutProjectPreviewCard(card, viewportWidth) {
   const scale = width / Math.max(1, card.domain.end - card.domain.start);
   const paths = new Map(card.paths.map(path => [path.name,
     layoutProjectPreviewPath(path.parts, width, card.domain)]));
+  for (const path of card.paths) path.parts.forEach((part, i) => {
+    if (!part.marks?.length) return;
+    const bar = paths.get(path.name)[i];
+    bar.marks = part.marks.map(m => ({ kind: m.kind, ...markerBarRect(m, part.length, bar) }));
+  });
   const contextPath = card.paths.find(path => path.parts.length);
   const contextLayouts = contextPath && paths.get(contextPath.name);
   const project = position => {
@@ -73,7 +79,26 @@ export function layoutProjectPreviewCard(card, viewportWidth) {
     end: reference.reverse ? card.refLength - patch.start : patch.end }));
   return { paths,
     reference: body(reference.start, card.refLength, refPatches, true),
-    tracks: card.tracks.map(track => track.positioned.map(item => body(item.start, item.length, item.highlights))) };
+    tracks: card.tracks.map(track => track.positioned.map(item => {
+      const bar = body(item.start, item.length, item.highlights);
+      if (item.marks?.length) {
+        // Within an adopted interval, use its enlarged (minimum-pixel) layout;
+        // interpolate unused tails instead of stretching the enlarged scale.
+        const anchors = [[0, bar.x], [item.length, bar.x + bar.width], ...bar.highlights.flatMap(h =>
+          [[h.patch.start, h.x], [h.patch.end, h.x + h.width]])].sort((a,b) => a[0]-b[0]);
+        const monotone = anchors.every((p,i) => !i || anchors[i-1][1] <= p[1]);
+        const position = bp => {
+          const j = anchors.findIndex(([n]) => n >= bp);
+          if (!monotone || j < 0) return bar.x + bp/item.length*bar.width;
+          if (!j || bp === anchors[j][0]) return anchors[j][1];
+          const [a,x] = anchors[j-1], [b,y] = anchors[j];
+          return x + (bp-a)/(b-a)*(y-x);
+        };
+        bar.marks = item.marks.map(m => ({ kind: m.kind, ...markerBarRect({start:position(m.start)-bar.x,
+          end:position(m.end)-bar.x}, bar.width || 1, bar) }));
+      }
+      return bar;
+    })) };
 }
 
 // Folded previews omit source-only negative-coordinate space, but use the
@@ -101,6 +126,7 @@ export function syncProjectPreviewCards(entries) {
     const origin = projectPreviewPathOrigin(card, width, node.dataset?.previewExpanded !== "false");
     const apply = (source, layout) => {
       place(source, layout);
+      if (layout?.marks) [...(source?.querySelectorAll("[data-preview-mark]") || [])].forEach((m,i) => place(m,layout.marks[i],layout.x));
       // Context labels were always hidden by CSS. Their complete names stay
       // in the source tooltip/model, so neither labels nor child queries are
       // needed for the overwhelmingly common unused source body.
@@ -118,7 +144,9 @@ export function syncProjectPreviewCards(entries) {
     for (const plot of node.querySelectorAll(".project-preview-final-plot")) {
       const layouts = geometry.paths.get(plot.dataset.finalPathName);
       [...plot.querySelectorAll("[data-final-path-segment]")].forEach((part, index) => {
-        place(part, layouts?.[index], origin);
+        const layout = layouts?.[index];
+        place(part, layout, origin);
+        if (layout?.marks) [...part.querySelectorAll("[data-preview-mark]")].forEach((m,i) => place(m,layout.marks[i],layout.x));
         const label = part.querySelector("[data-final-path-fit-label]");
         if (label) labels.push(label);
       });

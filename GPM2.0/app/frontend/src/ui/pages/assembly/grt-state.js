@@ -88,7 +88,7 @@ function normalizeGrtSegment(segment, index, chrName) {
     || `grt-${chrName}-${index + 1}`;
   const length = normalizePositiveInteger(source.length) || 1;
   const kind = normalizeString(source.kind).toLowerCase() || "source";
-  const refinement = normalizeRefinementTrace({ ...source, source: source.refinement_source });
+  const refinement = normalizeRefinementTrace({ ...source, ...source.refinement, source: source.refinement?.source || source.refinement_source });
   if (kind === "gap") {
     return {
       segmentId,
