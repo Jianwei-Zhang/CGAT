@@ -273,6 +273,7 @@ pub(crate) fn create_schema(conn: &Connection) -> Result<()> {
     }
     // Baseline content is shared by project views in the imported workspace.
     for (table, columns) in [
+        ("grt_backbone_axes", vec!["backbone_json"]),
         (
             "grt_package",
             vec![
@@ -298,7 +299,7 @@ pub(crate) fn create_schema(conn: &Connection) -> Result<()> {
         })?;
     }
     conn.execute(
-        "INSERT OR REPLACE INTO project_preview_schema(id, version) VALUES (1, 4)",
+        "INSERT OR REPLACE INTO project_preview_schema(id, version) VALUES (1, 5)",
         [],
     )?;
     Ok(())
@@ -398,7 +399,7 @@ fn ensure_cache_schema(conn: &Connection) -> Result<()> {
     } else {
         0
     };
-    if version == 4 {
+    if version == 5 {
         return Ok(());
     }
     if !(0..=4).contains(&version) {

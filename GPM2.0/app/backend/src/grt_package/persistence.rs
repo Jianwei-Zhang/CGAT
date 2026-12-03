@@ -38,6 +38,12 @@ pub(crate) fn persist_grt_package(
         ],
     )
     .context("failed to persist locked LGZ package recipe")?;
+    if let Some(backbone) = &package.backbone {
+        tx.execute(
+            "INSERT INTO grt_backbone_axes(package_id,backbone_json) VALUES(1,?1)",
+            [serde_json::to_string(backbone)?],
+        )?;
+    }
     if let Some(versions) = &package.project_versions {
         auto_patch::retain_package_versions(tx, versions)?;
     }

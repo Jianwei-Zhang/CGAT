@@ -13,7 +13,17 @@ pub fn initialize_grt_project_with_options(
     phased_assembly_enabled: bool,
 ) -> Result<GrtProjectInitializationSummary> {
     let recipe = load_grt_locked_recipe(project_db_path)?;
-    let description = if recipe.schema_version == GRT_REFINEMENT_SCHEMA_VERSION {
+    let baseline = if matches!(recipe.schema_version.as_str(), "6" | "7")
+        && backbone_entry::load(project_db_path)?.is_some_and(|b| b["entry"]["entry_mode"] == "C")
+    {
+        "Input backbone (LGZ repair not run)"
+    } else {
+        "LGZ"
+    };
+    let description = if matches!(
+        recipe.schema_version.as_str(),
+        GRT_REFINEMENT_SCHEMA_VERSION | "7"
+    ) {
         let path = load_grt_final_path(project_db_path)?;
         let tool = path
             .get("tool")
@@ -25,11 +35,11 @@ pub fn initialize_grt_project_with_options(
             None => "refinement outcome not recorded",
         };
         format!(
-            "LGZ + {tool}: {outcome}; locked recipe {}",
+            "{baseline} + {tool}: {outcome}; locked recipe {}",
             recipe.recipe_id
         )
     } else {
-        format!("locked LGZ recipe {}", recipe.recipe_id)
+        format!("locked {baseline} recipe {}", recipe.recipe_id)
     };
     let mut conn = open_workspace_db(project_db_path)?;
     let options = list_initializer_options_with_connection(&conn)?;

@@ -1,3 +1,4 @@
+import { previewBackbone, backboneRoles } from "../../services/backbone-entry.js";
 import { zh as shellZh, en as shellEn } from "./messages/shell.js";
 import { zh as importerZh, en as importerEn } from "./messages/importer.js";
 import { zh as workspaceZh, en as workspaceEn } from "./messages/workspace.js";
@@ -83,6 +84,11 @@ export function getMessages(stateOrLocale, domain) {
     throw new Error(`Missing i18n domain "${domain}" for locale "${getLocale(stateOrLocale)}"`);
   }
   return messages;
+}
+
+export function previewLabels(state) {
+  const base=getMessages(state,"projectPreview"), roles=backboneRoles(previewBackbone(state),getLocale(state));
+  return roles.user ? { ...base, reference:roles.working, referenceAxis:roles.working, referenceHint:roles.working } : base;
 }
 
 export function t(stateOrLocale, path, vars = {}) {

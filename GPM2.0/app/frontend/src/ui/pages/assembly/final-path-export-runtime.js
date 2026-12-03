@@ -256,6 +256,7 @@ function isDatasetFastaAvailable(datasets, datasetId) {
 }
 
 function canProjectExportFinalPathFasta(state) {
+  if (state?.assembly?.grtProjectView?.backbone?.fasta_available === false) return false;
   const currentProject = getCurrentProject(state);
   if (!currentProject) {
     return true;

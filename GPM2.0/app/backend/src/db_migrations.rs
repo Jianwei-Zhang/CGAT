@@ -100,6 +100,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "track_adopted_automatic_gaps_and_sources",
         apply: super::create_auto_adoptions,
     },
+    Migration {
+        version: 16,
+        name: "persist_backbone_axes",
+        apply: super::create_backbone_axes,
+    },
 ];
 
 fn migrate_refinement_inputs_to_v9(conn: &Connection) -> Result<()> {

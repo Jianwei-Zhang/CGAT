@@ -123,7 +123,11 @@ fn base_matches(conn: &Connection, project: i64, index: &Index, app_base: &Value
     if saved["schema"] == "cgat.refined-final-path"
         || saved.get("baseline").is_some_and(|v| v.is_object()) && saved.get("tool").is_some()
     {
-        if saved["baseline"] != index.baseline {
+        if saved["baseline"] != index.baseline
+            || backbone_entry::ORIGIN
+                .iter()
+                .any(|k| saved["backbone_admission"].get(*k) != app_base.get(*k))
+        {
             bail!("automatic patch belongs to a different LGZ baseline");
         }
     } else if &saved != app_base || index.baseline["assembly_sha256"].as_str() != Some(&sha) {
@@ -302,6 +306,12 @@ fn validate_version(
         validate_grt_delivery_package_with_progress_and_cancel(view, &mut |_, _| {}, &mut || {
             false
         })?;
+    let base = json_at(&obj(objects, &index.baseline_app_path)?)?;
+    for key in backbone_entry::ORIGIN {
+        if validated.final_path["backbone_admission"].get(key) != base.get(key) {
+            bail!("automatic variant and baseline have different backbone origins");
+        }
+    }
     validated
         .auto_effect
         .context("automatic version lacks verified per-tool outcome evidence")

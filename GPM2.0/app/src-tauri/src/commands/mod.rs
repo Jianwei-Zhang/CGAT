@@ -292,6 +292,7 @@ fn map_grt_recipe(recipe: &GrtLockedRecipe) -> Value {
     json!({
         "workflow": recipe.workflow,
         "schemaVersion": recipe.schema_version,
+        "backboneMode":recipe.backbone_mode,"referenceMode":recipe.reference_mode,
         "finalPathSchemaVersion": recipe.final_path_schema_version,
         "recipeId": recipe.recipe_id,
         "primaryDataset": recipe.primary_dataset,
@@ -859,6 +860,51 @@ mod tests {
         path
     }
 
+    #[test]
+    fn desktop_commands_reopen_direct_backbone_with_separate_axes() {
+        let temp = create_test_workspace_root();
+        for mode in ["full", "light"] {
+            let workspace = temp.join(mode);
+            let archive = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+                "../../tests/fixtures/user_backbone_v6/direct.{mode}.tar.gz"
+            ));
+            import_from_zip_with_options_and_hooks(
+                &archive,
+                &workspace,
+                ImportOptions {
+                    import_workers: Some(1),
+                    require_new_workspace: true,
+                },
+                &mut |_| {},
+                &mut || false,
+            )
+            .unwrap();
+            let initialized = initialize_project(InitializeProjectCommandRequest {
+                workspace_root: path_to_string(&workspace),
+                project_name: "Initial backbone".into(),
+                phased_assembly_enabled: false,
+            })
+            .unwrap();
+            let id = initialized["projectId"].as_i64().unwrap();
+            let view = tauri::async_runtime::block_on(get_grt_project_view(
+                path_to_string(&workspace),
+                id,
+            ))
+            .unwrap();
+            assert_eq!(view, initialized["grtProjectView"]);
+            assert_eq!(view["recipe"]["final_q_relpath"], "grt/q/q3.fa");
+            assert_eq!(
+                view["backbone"]["entry"]["target_order"],
+                json!(["z2", "A1"])
+            );
+            assert_eq!(
+                view["backbone"]["comparison"]["reference_mode"],
+                "self_backbone"
+            );
+            assert_eq!(view["backbone"]["fasta_available"], mode == "full");
+        }
+        fs::remove_dir_all(temp).unwrap();
+    }
     #[test]
     fn agp_export_commands_roundtrip_layout_only_and_paired_sources() {
         let root = create_test_workspace_root();

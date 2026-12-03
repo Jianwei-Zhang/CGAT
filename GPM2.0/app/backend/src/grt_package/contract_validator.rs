@@ -1428,6 +1428,7 @@ where
     )?;
 
     Ok(ValidatedGrtPackage {
+        backbone: None,
         tables,
         events,
         final_path,

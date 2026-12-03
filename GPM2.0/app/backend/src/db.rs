@@ -6,7 +6,7 @@ use rusqlite::Connection;
 #[path = "db_migrations.rs"]
 mod migrations;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 15;
+pub const CURRENT_SCHEMA_VERSION: i64 = 16;
 
 pub fn open_workspace_db(project_db_path: &Path) -> Result<Connection> {
     let mut conn = Connection::open(project_db_path).with_context(|| {
@@ -36,7 +36,13 @@ pub fn init_workspace_schema(conn: &Connection) -> Result<()> {
     migrations::migrate_workspace_schema(conn)
 }
 
+pub(super) fn create_backbone_axes(conn: &Connection) -> Result<()> {
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS grt_backbone_axes (package_id INTEGER PRIMARY KEY REFERENCES grt_package(id) ON DELETE CASCADE, backbone_json TEXT NOT NULL)")?;
+    Ok(())
+}
+
 pub(super) fn create_current_schema(conn: &Connection) -> Result<()> {
+    create_backbone_axes(conn)?;
     conn.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS reference_genome (

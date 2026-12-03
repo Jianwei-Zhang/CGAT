@@ -14,7 +14,7 @@ pub(super) fn is_q0_package_schema(value: &str) -> bool {
     matches!(value, GRT_Q0_SCHEMA_VERSION | GRT_CURRENT_SCHEMA_VERSION)
 }
 pub(super) fn final_q_version(value: &str) -> &'static str {
-    if value == GRT_CURRENT_SCHEMA_VERSION {
+    if matches!(value, GRT_CURRENT_SCHEMA_VERSION | "6") {
         "q3"
     } else {
         "q4"
@@ -64,6 +64,7 @@ pub(super) struct TsvTable {
 #[derive(Debug, Clone)]
 pub(crate) struct ValidatedGrtPackage {
     pub(super) tables: HashMap<&'static str, TsvTable>,
+    pub(super) backbone: Option<Value>,
     pub(super) events: Vec<Value>,
     pub(super) final_path: Value,
     pub(super) q0_artifact_sha256: String,
@@ -73,8 +74,19 @@ pub(crate) struct ValidatedGrtPackage {
     pub(super) refinement_reads: refinement_inputs::RefinementReadInputs,
 }
 
+fn legacy_backbone_mode() -> String {
+    "de_novo".into()
+}
+fn legacy_reference_mode() -> String {
+    "external".into()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrtLockedRecipe {
+    #[serde(default = "legacy_backbone_mode")]
+    pub backbone_mode: String,
+    #[serde(default = "legacy_reference_mode")]
+    pub reference_mode: String,
     pub workflow: String,
     pub schema_version: String,
     pub final_path_schema_version: String,
@@ -168,6 +180,9 @@ pub struct AutoRefinementEffect {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GrtProjectView {
+    /// Validated entry, comparison geometry, and sequence availability.
+    #[serde(default)]
+    pub backbone: Option<Value>,
     #[serde(default)]
     pub auto_refinement_effects: Vec<AutoRefinementEffect>,
     pub recipe: GrtLockedRecipe,

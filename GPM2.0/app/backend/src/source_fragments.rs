@@ -32,7 +32,7 @@ pub(crate) fn non_n_intervals(start: i64, end: i64, gaps: &[(i64, i64)]) -> Vec<
 
 pub(crate) fn source_gaps(conn: &Connection, source_id: i64) -> Result<Vec<(i64, i64)>> {
     let mut stmt = conn.prepare(
-        "SELECT start_bp, end_bp FROM source_seq_n_region WHERE source_seq_id = ?1 ORDER BY start_bp, end_bp",
+        "SELECT start_bp, end_bp FROM source_seq_n_region WHERE source_seq_id = ?1 AND (length_bp >= 100 OR NOT EXISTS (SELECT 1 FROM grt_backbone_axes)) ORDER BY start_bp, end_bp",
     )?;
     Ok(stmt
         .query_map([source_id], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -74,6 +74,9 @@ pub(crate) fn split_new_source_instances(
         .collect::<std::result::Result<Vec<_>, _>>()?;
     for (ctg_id, seq_id, source_id, start, end, orient, key, name, anchor) in rows {
         let gaps = source_gaps(conn, source_id)?;
+        if gaps.is_empty() {
+            continue;
+        }
         let mut parts = non_n_intervals(start, end, &gaps);
         if orient == "-" {
             parts.reverse();

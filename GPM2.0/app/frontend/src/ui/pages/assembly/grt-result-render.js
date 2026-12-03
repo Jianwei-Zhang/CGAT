@@ -21,7 +21,7 @@ function intervalsForEntry(plan, entry) {
     .flatMap((interval) => entry.clipSourceInterval ? [entry.clipSourceInterval(interval)].filter(Boolean) : [interval]);
 }
 
-function renderIntervalOverlay(interval, entry, escapeHtml) {
+function renderIntervalOverlay(interval, entry, escapeHtml, resultName) {
   const firstX = projectEntryPosition(entry, interval.sourceStart, interval);
   const secondX = projectEntryPosition(entry, interval.sourceEnd, interval);
   if (!Number.isFinite(firstX) || !Number.isFinite(secondX)) return "";
@@ -34,7 +34,7 @@ function renderIntervalOverlay(interval, entry, escapeHtml) {
   const rangeList = (interval.occurrences || [interval])
     .map((occurrence) => `${occurrence.sourceStart}-${occurrence.sourceEnd} (${occurrence.orientation})`)
     .join("; ");
-  const title = `${LGZ_FULL_NAME} result · ${interval.datasetName}:${interval.contigName} · ${rangeList}`;
+  const title = `${resultName} result · ${interval.datasetName}:${interval.contigName} · ${rangeList}`;
   const countMarkup = count > 1
     ? `<text class="grt-result-repeat-count" x="${(x + width / 2).toFixed(2)}" y="${(entry.y - 3).toFixed(2)}" text-anchor="middle">×${count}</text>`
     : "";
@@ -61,7 +61,7 @@ function buildEndpoint(endpoint, sourcePosition, entries) {
   return projected.find((value) => value.entry.isMirror !== true) || projected[0] || null;
 }
 
-function renderJunction(junction, entries, escapeHtml, gapLabel) {
+function renderJunction(junction, entries, escapeHtml, gapLabel, resultName) {
   const left = buildEndpoint(junction.left, junction.left.exitSourcePosition, entries);
   const right = buildEndpoint(junction.right, junction.right.entrySourcePosition, entries);
   if (!left || !right) return "";
@@ -74,7 +74,7 @@ function renderJunction(junction, entries, escapeHtml, gapLabel) {
   const gapCaption = `${gapLabel} · ${junction.gapSizeBp} bp`;
   const title = junction.kind === "gap"
     ? `${gapLabel.replace(/\bLGZ\b/g, LGZ_FULL_NAME)} · ${junction.gapSizeBp} bp`
-    : `${LGZ_FULL_NAME} result · ${junction.left.datasetName}:${junction.left.contigName} → ${junction.right.datasetName}:${junction.right.contigName}`;
+    : `${resultName} result · ${junction.left.datasetName}:${junction.left.contigName} → ${junction.right.datasetName}:${junction.right.contigName}`;
   const cssClass = junction.kind === "gap" ? " is-gap" : "";
   if (sameEntry) {
     const controlY = Math.max(3, left.entry.y - 24);
@@ -105,7 +105,7 @@ function renderJunction(junction, entries, escapeHtml, gapLabel) {
   </g>`;
 }
 
-function renderDisplayEvidence(evidence, entries, escapeHtml) {
+function renderDisplayEvidence(evidence, entries, escapeHtml, resultName) {
   const source = evidence?.source;
   const target = evidence?.target;
   if (!source || !target) return "";
@@ -134,7 +134,7 @@ function renderDisplayEvidence(evidence, entries, escapeHtml) {
   const associationText = association === "supporting_precursor"
     ? " · structural precursor"
     : "";
-  const title = `${LGZ_FULL_NAME} local evidence · ${tool === "mummer" ? "MUMmer" : "minimap2"} · ${roleLabel} · identity ${identityText}${associationText}${evidence.projectionApproximate ? " · approximate projection" : ""}`;
+  const title = `${resultName} local evidence · ${tool === "mummer" ? "MUMmer" : "minimap2"} · ${roleLabel} · identity ${identityText}${associationText}${evidence.projectionApproximate ? " · approximate projection" : ""}`;
   const points = [
     `${sourceFirst.x.toFixed(2)},${sourceY.toFixed(2)}`,
     `${sourceSecond.x.toFixed(2)},${sourceY.toFixed(2)}`,
@@ -158,6 +158,7 @@ export function buildGrtResultScene({
   layers = {},
   escapeHtml = escapeFallback,
   gapLabel = "LGZ gap",
+  resultName = LGZ_FULL_NAME,
 } = {}) {
   const allEntries = Array.isArray(entries) ? entries : [];
   const resultPathVisible = layers?.resultPath !== false;
@@ -167,7 +168,7 @@ export function buildGrtResultScene({
   );
   const evidenceMarkup = alignmentEvidenceVisible
     ? (Array.isArray(plan?.displayEvidence) ? plan.displayEvidence : [])
-      .map((evidence) => renderDisplayEvidence(evidence, allEntries, escapeHtml))
+      .map((evidence) => renderDisplayEvidence(evidence, allEntries, escapeHtml, resultName))
       .join("")
     : "";
   if ((!resultPathVisible || !visibleEntries.length) && !evidenceMarkup) {
@@ -186,14 +187,14 @@ export function buildGrtResultScene({
         ? `<rect class="grt-result-mask" x="${entry.rect.x.toFixed(2)}" y="${entry.y.toFixed(2)}" width="${entry.rect.width.toFixed(2)}" height="${entry.height.toFixed(2)}" rx="3" ry="3" pointer-events="none" />`
         : "";
       const intervalsMarkup = intervalsForEntry(plan, entry)
-        .map((interval) => renderIntervalOverlay(interval, entry, escapeHtml))
+        .map((interval) => renderIntervalOverlay(interval, entry, escapeHtml, resultName))
         .join("");
       overlaysByKey.set(entry.key, `${maskMarkup}${intervalsMarkup}`);
     });
   }
   const pathJunctionMarkup = resultPathVisible
     ? (Array.isArray(plan?.junctions) ? plan.junctions : [])
-      .map((junction) => renderJunction(junction, visibleEntries, escapeHtml, gapLabel))
+      .map((junction) => renderJunction(junction, visibleEntries, escapeHtml, gapLabel, resultName))
       .join("")
     : "";
   const junctionMarkup = pathJunctionMarkup;

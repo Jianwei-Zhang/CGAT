@@ -17,6 +17,8 @@ fn imports_shared_fixture_and_round_trips_recipe_final_path_and_trace_links() {
 
     let (outcome, _) = crate::importer::import_from_extracted_bundle(&bundle_root).unwrap();
     let recipe = load_grt_locked_recipe(&outcome.project_db_path).unwrap();
+    assert_eq!(recipe.backbone_mode, "de_novo");
+    assert_eq!(recipe.reference_mode, "external");
     assert_eq!(recipe.recipe_id, "recipe-test");
     assert_eq!(recipe.primary_dataset, "primary");
     assert_eq!(recipe.support_datasets, vec!["support"]);

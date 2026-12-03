@@ -39,7 +39,7 @@ pub(super) fn populate_source_fragments(
     let mut gaps: HashMap<i64, Vec<(i64, i64)>> = HashMap::new();
     for chunk in sources.chunks(400) {
         let sql = format!(
-            "SELECT source_seq_id,start_bp,end_bp FROM source_seq_n_region WHERE source_seq_id IN ({}) ORDER BY source_seq_id,start_bp,end_bp",
+            "SELECT source_seq_id,start_bp,end_bp FROM source_seq_n_region WHERE source_seq_id IN ({}) AND (length_bp>=100 OR NOT EXISTS (SELECT 1 FROM grt_backbone_axes)) ORDER BY source_seq_id,start_bp,end_bp",
             vec!["?"; chunk.len()].join(",")
         );
         let mut stmt = conn.prepare(&sql)?;

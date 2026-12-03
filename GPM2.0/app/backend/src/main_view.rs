@@ -910,7 +910,7 @@ fn load_chr_view_n_region_rows(
              JOIN source_seq_n_region nr ON nr.source_seq_id = ss.id
              WHERE c.id = ?1
                AND c.project_id = ?2
-               AND s.hidden = 0
+               AND s.hidden = 0 AND (nr.length_bp >=100 OR NOT EXISTS (SELECT 1 FROM grt_backbone_axes))
              ORDER BY nr.source_seq_id, nr.start_bp, nr.end_bp",
         )
         .context("failed to prepare chr view n region query")?;
@@ -1258,7 +1258,7 @@ fn load_n_regions_by_source_seq_id(
             .prepare(
                 "SELECT source_seq_id, start_bp, end_bp
                  FROM source_seq_n_region
-                 WHERE source_seq_id = ?1
+                 WHERE source_seq_id = ?1 AND (length_bp>=100 OR NOT EXISTS (SELECT 1 FROM grt_backbone_axes))
                  ORDER BY start_bp, end_bp",
             )
             .context("failed to prepare source seq n region query")?;

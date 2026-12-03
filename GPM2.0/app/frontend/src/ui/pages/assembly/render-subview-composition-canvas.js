@@ -564,7 +564,8 @@ export function renderSubviewCompositionAlignmentCard({
     entries: grtEntries,
     layers: grtResult.context?.subviewLayers,
     escapeHtml,
-    gapLabel: i18n.grtResult.gapLabel,
+    resultName: i18n.grtResult.resultName,
+      gapLabel: i18n.grtResult.gapLabel,
   });
   const bands = sortAlignmentBands([
     ...buildEvidenceBands(layout, subview?.pairwiseEvidence, prefs),

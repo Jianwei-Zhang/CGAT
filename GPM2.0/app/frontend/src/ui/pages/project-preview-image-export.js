@@ -1,8 +1,8 @@
+import { previewLabels } from "../i18n/index.js";
 import { markerColors, markerFields } from "./assembly/end-marker-projection.js";
 import { projectPreviewSession } from "./project-preview-session.js";
 import { pickSaveFilePath } from "../../services/backend-api.js";
 import { writeFinalPathExportBinaryFile } from "../../services/workflow-api.js";
-import { getMessages } from "../i18n/index.js";
 import { formatProjectPreviewBp as bp, readProjectPreviewImageStyle } from "./project-preview-presentation.js";
 import { projectPreviewDisplayCards, layoutProjectPreviewCard } from "./project-preview-layout.js";
 import { resolveFinalPathSegmentDisplayName } from "./assembly/final-path-state.js";
@@ -50,7 +50,7 @@ export function buildProjectPreviewSvgSnapshot(state, { width = 1440, style = re
   highlightAdopted = true } = {}) {
   if (!canExportPreviewImage(state)) throw new Error("Preview is not ready");
   const visibility = projectPreviewSession(previewProjectKey(state));
-  const labels = getMessages(state, "projectPreview");
+  const labels = previewLabels(state);
   // Keep the measured on-screen plot width, including minimum-pixel parts.
   // Only require enough room for the label column and a nonempty plot.
   width = Math.round(Math.max(2 * (style.padding + 21) + style.labelWidth + style.columnGap + 1, Number(width) || 1440));
@@ -207,7 +207,7 @@ export async function exportProjectPreviewImage(host, store, format, deps = {}) 
       filters: [{ name: format.toUpperCase(), extensions: [format] }] }, state);
     if (!targetPath || !current()) return false;
     const extension = /\.([^./\\]+)$/.exec(targetPath)?.[1]?.toLowerCase();
-    if (extension && extension !== format) throw new Error(getMessages(state, "projectPreview").exportExtensionMismatch.replace("{ext}", format));
+    if (extension && extension !== format) throw new Error(previewLabels(state).exportExtensionMismatch.replace("{ext}", format));
     if (!extension) targetPath += `.${format}`;
     const snapshot = captureProjectPreviewImage(host, state);
     let bytesBase64;
@@ -223,7 +223,7 @@ export async function exportProjectPreviewImage(host, store, format, deps = {}) 
   } catch (error) {
     if (current()) {
       const node = host.querySelector?.("[data-preview-export-error]");
-      if (node) { node.textContent = getMessages(state, "projectPreview").exportFailed.replace("{message}", String(error?.message || error)); node.hidden = false; }
+      if (node) { node.textContent = previewLabels(state).exportFailed.replace("{message}", String(error?.message || error)); node.hidden = false; }
     }
     return false;
   } finally {

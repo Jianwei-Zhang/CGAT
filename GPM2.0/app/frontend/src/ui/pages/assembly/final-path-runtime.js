@@ -14,7 +14,7 @@ import {
   resolveCurrentFinalPathChrName,
   resolveFinalPathSegmentDisplayName,
 } from "./final-path-state.js";
-import { tAssembly } from "./i18n.js";
+import { getAssemblyI18n, tAssembly } from "./i18n.js";
 import {
   buildFinalPathTrackViewportKey,
   normalizeViewportScrollState,
@@ -568,7 +568,7 @@ export async function restoreFinalPathFromGrtBaseline(host, store, payload = {},
   }
   const confirm = typeof deps.confirm === "function" ? deps.confirm : () => true;
   const confirmed = await confirm(
-    tAssembly(state, "runtime.finalPathGrtBaselineConfirm", { chrName }),
+    getAssemblyI18n(state).runtime.finalPathGrtBaselineConfirm.replace("{chrName}", () => chrName),
     { host, store, confirmationKey: "restore-final-path-baseline" },
   );
   if (!confirmed) {

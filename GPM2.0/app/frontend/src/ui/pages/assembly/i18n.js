@@ -1,3 +1,4 @@
+import { assemblyBackboneLabels } from "../../../services/backbone-entry.js";
 import { getLocale, getMessages, t } from "../../i18n/index.js";
 
 export const assemblyLabelsZh = getMessages("zh", "assembly");
@@ -14,7 +15,8 @@ export function getAssemblyLocale(state) {
 }
 
 export function getAssemblyI18n(state) {
-  return getMessages(getAssemblyLocale(state), "assembly");
+  const locale = getAssemblyLocale(state);
+  return assemblyBackboneLabels(getMessages(locale, "assembly"), state?.assembly?.grtProjectView?.backbone, locale);
 }
 
 export function tAssembly(stateOrLocale, path, vars = {}) {

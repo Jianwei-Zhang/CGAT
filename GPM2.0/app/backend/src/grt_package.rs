@@ -25,6 +25,7 @@ use crate::project_initializer::{
 };
 
 mod auto_patch;
+mod backbone_entry;
 mod contract_validator;
 mod delivery_validator;
 mod domain_validation;

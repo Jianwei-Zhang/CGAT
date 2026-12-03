@@ -2474,3 +2474,16 @@ test("Home export button uses a text-fitting horizontal layout like Import and O
     assert.match(rule, /white-space: nowrap;/);
   }
 });
+
+
+test("Light user-backbone Overview separates axes and uses intake order even for numeric chromosome names", () => {
+  const state = createState(); state.locale = "en";
+  const pe = state.projectExport, order = ["Chr10", "Chr02"], original = pe.finalPathByChr.Chr01;
+  pe.finalPathByChr = Object.fromEntries([...order].reverse().map(chrName => [chrName, {...original, chrName}]));
+  pe.chromosomes = [...order].reverse().map(chrName => ({chrName}));
+  pe.grtProjectView = {recipe:{schemaVersion:"6"}, backbone:{entry:{backbone_mode:"user_supplied",entry_mode:"C",reference_mode:"external",comparison:{label:"external comparison"},target_order:order},comparison:{target_records:[],views:[]},fasta_available:false}};
+  const html = renderProjectExportPage(state);
+  assert.match(html,/Input backbone \(LGZ repair not run\)/); assert.match(html,/External comparison reference/);
+  assert.match(html,/data-project-export-action="agp"/); assert.doesNotMatch(html,/data-project-export-action="fasta"|\.components\.fa/);
+  assert.deepEqual(__test.getFinalPathPreviewEntries(state).map(row=>row.chrName),order);
+});

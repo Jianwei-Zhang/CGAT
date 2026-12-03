@@ -2,7 +2,7 @@ import { previewSemanticSignature, previewMutationStamp } from "../../services/p
 import { normalizeFinalPathByChr } from "./assembly/final-path-state.js";
 import { previewProjectKey, previewSourceRange } from "./project-preview-state.js";
 
-export const PREVIEW_MODEL_VERSION = 10;
+export const PREVIEW_MODEL_VERSION = 11;
 const sessions = new WeakMap();
 const domEntries = new Map();
 const DOM = Symbol("previewDom");
@@ -96,7 +96,7 @@ export function persistentPreviewPayload(inputs, savedPaths, cards, retainedDepe
   // source/path descriptors are semantic material, never stored screen widths.
   const compact = JSON.parse(JSON.stringify(cards, (key, value) =>
     ["ctg", "items"].includes(key) ? undefined : value));
-  return { modelVersion: PREVIEW_MODEL_VERSION, chromosomes: inputs.chromosomes,
+  return { modelVersion: PREVIEW_MODEL_VERSION, backbone: inputs.backbone ?? null, chromosomes: inputs.chromosomes,
     savedPathSignatures: pathSignatures(savedPaths), pathParents: previewPathParents(inputs),
     paletteKey: previewPaletteKey(inputs, savedPaths), cards: compact, dependencies };
 }

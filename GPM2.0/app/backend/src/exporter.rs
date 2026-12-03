@@ -325,6 +325,11 @@ fn plan_final_path_agp(
     qualified: bool,
 ) -> Result<(String, AgpComponentInventory)> {
     validate_project_exists(conn, project_id)?;
+    // User axes and ordinary donors can legitimately reuse a chromosome ID.
+    let qualified = qualified
+        || conn.query_row("SELECT EXISTS(SELECT 1 FROM grt_backbone_axes)", [], |r| {
+            r.get::<_, bool>(0)
+        })?;
     if records.is_empty() {
         bail!("at least one final-path AGP record is required");
     }
@@ -610,6 +615,7 @@ fn export_chr_fasta_with_connection(
 
     let source_sequences = load_required_source_sequences(conn, &ctgs)?;
     let (chr_groups, unplaced_ctgs) = split_ctgs_by_placement(ctgs);
+    let chr_groups = ordered_groups(conn, chr_groups)?;
     let mut records = Vec::<(String, String)>::new();
     for (chr_name, chr_ctgs) in chr_groups {
         let merged_chunks = merge_ctg_chunks_for_chr(&chr_ctgs, &source_sequences)?;
@@ -1126,6 +1132,7 @@ fn export_chr_agp_with_connection(
     }
     let source_sequences = load_required_source_sequences(conn, &ctgs)?;
     let (chr_groups, unplaced_ctgs) = split_ctgs_by_placement(ctgs);
+    let chr_groups = ordered_groups(conn, chr_groups)?;
 
     let mut lines = vec!["##agp-version 2.0".to_string()];
     let mut object_count = 0_i64;
@@ -1738,6 +1745,19 @@ fn chunks_to_agp_rows(object_name: &str, chunks: &[CtgChunk]) -> Vec<String> {
     rows
 }
 
+fn ordered_groups(
+    conn: &Connection,
+    groups: BTreeMap<String, Vec<CtgExportModel>>,
+) -> Result<Vec<(String, Vec<CtgExportModel>)>> {
+    let mut groups: Vec<_> = groups.into_iter().collect();
+    let raw:Option<String>=conn.query_row("SELECT json_extract(backbone_json, '$.entry.target_order') FROM grt_backbone_axes WHERE package_id=1",[],|r|r.get(0)).optional()?;
+    if let Some(raw) = raw {
+        let order: Vec<String> = serde_json::from_str(&raw)?;
+        let positions: HashMap<_, _> = order.into_iter().enumerate().map(|(i, n)| (n, i)).collect();
+        groups.sort_by_key(|(n, _)| positions.get(n).copied().unwrap_or(usize::MAX));
+    }
+    Ok(groups)
+}
 fn split_ctgs_by_placement(
     ctgs: Vec<CtgExportModel>,
 ) -> (BTreeMap<String, Vec<CtgExportModel>>, Vec<CtgExportModel>) {

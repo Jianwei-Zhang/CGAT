@@ -1839,6 +1839,7 @@ function renderSubviewAlignmentCard(
       entries: grtResultEntries,
       layers: grtResult.context.subviewLayers,
       escapeHtml,
+      resultName: i18n.grtResult.resultName,
       gapLabel: i18n.grtResult.gapLabel,
     })
     : { hasVisibleResult: false, hasVisibleJunction: false, overlaysByKey: new Map(), junctionMarkup: "", evidenceMarkup: "" };
@@ -3073,6 +3074,7 @@ function renderSubviewTrackPairAlignmentCard(
       entries: grtResultEntries,
       layers: grtResult.context.subviewLayers,
       escapeHtml,
+      resultName: i18n.grtResult.resultName,
       gapLabel: i18n.grtResult.gapLabel,
     })
     : { hasVisibleResult: false, hasVisibleJunction: false, overlaysByKey: new Map(), junctionMarkup: "", evidenceMarkup: "" };

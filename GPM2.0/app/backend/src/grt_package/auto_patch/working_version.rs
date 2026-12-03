@@ -98,7 +98,7 @@ pub fn preview_project_refinement_version(
             .as_str()
             .filter(|s| is_hash(s))
             .context("missing version record digest")?;
-        chromosomes.push(json!({"chr":name,"bp":bp,"segments":parts.len(),"gapSegments":parts.iter().filter(|r|r["kind"]=="gap").count(),"sha256":digest}));
+        chromosomes.push(json!({"chr":name,"bp":bp,"segments":parts.len(),"gapSegments":parts.iter().filter(|r|r["kind"]=="gap" && (m["package_version"]!="7" || r["length"].as_u64().is_some_and(|n|n>=100))).count(),"sha256":digest}));
     }
     let mut q=tx.prepare("SELECT disposition,COUNT(*) FROM project_auto_gap_review WHERE project_id=?1 AND tool=?2 AND light_manifest=?3 GROUP BY disposition ORDER BY disposition")?;
     let decisions = q
@@ -106,7 +106,19 @@ pub fn preview_project_refinement_version(
             Ok((r.get::<_, String>(0)?, r.get::<_, usize>(1)?))
         })?
         .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
-    Ok(
-        json!({"tool":tool,"versionId":key,"runId":v.run_id,"chromosomes":chromosomes,"decisions":decisions}),
-    )
+    let mut preview = json!({"tool":tool,"versionId":key,"runId":v.run_id,"chromosomes":chromosomes,"decisions":decisions});
+    if m["package_version"] == "7" {
+        let files = &m["files"];
+        let read = |name: &str| {
+            bound_json(
+                &tx,
+                files[name]
+                    .as_str()
+                    .context("missing version backbone object")?,
+                MAX_OBJECT,
+            )
+        };
+        preview["backbone"] = json!({"entry":read("metadata/backbone_entry.json")?,"comparison":read("metadata/backbone_comparison.json")?});
+    }
+    Ok(preview)
 }

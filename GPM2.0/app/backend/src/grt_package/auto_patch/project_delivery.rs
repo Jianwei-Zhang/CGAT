@@ -20,6 +20,9 @@ struct Manifest {
     omitted_sequences: Vec<String>,
     #[serde(default)]
     reference_sources_sha256: Option<String>,
+    backbone_entry: Option<Value>,
+    backbone_mode: Option<String>,
+    reference_mode: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +106,12 @@ pub(in crate::grt_package) fn validate_project_versions<C: FnMut() -> bool>(
         bail!("project index checksum mismatch");
     }
     let m: Manifest = serde_json::from_slice(&bytes)?;
+    if m.backbone_entry.as_ref() != app.get("backbone_entry")
+        || m.backbone_mode.as_deref() != app["backbone_mode"].as_str()
+        || m.reference_mode.as_deref() != app["reference_mode"].as_str()
+    {
+        bail!("project index backbone origin differs from App manifest");
+    }
     let ref_name = "metadata/project_reference_sources.json";
     let mut references: BTreeMap<String, String> = BTreeMap::new();
     if let Some(expected) = &m.reference_sources_sha256 {
