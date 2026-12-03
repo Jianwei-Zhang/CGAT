@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 
-def group_memory(group, proc='/proc'):
+def group_memory(group, proc='/proc', *, membership=None):
     """RSS/HWM in bytes of this supervisor's direct native child, or unknown.
 
     Use only the registered session leader's child list, never a node-wide PID
@@ -37,6 +37,17 @@ def group_memory(group, proc='/proc'):
                 sizes = {k: int(v) * 1024 for k, v, unit in
                          (line.split() for line in status if line.startswith((b'VmRSS:', b'VmHWM:')))
                          if unit == b'kB'}
+            if membership is not None:
+                with os.fdopen(os.open('cgroup', os.O_RDONLY, dir_fd=fd)) as cg:
+                    if not any((not c or 'memory' in c.split(',')) and m == membership
+                               for _, c, m in (line.rstrip().split(':', 2) for line in cg)):
+                        return None
+                with os.fdopen(os.open('smaps_rollup', os.O_RDONLY, dir_fd=fd), 'rb') as roll:
+                    mem = {k: int(v)*1024 for k,v,u in (row.split() for row in roll if
+                           row.startswith((b'Rss:', b'Anonymous:', b'Private_Dirty:', b'Private_Clean:'))) if u == b'kB'}
+                # Lower bound on the intersection: anonymous AND private resident.
+                private = max(0, mem[b'Private_Dirty:'] + mem[b'Private_Clean:'] + mem[b'Anonymous:'] - mem[b'Rss:'])
+                return sizes[b'VmRSS:'], sizes[b'VmHWM:'], private
             return sizes[b'VmRSS:'], sizes[b'VmHWM:']
         finally:
             os.close(fd)

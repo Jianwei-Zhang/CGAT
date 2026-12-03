@@ -16,7 +16,8 @@ except ModuleNotFoundError:  # Imported through server.tools.
     from ..run_resources import execution_threads
 
 from .repair_common import *
-from . import job_headroom, mummer_rss
+from . import job_headroom, mummer_rss, mummer_attempt, mummer_controller
+from contextlib import ExitStack, contextmanager
 from .mummer import active_group_observer
 from threading import Condition, Timer
 from queue import Queue
@@ -125,10 +126,27 @@ class MummerExecution:
             return self.pool.submit(self.recovery.run, 'partition', fn, *args)
         return self.pool.submit(fn, *args)
 
-    def submit_part(self, index, query_bp, fn, *args):
+    def submit_part(self, index, query_bp, fn, *args, kind=None, query_digest=None, tools=None):
         if self.gate is None:
             return self.submit(fn, *args)
         size = self.gate.sizes[index - 1]
+        if isinstance(self.gate, mummer_controller.Controller):
+            recipe = {"tools": {n: command_identity(v) for n,v in tools.items()},
+                      "parameters": lgz_mummer_parameters(1)}
+            payload = {"raw_alignment_version": 1, "target_sha256": self.inputs[index].sha256,
+                       "query_sha256": query_digest, **recipe}
+            if kind == "screen": payload["screen_version"] = 1
+            key = json_hash(payload)
+            io_budget = 0
+            if self.gate.mode == 'adaptive':
+                cache = 'raw_mummer_screen' if kind == 'screen' else 'raw_mummer'
+                directory = workspace_join(args[0], f'grt/cache/step12/{cache}/v1', key)
+                try:
+                    io_budget = max(512 << 20, 128 * (directory / 'result.coords').stat().st_size)
+                except OSError:
+                    pass  # No hit hint. The builder still validates under the key lock.
+            return self.gate.submit_task(size, query_bp, fn, args, key,
+                                         (kind, json_hash(recipe), query_digest, size.bit_length()), io_budget)
         return self.gate.submit(size, query_bp, fn, args)
 
     def cache_lock(self, directory: Path):
@@ -785,6 +803,25 @@ class MemoryGate:
                 self.dispatch()
 
 
+def configured_gate(pool, capacity, sizes, sample, cancel, stack):
+    mode = os.environ.get("GPM_MUMMER_GATE_MODE", "legacy")
+    gate = MemoryGate(pool, capacity, sizes, sample)
+    if mode == "legacy": return gate
+    if mode not in {"shadow", "adaptive"}: raise ValueError("invalid GPM_MUMMER_GATE_MODE")
+    grant = (sample.own, sample.own_source, sample.limit)
+    fast = mummer_controller.bounded_read(lambda: job_headroom.fast_job_sample(grant))
+    if mode == "adaptive" and (not fast or not mummer_attempt.capable()):
+        print("LGZ MUMmer adaptive unavailable: no verified job cgroup/lease; using legacy", flush=True)
+        return gate
+    if mode == "shadow" and not fast and sample.limit and sample.own is not None:
+        # Advisory-only scheduler snapshot. Never used for admission or signals.
+        fast = job_headroom.FastSample(time.monotonic(), sample.limit, sample.own,
+                                      sample.bound or 0, sample.host or 0, 0, "audit-only")
+    controller = mummer_controller.Controller(gate, cancel, mode, grant, fast, _job_reserve(sample.limit or 0))
+    stack.callback(controller.close)
+    return controller
+
+
 class RecoveringAdmission:
     """Only used after an unknown first sample. Waiting callers share one retry clock."""
     def __init__(self, admit):
@@ -946,6 +983,27 @@ def complete_raw_mummer_cache(
 
 
 
+@contextmanager
+def _attempt_key(execution, cache_dir):
+    with execution.cache_lock(cache_dir) if execution is not None else nullcontext():
+        try:
+            yield
+        except mummer_attempt.PreemptedForMemory:
+            # The supervisor proved all descendants gone; log/output FDs are closed.
+            try:
+                mummer_attempt.current.get().cleanup()
+            except BaseException:
+                execution.cancel_event.set()
+                raise
+            raise
+        except mummer_attempt.NeedsNativePermit:
+            raise
+        except BaseException:
+            if mummer_attempt.current.get() is not None:
+                execution.cancel_event.set()
+            raise
+
+
 def cached_mummer_partition(
     server_dir: Path, temporary: Path, stage: str, chromosome: str,
     index: int, total: int, partition: list[tuple[str, str]],
@@ -962,7 +1020,7 @@ def cached_mummer_partition(
         server_dir, partition, query_sha256, tools, prepared_input
     )
     cache_parent = cache_dir.parent
-    with execution.cache_lock(cache_dir) if execution is not None else nullcontext():
+    with _attempt_key(execution, cache_dir):
         if cancel_event.is_set():
             fail("MUMmer partition cancelled")
         if valid_mummer_cache(cache_dir, fingerprint, names):
@@ -971,8 +1029,7 @@ def cached_mummer_partition(
             elapsed = time.monotonic() - started
             print(f"LGZ {stage} MUMmer {chromosome} {index}/{total}: CACHE_HIT ({elapsed:.2f}s)", flush=True)
             return cache_dir, True, elapsed
-        work = temporary / label
-        work.mkdir()
+        work = mummer_attempt.scratch(temporary, label)
         target_path = prepared_input.path if prepared_input is not None else work / "target.fa"
         if prepared_input is None:
             target_path.write_bytes(target_payload)
@@ -1024,6 +1081,8 @@ def cached_mummer_partition(
             if path.name not in names:
                 path.unlink()
         (work / "cache.json").write_text(json.dumps(checkpoint, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        attempt = mummer_attempt.current.get()
+        if attempt: attempt.commit()
         cache_parent.mkdir(parents=True, exist_ok=True)
         if cache_dir.exists():
             shutil.rmtree(cache_dir)
@@ -1066,7 +1125,7 @@ def cached_mummer_screen_partition(
     cache_parent = workspace_join(server_dir, "grt/cache/step12/raw_mummer_screen/v1")
     cache_dir = cache_parent / fingerprint
     names = ["result.coords", *MUMMER_LOG_NAMES]
-    with execution.cache_lock(cache_dir) if execution is not None else nullcontext():
+    with _attempt_key(execution, cache_dir):
         if cancel_event.is_set():
             fail("MUMmer screen partition cancelled")
         if valid_mummer_cache(cache_dir, fingerprint, names):
@@ -1079,8 +1138,7 @@ def cached_mummer_screen_partition(
                 flush=True,
             )
             return cache_dir, True, elapsed, rows
-        work = temporary / label
-        work.mkdir()
+        work = mummer_attempt.scratch(temporary, label)
         target_path = prepared_input.path if prepared_input is not None else work / "target.fa"
         if prepared_input is None:
             target_path.write_bytes(target_payload)
@@ -1169,6 +1227,8 @@ def cached_mummer_screen_partition(
         (work / "cache.json").write_text(
             json.dumps(checkpoint, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
+        attempt = mummer_attempt.current.get()
+        if attempt: attempt.commit()
         cache_parent.mkdir(parents=True, exist_ok=True)
         if cache_dir.exists():
             shutil.rmtree(cache_dir)
@@ -1223,7 +1283,7 @@ def screen_mummer_partitions(
     query_digest = sha256_bytes(query_payload)
     try:
         futures = {
-            (partial(execution.submit_part, index, query_bp) if execution else pool.submit)(
+            (partial(execution.submit_part, index, query_bp, kind="screen", query_digest=query_digest, tools=tools) if execution else pool.submit)(
                 cached_mummer_screen_partition,
                 server_dir,
                 screen_root,
@@ -1249,6 +1309,9 @@ def screen_mummer_partitions(
         cancel_event.set()
         for future in futures:
             future.cancel()
+        if execution and isinstance(execution.gate, mummer_controller.Controller):
+            for future in futures:
+                if not future.cancelled(): future.exception()
         raise
     finally:
         if execution is None:
@@ -1504,7 +1567,7 @@ def cached_mummer_chromosome(
             futures = {}
             try:
                 futures = {
-                    (partial(execution.submit_part, index, len(q_sequence)) if execution else pool.submit)(
+                    (partial(execution.submit_part, index, len(q_sequence), kind="full", query_digest=query_sha256, tools=tools) if execution else pool.submit)(
                         cached_mummer_partition, server_dir, temporary, stage, chromosome,
                         index, len(target_partitions), target_partitions[index - 1], query_sha256,
                         len(q_sequence), target_kind, members_by_record, donor_lengths,
@@ -1524,6 +1587,9 @@ def cached_mummer_chromosome(
                 cancel_event.set()
                 for future in futures:
                     future.cancel()
+                if execution and isinstance(execution.gate, mummer_controller.Controller):
+                    for future in futures:
+                        if not future.cancelled(): future.exception()
                 raise
             finally:
                 if execution is None:
@@ -1728,9 +1794,10 @@ def collect_mummer(
         cancel_event = Event()
         # Separate coordinators never execute nucmer. Only this shared pool does;
         # screen and full-query jobs together cannot exceed the global budget.
-        with ThreadPoolExecutor(max_workers=capacity) as pool:
+        with ThreadPoolExecutor(max_workers=capacity) as pool, ExitStack() as stack:
+            gate = configured_gate(pool, capacity, sizes, sample, cancel_event, stack)
             execution = MummerExecution(donor_records, target_partitions, manifest,
-                                        inputs, pool, workers, cancel_event, gate=MemoryGate(pool, capacity, sizes, sample))
+                                        inputs, pool, workers, cancel_event, gate=gate)
             if stage == 'step1' and mummer_scope == 'full' and len(target_partitions) > 1:
                 reserve = max(512 * 1024**2, 32 * max(sizes) + 4 * query_size)
                 collect_full_chromosomes(chromosome_order, align, execution,
