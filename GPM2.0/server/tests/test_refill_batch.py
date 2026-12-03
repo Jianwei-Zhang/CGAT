@@ -238,7 +238,7 @@ class RealRefillContextTests(unittest.TestCase):
                     loaded_donor_records=donors)
                 directory = root / label / "refill/round1"
                 count = json.loads((directory / "batch/provenance.json").read_bytes())["query_count"]
-                return count, (directory / "result.paf").read_bytes(), candidates, rejections
+                return count, (directory / "result.paf").read_bytes(), candidates, list(rejections)
             cold = run("all", "cold", records)
             run("partial", "seed", {"chrA": records["chrA"]})
             partial = run("partial", "resumed", records)

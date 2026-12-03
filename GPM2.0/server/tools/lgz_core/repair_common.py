@@ -189,8 +189,11 @@ def reject_candidates_spanning_other_gaps(
     candidates: list[dict[str, object]],
     gaps: list[dict[str, object]],
     rejections: list[dict[str, object]] | None = None,
+    *, emit=None,
 ) -> None:
     """Keep one accepted edit tied to exactly one auditable gap object."""
+    if rejections is not None:
+        emit = rejections.append
     gaps_by_chr: dict[str, list[dict[str, object]]] = defaultdict(list)
     for gap in gaps:
         gaps_by_chr[str(gap["chr"])].append(gap)
@@ -215,8 +218,8 @@ def reject_candidates_spanning_other_gaps(
             continue
         candidate["outcome"] = "rejected"
         candidate["reason"] = f"target_interval_spans_other_gap:{other_gap['object_id']}"
-        if rejections is not None:
-            rejections.append(
+        if emit is not None:
+            emit(
                 {
                     "stage": candidate["stage"],
                     "chr": candidate["chr"],
@@ -363,14 +366,12 @@ def arbitrate(
     )
 
 
-def candidate_table_rows(candidates: list[dict[str, object]]) -> list[dict[str, object]]:
-    rows: list[dict[str, object]] = []
+def candidate_table_rows(candidates: Iterable[dict[str, object]]) -> Iterable[dict[str, object]]:
     for candidate in candidates:
         row = {field: candidate.get(field, "") for field in CANDIDATE_FIELDS}
         row["identity"] = f"{float(candidate['identity']):.9f}"
         row["validation_passed"] = str(bool(candidate.get("validation_passed", False))).lower()
-        rows.append(row)
-    return rows
+        yield row
 
 
 def consumed_intervals(

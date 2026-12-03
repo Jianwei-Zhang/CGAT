@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from itertools import chain
+
 try:
     from workspace_layout import workspace_join
 except ModuleNotFoundError:
@@ -165,6 +167,7 @@ def run_refill_alignment(
     threads: int,
     *,
     loaded_donor_records: dict[str, str] | None = None,
+    rejection_table: RejectionTable | None = None,
     round_name: str = "round1",
     max_fill_length: int = REFILL_MAX_LENGTH,
     execution_profile: str = DEFAULT_EXECUTION_PROFILE,
@@ -172,7 +175,7 @@ def run_refill_alignment(
     list[dict[str, object]],
     list[dict[str, object]],
     dict[str, dict[str, str]],
-    list[dict[str, object]],
+    Iterable[dict[str, object]],
 ]:
     working_q_version = f"q1_corrected_{round_name}"
     flank_records, gaps, query_map = build_flanks(
@@ -186,7 +189,9 @@ def run_refill_alignment(
             "status": "skipped", "reason": reason, "gaps": len(gaps), "queries": len(flank_records),
         }) + "\n", encoding="utf-8")
         print(f"LGZ step2 refill {round_name}: skipped ({reason}, gaps={len(gaps)})", flush=True)
-        return gaps, [], {}, []
+        return gaps, [], {}, rejection_table if rejection_table is not None else []
+    if rejection_table is None:
+        rejection_table = RejectionTable(REJECTION_FIELDS, round_dir / "rejections.tsv")
     donor_records = (loaded_donor_records if loaded_donor_records is not None else
                      dict(read_fasta_allow_empty(workspace_join(server_dir, donor_set["fasta_relpath"]))))
     members_by_record = {row["fasta_record_name"]: row for row in donor_members}
@@ -262,7 +267,7 @@ def run_refill_alignment(
     write_fasta(round_dir / "flanks.fa", flank_records)
     candidates, rejections = build_candidates(
         "step2", paf_rows, gaps, members_by_record, donor_records,
-        max_fill_length=max_fill_length,
+        max_fill_length=max_fill_length, rejection_table=rejection_table, defer_fills=True,
     )
     for candidate in candidates:
         candidate.update(
@@ -279,19 +284,7 @@ def run_refill_alignment(
                 "final_path_segment_id": "",
             }
         )
-    normalized_rejections = [
-        {
-            "stage": row["stage"],
-            "chr": row["chr"],
-            "object_id": row["object_id"],
-            "candidate_id": "",
-            "left_line": row["left_paf_line"],
-            "right_line": row["right_paf_line"],
-            "reason": row["reason"],
-        }
-        for row in rejections
-    ]
-    return gaps, candidates, artifact_identities, normalized_rejections
+    return gaps, candidates, artifact_identities, rejections
 
 
 
@@ -1012,7 +1005,9 @@ def run_step2(
             [(chromosome, corrected_records[chromosome]) for chromosome in chromosome_order],
         )
         internal_q_rows = q_rows_for_paths("q1_corrected", chromosome_order, corrected_paths)
-        corrected_gaps, refill_candidates, refill_artifacts, refill_rejections = run_refill_alignment(
+        # Write directly to the disk-backed, unpublished stage directory, never TMPDIR.
+        rejection_table = RejectionTable(REJECTION_FIELDS, temporary / "refill_rejections.tsv")
+        corrected_gaps, refill_candidates, refill_artifacts, _ = run_refill_alignment(
             server_dir,
             temporary,
             artifact_relpath,
@@ -1026,16 +1021,14 @@ def run_step2(
             threads,
             round_name="round1",
             loaded_donor_records=donor_records,
+            rejection_table=rejection_table,
             max_fill_length=refill_max_length,
             execution_profile=execution_profile,
         )
         attach_gap_origins(corrected_gaps, gap_origins)
         annotate_gap_path_origins(corrected_paths, corrected_gaps)
-        reject_candidates_spanning_other_gaps(
-            refill_candidates,
-            corrected_gaps,
-            refill_rejections,
-        )
+        with rejection_table.append_late() as emit:
+            reject_candidates_spanning_other_gaps(refill_candidates, corrected_gaps, emit=emit)
         annotate_candidate_fragments(
             refill_candidates, donor_members, fragment_rows
         )
@@ -1044,6 +1037,9 @@ def run_step2(
             [*consumed, *accepted_correction_intervals],
             source_guard=authorization.frame(corrected_paths, donor_set["donor_set_id"], "q1_corrected"),
         )
+        for candidate in refill_candidates:
+            if candidate["outcome"] == "accepted":
+                materialize_fill(candidate, donor_records)
         refill_evidence = stage_evidence_rows(
             "step2",
             "q1",
@@ -1124,7 +1120,7 @@ def run_step2(
             round2_gaps,
             round2_candidates,
             round2_artifacts,
-            round2_rejections,
+            _,
         ) = run_refill_alignment(
             server_dir,
             temporary,
@@ -1139,6 +1135,7 @@ def run_step2(
             threads,
             round_name="round2",
             loaded_donor_records=donor_records,
+            rejection_table=rejection_table,
             max_fill_length=refill_max_length,
             execution_profile=execution_profile,
         )
@@ -1147,11 +1144,8 @@ def run_step2(
             round2_gaps,
             gaps,
         )
-        reject_candidates_spanning_other_gaps(
-            round2_candidates,
-            round2_gaps,
-            round2_rejections,
-        )
+        with rejection_table.append_late() as emit:
+            reject_candidates_spanning_other_gaps(round2_candidates, round2_gaps, emit=emit)
         annotate_candidate_fragments(
             round2_candidates, donor_members, fragment_rows
         )
@@ -1172,6 +1166,9 @@ def run_step2(
             [*consumed, *accepted_correction_intervals, *round1_consumed],
             source_guard=authorization.frame(filter_paths_result, donor_set["donor_set_id"], "q1_corrected_filtered"),
         )
+        for candidate in round2_candidates:
+            if candidate["outcome"] == "accepted":
+                materialize_fill(candidate, donor_records)
         round2_evidence = stage_evidence_rows(
             "step2",
             "q1",
@@ -1357,7 +1354,7 @@ def run_step2(
         write_tsv(
             temporary / "refill_candidates.tsv",
             CANDIDATE_FIELDS,
-            candidate_table_rows([*refill_candidates, *round2_candidates]),
+            candidate_table_rows(chain(refill_candidates, round2_candidates)),
         )
         write_tsv(
             temporary / "refill_round1_candidates.tsv",
@@ -1368,11 +1365,6 @@ def run_step2(
             temporary / "refill_round2_candidates.tsv",
             CANDIDATE_FIELDS,
             candidate_table_rows(round2_candidates),
-        )
-        write_tsv(
-            temporary / "refill_rejections.tsv",
-            REJECTION_FIELDS,
-            [*refill_rejections, *round2_rejections],
         )
         write_tsv(temporary / "q_segments.tsv", Q_SEGMENT_FIELDS, q_rows)
         attach_authorizations(evidence_rows, [*correction_candidates, *refill_candidates, *round2_candidates])
