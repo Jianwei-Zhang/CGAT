@@ -101,7 +101,71 @@ pub fn initialize_grt_project_with_options(
         let tx = conn.transaction()?;
         tx.execute("INSERT INTO project_auto_version(project_id,tool,light_manifest,descriptor_json,baseline_json,effect_json)
             SELECT ?1,tool,light_manifest,descriptor_json,baseline_json,effect_json FROM package_auto_version WHERE package_id=1", [project_id])?;
-        auto_patch::apply_package_gaps(&tx, project_id)?;
+        let pkg_v2_gen: Option<String> = tx
+            .query_row(
+                "SELECT generation FROM package_ref_generation WHERE package_id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(gen_sha) = pkg_v2_gen {
+            let desc_raw: String = tx.query_row(
+                "SELECT descriptor_json FROM ref_generation WHERE generation = ?1",
+                [&gen_sha],
+                |r| r.get(0),
+            )?;
+            let desc: Value = serde_json::from_str(&desc_raw)?;
+            // Determine which declared sequence objects are actually present in project_auto_version_object
+            // (Full package has all of them; Light package intentionally omits them).
+            let mut hydrated_shas = Vec::new();
+            let mut all_declared_seqs = std::collections::BTreeSet::new();
+            if let Some(gmap) = desc["gap_variants"].as_object() {
+                for v in gmap.values() {
+                    for s in v["accepted_sequence_objects"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(h) = s.as_str() {
+                            all_declared_seqs.insert(h.to_owned());
+                        }
+                    }
+                }
+            }
+            if let Some(tmap) = desc["tel_versions"].as_object() {
+                for v in tmap.values() {
+                    for s in v["accepted_sequence_objects"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(h) = s.as_str() {
+                            all_declared_seqs.insert(h.to_owned());
+                        }
+                    }
+                }
+            }
+            for sha in all_declared_seqs {
+                let present: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM project_auto_version_object WHERE sha256 = ?1)",
+                    [&sha],
+                    |r| r.get(0),
+                )?;
+                if present {
+                    hydrated_shas.push(sha);
+                }
+            }
+            crate::refinement_election::bind_and_elect_project_auto_v2(
+                &tx,
+                project_id,
+                &gen_sha,
+                &desc,
+                &hydrated_shas,
+                true,
+            )?;
+        } else {
+            auto_patch::apply_package_gaps(&tx, project_id)?;
+        }
         tx.commit()?;
         set_project_auto_pipeline_done_with_connection(&mut conn, project_id, true)?;
         Ok((assembly, materialized_source_card_count))

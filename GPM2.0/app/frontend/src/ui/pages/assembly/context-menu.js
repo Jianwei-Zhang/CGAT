@@ -26,6 +26,8 @@ import {
 } from "./subview-state.js";
 import {
   MANUAL_REFINEMENT_GAP_TOOLS,
+  MANUAL_REFINEMENT_TEL_TOOLS,
+  MANUAL_REFINEMENT_TEL_TOOL_LABELS,
   MANUAL_REFINEMENT_TOOL_LABELS,
   hasManualRefinementJob,
   resolveManualRefinementGapCandidate,
@@ -947,25 +949,38 @@ export function buildAssemblyContextMenuItems({
         const manualTerminalSides = resolveManualRefinementTerminalSides(finalPathEntry, segmentId);
         manualTerminalSides.forEach((side) => {
           const kind = side === "right" ? "tel_right" : "tel_left";
-          const queued = hasManualRefinementJob(manualLoci, {
-            chr: effectiveChrName,
-            kind,
-            segmentId,
-          });
-          const baseLabel = side === "right"
-            ? (isEn ? "DEGAP TelSeeker (Right Telomere)" : "DEGAP TelSeeker（右端粒）")
-            : (isEn ? "DEGAP TelSeeker (Left Telomere)" : "DEGAP TelSeeker（左端粒）");
+          const parentLabel = side === "right"
+            ? (isEn ? "Add Right Telomere Refinement Task" : "添加右端粒精修任务")
+            : (isEn ? "Add Left Telomere Refinement Task" : "添加左端粒精修任务");
           items.push({
-            label: queued ? `✓ ${baseLabel}` : baseLabel,
-            disabled: queued,
-            title: queued ? (isEn ? "Already queued" : "已在任务列表中") : "",
-            run: async () => {
-              await contextMenuActions.registerManualRefinementLocus(host, store, {
-                chrName: effectiveChrName,
+            label: parentLabel,
+            children: MANUAL_REFINEMENT_TEL_TOOLS.map((tool) => {
+              const toolLabel = MANUAL_REFINEMENT_TEL_TOOL_LABELS[tool] || MANUAL_REFINEMENT_TOOL_LABELS[tool] || tool;
+              const queued = hasManualRefinementJob(manualLoci, {
+                chr: effectiveChrName,
                 kind,
                 segmentId,
+                tool,
               });
-            },
+              return {
+                label: queued ? `✓ ${toolLabel}` : toolLabel,
+                keepOpen: true,
+                toggleable: true,
+                selected: queued,
+                selectedLabel: `✓ ${toolLabel}`,
+                unselectedLabel: toolLabel,
+                selectedTitle: isEn ? "Click again to cancel" : "再次点击可取消",
+                unselectedTitle: "",
+                title: queued ? (isEn ? "Click again to cancel" : "再次点击可取消") : "",
+                run: async () => await contextMenuActions.registerManualRefinementLocus(host, store, {
+                  chrName: effectiveChrName,
+                  kind,
+                  segmentId,
+                  tool,
+                  toggle: true,
+                }),
+              };
+            }),
           });
         });
       }

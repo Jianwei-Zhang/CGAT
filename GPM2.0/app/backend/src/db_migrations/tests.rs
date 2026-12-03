@@ -644,3 +644,73 @@ fn version_seven_database_adds_task_storage_without_rewriting_existing_records()
     );
     Ok(())
 }
+
+#[test]
+fn version_sixteen_database_migrates_additively_to_seventeen_without_mutating_legacy_rows()
+-> Result<()> {
+    let conn = Connection::open_in_memory()?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    create_current_schema(&conn)?;
+    for table in [
+        "project_ref_hydrated",
+        "project_ref_event",
+        "project_ref_revision",
+        "project_ref_slot",
+        "project_ref_mask",
+        "ref_candidate",
+        "project_ref_scope",
+        "package_ref_generation",
+        "ref_generation",
+    ] {
+        conn.execute_batch(&format!("DROP TABLE IF EXISTS {table};"))?;
+    }
+    conn.execute_batch(
+        "INSERT INTO reference_genome(id, name, species_name, assembly_label, fasta_path, fai_path)
+             VALUES (1, 'ref', 'sp', 'lbl', '/r.fa', '/r.fa.fai');
+         INSERT INTO dataset(id, name, assembler, fasta_path, fai_path)
+             VALUES (1, 'ds', 'asm', '/d.fa', '/d.fa.fai');
+         INSERT INTO project(id, name, version, reference_genome_id, primary_dataset_id, created_at)
+             VALUES (7, 'LegacyP', 1, 1, 1, '2026-01-01');
+         INSERT INTO project_auto_gap_plan(project_id, plan_sha256)
+             VALUES (7, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');",
+    )?;
+    set_user_version(&conn, 16)?;
+    super::migrate_workspace_schema(&conn)?;
+    assert_eq!(user_version(&conn)?, 17);
+    for table in [
+        "ref_generation",
+        "package_ref_generation",
+        "project_ref_scope",
+        "ref_candidate",
+        "project_ref_mask",
+        "project_ref_slot",
+        "project_ref_revision",
+        "project_ref_event",
+        "project_ref_hydrated",
+    ] {
+        assert!(table_exists(&conn, table)?, "missing table {table}");
+    }
+    assert_eq!(
+        conn.query_row(
+            "SELECT revision FROM project_ref_revision WHERE project_id = 7",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        0
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT plan_sha256 FROM project_auto_gap_plan WHERE project_id = 7",
+            [],
+            |r| r.get::<_, String>(0)
+        )?,
+        "a".repeat(64)
+    );
+    // Repeated open is idempotent and future version rejects cleanly.
+    super::migrate_workspace_schema(&conn)?;
+    assert_eq!(user_version(&conn)?, 17);
+    set_user_version(&conn, 18)?;
+    let err = super::migrate_workspace_schema(&conn).unwrap_err();
+    assert!(err.to_string().contains(FUTURE_VERSION_ERROR), "{err:#}");
+    Ok(())
+}

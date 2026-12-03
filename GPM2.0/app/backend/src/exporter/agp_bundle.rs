@@ -226,7 +226,7 @@ fn write_components(
         }
     }
     for (sha, records) in automatic {
-        let object = crate::grt_package::load_auto_records(conn, sha)?;
+        let object = crate::grt_package::load_auto_records_for_project(conn, project, sha)?;
         for (name, targets) in records {
             emit(
                 out,

@@ -19,6 +19,8 @@ pub mod project_initializer;
 pub mod project_preview_cache;
 mod reference_geometry;
 pub mod reference_segments;
+pub mod refinement_election;
+pub mod refinement_policy;
 pub mod runtime_persistence;
 mod source_fragments;
 pub mod workspace;

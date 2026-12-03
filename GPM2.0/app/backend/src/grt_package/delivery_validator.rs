@@ -216,9 +216,13 @@ where
         )
     })?;
     // The outer manifest (not the baseline path/recipe) selects the project protocol.
-    // Older Apps reject this workflow rather than importing just one result.
-    let expected_workflow = if manifest_object.contains_key("project_delivery") {
-        "gpm_grt_app_project_v1"
+    // Older Apps reject v2 workflow rather than silently importing only Gap.
+    let expected_workflow = if let Some(pd) = manifest_object.get("project_delivery") {
+        if pd.get("schema_version").and_then(Value::as_u64) == Some(2) {
+            "gpm_grt_app_project_v2"
+        } else {
+            "gpm_grt_app_project_v1"
+        }
     } else {
         GRT_APP_WORKFLOW
     };

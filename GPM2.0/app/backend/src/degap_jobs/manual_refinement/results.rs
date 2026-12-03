@@ -8,6 +8,7 @@ use zip::ZipArchive;
 
 const RESULTS_SCHEMA: &str = "cgat.app-refinement-results.v1";
 const SNAPSHOT_RESULTS: &str = "cgat.app-refinement-results.v2";
+const RESULTS_V3: &str = "cgat.app-refinement-results.v3";
 const RESULTS_MANIFEST: &str = "refinement_results.json";
 const MAX_RECEIPT: u64 = MAX_MANIFEST as u64 + 1024;
 
@@ -15,6 +16,8 @@ const MAX_RECEIPT: u64 = MAX_MANIFEST as u64 + 1024;
 #[serde(deny_unknown_fields)]
 struct ResultManifest {
     schema: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    policy_id: Option<String>,
     batch_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     assembly: Option<AssemblyReturn>,
@@ -33,10 +36,14 @@ struct AssemblyReturn {
 #[serde(deny_unknown_fields)]
 pub struct ResultRow {
     pub locus_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
     pub tool: String,
     pub status: ResultStatus,
     pub reason: Option<String>,
     pub patch: Option<ResultPatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tel_evidence: Option<Value>,
     pub version: Option<String>,
     pub revision: Option<String>,
     pub attempt_id: Option<String>,
@@ -77,6 +84,7 @@ pub enum PatchOperation {
 
 pub struct ValidatedRefinementResults {
     pub batch_sha256: String,
+    pub policy_id: Option<String>,
     /// The locally recorded export, never a task definition supplied by the results ZIP.
     pub export: Value,
     pub results: Vec<ResultRow>,
@@ -135,7 +143,7 @@ pub(super) fn registered_export_receipt(
     if saved["project_id"].as_i64() != Some(project_id)
         || saved["batch_sha256"] != batch
         || !(export["schema"] == SCHEMA
-            || export["schema"] == SNAPSHOT_TASKS
+            || (export["schema"] == SNAPSHOT_TASKS || export["schema"] == TASKS_V3)
                 && export["snapshot_sha256"].as_str().is_some_and(is_sha))
         || hex_sha(&serde_json::to_vec(export)?) != batch
     {
@@ -157,9 +165,18 @@ fn all_ns_digest(length: u64) -> String {
 pub(super) fn check_patch_binding(
     row: &ResultRow,
     locus: &Value,
+    is_v3: bool,
     n_digests: &mut HashMap<u64, String>,
 ) -> Result<()> {
     let kind: LocusKind = serde_json::from_value(locus["kind"].clone())?;
+    if is_v3 {
+        let expected_family = if kind == LocusKind::Gap { "gap" } else { "tel" };
+        if let Some(fam) = row.family.as_deref()
+            && fam != expected_family
+        {
+            bail!("refinement result row family does not match locus kind");
+        }
+    }
     let expected_operation = match (kind, row.status) {
         (LocusKind::Gap, ResultStatus::Closed | ResultStatus::Partial) => {
             Some(PatchOperation::ReplaceGap)
@@ -176,7 +193,12 @@ pub(super) fn check_patch_binding(
         (Some(patch), Some(operation)) if patch.operation == operation => patch,
         _ => bail!("refinement status and patch operation do not agree"),
     };
-    if patch.path != format!("patches/{}.{}.seq", row.locus_id, row.tool)
+    let expected_path = if is_v3 {
+        format!("patches/{}.seq", patch.sha256)
+    } else {
+        format!("patches/{}.{}.seq", row.locus_id, row.tool)
+    };
+    if patch.path != expected_path
         || patch.length > MAX_GAP_BP as u64
         || patch.original_length == 0
         || !is_sha(&patch.sha256)
@@ -283,16 +305,38 @@ pub fn validate_manual_refinement_results(
         serde_json::from_slice(&read_bounded(entry, MAX_MANIFEST as u64)?)?
     };
     let batch = manifest.batch_sha256;
-    if !matches!(manifest.schema.as_str(), RESULTS_SCHEMA | SNAPSHOT_RESULTS) || !is_sha(&batch) {
+    if !matches!(
+        manifest.schema.as_str(),
+        RESULTS_SCHEMA | SNAPSHOT_RESULTS | RESULTS_V3
+    ) || !is_sha(&batch)
+    {
         bail!("invalid refinement result schema or batch identity");
     }
     let export = registered_export(workspace, project_id, &batch)?;
-    if (export["schema"] == SNAPSHOT_TASKS) != (manifest.schema == SNAPSHOT_RESULTS)
-        || (manifest.schema == SNAPSHOT_RESULTS) != manifest.assembly.is_some()
-    {
+    let is_v3 = manifest.schema == RESULTS_V3;
+    let schema_pair_ok = (export["schema"] == SCHEMA
+        && manifest.schema == RESULTS_SCHEMA
+        && manifest.assembly.is_none())
+        || (export["schema"] == SNAPSHOT_TASKS
+            && manifest.schema == SNAPSHOT_RESULTS
+            && manifest.assembly.is_some())
+        || (export["schema"] == TASKS_V3 && is_v3 && manifest.assembly.is_some());
+    if !schema_pair_ok {
         bail!("manual return does not match the exported snapshot protocol");
     }
+    if is_v3 {
+        let Some(policy_id) = manifest.policy_id.as_deref() else {
+            bail!("v3 manual return is missing policy_id");
+        };
+        if export["policy_id"].as_str() != Some(policy_id) {
+            bail!("v3 manual return policy_id differs from exported batch");
+        }
+        // Validate policy exists in shared refinement-policy.json.
+        crate::refinement_policy::policy_order("gap", policy_id)?;
+        crate::refinement_policy::policy_order("tel", policy_id)?;
+    }
     let mut expected = HashMap::new();
+    let mut locus_by_id = HashMap::new();
     for locus in export["loci"]
         .as_array()
         .context("invalid refinement export loci")?
@@ -301,10 +345,21 @@ pub fn validate_manual_refinement_results(
         if !is_sha(id) {
             bail!("invalid refinement locus identity in export receipt");
         }
+        locus_by_id.insert(id, locus);
+        let allowed_tools: Vec<String> = if is_v3 {
+            let family = if locus["kind"] == "gap" { "gap" } else { "tel" };
+            let pid = manifest
+                .policy_id
+                .as_deref()
+                .unwrap_or(crate::refinement_policy::DEFAULT_POLICY_ID);
+            crate::refinement_policy::policy_order(family, pid)?.to_vec()
+        } else {
+            TOOLS.iter().map(|t| (*t).to_owned()).collect()
+        };
         for tool in locus["tools"].as_array().context("missing export tools")? {
             let tool = tool
                 .as_str()
-                .filter(|t| TOOLS.contains(t))
+                .filter(|t| allowed_tools.iter().any(|a| a == t))
                 .context("unknown export tool")?;
             if expected.insert((id, tool), locus).is_some() {
                 bail!("duplicate refinement task in export receipt");
@@ -315,16 +370,24 @@ pub fn validate_manual_refinement_results(
         bail!("result rows must match the complete set of exported locus and tool pairs");
     }
     let mut paths = HashSet::from([RESULTS_MANIFEST]);
+    let mut shared_patch_sha: HashMap<&str, &str> = HashMap::new();
     let mut n_digests = HashMap::new();
     for row in &manifest.results {
         let locus = expected
             .remove(&(row.locus_id.as_str(), row.tool.as_str()))
             .context("unexpected or duplicate locus and tool pair in refinement results")?;
-        check_patch_binding(row, locus, &mut n_digests)?;
-        if let Some(patch) = &row.patch
-            && !paths.insert(&patch.path)
-        {
-            bail!("duplicate refinement patch path");
+        check_patch_binding(row, locus, is_v3, &mut n_digests)?;
+        if let Some(patch) = &row.patch {
+            if is_v3 {
+                if let Some(prev_sha) = shared_patch_sha.insert(&patch.path, &patch.sha256)
+                    && prev_sha != patch.sha256
+                {
+                    bail!("conflicting patch digests for shared archive path");
+                }
+                paths.insert(&patch.path);
+            } else if !paths.insert(&patch.path) {
+                bail!("duplicate refinement patch path");
+            }
         }
     }
     for i in 0..zip.len() {
@@ -353,14 +416,32 @@ pub fn validate_manual_refinement_results(
         for locus in export["loci"].as_array().context("missing exported loci")? {
             chosen.insert(field(locus, "id")?.to_owned(), None::<String>);
         }
+        let policy_id = manifest
+            .policy_id
+            .as_deref()
+            .unwrap_or(crate::refinement_policy::DEFAULT_POLICY_ID);
         for row in &manifest.results {
             if !matches!(row.status, ResultStatus::Closed | ResultStatus::Extended) {
                 continue;
             }
+            let locus = locus_by_id
+                .get(row.locus_id.as_str())
+                .copied()
+                .context("unknown manual locus")?;
             let best = chosen
                 .get_mut(&row.locus_id)
                 .context("unknown manual locus")?;
-            let priority = |tool: &str| TOOLS.iter().position(|&t| t == tool).unwrap_or(usize::MAX);
+            let priority = |tool: &str| -> usize {
+                if is_v3 {
+                    let family = if locus["kind"] == "gap" { "gap" } else { "tel" };
+                    crate::refinement_policy::policy_order(family, policy_id)
+                        .ok()
+                        .and_then(|ord| ord.iter().position(|t| t == tool))
+                        .unwrap_or(usize::MAX)
+                } else {
+                    TOOLS.iter().position(|&t| t == tool).unwrap_or(usize::MAX)
+                }
+            };
             if best
                 .as_ref()
                 .is_none_or(|t| priority(&row.tool) < priority(t))
@@ -379,6 +460,7 @@ pub fn validate_manual_refinement_results(
     }
     Ok(ValidatedRefinementResults {
         batch_sha256: batch,
+        policy_id: manifest.policy_id,
         export,
         results: manifest.results,
         zip,

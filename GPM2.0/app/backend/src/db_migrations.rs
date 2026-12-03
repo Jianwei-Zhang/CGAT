@@ -105,6 +105,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "persist_backbone_axes",
         apply: super::create_backbone_axes,
     },
+    Migration {
+        version: 17,
+        name: "add_unified_refinement_generations_and_slots",
+        apply: super::create_unified_refinement_tables,
+    },
 ];
 
 fn migrate_refinement_inputs_to_v9(conn: &Connection) -> Result<()> {

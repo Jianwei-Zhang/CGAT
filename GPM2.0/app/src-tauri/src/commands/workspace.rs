@@ -400,6 +400,68 @@ pub async fn preview_project_refinement_version(
 }
 
 #[tauri::command]
+#[allow(non_snake_case)]
+pub async fn list_project_refinement_scopes(
+    workspaceRoot: String,
+    projectId: i64,
+) -> CommandResult<Value> {
+    run_blocking_command("list_project_refinement_scopes", move || {
+        gpm_next_backend::refinement_election::list_project_refinement_scopes(
+            Path::new(&workspaceRoot),
+            projectId,
+        )
+        .map_err(format_error)
+    })
+    .await
+}
+
+#[tauri::command]
+#[allow(non_snake_case)]
+pub async fn preview_refinement_selection(
+    workspaceRoot: String,
+    projectId: i64,
+    request: Value,
+) -> CommandResult<Value> {
+    run_blocking_command("preview_refinement_selection", move || {
+        let req: gpm_next_backend::refinement_election::SelectionPreviewRequest =
+            serde_json::from_value(request)
+                .context("invalid refinement selection preview request")
+                .map_err(format_error)?;
+        let preview = gpm_next_backend::refinement_election::preview_refinement_selection(
+            Path::new(&workspaceRoot),
+            projectId,
+            &req,
+        )
+        .map_err(format_error)?;
+        serde_json::to_value(preview).map_err(|e| format_error(anyhow::Error::from(e)))
+    })
+    .await
+}
+
+#[tauri::command]
+#[allow(non_snake_case)]
+pub async fn commit_refinement_selection(
+    workspaceRoot: String,
+    projectId: i64,
+    request: Value,
+) -> CommandResult<Value> {
+    run_blocking_command("commit_refinement_selection", move || {
+        let req: gpm_next_backend::refinement_election::SelectionCommitRequest =
+            serde_json::from_value(request)
+                .context("invalid refinement selection commit request")
+                .map_err(format_error)?;
+        let committed = gpm_next_backend::refinement_election::commit_refinement_selection(
+            Path::new(&workspaceRoot),
+            projectId,
+            &req,
+        )
+        .map_err(format_error)?;
+        serde_json::to_value(committed).map_err(|e| format_error(anyhow::Error::from(e)))
+    })
+    .await
+}
+
+#[tauri::command]
 pub fn update_project(request: UpdateProjectCommandRequest) -> CommandResult<Value> {
     let UpdateProjectCommandRequest {
         workspace_root,

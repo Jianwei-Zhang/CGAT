@@ -6,25 +6,37 @@ import {
 
 export const MANUAL_REFINEMENT_GAP_TOOLS = Object.freeze([
   "degap",
-  "lrgapcloser",
   "tgsgapcloser",
   "quartet",
+  "lrgapcloser",
 ]);
 
 export const MANUAL_REFINEMENT_TOOL_LABELS = Object.freeze({
   degap: "DEGAP",
-  lrgapcloser: "LR_Gapcloser",
   tgsgapcloser: "TGS-GapCloser",
   quartet: "quarTeT",
+  lrgapcloser: "LR_Gapcloser",
+  teloclip: "Teloclip",
+  telocomp: "Telocomp",
 });
 
-export const MANUAL_REFINEMENT_TEL_TOOLS = Object.freeze(["degap"]);
+export const MANUAL_REFINEMENT_TEL_TOOLS = Object.freeze([
+  "degap",
+  "teloclip",
+  "telocomp",
+]);
+
+export const MANUAL_REFINEMENT_TEL_TOOL_LABELS = Object.freeze({
+  degap: "DEGAP TelSeeker",
+  teloclip: "Teloclip",
+  telocomp: "Telocomp",
+});
 
 export const MANUAL_REFINEMENT_SETTINGS_TABS = Object.freeze([
   "degap",
-  "lrgapcloser",
   "tgsgapcloser",
   "quartet",
+  "lrgapcloser",
   "reads",
 ]);
 
@@ -228,11 +240,19 @@ export function normalizeManualRefinementMotif(value) {
   return upper && /^[ACGT]+$/.test(upper) ? upper : "";
 }
 
-// Older drafts used a scalar tool; the current task keeps the entire selection.
+function canonicalizeManualTool(tool, kind = "gap") {
+  const normalized = normalizeString(tool).toLowerCase();
+  if (kind !== "gap" && normalized === "telseeker") {
+    return "degap";
+  }
+  return normalized;
+}
+
+// Older drafts used a scalar tool; the current task keeps the entire selection in policy v2 order.
 export function normalizeManualRefinementTools(value, kind = "gap") {
-  if (kind !== "gap") return ["degap"];
-  const values = (Array.isArray(value) ? value : [value]).map((v) => normalizeString(v).toLowerCase());
-  const tools = MANUAL_REFINEMENT_GAP_TOOLS.filter((tool) => values.includes(tool));
+  const allowed = kind === "gap" ? MANUAL_REFINEMENT_GAP_TOOLS : MANUAL_REFINEMENT_TEL_TOOLS;
+  const values = (Array.isArray(value) ? value : [value]).map((v) => canonicalizeManualTool(v, kind));
+  const tools = allowed.filter((tool) => values.includes(tool));
   return tools.length ? tools : ["degap"];
 }
 
@@ -289,7 +309,7 @@ export function countManualRefinementJobs(loci) {
     if (!normalized) {
       return total;
     }
-    return total + (normalized.kind === "gap" ? normalized.tools.length : 1);
+    return total + normalized.tools.length;
   }, 0);
 }
 
@@ -304,11 +324,56 @@ export function hasManualRefinementJob(loci, { chr, kind, segmentId, segment_id,
   if (!matched) {
     return false;
   }
-  if (matched.kind !== "gap") {
-    return true;
-  }
-  const normalizedTool = normalizeString(tool).toLowerCase();
+  const normalizedTool = canonicalizeManualTool(tool, matched.kind);
   return matched.tools.includes(normalizedTool);
+}
+
+export function addManualRefinementTelTool(loci, candidate, tool = "degap") {
+  const list = (Array.isArray(loci) ? loci : []).map(normalizeManualRefinementLocus).filter(Boolean);
+  const normalizedCandidate = normalizeManualRefinementLocus(candidate);
+  const canonical = canonicalizeManualTool(tool, "tel");
+  const requestedTool = MANUAL_REFINEMENT_TEL_TOOLS.includes(canonical) ? canonical : "degap";
+  if (!normalizedCandidate || normalizedCandidate.kind === "gap") {
+    return { loci: list, added: false, duplicate: false, tool: requestedTool };
+  }
+  const existingIndex = list.findIndex((item) => item.locusKey === normalizedCandidate.locusKey);
+  if (existingIndex >= 0) {
+    const existing = list[existingIndex];
+    if (existing.tools.includes(requestedTool)) {
+      return { loci: list, added: false, duplicate: true, tool: requestedTool };
+    }
+    const nextTools = normalizeManualRefinementTools([...existing.tools, requestedTool], existing.kind);
+    const next = list.map((item, idx) => (
+      idx === existingIndex
+        ? normalizeManualRefinementLocus({ ...item, label: item.label || normalizedCandidate.label, tools: nextTools })
+        : item
+    ));
+    return { loci: next, added: true, duplicate: false, tool: requestedTool };
+  }
+  const nextLocus = normalizeManualRefinementLocus({
+    ...normalizedCandidate,
+    tool: requestedTool,
+    tools: [requestedTool],
+  });
+  return { loci: [...list, nextLocus], added: true, duplicate: false, tool: requestedTool };
+}
+
+export function removeManualRefinementTelTool(loci, locusKey, tool) {
+  const normalizedKey = normalizeString(locusKey);
+  const normalizedTool = canonicalizeManualTool(tool, "tel");
+  const list = (Array.isArray(loci) ? loci : []).map(normalizeManualRefinementLocus).filter(Boolean);
+  const next = [];
+  for (const item of list) {
+    if (item.locusKey !== normalizedKey || item.kind === "gap") {
+      next.push(item);
+      continue;
+    }
+    const remaining = item.tools.filter((id) => id !== normalizedTool);
+    if (remaining.length > 0) {
+      next.push(normalizeManualRefinementLocus({ ...item, tools: remaining }));
+    }
+  }
+  return next;
 }
 
 export function addManualRefinementGapTool(loci, candidate, tool = "degap") {
@@ -557,7 +622,7 @@ export function resolveManualRefinementGapCandidate(finalPathEntry, segmentId, t
   });
 }
 
-export function resolveManualRefinementTelCandidate(finalPathEntry, segmentId, side) {
+export function resolveManualRefinementTelCandidate(finalPathEntry, segmentId, side, tool = "degap") {
   const chr = normalizeString(finalPathEntry?.chrName);
   const targetId = normalizeString(segmentId);
   const segments = Array.isArray(finalPathEntry?.segments) ? finalPathEntry.segments : [];
@@ -572,12 +637,15 @@ export function resolveManualRefinementTelCandidate(finalPathEntry, segmentId, s
     return null;
   }
   const ctgName = resolveFinalPathSegmentDisplayName(endpoint) || endpointId;
+  const canonical = canonicalizeManualTool(tool, "tel");
+  const requestedTool = MANUAL_REFINEMENT_TEL_TOOLS.includes(canonical) ? canonical : "degap";
   return normalizeManualRefinementLocus({
     chr,
     kind: normalizedSide === "left" ? "tel_left" : "tel_right",
     segmentId: targetId,
     label: ctgName,
-    tool: "degap",
+    tool: requestedTool,
+    tools: [requestedTool],
     motif: "",
   });
 }

@@ -36,7 +36,7 @@ mod q0_provenance;
 mod read_model;
 mod refined_delivery;
 pub use auto_patch::{import_auto_patch_if_recognized, preview_project_refinement_version};
-pub(crate) use auto_patch::{load_auto_records, lookup_auto_source};
+pub(crate) use auto_patch::{load_auto_records_for_project, lookup_auto_source};
 mod refined_source_evidence;
 mod refinement_inputs;
 mod trace_queries;

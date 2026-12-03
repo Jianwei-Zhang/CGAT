@@ -840,7 +840,7 @@ fn build_final_path_fasta_records(
     );
     let mut source_sequences = load_source_sequences_by_ids(conn, &required_source_ids)?;
     for (sha, requested) in auto_inputs {
-        let seqs = crate::grt_package::load_auto_records(conn, &sha)?;
+        let seqs = crate::grt_package::load_auto_records_for_project(conn, project_id, &sha)?;
         for (id, name, len) in requested {
             let seq = seqs
                 .get(&name)

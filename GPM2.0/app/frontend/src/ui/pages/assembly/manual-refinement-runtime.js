@@ -12,14 +12,18 @@ import {
   DEFAULT_MANUAL_REFINEMENT_TOOL_PARAMS,
   MANUAL_REFINEMENT_GAP_TOOLS,
   MANUAL_REFINEMENT_SETTINGS_TABS,
+  MANUAL_REFINEMENT_TEL_TOOLS,
+  MANUAL_REFINEMENT_TEL_TOOL_LABELS,
   MANUAL_REFINEMENT_TOOL_LABELS,
   addManualRefinementGapTool,
+  addManualRefinementTelTool,
   buildManualRefinementExportBaseName,
   buildManualRefinementExportRequest,
   extractFileName,
   normalizeManualRefinementState,
   normalizeManualRefinementToolParams,
   removeManualRefinementGapTool,
+  removeManualRefinementTelTool,
   resolveManualRefinementGapCandidate,
   resolveManualRefinementTelCandidate,
 } from "./manual-refinement-state.js";
@@ -210,9 +214,9 @@ export function registerManualRefinementLocus(host, store, payload = {}, deps = 
   if (kind === "gap") {
     candidate = resolveManualRefinementGapCandidate(finalPathEntry, segmentId, requestedTool);
   } else if (kind === "tel_left") {
-    candidate = resolveManualRefinementTelCandidate(finalPathEntry, segmentId, "left");
+    candidate = resolveManualRefinementTelCandidate(finalPathEntry, segmentId, "left", requestedTool);
   } else if (kind === "tel_right") {
-    candidate = resolveManualRefinementTelCandidate(finalPathEntry, segmentId, "right");
+    candidate = resolveManualRefinementTelCandidate(finalPathEntry, segmentId, "right", requestedTool);
   }
 
   if (!candidate) {
@@ -261,15 +265,17 @@ export function registerManualRefinementLocus(host, store, payload = {}, deps = 
     return toggle ? { queued: true, action: "added" } : true;
   }
 
+  const telResult = addManualRefinementTelTool(current.loci, candidate, requestedTool);
+  const telToolLabel = MANUAL_REFINEMENT_TEL_TOOL_LABELS[telResult.tool] || MANUAL_REFINEMENT_TOOL_LABELS[telResult.tool] || telResult.tool;
   const telLabel = candidate.kind === "tel_right"
-    ? (isEn ? "right telomere" : "右端粒")
-    : (isEn ? "left telomere" : "左端粒");
-  const exists = current.loci.some((item) => item.locusKey === candidate.locusKey);
-  if (exists) {
+    ? (isEn ? `right telomere (${telToolLabel})` : `右端粒 · ${telToolLabel}`)
+    : (isEn ? `left telomere (${telToolLabel})` : `左端粒 · ${telToolLabel}`);
+  if (telResult.duplicate) {
     if (toggle) {
+      const nextLoci = removeManualRefinementTelTool(current.loci, candidate.locusKey, telResult.tool);
       updateManualRefinementState(host, store, {
         panelOpen: true,
-        loci: current.loci.filter((item) => item.locusKey !== candidate.locusKey),
+        loci: nextLoci,
         error: "",
         feedback: isEn ? `Removed ${telLabel}` : `已取消${telLabel}`,
       }, deps, { persist: true });
@@ -285,7 +291,7 @@ export function registerManualRefinementLocus(host, store, payload = {}, deps = 
 
   updateManualRefinementState(host, store, {
     panelOpen: true,
-    loci: [...current.loci, candidate],
+    loci: telResult.loci,
     error: "",
     feedback: isEn ? `Added ${telLabel}` : `已添加${telLabel}`,
   }, deps, { persist: true });
@@ -486,11 +492,13 @@ export function bindManualRefinementCard(host, store, deps = {}) {
     if (removeToolBtn) {
       const key = normalizeString(removeToolBtn.dataset.manualRefLocusKey);
       const tool = normalizeString(removeToolBtn.dataset.manualRefTool);
-      updateManualRefinementState(host, store, (current) => ({
-        loci: removeManualRefinementGapTool(current.loci, key, tool),
-        error: "",
-        feedback: "",
-      }), deps, { persist: true });
+      updateManualRefinementState(host, store, (current) => {
+        const target = current.loci.find((item) => item.locusKey === key);
+        const nextLoci = target?.kind === "gap"
+          ? removeManualRefinementGapTool(current.loci, key, tool)
+          : removeManualRefinementTelTool(current.loci, key, tool);
+        return { loci: nextLoci, error: "", feedback: "" };
+      }, deps, { persist: true });
       return;
     }
 
@@ -607,22 +615,29 @@ export function bindManualRefinementCard(host, store, deps = {}) {
     const toolSelect = event.target?.closest?.("[data-manual-ref-tool-select]");
     if (toolSelect) {
       const key = normalizeString(toolSelect.dataset.manualRefLocusKey);
-      const tool = toolSelect.value;
-      if (!MANUAL_REFINEMENT_GAP_TOOLS.includes(tool)) return;
-      updateManualRefinementState(host, store, (current) => ({
-        loci: current.loci.map((item) => {
-          if (item.locusKey !== key || item.kind !== "gap") {
-            return item;
+      const tool = normalizeString(toolSelect.value).toLowerCase();
+      updateManualRefinementState(host, store, (current) => {
+        const nextLoci = [];
+        for (const item of current.loci) {
+          if (item.locusKey !== key) {
+            nextLoci.push(item);
+            continue;
           }
-          const tools = toolSelect.checked ? [...item.tools, tool] : item.tools.filter((id) => id !== tool);
-          if (!tools.length) {
-            toolSelect.checked = true;
-            return item;
+          const allowed = item.kind === "gap" ? MANUAL_REFINEMENT_GAP_TOOLS : MANUAL_REFINEMENT_TEL_TOOLS;
+          if (!allowed.includes(tool)) {
+            nextLoci.push(item);
+            continue;
           }
-          return { ...item, tools };
-        }),
-        error: "",
-      }), deps, { persist: true });
+          const tools = toolSelect.checked
+            ? [...item.tools.filter((id) => id !== tool), tool]
+            : item.tools.filter((id) => id !== tool);
+          // Removing all tools from a locus removes the locus cleanly rather than silently re-enabling DEGAP.
+          if (tools.length > 0) {
+            nextLoci.push({ ...item, tools });
+          }
+        }
+        return { loci: nextLoci, error: "" };
+      }, deps, { persist: true });
       return;
     }
 

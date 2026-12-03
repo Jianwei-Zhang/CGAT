@@ -149,6 +149,7 @@ fn locus_req(locus: &Value) -> Result<LocusRequest> {
         segment_id: field(locus, "target")?.to_owned(),
         tools: Vec::new(),
         motif: None,
+        rule_id: None,
     })
 }
 
@@ -188,7 +189,7 @@ fn endpoint_sha(
             {
                 bail!("automatic endpoint binding changed");
             }
-            let records = crate::grt_package::load_auto_records(conn, sha)?;
+            let records = crate::grt_package::load_auto_records_for_project(conn, project_id, sha)?;
             let seq = records
                 .get(name)
                 .filter(|s| s.len() as i64 == *len)
@@ -463,16 +464,29 @@ pub fn import_manual_refinement_results(
             reports.push(report);
             continue;
         }
+        let is_v3 = bundle.export["schema"] == TASKS_V3;
+        let policy_id = bundle
+            .policy_id
+            .as_deref()
+            .unwrap_or(crate::refinement_policy::DEFAULT_POLICY_ID);
+        let family = if locus["kind"] == "gap" { "gap" } else { "tel" };
         let mut candidates = rows
             .iter()
             .copied()
             .filter(|row| matches!(row.status, ResultStatus::Closed | ResultStatus::Extended))
             .collect::<Vec<_>>();
         candidates.sort_by_key(|row| {
-            TOOLS
-                .iter()
-                .position(|tool| *tool == row.tool)
-                .unwrap_or(TOOLS.len())
+            if is_v3 {
+                crate::refinement_policy::policy_order(family, policy_id)
+                    .ok()
+                    .and_then(|ord| ord.iter().position(|t| t == &row.tool))
+                    .unwrap_or(usize::MAX)
+            } else {
+                TOOLS
+                    .iter()
+                    .position(|tool| *tool == row.tool)
+                    .unwrap_or(TOOLS.len())
+            }
         });
         if candidates.is_empty() {
             reports.push(report);
@@ -574,6 +588,7 @@ pub fn import_manual_refinement_results(
         changed_chromosomes: Vec::new(),
         loci: reports,
     };
+    let mut applied_by_locus: HashMap<String, (String, Value, Option<Value>)> = HashMap::new();
     for (chr, mut edits) in planned {
         // Right-end before left-end when a one-segment chromosome has both.
         edits.sort_by_key(|(index, _, op)| {
@@ -584,6 +599,18 @@ pub fn import_manual_refinement_results(
             apply_planned(&mut entry, index, &adoption, op)?;
             tx.execute("INSERT INTO project_refinement_adoption(project_id,locus_id,state_json) VALUES (?1,?2,?3)",
                        params![project_id, adoption.locus["id"].as_str(), serde_json::to_string(&adoption)?])?;
+            if let (Some(lid), Some(tool)) =
+                (adoption.locus["id"].as_str(), adoption.row["tool"].as_str())
+            {
+                applied_by_locus.insert(
+                    lid.to_owned(),
+                    (
+                        tool.to_owned(),
+                        adoption.original.clone(),
+                        adoption.replacement.clone(),
+                    ),
+                );
+            }
             result.applied += 1;
         }
         update_length(&mut entry)?;
@@ -595,6 +622,27 @@ pub fn import_manual_refinement_results(
     }
     tx.execute("INSERT INTO project_refinement_import(project_id,result_sha256,batch_sha256,report_json) VALUES (?1,?2,?3,?4)",
                params![project_id,result.result_sha256,result.batch_sha256,serde_json::to_string(&result)?])?;
+    if bundle.export["schema"] == TASKS_V3 {
+        let row_values: Vec<Value> = bundle
+            .results
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<std::result::Result<_, _>>()?;
+        let pid = bundle
+            .policy_id
+            .as_deref()
+            .unwrap_or(crate::refinement_policy::DEFAULT_POLICY_ID);
+        crate::refinement_election::record_manual_scope_v3(
+            &tx,
+            project_id,
+            &result.batch_sha256,
+            &result.result_sha256,
+            pid,
+            &bundle.export,
+            &row_values,
+            &applied_by_locus,
+        )?;
+    }
     tx.commit()?;
     Ok(result)
 }
