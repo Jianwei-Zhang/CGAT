@@ -52,7 +52,7 @@
       "manifest_sha256": "e439368c7ed88fbbdeec92911a8752c574ae2db48a0564ecaa103a27c26738ed"
     }
   },
-  "handoff_base_sha256": "4350040e15ce8303d859df206d7f73b6ad3af8c88182226629b9ec9dd6b29be6",
+  "handoff_base_sha256": "b093c9016375167430d5dd3d37042413001797bc015df285284ecd45e4269251",
   "production_ready": false,
   "customer_configuration_required": false,
   "approximate_output_admission": "bounded_native_window_projection_v1",
