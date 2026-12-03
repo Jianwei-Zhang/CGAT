@@ -194,7 +194,7 @@ def _clip_paf_interval(qs, qe, ts, te, lo, hi, strand):
 
 def project_backbone(layout, envelope, refs, sizes=None):
     construction = envelope["construction"]
-    if construction["schema"] != "lgz_q0_dataset_backbone_v1":
+    if construction["schema"] not in {"lgz_q0_dataset_backbone_v1", "lgz_q0_dataset_backbone_v2"}:
         raise ValueError("unknown q0 backbone construction")
     if construction.get("primary_fallback"):
         return None
@@ -270,6 +270,10 @@ def project_backbone(layout, envelope, refs, sizes=None):
                                        "name": name, "source_start": lo, "source_end": hi, "strand": strand})
                 ds_rows = row_index.get(dataset)
                 rows = ds_rows.get(name) if isinstance(ds_rows, dict) else None
+                sliced = isinstance(rows, dict)
+                if sliced:
+                    rows = [entry for arm in rows['arms'] if (arm['target'],arm['strand']) == (chrom,strand)
+                            and arm['lo'] <= lo < hi <= arm['hi'] for entry in arm['rows']]
                 if ref and rows:
                     stream = streams[dataset]
                     for entry in rows:
@@ -287,8 +291,18 @@ def project_backbone(layout, envelope, refs, sizes=None):
                         ql, qs, qe, tl, ts, te, mq = int(ql_s), int(qs_s), int(qe_s), int(tl_s), int(ts_s), int(te_s), int(mq_s)
                         if (q != name or t != chrom or st_s != strand or qs != rec_qs or qe != rec_qe
                                 or not (0 <= qs < qe <= ql) or not (0 <= ts < te <= tl)
-                                or not (10 <= mq < 255) or tl != ref["length_bp"]):
+                                or not (10 <= mq < 255 or mq==255 and b"\tzw:Z:gpm_window_" in raw_line) or tl != ref["length_bp"]):
                             raise ValueError("q0 backbone PAF row disagrees with published selection")
+                        if sliced and (qs < lo or qe > hi):
+                            try:
+                                from lgz_core.q0_breakpoints import clip_hit
+                            except ModuleNotFoundError:
+                                from .lgz_core.q0_breakpoints import clip_hit
+                            cigar = next((v[5:] for v in raw_line.split() if v.startswith(b'cg:Z:')), None)
+                            hit = clip_hit((qs,qe,strand,chrom,ts,te,mq,False),lo,hi,cigar)
+                            if hit is None:
+                                continue
+                            qs,qe,_,_,ts,te,_,_ = hit
                         clipped = _clip_paf_interval(qs, qe, ts, te, lo, hi, strand)
                         if clipped is None:
                             continue
@@ -334,7 +348,7 @@ def bound_tracks(layout, q0, refs, q0_stats):
     if file_signature(file) != before or envelope["schema"] != SELECTION_SCHEMA:
         raise ValueError("q0 selection changed or is unsupported")
     sizes = ({r["sequence"]: r["length_bp"] for r in q0_stats["sequences"]} if "sequences" in q0_stats else None)
-    if envelope["construction"]["schema"] == "lgz_q0_dataset_backbone_v1":
+    if envelope["construction"]["schema"] in {"lgz_q0_dataset_backbone_v1", "lgz_q0_dataset_backbone_v2"}:
         tracks = project_backbone(layout, envelope, refs, sizes)
     else:
         tracks = project(envelope["construction"], refs, sizes)

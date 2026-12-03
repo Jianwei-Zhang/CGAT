@@ -179,7 +179,7 @@ def _verify_repair_sources(sources, rows, threads):
 
 def published_repair_freeze(root, stage_row, recipe, q0_rows, sources, threads, *, telomere=False):
     """Bind the inputs this stage consumes; raw alignment trees belong to Q0 publication."""
-    from .q0_publication import FREEZE, FREEZE_SCHEMA, SELECTION, row_hash
+    from .q0_publication import FREEZE, FREEZE_SCHEMAS, SELECTION, row_hash
 
     checkpoint = json.loads(workspace_join(root, stage_row["checkpoint_relpath"]).read_bytes())
     freeze_path = workspace_join(root, FREEZE)
@@ -191,7 +191,7 @@ def published_repair_freeze(root, stage_row, recipe, q0_rows, sources, threads, 
             or outputs.get(FREEZE, outputs.get(freeze_path.relative_to(root).as_posix())) != sha256_bytes(payload)):
         fail("LGZ repair requires the published donor freeze for this recipe")
     frozen = json.loads(payload)
-    if frozen["schema"] != FREEZE_SCHEMA or frozen["selection"] != SELECTION:
+    if frozen["schema"] not in FREEZE_SCHEMAS or frozen["selection"] != SELECTION:
         fail("unsupported LGZ repair donor freeze")
     # Immutable consumer inputs only. The per-version rows live in two mutable
     # registries: Q1/Q2 may already exist on resume, so bind only their Q0 rows.

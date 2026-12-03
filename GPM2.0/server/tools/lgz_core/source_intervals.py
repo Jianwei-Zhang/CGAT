@@ -19,7 +19,8 @@ import json
 from pathlib import Path
 
 from .common import canonical_json, read_tsv, sha256_file, stable_id
-from .q0_publication import FREEZE, FREEZE_SCHEMA, validate_prepared_q0
+from .q0_publication import FREEZE, FREEZE_SCHEMA, FREEZE_SCHEMAS, validate_prepared_q0
+from .q0_breakpoints import crosses
 from .reference_rows import ReferenceRows
 from .q0_sources import Interval, Q0EvidenceError, SourceKey, merged_intervals, split_source, subtract_intervals
 
@@ -78,7 +79,8 @@ def source_spans(paths):
 
 
 class SourceAuthorization:
-    def __init__(self, source_lengths, members, informative, *, fingerprint, chromosomes=None, reference_placements=(), q0_intervals=None):
+    def __init__(self, source_lengths, members, informative, *, fingerprint, chromosomes=None, reference_placements=(), q0_intervals=None, fences=None):
+        self.fences = fences or {}
         self.q0_intervals = q0_intervals or {}
         self.reference_placements = reference_placements
         self.source_lengths = source_lengths
@@ -94,6 +96,7 @@ class SourceAuthorization:
         source_lengths = {SourceKey(*key): len(sequence) for key, sequence in sources.items()}
         member_map = {}
         reference_placements = ()
+        fences = {}
         q0_intervals = {}
         for row in members:
             key = (row["donor_set_id"], row["member_id"])
@@ -105,8 +108,10 @@ class SourceAuthorization:
         if package["schema_version"] in {"3", "4"}:
             if frozen is None:
                 frozen = validate_prepared_q0(root)
-            if frozen.get("schema") != FREEZE_SCHEMA:
+            if frozen.get("schema") not in FREEZE_SCHEMAS:
                 raise Q0EvidenceError("unsupported donor freeze; rerun prepare_lgz_inputs.sh")
+            if frozen['schema'] == FREEZE_SCHEMA:
+                fences = {SourceKey(**r['source']): r['forbidden_edges'] for r in frozen['sources'] if r['forbidden_edges']}
             informative = {SourceKey(**row["source"]): tuple(Interval(**i) for i in row["informative_intervals"])
                            for row in frozen["sources"]}
             q0_intervals = {SourceKey(**row["source"]): tuple(Interval(**i) for i in row["occupied"])
@@ -137,16 +142,34 @@ class SourceAuthorization:
         else:
             raise Q0EvidenceError("unsupported source interval authorization package")
         return cls(source_lengths, member_map, informative, fingerprint=fingerprint, chromosomes=chromosomes,
-                   reference_placements=reference_placements, q0_intervals=q0_intervals)
+                   reference_placements=reference_placements, q0_intervals=q0_intervals, fences=fences)
 
     def validate_paths(self, paths):
         spans, lengths = source_spans(paths)
         if self.chromosomes is not None and set(lengths) != self.chromosomes:
             raise Q0EvidenceError("source authorization requires all live chromosome paths")
+        for path in paths.values():
+            if self.fences and self.rejoins(path):
+                raise Q0EvidenceError('live path rejoins a forbidden junction')
         for span in spans:
+            if crosses(span.interval.start,span.interval.end,self.fences.get(span.source, ())):
+                raise Q0EvidenceError('live path crosses a forbidden junction')
             if span.source not in self.source_lengths or span.interval.end > self.source_lengths[span.source]:
                 raise Q0EvidenceError("live path source exceeds original sequence")
         return spans, lengths
+
+    def rejoins(self, path):
+        for left,right in zip(path,path[1:]):
+            if left['segment_kind'] != 'source' or right['segment_kind'] != 'source':
+                continue
+            key = SourceKey(left['dataset_name'],left['contig_name'])
+            if (key.dataset,key.contig) != (right['dataset_name'],right['contig_name']):
+                continue
+            for a,b in self.fences.get(key, ()):
+                if ((int(left['source_end']) <= a and int(right['source_start']) > b)
+                        or (int(right['source_end']) <= a and int(left['source_start']) > b)):
+                    return True
+        return False
 
     def protected_query_intervals(self, paths):
         """Project retained evidence-guided q0 DNA into the CURRENT query.
@@ -175,6 +198,8 @@ class SourceAuthorization:
 class EditFrame:
     def __init__(self, authorization, paths, donor_set_id, working_version):
         self.authorization = authorization
+        self.paths = paths
+        self.edits = defaultdict(list)
         self.spans, self.lengths = authorization.validate_paths(paths)
         self.donor_set_id = donor_set_id
         self.working_version = working_version
@@ -212,6 +237,13 @@ class EditFrame:
         removing_only = candidate.get("interval_edit_kind") == "remove"
         if candidate.get("source_consumable") is False and not removing_only:
             raise Q0EvidenceError("source-free edit must declare its actual removal semantics")
+        edges = self.authorization.fences.get(source, ())
+        if edges:
+            context = candidate.get('anchor_source_interval') or (
+                candidate.get('extract_source_start',candidate.get('source_start')),
+                candidate.get('extract_source_end',candidate.get('source_end')))
+            if None not in context and crosses(int(context[0])-1,int(context[1]),edges):
+                return reject('donor_crosses_forbidden_junction')
         addition = None
         if not removing_only:
             member = self.authorization.members.get((self.donor_set_id, str(candidate.get("member_id", ""))))
@@ -221,6 +253,8 @@ class EditFrame:
             end = candidate["used_source_end"] if "used_source_end" in candidate else candidate["source_end"]
             addition = Interval(int(start) - 1, int(end))
             decision.update(source=asdict(source), added_source_interval=asdict(addition))
+            if crosses(addition.start,addition.end,edges):
+                return reject('donor_crosses_forbidden_junction')
             if not member[1].contains(addition) or subtract_intervals(addition, self.authorization.informative[source]):
                 return reject("donor_interval_outside_frozen_informative_context")
         # A structural correction inserts only N/deletes DNA. Its alignment
@@ -241,6 +275,26 @@ class EditFrame:
         if addition is not None:
             if any(addition.intersection(i) for i in (*remaining[source], *self.additions[source])):
                 return reject("donor_interval_still_present_in_live_path")
+        if self.authorization.fences:
+            # Check the composed edit before publication, including adjacency
+            # introduced by a deletion or by two edits touching at a boundary.
+            from .stage_io import slice_path
+            replacement = []
+            if addition:
+                replacement = [dict(segment_kind='source',length=addition.length,dataset_name=source.dataset,
+                                    contig_name=source.contig,source_start=addition.start+1,source_end=addition.end,
+                                    orientation=candidate['orientation'])]
+            elif int(candidate.get('fill_length',0)) > 0:
+                replacement = [dict(segment_kind='gap',length=int(candidate['fill_length']))]
+            edits = sorted([*self.edits[chromosome],(target,replacement)],key=lambda e:e[0])
+            path = self.paths[chromosome]
+            proposed = []; cursor=0
+            for (a,b),rep in edits:
+                proposed.extend(slice_path(path,cursor,a)); proposed.extend(rep); cursor=b
+            proposed.extend(slice_path(path,cursor,self.lengths[chromosome]))
+            if self.authorization.rejoins(proposed):
+                return reject('donor_rejoins_forbidden_junction')
+            self.edits[chromosome].append((target,replacement))
         reused = merged_intervals(overlap for interval in removed[source]
                                   if addition is not None and (overlap := interval.intersection(addition)) is not None)
         decision.update(status="accepted", operation="remove" if removing_only else "replace",

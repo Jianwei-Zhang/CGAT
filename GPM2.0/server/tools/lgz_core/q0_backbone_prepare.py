@@ -5,7 +5,9 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from .common import Q_GAP_LENGTH, reverse_complement, stable_id, merged_intervals
-from .q0_dataset_backbone import PathScore, select
+from .q0_dataset_backbone import PathScore, guarded_select
+from .q0_breakpoints import arms, clip_hit, CONSTRUCTION, SELECTOR, require
+from .q0_sources import merged_intervals as merge_source_intervals
 from .q0_sources import Interval, Q0EvidenceError, SourceKey, split_source
 
 
@@ -152,60 +154,122 @@ def host_intervals(host, candidate, strand, sequence):
 SOURCE_GAP = re.compile(r'N{%d,}' % Q_GAP_LENGTH)
 
 
-def dataset_paths(ds, paf, refs, eligible, sequences, internal=None, row_index=None, informative=None):
+def dataset_paths(
+    ds, paf, refs, eligible, sequences, internal=None, row_index=None, informative=None, cuts=None, reviews=()
+):
     queries = defaultdict(list)
     indexed = defaultdict(list)
-    with paf.open('rb') as stream:
+    seen_edges = set()
+    split = {
+        q: arms(len(sequences[d, q]), boundaries) for (d, q), boundaries in (cuts or {}).items() if d == ds
+    }
+    with paf.open("rb") as stream:
         offset = 0
         for raw_line in stream:
             pos = offset
             offset += len(raw_line)
             q, ql, qs, qe, st, t, tl, ts, te, nm, al, mq = (v.decode() for v in raw_line.split(None, 12)[:12])
-            if t not in refs or (ds,q) not in eligible:
+            if t not in refs or (ds, q) not in eligible:
                 continue
-            if int(ql) != len(sequences[ds,q]) or int(tl) != refs[t]:
-                raise Q0EvidenceError(f'PAF length differs from FASTA: {ds}:{q} vs {t}')
-            mq_int = int(mq)
-            is_window = b'\tzw:Z:gpm_window_' in raw_line
-            queries[q].append((int(qs), int(qe), st, t, int(ts), int(te), mq_int, is_window))
-            if row_index is not None and _trusted_hit(mq_int, is_window):
-                indexed[q,t,st].append((int(qs), int(qe), pos))
+            length = len(sequences[ds, q])
+            qs, qe = int(qs), int(qe)
+            if int(ql) != length or int(tl) != refs[t]:
+                raise Q0EvidenceError(f"PAF length differs from FASTA: {ds}:{q} vs {t}")
+            hit = qs, qe, st, t, int(ts), int(te), int(mq), b"\tzw:Z:gpm_window_" in raw_line
+            trusted = _trusted_hit(*hit[6:])
+            if q in split and trusted:
+                seen_edges.update(((q, t, st, "left", qe), (q, t, st, "right", qs)))
+            cigar = None
+            if q in split:
+                cigar = next((v[5:] for v in raw_line.split() if v.startswith(b"cg:Z:")), None)
+            for arm in split.get(q, (Interval(0, length),)):
+                clipped = clip_hit(hit, arm.start, arm.end, cigar)
+                if clipped is None:
+                    continue
+                key = (q, arm.start, arm.end)
+                queries[key].append(clipped)
+                if row_index is not None and trusted:
+                    indexed[key, t, st].append((qs, qe, pos))
+    for review in reviews:
+        if review["dataset"] == ds and review["contig"] in split:
+            for cut in review["junctions"]:
+                for side in ("left", "right"):
+                    z = cut[side]
+                    require(
+                        (review["contig"], z["target"], z["strand"], side, z["edge"]) in seen_edges,
+                        "certified edge absent from trusted primary PAF",
+                    )
     placed = defaultdict(list)
-    for q, hits in queries.items():
-        location = place_contig(hits, len(sequences[ds, q]))
+    for key, hits in queries.items():
+        q, lo, hi = key
+        if informative is not None and not any(i.start < hi and lo < i.end for i in informative[ds, q]):
+            continue
+        location = place_contig(hits, hi - lo)
         if location is not None:
             target, strand, start, end = location
-            placed[target].append((start, end, q, strand))
+            placed[target].append((start, end, key, strand))
             if row_index is not None:
-                row_index[q] = indexed[q,target,strand]
+                rows = indexed[key, target, strand]
+                if q in split:
+                    row_index.setdefault(q, {"arms": []})["arms"].append(
+                        dict(lo=lo, hi=hi, target=target, strand=strand, rows=rows)
+                    )
+                else:
+                    row_index[q] = rows
     result = {}
     for t in refs:
         parts, raw, oriented = [], [], []
+        spill = penalty = 0
         previous_end = -1
         for start, end, q, st in sorted(placed[t], key=lambda row: (row[0], -row[1], row[2])):
             if end <= previous_end:
                 if internal is not None:
                     parent, direction = parts[-1]
+
                     def supported(name, strand):
-                        return [h for h in queries[name] if (h[3], h[2]) == (t, strand) and _trusted_hit(h[6], h[7])]
+                        return [
+                            h
+                            for h in queries[name]
+                            if (h[3], h[2]) == (t, strand) and _trusted_hit(h[6], h[7])
+                        ]
+
                     hits = supported(parent, direction)
                     host = [h[4:6] for h in hits]
                     candidate = [h[4:6] for h in supported(q, st)]
                     extra = covered_bp(host + candidate) - covered_bp(host)
                     if extra:
-                        internal.append(dict(dataset=ds, chromosome=t, contig=q, orientation=st,
-                                             enclosing_contig=parent, additional_ref_bp=extra,
-                                             host_intervals=host_intervals(hits, candidate, direction, sequences[ds,parent])))
+                        internal.append(
+                            dict(
+                                dataset=ds,
+                                chromosome=t,
+                                contig=q[0],
+                                orientation=st,
+                                enclosing_contig=parent[0],
+                                additional_ref_bp=extra,
+                                host_intervals=host_intervals(
+                                    hits, candidate, direction, sequences[ds, parent[0]]
+                                ),
+                            )
+                        )
                 continue
             previous_end = end
             parts.append((q, st))
+            trusted = [h for h in queries[q] if _trusted_hit(*h[6:])]
+            off = covered_bp(h[:2] for h in trusted) - covered_bp(h[:2] for h in trusted if h[3] == t)
+            spill += off
+            if off >= 1_000_000 and 20 * off >= q[2] - q[1]:
+                penalty += off
             for hit in queries[q]:
                 if hit[3] == t:
                     raw.append(hit[4:6])
                     if hit[2] == st and _trusted_hit(hit[6], hit[7]):
                         oriented.append(hit[4:6])
-        n_gaps = sum(len(informative[ds,q])-1 for q, _ in parts) if informative else 0
-        result[t] = PathScore(ds, tuple(parts), covered_bp(raw), covered_bp(oriented), n_gaps)
+        n_gaps = (
+            sum(sum(i.start < hi and lo < i.end for i in informative[ds, q]) - 1 for (q, lo, hi), _ in parts)
+            if informative
+            else 0
+        )
+        result[t] = PathScore(ds, tuple(parts), covered_bp(raw), covered_bp(oriented), n_gaps, spill, penalty)
     return result
 
 
@@ -215,65 +279,122 @@ class Backbone:
     decisions: dict
 
 
-def build_backbone(root, refs, pafs, sequences, eligible, informative=None):
+def build_backbone(
+    root, refs, pafs, sequences, eligible, informative=None, *, cuts=None, reviews=(), certificate=None
+):
+    cuts = cuts or {}
     if informative is None:
-        informative = {k: tuple(s.interval for s in split_source(SourceKey(*k), sequences[k]).segments) for k in eligible}
-    eligible = {k for k in eligible if informative[k] and sequences[k].strip('N')}
+        informative = {
+            k: tuple(s.interval for s in split_source(SourceKey(*k), sequences[k]).segments) for k in eligible
+        }
+    eligible = {k for k in eligible if informative[k] and sequences[k].strip("N")}
     excluded = secondary_refs(root, refs)
-    primary = {t:n for t,n in refs.items() if t not in excluded}
+    primary = {t: n for t, n in refs.items() if t not in excluded}
     internal = []
     indices = {ds: {} for ds in pafs}
-    pools = [dataset_paths(ds, paf, primary, eligible, sequences, internal, indices[ds], informative) for ds,paf in pafs.items()]
+    pools = [
+        dataset_paths(
+            ds, paf, primary, eligible, sequences, internal, indices[ds], informative, cuts, reviews
+        )
+        for ds, paf in pafs.items()
+    ]
     records, searches, occupied = {}, {}, []
-    decisions = dict(schema='lgz_q0_dataset_backbone_v1', selector_identity='cgat-coverage-backbone-v2',
-                     excluded_references=sorted(excluded), internal_candidates=internal,
-                     searches=searches, occupied_intervals=occupied, reference_row_index=indices,
-                     evidence={ds:{'artifact':p.relative_to(root).as_posix()} for ds,p in pafs.items()})
-    def occupy(ds, q):
+    decisions = dict(
+        schema=CONSTRUCTION,
+        selector_identity=SELECTOR,
+        certificate=certificate,
+        breakpoint_reviews=list(reviews),
+        excluded_references=sorted(excluded),
+        internal_candidates=internal,
+        searches=searches,
+        occupied_intervals=occupied,
+        reference_row_index=indices,
+        evidence={ds: {"artifact": p.relative_to(root).as_posix()} for ds, p in pafs.items()},
+    )
+    occupancy = defaultdict(list)
+
+    def append_component(t, ds, key, st, slices, joins):
+        q, start, end = key
         source = dict(dataset=ds, contig=q)
-        interval = dict(start=0, end=len(sequences[ds,q]))
-        occupied.append(dict(source=source, intervals=[interval]))
-        return source, interval
-    def append_component(t, ds, q, st, slices, joins):
-        source, whole = occupy(ds, q)
-        spans = informative[ds,q]
+        placement = [t, ds, q, start, end, st]
+        domain = Interval(start, end)
+        spans = [v for original in informative[ds, q] if (v := original.intersection(domain)) is not None]
+        require(spans, "component has no informative sequence")
+        occupancy[ds, q].append(domain)
         if slices:
-            joins.append(dict(kind='reference_unknown', join_id=[t, slices[-1]['source'], source], n_bp=Q_GAP_LENGTH))
+            joins.append(
+                dict(
+                    kind="reference_unknown",
+                    join_id=[t, slices[-1]["placement_id"], placement],
+                    n_bp=Q_GAP_LENGTH,
+                )
+            )
         # End runs have no neighbour beyond the end. Keep them in the outer
         # slice (and therefore in the original FASTA); only internal runs join slices.
-        for i, span in enumerate(spans if st == '+' else reversed(spans)):
-            lo = 0 if span == spans[0] else span.start
-            hi = whole['end'] if span == spans[-1] else span.end
+        for i, span in enumerate(spans if st == "+" else reversed(spans)):
+            lo = start if span == spans[0] else span.start
+            hi = end if span == spans[-1] else span.end
             if i:
-                a,b = (previous.end,span.start) if st == '+' else (span.end,previous.start)
-                joins.append(dict(kind='input_assembly_gap', join_id=[t,ds,q,a,b], n_bp=b-a,
-                                  gap_source=source, gap_interval=dict(start=a,end=b)))
-            slices.append(dict(source=source, interval=dict(start=lo,end=hi), placement_id=[t,ds,q], orientation=st))
+                a, b = (previous.end, span.start) if st == "+" else (span.end, previous.start)
+                joins.append(
+                    dict(
+                        kind="input_assembly_gap",
+                        join_id=[t, ds, q, a, b],
+                        n_bp=b - a,
+                        gap_source=source,
+                        gap_interval=dict(start=a, end=b),
+                    )
+                )
+            slices.append(
+                dict(source=source, interval=dict(start=lo, end=hi), placement_id=placement, orientation=st)
+            )
             previous = span
 
     for t, length in primary.items():
-        p = select([pool[t] for pool in pools], length)
+        p, diagnostics = guarded_select([pool[t] for pool in pools], length)
         slices, joins, pieces = [], [], []
         for q, st in p.components:
-            append_component(t,p.ds,q,st,slices,joins)
-            seq = sequences[p.ds,q]
-            pieces.append(seq if st == '+' else reverse_complement(seq))
-        searches[t] = dict(dataset=p.ds, raw_ref_bp=p.footprint, oriented_ref_bp=p.oriented,
-                           path=dict(slices=slices, joins=joins) if slices else None)
+            append_component(t, p.ds, q, st, slices, joins)
+            seq = sequences[p.ds, q[0]][q[1] : q[2]]
+            pieces.append(seq if st == "+" else reverse_complement(seq))
+        searches[t] = dict(
+            dataset=p.ds,
+            selection=diagnostics,
+            raw_ref_bp=p.footprint,
+            oriented_ref_bp=p.oriented,
+            path=dict(slices=slices, joins=joins) if slices else None,
+        )
         if pieces:
-            records[t] = ('N'*Q_GAP_LENGTH).join(pieces)
+            records[t] = ("N" * Q_GAP_LENGTH).join(pieces)
     if not records:
         first = next(iter(pafs))
         fallback = []
-        for ds,q in sequences:
-            if ds == first and (ds,q) in eligible and sequences[ds,q].strip('N'):
-                name = stable_id('q0-primary', [ds,q])
+        for ds, q in sequences:
+            if ds == first and (ds, q) not in cuts and (ds, q) in eligible and sequences[ds, q].strip("N"):
+                name = stable_id("q0-primary", [ds, q])
                 slices, joins = [], []
-                append_component(name,ds,q,'+',slices,joins)
-                fallback.append(dict(record=name, source=slices[0]['source'], length=len(sequences[ds,q]),
-                                     path=dict(slices=slices, joins=joins)))
-                records[name] = sequences[ds,q]
+                append_component(name, ds, (q, 0, len(sequences[ds, q])), "+", slices, joins)
+                fallback.append(
+                    dict(
+                        record=name,
+                        source=slices[0]["source"],
+                        length=len(sequences[ds, q]),
+                        path=dict(slices=slices, joins=joins),
+                    )
+                )
+                records[name] = sequences[ds, q]
         if not fallback:
-            raise Q0EvidenceError('no usable primary assembly records for Q0')
-        decisions['primary_fallback'] = dict(dataset=first, records=fallback, reason='no_supported_chromosome_path')
+            raise Q0EvidenceError("no usable primary assembly records for Q0")
+        decisions["primary_fallback"] = dict(
+            dataset=first, records=fallback, reason="no_supported_chromosome_path"
+        )
+    for (ds, q), intervals in sorted(occupancy.items()):
+        intervals.sort()
+        require(all(a.end <= b.start for a, b in zip(intervals, intervals[1:])), "repeated parent interval")
+        occupied.append(
+            dict(
+                source=dict(dataset=ds, contig=q),
+                intervals=[dict(start=i.start, end=i.end) for i in merge_source_intervals(intervals)],
+            )
+        )
     return Backbone(records, decisions)

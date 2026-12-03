@@ -159,6 +159,8 @@ means “already latest”.
 
 ### Independent LGZ stage controls and execution profiles
 
+On a fresh Q0, the chromosome selector penalizes material off-chromosome sequence. It does not cut a source merely because it disagrees with the reference. See [reviewed breakpoints](Q0_BREAKPOINTS.md) for the optional certificate, coordinate conventions and freeze behavior.
+
 New workspaces use **package schema 4** and continuous stage/output numbering:
 
 | Stage | Script | Output |

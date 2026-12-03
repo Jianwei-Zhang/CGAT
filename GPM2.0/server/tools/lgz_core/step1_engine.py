@@ -610,6 +610,9 @@ def build_step1_candidates(
                         "patch_end": patch_end,
                         "patch_orientation": orientation,
                         "direct_patch_anchor_pair": True,
+                        "anchor_source_interval": member_source_interval(member,
+                            min(int(left['ref_min']),int(right['ref_min'])),
+                            max(int(left['ref_max']),int(right['ref_max']))),
                         "left_alignment": left,
                         "right_alignment": right,
                         "validation_passed": False,
@@ -828,7 +831,7 @@ def run_step1(
         strategy_rows: list[dict[str, object]] = []
         fallback_candidates: list[dict[str, object]] = []
         fallback_chromosomes: set[str] = set()
-        overlap_support = OverlapSupport(sources, ReferenceSupport(authorization.reference_placements, authority=authorization.fingerprint))
+        overlap_support = OverlapSupport(sources, ReferenceSupport(authorization.reference_placements, authority=authorization.fingerprint, fences=authorization.fences))
         for chromosome in chromosome_order:
             chromosome_gaps = sorted(
                 (gap for gap in gaps if str(gap["chr"]) == chromosome),

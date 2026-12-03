@@ -16,12 +16,12 @@ try:
     from server_report_io import digest, read_json, read_tsv
     from render_server_report import REPORT_PREVIEW_ROWS
     from lgz_core.common import Q_SEGMENT_FIELDS
-    from lgz_core.q0_publication import FREEZE, FREEZE_SCHEMA, SELECTION, SELECTION_SCHEMA, row_hash
+    from lgz_core.q0_publication import FREEZE, FREEZE_SCHEMAS, SELECTION, SELECTION_SCHEMA, row_hash
 except ModuleNotFoundError:
     from .server_report_io import digest, read_json, read_tsv
     from .render_server_report import REPORT_PREVIEW_ROWS
     from .lgz_core.common import Q_SEGMENT_FIELDS
-    from .lgz_core.q0_publication import FREEZE, FREEZE_SCHEMA, SELECTION, SELECTION_SCHEMA, row_hash
+    from .lgz_core.q0_publication import FREEZE, FREEZE_SCHEMAS, SELECTION, SELECTION_SCHEMA, row_hash
 
 MODE = "evidence_guided_multi_source"
 
@@ -42,7 +42,7 @@ def collect_q0_decisions(root: Path):
     envelope = read_json(workspace_join(root, SELECTION))
     frozen = read_json(workspace_join(root, FREEZE))
     if (not isinstance(envelope, dict) or envelope.get("schema") != SELECTION_SCHEMA
-            or not isinstance(frozen, dict) or frozen.get("schema") != FREEZE_SCHEMA):
+            or not isinstance(frozen, dict) or frozen.get("schema") not in FREEZE_SCHEMAS):
         raise ValueError("q0 report requires the published selection and freeze; no legacy fallback")
     selection_hash = digest(workspace_join(root, SELECTION))
     q0_hash = digest(workspace_join(root, "grt/q/q0.fa"))
@@ -52,7 +52,7 @@ def collect_q0_decisions(root: Path):
             or row_hash(rows, Q_SEGMENT_FIELDS) != frozen["q0_rows_sha256"]):
         raise ValueError("q0 report selection/source mapping differs from the published freeze")
     construction = envelope["construction"]
-    backbone = construction.get("schema") == "lgz_q0_dataset_backbone_v1"
+    backbone = construction.get("schema") in {"lgz_q0_dataset_backbone_v1", "lgz_q0_dataset_backbone_v2"}
     if not backbone and construction.get("schema") != "lgz_q0_construction_v1":
         raise ValueError("unsupported q0 construction report schema")
     contributions = defaultdict(Counter)
