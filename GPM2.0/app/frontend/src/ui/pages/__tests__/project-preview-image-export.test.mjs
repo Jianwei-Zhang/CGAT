@@ -1,3 +1,5 @@
+import { togglePreviewMarkers, renderProjectPreviewPage, renderProjectPreviewCard } from "../project-preview-page.js";
+import { getMessages } from "../../i18n/index.js";
 import { readProjectPreviewImageStyle } from "../project-preview-presentation.js";
 import { paginateProjectPreview, renderProjectPreviewPdf } from "../project-preview-pdf-export.js";
 import { PDFDocument, PDFName } from "pdf-lib";
@@ -11,13 +13,13 @@ import { PREVIEW_MODEL_VERSION, previewOverrideSignature } from "../project-prev
 import { buildProjectPreviewSvgSnapshot, exportProjectPreviewImage, previewImageExportIsRunning,
   renderProjectPreviewPng, syncPreviewExportActions } from "../project-preview-image-export.js";
 
-function fixture(count = 12) {
+function fixture(count = 12, previewMarks = []) {
   const chromosomes = Array.from({ length: count }, (_, i) => ({ chrName: `chr${String(i + 1).padStart(2, "0")}`, chrLength: 10000 }));
   const inputs = { chromosomes, referenceGenomeId: 1, project: { primaryDatasetId: 1, supportDatasetIds: [2] },
     datasets: [{ datasetId: 1, name: "pre" }, { datasetId: 2, name: "assembly" }],
     ctgs: chromosomes.flatMap((chr, i) => [
       { assemblyCtgId: i * 2 + 1, datasetId: 1, datasetName: "pre", name: `primary${i}`, totalLength: 10000, assignedChrName: chr.chrName, anchorStart: 0 },
-      { assemblyCtgId: i * 2 + 2, datasetId: 2, datasetName: "assembly", name: `donor${i}`, totalLength: 9000, assignedChrName: chr.chrName, anchorStart: -100, orient: "-" },
+      { assemblyCtgId: i * 2 + 2, datasetId: 2, datasetName: "assembly", name: `donor${i}`, previewMarks, totalLength: 9000, assignedChrName: chr.chrName, anchorStart: -100, orient: "-" },
     ]), finalPathByChr: Object.fromEntries(chromosomes.map((chr, i) => [chr.chrName, { segments: [
       { type: "ctg", assemblyCtgId: i * 2 + 2, datasetName: "assembly", start: 100, end: 120, overallLen: 9000 },
       { type: "gap", gapSizeBp: 1 },
@@ -333,4 +335,31 @@ test("export reads the shared label column even when the first card is folded in
     const snapshot = buildProjectPreviewSvgSnapshot(fixture(1).state, { width: 1600, style });
     assert.equal(snapshot.width, 1600, "folding cannot inflate the export to accommodate a bogus plot-sized label column");
   } finally { globalThis.getComputedStyle = previous; }
+});
+
+test("Home-only switches control both bars and every exported card without changing Assembly", () => {
+  const {state} = fixture(1, [
+    {kind:"tel", ctgStart:90,ctgEnd:106,startBp:90,endBp:106},
+    {kind:"cen", ctgStart:110,ctgEnd:119,startBp:110,endBp:119},
+  ]);
+  const card = state.projectPreview.cards[0];
+  assert.deepEqual(card.paths[0].parts[0].marks, [{kind:"tel",start:0,end:7},{kind:"cen",start:10,end:20}]);
+  const initial = renderProjectPreviewCard(card,getMessages(state,"projectPreview"));
+  assert.equal(initial.match(/data-preview-mark="tel"/g).length, 2);
+  const page = {dataset:{}}, host = {querySelector:()=>page};
+  const toggle = field => togglePreviewMarkers(host,state,{dataset:{previewMarkerToggle:field},setAttribute(){}});
+  state.assembly.trackView = {showTelomeres:false,showCentromeres:true};
+  try {
+    assert.match(renderProjectPreviewPage(state), /data-show-telomeres="true"/);
+    const before = buildProjectPreviewSvgSnapshot(state);
+    assert.equal(before.svgMarkup.match(/data-preview-mark="tel"/g).length,2);
+    toggle("showCentromeres");
+    assert.equal(page.dataset.showCentromeres,"false");
+    assert.equal(state.assembly.trackView.showCentromeres,true);
+    const off = buildProjectPreviewSvgSnapshot(state);
+    for (const markup of [off.svgMarkup,...paginateProjectPreview(off).map(p=>p.snapshot.svgMarkup)]) {
+      assert.doesNotMatch(markup,/data-preview-mark="cen"/);
+      assert.equal(markup.match(/data-preview-mark="tel"/g).length,2);
+    }
+  } finally { toggle("showCentromeres"); }
 });

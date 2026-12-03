@@ -685,6 +685,7 @@ pub fn set_project_auto_pipeline_done(
 pub async fn list_project_chromosomes(
     workspaceRoot: String,
     projectId: i64,
+    includeMarkerSources: Option<bool>,
 ) -> CommandResult<Value> {
     run_blocking_command("list_project_chromosomes", move || {
         (|| {
@@ -703,13 +704,21 @@ pub async fn list_project_chromosomes(
                     })
                 })
                 .collect::<Vec<_>>();
-            Ok(json!({
+            let mut result = json!({
                 "projectId": chromosomes.project_id,
                 "referenceGenomeId": chromosomes.reference_genome_id,
                 "unplacedCtgCount": chromosomes.unplaced_ctg_count,
                 "unplacedBp": chromosomes.unplaced_bp,
                 "items": items
-            }))
+            });
+            if includeMarkerSources == Some(true) {
+                result["markerSources"] =
+                    json!(gpm_next_backend::main_view::project_marker_sources(
+                        &project_db_path(&workspaceRoot),
+                        projectId
+                    )?);
+            }
+            Ok(result)
         })()
         .map_err(format_error)
     })

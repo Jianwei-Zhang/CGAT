@@ -189,7 +189,7 @@ function createState(overrides = {}) {
   };
 }
 
-test("assembly main track renders telomere markers only on primary ctg bars", () => {
+test("assembly main track renders telomere markers on primary and support ctg bars", () => {
   const html = renderAssemblyPage(createState());
 
   assert.match(html, /data-telomere-marker="1"/);
@@ -197,7 +197,7 @@ test("assembly main track renders telomere markers only on primary ctg bars", ()
   assert.match(html, /data-telomere-motif="TTAGGG"/);
   assert.match(html, /data-telomere-contig-id="101"/);
   assert.match(html, /TTAGGG\|repeat=21\|range=101-226\|strand=\+/);
-  assert.doesNotMatch(html, /data-telomere-contig-id="202"/);
+  assert.match(html, /data-telomere-contig-id="202"/);
 });
 
 test("marker visibility has independent project preferences and leaves marker data available", () => {
@@ -219,7 +219,7 @@ test("assembly telomere markers keep an inspectable width at the ctg edge", () =
   assert.match(html, /TTTAGGG\|repeat=71\|range=994-1000\|strand=\+/);
 });
 
-test("assembly main track renders centromere markers only on primary ctg bars", () => {
+test("assembly main track renders centromere markers on primary and support ctg bars", () => {
   const html = renderAssemblyPage(createState());
 
   assert.match(html, /data-centromere-marker="1"/);
@@ -227,7 +227,7 @@ test("assembly main track renders centromere markers only on primary ctg bars", 
   assert.match(html, /data-centromere-query-name="Chr01_centromere"/);
   assert.match(html, /data-centromere-contig-id="101"/);
   assert.match(html, /Chr01_centromere\|range=300-620\|identity=96.5\|strand=\+/);
-  assert.doesNotMatch(html, /data-centromere-contig-id="202"/);
+  assert.match(html, /data-centromere-contig-id="202"/);
 });
 
 test("assembly tracks render n region markers with inspectable width and tab tooltip", () => {
@@ -255,4 +255,13 @@ test("annotation markers show all library sources and their evidence notes", () 
   assert.match(html, /official: known_repeat: DOI:evidence/);
   assert.match(html, /local: my_repeat: my evidence &lt;safe&gt;/);
   assert.doesNotMatch(html, /my evidence <safe>/);
+});
+
+test("support mirror uses live annotations and does not borrow primary evidence", () => {
+  const state = createState();
+  state.assembly.supportMirroredCtgs = [{ datasetId: 2, assemblyCtgId: 202, chrName: "Chr01", name: "mirror", totalLength: 1000 }];
+  const html = renderAssemblyPage(state);
+  for (const kind of ["telomere", "centromere"]) {
+    assert.equal([...html.matchAll(new RegExp(`data-${kind}-contig-id="202"`, "g"))].length, 2);
+  }
 });

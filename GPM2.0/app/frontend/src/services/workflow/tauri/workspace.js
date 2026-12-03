@@ -257,10 +257,11 @@ async function requestAutoPipelineCancelTauri({ workspaceRoot, projectId, runId 
   });
 }
 
-async function listProjectChromosomesTauri({ workspaceRoot, projectId }) {
+async function listProjectChromosomesTauri({ workspaceRoot, projectId, includeMarkerSources = false }) {
   const result = await invokeCommand("list_project_chromosomes", {
     workspaceRoot,
     projectId,
+    ...(includeMarkerSources ? { includeMarkerSources: true } : {}),
   });
   return {
     projectId,
@@ -268,6 +269,7 @@ async function listProjectChromosomesTauri({ workspaceRoot, projectId }) {
     unplacedCtgCount: result.unplacedCtgCount || 0,
     unplacedBp: result.unplacedBp || 0,
     items: result.items || [],
+    ...(result.markerSources ? { markerSources: result.markerSources } : {}),
   };
 }
 

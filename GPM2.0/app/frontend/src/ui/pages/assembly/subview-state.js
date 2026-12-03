@@ -142,6 +142,8 @@ function buildSupportMirrorCtgPool({
       const startBp = Math.max(0, normalizeNonNegativeInt(source?.startBp) ?? entry.startBp ?? 0);
       return {
         ...entry,
+        telomereMarks: source.telomereMarks,
+        centromereMarks: source.centromereMarks,
         name: String(source?.name || entry.name || `Ctg${entry.assemblyCtgId}`),
         totalLength,
         anchorStart: normalizeNonNegativeInt(source?.anchorStart ?? entry.anchorStart),

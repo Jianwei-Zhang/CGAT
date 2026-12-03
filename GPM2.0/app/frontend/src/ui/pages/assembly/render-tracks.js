@@ -1,3 +1,5 @@
+import { markerCheckboxes } from "./end-marker-projection.js";
+import { renderEndMarkers } from "./end-markers.js";
 import { renderToolbarGroup } from "./toolbar-groups.js";
 import { renderTrackIdentity } from "./track-identity.js";
 import { hiddenSupportCtgIds } from "./support-visibility-state.js";
@@ -226,164 +228,6 @@ function createRenderTracksRenderer(deps = {}) {
       null
     );
   }
-
-  function resolveTelomereRuleClass(ruleId) {
-    const text = String(ruleId || "");
-    let hash = 0;
-    for (let index = 0; index < text.length; index += 1) {
-      hash = ((hash * 31) + text.charCodeAt(index)) % 9973;
-    }
-    return `is-rule-${(Math.abs(hash) % 6) + 1}`;
-  }
-
-  function resolveVisibleTelomereMarkerRect(markerRect, ctgRect) {
-    const minimumMarkerWidth = 6;
-    const ctgLeft = Number(ctgRect?.x);
-    const ctgWidth = Number(ctgRect?.width);
-    if (!Number.isFinite(ctgLeft) || !Number.isFinite(ctgWidth) || ctgWidth <= 0) {
-      return null;
-    }
-    const markerCenterX = Number.isFinite(markerRect?.centerX)
-      ? markerRect.centerX
-      : Number(markerRect?.x || 0) + Number(markerRect?.width || 0) / 2;
-    const markerWidth = Math.min(
-      ctgWidth,
-      Math.max(minimumMarkerWidth, Number(markerRect?.width || 0)),
-    );
-    const minX = ctgLeft;
-    const maxX = ctgLeft + ctgWidth - markerWidth;
-    const x = Math.max(minX, Math.min(maxX, markerCenterX - markerWidth / 2));
-    return {
-      x,
-      width: markerWidth,
-      centerX: x + markerWidth / 2,
-    };
-  }
-
-  function annotationProvenanceTooltip(mark) {
-    try {
-      const entries = JSON.parse(mark?.provenanceJson ?? mark?.provenance_json ?? "[]");
-      if (!Array.isArray(entries)) return [];
-      return entries.map((entry) => [entry.source, entry.id, entry.note].filter(Boolean).join(": "));
-    } catch {
-      return [];
-    }
-  }
-
-  function renderTelomereMarkersForTrackCtg({ ctg, rect, y, barHeight, role, isMirror }) {
-    if (role !== "primary" || isMirror || !Array.isArray(ctg?.telomereMarks) || ctg.telomereMarks.length === 0) {
-      return "";
-    }
-    return ctg.telomereMarks
-      .map((mark) => {
-        const ctgStart = normalizePositiveInt(mark?.ctgStart ?? mark?.ctg_start ?? mark?.startBp ?? mark?.start_bp);
-        const ctgEnd = normalizePositiveInt(mark?.ctgEnd ?? mark?.ctg_end ?? mark?.endBp ?? mark?.end_bp);
-        const markerRect = buildTrackHitRectWithinCtgDisplay({
-          ctgRect: rect,
-          ctgLengthBp: ctg.lengthBp,
-          ctgStartOffset: Number(ctgStart),
-          ctgEndOffset: Number(ctgEnd),
-        });
-        if (!Number.isFinite(markerRect.x) || !Number.isFinite(markerRect.width) || markerRect.width <= 0) {
-          return "";
-        }
-        const visibleMarkerRect = resolveVisibleTelomereMarkerRect(markerRect, rect);
-        if (!visibleMarkerRect) {
-          return "";
-        }
-        const ruleId = String(mark?.ruleId ?? mark?.rule_id ?? "");
-        const motif = String(mark?.motif ?? "");
-        const strand = String(mark?.strand ?? "");
-        const repeatCount = normalizePositiveInt(mark?.repeatCount ?? mark?.repeat_count) ?? "";
-        const tooltip = [
-          motif || ruleId || "tel",
-          repeatCount ? `repeat=${repeatCount}` : "",
-          ctgStart && ctgEnd ? `range=${ctgStart}-${ctgEnd}` : "",
-          strand ? `strand=${strand}` : "",
-          ...annotationProvenanceTooltip(mark),
-        ].filter(Boolean).join("|");
-        return `<rect
-              class="track-telomere-marker ${resolveTelomereRuleClass(ruleId)}"
-              data-telomere-marker="1"
-              data-telomere-rule-id="${escapeAttr(ruleId)}"
-              data-telomere-motif="${escapeAttr(motif)}"
-              data-telomere-contig-id="${escapeAttr(String(ctg.assemblyCtgId))}"
-              data-telomere-ctg-start="${escapeAttr(String(ctgStart ?? ""))}"
-              data-telomere-ctg-end="${escapeAttr(String(ctgEnd ?? ""))}"
-              data-telomere-strand="${escapeAttr(strand)}"
-              x="${visibleMarkerRect.x.toFixed(2)}"
-              y="${(y + 1).toFixed(2)}"
-              width="${visibleMarkerRect.width.toFixed(2)}"
-              height="${Math.max(1, barHeight - 2)}"
-              rx="1.5"
-              ry="1.5"
-            ><desc data-app-tooltip-source>${escapeHtml(tooltip)}</desc></rect>`;
-      })
-      .filter(Boolean)
-      .join("");
-  }
-
-  function renderCentromereMarkersForTrackCtg({ ctg, rect, y, barHeight, role, isMirror, i18n }) {
-    if (
-      role !== "primary"
-      || isMirror
-      || !Array.isArray(ctg?.centromereMarks)
-      || ctg.centromereMarks.length === 0
-    ) {
-      return "";
-    }
-    return ctg.centromereMarks
-      .map((mark) => {
-        const ctgStart = normalizePositiveInt(mark?.ctgStart ?? mark?.ctg_start ?? mark?.startBp ?? mark?.start_bp);
-        const ctgEnd = normalizePositiveInt(mark?.ctgEnd ?? mark?.ctg_end ?? mark?.endBp ?? mark?.end_bp);
-        const markerRect = buildTrackHitRectWithinCtgDisplay({
-          ctgRect: rect,
-          ctgLengthBp: ctg.lengthBp,
-          ctgStartOffset: Number(ctgStart),
-          ctgEndOffset: Number(ctgEnd),
-        });
-        if (!Number.isFinite(markerRect.x) || !Number.isFinite(markerRect.width) || markerRect.width <= 0) {
-          return "";
-        }
-        const visibleMarkerRect = resolveVisibleTelomereMarkerRect(markerRect, rect);
-        if (!visibleMarkerRect) {
-          return "";
-        }
-        const cenId = String(mark?.cenId ?? mark?.cen_id ?? "cen");
-        const queryName = String(mark?.queryName ?? mark?.query_name ?? "");
-        const strand = String(mark?.strand ?? "");
-        const identityValue = Number(mark?.identity);
-        const identity = Number.isFinite(identityValue) ? String(identityValue) : String(mark?.identity ?? "");
-        const evidence = annotationProvenanceTooltip(mark);
-        const tooltip = [
-          i18n.trackControls.centromereMarkers,
-          evidence.length ? "" : queryName || cenId || "cen",
-          ctgStart && ctgEnd ? `range=${ctgStart}-${ctgEnd}` : "",
-          identity ? `identity=${identity}` : "",
-          strand ? `strand=${strand}` : "",
-          ...evidence,
-        ].filter(Boolean).join("|");
-        return `<rect
-              class="track-centromere-marker"
-              data-centromere-marker="1"
-              data-centromere-cen-id="${escapeAttr(cenId)}"
-              data-centromere-query-name="${escapeAttr(queryName)}"
-              data-centromere-contig-id="${escapeAttr(String(ctg.assemblyCtgId))}"
-              data-centromere-ctg-start="${escapeAttr(String(ctgStart ?? ""))}"
-              data-centromere-ctg-end="${escapeAttr(String(ctgEnd ?? ""))}"
-              data-centromere-strand="${escapeAttr(strand)}"
-              x="${visibleMarkerRect.x.toFixed(2)}"
-              y="${(y + 1).toFixed(2)}"
-              width="${visibleMarkerRect.width.toFixed(2)}"
-              height="${Math.max(1, barHeight - 2)}"
-              rx="1.5"
-              ry="1.5"
-            ><desc data-app-tooltip-source>${escapeHtml(tooltip)}</desc></rect>`;
-      })
-      .filter(Boolean)
-      .join("");
-  }
-
 
   function resolveReferenceTrackLabel(selectedChrName) {
     if (!selectedChrName) {
@@ -1038,8 +882,7 @@ function renderAssemblyTrackInlineControls({
       <div class="assembly-marker-display">
         <button type="button" class="button ghost tiny" data-marker-display-toggle aria-expanded="false" aria-controls="assembly-marker-display-menu">${escapeHtml(i18n.trackControls.markerDisplay)}</button>
         <div id="assembly-marker-display-menu" class="assembly-marker-display-menu" role="group" aria-label="${escapeAttr(i18n.trackControls.markerDisplay)}" hidden>
-          <label><input type="checkbox" data-track-marker-visibility="showTelomeres" ${trackPrefs.showTelomeres ? "checked" : ""}>${escapeHtml(i18n.trackControls.telomereMarkers)}</label>
-          <label><input type="checkbox" data-track-marker-visibility="showCentromeres" ${trackPrefs.showCentromeres ? "checked" : ""}>${escapeHtml(i18n.trackControls.centromereMarkers)}</label>
+          ${markerCheckboxes(trackPrefs, i18n.trackControls, escapeHtml)}
         </div>
       </div>`, `
       <label class="assembly-track-inline-field">
@@ -2228,23 +2071,8 @@ function renderAssemblyTracks(args) {
             : `<text class="track-ctg-label${mirrorClass}${rowBgClass}${labelPlacement.classSuffix}" x="${labelPlacement.x.toFixed(2)}" y="${labelPlacement.y.toFixed(2)}"${labelPlacement.transformAttr} text-anchor="${labelPlacement.textAnchor}"${labelAttrs}>${escapeHtml(
               labelText,
             )}${sourceTagMarkup}</text>`;
-          const telomereMarkerMarkup = renderTelomereMarkersForTrackCtg({
-            ctg,
-            rect,
-            y,
-            barHeight: TRACK_BAR_HEIGHT,
-            role: layout.interactiveRole || layout.role,
-            isMirror: layout.isMirror,
-          });
-          const centromereMarkerMarkup = renderCentromereMarkersForTrackCtg({
-            i18n,
-            ctg,
-            rect,
-            y,
-            barHeight: TRACK_BAR_HEIGHT,
-            role: layout.interactiveRole || layout.role,
-            isMirror: layout.isMirror,
-          });
+          const endMarkers = renderEndMarkers({ ctg, rect, y, barHeight: TRACK_BAR_HEIGHT,
+            flipped: ctg.phasedMarkerFlip, i18n, escapeAttr, escapeHtml });
           const nRegionMarkerMarkup = renderNRegionMarkersForTrackCtg({
             escapeAttr, escapeHtml,
             ctg,
@@ -2294,8 +2122,8 @@ function renderAssemblyTracks(args) {
                 : ""
             }
             ${
-              (telomereMarkerMarkup || centromereMarkerMarkup)
-                ? `<g class="track-annotation-markers" data-track-annotation-markers="1">${centromereMarkerMarkup}${telomereMarkerMarkup}</g>`
+              endMarkers
+                ? `<g class="track-annotation-markers" data-track-annotation-markers="1">${endMarkers}</g>`
                 : ""
             }
           </g>`,
@@ -2619,6 +2447,8 @@ function buildSupportMirroredCtgsForRender({
         name: String(liveCtg?.name || entry.name || `Ctg${entry.assemblyCtgId}`),
         originSourceSeqId: liveCtg.originSourceSeqId,
         sourceFragment: liveCtg.sourceFragment,
+        telomereMarks: liveCtg.telomereMarks,
+        centromereMarks: liveCtg.centromereMarks,
         totalLength: Math.max(
           1,
           normalizePositiveInt(liveCtg?.totalLength ?? liveCtg?.lengthBp ?? entry.totalLength) ?? entry.totalLength,
@@ -2679,6 +2509,7 @@ function buildPhasedTrackRows({ phasedChrTracks = [], primaryModel, activeHitsTr
           return {
             ...sourceCtg,
             assemblyCtgId,
+            phasedMarkerFlip: itemOrient !== resolveTrackCtgOrientValue(sourceCtg),
             orient: itemOrient,
             refOrient: itemOrient,
             ref_orient: itemOrient,

@@ -29,3 +29,20 @@ for (const mode of ["2-contig", "track-pair", "composition"]) {
     assert.deepEqual(state.assembly.chrCtgs[0].nRegions, [region]);
   });
 }
+
+for (const mode of ["2-contig", "track-pair", "composition"]) {
+  test(`${mode}: Local Tel and Cen follow the flipped contig without moving Main`, () => {
+    const state = createIdentityRenderState(mode);
+    const ctgs = [state.assembly.chrCtgs[0]];
+    if (mode === "composition") ctgs.push(state.assembly.subviewCompositionCandidates.find(c => c.assemblyCtgId === 2).ctg);
+    for (const ctg of ctgs) for (const field of ["telomereMarks", "centromereMarks"]) ctg[field] = [{ ctgStart: 3001, ctgEnd: 3100 }];
+    const read = html => [...html.matchAll(/<rect\s+class="track-(?:telomere|centromere)-marker[^>]*>/g)].map(([tag]) => attr(tag,"x"));
+    const before = read(renderAssemblyPage(state));
+    assert.equal(before.length, 4);
+    if (mode === "composition") state.assembly.subview.summary.members.find(m => m.assemblyCtgId === 2).flipped = true;
+    else state.assembly.subview.flippedCtgs = [{ slot: "bottom", contigId: 2 }];
+    const after = read(renderAssemblyPage(state));
+    assert.deepEqual(before.slice(0,2), after.slice(0,2));
+    assert.ok(Number(after[2]) > Number(before[2]) && Number(after[3]) > Number(before[3]));
+  });
+}

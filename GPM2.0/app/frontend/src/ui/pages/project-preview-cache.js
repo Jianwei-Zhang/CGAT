@@ -2,7 +2,7 @@ import { previewSemanticSignature, previewMutationStamp } from "../../services/p
 import { normalizeFinalPathByChr } from "./assembly/final-path-state.js";
 import { previewProjectKey, previewSourceRange } from "./project-preview-state.js";
 
-export const PREVIEW_MODEL_VERSION = 9;
+export const PREVIEW_MODEL_VERSION = 10;
 const sessions = new WeakMap();
 const domEntries = new Map();
 const DOM = Symbol("previewDom");
@@ -40,7 +40,7 @@ export function previewStateIsApplicable(state) {
 
 export function compactPreviewInputs({ chromosomes, ctgs, datasets, project, ...rest }) {
   const fields = ["assemblyCtgId", "name", "originId", "originSourceSeqId", "totalLength", "datasetId", "datasetName",
-    "assignedChrName", "coAssignedChrNames", "anchorStart", "orient", "refOrient", "sourceFragment", "memberCount"];
+    "assignedChrName", "coAssignedChrNames", "anchorStart", "orient", "refOrient", "sourceFragment", "memberCount", "previewMarks"];
   return { ...rest, chromosomes, project: { primaryDatasetId: project.primaryDatasetId,
     supportDatasetIds: project.supportDatasetIds, phasedAssemblyEnabled: project.phasedAssemblyEnabled },
     datasets: (datasets || []).map(ds => ({ datasetId: ds.datasetId, name: ds.name, label: ds.label })),
@@ -105,8 +105,11 @@ export function isPreviewSnapshot(snapshot) {
   const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
   const finite = value => typeof value === "number" && Number.isFinite(value);
   const color = value => typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value);
+  const validMarks = item => item.marks === undefined || (Array.isArray(item.marks) && item.marks.every(m =>
+    object(m) && ["tel", "cen"].includes(m.kind) && Number.isSafeInteger(m.start) && Number.isSafeInteger(m.end)
+    && m.start >= 0 && m.end > m.start && m.end <= item.length));
   const part = value => object(value) && finite(value.start) && value.start >= 0
-    && finite(value.length) && value.length > 0 && color(value.color)
+    && finite(value.length) && value.length > 0 && validMarks(value) && color(value.color)
     && ["primary", "companion", "ref"].includes(value.role)
     && typeof value.gap === "boolean" && typeof value.pathName === "string"
     && Number.isInteger(value.index) && value.index >= 0 && object(value.segment)
@@ -116,7 +119,7 @@ export function isPreviewSnapshot(snapshot) {
   const patch = value => object(value) && finite(value.start) && finite(value.end) && part(value.part);
   const sourceItem = (item, positioned) => object(item) && typeof item.name === "string"
     && (positioned ? finite(item.start) && item.lane === 0 : item.start === null)
-    && finite(item.length) && item.length > 0 && typeof item.reverse === "boolean"
+    && finite(item.length) && item.length > 0 && validMarks(item) && typeof item.reverse === "boolean"
     && (!item.alignment || (object(item.alignment) && typeof item.alignment.pathName === "string"
       && Number.isInteger(item.alignment.index) && finite(item.alignment.offset)
       && finite(item.alignment.usedStart) && finite(item.alignment.usedEnd)))

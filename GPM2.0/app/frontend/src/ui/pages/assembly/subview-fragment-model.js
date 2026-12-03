@@ -345,11 +345,15 @@ export function projectLocalAlignment(top, bottom, topId, bottomId, coordinates)
 }
 
 export function projectLocalNRegions(member, candidates, compatible = (candidate) => candidate.sourceKey === member.sourceKey) {
+  return projectLocalMarks(member, candidates, compatible, "nRegions");
+}
+
+export function projectLocalMarks(member, candidates, compatible, field) {
   if (!member.localFragment) return null;
   const regions = [];
   for (const id of memberBackingIds(member)) {
     const candidate = candidates.find((entry) => entry.assemblyCtgId === id && compatible(entry));
-    for (const region of candidate?.ctg?.nRegions || []) {
+    for (const region of candidate?.ctg?.[field] || []) {
       const a = projectBackingCoordinate(member, id, Number(region.ctgStart ?? region.ctg_start ?? region.startBp));
       const b = projectBackingCoordinate(member, id, Number(region.ctgEnd ?? region.ctg_end ?? region.endBp));
       if (![a, b].every(Number.isFinite)) continue;

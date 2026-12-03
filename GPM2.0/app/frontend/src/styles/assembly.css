@@ -1589,8 +1589,12 @@
 }
 .assembly-marker-display-menu label { display: flex; align-items: center; gap: 6px; padding: 4px; white-space: nowrap; cursor: pointer; }
 .assembly-marker-display-menu[hidden] { display: none; }
-.assembly-track-unified[data-show-telomeres="false"] .track-telomere-marker,
-.assembly-track-unified[data-show-centromeres="false"] .track-centromere-marker { display: none; }
+[data-show-telomeres="false"] .track-telomere-marker,
+[data-show-centromeres="false"] .track-centromere-marker,
+[data-show-telomeres="false"] [data-path-mark="tel"],
+[data-show-centromeres="false"] [data-path-mark="cen"] { display: none; }
+.end-marker-controls { display: inline-flex; align-items: center; gap: 0.5em; font-size: var(--font-small); }
+.end-marker-controls label { display: inline-flex; align-items: center; white-space: nowrap; }
 
 .track-telomere-marker {
   fill: #b33f4a;

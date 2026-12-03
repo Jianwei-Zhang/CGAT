@@ -1,3 +1,4 @@
+import { createSegmentMarkerProjector, markerBarRect, markerCheckboxes, markerColors, markerVisibilityAttrs } from "./end-marker-projection.js";
 import { buildFinalPathTooltip, describeFinalPathRefinement } from "./final-path-presentation.js";
 import { createContigColorResolver } from "./contig-colors.js";
 import { FINAL_PATH_SEGMENT_MIN_WIDTH_PX, resolveFinalPathVisualLayouts } from "./final-path-visual-layout.js";
@@ -548,6 +549,8 @@ function renderFinalPathExportMenu({
       >${escapeHtml(labels.finalPathExport || "Export")}</button>
       <div class="final-path-export-menu is-hidden" data-final-path-export-menu>
         <button type="button" class="final-path-export-item" data-final-path-export-action="png">${escapeHtml(labels.finalPathExportPng || "图(.png)")}</button>
+        <button type="button" class="final-path-export-item" data-final-path-export-action="svg">${escapeHtml(labels.finalPathExportSvg || "图(.svg)")}</button>
+        <button type="button" class="final-path-export-item" data-final-path-export-action="pdf">${escapeHtml(labels.finalPathExportPdf || "图(.pdf)")}</button>
         <button type="button" class="final-path-export-item" data-final-path-export-action="tsv">${escapeHtml(labels.finalPathExportTsv || "表(.tsv)")}</button>
         ${logItem}
         ${fastaItem}
@@ -1080,6 +1083,7 @@ export function renderFinalPathGraph({
   controlledTooltips = false,
 }) {
   const resolveColorRole = createContigColorResolver({ ...ctgColorContext, primaryDatasetName });
+  const projectMarks = createSegmentMarkerProjector([...(ctgColorContext.sourceCtgs || []), ...(ctgColorContext.markerSources || [])]);
   const segments = resolveGraphSegmentsForRender(finalPathEntry, previewSegmentOrder);
   const actualSpanBp = Math.max(1, normalizePositiveInt(resolveFinalPathTotalLengthBp(finalPathEntry)) ?? 1);
   const domainSpanBp = Math.max(actualSpanBp, normalizePositiveInt(scaleDomainSpanBp) ?? actualSpanBp);
@@ -1338,6 +1342,10 @@ export function renderFinalPathGraph({
           >
             ${controlledTooltips ? `<desc>${escapeHtml(tooltipText)}</desc>` : `<title>${escapeHtml(tooltipText)}</title>`}
           </rect>
+          ${projectMarks(segment).map(mark => {
+            const ink = markerBarRect(mark, resolveFinalPathSegmentLengthBp(segment), { x: visualStartX, width: barWidth });
+            return `<rect data-path-mark="${mark.kind}" x="${ink.x.toFixed(2)}" y="${graphMetrics.barY + 1}" width="${ink.width.toFixed(2)}" height="${graphMetrics.barHeight - 2}" fill="${markerColors[mark.kind]}" pointer-events="none"/>`;
+          }).join("")}
           ${labelPlacement && !labelPlacement.hidden
             ? `<text class="track-ctg-label${toneClass}${labelPlacement.classSuffix}" x="${labelPlacement.x.toFixed(2)}" y="${labelPlacement.y.toFixed(2)}"${labelPlacement.transformAttr} text-anchor="${labelPlacement.textAnchor}">${escapeHtml(graphLabelText)}</text>`
             : ""}
@@ -1366,7 +1374,7 @@ export function renderFinalPathGraph({
       ><strong>${escapeHtml(normalizedAllGraphLabel || "Final Path")}</strong></div>
       <div class="assembly-track-scroll assembly-final-path-svg-wrap" data-final-path-graph-viewport>
         <svg
-          class="assembly-track-svg assembly-final-path-svg"
+          class="assembly-track-svg assembly-final-path-svg" ${markerVisibilityAttrs(trackControls)}
           data-final-path-graph-svg
          ${targetChrAttr}
           width="${renderInnerWidth}"
@@ -1874,6 +1882,7 @@ export function renderFinalPathCard(
         <div class="final-path-card-title-row">
           <strong>${escapeHtml(title)}</strong>
           ${phasedSelector}
+          ${normalizedViewMode === "graph" ? `<span class="end-marker-controls">${markerCheckboxes(trackControls, trackLabels, escapeHtml)}</span>` : ""}
           <div class="final-path-card-toggle" role="tablist" aria-label="${escapeAttr(title)}">
             <button
               type="button"

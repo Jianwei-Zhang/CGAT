@@ -154,6 +154,8 @@ enum Commands {
     ListProjectChromosomes {
         workspace_root: PathBuf,
         project_id: i64,
+        #[arg(long)]
+        include_marker_sources: bool,
     },
     ListNewSequences {
         workspace_root: PathBuf,

@@ -9,13 +9,18 @@ const projections = html => [...html.matchAll(/data-source-interval-projection="
 
 test("real Main and clipped/reversed Local rendering publish biological intervals independently of plot positions", () => {
   const ctg = { assemblyCtgId: 1, datasetId: 1, datasetName: "Data", name: "ctg1", totalLength: 10000,
-    anchorStart: 900000, refOrient: "+", assignedChrName: "Chr01" };
+    telomereMarks: [{ctgStart:3990,ctgEnd:4020},{ctgStart:1,ctgEnd:5}],
+    centromereMarks: [{ctgStart:7999,ctgEnd:8002}], anchorStart: 900000, refOrient: "+", assignedChrName: "Chr01" };
   const candidates = buildSubviewCompositionCandidates({ primaryDatasetId: 1, allChrCtgs: [ctg] });
   const parent = normalizeSubviewComposition({ members: [{ ...candidates[0], lane: "top", xBp: 123456 }] }).members[0];
   const member = sliceLocalMember(parent, 4001, 8000); member.flipped = true;
   const html = renderAssemblyPage(createState({ assembly: { chrCtgs: [ctg],
     subview: applySubviewComposition({}, { members: [member] }), subviewCompositionCandidates: candidates,
     subviewCompositionCandidatesLoaded: true } }));
+  const local = html.slice(html.indexOf('class="assembly-track-svg subview-track-svg"')).split("</svg>")[0];
+  assert.equal((local.match(/data-telomere-marker="1"/g) || []).length, 1);
+  assert.match(local, /data-telomere-ctg-start="1"\s+data-telomere-ctg-end="20"/);
+  assert.match(local, /data-centromere-ctg-start="3999"\s+data-centromere-ctg-end="4000"/);
   const ranges = projections(html);
   assert.ok(ranges.some(range => range.assemblyCtgId === 1 && range.sourceStart === 1 && range.sourceEnd === 10000));
   assert.ok(ranges.some(range => range.parts?.[0].assemblyCtgId === 1 && range.sourceStart === 4001

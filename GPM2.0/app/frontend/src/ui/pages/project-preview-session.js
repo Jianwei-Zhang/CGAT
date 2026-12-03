@@ -2,7 +2,7 @@
 // localStorage; changing datasets/models must not change scientific metadata.
 const sessions = new Map();
 export function projectPreviewSession(key) {
-  if (!sessions.has(key)) sessions.set(key, { expanded: new Set(), scrollTop: 0, scrollLeft: 0 });
+  if (!sessions.has(key)) sessions.set(key, { expanded: new Set(), showTelomeres: true, showCentromeres: true, scrollTop: 0, scrollLeft: 0 });
   return sessions.get(key);
 }
 export function toggleProjectPreviewChromosome(key, chrName) {

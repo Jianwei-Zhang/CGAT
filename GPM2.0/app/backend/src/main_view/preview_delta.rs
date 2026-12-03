@@ -148,6 +148,43 @@ mod tests {
         }
     }
     #[test]
+    fn compact_marks_in_a_scoped_delta_match_the_clipped_reverse_full_read() {
+        let c = seed();
+        c.execute_batch("DROP TABLE source_seq_telomere_mark;
+            INSERT INTO source_seq_centromere_mark(source_seq_id,cen_id,assigned_chr_name,query_name,start_bp,end_bp,strand,align_length,identity,mapq)
+              VALUES(1,'cen','Chr01','q',2,5,'+',4,99,60);
+            PRAGMA query_only=ON;").unwrap();
+        let delta = read_with_connection(&c, 1, &scope()).unwrap();
+        assert!(!delta.full);
+        equivalent(&c, &delta);
+        let catalog =
+            serde_json::to_value(super::super::end_marks::marker_sources(&c, 1).unwrap()).unwrap();
+        let sources = catalog.as_array().unwrap();
+        assert_eq!(sources.len(), 2);
+        assert!(
+            sources.iter().all(
+                |source| source["originId"] == "scaffold" && source["datasetName"] == "primary"
+            )
+        );
+        let mut marks = delta
+            .items
+            .iter()
+            .flat_map(|ctg| {
+                ctg.preview_marks
+                    .iter()
+                    .map(|m| serde_json::to_value(m).unwrap())
+            })
+            .collect::<Vec<_>>();
+        marks.sort_by_key(|m| m["startBp"].as_i64().unwrap());
+        assert_eq!(
+            marks,
+            vec![
+                serde_json::json!({"kind":"cen","startBp":2,"endBp":2,"ctgStart":1,"ctgEnd":1}),
+                serde_json::json!({"kind":"cen","startBp":4,"endBp":5,"ctgStart":2,"ctgEnd":3})
+            ]
+        );
+    }
+    #[test]
     fn source_closure_keeps_reverse_fragment_provenance_coassignment_and_unplaced_members() {
         let c = seed();
         c.execute_batch("UPDATE assembly_ctg SET assigned_chr_name='Chr02' WHERE assembly_seq_id=(SELECT MIN(id) FROM assembly_seq WHERE instance_key LIKE 'n-fragment:%');").unwrap();

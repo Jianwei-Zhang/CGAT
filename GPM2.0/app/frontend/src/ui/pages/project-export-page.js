@@ -3,7 +3,7 @@ import { groupProjectOverviewSources } from "./project-overview-sources.js";
 import { previewMutationStamp } from "../../services/preview-content-events.js";
 import { exportJobScope, currentProjectExportJob, beginProjectExportJob, ownsCurrentProjectExport,
   updateProjectExportJob, syncCurrentProjectExportJob, finishProjectExportJob } from "../../services/project-export-jobs.js";
-import { renderProjectPreviewCount, renderProjectPreviewControls, applyProjectPreviewFilter, toggleAllProjectPreviewChromosomes, renderProjectPreviewPage, bindProjectPreviewPage, unbindProjectPreviewPage, restoreProjectPreviewScroll } from "./project-preview-page.js";
+import { togglePreviewMarkers, renderProjectPreviewCount, renderProjectPreviewControls, applyProjectPreviewFilter, toggleAllProjectPreviewChromosomes, renderProjectPreviewPage, bindProjectPreviewPage, unbindProjectPreviewPage, restoreProjectPreviewScroll } from "./project-preview-page.js";
 import { getPreviewFilterState } from "./project-overview-sections.js";
 import { rememberProjectPreviewDom, restoreProjectPreviewDom } from "./project-preview-cache.js";
 import {
@@ -2312,6 +2312,8 @@ export function bindProjectExportPage(host, store, deps = {}) {
   };
   host.addEventListener("click", async (event) => {
     if (store.getState().activeRoute && !["importer", "projectExport"].includes(store.getState().activeRoute)) return;
+    const markerToggle = event.target?.closest?.("[data-preview-marker-toggle]");
+    if (markerToggle) { togglePreviewMarkers(host, store.getState(), markerToggle); return; }
     const gapsFilterBtn = event.target?.closest?.("[data-preview-filter-gaps]");
     if (gapsFilterBtn) {
       const previewHost = host.querySelector?.("[data-overview-preview]");

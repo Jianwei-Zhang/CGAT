@@ -10,6 +10,8 @@ use crate::reference_segments::{
     map_paf_query_interval_to_ref_span, split_paf_hit_by_reference_gaps,
 };
 
+mod end_marks;
+pub use end_marks::project_marker_sources;
 pub mod overview;
 #[cfg(test)]
 mod performance_profile;
@@ -59,6 +61,8 @@ pub struct ChrViewCtgItem {
     pub hits: Vec<ChrViewHitItem>,
     pub n_regions: Vec<ChrViewNRegionItem>,
     pub source_fragment: Option<SourceFragment>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub preview_marks: Vec<end_marks::PreviewMark>,
     pub telomere_marks: Vec<ChrViewTelomereMarkItem>,
     pub centromere_marks: Vec<ChrViewCentromereMarkItem>,
 }
@@ -588,8 +592,7 @@ fn list_chr_view_ctgs_with_source_scope(
     )?;
     source_fragment_bulk::populate_source_fragments(conn, project_id, &mut ctgs)?;
 
-    // Preview needs placement and provenance only. Hits, N regions and end marks
-    // are Assembly evidence and require several additional queries per contig.
+    end_marks::populate(conn, project_id, &mut ctgs, include_details)?;
     if !include_details {
         return Ok(ctgs);
     }
@@ -622,18 +625,6 @@ fn list_chr_view_ctgs_with_source_scope(
         )?;
         ctg.n_regions =
             list_chr_view_n_regions_with_connection(conn, project_id, ctg.assembly_ctg_id)?;
-        if ctg.dataset_id == Some(primary_dataset_id) {
-            ctg.telomere_marks = list_chr_view_telomere_marks_with_connection(
-                conn,
-                project_id,
-                ctg.assembly_ctg_id,
-            )?;
-            ctg.centromere_marks = list_chr_view_centromere_marks_with_connection(
-                conn,
-                project_id,
-                ctg.assembly_ctg_id,
-            )?;
-        }
     }
 
     Ok(ctgs)
@@ -708,6 +699,7 @@ fn decode_chr_view_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChrViewCtgIt
         hits: Vec::new(),
         n_regions: Vec::new(),
         source_fragment: None,
+        preview_marks: Vec::new(),
         telomere_marks: Vec::new(),
         centromere_marks: Vec::new(),
     })
@@ -838,31 +830,6 @@ struct ChrViewNRegionRow {
 }
 
 #[derive(Debug, Clone)]
-struct ChrViewTelomereMarkRow {
-    rule_id: String,
-    motif: String,
-    min_repeat: i64,
-    repeat_count: i64,
-    start_bp: i64,
-    end_bp: i64,
-    strand: String,
-    provenance_json: String,
-}
-
-#[derive(Debug, Clone)]
-struct ChrViewCentromereMarkRow {
-    cen_id: String,
-    query_name: String,
-    start_bp: i64,
-    end_bp: i64,
-    strand: String,
-    align_length: i64,
-    identity: f64,
-    mapq: i64,
-    provenance_json: String,
-}
-
-#[derive(Debug, Clone)]
 struct ReferenceTrackHitRow {
     hit_id: i64,
     dataset_id: i64,
@@ -957,199 +924,6 @@ fn load_chr_view_n_region_rows(
     .context("failed to query chr view n regions")?
     .collect::<std::result::Result<Vec<_>, _>>()
     .context("failed to decode chr view n regions")
-}
-
-fn list_chr_view_telomere_marks_with_connection(
-    conn: &Connection,
-    project_id: i64,
-    assembly_ctg_id: i64,
-) -> Result<Vec<ChrViewTelomereMarkItem>> {
-    let member_layouts = load_chr_view_member_layouts(conn, project_id, assembly_ctg_id)?;
-    if member_layouts.is_empty() {
-        return Ok(Vec::new());
-    }
-    let Some(layout) = member_layouts.first() else {
-        return Ok(Vec::new());
-    };
-    let mark_rows = load_chr_view_telomere_mark_rows(conn, project_id, assembly_ctg_id)?;
-    let mut marks = Vec::with_capacity(mark_rows.len());
-    for row in mark_rows {
-        let clipped_start = row.start_bp.max(layout.source_start);
-        let clipped_end = row.end_bp.min(layout.source_end);
-        if clipped_start > clipped_end {
-            continue;
-        }
-        let (ctg_start, ctg_end) = if layout.orient == "-" {
-            (
-                layout.ctg_offset + (layout.source_end - clipped_end + 1),
-                layout.ctg_offset + (layout.source_end - clipped_start + 1),
-            )
-        } else {
-            (
-                layout.ctg_offset + (clipped_start - layout.source_start + 1),
-                layout.ctg_offset + (clipped_end - layout.source_start + 1),
-            )
-        };
-        marks.push(ChrViewTelomereMarkItem {
-            provenance_json: row.provenance_json,
-            rule_id: row.rule_id,
-            motif: row.motif,
-            min_repeat: row.min_repeat,
-            repeat_count: row.repeat_count,
-            start_bp: clipped_start,
-            end_bp: clipped_end,
-            strand: row.strand,
-            ctg_start,
-            ctg_end,
-        });
-    }
-    marks.sort_by_key(|mark| (mark.ctg_start, mark.ctg_end, mark.rule_id.clone()));
-    Ok(marks)
-}
-
-fn list_chr_view_centromere_marks_with_connection(
-    conn: &Connection,
-    project_id: i64,
-    assembly_ctg_id: i64,
-) -> Result<Vec<ChrViewCentromereMarkItem>> {
-    let member_layouts = load_chr_view_member_layouts(conn, project_id, assembly_ctg_id)?;
-    if member_layouts.is_empty() {
-        return Ok(Vec::new());
-    }
-    let Some(layout) = member_layouts.first() else {
-        return Ok(Vec::new());
-    };
-    let mark_rows = load_chr_view_centromere_mark_rows(conn, project_id, assembly_ctg_id)?;
-    let mut marks = Vec::with_capacity(mark_rows.len());
-    for row in mark_rows {
-        let clipped_start = row.start_bp.max(layout.source_start);
-        let clipped_end = row.end_bp.min(layout.source_end);
-        if clipped_start > clipped_end {
-            continue;
-        }
-        let (ctg_start, ctg_end) = if layout.orient == "-" {
-            (
-                layout.ctg_offset + (layout.source_end - clipped_end + 1),
-                layout.ctg_offset + (layout.source_end - clipped_start + 1),
-            )
-        } else {
-            (
-                layout.ctg_offset + (clipped_start - layout.source_start + 1),
-                layout.ctg_offset + (clipped_end - layout.source_start + 1),
-            )
-        };
-        marks.push(ChrViewCentromereMarkItem {
-            provenance_json: row.provenance_json,
-            cen_id: row.cen_id,
-            query_name: row.query_name,
-            start_bp: clipped_start,
-            end_bp: clipped_end,
-            strand: row.strand,
-            align_length: row.align_length,
-            identity: row.identity,
-            mapq: row.mapq,
-            ctg_start,
-            ctg_end,
-        });
-    }
-    marks.sort_by(|left, right| {
-        (left.ctg_start, left.ctg_end, &left.cen_id).cmp(&(
-            right.ctg_start,
-            right.ctg_end,
-            &right.cen_id,
-        ))
-    });
-    Ok(marks)
-}
-
-fn load_chr_view_centromere_mark_rows(
-    conn: &Connection,
-    project_id: i64,
-    assembly_ctg_id: i64,
-) -> Result<Vec<ChrViewCentromereMarkRow>> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT
-                cm.cen_id,
-                cm.query_name,
-                cm.start_bp,
-                cm.end_bp,
-                cm.strand,
-                cm.align_length,
-                cm.identity,
-                cm.mapq,
-                cm.provenance_json
-             FROM assembly_ctg c
-             JOIN assembly_seq s ON s.id = c.assembly_seq_id
-             JOIN source_seq ss ON ss.id = s.source_seq_id
-             JOIN source_seq_centromere_mark cm ON cm.source_seq_id = ss.id
-             WHERE c.id = ?1
-               AND c.project_id = ?2
-               AND s.hidden = 0
-               AND cm.assigned_chr_name = c.assigned_chr_name
-             ORDER BY cm.start_bp, cm.end_bp, cm.cen_id",
-        )
-        .context("failed to prepare chr view centromere mark query")?;
-    stmt.query_map(params![assembly_ctg_id, project_id], |row| {
-        Ok(ChrViewCentromereMarkRow {
-            cen_id: row.get(0)?,
-            query_name: row.get(1)?,
-            start_bp: row.get(2)?,
-            end_bp: row.get(3)?,
-            strand: row.get(4)?,
-            align_length: row.get(5)?,
-            identity: row.get(6)?,
-            mapq: row.get(7)?,
-            provenance_json: row.get(8)?,
-        })
-    })
-    .context("failed to query chr view centromere marks")?
-    .collect::<std::result::Result<Vec<_>, _>>()
-    .context("failed to decode chr view centromere marks")
-}
-
-fn load_chr_view_telomere_mark_rows(
-    conn: &Connection,
-    project_id: i64,
-    assembly_ctg_id: i64,
-) -> Result<Vec<ChrViewTelomereMarkRow>> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT
-                tm.rule_id,
-                tm.motif,
-                tm.min_repeat,
-                tm.repeat_count,
-                tm.start_bp,
-                tm.end_bp,
-                tm.strand,
-                tm.provenance_json
-             FROM assembly_ctg c
-             JOIN assembly_seq s ON s.id = c.assembly_seq_id
-             JOIN source_seq ss ON ss.id = s.source_seq_id
-             JOIN source_seq_telomere_mark tm ON tm.source_seq_id = ss.id
-             WHERE c.id = ?1
-               AND c.project_id = ?2
-               AND s.hidden = 0
-               AND tm.assigned_chr_name = c.assigned_chr_name
-             ORDER BY tm.start_bp, tm.end_bp, tm.rule_id",
-        )
-        .context("failed to prepare chr view telomere mark query")?;
-    stmt.query_map(params![assembly_ctg_id, project_id], |row| {
-        Ok(ChrViewTelomereMarkRow {
-            rule_id: row.get(0)?,
-            motif: row.get(1)?,
-            min_repeat: row.get(2)?,
-            repeat_count: row.get(3)?,
-            start_bp: row.get(4)?,
-            end_bp: row.get(5)?,
-            strand: row.get(6)?,
-            provenance_json: row.get(7)?,
-        })
-    })
-    .context("failed to query chr view telomere marks")?
-    .collect::<std::result::Result<Vec<_>, _>>()
-    .context("failed to decode chr view telomere marks")
 }
 
 /// Project one existing contig against all Ref chromosomes using the exact same
@@ -2726,8 +2500,12 @@ mod tests {
         assert_eq!(support_ctgs[0].total_length, 300);
         assert_eq!(support_ctgs[0].hits.len(), 1);
         assert_eq!(support_ctgs[0].hits[0].source_seq_id, 2);
-        assert!(support_ctgs[0].telomere_marks.is_empty());
-        assert!(support_ctgs[0].centromere_marks.is_empty());
+        assert_eq!(support_ctgs[0].telomere_marks[0].repeat_count, 22);
+        assert_eq!(support_ctgs[0].centromere_marks[0].identity, 95.0);
+        let preview =
+            list_chr_view_ctgs_with_connection_options(&conn, 1, None, Some(2), false).unwrap();
+        assert_eq!(preview[0].preview_marks.len(), 2);
+        assert!(preview[0].telomere_marks.is_empty());
     }
 
     #[test]

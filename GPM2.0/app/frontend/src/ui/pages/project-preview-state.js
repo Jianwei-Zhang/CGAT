@@ -1,3 +1,4 @@
+import { createSegmentMarkerProjector, sourceBarMarks } from "./assembly/end-marker-projection.js";
 import {
   isFinalPathGapSegment,
   isFinalPathRefSegment,
@@ -18,8 +19,8 @@ export function previewSourceRange(segment) {
   const source = segment?.source || {};
   const sourceLocated = Boolean(text(source.dataset) && text(source.contig));
   const original = sourceLocated || !positive(segment?.assemblyCtgId);
-  const start = positive(sourceLocated ? source.start ?? segment.start : segment?.start);
-  const end = positive(sourceLocated ? source.end ?? segment.end : segment?.end);
+  const start = positive(segment?.start ?? source.start);
+  const end = positive(segment?.end ?? source.end);
   return {
     datasetName: text(sourceLocated ? source.dataset : segment?.datasetName),
     contigName: text(sourceLocated ? source.contig : segment?.originId || segment?.ctgName),
@@ -27,7 +28,9 @@ export function previewSourceRange(segment) {
     original,
     start: Math.min(start, end), end: Math.max(start, end),
     valid: start > 0 && end > 0,
-    orient: source.orientation || segment?.orient || (start > end ? "-" : "+"),
+    // Committed editable rows encode orientation in their ordered endpoints.
+    // Raw locator-only inputs can instead carry an explicit source orientation.
+    orient: segment?.orient || (start > end ? "-" : segment?.segmentId ? "+" : source.orientation || "+"),
   };
 }
 
@@ -107,6 +110,7 @@ function referencePlacement(rows, highlights, chrName, refLength, primaryDataset
 
 export function buildProjectPreviewModel({ chromosomes = [], referenceGenomeId = 0, ctgs = [],
   datasets = [], project = {}, finalPathByChr = {}, phasedChrTracksByChr = {} } = {}) {
+  const projectMarks = createSegmentMarkerProjector(ctgs);
   const byId = new Map(), bySource = new Map(), byChr = new Map();
   const sourceKey = (dataset, contig) => JSON.stringify([text(dataset), text(contig)]);
   ctgs.forEach(ctg => {
@@ -181,6 +185,8 @@ export function buildProjectPreviewModel({ chromosomes = [], referenceGenomeId =
         const length = resolveFinalPathSegmentLengthBp(segment);
         if (!(length > 0)) { unresolvedCount++; continue; }
         const part = { segment, pathName: name, index: parts.length, start: cursor, length, gap: isFinalPathGapSegment(segment), role: "ref", color: DEFAULT_CONTIG_PALETTE.ref.fill };
+        const marks = projectMarks(segment, previewSourceRange(segment).orient);
+        if (marks.length) part.marks = marks;
         cursor += length;
         if (!part.gap && isFinalPathRefSegment(segment)) {
           const range = resolveFinalPathRefSegmentAbsoluteRange(segment);
@@ -276,6 +282,8 @@ export function buildProjectPreviewModel({ chromosomes = [], referenceGenomeId =
               ? { ...patch, start: item.length - patch.end, end: item.length - patch.start } : patch) };
         }
         if (adopted) item.alignment = adopted.alignment;
+        const marks = sourceBarMarks(item.ctg, item.length, item.reverse);
+        if (marks.length) item.marks = marks;
         item.displayOrient = (item.ctg.orient === "-") !== item.reverse ? "-" : "+";
         // Mirrors of the same original interval can be provenance aliases.
         // Suppress only aliases with identical provenance AND placement;

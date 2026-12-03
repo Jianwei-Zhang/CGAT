@@ -55,7 +55,7 @@ pub fn get_project_overview_sources_with_connection(
         .collect::<std::result::Result<Vec<_>, _>>()?;
     // One project-wide summary fetch replaces all per-chromosome full-evidence
     // calls. Keep the existing provenance/ordering rules; do not compute hits,
-    // N regions, telomere marks, centromere marks or CIGAR projection here.
+    // N regions, rich annotation provenance or CIGAR projection here.
     let ctgs = list_chr_view_ctgs_with_connection_options(conn, project_id, None, None, false)?
         .into_iter()
         .filter(|ctg| {
@@ -64,7 +64,7 @@ pub fn get_project_overview_sources_with_connection(
                 .is_some_and(|name| known_chromosomes.contains(name))
         })
         .map(|ctg| {
-            json!({
+            let mut row = json!({
                 "assemblyCtgId": ctg.assembly_ctg_id,
                 "name": ctg.name,
                 "originId": ctg.origin_id,
@@ -83,7 +83,11 @@ pub fn get_project_overview_sources_with_connection(
                 "derivedTargetDatasetId": ctg.derived_target_dataset_id,
                 "derivedTargetDatasetName": ctg.derived_target_dataset_name,
                 "sourceFragment": ctg.source_fragment
-            })
+            });
+            if !ctg.preview_marks.is_empty() {
+                row["previewMarks"] = json!(ctg.preview_marks);
+            }
+            row
         })
         .collect::<Vec<_>>();
     let mut phased_tracks_by_chr = BTreeMap::<String, Vec<Value>>::new();

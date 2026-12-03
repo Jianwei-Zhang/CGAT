@@ -364,11 +364,13 @@ function buildFallbackFinalPathGraphCardHtml({ state, finalPathEntry, trackViewp
       chrName: resolveCurrentFinalPathChrName(assembly) || finalPathEntry?.chrName,
       finalPathEntry,
       viewMode: "graph",
-      trackView: assembly.finalPathTrackView,
+      trackView: { ...assembly.finalPathTrackView, showTelomeres: assembly.trackView?.showTelomeres,
+        showCentromeres: assembly.trackView?.showCentromeres },
       trackViewportPx,
       primaryDatasetName,
       ctgColorContext: { primaryCtgs: assembly.chrCtgs, supportCtgs: assembly.supportChrCtgs,
-        supportMirroredCtgs: assembly.supportMirroredCtgs, sourceCtgs: collectFinalPathSourceCtgs(assembly) },
+        supportMirroredCtgs: assembly.supportMirroredCtgs, sourceCtgs: collectFinalPathSourceCtgs(assembly),
+        markerSources: assembly.finalPathMarkerSources },
     },
     {
       escapeAttr,
@@ -379,7 +381,7 @@ function buildFallbackFinalPathGraphCardHtml({ state, finalPathEntry, trackViewp
 }
 
 function resolveHtmlStringFinalPathViewportSnapshot(graphCardHtml, trackViewportPx = 0) {
-  const svgMarkup = String(graphCardHtml.match(/<svg[\s\S]*?<\/svg>/i)?.[0] || "");
+  const svgMarkup = String(graphCardHtml.match(/<svg\b[^>]*data-final-path-graph-svg[^>]*>[\s\S]*?<\/svg>/i)?.[0] || "");
   const resolvedViewportWidth = normalizePositiveNumber(trackViewportPx, 0);
   return {
     width: resolvedViewportWidth || normalizePositiveNumber(svgMarkup.match(/\bwidth="([^"]+)"/i)?.[1], 1200),
@@ -528,7 +530,7 @@ export function planFinalPathExportSteps({
   const normalizedKind = normalizeString(kind).toLowerCase();
   const kinds = ["png", "tsv", ...(canExportLog ? ["log"] : []), ...(canExportFasta ? ["fasta"] : []), "agp"];
   const planned = normalizedKind === "all" ? kinds
-    : [...kinds, "refinement-current-chr", "refine-jobs", "degap-jobs"].filter(kind => kind === normalizedKind);
+    : [...kinds, "svg", "pdf", "refinement-current-chr", "refine-jobs", "degap-jobs"].filter(kind => kind === normalizedKind);
   return planned.map(kind => ({ kind,
     ...(kind === "agp" ? { includeComponents: canExportFasta } : {}),
     outputPath: normalizedKind === "all" ? joinOutputPath(targetPath, `${baseName}.${kind}`) : targetPath,
@@ -577,6 +579,11 @@ export function buildViewportScopedSvgMarkup(snapshot) {
   let scopedMarkup = svgMarkup
     .replace(/width="[^"]*"/i, `width="${width}"`)
     .replace(/height="[^"]*"/i, `height="${height}"`);
+  for (const [kind, attr] of [["tel", "telomeres"], ["cen", "centromeres"]]) {
+    if (scopedMarkup.slice(0, scopedMarkup.indexOf(">") + 1).includes(`data-show-${attr}="false"`)) {
+      scopedMarkup = scopedMarkup.replace(new RegExp(`<rect\\b[^>]*data-path-mark="${kind}"[^>]*(?:/>|></rect>)`, "g"), "");
+    }
+  }
   if (/viewBox="[^"]*"/i.test(scopedMarkup)) {
     scopedMarkup = scopedMarkup.replace(
       /viewBox="[^"]*"/i,
@@ -719,10 +726,10 @@ export async function resolveFinalPathExportTarget({ state, kind, baseName, deps
   const pickDirectoryPathImpl = deps.pickDirectoryPath || pickDirectoryPath;
   const normalizedKind = normalizeString(kind).toLowerCase();
 
-  if (normalizedKind === "png") {
+  if (["png", "svg", "pdf"].includes(normalizedKind)) {
     return pickSaveFilePathImpl({
-      defaultPath: `${baseName}.png`,
-      filters: [{ name: "PNG", extensions: ["png"] }],
+      defaultPath: `${baseName}.${normalizedKind}`,
+      filters: [{ name: normalizedKind.toUpperCase(), extensions: [normalizedKind] }],
     }, state);
   }
   if (normalizedKind === "tsv") {
@@ -814,6 +821,20 @@ export async function runFinalPathExportStep({
     deps,
   });
 
+  if (step?.kind === "svg") {
+    await writeTextFileImpl({ outputPath: step.outputPath, text: buildViewportScopedSvgMarkup(viewportSnapshot()), stateOrLocale: state });
+    return { outputPath: step.outputPath };
+  }
+  if (step?.kind === "pdf") {
+    const snapshot = viewportSnapshot();
+    const { PDFDocument } = await import("pdf-lib");
+    const pdf = await PDFDocument.create();
+    const image = await pdf.embedPng(await renderPngImpl(snapshot));
+    const width = snapshot.width * 0.75, height = snapshot.height * 0.75;
+    pdf.addPage([width, height]).drawImage(image, { x: 0, y: 0, width, height });
+    await writeBinaryFileImpl({ outputPath: step.outputPath, bytesBase64: await pdf.saveAsBase64(), stateOrLocale: state });
+    return { outputPath: step.outputPath };
+  }
   if (step?.kind === "png") {
     await writeBinaryFileImpl({
       outputPath: step.outputPath,
