@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from report_privacy import hide_paths, private_reads, public_inputs
+from backbone_report import refinement_stage, run_overview, stages
 from server_report_collect import (
     capture_final, collect_lgz_result, collect_unit, final_summary, inputs,
 )
@@ -204,25 +205,26 @@ class ReportSession:
     def snapshot_extensions(self):
         timing = timing_summary(self.layout, (r for _,r in self.records.values()))
         extra = {}
+        cfg = ledger = None
         if self.layout.path("metadata/backbone_entry.json").is_file():
             from backbone_entry import entry
             cfg = entry(self.root)
             extra = {"backbone_entry":cfg, "backbone_mode":cfg["backbone_mode"], "reference_mode":cfg["reference_mode"]}
-            from backbone_report import stages
             ledger = stages(cfg, timing, self.manifest["status"])
             completion = self.layout.path(f".runtime/refinement/completions/{self.run_id}.json")
             if completion.is_file():
                 done = read_json(completion)
                 batch = self.layout.path(f".runtime/refinement/batches/{done['batch_id']}.json")
                 if batch.is_file() and digest(batch) == done.get("batch_sha256"):
-                    result = read_json(batch); stage = ledger["stages"][4]
-                    stage["tools"] = {k:r["status"] for k,r in result["tools"].items()}
-                    if result["status"] == "not_requested": stage.update(status="skipped",execution="not_run",reason="not_requested")
-                    elif result["status"] == "no_remaining_gaps": stage.update(status="success",execution="computed",reason="no_remaining_gaps")
+                    refinement_stage(ledger, read_json(batch))
             extra["backbone_stages"] = {"run_id":self.run_id, **ledger}
             write_json(self.layout.path(".run_all/backbone_stages.json"),extra["backbone_stages"])
             comparison = self.layout.path("metadata/backbone_comparison.json")
             if comparison.is_file(): extra["backbone_comparison"] = read_json(comparison)
+        if ledger is None:
+            ledger = stages({}, timing, self.manifest["status"])
+        extra["entry_overview"] = run_overview(self.input_data["entry_overview"], cfg,
+                                               extra.get("backbone_comparison"), ledger, self.layout)
         return {**extra,"workspace_layout": layout_descriptor(self.layout),
                       "stage_timing_summary": timing,
                       "delivery_summary": {"boundary": "before_archive_commit", "workspace_paths": {

@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 try:
+    from backbone_report import intake_overview
     from workspace_layout import workspace_join
 except ModuleNotFoundError:
+    from .backbone_report import intake_overview
     from .workspace_layout import workspace_join
 
 
@@ -83,7 +85,7 @@ def _statistics_match(value, sha256: str) -> bool:
     return value["n50_bp"] == n50
 
 
-def sequence_stats(root: Path, path: Path, *, gap_positions=False) -> dict | None:
+def sequence_stats(root: Path, path: Path, *, gap_positions=False, short_masks=False) -> dict | None:
     if not path.is_file():
         return None
     before = file_signature(path)
@@ -92,7 +94,11 @@ def sequence_stats(root: Path, path: Path, *, gap_positions=False) -> dict | Non
     # persistent metadata agrees. It can reuse an earlier checkpoint hash read.
     current_sha = digest(path)
     algorithm = STATISTICS_ALGORITHM + ("+gap-intervals-v1" if gap_positions else "")
-    key = hashlib.sha256((("reference-gap-intervals:" if gap_positions else "") + relative).encode()).hexdigest()
+    prefix = "reference-gap-intervals:" if gap_positions else ""
+    if short_masks:
+        algorithm += "+short-masks-v1"
+        prefix += "short-masks:"
+    key = hashlib.sha256((prefix + relative).encode()).hexdigest()
     cache = workspace_join(root, ".run_all/report-statistics", f"{key}.json")
     if cache.parent.is_symlink() or not cache.parent.resolve().is_relative_to(root.resolve()):
         raise ValueError("report statistics cache escapes its workspace")
@@ -121,7 +127,10 @@ def sequence_stats(root: Path, path: Path, *, gap_positions=False) -> dict | Non
                 value = old
                 break
     if value is None:
-        value = fasta_stats(path, gap_positions=True) if gap_positions else fasta_stats(path)
+        kwargs = {"gap_positions": True} if gap_positions else {}
+        if short_masks:
+            kwargs["short_masks"] = True
+        value = fasta_stats(path, **kwargs)
     if file_signature(path) != before or not _statistics_match(value, current_sha):
         raise ValueError(f"FASTA changed during report statistics: {path}")
     record = {"schema": 1, "algorithm": algorithm, "source": source,
@@ -155,16 +164,20 @@ def inputs(root: Path) -> dict:
     reference = read_tsv(workspace_join(root, "metadata/reference.tsv"))
     rows = []
     modern_q0 = is_evidence_guided(root)
+    cfg = read_json(workspace_join(root, "metadata/backbone_entry.json"), {})
     for index, entry in enumerate([*reference, *datasets]):
         is_reference = "reference_name" in entry
         role = "reference" if is_reference else ("assembly_candidate" if modern_q0 else ("primary" if index == len(reference) else "support"))
         path = local_path(root, entry["fasta_relpath"])
         rows.append({"name": entry.get("reference_name", entry.get("dataset_name")),
-                     "role": role, "file": entry["fasta_relpath"], "stats": sequence_stats(root, path, gap_positions=is_reference)})
+                     "role": role, "file": entry["fasta_relpath"], "stats": sequence_stats(root, path, gap_positions=is_reference, short_masks=bool(cfg and is_reference))})
     package = table(root, "metadata/package.tsv")
     current = any(row.get("schema_version") in {"4", "6"} for row in package["rows"])
-    cfg = read_json(workspace_join(root, "metadata/backbone_entry.json"), {})
-    return {**({"backbone_entry":cfg, "reference_mode":cfg["reference_mode"],"backbone_mode":"user_supplied"} if cfg else {}),
+    external = {}
+    if cfg.get("reference_mode") == "external":
+        stats = sequence_stats(root, local_path(root, ".runtime/backbone/external.fa")) or {}
+        external["external_comparison_stats"] = {k: stats[k] for k in ("sequence_count", "length_bp", "n50_bp") if k in stats}
+    facts = {**external, **({"backbone_entry":cfg, "reference_mode":cfg["reference_mode"],"backbone_mode":"user_supplied"} if cfg else {}),
             "datasets": rows, "q0_mode": "user_supplied" if cfg else Q0_MODE if modern_q0 else "legacy_primary",
             "final_q_version": "q3" if current else "q4",
             "parameters": options(root),
@@ -172,6 +185,24 @@ def inputs(root: Path) -> dict:
             "centromere_reference": table(root, "cen/reference.tsv"),
             "annotation_library_snapshot": read_json(workspace_join(root, "metadata/annotation_library_snapshot.json"), {}),
             "package": package}
+
+    facts["entry_overview"] = project_entry(facts, cfg)
+    return facts
+
+
+def project_entry(facts, cfg):
+    refs, assemblies, order = [], [], []
+    primary = facts.get("parameters", {}).get("grt_primary_dataset")
+    for r in facts.get("datasets", []):
+        if r["role"] == "reference":
+            refs.append(r)
+            order.extend(s["sequence"] for s in (r.get("stats") or {}).get("sequences", []))
+        else:
+            if r["role"] == "assembly_candidate":
+                is_primary = r["name"] == primary if primary else not assemblies
+                r = dict(r, role="primary" if is_primary else "support")
+            assemblies.append(r)
+    return intake_overview(cfg, refs, assemblies, target_order=order, external_stats=facts.get("external_comparison_stats"))
 
 
 def paf_summary(path: Path) -> dict:
@@ -241,11 +272,13 @@ def collect_assignment(root: Path, input_data: dict) -> dict:
 def collect_lgz_inputs(root: Path) -> dict:
     recipe = read_tsv(workspace_join(root, "metadata/grt_recipe.tsv"))
     qc_enabled = bool(recipe and recipe[0].get("reads_qc_enabled") == "true")
-    q0_decisions = collect_q0_decisions(root)
+    q0 = sequence_stats(root, workspace_join(root, "grt/q/q0.fa"), gap_positions=True,
+                        short_masks=workspace_join(root, "metadata/backbone_entry.json").is_file())
+    q0_decisions = collect_q0_decisions(root, q0)
     return {"summary": {"reads_qc": "measured" if qc_enabled else "not_enabled"},
             "q0_construction": q0_decisions,
             "parameters": read_json(workspace_join(root, "grt/checkpoints/donor_freeze.json"), {}).get("fingerprint_payload"),
-            "sequence_versions": {"q0": sequence_stats(root, workspace_join(root, "grt/q/q0.fa"), gap_positions=True)},
+            "sequence_versions": {"q0": q0},
             "tables": {name: table(root, f"metadata/{filename}.tsv") for name, filename in {
                 "recipe": "grt_recipe", "quality": "grt_contig_quality",
                 "selection": "grt_contig_roles", "donor_sets": "grt_donor_sets",
@@ -499,11 +532,12 @@ def capture_final(root: Path) -> dict:
             connectors[row["q_version"]] += 1
         elif row.get("q_version") == final_version:
             contribution[row.get("dataset_name", "unknown")] += int(row["q_end"]) - int(row["q_start"]) + 1
+    q0 = sequence_stats(root, workspace_join(root, "grt/q/q0.fa"), short_masks=workspace_join(root, "metadata/backbone_entry.json").is_file())
     return {"available": bool(final_path), "final_path": final_path, "final_q_version": final_version,
             "events": read_events(workspace_join(root, "metadata/grt_events.jsonl")),
-            "sequence_versions": {"q0": sequence_stats(root, workspace_join(root, "grt/q/q0.fa")),
+            "sequence_versions": {"q0": q0,
                                   final_version: sequence_stats(root, workspace_join(root, f"grt/q/{final_version}.fa"))},
-            "q0_construction": collect_q0_decisions(root),
+            "q0_construction": collect_q0_decisions(root, q0),
             "source_contribution_bp": dict(contribution),
             "explicit_connector_segments": dict(connectors),
             "annotations": final_annotations(root, final_path)}

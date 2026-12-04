@@ -59,6 +59,18 @@ fn exercise(archive: &Path, controlled: bool) -> Result<()> {
     let order = b["entry"]["target_order"].as_array().unwrap();
     let full = b["fasta_available"] == true;
     if controlled {
+        let summary = crate::project_initializer::list_initializer_options(db)?.package_summary;
+        assert_eq!(summary["entryModeCode"], "C");
+        assert_eq!(summary["q0Constructed"], false);
+        assert_eq!(
+            summary["comparisonLabel"],
+            b["entry"]["comparison"]["label"]
+        );
+        assert_eq!(summary["donorDatasetCount"], 0);
+        assert_eq!(
+            summary.get("shortMaskCount"),
+            Some(&serde_json::Value::Null)
+        );
         assert_eq!(
             order,
             &serde_json::json!(["z2", "A1"]).as_array().unwrap().clone()

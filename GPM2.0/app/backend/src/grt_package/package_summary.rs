@@ -41,15 +41,44 @@ pub(crate) fn load(
         _ => "legacy",
     };
     let entry = backbone.as_ref().map(|b| &b["entry"]);
-    let (entry_mode, reference, lgz) = match entry.filter(|e| e["backbone_mode"] == "user_supplied")
-    {
-        Some(e) if e["entry_mode"] == "C" => {
-            ("backbone_direct", e["reference_mode"].as_str(), false)
-        }
-        Some(e) if e["entry_mode"] == "B" => ("backbone_lgz", e["reference_mode"].as_str(), true),
-        _ if recipe.is_some() || kind != "legacy" => ("reference_lgz", Some("reference"), true),
-        _ => ("manual", None, false),
+    let (entry_mode, code, reference, lgz) =
+        match entry.filter(|e| e["backbone_mode"] == "user_supplied") {
+            Some(e) if e["entry_mode"] == "C" => (
+                "backbone_direct",
+                Some("C"),
+                e["reference_mode"].as_str(),
+                false,
+            ),
+            Some(e) if e["entry_mode"] == "B" => (
+                "backbone_lgz",
+                Some("B"),
+                e["reference_mode"].as_str(),
+                true,
+            ),
+            _ if recipe.is_some() || kind != "legacy" => {
+                ("reference_lgz", Some("A"), Some("reference"), true)
+            }
+            _ => ("manual", None, None, false),
+        };
+    let donors = match code {
+        Some("B") => entry
+            .and_then(|e| e["donor_datasets"].as_array())
+            .map(Vec::len),
+        Some("C") => Some(0),
+        _ => None,
     };
+    let masks = entry
+        .and_then(|e| e["records"].as_array())
+        .and_then(|rows| {
+            rows.iter().try_fold(0u64, |sum, r| {
+                let masks = &r["short_masks"];
+                sum.checked_add(
+                    masks
+                        .as_u64()
+                        .or_else(|| masks.as_array().map(|v| v.len() as u64))?,
+                )
+            })
+        });
     let (mut gap, mut tel, mut manual, mut missing) = (false, false, false, 0);
     if let Some(project) = project {
         // Project-specific legacy Gap versions, plus the tools exposed by active
@@ -81,6 +110,8 @@ pub(crate) fn load(
     }
     Ok(
         json!({"packageKind":kind, "entryMode":entry_mode, "referenceMode":reference, "lgzExecuted":lgz,
+        "entryModeCode":code, "q0Constructed":code == Some("A"), "donorDatasetCount":donors,
+        "comparisonLabel":entry.and_then(|e|e["comparison"]["label"].as_str()), "shortMaskCount":masks,
         "readsQcEnabled":recipe.is_some_and(|r|r.reads_qc_enabled),
         "refinement":{"hasAuto":gap || tel,"hasGapAuto":gap,"hasTelAuto":tel,"hasManual":manual,
             "needsSequenceHydration":missing != 0,"missingSequenceCount":missing}}),
@@ -125,7 +156,7 @@ mod tests {
         fn backbone(&self, entry: &str, reference: &str, available: bool) -> Result<Value> {
             self.server("fast", "6", false)?;
             self.1.execute("INSERT INTO grt_backbone_axes(package_id,backbone_json) VALUES(1,?1)",
-                [json!({"entry":{"backbone_mode":"user_supplied","entry_mode":entry,"reference_mode":reference},"fasta_available":available}).to_string()])?;
+                [json!({"entry":{"backbone_mode":"user_supplied","entry_mode":entry,"reference_mode":reference, "donor_datasets":if entry=="B" {json!(["d"])} else {json!([])}, "records":[{"short_masks":[[0,4]]},{"short_masks":2}], "comparison":{"label":"axis"}},"fasta_available":available}).to_string()])?;
             self.summary()
         }
     }
@@ -139,7 +170,7 @@ mod tests {
         ws.server("full", "5", true)?;
         assert_eq!(
             ws.summary()?,
-            json!({"packageKind":"full","entryMode":"reference_lgz","referenceMode":"reference","lgzExecuted":true,"readsQcEnabled":true,"refinement":none()})
+            json!({"packageKind":"full","entryMode":"reference_lgz","entryModeCode":"A","donorDatasetCount":null,"shortMaskCount":null,"comparisonLabel":null,"q0Constructed":true,"referenceMode":"reference","lgzExecuted":true,"readsQcEnabled":true,"refinement":none()})
         );
         Ok(())
     }
@@ -196,7 +227,10 @@ mod tests {
         assert_eq!(light["packageKind"], "light");
         assert_eq!(light["refinement"]["hasGapAuto"], true);
         assert_eq!(light["refinement"]["hasTelAuto"], false);
-        ws.1.execute("INSERT INTO source_seq_locator(source_seq_id,fasta_path) VALUES(1,'archived.fa')", [])?;
+        ws.1.execute(
+            "INSERT INTO source_seq_locator(source_seq_id,fasta_path) VALUES(1,'archived.fa')",
+            [],
+        )?;
         assert_eq!(ws.summary()?["packageKind"], "full");
         Ok(())
     }
@@ -206,7 +240,7 @@ mod tests {
         let s = Workspace::new()?.backbone("B", "external", true)?;
         assert_eq!(
             s,
-            json!({"packageKind":"full","entryMode":"backbone_lgz","referenceMode":"external","lgzExecuted":true,"readsQcEnabled":false,"refinement":none()})
+            json!({"packageKind":"full","entryMode":"backbone_lgz","entryModeCode":"B","donorDatasetCount":1,"shortMaskCount":3,"comparisonLabel":"axis","q0Constructed":false,"referenceMode":"external","lgzExecuted":true,"readsQcEnabled":false,"refinement":none()})
         );
         Ok(())
     }
@@ -215,7 +249,7 @@ mod tests {
         let s = Workspace::new()?.backbone("C", "self_backbone", false)?;
         assert_eq!(
             s,
-            json!({"packageKind":"light","entryMode":"backbone_direct","referenceMode":"self_backbone","lgzExecuted":false,"readsQcEnabled":false,"refinement":none()})
+            json!({"packageKind":"light","entryMode":"backbone_direct","entryModeCode":"C","donorDatasetCount":0,"shortMaskCount":3,"comparisonLabel":"axis","q0Constructed":false,"referenceMode":"self_backbone","lgzExecuted":false,"readsQcEnabled":false,"refinement":none()})
         );
         Ok(())
     }
@@ -225,7 +259,7 @@ mod tests {
         let empty = ws.summary()?;
         assert_eq!(
             empty,
-            json!({"packageKind":"legacy","entryMode":"manual","referenceMode":null,"lgzExecuted":false,"readsQcEnabled":false,"refinement":none()})
+            json!({"packageKind":"legacy","entryMode":"manual","entryModeCode":null,"donorDatasetCount":null,"shortMaskCount":null,"comparisonLabel":null,"q0Constructed":false,"referenceMode":null,"lgzExecuted":false,"readsQcEnabled":false,"refinement":none()})
         );
         ws.project()?;
         ws.1.execute("INSERT INTO project_refinement_import(project_id,result_sha256,batch_sha256,report_json) VALUES(1,'result','batch','{}')",[])?;
