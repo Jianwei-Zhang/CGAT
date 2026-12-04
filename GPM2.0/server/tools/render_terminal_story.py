@@ -64,6 +64,15 @@ TERMINAL_STYLE = """<style>
 .tel-dlg-note{margin:.45rem 0 0;font-size:.79rem;color:var(--text-muted);line-height:1.45}
 .tel-dlg-reject{margin:.45rem 0 0;padding:.38rem .6rem;border-radius:var(--radius-sm);background:var(--tone-warn-bg);border:1px solid var(--tone-warn-line);color:var(--tone-warn-ink);font-size:.8rem;line-height:1.45}
 .tel-gate-list{margin:.35rem 0 0;padding-left:1.1rem;font-size:.79rem;color:var(--tone-warn-ink);line-height:1.45}
+.tel-kv-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(205px,1fr));gap:.5rem .75rem;margin:.5rem 0 0;padding:.58rem .72rem;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-subtle)}
+.tel-kv-item{display:flex;flex-direction:column;gap:.1rem;min-width:0}
+.tel-kv-item small{font-size:.73rem;color:var(--text-muted);font-weight:500}
+.tel-kv-item span{font-size:.81rem;color:var(--text-primary);font-weight:600;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.tel-verdict{margin:.55rem 0 0;padding:.48rem .72rem;border-left:3px solid var(--brand);border-radius:0 var(--radius-sm) var(--radius-sm) 0;background:var(--surface-subtle);color:var(--text-primary);font-size:.81rem;line-height:1.5}
+.tel-verdict.is-ok{border-left-color:var(--gen-closed);background:var(--tone-ok-bg)}
+.tel-verdict.is-warn{border-left-color:var(--gen-patch);background:var(--tone-warn-bg)}
+.tel-plot-foot{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.35rem .8rem;margin-top:.38rem;padding-top:.34rem;border-top:1px solid var(--border-subtle);font-size:.74rem;color:var(--text-muted)}
+.tel-plot-keys{display:inline-flex;flex-wrap:wrap;align-items:center;gap:.35rem .75rem}
 .story-zoom-stage .tel-frame{border:0;border-radius:0;padding-bottom:0;overflow:visible;min-width:100%;width:calc(100% * var(--chart-scale, 1))}
 .story-zoom-stage .tel-axis,.story-zoom-stage .tel-row{grid-template-columns:196px minmax(0,1fr);gap:0;padding:0;align-items:stretch}
 .story-zoom-stage .tel-axis{position:sticky;top:0;z-index:8;background:var(--surface-subtle)}
@@ -94,30 +103,120 @@ def _rect(span, axis, y, fill, h=9, rx=2):
     return f'<rect x="{min(start, end):.5f}" y="{y}" width="{max(1.8, abs(end - start)):.5f}" height="{h}" rx="{rx}" fill="{fill}"/>'
 
 
+def _terminal_context_plot(t, side, size, *, parts=(), colors=None):
+    """Render local chromosome-end structure (contigs, gaps, 5 kb profile, 2 kb scan zone, telomere signals) without <polygon>."""
+    colors = colors or {}
+    ctx_bp = min(max(1, size), 20000)
+    wlo = 0 if side == "5prime" else max(0, size - ctx_bp)
+    whi = ctx_bp if side == "5prime" else size
+    span = max(1, whi - wlo)
+    vb_w, vb_h = 800, 102
+    pad_l, plot_w = 88, 684
+    ax = _axis(wlo, whi, pad_l=pad_l, width=plot_w)
+    tip_x = pad_l if side == "5prime" else pad_l + plot_w
+    end_lbl = "5′ tip" if side == "5prime" else "3′ tip"
+
+    svg = [
+        f'<svg class="repair-zoom" viewBox="0 0 {vb_w} {vb_h}" role="img" aria-label="Terminal chromosome context / 末端局部结构">'
+        '<defs><pattern id="cgat-tel-gap" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">'
+        '<line x1="0" y1="0" x2="0" y2="6" stroke="var(--border-strong)" stroke-width="2"/></pattern></defs>'
+    ]
+    svg.append('<text x="8" y="54" font-size="11.5" font-weight="600" fill="var(--text-primary)">q3</text>')
+    svg.append(f'<text x="{pad_l}" y="20" font-size="10" fill="var(--text-muted)">{wlo+1:,}</text>')
+    svg.append(f'<text x="{pad_l + plot_w}" y="20" text-anchor="end" font-size="10" fill="var(--text-muted)">{whi:,}</text>')
+
+    # Shade 5 kb motif profile window and 2 kb terminal scan zone
+    prof = t.get("motif_profile")
+    if isinstance(prof, dict) and prof.get("window"):
+        pa, pb = max(wlo, prof["window"][0]), min(whi, prof["window"][1])
+        if pa < pb:
+            px0, px1 = sorted((ax(pa), ax(pb)))
+            svg.append(f'<rect x="{px0:.2f}" y="30" width="{px1-px0:.2f}" height="38" rx="3" fill="var(--surface-muted)" opacity=".75"/>')
+    det_w = t.get("window")
+    if det_w and len(det_w) == 2:
+        da, db = max(wlo, det_w[0]), min(whi, det_w[1])
+        if da < db:
+            dx0, dx1 = sorted((ax(da), ax(db)))
+            svg.append(
+                f'<rect x="{dx0:.2f}" y="28" width="{max(3.0, dx1-dx0):.2f}" height="42" rx="3" '
+                f'fill="var(--brand)" fill-opacity=".08" stroke="var(--brand)" stroke-width="1" stroke-dasharray="3 2"/>'
+            )
+            svg.append(
+                f'<text x="{(dx0+dx1)/2:.1f}" y="20" text-anchor="middle" font-size="9.5" font-weight="600" fill="var(--brand)">2 kb scan</text>'
+            )
+
+    # Base sequence bar + underlying q3 assembly contigs / subtelomeric gaps
+    svg.append(f'<rect x="{pad_l}" y="42" width="{plot_w}" height="14" rx="3" fill="var(--surface-panel)" stroke="var(--border-default)"/>')
+    for p in parts or ():
+        ps, pe = max(wlo, p["start"]), min(whi, p["end"])
+        if ps >= pe:
+            continue
+        px0, px1 = sorted((ax(ps), ax(pe)))
+        is_src = p.get("kind") == "source"
+        fill = colors.get(p.get("dataset"), "var(--ds-0)") if is_src else "url(#cgat-tel-gap)"
+        plbl = f'{p.get("dataset", "")}/{p.get("name", "")}'.strip("/") if is_src else "Gap"
+        ptip = f'{plbl} · q3 {p["start"]+1:,}–{p["end"]:,} ({p["end"]-p["start"]:,} bp)'
+        svg.append(f'<rect x="{px0:.2f}" y="42" width="{max(2.0, px1-px0):.2f}" height="14" rx="2" fill="{fill}" opacity=".78"><title>{esc(ptip)}</title></rect>')
+        if is_src and (px1 - px0) >= 140:
+            short = plbl if len(plbl) <= 28 else "…" + plbl[-27:]
+            svg.append(f'<text x="{(px0+px1)/2:.1f}" y="82" text-anchor="middle" font-size="9.5" fill="var(--text-secondary)">{esc(short)}</text>')
+
+    # Overlay detected tandem telomere signal intervals
+    motifs = t.get("matched_motifs") or []
+    motif_lbl = "/".join(m["motif"] for m in motifs) if motifs else "Telomere motif"
+    motif_len = len(motifs[0]["motif"]) if len(motifs) == 1 and motifs[0].get("motif") else 0
+    sigs = t.get("q3_signals") or t.get("q2_signals") or []
+    for s_a, s_b in sigs:
+        va, vb = max(wlo, s_a), min(whi, s_b)
+        if va < vb:
+            bp = s_b - s_a
+            rep_note = f" · ~{bp // motif_len}×" if motif_len else ""
+            sx0, sx1 = sorted((ax(va), ax(vb)))
+            svg.append(
+                f'<rect x="{sx0:.2f}" y="39" width="{max(4.0, sx1-sx0):.2f}" height="20" rx="2.5" fill="var(--gen-tel)">'
+                f'<title>{esc(motif_lbl)} · {s_a+1:,}–{s_b:,} ({bp:,} bp{rep_note})</title></rect>'
+            )
+
+    # Tip marker line
+    tip_color = "var(--gen-tel)" if t["state"] in ("already_present", "recovered") else "var(--gen-patch)"
+    svg.append(f'<line x1="{tip_x:.2f}" y1="33" x2="{tip_x:.2f}" y2="65" stroke="{tip_color}" stroke-width="2.6"/>')
+    tip_anchor = "start" if side == "5prime" else "end"
+    tip_dx = tip_x + 4 if side == "5prime" else tip_x - 4
+    svg.append(f'<text x="{tip_dx:.1f}" y="95" text-anchor="{tip_anchor}" font-size="9.5" font-weight="600" fill="{tip_color}">{end_lbl}</text>')
+    for i in (1, 2, 3):
+        tpos = round(wlo + span * i / 4)
+        tx = ax(tpos)
+        svg.append(f'<line x1="{tx:.2f}" y1="56" x2="{tx:.2f}" y2="61" stroke="var(--border-strong)" stroke-width="1"/>')
+        svg.append(f'<text x="{tx:.1f}" y="95" text-anchor="middle" font-size="9" fill="var(--text-muted)">{tpos:,}</text>')
+    svg.append("</svg>")
+
+    keys = [
+        '<span class="legend-item"><i class="swatch" style="background:var(--ds-0);opacity:.78"></i>' + bi("末端组装片段", "Terminal source contig") + '</span>',
+        '<span class="legend-item"><i class="swatch" style="background:var(--brand);opacity:.2;border:1px dashed var(--brand)"></i>' + bi("2 kb 端粒判定区", "2 kb scan zone") + '</span>',
+    ]
+    if sigs:
+        keys.append('<span class="legend-item"><i class="swatch" style="background:var(--gen-tel)"></i>' + bi("达标串联端粒区", "Detected tandem telomere") + '</span>')
+    scale_txt = '<span>' + bi(f"末端局部 {fmt_bp_short(span)} 结构视图", f"Local {fmt_bp_short(span)} terminal context") + '</span>'
+    return f'<div class="tel-dlg-plot">{"".join(svg)}<div class="tel-plot-foot"><div class="tel-plot-keys">{"".join(keys)}</div>{scale_txt}</div></div>'
+
+
 def _zoom(t, cand, side, outsize):
     sel = t["selected"]
     hits = ((cand or {}).get("alignment") or {}).get("hits", [])
     w = t["window"]
     qrange = [*w, *([sel["cut"]] if sel else []), *(n for h in hits for n in h["q2"])]
     qlo, qhi = min(qrange), max(qrange)
-    compact = not cand and not sel
-    vb_w = 560 if compact else 800
-    pad_l = 42 if compact else 96
-    plot_w = vb_w - pad_l - (14 if compact else 28)
+    vb_w = 800
+    pad_l = 96
+    plot_w = vb_w - pad_l - 28
     qax = _axis(qlo, qhi, pad_l=pad_l, width=plot_w)
-    svg_h = 136 if sel else (92 if cand else 54)
+    svg_h = 136 if sel else 94
     svg = [f'<svg class="repair-zoom" viewBox="0 0 {vb_w} {svg_h}" role="img" aria-label="Terminal evidence / 末端证据">']
 
     # Track 1: q2 terminal inspection window
     svg.append('<text x="6" y="34" font-size="11.5" font-weight="600" fill="var(--text-primary)">q2</text>')
     svg.append(f'<text x="{pad_l}" y="14" font-size="10" fill="var(--text-muted)">{qlo+1:,}</text>')
     svg.append(f'<text x="{pad_l + plot_w}" y="14" text-anchor="end" font-size="10" fill="var(--text-muted)">{qhi:,}</text>')
-    if compact:
-        for i in (1, 2, 3):
-            tx = pad_l + plot_w * i / 4
-            svg.append(f'<line x1="{tx:.1f}" y1="20" x2="{tx:.1f}" y2="41" stroke="var(--border-subtle)" stroke-width="1"/>')
-            tpos = round(qlo + (qhi - qlo) * i / 4)
-            svg.append(f'<text x="{tx:.1f}" y="51" text-anchor="middle" font-size="9" fill="var(--text-muted)">{tpos:,}</text>')
 
     if cand:
         extract = cand["source"][1] - cand["source"][0]
@@ -139,11 +238,8 @@ def _zoom(t, cand, side, outsize):
                 f'<title>Motif · {s_a+1:,}–{s_b:,} ({s_b-s_a:,} bp)</title></rect>'
             )
 
-    if compact:
-        svg.append(f'<rect x="{pad_l}" y="24" width="{plot_w}" height="12" rx="3" fill="var(--surface-panel)" stroke="var(--border-default)"/>')
-    else:
-        svg.append(_rect([qlo, qhi], qax, 25, "var(--border-default)", h=10))
-        svg.append(_rect(w, qax, 25, "var(--tone-info-line)", h=10))
+    svg.append(_rect([qlo, qhi], qax, 25, "var(--border-default)", h=10))
+    svg.append(_rect(w, qax, 25, "var(--tone-info-line)", h=10))
     motifs = t.get("matched_motifs") or []
     motif_lbl = "/".join(m["motif"] for m in motifs) if motifs else "Telomere motif"
     motif_len = len(motifs[0]["motif"]) if len(motifs) == 1 and motifs[0].get("motif") else 0
@@ -178,7 +274,14 @@ def _zoom(t, cand, side, outsize):
                 )
 
     svg.append("</svg>")
-    return f'<div class="tel-dlg-plot">{"".join(svg)}</div>'
+    keys = [
+        '<span class="legend-item"><i class="swatch" style="background:var(--tone-info-line)"></i>' + bi("q2 检测区", "q2 scan zone") + '</span>',
+        '<span class="legend-item"><i class="swatch" style="background:var(--gen-tel)"></i>' + bi("端粒串联重复", "Telomere repeats") + '</span>',
+    ]
+    if sel:
+        keys.append('<span class="legend-item"><i class="swatch" style="background:var(--ds-0)"></i>' + bi("采纳延伸段", "Admitted extension") + '</span>')
+        keys.append('<span class="legend-item"><i class="swatch" style="background:var(--gen-patch)"></i>' + bi("q2 切点", "q2 cut point") + '</span>')
+    return f'<div class="tel-dlg-plot">{"".join(svg)}<div class="tel-plot-foot"><div class="tel-plot-keys">{"".join(keys)}</div></div></div>'
 
 
 def _motif_histogram(t, side):
@@ -310,12 +413,40 @@ def _motif_summary_bar(t):
     return f'<div class="tel-motif-bar"><span class="tel-motif-lbl">{bi("命中基序", "Matched motif")}</span>{"".join(chips)}</div>'
 
 
-def _inspection(t, side, size):
+def _format_tel_rules(tel_rules):
+    if not tel_rules:
+        return None
+    parts_zh, parts_en = [], []
+    seen = set()
+    for r in tel_rules[:3]:
+        motif = str(r.get("motif") or "").strip().upper()
+        if not motif or motif in seen:
+            continue
+        seen.add(motif)
+        mr = r.get("min_repeat")
+        mbp = r.get("min_telomere_bp")
+        if isinstance(mr, int) and mr > 0:
+            parts_zh.append(f"{esc(motif)} (≥{mr}× 连续重复)")
+            parts_en.append(f"{esc(motif)} (≥{mr}× tandem)")
+        elif isinstance(mbp, int) and mbp > 0:
+            parts_zh.append(f"{esc(motif)} (≥{mbp} bp)")
+            parts_en.append(f"{esc(motif)} (≥{mbp} bp)")
+        else:
+            parts_zh.append(esc(motif))
+            parts_en.append(esc(motif))
+    if not parts_zh:
+        return None
+    return f'<span class="t-zh">{" / ".join(parts_zh)}</span><span class="t-en">{" / ".join(parts_en)}</span>'
+
+
+def _inspection(t, side, size, *, parts=(), colors=None, tel_rules=None):
     if t is None:
         return '<p class="tel-dlg-note">' + bi("本次未记录该末端检测结果。", "No assessment recorded for this end.") + '</p>'
     state = t["state"]
     sel = t["selected"]
     count = t["count"]
+    q2_len = t.get("q2_length", size)
+    delta_bp = size - q2_len
     states = {
         "already_present": ("原已具备端粒", "Telomere present", "未修改", "Unchanged"),
         "recovered": ("已补齐端粒", "Telomere restored", "写入 q3", "Added to q3"),
@@ -331,12 +462,47 @@ def _inspection(t, side, size):
         f'<span class="tel-dlg-win">{bi("检测窗口", "Window")} <code>{_coord(t["window"])}</code> ({win_bp:,} bp)</span>'
         '</div>'
     ]
+
+    # Build structured key-value summary of terminal contig, chromosome delta, rule, and candidate evaluation
+    tip_part = None
+    if parts:
+        tip_part = parts[0] if side == "5prime" else parts[-1]
+    kvs = []
+    if tip_part and tip_part.get("kind") == "source":
+        tip_lbl = f'{tip_part.get("dataset", "")} / {tip_part.get("name", "")}'.strip(" /")
+        tip_len = tip_part["end"] - tip_part["start"]
+        kvs.append((bi("末端所属片段", "Terminal contig"), f'{esc(tip_lbl)} ({fmt_bp_short(tip_len)})'))
+    kvs.append((
+        bi("染色体长度变化", "Chromosome length"),
+        f"{q2_len:,} bp → {size:,} bp (Δ {delta_bp:+,} bp)" if delta_bp != 0 else bi(f"{size:,} bp（q2 → q3 未变）", f"{size:,} bp (unchanged)"),
+    ))
+    rule_txt = _format_tel_rules(tel_rules)
+    if rule_txt:
+        kvs.append((bi("端粒判定规则", "Telomere rule"), rule_txt))
+    if state == "already_present":
+        cand_summary = bi("原末端已具备达标端粒，无需延伸", "Native telomere present; no donor needed")
+    elif state == "recovered" and sel:
+        ext_bp = (sel["span"][1] - sel["span"][0]) - (sel["cut"] if side == "5prime" else (q2_len - sel["cut"]))
+        cand_summary = f'{esc(sel["dataset"])}/{esc(sel["name"])} ({esc(sel["strand"])}) · Δ {ext_bp:+,} bp'
+    elif count == 0:
+        cand_summary = bi("0 条候选延伸供体", "0 candidate donors")
+    else:
+        cand_summary = bi(f"评估 {count} 条候选（均未通过质控门槛）", f"{count} candidate(s) evaluated (all failed QC)")
+    kvs.append((bi("候选供体评估", "Donor evaluation"), cand_summary))
+    msg.append('<div class="tel-kv-grid">' + "".join(
+        f'<div class="tel-kv-item"><small>{k}</small><span>{v}</span></div>' for k, v in kvs
+    ) + '</div>')
+
     cs = t["candidates"] or []
     hist_html = _motif_histogram(t, side)
 
-    def one(c):
-        has_plot_data = bool(c or sel or (not hist_html and (t["q2_signals"] or t["q3_signals"])))
-        rows = [_zoom(t, c, side, size)] if has_plot_data else []
+    def one(c, is_primary=False):
+        if c or sel:
+            rows = [_zoom(t, c, side, size)]
+        elif is_primary:
+            rows = [_terminal_context_plot(t, side, size, parts=parts, colors=colors)]
+        else:
+            rows = []
         meta_bits = []
         if c:
             meta_bits.append(
@@ -383,21 +549,67 @@ def _inspection(t, side, size):
         return "".join(rows)
 
     primary = next((c for c in cs if sel and c["status"] == "accepted" and c["event"] == sel["event"]), None) or next(iter(cs), None)
-    msg.append(one(primary))
+    msg.append(one(primary, is_primary=True))
     if hist_html:
         msg.append(hist_html)
     motif_bar = _motif_summary_bar(t)
     if motif_bar:
         msg.append(motif_bar)
+
+    prof = t.get("motif_profile") if isinstance(t.get("motif_profile"), dict) else None
+    scatter_hits = (sum(prof.get("forward") or []) + sum(prof.get("reverse") or [])) if prof else 0
+    if state == "already_present":
+        msg.append(
+            '<div class="tel-verdict is-ok">'
+            + bi(
+                "判定结论：q2 末端 2,000 bp 检测区内已存在连续串联达标的端粒重复阵列，无需外部供体替换，原样保留至 q3。",
+                "Decision: q2 already carries a qualifying tandem telomere repeat array inside the 2,000 bp terminal scan zone; retained unchanged in q3.",
+            )
+            + "</div>"
+        )
+    elif state == "recovered":
+        msg.append(
+            '<div class="tel-verdict is-ok">'
+            + bi(
+                "判定结论：候选供体与 q2 末端形成高置信度同向重叠，且外端携带达标串联端粒阵列；已按切点延伸补齐并写入 q3。",
+                "Decision: Candidate donor forms a verified high-stringency overlap with q2 and carries a terminal telomere repeat array; admitted into q3.",
+            )
+            + "</div>"
+        )
+    elif state == "unresolved":
+        if scatter_hits > 0 and not cs:
+            msg.append(
+                '<div class="tel-verdict is-warn">'
+                + bi(
+                    f"判定结论：末端 5,000 bp 统计窗内虽检出 {scatter_hits:,} 次零散基序匹配，但在 2,000 bp 末端判定区内未形成达到连续重复阈值的串联端粒阵列，且无可用延伸供体，故严格判为未检出端粒并保留 q2 原末端。",
+                    f"Decision: Although {scatter_hits:,} scattered motif hits appear in the 5,000 bp window, they do not form a qualifying tandem telomere array inside the 2,000 bp scan zone and no candidate donor is available; original q2 end retained.",
+                )
+                + "</div>"
+            )
+        elif not cs:
+            msg.append(
+                '<div class="tel-verdict">'
+                + (
+                    bi("末端检测窗口内未检出端粒基序，且无可用候选供体，保留 q2 原末端。", "No telomere motif detected in the terminal window and no candidate donor found; original q2 end retained.")
+                    if count == 0
+                    else bi(f"记录到 {count} 条候选，但缺少位点明细；保留 q2 原末端。", f"{count} candidate(s) recorded without locus details; original q2 end retained.")
+                )
+                + "</div>"
+            )
+        else:
+            msg.append(
+                '<div class="tel-verdict is-warn">'
+                + bi(
+                    "判定结论：q2 原末端未检出达标串联端粒，且候选延伸供体均未通过末端重叠/外端重复质控门槛，保留 q2 原末端。",
+                    "Decision: Native q2 end lacks a qualifying telomere array and all candidate donors failed overlap/outer-repeat QC gates; original q2 end retained.",
+                )
+                + "</div>"
+            )
+
     if t["q2_signals"] or t["q3_signals"] or (primary and primary["signals"]):
         msg.append('<p class="tel-dlg-note"><i class="swatch" style="background:var(--gen-tel);margin-right:.35rem"></i>' + bi("绿色区间：窗口内检出的端粒串联重复分布（悬停查看坐标与重复数）", "Green: detected tandem telomere repeat distribution (hover for coordinates)") + "</p>")
     elif state != "unresolved" and not hist_html:
         msg.append('<p class="tel-dlg-note">' + bi("本历史快照仅保存了规则命中结果，未记录逐段基序坐标；新版本运行将直接绘制末端基序分布图。", "This earlier snapshot recorded rule hits only; new runs plot per-hit motif positions here.") + '</p>')
-    if state == "unresolved" and not cs:
-        msg.append('<p class="tel-dlg-note">' + (
-            bi("末端检测窗口内未检出端粒基序，且无可用候选供体，保留 q2 原末端。", "No telomere motif detected in the terminal window and no candidate donor found; original q2 end retained.")
-            if count == 0 else bi(f"记录到 {count} 条候选，但缺少位点明细。", f"{count} candidate(s) recorded without locus details.")
-        ) + '</p>')
     for c in cs:
         if c is not primary:
             msg.append('<details class="tel-cand-fold"><summary>' + bi("其他候选", "Other candidate") + " · " + esc(c["name"]) + "</summary>" + one(c) + "</details>")
@@ -414,6 +626,7 @@ def terminal_card(lgz):
     path = lgz.get("stage_paths", {}).get("q3", {})
     tracks = {t["chr"]: t for t in (path.get("tracks") or [])}
     colors = {v["name"]: f"var(--ds-{i%6})" for i, v in enumerate(lgz["inputs"]["assemblies"])}
+    tel_rules = ((lgz["inputs"].get("annotations") or {}).get("telomere_rules") or {}).get("items") or []
 
     present_ends = sum(1 for r in rows for k in ("5prime", "3prime") if (r["ends"].get(k) or {}).get("state") in ("already_present", "recovered"))
     recovered_ends = sum(1 for r in rows for k in ("5prime", "3prime") if (r["ends"].get(k) or {}).get("state") == "recovered")
@@ -451,8 +664,9 @@ def terminal_card(lgz):
         marks = []
         buttons = []
         t = tracks.get(c)
-        if path.get("sha256") == row["sha256"] and t and t["length_bp"] == n:
-            for p in t["parts"]:
+        row_parts = t["parts"] if (path.get("sha256") == row["sha256"] and t and t["length_bp"] == n) else []
+        if row_parts:
+            for p in row_parts:
                 is_src = p["kind"] == "source"
                 color = colors.get(p.get("dataset"), "var(--ds-0)") if is_src else "var(--gen-unfilled)"
                 cls = "tel-part is-ctg" if is_src else "tel-part is-gap"
@@ -474,9 +688,11 @@ def terminal_card(lgz):
                 f'<button class="tel-end" data-end-side="{side_val}" data-end-state="{state_val}" type="button" data-story-open="{key}" '
                 f'title="{title} · {text}" aria-label="{title} · {text}">{text}</button>'
             )
-            is_compact = not info or (not info.get("candidates") and not info.get("selected"))
-            compact_attr = ' data-compact="1"' if is_compact else ""
-            templates.append(f'<template id="{key}" data-title="{title}"{compact_attr}>{_inspection(info, k, n)}</template>')
+            compact_attr = ' data-compact="1"' if info is None else ""
+            templates.append(
+                f'<template id="{key}" data-title="{title}"{compact_attr}>'
+                f'{_inspection(info, k, n, parts=row_parts, colors=colors, tel_rules=tel_rules)}</template>'
+            )
         pill_cls = "is-full" if chr_tel == 2 else ("is-part" if chr_tel == 1 else "")
         pill_html = f'<span class="tel-pill {pill_cls}">{chr_tel}/2 TEL</span>'
         body.append(

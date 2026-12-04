@@ -14,27 +14,118 @@ REASON_LABELS = {
     "selected": ("通过侧翼校验并采纳", "Validated on flanks and admitted"),
     "supported": ("接缝支持度校验通过", "Junction support validation passed"),
     "q0_component_protected": ("包含受保护的 q0 初始片段，不予移除", "Protected q0 component retained"),
+    "simple_gap": (
+        "两侧锚点无可靠跨洞桥接支持，裁剪冲突/不可信末端并规范化为标准占位 Gap",
+        "Flank anchors lack a verified bridge; unverified ends trimmed to a normalized placeholder gap",
+    ),
+    "complex_conflict": (
+        "多源结构冲突区间，裁剪冲突边界并保留标准占位 Gap",
+        "Complex multi-source conflict trimmed to a normalized placeholder gap",
+    ),
+    "direction_conflict": ("局部反向错配片段裁剪修正", "Inverted or misoriented local segment trimmed"),
+    "reference_contig_conflict": ("跨 Contig 归属冲突边界裁剪修正", "Conflicting cross-contig boundary trimmed"),
+    "reference_overlap": ("相邻组装片段末端同源重叠，切除重复冗余拷贝", "Homologous overlap between adjacent contigs deduplicated"),
+    "reference_overlap_with_margin": (
+        "参考投影检出同源重叠，按安全边距切除重复冗余段",
+        "Reference-projected homologous overlap deduplicated with safety margin",
+    ),
+    "crossing_alignment_error_region": ("跨越比对异常区裁剪修正", "Alignment-error-spanning interval trimmed"),
+    "unclassified_structural_error": ("局部结构异常边界修正", "Local structural boundary refined"),
+    "query_overlap": ("组装片段重叠冗余去重", "Query overlap deduplicated"),
+    "simple_translocation": ("局部移位片段边界裁剪", "Local translocation boundary trimmed"),
+    "direct_source_overlap_keep_left_trim_right": (
+        "两侧源片段末端精确重叠，保留左端拷贝并切除右端重复前缀",
+        "Direct source overlap: left copy retained and right duplicate prefix trimmed",
+    ),
+    "reference_dominated_terminal_component": (
+        "末端短冗余片段已被主干序列完整覆盖，予以移除",
+        "Redundant terminal short component covered by backbone and removed",
+    ),
+    "near_complete_backbone_with_ambiguous_terminal_repeat": (
+        "主干近完整覆盖，移除末端歧义重复短片段",
+        "Near-complete backbone; ambiguous terminal repeat component removed",
+    ),
+    "accepted_by_structural_gap_order": ("按结构缺口顺序校验通过并采纳", "Validated and admitted in structural gap order"),
+    "passed_pair_validation": ("双侧配对比对校验通过并采纳", "Paired flank validation passed and admitted"),
+    "q0_supported_short_components_retained": ("短片段具备 q0 初始定位证据支持，予以保留", "Short components supported by q0 evidence and retained"),
+    "no_component_lt_100000": ("无长度 < 100 kb 的孤立短片段", "No isolated short component < 100 kb"),
+    "no_isolated_components": ("无孤立短片段需移除", "No isolated components to remove"),
+    "filter_would_remove_entire_chromosome": ("若移除将清空整条染色体，保留原序列", "Filter withheld to avoid removing entire chromosome"),
+    "correction_superseded_by_refill": (
+        "先裁剪冲突边界保留临时占位 Gap，随后由下一步供体再填补闭合",
+        "Conflicting boundary trimmed first, then closed by Step 2 donor refill",
+    ),
+    "accepted_then_removed_by_step2_filter": ("先完成局部修正，随后被孤立片段筛选合并移除", "Corrected locally, then removed by component filter"),
+    "accepted_then_removed_by_step2": ("先完成局部修正，随后被下一步结构修正合并移除", "Corrected locally, then superseded and removed"),
+    "fully_replaced_by_step2": ("已被后续结构修正步骤完整替换更新", "Superseded by subsequent structural step"),
+    "partially_replaced_by_step2": ("部分区间已被后续结构修正步骤更新", "Partially updated by subsequent structural step"),
 }
 
 ACTION_LABELS = {
     "patch": ("供体修补", "Donor patch"),
     "refill": ("供体再填补", "Donor refill"),
     "replace": ("接缝修正", "Junction update"),
+    "delete": ("冗余切除", "Redundant trim"),
     "correct_boundary": ("边界修正", "Boundary trim"),
     "filter_component": ("孤立片段筛选", "Component filter"),
+    "fill": ("缺口填补", "Gap fill"),
+}
+
+ERROR_TYPE_LABELS = {
+    "type1": ("Type 1 · 简单缺口边界冗余", "Type 1 · Simple gap boundary trim"),
+    "type2": ("Type 2 · 局部方向冲突", "Type 2 · Local orientation conflict"),
+    "type3": ("Type 3 · 跨片段归属冲突", "Type 3 · Cross-contig conflict"),
+    "type4": ("Type 4 · 组装片段重叠冗余", "Type 4 · Contig overlap redundancy"),
+    "type5": ("Type 5 · 参考投影同源重叠", "Type 5 · Reference-projected overlap"),
+    "type6": ("Type 6 · 复杂多源结构冲突", "Type 6 · Complex structural conflict"),
 }
 
 
 def _human_reason(code):
+    if not code:
+        return bi("按阶段规则记录", "Recorded stage decision")
     if code in REASON_LABELS:
-        return bi(*REASON_LABELS[code])
+        return bi(*REASON_LABELS[code]) + f' <code class="muted">({esc(code)})</code>'
+    if code.startswith("corrected_then_refilled_by:"):
+        return (
+            bi(
+                "先裁剪冲突边界保留临时占位 Gap，随后由下一步供体再填补闭合",
+                "Conflicting boundary trimmed first, then closed by Step 2 donor refill",
+            )
+            + ' <code class="muted">(corrected_then_refilled)</code>'
+        )
+    if code.startswith("accepted_then_removed_by_step2:"):
+        return (
+            bi("先完成局部修正，随后被下一步结构修正合并移除", "Corrected first, then superseded and removed")
+            + ' <code class="muted">(superseded_by_step2)</code>'
+        )
+    if code.startswith("absorbed_by_structural_event:"):
+        return (
+            bi("已并入相邻结构修正事件一并处理", "Merged into adjacent structural repair event")
+            + ' <code class="muted">(absorbed_by_structural_event)</code>'
+        )
+    if code.startswith("removed_") and code.endswith("_isolated_components_lt_100000"):
+        mid = code[len("removed_") : -len("_isolated_components_lt_100000")]
+        if mid.isdigit():
+            return (
+                bi(f"移除 {mid} 个长度 < 100 kb 的孤立短片段", f"Removed {mid} isolated short component(s) < 100 kb")
+                + f' <code class="muted">({esc(code)})</code>'
+            )
     return f'<code>{esc(code)}</code>'
 
 
-def _human_action(code):
+def _human_action(code, detail=None):
+    if isinstance(detail, dict) and detail.get("direct_overlap_bp"):
+        return bi("重叠去重", "Overlap dedup")
     if code in ACTION_LABELS:
         return bi(*ACTION_LABELS[code])
     return esc(code)
+
+
+def _human_error_type(code):
+    if code in ERROR_TYPE_LABELS:
+        return bi(*ERROR_TYPE_LABELS[code])
+    return f'<code>{esc(code)}</code>'
 
 
 DIALOG = """<dialog id="path-event-dialog" tabindex="-1" aria-labelledby="path-event-title"><header class="story-dlg-head"><div class="story-dlg-title-wrap"><b id="path-event-title"></b></div><button type="button" class="story-dlg-close" data-story-close aria-label="Close / 关闭">×</button></header><div class="story-dlg-body" data-story-content></div></dialog>
@@ -230,6 +321,11 @@ REPAIR_STYLE = """<style>
 .repair-filter-row{margin:.35rem 0;font-size:.8rem}
 .repair-filter-row .repair-base{margin-top:.18rem;height:10px;background:var(--surface-muted)}
 .repair-filter-row .repair-part{height:10px}
+.repair-kv-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:.5rem .75rem;margin:.55rem 0;padding:.6rem .75rem;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-subtle)}
+.repair-kv-item{display:flex;flex-direction:column;gap:.1rem;min-width:0}
+.repair-kv-item small{font-size:.73rem;color:var(--text-muted);font-weight:500}
+.repair-kv-item span{font-size:.82rem;color:var(--text-primary);font-weight:600;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.repair-delta-pill{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font:600 .74rem/1.35 var(--font-mono);background:var(--tone-info-bg);color:var(--tone-info-ink);border:1px solid var(--tone-info-line)}
 .story-zoom-stage .repair-frame{border:0;border-radius:0;padding-bottom:0;overflow:visible;min-width:100%;width:calc(100% * var(--chart-scale, 1))}
 .story-zoom-stage .repair-axis,.story-zoom-stage .repair-rows{grid-template-columns:196px minmax(0,1fr);gap:0;padding:0;align-items:stretch}
 .story-zoom-stage .repair-axis{position:sticky;top:0;z-index:8;background:var(--surface-subtle)}
@@ -254,24 +350,65 @@ def _coord(span):
     return f"{a+1:,}–{b:,}" if a < b else f"{a:,} | {a+1:,}"
 
 
+def _clip_anchor_source(h, vis_qa, vis_qb):
+    qa, qb = h["q"]
+    sa, sb = h["source"]
+    qlen = max(1, qb - qa)
+    slen = sb - sa
+    f0 = (vis_qa - qa) / qlen
+    f1 = (vis_qb - qa) / qlen
+    if h["strand"] == "+":
+        return round(sa + f0 * slen), round(sa + f1 * slen)
+    return round(sb - f1 * slen), round(sb - f0 * slen)
+
+
 def _zoom(e, *, top_label="q0", bottom_label="Donor", is_guide=False):
     donor = e["source"]
     a, b = e["before"]
     anchors = e["anchors"]
     # Separate, explicitly labelled local coordinate axes. Never extrapolate across the gap.
-    qmin = min([a] + [h["q"][0] for h in anchors])
-    qmax = max([b] + [h["q"][1] for h in anchors])
-    if qmin == qmax:
-        qmin = max(0, a - 50)
-        qmax = b + 50
+    raw_qmin = min([a] + [h["q"][0] for h in anchors])
+    raw_qmax = max([b] + [h["q"][1] for h in anchors])
+    if raw_qmin == raw_qmax:
+        raw_qmin = max(0, a - 50)
+        raw_qmax = b + 50
+    target_bp = max(2000, b - a)
+    max_flank_view = max(40000, min(240000, target_bp * 3))
+    clamped_q = (raw_qmax - raw_qmin) > max(90000, target_bp * 8)
+    if clamped_q:
+        qmin = max(raw_qmin, a - max_flank_view)
+        qmax = min(raw_qmax, b + max_flank_view)
+    else:
+        qmin, qmax = raw_qmin, raw_qmax
     q_span = max(1, qmax - qmin)
     pad_l, plot_w = 114, 820
 
     dmin = dmax = d_span = 0
     use_shared = False
+    vis_anchors = []
+    for h in anchors:
+        vqa, vqb = max(qmin, h["q"][0]), min(qmax, h["q"][1])
+        if vqa < vqb:
+            vsa, vsb = _clip_anchor_source(h, vqa, vqb) if clamped_q else tuple(h["source"])
+            vis_anchors.append((h, vqa, vqb, min(vsa, vsb), max(vsa, vsb)))
+
     if donor:
-        dmin = min([donor["start"]] + [h["source"][0] for h in anchors])
-        dmax = max([donor["end"]] + [h["source"][1] for h in anchors])
+        if is_guide and clamped_q and vis_anchors:
+            dmin = min(vsa for _, _, _, vsa, _ in vis_anchors)
+            dmax = max(vsb for _, _, _, _, vsb in vis_anchors)
+        elif clamped_q and vis_anchors:
+            d_target_bp = max(2000, donor["end"] - donor["start"])
+            d_flank_max = max(40000, min(240000, d_target_bp * 3))
+            raw_dmin = min([donor["start"]] + [vsa for _, _, _, vsa, _ in vis_anchors])
+            raw_dmax = max([donor["end"]] + [vsb for _, _, _, _, vsb in vis_anchors])
+            dmin = max(raw_dmin, donor["start"] - d_flank_max)
+            dmax = min(raw_dmax, donor["end"] + d_flank_max)
+        else:
+            dmin = min([donor["start"]] + [h["source"][0] for h in anchors])
+            dmax = max([donor["end"]] + [h["source"][1] for h in anchors])
+        if dmin == dmax:
+            dmin = max(0, dmin - 50)
+            dmax = dmax + 50
         d_span = max(1, dmax - dmin)
         use_shared = max(q_span, d_span) / min(q_span, d_span) <= 6.0
 
@@ -281,8 +418,8 @@ def _zoom(e, *, top_label="q0", bottom_label="Donor", is_guide=False):
         qw = q_span * px_per_bp
         dw = d_span * px_per_bp
         q_x0 = pad_l + (plot_w - qw) / 2
-        if anchors:
-            top_mid_bp = (min(h["q"][0] for h in anchors) + max(h["q"][1] for h in anchors)) / 2
+        if vis_anchors:
+            top_mid_bp = (min(vqa for _, vqa, _, _, _ in vis_anchors) + max(vqb for _, _, vqb, _, _ in vis_anchors)) / 2
             top_mid_x = q_x0 + (top_mid_bp - qmin) * px_per_bp
             d_x0 = max(pad_l, min(pad_l + plot_w - dw, top_mid_x - dw / 2))
         else:
@@ -292,33 +429,37 @@ def _zoom(e, *, top_label="q0", bottom_label="Donor", is_guide=False):
         d_x0, dw = pad_l, plot_w
 
     def qx(x):
-        return q_x0 + (x - qmin) * qw / q_span
+        return q_x0 + (max(qmin, min(qmax, x)) - qmin) * qw / q_span
 
     h_svg = 166 if donor else 82
     svg = [f'<svg class="repair-zoom" viewBox="0 0 960 {h_svg}" role="img" aria-label="Local repair evidence / 局部修补证据">']
     t_lbl = top_label if len(top_label) <= 13 else top_label[:12] + "…"
     svg.append(f'<text x="10" y="39" font-size="12" font-weight="600" fill="var(--text-primary)"><title>{esc(top_label)}</title>{esc(t_lbl)}</text>')
-    svg.append(f'<text x="{q_x0:.1f}" y="18" font-size="10.5" fill="var(--text-muted)">{qmin+1:,}</text>')
-    svg.append(f'<text x="{q_x0 + qw:.1f}" y="18" text-anchor="end" font-size="10.5" fill="var(--text-muted)">{qmax:,}</text>')
+    q_left_lbl = f"← {qmin+1:,} (full {raw_qmin+1:,})" if qmin > raw_qmin else f"{qmin+1:,}"
+    q_right_lbl = f"{qmax:,} (full {raw_qmax:,}) →" if qmax < raw_qmax else f"{qmax:,}"
+    svg.append(f'<text x="{q_x0:.1f}" y="18" font-size="10.5" fill="var(--text-muted)">{esc(q_left_lbl)}</text>')
+    svg.append(f'<text x="{q_x0 + qw:.1f}" y="18" text-anchor="end" font-size="10.5" fill="var(--text-muted)">{esc(q_right_lbl)}</text>')
 
     if donor:
         rev = donor["strand"] == "-"
 
         def dx(x):
-            return d_x0 + (dmax - x if rev else x - dmin) * dw / d_span
+            xc = max(dmin, min(dmax, x))
+            return d_x0 + (dmax - xc if rev else xc - dmin) * dw / d_span
 
         rib_fill = "var(--border-strong)" if is_guide else "var(--ds-1)"
-        for h in anchors:
-            x, y = h["source"] if h["strand"] == "+" else h["source"][::-1]
+        for h, vqa, vqb, vsa, vsb in vis_anchors:
+            x, y = (vsa, vsb) if h["strand"] == "+" else (vsb, vsa)
             qa_bp, qb_bp = h["q"]
             sa_bp, sb_bp = h["source"]
             rib_tip = f'{top_label} {qa_bp+1:,}–{qb_bp:,} ({qb_bp-qa_bp:,} bp) ↔ {bottom_label} {sa_bp+1:,}–{sb_bp:,} ({sb_bp-sa_bp:,} bp, {h["strand"]})'
             svg.append(
-                f'<polygon points="{qx(qa_bp):.4f},40 {qx(qb_bp):.4f},40 '
+                f'<polygon points="{qx(vqa):.4f},40 {qx(vqb):.4f},40 '
                 f'{dx(y):.4f},108 {dx(x):.4f},108" fill="{rib_fill}" opacity=".26">'
                 f'<title>{esc(rib_tip)}</title></polygon>'
             )
-        start, end = sorted((dx(donor["start"]), dx(donor["end"])))
+        vis_d_start, vis_d_end = max(dmin, donor["start"]), min(dmax, donor["end"])
+        start, end = sorted((dx(vis_d_start), dx(vis_d_end)))
         b_lbl = bottom_label if len(bottom_label) <= 13 else bottom_label[:12] + "…"
         svg.append(f'<text x="10" y="118" font-size="12" font-weight="600" fill="var(--text-secondary)"><title>{esc(bottom_label)}</title>{esc(b_lbl)}</text>')
         l_coord = f"{dmax:,} (rev)" if rev else f"{dmin+1:,}"
@@ -330,24 +471,24 @@ def _zoom(e, *, top_label="q0", bottom_label="Donor", is_guide=False):
             svg.append(f'<text x="{max(pad_l, d_x0 - 6):.1f}" y="140" text-anchor="end" font-size="10.5" fill="var(--text-muted)">{esc(l_coord)}</text>')
             svg.append(f'<text x="{min(pad_l + plot_w, d_x0 + dw + 6):.1f}" y="140" text-anchor="start" font-size="10.5" fill="var(--text-muted)">{esc(r_coord)}</text>')
         svg.append(f'<rect x="{d_x0:.4f}" y="108" width="{max(4.0, dw):.4f}" height="12" rx="3" fill="var(--border-default)"/>')
-        for h in anchors:
-            da, db = sorted((dx(h["source"][0]), dx(h["source"][1])))
+        for h, _, _, vsa, vsb in vis_anchors:
+            da, db = sorted((dx(vsa), dx(vsb)))
             svg.append(f'<rect x="{da:.4f}" y="108" width="{max(2.0, db-da):.4f}" height="12" rx="2" fill="var(--brand)" opacity=".55"/>')
-        slice_bp = donor["end"] - donor["start"]
-        slice_tip = f'{bottom_label} {donor["start"]+1:,}–{donor["end"]:,} ({slice_bp:,} bp, {donor["strand"]})'
+        slice_bp = vis_d_end - vis_d_start if is_guide and clamped_q else (donor["end"] - donor["start"])
+        slice_tip = f'{bottom_label} {donor["start"]+1:,}–{donor["end"]:,} ({donor["end"]-donor["start"]:,} bp, {donor["strand"]})'
         if is_guide:
             svg.append(f'<rect x="{start:.4f}" y="106" width="{max(3.0, end-start):.4f}" height="16" rx="3" fill="var(--tone-info-line)" stroke="var(--accent)" stroke-dasharray="3 2"><title>{esc(slice_tip)}</title></rect>')
         else:
             svg.append(f'<rect x="{start:.4f}" y="106" width="{max(3.5, end-start):.4f}" height="16" rx="3" fill="var(--ds-1)"><title>{esc(slice_tip)}</title></rect>')
-        if slice_bp > 0:
-            dmid = (start + end) / 2
-            svg.append(f'<text x="{min(pad_l + plot_w - 36, max(pad_l + 36, dmid)):.1f}" y="158" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--ds-1)">{slice_bp:,} bp</text>')
+            if slice_bp > 0:
+                dmid = (start + end) / 2
+                svg.append(f'<text x="{min(pad_l + plot_w - 36, max(pad_l + 36, dmid)):.1f}" y="158" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--ds-1)">{slice_bp:,} bp</text>')
 
     lo, hi = qx(a), qx(b)
     # State only the changed interval, not that every base here is N: a repair may trim flanks.
     svg.append(f'<rect x="{q_x0:.4f}" y="28" width="{max(4.0, qw):.4f}" height="12" rx="3" fill="var(--border-strong)" opacity=".65"/>')
-    for h in anchors:
-        qa, qb = qx(h["q"][0]), qx(h["q"][1])
+    for h, vqa, vqb, _, _ in vis_anchors:
+        qa, qb = qx(vqa), qx(vqb)
         atip = f'{top_label} {h["q"][0]+1:,}–{h["q"][1]:,} ({h["q"][1]-h["q"][0]:,} bp)'
         svg.append(f'<rect x="{min(qa, qb):.4f}" y="28" width="{max(2.0, abs(qb-qa)):.4f}" height="12" rx="2" fill="var(--brand)" opacity=".78"><title>{esc(atip)}</title></rect>')
     rtip = f'{top_label} {a+1:,}–{b:,} ({b-a:,} bp)'
@@ -356,10 +497,10 @@ def _zoom(e, *, top_label="q0", bottom_label="Donor", is_guide=False):
     if b > a:
         svg.append(f'<text x="{min(pad_l + plot_w - 40, max(pad_l + 40, mid)):.1f}" y="18" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--tone-warn-ink)">{b-a:,} bp</text>')
     svg.append("</svg>")
-    key_items = [
-        '<span class="legend-item"><i class="swatch" style="background:var(--brand);opacity:.78"></i>' + bi("侧翼锚点", "Flank anchors") + '</span>',
-        '<span class="legend-item"><i class="swatch" style="background:var(--gen-patch)"></i>' + bi("原替换区间", "Replaced interval") + '</span>',
-    ]
+    key_items = []
+    if anchors:
+        key_items.append('<span class="legend-item"><i class="swatch" style="background:var(--brand);opacity:.78"></i>' + bi("侧翼锚点", "Flank anchors") + '</span>')
+    key_items.append('<span class="legend-item"><i class="swatch" style="background:var(--gen-patch)"></i>' + bi("原替换区间", "Replaced interval") + '</span>')
     if donor:
         if is_guide:
             key_items.append('<span class="legend-item"><i class="swatch" style="background:var(--tone-info-line);border:1px dashed var(--accent)"></i>' + bi("引导参照区间", "Guide span") + '</span>')
@@ -367,36 +508,322 @@ def _zoom(e, *, top_label="q0", bottom_label="Donor", is_guide=False):
             key_items.append('<span class="legend-item"><i class="swatch" style="background:var(--ds-1)"></i>' + bi("采纳供体片段", "Admitted donor slice") + '</span>')
     scale_note = ""
     if donor:
-        scale_note = (
-            '<span>' + (bi("上下轨道等比例尺（按记录的侧翼窗口范围绘制）", "Shared bp scale (recorded flank window)")
-                        if use_shared else bi("上下轨道独立比例尺（跨度差异 > 6×）", "Independent scales (span ratio > 6×)")) + '</span>'
-        )
+        if clamped_q:
+            scale_note = '<span>' + bi(f"局部聚焦 ±{fmt_bp_short(max_flank_view)} 接缝窗口（完整锚点跨度见悬停提示）", f"Focused ±{fmt_bp_short(max_flank_view)} local window (hover for full anchor span)") + '</span>'
+        else:
+            scale_note = (
+                '<span>' + (bi("上下轨道等比例尺（按记录的侧翼窗口范围绘制）", "Shared bp scale (recorded flank window)")
+                            if use_shared else bi("上下轨道独立比例尺（跨度差异 > 6×）", "Independent scales (span ratio > 6×)")) + '</span>'
+            )
     key_bar = f'<div class="story-plot-key"><div class="story-plot-key-items">{"".join(key_items)}</div>{scale_note}</div>'
     return f'<div class="story-plot-frame">{"".join(svg)}{key_bar}</div>'
 
 
-def structural_detail(d, step_idx=None, total_steps=1):
+def _donor_bridge_schematic(before_span, src, *, top_label="q1*", left_ctg=None, right_ctg=None, left_color="var(--ds-0)", right_color="var(--ds-3)"):
+    """Clean flank-to-donor bridge schematic when a donor slice is admitted without inline PAF flank coordinates."""
+    a, b = before_span
+    before_bp = max(0, b - a)
+    slice_bp = max(0, src["end"] - src["start"])
+    delta_bp = slice_bp - before_bp
+    donor_lbl = f'{src["dataset"]}/{src["name"]} ({src["strand"]})'
+    short_donor = src["name"] if len(src["name"]) <= 13 else src["name"][:12] + "…"
+    l_txt = (left_ctg if len(left_ctg) <= 24 else "…" + left_ctg[-23:]) if left_ctg else "Left flank"
+    r_txt = (right_ctg if len(right_ctg) <= 24 else "…" + right_ctg[-23:]) if right_ctg else "Right flank"
+    svg = [
+        '<svg class="repair-zoom" viewBox="0 0 960 162" role="img" aria-label="Admitted donor bridge / 采纳供体桥接示意">',
+        f'<text x="10" y="38" font-size="12" font-weight="600" fill="var(--text-primary)">{esc(top_label)}</text>',
+        f'<rect x="114" y="26" width="296" height="14" rx="3" fill="{left_color}" opacity=".82"><title>{esc(left_ctg or "Left retained flank")}</title></rect>',
+        f'<text x="262" y="19" text-anchor="middle" font-size="10" fill="var(--text-secondary)">{esc(l_txt)}</text>',
+        f'<rect x="414" y="24" width="220" height="18" rx="3" fill="var(--gen-patch)"><title>{esc(top_label)} {_coord([a, b])} ({before_bp:,} bp)</title></rect>',
+        f'<text x="524" y="18" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--tone-warn-ink)">{_coord([a, b])} ({before_bp:,} bp)</text>',
+        f'<rect x="638" y="26" width="296" height="14" rx="3" fill="{right_color}" opacity=".82"><title>{esc(right_ctg or "Right retained flank")}</title></rect>',
+        f'<text x="786" y="19" text-anchor="middle" font-size="10" fill="var(--text-secondary)">{esc(r_txt)}</text>',
+        '<path d="M414 42H634L744 104H304Z" fill="var(--ds-1)" opacity=".16" stroke="var(--ds-1)" stroke-dasharray="3 2" stroke-opacity=".4"/>',
+        f'<text x="524" y="78" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--text-secondary)">{before_bp:,} bp → {slice_bp:,} bp (Δ {delta_bp:+,} bp)</text>',
+        f'<text x="10" y="116" font-size="12" font-weight="600" fill="var(--text-secondary)"><title>{esc(donor_lbl)}</title>{esc(short_donor)}</text>',
+        '<rect x="304" y="104" width="440" height="16" rx="3" fill="var(--ds-1)"/>',
+        f'<text x="304" y="138" font-size="10.5" fill="var(--text-muted)">{src["start"]+1:,}</text>',
+        f'<text x="524" y="148" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--ds-1)">{esc(donor_lbl)} · {slice_bp:,} bp</text>',
+        f'<text x="744" y="138" text-anchor="end" font-size="10.5" fill="var(--text-muted)">{src["end"]:,}</text>',
+        '</svg>',
+    ]
+    key_items = [
+        '<span class="legend-item"><i class="swatch" style="background:var(--ds-0)"></i>' + bi("两侧保留片段", "Retained flanking contigs") + '</span>',
+        '<span class="legend-item"><i class="swatch" style="background:var(--gen-patch)"></i>' + bi("原替换区间", "Replaced interval") + '</span>',
+        '<span class="legend-item"><i class="swatch" style="background:var(--ds-1)"></i>' + bi("采纳供体切取区间", "Admitted donor slice") + '</span>',
+    ]
+    note = '<span>' + bi("结构桥接示意（当前快照未附带逐行侧翼 PAF 锚点）", "Bridge schematic (per-line PAF flank anchors not bundled)") + '</span>'
+    return f'<div class="story-plot-frame">{"".join(svg)}<div class="story-plot-key"><div class="story-plot-key-items">{"".join(key_items)}</div>{note}</div></div>'
+
+
+def _part_label(p):
+    ds, nm = p.get("dataset"), p.get("name")
+    if ds and nm:
+        return f"{ds}/{nm}"
+    return nm or ds or p.get("kind") or "segment"
+
+
+def _local_transition_view(e, *, prior, after, in_len, out_len, in_parts, out_parts, colors):
+    """Render dual-track Before -> After local context & structured breakdown when no donor slice is inserted."""
+    a, b = e["before"]
+    oa, ob = e["after"]
+    before_bp = max(0, b - a)
+    after_bp = max(0, ob - oa)
+    delta_bp = after_bp - before_bp
+    detail = e.get("detail") or {}
+
+    flank_pad = max(8000, min(40000, max(before_bp, after_bp, 2500) * 2))
+    w0, w1 = max(0, a - flank_pad), min(max(b, in_len or b), b + flank_pad)
+    ow0, ow1 = max(0, oa - flank_pad), min(max(ob, out_len or ob), ob + flank_pad)
+    w_span = max(1, w1 - w0)
+    ow_span = max(1, ow1 - ow0)
+    shared_span = max(w_span, ow_span)
+    pad_l, plot_w = 114, 820
+
+    def map_x(val, start0, span):
+        w = plot_w * (span / shared_span)
+        x0 = pad_l + (plot_w - w) / 2
+        return x0 + (val - start0) * w / max(1, span)
+
+    tw = plot_w * (w_span / shared_span)
+    tx0 = pad_l + (plot_w - tw) / 2
+    bw = plot_w * (ow_span / shared_span)
+    bx0 = pad_l + (plot_w - bw) / 2
+
+    svg = [
+        '<svg class="repair-zoom" viewBox="0 0 960 176" role="img" aria-label="Before and after local repair context / 修补前后局部序列对照">'
+        '<defs><pattern id="cgat-gap-hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">'
+        '<line x1="0" y1="0" x2="0" y2="6" stroke="var(--border-strong)" stroke-width="2"/></pattern></defs>'
+    ]
+    # Top track (prior)
+    svg.append(f'<text x="10" y="42" font-size="12" font-weight="600" fill="var(--text-primary)">{esc(prior)}</text>')
+    svg.append(f'<text x="{tx0:.1f}" y="20" font-size="10.5" fill="var(--text-muted)">{w0+1:,}</text>')
+    svg.append(f'<text x="{tx0 + tw:.1f}" y="20" text-anchor="end" font-size="10.5" fill="var(--text-muted)">{w1:,}</text>')
+    svg.append(f'<rect x="{tx0:.2f}" y="30" width="{max(4.0, tw):.2f}" height="14" rx="3" fill="var(--surface-muted)" stroke="var(--border-default)"/>')
+    for p in in_parts:
+        ps, pe = max(w0, p["start"]), min(w1, p["end"])
+        if ps >= pe:
+            continue
+        px0, px1 = map_x(ps, w0, w_span), map_x(pe, w0, w_span)
+        is_src = p.get("kind") == "source"
+        fill = colors.get(p.get("dataset"), "var(--ds-0)") if is_src else "url(#cgat-gap-hatch)"
+        plbl = _part_label(p)
+        ptip = f'{prior} · {plbl} · {p["start"]+1:,}–{p["end"]:,} ({p["end"]-p["start"]:,} bp)'
+        svg.append(f'<rect x="{px0:.2f}" y="30" width="{max(2.0, px1-px0):.2f}" height="14" rx="2" fill="{fill}" opacity=".82"><title>{esc(ptip)}</title></rect>')
+        if is_src and (px1 - px0) >= 95 and (pe <= a + 50 or ps >= b - 50):
+            short = plbl if len(plbl) <= 18 else "…" + plbl[-17:]
+            svg.append(f'<text x="{(px0+px1)/2:.1f}" y="56" text-anchor="middle" font-size="9.5" fill="var(--text-secondary)">{esc(short)}</text>')
+
+    ta0, ta1 = map_x(a, w0, w_span), map_x(b, w0, w_span)
+    ba0, ba1 = map_x(oa, ow0, ow_span), map_x(ob, ow0, ow_span)
+
+    # Transition connector from prior[a..b] to after[oa..ob] (use <path>, keeping <polygon> exclusively for verified PAF anchors)
+    svg.append(
+        f'<path d="M{ta0:.2f} 46H{max(ta0+2.0, ta1):.2f}L{max(ba0+2.0, ba1):.2f} 116H{ba0:.2f}Z" '
+        f'fill="var(--gen-patch)" opacity=".18"/>'
+    )
+    svg.append(f'<rect x="{ta0:.2f}" y="28" width="{max(3.5, ta1-ta0):.2f}" height="18" rx="3" fill="var(--gen-patch)"><title>{esc(prior)} {_coord([a, b])} ({before_bp:,} bp)</title></rect>')
+    tmid = min(pad_l + plot_w - 56, max(pad_l + 56, (ta0 + ta1) / 2))
+    svg.append(f'<text x="{tmid:.1f}" y="20" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--tone-warn-ink)">{before_bp:,} bp</text>')
+
+    mid_x = min(pad_l + plot_w - 90, max(pad_l + 90, ((ta0 + ta1) / 2 + (ba0 + ba1) / 2) / 2))
+    trans_txt = f"{before_bp:,} bp → {after_bp:,} bp ({delta_bp:+,} bp)" if after_bp > 0 else f"{before_bp:,} bp → 0 bp ({delta_bp:+,} bp)"
+    svg.append(f'<text x="{mid_x:.1f}" y="86" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--text-secondary)">{esc(trans_txt)}</text>')
+
+    # Bottom track (after)
+    svg.append(f'<text x="10" y="128" font-size="12" font-weight="600" fill="var(--text-primary)">{esc(after)}</text>')
+    svg.append(f'<text x="{bx0:.1f}" y="156" font-size="10.5" fill="var(--text-muted)">{ow0+1:,}</text>')
+    svg.append(f'<text x="{bx0 + bw:.1f}" y="156" text-anchor="end" font-size="10.5" fill="var(--text-muted)">{ow1:,}</text>')
+    svg.append(f'<rect x="{bx0:.2f}" y="116" width="{max(4.0, bw):.2f}" height="14" rx="3" fill="var(--surface-muted)" stroke="var(--border-default)"/>')
+    for p in out_parts:
+        ps, pe = max(ow0, p["start"]), min(ow1, p["end"])
+        if ps >= pe:
+            continue
+        px0, px1 = map_x(ps, ow0, ow_span), map_x(pe, ow0, ow_span)
+        is_src = p.get("kind") == "source"
+        fill = colors.get(p.get("dataset"), "var(--ds-0)") if is_src else "url(#cgat-gap-hatch)"
+        plbl = _part_label(p)
+        ptip = f'{after} · {plbl} · {p["start"]+1:,}–{p["end"]:,} ({p["end"]-p["start"]:,} bp)'
+        svg.append(f'<rect x="{px0:.2f}" y="116" width="{max(2.0, px1-px0):.2f}" height="14" rx="2" fill="{fill}" opacity=".88"><title>{esc(ptip)}</title></rect>')
+    if after_bp > 0:
+        svg.append(f'<rect x="{ba0:.2f}" y="114" width="{max(4.0, ba1-ba0):.2f}" height="18" rx="3" fill="var(--tone-warn-bg)" stroke="var(--gen-patch)" stroke-width="1.4"><title>{esc(after)} {_coord([oa, ob])} ({after_bp:,} bp)</title></rect>')
+        bmid = min(pad_l + plot_w - 48, max(pad_l + 48, (ba0 + ba1) / 2))
+        svg.append(f'<text x="{bmid:.1f}" y="156" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--tone-warn-ink)">{after_bp:,} bp N</text>')
+    else:
+        svg.append(f'<line x1="{ba0:.2f}" y1="111" x2="{ba0:.2f}" y2="135" stroke="var(--gen-closed)" stroke-width="2.4"/>')
+        bmid = min(pad_l + plot_w - 56, max(pad_l + 56, ba0))
+        svg.append(f'<text x="{bmid:.1f}" y="156" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--tone-ok-ink)">0 bp (seamless)</text>')
+    svg.append("</svg>")
+
+    key_items = [
+        '<span class="legend-item"><i class="swatch" style="background:var(--ds-0)"></i>' + bi("保留组装片段", "Retained source contig") + '</span>',
+        '<span class="legend-item"><i class="swatch" style="background:var(--gen-patch)"></i>' + bi("原裁剪/替换区间", "Trimmed / replaced span") + '</span>',
+        (
+            '<span class="legend-item"><i class="swatch is-orig-gap"></i>' + bi("规范化占位 Gap (N)", "Normalized placeholder Gap (N)") + '</span>'
+            if after_bp > 0
+            else '<span class="legend-item"><i class="swatch" style="background:var(--gen-closed)"></i>' + bi("重叠去重无缝接合", "Gapless deduplicated join") + '</span>'
+        ),
+    ]
+    scale_note = '<span>' + bi(f"局部窗口 ±{fmt_bp_short(flank_pad)} 同比例尺对照", f"Local ±{fmt_bp_short(flank_pad)} shared-scale context") + '</span>'
+    plot_html = f'<div class="story-plot-frame">{"".join(svg)}<div class="story-plot-key"><div class="story-plot-key-items">{"".join(key_items)}</div>{scale_note}</div></div>'
+
+    # Compute exact composition inside [a, b] and immediate flanking contigs from in_parts / detail
+    comp_zh, comp_en = [], []
+    for p in in_parts:
+        ov0, ov1 = max(a, p["start"]), min(b, p["end"])
+        if ov0 < ov1:
+            nbp = ov1 - ov0
+            if p.get("kind") == "source":
+                pl = esc(_part_label(p))
+                comp_zh.append(f"{pl} 裁剪 {nbp:,} bp")
+                comp_en.append(f"{pl} trimmed {nbp:,} bp")
+            else:
+                comp_zh.append(f"原 Gap {nbp:,} bp")
+                comp_en.append(f"Original Gap {nbp:,} bp")
+
+    left_ctg = right_ctg = None
+    for p in in_parts:
+        if p.get("kind") == "source":
+            if p["start"] < a and p["end"] >= max(0, a - 5000):
+                left_ctg = _part_label(p)
+            if p["end"] > b and p["start"] <= b + 5000 and right_ctg is None:
+                right_ctg = _part_label(p)
+    if not left_ctg and detail.get("left_source"):
+        s = detail["left_source"]
+        left_ctg = f'{s["dataset"]}/{s["name"]}' if s.get("dataset") else s["name"]
+    if not right_ctg and detail.get("right_source"):
+        s = detail["right_source"]
+        right_ctg = f'{s["dataset"]}/{s["name"]}' if s.get("dataset") else s["name"]
+
+    kvs = [
+        (bi("处理动作", "Action"), _human_action(e["action"], detail)),
+        (
+            bi("区间长度变化", "Span change"),
+            f'{before_bp:,} bp → {after_bp:,} bp ({delta_bp:+,} bp)',
+        ),
+    ]
+    if left_ctg or right_ctg:
+        kvs.append((
+            bi("两侧邻接来源", "Flanking contigs"),
+            esc(f'{left_ctg or "—"}  ↔  {right_ctg or "—"}'),
+        ))
+    if comp_zh:
+        kvs.append((
+            bi("原区间构成", "Input span breakdown"),
+            f'<span class="t-zh">{" + ".join(comp_zh)}</span><span class="t-en">{" + ".join(comp_en)}</span>',
+        ))
+    if detail.get("direct_overlap_bp"):
+        kvs.append((bi("直接同源重叠", "Direct overlap"), f'{detail["direct_overlap_bp"]:,} bp'))
+    elif detail.get("left_trim") is not None or detail.get("right_trim") is not None:
+        lt = detail.get("left_trim", 0)
+        rt = detail.get("right_trim", 0)
+        if lt or rt:
+            kvs.append((
+                bi("边界裁剪量", "Boundary trims"),
+                bi(f"左端 {lt:,} bp · 右端 {rt:,} bp", f"Left {lt:,} bp · Right {rt:,} bp"),
+            ))
+    if detail.get("error_type"):
+        kvs.append((bi("结构分类", "Classification"), _human_error_type(detail["error_type"])))
+
+    kv_html = '<div class="repair-kv-grid">' + "".join(
+        f'<div class="repair-kv-item"><small>{k}</small><span>{v}</span></div>' for k, v in kvs
+    ) + '</div>'
+    return plot_html + kv_html
+
+
+def _extract_flanks_and_comp(span, in_parts, detail=None, colors=None):
+    a, b = span
+    detail = detail or {}
+    colors = colors or {}
+    comp_zh, comp_en = [], []
+    left_ctg = right_ctg = None
+    left_ds = right_ds = None
+    for p in in_parts or ():
+        ov0, ov1 = max(a, p["start"]), min(b, p["end"])
+        if ov0 < ov1:
+            nbp = ov1 - ov0
+            if p.get("kind") == "source":
+                pl = esc(_part_label(p))
+                comp_zh.append(f"{pl} 裁剪 {nbp:,} bp")
+                comp_en.append(f"{pl} trimmed {nbp:,} bp")
+            else:
+                comp_zh.append(f"原 Gap {nbp:,} bp")
+                comp_en.append(f"Original Gap {nbp:,} bp")
+        if p.get("kind") == "source":
+            if p["start"] < a and p["end"] >= max(0, a - 5000):
+                left_ctg = _part_label(p)
+                left_ds = p.get("dataset")
+            if p["end"] > b and p["start"] <= b + 5000 and right_ctg is None:
+                right_ctg = _part_label(p)
+                right_ds = p.get("dataset")
+    if not left_ctg and detail.get("left_source"):
+        s = detail["left_source"]
+        left_ctg = f'{s["dataset"]}/{s["name"]}' if s.get("dataset") else s["name"]
+        left_ds = s.get("dataset")
+    if not right_ctg and detail.get("right_source"):
+        s = detail["right_source"]
+        right_ctg = f'{s["dataset"]}/{s["name"]}' if s.get("dataset") else s["name"]
+        right_ds = s.get("dataset")
+    l_col = colors.get(left_ds, "var(--ds-0)") if left_ds else "var(--ds-0)"
+    r_col = colors.get(right_ds, "var(--ds-3)") if right_ds else "var(--ds-3)"
+    return left_ctg, right_ctg, l_col, r_col, comp_zh, comp_en
+
+
+def structural_detail(d, step_idx=None, total_steps=1, *, in_parts=(), colors=None, show_junction_box=True):
     kind = d["kind"]
     step_tag = f'<span class="repair-step-badge">{step_idx}/{total_steps}</span>' if step_idx and total_steps > 1 else ""
     reason_html = _human_reason(d["reason"])
+    a0, b0 = d.get("before", [0, 0])
+    before_bp = max(0, b0 - a0)
+    left_ctg, right_ctg, l_col, r_col, comp_zh, comp_en = _extract_flanks_and_comp([a0, b0], in_parts, d, colors)
+
+    def _build_step_kvs(after_bp_val):
+        kvs = [
+            (bi("步骤区间变化", "Step span change"), f"{before_bp:,} bp → {after_bp_val:,} bp (Δ {after_bp_val - before_bp:+,} bp)"),
+        ]
+        if left_ctg or right_ctg:
+            kvs.append((bi("两侧邻接来源", "Flanking contigs"), esc(f'{left_ctg or "—"}  ↔  {right_ctg or "—"}')))
+        if comp_zh:
+            kvs.append((
+                bi("原区间构成", "Input span breakdown"),
+                f'<span class="t-zh">{" + ".join(comp_zh)}</span><span class="t-en">{" + ".join(comp_en)}</span>',
+            ))
+        if d.get("left_trim") is not None or d.get("right_trim") is not None:
+            lt, rt = d.get("left_trim", 0), d.get("right_trim", 0)
+            if lt or rt:
+                kvs.append((bi("边界裁剪量", "Boundary trims"), bi(f"左端 {lt:,} bp · 右端 {rt:,} bp", f"Left {lt:,} bp · Right {rt:,} bp")))
+        if d.get("error_type"):
+            kvs.append((bi("结构分类", "Classification"), _human_error_type(d["error_type"])))
+        return '<div class="repair-kv-grid">' + "".join(
+            f'<div class="repair-kv-item"><small>{k}</small><span>{v}</span></div>' for k, v in kvs
+        ) + '</div>'
+
     if kind == "refill":
         src = d["source"]
         local = d.get("local_before") or d["before"]
+        local_bp = max(0, local[1] - local[0])
         title = bi("再填补：采用供体片段", "Refill: donor slice admitted")
         if d.get("round"):
             rnd = d["round"]
             rnd_lbl = bi(f"第 {rnd} 轮 · 中间序列坐标", f"Round {rnd} · intermediate coordinates")
             title += f' · <small class="muted">{rnd_lbl}</small>'
-        msg = _zoom({"source": src, "before": local, "anchors": d["anchors"]}, top_label="q1*", bottom_label=src["name"])
         slice_bp = src["end"] - src["start"]
-        msg += (
-            '<div class="story-meta-strip">'
-            f'<span>{bi("采用供体：", "Admitted donor: ")}<b>{esc(src["dataset"])} / {esc(src["name"])}</b> ({esc(src["strand"])})</span>'
-            f'<span>{bi("切取区间：", "Slice: ")}<code>{_coord([src["start"], src["end"]])}</code> ({slice_bp:,} bp)</span>'
-            '</div>'
-        )
-        if not d["anchors"]:
-            msg += '<p class="muted">' + bi("未记录可核对的两侧匹配坐标；不绘制比对带。", "Verified flank coordinates unavailable; no alignment ribbons shown.") + '</p>'
+        if d["anchors"]:
+            msg = _zoom({"source": src, "before": local, "anchors": d["anchors"]}, top_label="q1*", bottom_label=src["name"])
+        else:
+            msg = _donor_bridge_schematic(
+                local, src, top_label="q1*", left_ctg=left_ctg, right_ctg=right_ctg, left_color=l_col, right_color=r_col
+            )
+        refill_kvs = [
+            (bi("采用供体", "Admitted donor"), f'{esc(src["dataset"])} / {esc(src["name"])} ({esc(src["strand"])})'),
+            (bi("供体切取区间", "Donor slice"), f'<code>{_coord([src["start"], src["end"]])}</code> ({slice_bp:,} bp)'),
+            (bi("填补长度变化", "Refill span change"), f'{local_bp:,} bp → {slice_bp:,} bp (Δ {slice_bp - local_bp:+,} bp)'),
+        ]
+        if left_ctg or right_ctg:
+            refill_kvs.append((bi("桥接两侧片段", "Bridged contigs"), esc(f'{left_ctg or "—"}  ↔  {right_ctg or "—"}')))
+        msg += '<div class="repair-kv-grid">' + "".join(
+            f'<div class="repair-kv-item"><small>{k}</small><span>{v}</span></div>' for k, v in refill_kvs
+        ) + '</div>'
     elif kind == "filter":
         title = bi("筛选孤立片段", "Filter isolated components")
         # The filter ran on the corrected/refilled intermediate. Do not map these intervals onto q1 by offset.
@@ -415,40 +842,54 @@ def structural_detail(d, step_idx=None, total_steps=1):
     elif kind == "overlap":
         title = bi("侧翼直接去重接合（无 Gap）", "Direct overlap closure (gapless)")
         n = d["bp"]
-        a, b = map(esc, d["sides"])
-        diagram = (
-            '<div class="repair-junction-box">'
-            '<svg class="repair-zoom" viewBox="0 0 800 78" role="img" aria-label="Direct overlap deduplication / 重叠去重接合">'
-            '<text x="8" y="25" font-size="11" font-weight="600" fill="var(--text-secondary)">q1</text>'
-            '<rect x="88" y="16" width="300" height="9" rx="2" fill="var(--ds-0)"/>'
-            '<rect x="338" y="15" width="50" height="11" rx="1" fill="var(--ds-1)"/>'
-            '<rect x="412" y="15" width="50" height="11" rx="1" fill="var(--ds-1)"/>'
-            '<rect x="412" y="16" width="300" height="9" rx="2" fill="var(--ds-3)" opacity=".85"/>'
-            '<path d="M363 30V38H437V30" stroke="var(--text-muted)" fill="none"/>'
-            '<text x="8" y="62" font-size="11" font-weight="600" fill="var(--text-primary)">q2</text>'
-            '<rect x="88" y="53" width="300" height="10" rx="2" fill="var(--ds-0)"/>'
-            '<rect x="388" y="53" width="250" height="10" rx="2" fill="var(--ds-3)"/>'
-            '</svg>'
-            f'<div class="story-meta-strip"><span><b>{a}</b> ↔ <b>{b}</b></span><span>{bi("精确末端重叠：", "Exact terminal overlap: ")}<b>{n:,} bp</b></span></div>'
-            '</div>'
-        )
-        msg = diagram + '<p>' + bi("两条定向来源片段首尾精确重叠，移除间隔 N 与重复前缀后只保留一份，未插入引导序列。", "Oriented source ends overlap exactly; one copy is retained and no guide sequence was inserted.") + '</p>'
+        a_side, b_side = map(esc, d["sides"])
+        diagram = ""
+        if show_junction_box:
+            diagram = (
+                '<div class="repair-junction-box">'
+                '<svg class="repair-zoom" viewBox="0 0 800 84" role="img" aria-label="Direct overlap deduplication / 重叠去重接合">'
+                '<text x="8" y="27" font-size="11" font-weight="600" fill="var(--text-secondary)">q1</text>'
+                f'<rect x="88" y="17" width="300" height="10" rx="2" fill="{l_col}"/>'
+                f'<text x="210" y="13" text-anchor="middle" font-size="9.5" fill="var(--text-secondary)">{a_side}</text>'
+                '<rect x="338" y="16" width="50" height="12" rx="1" fill="var(--ds-1)"/>'
+                '<rect x="412" y="16" width="50" height="12" rx="1" fill="var(--ds-1)"/>'
+                f'<rect x="412" y="17" width="300" height="10" rx="2" fill="{r_col}" opacity=".85"/>'
+                f'<text x="585" y="13" text-anchor="middle" font-size="9.5" fill="var(--text-secondary)">{b_side}</text>'
+                '<path d="M363 32V40H437V32" stroke="var(--text-muted)" fill="none"/>'
+                '<text x="8" y="66" font-size="11" font-weight="600" fill="var(--text-primary)">q2</text>'
+                f'<rect x="88" y="56" width="300" height="10" rx="2" fill="{l_col}"/>'
+                f'<rect x="388" y="56" width="250" height="10" rx="2" fill="{r_col}"/>'
+                '</svg>'
+                f'<div class="story-meta-strip"><span><b>{a_side}</b> ↔ <b>{b_side}</b></span><span>{bi("精确末端重叠：", "Exact terminal overlap: ")}<b>{n:,} bp</b></span></div>'
+                '</div>'
+            )
+        else:
+            diagram = f'<div class="story-meta-strip"><span><b>{a_side}</b> ↔ <b>{b_side}</b></span><span>{bi("精确末端重叠：", "Exact terminal overlap: ")}<b>{n:,} bp</b></span></div>'
+        msg = diagram + (_build_step_kvs(0) if show_junction_box else "") + '<p class="muted">' + bi("两条定向来源片段首尾精确重叠，移除间隔 N 与重复前缀后只保留一份，未插入引导序列。", "Oriented source ends overlap exactly; one copy is retained and no guide sequence was inserted.") + '</p>'
     elif kind == "gap":
         title = bi("修正边界切点，保留占位 Gap", "Boundary refined; placeholder gap retained")
-        diagram = (
-            '<div class="repair-junction-box">'
-            '<svg class="repair-zoom" viewBox="0 0 800 46" role="img" aria-label="Placeholder gap retained / 保留占位 Gap">'
-            '<text x="8" y="28" font-size="11" font-weight="600" fill="var(--text-primary)">q2</text>'
-            '<rect x="88" y="18" width="265" height="10" rx="2" fill="var(--ds-0)"/>'
-            '<rect x="353" y="18" width="94" height="10" fill="var(--tone-warn-bg)" stroke="var(--gen-patch)"/>'
-            f'<text x="400" y="27" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--tone-warn-ink)">{d["bp"]:,} N</text>'
-            '<rect x="447" y="18" width="265" height="10" rx="2" fill="var(--ds-3)"/>'
-            '</svg></div>'
-        )
-        msg = diagram + '<p>' + bi("两侧比对在引导序列上定位切点，但来源序列本身不直接重叠；此处保留序列占位 N，引导序列不写入 q2。", "Guide alignments locate the trim points, not an inserted sequence; placeholder Ns remain in q2.") + '</p>'
+        l_short = esc((left_ctg if len(left_ctg) <= 24 else "…" + left_ctg[-23:]) if left_ctg else "Left contig")
+        r_short = esc((right_ctg if len(right_ctg) <= 24 else "…" + right_ctg[-23:]) if right_ctg else "Right contig")
+        diagram = ""
+        if show_junction_box:
+            diagram = (
+                '<div class="repair-junction-box">'
+                '<svg class="repair-zoom" viewBox="0 0 800 58" role="img" aria-label="Placeholder gap retained / 保留占位 Gap">'
+                '<text x="8" y="38" font-size="11" font-weight="600" fill="var(--text-primary)">q1*</text>'
+                f'<text x="220" y="16" text-anchor="middle" font-size="9.5" fill="var(--text-secondary)">{l_short}</text>'
+                f'<rect x="88" y="24" width="265" height="12" rx="2" fill="{l_col}"/>'
+                '<rect x="353" y="23" width="94" height="14" rx="2" fill="var(--tone-warn-bg)" stroke="var(--gen-patch)"/>'
+                f'<text x="400" y="34" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--tone-warn-ink)">{d["bp"]:,} N</text>'
+                f'<text x="580" y="16" text-anchor="middle" font-size="9.5" fill="var(--text-secondary)">{r_short}</text>'
+                f'<rect x="447" y="24" width="265" height="12" rx="2" fill="{r_col}"/>'
+                '</svg></div>'
+            )
+        else:
+            diagram = f'<div class="story-meta-strip"><span>{bi("保留标准占位：", "Normalized placeholder: ")}<b>{d["bp"]:,} N</b></span></div>'
+        msg = diagram + (_build_step_kvs(d["bp"]) if show_junction_box else "") + '<p class="muted">' + bi("两侧比对在引导序列上定位切点，但来源序列本身不直接重叠；此处保留序列占位 N，引导序列不写入 q2。", "Guide alignments locate the trim points, not an inserted sequence; placeholder Ns remain in q2.") + '</p>'
     elif kind == "remove":
         title = bi("移除冗余被覆盖片段", "Remove redundant component")
-        msg = '<p>' + bi("原区间被相邻可靠片段覆盖而移除，没有新增供体序列。", "The redundant interval was removed without inserting donor sequence.") + '</p>'
+        msg = (_build_step_kvs(0) if show_junction_box else "") + '<p class="muted">' + bi("原区间被相邻可靠片段覆盖而移除，没有新增供体序列。", "The redundant interval was removed without inserting donor sequence.") + '</p>'
     else:
         title = bi("记录的结构修正", "Recorded correction")
         msg = f'<p><code>{esc(d["action"])}</code></p>'
@@ -481,8 +922,10 @@ def repair_card(lgz, structural=False):
                        '<p class="muted">' + bi(f"未记录可核对的 {prior} → {after} 事件。", f"No verifiable {prior} → {after} event record.") + "</p>",
                        sub_zh=f"{prior} → {after}", sub_en=f"{prior} → {after}")
     path = lgz.get("stage_paths", {}).get("q1", {}) if structural else {"tracks": lgz.get("q0_scene"), "sha256": lgz.get("q0_scene_sha256")}
+    out_path = lgz.get("stage_paths", {}).get(after, {}) or {}
     domain = max([1] + [r["length_bp"] for r in rows])
     base = {t["chr"]: t for t in (path.get("tracks") or [])}
+    out_base = {t["chr"]: t for t in (out_path.get("tracks") or [])}
     colors = {d["name"]: f"var(--ds-{i%6})" for i, d in enumerate(lgz["inputs"]["assemblies"])}
 
     total_events = sum(len(r["events"]) for r in rows)
@@ -522,8 +965,11 @@ def repair_card(lgz, structural=False):
         )
         rail = [f'<span class="repair-part" style="left:0;width:{100*length/domain:.8g}%;background:var(--border-strong)"></span>']
         t = base.get(chrom)
-        if t and t["length_bp"] == length and path.get("sha256") == r["input_sha256"]:
-            for p in t["parts"]:
+        in_parts = t["parts"] if (t and t["length_bp"] == length and path.get("sha256") == r["input_sha256"]) else []
+        ot = out_base.get(chrom)
+        out_parts = ot["parts"] if (ot and ot["length_bp"] == out_len) else []
+        if in_parts:
+            for p in in_parts:
                 is_src = p["kind"] == "source"
                 color = colors.get(p.get("dataset"), "var(--ds-0)") if is_src else "var(--gen-unfilled)"
                 cls = "repair-part is-ctg" if is_src else "repair-part is-gap"
@@ -545,13 +991,16 @@ def repair_card(lgz, structural=False):
                 rail.append(f'<span class="repair-part is-site" style="left:{100*a/domain:.8g}%;width:{100*max(1, b-a)/domain:.8g}%"></span>')
                 hits.append(f'<button type="button" class="repair-locus" style="left:{pos:.8g}%" data-story-open="{target}" title="{title}" aria-label="{title}">◆</button>')
             src = e["source"]
-            badge_html = f'{esc(src["dataset"])}/{esc(src["name"])} ({esc(src["strand"])})' if src else _human_action(e["action"])
-            badge_plain = f"{src['dataset']} / {src['name']} ({src['strand']})" if src else e["action"]
-            # Keep the marker at its real coordinate. Compact chip avoids implying a megabase span.
-            left = max(0, min(67, pos - 6.5))
+            ev_detail = e.get("detail")
+            badge_html = f'{esc(src["dataset"])}/{esc(src["name"])} ({esc(src["strand"])})' if src else _human_action(e["action"], ev_detail)
+            badge_plain = f"{src['dataset']} / {src['name']} ({src['strand']})" if src else ACTION_LABELS.get(e["action"], (e["action"], e["action"]))[0]
+            # Keep the marker at its real coordinate. Compact chip width avoids exaggerated vertical stacking.
+            chip_w = 28.0 if src else 14.5
+            max_left = 100.0 - chip_w
+            left = max(0, min(max_left, pos - chip_w * 0.35))
             lane = heappop(lanes)[1] if lanes and lanes[0][0] <= left else nlanes
             nlanes = max(nlanes, lane + 1)
-            heappush(lanes, (left + 33.0, lane))
+            heappush(lanes, (left + chip_w, lane))
             mini = ""
             if src:
                 low = min([src["start"]] + [h["source"][0] for h in e["anchors"]])
@@ -568,39 +1017,95 @@ def repair_card(lgz, structural=False):
             if not structural:
                 before_bp = e["before"][1] - e["before"][0]
                 after_bp = e["after"][1] - e["after"][0]
+                delta_bp = after_bp - before_bp
+                delta_badge = f'<span class="repair-delta-pill">Δ {delta_bp:+,} bp</span>' if delta_bp != 0 else ""
                 msg = [
                     '<div class="story-meta-strip">'
                     f'<span><b>{esc(prior)}</b> <code>{span}</code> ({before_bp:,} bp)</span>'
                     f'<span>→</span>'
                     f'<span><b>{esc(after)}</b> <code>{_coord(e["after"])}</code> ({after_bp:,} bp)</span>'
+                    f'{delta_badge}'
                     '</div>',
-                    _zoom(e, top_label=prior, bottom_label=src["name"] if src else "Donor"),
                 ]
                 if src:
+                    if e["anchors"]:
+                        msg.append(_zoom(e, top_label=prior, bottom_label=src["name"]))
+                    else:
+                        l_ctg, r_ctg, l_col, r_col, _, _ = _extract_flanks_and_comp(e["before"], in_parts, ev_detail, colors)
+                        msg.append(
+                            _donor_bridge_schematic(
+                                e["before"], src, top_label=prior, left_ctg=l_ctg, right_ctg=r_ctg, left_color=l_col, right_color=r_col
+                            )
+                        )
                     msg.append(
                         '<div class="story-meta-strip">'
                         f'<span>{bi("采用供体：", "Admitted donor: ")}<b>{esc(badge_plain)}</b></span>'
                         f'<span>{bi("切取区间：", "Slice: ")}<code>{_coord([src["start"], src["end"]])}</code> ({src["end"]-src["start"]:,} bp)</span>'
                         '</div>'
                     )
-                if src and not e["anchors"]:
-                    msg.append('<p class="muted">' + bi("未记录可核对的两侧匹配坐标；不绘制比对带。", "Verified flank coordinates unavailable; no alignment ribbons shown.") + '</p>')
+                else:
+                    msg.append(
+                        _local_transition_view(
+                            e,
+                            prior=prior,
+                            after=after,
+                            in_len=length,
+                            out_len=out_len,
+                            in_parts=in_parts,
+                            out_parts=out_parts,
+                            colors=colors,
+                        )
+                    )
                 if len(e["anchors"]) == 2:
                     msg.append('<div class="story-verdict is-ok">' + bi("q0 两侧均匹配同一供体；上图高亮的供体切取区间已写入 q1。", "Both q0 flanks match this donor; the highlighted donor slice is admitted into q1.") + '</div>')
                 else:
-                    msg.append('<div class="story-verdict">' + bi("采用依据：", "Recorded decision: ") + _human_reason(e["reason"]) + '</div>')
+                    verdict_cls = "story-verdict is-ok" if (not src and after_bp == 0) else "story-verdict"
+                    msg.append(f'<div class="{verdict_cls}">' + bi("采用依据：", "Recorded decision: ") + _human_reason(e["reason"]) + '</div>')
             else:
                 before_bp = e["before"][1] - e["before"][0]
                 after_bp = e["after"][1] - e["after"][0]
+                delta_bp = after_bp - before_bp
+                delta_badge = f'<span class="repair-delta-pill">Δ {delta_bp:+,} bp</span>' if delta_bp != 0 else ""
                 msg = [
                     '<div class="story-meta-strip">'
                     f'<span><b>{esc(prior)}</b> <code>{span}</code> ({before_bp:,} bp)</span>'
                     f'<span>→</span>'
                     f'<span><b>{esc(after)}</b> <code>{_coord(e["after"])}</code> ({after_bp:,} bp)</span>'
+                    f'{delta_badge}'
                     '</div>'
                 ]
                 hist = e["history"]
-                msg.extend(structural_detail(d, idx, len(hist)) for idx, d in enumerate(hist, 1))
+                has_local_view = (
+                    not e.get("whole_chr")
+                    and len(hist) == 1
+                    and hist[0]["kind"] in ("gap", "overlap", "remove")
+                    and bool(in_parts or out_parts)
+                )
+                if has_local_view:
+                    e_with_detail = {**e, "detail": {**(ev_detail or {}), **hist[0]}}
+                    msg.append(
+                        _local_transition_view(
+                            e_with_detail,
+                            prior=prior,
+                            after=after,
+                            in_len=length,
+                            out_len=out_len,
+                            in_parts=in_parts,
+                            out_parts=out_parts,
+                            colors=colors,
+                        )
+                    )
+                msg.extend(
+                    structural_detail(
+                        d,
+                        idx,
+                        len(hist),
+                        in_parts=in_parts,
+                        colors=colors,
+                        show_junction_box=not has_local_view,
+                    )
+                    for idx, d in enumerate(hist, 1)
+                )
             templates.append(f'<template id="{target}" data-title="{title}">{"".join(msg)}</template>')
         for d in r.get("inspections", []):
             target = f"step2-inspect-{len(templates)}"

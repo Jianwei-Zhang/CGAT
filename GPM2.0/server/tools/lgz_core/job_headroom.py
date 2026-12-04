@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import time
 from typing import NamedTuple
@@ -27,8 +28,22 @@ def _scheduler_sample():
         else:
             job_id = resources._donau_job_id(Path("/proc"))
             if job_id:
+                cli_home = os.environ.get("CCS_CLI_HOME") or os.environ.get("CCSCHEDULER_CLI_HOME") or ""
+                djob_bin = shutil.which("djob") or next(
+                    (
+                        p
+                        for p in (
+                            os.path.join(cli_home, "bin/djob") if cli_home else "",
+                            "/opt/batch/cli/bin/djob",
+                            "/opt/donau/cli/bin/djob",
+                            "/usr/local/bin/djob",
+                        )
+                        if p and os.path.isfile(p)
+                    ),
+                    "djob",
+                )
                 raw = subprocess.check_output(
-                    ["djob", "-ll", "-J", job_id], timeout=5, stderr=subprocess.DEVNULL
+                    [djob_bin, "-ll", "-J", job_id], timeout=5, stderr=subprocess.DEVNULL
                 )
                 (job,) = json.loads(raw)["data"]["successData"]
                 _, limit = resources.checked_job_allocation(job)
@@ -155,9 +170,9 @@ def fast_job_sample(
         explicit_memory = [entry for entry in members if not entry[0]]
         ((v2, member),) = explicit_memory or members or [(False, "")]
         donau = resources._donau_job_id(proc)
-        if (donau or source == "donau") and (
-            not donau or source != "donau" or not scheduler_limit
-        ):
+        if source == "donau" and (not donau or not scheduler_limit):
+            return None
+        if donau and source != "donau" and not declared:
             return None
         job_scope = None
         if donau:
@@ -203,7 +218,7 @@ def fast_job_sample(
             ),
             None,
         )
-        if owned and donau and owned[1] != scheduler_limit:
+        if owned and donau and scheduler_limit and owned[1] != scheduler_limit:
             return None  # inconsistent allocation, even if usage is unreadable
         if (
             finite
@@ -215,7 +230,7 @@ def fast_job_sample(
             if donau and (
                 not job_scope.is_relative_to(root)
                 or directory != mount / job_scope.relative_to(root)
-                or maximum != scheduler_limit
+                or (scheduler_limit and maximum != scheduler_limit)
             ):
                 return None
             own = min(

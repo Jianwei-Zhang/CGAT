@@ -16,14 +16,18 @@ from Bio import SeqIO
 class GapDetector:
     """检测 genome 中的 gaps 并提取 flanking sequences"""
     
-    def __init__(self, genome_file, output_dir):
+    DEFAULT_MERGE_THRESHOLD = 2500
+
+    def __init__(self, genome_file, output_dir, *, merge_threshold=None):
         """
         初始化 Gap Detector
         
         Args:
             genome_file: genome FASTA 文件路径
             output_dir: 主输出目录
+            merge_threshold: 相邻短岛合并阈值（默认 2500 bp，保留 >=2.5kb 独立侧翼锚点）
         """
+        self.merge_threshold = self.DEFAULT_MERGE_THRESHOLD if merge_threshold is None else int(merge_threshold)
         # 主输出目录
         self.main_output_dir = Path(output_dir)
         
@@ -238,7 +242,8 @@ class GapDetector:
                 'left_len': len(left_seq),
                 'right_len': len(right_seq),
                 'left_seq': left_seq,
-                'right_seq': right_seq
+                'right_seq': right_seq,
+                'internal_islands': []
             }
 
         # 否则，提取并保存
@@ -284,7 +289,8 @@ class GapDetector:
             'left_len': left_len,
             'right_len': right_len,
             'left_seq': left_seq,
-            'right_seq': right_seq
+            'right_seq': right_seq,
+            'internal_islands': []
         }
     
     def _generate_gapbase_log(self):
@@ -312,7 +318,7 @@ class GapDetector:
         total_merged = 0
         total_final = 0
         
-        merge_threshold = 11000  # 11kb
+        merge_threshold = self.merge_threshold  # 默认仅合并 <2.5kb 超短孤岛，保留 >=2.5kb 独立侧翼锚点
         
         print(f"  Minimum gap length: 20 bp")
         print(f"  Merge distance threshold: {merge_threshold} bp")
@@ -337,10 +343,19 @@ class GapDetector:
                     distance = gap['start'] - last['end'] - 1
 
                     if distance < merge_threshold:
-                        # 合并
+                        # 合并（保留被跨接短岛精确坐标与原始序列，供后续锚点溯源还原）
                         last_id = last.get('id', 'merged')
                         gap_id = gap.get('id', 'unknown')
                         print(f"      Merging gaps {last_id} and {gap_id} (distance={distance} bp)")
+                        island_seq = gap['left_seq'][-distance:] if distance > 0 and len(gap['left_seq']) >= distance else ""
+                        islands = list(last.get('internal_islands') or [])
+                        if distance > 0 and island_seq:
+                            islands.append({
+                                'start': last['end'] + 1,
+                                'end': gap['start'] - 1,
+                                'length': distance,
+                                'seq': island_seq,
+                            })
                         merged_gap = {
                             'chrom': chrom,
                             'start': last['start'],
@@ -349,7 +364,8 @@ class GapDetector:
                             'left_len': last['left_len'],
                             'right_len': gap['right_len'],
                             'left_seq': last['left_seq'],
-                            'right_seq': gap['right_seq']
+                            'right_seq': gap['right_seq'],
+                            'internal_islands': islands,
                         }
                         merged[-1] = merged_gap
                         total_merged += 1
@@ -443,7 +459,8 @@ class GapDetector:
                 'end': gap['end'],
                 'gap_len': gap['gap_len'],
                 'left_len': gap['left_len'],
-                'right_len': gap['right_len']
+                'right_len': gap['right_len'],
+                **({'internal_islands': gap['internal_islands']} if gap.get('internal_islands') else {}),
             })
 
         config = {

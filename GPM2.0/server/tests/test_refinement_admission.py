@@ -138,6 +138,81 @@ class RefinementAdmissionTests(unittest.TestCase):
         self.assertEqual(accepted, [])
         self.assertEqual(len(rejected), 2)
 
+    def test_homologous_negative_gap_overlap_admitted_and_non_homologous_rejected(self):
+        import random
+
+        rng = random.Random(20261204)
+        dna = lambda n: "".join(rng.choices("ACGT", k=n))
+        u_left = dna(3000)
+        ov_left = dna(2400)
+        mut = list(ov_left)
+        for pos in range(100, 2300, 150):
+            mut[pos] = "A" if mut[pos] != "A" else "T"
+        ov_right = "".join(mut[:1200]) + "CGATCGATCG" + "".join(mut[1200:])  # 2410 bp (~99.0% identity)
+        u_right = dna(3000)
+        left_flank = u_left + ov_left
+        right_flank = ov_right + u_right
+        baseline_seq = left_flank + ("N" * 100) + right_flank
+        g0 = len(left_flank)
+        g1 = g0 + 100
+        trim = len(ov_right)
+        full_seq = left_flank + u_right
+        row = dict(
+            chromosome="chr1",
+            gap_start=g0 + 1,
+            gap_end=g1,
+            gap_len=100,
+            left_flank_len=len(left_flank),
+            right_flank_len=len(right_flank),
+            replace_start=g0,
+            replace_end=g1 + trim - 1,
+            replace_len=100 + trim,
+            filled=True,
+            gap_id=1,
+            bridge={"bridge_method": "external_contig_bridge", "source": {"left_overlap": len(ov_left)}},
+            junction=dict(
+                mode="overlap",
+                gap_length=-trim,
+                overlap_trim=trim,
+                left_replace_bases=0,
+                right_replace_bases=trim,
+                flank_length_delta=0,
+                policy={"version": "test"},
+            ),
+        )
+        edit, reason = degap_family_proposal(
+            row,
+            Genome("chr1", baseline_seq),
+            None,
+            Genome("full", full_seq),
+            [Gap("g", "chr1", g0, g1)],
+            source_dataset="patch",
+            native_job="sealed",
+            artifact_sha256="a" * 64,
+            junction_policy="test",
+            max_flank_replacement_bp=2000,
+        )
+        self.assertEqual(reason, "accepted")
+        self.assertEqual((edit.start, edit.end, edit.replacement), (g0, g1 + trim, None))
+
+        # Non-homologous right sequence of identical length must be strictly rejected!
+        bad_right = dna(trim) + u_right
+        bad_base = left_flank + ("N" * 100) + bad_right
+        bad_edit, bad_reason = degap_family_proposal(
+            row,
+            Genome("chr1", bad_base),
+            None,
+            Genome("full", full_seq),
+            [Gap("g", "chr1", g0, g1)],
+            source_dataset="patch",
+            native_job="sealed",
+            artifact_sha256="a" * 64,
+            junction_policy="test",
+            max_flank_replacement_bp=2000,
+        )
+        self.assertIsNone(bad_edit)
+        self.assertEqual(bad_reason, "unproven_native_overlap")
+
 
 if __name__ == "__main__":
     unittest.main()

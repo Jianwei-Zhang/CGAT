@@ -313,10 +313,22 @@ class MummerOverlap:
                     [self.tools["show-coords"], "-TrHcl", str(filtered)], [filtered], coords)
         stats = {}
         raw_blocks = []
+        allow_contain = (full or (offset == 0 and len(right_tail) == right.length))
         matches = parse_coords(coords, left, right, left_offset=offset,
                                left_tail_length=len(left_tail), right_tail_length=len(right_tail),
-                               edge=self.edge, allow_containment=(full or (offset == 0 and len(right_tail) == right.length)),
+                               edge=self.edge, allow_containment=allow_contain,
                                diagnostics=stats, block_sink=raw_blocks)
+        if not matches and self.validator is not None and getattr(self.validator, "sources", None):
+            med_matches = parse_coords(
+                coords, left, right, left_offset=offset,
+                left_tail_length=len(left_tail), right_tail_length=len(right_tail),
+                edge=self.edge, min_overlap=2000, allow_containment=allow_contain,
+            )
+            matches = [
+                replace(m, evidence={**(m.evidence or {}), "requires_seam_read_support": True})
+                for m in med_matches
+                if m.identity >= 97.0
+            ]
         return matches, directory, stats, raw_blocks
 
 

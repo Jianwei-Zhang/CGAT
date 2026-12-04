@@ -77,6 +77,41 @@ def capture_step1_anchors(root, result):
     return {eid:[found[k] for k in pair] for eid,pair in picks.items() if all(k in found for k in pair)}
 
 
+def _extract_step_detail(e):
+    edit = e.get("edit") if isinstance(e.get("edit"), dict) else {}
+    junc = e.get("junction") if isinstance(e.get("junction"), dict) else {}
+    cls = e.get("classification") if isinstance(e.get("classification"), dict) else {}
+    out = {}
+    if edit.get("replacement_kind") in ("none", "gap", "source"):
+        out["replacement_kind"] = edit["replacement_kind"]
+    if type(edit.get("replacement_length")) is int and edit["replacement_length"] >= 0:
+        out["replacement_length"] = edit["replacement_length"]
+    if type(junc.get("direct_overlap_bp")) is int and junc["direct_overlap_bp"] > 0:
+        out["direct_overlap_bp"] = junc["direct_overlap_bp"]
+    for side_key in ("left_trim", "right_trim"):
+        if type(junc.get(side_key)) is int and junc[side_key] >= 0:
+            out[side_key] = junc[side_key]
+    if junc.get("dominated_side") in ("left", "right"):
+        out["dominated_side"] = junc["dominated_side"]
+    for side_key in ("left_source", "right_source"):
+        s = junc.get(side_key)
+        if isinstance(s, dict) and s.get("contig"):
+            out[side_key] = {
+                "dataset": label(s["dataset"]) if s.get("dataset") else "",
+                "name": label(s["contig"]),
+                "strand": s["orientation"] if s.get("orientation") in ("+", "-") else "",
+            }
+    if cls.get("error_type"):
+        out["error_type"] = label(cls["error_type"])
+    if cls.get("error_subtype"):
+        out["error_subtype"] = label(cls["error_subtype"])
+    if isinstance(cls.get("confidence_score"), (int, float)):
+        out["confidence_score"] = round(float(cls["confidence_score"]), 3)
+    if e.get("repair_mode"):
+        out["repair_mode"] = label(e["repair_mode"])
+    return out or None
+
+
 def stage_sizes(stats):
     return {label(r["sequence"]):r["length_bp"] for r in stats["sequences"] if type(r.get("length_bp")) is int and r["length_bp"] > 0}
 
@@ -141,7 +176,11 @@ def repair_stage(facts, stage="step1", prior="q0", after="q1"):
                 raise ValueError("invalid repair evidence span")
             anchors.append({"q":qspan,"source":sspan,"strand":r["strand"]})
         action, reason = label(e["action"]), label(e["reason"])
-        records[chrom]["events"].append({"id":eid,"before":q,"after":out,"action":action,"reason":reason,"source":donor,"anchors":anchors})
+        detail = _extract_step_detail(e)
+        ev_item = {"id":eid,"before":q,"after":out,"action":action,"reason":reason,"source":donor,"anchors":anchors}
+        if detail:
+            ev_item["detail"] = detail
+        records[chrom]["events"].append(ev_item)
     for row in records.values():
         if not row["events"] and row["length_bp"] != row["output_bp"]:
             raise ValueError("changed sequence length without repair events")

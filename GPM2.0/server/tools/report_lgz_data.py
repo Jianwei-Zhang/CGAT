@@ -165,11 +165,16 @@ def extract_input_annotations(facts):
             if entries and isinstance(entries[0], dict):
                 prov = entries[0]
         motif = str(row.get("motif") or (snap_tel.get(rid) or {}).get("motif") or "").strip().upper()
+        raw_min_rep = row.get("min_repeat") if row.get("min_repeat") not in (None, "") else row.get("chromosome_min_repeat")
         try:
-            min_rep = int(row.get("min_repeat"))
+            min_rep = int(raw_min_rep)
         except (TypeError, ValueError):
             raw_rep = (snap_tel.get(rid) or {}).get("min_repeat")
             min_rep = int(raw_rep) if isinstance(raw_rep, int) else None
+        try:
+            min_tel_bp = int(row.get("min_telomere_bp"))
+        except (TypeError, ValueError):
+            min_tel_bp = None
         rc_val = str(row.get("reverse_complement", "true")).strip().lower()
         tel_items.append({
             "rule_id": rid,
@@ -177,6 +182,7 @@ def extract_input_annotations(facts):
             "source": str(prov.get("source") or ""),
             "motif": motif,
             "min_repeat": min_rep,
+            "min_telomere_bp": min_tel_bp,
             "reverse_complement": rc_val not in ("false", "0", "no"),
             "note": str(prov.get("note") or ""),
         })

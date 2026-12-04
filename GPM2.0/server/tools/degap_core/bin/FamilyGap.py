@@ -109,8 +109,10 @@ def run_gap(base):
     wing_pair = None
     budget = getattr(local, "MaximunExtensionLength", None)
     bridge = None
-    if getattr(local, "bridge_plan", None) or getattr(local, "bridge_contigs", None):
+    if getattr(local, "bridge_plan", None) or getattr(local, "bridge_contigs", None) or getattr(local, "read_bridge_plan", None):
         wing_pair = windows(local.seqleft, local.seqright, int(local.edge))
+    if getattr(local, "read_bridge_plan", None):
+        context["read_bridge_plan"] = content_hash(local.read_bridge_plan)
     if getattr(local, "bridge_plan", None):
         context["bridge_plan"] = content_hash(local.bridge_plan)
         plan = read_json(Path(local.bridge_plan))

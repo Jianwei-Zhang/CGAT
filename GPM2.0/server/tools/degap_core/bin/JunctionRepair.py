@@ -456,10 +456,33 @@ class BoundaryVerifier:
                 path.write_text(f">{kind}\n{text}\n")
                 pieces.append({"kind": kind, "path": str(path.resolve()), "sha256": digest(path),
                                "start": 0, "end": len(text)})
+        requires_seam = bool((candidate.evidence or {}).get("requires_seam_read_support"))
         if left_cut > right_cut:
             trim = target_boundary(anchors["R"], left_cut)
             if not 0 < trim <= len(original["R"]):
                 return None, "unresolved_original_overlap_cut"
+            if requires_seam:
+                if not self.sources:
+                    return None, "insufficient_spanning_reads_for_medium_overlap"
+                seam_draft = original["L"] + original["R"][trim:]
+                seam = len(original["L"])
+                win_lo, win_hi = max(0, seam - 15000), min(len(seam_draft), seam + 15000)
+                seam_rel = seam - win_lo
+                if seam_rel < 500 or (win_hi - win_lo) - seam_rel < 500:
+                    return None, "insufficient_spanning_reads_for_medium_overlap"
+                seam_ref = root / "seam_overlap.fa"
+                seam_ref.write_text(">seam\n" + seam_draft[win_lo:win_hi] + "\n")
+                seam_hits = set()
+                for platform, path, checksum in self.sources:
+                    paf = self._align(root, "seam-" + platform, seam_ref, path,
+                                      "map-hifi" if platform == "hifi" else "map-ont", checksum)
+                    for r in paf_records(paf):
+                        if (r["primary"] and r["mapq"] >= self.policy["min_mapq"]
+                                and r["identity"] >= 0.92
+                                and r["ts"] <= seam_rel - 500 and r["te"] >= seam_rel + 500):
+                            seam_hits.add((platform, r["name"]))
+                if len(seam_hits) < 2:
+                    return None, "insufficient_spanning_reads_for_medium_overlap"
             summary.update(mode="overlap", gap_length=-trim, overlap_trim=trim)
             summary["warnings"].append("Original overlap deduplicated; left original copy retained, not polished")
             origin_piece("L", 0, len(original["L"])); origin_piece("R", trim, len(original["R"]))
@@ -484,13 +507,26 @@ class BoundaryVerifier:
                     else:
                         summary["repairs"].append(dict(edit, side=side, status="protected", reason="outside_bounded_terminal_window"))
             support_records = []
-            if self.sources and any(len(original[side]) >= self.policy["repair_window"]+self.policy["anchor"] for side in ("L", "R")):
+            if self.sources and (requires_seam or any(len(original[side]) >= self.policy["repair_window"]+self.policy["anchor"] for side in ("L", "R"))):
                 reference = root/"protected.fa"
                 reference.write_text(">protected\n"+protected+"\n")
                 for platform, path, checksum in self.sources:
                     paf = self._align(root, "support-"+platform, reference, path,
                                       "map-hifi" if platform == "hifi" else "map-ont", checksum)
                     support_records.extend((platform, r) for r in paf_records(paf))
+            if requires_seam:
+                # Medium (2-10 kb) overlap requires >=2 primary reads continuously spanning the stitched overlap seam.
+                seam_in_draft = candidate.left_end
+                # Project candidate.left_end into protected coordinate space [len(L) .. len(L)+len(gap)].
+                seam_pos = min(max(len(original["L"]), len(original["L"]) + (seam_in_draft - left_cut)), len(original["L"]) + len(gap))
+                seam_reads = {
+                    (plat, r["name"])
+                    for plat, r in support_records
+                    if r["primary"] and r["mapq"] >= self.policy["min_mapq"] and r["identity"] >= 0.92
+                    and r["ts"] <= seam_pos - 500 and r["te"] >= seam_pos + 500
+                }
+                if len(seam_reads) < 2:
+                    return None, "insufficient_spanning_reads_for_medium_overlap"
             for side in ("L", "R"):
                 projection = projected.get(side)
                 discovered = consensus_proposals(protected, support_records, side=side,

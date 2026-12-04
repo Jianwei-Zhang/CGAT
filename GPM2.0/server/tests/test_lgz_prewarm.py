@@ -200,6 +200,83 @@ class UniversalMeter(unittest.TestCase):
                 (proc / str(caller) / "statm").unlink()
                 self.assertIsNone(meter.fast_job_sample(grant, proc=proc, env={}))
 
+    def test_donau_cli_fallback_and_declared_cap_with_donau_cgroup(self):
+        group = "/batch/container_99_rg0_e01"
+        with tempfile.TemporaryDirectory() as td:
+            proc, _ = self.proc(Path(td), False, group)
+            caller = os.getpid()
+            pages = G // os.sysconf("SC_PAGE_SIZE")
+            d = proc / str(caller)
+            d.mkdir()
+            (d / "stat").write_text(f"{caller} (name) S 1 " + "0 " * 17 + "428 0")
+            (d / "statm").write_text(f"{pages} {pages}")
+            (d / "cgroup").write_text("1:memory:" + group)
+            with patch.object(scopes, "hierarchy", side_effect=PermissionError()):
+                # Duplicate bind mounts of the exact same cgroup superblock (e.g. /sys/fs/cgroup/memory
+                # and legacy /cgroup/memory on RHEL/openEuler) must collapse to one scope, whereas two
+                # distinct superblocks (0:1 vs 0:2) must still decline ambiguous mounting.
+                orig_mountinfo = (proc / "self/mountinfo").read_text()
+                alias = Path(td) / "legacy_cg_memory"
+                (proc / "self/mountinfo").write_text(
+                    f"99 0 0:1 / {alias} rw - cgroup rw rw,memory\n" + orig_mountinfo
+                )
+                s_dup = meter.fast_job_sample(
+                    (None, "donau", 8 * G),
+                    proc=proc,
+                    env={"GPM_JOB_MEMORY_LIMIT_BYTES": str(8 * G)},
+                )
+                self.assertIsInstance(s_dup, meter.JobProcSample)
+                self.assertEqual((s_dup.limit, s_dup.own, s_dup.bound), (8 * G, 7 * G, 7 * G))
+
+                (proc / "self/mountinfo").write_text(
+                    f"99 0 0:2 / {alias} rw - cgroup rw rw,memory\n" + orig_mountinfo
+                )
+                self.assertIsNone(
+                    meter.fast_job_sample(
+                        (None, "donau", 8 * G),
+                        proc=proc,
+                        env={"GPM_JOB_MEMORY_LIMIT_BYTES": str(8 * G)},
+                    )
+                )
+                (proc / "self/mountinfo").write_text(orig_mountinfo)
+
+                # Even when scheduler_unavailable occurs in non-login PATH, explicit declared
+                # byte cap on a Donau batch cgroup produces a valid JobProcSample.
+                s = meter.fast_job_sample(
+                    (None, "scheduler_unavailable", None),
+                    proc=proc,
+                    env={"GPM_JOB_MEMORY_LIMIT_BYTES": str(8 * G)},
+                )
+                self.assertIsInstance(s, meter.JobProcSample)
+                self.assertEqual((s.limit, s.own, s.bound), (8 * G, 7 * G, 7 * G))
+
+            # Also verify _scheduler_sample discovers CCS_CLI_HOME/bin/djob when PATH lacks djob.
+            fake_cli = Path(td) / "cli"
+            (fake_cli / "bin").mkdir(parents=True)
+            djob_bin = fake_cli / "bin" / "djob"
+            djob_bin.write_text("#!/bin/sh\nexit 0\n")
+            djob_bin.chmod(0o755)
+            djob_json = json.dumps({
+                "data": {
+                    "successData": [{
+                        "taskExecNodes": "agent-ARM-10",
+                        "resGroups": [{"nodeResUsages": [{"execNode": "agent-ARM-10", "memReal": 40 * 1024}]}],
+                    }]
+                }
+            }).encode()
+            with (
+                patch.dict(os.environ, {"CCS_CLI_HOME": str(fake_cli)}, clear=False),
+                patch.object(meter.resources, "_donau_job_id", return_value="99"),
+                patch.object(meter.resources, "checked_job_allocation", return_value=(64, 320 * G)),
+                patch.object(meter.shutil, "which", return_value=None),
+                patch.object(meter.subprocess, "check_output", return_value=djob_json) as run_mock,
+            ):
+                room, src, lim = meter.scheduler_headroom(include_limit=True)
+                self.assertEqual(src, "donau")
+                self.assertEqual(lim, 320 * G)
+                self.assertEqual(room, 280 * G)
+                self.assertEqual(run_mock.call_args[0][0][0], str(djob_bin))
+
     def test_job_scoped_proc_sample_admits_quantile_workers_after_single_outlier(self):
         from server.tools.lgz_core.mummer_policy import Policy, Task
 

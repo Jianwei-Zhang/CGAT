@@ -156,8 +156,11 @@ def project_edit(e, known):
             if pair not in anchors: anchors.append(pair)
     if e.get('tool')=='degap' and native is None:
         native,anchors=degap_geometry(evidence,before,length)
-    return dict(id=label(e["edit_id"]), gap_ids=list(ids), before=before, after=after, source=src,
-                native=native, anchors=anchors)
+    out = dict(id=label(e["edit_id"]), gap_ids=list(ids), before=before, after=after, source=src,
+               native=native, anchors=anchors)
+    if isinstance(evidence.get("method"), str) and evidence["method"]:
+        out["method"] = label(evidence["method"])
+    return out
 
 
 def baseline_lengths(final):
@@ -224,4 +227,5 @@ REASONS = {"incomplete_gap_kept_original", "unanchored_partial_closure", "native
            "native_anchor_absent", "native_anchor_not_unique", "gap_and_flank_cannot_be_separated",
            "missing_native_candidate", "candidate_shorter_than_anchors", "native_anchors_do_not_reconstruct_baseline",
            "native_junction_exterior_does_not_reconstruct_baseline", "native_integration_slice_disagrees_with_full_candidate",
-           "unproven_native_overlap", "overlap_crosses_another_gap", "candidate_has_no_filled_bases", "candidate_does_not_change_baseline"}
+           "unproven_native_overlap", "overlap_crosses_another_gap", "candidate_has_no_filled_bases", "candidate_does_not_change_baseline",
+           "conflicting_native_proposals", "candidate_outside_native_attempt_or_missing", "flank_replacement_exceeds_policy_limit"}

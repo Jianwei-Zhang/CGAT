@@ -73,6 +73,8 @@ ASSIGN_STYLE = """<style>
 #multi-members-only:checked+.assign-filter-lbl::before{border-color:var(--brand);background:var(--brand);box-shadow:inset 0 0 0 2px var(--surface-panel)}
 #multi-members-only:focus-visible+.assign-filter-lbl{outline:2px solid var(--focus-ring);outline-offset:2px}
 #multi-members-only:checked~.chr-members .member:not(.multi),#multi-members-only:checked~.chr-members .member-source:not(.multi),#multi-members-only:checked~.chr-members .member-more,#multi-members-only:checked~.chr-members .assign-unassigned-row{display:none}
+.chr-members{max-height:min(500px,60vh);overflow-y:auto;overscroll-behavior:contain}
+.chr-members .assign-table thead th{position:sticky;top:0;z-index:3;background:var(--surface-subtle);box-shadow:0 1px 0 var(--border-subtle)}
 .assign-table th,.assign-table td{padding:9px 12px}
 .assign-chr-name{font:600 .85rem/1.3 var(--font-mono);color:var(--text-primary);white-space:nowrap}
 .assign-count-cell{display:inline-flex;align-items:center;gap:.4rem;white-space:nowrap}

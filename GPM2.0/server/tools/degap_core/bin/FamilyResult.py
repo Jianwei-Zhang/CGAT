@@ -132,14 +132,27 @@ def publish_search(search, name=None, *, unclosed_families=None, bridge=None):
         candidate, evidence = bridge
         left0, right0 = (search.families[k].versions[0] for k in ("L", "R"))
         left, right = read_sequence(left0.path), read_sequence(right0.path)
-        trim = max(0, -candidate["length"])
+        homologous_trim = candidate.get("right_trim") if candidate["length"] < 0 else None
+        trim = homologous_trim if homologous_trim is not None else max(0, -candidate["length"])
         insert = "" if trim else candidate["seq"]
-        if trim and not (
-            left.endswith(candidate["seq"]) and right.startswith(candidate["seq"])
-        ):
-            raise ValueError(
-                "Overlapping bridge does not reconstruct both original ends"
-            )
+        if trim:
+            if homologous_trim is not None:
+                from DirectBridge import homologous_overlap
+                l_ov = candidate.get("left_overlap") or trim
+                if not (
+                    0 < trim <= len(right)
+                    and 0 < l_ov <= len(left)
+                    and homologous_overlap(left[-l_ov:], right[:trim])
+                ):
+                    raise ValueError(
+                        "Overlapping bridge does not reconstruct homologous ends"
+                    )
+            elif not (
+                left.endswith(candidate["seq"]) and right.startswith(candidate["seq"])
+            ):
+                raise ValueError(
+                    "Overlapping bridge does not reconstruct both original ends"
+                )
         sequence = left + insert + right[trim:]
         final_text = f">{name}\n{sequence}\n"
         result.update(
@@ -285,7 +298,10 @@ def publish_search(search, name=None, *, unclosed_families=None, bridge=None):
         right0 = search.families[result["winner"]["right_family"]].versions[0].length
         first = left0-junction["left_replace_bases"]
         last = len(sequence)-(right0-junction["right_replace_bases"])
-        outputs["junction-integration.fa"] = f">{name}.junction\n{sequence[first:last]}\n"
+        slice_seq = sequence[first:last]
+        outputs["junction-integration.fa"] = (
+            f">{name}.junction\n{slice_seq}\n" if slice_seq else f">{name}.junction\n"
+        )
         outputs["junction-evidence.json"] = json.dumps(plan, indent=2, sort_keys=True)+"\n"
         result["integration_sequence"] = "junction-integration.fa"
     outputs["connection-diagnostics.json"] = json.dumps(result["connection_diagnostics"], indent=2, sort_keys=True)+"\n"

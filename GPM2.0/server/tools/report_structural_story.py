@@ -139,6 +139,19 @@ def _detail(e, witnesses):
     else:
         info.update(kind="other")
     w=witnesses.get(e["event_id"]) or {}; info["anchors"]=[]
+    cls=e.get("classification") if isinstance(e.get("classification"), dict) else {}
+    if cls.get("error_type"):
+        info["error_type"]=label(cls["error_type"])
+    if cls.get("error_subtype"):
+        info["error_subtype"]=label(cls["error_subtype"])
+    for side_key in ("left_trim","right_trim"):
+        if type(junction.get(side_key)) is int and junction[side_key]>=0:
+            info[side_key]=junction[side_key]
+    for side_key in ("left_source","right_source"):
+        s=junction.get(side_key)
+        if isinstance(s,dict) and s.get("contig"):
+            info[side_key]={"dataset":label(s["dataset"]) if s.get("dataset") else "","name":label(s["contig"]),
+                            "strand":s["orientation"] if s.get("orientation") in ("+","-") else ""}
     if w.get("round") in (1,2) and info["kind"]=="refill":
         info["round"]=w["round"]; info["local_before"]=_range([w["before"][0]+1,w["before"][1]])
     elif w.get("guide"):

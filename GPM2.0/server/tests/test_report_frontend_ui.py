@@ -177,6 +177,8 @@ class ReportFrontendUITests(unittest.TestCase):
         page = assignment_card({"groups": groups})
         self.assertEqual(page.count('class="member multi"'), 2)
         self.assertIn('for="multi-members-only"', page)
+        self.assertIn("max-height:min(500px,60vh);overflow-y:auto", page)
+        self.assertIn("position:sticky;top:0", page)
         self.assertIn("&lt;unsafe&gt;", page)
         self.assertIn("本次阈值未记录", page)
         self.assertNotIn("<unsafe>", page)
@@ -217,6 +219,80 @@ class ReportFrontendUITests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "coordinate space"):
             repair_stage(foreign)
 
+        # Verify Step 1 fixer events without donor source (simple_gap / delete) render rich dual-track context
+        fixer_facts = {
+            "result": {
+                "stage": "step1",
+                "q_input_version": "q0",
+                "q_output_version": "q1",
+                "q_input_sha256": h0,
+                "q_output_sha256": h1,
+                "events": [
+                    {
+                        "event_id": "ev-gap",
+                        "stage": "step1",
+                        "chr": "chr1",
+                        "status": "accepted",
+                        "action": "replace",
+                        "reason": "simple_gap",
+                        "q_before": {"version": "q0", "sha256": h0, "start": 20001, "end": 33930},
+                        "q_after": {"version": "q1", "sha256": h1, "start": 20001, "end": 20100},
+                        "source": None,
+                        "edit": {"operation": "replace_interval", "replacement_kind": "gap", "replacement_length": 100},
+                        "classification": {"error_type": "type1", "error_subtype": "simple_gap", "confidence_score": 0.72},
+                    },
+                    {
+                        "event_id": "ev-del",
+                        "stage": "step1",
+                        "chr": "chr1",
+                        "status": "accepted",
+                        "action": "delete",
+                        "reason": "reference_overlap",
+                        "q_before": {"version": "q0", "sha256": h0, "start": 40001, "end": 45415},
+                        "q_after": {"version": "q1", "sha256": h1, "start": 26171, "end": 26170},
+                        "source": None,
+                        "edit": {"operation": "replace_interval", "replacement_kind": "none", "replacement_length": 0},
+                        "junction": {
+                            "direct_overlap_bp": 5415,
+                            "left_source": {"dataset": "hifiasm", "contig": "ptg1", "orientation": "+"},
+                            "right_source": {"dataset": "verkko", "contig": "utig2", "orientation": "+"},
+                            "support_sequence_inserted": False,
+                        },
+                    },
+                ],
+            },
+            "sequence_versions": {"q0": record(h0, 60000), "q1": record(h1, 40755)},
+        }
+        fixer_scene = repair_stage(fixer_facts)
+        q0_parts = [
+            {"kind": "source", "dataset": "hifiasm", "name": "ptg1", "start": 0, "end": 26840},
+            {"kind": "gap", "start": 26840, "end": 26940},
+            {"kind": "source", "dataset": "verkko", "name": "utig2", "start": 26940, "end": 60000},
+        ]
+        q1_parts = [
+            {"kind": "source", "dataset": "hifiasm", "name": "ptg1", "start": 0, "end": 20000},
+            {"kind": "gap", "start": 20000, "end": 20100},
+            {"kind": "source", "dataset": "verkko", "name": "utig2", "start": 20100, "end": 40755},
+        ]
+        fixer_page = workbench_page(
+            "报告",
+            "Report",
+            repair_card({
+                "inputs": {"assemblies": [{"name": "hifiasm"}, {"name": "verkko"}]},
+                "step1_scene": fixer_scene,
+                "q0_scene": [{"chr": "chr1", "length_bp": 60000, "parts": q0_parts}],
+                "q0_scene_sha256": h0,
+                "stage_paths": {"q1": {"sha256": h1, "tracks": [{"chr": "chr1", "length_bp": 40755, "parts": q1_parts}]}},
+            }) + DIALOG,
+        )
+        self._assert_offline_safe(fixer_page, expect_single_main=True)
+        self.assertIn("Before and after local repair context", fixer_page)
+        self.assertIn("Δ -13,830 bp", fixer_page)
+        self.assertIn("hifiasm/ptg1 裁剪 6,840 bp", fixer_page)
+        self.assertIn("两侧锚点无可靠跨洞桥接支持", fixer_page)
+        self.assertIn("重叠去重", fixer_page)
+        self.assertIn("5,415 bp", fixer_page)
+
     def test_structural_outcomes_do_not_invent_inserted_patches(self):
         from report_structural_story import _detail
         from render_repair_story import structural_detail
@@ -231,6 +307,53 @@ class ReportFrontendUITests(unittest.TestCase):
             "kept_intervals":[[1,600]],"removed_intervals":[[1,50]],"q0_protection":{"retained_components":[[300,400]]}}},{})
         page=structural_detail(protected); self.assertIn("受保护",page);self.assertIn("未采用移除",page)
         self.assertEqual(protected["protected"],[[299,400]])
+
+        # Megabase guide anchor must be clamped to a readable local window rather than crushing a 16 kb target into ~5 px
+        from render_repair_story import _zoom
+        mb_guide = _zoom(
+            {
+                "before": [109584, 126075],
+                "anchors": [
+                    {"q": [6679, 109584], "source": [28067, 131036], "strand": "+"},
+                    {"q": [126075, 2440414], "source": [150223, 2465378], "strand": "+"},
+                ],
+                "source": {"start": 28067, "end": 2465378, "strand": "+"},
+            },
+            top_label="q1",
+            bottom_label="Guide",
+            is_guide=True,
+        )
+        self.assertIn("局部聚焦", mb_guide)
+        self.assertIn("full 2,440,414", mb_guide)
+        m_patch = re.search(r'<rect x="[0-9.]+" y="26" width="([0-9.]+)" height="16" rx="3" fill="var\(--gen-patch\)"', mb_guide)
+        self.assertIsNotNone(m_patch)
+        self.assertGreater(float(m_patch.group(1)), 80.0)
+
+        # Superseded reason prefix + anchorless Step 2 refill schematic
+        superseded_gap = {**gap, "reason": "corrected_then_refilled_by:event-04df4942c0d22da538c5e799"}
+        sup_html = structural_detail(superseded_gap, 1, 2)
+        self.assertIn("先裁剪冲突边界保留临时占位 Gap", sup_html)
+        self.assertNotIn("event-04df4942c0d22da538c5e799", sup_html)
+        refill_no_anchors = _detail(
+            {
+                **base,
+                "action": "refill",
+                "reason": "accepted_by_global_interval_arbitration",
+                "q_before": {"start": 109585, "end": 109684},
+                "edit": {"replacement_kind": "source"},
+                "source": {"dataset": "hifiasm", "contig": "ptg000017l", "start": 112262, "end": 129106, "orientation": "+"},
+                "junction": {
+                    "left_source": {"dataset": "verkko", "contig": "utig1", "orientation": "+"},
+                    "right_source": {"dataset": "verkko", "contig": "utig2", "orientation": "+"},
+                },
+            },
+            {},
+        )
+        refill_html = structural_detail(refill_no_anchors, 2, 2)
+        self.assertIn("Admitted donor bridge", refill_html)
+        self.assertIn("hifiasm / ptg000017l (+)", refill_html)
+        self.assertIn("verkko/utig1  ↔  verkko/utig2", refill_html)
+        self.assertNotIn("侧翼锚点", refill_html)
 
     def test_terminal_view_does_not_conflate_failed_hits_missing_or_empty_paf(self):
         import hashlib, json
@@ -258,8 +381,37 @@ class ReportFrontendUITests(unittest.TestCase):
         c["alignment"]=None;self.assertNotIn("PAF 无匹配记录",_inspection(end,"3prime",15000))
         self.assertIn("本次未记录",_inspection(None,"3prime",15000))
         present={**end,"state":"already_present","count":0,"candidates":[],"q2_signals":[[14700,15000]]}
-        view=_inspection(present,"3prime",15000)
+        view=_inspection(
+            present,
+            "3prime",
+            15000,
+            parts=[{"kind": "source", "dataset": "verkko", "name": "utig4-99", "start": 0, "end": 15000}],
+            colors={"verkko": "var(--ds-0)"},
+            tel_rules=[{"motif": "CCCTAAA", "min_repeat": 40}],
+        )
         self.assertIn("原已具备端粒",view);self.assertNotIn("候选 PAF",view);self.assertNotIn("<polygon",view)
+        self.assertIn("Terminal chromosome context", view)
+        self.assertIn("verkko / utig4-99", view)
+        self.assertIn("CCCTAAA (≥40× 连续重复)", view)
+
+        scattered={
+            **end,
+            "state": "unresolved",
+            "count": 0,
+            "candidates": [],
+            "window": [0, 2000],
+            "motif_profile": {
+                "window": [0, 5000],
+                "bin_bp": 1000,
+                "forward": [0, 0, 0, 0, 0],
+                "reverse": [1, 2, 2, 1, 3],
+                "forward_label": "TTTAGGG",
+                "reverse_label": "CCCTAAA",
+            },
+        }
+        s_view = _inspection(scattered, "5prime", 15000)
+        self.assertIn("9 次零散基序匹配", s_view)
+        self.assertNotIn("<polygon", s_view)
 
     def test_large_scenario_stays_bounded_and_preserves_full_chromosome_heatmap(self):
         root = self.parent / "large"
@@ -271,8 +423,63 @@ class ReportFrontendUITests(unittest.TestCase):
         self.assertEqual(sum(len(c[2]) for c in data['chr']), 336)
         self.assertEqual(data['chr'][-1][0], 'chr21')
         self.assertEqual(html.count('id="auto-gap-inspector"'), 1)
+        self.assertIn("Flanking LGZ contigs", html)
+        self.assertIn("Admission verification", html)
+        self.assertIn("3-track view: LGZ baseline", html)
         self.assertNotIn('data-states="', html)
         self.assertLess(len(html.encode("utf-8")), 350_000)
+
+        # Verify partial gap outcomes retain incomplete flag and residual N count in auto-gap-data
+        from render_gap_story import gap_card
+        partial_vm = {
+            "lgz_summary": {
+                "chromosomes": [{"chromosome": "chr1", "length_bp": 50000}],
+                "inputs": {"assemblies": [{"name": "hifiasm"}, {"name": "verkko"}]},
+                "stage_paths": {
+                    "q3": {
+                        "tracks": [
+                            {
+                                "chr": "chr1",
+                                "length_bp": 50000,
+                                "parts": [
+                                    {"kind": "source", "dataset": "hifiasm", "name": "ptg1", "start": 0, "end": 20000},
+                                    {"kind": "gap", "start": 20000, "end": 20100},
+                                    {"kind": "source", "dataset": "verkko", "name": "utig2", "start": 20100, "end": 50000},
+                                ],
+                            }
+                        ]
+                    }
+                },
+            },
+            "refinement_summary": {
+                "gap_matrix": {"total_gap_count": 1},
+                "original_loci": [{"gap_id": "g1", "chromosome": "chr1", "start": 20000, "end": 20100}],
+                "tools": [
+                    {
+                        "tool": "tgsgapcloser",
+                        "status": "published",
+                        "publication_verified": True,
+                        "gap_decisions": {
+                            "g1": {
+                                "state": "partial",
+                                "edits": [],
+                                "candidates": [{"before": [19950, 20150], "reason": "incomplete_gap_kept_original", "gap_ids": ["g1"], "source": None}],
+                                "incomplete": True,
+                                "residual_n_bp": 42,
+                            }
+                        },
+                    }
+                ],
+            },
+        }
+        p_html = gap_card(partial_vm)
+        p_data = json.loads(re.search(r'<script type="application/json" id="auto-gap-data">(.*?)</script>', p_html).group(1))
+        self.assertEqual(p_data["ctgs"], [["hifiasm/ptg1", 0], ["verkko/utig2", 1]])
+        gap_entry = p_data["chr"][0][2][0]
+        self.assertEqual(gap_entry[4], [0, 1])
+        self.assertEqual(gap_entry[3][0][0], "retained")
+        self.assertTrue(gap_entry[3][0][3])
+        self.assertEqual(gap_entry[3][0][4], 42)
 
     def test_detached_regeneration_all_pages_pass_security_boundary(self):
         root = self.parent / "success"

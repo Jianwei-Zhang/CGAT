@@ -348,8 +348,13 @@ class AutoGapfiller:
         }
         
         # 添加可选参数（只添加用户指定的）
-        if self.args.thread is not None:
+        if getattr(self.args, 'thread', None) is not None:
             params['thread'] = str(self.args.thread)
+        params['setup_threads'] = min(
+            64,
+            max(1, int(getattr(self.args, 'thread', None) or 1))
+            * max(1, int(getattr(self.args, 'work', None) or 1)),
+        )
         if self.args.remove is not None:
             # A completed worker can release alignments before the next gap starts.
             params['remove'] = self.args.remove if self.args.setup_only else max(2, self.args.remove)

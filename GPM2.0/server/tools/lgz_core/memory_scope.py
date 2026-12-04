@@ -100,6 +100,7 @@ def memberships(path):
 
 
 def mount_scope(proc, v2, member):
+    by_superblock = {}
     for line in (proc / "self/mountinfo").read_text().splitlines():
         left, right = line.split(" - ", 1)
         fs, _, opts = right.split()[:3]
@@ -111,14 +112,26 @@ def mount_scope(proc, v2, member):
             and "memory" in opts.split(",")
         ):
             continue
+        fields = left.split()
+        dev = fields[2]
         root, mount = [
             Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), x))
-            for x in left.split()[3:5]
+            for x in fields[3:5]
         ]
         if Path(member).is_relative_to(root):
-            yield mount, mount / Path(member).relative_to(root), root
+            cand = (mount, mount / Path(member).relative_to(root), root)
         elif member == "/":  # namespaced container root mounted from a subtree
-            yield mount, mount, Path("/")
+            cand = (mount, mount, Path("/"))
+        else:
+            continue
+        key = (fs, dev, root)
+        prev = by_superblock.get(key)
+        if prev is None or (
+            not str(prev[0]).startswith("/sys/fs/cgroup")
+            and str(mount).startswith("/sys/fs/cgroup")
+        ):
+            by_superblock[key] = cand
+    yield from by_superblock.values()
 
 
 def counter(p):

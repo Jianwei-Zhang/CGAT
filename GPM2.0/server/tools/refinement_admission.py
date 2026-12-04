@@ -29,6 +29,95 @@ def exact_anchor(left: Genome, name: str, start: int, right: Genome, rname: str,
     return True
 
 
+def homologous_overlap(genome: Genome, name: str, lstart: int, rstart: int,
+                       left_len: int, right_len: int, *, k: int = 21, min_identity: float = 0.94) -> bool:
+    """Verify biological negative-gap overlap (>=500 bp, >=94% collinear unique-21-mer chain)."""
+    from bisect import bisect_left
+
+    min_len = min(left_len, right_len)
+    if min_len < 500 or abs(left_len - right_len) > max(200, int(max(left_len, right_len) * 0.12)):
+        return False
+    raw_a = genome.fetch(name, lstart, lstart + left_len).upper()
+    raw_b = genome.fetch(name, rstart, rstart + right_len).upper()
+    if len(raw_a) != left_len or len(raw_b) != right_len or b"N" in raw_a or b"N" in raw_b:
+        return False
+    s1 = raw_a.decode("ascii", "replace")
+    s2 = raw_b.decode("ascii", "replace")
+    pos1: dict[str, int | None] = {}
+    for i in range(len(s1) - k + 1):
+        km = s1[i : i + k]
+        pos1[km] = -1 if km in pos1 else i
+    pos2: dict[str, int | None] = {}
+    for j in range(len(s2) - k + 1):
+        km = s2[j : j + k]
+        pos2[km] = -1 if km in pos2 else j
+    anchors = sorted(
+        (i, pos2[km])
+        for km, i in pos1.items()
+        if i is not None and i >= 0 and pos2.get(km, -1) >= 0
+    )
+    if len(anchors) < 8:
+        return False
+    tails: list[int] = []
+    tail_idx: list[int] = []
+    prev = [-1] * len(anchors)
+    for idx, (_, j) in enumerate(anchors):
+        p = bisect_left(tails, j)
+        if p == len(tails):
+            tails.append(j)
+            tail_idx.append(idx)
+        else:
+            tails[p] = j
+            tail_idx[p] = idx
+        if p > 0:
+            prev[idx] = tail_idx[p - 1]
+    chain = []
+    cur = tail_idx[-1]
+    while cur >= 0:
+        chain.append(anchors[cur])
+        cur = prev[cur]
+    chain.reverse()
+    max_end_clip = min(80, max(25, min_len // 10))
+    if chain[0][0] > max_end_clip and chain[0][1] > max_end_clip:
+        return False
+    if (len(s1) - (chain[-1][0] + k)) > max_end_clip and (len(s2) - (chain[-1][1] + k)) > max_end_clip:
+        return False
+    matches = 0
+    total = 0
+    # Leading segment before first anchor
+    lead = min(chain[0][0], chain[0][1])
+    if lead > 0:
+        a_seg = s1[chain[0][0] - lead : chain[0][0]]
+        b_seg = s2[chain[0][1] - lead : chain[0][1]]
+        matches += sum(x == y for x, y in zip(a_seg, b_seg))
+        total += lead
+    for idx, (i, j) in enumerate(chain):
+        matches += k
+        total += k
+        if idx + 1 < len(chain):
+            ni, nj = chain[idx + 1]
+            di, dj = ni - (i + k), nj - (j + k)
+            if di < 0 or dj < 0:
+                ov = max(-di, -dj)
+                matches -= min(k, ov)
+                total -= min(k, ov)
+            elif di > 0 or dj > 0:
+                span = max(di, dj)
+                common = min(di, dj)
+                if common > 0:
+                    matches += sum(
+                        x == y for x, y in zip(s1[i + k : i + k + common], s2[j + k : j + k + common])
+                    )
+                total += span
+    tail = min(len(s1) - (chain[-1][0] + k), len(s2) - (chain[-1][1] + k))
+    if tail > 0:
+        a_seg = s1[chain[-1][0] + k : chain[-1][0] + k + tail]
+        b_seg = s2[chain[-1][1] + k : chain[-1][1] + k + tail]
+        matches += sum(x == y for x, y in zip(a_seg, b_seg))
+        total += tail
+    return total >= int(min_len * 0.90) and (matches / max(1, total)) >= min_identity
+
+
 def degap_proposal(row: dict, baseline: Genome, candidate: Genome, gaps: list[Gap], *,
                    source_dataset: str, native_job: str, artifact_sha256: str) -> tuple[Edit | None, str]:
     fields = ("gap_start", "gap_end", "gap_len", "left_flank_len", "right_flank_len",
@@ -137,8 +226,17 @@ def degap_family_proposal(row, baseline, integration, full_candidate, gaps, *, s
     mode, gap_len = junction.get("mode"), junction["gap_length"]
     delta, trim = junction["flank_length_delta"], junction["overlap_trim"]
     if mode == "overlap":
-        if (lcut != 0 or delta != 0 or not 0 < trim == rcut <= left or gap_len != -trim
-                or not exact_anchor(baseline, name, g0 - trim, baseline, name, g1, trim)):
+        l_ov = (row.get("bridge") or {}).get("source", {}).get("left_overlap") or trim
+        overlap_ok = (
+            (trim <= left and exact_anchor(baseline, name, g0 - trim, baseline, name, g1, trim))
+            or (
+                type(l_ov) is int
+                and 500 <= min(l_ov, trim)
+                and l_ov <= left
+                and homologous_overlap(baseline, name, g0 - l_ov, g1, l_ov, trim)
+            )
+        )
+        if lcut != 0 or delta != 0 or not 0 < trim == rcut or gap_len != -trim or not overlap_ok:
             return None, "unproven_native_overlap"
     elif (mode != "gap" or trim != 0 or min(gap_len, lcut + rcut + delta) < 0
           or max(lcut, rcut) > max_flank_replacement_bp):

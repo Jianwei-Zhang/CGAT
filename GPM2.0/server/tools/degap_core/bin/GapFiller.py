@@ -17,8 +17,8 @@ import GapFillerClass
 from GapFillerClass import GapFillerClass,mummer
 
 class GapFiller(object):
-	def __init__(self,parameterlist, kparameters, *, bridge_contigs=None, bridge_plan=None):
-		self.bridge_contigs, self.bridge_plan = bridge_contigs, bridge_plan
+	def __init__(self,parameterlist, kparameters, *, bridge_contigs=None, bridge_plan=None, read_bridge_plan=None):
+		self.bridge_contigs, self.bridge_plan, self.read_bridge_plan = bridge_contigs, bridge_plan, read_bridge_plan
 		# Handle different parameter list lengths due to dynamic construction in DEGAP.py
 		# Current structure after DEGAP.py processing:
 		# [mode, remove, thread, reads, out, seqleft, seqright, flag, edge, filterDepthHifi, filterDepthOnt, MaximumExtensionLength, MaximumExtensionRound, data_type, ont_reads, readsDict, maxReadsLen, seedLen]

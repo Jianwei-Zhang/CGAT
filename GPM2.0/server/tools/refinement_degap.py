@@ -305,7 +305,7 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
             full = IndexedFasta(full_path, catalog.index_directory / f"full-candidate-{index}.fa")
             with candidate_path.open("rb") as file:
                 header = file.readline(65536)
-                empty = header.startswith(b">") and header.endswith(b"\n") and not file.read(1)
+                empty = header.startswith(b">") and header.endswith(b"\n") and not file.read(65536).strip()
             candidate = None if empty else IndexedFasta(candidate_path, catalog.index_directory / f"candidate-{index}.fa")
             edit, reason = degap_family_proposal(row, fasta, candidate, full, gaps, **evidence_args,
                                                 **lock["tools"]["degap"]["parameters"])

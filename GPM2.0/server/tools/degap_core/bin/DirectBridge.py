@@ -13,9 +13,148 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 MAX_REPEAT_CLIP = 20000
+MAX_NEGATIVE_GAP_OVERLAP = 25000
 REPEAT_BOUNDARY_BP = 1000
 REPEAT_TOP_KMER_FRAC = 0.60
 REPEAT_COSINE_FLOOR = 0.85
+
+
+def homologous_overlap(left_seq, right_seq, *, k=21, min_identity=0.94, min_span_frac=0.80):
+    """Fast O(N) collinear unique-kmer chain homology check for biological negative-gap overlaps."""
+    a, b = left_seq.upper(), right_seq.upper()
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    la, lb = len(a), len(b)
+    if min(la, lb) < k * 2:
+        return _short_clip_similarity(a, b) >= min_identity
+    if abs(la - lb) > max(120, int(0.12 * max(la, lb))):
+        return False
+    ca = Counter(a[i : i + k] for i in range(la - k + 1))
+    cb = Counter(b[i : i + k] for i in range(lb - k + 1))
+    pos_b = {mer: i for i in range(lb - k + 1) if cb[(mer := b[i : i + k])] == 1 and ca.get(mer) == 1}
+    anchors = [(i, pos_b[mer]) for i in range(la - k + 1) if (mer := a[i : i + k]) in pos_b]
+    if not anchors:
+        return _short_clip_similarity(a, b) >= min_identity if max(la, lb) <= 2500 else False
+    # Collinear banded chaining on unique k-mers.
+    dp = []
+    parent = []
+    for idx, (ia, ib) in enumerate(anchors):
+        best_score, best_prev = k, -1
+        # Check recent predecessors (unique anchors are sparse and monotone).
+        for j in range(idx - 1, max(-1, idx - 64), -1):
+            ja, jb = anchors[j]
+            da, db = ia - ja, ib - jb
+            if da <= 0 or db <= 0:
+                continue
+            if abs(da - db) <= max(80, int(0.08 * max(da, db))):
+                cand = dp[j] + min(k, da, db)
+                if cand > best_score:
+                    best_score, best_prev = cand, j
+        dp.append(best_score)
+        parent.append(best_prev)
+    end_idx = max(range(len(dp)), key=dp.__getitem__)
+    chain = []
+    cur = end_idx
+    while cur >= 0:
+        chain.append(anchors[cur])
+        cur = parent[cur]
+    chain.reverse()
+    span_a = (chain[-1][0] + k) - chain[0][0]
+    span_b = (chain[-1][1] + k) - chain[0][1]
+    if span_a < la * min_span_frac or span_b < lb * min_span_frac:
+        return False
+    # Measure base identity across chained intervals.
+    matched = total = 0
+    for (a0, b0), (a1, b1) in zip(chain, chain[1:]):
+        sa, sb = a[a0:a1], b[b0:b1]
+        seg = max(len(sa), len(sb))
+        if seg == 0:
+            continue
+        total += seg
+        if len(sa) == len(sb):
+            matched += sum(x == y for x, y in zip(sa, sb))
+        else:
+            matched += int(round(_short_clip_similarity(sa, sb) * seg))
+    matched += k
+    total += k
+    return (matched / total if total else 0.0) >= min_identity
+
+
+def _project_donor_to_right_wing(donor_pos, r_anchor, qlen):
+    """Project oriented donor cut position onto wing_R using exact --eqx CIGAR."""
+    qs, qe = r_anchor["query"]
+    ts, te = r_anchor["target"]
+    q = qs if r_anchor["strand"] == "+" else qlen - qe
+    t = ts
+    if donor_pos < q:
+        if donor_pos >= q - ts:
+            return ts - (q - donor_pos)
+        return None
+    for n, op in re.findall(r"(\d+)([=XID])", r_anchor["cigar"]):
+        n = int(n)
+        if op in ("=", "X"):
+            if q <= donor_pos <= q + n:
+                return t + (donor_pos - q)
+            q += n
+            t += n
+        elif op == "I":
+            if q <= donor_pos <= q + n:
+                return t
+            q += n
+        else:
+            t += n
+    return te if donor_pos == q else None
+
+
+def _project_donor_to_left_wing(donor_pos, l_anchor, qlen):
+    """Project oriented donor cut position onto wing_L using exact --eqx CIGAR."""
+    qs, qe = l_anchor["query"]
+    ts, te = l_anchor["target"]
+    q = qs if l_anchor["strand"] == "+" else qlen - qe
+    t = ts
+    if donor_pos < q:
+        return None
+    for n, op in re.findall(r"(\d+)([=XID])", l_anchor["cigar"]):
+        n = int(n)
+        if op in ("=", "X"):
+            if q <= donor_pos <= q + n:
+                return t + (donor_pos - q)
+            q += n
+            t += n
+        elif op == "I":
+            if q <= donor_pos <= q + n:
+                return t
+            q += n
+        else:
+            t += n
+    if q <= donor_pos <= q + l_anchor["clip"]:
+        return te + (donor_pos - q)
+    return None
+
+
+def _prune_dominated_anchors(anchors, side, wing_len):
+    """Drop gap-edge repeat monomer echoes strictly dominated by a deep unique-interior anchor."""
+    if len(anchors) <= 1:
+        return anchors
+
+    def reach(a):
+        return (wing_len - a["target"][0]) if side == "L" else a["target"][1]
+
+    out = []
+    for a in anchors:
+        ra, bpa = reach(a), a["bp"]
+        if any(
+            b is not a
+            and b["strand"] == a["strand"]
+            and reach(b) >= ra + 3000
+            and b["bp"] >= bpa * 1.5
+            for b in anchors
+        ):
+            continue
+        out.append(a)
+    return out
 
 
 def _short_clip_similarity(a, b):
@@ -194,6 +333,7 @@ def project(fields, query, wing, side, edge, platform):
         clip=clip,
         clip_mode=clip_mode,
         cigar=cg,
+        **({"wing_len": tlen} if tlen <= 3500 else {}),
     )
 
 
@@ -206,52 +346,86 @@ def rank(c):
     )
 
 
+def _dedup_side_anchors(anchors):
+    best = {}
+    for a in anchors:
+        key = (a["strand"], a["cut"], a["target"][0], a["target"][1])
+        score = (a["identity"], a["bp"], a["mapq"])
+        if key not in best or score > (best[key]["identity"], best[key]["bp"], best[key]["mapq"]):
+            best[key] = a
+    return list(best.values())
+
+
 def scan(pool, wings, platform, edge, budget, threads, work):
-    """Two-pass mapping (fast dual-flank screen, then exact CIGAR only on dual-flank hits)."""
+    """Side-independent two-pass mapping + HOR-faithful & negative-gap overlap resolution."""
     found = defaultdict(list)
     seen = set()
+    if not wings:
+        for name, _seq, _offset in located_fasta(pool):
+            if name in seen:
+                raise ValueError("Duplicate bridge molecule ID: " + name)
+            seen.add(name)
+        return found
     preset = {"external": "asm20", "ont": "map-ont", "hifi": "map-hifi"}[platform]
     with TemporaryDirectory(dir=work) as tmp:
-        target = Path(tmp) / "wings.fa"
-        screen_paf = Path(tmp) / "screen.paf"
-        paf = Path(tmp) / "align.paf"
+        tmp_dir = Path(tmp)
+        targets = {"L": tmp_dir / "wings_L.fa", "R": tmp_dir / "wings_R.fa"}
         names = {}
-        with target.open("w") as out:
-            for i, (gap, pair) in enumerate(sorted(wings.items())):
-                for side, seq in zip("LR", pair):
-                    key = f"w{i}{side}"
-                    names[key] = (gap, side, seq)
-                    out.write(f">{key}\n{seq}\n")
-        # Pass 1: fast PAF screen without expensive base-level CIGAR DP.
-        with screen_paf.open("w") as out:
-            subprocess.run(
-                [
-                    "minimap2",
-                    "-x",
-                    preset,
-                    "-t",
-                    str(threads),
-                    str(target),
-                    str(pool),
-                ],
-                stdout=out,
-                check=True,
-            )
-        side_seen = defaultdict(lambda: defaultdict(set))
-        with screen_paf.open() as stream:
-            for line in stream:
-                f = line.rstrip().split("\t")
-                if (
-                    20 <= int(f[11]) < 255
-                    and min(int(f[3]) - int(f[2]), int(f[8]) - int(f[7])) >= 1800
-                ):
-                    gap, side, _ = names[f[5]]
-                    side_seen[f[0]][(gap, f[4])].add(side)
+        for i, (gap, pair) in enumerate(sorted(wings.items())):
+            for side, seq in zip("LR", pair):
+                key = f"w{i}{side}"
+                names[key] = (gap, side, seq)
+        for side in ("L", "R"):
+            with targets[side].open("w") as out:
+                for key, (gap, s, seq) in names.items():
+                    if s == side:
+                        out.write(f">{key}\n{seq}\n")
+
+        # Pass 1: map L and R wing sets independently so overlapping/paralogous flanks
+        # of the SAME gap never compete against each other and zero out MAPQ.
+        side_seen = defaultdict(lambda: defaultdict(dict))
+        one_side_strong = set()
+        for side in ("L", "R"):
+            screen_paf = tmp_dir / f"screen_{side}.paf"
+            with screen_paf.open("w") as out:
+                subprocess.run(
+                    ["minimap2", "-x", preset, "-t", str(threads), str(targets[side]), str(pool)],
+                    stdout=out,
+                    check=True,
+                )
+            with screen_paf.open() as stream:
+                for line in stream:
+                    f = line.rstrip().split("\t")
+                    qlen, qs, qe = int(f[1]), int(f[2]), int(f[3])
+                    strand = f[4]
+                    tlen, ts, te = int(f[6]), int(f[7]), int(f[8])
+                    mq = int(f[11])
+                    span = min(qe - qs, te - ts)
+                    if 10 <= mq < 255 and span >= 1800:
+                        gap, _, _ = names[f[5]]
+                        prev_mq = side_seen[f[0]][(gap, strand)].get(side, 0)
+                        if mq > prev_mq:
+                            side_seen[f[0]][(gap, strand)][side] = mq
+                    if (
+                        platform != "external"
+                        and 45 <= mq < 255
+                        and span >= 4500
+                        and qlen >= 12000
+                    ):
+                        near_gap = (tlen - te <= edge) if side == "L" else (ts <= edge)
+                        overhang = (
+                            (qlen - qe if strand == "+" else qs)
+                            if side == "L"
+                            else (qs if strand == "+" else qlen - qe)
+                        )
+                        if near_gap and overhang >= 4500:
+                            one_side_strong.add(f[0])
+
         dual_ids = {
             q
             for q, gap_sides in side_seen.items()
-            if any(len(sides) == 2 for sides in gap_sides.values())
-        }
+            if any(len(sides) == 2 and max(sides.values()) >= 20 for sides in gap_sides.values())
+        } | one_side_strong
         if not dual_ids:
             # Still validate no duplicate IDs in pool for external/read integrity.
             for name, _seq, _offset in located_fasta(pool):
@@ -260,9 +434,9 @@ def scan(pool, wings, platform, edge, budget, threads, work):
                 seen.add(name)
             return found
 
-        # Stream pool once: validate IDs, cache dual-flank records, and write exact-CIGAR subset.
+        # Stream pool once: validate IDs, cache candidate records, and write exact-CIGAR subset.
         dual_records = {}
-        subset = Path(tmp) / "dual.fa"
+        subset = tmp_dir / "dual.fa"
         with subset.open("w") as out:
             for name, seq, offset in located_fasta(pool):
                 if name in seen:
@@ -272,39 +446,145 @@ def scan(pool, wings, platform, edge, budget, threads, work):
                     dual_records[name] = (seq, offset)
                     out.write(f">{name}\n{seq}\n")
 
-        # Pass 2: exact base-level CIGAR (--eqx) only on molecules hitting both flanks.
-        with paf.open("w") as out:
-            subprocess.run(
-                [
-                    "minimap2",
-                    "-x",
-                    preset,
-                    "-c",
-                    "--eqx",
-                    "-t",
-                    str(threads),
-                    str(target),
-                    str(subset),
-                ],
-                stdout=out,
-                check=True,
-            )
+        # Pass 2: exact base-level CIGAR (--eqx) on candidate subset.
+        # For ONT, run both map-ont and asm20 so divergent satellite chaining in map-ont
+        # never suppresses a high-identity (>=95%) HOR-specific haplotype anchor.
+        presets_pass2 = [preset, "asm20"] if platform == "ont" else [preset]
         hits = defaultdict(list)
-        with paf.open() as stream:
-            for line in stream:
-                f = line.rstrip().split("\t")
-                if (
-                    20 <= int(f[11]) < 255
-                    and min(int(f[3]) - int(f[2]), int(f[8]) - int(f[7])) >= 1800
-                ):
-                    hits[f[0]].append(f)
-        for name, (seq, offset) in dual_records.items():
+        for p2 in presets_pass2:
+            for side in ("L", "R"):
+                paf = tmp_dir / f"align_{p2}_{side}.paf"
+                with paf.open("w") as out:
+                    subprocess.run(
+                        ["minimap2", "-x", p2, "-c", "--eqx", "-t", str(threads), str(targets[side]), str(subset)],
+                        stdout=out,
+                        check=True,
+                    )
+                with paf.open() as stream:
+                    for line in stream:
+                        f = line.rstrip().split("\t")
+                        if (
+                            20 <= int(f[11]) < 255
+                            and min(int(f[3]) - int(f[2]), int(f[8]) - int(f[7])) >= 1800
+                        ):
+                            hits[f[0]].append(f)
+
+        grouped_by_mol = {}
+        for name, (seq, _offset) in dual_records.items():
             grouped = defaultdict(lambda: defaultdict(list))
             for f in hits.pop(name, []):
                 gap, side, wing = names[f[5]]
                 anchor = project(f, seq, wing, side, edge, platform)
                 if anchor:
                     grouped[gap][side].append(anchor)
+            for gap, sides in grouped.items():
+                for side_idx, side in enumerate("LR"):
+                    if sides[side]:
+                        sides[side] = _prune_dominated_anchors(
+                            _dedup_side_anchors(sides[side]), side, len(wings[gap][side_idx])
+                        )
+            grouped_by_mol[name] = grouped
+
+        # Pass 2B (Asymmetric unique-to-HOR terminal 10 kb window recovery):
+        # When one side of a gap is a >50 kb pericentromeric HOR array (causing 50 kb wing
+        # alignments to chain divergent paralogous monomers at MAPQ < 20), if a molecule
+        # already has a strong unique outer anchor on the opposite side (bp >= 5000, MAPQ >= 45,
+        # identity >= 0.96, clip <= edge), test the 10 kb gap-edge HOR window with asm20 across all gaps.
+        hor_queries = defaultdict(set)  # side -> set of molecule names
+        gaps_with_dual = {
+            gap
+            for grouped in grouped_by_mol.values()
+            for gap, sides in grouped.items()
+            if sides["L"] and sides["R"]
+        }
+        for name, grouped in grouped_by_mol.items():
+            for gap, sides in grouped.items():
+                if gap in gaps_with_dual:
+                    continue
+                for strong_side, missing_side in (("L", "R"), ("R", "L")):
+                    if sides[strong_side] and not sides[missing_side]:
+                        if any(
+                            a["bp"] >= 5000
+                            and a["mapq"] >= 45
+                            and a["identity"] >= 0.96
+                            and a["clip"] <= edge
+                            and a["clip_mode"] != "repeat_tail"
+                            for a in sides[strong_side]
+                        ):
+                            hor_queries[missing_side].add(name)
+
+        hor_window_bp = edge + 10000
+        for missing_side, qnames in hor_queries.items():
+            if not qnames:
+                continue
+            hor_target = tmp_dir / f"wings_10k_{missing_side}.fa"
+            hor_sub = tmp_dir / f"dual_10k_{missing_side}.fa"
+            hor_meta = {}
+            side_idx = 0 if missing_side == "L" else 1
+            with hor_target.open("w") as out:
+                for i, (gap, pair) in enumerate(sorted(wings.items())):
+                    full_wing = pair[side_idx]
+                    sub_wing = full_wing[-hor_window_bp:] if missing_side == "L" else full_wing[:hor_window_bp]
+                    win_offset = (len(full_wing) - len(sub_wing)) if missing_side == "L" else 0
+                    key = f"h{i}{missing_side}"
+                    hor_meta[key] = (gap, full_wing, sub_wing, win_offset)
+                    out.write(f">{key}\n{sub_wing}\n")
+            with hor_sub.open("w") as out:
+                for qn in sorted(qnames):
+                    out.write(f">{qn}\n{dual_records[qn][0]}\n")
+            hor_paf = tmp_dir / f"align_10k_{missing_side}.paf"
+            with hor_paf.open("w") as out:
+                subprocess.run(
+                    ["minimap2", "-x", "asm20", "-c", "--eqx", "-t", str(threads), str(hor_target), str(hor_sub)],
+                    stdout=out,
+                    check=True,
+                )
+            with hor_paf.open() as stream:
+                for line in stream:
+                    f = line.rstrip().split("\t")
+                    mq = int(f[11])
+                    if not (20 <= mq < 255):
+                        continue
+                    qn = f[0]
+                    seq, _ = dual_records[qn]
+                    gap, full_wing, sub_wing, win_offset = hor_meta[f[5]]
+                    if gap in gaps_with_dual:
+                        continue
+                    opposite = "R" if missing_side == "L" else "L"
+                    if not any(
+                        a["bp"] >= 5000
+                        and a["mapq"] >= 45
+                        and a["identity"] >= 0.96
+                        and a["clip"] <= edge
+                        and a["clip_mode"] != "repeat_tail"
+                        and a["strand"] == f[4]
+                        for a in grouped_by_mol[qn][gap][opposite]
+                    ):
+                        continue
+                    # Translate 10 kb window coordinates back to full_wing coordinates so
+                    # CIGAR & anchor offsets remain 100% consistent with full_wing.
+                    f_full = list(f)
+                    f_full[6] = str(len(full_wing))
+                    f_full[7] = str(int(f[7]) + win_offset)
+                    f_full[8] = str(int(f[8]) + win_offset)
+                    anchor = project(f_full, seq, full_wing, missing_side, edge, platform)
+                    if (
+                        anchor
+                        and anchor["bp"] >= 4500
+                        and anchor["identity"] >= 0.96
+                        and anchor["clip"] <= edge
+                        and anchor["clip_mode"] != "repeat_tail"
+                    ):
+                        grouped_by_mol[qn][gap][missing_side].append(anchor)
+            for qn in qnames:
+                for gap, sides in grouped_by_mol[qn].items():
+                    if sides[missing_side]:
+                        sides[missing_side] = _prune_dominated_anchors(
+                            _dedup_side_anchors(sides[missing_side]), missing_side, len(wings[gap][side_idx])
+                        )
+
+        for name, (seq, offset) in dual_records.items():
+            grouped = grouped_by_mol.get(name, {})
             for gap, sides in grouped.items():
                 pairs = {}
                 for l in sides["L"]:
@@ -326,16 +606,38 @@ def scan(pool, wings, platform, edge, budget, threads, work):
                         )
                         if not re.fullmatch("[ACGT]+", text):
                             continue
-                        if b < a and (
-                            l.get("clip_mode") == "repeat_tail"
-                            or r.get("clip_mode") == "repeat_tail"
-                            or not (
+                        right_trim = None
+                        left_overlap = None
+                        if b < a:
+                            if (
+                                l.get("clip_mode") == "repeat_tail"
+                                or r.get("clip_mode") == "repeat_tail"
+                            ):
+                                continue
+                            if (
                                 a - b <= edge
                                 and wings[gap][0].endswith(text)
                                 and wings[gap][1].startswith(text)
-                            )
-                        ):
-                            continue
+                            ):
+                                pass
+                            elif a - b <= MAX_NEGATIVE_GAP_OVERLAP:
+                                r_trim = _project_donor_to_right_wing(a, r, len(seq))
+                                l_pos = _project_donor_to_left_wing(b, l, len(seq))
+                                l_ov = (len(wings[gap][0]) - l_pos) if l_pos is not None else None
+                                if (
+                                    r_trim is None
+                                    or l_ov is None
+                                    or not (500 <= r_trim <= len(wings[gap][1]))
+                                    or not (500 <= l_ov <= len(wings[gap][0]))
+                                    or not homologous_overlap(
+                                        wings[gap][0][-l_ov:], wings[gap][1][:r_trim]
+                                    )
+                                ):
+                                    continue
+                                right_trim = r_trim
+                                left_overlap = l_ov
+                            else:
+                                continue
                         start, end = (
                             (min(a, b), max(a, b))
                             if strand == "+"
@@ -349,12 +651,18 @@ def scan(pool, wings, platform, edge, budget, threads, work):
                             strand=strand,
                             seq=text,
                             length=b - a,
+                            **(
+                                {"right_trim": right_trim, "left_overlap": left_overlap}
+                                if right_trim is not None
+                                else {}
+                            ),
                             sha256=sha(text),
                             anchors=[l, r],
                             **(
                                 {"record_offset": offset}
                                 if platform == "external"
                                 else {
+                                    "record_offset": offset,
                                     "molecule_sha256": sha(seq),
                                     "molecule_length": len(seq),
                                 }
@@ -368,6 +676,11 @@ def scan(pool, wings, platform, edge, budget, threads, work):
                         key = (a, b, strand)
                         if key not in pairs or rank(c) > rank(pairs[key]):
                             pairs[key] = c
+                # Anti-chimera guardrail: if a verified negative-gap overlap exists on this
+                # molecule, never prefer an ectopic positive insertion on the same molecule.
+                neg_pairs = {k: v for k, v in pairs.items() if v["length"] < 0}
+                if len(neg_pairs) == 1 and len(pairs) > 1:
+                    pairs = neg_pairs
                 if len(pairs) == 1:
                     found[gap].append(next(iter(pairs.values())))
     return found
@@ -537,6 +850,20 @@ def plan_winner(plan, wings, edge, budget):
     if source_interval != [source["start"], source["end"]]:
         raise ValueError("Invalid original donor coordinates")
     text = oriented[min(a, b) : max(a, b)]
+    expected_right_trim = c.get("right_trim")
+    if b < a and expected_right_trim is not None:
+        checked_trim = _project_donor_to_right_wing(a, source["anchors"][1], len(seq))
+        l_pos = _project_donor_to_left_wing(b, source["anchors"][0], len(seq))
+        l_ov = (len(wings[0]) - l_pos) if l_pos is not None else None
+        if (
+            checked_trim != expected_right_trim
+            or l_ov != c.get("left_overlap")
+            or l_ov is None
+            or not (500 <= checked_trim <= len(wings[1]))
+            or not (500 <= l_ov <= len(wings[0]))
+            or not homologous_overlap(wings[0][-l_ov:], wings[1][:checked_trim])
+        ):
+            raise ValueError("Unverified negative-gap bridge overlap")
     if (
         not re.fullmatch("[ACGT]+", text)
         or c["seq"] != text
@@ -582,6 +909,7 @@ def batch_plan(jobs, pool, edge, budget, threads, directory):
                 winner=winners.get(g),
             ),
         )
+    return set(winners)
 
 
 def choose_reads(rows):
@@ -599,18 +927,36 @@ def choose_reads(rows):
 
     def priority(group):
         scores = list(zip(*(rank(c) for c in group)))
+        # Prefer genuine negative-gap overlap deduplication over single-read ectopic insertion;
+        # otherwise prefer HiFi support, cluster size, mean identity, bp, and MAPQ.
+        is_overlap = all(c["length"] < 0 for c in group)
         return (
-            not any(c["platform"] == "hifi" for c in group),
+            not is_overlap and not any(c["platform"] == "hifi" for c in group),
             -len(group),
+            not is_overlap,
             *[-sum(s) / len(s) for s in scores],
             tuple(sorted((c["platform"], c["id"]) for c in group)),
+        )
+
+    def _anchor_strong(a):
+        if a["mapq"] < 30:
+            return False
+        if a["bp"] >= 3000:
+            return True
+        wlen = a.get("wing_len")
+        return bool(
+            wlen
+            and 2200 <= wlen <= 3500
+            and a["bp"] >= max(2200, int(0.85 * wlen))
+            and a.get("identity", 0) >= 0.95
+            and a.get("clip", 999) <= 100
         )
 
     eligible = [
         g
         for g in clusters
         if len(g) > 1
-        or all(a["bp"] >= 3000 and a["mapq"] >= 30 for a in g[0]["anchors"])
+        or all(_anchor_strong(a) for a in g[0]["anchors"])
     ]
     if not eligible:
         return None
@@ -854,6 +1200,147 @@ def _platform_from_filename(name, default_platform):
     return default_platform if default_platform in ("hifi", "ont") else "ont"
 
 
+def _seek_record(pool_path, offset, expected_id, expected_sha=None):
+    with open(pool_path, "rb") as f:
+        f.seek(offset)
+        header = f.readline()
+        if not header.startswith(b">") or header[1:].split()[0].decode() != expected_id:
+            raise ValueError("Changed read-bridge donor: " + expected_id)
+        seq = b"".join(line.strip() for line in _record_lines(f)).decode().upper()
+    if expected_sha and sha(seq) != expected_sha:
+        raise ValueError("Changed read-bridge molecule sequence: " + expected_id)
+    return seq
+
+
+def _recruit_polishing_pointers(pools, drafts, exclude_ids_by_gap, threads, work):
+    """Recruit up to 60 unique MAPQ>=20 polishing read pointers per gap in one batched pass."""
+    result = defaultdict(list)
+    active = {g: seq for g, seq in drafts.items() if seq and _top_kmer_fraction(seq) < REPEAT_TOP_KMER_FRAC}
+    if not active or not pools:
+        return result
+    with TemporaryDirectory(dir=work) as tmp:
+        tmp_dir = Path(tmp)
+        ref = tmp_dir / "drafts.fa"
+        names = {}
+        with ref.open("w") as out:
+            for i, (g, seq) in enumerate(sorted(active.items())):
+                key = f"b{i}"
+                names[key] = (g, len(seq))
+                out.write(f">{key}\n{seq}\n")
+        for platform, pool in pools:
+            preset = "map-hifi" if platform == "hifi" else "map-ont"
+            paf = tmp_dir / f"polish_{platform}.paf"
+            with paf.open("w") as out:
+                subprocess.run(
+                    ["minimap2", "-x", preset, "-t", str(threads), str(ref), str(pool)],
+                    stdout=out,
+                    check=True,
+                )
+            by_read = defaultdict(list)
+            with paf.open() as stream:
+                for line in stream:
+                    f = line.rstrip().split("\t")
+                    mq = int(f[11])
+                    if 20 <= mq < 255:
+                        g, blen = names[f[5]]
+                        by_read[f[0]].append((g, int(f[10]), mq))
+            wanted_by_gap = defaultdict(list)
+            for rid, hits in by_read.items():
+                gaps_hit = {g for g, _, _ in hits}
+                if len(gaps_hit) == 1:
+                    g, span, mq = max(hits, key=lambda x: (x[1], x[2]))
+                    if rid not in exclude_ids_by_gap.get(g, set()):
+                        wanted_by_gap[g].append((span, mq, rid))
+            wanted_ids = set()
+            chosen_per_gap = {}
+            for g, items in wanted_by_gap.items():
+                top = [rid for _, _, rid in sorted(items, reverse=True)[:60]]
+                chosen_per_gap[g] = set(top)
+                wanted_ids.update(top)
+            if not wanted_ids:
+                continue
+            offsets = {}
+            for rid, seq, off in located_fasta(pool):
+                if rid in wanted_ids:
+                    offsets[rid] = (off, sha(seq))
+                    if len(offsets) == len(wanted_ids):
+                        break
+            for g, rset in chosen_per_gap.items():
+                for rid in sorted(rset):
+                    if rid in offsets and len(result[g]) < 60:
+                        off, digest = offsets[rid]
+                        result[g].append(
+                            dict(platform=platform, id=rid, record_offset=off, sha256=digest)
+                        )
+    return result
+
+
+def _resolve_read_pool(base, directory, platform):
+    wpath = (getattr(base, "reads_info", None) or {}).get("working_" + platform)
+    if wpath:
+        return Path(wpath).resolve()
+    return (Path(directory) / "processed_reads" / f"{platform}_reads.fa").resolve()
+
+
+def batch_read_plan(jobs, preproc_dir, edge, budget, threads, directory, *, skip_gaps=()):
+    """Scan prepared HiFi/ONT libraries once across all gaps and seal compact per-job plans."""
+    from ExtensionFamilies import atomic_json
+
+    if not jobs:
+        return
+    preproc = Path(preproc_dir) / "processed_reads"
+    pools = [
+        (p, (preproc / f"{p}_reads.fa").resolve())
+        for p in ("hifi", "ont")
+        if (preproc / f"{p}_reads.fa").is_file() and (preproc / f"{p}_reads.fa").stat().st_size > 0
+    ]
+    if not pools:
+        return
+    all_wings = {
+        j["job_name"]: windows(
+            Path(j["job_dir"]) / "seqleft.fasta",
+            Path(j["job_dir"]) / "seqright.fasta",
+            edge,
+        )
+        for j in jobs
+    }
+    target_wings = {g: w for g, w in all_wings.items() if g not in set(skip_gaps)}
+    found = defaultdict(list)
+    if target_wings:
+        for platform, pool in pools:
+            res = scan(pool, target_wings, platform, edge, budget, threads, directory)
+            for g, rows in res.items():
+                found[g].extend(rows)
+
+    # Nominate draft bridges to recruit library-wide polishing reads in one batched pass.
+    drafts = {}
+    exclude_ids = defaultdict(set)
+    for j in jobs:
+        g = j["job_name"]
+        rows = found.get(g, [])
+        if not rows:
+            continue
+        exclude_ids[g] = {r["id"] for r in rows}
+        # Rough preview choice for polishing target selection.
+        choice = choose_reads([dict(r) for r in rows])
+        if choice and choice[0]["length"] > 0:
+            drafts[g] = choice[0]["seq"]
+    polish_ptrs = _recruit_polishing_pointers(pools, drafts, exclude_ids, threads, directory)
+    pool_meta = {p: {"size": path.stat().st_size} for p, path in pools}
+    for j in jobs:
+        g = j["job_name"]
+        atomic_json(
+            Path(j["job_dir"]) / "read-bridge-plan.json",
+            dict(
+                schema="degap-read-bridge-plan-v1",
+                wings=list(map(sha, all_wings[g])),
+                pools=pool_meta,
+                candidates=[summary(c) for c in found.get(g, [])],
+                polishing_reads=polish_ptrs.get(g, []),
+            ),
+        )
+
+
 def read_bridge(search, base, wings):
     from ExtensionFamilies import read_json
 
@@ -902,29 +1389,106 @@ def read_bridge(search, base, wings):
                         ):
                             raise ValueError("Conflicting molecule sequences: " + k)
                         local.setdefault((platform, k), s)
-    if not local:
-        return None
+
     budget = search.max_length
     if wings is None:
         wings = windows(base.seqleft, base.seqright, int(base.edge))
+
+    plan_rows = []
+    read_plan_path = getattr(base, "read_bridge_plan", None)
+    if read_plan_path and Path(read_plan_path).is_file():
+        rplan = read_json(Path(read_plan_path))
+        if rplan.get("schema") != "degap-read-bridge-plan-v1" or rplan.get("wings") != list(map(sha, wings)):
+            raise ValueError("Read bridge plan flank mismatch")
+        pools = rplan.get("pools", {})
+        pool_paths = {}
+        for p, meta in pools.items():
+            ppath = _resolve_read_pool(base, directory, p)
+            if not ppath.is_file() or ppath.stat().st_size != meta["size"]:
+                raise ValueError("Changed prepared read pool: " + p)
+            pool_paths[p] = ppath
+        for cand in rplan.get("candidates", []):
+            p = cand["platform"]
+            ppath = pool_paths[p]
+            full_seq = _seek_record(ppath, cand["record_offset"], cand["id"], cand["molecule_sha256"])
+            if (p, cand["id"]) in local and local[p, cand["id"]] not in (full_seq, rc(full_seq)):
+                raise ValueError("Conflicting molecule sequences: " + cand["id"])
+            local.setdefault((p, cand["id"]), full_seq)
+            oriented = full_seq if cand["strand"] == "+" else rc(full_seq)
+            lo, hi = (
+                (cand["start"], cand["end"])
+                if cand["strand"] == "+"
+                else (len(full_seq) - cand["end"], len(full_seq) - cand["start"])
+            )
+            text = oriented[lo:hi]
+            if sha(text) != cand["sha256"] or not re.fullmatch("[ACGT]+", text):
+                raise ValueError("Unverified planned read bridge interval")
+            plan_rows.append(dict(cand, seq=text))
+        for ptr in rplan.get("polishing_reads", []):
+            p = ptr["platform"]
+            ppath = pool_paths[p]
+            pseq = _seek_record(ppath, ptr["record_offset"], ptr["id"], ptr["sha256"])
+            if (p, ptr["id"]) in local and local[p, ptr["id"]] not in (pseq, rc(pseq)):
+                raise ValueError("Conflicting molecule sequences: " + ptr["id"])
+            local.setdefault((p, ptr["id"]), pseq)
+
     with TemporaryDirectory(dir=directory) as tmp:
         rows = []
-        for platform in ("hifi", "ont"):
-            path = Path(tmp) / (platform + ".fa")
-            with path.open("w") as out:
-                for (p, k), s in sorted(local.items()):
-                    if p == platform:
-                        out.write(f">{k}\n{s}\n")
-            if path.stat().st_size:
-                rows += scan(
-                    path,
-                    {"gap": wings},
-                    platform,
-                    int(base.edge),
-                    budget,
-                    base.thread,
-                    tmp,
+        if local:
+            # Scan attempt-selected reads not already reconstructed from read_bridge_plan.
+            planned_keys = {(r["platform"], r["id"]) for r in plan_rows}
+            for platform in ("hifi", "ont"):
+                path = Path(tmp) / (platform + ".fa")
+                with path.open("w") as out:
+                    for (p, k), s in sorted(local.items()):
+                        if p == platform and (p, k) not in planned_keys:
+                            out.write(f">{k}\n{s}\n")
+                if path.stat().st_size:
+                    rows += scan(
+                        path,
+                        {"gap": wings},
+                        platform,
+                        int(base.edge),
+                        budget,
+                        base.thread,
+                        tmp,
+                    ).get("gap", [])
+        rows.extend(plan_rows)
+
+        # Standalone single-gap fallback (when run without AutoGapfiller batch_read_plan):
+        # scan working_hifi / working_ont directly if no spanning candidate was found yet.
+        reads_info = getattr(base, "reads_info", None) or {}
+        if not rows and not read_plan_path and reads_info:
+            direct_pools = []
+            for platform in ("hifi", "ont"):
+                wpath = reads_info.get("working_" + platform)
+                if wpath and Path(wpath).is_file() and Path(wpath).stat().st_size > 0:
+                    direct_pools.append((platform, Path(wpath).resolve()))
+            for platform, wpath in direct_pools:
+                found_direct = scan(
+                    wpath, {"gap": wings}, platform, int(base.edge), budget, base.thread, tmp
                 ).get("gap", [])
+                for cand in found_direct:
+                    full_seq = _seek_record(wpath, cand["record_offset"], cand["id"], cand["molecule_sha256"])
+                    local.setdefault((platform, cand["id"]), full_seq)
+                rows.extend(found_direct)
+            if rows and direct_pools:
+                preview = choose_reads([dict(r) for r in rows])
+                if preview and preview[0]["length"] > 0:
+                    ptrs = _recruit_polishing_pointers(
+                        direct_pools,
+                        {"gap": preview[0]["seq"]},
+                        {"gap": {r["id"] for r in rows}},
+                        base.thread,
+                        tmp,
+                    ).get("gap", [])
+                    pool_map = dict(direct_pools)
+                    for ptr in ptrs:
+                        pseq = _seek_record(pool_map[ptr["platform"]], ptr["record_offset"], ptr["id"], ptr["sha256"])
+                        local.setdefault((ptr["platform"], ptr["id"]), pseq)
+
+        if not rows:
+            return None
         choice = choose_reads(original_molecules(rows, base))
         if not choice:
             return None

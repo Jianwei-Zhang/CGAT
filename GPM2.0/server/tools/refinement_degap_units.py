@@ -35,7 +35,7 @@ except ModuleNotFoundError:
 
 NO_FILL = "Job execution completed but did not produce expected results"
 LOGS = ("process.log", "run.stdout.log", "run.stderr.log")
-ENGINE_REVISION = "56357fd1a9decef97f6dbe6fb192253f52bce303"
+ENGINE_REVISION = "4ed1d1790a2194c065b202acb060cfed7c4b4bda"
 FAMILY = "family-result.json"
 FAMILY_NO_FILL = frozenset({"terminal", "round_limit", "length_limit", "exhausted"})
 FAMILY_FILES = {"connection-diagnostics.json", "family-components.fa", "family-report.html", "process.agp",
@@ -203,6 +203,11 @@ def input_binding(root, native, job, request=None):
         ):
             raise PathError("DEGAP bridge donor pool differs from sealed invocation")
         files["bridge/plan.json"] = plan
+    if "--read-bridge-plan" in argv:
+        rplan = owned(root, directory / "read-bridge-plan.json")
+        if argv[argv.index("--read-bridge-plan") + 1] != str(rplan):
+            raise PathError("Unexpected DEGAP read bridge plan")
+        files["bridge/read-plan.json"] = rplan
     preprocessor = owned(root, native / "01.reads_preprocessor")
     # Only accept the exact aliases from the sealed native launch, never a
     # user-selected link under processed_reads or an arbitrary linked directory.

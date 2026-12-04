@@ -86,11 +86,27 @@ class JobManager:
         print(f"  Chromosomes: {len(gaps_by_chromosome)}")
         
         print(f"\n[2/3] Creating working directories...")
+        self._has_prepared_reads = any(
+            (self.preprocessing_dir / 'processed_reads' / f'{p}_reads.fa').is_file()
+            and (self.preprocessing_dir / 'processed_reads' / f'{p}_reads.fa').stat().st_size > 0
+            for p in ('hifi', 'ont')
+        )
         self._create_working_directories(gaps_by_chromosome)
+        setup_threads = int(self.degap_params.get('setup_threads') or self.degap_params.get('thread', 1))
+        external_closed = set()
         if self.degap_params.get('bridge_contigs'):
             from DirectBridge import batch_plan
-            batch_plan(self.job_dirs, self.degap_params['bridge_contigs'], self.degap_params.get('edge',500),
-                       self.degap_params.get('MaximumExtensionLength'), self.degap_params.get('thread',1), self.output_dir)
+            external_closed = batch_plan(
+                self.job_dirs, self.degap_params['bridge_contigs'], self.degap_params.get('edge', 500),
+                self.degap_params.get('MaximumExtensionLength'), setup_threads, self.output_dir
+            ) or set()
+        if self.job_dirs and self._has_prepared_reads:
+            from DirectBridge import batch_read_plan
+            batch_read_plan(
+                self.job_dirs, self.preprocessing_dir, self.degap_params.get('edge', 500),
+                self.degap_params.get('MaximumExtensionLength'), setup_threads, self.output_dir,
+                skip_gaps=external_closed,
+            )
         
         print(f"\n[3/3] Saving job configuration...")
         self._save_config()
@@ -269,6 +285,9 @@ class JobManager:
         if self.degap_params.get('bridge_contigs'):
             import shlex
             cmd_parts.append("    --bridge-plan " + shlex.quote(str(job_dir.resolve() / 'bridge-input.json')) + " " + chr(92))
+        if getattr(self, '_has_prepared_reads', False):
+            import shlex
+            cmd_parts.append("    --read-bridge-plan " + shlex.quote(str(job_dir.resolve() / 'read-bridge-plan.json')) + " " + chr(92))
         for option in format_options(self.degap_params):
             cmd_parts.append("    " + " ".join(option) + " \\")
 
