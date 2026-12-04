@@ -3,11 +3,11 @@ from collections import defaultdict
 import heapq
 
 try:
-    from render_path_story import section, zoom_button
+    from render_path_story import resolve_entry_overview, section, zoom_button
     from render_refinement_report import bi, esc, copy_btn, fmt_bp_short
     from report_gap_story import NAMES, tool_order
 except ModuleNotFoundError:
-    from .render_path_story import section, zoom_button
+    from .render_path_story import resolve_entry_overview, section, zoom_button
     from .render_refinement_report import bi, esc, copy_btn, fmt_bp_short
     from .report_gap_story import NAMES, tool_order
 
@@ -163,12 +163,21 @@ def final_card(vm):
     for g in vm['refinement_summary'].get('original_loci', []):
         ids[g['chromosome']].append(g['gap_id'])
     index = {gid: (ci, gi) for ci, gids in enumerate(ids.values()) for gi, gid in enumerate(gids)}
+    eo = resolve_entry_overview(vm)
     if versions is None:
         return section('final-path', num, '最终路径', 'Final Path',
                        '<p class="muted">' + bi('此旧报告未记录可核对的交付路径。', 'No verified delivery path was recorded in this report model.') + '</p>')
     if not versions:
-        return section('final-path', num, '最终路径', 'Final Path',
-                       '<p class="muted">' + (bi('本批没有已验证的自动精修交付。', 'No verified refined version was published in this batch.') if auto else bi('本批未记录可核对的 LGZ 成品。', 'No verified LGZ delivery recorded for this run.')) + '</p>')
+        empty_msg = (
+            bi('本批没有已验证的自动精修交付。', 'No verified refined version was published in this batch.')
+            if auto
+            else (
+                bi('本批未记录可核对的初始骨架交付。', 'No verified input backbone delivery recorded for this run.')
+                if eo['entry_mode'] == 'C'
+                else bi('本批未记录可核对的 LGZ 成品。', 'No verified LGZ delivery recorded for this run.')
+            )
+        )
+        return section('final-path', num, '最终路径', 'Final Path', '<p class="muted">' + empty_msg + '</p>')
 
     v = _select_version(versions, tools, auto)
     tool = v['tool']
@@ -177,7 +186,12 @@ def final_card(vm):
     domain = max([1, *[r['length_bp'] for r in refs.values()], *[c['length'] for c in v_tracks]])
     colors = {k: i % 6 for i, k in enumerate(dict.fromkeys([r['name'] for r in vm['lgz_summary']['inputs']['assemblies']] + [p['source']['dataset'] for c in v_tracks for p in c['parts'] if p['source'] and not p['edit']]))}
 
-    legend_bits = [f'<span class="legend-item"><i class="swatch" style="background:var(--ds-{c})"></i>{esc(ds)}</span>' for ds, c in colors.items()]
+    legend_bits = [
+        f'<span class="legend-item"><i class="swatch" style="background:var(--ds-{c})"></i>'
+        + (bi('自备骨架', 'User Backbone') if eo['is_user_backbone'] and ds in eo['internal_names'] else esc(ds))
+        + '</span>'
+        for ds, c in colors.items()
+    ]
     if auto:
         legend_bits.append('<span class="legend-item"><i class="swatch" style="background:var(--gen-closed)"></i>' + bi('精修补入', 'Refined patch') + '</span>')
     legend_bits.append('<span class="legend-item"><i class="swatch is-orig-gap"></i>Gap</span>')
@@ -212,7 +226,11 @@ def final_card(vm):
 
     unchanged = (
         '<p class="muted" style="margin:0 0 .5rem">'
-        + bi('本版本未新增闭合编辑，沿用 LGZ 序列。', 'No new edits were admitted; the LGZ sequence was retained.')
+        + (
+            bi('本版本未新增闭合编辑，沿用初始骨架序列。', 'No new edits were admitted; the input backbone sequence was retained.')
+            if eo['entry_mode'] == 'C'
+            else bi('本版本未新增闭合编辑，沿用 LGZ 序列。', 'No new edits were admitted; the LGZ sequence was retained.')
+        )
         + '</p>'
         if auto and closed_count == 0 else ''
     )
@@ -249,8 +267,15 @@ def final_card(vm):
     if v.get('geometry_note') == 'source_extents_unverified':
         tracks = '<p class="muted">' + bi('来源 ctg 总长未通过核对，只绘制已采用的区间。', 'Source contig lengths were not verified; only adopted intervals are drawn.') + '</p>' + tracks
 
-    sub_zh = f"LGZ + {tool_disp}" if auto else "LGZ 自动构建"
-    sub_en = f"LGZ + {tool_disp}" if auto else "LGZ-only"
+    if eo['entry_mode'] == 'C':
+        sub_zh = f"初始骨架 + {tool_disp}" if auto else "初始骨架直通基线"
+        sub_en = f"Input Backbone + {tool_disp}" if auto else "Input Backbone Baseline"
+    elif eo['entry_mode'] == 'B':
+        sub_zh = f"自备骨架 Q0 → LGZ + {tool_disp}" if auto else "自备骨架 Q0 → LGZ 精修基线"
+        sub_en = f"User Backbone Q0 → LGZ + {tool_disp}" if auto else "User Backbone Q0 → LGZ Baseline"
+    else:
+        sub_zh = f"LGZ + {tool_disp}" if auto else "LGZ 自动构建"
+        sub_en = f"LGZ + {tool_disp}" if auto else "LGZ-only"
     body = STYLE + '<div class="final-version">' + unchanged + toolbar + tracks + '</div>' + SCRIPT
     return section('final-path', num, '最终路径', 'Final Path', body,
                    sub_zh=sub_zh, sub_en=sub_en, right=head_path)

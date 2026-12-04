@@ -7,12 +7,12 @@ import math
 
 try:
     from render_final_story import _select_version
-    from render_path_story import zoom_button
+    from render_path_story import resolve_entry_overview, zoom_button
     from render_refinement_report import bi, esc, fmt_bp_short
     from report_gap_story import NAMES, tool_order
 except ModuleNotFoundError:
     from .render_final_story import _select_version
-    from .render_path_story import zoom_button
+    from .render_path_story import resolve_entry_overview, zoom_button
     from .render_refinement_report import bi, esc, fmt_bp_short
     from .report_gap_story import NAMES, tool_order
 
@@ -219,7 +219,88 @@ def _centromere_map(lgz):
     return out
 
 
-def _build_stage_tracks(vm, chr_order, colors, winning_v, winning_tool_rec, tel_info, auto):
+def entry_mode_badge_html(eo):
+    mode = eo["entry_mode"]
+    if mode == "B":
+        lbl = bi("Mode B · 自备骨架 + 供体 LGZ 修补", "Mode B · User Backbone + Donor LGZ")
+        cls = "ov-mode-pill is-mode-b"
+    elif mode == "C":
+        lbl = bi("Mode C · 自备骨架直通读长精修", "Mode C · Direct Backbone Refinement (No LGZ)")
+        cls = "ov-mode-pill is-mode-c"
+    else:
+        lbl = bi("Mode A · 参考引导多源构建", "Mode A · Reference-Guided De Novo")
+        cls = "ov-mode-pill is-mode-a"
+    return f'<span class="{cls}" data-entry-mode="{esc(mode)}">{lbl}</span>'
+
+
+def _entry_topology_banner(vm, eo, auto):
+    mode = eo["entry_mode"]
+    pills = [entry_mode_badge_html(eo)]
+    if eo["is_user_backbone"]:
+        rmode = eo["reference_mode"]
+        if rmode == "external":
+            clbl = eo["comparison_label"] or "external"
+            pills.append(
+                f'<span class="ov-cmp-pill is-external" data-comparison-mode="external">'
+                + bi(f"外部参考对照：{clbl}", f"External comparison: {clbl}")
+                + "</span>"
+            )
+        else:
+            pills.append(
+                '<span class="ov-cmp-pill is-self" data-comparison-mode="self_backbone">'
+                + bi("自身骨架坐标对照（非外部独立验证）", "Self-backbone coordinate comparison")
+                + "</span>"
+            )
+
+    has_refinement = bool(auto or vm.get("telomere_batch"))
+    ref_node = (
+        ("is-done", "读长缺口/端粒精修 ✓", "Read Gap/Telomere Refinement ✓")
+        if has_refinement
+        else (
+            ("is-opt", "读长缺口/端粒精修 (未启用)", "Read Gap/Telomere Refinement (not requested)")
+            if mode in ("B", "C")
+            else ("is-opt", "读长缺口/端粒精修 (LGZ-only)", "Read Gap/Telomere Refinement (LGZ-only)")
+        )
+    )
+    if mode == "C":
+        topo_steps = [
+            ("is-done", "自备骨架载入 ✓", "User Backbone Intake ✓"),
+            ("is-skip", "LGZ 组装修补 (按 Mode C 跳过)", "LGZ Assembly Repair (skipped in Mode C)"),
+            ref_node,
+            ("is-done", "最终交付 ✓", "Final Delivery ✓"),
+        ]
+    elif mode == "B":
+        topo_steps = [
+            ("is-done", "自备骨架载入 ✓", "User Backbone Intake ✓"),
+            ("is-skip", "从头合成 Q0 (按 Mode B 跳过)", "De Novo Q0 Synthesis (skipped in Mode B)"),
+            ("is-done", "供体映射 + LGZ 修补 (Q0→Q3) ✓", "Donor Mapping + LGZ Repair (Q0→Q3) ✓"),
+            ref_node,
+            ("is-done", "最终交付 ✓", "Final Delivery ✓"),
+        ]
+    else:
+        topo_steps = [
+            ("is-done", "参考比对与分组 ✓", "Ref Alignment & Grouping ✓"),
+            ("is-done", "多源草图构建 Q0 ✓", "De Novo Q0 Synthesis ✓"),
+            ("is-done", "LGZ 组装修补 (Q0→Q3) ✓", "LGZ Assembly Repair (Q0→Q3) ✓"),
+            ref_node,
+            ("is-done", "最终交付 ✓", "Final Delivery ✓"),
+        ]
+
+    topo_nodes = []
+    for idx, (scls, zh, en) in enumerate(topo_steps):
+        if idx > 0:
+            topo_nodes.append('<span class="ov-topo-arr" aria-hidden="true">→</span>')
+        topo_nodes.append(f'<span class="ov-topo-node {scls}">{bi(zh, en)}</span>')
+
+    return (
+        f'<div class="ov-topo-banner" data-overview-topology="{esc(mode)}">'
+        f'<div class="ov-topo-pills">{"".join(pills)}</div>'
+        f'<div class="ov-topo-strip" role="list" aria-label="Pipeline topology">{"".join(topo_nodes)}</div>'
+        "</div>"
+    )
+
+
+def _build_stage_tracks(vm, chr_order, colors, winning_v, winning_tool_rec, tel_info, auto, eo=None):
     lgz = vm["lgz_summary"]
     sv = lgz.get("sequence_versions") or {}
     vt = lgz.get("version_tracks") or {}
@@ -418,44 +499,104 @@ def _build_stage_tracks(vm, chr_order, colors, winning_v, winning_tool_rec, tel_
     else:
         q3_sub_zh, q3_sub_en = _delta_pill(q3_g, q2_g)
 
-    stages = [
-        {
-            "key": "q0", "tag": "q0", "zh": "初始路径", "en": "Initial Path",
-            "sub_zh": q0_sub_zh, "sub_en": q0_sub_en,
-            "href": "#alignment-q0", "jump_zh": "03 初始路径", "jump_en": "03 Initial Path",
-            "show_tel": False, "is_final": False, "rows": q0_rows,
-        },
-        {
-            "key": "q1", "tag": "q1", "zh": "局部修补", "en": "Local Repair",
-            "sub_zh": q1_sub_zh, "sub_en": q1_sub_en,
-            "href": "#first-repair", "jump_zh": "04 局部修补", "jump_en": "04 Local Repair",
-            "show_tel": False, "is_final": False, "rows": q1_rows,
-        },
-        {
-            "key": "q2", "tag": "q2", "zh": "结构修复", "en": "Structural Repair",
-            "sub_zh": q2_sub_zh, "sub_en": q2_sub_en,
-            "href": "#structural-repair", "jump_zh": "05 结构修复", "jump_en": "05 Structural Repair",
-            "show_tel": False, "is_final": False, "rows": q2_rows,
-        },
-        {
-            "key": "q3",
-            "tag": "q3" if auto else "Final",
-            "zh": "端粒处理" if auto else "最终路径",
-            "en": "Telomere Processing" if auto else "Final Path",
-            "sub_zh": q3_sub_zh, "sub_en": q3_sub_en,
-            "href": "#terminal-process" if auto else "#final-path",
-            "jump_zh": "06 端粒处理" if auto else "07 最终路径",
-            "jump_en": "06 Telomere Processing" if auto else "07 Final Path",
-            "show_tel": True, "is_final": not auto, "rows": q3_rows,
-        },
-    ]
+    mode = (eo or {}).get("entry_mode") or "A"
+    if mode == "C":
+        base_rows = q0_rows or q3_rows
+        base_g = q0_g if q0_g is not None else q3_g
+        base_sub_zh, base_sub_en = _delta_pill(base_g, None)
+        if not auto and tel_info["available"]:
+            ok_t = tel_info["present"] + tel_info["extended"]
+            tot_t = tel_info["total"]
+            base_sub_zh = f"{ok_t}/{tot_t} 端粒"
+            base_sub_en = f"{ok_t}/{tot_t} tel"
+        stages = [
+            {
+                "key": "q0",
+                "tag": "Input" if auto else "Final",
+                "zh": "初始骨架",
+                "en": "Input Backbone",
+                "sub_zh": base_sub_zh,
+                "sub_en": base_sub_en,
+                "href": "#backbone-baseline" if auto else "#final-path",
+                "jump_zh": "02 自备骨架直通基线" if auto else "03 最终路径",
+                "jump_en": "02 Direct Backbone Baseline" if auto else "03 Final Path",
+                "show_tel": not auto,
+                "is_final": not auto,
+                "rows": base_rows,
+            }
+        ]
+    elif mode == "B":
+        stages = [
+            {
+                "key": "q0", "tag": "Q0", "zh": "自备骨架 Q0", "en": "User Backbone Q0",
+                "sub_zh": q0_sub_zh, "sub_en": q0_sub_en,
+                "href": "#alignment-q0", "jump_zh": "03 自备骨架基线 (Q0)", "jump_en": "03 User Backbone Baseline (Q0)",
+                "show_tel": False, "is_final": False, "rows": q0_rows,
+            },
+            {
+                "key": "q1", "tag": "Q1", "zh": "局部修补", "en": "Local Repair",
+                "sub_zh": q1_sub_zh, "sub_en": q1_sub_en,
+                "href": "#first-repair", "jump_zh": "04 局部修补", "jump_en": "04 Local Repair",
+                "show_tel": False, "is_final": False, "rows": q1_rows,
+            },
+            {
+                "key": "q2", "tag": "Q2", "zh": "结构修复", "en": "Structural Repair",
+                "sub_zh": q2_sub_zh, "sub_en": q2_sub_en,
+                "href": "#structural-repair", "jump_zh": "05 结构修复", "jump_en": "05 Structural Repair",
+                "show_tel": False, "is_final": False, "rows": q2_rows,
+            },
+            {
+                "key": "q3",
+                "tag": "LGZ" if auto else "Final",
+                "zh": "LGZ 精修基线" if auto else "LGZ 最终路径",
+                "en": "LGZ Baseline" if auto else "LGZ Final Path",
+                "sub_zh": q3_sub_zh, "sub_en": q3_sub_en,
+                "href": "#terminal-process" if auto else "#final-path",
+                "jump_zh": "06 端粒处理" if auto else "08 最终路径",
+                "jump_en": "06 Telomere Processing" if auto else "08 Final Path",
+                "show_tel": True, "is_final": not auto, "rows": q3_rows,
+            },
+        ]
+    else:
+        stages = [
+            {
+                "key": "q0", "tag": "q0", "zh": "初始路径", "en": "Initial Path",
+                "sub_zh": q0_sub_zh, "sub_en": q0_sub_en,
+                "href": "#alignment-q0", "jump_zh": "03 初始路径", "jump_en": "03 Initial Path",
+                "show_tel": False, "is_final": False, "rows": q0_rows,
+            },
+            {
+                "key": "q1", "tag": "q1", "zh": "局部修补", "en": "Local Repair",
+                "sub_zh": q1_sub_zh, "sub_en": q1_sub_en,
+                "href": "#first-repair", "jump_zh": "04 局部修补", "jump_en": "04 Local Repair",
+                "show_tel": False, "is_final": False, "rows": q1_rows,
+            },
+            {
+                "key": "q2", "tag": "q2", "zh": "结构修复", "en": "Structural Repair",
+                "sub_zh": q2_sub_zh, "sub_en": q2_sub_en,
+                "href": "#structural-repair", "jump_zh": "05 结构修复", "jump_en": "05 Structural Repair",
+                "show_tel": False, "is_final": False, "rows": q2_rows,
+            },
+            {
+                "key": "q3",
+                "tag": "q3" if auto else "Final",
+                "zh": "端粒处理" if auto else "最终路径",
+                "en": "Telomere Processing" if auto else "Final Path",
+                "sub_zh": q3_sub_zh, "sub_en": q3_sub_en,
+                "href": "#terminal-process" if auto else "#final-path",
+                "jump_zh": "06 端粒处理" if auto else "07 最终路径",
+                "jump_en": "06 Telomere Processing" if auto else "07 Final Path",
+                "show_tel": True, "is_final": not auto, "rows": q3_rows,
+            },
+        ]
 
     if auto and winning_v:
         fstats = _final_track_stats(winning_v, winning_tool_rec)
         fg = fstats["gaps"]
         tname = NAMES.get(winning_v["tool"], winning_v["tool"])
-        if q3_g is not None:
-            diff = fg - q3_g
+        prev_g_ref = (q0_g if q0_g is not None else q3_g) if mode == "C" else q3_g
+        if prev_g_ref is not None:
+            diff = fg - prev_g_ref
             fsub_zh = f"{diff} Gap · 剩 {fg}" if diff < 0 else f"剩 {fg} Gap"
             fsub_en = f"{diff} · {fg} left" if diff < 0 else f"{fg} left"
         else:
@@ -503,7 +644,7 @@ def _render_rail_html(segs, domain, tel_pair=None, show_tel=False, cen_marks=Non
     return "".join(parts)
 
 
-def _svg_gap_combo(vm, sv, versions, tools, winning_v, fstats, auto):
+def _svg_gap_combo(vm, sv, versions, tools, winning_v, fstats, auto, eo=None):
     """Chart 1: Combined Gap count trajectory (line + tool branches) & Gap total bp (background bars)."""
     W, H = 460, 176
     has_branches = bool(auto and versions)
@@ -511,13 +652,22 @@ def _svg_gap_combo(vm, sv, versions, tools, winning_v, fstats, auto):
     plot_w = W - pad_l - pad_r
     plot_h = H - pad_t - pad_b
 
+    mode = (eo or {}).get("entry_mode") or "A"
     base_stages = []
-    for k in ("q0", "q1", "q2", "q3"):
-        rec = sv.get(k) or {}
+    if mode == "C":
+        rec = sv.get("q0") or sv.get("q3") or {}
         g = rec.get("gap_count")
         gbp = rec.get("gap_bp") if rec.get("gap_bp") is not None else rec.get("n_bp")
         if g is not None:
-            base_stages.append((k, int(g), int(gbp or 0)))
+            base_stages.append(("Input", int(g), int(gbp or 0)))
+    else:
+        lbl_map = {"q0": "Q0", "q1": "Q1", "q2": "Q2", "q3": "LGZ"} if mode == "B" else {}
+        for k in ("q0", "q1", "q2", "q3"):
+            rec = sv.get(k) or {}
+            g = rec.get("gap_count")
+            gbp = rec.get("gap_bp") if rec.get("gap_bp") is not None else rec.get("n_bp")
+            if g is not None:
+                base_stages.append((lbl_map.get(k, k), int(g), int(gbp or 0)))
 
     by_tool = {t["tool"]: t for t in tools}
     loci_total = len((vm.get("refinement_summary") or {}).get("original_loci") or [])
@@ -685,7 +835,7 @@ def _svg_gap_combo(vm, sv, versions, tools, winning_v, fstats, auto):
     return "".join(svg), meta
 
 
-def _svg_contig_continuity(stages, sv, fstats, auto):
+def _svg_contig_continuity(stages, sv, fstats, auto, eo=None):
     """Chart 2: Gap-split Contig N50 leap & block count reduction across stages (with Scaffold N50 reference line)."""
     W, H = 460, 176
     pad_l, pad_r, pad_t, pad_b = 44, 18, 24, 34
@@ -703,10 +853,17 @@ def _svg_contig_continuity(stages, sv, fstats, auto):
 
     if not items:
         use_contig = False
-        for k in ("q0", "q1", "q2", "q3"):
-            v = (sv.get(k) or {}).get("n50_bp")
+        mode = (eo or {}).get("entry_mode") or "A"
+        if mode == "C":
+            v = (sv.get("q0") or sv.get("q3") or {}).get("n50_bp")
             if v:
-                items.append((k, int(v), None, False))
+                items.append(("Input", int(v), None, not auto))
+        else:
+            lbl_map = {"q0": "Q0", "q1": "Q1", "q2": "Q2", "q3": "LGZ"} if mode == "B" else {}
+            for k in ("q0", "q1", "q2", "q3"):
+                v = (sv.get(k) or {}).get("n50_bp")
+                if v:
+                    items.append((lbl_map.get(k, k), int(v), None, False))
         if auto and fstats and fstats.get("n50_bp"):
             items.append(("Final", int(fstats["n50_bp"]), None, True))
 
@@ -794,30 +951,35 @@ def _donut_svg(cx, cy, r, sw, slices, center_big, center_sub):
     return "".join(out)
 
 
-def _svg_donuts(sv, fstats, tel_info, lgz, colors, auto):
+def _svg_donuts(sv, fstats, tel_info, lgz, colors, auto, eo=None):
     """Chart 3: Refined 3-donut structural completeness trio + Anchoring & N% header meta."""
     W, H = 460, 172
     r, sw, cy = 34, 8.5, 58
     cxs = (78, 230, 382)
+    mode = (eo or {}).get("entry_mode") or "A"
 
     q0_g = (sv.get("q0") or {}).get("gap_count")
     q3_g = (sv.get("q3") or {}).get("gap_count")
     fin_g = fstats["gaps"] if fstats else q3_g
     if q0_g is None:
-        q0_g = fin_g or 0
+        q0_g = q3_g if q3_g is not None else (fin_g or 0)
     if q3_g is None:
         q3_g = q0_g
     if fin_g is None:
         fin_g = q3_g
-    lgz_closed = max(0, q0_g - q3_g)
-    ref_closed = max(0, q3_g - fin_g) if auto else 0
+    lgz_closed = 0 if mode == "C" else max(0, q0_g - q3_g)
+    ref_closed = max(0, (q0_g if mode == "C" else q3_g) - fin_g) if auto else 0
     rem_g = max(0, fin_g)
     tot_closed = lgz_closed + ref_closed
     if q0_g > 0:
         pct = round(100 * tot_closed / q0_g)
         d1 = _donut_svg(cxs[0], cy, r, sw, [(lgz_closed, "var(--brand)"), (ref_closed, "var(--gen-closed)"), (rem_g, "var(--surface-muted)")], f"{pct}%", f"{tot_closed}/{q0_g}")
-        cap1_zh = f"LGZ {lgz_closed} · 精修 {ref_closed}" if auto else f"LGZ 闭合 {lgz_closed}"
-        cap1_en = f"LGZ {lgz_closed} · Ref {ref_closed}" if auto else f"LGZ {lgz_closed} closed"
+        if mode == "C":
+            cap1_zh = f"直通精修闭合 {ref_closed}" if auto else "初始骨架基线"
+            cap1_en = f"Direct refined {ref_closed}" if auto else "Input Backbone"
+        else:
+            cap1_zh = f"LGZ {lgz_closed} · 精修 {ref_closed}" if auto else f"LGZ 闭合 {lgz_closed}"
+            cap1_en = f"LGZ {lgz_closed} · Ref {ref_closed}" if auto else f"LGZ {lgz_closed} closed"
     else:
         d1 = _donut_svg(cxs[0], cy, r, sw, [(1, "var(--gen-closed)")], "100%", "0 Gap")
         cap1_zh, cap1_en = "无初始 Gap", "No initial gaps"
@@ -880,10 +1042,12 @@ def _svg_donuts(sv, fstats, tel_info, lgz, colors, auto):
         svg.append(f'<text x="{cx}" y="114" text-anchor="middle" class="ov-donut-title t-en">{esc(en)}</text>')
         svg.append(f'<text x="{cx}" y="129" text-anchor="middle" class="ov-donut-cap t-zh">{esc(czh)}</text>')
         svg.append(f'<text x="{cx}" y="129" text-anchor="middle" class="ov-donut-cap t-en">{esc(cen)}</text>')
+    leg1_zh = "骨架 / 原有" if mode == "C" else "LGZ / 原有"
+    leg1_en = "Input / Orig" if mode == "C" else "LGZ / Orig"
     svg.append(
         '<g transform="translate(110,154)">'
         '<rect x="0" y="-6.5" width="7" height="7" rx="1.5" fill="var(--brand)"/>'
-        '<text x="11" y="0" class="ov-leg-txt t-zh">LGZ / 原有</text><text x="11" y="0" class="ov-leg-txt t-en">LGZ / Orig</text>'
+        f'<text x="11" y="0" class="ov-leg-txt t-zh">{esc(leg1_zh)}</text><text x="11" y="0" class="ov-leg-txt t-en">{esc(leg1_en)}</text>'
         '<rect x="88" y="-6.5" width="7" height="7" rx="1.5" fill="var(--gen-closed)"/>'
         '<text x="99" y="0" class="ov-leg-txt t-zh">精修 / 达标</text><text x="99" y="0" class="ov-leg-txt t-en">Refined / OK</text>'
         '<rect x="180" y="-6.5" width="7" height="7" rx="1.5" fill="var(--surface-muted)" stroke="var(--border-default)"/>'
@@ -1422,9 +1586,10 @@ def overview_summary_card(vm):
                     ds_names.append(p["source"]["dataset"])
     colors = {k: i % 6 for i, k in enumerate(dict.fromkeys(ds_names))}
 
+    eo = resolve_entry_overview(vm)
     tel_info = _telomere_summary(lgz, chr_order)
     cen_map = _centromere_map(lgz)
-    stages, default_key = _build_stage_tracks(vm, chr_order, colors, winning_v, winning_tool_rec, tel_info, auto)
+    stages, default_key = _build_stage_tracks(vm, chr_order, colors, winning_v, winning_tool_rec, tel_info, auto, eo)
 
     domain = max(
         [1]
@@ -1438,11 +1603,24 @@ def overview_summary_card(vm):
     if chr_n:
         head_bits.append(bi(f"{chr_n} 条染色体", f"{chr_n} chrs"))
         head_bits.append(esc(fmt_bp_short(tot_bp)))
-    if auto and winning_v:
+    if eo["entry_mode"] == "C":
+        if auto and winning_v:
+            tname_h = NAMES.get(winning_v["tool"], winning_v["tool"])
+            head_bits.append(bi(f"初始骨架 + {tname_h}", f"Input Backbone + {tname_h}"))
+        else:
+            head_bits.append(bi("初始骨架（跳过 LGZ）", "Input Backbone (No LGZ)"))
+    elif eo["entry_mode"] == "B":
+        if auto and winning_v:
+            tname_h = NAMES.get(winning_v["tool"], winning_v["tool"])
+            head_bits.append(bi(f"自备骨架 Q0 → LGZ 精修基线 + {tname_h}", f"User Backbone Q0 → LGZ Baseline + {tname_h}"))
+        else:
+            head_bits.append(bi("自备骨架 Q0 → LGZ 精修基线", "User Backbone Q0 → LGZ Baseline"))
+    elif auto and winning_v:
         head_bits.append(esc("LGZ + " + NAMES.get(winning_v["tool"], winning_v["tool"])))
     else:
         head_bits.append("LGZ-only")
     head_right = f'<span class="ov-head-meta">{" · ".join(head_bits)}</span>'
+    topo_banner = _entry_topology_banner(vm, eo, auto)
 
     # P1: Stepper with animated flow connectors + single-rail stage view (zoomable & expandable)
     active_idx = next((idx for idx, st in enumerate(stages) if st["key"] == default_key), len(stages) - 1)
@@ -1485,7 +1663,12 @@ def overview_summary_card(vm):
         f'{bi("查看", "Jump to")} <span data-ov-jump-lbl>{bi(active_stage["jump_zh"], active_stage["jump_en"])}</span> ↓</a>'
     )
 
-    legend_bits = [f'<span class="legend-item"><i class="swatch" style="background:var(--ds-{c})"></i>{esc(ds)}</span>' for ds, c in colors.items()]
+    legend_bits = [
+        f'<span class="legend-item"><i class="swatch" style="background:var(--ds-{c})"></i>'
+        + (bi("初始骨架", "Input Backbone") if eo["is_user_backbone"] and ds in eo["internal_names"] else esc(ds))
+        + "</span>"
+        for ds, c in colors.items()
+    ]
     legend_bits.append('<span class="legend-item"><i class="swatch" style="background:var(--gen-closed)"></i>' + bi("修补 / 闭合", "Repaired") + "</span>")
     legend_bits.append('<span class="legend-item"><i class="swatch is-orig-gap"></i>Gap</span>')
     if tel_info["available"]:
@@ -1567,9 +1750,9 @@ def overview_summary_card(vm):
     payload_json = json.dumps(stage_payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
 
     # P2: 4 genome quality charts + compact runtime strip
-    c1_svg, c1_meta = _svg_gap_combo(vm, sv, versions, tools, winning_v, fstats, auto)
-    c2_svg, c2_meta = _svg_contig_continuity(stages, sv, fstats, auto)
-    c3_svg, c3_meta = _svg_donuts(sv, fstats, tel_info, lgz, colors, auto)
+    c1_svg, c1_meta = _svg_gap_combo(vm, sv, versions, tools, winning_v, fstats, auto, eo)
+    c2_svg, c2_meta = _svg_contig_continuity(stages, sv, fstats, auto, eo)
+    c3_svg, c3_meta = _svg_donuts(sv, fstats, tel_info, lgz, colors, auto, eo)
     c4_svg, c4_meta = _svg_chr_coverage_t2t(lgz, chr_order, fstats, tel_info, cen_map)
     rt_html = _runtime_bar_html(vm)
 
@@ -1586,6 +1769,16 @@ def overview_summary_card(vm):
         "</div>"
     )
 
+    p1_sub_note = (
+        f' <span class="story-sub">{bi("自备骨架 Q0 → LGZ 精修基线", "User Backbone Q0 → LGZ Baseline")}</span>'
+        if eo["entry_mode"] == "B"
+        else (
+            f' <span class="story-sub">{bi("初始骨架 → 直通精修", "Input Backbone → Direct Refinement")}</span>'
+            if eo["entry_mode"] == "C"
+            else ""
+        )
+    )
+
     return (
         STYLE
         + '<section class="panel path-story" id="assembly-overview">'
@@ -1593,9 +1786,10 @@ def overview_summary_card(vm):
         f'<h2><span>{bi("总览", "Overview")}</span></h2>'
         f'<div class="panel-head-right">{head_right}</div>'
         "</div>"
-        '<div class="ov-subblock">'
+        + topo_banner
+        + '<div class="ov-subblock">'
         '<div class="ov-sub-head">'
-        f'<h3>{bi("阶段演化", "Stage Evolution")}</h3>'
+        f'<h3>{bi("阶段演化", "Stage Evolution")}{p1_sub_note}</h3>'
         f'<div class="ov-p1-bar"><div class="legend-row" style="margin:0">{"".join(legend_bits)}</div><span class="ov-bar-sep" aria-hidden="true"></span>{jump_html}</div>'
         "</div>"
         f'<div class="ov-stepper" role="group" aria-label="Pipeline stages">{"".join(step_btns)}</div>'
@@ -1610,6 +1804,20 @@ def overview_summary_card(vm):
 
 STYLE = """<style>
 .ov-head-meta{font-size:var(--text-sm);font-weight:500;color:var(--text-muted);font-variant-numeric:tabular-nums}
+.ov-mode-pill,.ov-cmp-pill{display:inline-flex;align-items:center;gap:.32rem;padding:2px 9px;border-radius:999px;font-size:var(--text-xs);font-weight:600;line-height:1.4;white-space:nowrap;border:1px solid var(--border-default)}
+.ov-mode-pill.is-mode-a{background:var(--surface-subtle);border-color:var(--border-default);color:var(--text-secondary)}
+.ov-mode-pill.is-mode-b{background:var(--brand-soft);border-color:var(--brand);color:var(--brand)}
+.ov-mode-pill.is-mode-c{background:var(--tone-ok-bg);border-color:var(--tone-ok-line);color:var(--tone-ok-ink)}
+.ov-cmp-pill.is-external{background:var(--tone-info-bg);border-color:var(--tone-info-line);color:var(--tone-info-ink)}
+.ov-cmp-pill.is-self{background:var(--surface-muted);border-color:var(--border-default);color:var(--text-secondary);font-weight:500}
+.ov-topo-banner{display:flex;align-items:center;justify-content:space-between;gap:.5rem .9rem;flex-wrap:wrap;margin:0 0 .85rem;padding:.52rem .75rem;border:1px solid var(--border-subtle);border-radius:var(--radius);background:var(--surface-subtle)}
+.ov-topo-pills{display:inline-flex;align-items:center;gap:.4rem;flex-wrap:wrap}
+.ov-topo-strip{display:inline-flex;align-items:center;gap:.32rem .42rem;flex-wrap:wrap;font-size:var(--text-xs)}
+.ov-topo-node{display:inline-flex;align-items:center;padding:2px 7px;border-radius:4px;border:1px solid var(--border-subtle);background:var(--surface-panel);color:var(--text-primary);font-weight:500;white-space:nowrap}
+.ov-topo-node.is-done{border-color:var(--tone-ok-line);background:var(--tone-ok-bg);color:var(--tone-ok-ink)}
+.ov-topo-node.is-skip{border-style:dashed;border-color:var(--border-default);background:transparent;color:var(--text-muted)}
+.ov-topo-node.is-opt{border-color:var(--border-subtle);background:var(--surface-panel);color:var(--text-muted)}
+.ov-topo-arr{color:var(--border-strong);font-family:var(--font-mono);font-size:11px;user-select:none}
 .ov-subblock+.ov-subblock{margin-top:1.05rem;padding-top:.95rem;border-top:1px solid var(--border-subtle)}
 .ov-sub-head{display:flex;align-items:center;justify-content:space-between;gap:.5rem 1rem;flex-wrap:wrap;margin:0 0 .55rem}
 .ov-sub-head h3{margin:0;font-size:var(--text-sub);font-weight:600;color:var(--text-primary)}

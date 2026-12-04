@@ -140,20 +140,20 @@ test("Home header badges accurately reflect all 5 package types in zh and en", (
       zh: {
         mustMatch: [
           /data-package-badge="delivery"[^>]*data-app-tooltip="含完整序列">Full<\/span>/,
-          /data-package-badge="entry">参考引导 · LGZ<\/span>/,
+          /data-package-badge="entry">Mode A · 参考引导 · LGZ<\/span>/,
           /data-package-badge="refinement">LGZ-only<\/span>/,
           /class="project-qc-tag is-enabled">Reads 质控 · 已启用<\/span>/,
         ],
-        mustNotMatch: [/data-package-badge="hydration"|自动精修|待补齐序列/],
+        mustNotMatch: [/data-package-badge="hydration"|data-package-badge="comparison"|data-package-badge="donors"|自动精修|待补齐序列/],
       },
       en: {
         mustMatch: [
           /data-package-badge="delivery"[^>]*data-app-tooltip="Full sequences included">Full<\/span>/,
-          /data-package-badge="entry">Reference-guided · LGZ<\/span>/,
+          /data-package-badge="entry">Mode A · Reference-guided · LGZ<\/span>/,
           /data-package-badge="refinement">LGZ-only<\/span>/,
           /class="project-qc-tag is-enabled">Reads QC · Enabled<\/span>/,
         ],
-        mustNotMatch: [/data-package-badge="hydration"|Auto refinement|Hydration needed/],
+        mustNotMatch: [/data-package-badge="hydration"|data-package-badge="comparison"|data-package-badge="donors"|Auto refinement|Hydration needed/],
       },
     },
     {
@@ -176,7 +176,7 @@ test("Home header badges accurately reflect all 5 package types in zh and en", (
       zh: {
         mustMatch: [
           /data-package-badge="delivery"[^>]*data-app-tooltip="轻量预览包，不含原始序列（尚缺 4 个序列对象）">Light<\/span>/,
-          /data-package-badge="entry">参考引导 · LGZ<\/span>/,
+          /data-package-badge="entry">Mode A · 参考引导 · LGZ<\/span>/,
           /data-package-badge="refinement">自动精修 · Gap \+ Tel<\/span>/,
           /class="project-package-tag is-warn" data-package-badge="hydration"[^>]*>待补齐序列 \(4\)<\/span>/,
         ],
@@ -185,7 +185,7 @@ test("Home header badges accurately reflect all 5 package types in zh and en", (
       en: {
         mustMatch: [
           /data-package-badge="delivery"[^>]*data-app-tooltip="Light preview package without sequence bytes \(4 sequence object\(s\) missing\)">Light<\/span>/,
-          /data-package-badge="entry">Reference-guided · LGZ<\/span>/,
+          /data-package-badge="entry">Mode A · Reference-guided · LGZ<\/span>/,
           /data-package-badge="refinement">Auto refinement · Gap \+ Tel<\/span>/,
           /class="project-package-tag is-warn" data-package-badge="hydration"[^>]*>Hydration needed \(4\)<\/span>/,
         ],
@@ -198,6 +198,8 @@ test("Home header badges accurately reflect all 5 package types in zh and en", (
         packageKind: "full",
         entryMode: "backbone_lgz",
         referenceMode: "external",
+        donorCount: 2,
+        comparisonLabel: "B73_RefGen_v5",
         lgzExecuted: true,
         readsQcEnabled: false,
         refinement: {
@@ -212,7 +214,9 @@ test("Home header badges accurately reflect all 5 package types in zh and en", (
       zh: {
         mustMatch: [
           /data-package-badge="delivery"[^>]*>Full<\/span>/,
-          /data-package-badge="entry">自备骨架 · LGZ<\/span>/,
+          /data-package-badge="entry">Mode B · 自备骨架 · LGZ<\/span>/,
+          /data-package-badge="donors"[^>]*>2 个供体组装<\/span>/,
+          /data-package-badge="comparison"[^>]*>外部参考：B73_RefGen_v5<\/span>/,
           /data-package-badge="refinement">自动精修 · Gap<\/span>/,
         ],
         mustNotMatch: [/LGZ-only|data-package-badge="hydration"/],
@@ -220,7 +224,9 @@ test("Home header badges accurately reflect all 5 package types in zh and en", (
       en: {
         mustMatch: [
           /data-package-badge="delivery"[^>]*>Full<\/span>/,
-          /data-package-badge="entry">User backbone · LGZ<\/span>/,
+          /data-package-badge="entry">Mode B · User backbone · LGZ<\/span>/,
+          /data-package-badge="donors"[^>]*>2 donors<\/span>/,
+          /data-package-badge="comparison"[^>]*>External ref: B73_RefGen_v5<\/span>/,
           /data-package-badge="refinement">Auto refinement · Gap<\/span>/,
         ],
         mustNotMatch: [/LGZ-only|data-package-badge="hydration"/],
@@ -246,18 +252,20 @@ test("Home header badges accurately reflect all 5 package types in zh and en", (
       zh: {
         mustMatch: [
           /data-package-badge="delivery"[^>]*>Full<\/span>/,
-          /data-package-badge="entry">自备骨架直通（未运行 LGZ）<\/span>/,
+          /data-package-badge="entry">Mode C · 自备骨架直通（未运行 LGZ）<\/span>/,
+          /data-package-badge="comparison"[^>]*>自身骨架对照<\/span>/,
           /data-package-badge="refinement">自动精修 · Tel<\/span>/,
         ],
-        mustNotMatch: [/LGZ-only|data-package-badge="hydration"/],
+        mustNotMatch: [/LGZ-only|data-package-badge="hydration"|data-package-badge="donors"/],
       },
       en: {
         mustMatch: [
           /data-package-badge="delivery"[^>]*>Full<\/span>/,
-          /data-package-badge="entry">Direct backbone \(no LGZ\)<\/span>/,
+          /data-package-badge="entry">Mode C · Direct backbone \(no LGZ\)<\/span>/,
+          /data-package-badge="comparison"[^>]*>Self-backbone axis<\/span>/,
           /data-package-badge="refinement">Auto refinement · Tel<\/span>/,
         ],
-        mustNotMatch: [/LGZ-only|data-package-badge="hydration"/],
+        mustNotMatch: [/LGZ-only|data-package-badge="hydration"|data-package-badge="donors"/],
       },
     },
     {
@@ -351,9 +359,36 @@ test("Home header badges fall back gracefully without packageSummary and react t
   });
   const html = renderWorkspacePage(fallbackState);
   assert.match(html, /data-package-badge="delivery"[^>]*>Light<\/span>/);
-  assert.match(html, /data-package-badge="entry">自备骨架直通（未运行 LGZ）<\/span>/);
+  assert.match(html, /data-package-badge="entry">Mode C · 自备骨架直通（未运行 LGZ）<\/span>/);
+  assert.match(html, /data-package-badge="comparison"[^>]*>自身骨架对照<\/span>/);
   assert.match(html, /data-package-badge="refinement">自动精修 · Gap \+ Tel<\/span>/);
   assert.match(html, /data-package-badge="hydration"[^>]*>待补齐序列 \(2\)<\/span>/);
+
+  // Mode B fallback without packageSummary derives donor count and external --ref label from backbone.entry.
+  const modeBFallbackHtml = renderWorkspacePage(makeWorkspaceState({
+    locale: "en",
+    packageSummary: null,
+    packageMetadata: { packageMode: "full", sequenceLayout: "partitioned", preassignedChr: true },
+    projectExport: {
+      workspacePath: "D:/ws/demo",
+      projectId: 7,
+      grtProjectView: {
+        recipe: { schemaVersion: "6" },
+        backbone: {
+          entry: {
+            backbone_mode: "user_supplied",
+            entry_mode: "B",
+            reference_mode: "external",
+            donor_datasets: ["hifiasm", "verkko"],
+            comparison: { label: "T2T-CHM13" },
+          },
+        },
+      },
+    },
+  }));
+  assert.match(modeBFallbackHtml, /data-package-badge="entry">Mode B · User backbone · LGZ<\/span>/);
+  assert.match(modeBFallbackHtml, /data-package-badge="donors"[^>]*>2 donors<\/span>/);
+  assert.match(modeBFallbackHtml, /data-package-badge="comparison"[^>]*>External ref: T2T-CHM13<\/span>/);
 
   // Live hydrated scopes override stale needsSequenceHydration from initial packageSummary.
   const hydratedState = makeWorkspaceState({
