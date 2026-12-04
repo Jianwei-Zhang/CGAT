@@ -13,8 +13,21 @@ import unittest
 
 PROJECT = Path(__file__).resolve().parents[2]
 TOOLS = PROJECT / "server/tools"
-# A new LGZ-only finalizer and the compatibility helper never had old CLI names.
-LGZ_ONLY = {"lgz_compat.py", "lgz_final.py"}
+# LGZ-only helpers/modules added after the GRT->LGZ rename never had old names.
+LGZ_ONLY = {"lgz_compat.py", "lgz_display_schedule.py", "lgz_final.py"}
+LGZ_CORE_ONLY = {
+    "flank_pairs",
+    "mummer_attempt",
+    "mummer_controller",
+    "mummer_lease",
+    "mummer_policy",
+    "mummer_rss",
+    "q0_backbone_prepare",
+    "q0_breakpoints",
+    "q0_dataset_backbone",
+    "q0_pair_store",
+    "reference_rows",
+}
 sys.path.insert(0, str(TOOLS))
 
 
@@ -24,6 +37,9 @@ class LgzCompatibilityTests(unittest.TestCase):
             if path.name == "__init__.py":
                 continue
             suffix = ".".join(path.relative_to(TOOLS / "lgz_core").with_suffix("").parts)
+            if suffix in LGZ_CORE_ONLY:
+                self.assertFalse((TOOLS / "grt_core" / path.relative_to(TOOLS / "lgz_core")).exists(), suffix)
+                continue
             with self.subTest(module=suffix):
                 old = importlib.import_module("server.tools.grt_core." + suffix)
                 new = importlib.import_module("server.tools.lgz_core." + suffix)

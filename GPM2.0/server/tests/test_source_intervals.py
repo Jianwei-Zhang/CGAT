@@ -247,6 +247,7 @@ class FrozenSourceIntegrationTests(unittest.TestCase):
             sequence = dna(1200) + "N" * 137 + dna(1500, 71)
             source = fixture.source("assembly", sequence)
             fixture.ref(source, (0, 1200), (0, 1200))
+            fixture.ref(source, (1337, 2837), (1337, 2837))
             root = complete_workspace(fixture, Path(directory))
             prepared = run_prepare(root)
             self.assertEqual(prepared.returncode, 0, prepared.stderr)
@@ -284,8 +285,8 @@ class SourceAuthorizationStageTests(unittest.TestCase):
             left, right, fill = dna(22000, 901), dna(23000, 902), dna(500, 903)
             left2, right2 = dna(20000, 904) + left[-2000:], right[:2000] + dna(21000, 905)
             for chromosome, first, last, label in (("chr1", left, right, "one"), ("chr2", left2, right2, "two")):
-                a = fixture.source(label + "L", first)
-                b = fixture.source(label + "R", last)
+                a = fixture.source(label + "L", first, dataset=label)
+                b = fixture.source(label + "R", last, dataset=label)
                 fixture.ref(a, (0, len(first)), (0, len(first)), chromosome=chromosome)
                 fixture.ref(b, (0, len(last)), (22100, 22100 + len(last)), chromosome=chromosome)
             # The controlled pre-q0 evidence intentionally leaves this source
@@ -337,17 +338,17 @@ class SourceAuthorizationStageTests(unittest.TestCase):
                 result = run(script)
                 self.assertEqual(result.returncode, 0, f"{script}: {result.stdout}\n{result.stderr}")
             for version in ("q0", "q1", "q2", "q3"):
-                self.assertEqual(dict(read_fasta(root / f"grt/q/{version}.fa")), {"chr1": truth})
+                self.assertEqual(dict(read_fasta(root / f"grt/q/{version}.fa")), {"chr1": truth[2600:]})
             evidence = read_tsv(root / "metadata/grt_evidence_registry.tsv")
             self.assertTrue(any(row["stage"] == "q0_construction" for row in evidence))
             snapshots = {str(path.relative_to(root)): path.read_bytes() for pattern in ("grt/q/*.fa", "grt/checkpoints/*.json")
                          for path in root.glob(pattern)}
             frozen = json.loads((root / FREEZE).read_text())
-            frozen["sources"][0]["informative_intervals"] = []
+            next(s for s in frozen["sources"] if s["occupied"])["informative_intervals"] = []
             (root / FREEZE).write_text(json.dumps(frozen))
             result = run("lgz_step1.py")
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("informative source intervals differ", result.stderr)
+            self.assertIn("LGZ repair requires the published donor freeze for this recipe", result.stderr)
             self.assertEqual({relative: (root / relative).read_bytes() for relative in snapshots}, snapshots)
 
 

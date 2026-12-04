@@ -100,7 +100,7 @@ class FreezeTests(unittest.TestCase):
                     if numbered:
                         marker = put(w / '.runtime/workspace.json'); marker.write_text(json.dumps(WorkspaceLayout(w, 2).manifest()))
                     evidence = put(workspace_join(w, 'grt/evidence/q0_prepare/runs/upstream.paf'))
-                    manifest = put(workspace_join(w, producer.Q0_EVIDENCE_MANIFEST))
+                    manifest = put(workspace_join(w, 'metadata/grt_q0_evidence.json'))
                     ann = put(workspace_join(w, 'tel/input.tsv'))
                     old = put(workspace_join(w, 'grt/evidence/old/result.tsv'))
                     put(stage / 'grt/q/q0.fa'); put(stage / 'metadata/grt_new.tsv')

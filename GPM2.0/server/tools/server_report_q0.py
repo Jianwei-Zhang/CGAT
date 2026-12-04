@@ -75,16 +75,47 @@ def collect_q0_decisions(root: Path):
         selected = [name for name, search in searches.items() if search["path"] is not None]
         fallback = construction.get("primary_fallback")
         excluded = construction.get("excluded_references") or []
+        joins_by_kind = Counter()
+        n_by_kind = Counter()
+        chromosome_rows, joins = [], []
+        for name, search in searches.items():
+            path = search["path"]
+            per_chr_counts = Counter()
+            if path is not None:
+                for join in path["joins"]:
+                    kind = join["kind"]
+                    per_chr_counts[kind] += 1
+                    joins_by_kind[kind] += 1
+                    n_by_kind[kind] += join["n_bp"]
+                    joins.append({"chr": name, "join_id": join["join_id"], "kind": kind,
+                        "n_bp": join["n_bp"], "source": join.get("gap_source"),
+                        "source_interval": join.get("gap_interval"),
+                        "coordinate_system": "source_0_based_half_open"})
+            source_bp = {dataset: values["source_bp"] for (chr_name, dataset), values in contributions.items() if chr_name == name}
+            chromosome_rows.append({"chr": name, "status": "partial_path" if path is not None else "not_constructed",
+                "source_bp_by_dataset": source_bp,
+                "input_gap_joins": per_chr_counts["input_assembly_gap"] if path is not None else None,
+                "unknown_joins": per_chr_counts["reference_unknown"] if path is not None else None})
+        for name in excluded:
+            chromosome_rows.append({"chr": name, "status": "not_required_unplaced", "source_bp_by_dataset": {},
+                "input_gap_joins": None, "unknown_joins": None})
         summary = {"selected_chromosomes": len(selected),
                    "not_constructed_chromosomes": len(searches) - len(selected),
                    "unplaced_groups_skipped": len(excluded),
                    "selected_source_bp": sum(row["source_bp"] for row in sources),
-                   "selected_datasets": len({row["dataset_name"] for row in sources})}
+                   "selected_datasets": len({row["dataset_name"] for row in sources}),
+                   "input_gap_joins": joins_by_kind["input_assembly_gap"],
+                   "input_gap_n_bp": n_by_kind["input_assembly_gap"],
+                   "unknown_joins": joins_by_kind["reference_unknown"],
+                   "unknown_join_n_bp": n_by_kind["reference_unknown"]}
         if fallback:
             summary["primary_scaffolds"] = len(fallback["records"])
         return {"mode": "unlocalized_primary_scaffolds" if fallback else "dataset_backbone",
                 "source": SELECTION, "source_sha256": selection_hash, "q0_sha256": q0_hash,
-                "summary": summary, "tables": {"q0_source_composition": bounded_table(sources)}}
+                "summary": summary,
+                "tables": {"q0_chromosomes": bounded_table(chromosome_rows),
+                           "q0_source_composition": bounded_table(sources),
+                           "q0_retained_joins": bounded_table(joins)}}
     chromosome_rows, joins, reference_ranges, source_ranges, searches = [], [], [], [], []
     joins_by_kind = Counter()
     n_by_kind = Counter()

@@ -170,11 +170,11 @@ class ThresholdAcceptanceTests(unittest.TestCase):
                 self.assertEqual({c.kwargs.get('screen_threads',1) for c in audits.call_args_list},{4})
                 run=run_prepare(root,threads=8); self.assertEqual(run.returncode,0,run.stderr)
                 from server.tools.run_resources import execution_threads
-                self.assertIn(f'placement thread budget={execution_threads(8)}',run.stdout)
-            self.assertEqual(dict(read_fasta(root/'grt/q/q0.fa')),{'chr1':truth})
+                self.assertIn(f'cpu_budget={execution_threads(8)}',run.stdout)
+            self.assertEqual(dict(read_fasta(root/'grt/q/q0.fa')),{'chr1':truth[2600:]})
             freeze=validate_prepared_q0(root)
             self.assertEqual(next(r['available'] for r in freeze['sources'] if r['source']['contig']=='c'),
-                             [{'start':0,'end':200},{'start':1000,'end':1200}])
+                             [{'start':0,'end':1200}])
 
     @unittest.skipUnless(sys.platform.startswith('linux'), 'bounded spawned workers on Linux')
     def test_published_threshold_generation_is_identical_with_actual_screen_workers(self):
@@ -222,10 +222,8 @@ class ThresholdAcceptanceTests(unittest.TestCase):
     def test_new_scope_is_not_a_resume_resource_switch(self):
         code = """from pathlib import Path
 import server_run as run
-opts=run.parse_options(['--q0-supplement-scope','positive_threshold'],Path.cwd())
-run.check_resume_options(opts,opts,{})
-try: run.check_resume_options(opts,{}, {})
-except run.RunnerError: pass
-else: raise AssertionError('threshold override accepted on a full workspace resume')
+try: run.parse_options(['--q0-supplement-scope','positive_threshold'],Path.cwd())
+except run.RunnerError as exc: assert 'q0-supplement-scope' in str(exc), exc
+else: raise AssertionError('removed --q0-supplement-scope was unexpectedly accepted')
 """
         subprocess.run([sys.executable,'-c',code],cwd=Path(prep.__file__).parents[1],check=True)

@@ -104,7 +104,11 @@ jobs:
 
       - name: Install server test dependencies
         run: |
-          sudo apt-get update && sudo apt-get install -y pigz minimap2 samtools
+          sudo apt-get update && sudo apt-get install -y pigz minimap2 samtools bzip2
+          curl -Ls https://micro.mamba.pm/api/micromamba/linux-64/latest | tar -xvj -C "$RUNNER_TEMP" bin/micromamba
+          "$RUNNER_TEMP/bin/micromamba" create -y -p "$RUNNER_TEMP/cgat-ci-tools" -c conda-forge -c bioconda mummer4=4.0.1 seqkit=2.8.0
+          sudo ln -sf "$RUNNER_TEMP/cgat-ci-tools/bin/"{nucmer,delta-filter,show-coords,seqkit} /usr/local/bin/
+          nucmer --version && seqkit version
           python3 -m pip install biopython==1.86
 
       - name: Run server quality gate

@@ -90,7 +90,8 @@ class IntervalUnionTests(unittest.TestCase):
                 progress = []
                 catalog = build_catalog(root, {SourceKey("ds", "q"): "A" * 100}, {"chr": 200}, [],
                                         progress=progress.append)
-                self.assertIn("materializing candidates 0/1", progress[0])
+                self.assertIn("source index ready sequences=1 segments=1", progress[0])
+                self.assertTrue(any("materializing candidates 0/1" in item for item in progress))
                 self.assertIn("candidate rows ready 1/1", progress[-2])
                 self.assertIn("catalog ready; candidates=1", progress[-1])
                 row = catalog.payload["candidates"][0]

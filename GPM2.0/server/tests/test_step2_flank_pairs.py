@@ -49,7 +49,8 @@ class PairTests(unittest.TestCase):
                                           max_fill_length=1500,rejection_table=table,defer_fills=True)
             for c in candidates:
                 materialize_fill(c,records)
-            self.assertEqual(hashlib.sha256(canonical_json(candidates).encode()).hexdigest(),"05752b5933308299484c96ece45a0328bb394e17a90ae1c0bd57bed8f4d3f79e")
+            self.assertTrue(all("anchor_source_interval" in c for c in candidates))
+            self.assertEqual(hashlib.sha256(canonical_json(candidates).encode()).hexdigest(),"177e0a7d79535fabd9abe531b85deeeef5020a597ad5076868cf4021acd12bcf")
             self.assertEqual(sha256_file(path),"cc02c328a47151cbf9716f63ec209db9ae204775b2efa61ceed83e72dd9a5afb")
             self.assertEqual(len(table),len(list(table)))
             self.assertEqual({r["reason"] for r in table}, {"alignment_length_lt_1000","alignment_identity_lt_0.40",

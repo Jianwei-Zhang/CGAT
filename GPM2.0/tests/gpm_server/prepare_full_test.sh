@@ -535,8 +535,8 @@ assert_chr_partition_run_all_staging() {
     exit 1
   }
   mapfile -t command_lines < <(tail -n +2 "$plan")
-  [[ "${#command_lines[@]}" -eq 14 ]] || {
-    echo "expected 14 staged plan units, got ${#command_lines[@]}" >&2
+  [[ "${#command_lines[@]}" -eq 13 ]] || {
+    echo "expected 13 staged plan units, got ${#command_lines[@]}" >&2
     if [[ "${#command_lines[@]}" -gt 0 ]]; then
       printf '%s\n' "${command_lines[@]}" >&2
     fi
@@ -557,7 +557,6 @@ assert_chr_partition_run_all_staging() {
   expected_tail="$(cat <<EOF
 assign	.runtime/commands/assign_chr_groups.sh	.runtime/logs/run_all.log
 q0_chr:${chr_name}	02_alignments/chr_${chr_name}/q0_command.sh	.runtime/logs/run_all.log
-q0_evidence	.runtime/commands/prepare_q0_evidence.sh	.runtime/logs/run_all.log
 lgz_prepare	.runtime/commands/prepare_lgz_inputs.sh	.runtime/logs/run_all.log
 grt_step1	.runtime/commands/run_lgz_step1.sh	.runtime/logs/run_all.log
 grt_step2	.runtime/commands/run_lgz_step2.sh	.runtime/logs/run_all.log

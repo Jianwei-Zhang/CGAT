@@ -166,6 +166,7 @@ class NativeCheckpointTests(unittest.TestCase):
                 "refinement_lr_units.py": real_digest(Path(checkpoints.__file__).with_name("refinement_lr_units.py"))}))
             self.assertEqual(receipt.read_bytes(), raw)
 
+    @unittest.skipUnless(shutil.which("seqkit"), "seqkit required for DEGAP read preparation")
     def test_degap_reuses_completed_child_jobs_and_reconstructs_sources_again(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "workspace"
@@ -242,6 +243,7 @@ class NativeCheckpointTests(unittest.TestCase):
             self.assertFalse(execution["native_executed"])
             self.assertTrue(execution["recipe"]["reads"][0]["not_consumed"])
 
+    @unittest.skipUnless(shutil.which("seqkit"), "seqkit required for DEGAP read preparation")
     def test_zero_parent_with_failed_degap_child_does_not_create_native_checkpoint(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "workspace"

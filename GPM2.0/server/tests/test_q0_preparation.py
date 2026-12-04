@@ -806,11 +806,11 @@ def fasta(path):
         from server.tests.test_q0_publication import complete_workspace
         evidence_fixture, _ = bridge_fixture()
         server = complete_workspace(evidence_fixture, self.root / "schema3")
-        (server / MANIFEST).unlink()
+        (server / "runs/a_vs_ref/result.paf").unlink()
         completed = subprocess.run([sys.executable, str(fixture.TOOL), "--server-dir", str(server)],
                                    text=True, capture_output=True)
         self.assertNotEqual(completed.returncode, 0)
-        self.assertIn("q0 evidence is not ready", completed.stderr)
+        self.assertIn("global ds-vs-ref PAF is missing", completed.stderr)
         self.assertFalse((server / "grt/q/q0.fa").exists())
 
     def test_q0_transaction_preserves_the_prepared_evidence(self):

@@ -48,7 +48,7 @@ class Task:
     ticket: int
     evictions: int = 0
     high: int = 0
-    after: float = 0
+    after: float = float("-inf")
     heavy: bool = False
     generation: int = 0
 

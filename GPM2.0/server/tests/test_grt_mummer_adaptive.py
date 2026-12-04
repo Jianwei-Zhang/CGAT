@@ -373,14 +373,15 @@ class Lifecycle(unittest.TestCase):
         self.assertTrue(g.loss)
 
     def test_no_fit_sole_explicit_grant_diagnostic(self):
-        g = self.gate()
-        t = task(size=3 * G)
-        f = g.submit_task(t.size, 10000, lambda: 0, (), t.key, t.cohort)
-        now = time.monotonic()
-        g.pending[0].queued = now - 301
-        self.assertRaisesRegex(RuntimeError, "no fit: key", g._dispatch, now)
-        self.assertFalse(f.running())
-        self.assertFalse(g.victim)
+        for now in (250.0, time.monotonic()):
+            g = self.gate()
+            g.policy.sample = g.sample = sample(now)
+            t = task(size=3 * G)
+            f = g.submit_task(t.size, 10000, lambda: 0, (), t.key, t.cohort)
+            g.pending[0].queued = now - 301
+            self.assertRaisesRegex(RuntimeError, "no fit: key", g._dispatch, now)
+            self.assertFalse(f.running())
+            self.assertFalse(g.victim)
 
     def test_real_subreaper_term_resistant_descendant(self):
         g = self.gate()

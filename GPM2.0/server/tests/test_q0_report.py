@@ -132,8 +132,8 @@ class Q0ReportTests(unittest.TestCase):
 
     def test_unknown_connection_and_unconstructed_chromosome_are_explicit(self):
         fixture = EvidenceFixture({"chr1": 6000, "chr2": 3000})
-        a = fixture.source("a", dna(1500, 1101))
-        b = fixture.source("b", dna(1600, 1102))
+        a = fixture.source("a", dna(1500, 1101), dataset="ds")
+        b = fixture.source("b", dna(1600, 1102), dataset="ds")
         fixture.ref(a, (0, 1500), (0, 1500))
         fixture.ref(b, (0, 1600), (2500, 4100))
         root = complete_workspace(fixture, self.directory / "partial")
@@ -147,8 +147,9 @@ class Q0ReportTests(unittest.TestCase):
         chr2 = next(row for row in summary["tables"]["q0_chromosomes"]["rows"] if row["chr"] == "chr2")
         self.assertEqual(chr2["status"], "not_constructed")
         self.assertEqual(chr2["source_bp_by_dataset"], {})
-        self.assertIn({"chr": "chr1", "start": 1500, "end": 2500, "coordinate_system": "ref_0_based_half_open"},
-                      summary["tables"]["q0_reference_unrepresented"]["rows"])
+        retained = summary["tables"]["q0_retained_joins"]["rows"]
+        self.assertEqual([(row["chr"], row["kind"], row["n_bp"]) for row in retained],
+                         [("chr1", "reference_unknown", 100)])
         session = ReportSession(root, [], "partial-report")
         relative = "steps/001.json"
         write_json(session.report / relative, {"schema_version": SCHEMA, "run_id": session.run_id,
