@@ -11,11 +11,11 @@
       "engine": "DEGAP TelSeeker",
       "version": "2.0",
       "repository": "https://github.com/Jianwei-Zhang/DEGAP",
-      "revision": "8dd077196beed7db5ff07062cfd5562a1b948bc1",
+      "revision": "56357fd1a9decef97f6dbe6fb192253f52bce303",
       "distribution": "bundled",
       "source": {
         "manifest": "degap_core/SOURCE.json",
-        "sha256": "b69bbe65ef24d86be440525db88dc9003b5581d681317ab767e6b8c4dd32a5c2"
+        "sha256": "e8b326059a7bb028e52ddb521239df8e72e5510a8b62e6375a3fa776d8ac540f"
       },
       "recipe": "cgat.tel.telseeker.v1",
       "read_policy": "native_mixed",
@@ -39,7 +39,7 @@
       ],
       "wheel_dependencies": [],
       "adapter_files": {
-        "telomere_telseeker.py": "508083fe265f6dcd5cf9f5912c6cb7795cb49db97d9a93bfc7d04bfd088f4d57",
+        "telomere_telseeker.py": "993b07a2bd01c9e75b76d19c8da2fa16d8caed660345404478bf90ad78d6b977",
         "telomere_recipes.py": "0c7e92f1a07be5f48c79841f0e7eebe5d68afc8ae29f15ab9d792e7149615f37",
         "post_lgz_telseeker.py": "9eef921dc3764eba55b59765aa83ea518b56eeaa59aa99151b5eddca00524951"
       },

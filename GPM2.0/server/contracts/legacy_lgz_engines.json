@@ -2,7 +2,7 @@
   "current_degap_core": {
     "files_sha256": {
       "tools/degap_core/README.md": "d8b8abbb2d0309381f2d341e710e58ebe82a89e50802b66a0a22f9e114de7386",
-      "tools/degap_core/SOURCE.json": "b69bbe65ef24d86be440525db88dc9003b5581d681317ab767e6b8c4dd32a5c2",
+      "tools/degap_core/SOURCE.json": "e8b326059a7bb028e52ddb521239df8e72e5510a8b62e6375a3fa776d8ac540f",
       "tools/degap_core/bin/AutoGapfiller.py": "db9a5733d8bd7631370d866a2b5f720b765c9e140b3c00cc4f66b70162a3216e",
       "tools/degap_core/bin/AutoGapfillerPart1.py": "e13fe8868522a0ff7754cd7f883d2408afb918cf0aa4bf261d8d8e19b7122354",
       "tools/degap_core/bin/AutoGapfillerPart2.py": "4d888aaee3d013de21df7c4d52d4009c019217bf971ba2cb866c3ef07af8e53e",
@@ -24,7 +24,7 @@
       "tools/degap_core/bin/FamilyReportStyle.py": "84b0282eadc486e5bdb6ccfc1acbd8c01dc05860ebf05c40aa1b852bd76b8fde",
       "tools/degap_core/bin/FamilyResult.py": "14ee8268c3eeefd5220595f540a803e5dc317d2f495a54d5d68db9ca13e3630d",
       "tools/degap_core/bin/FamilyRound.py": "1f153672886fbb5565dbf9905a8c7e2d7e5054c0e2dce6b44d005fb865289ad9",
-      "tools/degap_core/bin/FamilyTelomere.py": "37bd712288c1c7d23e4f392aa528cbc40e4c665fa0c48af028208112298643ea",
+      "tools/degap_core/bin/FamilyTelomere.py": "a0832dbbc1f2fc505d2c0613261fc4f79f1185dc312a3ad942b0925feae8579d",
       "tools/degap_core/bin/FamilyTools.py": "a7074549f28dcbc1222c4d92f8e66731361143c6a5f0bda20d7ef39590fa18ff",
       "tools/degap_core/bin/FindExtensionContigs.py": "cc59ed3af8dcee1981b03f40dd4d444dae883e83d9d21403e8c7cb524f0a804d",
       "tools/degap_core/bin/FindExtensionReads.py": "a902462d8ecef4b358ec34410c4912de79390b8d49eca33134dc5e82dd281cbc",
@@ -54,7 +54,7 @@
       "tools/degap_core/bin/selectRawReads.py": "22a174b574d44772c20269798c6bdfc3641de13db482ffa81f371a8d3e0e59b4",
       "tools/degap_core/environment.yml": "8bdc2cf1c077ba273a81912b92f9e8fc03f53d4d93b2b49896db99521350c7a8"
     },
-    "revision": "8dd077196beed7db5ff07062cfd5562a1b948bc1"
+    "revision": "56357fd1a9decef97f6dbe6fb192253f52bce303"
   },
   "engines": [
     {

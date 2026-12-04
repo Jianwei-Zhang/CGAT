@@ -190,10 +190,18 @@ def run_telomere(extender, *, extend=None):
                                  extender.seed_file)], primary="end", context=context,
                           max_rounds=extender.max_rounds, max_length=extender.max_extension_length)
 
-    def check(sequence, attempt, directory, *, verify_only=False):
+    def _supporting_reads(values):
+        return sorted({
+            str(r).strip()
+            for r in (values or ())
+            if str(r).strip() and str(r).strip() != "assembled_telomere"
+        })
+
+    def check(sequence, attempt, directory, *, verify_only=False, used_reads=()):
         identity = fingerprint([context, content_hash(sequence), attempt])
         if verify_only and not (Path(directory) / "telomere" / "stage.json").is_file():
             raise ValueError("Missing completed telomere detection receipt")
+        round_reads = _supporting_reads(used_reads)
 
         def detect(work):
             if verify_only:
@@ -225,8 +233,8 @@ def run_telomere(extender, *, extend=None):
                             "e2": matched["max_telomere_bp"],
                         },
                         "assembled_telomere": matched,
-                        "supporting_read_ids": [],
-                        "support_count_lower_bound": 0,
+                        "supporting_read_ids": list(round_reads),
+                        "support_count_lower_bound": len(round_reads),
                         "checked_reads": 0,
                         "total_reads": 0,
                     }
@@ -245,7 +253,12 @@ def run_telomere(extender, *, extend=None):
             length = sequence_identity(result.sequence_path)[2]
             if length <= family.current.length:
                 return AttemptResult(stop_reason=('shortened_proposal' if length < family.current.length else 'no_growth'))
-            connection = check(result.sequence_path, family.attempts, directory)
+            connection = check(
+                result.sequence_path,
+                family.attempts,
+                directory,
+                used_reads=result.used_reads,
+            )
             if connection:
                 term_reason = (
                     "assembled_telomere_reached"
@@ -288,6 +301,14 @@ def run_telomere(extender, *, extend=None):
                 record["target_search"] = read_json(diagnostics_file)
                 record["target_evidence"] = str(diagnostics_file)
             if found:
+                if found.get("method") == "assembled_telomere" and not found.get("supporting_read_ids"):
+                    round_reads = _supporting_reads(receipt.get("used_reads"))
+                    if round_reads:
+                        found = dict(
+                            found,
+                            supporting_read_ids=round_reads,
+                            support_count_lower_bound=len(round_reads),
+                        )
                 record.update(supporting_read_ids=found.get("supporting_read_ids", []),
                               support_count_lower_bound=found.get("support_count_lower_bound", 0))
                 aln = found["alignment"]
