@@ -277,6 +277,7 @@ export async function switchWorkspaceFromShell(store, workspaceRoot, { openWorks
       optionsError: "",
       packageMetadata,
       grtRecipe: options.grtRecipe || null,
+      packageSummary: options.packageSummary || null,
       references,
       datasets,
       existingProjects,
@@ -371,7 +372,7 @@ export function closeProjectSession(store) {
   store.setState({
     activeRoute: "importer",
     session: { ...current.session, workspacePath: "", projectId: null, projectName: "" },
-    initializer: { ...current.initializer, existingProjects: [], optionsLoaded: false, optionsError: "", autoPipelineModalOpen: false },
+    initializer: { ...current.initializer, existingProjects: [], optionsLoaded: false, optionsError: "", autoPipelineModalOpen: false, grtRecipe: null, packageSummary: null },
     assembly: { ...current.assembly, ...buildEmptyAssemblyViewState(current) },
     projectPreview: null,
     projectExport: buildEmptyProjectExportState(),

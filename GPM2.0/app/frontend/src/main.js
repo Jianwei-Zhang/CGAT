@@ -102,6 +102,7 @@ const store = createStore({
       crossAlignmentScope: "chr_partition",
     },
     grtRecipe: null,
+    packageSummary: null,
     references: [],
     datasets: [],
     existingProjects: [],
@@ -271,6 +272,24 @@ const store = createStore({
     primaryCtgsByChr: {},
     job: null,
   },
+});
+
+store.addStateTransform((prev, next) => {
+  const prevPath = normalizeWorkspacePath(prev?.session?.workspacePath);
+  const nextPath = normalizeWorkspacePath(next?.session?.workspacePath);
+  if (prevPath === nextPath) return next;
+  const prevSummary = prev?.initializer?.packageSummary ?? null;
+  const nextSummary = next?.initializer?.packageSummary ?? null;
+  if (prevSummary && nextSummary === prevSummary) {
+    return {
+      ...next,
+      initializer: {
+        ...next.initializer,
+        packageSummary: null,
+      },
+    };
+  }
+  return next;
 });
 
 void bindLocalViewCloseSave({
@@ -555,6 +574,7 @@ async function restoreLastWorkspace(storeRef) {
         optionsError: "",
         packageMetadata: options.packageMetadata || storeRef.getState().initializer.packageMetadata,
         grtRecipe: options.grtRecipe || null,
+        packageSummary: options.packageSummary || null,
         references: options.references,
         datasets: options.datasets,
         existingProjects: options.existingProjects,

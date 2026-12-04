@@ -1,4 +1,5 @@
 import { listProjectCatalog, updateProjectCatalog, revealCatalogLocation } from "../../services/project-catalog.js";
+import { backboneRoles, projectBackbone } from "../../services/backbone-entry.js";
 import { projectIcon } from "./project-icons.js";
 import { clearAssemblySessionCache } from "../shell/assembly-session-cache.js";
 import { isInternalRefinementPatchDataset } from "./assembly/support-dataset-options.js";
@@ -31,6 +32,27 @@ const escape = value => String(value ?? "").replaceAll("&", "&amp;").replaceAll(
   .replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 const objectKey = row => `${row.objectType}:${row.objectId}`;
 const labels = state => messages[state.locale === "en" ? "en" : "zh"];
+
+function resolveReferenceRoleLabel(state, l) {
+  const locale = state?.locale === "en" ? "en" : "zh";
+  const backbone = projectBackbone(state);
+  if (backbone?.entry) {
+    return backboneRoles(backbone, locale).working;
+  }
+  const entryMode = state?.initializer?.packageSummary?.entryMode;
+  if (entryMode === "backbone_lgz" || entryMode === "backbone_direct") {
+    return locale === "en" ? "Initial backbone" : "初始骨架";
+  }
+  if (state?.initializer?.grtRecipe?.backboneMode === "user_supplied") {
+    return locale === "en" ? "Initial backbone" : "初始骨架";
+  }
+  return l.reference;
+}
+
+function roleLabel(role, state, l) {
+  if (role === "reference") return resolveReferenceRoleLabel(state, l);
+  return l[role] || escape(role);
+}
 let nextRequest = 0;
 
 export function projectCatalogKey(state) {
@@ -67,7 +89,7 @@ function summarizeCatalogRows(rows, state, l) {
   const primaryRow = rows.find(row => row.role === "primary");
   const auxCount = rows.filter(row => row.role !== "reference" && row.role !== "primary").length;
   if (refRow?.statistics?.totalLengthBp != null) {
-    parts.push(`${l.reference} ${formatLengthText(refRow.statistics.totalLengthBp, state)}`);
+    parts.push(`${roleLabel("reference", state, l)} ${formatLengthText(refRow.statistics.totalLengthBp, state)}`);
   }
   if (primaryRow?.statistics?.totalLengthBp != null) {
     const n50 = primaryRow.statistics.n50 != null ? ` (N50 ${formatLengthText(primaryRow.statistics.n50, state)})` : "";
@@ -86,7 +108,7 @@ function renderDetails(row, catalog, state) {
   const paths = row.locations || [];
   return `<dialog class="project-catalog-dialog" data-catalog-dialog aria-labelledby="catalog-dialog-title" aria-modal="true" tabindex="-1">
     <header class="project-catalog-dialog-head"><h3 id="catalog-dialog-title">${l.details}</h3>
-      <span class="project-dataset-role" data-dataset-role="${escape(row.role)}">${l[row.role] || escape(row.role)}</span>
+      <span class="project-dataset-role" data-dataset-role="${escape(row.role)}">${roleLabel(row.role, state, l)}</span>
       <button type="button" data-catalog-close class="button project-icon-button" aria-label="${l.close}" ${busy}>${projectIcon("close")}</button></header>
     <form data-catalog-form class="project-dataset-editor">
       <div class="project-dataset-editor-body">
@@ -135,7 +157,7 @@ function renderTable(rows, title, catalog, state) {
           ? escape(row.note)
           : `<span class="project-dataset-note-dash" aria-hidden="true">—</span><span class="project-dataset-note-placeholder">${escape(l.emptyNote)}</span>`;
         return `<tr data-catalog-object="${escape(key)}">
-          <td><span class="project-dataset-role" data-dataset-role="${escape(row.role)}">${l[row.role] || escape(row.role)}</span></td>
+          <td><span class="project-dataset-role" data-dataset-role="${escape(row.role)}">${roleLabel(row.role, state, l)}</span></td>
           <th scope="row"><span class="project-dataset-name">${escape(row.displayName)}</span>${row.derived && row.role !== "derived" ? `<small class="muted">${l.includesDerived}</small>` : ""}</th>
           <td class="numeric">${number(stats.sequenceCount, state)}</td><td class="numeric">${length(stats.totalLengthBp, state)}</td>
           <td class="numeric">${length(stats.n50, state)}</td><td class="numeric">${length(stats.n90, state)}</td>

@@ -8,6 +8,7 @@ async function listProjectInitializerOptionsTauri({ workspaceRoot }) {
   });
   return {
     workspaceRoot,
+    packageSummary: result.packageSummary,
     packageMetadata: result.packageMetadata || {
       packageMode: "fast",
       sequenceLayout: "partitioned",
@@ -33,6 +34,7 @@ async function openWorkspaceTauri({ workspaceRoot }) {
   reconcileWorkspaceHistory(canonical, result.workspaceAliases || []);
   return {
     workspaceRoot: canonical,
+    packageSummary: result.packageSummary,
     packageMetadata: result.packageMetadata || {
       packageMode: "fast",
       sequenceLayout: "partitioned",

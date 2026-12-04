@@ -309,6 +309,10 @@ pub(super) fn validate(
 }
 pub(super) fn load(db: &Path) -> Result<Option<Value>> {
     let conn = open_workspace_db(db)?;
+    load_with_connection(&conn)
+}
+
+pub(super) fn load_with_connection(conn: &Connection) -> Result<Option<Value>> {
     let (schema, raw): (String, Option<String>) = conn.query_row(
         "SELECT schema_version,backbone_json FROM grt_package LEFT JOIN grt_backbone_axes ON package_id=id WHERE id=1",
         [],

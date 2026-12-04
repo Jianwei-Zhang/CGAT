@@ -31,7 +31,6 @@ use gpm_next_backend::exporter::{
 use gpm_next_backend::grt_package::{
     GrtLockedRecipe,
     initialize_grt_project_with_options as backend_initialize_grt_project_with_options,
-    load_grt_locked_recipe as backend_load_grt_locked_recipe,
     load_grt_project_view_for_project as backend_load_grt_project_view,
 };
 use gpm_next_backend::importer::{
@@ -384,7 +383,6 @@ fn read_initializer_options(workspace_root: &str, strict_existing: bool) -> Resu
         project_db_path(workspace_root)
     };
     let options = backend_list_initializer_options(&project_db)?;
-    let grt_recipe = backend_load_grt_locked_recipe(&project_db)?;
     let references = options
         .references
         .into_iter()
@@ -429,7 +427,8 @@ fn read_initializer_options(workspace_root: &str, strict_existing: bool) -> Resu
     Ok(json!({
         "workspaceRoot": workspace_root,
         "packageMetadata": package_metadata,
-        "grtRecipe": map_grt_recipe(&grt_recipe),
+        "grtRecipe": options.grt_recipe.as_ref().map(map_grt_recipe),
+        "packageSummary": options.package_summary,
         "references": references,
         "datasets": datasets,
         "existingProjects": existing_projects

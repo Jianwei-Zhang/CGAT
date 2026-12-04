@@ -585,9 +585,15 @@
 .project-detail-overview { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 6px 24px; padding-bottom: 16px; }
 .project-identity { min-width: 0; }
 .project-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 18px; }
-.project-heading-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; font-size: var(--font-small); font-weight: 400; }
+.project-heading-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; font-size: var(--font-small); font-weight: 400; }
 .project-qc-tag { padding: 3px 8px; border: 1px solid var(--border-subtle, #dbe3ec); border-radius: 999px; color: var(--text-muted, #64748b); white-space: nowrap; background: var(--surface-subtle, #f8fafc); }
 .project-qc-tag.is-enabled { color: var(--theme-green-ink, #166534); border-color: var(--theme-green-line, #bbf7d0); background: var(--theme-green-surface, #f0fdf4); }
+.project-package-tag { padding: 3px 8px; border: 1px solid var(--border-subtle, #dbe3ec); border-radius: 999px; color: var(--text-secondary, #475569); white-space: nowrap; background: var(--surface-subtle, #f8fafc); }
+.project-package-tag.is-delivery-full { color: var(--theme-blue-ink, #1d4ed8); border-color: var(--theme-blue-line, #bfdbfe); background: var(--theme-blue-surface, #eff6ff); }
+.project-package-tag.is-delivery-light { color: var(--theme-purple-ink, #6d28d9); border-color: var(--theme-purple-line, #ddd6fe); background: var(--theme-purple-surface, #f5f3ff); }
+.project-package-tag.is-refinement { color: var(--theme-green-ink, #166534); border-color: var(--theme-green-line, #bbf7d0); background: var(--theme-green-surface, #f0fdf4); }
+.project-package-tag.is-lgz-only { color: var(--text-muted, #64748b); border-color: var(--border-subtle, #dbe3ec); background: var(--surface-subtle, #f8fafc); }
+.project-package-tag.is-warn { color: var(--theme-amber-ink, #92400e); border-color: var(--theme-amber-line, #fde68a); background: var(--theme-amber-surface, #fffbeb); }
 .project-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: var(--font-title); font-weight: 600; line-height: 1.35; }
 .project-title-row h2 { min-width: 0; margin: 0; font: inherit; overflow-wrap: anywhere; }
 .project-title-row .project-icon-button { margin-top: 1px; }

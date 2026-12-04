@@ -154,6 +154,7 @@ async function listProjectInitializerOptions(payload) {
     }
   }
 
+  const recipe = parseJsonLine(output.stdout, "grt_recipe_json");
   const names = output.stdout.includes("catalog_names_json=") ? parseJsonLine(output.stdout, "catalog_names_json") : {};
   for (const [rows, entries, idKey] of [[datasets, names.datasets, "datasetId"], [references, names.references, "referenceGenomeId"]]) {
     for (const row of rows) {
@@ -164,7 +165,8 @@ async function listProjectInitializerOptions(payload) {
   return {
     workspaceRoot,
     packageMetadata: parseJsonLine(output.stdout, "package_metadata_json"),
-    grtRecipe: mapGrtRecipeToApi(parseJsonLine(output.stdout, "grt_recipe_json")),
+    packageSummary: parseJsonLine(output.stdout, "package_summary_json"),
+    grtRecipe: recipe ? mapGrtRecipeToApi(recipe) : null,
     references,
     datasets,
     existingProjects,

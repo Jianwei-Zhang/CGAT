@@ -47,6 +47,9 @@ const COPY = {
     autoPatchImported: "已导入自动精修结果，本次按闭合与工具优先级采用 {n} 个 Gap。",
     autoPatchImportedV2: "已导入统一自动精修结果（Gap + Telomere），本次按优先级采用 {n} 个位点。",
     projectAdoptions: "项目采用过 {n} 个 Gap",
+    projectAdoptionsGap: "项目采用过 {n} 个 Gap",
+    projectAdoptionsTel: "项目采用过 {n} 个端粒",
+    projectAdoptionsLoci: "项目采用过 {n} 个位点",
     autoPatchHydrated: "已补齐已导入工具的来源序列，现有组装未变。",
     autoPatchDuplicate: "这些自动精修结果已在项目中，未重复导入。",
     unifiedScopesTitle: "统一精修选择（Gap + Telomere）",
@@ -124,6 +127,9 @@ const COPY = {
     autoPatchImported: "Automatic results imported; {n} gap closures adopted in this import.",
     autoPatchImportedV2: "Unified automatic results imported (Gap + Telomere); {n} locus edit(s) adopted in this import.",
     projectAdoptions: "{n} gaps adopted by project",
+    projectAdoptionsGap: "{n} gaps adopted by project",
+    projectAdoptionsTel: "{n} telomeres adopted by project",
+    projectAdoptionsLoci: "{n} loci adopted by project",
     autoPatchHydrated: "Added missing sequences for existing tool results. The assembly is unchanged.",
     autoPatchDuplicate: "These automatic results are already in this project.",
     unifiedScopesTitle: "Unified Refinement Selection (Gap + Telomere)",
@@ -302,6 +308,9 @@ function resolveRefinementScopes(state) {
 
 function formatToolLabel(tool, kindOrFamily = "gap") {
   const normalized = normalizeString(tool).toLowerCase();
+  if (normalized === "telseeker") {
+    return MANUAL_REFINEMENT_TEL_TOOL_LABELS.degap;
+  }
   const family = normalizeString(kindOrFamily).toLowerCase();
   if (family === "tel" || family === "tel_left" || family === "tel_right") {
     return MANUAL_REFINEMENT_TEL_TOOL_LABELS[normalized] || MANUAL_REFINEMENT_TOOL_LABELS[normalized] || normalizeString(tool);
@@ -917,7 +926,80 @@ function renderChromosomesCell(chromosomes) {
   return `<span class="project-refinement-chr-list is-truncated" data-app-tooltip="${escapeAttr(fullText)}">${escapeHtml(compactText)}</span>`;
 }
 
-function buildRefinementOverviewGroups({ auto, manual }, copy) {
+const GAP_ONLY_AUTO_TOOLS = new Set(["tgsgapcloser", "quartet", "lrgapcloser", "gapfiller"]);
+const TEL_ONLY_AUTO_TOOLS = new Set(["teloclip", "telocomp", "telseeker"]);
+
+function resolveAutoEffectAdoptionScope(effect, { refinementScopes = null, packageSummary = null } = {}) {
+  const explicitFamily = normalizeString(
+    effect?.family
+    ?? effect?.kind
+    ?? effect?.scope
+    ?? effect?.locusFamily
+    ?? effect?.locus_family
+    ?? effect?.targetKind
+    ?? effect?.target_kind,
+  ).toLowerCase();
+  if (explicitFamily === "gap" || explicitFamily === "gaps") return "gap";
+  if (explicitFamily === "tel" || explicitFamily === "telomere" || explicitFamily === "telomeres"
+    || explicitFamily === "tel_left" || explicitFamily === "tel_right") {
+    return "tel";
+  }
+  if (explicitFamily === "mixed" || explicitFamily === "unified" || explicitFamily === "both"
+    || explicitFamily === "all" || explicitFamily === "loci" || explicitFamily === "gap_tel"
+    || explicitFamily === "gap+tel") {
+    return "mixed";
+  }
+
+  if (normalizeNonNegativeIntOrNull(effect?.project_adopted_loci ?? effect?.projectAdoptedLoci) !== null) {
+    return "mixed";
+  }
+  if (normalizeNonNegativeIntOrNull(effect?.project_adopted_telomeres ?? effect?.projectAdoptedTelomeres) !== null
+    && normalizeNonNegativeIntOrNull(effect?.project_adopted_gaps ?? effect?.projectAdoptedGaps) === null) {
+    return "tel";
+  }
+
+  const toolKey = normalizeString(effect?.tool).toLowerCase();
+  if (GAP_ONLY_AUTO_TOOLS.has(toolKey)) return "gap";
+  if (TEL_ONLY_AUTO_TOOLS.has(toolKey)) return "tel";
+
+  const autoScope = (Array.isArray(refinementScopes?.scopes) ? refinementScopes.scopes : [])
+    .find((scope) => scope?.kind === "auto" || scope?.scopeId === "auto") || null;
+  if (autoScope) {
+    const hasToolInGap = (Array.isArray(autoScope.tools?.gap) && autoScope.tools.gap.some((item) => normalizeString(item?.tool).toLowerCase() === toolKey))
+      || (Array.isArray(autoScope.loci) && autoScope.loci.some((locus) => locus?.family === "gap"
+        && Array.isArray(locus.candidates)
+        && locus.candidates.some((cand) => normalizeString(cand?.tool).toLowerCase() === toolKey)));
+    const hasToolInTel = (Array.isArray(autoScope.tools?.tel) && autoScope.tools.tel.some((item) => normalizeString(item?.tool).toLowerCase() === toolKey))
+      || (Array.isArray(autoScope.loci) && autoScope.loci.some((locus) => locus?.family === "tel"
+        && Array.isArray(locus.candidates)
+        && locus.candidates.some((cand) => normalizeString(cand?.tool).toLowerCase() === toolKey)));
+    if (hasToolInGap && hasToolInTel) return "mixed";
+    if (hasToolInTel) return "tel";
+    if (hasToolInGap) return "gap";
+  }
+
+  const refSummary = packageSummary?.refinement;
+  if (refSummary && typeof refSummary === "object") {
+    const hasGap = Boolean(refSummary.hasGapAuto);
+    const hasTel = Boolean(refSummary.hasTelAuto);
+    if (hasGap && hasTel) return "mixed";
+    if (hasTel && !hasGap) return "tel";
+    if (hasGap && !hasTel) return "gap";
+  }
+
+  return "gap";
+}
+
+function formatProjectAdoptionLabel(row, copy) {
+  const template = row?.adoptionScope === "tel"
+    ? copy.projectAdoptionsTel
+    : row?.adoptionScope === "mixed"
+      ? copy.projectAdoptionsLoci
+      : copy.projectAdoptionsGap;
+  return fmt(template, { n: row.adopted });
+}
+
+function buildRefinementOverviewGroups({ auto, manual }, copy, context = {}) {
   const groups = [];
   const autoChrByTool = new Map();
   for (const segment of auto.segments) {
@@ -935,7 +1017,15 @@ function buildRefinementOverviewGroups({ auto, manual }, copy) {
     const filled = normalizeNonNegativeIntOrNull(effect.closed);
     const id = effect.version_id ?? effect.versionId;
     const version = /^[a-f0-9]{64}$/.test(id || "") ? { id, tool: effect.tool } : null;
-    const adopted = normalizeNonNegativeIntOrNull(effect.project_adopted_gaps ?? effect.projectAdoptedGaps);
+    const adopted = normalizeNonNegativeIntOrNull(
+      effect.project_adopted_loci
+      ?? effect.projectAdoptedLoci
+      ?? effect.project_adopted_telomeres
+      ?? effect.projectAdoptedTelomeres
+      ?? effect.project_adopted_gaps
+      ?? effect.projectAdoptedGaps,
+    );
+    const adoptionScope = resolveAutoEffectAdoptionScope(effect, context);
     const explicitTotal = normalizeNonNegativeIntOrNull(effect.original_gaps ?? effect.originalGaps);
     const summedTotal = [effect.closed, effect.partial, effect.unfilled, effect.rejected]
       .every((v) => normalizeNonNegativeIntOrNull(v) !== null)
@@ -954,8 +1044,8 @@ function buildRefinementOverviewGroups({ auto, manual }, copy) {
           ? auto.chromosomes
           : []));
     autoRows.push({
-      tool: formatToolLabel(effect.tool) + (version && auto.effects.filter((e) => e.tool === effect.tool).length > 1 ? ` · ${id.slice(0, 8)}` : ""),
-      version, adopted,
+      tool: formatToolLabel(effect.tool, adoptionScope === "tel" ? "tel" : "gap") + (version && auto.effects.filter((e) => e.tool === effect.tool).length > 1 ? ` · ${id.slice(0, 8)}` : ""),
+      version, adopted, adoptionScope,
       filled,
       total,
       chromosomes,
@@ -1546,7 +1636,10 @@ export function renderProjectRefinementCard(state) {
   const busy = Boolean(state?.importer?.inFlight || state?.initializer?.autoPipelineRunning || inFlightForCurrentProject);
   const expandedBatchKey = normalizeString(ui.expandedBatchKey);
 
-  const groups = buildRefinementOverviewGroups(model, copy);
+  const groups = buildRefinementOverviewGroups(model, copy, {
+    refinementScopes,
+    packageSummary: state?.initializer?.packageSummary || null,
+  });
   const rowCount = groups.reduce((sum, group) => sum + group.rows.length, 0);
   const displayCount = rowCount || scopeCount;
   const formattedRowCount = displayCount.toLocaleString(state?.locale === "en" ? "en-US" : "zh-CN");
@@ -1610,7 +1703,7 @@ export function renderProjectRefinementCard(state) {
     const toolRowsHtml = group.rows.map((row, idx) => `<tr class="project-refinement-row${idx === 0 ? " is-group-start" : ""}">
       ${idx === 0 ? groupHeaderCell : ""}
       <th scope="row" class="project-refinement-tool-cell">${escapeHtml(row.tool)}</th>
-      <td class="project-refinement-ratio-cell numeric">${renderRatioCell(row)}${row.adopted != null ? `<small>${escapeHtml(fmt(copy.projectAdoptions, {n: row.adopted}))}</small>` : ""}</td>
+      <td class="project-refinement-ratio-cell numeric">${renderRatioCell(row)}${row.adopted != null ? `<small>${escapeHtml(formatProjectAdoptionLabel(row, copy))}</small>` : ""}</td>
       <td class="project-refinement-chr-cell">${renderChromosomesCell(row.chromosomes)}</td>
       ${group.kind === "auto" ? `<td class="project-refinement-action-cell">${toolPreviewButton(row, ui, copy)}</td>` : (idx === 0 ? actionCell : "")}
     </tr>`).join("");

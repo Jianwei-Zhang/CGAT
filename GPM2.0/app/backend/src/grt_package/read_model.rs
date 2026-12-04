@@ -2,6 +2,10 @@ use super::*;
 
 pub fn load_grt_locked_recipe(project_db_path: &Path) -> Result<GrtLockedRecipe> {
     let conn = open_workspace_db(project_db_path)?;
+    optional_locked_recipe(&conn)?.context("LGZ package recipe is not available")
+}
+
+pub(crate) fn optional_locked_recipe(conn: &Connection) -> Result<Option<GrtLockedRecipe>> {
     conn.query_row(
         "SELECT workflow, schema_version, final_path_schema_version, recipe_id, primary_dataset,
                 support_datasets_json, reads_qc_enabled, donor_set_id, tel_donor_set_id,
@@ -32,8 +36,7 @@ pub fn load_grt_locked_recipe(project_db_path: &Path) -> Result<GrtLockedRecipe>
     )
     .optional()
     .context("failed to query locked LGZ recipe")?
-    .ok_or_else(|| anyhow!("LGZ package recipe is not available"))
-    .and_then(|row| {
+    .map(|row| {
         Ok(GrtLockedRecipe {
             workflow: row.0,
             backbone_mode: row.13, reference_mode: row.14,
@@ -52,6 +55,7 @@ pub fn load_grt_locked_recipe(project_db_path: &Path) -> Result<GrtLockedRecipe>
             q4_artifact_sha256: row.12,
         })
     })
+    .transpose()
 }
 
 pub fn load_grt_final_path(project_db_path: &Path) -> Result<Value> {

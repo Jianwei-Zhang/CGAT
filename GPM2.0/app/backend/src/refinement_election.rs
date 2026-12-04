@@ -2381,6 +2381,24 @@ pub(crate) fn record_manual_scope_v3(
     Ok(())
 }
 
+/// The same active-candidate / physical-slot test used for export readiness. Count
+/// a missing object only once even when several applied candidates reference it.
+pub(crate) fn missing_applied_objects(conn: &Connection, project: i64) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT c.source_sha FROM project_ref_scope s
+         JOIN ref_candidate c ON c.generation=s.generation
+         JOIN project_ref_slot slot ON slot.project_id=s.project_id
+           AND slot.physical_slot=c.family || ':' || c.locus_key AND slot.candidate_id=c.candidate_id
+         WHERE s.project_id=?1 AND s.active=1 AND c.source_sha IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM project_ref_hydrated h
+                           WHERE h.project_id=s.project_id AND h.object_sha=c.source_sha)
+         ORDER BY c.source_sha",
+    )?;
+    Ok(stmt
+        .query_map([project], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 /// Bounded read-only view of all unified refinement scopes (auto + manual), masks,
 /// candidates, active slots, hydration status, and export readiness for one project.
 pub fn list_project_refinement_scopes(workspace: &Path, project_id: i64) -> Result<Value> {
@@ -2397,7 +2415,7 @@ pub fn list_project_refinement_scopes(workspace: &Path, project_id: i64) -> Resu
          ORDER BY CASE WHEN s.scope_id = 'auto' THEN 0 ELSE 1 END, s.scope_id, s.active DESC, s.created_at DESC",
     )?;
     let mut scopes_by_id: BTreeMap<String, Value> = BTreeMap::new();
-    let mut all_missing_bytes: BTreeSet<String> = BTreeSet::new();
+    let all_missing_bytes = missing_applied_objects(&conn, project_id)?;
     for row in scope_stmt.query_map([project_id], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -2462,12 +2480,6 @@ pub fn list_project_refinement_scopes(workspace: &Path, project_id: i64) -> Resu
                 let slot_state = slots.get(&physical_slot);
                 let applied = slot_state.and_then(|s| s.candidate_id.as_deref())
                     == Some(c.candidate_id.as_str());
-                if applied
-                    && !is_hydrated
-                    && let Some(sha) = &c.source_sha
-                {
-                    all_missing_bytes.insert(sha.clone());
-                }
                 loci_map
                     .entry((c.chr.clone(), c.family.clone(), physical_slot))
                     .or_default()
@@ -2585,7 +2597,7 @@ pub fn list_project_refinement_scopes(workspace: &Path, project_id: i64) -> Resu
         "hydration": {
             "preview": true,
             "patchBytesAvailable": patch_bytes_available,
-            "missingSequenceObjects": all_missing_bytes.into_iter().collect::<Vec<_>>(),
+            "missingSequenceObjects": all_missing_bytes,
         }
     }))
 }

@@ -9,6 +9,8 @@ use crate::db::open_workspace_db;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectInitializerOptions {
+    pub package_summary: serde_json::Value,
+    pub grt_recipe: Option<crate::grt_package::GrtLockedRecipe>,
     pub package_metadata: PackageMetadataOption,
     pub references: Vec<ReferenceOption>,
     pub datasets: Vec<DatasetOption>,
@@ -181,7 +183,17 @@ pub fn list_initializer_options_with_connection(
 ) -> Result<ProjectInitializerOptions> {
     let package_metadata = load_workspace_package_metadata(conn)?;
     let datasets = list_dataset_options(conn)?;
+    let existing_projects = list_existing_projects(conn)?;
+    let grt_recipe = crate::grt_package::optional_locked_recipe(conn)?;
+    let package_summary = crate::grt_package::package_summary::load(
+        conn,
+        &package_metadata.package_mode,
+        grt_recipe.as_ref(),
+        existing_projects.first().map(|p| p.id),
+    )?;
     Ok(ProjectInitializerOptions {
+        package_summary,
+        grt_recipe,
         package_metadata: PackageMetadataOption {
             package_mode: package_metadata.package_mode,
             sequence_layout: package_metadata.sequence_layout,
@@ -193,7 +205,7 @@ pub fn list_initializer_options_with_connection(
         },
         references: list_reference_options(conn)?,
         datasets,
-        existing_projects: list_existing_projects(conn)?,
+        existing_projects,
     })
 }
 

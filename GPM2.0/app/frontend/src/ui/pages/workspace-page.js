@@ -15,6 +15,7 @@ import { normalizeFinalPathByChr } from "./assembly/final-path-state.js";
 import { projectLabels } from "./projects-view.js";
 import { projectIcon } from "./project-icons.js";
 import { defaultProjectName } from "../../services/project-session.js";
+import { projectBackbone } from "../../services/backbone-entry.js";
 import { renderProjectCatalog, bindProjectCatalog } from "./project-catalog-view.js";
 import { renderProjectRefinementCard, bindProjectRefinementCard } from "./project-refinement-view.js";
 
@@ -276,11 +277,205 @@ export function bindWorkspacePage(host, store) {
   });
 }
 
+function resolveScopedProjectExportForHeader(state) {
+  const pe = state?.projectExport;
+  const projectId = Number(state?.session?.projectId || 0);
+  if (!pe || Number(pe.projectId || 0) !== projectId) return null;
+  const ws = String(state?.session?.workspacePath || "").trim();
+  if (pe.workspacePath && ws && String(pe.workspacePath).trim() !== ws) return null;
+  return pe;
+}
+
+const TEL_ONLY_AUTO_TOOLS = new Set(["teloclip", "telocomp", "telseeker"]);
+
+function resolveEffectivePackageSummary(initializer, state) {
+  const explicit = initializer?.packageSummary && typeof initializer.packageSummary === "object"
+    ? initializer.packageSummary
+    : null;
+  const packageMetadata = initializer?.packageMetadata;
+  const grtRecipe = initializer?.grtRecipe;
+  const backbone = projectBackbone(state);
+  const scopedExport = resolveScopedProjectExportForHeader(state);
+  const refinementScopes = scopedExport?.refinementScopes && typeof scopedExport.refinementScopes === "object"
+    ? scopedExport.refinementScopes
+    : null;
+  const autoScope = (Array.isArray(refinementScopes?.scopes) ? refinementScopes.scopes : [])
+    .find((scope) => scope?.kind === "auto" || scope?.scopeId === "auto") || null;
+
+  let packageKind = explicit?.packageKind ?? null;
+  if (!packageKind) {
+    const rawMode = String(packageMetadata?.packageMode || "").trim().toLowerCase();
+    if (rawMode === "full") packageKind = "full";
+    else if (rawMode === "light" || rawMode === "no_fasta") packageKind = "light";
+    else if (refinementScopes?.hydration?.patchBytesAvailable === false || refinementScopes?.hydration?.preview === true) {
+      packageKind = "light";
+    }
+  }
+
+  let entryMode = explicit?.entryMode ?? null;
+  if (!entryMode) {
+    const entry = backbone?.entry;
+    if (entry?.backbone_mode === "user_supplied") {
+      entryMode = entry.entry_mode === "C" ? "backbone_direct" : "backbone_lgz";
+    } else if (entry?.backbone_mode === "de_novo") {
+      entryMode = "reference_lgz";
+    } else if (String(grtRecipe?.backboneMode || grtRecipe?.backbone_mode || "").trim() === "user_supplied") {
+      entryMode = "backbone_lgz";
+    }
+  }
+
+  let lgzExecuted = typeof explicit?.lgzExecuted === "boolean" ? explicit.lgzExecuted : null;
+  if (lgzExecuted === null) {
+    if (entryMode === "reference_lgz" || entryMode === "backbone_lgz") lgzExecuted = true;
+    else if (entryMode === "backbone_direct" || entryMode === "manual") lgzExecuted = false;
+  }
+
+  const readsQcEnabled = typeof explicit?.readsQcEnabled === "boolean"
+    ? explicit.readsQcEnabled
+    : grtRecipe?.readsQcEnabled === true;
+
+  const explicitRef = explicit?.refinement && typeof explicit.refinement === "object"
+    ? explicit.refinement
+    : null;
+  const scopeHasGapAuto = Boolean(
+    (autoScope?.tools?.gap?.length || 0) > 0
+    || (autoScope?.counts?.gap?.scheduled || 0) > 0
+    || (autoScope?.counts?.gap?.admitted || 0) > 0
+    || (autoScope?.counts?.gap?.applied || 0) > 0,
+  );
+  const scopeHasTelAuto = Boolean(
+    (autoScope?.tools?.tel?.length || 0) > 0
+    || (autoScope?.counts?.tel?.scheduled || 0) > 0
+    || (autoScope?.counts?.tel?.admitted || 0) > 0
+    || (autoScope?.counts?.tel?.applied || 0) > 0,
+  );
+
+  let effectsHasGap = false;
+  let effectsHasTel = false;
+  if (!explicitRef && !autoScope) {
+    const effects = scopedExport?.grtProjectView?.autoRefinementEffects
+      || state?.assembly?.grtProjectView?.autoRefinementEffects
+      || [];
+    if (Array.isArray(effects) && effects.length > 0) {
+      for (const eff of effects) {
+        const family = String(eff?.family || eff?.kind || "").trim().toLowerCase();
+        const toolKey = String(eff?.tool || "").trim().toLowerCase();
+        if (family === "tel" || family === "telomere" || TEL_ONLY_AUTO_TOOLS.has(toolKey)) {
+          effectsHasTel = true;
+        } else if (family === "mixed" || family === "unified" || family === "loci") {
+          effectsHasGap = true;
+          effectsHasTel = true;
+        } else {
+          effectsHasGap = true;
+        }
+      }
+    }
+  }
+
+  const hasGapAuto = explicitRef?.hasGapAuto !== undefined
+    ? Boolean(explicitRef.hasGapAuto)
+    : (scopeHasGapAuto || effectsHasGap);
+  const hasTelAuto = explicitRef?.hasTelAuto !== undefined
+    ? Boolean(explicitRef.hasTelAuto)
+    : (scopeHasTelAuto || effectsHasTel);
+  const hasAuto = explicitRef?.hasAuto !== undefined
+    ? Boolean(explicitRef.hasAuto || hasGapAuto || hasTelAuto)
+    : (hasGapAuto || hasTelAuto);
+
+  let needsSequenceHydration = false;
+  let missingSequenceCount = 0;
+  if (refinementScopes?.hydration && typeof refinementScopes.hydration === "object") {
+    missingSequenceCount = Array.isArray(refinementScopes.hydration.missingSequenceObjects)
+      ? refinementScopes.hydration.missingSequenceObjects.length
+      : 0;
+    needsSequenceHydration = refinementScopes.hydration.patchBytesAvailable === false || missingSequenceCount > 0;
+  } else if (explicitRef) {
+    missingSequenceCount = Math.max(0, Math.trunc(Number(explicitRef.missingSequenceCount || 0) || 0));
+    needsSequenceHydration = Boolean(explicitRef.needsSequenceHydration);
+  }
+
+  return {
+    hasExplicitSummary: Boolean(explicit),
+    packageKind,
+    entryMode,
+    lgzExecuted,
+    readsQcEnabled,
+    refinement: {
+      hasAuto,
+      hasGapAuto,
+      hasTelAuto,
+      needsSequenceHydration,
+      missingSequenceCount,
+    },
+  };
+}
+
 function renderProjectHeaderMetadata(initializer, state) {
-  if (initializer.grtRecipe?.readsQcEnabled !== true) return "";
-  const messages = getMessages(state, "workspace");
+  const summary = resolveEffectivePackageSummary(initializer, state);
+  const en = state?.locale === "en";
+  const badges = [];
+
+  if (summary.packageKind === "full") {
+    const tooltip = en ? "Full sequences included" : "含完整序列";
+    badges.push(`<span class="project-package-tag is-delivery-full" data-package-badge="delivery" data-app-tooltip="${escapeAttr(tooltip)}">Full</span>`);
+  } else if (summary.packageKind === "light") {
+    const missing = summary.refinement.needsSequenceHydration && summary.refinement.missingSequenceCount > 0
+      ? summary.refinement.missingSequenceCount
+      : 0;
+    const tooltip = missing > 0
+      ? (en
+        ? `Light preview package without sequence bytes (${missing} sequence object(s) missing)`
+        : `轻量预览包，不含原始序列（尚缺 ${missing} 个序列对象）`)
+      : (en ? "Light preview package without sequence bytes" : "轻量预览包，不含原始序列");
+    badges.push(`<span class="project-package-tag is-delivery-light" data-package-badge="delivery" data-app-tooltip="${escapeAttr(tooltip)}">Light</span>`);
+  }
+
+  if (summary.entryMode === "reference_lgz") {
+    badges.push(`<span class="project-package-tag is-entry-mode" data-package-badge="entry">${en ? "Reference-guided · LGZ" : "参考引导 · LGZ"}</span>`);
+  } else if (summary.entryMode === "backbone_lgz") {
+    badges.push(`<span class="project-package-tag is-entry-mode" data-package-badge="entry">${en ? "User backbone · LGZ" : "自备骨架 · LGZ"}</span>`);
+  } else if (summary.entryMode === "backbone_direct") {
+    badges.push(`<span class="project-package-tag is-entry-mode is-direct" data-package-badge="entry">${en ? "Direct backbone (no LGZ)" : "自备骨架直通（未运行 LGZ）"}</span>`);
+  } else if (summary.entryMode === "manual" && summary.hasExplicitSummary) {
+    badges.push(`<span class="project-package-tag is-entry-mode is-manual" data-package-badge="entry">${en ? "Local assembly" : "本地组装"}</span>`);
+  }
+
+  const isServerPackage = summary.packageKind === "full"
+    || summary.packageKind === "light"
+    || summary.entryMode === "reference_lgz"
+    || summary.entryMode === "backbone_lgz"
+    || summary.entryMode === "backbone_direct";
+
+  if (isServerPackage) {
+    const { hasAuto, hasGapAuto, hasTelAuto } = summary.refinement;
+    if (hasGapAuto && hasTelAuto) {
+      badges.push(`<span class="project-package-tag is-refinement" data-package-badge="refinement">${en ? "Auto refinement · Gap + Tel" : "自动精修 · Gap + Tel"}</span>`);
+    } else if (hasGapAuto) {
+      badges.push(`<span class="project-package-tag is-refinement" data-package-badge="refinement">${en ? "Auto refinement · Gap" : "自动精修 · Gap"}</span>`);
+    } else if (hasTelAuto) {
+      badges.push(`<span class="project-package-tag is-refinement" data-package-badge="refinement">${en ? "Auto refinement · Tel" : "自动精修 · Tel"}</span>`);
+    } else if (!hasAuto && summary.lgzExecuted === true) {
+      badges.push(`<span class="project-package-tag is-refinement is-lgz-only" data-package-badge="refinement">LGZ-only</span>`);
+    }
+  }
+
+  if (summary.refinement.needsSequenceHydration && summary.refinement.missingSequenceCount > 0) {
+    const count = summary.refinement.missingSequenceCount;
+    const label = en ? `Hydration needed (${count})` : `待补齐序列 (${count})`;
+    const tooltip = en
+      ? "Import the matching .auto.patch.zip to hydrate missing sequences"
+      : "导入匹配的 .auto.patch.zip 以补齐缺失序列";
+    badges.push(`<span class="project-package-tag is-warn" data-package-badge="hydration" data-app-tooltip="${escapeAttr(tooltip)}">${escapeHtml(label)}</span>`);
+  }
+
+  if (summary.readsQcEnabled) {
+    const messages = getMessages(state, "workspace");
+    badges.push(`<span class="project-qc-tag is-enabled">${messages.cards.readsQc} · ${messages.cards.enabled}</span>`);
+  }
+
+  if (!badges.length) return "";
   return `<div class="project-heading-meta">
-    <span class="project-qc-tag is-enabled">${messages.cards.readsQc} · ${messages.cards.enabled}</span>
+    ${badges.join("")}
   </div>`;
 }
 
@@ -703,6 +898,9 @@ async function runAutoPipelineBeforeAssembly(host, store, project) {
         ...store.getState().initializer,
         packageMetadata: normalizePackageMetadata(latestOptions.packageMetadata),
         grtRecipe: latestOptions.grtRecipe || store.getState().initializer.grtRecipe,
+        packageSummary: latestOptions.packageSummary !== undefined
+          ? latestOptions.packageSummary
+          : (store.getState().initializer.packageSummary ?? null),
         existingProjects: refreshedProjects,
       },
     });
