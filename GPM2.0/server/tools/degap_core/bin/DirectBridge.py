@@ -9,6 +9,7 @@ import hashlib
 import re
 import subprocess
 from collections import Counter, defaultdict
+from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -20,6 +21,7 @@ REPEAT_COSINE_FLOOR = 0.85
 # Cap minimap2 mid_occ on short (50 kb) wings so pure-satellite flanks cannot
 # escalate quantile(1-f) to the default 500 ceiling and livelock chaining.
 WING_MINIMIZER_BOUNDS = "40,50"
+_CIGAR_RE = re.compile(r"(\d+)([=XID])")
 
 
 def homologous_overlap(left_seq, right_seq, *, k=21, min_identity=0.94, min_span_frac=0.80):
@@ -187,6 +189,55 @@ def _has_unique_region(seq, window=1000):
     )
 
 
+@lru_cache(maxsize=256)
+def _wing_kmer_profile(wing, block=1000, k=5, top=10):
+    """Precompute memoized uniqueness flag and exact block-sum upper bounds for a wing.
+
+    Because the sum of any `top` k-mer counts across disjoint blocks is bounded
+    above by the sum of each block's own top-`top` counts (plus `k - 1` boundary
+    k-mers per block edge), any slice whose upper bound is < REPEAT_TOP_KMER_FRAC
+    is mathematically guaranteed to have exact _top_kmer_fraction < REPEAT_TOP_KMER_FRAC
+    without rescanning tens of thousands of 5-mers per alignment.
+    """
+    has_unique = _has_unique_region(wing, window=block)
+    if not has_unique:
+        return False, ()
+    prefix = [0]
+    n = len(wing)
+    for start in range(0, n - block + 1, block):
+        blk = wing[start : start + block]
+        counts = Counter(blk[i : i + k] for i in range(block - k + 1))
+        top_sum = sum(c for _, c in counts.most_common(top))
+        prefix.append(prefix[-1] + top_sum + (k - 1))
+    return True, tuple(prefix)
+
+
+def _wing_slice_is_repetitive(wing, ts, te, *, block=1000, k=5, top=10):
+    """Exact equivalent of _top_kmer_fraction(wing[ts:te]) >= REPEAT_TOP_KMER_FRAC and _has_unique_region(wing)."""
+    has_unique, prefix = _wing_kmer_profile(wing, block=block, k=k, top=top)
+    if not has_unique:
+        return False
+    span = te - ts
+    total = span - k + 1
+    if total <= 0:
+        return False
+    b0 = (ts + block - 1) // block
+    b1 = te // block
+    if b1 > b0 and b1 < len(prefix):
+        cap_left = b0 * block - ts
+        cap_right = te - b1 * block
+        upper = cap_left + (prefix[b1] - prefix[b0]) + cap_right + (k - 1)
+        if upper / total < REPEAT_TOP_KMER_FRAC:
+            return False
+    return _top_kmer_fraction(wing[ts:te], k=k, top=top) >= REPEAT_TOP_KMER_FRAC
+
+
+@lru_cache(maxsize=256)
+def _cached_terminal(wing, face_side):
+    from TandemTail import terminal
+    return terminal(wing, face_side)
+
+
 def _kmer_cosine(a, b, k=7):
     if len(a) < k or len(b) < k:
         return 0.0
@@ -242,16 +293,30 @@ def project(fields, query, wing, side, edge, platform):
     qlen, qs, qe = map(int, fields[1:4])
     strand = fields[4]
     tlen, ts, te, _, _, mq = map(int, fields[6:12])
-    cg = next((f[5:] for f in fields[12:] if f.startswith("cg:Z:")), "")
-    ops = [(int(n), op) for n, op in re.findall(r"(\d+)([=XID])", cg)]
     if (
-        not ops
-        or "".join(f"{n}{op}" for n, op in ops) != cg
-        or qlen != len(query)
+        qlen != len(query)
         or tlen != len(wing)
         or strand not in ("+", "-")
         or not 20 <= mq < 255
+        or min(qe - qs, te - ts) < 2000
     ):
+        return
+    a, b = (qs, qe) if strand == "+" else (qlen - qe, qlen - qs)
+    if side == "L":
+        clip = tlen - te
+        cut = b + clip
+        if cut > qlen:
+            return
+    else:
+        clip = ts
+        cut = a - clip
+        if cut < 0:
+            return
+    if clip > MAX_REPEAT_CLIP or (clip > edge and mq < 30):
+        return
+    cg = next((f[5:] for f in fields[12:] if f.startswith("cg:Z:")), "")
+    ops = [(int(n), op) for n, op in _CIGAR_RE.findall(cg)]
+    if not ops or "".join(f"{n}{op}" for n, op in ops) != cg:
         return
     if (
         sum(n for n, o in ops if o != "D") != qe - qs
@@ -261,11 +326,6 @@ def project(fields, query, wing, side, edge, platform):
     aligned = sum(n for n, o in ops if o in "=X")
     bases = sum(n for n, o in ops)
     if aligned < 2000:
-        return
-    if (
-        _top_kmer_fraction(wing[ts:te]) >= REPEAT_TOP_KMER_FRAC
-        and _has_unique_region(wing)
-    ):
         return
     floor = 0.90 if platform == "ont" else 0.95
     ident = sum(n for n, o in ops if o == "=") / bases
@@ -281,23 +341,16 @@ def project(fields, query, wing, side, edge, platform):
             break
     if matches < used * floor:
         return
+    if _wing_slice_is_repetitive(wing, ts, te):
+        return
 
     def subseq(x, y):
         return query[x:y] if strand == "+" else rc(query[qlen - y : qlen - x])
 
-    a, b = (qs, qe) if strand == "+" else (qlen - qe, qlen - qs)
     if side == "L":
-        clip = tlen - te
-        cut = b + clip
-        if cut > qlen:
-            return
         wing_tail = wing[te:]
         read_tail = subseq(b, cut)
     else:
-        clip = ts
-        cut = a - clip
-        if cut < 0:
-            return
         wing_tail = wing[:ts]
         read_tail = subseq(cut, a)
 
@@ -376,12 +429,27 @@ def _core_anchor(f, seq, wing, side, edge, platform, strict):
         and 0 <= ts < te <= tlen
     ):
         return None
+    left = side == "L"
+    tract = _cached_terminal(wing, "R" if left else "L")
+    length = tract["length"]
+    if strict and strict["clip_mode"] != "repeat_tail":
+        trim = 0
+    elif tract["status"] == "tract" and length:
+        trim = length
+    else:
+        return None
+    # A strict opposite-side anchor can align into its own repeat. Its qualifying
+    # placement is still measured on the inward non-tandem portion, not the repeat.
+    face = min(te, tlen - length) if left else max(ts, length)
+    lo, hi = (face - 3000, face) if left else (face, face + 3000)
+    if lo < ts or hi > te or (trim and face != (tlen - trim if left else trim)):
+        return None
     query = seq if strand == "+" else rc(seq)
     q, stop = (qs, qe) if strand == "+" else (qlen - qe, qlen - qs)
     t = ts
     path = []
     cigar = next((str(v)[5:] for v in f[12:] if str(v).startswith("cg:Z:")), "")
-    for n, op in re.findall(r"(\d+)([=XID])", cigar):
+    for n, op in _CIGAR_RE.findall(cigar):
         n = int(n)
         dq = n if op != "D" else 0
         dt = n if op != "I" else 0
@@ -395,21 +463,6 @@ def _core_anchor(f, seq, wing, side, edge, platform, strict):
         t += dt
         q += dq
     if not path or "".join(str(n) + op for _, _, n, op in path) != cigar or (t, q) != (te, stop):
-        return None
-    left = side == "L"
-    tract = terminal(wing, "R" if left else "L")
-    length = tract["length"]
-    if strict and strict["clip_mode"] != "repeat_tail":
-        trim = 0
-    elif tract["status"] == "tract" and length:
-        trim = length
-    else:
-        return None
-    # A strict opposite-side anchor can align into its own repeat. Its qualifying
-    # placement is still measured on the inward non-tandem portion, not the repeat.
-    face = min(te, tlen - length) if left else max(ts, length)
-    lo, hi = (face - 3000, face) if left else (face, face + 3000)
-    if lo < ts or hi > te or (trim and face != (tlen - trim if left else trim)):
         return None
     cuts = {}
     matches = columns = terminal_matches = terminal_columns = 0
@@ -464,19 +517,26 @@ def _core_anchor(f, seq, wing, side, edge, platform, strict):
     )
 
 
-def _replacement_candidates(fields, names, seq, platform, edge, budget, source, pending):
+def _replacement_candidates(fields, names, seq, platform, edge, budget, source, pending, *, groups=None):
     from TandemTail import replacement_plan
 
-    groups = defaultdict(lambda: defaultdict(list))
-    for f in fields:
-        gap, side, wing = names[f[5]]
-        strict = project(f, seq, wing, side, edge, platform)
-        groups[gap][side].append((f, wing, strict))
+    if groups is None:
+        groups = defaultdict(lambda: defaultdict(list))
+        for f in fields:
+            gap, side, wing = names[f[5]]
+            strict = project(f, seq, wing, side, edge, platform)
+            groups[gap][side].append((f, wing, strict))
     for gap, sides in groups.items():
         if (
             not sides["L"]
             or not sides["R"]
             or all(a and a["clip_mode"] != "repeat_tail" for rows in sides.values() for _, _, a in rows)
+        ):
+            continue
+        # At least one wing must have a tandem tract to produce a nonzero trim plan.
+        if (
+            _cached_terminal(sides["L"][0][1], "R")["status"] != "tract"
+            and _cached_terminal(sides["R"][0][1], "L")["status"] != "tract"
         ):
             continue
         anchors = {
@@ -543,7 +603,7 @@ def scan(pool, wings, platform, edge, budget, threads, work, *, baseline=None, a
             screen_paf = tmp_dir / f"screen_{side}.paf"
             with screen_paf.open("w") as out:
                 subprocess.run(
-                    ["minimap2", "-x", preset, "-U", WING_MINIMIZER_BOUNDS, "-t", str(threads), str(targets[side]), str(pool)],
+                    ["minimap2", "-x", preset, "-U", WING_MINIMIZER_BOUNDS, "--secondary=no", "-t", str(threads), str(targets[side]), str(pool)],
                     stdout=out,
                     check=True,
                 )
@@ -610,26 +670,41 @@ def scan(pool, wings, platform, edge, budget, threads, work, *, baseline=None, a
                 paf = tmp_dir / f"align_{p2}_{side}.paf"
                 with paf.open("w") as out:
                     subprocess.run(
-                        ["minimap2", "-x", p2, "-U", WING_MINIMIZER_BOUNDS, "-c", "--eqx", "-t", str(threads), str(targets[side]), str(subset)],
+                        ["minimap2", "-x", p2, "-U", WING_MINIMIZER_BOUNDS, "--secondary=no", "-c", "--eqx", "-t", str(threads), str(targets[side]), str(subset)],
                         stdout=out,
                         check=True,
                     )
                 with paf.open() as stream:
                     for line in stream:
                         f = line.rstrip().split("\t")
-                        if (
-                            20 <= int(f[11]) < 255
-                            and min(int(f[3]) - int(f[2]), int(f[8]) - int(f[7])) >= 1800
-                        ):
-                            hits[f[0]].append(f)
+                        mq = int(f[11])
+                        if not (20 <= mq < 255):
+                            continue
+                        qs, qe = int(f[2]), int(f[3])
+                        tlen, ts, te = int(f[6]), int(f[7]), int(f[8])
+                        if min(qe - qs, te - ts) < 1800:
+                            continue
+                        clip = (tlen - te) if side == "L" else ts
+                        if clip > MAX_REPEAT_CLIP:
+                            continue
+                        hits[f[0]].append(f)
 
         grouped_by_mol = {}
+        collect_alt = bool(baseline and alternatives is not None)
         for name, (seq, _offset) in dual_records.items():
             grouped = defaultdict(lambda: defaultdict(list))
+            raw_groups = defaultdict(lambda: defaultdict(list)) if collect_alt else None
             fields = hits.pop(name, [])
-            if baseline and alternatives is not None:
+            for f in fields:
+                gap, side, wing = names[f[5]]
+                anchor = project(f, seq, wing, side, edge, platform)
+                if collect_alt:
+                    raw_groups[gap][side].append((f, wing, anchor))
+                if anchor and (anchor['clip_mode']!='repeat_tail' or _exact_projected_tail(anchor,seq,wing,side)):
+                    grouped[gap][side].append(anchor)
+            if collect_alt and raw_groups:
                 _replacement_candidates(
-                    fields,
+                    (),
                     names,
                     seq,
                     platform,
@@ -637,12 +712,8 @@ def scan(pool, wings, platform, edge, budget, threads, work, *, baseline=None, a
                     budget,
                     dict(id=name, platform=platform, record_offset=_offset),
                     pending,
+                    groups=raw_groups,
                 )
-            for f in fields:
-                gap, side, wing = names[f[5]]
-                anchor = project(f, seq, wing, side, edge, platform)
-                if anchor and (anchor['clip_mode']!='repeat_tail' or _exact_projected_tail(anchor,seq,wing,side)):
-                    grouped[gap][side].append(anchor)
             for gap, sides in grouped.items():
                 for side_idx, side in enumerate("LR"):
                     if sides[side]:
@@ -701,7 +772,7 @@ def scan(pool, wings, platform, edge, budget, threads, work, *, baseline=None, a
             hor_paf = tmp_dir / f"align_10k_{missing_side}.paf"
             with hor_paf.open("w") as out:
                 subprocess.run(
-                    ["minimap2", "-x", "asm20", "-U", WING_MINIMIZER_BOUNDS, "-c", "--eqx", "-t", str(threads), str(hor_target), str(hor_sub)],
+                    ["minimap2", "-x", "asm20", "-U", WING_MINIMIZER_BOUNDS, "--secondary=no", "-c", "--eqx", "-t", str(threads), str(hor_target), str(hor_sub)],
                     stdout=out,
                     check=True,
                 )
@@ -1457,7 +1528,7 @@ def _recruit_polishing_pointers(pools, drafts, exclude_ids_by_gap, threads, work
             paf = tmp_dir / f"polish_{platform}.paf"
             with paf.open("w") as out:
                 subprocess.run(
-                    ["minimap2", "-x", preset, "-U", WING_MINIMIZER_BOUNDS, "-t", str(threads), str(ref), str(pool)],
+                    ["minimap2", "-x", preset, "-U", WING_MINIMIZER_BOUNDS, "--secondary=no", "-t", str(threads), str(ref), str(pool)],
                     stdout=out,
                     check=True,
                 )
