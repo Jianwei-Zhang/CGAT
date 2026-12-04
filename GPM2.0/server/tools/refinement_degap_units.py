@@ -35,7 +35,7 @@ except ModuleNotFoundError:
 
 NO_FILL = "Job execution completed but did not produce expected results"
 LOGS = ("process.log", "run.stdout.log", "run.stderr.log")
-ENGINE_REVISION = "36b08ed7ec1e0ac501d025bb18bdd84a5f51db70"
+ENGINE_REVISION = "9fb19e23e2dd9dac7f7a5bad76503ff094899675"
 FAMILY = "family-result.json"
 FAMILY_NO_FILL = frozenset({"terminal", "round_limit", "length_limit", "exhausted"})
 FAMILY_FILES = {"connection-diagnostics.json", "family-components.fa", "family-report.html", "process.agp",

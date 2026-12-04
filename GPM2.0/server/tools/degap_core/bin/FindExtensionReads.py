@@ -30,6 +30,11 @@ TOP_READ_COMMAND = (
 )
 
 
+# Bound target minimizer frequency on single-seed alignments so satellite/HOR
+# repeats cannot escalate mid_occ to 500–18,000+ and stall minimap2 chaining/DP.
+SEED_MINIMIZER_BOUNDS = "40,50"
+
+
 def is_low_complexity_kmer(kmer):
 	"""Return True for ambiguous or simple-repeat/microsatellite k-mers (>=21 bp).
 
@@ -357,7 +362,7 @@ class FindExtensionReads(object):
 			if self.strict_tools and hasattr(self.roundInput.elongation.base, "family_mapping_dir"):
 				os.makedirs(self.roundInput.elongation.base.family_mapping_dir, exist_ok=True)
 				ont_potential_aln = os.path.join(self.roundInput.elongation.base.family_mapping_dir, "ont.potential.bam")
-			minimap_cmd = f"minimap2 -t {self.roundInput.elongation.base.thread} -Y -ax map-ont {ont_input_sequence} {ont_reads_to_use} | samtools view -bS > {ont_potential_aln}"
+			minimap_cmd = f"minimap2 -t {self.roundInput.elongation.base.thread} -U {SEED_MINIMIZER_BOUNDS} --secondary=no -Y -ax map-ont {ont_input_sequence} {ont_reads_to_use} | samtools view -bS > {ont_potential_aln}"
 			print(f"Executing ONT minimap2 (single-process): {minimap_cmd}")
 			if self.strict_tools:
 				result = mapped_bam(minimap_cmd, ont_potential_aln, [ont_input_sequence, ont_reads_to_use])
@@ -2342,7 +2347,7 @@ class FindExtensionReads(object):
 			if 'hifi' in reads_basename.lower():
 				# HiFi reads - use HiFi input sequence
 				input_seq = self.roundInput.hifiInputSeq
-				preset = 'asm20'
+				preset = 'map-hifi'
 				print(f"Mixed mode: Using HiFi input sequence for HiFi reads")
 			elif 'ont' in reads_basename.lower():
 				# ONT reads - use ONT input sequence
@@ -2352,19 +2357,19 @@ class FindExtensionReads(object):
 			else:
 				# Fallback: use primary inputSeq
 				input_seq = self.roundInput.inputSeq
-				preset = 'asm20'
+				preset = 'map-hifi'
 				print(f"Warning: Mixed mode but cannot determine reads type from filename, using default input sequence")
 		else:
 			# Single data type mode - use primary inputSeq
 			input_seq = self.roundInput.inputSeq
-			# Choose minimap2 preset by data type: ONT-only uses map-ont; others use asm20
-			preset = 'map-ont' if data_type == 'ont' else 'asm20'
+			# Choose minimap2 preset by data type: ONT-only uses map-ont; HiFi uses map-hifi
+			preset = 'map-ont' if data_type == 'ont' else 'map-hifi'
 
 		# Ensure inputSeq uses absolute path
 		input_seq_abs = os.path.abspath(input_seq)
 		print(f"minimap2 using absolute paths: input_seq={input_seq_abs}, reads={reads_to_use}")
 
-		commandline = f"minimap2 -t {self.roundInput.elongation.base.thread} -Y -ax {preset} {input_seq_abs} {reads_to_use} | samtools view -bS >{alnname}"
+		commandline = f"minimap2 -t {self.roundInput.elongation.base.thread} -U {SEED_MINIMIZER_BOUNDS} --secondary=no -Y -ax {preset} {input_seq_abs} {reads_to_use} | samtools view -bS >{alnname}"
 
 		if self.strict_tools:
 			output = mapped_bam(commandline, alnname, [input_seq_abs, reads_to_use])
