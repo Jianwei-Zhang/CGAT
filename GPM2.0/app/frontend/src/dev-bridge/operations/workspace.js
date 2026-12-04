@@ -398,7 +398,12 @@ async function listProjectChromosomes(payload) {
     unplacedCtgCount: Number(record.unplaced_ctg_count || 0),
     unplacedBp: Number(record.unplaced_bp || 0),
     items,
-    ...(payload.includeMarkerSources ? { markerSources: JSON.parse(lines.find(l => l.startsWith("marker_sources="))?.slice(15) || "[]") } : {}),
+    ...(payload.includeMarkerSources ? {
+      markerSources: JSON.parse(lines.find(l => l.startsWith("marker_sources="))?.slice(15) || "[]"),
+      ...(lines.some(l => l.startsWith("telomere_motifs="))
+        ? { telomereMotifs: JSON.parse(lines.find(l => l.startsWith("telomere_motifs="))?.slice(16) || "[]") }
+        : {}),
+    } : {}),
   };
 }
 

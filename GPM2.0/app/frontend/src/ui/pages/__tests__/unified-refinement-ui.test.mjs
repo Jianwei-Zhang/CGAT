@@ -64,23 +64,28 @@ test("manual refinement enforces locus-priority-v2 ordering and multi-tool Tel s
   loci = removeManualRefinementTelTool(loci, telCand.locusKey, "telocomp");
   assert.equal(loci.length, 0);
 
-  // Manual task card renders Tel multi-tool checkboxes for DEGAP TelSeeker, Teloclip, Telocomp.
+  // Manual task card renders one row per (telomere x tool) aligned with Gap, plus project default motif hint.
   const html = renderManualRefinementCard(
     {
       chrName: "Chr01",
+      telomereMotifs: ["TTTAGGG"],
       locale: "en",
       manualRefinement: {
         panelOpen: true,
         loci: [
-          { chr: "Chr01", kind: "tel_right", segmentId: "ctg-R", label: "ctg-R", tools: ["teloclip", "telocomp"], motif: "TTAGGG" },
+          { chr: "Chr01", kind: "tel_right", segmentId: "ctg-R", label: "ctg-R", tools: ["teloclip", "telocomp"], motif: "" },
         ],
       },
     },
     { escapeAttr: (s) => String(s), escapeHtml: (s) => String(s) },
   );
-  assert.match(html, /DEGAP TelSeeker/);
-  assert.match(html, /Teloclip/);
-  assert.match(html, /Telocomp/);
+  assert.equal((html.match(/class="manual-ref-tel-row/g) || []).length, 2);
+  assert.equal((html.match(/data-manual-ref-motif-input/g) || []).length, 1);
+  assert.doesNotMatch(html, /DEGAP TelSeeker/);
+  assert.match(html, /manual-ref-tool-badge is-tool-teloclip">Teloclip<\/span>/);
+  assert.match(html, /manual-ref-tool-badge is-tool-telocomp">Telocomp<\/span>/);
+  assert.match(html, /data-manual-ref-motif-default-hint[^>]*>Default motif: TTTAGGG</);
+  assert.match(html, /placeholder="Default: TTTAGGG"/);
 });
 
 test("unified Project -> Refinement card renders Gap + Tel tool scopes, Light hydration banner, and preview->commit with stale guard", async () => {
@@ -100,6 +105,7 @@ test("unified Project -> Refinement card renders Gap + Tel tool scopes, Light hy
         policy: "locus-priority-v2",
         activeGeneration: "1".repeat(64),
         masks: {
+          "gap:degap": true,
           "gap:tgsgapcloser": true,
           "gap:quartet": true,
           "tel:degap": true,
@@ -107,6 +113,7 @@ test("unified Project -> Refinement card renders Gap + Tel tool scopes, Light hy
         },
         tools: {
           gap: [
+            { tool: "degap", enabled: true },
             { tool: "tgsgapcloser", enabled: true },
             { tool: "quartet", enabled: true },
           ],
@@ -156,9 +163,10 @@ test("unified Project -> Refinement card renders Gap + Tel tool scopes, Light hy
   // ONE unified Import Patch button; no separate Tel tab or second import button.
   assert.equal((html.match(/data-project-refinement-import/g) || []).length, 1);
   assert.match(html, /data-ref-hydration-banner/);
+  assert.match(html, /data-ref-tool-group="gap"[\s\S]*?DEGAP GapFiller/);
   assert.match(html, /TGS-GapCloser/);
   assert.match(html, /quarTeT/);
-  assert.match(html, /DEGAP TelSeeker/);
+  assert.match(html, /data-ref-tool-group="tel"[\s\S]*?DEGAP TelSeeker/);
   assert.match(html, /Teloclip/);
 
   // Preview -> Commit flow with stale-request guard: slow first preview must not clobber newer preview.

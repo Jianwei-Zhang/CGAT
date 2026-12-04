@@ -20,6 +20,33 @@ import { getFinalPathGraphPreviewState } from "./final-path-graph-drag-runtime.j
 
 const DEFAULT_TRACK_VIEWPORT_PX = 1200;
 
+function resolveProjectTelomereMotifs(assembly) {
+  if (Array.isArray(assembly?.telomereMotifs)) {
+    const unique = [];
+    for (const raw of assembly.telomereMotifs) {
+      const motif = String(raw || "").trim().toUpperCase();
+      if (motif && !unique.includes(motif)) {
+        unique.push(motif);
+      }
+    }
+    return unique;
+  }
+  const discovered = new Set();
+  for (const list of [assembly?.chrCtgs, assembly?.supportChrCtgs]) {
+    if (!Array.isArray(list)) continue;
+    for (const ctg of list) {
+      if (!Array.isArray(ctg?.telomereMarks)) continue;
+      for (const mark of ctg.telomereMarks) {
+        const motif = String(mark?.motif || "").trim().toUpperCase();
+        if (motif) {
+          discovered.add(motif);
+        }
+      }
+    }
+  }
+  return discovered.size ? Array.from(discovered).sort() : undefined;
+}
+
 function buildPhasedFinalPathOptions(assembly) {
   if (!assembly?.isChrPhased) {
     return [];
@@ -204,6 +231,7 @@ export function renderAssemblyFinalPathCard(state, deps = {}) {
     chrName, renderDegapJobCard({ chrName, degap: assembly.degap }, degapRenderDeps),
   ]));
   const isAllPhasedFinalPath = finalPathEntriesWithLog.length > 1;
+  const projectTelomereMotifs = resolveProjectTelomereMotifs(assembly);
   if (isAllPhasedFinalPath) {
     finalPathEntriesWithLog.forEach((entry) => {
       graphAddonByChr[entry.chrName] += renderManualRefinementCard(
@@ -211,6 +239,7 @@ export function renderAssemblyFinalPathCard(state, deps = {}) {
           chrName: entry.chrName,
           finalPathEntry: entry.finalPathEntry,
           manualRefinement: assembly.degap?.manualRefinement,
+          telomereMotifs: projectTelomereMotifs,
           locale: state.locale,
           includeSettingsModal: false,
         },
@@ -258,6 +287,7 @@ export function renderAssemblyFinalPathCard(state, deps = {}) {
             chrName: currentFinalPathChrName,
             finalPathEntry: currentFinalPath,
             manualRefinement: assembly.degap?.manualRefinement,
+            telomereMotifs: projectTelomereMotifs,
             locale: state.locale,
           },
           { escapeAttr, escapeHtml },

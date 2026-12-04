@@ -270,6 +270,7 @@ async function listProjectChromosomesTauri({ workspaceRoot, projectId, includeMa
     unplacedBp: result.unplacedBp || 0,
     items: result.items || [],
     ...(result.markerSources ? { markerSources: result.markerSources } : {}),
+    ...(Array.isArray(result.telomereMotifs) ? { telomereMotifs: result.telomereMotifs } : {}),
   };
 }
 

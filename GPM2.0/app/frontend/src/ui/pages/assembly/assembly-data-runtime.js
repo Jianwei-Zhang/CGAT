@@ -639,6 +639,9 @@ export async function loadAssemblyView(host, store, options, deps) {
         unplacedBp: chromosomeResult.unplacedBp || 0,
         chromosomes: chromosomeResult.items,
         finalPathMarkerSources: chromosomeResult.markerSources || [],
+        telomereMotifs: Array.isArray(chromosomeResult.telomereMotifs)
+          ? chromosomeResult.telomereMotifs
+          : undefined,
         chrPickerOpen: false,
         selectedChrName,
         mainViewHistory,

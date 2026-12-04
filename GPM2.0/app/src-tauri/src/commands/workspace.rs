@@ -774,11 +774,13 @@ pub async fn list_project_chromosomes(
                 "items": items
             });
             if includeMarkerSources == Some(true) {
-                result["markerSources"] =
-                    json!(gpm_next_backend::main_view::project_marker_sources(
-                        &project_db_path(&workspaceRoot),
-                        projectId
-                    )?);
+                let db_path = project_db_path(&workspaceRoot);
+                result["markerSources"] = json!(
+                    gpm_next_backend::main_view::project_marker_sources(&db_path, projectId)?
+                );
+                result["telomereMotifs"] = json!(
+                    gpm_next_backend::main_view::project_telomere_motifs(&db_path)?
+                );
             }
             Ok(result)
         })()

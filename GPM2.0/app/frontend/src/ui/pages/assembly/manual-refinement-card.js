@@ -1,6 +1,6 @@
 import {
   MANUAL_REFINEMENT_GAP_TOOLS,
-  MANUAL_REFINEMENT_TEL_TOOLS,
+  MANUAL_REFINEMENT_SETTINGS_TAB_LABELS,
   MANUAL_REFINEMENT_TEL_TOOL_LABELS,
   MANUAL_REFINEMENT_TOOL_LABELS,
   QUARTET_MINIMAP_OPTIONS,
@@ -29,9 +29,21 @@ const COPY = {
     telToolFull: "固定使用 DEGAP TelSeeker (telseeker_ctg)",
     motifLabel: "Motif",
     motifPlaceholder: "项目默认",
+    motifPlaceholderDefault: "默认: {motif}",
+    motifPlaceholderMultiple: "请填写 motif",
+    motifPlaceholderMissing: "无默认，请填写",
+    motifDefaultHeaderSingle: "当前默认 Motif: {motif}",
+    motifDefaultHeaderMultiple: "项目含多个 Motif ({motifs})，请手动填写",
+    motifDefaultHeaderMissing: "当前项目未设置默认 Motif，请手动填写",
+    motifTooltipUnknown: "留空使用当前项目默认端粒 motif",
+    motifTooltipSingle: "留空将使用当前项目默认端粒 motif：{motif}",
+    motifTooltipMultiple: "当前项目存在多个端粒 motif（{motifs}），导出前请手动填写",
+    motifTooltipMissing: "当前项目未检测到默认端粒 motif，导出前请手动填写（仅支持 A/C/G/T）",
     motifAria: "{chr} {kind} 端粒 motif",
+    motifSharedAria: "端粒精修共享 motif",
     removeLocus: "移除任务：{target}",
     removeGapTool: "移除任务：{target} · {tool}",
+    removeTelTool: "移除任务：{target} · {tool}",
     settingsBtn: "参数设置",
     settingsBtnTitle: "当前项目精修参数与 Server reads 设置",
     settingsTitle: "精修参数设置",
@@ -117,9 +129,21 @@ const COPY = {
     telToolFull: "Fixed to DEGAP TelSeeker (telseeker_ctg)",
     motifLabel: "Motif",
     motifPlaceholder: "Default",
+    motifPlaceholderDefault: "Default: {motif}",
+    motifPlaceholderMultiple: "Enter motif",
+    motifPlaceholderMissing: "No default",
+    motifDefaultHeaderSingle: "Default motif: {motif}",
+    motifDefaultHeaderMultiple: "Multiple motifs ({motifs}) — enter manually",
+    motifDefaultHeaderMissing: "No project default motif — enter manually",
+    motifTooltipUnknown: "Leave empty to use project default telomere motif",
+    motifTooltipSingle: "Leave empty to use project default telomere motif: {motif}",
+    motifTooltipMultiple: "Project has multiple telomere motifs ({motifs}); enter one before exporting",
+    motifTooltipMissing: "No default telomere motif found in this project; enter one (A/C/G/T) before exporting",
     motifAria: "{chr} {kind} telomere motif",
+    motifSharedAria: "Shared telomere refinement motif",
     removeLocus: "Remove job: {target}",
     removeGapTool: "Remove job: {target} · {tool}",
+    removeTelTool: "Remove job: {target} · {tool}",
     settingsBtn: "Settings",
     settingsBtnTitle: "Project-level refinement parameters and Server reads",
     settingsTitle: "Refinement Settings",
@@ -222,6 +246,7 @@ function renderGapJobRow(locus, tool, { chrName, showChrPill, exporting, copy, e
   >
     <div class="manual-ref-locus-ident">
       ${showChrPill ? `<span class="manual-ref-chr-pill${isCurrentChr ? " is-current-chr" : ""}">${escapeHtml(locus.chr)}</span>` : ""}
+      <span class="manual-ref-kind-badge is-gap">${escapeHtml(copy.kindGap)}</span>
       <span
         class="manual-ref-locus-target"
         data-app-tooltip="${escapeAttr(displayTarget)}"
@@ -245,31 +270,68 @@ function renderGapJobRow(locus, tool, { chrName, showChrPill, exporting, copy, e
   </div>`;
 }
 
-function renderTelRow(locus, { chrName, showChrPill, exporting, copy, escapeAttr, escapeHtml }) {
+function resolveTelMotifHint(telomereMotifs, copy) {
+  if (!Array.isArray(telomereMotifs)) {
+    return {
+      placeholder: copy.motifPlaceholder,
+      headerHint: "",
+      tooltip: copy.motifTooltipUnknown,
+      defaultMotif: "",
+      needsManual: false,
+    };
+  }
+  const unique = [];
+  for (const raw of telomereMotifs) {
+    const motif = String(raw ?? "").trim().toUpperCase();
+    if (motif && !unique.includes(motif)) {
+      unique.push(motif);
+    }
+  }
+  if (unique.length === 1) {
+    const motif = unique[0];
+    return {
+      placeholder: fmt(copy.motifPlaceholderDefault, { motif }),
+      headerHint: fmt(copy.motifDefaultHeaderSingle, { motif }),
+      tooltip: fmt(copy.motifTooltipSingle, { motif }),
+      defaultMotif: motif,
+      needsManual: false,
+    };
+  }
+  if (unique.length > 1) {
+    const motifs = unique.join(" / ");
+    return {
+      placeholder: copy.motifPlaceholderMultiple,
+      headerHint: fmt(copy.motifDefaultHeaderMultiple, { motifs }),
+      tooltip: fmt(copy.motifTooltipMultiple, { motifs }),
+      defaultMotif: "",
+      needsManual: true,
+    };
+  }
+  return {
+    placeholder: copy.motifPlaceholderMissing,
+    headerHint: copy.motifDefaultHeaderMissing,
+    tooltip: copy.motifTooltipMissing,
+    defaultMotif: "",
+    needsManual: true,
+  };
+}
+
+function renderTelJobRow(locus, tool, { chrName, showChrPill, exporting, copy, escapeAttr, escapeHtml }) {
   const key = locus.locusKey;
   const isCurrentChr = Boolean(chrName && locus.chr === chrName);
   const kindText = kindLabel(locus.kind, copy);
   const displayTarget = locus.label || locus.segmentId;
-  const removeLabel = fmt(copy.removeLocus, { target: `${locus.chr} ${kindText} ${displayTarget}` });
-  const toolToggles = MANUAL_REFINEMENT_TEL_TOOLS.map((tool) => {
-    const label = MANUAL_REFINEMENT_TEL_TOOL_LABELS[tool] || MANUAL_REFINEMENT_TOOL_LABELS[tool] || tool;
-    const checked = locus.tools.includes(tool);
-    return `<label class="manual-ref-tool-check${checked ? " is-checked" : ""}">
-      <input
-        type="checkbox"
-        value="${escapeAttr(tool)}"
-        data-manual-ref-tool-select
-        data-manual-ref-locus-key="${escapeAttr(key)}"
-        ${checked ? "checked" : ""}
-        ${exporting ? "disabled" : ""}
-      />
-      <span>${escapeHtml(label)}</span>
-    </label>`;
-  }).join("");
+  const label = MANUAL_REFINEMENT_TEL_TOOL_LABELS[tool] || MANUAL_REFINEMENT_TOOL_LABELS[tool] || tool;
+  const removeLabel = fmt(copy.removeTelTool, { target: `${locus.chr} ${kindText} ${displayTarget}`, tool: label });
+  const srTargetSummary = locus.label && locus.label !== locus.segmentId
+    ? `${locus.chr} ${kindText} ${locus.label} (${locus.segmentId}) · ${label}`
+    : `${locus.chr} ${kindText} ${displayTarget} · ${label}`;
 
   return `<div
     class="manual-ref-tel-row${isCurrentChr ? " is-current-chr" : ""}"
     data-manual-ref-tel-row="${escapeAttr(key)}"
+    data-manual-ref-tel-tool-row="${escapeAttr(key)}"
+    data-manual-ref-tool="${escapeAttr(tool)}"
     role="listitem"
   >
     <div class="manual-ref-locus-ident">
@@ -280,28 +342,16 @@ function renderTelRow(locus, { chrName, showChrPill, exporting, copy, escapeAttr
         data-app-tooltip="${escapeAttr(displayTarget)}"
         data-app-tooltip-overflow
       >${escapeHtml(displayTarget)}</span>
+      <span class="manual-ref-sr-only">${escapeHtml(srTargetSummary)}</span>
     </div>
-    <div class="manual-ref-tel-controls">
-      <div class="manual-ref-tel-tools" data-manual-ref-tel-tools>${toolToggles}</div>
-      <label class="manual-ref-motif-field">
-        <span class="manual-ref-motif-label">${escapeHtml(copy.motifLabel)}</span>
-        <input
-          type="text"
-          class="manual-ref-motif-input"
-          data-manual-ref-motif-input
-          data-manual-ref-locus-key="${escapeAttr(key)}"
-          aria-label="${escapeAttr(fmt(copy.motifAria, { chr: locus.chr, kind: kindText }))}"
-          value="${escapeAttr(locus.motif || "")}"
-          placeholder="${escapeAttr(copy.motifPlaceholder)}"
-          autocomplete="off"
-          spellcheck="false"
-          ${exporting ? "disabled" : ""}
-        />
-      </label>
+    <div class="manual-ref-tel-job-actions">
+      <span class="manual-ref-tool-badge is-tool-${escapeAttr(tool)}">${escapeHtml(label)}</span>
       <button
         type="button"
         class="manual-ref-remove-btn"
-        data-manual-ref-remove="${escapeAttr(key)}"
+        data-manual-ref-remove-tool
+        data-manual-ref-locus-key="${escapeAttr(key)}"
+        data-manual-ref-tool="${escapeAttr(tool)}"
         aria-label="${escapeAttr(removeLabel)}"
         data-app-tooltip="${escapeAttr(removeLabel)}"
         ${exporting ? "disabled" : ""}
@@ -589,7 +639,7 @@ function renderSettingsModal(state, { copy, escapeAttr, escapeHtml }) {
   const tabs = [
     ...MANUAL_REFINEMENT_GAP_TOOLS.map((tool) => ({
       id: tool,
-      label: MANUAL_REFINEMENT_TOOL_LABELS[tool],
+      label: MANUAL_REFINEMENT_SETTINGS_TAB_LABELS[tool] || MANUAL_REFINEMENT_TOOL_LABELS[tool] || tool,
       customized: isToolParamBlockCustomized(tool, state.toolParams),
     })),
     {
@@ -662,7 +712,7 @@ export function renderManualRefinementSettingsModal(
 }
 
 export function renderManualRefinementCard(
-  { chrName, manualRefinement, locale = "zh", includeSettingsModal = true },
+  { chrName, manualRefinement, telomereMotifs, locale = "zh", includeSettingsModal = true },
   { escapeAttr, escapeHtml },
 ) {
   const copy = COPY[locale === "en" ? "en" : "zh"];
@@ -715,14 +765,35 @@ export function renderManualRefinementCard(
     : "";
 
   const telJobsCount = countManualRefinementJobs(telLoci);
+  const motifHint = resolveTelMotifHint(telomereMotifs, copy);
+  const sharedTelMotif = state.telMotif || telLoci.find((locus) => locus.motif)?.motif || "";
   const telSectionMarkup = telLoci.length
     ? `<div class="manual-ref-block is-tel" data-manual-ref-tel-section>
         <div class="manual-ref-block-head">
           <span class="manual-ref-block-title">${escapeHtml(copy.telBlockTitle)}</span>
           <span class="manual-ref-block-count">${escapeHtml(String(telJobsCount))}</span>
+          <div class="manual-ref-tel-motif-control" data-manual-ref-tel-motif-bar>
+            ${motifHint.headerHint
+              ? `<span class="manual-ref-block-hint${motifHint.needsManual && !sharedTelMotif ? " is-warn" : ""}" data-manual-ref-motif-default-hint data-app-tooltip="${escapeAttr(motifHint.tooltip)}">${escapeHtml(motifHint.headerHint)}</span>`
+              : ""}
+            <label class="manual-ref-motif-field" data-app-tooltip="${escapeAttr(motifHint.tooltip)}">
+              <span class="manual-ref-motif-label">${escapeHtml(copy.motifLabel)}</span>
+              <input
+                type="text"
+                class="manual-ref-motif-input"
+                data-manual-ref-motif-input
+                aria-label="${escapeAttr(copy.motifSharedAria)}"
+                value="${escapeAttr(sharedTelMotif)}"
+                placeholder="${escapeAttr(motifHint.placeholder)}"
+                autocomplete="off"
+                spellcheck="false"
+                ${state.exporting ? "disabled" : ""}
+              />
+            </label>
+          </div>
         </div>
         <div class="manual-ref-block-list" role="list">
-          ${telLoci.map((locus) => renderTelRow(locus, { chrName: normalizedChrName, showChrPill, exporting: state.exporting, copy, escapeAttr, escapeHtml })).join("")}
+          ${telLoci.flatMap((locus) => locus.tools.map((tool) => renderTelJobRow(locus, tool, { chrName: normalizedChrName, showChrPill, exporting: state.exporting, copy, escapeAttr, escapeHtml }))).join("")}
         </div>
       </div>`
     : "";

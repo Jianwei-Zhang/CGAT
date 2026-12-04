@@ -4,6 +4,7 @@ import {
   getProjectAssemblyViewState,
 } from "../../services/workflow-api.js";
 import {
+  MANUAL_REFINEMENT_TEL_TOOL_LABELS,
   MANUAL_REFINEMENT_TOOL_LABELS,
   buildManualRefinementExportBaseName,
   buildManualRefinementExportRequest,
@@ -156,13 +157,14 @@ export function renderManualRefinementExportPreviewModal(modal, state) {
               ${group.loci.map((locus) => {
                 const targetText = locus.label || locus.segmentId;
                 const toolText = locus.kind === "gap"
-                  ? normalizeManualRefinementTools(locus.tools ?? locus.tool).map((tool) => MANUAL_REFINEMENT_TOOL_LABELS[tool]).join(", ")
-                  : copy.telFixedTool;
+                  ? normalizeManualRefinementTools(locus.tools ?? locus.tool, "gap").map((tool) => MANUAL_REFINEMENT_TOOL_LABELS[tool] || tool).join(", ")
+                  : normalizeManualRefinementTools(locus.tools ?? locus.tool, locus.kind).map((tool) => MANUAL_REFINEMENT_TEL_TOOL_LABELS[tool] || MANUAL_REFINEMENT_TOOL_LABELS[tool] || tool).join(", ");
+                const motifText = locus.kind !== "gap" ? (locus.motif || modal.telMotif || "") : "";
                 return `<li class="manual-ref-preview-row">
                   <span class="manual-ref-kind-badge is-${escapeAttr(locus.kind)}">${escapeHtml(kindLabel(locus.kind, copy))}</span>
                   <span class="manual-ref-locus-target" data-app-tooltip="${escapeAttr(targetText)}" data-app-tooltip-overflow>${escapeHtml(targetText)}</span>
                   <span class="manual-ref-preview-tool">${escapeHtml(toolText)}</span>
-                  ${locus.kind !== "gap" && locus.motif ? `<code class="manual-ref-preview-motif">${escapeHtml(`${copy.motifPrefix}: ${locus.motif}`)}</code>` : ""}
+                  ${motifText ? `<code class="manual-ref-preview-motif">${escapeHtml(`${copy.motifPrefix}: ${motifText}`)}</code>` : ""}
                 </li>`;
               }).join("")}
             </ul>
@@ -286,6 +288,7 @@ export async function prepareFrozenManualRefinementAllPreview({
     projectId: normalizedProjectId,
     projectName: normalizeString(projectName) || `Project ${normalizedProjectId}`,
     readsMode: manualState.readsMode,
+    telMotif: manualState.telMotif,
     loci: built.loci,
     request: built.ok ? built.request : null,
     validationError: built.ok || !manualState.loci.length ? "" : built.error,

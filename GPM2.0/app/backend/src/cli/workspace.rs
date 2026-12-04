@@ -294,7 +294,10 @@ pub(super) fn dispatch(command: Commands) -> Result<Option<Commands>> {
                     &project_db_path,
                     project_id,
                 )?;
+                let motifs =
+                    gpm_next_backend::main_view::project_telomere_motifs(&project_db_path)?;
                 println!("marker_sources={}", serde_json::to_string(&sources)?);
+                println!("telomere_motifs={}", serde_json::to_string(&motifs)?);
             }
             println!("project_id={}", chromosomes.project_id);
             println!("reference_genome_id={}", chromosomes.reference_genome_id);

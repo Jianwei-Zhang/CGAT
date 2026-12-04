@@ -84,6 +84,7 @@ test("prepareFrozenManualRefinementAllPreview reads scoped DB state and ignores 
   assert.match(html, /data-refinement-export-preview-chr="Chr01"/);
   assert.match(html, /data-refinement-export-preview-chr="Chr02"/);
   assert.match(html, /DEGAP TelSeeker/);
+  assert.match(html, /DEGAP GapFiller/);
   assert.match(html, /Motif: TTTAGGG/);
   assert.match(html, /TGS-GapCloser, quarTeT/);
   assert.match(html, /data-refinement-export-preview-confirm="true"/);
@@ -345,7 +346,7 @@ test("one refinement table compares both automatic tools alongside a manual batc
   const html = renderProjectRefinementCard(state);
   const table = html.match(/<table [^>]*>[\s\S]+?<\/table>/g);
   assert.equal(table.length, 1);
-  assert.match(table[0], /自动精修[\s\S]*?DEGAP<\/th>[\s\S]*?0 \/ 4/);
+  assert.match(table[0], /自动精修[\s\S]*?DEGAP GapFiller<\/th>[\s\S]*?0 \/ 4/);
   assert.match(table[0], /quarTeT<\/th>[\s\S]*?2 \/ 4/);
   assert.match(table[0], /手动精修[\s\S]*?#bbbbbb[\s\S]*?1 \/ 1[\s\S]*?<span class="project-refinement-chr-list">Chr01<\/span>/);
   assert.match(table[0], /项目采用过 0 个 Gap/);
@@ -391,7 +392,7 @@ test("pre-summary auto refinement does not guess closures, derives total gaps fr
     },
   };
   const html = renderProjectRefinementCard(state);
-  assert.match(html, /DEGAP<\/th>[\s\S]*?— \/ 8/);
+  assert.match(html, /DEGAP GapFiller<\/th>[\s\S]*?— \/ 8/);
   assert.match(
     html,
     /<span class="project-refinement-chr-list is-truncated" data-app-tooltip="Chr1, Chr2, Chr3, Chr4, Chr5, Chr10">Chr1, Chr2, \.\.\., Chr10<\/span>/,

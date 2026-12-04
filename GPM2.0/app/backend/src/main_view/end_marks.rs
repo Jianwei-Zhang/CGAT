@@ -93,6 +93,33 @@ pub fn project_marker_sources(path: &Path, project: i64) -> Result<Vec<MarkerSou
     marker_sources(&open_workspace_db(path)?, project)
 }
 
+pub fn project_telomere_motifs(path: &Path) -> Result<Vec<String>> {
+    telomere_motifs(&open_workspace_db(path)?)
+}
+
+pub(super) fn telomere_motifs(conn: &Connection) -> Result<Vec<String>> {
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='telomere_rule')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_table {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare("SELECT DISTINCT motif FROM telomere_rule ORDER BY motif")?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut motifs: Vec<String> = rows
+        .into_iter()
+        .map(|motif| motif.trim().to_ascii_uppercase())
+        .filter(|motif| !motif.is_empty())
+        .collect();
+    motifs.sort();
+    motifs.dedup();
+    Ok(motifs)
+}
+
 pub(super) fn marker_sources(conn: &Connection, project: i64) -> Result<Vec<MarkerSource>> {
     let sql = mark_query(conn, false, true)?;
     if sql.is_empty() {

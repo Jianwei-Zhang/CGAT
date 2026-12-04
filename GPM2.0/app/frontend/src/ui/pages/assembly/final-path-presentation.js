@@ -9,10 +9,12 @@ const positive = value => Number.isSafeInteger(Number(value)) && Number(value) >
 const text = value => String(value || "").trim();
 
 const REFINEMENT_TOOL_DISPLAY_NAMES = Object.freeze({
-  degap: "DEGAP",
+  degap: "DEGAP GapFiller",
   lrgapcloser: "LR_Gapcloser",
   tgsgapcloser: "TGS-GapCloser",
   quartet: "quarTeT",
+  teloclip: "Teloclip",
+  telocomp: "Telocomp",
 });
 
 function inferRefinementToolId(segment, trace) {
@@ -180,7 +182,7 @@ export function describeFinalPathRefinement(segment, locale = "zh") {
     ...(toolLabel ? [`${isEn ? "Tool" : "工具"}: ${toolLabel}${version ? ` v${version}` : ""}`] : []),
     ...(shortId ? [`${isEn ? "Patch ID" : "补丁编号"}: ${shortId}`] : []),
     ...(shortGapLabels.length ? [`${isEn ? "Target gap" : "原缺口"}: ${shortGapLabels.join(", ")}`] : []),
-    ...(switchedFrom ? [`${isEn ? "Switched from" : "替换自"}: ${formatRefinementToolLabel(switchedFrom) || switchedFrom}`] : []),
+    ...(switchedFrom ? [`${isEn ? "Switched from" : "替换自"}: ${formatRefinementToolLabel(switchedFrom, { isTelomere }) || switchedFrom}`] : []),
   ];
   return {
     mode,

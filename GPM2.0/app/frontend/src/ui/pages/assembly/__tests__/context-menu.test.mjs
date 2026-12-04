@@ -1325,7 +1325,7 @@ test("buildAssemblyContextMenuItems exposes Add Gap Refinement Task with 4 tools
 
   assert.deepEqual(items.map((item) => item.label), ["删除", "添加 Gap 精修任务"]);
   assert.deepEqual(items[1].children.map((item) => item.label), [
-    "✓ DEGAP",
+    "✓ DEGAP GapFiller",
     "TGS-GapCloser",
     "quarTeT",
     "LR_Gapcloser",

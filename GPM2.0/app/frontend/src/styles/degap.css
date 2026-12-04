@@ -487,9 +487,14 @@
 
 .manual-ref-block-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 6px 10px;
   padding: 0 4px 2px;
+}
+
+.manual-ref-block.is-tel .manual-ref-block-head {
+  padding: 2px 4px 4px;
 }
 
 .manual-ref-block-title {
@@ -504,6 +509,25 @@
   font-weight: 500;
   color: var(--text-muted, #64748b);
   font-variant-numeric: tabular-nums;
+}
+
+.manual-ref-tel-motif-control {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-left: auto;
+}
+
+.manual-ref-block-hint {
+  font-size: var(--font-caption);
+  font-weight: 500;
+  color: var(--text-muted, #64748b);
+  font-family: var(--font-mono);
+}
+
+.manual-ref-block-hint.is-warn {
+  color: var(--theme-amber-ink, #9a3412);
 }
 
 .manual-ref-block-list {
@@ -535,7 +559,8 @@
   border-radius: 4px;
 }
 
-.manual-ref-gap-job-actions {
+.manual-ref-gap-job-actions,
+.manual-ref-tel-job-actions {
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -570,6 +595,14 @@
 
 .manual-ref-tool-badge.is-tool-quartet {
   color: var(--theme-amber-ink, #9a3412);
+}
+
+.manual-ref-tool-badge.is-tool-teloclip {
+  color: var(--theme-green-ink, #0f5132);
+}
+
+.manual-ref-tool-badge.is-tool-telocomp {
+  color: var(--theme-purple-ink, #6b21a8);
 }
 
 .manual-ref-receipt-head-right {

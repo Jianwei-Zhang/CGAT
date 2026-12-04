@@ -852,15 +852,15 @@ test("gap refinement tool submenu stays open across multi-select, programmatic s
 
   handlers.get("contextmenu")({ target, clientX: 120, clientY: 160, preventDefault() {} });
   assert.equal(menuClasses.has("is-hidden"), false);
-  const degapBtn = buttons.find((btn) => btn.textContent === "DEGAP");
+  const degapBtn = buttons.find((btn) => btn.textContent === "DEGAP GapFiller");
   const quartetBtn = buttons.find((btn) => btn.textContent === "quarTeT");
   assert.ok(degapBtn && quartetBtn);
 
-  // First click adds DEGAP without disabling the button or closing the menu.
+  // First click adds DEGAP GapFiller without disabling the button or closing the menu.
   await degapBtn.handlers.get("click")({ stopPropagation() {} });
   assert.equal(menuClasses.has("is-hidden"), false);
   assert.equal(degapBtn.disabled, false);
-  assert.equal(degapBtn.textContent, "✓ DEGAP");
+  assert.equal(degapBtn.textContent, "✓ DEGAP GapFiller");
   assert.equal(degapBtn.getAttribute("aria-pressed"), "true");
 
   // Second tool can be added directly while the menu remains open.
@@ -869,10 +869,10 @@ test("gap refinement tool submenu stays open across multi-select, programmatic s
   assert.equal(quartetBtn.textContent, "✓ quarTeT");
   assert.deepEqual([...queuedTools], ["degap", "quartet"]);
 
-  // Clicking DEGAP a second time cancels/removes it while keeping the menu open.
+  // Clicking DEGAP GapFiller a second time cancels/removes it while keeping the menu open.
   await degapBtn.handlers.get("click")({ stopPropagation() {} });
   assert.equal(menuClasses.has("is-hidden"), false);
-  assert.equal(degapBtn.textContent, "DEGAP");
+  assert.equal(degapBtn.textContent, "DEGAP GapFiller");
   assert.equal(degapBtn.getAttribute("aria-pressed"), "false");
   assert.deepEqual([...queuedTools], ["quartet"]);
 });

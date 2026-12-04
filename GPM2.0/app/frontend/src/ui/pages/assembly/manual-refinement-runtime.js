@@ -26,6 +26,7 @@ import {
   removeManualRefinementTelTool,
   resolveManualRefinementGapCandidate,
   resolveManualRefinementTelCandidate,
+  setManualRefinementTelMotif,
 } from "./manual-refinement-state.js";
 
 const MANUAL_REF_CARD_BOUND = Symbol("manualRefinementCardBound");
@@ -265,7 +266,10 @@ export function registerManualRefinementLocus(host, store, payload = {}, deps = 
     return toggle ? { queued: true, action: "added" } : true;
   }
 
-  const telResult = addManualRefinementTelTool(current.loci, candidate, requestedTool);
+  const telCandidate = !candidate.motif && current.telMotif
+    ? { ...candidate, motif: current.telMotif }
+    : candidate;
+  const telResult = addManualRefinementTelTool(current.loci, telCandidate, requestedTool);
   const telToolLabel = MANUAL_REFINEMENT_TEL_TOOL_LABELS[telResult.tool] || MANUAL_REFINEMENT_TOOL_LABELS[telResult.tool] || telResult.tool;
   const telLabel = candidate.kind === "tel_right"
     ? (isEn ? `right telomere (${telToolLabel})` : `右端粒 · ${telToolLabel}`)
@@ -653,10 +657,13 @@ export function bindManualRefinementCard(host, store, deps = {}) {
 
     const motifInput = event.target?.closest?.("[data-manual-ref-motif-input]");
     if (motifInput) {
-      const key = normalizeString(motifInput.dataset.manualRefLocusKey);
+      const key = normalizeString(motifInput.dataset?.manualRefLocusKey);
       const motif = normalizeString(motifInput.value).toUpperCase();
       updateManualRefinementState(host, store, (current) => ({
-        loci: current.loci.map((item) => (item.locusKey === key ? { ...item, motif } : item)),
+        ...(key ? {} : { telMotif: motif }),
+        loci: key
+          ? current.loci.map((item) => (item.locusKey === key ? { ...item, motif } : item))
+          : setManualRefinementTelMotif(current.loci, motif),
         error: "",
       }), deps, { persist: true });
       return;

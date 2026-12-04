@@ -26,11 +26,12 @@ const sampleFinalPathEntry = {
   ],
 };
 
-test("renderManualRefinementCard renders separate Gap and Tel blocks, per-tool gap rows, and hides empty blocks", () => {
+test("renderManualRefinementCard renders separate Gap and Tel blocks, per-tool gap/tel rows, motif default hints, and hides empty blocks", () => {
   const bothHtml = renderManualRefinementCard(
     {
       chrName: "Chr01",
       finalPathEntry: sampleFinalPathEntry,
+      telomereMotifs: ["TTTAGGG"],
       locale: "zh",
       manualRefinement: {
         panelOpen: true,
@@ -48,6 +49,7 @@ test("renderManualRefinementCard renders separate Gap and Tel blocks, per-tool g
             kind: "tel_left",
             segmentId: "seg-1",
             label: "ctg_left_very_long_identifier_001",
+            tools: ["degap", "teloclip"],
             motif: "TTTAGGG",
           },
           {
@@ -63,21 +65,34 @@ test("renderManualRefinementCard renders separate Gap and Tel blocks, per-tool g
     { escapeAttr, escapeHtml },
   );
 
-  // Chr01 has 2 gap tool jobs + 1 tel job = 3; no collapse indicator icon and no scope pills.
-  assert.match(bothHtml, /<strong>精修任务<\/strong>\s*<span class="manual-ref-title-count" data-manual-ref-count>· 3<\/span>/);
+  // Chr01 has 2 gap tool jobs + 2 tel tool jobs = 4; no collapse indicator icon and no scope pills.
+  assert.match(bothHtml, /<strong>精修任务<\/strong>\s*<span class="manual-ref-title-count" data-manual-ref-count>· 4<\/span>/);
   assert.doesNotMatch(bothHtml, /degap-job-card-indicator|manual-ref-scope-counts|data-manual-ref-count-all/);
   assert.match(bothHtml, /data-manual-ref-gap-section/);
   assert.match(bothHtml, /data-manual-ref-tel-section/);
   assert.match(bothHtml, /data-manual-ref-gap-row="Chr01\tgap\tgap-1"\s+data-manual-ref-gap-tool-row="Chr01\tgap\tgap-1"\s+data-manual-ref-tool="degap"/);
   assert.match(bothHtml, /data-manual-ref-gap-row="Chr01\tgap\tgap-1"\s+data-manual-ref-gap-tool-row="Chr01\tgap\tgap-1"\s+data-manual-ref-tool="tgsgapcloser"/);
   assert.equal((bothHtml.match(/class="manual-ref-gap-row/g) || []).length, 2);
-  assert.doesNotMatch(bothHtml, /manual-ref-gap-tool-stack|manual-ref-feedback/);
+  assert.equal((bothHtml.match(/<span class="manual-ref-kind-badge is-gap">Gap<\/span>/g) || []).length, 2);
+  assert.match(bothHtml, /data-manual-ref-tel-row="Chr01\ttel_left\tseg-1"\s+data-manual-ref-tel-tool-row="Chr01\ttel_left\tseg-1"\s+data-manual-ref-tool="degap"/);
+  assert.match(bothHtml, /data-manual-ref-tel-row="Chr01\ttel_left\tseg-1"\s+data-manual-ref-tel-tool-row="Chr01\ttel_left\tseg-1"\s+data-manual-ref-tool="teloclip"/);
+  assert.equal((bothHtml.match(/class="manual-ref-tel-row/g) || []).length, 2);
+  assert.equal((bothHtml.match(/<span class="manual-ref-kind-badge is-tel_left">左端粒<\/span>/g) || []).length, 2);
+  assert.doesNotMatch(bothHtml, /manual-ref-gap-tool-stack|manual-ref-tel-tools|manual-ref-feedback/);
   assert.doesNotMatch(bothHtml, /data-manual-ref-gap-row="Chr02\tgap\tgap-9"/);
   assert.match(bothHtml, /data-app-tooltip="ctg_left_very_long_identifier_001 ↔ ctg_right_very_long_identifier_002"[\s\S]*?data-app-tooltip-overflow/);
-  assert.match(bothHtml, /data-manual-ref-tel-tools[\s\S]*?>DEGAP TelSeeker<\/span>[\s\S]*?>Teloclip<\/span>[\s\S]*?>Telocomp<\/span>/);
-  assert.match(bothHtml, /data-manual-ref-motif-input[\s\S]*?value="TTTAGGG"/);
+  assert.match(bothHtml, /data-manual-ref-motif-default-hint[^>]*>当前默认 Motif: TTTAGGG</);
+  assert.match(bothHtml, /manual-ref-tool-badge is-tool-degap">DEGAP GapFiller<\/span>/);
+  assert.match(bothHtml, /manual-ref-tool-badge is-tool-degap">DEGAP TelSeeker<\/span>/);
+  assert.match(bothHtml, /manual-ref-tool-badge is-tool-teloclip">Teloclip<\/span>/);
+  // Single shared top-level Motif input at top of Tel block, NOT inside individual Tel job rows.
+  assert.equal((bothHtml.match(/data-manual-ref-motif-input/g) || []).length, 1);
+  assert.match(bothHtml, /data-manual-ref-tel-motif-bar[\s\S]*?data-manual-ref-motif-input[\s\S]*?value="TTTAGGG"[\s\S]*?placeholder="默认: TTTAGGG"/);
+  const telListStart = bothHtml.indexOf('data-manual-ref-tel-row="Chr01\ttel_left\tseg-1"');
+  assert.ok(telListStart > 0);
+  assert.doesNotMatch(bothHtml.slice(telListStart), /data-manual-ref-motif-input/);
   assert.match(bothHtml, /data-manual-ref-settings-open/);
-  assert.match(bothHtml, /button primary tiny manual-ref-export-primary"[\s\S]*?data-manual-ref-export="current-chr"[\s\S]*?导出 \(3\)/);
+  assert.match(bothHtml, /button primary tiny manual-ref-export-primary"[\s\S]*?data-manual-ref-export="current-chr"[\s\S]*?导出 \(4\)/);
   assert.doesNotMatch(bothHtml, /manual-ref-quick-add/);
 
   // Only Gap present -> Tel block is NOT rendered.
@@ -95,10 +110,11 @@ test("renderManualRefinementCard renders separate Gap and Tel blocks, per-tool g
   assert.match(gapOnlyHtml, /data-manual-ref-gap-section/);
   assert.doesNotMatch(gapOnlyHtml, /data-manual-ref-tel-section/);
 
-  // Only Tel present -> Gap block is NOT rendered.
+  // Only Tel present -> Gap block is NOT rendered; motif default hint adapts to empty/multiple project rules.
   const telOnlyHtml = renderManualRefinementCard(
     {
       chrName: "Chr01",
+      telomereMotifs: [],
       locale: "zh",
       manualRefinement: {
         panelOpen: true,
@@ -109,6 +125,55 @@ test("renderManualRefinementCard renders separate Gap and Tel blocks, per-tool g
   );
   assert.doesNotMatch(telOnlyHtml, /data-manual-ref-gap-section/);
   assert.match(telOnlyHtml, /data-manual-ref-tel-section/);
+  assert.match(telOnlyHtml, /data-manual-ref-motif-default-hint[^>]*>当前项目未设置默认 Motif，请手动填写</);
+  assert.match(telOnlyHtml, /placeholder="无默认，请填写"/);
+
+  const multiMotifEnHtml = renderManualRefinementCard(
+    {
+      chrName: "Chr01",
+      telomereMotifs: ["TTAGGG", "TTTAGGG"],
+      locale: "en",
+      manualRefinement: {
+        panelOpen: true,
+        loci: [{ chr: "Chr01", kind: "tel_right", segmentId: "seg-2", label: "ctg_r", tools: ["degap", "telocomp"] }],
+      },
+    },
+    { escapeAttr, escapeHtml },
+  );
+  assert.equal((multiMotifEnHtml.match(/class="manual-ref-tel-row/g) || []).length, 2);
+  assert.equal((multiMotifEnHtml.match(/data-manual-ref-motif-input/g) || []).length, 1);
+  assert.match(multiMotifEnHtml, /data-manual-ref-motif-default-hint[^>]*>Multiple motifs \(TTAGGG \/ TTTAGGG\) — enter manually</);
+  assert.match(multiMotifEnHtml, /placeholder="Enter motif"/);
+
+  // Legacy caller omitting telomereMotifs -> graceful fallback placeholder, no missing/multiple warning.
+  const undefinedMotifZhHtml = renderManualRefinementCard(
+    {
+      chrName: "Chr01",
+      locale: "zh",
+      manualRefinement: {
+        panelOpen: true,
+        loci: [{ chr: "Chr01", kind: "tel_left", segmentId: "seg-1", label: "ctg_l", tools: ["degap"] }],
+      },
+    },
+    { escapeAttr, escapeHtml },
+  );
+  assert.equal((undefinedMotifZhHtml.match(/data-manual-ref-motif-input/g) || []).length, 1);
+  assert.doesNotMatch(undefinedMotifZhHtml, /data-manual-ref-motif-default-hint/);
+  assert.match(undefinedMotifZhHtml, /placeholder="项目默认"/);
+
+  const undefinedMotifEnHtml = renderManualRefinementCard(
+    {
+      chrName: "Chr01",
+      locale: "en",
+      manualRefinement: {
+        panelOpen: true,
+        loci: [{ chr: "Chr01", kind: "tel_left", segmentId: "seg-1", label: "ctg_l", tools: ["degap"] }],
+      },
+    },
+    { escapeAttr, escapeHtml },
+  );
+  assert.doesNotMatch(undefinedMotifEnHtml, /data-manual-ref-motif-default-hint/);
+  assert.match(undefinedMotifEnHtml, /placeholder="Default"/);
 });
 
 test("renderManualRefinementCard renders top-right settings modal with 4 tool tabs and reads tab", () => {
@@ -144,7 +209,7 @@ test("renderManualRefinementCard renders top-right settings modal with 4 tool ta
 
   assert.match(modalHtml, /data-manual-ref-settings-modal/);
   assert.match(modalHtml, /data-manual-ref-settings-scope-notice[^>]*>Saved per project · changes apply automatically</);
-  assert.match(modalHtml, /data-manual-ref-settings-tab="degap"/);
+  assert.match(modalHtml, /data-manual-ref-settings-tab="degap"[^>]*>DEGAP<span class="manual-ref-custom-dot"/);
   assert.match(modalHtml, /data-manual-ref-settings-tab="lrgapcloser"/);
   assert.match(modalHtml, /data-manual-ref-settings-tab="tgsgapcloser"[\s\S]*?aria-selected="true"/);
   assert.match(modalHtml, /data-manual-ref-settings-tab="quartet"/);
@@ -204,6 +269,23 @@ test("registerManualRefinementLocus adds unique (gap, tool) jobs and remove-tool
     closest: (selector) => (selector === "[data-manual-ref-remove-tool]" ? removeLast : null),
   };
   handlers.click({ target: removeLast });
+  assert.equal(state.assembly.degap.manualRefinement.loci.length, 0);
+
+  // Telomere jobs follow the exact same per-(tel, tool) add/remove lifecycle.
+  assert.equal(registerManualRefinementLocus(host, store, { chrName: "Chr01", kind: "tel_left", segmentId: "seg-1", tool: "degap" }), true);
+  assert.equal(registerManualRefinementLocus(host, store, { chrName: "Chr01", kind: "tel_left", segmentId: "seg-1", tool: "teloclip" }), true);
+  assert.deepEqual(state.assembly.degap.manualRefinement.loci[0].tools, ["degap", "teloclip"]);
+  const removeTelOne = {
+    dataset: { manualRefLocusKey: "Chr01\ttel_left\tseg-1", manualRefTool: "degap" },
+    closest: (selector) => (selector === "[data-manual-ref-remove-tool]" ? removeTelOne : null),
+  };
+  handlers.click({ target: removeTelOne });
+  assert.deepEqual(state.assembly.degap.manualRefinement.loci[0].tools, ["teloclip"]);
+  const removeTelLast = {
+    dataset: { manualRefLocusKey: "Chr01\ttel_left\tseg-1", manualRefTool: "teloclip" },
+    closest: (selector) => (selector === "[data-manual-ref-remove-tool]" ? removeTelLast : null),
+  };
+  handlers.click({ target: removeTelLast });
   assert.equal(state.assembly.degap.manualRefinement.loci.length, 0);
 });
 
@@ -370,10 +452,91 @@ test("manual refinement feedback renders as a transient Final Path toast and aut
     { manualRefinement: state.assembly.degap.manualRefinement },
     { escapeHtml },
   );
-  assert.match(toastHtml, /class="final-path-toast-wrap"[\s\S]*class="final-path-toast is-ok"[\s\S]*>已添加 DEGAP<\/p>/);
+  assert.match(toastHtml, /class="final-path-toast-wrap"[\s\S]*class="final-path-toast is-ok"[\s\S]*>已添加 DEGAP GapFiller<\/p>/);
   assert.equal(scheduled.length, 1);
   assert.equal(scheduled[0].ms, 1200);
   scheduled[0].fn();
   assert.equal(renderManualRefinementToast({ manualRefinement: state.assembly.degap.manualRefinement }, { escapeHtml }), "");
   assert.equal(rerenders, 2);
+});
+
+test("single top-level Tel motif input syncs across queued and newly added Tel loci and export request", () => {
+  const handlers = {};
+  const host = { addEventListener: (name, fn) => { handlers[name] = fn; } };
+  let state = {
+    locale: "zh",
+    assembly: {
+      selectedChrName: "Chr01",
+      finalPathByChr: { Chr01: sampleFinalPathEntry },
+      degap: { manualRefinement: { loci: [] } },
+    },
+  };
+  const store = { getState: () => state, setState: (next) => { state = next; } };
+  bindManualRefinementCard(host, store);
+
+  // Queue first Tel locus (left) and verify toast uses DEGAP TelSeeker.
+  assert.equal(registerManualRefinementLocus(host, store, { chrName: "Chr01", kind: "tel_left", segmentId: "seg-1", tool: "degap" }), true);
+  assert.equal(state.assembly.degap.manualRefinement.feedback, "已添加左端粒 · DEGAP TelSeeker");
+  assert.equal(registerManualRefinementLocus(host, store, { chrName: "Chr01", kind: "tel_left", segmentId: "seg-1", tool: "teloclip" }), true);
+
+  // Leaving shared motif blank omits motif from export request so backend resolves telomere_rule.
+  const emptyMotifReq = buildManualRefinementExportRequest(state.assembly.degap.manualRefinement, { scope: "current-chr", chrName: "Chr01" });
+  assert.equal(emptyMotifReq.ok, true);
+  assert.equal("motif" in emptyMotifReq.request.loci[0], false);
+
+  // Edit the single shared motif input -> syncs to state.telMotif and all queued Tel loci.
+  const sharedInput = {
+    value: " ccctaa ",
+    dataset: {},
+    closest: (selector) => (selector === "[data-manual-ref-motif-input]" ? sharedInput : null),
+  };
+  handlers.change({ target: sharedInput });
+  assert.equal(state.assembly.degap.manualRefinement.telMotif, "CCCTAA");
+  assert.equal(state.assembly.degap.manualRefinement.loci[0].motif, "CCCTAA");
+
+  // Queue a second Tel locus (right) in the same draft -> inherits shared motif automatically.
+  assert.equal(registerManualRefinementLocus(host, store, { chrName: "Chr01", kind: "tel_right", segmentId: "seg-2", tool: "telocomp" }), true);
+  assert.equal(state.assembly.degap.manualRefinement.loci.length, 2);
+  assert.deepEqual(state.assembly.degap.manualRefinement.loci.map((item) => item.motif), ["CCCTAA", "CCCTAA"]);
+
+  // Export request emits shared motif for all Tel loci.
+  const syncedReq = buildManualRefinementExportRequest(state.assembly.degap.manualRefinement, { scope: "current-chr", chrName: "Chr01" });
+  assert.equal(syncedReq.ok, true);
+  assert.deepEqual(syncedReq.request.loci, [
+    { chr: "Chr01", kind: "tel_left", segment_id: "seg-1", tools: ["degap", "teloclip"], motif: "CCCTAA" },
+    { chr: "Chr01", kind: "tel_right", segment_id: "seg-2", tools: ["telocomp"], motif: "CCCTAA" },
+  ]);
+
+  // Invalid motif is rejected by export validation.
+  const invalidInput = {
+    value: "TTXG",
+    dataset: {},
+    closest: (selector) => (selector === "[data-manual-ref-motif-input]" ? invalidInput : null),
+  };
+  handlers.change({ target: invalidInput });
+  const invalidReq = buildManualRefinementExportRequest(state.assembly.degap.manualRefinement, { scope: "current-chr", chrName: "Chr01", locale: "en" });
+  assert.equal(invalidReq.ok, false);
+  assert.match(invalidReq.error, /Invalid telomere motif/);
+
+  // Clearing shared motif input clears all Tel loci and omits motif from export again.
+  const clearInput = {
+    value: "",
+    dataset: {},
+    closest: (selector) => (selector === "[data-manual-ref-motif-input]" ? clearInput : null),
+  };
+  handlers.change({ target: clearInput });
+  assert.equal(state.assembly.degap.manualRefinement.telMotif, "");
+  assert.deepEqual(state.assembly.degap.manualRefinement.loci.map((item) => item.motif), ["", ""]);
+  const clearedReq = buildManualRefinementExportRequest(state.assembly.degap.manualRefinement, { scope: "current-chr", chrName: "Chr01" });
+  assert.equal(clearedReq.ok, true);
+  assert.equal(clearedReq.request.loci.every((item) => !("motif" in item)), true);
+
+  // Backward compatibility: legacy persisted draft with loci[i].motif and no telMotif restores cleanly.
+  const restored = normalizeManualRefinementState({
+    loci: [{ chr: "Chr01", kind: "tel_left", segmentId: "seg-1", tools: ["degap"], motif: "TTTAGGG" }],
+  });
+  assert.equal(restored.telMotif, "TTTAGGG");
+  const restoredReq = buildManualRefinementExportRequest(restored, { scope: "current-chr", chrName: "Chr01" });
+  assert.equal(restoredReq.ok, true);
+  assert.equal(restoredReq.request.loci[0].motif, "TTTAGGG");
 });

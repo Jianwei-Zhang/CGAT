@@ -11,7 +11,7 @@ use crate::reference_segments::{
 };
 
 mod end_marks;
-pub use end_marks::project_marker_sources;
+pub use end_marks::{project_marker_sources, project_telomere_motifs};
 pub mod overview;
 #[cfg(test)]
 mod performance_profile;
@@ -2506,6 +2506,20 @@ mod tests {
             list_chr_view_ctgs_with_connection_options(&conn, 1, None, Some(2), false).unwrap();
         assert_eq!(preview[0].preview_marks.len(), 2);
         assert!(preview[0].telomere_marks.is_empty());
+        assert_eq!(
+            project_telomere_motifs(&db_path).unwrap(),
+            vec!["TTAGGG".to_string()]
+        );
+        conn.execute(
+            "INSERT INTO telomere_rule (rule_id, motif, min_repeat, reverse_complement)
+             VALUES ('tel2', 'tttaggg', 20, 1)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            project_telomere_motifs(&db_path).unwrap(),
+            vec!["TTAGGG".to_string(), "TTTAGGG".to_string()]
+        );
     }
 
     #[test]

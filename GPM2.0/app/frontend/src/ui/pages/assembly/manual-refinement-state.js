@@ -12,12 +12,19 @@ export const MANUAL_REFINEMENT_GAP_TOOLS = Object.freeze([
 ]);
 
 export const MANUAL_REFINEMENT_TOOL_LABELS = Object.freeze({
-  degap: "DEGAP",
+  degap: "DEGAP GapFiller",
   tgsgapcloser: "TGS-GapCloser",
   quartet: "quarTeT",
   lrgapcloser: "LR_Gapcloser",
   teloclip: "Teloclip",
   telocomp: "Telocomp",
+});
+
+export const MANUAL_REFINEMENT_SETTINGS_TAB_LABELS = Object.freeze({
+  degap: "DEGAP",
+  tgsgapcloser: "TGS-GapCloser",
+  quartet: "quarTeT",
+  lrgapcloser: "LR_Gapcloser",
 });
 
 export const MANUAL_REFINEMENT_TEL_TOOLS = Object.freeze([
@@ -350,12 +357,24 @@ export function addManualRefinementTelTool(loci, candidate, tool = "degap") {
     ));
     return { loci: next, added: true, duplicate: false, tool: requestedTool };
   }
+  const inheritedMotif = normalizedCandidate.motif
+    || list.find((item) => item.kind !== "gap" && item.motif)?.motif
+    || "";
   const nextLocus = normalizeManualRefinementLocus({
     ...normalizedCandidate,
+    motif: inheritedMotif,
     tool: requestedTool,
     tools: [requestedTool],
   });
   return { loci: [...list, nextLocus], added: true, duplicate: false, tool: requestedTool };
+}
+
+export function setManualRefinementTelMotif(loci, motif) {
+  const normalizedMotif = normalizeString(motif).toUpperCase();
+  return (Array.isArray(loci) ? loci : [])
+    .map(normalizeManualRefinementLocus)
+    .filter(Boolean)
+    .map((item) => (item.kind === "gap" ? item : { ...item, motif: normalizedMotif }));
 }
 
 export function removeManualRefinementTelTool(loci, locusKey, tool) {
@@ -482,8 +501,16 @@ export function normalizeManualRefinementState(value = {}) {
     })
     .slice(0, 20);
   const toolParams = normalizeManualRefinementToolParams(source.toolParams ?? source.tool_parameters);
+  const hasExplicitTelMotif = Object.prototype.hasOwnProperty.call(source, "telMotif")
+    && source.telMotif !== undefined
+    && source.telMotif !== null;
+  const derivedTelMotif = loci.find((item) => item.kind !== "gap" && item.motif)?.motif || "";
+  const telMotif = hasExplicitTelMotif
+    ? normalizeString(source.telMotif).toUpperCase()
+    : derivedTelMotif;
   return {
     loci,
+    telMotif,
     readsMode: source.readsMode === "override" ? "override" : "inherit",
     hifiReadsInput: normalizeString(source.hifiReadsInput),
     ontReadsInput: normalizeString(source.ontReadsInput),
@@ -509,11 +536,13 @@ export function buildManualRefinementStateForPersistence(value) {
     && !normalized.exportedBatches.length
     && normalized.readsMode === "inherit"
     && !customToolParams
+    && !normalized.telMotif
   ) {
     return null;
   }
   return {
     loci: normalized.loci,
+    ...(normalized.telMotif ? { telMotif: normalized.telMotif } : {}),
     readsMode: normalized.readsMode,
     hifiReadsInput: normalized.readsMode === "override" ? normalized.hifiReadsInput : "",
     ontReadsInput: normalized.readsMode === "override" ? normalized.ontReadsInput : "",
@@ -727,20 +756,23 @@ export function buildManualRefinementExportRequest(
       segment_id: locus.segmentId,
       tools: locus.tools,
     };
-    if (locus.kind !== "gap" && locus.motif) {
-      const validMotif = normalizeManualRefinementMotif(locus.motif);
-      if (!validMotif) {
-        return {
-          ok: false,
-          scope: normalizedScope,
-          chrName: normalizedChr,
-          loci: scopedLoci,
-          error: isEn
-            ? `Invalid telomere motif for ${locus.chr}: use A/C/G/T letters only.`
-            : `${locus.chr} 的端粒 motif 无效：仅支持 A/C/G/T 字母。`,
-        };
+    if (locus.kind !== "gap") {
+      const rawMotif = locus.motif || normalized.telMotif;
+      if (rawMotif) {
+        const validMotif = normalizeManualRefinementMotif(rawMotif);
+        if (!validMotif) {
+          return {
+            ok: false,
+            scope: normalizedScope,
+            chrName: normalizedChr,
+            loci: scopedLoci,
+            error: isEn
+              ? `Invalid telomere motif for ${locus.chr}: use A/C/G/T letters only.`
+              : `${locus.chr} 的端粒 motif 无效：仅支持 A/C/G/T 字母。`,
+          };
+        }
+        entry.motif = validMotif;
       }
-      entry.motif = validMotif;
     }
     requestLoci.push(entry);
   }

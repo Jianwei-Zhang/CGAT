@@ -300,14 +300,18 @@ function resolveRefinementScopes(state) {
   return null;
 }
 
-function formatToolLabel(tool) {
+function formatToolLabel(tool, kindOrFamily = "gap") {
   const normalized = normalizeString(tool).toLowerCase();
+  const family = normalizeString(kindOrFamily).toLowerCase();
+  if (family === "tel" || family === "tel_left" || family === "tel_right") {
+    return MANUAL_REFINEMENT_TEL_TOOL_LABELS[normalized] || MANUAL_REFINEMENT_TOOL_LABELS[normalized] || normalizeString(tool);
+  }
   return MANUAL_REFINEMENT_TOOL_LABELS[normalized] || normalizeString(tool);
 }
 
-function formatTools(tools) {
+function formatTools(tools, kindOrFamily = "gap") {
   return (Array.isArray(tools) ? tools : [])
-    .map((tool) => formatToolLabel(tool))
+    .map((tool) => formatToolLabel(tool, kindOrFamily))
     .filter(Boolean)
     .join(", ");
 }
@@ -834,7 +838,7 @@ function renderImportedLocusRow(locus, copy, busy) {
     const legacyDetails = locus.candidates
       .map((candidate) => {
         const parts = [
-          formatToolLabel(candidate.tool),
+          formatToolLabel(candidate.tool, locus.kind),
           candidate.ctgName || "",
           candidate.sha256 ? candidate.sha256.slice(0, 12) : "",
         ].filter(Boolean);
@@ -882,9 +886,9 @@ function renderImportedLocusRow(locus, copy, busy) {
       <span>${escapeHtml(kindLabel(locus.kind, copy))}</span>
       ${locus.targetLabel ? `<span class="muted">${escapeHtml(locus.targetLabel)}</span>` : ""}
       ${stateBadge}
-      ${activeTool ? `<span class="project-refinement-tag">${escapeHtml(`${copy.activeToolPrefix}: ${formatToolLabel(activeTool)}`)}</span>` : ""}
+      ${activeTool ? `<span class="project-refinement-tag">${escapeHtml(`${copy.activeToolPrefix}: ${formatToolLabel(activeTool, locus.kind)}`)}</span>` : ""}
       ${formatPatchLengthBadge(displayPatchLength, copy)}
-      ${locus.equivalentTools.length ? `<span class="muted">${escapeHtml(`${copy.equivalentPrefix}: ${formatTools(locus.equivalentTools)}`)}</span>` : ""}
+      ${locus.equivalentTools.length ? `<span class="muted">${escapeHtml(`${copy.equivalentPrefix}: ${formatTools(locus.equivalentTools, locus.kind)}`)}</span>` : ""}
     </div>
     <div class="project-refinement-item-actions">
       ${undoButton}
@@ -984,24 +988,26 @@ function buildRefinementOverviewGroups({ auto, manual }, copy) {
     const batchKey = `imported:${batch.batchSha256 || batch.resultSha256}`;
     const shortId = (batch.batchSha256 || batch.resultSha256 || "").slice(0, 6);
     const toolStats = new Map();
-    const ensureTool = (toolKey) => {
-      if (!toolStats.has(toolKey)) {
-        toolStats.set(toolKey, { total: 0, filled: 0, filledChrs: new Set(), allChrs: new Set() });
+    const ensureTool = (family, toolKey) => {
+      const statKey = `${family}:${toolKey}`;
+      if (!toolStats.has(statKey)) {
+        toolStats.set(statKey, { family, toolKey, total: 0, filled: 0, filledChrs: new Set(), allChrs: new Set() });
       }
-      return toolStats.get(toolKey);
+      return toolStats.get(statKey);
     };
     for (const locus of batch.loci) {
+      const family = locus.kind === "gap" ? "gap" : "tel";
       if (locus.isLegacy) {
         const legacyTools = locus.candidates.length ? locus.candidates.map((c) => c.tool) : ["degap"];
         for (const toolKey of new Set(legacyTools)) {
-          const stat = ensureTool(toolKey);
+          const stat = ensureTool(family, toolKey);
           stat.total += 1;
           if (locus.chr) stat.allChrs.add(locus.chr);
         }
         continue;
       }
       for (const candidate of locus.candidates) {
-        const stat = ensureTool(candidate.tool);
+        const stat = ensureTool(family, candidate.tool);
         stat.total += 1;
         if (locus.chr) stat.allChrs.add(locus.chr);
         if (locus.kind === "gap" ? candidate.status === "closed" : candidate.status === "extended") {
@@ -1011,9 +1017,9 @@ function buildRefinementOverviewGroups({ auto, manual }, copy) {
       }
     }
     const manualRows = [];
-    for (const [toolKey, stat] of toolStats.entries()) {
+    for (const stat of toolStats.values()) {
       manualRows.push({
-        tool: formatToolLabel(toolKey) || "—",
+        tool: formatToolLabel(stat.toolKey, stat.family) || "—",
         filled: batch.isLegacyOnly ? null : stat.filled,
         total: stat.total,
         chromosomes: batch.isLegacyOnly
@@ -1045,19 +1051,21 @@ function buildRefinementOverviewGroups({ auto, manual }, copy) {
     const shortId = (batch.batchSha256 || "").slice(0, 6);
     const toolStats = new Map();
     for (const locus of batch.loci) {
+      const family = locus.kind === "gap" ? "gap" : "tel";
       for (const toolKey of locus.tools || []) {
-        if (!toolStats.has(toolKey)) {
-          toolStats.set(toolKey, { total: 0, chrs: new Set() });
+        const statKey = `${family}:${toolKey}`;
+        if (!toolStats.has(statKey)) {
+          toolStats.set(statKey, { family, toolKey, total: 0, chrs: new Set() });
         }
-        const stat = toolStats.get(toolKey);
+        const stat = toolStats.get(statKey);
         stat.total += 1;
         if (locus.chr) stat.chrs.add(locus.chr);
       }
     }
     const pendingRows = [];
-    for (const [toolKey, stat] of toolStats.entries()) {
+    for (const stat of toolStats.values()) {
       pendingRows.push({
-        tool: formatToolLabel(toolKey) || "—",
+        tool: formatToolLabel(stat.toolKey, stat.family) || "—",
         filled: null,
         total: stat.total,
         chromosomes: [...stat.chrs],
