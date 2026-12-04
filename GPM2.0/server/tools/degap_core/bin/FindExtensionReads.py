@@ -68,6 +68,25 @@ class FindExtensionReads(object):
 		self.kmer_size=kmer_size
 		self.kmer_num=kmer_num
 		self.out=out
+		# Initialize default read-selection attributes upfront so early exits
+		# (e.g. kmerFilterNoReads or inputFileNotFound) never raise AttributeError
+		# during logging or block mixed-mode ONT fallback.
+		self.selectMappingQuality = 20
+		self.selectAlignmentLength = 3000
+		self.selectNMAlignmentLengthratio = 0.1
+		self.selectReadsNum = 0
+		self.extensionReadsNum = 0
+		self.readsExtensionLength = 1000
+		self.extensionReadsEdge = 10
+		self.selectPotentialExtensionReadsAln = None
+		self.selectPotentialExtensionReadsID = []
+		self.extensionReadsAln = None
+		self.extensionReadsID = []
+		self.minimumThresholdReadsAln = None
+		self.minimumThresholdReadsID = []
+		self.minimumThresholdExtensionReadsAln = None
+		self.minimumThresholdExtensionReads = None
+		self.minimumThresholdExtensionReadsID = []
 		# 根据数据类型设置文件命名
 		if hasattr(self.roundInput.elongation.base, 'data_type'):
 			if self.roundInput.elongation.base.data_type == 'mixed':
@@ -131,7 +150,7 @@ class FindExtensionReads(object):
 					self.minimumExtensionReads()
 
 					# Check if minimumExtensionReads successfully set necessary attributes
-					if hasattr(self, 'minimumThresholdReadsAln'):
+					if getattr(self, 'minimumThresholdReadsAln', None):
 						logLine='minimumThresholdReadsAln\t'+self.minimumThresholdReadsAln+"\n"
 						logfilet.writelines(logLine)
 
@@ -139,11 +158,11 @@ class FindExtensionReads(object):
 						logLine='minimumThresholdReadsID\t'+';'.join(self.minimumThresholdReadsID)+"\n"
 						logfilet.writelines(logLine)
 
-					if hasattr(self, 'minimumThresholdExtensionReadsAln'):
+					if getattr(self, 'minimumThresholdExtensionReadsAln', None):
 						logLine='minimumThresholdExtensionReadsAln\t'+self.minimumThresholdExtensionReadsAln+"\n"
 						logfilet.writelines(logLine)
 
-					if hasattr(self, 'minimumThresholdExtensionReads'):
+					if getattr(self, 'minimumThresholdExtensionReads', None):
 						logLine='minimumThresholdExtensionReads\t'+self.minimumThresholdExtensionReads+"\n"
 						logfilet.writelines(logLine)
 
@@ -409,7 +428,8 @@ class FindExtensionReads(object):
 				ont_extensionReads_aln = self.roundInput.elongation.roundDir + f"/ont.extensionReads.{self.roundInput.elongation.base.tag}.bam"
 				ont_extension_output = self.roundInput.elongation.roundDir + f"/ont.extensionReads.{self.roundInput.elongation.base.tag}.fa"
 				
-				# 执行两层二分搜索
+				# 执行两层二分搜索（与 HiFi 二分搜索失败后进入 ONT 回退保持一致的起始最小延伸阈值）
+				self.readsExtensionLength = 10
 				success, final_mq, final_el, final_al, final_edge, ext_reads_id = \
 					self._binary_search_extension_reads(
 						ont_minimum_aln,
