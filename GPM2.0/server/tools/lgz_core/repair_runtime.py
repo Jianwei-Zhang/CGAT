@@ -223,6 +223,9 @@ def add_common_cli_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--delta-filter", dest="delta_filter", default="delta-filter")
     parser.add_argument("--show-coords", dest="show_coords", default="show-coords")
     parser.add_argument("--minimap2", default="minimap2")
+    parser.add_argument("--extra-raw-cache", action="append", type=Path, default=[],
+                        help="Read-only raw_mummer/v1 root; repeat for additional roots")
+    parser.add_argument("--memory-limit-gib", type=float, help="Local job cap in GiB; cannot increase another cap")
     parser.add_argument("--threads", type=int, default=10)
     parser.add_argument(
         "--execution-profile", choices=sorted(EXECUTION_PROFILES),
@@ -239,5 +242,11 @@ def add_common_cli_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def validate_common_cli_arguments(args: argparse.Namespace) -> None:
+    from . import memory_scope, raw_cache
+    if getattr(args, 'extra_raw_cache', None):
+        roots = [p.resolve(strict=True) for p in args.extra_raw_cache]
+        os.environ['GPM_LGZ_EXTRA_RAW_MUMMER_CACHE'] = os.pathsep.join(map(str, [*roots, *raw_cache.extra_roots()]))
+    if getattr(args, 'memory_limit_gib', None) is not None:
+        memory_scope.apply_cli_cap(args.memory_limit_gib)
     if args.threads < 1:
         fail("threads must be a positive integer")

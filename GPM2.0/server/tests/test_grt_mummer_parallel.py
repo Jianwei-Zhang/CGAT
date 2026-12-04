@@ -726,7 +726,12 @@ print(f'1 10000 | 1 10000 | 10000 10000 | 99.00 | {length} {qlength} | {name} {q
 
         raw = next((self.server / "grt/cache/step12/raw_mummer/v1").iterdir())
         (raw / "result.coords").write_text("corrupt\n")
-        self.run_alignment(source="verify-corruption")
+        with self.assertRaisesRegex(SystemExit, "invalid immutable raw MUMmer entry"):
+            self.run_alignment(source="verify-corruption")
+        self.assertEqual((raw / "result.coords").read_text(), "corrupt\n")
+        self.assertEqual(starts(), 3)
+        raw.rename(self.server / "quarantined-key")  # explicit offline maintenance
+        self.run_alignment(source="after-quarantine")
         self.assertEqual(starts(), 4)
         self.records[0] = ("donor-1", "G" + self.records[0][1][1:])
         self.update_target()

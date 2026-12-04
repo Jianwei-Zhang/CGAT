@@ -1,0 +1,479 @@
+"""Local, unprivileged fixture gates for raw-cache transport and memory accounting."""
+
+from concurrent.futures import ThreadPoolExecutor
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from server.tests import test_grt_repair_stages as stages
+from server.tools.lgz_core import (
+    job_headroom as meter,
+    memory_scope as scopes,
+    raw_cache,
+)
+from lgz_mummer_prewarm import shard, assign, Record, index_fasta, emit
+
+G = 1 << 30
+TOOLS = Path(__file__).resolve().parents[1] / "tools"
+
+
+class UniversalMeter(unittest.TestCase):
+    def proc(self, p, v2=True, member="/slurm/uid_1000/job_42/step_0"):
+        proc = p / "proc"
+        (proc / "self").mkdir(parents=True)
+        mount = p / "cg"
+        leaf = mount / member[1:]
+        leaf.mkdir(parents=True)
+        (proc / "meminfo").write_text("MemTotal:       33554432 kB\n")
+        (proc / "self/cgroup").write_text(
+            ("0::" if v2 else "1:memory:") + member + "\n"
+        )
+        (proc / "self/mountinfo").write_text(
+            f"1 0 0:1 / {mount} rw - "
+            + ("cgroup2 rw rw" if v2 else "cgroup rw rw,memory")
+            + "\n"
+        )
+        for d in (leaf, *leaf.parents):
+            for k, v in (
+                {
+                    "memory.max": 16 * G,
+                    "memory.current": 3 * G,
+                    "memory.events": "max 0\noom 0\noom_kill 0",
+                }
+                if v2
+                else {
+                    "memory.limit_in_bytes": 16 * G,
+                    "memory.usage_in_bytes": 3 * G,
+                    "memory.failcnt": 0,
+                }
+            ).items():
+                (d / k).write_text(str(v))
+            if d == mount:
+                break
+        return proc, leaf
+
+    def test_cgroup_native_v1_v2_and_caps(self):
+        for v2, path in (
+            (True, "/docker/cid"),
+            (False, "/kubepods.slice/pod1"),
+            (True, "/slurm/uid_1000/job_42/step_0"),
+        ):
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as td:
+                proc, d = self.proc(Path(td), v2, path)
+                grant = (None, "scheduler_unavailable", None)
+                s = meter.fast_job_sample(grant, proc=proc, env={})
+                self.assertEqual((s.limit, s.own, s.membership), (16 * G, 13 * G, path))
+                s = meter.fast_job_sample(
+                    grant, proc=proc, env={"GPM_JOB_MEMORY_LIMIT_BYTES": str(12 * G)}
+                )
+                self.assertEqual((s.limit, s.own), (12 * G, 9 * G))
+                if v2:
+                    (d / "memory.swap.current").write_text("1")
+                    self.assertIsNone(meter.fast_job_sample(grant, proc=proc, env={}))
+
+    def test_cold_donau_verified_limit_is_not_an_empty_job(self):
+        from server.tools.lgz_core import repair_mummer as engine
+        from contextlib import ExitStack
+        from threading import Event
+        from unittest.mock import Mock
+        import time
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ, GPM_MUMMER_GATE_MODE="auto"))
+            stack.enter_context(
+                patch.object(meter.resources, "_donau_job_id", return_value="12")
+            )
+            grant = (None, "donau", 40 * G)
+            probe = stack.enter_context(
+                patch.object(meter, "scheduler_headroom", return_value=grant)
+            )
+            fast = meter.ProcSample(
+                time.monotonic(), 40 * G, 33 * G, 33 * G, 100 * G, 0, "/job"
+            )
+            reads = stack.enter_context(
+                patch.object(meter, "fast_job_sample", side_effect=[None, fast])
+            )
+            stack.enter_context(
+                patch.object(engine.mummer_attempt, "capable", return_value=True)
+            )
+            stack.enter_context(patch.object(engine.time, "sleep"))
+            # Prevent an asynchronous epoch racing the two-call initialization fixture.
+            stack.enter_context(
+                patch.object(
+                    engine.mummer_controller.Controller, "_loop", return_value=None
+                )
+            )
+            g = engine.configured_gate(
+                Mock(),
+                2,
+                [1, 2],
+                meter.Sample(None, "none", 100 * G, None, "scheduler_unavailable"),
+                Event(),
+                stack,
+            )
+            self.assertEqual(g.mode, "adaptive")
+            self.assertIs(g.sample, fast)
+            probe.assert_called_once_with(include_limit=True)
+            self.assertIn(unittest.mock.call(grant), reads.call_args_list)
+
+    def test_adapters(self):
+        with tempfile.TemporaryDirectory() as td:
+            proc, _ = self.proc(Path(td))
+            cap = lambda env: scopes.declared_cap(env, proc)
+            self.assertEqual(
+                cap(
+                    dict(
+                        SLURM_JOB_ID="42",
+                        SLURM_MEM_PER_CPU="8192",
+                        SLURM_CPUS_ON_NODE="2",
+                    )
+                ),
+                (16 * G, "slurm"),
+            )
+            with self.assertRaises(ValueError):
+                cap(dict(SLURM_JOB_ID="43", SLURM_MEM_PER_NODE="16384"))
+            self.assertEqual(
+                cap(
+                    dict(
+                        LSB_JOBID="2",
+                        LSB_DJOB_MEMLIMIT="1048576",
+                        LSB_MEMLIMIT_ENFORCE="Y",
+                    )
+                ),
+                (G, "lsf"),
+            )
+            self.assertEqual(
+                cap(dict(LSB_JOBID="2", LSB_MEMLIMIT_ENFORCE="Y")), (None, None)
+            )
+            self.assertEqual(
+                cap(dict(PBS_JOBID="2.s", PBS_JOB_MEMORY_LIMIT_BYTES=str(G))),
+                (G, "pbs"),
+            )
+            self.assertEqual(
+                cap(dict(JOB_ID="3", SGE_JOB_MEMORY_LIMIT_BYTES=str(G))), (G, "sge")
+            )
+            for val in ("0", "1", "-2", "garbage", str(33 * G)):
+                with self.assertRaises(ValueError):
+                    cap({"GPM_JOB_MEMORY_LIMIT_BYTES": val})
+
+    def test_proc_fallback_not_eviction_proof_and_stale_room_is_only_a_bound(self):
+        group = "/batch/container_12_rg0_e01"
+        with tempfile.TemporaryDirectory() as td:
+            proc, _ = self.proc(Path(td), False, group)
+            caller = os.getpid()
+            pages = G // os.sysconf("SC_PAGE_SIZE")
+            for pid, ppid in ((caller, 1), (caller + 1, caller), (caller + 2, 1)):
+                d = proc / str(pid)
+                d.mkdir()
+                (d / "stat").write_text(f"{pid} (name) S {ppid} " + "0 " * 17 + "428 0")
+                (d / "statm").write_text(f"{pages} {pages}")
+                (d / "cgroup").write_text(
+                    "1:memory:" + (group if pid != caller + 2 else "/other")
+                )
+            with patch.object(scopes, "hierarchy", side_effect=PermissionError()):
+                grant = (G, "donau", 8 * G)
+                s = meter.fast_job_sample(grant, proc=proc, env={})
+                self.assertIsInstance(s, meter.JobProcSample)
+                self.assertEqual((s.own, s.bound), (6 * G, G))
+                (proc / str(caller + 1) / "statm").write_text("0 0")
+                t = meter.fast_job_sample(grant, proc=proc, env={})
+                self.assertGreater(t.own, s.own)
+                self.assertEqual(t.bound, s.bound)
+                self.assertEqual(scopes.process_rss(proc, group, pid=caller), G)
+                read = Path.read_bytes
+
+                def deny_statm(path):
+                    if path.name == "statm":
+                        raise PermissionError("masked by procfs")
+                    return read(path)
+
+                with patch.object(Path, "read_bytes", deny_statm):
+                    self.assertIsNone(meter.fast_job_sample(grant, proc=proc, env={}))
+                (proc / str(caller) / "statm").unlink()
+                self.assertIsNone(meter.fast_job_sample(grant, proc=proc, env={}))
+
+    def test_job_scoped_proc_sample_admits_quantile_workers_after_single_outlier(self):
+        from server.tools.lgz_core.mummer_policy import Policy, Task
+
+        now = 1000.0
+        cohort = ("full", "recipe", "qsha", 22)
+        for sample, min_expected, max_expected in (
+            (meter.JobProcSample(now, 320 * G, 318 * G, 318 * G, 400 * G, 0, "/batch/container_12_rg0_e01"), 18, 64),
+            (meter.ProcSample(now, 320 * G, 318 * G, 318 * G, 400 * G, 0, "/user.slice"), 1, 4),
+        ):
+            policy = Policy(sample, 64, 1 << 26, 32 * G)
+            policy.width = 32
+            for idx in range(40):
+                policy.stats(Task(f"k{idx}", cohort, 4_000_000, 1 * G, idx)).observe(f"k{idx}", 1 * G, int(4.5 * G))
+            policy.stats(Task("outlier", cohort, 4_000_000, 1 * G, 99)).observe("outlier", 1 * G, int(65.7 * G))
+            active = []
+            for idx in range(30):
+                cand = Task(f"run-{idx}", cohort, 4_000_000, 1 * G, 100 + idx)
+                if not policy.fits(cand, active, now):
+                    break
+                active.append((cand, int(4 * G), int(4.5 * G), int(4 * G)))
+            self.assertGreaterEqual(len(active), min_expected)
+            self.assertLessEqual(len(active), max_expected)
+
+
+class CacheAndShards(unittest.TestCase):
+    def test_array_forms_and_sparse_rejection(self):
+        for env in (
+            dict(
+                SLURM_ARRAY_TASK_ID="4",
+                SLURM_ARRAY_TASK_MIN="2",
+                SLURM_ARRAY_TASK_STEP="2",
+                SLURM_ARRAY_TASK_MAX="6",
+            ),
+            dict(LSB_JOBINDEX="2", LSB_JOBINDEX_END="3"),
+            dict(PBS_ARRAY_INDEX="2", GPM_SHARD_COUNT="3"),
+            dict(
+                SGE_TASK_ID="3",
+                SGE_TASK_FIRST="1",
+                SGE_TASK_LAST="5",
+                SGE_TASK_STEPSIZE="2",
+            ),
+            dict(GPM_SHARD_INDEX="2", GPM_SHARD_COUNT="3"),
+        ):
+            self.assertEqual(shard("auto", env), (2, 3))
+        with self.assertRaises(ValueError):
+            shard(
+                "auto",
+                dict(
+                    SLURM_ARRAY_TASK_ID="0",
+                    SLURM_ARRAY_TASK_MIN="0",
+                    SLURM_ARRAY_TASK_MAX="9",
+                    SLURM_ARRAY_TASK_COUNT="2",
+                ),
+            )
+        with self.assertRaises(ValueError):
+            shard("0/2", {})
+        rec = {
+            k: Record(0, 0, v, k != "Z") for k, v in zip("ABCDEZ", [7, 4, 10, 5, 4, 18])
+        }
+        self.assertEqual(assign(rec, 1, 2), ["B", "C"])
+        self.assertEqual(assign(rec, 2, 2), ["A", "D", "E"])
+
+    def test_fasta_wrap_and_cross_line_gaps(self):
+        from lgz_core.stage_cache import fasta_bytes
+
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "q"
+            f.write_bytes(b">a\n" + b"n" * 65 + b"\n" + b"N" * 35 + b"\n>b\nNNN\n")
+            idx = index_fasta(f)
+            self.assertTrue(idx["a"].gap)
+            self.assertFalse(idx["b"].gap)
+            self.assertEqual(
+                emit(f, idx, idx),
+                hashlib.sha256(
+                    fasta_bytes([("a", "N" * 100), ("b", "NNN")])
+                ).hexdigest(),
+            )
+
+    def test_simultaneous_publish_and_nonempty_race(self):
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            src = r / "src"
+            src.mkdir()
+            (src / "coords").write_bytes(b"OK")
+            (src / "cache.json").write_bytes(b"{}")
+            dest = r / "pool/key"
+
+            def verify(d):
+                self.assertTrue(raw_cache.regular_entry(d, ["coords"]))
+                self.assertEqual((d / "coords").read_bytes(), b"OK")
+
+            def publish():
+                return raw_cache.publish(src, dest, ["coords"], verify)
+
+            with ThreadPoolExecutor(2) as pool:
+                self.assertEqual(
+                    sorted(
+                        x.result() for x in [pool.submit(publish), pool.submit(publish)]
+                    ),
+                    [False, True],
+                )
+            ino = dest.stat().st_ino
+            for err in (errno.EEXIST, errno.ENOTEMPTY):
+                with (
+                    patch("os.path.lexists", return_value=False),
+                    patch.object(
+                        raw_cache, "install_new", side_effect=OSError(err, "race")
+                    ),
+                ):
+                    self.assertTrue(publish())
+            (dest / "coords").unlink()
+            (dest / "coords").symlink_to(src / "coords")
+            with self.assertRaises(AssertionError):
+                publish()
+            self.assertEqual(dest.stat().st_ino, ino)
+            self.assertEqual(list(dest.parent.glob(".publish-*")), [])
+
+    def test_private_warm_import_and_unmodified_step1_consumer(self):
+        helper = stages.GrtRepairStagesTests()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = helper.make_server(root)
+            tools = helper.make_tools(root)
+            out = root / "warm"
+            imported = root / "imported"
+            env = dict(
+                os.environ,
+                FAKE_GRT_MINIMAP_LOG=str(root / "minimap.log"),
+                FAKE_GRT_MUMMER_LOG=str(root / "native.log"),
+                GPM_MUMMER_GATE_MODE="legacy",
+                PYTHONDONTWRITEBYTECODE="1",
+            )
+            opts = sum(
+                (
+                    ["--" + k.replace("_", "-"), str(v)]
+                    for k, v in tools.items()
+                    if k != "minimap2"
+                ),
+                [],
+            )
+
+            def warm(dst, *args, ok=True):
+                cp = subprocess.run(
+                    [
+                        sys.executable,
+                        str(TOOLS / "lgz_mummer_prewarm.py"),
+                        "--workspace",
+                        str(ws),
+                        "--cache-out",
+                        str(dst),
+                        *opts,
+                        *args,
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if ok:
+                    self.assertEqual(cp.returncode, 0, cp.stderr)
+                    return json.loads(cp.stdout)
+                self.assertNotEqual(cp.returncode, 0)
+
+            def stamp():
+                return {
+                    p.relative_to(ws): (p.stat().st_mtime_ns, p.stat().st_size)
+                    for p in ws.rglob("*")
+                }
+
+            reference = root / "cold-reference"
+            shutil.copytree(ws, reference)
+            before = stamp()
+            plan = warm(out, "--plan-only")
+            self.assertGreater(plan["missing"], 0)
+            self.assertFalse(out.exists())
+            warm(ws / "forbidden", ok=False)
+            cold = warm(out)
+            self.assertEqual(cold["published"], plan["missing"])
+            self.assertEqual(warm(out, "--verify-only")["missing"], 0)
+            self.assertEqual(
+                warm(imported, "--import-from", str(out))["published"],
+                cold["published"],
+            )
+            self.assertEqual(before, stamp())
+            native = (root / "native.log").read_bytes()
+            env["GPM_LGZ_EXTRA_RAW_MUMMER_CACHE"] = str(imported)
+            cp = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOLS / "lgz_step1.py"),
+                    "--server-dir",
+                    str(ws),
+                    "--minimap2",
+                    str(tools["minimap2"]),
+                    *opts,
+                    "--threads",
+                    "2",
+                    "--step1-mummer-scope",
+                    "full",
+                ],
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(cp.returncode, 0, cp.stderr)
+            self.assertIn("CACHE_HIT", cp.stdout)
+            self.assertEqual((root / "native.log").read_bytes(), native)
+            self.assertTrue((ws / "grt/checkpoints/step1.json").exists())
+            cmd = list(cp.args)
+            cmd[cmd.index(str(ws))] = str(reference)
+            del env["GPM_LGZ_EXTRA_RAW_MUMMER_CACHE"]
+            ref = subprocess.run(
+                cmd, env=env, text=True, capture_output=True, timeout=30
+            )
+            self.assertEqual(ref.returncode, 0, ref.stderr)
+            cold_root = reference / "grt/cache/step12/raw_mummer/v1"
+            self.assertEqual(
+                {p.name for p in cold_root.iterdir()}, {p.name for p in out.iterdir()}
+            )
+            for entry in cold_root.iterdir():
+                warm = (out / entry.name / "result.coords").read_bytes()
+                self.assertEqual(
+                    warm, (imported / entry.name / "result.coords").read_bytes()
+                )
+                self.assertIn(
+                    warm,
+                    [
+                        p.read_bytes()
+                        for p in (ws / "grt/cache/step12/step1/mummer").glob(
+                            "*/*/result.coords"
+                        )
+                    ],
+                )
+                # Native show-coords puts its two actual FASTA paths on line 1.
+                # Preserve that line on transport; for independent cold runs,
+                # compare their content-addressed basenames and ALL remaining bytes.
+                ch, cb = (entry / "result.coords").read_bytes().split(b"\n", 1)
+                wh, wb = warm.split(b"\n", 1)
+                self.assertEqual(
+                    [os.path.basename(x) for x in ch.split()],
+                    [os.path.basename(x) for x in wh.split()],
+                )
+                self.assertIn(b"99.00", wb)
+                self.assertEqual(cb, wb)
+            self.assertEqual(
+                (reference / "grt/q/q1.fa").read_bytes(),
+                (ws / "grt/q/q1.fa").read_bytes(),
+            )
+            # A forged self-consistent hash manifest is not coordinate validation.
+            entry = next(imported.iterdir())
+            coords = entry / "result.coords"
+            coords.write_bytes(coords.read_bytes().replace(b"Chr01", b"NotThisQuery"))
+            receipt = entry / "cache.json"
+            row = json.loads(receipt.read_bytes())
+            row["output_hashes"]["result.coords"] = hashlib.sha256(
+                coords.read_bytes()
+            ).hexdigest()
+            receipt.write_text(json.dumps(row))
+            warm_result = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOLS / "lgz_mummer_prewarm.py"),
+                    "--workspace",
+                    str(ws),
+                    "--cache-out",
+                    str(imported),
+                    "--verify-only",
+                    *opts,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(warm_result.returncode, 0)
+            self.assertIn("coords query is not Chr01", warm_result.stderr)

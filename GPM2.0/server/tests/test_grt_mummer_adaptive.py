@@ -317,6 +317,21 @@ class Lifecycle(unittest.TestCase):
             self.assertTrue(g.drain_only)
         self.assertRaisesRegex(RuntimeError, "no verified reclaim", g._dispatch, time.monotonic())
 
+    def test_post_exit_relief_uses_live_own_not_stale_scheduler_bound(self):
+        g = self.gate()
+        g.relief = 30 * G
+        g.samples_since_exit = 2
+        fresh = sample(time.monotonic(), own=36 * G, bound=30 * G)
+        with patch.object(meter, 'fast_job_sample', return_value=fresh):
+            g._epoch()
+        self.assertIsNone(g.relief)
+        self.assertFalse(g.drain_only)
+        g.sample = meter.ProcSample(*fresh)
+        with patch.object(meter, 'fast_job_sample', return_value=g.sample), patch.object(g, '_request') as signal:
+            g.policy.alarm = True
+            g._epoch()
+            signal.assert_not_called()
+
     def test_single_outstanding_victim_ranking_stage_rollover_and_sole(self):
         g = self.gate()
         at = time.monotonic()
@@ -533,6 +548,8 @@ class Equivalence(unittest.TestCase):
                     self.assertTrue(submit()[1])
                     if mode == "adaptive":
                         (path / "result.coords").write_text("corrupt")
+                        if kind == "full":  # immutable full keys require explicit offline quarantine
+                            path.rename(root / "quarantined-full-key")
                         self.assertFalse(submit()[1])
                         self.assertEqual((path / "result.coords").read_bytes(), digests[1])
                         self.assertEqual(

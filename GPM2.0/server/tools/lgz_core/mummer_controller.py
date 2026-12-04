@@ -188,7 +188,15 @@ class Controller:
             s = job_headroom.fast_job_sample(grant)
             if not s:
                 return None
-            return s, [(a, g, i, mummer_rss.group_memory(g, membership=s.membership)) for a, g, i in groups]
+            def child_memory(group):
+                if s.membership:
+                    return mummer_rss.group_memory(group, membership=s.membership)
+                # No memory controller mounted: registered group identity still
+                # binds RSS/HWM. Never infer private reclaim from these values.
+                row = mummer_rss.group_memory(group)
+                return (*row, 0) if row else None
+
+            return s, [(a, g, i, child_memory(g)) for a, g, i in groups]
 
         snapshot = bounded_read(read) if time.monotonic() - at <= 36 else None
         s, readings = snapshot or (None, [])
@@ -197,6 +205,7 @@ class Controller:
             if (
                 not s
                 or now - s.at > 4
+                or type(s) is not type(self.sample)
                 or s.membership != self.sample.membership
                 or s.limit != self.sample.limit
             ):
@@ -219,6 +228,10 @@ class Controller:
             self.policy.tick(s, active, bool(self.pending))
             if s.at > self.last_exit:
                 self.samples_since_exit += 1
+            if isinstance(s, job_headroom.AdmissionSample):
+                # RSS omits page cache/kernel charges, and a shared ancestor may
+                # include siblings. Use these for pacing, never to request a kill.
+                return
             if self.policy.alarm and s.own * 100 <= 12 * s.limit:
                 if self.critical_since is None:
                     self.critical_since = now

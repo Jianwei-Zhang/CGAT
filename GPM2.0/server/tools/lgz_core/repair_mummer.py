@@ -16,7 +16,7 @@ except ModuleNotFoundError:  # Imported through server.tools.
     from ..run_resources import execution_threads
 
 from .repair_common import *
-from . import job_headroom, mummer_rss, mummer_attempt, mummer_controller
+from . import raw_cache, job_headroom, mummer_rss, mummer_attempt, mummer_controller
 from contextlib import ExitStack, contextmanager
 from .mummer import active_group_observer
 from threading import Condition, Timer
@@ -113,6 +113,8 @@ class MummerExecution:
     cache_locks: dict[Path, object] = field(default_factory=dict, init=False, repr=False)
     cache_locks_guard: object = field(default_factory=Lock, init=False, repr=False)
 
+    raw_root: Path | None = None
+    extra_raw: tuple[Path, ...] = ()
     recovery: RecoveringAdmission | None = None
     gate: MemoryGate | None = None
     partition_tail: object = field(default=None, init=False, repr=False)
@@ -133,18 +135,21 @@ class MummerExecution:
         if isinstance(self.gate, mummer_controller.Controller):
             recipe = {"tools": {n: command_identity(v) for n,v in tools.items()},
                       "parameters": lgz_mummer_parameters(1)}
-            payload = {"raw_alignment_version": 1, "target_sha256": self.inputs[index].sha256,
-                       "query_sha256": query_digest, **recipe}
-            if kind == "screen": payload["screen_version"] = 1
-            key = json_hash(payload)
+            if kind == "screen":
+                key = json_hash({"raw_alignment_version": 1, "target_sha256": self.inputs[index].sha256,
+                                 "query_sha256": query_digest, "screen_version": 1, **recipe})
+            else:
+                _, _, key, _, _ = raw_mummer_cache_identity(args[0], [], query_digest, tools, self.inputs[index])
             io_budget = 0
             if self.gate.mode == 'adaptive':
                 cache = 'raw_mummer_screen' if kind == 'screen' else 'raw_mummer'
                 directory = workspace_join(args[0], f'grt/cache/step12/{cache}/v1', key)
-                try:
-                    io_budget = max(512 << 20, 128 * (directory / 'result.coords').stat().st_size)
-                except OSError:
-                    pass  # No hit hint. The builder still validates under the key lock.
+                for location in raw_locations(directory, self) if kind == 'full' else (directory,):
+                    try:
+                        io_budget = max(512 << 20, 128 * (location / 'result.coords').stat().st_size)
+                        break
+                    except OSError:
+                        pass  # Only a hint; the builder still validates the entry.
             return self.gate.submit_task(size, query_bp, fn, args, key,
                                          (kind, json_hash(recipe), query_digest, size.bit_length()), io_budget)
         return self.gate.submit(size, query_bp, fn, args)
@@ -807,9 +812,15 @@ def configured_gate(pool, capacity, sizes, sample, cancel, stack):
     mode = os.environ.get("GPM_MUMMER_GATE_MODE", "legacy")
     gate = MemoryGate(pool, capacity, sizes, sample)
     if mode == "legacy": return gate
+    if mode == "auto": mode = "adaptive"
     if mode not in {"shadow", "adaptive"}: raise ValueError("invalid GPM_MUMMER_GATE_MODE")
     grant = (sample.own, sample.own_source, sample.limit)
     fast = mummer_controller.bounded_read(lambda: job_headroom.fast_job_sample(grant))
+    if fast is None and sample.own_source == 'scheduler_unavailable' and job_headroom.resources._donau_job_id(Path('/proc')):
+        # One bounded cold-start retry, never poll djob per partition.
+        time.sleep(1)
+        grant = job_headroom.scheduler_headroom(include_limit=True)
+        fast = mummer_controller.bounded_read(lambda: job_headroom.fast_job_sample(grant))
     if mode == "adaptive" and (not fast or not mummer_attempt.capable()):
         print("LGZ MUMmer adaptive unavailable: no verified job cgroup/lease; using legacy", flush=True)
         return gate
@@ -817,7 +828,9 @@ def configured_gate(pool, capacity, sizes, sample, cancel, stack):
         # Advisory-only scheduler snapshot. Never used for admission or signals.
         fast = job_headroom.FastSample(time.monotonic(), sample.limit, sample.own,
                                       sample.bound or 0, sample.host or 0, 0, "audit-only")
-    controller = mummer_controller.Controller(gate, cancel, mode, grant, fast, _job_reserve(sample.limit or 0))
+    if fast and mode == "adaptive":
+        print(f"LGZ MUMmer gate: adaptive meter={type(fast).__name__} eviction={not isinstance(fast, job_headroom.AdmissionSample)}", flush=True)
+    controller = mummer_controller.Controller(gate, cancel, mode, grant, fast, _job_reserve(fast.limit if fast else sample.limit or 0))
     stack.callback(controller.close)
     return controller
 
@@ -962,6 +975,28 @@ def raw_mummer_cache_identity(
 
 
 
+def raw_locations(primary, execution=None):
+    roots = [execution.raw_root if execution and execution.raw_root else primary.parent,
+             *(execution.extra_raw if execution else ()), *raw_cache.extra_roots()]
+    return [p / primary.name for p in dict.fromkeys(roots)]
+
+
+def verify_raw_entry(path, payload, names, parse=None):
+    if (not raw_cache.regular_entry(path, names) or not valid_mummer_cache(path, json_hash(payload), names)
+            or json.loads((path / 'cache.json').read_bytes()).get('fingerprint_payload') != payload):
+        fail(f"invalid immutable raw MUMmer entry: {path}")
+    if parse:
+        parse(path / 'result.coords')
+
+
+def find_raw_entry(locations, payload, names, parse=None):
+    for path in locations:
+        if os.path.lexists(path):
+            verify_raw_entry(path, payload, names, parse)
+            return path
+    return None
+
+
 def complete_raw_mummer_cache(
     server_dir: Path,
     chromosome: str,
@@ -977,7 +1012,7 @@ def complete_raw_mummer_cache(
             server_dir, partition, query_sha256, tools,
             execution.inputs[index] if execution is not None else None,
         )
-        if not valid_mummer_cache(cache_dir, fingerprint, names):
+        if find_raw_entry(raw_locations(cache_dir, execution), _payload, names) is None:
             return False
     return bool(target_partitions)
 
@@ -1019,16 +1054,18 @@ def cached_mummer_partition(
     target_payload, payload, fingerprint, cache_dir, names = raw_mummer_cache_identity(
         server_dir, partition, query_sha256, tools, prepared_input
     )
-    cache_parent = cache_dir.parent
+    locations = raw_locations(cache_dir, execution)
+    cache_dir = locations[0]
+    parse = partial(parse_mummer_coords, stage=stage, chromosome=chromosome, chromosome_length=query_length,
+                    members_by_record=members_by_record, donor_lengths=donor_lengths)
     with _attempt_key(execution, cache_dir):
         if cancel_event.is_set():
             fail("MUMmer partition cancelled")
-        if valid_mummer_cache(cache_dir, fingerprint, names):
-            parse_mummer_coords(cache_dir / "result.coords", stage, chromosome,
-                                query_length, members_by_record, donor_lengths)
+        hit = find_raw_entry(locations, payload, names, parse)
+        if hit is not None:
             elapsed = time.monotonic() - started
             print(f"LGZ {stage} MUMmer {chromosome} {index}/{total}: CACHE_HIT ({elapsed:.2f}s)", flush=True)
-            return cache_dir, True, elapsed
+            return hit, True, elapsed
         work = mummer_attempt.scratch(temporary, label)
         target_path = prepared_input.path if prepared_input is not None else work / "target.fa"
         if prepared_input is None:
@@ -1083,13 +1120,12 @@ def cached_mummer_partition(
         (work / "cache.json").write_text(json.dumps(checkpoint, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         attempt = mummer_attempt.current.get()
         if attempt: attempt.commit()
-        cache_parent.mkdir(parents=True, exist_ok=True)
-        if cache_dir.exists():
-            shutil.rmtree(cache_dir)
-        os.replace(work, cache_dir)
-        print(f"LGZ {stage} MUMmer {chromosome} {index}/{total}: SUCCESS ({elapsed:.2f}s)", flush=True)
-        return cache_dir, False, elapsed
-
+        hit = raw_cache.publish(work, cache_dir, names, lambda p: verify_raw_entry(p, payload, names, parse))
+        shutil.rmtree(work)  # private attempt only; never remove the canonical key
+        elapsed = time.monotonic() - started
+        status = "CACHE_HIT" if hit else "SUCCESS"
+        print(f"LGZ {stage} MUMmer {chromosome} {index}/{total}: {status} ({elapsed:.2f}s)", flush=True)
+        return cache_dir, hit, elapsed
 
 
 def cached_mummer_screen_partition(

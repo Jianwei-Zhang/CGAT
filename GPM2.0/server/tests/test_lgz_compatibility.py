@@ -14,9 +14,11 @@ import unittest
 PROJECT = Path(__file__).resolve().parents[2]
 TOOLS = PROJECT / "server/tools"
 # LGZ-only helpers/modules added after the GRT->LGZ rename never had old names.
-LGZ_ONLY = {"lgz_compat.py", "lgz_display_schedule.py", "lgz_final.py"}
+LGZ_ONLY = {"lgz_mummer_prewarm.py", "lgz_compat.py", "lgz_display_schedule.py", "lgz_final.py"}
 LGZ_CORE_ONLY = {
     "flank_pairs",
+    "memory_scope",
+    "raw_cache",
     "mummer_attempt",
     "mummer_controller",
     "mummer_lease",

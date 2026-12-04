@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from math import ceil
 
+from .job_headroom import AdmissionSample, JobProcSample
+
 G = 1 << 30
 GIANT = 1 << 27
 
@@ -238,9 +240,10 @@ class Policy:
             return False
         total = residual = io_budget
         spikes = []
+        quantile = not isinstance(s, AdmissionSample) or isinstance(s, JobProcSample)
         for a, _, peak, private in active:
             p, h = self.prices(a)
-            price = max(p, peak, a.high)
+            price = max(p if quantile else h, peak, a.high)
             if a.heavy:
                 price = max(price, h, (5 * a.high + 3) // 4)
             total += price
@@ -248,7 +251,8 @@ class Policy:
             if a.size < GIANT:
                 spikes.append(max(0, h - price))
         spike = sum(sorted(spikes, reverse=True)[:2])
+        margin = min(16 * G, L // 12) if isinstance(s, JobProcSample) else 0
         floor = min(16 * G, 15 * L // 100)
-        return total + spike <= L - self.b0 - self.reserve and residual + spike + self.debt <= min(
+        return total + spike + margin <= L - self.b0 - self.reserve and residual + spike + margin + self.debt <= min(
             s.bound - self.reserve, s.host - floor
         )
