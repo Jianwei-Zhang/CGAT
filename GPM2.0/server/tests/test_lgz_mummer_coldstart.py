@@ -299,3 +299,70 @@ class ControllerStarvationAndGrantResilienceTests(unittest.TestCase):
             ctrl._epoch()
             ctrl._epoch()
         self.assertTrue(ctrl.loss)
+
+    def test_transient_refresh_preserves_non_donau_verified_scheduler_limit(self):
+        ctrl, _, _ = self._controller()
+        ctrl.grant = (300 * G, "slurm", 440 * G)
+        with patch.object(meter, "scheduler_headroom", return_value=(None, "scheduler_unavailable", None)):
+            ctrl._refresh_grant()
+        self.assertEqual(ctrl.grant, (None, "slurm", 440 * G))
+
+
+class MultiSchedulerScopeTests(unittest.TestCase):
+    def _make_proc(self, cgroup_line):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        proc = Path(temp.name)
+        (proc / "self").mkdir()
+        (proc / "self/cgroup").write_text(cgroup_line)
+        (proc / "self/mountinfo").write_text("")
+        caller = os.getpid()
+        d = proc / str(caller)
+        d.mkdir()
+        (d / "stat").write_text(f"{caller} (proc) S 1 " + "0 " * 17 + "42 0")
+        (d / "statm").write_text("8 8")
+        (d / "status").write_text("VmSwap: 0 kB")
+        (d / "cgroup").write_text(cgroup_line)
+        return proc
+
+    def test_slurm_lsf_pbs_sge_job_scopes_enable_job_proc_sample_and_cold_probes(self):
+        cases = [
+            (
+                "slurm",
+                "0::/slurm/uid_1000/job_555/step_0",
+                {"SLURM_JOB_ID": "555", "SLURM_MEM_PER_NODE": str(256 * 1024)},
+            ),
+            (
+                "lsf",
+                "1:memory:/lsf/cluster/job.777.1234.1",
+                {"LSB_JOBID": "777", "LSB_DJOB_MEMLIMIT": str(256 * 1024), "LSF_UNIT_FOR_LIMITS": "MB"},
+            ),
+            (
+                "pbs",
+                "0::/pbs_jobs.service/jobid/888.pbs",
+                {"PBS_JOBID": "888.pbs", "PBS_JOB_MEMORY_LIMIT_BYTES": str(256 * G)},
+            ),
+            (
+                "sge",
+                "0::/sge/default/999.1",
+                {"JOB_ID": "999", "SGE_JOB_MEMORY_LIMIT_BYTES": str(256 * G)},
+            ),
+        ]
+        for label, cg, env in cases:
+            with self.subTest(scheduler=label):
+                proc = self._make_proc(cg)
+                with patch.object(meter, "host_available", return_value=400 * G):
+                    s = meter.fast_job_sample((None, "scheduler_unavailable", None), proc=proc, env=env)
+                self.assertIsInstance(s, meter.JobProcSample)
+                self.assertEqual(s.limit, 256 * G)
+                p = Policy(s, 32, GIANT, 32 * G)
+                self.assertEqual(p.width, 8)
+
+    def test_unscoped_shared_cgroup_stays_conservative_proc_sample(self):
+        proc = self._make_proc("0::/user.slice/user-1000.slice")
+        env = {"LSB_JOBID": "777", "LSB_DJOB_MEMLIMIT": str(256 * 1024), "LSF_UNIT_FOR_LIMITS": "MB"}
+        with patch.object(meter, "host_available", return_value=400 * G):
+            s = meter.fast_job_sample((None, "scheduler_unavailable", None), proc=proc, env=env)
+        self.assertIs(type(s), meter.ProcSample)
+        p = Policy(s, 32, GIANT, 32 * G)
+        self.assertEqual(p.width, 2)

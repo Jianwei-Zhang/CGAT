@@ -200,6 +200,25 @@ def fast_job_sample(
             m = re.search(rf"/job[_-]{re.escape(env['SLURM_JOB_ID'])}(?:/|$)", member)
             if m:
                 job_scope = Path(member[: m.end()])
+        elif env.get("LSB_JOBID"):
+            jid = re.escape(env["LSB_JOBID"])
+            m = re.search(rf"/(?:lsf/[^/]+/)?job[._-]{jid}(?:\.[^/]+)?(?:/|$)", member)
+            if m:
+                job_scope = Path(member[: m.end()])
+        elif env.get("PBS_JOBID"):
+            full = re.escape(env["PBS_JOBID"])
+            num = re.escape(env["PBS_JOBID"].split(".", 1)[0])
+            m = re.search(
+                rf"(?:/pbs_jobs\.service/jobid/(?:{full}|{num})|/pbspro\.jobs/(?:{full}|{num})|/job[._-](?:{full}|{num}))(?:/|$)",
+                member,
+            )
+            if m:
+                job_scope = Path(member[: m.end()])
+        elif env.get("JOB_ID"):
+            jid = re.escape(env["JOB_ID"])
+            m = re.search(rf"(?:/sge/[^/]+/{jid}(?:\.[^/]+)?|/job[._-]{jid}(?:\.[^/]+)?)(?:/|$)", member)
+            if m:
+                job_scope = Path(member[: m.end()])
         rows = []
         stage = "memory hierarchy"
         mounts = list(scope.mount_scope(proc, v2, member)) if member else []

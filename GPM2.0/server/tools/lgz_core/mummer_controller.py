@@ -177,14 +177,14 @@ class Controller:
         with self.lock:
             old_room, old_source, old_limit = self.grant
             if (
-                old_source == "donau"
+                old_source not in ("scheduler_unavailable", "unavailable", "launcher_unavailable", "launcher")
                 and old_limit
                 and grant[1] in ("scheduler_unavailable", "unavailable")
                 and grant[2] is None
             ):
-                # Preserve immutable verified Donau allocation across transient
-                # scheduler CLI timeouts while dropping the stale headroom bound.
-                self.grant = (None, "donau", old_limit)
+                # Preserve any verified immutable scheduler allocation across
+                # transient scheduler CLI timeouts while dropping stale headroom.
+                self.grant = (None, old_source, old_limit)
                 self.grant_busy = False
                 return
             self.grant, self.grant_at, self.grant_busy = grant, at, False
