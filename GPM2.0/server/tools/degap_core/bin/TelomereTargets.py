@@ -506,7 +506,8 @@ def nucmer_thread_options(executable, executable_hash):
 
 class TelomereTargets:
     def __init__(self, pool, shared_directory, cache_directory, *, edge=500,
-                 minimum_length=10000, minimum_identity=80.0, threads=1, available_threads=None, motif=None, genome=None, chromosome=None):
+                 minimum_length=10000, minimum_identity=80.0, threads=1, available_threads=None, motif=None, genome=None, chromosome=None, isolated_tandem=False):
+        self.isolated_tandem = bool(isolated_tandem)
         self.genome=Path(genome).resolve() if genome else None
         self.chromosome=chromosome
         self.motif = motif
@@ -528,7 +529,7 @@ class TelomereTargets:
                             self.aligner.contract["tools"]["nucmer"]["sha256"])
         self.extension_limit = _known_extension_limit(self.aligner.tools['nucmer'],
                                       self.aligner.contract['tools']['nucmer']['sha256'])
-        self.contract = {"policy": POLICY, "edge": edge, "minimum_length": minimum_length,
+        self.contract = {"tandem_code":content_hash(Path(__file__).with_name("TandemTail.py")), "isolated_tandem":self.isolated_tandem, "policy": POLICY, "edge": edge, "minimum_length": minimum_length,
                          "minimum_identity": minimum_identity, "index": self.index.identity,
                          "motif": motif, "genome":content_hash(self.genome) if self.genome else None, "chromosome":chromosome, "evidence_code":content_hash(TelomereEvidence.__file__), "code_sha256": content_hash(__file__), "tools": self.aligner.contract["tools"]}
         self.aligner.contract = self.contract
@@ -601,6 +602,18 @@ class TelomereTargets:
         rejections = Counter(); record_rejections = {}; eligible = {}
         blocks = batches = refined = cropped = fallbacks = skipped = certified = 0
 
+        from TandemTail import terminal, placed, seal
+        from TelomereEvidence import tandem_target, verified_target_sequence
+
+        tract = terminal(reference, end_type) if self.genome and self.motif else None
+        inward = None
+        tandem_rows = {}
+        if tract and tract["status"] == "tract" and len(reference) - tract["length"] >= 10000:
+            lo, hi = (tract["end"], len(reference)) if end_type == "L" else (0, tract["start"])
+            inward = root / "inward.fa"
+            inward.write_text(">chromosome\n" + reference[lo:hi] + "\n")
+            inward_bounds = lo, hi
+
         def align(directory, batch, native_ref, offset, window_len):
             directory.mkdir(exist_ok=True)
             pool = directory / "candidates.fa"
@@ -621,7 +634,7 @@ class TelomereTargets:
             self.aligner._stage(directory, "coords", [self.aligner.tools["show-coords"],"-TrHcl",str(filtered)], [filtered], coords)
             return coords, [r["number"] for r,_ in batch], offset, window_len
 
-        def parse(artifact):
+        def parse(artifact, *, tandem_only=False):
             coords, ids, offset, window_len = artifact
             batch = [self.index.record(n) for n in ids]
             blocks = 0; eligible = {}; rejections = Counter(); record_rejections = {}
@@ -653,6 +666,12 @@ class TelomereTargets:
             for number, alignments in by_number.items():
                 evidence = {"motif": self.motif, "blocks": alignments} if self.motif else {}
                 for a in alignments:
+                    if tandem_only:
+                        item = tandem_target(reference, sequences[number], a, self.motif, self.edge)
+                        if item:
+                            item.update(read_id=metadata[number]["read_id"], number=number)
+                            tandem_rows.setdefault(number, []).append(item)
+                        continue
                     item, reason = _eligible(a, reference, sequences[number], keys, self.edge, self.minimum_length,
                                              self.minimum_identity, **evidence)
                     if item is None:
@@ -671,6 +690,13 @@ class TelomereTargets:
             directory = root / f"batch-{batch_number:06d}"
             lo, hi = terminal_window(len(reference), max(r['length'] for r,_ in selected),
                                      end_type, self.edge, self.minimum_identity)
+            if inward:
+                # Strict full-context alignments remain the production search.
+                # Lift inward-seed coordinates BEFORE filtering; never compare
+                # or score them in a truncated chromosome coordinate system.
+                a, b = inward_bounds
+                extra = align(directory.with_name(directory.name + "-inward"), selected, inward, a, b - a)
+                return (align(directory,selected,query,0,len(reference)),extra),'tandem'
             if self.motif or hi-lo == len(reference):
                 return align(directory, selected if self.motif else batch, query, 0, len(reference)), 'full'
             # No speculative double native run. If the original seed/extension
@@ -696,6 +722,9 @@ class TelomereTargets:
                 skipped += 1
                 return
             artifact, mode = result
+            if mode=='tandem':
+                artifact,extra=artifact
+                parse(extra,tandem_only=True)
             items, reasons, by_record, count = parse(artifact)
             if not items.keys() <= possible or (mode == 'certified_negative' and items):
                 raise ValueError('Reachability certificate contradicted by native coordinates')
@@ -837,8 +866,78 @@ class TelomereTargets:
                                representative_read=winner['read_id'],array=winner['array'],unique_locus_probes=winner.get('unique_locus_probes',[]),
                                supporting_tail_lengths_bp={i['read_id']:i['novel_bases'] for i in ranked if i['read_id'] in witnesses},
                                selected_tail_bases=len(chosen)-trim)
+        certified = []
+        if tandem_rows:
+            words = {
+                w for rows in tandem_rows.values() for item in rows for _, w in item["certificate"]["probes"]
+            }
+            unique = unique_on_chromosome(self.genome, self.chromosome, words)
+            for number, rows in sorted(tandem_rows.items()):
+                valid = {}
+                for it in rows:
+                    probes = it["certificate"]["probes"]
+                    if placed(probes, unique):
+                        it["unique_probes"] = [w for _, w in probes if w in unique]
+                        valid[it["payload_sha256"]] = it
+                if len(valid) == 1:
+                    certified.append(next(iter(valid.values())))
+        groups = {}
+        for it in certified:
+            groups.setdefault(it["payload_sha256"], []).append(it)
+        # Exact allele incl. copy number; don't count repeated read IDs or
+        # disagreeing haplotypes as corroboration. Never promote a singleton.
+        denominator = len({self.index.metadata(n)["read_id"] for n in possible})
+        allele_counts = Counter(rid for group in groups.values() for rid in {j["read_id"] for j in group})
+        conflicting_ids = {rid for rid, n in allele_counts.items() if n > 1}
+        for group in groups.values():
+            ids = sorted({i["read_id"] for i in group} - conflicting_ids)
+            for it in group:
+                it.update(
+                    supporting_read_ids=ids,
+                    spanning_molecules=denominator,
+                    baseline_sha256=self.contract["genome"],
+                    delivery="diagnostic_only",
+                )
+        atomic_json(
+            root / "tandem-alternatives.json",
+            dict(schema="telomere-tandem-v1", plans=certified, sha256=seal(certified)),
+        )
+        isolated = None
+        if self.isolated_tandem and not winner and not single:
+            for it in sorted(
+                certified,
+                key=lambda row: (-len(row["supporting_read_ids"]), row["read_id"], row["payload_sha256"]),
+            ):
+                if it["read_id"] in conflicting_ids:
+                    continue
+                ids = it["supporting_read_ids"]
+                if len(ids) >= 5 and len(ids) >= 0.8 * denominator:
+                    isolated = it
+                    break
+        diagnostics['tandem_alternatives']=len(certified)
         atomic_json(root / "connection-diagnostics.json",diagnostics)
         atomic_json(root / "connection-support.json",{"schema":"telomere-support-v1","attempted":attempted,"deferred_clean_candidate":single})
+        if isolated:
+            _, seq = self.index.record(isolated["number"])
+            linker = root / "linker.fa"
+            linker.write_text(
+                ">chromosome_linked\n" + verified_target_sequence(isolated, reference, seq) + "\n"
+            )
+            ids = isolated["supporting_read_ids"]
+            return dict(
+                success=True,
+                method="isolated_tandem_replacement",
+                support_tier="multi_molecule",
+                read_id=isolated["read_id"],
+                alignment=isolated["alignment"],
+                linker_file=str(linker),
+                checked_reads=len(numbers),
+                total_reads=self.index.manifest["raw_records"],
+                support_count_lower_bound=len(ids),
+                supporting_read_ids=ids,
+                novel_bases=isolated["net"],
+                tandem_plan=isolated,
+            )
         if not winner:
             return None
         _, selected_sequence = self.index.record(winner["number"])
@@ -862,6 +961,8 @@ def publish_check(targets, sequence_file, end_type, directory, round_number):
     receipt_path = directory / "telomere-check.json"
     if not receipt_path.exists() and any(directory.glob("*.check.log")):
         raise ValueError("Legacy telomere connection check; use a new output directory")
+    if getattr(targets, 'isolated_tandem', False):
+        raise ValueError('Isolated evaluation cannot write production telomere checks')
     root, connection = targets.search(sequence_file, end_type)
     identity = fingerprint([root.name, round_number])
     if receipt_path.exists():
@@ -874,6 +975,7 @@ def publish_check(targets, sequence_file, end_type, directory, round_number):
                 raise ValueError(f"Changed published telomere evidence: {name}")
         return receipt["connection"]
     names = ["connection-diagnostics.json","connection-support.json","candidates.tsv"]
+    if (root/"tandem-alternatives.json").is_file(): names.append("tandem-alternatives.json")
     if round_number==0 and read_json(root/"connection-support.json").get("deferred_clean_candidate"):
         names.append("single-best.fa")
     for name in names:

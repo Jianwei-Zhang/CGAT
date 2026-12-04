@@ -338,9 +338,47 @@ def plan_sequence(plan):
     return "".join(sequence(p["path"])[p["start"]:p["end"]] for p in plan["pieces"])
 
 
+def exact_seam_witnesses(ref, records, cut, *, excluded, probes=None):
+    if min(cut, len(ref) - cut) < 500:
+        return set()
+    seen = set()
+    bad = set()
+    ok = set()
+    for _, r in records:
+        name = r["name"]
+        if not r["primary"] or name in excluded:
+            continue
+        if name in seen:
+            bad.add(name)
+        seen.add(name)
+        if r["mapq"] < 20 or r["identity"] < 0.92 or r["ts"] > cut - 500 or r["te"] < cut + 500:
+            continue
+        if probes is not None:
+            observed = [
+                i
+                for i, w in probes
+                if r["ts"] <= cut + i
+                and r["te"] >= cut + i + 31
+                and projected_allele(r, ref, cut + i, cut + i + 31) == w
+            ]
+            if len(observed) < 3 or max(observed) - min(observed) < 2000:
+                continue
+        # Large deletions can span both coordinates without observing either side.
+        left = projected_allele(r, ref, cut - 500, cut)
+        right = projected_allele(r, ref, cut, cut + 500)
+        if (
+            min(len(left), len(right)) >= 475
+            and projected_allele(r, ref, cut - 31, cut + 31) == ref[cut - 31 : cut + 31]
+        ):
+            ok.add(name)
+    return ok - bad
+
+
 class BoundaryVerifier:
     def __init__(self, base, seeds, directory, *, policy=None):
         self.base = base
+        self.assembly_reads = frozenset()
+        self.baseline = getattr(base,"tandem_baseline",None)
         self.origins = {key: Version.capture(key, 0, path) for key, _, path in seeds}
         self.directory = Path(directory)
         self.policy = dict(POLICY, **(policy or {}))
@@ -355,6 +393,15 @@ class BoundaryVerifier:
                     cache[path] = digest(path)
                 base._junction_source_hashes = cache
                 self.sources.append((platform, str(Path(path).resolve()), cache[path]))
+
+    def _verify_tandem_seam(self, root, draft, cut, probes):
+        path = root / "tandem-seam.fa"
+        path.write_text(">draft\n" + draft + "\n")
+        rows = []
+        for platform, reads, checksum in self.sources:
+            paf = self._align(root, "tandem-seam-" + platform, path, reads, "map-" + platform, checksum)
+            rows.extend((platform, r) for r in paf_records(paf))
+        return exact_seam_witnesses(draft, rows, cut, excluded=self.assembly_reads, probes=probes)
 
     def _align(self, root, name, reference, queries, preset, source_hash=None):
         if not self.tool:
@@ -388,7 +435,7 @@ class BoundaryVerifier:
         a, b = self.origins[left.family], self.origins[right.family]
         a.verify(); b.verify()
         identity = fingerprint([candidate.__dict__, left.__dict__, right.__dict__, a.__dict__, b.__dict__, self.policy,
-                                self.sources, self.tool_hash])
+                                self.sources, self.tool_hash, sorted(self.assembly_reads)])
         root = self.directory/identity
         root.mkdir(parents=True, exist_ok=True)
         plan_path = root/"composition.json"
@@ -435,13 +482,34 @@ class BoundaryVerifier:
                     ("R", right_clip, 0, right_clip, draft[right_cut:right_cut+right_clip])):
                 if clip:
                     old = original[side][start:end].upper()
-                    if old == proposed.upper() or not re.fullmatch(r"[ACGT]+", proposed, re.IGNORECASE):
+                    if old == proposed.upper():
+                        # Repetition alone cannot establish which copy defined the cut.
+                        # Preserve the original only if both flanking contexts locate
+                        # this exact sequence once in the mapped neighbourhood.
+                        key = draft[
+                            max(0, (left_cut - left_clip if side == "L" else right_cut) - 31) : (
+                                left_cut if side == "L" else right_cut + right_clip
+                            )
+                            + 31
+                        ]
+                        if len(key) == clip + 62 and draft.count(key) == 1:
+                            projected[side] = {
+                                "preserve": True,
+                                "start0": start,
+                                "end0": end,
+                                "original": old,
+                                "proposed": old,
+                            }
+                            continue
+                        return None, "ambiguous_original_preserving_cut"
+                    if not re.fullmatch(r"[ACGT]+", proposed, re.IGNORECASE):
                         return None, "unresolved_clipped_original_"+side+"_boundary"
                     projected[side] = {"start0": start, "end0": end, "original": old,
                                        "proposed": proposed.upper(), "candidate_source": "terminal_projection"}
         summary = {"mode": "gap", "gap_length": max(0, right_cut-left_cut),
                    "flank_length_delta": 0, "overlap_trim": 0,
                    "policy": self.policy, "flanks": {}, "repairs": [], "warnings": []}
+        preserve={s:projected.pop(s) for s in list(projected) if projected[s].get('preserve')}
         if projected:
             summary["warnings"].append("Soft-clipped original tail projected at unchanged length; accepted only with independent spanning reads")
         pieces = []
@@ -461,6 +529,8 @@ class BoundaryVerifier:
             trim = target_boundary(anchors["R"], left_cut)
             if not 0 < trim <= len(original["R"]):
                 return None, "unresolved_original_overlap_cut"
+            if (candidate.evidence or {}).get("tandem_cuts"):
+                return None,"tandem_overhang_not_original_overlap_dedup"
             if requires_seam:
                 if not self.sources:
                     return None, "insufficient_spanning_reads_for_medium_overlap"
@@ -507,16 +577,57 @@ class BoundaryVerifier:
                     else:
                         summary["repairs"].append(dict(edit, side=side, status="protected", reason="outside_bounded_terminal_window"))
             support_records = []
-            if self.sources and (requires_seam or any(len(original[side]) >= self.policy["repair_window"]+self.policy["anchor"] for side in ("L", "R"))):
+            if self.sources and (requires_seam or preserve or projected or any(len(original[side]) >= self.policy["repair_window"]+self.policy["anchor"] for side in ("L", "R"))):
                 reference = root/"protected.fa"
                 reference.write_text(">protected\n"+protected+"\n")
                 for platform, path, checksum in self.sources:
                     paf = self._align(root, "support-"+platform, reference, path,
                                       "map-hifi" if platform == "hifi" else "map-ont", checksum)
                     support_records.extend((platform, r) for r in paf_records(paf))
-            if requires_seam:
+            if preserve or projected or (candidate.evidence or {}).get("tandem_cuts"):
+                support_records = [
+                    (p, r) for p, r in support_records if r["name"] not in self.assembly_reads
+                ]
+            for side, edit in list(projected.items()):
+                # Vote on retaining the old small repeat tip before proposing to
+                # change it. Ambiguous/other alleles remain in the denominator.
+                from TandemTail import terminal
+
+                if (
+                    len(edit["original"]) > self.policy["read_margin"]
+                    or not terminal(original[side], "R" if side == "L" else "L")["period"]
+                ):
+                    continue
+                tally = read_support(
+                    protected,
+                    [edit],
+                    support_records,
+                    side=side,
+                    left_length=len(original["L"]),
+                    gap_length=len(gap),
+                    policy=self.policy,
+                )[0]
+                if (
+                    tally["ref_reads"] >= self.policy["min_support"]
+                    and tally["ref_reads"] >= self.policy["min_fraction"] * tally["spanning_reads"]
+                ):
+                    preserve[side] = projected.pop(side)
+            for side, edit in preserve.items():
+                pos = len(original["L"]) if side == "L" else len(original["L"]) + len(gap)
+                context = protected[max(0, pos - 31) : pos + 31]
+                if (
+                    len(context) != 62
+                    or protected.find(context, protected.find(context) + 1) >= 0
+                    or len(
+                        exact_seam_witnesses(protected, support_records, pos, excluded=self.assembly_reads)
+                    )
+                    < 2
+                ):
+                    return None, "insufficient_original_preserving_seam_support"
+                proposals[side] = []
+            if requires_seam and not (candidate.evidence or {}).get("tandem_cuts"):
                 # Medium (2-10 kb) overlap requires >=2 primary reads continuously spanning the stitched overlap seam.
-                seam_in_draft = candidate.left_end
+                seam_in_draft = (candidate.evidence or {}).get("tandem_cuts",[candidate.left_end])[0]
                 # Project candidate.left_end into protected coordinate space [len(L) .. len(L)+len(gap)].
                 seam_pos = min(max(len(original["L"]), len(original["L"]) + (seam_in_draft - left_cut)), len(original["L"]) + len(gap))
                 seam_reads = {
@@ -531,6 +642,7 @@ class BoundaryVerifier:
                 projection = projected.get(side)
                 discovered = consensus_proposals(protected, support_records, side=side,
                                                  left_length=len(original["L"]), gap_length=len(gap), policy=self.policy)
+                if side in preserve: discovered=[]
                 merged = {(e["start0"],e["end0"],e["original"],e["proposed"]):e for e in proposals[side]}
                 for edit in discovered:
                     key = (edit["start0"],edit["end0"],edit["original"],edit["proposed"])
@@ -585,6 +697,29 @@ class BoundaryVerifier:
             max([r["end0"] for r in accepted if r["side"] == "R"] or [0]))
         plan = {"schema": 1, "identity": identity, "summary": summary, "pieces": pieces,
                 "originals": {"L": a.__dict__, "R": b.__dict__}}
+        if (candidate.evidence or {}).get("tandem_cuts"):
+            # Verify the delivered allele, not a clamped gap coordinate or an
+            # intermediate draft that did not retain the original flanks.
+            delivered = plan_sequence(plan)
+            cut = candidate.evidence["tandem_cuts"][0]
+            context = draft[max(0, cut - 500) : cut + 500]
+            if len(context) != 1000:
+                return None, "short_tandem_seam_context"
+            pos = delivered.find(context)
+            if pos < 0 or delivered.find(context, pos + 1) >= 0:
+                return None, "ambiguous_delivered_tandem_seam"
+            pos += 500
+            probes = candidate.evidence["seam_probes"]
+            ids = (
+                exact_seam_witnesses(
+                    delivered, support_records, pos, excluded=self.assembly_reads, probes=probes
+                )
+                if delivered == protected
+                else self._verify_tandem_seam(root, delivered, pos, probes)
+            )
+            if len(ids) < 2:
+                return None, "insufficient_independent_tandem_seam_support"
+            summary['tandem_seam']={'cut':pos,'reads':sorted(ids),'placement':candidate.evidence['certificates']}
         atomic_json(plan_path, plan)
         atomic_json(plan_receipt, {"identity": identity, "sha256": digest(plan_path)})
         evidence = dict(candidate.evidence or {}, plan_path=str(plan_path.resolve()), plan_sha256=digest(plan_path))

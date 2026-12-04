@@ -12,7 +12,8 @@ from types import SimpleNamespace
 import uuid
 
 from ExtensionFamilies import AttemptResult, atomic_json, fingerprint, read_json
-from FamilyOverlap import file_hash
+from TandemTail import backoff_plan, digest, homologous_tract, terminal
+from FamilyOverlap import file_hash, read_sequence
 
 NORMAL_READ_STOPS = {
     "kmerFilterNoReads", "noExtensionReadsFoundAtMinimumThreshold",
@@ -46,10 +47,14 @@ class SingleRound:
         if family.anchor_backoff:
             from FamilyOverlap import read_sequence
             seq = read_sequence(input_path)
-            backoff = min(family.anchor_backoff, max(0, len(seq)-1000))
+            backoff = family.anchor_backoff
+            if not 0 < backoff < len(seq):
+                raise ValueError("Invalid retry seed length")
             work = Path(directory)
             work.mkdir(parents=True, exist_ok=True)
             trimmed = seq[:-backoff] if family.direction == "rightward" else seq[backoff:]
+            if family.retry_plan and digest(trimmed) != family.retry_plan["seed"]:
+                raise ValueError("Retry seed changed")
             path = work/"anchor-backoff.fa"
             path.write_text(">anchor_backoff\n"+trimmed+"\n")
             input_path = str(path)
@@ -89,15 +94,51 @@ class SingleRound:
 
     def __call__(self, family, directory):
         result = self._call(family, directory)
-        if (getattr(self.base, "allow_terminal_backoff", False) and family.current.number == 0
-                and not family.anchor_backoff and family.current.length > 3000
-                and result.stop_reason in NORMAL_READ_STOPS.union({"no_extension_contigs", "no_growth", "no_new_extension_reads"})):
-            # This is a separate scheduler attempt, never hidden extra assembly.
-            return AttemptResult(retry_reason="terminal_anchor_backoff")
-        if family.anchor_backoff and result.sequence_path:
-            from ExtensionFamilies import sequence_identity
-            if sequence_identity(result.sequence_path)[2] <= family.current.length:
+        enabled = getattr(self.base, "allow_terminal_backoff", False)
+        if not enabled:
+            return result
+        side = "R" if family.direction == "rightward" else "L"
+        stops = NORMAL_READ_STOPS | {
+            "no_extension_contigs",
+            "no_growth",
+            "shortened_proposal",
+            "no_new_extension_reads",
+        }
+        new = read_sequence(result.sequence_path) if result.sequence_path else None
+        if family.anchor_backoff and new is not None:
+            if len(new) <= family.current.length:
                 return AttemptResult(stop_reason="anchor_backoff_no_net_growth")
+            old = read_sequence(family.current.path)
+            n = family.anchor_backoff
+            core = old[:-n] if side == "R" else old[n:]
+            if not (new.startswith(core) if side == "R" else new.endswith(core)):
+                return AttemptResult(stop_reason="anchor_backoff_changed_core")
+            if family.retry_plan and family.retry_plan["mode"] == "tandem":
+                tract = family.retry_plan["tract"]
+                # The inward guard is original non-tandem sequence, not expendable.
+                t = tract["length"]
+                kept = old[:-t] if side == "R" else old[t:]
+                if not (new.startswith(kept) if side == "R" else new.endswith(kept)):
+                    return AttemptResult(stop_reason="anchor_backoff_changed_core")
+                rebuilt = new[len(kept) :] if side == "R" else new[: len(new) - len(kept)]
+                if not result.used_reads or not homologous_tract(
+                    tract, terminal(rebuilt, "L" if side == "R" else "R")
+                ):
+                    return AttemptResult(stop_reason="anchor_backoff_unverified_tract")
+        failed = result.stop_reason in stops or (new is not None and len(new) <= family.current.length)
+        if (
+            failed
+            and not result.terminal_reason
+            and not family.anchor_backoff
+            and not (new and len(new) > family.current.length)
+        ):
+            plan = backoff_plan(
+                read_sequence(family.current.path),
+                side,
+                legacy=enabled is True and family.current.number == 0,
+            )
+            if plan:
+                return AttemptResult(retry_reason="terminal_anchor_backoff",retry_plan=plan)
         return result
 
     def _call(self, family, directory):
@@ -107,7 +148,7 @@ class SingleRound:
         # work across endpoint searches, but keep each search's budget independent.
         identity = fingerprint({"context": self.context, "input_sha256": family.current.sha256,
                                 "direction": family.direction, "version": family.current.number,
-                                "attempt": family.attempts, "used_reads": sorted(family.used_reads),
+                                "attempt": family.attempts, "backoff": family.anchor_backoff, "retry_plan": family.retry_plan, "used_reads": sorted(family.used_reads),
                                 "last_reads": sorted(family.last_reads)})
         cache = self.shared_cache / identity
         cache.mkdir(parents=True, exist_ok=True)

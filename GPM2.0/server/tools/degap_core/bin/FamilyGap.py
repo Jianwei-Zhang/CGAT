@@ -65,6 +65,9 @@ def prepare_context(base, overlap_contract):
         path = Path(base.out) / filename
         if path.exists():
             files[str(path.resolve())] = content_hash(path)
+    if getattr(base, "tandem_baseline", None):
+        baseline=Path(base.tandem_baseline).resolve()
+        files[str(baseline)] = content_hash(baseline)
     tools = {}
     names = ["minimap2", "samtools", "hifiasm"]
     if getattr(base, "kmer_filter", False):
@@ -74,12 +77,12 @@ def prepare_context(base, overlap_contract):
         # Initial direct closure needs no assembly tools. If extension is needed,
         # checked execution reports a missing tool rather than a biological stop.
         tools[name] = {"path": path, "sha256": content_hash(path) if path else None}
-    code_files = ["ExtensionConsensus.py", "FamilyGap.py", "ExtensionFamilies.py", "FamilyOverlap.py", "FamilyRound.py", "FamilyTools.py",
+    code_files = ["TandemTail.py", "ExtensionConsensus.py", "FamilyGap.py", "ExtensionFamilies.py", "FamilyOverlap.py", "FamilyRound.py", "FamilyTools.py",
                   "FindExtensionReads.py", "FindExtensionContigs.py", "GapFillerClass.py", "ONTAssemblyReads.py", "JunctionRepair.py",
                   "PreparedReads.py", "FamilyResult.py", "FamilyReport.py", "FamilyReportStyle.py",
                   "JunctionReport.py", "ReportStyle.py"]
     return {
-        "driver": "family-gap-v1", "files": files, "tools": tools, "overlap": overlap_contract,
+        "driver": "family-gap-v2-tandem", "files": files, "tools": tools, "overlap": overlap_contract,
         "code": {name: content_hash(Path(__file__).parent / name) for name in code_files},
         "parameters": {name: getattr(base, name, None) for name in
                        ("data_type", "seedLen", "hifiSeedLen", "ontSeedLen", "edge", "thread",
@@ -109,6 +112,8 @@ def run_gap(base):
     wing_pair = None
     budget = getattr(local, "MaximunExtensionLength", None)
     bridge = None
+    alternatives = {}
+    baseline = getattr(local,"tandem_baseline",None)
     if getattr(local, "bridge_plan", None) or getattr(local, "bridge_contigs", None) or getattr(local, "read_bridge_plan", None):
         wing_pair = windows(local.seqleft, local.seqright, int(local.edge))
     if getattr(local, "read_bridge_plan", None):
@@ -127,7 +132,7 @@ def run_gap(base):
                 int(local.edge),
                 budget,
                 local.thread,
-                local.out,
+                local.out, baseline=baseline, alternatives=alternatives,
             )
         ).get("gap")
     seeds = [("L", "rightward", local.seqleft), ("R", "leftward", local.seqright)]
@@ -167,6 +172,11 @@ def run_gap(base):
         bridge = None
     elif not bridge and not (Path(local.out) / "family-result.json").is_file():
         bridge = read_bridge(search, local, wing_pair)
+    for attr in ("bridge_plan", "read_bridge_plan"):
+        path = getattr(local, attr, None)
+        if path:
+            alternatives.setdefault("gap", []).extend(read_json(Path(path)).get("tandem_alternatives", []))
+    search.tandem_alternatives = alternatives.get('gap',[]) + getattr(search,'tandem_alternatives',[])
     result = publish_search(search, bridge=bridge)
     return SimpleNamespace(
         search=search,

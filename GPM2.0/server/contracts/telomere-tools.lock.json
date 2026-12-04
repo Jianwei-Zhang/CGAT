@@ -11,11 +11,11 @@
       "engine": "DEGAP TelSeeker",
       "version": "2.0",
       "repository": "https://github.com/Jianwei-Zhang/DEGAP",
-      "revision": "bc8c3fdafff05191775d95148e45b7d7741af74f",
+      "revision": "f777c387e1a06c8cdb67fed6e05521ab7ae89a68",
       "distribution": "bundled",
       "source": {
         "manifest": "degap_core/SOURCE.json",
-        "sha256": "c4217bd610892c0afa3fd64b50be39f404c544a1c0b1f62bd40c7093b29f4113"
+        "sha256": "3d6357a6cec38a4b42d45dcd56f6ed68aee89f72470d50070c645d1682d10a97"
       },
       "recipe": "cgat.tel.telseeker.v1",
       "read_policy": "native_mixed",

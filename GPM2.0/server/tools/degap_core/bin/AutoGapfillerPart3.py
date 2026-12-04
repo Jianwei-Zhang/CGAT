@@ -98,14 +98,14 @@ class JobManager:
             from DirectBridge import batch_plan
             external_closed = batch_plan(
                 self.job_dirs, self.degap_params['bridge_contigs'], self.degap_params.get('edge', 500),
-                self.degap_params.get('MaximumExtensionLength'), setup_threads, self.output_dir
+                self.degap_params.get('MaximumExtensionLength'), setup_threads, self.output_dir, baseline=self.gap_config.get("genome_file")
             ) or set()
         if self.job_dirs and self._has_prepared_reads:
             from DirectBridge import batch_read_plan
             batch_read_plan(
                 self.job_dirs, self.preprocessing_dir, self.degap_params.get('edge', 500),
                 self.degap_params.get('MaximumExtensionLength'), setup_threads, self.output_dir,
-                skip_gaps=external_closed,
+                skip_gaps=external_closed, baseline=self.gap_config.get("genome_file"),
             )
         
         print(f"\n[3/3] Saving job configuration...")
@@ -285,6 +285,9 @@ class JobManager:
         if self.degap_params.get('bridge_contigs'):
             import shlex
             cmd_parts.append("    --bridge-plan " + shlex.quote(str(job_dir.resolve() / 'bridge-input.json')) + " " + chr(92))
+        if getattr(self,'gap_config',{}).get('genome_file'):
+            import shlex
+            cmd_parts.append('    --tandem-baseline ' + shlex.quote(str(self.gap_config['genome_file'])) + ' ' + chr(92))
         if getattr(self, '_has_prepared_reads', False):
             import shlex
             cmd_parts.append("    --read-bridge-plan " + shlex.quote(str(job_dir.resolve() / 'read-bridge-plan.json')) + " " + chr(92))

@@ -519,6 +519,10 @@ class TelSeekerCtg:
         seed_len = int(row["seed_length"]) if row["seed_length"] != "NA" else 0
         linker_seq = _read_single_fasta_seq(job_dir / "linker.fa")
         original_seq = task["seq"]
+        if not 0 < seed_len <= len(original_seq):raise ValueError('Invalid original telomere seed interval')
+        seed=_read_single_fasta_seq(job_dir/'seed.fa')
+        if seed!=(original_seq[:seed_len] if task['end']=='L' else original_seq[-seed_len:]):
+            raise ValueError('Telomere seed no longer matches original chromosome exterior')
         if task["end"] == "L":
             final_seq = linker_seq + original_seq[seed_len:]
         else:

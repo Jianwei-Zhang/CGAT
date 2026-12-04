@@ -97,27 +97,8 @@ def locus_probes(item, seq, reference, grid):
 
 
 def unique_on_chromosome(genome, chromosome, probes):
-    """Search both strands and overlapping occurrences across wrapped FASTA lines."""
-    if not probes or not genome:return set()
-    rev=lambda w:w.translate(str.maketrans('ACGT','TGCA'))[::-1]
-    probes=set(probes); canon=lambda w:min(w,rev(w))
-    keys=set(map(canon,probes)); counts={w:0 for w in keys}; on_target=set()
-    from Bio import SeqIO
-    # Each word uses fast substring search. Short-circuit common repeats at two;
-    # never materialize a genome-sized table of all k-mers.
-    for record in SeqIO.parse(str(genome),'fasta'):
-        todo={w for w in keys if counts[w]<2}
-        for start in range(0,len(record.seq),1<<20):
-            if not todo:break
-            segment=str(record.seq[start:start+(1<<20)+30]).upper()
-            for w in tuple(todo):
-                for strand in {w,rev(w)}:
-                    at=segment.find(strand)
-                    if at<0:continue
-                    if record.id==chromosome:on_target.add(w)
-                    counts[w]+=1+int(segment.find(strand,at+1)>=0)
-                if counts[w]>=2:todo.remove(w)
-    return {w for w in probes if canon(w) in on_target and counts[canon(w)]==1}
+    from TandemTail import genomic_unique
+    return genomic_unique(genome, probes, chromosome) if chromosome else set()
 
 
 def chain_probes(item, sequence, reference):
@@ -136,3 +117,60 @@ def chain_probes(item, sequence, reference):
                 if len(group)==3:break
         groups.append(group);last=v
     return groups
+
+
+def tandem_target(reference, query, alignment, motif, edge):
+    """Full-axis core-to-donor cut. A certificate is not a winning telomere."""
+    from TandemTail import mapped_tip, digest
+
+    a = alignment
+    side = a["end_type"]
+    if not motif or a["identity"] < 97 or min(a["len1"], a["len2"]) < 10000:
+        return None
+    if not (a["s1"] <= a["e1"] and a["s2"] <= a["e2"]):
+        return None
+    if (a["s2"] - 1 if side == "R" else len(query) - a["e2"]) > edge:
+        return None
+    cert = mapped_tip(reference, query, (a["s1"] - 1, a["e1"], a["s2"] - 1, a["e2"]), side, core_bp=10000)
+    if not cert:
+        return None
+    c = cert["query_cut"]
+    payload = query[c:] if side == "R" else query[:c]
+    net = len(payload) - cert["tract"]["length"]
+    if net <= 0 or set(payload) - set("ACGT"):
+        return None
+    # A motif within the subtelomeric replacement itself is not distal novelty.
+    novel = payload[-net:] if side == "R" else payload[:net]
+    array = terminal_array(novel, side, motif)
+    if not array:
+        return None
+    return dict(
+        certificate=cert,
+        end_type=side,
+        net=net,
+        array=array,
+        payload_sha256=digest(payload),
+        reference_sha256=digest(reference),
+        source_sha256=digest(query),
+        alignment=a,
+    )
+
+
+def verified_target_sequence(plan, reference, query):
+    from TandemTail import digest
+
+    c = plan["certificate"]
+    side = plan["end_type"]
+    t, q = c["ref_cut"], c["query_cut"]
+    payload = query[q:] if side == "R" else query[:q]
+    if (
+        not 0 <= q <= len(query)
+        or not 0 <= t <= len(reference)
+        or [digest(reference), digest(query), digest(payload)]
+        != [plan["reference_sha256"], plan["source_sha256"], plan["payload_sha256"]]
+    ):
+        raise ValueError("Changed telomere tandem inputs")
+    linked = reference[:t] + payload if side == "R" else payload + reference[t:]
+    if len(linked) - len(reference) != plan["net"] or plan["net"] <= 0:
+        raise ValueError("Invalid telomere net growth")
+    return linked

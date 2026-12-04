@@ -101,19 +101,30 @@ def publish_search(search, name=None, *, unclosed_families=None, bridge=None):
             "added_bases": family.added_bases, "stop_reason": family.stop_reason,
             "versions": [asdict(v) for v in family.versions],
         })
+    from TandemTail import seal
+
+    for plan in getattr(search, "tandem_alternatives", []):
+        if (
+            plan.get("sha256") != seal({k: v for k, v in plan.items() if k != "sha256"})
+            or plan["delivery"] != "diagnostic_only"
+        ):
+            raise ValueError("Invalid tandem alternative receipt")
+        result.setdefault('tandem_alternatives',[]).append(plan)
     result["anchor_retries"] = []
     result["anchor_backoff_requests"] = []
     for family in search.families.values():
         for attempt in range(1, family.attempts+1):
             receipt = directory/"attempts"/str(search.order[family.key])/str(attempt)/"result.json"
             if receipt.exists() and read_json(receipt).get("retry_reason"):
+                plan_data = read_json(receipt).get("retry_plan")
+                distance = plan_data["distance"] if plan_data else 2000
                 following = receipt.parent.parent/str(attempt+1)/"result.json"
                 executed = following.is_file()
                 result["anchor_backoff_requests"].append({"family": family.key, "after_attempt": attempt,
-                                                         "executed": executed, "backoff_bases": 2000})
+                                                         "executed": executed, "backoff_bases": distance, "retry_plan":plan_data})
                 if executed:
                     result["anchor_retries"].append({"family": family.key, "attempt": attempt+1,
-                                                     "after_attempt": attempt, "backoff_bases": 2000,
+                                                     "after_attempt": attempt, "backoff_bases": distance,
                                                      "reason": "terminal_anchor_backoff"})
     components = []
     agp = []

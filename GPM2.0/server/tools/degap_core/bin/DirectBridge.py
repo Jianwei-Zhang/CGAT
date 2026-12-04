@@ -356,10 +356,161 @@ def _dedup_side_anchors(anchors):
     return list(best.values())
 
 
-def scan(pool, wings, platform, edge, budget, threads, work):
+def _core_anchor(f, seq, wing, side, edge, platform, strict):
+    """Walk an eqx alignment on the oriented molecule. No linear repeat projection."""
+    from TandemTail import terminal, homologous_tract, outer_probes
+
+    qlen, qs, qe = map(int, f[1:4])
+    strand = f[4]
+    tlen, ts, te = map(int, f[6:9])
+    mq = int(f[11])
+    if not (
+        qlen == len(seq)
+        and tlen == len(wing)
+        and 30 <= mq < 255
+        and strand in ("+", "-")
+        and 0 <= qs < qe <= qlen
+        and 0 <= ts < te <= tlen
+    ):
+        return None
+    query = seq if strand == "+" else rc(seq)
+    q, stop = (qs, qe) if strand == "+" else (qlen - qe, qlen - qs)
+    t = ts
+    path = []
+    cigar = next((str(v)[5:] for v in f[12:] if str(v).startswith("cg:Z:")), "")
+    for n, op in re.findall(r"(\d+)([=XID])", cigar):
+        n = int(n)
+        dq = n if op != "D" else 0
+        dt = n if op != "I" else 0
+        if (
+            not n
+            or (op == "=" and query[q : q + n] != wing[t : t + n])
+            or (op == "X" and any(a == b for a, b in zip(query[q : q + n], wing[t : t + n])))
+        ):
+            return None
+        path.append((t, q, n, op))
+        t += dt
+        q += dq
+    if not path or "".join(str(n) + op for _, _, n, op in path) != cigar or (t, q) != (te, stop):
+        return None
+    left = side == "L"
+    tract = terminal(wing, "R" if left else "L")
+    length = tract["length"]
+    if strict and strict["clip_mode"] != "repeat_tail":
+        trim = 0
+    elif tract["status"] == "tract" and length:
+        trim = length
+    else:
+        return None
+    # A strict opposite-side anchor can align into its own repeat. Its qualifying
+    # placement is still measured on the inward non-tandem portion, not the repeat.
+    face = min(te, tlen - length) if left else max(ts, length)
+    lo, hi = (face - 3000, face) if left else (face, face + 3000)
+    if lo < ts or hi > te or (trim and face != (tlen - trim if left else trim)):
+        return None
+    cuts = {}
+    matches = columns = terminal_matches = terminal_columns = 0
+    endlo, endhi = (hi - 200, hi) if left else (lo, lo + 200)
+    for t, q, n, op in path:
+        if op == "I":
+            if t in (lo, hi):
+                return None
+            if lo < t < hi:
+                columns += n
+            if endlo <= t <= endhi:
+                terminal_columns += n
+            continue
+        u, v = max(t, lo), min(t + n, hi)
+        span = max(0, v - u)
+        term = max(0, min(t + n, endhi) - max(t, endlo))
+        columns += span
+        terminal_columns += term
+        if op == "=":
+            matches += span
+            terminal_matches += term
+        if op in "=X":
+            for boundary in (lo, hi):
+                if (t <= boundary < t + n if boundary == lo else t < boundary <= t + n) and op == "=":
+                    cuts[boundary] = q + boundary - t
+    floor = 0.90 if platform == "ont" else 0.95
+    if set(cuts) != {lo, hi} or terminal_matches < floor * terminal_columns:
+        return None
+    probes = outer_probes(
+        wing[lo:hi], query[cuts[lo] : cuts[hi]], identity=matches / columns, floor=floor, mapq=mq
+    )
+    if not probes:
+        return None
+    cut = cuts[face] if trim else strict["cut"]
+    if trim:
+        tract2 = terminal(query[cut:] if left else query[:cut], "L" if left else "R")
+        if not homologous_tract(tract, tract2):
+            return None
+    return dict(
+        cut=cut,
+        trim=trim,
+        tract=tract,
+        probes=probes,
+        core=[lo, hi],
+        oriented_core=[cuts[lo], cuts[hi]],
+        identity=matches / columns,
+        mapq=mq,
+        strand=strand,
+        cigar=cigar,
+        query=[qs, qe],
+        target=[ts, te],
+    )
+
+
+def _replacement_candidates(fields, names, seq, platform, edge, budget, source, pending):
+    from TandemTail import replacement_plan
+
+    groups = defaultdict(lambda: defaultdict(list))
+    for f in fields:
+        gap, side, wing = names[f[5]]
+        strict = project(f, seq, wing, side, edge, platform)
+        groups[gap][side].append((f, wing, strict))
+    for gap, sides in groups.items():
+        if (
+            not sides["L"]
+            or not sides["R"]
+            or all(a and a["clip_mode"] != "repeat_tail" for rows in sides.values() for _, _, a in rows)
+        ):
+            continue
+        anchors = {
+            k: [a for f, w, st in rows if (a := _core_anchor(f, seq, w, k, edge, platform, st))]
+            for k, rows in sides.items()
+        }
+        for l in anchors["L"]:
+            for r in anchors["R"]:
+                n = r["cut"] - l["cut"]
+                if (
+                    l["strand"] != r["strand"]
+                    or not (l["trim"] or r["trim"])
+                    or n <= 0
+                    or (budget is not None and n > budget)
+                ):
+                    continue
+                if set((seq if l["strand"] == "+" else rc(seq))[l["cut"] : r["cut"]]) - set("ACGT"):
+                    continue
+                plan = replacement_plan(
+                    sides["L"][0][1],
+                    sides["R"][0][1],
+                    seq,
+                    l["strand"],
+                    l["cut"],
+                    r["cut"],
+                    l["trim"],
+                    r["trim"],
+                    source={**source, "anchors": [l, r]},
+                )
+                pending[gap][plan["sha256"]] = plan
+
+
+def scan(pool, wings, platform, edge, budget, threads, work, *, baseline=None, alternatives=None):
     """Side-independent two-pass mapping + HOR-faithful & negative-gap overlap resolution."""
     found = defaultdict(list)
     seen = set()
+    pending = defaultdict(dict)
     if not wings:
         for name, _seq, _offset in located_fasta(pool):
             if name in seen:
@@ -472,10 +623,22 @@ def scan(pool, wings, platform, edge, budget, threads, work):
         grouped_by_mol = {}
         for name, (seq, _offset) in dual_records.items():
             grouped = defaultdict(lambda: defaultdict(list))
-            for f in hits.pop(name, []):
+            fields = hits.pop(name, [])
+            if baseline and alternatives is not None:
+                _replacement_candidates(
+                    fields,
+                    names,
+                    seq,
+                    platform,
+                    edge,
+                    budget,
+                    dict(id=name, platform=platform, record_offset=_offset),
+                    pending,
+                )
+            for f in fields:
                 gap, side, wing = names[f[5]]
                 anchor = project(f, seq, wing, side, edge, platform)
-                if anchor:
+                if anchor and (anchor['clip_mode']!='repeat_tail' or _exact_projected_tail(anchor,seq,wing,side)):
                     grouped[gap][side].append(anchor)
             for gap, sides in grouped.items():
                 for side_idx, side in enumerate("LR"):
@@ -683,7 +846,59 @@ def scan(pool, wings, platform, edge, budget, threads, work):
                     pairs = neg_pairs
                 if len(pairs) == 1:
                     found[gap].append(next(iter(pairs.values())))
+    if pending:
+        from TandemTail import genomic_unique, placed, seal
+        from FamilyTools import content_hash
+
+        words = {
+            w
+            for plans in pending.values()
+            for plan in plans.values()
+            for a in plan["source"]["anchors"]
+            for _, w in a["probes"]
+        }
+        unique = genomic_unique(baseline, words)
+        baseline_hash = content_hash(baseline)
+        for gap, plans in pending.items():
+            for plan in plans.values():
+                anchors = plan["source"]["anchors"]
+                if all(placed(a["probes"], unique) for a in anchors):
+                    for a in anchors:
+                        a["unique_probes"] = [w for _, w in a["probes"] if w in unique]
+                    plan["source"]["baseline_sha256"] = baseline_hash
+                    plan.pop("sha256")
+                    plan["sha256"] = seal(plan)
+                    alternatives.setdefault(gap, []).append(plan)
+    if baseline:
+        # A byte-identical projected tail can still preserve both originals,
+        # but only retain it in a full-baseline run if the core-to-core replay
+        # certified the same molecule and both *physical* cuts. A changed-tail
+        # alternative is never fed into the ordinary winner selection.
+        for gap, rows in found.items():
+            plans = (alternatives or {}).get(gap, [])
+            proven = {
+                (
+                    p["source"]["id"],
+                    p["strand"],
+                    p["source"]["anchors"][0]["cut"] + p["left_trim"],
+                    p["source"]["anchors"][1]["cut"] - p["right_trim"],
+                )
+                for p in plans
+            }
+            rows[:] = [
+                row
+                for row in rows
+                if not any(a.get("clip_mode") == "repeat_tail" for a in row["anchors"])
+                or (row["id"], row["strand"], *(a["cut"] for a in row["anchors"])) in proven
+            ]
     return found
+
+
+def _exact_projected_tail(anchor, seq, wing, side):
+    oriented = seq if anchor["strand"] == "+" else rc(seq)
+    c = anchor["cut"]
+    n = anchor["clip"]
+    return oriented[c - n : c] == wing[-n:] if side == "L" else oriented[c : c + n] == wing[:n]
 
 
 def summary(c):
@@ -789,6 +1004,8 @@ def windows(left, right, edge):
 
 
 def plan_winner(plan, wings, edge, budget):
+    if plan.get("schema") != "degap-external-bridge-plan-v2":
+        raise ValueError("Bridge plan policy changed; generate a new plan")
     if plan["wings"] != list(map(sha, wings)):
         raise ValueError("Bridge plan flank mismatch")
     if not plan["winner"]:
@@ -884,7 +1101,7 @@ def _record_lines(stream):
         yield line
 
 
-def batch_plan(jobs, pool, edge, budget, threads, directory):
+def batch_plan(jobs, pool, edge, budget, threads, directory, *, baseline=None):
     from ExtensionFamilies import atomic_json
 
     wings = {
@@ -895,8 +1112,9 @@ def batch_plan(jobs, pool, edge, budget, threads, directory):
         )
         for j in jobs
     }
+    alternatives={}
     found = (
-        scan(pool, wings, "external", edge, budget, threads, directory) if wings else {}
+        scan(pool, wings, "external", edge, budget, threads, directory, baseline=baseline,alternatives=alternatives) if wings else {}
     )
     winners = external_winners(found)
     for j in jobs:
@@ -904,9 +1122,9 @@ def batch_plan(jobs, pool, edge, budget, threads, directory):
         atomic_json(
             Path(j["job_dir"]) / "bridge-input.json",
             dict(
-                pool=str(Path(pool).resolve()),
+                schema="degap-external-bridge-plan-v2", pool=str(Path(pool).resolve()),
                 wings=list(map(sha, wings[g])),
-                winner=winners.get(g),
+                winner=winners.get(g), tandem_alternatives=alternatives.get(g,[]),
             ),
         )
     return set(winners)
@@ -1282,7 +1500,7 @@ def _resolve_read_pool(base, directory, platform):
     return (Path(directory) / "processed_reads" / f"{platform}_reads.fa").resolve()
 
 
-def batch_read_plan(jobs, preproc_dir, edge, budget, threads, directory, *, skip_gaps=()):
+def batch_read_plan(jobs, preproc_dir, edge, budget, threads, directory, *, skip_gaps=(), baseline=None):
     """Scan prepared HiFi/ONT libraries once across all gaps and seal compact per-job plans."""
     from ExtensionFamilies import atomic_json
 
@@ -1306,9 +1524,10 @@ def batch_read_plan(jobs, preproc_dir, edge, budget, threads, directory, *, skip
     }
     target_wings = {g: w for g, w in all_wings.items() if g not in set(skip_gaps)}
     found = defaultdict(list)
+    alternatives={}
     if target_wings:
         for platform, pool in pools:
-            res = scan(pool, target_wings, platform, edge, budget, threads, directory)
+            res = scan(pool, target_wings, platform, edge, budget, threads, directory, baseline=baseline,alternatives=alternatives)
             for g, rows in res.items():
                 found[g].extend(rows)
 
@@ -1332,7 +1551,7 @@ def batch_read_plan(jobs, preproc_dir, edge, budget, threads, directory, *, skip
         atomic_json(
             Path(j["job_dir"]) / "read-bridge-plan.json",
             dict(
-                schema="degap-read-bridge-plan-v1",
+                schema="degap-read-bridge-plan-v2", tandem_alternatives=alternatives.get(g,[]),
                 wings=list(map(sha, all_wings[g])),
                 pools=pool_meta,
                 candidates=[summary(c) for c in found.get(g, [])],
@@ -1353,6 +1572,7 @@ def read_bridge(search, base, wings):
         return None
     directory = Path(base.out)
     local = {}
+    source_locations = {}
     default_platform = getattr(base, "data_type", "ont")
     patterns = (
         "*.extensionReads.*.fa",
@@ -1382,23 +1602,26 @@ def read_bridge(search, base, wings):
                     if expected != content_hash(file):
                         raise ValueError("Changed selected reads")
                     platform = _platform_from_filename(file.name, default_platform)
-                    for k, s in fasta(file):
+                    for k, s, offset in located_fasta(file):
                         if (platform, k) in local and local[platform, k] not in (
                             s,
                             rc(s),
                         ):
                             raise ValueError("Conflicting molecule sequences: " + k)
+                        source_locations.setdefault((platform, k), (str(file.relative_to(directory)), offset))
                         local.setdefault((platform, k), s)
 
     budget = search.max_length
     if wings is None:
         wings = windows(base.seqleft, base.seqright, int(base.edge))
 
+    alternatives = {}
+    baseline = getattr(base,"tandem_baseline",None)
     plan_rows = []
     read_plan_path = getattr(base, "read_bridge_plan", None)
     if read_plan_path and Path(read_plan_path).is_file():
         rplan = read_json(Path(read_plan_path))
-        if rplan.get("schema") != "degap-read-bridge-plan-v1" or rplan.get("wings") != list(map(sha, wings)):
+        if rplan.get("schema") != "degap-read-bridge-plan-v2" or rplan.get("wings") != list(map(sha, wings)):
             raise ValueError("Read bridge plan flank mismatch")
         pools = rplan.get("pools", {})
         pool_paths = {}
@@ -1413,6 +1636,7 @@ def read_bridge(search, base, wings):
             full_seq = _seek_record(ppath, cand["record_offset"], cand["id"], cand["molecule_sha256"])
             if (p, cand["id"]) in local and local[p, cand["id"]] not in (full_seq, rc(full_seq)):
                 raise ValueError("Conflicting molecule sequences: " + cand["id"])
+            source_locations.setdefault((p, cand["id"]), (str(ppath), cand["record_offset"]))
             local.setdefault((p, cand["id"]), full_seq)
             oriented = full_seq if cand["strand"] == "+" else rc(full_seq)
             lo, hi = (
@@ -1430,6 +1654,7 @@ def read_bridge(search, base, wings):
             pseq = _seek_record(ppath, ptr["record_offset"], ptr["id"], ptr["sha256"])
             if (p, ptr["id"]) in local and local[p, ptr["id"]] not in (pseq, rc(pseq)):
                 raise ValueError("Conflicting molecule sequences: " + ptr["id"])
+            source_locations.setdefault((p, ptr["id"]), (str(ppath), ptr["record_offset"]))
             local.setdefault((p, ptr["id"]), pseq)
 
     with TemporaryDirectory(dir=directory) as tmp:
@@ -1451,8 +1676,15 @@ def read_bridge(search, base, wings):
                         int(base.edge),
                         budget,
                         base.thread,
-                        tmp,
+                        tmp, baseline=baseline, alternatives=alternatives,
                     ).get("gap", [])
+        # The selected-read pool above is temporary. Seal the offset and path
+        # of the retained evidence record, not an offset into a deleted subset.
+        from TandemTail import seal
+        for plan in alternatives.get('gap', ()):
+            source = plan['source']
+            source['record_path'], source['record_offset'] = source_locations[source['platform'],source['id']]
+            plan['sha256'] = seal({k:v for k,v in plan.items() if k!='sha256'})
         rows.extend(plan_rows)
 
         # Standalone single-gap fallback (when run without AutoGapfiller batch_read_plan):
@@ -1466,7 +1698,7 @@ def read_bridge(search, base, wings):
                     direct_pools.append((platform, Path(wpath).resolve()))
             for platform, wpath in direct_pools:
                 found_direct = scan(
-                    wpath, {"gap": wings}, platform, int(base.edge), budget, base.thread, tmp
+                    wpath, {"gap": wings}, platform, int(base.edge), budget, base.thread, tmp, baseline=baseline, alternatives=alternatives
                 ).get("gap", [])
                 for cand in found_direct:
                     full_seq = _seek_record(wpath, cand["record_offset"], cand["id"], cand["molecule_sha256"])
@@ -1487,6 +1719,7 @@ def read_bridge(search, base, wings):
                         pseq = _seek_record(pool_map[ptr["platform"]], ptr["record_offset"], ptr["id"], ptr["sha256"])
                         local.setdefault((ptr["platform"], ptr["id"]), pseq)
 
+        search.tandem_alternatives = alternatives.get('gap',[])
         if not rows:
             return None
         choice = choose_reads(original_molecules(rows, base))

@@ -158,6 +158,7 @@ def run_telomere(extender, *, extend=None):
     # inside the extension checkpoint directory. Do not duplicate those inputs.
     base.out = str(Path(extender.work_path).resolve())
     base.terminalSeq = None
+    base.allow_terminal_backoff = "tandem_only"
     tools = {}
     for name in ("nucmer", "delta-filter", "show-coords"):
         path = shutil.which(name)
@@ -166,7 +167,7 @@ def run_telomere(extender, *, extend=None):
     terminal_min_bp = int(getattr(extender, "terminal_telomere_min_bp", ASSEMBLED_TELOMERE_MIN_BP))
     context = prepare_context(base, {"objective": "telomere", "tools": tools})
     context.update({
-        "driver": "family-telomere-v2", "end_type": extender.end_type,
+        "driver": "family-telomere-v3-tandem", "end_type": extender.end_type,
         "telomeric_reads": {"path": str(Path(extender.telo_reads_file).resolve()),
                             "sha256": content_hash(extender.telo_reads_file)},
         "telomere_code": {name: content_hash(Path(__file__).parent / name)
@@ -197,7 +198,7 @@ def run_telomere(extender, *, extend=None):
             if str(r).strip() and str(r).strip() != "assembled_telomere"
         })
 
-    def check(sequence, attempt, directory, *, verify_only=False, used_reads=()):
+    def check(sequence, attempt, directory, *, verify_only=False, used_reads=(), retry_parent_length=None):
         identity = fingerprint([context, content_hash(sequence), attempt])
         if verify_only and not (Path(directory) / "telomere" / "stage.json").is_file():
             raise ValueError("Missing completed telomere detection receipt")
@@ -212,6 +213,18 @@ def run_telomere(extender, *, extend=None):
                 matched = detect_assembled_terminal_telomere(
                     Path(sequence), extender.end_type, motif, min_telomere_bp=terminal_min_bp
                 )
+                if matched and retry_parent_length is not None:
+                    # Only truly distal sequence beyond the pre-retry physical
+                    # tip counts. Growth somewhere else cannot expose an ITS.
+                    if extender.end_type == "R":
+                        fresh = matched["end1"] - max(matched["start1"] - 1, retry_parent_length)
+                    else:
+                        fresh = (
+                            min(matched["end1"], matched["sequence_length"] - retry_parent_length)
+                            - matched["start1"]
+                            + 1
+                        )
+                    if fresh<terminal_min_bp:matched=None
                 if matched:
                     check_dir = Path(work) / "connection_check"
                     check_dir.mkdir(parents=True, exist_ok=True)
@@ -253,11 +266,20 @@ def run_telomere(extender, *, extend=None):
             length = sequence_identity(result.sequence_path)[2]
             if length <= family.current.length:
                 return AttemptResult(stop_reason=('shortened_proposal' if length < family.current.length else 'no_growth'))
+            if family.anchor_backoff:
+                original = _read_single_fasta(Path(family.versions[0].path))
+                proposed = _read_single_fasta(Path(result.sequence_path))
+                if not (
+                    proposed.startswith(original)
+                    if extender.end_type == "R"
+                    else proposed.endswith(original)
+                ):
+                    return AttemptResult(stop_reason='tandem_original_seed_protected')
             connection = check(
                 result.sequence_path,
                 family.attempts,
                 directory,
-                used_reads=result.used_reads,
+                used_reads=result.used_reads, retry_parent_length=family.current.length if family.anchor_backoff else None,
             )
             if connection:
                 term_reason = (

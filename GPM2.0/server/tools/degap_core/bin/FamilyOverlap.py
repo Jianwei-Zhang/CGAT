@@ -157,6 +157,58 @@ def parse_coords(path, left, right, *, left_offset, left_tail_length,
     return matches
 
 
+def tandem_dovetail(left_seq, right_seq, block, edge, baseline, *, offset=0, initial=False):
+    from TandemTail import CAP, mapped_tip, genomic_unique, placed
+
+    ls, le = block["left_start"] - offset, block["left_end"] - offset
+    rs, re = block["right_start"], block["right_end"]
+    if (
+        block["strand"] != "+"
+        or block["identity"] < 97
+        or min(le - ls, re - rs) < 10000
+        or ls <= 0
+        or re >= len(right_seq)
+        or not baseline
+    ):
+        return None
+    lclip, rclip = len(left_seq) - le, rs
+    if max(lclip, rclip) > CAP:
+        return None
+    verified = {}
+    for side, need in [("L", lclip > edge), ("R", rclip > (edge if initial else edge - 1))]:
+        if not need:
+            continue
+        if side == "L":
+            cert = mapped_tip(left_seq, right_seq, (ls, le, rs, re), "R")
+        else:
+            cert = mapped_tip(right_seq, left_seq, (rs, re, ls, le), "L")
+        if not cert:
+            return None
+        verified[side] = cert
+    if not verified:
+        return None
+    unique = genomic_unique(baseline, {w for c in verified.values() for _, w in c["probes"]})
+    if not all(placed(c["probes"], unique) for c in verified.values()):
+        return None
+    for c in verified.values():
+        c["unique_probes"] = [w for _, w in c["probes"] if w in unique]
+    if "R" in verified:
+        lc, rc = verified["R"]["query_cut"], verified["R"]["ref_cut"]
+    else:
+        lc, rc = verified["L"]["ref_cut"], verified["L"]["query_cut"]
+    cert = verified.get("R") or verified["L"]
+    probes = [
+        (cert["core"][0] + i - cert["ref_cut"], w) for i, w in cert["probes"] if w in cert["unique_probes"]
+    ]
+    return dict(
+        alignment_type="tandem_overhang",
+        tandem_cuts=[offset + lc, rc],
+        certificates=verified,
+        seam_probes=probes,
+        requires_seam_read_support=True,
+    )
+
+
 class MummerOverlap:
     """Cache seed-end extraction and completed tool stages, not mutable histories."""
 
@@ -173,7 +225,7 @@ class MummerOverlap:
                 raise FileNotFoundError(f"Required overlap tool is unavailable: {name}")
             self.tools[name] = str(Path(executable).resolve())
         self.contract = {
-            "adapter": "family-mummer-v2", "chaining": "bounded-collinear-v1", "fallback": "full-sequence", "edge": edge, "min_overlap": 10000,
+            "adapter": "family-mummer-v3-tandem", "chaining": "bounded-collinear-v1", "fallback": "full-sequence", "edge": edge, "min_overlap": 10000,
             "tail_length": self.tail_length,
             "tools": {name: {"path": path, "sha256": file_hash(path)}
                       for name, path in self.tools.items()},
@@ -223,6 +275,9 @@ class MummerOverlap:
                     raise ValueError("delta-filter produced an invalid empty delta file")
                 os.replace(temporary, output)
         atomic_json(receipt_file, {"identity": identity, "sha256": file_hash(output)})
+
+    def exclude_assembly_reads(self, ids):
+        if self.validator: self.validator.assembly_reads = frozenset(ids)
 
     def configure_boundaries(self, base, seeds):
         from JunctionRepair import BoundaryVerifier
@@ -329,6 +384,41 @@ class MummerOverlap:
                 for m in med_matches
                 if m.identity >= 97.0
             ]
+        if (
+            self.validator
+            and getattr(self.validator, "sources", None)
+            and getattr(self.validator, "baseline", None)
+        ):
+            for block in raw_blocks:
+                evidence = tandem_dovetail(
+                    left_tail,
+                    right_tail,
+                    block,
+                    self.edge,
+                    self.validator.baseline,
+                    offset=offset,
+                    initial=left.number == right.number == 0,
+                )
+                if evidence:
+                    ls, le, rs, re = (
+                        block[k] for k in ("left_start", "left_end", "right_start", "right_end")
+                    )
+                    matches.append(
+                        Connection(
+                            left.family,
+                            left.number,
+                            right.family,
+                            right.number,
+                            block["identity"],
+                            min(le - ls, re - rs),
+                            left.length - le + rs,
+                            ls,
+                            le,
+                            rs,
+                            re,
+                            evidence,
+                        )
+                    )
         return matches, directory, stats, raw_blocks
 
 
@@ -346,4 +436,6 @@ def joined_sequence(connection, left, right):
         from JunctionRepair import load_plan, plan_sequence
         return plan_sequence(load_plan(connection.evidence))
     a, b = read_sequence(left.path), read_sequence(right.path)
-    return a[:connection.left_end] + b[connection.right_end:]
+    lc,rc=(connection.evidence or {}).get("tandem_cuts",(connection.left_end,connection.right_end))
+    if not 0<=lc<=len(a) or not 0<=rc<=len(b): raise ValueError("Tandem seam out of range")
+    return a[:lc] + b[rc:]

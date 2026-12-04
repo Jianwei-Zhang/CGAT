@@ -1286,6 +1286,8 @@ class TelomereExtensionChecker:
                 available_threads=(lambda: _current_threads(self.threads)) if _stage_grant else None)
         if Path(telo_reads_file).resolve() != self.targets.index.pool:
             raise ValueError("Telomere checker target pool changed; use a new checker")
+        if getattr(self.targets, 'isolated_tandem', False):
+            raise ValueError('Isolated tandem evaluation cannot be published as a production telomere')
         result = publish_check(self.targets, extended_seq_file, end_type, check_dir, round_num)
         self.last_diagnostics = read_json(check_dir / "connection-diagnostics.json")
         logger.info("    Telomere targets: pool=%s, retrieved=%s, eligible=%s, decision=%s",

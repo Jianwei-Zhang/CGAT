@@ -41,7 +41,7 @@ def _peak_rss_mb():
         return None
     return None
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def atomic_json(path, value):
@@ -129,6 +129,7 @@ class Family:
     last_reads: List[str] = field(default_factory=list)
     stop_reason: Optional[str] = None
     anchor_backoff: int = 0
+    retry_plan: Optional[dict] = None
 
     @property
     def current(self):
@@ -148,6 +149,7 @@ class AttemptResult:
     stop_reason: Optional[str] = None
     terminal_reason: Optional[str] = None
     retry_reason: Optional[str] = None
+    retry_plan: Optional[dict] = None
 
 
 @dataclass(frozen=True)
@@ -290,8 +292,10 @@ class FamilySearch:
                     version.verify()
                     if number and version.length <= family.versions[number - 1].length:
                         raise ValueError("Non-growing family history")
-                if type(family.anchor_backoff) is not int or family.anchor_backoff not in (0, 2000):
+                if type(family.anchor_backoff) is not int or not 0 <= family.anchor_backoff <= 20000:
                     raise ValueError("Invalid terminal-anchor backoff")
+                if family.retry_plan is not None or family.anchor_backoff:
+                    self._validate_retry(family, family.retry_plan, family.anchor_backoff)
                 if (type(family.attempts) is not int or family.attempts < len(family.versions) - 1 or
                         family.added_bases != family.current.length - family.versions[0].length):
                     raise ValueError("Family budget mismatch")
@@ -311,7 +315,8 @@ class FamilySearch:
             if self.pending:
                 family = self.families[self.pending["family"]]
                 if (self.pending["attempt"] != family.attempts or
-                        self.pending["input"] != asdict(family.current) or family.stop_reason):
+                        self.pending["input"] != asdict(family.current) or self.pending.get("retry_plan") != family.retry_plan or
+                        self.pending.get("backoff") != family.anchor_backoff or family.stop_reason):
                     raise ValueError("Invalid pending attempt")
             self.checked = state["checked"]
             allowed = {self._pair_key(a, b): (a, b) for a, b in self._pairs()}
@@ -373,6 +378,9 @@ class FamilySearch:
                 new_pairs += 1
                 # Finish every comparison before choosing. Save each comparison so
                 # interrupted scans do not recompute already validated pairs.
+                if hasattr(compare,'exclude_assembly_reads'):
+                    compare.exclude_assembly_reads(set(self.families[left.family].used_reads) |
+                                                   set(self.families[right.family].used_reads))
                 matches = list(compare(left, right))
                 for candidate in matches:
                     self._validate_connection(candidate, left, right)
@@ -409,6 +417,23 @@ class FamilySearch:
                 return self.families[key]
         return None
 
+    @staticmethod
+    def _validate_retry(family, plan, distance):
+        if plan is None:  # compatibility with v0 custom extension adapters
+            if family.current.number or distance != 2000:
+                raise ValueError("Invalid legacy retry")
+            return
+        from FamilyOverlap import read_sequence
+        from TandemTail import backoff_plan
+
+        expected = backoff_plan(
+            read_sequence(family.current.path),
+            "R" if family.direction == "rightward" else "L",
+            legacy=family.current.number == 0,
+        )
+        if expected is None or expected != plan or distance != expected["distance"]:
+            raise ValueError("Invalid sealed retry plan")
+
     def _finish_pending(self, extend):
         family = self.families[self.pending["family"]]
         attempt_dir = self.directory / "attempts" / str(self.order[family.key]) / str(family.attempts)
@@ -417,13 +442,14 @@ class FamilySearch:
         receipt_id = fingerprint([self.contract_id, self.pending])
         if receipt_path.exists():
             receipt = read_json(receipt_path)
-            if receipt.get("receipt_id") != receipt_id:
+            if (receipt.get('payload_sha256') != fingerprint({k:v for k,v in receipt.items() if k!='payload_sha256'})
+                    or receipt.get('backoff_applied') != family.anchor_backoff or receipt.get("receipt_id") != receipt_id):
                 raise ValueError("Attempt receipt does not match pending work")
         else:
             # The adapter cannot mutate scheduler state before receipt publication.
             view = Family(family.key, family.direction, list(family.versions),
                           family.attempts, family.added_bases, list(family.used_reads),
-                          list(family.last_reads), family.stop_reason, family.anchor_backoff)
+                          list(family.last_reads), family.stop_reason, family.anchor_backoff, family.retry_plan)
             t0 = time.monotonic()
             started_at = _now_iso()
             result = extend(view, attempt_dir)
@@ -458,9 +484,11 @@ class FamilySearch:
                 "receipt_id": receipt_id, "version": asdict(version) if version else None,
                 "used_reads": sorted(set(result.used_reads)), "stop_reason": stop_reason,
                 "terminal_reason": result.terminal_reason, "retry_reason": result.retry_reason,
+                "retry_plan": result.retry_plan, "backoff_applied": family.anchor_backoff,
                 "elapsed_s": elapsed_s, "started_at": started_at, "ended_at": ended_at,
                 "peak_rss_mb": peak_rss,
             }
+            receipt["payload_sha256"] = fingerprint(receipt)
             atomic_json(receipt_path, receipt)
         # Verify reused artifacts before accepting their sequence and budget.
         version = Version(**receipt["version"]) if receipt["version"] else None
@@ -477,9 +505,12 @@ class FamilySearch:
         if receipt.get("retry_reason"):
             if receipt["retry_reason"] != "terminal_anchor_backoff" or family.anchor_backoff:
                 raise ValueError("Invalid terminal-anchor retry receipt")
-            family.anchor_backoff = 2000
+            plan = receipt.get("retry_plan")
+            distance = plan["distance"] if plan is not None else 2000
+            self._validate_retry(family, plan, distance)
+            family.anchor_backoff, family.retry_plan = distance, plan
         if version:
-            family.anchor_backoff = 0
+            family.anchor_backoff, family.retry_plan = 0, None
             family.added_bases += version.length - family.current.length
             family.versions.append(version)
             family.last_reads = receipt["used_reads"]
@@ -535,6 +566,6 @@ class FamilySearch:
                     else:
                         family.attempts += 1
                         self.pending = {"family": family.key, "attempt": family.attempts,
-                                        "input": asdict(family.current)}
+                                        "input": asdict(family.current), "retry_plan": family.retry_plan, "backoff":family.anchor_backoff}
                 self._save()
         return self

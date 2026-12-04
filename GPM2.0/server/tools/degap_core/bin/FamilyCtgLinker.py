@@ -103,6 +103,7 @@ class CtgFamilyPipeline:
         self.base.name = "ctglinker"
         self.base.thread = int(base.thread)
         self.base.allow_terminal_backoff = True
+        self.base.tandem_baseline = base.genomeSeq
         self.root = Path(self.base.out)
         reject_legacy_ctg_output(self.root)
         self.root.mkdir(parents=True, exist_ok=True)
