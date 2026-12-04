@@ -2,29 +2,26 @@
 
 ## Preflight
 
-Set `SERVER` using `scripts/server_tools_path.sh` from the skill entrypoint;
-it reads the saved tools location instead of searching. Set `WORK` to the
-chosen absolute workspace. Keep source, inputs, jobs, logs, and runs separate.
-Read `README.md` (or `README_zh.md`) in that source and `run.sh --help` first.
-The companion code, not a generic online example, is the command authority.
-Record the source revision/hash and the skill's `metadata.skill-version`.
+Resolve `SERVER` via `bash "$SKILL/scripts/server_tools_path.sh"` (reads the saved
+binding without searching) and set `WORK` to the agreed absolute workspace path. Keep
+Server tools, raw inputs, scheduler scripts/logs, and workspaces separate; avoid spaces
+or shell metacharacters in workspace/environment paths because upstream refinement wrappers
+invoke shell drivers. Read companion `README.md` (or `README_zh.md`) and
+`bash "$SERVER/run.sh" --help` first, and record `SOURCE.json` revision plus
+`metadata.skill-version`.
 
-For an installer-managed environment, `bash "$SERVER/install.sh" --check`
-is read-only. It checks the managed environment, **not necessarily the current
-shell**; activate the environment using the installer's actual printed command.
-Do not invent a mamba activation command for a non-interactive job. For absent tools, ask first and use `scripts/install_tools.sh` with the default
-`~/bin/GPM_Server` or a custom destination. For dependency installation
-in an existing tools directory, use `install.sh`, not ad-hoc package upgrades. Its success
-summary prints the absolute tools directory and the skill binding command.
-The Server-path binding does not edit shell startup files. Separately, the existing
-installer bootstraps micromamba with Bash shell initialization if no manager exists;
-disclose that startup-file side effect and obtain approval before bootstrapping.
-Do not confuse this existing environment setup with persisting the Server path.
+For an installer-managed environment, `bash "$SERVER/install.sh" --check` is read-only
+and verifies both external binaries and Python/refinement modules inside `cgat-server`
+(which unifies LGZ, pinned DEGAP2.0, `tgsgapcloser`, `quartet`, `lrgapcloser`, `teloclip`,
+and `telocomp`—never create a separate `degap_env`). When locked telomere tool receipts
+change after an update, refresh them explicitly with `bash "$SERVER/install.sh" --telomere-tools all`
+after stopping jobs. Activate `cgat-server` in batch scripts using the installer's actual
+printed command; disclose and obtain approval before first-time micromamba bootstrap
+because that bootstrap initializes shell startup files (`server_tools_path.sh` itself
+never edits `.bashrc`/`.zshrc`).
 
-For site-managed modules, a failed installer ownership/manager check is not by
-itself a reason to reinstall: load the site's verified modules and test the real
-commands in the job environment. Record this as module-based validation, not an
-installer `READY` result. For the current workflow check:
+For site-managed cluster modules, load architecture-matched modules (`x86_64` vs
+`aarch64`) in the job script and test real execution rather than `command -v` alone:
 
 ```bash
 python3 --version
@@ -34,166 +31,146 @@ done
 minimap2 --version
 samtools --version
 nucmer --help
-# These MUMmer utilities may print help and return nonzero; inspect their text.
 delta-filter -h 2>&1 || true
 show-coords -h 2>&1 || true
 ```
 
-Use the Python version in the companion dependency specification (currently the
-3.11 series), not an arbitrary system Python. MUMmer must actually start and expose
-`nucmer --batch` and `-t/--threads`, `delta-filter -l`, and `show-coords -r`/`-l`.
-An executable's presence or version label alone is insufficient. Default `tar.gz`
-needs `pigz`; the current preparation also checks `zip` even for tar delivery.
-An explicitly selected `--archive-format zip` does not need `pigz`.
+Use Python 3.11+ matching the companion spec, minimap2 `2.31-r1302` for native `>=100 Mb`
+ultra-long query windowing, and MUMmer4 supporting `nucmer --batch` and `-t/--threads`,
+`delta-filter -l`, and `show-coords -r`/`-l`. Default `tar.gz` delivery requires `pigz`
+and `zip` (`--archive-format zip` skips `pigz`).
 
-For new preparations, use `--hifi <files...>` and/or `--ont <files...>`, matching
-native DEGAP. Each accepts multiple files and can repeat; both flags enable mixed
-HiFi/ONT input. They enable post-LGZ internal gap filling, not q0 QC or reads-based
-donor ranking. New preparations reject legacy `--reads`, `--reads-type`, and
-`--reads-qc`; these remain parseable only for existing-workspace resume.
-Check the shared DEGAP environment with `install.sh --check`; validate reads and
-scheduler memory. Do not silently drop supplied reads when dependencies fail.
-The extra FASTA is `data/degap/post_lgz.fa`; LGZ and App Final Path stay unchanged.
-Native merged/ambiguous candidates are not automatically admitted; consult
-`metadata/degap_gapfill.json`. No telomere extension is performed.
+Validate input readability, non-empty FASTA/FASTQ records, gzip integrity, unique header
+first tokens, free disk space, and scheduler per-user CPU **and** RAM limits before
+submitting. For `-b` / `--backbone` (Mode B/C), verify the FASTA contains pre-filtered
+chromosomes only (no empty or all-N records; unplaced scaffolds belong in `--ds` for
+Mode B, never inside `-b`).
 
-For existing workspaces, preserve the saved meaning of reads and the saved plan.
-Legacy QC requires `meryl`, `merqury.sh`, Merqury's `MERQURY` environment, plus
-`craq` for saved full-QC recipes. Do not rename saved reads options or retrofit DEGAP on resume; the earlier
-explicit post-LGZ reads/type recipe also remains readable.
-Without reads, neither QC nor the new automatic DEGAP stage runs.
+New numbered v2 workspaces store their copied runtime in `.lib/` (legacy `.prepare_lib/`
+and `.runtime/prepared/` are compatibility read/migration paths only) and metadata under
+`.runtime/metadata/`. Fresh LGZ workspaces default to:
+- `lgz_execution_profile=optimized`
+- **Step 1** (`run_lgz_step1.sh` -> `q1`): `full` MUMmer scope;
+- **Step 2** (`run_lgz_step2.sh` -> `q2`): anchor-safe `gap-screen` MUMmer scope with
+  content/preset-validated batched flank refill and `.mmi` reuse (`--max-fill` default `1000000`);
+- **Step 3** (`run_lgz_step3.sh` -> `q3`): telomere recovery and Final Path;
+- Project-wide minimap2 seed filter `-f 0.005` (`--minimap-filter`), initial-reference
+  query batch `-K 1G` (`--minimap-batch`, not a RAM cap), automatic 5 Mb windowing for
+  initial-reference `asm10` queries `>=100,000,000 bp`, and self-alignment whole-record
+  batching (`m200/n100`).
 
-Confirm input files are readable/nonempty and really FASTA (or FASTQ for reads),
-with nonempty sequence records and unique IDs within each FASTA. Check compressed
-file integrity when applicable. Do not modify original inputs to test parsing.
-Use content hashes for tiny fixtures/transferred source; budget large production
-hashing/scans as real I/O rather than treating them as free preflight work.
-Check free disk and requested CPU/memory against the allocation. Before submission,
-inspect queue **per-user job-slot limits**, not just free node CPUs; a free node
-does not imply permission to request all those slots. A smaller thread budget
-within the user's agreed maximum can resolve a submission rejection without
-changing scientific parameters.
+## First run: Mode A, Mode B, and Mode C
 
-For the current companion Server revision, record the resolved defaults from
-`metadata/prepare_options.tsv` after preparation. A fresh workspace should show
-`grt_execution_profile=optimized`, `grt_step2_mummer_scope=full`, and
-`grt_step3_mummer_scope=gap-screen`. Self alignment uses `m200/n100`; query
-records may be split into independent whole-record batches with validated
-checkpoints and one compatible target index. A record is never divided internally.
-The scheduler may assign different `GPM_TASK_THREADS` values to independent
-profiled tasks while preserving the requested total `--threads` budget; report
-per-task allocations separately from the total budget.
-
-On ARM and x86, validate tools on the actual execution architecture. Do not reuse
-a cross-architecture binary or `.mmi` without the workflow's content/tool/preset
-identity checks, and do not infer an optimization speedup from an ARM/x86 wall
-time difference alone. New workspaces store their public copied runtime in `.lib/` (legacy `.prepare_lib/`
-and older numbered-workspace `.runtime/prepared/` are compatibility read/migration
-paths only); updating the source or skill does not hot-edit existing workspaces.
-
-## First run
-
-The first `--ds` is the locked primary assembly, not an interchangeable list.
-Use explicit unique dataset names if basenames collide. For example, after roles
-and resources are agreed (replace paths and budget with the user's choices):
+Choose the entry mode matching the user's inputs and authorized plan:
 
 ```bash
+# Mode A: reference-guided de novo LGZ + optional automatic Gap & Telomere refinement
 bash "$SERVER/run.sh" \
-  --ref reference /absolute/inputs/reference.fa \
-  --ds primary /absolute/inputs/primary.fa \
-  --ds support /absolute/inputs/support.fa \
-  -t 4 -o "$WORK"
+  --ref reference /abs/inputs/reference.fa \
+  --ds primary /abs/inputs/primary.fa \
+  --ds support /abs/inputs/support.fa \
+  --hifi /abs/reads/hifi.fq.gz \
+  -t 32 -o "$WORK"
+
+# Mode B: fixed user chromosome backbone + explicit donor LGZ (+ optional external --ref)
+bash "$SERVER/run.sh" \
+  -b /abs/inputs/chromosomes.fa \
+  --ds donor /abs/inputs/donor_or_unplaced.fa \
+  --ref external /abs/inputs/external_ref.fa \
+  --hifi /abs/reads/hifi.fq.gz \
+  -t 32 -o "$WORK"
+
+# Mode C: direct Gap + Telomere read refinement on user backbone (no --ds; skips Q0 & LGZ)
+bash "$SERVER/run.sh" \
+  -b /abs/inputs/chromosomes.fa \
+  --hifi /abs/reads/hifi.fq.gz --ont /abs/reads/ont.fq.gz \
+  -gt all -tt all \
+  -t 32 -o "$WORK"
 ```
 
-Keep optional biological parameters at the agreed values. `-t` is the total compute
-thread budget, not a request to run that many concurrent full-size jobs.
-Run under Bash `set -euo pipefail` if piping through `tee`; otherwise a successful
-`tee` can hide pipeline failure. Capture the real exit code, including on failure.
+Key execution semantics:
+- In **Mode A**, the first `--ds` is primary project metadata; without `--hifi`/`--ont`,
+  the run is LGZ-only.
+- In **Mode B** and **Mode C**, `-b` fixes chromosome names, order, and orientation as
+  the working axis (`<100 bp` N runs stay short masks; `>=100 bp` N runs are structural
+  gaps). Optional `--ref` adds an independent comparison axis (`external`), never donor
+  bases; omitting `--ref` records `self_backbone`. Mode C forbids `--max-fill` and
+  requires `--hifi` and/or `--ont`.
+- Supplying typed reads on a new run—or appending reads for the first time onto an
+  `lgz-only` v2 workspace without `--gap-tools` (`-gt`) / `--telomere-tools` (`-tt`)—enables
+  **both** `-gt degap` (**DEGAP (GapFiller)**) and `-tt degap` (**DEGAP (TelSeeker)**) by
+  default. Pass `-tt none` or `-gt none` to skip either stage. Multi-tool runs follow
+  canonical `locus-priority-v2` ranking (`degap > tgsgapcloser > quartet > lrgapcloser` for
+  Gap; `degap > teloclip > telocomp` for Telomere; if all requested Gap tools fail,
+  telomere refinement reports `blocked_parent`). `--tel MOTIF MIN_REPEAT` configures LGZ
+  motif rules (merged with official `library/` + user `local/library/`), not `-tt`.
+- On HPC clusters, always pair `--threads` with an explicit scheduler memory request.
+  LGZ's adaptive MUMmer pool (`GPM_MUMMER_GATE_MODE=auto`, using verified cgroup/scheduler/proc
+  headroom `JobProcSample`) gates `nucmer` concurrency from verified job RAM rather than
+  whole-node free memory. For giant polyploid genomes when explicitly authorized by the
+  user, `python3 "$SERVER/tools/lgz_mummer_prewarm.py" --workspace "$WORK" --cache-out <raw_mummer_v1_dir> --shard i/N`
+  can prewarm Step 1 raw MUMmer caches across multi-node jobs before resuming.
+- Use `set -euo pipefail` when piping to `tee`, submit once, record the scheduler job ID,
+  and monitor read-only via `python3 "$SERVER/tools/view_run_log.py" --server-dir "$WORK" --follow`
+  or `tail -F "$WORK/.runtime/logs/progress.log"`.
 
-On a cluster, write a small, inspectable job script with environment loading,
-`cd` to the task root, the command, and logs on shared storage. Check authentication
-and resource availability before submitting. Use the site's actual scheduler
-syntax, queue, CPU/memory mapping, and wall-time controls; this skill contains no
-default host, account, queue, or module names. Submit once, record the returned job
-ID, and check that job to a terminal state. An existing valid session may suffice;
-if authentication really fails, ask the user to authenticate instead of retrying
-passwords or bypassing it. Downloads belong where the site permits networking;
-compute nodes may be offline.
-
-## Resume
+## Resume and in-place refinement append
 
 ```bash
+# Standard checkpoint resume
 bash "$SERVER/run.sh" -o "$WORK"
+
+# Adjust thread budget, initial-ref batch, or Mode A/B Step2 refill limit after stopping
+bash "$SERVER/run.sh" -o "$WORK" --threads 64 -K 500M --max-fill 2000000
+
+# Append typed reads / multi-tool refinement to a completed numbered v2 workspace
+bash "$SERVER/run.sh" -o "$WORK" --hifi /abs/reads/hifi.fq.gz -gt all -tt all
 ```
 
-Resume in the same verified software environment and within the original resource
-budget. Do not supply new inputs or unrelated preparation parameters. The workspace
-stores its options, input identities, plan, checkpoints, and a copied runtime in
-`.lib/` (legacy `.prepare_lib/` and older numbered-workspace `.runtime/prepared/`
-are compatibility read/migration paths only); updating the source directory does
-not update that runtime.
-Use a new output directory when inputs/settings change. A supported, explicitly
-requested `--max-fill` adjustment is an exception; inspect local help first.
-Resuming does not guarantee zero work: the runner validates checkpoints and may
-rerun invalidated stages. Do not promise every previous stage will be skipped.
+Resume reuses verified checkpoints without re-running valid LGZ/alignment stages. Note
+that supplying `--hifi` or `--ont` on a subsequent run replaces the saved read set as a
+whole (pass both `--hifi` and `--ont` together if keeping mixed reads). Changing FASTA
+inputs or `-f` requires a new `-o` workspace. Legacy `--reads`, `--reads-type`, and
+`--reads-qc` are accepted only when resuming historical workspaces that saved them.
+Before touching `.runtime/run_all/lock/` (or legacy `.run_all/lock/`), verify scheduler
+and process liveness across nodes; never delete a potentially live lock.
 
-If `.run_all/lock/` exists, inspect owner/job/process state first. A disconnected
-SSH session or old-looking timestamp does not prove the owner is dead. Never
-remove a lock merely to get past a failure.
+## Project-scoped manual refinement (`refine.py`)
 
-For a maintainer-only fast gate before a complete-data run, use the repository's
-focused unit tests, synthetic checkpoint fixture, and bounded real-data hotspot
-fixture when available. These establish scheduler/batching correctness and PAF
-equivalence, but do not replace complete-workflow, Final Path, or biological
-acceptance. If a full run is explicitly deferred, preserve its status as
-unvalidated rather than calling the hotspot gate a production result.
-
-## Manual refinement
-
-For App-exported project-scoped manual refinement (`refinement_tasks.zip`), run
-from the matching Server workspace root:
+For `refinement_tasks.zip` (schema v3, supporting mixed Gap + multi-tool Telomere loci)
+exported from Desktop App, run from the matching Server workspace root:
 
 ```bash
-python .lib/tools/refine.py /absolute/path/to/refinement_tasks.zip
-# Optional repeatable read overrides; default validates, prepares, and executes directly.
-python .lib/tools/refine.py /absolute/path/to/refinement_tasks.zip --hifi /reads/hifi.fq.gz --ont /reads/ont.fq.gz
-# Advanced option: validate and prepare local inputs without running native tools.
-python .lib/tools/refine.py /absolute/path/to/refinement_tasks.zip --prepare-only
+python .lib/tools/refine.py /abs/path/to/refinement_tasks.zip
+# Optional read overrides; --prepare-only validates/stages without running native tools:
+python .lib/tools/refine.py /abs/path/to/refinement_tasks.zip --hifi /abs/reads/hifi.fq.gz
 ```
 
-`~/bin/refine.py` may also be used as a global entrypoint; it resolves the current
-project's runtime first (`.lib/`, with legacy `.prepare_lib/` and older
-numbered-workspace `.runtime/prepared/` as compatibility read/migration paths only)
-and never mixes versions across workspaces.
-
-Manual runs write `08_refinement_jobs/02_manual/<batch>/03_report` (`summary.json`,
-`report.html`) and `04_delivery` (`refinement_results.zip`), and update
-`06_report/report.html`. Before importing `refinement_results.zip` back into the
-original App project, manual outputs remain pending deliverables and must not
-write to or impersonate automatic `05_final/` publications.
+Global `~/bin/refine.py` is also supported and resolves the current workspace's `.lib/`
+runtime first (falling back to `.prepare_lib/` or `.runtime/prepared/` only for legacy
+compatibility). Outputs land in:
+- `04_refinement/manual/<batch_sha>/03_report/` (`summary.json`, `report.html`),
+- `05_final/<out>.manual-<batch16>.fa` (when the task bundle carries a project snapshot),
+- `07_delivery/manual/<out>.manual-<batch16>.patch.zip` (import into the original App
+  project via **Refinement**; project Full/Light archives are unchanged),
+- refreshed `06_report/report.html`.
 
 ## Completion gates
 
-Inspect together:
-1. Actual process exit code; for scheduled work also terminal scheduler state.
-2. `logs/prepare.log` if preparation failed; otherwise `logs/status.tsv`,
-   `logs/run_all.log`, and `.run_all/plan.tsv` for current execution evidence.
-3. `report/report.html` and the report's machine-readable provenance. HTML presence
-   alone is not success: reports also describe failed/incomplete runs.
-4. The runner's **current** `Final delivery packages` summary and both archives.
-   Check `tar -tzf` or `unzip -t`, inspect that each contains the finalized `report/`,
-   and record `sha256sum`. Full must include sequence FASTA; Light must not.
-   Do not extract untrusted archives without checking member paths first.
-
-Tar delivery is normally `<workspace>.tar.gz` and `<workspace>.light.tar.gz` in
-its parent directory; ZIP compatibility uses `<workspace>.zip` and
-`<workspace>.no_fasta.zip`. Trust the actual run's summary and metadata.
-
-The archive root is the workspace basename: `-o /work/run01` produces members
-under `run01/`, not `gpm_server/`. Check for one expected root, safe member/link
-paths, finalized `report/`, and the Full/Light FASTA distinction. Do not hard-code
-the example root or merely rename archives to make an incorrect check pass.
-If an added post-run check fails after `run.sh` exited zero, preserve both results:
-the original scheduler failure and the successful Server stages. Fix and rerun
-only the faulty verification on a compute node, then record its separate job ID
-and exit status; do not rerun successful analysis or relabel the original job.
+Verify all four before declaring completion:
+1. **Exit & scheduler state**: Zero process exit code (and terminal `COMPLETED`/equivalent
+   scheduler state). Note that an individual refinement tool failure keeps other published
+   variants intact in `05_final/results.tsv` while returning nonzero overall.
+2. **Workspace logs & status**: `.runtime/logs/status.tsv`, `.runtime/logs/progress.log`,
+   `.runtime/logs/run_all.log`, and `.runtime/run_all/plan.tsv` (or legacy `logs/` and
+   `.run_all/` in unmigrated workspaces).
+3. **Publications & reports**: `05_final/results.tsv` (`<out>.lgz.fa`, `<out>.<gap_tool>.fa`,
+   `<out>.tel-<parent>-<tel_tool>.fa`, `<out>.manual-<batch16>.fa`) and `06_report/report.html`
+   (confirming Mode A/B/C `entry_overview`, committed status rather than failed/incomplete
+   banner, and `02_refinement/` or `04_telomere/` subreports when reads were used).
+4. **Delivery archives & digests**: Inspect `07_delivery/<out>.full.tar.gz` and
+   `07_delivery/<out>.light.tar.gz` (or `.zip` when `--archive-format zip`), plus
+   `07_delivery/<out>.auto.patch.zip` when automatic refinement published edits. Verify
+   archive integrity (`tar -tzf` / `unzip -t`), safe member paths under `<out>/`, embedded
+   `report/`, Full (with FASTA) vs Light (without FASTA) distinction, and `sha256sum`
+   against the runner's `Final delivery packages` log output.

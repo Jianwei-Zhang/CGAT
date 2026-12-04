@@ -211,5 +211,103 @@ class ServerToolsLocationTests(unittest.TestCase):
             self.assertEqual(shared.read_text(), "unchanged\n")
 
 
+class AgentSkillV5ContractTests(unittest.TestCase):
+    SERVER_ROOT = Path(__file__).resolve().parents[1]
+
+    def test_frontmatter_invariants_and_progressive_disclosure_bounds(self):
+        text = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+        lines = text.splitlines()
+        self.assertGreaterEqual(len(lines), 170)
+        self.assertLessEqual(len(lines), 220)
+        self.assertTrue(text.startswith("---\nname: gpm-server\n"))
+        self.assertIn('  skill-version: "5"\n', text)
+        self.assertIn('  companion-server-revision: "c9609218"\n', text)
+        self.assertIn("# CGAT / GPM Server (`gpm-server`)", text)
+        desc_line = next(l for l in lines if l.startswith("description: "))
+        for token in ("CGAT / GPM Server", "Mode A", "Mode B", "Mode C", "Gap", "Telomere"):
+            self.assertIn(token, desc_line)
+        self.assertEqual((SKILL / "server-tools.path").read_text(encoding="utf-8"), "../..\n")
+        self.assertIn("/local/\n", (SKILL / ".gitignore").read_text(encoding="utf-8"))
+        self.assertEqual(list(SKILL.rglob("__pycache__")), [])
+
+    def test_mode_abc_refinement_and_v2_layout_contracts_without_stale_paths(self):
+        skill_md = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+        exec_md = (SKILL / "references/execution.md").read_text(encoding="utf-8")
+        trouble_md = (SKILL / "references/troubleshooting.md").read_text(encoding="utf-8")
+        smoke_md = (SKILL / "references/smoke-test.md").read_text(encoding="utf-8")
+        openai_yaml = (SKILL / "agents/openai.yaml").read_text(encoding="utf-8")
+
+        for doc in (skill_md, exec_md):
+            for required in (
+                "Mode A",
+                "Mode B",
+                "Mode C",
+                "-b",
+                "self_backbone",
+                "external",
+                "--max-fill",
+                "--gap-tools",
+                "--telomere-tools",
+                "DEGAP (GapFiller)",
+                "DEGAP (TelSeeker)",
+                "locus-priority-v2",
+                "blocked_parent",
+                "04_refinement/manual/",
+                "05_final/results.tsv",
+                "06_report/report.html",
+                "07_delivery/",
+                ".manual-",
+                ".lib/",
+                ".runtime/logs/",
+                "GPM_MUMMER_GATE_MODE=auto",
+                "JobProcSample",
+                "lgz_mummer_prewarm.py",
+            ):
+                self.assertIn(required, doc)
+
+        for required in ("DEGAP (GapFiller) 报告", "DEGAP (TelSeeker) 报告", "DirectBridge"):
+            self.assertIn(required, skill_md)
+
+        for required in (
+            "oversized publication metadata",
+            "MINIMAP2_CIGAR_ASSERTION",
+            "GLIBCXX_",
+            "blocked_parent",
+            "JobProcSample",
+            "04_refinement/manual/",
+        ):
+            self.assertIn(required, trouble_md)
+
+        for required in ("05_final/results.tsv", "06_report/report.html", "07_delivery/gpm_server.full.tar.gz"):
+            self.assertIn(required, smoke_md)
+
+        self.assertIn("$gpm-server", openai_yaml)
+        self.assertIn("Mode A/B/C", openai_yaml)
+
+        for md_path in SKILL.rglob("*.md"):
+            content = md_path.read_text(encoding="utf-8")
+            self.assertNotIn("Step2 full MUMmer search and Step3 gap-screen", content, str(md_path))
+            self.assertNotIn("grt_step2_mummer_scope=full", content, str(md_path))
+            self.assertNotIn("grt_step3_mummer_scope=gap-screen", content, str(md_path))
+            self.assertNotIn("08_refinement_jobs/02_manual", content, str(md_path))
+
+    def test_server_readmes_preserve_exact_skill_anchors_and_concise_structure(self):
+        readme_en = (self.SERVER_ROOT / "README.md").read_text(encoding="utf-8")
+        readme_zh = (self.SERVER_ROOT / "README_zh.md").read_text(encoding="utf-8")
+        self.assertIn("\n## Optional AI agent skill\n", readme_en)
+        self.assertIn("\n## 可选的 AI agent skill\n", readme_zh)
+        for doc in (readme_en, readme_zh):
+            for token in (
+                "skills/gpm-server/SKILL.md",
+                "https://riceome.hzau.edu.cn/cgat/",
+                "server_tools_path.sh --set",
+                "update.sh",
+                "Mode A",
+                "Mode B",
+                "Mode C",
+            ):
+                self.assertIn(token, doc)
+
+
 if __name__ == "__main__":
     unittest.main()
