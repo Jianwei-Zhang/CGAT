@@ -2,17 +2,21 @@
 
 ## 从已有染色体开始（Server schema 6）
 
-`-b` / `--backbone` 接受**预先筛好的染色体 FASTA**。程序按文件顺序使用每一条记录；名称取标题首个字段，必须唯一、可安全用作文件名。空序列、全 N 染色体不接受。不自动筛选或回收序列。原有 `--ref REF --ds DATA` 从头构建方式不变。
+`-b` / `--backbone` 接受**预先筛好的染色体 FASTA**（单一参数，不提供 `--backbone-chrs`、`--backbone-min-len` 或 `--use-unplaced-lgz`）。程序按文件顺序使用每一条记录；名称取标题首个字段，必须唯一、可安全用作文件名。空序列、全 N 染色体不接受。不自动筛选或回收序列。
+
+- **模式 A（参考引导 LGZ）**：保持原有 `--ref REF --ds DATA` 从头构建方式不变。
+- **模式 B（自备骨架 + 供体 LGZ）**：`-b chromosomes.fa` + `--ds` 在自备骨架上执行供体 LGZ 及可选 Gap/端粒精修。
+- **模式 C（自备骨架直通，不运行 LGZ）**：`-b chromosomes.fa` 且不传 `--ds` 时必须提供 `--hifi` 和/或 `--ont`（禁止 `--max-fill`），完全跳过 Q0 与 LGZ 三步，直接用读段执行 Gap + 端粒精修。
 
 ```bash
-# 指定供体；未挂载的 scaffold 若要参与填补，单独作为 --ds 传入
+# 模式 B：指定供体；未挂载的 scaffold 若要参与填补，单独作为 --ds 传入
 bash run.sh -o draft-donors -b chromosomes.fa --ds unplaced scaffolds.fa --ref external.fa
-# 没有 --ds 时绝不执行 LGZ 三步，直接用读段精修
+# 模式 C：没有 --ds 时绝不执行 Q0 和 LGZ 三步，直接用读段精修
 bash run.sh -o draft-reads -b chromosomes.fa --hifi reads.fq.gz -gt all -tt all
 bash run.sh -o draft-reads
 ```
 
-两种模式都固定输入染色体坐标系。`--ref` 仅提供独立的外部比较序列，不能提供填补碱基；不传时标记为 `self_backbone`，即与初始骨架比较，并非外部参考验证。新包需要支持 schema 6/7 的桌面端。详见 `REFINEMENT_zh.md`、`REPORT.md`。
+模式 B 与模式 C 均固定输入染色体坐标系。可选 `--ref` 仅提供独立的外部比较序列（`external`），不能提供填补碱基；不传时标记为 `self_backbone`，即与初始骨架比较，并非外部参考验证。新包需要支持 schema 6/7 的桌面端。详见 `REFINEMENT_zh.md`、`REPORT.md`。
 
 **中文** | [English](README.md)
 
@@ -20,7 +24,7 @@ bash run.sh -o draft-reads
 
 Server 实现与新脚本名称使用 `lgz_*`。已有 `grt_*` Python 导入、生成脚本入口及 `--grt-*` 参数继续作为兼容别名，命名别名保留 LGZ 持久化阶段 ID；独立的编号布局和精修包协议变化见下文。 本命名迁移适用于当前源码；在对应 Server 源码附件刷新前，较早发布的安装目录仍应使用旧名称。详见[Server 命名兼容说明](https://github.com/Jianwei-Zhang/CGAT/blob/master/GPM2.0/docs/lgz-server-implementation.md)。
 
-v2.0.22 的四工具精修、编号结果目录和旧工作区迁移见[精修指南](REFINEMENT_zh.md)。
+统一 Gap + 端粒自动与手动精修（`gpm_grt_app_project_v2`、`locus-priority-v2`）、编号结果目录和旧工作区迁移见[精修指南](REFINEMENT_zh.md)。
 
 ## 快速开始
 
@@ -454,11 +458,11 @@ bash ./gpm_server/run_all.sh --gap-tools degap,tgsgapcloser,quartet,lrgapcloser
 
 四工具从同一 LGZ 基线串行、独立运行；`--gap-tools none` 只关闭本次精修，不需要 `--final-tool`。reads 分配、固定版本/兼容补丁、保存参数替换规则与恢复边界见[完整指南](REFINEMENT_zh.md)。未编号旧目录必须先显式迁移；不要覆盖 prepare 或删除有效结果。
 
-新建作业从 `05_final/results.tsv` 查直接可用的基线、自动工具和手动批次 FASTA，详情见 `06_report/report.html`。`07_delivery/` 只发布一对项目 Full/Light；补跑自动精修时更新这对包，并提供一份累计自动补丁。导入项目包无需选工具版本。
+新建作业从 `05_final/results.tsv` 查直接可用的 LGZ/骨架基线（`<out>.lgz.fa`）、Gap 自动精修工具变体（`<out>.<gap_tool>.fa`）、端粒自动精修工具变体（`<out>.tel-<parent>-<tel_tool>.fa`）以及带快照的手动批次 FASTA（`<out>.manual-<batch16>.fa`），详情见 `06_report/report.html`。`07_delivery/` 发布一对统一项目 Full/Light（`gpm_grt_app_project_v2`）与一份覆盖 Gap + 端粒自动精修的累计自动补丁（`<out>.auto.patch.zip`，schema v2；新任务不再公开生成独立的 `.telomere.<batch>.zip`，旧版 v1 仍保持兼容）。补跑自动精修时同步更新这对包与统一补丁，导入项目包无需事先挑选单一工具版本。
 
 ### 项目级手动精修（当前源码）
 
-对于匹配新版 App 导出的项目级手动精修任务包（`refinement_tasks.zip`），从对应 Server 工作区根目录执行：
+对于匹配新版 App 导出的项目级手动精修任务包（`refinement_tasks.zip`，schema v3 支持单批次混合 Gap 与多工具端粒任务），从对应 Server 工作区根目录执行：
 
 ```bash
 python .lib/tools/refine.py refinement_tasks.zip
@@ -470,11 +474,11 @@ python .lib/tools/refine.py refinement_tasks.zip --prepare-only
 
 新项目公开运行时目录为 `.lib/`，旧项目 `.prepare_lib/` 与旧版编号工作区的 `.runtime/prepared/` 仅作为兼容读取/迁移路径。`~/bin/refine.py` 也可作为全局入口，但严格遵循当前项目运行时优先（先 `.lib/`，再兼容旧 `.prepare_lib/` 或 `.runtime/prepared/`），不混用不同项目的运行时版本。
 
-手动批次报告在 `04_refinement/manual/<批次完整摘要>/03_report/`。使用新任务快照时，`05_final/<out>.manual-<批次前16位>.fa` 可直接使用；`07_delivery/manual/<out>.manual-<批次前16位>.patch.zip` 用于在原 App 项目右上角的精修补丁入口导回，不重打项目 Full/Light。无完整快照的历史任务只返回局部补丁。每个 Gap 可多选工具，优先采用完整闭合，同为闭合时按 DEGAP、LR_Gapcloser、TGS-GapCloser、quarTeT；端粒仍固定用 DEGAP TelSeeker。
+手动批次报告在 `04_refinement/manual/<批次完整摘要>/03_report/`。使用带快照的新任务包时，`05_final/<out>.manual-<批次前16位>.fa` 可直接使用；单份 v3 手动批次补丁 `07_delivery/manual/<out>.manual-<批次前16位>.patch.zip` 用于在原 App 项目的 **精修** 面板导回，不重打项目 Full/Light。无完整快照的历史任务只返回局部补丁。按规范策略 `locus-priority-v2`，单批次同时支持 Gap（`degap`、`tgsgapcloser`、`quartet`、`lrgapcloser`）与多工具端粒（`degap`、`teloclip`、`telocomp`）：完整闭合 / 经验证延伸优先，平局顺序为 Gap `degap > tgsgapcloser > quartet > lrgapcloser`、端粒 `degap > teloclip > telocomp`。
 
-### 端粒精修（Server 结果）
+### 端粒精修（统一 Gap + 端粒交付）
 
-新建项目时提供 HiFi 或 ONT reads，或首次向仅做过 LGZ 的 project-output v2 工作区追加 reads（如 `bash run.sh -o JOB --hifi reads.fq.gz`），若不指定两类工具，默认先运行 DEGAP GapFiller，再运行 DEGAP TelSeeker。要跳过端粒精修，请用 `-tt none`；如果在添加 reads 之前已明确禁用，之后可用 `-tt degap` 启用。仅用 `-o JOB` 续跑不会启用新工具；已配置为仅补 gap 的项目，即使再次传入 reads，也不会自动启用端粒精修。`--gap-tools` / `-gt`（兼容 `--gapfill-tools`）和 `--tel-tools` / `-tt`（兼容 `--telomere-tools`）都接受 `all`、`none` 或逗号分隔的工具名。有 reads 时，两者默认都是 `degap`：`-gt degap` 选用 GapFiller，`-tt degap` 选用 TelSeeker；`-tt telseeker` 仍是兼容别名。未启用过端粒步骤的项目仅显式选择 gap 工具时仍只补 gap。`--tel MOTIF MIN_REPEAT` 设置 LGZ 端粒基序，不是选择工具。
+新建项目时提供 HiFi 或 ONT reads，或首次向仅做过 LGZ 的 project-output v2 工作区追加 reads（如 `bash run.sh -o JOB --hifi reads.fq.gz`），若不指定两类工具，默认先运行 DEGAP GapFiller，再运行 DEGAP TelSeeker。要跳过端粒精修，请用 `-tt none`；如果在添加 reads 之前已明确禁用，之后可用 `-tt degap` 启用。仅用 `-o JOB` 续跑不会启用新工具；已配置为仅补 gap 的项目，即使再次传入 reads，也不会自动启用端粒精修。`--gap-tools` / `-gt`（兼容 `--gapfill-tools`）和 `--telomere-tools` / `-tt`（兼容 `--tel-tools`）都接受 `all`、`none` 或逗号分隔的工具名。有 reads 时，两者默认都是 `degap`：`-gt degap` 选用 GapFiller，`-tt degap` 选用 TelSeeker；`-tt telseeker` 仅保留为 `degap` 的静默兼容别名。未启用过端粒步骤的项目仅显式选择 gap 工具时仍只补 gap。`--tel MOTIF MIN_REPEAT` 设置 LGZ 端粒基序，不是选择工具。
 
 ```bash
 bash run.sh -o JOB --hifi hifi.fq.gz -gt all -tt degap,teloclip,telocomp
@@ -482,8 +486,8 @@ bash run.sh -o JOB -gt none -tt degap   # 直接从 LGZ 做端粒精修
 bash install.sh --telomere-tools all        # 显式安装缺少的运行环境
 ```
 
-本次成功发布的 gap 结果中，先选完全闭合 gap 最多的，再看已接受编辑数，仍相同时按 DEGAP、TGS-GapCloser、quarTeT、LR_Gapcloser 排序。所有端粒工具在同一输入上独立比较。未要求补 gap 或已确认没有 gap 时使用 LGZ；要求的 gap 工具全部失败则报告 `blocked_parent`，不使用旧结果。没有唯一受支持基序时记录跳过，不把它算作回收率零。只交付经过独立末端基序验证的新增序列，保留输入基因组的全部原始碱基；阳性信号不等于已达到 T2T。
+本次成功发布的 gap 结果中，先选完全闭合 gap 最多的，再看已接受编辑数，仍相同时按 `locus-priority-v2` 顺序（`degap > tgsgapcloser > quartet > lrgapcloser`）排序。所有端粒工具在同一输入上独立比较。未要求补 gap 或已确认没有 gap 时使用 LGZ；要求的 gap 工具全部失败则报告 `blocked_parent`，不使用旧结果。没有唯一受支持基序时记录跳过，不把它算作回收率零。只交付经过独立末端基序验证的新增序列，保留输入基因组的全部原始碱基；对于 `DEGAP TelSeeker` 的 `assembled_telomere` 模式，准入校验会从经 SHA-256 校验的家族回执产物中绑定并认证胜出轮次的 `used_reads`。阳性信号不等于已达到 T2T。
 
-新的 Server 结果使用 `tel-<parent>-degap`（例如 `tel-lgz-degap`）；已发布的 `tel-<parent>-telseeker` 文件保留原名，仍可校验。更新 Server 后，若运行环境锁文件已变更，请用上面的安装命令刷新端粒工具环境。
+新的 Server 结果使用 `tel-<parent>-degap`（例如 `tel-lgz-degap` 或 `tel-degap-degap`）；已发布的 `tel-<parent>-telseeker` 文件保留原名，仍可校验。更新 Server 后，若运行环境锁文件已变更，请用上面的安装命令刷新端粒工具环境。
 
-到 `05_final/results.tsv` 查找基因组，到 `06_report/04_telomere/<batch>/` 查看逐末端比较。`07_delivery/<prefix>.telomere.<batch>.zip` 是独立 Server 交付包，**不是 App 补丁**，可用 `python3 validation/multi_tel/verify_delivery.py BUNDLE` 重建校验。App Full/Light 仍使用原有 gap 版本。独立重放可用 `python3 tools/post_lgz_telomere_refinement.py --server-dir JOB --baseline gap:degap -tt degap`；公开启动命令自动选择输入。
+到 `05_final/results.tsv` 查找基因组，到 `06_report/04_telomere/<batch>/` 查看逐末端比较。在 project-output v2（`gpm_grt_app_project_v2`）中，自动端粒版本采用可逆的锚点相对合成，与 Gap 自动精修一并打包进项目 Full/Light 及单份 `07_delivery/<prefix>.auto.patch.zip`（schema v2）；新任务不再公开生成独立的 `07_delivery/<prefix>.telomere.<batch>.zip`（旧版 v1 仍保持兼容）。独立重放可用 `python3 tools/post_lgz_telomere_refinement.py --server-dir JOB --baseline gap:degap -tt degap`；公开启动命令自动选择输入。

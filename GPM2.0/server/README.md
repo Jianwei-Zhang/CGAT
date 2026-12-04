@@ -2,18 +2,22 @@
 
 ## Start from draft chromosomes (Server schema 6)
 
-Pass a **pre-filtered, chromosome-only FASTA** with `-b` / `--backbone`. Every record becomes a target chromosome, in FASTA order. The first header token must be a unique, portable ID; empty and all-N chromosomes are rejected. No record is automatically reassigned. Keep the usual `--ref REF --ds DATA` launch for de novo scaffolding.
+Pass a **pre-filtered, chromosome-only FASTA** with `-b` / `--backbone` (single flag; there are no `--backbone-chrs`, `--backbone-min-len`, or `--use-unplaced-lgz` flags). Every record becomes a target chromosome, in FASTA order. The first header token must be a unique, portable ID; empty and all-N chromosomes are rejected. No record is automatically reassigned.
+
+- **Mode A** (reference-guided LGZ): keep the usual `--ref REF --ds DATA` launch for *de novo* scaffolding.
+- **Mode B** (user backbone + donor LGZ): `-b chromosomes.fa` + `--ds` runs donor-assisted LGZ and optional Gap/Tel refinement on the user backbone.
+- **Mode C** (direct backbone refinement, no LGZ): `-b chromosomes.fa` without `--ds` requires `--hifi` and/or `--ont` (forbids `--max-fill`), skips Q0 and LGZ completely, and runs direct Gap + Telomere refinement.
 
 ```bash
-# Fixed chromosomes, assembly-assisted LGZ. Extra unplaced scaffolds are ordinary explicit donors.
+# Mode B: fixed chromosomes, assembly-assisted LGZ. Extra unplaced scaffolds are ordinary explicit donors.
 bash run.sh -o draft-donors -b chromosomes.fa --ds unplaced scaffolds.fa --ds donor donor.fa --ref external.fa
-# Direct read refinement; no --ds means LGZ Steps 1–3 never run.
+# Mode C: direct read refinement; no --ds means Q0 and LGZ Steps 1–3 never run.
 bash run.sh -o draft-reads -b chromosomes.fa --hifi reads.fq.gz -gt all -tt all
 # Resume the saved job. Use another output for changed chromosome/science inputs.
 bash run.sh -o draft-reads
 ```
 
-Both modes keep the original target axis. `--ref` adds an **external comparison**, not replacement chromosomes or a donor. Without it, comparison is against the initial backbone (`self_backbone`); matching the input is not independent validation. See `REFINEMENT.md` and `REPORT.md`. These packages require schema‑6/7-aware App readers; see the Desktop release notes before importing.
+Both Mode B and Mode C keep the original target axis. Optional `--ref` adds an **external comparison** (`external`), not replacement chromosomes or a donor. Without it, comparison is against the initial backbone (`self_backbone`); matching the input is not independent validation. See `REFINEMENT.md` and `REPORT.md`. These packages require schema-6/7-aware App readers; see the Desktop release notes before importing.
 
 [中文](README_zh.md) | **English**
 
@@ -21,7 +25,7 @@ The automated assembly-repair engine is **LGZ** (**Linking Inter-assembly Units 
 
 Implementation and new script names use `lgz_*`. Existing `grt_*` Python imports, generated shell entry points and `--grt-*` CLI options remain supported aliases; these naming aliases preserve persisted LGZ stage IDs. The separate numbered-layout and refinement-package changes are described below. This migration applies to the current source checkout; use the legacy names with Server archives published before the corresponding source-asset refresh. See [Server naming compatibility](https://github.com/Jianwei-Zhang/CGAT/blob/master/GPM2.0/docs/lgz-server-implementation.md).
 
-For the four refinement tools, numbered outputs and legacy workspace migration in v2.0.22, see the [refinement guide](REFINEMENT.md).
+For unified Gap + Telomere automatic/manual refinement (`gpm_grt_app_project_v2`, `locus-priority-v2`), numbered outputs, and legacy workspace migration, see the [refinement guide](REFINEMENT.md).
 
 ## Quick start
 
@@ -539,11 +543,11 @@ bash ./gpm_server/run_all.sh --gap-tools degap,tgsgapcloser,quartet,lrgapcloser
 
 The four engines run sequentially and independently from the same LGZ baseline. `--gap-tools none` disables only this invocation; no `--final-tool` is needed. See the [full guide](REFINEMENT.md) for read allocation, exact pins/disclosed patches, saved-setting replacement and recovery boundaries. Unnumbered old workspaces need explicit migration first; do not re-prepare them or delete valid results.
 
-On a new job, `05_final/results.tsv` lists the direct LGZ, automatic-tool and manual-batch FASTAs; details are in `06_report/report.html`. `07_delivery/` publishes one project Full/Light pair. Adding automatic results updates the pair and produces a cumulative automatic patch. Project import does not require picking a tool version.
+On a new job, `05_final/results.tsv` lists the direct LGZ/backbone baseline (`<out>.lgz.fa`), automatic Gap tool variants (`<out>.<gap_tool>.fa`), automatic Telomere tool variants (`<out>.tel-<parent>-<tel_tool>.fa`), and snapshot-backed manual-batch FASTAs (`<out>.manual-<batch16>.fa`); details are in `06_report/report.html`. `07_delivery/` publishes one project Full/Light pair (`gpm_grt_app_project_v2`) and a single cumulative automatic patch (`<out>.auto.patch.zip`, schema v2) covering both Gap and Telomere automatic refinement (retiring separate public `.telomere.<batch>.zip` archives for new runs; legacy v1 compatibility is preserved). Adding automatic results updates the pair and unified patch; project import does not require picking a single tool version upfront.
 
 ### Project-scoped manual refinement (current source)
 
-For project-scoped manual refinement tasks (`refinement_tasks.zip`) exported from the matching App, run from the corresponding Server workspace root:
+For project-scoped manual refinement tasks (`refinement_tasks.zip`, schema v3 supporting mixed Gap and multi-tool Telomere tasks) exported from the matching App, run from the corresponding Server workspace root:
 
 ```bash
 python .lib/tools/refine.py refinement_tasks.zip
@@ -555,11 +559,11 @@ python .lib/tools/refine.py refinement_tasks.zip --prepare-only
 
 New workspaces expose their public runtime at `.lib/`; legacy `.prepare_lib/` and older numbered-workspace `.runtime/prepared/` are compatibility read/migration paths only. `~/bin/refine.py` may also be used as a global entrypoint; it resolves the current project's runtime first (`.lib/`, falling back only for compatibility to `.prepare_lib/` or `.runtime/prepared/`) without mixing versions across projects.
 
-Manual batch reports are under `04_refinement/manual/<full-batch-digest>/03_report/`. With a new task snapshot, use `05_final/<out>.manual-<batch16>.fa` directly and import `07_delivery/manual/<out>.manual-<batch16>.patch.zip` into the original App project via **Refinement**. The project Full/Light pair is unchanged. Legacy tasks without snapshots return only local patches. Each Gap may use multiple tools; complete closures take precedence, with ties resolved by DEGAP, LR_Gapcloser, TGS-GapCloser, then quarTeT. Telomere tasks still use DEGAP TelSeeker.
+Manual batch reports are under `04_refinement/manual/<full-batch-digest>/03_report/`. With a snapshot-backed task bundle, use `05_final/<out>.manual-<batch16>.fa` directly and import the single manual batch v3 patch `07_delivery/manual/<out>.manual-<batch16>.patch.zip` into the original App project via **Refinement**. The project Full/Light pair is unchanged. Legacy tasks without snapshots return only local patches. Under canonical policy `locus-priority-v2`, both Gap loci (`degap`, `tgsgapcloser`, `quartet`, `lrgapcloser`) and Telomere loci (`degap`, `teloclip`, `telocomp`) support multi-tool execution in the same batch: complete closures / verified extensions take precedence, with ties resolved by `degap > tgsgapcloser > quartet > lrgapcloser` for Gap and `degap > teloclip > telocomp` for Telomere.
 
-### Terminal refinement (Server results)
+### Terminal refinement (Unified Gap + Telomere)
 
-On a new project or when adding HiFi or ONT reads for the first time to an existing LGZ-only project-output v2 workspace (`bash run.sh -o JOB --hifi reads.fq.gz`), omitting both tool flags runs DEGAP GapFiller, then DEGAP TelSeeker. Use `-tt none` to skip telomere refinement. If you opted out before adding reads, use `-tt degap` to opt in. A plain `-o JOB` resume enables nothing new; a workspace already configured for gap refinement alone stays gap-only even if you supply its reads again. Use `--gap-tools` / `-gt` (alias `--gapfill-tools`) and `--tel-tools` / `-tt` (alias `--telomere-tools`); each accepts `all`, `none` or a comma-separated subset. Both flags default to `degap` with reads: `-gt degap` selects GapFiller and `-tt degap` selects TelSeeker. `-tt telseeker` remains an alias. Explicit gap selection alone remains gap-only on a job not previously enrolled. `--tel MOTIF MIN_REPEAT` configures LGZ motif rules, **not** tool selection.
+On a new project or when adding HiFi or ONT reads for the first time to an existing LGZ-only project-output v2 workspace (`bash run.sh -o JOB --hifi reads.fq.gz`), omitting both tool flags runs DEGAP GapFiller, then DEGAP TelSeeker. Use `-tt none` to skip telomere refinement. If you opted out before adding reads, use `-tt degap` to opt in. A plain `-o JOB` resume enables nothing new; a workspace already configured for gap refinement alone stays gap-only even if you supply its reads again. Use `--gap-tools` / `-gt` (alias `--gapfill-tools`) and `--telomere-tools` / `-tt` (alias `--tel-tools`); each accepts `all`, `none` or a comma-separated subset. Both flags default to `degap` with reads: `-gt degap` selects GapFiller and `-tt degap` selects TelSeeker. `-tt telseeker` remains a silent compatibility alias for `degap`. Explicit gap selection alone remains gap-only on a job not previously enrolled. `--tel MOTIF MIN_REPEAT` configures LGZ motif rules, **not** tool selection.
 
 ```bash
 bash run.sh -o JOB --hifi hifi.fq.gz -gt all -tt degap,teloclip,telocomp
@@ -567,8 +571,8 @@ bash run.sh -o JOB -gt none -tt degap  # telomeres from LGZ only
 bash install.sh --telomere-tools all      # install or refresh the locked telomere runtimes
 ```
 
-All selected tel tools use the **same parent**: among the current successful gap publications choose most closed gaps, then most accepted edits, then DEGAP, TGS-GapCloser, quarTeT, LR_Gapcloser. If no gap tool was requested or no gaps remain, use LGZ. If every requested gap tool failed, report `blocked_parent`. No unique supported canonical motif means a verified skip, not a measured zero. Only additions that independently score positive at the intended end are delivered; the parent sequence is never replaced. A positive signal is not a T2T claim.
+All selected tel tools use the **same parent**: among the current successful gap publications choose most closed gaps, then most accepted edits, then `locus-priority-v2` order (`degap > tgsgapcloser > quartet > lrgapcloser`). If no gap tool was requested or no gaps remain, use LGZ. If every requested gap tool failed, report `blocked_parent`. No unique supported canonical motif means a verified skip, not a measured zero. Only additions that independently score positive at the intended end are delivered; the parent sequence is never replaced. For `DEGAP TelSeeker` in `assembled_telomere` mode, admission binds and certifies the winning-round `used_reads` from SHA-256-verified family receipt artifacts. A positive signal is not a T2T claim.
 
-New Server results use `tel-<parent>-degap`, for example `tel-lgz-degap`. Published `tel-<parent>-telseeker` files keep their names and remain verifiable. After updating Server, refresh the managed telomere runtime receipts with the installer above if the lock changed.
+New Server results use `tel-<parent>-degap`, for example `tel-lgz-degap` or `tel-degap-degap`. Published `tel-<parent>-telseeker` files keep their names and remain verifiable. After updating Server, refresh the managed telomere runtime receipts with the installer above if the lock changed.
 
-Find each genome in `05_final/results.tsv`, end-by-end comparisons in `06_report/04_telomere/<batch>/`, and the portable Server collection in `07_delivery/<prefix>.telomere.<batch>.zip`. Verify the bundle with `python3 validation/multi_tel/verify_delivery.py BUNDLE` in a Server checkout. This ZIP is **not an App patch**. Full/Light App packages keep their existing gap versions. For reproducible standalone runs: `python3 tools/post_lgz_telomere_refinement.py --server-dir JOB --baseline gap:degap -tt degap`. Public launchers choose the parent automatically.
+Find each genome in `05_final/results.tsv` and end-by-end comparisons in `06_report/04_telomere/<batch>/`. In project-output v2 (`gpm_grt_app_project_v2`), automatic telomere versions use reversible anchor-relative composition and are delivered together with Gap results inside the unified project Full/Light pair and single `07_delivery/<prefix>.auto.patch.zip` (schema v2). Separate public `07_delivery/<prefix>.telomere.<batch>.zip` archives are retired for new runs (legacy v1 artifacts remain compatible). For reproducible standalone runs: `python3 tools/post_lgz_telomere_refinement.py --server-dir JOB --baseline gap:degap -tt degap`. Public launchers choose the parent automatically.

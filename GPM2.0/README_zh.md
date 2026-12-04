@@ -8,14 +8,14 @@ Server 实现与新脚本名称使用 `lgz_*`。已有 `grt_*` Python 导入、�
 
 GPM2.0 将多种 de novo 组装结果统一到以参考基因组为锚点的流程中，用于导入、浏览、轻量编辑和 Final Path 导出。
 
-v2.0.22 的四工具精修、编号结果目录和旧工作区迁移见[精修指南](server/REFINEMENT_zh.md)。
+统一 Gap + 端粒自动与手动精修（`gpm_grt_app_project_v2`、`locus-priority-v2`）、自备骨架入口（`-b` / `--backbone`）、编号结果目录与旧工作区迁移见[精修指南](server/REFINEMENT_zh.md)与[服务端手册](server/README_zh.md)。
 
 ## 项目架构
 
 | 组件 | 运行平台 | 核心职责 |
 | --- | --- | --- |
-| **GPM2.0 服务端** | Linux | 执行参考比对、染色体分配、LGZ 自动修复与报告生成，产出 Full 与 Light 交付包。 |
-| **GPM2.0 桌面端** | Windows / macOS | 导入交付包，提供染色体 **Preview** 来源总览、**Assembly** 与 **Subview** 共线性检查、**Final Path** 编辑、`DEGAP-JOBS` 导出与结果导出。 |
+| **GPM2.0 服务端** | Linux | 支持参考引导 LGZ（`--ref` + `--ds`）与自备骨架入口（`-b` / `--backbone`，含或不含 `--ds`）、可选 Gap + 端粒自动精修（`-gt` / `-tt`）、`05_final/` 直接 FASTA、`06_report/report.html` 报告与 `07_delivery/` 统一 Full / Light 及 `.auto.patch.zip` 交付包。 |
+| **GPM2.0 桌面端** | Windows / macOS | 导入交付包，展示交付/入口/精修标识与数据集角色（自备骨架项目显示“初始骨架”），提供带端粒/着丝粒标记的 **Preview**、**Assembly** 与 **Subview** 检查、统一 Gap + 端粒 **精修** 切换与手动精修队列（`refinement_tasks.zip`）、**Final Path** 编辑与导出。 |
 
 `win-x86`、`win-arm64`、`mac-x86`、`mac-arm64` 安装包可通过 [官方文档站直连下载](https://riceome.hzau.edu.cn/cgat/zh/downloads) 或 [GitHub Releases](https://github.com/Jianwei-Zhang/CGAT/releases) 获取。开发和发布检查见[质量门禁](QUALITY_zh.md)。
 
@@ -70,7 +70,7 @@ bash "$SERVER/install.sh" --check
 | --- | --- |
 | 核心流程 | `python3`、`samtools`、`zip`、`gzip` |
 | LGZ Final Path | `minimap2`、`nucmer`、`delta-filter`、`show-coords` |
-| 可选 LGZ 后补洞 | 内置 DEGAP，使用共享 Server 环境；通过 `--hifi` 和/或 `--ont` 启用 |
+| 可选 LGZ 后 Gap + 端粒精修 | 共享 Server 环境内附固定版本 DEGAP2.0 及 Gap（`tgsgapcloser`、`quartet`、`lrgapcloser`）与端粒（`teloclip`、`telocomp`）工具运行环境；通过 `--hifi` 和/或 `--ont` 启用 |
 | 旧工作区 reads 质控 | 保存的 QC 配方仍使用 `meryl`、`merqury.sh`，完整 QC 还需 CRAQ |
 
 执行 `run.sh` 时保持该环境已激活。
@@ -98,7 +98,13 @@ bash ~/bin/GPM_Server/update.sh
 
 ### 2. 运行完整流程
 
-显式指定输出目录的最简示例：
+GPM2.0 服务端支持三种入口模式：
+
+- **模式 A（参考引导 LGZ）**：`--ref` + `--ds` 以参考基因组构建染色体并运行 LGZ，提供 `--hifi` / `--ont` 时自动衔接待选 Gap + 端粒精修。
+- **模式 B（自备骨架 + 供体 LGZ）**：`-b` / `--backbone <chr.fa>` + `--ds` 以预先筛选好的染色体 FASTA 为固定工作骨架，利用显式 `--ds` 供体执行 LGZ 及可选 Gap + 端粒精修（默认 `self_backbone`，也可附加 `--ref` 作为外部比较参考）。
+- **模式 C（自备骨架直通，不运行 LGZ）**：`-b` / `--backbone <chr.fa>` 且不传 `--ds`（必须提供 `--hifi` 和/或 `--ont`，禁止 `--max-fill`），完全跳过 Q0 与 LGZ，直接在自备骨架上运行 Gap + 端粒精修。
+
+模式 A 显式指定输出目录的最简示例：
 
 ```bash
 bash "$SERVER/run.sh" \
@@ -110,30 +116,42 @@ bash "$SERVER/run.sh" \
   -t 10
 ```
 
+模式 B / 模式 C 示例：
+
+```bash
+# 模式 B：预筛染色体 FASTA + 显式供体组装（可选附加外部比较参考 --ref）
+bash "$SERVER/run.sh" -o ./draft_donors -b /path/to/chromosomes.fa --ds /path/to/donor.fa --ref /path/to/external.fa -t 10
+
+# 模式 C：直接在预筛染色体上执行 Gap + 端粒精修（无 --ds，完全跳过 Q0 与 LGZ）
+bash "$SERVER/run.sh" -o ./draft_reads -b /path/to/chromosomes.fa --hifi /path/to/hifi.fq.gz -gt all -tt all -t 10
+```
+
 `--ref` 和 `--ds` 均支持 `<名称> <fasta>` 与仅传 `<fasta>` 两种写法。省略名称时，会从 FASTA 文件名自动推导：不区分大小写地移除 `.gz` 及一个 `.fa`、`.fasta` 或 `.fna` 后缀；名称中除字母、数字、点、下划线和连字符以外的连续字符会替换为 `_`。例如 `/data/primary assembly.fa.gz` 会得到名称 `primary_assembly`；需要其他名称时仍可使用原有显式写法。
 
-准备工作目录时，第一个 `--ds` 作为主组装（primary dataset），其余 `--ds` 作为辅助组装（auxiliary datasets）；这些角色用于本次 LGZ 计算并保持不变。支持普通或 gzip 压缩的 `.fa`、`.fasta`、`.fna` 输入。生成的 `add_dataset.sh` 同样支持名称可省略的 `--ds` 写法。
+准备模式 A 工作目录时，第一个 `--ds` 作为主组装（primary dataset），其余 `--ds` 作为辅助组装（auxiliary datasets）；这些角色用于本次 LGZ 计算并保持不变。使用 `-b` / `--backbone <chr.fa>` 时，FASTA 中的每条记录按原始顺序直接作为目标染色体（不提供 `--backbone-chrs`、`--backbone-min-len` 或 `--use-unplaced-lgz` 参数），显式 `--ds` 仅作为供体组装。支持普通或 gzip 压缩的 `.fa`、`.fasta`、`.fna` 输入。生成的 `add_dataset.sh` 同样支持名称可省略的 `--ds` 写法。
 
 #### 通用参数
 
 | 参数 | 必填 / 默认值 | 说明 |
 | --- | --- | --- |
-| `--ref [<名称>] <fasta>` | 必填，一次 | 参考基因组 FASTA；省略名称时从文件名自动推导。 |
-| `--ds [<名称>] <fasta>` | 必填，可重复 | 初次输入的组装数据集；省略名称时从文件名自动推导。第一个为主组装，其余为辅助组装。 |
+| `--ref [<名称>] <fasta>` | 模式 A 必填；模式 B/C 可选 | 参考基因组 FASTA（模式 A 作为工作坐标系；模式 B/C 仅作外部比较参考）。 |
+| `--ds [<名称>] <fasta>` | 模式 A 必填；模式 B 可选供体 | 组装数据集；省略名称时从文件名自动推导。模式 A 第一个为主组装；模式 B 仅作为显式供体；模式 C 不传。 |
+| `-b, --backbone <chr.fa>` | 模式 B/C 专用（单次） | 预先筛好的染色体级 FASTA（配合 `--ds` 为模式 B，不传 `--ds` 且配 reads 为模式 C）。 |
 | `-o, --out <目录>` | `./gpm_server` | 服务端工作目录及生成脚本的位置。 |
 | `-s, --score <0-100>` | `60` | 染色体分配的最小覆盖率百分比。 |
 | `-t, --threads <数量>` | `10` | 比对及可选 LGZ 后精修工具共享的总线程预算；旧工作区 QC 也遵守此预算。 |
 | `--skip-self` | 关闭 | 跳过同 dataset 自比对；同 dataset Subview 将不可用。 |
-| `--tel <motif> <次数>` | 可追加，可重复 | 在自动启用的官方库 + 本地库之外，追加本次端粒规则。 |
+| `--tel <motif> <次数>` | 可追加，可重复 | 在自动启用的官方库 + 本地库之外，追加本次端粒规则（不用于选择端粒精修工具）。 |
 | `--cen <fasta>` | 可追加 | 追加本次着丝粒相关重复序列；FASTA 名称不绑定染色体。 |
 | `--cen-min-len <bp>` | `10000` | 合并后着丝粒候选区域的最小命中覆盖长度，不计间隔。 |
 | `--cen-min-identity <百分比>` | `80` | 单个着丝粒重复命中的最小一致性百分比。 |
-| `--hifi <文件...>` | 可选，可重复 | LGZ 后精修的 HiFi reads；不启用旧前置 QC，保留独立 LGZ 基线。 |
+| `--hifi <文件...>` | 可选，可重复 | Gap + 端粒自动精修用的 HiFi reads；不启用旧前置 QC，保留独立 LGZ 基线。 |
 | `--ont <文件...>` | 可选，可重复 | ONT reads；可以单独使用，也可与 `--hifi` 同时提供。 |
-| `--gapfill-tools <列表>` | 有 reads 时默认 `degap` | 逗号分隔 `degap,tgsgapcloser,quartet,lrgapcloser`，或 `none`；各工具独立交付。 |
+| `-gt, --gap-tools <列表>` | 有 reads 时默认 `degap` | Gap 精修工具（兼容别名 `--gapfill-tools`）：`degap`、`tgsgapcloser`、`quartet`、`lrgapcloser`、`all` 或 `none`。 |
+| `-tt, --telomere-tools <列表>` | 首次提供 reads 默认 `degap` | 端粒精修工具（兼容别名 `--tel-tools`）：`degap`、`teloclip`、`telocomp`、`all` 或 `none`（`telseeker` 保留为 `degap` 的静默兼容别名）。新建任务或首次向 `lgz-only` project-output v2 工作区追加 reads 且未显式指定 `-gt`/`-tt` 时，默认同时启用 Gap + 端粒精修（`degap`）。 |
 | `--lgz-qc-memory-gb <数量>` | `80` | 旧工作区 reads 质控的内存上限。 |
 | `--lgz-kmer-size <数量>` | `21` | 旧 reads QC 的 k-mer 大小；新 DEGAP 任务不使用。 |
-| `--max-fill <bp>` | `1000000` | Step2 两轮优化补洞的长度上限；恢复时可修改。 |
+| `--max-fill <bp>` | `1000000` | Step2 两轮优化补洞的长度上限；恢复时可修改（仅模式 A/B；模式 C 禁止）。 |
 
 ### 端粒 / 着丝粒库
 
@@ -173,7 +191,7 @@ Prepare 将序列、阈值、全部来源 ID、SHA-256 和 note 固化到项目�
 | --- | --- | --- |
 | `minimap2` | `--minimap-preset` | `asm10` 或 `asm5`；默认 `asm10` |
 | `minimap2` | `-K, --minimap-batch <bases>` | 初始参考比对的 query 批大小：默认 `1G`；内存不足可尝试 `500M`。不是内存上限。 |
-| `minimap2` | `-f, --minimap-filter <fraction>` | 显式高速过滤，如 `0.01`，可能改变结果，且不再自动校准；省略时，符合条件的大型初始参考任务可自动有限校准，其他输入保留 preset 过滤。 |
+| `minimap2` | `-f, --minimap-filter <fraction>` | 新项目全局默认 `0.005`（不再执行自动校准）；显式覆盖可能改变比对与次级命中。 |
 
 GPM Server 的全基因组/成对比对使用 Minimap2，cen 重复扫描使用 MUMmer4。BLASTN 与 Winnowmap 的全基因组运行无法满足当前流程的时间和内存要求，因此不再提供这两个引擎。LGZ 计算始终从 `PATH` 解析 `minimap2` 和 MUMmer4 命令。
 
@@ -187,10 +205,10 @@ bash "$SERVER/run.sh" -o ./gpm_server
 
 | 结果 / 交付 | 路径与用途 |
 | --- | --- |
-| LGZ 基线 | `05_final/<out>.lgz.fa`；不被后续精修覆盖。 |
-| 工具结果 | `05_final/<out>.<tool>.fa`；`05_final/results.tsv` 列出已发布的 FASTA。 |
-| Full / Light | `07_delivery/` 中的一对项目包包含已交付的自动精修结果。Full 含来源序列；Light 保留索引、来源和路径关系。手动批次另有独立补丁。 |
-| 报告入口 | `06_report/report.html` 总览 → `01_lgz` 过程报告、`02_refinement/<工具>/report.html`、job 诊断及 `03_comparison/<batch>/`。 |
+| LGZ / 骨架基线 | `05_final/<out>.lgz.fa`；不被后续精修覆盖。 |
+| Gap 与端粒结果 | `05_final/<out>.<gap_tool>.fa`、`05_final/<out>.tel-<parent>-<tel_tool>.fa` 与 `05_final/<out>.manual-<batch16>.fa`；`05_final/results.tsv` 列出全部已发布的 FASTA。 |
+| Full / Light 与自动补丁 | `07_delivery/` 中发布一对项目包（`<out>.full.<fmt>`、`<out>.light.<fmt>`）与一份统一 Gap + 端粒自动补丁（`<out>.auto.patch.zip`，schema v2 / `gpm_grt_app_project_v2`）。新任务不再公开生成独立的 `.telomere.<batch>.zip`（旧版 v1 仍保持兼容）。手动批次发布 `07_delivery/manual/<out>.manual-<batch16>.patch.zip`（v3）。 |
+| 报告入口 | `06_report/report.html` 总览 → `01_lgz` 过程报告、`02_refinement/<工具>/report.html`、`04_telomere/<batch>/`、job 诊断及 `03_comparison/<batch>/`。 |
 
 已有编号任务保留原来的逐工具目录。默认 pigz 多线程 `tar.gz`，`--archive-format zip` 改用 ZIP。不再向输出目录旁边散放新交付文件，也不递归打包 `07_delivery`。只运行 LGZ 或仅存在工具目录不能声明本次精修成功。
 
@@ -255,10 +273,10 @@ xattr -dr com.apple.quarantine /Applications/GPM2.0.app
 
 | 工作区模块 | 功能说明 |
 | --- | --- |
-| **1. 项目导入、数据集表与精修** | 导入 Full / Light 交付包或 `1_MH63.light.tar.gz`，管理本地工作区，汇总查看参考、主/辅组装及派生数据集的序列数、总长度、N50 与 N90，并查看自动/手动 **精修** 状态。 |
-| **2. Preview（来源总览）** | 全局浏览各染色体 Final Path 的来源数据集分布与剩余 Gap 位置，快速定位待复核染色体。 |
-| **3. Assembly 与 Subview** | 在染色体尺度检查共线性比对色带、调整筛选条件、移动/翻转/隐藏/镜像 contig，并在 Subview 中放大核对局部成对比对与锚点证据。 |
-| **4. Final Path 编辑与导出** | 编辑染色体片段顺序与方向（支持按染色体一键恢复服务端预计算基线及 Final Path 日志贡献表），按当前染色体或本项目全部已选范围登记并**导出精修任务**（`refinement_tasks.zip`，配合 `refine.py`）或**旧版 DEGAP-JOBS（脚本包）**，或导出 PNG、TSV、日志、AGP 与 FASTA。 |
+| **1. 项目导入、数据集表与统一精修** | 导入 Full / Light 交付包或 `1_MH63.light.tar.gz`，在首页右侧查看交付/入口/精修状态标识（`Full` / `Light`、`参考引导 · LGZ` / `自备骨架 · LGZ` / `自备骨架直通（未运行 LGZ）`、`LGZ-only` / `自动精修 · Gap + Tel`、`待补齐序列`、`Reads QC`），汇总查看数据集（自备骨架包角色显示为“初始骨架”）的序列数、总长度、N50 与 N90，查看骨架对比视图，并在统一 **精修** 面板切换 Gap + 端粒自动精修、预览并应用变更或导入补丁。 |
+| **2. Preview（来源总览）** | 全局浏览各染色体 Final Path 的来源数据集分布、剩余 Gap 位置以及端粒/着丝粒标记，快速定位待复核染色体。 |
+| **3. Assembly 与 Subview** | 在染色体尺度检查共线性比对色带与端粒/着丝粒标记、调整筛选条件、移动/翻转/隐藏/镜像 contig，并在 Subview（Local View）中放大核对局部成对比对与锚点证据。 |
+| **4. Final Path 编辑与导出** | 编辑染色体片段顺序与方向（含端粒/着丝粒标记、按染色体一键恢复服务端预计算基线及 Final Path 日志贡献表），在统一 `1 行 = 1 (位点 × 工具)` 精修队列登记并**导出精修任务**（`refinement_tasks.zip` v3，支持混合 Gap + 多工具端粒任务，配合 `refine.py`）或**旧版 DEGAP-JOBS（脚本包）**，或导出 PNG、TSV、日志、AGP 与 FASTA。 |
 
 **组装结构导出：** 有源序列时，Home 和装配页一起写出 `<名称>.agp` 和 `<名称>.components.fa`。AGP 第 6 列与 FASTA 标题的首字段一致（`原ContigID__原数据集名`）。每条被引用的组件只写一次，保留完整正向序列，截取范围和方向由 AGP 指定；名称如需转义，FASTA 标题的描述中保留原名。“组装序列”另行导出拼好的染色体。Light 项目提供“仅 AGP”，沿用原组件 ID，遇到重名歧义会报错。路径若全是 gap，则没有组件 FASTA。
 
@@ -272,9 +290,11 @@ xattr -dr com.apple.quarantine /Applications/GPM2.0.app
 - 在 App 内依次点击 **下载更新**、**安装并重启**，无需跳转下载网页，也无需手动寻找和执行安装包；系统仍可能要求安装权限确认。
 - 安装前必须通过更新包校验并成功保存项目状态。正在执行的任务需先完成，保存失败会停止安装。此操作只更新桌面 App，不更新远端 Server 工具或工作目录。
 
-### 项目数据集表格
+### 项目数据集表格与交付包标识
 
-项目页汇总参考、主组装、辅助组装及派生数据集的序列数、总长度、N50、N90。统计包含全部序列，不按 N 拆分，也不受组装视图中 contig 移动或隐藏的影响；Light 轻量包同样支持。
+项目页右侧头部直接展示紧凑的交付包标识：载荷类型（`Full` / `Light`）、入口模式（`参考引导 · LGZ`、`自备骨架 · LGZ`、`自备骨架直通（未运行 LGZ）` 或 `本地组装`）、自动精修范围（`LGZ-only`、`自动精修 · Gap + Tel`、`自动精修 · Gap` 或 `自动精修 · Tel`）、Light 包序列补齐提示（`待补齐序列 (n)`），以及旧工作区的 `Reads QC · 已启用`。
+
+项目数据集表汇总参考（自备骨架包中角色显示为 **初始骨架**）、主组装、辅助组装及派生数据集的序列数、总长度、N50、N90。统计包含全部序列，不按 N 拆分，也不受组装视图中 contig 移动或隐藏的影响；Light 轻量包同样支持。
 
 可编辑显示名称和备注，原始标识、文件名和序列名保持不变。
 
@@ -299,4 +319,8 @@ bash ./gpm_server/export_final_path_fasta.sh \
 
 GPM v2.0.20 在 Server 中附带固定版本的 DEGAP2.0，与 GPM 共用 `cgat-server` 环境，并提供配套的 App 任务卡工作流。App 的自定义 DEGAP 路径留空即可。导出任务后在 Server 执行 `bash run_degap_jobs.sh`，再通过“导入 DEGAP 结果”导入 `degap_results.zip`；结果作为候选加入，不改变 Final Path。调度器、旧项目更新和来源校验说明见 Server 指南。
 
-当前功能分支源码在装配页提供项目级「导出精修任务」（支持「当前染色体已选」和「本项目全部已选」两个范围；每个 Gap 任务可多选工具，默认仅选 `DEGAP`，左/右端粒固定 `DEGAP TelSeeker`），导出 `refinement_tasks.zip` 后在 Server 运行 `python .lib/tools/refine.py refinement_tasks.zip`（产物与报告位于 `08_refinement_jobs/02_manual/` 和 `06_report/report.html`，HTML 报告不公开服务器私有 reads 路径）。完成后在项目页「精修」卡片（位于数据集表与假分子预览之间）点击「导入精修结果」导回 `refinement_results.zip`，自动重新载入权威装配与预览数据，并将位点撤销/候选切换接入后端校验（不做本地模拟）。详见 [server/REFINEMENT_zh.md](server/REFINEMENT_zh.md)。
+当前 `master` 源码已将自动与手动 Gap + 端粒精修统一至 `gpm_grt_app_project_v2` 契约与 `locus-priority-v2` 策略（Gap 优先级 `degap > tgsgapcloser > quartet > lrgapcloser`；端粒优先级 `degap > teloclip > telocomp`，采用可逆的锚点相对端粒合成）：
+
+- **项目页 → 精修**：勾选或取消 Gap 与端粒自动工具并实时预览差异（**应用选择** / **锁定此候选** / **撤销位点** / **恢复按优先级**），查看自备骨架包的骨架对比视图，并通过右上角入口导入统一自动补丁 `<prefix>.auto.patch.zip`（v2，支持 Light 包序列补齐）或手动批次补丁 `<prefix>.manual-<batch16>.patch.zip`（v3）。
+- **装配页 → 精修任务**：采用统一 `1 行 = 1 (位点 × 工具)` 列表并带左侧 `Gap` / `左端粒` / `右端粒` 徽章，界面工具名对称显示为 `DEGAP GapFiller` 与 `DEGAP TelSeeker`（服务端命令行参数仍为 `-gt degap` / `-tt degap`），Gap（`DEGAP GapFiller`、`TGS-GapCloser`、`quarTeT`、`LR_Gapcloser`）与端粒（`DEGAP TelSeeker`、`Teloclip`、`TeloComp`）均支持多工具选择；顶部共享单个端粒 Motif 输入框并自动提示 SQLite `telomere_rule` 中的项目默认基序。
+- **服务端手动运行**：在对应工作区执行 `python .lib/tools/refine.py refinement_tasks.zip`（报告位于 `04_refinement/manual/<batch_sha256>/03_report/` 与 `06_report/report.html`，HTML 不暴露私有 reads 路径；直接全基因组 FASTA 位于 `05_final/<prefix>.manual-<batch16>.fa`，单份 v3 补丁位于 `07_delivery/manual/<prefix>.manual-<batch16>.patch.zip`）。详见 [server/REFINEMENT_zh.md](server/REFINEMENT_zh.md)。

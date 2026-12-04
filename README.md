@@ -9,7 +9,7 @@
 
 <img src="GPM2.0/app/readme-assets/cgat-main-figure.svg" alt="CGAT Overview" width="100%">
 
-For the four refinement tools, numbered outputs and legacy workspace migration in v2.0.22, see the [refinement guide](GPM2.0/server/REFINEMENT.md).
+For the unified Gap + Telomere refinement workflow, user-backbone entry (`-b` / `--backbone`), numbered outputs, and legacy workspace migration, see the [refinement guide](GPM2.0/server/REFINEMENT.md) and [Server Manual](GPM2.0/server/README.md).
 
 ---
 
@@ -17,8 +17,8 @@ For the four refinement tools, numbered outputs and legacy workspace migration i
 
 | Component | Platform | Role | Documentation |
 | --- | --- | --- | --- |
-| **GPM2.0 Server** | Linux | Aligns multiple *de novo* assemblies to a reference genome, assigns chromosomes, runs automated LGZ repair, and packages results (`Full` / `Light` archives + self-contained `report.html`). | [GPM2.0 Guide](GPM2.0/README.md) · [Server Manual](GPM2.0/server/README.md) |
-| **GPM2.0 Desktop** | Windows / macOS | Imports Server delivery archives for chromosome-level source **Preview**, **Assembly** & **Subview** alignment inspection, **Final Path** editing, `DEGAP-JOBS` generation, and multi-format export. | [GPM2.0 Guide](GPM2.0/README.md#desktop-app) · [Online Docs](https://riceome.hzau.edu.cn/cgat/guide/getting-started) |
+| **GPM2.0 Server** | Linux | Supports reference-guided LGZ (`--ref` + `--ds`) and user-backbone entry (`-b` / `--backbone`, with or without `--ds`), optional automatic Gap + Telomere refinement (`-gt` / `-tt`), self-contained `06_report/report.html`, direct FASTAs in `05_final/`, and unified `Full` / `Light` archives + `<prefix>.auto.patch.zip` in `07_delivery/`. | [GPM2.0 Guide](GPM2.0/README.md) · [Server Manual](GPM2.0/server/README.md) |
+| **GPM2.0 Desktop** | Windows / macOS | Imports Server delivery archives for delivery/entry/refinement badges, chromosome-level source **Preview**, **Assembly** & **Subview** collinearity with telomere/centromere markers, unified Gap + Telomere **Refinement** selection & manual queues (`refinement_tasks.zip`), **Final Path** editing, and multi-format export. | [GPM2.0 Guide](GPM2.0/README.md#desktop-app) · [Online Docs](https://riceome.hzau.edu.cn/cgat/guide/getting-started) |
 | **DEGAP2.0** | Linux | Resolves remaining assembly gaps, links contigs, and extends chromosome ends toward telomeres using HiFi and/or ONT long reads. | [DEGAP2.0 Guide](DEGAP2.0/README.md) · [Online Docs](https://riceome.hzau.edu.cn/cgat/guide/degap) |
 
 ---
@@ -56,17 +56,17 @@ bash "$SERVER/run.sh" \
   -t 10
 ```
 
-This produces `gpm_server.tar.gz` (Full package), `gpm_server.light.tar.gz` (Light package), and `gpm_server/report/report.html`. See [GPM2.0/README.md](GPM2.0/README.md) for full options and SHA-256 verification.
+This produces `gpm_server/05_final/` direct FASTAs (`gpm_server.lgz.fa`, tool variants, and `results.tsv`), `gpm_server/07_delivery/gpm_server.full.tar.gz` (Full package), `gpm_server/07_delivery/gpm_server.light.tar.gz` (Light package), and `gpm_server/06_report/report.html`. Add `--hifi` and/or `--ont` (with optional `-gt` / `--gap-tools` and `-tt` / `--telomere-tools`, both defaulting to `degap`) for automatic Gap + Telomere refinement, or pass `-b` / `--backbone <chr.fa>` to start from pre-filtered draft chromosomes. See [GPM2.0/README.md](GPM2.0/README.md) for full options and SHA-256 verification.
 
 ### 2. Inspect and Edit in GPM2.0 Desktop (Windows / macOS)
 
 1. Download the installer for your platform (`win-x86`, `win-arm64`, `mac-arm64`, or `mac-x86`) from [CGAT Downloads](https://riceome.hzau.edu.cn/cgat/downloads) or [GitHub Releases](https://github.com/Jianwei-Zhang/CGAT/releases).
-2. Import `gpm_server.tar.gz`, `gpm_server.light.tar.gz`, or the precomputed demo package `1_MH63.light.tar.gz`.
-3. Review chromosome sources in **Preview**, inspect collinearity evidence in **Assembly** and **Subview**, edit the **Final Path**, and export PNG, TSV, LOG, or FASTA files.
+2. Import `gpm_server.full.tar.gz`, `gpm_server.light.tar.gz`, or the precomputed demo package `1_MH63.light.tar.gz`.
+3. Inspect delivery/entry/refinement badges and toggle unified Gap + Telomere automatic refinement in **Project → Refinement**, review chromosome sources and telomere/centromere markers in **Preview**, **Assembly**, and **Subview**, edit the **Final Path**, and export PNG, TSV, AGP, LOG, or FASTA files.
 
-### 3. Fill Gaps or Extend Telomeres with DEGAP2.0 (Optional)
+### 3. Fill Gaps or Extend Telomeres with DEGAP2.0 & Refinement Tools (Optional)
 
-Export `DEGAP-JOBS` from **GPM2.0 Desktop** for remaining gaps or chromosome ends, or run **[DEGAP2.0](DEGAP2.0/README.md)** directly on Linux (`GapFiller`, `CtgLinker`, `TelSeeker`, `TelSeeker Ctg`, or `AutoGapfiller`) with HiFi and/or ONT long reads.
+Queue Gap (`DEGAP GapFiller`, `TGS-GapCloser`, `quarTeT`, `LR_Gapcloser`) and Telomere (`DEGAP TelSeeker`, `Teloclip`, `TeloComp`) tasks in **GPM2.0 Desktop** to export `refinement_tasks.zip` (run with `python .lib/tools/refine.py` on Linux and re-import `<prefix>.manual-<batch16>.patch.zip`), export legacy `DEGAP-JOBS`, or run **[DEGAP2.0](DEGAP2.0/README.md)** directly on Linux (`GapFiller`, `CtgLinker`, `TelSeeker`, `TelSeeker Ctg`, or `AutoGapfiller`) with HiFi and/or ONT long reads.
 
 ---
 
