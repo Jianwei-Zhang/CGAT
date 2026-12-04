@@ -95,7 +95,7 @@ def gap_card(vm):
     degap_href = next((t.get('degap_global_href') for t in tools if t['tool'] == 'degap' and t.get('degap_global_href')), None)
     degap_top_link = (
         f'<a class="refine-ext-link" href="{esc(degap_href)}" target="_blank" rel="noopener noreferrer">'
-        + bi('DEGAP 报告 ↗', 'DEGAP report ↗') + '</a>'
+        + bi('DEGAP (GapFiller) 报告 ↗', 'DEGAP (GapFiller) report ↗') + '</a>'
     ) if degap_href else ''
 
     view_switch = (
@@ -615,7 +615,7 @@ function inspector(panel,ci,gi,initial,ctx=info){
       for(const j of targets){
         const link=node('a');link.href=j.href;link.target='_blank';link.rel='noopener noreferrer';
         const t=targets.length>1?' · '+j.name:'';
-        link.append(j.global?bi('DEGAP 总览 ↗','DEGAP overview ↗'):bi('查看 DEGAP 过程'+t+' ↗','DEGAP process'+t+' ↗'));
+        link.append(j.global?bi('DEGAP (GapFiller) 总览 ↗','DEGAP (GapFiller) overview ↗'):bi('查看 DEGAP (GapFiller) 过程'+t+' ↗','DEGAP (GapFiller) process'+t+' ↗'));
         links.append(link);
       }
     }

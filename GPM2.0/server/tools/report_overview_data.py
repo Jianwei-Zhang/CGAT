@@ -593,12 +593,24 @@ def build_overview_view_model(root, batch=None, *, mode=None, verify_content=Fal
         if finals:mode='lgz_only'
     lgz.pop('gap_inventory', None)
     downstream = {}
+    tel_batch = None
     if layout.project_delivery and layout.path('.runtime/telomere/current.json').exists():
         from telomere_catalog import current
         from project_delivery_publish import tel_links
         tel_state = current(layout)
-        downstream['telomere_batch'] = tel_state['batch']
-        downstream['telomere_delivery_links'] = tel_links(layout, tel_state['batch'])
+        tel_batch = tel_state['batch']
+        downstream['telomere_batch'] = tel_batch
+        downstream['telomere_delivery_links'] = tel_links(layout, tel_batch)
+    elif layout.project_delivery and physical(layout.root, '06_report/report.html').is_file():
+        from telomere_report import extract_batch
+        try:
+            tel_batch = extract_batch(physical(layout.root, '06_report/report.html').read_text(encoding='utf-8'))
+        except ValueError:
+            tel_batch = None
+        if tel_batch and physical(layout.root, f'06_report/04_telomere/{tel_batch}/comparison.json').is_file():
+            downstream['telomere_batch'] = tel_batch
+    if tel_batch and physical(layout.root, f'06_report/04_telomere/{tel_batch}/comparison.json').is_file():
+        downstream['telomere_summary'] = obj(layout.root, f'06_report/04_telomere/{tel_batch}/comparison.json')
     return dict(
         **downstream,
         meta=dict(

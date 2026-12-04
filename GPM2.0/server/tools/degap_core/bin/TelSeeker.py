@@ -1191,6 +1191,8 @@ class TelSeeker:
                 str(visualizer_script),          # TelSeekerVisualizer.py
                 '--out', str(self.out)           # output directory
             ]
+            if getattr(self, 'motif', None):
+                cmd.extend(['--motif', str(self.motif)])
             
             print(f"[Step 4/4] Running TelSeekerVisualizer.py...")
             print(f"  Output directory: {self.out}")

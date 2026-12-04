@@ -544,6 +544,117 @@ class ReportFrontendUITests(unittest.TestCase):
         self.assertEqual(detached_nv_manifest["schema"], "cgat.detached-native-report-view.v1")
         self.assertTrue(detached_nv_manifest["private_reads_redacted"])
 
+    def test_gapfiller_and_telseeker_dual_entry_symmetry_and_regeneration(self):
+        import hashlib
+
+        root = self.parent / "tel_sym"
+        workspace(root, "success")
+        # Add native global view to degap so DEGAP (GapFiller) 报告 ↗ is rendered in 07
+        site = root / "06_report/02_refinement/01_degap"
+        w_rel = "native_visualization/view-" + ("a" * 20) + ".html"
+        d_rel = "native_visualization/pages/Global.report.html"
+        for rel in (w_rel, d_rel):
+            p = site / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("<!doctype html><html><head><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'\"></head><body>ok</body></html>", encoding="utf-8")
+        summary = json.loads((site / "summary.json").read_text(encoding="utf-8"))
+        summary["native_visualization"] = {
+            "status": "available",
+            "views": [{"name": "Global.report.html", "wrapper_path": w_rel, "display_path": d_rel, "sources": []}],
+        }
+        (site / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+        manifest = json.loads((site / "manifest.json").read_text(encoding="utf-8"))
+        for rel in ("summary.json", w_rel, d_rel):
+            manifest["files"][rel] = hashlib.sha256((site / rel).read_bytes()).hexdigest()
+        (site / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        new_msha = hashlib.sha256((site / "manifest.json").read_bytes()).hexdigest()
+        jpath = root / f".runtime/refinement/publications/{'3' * 32}/journal.json"
+        jdata = json.loads(jpath.read_text(encoding="utf-8"))
+        jdata["areas"]["report"]["new"]["files"]["manifest.json"] = new_msha
+        for rel in ("summary.json", w_rel, d_rel):
+            jdata["areas"]["report"]["new"]["files"][rel] = manifest["files"][rel]
+        jpath.write_text(json.dumps(jdata), encoding="utf-8")
+        pptr = root / ".runtime/refinement/publication/degap.json"
+        pdata = json.loads(pptr.read_text(encoding="utf-8"))
+        pdata["journal_sha256"] = hashlib.sha256(jpath.read_bytes()).hexdigest()
+        pptr.write_text(json.dumps(pdata), encoding="utf-8")
+        for bpath in (root / ".runtime/refinement/batches").glob("*.json"):
+            bdata = json.loads(bpath.read_text(encoding="utf-8"))
+            deg_rec = (bdata.get("tools") or {}).get("degap")
+            if isinstance(deg_rec, dict) and isinstance(deg_rec.get("report"), dict):
+                deg_rec["report"]["manifest_sha256"] = new_msha
+                bpath.write_text(json.dumps(bdata), encoding="utf-8")
+                new_bsha = hashlib.sha256(bpath.read_bytes()).hexdigest()
+                for cpath in (root / ".runtime/refinement/completions").glob("*.json"):
+                    cdata = json.loads(cpath.read_text(encoding="utf-8"))
+                    if cdata.get("batch_id") == bdata.get("batch_id"):
+                        cdata["batch_sha256"] = new_bsha
+                        cpath.write_text(json.dumps(cdata), encoding="utf-8")
+
+        # Add 04_telomere batch with legacy unstyled HTML to verify regenerate() refreshes it
+        tbatch = "9" * 32
+        tdir = root / "06_report/04_telomere" / tbatch
+        (tdir / "degap").mkdir(parents=True)
+        comp = {
+            "schema": "cgat.telomere-comparison",
+            "schema_version": 1,
+            "policy_id": "default",
+            "batch": tbatch,
+            "parent": {"parent_id": "lgz", "assembly_sha256": "1" * 64, "note": PRIVATE},
+            "census": {
+                "before": {"chr1.L": {"present": False, "window_start": 0, "window_end": 2000, "matched_rule_ids": []}},
+                "q3_status": {"chr1.L": "missing"},
+                "targets": ["chr1.L"],
+                "counts": {"CCCTAAA": 2},
+                "skip": None,
+            },
+            "denominator": 1,
+            "motif_votes": {"CCCTAAA": 2},
+            "attempted": 1,
+            "tools": {"degap": {"status": "published", "new_positive": 1, "final_positive": 1, "accepted_bp": 2500}},
+            "accepted_by_end": {"chr1.L": ["degap"]},
+            "server_default_by_end": {"chr1.L": "degap"},
+            "ends": [
+                {
+                    "batch": tbatch, "parent_id": "lgz", "parent_sha256": "1" * 64,
+                    "tool": "degap", "chrom": "chr1", "side": "L", "q3_status": "missing",
+                    "parent_present": False, "target": True, "native_status": "extended",
+                    "native_delta_bp": 2500, "accepted_delta_bp": 2500, "decision": "accepted",
+                    "reason": "accepted", "support_tier": "multi_molecule", "distinct_molecules": 2,
+                    "before_rule_ids": "", "after_rule_ids": "plant", "final_present": True, "evidence_id": "chr1.L",
+                }
+            ],
+        }
+        (tdir / "comparison.json").write_text(json.dumps(comp), encoding="utf-8")
+        (tdir / "telomere_comparison.tsv").write_text(f"note\t{PRIVATE}\n", encoding="utf-8")
+        (tdir / "report.html").write_text("<html>legacy bare table</html>", encoding="utf-8")
+        (tdir / "degap/report.html").write_text("<html>legacy degap bare table</html>", encoding="utf-8")
+        ov_path = root / "06_report/report.html"
+        ov_text = ov_path.read_text(encoding="utf-8")
+        legacy_tel = (
+            "<!-- CGAT:TELOMERE_SECTION:START -->\n"
+            f'<section><h2>Telomere refinement / 端粒优化</h2><a href="04_telomere/{tbatch}/report.html">Comparison / 比较</a></section>\n'
+            "<!-- CGAT:TELOMERE_SECTION:END -->\n"
+        )
+        ov_path.write_text(ov_text.replace("</main>", legacy_tel + "</main>"), encoding="utf-8")
+
+        out = self.parent / "tel_sym_out"
+        regenerate(root, out)
+        overview_html = (out / "report.html").read_text(encoding="utf-8")
+        self._assert_offline_safe(overview_html, expect_single_main=True)
+        self.assertIn("DEGAP (GapFiller) 报告 ↗", overview_html)
+        self.assertIn("DEGAP (TelSeeker) 报告 ↗", overview_html)
+        self.assertIn('id="telomere-refinement"', overview_html)
+
+        degap_tel_html = (out / f"04_telomere/{tbatch}/degap/report.html").read_text(encoding="utf-8")
+        cmp_tel_html = (out / f"04_telomere/{tbatch}/report.html").read_text(encoding="utf-8")
+        self._assert_offline_safe(degap_tel_html)
+        self._assert_offline_safe(cmp_tel_html)
+        self.assertIn("DEGAP (TelSeeker) 报告", degap_tel_html)
+        self.assertIn("端粒精修对比报告", cmp_tel_html)
+        self.assertNotIn(PRIVATE, degap_tel_html)
+        self.assertNotIn(PRIVATE, (out / f"04_telomere/{tbatch}/telomere_comparison.tsv").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

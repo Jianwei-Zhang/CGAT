@@ -73,10 +73,10 @@ def validate_completion(root, run_id):
         auto, _ = _read_catalog(layout)
         if [r for r in auto if valid_key(r[0])] != catalog_rows(layout):
             raise ValueError("changed telomere catalog")
-        from telomere_report import overlay
+        from telomere_report import extract_batch
 
-        html = layout.path("06_report/report.html").read_text()
-        if overlay(html, p["batch"]) != html:
+        html = layout.path("06_report/report.html").read_text(encoding="utf-8")
+        if extract_batch(html) != p["batch"]:
             raise ValueError("missing telomere overview")
         for tool, r in p["tools"].items():
             if r["status"] == "published":

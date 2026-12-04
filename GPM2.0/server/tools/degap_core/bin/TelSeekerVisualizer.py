@@ -18,6 +18,7 @@ import os
 import sys
 import json
 import re
+import base64
 import argparse
 import logging
 import shutil
@@ -26,9 +27,9 @@ from typing import Dict, List, Tuple, Any, Optional
 from datetime import datetime
 
 try:
-    from ReportStyle import esc, report_css
+    from ReportStyle import degap_logo_html, esc, report_css, telseeker_report_css, theme_toggle_btn_html
 except ImportError:
-    from .ReportStyle import esc, report_css
+    from .ReportStyle import degap_logo_html, esc, report_css, telseeker_report_css, theme_toggle_btn_html
 
 try:
     from TelomereReport import (
@@ -458,6 +459,7 @@ class Part2HTMLReportGenerator:
         rounds = self.data.get('rounds', [])
         chr_end = self.data.get('chr_end', 'N/A')
         now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        header_time = now[:16]
         status_badge = self._status_badge(fin)
         rows_html = '\n'.join(self._row_html(r) for r in rounds)
 
@@ -518,31 +520,56 @@ class Part2HTMLReportGenerator:
             else ""
         )
 
+        brand_icon = degap_logo_html(24)
+        theme_btn = theme_toggle_btn_html("themeToggleBtn")
+        overview_back_html = (
+            '<a class="topbar-pill-link" href="Global.report.html" '
+            'data-i18n-en="&larr; Global Report" data-i18n-zh="&larr; 返回总览报告">&larr; Global Report</a>'
+            if (self.output_dir / "Global.report.html").exists()
+            else ""
+        )
+
         html = f"""<!DOCTYPE html>
-<html lang=\"en\">
+<html lang=\"en\" data-lang=\"en\" data-theme=\"light\">
 <head>
 <meta charset=\"utf-8\">
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
-<title>TelSeeker Part2 Report - {chr_end_esc}</title>
+<title>DEGAP (TelSeeker) Report · {chr_end_esc}</title>
 <style>
 {css}
 </style>
 </head>
 <body>
+<header class=\"degap-topbar\">
+  <div class=\"degap-topbar-inner\">
+    <div class=\"degap-topbar-left\">
+      {brand_icon}
+      <h1>
+        <span class=\"degap-heading-prefix\" data-i18n-en=\"DEGAP (TelSeeker) Report · \" data-i18n-zh=\"DEGAP (TelSeeker) 报告 · \">DEGAP (TelSeeker) Report · </span>
+        <span class=\"degap-heading-project\">{chr_end_esc}</span>
+      </h1>
+    </div>
+    <div class=\"degap-topbar-right\">
+      {overview_back_html}
+      <time class=\"degap-time\" datetime=\"{now_esc}\" title=\"{now_esc}\">{esc(header_time)}</time>
+      <span class=\"hdr-sep\" aria-hidden=\"true\"></span>
+      <div class=\"language-switcher\" role=\"group\" aria-label=\"Language Switcher\">
+        <button class=\"language-btn\" data-lang=\"zh\" type=\"button\" aria-pressed=\"false\" aria-label=\"切换为中文\">中文</button>
+        <button class=\"language-btn active\" data-lang=\"en\" type=\"button\" aria-pressed=\"true\" aria-label=\"Switch to English\">EN</button>
+      </div>
+      {theme_btn}
+    </div>
+  </div>
+</header>
 <div class=\"container\">
   <div class=\"header\">
     <div class=\"header-top\">
       <div class=\"header-info\">
-        <div class=\"report-eyebrow\">DEGAP · TelSeeker</div>
-        <h1 data-i18n-en=\"TelSeeker Part2 Report\" data-i18n-zh=\"TelSeeker Part2 报告\">TelSeeker Part2 Report</h1>
+        <div class=\"report-eyebrow\">CGAT · DEGAP (TelSeeker)</div>
         <div class=\"sub\" data-i18n-en=\"Task: <code>{chr_end_i18n}</code> · Generated: {now_esc}\" data-i18n-zh=\"任务：<code>{chr_end_i18n}</code> · 生成时间：{now_esc}\">Task: <code>{chr_end_esc}</code> · Generated: {now_esc}</div>
       </div>
       <div class=\"header-actions\">
         {status_badge}
-        <div class=\"language-switcher\" role=\"group\" aria-label=\"Language Switcher\">
-          <button class=\"language-btn\" data-lang=\"zh\" type=\"button\" aria-label=\"切换为中文\">中文</button>
-          <button class=\"language-btn active\" data-lang=\"en\" type=\"button\" aria-label=\"Switch to English\">EN</button>
-        </div>
       </div>
     </div>
     <div class=\"summary-strip\">
@@ -646,7 +673,7 @@ class Part2HTMLReportGenerator:
                 'data-i18n-zh="失败">Failed</span>')
     
     def _css(self) -> str:
-        return report_css("""
+        return telseeker_report_css("""
 .section { padding: 18px 20px; }
 .section-title { margin: -18px -20px 16px; padding: 12px 20px; }
 .table-scroll + .table-scroll { margin-top: 16px; }
@@ -655,6 +682,13 @@ class Part2HTMLReportGenerator:
 .viz-placeholder { color: var(--ink-muted); font-size: 14px; }
 .viz-error { color: var(--err-ink); font-size: 14px; }
 .section svg { max-width: 100%; height: auto; }
+.topbar-pill-link {
+  display: inline-flex; align-items: center; height: 28px; padding: 0 10px;
+  border-radius: 6px; border: 1px solid var(--border-subtle);
+  background: var(--surface-subtle); color: var(--brand);
+  font-size: var(--text-sm); font-weight: 600; text-decoration: none; white-space: nowrap;
+}
+.topbar-pill-link:hover { background: var(--surface-hover); border-color: var(--border-default); text-decoration: none; }
 @media (max-width: 768px) {
   .section { padding: 14px; }
   .section-title { margin: -14px -14px 14px; padding: 12px 14px; }
@@ -665,9 +699,27 @@ class Part2HTMLReportGenerator:
     def _js(self) -> str:
         return """
 (function(){
+  var root = document.documentElement;
+  function readPref(key){
+    try { return window.localStorage ? window.localStorage.getItem(key) : null; } catch (e) { return null; }
+  }
+  function writePref(key, val){
+    try { if (window.localStorage) window.localStorage.setItem(key, val); } catch (e) {}
+  }
+  function setTheme(theme){
+    var t = theme === 'dark' ? 'dark' : 'light';
+    root.setAttribute('data-theme', t);
+    writePref('cgat_report_theme', t);
+  }
+  var savedTheme = readPref('cgat_report_theme');
+  if (savedTheme === 'dark' || savedTheme === 'light') {
+    root.setAttribute('data-theme', savedTheme);
+  }
+
   function applyTranslations(lang){
     var langAttr = lang === 'zh' ? 'zh-CN' : 'en';
-    document.documentElement.setAttribute('lang', langAttr);
+    root.setAttribute('lang', langAttr);
+    root.setAttribute('data-lang', lang === 'zh' ? 'zh' : 'en');
     var nodes = document.querySelectorAll('[data-i18n-en]');
     nodes.forEach(function(node){
       var value = node.getAttribute('data-i18n-' + lang);
@@ -678,8 +730,10 @@ class Part2HTMLReportGenerator:
   }
 
   document.addEventListener('DOMContentLoaded', function(){
-    var currentLang = 'en';
+    var savedLang = readPref('cgat_report_lang');
+    var currentLang = (savedLang === 'zh' || savedLang === 'en') ? savedLang : 'en';
     var buttons = Array.prototype.slice.call(document.querySelectorAll('.language-btn'));
+    var themeBtn = document.getElementById('themeToggleBtn');
 
     function setActiveButton(){
       buttons.forEach(function(btn){
@@ -694,11 +748,14 @@ class Part2HTMLReportGenerator:
       });
     }
 
-    function updateLanguage(lang){
+    function updateLanguage(lang, persist){
       if (!lang) {
         return;
       }
-      currentLang = lang;
+      currentLang = lang === 'zh' ? 'zh' : 'en';
+      if (persist) {
+        writePref('cgat_report_lang', currentLang);
+      }
       applyTranslations(currentLang);
       setActiveButton();
     }
@@ -707,12 +764,19 @@ class Part2HTMLReportGenerator:
       buttons.forEach(function(btn){
         btn.addEventListener('click', function(){
           var lang = btn.getAttribute('data-lang');
-          updateLanguage(lang);
+          updateLanguage(lang, true);
         });
       });
     }
 
-    updateLanguage(currentLang);
+    if (themeBtn) {
+      themeBtn.addEventListener('click', function(){
+        var next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+        setTheme(next);
+      });
+    }
+
+    updateLanguage(currentLang, false);
   });
 })();
 """
@@ -754,6 +818,7 @@ class Part2HTMLReportGenerator:
         direct = self.data.get('direct_check', {})
         fin = self.data.get('final_info', {})
         rounds = self.data.get('rounds', [])
+        chr_dir = Path(self.data['chr_end_dir']) if self.data.get('chr_end_dir') else self.output_dir
         # 找到成功的extension轮次（如有）
         ext_success_round = next((r for r in rounds if r.get('connection_found')), None)
         direct_rows = []
@@ -858,7 +923,9 @@ class Part2HTMLReportGenerator:
         info = self.data.get('initial_info', {})
         rounds = self.data.get('rounds', [])
         direct = self.data.get('direct_check', {})
-        chr_dir = self.output_dir
+        chr_dir = Path(self.data['chr_end_dir']) if self.data.get('chr_end_dir') else self.output_dir
+        if not chr_dir.exists():
+            chr_dir = self.output_dir
         end_type = info.get('end_type', 'L')
         ext_len_for_overlay = 0  # 累计延伸长度（仅在延伸连接时使用）
 
@@ -1010,7 +1077,7 @@ class Part2HTMLReportGenerator:
                 ext_overlay = (
                     f"    <!-- Extension overlay (cumulative extension highlighted) -->\n"
                     f"    <line x1=\"{ext_x1}\" y1=\"{ref_y}\" x2=\"{ext_x2}\" y2=\"{ref_y}\" "
-                    f"stroke=\"#f39c12\" stroke-width=\"8\" stroke-linecap=\"round\"/>\n"
+                    f"stroke=\"var(--tone-warn-ink)\" stroke-width=\"8\" stroke-linecap=\"round\"/>\n"
                 )
         except Exception:
             ext_overlay = ""
@@ -1018,7 +1085,7 @@ class Part2HTMLReportGenerator:
         # Legend (bottom-right). Hide orange when direct connection.
         legend_has_ext = fin.get('method') == 'extension' and isinstance(ext_len_for_overlay, int) and ext_len_for_overlay > 0
         legend_items = 2 + (1 if legend_has_ext else 0)
-        legend_w = 130
+        legend_w = 138
         legend_h = 20 * legend_items + 12
         legend_x = svg_width - margin - legend_w
         legend_y = svg_height - margin - legend_h + 6
@@ -1028,14 +1095,14 @@ class Part2HTMLReportGenerator:
         legend_svg = (
             f"    <!-- Legend -->\n"
             f"    <g>\n"
-            f"      <rect x=\"{legend_x}\" y=\"{legend_y}\" width=\"{legend_w}\" height=\"{legend_h}\" rx=\"6\" ry=\"6\" fill=\"#ffffff\" stroke=\"#e1e5ee\"/>\n"
-            f"      <line x1=\"{legend_x+10}\" y1=\"{ly1}\" x2=\"{legend_x+34}\" y2=\"{ly1}\" stroke=\"#3498db\" stroke-width=\"6\" stroke-linecap=\"round\"/>\n"
-            f"      <text x=\"{legend_x+42}\" y=\"{ly1+4}\" fill=\"#2c3e50\" font-size=\"12\" data-i18n-en=\"Seed\" data-i18n-zh=\"Seed序列\">Seed</text>\n"
-            f"      <line x1=\"{legend_x+10}\" y1=\"{ly2}\" x2=\"{legend_x+34}\" y2=\"{ly2}\" stroke=\"#9b59b6\" stroke-width=\"6\" stroke-linecap=\"round\"/>\n"
-            f"      <text x=\"{legend_x+42}\" y=\"{ly2+4}\" fill=\"#2c3e50\" font-size=\"12\" data-i18n-en=\"Read\" data-i18n-zh=\"Read序列\">Read</text>\n"
+            f"      <rect x=\"{legend_x}\" y=\"{legend_y}\" width=\"{legend_w}\" height=\"{legend_h}\" rx=\"6\" ry=\"6\" fill=\"var(--surface-panel)\" stroke=\"var(--border-subtle)\"/>\n"
+            f"      <line x1=\"{legend_x+10}\" y1=\"{ly1}\" x2=\"{legend_x+34}\" y2=\"{ly1}\" stroke=\"var(--ds-0)\" stroke-width=\"6\" stroke-linecap=\"round\"/>\n"
+            f"      <text x=\"{legend_x+42}\" y=\"{ly1+4}\" fill=\"var(--text-primary)\" font-size=\"12\" data-i18n-en=\"Seed\" data-i18n-zh=\"Seed序列\">Seed</text>\n"
+            f"      <line x1=\"{legend_x+10}\" y1=\"{ly2}\" x2=\"{legend_x+34}\" y2=\"{ly2}\" stroke=\"var(--ds-2)\" stroke-width=\"6\" stroke-linecap=\"round\"/>\n"
+            f"      <text x=\"{legend_x+42}\" y=\"{ly2+4}\" fill=\"var(--text-primary)\" font-size=\"12\" data-i18n-en=\"Read\" data-i18n-zh=\"Read序列\">Read</text>\n"
             + (
-                f"      <line x1=\"{legend_x+10}\" y1=\"{ly3}\" x2=\"{legend_x+34}\" y2=\"{ly3}\" stroke=\"#f39c12\" stroke-width=\"6\" stroke-linecap=\"round\"/>\n"
-                f"      <text x=\"{legend_x+42}\" y=\"{ly3+4}\" fill=\"#2c3e50\" font-size=\"12\" data-i18n-en=\"Extension\" data-i18n-zh=\"延伸区域\">Extension</text>\n"
+                f"      <line x1=\"{legend_x+10}\" y1=\"{ly3}\" x2=\"{legend_x+34}\" y2=\"{ly3}\" stroke=\"var(--tone-warn-ink)\" stroke-width=\"6\" stroke-linecap=\"round\"/>\n"
+                f"      <text x=\"{legend_x+42}\" y=\"{ly3+4}\" fill=\"var(--text-primary)\" font-size=\"12\" data-i18n-en=\"Extension\" data-i18n-zh=\"延伸区域\">Extension</text>\n"
               if legend_has_ext else ""
             ) +
             f"    </g>\n"
@@ -1045,27 +1112,27 @@ class Part2HTMLReportGenerator:
         svg = f"""
 <div class=\"synteny-chart\" style=\"margin-top:10px;\">
   <svg width=\"{svg_width}\" height=\"{svg_height}\" viewBox=\"0 0 {svg_width} {svg_height}\">
-    <rect width=\"{svg_width}\" height=\"{svg_height}\" fill=\"#f8f9fa\" stroke=\"#e9ecef\"/>
-    <text x=\"{svg_width/2}\" y=\"24\" text-anchor=\"middle\" fill=\"#2c3e50\" font-weight=\"600\" data-i18n-en=\"{esc(esc(title_en))}\" data-i18n-zh=\"{esc(esc(title_zh))}\">{esc(title_en)}</text>
+    <rect width=\"{svg_width}\" height=\"{svg_height}\" rx=\"6\" fill=\"var(--surface-subtle)\" stroke=\"var(--border-subtle)\"/>
+    <text x=\"{svg_width/2}\" y=\"24\" text-anchor=\"middle\" fill=\"var(--text-primary)\" font-weight=\"600\" data-i18n-en=\"{esc(esc(title_en))}\" data-i18n-zh=\"{esc(esc(title_zh))}\">{esc(title_en)}</text>
     <!-- Ref axis -->
-    <line x1=\"{margin}\" y1=\"{ref_y}\" x2=\"{ref_axis_end}\" y2=\"{ref_y}\" stroke=\"#3498db\" stroke-width=\"8\" stroke-linecap=\"round\"/>
-    <text x=\"{margin}\" y=\"{ref_y+24}\" fill=\"#7f8c8d\" font-size=\"11\">{ref_left_label}</text>
-    <text x=\"{ref_axis_end}\" y=\"{ref_y+24}\" fill=\"#7f8c8d\" font-size=\"11\">{ref_right_label}</text>
+    <line x1=\"{margin}\" y1=\"{ref_y}\" x2=\"{ref_axis_end}\" y2=\"{ref_y}\" stroke=\"var(--ds-0)\" stroke-width=\"8\" stroke-linecap=\"round\"/>
+    <text x=\"{margin}\" y=\"{ref_y+24}\" fill=\"var(--text-muted)\" font-size=\"11\">{ref_left_label}</text>
+    <text x=\"{ref_axis_end}\" y=\"{ref_y+24}\" fill=\"var(--text-muted)\" font-size=\"11\">{ref_right_label}</text>
     <!-- Qry axis -->
-    <line x1=\"{margin}\" y1=\"{qry_y}\" x2=\"{qry_axis_end}\" y2=\"{qry_y}\" stroke=\"#9b59b6\" stroke-width=\"8\" stroke-linecap=\"round\"/>
-    <text x=\"{margin}\" y=\"{qry_y+50}\" fill=\"#7f8c8d\" font-size=\"11\">1</text>
-    <text x=\"{qry_axis_end}\" y=\"{qry_y+50}\" fill=\"#7f8c8d\" font-size=\"11\">{qry_len:,}</text>
+    <line x1=\"{margin}\" y1=\"{qry_y}\" x2=\"{qry_axis_end}\" y2=\"{qry_y}\" stroke=\"var(--ds-2)\" stroke-width=\"8\" stroke-linecap=\"round\"/>
+    <text x=\"{margin}\" y=\"{qry_y+50}\" fill=\"var(--text-muted)\" font-size=\"11\">1</text>
+    <text x=\"{qry_axis_end}\" y=\"{qry_y+50}\" fill=\"var(--text-muted)\" font-size=\"11\">{qry_len:,}</text>
 {ext_overlay}
     <!-- Alignment rects -->
-    <rect x=\"{ref_rect_x}\" y=\"{ref_y-6}\" width=\"{max(ref_rect_w,2)}\" height=\"12\" fill=\"#27ae60\" opacity=\"0.8\" stroke=\"#2c3e50\" stroke-width=\"1\"/>
-    <rect x=\"{qry_rect_x}\" y=\"{qry_y-6}\" width=\"{max(qry_rect_w,2)}\" height=\"12\" fill=\"#27ae60\" opacity=\"0.8\" stroke=\"#2c3e50\" stroke-width=\"1\"/>
+    <rect x=\"{ref_rect_x}\" y=\"{ref_y-6}\" width=\"{max(ref_rect_w,2)}\" height=\"12\" fill=\"var(--gen-closed)\" opacity=\"0.86\" stroke=\"var(--text-primary)\" stroke-width=\"0.8\"/>
+    <rect x=\"{qry_rect_x}\" y=\"{qry_y-6}\" width=\"{max(qry_rect_w,2)}\" height=\"12\" fill=\"var(--gen-closed)\" opacity=\"0.86\" stroke=\"var(--text-primary)\" stroke-width=\"0.8\"/>
 
     <!-- Connection polygon -->
-    <polygon points=\"{ref_x1},{ref_y+6} {ref_x2},{ref_y+6} {qry_x2},{qry_y-6} {qry_x1},{qry_y-6}\" fill=\"#27ae60\" opacity=\"0.35\" stroke=\"#27ae60\" stroke-width=\"1\"/>
+    <polygon points=\"{ref_x1},{ref_y+6} {ref_x2},{ref_y+6} {qry_x2},{qry_y-6} {qry_x1},{qry_y-6}\" fill=\"var(--gen-closed)\" opacity=\"0.28\" stroke=\"var(--gen-closed)\" stroke-width=\"1\"/>
 
     <!-- Labels -->
-    <text x=\"{(ref_rect_x+ref_rect_x+max(ref_rect_w,2))/2}\" y=\"{ref_y-8}\" text-anchor=\"middle\" fill=\"#2c3e50\" font-size=\"11\">{(max(ref_start,ref_end)-min(ref_start,ref_end)+1):,} bp</text>
-    <text x=\"{(qry_rect_x+qry_rect_x+max(qry_rect_w,2))/2}\" y=\"{qry_y+22}\" text-anchor=\"middle\" fill=\"#2c3e50\" font-size=\"11\">{read_label_text}</text>
+    <text x=\"{(ref_rect_x+ref_rect_x+max(ref_rect_w,2))/2}\" y=\"{ref_y-8}\" text-anchor=\"middle\" fill=\"var(--text-primary)\" font-size=\"11\">{(max(ref_start,ref_end)-min(ref_start,ref_end)+1):,} bp</text>
+    <text x=\"{(qry_rect_x+qry_rect_x+max(qry_rect_w,2))/2}\" y=\"{qry_y+22}\" text-anchor=\"middle\" fill=\"var(--text-primary)\" font-size=\"11\">{read_label_text}</text>
 {legend_svg}  </svg>
 </div>
 """
@@ -1099,9 +1166,13 @@ def parse_telo_reads_stats(out_dir: Path) -> Dict:
         print(f"  ⚠ part1.telo.reads directory not found: {part1_dir}")
         return stats
     
-    # Check for left/right merged files (filtered output after second filter)
+    # Check for left/right merged files (filtered output after second filter or Global pool)
     left_telo = part1_dir / 'left.telo.reads.fa'
+    if not left_telo.exists() and (part1_dir / 'Global.left.telo.reads.fa').exists():
+        left_telo = part1_dir / 'Global.left.telo.reads.fa'
     right_telo = part1_dir / 'right.telo.reads.fa'
+    if not right_telo.exists() and (part1_dir / 'Global.right.telo.reads.fa').exists():
+        right_telo = part1_dir / 'Global.right.telo.reads.fa'
     
     if left_telo.exists():
         count = count_fasta_records(left_telo)
@@ -1138,9 +1209,98 @@ def count_fasta_records(fasta_path: Path) -> int:
         return count
     
     try:
-        return sum(1 for _ in SeqIO.parse(fasta_path, 'fasta'))
-    except:
+        with open(fasta_path, 'r', encoding='utf-8', errors='ignore') as handle:
+            return sum(1 for _ in SeqIO.parse(handle, 'fasta'))
+    except Exception:
         return 0
+
+
+def _first_fasta_record_length(fasta_path: Path) -> int:
+    """Read length of the first FASTA sequence record without external dependencies."""
+    if not fasta_path or not fasta_path.exists():
+        return 0
+    if HAS_BIOPYTHON:
+        try:
+            with open(fasta_path, 'r', encoding='utf-8', errors='ignore') as handle:
+                for record in SeqIO.parse(handle, 'fasta'):
+                    return len(record.seq)
+        except Exception:
+            pass
+    total = 0
+    seen_header = False
+    try:
+        with open(fasta_path, 'r', encoding='utf-8', errors='ignore') as handle:
+            for raw in handle:
+                line = raw.strip()
+                if not line:
+                    continue
+                if line.startswith('>'):
+                    if seen_header:
+                        break
+                    seen_header = True
+                    continue
+                if seen_header:
+                    total += len(line)
+    except Exception:
+        return 0
+    return total
+
+
+def _infer_project_name(out_dir: Path) -> str:
+    """Infer a concise human-readable genome/project label when available."""
+    try:
+        parts = Path(out_dir).resolve().parts
+    except Exception:
+        parts = Path(out_dir).parts
+    for marker in ('04_refinement', '03_lgz'):
+        if marker in parts:
+            idx = parts.index(marker)
+            if idx > 0 and parts[idx - 1] not in ('/', '\\', '', '.'):
+                return parts[idx - 1]
+    skip = {
+        'native', 'output', 'out', 'telseeker', 'telseeker_out',
+        'visual.report', 'visualization.report', '.', 'workspace',
+    }
+    name = Path(out_dir).name
+    if (
+        name
+        and name.lower() not in skip
+        and not name.lower().startswith('tmp')
+        and not re.fullmatch(r'[0-9a-f]{32}', name)
+    ):
+        return name
+    return ''
+
+
+MAX_INLINE_PNG_BYTES = 6 * 1024 * 1024
+
+
+def _resolve_plot_src(
+    plot_path: Optional[Path],
+    report_dir: Path,
+    asset_prefix: str = '',
+) -> Optional[str]:
+    """Embed PNG plot as an offline Base64 data URI (or local visual.report/assets copy if large)."""
+    if plot_path is None or not plot_path.is_file():
+        return None
+    try:
+        raw = plot_path.read_bytes()
+    except Exception:
+        return None
+    if 0 < len(raw) <= MAX_INLINE_PNG_BYTES:
+        return 'data:image/png;base64,' + base64.b64encode(raw).decode('ascii')
+    if len(raw) > MAX_INLINE_PNG_BYTES:
+        try:
+            assets_dir = report_dir / 'assets'
+            assets_dir.mkdir(parents=True, exist_ok=True)
+            safe_name = f"{asset_prefix}_{plot_path.name}" if asset_prefix else plot_path.name
+            dst = assets_dir / safe_name
+            if not dst.exists() or dst.stat().st_size != len(raw):
+                dst.write_bytes(raw)
+            return f"assets/{safe_name}"
+        except Exception:
+            return None
+    return None
 
 
 def parse_part2_results(part2_dir: Path, report_dir: Optional[Path] = None) -> List[Dict]:
@@ -1170,15 +1330,21 @@ def parse_part2_results(part2_dir: Path, report_dir: Optional[Path] = None) -> L
             chromosome = chr_end
             end = 'unknown'
         
+        seed_fa = chr_end_dir / 'seed.fa'
+        seed_length = _first_fasta_record_length(seed_fa)
+
         result = {
             'chr_end': chr_end,
             'chromosome': chromosome,
             'end': end,
             'extended': False,
             'connection_type': 'NA',
+            'support_tier': 'NA',
             'round_num': 'NA',
             'connected_read': 'NA',
-            'extension_length': 0
+            'seed_length': seed_length,
+            'extension_length': 0,
+            'net_added_bp': None,
         }
         
         # Check for linker files
@@ -1192,14 +1358,8 @@ def parse_part2_results(part2_dir: Path, report_dir: Optional[Path] = None) -> L
             info = parse_linker_info(linker_info)
             result.update(info)
             
-            # Get extension length from linker.fa
-            if HAS_BIOPYTHON:
-                try:
-                    for record in SeqIO.parse(linker_fa, 'fasta'):
-                        result['extension_length'] = len(record.seq)
-                        break
-                except:
-                    pass
+            # Get full linked sequence length from linker.fa (kept as extension_length for contract compatibility)
+            result['extension_length'] = _first_fasta_record_length(linker_fa)
         
         # Fallback: If direct connection, fill Connected Read from direct.check log
         try:
@@ -1222,7 +1382,22 @@ def parse_part2_results(part2_dir: Path, report_dir: Optional[Path] = None) -> L
         except Exception:
             pass
 
-        result['target_evidence_summary'] = summarize_chr_end_evidence(chr_end_dir, report_dir=report_dir)
+        ev_summary = summarize_chr_end_evidence(chr_end_dir, report_dir=report_dir)
+        result['target_evidence_summary'] = ev_summary
+        if str(result.get('support_tier', 'NA')).strip().lower() in ('na', '', 'none'):
+            ev_tier = ev_summary.get('support_tier')
+            if isinstance(ev_tier, str) and ev_tier.strip():
+                result['support_tier'] = ev_tier.strip()
+            elif result['extended'] and isinstance(ev_summary.get('support_count_lower_bound'), int) and ev_summary['support_count_lower_bound'] >= 2:
+                result['support_tier'] = 'multi_molecule'
+
+        if result['extended']:
+            if result['extension_length'] > 0 and seed_length > 0 and result['extension_length'] >= seed_length:
+                result['net_added_bp'] = result['extension_length'] - seed_length
+            elif isinstance(result.get('total_extension_length_bp'), int):
+                tail = ev_summary.get('selected_tail_bases')
+                result['net_added_bp'] = result['total_extension_length_bp'] + (tail if isinstance(tail, int) and tail > 0 else 0)
+        result.pop('total_extension_length_bp', None)
 
         results.append(result)
     
@@ -1231,42 +1406,62 @@ def parse_part2_results(part2_dir: Path, report_dir: Optional[Path] = None) -> L
 
 def parse_linker_info(linker_info_file: Path) -> Dict:
     """
-    Parse linker.info file.
-    
-    FIXED: Handle the actual format from TelSeekerPart2
+    Parse linker.info file (handles both legacy and modern TelSeekerPart2 formats).
     """
-    info = {
+    info: Dict[str, Any] = {
         'connection_type': 'NA',
+        'support_tier': 'NA',
         'round_num': 'NA',
-        'connected_read': 'NA'
+        'connected_read': 'NA',
     }
     
     try:
-        with open(linker_info_file, 'r') as f:
+        with open(linker_info_file, 'r', encoding='utf-8', errors='ignore') as f:
             lines = [line.strip() for line in f.readlines()]
         
-        # Look for connection type
-        for i, line in enumerate(lines):
-            # Check for "Status: Direct connection found"
-            if 'Status:' in line and 'Direct' in line:
-                info['connection_type'] = 'Direct'
-                info['round_num'] = '0'
-            
-            # Check for "Extension Rounds:"
-            if 'Extension Rounds:' in line or 'Rounds:' in line:
-                info['connection_type'] = 'Extension'
-                parts = line.split(':')
-                if len(parts) >= 2:
-                    try:
-                        info['round_num'] = parts[1].strip()
-                    except:
-                        pass
-            
-            # Check for connected read ID
+        fields: Dict[str, str] = {}
+        for line in lines:
+            if ':' in line:
+                k, v = line.split(':', 1)
+                fields[k.strip()] = v.strip()
+
+        method = fields.get('Connection Method', '').strip().lower()
+        status = fields.get('Status', '')
+        if method == 'direct':
+            info['connection_type'] = 'Direct'
+            info['round_num'] = '0'
+        elif method == 'direct_single_best':
+            info['connection_type'] = 'Direct (Single)'
+            info['round_num'] = '0'
+        elif method == 'extension':
+            info['connection_type'] = 'Extension'
+        elif 'Direct' in status:
+            info['connection_type'] = 'Direct'
+            info['round_num'] = '0'
+        elif 'Extension' in status:
+            info['connection_type'] = 'Extension'
+
+        for rk in ('Extension Rounds', 'Extension Rounds Attempted', 'Rounds'):
+            if rk in fields and fields[rk]:
+                if info['connection_type'] == 'NA':
+                    info['connection_type'] = 'Extension'
+                info['round_num'] = fields[rk]
+                break
+
+        if fields.get('Support Tier'):
+            info['support_tier'] = fields['Support Tier']
+
+        if fields.get('Total Extension Length'):
+            m_ext = re.search(r'(\d+)', fields['Total Extension Length'])
+            if m_ext:
+                info['total_extension_length_bp'] = int(m_ext.group(1))
+
+        for line in lines:
             if 'Connected' in line and 'read' in line.lower() and ':' in line:
                 parts = line.split(':', 1)
-                if len(parts) >= 2:
+                if len(parts) >= 2 and parts[1].strip():
                     info['connected_read'] = parts[1].strip()
+                    break
     
     except Exception as e:
         print(f"    ⚠ Error parsing {linker_info_file}: {e}")
@@ -1372,20 +1567,23 @@ def parse_manual_review_sequences(
     right_file: Path,
     sequence_base_href: str,
     plot_base_href: str,
+    report_dir: Optional[Path] = None,
+    asset_prefix: str = '',
 ) -> List[Dict]:
     """Build chromosome-end review rows from the generated left/right FASTA files."""
     rows = []
+    plot_cache: Dict[str, Optional[str]] = {}
 
     def read_fasta_entries(fasta_file: Path):
         if HAS_BIOPYTHON:
-            with open(fasta_file, 'r') as handle:
+            with open(fasta_file, 'r', encoding='utf-8', errors='ignore') as handle:
                 for record in SeqIO.parse(handle, 'fasta'):
                     yield record.id, len(record.seq)
             return
 
         record_id = None
         sequence_length = 0
-        with open(fasta_file, 'r') as handle:
+        with open(fasta_file, 'r', encoding='utf-8', errors='ignore') as handle:
             for line in handle:
                 line = line.strip()
                 if line.startswith('>'):
@@ -1406,15 +1604,21 @@ def parse_manual_review_sequences(
             suffix = f'_{end}'
             chromosome = record_id[:-len(suffix)] if record_id.endswith(suffix) else record_id
             plot_file = fasta_file.parent / f'{chromosome}_telomere_motif.png'
+            plot_src: Optional[str] = None
+            if plot_file.exists():
+                if chromosome not in plot_cache:
+                    if report_dir is not None:
+                        plot_cache[chromosome] = _resolve_plot_src(plot_file, report_dir, asset_prefix=asset_prefix)
+                    else:
+                        plot_cache[chromosome] = f'{plot_base_href}/{plot_file.name}'
+                plot_src = plot_cache[chromosome]
             rows.append({
                 'chromosome': chromosome,
                 'end': end,
                 'chr_end': f'{chromosome}.{end}',
                 'sequence_length': sequence_length,
                 'sequence_href': f'{sequence_base_href}/{fasta_file.name}',
-                'plot_href': (
-                    f'{plot_base_href}/{plot_file.name}' if plot_file.exists() else None
-                ),
+                'plot_href': plot_src,
             })
 
     return sorted(rows, key=lambda row: (row['chromosome'], row['end']))
@@ -1500,6 +1704,12 @@ def generate_html_visualization(out_dir: Path, output_path: Path, motif: str = '
 
     print("\n[6/6] Generating HTML report...")
 
+    report_dir = output_path.parent
+    report_dir.mkdir(parents=True, exist_ok=True)
+    project_name = _infer_project_name(out_dir)
+    now_str = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    header_time = now_str[:16]
+
     selected_end_keys = {
         normalize_chr_end_key(chr_end) for chr_end in need_extension_list
     }
@@ -1513,6 +1723,8 @@ def generate_html_visualization(out_dir: Path, output_path: Path, motif: str = '
         initial_right,
         '../genome.telomere.check',
         '../genome.telomere.check',
+        report_dir=report_dir,
+        asset_prefix='initial',
     )
     for row in initial_review_rows:
         row['selected'] = row['chr_end'] in selected_end_keys
@@ -1522,6 +1734,8 @@ def generate_html_visualization(out_dir: Path, output_path: Path, motif: str = '
         final_right,
         '../part3.integration.results/final.genome.telomere.check',
         '../part3.integration.results/final.genome.telomere.check',
+        report_dir=report_dir,
+        asset_prefix='final',
     )
     for row in final_review_rows:
         extension = extension_by_end.get(row['chr_end'])
@@ -1534,7 +1748,84 @@ def generate_html_visualization(out_dir: Path, output_path: Path, motif: str = '
         else:
             row['extension_status'] = 'not_targeted'
         row['manual_review'] = 'manual_review'
-    
+
+    # Compute KPI metrics for Section 01
+    all_end_keys = set()
+    all_chroms = set()
+    for row in initial_review_rows:
+        all_end_keys.add(row['chr_end'])
+        all_chroms.add(row['chromosome'])
+    for row in final_review_rows:
+        all_end_keys.add(row['chr_end'])
+        all_chroms.add(row['chromosome'])
+    for key in selected_end_keys:
+        all_end_keys.add(key)
+        if '.' in key:
+            all_chroms.add(key.rsplit('.', 1)[0])
+    for res in extension_results:
+        all_end_keys.add(normalize_chr_end_key(res.get('chr_end')))
+        if res.get('chromosome'):
+            all_chroms.add(res['chromosome'])
+
+    inspected_ends_count = max(len(all_end_keys), len(all_chroms) * 2)
+    chrom_count = len(all_chroms)
+    target_ends_count = len(need_extension_list)
+    connected_rows = [r for r in extension_results if r.get('extended')]
+    connected_count = len(connected_rows)
+    direct_count = sum(
+        1 for r in connected_rows
+        if str(r.get('connection_type', '')).strip().lower().startswith('direct')
+    )
+    iter_ext_count = sum(
+        1 for r in connected_rows
+        if str(r.get('connection_type', '')).strip().lower() == 'extension'
+    )
+    failed_count = sum(1 for r in extension_results if not r.get('extended'))
+
+    multi_mol_count = 0
+    single_mol_count = 0
+    corroborated_lb_count = 0
+    for r in connected_rows:
+        tier = str(r.get('support_tier') or '').strip().lower()
+        ev = r.get('target_evidence_summary') or {}
+        lb = ev.get('support_count_lower_bound')
+        if isinstance(lb, int) and lb >= 2:
+            corroborated_lb_count += 1
+        if tier == 'multi_molecule' or ((not tier or tier == 'na') and isinstance(lb, int) and lb >= 2):
+            multi_mol_count += 1
+        elif tier == 'single_molecule_best':
+            single_mol_count += 1
+
+    known_added_bps = [r['net_added_bp'] for r in connected_rows if isinstance(r.get('net_added_bp'), int)]
+    total_net_added_bp = sum(known_added_bps) if known_added_bps else 0
+    total_linked_bp = sum(int(r.get('extension_length') or 0) for r in connected_rows)
+
+    if multi_mol_count or single_mol_count:
+        support_kpi_val = f"{multi_mol_count:,}"
+        support_kpi_note_en = f"multi-mol · {single_mol_count:,} single-best"
+        support_kpi_note_zh = f"多分子佐证 · {single_mol_count:,} 单分子最优"
+    elif connected_count > 0:
+        support_kpi_val = f"{corroborated_lb_count:,} / {connected_count:,}"
+        support_kpi_note_en = "corroborated (&ge; 2 reads)"
+        support_kpi_note_zh = "达多 read 佐证下界 (&ge; 2)"
+    else:
+        support_kpi_val = "0"
+        support_kpi_note_en = "no connected ends"
+        support_kpi_note_zh = "暂无连接成功端点"
+
+    if known_added_bps:
+        added_kpi_val = f"+{total_net_added_bp:,} bp"
+        added_kpi_note_en = f"linker span {total_linked_bp:,} bp"
+        added_kpi_note_zh = f"拼接序列总长 {total_linked_bp:,} bp"
+    elif total_linked_bp > 0:
+        added_kpi_val = f"{total_linked_bp:,} bp"
+        added_kpi_note_en = "total linked fasta span"
+        added_kpi_note_zh = "拼接 linker 序列总长"
+    else:
+        added_kpi_val = "0 bp"
+        added_kpi_note_en = "net terminal growth"
+        added_kpi_note_zh = "新增延伸总碱基"
+
     # Prepare data for JavaScript (escape HTML-sensitive chars for inline script safety)
     def _safe_json(value: Any) -> str:
         return (
@@ -1549,27 +1840,42 @@ def generate_html_visualization(out_dir: Path, output_path: Path, motif: str = '
     js_initial_review_rows = _safe_json(initial_review_rows)
     js_final_review_rows = _safe_json(final_review_rows)
 
-    # Reuse the plots generated by the final manual check. The visualizer must
-    # not run a second, independent chromosome-end analysis.
+    # Embed motif plots as offline Base64 data URIs (or bounded visual.report/assets copies)
+    # so standalone/copied report directories have 100% zero broken images.
     motif_suffix = '_telomere_motif.png'
     motif_images = sorted(final_check_dir.glob(f'*{motif_suffix}'))
     chrom_names_list = [path.name[:-len(motif_suffix)] for path in motif_images]
-    js_chrom_names = json.dumps(chrom_names_list, indent=2)
-    js_final_motif_base = json.dumps('../part3.integration.results/final.genome.telomere.check')
+    final_motif_map: Dict[str, str] = {}
+    final_combined_src = _resolve_plot_src(final_combined_plot, report_dir, asset_prefix='final')
+    if final_combined_src:
+        final_motif_map['all'] = final_combined_src
+    for path in motif_images:
+        chr_key = path.name[:-len(motif_suffix)]
+        src_uri = _resolve_plot_src(path, report_dir, asset_prefix='final')
+        if src_uri:
+            final_motif_map[chr_key] = src_uri
 
-    if initial_left.exists() or initial_right.exists() or initial_combined_plot.exists():
-        initial_review_html = """
-                <p data-i18n-en="Review the initial chromosome-end sequences and motif plots, then select target ends manually. No automatic telomeric call is made."
+    initial_combined_src = _resolve_plot_src(initial_combined_plot, report_dir, asset_prefix='initial')
+    js_chrom_names = _safe_json(chrom_names_list)
+    js_final_motif_map = _safe_json(final_motif_map)
+
+    if initial_left.exists() or initial_right.exists() or initial_combined_src:
+        initial_plot_block = (
+            f'<div class="motif-plot-container"><img src="{esc(initial_combined_src)}" '
+            'alt="Initial telomere motif distribution" style="width: 100%; height: auto; display: block;"></div>'
+            if initial_combined_src
+            else ''
+        )
+        initial_review_html = f"""
+                <p class="section-note" data-i18n-en="Review the initial chromosome-end sequences and motif plots, then select target ends manually. No automatic telomeric call is made."
                    data-i18n-zh="请查看初始染色体末端序列和 motif 图，再人工选择延伸端点；这里不做自动端粒判定。">
                     Review the initial chromosome-end sequences and motif plots, then select target ends manually. No automatic telomeric call is made.
                 </p>
-                <p>
-                    <a href="../genome.telomere.check/genome.telomere.check.left.2kb.fa">Left-end FASTA</a> |
-                    <a href="../genome.telomere.check/genome.telomere.check.right.2kb.fa">Right-end FASTA</a>
+                <p class="artifact-inline-links">
+                    <a class="artifact-link" href="../genome.telomere.check/genome.telomere.check.left.2kb.fa">Left-end FASTA (2 kb)</a>
+                    <a class="artifact-link" href="../genome.telomere.check/genome.telomere.check.right.2kb.fa">Right-end FASTA (2 kb)</a>
                 </p>
-                <div class="motif-plot-container">
-                    <img src="../genome.telomere.check/all_chromosomes_combined.png" alt="Initial telomere motif distribution" style="width: 100%; height: auto; display: block;">
-                </div>
+                {initial_plot_block}
         """
     else:
         initial_review_html = """
@@ -1580,170 +1886,340 @@ def generate_html_visualization(out_dir: Path, output_path: Path, motif: str = '
         """
 
     final_review_links = """
-                <p>
-                    <a href="../part3.integration.results/final.genome.telomere.check/final.genome.telomere.check.left.2kb.fa">Left-end FASTA</a> |
-                    <a href="../part3.integration.results/final.genome.telomere.check/final.genome.telomere.check.right.2kb.fa">Right-end FASTA</a>
+                <p class="artifact-inline-links">
+                    <a class="artifact-link" href="../part3.integration.results/final.genome.telomere.check/final.genome.telomere.check.left.2kb.fa">Left-end FASTA (2 kb)</a>
+                    <a class="artifact-link" href="../part3.integration.results/final.genome.telomere.check/final.genome.telomere.check.right.2kb.fa">Right-end FASTA (2 kb)</a>
                 </p>
     """ if final_left.exists() or final_right.exists() else """
                 <p class="empty-state" data-i18n-en="Final chromosome-end review files are not available."
                    data-i18n-zh="最终染色体末端人工检查文件尚不可用。">Final chromosome-end review files are not available.</p>
     """
 
-    if final_combined_plot.exists():
-        final_motif_html = """
-        <div class="card">
-            <div class="card-header" style="display: flex; justify-content: space-between; align-items: center;">
-                <span data-i18n-en="Final Genome Motif Distribution" data-i18n-zh="最终基因组 Motif 分布">Final Genome Motif Distribution</span>
-                <select id="motif-chr-selector" class="chr-selector">
-                    <option value="all" data-i18n-en="All Chromosomes" data-i18n-zh="所有染色体" selected>All Chromosomes</option>
-                </select>
-            </div>
-            <div class="card-content">
+    if final_combined_src:
+        final_motif_html = f"""
+            <div class="ov-subblock">
+                <div class="ov-sub-head">
+                    <h3 data-i18n-en="Final Genome Motif Distribution" data-i18n-zh="最终基因组端粒 Motif 分布">Final Genome Motif Distribution</h3>
+                    <select id="motif-chr-selector" class="chr-selector" aria-label="Select chromosome motif plot">
+                        <option value="all" data-i18n-en="All Chromosomes" data-i18n-zh="所有染色体" selected>All Chromosomes</option>
+                    </select>
+                </div>
                 <div class="motif-plot-container">
-                    <img id="motif-plot-img" src="../part3.integration.results/final.genome.telomere.check/all_chromosomes_combined.png" alt="Final telomere motif distribution" style="width: 100%; height: auto; display: block;">
+                    <img id="motif-plot-img" src="{esc(final_combined_src)}" alt="Final telomere motif distribution" style="width: 100%; height: auto; display: block;">
                 </div>
             </div>
-        </div>
         """
     else:
         final_motif_html = ""
-    
+
+    brand_icon = degap_logo_html(24)
+    theme_btn = theme_toggle_btn_html("themeToggleBtn")
+    if project_name:
+        heading_html = (
+            '<span class="degap-heading-prefix" data-i18n-en="DEGAP (TelSeeker) Report: " '
+            'data-i18n-zh="DEGAP (TelSeeker) 报告：">DEGAP (TelSeeker) Report: </span>'
+            f'<span class="degap-heading-project" title="{esc(project_name)}">{esc(project_name)}</span>'
+        )
+        doc_title = f"DEGAP (TelSeeker) Report: {esc(project_name)}"
+    else:
+        heading_html = (
+            '<span class="degap-heading-project" data-i18n-en="DEGAP (TelSeeker) Report" '
+            'data-i18n-zh="DEGAP (TelSeeker) 报告">DEGAP (TelSeeker) Report</span>'
+        )
+        doc_title = "DEGAP (TelSeeker) Report"
+
     html_content = f"""<!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-lang="en" data-theme="light">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>TelSeeker Results Visualization</title>
+    <title>{doc_title}</title>
     <style>
-{report_css()}
-.review-evidence a {{ margin-right: 10px; white-space: nowrap; }}
-.chromosome-task-tracks {{ display: grid; gap: 10px; margin: 12px 0; }}
-.task-track {{ display: grid; grid-template-columns: minmax(100px,180px) minmax(0,1fr); align-items: center; gap: 14px; }}
-.task-track-name {{ font-weight: 600; color: var(--ink-secondary); overflow-wrap: anywhere; }}
-.task-track-bar {{ position: relative; height: 22px; border-radius: 11px; background: var(--surface-subtle); border: 1px solid var(--border-strong); }}
-.end-marker {{ display: inline-block; width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--surface); box-shadow: 0 0 0 1px var(--border-strong); vertical-align: middle; }}
-.task-track-bar .end-marker {{ position: absolute; top: 50%; transform: translateY(-50%); }}
-.task-track-bar .end-marker.left {{ left: 3px; }}
-.task-track-bar .end-marker.right {{ right: 3px; }}
-.end-marker.not-targeted {{ background: var(--ink-muted); }}
-.end-marker.targeted {{ background: var(--accent); }}
-.end-marker.connected {{ background: var(--ok-ink); }}
-.end-marker.failed {{ background: var(--warn-ink); }}
-.task-legend {{ display: flex; flex-wrap: wrap; gap: 14px; color: var(--ink-secondary); font-size: 0.82rem; }}
+{telseeker_report_css()}
+.sec-head-left {{ display: inline-flex; align-items: center; gap: 8px; min-width: 0; }}
+.sec-num {{
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 24px; height: 20px; padding: 0 6px; border-radius: 4px;
+  background: var(--brand-soft); color: var(--brand);
+  font-family: var(--font-mono); font-size: 11px; font-weight: 700;
+}}
+.sec-meta {{ font-size: var(--text-sm); font-weight: 500; color: var(--text-muted); font-variant-numeric: tabular-nums; }}
+.ov-subblock + .ov-subblock {{ margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--border-subtle); }}
+.ov-sub-head {{ display: flex; align-items: center; justify-content: space-between; gap: 8px 14px; flex-wrap: wrap; margin: 0 0 10px; }}
+.ov-sub-head h3 {{ margin: 0; font-size: var(--text-sub); font-weight: 600; color: var(--text-primary); }}
+.artifact-inline-links {{ display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 12px; }}
+.review-evidence {{ display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }}
+.review-evidence a, .plot-preview-btn {{
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px;
+  border-radius: 4px; border: 1px solid var(--border-subtle);
+  background: var(--surface-subtle); color: var(--brand);
+  font-size: 0.78rem; font-weight: 500; cursor: pointer; text-decoration: none; white-space: nowrap;
+}}
+.review-evidence a:hover, .plot-preview-btn:hover {{ background: var(--surface-hover); border-color: var(--border-default); text-decoration: none; }}
+.chromosome-task-tracks {{ display: grid; gap: 8px; margin: 10px 0 12px; }}
+.task-track {{
+  display: grid; grid-template-columns: minmax(90px, 150px) minmax(130px, 195px) minmax(80px, 1fr) minmax(130px, 195px);
+  align-items: center; gap: 10px; padding: 7px 10px;
+  background: var(--surface-subtle); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);
+}}
+.task-track-name {{ font-family: var(--font-mono); font-weight: 600; font-size: var(--text-sm); color: var(--text-primary); overflow-wrap: anywhere; }}
+.task-track-bar {{
+  position: relative; height: 10px; border-radius: 999px;
+  background: var(--surface-muted); border: 1px solid var(--border-default);
+}}
+.end-pill {{
+  display: inline-flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 3px 8px; border-radius: 4px; border: 1px solid var(--border-subtle);
+  background: var(--surface-panel); font-size: 0.78rem; min-width: 0; text-decoration: none; color: var(--text-primary);
+}}
+a.end-pill:hover {{ border-color: var(--brand); background: var(--surface-hover); text-decoration: none; }}
+.end-pill-left {{ display: inline-flex; align-items: center; gap: 6px; min-width: 0; }}
+.end-side-tag {{ font-family: var(--font-mono); font-size: 0.72rem; font-weight: 700; color: var(--text-muted); }}
+.end-delta {{ font-family: var(--font-mono); font-size: 0.74rem; font-weight: 600; color: var(--tone-ok-ink); white-space: nowrap; }}
+.end-marker {{ display: inline-block; width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }}
+.end-marker.not-targeted {{ background: var(--border-strong); }}
+.end-marker.targeted {{ background: var(--brand); }}
+.end-marker.connected {{ background: var(--gen-closed); }}
+.end-marker.failed {{ background: var(--tone-warn-ink); }}
+.task-legend {{ display: flex; flex-wrap: wrap; gap: 14px; color: var(--ink-secondary); font-size: 0.81rem; }}
 .task-legend > span {{ display: inline-flex; align-items: center; gap: 6px; }}
-.chr-selector {{ background: var(--surface); border: 1px solid var(--border-strong); color: var(--ink); padding: 5px 10px; border-radius: var(--radius-sm); font: inherit; font-size: 13px; cursor: pointer; min-width: 150px; max-width: 100%; }}
+.matrix-toolbar {{
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  flex-wrap: wrap; margin-bottom: 10px;
+}}
+.filter-pills {{
+  display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 2px;
+  background: var(--surface-muted); border: 1px solid var(--border-subtle); border-radius: 6px;
+}}
+.filter-pill {{
+  border: 0; background: transparent; color: var(--text-secondary);
+  padding: 4px 10px; border-radius: 4px; font: inherit; font-size: var(--text-xs);
+  font-weight: 500; cursor: pointer;
+}}
+.filter-pill.active {{
+  background: var(--surface-panel); color: var(--brand); font-weight: 650;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}}
+.matrix-search {{
+  height: 30px; min-width: 210px; padding: 0 10px; border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default); background: var(--surface-panel);
+  color: var(--text-primary); font: inherit; font-size: var(--text-sm);
+}}
+.chr-selector {{ background: var(--surface); border: 1px solid var(--border-default); color: var(--ink); padding: 5px 10px; border-radius: var(--radius-sm); font: inherit; font-size: 13px; cursor: pointer; min-width: 160px; max-width: 100%; }}
 .chr-selector:hover {{ border-color: var(--accent); }}
 .motif-plot-container {{ text-align: center; background: var(--surface); padding: 10px; border-radius: var(--radius-sm); border: 1px solid var(--border); }}
 .motif-plot-container img {{ max-width: 100%; height: auto; }}
-.global-ev-cell {{ font-size: 0.81rem; min-width: 190px; }}
+.global-ev-cell {{ font-size: 0.8rem; min-width: 195px; }}
 .global-ev-meta {{ margin-top: 3px; color: var(--ink-secondary); font-variant-numeric: tabular-nums; }}
-.global-ev-link {{ margin-left: 6px; font-size: 0.77rem; white-space: nowrap; }}
-@media (max-width: 768px) {{
-  .task-track {{ grid-template-columns: minmax(0,1fr); gap: 6px; }}
+.global-ev-link {{ margin-left: 6px; font-size: 0.76rem; white-space: nowrap; }}
+.need-ext-chips {{ display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }}
+.need-ext-chip {{
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px;
+  border-radius: 4px; border: 1px solid var(--border-subtle);
+  background: var(--surface-subtle); color: var(--text-primary); font-family: var(--font-mono); font-size: 0.8rem;
+}}
+.need-ext-chip b {{ color: var(--brand); font-size: 0.74rem; }}
+dialog.motif-dialog {{
+  width: min(980px, calc(100vw - 28px)); max-height: calc(100vh - 36px);
+  padding: 0; border: 1px solid var(--border-default); border-radius: var(--radius-md);
+  background: var(--surface-panel); color: var(--text-primary);
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.25);
+}}
+dialog.motif-dialog::backdrop {{ background: rgba(15, 23, 42, 0.45); }}
+.motif-dlg-head {{
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 10px 16px; border-bottom: 1px solid var(--border-subtle);
+}}
+.motif-dlg-body {{ padding: 14px 16px; overflow: auto; max-height: calc(100vh - 110px); text-align: center; }}
+.motif-dlg-body img {{ max-width: 100%; height: auto; }}
+.motif-dlg-close {{
+  border: 1px solid var(--border-subtle); background: var(--surface-subtle);
+  color: var(--text-secondary); border-radius: 4px; padding: 3px 10px; cursor: pointer; font: inherit; font-size: var(--text-sm);
+}}
+@media (max-width: 860px) {{
+  .task-track {{ grid-template-columns: minmax(0, 1fr); gap: 6px; }}
+  .task-track-bar {{ display: none; }}
   .card-header {{ flex-wrap: wrap; gap: 10px; }}
 }}
     </style>
 </head>
 <body>
-    <div class="container">
-        <div class="header">
-            <div class="header-top">
-                <div class="header-info">
-                    <div class="report-eyebrow">DEGAP · TelSeeker</div>
-                    <h1 data-i18n-en="TelSeeker Results Visualization" data-i18n-zh="TelSeeker 可视化结果">TelSeeker Results Visualization</h1>
-                </div>
+    <header class="degap-topbar">
+        <div class="degap-topbar-inner">
+            <div class="degap-topbar-left">
+                {brand_icon}
+                <h1>{heading_html}</h1>
+            </div>
+            <div class="degap-topbar-right">
+                <time class="degap-time" datetime="{esc(now_str)}" title="{esc(now_str)}">{esc(header_time)}</time>
+                <span class="hdr-sep" aria-hidden="true"></span>
                 <div class="language-switcher" role="group" aria-label="Language Switcher">
-                    <button class="language-btn" data-lang="zh" type="button" aria-label="切换为中文">中文</button>
-                    <button class="language-btn active" data-lang="en" type="button" aria-label="Switch to English">EN</button>
+                    <button class="language-btn" data-lang="zh" type="button" aria-pressed="false" aria-label="切换为中文">中文</button>
+                    <button class="language-btn active" data-lang="en" type="button" aria-pressed="true" aria-label="Switch to English">EN</button>
                 </div>
-            </div>
-            <div class="summary-strip" role="group" aria-label="Telomeric reads summary">
-                <span class="summary-strip-item"><span class="summary-strip-label" data-i18n-en="Target Ends" data-i18n-zh="目标端点">Target Ends</span><span class="summary-strip-val accent">{len(need_extension_list):,}</span></span>
-                <span class="summary-strip-item"><span class="summary-strip-label" data-i18n-en="Telo Reads" data-i18n-zh="端粒 Reads">Telo Reads</span><span class="summary-strip-val">{telo_reads_stats['total_reads']:,}</span></span>
-                <span class="summary-strip-item"><span class="summary-strip-label" data-i18n-en="Left / Right" data-i18n-zh="左 / 右">Left / Right</span><span class="summary-strip-val">{telo_reads_stats.get('left_reads', 0):,} / {telo_reads_stats.get('right_reads', 0):,}</span></span>
+                {theme_btn}
             </div>
         </div>
+    </header>
 
-        <!-- Visual Overview: Chromosome-End Task Status -->
-        <div class="card">
-            <div class="card-header" data-i18n-en="Chromosome-End Task Status" data-i18n-zh="染色体末端任务状态">Chromosome-End Task Status</div>
-            <div class="card-content">
-                <div id="chromosome-task-tracks" class="chromosome-task-tracks"></div>
-                <div class="task-legend">
-                    <span><i class="end-marker not-targeted"></i> <span data-i18n-en="Not targeted" data-i18n-zh="未选择">Not targeted</span></span>
-                    <span><i class="end-marker targeted"></i> <span data-i18n-en="Targeted" data-i18n-zh="已选择">Targeted</span></span>
-                    <span><i class="end-marker connected"></i> <span data-i18n-en="Connected" data-i18n-zh="已连接">Connected</span></span>
-                    <span><i class="end-marker failed"></i> <span data-i18n-en="Failed" data-i18n-zh="延伸失败">Failed</span></span>
-                </div>
-                <p class="section-note" style="margin:8px 0 0;"
-                   data-i18n-en="Shows target selection and connection status only. Connected does not mean telomere-complete."
-                   data-i18n-zh="仅展示目标选择与连接状态；Connected 不代表端粒完整。">
-                    Shows target selection and connection status only. Connected does not mean telomere-complete.
-                </p>
+    <main class="container">
+        <!-- 01 KPI Strip -->
+        <section class="card" id="kpi-overview">
+            <div class="card-header">
+                <span class="sec-head-left">
+                    <span class="sec-num">01</span>
+                    <span data-i18n-en="Core Metrics Overview" data-i18n-zh="核心指标概览">Core Metrics Overview</span>
+                </span>
+                <span class="report-eyebrow">CGAT · DEGAP (TelSeeker)</span>
             </div>
-        </div>
-
-        <!-- Extension Results -->
-        <div class="card">
-            <div class="card-header" data-i18n-en="Chromosome End Extension" data-i18n-zh="染色体端延伸">Chromosome End Extension</div>
             <div class="card-content">
-                <div class="table-container">
-                    <table id="extension-table">
-                        <thead>
-                            <tr>
-                                <th>Chr End</th>
-                                <th>Extended</th>
-                                <th>Connection Type</th>
-                                <th>Rounds</th>
-                                <th data-i18n-en="Linked Sequence Length" data-i18n-zh="拼接后序列长度" title="Full length of the final linked sequence (linker.fa), not chromosome-side assembly growth alone">Linked Sequence Length</th>
-                                <th>Connected Read</th>
-                                <th data-i18n-en="Target Evidence" data-i18n-zh="目标检索证据">Target Evidence</th>
-                                <th>Details</th>
-                            </tr>
-                        </thead>
-                        <tbody id="extension-tbody">
-                            <!-- Populated by JavaScript -->
-                        </tbody>
-                    </table>
+                <div class="metrics-grid metrics-grid-six">
+                    <div class="metric-card">
+                        <div class="metric-label" data-i18n-en="Inspected Ends (2N)" data-i18n-zh="总检测末端数 (2N)">Inspected Ends (2N)</div>
+                        <div class="metric-value">{inspected_ends_count:,}</div>
+                        <div class="metric-note" data-i18n-en="{chrom_count:,} chromosomes (5&prime; L / 3&prime; R)" data-i18n-zh="{chrom_count:,} 条染色体（5&prime; L / 3&prime; R）">{chrom_count:,} chromosomes (5&prime; L / 3&prime; R)</div>
+                    </div>
+                    <div class="metric-card">
+                        <div class="metric-label" data-i18n-en="Target Candidate Ends" data-i18n-zh="候选待修补末端数">Target Candidate Ends</div>
+                        <div class="metric-value accent">{target_ends_count:,}</div>
+                        <div class="metric-note" data-i18n-en="{len(extension_results):,} Part2 tasks executed" data-i18n-zh="已执行 {len(extension_results):,} 个末端延伸任务">{len(extension_results):,} Part2 tasks executed</div>
+                    </div>
+                    <div class="metric-card">
+                        <div class="metric-label" data-i18n-en="Connected / Extended Ends" data-i18n-zh="成功连接 / 延伸末端数">Connected / Extended Ends</div>
+                        <div class="metric-value ok">{connected_count:,}</div>
+                        <div class="metric-note" data-i18n-en="Direct: {direct_count:,} · Iterative: {iter_ext_count:,} · Failed: {failed_count:,}" data-i18n-zh="直连：{direct_count:,} · 多轮延伸：{iter_ext_count:,} · 未连：{failed_count:,}">Direct: {direct_count:,} · Iterative: {iter_ext_count:,} · Failed: {failed_count:,}</div>
+                    </div>
+                    <div class="metric-card">
+                        <div class="metric-label" data-i18n-en="Support Tier" data-i18n-zh="独立分子佐证分级">Support Tier</div>
+                        <div class="metric-value">{esc(support_kpi_val)}</div>
+                        <div class="metric-note" data-i18n-en="{support_kpi_note_en}" data-i18n-zh="{support_kpi_note_zh}">{support_kpi_note_en}</div>
+                    </div>
+                    <div class="metric-card">
+                        <div class="metric-label" data-i18n-en="Net Added Bases" data-i18n-zh="新增延伸总碱基数">Net Added Bases</div>
+                        <div class="metric-value ok">{esc(added_kpi_val)}</div>
+                        <div class="metric-note" data-i18n-en="{esc(added_kpi_note_en)}" data-i18n-zh="{esc(added_kpi_note_zh)}">{esc(added_kpi_note_en)}</div>
+                    </div>
+                    <div class="metric-card">
+                        <div class="metric-label" data-i18n-en="Target Telomere Motif" data-i18n-zh="目标端粒 Motif">Target Telomere Motif</div>
+                        <div class="metric-value mono">{esc(motif)}</div>
+                        <div class="metric-note" data-i18n-en="Reads: {telo_reads_stats['total_reads']:,} (L {telo_reads_stats.get('left_reads', 0):,} / R {telo_reads_stats.get('right_reads', 0):,})" data-i18n-zh="端粒 Reads：{telo_reads_stats['total_reads']:,}（L {telo_reads_stats.get('left_reads', 0):,} / R {telo_reads_stats.get('right_reads', 0):,}）">Reads: {telo_reads_stats['total_reads']:,} (L {telo_reads_stats.get('left_reads', 0):,} / R {telo_reads_stats.get('right_reads', 0):,})</div>
+                    </div>
                 </div>
-                <details class="fold-inline" style="margin:8px 0 0;">
-                    <summary data-i18n-en="Metric &amp; evidence notes" data-i18n-zh="指标与证据口径说明">Metric &amp; evidence notes</summary>
-                    <p data-i18n-en="Linked Sequence Length reports the full final linker FASTA length (linker.fa), not chromosome-side assembly growth alone. Target evidence summarizes per-end bounded-batch large-pool search counts (pool / retrieved / batches / eligible), decision reason, selected tel-read tail vs tested outward junction span, and lower-bound read support (&ge; N, not an exact total). Legacy runs without diagnostics show Unavailable."
-                       data-i18n-zh="拼接后序列长度显示最终 linker FASTA（linker.fa）的全长，而非仅染色体侧组装延伸长度。目标检索证据汇总各端有界批次大池检索计数（池 / 检索 / 批次 / 合格）、判定原因、入选端粒 read 尾长与实测向外接合区跨度，以及 read 佐证下界（&ge; N，并非精确总数）。缺少诊断文件的旧版运行显示为不可用。">
-                        Linked Sequence Length reports the full final linker FASTA length (linker.fa), not chromosome-side assembly growth alone. Target evidence summarizes per-end bounded-batch large-pool search counts (pool / retrieved / batches / eligible), decision reason, selected tel-read tail vs tested outward junction span, and lower-bound read support (&ge; N, not an exact total). Legacy runs without diagnostics show Unavailable.
+            </div>
+        </section>
+
+        <!-- 02 Chromosome Dual-End Panorama & Extension Matrix -->
+        <section class="card" id="dual-end-panorama">
+            <div class="card-header">
+                <span class="sec-head-left">
+                    <span class="sec-num">02</span>
+                    <span data-i18n-en="Chromosome-End Task Status &amp; Extension Matrix" data-i18n-zh="染色体双端（5&prime; L / 3&prime; R）全景与延伸矩阵">Chromosome-End Task Status &amp; Extension Matrix</span>
+                </span>
+                <span class="sec-meta" data-i18n-en="5&prime; Left &rarr; 3&prime; Right terminal state &amp; per-end receipts" data-i18n-zh="5&prime; 左端 &rarr; 3&prime; 右端状态与逐端连接凭证">5&prime; Left &rarr; 3&prime; Right terminal state &amp; per-end receipts</span>
+            </div>
+            <div class="card-content">
+                <div class="ov-subblock">
+                    <div class="ov-sub-head">
+                        <h3 data-i18n-en="Chromosome-End Task Status" data-i18n-zh="染色体末端任务状态">Chromosome-End Task Status</h3>
+                        <div class="task-legend">
+                            <span><i class="end-marker not-targeted"></i> <span data-i18n-en="Not targeted" data-i18n-zh="未选择">Not targeted</span></span>
+                            <span><i class="end-marker targeted"></i> <span data-i18n-en="Targeted" data-i18n-zh="已选择">Targeted</span></span>
+                            <span><i class="end-marker connected"></i> <span data-i18n-en="Connected" data-i18n-zh="已连接">Connected</span></span>
+                            <span><i class="end-marker failed"></i> <span data-i18n-en="Failed" data-i18n-zh="延伸失败">Failed</span></span>
+                        </div>
+                    </div>
+                    <div id="chromosome-task-tracks" class="chromosome-task-tracks"></div>
+                    <p class="section-note" style="margin:6px 0 0;"
+                       data-i18n-en="Shows target selection and connection status only. Connected does not mean telomere-complete."
+                       data-i18n-zh="仅展示目标选择与连接状态；Connected 不代表端粒完整。">
+                        Shows target selection and connection status only. Connected does not mean telomere-complete.
                     </p>
-                </details>
-            </div>
-        </div>
+                </div>
 
-        <!-- Final manual review -->
-        <div class="card">
-            <div class="card-header" data-i18n-en="Final Chromosome-End Manual Review" data-i18n-zh="最终染色体末端人工检查">Final Chromosome-End Manual Review</div>
-            <div class="card-content">
-                <p class="section-note" data-i18n-en="Review the final chromosome-end sequences and motif plots manually. A successful extension means that a linker was produced; it is not an automatic telomere-completeness call."
-                   data-i18n-zh="请人工检查最终染色体末端序列和 motif 图。延伸成功仅表示已生成 linker，不等同于自动判定端粒完整。">
-                    Review the final chromosome-end sequences and motif plots manually. A successful extension means that a linker was produced; it is not an automatic telomere-completeness call.
-                </p>
-                {final_review_links}
-                <div class="table-container">
-                    <table id="final-review-table">
-                        <thead>
-                            <tr>
-                                <th>Chromosome</th>
-                                <th>End</th>
-                                <th>Sequence Length</th>
-                                <th data-i18n-en="Extension Status" data-i18n-zh="延伸状态">Extension Status</th>
-                                <th data-i18n-en="Review Evidence" data-i18n-zh="检查证据">Review Evidence</th>
-                                <th data-i18n-en="Final Assessment" data-i18n-zh="最终判定">Final Assessment</th>
-                            </tr>
-                        </thead>
-                        <tbody id="final-review-tbody"></tbody>
-                    </table>
+                <div class="ov-subblock">
+                    <div class="ov-sub-head">
+                        <h3 data-i18n-en="Chromosome End Extension" data-i18n-zh="染色体端延伸明细">Chromosome End Extension</h3>
+                    </div>
+                    <div class="matrix-toolbar">
+                        <div class="filter-pills" role="group" aria-label="Filter extension tasks">
+                            <button type="button" class="filter-pill active" data-ext-filter="all" data-i18n-en="All" data-i18n-zh="全部">All</button>
+                            <button type="button" class="filter-pill" data-ext-filter="connected" data-i18n-en="Connected" data-i18n-zh="已连接">Connected</button>
+                            <button type="button" class="filter-pill" data-ext-filter="direct" data-i18n-en="Direct Check" data-i18n-zh="直连">Direct Check</button>
+                            <button type="button" class="filter-pill" data-ext-filter="extension" data-i18n-en="Iterative Extension" data-i18n-zh="多轮延伸">Iterative Extension</button>
+                            <button type="button" class="filter-pill" data-ext-filter="failed" data-i18n-en="Failed" data-i18n-zh="未连接">Failed</button>
+                        </div>
+                        <input type="search" id="extension-search" class="matrix-search" placeholder="Search chromosome end or read..." aria-label="Search extension tasks">
+                    </div>
+                    <div class="table-container">
+                        <table id="extension-table">
+                            <thead>
+                                <tr>
+                                    <th data-i18n-en="Chr End" data-i18n-zh="染色体端">Chr End</th>
+                                    <th data-i18n-en="Extended" data-i18n-zh="是否连接">Extended</th>
+                                    <th data-i18n-en="Connection / Tier" data-i18n-zh="连接方式 / 佐证分级">Connection / Tier</th>
+                                    <th data-i18n-en="Rounds" data-i18n-zh="轮次">Rounds</th>
+                                    <th data-i18n-en="Net Growth (&Delta; bp)" data-i18n-zh="净延伸 (&Delta; bp)">Net Growth (&Delta; bp)</th>
+                                    <th data-i18n-en="Linked Sequence Length" data-i18n-zh="拼接后序列长度" title="Full length of the final linked sequence (linker.fa), not chromosome-side assembly growth alone">Linked Sequence Length</th>
+                                    <th data-i18n-en="Connected Read" data-i18n-zh="连接 Read">Connected Read</th>
+                                    <th data-i18n-en="Target Evidence" data-i18n-zh="目标检索证据">Target Evidence</th>
+                                    <th data-i18n-en="Details" data-i18n-zh="过程报告">Details</th>
+                                </tr>
+                            </thead>
+                            <tbody id="extension-tbody">
+                                <!-- Populated by JavaScript -->
+                            </tbody>
+                        </table>
+                    </div>
+                    <details class="fold-inline" style="margin:8px 0 0;">
+                        <summary data-i18n-en="Metric &amp; evidence notes" data-i18n-zh="指标与证据口径说明">Metric &amp; evidence notes</summary>
+                        <p data-i18n-en="Net Growth (&Delta; bp) measures terminal bases added beyond the initial seed; Linked Sequence Length reports the full final linker FASTA length (linker.fa), not chromosome-side assembly growth alone. Target evidence summarizes per-end bounded-batch large-pool search counts (pool / retrieved / batches / eligible), decision reason, selected tel-read tail vs tested outward junction span, and lower-bound read support (&ge; N, not an exact total). Legacy runs without diagnostics show Unavailable."
+                           data-i18n-zh="净延伸（&Delta; bp）统计超出初始 seed 的新增末端碱基数；拼接后序列长度显示最终 linker FASTA（linker.fa）的全长，而非仅染色体侧组装延伸长度。目标检索证据汇总各端有界批次大池检索计数（池 / 检索 / 批次 / 合格）、判定原因、入选端粒 read 尾长与实测向外接合区跨度，以及 read 佐证下界（&ge; N，并非精确总数）。缺少诊断文件的旧版运行显示为不可用。">
+                            Net Growth (&Delta; bp) measures terminal bases added beyond the initial seed; Linked Sequence Length reports the full final linker FASTA length (linker.fa), not chromosome-side assembly growth alone. Target evidence summarizes per-end bounded-batch large-pool search counts (pool / retrieved / batches / eligible), decision reason, selected tel-read tail vs tested outward junction span, and lower-bound read support (&ge; N, not an exact total). Legacy runs without diagnostics show Unavailable.
+                        </p>
+                    </details>
                 </div>
             </div>
-        </div>
+        </section>
 
-        {final_motif_html}
+        <!-- 03 Terminal Motif Distribution & Manual Sequence Review -->
+        <section class="card" id="motif-sequence-review">
+            <div class="card-header">
+                <span class="sec-head-left">
+                    <span class="sec-num">03</span>
+                    <span data-i18n-en="Final Chromosome-End Manual Review &amp; Motif Distribution" data-i18n-zh="最终染色体末端 Motif 分布与序列核验">Final Chromosome-End Manual Review &amp; Motif Distribution</span>
+                </span>
+            </div>
+            <div class="card-content">
+                <div class="notice notice-neutral">
+                    <p data-i18n-en="Review the final chromosome-end sequences and motif plots manually. A successful extension means that a linker was produced; it is not an automatic telomere-completeness call. Terminal motif detection or linker connection provides per-end evidence and does not automatically declare an entire chromosome gap-free T2T."
+                       data-i18n-zh="请人工检查最终染色体末端序列和 motif 图。延伸成功仅表示已生成 linker，端粒 Motif 检出或 Linker 成功连接属于独立末端证据，不等同于自动判定端粒完整或宣称整条染色体达到无缺口 T2T。">
+                        Review the final chromosome-end sequences and motif plots manually. A successful extension means that a linker was produced; it is not an automatic telomere-completeness call. Terminal motif detection or linker connection provides per-end evidence and does not automatically declare an entire chromosome gap-free T2T.
+                    </p>
+                </div>
+                {final_motif_html}
+                <div class="ov-subblock">
+                    <div class="ov-sub-head">
+                        <h3 data-i18n-en="Final Chromosome-End Manual Review" data-i18n-zh="最终染色体末端人工检查表">Final Chromosome-End Manual Review</h3>
+                    </div>
+                    {final_review_links}
+                    <div class="table-container">
+                        <table id="final-review-table">
+                            <thead>
+                                <tr>
+                                    <th data-i18n-en="Chromosome" data-i18n-zh="染色体">Chromosome</th>
+                                    <th data-i18n-en="End" data-i18n-zh="端点">End</th>
+                                    <th data-i18n-en="Sequence Length" data-i18n-zh="窗口长度">Sequence Length</th>
+                                    <th data-i18n-en="Extension Status" data-i18n-zh="延伸状态">Extension Status</th>
+                                    <th data-i18n-en="Review Evidence" data-i18n-zh="检查证据">Review Evidence</th>
+                                    <th data-i18n-en="Final Assessment" data-i18n-zh="最终判定">Final Assessment</th>
+                                </tr>
+                            </thead>
+                            <tbody id="final-review-tbody"></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </section>
 
         <!-- Secondary details folded -->
         <div class="fold-panel">
@@ -1755,9 +2231,9 @@ def generate_html_visualization(out_dir: Path, output_path: Path, motif: str = '
                         <table id="initial-review-table">
                             <thead>
                                 <tr>
-                                    <th>Chromosome</th>
-                                    <th>End</th>
-                                    <th>Sequence Length</th>
+                                    <th data-i18n-en="Chromosome" data-i18n-zh="染色体">Chromosome</th>
+                                    <th data-i18n-en="End" data-i18n-zh="端点">End</th>
+                                    <th data-i18n-en="Sequence Length" data-i18n-zh="窗口长度">Sequence Length</th>
                                     <th data-i18n-en="Selected Target" data-i18n-zh="人工选择目标">Selected Target</th>
                                     <th data-i18n-en="Review Evidence" data-i18n-zh="检查证据">Review Evidence</th>
                                 </tr>
@@ -1770,7 +2246,7 @@ def generate_html_visualization(out_dir: Path, output_path: Path, motif: str = '
             <details class="fold">
                 <summary><span class="fold-title" data-i18n-en="Target Ends &amp; Extracted Reads Files" data-i18n-zh="目标端点与提取的 Reads 文件">Target Ends &amp; Extracted Reads Files</span></summary>
                 <div class="fold-body">
-                    <div id="need-extension-list" class="mono" style="font-size:0.84rem;margin-bottom:10px;">
+                    <div id="need-extension-list" style="margin-bottom:10px;">
                         <!-- Populated by JavaScript -->
                     </div>
                     <ul style="margin:0;padding-left:18px;color:var(--ink-muted);font-size:0.83rem;" data-i18n-wrapper="file-list">
@@ -1779,7 +2255,19 @@ def generate_html_visualization(out_dir: Path, output_path: Path, motif: str = '
                 </div>
             </details>
         </div>
-    </div>
+
+        <div class="footer" data-i18n-en="DEGAP (TelSeeker) Report · Generated by TelSeekerVisualizer.py." data-i18n-zh="DEGAP (TelSeeker) 报告 · 由 TelSeekerVisualizer.py 生成。">DEGAP (TelSeeker) Report · Generated by TelSeekerVisualizer.py.</div>
+    </main>
+
+    <dialog id="motif-preview-dialog" class="motif-dialog">
+        <div class="motif-dlg-head">
+            <strong id="motif-dlg-title">Motif Plot</strong>
+            <button type="button" class="motif-dlg-close" id="motif-dlg-close" data-i18n-en="Close" data-i18n-zh="关闭">Close</button>
+        </div>
+        <div class="motif-dlg-body">
+            <img id="motif-dlg-img" src="" alt="Chromosome motif plot">
+        </div>
+    </dialog>
 
     <script>
         // Data from Python
@@ -1788,14 +2276,33 @@ def generate_html_visualization(out_dir: Path, output_path: Path, motif: str = '
         const initialReviewRows = {js_initial_review_rows};
         const finalReviewRows = {js_final_review_rows};
         const motifChromosomes = {js_chrom_names};
-        const finalMotifBase = {js_final_motif_base};
+        const finalMotifPlots = {js_final_motif_map};
 
-        let currentLang = 'en';
+        function readPref(key) {{
+            try {{ return window.localStorage ? window.localStorage.getItem(key) : null; }} catch (e) {{ return null; }}
+        }}
+        function writePref(key, val) {{
+            try {{ if (window.localStorage) window.localStorage.setItem(key, val); }} catch (e) {{}}
+        }}
+        function applyTheme(theme, persist) {{
+            const tVal = theme === 'dark' ? 'dark' : 'light';
+            document.documentElement.setAttribute('data-theme', tVal);
+            if (persist) writePref('cgat_report_theme', tVal);
+        }}
+        const initTheme = readPref('cgat_report_theme');
+        if (initTheme === 'dark' || initTheme === 'light') {{
+            applyTheme(initTheme, false);
+        }}
+
+        let currentLang = readPref('cgat_report_lang') === 'zh' ? 'zh' : 'en';
+        let currentExtFilter = 'all';
+        let currentExtQuery = '';
         let languageButtons = [];
 
         const translations = {{
             en: {{
                 no_extension_needed: 'No target chromosome ends were supplied.',
+                no_extension_data: 'No extension tasks match the current filter.',
                 yes: 'Yes',
                 no: 'No',
                 sequence: 'Sequence',
@@ -1807,6 +2314,13 @@ def generate_html_visualization(out_dir: Path, output_path: Path, motif: str = '
                 manual_review: 'Manual review',
                 no_review_data: 'No chromosome-end review data available.',
                 unavailable: 'Unavailable',
+                direct: 'Direct',
+                direct_single: 'Direct (Single)',
+                extension: 'Extension',
+                tier_multi_molecule: 'Multi-molecule',
+                tier_single_molecule_best: 'Single-best',
+                view_report: 'Report ↗',
+                search_placeholder: 'Search chromosome end or read...',
                 reason_connected: 'Connected',
                 reason_insufficient_read_support: 'Insufficient read support',
                 reason_no_eligible_alignment: 'No eligible alignment',
@@ -1823,6 +2337,7 @@ def generate_html_visualization(out_dir: Path, output_path: Path, motif: str = '
             }},
             zh: {{
                 no_extension_needed: '未提供需要延伸的目标染色体端。',
+                no_extension_data: '当前筛选条件下没有匹配的延伸任务。',
                 yes: '是',
                 no: '否',
                 sequence: '末端序列',
@@ -1834,6 +2349,13 @@ def generate_html_visualization(out_dir: Path, output_path: Path, motif: str = '
                 manual_review: '人工检查',
                 no_review_data: '没有可用的染色体末端检查数据。',
                 unavailable: '不可用',
+                direct: '直连',
+                direct_single: '直连（单分子）',
+                extension: '多轮延伸',
+                tier_multi_molecule: '多分子佐证',
+                tier_single_molecule_best: '单分子最优',
+                view_report: '详情 ↗',
+                search_placeholder: '搜索染色体端或 Read ID...',
                 reason_connected: '已连接',
                 reason_insufficient_read_support: '支持 read 不足',
                 reason_no_eligible_alignment: '无合格比对',
@@ -1864,12 +2386,15 @@ def generate_html_visualization(out_dir: Path, output_path: Path, motif: str = '
         function applyAttributeTranslations(lang) {{
             const langAttr = lang === 'zh' ? 'zh-CN' : 'en';
             document.documentElement.setAttribute('lang', langAttr);
+            document.documentElement.setAttribute('data-lang', lang === 'zh' ? 'zh' : 'en');
             document.querySelectorAll('[data-i18n-en]').forEach((node) => {{
                 const value = node.getAttribute('data-i18n-' + lang);
                 if (value !== null) {{
                     node.innerHTML = value;
                 }}
             }});
+            const searchInput = document.getElementById('extension-search');
+            if (searchInput) searchInput.placeholder = t('search_placeholder');
         }}
 
         function setActiveLanguageButton() {{
@@ -1891,10 +2416,13 @@ def generate_html_visualization(out_dir: Path, output_path: Path, motif: str = '
             }}
             const normalized = String(type).trim().toLowerCase();
             if (normalized === 'direct') {{
-                return 'Direct';
+                return t('direct');
+            }}
+            if (normalized === 'direct (single)' || normalized === 'direct_single_best') {{
+                return t('direct_single');
             }}
             if (normalized === 'extension') {{
-                return 'Extension';
+                return t('extension');
             }}
             if (normalized === 'na' || normalized === 'n/a' || normalized === 'none') {{
                 return 'NA';
@@ -1902,77 +2430,120 @@ def generate_html_visualization(out_dir: Path, output_path: Path, motif: str = '
             return type;
         }}
 
-
         function refreshLanguageSensitiveContent() {{
             populateInitialReviewTable();
             populateNeedExtensionList();
             populateExtensionTable();
             populateFinalReviewTable();
             generateChromosomeTaskTracks();
-            // Update i18n in motif selector options
             try {{
                 const sel = document.getElementById('motif-chr-selector');
                 if (sel) {{
                     const firstOpt = sel.querySelector('option[value="all"]');
                     if (firstOpt) {{
-                        const label = currentLang === 'zh' ? '所有染色体' : 'All Chromosomes';
-                        firstOpt.textContent = label;
+                        firstOpt.textContent = currentLang === 'zh' ? '所有染色体' : 'All Chromosomes';
                     }}
                 }}
             }} catch (e) {{}}
         }}
 
-        function updateLanguage(lang) {{
+        function updateLanguage(lang, persist) {{
             if (!lang) {{
                 return;
             }}
-            if (currentLang === lang) {{
-                applyAttributeTranslations(currentLang);
-                refreshLanguageSensitiveContent();
-                setActiveLanguageButton();
-                return;
+            currentLang = lang === 'zh' ? 'zh' : 'en';
+            if (persist) {{
+                writePref('cgat_report_lang', currentLang);
             }}
-            currentLang = lang;
             applyAttributeTranslations(currentLang);
             refreshLanguageSensitiveContent();
             setActiveLanguageButton();
         }}
 
+        function openMotifPreview(src, label) {{
+            if (!src) return;
+            const dlg = document.getElementById('motif-preview-dialog');
+            const img = document.getElementById('motif-dlg-img');
+            const ttl = document.getElementById('motif-dlg-title');
+            if (dlg && img && typeof dlg.showModal === 'function') {{
+                img.src = src;
+                if (ttl) ttl.textContent = label || 'Motif Plot';
+                dlg.showModal();
+            }}
+        }}
+
         document.addEventListener('DOMContentLoaded', () => {{
             languageButtons = Array.prototype.slice.call(document.querySelectorAll('.language-btn'));
-            if (languageButtons.length) {{
-                languageButtons.forEach((btn) => {{
-                    btn.addEventListener('click', () => {{
-                        const lang = btn.getAttribute('data-lang');
-                        updateLanguage(lang);
-                    }});
+            languageButtons.forEach((btn) => {{
+                btn.addEventListener('click', () => {{
+                    updateLanguage(btn.getAttribute('data-lang'), true);
+                }});
+            }});
+
+            const themeBtn = document.getElementById('themeToggleBtn');
+            if (themeBtn) {{
+                themeBtn.addEventListener('click', () => {{
+                    const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+                    applyTheme(next, true);
                 }});
             }}
-            applyAttributeTranslations(currentLang);
-            refreshLanguageSensitiveContent();
-            setActiveLanguageButton();
 
-            // Initialize motif selector
+            document.querySelectorAll('[data-ext-filter]').forEach((pill) => {{
+                pill.addEventListener('click', () => {{
+                    currentExtFilter = pill.getAttribute('data-ext-filter') || 'all';
+                    document.querySelectorAll('[data-ext-filter]').forEach(p => p.classList.toggle('active', p === pill));
+                    populateExtensionTable();
+                }});
+            }});
+
+            const searchInput = document.getElementById('extension-search');
+            if (searchInput) {{
+                searchInput.addEventListener('input', () => {{
+                    currentExtQuery = (searchInput.value || '').trim().toLowerCase();
+                    populateExtensionTable();
+                }});
+            }}
+
+            const dlg = document.getElementById('motif-preview-dialog');
+            const dlgClose = document.getElementById('motif-dlg-close');
+            if (dlg && dlgClose) {{
+                dlgClose.addEventListener('click', () => dlg.close());
+                dlg.addEventListener('click', (ev) => {{
+                    if (ev.target === dlg) dlg.close();
+                }});
+            }}
+
+            document.addEventListener('click', (ev) => {{
+                const btn = ev.target && ev.target.closest ? ev.target.closest('[data-plot-src]') : null;
+                if (btn) {{
+                    ev.preventDefault();
+                    openMotifPreview(btn.getAttribute('data-plot-src'), btn.getAttribute('data-plot-label'));
+                }}
+            }});
+
+            updateLanguage(currentLang, false);
+
+            // Initialize motif selector backed by inline Base64 data URIs
             const motifSelector = document.getElementById('motif-chr-selector');
             const motifImg = document.getElementById('motif-plot-img');
             if (motifSelector && motifImg) {{
-                // Populate selector options
                 try {{
-                    // Add per-chromosome options
                     (motifChromosomes || []).forEach(chr => {{
-                        const opt = document.createElement('option');
-                        opt.value = chr;
-                        opt.textContent = chr;
-                        motifSelector.appendChild(opt);
+                        if (finalMotifPlots && finalMotifPlots[chr]) {{
+                            const opt = document.createElement('option');
+                            opt.value = chr;
+                            opt.textContent = chr;
+                            motifSelector.appendChild(opt);
+                        }}
                     }});
                 }} catch (e) {{}}
 
                 motifSelector.addEventListener('change', () => {{
                     const val = motifSelector.value;
-                    if (val === 'all') {{
-                        motifImg.src = finalMotifBase + '/all_chromosomes_combined.png';
-                    }} else {{
-                        motifImg.src = finalMotifBase + '/' + val + '_telomere_motif.png';
+                    if (finalMotifPlots && finalMotifPlots[val]) {{
+                        motifImg.src = finalMotifPlots[val];
+                    }} else if (finalMotifPlots && finalMotifPlots.all) {{
+                        motifImg.src = finalMotifPlots.all;
                     }}
                 }});
             }}
@@ -1987,13 +2558,18 @@ def generate_html_visualization(out_dir: Path, output_path: Path, motif: str = '
                 .replaceAll("'", '&#039;');
         }}
 
-        function evidenceLinks(row) {{
+        function evidenceLinks(row, stageLabel) {{
             const links = [];
             if (row.sequence_href) {{
                 links.push(`<a href="${{escapeHtml(row.sequence_href)}}">${{t('sequence')}}</a>`);
             }}
             if (row.plot_href) {{
-                links.push(`<a href="${{escapeHtml(row.plot_href)}}">${{t('motif_plot')}}</a>`);
+                const label = `${{row.chromosome}} (${{stageLabel}})`;
+                if (String(row.plot_href).startsWith('data:image/')) {{
+                    links.push(`<button type="button" class="plot-preview-btn" data-plot-src="${{escapeHtml(row.plot_href)}}" data-plot-label="${{escapeHtml(label)}}">${{t('motif_plot')}}</button>`);
+                }} else {{
+                    links.push(`<a href="${{escapeHtml(row.plot_href)}}" target="_blank" rel="noopener">${{t('motif_plot')}}</a>`);
+                }}
             }}
             return links.length ? links.join(' ') : '-';
         }}
@@ -2013,11 +2589,11 @@ def generate_html_visualization(out_dir: Path, output_path: Path, motif: str = '
                 const selectedClass = row.selected ? 'selected' : 'not-targeted';
                 const selectedLabel = row.selected ? t('yes') : t('no');
                 tr.innerHTML = `
-                    <td>${{escapeHtml(row.chromosome)}}</td>
-                    <td>${{escapeHtml(row.end)}}</td>
-                    <td>${{Number(row.sequence_length || 0).toLocaleString()}} bp</td>
+                    <td class="mono">${{escapeHtml(row.chromosome)}}</td>
+                    <td class="mono">${{escapeHtml(row.end)}}</td>
+                    <td class="num">${{Number(row.sequence_length || 0).toLocaleString()}} bp</td>
                     <td><span class="badge badge-${{selectedClass}}">${{selectedLabel}}</span></td>
-                    <td class="review-evidence">${{evidenceLinks(row)}}</td>
+                    <td class="review-evidence">${{evidenceLinks(row, 'Initial')}}</td>
                 `;
                 tbody.appendChild(tr);
             }});
@@ -2038,15 +2614,19 @@ def generate_html_visualization(out_dir: Path, output_path: Path, motif: str = '
                 const statusClass = status.replaceAll('_', '-');
                 const tr = document.createElement('tr');
                 tr.innerHTML = `
-                    <td>${{escapeHtml(row.chromosome)}}</td>
-                    <td>${{escapeHtml(row.end)}}</td>
-                    <td>${{Number(row.sequence_length || 0).toLocaleString()}} bp</td>
+                    <td class="mono">${{escapeHtml(row.chromosome)}}</td>
+                    <td class="mono">${{escapeHtml(row.end)}}</td>
+                    <td class="num">${{Number(row.sequence_length || 0).toLocaleString()}} bp</td>
                     <td><span class="badge badge-${{statusClass}}">${{t(status)}}</span></td>
-                    <td class="review-evidence">${{evidenceLinks(row)}}</td>
+                    <td class="review-evidence">${{evidenceLinks(row, 'Final')}}</td>
                     <td><span class="badge badge-manual-review">${{t('manual_review')}}</span></td>
                 `;
                 tbody.appendChild(tr);
             }});
+        }}
+
+        function normalizeEndKey(chr, end) {{
+            return `${{chr}}.${{end}}`;
         }}
 
         function generateChromosomeTaskTracks() {{
@@ -2054,24 +2634,64 @@ def generate_html_visualization(out_dir: Path, output_path: Path, motif: str = '
             if (!container) return;
             container.innerHTML = '';
 
+            const extMap = {{}};
+            extensionResults.forEach(r => {{
+                const key = r.chromosome && r.end ? `${{r.chromosome}}.${{String(r.end).toUpperCase()}}` : r.chr_end;
+                extMap[key] = r;
+            }});
+
             const sourceRows = finalReviewRows.length
                 ? finalReviewRows
                 : initialReviewRows.map(row => ({{
                     ...row,
                     extension_status: row.selected ? 'targeted' : 'not_targeted'
                 }}));
-            if (sourceRows.length === 0) {{
-                container.innerHTML = `<div class="empty-state">${{t('no_review_data')}}</div>`;
-                return;
-            }}
 
             const chromosomeEnds = {{}};
             sourceRows.forEach(row => {{
                 if (!chromosomeEnds[row.chromosome]) chromosomeEnds[row.chromosome] = {{}};
                 chromosomeEnds[row.chromosome][row.end] = row.extension_status || 'not_targeted';
             }});
+            extensionResults.forEach(r => {{
+                if (!r.chromosome) return;
+                const endKey = String(r.end || '').toUpperCase();
+                if (endKey !== 'L' && endKey !== 'R') return;
+                if (!chromosomeEnds[r.chromosome]) chromosomeEnds[r.chromosome] = {{}};
+                if (!chromosomeEnds[r.chromosome][endKey]) {{
+                    chromosomeEnds[r.chromosome][endKey] = r.extended ? 'connected' : 'failed';
+                }}
+            }});
 
-            Object.keys(chromosomeEnds).sort().forEach(chromosome => {{
+            const chromNames = Object.keys(chromosomeEnds).sort();
+            if (chromNames.length === 0) {{
+                container.innerHTML = `<div class="empty-state">${{t('no_review_data')}}</div>`;
+                return;
+            }}
+
+            function renderEndPill(chr, side, status) {{
+                const key = normalizeEndKey(chr, side);
+                const ext = extMap[key];
+                const cls = status.replaceAll('_', '-');
+                const sideLabel = side === 'L' ? "5' L" : "3' R";
+                const delta = (ext && typeof ext.net_added_bp === 'number' && ext.net_added_bp > 0)
+                    ? `<span class="end-delta">+${{ext.net_added_bp.toLocaleString()}} bp</span>`
+                    : '';
+                const inner = `
+                    <span class="end-pill-left">
+                        <i class="end-marker ${{cls}}"></i>
+                        <span class="end-side-tag">${{sideLabel}}</span>
+                        <span>${{t(status)}}</span>
+                    </span>
+                    ${{delta}}
+                `;
+                if (ext) {{
+                    const href = `${{ext.chr_end}}.report.html`;
+                    return `<a class="end-pill" href="${{escapeHtml(href)}}" target="_blank" rel="noopener" title="${{escapeHtml(ext.chr_end)}}">${{inner}}</a>`;
+                }}
+                return `<span class="end-pill">${{inner}}</span>`;
+            }}
+
+            chromNames.forEach(chromosome => {{
                 const ends = chromosomeEnds[chromosome];
                 const leftStatus = ends.L || 'not_targeted';
                 const rightStatus = ends.R || 'not_targeted';
@@ -2079,68 +2699,35 @@ def generate_html_visualization(out_dir: Path, output_path: Path, motif: str = '
                 track.className = 'task-track';
                 track.innerHTML = `
                     <div class="task-track-name">${{escapeHtml(chromosome)}}</div>
-                    <div class="task-track-bar">
-                        <i class="end-marker left ${{leftStatus.replaceAll('_', '-')}}" title="L: ${{t(leftStatus)}}"></i>
-                        <i class="end-marker right ${{rightStatus.replaceAll('_', '-')}}" title="R: ${{t(rightStatus)}}"></i>
-                    </div>
+                    ${{renderEndPill(chromosome, 'L', leftStatus)}}
+                    <div class="task-track-bar" aria-hidden="true"></div>
+                    ${{renderEndPill(chromosome, 'R', rightStatus)}}
                 `;
                 container.appendChild(track);
             }});
         }}
 
-        // Populate need extension list
         function populateNeedExtensionList() {{
             const container = document.getElementById('need-extension-list');
+            if (!container) return;
             container.innerHTML = '';
-            
+
             if (needExtensionList.length === 0) {{
                 const msg = document.createElement('p');
-                msg.style.color = '#6c757d';
-                msg.style.fontStyle = 'italic';
+                msg.className = 'muted';
                 msg.textContent = t('no_extension_needed');
                 container.appendChild(msg);
                 return;
             }}
-            
+
             const list = document.createElement('ul');
-            list.style.margin = '0';
-            list.style.padding = '0 0 0 20px';
-            list.style.listStyle = 'none';
-            
+            list.className = 'need-ext-chips';
             needExtensionList.forEach((chrEnd, index) => {{
                 const li = document.createElement('li');
-                li.style.padding = '8px 12px';
-                li.style.marginBottom = '5px';
-                li.style.background = '#fff';
-                li.style.border = '1px solid #dee2e6';
-                li.style.borderRadius = '5px';
-                li.style.display = 'flex';
-                li.style.alignItems = 'center';
-                
-                const badge = document.createElement('span');
-                badge.textContent = (index + 1);
-                badge.style.display = 'inline-block';
-                badge.style.width = '24px';
-                badge.style.height = '24px';
-                badge.style.lineHeight = '24px';
-                badge.style.textAlign = 'center';
-                badge.style.background = 'var(--accent)';
-                badge.style.color = 'white';
-                badge.style.borderRadius = '50%';
-                badge.style.marginRight = '12px';
-                badge.style.fontSize = '0.85em';
-                badge.style.fontWeight = 'bold';
-                
-                const text = document.createElement('span');
-                text.textContent = chrEnd;
-                text.style.color = '#495057';
-                text.style.fontWeight = '500';
-                
-                li.appendChild(badge);
-                li.appendChild(text);
+                li.className = 'need-ext-chip';
+                li.innerHTML = `<b>#${{index + 1}}</b><span>${{escapeHtml(chrEnd)}}</span>`;
                 list.appendChild(li);
             }});
-            
             container.appendChild(list);
         }}
 
@@ -2186,33 +2773,61 @@ def generate_html_visualization(out_dir: Path, output_path: Path, motif: str = '
             `;
         }}
 
-        // Populate extension table
+        function renderSupportTierBadge(row) {{
+            const rawTier = String(row.support_tier || '').trim().toLowerCase();
+            if (rawTier === 'multi_molecule') {{
+                return ` <span class="badge badge-ok">${{t('tier_multi_molecule')}}</span>`;
+            }}
+            if (rawTier === 'single_molecule_best') {{
+                return ` <span class="badge badge-warn">${{t('tier_single_molecule_best')}}</span>`;
+            }}
+            return '';
+        }}
+
         function populateExtensionTable() {{
             const tbody = document.getElementById('extension-tbody');
+            if (!tbody) return;
             tbody.innerHTML = '';
-            
-            if (extensionResults.length === 0) {{
-                tbody.innerHTML = '<tr><td colspan="8" class="empty-state">No extension data available</td></tr>';
+
+            const filtered = extensionResults.filter(row => {{
+                const normType = String(row.connection_type || '').trim().toLowerCase();
+                if (currentExtFilter === 'connected' && !row.extended) return false;
+                if (currentExtFilter === 'failed' && row.extended) return false;
+                if (currentExtFilter === 'direct' && !(row.extended && normType.startsWith('direct'))) return false;
+                if (currentExtFilter === 'extension' && !(row.extended && normType === 'extension')) return false;
+                if (currentExtQuery) {{
+                    const hay = `${{row.chr_end || ''}} ${{row.connected_read || ''}} ${{row.connection_type || ''}}`.toLowerCase();
+                    if (!hay.includes(currentExtQuery)) return false;
+                }}
+                return true;
+            }});
+
+            if (filtered.length === 0) {{
+                tbody.innerHTML = `<tr><td colspan="9" class="empty-state">${{t('no_extension_data')}}</td></tr>`;
                 return;
             }}
-            
-            extensionResults.forEach(row => {{
+
+            filtered.forEach(row => {{
                 const tr = document.createElement('tr');
                 const normalizedType = row.connection_type ? String(row.connection_type).trim().toLowerCase() : 'na';
-                const connTypeBadge = normalizedType === 'direct' ? 'direct' :
+                const connTypeBadge = normalizedType.startsWith('direct') ? 'direct' :
                                       normalizedType === 'extension' ? 'extension' : 'na';
-                const extendedLabel = row.extended ? 'Yes' : 'No';
+                const extendedLabel = row.extended ? t('yes') : t('no');
                 const connectionTypeLabel = getConnectionTypeLabel(row.connection_type);
                 const reportFileName = `${{row.chr_end}}.report.html`;
+                const netDeltaText = (typeof row.net_added_bp === 'number' && Number.isFinite(row.net_added_bp))
+                    ? `+${{row.net_added_bp.toLocaleString()}} bp`
+                    : '-';
                 tr.innerHTML = `
-                    <td>${{escapeHtml(row.chr_end)}}</td>
+                    <td class="mono">${{escapeHtml(row.chr_end)}}</td>
                     <td><span class="badge badge-${{row.extended ? 'yes' : 'no'}}">${{extendedLabel}}</span></td>
-                    <td><span class="badge badge-${{connTypeBadge}}">${{escapeHtml(connectionTypeLabel)}}</span></td>
-                    <td>${{escapeHtml(row.round_num)}}</td>
-                    <td>${{row.extension_length > 0 ? row.extension_length.toLocaleString() + ' bp' : '-'}}</td>
-                    <td style="font-size: 0.85em; color: #6c757d;">${{escapeHtml(row.connected_read)}}</td>
+                    <td><span class="badge badge-${{connTypeBadge}}">${{escapeHtml(connectionTypeLabel)}}</span>${{renderSupportTierBadge(row)}}</td>
+                    <td class="num">${{escapeHtml(row.round_num)}}</td>
+                    <td class="num">${{netDeltaText}}</td>
+                    <td class="num">${{row.extension_length > 0 ? row.extension_length.toLocaleString() + ' bp' : '-'}}</td>
+                    <td class="mono" style="font-size: 0.82rem; color: var(--ink-secondary);">${{escapeHtml(row.connected_read)}}</td>
                     <td>${{renderTargetEvidenceCell(row.target_evidence_summary)}}</td>
-                    <td><a href="${{escapeHtml(reportFileName)}}" target="_blank" rel="noopener" title="View detailed report for ${{escapeHtml(row.chr_end)}}">View</a></td>
+                    <td><a class="artifact-link" href="${{escapeHtml(reportFileName)}}" target="_blank" rel="noopener" title="DEGAP (TelSeeker) Report · ${{escapeHtml(row.chr_end)}}">${{t('view_report')}}</a></td>
                 `;
                 tbody.appendChild(tr);
             }});

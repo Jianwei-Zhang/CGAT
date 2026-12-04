@@ -262,12 +262,20 @@ def summarize_chr_end_evidence(
                 checks.append(("extension", rnum, ev["diagnostics"], ev["evidence_files"].get("diagnostics")))
 
     if not checks:
+        fallback_tier = None
+        if isinstance(tel_result, dict) and isinstance(tel_result.get("result"), dict):
+            res_obj = tel_result["result"]
+            if isinstance(res_obj.get("support_tier"), str) and res_obj["support_tier"].strip():
+                fallback_tier = res_obj["support_tier"].strip()
+            elif isinstance(res_obj.get("connection_info"), dict) and isinstance(res_obj["connection_info"].get("support_tier"), str):
+                fallback_tier = res_obj["connection_info"]["support_tier"].strip()
         return {
             "available": False,
             "source": None,
             "round_num": None,
             "checks_with_diagnostics": 0,
             "reason": None,
+            "support_tier": fallback_tier,
             "pool_records": None,
             "indexed_records": None,
             "distinct_read_ids": None,
@@ -290,12 +298,20 @@ def summarize_chr_end_evidence(
 
     source, rnum, diag, diag_path = chosen
     policy = diag.get("policy") if isinstance(diag.get("policy"), dict) else {}
+    support_tier = diag.get("support_tier") if isinstance(diag.get("support_tier"), str) and diag.get("support_tier").strip() else None
+    if not support_tier and isinstance(tel_result, dict) and isinstance(tel_result.get("result"), dict):
+        res_obj = tel_result["result"]
+        if isinstance(res_obj.get("support_tier"), str) and res_obj["support_tier"].strip():
+            support_tier = res_obj["support_tier"].strip()
+        elif isinstance(res_obj.get("connection_info"), dict) and isinstance(res_obj["connection_info"].get("support_tier"), str):
+            support_tier = res_obj["connection_info"]["support_tier"].strip()
     return {
         "available": True,
         "source": source,
         "round_num": rnum,
         "checks_with_diagnostics": len(checks),
         "reason": diag.get("reason") if isinstance(diag.get("reason"), str) else None,
+        "support_tier": support_tier,
         "pool_records": _opt_int(diag, "pool_records"),
         "indexed_records": _opt_int(diag, "indexed_records"),
         "distinct_read_ids": _opt_int(diag, "distinct_read_ids"),

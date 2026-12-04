@@ -1305,6 +1305,128 @@ def report_css(extra: str = "") -> str:
     return f"{BASE_CSS.strip()}\n\n{extra.strip()}"
 
 
+CGAT_TELSEEKER_THEME_CSS = """
+:root {
+    --surface-app: #f8f7f4;
+    --surface-panel: #ffffff;
+    --surface-header: rgba(255, 255, 255, 0.94);
+    --surface-subtle: #f3f1ec;
+    --surface-muted: #ebe8e0;
+    --surface-hover: #e4e0d6;
+    --border-subtle: #e5e3dc;
+    --border-default: #d3cfc4;
+    --border-strong: #9c9688;
+    --text-primary: #14181f;
+    --text-secondary: #374151;
+    --text-muted: #666d78;
+    --brand: #1d3557;
+    --brand-red: #b91c1c;
+    --accent: #1d3557;
+    --accent-hover: #152843;
+    --gen-closed: #2b7a57;
+    --gen-gap: #b91c1c;
+    --tone-ok-ink: #2b7a57;
+    --tone-ok-bg: #eef7f2;
+    --tone-ok-line: #a7d7be;
+    --tone-warn-ink: #b45309;
+    --tone-warn-bg: #fdf7eb;
+    --tone-warn-line: #e4c37a;
+    --tone-err-ink: #b91c1c;
+    --tone-err-bg: #fdf2f2;
+    --tone-err-line: #e5a4a4;
+}
+
+html[data-theme="dark"] {
+    --surface-app: #0f1216;
+    --surface-panel: #161b22;
+    --surface-header: rgba(22, 27, 34, 0.94);
+    --surface-subtle: #1c222b;
+    --surface-muted: #222a35;
+    --surface-hover: #293340;
+    --border-subtle: #2b333e;
+    --border-default: #394554;
+    --border-strong: #5d6d80;
+    --text-primary: #edf2f7;
+    --text-secondary: #c5d0dc;
+    --text-muted: #8b98a9;
+    --brand: #8ab4e8;
+    --brand-red: #ef6b73;
+    --accent: #8ab4e8;
+    --accent-hover: #adcbf2;
+    --gen-closed: #43b37d;
+    --gen-gap: #ef6b73;
+    --tone-ok-ink: #8dd3ad;
+    --tone-ok-bg: #152920;
+    --tone-ok-line: #2f684c;
+    --tone-warn-ink: #f0c46c;
+    --tone-warn-bg: #2b2214;
+    --tone-warn-line: #80642b;
+    --tone-err-ink: #f4a3a8;
+    --tone-err-bg: #2f191d;
+    --tone-err-line: #843e46;
+}
+
+@media (prefers-color-scheme: dark) {
+    html:not([data-theme="light"]) {
+        --surface-app: #0f1216;
+        --surface-panel: #161b22;
+        --surface-header: rgba(22, 27, 34, 0.94);
+        --surface-subtle: #1c222b;
+        --surface-muted: #222a35;
+        --surface-hover: #293340;
+        --border-subtle: #2b333e;
+        --border-default: #394554;
+        --border-strong: #5d6d80;
+        --text-primary: #edf2f7;
+        --text-secondary: #c5d0dc;
+        --text-muted: #8b98a9;
+        --brand: #8ab4e8;
+        --brand-red: #ef6b73;
+        --accent: #8ab4e8;
+        --accent-hover: #adcbf2;
+        --gen-closed: #43b37d;
+        --gen-gap: #ef6b73;
+        --tone-ok-ink: #8dd3ad;
+        --tone-ok-bg: #152920;
+        --tone-ok-line: #2f684c;
+        --tone-warn-ink: #f0c46c;
+        --tone-warn-bg: #2b2214;
+        --tone-warn-line: #80642b;
+        --tone-err-ink: #f4a3a8;
+        --tone-err-bg: #2f191d;
+        --tone-err-line: #843e46;
+    }
+}
+"""
+
+THEME_TOGGLE_SVG = (
+    '<svg class="ico-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+    'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+    '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>'
+    '<svg class="ico-sun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+    'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+    '<circle cx="12" cy="12" r="4"/>'
+    '<path d="M12 2v2M12 20v2m-7.07-14.93 1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>'
+)
+
+
+def telseeker_report_css(extra: str = "") -> str:
+    """Return CGAT warm-academic theme CSS combined with report-specific rules."""
+    merged = CGAT_TELSEEKER_THEME_CSS.strip()
+    if extra:
+        merged = f"{merged}\n\n{extra.strip()}"
+    return report_css(merged)
+
+
+def theme_toggle_btn_html(btn_id: str = "themeToggleBtn") -> str:
+    """Render CGAT-aligned light/dark theme toggle button."""
+    return (
+        f'<button type="button" class="theme-btn" id="{esc(btn_id)}" data-theme-toggle="1" '
+        'title="Switch theme / 切换深浅色" aria-label="Switch theme">'
+        f"{THEME_TOGGLE_SVG}</button>"
+    )
+
+
 def status_tone(status: str) -> str:
     """Map a machine status string to a restrained semantic tone."""
     normalized = str(status or "").strip().lower()

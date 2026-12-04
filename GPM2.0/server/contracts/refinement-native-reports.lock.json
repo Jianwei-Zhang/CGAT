@@ -1,6 +1,6 @@
 {
   "basis": "The pinned family overview and detail use inline CSS/SVG/JS without an external script.",
-  "degap_revision": "4ed1d1790a2194c065b202acb060cfed7c4b4bda",
+  "degap_revision": "bc8c3fdafff05191775d95148e45b7d7741af74f",
   "inline_data_images": [
     "data:image/svg+xml;charset=US-ASCII,%3Csvg%20width%3D%2214%22%20height%3D%228%22%20viewBox%3D%220%200%2014%208%22%20fill%3D%22none%22%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%3E%3Cpath%20d%3D%22M1%201L7%207L13%201%22%20stroke%3D%22%23495057%22%20stroke-width%3D%222%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22/%3E%3C/svg%3E",
     "data:image/svg+xml;charset=US-ASCII,%3Csvg%20width%3D%2212%22%20height%3D%227%22%20viewBox%3D%220%200%2012%207%22%20fill%3D%22none%22%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%3E%3Cpath%20d%3D%22M1%201L6%206L11%201%22%20stroke%3D%22%23334155%22%20stroke-width%3D%221.6%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22/%3E%3C/svg%3E"
@@ -27,6 +27,6 @@
     "FamilyReportStyle.py": "84b0282eadc486e5bdb6ccfc1acbd8c01dc05860ebf05c40aa1b852bd76b8fde",
     "FamilyResult.py": "a6da7eab9b21369422c5cb953fca06221eb3f950720e7fc8a1f2fdb3f3b476a9",
     "JunctionReport.py": "b80d1afc4d016a1d7769a5542e9082df11affd94e49372ea325f6df6330ea296",
-    "ReportStyle.py": "a2966a0361a14b2a2e965a8e5ff70726206af9f1ffe8c4841b49c5e685c06109"
+    "ReportStyle.py": "ab056c074f5907becbfae605eed21822627d5328d18cbd83727b35bfb4d2a377"
   }
 }

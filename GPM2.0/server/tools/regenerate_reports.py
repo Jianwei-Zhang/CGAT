@@ -15,10 +15,13 @@ from refinement_commit import current_publication
 from render_refinement_report import render_tool_pages, render_failure
 from render_overview_report import render_overview
 from render_server_report import render as render_lgz
+from render_telomere_report import render_zero_gap_degap_report
 from report_inventory import physical, obj
 from report_overview_data import build_overview_view_model, BATCH
 from report_privacy import hide_paths, private_reads, public_inputs, recipe_paths
 from run_orchestration import sha256_file
+from telomere_native_reports import build_telomere_native_views
+from telomere_report import re_render_batch as re_render_telomere_batch
 from workspace_layout import WorkspaceLayout, TOOL_DIRECTORIES, relative_path
 
 
@@ -147,6 +150,117 @@ def copy_tool(layout, tool, source, dest, private):
         put(dest / relative_path(name), html)
 
 
+def copy_zero_gap_degap(layout, vm, dest, private):
+    """Materialize a clean DEGAP (GapFiller) report when input q3 already has 0 internal gaps."""
+    root = layout.root
+    if (dest / "02_refinement/01_degap").exists():
+        return
+    src = physical(root, "06_report/02_refinement/degap")
+    job_file = src / "job.json" if src.is_dir() else None
+    if not job_file or not job_file.is_file():
+        return
+    job_data = hide_paths(obj(root, "06_report/02_refinement/degap/job.json"), private)
+    if job_data.get("status") != "no_remaining_gaps":
+        return
+    dst = dest / "02_refinement/degap"
+    dump(dst / "job.json", job_data)
+    sb_rel = "06_report/02_refinement/degap/source-batch.json"
+    if physical(root, sb_rel).is_file():
+        dump(dst / "source-batch.json", hide_paths(obj(root, sb_rel), private))
+    ws_name = (vm.get("meta") or {}).get("workspace_name") or ""
+    put(dst / "report.html", render_zero_gap_degap_report(job_data, workspace_name=ws_name, include_overview_link=True))
+    dump(
+        dst / "manifest.json",
+        {
+            "schema": "cgat.detached-zero-gap-tool-report.v1",
+            "tool": "degap",
+            "files": {
+                f.relative_to(dst).as_posix(): sha256_file(f)
+                for f in sorted(dst.rglob("*"))
+                if f.is_file() and f.name != "manifest.json"
+            },
+        },
+    )
+    for t in (vm.get("refinement_summary") or {}).get("tools") or []:
+        if t.get("tool") == "degap" and not t.get("degap_global_href"):
+            t["degap_global_href"] = "02_refinement/degap/report.html"
+
+
+def copy_telomere(layout, vm, dest, private):
+    """Copy, redact, and re-render 04_telomere/<batch> reports with the current CGAT renderer."""
+    root = layout.root
+    tel_root = physical(root, "06_report/04_telomere")
+    if not tel_root.is_dir():
+        return
+    for folder in sorted(tel_root.iterdir()):
+        if not folder.is_dir() or not BATCH.fullmatch(folder.name):
+            continue
+        batch = folder.name
+        comp_rel = f"06_report/04_telomere/{batch}/comparison.json"
+        if not physical(root, comp_rel).is_file():
+            continue
+        comp_data = hide_paths(obj(root, comp_rel), private)
+        if comp_data.get("batch") != batch:
+            raise ValueError("telomere comparison batch identity mismatch")
+        dst_batch = dest / "04_telomere" / batch
+        dump(dst_batch / "comparison.json", comp_data)
+
+        tsv_rel = f"06_report/04_telomere/{batch}/telomere_comparison.tsv"
+        tsv_src = physical(root, tsv_rel)
+        if tsv_src.is_file():
+            raw_tsv = tsv_src.read_text(encoding="utf-8")
+            for secret in private:
+                raw_tsv = raw_tsv.replace(secret, "[private reads]")
+            put(dst_batch / "telomere_comparison.tsv", raw_tsv)
+
+        for extra_file in sorted(folder.glob("*.json")):
+            if extra_file.name in ("comparison.json", "manifest.json"):
+                continue
+            e_rel = f"06_report/04_telomere/{batch}/{extra_file.name}"
+            dump(dst_batch / extra_file.name, hide_paths(obj(root, e_rel), private))
+
+        # Copy or build DEGAP (TelSeeker) native visualization if available
+        src_nv = folder / "degap" / "native_visualization"
+        dst_degap = dst_batch / "degap"
+        if src_nv.is_dir() and (src_nv / "manifest.json").is_file():
+            nv_dst = dst_degap / "native_visualization"
+            for p in sorted(src_nv.rglob("*")):
+                if not p.is_file() or p.name == "manifest.json":
+                    continue
+                rel_p = p.relative_to(src_nv).as_posix()
+                out_p = nv_dst / rel_p
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                raw_b = p.read_bytes()
+                for secret in private:
+                    raw_b = raw_b.replace(secret.encode("utf-8"), b"[private reads]")
+                out_p.write_bytes(raw_b)
+            orig_nv_m = obj(root, f"06_report/04_telomere/{batch}/degap/native_visualization/manifest.json")
+            orig_nv_m["files"] = {
+                "native_visualization/" + f.relative_to(nv_dst).as_posix(): sha256_file(f)
+                for f in sorted(nv_dst.rglob("*"))
+                if f.is_file() and f.name != "manifest.json"
+            }
+            dump(nv_dst / "manifest.json", hide_paths(orig_nv_m, private))
+        else:
+            parent_id = str((comp_data.get("parent") or {}).get("parent_id") or "")
+            degap_rec = (comp_data.get("tools") or {}).get("degap") or {}
+            attempt = degap_rec.get("attempt")
+            if parent_id and isinstance(attempt, str) and re.fullmatch(r"[0-9a-f]{32}", attempt):
+                cand_rel = f"04_refinement/automatic/telomere/{parent_id}/degap/02_jobs/{attempt}/native"
+                try:
+                    cand_dir = physical(root, cand_rel)
+                except (OSError, ValueError):
+                    cand_dir = None
+                if cand_dir and cand_dir.is_dir():
+                    dst_degap.mkdir(parents=True, exist_ok=True)
+                    build_telomere_native_views(cand_dir, dst_degap, private)
+
+        re_render_telomere_batch(dst_batch, include_overview_link=True)
+        if vm.get("telomere_batch") == batch or not vm.get("telomere_batch"):
+            if vm.get("telomere_batch") == batch:
+                vm["telomere_summary"] = comp_data
+
+
 def detach(vm, destination):
     """Only hyperlink pages actually present in the detached tree."""
 
@@ -266,6 +380,8 @@ def regenerate(root, output, *, recover_gap_positions=False):
             )
             b["report_href"] = f"manual/{bid}/report.html"
             entries.append(dict(summary=summary, links={"Batch report / 批次报告": b["report_href"]}))
+        copy_zero_gap_degap(layout, vm, dest, private)
+        copy_telomere(layout, vm, dest, private)
         detach(vm, dest)
         html = render_overview(vm)
         if entries:

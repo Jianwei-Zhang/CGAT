@@ -219,7 +219,26 @@ def run(layout, lock, request, threads, *, integrated=True):
             raise
         code = int(any(r["status"] == "failed" for r in tools.values()))
         report = temp / "report"
-        write(report, batch, lineage, counts, tools, all_rows)
+        native_dirs = {}
+        for stored_tool in request["selected"]:
+            c_tool = canonical_tool(stored_tool)
+            if c_tool == "degap" and tools.get("degap", {}).get("attempt"):
+                cand_native = layout.path(
+                    f"04_refinement/automatic/telomere/{base}/degap/02_jobs/{tools['degap']['attempt']}/native"
+                )
+                if cand_native.is_dir():
+                    native_dirs["degap"] = cand_native
+        private_reads_list = [f for grp in request["groups"].values() for f in grp]
+        comparison_payload = write(
+            report,
+            batch,
+            lineage,
+            counts,
+            tools,
+            all_rows,
+            native_dirs=native_dirs,
+            private_paths=private_reads_list,
+        )
         if "backbone_entry" in lineage:
             from backbone_comparison import measure
             from backbone_entry import entry
@@ -334,13 +353,15 @@ def run(layout, lock, request, threads, *, integrated=True):
         if not current_completion(layout):
             raise ValueError("cannot attach telomere report to unowned overview")
         staged = temp / "overview"
-        from telomere_report import strip_block
+        from telomere_report import TAG, extract_batch
 
-        html = overview.read_text()
-        expected_prior = overlay(html, state["batch"]) if state else strip_block(html)
-        if html != expected_prior:
+        html = overview.read_text(encoding="utf-8")
+        if state:
+            if extract_batch(html) != state["batch"]:
+                raise ValueError("unowned/modified prior telomere overview block")
+        elif TAG in html:
             raise ValueError("unowned/modified prior telomere overview block")
-        staged.write_text(overlay(html, batch))
+        staged.write_text(overlay(html, batch, comparison_payload), encoding="utf-8")
         if automatic_overview_digest(staged) != automatic_overview_digest(overview):
             raise ValueError("telomere block changed gap overview")
         tx.add("06_report/report.html", staged, identity(overview))
