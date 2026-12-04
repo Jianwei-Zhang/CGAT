@@ -49,7 +49,7 @@ class TelSeeker:
             kparameters: List of 2-3 k-mer parameters
                 [0] kmer_size: K-mer size (default: 41)
                 [1] kmer_num: Number of k-mers (default: 20)
-                [2] kmer_filter: Enable k-mer filtering (default: False)
+                [2] kmer_filter: Enable k-mer filtering (default: True)
         """
         print(f"\n{'='*80}")
         print(f"TelSeeker Initialization")
@@ -131,7 +131,7 @@ class TelSeeker:
         # Parse k-mer parameters
         self.kmer_size = kparameters[0]
         self.kmer_num = kparameters[1]
-        self.kmer_filter = kparameters[2] if len(kparameters) >= 3 else False
+        self.kmer_filter = kparameters[2] if len(kparameters) >= 3 else True
         
         # Validate parameters
         self._validate_parameters()
@@ -675,9 +675,8 @@ class TelSeeker:
             '--motif', str(self.motif),
         ]
 
-        # Add kmer_filter flag if enabled
-        if self.kmer_filter:
-            cmd.append('--kmer_filter')
+        # Forward explicit kmer_filter state so TelSeekerPart2 honors --no-kmer-filter
+        cmd.append('--kmer_filter' if self.kmer_filter else '--no-kmer-filter')
 
         # Add max_rounds parameter (unified with gapfiller and ctglinker)
         if hasattr(self, 'MaximumExtensionRound') and self.MaximumExtensionRound is not None:

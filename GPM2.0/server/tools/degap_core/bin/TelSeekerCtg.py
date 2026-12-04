@@ -148,7 +148,7 @@ class TelSeekerCtg:
 
         self.kmer_size = kparameters[0]
         self.kmer_num = kparameters[1]
-        self.kmer_filter = kparameters[2] if len(kparameters) >= 3 else False
+        self.kmer_filter = kparameters[2] if len(kparameters) >= 3 else True
 
         self.input_dir = self.out / "telseeker_ctg.input"
         self.jobs_dir = self.out / "telseeker_ctg.jobs"

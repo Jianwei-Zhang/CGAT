@@ -114,10 +114,19 @@ def parse_arguments():
         help='Path(s) to original ONT reads file(s) (FASTQ/FA, multiple files supported)'
     )
 
-    parser.add_argument(
+    kmer_switch = parser.add_mutually_exclusive_group()
+    kmer_switch.add_argument(
         '--kmer_filter',
+        dest='kmer_filter',
         action='store_true',
-        help='Enable k-mer filtering to reduce reads before alignment (default: disabled)'
+        default=True,
+        help='Enable k-mer filtering to reduce reads before alignment (default: enabled)'
+    )
+    kmer_switch.add_argument(
+        '--no-kmer-filter',
+        dest='kmer_filter',
+        action='store_false',
+        help='Disable candidate-read k-mer filtering'
     )
 
     parser.add_argument(
@@ -1018,7 +1027,7 @@ class TelomereExtender:
                  kmer_num: int, kmer_size: int, threads: int, edge: int,
                  max_rounds: int = 30, max_extension_length: int = 1000000,
                  original_hifi: Optional[str] = None, original_ont: Optional[str] = None,
-                 kmer_filter: bool = False, motif: Optional[str] = None,
+                 kmer_filter: bool = True, motif: Optional[str] = None,
                  terminal_telomere_min_bp: int = 500):
         self.chr_end = chr_end
         self.work_path = work_path
@@ -1339,7 +1348,7 @@ def prepare_base_object(chr_end: str, work_path: Path, out_dir: Path,
                         edge: int, max_extension_length: int = 1000000,
                         original_hifi: Optional[str] = None,
                         original_ont: Optional[str] = None,
-                        kmer_filter: bool = False):
+                        kmer_filter: bool = True):
     """
     Prepare base object for GapFillerClass.
 
@@ -1356,7 +1365,7 @@ def prepare_base_object(chr_end: str, work_path: Path, out_dir: Path,
         max_extension_length: Maximum extension length
         original_hifi: Path to original HiFi reads file
         original_ont: Path to original ONT reads file
-        kmer_filter: Enable k-mer filtering (default: False)
+        kmer_filter: Enable k-mer filtering (default: True)
 
     Returns:
         base object with all required attributes
@@ -1623,7 +1632,7 @@ def extend_single_chr_end(chr_end: str, work_path: Path, out_dir: Path,
                           max_rounds: int = 30, max_extension_length: int = 1000000,
                           original_hifi: Optional[str] = None,
                           original_ont: Optional[str] = None,
-                          kmer_filter: bool = False,
+                          kmer_filter: bool = True,
                           motif: Optional[str] = None,
                           terminal_telomere_min_bp: int = 500) -> Dict:
     """
@@ -1805,7 +1814,7 @@ class ParallelExtensionManager:
                  max_workers: int = 4, max_rounds: int = 30, max_extension_length: int = 1000000,
                  original_hifi: Optional[str] = None,
                  original_ont: Optional[str] = None,
-                 kmer_filter: bool = False,
+                 kmer_filter: bool = True,
                  motif: Optional[str] = None,
                  terminal_telomere_min_bp: int = 500, total_cpus=None):
         self.chr_ends = chr_ends

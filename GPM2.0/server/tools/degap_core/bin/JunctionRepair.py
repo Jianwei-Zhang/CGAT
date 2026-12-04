@@ -53,7 +53,8 @@ def operations(cs):
             yield "D", len(text), 0, text, ""
 
 
-def paf_records(path):
+def paf_records(path, *, window=None):
+    win_lo, win_hi = window if window is not None else (None, None)
     with open(path) as stream:
         for line in stream:
             if not line.strip():
@@ -61,13 +62,15 @@ def paf_records(path):
             row = line.rstrip().split("\t")
             if len(row) < 12:
                 raise ValueError("Malformed junction PAF")
-            tags = {item.split(":", 2)[0]: item.split(":", 2)[2]
-                    for item in row[12:] if item.count(":") >= 2}
             qlen, qs, qe = map(int, row[1:4])
             tlen, ts, te, matches, block, mapq = map(int, row[6:12])
             if not (0 <= qs < qe <= qlen and 0 <= ts < te <= tlen and
                     0 <= matches <= block and row[4] in ("+", "-")):
                 raise ValueError("Inconsistent junction PAF coordinates")
+            if win_lo is not None and (te < win_lo or ts > win_hi):
+                continue
+            tags = {item.split(":", 2)[0]: item.split(":", 2)[2]
+                    for item in row[12:] if item.count(":") >= 2}
             cs = tags.get("cs")
             if not cs:
                 raise ValueError("Junction PAF lacks its required cs alignment")
@@ -78,6 +81,22 @@ def paf_records(path):
                    "strand": row[4], "target": row[5], "tlen": tlen, "ts": ts, "te": te,
                    "mapq": mapq, "identity": matches / block if block else 0,
                    "primary": tags.get("tp", "P") == "P", "ops": ops}
+
+
+def _extract_fasta_subset(source, destination, keep_ids):
+    written = 0
+    keep = False
+    with open(source) as src, open(destination, "w") as dst:
+        for line in src:
+            if line.startswith(">"):
+                header = line[1:].strip().split(None, 1)
+                keep = bool(header and header[0] in keep_ids)
+                if keep:
+                    written += 1
+                    dst.write(line)
+            elif keep:
+                dst.write(line)
+    return written
 
 
 def query_boundary(record, position, *, after=False):
@@ -394,14 +413,84 @@ class BoundaryVerifier:
                 base._junction_source_hashes = cache
                 self.sources.append((platform, str(Path(path).resolve()), cache[path]))
 
+    WINDOW_SCREEN_THRESHOLD_BYTES = 4 * 1024 * 1024
+    WINDOW_SCREEN_PAD_BP = 50000
+
     def _verify_tandem_seam(self, root, draft, cut, probes):
         path = root / "tandem-seam.fa"
         path.write_text(">draft\n" + draft + "\n")
+        lo = cut - 5000
+        hi = cut + 5000
+        for offset, _ in probes or ():
+            lo = min(lo, cut + offset - 100)
+            hi = max(hi, cut + offset + 131)
+        window = (max(0, lo), min(len(draft), hi))
         rows = []
         for platform, reads, checksum in self.sources:
-            paf = self._align(root, "tandem-seam-" + platform, path, reads, "map-" + platform, checksum)
-            rows.extend((platform, r) for r in paf_records(paf))
+            paf = self._align_window(root, "tandem-seam-" + platform, path, reads, "map-" + platform, window, checksum)
+            rows.extend((platform, r) for r in paf_records(paf, window=window))
         return exact_seam_witnesses(draft, rows, cut, excluded=self.assembly_reads, probes=probes)
+
+    def _align_window(self, root, name, reference, queries, preset, window, source_hash=None):
+        if Path(queries).stat().st_size <= self.WINDOW_SCREEN_THRESHOLD_BYTES:
+            return self._align(root, name, reference, queries, preset, source_hash)
+        if not self.tool:
+            raise FileNotFoundError("minimap2 is required for checked junction boundaries")
+        path, receipt = root/(name+".paf"), root/(name+".json")
+        threads = str(getattr(self.base, "thread", 1))
+        screen_lo = max(0, int(window[0]) - self.WINDOW_SCREEN_PAD_BP)
+        screen_hi = int(window[1]) + self.WINDOW_SCREEN_PAD_BP
+        screen_cmd = [self.tool, "-x", preset, "--secondary=no", "-t", threads, str(reference), str(queries)]
+        exact_flags = [self.tool, "-x", preset, "-c", "--cs=long", "--secondary=no", "-t", threads]
+        from FamilyTools import content_hash
+        current_source = content_hash(queries)
+        if source_hash and current_source != source_hash:
+            raise ValueError("Original reads changed during junction validation")
+        identity = fingerprint(["window-v1", screen_cmd, exact_flags, digest(reference), current_source,
+                                self.tool_hash, [screen_lo, screen_hi]])
+        if receipt.exists():
+            saved = read_json(receipt)
+            if saved != {"identity": identity, "sha256": digest(path)}:
+                raise ValueError("Completed junction alignment changed")
+            return path
+        screen_err = root/(name+".screen.stderr.log")
+        keep_ids = set()
+        with screen_err.open("wb") as errors, subprocess.Popen(
+            screen_cmd, stdout=subprocess.PIPE, stderr=errors, text=True
+        ) as proc:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                if not line.strip():
+                    continue
+                row = line.split("\t", 9)
+                if len(row) < 9:
+                    raise ValueError("Malformed junction screen PAF")
+                ts, te = int(row[7]), int(row[8])
+                if te >= screen_lo and ts <= screen_hi:
+                    keep_ids.add(row[0])
+            rc = proc.wait()
+        if rc != 0 or "[ERROR]" in screen_err.read_text(errors="replace"):
+            raise RuntimeError("minimap2 reported a junction alignment error")
+        pending = path.with_suffix(".paf.pending")
+        candidates = root/(name+".candidates.fa.pending")
+        try:
+            if not keep_ids:
+                pending.write_text("")
+            else:
+                _extract_fasta_subset(queries, candidates, keep_ids)
+                exact_cmd = exact_flags + [str(reference), str(candidates)]
+                with pending.open("wb") as output, (root/(name+".stderr.log")).open("wb") as errors:
+                    subprocess.run(exact_cmd, stdout=output, stderr=errors, check=True)
+                if "[ERROR]" in (root/(name+".stderr.log")).read_text(errors="replace"):
+                    raise RuntimeError("minimap2 reported a junction alignment error")
+            for _ in paf_records(pending):
+                pass
+            pending.replace(path)
+            atomic_json(receipt, {"identity": identity, "sha256": digest(path)})
+            return path
+        finally:
+            if candidates.exists():
+                candidates.unlink()
 
     def _align(self, root, name, reference, queries, preset, source_hash=None):
         if not self.tool:
@@ -425,7 +514,8 @@ class BoundaryVerifier:
         if "[ERROR]" in (root/(name+".stderr.log")).read_text(errors="replace"):
             raise RuntimeError("minimap2 reported a junction alignment error")
         # Validate before publishing a completion receipt. Empty PAF is valid absence of evidence.
-        list(paf_records(pending))
+        for _ in paf_records(pending):
+            pass
         pending.replace(path)
         atomic_json(receipt, {"identity": identity, "sha256": digest(path)})
         return path
@@ -580,10 +670,24 @@ class BoundaryVerifier:
             if self.sources and (requires_seam or preserve or projected or any(len(original[side]) >= self.policy["repair_window"]+self.policy["anchor"] for side in ("L", "R"))):
                 reference = root/"protected.fa"
                 reference.write_text(">protected\n"+protected+"\n")
+                margin = self.policy["repair_window"] + self.policy["anchor"] + 5000
+                win_lo = len(original["L"]) - margin
+                win_hi = len(original["L"]) + len(gap) + margin
+                tcuts = (candidate.evidence or {}).get("tandem_cuts") or ()
+                tprobes = (candidate.evidence or {}).get("seam_probes") or ()
+                if tcuts:
+                    tcut_proj = len(original["L"]) + (tcuts[0] - left_cut)
+                    win_lo = min(win_lo, tcut_proj - 5000)
+                    win_hi = max(win_hi, tcut_proj + 5000)
+                    for offset, _ in tprobes:
+                        win_lo = min(win_lo, tcut_proj + offset - 100)
+                        win_hi = max(win_hi, tcut_proj + offset + 131)
+                support_window = (max(0, win_lo), min(len(protected), win_hi))
                 for platform, path, checksum in self.sources:
-                    paf = self._align(root, "support-"+platform, reference, path,
-                                      "map-hifi" if platform == "hifi" else "map-ont", checksum)
-                    support_records.extend((platform, r) for r in paf_records(paf))
+                    paf = self._align_window(root, "support-"+platform, reference, path,
+                                             "map-hifi" if platform == "hifi" else "map-ont",
+                                             support_window, checksum)
+                    support_records.extend((platform, r) for r in paf_records(paf, window=support_window))
             if preserve or projected or (candidate.evidence or {}).get("tandem_cuts"):
                 support_records = [
                     (p, r) for p, r in support_records if r["name"] not in self.assembly_reads

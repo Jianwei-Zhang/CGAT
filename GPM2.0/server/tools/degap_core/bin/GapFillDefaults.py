@@ -31,7 +31,7 @@ def add_options(limits, filtering, *, gapfill=None):
                         help='Shared cumulative extension budget in bp; last completed attempt may cross it (GapFiller default: 500000)')
     switches = filtering.add_mutually_exclusive_group()
     switches.add_argument('--kmer_filter', action='store_true', default=argparse.SUPPRESS,
-                          help='Filter candidate reads by k-mers (on by default in GapFiller)')
+                          help='Filter candidate reads by k-mers (on by default in all modes)')
     switches.add_argument('--no-kmer-filter', dest='kmer_filter', action='store_false', default=argparse.SUPPRESS,
                           help='Disable candidate-read k-mer filtering')
     if gapfill is not None:
@@ -40,7 +40,7 @@ def add_options(limits, filtering, *, gapfill=None):
 
 def defaults(gapfill):
     return {ROUNDS: DEFAULT_ROUNDS if gapfill else None,
-            LENGTH: DEFAULT_LENGTH if gapfill else None, 'kmer_filter': gapfill}
+            LENGTH: DEFAULT_LENGTH if gapfill else None, 'kmer_filter': True}
 
 
 def resolve_defaults(args, *, gapfill):

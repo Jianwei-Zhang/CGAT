@@ -93,9 +93,9 @@ class CtgLinker(object):
 			# Standard format: [kmer_size, kmer_num, kmer_filter]
 			self.kmer_size, self.kmer_num, self.kmer_filter = kparameters
 		elif len(kparameters) == 2:
-			# Legacy format: [kmer_size, kmer_num] (kmer_filter defaults to False)
+			# Legacy format: [kmer_size, kmer_num] (kmer_filter defaults to True)
 			self.kmer_size, self.kmer_num = kparameters
-			self.kmer_filter = False
+			self.kmer_filter = True
 		else:
 			raise ValueError(f"Unsupported kparameters length: {len(kparameters)}. Expected 2 or 3 parameters.")
 

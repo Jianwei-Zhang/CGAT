@@ -17,6 +17,9 @@ MAX_NEGATIVE_GAP_OVERLAP = 25000
 REPEAT_BOUNDARY_BP = 1000
 REPEAT_TOP_KMER_FRAC = 0.60
 REPEAT_COSINE_FLOOR = 0.85
+# Cap minimap2 mid_occ on short (50 kb) wings so pure-satellite flanks cannot
+# escalate quantile(1-f) to the default 500 ceiling and livelock chaining.
+WING_MINIMIZER_BOUNDS = "40,50"
 
 
 def homologous_overlap(left_seq, right_seq, *, k=21, min_identity=0.94, min_span_frac=0.80):
@@ -540,7 +543,7 @@ def scan(pool, wings, platform, edge, budget, threads, work, *, baseline=None, a
             screen_paf = tmp_dir / f"screen_{side}.paf"
             with screen_paf.open("w") as out:
                 subprocess.run(
-                    ["minimap2", "-x", preset, "-t", str(threads), str(targets[side]), str(pool)],
+                    ["minimap2", "-x", preset, "-U", WING_MINIMIZER_BOUNDS, "-t", str(threads), str(targets[side]), str(pool)],
                     stdout=out,
                     check=True,
                 )
@@ -607,7 +610,7 @@ def scan(pool, wings, platform, edge, budget, threads, work, *, baseline=None, a
                 paf = tmp_dir / f"align_{p2}_{side}.paf"
                 with paf.open("w") as out:
                     subprocess.run(
-                        ["minimap2", "-x", p2, "-c", "--eqx", "-t", str(threads), str(targets[side]), str(subset)],
+                        ["minimap2", "-x", p2, "-U", WING_MINIMIZER_BOUNDS, "-c", "--eqx", "-t", str(threads), str(targets[side]), str(subset)],
                         stdout=out,
                         check=True,
                     )
@@ -698,7 +701,7 @@ def scan(pool, wings, platform, edge, budget, threads, work, *, baseline=None, a
             hor_paf = tmp_dir / f"align_10k_{missing_side}.paf"
             with hor_paf.open("w") as out:
                 subprocess.run(
-                    ["minimap2", "-x", "asm20", "-c", "--eqx", "-t", str(threads), str(hor_target), str(hor_sub)],
+                    ["minimap2", "-x", "asm20", "-U", WING_MINIMIZER_BOUNDS, "-c", "--eqx", "-t", str(threads), str(hor_target), str(hor_sub)],
                     stdout=out,
                     check=True,
                 )
@@ -1235,6 +1238,8 @@ def polish(seed, group, local, threads, work, rejected=()):
                     "minimap2",
                     "-x",
                     "map-ont",
+                    "-U",
+                    WING_MINIMIZER_BOUNDS,
                     "-t",
                     str(threads),
                     str(ref),
@@ -1269,6 +1274,8 @@ def polish(seed, group, local, threads, work, rejected=()):
                     "minimap2",
                     "-x",
                     "map-ont",
+                    "-U",
+                    WING_MINIMIZER_BOUNDS,
                     "-c",
                     "--eqx",
                     "-t",
@@ -1450,7 +1457,7 @@ def _recruit_polishing_pointers(pools, drafts, exclude_ids_by_gap, threads, work
             paf = tmp_dir / f"polish_{platform}.paf"
             with paf.open("w") as out:
                 subprocess.run(
-                    ["minimap2", "-x", preset, "-t", str(threads), str(ref), str(pool)],
+                    ["minimap2", "-x", preset, "-U", WING_MINIMIZER_BOUNDS, "-t", str(threads), str(ref), str(pool)],
                     stdout=out,
                     check=True,
                 )
