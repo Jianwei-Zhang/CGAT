@@ -183,7 +183,7 @@
         "tools/lgz_core/memory_scope.py": "685e0b425db1f133b884e7177697c3ca1ee321cd30da1ff00ff0bc031127184c",
         "tools/lgz_core/mummer.py": "2842f82bdeda49ad1a6c09425d873dbc22c33bf89fd33f51fe1ba3815277a403",
         "tools/lgz_core/mummer_attempt.py": "8c6ba0a08fb1cb5d66236dec47a9ca8d2653780769dd144ff7a0b21581085128",
-        "tools/lgz_core/mummer_controller.py": "f4e7e8fc1aa3c8f8e5d3fc66b7ad78a7a4f597df3f4d16bd0aec9c80a5a7e7e9",
+        "tools/lgz_core/mummer_controller.py": "6c712e5fdf7ba260f0997ccab821cdfcd943bfe3d4d9e7474fc77ce6f92842e5",
         "tools/lgz_core/mummer_lease.py": "153c0e1de6ea22d3b49491e3b4bea1726de8a8d85c4156fa08aef5c3c9c8474a",
         "tools/lgz_core/mummer_policy.py": "affb3c0df042357c50379756a3b2e720da2c3ad5b46459a60095bde03b88e01d",
         "tools/lgz_core/mummer_rss.py": "4157cde750d70fbd710a7e7fa31a849931bdc8137392480e9c7881120b81fdf8",

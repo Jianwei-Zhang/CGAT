@@ -11,7 +11,7 @@ from queue import Empty, Queue
 import time
 
 from . import job_headroom, mummer_attempt, mummer_rss
-from .mummer_policy import G, Policy, Task
+from .mummer_policy import G, GIANT, Policy, Task
 
 log = logging.getLogger(__name__)
 shadow_task = ContextVar("shadow_mummer_task", default=None)
@@ -75,6 +75,7 @@ class Controller:
         self.wake = Event()
         self.failure = None
         self.loss = False
+        self.transient_misses = 0
         self.victim = None
         self.release_at = 0
         self.relief = None
@@ -174,6 +175,18 @@ class Controller:
         except Exception:
             grant = (None, "unavailable", None)
         with self.lock:
+            old_room, old_source, old_limit = self.grant
+            if (
+                old_source == "donau"
+                and old_limit
+                and grant[1] in ("scheduler_unavailable", "unavailable")
+                and grant[2] is None
+            ):
+                # Preserve immutable verified Donau allocation across transient
+                # scheduler CLI timeouts while dropping the stale headroom bound.
+                self.grant = (None, "donau", old_limit)
+                self.grant_busy = False
+                return
             self.grant, self.grant_at, self.grant_busy = grant, at, False
 
     def _epoch(self):
@@ -184,8 +197,13 @@ class Controller:
                 Thread(target=self._refresh_grant, daemon=True).start()
             groups = [(a, a.group, a.serial) for a in self.active.values() if a.group is not None]
 
+        reasons = []
+
         def read():
-            s = job_headroom.fast_job_sample(grant)
+            try:
+                s = job_headroom.fast_job_sample(grant, on_unavailable=reasons.append)
+            except TypeError:
+                s = job_headroom.fast_job_sample(grant)
             if not s:
                 return None
             def child_memory(group):
@@ -198,20 +216,44 @@ class Controller:
 
             return s, [(a, g, i, child_memory(g)) for a, g, i in groups]
 
-        snapshot = bounded_read(read) if time.monotonic() - at <= 36 else None
+        grant_age = time.monotonic() - at
+        snapshot = bounded_read(read) if grant_age <= 90 else None
         s, readings = snapshot or (None, [])
         now = time.monotonic()
         with self.lock:
+            if not s:
+                reason = (
+                    f"grant_stale={grant_age:.1f}s"
+                    if grant_age > 90
+                    else (reasons[-1] if reasons else "bounded_read_timeout")
+                )
+                self.transient_misses += 1
+                if grant_age <= 90 and self.transient_misses < 3:
+                    return
+                self.loss = True
+                print(
+                    f"LGZ MUMmer: fast capability lost ({reason}); drain to legacy",
+                    flush=True,
+                )
+                return
             if (
-                not s
-                or now - s.at > 4
+                now - s.at > 4
                 or type(s) is not type(self.sample)
                 or s.membership != self.sample.membership
                 or s.limit != self.sample.limit
             ):
+                reason = (
+                    f"sample_stale={now - s.at:.1f}s"
+                    if now - s.at > 4
+                    else "meter_identity_changed"
+                )
                 self.loss = True
-                print("LGZ MUMmer: fast capability lost; drain to legacy", flush=True)
+                print(
+                    f"LGZ MUMmer: fast capability lost ({reason}); drain to legacy",
+                    flush=True,
+                )
                 return
+            self.transient_misses = 0
             self.sample = s
             for a, g, i, r in readings:
                 if a.group != g or a.serial != i:
@@ -371,8 +413,24 @@ class Controller:
             return
         io = sum(a.io_budget for a in self.active.values())
         readers = sum(bool(a.io_budget) for a in self.active.values())
+        rows = self._rows()
         aged = next(
-            (w for w in self.pending if w.task.size >= self.policy.tail and now - w.queued > 300), None
+            (
+                w
+                for w in self.pending
+                if w.task.size >= self.policy.tail
+                and now - w.queued > 300
+                and self.policy.fits(
+                    w.task,
+                    [
+                        row
+                        for row in rows
+                        if row[0].size >= (GIANT if w.task.size >= GIANT else self.policy.tail)
+                    ],
+                    now,
+                )
+            ),
+            None,
         )
         protected = next((w for w in self.pending if w.task.heavy), None)
         if not protected and not aged:
@@ -393,10 +451,8 @@ class Controller:
                 self.legacy.pool.submit(self._run, w, a)
         # Do not turn an old ordinary queue into a permanently serial drain lane.
         blocking = protected
-        if aged and not protected and self.active and len(self._rows()) < self.policy.width:
-            if not self.policy.fits(aged.task, self._rows(), now, io) and self.policy.fits(
-                aged.task, [], now
-            ):
+        if aged and not protected and self.active and len(rows) < self.policy.width:
+            if not self.policy.fits(aged.task, rows, now, io):
                 return
         for w in [blocking] if blocking else list(self.pending):
             t = w.task

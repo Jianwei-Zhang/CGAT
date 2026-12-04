@@ -7,11 +7,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from threading import Event
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from server.tools.lgz_core import job_headroom as meter
 from server.tools.lgz_core.mummer_controller import Controller
@@ -216,3 +217,85 @@ class FastScan(unittest.TestCase):
         self.assertIn("four-second deadline", self.errors.pop())
         self.assertIsNone(self.read((G, "launcher", 320 * G)))
         self.assertIn("non-Donau", self.errors.pop())
+
+
+class ControllerStarvationAndGrantResilienceTests(unittest.TestCase):
+    def _controller(self, limit=440 * G, capacity=88):
+        now = time.monotonic()
+        s = meter.JobProcSample(now, limit, limit - 4 * G, limit - 4 * G, limit, 0, "/batch/container_9_rg0_a")
+        legacy = MagicMock(capacity=capacity, tail=32 << 20)
+        legacy.base.side_effect = lambda size, q: max(512 << 20, 32 * size + 4 * q)
+        legacy.pool = MagicMock()
+        cancel = threading.Event()
+        with patch.object(Controller, "_loop", return_value=None):
+            ctrl = Controller(legacy, cancel, "adaptive", (limit - 4 * G, "donau", limit), s, 32 * G)
+        return ctrl, s, now
+
+    def test_aged_giant_blocked_by_active_giant_does_not_drain_ordinary_workers(self):
+        from server.tools.lgz_core import mummer_attempt as life
+
+        ctrl, s, now = self._controller()
+        # One giant running on chr4 (size >= 128 MiB, cold cohort -> blocks 2nd same-chr giant)
+        active_giant = Task("g1", ("full", "t", "chr4", "giant"), 200 << 20, 7 * G, 0)
+        a = life.Attempt(ctrl, active_giant)
+        ctrl.active[0] = a
+
+        # Second giant on chr4 aged > 300s (cannot fit alongside active_giant!)
+        ctrl.submit_task(200 << 20, 260 << 20, lambda: 0, (), "g2", ("full", "t", "chr4", "giant"))
+        ctrl.pending[0].queued = now - 350
+
+        # Ordinary partitions queued right behind it must STILL dispatch alongside active_giant
+        for i in range(6):
+            ctrl.submit_task(5 << 20, 260 << 20, lambda: i, (), f"o{i}", ("full", "t", "chr4", "ord"))
+
+        with ctrl.lock:
+            ctrl._dispatch(now)
+        # Active must now include active_giant + multiple ordinary workers, NOT drained to 1!
+        self.assertGreaterEqual(len(ctrl.active), 5)
+        self.assertTrue(any(w.task.key == "g2" for w in ctrl.pending))
+
+    def test_aged_giant_still_drains_ordinary_workers_when_no_giant_is_active(self):
+        from server.tools.lgz_core import mummer_attempt as life
+
+        ctrl, s, now = self._controller(limit=220 * G, capacity=16)
+        ctrl.policy.width = 8
+        # Ordinary workers occupying enough priced memory to prevent an aged giant from fitting
+        for i in range(5):
+            t = Task(f"o{i}", ("full", "t", "chr4", "ord"), 5 << 20, 10 * G, i)
+            ctrl.active[i] = life.Attempt(ctrl, t)
+        ctrl.submit_task(160 << 20, 200 << 20, lambda: 0, (), "g_aged", ("full", "t", "chr4", "giant"))
+        ctrl.pending[0].queued = now - 350
+        ctrl.submit_task(5 << 20, 200 << 20, lambda: 1, (), "o_new", ("full", "t", "chr4", "ord"))
+
+        with ctrl.lock:
+            ctrl._dispatch(now)
+        # Ordinary worker o_new must NOT steal room from drainable aged giant g_aged
+        self.assertEqual(len(ctrl.active), 5)
+        self.assertTrue(any(w.task.key == "o_new" for w in ctrl.pending))
+
+    def test_transient_scheduler_refresh_and_single_miss_preserve_adaptive_mode(self):
+        ctrl, s, now = self._controller()
+        # Transient djob timeout must preserve verified Donau allocation
+        with patch.object(meter, "scheduler_headroom", return_value=(None, "scheduler_unavailable", None)):
+            ctrl._refresh_grant()
+        self.assertEqual(ctrl.grant, (None, "donau", 440 * G))
+        self.assertFalse(ctrl.loss)
+
+        # Single transient fast_job_sample miss must not immediately drop adaptive mode
+        with patch.object(meter, "fast_job_sample", return_value=None):
+            ctrl._epoch()
+            self.assertFalse(ctrl.loss)
+            ctrl._epoch()
+            self.assertFalse(ctrl.loss)
+        # Recovery resets transient counter
+        fresh = meter.JobProcSample(time.monotonic(), 440 * G, 430 * G, 430 * G, 435 * G, 0, s.membership)
+        with patch.object(meter, "fast_job_sample", return_value=fresh):
+            ctrl._epoch()
+        self.assertFalse(ctrl.loss)
+        self.assertEqual(ctrl.transient_misses, 0)
+        # Three consecutive misses still safely drain to legacy
+        with patch.object(meter, "fast_job_sample", return_value=None):
+            ctrl._epoch()
+            ctrl._epoch()
+            ctrl._epoch()
+        self.assertTrue(ctrl.loss)
