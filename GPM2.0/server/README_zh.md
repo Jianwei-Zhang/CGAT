@@ -201,55 +201,48 @@ bash ~/bin/GPM_Server/update.sh
 
 ## 可选的 AI agent skill
 
-### 给 AI agent 的安装提示词
+源码包内置官方 [`gpm-server` skill](skills/gpm-server/SKILL.md)（v5），可指导支持 Skill 的 AI 助手规范执行服务端全流程操作（不依赖 AI 亦可直接使用全部 CLI）。
 
-复制以下内容给你正在使用的 agent：
+### 1. 核心能力
+
+- **环境与依赖自检**：核验 `cgat-server` 共享环境（`install.sh --check`）、Linux `x86_64` / `aarch64` 架构匹配与输入 FASTA/FASTQ 角色。
+- **Mode A / B / C 启动与多工具精修**：支持参考引导从头修复（**Mode A**）、自备染色体骨架 + 供体 LGZ（**Mode B**）、自备骨架直通读段精修（**Mode C**，`-b` 无 `--ds`），以及统一 Gap（`-gt`）+ 端粒（`-tt`）自动精修和 `refine.py` 手动任务批次。
+- **HPC 集群提交与断点恢复排障**：联动申请调度器 CPU（`--threads`）与内存配额，跟踪 `.runtime/logs/`，基于证据排障并安全续跑已校验断点。
+- **`update.sh` 同步与交付包 SHA-256 核验**：一键对齐工具、Skill 与项目 `.lib/` 运行时，核验 `05_final/results.tsv`、`06_report/report.html` 及 `07_delivery/` 交付包完整性。
+
+### 2. 一步安装与绑定
+
+将以下提示词复制发送给你的 AI Agent 即可完成安装与绑定：
 
 ```text
 请为当前 AI agent 安装官方 gpm-server skill：
 https://github.com/Jianwei-Zhang/CGAT/tree/master/GPM2.0/server/skills/gpm-server
 下载和更新优先使用 https://riceome.hzau.edu.cn/cgat/ 的 Server 源码包，
-失败时回退 GitHub Release；skill 位于包内 skills/gpm-server/，请完整安装。
-如果已安装 Server tools，请询问我安装路径；未安装则询问是否安装到
-~/bin/GPM_Server，也允许我指定其他位置。确认后完成安装与路径绑定，
-保留已有 skill 的 local/ 本地经验。
+失败时回退 GitHub Release；完整安装其中的 skills/gpm-server/ 目录。
+若已安装 Server tools 请询问路径；未安装则默认询问安装至 ~/bin/GPM_Server（或我指定的位置）。
+确认后完成安装与路径绑定，并保留已有 local/ 本地经验。
 ```
 
-### 安装与使用说明
+若手动将 `skills/gpm-server/` 复制到了 Agent 的 skill 目录，执行一行命令完成绑定登记：
 
-源码内提供官方 [gpm-server skill](skills/gpm-server/SKILL.md)，覆盖首次运行、
-安全恢复、失败诊断与结果交付。它是可选入口，不使用 AI 仍可直接执行上面的 CLI。
-请让 skill 与配套 Server 源码一起使用；不要假设此前发布的压缩包已包含本次新增内容。
+```bash
+bash /实际/skill目录/scripts/server_tools_path.sh --set /实际/GPM_Server目录
+```
 
-可让 agent 直接阅读该 `SKILL.md`，或按所用 agent 的说明，将**整个**
-`skills/gpm-server/` 目录复制到其 skill 目录。`install.sh` 不会修改 agent 配置。
-skill 内的 `server-tools.path` 明确记录 Server tools 位置：随源码分发时为相对于
-skill 目录的 `../..`；单独复制安装后，执行一次
-`bash /实际/skill目录/scripts/server_tools_path.sh --set /实际/Server目录` 绑定绝对路径。
-后续 agent 直接读取、校验该记录，不再搜索工具目录；路径失效时明确报错，不自动切换版本。
-路径失效时先询问用户现有安装的位置；用户也不清楚时，再询问是否授权限定范围查找或重新安装，确认前均不执行。安装成功提示会列出工具绝对路径和 skill 绑定命令，不额外写入 Server 路径到 `.bashrc`/`.zshrc`。这与原安装器首次引导 micromamba 时已有的 Bash 初始化是两回事。
-使用时明确 Server 绝对路径、输入角色（第一个 `--ds` 是主组装）、输出目录、
-资源预算，以及所在集群的提交与环境说明。例如：
+### 3. 三类常用指令模板
 
-> 请按 gpm-server skill 操作。Server 工具在 /work/GPM_Server，参考是
-> /work/inputs/ref.fa，主组装是 /work/inputs/assembly.fa。先检查环境，再运行到
-> /work/runs/sample，最多使用 4 线程。遵循本集群的作业提交规则，不在登录节点
-> 计算，不擅自调整科学参数或覆盖已有结果，结束后给出日志和结果位置。
+- **Mode A — 从头组装修复 + 读段精修**：
+  > 按 `$gpm-server` 执行：先检查 `cgat-server` 环境，再按本集群调度规则提交 Mode A 作业至 `-o /work/runs/sample_a`，参考 `--ref /data/ref.fa`，主组装 `--ds /data/hifiasm.fa`，辅助组装 `--ds /data/verkko.fa`，读段 `--hifi /data/hifi.fq.gz`，线程 `-t 32`，完成后汇报 `05_final/` 与 `07_delivery/` 路径及 SHA-256。
+- **Mode B / Mode C — 自备染色体骨架（`-b`）精修**：
+  > 按 `$gpm-server` 执行：基于预筛染色体骨架 `-b /data/chr_backbone.fa` 输出至 `-o /work/runs/sample_bc`，传入 `--hifi /data/hifi.fq.gz -gt all -tt all -t 32`（传 `--ds /data/donor.fa` 运行 Mode B 供体 LGZ，不传 `--ds` 运行 Mode C 直通读段精修；可选 `--ref /data/ext.fa` 作外部比较参考）。
+- **集群中断续跑 / 合成小数据冒烟测试**：
+  > 按 `$gpm-server` 排查 `/work/runs/sample_a` 中断原因，核对调度资源后在不改参数、不删缓存的前提下断点续跑（或在新临时目录执行[合成小数据冒烟测试](skills/gpm-server/references/smoke-test.md)验证集群链路）。
 
-skill 默认自动积累简明的本地经验：问题已修复并验证，且类似坑以后可能再遇到、
-记录能减少踩坑时，保存或更新 `local/notes.md`，不再让用户选择记录模式。
-后续使用前核对适用条件和证据；用户明确的禁止写入要求及工具权限仍优先。
-经验不能授权修改科学参数、破坏性修复或上传数据，详见[本地经验规则](skills/gpm-server/references/local-learning.md)。
+### 4. 日常升级与安全边界
 
-skill 的安装和更新与 Server 使用同一套[官方来源及安全规则](skills/gpm-server/references/official-updates.md)：
-默认安装位置为 `~/bin/GPM_Server`，保留已有或自定义路径；日常更新只需 `update.sh`。
-它是可选 agent 指导，不是后台更新服务或强制权限沙箱。
-
-只想验证能否跑通时，可要求执行 [合成小数据冒烟测试](skills/gpm-server/references/smoke-test.md)。
-它使用小型生成数据与真实工具，不用于科学结论。实际覆盖范围与未验证项见
-[ARM/Donau 验证记录](validation/agent-skill-v1-180.md)和
-[x86/LSF 与工具路径绑定验证记录](validation/agent-skill-v1-140-1.md)；
-skill 是操作指导，不是权限沙箱。
+- **一键升级同步**：执行 `bash ~/bin/GPM_Server/update.sh`（在项目目录内执行可同步对齐项目 `.lib/`）即可非交互升级工具与已绑定 Skill，详见[更新说明](skills/gpm-server/references/official-updates.md)。
+- **经验自动沉淀**：经验证可复用的集群/环境排障经验会自动去重写入 `local/notes.md`，且在版本升级中完整保留，详见[本地经验规则](skills/gpm-server/references/local-learning.md)。
+- **严格安全边界**：严守不在登录节点运行重负载计算、不擅自更改科学参数或数据集顺序、不覆盖已有结果或强删活跃锁文件。
 
 ## 进度日志与终端颜色
 

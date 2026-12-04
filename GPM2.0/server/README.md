@@ -218,68 +218,48 @@ For a Step2 `missing its output gap interval` failure, update both tools and the
 
 ## Optional AI agent skill
 
-### Installation prompt for your AI agent
+The Server package bundles the official [`gpm-server` skill](skills/gpm-server/SKILL.md) (v5) to guide supported AI coding agents through operational Server workflows without replacing direct CLI usage.
 
-Copy this into your current agent:
+### 1. What it does
+
+- **Environment & preflight checks**: Verifies the unified `cgat-server` environment (`install.sh --check`), Linux `x86_64` / `aarch64` compatibility, and input FASTA/FASTQ roles.
+- **Mode A / B / C & multi-tool refinement**: Launches reference-guided LGZ (**Mode A**), user-backbone + donor LGZ (**Mode B**), or direct read refinement (**Mode C**, `-b` without `--ds`), plus unified Gap (`-gt`) + Telomere (`-tt`) refinement and `refine.py` manual task batches.
+- **HPC cluster submission & recovery**: Pairs `--threads` with scheduler RAM grants, monitors `.runtime/logs/`, resumes safely from validated checkpoints, and diagnoses failures from workspace evidence first.
+- **Coordinated updates & SHA-256 handoff**: Synchronizes tools, registered skills, and project `.lib/` via `update.sh`, and verifies `05_final/results.tsv`, `06_report/report.html`, and `07_delivery/` archive digests.
+
+### 2. 1-step install & path binding
+
+Paste this prompt into your AI agent to install and bind the skill:
 
 ```text
 Install the official gpm-server skill for this AI agent:
 https://github.com/Jianwei-Zhang/CGAT/tree/master/GPM2.0/server/skills/gpm-server
-For downloads and updates, prefer the Server source package from
-https://riceome.hzau.edu.cn/cgat/ and fall back to GitHub Release on failure.
-Install the complete skills/gpm-server/ directory from that package.
-If Server tools are installed, ask me for their path. Otherwise, ask whether to
-install them at ~/bin/GPM_Server or a location I choose. After confirmation,
-complete installation and path binding; preserve any existing skill local/ experience.
+Prefer the Server source package from https://riceome.hzau.edu.cn/cgat/ and fall back to
+GitHub Release on failure. Install the complete skills/gpm-server/ directory from that package.
+If Server tools are already installed, ask me for their path; otherwise offer ~/bin/GPM_Server
+or a custom path. After confirmation, bind the path and preserve any existing local/ notes.
 ```
 
-### Installation and use
+If you copied `skills/gpm-server/` manually into an agent skill directory, bind it once to your Server installation:
 
-The source tree includes the official [gpm-server skill](skills/gpm-server/SKILL.md)
-for first runs, safe resume, diagnosis, and verified result handoff. It is optional:
-the CLI above still works without an AI agent. Keep the skill with its companion
-Server source; do not assume older release archives already include this addition.
+```bash
+bash /actual/skill/scripts/server_tools_path.sh --set /actual/GPM_Server
+```
 
-Point your agent at that `SKILL.md`, or copy the **whole** `skills/gpm-server/`
-folder into your chosen agent's skill directory according to its documentation.
-No agent configuration is changed by `install.sh`.
-The skill's `server-tools.path` records the tools location: `../..` relative to
-the skill directory in a complete source bundle. After installing the skill alone,
-run `bash /actual/skill/scripts/server_tools_path.sh --set /actual/Server` once.
-Later tasks read and validate that saved location without searching; a stale path
-fails explicitly rather than silently choosing another installation.
-On failure, the agent first asks for the existing tools location. If unknown, it
-asks whether to perform a bounded search or reinstall; neither happens without
-authorization. The installer summary prints the absolute tools path and binding
-command without adding Server-path exports to `.bashrc`/`.zshrc`. This is separate
-from the existing Bash initialization when bootstrapping micromamba.
-For first setup, tell the agent the Server path; later tasks reuse the binding.
-Provide input roles (the first `--ds` is the primary assembly), output path,
-resource budget, and local scheduler/environment instructions. For example:
+### 3. Copy-paste task prompts
 
-> Follow the gpm-server skill. The Server tools are at /work/GPM_Server. Use
-> /work/inputs/ref.fa as reference and /work/inputs/assembly.fa as primary.
-> Check the environment, then run in /work/runs/sample with at most 4 threads.
-> Follow this cluster's submission rules; do not run on the login node, alter
-> scientific parameters, or overwrite existing results. Report logs and outputs.
+- **Mode A — Reference-guided LGZ + read refinement**:
+  > Use `$gpm-server`. Check `cgat-server`, then submit a Mode A job to `-o /work/runs/sample_a` with `--ref /data/ref.fa`, primary `--ds /data/hifiasm.fa`, support `--ds /data/verkko.fa`, `--hifi /data/hifi.fq.gz`, and `-t 32`. Follow this cluster's scheduler rules and report verified `05_final/` and `07_delivery/` SHA-256 outputs.
+- **Mode B / Mode C — User chromosome backbone (`-b`)**:
+  > Use `$gpm-server`. Run on pre-filtered backbone `-b /data/chr_backbone.fa` in `-o /work/runs/sample_bc` with `--hifi /data/hifi.fq.gz -gt all -tt all -t 32` (add `--ds /data/donor.fa` for Mode B donor LGZ, or omit `--ds` for Mode C direct read refinement; optional `--ref /data/ext.fa` for external comparison).
+- **Cluster checkpoint resume or synthetic smoke test**:
+  > Use `$gpm-server` to inspect why `/work/runs/sample_a` stopped, verify scheduler resources, and resume safely without altering inputs or deleting caches (or run the [synthetic smoke test](skills/gpm-server/references/smoke-test.md) in a fresh throwaway directory to verify the cluster setup).
 
-The skill automatically retains concise, verified operational lessons in
-`local/notes.md` when a similar pitfall could plausibly recur; it does not ask users
-to choose persistence modes. It deduplicates notes and checks their scope/evidence
-before reuse. Explicit no-write instructions and permissions still apply. Notes
-never authorize scientific parameter changes, destructive repairs or uploads.
-See [local learning](skills/gpm-server/references/local-learning.md).
+### 4. Updates & safety boundaries
 
-Skill installation and updates use the same [official sources and safety rules](skills/gpm-server/references/official-updates.md)
-as Server: `~/bin/GPM_Server` for new tools, existing/custom paths retained, and
-`update.sh` for routine checks and updates. This is optional agent guidance, not
-a background service or an enforced permissions sandbox.
-
-For a workflow-only trial, ask for the [synthetic smoke test](skills/gpm-server/references/smoke-test.md).
-It uses small generated inputs and real tools, not scientifically meaningful data.
-See the [ARM/Donau record](validation/agent-skill-v1-180.md) and
-[x86/LSF and tools-location record](validation/agent-skill-v1-140-1.md) for actual
-coverage and exclusions; a skill is guidance, not a permissions sandbox.
+- **One-command sync**: Run `bash ~/bin/GPM_Server/update.sh` (from a project directory when aligning its `.lib/` runtime) to non-interactively update Server tools and registered skills together; see [official updates](skills/gpm-server/references/official-updates.md).
+- **Automatic local memory**: Verified host/cluster troubleshooting lessons are automatically deduplicated into `local/notes.md` and preserved across updates; see [local learning](skills/gpm-server/references/local-learning.md).
+- **Strict operational guardrails**: Never runs pipelines on login nodes, never alters scientific parameters or dataset order to force a pass, and never overwrites existing results or removes live locks.
 
 ## Progress logs and terminal colors
 

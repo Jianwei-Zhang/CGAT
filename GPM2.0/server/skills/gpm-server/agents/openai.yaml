@@ -1,4 +1,4 @@
 interface:
-  display_name: "GPM Server"
-  short_description: "Run and diagnose GPM Server workflows safely"
-  default_prompt: "Use $gpm-server to inspect my inputs and environment, then run or resume the authorized GPM Server task and report verified outputs."
+  display_name: "CGAT / GPM Server"
+  short_description: "Run, resume, refine, and diagnose CGAT / GPM Server workflows"
+  default_prompt: "Use $gpm-server to inspect my inputs and environment, then run, resume, or diagnose the authorized CGAT / GPM Server workflow (Mode A/B/C or refinement) and report verified outputs."
