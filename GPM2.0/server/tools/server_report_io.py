@@ -72,7 +72,7 @@ def local_path(root: Path, relative: str) -> Path:
     return path
 
 
-def fasta_stats(path: Path, *, gap_positions=False) -> dict | None:
+def fasta_stats(path: Path, *, gap_positions=False, short_masks=False) -> dict | None:
     """Stream FASTA; N runs span physical lines. Never retain whole sequences."""
     if not path.is_file():
         return None
@@ -87,6 +87,8 @@ def fasta_stats(path: Path, *, gap_positions=False) -> dict | None:
             current["gap_bp"] += n_run
             if gap_positions:
                 current["gap_intervals"].append([end - n_run, end])
+        elif short_masks and n_run:
+            current["short_mask_count"] += 1
         n_run = 0
 
     with path.open(encoding="ascii") as handle:
@@ -96,6 +98,8 @@ def fasta_stats(path: Path, *, gap_positions=False) -> dict | None:
                 name = raw[1:].split()[0]
                 current = {"sequence": name, "length_bp": 0, "n_bp": 0,
                            "gap_count": 0, "gap_bp": 0}
+                if short_masks:
+                    current["short_mask_count"] = 0
                 if gap_positions:
                     current["gap_intervals"] = []
                 records.append(current)

@@ -5,20 +5,22 @@ remain in the immutable Server artifacts, not copied into portable HTML.
 """
 
 try:
+    from backbone_report import backbone_chromosomes, gap_policy, total
     from workspace_layout import workspace_join
 except ModuleNotFoundError:
+    from .backbone_report import backbone_chromosomes, gap_policy, total
     from .workspace_layout import workspace_join
 
 from collections import Counter, defaultdict
 from pathlib import Path
 
 try:
-    from server_report_io import digest, read_json, read_tsv
+    from server_report_io import digest, fasta_stats, read_json, read_tsv
     from render_server_report import REPORT_PREVIEW_ROWS
     from lgz_core.common import Q_SEGMENT_FIELDS
     from lgz_core.q0_publication import FREEZE, FREEZE_SCHEMAS, SELECTION, SELECTION_SCHEMA, row_hash
 except ModuleNotFoundError:
-    from .server_report_io import digest, read_json, read_tsv
+    from .server_report_io import digest, fasta_stats, read_json, read_tsv
     from .render_server_report import REPORT_PREVIEW_ROWS
     from .lgz_core.common import Q_SEGMENT_FIELDS
     from .lgz_core.q0_publication import FREEZE, FREEZE_SCHEMAS, SELECTION, SELECTION_SCHEMA, row_hash
@@ -36,11 +38,21 @@ def bounded_table(rows):
             "preview_only": len(rows) > REPORT_PREVIEW_ROWS, "rows": rows[:REPORT_PREVIEW_ROWS]}
 
 
-def collect_q0_decisions(root: Path):
-    cfg = read_json(workspace_join(root, "metadata/backbone_entry.json"), {})
+def collect_q0_decisions(root: Path, q0_stats=None):
+    source = "metadata/backbone_entry.json"
+    path = workspace_join(root, source)
+    cfg = read_json(path, {})
     if cfg:
-        return {"mode":"user_supplied", "source":"metadata/backbone_entry.json", "source_sha256":digest(workspace_join(root,"metadata/backbone_entry.json")),
-                "q0_sha256":digest(workspace_join(root,"grt/q/q0.fa")), "summary":{"selected_chromosomes":len(cfg["target_order"]), "selected_datasets":1, "selected_source_bp":sum(r["length"] for r in cfg["records"])}, "tables":{}}
+        q0 = workspace_join(root, "grt/q/q0.fa")
+        if q0_stats is None:
+            q0_stats = fasta_stats(q0, short_masks=True)
+        rows = backbone_chromosomes(cfg, q0_stats)
+        return dict(mode="user_supplied", source=source, source_sha256=digest(path), q0_sha256=digest(q0),
+                    summary=dict(selected_chromosomes=len(cfg["target_order"]), selected_datasets=1,
+                                 selected_source_bp=sum(r["length_bp"] for r in rows)), tables={},
+                    entry_mode=cfg["entry_mode"], reference_mode=cfg["reference_mode"],
+                    donor_datasets=cfg["donor_datasets"], target_order=cfg["target_order"], gap_policy=gap_policy(cfg),
+                    short_mask_count=total(rows, "short_mask_count"), chromosome_rows=rows[:REPORT_PREVIEW_ROWS])
     if not is_evidence_guided(root):
         return None
     envelope = read_json(workspace_join(root, SELECTION))

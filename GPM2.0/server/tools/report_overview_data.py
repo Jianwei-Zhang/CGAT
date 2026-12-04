@@ -9,10 +9,11 @@ import csv
 from pathlib import Path
 import re
 
+from backbone_report import intake_overview, refinement_stage, run_overview, stages
 from report_inventory import SHA, file_href, obj, physical, pickup, tree
 from report_gap_story import baseline_lengths, checked_json, gap_evidence, native_views
 from report_lgz_data import collect, counts, safe_name
-from server_report_io import layout_descriptor
+from server_report_io import SCHEMA, layout_descriptor
 from render_server_report import REPORT_PREVIEW_ROWS
 from render_refinement_report import PAGE_SIZE, gap_anchor
 from run_orchestration import sha256_file
@@ -532,9 +533,43 @@ def refinement(layout, batch):
     return out
 
 
-def json_file_backbone(layout):
-    from backbone_entry import entry
-    return entry(layout.root)
+def _entry_blocks(layout, lgz, mode, batch):
+    cfg = comparison = None
+    raw = {}
+    if layout.path("metadata/backbone_entry.json").is_file():
+        cfg = obj(layout.root, layout.relative("metadata/backbone_entry.json"))
+        if layout.path("metadata/backbone_comparison.json").is_file():
+            comparison = obj(layout.root, layout.relative("metadata/backbone_comparison.json"))
+        raw = dict(backbone_entry=cfg, backbone_comparison=comparison)
+    elif mode == "manual_only":
+        return {"entry_overview": None}
+
+    refs, assemblies = lgz["inputs"]["reference"], lgz["inputs"]["assemblies"]
+    external_stats = None
+    if cfg:
+        # The compact LGZ summary drops per-sequence counts. Never rejoin an old
+        # invocation's input stats to a different intake, or reread live FASTAs.
+        refs, assemblies = [], []
+        if lgz.get("run_id"):
+            try:
+                snapshot = obj(layout.root, layout.relative("report/inputs.json"))
+            except (OSError, ValueError):
+                snapshot = {}  # Partial/standalone report: only frozen record lengths are known.
+            facts = snapshot.get("facts")
+            if (isinstance(facts, dict) and snapshot.get("schema_version") == SCHEMA
+                    and snapshot.get("run_id") == lgz["run_id"] and facts.get("backbone_entry") == cfg):
+                names = {r["name"] for r in lgz["inputs"]["reference"]}
+                refs = [r for r in facts.get("datasets", []) if isinstance(r, dict)
+                        and r.get("role") == "reference" and r.get("name") in names]
+                external_stats = facts.get("external_comparison_stats")
+                assemblies = lgz["inputs"]["assemblies"]
+    intake = intake_overview(cfg, refs, assemblies, external_stats=external_stats,
+                             target_order=lgz.get("reference_tracks", {}))
+    plan = stages(cfg or {}, lgz["timing"], lgz["status"])
+    if cfg and batch:
+        refinement_stage(plan, batch)
+    overview = run_overview(intake, cfg, comparison, plan, layout)
+    return dict(**raw, entry_overview=overview)
 
 
 def build_overview_view_model(root, batch=None, *, mode=None, verify_content=False, generated_at=None, recover_gap_positions=False):
@@ -614,7 +649,7 @@ def build_overview_view_model(root, batch=None, *, mode=None, verify_content=Fal
             or datetime.now(timezone.utc).isoformat(timespec="seconds"),
             mode=mode,
         ),
-        **({"backbone_entry":json_file_backbone(layout), "backbone_comparison":(obj(layout.root, layout.relative("metadata/backbone_comparison.json")) if layout.path("metadata/backbone_comparison.json").is_file() else None)} if layout.path("metadata/backbone_entry.json").is_file() else {}),
+        **_entry_blocks(layout, lgz, mode, batch),
         lgz_summary=lgz,
         refinement_summary=ref,
         manual_summary=dict(batches=manual),
