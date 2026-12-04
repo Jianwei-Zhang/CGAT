@@ -30,6 +30,20 @@ MUMMER_LOG_NAMES = [
     for tool in ("nucmer", "delta_filter", "show_coords")
     for suffix in ("command.txt", "stdout.log", "stderr.log")
 ]
+
+
+def _rmtree_best_effort(path: Path, retries: int = 3, delay: float = 0.05) -> None:
+    """Clean a private scratch directory without letting transient NFS/Lustre ENOTEMPTY abort published work."""
+    for attempt in range(retries):
+        try:
+            shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            if attempt + 1 < retries:
+                time.sleep(delay)
+    shutil.rmtree(path, ignore_errors=True)
 def lgz_mummer_parameters(threads: int) -> dict[str, object]:
     """Return the effective MUMmer contract used by upstream LGZ.
 
@@ -1121,7 +1135,7 @@ def cached_mummer_partition(
         attempt = mummer_attempt.current.get()
         if attempt: attempt.commit()
         hit = raw_cache.publish(work, cache_dir, names, lambda p: verify_raw_entry(p, payload, names, parse))
-        shutil.rmtree(work)  # private attempt only; never remove the canonical key
+        _rmtree_best_effort(work)  # private attempt only; never remove the canonical key
         elapsed = time.monotonic() - started
         status = "CACHE_HIT" if hit else "SUCCESS"
         print(f"LGZ {stage} MUMmer {chromosome} {index}/{total}: {status} ({elapsed:.2f}s)", flush=True)
@@ -1376,7 +1390,7 @@ def screen_mummer_partitions(
         f"LGZ {stage} screen {chromosome}: selected={len(selected)}/{len(target_partitions)}",
         flush=True,
     )
-    shutil.rmtree(screen_root)
+    _rmtree_best_effort(screen_root)
     return selected, rows, query_records
 
 

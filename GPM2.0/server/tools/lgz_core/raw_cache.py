@@ -57,7 +57,7 @@ def publish(source, dest, names, verify):
     A filesystem lacking a working inter-node flock is not a shared-writer backend.
     """
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".publish-", dir=dest.parent) as tmp:
+    with tempfile.TemporaryDirectory(prefix=".publish-", dir=dest.parent, ignore_cleanup_errors=True) as tmp:
         staged = Path(tmp) / dest.name
         staged.mkdir()
         for name in [*names, "cache.json"]:

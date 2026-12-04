@@ -366,3 +366,27 @@ class MultiSchedulerScopeTests(unittest.TestCase):
         self.assertIs(type(s), meter.ProcSample)
         p = Policy(s, 32, GIANT, 32 * G)
         self.assertEqual(p.width, 2)
+
+    def test_rmtree_best_effort_survives_transient_enotempty(self):
+        import errno
+        from lgz_core import repair_mummer
+
+        with tempfile.TemporaryDirectory() as d:
+            scratch = Path(d) / "part-0294"
+            scratch.mkdir()
+            (scratch / "tmp.txt").write_text("x", encoding="utf-8")
+            calls = []
+            real_rmtree = repair_mummer.shutil.rmtree
+
+            def flaky(path, *args, **kwargs):
+                calls.append((str(path), kwargs.get("ignore_errors", False)))
+                if len(calls) < 3 and not kwargs.get("ignore_errors", False):
+                    raise OSError(errno.ENOTEMPTY, "Directory not empty", str(path))
+                return real_rmtree(path, *args, **kwargs)
+
+            with patch.object(repair_mummer.shutil, "rmtree", side_effect=flaky), \
+                 patch.object(repair_mummer.time, "sleep"):
+                repair_mummer._rmtree_best_effort(scratch, retries=2, delay=0.0)
+            self.assertEqual(len(calls), 3)
+            self.assertTrue(calls[-1][1])
+            self.assertFalse(scratch.exists())

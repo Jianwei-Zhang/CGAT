@@ -248,7 +248,7 @@ def run(a):
         sizes = [sum(len(seq) for _, seq in part) for part in parts]
         if execute:
             work.mkdir(parents=True, exist_ok=True)
-            scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=work)))
+            scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=work, ignore_cleanup_errors=True)))
             old_tmp = tempfile.tempdir
             stack.callback(setattr, tempfile, "tempdir", old_tmp)
             tempfile.tempdir = str(scratch)
