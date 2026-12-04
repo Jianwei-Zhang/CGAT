@@ -15,7 +15,12 @@ SKILL = Path(__file__).resolve().parents[1] / "skills" / "gpm-server"
 SCRIPT = SKILL / "scripts" / "make_smoke_inputs.py"
 spec = importlib.util.spec_from_file_location("make_smoke_inputs", SCRIPT)
 fixture = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(fixture)
+_prev_dont_write_bytecode = sys.dont_write_bytecode
+sys.dont_write_bytecode = True
+try:
+    spec.loader.exec_module(fixture)
+finally:
+    sys.dont_write_bytecode = _prev_dont_write_bytecode
 
 
 def read_fasta(path):
@@ -228,6 +233,7 @@ class AgentSkillV5ContractTests(unittest.TestCase):
             self.assertIn(token, desc_line)
         self.assertEqual((SKILL / "server-tools.path").read_text(encoding="utf-8"), "../..\n")
         self.assertIn("/local/\n", (SKILL / ".gitignore").read_text(encoding="utf-8"))
+        self.assertEqual(list(SKILL.rglob("*.pyc")), [])
         self.assertEqual(list(SKILL.rglob("__pycache__")), [])
 
     def test_mode_abc_refinement_and_v2_layout_contracts_without_stale_paths(self):

@@ -19,7 +19,12 @@ from unittest import mock
 SKILL = Path(__file__).resolve().parents[1] / "skills/gpm-server"
 spec = importlib.util.spec_from_file_location("official_update", SKILL / "scripts/official_update.py")
 update = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(update)
+_prev_dont_write_bytecode = sys.dont_write_bytecode
+sys.dont_write_bytecode = True
+try:
+    spec.loader.exec_module(update)
+finally:
+    sys.dont_write_bytecode = _prev_dont_write_bytecode
 
 
 def make_tar(items):
