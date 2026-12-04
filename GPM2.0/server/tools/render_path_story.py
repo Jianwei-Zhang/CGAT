@@ -43,10 +43,13 @@ INPUT_STYLE = """<style>
 .project-dataset-table .numeric{white-space:nowrap;font-variant-numeric:tabular-nums}
 .project-dataset-role{display:inline-block;padding:2px 9px;border:1px solid var(--border-default);border-radius:999px;background:var(--brand-soft);color:var(--brand);font-size:.79rem;font-weight:500;line-height:1.4;white-space:nowrap}
 .project-dataset-role[data-dataset-role="reference"]{background:var(--ctg-ref-fill);border-color:var(--ctg-ref-stroke);color:var(--ctg-ref-text)}
+.project-dataset-role[data-dataset-role="backbone"]{background:var(--brand-soft);border-color:var(--brand);color:var(--brand);font-weight:600}
 .project-dataset-role[data-dataset-role="primary"]{background:var(--ctg-primary-fill);border-color:var(--ctg-primary-stroke);color:var(--ctg-primary-text)}
 .project-dataset-role[data-dataset-role="support"]{background:var(--ctg-companion-fill);border-color:var(--ctg-companion-stroke);color:var(--ctg-companion-text)}
 .input-aux-bar{display:flex;align-items:center;gap:.45rem .55rem;flex-wrap:wrap;margin-top:.65rem;font-size:.8rem;color:var(--text-secondary)}
 .input-qc-tag{display:inline-flex;align-items:center;gap:.36rem;padding:3px 10px;border:1px solid var(--border-subtle);border-radius:999px;background:var(--surface-subtle);color:var(--text-secondary);font-family:var(--font-sans);font-size:var(--text-xs);font-weight:500;line-height:1.35;white-space:nowrap}
+.input-qc-tag.is-mode{border-color:var(--brand);background:var(--brand-soft);color:var(--brand);font-weight:600}
+.input-qc-tag.is-policy{border-color:var(--tone-info-line);background:var(--tone-info-bg);color:var(--tone-info-ink)}
 .input-qc-tag.is-enabled{border-color:var(--tone-ok-line);background:var(--tone-ok-bg);color:var(--tone-ok-ink)}
 button.input-qc-tag.is-clickable{cursor:pointer;transition:background .12s,border-color .12s,box-shadow .12s}
 button.input-qc-tag.is-clickable:hover{border-color:var(--gen-closed);box-shadow:0 1px 3px rgba(15,23,42,.08);filter:brightness(.98)}
@@ -225,45 +228,409 @@ def _cen_modal_body(ann):
     )
 
 
-def input_card(inputs):
+INTERNAL_BACKBONE_DATASETS = frozenset({"cgat_backbone", "__user_backbone__", "Initial_user_backbone"})
+
+
+def _calc_nx_from_lengths(lengths, fraction):
+    vals = sorted((int(v) for v in lengths if isinstance(v, (int, float)) and int(v) > 0), reverse=True)
+    if not vals:
+        return None
+    threshold = sum(vals) * fraction
+    acc = 0
+    for val in vals:
+        acc += val
+        if acc >= threshold:
+            return val
+    return vals[-1]
+
+
+def _stats_from_records(records):
+    if not isinstance(records, list) or not records:
+        return {}
+    lengths = [
+        int(r["length"] if "length" in r else r.get("length_bp"))
+        for r in records
+        if isinstance(r, dict) and isinstance(r.get("length", r.get("length_bp")), int) and int(r.get("length", r.get("length_bp"))) >= 0
+    ]
+    if not lengths:
+        return {}
+    return {
+        "sequence_count": len(lengths),
+        "length_bp": sum(lengths),
+        "n50_bp": _calc_nx_from_lengths(lengths, 0.5),
+        "n90_bp": _calc_nx_from_lengths(lengths, 0.9),
+    }
+
+
+def _merge_stat_dict(*dicts):
+    out = {}
+    for d in dicts:
+        if not isinstance(d, dict):
+            continue
+        for k in ("sequence_count", "chromosome_count", "length_bp", "n50_bp", "n90_bp", "n_bp", "gap_bp", "gap_count", "short_n_bp"):
+            val = d.get(k)
+            if isinstance(val, int) and val >= 0:
+                if k == "chromosome_count":
+                    out["sequence_count"] = val
+                else:
+                    out[k] = val
+    return out
+
+
+def resolve_entry_overview(
+    vm=None,
+    *,
+    inputs=None,
+    lgz=None,
+    backbone_entry=None,
+    backbone_comparison=None,
+    entry_overview=None,
+):
+    """Consume `entry_overview` when provided by backend and gracefully derive identical fields standalone."""
+    vm_dict = vm if isinstance(vm, dict) else {}
+    eo = entry_overview if isinstance(entry_overview, dict) else (
+        vm_dict.get("entry_overview") if isinstance(vm_dict.get("entry_overview"), dict) else {}
+    )
+    be = backbone_entry if isinstance(backbone_entry, dict) else (
+        vm_dict.get("backbone_entry") if isinstance(vm_dict.get("backbone_entry"), dict) else {}
+    )
+    bc = backbone_comparison if isinstance(backbone_comparison, dict) else (
+        vm_dict.get("backbone_comparison") if isinstance(vm_dict.get("backbone_comparison"), dict) else {}
+    )
+    lgz_obj = lgz if isinstance(lgz, dict) else (
+        vm_dict.get("lgz_summary") if isinstance(vm_dict.get("lgz_summary"), dict) else {}
+    )
+    inp = inputs if isinstance(inputs, dict) else (
+        lgz_obj.get("inputs") if isinstance(lgz_obj.get("inputs"), dict) else {}
+    )
+
+    raw_mode = str(eo.get("entry_mode") or eo.get("mode_code") or be.get("entry_mode") or "").strip()
+    raw_bb_mode = str(eo.get("backbone_mode") or be.get("backbone_mode") or "").strip()
+    if raw_mode in ("B", "backbone_lgz"):
+        entry_mode = "B"
+    elif raw_mode in ("C", "backbone_direct"):
+        entry_mode = "C"
+    elif raw_mode in ("A", "reference_lgz", "de_novo"):
+        entry_mode = "A"
+    elif raw_bb_mode == "user_supplied":
+        has_donors = bool(
+            eo.get("donor_datasets")
+            or be.get("donor_datasets")
+            or eo.get("repair_execution") == "donor_lgz"
+            or be.get("repair_execution") == "donor_lgz"
+        )
+        entry_mode = "B" if has_donors else "C"
+    else:
+        entry_mode = "A"
+
+    is_user_backbone = entry_mode in ("B", "C")
+    if not is_user_backbone:
+        reference_mode = "reference"
+    else:
+        raw_ref_mode = str(eo.get("reference_mode") or be.get("reference_mode") or bc.get("reference_mode") or "").strip()
+        reference_mode = "external" if raw_ref_mode == "external" else "self_backbone"
+
+    working_axis = (eo.get("working_axis") if isinstance(eo.get("working_axis"), dict) else None) or (
+        be.get("working_axis") if isinstance(be.get("working_axis"), dict) else {}
+    )
+    working_dataset = str(working_axis.get("dataset") or "cgat_backbone")
+    internal_names = set(INTERNAL_BACKBONE_DATASETS) | {working_dataset}
+
+    records = eo.get("records") if isinstance(eo.get("records"), list) else (
+        be.get("records") if isinstance(be.get("records"), list) else []
+    )
+    target_order = list(
+        eo.get("target_order")
+        if isinstance(eo.get("target_order"), list) and eo.get("target_order")
+        else (
+            be.get("target_order")
+            if isinstance(be.get("target_order"), list) and be.get("target_order")
+            else [r["id"] for r in records if isinstance(r, dict) and r.get("id")]
+        )
+    )
+    if is_user_backbone and not target_order:
+        target_order = [
+            c["chromosome"]
+            for c in (lgz_obj.get("chromosomes") or [])
+            if isinstance(c, dict) and c.get("chromosome")
+        ] or [
+            r["chr"]
+            for r in (lgz_obj.get("q0_scene") or [])
+            if isinstance(r, dict) and r.get("chr")
+        ]
+
+    eo_roles = eo.get("input_roles") if isinstance(eo.get("input_roles"), dict) else {}
+    eo_bb = eo_roles.get("backbone") or eo_roles.get("user_backbone") or (
+        eo.get("backbone") if isinstance(eo.get("backbone"), dict) else {}
+    )
+    if not isinstance(eo_bb, dict):
+        eo_bb = {}
+    ref_list = inp.get("reference") if isinstance(inp.get("reference"), list) else []
+    ref0 = ref_list[0] if ref_list and isinstance(ref_list[0], dict) else {}
+    asm_list = inp.get("assemblies") if isinstance(inp.get("assemblies"), list) else []
+    internal_asm = next(
+        (a for a in asm_list if isinstance(a, dict) and a.get("name") in internal_names),
+        {},
+    )
+    bb_name = (
+        eo_bb.get("name")
+        or eo_bb.get("label")
+        or working_axis.get("label")
+        or be.get("label")
+        or (ref0.get("name") if ref0.get("name") and ref0.get("name") not in ("__user_backbone__", "cgat_backbone") else None)
+        or "Initial_user_backbone"
+    )
+    sv_q0 = (lgz_obj.get("sequence_versions") or {}).get("q0") or {}
+    bb_stats = _merge_stat_dict(
+        _stats_from_records(records),
+        sv_q0 if is_user_backbone else {},
+        internal_asm.get("stats"),
+        ref0.get("stats"),
+        eo_bb,
+        eo_bb.get("stats"),
+    )
+    if is_user_backbone and target_order:
+        bb_stats["sequence_count"] = len(target_order)
+
+    explicit_donors = list(
+        eo.get("donor_datasets")
+        if isinstance(eo.get("donor_datasets"), list)
+        else (be.get("donor_datasets") if isinstance(be.get("donor_datasets"), list) else [])
+    )
+    asm_by_name = {
+        a["name"]: a
+        for a in asm_list
+        if isinstance(a, dict) and isinstance(a.get("name"), str) and a["name"]
+    }
+    donors = []
+    if entry_mode == "B":
+        eo_donors = eo_roles.get("donors") or eo_roles.get("donor_assemblies")
+        seen_donors = set()
+        if isinstance(eo_donors, list) and eo_donors:
+            for item in eo_donors:
+                if isinstance(item, str):
+                    dname, ddict = item, {}
+                elif isinstance(item, dict):
+                    dname, ddict = item.get("name") or item.get("dataset") or "", item
+                else:
+                    continue
+                if not dname or dname in internal_names or dname in seen_donors:
+                    continue
+                seen_donors.add(dname)
+                donors.append({
+                    "name": dname,
+                    "stats": _merge_stat_dict((asm_by_name.get(dname) or {}).get("stats"), ddict, ddict.get("stats")),
+                })
+        for dname in explicit_donors:
+            if not isinstance(dname, str) or not dname or dname in internal_names or dname in seen_donors:
+                continue
+            seen_donors.add(dname)
+            donors.append({
+                "name": dname,
+                "stats": _merge_stat_dict((asm_by_name.get(dname) or {}).get("stats")),
+            })
+        for a in asm_list:
+            if not isinstance(a, dict):
+                continue
+            dname = a.get("name")
+            if not dname or dname in internal_names or dname in seen_donors:
+                continue
+            if str(a.get("role") or "") == "backbone":
+                continue
+            seen_donors.add(dname)
+            donors.append({
+                "name": dname,
+                "stats": _merge_stat_dict(a.get("stats")),
+            })
+
+    be_cmp = be.get("comparison") if isinstance(be.get("comparison"), dict) else {}
+    eo_cmp = eo.get("comparison") if isinstance(eo.get("comparison"), dict) else {}
+    eo_ext = (
+        eo_roles.get("external_comparison")
+        or eo_roles.get("external_reference")
+        or (eo.get("external_comparison") if isinstance(eo.get("external_comparison"), dict) else None)
+    )
+    if not isinstance(eo_ext, dict):
+        eo_ext = {}
+
+    external_comparison = None
+    if is_user_backbone and reference_mode == "external":
+        ext_name = (
+            eo_ext.get("name")
+            or eo_ext.get("label")
+            or eo.get("comparison_label")
+            or eo_cmp.get("label")
+            or be_cmp.get("label")
+            or "external"
+        )
+        ext_stats = _merge_stat_dict(
+            _stats_from_records(bc.get("target_records") or []),
+            eo_cmp.get("stats"),
+            eo_ext,
+            eo_ext.get("stats"),
+        )
+        external_comparison = {"name": ext_name, "label": ext_name, "stats": ext_stats}
+
+    comparison_label = (
+        external_comparison["label"]
+        if external_comparison
+        else (
+            eo.get("comparison_label")
+            or eo_cmp.get("label")
+            or be_cmp.get("label")
+            or ("Initial user backbone" if is_user_backbone else "")
+        )
+    )
+
+    raw_gp = eo.get("gap_policy") if eo.get("gap_policy") is not None else be.get("gap_policy")
+    min_gap_bp = 100
+    if isinstance(raw_gp, dict):
+        if isinstance(raw_gp.get("min_gap_bp"), int) and raw_gp["min_gap_bp"] > 0:
+            min_gap_bp = raw_gp["min_gap_bp"]
+        gp_code = str(raw_gp.get("id") or raw_gp.get("policy") or "user_backbone_structural_n100_v1")
+    else:
+        gp_code = str(raw_gp or ("user_backbone_structural_n100_v1" if is_user_backbone else ""))
+
+    return {
+        "entry_mode": entry_mode,
+        "backbone_mode": "user_supplied" if is_user_backbone else "de_novo",
+        "is_user_backbone": is_user_backbone,
+        "reference_mode": reference_mode,
+        "working_dataset": working_dataset,
+        "internal_names": internal_names,
+        "target_order": target_order,
+        "records": records,
+        "comparison_label": comparison_label,
+        "gap_policy": {
+            "code": gp_code,
+            "min_gap_bp": min_gap_bp,
+            "zh": f"缺口策略：≥{min_gap_bp} bp N 计结构缺口 · < {min_gap_bp} bp 短 N 保留原掩码",
+            "en": f"Gap policy: ≥{min_gap_bp} bp structural N · < {min_gap_bp} bp short-N masks preserved",
+        },
+        "input_roles": {
+            "backbone": {"name": bb_name, "stats": bb_stats},
+            "donors": donors,
+            "external_comparison": external_comparison,
+        },
+        "stages": eo.get("stages") or eo.get("pipeline_stages") or eo.get("topology") or [],
+    }
+
+
+def input_card(inputs, *, backbone_entry=None, entry_overview=None, backbone_comparison=None):
     missing = '<span class="muted">' + bi("未记录", "Not recorded") + '</span>'
 
     def measure_int(st, key):
-        return esc(fmt_int(st[key])) if st.get(key) is not None else missing
+        return esc(fmt_int(st[key])) if isinstance(st, dict) and st.get(key) is not None else missing
 
+    eo = resolve_entry_overview(
+        inputs=inputs,
+        backbone_entry=backbone_entry,
+        backbone_comparison=backbone_comparison,
+        entry_overview=entry_overview,
+    )
     rows = []
-    for ref in inputs["reference"]:
-        st = ref["stats"]
-        rows.append((
-            'reference',
-            bi("参考", "Reference"),
-            f'<span class="project-dataset-name">{esc(ref["name"])}</span>',
-            measure_int(st, "sequence_count"),
-            _fmt_catalog_length(st.get("length_bp"), missing),
-            _fmt_catalog_length(st.get("n50_bp"), missing),
-            _fmt_catalog_length(st.get("n90_bp"), missing),
-        ))
-    for index, assembly in enumerate(inputs["assemblies"]):
-        st = assembly["stats"]
-        raw_role = str(assembly.get("role") or "assembly_candidate")
-        if raw_role in ("support", "companion") or (raw_role == "assembly_candidate" and index > 0):
-            role_attr, role_lbl = "support", bi("辅助组装", "Auxiliary")
-        else:
-            role_attr, role_lbl = "primary", bi("主组装", "Primary")
-        name_html = (
-            f'<span class="project-dataset-name">'
-            f'<i class="swatch" style="width:8px;height:8px;background:var(--ds-{index % 6})"></i>'
-            f'{esc(assembly["name"])}</span>'
+    mode_aux = []
+    if eo["is_user_backbone"]:
+        bb = eo["input_roles"]["backbone"]
+        bb_st = bb["stats"]
+        bb_name_html = (
+            '<span class="project-dataset-name">'
+            '<i class="swatch" style="width:8px;height:8px;background:var(--brand)"></i>'
+            f'{esc(bb["name"])}</span>'
         )
         rows.append((
-            role_attr,
-            role_lbl,
-            name_html,
-            measure_int(st, "sequence_count"),
-            _fmt_catalog_length(st.get("length_bp"), missing),
-            _fmt_catalog_length(st.get("n50_bp"), missing),
-            _fmt_catalog_length(st.get("n90_bp"), missing),
+            "backbone",
+            bi("自备骨架", "User Backbone"),
+            bb_name_html,
+            measure_int(bb_st, "sequence_count"),
+            _fmt_catalog_length(bb_st.get("length_bp"), missing),
+            _fmt_catalog_length(bb_st.get("n50_bp"), missing),
+            _fmt_catalog_length(bb_st.get("n90_bp"), missing),
         ))
+        for index, donor in enumerate(eo["input_roles"]["donors"]):
+            dst = donor.get("stats") or {}
+            name_html = (
+                '<span class="project-dataset-name">'
+                f'<i class="swatch" style="width:8px;height:8px;background:var(--ds-{index % 6})"></i>'
+                f'{esc(donor["name"])}</span>'
+            )
+            rows.append((
+                "support",
+                bi("供体组装", "Donor Assembly"),
+                name_html,
+                measure_int(dst, "sequence_count"),
+                _fmt_catalog_length(dst.get("length_bp"), missing),
+                _fmt_catalog_length(dst.get("n50_bp"), missing),
+                _fmt_catalog_length(dst.get("n90_bp"), missing),
+            ))
+        ext = eo["input_roles"]["external_comparison"]
+        if ext is not None:
+            est = ext.get("stats") or {}
+            rows.append((
+                "reference",
+                bi("外部比较参考", "External Reference"),
+                f'<span class="project-dataset-name">{esc(ext["name"])}</span>',
+                measure_int(est, "sequence_count"),
+                _fmt_catalog_length(est.get("length_bp"), missing),
+                _fmt_catalog_length(est.get("n50_bp"), missing),
+                _fmt_catalog_length(est.get("n90_bp"), missing),
+            ))
+        if eo["entry_mode"] == "B":
+            mode_aux.append(
+                '<span class="input-qc-tag is-mode" data-input-entry-mode="B">'
+                + bi("Mode B · 自备骨架 + 供体 LGZ", "Mode B · User Backbone + Donor LGZ")
+                + "</span>"
+            )
+        else:
+            mode_aux.append(
+                '<span class="input-qc-tag is-mode" data-input-entry-mode="C">'
+                + bi("Mode C · 自备骨架直通精修（跳过 LGZ）", "Mode C · Direct Backbone Read Refinement (No LGZ)")
+                + "</span>"
+            )
+            mode_aux.append(
+                '<span class="input-qc-tag" data-input-donor-note="none">'
+                + bi("无外部组装供体（Mode C 纯读长精修）", "No donor assemblies (Mode C read-only refinement)")
+                + "</span>"
+            )
+        gp = eo["gap_policy"]
+        mode_aux.append(
+            f'<span class="input-qc-tag is-policy" data-gap-policy="{esc(gp["code"])}">'
+            + bi(gp["zh"], gp["en"])
+            + "</span>"
+        )
+    else:
+        for ref in inputs["reference"]:
+            st = ref["stats"]
+            rows.append((
+                'reference',
+                bi("参考", "Reference"),
+                f'<span class="project-dataset-name">{esc(ref["name"])}</span>',
+                measure_int(st, "sequence_count"),
+                _fmt_catalog_length(st.get("length_bp"), missing),
+                _fmt_catalog_length(st.get("n50_bp"), missing),
+                _fmt_catalog_length(st.get("n90_bp"), missing),
+            ))
+        for index, assembly in enumerate(inputs["assemblies"]):
+            st = assembly["stats"]
+            raw_role = str(assembly.get("role") or "assembly_candidate")
+            if raw_role in ("support", "companion") or (raw_role == "assembly_candidate" and index > 0):
+                role_attr, role_lbl = "support", bi("辅助组装", "Auxiliary")
+            else:
+                role_attr, role_lbl = "primary", bi("主组装", "Primary")
+            name_html = (
+                f'<span class="project-dataset-name">'
+                f'<i class="swatch" style="width:8px;height:8px;background:var(--ds-{index % 6})"></i>'
+                f'{esc(assembly["name"])}</span>'
+            )
+            rows.append((
+                role_attr,
+                role_lbl,
+                name_html,
+                measure_int(st, "sequence_count"),
+                _fmt_catalog_length(st.get("length_bp"), missing),
+                _fmt_catalog_length(st.get("n50_bp"), missing),
+                _fmt_catalog_length(st.get("n90_bp"), missing),
+            ))
 
     headers = [
         f'<th scope="col">{bi("数据类型", "Data type")}</th>',
@@ -298,8 +665,14 @@ def input_card(inputs):
         'stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/>'
         '<path d="M12 16v-4"/><path d="M12 8h.01"/></svg></span>'
     )
-    aux = [f'<span class="input-qc-tag">{esc({"hifi": "HiFi", "ont": "ONT", "reads": "Reads"}[r["technology"]])}: <b class="num">{r["file_count"]}</b> '
-           + bi("个文件", "files") + '</span>' for r in inputs["typed_reads"]]
+    aux = [
+        *mode_aux,
+        *[
+            f'<span class="input-qc-tag">{esc({"hifi": "HiFi", "ont": "ONT", "reads": "Reads"}[r["technology"]])}: <b class="num">{r["file_count"]}</b> '
+            + bi("个文件", "files") + '</span>'
+            for r in inputs.get("typed_reads", [])
+        ],
+    ]
     templates = []
     annotations = inputs.get("annotations") or {}
     for key, zh, en, builder in (
@@ -328,7 +701,256 @@ def input_card(inputs):
     return section("inputs", "01", "输入数据", "Input Data", INPUT_STYLE + grid + aux_html + "".join(templates), right=count_right)
 
 
-def assignment_card(assignment, *, ref_tracks=None, assemblies=None, funnel=None):
+def _mode_b_donor_mapping_card(assignment, eo, *, ref_tracks=None, assemblies=None, funnel=None):
+    threshold = assignment.get("min_coverage_percent")
+    cut = (
+        bi("本次阈值未记录", "Run threshold not recorded")
+        if threshold is None
+        else bi(f"覆盖率阈值 ≥ {threshold:g}%", f"Coverage ≥ {threshold:g}%")
+    )
+    donors = eo["input_roles"]["donors"]
+    internal = eo["internal_names"]
+    lead = (
+        '<div class="callout tone-info" style="margin:0 0 .75rem">'
+        + bi(
+            "固定自备骨架染色体坐标轴（不执行从头染色体聚类或重排），仅将显式提供的供体组装（--ds）序列按比对覆盖率映射至对应骨架染色体，作为后续 LGZ 局部与结构修补（Q0 → Q3）的候选供体池。",
+            "Preserves the fixed user-supplied backbone chromosome axis (no de novo chromosome clustering or reordering) and maps explicit donor assembly (--ds) contigs onto target backbone chromosomes by alignment coverage as candidate donors for LGZ repair (Q0 → Q3).",
+        )
+        + "</div>"
+    )
+    groups = assignment.get("groups")
+    if groups is None:
+        donor_note = (
+            bi(f"显式供体数据集：{len(donors)} 个", f"{len(donors)} explicit donor dataset(s)")
+            if donors
+            else cut
+        )
+        return section(
+            "chr-groups",
+            "02",
+            "供体序列分组映射",
+            "Donor Chromosome Mapping",
+            ASSIGN_STYLE
+            + lead
+            + '<p class="muted">'
+            + bi("未记录完整的供体分组成员明细表。", "Complete donor mapping membership table unavailable.")
+            + "</p>",
+            sub_zh="显式供体 → 固定骨架轴",
+            sub_en="Explicit donors → Fixed backbone",
+            right=donor_note,
+        )
+
+    donor_names = [d["name"] for d in donors]
+    for a in assemblies or ():
+        if isinstance(a, dict) and a.get("name") and a["name"] not in internal and a["name"] not in donor_names:
+            donor_names.append(a["name"])
+    for g in groups:
+        for s in g.get("sources", ()):
+            ds = s.get("dataset")
+            if ds and ds not in internal and ds not in donor_names:
+                donor_names.append(ds)
+    ds_colors = {name: i % 6 for i, name in enumerate(donor_names)}
+
+    ref_map = ref_tracks if isinstance(ref_tracks, dict) else {}
+    rec_len_map = {
+        r["id"]: int(r["length"])
+        for r in (eo.get("records") or ())
+        if isinstance(r, dict) and r.get("id") and isinstance(r.get("length"), int)
+    }
+
+    def _member_chip(ds, member):
+        multi = bool(member.get("multi"))
+        tip_parts = [f'{ds} / {member["name"]}']
+        if isinstance(member.get("length_bp"), int):
+            tip_parts.append(f'{fmt_bp_short(member["length_bp"])} ({member["length_bp"]:,} bp)')
+        if member.get("orientation") in ("+", "-"):
+            tip_parts.append(f'({member["orientation"]})')
+        if isinstance(member.get("coverage_percent"), (int, float)):
+            tip_parts.append(f'{member["coverage_percent"]:g}%')
+        if multi:
+            tip_parts.append("multi-group")
+        tip = " · ".join(tip_parts)
+        label = esc(member["name"])
+        if multi:
+            label += " <small>" + bi("多组", "multi-group") + "</small>"
+        cls = "member multi" if multi else "member"
+        return f'<span class="{cls}" title="{esc(tip)}">{label}</span>'
+
+    group_by_chr = {g["chr"]: g for g in groups if isinstance(g, dict) and g.get("chr")}
+    ordered_chrs = list(dict.fromkeys([*(eo.get("target_order") or []), *group_by_chr.keys()]))
+    table_rows = []
+    has_multi = False
+    mapped_instances = 0
+    unique_donor_ctgs = set()
+    for cname in ordered_chrs:
+        group = group_by_chr.get(cname) or {"chr": cname, "sources": []}
+        donor_sources = [s for s in group.get("sources", ()) if s.get("dataset") not in internal]
+        sources_html = []
+        group_multi = 0
+        donor_member_count = 0
+        for source in donor_sources:
+            ds = source["dataset"]
+            m_list = source["members"]
+            donor_member_count += len(m_list)
+            mapped_instances += len(m_list)
+            for m in m_list:
+                if m.get("name"):
+                    unique_donor_ctgs.add((ds, m["name"]))
+            source_multi = any(m.get("multi") for m in m_list)
+            group_multi += sum(1 for m in m_list if m.get("multi"))
+            has_multi |= source_multi
+            if len(m_list) > 8:
+                multi_first = [m for m in m_list if m.get("multi")]
+                non_multi = [m for m in m_list if not m.get("multi")]
+                vis_budget = max(6, len(multi_first))
+                visible = multi_first + non_multi[: max(0, vis_budget - len(multi_first))]
+                hidden = non_multi[max(0, vis_budget - len(multi_first)) :]
+            else:
+                visible, hidden = m_list, []
+            chips = "".join(_member_chip(ds, m) for m in visible)
+            if hidden:
+                more_lbl = bi(f"+ 其余 {len(hidden)} 条", f"+ {len(hidden)} more")
+                chips += (
+                    f'<details class="member-more"><summary>{more_lbl}</summary>'
+                    f'<div class="member-more-list">' + "".join(_member_chip(ds, m) for m in hidden) + "</div></details>"
+                )
+            swatch = f'<i class="swatch" style="width:7px;height:7px;background:var(--ds-{ds_colors.get(ds, 0)})"></i>'
+            src_cls = "member-source multi" if source_multi else "member-source"
+            sources_html.append(
+                f'<div class="{src_cls}">'
+                f'<span class="member-ds">{swatch}{esc(ds)}</span>'
+                f'<div class="member-list">{chips}</div></div>'
+            )
+        ref_info = ref_map.get(cname)
+        chr_len_val = (
+            ref_info.get("length_bp")
+            if isinstance(ref_info, dict) and ref_info.get("length_bp") is not None
+            else rec_len_map.get(cname)
+        )
+        chr_len = _fmt_catalog_length(chr_len_val, '<span class="muted">—</span>')
+        multi_lbl = bi(f"多组 {group_multi}", f"{group_multi} multi") if group_multi else ""
+        multi_tag = f'<span class="badge tone-info">{multi_lbl}</span>' if group_multi else ""
+        members_cell = (
+            f'<div class="assign-sources">{"".join(sources_html)}</div>'
+            if sources_html
+            else '<span class="muted">' + bi("无映射供体序列", "No mapped donor contigs") + "</span>"
+        )
+        table_rows.append(
+            f'<tr><th scope="row"><span class="assign-chr-name">{esc(cname)}</span></th>'
+            f'<td class="numeric">{chr_len}</td>'
+            f'<td class="numeric"><span class="assign-count-cell">{donor_member_count:,}{multi_tag}</span></td>'
+            f'<td>{members_cell}</td></tr>'
+        )
+
+    unassigned_obj = assignment.get("unassigned") if isinstance(assignment.get("unassigned"), dict) else None
+    raw_un_items = [
+        it for it in ((unassigned_obj or {}).get("items") or ())
+        if isinstance(it, dict) and it.get("dataset") not in internal
+    ]
+    unassigned_count = (
+        len(raw_un_items)
+        if (unassigned_obj and isinstance(unassigned_obj.get("items"), list) and not unassigned_obj.get("truncated"))
+        else (
+            unassigned_obj.get("count")
+            if unassigned_obj and isinstance(unassigned_obj.get("count"), int)
+            else (funnel.get("unassigned_contigs") if isinstance(funnel, dict) and isinstance(funnel.get("unassigned_contigs"), int) else 0)
+        )
+    )
+    if unassigned_count > 0:
+        if raw_un_items:
+            by_ds = {}
+            for item in raw_un_items:
+                by_ds.setdefault(item["dataset"], []).append(item)
+            un_sources = []
+            for ds, items in by_ds.items():
+                swatch = f'<i class="swatch" style="width:7px;height:7px;background:var(--ds-{ds_colors.get(ds, 0)})"></i>'
+                chips = []
+                for it in items[:8]:
+                    tip_bits = [f'{ds} / {it["name"]}']
+                    if isinstance(it.get("length_bp"), int):
+                        tip_bits.append(f'{fmt_bp_short(it["length_bp"])} ({it["length_bp"]:,} bp)')
+                    tip_bits.append("below alignment/coverage threshold")
+                    chips.append(f'<span class="member is-unassigned" title="{esc(" · ".join(tip_bits))}">{esc(it["name"])}</span>')
+                if len(items) > 8:
+                    extra_chips = "".join(f'<span class="member is-unassigned">{esc(it["name"])}</span>' for it in items[8:])
+                    more_un_lbl = bi(f"+ 其余 {len(items) - 8} 条", f"+ {len(items) - 8} more")
+                    chips.append(
+                        f'<details class="member-more"><summary>{more_un_lbl}</summary>'
+                        f'<div class="member-more-list">{extra_chips}</div></details>'
+                    )
+                below_lbl = bi("未达覆盖率阈值", "Below threshold")
+                un_sources.append(
+                    f'<div class="member-source"><span class="member-ds">{swatch}{esc(ds)}</span>'
+                    f'<div class="member-list">{"".join(chips)}'
+                    f'<span class="assign-unassigned-note">{below_lbl}</span></div></div>'
+                )
+            un_cell = f'<div class="assign-sources">{"".join(un_sources)}</div>'
+        else:
+            un_cell = '<span class="muted">' + bi("供体序列未通过比对过滤或覆盖率阈值", "Donor contigs did not pass alignment filter or coverage threshold") + "</span>"
+        table_rows.append(
+            '<tr class="assign-unassigned-row">'
+            f'<th scope="row"><span class="assign-unassigned-badge">{bi("未分配供体", "Unassigned donors")}</span></th>'
+            '<td class="numeric"><span class="muted">—</span></td>'
+            f'<td class="numeric">{unassigned_count:,}</td>'
+            f"<td>{un_cell}</td></tr>"
+        )
+
+    thead = (
+        "<thead><tr>"
+        f'<th scope="col">{bi("骨架染色体", "Backbone Chr")}</th>'
+        f'<th scope="col">{bi("骨架长度", "Backbone length")}</th>'
+        f'<th scope="col">{bi("供体成员数", "Donor contigs")}</th>'
+        f'<th scope="col">{bi("映射供体序列（按数据集）", "Mapped donor contigs (by dataset)")}</th>'
+        "</tr></thead>"
+    )
+    empty_row = f'<tr><td colspan="4" class="muted">{bi("无已记录的骨架染色体组", "No recorded backbone chromosome groups")}</td></tr>'
+    table_html = (
+        '<div class="project-dataset-scroll chr-members" tabindex="0" role="region" aria-label="Donor chromosome mapping">'
+        f'<table class="project-dataset-table assign-table">{thead}<tbody>{"".join(table_rows) or empty_row}</tbody></table></div>'
+    )
+    toggle = (
+        '<input id="multi-members-only" type="checkbox">'
+        '<label class="assign-filter-lbl" for="multi-members-only">'
+        + bi("只看跨组供体成员", "Only multi-group donor contigs")
+        + "</label>"
+    ) if has_multi else ""
+
+    right_bits = [bi(f"{len(ordered_chrs)} 条骨架染色体", f"{len(ordered_chrs)} backbone chrs")]
+    if donors:
+        right_bits.append(bi(f"{len(donors)} 个供体集", f"{len(donors)} donor set(s)"))
+    if unique_donor_ctgs:
+        right_bits.append(bi(f"{len(unique_donor_ctgs):,} 条映射供体", f"{len(unique_donor_ctgs):,} mapped donors"))
+    elif mapped_instances == 0:
+        right_bits.append(bi("0 条映射供体", "0 mapped donors"))
+    if unassigned_count > 0:
+        right_bits.append(bi(f"{unassigned_count:,} 未分配", f"{unassigned_count:,} unassigned"))
+    right_bits.append(cut)
+    return section(
+        "chr-groups",
+        "02",
+        "供体序列分组映射",
+        "Donor Chromosome Mapping",
+        ASSIGN_STYLE + lead + toggle + table_html,
+        sub_zh="显式供体 → 固定骨架轴",
+        sub_en="Explicit donors → Fixed backbone",
+        right=" · ".join(right_bits),
+    )
+
+
+def assignment_card(assignment, *, ref_tracks=None, assemblies=None, funnel=None, backbone_entry=None, entry_overview=None):
+    eo = resolve_entry_overview(
+        inputs={"assemblies": assemblies or [], "reference": []},
+        backbone_entry=backbone_entry,
+        entry_overview=entry_overview,
+    )
+    if eo["entry_mode"] == "B":
+        return _mode_b_donor_mapping_card(
+            assignment,
+            eo,
+            ref_tracks=ref_tracks,
+            assemblies=assemblies,
+            funnel=funnel,
+        )
     threshold = assignment.get("min_coverage_percent")
     cut = (bi("本次阈值未记录", "Run threshold not recorded") if threshold is None else
            bi(f"覆盖率阈值 ≥ {threshold:g}%", f"Coverage ≥ {threshold:g}%"))
@@ -552,7 +1174,340 @@ def _q0_visual_offset(track, domain):
     return 0 if clamped < domain * 0.001 else clamped
 
 
-def q0_card(lgz):
+BACKBONE_BASELINE_STYLE = """<style>
+.ub-kpi-strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:.55rem .8rem;margin:0 0 .8rem}
+.ub-kpi-item{padding:.52rem .72rem;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-subtle);min-width:0}
+.ub-kpi-item dt{font-size:.74rem;color:var(--text-muted);font-weight:500}
+.ub-kpi-item dd{margin:.14rem 0 0;font-size:.88rem;font-weight:650;color:var(--text-primary);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.ub-kpi-item dd.is-ok{color:var(--gen-closed)}
+.ub-rail-cell{min-width:160px}
+.ub-mini-rail{position:relative;display:block;height:12px;border-radius:2px;background:var(--surface-muted);overflow:hidden}
+.ub-mini-body{position:absolute;top:0;left:0;height:100%;border-radius:2px;background:var(--brand);opacity:.86}
+.ub-mini-gap{position:absolute;top:0;height:100%;min-width:3px;background:repeating-linear-gradient(135deg,var(--gen-gap) 0 1.5px,#fff 1.5px 3.5px);box-shadow:inset 0 0 0 .8px var(--gen-gap);z-index:2}
+.ub-ord{font:600 .78rem/1.2 var(--font-mono);color:var(--text-muted);text-align:right;width:2.4rem}
+</style>"""
+
+
+def _render_user_backbone_baseline(lgz, eo, *, sec_id, num, zh, en, sub_zh, sub_en, lead_zh, lead_en):
+    ref_map = lgz.get("reference_tracks") if isinstance(lgz.get("reference_tracks"), dict) else {}
+    q0_scene = lgz.get("q0_scene") if isinstance(lgz.get("q0_scene"), list) else []
+    q0_by_chr = {r["chr"]: r for r in q0_scene if isinstance(r, dict) and r.get("chr")}
+    vt_q0 = (((lgz.get("version_tracks") or {}).get("q0") or {}).get("chromosomes")) or {}
+    chrs_by_name = {
+        c["chromosome"]: c
+        for c in (lgz.get("chromosomes") or ())
+        if isinstance(c, dict) and c.get("chromosome")
+    }
+    rec_by_id = {
+        r["id"]: r
+        for r in (eo.get("records") or ())
+        if isinstance(r, dict) and r.get("id")
+    }
+    order = list(
+        dict.fromkeys([
+            *(eo.get("target_order") or []),
+            *rec_by_id.keys(),
+            *q0_by_chr.keys(),
+            *chrs_by_name.keys(),
+            *ref_map.keys(),
+        ])
+    )
+
+    chr_rows = []
+    for idx, cname in enumerate(order, 1):
+        rec = rec_by_id.get(cname) or {}
+        ref_r = ref_map.get(cname) if isinstance(ref_map.get(cname), dict) else {}
+        q0_r = q0_by_chr.get(cname) or {}
+        vt_r = vt_q0.get(cname) if isinstance(vt_q0.get(cname), dict) else {}
+        fin_r = chrs_by_name.get(cname) or {}
+
+        length_bp = next(
+            (
+                int(val)
+                for val in (
+                    rec.get("length"),
+                    rec.get("length_bp"),
+                    q0_r.get("length_bp"),
+                    ref_r.get("length_bp"),
+                    vt_r.get("length_bp"),
+                    fin_r.get("length_bp"),
+                )
+                if isinstance(val, int) and val > 0
+            ),
+            None,
+        )
+        gap_spans = []
+        if isinstance(ref_r.get("gaps"), list):
+            gap_spans = [(int(a), int(b)) for a, b in ref_r["gaps"] if isinstance(a, int) and isinstance(b, int) and b > a]
+        elif isinstance(q0_r.get("parts"), list):
+            gap_spans = [
+                (int(p["start"]), int(p["end"]))
+                for p in q0_r["parts"]
+                if isinstance(p, dict) and p.get("kind") != "source" and isinstance(p.get("start"), int) and isinstance(p.get("end"), int) and p["end"] > p["start"]
+            ]
+        elif isinstance(vt_r.get("segments"), list):
+            gap_spans = [
+                (int(s["start"]), int(s["end"]))
+                for s in vt_r["segments"]
+                if isinstance(s, dict) and s.get("kind") == "gap" and isinstance(s.get("start"), int) and isinstance(s.get("end"), int) and s["end"] > s["start"]
+            ]
+        elif eo["entry_mode"] == "C" and isinstance(fin_r.get("segments"), list):
+            gap_spans = [
+                (int(s["start"]), int(s["end"]))
+                for s in fin_r["segments"]
+                if isinstance(s, dict) and s.get("kind") == "gap" and isinstance(s.get("start"), int) and isinstance(s.get("end"), int) and s["end"] > s["start"]
+            ]
+
+        gap_count = len(gap_spans) if gap_spans else (
+            rec.get("gap_count")
+            if isinstance(rec.get("gap_count"), int)
+            else (
+                vt_r.get("gap_count")
+                if isinstance(vt_r.get("gap_count"), int)
+                else (
+                    fin_r.get("remaining_gap_count")
+                    if eo["entry_mode"] == "C" and isinstance(fin_r.get("remaining_gap_count"), int)
+                    else (0 if isinstance(ref_r.get("gaps"), list) or q0_r or vt_r else None)
+                )
+            )
+        )
+        gap_bp = sum(b - a for a, b in gap_spans) if gap_spans else (
+            rec.get("gap_bp") if isinstance(rec.get("gap_bp"), int) else (0 if gap_count == 0 else None)
+        )
+        short_n_bp = rec.get("short_n_bp") if isinstance(rec.get("short_n_bp"), int) else None
+        chr_rows.append({
+            "index": idx,
+            "chr": cname,
+            "length_bp": length_bp,
+            "gap_count": gap_count,
+            "gap_bp": gap_bp,
+            "gap_spans": gap_spans,
+            "short_n_bp": short_n_bp,
+        })
+
+    bb_st = eo["input_roles"]["backbone"]["stats"]
+    sv = lgz.get("sequence_versions") or {}
+    sv_base = sv.get("q0") or (sv.get("q3") if eo["entry_mode"] == "C" else {}) or {}
+    total_bp = bb_st.get("length_bp") or sv_base.get("length_bp") or sum(r["length_bp"] or 0 for r in chr_rows)
+    n50_bp = bb_st.get("n50_bp") or sv_base.get("n50_bp") or _calc_nx_from_lengths([r["length_bp"] for r in chr_rows if r["length_bp"]], 0.5)
+    tot_gaps = (
+        bb_st.get("gap_count")
+        if isinstance(bb_st.get("gap_count"), int)
+        else (
+            sv_base.get("gap_count")
+            if isinstance(sv_base.get("gap_count"), int)
+            else (sum(r["gap_count"] for r in chr_rows if isinstance(r["gap_count"], int)) if any(isinstance(r["gap_count"], int) for r in chr_rows) else None)
+        )
+    )
+    tot_gap_bp = (
+        bb_st.get("gap_bp")
+        if isinstance(bb_st.get("gap_bp"), int)
+        else (
+            sv_base.get("gap_bp")
+            if isinstance(sv_base.get("gap_bp"), int)
+            else (sum(r["gap_bp"] for r in chr_rows if isinstance(r["gap_bp"], int)) if any(isinstance(r["gap_bp"], int) for r in chr_rows) else None)
+        )
+    )
+    tot_n_bp = bb_st.get("n_bp") if isinstance(bb_st.get("n_bp"), int) else sv_base.get("n_bp")
+    tot_short_n_bp = (
+        bb_st.get("short_n_bp")
+        if isinstance(bb_st.get("short_n_bp"), int)
+        else (
+            max(0, int(tot_n_bp) - int(tot_gap_bp))
+            if isinstance(tot_n_bp, int) and isinstance(tot_gap_bp, int)
+            else (sum(r["short_n_bp"] for r in chr_rows if isinstance(r["short_n_bp"], int)) if any(isinstance(r["short_n_bp"], int) for r in chr_rows) else None)
+        )
+    )
+
+    min_gap = eo["gap_policy"]["min_gap_bp"]
+    kpis = [
+        (bi("保留染色体顺序", "Preserved Chromosomes"), bi(f"{len(chr_rows)} 条（输入顺序固定）", f"{len(chr_rows)} (input order fixed)"), ""),
+        (
+            bi("基线总长 / N50", "Baseline Length / N50"),
+            esc(fmt_bp_short(total_bp)) + (f" · N50 {esc(fmt_bp_short(n50_bp))}" if n50_bp else ""),
+            "",
+        ),
+        (
+            bi(f"结构缺口 (≥{min_gap} bp N)", f"Structural Gaps (≥{min_gap} bp N)"),
+            (
+                bi("0 个（无结构缺口）", "0 (gap-free)")
+                if tot_gaps == 0
+                else (
+                    f"{tot_gaps:,}" + (f" ({esc(fmt_bp_short(tot_gap_bp))})" if isinstance(tot_gap_bp, int) and tot_gap_bp > 0 else "")
+                    if isinstance(tot_gaps, int)
+                    else bi("未记录", "Not recorded")
+                )
+            ),
+            "is-ok" if tot_gaps == 0 else "",
+        ),
+        (
+            bi(f"短 N 掩码 (< {min_gap} bp)", f"Short-N Masks (< {min_gap} bp)"),
+            (
+                bi(f"{tot_short_n_bp:,} bp 已原样保留", f"{tot_short_n_bp:,} bp preserved intact")
+                if isinstance(tot_short_n_bp, int) and tot_short_n_bp > 0
+                else (
+                    bi("0 bp（无短 N 掩码）", "0 bp (none present)")
+                    if tot_short_n_bp == 0
+                    else bi("按策略原样保留", "Preserved by policy")
+                )
+            ),
+            "",
+        ),
+    ]
+    if eo["entry_mode"] == "B":
+        donors = eo["input_roles"]["donors"]
+        dfreeze = lgz.get("donor_freeze") or {}
+        d_members = dfreeze.get("donor_members")
+        donor_val = (
+            bi(
+                f"{len(donors)} 个供体集" + (f" · {d_members:,} 条合格供体" if isinstance(d_members, int) else ""),
+                f"{len(donors)} donor set(s)" + (f" · {d_members:,} eligible contigs" if isinstance(d_members, int) else ""),
+            )
+            if donors
+            else bi("未记录", "Not recorded")
+        )
+        kpis.append((bi("显式供体池 (--ds)", "Explicit Donor Pool (--ds)"), donor_val, ""))
+    else:
+        kpis.append((
+            bi("LGZ 组装修补阶段", "LGZ Assembly Grafting"),
+            bi("按 Mode C 跳过（无供体组装）", "Skipped in Mode C (no donors)"),
+            "",
+        ))
+
+    kpi_html = (
+        '<dl class="ub-kpi-strip">'
+        + "".join(
+            f'<div class="ub-kpi-item"><dt>{dt}</dt><dd class="{cls}">{dd}</dd></div>'
+            for dt, dd, cls in kpis
+        )
+        + "</dl>"
+    )
+
+    domain = max([1, *(r["length_bp"] or 0 for r in chr_rows)])
+    missing = '<span class="muted">' + bi("未记录", "Not recorded") + "</span>"
+    trows = []
+    for r in chr_rows:
+        clen = r["length_bp"]
+        len_cell = _fmt_catalog_length(clen, missing)
+        gc = r["gap_count"]
+        gbp = r["gap_bp"]
+        if gc == 0:
+            gap_cell = f'<span class="badge tone-ok">{bi("无 Gap", "0 gaps")}</span>'
+        elif isinstance(gc, int):
+            gbp_s = f" · {fmt_bp_short(gbp)}" if isinstance(gbp, int) and gbp > 0 else ""
+            gap_cell = f'<span class="badge tone-neutral">{bi(f"{gc:,} Gap{gbp_s}", f"{gc:,} gap(s){gbp_s}")}</span>'
+        else:
+            gap_cell = missing
+
+        if isinstance(r["short_n_bp"], int):
+            sn_cell = esc(f'{r["short_n_bp"]:,} bp') if r["short_n_bp"] > 0 else '<span class="muted">0 bp</span>'
+        elif tot_short_n_bp == 0:
+            sn_cell = '<span class="muted">0 bp</span>'
+        else:
+            sn_cell = '<span class="muted">' + bi("保留原掩码", "Preserved") + "</span>"
+
+        if isinstance(clen, int) and clen > 0:
+            cname_s = r["chr"]
+            w_pct = max(1.5, 100.0 * clen / domain)
+            g_marks = "".join(
+                f'<span class="ub-mini-gap" style="left:{100.0 * a / domain:.4f}%;width:{max(0.4, 100.0 * (b - a) / domain):.4f}%" '
+                f'title="{esc(f"{cname_s} gap [{a:,}, {b:,}) · {b - a:,} bp")}"></span>'
+                for a, b in r["gap_spans"]
+            )
+            rail_cell = (
+                f'<span class="ub-mini-rail" title="{esc(f"{cname_s}: {clen:,} bp")}">'
+                f'<span class="ub-mini-body" style="width:{w_pct:.4f}%"></span>{g_marks}</span>'
+            )
+        else:
+            rail_cell = '<span class="muted">—</span>'
+
+        trows.append(
+            f'<tr><td class="ub-ord">{r["index"]}</td>'
+            f'<th scope="row"><span class="assign-chr-name">{esc(r["chr"])}</span></th>'
+            f'<td class="numeric">{len_cell}</td>'
+            f'<td class="numeric">{gap_cell}</td>'
+            f'<td class="numeric">{sn_cell}</td>'
+            f'<td class="ub-rail-cell">{rail_cell}</td></tr>'
+        )
+
+    thead = (
+        "<thead><tr>"
+        '<th scope="col" class="ub-ord">#</th>'
+        f'<th scope="col">{bi("骨架染色体", "Chromosome")}</th>'
+        f'<th scope="col">{bi("长度", "Length")}</th>'
+        f'<th scope="col">{bi(f"结构缺口 (≥{min_gap}N)", f"Structural gaps (≥{min_gap}N)")}</th>'
+        f'<th scope="col">{bi(f"短 N 掩码 (<{min_gap}N)", f"Short-N masks (<{min_gap}N)")}</th>'
+        f'<th scope="col">{bi("基线染色体轨道", "Baseline track")}</th>'
+        "</tr></thead>"
+    )
+    empty_row = f'<tr><td colspan="6" class="muted">{bi("未记录自备骨架染色体列表", "No user backbone chromosome records")}</td></tr>'
+    table_html = (
+        '<div class="project-dataset-scroll chr-members" tabindex="0" role="region" aria-label="User backbone baseline chromosomes">'
+        f'<table class="project-dataset-table assign-table">{thead}<tbody>{"".join(trows) or empty_row}</tbody></table></div>'
+    )
+    lead = f'<div class="callout tone-info" style="margin:0 0 .75rem">{bi(lead_zh, lead_en)}</div>'
+
+    right_bits = [bi(f"{len(chr_rows)} 条染色体", f"{len(chr_rows)} chrs")]
+    if total_bp:
+        right_bits.append(esc(fmt_bp_short(total_bp)))
+    if isinstance(tot_gaps, int):
+        right_bits.append(bi(f"{tot_gaps:,} 结构缺口", f"{tot_gaps:,} structural gaps"))
+    return section(
+        sec_id,
+        num,
+        zh,
+        en,
+        ASSIGN_STYLE + BACKBONE_BASELINE_STYLE + lead + kpi_html + table_html,
+        sub_zh=sub_zh,
+        sub_en=sub_en,
+        right=" · ".join(right_bits),
+    )
+
+
+def direct_backbone_baseline_card(lgz, *, backbone_entry=None, entry_overview=None):
+    eo = resolve_entry_overview(lgz=lgz, backbone_entry=backbone_entry, entry_overview=entry_overview)
+    return _render_user_backbone_baseline(
+        lgz,
+        eo,
+        sec_id="backbone-baseline",
+        num="02",
+        zh="自备骨架直通基线",
+        en="Direct Backbone Baseline",
+        sub_zh="跳过 LGZ · 直通读长精修",
+        sub_en="LGZ bypassed · Direct read refinement",
+        lead_zh=(
+            "Mode C 按输入顺序完整保留用户提供的染色体骨架作为精修基线，跳过从头染色体分组、多源草图 Q0 合成与 LGZ Steps 1–3 供体组装修补；"
+            "连续 ≥100 bp N 作为待精修结构缺口，小于 100 bp 的短 N 掩码原样保留，直接使用长读长（HiFi / ONT）在骨架染色体上执行缺口闭合与端粒延伸精修。"
+        ),
+        lead_en=(
+            "Mode C preserves user-supplied chromosomes in exact input order as the refinement baseline, bypassing de novo chromosome grouping, "
+            "multi-source Q0 synthesis, and LGZ Steps 1–3 donor assembly grafting; runs ≥100 bp N are tracked as structural gaps while < 100 bp short-N masks "
+            "remain intact, proceeding directly to read-level (HiFi / ONT) gap closure and telomere refinement."
+        ),
+    )
+
+
+def q0_card(lgz, *, backbone_entry=None, entry_overview=None):
+    eo = resolve_entry_overview(lgz=lgz, backbone_entry=backbone_entry, entry_overview=entry_overview)
+    if eo["entry_mode"] == "B":
+        return _render_user_backbone_baseline(
+            lgz,
+            eo,
+            sec_id="alignment-q0",
+            num="03",
+            zh="自备骨架基线 (Q0)",
+            en="User Backbone Baseline (Q0)",
+            sub_zh="固定轴 Q0",
+            sub_en="Fixed axis Q0",
+            lead_zh=(
+                "Mode B 直接冻结自备骨架染色体序列与排列顺序作为 Q0 基线（跳过从头多源 Q0 路径合成），"
+                "保留 < 100 bp 短 N 掩码并将连续 ≥100 bp N 标记为初始结构缺口，随后利用显式供体组装池（--ds）执行 LGZ Steps 1–3 局部修补、结构修复与端粒处理（Q0 → Q3）。"
+            ),
+            lead_en=(
+                "Mode B freezes the user-supplied chromosomes and order verbatim as the Q0 baseline (skipping de novo multi-source Q0 synthesis), "
+                "preserves < 100 bp short-N masks while marking ≥100 bp N runs as initial structural gaps, and feeds the explicit --ds donor pool into LGZ Steps 1–3 repair (Q0 → Q3)."
+            ),
+        )
     tracks = lgz.get("q0_scene")
     if not tracks:
         return section("alignment-q0", "03", "初始路径", "Initial Path",

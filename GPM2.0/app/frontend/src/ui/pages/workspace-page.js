@@ -15,7 +15,7 @@ import { normalizeFinalPathByChr } from "./assembly/final-path-state.js";
 import { projectLabels } from "./projects-view.js";
 import { projectIcon } from "./project-icons.js";
 import { defaultProjectName } from "../../services/project-session.js";
-import { projectBackbone } from "../../services/backbone-entry.js";
+import { describePackageEntryPresentation, projectBackbone } from "../../services/backbone-entry.js";
 import { renderProjectCatalog, bindProjectCatalog } from "./project-catalog-view.js";
 import { renderProjectRefinementCard, bindProjectRefinementCard } from "./project-refinement-view.js";
 
@@ -394,10 +394,36 @@ function resolveEffectivePackageSummary(initializer, state) {
     needsSequenceHydration = Boolean(explicitRef.needsSequenceHydration);
   }
 
+  const referenceMode = explicit?.referenceMode
+    ?? backbone?.entry?.reference_mode
+    ?? (entryMode === "reference_lgz" ? "reference" : null);
+
+  const rawExplicitDonors = Array.isArray(explicit?.donorDatasets)
+    ? explicit.donorDatasets.length
+    : (Number.isInteger(explicit?.donorCount) ? explicit.donorCount : null);
+  const backboneDonors = Array.isArray(backbone?.entry?.donor_datasets)
+    ? backbone.entry.donor_datasets.length
+    : null;
+  const selectedProjectForMeta = findProjectById(initializer?.existingProjects || [], state?.session?.projectId);
+  const projectSupportDonors = entryMode === "backbone_lgz" && Array.isArray(selectedProjectForMeta?.supportDatasetIds) && selectedProjectForMeta.supportDatasetIds.length > 0
+    ? selectedProjectForMeta.supportDatasetIds.length
+    : 0;
+  const donorCount = Math.max(0, rawExplicitDonors ?? backboneDonors ?? projectSupportDonors ?? 0);
+
+  const comparisonLabel = String(
+    explicit?.comparisonLabel
+    ?? explicit?.comparison?.label
+    ?? (referenceMode === "external" ? backbone?.entry?.comparison?.label : "")
+    ?? "",
+  ).trim();
+
   return {
     hasExplicitSummary: Boolean(explicit),
     packageKind,
     entryMode,
+    referenceMode,
+    donorCount,
+    comparisonLabel,
     lgzExecuted,
     readsQcEnabled,
     refinement: {
@@ -412,6 +438,7 @@ function resolveEffectivePackageSummary(initializer, state) {
 
 function renderProjectHeaderMetadata(initializer, state) {
   const summary = resolveEffectivePackageSummary(initializer, state);
+  const backbone = projectBackbone(state);
   const en = state?.locale === "en";
   const badges = [];
 
@@ -430,14 +457,16 @@ function renderProjectHeaderMetadata(initializer, state) {
     badges.push(`<span class="project-package-tag is-delivery-light" data-package-badge="delivery" data-app-tooltip="${escapeAttr(tooltip)}">Light</span>`);
   }
 
-  if (summary.entryMode === "reference_lgz") {
-    badges.push(`<span class="project-package-tag is-entry-mode" data-package-badge="entry">${en ? "Reference-guided · LGZ" : "参考引导 · LGZ"}</span>`);
-  } else if (summary.entryMode === "backbone_lgz") {
-    badges.push(`<span class="project-package-tag is-entry-mode" data-package-badge="entry">${en ? "User backbone · LGZ" : "自备骨架 · LGZ"}</span>`);
-  } else if (summary.entryMode === "backbone_direct") {
-    badges.push(`<span class="project-package-tag is-entry-mode is-direct" data-package-badge="entry">${en ? "Direct backbone (no LGZ)" : "自备骨架直通（未运行 LGZ）"}</span>`);
-  } else if (summary.entryMode === "manual" && summary.hasExplicitSummary) {
-    badges.push(`<span class="project-package-tag is-entry-mode is-manual" data-package-badge="entry">${en ? "Local assembly" : "本地组装"}</span>`);
+  const entryMeta = describePackageEntryPresentation(summary, backbone, state?.locale || "zh");
+  if (entryMeta.entryBadge) {
+    badges.push(`<span class="project-package-tag ${entryMeta.entryBadge.className}" data-package-badge="entry">${escapeHtml(entryMeta.entryBadge.label)}</span>`);
+  }
+  if (entryMeta.donorBadge) {
+    badges.push(`<span class="project-package-tag is-donors" data-package-badge="donors" data-app-tooltip="${escapeAttr(entryMeta.donorBadge.tooltip)}">${escapeHtml(entryMeta.donorBadge.label)}</span>`);
+  }
+  if (entryMeta.comparisonBadge) {
+    const cmpCls = entryMeta.comparisonBadge.isExternal ? "is-comparison is-external" : "is-comparison is-self";
+    badges.push(`<span class="project-package-tag ${cmpCls}" data-package-badge="comparison" data-app-tooltip="${escapeAttr(entryMeta.comparisonBadge.tooltip)}">${escapeHtml(entryMeta.comparisonBadge.label)}</span>`);
   }
 
   const isServerPackage = summary.packageKind === "full"

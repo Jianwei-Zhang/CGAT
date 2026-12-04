@@ -685,7 +685,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:11.5px;background:var(
 JS = r"""
 const rootEl=document.documentElement;
 const store=(k,v)=>{try{if(v===undefined)return localStorage.getItem(k);localStorage.setItem(k,v);}catch(_){return null;}};
-const setLang=(lang)=>{lang=(lang==='zh')?'zh':'en';rootEl.dataset.lang=lang;rootEl.lang=(lang==='en')?'en':'zh-CN';document.querySelectorAll('[data-lang-btn]').forEach(b=>b.classList.toggle('is-active',b.dataset.langBtn===lang));store('cgat_report_lang',lang);};
+const setLang=(lang)=>{lang=(lang==='zh')?'zh':'en';rootEl.dataset.lang=lang;rootEl.lang=(lang==='en')?'en':'zh-CN';const t=lang==='zh'?rootEl.dataset.titleZh:rootEl.dataset.titleEn;if(t)document.title=t;document.querySelectorAll('[data-lang-btn]').forEach(b=>b.classList.toggle('is-active',b.dataset.langBtn===lang));store('cgat_report_lang',lang);};
 const setTheme=(t)=>{if(t==='dark'||t==='light'){rootEl.dataset.theme=t;store('cgat_report_theme',t);}};
 const sL=store('cgat_report_lang');if(sL==='zh'||sL==='en')setLang(sL);
 const sT=store('cgat_report_theme');if(sT==='dark'||sT==='light')setTheme(sT);
@@ -896,14 +896,29 @@ def render(root: Path) -> Path:
         hint = f"（{'、'.join(non_ok_stages)}）" if non_ok_stages else ""
         topline_reason_html = f'<p class="warn">本次运行未完成{esc(hint)}，未测量指标不计入结果。</p>'
 
-    direct_backbone = (manifest.get("backbone_entry") or {}).get("entry_mode") == "C"
-    baseline_title = bi("初始骨架", "Input backbone") if direct_backbone else bi("LGZ 基线（非精修结果）", "LGZ Baseline (Non-Refined)")
-    tab_title = "初始骨架 / Input backbone" if direct_backbone else "LGZ 基线"
+    b_cfg = manifest.get("backbone_entry") or final.get("backbone_entry") or input_facts.get("backbone_entry") or {}
+    b_mode = b_cfg.get("entry_mode") if b_cfg.get("backbone_mode") == "user_supplied" or b_cfg.get("entry_mode") in ("B", "C") else None
+    direct_backbone = b_mode == "C"
+    if b_mode == "C":
+        baseline_title = bi("Mode C · 初始骨架直通基线", "Mode C · Direct Input Backbone")
+        tab_title = "Mode C Direct Input Backbone"
+        tab_title_zh = f'{manifest["workspace_name"]} · Mode C 初始骨架直通基线'
+        tab_title_en = f'{manifest["workspace_name"]} · Mode C Direct Input Backbone'
+    elif b_mode == "B":
+        baseline_title = bi("Mode B · 自备骨架 + 供体 LGZ 基线", "Mode B · User Backbone + Donor LGZ Baseline")
+        tab_title = "Mode B User Backbone + Donor LGZ Baseline"
+        tab_title_zh = f'{manifest["workspace_name"]} · Mode B 自备骨架 + 供体 LGZ 基线'
+        tab_title_en = f'{manifest["workspace_name"]} · Mode B User Backbone + Donor LGZ Baseline'
+    else:
+        baseline_title = bi("LGZ 基线（非精修结果）", "LGZ Baseline (Non-Refined)")
+        tab_title = "LGZ 基线"
+        tab_title_zh = ""
+        tab_title_en = ""
     header_html = (
         '<header><div class="header-inner">'
         '<div class="header-title-row"><div>'
         f'<h1>{esc(manifest["workspace_name"])} · {baseline_title}</h1>'
-        f'<p>Run <code>{esc(manifest["run_id"])}</code> · {completed_stages}/{len(records)} 阶段 · 缓存 {cached_stages}'
+        f'<p>Run <code>{esc(manifest["run_id"])}</code> · {completed_stages}/{len(records)} {bi("阶段", "stages")} · {bi(f"缓存 {cached_stages}", f"cached {cached_stages}")}'
         + (f' · {esc(manifest.get("ended_at"))}' if manifest.get("ended_at") else "") + '</p></div>'
         '<div class="wb-controls">'
         '<button type="button" class="ctrl-btn" data-lang-btn="zh">中文</button>'
@@ -923,9 +938,29 @@ def render(root: Path) -> Path:
     )
 
     body = header_html + '<div class="wb-shell">' + sidebar_html + "<main>"
-    if final.get("backbone_entry"):
-        cfg = final["backbone_entry"]
-        body += "<section><h2>" + bi("初始骨架", "Input backbone") + "</h2><p>" + (bi("外部比较参考", "External comparison reference") if cfg["reference_mode"]=="external" else bi("初始序列自身比较，不是独立参考验证", "Initial backbone comparison, not independent reference validation")) + "</p></section>"
+    if b_cfg:
+        cfg = b_cfg
+        cmp_lbl = ((cfg.get("comparison") or {}).get("label")) or "external"
+        n_chrs = len(cfg.get("target_order") or cfg.get("records") or ())
+        donors = cfg.get("donor_datasets") or []
+        if b_mode == "C":
+            b_head = bi("Mode C · 自备骨架直通精修入口（跳过 LGZ）", "Mode C · Direct Input Backbone Intake (No LGZ)")
+            b_desc = bi(
+                f"按输入顺序完整冻结自备骨架（{n_chrs} 条染色体）作为直通基线，跳过从头 Q0 合成与 LGZ Steps 1–3 供体组装修补（无外部供体组装），保留 < 100 bp 短 N 掩码并将连续 ≥100 bp N 结构缺口直通交付下游长读长精修。",
+                f"Freezes user-supplied chromosomes ({n_chrs} chromosomes) in input order as the direct baseline, skipping de novo Q0 synthesis and LGZ Steps 1–3 donor assembly repair (no donor assemblies), preserving < 100 bp short-N masks and handing ≥100 bp N structural gaps directly to read-based refinement.",
+            )
+        else:
+            b_head = bi("Mode B · 自备骨架 + 供体 LGZ 修补入口", "Mode B · User Backbone + Donor LGZ Intake")
+            b_desc = bi(
+                f"按输入顺序固定自备骨架（{n_chrs} 条染色体）作为 Q0 基线（跳过从头染色体聚类与多源 Q0 合成），将 {len(donors)} 个显式供体组装（--ds）映射至骨架染色体并执行 LGZ Steps 1–3 局部与结构修补（Q0 → Q3）。",
+                f"Preserves user-supplied chromosomes ({n_chrs} chromosomes) in input order as the Q0 baseline (skipping de novo clustering and multi-source Q0 synthesis), maps {len(donors)} explicit --ds donor assembly dataset(s) onto backbone chromosomes, and executes LGZ Steps 1–3 repair (Q0 → Q3).",
+            )
+        b_cmp = (
+            bi(f"外部比较参考：{cmp_lbl}（独立于自备骨架工作坐标轴）。", f"External comparison reference: {cmp_lbl} (independent of working backbone axis).")
+            if cfg.get("reference_mode") == "external"
+            else bi("自身骨架坐标对照：初始序列自身比较，不是独立参考验证。", "Self-backbone coordinate comparison: Initial backbone comparison, not independent reference validation.")
+        )
+        body += f'<section id="backbone-entry-mode"><h2>{b_head}</h2><p>{b_desc}</p><p class="muted">{b_cmp}</p></section>'
     body += (
         '<section id="summary">'
         + topline_reason_html
@@ -936,9 +971,18 @@ def render(root: Path) -> Path:
         body += f'<p class="warn">q0 中有 {esc(display(count))} 个参考 chr 未构建；以下结构条件仅针对已输出序列。<a href="#q0-construction">查看构建范围</a></p>'
     body += '<details class="block"><summary>过程阶段索引</summary>' + pipeline_map_html(records, input_facts, final) + '</details></section>'
 
+    evo_h3 = (
+        bi("初始骨架直通基线（跳过 LGZ Steps 1–3）", "Direct Input Backbone Baseline (LGZ Steps 1–3 Skipped)")
+        if b_mode == "C"
+        else (
+            bi("自备骨架 Q0 → LGZ 基线演化 (Q0 → Q3)", "User Backbone Q0 → LGZ Baseline Evolution (Q0 → Q3)")
+            if b_mode == "B"
+            else bi("q0 → Final Path 演化", "q0 → Final Path Evolution")
+        )
+    )
     body += '<section id="results"><h2>' + bi("染色体组成与版本演化", "Chromosomes & Evolution") + "</h2>"
     body += final_path_visual_html(final) if final.get("available") else '<p class="warn">尚无经过确认的 Final Path。</p>'
-    body += '<h3>' + bi("q0 → Final Path 演化", "q0 → Final Path Evolution") + "</h3>" + lgz_flow_html(grt, final)
+    body += '<h3>' + evo_h3 + "</h3>" + lgz_flow_html(grt, final)
     if modern_q0:
         body += '<div id="q0-construction">' + q0_summary_html(q0_construction) + "</div>"
     versions, stats_inner = {}, ""
@@ -1010,11 +1054,16 @@ def render(root: Path) -> Path:
         json.dumps({"labels": LABELS, "tables": tables, "payload": payload}, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
         .replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
     )
+    title_data_attrs = (
+        f' data-title-zh="{esc(tab_title_zh)}" data-title-en="{esc(tab_title_en)}"'
+        if tab_title_zh and tab_title_en
+        else ""
+    )
     document = (
-        '<!doctype html><html lang="en" data-lang="en" data-theme="light"><head><meta charset="utf-8">'
+        f'<!doctype html><html lang="en" data-lang="en" data-theme="light"{title_data_attrs}><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data:; connect-src \'none\'; base-uri \'none\'">'
-        f'<title>{esc(manifest["workspace_name"])} · {tab_title}</title><style>' + CSS + "</style></head><body>"
+        f'<title>{esc(manifest["workspace_name"])} · {esc(tab_title)}</title><style>' + CSS + "</style></head><body>"
         + body
         + '<noscript>汇总可直接阅读；搜索与导出需启用 JavaScript。</noscript>'
         + '<script id="report-data" type="application/json">' + embedded + '</script>'

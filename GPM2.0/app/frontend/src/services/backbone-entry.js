@@ -12,9 +12,15 @@ export function backboneRoles(backbone, locale = "en") {
     : en
       ? "Reference"
       : "参考";
+  const donorDatasets = user && Array.isArray(entry?.donor_datasets)
+    ? entry.donor_datasets.filter((item) => typeof item === "string" && item.trim())
+    : [];
+  const comparisonLabel = user ? String(entry?.comparison?.label || "").trim() : "";
   return {
     user,
     direct,
+    donorLgz: user && !direct,
+    modeCode: user ? (direct ? "C" : "B") : "A",
     self,
     working,
     comparison: self
@@ -22,6 +28,9 @@ export function backboneRoles(backbone, locale = "en") {
       : en
         ? "External comparison reference"
         : "外部比较参考",
+    comparisonLabel,
+    donorDatasets,
+    donorCount: donorDatasets.length,
     baseline: direct
       ? en
         ? "Input backbone (LGZ repair not run)"
@@ -29,6 +38,81 @@ export function backboneRoles(backbone, locale = "en") {
       : "LGZ",
     targetOrder: user ? entry.target_order || [] : [],
     sequenceAvailable: backbone?.fasta_available !== false,
+  };
+}
+
+export function describePackageEntryPresentation(summary, backbone, locale = "en") {
+  const en = locale === "en";
+  const roles = backboneRoles(backbone, locale);
+  const entryMode = summary?.entryMode || null;
+  let entryBadge = null;
+  if (entryMode === "reference_lgz") {
+    entryBadge = {
+      mode: "A",
+      className: "is-entry-mode is-mode-a",
+      label: en ? "Mode A · Reference-guided · LGZ" : "Mode A · 参考引导 · LGZ",
+    };
+  } else if (entryMode === "backbone_lgz") {
+    entryBadge = {
+      mode: "B",
+      className: "is-entry-mode is-mode-b",
+      label: en ? "Mode B · User backbone · LGZ" : "Mode B · 自备骨架 · LGZ",
+    };
+  } else if (entryMode === "backbone_direct") {
+    entryBadge = {
+      mode: "C",
+      className: "is-entry-mode is-direct is-mode-c",
+      label: en ? "Mode C · Direct backbone (no LGZ)" : "Mode C · 自备骨架直通（未运行 LGZ）",
+    };
+  } else if (entryMode === "manual" && summary?.hasExplicitSummary) {
+    entryBadge = {
+      mode: "manual",
+      className: "is-entry-mode is-manual",
+      label: en ? "Local assembly" : "本地组装",
+    };
+  }
+
+  const donorCount = Number.isInteger(summary?.donorCount) && summary.donorCount > 0
+    ? summary.donorCount
+    : (entryMode === "backbone_lgz" && roles.donorCount > 0 ? roles.donorCount : 0);
+  const donorBadge = entryMode === "backbone_lgz" && donorCount > 0
+    ? {
+        count: donorCount,
+        label: en ? `${donorCount} donor${donorCount === 1 ? "" : "s"}` : `${donorCount} 个供体组装`,
+        tooltip: en
+          ? `${donorCount} explicit donor assembly dataset(s) (--ds) mapped onto the user backbone`
+          : `${donorCount} 个显式供体组装数据集（--ds）映射至自备骨架参与 LGZ 修补`,
+      }
+    : null;
+
+  const isUserBackboneMode = entryMode === "backbone_lgz" || entryMode === "backbone_direct";
+  const referenceMode = summary?.referenceMode || (roles.user ? (roles.self ? "self_backbone" : "external") : null);
+  const rawCmpLabel = String(summary?.comparisonLabel || (referenceMode === "external" ? roles.comparisonLabel : "") || "").trim();
+  let comparisonBadge = null;
+  if (isUserBackboneMode && referenceMode === "external") {
+    comparisonBadge = {
+      isExternal: true,
+      label: rawCmpLabel
+        ? (en ? `External ref: ${rawCmpLabel}` : `外部参考：${rawCmpLabel}`)
+        : (en ? "External comparison" : "外部参考对照"),
+      tooltip: en
+        ? "External comparison genome (--ref), independent of the working backbone axis"
+        : "外部比较参考基因组（--ref），独立于自备骨架工作坐标轴",
+    };
+  } else if (isUserBackboneMode && referenceMode === "self_backbone") {
+    comparisonBadge = {
+      isExternal: false,
+      label: en ? "Self-backbone axis" : "自身骨架对照",
+      tooltip: en
+        ? "Self-backbone coordinate comparison (not external validation)"
+        : "自身骨架坐标对照（非外部独立验证）",
+    };
+  }
+
+  return {
+    entryBadge,
+    donorBadge,
+    comparisonBadge,
   };
 }
 export function projectBackbone(state) {
