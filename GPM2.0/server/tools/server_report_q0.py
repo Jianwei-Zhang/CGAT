@@ -107,7 +107,8 @@ def collect_q0_decisions(root: Path):
                    "input_gap_joins": joins_by_kind["input_assembly_gap"],
                    "input_gap_n_bp": n_by_kind["input_assembly_gap"],
                    "unknown_joins": joins_by_kind["reference_unknown"],
-                   "unknown_join_n_bp": n_by_kind["reference_unknown"]}
+                   "unknown_join_n_bp": n_by_kind["reference_unknown"],
+                   "qc": construction.get("qc", "not_measured")}
         if fallback:
             summary["primary_scaffolds"] = len(fallback["records"])
         return {"mode": "unlocalized_primary_scaffolds" if fallback else "dataset_backbone",

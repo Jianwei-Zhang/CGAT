@@ -54,9 +54,9 @@ class RealSourceStructuralPipelineTests(unittest.TestCase):
         for orientation, duplicate in (("+", False), ("-", False), ("+", True), ("-", True)):
             with self.subTest(orientation=orientation, duplicate=duplicate), tempfile.TemporaryDirectory() as directory:
                 fixture = EvidenceFixture({"chr1": 50000})
-                sequence = dna(22000, 74) + "N" * 137 + dna(23000, 75)
+                sequence = dna(23000, 74) + "N" * 137 + dna(22000, 75)
                 source = fixture.source("assembly", sequence)
-                fixture.ref(source, (0, 22000), (0, 22000), strand=orientation)
+                fixture.ref(source, (0, 23000), (0, 23000), strand=orientation)
                 if duplicate:
                     fixture.source("clone", sequence)
                 root = complete_workspace(fixture, Path(directory))
@@ -74,12 +74,12 @@ class RealSourceStructuralPipelineTests(unittest.TestCase):
 
     def test_original_n_split_components_merge_only_with_independent_bridge(self):
         with tempfile.TemporaryDirectory() as directory:
-            fixture = EvidenceFixture({"chr1": 40000})
-            before, common, after = dna(4000, 701), dna(12000, 702), dna(4000, 703)
+            fixture = EvidenceFixture({"chr1": 60000})
+            before, common, after = dna(13000, 701), dna(12000, 702), dna(13000, 703)
             original = before + common + "N"*137 + common + after
             source = fixture.source("scaffold", original)
-            fixture.ref(source, (0, 4000), (0, 4000))
-            fixture.ref(source, (28137, 32137), (16000, 20000))
+            fixture.ref(source, (0, 13000), (0, 13000))
+            fixture.ref(source, (37137, 50137), (25000, 38000))
             fixture.source("bridge", before + common + after)
             # Its perfect crossing hit must not suppress the independent
             # bridge's two anchors after equivalent-context rejection.
@@ -91,19 +91,18 @@ class RealSourceStructuralPipelineTests(unittest.TestCase):
             self.assertEqual(self.run_pipeline(root), {"chr1": before + common + after})
             rows = [row for row in read_tsv(root / "metadata/grt_q_segments.tsv") if row["q_version"] == "q3"]
             self.assertTrue(all(row["dataset_name"] == "scaffold" for row in rows))
-            self.assertEqual([(row["source_start"], row["source_end"]) for row in rows], [("1", "16000"), ("28138", "32137")])
+            self.assertEqual([(row["source_start"], row["source_end"]) for row in rows], [("1", "25000"), ("37138", "50137")])
 
     def test_real_cross_dataset_overlap_uses_guide_and_releases_trimmed_source(self):
         for profile in ("baseline", "optimized"):
             with self.subTest(profile=profile), tempfile.TemporaryDirectory() as directory:
-                fixture = EvidenceFixture({"chr1": 40000})
-                before, overlap, after = dna(4000, 401), dna(12000, 402), dna(4000, 403)
-                left = fixture.source("same", before + overlap, dataset="left")
-                right = fixture.source("same", overlap + after, dataset="right")
-                # Exterior anchors only and a completed empty pre-q0 pair task
-                # deliberately leave the junction for actual downstream LGZ.
-                fixture.ref(left, (0, 4000), (0, 4000))
-                fixture.ref(right, (12000, 16000), (16000, 20000))
+                fixture = EvidenceFixture({"chr1": 60000})
+                before, overlap, after = dna(13000, 401), dna(12000, 402), dna(13000, 403)
+                left = fixture.source("left", before + overlap, dataset="backbone")
+                right = fixture.source("right", overlap + after, dataset="backbone")
+                # Exterior anchors only leave the junction for actual downstream LGZ.
+                fixture.ref(left, (0, 13000), (0, 13000))
+                fixture.ref(right, (12000, 25000), (25000, 38000))
                 fixture.source("bridge", before + overlap + after, dataset="guide")
                 root = complete_workspace(fixture, Path(directory))
                 prepared = run_prepare(root)
@@ -115,50 +114,50 @@ class RealSourceStructuralPipelineTests(unittest.TestCase):
                 self.assertTrue(any(p.get("source_overlap_support", {}).get("status") == "supported"
                                     for p in proofs if p.get("source_overlap_support") is not None))
                 source_rows = [row for row in read_tsv(root / "metadata/grt_q_segments.tsv") if row["q_version"] == "q3"]
-                right_row = next(row for row in source_rows if row["dataset_name"] == "right")
-                self.assertEqual((right_row["source_start"], right_row["source_end"]), ("12001", "16000"))
+                right_row = next(row for row in source_rows if row["contig_name"] == "right")
+                self.assertEqual((right_row["source_start"], right_row["source_end"]), ("12001", "25000"))
                 self.assertNotIn("guide", {row["dataset_name"] for row in source_rows})
 
     def test_removed_overlap_becomes_usable_on_another_chromosome(self):
         with tempfile.TemporaryDirectory() as directory:
-            fixture = EvidenceFixture({"chr1": 40000, "chr2": 70000})
-            before, common, after = dna(4000, 501), dna(12000, 502), dna(4000, 503)
-            left = fixture.source("same", before + common, dataset="left")
-            right = fixture.source("same", common + after, dataset="right")
-            fixture.ref(left, (0, 4000), (0, 4000))
-            fixture.ref(right, (12000, 16000), (16000, 20000))
-            fixture.source("bridge", before + common + after, dataset="z-guide")
+            fixture = EvidenceFixture({"chr1": 60000, "chr2": 70000})
+            before, common, after = dna(9000, 500) + dna(4000, 501), dna(12000, 502), dna(13000, 503)
+            left = fixture.source("left", before + common, dataset="backbone")
+            right = fixture.source("right", common + after, dataset="backbone")
+            fixture.ref(left, (0, 13000), (0, 13000))
+            fixture.ref(right, (12000, 25000), (25000, 38000))
+            fixture.source("bridge", before[-4000:] + common + after[:4000], dataset="z-guide")
             x_prefix, y_suffix = dna(20000, 504), dna(21000, 505)
-            x = fixture.source("x", x_prefix + common[:2000])
-            y = fixture.source("y", common[-2000:] + y_suffix)
+            x = fixture.source("x", x_prefix + common[:2000], dataset="chr2_ds")
+            y = fixture.source("y", common[-2000:] + y_suffix, dataset="chr2_ds")
             fixture.ref(x, (0, 20000), (0, 20000), chromosome="chr2")
             fixture.ref(y, (2000, 23000), (32000, 53000), chromosome="chr2")
             root = complete_workspace(fixture, Path(directory))
             prepared = run_prepare(root)
             self.assertEqual(prepared.returncode, 0, prepared.stderr)
             frozen = json.loads((root / "metadata/grt_q0_freeze.json").read_text())
-            frozen_right = next(row for row in frozen["sources"] if row["source"]["dataset"] == "right")
+            frozen_right = next(row for row in frozen["sources"] if row["source"] == {"dataset": "backbone", "contig": "right"})
             self.assertEqual(frozen_right["available"], [])
-            self.assertEqual(frozen_right["occupied"], [{"start": 0, "end": 16000}])
+            self.assertEqual(frozen_right["occupied"], [{"start": 0, "end": 25000}])
             self.assertEqual(self.run_pipeline(root), {"chr1": before + common + after, "chr2": x_prefix + common + y_suffix})
             q3 = [row for row in read_tsv(root / "metadata/grt_q_segments.tsv") if row["q_version"] == "q3"]
-            reused = [row for row in q3 if row["chr"] == "chr2" and row["dataset_name"] == "right"]
+            reused = [row for row in q3 if row["chr"] == "chr2" and row["contig_name"] == "right"]
             self.assertEqual([(row["source_start"], row["source_end"]) for row in reused], [("2001", "10000")])
             decisions = [json.loads(row["parameters_json"]).get("source_interval_authorization")
                          for row in read_tsv(root / "metadata/grt_evidence_registry.tsv")]
             decisions = [row for row in decisions if row]
             self.assertTrue(any(row["status"] == "accepted" and any(
-                released["source"]["dataset"] == "right" and released["intervals"] == [{"start": 0, "end": 12000}]
+                released["source"] == {"dataset": "backbone", "contig": "right"} and released["intervals"] == [{"start": 0, "end": 12000}]
                 for released in row.get("released_source_intervals", [])) for row in decisions))
             self.assertTrue(any(row["status"] == "accepted" and row["target_chr"] == "chr2"
-                                and row.get("source", {}).get("dataset") == "right"
+                                and row.get("source") == {"dataset": "backbone", "contig": "right"}
                                 and row["added_source_interval"] == {"start": 2000, "end": 10000} for row in decisions))
 
     def test_evidence_guided_short_q0_component_survives_length_filter(self):
         with tempfile.TemporaryDirectory() as directory:
             fixture = EvidenceFixture({"chr1": 200000})
             long, short = dna(130000, 801), dna(1200, 802)
-            a, b = fixture.source("long", long), fixture.source("short", short)
+            a, b = fixture.source("long", long, dataset="backbone"), fixture.source("short", short, dataset="backbone")
             fixture.ref(a, (0, len(long)), (0, len(long)))
             fixture.ref(b, (0, len(short)), (150000, 151200))
             root = complete_workspace(fixture, Path(directory))
