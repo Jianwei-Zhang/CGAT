@@ -284,6 +284,8 @@ class ModeBCReportUITests(unittest.TestCase):
                     ),
                 },
             }
+        else:
+            vm.pop("entry_overview", None)
         return vm
 
     def test_mode_a_preserves_exact_sections_ids_and_numbering(self):
