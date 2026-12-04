@@ -147,8 +147,19 @@ class JobProcSample(ProcSample):
 
 
 def fast_job_sample(
-    grant, *, proc=Path("/proc"), clock=None, env=None, legacy_pricing=False
+    grant, *, proc=Path("/proc"), clock=None, env=None, legacy_pricing=False, on_unavailable=None
 ):
+    """Return a fresh sample or None; optionally send the refusal reason to a callback.
+
+    The scheduler grant has no timestamp here: the caller owns its refresh.
+    The four-second deadline applies to the whole local observation, including a rescan.
+    Invalid explicit declarations still raise rather than falling back.
+    """
+    def unavailable(reason):
+        if on_unavailable is not None:
+            on_unavailable(reason)
+        return None
+
     clock = clock or time.monotonic
     started = clock()
     env = os.environ if env is None else env
@@ -158,9 +169,10 @@ def fast_job_sample(
         # This is a locally derived sample, not an independent scheduler brake.
         room, scheduler_limit = None, None
     if scheduler_limit is not None and source != "donau":
-        return None
+        return unavailable("scheduler limit from non-Donau source")
     if source == "launcher":  # additional room only, no allocation identity
-        return None
+        return unavailable("launcher room has no allocation identity")
+    stage = "memory membership"
     try:
         try:
             members = list(scope.memberships(proc / "self/cgroup"))
@@ -170,26 +182,29 @@ def fast_job_sample(
         explicit_memory = [entry for entry in members if not entry[0]]
         ((v2, member),) = explicit_memory or members or [(False, "")]
         donau = resources._donau_job_id(proc)
-        if source == "donau" and (not donau or not scheduler_limit):
-            return None
+        if source == "donau" and not donau:
+            return unavailable("missing or ambiguous Donau job identity")
+        if source == "donau" and not scheduler_limit:
+            return unavailable("missing Donau scheduler allocation")
         if donau and source != "donau" and not declared:
-            return None
+            return unavailable("Donau job without verified allocation")
         job_scope = None
         if donau:
             m = re.match(
                 rf"(/batch/container_{donau}_rg0_[A-Za-z0-9_]+)(?:/|$)", member
             )
             if not m:
-                return None
+                return unavailable("memory membership does not match Donau job")
             job_scope = Path(m[1])
         elif env.get("SLURM_JOB_ID"):
             m = re.search(rf"/job[_-]{re.escape(env['SLURM_JOB_ID'])}(?:/|$)", member)
             if m:
                 job_scope = Path(member[: m.end()])
         rows = []
+        stage = "memory hierarchy"
         mounts = list(scope.mount_scope(proc, v2, member)) if member else []
         if len(mounts) > 1:
-            return None
+            return unavailable("ambiguous memory mounts")
         if mounts:
             mount, leaf, root = mounts[0]
             try:
@@ -200,11 +215,11 @@ def fast_job_sample(
         finite = [row for row in rows if row[1] < scope.UNLIMITED]
         caps.extend(row[1] for row in finite)
         if not caps:
-            return None
+            return unavailable("no finite allocation")
         limit = min(caps)
         host = host_available()
         if host is None:
-            return None
+            return unavailable("host MemAvailable unavailable")
         bound = min(
             [limit, *(r[3] for r in rows), *([room] if room is not None else [])]
         )
@@ -219,7 +234,7 @@ def fast_job_sample(
             None,
         )
         if owned and donau and scheduler_limit and owned[1] != scheduler_limit:
-            return None  # inconsistent allocation, even if usage is unreadable
+            return unavailable("job cgroup limit differs from scheduler allocation")
         if (
             finite
             and all(r[2] is not None for r in finite)
@@ -232,10 +247,11 @@ def fast_job_sample(
                 or directory != mount / job_scope.relative_to(root)
                 or (scheduler_limit and maximum != scheduler_limit)
             ):
-                return None
+                return unavailable("memory owner does not match Donau allocation")
             own = min(
                 left, max(0, limit - used)
             )  # independently live even if the scheduler room is stale
+            stage = "memory event counters"
             if v2:
                 events = dict(
                     row.split()
@@ -253,13 +269,33 @@ def fast_job_sample(
             )
         else:
             scoped = job_scope is not None and not legacy_pricing
-            used = scope.process_rss(
-                proc, member, scope=job_scope, charge_swap=legacy_pricing or scoped
-            )
+            stage = "process RSS scan"
+            # A fully vanished PID is already skipped by process_rss. A PID
+            # exiting between reads can instead leave short or missing
+            # records. Never skip a still-visible PID or use the partial sum:
+            # discard it and repeat the complete identity-checked scan at most once.
+            for attempt in range(2):
+                try:
+                    used = scope.process_rss(
+                        proc, member, scope=job_scope, charge_swap=legacy_pricing or scoped
+                    )
+                    break
+                except (ProcessLookupError, FileNotFoundError, IndexError, ValueError) as exc:
+                    # process_rss wraps a missing file on a still-visible PID in
+                    # ValueError. Other ValueErrors (migration, identity or bad
+                    # counters) are not evidence of exit; refuse immediately.
+                    if isinstance(exc, ValueError) and not isinstance(
+                        exc.__context__, (FileNotFoundError, ProcessLookupError)
+                    ):
+                        raise
+                    if attempt:
+                        raise
+                    if clock() - started >= 4:
+                        return unavailable(f"process RSS scan: deadline before rescan: {exc}")
             own, alarms = max(0, limit - used), 0
             cls = JobProcSample if scoped else ProcSample
         if clock() - started > 4:
-            return None
+            return unavailable("sample exceeded four-second deadline")
         return cls(started, limit, own, min(bound, own), host, alarms, member)
-    except (OSError, ValueError, KeyError, IndexError):
-        return None
+    except (OSError, ValueError, KeyError, IndexError) as exc:
+        return unavailable(f"{stage}: {type(exc).__name__}: {exc}")

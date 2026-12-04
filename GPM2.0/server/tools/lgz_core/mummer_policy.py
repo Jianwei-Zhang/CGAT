@@ -5,10 +5,12 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from math import ceil
 
-from .job_headroom import AdmissionSample, JobProcSample
+from .job_headroom import AdmissionSample, JobProcSample, ProcSample
 
 G = 1 << 30
 GIANT = 1 << 27
+PROBE_ROWS = 4
+PROBE_WIDTH = 8
 
 
 def p90(values):
@@ -58,10 +60,10 @@ class Task:
 class Policy:
     def __init__(self, sample, width, tail, reserve):
         self.sample = sample
-        self.width = min(2, width)
         self.capacity = width
         self.tail = tail
         self.reserve = reserve
+        self.width = min(width, max(2, min(PROBE_WIDTH, self._probe_room() // (16 * G))))
         self.initial_base = self.b0 = sample.limit - sample.own
         self.last_cut = float("-inf")
         self.cohorts = OrderedDict()
@@ -71,6 +73,16 @@ class Policy:
         self.healthy = self.crossings = self.debt = 0
         self.alarm_quiet = None
         self.history = deque()
+
+    def _probe_room(self):
+        """Spend only verified spare room; a descendant-only RSS scan is not enough."""
+        s = self.sample
+        if isinstance(s, ProcSample) and not isinstance(s, JobProcSample):
+            return 0
+        if s.limit < 96 * G or s.own * 100 <= 65 * s.limit:
+            return 0
+        room = min(s.own, s.bound - self.reserve, s.host - min(16 * G, 15 * s.limit // 100))
+        return room if room >= 64 * G else 0
 
     def stats(self, task):
         key = task.cohort
@@ -99,6 +111,16 @@ class Policy:
             p = max((L + 2) // 3, 16 * b, (5 * prior + 3) // 4, task.high)
             return p, p
         warm = len(c.rows) >= 32
+        if not warm and task.size < self.tail and self._probe_room():
+            # base is already max(512 MiB, 32 * target_bp + 4 * query_bp),
+            # not the input file size. Keep the old 8*base upper for blind probes.
+            if len(c.rows) < PROBE_ROWS:
+                p, upper = max(4 * b, 2 * G, prior), max(8 * b, 4 * G)
+            else:
+                p = max(2 * b, (3 * known + 1) // 2, prior)
+                upper = max(2 * known, 2 * G)
+            h = max(p, upper, (115 * prior + 99) // 100, task.high)
+            return (h if c.frozen and downgrade else p), h
         typical, ratio = c.typical
         p = (
             max(b, (5 * typical + 3) // 4, ceil(5 * b * ratio / 4))
@@ -118,7 +140,7 @@ class Policy:
     def freeze(self, task, now):
         c = self.stats(task)
         if not c.frozen and not self.braked and self.last_cut != now:
-            self.last_cut = now
+            self.last_cut = self.epoch = now
             self.width = max(1, self.width // 2)
         c.frozen = True
         c.fresh = 0
@@ -208,7 +230,8 @@ class Policy:
         elif now - self.epoch >= 30 and (
             self.width < 8 or (now - self.quiet >= 120 and self.debt * 4 < bound - self.reserve)
         ):
-            self.width = min(self.capacity, self.width + 1)
+            step = 2 if self.width < 8 and self.debt * 4 < self._probe_room() else 1
+            self.width = min(self.capacity, self.width + step)
             self.epoch = now
 
     def fits(self, t, active, now, io_budget=0):
@@ -218,22 +241,27 @@ class Policy:
         cohort = self.stats(t)
         peers = [a for a, *_ in active]
         warm = len(cohort.rows) >= 32
+        probe = False
         if t.size >= GIANT:
             giants = [a for a in peers if a.size >= GIANT]
             if len(giants) >= 2 or (len(cohort.rows) < 3 and any(a.cohort[2] == t.cohort[2] for a in giants)):
                 return False
         elif not warm:
             cold = [a for a in peers if a.size < GIANT and len(self.stats(a).rows) < 32]
-            if len(cold) >= 2 or any(a.cohort == t.cohort for a in cold):
+            if t.size < self.tail and not cohort.frozen and self._probe_room():
+                probe = len(cohort.rows) < PROBE_ROWS
+                if probe and sum(len(self.stats(a).rows) < PROBE_ROWS for a in cold) >= PROBE_WIDTH:
+                    return False
+            elif len(cold) >= 2 or any(a.cohort == t.cohort for a in cold):
                 return False
         if self.tail <= t.size < GIANT:
             if not warm and sum(a.size >= self.tail for a in peers) >= 2:
                 return False
             if warm and now - self.last_tail < 30:
                 return False
-        return self.fits_io(io_budget, [*active, (t, 0, 0, 0)], now)
+        return self.fits_io(io_budget, [*active, (t, 0, 0, 0)], now, full_wave=probe)
 
-    def fits_io(self, io_budget, active, now):
+    def fits_io(self, io_budget, active, now, *, full_wave=False):
         s = self.sample
         L = s.limit
         if now - s.at > 4 or self.braked or self.alarm:
@@ -243,7 +271,14 @@ class Policy:
         quantile = not isinstance(s, AdmissionSample) or isinstance(s, JobProcSample)
         for a, _, peak, private in active:
             p, h = self.prices(a)
-            price = max(p if quantile else h, peak, a.high)
+            # A blind probe wave must fit at every upper simultaneously, not
+            # just the largest two spikes. Do not spend a probe's reservation
+            # on a subsequent reader or measured worker before calibration.
+            blind = (
+                s.limit >= 96 * G and a.size < min(GIANT, self.tail)
+                and len(self.stats(a).rows) < PROBE_ROWS
+            )
+            price = max(p if quantile and not (full_wave or blind) else h, peak, a.high)
             if a.heavy:
                 price = max(price, h, (5 * a.high + 3) // 4)
             total += price
