@@ -5,7 +5,7 @@ import sys
 import re
 import getopt
 import subprocess
-from FamilyTools import shell_command, rg_extract_script, mapped_bam
+from FamilyTools import shell_command, rg_extract_script, rg_count_script, mapped_bam
 import pysam
 import time
 from pysam import AlignmentFile
@@ -13,11 +13,40 @@ import Bio
 from Bio import SeqIO
 from collections import defaultdict
 
-# Keep the longest FASTA record, not the first two physical lines of seqkit's
-# wrapped output. Drain the sort so that pipefail reports genuine tool errors.
-TOP_READ_COMMAND = ("    set -o pipefail\n"
-                    "    seqkit sort -l -r -w 0 \"$TEMP_OUT\" | "
-                    "awk '/^>/{n++} n==1' > \"$TOP1_OUT\"\n")
+# Keep the single longest FASTA record (including multi-line wrapped records)
+# in O(1) RAM without loading/sorting the entire chunk via seqkit sort.
+TOP_READ_COMMAND = (
+    "    awk '\n"
+    "      /^>/ {\n"
+    "        if (hdr != \"\" && curlen > bestlen) { bestlen = curlen; besthdr = hdr; bestseq = seq }\n"
+    "        hdr = $0; seq = \"\"; curlen = 0; next\n"
+    "      }\n"
+    "      { line = $0; sub(/[ \\t\\r]+$/, \"\", line); seq = seq line; curlen += length(line) }\n"
+    "      END {\n"
+    "        if (hdr != \"\" && curlen > bestlen) { bestlen = curlen; besthdr = hdr; bestseq = seq }\n"
+    "        if (besthdr != \"\") { print besthdr; print bestseq }\n"
+    "      }\n"
+    "    ' \"$TEMP_OUT\" > \"$TOP1_OUT\"\n"
+)
+
+
+def is_low_complexity_kmer(kmer):
+	"""Return True for ambiguous or simple-repeat/microsatellite k-mers (>=21 bp).
+
+	Microsatellite 41-mers such as (AT)_20, (AC)_20, (TGTCT)_8, or homopolymers
+	have very few distinct 3-mers (<16 out of 39), match huge fractions of a
+	whole-genome read pool during Stage 1 pre-screening, and are always
+	discarded as high-frequency (>100) in Stage 3 anyway.
+	"""
+	seq = str(kmer).upper()
+	if not seq or "N" in seq:
+		return True
+	length = len(seq)
+	if length < 21:
+		return False
+	min_distinct_triplets = min(16, max(6, int((length - 2) * 0.4)))
+	distinct_triplets = len({seq[i:i + 3] for i in range(length - 2)})
+	return distinct_triplets < min_distinct_triplets
 
 
 class FindExtensionReads(object):
@@ -1112,53 +1141,69 @@ class FindExtensionReads(object):
 		# Get flag to determine extraction direction
 		flag = self.roundInput.elongation.base.flag
 		
-		# Extract k-mers with 9*kmer_size interval
-		kmers = []
-		
+		# Extract k-mers from the gap-adjacent end inward, skipping simple
+		# microsatellite / low-complexity k-mers so Stage 1 does not pull the
+		# whole genome's reads only to discard those k-mers as high-frequency.
+		def _iter_positions(stride):
+			if flag == 'left':
+				pos = seq_length - kmer_size
+				while pos >= 0:
+					yield pos
+					pos -= stride
+			else:
+				pos = 0
+				while pos + kmer_size <= seq_length:
+					yield pos
+					pos += stride
+
 		if flag == 'left':
-			# gap在右端，从右侧开始向左提取
 			print(f"flag='left': gap在右端，从右侧开始向左提取k-mer（间隔{interval} bp）")
-			start_pos = seq_length - kmer_size
-			
-			for i in range(kmer_num):
-				pos = start_pos - (i * step_size)
-				if pos < 0:
-					print(f"Note: Reached sequence start, extracted {i} k-mers")
-					break
-				kmer = kmerseq[pos:pos + kmer_size]
-				kmers.append(kmer)
-				
-				# Print first 5 and last 5 k-mers for verification
-				if i < 5 or i >= kmer_num - 5:
-					print(f"K-mer {i+1}: position {pos}, sequence: {kmer[:20]}...")
-					
-		else:  # flag == 'right'
-			# gap在左端，从左侧开始向右提取
+		else:
 			print(f"flag='right': gap在左端，从左侧开始向右提取k-mer（间隔{interval} bp）")
-			
-			for i in range(kmer_num):
-				pos = i * step_size
-				if pos + kmer_size > seq_length:
-					print(f"Note: Reached sequence end, extracted {i} k-mers")
+
+		normal_kmers = []
+		normal_seen = set()
+		raw_kmers = []
+		raw_seen = set()
+		skipped_low_complexity = 0
+
+		for idx, pos in enumerate(_iter_positions(step_size)):
+			kmer = str(kmerseq[pos:pos + kmer_size]).upper()
+			if idx < kmer_num and kmer not in raw_seen:
+				raw_seen.add(kmer)
+				raw_kmers.append(kmer)
+			if is_low_complexity_kmer(kmer):
+				skipped_low_complexity += 1
+				continue
+			if kmer not in normal_seen:
+				normal_seen.add(kmer)
+				normal_kmers.append(kmer)
+				if len(normal_kmers) <= 5:
+					print(f"K-mer {len(normal_kmers)}: position {pos}, sequence: {kmer[:20]}...")
+				if len(normal_kmers) >= kmer_num:
 					break
-				kmer = kmerseq[pos:pos + kmer_size]
-				kmers.append(kmer)
-				
-				# Print first 5 and last 5 k-mers for verification
-				if i < 5 or i >= kmer_num - 5:
-					print(f"K-mer {i+1}: position {pos}, sequence: {kmer[:20]}...")
 
-		print(f"Extracted {len(kmers)} k-mers with interval={interval} bp (forward only)")
+		# If a tandem tail consumed most of the coarse grid and left fewer than
+		# kmer_num normal k-mers, top up from the remaining normal sequence with
+		# non-overlapping stride kmer_size before falling back to raw k-mers.
+		if 0 < len(normal_kmers) < kmer_num and step_size > kmer_size:
+			for pos in _iter_positions(kmer_size):
+				kmer = str(kmerseq[pos:pos + kmer_size]).upper()
+				if is_low_complexity_kmer(kmer) or kmer in normal_seen:
+					continue
+				normal_seen.add(kmer)
+				normal_kmers.append(kmer)
+				if len(normal_kmers) >= kmer_num:
+					break
 
-		# De-duplicate k-mers
-		unique_kmers = set()
-		for kmer in kmers:
-			uppercase_kmer = str(kmer).upper()
-			unique_kmers.add(uppercase_kmer)
-		
-		print(f"After de-duplication: {len(unique_kmers)} unique k-mers (removed {len(kmers) - len(unique_kmers)} duplicates)")
+		if normal_kmers:
+			unique_kmers = normal_seen
+			print(f"Extracted {len(unique_kmers)} normal-complexity unique k-mers (skipped {skipped_low_complexity} low-complexity/microsatellite positions)")
+		else:
+			unique_kmers = raw_seen
+			print(f"Note: seed has no normal-complexity k-mers; falling back to {len(unique_kmers)} raw unique k-mers")
 		print(f"Note: Reverse complement sequences will be generated during frequency counting")
-		
+
 		# Return list of unique k-mer sequences (forward only)
 		return sorted(list(unique_kmers))
 
@@ -1497,12 +1542,9 @@ class FindExtensionReads(object):
 			f.write("BASENAME=$(basename \"$PART_FILE\")\n")
 			f.write("COUNT_FILE=\"$OUTPUT_DIR/${BASENAME}.counts\"\n")
 			f.write("\n")
-			# 使用 rg 搜索并统计频次（参照 test_rg_01.sh 的逻辑）
-			f.write("# 使用 rg 搜索所有序列并统计频次\n")
-			if self.strict_tools:
-				f.write('rg -o -F -I -f "$QUERY_FILE" "$PART_FILE" > "$COUNT_FILE.raw" || { code=$?; [ "$code" -eq 1 ] || exit "$code"; }\nset -o pipefail\nsort "$COUNT_FILE.raw" | uniq -c | awk \'{print $2, $1}\' > "$COUNT_FILE"\n')
-			else:
-				f.write("rg -o -F -I -f \"$QUERY_FILE\" \"$PART_FILE\" 2>/dev/null | sort | uniq -c | awk '{print $2, $1}' > \"$COUNT_FILE\" || touch \"$COUNT_FILE\"\n")
+			# 使用流式 rg (--no-mmap -j 1) + awk 统计频次，避免写出大 .raw 文件与全量 sort
+			f.write("# 使用流式 rg + awk 搜索所有序列并统计频次\n")
+			f.write(rg_count_script("$COUNT_FILE", strict=self.strict_tools))
 
 		os.chmod(script_path, 0o755)
 
@@ -1625,19 +1667,7 @@ class FindExtensionReads(object):
 			f.write("BASENAME=$(basename \"$PART_FILE\")\n")
 			f.write("RG_OUT=\"$OUTPUT_DIR/${BASENAME}.rough.fa\"\n")
 			f.write("TOP1_OUT=\"$OUTPUT_DIR/${BASENAME}.top1.fa\"\n")
-			f.write("TEMP_OUT=\"$OUTPUT_DIR/${BASENAME}.temp.fa\"\n")
-			if self.strict_tools:
-				f.write(rg_extract_script("$TEMP_OUT"))
-			else:
-				f.write("rg -f \"$KMER_FILE\" -F -B 1 -N -I \"$PART_FILE\" | grep -v '^--$' > \"$TEMP_OUT\" || true\n")
-			f.write("if [ -s \"$TEMP_OUT\" ]; then\n")
-			f.write("    cp \"$TEMP_OUT\" \"$RG_OUT\"\n")
-			f.write(TOP_READ_COMMAND)
-			f.write("    rm \"$TEMP_OUT\"\n")
-			f.write("else\n")
-			f.write("    touch \"$RG_OUT\"\n")
-			f.write("    rm -f \"$TEMP_OUT\"\n")
-			f.write("fi\n")
+			f.write(rg_extract_script("$RG_OUT", top1_destination="$TOP1_OUT", strict=self.strict_tools))
 		os.chmod(stage1_script, 0o755)
 		
 		parts_file = os.path.join(output_dir, f"{platform}_parts.txt")
@@ -1707,11 +1737,8 @@ class FindExtensionReads(object):
 			f.write(f"OUTPUT_DIR=\"{stage2_dir}\"\n")
 			f.write("BASENAME=$(basename \"$PART_FILE\")\n")
 			f.write("FINAL_OUT=\"$OUTPUT_DIR/${BASENAME}.final.fa\"\n")
-			f.write("if [ ! -s \"$PART_FILE\" ]; then touch \"$FINAL_OUT\"; exit 0; fi\n")
-			if self.strict_tools:
-				f.write(rg_extract_script("$FINAL_OUT"))
-			else:
-				f.write("rg -f \"$KMER_FILE\" -F -B 1 -N -I \"$PART_FILE\" | grep -v '^--$' > \"$FINAL_OUT\" || true\n")
+			f.write("if [ ! -s \"$PART_FILE\" ] || [ ! -s \"$KMER_FILE\" ]; then touch \"$FINAL_OUT\"; exit 0; fi\n")
+			f.write(rg_extract_script("$FINAL_OUT", strict=self.strict_tools))
 		os.chmod(stage2_script, 0o755)
 		
 		stage1_list_file = os.path.join(output_dir, f"{platform}_stage1_files.txt")
@@ -1901,8 +1928,14 @@ class FindExtensionReads(object):
 				kmer = kmerseq[pos:pos + self.kmer_size].upper()
 				expanded_kmers.append(kmer)
 		
-		kmer_list_expanded = sorted(list(set(expanded_kmers)))
-		print(f"扩展 K-mer 列表: {len(kmer_list_expanded)} 个唯一kmer")
+		unique_expanded = sorted(list(set(expanded_kmers)))
+		filtered_expanded = [k for k in unique_expanded if not is_low_complexity_kmer(k)]
+		if filtered_expanded:
+			kmer_list_expanded = filtered_expanded
+			print(f"扩展 K-mer 列表: {len(kmer_list_expanded)} 个正常复杂度唯一kmer（过滤低复杂度 {len(unique_expanded) - len(filtered_expanded)} 个）")
+		else:
+			kmer_list_expanded = unique_expanded
+			print(f"扩展 K-mer 列表: {len(kmer_list_expanded)} 个唯一kmer")
 		
 		if len(kmer_list_expanded) == 0:
 			print("Error: 扩展后未获取到任何kmer")

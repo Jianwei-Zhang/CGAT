@@ -2,7 +2,7 @@
 import gzip
 import hashlib
 import json
-from FamilyTools import content_hash
+from FamilyTools import content_hash, drop_file_cache
 from pathlib import Path
 
 from Bio.SeqIO.FastaIO import SimpleFastaParser
@@ -43,6 +43,7 @@ def _digest(paths, *, chunks=False, raw=False):
                 count += 1
             if not count or chunks and (count > 100000 or i < len(paths)-1 and count != 100000):
                 raise ValueError(f'Unexpected record count {count} in {path}')
+        drop_file_cache(path)
     return digest.hexdigest()
 
 

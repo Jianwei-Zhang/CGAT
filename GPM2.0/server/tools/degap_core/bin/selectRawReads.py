@@ -185,6 +185,8 @@ class selectRawReads(object):
 					reads_format = 'fasta'
 				# Always (re)build temporary index to ensure it points to current self.reads
 				self.readsDict = SeqIO.index_db(idx_path, self.reads, reads_format)
+				from FamilyTools import drop_file_cache
+				drop_file_cache(self.reads)
 				print(f"Built temporary reads index for depth filtering: {idx_path} (format={reads_format})")
 			except Exception as e:
 				print(f"ERROR: failed to build reads index for depth filtering: {e}")
@@ -320,6 +322,8 @@ class selectRawReads(object):
 
 		# Always (re)build temporary ONT index to ensure it points to current self.ont_reads
 		ont_readsDict = SeqIO.index_db(ont_idx_path, self.ont_reads, ont_format)
+		from FamilyTools import drop_file_cache
+		drop_file_cache(self.ont_reads)
 
 		# Store ONT readsDict for later use
 		self.ont_readsDict = ont_readsDict

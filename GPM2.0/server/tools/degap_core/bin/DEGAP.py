@@ -776,6 +776,8 @@ if data_type == 'mixed':
         print("Building HiFi reads index file...")
         print(f"Creating HiFi index for working file: {final_hifi_fa}")
         hifi_readsdict = SeqIO.index_db(hifi_idx_path, final_hifi_fa, 'fasta')
+        from FamilyTools import drop_file_cache
+        drop_file_cache(final_hifi_fa)
         print("HiFi index construction completed")
 
     # Check ONT index
@@ -796,6 +798,8 @@ if data_type == 'mixed':
             print("Building ONT reads index file...")
             print(f"Creating ONT index for working file: {final_ont_fa}")
             ont_readsdict = SeqIO.index_db(ont_idx_path, final_ont_fa, 'fasta')
+            from FamilyTools import drop_file_cache
+            drop_file_cache(final_ont_fa)
             print("ONT index construction completed")
     else:
         print("No ONT reads available for indexing")
@@ -859,6 +863,8 @@ else:
         print(f"Using file format: {file_format} (preprocessed working file)")
         print(f"Creating {data_type_label} index for working file: {working_file}")
         readsdict = SeqIO.index_db(idx_path, working_file, file_format)
+        from FamilyTools import drop_file_cache
+        drop_file_cache(working_file)
         print(f"{data_type_label} index construction completed")
 
 print ("BUILD DICT SUCCEED")

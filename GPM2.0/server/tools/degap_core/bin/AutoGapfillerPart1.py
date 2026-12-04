@@ -228,6 +228,8 @@ class ReadsPreprocessor:
             # 使用 SeqIO.index_db 创建索引
             readsdict = SeqIO.index_db(str(idx_file), str(fasta_file), 'fasta')
             readsdict.close()
+            from FamilyTools import drop_file_cache
+            drop_file_cache(fasta_file)
             print(f"  ✓ .idx index created: {idx_file}")
         except Exception as e:
             print(f"  ✗ Error building .idx index: {e}")
