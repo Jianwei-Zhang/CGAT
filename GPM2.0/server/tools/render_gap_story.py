@@ -53,7 +53,7 @@ def gap_card(vm):
                 ri = _intern_ctg(p.get('dataset'), p.get('name'))
         return [li, ri] if (li != -1 or ri != -1) else None
 
-    payload = {'tools': [[NAMES.get(t['tool'], t['tool']), t['status'], t.get('degap_global_href')] for t in tools], 'chr': []}
+    payload = {'tools': [[NAMES.get(t['tool'], t['tool']), t['status'], t.get('degap_global_href') if t['tool'] == 'degap' else None] for t in tools], 'chr': []}
     max_len = 1
     seen_states = set()
     for name, rows in groups.items():
@@ -70,8 +70,9 @@ def gap_card(vm):
                 st_code = 'retained' if d['state'] == 'partial' else d['state']
                 seen_states.add(st_code)
                 item = [st_code]
-                if d.get('edits') or d.get('candidates') or d.get('incomplete') or t.get('degap_jobs_by_gap', {}).get(gid):
-                    item.extend([d['edits'], d['candidates'], d['incomplete'], d['residual_n_bp'], t.get('degap_jobs_by_gap', {}).get(gid, [])])
+                degap_jobs = t.get('degap_jobs_by_gap', {}).get(gid, []) if t['tool'] == 'degap' else []
+                if d.get('edits') or d.get('candidates') or d.get('incomplete') or degap_jobs:
+                    item.extend([d['edits'], d['candidates'], d['incomplete'], d['residual_n_bp'], degap_jobs])
                 attempts.append(item)
             flk = _gap_flanks(name, g['start'], g['end'])
             data.append([gid, g['start'], g['end'], attempts, flk] if flk else [gid, g['start'], g['end'], attempts])
@@ -84,7 +85,9 @@ def gap_card(vm):
         payload['ctgs'] = ctg_pool
     total = ref['gap_matrix']['total_gap_count']
     # No HTML per gap/tool panel: very large denominators retain every locus.
-    data = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).replace('<', '\\u003c').replace('>', '\\u003e').replace('&', '\\u0026')
+    data = (json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
+            .replace('&', '\\u0026').replace('<', '\\u003c').replace('>', '\\u003e')
+            .replace('\u2028', '\\u2028').replace('\u2029', '\\u2029'))
     note = (bi('本批未记录有效的原始 gap 分母。', 'No valid original gap denominator for this batch.') if total is None else
             bi(f'{total:,} 个原始 Gap · {len(tools)} 个工具', f'{total:,} original gaps · {len(tools)} tools'))
     if total and 'original_loci' not in ref:
@@ -239,6 +242,15 @@ STYLE = '''<style>
 .gap-degap-links a:hover{filter:brightness(.97);text-decoration:none}
 .gap-inspector-svg{display:block;width:100%;height:auto}
 .gap-evidence{margin:.45rem 0}
+.gap-qc-card{margin:.5rem 0;padding:.55rem .72rem;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-subtle)}
+.gap-qc-head{display:flex;align-items:baseline;justify-content:space-between;gap:.4rem .75rem;flex-wrap:wrap;margin-bottom:.38rem;font-size:.77rem;color:var(--text-secondary)}
+.gap-qc-head strong{font-size:.79rem;color:var(--text-primary)}
+.gap-qc-chips{display:flex;flex-wrap:wrap;gap:.35rem .45rem;align-items:center}
+.gap-qc-chip{display:inline-flex;align-items:center;gap:.28rem;padding:.15rem .52rem;border-radius:999px;border:1px solid var(--border-default);background:var(--surface-panel);color:var(--text-secondary);font-size:.74rem;line-height:1.35;font-variant-numeric:tabular-nums}
+.gap-qc-chip.is-ok{border-color:var(--tone-ok-line);background:var(--tone-ok-bg);color:var(--tone-ok-ink);font-weight:600}
+.gap-qc-chip.is-warn{border-color:var(--tone-warn-line);background:var(--tone-warn-bg);color:var(--tone-warn-ink);font-weight:600}
+.gap-qc-chip.is-err{border-color:var(--tone-err-line);background:var(--tone-err-bg);color:var(--tone-err-ink);font-weight:600}
+.gap-qc-chip.is-info{border-color:var(--tone-info-line);background:var(--tone-info-bg);color:var(--tone-info-ink);font-weight:600}
 .gap-kv-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(205px,1fr));gap:.5rem .75rem;margin:.55rem 0;padding:.6rem .75rem;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-subtle)}
 .gap-kv-item{display:flex;flex-direction:column;gap:.12rem;min-width:0}
 .gap-kv-item small{font-size:.73rem;color:var(--text-muted);font-weight:500}
@@ -276,7 +288,9 @@ const pos=s=>`${fmt(s[0]+1)}–${fmt(s[1])}`;
 const states={closed:['●','已闭合','Closed'],retained:['○','未闭合','Unclosed'],unknown:['—','未验证','Unverified']};
 const normState=c=>c==='partial'?'retained':c;
 const reasons={repeat_slippage_unresolved_length:['重复区插入长度未定，保留原缺口', 'Repeat insertion length unresolved; original gap retained'],island_not_proven_trim_residual:['未证实为修剪残段', 'Clipped source remnant not established'],island_no_independent_consensus:['独立分子共识不足', 'Insufficient independent consensus'],island_locus_not_unique:['缺少全基因组唯一定位证据', 'Genome-wide unique placement not established'],missing_native_candidate:['原生结果缺少候选序列。','Native result lacked the candidate sequence.'],candidate_outside_native_attempt_or_missing:['该位点超出工具尝试范围或未产出候选序列。','Locus outside native attempt or no candidate emitted.'],conflicting_native_proposals:['同一位点存在多条冲突原生提案，未采纳。','Multiple conflicting native proposals overlapped this locus.'],flank_replacement_exceeds_policy_limit:['接缝侧翼替换长度超出安全上限，未采纳。','Junction flank replacement exceeded safety limit.'],incomplete_gap_kept_original:['候选仍含未闭合的残余 N 碱基，保留原 Gap。','Candidate still contained unresolved N bases; original gap retained.'],candidate_shorter_than_anchors:['候选短于侧翼锚点。','Candidate was shorter than a required flank anchor.'],native_anchors_do_not_reconstruct_baseline:['候选侧翼与原路径不一致。','The native flanks did not reproduce the baseline.'],native_junction_exterior_does_not_reconstruct_baseline:['接缝外围未与原路径吻合。','The junction exteriors did not match the baseline.'],native_integration_slice_disagrees_with_full_candidate:['取用片段与完整候选不一致。','The integration slice differed from the full candidate.'],unproven_native_overlap:['未能验证末端重叠。','The proposed overlap could not be verified.'],overlap_crosses_another_gap:['重叠区跨越了另一个 gap。','The overlap crossed another gap.'],candidate_has_no_filled_bases:['候选没有非 N 的填补碱基。','Candidate supplied no non-N bases.'],candidate_does_not_change_baseline:['候选与原路径相同。','Candidate did not change the baseline.'],native_anchor_absent:['候选中找不到对应的侧翼锚点。','The required flank anchor was absent.'],native_anchor_not_unique:['候选中的侧翼锚点不唯一。','The flank anchor was not unique in the candidate.'],gap_and_flank_cannot_be_separated:['无法将 gap 修改与已知侧翼可靠分开。','The gap edit could not be separated reliably from the known flank.'],native_change_not_bound_to_an_original_gap:['修改无法归属到原始 gap。','The change could not be bound to an original gap.'],projected_gap_unchanged:['候选投影到 gap 后没有改动。','The candidate projection did not change the gap.'],unanchored_partial_closure:['候选未同时锚定左右两翼（单侧局部填补或无桥接拼接），未采用。','Candidate was not anchored to both flanks (one-sided partial fill or unbridged join) and was not admitted.']};
-const methodLabels={short_island_bridge:['共识序列替换已核实的短残段', 'Consensus replaced a verified short remnant'],exact_anchors_gap_repair:['双侧精确侧翼锚点核验闭合','Verified exact dual-flank anchor bridge'],exact_anchors_joint_repair:['跨相邻缺口双侧精确锚点联合闭合','Verified joint multi-gap exact-anchor bridge'],exact_anchors_gap_deletion:['双侧精确锚点紧邻接合（移除占位 N）','Exact flank abutment (placeholder Ns removed)'],exact_anchors_overlap_closure:['双侧锚点同源重叠去重无缝闭合','Homologous flank overlap deduplicated (gapless)'],sealed_family_overlap:['多源同源重叠封存核验闭合','Verified multi-source homologous overlap closure'],sealed_family_junction:['多源接缝局部重塑封存核验闭合','Verified sealed junction-repaired closure'],validated_native_trace:['原生序列回溯与双侧锚点一致性核验闭合','Validated native sequence trace & dual-flank verification']};
+const methodLabels={short_island_bridge:['共识序列替换已核实的短残段', 'Consensus replaced a verified short remnant'],exact_anchors_gap_repair:['双侧精确侧翼锚点核验闭合','Verified exact dual-flank anchor bridge'],exact_anchors_joint_repair:['跨相邻缺口双侧精确锚点联合闭合','Verified joint multi-gap exact-anchor bridge'],exact_anchors_gap_deletion:['双侧精确锚点紧邻接合（移除占位 N）','Exact flank abutment (placeholder Ns removed)'],exact_anchors_overlap_closure:['双侧锚点同源重叠去重无缝闭合','Homologous flank overlap deduplicated (gapless)'],sealed_family_overlap:['多源同源重叠封存核验闭合','Verified multi-source homologous overlap closure'],sealed_family_junction:['多源接缝局部重塑封存核验闭合','Verified sealed junction-repaired closure'],validated_native_trace:['原生序列回溯与双侧锚点一致性核验闭合','Validated native sequence trace & dual-flank verification'],composed_native_trace_insertions:['复合原生轨迹插入核验闭合','Verified composed native trace insertion']};
+const methodShort={short_island_bridge:['短岛桥接','Short-island bridge'],exact_anchors_gap_repair:['双侧精确锚点','Exact dual anchors'],exact_anchors_joint_repair:['多缺口精确锚点','Joint exact anchors'],exact_anchors_gap_deletion:['紧邻接合','Exact abutment'],exact_anchors_overlap_closure:['重叠闭合','Overlap closure'],sealed_family_overlap:['多源重叠封存','Sealed overlap'],sealed_family_junction:['多源接缝封存','Sealed junction'],validated_native_trace:['原生轨迹核验','Native trace'],composed_native_trace_insertions:['复合原生轨迹','Composed trace']};
+const reasonShort={repeat_slippage_unresolved_length:['重复滑移长度未定','Repeat slippage'],island_not_proven_trim_residual:['短残段未证实','Unproven remnant'],island_no_independent_consensus:['独立共识不足','Low consensus'],island_locus_not_unique:['定位非唯一','Non-unique locus'],incomplete_gap_kept_original:['仍含残余 N','Residual N'],unanchored_partial_closure:['单侧未锚定','Unanchored partial'],flank_replacement_exceeds_policy_limit:['侧翼替换超限','Flank limit exceeded'],native_anchors_do_not_reconstruct_baseline:['侧翼锚点失配','Anchor mismatch'],native_junction_exterior_does_not_reconstruct_baseline:['接缝外围失配','Exterior mismatch'],native_integration_slice_disagrees_with_full_candidate:['切片不一致','Slice mismatch'],unproven_native_overlap:['重叠未证实','Unproven overlap'],overlap_crosses_another_gap:['重叠跨另一缺口','Crosses gap'],conflicting_native_proposals:['多提案冲突','Conflicting proposals'],native_anchor_absent:['缺少侧翼锚点','Anchor absent'],native_anchor_not_unique:['侧翼锚点不唯一','Non-unique anchor'],gap_and_flank_cannot_be_separated:['缺口与侧翼不可分','Unseparable flank'],candidate_shorter_than_anchors:['候选短于锚点','Shorter than anchors'],candidate_has_no_filled_bases:['无有效填补碱基','No non-N fill'],candidate_does_not_change_baseline:['未改动基线','Unchanged'],projected_gap_unchanged:['投影无改动','Unchanged'],missing_native_candidate:['缺少原生候选','Missing candidate'],candidate_outside_native_attempt_or_missing:['超出尝试范围','Outside attempt'],native_change_not_bound_to_an_original_gap:['未绑定原缺口','Unbound change']};
 const rank={closed:0,retained:1,unknown:2};
 function attrs(n,ci,gi,ti){n.dataset.storyOpen='auto-gap-inspector';n.dataset.gapChr=ci;n.dataset.gapIndex=gi;if(ti!==undefined&&ti!==null)n.dataset.toolIndex=ti}
 const maxLength=chr.reduce((m,r)=>Math.max(m,r[1]||0),1);
@@ -434,23 +448,32 @@ function shape(svg,span,ax,y,color,h=12,tip=''){
   svg.append(el);
 }
 function shortLbl(s,max=24){return !s?'':(s.length<=max?s:'…'+s.slice(-(max-1)));}
-function graph(window,gap,edit,cand,state,topLbl,midLbl,botLbl,flanks=null,inc=false,resN=null){
-  const svg=svgEl('svg',{viewBox:'0 0 860 176',class:'gap-inspector-svg',role:'img','aria-label':'Input → candidate → output / 原路径、候选与交付'});
+function seamMark(svg,x,y,h,color,tip){
+  const g=svgEl('g',{});
+  g.append(svgEl('path',{d:`M${x} ${y-5}v${h+10}`,stroke:color,'stroke-width':2.4}));
+  const cy=y+h/2;
+  g.append(svgEl('polygon',{points:`${x},${cy-4.5} ${x+4.5},${cy} ${x},${cy+4.5} ${x-4.5},${cy}`,fill:color,stroke:'var(--surface-panel)','stroke-width':'1'}));
+  if(tip)g.append(svgEl('title',{},tip));
+  svg.append(g);
+}
+function graph(win,gap,edit,cand,state,topLbl,midLbl,botLbl,flanks=null,inc=false,resN=null){
+  const zh=document.documentElement.dataset.lang!=='en';
+  const svg=svgEl('svg',{viewBox:'0 0 860 182',class:'gap-inspector-svg',role:'img','aria-label':'Input → candidate → output / 原路径、候选与交付'});
   const defs=svgEl('defs',{}),pat=svgEl('pattern',{id:'cgat-auto-gap-hatch',width:'6',height:'6',patternUnits:'userSpaceOnUse',patternTransform:'rotate(45)'});
   pat.append(svgEl('line',{x1:'0',y1:'0',x2:'0',y2:'6',stroke:'var(--border-strong)','stroke-width':'2'}));
   defs.append(pat);svg.append(defs);
-  const ax=scale(...window), green='var(--gen-closed)';
+  const ax=scale(...win), green='var(--gen-closed)';
   const lCol=flanks&&flanks.lCol!=null?`var(--ds-${flanks.lCol})`:'var(--ds-0)';
   const rCol=flanks&&flanks.rCol!=null?`var(--ds-${flanks.rCol})`:'var(--ds-3)';
   svg.append(svgEl('text',{x:10,y:38,'font-size':'11.5','font-weight':'600',fill:'var(--text-secondary)'},topLbl));
   svg.append(svgEl('text',{x:10,y:92,'font-size':'11.5','font-weight':'600',fill:'var(--text-secondary)'},midLbl));
-  svg.append(svgEl('text',{x:10,y:144,'font-size':'11.5','font-weight':'600',fill:'var(--text-primary)'},botLbl));
-  svg.append(svgEl('text',{x:112,y:16,'font-size':'10',fill:'var(--text-muted)'},fmt(window[0]+1)));
-  svg.append(svgEl('text',{x:834,y:16,'text-anchor':'end','font-size':'10',fill:'var(--text-muted)'},fmt(window[1])));
+  svg.append(svgEl('text',{x:10,y:146,'font-size':'11.5','font-weight':'600',fill:'var(--text-primary)'},botLbl));
+  svg.append(svgEl('text',{x:112,y:16,'font-size':'10',fill:'var(--text-muted)'},fmt(win[0]+1)));
+  svg.append(svgEl('text',{x:834,y:16,'text-anchor':'end','font-size':'10',fill:'var(--text-muted)'},fmt(win[1])));
 
   // Track 1: LGZ original flanking contigs + original gap
-  if(window[0]<gap[0])shape(svg,[window[0],gap[0]],ax,26,lCol,13,`${flanks?.lName||topLbl} · ${pos([window[0],gap[0]])}`);
-  if(gap[1]<window[1])shape(svg,[gap[1],window[1]],ax,26,rCol,13,`${flanks?.rName||topLbl} · ${pos([gap[1],window[1]])}`);
+  if(win[0]<gap[0])shape(svg,[win[0],gap[0]],ax,26,lCol,13,`${flanks?.lName||topLbl} · ${pos([win[0],gap[0]])}`);
+  if(gap[1]<win[1])shape(svg,[gap[1],win[1]],ax,26,rCol,13,`${flanks?.rName||topLbl} · ${pos([gap[1],win[1]])}`);
   const gx0=ax(gap[0]),gx1=ax(gap[1]),gw=Math.max(6,gx1-gx0);
   if(flanks?.lName&&gx0-112>90)svg.append(svgEl('text',{x:(112+gx0)/2,y:21,'text-anchor':'middle','font-size':'9.5',fill:'var(--text-secondary)'},shortLbl(flanks.lName)));
   if(flanks?.rName&&834-gx1>90)svg.append(svgEl('text',{x:(gx1+834)/2,y:21,'text-anchor':'middle','font-size':'9.5',fill:'var(--text-secondary)'},shortLbl(flanks.rName)));
@@ -459,29 +482,45 @@ function graph(window,gap,edit,cand,state,topLbl,midLbl,botLbl,flanks=null,inc=f
   svg.append(gRect);
   svg.append(svgEl('text',{x:Math.min(796,Math.max(150,(gx0+gx1)/2)),y:16,'text-anchor':'middle','font-size':'10','font-weight':'700',fill:'var(--tone-warn-ink)'},`${fmt(gap[1]-gap[0])} N`));
 
+  const gateShort=r=>{if(!r)return '';const s=reasonShort[r];return s?(zh?s[0]:s[1]):r;};
+  const gateFull=r=>{if(!r)return '';const f=reasons[r];return f?(zh?f[0]:f[1]):r;};
+
   if(cand&&cand.before){
-    shape(svg,[window[0],window[1]],ax,81,'var(--surface-muted)',10);
+    shape(svg,[win[0],win[1]],ax,81,'var(--surface-muted)',10);
     const ca=ax(cand.before[0]),cb=ax(cand.before[1]),cw=Math.max(8,cb-ca);
-    const cRect=svgEl('rect',{x:ca,y:79,width:cw,height:14,rx:2.5,fill:'var(--tone-warn-bg)',stroke:'var(--gen-patch)','stroke-dasharray':'3 2'});
-    cRect.append(svgEl('title',{},`Withheld candidate · ${pos(cand.before)} (${fmt(cand.before[1]-cand.before[0])} bp)`));
+    const cRect=svgEl('rect',{x:ca,y:79,width:cw,height:14,rx:2.5,fill:'var(--tone-warn-bg)',stroke:'var(--gen-patch)','stroke-width':'1.4','stroke-dasharray':'3 2'});
+    const rFull=gateFull(cand.reason);
+    cRect.append(svgEl('title',{},`Withheld candidate · ${pos(cand.before)} (${fmt(cand.before[1]-cand.before[0])} bp)${rFull?' · '+rFull:''}`));
     svg.append(cRect);
+    const rTag=gateShort(cand.reason);
+    const gateLbl=(zh?'✗ 未采纳':'✗ Withheld')+(rTag?' · '+rTag:'');
+    svg.append(svgEl('text',{x:Math.min(770,Math.max(175,(ca+cb)/2)),y:72,'text-anchor':'middle','font-size':'9.8','font-weight':'700',fill:'var(--tone-warn-ink)'},gateLbl));
+  }else if(cand&&!cand.before){
+    svg.append(svgEl('line',{x1:112,y1:86,x2:834,y2:86,stroke:'var(--tone-warn-line)','stroke-width':'1.6','stroke-dasharray':'4 3'}));
+    const rTag=gateShort(cand.reason), rFull=gateFull(cand.reason);
+    const gateLbl=(zh?'✗ 候选未通过准入':'✗ Candidate failed gate')+(rTag?' · '+rTag:'');
+    const pill=svgEl('rect',{x:288,y:75,width:370,height:22,rx:11,fill:'var(--tone-warn-bg)',stroke:'var(--tone-warn-line)'});
+    if(rFull)pill.append(svgEl('title',{},rFull));
+    svg.append(pill);
+    svg.append(svgEl('text',{x:473,y:89.5,'text-anchor':'middle','font-size':'10','font-weight':'600',fill:'var(--tone-warn-ink)'},gateLbl));
   }
   if(edit){
     const [a,b]=edit.before,[u,v]=edit.after;
-    if(a<gap[0])shape(svg,[a,gap[0]],ax,25,'var(--gen-patch)',15,`Trimmed flank · ${pos([a,gap[0]])} (${fmt(gap[0]-a)} bp)`);
-    if(b>gap[1])shape(svg,[gap[1],b],ax,25,'var(--gen-patch)',15,`Trimmed flank · ${pos([gap[1],b])} (${fmt(b-gap[1])} bp)`);
-    const left=Math.max(0,u-(a-window[0])),right=v+(window[1]-b),out=scale(left,right);
-    svg.append(svgEl('text',{x:112,y:166,'font-size':'10',fill:'var(--text-muted)'},fmt(left+1)));
-    svg.append(svgEl('text',{x:834,y:166,'text-anchor':'end','font-size':'10',fill:'var(--text-muted)'},fmt(right)));
-    if(left<u)shape(svg,[left,u],out,133,lCol,13,`${flanks?.lName||botLbl} · ${pos([left,u])}`);
-    if(v<right)shape(svg,[v,right],out,133,rCol,13,`${flanks?.rName||botLbl} · ${pos([v,right])}`);
-    shape(svg,[u,v],out,131,green,17,`${botLbl} · ${pos([u,v])} (${fmt(v-u)} bp)`);
+    if(a<gap[0])shape(svg,[a,gap[0]],ax,25,'var(--gen-patch)',15,`Trimmed left flank · ${pos([a,gap[0]])} (${fmt(gap[0]-a)} bp)`);
+    if(b>gap[1])shape(svg,[gap[1],b],ax,25,'var(--gen-patch)',15,`Trimmed right flank · ${pos([gap[1],b])} (${fmt(b-gap[1])} bp)`);
+    const left=Math.max(0,u-(a-win[0])),right=v+(win[1]-b),out=scale(left,right);
+    svg.append(svgEl('text',{x:112,y:170,'font-size':'10',fill:'var(--text-muted)'},fmt(left+1)));
+    svg.append(svgEl('text',{x:834,y:170,'text-anchor':'end','font-size':'10',fill:'var(--text-muted)'},fmt(right)));
+    if(left<u)shape(svg,[left,u],out,135,lCol,13,`${flanks?.lName||botLbl} · ${pos([left,u])}`);
+    if(v<right)shape(svg,[v,right],out,135,rCol,13,`${flanks?.rName||botLbl} · ${pos([v,right])}`);
     const ux=out(u),vx=out(v);
     if(v>u){
-      if(vx-ux>56)svg.append(svgEl('text',{x:(ux+vx)/2,y:143,'text-anchor':'middle','font-size':'10','font-weight':'700',fill:'#fff'},`${fmt(v-u)} bp`));
-      else svg.append(svgEl('text',{x:Math.min(790,Math.max(156,(ux+vx)/2)),y:166,'text-anchor':'middle','font-size':'10','font-weight':'700',fill:'var(--tone-ok-ink)'},`${fmt(v-u)} bp`));
+      shape(svg,[u,v],out,133,green,17,`${botLbl} · ${pos([u,v])} (${fmt(v-u)} bp)`);
+      if(vx-ux>56)svg.append(svgEl('text',{x:(ux+vx)/2,y:145,'text-anchor':'middle','font-size':'10','font-weight':'700',fill:'#fff'},`${fmt(v-u)} bp`));
+      else svg.append(svgEl('text',{x:Math.min(790,Math.max(156,(ux+vx)/2)),y:170,'text-anchor':'middle','font-size':'10','font-weight':'700',fill:'var(--tone-ok-ink)'},`${fmt(v-u)} bp`));
     }else{
-      svg.append(svgEl('text',{x:Math.min(790,Math.max(156,ux)),y:166,'text-anchor':'middle','font-size':'10','font-weight':'700',fill:'var(--tone-ok-ink)'},'0 bp (seamless)'));
+      seamMark(svg,ux,133,17,green,`0 bp seamless closure · ${botLbl} at ${fmt(u)} | ${fmt(u+1)} (direct overlap/abutment)`);
+      svg.append(svgEl('text',{x:Math.min(780,Math.max(170,ux)),y:170,'text-anchor':'middle','font-size':'10','font-weight':'700',fill:'var(--tone-ok-ink)'},zh?'0 bp (无缝接合)':'0 bp (seamless)'));
     }
     const pairs=edit.anchors||[];
     if(edit.native){
@@ -493,39 +532,66 @@ function graph(window,gap,edit,cand,state,topLbl,midLbl,botLbl,flanks=null,inc=f
       svg.append(svgEl('text',{x:112,y:106,'font-size':'9.5',fill:'var(--text-muted)'},fmt(rawLo+1)));
       svg.append(svgEl('text',{x:834,y:106,'text-anchor':'end','font-size':'9.5',fill:'var(--text-muted)'},fmt(rawHi)));
       pairs.forEach(([p,q])=>{
-        const poly=svgEl('polygon',{points:`${ax(p[0])},40 ${ax(p[1])},40 ${na(q[1])},81 ${na(q[0])},81`,fill:'var(--brand)',opacity:.22});
-        poly.append(svgEl('title',{},`Verified flank anchor · ${pos(p)} (${fmt(p[1]-p[0])} bp) ↔ ${pos(q)}`));
+        const isLeftA=p[1]<=a||p[1]<=gap[0];
+        const sideTag=isLeftA?'L':'R';
+        const pLen=p[1]-p[0];
+        const poly=svgEl('polygon',{points:`${ax(p[0])},39 ${ax(p[1])},39 ${na(q[1])},81 ${na(q[0])},81`,fill:'var(--brand)',opacity:'.22',stroke:'var(--brand)','stroke-opacity':'.45','stroke-width':'.75'});
+        poly.append(svgEl('title',{},`${sideTag} flank anchor · LGZ ${pos(p)} (${fmt(pLen)} bp) ↔ Native ${pos(q)}`));
         svg.append(poly);
-        shape(svg,p,ax,26,'var(--brand)',13,`Flank anchor · ${pos(p)} (${fmt(p[1]-p[0])} bp)`);
-        shape(svg,q,na,81,'var(--brand)',11,`Native anchor · ${pos(q)} (${fmt(q[1]-q[0])} bp)`);
+        shape(svg,p,ax,26,'var(--brand)',13,`${sideTag} LGZ anchor · ${pos(p)} (${fmt(pLen)} bp)`);
+        shape(svg,q,na,81,'var(--brand)',11,`${sideTag} Native anchor · ${pos(q)} (${fmt(q[1]-q[0])} bp)`);
+        // Connect Track 2 (Native anchor) → Track 3 (Delivered untouched flank)
+        let dp0=null,dp1=null,nq0=null,nq1=null;
+        if(p[0]<a){
+          const clipHi=Math.min(a,p[1]);
+          if(clipHi>p[0]){dp0=u-(a-p[0]);dp1=u-(a-clipHi);nq0=q[0];nq1=q[0]+(clipHi-p[0]);}
+        }else if(p[1]>b){
+          const clipLo=Math.max(b,p[0]);
+          if(p[1]>clipLo){dp0=v+(clipLo-b);dp1=v+(p[1]-b);nq0=q[0]+(clipLo-p[0]);nq1=q[1];}
+        }
+        if(dp0!==null&&dp1>dp0&&nq1>nq0){
+          const dPoly=svgEl('polygon',{points:`${na(nq0)},92 ${na(nq1)},92 ${out(dp1)},135 ${out(dp0)},135`,fill:'var(--brand)',opacity:'.16',stroke:'var(--brand)','stroke-opacity':'.35','stroke-width':'.7'});
+          dPoly.append(svgEl('title',{},`${sideTag} anchor → Delivered · Native ${pos([nq0,nq1])} ↔ Out ${pos([dp0,dp1])} (${fmt(dp1-dp0)} bp)`));
+          svg.append(dPoly);
+          shape(svg,[dp0,dp1],out,135,'var(--brand)',13,`${sideTag} Delivered anchor · ${pos([dp0,dp1])} (${fmt(dp1-dp0)} bp)`);
+        }
       });
       const nx0=na(edit.native[0]),nx1=na(edit.native[1]);
-      const admPath=svgEl('path',{d:`M${nx0} 95H${Math.max(nx0+2,nx1)}L${Math.max(ux+2,vx)} 131H${ux}Z`,fill:green,opacity:'.16'});
-      svg.append(admPath);
-      shape(svg,edit.native,na,79,green,15,`Native bridge · ${pos(edit.native)} (${fmt(edit.native[1]-edit.native[0])} bp)`);
-      if(edit.native[1]>edit.native[0]&&nx1-nx0>54)svg.append(svgEl('text',{x:(nx0+nx1)/2,y:90,'text-anchor':'middle','font-size':'10','font-weight':'700',fill:'#fff'},`${fmt(edit.native[1]-edit.native[0])} bp`));
+      if(edit.native[1]>edit.native[0]){
+        const admPath=svgEl('path',{d:`M${nx0} 94H${Math.max(nx0+2,nx1)}L${Math.max(ux+2,vx)} 133H${ux}Z`,fill:green,opacity:'.16'});
+        svg.append(admPath);
+        shape(svg,edit.native,na,79,green,15,`Native bridge · ${pos(edit.native)} (${fmt(edit.native[1]-edit.native[0])} bp)`);
+        if(nx1-nx0>54)svg.append(svgEl('text',{x:(nx0+nx1)/2,y:90,'text-anchor':'middle','font-size':'10','font-weight':'700',fill:'#fff'},`${fmt(edit.native[1]-edit.native[0])} bp`));
+      }else{
+        svg.append(svgEl('line',{x1:nx0,y1:94,x2:ux,y2:133,stroke:green,'stroke-width':'1.6','stroke-dasharray':'3 2',opacity:'.7'}));
+        seamMark(svg,nx0,79,15,green,`0 bp native seamless join at ${fmt(edit.native[0])}`);
+        svg.append(svgEl('text',{x:Math.min(780,Math.max(170,nx0)),y:72,'text-anchor':'middle','font-size':'9.5','font-weight':'700',fill:'var(--tone-ok-ink)'},zh?'0 bp (无缝接合)':'0 bp (seamless)'));
+      }
     }else if(v>u){
       const cLen=v-u,cPad=Math.max(1,Math.ceil(Math.max(cLen,gap[1]-gap[0])/3)),ca=scale(-cPad,cLen+cPad);
       const cx0=ca(0),cx1=ca(cLen);
-      svg.append(svgEl('path',{d:`M${cx0} 95H${cx1}L${Math.max(ux+2,vx)} 131H${ux}Z`,fill:green,opacity:'.16'}));
+      svg.append(svgEl('path',{d:`M${cx0} 94H${cx1}L${Math.max(ux+2,vx)} 133H${ux}Z`,fill:green,opacity:'.16'}));
       shape(svg,[0,cLen],ca,79,green,15,`Patch · ${fmt(cLen)} bp`);
       if(cx1-cx0>54)svg.append(svgEl('text',{x:(cx0+cx1)/2,y:90,'text-anchor':'middle','font-size':'10','font-weight':'700',fill:'#fff'},`${fmt(cLen)} bp`));
     }else{
-      shape(svg,[a,a],ax,80,green,13,'Direct join');
+      const sx=ax(a);
+      svg.append(svgEl('line',{x1:sx,y1:94,x2:ux,y2:133,stroke:green,'stroke-width':'1.6','stroke-dasharray':'3 2',opacity:'.7'}));
+      seamMark(svg,sx,79,15,green,'Direct 0 bp seamless join');
+      svg.append(svgEl('text',{x:Math.min(780,Math.max(170,sx)),y:72,'text-anchor':'middle','font-size':'9.5','font-weight':'700',fill:'var(--tone-ok-ink)'},zh?'0 bp (无缝接合)':'0 bp (seamless)'));
     }
   }else if(state==='retained'){
-    if(!cand||!cand.before){
+    if(!cand){
       svg.append(svgEl('line',{x1:112,y1:86,x2:834,y2:86,stroke:'var(--border-default)','stroke-width':'1.8','stroke-dasharray':'4 4'}));
-      const lblTxt=inc?(document.documentElement.dataset.lang==='en'?`Incomplete candidate (${resN!=null?fmt(resN)+' bp N left':'withheld'})`:`部分填补未闭合（${resN!=null?'残余 '+fmt(resN)+' bp N':'未采纳'}）`):(document.documentElement.dataset.lang==='en'?'No verified bridging candidate':'未产生通过核验的跨洞桥接候选');
-      svg.append(svgEl('rect',{x:318,y:75,width:310,height:22,rx:11,fill:'var(--surface-panel)',stroke:'var(--border-default)'}));
+      const lblTxt=inc?(zh?`部分填补未闭合（${resN!=null?'残余 '+fmt(resN)+' bp N':'未采纳'}）`:`Incomplete candidate (${resN!=null?fmt(resN)+' bp N left':'withheld'})`):(zh?'未产生通过核验的跨洞桥接候选':'No verified bridging candidate');
+      svg.append(svgEl('rect',{x:308,y:75,width:330,height:22,rx:11,fill:'var(--surface-panel)',stroke:'var(--border-default)'}));
       svg.append(svgEl('text',{x:473,y:89.5,'text-anchor':'middle','font-size':'10','font-weight':'600',fill:'var(--text-muted)'},lblTxt));
     }
-    svg.append(svgEl('text',{x:112,y:166,'font-size':'10',fill:'var(--text-muted)'},fmt(window[0]+1)));
-    svg.append(svgEl('text',{x:834,y:166,'text-anchor':'end','font-size':'10',fill:'var(--text-muted)'},fmt(window[1])));
-    if(window[0]<gap[0])shape(svg,[window[0],gap[0]],ax,133,lCol,13);
-    if(gap[1]<window[1])shape(svg,[gap[1],window[1]],ax,133,rCol,13);
-    svg.append(svgEl('rect',{x:gx0,y:132,width:gw,height:15,rx:2,fill:'url(#cgat-auto-gap-hatch)',stroke:'var(--border-strong)'}));
-    svg.append(svgEl('text',{x:Math.min(796,Math.max(150,(gx0+gx1)/2)),y:166,'text-anchor':'middle','font-size':'10','font-weight':'600',fill:'var(--text-muted)'},`${fmt(gap[1]-gap[0])} N (retained)`));
+    svg.append(svgEl('text',{x:112,y:170,'font-size':'10',fill:'var(--text-muted)'},fmt(win[0]+1)));
+    svg.append(svgEl('text',{x:834,y:170,'text-anchor':'end','font-size':'10',fill:'var(--text-muted)'},fmt(win[1])));
+    if(win[0]<gap[0])shape(svg,[win[0],gap[0]],ax,135,lCol,13);
+    if(gap[1]<win[1])shape(svg,[gap[1],win[1]],ax,135,rCol,13);
+    svg.append(svgEl('rect',{x:gx0,y:134,width:gw,height:15,rx:2,fill:'url(#cgat-auto-gap-hatch)',stroke:'var(--border-strong)'}));
+    svg.append(svgEl('text',{x:Math.min(796,Math.max(150,(gx0+gx1)/2)),y:170,'text-anchor':'middle','font-size':'10','font-weight':'600',fill:'var(--text-muted)'},`${fmt(gap[1]-gap[0])} N (retained)`));
   }
   return svg;
 }
@@ -650,15 +716,78 @@ function inspector(panel,ci,gi,initial,ctx=info){
       body.append(box);return;
     }
     const dsName=d=>d.startsWith('cgat_refinement_')?tools[i][0]:d;
+    function qcScorecard(e,c){
+      const card=node('div','gap-qc-card'),head=node('div','gap-qc-head'),chips=node('div','gap-qc-chips');
+      const strong=node('strong');strong.append(bi('准入质控过门摘要','Admission QC Gate Scorecard'));
+      head.append(strong);
+      if(e&&e.id){const idSp=node('span');idSp.append(document.createTextNode(e.id));head.append(idSp);}
+      card.append(head);
+      const addChip=(cls,zh,en)=>{const ch=node('span','gap-qc-chip'+(cls?' '+cls:''));ch.append(bi(zh,en));chips.append(ch);};
+      // 1. Outcome
+      if(s==='closed')addChip('is-ok','已闭合 ✓','Closed ✓');
+      else if(inc||cands.length)addChip('is-warn','未采纳 ✗','Withheld ✗');
+      else addChip('','未闭合','Retained');
+      // 2. Method
+      const mKey=(e&&e.method)||(c&&c.method)||null;
+      if(mKey&&methodShort[mKey])addChip('is-info',methodShort[mKey][0],methodShort[mKey][1]);
+      else if(mKey)addChip('is-info',mKey,mKey);
+      // 3. Left / Right Anchors
+      if(e){
+        let lAnch=e.left_anchor_bp||0, rAnch=e.right_anchor_bp||0;
+        if((!lAnch||!rAnch)&&e.anchors&&e.anchors.length){
+          e.anchors.forEach(([p])=>{
+            const al=p[1]-p[0];
+            if(al<=0)return;
+            if(p[1]<=e.before[0]||p[1]<=a)lAnch=Math.max(lAnch,al);
+            else if(p[0]>=e.before[1]||p[0]>=b)rAnch=Math.max(rAnch,al);
+          });
+        }
+        if(lAnch>0&&rAnch>0)addChip('is-info',`锚点 L ${fmt(lAnch)} bp · R ${fmt(rAnch)} bp`,`Anchors L ${fmt(lAnch)} bp · R ${fmt(rAnch)} bp`);
+        else if(lAnch>0)addChip('is-info',`左锚点 L ${fmt(lAnch)} bp`,`Left anchor L ${fmt(lAnch)} bp`);
+        else if(rAnch>0)addChip('is-info',`右锚点 R ${fmt(rAnch)} bp`,`Right anchor R ${fmt(rAnch)} bp`);
+        // 4. Flank trim / overlap
+        const lTrim=e.left_trim_bp!=null?e.left_trim_bp:Math.max(0,a-e.before[0]);
+        const rTrim=e.right_trim_bp!=null?e.right_trim_bp:Math.max(0,e.before[1]-b);
+        const ovTrim=e.overlap_trim_bp||0;
+        if(ovTrim>0)addChip('is-info',`重叠去重 -${fmt(ovTrim)} bp`,`Overlap trim -${fmt(ovTrim)} bp`);
+        else if(lTrim>0||rTrim>0)addChip('is-warn',`侧翼修剪 L -${fmt(lTrim)} / R -${fmt(rTrim)} bp`,`Flank trim L -${fmt(lTrim)} / R -${fmt(rTrim)} bp`);
+        else addChip('','侧翼修剪 0 bp','Flank trim 0 bp');
+        // 5. Residual N
+        const rN=e.residual_n_bp!=null?e.residual_n_bp:0;
+        if(rN===0)addChip('is-ok','残余 N 0 bp ✓','Residual N 0 bp ✓');
+        else addChip('is-warn',`残余 N ${fmt(rN)} bp ✗`,`Residual N ${fmt(rN)} bp ✗`);
+        // 6. Net Δbp
+        const befBp=e.before[1]-e.before[0], insBp=e.after[1]-e.after[0], dBp=insBp-befBp;
+        if(insBp===0)addChip('is-ok',`0 bp 无缝接合 (Δ ${fmt(dBp)} bp)`,`0 bp seamless (Δ ${fmt(dBp)} bp)`);
+        else addChip('is-info',`净变化 ${(dBp>=0?'+':'')+fmt(dBp)} bp`,`Net ${(dBp>=0?'+':'')+fmt(dBp)} bp`);
+        // Optional recorded QC metrics
+        if(typeof e.identity==='number')addChip('',`一致率 ${(e.identity*100).toFixed(2)}%`,`Identity ${(e.identity*100).toFixed(2)}%`);
+        if(typeof e.support==='number')addChip('is-info',`支持度 ${fmt(e.support)}${e.confidence_tier?' · '+e.confidence_tier:''}`,`Support ${fmt(e.support)}${e.confidence_tier?' · '+e.confidence_tier:''}`);
+        if(typeof e.candidate_count==='number'&&e.candidate_count>1)addChip('',`候选 ${fmt(e.candidate_count)} 条`,`${fmt(e.candidate_count)} candidates`);
+      }else{
+        const candN=(c&&c.residual_n_bp!=null)?c.residual_n_bp:n;
+        if(candN!=null&&candN>0)addChip('is-err',`候选残余 N ${fmt(candN)} bp ✗`,`Residual N ${fmt(candN)} bp ✗`);
+        else addChip('is-warn',`残余 N ${fmt(b-a)} bp ✗`,`Residual N ${fmt(b-a)} bp ✗`);
+        addChip('','净变化 0 bp','Net 0 bp');
+        if(c&&c.reason&&reasonShort[c.reason])addChip('is-warn',`阻断：${reasonShort[c.reason][0]}`,`Gate: ${reasonShort[c.reason][1]}`);
+        if(c&&typeof c.identity==='number')addChip('',`一致率 ${(c.identity*100).toFixed(2)}%`,`Identity ${(c.identity*100).toFixed(2)}%`);
+        if(c&&typeof c.support==='number')addChip('',`支持度 ${fmt(c.support)}`,`Support ${fmt(c.support)}`);
+        if(cands.length>1)addChip('',`未采纳候选 ${fmt(cands.length)} 条`,`${fmt(cands.length)} withheld`);
+      }
+      // 7. Cross-tool
+      if(tools.length>1)addChip(closed>0?'is-ok':'',`跨工具 ${closed}/${verified} 闭合`,`Cross-tool ${closed}/${verified} closed`);
+      card.append(chips);
+      return card;
+    }
     function add(e,c){
       const group=node('div','gap-evidence'),plotWrap=node('div','story-plot-frame');
       const hasAnch=Boolean(e&&e.anchors&&e.anchors.length);
       const hasTrim=Boolean(e&&(e.before[0]<a||e.before[1]>b));
       plotWrap.append(
         graph(window,[a,b],e,c,s,isZh()?'LGZ 原路径':'LGZ path',tools[i][0],isZh()?'交付结果':'Delivered',flanks,inc,n),
-        plotLegend(Boolean(e),hasAnch,hasTrim,Boolean(c&&c.before))
+        plotLegend(Boolean(e),hasAnch,hasTrim,Boolean(c))
       );
-      group.append(plotWrap);
+      group.append(plotWrap,qcScorecard(e,c));
 
       const kv=node('div','gap-kv-grid');
       if(flanks&&(flanks.lName||flanks.rName))addKv(kv,'两侧邻接组装片段','Flanking LGZ contigs',`${flanks.lName||'—'}  ↔  ${flanks.rName||'—'}`);

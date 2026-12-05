@@ -160,6 +160,53 @@ def project_edit(e, known):
                native=native, anchors=anchors)
     if isinstance(evidence.get("method"), str) and evidence["method"]:
         out["method"] = label(evidence["method"])
+    # Additive recorded QC/evidence metadata (never fabricated; backward compatible)
+    g_lo = min(known[g]["start"] for g in ids)
+    g_hi = max(known[g]["end"] for g in ids)
+    l_anch = r_anch = 0
+    for pair in anchors:
+        p = pair[0]
+        alen = p[1] - p[0]
+        if alen <= 0:
+            continue
+        if p[1] <= before[0] or p[1] <= g_lo:
+            l_anch = max(l_anch, alen)
+        elif p[0] >= before[1] or p[0] >= g_hi:
+            r_anch = max(r_anch, alen)
+    if l_anch > 0:
+        out["left_anchor_bp"] = l_anch
+    if r_anch > 0:
+        out["right_anchor_bp"] = r_anch
+    l_trim = max(0, g_lo - before[0])
+    r_trim = max(0, before[1] - g_hi)
+    if l_trim > 0:
+        out["left_trim_bp"] = l_trim
+    if r_trim > 0:
+        out["right_trim_bp"] = r_trim
+    junc = evidence.get("junction") if isinstance(evidence.get("junction"), dict) else None
+    if junc and type(junc.get("overlap_trim")) is int and junc["overlap_trim"] > 0:
+        out["overlap_trim_bp"] = junc["overlap_trim"]
+    elif evidence.get("exact_duplicate_overlap") is True and r_trim > 0:
+        out["overlap_trim_bp"] = r_trim
+    res_n = evidence.get("residual_n_bp")
+    if type(res_n) is int and res_n >= 0:
+        out["residual_n_bp"] = res_n
+    ident = evidence.get("identity")
+    if isinstance(ident, (int, float)) and not isinstance(ident, bool):
+        out["identity"] = round(float(ident), 6)
+    bridge = evidence.get("bridge") if isinstance(evidence.get("bridge"), dict) else None
+    assess = bridge.get("assessment") if bridge and isinstance(bridge.get("assessment"), dict) else None
+    sup = evidence.get("support")
+    if not (type(sup) is int and sup >= 0):
+        sup = assess.get("winner_votes") if assess else None
+    if type(sup) is int and sup >= 0:
+        out["support"] = sup
+    ctier = evidence.get("confidence_tier") or (bridge.get("confidence_tier") if bridge else None)
+    if isinstance(ctier, str) and ctier:
+        out["confidence_tier"] = label(ctier)
+    ccnt = evidence.get("candidate_count")
+    if type(ccnt) is int and ccnt >= 0:
+        out["candidate_count"] = ccnt
     return out
 
 
@@ -212,15 +259,33 @@ def gap_evidence(rows, tool, prov, final):
             proposals = r.get("edits") or [r]
             for proposal in proposals:
                 before = proposal.get("baseline_interval")
-                candidates.append(dict(before=span(before, empty=True) if before is not None else None,
-                                       source=source(proposal.get("replacement")),
-                                       reason=next((v for v in (r.get("island_reason"), r.get("detail"), r.get("reason")) if v in REASONS), None),
-                                       gap_ids=[k for k in r.get("gap_ids", []) if k in known]))
+                cand = dict(before=span(before, empty=True) if before is not None else None,
+                            source=source(proposal.get("replacement")),
+                            reason=next((v for v in (r.get("island_reason"), r.get("detail"), r.get("reason")) if v in REASONS), None),
+                            gap_ids=[k for k in r.get("gap_ids", []) if k in known])
+                c_res = proposal.get("residual_n_bp")
+                if not (type(c_res) is int and c_res >= 0):
+                    c_res = r.get("candidate_residual_n_bp")
+                if type(c_res) is int and c_res >= 0:
+                    cand["residual_n_bp"] = c_res
+                c_method = proposal.get("method") or r.get("method")
+                if isinstance(c_method, str) and c_method:
+                    cand["method"] = label(c_method)
+                c_ident = proposal.get("identity") if proposal.get("identity") is not None else r.get("identity")
+                if isinstance(c_ident, (int, float)) and not isinstance(c_ident, bool):
+                    cand["identity"] = round(float(c_ident), 6)
+                c_sup = proposal.get("support") if proposal.get("support") is not None else r.get("support")
+                if type(c_sup) is int and c_sup >= 0:
+                    cand["support"] = c_sup
+                candidates.append(cand)
         residual = g.get("candidate_residual_n_bp")
         if residual is not None and (type(residual) is not int or residual < 0): raise ValueError("invalid residual N count")
-        out[gid] = dict(state="retained" if state in ("unfilled", "rejected") else state,
-                        edits=admitted, candidates=candidates, residual_n_bp=residual,
-                        incomplete=g.get("reason") == "incomplete_gap_kept_original")
+        entry = dict(state="retained" if state in ("unfilled", "rejected") else state,
+                     edits=admitted, candidates=candidates, residual_n_bp=residual,
+                     incomplete=g.get("reason") == "incomplete_gap_kept_original")
+        if type(g.get("candidate_count")) is int and g["candidate_count"] >= 0:
+            entry["candidate_count"] = g["candidate_count"]
+        out[gid] = entry
     return out
 
 
