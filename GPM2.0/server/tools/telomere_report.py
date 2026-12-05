@@ -13,6 +13,7 @@ from render_refinement_report import bi, esc, fmt_int, status_badge
 from render_telomere_report import (
     _classify_end_bucket,
     _nat_sort_key,
+    _safe_json_embed,
     page,
     render_telomere_comparison_report,
     render_tool_telomere_report,
@@ -38,32 +39,527 @@ BLOCK = re.compile(
 )
 
 OVERVIEW_TELOMERE_STYLE = """<style>
-.tel-ov-bar{display:flex;align-items:center;justify-content:space-between;gap:.55rem .85rem;flex-wrap:wrap;margin-bottom:.65rem}
-.tel-ov-bar-left{display:flex;align-items:center;gap:.45rem;flex-wrap:wrap;font-size:var(--text-sm);color:var(--text-secondary)}
+.tel-ov-bar{display:flex;align-items:center;justify-content:space-between;gap:.55rem .85rem;flex-wrap:wrap;margin-bottom:.5rem}
+.tel-ov-bar-left{display:flex;align-items:center;gap:.45rem;flex-wrap:wrap;min-width:0;font-size:var(--text-sm);color:var(--text-secondary)}
 .tel-ov-bar-right{display:inline-flex;align-items:center;gap:.45rem;flex-wrap:wrap;margin-left:auto}
+.tel-ov-tabs{display:inline-flex;align-items:center;gap:.35rem;flex-wrap:wrap}
+.tel-ov-tab{display:inline-flex;align-items:center;gap:.4rem;padding:4px 10px;border:1px solid var(--border-subtle);border-radius:999px;background:var(--surface-subtle);color:var(--text-secondary);font-family:var(--font-sans);font-size:var(--text-sm);font-weight:500;line-height:1.3;cursor:pointer;transition:border-color .12s,background .12s,color .12s,box-shadow .12s}
+.tel-ov-tab:hover{border-color:var(--border-default);background:var(--surface-panel);color:var(--text-primary)}
+.tel-ov-tab[aria-pressed="true"]{border-color:var(--brand);background:var(--surface-panel);color:var(--text-primary);font-weight:600;box-shadow:inset 0 0 0 1px var(--brand)}
+.tel-ov-tab-cnt{padding:0 6px;border-radius:999px;background:var(--surface-muted);color:var(--text-muted);font-family:var(--font-mono);font-size:var(--text-xs);font-weight:600;line-height:1.45;font-variant-numeric:tabular-nums}
+.tel-ov-tab-cnt.is-ok{background:var(--tone-ok-bg);color:var(--tone-ok-ink)}
+.tel-ov-tab-cnt.is-err{background:var(--tone-warn-bg);color:var(--tone-warn-ink)}
 .refine-ext-link{display:inline-flex;align-items:center;padding:3px 9px;border-radius:999px;border:1px solid var(--tone-ok-line);background:var(--tone-ok-bg);color:var(--tone-ok-ink);font-size:var(--text-xs);font-weight:600;text-decoration:none;white-space:nowrap}
 .refine-ext-link:hover{filter:brightness(.97);text-decoration:none}
-.refine-ext-link.is-secondary{border-color:var(--border-default);background:var(--surface-subtle);color:var(--brand)}
-.tel-ov-tools{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:.55rem;margin-bottom:.7rem}
-.tel-ov-tool{display:flex;flex-direction:column;gap:.32rem;padding:.6rem .75rem;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-subtle);text-decoration:none;color:inherit;transition:border-color .12s,background .12s}
-a.tel-ov-tool:hover{border-color:var(--brand);background:var(--surface-panel);text-decoration:none}
-.tel-ov-tool.is-degap{border-color:var(--tone-ok-line);background:var(--surface-panel)}
-.tel-ov-tool-head{display:flex;align-items:center;justify-content:space-between;gap:.45rem}
-.tel-ov-tool-name{font-weight:650;font-size:.86rem;color:var(--text-primary)}
-.tel-ov-tool-kpis{display:flex;flex-wrap:wrap;gap:.35rem .85rem;font-size:.77rem;color:var(--text-muted);font-variant-numeric:tabular-nums}
-.tel-ov-tool-kpis b{color:var(--text-primary);font-weight:600}
-.tel-ov-tool-kpis b.is-gain{color:var(--tone-ok-ink)}
+.tel-ov-kpi-strip{display:flex;align-items:center;justify-content:space-between;gap:.45rem .85rem;flex-wrap:wrap;padding:.46rem .72rem;margin-bottom:.5rem;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-subtle);font-size:.78rem;color:var(--text-secondary);font-variant-numeric:tabular-nums}
+.tel-ov-kpi-items{display:inline-flex;align-items:center;gap:.35rem .85rem;flex-wrap:wrap}
+.tel-ov-kpi-item{display:inline-flex;align-items:center;gap:.3rem;white-space:nowrap}
+.tel-ov-kpi-item b{color:var(--text-primary);font-weight:650}
+.tel-ov-kpi-item b.is-gain{color:var(--tone-ok-ink)}
+.tel-ov-kpi-item code{font-size:.76rem}
+.tel-ov-hint{font-size:.74rem;color:var(--text-muted)}
+.tel-ov-legend{display:flex;align-items:center;justify-content:space-between;gap:.4rem .8rem;flex-wrap:wrap;margin:0 0 .5rem;font-size:.75rem;color:var(--text-muted)}
+.tel-ov-legend-items{display:inline-flex;align-items:center;gap:.35rem .8rem;flex-wrap:wrap}
+.tel-ov-key{display:inline-block;width:9px;height:9px;border-radius:50%;vertical-align:middle;margin-right:.28rem;flex-shrink:0}
+.tel-ov-key.st-admitted{background:var(--gen-closed)}
+.tel-ov-key.st-retained{background:var(--tone-info-ink)}
+.tel-ov-key.st-unresolved{background:var(--gen-patch)}
+.tel-ov-key.st-rejected{background:var(--gen-rejected)}
 .tel-ov-matrix{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:.42rem}
 .tel-ov-chr{display:flex;align-items:center;justify-content:space-between;gap:.35rem;padding:.34rem .55rem;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-panel);font-size:.77rem}
 .tel-ov-chr-name{font:600 .78rem/1.2 var(--font-mono);color:var(--text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .tel-ov-ends{display:inline-flex;align-items:center;gap:.25rem;flex-shrink:0}
-.tel-ov-pill{display:inline-flex;align-items:center;gap:3px;padding:1px 6px;border-radius:999px;font:600 .69rem/1.35 var(--font-mono);text-decoration:none;border:1px solid var(--border-subtle);background:var(--surface-subtle);color:var(--text-secondary)}
-a.tel-ov-pill:hover{border-color:var(--brand);text-decoration:none}
+.tel-ov-pill{display:inline-flex;align-items:center;gap:3px;padding:2px 7px;border-radius:999px;font:600 .69rem/1.35 var(--font-mono);text-decoration:none;border:1px solid var(--border-subtle);background:var(--surface-subtle);color:var(--text-secondary)}
+button.tel-ov-pill{cursor:pointer;transition:border-color .12s,transform .1s,filter .12s}
+button.tel-ov-pill:hover{border-color:var(--brand);transform:translateY(-1px);filter:brightness(.97)}
+button.tel-ov-pill:focus-visible{outline:2px solid var(--focus-ring);outline-offset:1px}
 .tel-ov-pill.st-admitted{border-color:var(--tone-ok-line);background:var(--tone-ok-bg);color:var(--tone-ok-ink)}
 .tel-ov-pill.st-retained{border-color:var(--tone-info-line);background:var(--tone-info-bg);color:var(--tone-info-ink)}
 .tel-ov-pill.st-unresolved{border-color:var(--tone-warn-line);background:var(--tone-warn-bg);color:var(--tone-warn-ink)}
 .tel-ov-pill.st-rejected{border-color:var(--tone-err-line);background:var(--tone-err-bg);color:var(--tone-err-ink)}
+.tel-info-sub{margin:0 0 .55rem;font-size:var(--text-sm);color:var(--text-secondary);font-variant-numeric:tabular-nums;display:flex;flex-wrap:wrap;align-items:center;gap:.35rem .75rem}
+.tel-info-sub code{font-size:var(--text-xs)}
+.tel-info-head{display:flex;align-items:center;justify-content:space-between;gap:.55rem;flex-wrap:wrap;padding-bottom:.65rem;margin-bottom:.65rem;border-bottom:1px solid var(--border-subtle)}
+.tel-modal-tools{display:flex;align-items:center;gap:.45rem;flex-wrap:wrap}
+.tel-modal-tools button,.tel-modal-tools>span{display:inline-flex;align-items:center;gap:.38rem;border:1px solid var(--border-default);border-radius:6px;background:var(--surface-panel);color:var(--text-secondary);padding:.36rem .72rem;font-family:var(--font-sans);font-size:var(--text-sm);font-weight:600;line-height:1.25}
+.tel-modal-tools button{cursor:pointer;transition:border-color .12s,background .12s,color .12s}
+.tel-modal-tools button:hover{border-color:var(--border-strong);background:var(--surface-subtle);color:var(--text-primary)}
+.tel-modal-tools [aria-pressed=true]{border-color:var(--brand);background:var(--brand-soft);color:var(--brand);box-shadow:inset 0 0 0 1px var(--brand)}
+.tel-modal-tools [aria-pressed=true].st-admitted{border-color:var(--gen-closed);background:var(--tone-ok-bg);color:var(--tone-ok-ink);box-shadow:inset 0 0 0 1px var(--gen-closed)}
+.tel-degap-links{display:inline-flex;align-items:center;gap:.45rem;flex-wrap:wrap}
+.tel-degap-links a{display:inline-flex;align-items:center;padding:.26rem .58rem;border-radius:var(--radius-sm);border:1px solid var(--tone-ok-line);background:var(--tone-ok-bg);color:var(--tone-ok-ink);font-size:.8rem;font-weight:600;text-decoration:none}
+.tel-degap-links a:hover{filter:brightness(.97);text-decoration:none}
+.tel-inspector-svg{display:block;width:100%;height:auto}
+.tel-ov-qc-card{margin:.5rem 0;padding:.55rem .72rem;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-subtle)}
+.tel-ov-qc-head{display:flex;align-items:baseline;justify-content:space-between;gap:.4rem .75rem;flex-wrap:wrap;margin-bottom:.38rem;font-size:.77rem;color:var(--text-secondary)}
+.tel-ov-qc-head strong{font-size:.79rem;color:var(--text-primary)}
+.tel-ov-qc-chips{display:flex;flex-wrap:wrap;gap:.35rem .45rem;align-items:center}
+.tel-ov-qc-chip{display:inline-flex;align-items:center;gap:.28rem;padding:.15rem .52rem;border-radius:999px;border:1px solid var(--border-default);background:var(--surface-panel);color:var(--text-secondary);font-size:.74rem;line-height:1.35;font-variant-numeric:tabular-nums}
+.tel-ov-qc-chip.is-ok{border-color:var(--tone-ok-line);background:var(--tone-ok-bg);color:var(--tone-ok-ink);font-weight:600}
+.tel-ov-qc-chip.is-info{border-color:var(--tone-info-line);background:var(--tone-info-bg);color:var(--tone-info-ink);font-weight:600}
+.tel-ov-qc-chip.is-warn{border-color:var(--tone-warn-line);background:var(--tone-warn-bg);color:var(--tone-warn-ink);font-weight:600}
+.tel-ov-qc-chip.is-err{border-color:var(--tone-err-line);background:var(--tone-err-bg);color:var(--tone-err-ink);font-weight:600}
+.tel-ov-kv-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(205px,1fr));gap:.5rem .75rem;margin:.55rem 0;padding:.6rem .75rem;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-subtle)}
+.tel-ov-kv-item{display:flex;flex-direction:column;gap:.12rem;min-width:0}
+.tel-ov-kv-item small{font-size:.73rem;color:var(--text-muted);font-weight:500}
+.tel-ov-kv-item span{font-size:.81rem;color:var(--text-primary);font-weight:600;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.tel-peer-list{display:inline-flex;flex-wrap:wrap;gap:.28rem .45rem;align-items:center}
+.tel-peer-tag{display:inline-flex;align-items:center;gap:.28rem;padding:1px 6px;border-radius:999px;font-size:.73rem;font-weight:500;border:1px solid var(--border-subtle);background:var(--surface-panel);color:var(--text-secondary)}
+.tel-peer-tag.is-admitted{border-color:var(--tone-ok-line);background:var(--tone-ok-bg);color:var(--tone-ok-ink);font-weight:600}
+.tel-peer-tag.is-retained{border-color:var(--tone-info-line);background:var(--tone-info-bg);color:var(--tone-info-ink)}
+.tel-peer-tag.is-rejected{border-color:var(--tone-err-line);background:var(--tone-err-bg);color:var(--tone-err-ink)}
+.tel-ov-verdict-err{border-left-color:var(--gen-rejected);background:var(--tone-err-bg)}
 </style>"""
+
+OVERVIEW_TELOMERE_SCRIPT = r"""<script data-cgat-ui="1" data-tel-story-ui="1">(()=>{
+const root=document.getElementById('auto-tel-story');
+const dataEl=document.getElementById('auto-tel-data');
+if(!root||!dataEl)return;
+const payload=JSON.parse(dataEl.textContent);
+const tools=payload.tools||[], chroms=payload.chroms||[], ends=payload.ends||{};
+const tabsBox=root.querySelector('[data-tel-tool-tabs]');
+const kpiBox=root.querySelector('[data-tel-kpi-strip]');
+const matrixBox=root.querySelector('[data-tel-matrix]');
+const seed=document.getElementById('tel-ov-svg-seed');
+const ns=seed&&seed.content&&seed.content.firstElementChild?seed.content.firstElementChild.namespaceURI:'';
+const node=(tag,cls,txt)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(txt!==undefined)n.textContent=txt;return n;};
+const bi=(zh,en)=>{const s=node('span');s.append(node('span','t-zh',zh),node('span','t-en',en));return s;};
+const svgEl=(tag,atts,txt)=>{const n=ns?document.createElementNS(ns,tag):document.createElement(tag);Object.entries(atts||{}).forEach(([k,v])=>n.setAttribute(k,String(v)));if(txt!==undefined)n.textContent=txt;return n;};
+const isZh=()=>document.documentElement.dataset.lang!=='en';
+const fmt=n=>Number(n).toLocaleString('en-US');
+const fmtSigned=n=>(typeof n==='number'&&Number.isFinite(n))?(n>0?'+'+fmt(n)+' bp':fmt(n)+' bp'):'—';
+const symMap={admitted:'+EXT',retained:'+',unresolved:'0',rejected:'!'};
+const bucketMeta={
+  admitted:['已采纳延伸','Admitted','is-ok'],
+  retained:['保留原有端粒','Retained +','is-info'],
+  unresolved:['未解决','Unresolved','is-warn'],
+  rejected:['未通过准入','Rejected','is-err'],
+};
+const q3Map={
+  already_present:['Q3 已有端粒','Present in q3'],
+  extended:['LGZ Step3 已延伸','Extended in LGZ step3'],
+  missing:['Q3 缺失待补','Missing in q3'],
+  unresolved:['Q3 未解决','Unresolved in q3'],
+  absent:['Q3 未检出','Absent in q3'],
+};
+const tierMap={
+  multi_molecule:['多分子独立佐证','Multi-molecule corroborated'],
+  single_molecule_best:['单分子最优候选','Single-molecule best'],
+};
+const reasonMap={
+  accepted:['双端锚点核验与独立分子佐证通过，已准入交付','Passed anchor certificate and molecule corroboration; admitted'],
+  not_targeted:['父本该端已检出端粒信号，无需重新延伸','Terminal motif already present in parent; not targeted'],
+  no_connections:['原生工具执行完成，但未找到满足阈值的端粒连接序列','Native tool ran cleanly; no qualifying telomeric linker found'],
+  all_ends_already_positive:['输入组装全部染色体端均已呈端粒阳性，无需修补','All chromosome ends already motif-positive in input; skipped'],
+  no_consensus_motif:['输入组装端粒投票未形成共识 Motif，跳过自动延伸','No consensus telomere motif voted from input; skipped'],
+  unchanged:['候选与父本末端序列一致，无新增延伸','Candidate matches parent end; no net extension'],
+  no_candidate:['该端未产出候选延伸序列','No candidate extension produced for this end'],
+  insufficient_support:['候选延伸未达到最小独立分子佐证要求，按严格准入规则不予采纳','Candidate below minimum independent molecule corroboration; withheld'],
+  insufficient_read_support:['候选比对未达到独立 read 佐证下界，未予采纳','Below minimum independent read corroboration; withheld'],
+  anchor_mismatch:['候选序列未完整保留父本末端非重复侧翼锚点，拒绝采纳','Candidate altered parent subtelomeric anchor; rejected'],
+  missing_after_motif:['延伸后末端未检出有效端粒重复信号，未予采纳','Extended sequence lacked qualifying terminal motif; withheld'],
+  internal_n_introduced:['延伸引入了内部未知碱基 N，拒绝采纳','Extension introduced internal N bases; rejected'],
+  failed:['工具在该批次执行失败','Tool execution failed in this batch'],
+};
+let activeTool=tools.length?tools[0].key:'';
+
+function renderKpi(tkey){
+  if(!kpiBox)return;
+  const t=tools.find(x=>x.key===tkey)||tools[0];
+  if(!t)return;
+  kpiBox.replaceChildren();
+  const items=node('div','tel-ov-kpi-items');
+  const addItem=(zh,en,val,cls)=>{
+    const sp=node('span','tel-ov-kpi-item');
+    sp.append(bi(zh,en),document.createTextNode(' '));
+    const b=node(cls==='code'?'code':'b',cls==='code'?'':cls,val);
+    sp.append(b);items.append(sp);
+  };
+  addItem('新增采纳','Admitted',typeof t.new_positive==='number'?fmt(t.new_positive):'—','is-gain');
+  const finTxt=typeof t.final_positive==='number'?`${fmt(t.final_positive)} / ${fmt(payload.total_ends||0)}`:'—';
+  addItem('最终阳性','Final +',finTxt,'');
+  const bpTxt=typeof t.accepted_bp==='number'?`+${fmt(t.accepted_bp)} bp`:'—';
+  addItem('净延伸','Net',bpTxt,'is-gain');
+  addItem('输入基线','Parent',payload.parent_id||'lgz','');
+  if(payload.motif)addItem('Motif','Motif',payload.motif,'code');
+  const hint=node('span','tel-ov-hint');
+  hint.append(bi('点击任意染色体端查看局部证据','Click any end for local evidence'));
+  kpiBox.append(items,hint);
+}
+
+function renderMatrix(tkey){
+  if(!matrixBox)return;
+  matrixBox.replaceChildren();
+  chroms.forEach(chrName=>{
+    const cell=node('div','tel-ov-chr');
+    const nm=node('span','tel-ov-chr-name',chrName);nm.title=chrName;
+    const endsWrap=node('span','tel-ov-ends');
+    ['L','R'].forEach(sc=>{
+      const key=`${chrName}.${sc}`;
+      const eObj=ends[key];
+      const rec=eObj&&eObj.by_tool?eObj.by_tool[tkey]:null;
+      if(!rec){
+        endsWrap.append(node('span','tel-ov-pill',`${sc}:—`));
+        return;
+      }
+      const bkt=rec.bucket||'unresolved';
+      const sym=symMap[bkt]||'0';
+      const btn=node('button','tel-ov-pill st-'+bkt,`${sc}:${sym}`);
+      btn.type='button';
+      btn.dataset.storyOpen='auto-tel-inspector';
+      btn.dataset.telChr=chrName;
+      btn.dataset.telSide=sc;
+      btn.dataset.telTool=tkey;
+      const tip=`${chrName}.${sc} · ${rec.reason||bkt}`;
+      btn.title=tip;btn.setAttribute('aria-label',tip);
+      endsWrap.append(btn);
+    });
+    cell.append(nm,endsWrap);
+    matrixBox.append(cell);
+  });
+}
+
+function selectOverviewTool(tkey){
+  activeTool=tkey;
+  if(tabsBox){
+    tabsBox.querySelectorAll('[data-tel-tool-tab]').forEach(b=>{
+      b.setAttribute('aria-pressed',String(b.dataset.telToolTab===tkey));
+    });
+  }
+  renderKpi(tkey);
+  renderMatrix(tkey);
+}
+
+if(tabsBox){
+  tabsBox.querySelectorAll('[data-tel-tool-tab]').forEach(b=>{
+    b.addEventListener('click',()=>selectOverviewTool(b.dataset.telToolTab));
+  });
+}
+
+function buildTelSvg(endObj,rec,toolInfo){
+  const zh=isZh();
+  const isLeft=endObj.side==='L';
+  const motif=rec.motif||payload.motif||'';
+  const svg=svgEl('svg',{viewBox:'0 0 860 184',class:'tel-inspector-svg',role:'img','aria-label':'Input end → Native evidence → Delivered end / 输入基线端、工具原生证据与交付端'});
+  const defs=svgEl('defs',{});
+  const pTel=svgEl('pattern',{id:'cgat-tel-ov-repeat',width:'6',height:'6',patternUnits:'userSpaceOnUse',patternTransform:'rotate(45)'});
+  pTel.append(svgEl('rect',{width:'6',height:'6',fill:'var(--gen-tel)',opacity:'.28'}));
+  pTel.append(svgEl('line',{x1:'0',y1:'0',x2:'0',y2:'6',stroke:'var(--gen-tel)','stroke-width':'2.1'}));
+  defs.append(pTel);
+  const pWarn=svgEl('pattern',{id:'cgat-tel-ov-warn',width:'6',height:'6',patternUnits:'userSpaceOnUse',patternTransform:'rotate(45)'});
+  pWarn.append(svgEl('rect',{width:'6',height:'6',fill:'var(--tone-warn-bg)'}));
+  pWarn.append(svgEl('line',{x1:'0',y1:'0',x2:'0',y2:'6',stroke:'var(--gen-patch)','stroke-width':'1.8'}));
+  defs.append(pWarn);
+  svg.append(defs);
+
+  // Track labels
+  svg.append(svgEl('text',{x:10,y:40,'font-size':'11.5','font-weight':'600',fill:'var(--text-secondary)'},zh?'q3 / 输入基线端':'q3 / Input end'));
+  svg.append(svgEl('text',{x:10,y:96,'font-size':'11.5','font-weight':'600',fill:'var(--text-secondary)'},toolInfo?toolInfo.name:(zh?'工具原生证据':'Native evidence')));
+  svg.append(svgEl('text',{x:10,y:152,'font-size':'11.5','font-weight':'600',fill:'var(--text-primary)'},zh?'交付端':'Delivered end'));
+
+  // Geometry: L (5' tip on left, extension grows left); R (3' tip on right, extension grows right)
+  const plotL=142, plotR=836, extSlot=210, stubW=plotR-plotL-extSlot;
+  const stubX=isLeft?(plotL+extSlot):plotL;
+  const tipX=isLeft?stubX:(stubX+stubW);
+  const innerX=isLeft?(stubX+stubW):stubX;
+  const anchW=56;
+  const anchX=isLeft?stubX:(stubX+stubW-anchW);
+
+  // Coordinate header if recorded
+  if(typeof endObj.window_start==='number'&&typeof endObj.window_end==='number'){
+    const cTxt=`${fmt(endObj.window_start+1)}–${fmt(endObj.window_end)} bp (${isLeft?"5' L":"3' R"})`;
+    svg.append(svgEl('text',{x:stubX+(isLeft?0:stubW),y:18,'text-anchor':isLeft?'start':'end','font-size':'10',fill:'var(--text-muted)'},cTxt));
+  }else{
+    svg.append(svgEl('text',{x:stubX+(isLeft?0:stubW),y:18,'text-anchor':isLeft?'start':'end','font-size':'10',fill:'var(--text-muted)'},isLeft?"5' Left end (L)":"3' Right end (R)"));
+  }
+
+  // Subtelomeric anchor band connecting Track 1 -> Track 2 -> Track 3
+  const bkt=rec.bucket||'unresolved';
+  const propBp=typeof rec.native_delta_bp==='number'?rec.native_delta_bp:0;
+  const accBp=typeof rec.accepted_delta_bp==='number'?rec.accepted_delta_bp:0;
+  if(propBp>0||accBp>0){
+    const band1=svgEl('polygon',{points:`${anchX},44 ${anchX+anchW},44 ${anchX+anchW},84 ${anchX},84`,fill:'var(--brand)',opacity:'.18',stroke:'var(--brand)','stroke-opacity':'.38','stroke-width':'.7'});
+    band1.append(svgEl('title',{},zh?'父本末端非重复侧翼锚点核验区':'Certified subtelomeric flank anchor zone'));
+    svg.append(band1);
+    const band2=svgEl('polygon',{points:`${anchX},100 ${anchX+anchW},100 ${anchX+anchW},140 ${anchX},140`,fill:'var(--brand)',opacity:'.15',stroke:'var(--brand)','stroke-opacity':'.32','stroke-width':'.7'});
+    band2.append(svgEl('title',{},zh?'核验锚点 → 交付端连续衔接':'Verified anchor → Delivered chromosome end'));
+    svg.append(band2);
+  }
+
+  // Helper to draw chromosome stub
+  function drawStub(y,opacity,tip){
+    const r=svgEl('rect',{x:stubX,y,width:stubW,height:16,rx:3,fill:'var(--ds-0)',opacity});
+    if(tip)r.append(svgEl('title',{},tip));
+    svg.append(r);
+    // Inner continuation break ticks
+    const dx=isLeft?-6:6;
+    svg.append(svgEl('line',{x1:innerX,y1:y-2,x2:innerX,y2:y+18,stroke:'var(--surface-panel)','stroke-width':'3'}));
+    svg.append(svgEl('line',{x1:innerX+dx,y1:y+2,x2:innerX+dx,y2:y+14,stroke:'var(--text-muted)','stroke-width':'1.2','stroke-dasharray':'2 2'}));
+  }
+
+  // Track 1: Input baseline end (q3 / parent)
+  drawStub(28,'.48',`${endObj.chrom}.${endObj.side} · ${zh?'输入基线端':'Input baseline end'} (${rec.q3_status||'—'})`);
+  const capW=42;
+  const capX=isLeft?stubX:(stubX+stubW-capW);
+  if(rec.parent_present){
+    const cap=svgEl('rect',{x:capX,y:25,width:capW,height:22,rx:3,fill:'url(#cgat-tel-ov-repeat)',stroke:'var(--gen-tel)','stroke-width':'1.4'});
+    cap.append(svgEl('title',{},`${zh?'父本已有端粒重复':'Parent telomere repeats present'} · rules: ${rec.before_rule_ids||'—'}`));
+    svg.append(cap);
+    svg.append(svgEl('text',{x:capX+capW/2,y:21,'text-anchor':'middle','font-size':'9.5','font-weight':'700',fill:'var(--tone-ok-ink)'},zh?'已有端粒 (+)':'Telomere (+)'));
+  }else{
+    const miss=svgEl('rect',{x:isLeft?(tipX-12):(tipX-6),y:26,width:18,height:20,rx:3,fill:'var(--tone-warn-bg)',stroke:'var(--gen-patch)','stroke-width':'1.2','stroke-dasharray':'3 2'});
+    miss.append(svgEl('title',{},zh?'输入基线该端缺失端粒信号，列为待修补目标':'Telomere repeats absent in parent; targeted for extension'));
+    svg.append(miss);
+    svg.append(svgEl('text',{x:tipX+(isLeft?-16:16),y:21,'text-anchor':isLeft?'end':'start','font-size':'9.5','font-weight':'700',fill:'var(--tone-warn-ink)'},rec.target?(zh?'缺失待补 (−)':'Missing target (−)'):(zh?'无端粒 (−)':'Absent (−)')));
+  }
+  svg.append(svgEl('line',{x1:tipX,y1:23,x2:tipX,y2:49,stroke:rec.parent_present?'var(--gen-tel)':'var(--gen-patch)','stroke-width':'2.2'}));
+
+  // Track 2: Native tool evidence
+  const showBp=propBp!==0?propBp:accBp;
+  if(showBp>0){
+    drawStub(84,'.24',`${toolInfo?toolInfo.name:'Tool'} · ${zh?'侧翼对齐锚定区':'Flank anchor region'}`);
+    svg.append(svgEl('rect',{x:anchX,y:84,width:anchW,height:16,rx:2,fill:'var(--brand)',opacity:'.55'}));
+    const extW=Math.max(48,Math.min(extSlot-18,Math.round(Math.log10(showBp+10)*44)));
+    const ex=isLeft?(stubX-extW-2):(stubX+stubW+2);
+    const admitted=bkt==='admitted';
+    const fill=admitted?'var(--gen-closed)':'url(#cgat-tel-ov-warn)';
+    const stroke=admitted?'var(--gen-tel)':(bkt==='rejected'?'var(--gen-rejected)':'var(--gen-patch)');
+    const eRect=svgEl('rect',{x:ex,y:81,width:extW,height:22,rx:3.5,fill,stroke,'stroke-width':admitted?'1.5':'1.4','stroke-dasharray':admitted?'':'4 2'});
+    const molTxt=rec.distinct_molecules!=null?`${rec.distinct_molecules} mol`:'';
+    const tierTxt=rec.support_tier||'';
+    eRect.append(svgEl('title',{},`${admitted?(zh?'通过准入延伸':'Admitted extension'):(zh?'未采纳原生候选':'Withheld native candidate')} · +${fmt(showBp)} bp${motif?' · '+motif:''}${molTxt?' · '+molTxt:''}${tierTxt?' · '+tierTxt:''}`));
+    svg.append(eRect);
+    if(admitted){
+      // Telomere repeat hatch near outer tip of extension
+      const hW=Math.min(extW-6,Math.max(18,Math.round(extW*0.42)));
+      const hx=isLeft?(ex+2):(ex+extW-hW-2);
+      svg.append(svgEl('rect',{x:hx,y:83,width:hW,height:18,rx:2,fill:'url(#cgat-tel-ov-repeat)',opacity:'.9'}));
+    }
+    svg.append(svgEl('text',{x:ex+extW/2,y:75,'text-anchor':'middle','font-size':'10','font-weight':'700',fill:admitted?'var(--tone-ok-ink)':(bkt==='rejected'?'var(--tone-err-ink)':'var(--tone-warn-ink)')},`+${fmt(showBp)} bp`+(admitted?'':(zh?' (未采纳)':' (withheld)'))));
+    if(motif){
+      svg.append(svgEl('text',{x:ex+extW/2,y:95.5,'text-anchor':'middle','font-size':'9','font-weight':'700',fill:admitted?'#fff':'var(--tone-warn-ink)'},motif));
+    }
+    // Molecule support pill on Track 2
+    if(rec.distinct_molecules!=null||rec.support_tier){
+      const pTxt=(rec.distinct_molecules!=null?`${fmt(rec.distinct_molecules)} ${zh?'独立分子':'mol'}`:'')+(rec.support_tier?((rec.distinct_molecules!=null?' · ':'')+rec.support_tier):'');
+      const px=isLeft?(stubX+anchW+14):(stubX+12);
+      const pw=Math.min(stubW-anchW-24,Math.max(115,pTxt.length*6.4+20));
+      const pPill=svgEl('rect',{x:px,y:81,width:pw,height:22,rx:11,fill:admitted?'var(--tone-ok-bg)':'var(--surface-panel)',stroke:admitted?'var(--tone-ok-line)':'var(--border-default)'});
+      pPill.append(svgEl('title',{},`${zh?'独立分子支持度':'Molecule corroboration'}: ${pTxt}`));
+      svg.append(pPill);
+      svg.append(svgEl('text',{x:px+pw/2,y:95,'text-anchor':'middle','font-size':'9.5','font-weight':'600',fill:admitted?'var(--tone-ok-ink)':'var(--text-secondary)'},pTxt));
+    }
+  }else if(showBp<0){
+    drawStub(84,'.35',`${toolInfo?toolInfo.name:'Tool'} · ${fmtSigned(showBp)}`);
+    svg.append(svgEl('rect',{x:isLeft?(stubX-120):(stubX+stubW+12),y:81,width:108,height:22,rx:11,fill:'var(--tone-warn-bg)',stroke:'var(--tone-warn-line)'}));
+    svg.append(svgEl('text',{x:isLeft?(stubX-66):(stubX+stubW+66),y:95,'text-anchor':'middle','font-size':'9.8','font-weight':'600',fill:'var(--tone-warn-ink)'},fmtSigned(showBp)));
+  }else{
+    svg.append(svgEl('line',{x1:plotL,y1:92,x2:plotR,y2:92,stroke:'var(--border-default)','stroke-width':'1.6','stroke-dasharray':'4 4'}));
+    const emptyTxt=bkt==='retained'?(zh?'父本原有端粒阳性 · 无需延伸':'Parent already telomere-positive · not targeted'):(zh?'未产出满足准入阈值的延伸候选':'No qualifying native extension candidate');
+    const ew=360, ex=(plotL+plotR-ew)/2;
+    svg.append(svgEl('rect',{x:ex,y:81,width:ew,height:22,rx:11,fill:'var(--surface-panel)',stroke:'var(--border-default)'}));
+    svg.append(svgEl('text',{x:ex+ew/2,y:95.5,'text-anchor':'middle','font-size':'10','font-weight':'600',fill:'var(--text-muted)'},emptyTxt));
+  }
+
+  // Track 3: Delivered end
+  drawStub(140,'.72',`${endObj.chrom}.${endObj.side} · ${zh?'最终交付端':'Delivered end'}`);
+  if(accBp>0&&bkt==='admitted'){
+    const extW=Math.max(48,Math.min(extSlot-18,Math.round(Math.log10(accBp+10)*44)));
+    const ex=isLeft?(stubX-extW):(stubX+stubW);
+    const dExt=svgEl('rect',{x:ex,y:137,width:extW,height:22,rx:3.5,fill:'var(--gen-closed)',stroke:'var(--gen-tel)','stroke-width':'1.4'});
+    dExt.append(svgEl('title',{},`${zh?'已写入交付序列的新增延伸段':'Admitted extension written to delivered assembly'} · +${fmt(accBp)} bp · after rules: ${rec.after_rule_ids||'—'}`));
+    svg.append(dExt);
+    const hW=Math.min(extW-6,Math.max(18,Math.round(extW*0.42)));
+    const hx=isLeft?(ex+2):(ex+extW-hW-2);
+    svg.append(svgEl('rect',{x:hx,y:139,width:hW,height:18,rx:2,fill:'url(#cgat-tel-ov-repeat)',opacity:'.92'}));
+    const newTip=isLeft?ex:(ex+extW);
+    svg.append(svgEl('line',{x1:newTip,y1:132,x2:newTip,y2:163,stroke:'var(--gen-tel)','stroke-width':'2.4'}));
+    svg.append(svgEl('text',{x:ex+extW/2,y:175,'text-anchor':'middle','font-size':'10','font-weight':'700',fill:'var(--tone-ok-ink)'},`+${fmt(accBp)} bp (${zh?'已采纳':'admitted'})`));
+  }else if(rec.final_present){
+    const cap=svgEl('rect',{x:capX,y:137,width:capW,height:22,rx:3,fill:'url(#cgat-tel-ov-repeat)',stroke:'var(--gen-tel)','stroke-width':'1.4'});
+    cap.append(svgEl('title',{},`${zh?'最终保留原有端粒':'Retained original telomere'} · rules: ${rec.after_rule_ids||rec.before_rule_ids||'—'}`));
+    svg.append(cap);
+    svg.append(svgEl('line',{x1:tipX,y1:133,x2:tipX,y2:162,stroke:'var(--gen-tel)','stroke-width':'2.2'}));
+    svg.append(svgEl('text',{x:capX+capW/2,y:175,'text-anchor':'middle','font-size':'9.8','font-weight':'600',fill:'var(--tone-info-ink)'},zh?'保留原有端粒 (+)':'Retained telomere (+)'));
+  }else{
+    svg.append(svgEl('line',{x1:tipX,y1:134,x2:tipX,y2:161,stroke:'var(--border-strong)','stroke-width':'2','stroke-dasharray':'3 2'}));
+    svg.append(svgEl('text',{x:tipX+(isLeft?-8:8),y:175,'text-anchor':isLeft?'end':'start','font-size':'9.8','font-weight':'600',fill:'var(--text-muted)'},zh?'维持原末端（未检出端粒）':'Original end retained (no telomere)'));
+  }
+  return svg;
+}
+
+function telPlotLegend(bkt,hasExt){
+  const bar=node('div','story-plot-key'),items=node('div','story-plot-key-items');
+  const addK=(st,zh,en)=>{
+    const sp=node('span','legend-item'),sw=node('i','swatch');
+    sw.setAttribute('style',st);sp.append(sw,bi(zh,en));items.append(sp);
+  };
+  addK('background:var(--ds-0);opacity:.72','染色体末端片段','Chromosome end');
+  addK('background:var(--gen-tel)','端粒重复序列','Telomere repeats');
+  if(hasExt||bkt==='admitted')addK('background:var(--gen-closed)','已采纳延伸段','Admitted extension');
+  if(bkt==='rejected'||bkt==='unresolved')addK('background:var(--tone-warn-bg);border:1px dashed var(--gen-patch)','未采纳/缺失端','Withheld / missing');
+  const note=node('span');
+  note.append(bi('三轨对照：上轨输入基线端 · 中轨工具原生证据 · 下轨交付端','3-track view: Input end → Native evidence → Delivered end'));
+  bar.append(items,note);
+  return bar;
+}
+
+function openTelInspector(panel,chrName,side,preferredTool){
+  const key=`${chrName}.${side}`;
+  const endObj=ends[key];
+  const out=panel.querySelector('[data-tel-inspector]');
+  if(!out||!endObj)return;
+  out.replaceChildren();
+
+  const toolEntries=tools.filter(t=>endObj.by_tool&&endObj.by_tool[t.key]);
+  const admittedCnt=toolEntries.filter(t=>endObj.by_tool[t.key].bucket==='admitted').length;
+  const sideZh=side==='L'?"5' (L)":"3' (R)";
+  const sideEn=side==='L'?"5' (L)":"3' (R)";
+  const titleEl=panel.querySelector('#path-event-title');
+  if(titleEl){
+    titleEl.replaceChildren(
+      document.createTextNode(`${chrName} · ${isZh()?sideZh:sideEn}　`),
+      bi(`${admittedCnt} / ${toolEntries.length} 个工具采纳延伸`,`${admittedCnt} / ${toolEntries.length} tools admitted`)
+    );
+  }
+
+  const subLine=node('div','tel-info-sub');
+  if(typeof endObj.window_start==='number'&&typeof endObj.window_end==='number'){
+    const sW=node('span');
+    sW.append(bi('末端检测区','Terminal window'),document.createTextNode(` ${fmt(endObj.window_start+1)}–${fmt(endObj.window_end)} bp`));
+    subLine.append(sW);
+  }
+  const sP=node('span');sP.append(bi('输入基线','Parent'),document.createTextNode(` ${payload.parent_id||'lgz'}`));
+  subLine.append(sP);
+  if(payload.motif){const mWrap=node('span');mWrap.append(document.createTextNode('Motif '),node('code',null,payload.motif));subLine.append(mWrap);}
+  subLine.append(node('code',null,key));
+
+  const top=node('div','tel-info-head'),tabBar=node('div','tel-modal-tools'),links=node('div','tel-degap-links'),body=node('div');
+  top.append(tabBar,links);
+  out.append(subLine,top,body);
+
+  function peerSummary(){
+    const wrap=node('span','tel-peer-list');
+    toolEntries.forEach(t=>{
+      const r=endObj.by_tool[t.key], bkt=r.bucket||'unresolved', meta=bucketMeta[bkt]||bucketMeta.unresolved;
+      const tag=node('span','tel-peer-tag is-'+bkt);
+      const dot=node('i','tel-ov-key st-'+bkt);dot.setAttribute('aria-hidden','true');
+      const dTxt=typeof r.accepted_delta_bp==='number'&&r.accepted_delta_bp>0?` +${fmt(r.accepted_delta_bp)} bp`:'';
+      tag.append(dot,document.createTextNode(t.name+' '),bi(meta[0],meta[1]),document.createTextNode(dTxt));
+      wrap.append(tag);
+    });
+    return wrap;
+  }
+
+  function addKv(grid,zh,en,val){
+    const item=node('div','tel-ov-kv-item'),sm=node('small'),sp=node('span');
+    sm.append(bi(zh,en));
+    if(typeof val==='string')sp.textContent=val;else sp.append(val);
+    item.append(sm,sp);grid.append(item);
+  }
+
+  const btns=[];
+  function renderTool(tkey){
+    btns.forEach(([k,b])=>b.setAttribute('aria-pressed',String(k===tkey)));
+    const tInfo=toolEntries.find(t=>t.key===tkey)||toolEntries[0];
+    const rec=endObj.by_tool[tInfo.key];
+    links.replaceChildren();
+    body.replaceChildren();
+
+    // External exit link strictly ONLY for DEGAP (TelSeeker)
+    if(tInfo.key==='degap'&&(rec.href||tInfo.global_href)){
+      const a=node('a');
+      a.href=rec.href||tInfo.global_href;
+      a.target='_blank';a.rel='noopener noreferrer';
+      a.append(bi('查看 DEGAP (TelSeeker) 完整报告 ↗','DEGAP (TelSeeker) full report ↗'));
+      links.append(a);
+    }
+
+    const bkt=rec.bucket||'unresolved', meta=bucketMeta[bkt]||bucketMeta.unresolved;
+    const plotWrap=node('div','story-plot-frame');
+    plotWrap.append(buildTelSvg(endObj,rec,tInfo),telPlotLegend(bkt,typeof rec.accepted_delta_bp==='number'&&rec.accepted_delta_bp>0));
+    body.append(plotWrap);
+
+    // Compact Admission QC Gate Scorecard
+    const qc=node('div','tel-ov-qc-card'),qHead=node('div','tel-ov-qc-head'),qChips=node('div','tel-ov-qc-chips');
+    const qStrong=node('strong');qStrong.append(bi('准入质控过门摘要','Admission QC Gate Scorecard'));
+    qHead.append(qStrong);
+    if(rec.evidence_id)qHead.append(node('span',null,rec.evidence_id));
+    qc.append(qHead);
+    const addChip=(cls,zh,en)=>{const ch=node('span','tel-ov-qc-chip'+(cls?' '+cls:''));ch.append(bi(zh,en));qChips.append(ch);};
+    // 1. Decision
+    addChip(meta[2],`判定：${meta[0]}`,`Decision: ${meta[1]}`);
+    // 2. Telomere State (q3_status -> final_present)
+    const q3Code=rec.q3_status||'—', q3Pair=q3Map[q3Code]||[q3Code,q3Code];
+    const finZh=rec.final_present===true?'最终阳性 (+)':(rec.final_present===false?'最终阴性 (−)':'未知');
+    const finEn=rec.final_present===true?'Final +':(rec.final_present===false?'Final −':'N/A');
+    addChip(rec.final_present===true?'is-ok':'',`端粒状态：${q3Pair[0]} → ${finZh}`,`State: ${q3Pair[1]} → ${finEn}`);
+    // 3. Native -> Admitted Δbp
+    const nTxt=fmtSigned(rec.native_delta_bp), aTxt=fmtSigned(rec.accepted_delta_bp);
+    addChip((typeof rec.accepted_delta_bp==='number'&&rec.accepted_delta_bp>0)?'is-ok':'',`变化：原生 ${nTxt} → 采纳 ${aTxt}`,`Delta: Native ${nTxt} → Admitted ${aTxt}`);
+    // 4. Molecule Support
+    const tierPair=rec.support_tier&&tierMap[rec.support_tier]?tierMap[rec.support_tier]:null;
+    if(rec.distinct_molecules!=null||rec.support_tier){
+      const mZh=(rec.distinct_molecules!=null?`${fmt(rec.distinct_molecules)} 独立分子`:'')+(rec.support_tier?((rec.distinct_molecules!=null?' · ':'')+(tierPair?tierPair[0]:rec.support_tier)):'');
+      const mEn=(rec.distinct_molecules!=null?`${fmt(rec.distinct_molecules)} distinct molecules`:'')+(rec.support_tier?((rec.distinct_molecules!=null?' · ':'')+(tierPair?tierPair[1]:rec.support_tier)):'');
+      addChip(rec.support_tier==='multi_molecule'?'is-ok':'is-info',`分子支持：${mZh}`,`Support: ${mEn}`);
+    }else{
+      addChip('','分子支持：未记录','Support: —');
+    }
+    // 5. Rule IDs
+    const ruleTxt=`${rec.before_rule_ids||'∅'} → ${rec.after_rule_ids||'∅'}`;
+    addChip('',`检测规则：${ruleTxt}`,`Rules: ${ruleTxt}`);
+    // 6. Cross-tool
+    if(toolEntries.length>1){
+      addChip(admittedCnt>0?'is-ok':'',`跨工具：${admittedCnt}/${toolEntries.length} 采纳`,`Cross-tool: ${admittedCnt}/${toolEntries.length} admitted`);
+    }
+    qc.append(qChips);
+    body.append(qc);
+
+    // Structured KV grid
+    const kv=node('div','tel-ov-kv-grid');
+    addKv(kv,'判定结论 (decision)','Admission decision',`${rec.decision||'—'} · ${rec.native_status||'—'}`);
+    addKv(kv,'端粒状态 (q3 → final)','Telomere state (q3 → final)',`${q3Code} → ${rec.final_present===true?'+':(rec.final_present===false?'−':'—')}`);
+    addKv(kv,'原生 / 采纳变化','Native / Admitted Δbp',`${nTxt}  /  ${aTxt}`);
+    const supVal=rec.distinct_molecules!=null?`${fmt(rec.distinct_molecules)} (${rec.support_tier||'—'})`:(rec.support_tier||'—');
+    addKv(kv,'分子支持 / 分级','Molecule support / Tier',supVal);
+    addKv(kv,'检测规则 (before → after)','Rule IDs (before → after)',ruleTxt);
+    if(toolEntries.length>1)addKv(kv,'跨工具横向对比','Cross-tool status',peerSummary());
+    body.append(kv);
+
+    // Bilingual human-readable verdict box
+    const vCls=bkt==='admitted'?' is-ok':(bkt==='rejected'?' is-warn tel-ov-verdict-err':(bkt==='unresolved'?' is-warn':''));
+    const verdict=node('div','story-verdict'+vCls);
+    const rCode=rec.reason||'';
+    const rPair=reasonMap[rCode]||[`记录状态：${rCode||'—'}`,`Recorded status: ${rCode||'—'}`];
+    verdict.append(bi('判定说明：','Decision: '),bi(rPair[0],rPair[1]));
+    if(rCode){
+      verdict.append(document.createTextNode(' '));
+      verdict.append(node('code',null,`(${rCode})`));
+    }
+    body.append(verdict);
+  }
+
+  toolEntries.forEach(t=>{
+    const r=endObj.by_tool[t.key], bkt=r.bucket||'unresolved', meta=bucketMeta[bkt]||bucketMeta.unresolved;
+    const btn=node(toolEntries.length===1?'span':'button','st-'+bkt);
+    const dot=node('i','tel-ov-key st-'+bkt);dot.setAttribute('aria-hidden','true');
+    btn.append(dot,document.createTextNode(t.name+' · '),bi(meta[0],meta[1]));
+    if(toolEntries.length>1){btn.type='button';btn.addEventListener('click',()=>renderTool(t.key));}
+    tabBar.append(btn);
+    btns.push([t.key,btn]);
+  });
+  const initKey=toolEntries.some(t=>t.key===preferredTool)?preferredTool:(toolEntries[0]?toolEntries[0].key:'');
+  if(initKey)renderTool(initKey);
+}
+
+document.addEventListener('cgat-story-open',ev=>{
+  const b=ev.detail&&ev.detail.button;
+  if(b&&b.dataset.storyOpen==='auto-tel-inspector'){
+    openTelInspector(ev.target,b.dataset.telChr,b.dataset.telSide,b.dataset.telTool||activeTool);
+  }
+});
+})();</script>"""
 
 
 def strip_block(html: str) -> str:
@@ -86,37 +582,36 @@ def extract_batch(html: str) -> str | None:
     return b.group(1) if b else None
 
 
+def _ordered_tel_tools(tools_map: dict) -> list[str]:
+    pref = ("degap", "teloclip", "telocomp")
+    return sorted(tools_map.keys(), key=lambda k: (pref.index(k) if k in pref else len(pref), str(k)))
+
+
 def _render_overview_card(batch: str, comparison: dict | None = None) -> str:
     comp = comparison if isinstance(comparison, dict) else None
     tools_map: dict = (comp.get("tools") or {}) if comp else {}
-    tool_keys = list(tools_map.keys()) if tools_map else []
+    tool_keys = _ordered_tel_tools(tools_map) if tools_map else []
     has_degap = ("degap" in tool_keys) if comp is not None else True
 
-    ext_buttons = []
-    if has_degap:
-        ext_buttons.append(
-            f'<a class="refine-ext-link" href="04_telomere/{esc(batch)}/degap/report.html" '
-            'target="_blank" rel="noopener noreferrer">'
-            + bi("DEGAP (TelSeeker) 报告 ↗", "DEGAP (TelSeeker) report ↗")
-            + "</a>"
-        )
-    ext_buttons.append(
-        f'<a class="refine-ext-link is-secondary" href="04_telomere/{esc(batch)}/report.html">'
-        + bi("端粒跨工具对比 ↗", "Telomere comparison ↗")
+    degap_ext_btn = (
+        f'<a class="refine-ext-link" href="04_telomere/{esc(batch)}/degap/report.html" '
+        'target="_blank" rel="noopener noreferrer">'
+        + bi("DEGAP (TelSeeker) 报告 ↗", "DEGAP (TelSeeker) report ↗")
         + "</a>"
-    )
+    ) if has_degap else ""
 
     if comp is None:
         left_note = bi(
-            "已完成 LGZ 后端粒精修评估，点击右侧入口查看 DEGAP (TelSeeker) 报告与跨工具对比明细。",
-            "Post-LGZ telomere refinement completed; open the DEGAP (TelSeeker) report or cross-tool comparison.",
+            "已完成 LGZ 后端粒精修评估，点击右侧入口查看 DEGAP (TelSeeker) 完整报告。",
+            "Post-LGZ telomere refinement completed; open the DEGAP (TelSeeker) full report.",
         )
         body = (
             OVERVIEW_TELOMERE_STYLE
+            + f'<div id="auto-tel-story" data-tel-batch-path="04_telomere/{esc(batch)}/">'
             + '<div class="tel-ov-bar">'
             + f'<div class="tel-ov-bar-left">{left_note}</div>'
-            + f'<div class="tel-ov-bar-right">{"".join(ext_buttons)}</div>'
-            + "</div>"
+            + f'<div class="tel-ov-bar-right">{degap_ext_btn}</div>'
+            + "</div></div>"
         )
         return section(
             "telomere-refinement",
@@ -141,59 +636,128 @@ def _render_overview_card(batch: str, comparison: dict | None = None) -> str:
         f"{target_cnt} 个待修补端 / 共 {total_ends} 端 · {len(tool_keys)} 个工具",
         f"{target_cnt} target end(s) / {total_ends} total · {len(tool_keys)} tool(s)",
     )
-    meta_bits = [
-        bi(f"输入基线：{parent_id}", f"Input parent: {parent_id}"),
-    ]
-    if top_motif:
-        meta_bits.append(f'Motif <code>{esc(top_motif)}</code>')
-    meta_bits.append(bi("点击染色体端进入对应报告定位审计证据", "Click any end capsule to open per-end audit"))
 
-    tool_cards = []
+    primary_tool = "degap" if has_degap else (tool_keys[0] if tool_keys else "")
+
+    # Single-row tool switcher tabs (NO external links on tool tabs!)
+    tab_buttons = []
+    tools_payload = []
     for tk in tool_keys:
         tr = tools_map.get(tk) or {}
         t_disp = tool_display_name(tk)
         t_st = str(tr.get("status") or "published")
-        new_p = tr.get("new_positive")
-        fin_p = tr.get("final_positive")
-        acc_bp = tr.get("accepted_bp")
-        fin_txt = f"{fin_p} / {total_ends}" if isinstance(fin_p, int) else "—"
-        bp_txt = f"+{acc_bp:,} bp" if isinstance(acc_bp, int) else "—"
-        cls_extra = " is-degap" if tk == "degap" else ""
-        tool_cards.append(
-            f'<a class="tel-ov-tool{cls_extra}" href="04_telomere/{esc(batch)}/{esc(tk)}/report.html">'
-            f'<div class="tel-ov-tool-head"><span class="tel-ov-tool-name">{esc(t_disp)}</span>{status_badge(t_st)}</div>'
-            '<div class="tel-ov-tool-kpis">'
-            f'<span>{bi("新增采纳", "Admitted")} <b class="is-gain">{fmt_int(new_p)}</b></span>'
-            f'<span>{bi("最终阳性", "Final +")} <b>{esc(fin_txt)}</b></span>'
-            f'<span>{bi("净延伸", "Net")} <b class="is-gain">{esc(bp_txt)}</b></span>'
-            "</div></a>"
+        new_p = tr.get("new_positive") if isinstance(tr.get("new_positive"), int) else None
+        fin_p = tr.get("final_positive") if isinstance(tr.get("final_positive"), int) else None
+        acc_bp = tr.get("accepted_bp") if isinstance(tr.get("accepted_bp"), int) else None
+        if t_st == "failed":
+            cnt_cls = " is-err"
+            cnt_inner = bi("失败", "Failed")
+        else:
+            cnt_cls = " is-ok" if (new_p is not None and new_p > 0) else ""
+            if new_p is not None and fin_p is not None:
+                cnt_inner = esc(f"+{new_p} · {fin_p}/{total_ends}")
+            elif new_p is not None:
+                cnt_inner = esc(f"+{new_p}")
+            else:
+                cnt_inner = esc("—")
+        pressed = "true" if tk == primary_tool else "false"
+        tab_buttons.append(
+            f'<button type="button" class="tel-ov-tab" data-tel-tool-tab="{esc(tk)}" aria-pressed="{pressed}">'
+            f'<span>{esc(t_disp)}</span><span class="tel-ov-tab-cnt{cnt_cls}">{cnt_inner}</span></button>'
         )
+        tools_payload.append({
+            "key": tk,
+            "name": t_disp,
+            "status": t_st,
+            "new_positive": new_p,
+            "final_positive": fin_p,
+            "accepted_bp": acc_bp,
+            "global_href": f"04_telomere/{batch}/degap/report.html" if tk == "degap" else None,
+        })
 
-    # Compact chromosome 5'(L) / 3'(R) capsule grid (prioritizing degap if present, else default/first tool)
-    primary_tool = "degap" if has_degap else (tool_keys[0] if tool_keys else None)
-    primary_rows = [r for r in rows if r.get("tool") == primary_tool] if primary_tool else []
-    by_chr: OrderedDict[str, dict[str, dict]] = OrderedDict()
-    for r in sorted(primary_rows, key=lambda x: (_nat_sort_key(x.get("chrom", "")), 0 if x.get("side") == "L" else 1)):
-        by_chr.setdefault(str(r.get("chrom") or ""), {})[str(r.get("side") or "L")] = r
+    # Initial KPI strip for primary tool (updated dynamically on tool tab click)
+    p_rec = tools_map.get(primary_tool) or {}
+    p_new = p_rec.get("new_positive") if isinstance(p_rec.get("new_positive"), int) else None
+    p_fin = p_rec.get("final_positive") if isinstance(p_rec.get("final_positive"), int) else None
+    p_bp = p_rec.get("accepted_bp") if isinstance(p_rec.get("accepted_bp"), int) else None
+    kpi_items = [
+        f'<span class="tel-ov-kpi-item">{bi("新增采纳", "Admitted")} <b class="is-gain">{fmt_int(p_new)}</b></span>',
+        f'<span class="tel-ov-kpi-item">{bi("最终阳性", "Final +")} <b>{esc(f"{p_fin} / {total_ends}" if p_fin is not None else "—")}</b></span>',
+        f'<span class="tel-ov-kpi-item">{bi("净延伸", "Net")} <b class="is-gain">{esc(f"+{p_bp:,} bp" if p_bp is not None else "—")}</b></span>',
+        f'<span class="tel-ov-kpi-item">{bi("输入基线", "Parent")} <b>{esc(parent_id)}</b></span>',
+    ]
+    if top_motif:
+        kpi_items.append(f'<span class="tel-ov-kpi-item">Motif <code>{esc(top_motif)}</code></span>')
+    kpi_strip = (
+        '<div class="tel-ov-kpi-strip" data-tel-kpi-strip>'
+        f'<div class="tel-ov-kpi-items">{"".join(kpi_items)}</div>'
+        f'<span class="tel-ov-hint">{bi("点击任意染色体端查看局部证据", "Click any end for local evidence")}</span>'
+        "</div>"
+    )
 
+    # Index all ends across all tools for embedded modal JSON & initial matrix
+    chrom_set = {str(r.get("chrom") or "") for r in rows if r.get("chrom")}
+    for k in before_map:
+        if "." in k:
+            chrom_set.add(k.rsplit(".", 1)[0])
+    chrom_list = sorted(chrom_set, key=_nat_sort_key)
+
+    ends_payload: OrderedDict[str, dict] = OrderedDict()
+    for r in sorted(rows, key=lambda x: (_nat_sort_key(x.get("chrom", "")), 0 if x.get("side") == "L" else 1)):
+        chrom = str(r.get("chrom") or "")
+        side = str(r.get("side") or "L")
+        tkey = str(r.get("tool") or "")
+        if not chrom or not tkey:
+            continue
+        ekey = f"{chrom}.{side}"
+        b_info = before_map.get(ekey) or {}
+        if ekey not in ends_payload:
+            ends_payload[ekey] = {
+                "chrom": chrom,
+                "side": side,
+                "window_start": b_info.get("window_start"),
+                "window_end": b_info.get("window_end"),
+                "signal_intervals": b_info.get("report_signal_intervals") or [],
+                "by_tool": {},
+            }
+        ends_payload[ekey]["by_tool"][tkey] = {
+            "bucket": _classify_end_bucket(r),
+            "q3_status": r.get("q3_status"),
+            "parent_present": bool(r.get("parent_present")),
+            "target": bool(r.get("target")),
+            "native_status": r.get("native_status"),
+            "native_delta_bp": r.get("native_delta_bp"),
+            "accepted_delta_bp": r.get("accepted_delta_bp"),
+            "decision": r.get("decision"),
+            "reason": r.get("reason"),
+            "support_tier": r.get("support_tier"),
+            "distinct_molecules": r.get("distinct_molecules"),
+            "before_rule_ids": r.get("before_rule_ids") or "",
+            "after_rule_ids": r.get("after_rule_ids") or "",
+            "final_present": r.get("final_present"),
+            "evidence_id": r.get("evidence_id"),
+            "motif": top_motif,
+            "href": f"04_telomere/{batch}/degap/report.html#end-{ekey}" if tkey == "degap" else None,
+        }
+
+    # Initial interactive chromosome L / R capsule grid (in-page <button>, NO external <a>!)
     chr_cells = []
-    for chr_name, sides in by_chr.items():
+    for chr_name in chrom_list:
         pills = []
         for sc in ("L", "R"):
-            r = sides.get(sc)
-            if not r:
+            ekey = f"{chr_name}.{sc}"
+            rec = (ends_payload.get(ekey) or {}).get("by_tool", {}).get(primary_tool)
+            if not rec:
                 pills.append(f'<span class="tel-ov-pill">{sc}:—</span>')
                 continue
-            bkt = _classify_end_bucket(r)
+            bkt = rec["bucket"]
             sym = {"admitted": "+EXT", "retained": "+", "unresolved": "0", "rejected": "!"}[bkt]
-            href = (
-                f"04_telomere/{esc(batch)}/{esc(primary_tool)}/report.html#end-{esc(chr_name)}.{sc}"
-                if primary_tool
-                else f"04_telomere/{esc(batch)}/report.html"
-            )
+            tip = f'{chr_name}.{sc} · {rec.get("reason") or bkt}'
             pills.append(
-                f'<a class="tel-ov-pill st-{esc(bkt)}" href="{href}" '
-                f'title="{esc(chr_name)}.{sc}: {esc(r.get("reason") or bkt)}">{sc}:{sym}</a>'
+                f'<button type="button" class="tel-ov-pill st-{esc(bkt)}" '
+                f'data-story-open="auto-tel-inspector" data-tel-chr="{esc(chr_name)}" '
+                f'data-tel-side="{sc}" data-tel-tool="{esc(primary_tool)}" '
+                f'title="{esc(tip)}" aria-label="{esc(tip)}">{sc}:{sym}</button>'
             )
         chr_cells.append(
             f'<div class="tel-ov-chr">'
@@ -202,16 +766,43 @@ def _render_overview_card(batch: str, comparison: dict | None = None) -> str:
             "</div>"
         )
 
-    matrix_html = f'<div class="tel-ov-matrix">{"".join(chr_cells)}</div>' if chr_cells else ""
+    legend_html = (
+        '<div class="tel-ov-legend"><div class="tel-ov-legend-items">'
+        f'<span><i class="tel-ov-key st-admitted"></i>+EXT {bi("已采纳延伸", "Admitted")}</span>'
+        f'<span><i class="tel-ov-key st-retained"></i>+ {bi("保留原有端粒", "Retained +")}</span>'
+        f'<span><i class="tel-ov-key st-unresolved"></i>0 {bi("未解决", "Unresolved")}</span>'
+        f'<span><i class="tel-ov-key st-rejected"></i>! {bi("未通过准入", "Rejected")}</span>'
+        "</div></div>"
+    ) if chr_cells else ""
+    matrix_html = f'<div class="tel-ov-matrix" data-tel-matrix>{"".join(chr_cells)}</div>' if chr_cells else ""
+
+    modal_payload = {
+        "batch": batch,
+        "parent_id": parent_id,
+        "motif": top_motif,
+        "total_ends": total_ends,
+        "target_count": target_cnt,
+        "tools": tools_payload,
+        "chroms": chrom_list,
+        "ends": ends_payload,
+    }
+    data_json = _safe_json_embed(modal_payload)
 
     body = (
         OVERVIEW_TELOMERE_STYLE
+        + f'<div id="auto-tel-story" data-tel-batch-path="04_telomere/{esc(batch)}/">'
         + '<div class="tel-ov-bar">'
-        + '<div class="tel-ov-bar-left">' + " · ".join(meta_bits) + "</div>"
-        + f'<div class="tel-ov-bar-right">{"".join(ext_buttons)}</div>'
+        + f'<div class="tel-ov-bar-left"><div class="tel-ov-tabs" data-tel-tool-tabs>{"".join(tab_buttons)}</div></div>'
+        + f'<div class="tel-ov-bar-right">{degap_ext_btn}</div>'
         + "</div>"
-        + (f'<div class="tel-ov-tools">{"".join(tool_cards)}</div>' if tool_cards else "")
+        + kpi_strip
+        + legend_html
         + matrix_html
+        + "</div>"
+        + '<template id="auto-tel-inspector" data-title="Telomere"><div data-tel-inspector></div></template>'
+        + '<template id="tel-ov-svg-seed"><svg></svg></template>'
+        + f'<script type="application/json" id="auto-tel-data">{data_json}</script>'
+        + OVERVIEW_TELOMERE_SCRIPT
     )
     return section(
         "telomere-refinement",

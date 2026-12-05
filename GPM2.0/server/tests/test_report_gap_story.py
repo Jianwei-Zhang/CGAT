@@ -45,6 +45,36 @@ class GapStoryTests(unittest.TestCase):
         self.assertEqual(degap_geometry(proof('sealed_family_junction',5,5),[5,9],3), ([5,8],[[[0,5],[0,5]],[[9,14],[8,13]]]))
         self.assertEqual(degap_geometry(dict(proof('exact_anchors_joint_repair',6,6),parent_native_edit_id='parent'),[6,8],2),(None,[]))
 
+    def test_project_edit_additive_qc_fields_preserve_backward_compatibility(self):
+        cat = MemoryCatalog({('old', 'ctg'): 'ACGTACGTACGTACGTACGT', ('fill', 'x'): 'GGGGTT'})
+        base = baseline(cat, [segment('a', source('old', 'ctg', 1, 8)), segment('gap1', length=4),
+                              segment('b', source('old', 'ctg', 9, 16))])
+        gid = rp.inspect_baseline(base, cat)[0][0].gap_id
+        ev = {
+            'method': 'exact_anchors_gap_repair',
+            'candidate_sha256': 'a' * 64,
+            'native_coordinates': {'gap_start': 9, 'gap_end': 12, 'gap_len': 4, 'left_flank_len': 6, 'right_flank_len': 6},
+            'anchors': {'left_bp': 6, 'right_bp': 6},
+            'residual_n_bp': 0,
+            'identity': 0.9985,
+            'bridge': {'confidence_tier': 'multi_molecule', 'assessment': {'winner_votes': 5}},
+        }
+        edit = rp.Edit('e1', 'degap', 'chr1', 8, 12, source('fill', 'x', 1, 6), (gid,), 'job1', ev)
+        final = build(base, cat, [edit])
+        rows = [dict(r, tools={'degap': 'closed'}) for r in final['original_gaps']]
+        prov = dict(baseline=final['baseline'], gap_outcomes=[dict(r, status='closed', edit_ids=['e1']) for r in rows])
+        d = gap_evidence(rows, 'degap', prov, final)[gid]
+        proj = d['edits'][0]
+        self.assertEqual(proj['method'], 'exact_anchors_gap_repair')
+        self.assertEqual(proj['left_anchor_bp'], 6)
+        self.assertEqual(proj['right_anchor_bp'], 6)
+        self.assertEqual(proj['residual_n_bp'], 0)
+        self.assertAlmostEqual(proj['identity'], 0.9985)
+        self.assertEqual(proj['support'], 5)
+        self.assertEqual(proj['confidence_tier'], 'multi_molecule')
+        self.assertNotIn('left_trim_bp', proj)
+        self.assertNotIn('right_trim_bp', proj)
+
     def test_degap_only_native_job_global_or_missing_and_committed_bytes(self):
         with TemporaryDirectory() as temp:
             layout=WorkspaceLayout.detect(Path(temp));folder='06_report/tool'; home=layout.root/folder
