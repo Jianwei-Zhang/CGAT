@@ -38,6 +38,7 @@ ALIASES = {
     "--lgz-qc-memory-gb": "--grt-qc-memory-gb",
     "--lgz-kmer-size": "--grt-kmer-size",
     "--lgz-execution-profile": "--grt-execution-profile",
+    "--lgz-step1-mummer-scope": "--grt-step1-mummer-scope",
     "--lgz-step2-mummer-scope": "--grt-step2-mummer-scope",
 }
 SINGLE_OPTIONS = {*TEL_OPTIONS, "--backbone",
@@ -45,7 +46,7 @@ SINGLE_OPTIONS = {*TEL_OPTIONS, "--backbone",
     "--minimap-preset", "--minimap-batch", "--minimap-filter", "--cen", "--cen-min-len",
     "--cen-min-identity", "--reads", "--reads-type", "--reads-qc", "--grt-qc-memory-gb",
     "--grt-kmer-size", "--max-fill", "--self-m", "--self-n",
-    "--grt-execution-profile", "--grt-step2-mummer-scope",
+    "--grt-execution-profile", "--grt-step1-mummer-scope", "--grt-step2-mummer-scope",
 }
 PATH_OPTIONS = {"--backbone", "--ref", "--ds", "--reads", "--cen"} | TYPED_READ_OPTIONS
 LGZ_PATH_OPTIONS = PATH_OPTIONS - TYPED_READ_OPTIONS
@@ -85,6 +86,7 @@ def parse_options(argv: list[str], cwd: Path) -> dict[str, list[list[str]]]:
             except ValueError as exc:
                 raise RunnerError(str(exc)) from exc
         allowed = {"--reads-type": {"hifi", "ont"}, "--grt-execution-profile": {"baseline", "optimized"},
+                   "--grt-step1-mummer-scope": {"full", "gap-screen"},
                    "--grt-step2-mummer-scope": {"full", "gap-screen"}}
         if key in allowed and values[0] not in allowed[key]:
             raise RunnerError(f"Invalid {key}: {values[0]}")

@@ -202,14 +202,14 @@ above refer to their original matching runtime, not to a numbering migration.
 Newly prepared workflows enable the validated optimization route by default:
 
 - `--lgz-execution-profile optimized`: uses a shared CPU/memory-bounded `nucmer` pool, largest-target-first scheduling, verified partition FASTA reuse, exact anchor indexes, and coordinate-parse cache reuse while preserving deterministic output and tie-breaking order.
-- Step1 runs at **full scope** by default.
+- Step1 runs at **full scope** by default. `--lgz-step1-mummer-scope gap-screen` is experimental: a clipped query may miss competitors or change the repair strategy even if Q1 is identical. Use `full` for the reference evidence.
 - `--lgz-step2-mummer-scope gap-screen`: screens donor partitions safely by anchor before running full-chromosome alignment on selected partitions.
 - Optimized Step2 refill batches same-round flank queries and reuses content-verified `.mmi` indexes.
 
 To fall back to the unscreened baseline profile when preparing a **new** workspace, pass:
 
 ```bash
---lgz-execution-profile baseline --lgz-step2-mummer-scope full
+--lgz-execution-profile baseline --lgz-step1-mummer-scope full --lgz-step2-mummer-scope full
 ```
 
 New `run.sh` and generated `run_all.sh` launchers check for a code-only update before analysis and before acquiring the run lock. They reload code after updating, without user configuration. Before a network check, a stopped prepared runtime can also be aligned from the verified local installation, so older updaters that omitted nested modules do not require a second download on an offline compute node. If the check fails before any mutation, an integrity-verified installed runtime can still run offline; a write/rollback failure stops startup. Git/development packages and help-only calls do not contact the update service. An explicit `update.sh` also upgrades byte-recognized old `run_all.sh` launchers with a rollback backup; customized scripts are not overwritten.

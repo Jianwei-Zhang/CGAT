@@ -355,6 +355,24 @@ class CacheAndShards(unittest.TestCase):
                 ).hexdigest(),
             )
 
+    def test_streamed_window_bytes_match_owner_at_chunk_boundaries(self):
+        import io
+        import lgz_mummer_prewarm as warmer
+        seq = "C"*((1<<20)-50) + "N"*((1<<20)+101) + "C"*1_200_000
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td)/"frozen.fa"
+            path.write_text(">Q\n" + seq + "\n")
+            rec = index_fasta(path)["Q"]
+            windows = warmer.engine.screen_geometry("step1", rec.bp, warmer.gap_runs(path, rec))
+            records, expected = warmer.engine.mummer_screen_windows("Q", "step1", seq)
+            self.assertEqual(windows, expected)
+            self.assertEqual(next(iter(windows.values()))["end"], (1<<21)+51+1_050_000)
+            out = io.BytesIO()
+            sha = warmer.emit_windows(path, rec, windows, out)
+            data = warmer.engine.fasta_bytes(records)
+            self.assertEqual(out.getvalue(), data)
+            self.assertEqual(sha, hashlib.sha256(data).hexdigest())
+
     def test_simultaneous_publish_and_nonempty_race(self):
         with tempfile.TemporaryDirectory() as td:
             r = Path(td)
@@ -393,6 +411,82 @@ class CacheAndShards(unittest.TestCase):
                 publish()
             self.assertEqual(dest.stat().st_ino, ino)
             self.assertEqual(list(dest.parent.glob(".publish-*")), [])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux cache transport")
+    def test_two_process_publish_verifies_the_winner(self):
+        import multiprocessing
+        ctx = multiprocessing.get_context("fork")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dest = root/"raw_mummer_screen"/"v1"/"key"
+            barrier = ctx.Barrier(2)
+            results = ctx.Queue()
+            def writer(label):
+                src = root/label
+                src.mkdir()
+                (src/"result.coords").write_text(label)
+                (src/"cache.json").write_text("{}")
+                checked = []
+                def verify(path):
+                    checked.append((path/"result.coords").read_text())
+                    if path != dest:
+                        barrier.wait(5)
+                race = raw_cache.publish(src, dest, ["result.coords"], verify)
+                results.put((label,race,checked))
+            children = [ctx.Process(target=writer,args=(k,)) for k in ("first","second")]
+            for child in children:
+                child.start()
+            for child in children:
+                child.join(10)
+                self.assertEqual(child.exitcode,0)
+            winner = (dest/"result.coords").read_text()
+            for _ in children:
+                label,race,checked = results.get(timeout=1)
+                self.assertEqual(race, label != winner)
+                self.assertEqual(checked, [label,winner] if race else [label])
+            results.close()
+            results.join_thread()
+
+    def test_window_warmer_build_verify_import_and_external_owner(self):
+        from types import SimpleNamespace
+        import lgz_mummer_prewarm as warm
+        from server.tests.test_grt_mummer_parallel import MummerParallelTests
+        fixture = MummerParallelTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        root, ws = fixture.root, fixture.server
+        seq = "C"*1_100_000+"N"*100+"A"*1_100_000
+        q = ws/"frozen-q.fa"
+        q.write_bytes(warm.engine.fasta_bytes([("Q",seq)]))
+        rows = [{k:"" for k in warm.engine.DONOR_MEMBER_FIELDS} | {"fasta_record_name": name}
+                for name in fixture.members]
+        out, imported = root/"one"/"raw_mummer_screen"/"v1", root/"two"/"raw_mummer_screen"/"v1"
+        opts = dict(workspace=ws, cache_out=out, work_dir=root/"scratch", scope="gap-screen", extra_raw_cache=[],
+                    extra_screen_cache=[], import_from=[], threads=2, memory_limit_gib=None, shard="1/1",
+                    chromosomes=None, plan_only=False, verify_only=False, **{k.replace("-","_"):v["resolved"]
+                    for k,v in fixture.tools.items()})
+        def run(**kwargs):
+            return warm.run(SimpleNamespace(**(opts|kwargs)))
+        def stamp():
+            return {p.relative_to(ws): (p.stat().st_ino,p.stat().st_mtime_ns) for p in ws.rglob("*")}
+        before = stamp()
+        with patch.object(warm, "inputs", return_value=(q, fixture.target, rows)), \
+             patch.object(warm.engine, "executable_identity", side_effect=lambda p: fixture.identity(Path(p))), \
+             patch.dict(os.environ, GPM_MUMMER_GATE_MODE="legacy"):
+            self.assertEqual(run(plan_only=True)["missing"],3)
+            self.assertFalse(out.exists())
+            self.assertEqual(run(shard="2/2")["planned_screen"],0)
+            self.assertEqual(run()["published"],3)
+            self.assertEqual(run(verify_only=True)["hits"],3)
+            self.assertEqual(run(cache_out=imported,import_from=[out])["published"],3)
+            self.assertEqual(run(cache_out=root/"empty",extra_screen_cache=[imported],verify_only=True)["hits"],3)
+            self.assertEqual(before, stamp())
+        with patch.dict(os.environ,GPM_LGZ_EXTRA_RAW_MUMMER_SCREEN_CACHE=str(imported)):
+            wrapper,_,_ = warm.engine.cached_mummer_chromosome(ws,"step1","Q","source",seq,[],fixture.donor_set,
+                    fixture.members, fixture.lengths, fixture.tools, 2, True, "correction", "gap-screen")
+        evidence = warm.engine.read_tsv(wrapper/"screen_partitions.tsv")
+        self.assertEqual([row["evidence_origin"] for row in evidence], ["screen_raw_hit"]*3)
+        self.assertEqual({row["input_key"] for row in evidence}, {p.name for p in imported.iterdir()})
 
     def test_private_warm_import_and_unmodified_step1_consumer(self):
         helper = stages.GrtRepairStagesTests()
@@ -450,6 +544,12 @@ class CacheAndShards(unittest.TestCase):
             shutil.copytree(ws, reference)
             before = stamp()
             plan = warm(out, "--plan-only")
+            self.assertEqual(plan, warm(out,"--scope","full","--plan-only"))
+            screen = root/"screen"/"raw_mummer_screen"/"v1"
+            preview = warm(screen,"--scope","gap-screen","--plan-only")
+            self.assertEqual(preview["scope"], "gap-screen")
+            self.assertFalse(screen.exists())
+            warm(out/"raw_mummer"/"v1","--scope","gap-screen","--plan-only",ok=False)
             self.assertGreater(plan["missing"], 0)
             self.assertFalse(out.exists())
             warm(ws / "forbidden", ok=False)

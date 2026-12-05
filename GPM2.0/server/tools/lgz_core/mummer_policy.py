@@ -1,5 +1,6 @@
 """Admission arithmetic only. A single owner serializes calls; no I/O or futures here."""
 
+from copy import copy
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from fractions import Fraction
@@ -44,6 +45,9 @@ class Cohort:
         self.fresh += 1
 
 
+_COLD = Cohort()
+
+
 @dataclass(eq=False)
 class Task:
     key: str
@@ -66,6 +70,7 @@ class Policy:
         self.reserve = reserve
         self.width = min(width, max(2, min(PROBE_WIDTH, self._probe_room() // (16 * G))))
         self.initial_base = self.b0 = sample.limit - sample.own
+        self.recover_to = 0
         self.last_cut = float("-inf")
         self.cohorts = OrderedDict()
         self.epoch = self.quiet = sample.at
@@ -91,7 +96,7 @@ class Policy:
     def _measured_tail(self, task):
         if not self._tail(task) or not self._probe_room():
             return False
-        c = self.stats(task)
+        c = self.quote_stats(task)
         return not c.frozen and len(c.rows) >= TAIL_PROBE_ROWS
 
     def stats(self, task):
@@ -105,20 +110,23 @@ class Policy:
         self.cohorts.move_to_end(key)
         return self.cohorts[key]
 
+    def quote_stats(self, task):
+        # No insertion or LRU promotion for speculative work.
+        return self.cohorts.get((task.cohort, self._tail(task)), _COLD)
+
     def prices(self, task, *, downgrade=True):
         L = self.sample.limit
         b = task.base
-        c = self.stats(task)
+        c = self.quote_stats(task)
         # A compatible high is a floor, not a quantile vote for another query.
         known = max(c.high, ceil(c.ratio * b))
-        prior = max(
-            (
-                max(peer.high, ceil(peer.ratio * b))
-                for (k, _), peer in self.cohorts.items()
-                if k[:2] == task.cohort[:2] and k[3:] == task.cohort[3:]
-            ),
-            default=0,
-        )
+        band = task.cohort[:2] + task.cohort[3:]
+        if hasattr(self, "_priors"):
+            peak, ratio = self._priors.get(band, (0, 0))
+            prior = max(peak, ceil(ratio * b))
+        else:
+            prior = max((max(peer.high, ceil(peer.ratio * b)) for (k, _), peer in self.cohorts.items()
+                         if k[:2] + k[3:] == band), default=0)
         if task.size >= GIANT:
             p = max((L + 2) // 3, 16 * b, (5 * prior + 3) // 4, task.high)
             return p, p
@@ -157,11 +165,17 @@ class Policy:
             p = h
         return p, h
 
+    def _cut(self):
+        width = max(1, self.width // 2)
+        if width < self.width:
+            self.recover_to = max(self.recover_to, self.width)
+            self.width = width
+
     def freeze(self, task, now):
         c = self.stats(task)
         if not c.frozen and not self.braked and self.last_cut != now:
             self.last_cut = self.epoch = now
-            self.width = max(1, self.width // 2)
+            self._cut()
         c.frozen = True
         c.fresh = 0
         c.quiet = self.quiet = now
@@ -219,7 +233,7 @@ class Policy:
         )
         if pressure:
             if not self.braked:
-                self.width = max(1, self.width // 2)
+                self._cut()
             self.braked = True
             self.healthy = 0
             self.quiet = self.epoch = now
@@ -245,20 +259,24 @@ class Policy:
                 self.freeze(t, now)
             elif c.frozen and c.fresh >= 32 and now - max(c.quiet, self.quiet) >= 240:
                 c.frozen = False
-        if not pending or len(active) < self.width or self.braked:
+        if not pending or len(active) < self.width or self.braked or self.alarm:
             self.epoch = now
         elif now - self.epoch >= 30 and (
             self.width < 8 or (now - self.quiet >= 120 and self.debt * 4 < bound - self.reserve)
         ):
             step = 2 if self.width < 8 and self.debt * 4 < self._probe_room() else 1
+            if 8 < self.width < self.recover_to and self._probe_room():
+                step = min(4, max(1, self.width // 4), self.recover_to - self.width)
             self.width = min(self.capacity, self.width + step)
+            if self.width >= self.recover_to:
+                self.recover_to = 0
             self.epoch = now
 
-    def fits(self, t, active, now, io_budget=0):
+    def fits(self, t, active, now, io_budget=0, *, quote=None):
         s = self.sample
         if now - s.at > 4 or self.braked or self.alarm or len(active) >= self.width:
             return False
-        cohort = self.stats(t)
+        cohort = self.quote_stats(t)
         peers = [a for a, *_ in active]
         warm = len(cohort.rows) >= 32
         probe = False
@@ -268,11 +286,11 @@ class Policy:
                 return False
         elif not self._measured_tail(t):
             if not warm:
-                cold = [a for a in peers if a.size < GIANT and len(self.stats(a).rows) < 32
+                cold = [a for a in peers if a.size < GIANT and len(self.quote_stats(a).rows) < 32
                         and not self._measured_tail(a)]
                 if t.size < self.tail and not cohort.frozen and self._probe_room():
                     probe = len(cohort.rows) < PROBE_ROWS
-                    if probe and sum(len(self.stats(a).rows) < PROBE_ROWS for a in cold) >= PROBE_WIDTH:
+                    if probe and sum(len(self.quote_stats(a).rows) < PROBE_ROWS for a in cold) >= PROBE_WIDTH:
                         return False
                 elif len(cold) >= 2 or any(a.cohort == t.cohort for a in cold):
                     return False
@@ -285,37 +303,73 @@ class Policy:
                     return False
                 if warm and now - self.last_tail < 30:
                     return False
+        if quote is not None:
+            return self.within_budget(*quote(t))
         return self.fits_io(io_budget, [*active, (t, 0, 0, 0)], now, full_wave=probe)
 
     def fits_io(self, io_budget, active, now, *, full_wave=False):
         s = self.sample
-        L = s.limit
         if now - s.at > 4 or self.braked or self.alarm:
             return False
-        total = residual = io_budget
-        spikes = []
-        quantile = not isinstance(s, AdmissionSample) or isinstance(s, JobProcSample)
-        for a, _, peak, private in active:
-            p, h = self.prices(a)
-            # A blind probe wave must fit at every upper simultaneously, not
-            # just the largest two spikes. Do not spend a probe's reservation
-            # on a subsequent reader or measured worker before calibration.
-            blind = (
-                s.limit >= 96 * G and a.size < min(GIANT, self.tail)
-                and len(self.stats(a).rows) < PROBE_ROWS
-            )
-            # Tail peaks may be correlated. Reserve *every* tail upper, also
-            # when a later admission is for IO or an ordinary partition.
-            price = max(p if quantile and not (full_wave or blind or self._tail(a)) else h, peak, a.high)
-            if a.heavy:
-                price = max(price, h, (5 * a.high + 3) // 4)
-            total += price
-            residual += max(0, price - private)
-            if a.size < GIANT:
-                spikes.append(max(0, h - price))
-        spike = sum(sorted(spikes, reverse=True)[:2])
-        margin = min(16 * G, L // 12) if isinstance(s, JobProcSample) else 0
+        return self.within_budget(*self.charges(io_budget, active, full_wave=full_wave))
+
+    def within_budget(self, static, residual):
+        s = self.sample
+        L = s.limit
         floor = min(16 * G, 15 * L // 100)
-        return total + spike + margin <= L - self.b0 - self.reserve and residual + spike + margin + self.debt <= min(
+        return static <= L - self.b0 - self.reserve and residual + self.debt <= min(
             s.bound - self.reserve, s.host - floor
         )
+
+    def candidate_charges(self, t, rows, io):
+        blind = (t.size < min(self.tail, GIANT) and self._probe_room()
+                 and not self.quote_stats(t).frozen and len(self.quote_stats(t).rows) < PROBE_ROWS)
+        return self.charges(io, [*rows, (t, 0, 0, 0)], full_wave=blind)
+
+    def charge_row(self, a, peak, private, full_wave):
+        p, h = self.prices(a)
+        blind = (self.sample.limit >= 96 * G and a.size < min(GIANT, self.tail)
+                 and len(self.quote_stats(a).rows) < PROBE_ROWS)
+        quantile = not isinstance(self.sample, AdmissionSample) or isinstance(self.sample, JobProcSample)
+        price = max(p if quantile and not (full_wave or blind or self._tail(a)) else h, peak, a.high)
+        if a.heavy:
+            price = max(price, h, (5 * a.high + 3) // 4)
+        return price, max(0, price-private), max(0, h-price) if a.size < GIANT else 0
+
+    def components(self, io, rows, full_wave):
+        margin = min(16 * G, self.sample.limit // 12) if isinstance(self.sample, JobProcSample) else 0
+        total = residual = io + margin
+        spikes = []
+        for t, _, peak, private in rows:
+            price, remaining, spike = self.charge_row(t, peak, private, full_wave)
+            total += price
+            residual += remaining
+            spikes.append(spike)
+        return total, residual, sorted(spikes, reverse=True)[:2]
+
+    def charges(self, io_budget, active, *, full_wave=False):
+        total, residual, spikes = self.components(io_budget, active, full_wave)
+        return total + sum(spikes), residual + sum(spikes)
+
+    def quote_wave(self, rows, io):
+        """Detached price snapshot for ordering and deferred bypass bookkeeping only."""
+        snap = copy(self)
+        snap.cohorts = {}
+        snap._priors = {}
+        for (k, tail), c in self.cohorts.items():
+            summary = copy(c)
+            summary.rows = range(len(c.rows))  # only its length is used when quoting
+            snap.cohorts[k, tail] = summary
+            band = k[:2] + k[3:]
+            high, ratio = snap._priors.get(band, (0, 0))
+            snap._priors[band] = max(high, c.high), max(ratio, c.ratio)
+        waves = [snap.components(io, rows, blind) for blind in (False, True)]
+        def cost(t):
+            cohort = snap.quote_stats(t)
+            blind = bool(t.size < min(snap.tail, GIANT) and snap._probe_room() and
+                         not cohort.frozen and len(cohort.rows) < PROBE_ROWS)
+            total, residual, spikes = waves[blind]
+            p, r, s = snap.charge_row(t, 0, 0, blind)
+            surcharge = sum(sorted([*spikes, s], reverse=True)[:2])
+            return total + p + surcharge, residual + r + surcharge
+        return cost

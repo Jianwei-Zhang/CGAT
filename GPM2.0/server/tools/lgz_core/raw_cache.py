@@ -8,15 +8,23 @@ import tempfile
 from pathlib import Path
 
 
-def extra_roots():
+def namespace_root(path, screen):
+    other = "raw_mummer" if screen else "raw_mummer_screen"
+    if path.name == "v1" and path.parent.name == other:
+        raise ValueError(f"wrong raw cache namespace: {path}")
+    return path
+
+
+def extra_roots(screen=False):
+    var = "GPM_LGZ_EXTRA_RAW_MUMMER_SCREEN_CACHE" if screen else "GPM_LGZ_EXTRA_RAW_MUMMER_CACHE"
     paths = [
         Path(p)
-        for p in os.environ.get("GPM_LGZ_EXTRA_RAW_MUMMER_CACHE", "").split(os.pathsep)
+        for p in os.environ.get(var, "").split(os.pathsep)
         if p
     ]
     if any(not p.is_absolute() for p in paths):
         raise ValueError("extra raw cache roots must be absolute v1 directory paths")
-    return paths
+    return [namespace_root(p, screen) for p in paths]
 
 
 def regular_entry(path, names):

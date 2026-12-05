@@ -290,6 +290,8 @@ class AgentSkillV5ContractTests(unittest.TestCase):
         self.assertIn("$gpm-server", openai_yaml)
         self.assertIn("Mode A/B/C", openai_yaml)
 
+        for path in (SKILL / "SKILL.md", SKILL / "references/execution.md"):
+            self.assertIn("--lgz-step1-mummer-scope gap-screen", path.read_text())
         for md_path in SKILL.rglob("*.md"):
             content = md_path.read_text(encoding="utf-8")
             self.assertNotIn("Step2 full MUMmer search and Step3 gap-screen", content, str(md_path))

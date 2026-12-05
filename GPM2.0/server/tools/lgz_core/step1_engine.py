@@ -668,7 +668,7 @@ def run_step1(
     minimap: dict[str, str],
     threads: int,
     repair_mode: str = DEFAULT_REPAIR_MODE,
-    mummer_scope: str = DEFAULT_MUMMER_SCOPE,
+    mummer_scope: str = DEFAULT_STEP1_MUMMER_SCOPE,
     execution_profile: str = DEFAULT_EXECUTION_PROFILE,
     source_authorization=None,
     frozen_q0_digest=None,
@@ -737,7 +737,7 @@ def run_step1(
         # Published D0 members are whole, forward source records. Reuse their
         # original strings; the entry context already bound the D0 FASTA and registry.
         donor_records = {r["fasta_record_name"]: sources[r["dataset_name"], r["contig_name"]] for r in donor_members}
-        alignments, mummer_identities, _tasks = collect_mummer(
+        alignments, mummer_identities, mummer_tasks = collect_mummer(
             server_dir,
             temporary,
             artifact_relpath,
@@ -1165,6 +1165,12 @@ def run_step1(
             "fallback_candidate_count": len(fallback_candidates),
             "accepted_intervals": accepted_intervals,
         }
+        if mummer_scope == "gap-screen":
+            result["mummer_scope_receipts"] = [
+                {field: task[field] for field in ("chr", "requested_scope", "effective_scope",
+                                                  "scope_reason", "source_plan_sha256", "cache_key")}
+                for task in mummer_tasks
+            ]
         (temporary / "result.json").write_text(
             json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
@@ -1597,7 +1603,7 @@ def execute_step1(args: argparse.Namespace) -> dict[str, object]:
         context["minimap"],
         args.threads,
         args.repair_mode,
-        getattr(args, "step1_mummer_scope", DEFAULT_MUMMER_SCOPE),
+        getattr(args, "step1_mummer_scope", DEFAULT_STEP1_MUMMER_SCOPE),
         getattr(args, "execution_profile", DEFAULT_EXECUTION_PROFILE),
         source_authorization=context["source_authorization"],
         frozen_q0_digest=context["q0_sha256"],

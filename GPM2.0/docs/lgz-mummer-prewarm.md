@@ -1,6 +1,6 @@
 # Prewarming Step 1 MUMmer alignments (Linux, experimental)
 
-Use this when independent nodes have spare capacity but one process must remain the sole owner of an LGZ workspace. A warmer consumes a published Q0/D0 freeze, skips chromosomes without `N{100,}` gaps, and builds **numerical full-query partitions only**. It does not perform repair decisions, Step 2 screening, Step 3, or publication of stage checkpoints. Tool **resolved paths**, binary hashes, versions, parameters, and canonical FASTA bytes must match the owner. Do not change mapping parameters to manufacture a cache hit.
+Use this when independent nodes have spare capacity but one process must remain the sole owner of an LGZ workspace. A warmer consumes a published Q0/D0 freeze, skips chromosomes without `N{100,}` gaps, and by default builds **numerical full-query partitions only**. It does not perform repair decisions, Step 2 screening, Step 3, or publication of stage checkpoints. Tool **resolved paths**, binary hashes, versions, parameters, and canonical FASTA bytes must match the owner. Do not change mapping parameters to manufacture a cache hit.
 
 Example for one of six slots, using shell paths chosen by the operator:
 
@@ -19,6 +19,19 @@ python3 "$TOOLS/lgz_mummer_prewarm.py" --workspace "$WS" \
 **Consume without copying:** start a compatible owner with `GPM_LGZ_EXTRA_RAW_MUMMER_CACHE=/absolute/shard1/raw_mummer/v1:/absolute/shard2/raw_mummer/v1`, or repeat `--extra-raw-cache` on `lgz_step1.py` / `lgz_step2.py`. This setting cannot change an already running process. A missing entry falls through in order; a present invalid entry fails closed. **Consolidate:** supply repeated `--import-from /absolute/v1` and a separate external `--cache-out /absolute/consolidated/v1`. This copies verified entries, reports missing keys without computing them, and never writes to `--workspace`. Run `--verify-only` before consuming a purported complete set. Commands/stdio logs have their own hashes and may retain the producing scratch paths; they are not rewritten as owner executions.
 
 Shared writable roots require cooperating **new** writers and a filesystem supporting inter-node atomic no-replace directory rename, or coherent directory flock + rename on fallback. Do not share a writable root with an old delete-then-replace writer. Do not mutate entries in place, follow symlinked entries, or repair corruption from a worker: stop writers and quarantine the offending entry in an approved maintenance window. There is no automatic garbage collector; interrupted hidden staging directories may be reclaimed after proving their writers are gone.
+
+### Experimental Step 1 window cache
+
+`--scope full` is the default. To warm only window alignments for a newly prepared `--lgz-step1-mummer-scope gap-screen` owner:
+
+```sh
+python3 "$TOOLS/lgz_mummer_prewarm.py" --workspace "$WS" --scope gap-screen \
+  --cache-out "$EXTERNAL/raw_mummer_screen/v1" --work-dir "$PRIVATE" --shard 1/2
+```
+
+The same `--plan-only`, `--verify-only` and `--import-from` modes apply to this namespace. Point `GPM_LGZ_EXTRA_RAW_MUMMER_SCREEN_CACHE` (or repeated `--extra-screen-cache`) at exact screen roots. Never mix full and screen roots or share a writable directory with older screen writers. Plan disjoint shards before launching the owner: atomic publication protects the winner, not against duplicate computation. A window covering the entire chromosome uses full Q in the owner; this warmer does not compute that key or the full-query survivor reruns.
+
+Step 1 pads the 1 Mb search by 50 kb, nominates partitions with a retained projected span, and reruns survivors on the original full Q. Verified full keys can avoid screening; a mixed source plan pins the query kind/key for each partition. Read the requested/effective scope in `chromosome_tasks.tsv` and the source and count in `screen_partitions.tsv`. A clipped alignment is not a certificate of absence: rejected candidates, line numbers, strategy, competition or selected edits may differ. Compare against an independent full run, including screening and rerun cost, before any production change.
 
 ### Memory limits and evidence
 

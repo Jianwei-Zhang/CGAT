@@ -379,6 +379,194 @@ class ControllerStarvationAndGrantResilienceTests(unittest.TestCase):
         self.assertEqual(len(ctrl.active), 5)
         self.assertTrue(any(w.task.key == "o_new" for w in ctrl.pending))
 
+    def test_quote_is_lru_neutral_and_matches_every_live_charge(self):
+        p = Policy(sample(), 64, 1 << 26, 32 * G)
+        for i in range(256):
+            t = task(i, query=str(i))
+            p.stats(t).observe(t.key, t.base, 2*G)
+        before = list(p.cohorts.items())
+        active = [row(task(1)), row(task(2, GIANT))]
+        quote = p.quote_wave(active, G)
+        for i in range(300):
+            t = task(i, query=str(i))
+            self.assertEqual(quote(t), p.candidate_charges(t, active, G))
+        self.assertEqual(list(p.cohorts.items()), before)
+
+    def test_post_cut_regains_only_previous_width(self):
+        p = Policy(sample(), 64, GIANT, 32*G)
+        p.width = 32
+        p.freeze(task(0), 1)
+        self.assertEqual((p.width, p.recover_to), (16,32))
+        def tick(at):
+            p.tick(p.sample._replace(at=at), [row(task(i)) for i in range(p.width)], True)
+        tick(120)
+        self.assertEqual(p.width, 16)
+        for at, expected in [(121,20),(122,20),(151,24),(181,28),(211,32),(241,33)]:
+            tick(at)
+            self.assertEqual(p.width, expected)
+        self.assertEqual(p.recover_to, 0)
+
+    def test_packing_by_charge_and_bypass_fifo(self):
+        from server.tools.lgz_core.mummer_attempt import Attempt
+        for trigger in ("giant", "half", "neither"):
+            g,s,now = self._controller(capacity=3)
+            self.addCleanup(g.close)
+            g.policy.width = 2
+            giant = Task("running", ("full","t","X","z"), GIANT if trigger=="giant" else 1, G, 99)
+            a = Attempt(g, giant)
+            if trigger == "half":
+                a.peak = 215*G
+            g.active[99] = a
+            for name, qbp in (("pricey", 1_000_000_000), ("cheap", 10)):
+                g.submit_task(1, qbp, lambda: None, (), name, ("full","t",name,1))
+            g._dispatch(now)
+            chosen = next(a.task.key for i,a in g.active.items() if i != 99)
+            self.assertEqual(chosen, "pricey" if trigger == "neither" else "cheap")
+            if trigger != "neither":
+                head = g.pending[0]
+                self.assertEqual(head.bypasses, 1)
+                head.bypassed_at = now - 301
+                g.active.pop(1)
+                g.submit_task(1, 10, lambda: None, (), "younger", ("full","t","q",1))
+                g._dispatch(now)
+                self.assertIn(head.task.ticket, g.active)
+
+    def test_blocked_metadata_does_not_delay_epochs_or_cancel(self):
+        g,s,now = self._controller()
+        entered, release = Event(), Event()
+        class Blocked:
+            def lstat(self):
+                entered.set()
+                release.wait(10)
+                return SimpleNamespace(st_mode=0o100644, st_size=1)
+        path = Blocked()
+        try:
+            f = g.submit_task(1, 1, lambda: None, (), "k", ("full","t","q",1),
+                              probe=("full","k",(path,)))
+            self.assertTrue(entered.wait(2))
+            with patch.object(meter, "fast_job_sample", return_value=s) as read:
+                g._epoch()
+                g._epoch()
+                self.assertEqual(read.call_count, 2)
+            self.assertTrue(f.cancel())
+            g._dispatch(now)
+            self.assertFalse(g.pending or g.active)
+            g.close()  # does not join the stuck metadata worker
+        finally:
+            release.set()
+
+    def test_late_hint_miss_keeps_single_ticket_and_reader_reservations(self):
+        from server.tools.lgz_core.mummer_attempt import Attempt, NeedsNativePermit, current
+        g,s,now = self._controller(capacity=4)
+        self.addCleanup(g.close)
+        g.policy.width = 1
+        busy = task(99)
+        g.active[99] = Attempt(g,busy)
+        attempts = []
+        def worker():
+            a = current.get()
+            attempts.append((a.task.ticket, a.task.generation, a.io_budget))
+            if a.io_budget:
+                raise NeedsNativePermit()  # vanished before scratch
+            return 42
+        with tempfile.TemporaryDirectory() as td:
+            coords = Path(td)/"result.coords"
+            desc = ("full","key",(coords,))
+            f = g.submit_task(1,1,worker,(),"key",("full","t","q",1),probe=desc)
+            def complete_probe():
+                event = g.probes.results.get(timeout=3)
+                g.probes.results.put(event)
+                return event[-1]
+            self.assertIsNone(complete_probe())
+            g._dispatch(now)
+            self.assertEqual(list(g.active),[99])
+            coords.write_bytes(b"123")
+            later = now+31
+            g.policy.sample = g.sample = s._replace(at=later)
+            g._dispatch(later)
+            self.assertEqual(complete_probe(),(coords,512<<20))
+            g._dispatch(later)
+            w,a = g.legacy.pool.submit.call_args.args[1:]
+            self.assertEqual(a.hinted_path, coords)
+            self.assertEqual(len(g.active),2)  # native lane is still full
+            coords.unlink()
+            g._run(w,a)
+            self.assertFalse(f.done())
+            self.assertEqual(w.io_budget,0)
+            self.assertFalse(g.policy.cohorts)
+            g.active.pop(99)
+            g._dispatch(later)
+            w,a = g.legacy.pool.submit.call_args.args[1:]
+            g._run(w,a)
+            self.assertEqual(f.result(timeout=1),42)
+            self.assertEqual(attempts,[(0,1,512<<20),(0,2,0)])
+
+    def test_duplicate_reader_and_overbudget_hint_never_use_native_slot(self):
+        g,s,now = self._controller(capacity=5)
+        self.addCleanup(g.close)
+        for key, budget in [("same", G),("same", G),("too-big", s.limit),("other", G),("third", G)]:
+            g.submit_task(1,1,lambda: None,(),key,("full","t","q",1),io_budget=budget)
+        g._dispatch(now)
+        self.assertEqual([a.task.key for a in g.active.values()], ["same","other"])
+        self.assertTrue(all(a.io_budget for a in g.active.values()))
+
+    def test_second_giant_same_dispatch_reprices_every_native_prefix(self):
+        g,s,now = self._controller(capacity=20)
+        self.addCleanup(g.close)
+        g.policy.width = 20
+        def submit(name, size, q, peak, freeze=False):
+            cohort = ("full","tools",q,size.bit_length())
+            g.submit_task(size, 50_000_000, lambda: None, (), name, cohort)
+            t = g.pending[-1].task
+            c = g.policy.stats(t)
+            for i in range(32):
+                c.observe(f"prior-{i}", t.base, peak)
+            c.frozen = freeze
+        submit("g1", GIANT, "A", G)
+        submit("g2", GIANT, "A", G)
+        submit("pricey", 16<<20, "A", 55*G, True)
+        for i in range(12):
+            submit(f"small{i}",1<<20,"A",6*G)
+        tasks = list(g.pending)
+        fifo = []
+        for w in tasks:
+            if g.policy.fits(w.task, fifo, now):
+                fifo.append(row(w.task))
+        start = g._start
+        def checked(w,clock):
+            self.assertTrue(g.policy.fits(w.task,g._rows(),clock))
+            return start(w,clock)
+        with patch.object(g,"_start",side_effect=checked):
+            for _ in tasks:
+                g._dispatch(now)
+        admitted = [a.task.key for a in g.active.values()]
+        self.assertEqual(admitted[:3],["g1","g2","small0"])
+        self.assertGreater(len(admitted),len(fifo))
+        self.assertNotIn("pricey",admitted)
+
+    def test_backfill_rotates_through_many_nonfitting_buckets(self):
+        from server.tools.lgz_core.mummer_attempt import Attempt
+        g,s,now = self._controller(capacity=4)
+        self.addCleanup(g.close)
+        g.policy.width = 2
+        g.active[999] = Attempt(g,task(999,GIANT))
+        for i in range(300):
+            g.submit_task(1, 80*G, lambda: None, (), str(i), ("full","t",str(i),1))
+        g.submit_task(1,1,lambda: None,(),"fits",("full","t","q",1))
+        with patch.object(g.policy, "fits", wraps=g.policy.fits) as fit:
+            for epoch in range(301):
+                before = fit.call_count
+                # Refresh through the actual policy tick; the scan cursor survives epochs.
+                s = s._replace(at=now+epoch*2)
+                g.sample = s
+                g.policy.tick(s,g._rows(),True)
+                g._dispatch(s.at)
+                self.assertLessEqual(fit.call_count-before,66)
+                if len(g.active)==2:
+                    break
+            self.assertIn("fits",[a.task.key for a in g.active.values()])
+            self.assertEqual(len(g.policy.cohorts),1)  # only the observed active giant
+
     def test_transient_scheduler_refresh_and_single_miss_preserve_adaptive_mode(self):
         ctrl, s, now = self._controller()
         # Transient djob timeout must preserve verified Donau allocation

@@ -551,8 +551,12 @@ class Equivalence(unittest.TestCase):
                     self.assertTrue(submit()[1])
                     if mode == "adaptive":
                         (path / "result.coords").write_text("corrupt")
-                        if kind == "full":  # immutable full keys require explicit offline quarantine
-                            path.rename(root / "quarantined-full-key")
+                        # Probe corruption with the same builder in isolation: an adaptive
+                        # worker failure would correctly cancel the entire live collection.
+                        with self.assertRaisesRegex(SystemExit, "invalid immutable"):
+                            fn(*args)
+                        self.assertEqual((path / "result.coords").read_bytes(), b"corrupt")
+                        path.rename(root / ("quarantined-" + kind))
                         self.assertFalse(submit()[1])
                         self.assertEqual((path / "result.coords").read_bytes(), digests[1])
                         self.assertEqual(
