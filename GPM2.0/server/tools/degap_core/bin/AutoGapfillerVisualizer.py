@@ -480,6 +480,8 @@ class GapFillingVisualizer:
                     )
                     if k in gap
                 }
+                if (gap.get('diagnostic_bridge') or {}).get('assessment', {}).get('reason') == 'repeat_slippage_unresolved_length':
+                    item['read_bridge_withheld'] = True
                 if isinstance(gap.get('junction'), dict):
                     j = gap['junction']
                     slim_j = {
@@ -2920,6 +2922,8 @@ class GapFillingVisualizer:
                         }} else {{
                             statusBadge = '<span class="rt-badge tone-ok" data-i18n-en="Filled" data-i18n-zh="已填补">Filled</span>';
                         }}
+                    }} else if (gap.read_bridge_withheld) {{
+                        statusBadge = '<span class="rt-badge tone-err" data-i18n-en="Unfilled · Repeat length unresolved" data-i18n-zh="未填补 · 重复序列长度未确定">Unfilled · Repeat length unresolved</span>';
                     }} else {{
                         statusBadge = '<span class="rt-badge tone-err" data-i18n-en="Unfilled" data-i18n-zh="未填补">Unfilled</span>';
                     }}

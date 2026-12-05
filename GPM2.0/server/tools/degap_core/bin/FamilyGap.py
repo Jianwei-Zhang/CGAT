@@ -114,6 +114,16 @@ def run_gap(base):
     bridge = None
     alternatives = {}
     baseline = getattr(local,"tandem_baseline",None)
+    if baseline:
+        path = Path(local.out) / "bridge-locus.json"
+        if path.is_file():
+            locus = read_json(path)
+            for key in ("chromosome", "gap_span0", "internal_islands", "certify_locus"):
+                setattr(local, key, locus[key])
+        if getattr(local, 'gap_span0', None) is not None:
+            context['bridge_locus'] = {k: getattr(local, k, None) for k in
+                                       ('chromosome','gap_span0','internal_islands','certify_locus')}
+            local.locus_baseline_sha256 = context['files'][str(Path(baseline).resolve())]
     if getattr(local, "bridge_plan", None) or getattr(local, "bridge_contigs", None) or getattr(local, "read_bridge_plan", None):
         wing_pair = windows(local.seqleft, local.seqright, int(local.edge))
     if getattr(local, "read_bridge_plan", None):

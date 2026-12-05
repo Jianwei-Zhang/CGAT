@@ -1063,7 +1063,7 @@ def render_zero_gap_degap_report(
         nav_html = (
             '<div class="tel-nav-row"><div class="tel-nav-left">'
             '<a class="tel-nav-pill" href="../../report.html#auto-refinement">'
-            + bi("← 返回主报告 · 07 自动精修", "← Main report · 07 Auto Refinement")
+            + bi("← 返回主报告 · 07a Gap 精修", "← Main report · 07a Gap Refinement")
             + "</a></div></div>"
         )
     status = str(job_data.get("status") or "no_remaining_gaps")

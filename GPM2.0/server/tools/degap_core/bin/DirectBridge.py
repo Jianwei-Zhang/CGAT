@@ -1262,7 +1262,8 @@ def choose_reads(rows):
         seed,
         best,
         [
-            dict(lengths=[c["length"] for c in g], molecules=[c["id"] for c in g])
+            dict(lengths=[c["length"] for c in g], molecules=[c["id"] for c in g],
+                 **({"molecule_ids": [c["molecule_id"] for c in g]} if "molecule_id" in g[0] else {}))
             for g in clusters
             if g is not best
         ],
@@ -1623,6 +1624,7 @@ def batch_read_plan(jobs, preproc_dir, edge, budget, threads, directory, *, skip
         if choice and choice[0]["length"] > 0:
             drafts[g] = choice[0]["seq"]
     polish_ptrs = _recruit_polishing_pointers(pools, drafts, exclude_ids, threads, directory)
+    locus_cache = _batch_locus_census(jobs, found, all_wings, dict(pools), baseline)
     pool_meta = {p: {"size": path.stat().st_size} for p, path in pools}
     for j in jobs:
         g = j["job_name"]
@@ -1634,8 +1636,252 @@ def batch_read_plan(jobs, preproc_dir, edge, budget, threads, directory, *, skip
                 pools=pool_meta,
                 candidates=[summary(c) for c in found.get(g, [])],
                 polishing_reads=polish_ptrs.get(g, []),
+                **({"locus_census": locus_cache[g]} if g in locus_cache else {}),
             ),
         )
+
+
+CONSENSUS_METHODS = {"racon", "anchored_poa", "unanimous_full_span_consensus"}
+SLIPPAGE_REASON = "repeat_slippage_unresolved_length"
+
+
+def _sequence_digest(seq):
+    return hashlib.sha256(seq.upper().encode('ascii')).hexdigest()
+
+
+def _wing_no_complex_block(wing):
+    measured = False
+    for start in range(0, len(wing) - 999, 1000):
+        block = wing[start:start + 1000].upper()
+        if re.fullmatch("[ACGT]+", block):
+            measured = True
+            if _top_kmer_fraction(block) < REPEAT_TOP_KMER_FRAC:
+                return False
+    return True if measured else None
+
+
+def _severely_dispersed(n, w, k, s, lo, hi):
+    return n >= 12 and 5 * w <= n and k >= 6 and 2 * s >= k and hi >= 10 * lo
+
+
+def _read_decision(metrics, method):
+    proof = metrics["locus_proof"]
+    withheld = (metrics["severe_dispersion"] and method not in CONSENSUS_METHODS
+                and (method == "low_complexity_not_polished" or metrics["seed_top10_5mer_fraction"] >= 0.60)
+                and (metrics["wing_no_complex_block"] == [True, True] or metrics["best_paired_mapq"] < 55)
+                and (not proof or len(proof["molecules"]) < 2))
+    return dict(decision="diagnostic_only" if withheld else "pass", reason=SLIPPAGE_REASON if withheld else None)
+
+
+def assess_read_bridge(seed, group, alternatives, wings, proposal, method, locus_proof=None):
+    """Pure delivery policy over the final original-ID-deduplicated selection."""
+    clusters = [[m["length"] for m in group]] + [a["lengths"] for a in alternatives if a["lengths"][0] > 0]
+    lengths = [n for cluster in clusters for n in cluster]
+    n, w, k, s = len(lengths), len(group), len(clusters), sum(len(c) == 1 for c in clusters)
+    lo, hi = min(lengths), max(lengths)
+    if lo <= 0:
+        raise ValueError("Expected a positive-length read winner")
+    metrics = dict(policy="read-slippage-v1", positive_voters=n, winner_votes=w, positive_clusters=k,
+                   singleton_clusters=s, min_bp=lo, max_bp=hi, severe_dispersion=_severely_dispersed(n,w,k,s,lo,hi),
+                   seed_top10_5mer_fraction=_top_kmer_fraction(seed["seq"].upper()),
+                   wing_no_complex_block=[_wing_no_complex_block(wing) for wing in wings],
+                   best_paired_mapq=max(min(a["mapq"] for a in m["anchors"]) for m in group),
+                   proposal_sha256=_sequence_digest(proposal), wing_sha256=[_sequence_digest(wing) for wing in wings],
+                   locus_proof=locus_proof)
+    return dict(metrics, **_read_decision(metrics, method))
+
+
+def _outer_side(anchor, wing, read, origin, strand):
+    """Nominate exact words only inside clean aligned exterior cores. Positions on
+    the read are in gap orientation (also for reverse-strand PAF records)."""
+    from bisect import bisect_right
+    from TandemTail import outer_probes
+
+    if (anchor["bp"] < 3000 or not 50 <= anchor["mapq"] <= 254 or anchor["identity"] < .95
+            or anchor["clip"] > 100 or anchor["clip_mode"] == "repeat_tail" or anchor["strand"] != strand):
+        return
+    start, end = anchor["target"]
+    qa, qb = anchor["query"]
+    if strand == "-":
+        qa, qb = len(read) - qb, len(read) - qa
+    if not (0 <= start < end <= len(wing) and 0 <= qa < qb <= len(read)):
+        raise ValueError("Invalid locus anchor interval")
+    # Map reference coordinates through the full eqx alignment, never interpolate
+    # across indels or use substring search as evidence of placement.
+    q, t = qa, start
+    runs, starts = [], []
+    ops = _CIGAR_RE.findall(anchor["cigar"])
+    if ''.join(n + op for n, op in ops) != anchor["cigar"]:
+        raise ValueError("Invalid locus anchor CIGAR")
+    for n, op in ops:
+        n = int(n)
+        if n <= 0:
+            raise ValueError("Invalid zero-length locus CIGAR operation")
+        if op == '=' and wing[t:t + n] != read[q:q + n]:
+            return
+        if op != 'I':
+            starts.append(t)
+            runs.append((t, t + n, q, op))
+            t += n
+        if op != 'D':
+            q += n
+    if (q, t) != (qb, end):
+        raise ValueError("Locus anchor CIGAR disagrees with intervals")
+    aligned = sum(int(n) for n, op in ops if op in '=X')
+    identity = sum(int(n) for n, op in ops if op == '=') / sum(int(n) for n, _ in ops)
+    if aligned != anchor['bp'] or identity < .95 or abs(identity - anchor['identity']) > 1e-9:
+        return
+
+    def read_pos(t):
+        if t == end:
+            return qb
+        a, _, q, op = runs[bisect_right(starts, t) - 1]
+        return q if op == 'D' else q + t - a
+
+    probes = {}
+    # A repetitive inner tip does not disqualify a clean outer 3-kb core.
+    for a in sorted(set(range(start, end - 2999, 3000)) | {end - 3000}):
+        if a < start:
+            continue
+        core = wing[a:a + 3000]
+        donor = read[read_pos(a):read_pos(a + 3000)]
+        for i, word in outer_probes(core, donor, identity=anchor["identity"], floor=.95, mapq=anchor["mapq"]):
+            t = a + i
+            _, run_end, _, op = runs[bisect_right(starts, t) - 1]
+            j = read_pos(t)
+            if op == '=' and t + 31 <= run_end and read[j:j + 31] == word:
+                probes[t] = dict(word=word, baseline_start0=origin + t, oriented_read_start0=j)
+    if probes:
+        # Absolute extent of the mapping window; PAF target offsets are relative to it.
+        return dict(wing_interval0=[origin, origin + len(wing)], anchors_bp=anchor["bp"], mapq=anchor["mapq"],
+                    identity=anchor["identity"], probes=[probes[t] for t in sorted(probes)])
+
+
+def _nominate_molecule(row, raw, wings, span):
+    if sha(raw) != row["molecule_sha256"]:
+        # Attempt-selected reads may store the reverse complement of a prepared record.
+        raw = rc(raw)
+        if sha(raw) != row["molecule_sha256"]:
+            raise ValueError("Locus molecule differs from its source")
+    if len(raw) != row['molecule_length'] or row['strand'] not in {'+', '-'}:
+        raise ValueError('Invalid locus molecule length or orientation')
+    if span[0] < len(wings[0]):
+        return
+    read = raw if row["strand"] == '+' else rc(raw)
+    a, b = row['start'], row['end']
+    if row['strand'] == '-':
+        a, b = len(read) - b, len(read) - a
+    if (read[a:b] != row['seq'] or len(row['anchors']) != 2
+            or [h['cut'] for h in row['anchors']] != [a, b]):
+        raise ValueError('Locus anchors disagree with winning insert')
+    for i, (h, wing) in enumerate(zip(row['anchors'], wings)):
+        qs, qe = h['query']
+        if row['strand'] == '-':
+            qs, qe = len(read) - qe, len(read) - qs
+        clip = h['target'][0] if i else len(wing) - h['target'][1]
+        if clip != h['clip'] or (qs - clip if i else qe + clip) != h['cut']:
+            return
+    sides = [_outer_side(a, w, read, origin, row["strand"]) for a, w, origin in
+             zip(row["anchors"], wings, (span[0] - len(wings[0]), span[1]))]
+    if all(sides):
+        return dict(molecule_id=row.get("molecule_id", row["id"]), molecule_sha256=_sequence_digest(read), sides=sides)
+
+
+def _probe_words(molecules):
+    return {p['word'] for m in molecules for side in m['sides'] for p in side['probes']}
+
+
+def _batch_locus_census(jobs, found, wings, pools, baseline):
+    """Share one census across potential rescues/merged jobs. This is a word
+    location cache, not a vote, certificate, or change to the polishing plan.
+    Final winners (including late attempt reads) must still replay their CIGARs.
+    """
+    from types import SimpleNamespace
+    from FamilyTools import content_hash
+    from TandemTail import genomic_unique, seal
+
+    if not baseline:
+        return {}
+    by_job = {}
+    for job in jobs:
+        name, directory = job['job_name'], Path(job['job_dir'])
+        rows = found.get(name, [])
+        info = job.get('gap_info') or {}
+        if not rows or not job.get('chromosome') or 'start' not in info:
+            continue
+        requested = info.get('internal_islands') or job.get('certify_locus')
+        if not requested and sum(r['length'] > 0 for r in rows) < 12:
+            continue
+        choice = choose_reads(original_molecules([dict(r) for r in rows], SimpleNamespace(out=directory)))
+        if not choice or choice[0]['length'] <= 0:
+            continue
+        seed, group, alternatives = choice
+        if not requested:
+            # Only non-unanimous repetitive seeds can be withheld. Ordinary jobs
+            # contribute no words and incur no full-baseline lookup.
+            if (all(r['seq'] == seed['seq'] for r in group) and len(group) > 1
+                    or _top_kmer_fraction(seed['seq']) < REPEAT_TOP_KMER_FRAC):
+                continue
+            originals = tuple(next(fasta(directory / f'seq{s}.fasta'))[1] for s in ('left','right'))
+            if assess_read_bridge(seed, group, alternatives, originals, seed['seq'],
+                                  'low_complexity_not_polished')['decision'] == 'pass':
+                continue
+        span = [info['start'] - 1, info['end']]
+        words = set()
+        for row in group:
+            raw = _seek_record(pools[row['platform']], row['record_offset'], row['id'], row['molecule_sha256'])
+            nomination = _nominate_molecule(row, raw, wings[name], span)
+            if nomination:
+                words.update(_probe_words([nomination]))
+        if words:
+            by_job[name] = words
+    if not by_job:
+        return {}
+    digest = content_hash(baseline)
+    locations = genomic_unique(baseline, set.union(*by_job.values()), locations=True)
+    if content_hash(baseline) != digest:
+        raise ValueError('Baseline changed during batched probe census')
+    result = {}
+    for name, words in by_job.items():
+        cache = dict(baseline_sha256=digest, locations={w: locations.get(w) for w in words})
+        result[name] = dict(cache, sha256=seal(cache))
+    return result
+
+
+def _certify_locus(base, wings, group, local, cache):
+    from FamilyTools import content_hash
+    from TandemTail import genomic_unique, placed
+
+    path = base.tandem_baseline
+    span, chrom = base.gap_span0, base.chromosome
+    if not (len(span) == 2 and 0 <= span[0] < span[1] and chrom):
+        raise ValueError("Invalid gap locus")
+    digest = content_hash(path)
+    if getattr(base, 'locus_baseline_sha256', digest) != digest:
+        raise ValueError("Baseline changed since search preparation")
+    nominations = [m for row in group if (m := _nominate_molecule(row, local[row['platform'], row['id']], wings, span))]
+    words = _probe_words(nominations)
+    if cache is not None and cache['baseline_sha256'] != digest:
+        raise ValueError('Changed read bridge locus census')
+    cached = cache['locations'] if cache is not None else {}
+    locations = {w: cached[w] for w in words & cached.keys()}
+    missing = words - locations.keys()
+    if missing:
+        locations.update(genomic_unique(path, missing, locations=True))
+    if content_hash(path) != digest:
+        raise ValueError("Baseline changed during locus proof")
+    certified = []
+    for m in nominations:
+        for side in m['sides']:
+            side['probes'] = hits = [p for p in side['probes'] if tuple(locations.get(p['word']) or ()) ==
+                                     (chrom, p['baseline_start0'])]
+            if not all(placed([(p[key], p['word']) for p in hits], locations)
+                       for key in ('oriented_read_start0', 'baseline_start0')):
+                break
+        else:
+            certified.append(m)
+    return dict(policy='outer-probes-v1', baseline_sha256=digest, chromosome=chrom,
+                gap_span0=list(span), molecules=certified)
 
 
 def read_bridge(search, base, wings):
@@ -1696,11 +1942,19 @@ def read_bridge(search, base, wings):
     alternatives = {}
     baseline = getattr(base,"tandem_baseline",None)
     plan_rows = []
+    cache = None
     read_plan_path = getattr(base, "read_bridge_plan", None)
     if read_plan_path and Path(read_plan_path).is_file():
         rplan = read_json(Path(read_plan_path))
         if rplan.get("schema") != "degap-read-bridge-plan-v2" or rplan.get("wings") != list(map(sha, wings)):
             raise ValueError("Read bridge plan flank mismatch")
+        cache = rplan.get('locus_census') if baseline else None
+        if cache is not None:
+            from FamilyTools import content_hash
+            from TandemTail import seal
+            if (cache['sha256'] != seal({k:v for k,v in cache.items() if k != 'sha256'})
+                    or cache['baseline_sha256'] != content_hash(baseline)):
+                raise ValueError('Changed read bridge locus census')
         pools = rplan.get("pools", {})
         pool_paths = {}
         for p, meta in pools.items():
@@ -1759,6 +2013,10 @@ def read_bridge(search, base, wings):
         # The selected-read pool above is temporary. Seal the offset and path
         # of the retained evidence record, not an offset into a deleted subset.
         from TandemTail import seal
+        for row in rows:
+            source, row['record_offset'] = source_locations[row['platform'], row['id']]
+            if not Path(source).is_absolute():  # prepared pool is identified by platform
+                row['record_path'] = source
         for plan in alternatives.get('gap', ()):
             source = plan['source']
             source['record_path'], source['record_offset'] = source_locations[source['platform'],source['id']]
@@ -1814,13 +2072,9 @@ def read_bridge(search, base, wings):
         )
         if budget is not None and len(text) > budget:
             text, method = seed["seq"], "over_budget_consensus"
-        done = method in (
-            "racon",
-            "anchored_poa",
-            "unanimous_full_span_consensus",
-        )
+        done = method in CONSENSUS_METHODS
         candidate = dict(seed, seq=text)
-        return candidate, dict(
+        evidence = dict(
             bridge_method="spanning_read_consensus"
             if len(group) > 1 and done
             else "spanning_read_single",
@@ -1835,3 +2089,18 @@ def read_bridge(search, base, wings):
             delivered_insert_sha256=sha(text if seed["length"] > 0 else ""),
             selection_reason="HiFi support, independent molecules, mean identity, anchor bp, MAPQ, stable identifier",
         )
+        if seed["length"] > 0:
+            # Mapping may use cropped gap-facing windows; assess/hash the original inputs.
+            originals = tuple(next(fasta(path))[1] for path in (base.seqleft, base.seqright))
+            assessment = assess_read_bridge(seed, group, alt, originals, text, method)
+            if (baseline and getattr(base, 'chromosome', None) and getattr(base, 'gap_span0', None)
+                    and (assessment['decision'] == 'diagnostic_only' or getattr(base, 'internal_islands', False)
+                         or getattr(base, 'certify_locus', False))):
+                assessment['locus_proof'] = _certify_locus(base, wings, group, local, cache)
+                assessment.update(_read_decision(assessment, method))
+            evidence['assessment'] = assessment
+            if assessment['decision'] == 'diagnostic_only':
+                del evidence['delivered_insert_sha256']
+                search.diagnostic_bridge = evidence
+                return None
+        return candidate, evidence

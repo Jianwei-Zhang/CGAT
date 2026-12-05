@@ -3,6 +3,7 @@ from dataclasses import asdict
 from datetime import datetime
 import json
 import os
+import re
 from pathlib import Path
 import tempfile
 import time
@@ -40,6 +41,98 @@ def atomic_text(path, text):
             os.unlink(temporary)
 
 
+def _valid_locus_receipt(proof, winners):
+    """Check structural bindings on reload, without requiring pruned read files.
+    A downstream consumer granting edit authority must recheck the baseline.
+    """
+    if proof is None:
+        return True
+    start, end = proof['gap_span0']
+    if (proof['policy'] != 'outer-probes-v1' or not re.fullmatch('[0-9a-f]{64}', proof['baseline_sha256'])
+            or not proof['chromosome'] or not 0 <= start < end or not isinstance(proof['molecules'], list)):
+        return False
+    remaining = {m['molecule_id']: m for m in winners}
+    for m in proof['molecules']:
+        source = remaining.pop(m['molecule_id'], None)
+        if (source is None or not re.fullmatch('[0-9a-f]{64}', m['molecule_sha256']) or len(m['sides']) != 2
+                or source['strand'] == '+' and m['molecule_sha256'] != source['molecule_sha256']):
+            return False
+        for i, (side, anchor) in enumerate(zip(m['sides'], source['anchors'])):
+            a, b = side['wing_interval0']
+            if (not 0 <= a < b or (a != end if i else b != start) or side['anchors_bp'] != anchor['bp']
+                    or side['mapq'] != anchor['mapq'] or side['identity'] != anchor['identity']
+                    or side['anchors_bp'] < 3000 or not 50 <= side['mapq'] <= 254 or side['identity'] < .95
+                    or anchor['clip'] > 100 or anchor['clip_mode'] == 'repeat_tail'):
+                return False
+            probes = side['probes']
+            if len({p['word'] for p in probes}) != len(probes) or len(probes) < 3:
+                return False
+            for p in probes:
+                if (not re.fullmatch('[ACGT]{31}', p['word']) or not a <= p['baseline_start0'] <= b - 31
+                        or not 0 <= p['oriented_read_start0'] <= source['molecule_length'] - 31):
+                    return False
+            for key in ('baseline_start0', 'oriented_read_start0'):
+                pos = [p[key] for p in probes]
+                if pos != sorted(set(pos)) or pos[-1] - pos[0] < 2000:
+                    return False
+    return True
+
+
+def _check_delivery(result):
+    """Legacy bridges have no assessment; a new diagnostic is never a closure."""
+    bridge, diagnostic = result.get('bridge'), result.get('diagnostic_bridge')
+    if diagnostic is not None:
+        if (bridge is not None or result['status'] not in {'terminal', 'exhausted', 'length_limit', 'round_limit'}
+                or any(result.get(k) is not None for k in ('winner', 'junction', 'integration_sequence'))
+                or 'junction-integration.fa' in result.get('artifacts', {})
+                or 'delivered_insert_sha256' in diagnostic):
+            raise ValueError('Inconsistent diagnostic bridge publication')
+    evidence = diagnostic if diagnostic is not None else bridge
+    if evidence is None or (diagnostic is None and 'assessment' not in evidence):
+        return
+    from DirectBridge import CONSENSUS_METHODS, _read_decision, _severely_dispersed
+    try:
+        a = evidence['assessment']
+        winners = evidence['supporting_molecules']
+        groups = [[m['length'] for m in winners]]
+        ids = [m['molecule_id'] for m in winners]
+        valid = bool(winners) and min(groups[0]) > 0
+        for alt in evidence['alternative_clusters']:
+            valid &= len(alt['molecule_ids']) == len(alt['molecules']) == len(alt['lengths']) > 0
+            ids.extend(alt['molecule_ids'])
+            if max(alt['lengths']) > 0:
+                valid &= min(alt['lengths']) > 0
+                groups.append(alt['lengths'])
+        lengths = [n for g in groups for n in g]
+        stats = (len(lengths), len(winners), len(groups), sum(len(g) == 1 for g in groups), min(lengths), max(lengths))
+        counts = tuple(a[k] for k in ('positive_voters', 'winner_votes', 'positive_clusters',
+                                        'singleton_clusters', 'min_bp', 'max_bp'))
+        valid &= stats == counts and all(type(n) is int for n in counts)
+        consensus = len(winners) > 1 and evidence['polish_method'] in CONSENSUS_METHODS
+        valid &= (evidence['source'] in winners and evidence['selection_reason']
+                  and evidence['bridge_method'] == ('spanning_read_consensus' if consensus else 'spanning_read_single')
+                  and evidence['confidence_tier'] == ('multi_molecule' if len(winners) > 1 else 'single_strong_anchor')
+                  and _valid_locus_receipt(a['locus_proof'], winners)
+                  and all(isinstance(k, str) and k for k in ids) and len(set(ids)) == len(ids)
+                  and a['policy'] == 'read-slippage-v1' and evidence['support_reads'] == len(winners)
+                  and a['severe_dispersion'] is _severely_dispersed(*stats)
+                  and len(a['wing_sha256']) == len(a['wing_no_complex_block']) == 2
+                  and all(x is None or type(x) is bool for x in a['wing_no_complex_block'])
+                  and all(re.fullmatch('[0-9a-f]{64}', h) for h in [a['proposal_sha256'], *a['wing_sha256']])
+                  and 0 <= a['seed_top10_5mer_fraction'] <= 1
+                  and a['best_paired_mapq'] == max(min(h['mapq'] for h in m['anchors']) for m in winners)
+                  and all(a[k] == v for k,v in _read_decision(a, evidence['polish_method']).items()))
+        if diagnostic is None:
+            valid &= (a['decision'] == 'pass' and result['status'] == 'closed'
+                      and evidence['delivered_insert_sha256'] == a['proposal_sha256'])
+        else:
+            valid &= a['decision'] == 'diagnostic_only'
+    except (KeyError, IndexError, TypeError, AttributeError) as exc:
+        raise ValueError('Malformed read bridge assessment') from exc
+    if not valid:
+        raise ValueError('Inconsistent read bridge assessment')
+
+
 def load_result(directory):
     """Load only a complete, content-verified publication, never log heuristics."""
     directory = Path(directory)
@@ -49,6 +142,7 @@ def load_result(directory):
         raise ValueError("Invalid extension-family result manifest")
     if (result.get("status") == "closed") != (result.get("winner") is not None):
         raise ValueError("Family result closure state is inconsistent")
+    _check_delivery(result)
     for relative, digest in result["artifacts"].items():
         path = directory / relative
         if path.resolve().parent != directory.resolve() or not path.is_file() or content_hash(path) != digest:
@@ -95,6 +189,8 @@ def publish_search(search, name=None, *, unclosed_families=None, bridge=None):
         "connection_diagnostics": list(getattr(search, "checked_diagnostics", {}).values()), "families": [], "components": {}, "artifacts": {},
         "unclosed_exports": exported,
     }
+    if getattr(search, "diagnostic_bridge", None) is not None:
+        result["diagnostic_bridge"] = search.diagnostic_bridge
     for family in search.families.values():
         result["families"].append({
             "key": family.key, "direction": family.direction, "attempts": family.attempts,
@@ -164,6 +260,10 @@ def publish_search(search, name=None, *, unclosed_families=None, bridge=None):
                 raise ValueError(
                     "Overlapping bridge does not reconstruct both original ends"
                 )
+        if "assessment" in evidence:
+            from DirectBridge import sha
+            if evidence["assessment"]["proposal_sha256"] != sha(insert.upper()):
+                raise ValueError("Assessed proposal differs from integration sequence")
         sequence = left + insert + right[trim:]
         final_text = f">{name}\n{sequence}\n"
         result.update(
@@ -297,6 +397,8 @@ def publish_search(search, name=None, *, unclosed_families=None, bridge=None):
             context = (f" (unresolved_context={repair['unresolved_context_reads']})"
                        if "unresolved_context_reads" in repair else "")
             log.append(f"Flank edit {repair['side']} [{repair['start0']},{repair['end0']}): {repair['status']} | {repair['reason']} | alt={repair.get('alt_reads',0)} ref={repair.get('ref_reads',0)} other={repair.get('other_reads',0)}{context}")
+    if result.get('diagnostic_bridge'):
+        log.append('Read bridge withheld: ' + result['diagnostic_bridge']['assessment']['reason'])
     log.append(f"Final EXtendFile: {directory / final_file}")
     outputs = {
         final_file: final_text, "family-components.fa": "".join(components),
@@ -350,6 +452,7 @@ def publish_search(search, name=None, *, unclosed_families=None, bridge=None):
             "params": {k: v for k, v in (getattr(search, "runtime_params", None) or {}).items() if v is not None},
             "units": rt_units,
         }
+    _check_delivery(result)
     if set(search.families) == {"L", "R"}:
         outputs["family-report.html"] = render_family_report_from_data(result, {"checked": search.checked})
     else:
@@ -1053,6 +1156,13 @@ def _render_process_visual(search, result):
     return process_section_html, matrix_section_html
 
 
+def _slippage_note(result):
+    if (result.get('diagnostic_bridge') or {}).get('assessment', {}).get('reason') == 'repeat_slippage_unresolved_length':
+        return bi('Read bridge withheld: repeat length unresolved. No sequence was inserted.',
+                  '读段桥接未采用：无法确定重复序列长度，未插入序列。')
+    return ''
+
+
 def render_report(search, result):
     """Portable evidence tables for both chains; no single-direction attribution."""
     is_closed = search.status == "closed"
@@ -1213,6 +1323,7 @@ def render_report(search, result):
 </head>
 <body>
 <main class="report-shell">
+  {_slippage_note(result)}
   <header class="report-header">
     <div class="header-top">
       <div class="header-info">
@@ -1279,6 +1390,7 @@ def render_family_report_from_data(result, families=None, junction_evidence=None
     This function never overwrites the digest-bound published report.
     """
     from FamilyReport import render
+    _check_delivery(result)
     checkpoint = families or {}
     if checkpoint.get("contract_id") and checkpoint["contract_id"] != result.get("search_contract"):
         raise ValueError("Checkpoint belongs to a different family search")
@@ -1308,4 +1420,8 @@ def render_family_report_from_data(result, families=None, junction_evidence=None
         return ('<!doctype html><html><head><meta charset="utf-8"><title>DEGAP bridge</title></head><body><h1>Closed · '+escape(data['final_sequence'])+
                 '</h1><p>'+escape(evidence['bridge_method'])+' · '+str(data['gap_length'])+' bp</p><p>'+escape(evidence['selection_reason'])+
                 '</p><h2>Dual-anchor evidence and alternatives / 双翼证据与备选</h2><pre>'+escape(json.dumps(evidence,indent=2))+'</pre></body></html>')
-    return render(data, checkpoint.get("checked"))
+    report = render(data, checkpoint.get("checked"))
+    note = _slippage_note(data)
+    if note:
+        report = report.replace('<main class="sheet">', '<main class="sheet"><p>' + note + '</p>', 1)
+    return report

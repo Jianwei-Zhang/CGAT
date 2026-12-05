@@ -231,11 +231,11 @@ def outer_probes(core, donor, *, identity, floor, mapq=None):
     return hits
 
 
-def genomic_unique(path, words, chromosome=None):
+def genomic_unique(path, words, chromosome=None, *, locations=False):
     """Both strands of the complete baseline, not a cropped mapping target."""
     words = set(words)
     if not path or not words:
-        return set()
+        return {} if locations else set()
     path = Path(path).resolve()
 
     def stamp():
@@ -247,6 +247,9 @@ def genomic_unique(path, words, chromosome=None):
     unique = _census(str(path), before, keys, chromosome)
     if before != stamp():
         raise ValueError("Baseline changed during locus census")
+    if locations:
+        # Coordinates are for the requested forward word, not its reverse copy.
+        return {w: unique[k][1:] for w in words if (k := min(w, rc(w))) in unique and unique[k][0] == w}
     return {w for w in words if min(w, rc(w)) in unique}
 
 
@@ -255,7 +258,7 @@ def _census(path, stamp, keys, chromosome):
     # Cache only bounded batches, not reference sequences. Chunk overlap is 30
     # bases, so each 31-mer start is counted exactly once, even at line wraps.
     counts = Counter()
-    on_target = set()
+    on_target = {}
     lookup = {s: w for w in keys for s in (w, rc(w))}
     active = set(lookup)
 
@@ -264,6 +267,7 @@ def _census(path, stamp, keys, chromosome):
             buf = []
             size = 0
             carry = ""
+            offset = 0
             at_line = True
             header = False
             name = None
@@ -276,7 +280,8 @@ def _census(path, stamp, keys, chromosome):
                 if not chunk or new_header or size >= 1 << 20:
                     if buf:
                         s = carry + "".join(buf)
-                        yield name, s
+                        yield name, offset - len(carry), s
+                        offset += size
                         carry = s[-30:]
                         buf = []
                         size = 0
@@ -284,6 +289,7 @@ def _census(path, stamp, keys, chromosome):
                         break
                     if new_header:
                         carry = ""
+                        offset = 0
                         name = chunk[1:].split()[0]
                         continue
                 if not header:
@@ -291,19 +297,19 @@ def _census(path, stamp, keys, chromosome):
                     buf.append(text)
                     size += len(text)
 
-    for name, s in blocks():
+    for name, start, s in blocks():
         for word in tuple(active):
             pos = s.find(word)
             if pos >= 0:
                 key = lookup[word]
                 counts[key] += 1 + int(s.find(word, pos + 1) >= 0)
                 if chromosome is None or chromosome == name:
-                    on_target.add(key)
+                    on_target[key] = (word, name, start + pos)
                 if counts[key] >= 2:
                     active.difference_update((key, rc(key)))
         if not active:
             break
-    return frozenset(w for w in on_target if counts[w] == 1)
+    return {w: coord for w, coord in on_target.items() if counts[w] == 1}
 
 
 def placed(probes, unique):

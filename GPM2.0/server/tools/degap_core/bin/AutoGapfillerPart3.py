@@ -147,6 +147,15 @@ class JobManager:
                     # 复制 flanking sequences
                     self._copy_flanking_sequences(job_dir, chrom, gap_id)
 
+                    # Part2 stores 1-based inclusive coordinates. Keep the conversion
+                    # next to the producer; never infer a locus from a directory name.
+                    if getattr(self, 'gap_config', {}).get('genome_file'):
+                        from ExtensionFamilies import atomic_json
+                        atomic_json(job_dir / 'bridge-locus.json', dict(
+                            chromosome=chrom, gap_span0=[gap['start'] - 1, gap['end']],
+                            internal_islands=bool(gap.get('internal_islands')),
+                            certify_locus=bool(self.degap_params.get('certify_locus'))))
+
                     # 生成 run.sh 脚本
                     self._generate_run_script(job_dir, direction)
                     
@@ -157,7 +166,8 @@ class JobManager:
                         'chromosome': chrom,
                         'gap_id': gap_id,
                         'direction': direction,
-                        'gap_info': gap
+                        'gap_info': gap,
+                        'certify_locus': bool(self.degap_params.get('certify_locus'))
                     })
                     
                     total_created += 1
@@ -461,7 +471,8 @@ class GapFillingAnalyzer:
             'fill_length': final_result['fill_length'],
             'rounds': final_result['rounds'],
             'final_sequence_file': integration_file or final_result.get('final_sequence_file', ''),
-            **({'bridge': final_result['bridge']} if final_result.get('bridge') else {}),
+            **{k: final_result[k] for k in ('bridge', 'diagnostic_bridge') if final_result.get(k)},
+            **({'status': final_result['status']} if final_result.get('diagnostic_bridge') else {}),
             'junction': junction,
             'anchor_retries': final_result.get('anchor_retries', []),
             'connection_diagnostics': final_result.get('connection_diagnostics', []),
@@ -488,7 +499,7 @@ class GapFillingAnalyzer:
                         for f in result['families']}
             return {
                 'filled': closed,
-                **({'bridge': result['bridge']} if result.get('bridge') else {}),
+                **{k: result[k] for k in ('bridge', 'diagnostic_bridge') if result.get(k)},
                 'junction': result.get('junction'),
                 'anchor_retries': result.get('anchor_retries', []),
                 'connection_diagnostics': result.get('connection_diagnostics', []),
