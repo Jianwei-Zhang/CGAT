@@ -231,9 +231,9 @@ def overlay(html: str, batch: str, comparison: dict | None = None) -> str:
     html = strip_block(html)
     if not re.fullmatch("[0-9a-f]{32}", batch):
         raise ValueError("invalid batch")
-    final_anchor = '<section class="panel" id="final-path"'
-    if final_anchor in html:
-        at = html.find(final_anchor)
+    m_final = re.search(r'<section\b[^>]*\bid="final-path"[^>]*>', html)
+    if m_final:
+        at = m_final.start()
     elif SECTION_START in html:
         at = html.find(SECTION_START)
     else:

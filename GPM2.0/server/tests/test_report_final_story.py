@@ -70,3 +70,52 @@ class FinalStoryTests(unittest.TestCase):
         self.assertNotIn('data-final-version',html)
         self.assertNotIn('class="preview-label"',html)
         self.assertIn('class="preview-part-txt"',html)
+
+    def test_no_remaining_gaps_batch_falls_back_to_committed_lgz_baseline(self):
+        from run_orchestration import sha256_file
+        layout = self.layout
+        folder = layout.path('05_final/00_lgz')
+        folder.mkdir(parents=True, exist_ok=True)
+        base_final = copy.deepcopy(self.f.base)
+        base_final['chromosomes'][0]['segments'] = [
+            s for s in base_final['chromosomes'][0]['segments'] if s['kind'] != 'gap'
+        ]
+        seq_bytes = b'>chr1\n' + b''.join(
+            z for p in base_final['chromosomes'][0]['segments'] for z in rp.segment_blocks(p, self.f.catalog)
+        ) + b'\n'
+        base_final['chromosomes'][0]['q4_length'] = len(seq_bytes.splitlines()[1])
+        (folder / 'assembly.fa').write_bytes(seq_bytes)
+        (folder / 'final_path.json').write_text(json.dumps(base_final))
+        (folder / 'sources.tsv').write_text('dataset\tcontig\tlength\nold\tright\t6\nold\tleft\t4\n')
+        inv = inventory(folder)
+        meta_fp = layout.path('metadata/grt_final_path.json')
+        meta_fp.parent.mkdir(parents=True, exist_ok=True)
+        meta_fp.write_text(json.dumps(base_final))
+        bl = layout.path('.runtime/refinement/lgz_baseline.json')
+        bl.parent.mkdir(parents=True, exist_ok=True)
+        bl.write_text(json.dumps({
+            'schema': 'cgat.lgz-baseline-publication',
+            'state': 'committed',
+            'files': inv,
+            'binding': {
+                'assembly_sha256': inv['files']['assembly.fa'],
+                'final_path_sha256': inv['files']['final_path.json'],
+            },
+        }))
+        ref = {'tools': [{'tool': 'degap', 'publication_verified': False}]}
+        batch = {'status': 'no_remaining_gaps', 'baseline_inputs': {str(meta_fp): sha256_file(meta_fp)}}
+        lgz = {'final_fasta_sha256': inv['files']['assembly.fa']}
+        vers = final_versions(layout, lgz, ref, batch, [], 'full_pipeline')
+        self.assertEqual(len(vers), 1)
+        self.assertEqual(vers[0]['tool'], 'lgz')
+        vm = {
+            'meta': {'mode': 'full_pipeline'},
+            'lgz_summary': {'inputs': {'assemblies': []}, 'reference_tracks': {'chr1': {'length_bp': 10}}},
+            'refinement_summary': {'tools': [{'tool': 'degap'}], 'original_loci': []},
+            'final_versions': vers,
+        }
+        html = final_card(vm)
+        self.assertNotIn('No verified refined version', html)
+        self.assertNotIn('LGZ + lgz', html)
+        self.assertIn('LGZ 基线（0 Gap）', html)
+        self.assertIn('00_lgz/assembly.fa', html)

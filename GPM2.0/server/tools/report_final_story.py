@@ -131,7 +131,8 @@ def final_versions(layout, lgz, ref, batch, pickup, mode, verify_content=False, 
             if not j or (j['transaction'],j['run_id'])!=(rec['publication_transaction'],t['run_id']): continue
             f=j['areas']['final']['new']['files'];folder=layout.relative('05_final/'+TOOL_DIRECTORIES[tool]);final=checked_json(layout,folder,'final_path.json',f)
             versions.append(supplied_version(layout,tool,j,f,final,quick=quick,transaction=j['transaction'],edits=t.get('accepted_edit_count'), verify_content=verify_content,gap_args=gap_args))
-        return versions
+        if versions or (batch or {}).get('status') != 'no_remaining_gaps':
+            return versions
     if layout.version==2:
         pointer=layout.relative('.runtime/refinement/lgz_baseline.json')
         if not physical(layout.root,pointer).is_file(): return []

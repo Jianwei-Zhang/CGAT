@@ -87,6 +87,17 @@ class Sections(Case):
         p.write_text(upgraded, encoding="utf-8")
         self.assertEqual(automatic_overview_digest(p), orig_digest)
 
+        # Real production overview emits class="panel path-story" on final-path.
+        prod_html = (
+            "<main>"
+            '<section class="panel path-story" id="auto-refinement">gap</section>'
+            '<section class="panel path-story" id="final-path">final</section>'
+            "</main>"
+        )
+        prod_up = overlay(prod_html, batch, comp)
+        self.assertLess(prod_up.index('id="auto-refinement"'), prod_up.index('id="telomere-refinement"'))
+        self.assertLess(prod_up.index('id="telomere-refinement"'), prod_up.index('id="final-path"'))
+
     def test_write_and_rerender_degap_telseeker_report_and_native_binding(self):
         batch = "c" * 32
         secret = "/private/cluster/reads/sample_hifi.fq.gz"

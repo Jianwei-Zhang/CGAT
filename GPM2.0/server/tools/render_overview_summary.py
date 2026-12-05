@@ -593,7 +593,7 @@ def _build_stage_tracks(vm, chr_order, colors, winning_v, winning_tool_rec, tel_
     if auto and winning_v:
         fstats = _final_track_stats(winning_v, winning_tool_rec)
         fg = fstats["gaps"]
-        tname = NAMES.get(winning_v["tool"], winning_v["tool"])
+        tname = "LGZ" if winning_v["tool"] == "lgz" else NAMES.get(winning_v["tool"], winning_v["tool"])
         prev_g_ref = (q0_g if q0_g is not None else q3_g) if mode == "C" else q3_g
         if prev_g_ref is not None:
             diff = fg - prev_g_ref

@@ -181,7 +181,8 @@ def final_card(vm):
 
     v = _select_version(versions, tools, auto)
     tool = v['tool']
-    tool_disp = NAMES.get(tool, tool)
+    is_refined_tool = auto and tool != 'lgz'
+    tool_disp = 'LGZ' if tool == 'lgz' else NAMES.get(tool, tool)
     v_tracks = v['tracks'] or []
     domain = max([1, *[r['length_bp'] for r in refs.values()], *[c['length'] for c in v_tracks]])
     colors = {k: i % 6 for i, k in enumerate(dict.fromkeys([r['name'] for r in vm['lgz_summary']['inputs']['assemblies']] + [p['source']['dataset'] for c in v_tracks for p in c['parts'] if p['source'] and not p['edit']]))}
@@ -192,7 +193,7 @@ def final_card(vm):
         + '</span>'
         for ds, c in colors.items()
     ]
-    if auto:
+    if is_refined_tool:
         legend_bits.append('<span class="legend-item"><i class="swatch" style="background:var(--gen-closed)"></i>' + bi('精修补入', 'Refined patch') + '</span>')
     legend_bits.append('<span class="legend-item"><i class="swatch is-orig-gap"></i>Gap</span>')
 
@@ -202,13 +203,14 @@ def final_card(vm):
         + '</span></div>'
     )
 
-    idx = {k: (*pair, next(j for j, t in enumerate(tools) if t['tool'] == tool)) for k, pair in index.items()} if auto else {}
-    tool_rec = next((t for t in tools if t['tool'] == tool), None) if auto else None
+    tool_idx = next((j for j, t in enumerate(tools) if t['tool'] == tool), None) if is_refined_tool else None
+    idx = {k: (*pair, tool_idx) for k, pair in index.items()} if tool_idx is not None else {}
+    tool_rec = next((t for t in tools if t['tool'] == tool), None) if is_refined_tool else None
     suppressed_gids = {
         gid for gid, dec in ((tool_rec or {}).get('gap_decisions') or {}).items()
         if dec.get('state') == 'partial'
     }
-    closed_count = _closed_count(v, tool_rec) if auto else None
+    closed_count = _closed_count(v, tool_rec) if is_refined_tool else (0 if auto else None)
 
     path_tip = (
         f'FASTA · Server path: {v["fasta"]}'
@@ -268,14 +270,14 @@ def final_card(vm):
         tracks = '<p class="muted">' + bi('来源 ctg 总长未通过核对，只绘制已采用的区间。', 'Source contig lengths were not verified; only adopted intervals are drawn.') + '</p>' + tracks
 
     if eo['entry_mode'] == 'C':
-        sub_zh = f"初始骨架 + {tool_disp}" if auto else "初始骨架直通基线"
-        sub_en = f"Input Backbone + {tool_disp}" if auto else "Input Backbone Baseline"
+        sub_zh = f"初始骨架 + {tool_disp}" if is_refined_tool else "初始骨架直通基线"
+        sub_en = f"Input Backbone + {tool_disp}" if is_refined_tool else "Input Backbone Baseline"
     elif eo['entry_mode'] == 'B':
-        sub_zh = f"自备骨架 Q0 → LGZ + {tool_disp}" if auto else "自备骨架 Q0 → LGZ 精修基线"
-        sub_en = f"User Backbone Q0 → LGZ + {tool_disp}" if auto else "User Backbone Q0 → LGZ Baseline"
+        sub_zh = f"自备骨架 Q0 → LGZ + {tool_disp}" if is_refined_tool else "自备骨架 Q0 → LGZ 精修基线"
+        sub_en = f"User Backbone Q0 → LGZ + {tool_disp}" if is_refined_tool else "User Backbone Q0 → LGZ Baseline"
     else:
-        sub_zh = f"LGZ + {tool_disp}" if auto else "LGZ 自动构建"
-        sub_en = f"LGZ + {tool_disp}" if auto else "LGZ-only"
+        sub_zh = f"LGZ + {tool_disp}" if is_refined_tool else ("LGZ 基线（0 Gap）" if auto else "LGZ 自动构建")
+        sub_en = f"LGZ + {tool_disp}" if is_refined_tool else ("LGZ baseline (0 gaps)" if auto else "LGZ-only")
     body = STYLE + '<div class="final-version">' + unchanged + toolbar + tracks + '</div>' + SCRIPT
     return section('final-path', num, '最终路径', 'Final Path', body,
                    sub_zh=sub_zh, sub_en=sub_en, right=head_path)
