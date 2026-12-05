@@ -64,6 +64,17 @@ TERMINAL_STYLE = """<style>
 .tel-dlg-note{margin:.45rem 0 0;font-size:.79rem;color:var(--text-muted);line-height:1.45}
 .tel-dlg-reject{margin:.45rem 0 0;padding:.38rem .6rem;border-radius:var(--radius-sm);background:var(--tone-warn-bg);border:1px solid var(--tone-warn-line);color:var(--tone-warn-ink);font-size:.8rem;line-height:1.45}
 .tel-gate-list{margin:.35rem 0 0;padding-left:1.1rem;font-size:.79rem;color:var(--tone-warn-ink);line-height:1.45}
+.tel-qc-card{margin:.5rem 0 0;padding:.55rem .7rem;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-subtle)}
+.tel-qc-head{display:flex;align-items:baseline;justify-content:space-between;gap:.5rem;flex-wrap:wrap;margin-bottom:.32rem;font-size:.78rem;color:var(--text-secondary)}
+.tel-qc-head strong{font-size:.8rem;color:var(--text-primary)}
+.tel-qc-table-wrap{overflow-x:auto}
+.tel-qc-table{width:100%;border-collapse:collapse;font-size:.77rem;font-variant-numeric:tabular-nums}
+.tel-qc-table th,.tel-qc-table td{padding:.26rem .46rem;border-bottom:1px solid var(--border-subtle);text-align:left;white-space:nowrap}
+.tel-qc-table th{color:var(--text-muted);font-weight:600;background:var(--surface-panel)}
+.tel-qc-table tr:last-child td{border-bottom:0}
+.tel-qc-pass{color:var(--tone-ok-ink);font-weight:600}
+.tel-qc-fail{color:var(--tone-warn-ink);font-weight:600}
+.tel-qc-info{color:var(--text-muted);font-weight:500}
 .tel-kv-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(205px,1fr));gap:.5rem .75rem;margin:.5rem 0 0;padding:.58rem .72rem;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-subtle)}
 .tel-kv-item{display:flex;flex-direction:column;gap:.1rem;min-width:0}
 .tel-kv-item small{font-size:.73rem;color:var(--text-muted);font-weight:500}
@@ -200,8 +211,51 @@ def _terminal_context_plot(t, side, size, *, parts=(), colors=None):
     return f'<div class="tel-dlg-plot">{"".join(svg)}<div class="tel-plot-foot"><div class="tel-plot-keys">{"".join(keys)}</div>{scale_txt}</div></div>'
 
 
-def _zoom(t, cand, side, outsize):
-    sel = t["selected"]
+def _find_verified_selected_hit(t, cand, side):
+    """Return the uniquely verified passing selected PAF hit for an accepted winner, or None."""
+    sel = t.get("selected")
+    if not sel or not cand or cand.get("status") != "accepted" or cand.get("event") != sel.get("event"):
+        return None
+    if (cand.get("dataset"), cand.get("name"), cand.get("strand")) != (sel.get("dataset"), sel.get("name"), sel.get("strand")):
+        return None
+    align = cand.get("alignment")
+    if not isinstance(align, dict):
+        return None
+    passing = [h for h in (align.get("hits") or []) if h.get("selected") is True and not h.get("failed")]
+    if len(passing) != 1:
+        return None
+    hit = passing[0]
+    if hit["q2"][1] != sel["cut"]:
+        return None
+    used = cand.get("used")
+    extract_len = cand["source"][1] - cand["source"][0]
+    if used:
+        if side == "5prime" and (used[0] != 0 or used[1] != hit["extract"][1]):
+            return None
+        if side == "3prime" and (used[0] != hit["extract"][1] or used[1] != extract_len):
+            return None
+    return hit
+
+
+def _hit_tooltip(h, cand_name, is_winner_hit):
+    a, b = h["q2"]
+    u0, u1 = h["extract"]
+    ov_bp = u1 - u0
+    mq_txt = "255 (PAF N/A)" if h["mapq"] == 255 else str(h["mapq"])
+    if h["failed"]:
+        st = "FAIL (" + ", ".join(h["failed"]) + ")"
+    elif is_winner_hit:
+        st = "PASS · selected"
+    else:
+        st = "PASS · unselected"
+    return (
+        f'q2 {a+1:,}–{b:,} ↔ {cand_name} {u0+1:,}–{u1:,} ({ov_bp:,} bp, {h["strand"]}) · '
+        f'id {h["identity"]:.2%} · MAPQ {mq_txt} · {st}'
+    )
+
+
+def _zoom(t, cand, side, outsize, *, show_selected_outcome=True):
+    sel = t["selected"] if show_selected_outcome else None
     hits = ((cand or {}).get("alignment") or {}).get("hits", [])
     w = t["window"]
     qrange = [*w, *([sel["cut"]] if sel else []), *(n for h in hits for n in h["q2"])]
@@ -210,7 +264,7 @@ def _zoom(t, cand, side, outsize):
     pad_l = 96
     plot_w = vb_w - pad_l - 28
     qax = _axis(qlo, qhi, pad_l=pad_l, width=plot_w)
-    svg_h = 136 if sel else 94
+    svg_h = 138 if sel else 94
     svg = [f'<svg class="repair-zoom" viewBox="0 0 {vb_w} {svg_h}" role="img" aria-label="Terminal evidence / 末端证据">']
 
     # Track 1: q2 terminal inspection window
@@ -218,24 +272,62 @@ def _zoom(t, cand, side, outsize):
     svg.append(f'<text x="{pad_l}" y="14" font-size="10" fill="var(--text-muted)">{qlo+1:,}</text>')
     svg.append(f'<text x="{pad_l + plot_w}" y="14" text-anchor="end" font-size="10" fill="var(--text-muted)">{qhi:,}</text>')
 
+    verified_hit = _find_verified_selected_hit(t, cand, side) if (sel and cand) else None
+
     if cand:
         extract = cand["source"][1] - cand["source"][0]
         dax = _axis(0, extract, pad_l=pad_l, width=plot_w)
-        for h in hits:
+        # Paint in strict z-order: failed first, passed-unselected second, selected winner last
+        def _layer_rank(h):
+            if h["failed"]:
+                return 0
+            if verified_hit is not None and h is verified_hit:
+                return 2
+            if not h["failed"] and h.get("selected") and cand["status"] == "accepted" and sel:
+                return 2
+            return 1
+
+        for h in sorted(hits, key=_layer_rank):
             a, b = h["q2"]
             u, v = h["extract"] if h["strand"] == "+" else reversed(h["extract"])
-            tone = "tone-warn-ink" if h["failed"] else ("ds-0" if h.get("selected") and cand["status"] == "accepted" else "text-muted")
-            svg.append(f'<polygon points="{qax(a):.4f},35 {qax(b):.4f},35 {dax(v):.4f},68 {dax(u):.4f},68" opacity=".26" fill="var(--{tone})"/>')
+            is_sel_hit = _layer_rank(h) == 2
+            if h["failed"]:
+                fill = "var(--tone-warn-ink)"
+                op = ".18"
+                stroke = ' stroke="var(--tone-warn-ink)" stroke-opacity=".45" stroke-dasharray="3 2" stroke-width=".9"'
+            elif is_sel_hit:
+                fill = "var(--ds-0)"
+                op = ".40"
+                stroke = ' stroke="var(--ds-0)" stroke-opacity=".85" stroke-width="1.2"'
+            else:
+                fill = "var(--text-muted)"
+                op = ".22"
+                stroke = ""
+            tip = _hit_tooltip(h, cand["name"], is_sel_hit)
+            svg.append(
+                f'<polygon points="{qax(a):.4f},35 {qax(b):.4f},35 {dax(v):.4f},68 {dax(u):.4f},68" '
+                f'opacity="{op}" fill="{fill}"{stroke}><title>{esc(tip)}</title></polygon>'
+            )
         cname = cand["name"] if len(cand["name"]) <= 12 else cand["name"][:11] + "…"
         svg.append(f'<text x="6" y="76" font-size="11" font-weight="600" fill="var(--text-secondary)"><title>{esc(cand["name"])}</title>{esc(cname)}</text>')
         svg.append(_rect([0, extract], dax, 68, "var(--border-strong)"))
         if sel and cand["event"] == sel["event"] and cand["status"] == "accepted" and cand["used"]:
-            svg.append(_rect(cand["used"], dax, 67, "var(--ds-0)", h=11))
+            u_lo, u_hi = cand["used"]
+            svg.append(
+                f'<rect x="{min(dax(u_lo), dax(u_hi)):.5f}" y="67" width="{max(2.0, abs(dax(u_hi)-dax(u_lo))):.5f}" height="11" rx="2" fill="var(--ds-0)">'
+                f'<title>{esc(cand["name"])} admitted used span {u_lo+1:,}–{u_hi:,} ({u_hi-u_lo:,} bp)</title></rect>'
+            )
+            if verified_hit is not None:
+                o_lo, o_hi = verified_hit["extract"]
+                svg.append(
+                    f'<rect x="{min(dax(o_lo), dax(o_hi)):.5f}" y="67" width="{max(2.0, abs(dax(o_hi)-dax(o_lo))):.5f}" height="11" rx="2" fill="var(--brand)" opacity=".45" stroke="var(--brand)" stroke-width="1">'
+                    f'<title>Overlap anchor {o_lo+1:,}–{o_hi:,} ({o_hi-o_lo:,} bp)</title></rect>'
+                )
         for interval in cand["signals"] or []:
             s_a, s_b = interval
             svg.append(
-                f'<rect x="{min(dax(s_a), dax(s_b)):.5f}" y="63" width="{max(2.5, abs(dax(s_b)-dax(s_a))):.5f}" height="6" rx="1" fill="var(--gen-tel)">'
-                f'<title>Motif · {s_a+1:,}–{s_b:,} ({s_b-s_a:,} bp)</title></rect>'
+                f'<rect x="{min(dax(s_a), dax(s_b)):.5f}" y="62" width="{max(2.5, abs(dax(s_b)-dax(s_a))):.5f}" height="6" rx="1" fill="var(--gen-tel)">'
+                f'<title>Outer telomere repeat · {s_a+1:,}–{s_b:,} ({s_b-s_a:,} bp)</title></rect>'
             )
 
     svg.append(_rect([qlo, qhi], qax, 25, "var(--border-default)", h=10))
@@ -255,22 +347,28 @@ def _zoom(t, cand, side, outsize):
 
     if sel:
         cut = qax(sel["cut"])
-        svg.append(f'<path d="M{cut:.4f} 18v23" stroke="var(--gen-patch)" stroke-width="2.2"/>')
+        svg.append(f'<path d="M{cut:.4f} 18v23" stroke="var(--gen-patch)" stroke-width="2.2"><title>q2 cut after base {sel["cut"]:,}</title></path>')
         span = sel["span"]
         lo = max(0, span[0] - (2000 if side == "3prime" else 0))
         hi = min(outsize, span[1] + (2000 if side == "5prime" else 0))
         ax = _axis(lo, hi, pad_l=pad_l, width=plot_w)
         svg.append('<text x="6" y="118" font-size="11.5" font-weight="600" fill="var(--text-primary)">q3</text>')
-        svg.append(f'<text x="{pad_l}" y="134" font-size="10" fill="var(--text-muted)">{lo+1:,}</text>')
-        svg.append(f'<text x="{pad_l + plot_w}" y="134" text-anchor="end" font-size="10" fill="var(--text-muted)">{hi:,}</text>')
+        svg.append(f'<text x="{pad_l}" y="135" font-size="10" fill="var(--text-muted)">{lo+1:,}</text>')
+        svg.append(f'<text x="{pad_l + plot_w}" y="135" text-anchor="end" font-size="10" fill="var(--text-muted)">{hi:,}</text>')
         svg.append(_rect([lo, hi], ax, 110, "var(--border-strong)"))
-        svg.append(_rect(span, ax, 109, "var(--ds-0)", h=11))
+        svg.append(
+            f'<rect x="{min(ax(span[0]), ax(span[1])):.5f}" y="109" width="{max(2.0, abs(ax(span[1])-ax(span[0]))):.5f}" height="11" rx="2" fill="var(--ds-0)">'
+            f'<title>Admitted q3 span {span[0]+1:,}–{span[1]:,} ({span[1]-span[0]:,} bp)</title></rect>'
+        )
         for u, v in t["q3_signals"] or []:
             if min(hi, v) > max(lo, u):
+                # Intersect with admitted span for admitted telomere array vs contextual signal
+                ad_lo, ad_hi = max(span[0], u), min(span[1], v)
                 sx0, sx1 = sorted((ax(max(lo, u)), ax(min(hi, v))))
+                sig_lbl = "Admitted telomere array" if ad_lo < ad_hi else "Nearby q3 telomere signal"
                 svg.append(
-                    f'<rect x="{sx0:.5f}" y="104" width="{max(2.5, sx1 - sx0):.5f}" height="6" rx="1" fill="var(--gen-tel)">'
-                    f'<title>{esc(motif_lbl)} · q3 {u+1:,}–{v:,} ({v-u:,} bp)</title></rect>'
+                    f'<rect x="{sx0:.5f}" y="103" width="{max(2.5, sx1 - sx0):.5f}" height="6" rx="1" fill="var(--gen-tel)">'
+                    f'<title>{esc(sig_lbl)} ({esc(motif_lbl)}) · q3 {u+1:,}–{v:,} ({v-u:,} bp)</title></rect>'
                 )
 
     svg.append("</svg>")
@@ -280,7 +378,11 @@ def _zoom(t, cand, side, outsize):
     ]
     if sel:
         keys.append('<span class="legend-item"><i class="swatch" style="background:var(--ds-0)"></i>' + bi("采纳延伸段", "Admitted extension") + '</span>')
+        if verified_hit is not None:
+            keys.append('<span class="legend-item"><i class="swatch" style="background:var(--brand);opacity:.65"></i>' + bi("高置信重叠锚点", "Selected overlap") + '</span>')
         keys.append('<span class="legend-item"><i class="swatch" style="background:var(--gen-patch)"></i>' + bi("q2 切点", "q2 cut point") + '</span>')
+    if any(h["failed"] for h in hits):
+        keys.append('<span class="legend-item"><i class="swatch" style="background:var(--tone-warn-ink);opacity:.35;border:1px dashed var(--tone-warn-ink)"></i>' + bi("未过门比对", "Failed PAF hit") + '</span>')
     return f'<div class="tel-dlg-plot">{"".join(svg)}<div class="tel-plot-foot"><div class="tel-plot-keys">{"".join(keys)}</div></div></div>'
 
 
@@ -496,9 +598,74 @@ def _inspection(t, side, size, *, parts=(), colors=None, tel_rules=None):
     cs = t["candidates"] or []
     hist_html = _motif_histogram(t, side)
 
+    def _accepted_qc_card(c):
+        if not sel or not c or c["status"] != "accepted" or c["event"] != sel["event"]:
+            return ""
+        hit = _find_verified_selected_hit(t, c, side)
+        if hit is None:
+            if c.get("alignment"):
+                return '<p class="tel-dlg-note">' + bi("已记录采纳结果，但当前快照未定位到唯一匹配的采纳 PAF 命中。", "Admitted outcome recorded, but a unique selected PAF hit is unavailable in this snapshot.") + "</p>"
+            return ""
+        gates = c["alignment"]["gates"]
+        ov_bp = hit["extract"][1] - hit["extract"][0]
+        added_bp = (c["used"][1] - c["used"][0]) if c.get("used") else (sel["span"][1] - sel["span"][0])
+        removed_bp = sel["cut"] if side == "5prime" else (q2_len - sel["cut"])
+        net_ext = added_bp - removed_bp
+        mq_val = bi("255 (PAF 不可用)", "255 (PAF N/A)") if hit["mapq"] == 255 else f'<b>{hit["mapq"]}</b>'
+        mq_gate = f'≥ {gates["mapq"]}'
+        pass_badge = f'<span class="tel-qc-pass">✓ {bi("通过", "Pass")}</span>'
+        rows_qc = [
+            (bi("末端重叠 (Overlap)", "Overlap"), f'<b>{ov_bp:,} bp</b> <code>{_coord(hit["extract"])}</code>', f'≥ {gates["overlap"]:,} bp', pass_badge),
+            (bi("比对一致率 (Identity)", "Identity"), f'<b>{hit["identity"]:.2%}</b>', f'≥ {gates["identity"]:.2%}', pass_badge),
+            (bi("比对质量 (MAPQ)", "MAPQ"), mq_val, mq_gate, pass_badge),
+            (bi("定向提取链方向", "Oriented strand"), f'<code>{esc(hit["strand"])}</code>', '<code>+</code>', pass_badge),
+        ]
+        sigs = c.get("signals")
+        if sigs is None:
+            tel_actual = bi("未记录", "Unavailable")
+            tel_res = f'<span class="tel-qc-info">— {bi("未知", "N/A")}</span>'
+        elif not sigs:
+            tel_actual = "0 bp"
+            tel_res = f'<span class="tel-qc-fail">✗ {bi("未检出", "None")}</span>'
+        else:
+            max_sig = max(b - a for a, b in sigs)
+            extra = ""
+            if c.get("telomere_repeat_count"):
+                extra = f' · {c["telomere_repeat_count"]}×'
+            tel_actual = bi(f"最大 {max_sig:,} bp（{len(sigs)} 处区间{extra}）", f"max {max_sig:,} bp ({len(sigs)} span(s){extra})")
+            tel_res = f'<span class="tel-qc-pass">✓ {bi("外端检出", "Present")}</span>'
+        rows_qc.append((bi("供体外端端粒阵列", "Outer telomere array"), tel_actual, bi("外端存在达标串联重复", "Qualifying outer array"), tel_res))
+        ext_res = f'<span class="tel-qc-pass">✓ {bi("净延伸", "Net gain")}</span>' if net_ext > 0 else f'<span class="tel-qc-fail">✗ {bi("无净延伸", "No gain")}</span>'
+        rows_qc.append((
+            bi("净末端延伸", "Net extension"),
+            bi(f'<b>+{net_ext:,} bp</b>（采纳 {added_bp:,} − 替换 q2 {removed_bp:,} bp）', f'<b>+{net_ext:,} bp</b> (used {added_bp:,} − q2 replaced {removed_bp:,} bp)'),
+            "&gt; 0 bp",
+            ext_res,
+        ))
+        if count > 0:
+            rows_qc.append((
+                bi("记录候选数", "Recorded candidates"),
+                bi(f"1 采纳 / {count:,} 条记录候选", f"1 selected / {count:,} recorded"),
+                "—",
+                f'<span class="tel-qc-info">{bi("信息", "Info")}</span>',
+            ))
+        tr_html = "".join(
+            f"<tr><td>{k}</td><td>{v}</td><td>{g}</td><td>{r}</td></tr>"
+            for k, v, g, r in rows_qc
+        )
+        return (
+            '<div class="tel-qc-card">'
+            f'<div class="tel-qc-head"><strong>{bi("采纳命中质控过门证据", "Accepted hit QC gate verification")}</strong>'
+            f'<span>q2 <code>{_coord(hit["q2"])}</code> · {bi("切点后", "cut after")} <code>{sel["cut"]:,}</code></span></div>'
+            '<div class="tel-qc-table-wrap"><table class="tel-qc-table"><thead><tr>'
+            f'<th>{bi("质控项", "Metric")}</th><th>{bi("实测值", "Actual")}</th><th>{bi("记录门槛", "Gate")}</th><th>{bi("判定", "Result")}</th>'
+            f'</tr></thead><tbody>{tr_html}</tbody></table></div></div>'
+        )
+
     def one(c, is_primary=False):
+        is_winner = bool(sel and (c is None or (c["status"] == "accepted" and c["event"] == sel["event"])))
         if c or sel:
-            rows = [_zoom(t, c, side, size)]
+            rows = [_zoom(t, c, side, size, show_selected_outcome=is_winner)]
         elif is_primary:
             rows = [_terminal_context_plot(t, side, size, parts=parts, colors=colors)]
         else:
@@ -509,13 +676,17 @@ def _inspection(t, side, size, *, parts=(), colors=None, tel_rules=None):
                 f'<span>{bi("候选供体：", "Candidate: ")}<b>{esc(c["dataset"])} / {esc(c["name"])}</b> '
                 f'({esc(c["strand"])}) <code>{_coord(c["source"])}</code></span>'
             )
-        if sel:
+        if is_winner and sel:
             meta_bits.append(
                 f'<span>q2 {bi("切点", "cut")} <code>{sel["cut"]:,}</code> → q3 '
                 f'<code>{_coord(sel["span"])}</code></span>'
             )
         if meta_bits:
             rows.append('<div class="tel-dlg-meta">' + "".join(meta_bits) + '</div>')
+        if is_winner and c:
+            qc_html = _accepted_qc_card(c)
+            if qc_html:
+                rows.append(qc_html)
         if c and c["status"] != "accepted":
             reasons = {
                 "no_high_stringency_terminal_overlap": ("未通过末端重叠质控门槛。", "Failed terminal overlap QC gates."),
@@ -542,7 +713,7 @@ def _inspection(t, side, size, *, parts=(), colors=None, tel_rules=None):
                     limits.append(bi("方向不符", "Wrong strand"))
                 if limits:
                     gate_items.append(f'<li>q2 <code>{_coord(h["q2"])}</code> · {" · ".join(limits)}</li>')
-            if gate_items:
+            if gate_items and not is_winner:
                 rows.append('<ul class="tel-gate-list">' + "".join(gate_items) + '</ul>')
         elif c:
             rows.append('<p class="tel-dlg-note">' + bi("缺少可核对的 PAF，未绘制比对带。", "No verified PAF available; alignment ribbon omitted.") + '</p>')

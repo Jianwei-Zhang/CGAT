@@ -326,6 +326,22 @@ REPAIR_STYLE = """<style>
 .repair-kv-item small{font-size:.73rem;color:var(--text-muted);font-weight:500}
 .repair-kv-item span{font-size:.82rem;color:var(--text-primary);font-weight:600;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .repair-delta-pill{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font:600 .74rem/1.35 var(--font-mono);background:var(--tone-info-bg);color:var(--tone-info-ink);border:1px solid var(--tone-info-line)}
+.repair-subhead{display:flex;align-items:baseline;justify-content:space-between;gap:.5rem;margin:.7rem 0 .3rem;padding-bottom:.22rem;border-bottom:1px solid var(--border-subtle);font-size:.8rem;font-weight:700;color:var(--text-primary)}
+.repair-subhead small{font-weight:500;font-size:.73rem;color:var(--text-muted)}
+.repair-ev-card{margin:.5rem 0;padding:.58rem .72rem;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-subtle)}
+.repair-ev-chips{display:flex;flex-wrap:wrap;gap:.35rem .5rem;align-items:center}
+.repair-ev-chip{display:inline-flex;align-items:center;gap:.28rem;padding:.14rem .5rem;border-radius:999px;border:1px solid var(--border-default);background:var(--surface-panel);color:var(--text-secondary);font-size:.75rem;line-height:1.35;font-variant-numeric:tabular-nums}
+.repair-ev-chip.is-ok{border-color:var(--tone-ok-line);background:var(--tone-ok-bg);color:var(--tone-ok-ink);font-weight:600}
+.repair-ev-chip.is-warn{border-color:var(--tone-warn-line);background:var(--tone-warn-bg);color:var(--tone-warn-ink);font-weight:600}
+.repair-ev-chip.is-info{border-color:var(--tone-info-line);background:var(--tone-info-bg);color:var(--tone-info-ink);font-weight:600}
+.repair-ev-table-wrap{overflow-x:auto;margin-top:.45rem}
+.repair-ev-table{width:100%;border-collapse:collapse;font-size:.76rem;font-variant-numeric:tabular-nums}
+.repair-ev-table th,.repair-ev-table td{padding:.28rem .48rem;border-bottom:1px solid var(--border-subtle);text-align:left;white-space:nowrap}
+.repair-ev-table th{color:var(--text-muted);font-weight:600;background:var(--surface-panel)}
+.repair-ev-table tr:last-child td{border-bottom:0}
+.repair-ev-table code{font-size:.75rem}
+.repair-ev-note{margin:.42rem 0 0;font-size:.76rem;color:var(--text-muted);line-height:1.45}
+.repair-step-sup{display:inline-block;padding:.04rem .36rem;border-radius:3px;background:var(--surface-muted);color:var(--text-muted);border:1px solid var(--border-subtle);font-size:.71rem;font-weight:500;margin-left:.35rem}
 .story-zoom-stage .repair-frame{border:0;border-radius:0;padding-bottom:0;overflow:visible;min-width:100%;width:calc(100% * var(--chart-scale, 1))}
 .story-zoom-stage .repair-axis,.story-zoom-stage .repair-rows{grid-template-columns:196px minmax(0,1fr);gap:0;padding:0;align-items:stretch}
 .story-zoom-stage .repair-axis{position:sticky;top:0;z-index:8;background:var(--surface-subtle)}
@@ -362,10 +378,242 @@ def _clip_anchor_source(h, vis_qa, vis_qb):
     return round(sb - f1 * slen), round(sb - f0 * slen)
 
 
+def _analyze_guide_geometry(anchors):
+    """Compute exact biological relationship between verified L and R anchors on full unclamped coordinates."""
+    if len(anchors) != 2:
+        return None
+    by_side = {a.get("side"): a for a in anchors if a.get("side") in ("L", "R")}
+    if len(by_side) != 2:
+        return None
+    la, ra = by_side["L"], by_side["R"]
+    q_ov_lo, q_ov_hi = max(la["q"][0], ra["q"][0]), min(la["q"][1], ra["q"][1])
+    q_overlap = (q_ov_lo, q_ov_hi) if q_ov_hi > q_ov_lo else None
+    s_ov_lo, s_ov_hi = max(la["source"][0], ra["source"][0]), min(la["source"][1], ra["source"][1])
+    overlap = (s_ov_lo, s_ov_hi) if s_ov_hi > s_ov_lo else None
+    ori_conflict = la["strand"] != ra["strand"]
+    guide_gap = None
+    order_conflict = False
+    if overlap is None and not ori_conflict:
+        if la["strand"] == "+":
+            if la["source"][1] <= ra["source"][0]:
+                guide_gap = (la["source"][1], ra["source"][0])
+            else:
+                order_conflict = True
+        else:
+            if ra["source"][1] <= la["source"][0]:
+                guide_gap = (ra["source"][1], la["source"][0])
+            else:
+                order_conflict = True
+    return {
+        "overlap": overlap,
+        "overlap_bp": (overlap[1] - overlap[0]) if overlap else 0,
+        "ori_conflict": ori_conflict,
+        "strands": (la["strand"], ra["strand"]),
+        "guide_gap": guide_gap,
+        "gap_bp": (guide_gap[1] - guide_gap[0]) if guide_gap else 0,
+        "order_conflict": order_conflict,
+        "q_overlap": q_overlap,
+        "q_overlap_bp": (q_overlap[1] - q_overlap[0]) if q_overlap else 0,
+    }
+
+
+def _human_feature(feat):
+    if not isinstance(feat, str) or not feat:
+        return ""
+    if feat.startswith("ref_overlap_") and feat[len("ref_overlap_"):].isdigit():
+        n = int(feat[len("ref_overlap_"):])
+        return bi(f"参考投影重叠 {n:,} bp", f"Ref-projected overlap {n:,} bp")
+    if feat.startswith("query_overlap_") and feat[len("query_overlap_"):].isdigit():
+        n = int(feat[len("query_overlap_"):])
+        return bi(f"查询区间重叠 {n:,} bp", f"Query overlap {n:,} bp")
+    mapping = {
+        "small_gap": ("小型缺口", "Small gap"),
+        "medium_gap": ("中型缺口", "Medium gap"),
+        "large_gap": ("大型缺口", "Large gap"),
+        "direction_conflict": ("方向冲突", "Direction conflict"),
+        "orientation_conflict": ("方向冲突", "Orientation conflict"),
+        "crossing_alignment": ("单条跨越比对", "Single crossing alignment"),
+    }
+    if feat in mapping:
+        return bi(*mapping[feat])
+    return f"<code>{esc(feat)}</code>"
+
+
+def _fmt_basis(basis):
+    if basis == "mummer_len2":
+        return bi("比对 LEN2", "MUMmer LEN2")
+    if basis == "paf_block":
+        return bi("PAF 比对块", "PAF block")
+    if basis == "query_span":
+        return bi("Query 跨度", "Query span")
+    return ""
+
+
+def _anchor_tip(h, top_label, bottom_label):
+    side_tag = {"L": "L · ", "R": "R · ", "single": "Crossing · "}.get(h.get("side"), "")
+    qa_bp, qb_bp = h["q"]
+    sa_bp, sb_bp = h["source"]
+    parts = [
+        f'{side_tag}{top_label} {qa_bp+1:,}–{qb_bp:,} ({qb_bp-qa_bp:,} bp) ↔ {bottom_label} {sa_bp+1:,}–{sb_bp:,} ({sb_bp-sa_bp:,} bp, {h["strand"]})'
+    ]
+    if "identity" in h:
+        parts.append(f'id {h["identity"]:.2%}')
+    if "aligned_length" in h:
+        btxt = {"mummer_len2": "LEN2", "paf_block": "PAF block", "query_span": "q-span"}.get(h.get("aligned_length_basis"), "bp")
+        parts.append(f'{h["aligned_length"]:,} bp ({btxt})')
+    if "mapq" in h:
+        parts.append("MAPQ 255 (N/A)" if h["mapq"] == 255 else f'MAPQ {h["mapq"]}')
+    return " · ".join(parts)
+
+
+def _evidence_scorecard(anchors, *, decision=None, detail=None, is_guide=False, guide_geom=None, top_label="q0", bottom_label="Donor"):
+    """Compact keyboard-readable evidence table & decision scorecard explaining why the edit was admitted."""
+    decision = decision or {}
+    detail = detail or {}
+    chips = []
+    if is_guide and guide_geom:
+        if guide_geom["overlap"]:
+            ov_lo, ov_hi = guide_geom["overlap"]
+            chips.append(
+                f'<span class="repair-ev-chip is-warn">'
+                + bi(f"引导轨同源重叠 {guide_geom['overlap_bp']:,} bp", f"Guide homologous overlap {guide_geom['overlap_bp']:,} bp")
+                + f' (<code>{ov_lo+1:,}–{ov_hi:,}</code>)</span>'
+            )
+        elif guide_geom["guide_gap"] is not None:
+            gbp = guide_geom["gap_bp"]
+            chips.append(
+                f'<span class="repair-ev-chip is-info">'
+                + (bi(f"引导间隔 {gbp:,} bp", f"Guide span {gbp:,} bp") if gbp > 0 else bi("引导锚点首尾相邻 (0 bp)", "Guide anchors adjacent (0 bp)"))
+                + '</span>'
+            )
+        if guide_geom["ori_conflict"]:
+            s_l, s_r = guide_geom["strands"]
+            chips.append(
+                f'<span class="repair-ev-chip is-warn">'
+                + bi(f"方向冲突（L {s_l} / R {s_r}）", f"Orientation conflict (L {s_l} / R {s_r})")
+                + '</span>'
+            )
+        elif guide_geom["order_conflict"]:
+            chips.append(
+                '<span class="repair-ev-chip is-warn">'
+                + bi("引导坐标顺序冲突", "Guide coordinate order conflict")
+                + '</span>'
+            )
+        if guide_geom["q_overlap"]:
+            chips.append(
+                f'<span class="repair-ev-chip is-warn">'
+                + bi(f"查询轨重叠 {guide_geom['q_overlap_bp']:,} bp", f"Query overlap {guide_geom['q_overlap_bp']:,} bp")
+                + '</span>'
+            )
+    if "candidates_evaluated" in decision and decision["candidates_evaluated"] > 0:
+        ev_n = decision["candidates_evaluated"]
+        val_n = decision.get("candidates_validated")
+        if val_n is not None:
+            comp_txt = bi(f"候选竞争：1 采纳 / {ev_n:,} 条记录候选 · {val_n:,} 通过校验", f"Candidates: 1 selected / {ev_n:,} recorded · {val_n:,} validated")
+        else:
+            comp_txt = bi(f"候选竞争：1 采纳 / {ev_n:,} 条记录候选", f"Candidates: 1 selected / {ev_n:,} recorded")
+        chips.append(f'<span class="repair-ev-chip is-ok">{comp_txt}</span>')
+    et = detail.get("error_type")
+    es = detail.get("error_subtype")
+    if et:
+        sub_txt = f' · <code>{esc(es)}</code>' if es else ""
+        chips.append(f'<span class="repair-ev-chip">{_human_error_type(et)}{sub_txt}</span>')
+    conf = decision.get("confidence") or detail.get("confidence")
+    score = decision.get("confidence_score") if decision.get("confidence_score") is not None else detail.get("confidence_score")
+    if conf or score is not None:
+        parts = []
+        if conf:
+            parts.append(esc(conf))
+        if score is not None:
+            parts.append(f"{float(score):.3f}")
+        chips.append(
+            f'<span class="repair-ev-chip">'
+            + bi("分类评分：", "Classifier score: ")
+            + f'<b>{" · ".join(parts)}</b></span>'
+        )
+    feats = decision.get("error_features") or detail.get("error_features") or []
+    for f in feats[:4]:
+        hf = _human_feature(f)
+        if hf:
+            chips.append(f'<span class="repair-ev-chip">{hf}</span>')
+    rr = decision.get("repair_reason") or detail.get("repair_reason")
+    if rr:
+        chips.append(f'<span class="repair-ev-chip">{bi("修复策略：", "Policy: ")}<code>{esc(rr)}</code></span>')
+
+    table_html = ""
+    if anchors:
+        has_mapq = any("mapq" in a for a in anchors)
+        has_ident = any("identity" in a for a in anchors)
+        has_alen = any("aligned_length" in a for a in anchors)
+        head_cells = [
+            bi("锚点", "Anchor"),
+            f'{esc(top_label)} {bi("坐标", "span")}',
+            f'{esc(bottom_label)} {bi("坐标", "span")}',
+            bi("方向", "Strand"),
+        ]
+        if has_ident:
+            head_cells.append(bi("一致率", "Identity"))
+        if has_alen:
+            head_cells.append(bi("比对长度", "Aligned bp"))
+        if has_mapq:
+            head_cells.append("MAPQ")
+        rows_tr = []
+        for idx, a in enumerate(anchors, 1):
+            side = a.get("side")
+            if side == "L":
+                role_lbl = bi("左侧翼 (L)", "Left flank (L)")
+            elif side == "R":
+                role_lbl = bi("右侧翼 (R)", "Right flank (R)")
+            elif side == "single":
+                role_lbl = bi("跨越命中", "Crossing hit")
+            else:
+                role_lbl = bi(f"锚点 #{idx}", f"Anchor #{idx}")
+            qspan = a["q"]
+            sspan = a["source"]
+            cells = [
+                f"<b>{role_lbl}</b>",
+                f'<code>{_coord(qspan)}</code> ({qspan[1]-qspan[0]:,} bp)',
+                f'<code>{_coord(sspan)}</code> ({sspan[1]-sspan[0]:,} bp)',
+                f'<code>{esc(a["strand"])}</code>',
+            ]
+            if has_ident:
+                cells.append(f'<b>{a["identity"]:.2%}</b>' if "identity" in a else "—")
+            if has_alen:
+                if "aligned_length" in a:
+                    bnote = _fmt_basis(a.get("aligned_length_basis"))
+                    cells.append(f'{a["aligned_length"]:,} bp' + (f' <small class="muted">({bnote})</small>' if bnote else ""))
+                else:
+                    cells.append("—")
+            if has_mapq:
+                if "mapq" not in a:
+                    cells.append("—")
+                elif a["mapq"] == 255:
+                    cells.append(bi("255 (不可用)", "255 (N/A)"))
+                else:
+                    cells.append(f'<b>{a["mapq"]}</b>')
+            rows_tr.append("<tr>" + "".join(f"<td>{c}</td>" for c in cells) + "</tr>")
+        table_html = (
+            '<div class="repair-ev-table-wrap"><table class="repair-ev-table"><thead><tr>'
+            + "".join(f"<th>{h}</th>" for h in head_cells)
+            + "</tr></thead><tbody>"
+            + "".join(rows_tr)
+            + "</tbody></table></div>"
+        )
+
+    if not chips and not table_html:
+        return ""
+    note_html = ""
+    if is_guide:
+        note_html = '<p class="repair-ev-note">' + bi("说明：引导比对仅用于定位边界切点与冲突判定，不向结果序列写入引导碱基。", "Note: Guide alignment supports boundary & conflict decisions only; no guide bases are inserted.") + "</p>"
+    chips_html = f'<div class="repair-ev-chips">{"".join(chips)}</div>' if chips else ""
+    return f'<div class="repair-ev-card">{chips_html}{table_html}{note_html}</div>'
+
+
 def _zoom(e, *, top_label="q0", bottom_label="Donor", is_guide=False):
     donor = e["source"]
     a, b = e["before"]
     anchors = e["anchors"]
+    guide_geom = _analyze_guide_geometry(anchors) if is_guide else None
     # Separate, explicitly labelled local coordinate axes. Never extrapolate across the gap.
     raw_qmin = min([a] + [h["q"][0] for h in anchors])
     raw_qmax = max([b] + [h["q"][1] for h in anchors])
@@ -431,14 +679,29 @@ def _zoom(e, *, top_label="q0", bottom_label="Donor", is_guide=False):
     def qx(x):
         return q_x0 + (max(qmin, min(qmax, x)) - qmin) * qw / q_span
 
-    h_svg = 166 if donor else 82
-    svg = [f'<svg class="repair-zoom" viewBox="0 0 960 {h_svg}" role="img" aria-label="Local repair evidence / 局部修补证据">']
+    h_svg = 168 if donor else 82
+    svg = [
+        f'<svg class="repair-zoom" viewBox="0 0 960 {h_svg}" role="img" aria-label="Local repair evidence / 局部修补证据">'
+        '<defs><pattern id="cgat-ov-hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">'
+        '<rect width="6" height="6" fill="var(--tone-warn-bg)"/><line x1="0" y1="0" x2="0" y2="6" stroke="var(--gen-patch)" stroke-width="2.2"/></pattern></defs>'
+    ]
     t_lbl = top_label if len(top_label) <= 13 else top_label[:12] + "…"
     svg.append(f'<text x="10" y="39" font-size="12" font-weight="600" fill="var(--text-primary)"><title>{esc(top_label)}</title>{esc(t_lbl)}</text>')
     q_left_lbl = f"← {qmin+1:,} (full {raw_qmin+1:,})" if qmin > raw_qmin else f"{qmin+1:,}"
     q_right_lbl = f"{qmax:,} (full {raw_qmax:,}) →" if qmax < raw_qmax else f"{qmax:,}"
     svg.append(f'<text x="{q_x0:.1f}" y="18" font-size="10.5" fill="var(--text-muted)">{esc(q_left_lbl)}</text>')
     svg.append(f'<text x="{q_x0 + qw:.1f}" y="18" text-anchor="end" font-size="10.5" fill="var(--text-muted)">{esc(q_right_lbl)}</text>')
+
+    def _anchor_fill(h):
+        if is_guide:
+            if guide_geom and guide_geom["ori_conflict"] and h["strand"] == "-":
+                return "var(--gen-patch)"
+            if h.get("side") == "L":
+                return "var(--brand)"
+            if h.get("side") == "R":
+                return "var(--ds-2)"
+            return "var(--border-strong)"
+        return "var(--ds-1)"
 
     if donor:
         rev = donor["strand"] == "-"
@@ -447,15 +710,14 @@ def _zoom(e, *, top_label="q0", bottom_label="Donor", is_guide=False):
             xc = max(dmin, min(dmax, x))
             return d_x0 + (dmax - xc if rev else xc - dmin) * dw / d_span
 
-        rib_fill = "var(--border-strong)" if is_guide else "var(--ds-1)"
         for h, vqa, vqb, vsa, vsb in vis_anchors:
             x, y = (vsa, vsb) if h["strand"] == "+" else (vsb, vsa)
-            qa_bp, qb_bp = h["q"]
-            sa_bp, sb_bp = h["source"]
-            rib_tip = f'{top_label} {qa_bp+1:,}–{qb_bp:,} ({qb_bp-qa_bp:,} bp) ↔ {bottom_label} {sa_bp+1:,}–{sb_bp:,} ({sb_bp-sa_bp:,} bp, {h["strand"]})'
+            rib_fill = _anchor_fill(h)
+            rib_tip = _anchor_tip(h, top_label, bottom_label)
+            dash_attr = ' stroke="var(--gen-patch)" stroke-dasharray="4 2" stroke-width="1"' if (is_guide and guide_geom and guide_geom["ori_conflict"] and h["strand"] == "-") else ""
             svg.append(
                 f'<polygon points="{qx(vqa):.4f},40 {qx(vqb):.4f},40 '
-                f'{dx(y):.4f},108 {dx(x):.4f},108" fill="{rib_fill}" opacity=".26">'
+                f'{dx(y):.4f},108 {dx(x):.4f},108" fill="{rib_fill}" opacity=".28"{dash_attr}>'
                 f'<title>{esc(rib_tip)}</title></polygon>'
             )
         vis_d_start, vis_d_end = max(dmin, donor["start"]), min(dmax, donor["end"])
@@ -473,24 +735,72 @@ def _zoom(e, *, top_label="q0", bottom_label="Donor", is_guide=False):
         svg.append(f'<rect x="{d_x0:.4f}" y="108" width="{max(4.0, dw):.4f}" height="12" rx="3" fill="var(--border-default)"/>')
         for h, _, _, vsa, vsb in vis_anchors:
             da, db = sorted((dx(vsa), dx(vsb)))
-            svg.append(f'<rect x="{da:.4f}" y="108" width="{max(2.0, db-da):.4f}" height="12" rx="2" fill="var(--brand)" opacity=".55"/>')
+            afill = _anchor_fill(h) if is_guide else "var(--brand)"
+            atip = _anchor_tip(h, top_label, bottom_label)
+            svg.append(f'<rect x="{da:.4f}" y="108" width="{max(2.0, db-da):.4f}" height="12" rx="2" fill="{afill}" opacity=".72"><title>{esc(atip)}</title></rect>')
         slice_bp = vis_d_end - vis_d_start if is_guide and clamped_q else (donor["end"] - donor["start"])
         slice_tip = f'{bottom_label} {donor["start"]+1:,}–{donor["end"]:,} ({donor["end"]-donor["start"]:,} bp, {donor["strand"]})'
         if is_guide:
-            svg.append(f'<rect x="{start:.4f}" y="106" width="{max(3.0, end-start):.4f}" height="16" rx="3" fill="var(--tone-info-line)" stroke="var(--accent)" stroke-dasharray="3 2"><title>{esc(slice_tip)}</title></rect>')
+            if guide_geom is None:
+                svg.append(f'<rect x="{start:.4f}" y="106" width="{max(3.0, end-start):.4f}" height="16" rx="3" fill="var(--tone-info-line)" stroke="var(--accent)" stroke-dasharray="3 2" opacity=".45"><title>{esc(slice_tip)}</title></rect>')
+            elif guide_geom["overlap"]:
+                ov_lo, ov_hi = guide_geom["overlap"]
+                ov_bp = guide_geom["overlap_bp"]
+                v0, v1 = max(dmin, ov_lo), min(dmax, ov_hi)
+                if v0 < v1:
+                    ox0, ox1 = sorted((dx(v0), dx(v1)))
+                    ov_tip = f'Homologous overlap on {bottom_label}: {ov_lo+1:,}–{ov_hi:,} ({ov_bp:,} bp)'
+                    svg.append(
+                        f'<rect x="{ox0:.4f}" y="104" width="{max(3.0, ox1-ox0):.4f}" height="20" rx="2.5" '
+                        f'fill="url(#cgat-ov-hatch)" stroke="var(--gen-patch)" stroke-width="1.6"><title>{esc(ov_tip)}</title></rect>'
+                    )
+                    omid = min(pad_l + plot_w - 72, max(pad_l + 72, (ox0 + ox1) / 2))
+                    cont = " …" if (v0 > ov_lo or v1 < ov_hi) else ""
+                    svg.append(f'<text x="{omid:.1f}" y="159" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--tone-warn-ink)">Overlap {ov_bp:,} bp{cont}</text>')
+                else:
+                    svg.append(f'<text x="{d_x0 + dw/2:.1f}" y="159" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--tone-warn-ink)">Overlap {ov_bp:,} bp (outside window)</text>')
+            elif guide_geom["guide_gap"] is not None:
+                g_lo, g_hi = guide_geom["guide_gap"]
+                g_bp = guide_geom["gap_bp"]
+                v0, v1 = max(dmin, g_lo), min(dmax, g_hi)
+                if g_bp > 0 and v0 < v1:
+                    gx0, gx1 = sorted((dx(v0), dx(v1)))
+                    gtip = f'Guide span between L & R anchors: {g_lo+1:,}–{g_hi:,} ({g_bp:,} bp)'
+                    svg.append(f'<line x1="{gx0:.4f}" y1="114" x2="{gx1:.4f}" y2="114" stroke="var(--accent)" stroke-width="2" stroke-dasharray="4 2"><title>{esc(gtip)}</title></line>')
+                    svg.append(f'<line x1="{gx0:.4f}" y1="106" x2="{gx0:.4f}" y2="122" stroke="var(--accent)" stroke-width="1.4"/>')
+                    svg.append(f'<line x1="{gx1:.4f}" y1="106" x2="{gx1:.4f}" y2="122" stroke="var(--accent)" stroke-width="1.4"/>')
+                    gmid = min(pad_l + plot_w - 72, max(pad_l + 72, (gx0 + gx1) / 2))
+                    svg.append(f'<text x="{gmid:.1f}" y="159" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--accent)">Guide span {g_bp:,} bp</text>')
+                elif g_bp == 0:
+                    gx = dx(g_lo)
+                    svg.append(f'<line x1="{gx:.4f}" y1="105" x2="{gx:.4f}" y2="123" stroke="var(--gen-closed)" stroke-width="1.8"/>')
+                    svg.append(f'<text x="{min(pad_l + plot_w - 64, max(pad_l + 64, gx)):.1f}" y="159" text-anchor="middle" font-size="10" font-weight="600" fill="var(--tone-ok-ink)">Adjacent (0 bp)</text>')
+            if guide_geom and guide_geom["ori_conflict"] and not guide_geom["overlap"]:
+                s_l, s_r = guide_geom["strands"]
+                svg.append(f'<text x="{d_x0 + dw/2:.1f}" y="159" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--tone-warn-ink)">Orientation conflict (L {esc(s_l)} / R {esc(s_r)})</text>')
         else:
             svg.append(f'<rect x="{start:.4f}" y="106" width="{max(3.5, end-start):.4f}" height="16" rx="3" fill="var(--ds-1)"><title>{esc(slice_tip)}</title></rect>')
+            svg.append(f'<line x1="{start:.4f}" y1="102" x2="{start:.4f}" y2="125" stroke="var(--ds-1)" stroke-width="1.4"/>')
+            svg.append(f'<line x1="{end:.4f}" y1="102" x2="{end:.4f}" y2="125" stroke="var(--ds-1)" stroke-width="1.4"/>')
             if slice_bp > 0:
                 dmid = (start + end) / 2
-                svg.append(f'<text x="{min(pad_l + plot_w - 36, max(pad_l + 36, dmid)):.1f}" y="158" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--ds-1)">{slice_bp:,} bp</text>')
+                svg.append(f'<text x="{min(pad_l + plot_w - 42, max(pad_l + 42, dmid)):.1f}" y="159" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--ds-1)">{slice_bp:,} bp</text>')
 
     lo, hi = qx(a), qx(b)
     # State only the changed interval, not that every base here is N: a repair may trim flanks.
     svg.append(f'<rect x="{q_x0:.4f}" y="28" width="{max(4.0, qw):.4f}" height="12" rx="3" fill="var(--border-strong)" opacity=".65"/>')
     for h, vqa, vqb, _, _ in vis_anchors:
         qa, qb = qx(vqa), qx(vqb)
-        atip = f'{top_label} {h["q"][0]+1:,}–{h["q"][1]:,} ({h["q"][1]-h["q"][0]:,} bp)'
-        svg.append(f'<rect x="{min(qa, qb):.4f}" y="28" width="{max(2.0, abs(qb-qa)):.4f}" height="12" rx="2" fill="var(--brand)" opacity=".78"><title>{esc(atip)}</title></rect>')
+        afill = _anchor_fill(h) if is_guide else "var(--brand)"
+        atip = _anchor_tip(h, top_label, bottom_label)
+        svg.append(f'<rect x="{min(qa, qb):.4f}" y="28" width="{max(2.0, abs(qb-qa)):.4f}" height="12" rx="2" fill="{afill}" opacity=".82"><title>{esc(atip)}</title></rect>')
+        if h.get("side") in ("L", "R") and abs(qb - qa) >= 24:
+            svg.append(f'<text x="{(qa+qb)/2:.1f}" y="37.5" text-anchor="middle" font-size="9" font-weight="700" fill="#fff">{esc(h["side"])}</text>')
+    if guide_geom and guide_geom["q_overlap"]:
+        qo0, qo1 = max(qmin, guide_geom["q_overlap"][0]), min(qmax, guide_geom["q_overlap"][1])
+        if qo0 < qo1:
+            qx0_ov, qx1_ov = sorted((qx(qo0), qx(qo1)))
+            svg.append(f'<rect x="{qx0_ov:.4f}" y="26" width="{max(2.0, qx1_ov-qx0_ov):.4f}" height="16" rx="2" fill="none" stroke="var(--tone-warn-ink)" stroke-width="1.5" stroke-dasharray="3 2"><title>Query overlap {guide_geom["q_overlap_bp"]:,} bp</title></rect>')
     rtip = f'{top_label} {a+1:,}–{b:,} ({b-a:,} bp)'
     svg.append(f'<rect x="{lo:.4f}" y="26" width="{max(3.5, hi-lo):.4f}" height="16" rx="3" fill="var(--gen-patch)"><title>{esc(rtip)}</title></rect>')
     mid = (lo + hi) / 2
@@ -499,11 +809,20 @@ def _zoom(e, *, top_label="q0", bottom_label="Donor", is_guide=False):
     svg.append("</svg>")
     key_items = []
     if anchors:
-        key_items.append('<span class="legend-item"><i class="swatch" style="background:var(--brand);opacity:.78"></i>' + bi("侧翼锚点", "Flank anchors") + '</span>')
+        if is_guide and guide_geom:
+            key_items.append('<span class="legend-item"><i class="swatch" style="background:var(--brand);opacity:.82"></i>' + bi("左侧翼锚点 (L)", "Left anchor (L)") + '</span>')
+            key_items.append('<span class="legend-item"><i class="swatch" style="background:var(--ds-2);opacity:.82"></i>' + bi("右侧翼锚点 (R)", "Right anchor (R)") + '</span>')
+        else:
+            key_items.append('<span class="legend-item"><i class="swatch" style="background:var(--brand);opacity:.78"></i>' + bi("侧翼锚点", "Flank anchors") + '</span>')
     key_items.append('<span class="legend-item"><i class="swatch" style="background:var(--gen-patch)"></i>' + bi("原替换区间", "Replaced interval") + '</span>')
     if donor:
         if is_guide:
-            key_items.append('<span class="legend-item"><i class="swatch" style="background:var(--tone-info-line);border:1px dashed var(--accent)"></i>' + bi("引导参照区间", "Guide span") + '</span>')
+            if guide_geom and guide_geom["overlap"]:
+                key_items.append('<span class="legend-item"><i class="swatch" style="background:var(--tone-warn-bg);border:1.5px solid var(--gen-patch)"></i>' + bi("引导轨同源重叠", "Guide overlap") + '</span>')
+            elif guide_geom and guide_geom["guide_gap"] is not None:
+                key_items.append('<span class="legend-item"><i class="swatch" style="background:var(--tone-info-line);border:1px dashed var(--accent)"></i>' + bi("引导间隔", "Guide span") + '</span>')
+            else:
+                key_items.append('<span class="legend-item"><i class="swatch" style="background:var(--tone-info-line);border:1px dashed var(--accent)"></i>' + bi("引导参照区间", "Guide span") + '</span>')
         else:
             key_items.append('<span class="legend-item"><i class="swatch" style="background:var(--ds-1)"></i>' + bi("采纳供体片段", "Admitted donor slice") + '</span>')
     scale_note = ""
@@ -563,14 +882,22 @@ def _part_label(p):
     return nm or ds or p.get("kind") or "segment"
 
 
+def _effective_after_bp(e):
+    detail = e.get("detail") or {}
+    if detail.get("replacement_kind") == "none" or detail.get("replacement_length") == 0:
+        return 0
+    oa, ob = e["after"]
+    return max(0, ob - oa)
+
+
 def _local_transition_view(e, *, prior, after, in_len, out_len, in_parts, out_parts, colors):
     """Render dual-track Before -> After local context & structured breakdown when no donor slice is inserted."""
     a, b = e["before"]
     oa, ob = e["after"]
-    before_bp = max(0, b - a)
-    after_bp = max(0, ob - oa)
-    delta_bp = after_bp - before_bp
     detail = e.get("detail") or {}
+    before_bp = max(0, b - a)
+    after_bp = _effective_after_bp(e)
+    delta_bp = after_bp - before_bp
 
     flank_pad = max(8000, min(40000, max(before_bp, after_bp, 2500) * 2))
     w0, w1 = max(0, a - flank_pad), min(max(b, in_len or b), b + flank_pad)
@@ -772,6 +1099,11 @@ def _extract_flanks_and_comp(span, in_parts, detail=None, colors=None):
 def structural_detail(d, step_idx=None, total_steps=1, *, in_parts=(), colors=None, show_junction_box=True):
     kind = d["kind"]
     step_tag = f'<span class="repair-step-badge">{step_idx}/{total_steps}</span>' if step_idx and total_steps > 1 else ""
+    sup_tag = (
+        '<span class="repair-step-sup">' + bi("中间步骤", "Intermediate step") + "</span>"
+        if d.get("status") == "superseded" and total_steps > 1
+        else ""
+    )
     reason_html = _human_reason(d["reason"])
     a0, b0 = d.get("before", [0, 0])
     before_bp = max(0, b0 - a0)
@@ -800,8 +1132,10 @@ def structural_detail(d, step_idx=None, total_steps=1, *, in_parts=(), colors=No
 
     if kind == "refill":
         src = d["source"]
-        local = d.get("local_before") or d["before"]
-        local_bp = max(0, local[1] - local[0])
+        local_gap = d.get("local_before") or d["before"]
+        local_edit = d.get("edit_before") or local_gap
+        gap_bp = max(0, local_gap[1] - local_gap[0])
+        replaced_bp = max(0, local_edit[1] - local_edit[0])
         title = bi("再填补：采用供体片段", "Refill: donor slice admitted")
         if d.get("round"):
             rnd = d["round"]
@@ -809,21 +1143,35 @@ def structural_detail(d, step_idx=None, total_steps=1, *, in_parts=(), colors=No
             title += f' · <small class="muted">{rnd_lbl}</small>'
         slice_bp = src["end"] - src["start"]
         if d["anchors"]:
-            msg = _zoom({"source": src, "before": local, "anchors": d["anchors"]}, top_label="q1*", bottom_label=src["name"])
+            msg = _zoom({"source": src, "before": local_edit, "anchors": d["anchors"]}, top_label="q1*", bottom_label=src["name"])
         else:
             msg = _donor_bridge_schematic(
-                local, src, top_label="q1*", left_ctg=left_ctg, right_ctg=right_ctg, left_color=l_col, right_color=r_col
+                local_edit, src, top_label="q1*", left_ctg=left_ctg, right_ctg=right_ctg, left_color=l_col, right_color=r_col
             )
         refill_kvs = [
             (bi("采用供体", "Admitted donor"), f'{esc(src["dataset"])} / {esc(src["name"])} ({esc(src["strand"])})'),
             (bi("供体切取区间", "Donor slice"), f'<code>{_coord([src["start"], src["end"]])}</code> ({slice_bp:,} bp)'),
-            (bi("填补长度变化", "Refill span change"), f'{local_bp:,} bp → {slice_bp:,} bp (Δ {slice_bp - local_bp:+,} bp)'),
+            (
+                bi("工作区间替换", "Working span replaced"),
+                f'{replaced_bp:,} bp → {slice_bp:,} bp (Δ {slice_bp - replaced_bp:+,} bp)'
+                + (f' · <small class="muted">Gap {gap_bp:,} bp</small>' if local_edit != local_gap else ""),
+            ),
         ]
         if left_ctg or right_ctg:
             refill_kvs.append((bi("桥接两侧片段", "Bridged contigs"), esc(f'{left_ctg or "—"}  ↔  {right_ctg or "—"}')))
         msg += '<div class="repair-kv-grid">' + "".join(
             f'<div class="repair-kv-item"><small>{k}</small><span>{v}</span></div>' for k, v in refill_kvs
         ) + '</div>'
+        ev_card = _evidence_scorecard(
+            d["anchors"],
+            decision=d.get("decision"),
+            detail=d,
+            is_guide=False,
+            top_label="q1*",
+            bottom_label=src["name"],
+        )
+        if ev_card:
+            msg += ev_card
     elif kind == "filter":
         title = bi("筛选孤立片段", "Filter isolated components")
         # The filter ran on the corrected/refilled intermediate. Do not map these intervals onto q1 by offset.
@@ -899,16 +1247,30 @@ def structural_detail(d, step_idx=None, total_steps=1, *, in_parts=(), colors=No
         spans = [a["source"] for a in d["anchors"]]
         lo = min(ab[0] for ab in spans)
         hi = max(ab[1] for ab in spans)
+        guide_geom = _analyze_guide_geometry(d["anchors"])
         msg += (
             '<div class="story-meta-strip">'
             f'<span>{bi("引导参照（未写入 q2）：", "Guide alignment (not inserted): ")}<b>{esc(g["dataset"])} / {esc(g["name"])}</b></span>'
             '</div>'
         )
         msg += _zoom({"before": d["before"], "anchors": d["anchors"], "source": {"start": lo, "end": hi, "strand": "+"}},
-                     top_label="q1", bottom_label="Guide", is_guide=True)
+                     top_label="q1", bottom_label=g["name"], is_guide=True)
+        msg += _evidence_scorecard(
+            d["anchors"],
+            decision=d.get("decision"),
+            detail=d,
+            is_guide=True,
+            guide_geom=guide_geom,
+            top_label="q1",
+            bottom_label=g["name"],
+        )
+    elif kind not in ("refill", "filter"):
+        ev_card = _evidence_scorecard([], decision=d.get("decision"), detail=d, is_guide=False)
+        if ev_card:
+            msg += ev_card
     return (
         f'<div class="repair-decision">'
-        f'<div class="repair-decision-head"><strong>{step_tag}{title}</strong><small class="muted">{reason_html}</small></div>'
+        f'<div class="repair-decision-head"><strong>{step_tag}{title}{sup_tag}</strong><small class="muted">{reason_html}</small></div>'
         f'{msg}</div>'
     )
 
@@ -1016,7 +1378,7 @@ def repair_card(lgz, structural=False):
             )
             if not structural:
                 before_bp = e["before"][1] - e["before"][0]
-                after_bp = e["after"][1] - e["after"][0]
+                after_bp = _effective_after_bp(e)
                 delta_bp = after_bp - before_bp
                 delta_badge = f'<span class="repair-delta-pill">Δ {delta_bp:+,} bp</span>' if delta_bp != 0 else ""
                 msg = [
@@ -1028,6 +1390,10 @@ def repair_card(lgz, structural=False):
                     '</div>',
                 ]
                 if src:
+                    msg.append(
+                        f'<div class="repair-subhead"><span>{bi("为什么采纳 · 供体比对证据", "Why accepted · Donor alignment evidence")}</span>'
+                        f'<small>{esc(badge_plain)}</small></div>'
+                    )
                     if e["anchors"]:
                         msg.append(_zoom(e, top_label=prior, bottom_label=src["name"]))
                     else:
@@ -1043,7 +1409,25 @@ def repair_card(lgz, structural=False):
                         f'<span>{bi("切取区间：", "Slice: ")}<code>{_coord([src["start"], src["end"]])}</code> ({src["end"]-src["start"]:,} bp)</span>'
                         '</div>'
                     )
+                    ev_card = _evidence_scorecard(
+                        e["anchors"],
+                        decision=e.get("decision"),
+                        detail=ev_detail,
+                        is_guide=False,
+                        top_label=prior,
+                        bottom_label=src["name"],
+                    )
+                    if ev_card:
+                        msg.append(ev_card)
+                    if len(e["anchors"]) == 2:
+                        msg.append('<div class="story-verdict is-ok">' + bi("q0 两侧均匹配同一供体；上图高亮的供体切取区间已写入 q1。", "Both q0 flanks match this donor; the highlighted donor slice is admitted into q1.") + '</div>')
+                    else:
+                        msg.append('<div class="story-verdict">' + bi("已记录供体切取区间（当前快照未附带逐行侧翼比对锚点）；采用依据：", "Donor slice recorded (per-line flank alignments unavailable in snapshot); decision: ") + _human_reason(e["reason"]) + '</div>')
                 else:
+                    msg.append(
+                        f'<div class="repair-subhead"><span>{bi("发生了什么 · 局部序列变化", "What changed · Local sequence transition")}</span>'
+                        f'<small>{esc(prior)} → {esc(after)}</small></div>'
+                    )
                     msg.append(
                         _local_transition_view(
                             e,
@@ -1056,14 +1440,47 @@ def repair_card(lgz, structural=False):
                             colors=colors,
                         )
                     )
-                if len(e["anchors"]) == 2:
-                    msg.append('<div class="story-verdict is-ok">' + bi("q0 两侧均匹配同一供体；上图高亮的供体切取区间已写入 q1。", "Both q0 flanks match this donor; the highlighted donor slice is admitted into q1.") + '</div>')
-                else:
-                    verdict_cls = "story-verdict is-ok" if (not src and after_bp == 0) else "story-verdict"
+                    g = e.get("guide")
+                    if g and e["anchors"]:
+                        spans = [a["source"] for a in e["anchors"]]
+                        g_lo = min(ab[0] for ab in spans)
+                        g_hi = max(ab[1] for ab in spans)
+                        guide_geom = _analyze_guide_geometry(e["anchors"])
+                        msg.append(
+                            f'<div class="repair-subhead"><span>{bi("为什么采纳 · 局部引导比对证据", "Why accepted · Local guide alignment evidence")}</span>'
+                            f'<small>{bi("引导参照（未写入 q1）：", "Guide (not inserted): ")}{esc(g["dataset"])} / {esc(g["name"])}</small></div>'
+                        )
+                        msg.append(
+                            _zoom(
+                                {"before": e["before"], "anchors": e["anchors"], "source": {"start": g_lo, "end": g_hi, "strand": "+"}},
+                                top_label=prior,
+                                bottom_label=g["name"],
+                                is_guide=True,
+                            )
+                        )
+                        msg.append(
+                            _evidence_scorecard(
+                                e["anchors"],
+                                decision=e.get("decision"),
+                                detail=ev_detail,
+                                is_guide=True,
+                                guide_geom=guide_geom,
+                                top_label=prior,
+                                bottom_label=g["name"],
+                            )
+                        )
+                    else:
+                        ev_card = _evidence_scorecard([], decision=e.get("decision"), detail=ev_detail, is_guide=False)
+                        if ev_card:
+                            msg.append(
+                                f'<div class="repair-subhead"><span>{bi("为什么采纳 · 判定依据", "Why accepted · Decision evidence")}</span></div>'
+                                + ev_card
+                            )
+                    verdict_cls = "story-verdict is-ok" if after_bp == 0 else "story-verdict"
                     msg.append(f'<div class="{verdict_cls}">' + bi("采用依据：", "Recorded decision: ") + _human_reason(e["reason"]) + '</div>')
             else:
                 before_bp = e["before"][1] - e["before"][0]
-                after_bp = e["after"][1] - e["after"][0]
+                after_bp = _effective_after_bp(e)
                 delta_bp = after_bp - before_bp
                 delta_badge = f'<span class="repair-delta-pill">Δ {delta_bp:+,} bp</span>' if delta_bp != 0 else ""
                 msg = [
@@ -1082,6 +1499,10 @@ def repair_card(lgz, structural=False):
                     and bool(in_parts or out_parts)
                 )
                 if has_local_view:
+                    msg.append(
+                        f'<div class="repair-subhead"><span>{bi("发生了什么 · 局部序列变化", "What changed · Local sequence transition")}</span>'
+                        f'<small>{esc(prior)} → {esc(after)}</small></div>'
+                    )
                     e_with_detail = {**e, "detail": {**(ev_detail or {}), **hist[0]}}
                     msg.append(
                         _local_transition_view(
@@ -1094,6 +1515,9 @@ def repair_card(lgz, structural=False):
                             out_parts=out_parts,
                             colors=colors,
                         )
+                    )
+                    msg.append(
+                        f'<div class="repair-subhead"><span>{bi("为什么采纳 · 结构判定与引导证据", "Why accepted · Structural & guide evidence")}</span></div>'
                     )
                 msg.extend(
                     structural_detail(

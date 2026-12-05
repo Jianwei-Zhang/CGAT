@@ -4,8 +4,8 @@ from collections import Counter, defaultdict
 import json
 import re
 
-from report_repair_story import repair_stage, output_layout
-from report_structural_story import structural_stage
+from report_repair_story import capture_step1_anchors, capture_step1_evidence, output_layout, repair_stage
+from report_structural_story import capture_step2_evidence, structural_stage
 from report_terminal_story import terminal_scene
 from report_q0_tracks import GAP_KINDS, bound_tracks, overlay_gaps, references, snapshot_tracks
 from report_inventory import file_href, obj, physical
@@ -13,6 +13,51 @@ from server_report_io import SCHEMA, timing_summary
 from render_server_report import REPORT_PREVIEW_ROWS
 
 STATS = ("length_bp", "sequence_count", "n50_bp", "n90_bp", "n_bp", "gap_bp", "gap_count")
+
+
+def _maybe_refresh_step_evidence(root, stage, facts):
+    """Opportunistically enrich step1/step2 visual evidence from sealed workspace artifacts without mutating sequences."""
+    if not isinstance(facts, dict):
+        return
+    result = facts.get("result")
+    if not isinstance(result, dict):
+        return
+    if stage == "step1":
+        if facts.get("step1_evidence"):
+            return
+        try:
+            ev = capture_step1_evidence(root, result)
+            if ev:
+                facts["step1_evidence"] = ev
+            if not facts.get("step1_anchors"):
+                anc = capture_step1_anchors(root, result)
+                if anc:
+                    facts["step1_anchors"] = anc
+        except (KeyError, OSError, ValueError, TypeError):
+            pass
+    elif stage == "step2":
+        existing = facts.get("step2_evidence") if isinstance(facts.get("step2_evidence"), dict) else {}
+        events = result.get("events") if isinstance(result.get("events"), list) else []
+        needs_refresh = any(
+            e.get("status") in ("accepted", "superseded")
+            and e.get("action") == "refill"
+            and e.get("event_id") not in existing
+            for e in events
+            if isinstance(e, dict)
+        ) or any(
+            isinstance(v, dict) and "decision" not in v
+            for v in existing.values()
+        )
+        if not needs_refresh:
+            return
+        try:
+            ev2 = capture_step2_evidence(root, result)
+            if ev2:
+                merged = dict(existing)
+                merged.update(ev2)
+                facts["step2_evidence"] = merged
+        except (KeyError, OSError, ValueError, TypeError):
+            pass
 
 
 def _extract_version_tracks(facts, stage_id):
@@ -559,11 +604,13 @@ def collect(layout, *, recover_gap_positions=False):
                     errors.append("step3: invalid_terminal_evidence")
             if unit == "step2" and rel in stages:
                 try:
+                    _maybe_refresh_step_evidence(root, "step2", facts)
                     out["step2_scene"] = structural_stage(facts)
                 except failures:
                     errors.append("step2: invalid_structural_evidence")
             if unit == "step1" and rel in stages:
                 try:
+                    _maybe_refresh_step_evidence(root, "step1", facts)
                     out["step1_scene"] = repair_stage(facts)
                 except failures:
                     errors.append("step1: invalid_event_coordinates")

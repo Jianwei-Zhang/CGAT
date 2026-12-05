@@ -5,7 +5,7 @@ from math import isfinite
 
 from report_inventory import SHA, obj
 from report_q0_tracks import label
-from report_repair_story import event_span, sealed_rows, stage_sizes
+from report_repair_story import event_span, evidence_rows_by_id, sealed_rows, stage_sizes
 from report_structural_story import _bound
 from run_orchestration import file_signature
 from workspace_layout import WorkspaceLayout
@@ -53,23 +53,65 @@ def _alignments(layout, seals, row, ev, size, policy, selected_line=None):
 def capture_candidates(root,result, stats):
     layout=WorkspaceLayout.detect(root); ck=obj(root,layout.relative("grt/checkpoints/step3.json"));fp=ck["fingerprint_payload"]
     if ck["stage"]!="step3" or ck["input_fingerprint"]!=result["input_fingerprint"] or ck["status"]!="success" or fp["q2_sha256"]!=result["q_input_sha256"] or fp["tel_donor_sha256"]!=result["target_sha256"]: return None
-    seals=ck["output_hashes"]; lengths=stage_sizes(stats); records=[]
-    evidence={r["evidence_id"]:r for r in result["evidence_rows"] if r["q_source_sha256"]==result["q_input_sha256"]}
-    for r in sealed_rows(layout,"grt/evidence/step3/candidates.tsv",seals):
-        cid=label(r["candidate_id"]); chrom=label(r["chr"]); a,b=int(r["extract_source_start"])-1,int(r["extract_source_end"])
-        if not 0<=a<b or r["orientation"] not in ("+","-") or r["terminal"] not in ("5prime","3prime"): raise ValueError("invalid terminal candidate")
+    seals = ck["output_hashes"]
+    lengths = stage_sizes(stats)
+    records = []
+    evidence = {
+        k: r
+        for k, r in evidence_rows_by_id(layout, seals, result, "step3").items()
+        if r.get("q_source_sha256") == result["q_input_sha256"]
+    }
+    for r in sealed_rows(layout, "grt/evidence/step3/candidates.tsv", seals):
+        cid = label(r["candidate_id"])
+        chrom = label(r["chr"])
+        a, b = int(r["extract_source_start"]) - 1, int(r["extract_source_end"])
+        if not 0 <= a < b or r["orientation"] not in ("+", "-") or r["terminal"] not in ("5prime", "3prime"):
+            raise ValueError("invalid terminal candidate")
         try:
-            alignment=_alignments(layout,seals,r,evidence.get(r["minimap_evidence_id"]),lengths[chrom],fp["parameters"],result.get("report_selected_paf_lines",{}).get(cid))
-        except (ValueError,OSError,KeyError,TypeError): alignment=None
-        used=None
+            alignment = _alignments(
+                layout,
+                seals,
+                r,
+                evidence.get(r["minimap_evidence_id"]),
+                lengths[chrom],
+                fp["parameters"],
+                result.get("report_selected_paf_lines", {}).get(cid),
+            )
+        except (ValueError, OSError, KeyError, TypeError):
+            alignment = None
+        used = None
         if r["used_source_start"] and r["used_source_end"]:
-            ua,ub=int(r["used_source_start"])-1,int(r["used_source_end"])
-            if not a<=ua<ub<=b: raise ValueError("candidate cut outside extract")
-            used=[ua-a,ub-a] if r["orientation"]=="+" else [b-ub,b-ua]
-        records.append({"id":cid,"chr":chrom,"end":r["terminal"],"object":label(r["object_id"]),"rank":int(r["rank"]),
-                        "dataset":label(r["source_dataset"]),"name":label(r["source_contig"]),"source":[a,b],"strand":r["orientation"],
-                        "used":used,"alignment":alignment,"signals":spans(result.get("report_donor_signals",{}).get(cid),b-a),
-                        "status":label(r["outcome"]),"reason":label(r["reason"]),"event":label(r["event_id"]) if r["event_id"] else None})
+            ua, ub = int(r["used_source_start"]) - 1, int(r["used_source_end"])
+            if not a <= ua < ub <= b:
+                raise ValueError("candidate cut outside extract")
+            used = [ua - a, ub - a] if r["orientation"] == "+" else [b - ub, b - ua]
+        rec = {
+            "id": cid,
+            "chr": chrom,
+            "end": r["terminal"],
+            "object": label(r["object_id"]),
+            "rank": int(r["rank"]),
+            "dataset": label(r["source_dataset"]),
+            "name": label(r["source_contig"]),
+            "source": [a, b],
+            "strand": r["orientation"],
+            "used": used,
+            "alignment": alignment,
+            "signals": spans(result.get("report_donor_signals", {}).get(cid), b - a),
+            "status": label(r["outcome"]),
+            "reason": label(r["reason"]),
+            "event": label(r["event_id"]) if r["event_id"] else None,
+        }
+        for num_key in ("telomere_bp", "telomere_repeat_count", "extension_length"):
+            raw_v = r.get(num_key)
+            if raw_v not in (None, ""):
+                try:
+                    iv = int(raw_v)
+                    if iv >= 0:
+                        rec[num_key] = iv
+                except (TypeError, ValueError):
+                    pass
+        records.append(rec)
     return records
 
 
@@ -91,6 +133,10 @@ def _project_candidate(c, q2_length):
     out.update(source=source, strand=c["strand"], rank=c["rank"], event=label(c["event"]) if c.get("event") else None,
                signals=spans(c.get("signals"), size), used=_bounded_pair(c["used"], size) if c.get("used") else None,
                alignment=None)
+    for num_key in ("telomere_bp", "telomere_repeat_count", "extension_length"):
+        val = c.get(num_key)
+        if type(val) is int and val >= 0:
+            out[num_key] = val
     alignment = c.get("alignment")
     if alignment is not None:
         gates = alignment["gates"]

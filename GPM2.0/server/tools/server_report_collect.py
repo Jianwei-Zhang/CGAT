@@ -315,12 +315,16 @@ def collect_lgz_result(root: Path, result: dict) -> dict:
         cols = ("q_version", "chr", "q_start", "q_end", "segment_kind", "dataset_name", "contig_name", "source_start", "source_end", "orientation")
         details["layout_rows"] = [{k: r.get(k) for k in cols} for r in q_rows]
     if stage == "step1":
-        from report_repair_story import capture_step1_anchors
+        from report_repair_story import capture_step1_anchors, capture_step1_evidence
         try:
             details["step1_anchors"] = capture_step1_anchors(root, result)
         except (KeyError, OSError, ValueError, TypeError):
             # An unavailable visual diagnostic never changes stage success or the sequence.
             details["step1_anchors"] = {}
+        try:
+            details["step1_evidence"] = capture_step1_evidence(root, result)
+        except (KeyError, OSError, ValueError, TypeError):
+            details["step1_evidence"] = {}
     if stage == "step2":
         from report_structural_story import capture_step2_evidence
         try:

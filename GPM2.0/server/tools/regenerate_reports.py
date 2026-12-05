@@ -17,6 +17,7 @@ from render_overview_report import render_overview
 from render_server_report import render as render_lgz
 from render_telomere_report import render_zero_gap_degap_report
 from report_inventory import physical, obj
+from report_lgz_data import _maybe_refresh_step_evidence
 from report_overview_data import build_overview_view_model, BATCH
 from report_privacy import hide_paths, private_reads, public_inputs, recipe_paths
 from run_orchestration import sha256_file
@@ -58,6 +59,8 @@ def copy_lgz(layout, dest, paths):
         if not p.is_file():
             raise ValueError("non-regular LGZ report member")
         data = json.loads(p.read_text(encoding="utf-8"))
+        if rel in ("steps/grt-step1.json", "steps/grt-step2.json") and data.get("status") == "success":
+            _maybe_refresh_step_evidence(layout.root, "step1" if rel.endswith("step1.json") else "step2", data.get("facts"))
         dump(dest / rel, public_inputs(data, paths) if rel == "inputs.json" else hide_paths(data, paths))
     dest.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(Path(__file__).with_name("render_server_report.py"), dest / "render_report.py")
