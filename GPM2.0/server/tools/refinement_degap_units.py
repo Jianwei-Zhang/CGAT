@@ -17,6 +17,7 @@ import time
 import uuid
 
 try:
+    from refinement_short_island import validate_receipt
     from workspace_layout import automatic_dir
     from refinement_native_units import owned, file_fact, seal, checked_json, RECEIPT, SUMMARY, REQUEST, SCHEMA
     from post_lgz_degap import digest, stat_key, atomic_json
@@ -25,6 +26,7 @@ try:
     from run_orchestration import OrchestrationContractError
     from workspace_migration import sync_directories
 except ModuleNotFoundError:
+    from .refinement_short_island import validate_receipt
     from .workspace_layout import automatic_dir
     from .refinement_native_units import owned, file_fact, seal, checked_json, RECEIPT, SUMMARY, REQUEST, SCHEMA
     from .post_lgz_degap import digest, stat_key, atomic_json
@@ -84,6 +86,19 @@ def family_result(directory):
         source = directory / name
         if source.is_symlink() or not source.is_file() or digest(source) != sha:
             raise PathError("DEGAP family artifact changed: " + name)
+    validate_receipt(value)
+    bridge = value.get("bridge") or {}
+    if "assessment" in bridge:
+        if integration is None:
+            raise PathError("Assessed winner has no sealed integration")
+        h = hashlib.sha256()
+        with (directory / integration).open("rb") as sequence:
+            if not sequence.readline().startswith(b">"):
+                raise PathError("Missing assessed integration header")
+            for line in sequence:
+                h.update(line.strip().upper())
+        if h.hexdigest() != bridge["assessment"]["proposal_sha256"]:
+            raise PathError("Assessed integration sequence hash mismatch")
     return value
 
 
@@ -108,7 +123,10 @@ def outcome(directory, result, *, selected=None, family=False):
         if selected is not None and chosen != selected:
             raise PathError("DEGAP family selected result changed")
         return {"outcome": "completed" if closed else "completed_without_native_fill",
-                "analysis": {**({"bridge": value["bridge"]} if "bridge" in value else {}), "rounds": rounds, "fill_type": ("extension" if rounds else "direct_connection") if closed else "unfilled",
+                "analysis": {**({"diagnostic_bridge": value["diagnostic_bridge"],
+                                 "bridge_reason": value["diagnostic_bridge"]["assessment"]["reason"]}
+                                if value.get("diagnostic_bridge") is not None else {}),
+                             **({"bridge": value["bridge"]} if "bridge" in value else {}), "rounds": rounds, "fill_type": ("extension" if rounds else "direct_connection") if closed else "unfilled",
                              "fill_length": value.get("gap_length", 0), "selected": chosen, "family_status": value["status"]},
                 "selected_fasta": {"name": chosen, "sha256": value["artifacts"][chosen]} if chosen else None,
                 "recoverable": True}
@@ -190,6 +208,17 @@ def input_binding(root, native, job, request=None):
         for name in ("seqleft.fasta", "seqright.fasta")
     }
     launch_command = (request or {}).get("command", [])
+    # New Part3 emits the locus sidecar; archived Part3 never needed it.
+    locus = directory / "bridge-locus.json"
+    if locus.exists() or "certify_locus" in job and "--tandem-baseline" in argv:
+        locus = owned(root, locus)
+        gap = job["gap_info"]
+        expected = dict(chromosome=job["chromosome"], gap_span0=[gap["start"]-1, gap["end"]],
+                        internal_islands=bool(gap.get("internal_islands")), certify_locus=bool(job.get("certify_locus")))
+        if (json.loads(locus.read_text()) != expected or argv.count("--tandem-baseline") != 1 or
+                "--genome" not in launch_command or argv[argv.index("--tandem-baseline")+1] != launch_command[launch_command.index("--genome")+1]):
+            raise PathError("DEGAP locus context differs from sealed job or baseline")
+        files["bridge/locus.json"] = locus
     if request and ("--bridge-plan" in argv) != ("--bridge-contigs" in launch_command):
         raise PathError("DEGAP bridge input differs from sealed invocation")
     if "--bridge-plan" in argv:

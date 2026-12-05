@@ -16,6 +16,7 @@ import time
 from datetime import datetime, timezone
 
 try:
+    from refinement_short_island import IslandContext, census, read_locators, diagnostic
     from refinement_reads import shared_cache
     from workspace_layout import automatic_dir, WorkspaceLayout, workspace_join
     from post_lgz_degap import IndexedFasta, check_environment, digest, stat_key, atomic_json, read_groups
@@ -30,6 +31,7 @@ try:
     from refinement_degap_units import ENGINE_REVISION as PIN, FAMILY, family_result
     from refinement_native_checkpoint import execute as execute_native, validate_native_job_summary
 except ModuleNotFoundError:
+    from .refinement_short_island import IslandContext, census, read_locators, diagnostic
     from .refinement_reads import shared_cache
     from .workspace_layout import automatic_dir, WorkspaceLayout, workspace_join
     from .post_lgz_degap import IndexedFasta, check_environment, digest, stat_key, atomic_json, read_groups
@@ -45,10 +47,106 @@ except ModuleNotFoundError:
     from .refinement_native_checkpoint import execute as execute_native, validate_native_job_summary
 
 RECIPE = "cgat.degap.family-junction.v3"
-ADAPTER_FILES = ("refinement_degap.py", "refinement_admission.py", "refinement_path.py",
+ADAPTER_FILES = ("refinement_short_island.py", "refinement_degap.py", "refinement_admission.py", "refinement_path.py",
                  "refinement_sources.py", "refinement_publication.py", "refinement_tools.py",
                  "refinement_recipes.py", "refinement_reads.py", "refinement_presets.py", "refinement_native_trace.py", "refinement_native_checkpoint.py",
                  "refinement_native_units.py", "refinement_native_runner.py", "refinement_degap_units.py", "refinement_tgs_units.py", "refinement_lr_units.py")
+
+
+def bind_lineage(root, identities):
+    """Optional lineage files participate in both recipe and native unit identity."""
+    inputs = {}
+    for name in ("metadata/grt_q0_selection.json", "metadata/grt_events.jsonl", "metadata/grt_q0_freeze.json",
+                 "grt/checkpoints/finalize.json"):
+        path = workspace_join(root, name)
+        if not path.is_file():
+            continue
+        try:
+            before = stat_key(path)
+            inputs[name] = digest(path)
+        except (FileNotFoundError, PermissionError):
+            continue  # No initial binding: no authority based on this optional input.
+        if stat_key(path) != before:
+            raise PathError("LGZ lineage changed while fingerprinting: " + name)
+        identities[path] = before
+    return inputs
+
+
+def island_context(root, baseline, fasta, recipe, shared, edits):
+    hashes = recipe["island_lineage"]
+    if (not {"metadata/grt_q0_selection.json", "metadata/grt_events.jsonl"} <= hashes.keys() or
+            not any(len(e.gap_ids) == 2 and ((e.evidence.get("bridge") or {}).get("assessment") or {}).get("locus_proof") for e in edits)):
+        return None
+    values = {}
+    for name, expected in hashes.items():
+        path = workspace_join(root, name)
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != expected:
+            raise PathError("Bound LGZ lineage changed: " + name)
+        values[name] = [json.loads(line) for line in raw.splitlines() if line.strip()] if name.endswith(".jsonl") else json.loads(raw)
+    freeze = values.get("metadata/grt_q0_freeze.json")
+    if freeze is not None and freeze.get("selection_sha256") != hashes["metadata/grt_q0_selection.json"]:
+        raise PathError("Q0 selection differs from donor freeze")
+    events = values["metadata/grt_events.jsonl"]
+    final = values.get("grt/checkpoints/finalize.json")
+    if final is not None:
+        f = final.get("fingerprint_payload", {})
+        if (f.get("events_sha256") != identity(events) or f.get("final_path_sha256") != recipe["baseline_final_path_sha256"]
+                or final.get("input_fingerprint") != identity(f)):
+            raise PathError("LGZ events or path differ from finalization checkpoint")
+    protection_id = None
+    if freeze is not None:
+        # Reconstruct the authorization identity written by apply_filter, without
+        # loading all source sequences or rerunning an LGZ decision.
+        try:
+            from lgz_core import source_intervals as auth
+        except ModuleNotFoundError:
+            from .lgz_core import source_intervals as auth
+        selection = values["metadata/grt_q0_selection.json"]["construction"]
+        chromosomes = {name for name, search in selection["searches"].items() if search["path"] is not None}
+        chromosomes.update(r["record"] for r in selection.get("primary_fallback", {}).get("records", ()))
+        prefix = auth.stable_id(auth.POLICY_VERSION, [hashes["metadata/grt_q0_freeze.json"], sorted(chromosomes)])
+        protection_id = auth.stable_id(auth.POLICY_VERSION, [prefix, digest(Path(auth.__file__))])
+    return IslandContext(baseline, recipe["baseline_final_path_sha256"], recipe["baseline_sha256"],
+                         values["metadata/grt_q0_selection.json"], events, hashes, read_locators(shared, edits), census(fasta, edits), protection_id)
+
+
+def no_fill_diagnostics(root, native, rows, artifacts):
+    """Join no-fill summaries to the sealed job configuration, never a guessed filename."""
+    pending = [(i, r) for i, r in enumerate(rows) if r.get("filled") is not True and
+               (r.get("report_direction") == "bidirectional" or diagnostic(r))]
+    if not pending:
+        return {}
+    def sealed(path):
+        expected = artifacts.get(path.relative_to(root).as_posix())
+        if not expected or digest(path) != expected:
+            raise PathError("Unfilled DEGAP job differs from sealed result: " + path.name)
+        return expected
+    config = native / "03.gap_filling/job_manager_config.json"
+    sealed(config)
+    families = {(j["chromosome"], j["gap_id"]): j for j in json.loads(config.read_text())["jobs"] if j["direction"] == "bidirectional"}
+    result = {}
+    for i, row in pending:
+        job = families.get((row["chromosome"], row["gap_id"]))
+        if not job or Path(job["job_name"]).name != job["job_name"]:
+            raise PathError("Unfilled DEGAP row does not identify a family job")
+        directory = native / "03.gap_filling" / job["job_name"]
+        if Path(job["job_dir"]) != directory:
+            raise PathError("Unfilled DEGAP job has an unexpected directory")
+        manifest_hash = sealed(directory / FAMILY)
+        manifest = family_result(directory)
+        diag = manifest.get("diagnostic_bridge")
+        if diag != row.get("diagnostic_bridge") or manifest["status"] == "closed":
+            raise PathError("Unfilled gap summary differs from sealed family")
+        if diag is not None:
+            gap = job["gap_info"]
+            if (row.get("status") != manifest["status"] or (row.get("gap_start"), row.get("gap_end")) != (gap["start"], gap["end"])):
+                raise PathError("Diagnostic stop or locus differs from sealed job")
+            if row.get("final_sequence_file") or row.get("bridge") is not None or row.get("junction") is not None:
+                raise PathError("Unfilled diagnostic row selects a candidate")
+            result[i] = {"family_manifest_sha256": manifest_hash,
+                         "diagnostic_bridge": diag, "family_status": manifest["status"], "reason": diag["assessment"]["reason"]}
+    return result
 
 
 def verify_engine(engine_root: Path) -> dict:
@@ -193,6 +291,7 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
               "tool_lock_sha256": identity(lock), "reads": reads_manifest,
               "baseline_source_files": catalog.baseline_bindings(), "baseline_sha256": digest(baseline_fasta), "baseline_final_path_sha256": baseline_digest,
               "adapter_sources": {name: digest(tools_root / name) for name in ADAPTER_FILES}}
+    recipe["island_lineage"] = bind_lineage(root, identities) if gaps else {}
     shared = prepare_native_reads('degap', groups, shared_cache(layout), shared_degap=True)['conversions'] if gaps else {}
     pool = unused_bridge_pool(catalog, baseline, shared_cache(layout)) if gaps else None
     dependencies = {}
@@ -207,8 +306,13 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
             identities[path] = stat_key(path)
             dependencies[str(path)] = digest(path)
     recipe['shared_reads'] = {k:v for k,v in dependencies.items() if not pool or k != pool['path']}
+    dependencies.update({str(workspace_join(root, name)): sha for name, sha in recipe["island_lineage"].items()})
     native_invocation = make_invocation("degap", baseline_fasta, groups, paths["03_native"], threads,
                                         runtime=runtime, lock=lock, project_root=root, jobs_dir=paths["02_jobs"], degap_parameters=parameters, shared_degap=shared, bridge_pool=pool)
+    # This reader validates native terminal receipts as well as downstream edits.
+    # Reuse a native completion only under the same reader and lineage bindings.
+    native_invocation = replace(native_invocation, recipe={**native_invocation.recipe,
+                                "read_assessment_consumer_sha256": recipe["adapter_sources"]["refinement_short_island.py"]})
     if 'bridge_polisher' in native_invocation.recipe:
         polisher=native_invocation.recipe['bridge_polisher']
         dependencies[polisher['path']]=polisher['sha256']
@@ -266,14 +370,27 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
         native_digest = digest(native_report)
     identities.setdefault(native_report, native_identity)
     edits, rejected, candidate_artifacts = [], [], {}
+    diagnostics = []
+    unfilled = no_fill_diagnostics(root, paths["03_native"], rows, native_artifacts)
     for index, row in enumerate(rows):
         covered = [gap.gap_id for gap in gaps if gap.chromosome == row.get("chromosome")
                    and type(row.get("gap_start")) is int and type(row.get("gap_end")) is int
                    and row["gap_start"] - 1 <= gap.start and gap.end <= row["gap_end"]]
         rejection = {"native_job": f"{native_report.relative_to(root)}#gap-{index}", "gap_ids": covered}
+        receipt = row.get("bridge") or row.get("diagnostic_bridge") or {}
+        assessment = receipt.get("assessment") or {}
+        locus = assessment.get("locus_proof")
+        if locus and (locus["baseline_sha256"] != recipe["baseline_sha256"] or locus["chromosome"] != row["chromosome"]
+                      or locus["gap_span0"] != [row["gap_start"] - 1, row["gap_end"]]):
+            raise PathError("DEGAP locus proof belongs to a different baseline or gap")
+        if assessment and row.get("report_direction") != "bidirectional":
+            raise PathError("Assessed DEGAP proposal lacks a sealed family")
         if row.get("filled") is not True:
-            # Unfilled is not a rejected candidate; preserve the native record separately.
+            if index in unfilled:
+                diagnostics.append({**unfilled[index], **rejection})
             continue
+        if diagnostic(row):
+            raise PathError("A diagnostic DEGAP proposal cannot be marked filled")
         raw = row.get("final_sequence_file")
         if not isinstance(raw, str) or not raw:
             rejected.append({**rejection, "reason": "missing_native_candidate"})
@@ -309,7 +426,9 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
             candidate = None if empty else IndexedFasta(candidate_path, catalog.index_directory / f"candidate-{index}.fa")
             edit, reason = degap_family_proposal(row, fasta, candidate, full, gaps, **evidence_args,
                                                 **lock["tools"]["degap"]["parameters"])
-            if edit and row.get('bridge', {}).get('bridge_method') == 'external_contig_bridge':
+            if edit:
+                edit = replace(edit, evidence={**edit.evidence, "family_manifest_sha256": native_artifacts[manifest_file.relative_to(root).as_posix()]})
+            if edit and (row.get('bridge') or {}).get('bridge_method') == 'external_contig_bridge':
                 locator = verify_external_bridge(row['bridge']['source'], pool, catalog, candidate)
                 edit = replace(edit, evidence={**edit.evidence, 'assembly_bridge_source': locator})
             if stat_key(full_path) != full_before:
@@ -334,7 +453,8 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
             rejected.append({**rejection, "reason": reason})
     edits, conflicting = exclude_conflicts(edits)
     rejected += conflicting
-    edits, ambiguous = preserve_joint_sources(edits, fasta, catalog, gaps)
+    context = island_context(root, baseline, baseline_fasta, recipe, shared, edits)
+    edits, ambiguous = preserve_joint_sources(edits, fasta, catalog, gaps, island_context=context)
     rejected += ambiguous
     edits, withheld = closed_gap_edits(edits, gaps, catalog, tool="degap")
     edits = materialize_patches(edits, catalog, paths["04_accepted"])
@@ -347,9 +467,10 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
     execution = {**invocation, "status": "success", "baseline_sha256": recipe["baseline_sha256"],
                  "native_executed": bool(gaps) and not completion["reused"], "native_outcome": "completed" if gaps else "no_remaining_gaps",
                  "skip_reason": None if gaps else "no_remaining_gaps",
-                 "gap_policy": CLOSED_GAP_POLICY, "withheld_candidates": withheld,
+                 "diagnostic_bridges": diagnostics, "gap_policy": CLOSED_GAP_POLICY, "withheld_candidates": withheld,
                  "recipe": recipe, "native_assembly": native_summary,
-                 "artifacts": {native_report.relative_to(root).as_posix(): native_digest, **native_artifacts, **candidate_artifacts}}
+                 "artifacts": {native_report.relative_to(root).as_posix(): native_digest, **native_artifacts, **candidate_artifacts,
+                               **{workspace_join(root, name).relative_to(root).as_posix(): sha for name, sha in recipe["island_lineage"].items()}}}
     atomic_json(paths["02_jobs"] / "execution.json", execution)
     staging = root / ".runtime/refinement/01_degap" / run_id / "final"
     provenance = prepare_publication(staging, baseline, baseline_fasta, catalog, edits, execution, rejected)

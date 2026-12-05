@@ -179,6 +179,27 @@ class DegapUnitTests(unittest.TestCase):
         with self.assertRaisesRegex(PathError,"symlink"):
             input_binding(self.root,native,job)
 
+    def test_optional_locus_sidecar_matches_job_and_genome(self):
+        native = self.root / "04_refinement/01_degap/03_native" / ("1"*32)
+        (native/"01.reads_preprocessor").mkdir(parents=True)
+        name = "chr1.2.bidirectional"
+        directory = native/"03.gap_filling"/name
+        directory.mkdir(parents=True)
+        genome = str(self.root/"genome.fa")
+        (directory/"run.sh").write_text(f"python native.py --mode gapfiller --out {directory} --seqleft {directory}/seqleft.fasta "
+                                        f"--seqright {directory}/seqright.fasta --tandem-baseline {genome}\n")
+        job = dict(job_name=name, job_dir=str(directory), direction="bidirectional", chromosome="chr1",
+                   gap_info=dict(start=11, end=40, internal_islands=[{}]))
+        request = dict(command=["--genome", genome])
+        self.assertNotIn("bridge/locus.json", input_binding(self.root, native, job, request)[2])
+        locus = directory/"bridge-locus.json"
+        value = dict(chromosome="chr1", gap_span0=[10,40], internal_islands=True, certify_locus=False)
+        locus.write_text(json.dumps(value))
+        self.assertEqual(input_binding(self.root, native, job, request)[2]["bridge/locus.json"]["sha256"], units.digest(locus))
+        locus.write_text(json.dumps(dict(value, gap_span0=[11,40])))
+        with self.assertRaisesRegex(PathError, "locus context"):
+            input_binding(self.root, native, job, request)
+
     def test_completed_family_is_reused_and_still_present_in_native_summary(self):
         self.fail_marker.touch()
         with self.assertRaises(checkpoint.NativeProcessError):

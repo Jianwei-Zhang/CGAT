@@ -8,8 +8,10 @@ from __future__ import annotations
 from typing import Protocol
 
 try:
+    from refinement_short_island import diagnostic, short_island, SLIPPAGE
     from refinement_path import BLOCK, Edit, Gap, identity
 except ModuleNotFoundError:
+    from .refinement_short_island import diagnostic, short_island, SLIPPAGE
     from .refinement_path import BLOCK, Edit, Gap, identity
 
 
@@ -120,6 +122,8 @@ def homologous_overlap(genome: Genome, name: str, lstart: int, rstart: int,
 
 def degap_proposal(row: dict, baseline: Genome, candidate: Genome, gaps: list[Gap], *,
                    source_dataset: str, native_job: str, artifact_sha256: str) -> tuple[Edit | None, str]:
+    if diagnostic(row):
+        return None, SLIPPAGE
     fields = ("gap_start", "gap_end", "gap_len", "left_flank_len", "right_flank_len",
               "replace_start", "replace_end", "replace_len")
     if any(type(row.get(field)) is not int for field in fields):
@@ -197,6 +201,8 @@ def degap_family_proposal(row, baseline, integration, full_candidate, gaps, *, s
     fields are 0-based inclusive. Native read support is recorded, not inferred
     from the full candidate or reinterpreted as an independent CGAT call.
     """
+    if diagnostic(row):
+        return None, SLIPPAGE
     fields = ("gap_start", "gap_end", "gap_len", "left_flank_len", "right_flank_len",
               "replace_start", "replace_end", "replace_len")
     if row.get("filled") is not True:
@@ -289,7 +295,7 @@ def exclude_conflicts(edits: list[Edit]) -> tuple[list[Edit], list[dict]]:
              for index in sorted(conflicts)])
 
 
-def preserve_joint_sources(edits, baseline, catalog, gaps):
+def preserve_joint_sources(edits, baseline, catalog, gaps, *, island_context=None):
     """Keep uniquely unchanged original islands inside a native merged-gap job."""
     from dataclasses import replace
     try:
@@ -298,7 +304,16 @@ def preserve_joint_sources(edits, baseline, catalog, gaps):
         from .refinement_native_trace import split_retained_islands, equal_regions, TraceError, UNSEPARABLE_FLANK
     accepted, rejected = [], []
     for edit in edits:
-        if edit.replacement is None or len(edit.gap_ids) < 2:
+        if diagnostic(edit.evidence):
+            rejected.append({"edit_id": edit.edit_id, "gap_ids": list(edit.gap_ids), "native_job": edit.native_job,
+                             "reason": SLIPPAGE})
+            continue
+        if edit.replacement is None and (len(edit.gap_ids) > 1 or sum(
+                g.chromosome == edit.chromosome and edit.start < g.end and g.start < edit.end for g in gaps) > 1):
+            rejected.append({"edit_id": edit.edit_id, "gap_ids": list(edit.gap_ids), "native_job": edit.native_job,
+                             "reason": UNSEPARABLE_FLANK})
+            continue
+        if len(edit.gap_ids) < 2:
             accepted.append(edit)
             continue
         source = edit.replacement
@@ -325,9 +340,16 @@ def preserve_joint_sources(edits, baseline, catalog, gaps):
             if not gap_ids or start >= end:
                 raise TraceError("joint candidate split is not bound to an original gap")
             if len(gap_ids) > 1:
+                detail = None
+                if len(parts) == 1 and len(edit.gap_ids) == 2 and edit.tool == "degap":
+                    original = [g for g in gaps if g.chromosome == edit.chromosome and start < g.end and g.start < end]
+                    override, detail = short_island(edit, baseline, catalog, original, island_context)
+                    if override is not None:
+                        accepted.append(override)
+                        continue
                 rejected.append({"edit_id": edit.edit_id, "gap_ids": list(gap_ids), "native_job": edit.native_job,
                                  "chromosome": edit.chromosome, "baseline_interval": [start, end],
-                                 "native_interval": [left, right], "reason": UNSEPARABLE_FLANK})
+                                 "native_interval": [left, right], **({"island_reason": detail} if detail else {}), "reason": UNSEPARABLE_FLANK})
                 continue
             replacement = None if left == right else {**source, "start": left + 1, "end": right}
             accepted.append(replace(edit, edit_id="degap-" + identity([edit.edit_id, start, end, left, right])[:24],
