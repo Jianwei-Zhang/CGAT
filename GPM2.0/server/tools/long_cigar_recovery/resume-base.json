@@ -347,7 +347,7 @@
         "tools/report_repair_story.py": "815fa7e7b39a5c1a7939c88c34c2a3ddd2902f507be16d0b702190b2a34ded8c",
         "tools/report_structural_story.py": "0062f6dc0a77648b754a025d7210edd999f9ef184bb05e617dd9abdd18cd3e62",
         "tools/report_terminal_story.py": "64f26426a5a6402620031d4cb3ce22cc07b70f66440aa341a5fe162b1965a3fb",
-        "tools/resource_telemetry.py": "df7e65b93f71ba360613e93ca6787e82828b385938bb95faec849f9a0f36ce9d",
+        "tools/resource_telemetry.py": "bcbef073c248564e84270cfdc0d6a35bedd4cea1035bfcdcd50802c224666de9",
         "tools/run_all_runner.py": "80e3686c0f4966f8025868d32c2b54eb78ed47d3a60fd653f1cb0968805ea7f7",
         "tools/run_orchestration.py": "a437644a1bcde15070062ab29a9370e4d8fc365d29e964b15e8762690d6fa992",
         "tools/run_outer_checkpoints.py": "c0d1122c3342c1646b10a698fe38c5118b31c54e0fead4ab8045ab2b5e094364",

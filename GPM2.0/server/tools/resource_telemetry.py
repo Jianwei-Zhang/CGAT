@@ -1030,7 +1030,8 @@ def project(shards, cutoff, *, limit=480, budget=PROFILE_BYTES, planned=()):
                 basis = choice(p.get("basis"), ("allocated", "logical"))
                 if None in (w, s, basis) or p["quality"] != "measured" or scan_basis not in (None, basis):
                     flags.add("storage_timeout")
-                    rows.append([seg, t * 1000, *([None] * 6)])
+                    if last_disk is not None and (not rows or any(v is not None for v in rows[-1][2:])):
+                        rows.append([seg, t * 1000, *([None] * 6)])
                     continue
                 if last_disk is not None and t - last_disk > 120:
                     flags.add("storage_stale")
