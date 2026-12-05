@@ -1439,7 +1439,7 @@ def _safe_json_for_script(obj) -> str:
 
 
 _RP_MAX_SAFE_INT = 9007199254740991
-_RP_BUDGET_BYTES = 115_000
+_RP_BUDGET_BYTES = 122_000
 _GIB = 1073741824.0
 _MIB = 1048576.0
 
@@ -2710,10 +2710,14 @@ def _rp_stage_resource_buckets(rp, unit_rows, parsed_rows, *, fine=False):
                     stor_gib = sg if stor_gib is None else max(stor_gib, sg)
 
         avg_cores = None
+        band_avg = (sum(band_core_vals) / len(band_core_vals)) if band_core_vals else None
         if has_cpu and wall_s and wall_s > 0.0:
-            avg_cores = cpu_sum / wall_s
-        elif band_core_vals:
-            avg_cores = sum(band_core_vals) / len(band_core_vals)
+            unit_avg = cpu_sum / wall_s
+            # For multi-attempt parallel stages, per-attempt cpu_s only captures exclusive slices;
+            # prefer the full-band observed mean when higher so parallel avg_cores is not understated.
+            avg_cores = max(unit_avg, band_avg) if (len(matched_u) > 1 and band_avg is not None) else unit_avg
+        elif band_avg is not None:
+            avg_cores = band_avg
         elif avg_cores_vals:
             avg_cores = max(avg_cores_vals)
         if peak_cores is None and avg_cores is not None:

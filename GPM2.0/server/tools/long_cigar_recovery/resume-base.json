@@ -328,7 +328,7 @@
         "tools/render_manual_report.py": "1542d11fc466d9a6b232f909c83c9634a642a1a6c8f5da57ae87e3f05df98c2a",
         "tools/render_manual_story.py": "8f8d9efdb2e2b0f46d7399b6cc10bf7384de85bb2f24ce05cdf2cd131391f65d",
         "tools/render_overview_report.py": "f582eedace3fb3a6dd607e8d40fd401b62f05e382a7f36b16952bedc7fba7df5",
-        "tools/render_overview_summary.py": "17d8218325d589d03a8d6afd01603e7b78f263d510b2415060c10eb17a8a02c5",
+        "tools/render_overview_summary.py": "8031ae62433109a18b16c07ea53469f0011805b8adb5ce19e88de71db6ebe720",
         "tools/render_path_story.py": "f2b4a87c1ba34efffa916d889e6d4419d8fe346d4879bf16f56c4a72d5764f16",
         "tools/render_refinement_report.py": "d81be259d21114756ccc142565c6f82c9a50400c4058c7f4b2d907b3282ee726",
         "tools/render_repair_story.py": "6ff7e716891b34e1c8911a6948685995fbc5d24887ef31ce89ea8a12584fcdc0",
