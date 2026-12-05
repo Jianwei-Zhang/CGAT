@@ -578,6 +578,66 @@ class UnifiedAutoPatchV2Tests(unittest.TestCase):
             res_v1 = project_payload(staging, "full", v1_base, v1_patch, patch_sha=sha256_file(v1_patch))
             self.assertEqual(res_v1["schema_version"], 1)
 
+    def test_gap_auto_patch_matches_after_completion_and_project_delivery(self):
+        """Passing gap_batch before writing completion keeps publish_current idempotent for compaction."""
+        from refine_report import automatic_overview_digest
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            root = tmp / "job"
+            result, _, _ = create(root, with_source_evidence=True, job_outputs=True, project_delivery=True, sequence="GTTTAC")
+            layout = WorkspaceLayout.detect(root)
+            report = layout.path("report")
+            report.mkdir(parents=True, exist_ok=True)
+            for name, value in [
+                ("manifest.json", "{}"),
+                ("report.html", "<html><main>base</main></html>"),
+                ("render_report.py", "# fixture"),
+            ]:
+                (report / name).write_text(value, encoding="utf-8")
+            ov = layout.path("06_report/report.html")
+            ov.parent.mkdir(parents=True, exist_ok=True)
+            ov.write_text("<main>sealed automatic report\n</main>", encoding="utf-8")
+
+            lock = WorkspaceLock(root, "gap-order-v2")
+            lock.acquire()
+            self.addCleanup(lock.release)
+            publish_baseline(root, lock)
+            publish_catalog(root, lock, "1" * 32, {})
+
+            batch = {
+                "batch_id": "4" * 32,
+                "status": "staged",
+                "exit_code": 0,
+                "tools": {"degap": {"status": "staged", "run_id": result["run_id"], "report": build_tool_report(root, result)}},
+            }
+            completed = publish_batch(root, lock, {"batch": batch, "staged_results": {"degap": result}, "exit_code": 0})
+            self.assertEqual(completed["exit_code"], 0)
+            published_batch = completed["batch"]
+            publish_catalog(root, lock, published_batch["batch_id"], published_batch["tools"])
+
+            # Mirror post_lgz_refinement.py: publish auto patch BEFORE completion JSON exists.
+            sha_before_completion = publish_auto_patch(root, lock, gap_batch=published_batch)
+            comp_dir = layout.path(".runtime/refinement/completions")
+            comp_dir.mkdir(parents=True, exist_ok=True)
+            (comp_dir / "gap-run-1.json").write_text(
+                json.dumps({
+                    "batch_id": published_batch["batch_id"],
+                    "auto_patch_sha256": sha_before_completion,
+                    "overview_files": {"06_report/report.html": automatic_overview_digest(ov)},
+                }),
+                encoding="utf-8",
+            )
+
+            # Mirror parent post_lgz_refinement.py: publish_current calls publish_auto_patch(gap_batch=None)
+            # AFTER completion JSON exists, then compact_after_delivery calls validate_auto_patch.
+            publish_current(root, lock)
+            validate_auto_patch(layout, sha_before_completion)
+            patch_zip = root / "07_delivery/job.auto.patch.zip"
+            self.assertEqual(sha256_file(patch_zip), sha_before_completion)
+            with zipfile.ZipFile(patch_zip) as z:
+                pidx = json.loads(z.read(PATCH_INDEX).decode("utf-8"))
+            self.assertEqual(pidx["descriptor"]["attempts"]["gap"]["batch_id"], published_batch["batch_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

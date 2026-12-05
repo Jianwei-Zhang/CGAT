@@ -81,27 +81,32 @@ def _published_gap(layout):
 _published = _published_gap
 
 
-def _gap_attempts(layout, gap_rows):
+def _gap_attempts(layout, gap_rows, *, batch=None):
     """Collect latest Gap batch attempt diagnostics without altering published truth."""
     tools = {
         tool: {'status': 'published', 'run_id': row[0]['run_id']}
         for tool, row in sorted(gap_rows.items())
     }
-    try:
-        from report_overview_data import current_completion
-        rel = current_completion(layout)
-    except (ImportError, OSError, ValueError, KeyError):
-        rel = None
-    if not rel:
-        return {'batch_id': None, 'status': 'published' if tools else None, 'tools': tools}
-    try:
-        comp = read_json(layout.path(rel))
-        bid = comp.get('batch_id')
+    if batch is None:
+        try:
+            from report_overview_data import current_completion
+            rel = current_completion(layout)
+        except (ImportError, OSError, ValueError, KeyError):
+            rel = None
+        if not rel:
+            return {'batch_id': None, 'status': 'published' if tools else None, 'tools': tools}
+        try:
+            comp = read_json(layout.path(rel))
+            bid = comp.get('batch_id')
+            if not bid:
+                return {'batch_id': None, 'status': 'published' if tools else None, 'tools': tools}
+            batch = read_json(layout.path(f'.runtime/refinement/batches/{bid}.json'))
+        except (OSError, ValueError, KeyError, PublicationError):
+            return {'batch_id': None, 'status': 'published' if tools else None, 'tools': tools}
+    else:
+        bid = batch.get('batch_id')
         if not bid:
             return {'batch_id': None, 'status': 'published' if tools else None, 'tools': tools}
-        batch = read_json(layout.path(f'.runtime/refinement/batches/{bid}.json'))
-    except (OSError, ValueError, KeyError, PublicationError):
-        return {'batch_id': None, 'status': 'published' if tools else None, 'tools': tools}
     batch_tools = {}
     for tool, rec in sorted((batch.get('tools') or {}).items()):
         batch_tools[tool] = {
@@ -467,7 +472,7 @@ def _build(layout, rows, baseline, source, destination, scratch):
     _verify_written_zip(destination, seen, manifest)
 
 
-def _build_v2(layout, gap_rows, tel_info, baseline, source, destination, scratch):
+def _build_v2(layout, gap_rows, tel_info, baseline, source, destination, scratch, *, gap_attempts=None):
     """Unified v2 automatic patch builder combining Gap variants and Tel versions."""
     seen = set()
     metadata_objs = set()
@@ -517,7 +522,7 @@ def _build_v2(layout, gap_rows, tel_info, baseline, source, destination, scratch
             raise PublicationError('role collision between sequence object and required metadata in automatic patch')
 
         attempts = {
-            'gap': _gap_attempts(layout, gap_rows),
+            'gap': gap_attempts if gap_attempts is not None else _gap_attempts(layout, gap_rows),
             'tel': (
                 {
                     'batch_id': tel_info['batch'],
@@ -566,7 +571,7 @@ def patch_path(layout):
     return layout.path(f'07_delivery/{layout.result_prefix}.auto.patch.zip')
 
 
-def publish_auto_patch(root, lock):
+def publish_auto_patch(root, lock, *, gap_batch=None):
     layout = layout_and_lock(root, lock)
     if not layout.result_prefix:
         return None
@@ -611,6 +616,7 @@ def publish_auto_patch(root, lock):
             if tel_info is not None
             else None
         )
+        gap_attempts = _gap_attempts(layout, gap_rows, batch=gap_batch)
         key = canonical_sha256({
             'schema': SCHEMA,
             'version': 2,
@@ -618,7 +624,7 @@ def publish_auto_patch(root, lock):
             'baseline': baseline,
             'origin': _origin_descriptor(layout),
             'gap_fp': gap_fp,
-            'gap_attempts': _gap_attempts(layout, gap_rows),
+            'gap_attempts': gap_attempts,
             'tel': tel_fp,
         })
     else:
@@ -650,7 +656,9 @@ def publish_auto_patch(root, lock):
     with tempfile.TemporaryDirectory(dir=owner.parent) as scratch, tempfile.TemporaryDirectory(dir=target.parent, prefix='.auto-') as pending:
         staged = Path(pending) / 'patch.zip'
         if layout.project_delivery:
-            descriptor_gen = _build_v2(layout, gap_rows, tel_info, baseline, source, staged, Path(scratch))
+            descriptor_gen = _build_v2(
+                layout, gap_rows, tel_info, baseline, source, staged, Path(scratch), gap_attempts=gap_attempts
+            )
         else:
             _build(layout, gap_rows, baseline, source, staged, Path(scratch))
             descriptor_gen = None

@@ -136,7 +136,7 @@ def run(root, lock, request):
                                   for name in overview_paths}}
     if layout.result_prefix:
         receipt["final_catalog_sha256"] = publish_catalog(root, lock, request["run_id"], batch["tools"])
-        receipt["auto_patch_sha256"] = publish_auto_patch(root, lock)
+        receipt["auto_patch_sha256"] = publish_auto_patch(root, lock, gap_batch=batch)
     completion_path = layout.path(f".runtime/refinement/completions/{request['run_id']}.json")
     atomic_write_json(completion_path, receipt)
     try:
