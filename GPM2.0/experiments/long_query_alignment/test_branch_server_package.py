@@ -156,13 +156,16 @@ class BranchServerPackageTests(unittest.TestCase):
         tree = ast.parse(patched)
         self.assertEqual(patched.replace(package.RUN_OVERLAY,""),original)
         locked, = (node for node in ast.walk(tree) if isinstance(node, ast.Try)
-                   and any(ast.unparse(stmt) == "lock.release()" for stmt in node.finalbody))
+                   and any(isinstance(call, ast.Call) and ast.unparse(call.func) == "lock.acquire"
+                           for stmt in node.body for call in ast.walk(stmt))
+                   and any(isinstance(call, ast.Call) and ast.unparse(call.func) == "lock.release"
+                           for stmt in node.finalbody for call in ast.walk(stmt)))
         calls = {ast.unparse(call.func): call.lineno for stmt in locked.body
                  for call in ast.walk(stmt) if isinstance(call, ast.Call)}
         self.assertLess(calls["lock.acquire"], calls["handoff"])
         self.assertLess(calls["handoff"], calls["run_locked_plan"])
-        dispatch, = (stmt.value for stmt in locked.body if isinstance(stmt, ast.Return)
-                     and isinstance(stmt.value, ast.Call) and ast.unparse(stmt.value.func) == "run_locked_plan")
+        dispatch, = (call for stmt in locked.body for call in ast.walk(stmt)
+                     if isinstance(call, ast.Call) and ast.unparse(call.func) == "run_locked_plan")
         self.assertEqual([ast.unparse(arg) for arg in dispatch.args], ["root", "units", "lock"])
         self.assertNotIn("lock.release", calls)  # Only the outer finally may release it.
         for text in (original.replace(package.RUN_ANCHOR,""),patched):
