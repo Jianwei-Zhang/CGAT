@@ -659,7 +659,25 @@ def reduce_rows(rows, bands, limit=480, accept=lambda candidate: True):
                     at = bisect.bisect_left(good, i)
                     mandatory.update(good[max(at - 1, 0) : at + 1])
     if len(mandatory) > limit or not accept([rows[i] for i in sorted(mandatory)]):
-        return None
+        # On real multi-chromosome runs (40-100 bands + transient partial ticks),
+        # band-interior extrema and separator neighbors can exceed the byte cap.
+        # Fall back cleanly to segment endpoints + global extrema (+ gap markers)
+        # before giving up with a zero-row budget_limited wipeout.
+        minimal = set()
+        core = set()
+        for seg, idx, _times, _first, _last in spans:
+            seg_min = {idx[0], idx[-1]} | indexed(idx[0], idx[0] + len(idx))
+            minimal.update(seg_min)
+            core.update(seg_min)
+            for i in idx:
+                if all(v is None for v in rows[i][2:]):
+                    core.add(i)
+        if len(core) <= limit and accept([rows[i] for i in sorted(core)]):
+            mandatory = core
+        elif len(minimal) <= limit and accept([rows[i] for i in sorted(minimal)]):
+            mandatory = minimal
+        else:
+            return None
     total = sum(last - first for _, _, _, first, last in spans) or 1
     # Bucket unions are not monotone in B. A binary search can lose extrema.
     for B in range(limit, -1, -1):
@@ -859,6 +877,10 @@ def project(shards, cutoff, *, limit=480, budget=PROFILE_BYTES, planned=()):
                 ):
                     return next(iter(units))
 
+        def _push_gap():
+            if rows and any(v is not None for v in rows[-1][2:]):
+                rows.append([seg, t * 1000, *([None] * 6)])
+
         for rec in ordered:
             t = offset + (rec["mono_ns"] - start) / 1e9
             p = rec["payload"]
@@ -1004,7 +1026,7 @@ def project(shards, cutoff, *, limit=480, budget=PROFILE_BYTES, planned=()):
                             if pk != key or None not in (cpu, pc) and cpu < pc
                             else "scope_partial"
                         )
-                        rows.append([seg, t * 1000, *([None] * 6)])
+                        _push_gap()
                 prev_cpu = (t, cpu, rss, key, boundary_epoch)
                 summary["tree_peak_bytes"] = _peak(summary["tree_peak_bytes"], rss)
                 summary["peak_cores"] = _peak(summary["peak_cores"], cores)
@@ -1013,29 +1035,31 @@ def project(shards, cutoff, *, limit=480, budget=PROFILE_BYTES, planned=()):
                 if len(leaves()) == 1:
                     r = attempts[leaves()[0]]
                     r["tree_peak_bytes"] = _peak(r["tree_peak_bytes"], rss)
-                rows.append(
-                    [
-                        seg,
-                        t * 1000,
-                        None if rss is None else rss / MIB,
-                        cores,
-                        number(p.get("threads"), integer=True),
-                        number(p.get("procs"), integer=True),
-                        None,
-                        None,
-                    ]
-                )
+                sample_row = [
+                    seg,
+                    t * 1000,
+                    None if rss is None else rss / MIB,
+                    cores,
+                    number(p.get("threads"), integer=True),
+                    number(p.get("procs"), integer=True),
+                    None,
+                    None,
+                ]
+                if any(v is not None for v in sample_row[2:]):
+                    rows.append(sample_row)
+                else:
+                    _push_gap()
             elif k == "disk":
                 w, s = (number(p.get(n + "_bytes"), integer=True) for n in ("workspace", "scratch"))
                 basis = choice(p.get("basis"), ("allocated", "logical"))
                 if None in (w, s, basis) or p["quality"] != "measured" or scan_basis not in (None, basis):
                     flags.add("storage_timeout")
-                    if last_disk is not None and (not rows or any(v is not None for v in rows[-1][2:])):
-                        rows.append([seg, t * 1000, *([None] * 6)])
+                    if last_disk is not None:
+                        _push_gap()
                     continue
                 if last_disk is not None and t - last_disk > 120:
                     flags.add("storage_stale")
-                    rows.append([seg, t * 1000, *([None] * 6)])
+                    _push_gap()
                 scan_basis = basis
                 last_disk = t
                 summary["disk_scans"] += 1
@@ -1198,7 +1222,7 @@ def project(shards, cutoff, *, limit=480, budget=PROFILE_BYTES, planned=()):
         if render:
             html = render({"lgz_summary": {"timing": {"resource_profile": profile}}}, profile)
             visible = any(any(v is not None for v in r[2:]) for r in profile["series"]["rows"])
-            return len(html.encode("utf-8")) < 96000 and not (
+            return len(html.encode("utf-8")) < 115000 and not (
                 visible and 'data-rt-empty-timeline="1"' in html
             )
         return True

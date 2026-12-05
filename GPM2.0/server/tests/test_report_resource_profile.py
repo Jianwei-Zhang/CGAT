@@ -359,3 +359,70 @@ class ProfileTests(unittest.TestCase):
             self.assertLess(len(html.encode()) - len(legacy.encode()), 60000)
             self.assertIn('viewBox="0 0 960 356"', html)
             self.assertNotIn('data-rt-empty-timeline="1"', html)
+
+    def test_multichr_partial_samples_retain_nonempty_timeline(self):
+        import render_overview_summary as renderer
+
+        tr = Trace()
+        # Simulate a 55-attempt, 45-band full-lifecycle run with 35 transient partial /proc ticks
+        t_cur = 0
+        peak_rss = 42 * t.GIB
+        for idx in range(55):
+            unit = (
+                "alignment" if idx < 24 else
+                "q0" if idx < 38 else
+                "step1" if idx == 38 else
+                "step2" if idx == 39 else
+                "step3" if idx == 40 else
+                "lgz_finalize" if idx == 41 else
+                t.GAP[idx - 42] if idx < 46 else
+                t.TEL[idx - 46] if idx < 49 else
+                "delivery"
+            )
+            a = tr.begin(t_cur, unit)
+            for k in range(22):
+                ts = t_cur + k * 5
+                if idx < 35 and k == 10:
+                    # Transient partial /proc tick (all metrics unavailable)
+                    tr.add(
+                        ts,
+                        "sample",
+                        dict(
+                            attempt=a,
+                            scope_id="proc_tree",
+                            meter_epoch=0,
+                            tree_rss_bytes=None,
+                            cgroup_charge_bytes=None,
+                            cgroup_peak_bytes=None,
+                            anon_bytes=None,
+                            file_bytes=None,
+                            swap_bytes=None,
+                            cpu_total_s=None,
+                            threads=None,
+                            procs=None,
+                            quality="partial",
+                        ),
+                    )
+                else:
+                    rss = peak_rss if (idx == 10 and k == 5) else (2000 + (idx * 37 + k * 19) % 4000) * t.MIB
+                    tr.sample(ts, rss, ts * 4)
+                if k == 0:
+                    tr.disk(ts + 1, (10000 + idx * 500) * t.MIB, 1000 * t.MIB)
+            t_cur += 110
+            tr.end(t_cur, a, cpu=120)
+        tr.close(t_cur)
+        p = t.project([tr.rs], "final")
+        self.assertNotIn("budget_limited", p["flags"])
+        self.assertGreater(len(p["series"]["rows"]), 50)
+        self.assertEqual(p["summary"]["tree_peak_bytes"], peak_rss)
+        self.assertLess(len(t.encode(p)), 60000)
+        # Ensure consecutive all-None separators were deduplicated
+        rows = p["series"]["rows"]
+        for r1, r2 in zip(rows, rows[1:]):
+            self.assertFalse(all(v is None for v in r1[2:]) and all(v is None for v in r2[2:]))
+        if hasattr(renderer, "_resource_profile_runtime_html"):
+            html = renderer._runtime_bar_html(
+                {"lgz_summary": {"timing": {"units": [], "resource_profile": p}}}
+            )
+            self.assertNotIn('data-rt-empty-timeline="1"', html)
+            self.assertIn('viewBox="0 0 960 356"', html)
