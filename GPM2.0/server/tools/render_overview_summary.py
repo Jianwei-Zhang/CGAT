@@ -1132,7 +1132,7 @@ def _runtime_modal_html(units, buckets, total_sec, wall_span, max_rss):
         f'<span>{bi("累计单元耗时", "Total unit time")} <b>{esc(_fmt_dur(total_sec))}</b></span>',
     ]
     if wall_span is not None and wall_span > 0:
-        strip_bits.append(f'<span>{bi("墙钟跨度", "Wall span")} <b>{esc(_fmt_dur(wall_span))}</b></span>')
+        strip_bits.append(f'<span>{bi("实际耗时", "Wall span")} <b>{esc(_fmt_dur(wall_span))}</b></span>')
     strip_bits.append(f'<span>{bi(f"单元 {len(units)}（计算 {n_comp} · 复用 {n_cache}）", f"{len(units)} units ({n_comp} computed · {n_cache} cached)")}</span>')
     if max_rss is not None:
         strip_bits.append(f'<span>{bi("峰值内存", "Peak RSS")} <b class="is-ok">{esc(_fmt_mem(max_rss))}</b></span>')
@@ -2931,7 +2931,7 @@ def _resource_profile_runtime_html(vm, rp):
 
     mini_grid = (
         '<span class="ov-rt-mini-grid">'
-        f'<span class="ov-rt-mini-tile"><small>{bi("墙钟", "Wall")}</small><b>{esc(wall_txt) if wall_txt is not None else "—"}</b></span>'
+        f'<span class="ov-rt-mini-tile"><small>{bi("实际耗时", "Wall")}</small><b>{esc(wall_txt) if wall_txt is not None else "—"}</b></span>'
         f'<span class="ov-rt-mini-tile"><small>{rss_tile_lbl}</small><b class="{rss_tile_cls.strip()}">{rss_tile_val}</b></span>'
         f'<span class="ov-rt-mini-tile"><small>{bi("核时 / 有效核", "CPU-h / Cores")}</small><b>{cpu_tile_val}</b></span>'
         f'<span class="ov-rt-mini-tile"><small>{bi("峰值存储", "Peak Storage")}</small><b>{esc(stor_txt) if stor_txt is not None else "—"}</b></span>'
@@ -3560,7 +3560,7 @@ def _runtime_bar_html(vm):
 
     n_comp = sum(1 for u in units if u.get("execution") == "computed")
     n_cache = sum(1 for u in units if u.get("execution") == "cache_reused")
-    time_lbl = bi("墙钟 / 累计", "Wall / Total") if (wall_span is not None and wall_span > 0) else bi("累计耗时", "Runtime")
+    time_lbl = bi("实际耗时 / 累计", "Wall / Total") if (wall_span is not None and wall_span > 0) else bi("累计耗时", "Runtime")
     time_val = f"{_fmt_dur(wall_span)} / {_fmt_dur(total)}" if (wall_span is not None and wall_span > 0 and abs(wall_span - total) >= 1.0) else _fmt_dur(total)
     units_val = bi(f"{len(units)}（算 {n_comp} · 复 {n_cache}）", f"{len(units)} ({n_comp} run · {n_cache} cache)")
     mem_val = esc(_fmt_mem(max_rss)) if max_rss else bi("未采集", "N/A")
