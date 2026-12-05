@@ -488,9 +488,14 @@ class RefineLocalModalsTests(unittest.TestCase):
         self.assertNotIn(f'href="04_telomere/{batch}/teloclip/report.html"', out)
         self.assertNotIn(f'href="04_telomere/{batch}/telocomp/report.html"', out)
 
-        # Tool switcher tabs and chromosome L/R capsules are in-page <button> controls
+        # Tool switcher tabs, view switch, zoom frame, and 14px chromosome track end marks are in-page <button> controls
         tab_btns = [b for b in parser.buttons if "data-tel-tool-tab" in b]
         self.assertEqual([b["data-tel-tool-tab"] for b in tab_btns], ["degap", "teloclip", "telocomp"])
+        view_btns = [b for b in parser.buttons if "data-tel-view" in b]
+        self.assertEqual([b["data-tel-view"] for b in view_btns], ["track", "matrix"])
+        self.assertIn('data-zoom-frame="1"', out)
+        self.assertIn('class="tel-track"', out)
+        self.assertIn('data-tel-rows', out)
         end_btns = [b for b in parser.buttons if b.get("data-story-open") == "auto-tel-inspector"]
         self.assertEqual(len(end_btns), 2)
         self.assertEqual({(b["data-tel-chr"], b["data-tel-side"]) for b in end_btns}, {("Chr01", "L"), ("Chr01", "R")})
@@ -719,29 +724,43 @@ if (gInsp.querySelectorAll('a').length !== 0) throw new Error('07a TGS-GapCloser
 if (!gInsp.textContent.includes('Withheld ✗')) throw new Error('07a TGS-GapCloser missing Withheld chip');
 if (!gInsp.textContent.includes('Residual N 42 bp ✗')) throw new Error('07a TGS-GapCloser missing Residual N 42 bp chip');
 
-// --- 2. Test 07b auto-tel-story + auto-tel-inspector ---
+// --- 2. Test 07b auto-tel-story (tracks + matrix switch) + auto-tel-inspector ---
 const telStory = makeEl('div'); telStory.id = 'auto-tel-story';
 const tTabs = makeEl('div'); tTabs.setAttribute('data-tel-tool-tabs', '');
 ['degap', 'teloclip', 'telocomp'].forEach((k, idx) => {
   const b = makeEl('button'); b.setAttribute('data-tel-tool-tab', k); b.setAttribute('aria-pressed', String(idx === 0));
   tTabs.append(b);
 });
+const tMatLbl = makeEl('span'); tMatLbl.setAttribute('data-tel-matrix-lbl', ''); tMatLbl.hidden = true;
+const tViewTrack = makeEl('button'); tViewTrack.setAttribute('data-tel-view', 'track'); tViewTrack.setAttribute('aria-pressed', 'true');
+const tViewMatrix = makeEl('button'); tViewMatrix.setAttribute('data-tel-view', 'matrix'); tViewMatrix.setAttribute('aria-pressed', 'false');
 const tKpi = makeEl('div'); tKpi.setAttribute('data-tel-kpi-strip', '');
-const tMat = makeEl('div'); tMat.setAttribute('data-tel-matrix', '');
-telStory.append(tTabs, tKpi, tMat);
+const tTrackPanel = makeEl('div'); tTrackPanel.setAttribute('data-tel-panel', 'track');
+const tRows = makeEl('div'); tRows.setAttribute('data-tel-rows', '');
+tTrackPanel.append(tRows);
+const tMat = makeEl('div'); tMat.setAttribute('data-tel-panel', 'matrix'); tMat.setAttribute('data-tel-matrix', ''); tMat.hidden = true;
+telStory.append(tTabs, tMatLbl, tViewTrack, tViewMatrix, tKpi, tTrackPanel, tMat);
 byId['auto-tel-story'] = telStory;
 const telDataEl = makeEl('script'); telDataEl.textContent = payload.telData; byId['auto-tel-data'] = telDataEl;
 const telSeed = makeEl('template'); telSeed.content = { firstElementChild: makeEl('svg', 'svg-ns') }; byId['tel-ov-svg-seed'] = telSeed;
 
 new Function(payload.telScript)();
 
-// Click Teloclip overview tab -> matrix updates with data-tel-tool="teloclip" buttons
+// Click Teloclip overview tab -> chromosome tracks update with data-tel-tool="teloclip" buttons
 tTabs.querySelectorAll('button')[1].click();
-const matBtns = tMat.querySelectorAll('button');
-if (matBtns.length !== 2 || matBtns[0].dataset.telTool !== 'teloclip') {
-  throw new Error('07b overview tab switch did not update matrix buttons');
+const trkBtns = tRows.querySelectorAll('button');
+if (trkBtns.length !== 2 || trkBtns[0].dataset.telTool !== 'teloclip') {
+  throw new Error('07b overview tab switch did not update chromosome track buttons');
 }
 if (!tKpi.textContent.includes('Admitted')) throw new Error('07b KPI strip missing Admitted');
+
+// Switch to Matrix view -> cross-tool table renders clickable buttons for all 3 tools
+tViewMatrix.click();
+if (!tTrackPanel.hidden || tMat.hidden) throw new Error('07b view switch to matrix failed');
+const matBtns = tMat.querySelectorAll('button');
+if (matBtns.length !== 6) throw new Error('07b matrix expected 2 ends x 3 tools = 6 buttons, got ' + matBtns.length);
+tViewTrack.click();
+if (tTrackPanel.hidden || !tMat.hidden) throw new Error('07b view switch back to tracks failed');
 
 // Open modal on Chr01.L with DEGAP selected
 const telPanel = makeEl('dialog');

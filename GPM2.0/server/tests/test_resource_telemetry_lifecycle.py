@@ -271,8 +271,12 @@ t.close_session(c,0)"""
         from lgz_compat import engine_source_files
         import refinement_native, refinement_degap
 
+        import json
+        golden_engine_sha = json.loads(
+            Path(__file__).with_name("backbone_mode_a_golden.json").read_bytes()
+        )["ENGINE_SHA256"]
         self.assertEqual(len(engine_source_files(TOOLS)), 168)
-        self.assertEqual(ENGINE_SHA256, "0b3361eff3ec7961a132dfdbad887158d88c0ddb6d2359110eb557d0be5f2b26")
+        self.assertEqual(ENGINE_SHA256, golden_engine_sha)
         self.assertNotIn(TOOLS / "resource_telemetry.py", engine_source_files(TOOLS))
         for module, h in [
             (refinement_native, "e8e534513353275cebf5e86bc22af4e6228c194367630bcc7295d72099782248"),

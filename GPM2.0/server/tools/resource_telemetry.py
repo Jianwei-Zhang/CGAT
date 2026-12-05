@@ -21,6 +21,7 @@ import platform
 import queue
 import re
 import secrets
+import select
 import socket
 import stat
 import subprocess
@@ -2318,14 +2319,28 @@ def publication(artifacts):
 
 def live_profile(root, run, batch):
     c = _client
-    if not c or c.root != root or not batch or batch not in c.batches:
-        return None
-    c.receive()
-    if run not in (c.run, c.lgz_run) or not run:
+    if not c or c.root != root or not batch or batch not in c.batches or not run:
         return None
     if batch not in c.frozen:
-        c.frozen[batch] = c.snapshot.get(batch)
-    return c.frozen[batch]
+        c.receive()
+        sock = getattr(c, "sock", None)
+        if batch not in c.snapshot and sock is not None:
+            deadline = time.monotonic() + 0.8
+            while batch not in c.snapshot:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    ready, _, _ = select.select([sock], [], [], min(0.05, remaining))
+                except Exception:
+                    break
+                if ready:
+                    c.receive()
+    if run not in (c.run, c.lgz_run):
+        return None
+    if batch not in c.frozen and batch in c.snapshot:
+        c.frozen[batch] = c.snapshot[batch]
+    return c.frozen.get(batch)
 
 
 def _file_key(st):
