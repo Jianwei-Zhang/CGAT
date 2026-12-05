@@ -1661,9 +1661,9 @@ def _parent(root, run, entry, binding):
         b = _binding(root, prior)
         seal = _json(_shard(_metrics(root), last["inv"]) / "closed.json")
         st = root.stat()
-        if seal.get("workspace") != [st.st_dev, st.st_ino] or seal.get("projection", {}).get(
-            "envelope_digest"
-        ) != sha(encode(prev)):
+        if not _same_workspace_id(seal.get("workspace"), [st.st_dev, st.st_ino]) or seal.get(
+            "projection", {}
+        ).get("envelope_digest") != sha(encode(prev)):
             return None, None
         if (
             b["baseline_digest"] == binding["baseline_digest"]
@@ -2401,6 +2401,28 @@ def _file_key(st):
     return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
 
 
+def _is_anon_dev(dev):
+    return isinstance(dev, int) and hasattr(os, "major") and os.major(dev) == 0
+
+
+def _same_workspace_id(a, b):
+    if not (isinstance(a, list) and isinstance(b, list) and len(a) == 2 and len(b) == 2):
+        return False
+    if a == b:
+        return True
+    # Shared/network cluster filesystems (Lustre, GPFS, NFS, DPC, CephFS) allocate
+    # node-local anonymous device IDs (major == 0) while preserving st_ino across nodes.
+    return _is_anon_dev(a[0]) and _is_anon_dev(b[0]) and a[1] == b[1]
+
+
+def _same_file_key(a, b):
+    if not (isinstance(a, list) and isinstance(b, list) and len(a) == 5 and len(b) == 5):
+        return False
+    if a == b:
+        return True
+    return _is_anon_dev(a[0]) and _is_anon_dev(b[0]) and a[1:] == b[1:]
+
+
 def validate_profile(profile):
     """Allow-list all strings and structure at the public trust boundary."""
 
@@ -2542,7 +2564,7 @@ def detached_profile(layout, run):
     bound = current_completion(layout, run)
     seal = _json(_shard(home, inv) / "closed.json")
     st = root.stat()
-    if seal.get("workspace") != [st.st_dev, st.st_ino] or not run or run != seal.get("lgz_run"):
+    if not _same_workspace_id(seal.get("workspace"), [st.st_dev, st.st_ino]) or not run or run != seal.get("lgz_run"):
         return None
     proof_runs = [r["run_id"] for r in selection]
     if (root / ".runtime/refinement/completions" / f"{prior_run}.json").exists() and not bound:
@@ -2568,7 +2590,7 @@ def detached_profile(layout, run):
     for row in selection:
         closed = _json(_shard(home, row["inv"]) / "closed.json")
         if (
-            closed["workspace"] != seal["workspace"]
+            not _same_workspace_id(closed["workspace"], seal["workspace"])
             or closed["lineage"] != envelope["lineage"]
             or closed.get("parent_inv") != previous
             or closed["last_seq"] != row["last_seq"]
@@ -2586,7 +2608,11 @@ def detached_profile(layout, run):
     witness = seal["projection"]
     with directory(home) as fd:
         key = _file_key(os.stat("resource_timeline.jsonl", dir_fd=fd, follow_symlinks=False))
-    if witness != {"raw_key": key, "envelope_digest": sha(encode(envelope))}:
+    if (
+        not isinstance(witness, dict)
+        or not _same_file_key(witness.get("raw_key"), key)
+        or witness.get("envelope_digest") != sha(encode(envelope))
+    ):
         return None
     profile = validate_profile(envelope["resource_profile"])
     pair = seal.get("delivery")

@@ -426,3 +426,18 @@ class ProfileTests(unittest.TestCase):
             )
             self.assertNotIn('data-rt-empty-timeline="1"', html)
             self.assertIn('viewBox="0 0 960 356"', html)
+
+    def test_cross_node_anonymous_dev_matches_same_inode(self):
+        import os
+
+        dev_a = os.makedev(0, 55) if hasattr(os, "makedev") else 55
+        dev_b = os.makedev(0, 59) if hasattr(os, "makedev") else 59
+        dev_blk_a = os.makedev(8, 1) if hasattr(os, "makedev") else (8 << 8 | 1)
+        dev_blk_b = os.makedev(8, 2) if hasattr(os, "makedev") else (8 << 8 | 2)
+        ino = 9230127446086084201
+        self.assertTrue(t._same_workspace_id([dev_a, ino], [dev_b, ino]))
+        self.assertFalse(t._same_workspace_id([dev_a, ino], [dev_b, ino + 1]))
+        self.assertFalse(t._same_workspace_id([dev_blk_a, ino], [dev_blk_b, ino]))
+        self.assertTrue(t._same_file_key([dev_a, ino, 100, 1, 2], [dev_b, ino, 100, 1, 2]))
+        self.assertFalse(t._same_file_key([dev_a, ino, 100, 1, 2], [dev_b, ino, 101, 1, 2]))
+        self.assertFalse(t._same_file_key([dev_blk_a, ino, 100, 1, 2], [dev_blk_b, ino, 100, 1, 2]))
