@@ -6,7 +6,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SCRIPT="${REPO_ROOT}/server/prepare.sh"
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+trap 'rm -rf "$TMP_DIR" 2>/dev/null || { sleep 0.3; rm -rf "$TMP_DIR" 2>/dev/null || true; }' EXIT
 
 FAKE_BIN="${TMP_DIR}/bin"
 mkdir -p "$FAKE_BIN"

@@ -211,6 +211,8 @@ def direct_process_guard(workspace,*,proc_root=None):
             if (position == launcher_script and path == workspace/"run_all.sh"
                     and _is_own_micromamba_launcher(proc, process)):
                 continue
+            if path.name == "resource_telemetry.py" and "--collector" in args[position+1:]:
+                continue
             if (any(path.is_relative_to(workspace_path(workspace, area)) for area in ("runs", ".prepare_lib", ".runtime/commands")) or path==workspace/"run_all.sh"
                     or mapper and path.is_relative_to(workspace_path(workspace, "data/reference").parent)):
                 raise wa.ExperimentError(f"reference handoff refuses an active standalone workspace process: PID {process.name}")
