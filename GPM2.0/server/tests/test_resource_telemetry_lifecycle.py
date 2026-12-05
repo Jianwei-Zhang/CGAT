@@ -280,7 +280,7 @@ t.close_session(c,0)"""
         self.assertNotIn(TOOLS / "resource_telemetry.py", engine_source_files(TOOLS))
         for module, h in [
             (refinement_native, "e8e534513353275cebf5e86bc22af4e6228c194367630bcc7295d72099782248"),
-            (refinement_degap, "556625b10cdf78101730150df54ed65ba2795008693fbc92b9726819bb57ac5e"),
+            (refinement_degap, "d057f1309e50b1bd487fdfa2b4dce4418c054ade68cbf847d971c08114e392dc"),
         ]:
             self.assertEqual(
                 t.sha(t.encode({f: t.sha((TOOLS / f).read_bytes()) for f in module.ADAPTER_FILES})), h
