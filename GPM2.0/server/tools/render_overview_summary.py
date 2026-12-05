@@ -951,8 +951,8 @@ def _donut_svg(cx, cy, r, sw, slices, center_big, center_sub):
     return "".join(out)
 
 
-def _svg_donuts(sv, fstats, tel_info, lgz, colors, auto, eo=None):
-    """Chart 3: Refined 3-donut structural completeness trio + Anchoring & N% header meta."""
+def _svg_donuts(sv, fstats, tel_info, lgz, colors, auto, eo=None, chr_order=None):
+    """Chart 3: Refined 3-donut structural completeness trio + T2T/Ref coverage/Anchoring/N% header meta."""
     W, H = 460, 172
     r, sw, cy = 34, 8.5, 58
     cxs = (78, 230, 382)
@@ -1056,31 +1056,14 @@ def _svg_donuts(sv, fstats, tel_info, lgz, colors, auto, eo=None):
     )
     svg.append("</svg>")
 
-    # Header right meta: Anchoring rate & N%
+    # Header right meta: T2T / Avg vs Ref coverage (absorbed from retired Chart 4) + Anchoring rate & N%
     meta_bits = []
-    sel_bp = (lgz.get("q0") or {}).get("selected_source_bp")
-    in_bp = sum(int((a.get("stats") or {}).get("length_bp") or 0) for a in assemblies)
-    if sel_bp and in_bp > 0:
-        anc = min(100.0, 100.0 * sel_bp / in_bp)
-        meta_bits.append(bi(f"锚定 {anc:.1f}%", f"Anchored {anc:.1f}%"))
-    tot_fin_bp = (fstats or {}).get("total_bp") or (sv.get("q3") or {}).get("length_bp") or 0
-    fin_nbp = (fstats or {}).get("gap_bp") if fstats is not None else (sv.get("q3") or {}).get("n_bp")
-    if tot_fin_bp > 0 and fin_nbp is not None:
-        npct = 100.0 * fin_nbp / tot_fin_bp
-        meta_bits.append(f"N {npct:.2f}%")
-    meta = f'<span class="ov-chart-meta">{" · ".join(meta_bits)}</span>' if meta_bits else ""
-    return "".join(svg), meta
-
-
-def _svg_chr_coverage_t2t(lgz, chr_order, fstats, tel_info, cen_map):
-    """Chart 4: Per-chromosome Assembly/Ref coverage ratio & T2T structural badges."""
-    W, H = 460, 172
     refs = lgz.get("reference_tracks") or {}
     chrs_map = {c.get("chromosome"): c for c in (lgz.get("chromosomes") or []) if isinstance(c, dict)}
     fper = (fstats or {}).get("per_chr") or {}
-
-    items = []
-    for cname in chr_order:
+    cnames = list(chr_order or []) or list(fper.keys()) or list(chrs_map.keys())
+    cov_items = []
+    for cname in cnames:
         if cname in fper:
             clen, cgaps = fper[cname]["len"], fper[cname]["gaps"]
         elif cname in chrs_map:
@@ -1093,71 +1076,30 @@ def _svg_chr_coverage_t2t(lgz, chr_order, fstats, tel_info, cen_map):
         tpair = tel_info["per_chr"].get(cname) if tel_info["available"] else None
         ok5 = bool(tpair and tpair[0] in ("already_present", "extended", "accepted", "added"))
         ok3 = bool(tpair and tpair[1] in ("already_present", "extended", "accepted", "added"))
-        has_cen = bool(cen_map.get(cname))
         is_t2t = (cgaps == 0) and (not tel_info["available"] or (ok5 and ok3))
-        items.append({
-            "chr": cname, "len": clen, "gaps": cgaps, "ref_len": rlen,
-            "ratio": ratio, "ok5": ok5, "ok3": ok3, "has_cen": has_cen, "t2t": is_t2t,
-        })
-
-    if not items:
-        return '<p class="muted" style="margin:.5rem 0">' + bi("暂无染色体统计数据。", "No chromosome data.") + "</p>", ""
-
-    has_ref = any(x["ratio"] is not None for x in items)
-    max_len = max(1, max(x["len"] for x in items))
-    shown = items[:6] if len(items) > 6 else items
-    row_h = min(24.0, (H - 34.0) / max(1, len(shown)))
-    bar_x, bar_w = 92, 198
-
-    svg = [f'<svg class="ov-svg" viewBox="0 0 {W} {H}" role="img" aria-label="Chromosome coverage">']
-    # Reference 100% dashed vertical guide line
-    if has_ref:
-        svg.append(f'<line x1="{bar_x + bar_w}" y1="10" x2="{bar_x + bar_w}" y2="{12 + len(shown) * row_h:.1f}" stroke="var(--border-default)" stroke-dasharray="2.5 3"/>')
-        svg.append(f'<text x="{bar_x + bar_w}" y="{H - 8}" text-anchor="end" class="ov-ax-txt">Ref 100%</text>')
-
-    for i, it in enumerate(shown):
-        y = 14 + i * row_h
-        frac = min(1.0, (it["ratio"] / 100.0)) if (has_ref and it["ratio"] is not None) else (it["len"] / max_len)
-        bw = max(4.0, bar_w * frac)
-        if it["t2t"]:
-            fill = "var(--gen-closed)"
-        elif has_ref and it["ratio"] is not None and it["ratio"] < 70.0:
-            fill = "var(--gen-patch)"
+        cov_items.append((ratio, is_t2t))
+    if cov_items:
+        t2t_n = sum(1 for _, ok in cov_items if ok)
+        if tel_info["available"]:
+            meta_bits.append(f"T2T {t2t_n}/{len(cov_items)}")
         else:
-            fill = "var(--brand)"
-        tip = f'{it["chr"]}: {it["len"]:,} bp' + (f' / Ref {it["ref_len"]:,} bp ({it["ratio"]:.1f}%)' if it["ratio"] is not None else "") + f' · {it["gaps"]} gaps'
-        svg.append(f'<text x="{bar_x - 8}" y="{y + 10:.1f}" text-anchor="end" class="ov-bar-lbl">{esc(it["chr"])}</text>')
-        svg.append(f'<rect x="{bar_x}" y="{y + 2:.1f}" width="{bar_w}" height="10" rx="2" fill="var(--surface-muted)"/>')
-        svg.append(f'<rect x="{bar_x}" y="{y + 2:.1f}" width="{bw:.1f}" height="10" rx="2" fill="{fill}" opacity=".9"><title>{esc(tip)}</title></rect>')
+            meta_bits.append(bi(f"无Gap {t2t_n}/{len(cov_items)}", f"Gap-free {t2t_n}/{len(cov_items)}"))
+        ratios = [r for r, _ in cov_items if r is not None]
+        if ratios:
+            avg_cov = sum(ratios) / len(ratios)
+            meta_bits.append(bi(f"均覆盖 {avg_cov:.1f}%", f"Avg {avg_cov:.1f}%"))
 
-        val_str = f"{it['ratio']:.1f}%" if it["ratio"] is not None else _fmt_compact_bp(it["len"])
-        t_str = f" · {'●' if it['ok5'] else '○'}{'●' if it['ok3'] else '○'}" if tel_info["available"] else ""
-        c_str = " ◆" if it["has_cen"] else ""
-        vcls = "ov-bar-val is-win" if it["t2t"] else "ov-bar-val"
-        svg.append(f'<text x="{bar_x + bar_w + 8}" y="{y + 10:.1f}" class="{vcls}">{esc(val_str)} · {it["gaps"]}G{t_str}{c_str}</text>')
-
-    # Compact symbol legend bottom-left
-    leg_bits = []
-    if tel_info["available"]:
-        leg_bits.append("●/○ 5′/3′ 端粒" )
-    if any(x["has_cen"] for x in items):
-        leg_bits.append("◆ 着丝粒")
-    if len(items) > len(shown):
-        leg_bits.append(f"前 {len(shown)}/{len(items)} 条")
-    if leg_bits:
-        svg.append(f'<text x="{bar_x}" y="{H - 8}" class="ov-leg-txt">{esc(" · ".join(leg_bits))}</text>')
-    svg.append("</svg>")
-
-    t2t_n = sum(1 for x in items if x["t2t"])
-    meta_bits = []
-    if tel_info["available"]:
-        meta_bits.append(f"T2T {t2t_n}/{len(items)}")
-    else:
-        meta_bits.append(bi(f"无Gap {t2t_n}/{len(items)}", f"Gap-free {t2t_n}/{len(items)}"))
-    if has_ref:
-        avg_cov = sum(x["ratio"] for x in items if x["ratio"] is not None) / max(1, sum(1 for x in items if x["ratio"] is not None))
-        meta_bits.append(bi(f"均覆盖 {avg_cov:.1f}%", f"Avg {avg_cov:.1f}%"))
-    meta = f'<span class="ov-chart-meta">{" · ".join(meta_bits)}</span>'
+    sel_bp = (lgz.get("q0") or {}).get("selected_source_bp")
+    in_bp = sum(int((a.get("stats") or {}).get("length_bp") or 0) for a in assemblies)
+    if sel_bp and in_bp > 0:
+        anc = min(100.0, 100.0 * sel_bp / in_bp)
+        meta_bits.append(bi(f"锚定 {anc:.1f}%", f"Anchored {anc:.1f}%"))
+    tot_fin_bp = (fstats or {}).get("total_bp") or (sv.get("q3") or {}).get("length_bp") or 0
+    fin_nbp = (fstats or {}).get("gap_bp") if fstats is not None else (sv.get("q3") or {}).get("n_bp")
+    if tot_fin_bp > 0 and fin_nbp is not None:
+        npct = 100.0 * fin_nbp / tot_fin_bp
+        meta_bits.append(f"N {npct:.2f}%")
+    meta = f'<span class="ov-chart-meta">{" · ".join(meta_bits)}</span>' if meta_bits else ""
     return "".join(svg), meta
 
 
@@ -1457,10 +1399,1703 @@ def _expand_refinement_units(vm, raw_units):
     return expanded
 
 
+def _safe_json_for_script(obj) -> str:
+    return (
+        json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+_RP_MAX_SAFE_INT = 9007199254740991
+_RP_BUDGET_BYTES = 59_500
+_GIB = 1073741824.0
+_MIB = 1048576.0
+
+_RP_KNOWN_FLAGS = {
+    "drop": ("采样丢包", "Samples dropped", "tone-warn"),
+    "scope_partial": ("采集范围部分覆盖", "Partial scope", "tone-warn"),
+    "clock_gap": ("时钟间隙", "Clock gap", "tone-warn"),
+    "counter_reset": ("计数器重置", "Counter reset", "tone-warn"),
+    "observer_in_scope": ("含观测器开销", "Observer in scope", "tone-info"),
+    "storage_timeout": ("存储扫描超时", "Storage timeout", "tone-warn"),
+    "storage_stale": ("存储扫描过期", "Storage stale", "tone-warn"),
+    "missing_boundary": ("阶段边界缺失", "Missing boundary", "tone-warn"),
+    "retry": ("含失败重试", "Includes retries", "tone-info"),
+    "cache_unknown": ("缓存状态未知", "Cache state unknown", "tone-neutral"),
+    "in_run_shared": ("运行内共享缓存", "In-run shared cache", "tone-info"),
+    "quota_mismatch": ("多调用配额不同", "Mixed quotas", "tone-warn"),
+    "pre_delivery": ("交付前快照", "Pre-delivery snapshot", "tone-info"),
+    "budget_limited": ("摘要模式（体积裁剪）", "Summary-only (budget limited)", "tone-warn"),
+}
+
+_RP_CUTOFF_LABELS = {
+    "pre_delivery": ("交付前快照", "Pre-delivery", "tone-info"),
+    "final": ("最终完整快照", "Final", "tone-ok"),
+    "interrupted": ("中断截断", "Interrupted", "tone-warn"),
+}
+
+_RP_RUN_CLASS_LABELS = {
+    "cold_verified": ("已验证冷启动", "Cold (verified)"),
+    "fresh_unverified": ("新运行（未验证冷启动）", "Fresh (unverified)"),
+    "resume": ("断点续跑", "Resumed"),
+    "fork": ("分支派生", "Forked"),
+    "mixed": ("混合调用", "Mixed"),
+    "unknown": ("未知", "Unknown"),
+}
+
+_RP_CACHE_SCOPE_LABELS = {
+    "none_verified": ("无缓存复用（已验证）", "None (verified)"),
+    "in_run_shared": ("运行内共享", "In-run shared"),
+    "prior_reuse": ("复用历史产物", "Prior reuse"),
+    "mixed": ("混合", "Mixed"),
+    "unknown": ("未知", "Unknown"),
+}
+
+_RP_QUOTA_SOURCE_LABELS = {
+    "explicit": ("显式指定", "Explicit"),
+    "allocation": ("调度分配", "Allocation"),
+    "cgroup": ("cgroup 限制", "Cgroup"),
+    "combined": ("综合取小", "Combined"),
+    "unknown": ("未知", "Unknown"),
+}
+
+_RP_RSS_METER_LABELS = {
+    "proc_cgroup_members": ("proc (cgroup 成员)", "proc (cgroup members)"),
+    "proc_descendants": ("proc (进程树后代)", "proc (descendants)"),
+    "unavailable": ("不可用", "Unavailable"),
+}
+
+_RP_CPU_METER_LABELS = {
+    "cgroup2_usage": ("cgroup v2 cpu.stat", "cgroup v2 cpu.stat"),
+    "cpuacct_usage": ("cgroup v1 cpuacct", "cgroup v1 cpuacct"),
+    "proc_waited_estimate": ("proc 估算", "proc estimate"),
+    "wait_endpoint": ("wait4 端点", "wait4 endpoint"),
+    "unavailable": ("不可用", "Unavailable"),
+}
+
+_RP_STORAGE_BASIS_LABELS = {
+    "allocated": ("已分配块 (st_blocks)", "Allocated (st_blocks)"),
+    "logical": ("逻辑大小 (st_size)", "Logical (st_size)"),
+    "unavailable": ("不可用", "Unavailable"),
+}
+
+_RP_ENTRY_LABELS = {
+    "full": ("完整流程", "Full pipeline"),
+    "prepared_plan": ("已准备计划执行", "Prepared-plan execution"),
+    "gap_standalone": ("独立补洞", "Standalone gap"),
+    "tel_standalone": ("独立端粒", "Standalone telomere"),
+}
+
+_RP_GROUPS = (
+    ("prepare", "准备", "Prepare", "var(--ds-5)"),
+    ("alignment", "比对", "Alignment", "var(--ds-0)"),
+    ("q0", "Q0", "Q0", "var(--ds-2)"),
+    ("lgz", "LGZ", "LGZ", "var(--ds-1)"),
+    ("gap", "补洞", "Gap", "var(--gen-closed)"),
+    ("tel", "端粒", "Telomere", "var(--ds-3)"),
+    ("delivery", "交付", "Delivery", "var(--border-strong)"),
+    ("parallel", "并行重叠", "Parallel", "var(--ds-4)"),
+    ("other", "其他", "Other", "var(--text-muted)"),
+)
+_RP_GROUP_META = {k: (zh, en, col) for k, zh, en, col in _RP_GROUPS}
+
+_RP_FILTER_PILLS = (
+    ("all", "全部", "All"),
+    ("prepare", "准备", "Prepare"),
+    ("alignment", "比对", "Alignment"),
+    ("q0", "Q0", "Q0"),
+    ("lgz", "LGZ", "LGZ"),
+    ("gap", "补洞", "Gap"),
+    ("tel", "端粒", "Telomere"),
+    ("delivery", "交付", "Delivery"),
+    ("other", "其他", "Other"),
+)
+
+_RP_TOOL_ROWS = (
+    ("lgz", "LGZ 流程", "LGZ workflow"),
+    ("gap.degap", "DEGAP", "DEGAP"),
+    ("gap.quartet", "QuarTeT", "QuarTeT"),
+    ("gap.tgsgapcloser", "TGS-GapCloser", "TGS-GapCloser"),
+    ("gap.lrgapcloser", "LR_GapCloser", "LR_GapCloser"),
+    ("tel.telseeker", "TelSeeker", "TelSeeker"),
+    ("tel.teloclip", "Teloclip", "Teloclip"),
+    ("tel.telocomp", "TeloComp", "TeloComp"),
+)
+
+_RP_STATUS_LABELS = {
+    "success": ("完成", "Success", "tone-ok"),
+    "failed": ("失败", "Failed", "tone-err"),
+    "interrupted": ("中断", "Interrupted", "tone-warn"),
+    "skipped": ("跳过", "Skipped", "tone-neutral"),
+    "not_requested": ("未请求", "Not requested", "tone-neutral"),
+    "unknown": ("未知", "Unknown", "tone-neutral"),
+}
+
+_RP_EXEC_LABELS = {
+    "computed": ("实际计算", "Computed"),
+    "cache_reused": ("缓存复用", "Cache reused"),
+    "mixed": ("混合", "Mixed"),
+    "not_run": ("未运行", "Not run"),
+    "unknown": ("未知", "Unknown"),
+}
+
+_RP_PRODUCT_LABELS = {
+    "current": ("当前产物", "Current"),
+    "superseded": ("已被替换", "Superseded"),
+    "none": ("—", "—"),
+}
+
+_RP_QUALITY_LABELS = {
+    "measured": ("实测", "Measured", "tone-ok"),
+    "estimated": ("估算", "Estimated", "tone-info"),
+    "partial": ("部分", "Partial", "tone-warn"),
+    "unavailable": ("未采集", "Unavailable", "tone-neutral"),
+}
+
+
+def _rp_num(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    f = float(v)
+    return f if math.isfinite(f) else None
+
+
+def _rp_nonneg(v):
+    f = _rp_num(v)
+    return f if (f is not None and f >= 0.0) else None
+
+
+def _rp_int_nonneg(v):
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v if 0 <= v <= _RP_MAX_SAFE_INT else None
+    if isinstance(v, float) and math.isfinite(v) and v >= 0.0 and v.is_integer():
+        iv = int(v)
+        return iv if iv <= _RP_MAX_SAFE_INT else None
+    return None
+
+
+def _rp_str(v):
+    return v if isinstance(v, str) else None
+
+
+def _rp_known_flags(raw):
+    if not isinstance(raw, list):
+        return []
+    out = []
+    seen = set()
+    for code in raw:
+        if isinstance(code, str) and code in _RP_KNOWN_FLAGS and code not in seen:
+            seen.add(code)
+            out.append(code)
+    return out
+
+
+def _rp_f(val: float) -> str:
+    s = f"{val:.1f}"
+    return s[:-2] if s.endswith(".0") else s
+
+
+def _rp_i(val: float) -> str:
+    return str(int(round(val)))
+
+
+def _rp_dedup_pts(pts):
+    """Collapse consecutive identical integer SVG points to keep paths lean."""
+    out = []
+    for x, y in pts:
+        ix, iy = int(round(x)), int(round(y))
+        if not out or out[-1][0] != ix or out[-1][1] != iy:
+            out.append((ix, iy))
+    return out
+
+
+def _rp_path_d(ipts):
+    if not ipts:
+        return ""
+    parts = [f"M{ipts[0][0]},{ipts[0][1]}"]
+    px, py = ipts[0]
+    for x, y in ipts[1:]:
+        dx, dy = x - px, y - py
+        if dy == 0:
+            parts.append(f"h{dx}")
+        elif dx == 0:
+            parts.append(f"v{dy}")
+        else:
+            parts.append(f"l{dx},{dy}")
+        px, py = x, y
+    return "".join(parts)
+
+
+def _rp_compact_row(r):
+    def _c(v, nd):
+        if v is None:
+            return None
+        if v == 0:
+            return 0
+        if nd == 1:
+            return int(round(v)) if v >= 1000 else round(v, 1)
+        return round(v, 1) if v >= 10 else round(v, 2)
+
+    t_s = r[1] / 1000.0
+    t_val = int(t_s) if t_s.is_integer() else round(t_s, 3)
+    out = [
+        r[0],
+        t_val,
+        _c(r[2], 1),
+        _c(r[3], 2),
+        r[4],
+        r[5],
+        _c(r[6], 1),
+        _c(r[7], 1),
+    ]
+    if all(v is None for v in out[2:]):
+        return [r[0], t_val]
+    while len(out) > 2 and out[-1] is None:
+        out.pop()
+    return out
+
+
+def _rp_nice_max(val: float) -> float:
+    if val <= 0.0:
+        return 1.0
+    mag = 10.0 ** math.floor(math.log10(val))
+    norm = val / mag
+    for step in (1.0, 1.2, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0):
+        if step >= norm - 1e-9:
+            return step * mag
+    return 10.0 * mag
+
+
+def _rp_fmt_dur(sec):
+    v = _rp_nonneg(sec)
+    if v is None:
+        return None
+    if v == 0.0:
+        return "0s"
+    if v >= 3600.0:
+        h = int(v // 3600)
+        m = int(round((v - h * 3600) / 60.0))
+        if m == 60:
+            h += 1
+            m = 0
+        return f"{h}h {m}m" if m else f"{h}h"
+    if v >= 60.0:
+        m = v / 60.0
+        return f"{m:.0f}m" if m >= 100 else f"{m:.1f}m"
+    return f"{v:.0f}s" if v >= 10 else f"{v:.1f}s"
+
+
+def _rp_fmt_cpuh(sec):
+    v = _rp_nonneg(sec)
+    if v is None:
+        return None
+    if v == 0.0:
+        return "0 CPU-h"
+    h = v / 3600.0
+    if h >= 100.0:
+        return f"{h:.0f} CPU-h"
+    if h >= 10.0:
+        return f"{h:.1f} CPU-h"
+    if h >= 0.1:
+        return f"{h:.2f} CPU-h"
+    return f"{h:.3f} CPU-h"
+
+
+def _rp_fmt_hours_short(sec):
+    v = _rp_nonneg(sec)
+    if v is None:
+        return None
+    if v == 0.0:
+        return "0h"
+    h = v / 3600.0
+    if h >= 100.0:
+        return f"{h:.0f}h"
+    if h >= 10.0:
+        return f"{h:.1f}h"
+    if h >= 0.01:
+        return f"{h:.2f}h"
+    return f"{h:.3f}h"
+
+
+def _rp_fmt_gib(byte_val):
+    v = _rp_nonneg(byte_val)
+    if v is None:
+        return None
+    if v == 0.0:
+        return "0 GiB"
+    gib = v / _GIB
+    if gib >= 100.0:
+        return f"{gib:.1f} GiB"
+    if gib >= 0.01:
+        return f"{gib:.2f} GiB"
+    mib = v / _MIB
+    if mib >= 1.0:
+        return f"{mib:.1f} MiB"
+    return f"{mib:.2f} MiB"
+
+
+def _rp_fmt_gib_num(gib_val):
+    v = _rp_nonneg(gib_val)
+    if v is None:
+        return None
+    if v == 0.0:
+        return "0 GiB"
+    if v >= 100.0:
+        return f"{v:.1f} GiB"
+    if v >= 10.0:
+        return f"{v:.1f} GiB"
+    return f"{v:.2f} GiB"
+
+
+def _rp_fmt_cores(val):
+    v = _rp_nonneg(val)
+    if v is None:
+        return None
+    if v == 0.0:
+        return "0"
+    if v >= 10.0:
+        return f"{v:.1f}"
+    return f"{v:.2f}"
+
+
+def _rp_fmt_pct(val):
+    v = _rp_nonneg(val)
+    if v is None:
+        return None
+    if v == 0.0:
+        return "0%"
+    return f"{v:.1f}%"
+
+
+def _rp_bi(zh: str, en: str) -> str:
+    return esc(en) if zh == en else bi(zh, en)
+
+
+def _rp_not_recorded():
+    return f'<span class="ov-rt-na">{bi("未记录", "Not recorded")}</span>'
+
+
+def _rp_enum_bi(mapping, key, default_zh="未知", default_en="Unknown"):
+    if isinstance(key, str) and key in mapping:
+        info = mapping[key]
+        return _rp_bi(info[0], info[1])
+    if key is None or key == "":
+        return _rp_not_recorded()
+    return _rp_bi(default_zh, default_en)
+
+
+def _is_valid_resource_profile_v1(rp) -> bool:
+    if not isinstance(rp, dict):
+        return False
+    ver = rp.get("version")
+    if isinstance(ver, bool) or ver != 1:
+        return False
+    if not isinstance(rp.get("environment"), dict) or not isinstance(rp.get("summary"), dict):
+        return False
+    cutoff = rp.get("cutoff")
+    if cutoff is not None and not isinstance(cutoff, str):
+        return False
+    for list_key in ("segments", "bands", "tool_comparison", "flags"):
+        val = rp.get(list_key)
+        if val is not None and not isinstance(val, list):
+            return False
+    for dict_key in ("series", "unit_metrics"):
+        val = rp.get(dict_key)
+        if val is not None and not isinstance(val, dict):
+            return False
+    series = rp.get("series")
+    if isinstance(series, dict):
+        cols = series.get("columns")
+        rows = series.get("rows")
+        if cols is not None and not isinstance(cols, list):
+            return False
+        if rows is not None and not isinstance(rows, list):
+            return False
+    invs = rp["environment"].get("invocations")
+    if invs is not None and not isinstance(invs, list):
+        return False
+    return True
+
+
+def _rp_attempt_ordinal(attempt_id):
+    if isinstance(attempt_id, str) and attempt_id.startswith("a") and attempt_id[1:].isdigit():
+        return (0, int(attempt_id[1:]), attempt_id)
+    return (1, 0, str(attempt_id or ""))
+
+
+def _rp_collect_unit_rows(rp):
+    um = rp.get("unit_metrics")
+    if not isinstance(um, dict):
+        return []
+    rows = []
+    for unit_id, attempts in um.items():
+        if not isinstance(unit_id, str) or not isinstance(attempts, list):
+            continue
+        for rec in attempts:
+            if not isinstance(rec, dict):
+                continue
+            seg = _rp_int_nonneg(rec.get("segment"))
+            start_s = _rp_nonneg(rec.get("start_s"))
+            end_s = _rp_nonneg(rec.get("end_s"))
+            grp = _rp_str(rec.get("group")) or "other"
+            if grp not in _RP_GROUP_META:
+                grp = "other"
+            rows.append({
+                "unit_id": unit_id,
+                "attempt_id": _rp_str(rec.get("attempt_id")) or "",
+                "inv_id": _rp_str(rec.get("inv_id")) or "",
+                "segment": seg,
+                "group": grp,
+                "status": _rp_str(rec.get("status")) or "unknown",
+                "execution": _rp_str(rec.get("execution")) or "unknown",
+                "product": _rp_str(rec.get("product")) or "none",
+                "start_s": start_s,
+                "end_s": end_s,
+                "wall_s": _rp_nonneg(rec.get("wall_s")),
+                "cpu_s": _rp_nonneg(rec.get("cpu_s")),
+                "avg_cores": _rp_nonneg(rec.get("avg_cores")),
+                "peak_cores": _rp_nonneg(rec.get("peak_cores")),
+                "tree_peak_bytes": _rp_int_nonneg(rec.get("tree_peak_bytes")),
+                "single_max_rss_bytes": _rp_int_nonneg(rec.get("single_max_rss_bytes")),
+                "storage_peak_bytes": _rp_int_nonneg(rec.get("storage_peak_bytes")),
+                "scratch_peak_bytes": _rp_int_nonneg(rec.get("scratch_peak_bytes")),
+                "delivery_bytes": _rp_int_nonneg(rec.get("delivery_bytes")),
+                "rss_meter": _rp_str(rec.get("rss_meter")) or "",
+                "cpu_meter": _rp_str(rec.get("cpu_meter")) or "",
+                "quality": _rp_str(rec.get("quality")) or "unavailable",
+                "flags": _rp_known_flags(rec.get("flags")),
+            })
+    rows.sort(key=lambda r: (
+        (0, r["segment"]) if r["segment"] is not None else (1, 0),
+        (0, r["start_s"]) if r["start_s"] is not None else (1, 0.0),
+        _rp_attempt_ordinal(r["attempt_id"]),
+        r["unit_id"],
+    ))
+    return rows
+
+
+def _rp_parse_series(rp):
+    series = rp.get("series") if isinstance(rp.get("series"), dict) else {}
+    cols = series.get("columns") if isinstance(series.get("columns"), list) else [
+        "segment", "t_ms", "tree_mib", "cores", "threads", "procs", "workspace_mib", "scratch_mib"
+    ]
+    raw_rows = series.get("rows") if isinstance(series.get("rows"), list) else []
+    cidx = {name: i for i, name in enumerate(cols) if isinstance(name, str)}
+
+    def _get(row, name):
+        i = cidx.get(name)
+        if i is None or i >= len(row):
+            return None
+        return row[i]
+
+    parsed = []
+    for row in raw_rows:
+        if not isinstance(row, (list, tuple)):
+            continue
+        seg = _rp_int_nonneg(_get(row, "segment"))
+        t_ms = _rp_nonneg(_get(row, "t_ms"))
+        if seg is None or t_ms is None:
+            continue
+        tree_mib = _rp_nonneg(_get(row, "tree_mib"))
+        cores = _rp_nonneg(_get(row, "cores"))
+        threads = _rp_int_nonneg(_get(row, "threads"))
+        procs = _rp_int_nonneg(_get(row, "procs"))
+        ws_mib = _rp_nonneg(_get(row, "workspace_mib"))
+        sc_mib = _rp_nonneg(_get(row, "scratch_mib"))
+        parsed.append([
+            seg,
+            int(round(t_ms)),
+            round(tree_mib, 3) if tree_mib is not None else None,
+            round(cores, 3) if cores is not None else None,
+            threads,
+            procs,
+            round(ws_mib, 3) if ws_mib is not None else None,
+            round(sc_mib, 3) if sc_mib is not None else None,
+        ])
+    return parsed
+
+
+def _rp_svg_timeline(rp, parsed_rows, force_budget_limited=False):
+    """Zone 2: Synchronized 3-track telemetry timeline SVG (viewBox 0 0 960 356)."""
+    flags = set(_rp_known_flags(rp.get("flags")))
+    if force_budget_limited:
+        flags.add("budget_limited")
+    segs = [s for s in (rp.get("segments") or []) if isinstance(s, dict)]
+    bands = [b for b in (rp.get("bands") or []) if isinstance(b, dict)]
+    env = rp.get("environment") or {}
+    summary = rp.get("summary") or {}
+
+    non_sep = [r for r in parsed_rows if any(v is not None for v in r[2:])]
+    if "budget_limited" in flags or not non_sep:
+        if "budget_limited" in flags:
+            title = bi("摘要模式（受嵌入体积预算限制）", "Summary-only mode (size-budget limited)")
+            desc = bi(
+                f"当前运行包含大量采样或尝试记录（{len(segs)} 个分段，{len(bands)} 个阶段区间），为确保离线 HTML 体积可控已省略时间序列点，精确极值与阶段指标保留于上方 KPI 与下方明细表。",
+                f"This run exceeds the inline HTML size budget ({len(segs)} segment(s), {len(bands)} stage band(s)); time-series points are omitted while exact extrema and stage summaries remain in the KPIs and table below.",
+            )
+        else:
+            title = bi("暂无时间序列采样点", "No time-series samples recorded")
+            desc = bi(
+                "本次运行未包含可绘制的周期采样序列（例如仅采集了边界汇总或采样器不可用），已展示可用的配额、汇总 KPI 与阶段明细。",
+                "No periodic telemetry samples were recorded for this profile (e.g., summary-only or meter unavailable). Known quota, KPIs, and stage details are shown above and below.",
+            )
+        fallback_html = (
+            '<div class="ov-rt-empty-timeline" data-rt-empty-timeline="1">'
+            f'<p class="ov-rt-empty-title">{title}</p>'
+            f'<p class="ov-rt-empty-desc">{desc}</p>'
+            "</div>"
+        )
+        return fallback_html, [0.0, 1.0, 1.0, 1.0, 1.0, 1.0], []
+
+    W, H = 960, 356
+    PL, PR = 78.0, 22.0
+    PW = W - PL - PR  # 860.0
+    MEM_T, MEM_B = 34.0, 108.0
+    CPU_T, CPU_B = 139.0, 213.0
+    DSK_T, DSK_B = 244.0, 318.0
+    TH = 74.0
+
+    # Time domain across segments, bands, and series points
+    t_vals = [r[1] / 1000.0 for r in parsed_rows]
+    for s in segs:
+        for k in ("start_s", "end_s"):
+            v = _rp_nonneg(s.get(k))
+            if v is not None:
+                t_vals.append(v)
+    for b in bands:
+        for k in ("start_s", "end_s"):
+            v = _rp_nonneg(b.get(k))
+            if v is not None:
+                t_vals.append(v)
+    t_min = min(t_vals) if t_vals else 0.0
+    t_max = max(t_vals) if t_vals else 1.0
+    if t_max <= t_min:
+        t_max = t_min + 1.0
+    t_span = t_max - t_min
+
+    def tx(t_s):
+        return PL + PW * max(0.0, min(1.0, (t_s - t_min) / t_span))
+
+    # Y scales: Memory (GiB), CPU (cores), Threads (count), Storage (GiB)
+    mem_lim = _rp_nonneg(env.get("memory_limit_gib"))
+    mem_obs = [r[2] / 1024.0 for r in non_sep if r[2] is not None]
+    sum_mem_gib = (_rp_nonneg(summary.get("tree_peak_bytes")) or 0.0) / _GIB
+    max_mem_raw = max([0.0, *mem_obs, sum_mem_gib, mem_lim or 0.0])
+    y_max_mem = _rp_nice_max(max_mem_raw * 1.12 if max_mem_raw > 0 else 1.0)
+
+    req_thr = _rp_nonneg(env.get("requested_threads"))
+    eff_cpu = _rp_nonneg(env.get("effective_cpu_limit"))
+    cpu_obs = [r[3] for r in non_sep if r[3] is not None]
+    sum_peak_cores = _rp_nonneg(summary.get("peak_cores")) or 0.0
+    max_cpu_raw = max([0.0, *cpu_obs, sum_peak_cores, req_thr or 0.0, eff_cpu or 0.0])
+    y_max_cpu = _rp_nice_max(max_cpu_raw * 1.12 if max_cpu_raw > 0 else 1.0)
+
+    thr_obs = [r[4] for r in non_sep if r[4] is not None]
+    max_thr_raw = max([0, *thr_obs])
+    y_max_thr = _rp_nice_max(max_thr_raw * 1.12 if max_thr_raw > 0 else 1.0)
+
+    dsk_obs = [(r[6] + r[7]) / 1024.0 for r in non_sep if r[6] is not None and r[7] is not None]
+    sum_dsk_gib = (_rp_nonneg(summary.get("storage_peak_bytes")) or 0.0) / _GIB
+    max_dsk_raw = max([0.0, *dsk_obs, sum_dsk_gib])
+    y_max_dsk = _rp_nice_max(max_dsk_raw * 1.12 if max_dsk_raw > 0 else 1.0)
+
+    def y_mem(gib):
+        return MEM_B - TH * max(0.0, min(1.0, gib / y_max_mem))
+
+    def y_cpu(c):
+        return CPU_B - TH * max(0.0, min(1.0, c / y_max_cpu))
+
+    def y_thr(n):
+        return CPU_B - TH * max(0.0, min(1.0, n / y_max_thr))
+
+    def y_dsk(gib):
+        return DSK_B - TH * max(0.0, min(1.0, gib / y_max_dsk))
+
+    is_concat = any((s.get("axis") == "active_concatenated") for s in segs)
+
+    svg = [
+        f'<svg class="ov-svg ov-rt-timeline-svg" data-rt-svg="1" viewBox="0 0 {W} {H}" '
+        'role="img" tabindex="0" aria-label="Synchronized 3-track resource telemetry timeline">',
+        "<defs>"
+        '<pattern id="ov-rt-hatch-par" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">'
+        '<line x1="0" y1="0" x2="0" y2="6" stroke="var(--ds-4)" stroke-width="1.5" stroke-opacity=".35"/></pattern>'
+        "</defs>",
+    ]
+
+    # Stage background bands behind all 3 tracks (1 rect per band + 2 gutter masks)
+    present_groups = []
+    for b in bands:
+        bs = _rp_nonneg(b.get("start_s"))
+        be = _rp_nonneg(b.get("end_s"))
+        if bs is None or be is None or be <= bs:
+            continue
+        grp = _rp_str(b.get("group")) or "other"
+        if grp not in _RP_GROUP_META:
+            grp = "other"
+        if grp not in present_groups:
+            present_groups.append(grp)
+        col = _RP_GROUP_META[grp][2]
+        bx0, bx1 = tx(bs), tx(be)
+        bw = max(1.0, bx1 - bx0)
+        svg.append(f'<rect x="{_rp_i(bx0)}" y="34" width="{_rp_i(bw)}" height="284" fill="{col}" fill-opacity=".09"/>')
+        if grp == "parallel":
+            svg.append(f'<rect x="{_rp_i(bx0)}" y="34" width="{_rp_i(bw)}" height="284" fill="url(#ov-rt-hatch-par)"/>')
+
+    # Inter-segment gap visual markers (when multiple segments have non-contiguous bounds)
+    if len(segs) >= 2:
+        sorted_segs = sorted(
+            [s for s in segs if _rp_nonneg(s.get("start_s")) is not None and _rp_nonneg(s.get("end_s")) is not None],
+            key=lambda s: float(s["start_s"]),
+        )
+        for i in range(len(sorted_segs) - 1):
+            g0 = float(sorted_segs[i]["end_s"])
+            g1 = float(sorted_segs[i + 1]["start_s"])
+            if g1 > g0 + 1e-6:
+                gx0, gx1 = tx(g0), tx(g1)
+                svg.append(f'<rect x="{_rp_i(gx0)}" y="34" width="{_rp_i(max(2.0, gx1 - gx0))}" height="284" fill="var(--surface-subtle)" fill-opacity=".8"/>')
+
+    # Clean gutter masks between the 3 tracks + track borders
+    svg.append('<rect x="77" y="108.5" width="862" height="30" fill="var(--surface-panel)"/>')
+    svg.append('<rect x="77" y="213.5" width="862" height="30" fill="var(--surface-panel)"/>')
+    for t_top, zh_lbl, en_lbl, unit_lbl in (
+        (MEM_T, "进程树 RSS", "Tree RSS", "GiB"),
+        (CPU_T, "等效核心", "Eff. Cores", "cores"),
+        (DSK_T, "观测存储", "Storage", "GiB"),
+    ):
+        svg.append(f'<rect x="78" y="{int(t_top)}" width="860" height="74" fill="none" stroke="var(--border-subtle)" stroke-width=".8"/>')
+        svg.append(f'<text x="78" y="{int(t_top - 6)}" class="ov-rt-track-title t-zh">{esc(zh_lbl)} ({esc(unit_lbl)})</text>')
+        svg.append(f'<text x="78" y="{int(t_top - 6)}" class="ov-rt-track-title t-en">{esc(en_lbl)} ({esc(unit_lbl)})</text>')
+
+    # Horizontal gridlines & left Y ticks for all 3 tracks
+    for t_top, t_bot, ymax, fmt_fn in (
+        (MEM_T, MEM_B, y_max_mem, lambda v: f"{v:.0f}" if v >= 10 else f"{v:.1f}"),
+        (CPU_T, CPU_B, y_max_cpu, lambda v: f"{v:.0f}" if v >= 10 else f"{v:.1f}"),
+        (DSK_T, DSK_B, y_max_dsk, lambda v: f"{v:.0f}" if v >= 10 else f"{v:.1f}"),
+    ):
+        for frac in (0.0, 0.5, 1.0):
+            val = ymax * frac
+            yy = t_bot - TH * frac
+            if frac > 0:
+                svg.append(f'<line class="rt-grid" x1="78" y1="{_rp_i(yy)}" x2="938" y2="{_rp_i(yy)}"/>')
+            lbl = "0" if frac == 0 else fmt_fn(val)
+            svg.append(f'<text x="72" y="{_rp_i(yy + 3)}" text-anchor="end" class="ov-ax-txt">{esc(lbl)}</text>')
+
+    # Helper to split continuous runs per track (never across segment changes or all-null separator rows)
+    def _split_scalar_runs(col_idx, scale_div=1.0):
+        runs = []
+        cur = []
+        prev_seg = None
+        for r in parsed_rows:
+            is_sep = all(v is None for v in r[2:])
+            seg = r[0]
+            val = r[col_idx]
+            if is_sep or (prev_seg is not None and seg != prev_seg):
+                if cur:
+                    runs.append(cur)
+                    cur = []
+            prev_seg = seg
+            if is_sep:
+                continue
+            if val is None:
+                if cur:
+                    runs.append(cur)
+                    cur = []
+                continue
+            cur.append((r[1] / 1000.0, float(val) / scale_div))
+        if cur:
+            runs.append(cur)
+        return runs
+
+    # Track 1: Memory (Tree RSS line + JS-hydrated area, quota dashed line, earliest peak callout)
+    mem_runs = _split_scalar_runs(2, 1024.0)
+    for run in mem_runs:
+        if len(run) == 1:
+            px, py = tx(run[0][0]), y_mem(run[0][1])
+            svg.append(f'<circle cx="{_rp_i(px)}" cy="{_rp_i(py)}" r="2.6" fill="var(--ds-0)"/>')
+        else:
+            ipts = _rp_dedup_pts([(tx(t), y_mem(v)) for t, v in run])
+            if len(ipts) == 1:
+                svg.append(f'<circle cx="{ipts[0][0]}" cy="{ipts[0][1]}" r="2.6" fill="var(--ds-0)"/>')
+            else:
+                line_d = _rp_path_d(ipts)
+                svg.append(f'<path class="ov-rt-area is-mem" data-rt-area="1" data-base="{int(MEM_B)}" data-x0="{ipts[0][0]}"/>')
+                svg.append(f'<path class="ov-rt-line is-mem" data-rt-line="1" d="{line_d}"/>')
+
+    if mem_lim is not None and mem_lim > 0:
+        qy = y_mem(mem_lim)
+        svg.append(
+            f'<line x1="{_rp_i(PL)}" y1="{_rp_f(qy)}" x2="{_rp_i(PL + PW)}" y2="{_rp_f(qy)}" '
+            'stroke="var(--accent)" stroke-width="1.15" stroke-dasharray="5 3" data-rt-mem-quota="1"/>'
+        )
+        svg.append(
+            f'<text x="{_rp_i(PL + PW - 4)}" y="{_rp_f(max(MEM_T + 10, qy - 3))}" text-anchor="end" class="ov-rt-quota-lbl">'
+            f'Quota {esc(_rp_fmt_gib_num(mem_lim))}</text>'
+        )
+
+    # Earliest memory peak callout
+    if mem_obs:
+        best_t, best_gib = None, -1.0
+        for r in non_sep:
+            if r[2] is not None:
+                g = r[2] / 1024.0
+                if g > best_gib:
+                    best_gib = g
+                    best_t = r[1] / 1000.0
+        if best_t is not None and best_gib >= 0.0:
+            px, py = tx(best_t), y_mem(best_gib)
+            anchor = "end" if px > PL + PW * 0.78 else "start"
+            lx = px - 6 if anchor == "end" else px + 6
+            ly = max(MEM_T + 10, py - 4)
+            svg.append(f'<circle cx="{_rp_f(px)}" cy="{_rp_f(py)}" r="3.2" fill="var(--ds-0)" stroke="var(--surface-panel)" stroke-width="1.3"/>')
+            svg.append(
+                f'<text x="{_rp_f(lx)}" y="{_rp_f(ly)}" text-anchor="{anchor}" class="ov-rt-peak-lbl">'
+                f'Peak {esc(_rp_fmt_gib_num(best_gib))}</text>'
+            )
+
+    # Track 2: CPU effective cores + requested/effective quota + toggleable live OS threads
+    cpu_runs = _split_scalar_runs(3, 1.0)
+    for run in cpu_runs:
+        if len(run) == 1:
+            px, py = tx(run[0][0]), y_cpu(run[0][1])
+            svg.append(f'<circle cx="{_rp_i(px)}" cy="{_rp_i(py)}" r="2.6" fill="var(--ds-1)"/>')
+        else:
+            ipts = _rp_dedup_pts([(tx(t), y_cpu(v)) for t, v in run])
+            if len(ipts) == 1:
+                svg.append(f'<circle cx="{ipts[0][0]}" cy="{ipts[0][1]}" r="2.6" fill="var(--ds-1)"/>')
+            else:
+                line_d = _rp_path_d(ipts)
+                svg.append(f'<path class="ov-rt-area is-cpu" data-rt-area="1" data-base="{int(CPU_B)}" data-x0="{ipts[0][0]}"/>')
+                svg.append(f'<path class="ov-rt-line is-cpu" data-rt-line="1" d="{line_d}"/>')
+
+    if req_thr is not None and req_thr > 0:
+        qy = y_cpu(req_thr)
+        svg.append(
+            f'<line x1="{_rp_i(PL)}" y1="{_rp_f(qy)}" x2="{_rp_i(PL + PW)}" y2="{_rp_f(qy)}" '
+            'stroke="var(--accent)" stroke-width="1.15" stroke-dasharray="2 3" data-rt-cpu-quota="1"/>'
+        )
+        req_lbl = f"Req {int(req_thr) if req_thr.is_integer() else req_thr:.4g}C"
+        svg.append(
+            f'<text x="{_rp_i(PL + PW - 4)}" y="{_rp_f(max(CPU_T + 10, qy - 3))}" text-anchor="end" class="ov-rt-quota-lbl">{esc(req_lbl)}</text>'
+        )
+    if eff_cpu is not None and eff_cpu > 0 and (req_thr is None or abs(eff_cpu - req_thr) > 1e-6):
+        ey = y_cpu(eff_cpu)
+        svg.append(
+            f'<line x1="{_rp_i(PL)}" y1="{_rp_f(ey)}" x2="{_rp_i(PL + PW)}" y2="{_rp_f(ey)}" '
+            'stroke="var(--ds-3)" stroke-width="1" stroke-dasharray="5 2 1.5 2"/>'
+        )
+        eff_lbl = f"Eff ≤ {_rp_fmt_cores(eff_cpu)}C"
+        svg.append(
+            f'<text x="{_rp_i(PL + 6)}" y="{_rp_f(max(CPU_T + 10, ey - 3))}" text-anchor="start" class="ov-rt-quota-lbl">{esc(eff_lbl)}</text>'
+        )
+
+    # Toggleable Live OS Threads secondary count axis overlay (hidden by default; hydrated from embedded JSON when toggled)
+    thr_runs = _split_scalar_runs(4, 1.0)
+    has_threads = bool(thr_runs)
+    if has_threads:
+        svg.append('<g class="ov-rt-threads-layer" data-rt-threads-layer="1">')
+        if len(parsed_rows) <= 120:
+            for run in thr_runs:
+                if len(run) == 1:
+                    svg.append(f'<circle cx="{_rp_i(tx(run[0][0]))}" cy="{_rp_i(y_thr(run[0][1]))}" r="2" fill="var(--ds-4)"/>')
+                else:
+                    ipts = _rp_dedup_pts([(tx(t), y_thr(v)) for t, v in run])
+                    if len(ipts) == 1:
+                        svg.append(f'<circle cx="{ipts[0][0]}" cy="{ipts[0][1]}" r="2" fill="var(--ds-4)"/>')
+                    else:
+                        svg.append(f'<path class="ov-rt-thr-line" d="{_rp_path_d(ipts)}"/>')
+        else:
+            svg.append('<path class="ov-rt-thr-line" data-rt-thr-path="1"/>')
+        svg.append(f'<text x="934" y="149" text-anchor="end" class="ov-rt-thr-ax">{int(round(y_max_thr))} thr</text>')
+        svg.append('<text x="934" y="210" text-anchor="end" class="ov-rt-thr-ax">0 thr</text>')
+        svg.append("</g>")
+
+    # Track 3: Storage stacked step areas (paired complete scans ONLY; workspace then scratch; NO quota line)
+    dsk_runs = []
+    cur_dsk = []
+    prev_seg = None
+    for r in parsed_rows:
+        is_sep = all(v is None for v in r[2:])
+        seg = r[0]
+        ws, sc = r[6], r[7]
+        if is_sep or (prev_seg is not None and seg != prev_seg):
+            if cur_dsk:
+                dsk_runs.append(cur_dsk)
+                cur_dsk = []
+        prev_seg = seg
+        if is_sep:
+            continue
+        if ws is not None and sc is not None:
+            cur_dsk.append((r[1] / 1000.0, ws / 1024.0, sc / 1024.0))
+        elif (ws is None) != (sc is None):
+            # Incomplete/partial scan breaks continuous storage run
+            if cur_dsk:
+                dsk_runs.append(cur_dsk)
+                cur_dsk = []
+    if cur_dsk:
+        dsk_runs.append(cur_dsk)
+
+    for run in dsk_runs:
+        if len(run) == 1:
+            t0, ws0, sc0 = run[0]
+            px = tx(t0)
+            y_ws = y_dsk(ws0)
+            y_tot = y_dsk(ws0 + sc0)
+            svg.append(f'<circle cx="{_rp_f(px)}" cy="{_rp_f(y_ws)}" r="2.6" fill="var(--ds-2)"/>')
+            if sc0 > 0:
+                svg.append(f'<circle cx="{_rp_f(px)}" cy="{_rp_f(y_tot)}" r="2.6" fill="var(--ds-3)"/>')
+        else:
+            # Step-after workspace polygon (bottom = DSK_B, top = y_ws)
+            ws_top = []
+            tot_top = []
+            for idx, (t, ws, sc) in enumerate(run):
+                x = tx(t)
+                yw = y_dsk(ws)
+                yt = y_dsk(ws + sc)
+                if idx > 0:
+                    ws_top.append((x, ws_top[-1][1]))
+                    tot_top.append((x, tot_top[-1][1]))
+                ws_top.append((x, yw))
+                tot_top.append((x, yt))
+            ws_pts = _rp_dedup_pts(ws_top)
+            tot_pts = _rp_dedup_pts(tot_top)
+            ws_line = _rp_path_d(ws_pts)
+            tot_line = _rp_path_d(tot_pts)
+            sc_area = f"{tot_line}" + "".join(f"L{x},{y}" for x, y in reversed(ws_pts)) + "Z"
+            svg.append(f'<path class="ov-rt-area is-ws" data-rt-area="1" data-base="{int(DSK_B)}" data-x0="{ws_pts[0][0]}"/>')
+            svg.append(f'<path class="ov-rt-line is-ws" data-rt-line="1" d="{ws_line}"/>')
+            svg.append(f'<path class="ov-rt-area is-sc" d="{sc_area}"/>')
+            svg.append(f'<path class="ov-rt-line is-sc" d="{tot_line}"/>')
+            # Sparse scan markers
+            step_m = max(1, len(run) // 24)
+            for idx in range(0, len(run), step_m):
+                t, ws, sc = run[idx]
+                svg.append(f'<circle class="rt-dm" cx="{_rp_i(tx(t))}" cy="{_rp_i(y_dsk(ws + sc))}" r="2"/>')
+
+    # Shared X-axis at y=330
+    svg.append(f'<line x1="{_rp_f(PL)}" y1="330" x2="{_rp_f(PL + PW)}" y2="330" stroke="var(--border-default)" stroke-width=".9"/>')
+    for i in range(6):
+        frac = i / 5.0
+        gx = PL + PW * frac
+        tv = t_min + t_span * frac
+        anchor = "start" if i == 0 else ("end" if i == 5 else "middle")
+        svg.append(f'<line x1="{_rp_f(gx)}" y1="326" x2="{_rp_f(gx)}" y2="331" stroke="var(--border-default)" stroke-width=".9"/>')
+        lbl = "0s" if tv <= 0.0 else (_rp_fmt_dur(tv) or "0s")
+        svg.append(f'<text x="{_rp_f(gx)}" y="341" text-anchor="{anchor}" class="ov-ax-txt">{esc(lbl)}</text>')
+
+    ax_zh = "活跃运行时间（已省略调用间隔）" if is_concat else "经过时间"
+    ax_en = "Active time (inter-job gaps omitted)" if is_concat else "Elapsed time"
+    svg.append(f'<text x="{_rp_f(PL + PW / 2)}" y="353" text-anchor="middle" class="ov-leg-txt t-zh">{esc(ax_zh)}</text>')
+    svg.append(f'<text x="{_rp_f(PL + PW / 2)}" y="353" text-anchor="middle" class="ov-leg-txt t-en">{esc(ax_en)}</text>')
+
+    # Pre-rendered interactive crosshair elements (mutated by JS without createElementNS)
+    svg.append(
+        '<g class="ov-rt-xhair-g">'
+        f'<line class="ov-rt-xhair" data-rt-xhair-line="1" x1="{_rp_f(PL)}" y1="{_rp_f(MEM_T)}" x2="{_rp_f(PL)}" y2="{_rp_f(DSK_B)}" visibility="hidden"/>'
+        '<circle class="ov-rt-xpt is-mem" data-rt-xpt="mem" cx="78" cy="108" r="3.4" visibility="hidden"/>'
+        '<circle class="ov-rt-xpt is-cpu" data-rt-xpt="cpu" cx="78" cy="213" r="3.4" visibility="hidden"/>'
+        '<circle class="ov-rt-xpt is-thr" data-rt-xpt="thr" cx="78" cy="213" r="2.6" visibility="hidden"/>'
+        '<circle class="ov-rt-xpt is-dsk" data-rt-xpt="dsk" cx="78" cy="318" r="3.4" visibility="hidden"/>'
+        f'<rect class="ov-rt-hit" data-rt-hit="1" x="{_rp_f(PL)}" y="{_rp_f(MEM_T)}" width="{_rp_f(PW)}" height="{_rp_f(DSK_B - MEM_T)}" fill="transparent"/>'
+        "</g>"
+    )
+    svg.append("</svg>")
+
+    # Compact stage group legend + series key + controls
+    leg_bits = []
+    for grp in present_groups:
+        zh, en, col = _RP_GROUP_META[grp]
+        sw_cls = "ov-rt-swatch is-hatch" if grp == "parallel" else "ov-rt-swatch"
+        leg_bits.append(f'<span class="ov-rt-leg-item"><i class="{sw_cls}" style="background:{col}"></i>{bi(zh, en)}</span>')
+    leg_bits.append(f'<span class="ov-rt-leg-item"><i class="ov-rt-swatch is-solid" style="background:var(--ds-2)"></i>{bi("工作区", "Workspace")}</span>')
+    leg_bits.append(f'<span class="ov-rt-leg-item"><i class="ov-rt-swatch is-solid" style="background:var(--ds-3)"></i>{bi("临时目录", "Scratch")}</span>')
+
+    thr_btn = ""
+    if has_threads:
+        thr_btn = (
+            '<button type="button" class="ov-rt-toggle-btn" data-rt-toggle-threads="1" aria-pressed="false">'
+            + bi("叠加活跃 OS 线程数", "Overlay live OS threads")
+            + "</button>"
+        )
+
+    readout_hint = bi(
+        "悬停、触摸或聚焦图表后使用 ←/→/Home/End 查看保留观测点（不跨间隔吸附）。",
+        "Hover, touch, or focus chart and use ←/→/Home/End to inspect retained observations (no snapping across gaps).",
+    )
+    html_block = (
+        '<div class="ov-rt-tl-bar">'
+        f'<div class="ov-rt-leg">{"".join(leg_bits)}</div>'
+        f'<div class="ov-rt-tl-ctrls">{thr_btn}</div>'
+        "</div>"
+        f'<div class="ov-rt-readout" data-rt-readout="1" aria-live="polite">{readout_hint}</div>'
+        f'<div class="ov-rt-plot-wrap"><div class="ov-rt-plot-inner">{"".join(svg)}</div></div>'
+    )
+    geom = [round(t_min, 3), round(t_max, 3), round(y_max_mem, 4), round(y_max_cpu, 4), round(y_max_thr, 2), round(y_max_dsk, 4)]
+    return html_block, geom, parsed_rows
+
+
+def _rp_tool_reason(tid, rec, unit_rows):
+    """Derive concise bilingual reason when a tool comparison metric is absent."""
+    matching = [u for u in unit_rows if u["unit_id"] == tid]
+    if tid == "lgz":
+        matching = [u for u in unit_rows if u["group"] in ("alignment", "q0", "lgz")]
+    if matching:
+        statuses = {u["status"] for u in matching}
+        execs = {u["execution"] for u in matching}
+        if statuses == {"not_requested"}:
+            return ("未请求", "not requested")
+        if statuses == {"skipped"} or execs == {"not_run"}:
+            return ("已跳过", "skipped")
+        if execs == {"cache_reused"}:
+            return ("缓存复用", "cached")
+        if "failed" in statuses and "success" not in statuses:
+            return ("失败", "failed")
+    if isinstance(rec, dict):
+        q = rec.get("quality")
+        if q == "unavailable":
+            return ("未采集", "unavailable")
+    return ("未运行/未记录", "not recorded")
+
+
+def _rp_svg_tool_comparisons(rp, unit_rows):
+    """Zone 3: Dual side-by-side tool comparison SVGs (viewBox 0 0 464 276 each)."""
+    raw_tc = rp.get("tool_comparison") if isinstance(rp.get("tool_comparison"), list) else []
+    tc_map = {}
+    for row in raw_tc:
+        if isinstance(row, dict) and isinstance(row.get("id"), str):
+            tc_map[row["id"]] = row
+
+    rows = []
+    for tid, zh, en in _RP_TOOL_ROWS:
+        rec = tc_map.get(tid) or {}
+        wall_s = _rp_nonneg(rec.get("wall_s"))
+        cpu_s = _rp_nonneg(rec.get("cpu_s"))
+        rss_b = _rp_nonneg(rec.get("tree_peak_bytes"))
+        dsk_b = _rp_nonneg(rec.get("storage_peak_bytes"))
+        r_zh, r_en = _rp_tool_reason(tid, rec, unit_rows)
+        rows.append({
+            "id": tid, "zh": zh, "en": en,
+            "wall_h": wall_s / 3600.0 if wall_s is not None else None,
+            "cpu_h": cpu_s / 3600.0 if cpu_s is not None else None,
+            "wall_s": wall_s, "cpu_s": cpu_s,
+            "rss_gib": rss_b / _GIB if rss_b is not None else None,
+            "dsk_gib": dsk_b / _GIB if dsk_b is not None else None,
+            "rss_b": rss_b, "dsk_b": dsk_b,
+            "reason_zh": r_zh, "reason_en": r_en,
+        })
+
+    W, H = 464, 276
+    LX, PX, PW = 100.0, 106.0, 266.0
+    ROW_Y0, ROW_H = 30.0, 27.0
+    AX_Y = 250.0
+
+    def _build_panel(panel_id, aria_lbl, k1, k2, cls1, cls2, col1, col2, pat_id, leg1_zh, leg1_en, leg2_zh, leg2_en, unit_sfx, fmt_v):
+        vals = [r[k] for r in rows for k in (k1, k2) if r[k] is not None]
+        vmax = _rp_nice_max(max(vals) * 1.12 if vals and max(vals) > 0 else 1.0)
+        svg = [
+            f'<svg class="ov-svg ov-rt-cmp-svg" viewBox="0 0 {W} {H}" role="img" aria-label="{esc(aria_lbl)}">',
+            "<defs>"
+            f'<pattern id="{pat_id}" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">'
+            f'<rect width="5" height="5" fill="{col2}" fill-opacity=".28"/>'
+            f'<line x1="0" y1="0" x2="0" y2="5" stroke="{col2}" stroke-width="2.2"/></pattern>'
+            "</defs>",
+            f'<g transform="translate({int(PX)},14)">'
+            f'<rect x="0" y="-6.5" width="9" height="7" rx="1.5" class="{cls1}"/>'
+            f'<text x="13" y="0" class="ov-leg-txt t-zh">{esc(leg1_zh)}</text>'
+            f'<text x="13" y="0" class="ov-leg-txt t-en">{esc(leg1_en)}</text>'
+            f'<rect x="112" y="-6.5" width="9" height="7" rx="1.5" class="{cls2}"/>'
+            f'<text x="125" y="0" class="ov-leg-txt t-zh">{esc(leg2_zh)}</text>'
+            f'<text x="125" y="0" class="ov-leg-txt t-en">{esc(leg2_en)}</text>'
+            "</g>",
+        ]
+        for i in range(5):
+            frac = i / 4.0
+            gx = PX + PW * frac
+            val = vmax * frac
+            lcls = 'rt-ax' if i == 0 else 'rt-grid'
+            svg.append(f'<line class="{lcls}" x1="{_rp_i(gx)}" y1="26" x2="{_rp_i(gx)}" y2="250"/>')
+            tlbl = "0" if i == 0 else (f"{val:.0f}{unit_sfx}" if val >= 10 else f"{val:.1f}{unit_sfx}")
+            svg.append(f'<text x="{_rp_i(gx)}" y="264" text-anchor="{"start" if i == 0 else ("end" if i == 4 else "middle")}" class="ov-ax-txt">{esc(tlbl)}</text>')
+
+        for idx, r in enumerate(rows):
+            y = int(ROW_Y0 + idx * ROW_H)
+            if r["zh"] != r["en"]:
+                svg.append(f'<text x="100" y="{y + 14}" class="rt-cl t-zh">{esc(r["zh"])}</text>')
+                svg.append(f'<text x="100" y="{y + 14}" class="rt-cl t-en">{esc(r["en"])}</text>')
+            else:
+                svg.append(f'<text x="100" y="{y + 14}" class="rt-cl">{esc(r["en"])}</text>')
+
+            v1, v2 = r[k1], r[k2]
+            if v1 is None and v2 is None:
+                svg.append(f'<text x="110" y="{y + 14}" class="ov-rt-cmp-miss t-zh">— ({esc(r["reason_zh"])})</text>')
+                svg.append(f'<text x="110" y="{y + 14}" class="ov-rt-cmp-miss t-en">— ({esc(r["reason_en"])})</text>')
+                continue
+
+            if v1 is not None:
+                bw1 = 2.0 if v1 == 0.0 else max(3.0, PW * min(1.0, v1 / vmax))
+                s1 = fmt_v(v1)
+                svg.append(f'<rect x="106" y="{y + 3}" width="{_rp_f(bw1)}" height="8" rx="1.5" class="{cls1}"><title>{esc(r["en"])}: {esc(s1)}</title></rect>')
+            else:
+                s1 = "—"
+            if v2 is not None:
+                bw2 = 2.0 if v2 == 0.0 else max(3.0, PW * min(1.0, v2 / vmax))
+                s2 = fmt_v(v2)
+                svg.append(f'<rect x="106" y="{y + 12}" width="{_rp_f(bw2)}" height="8" rx="1.5" class="{cls2}"><title>{esc(r["en"])}: {esc(s2)}</title></rect>')
+            else:
+                s2 = "—"
+            svg.append(f'<text x="378" y="{y + 14}" class="ov-bar-val">{esc(s1)} / {esc(s2)}</text>')
+
+        svg.append("</svg>")
+        return "".join(svg)
+
+    def _fmt_h(v):
+        if v == 0.0:
+            return "0h"
+        return f"{v:.1f}h" if v >= 10 else (f"{v:.2f}h" if v >= 0.01 else f"{v:.3f}h")
+
+    def _fmt_g(v):
+        if v == 0.0:
+            return "0G"
+        return f"{v:.1f}G" if v >= 10 else f"{v:.2f}G"
+
+    svg_time = _build_panel(
+        "time", "Tool wall and CPU time comparison",
+        "wall_h", "cpu_h", "rt-c1", "rt-c2", "var(--ds-0)", "var(--ds-1)", "ov-rt-pat-cpu",
+        "实际耗时 (h)", "Wall (h)", "CPU 时间 (h)", "CPU (h)", "h", _fmt_h,
+    )
+    svg_res = _build_panel(
+        "res", "Tool peak RSS and observed storage comparison",
+        "rss_gib", "dsk_gib", "rt-r1", "rt-r2", "var(--ds-2)", "var(--ds-3)", "ov-rt-pat-dsk",
+        "树 RSS 峰值 (GiB)", "Peak RSS (GiB)", "观测存储峰值 (GiB)", "Peak disk (GiB)", "G", _fmt_g,
+    )
+    footnote = (
+        '<p class="ov-rt-cmp-note">'
+        + bi(
+            "注：存储峰值为各阶段运行期间观测到的绝对占用（含既有工作区），并非该工具的增量磁盘需求。",
+            "Note: Peak storage is the absolute observed workspace + scratch footprint while running (includes preexisting workspace), not incremental disk demand.",
+        )
+        + "</p>"
+    )
+    return (
+        '<div class="ov-rt-cmp-grid">'
+        f'<article class="ov-chart-card"><div class="ov-chart-head"><h4>{bi("实际耗时与 CPU 时间", "Wall and CPU time")}</h4>'
+        f'<span class="ov-chart-meta">{bi("小时 (h)", "Hours (h)")}</span></div>{svg_time}</article>'
+        f'<article class="ov-chart-card"><div class="ov-chart-head"><h4>{bi("内存与存储峰值", "Peak RSS and storage")}</h4>'
+        f'<span class="ov-chart-meta">GiB</span></div>{svg_res}{footnote}</article>'
+        "</div>"
+    )
+
+
+def _rp_legacy_manual_section(vm):
+    """Render separately-labeled legacy manual history when present."""
+    manual_batches = (vm.get("manual_summary") or {}).get("batches") or []
+    agg = {}
+    for b in manual_batches:
+        tt = b.get("tool_timing") if isinstance(b, dict) else None
+        if not isinstance(tt, dict):
+            continue
+        for tkey, rec in tt.items():
+            if not isinstance(rec, dict):
+                continue
+            sec = rec.get("elapsed_seconds")
+            rss = rec.get("peak_rss_mb")
+            if sec is None and rss is None:
+                continue
+            slot = agg.setdefault(tkey, {"elapsed_seconds": 0.0, "peak_rss_mb": None})
+            if sec is None:
+                slot["elapsed_seconds"] = None
+            elif slot["elapsed_seconds"] is not None:
+                slot["elapsed_seconds"] = round(slot["elapsed_seconds"] + float(sec), 3)
+            if rss is not None and float(rss) > 0:
+                slot["peak_rss_mb"] = max(slot["peak_rss_mb"] or 0.0, float(rss))
+    if not agg:
+        return ""
+    rows = []
+    for tkey in sorted(agg, key=lambda k: (tool_order(k), k)):
+        rec = agg[tkey]
+        tname = NAMES.get(tkey, tkey)
+        dur = _rp_fmt_dur(rec["elapsed_seconds"]) if rec["elapsed_seconds"] is not None else "—"
+        rss = _fmt_mem(rec["peak_rss_mb"])
+        rows.append(
+            f'<tr><th scope="row"><code>manual:{esc(tname)}</code></th>'
+            f'<td class="numeric">{esc(dur)}</td><td class="numeric">{esc(rss)}</td></tr>'
+        )
+    return (
+        '<details class="ov-rt-manual-hist">'
+        f'<summary>{bi("历史手动精修记录（不计入自动性能对比与 CSV）", "Legacy manual refinement history (excluded from automated comparisons & CSV)")} ({len(rows)})</summary>'
+        '<div class="ov-rt-table-scroll"><table class="project-dataset-table ov-rt-table">'
+        f'<thead><tr><th scope="col">{bi("手动工具", "Manual tool")}</th>'
+        f'<th scope="col">{bi("累计耗时", "Elapsed")}</th>'
+        f'<th scope="col">{bi("单进程峰值 RSS", "Single-proc peak RSS")}</th></tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody></table></div></details>'
+    )
+
+
+def _resource_profile_runtime_html(vm, rp):
+    """Render upgraded Layer C collapsed runtime entry bar + 4-zone interactive modal template."""
+    env = rp.get("environment") or {}
+    summary = rp.get("summary") or {}
+    cutoff = _rp_str(rp.get("cutoff")) or "pre_delivery"
+    flags = _rp_known_flags(rp.get("flags"))
+    invs = [i for i in (env.get("invocations") or []) if isinstance(i, dict)]
+    unit_rows = _rp_collect_unit_rows(rp)
+    parsed_rows = _rp_parse_series(rp)
+
+    # Summary values
+    wall_s = _rp_nonneg(summary.get("wall_s"))
+    elapsed_span_s = _rp_nonneg(summary.get("elapsed_span_s"))
+    cpu_s = _rp_nonneg(summary.get("cpu_s"))
+    avg_cores = _rp_nonneg(summary.get("avg_cores"))
+    peak_cores = _rp_nonneg(summary.get("peak_cores"))
+    cpu_util_pct = _rp_nonneg(summary.get("cpu_util_pct"))
+    tree_peak_b = _rp_int_nonneg(summary.get("tree_peak_bytes"))
+    tree_peak_pct = _rp_nonneg(summary.get("tree_peak_pct"))
+    single_max_b = _rp_int_nonneg(summary.get("single_max_rss_bytes"))
+    stor_peak_b = _rp_int_nonneg(summary.get("storage_peak_bytes"))
+    scratch_peak_b = _rp_int_nonneg(summary.get("scratch_peak_bytes"))
+    deliv_full_b = _rp_int_nonneg(summary.get("delivery_full_bytes"))
+    deliv_light_b = _rp_int_nonneg(summary.get("delivery_light_bytes"))
+    deliv_tot_b = _rp_int_nonneg(summary.get("delivery_bytes"))
+    stage_share = summary.get("stage_share_s") if isinstance(summary.get("stage_share_s"), dict) else {}
+    exp_u = _rp_int_nonneg(summary.get("expected_units"))
+    exe_u = _rp_int_nonneg(summary.get("executed_units"))
+    meas_u = _rp_int_nonneg(summary.get("measured_units"))
+    rss_cov_s = _rp_nonneg(summary.get("rss_covered_s"))
+    cpu_cov_s = _rp_nonneg(summary.get("cpu_covered_s"))
+    disk_scans = _rp_int_nonneg(summary.get("disk_scans"))
+
+    # Stage share segments (mutually exclusive active wall)
+    share_items = []
+    share_tot = 0.0
+    for grp_key, zh, en, col in _RP_GROUPS:
+        sv = _rp_nonneg(stage_share.get(grp_key))
+        if sv is not None and sv > 0.0:
+            share_items.append((grp_key, zh, en, col, sv))
+            share_tot += sv
+
+    bar_segs = []
+    for grp_key, zh, en, col, sv in share_items:
+        pct = 100.0 * sv / max(1e-9, share_tot)
+        dur = _rp_fmt_dur(sv) or "0s"
+        tip = f"{zh} / {en}: {dur} ({pct:.1f}%)"
+        bar_segs.append(f'<span class="ov-rt-seg rt-g-{grp_key}" style="width:{max(1.2, pct):.1f}%" title="{esc(tip)}"></span>')
+
+    # 4th Overview Card Body (2x2 mini KPI grid + stacked stage bar + concise legend + quota/cache footer)
+    wall_txt = _rp_fmt_dur(wall_s)
+    cpu_txt = _rp_fmt_cpuh(cpu_s)
+    avg_c_txt = _rp_fmt_cores(avg_cores)
+    rss_txt = _rp_fmt_gib(tree_peak_b)
+    single_txt = _rp_fmt_gib(single_max_b)
+    stor_txt = _rp_fmt_gib(stor_peak_b)
+
+    if rss_txt is not None:
+        rss_tile_lbl = bi("峰值树内存", "Peak RSS")
+        rss_tile_val = esc(rss_txt)
+        rss_tile_cls = " is-ok"
+    elif single_txt is not None:
+        rss_tile_lbl = bi("单进程峰值", "Single-proc RSS")
+        rss_tile_val = esc(single_txt)
+        rss_tile_cls = ""
+    else:
+        rss_tile_lbl = bi("峰值树内存", "Peak RSS")
+        rss_tile_val = "—"
+        rss_tile_cls = ""
+
+    cpu_tile_parts = []
+    if cpu_txt is not None:
+        cpu_tile_parts.append(cpu_txt)
+    if avg_c_txt is not None:
+        cpu_tile_parts.append(f"{avg_c_txt}C")
+    cpu_tile_val = esc(" · ".join(cpu_tile_parts)) if cpu_tile_parts else "—"
+
+    mini_grid = (
+        '<span class="ov-rt-mini-grid">'
+        f'<span class="ov-rt-mini-tile"><small>{bi("墙钟", "Wall")}</small><b>{esc(wall_txt) if wall_txt is not None else "—"}</b></span>'
+        f'<span class="ov-rt-mini-tile"><small>{rss_tile_lbl}</small><b class="{rss_tile_cls.strip()}">{rss_tile_val}</b></span>'
+        f'<span class="ov-rt-mini-tile"><small>{bi("核时 / 有效核", "CPU-h / Cores")}</small><b>{cpu_tile_val}</b></span>'
+        f'<span class="ov-rt-mini-tile"><small>{bi("峰值存储", "Peak Storage")}</small><b>{esc(stor_txt) if stor_txt is not None else "—"}</b></span>'
+        "</span>"
+    )
+
+    top_card_stages = sorted(share_items, key=lambda x: -x[4])[:4]
+    card_leg_bits = [
+        f'<span class="ov-rt-item"><i class="rt-d rt-g-{grp_key}"></i>{_rp_bi(zh, en)} <b>{esc(_rp_fmt_dur(sv) or "0s")}</b></span>'
+        for grp_key, zh, en, _, sv in top_card_stages
+    ]
+    stage_block = ""
+    if bar_segs:
+        stage_block = (
+            '<span class="ov-rt-card-stage">'
+            f'<span class="ov-rt-track" aria-hidden="true">{"".join(bar_segs)}</span>'
+            f'<span class="ov-rt-card-leg">{"".join(card_leg_bits)}</span>'
+            "</span>"
+        )
+
+    foot_bits = []
+    req_t_f = _rp_int_nonneg(env.get("requested_threads"))
+    mem_l_f = _rp_nonneg(env.get("memory_limit_gib"))
+    if req_t_f is not None or mem_l_f is not None:
+        qp = []
+        if req_t_f is not None:
+            qp.append(f"{req_t_f}C")
+        if mem_l_f is not None:
+            qp.append(_rp_fmt_gib_num(mem_l_f))
+        foot_bits.append(esc(" / ".join(qp)))
+    rc_f = _rp_str(env.get("run_class"))
+    if rc_f in _RP_RUN_CLASS_LABELS:
+        foot_bits.append(bi(_RP_RUN_CLASS_LABELS[rc_f][0], _RP_RUN_CLASS_LABELS[rc_f][1]))
+    cs_f = _rp_str(env.get("cache_scope"))
+    if cs_f in _RP_CACHE_SCOPE_LABELS:
+        foot_bits.append(bi(_RP_CACHE_SCOPE_LABELS[cs_f][0], _RP_CACHE_SCOPE_LABELS[cs_f][1]))
+    foot_html = f'<span class="ov-rt-card-foot">{" · ".join(foot_bits)}</span>' if foot_bits else ""
+
+    bar_html = (
+        '<button type="button" class="ov-runtime-bar ov-rt-card-btn is-profile-v1" data-story-open="ov-runtime-modal" '
+        'title="点击查看运行耗时、资源曲线、工具对比与阶段明细 / Click for runtime, telemetry timeline, tool comparison &amp; stage details">'
+        + mini_grid
+        + stage_block
+        + foot_html
+        + "</button>"
+    )
+
+    # Zone 1A: Identity Banner
+    cut_info = _RP_CUTOFF_LABELS.get(cutoff, (cutoff, cutoff, "tone-neutral"))
+    badges = [f'<span class="badge {cut_info[2]}">{bi(cut_info[0], cut_info[1])}</span>']
+    rc = _rp_str(env.get("run_class"))
+    if rc in _RP_RUN_CLASS_LABELS:
+        badges.append(f'<span class="badge tone-neutral">{bi(_RP_RUN_CLASS_LABELS[rc][0], _RP_RUN_CLASS_LABELS[rc][1])}</span>')
+    cs = _rp_str(env.get("cache_scope"))
+    if cs in _RP_CACHE_SCOPE_LABELS:
+        badges.append(f'<span class="badge tone-neutral">{bi(_RP_CACHE_SCOPE_LABELS[cs][0], _RP_CACHE_SCOPE_LABELS[cs][1])}</span>')
+    for fcode in flags:
+        if fcode == "pre_delivery" and cutoff == "pre_delivery":
+            continue
+        fzh, fen, ftone = _RP_KNOWN_FLAGS[fcode]
+        badges.append(f'<span class="badge {ftone}" data-rt-flag="{esc(fcode)}">{bi(fzh, fen)}</span>')
+
+    req_t = _rp_int_nonneg(env.get("requested_threads"))
+    eff_c = _rp_nonneg(env.get("effective_cpu_limit"))
+    mem_l = _rp_nonneg(env.get("memory_limit_gib"))
+    decl_m = _rp_int_nonneg(env.get("declared_memory_bytes"))
+    enf_m = _rp_int_nonneg(env.get("enforced_memory_bytes"))
+    qsrc = _rp_str(env.get("quota_source"))
+    arch = _rp_str(env.get("architecture"))
+    plat = _rp_str(env.get("platform"))
+    multi_inv = len(invs) >= 2
+    has_hetero_cpu = multi_inv and req_t is None and any(_rp_int_nonneg(i.get("requested_threads")) is not None for i in invs)
+    has_hetero_mem = multi_inv and mem_l is None and any(_rp_nonneg(i.get("memory_limit_gib")) is not None for i in invs)
+
+    if req_t is not None or eff_c is not None:
+        cpu_grant_parts = []
+        if req_t is not None:
+            cpu_grant_parts.append(bi(f"请求 {req_t} 核", f"{req_t} req cores"))
+        if eff_c is not None:
+            cpu_grant_parts.append(bi(f"有效上限 {_rp_fmt_cores(eff_c)} 核", f"eff ceiling {_rp_fmt_cores(eff_c)}"))
+        cpu_grant_val = " × ".join(cpu_grant_parts)
+    elif has_hetero_cpu:
+        cpu_grant_val = bi("多次调用配额不同（见下方展开）", "Varies by invocation (see below)")
+    else:
+        cpu_grant_val = _rp_not_recorded()
+
+    if mem_l is not None:
+        mem_cap_val = f"<b>{esc(_rp_fmt_gib_num(mem_l))}</b>"
+        if qsrc in _RP_QUOTA_SOURCE_LABELS:
+            mem_cap_val += f' <span class="ov-rt-sub">({bi(_RP_QUOTA_SOURCE_LABELS[qsrc][0], _RP_QUOTA_SOURCE_LABELS[qsrc][1])})</span>'
+        if decl_m is not None and enf_m is not None and decl_m != enf_m:
+            mem_cap_val += f' <span class="ov-rt-sub">[{bi("声明", "decl")} {esc(_rp_fmt_gib(decl_m))} / {bi("强限", "enf")} {esc(_rp_fmt_gib(enf_m))}]</span>'
+    elif has_hetero_mem:
+        mem_cap_val = bi("多次调用上限不同（见下方展开）", "Varies by invocation (see below)")
+    else:
+        mem_cap_val = _rp_not_recorded()
+
+    plat_parts = [p for p in (arch, plat) if p]
+    plat_val = esc(" · ".join(plat_parts)) if plat_parts else _rp_not_recorded()
+
+    meters_val = (
+        f'RSS: {_rp_enum_bi(_RP_RSS_METER_LABELS, env.get("rss_meter"))} · '
+        f'CPU: {_rp_enum_bi(_RP_CPU_METER_LABELS, env.get("cpu_meter"))} · '
+        f'{bi("存储", "Disk")}: {_rp_enum_bi(_RP_STORAGE_BASIS_LABELS, env.get("storage_basis"))}'
+    )
+
+    inv_disclosure = ""
+    if len(invs) >= 2 or "quota_mismatch" in flags:
+        irows = []
+        for inv in invs:
+            iid = _rp_str(inv.get("id")) or "—"
+            ientry = _rp_enum_bi(_RP_ENTRY_LABELS, inv.get("entry"))
+            irt = _rp_int_nonneg(inv.get("requested_threads"))
+            iec = _rp_nonneg(inv.get("effective_cpu_limit"))
+            iml = _rp_nonneg(inv.get("memory_limit_gib"))
+            iqs = _rp_str(inv.get("quota_source"))
+            cpu_cell = f"{irt}C" if irt is not None else "—"
+            if iec is not None:
+                cpu_cell += f" (≤{_rp_fmt_cores(iec)})"
+            mem_cell = _rp_fmt_gib_num(iml) if iml is not None else "—"
+            if iqs in _RP_QUOTA_SOURCE_LABELS and iml is not None:
+                mem_cell += f" ({_RP_QUOTA_SOURCE_LABELS[iqs][1]})"
+            irows.append(
+                f'<tr><th scope="row"><code>{esc(iid)}</code></th>'
+                f'<td>{ientry}</td>'
+                f'<td class="numeric">{esc(cpu_cell)}</td>'
+                f'<td class="numeric">{esc(mem_cell)}</td>'
+                f'<td>{_rp_enum_bi(_RP_CPU_METER_LABELS, inv.get("cpu_meter"))}</td>'
+                f'<td>{_rp_enum_bi(_RP_RSS_METER_LABELS, inv.get("rss_meter"))}</td>'
+                f'<td>{_rp_enum_bi(_RP_RUN_CLASS_LABELS, inv.get("run_class"))}</td></tr>'
+            )
+        if irows:
+            inv_disclosure = (
+                '<details class="ov-rt-inv-details">'
+                f'<summary>{bi(f"各调用配额与计量明细（{len(irows)} 次调用）", f"Per-invocation grants & meters ({len(irows)} invocations)")}</summary>'
+                '<div class="ov-rt-table-scroll"><table class="project-dataset-table ov-rt-table">'
+                f'<thead><tr><th scope="col">{bi("调用", "Inv")}</th>'
+                f'<th scope="col">{bi("入口", "Entry")}</th>'
+                f'<th scope="col">{bi("CPU 配额", "CPU grant")}</th>'
+                f'<th scope="col">{bi("内存上限", "Mem cap")}</th>'
+                f'<th scope="col">{bi("CPU 计量", "CPU meter")}</th>'
+                f'<th scope="col">{bi("RSS 计量", "RSS meter")}</th>'
+                f'<th scope="col">{bi("运行类型", "Run class")}</th></tr></thead>'
+                f'<tbody>{"".join(irows)}</tbody></table></div></details>'
+            )
+
+    banner_html = (
+        '<section class="ov-rt-banner" aria-label="Quota and measurement scope">'
+        '<div class="ov-rt-banner-top">'
+        f'<h4>{bi("运行配额与采样范围", "Quota & measurement scope")}</h4>'
+        f'<div class="ov-rt-badges">{"".join(badges)}</div>'
+        "</div>"
+        '<dl class="ov-rt-meta-grid">'
+        f'<div><dt>{bi("CPU 配额", "CPU grant")}</dt><dd>{cpu_grant_val}</dd></div>'
+        f'<div><dt>{bi("内存上限", "Memory cap")}</dt><dd>{mem_cap_val}</dd></div>'
+        f'<div><dt>{bi("架构 / 平台", "Arch / Platform")}</dt><dd>{plat_val}</dd></div>'
+        f'<div><dt>{bi("计量与口径", "Meters & basis")}</dt><dd>{meters_val}</dd></div>'
+        "</dl>"
+        f"{inv_disclosure}"
+        "</section>"
+    )
+
+    # Zone 1B: 3x2 KPI Grid
+    # 1) Wall time (+ CPU-hours & elapsed span)
+    k1_val = esc(wall_txt) if wall_txt is not None else _rp_not_recorded()
+    k1_subs = []
+    if cpu_txt is not None:
+        k1_subs.append(f'{bi("累计 CPU", "Total CPU")}: <b>{esc(cpu_txt)}</b>')
+    else:
+        k1_subs.append(f'{bi("累计 CPU", "Total CPU")}: {_rp_not_recorded()}')
+    if elapsed_span_s is not None and (wall_s is None or abs(elapsed_span_s - wall_s) >= 1.0):
+        k1_subs.append(f'{bi("总跨度", "Elapsed span")}: <b>{esc(_rp_fmt_dur(elapsed_span_s))}</b>')
+
+    # 2) Peak concurrent tree RSS (+% quota, single-proc wait4 max distinctly labeled)
+    k2_val = esc(rss_txt) if rss_txt is not None else _rp_not_recorded()
+    k2_subs = []
+    if tree_peak_pct is not None:
+        k2_subs.append(f'{bi("占配额", "of quota")}: <b>{esc(_rp_fmt_pct(tree_peak_pct))}</b>')
+    if single_txt is not None:
+        k2_subs.append(f'{bi("单进程 wait4 峰值", "Single-proc wait4 max")}: <b>{esc(single_txt)}</b>')
+    if rss_cov_s is not None and wall_s is not None and wall_s > 0 and rss_cov_s + 1.0 < wall_s:
+        k2_subs.append(f'{bi("已覆盖", "Observed")}: {esc(_rp_fmt_dur(rss_cov_s))}')
+
+    # 3) Effective cores (avg, peak, % requested)
+    avg_c_txt = _rp_fmt_cores(avg_cores)
+    peak_c_txt = _rp_fmt_cores(peak_cores)
+    k3_val = (f'{esc(avg_c_txt)} <small>{bi("均核", "avg")}</small>') if avg_c_txt is not None else _rp_not_recorded()
+    k3_subs = []
+    if peak_c_txt is not None:
+        k3_subs.append(f'{bi("峰值", "Peak")}: <b>{esc(peak_c_txt)}</b>')
+    if cpu_util_pct is not None:
+        k3_subs.append(f'{bi("占请求核心", "of requested")}: <b>{esc(_rp_fmt_pct(cpu_util_pct))}</b>')
+    if cpu_cov_s is not None and wall_s is not None and wall_s > 0 and cpu_cov_s + 1.0 < wall_s:
+        k3_subs.append(f'{bi("已覆盖", "Observed")}: {esc(_rp_fmt_dur(cpu_cov_s))}')
+
+    # 4) Observed peak storage (+ scratch peak, final full/light delivery or pre-delivery note)
+    k4_val = esc(stor_txt) if stor_txt is not None else _rp_not_recorded()
+    k4_subs = []
+    scr_txt = _rp_fmt_gib(scratch_peak_b)
+    if scr_txt is not None:
+        k4_subs.append(f'{bi("临时峰值", "Scratch peak")}: <b>{esc(scr_txt)}</b>')
+    if deliv_full_b is not None or deliv_light_b is not None or deliv_tot_b is not None:
+        d_parts = []
+        if deliv_full_b is not None:
+            d_parts.append(f'{bi("完整包", "Full")} <b>{esc(_rp_fmt_gib(deliv_full_b))}</b>')
+        if deliv_light_b is not None:
+            d_parts.append(f'{bi("轻量包", "Light")} <b>{esc(_rp_fmt_gib(deliv_light_b))}</b>')
+        if not d_parts and deliv_tot_b is not None:
+            d_parts.append(f'{bi("交付包", "Delivery")} <b>{esc(_rp_fmt_gib(deliv_tot_b))}</b>')
+        k4_subs.append(" · ".join(d_parts))
+    elif cutoff == "pre_delivery":
+        k4_subs.append(bi("交付前快照（最终交付包大小待独立报告）", "Pre-delivery snapshot (final sizes unavailable)"))
+    if disk_scans is not None:
+        k4_subs.append(bi(f"完整扫描 {disk_scans} 次", f"{disk_scans} complete scans"))
+
+    # 5) Stage share (mutually exclusive active wall stacked bar)
+    if share_items:
+        top_shares = sorted(share_items, key=lambda x: -x[4])[:3]
+        k5_bar = f'<div class="ov-rt-kpi-bar" aria-hidden="true">{"".join(bar_segs)}</div>'
+        k5_subs = [
+            f'<span><i class="rt-d rt-g-{grp_key}"></i>{_rp_bi(zh, en)} <b>{esc(_rp_fmt_dur(sv))}</b> ({100.0 * sv / share_tot:.0f}%)</span>'
+            for grp_key, zh, en, _, sv in top_shares
+        ]
+        k5_val = k5_bar
+    else:
+        k5_val = _rp_not_recorded()
+        k5_subs = [bi("互斥活跃阶段耗时", "Mutually exclusive active wall")]
+
+    # 6) Pipeline coverage (measured / executed / requested + skips)
+    def _cnt_str(v):
+        return str(v) if v is not None else "—"
+
+    k6_val = f"{_cnt_str(meas_u)} / {_cnt_str(exe_u)} / {_cnt_str(exp_u)}"
+    n_skip = sum(1 for u in unit_rows if u["status"] in ("skipped", "not_requested") or u["execution"] == "not_run")
+    n_cached = sum(1 for u in unit_rows if u["execution"] == "cache_reused")
+    n_fail = sum(1 for u in unit_rows if u["status"] in ("failed", "interrupted"))
+    k6_subs = [bi("已测 / 已执行 / 已请求单元", "Measured / executed / requested")]
+    extra_cov = []
+    if n_skip:
+        extra_cov.append(bi(f"跳过 {n_skip}", f"{n_skip} skipped"))
+    if n_cached:
+        extra_cov.append(bi(f"复用 {n_cached}", f"{n_cached} cached"))
+    if n_fail:
+        extra_cov.append(bi(f"失败/中断 {n_fail}", f"{n_fail} failed"))
+    if extra_cov:
+        k6_subs.append(" · ".join(extra_cov))
+
+    def _kpi_card(title_zh, title_en, val_html, subs):
+        sub_html = "".join(f'<div class="ov-rt-kpi-sub">{s}</div>' for s in subs)
+        return (
+            '<article class="ov-rt-kpi">'
+            f'<div class="ov-rt-kpi-lbl">{_rp_bi(title_zh, title_en)}</div>'
+            f'<div class="ov-rt-kpi-val">{val_html}</div>'
+            f'{sub_html}'
+            "</article>"
+        )
+
+    kpi_grid_html = (
+        '<div class="ov-rt-kpi-grid">'
+        + _kpi_card("实际运行时间", "Wall time", k1_val, k1_subs)
+        + _kpi_card("并发进程树 RSS 峰值", "Peak concurrent tree RSS", k2_val, k2_subs)
+        + _kpi_card("等效核心", "Effective cores", k3_val, k3_subs)
+        + _kpi_card("观测存储峰值", "Observed peak storage", k4_val, k4_subs)
+        + _kpi_card("阶段时间占比", "Stage share", k5_val, k5_subs)
+        + _kpi_card("流程覆盖", "Pipeline coverage", k6_val, k6_subs)
+        + "</div>"
+    )
+
+    # Zone 3: Dual side-by-side tool comparison SVGs
+    cmp_html = _rp_svg_tool_comparisons(rp, unit_rows)
+
+    # Zone 4: Filterable Stage & Tool Detail Table + Pure-Client CSV Export
+    pills_html = "".join(
+        f'<button type="button" class="ov-rt-pill" data-rt-filter="{key}" aria-pressed="{"true" if key == "all" else "false"}">{bi(zh, en)}</button>'
+        for key, zh, en in _RP_FILTER_PILLS
+    )
+    csv_disabled = ("budget_limited" in flags and not unit_rows)
+    csv_btn = (
+        '<button type="button" class="ov-rt-csv-btn" data-rt-csv="1"'
+        + (' disabled title="Summary-only mode: attempt rows not embedded / 摘要模式未嵌入明细行"' if csv_disabled else "")
+        + f'>{bi("导出筛选结果 CSV", "Export filtered CSV")}</button>'
+    )
+
+    trows = []
+    for u in unit_rows:
+        g_zh, g_en, g_col = _RP_GROUP_META.get(u["group"], ("其他", "Other", "var(--text-muted)"))
+        st_zh, st_en, st_cls = _RP_STATUS_LABELS.get(u["status"], (u["status"], u["status"], "tone-neutral"))
+        ex_zh, ex_en = _RP_EXEC_LABELS.get(u["execution"], (u["execution"], u["execution"]))
+        pr_zh, pr_en = _RP_PRODUCT_LABELS.get(u["product"], (u["product"], u["product"]))
+        q_zh, q_en, q_cls = _RP_QUALITY_LABELS.get(u["quality"], (u["quality"], u["quality"], "tone-neutral"))
+
+        w_txt = _rp_fmt_dur(u["wall_s"])
+        c_txt = _rp_fmt_hours_short(u["cpu_s"])
+        ac_txt = _rp_fmt_cores(u["avg_cores"])
+        pc_txt = _rp_fmt_cores(u["peak_cores"])
+        cores_cell = f"{ac_txt if ac_txt is not None else '—'} / {pc_txt if pc_txt is not None else '—'}"
+        trss_txt = _rp_fmt_gib(u["tree_peak_bytes"])
+        srss_txt = _rp_fmt_gib(u["single_max_rss_bytes"])
+        dsk_txt = _rp_fmt_gib(u["storage_peak_bytes"])
+        scr_txt = _rp_fmt_gib(u["scratch_peak_bytes"])
+        dsk_cell = f"{dsk_txt if dsk_txt is not None else '—'} / {scr_txt if scr_txt is not None else '—'}"
+
+        u_flags_html = "".join(
+            f'<span class="badge {_RP_KNOWN_FLAGS[fc][2]}">{bi(_RP_KNOWN_FLAGS[fc][0], _RP_KNOWN_FLAGS[fc][1])}</span>'
+            for fc in u["flags"]
+        )
+        prod_bit = f' <small>{_rp_bi(pr_zh, pr_en)}</small>' if u["product"] == "superseded" else ""
+        att_meta = " · ".join(x for x in (u["attempt_id"], u["inv_id"]) if x)
+        att_sub = f'<div>{esc(att_meta)}</div>' if att_meta else ""
+
+        trows.append(
+            f'<tr data-rt-group="{esc(u["group"])}">'
+            f'<th scope="row"><code>{esc(u["unit_id"])}</code>{att_sub}</th>'
+            f'<td><i class="rt-d rt-g-{esc(u["group"])}"></i>{_rp_bi(g_zh, g_en)}</td>'
+            f'<td><span class="badge {st_cls}">{_rp_bi(st_zh, st_en)}</span> <small>{_rp_bi(ex_zh, ex_en)}</small>{prod_bit}</td>'
+            f'<td>{esc(w_txt) if w_txt is not None else "—"}</td>'
+            f'<td>{esc(c_txt) if c_txt is not None else "—"}</td>'
+            f'<td>{esc(cores_cell)}</td>'
+            f'<td>{esc(trss_txt) if trss_txt is not None else "—"}</td>'
+            f'<td>{esc(srss_txt) if srss_txt is not None else "—"}</td>'
+            f'<td>{esc(dsk_cell)}</td>'
+            f'<td><span class="badge {q_cls}">{_rp_bi(q_zh, q_en)}</span>{(" " + u_flags_html) if u_flags_html else ""}</td>'
+            "</tr>"
+        )
+
+    if trows:
+        tbody_html = "".join(trows)
+    else:
+        tbody_html = f'<tr><td colspan="10" class="muted">{bi("暂无阶段明细记录。", "No stage unit records available.")}</td></tr>'
+
+    table_zone_html = (
+        '<section class="ov-rt-section">'
+        '<div class="ov-rt-sec-head">'
+        f'<h4>{bi("阶段明细", "Stage details")} <span class="ov-rt-count" data-rt-count="1">({len(unit_rows)})</span></h4>'
+        f'<div class="ov-rt-sec-actions">{csv_btn}</div>'
+        "</div>"
+        f'<div class="ov-rt-filters" role="group" aria-label="Stage group filter">{pills_html}</div>'
+        '<div class="ov-rt-table-scroll">'
+        '<table class="project-dataset-table ov-rt-table ov-rt-table-v1">'
+        "<thead><tr>"
+        f'<th scope="col">{bi("单元 / 尝试", "Unit / Attempt")}</th>'
+        f'<th scope="col">{bi("阶段", "Stage")}</th>'
+        f'<th scope="col">{bi("状态 / 方式", "Status / Mode")}</th>'
+        f'<th scope="col">{bi("实际耗时", "Wall")}</th>'
+        f'<th scope="col">{bi("CPU", "CPU-h")}</th>'
+        f'<th scope="col">{bi("均/峰核心", "Avg/Peak Cores")}</th>'
+        f'<th scope="col">{bi("树 RSS 峰值", "Peak Tree RSS")}</th>'
+        f'<th scope="col">{bi("单进程峰值", "Single-Proc Max")}</th>'
+        f'<th scope="col">{bi("存储 / 临时峰值", "Peak / Scratch Disk")}</th>'
+        f'<th scope="col">{bi("质量 / 标记", "Quality / Flags")}</th>'
+        f'</tr></thead><tbody>{tbody_html}</tbody></table></div>'
+        + _rp_legacy_manual_section(vm)
+        + "</section>"
+    )
+
+    # Compact public JSON embedded once for crosshair + CSV export
+    inv_compact = {}
+    for inv in invs:
+        iid = _rp_str(inv.get("id"))
+        if iid:
+            inv_compact[iid] = [
+                _rp_str(inv.get("started_utc")),
+                _rp_int_nonneg(inv.get("requested_threads")),
+                _rp_nonneg(inv.get("memory_limit_gib")),
+                _rp_str(inv.get("storage_basis")),
+            ]
+
+    segs_compact = [
+        [
+            _rp_int_nonneg(s.get("id")) if _rp_int_nonneg(s.get("id")) is not None else idx,
+            _rp_str(s.get("inv_id")) or "",
+            _rp_nonneg(s.get("start_s")),
+            _rp_nonneg(s.get("end_s")),
+            _rp_str(s.get("axis")) or "elapsed",
+            _rp_str(s.get("quality")) or "unavailable",
+        ]
+        for idx, s in enumerate(rp.get("segments") or [])
+        if isinstance(s, dict)
+    ]
+    bands_compact = [
+        [
+            _rp_int_nonneg(b.get("segment")) or 0,
+            _rp_nonneg(b.get("start_s")),
+            _rp_nonneg(b.get("end_s")),
+            _rp_str(b.get("group")) or "other",
+            _rp_str(b.get("unit_id")),
+        ]
+        for b in (rp.get("bands") or [])
+        if isinstance(b, dict)
+    ]
+    env_cm = _rp_str(env.get("cpu_meter")) or ""
+    env_rm = _rp_str(env.get("rss_meter")) or ""
+    units_compact = [
+        [
+            u["inv_id"],
+            u["attempt_id"],
+            u["unit_id"],
+            u["group"],
+            u["status"],
+            u["execution"],
+            u["product"],
+            u["start_s"],
+            u["end_s"],
+            u["wall_s"],
+            u["cpu_s"],
+            u["avg_cores"],
+            u["peak_cores"],
+            u["tree_peak_bytes"],
+            u["single_max_rss_bytes"],
+            u["storage_peak_bytes"],
+            u["scratch_peak_bytes"],
+            u["delivery_bytes"],
+            None if (env_cm and u["cpu_meter"] == env_cm) else u["cpu_meter"],
+            None if (env_rm and u["rss_meter"] == env_rm) else u["rss_meter"],
+            u["quality"],
+            "|".join(u["flags"]),
+        ]
+        for u in unit_rows
+    ]
+
+    def _assemble_modal(force_budget_limited=False):
+        tl_html, geom, rows_out = _rp_svg_timeline(rp, parsed_rows, force_budget_limited=force_budget_limited)
+        payload = {
+            "v": 1,
+            "env": {
+                "rt": _rp_int_nonneg(env.get("requested_threads")),
+                "ml": _rp_nonneg(env.get("memory_limit_gib")),
+                "sb": _rp_str(env.get("storage_basis")),
+                "cm": env_cm,
+                "rm": env_rm,
+            },
+            "invs": inv_compact,
+            "segs": segs_compact,
+            "bands": bands_compact,
+            "geom": geom,
+            "rows": [_rp_compact_row(r) for r in rows_out],
+            "units": units_compact,
+        }
+        json_str = _safe_json_for_script(payload)
+        tl_section = (
+            '<section class="ov-rt-section">'
+            '<div class="ov-rt-sec-head">'
+            f'<h4>{bi("同步三轨资源时间轴", "Synchronized 3-Track Resource Timeline")}</h4>'
+            "</div>"
+            f"{tl_html}"
+            "</section>"
+        )
+        cmp_section = (
+            '<section class="ov-rt-section">'
+            '<div class="ov-rt-sec-head">'
+            f'<h4>{bi("工具耗时与资源对比", "Tool Runtime & Resource Comparison")}</h4>'
+            "</div>"
+            f"{cmp_html}"
+            "</section>"
+        )
+        return (
+            '<template id="ov-runtime-modal" data-title-zh="运行耗时与资源详情" data-title-en="Runtime &amp; Resource Details">'
+            '<div class="ov-rt-profile" data-rt-profile="1">'
+            + banner_html
+            + kpi_grid_html
+            + tl_section
+            + cmp_section
+            + table_zone_html
+            + f'<script type="application/json" data-rt-json="1">{json_str}</script>'
+            + "</div></template>"
+        )
+
+    modal_html = _assemble_modal(force_budget_limited=False)
+    if len((bar_html + modal_html).encode("utf-8")) > _RP_BUDGET_BYTES and parsed_rows:
+        modal_html = _assemble_modal(force_budget_limited=True)
+    return bar_html + modal_html
+
+
 def _runtime_bar_html(vm):
     """Compact 1-row clickable runtime bar + modal template with per-tool auto/manual breakdown."""
     lgz = vm.get("lgz_summary") or {}
     timing = lgz.get("timing") or {}
+    rp = timing.get("resource_profile")
+    if _is_valid_resource_profile_v1(rp):
+        return _resource_profile_runtime_html(vm, rp)
     raw_units = timing.get("units") or []
     units = _expand_refinement_units(vm, raw_units)
     if not units:
@@ -1519,24 +3154,89 @@ def _runtime_bar_html(vm):
         segs.append(f'<span class="ov-rt-seg" style="width:{max(1.2, pct):.3f}%;background:{col}" title="{esc(tip)}"></span>')
         legs.append(f'<span class="ov-rt-item"><i class="ov-rt-dot" style="background:{col}"></i>{bi(zh, en)} <b>{esc(dur)}</b></span>')
 
-    mem_bit = f'<span class="ov-rt-mem">{bi("峰值内存", "Peak")} <b>{esc(_fmt_mem(max_rss))}</b></span>' if max_rss else ""
     modal = _runtime_modal_html(units, buckets, total, wall_span, max_rss)
     skipped = [u for u in units if u.get("execution") == "not_run"]
-    role = ""
+    role_html = ""
     if skipped:
         cfg = vm.get("backbone_entry", {})
-        role = bi("初始骨架", "Input backbone") + " · " + (bi("外部比较参考", "External comparison reference") if cfg.get("reference_mode")=="external" else bi("自身骨架坐标", "Initial backbone comparison"))
+        role = bi("初始骨架", "Input backbone") + " · " + (bi("外部比较参考", "External comparison reference") if cfg.get("reference_mode") == "external" else bi("自身骨架坐标", "Initial backbone comparison"))
         role += " · " + bi("未运行", "Not run") + f": {len(skipped)}"
+        role_html = f'<span class="ov-rt-card-foot">{role}</span>'
+
+    n_comp = sum(1 for u in units if u.get("execution") == "computed")
+    n_cache = sum(1 for u in units if u.get("execution") == "cache_reused")
+    time_lbl = bi("墙钟 / 累计", "Wall / Total") if (wall_span is not None and wall_span > 0) else bi("累计耗时", "Runtime")
+    time_val = f"{_fmt_dur(wall_span)} / {_fmt_dur(total)}" if (wall_span is not None and wall_span > 0 and abs(wall_span - total) >= 1.0) else _fmt_dur(total)
+    units_val = bi(f"{len(units)}（算 {n_comp} · 复 {n_cache}）", f"{len(units)} ({n_comp} run · {n_cache} cache)")
+    mem_val = esc(_fmt_mem(max_rss)) if max_rss else bi("未采集", "N/A")
+    mem_cls = "is-ok" if max_rss else ""
+
+    mini_legacy = (
+        '<span class="ov-rt-mini-grid is-legacy">'
+        f'<span class="ov-rt-mini-tile"><small>{time_lbl}</small><b>{esc(time_val)}</b></span>'
+        f'<span class="ov-rt-mini-tile"><small>{bi("执行单元", "Units")}</small><b>{units_val}</b></span>'
+        f'<span class="ov-rt-mini-tile"><small>{bi("峰值内存", "Peak RSS")}</small><b class="{mem_cls}">{mem_val}</b></span>'
+        "</span>"
+    )
+    stage_block = ""
+    if segs:
+        stage_block = (
+            '<span class="ov-rt-card-stage">'
+            f'<span class="ov-rt-track" aria-hidden="true">{"".join(segs)}</span>'
+            f'<span class="ov-rt-card-leg">{"".join(legs[:4])}</span>'
+            "</span>"
+        )
     return (
-        '<button type="button" class="ov-runtime-bar" data-story-open="ov-runtime-modal" '
-        'title="点击查看各任务与工具耗时、时间轴及内存详情 / Click for per-unit & per-tool runtime details">'
-        f'<span class="ov-rt-head">{bi("运行耗时", "Runtime")} <b>{esc(_fmt_dur(total))}</b></span>'
-        f"{role}{mem_bit}"
-        f'<span class="ov-rt-track" aria-hidden="true">{"".join(segs)}</span>'
-        f'<span class="ov-rt-legend">{"".join(legs)}</span>'
-        f'<span class="ov-rt-more">{bi("详情 ↗", "Details ↗")}</span>'
-        "</button>"
+        '<button type="button" class="ov-runtime-bar ov-rt-card-btn is-legacy" data-story-open="ov-runtime-modal" '
+        'title="点击查看各任务与工具耗时、时间轴及内存详情 / Click for per-unit &amp; per-tool runtime details">'
+        + mini_legacy
+        + stage_block
+        + role_html
+        + "</button>"
         + modal
+    )
+
+
+def _runtime_card_html(vm):
+    """Render 4th overview card (Runtime & Resources) in v1, legacy, or symmetric empty mode."""
+    lgz = vm.get("lgz_summary") or {}
+    timing = lgz.get("timing") or {}
+    rp = timing.get("resource_profile")
+    rt_body = _runtime_bar_html(vm)
+    head_bits = []
+    if _is_valid_resource_profile_v1(rp):
+        env = rp.get("environment") or {}
+        cutoff = _rp_str(rp.get("cutoff")) or "pre_delivery"
+        cut_info = _RP_CUTOFF_LABELS.get(cutoff)
+        req_t = _rp_int_nonneg(env.get("requested_threads"))
+        mem_l = _rp_nonneg(env.get("memory_limit_gib"))
+        if req_t is not None and mem_l is not None:
+            head_bits.append(f'<span class="ov-chart-meta">{req_t}C · {esc(_rp_fmt_gib_num(mem_l))}</span>')
+        elif cut_info:
+            head_bits.append(f'<span class="ov-chart-meta">{bi(cut_info[0], cut_info[1])}</span>')
+        head_bits.append(
+            '<button type="button" class="ov-rt-head-cue" data-story-open="ov-runtime-modal">'
+            + bi("详情 & 曲线 ↗", "Details & Curves ↗")
+            + "</button>"
+        )
+    elif rt_body:
+        head_bits.append(
+            '<button type="button" class="ov-rt-head-cue" data-story-open="ov-runtime-modal">'
+            + bi("详情 & 曲线 ↗", "Details & Curves ↗")
+            + "</button>"
+        )
+    else:
+        rt_body = (
+            '<div class="ov-rt-card-empty">'
+            f'<p class="ov-rt-empty-msg">{bi("暂无运行耗时与资源记录", "No runtime or resource telemetry recorded")}</p>'
+            "</div>"
+        )
+    head_right = f'<span class="ov-rt-head-right">{"".join(head_bits)}</span>' if head_bits else ""
+    return (
+        '<article class="ov-chart-card ov-rt-card">'
+        f'<div class="ov-chart-head"><h4>{bi("运行耗时与资源", "Runtime & Resources")}</h4>{head_right}</div>'
+        f"{rt_body}"
+        "</article>"
     )
 
 
@@ -1680,6 +3380,13 @@ def overview_summary_card(vm):
         + "</span></div>"
     )
 
+    refs_map = lgz.get("reference_tracks") or {}
+    ref_lens = {
+        cname: int((refs_map.get(cname) or {}).get("length_bp") or 0)
+        for cname in chr_order
+        if int((refs_map.get(cname) or {}).get("length_bp") or 0) > 0
+    }
+
     def _chr_row_html(cname):
         r = (active_stage["rows"] or {}).get(cname) if active_stage["rows"] else None
         clen = r["len"] if r else 0
@@ -1692,6 +3399,13 @@ def overview_summary_card(vm):
             cen_marks=cen_map.get(cname),
         )
         gcls = "ov-chr-gap is-zero" if cgaps == 0 else "ov-chr-gap"
+        rlen = ref_lens.get(cname, 0)
+        cov_html = ""
+        if rlen > 0:
+            cov_pct = 100.0 * clen / rlen
+            cov_cls = "ov-chr-cov is-low" if cov_pct < 70.0 else "ov-chr-cov"
+            cov_tip = f"Assembly / Ref: {clen:,} / {rlen:,} bp ({cov_pct:.1f}%)"
+            cov_html = f'<small class="{cov_cls}" data-ov-cov title="{esc(cov_tip)}">{cov_pct:.1f}%</small>'
         return (
             f'<details class="ov-chr-row" data-ov-chr="{esc(cname)}">'
             f'<summary>'
@@ -1699,6 +3413,7 @@ def overview_summary_card(vm):
             f'<strong class="ov-chr-name" title="{esc(cname)}">{esc(cname)}</strong>'
             f'<span class="ov-chr-stats">'
             f'<small class="ov-chr-len" data-ov-len>{esc(fmt_bp_short(clen))}</small>'
+            f"{cov_html}"
             f'<small class="{gcls}" data-ov-gap>{cgaps}G</small>'
             f"</span></span>"
             f'<span class="ov-rail" data-ov-rail>{rail}</span>'
@@ -1718,7 +3433,7 @@ def overview_summary_card(vm):
                 + "</details>"
             )
         zbtn = zoom_button("总览 · 阶段演化放大视图", "Overview · Stage Evolution Zoom")
-        p1_tracks = f'<div class="ov-track-frame" data-zoom-frame="1">{ruler}<div class="ov-track-list">{rows_html}</div>{zbtn}</div>'
+        p1_tracks = f'<div class="ov-track-frame" data-zoom-frame="1">{ruler}<div class="ov-track-list" aria-label="Chromosome coverage">{rows_html}</div>{zbtn}</div>'
     else:
         p1_tracks = '<p class="muted" style="margin:.4rem 0">' + bi("当前摘要未附带分阶段片段坐标。", "Per-stage segment coordinates were not recorded.") + "</p>"
 
@@ -1726,13 +3441,14 @@ def overview_summary_card(vm):
         "domain": domain,
         "active": default_key,
         "order": [st["key"] for st in stages if st["rows"]],
+        "ref": ref_lens,
         "stages": {
             st["key"]: {
                 "tag": st["tag"], "zh": st["zh"], "en": st["en"],
                 "href": st["href"], "jump_zh": st["jump_zh"], "jump_en": st["jump_en"],
                 "show_tel": st["show_tel"], "is_final": st["is_final"],
                 "rows": {
-                    cname: {"l": fmt_bp_short(r["len"]), "g": r["gaps"], "s": r["segs"]}
+                    cname: {"l": fmt_bp_short(r["len"]), "bp": int(r["len"]), "g": r["gaps"], "s": r["segs"]}
                     for cname, r in (st["rows"] or {}).items()
                 },
             }
@@ -1749,12 +3465,11 @@ def overview_summary_card(vm):
     }
     payload_json = json.dumps(stage_payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
 
-    # P2: 4 genome quality charts + compact runtime strip
+    # P2: 2x2 Key Metrics grid (Gap Count & Length, Contig Continuity, Structural Completeness, Runtime & Resources)
     c1_svg, c1_meta = _svg_gap_combo(vm, sv, versions, tools, winning_v, fstats, auto, eo)
     c2_svg, c2_meta = _svg_contig_continuity(stages, sv, fstats, auto, eo)
-    c3_svg, c3_meta = _svg_donuts(sv, fstats, tel_info, lgz, colors, auto, eo)
-    c4_svg, c4_meta = _svg_chr_coverage_t2t(lgz, chr_order, fstats, tel_info, cen_map)
-    rt_html = _runtime_bar_html(vm)
+    c3_svg, c3_meta = _svg_donuts(sv, fstats, tel_info, lgz, colors, auto, eo, chr_order=chr_order)
+    rt_card = _runtime_card_html(vm)
 
     p2_html = (
         '<div class="ov-subblock">'
@@ -1763,9 +3478,8 @@ def overview_summary_card(vm):
         f'<article class="ov-chart-card"><div class="ov-chart-head"><h4>{bi("Gap 数量与长度", "Gap Count & Length")}</h4>{c1_meta}</div>{c1_svg}</article>'
         f'<article class="ov-chart-card"><div class="ov-chart-head"><h4>{bi("连续性跃升", "Contig Continuity")}</h4>{c2_meta}</div>{c2_svg}</article>'
         f'<article class="ov-chart-card"><div class="ov-chart-head"><h4>{bi("结构完整度", "Structural Completeness")}</h4>{c3_meta}</div>{c3_svg}</article>'
-        f'<article class="ov-chart-card"><div class="ov-chart-head"><h4>{bi("染色体覆盖与 T2T", "Chr Coverage & T2T")}</h4>{c4_meta}</div>{c4_svg}</article>'
+        f"{rt_card}"
         "</div>"
-        f"{rt_html}"
         "</div>"
     )
 
@@ -1856,7 +3570,7 @@ STYLE = """<style>
 @media (prefers-reduced-motion:reduce){.ov-conn-flow{animation:none}}
 .ov-tel-swatch{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--brand);border:1.5px solid var(--surface-panel);box-shadow:0 0 0 1px var(--brand)}
 .ov-track-frame{position:relative;border:1px solid var(--border-subtle);border-radius:var(--radius);background:var(--surface-panel);overflow:hidden;padding-bottom:2.3rem}
-.ov-axis,.ov-chr-row>summary,.ov-stage-row{display:grid;grid-template-columns:168px minmax(0,1fr);align-items:center;gap:.75rem}
+.ov-axis,.ov-chr-row>summary,.ov-stage-row{display:grid;grid-template-columns:206px minmax(0,1fr);align-items:center;gap:.75rem}
 .ov-axis{padding:.42rem .85rem .36rem;background:var(--surface-subtle);border-bottom:1px solid var(--border-subtle);color:var(--text-secondary);font-size:var(--text-xs);font-weight:600}
 .ov-axis .story-ruler{font-weight:500;color:var(--text-muted);font-size:var(--text-xs)}
 .ov-chr-row{border-bottom:1px solid var(--border-subtle)}
@@ -1868,8 +3582,10 @@ STYLE = """<style>
 .ov-chr-name{display:inline-flex;align-items:center;gap:.32rem;font-family:var(--font-mono);font-size:var(--text-sm);font-weight:600;line-height:1.25;color:var(--text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ov-chr-name::before{content:'▸';font-size:10px;color:var(--text-muted);flex-shrink:0}
 .ov-chr-row[open]>summary .ov-chr-name::before{content:'▾'}
-.ov-chr-stats{display:inline-flex;align-items:baseline;gap:.3rem;flex-shrink:0;font-variant-numeric:tabular-nums}
+.ov-chr-stats{display:inline-flex;align-items:baseline;gap:.28rem;flex-shrink:0;font-variant-numeric:tabular-nums}
 .ov-chr-len{font-size:var(--text-xs);color:var(--text-muted)}
+.ov-chr-cov{font-family:var(--font-mono);font-size:10.5px;font-weight:500;line-height:1.2;padding:.02rem .24rem;border-radius:3px;background:var(--surface-subtle);border:1px solid var(--border-subtle);color:var(--text-secondary)}
+.ov-chr-cov.is-low{background:var(--tone-warn-bg);border-color:var(--tone-warn-line);color:var(--tone-warn-ink)}
 .ov-chr-gap{font-family:var(--font-mono);font-size:var(--text-xs);font-weight:600;line-height:1.2;padding:.02rem .28rem;border-radius:3px;background:var(--surface-muted);color:var(--text-secondary)}
 .ov-chr-gap.is-zero{background:var(--tone-ok-bg);color:var(--tone-ok-ink)}
 .ov-chr-detail{padding:.38rem .85rem .5rem;border-top:1px dashed var(--border-subtle);background:var(--surface-subtle)}
@@ -1916,9 +3632,9 @@ STYLE = """<style>
 .story-zoom-stage .ov-seg.is-src,.story-zoom-stage .ov-seg.is-gap,.story-zoom-stage .ov-seg.is-patch{min-width:6px}
 .ov-charts-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.8rem}
 .ov-chart-card{display:flex;flex-direction:column;border:1px solid var(--border-subtle);border-radius:var(--radius);background:var(--surface-subtle);padding:.68rem .85rem .58rem;min-width:0}
-.ov-chart-head{display:flex;align-items:baseline;justify-content:space-between;gap:.5rem;margin:0 0 .32rem}
+.ov-chart-head{display:flex;align-items:baseline;justify-content:space-between;gap:.35rem .5rem;flex-wrap:wrap;margin:0 0 .32rem}
 .ov-chart-head h4{margin:0;font-size:var(--text-sub);font-weight:600;color:var(--text-primary)}
-.ov-chart-meta{font-family:var(--font-mono);font-size:var(--text-xs);font-weight:500;line-height:1.2;color:var(--text-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.ov-chart-meta{font-family:var(--font-mono);font-size:var(--text-xs);font-weight:500;line-height:1.25;color:var(--text-muted);font-variant-numeric:tabular-nums}
 .ov-chart-meta.is-ok{color:var(--gen-closed);font-weight:600}
 .ov-svg{display:block;width:100%;height:auto;flex:1 1 auto;background:var(--surface-panel);border:1px solid var(--border-subtle);border-radius:var(--radius-sm);padding:.18rem}
 .ov-ax-txt{font-family:var(--font-mono);font-size:var(--svg-micro);font-weight:500;fill:var(--text-muted)}
@@ -1939,6 +3655,24 @@ STYLE = """<style>
 .ov-bar-val.is-win{fill:var(--gen-closed)}
 .ov-runtime-bar{width:100%;display:flex;align-items:center;gap:.55rem .85rem;flex-wrap:wrap;margin-top:.75rem;padding:.48rem .78rem;border:1px solid var(--border-subtle);border-radius:var(--radius);background:var(--surface-subtle);font-family:var(--font-sans);font-size:var(--text-xs);color:var(--text-secondary);font-variant-numeric:tabular-nums;text-align:left;cursor:pointer;transition:border-color .12s,background .12s,box-shadow .12s}
 .ov-runtime-bar:hover{border-color:var(--brand);background:var(--surface-panel);box-shadow:0 1px 3px rgba(15,23,42,.06)}
+.ov-rt-head-right{display:inline-flex;align-items:center;gap:.45rem;flex-wrap:wrap}
+.ov-rt-head-cue{border:0;background:transparent;padding:0;font-family:var(--font-sans);font-size:var(--text-xs);font-weight:600;color:var(--accent);cursor:pointer;white-space:nowrap}
+.ov-rt-head-cue:hover{text-decoration:underline}
+.ov-rt-head-cue:focus-visible,.ov-rt-card-btn:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+.ov-rt-card-btn{margin-top:0;flex:1 1 auto;min-height:166px;display:flex;flex-direction:column;align-items:stretch;justify-content:space-between;gap:8px;padding:10px 12px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-panel)}
+.ov-rt-card-btn:hover{border-color:var(--accent);background:var(--surface-panel);box-shadow:0 2px 6px rgba(15,23,42,.07)}
+.ov-rt-mini-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 8px;width:100%}
+.ov-rt-mini-grid.is-legacy{grid-template-columns:repeat(3,minmax(0,1fr))}
+.ov-rt-mini-tile{display:flex;flex-direction:column;gap:1px;padding:5px 8px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-subtle);min-width:0}
+.ov-rt-mini-tile small{font-size:10.5px;color:var(--text-muted);line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ov-rt-mini-tile b{font-family:var(--font-mono);font-size:12.5px;font-weight:700;color:var(--ink,var(--text-primary));line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ov-rt-mini-tile b.is-ok{color:var(--gen-closed)}
+.ov-rt-card-stage{display:flex;flex-direction:column;gap:5px;width:100%}
+.ov-rt-card-btn .ov-rt-track{flex:none;width:100%;min-width:0;height:8px}
+.ov-rt-card-leg{display:flex;align-items:center;gap:4px 10px;flex-wrap:wrap;font-size:10.5px;color:var(--text-secondary)}
+.ov-rt-card-foot{font-family:var(--font-mono);font-size:10.5px;color:var(--text-muted);border-top:1px dashed var(--border-subtle);padding-top:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ov-rt-card-empty{flex:1 1 auto;min-height:166px;display:flex;align-items:center;justify-content:center;padding:16px;border:1px dashed var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-panel);text-align:center}
+.ov-rt-empty-msg{margin:0;font-size:var(--text-xs);color:var(--text-muted)}
 .ov-rt-head{white-space:nowrap;color:var(--text-muted)}
 .ov-rt-head b{color:var(--text-primary);font-family:var(--font-mono);font-weight:600}
 .ov-rt-mem{white-space:nowrap;color:var(--text-muted)}
@@ -1954,26 +3688,129 @@ STYLE = """<style>
 .ov-rt-strip b.is-ok{color:var(--gen-closed)}
 .ov-rt-table th,.ov-rt-table td{padding:7px 10px;font-size:var(--text-sm)}
 .ov-rt-table thead th{font-size:var(--text-xs)}
+.ov-rt-table-v1 td:nth-child(n+4):nth-child(-n+9){text-align:right;font-family:var(--font-mono);white-space:nowrap}
+.ov-rt-chip{white-space:nowrap;color:var(--text-muted)}
+.ov-rt-chip b{color:var(--ink,var(--text-primary));font-family:var(--font-mono);font-weight:600}
+#path-event-dialog:has(.ov-rt-profile),#path-event-dialog.is-rt-profile{width:min(1120px,calc(100vw - 2rem));max-height:min(90dvh,960px)}
+#path-event-dialog[open]:has(.ov-rt-profile),#path-event-dialog[open].is-rt-profile{display:flex;flex-direction:column;overflow:hidden}
+#path-event-dialog:has(.ov-rt-profile) .story-dlg-head,#path-event-dialog.is-rt-profile .story-dlg-head{flex:0 0 auto;position:sticky;top:0;z-index:8;padding:14px 22px}
+#path-event-dialog:has(.ov-rt-profile) .story-dlg-body,#path-event-dialog.is-rt-profile .story-dlg-body{flex:1 1 auto;overflow-y:auto;padding:18px 22px 22px}
+.ov-rt-profile{display:flex;flex-direction:column;gap:14px;color:var(--ink,var(--text-primary));font-variant-numeric:tabular-nums}
+.ov-rt-banner{padding:12px 14px;border:1px solid var(--border-subtle);border-radius:var(--radius);background:var(--surface-subtle)}
+.ov-rt-banner-top{display:flex;align-items:center;justify-content:space-between;gap:8px 12px;flex-wrap:wrap;margin-bottom:8px}
+.ov-rt-banner-top h4,.ov-rt-sec-head h4{margin:0;font-size:var(--text-sub);font-weight:650;color:var(--ink,var(--text-primary))}
+.ov-rt-badges{display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap}
+.ov-rt-meta-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px 14px;margin:0}
+.ov-rt-meta-grid>div{border-left:2px solid var(--border-subtle);padding-left:9px;min-width:0}
+.ov-rt-meta-grid dt{font-size:var(--text-xs);color:var(--text-muted);margin:0 0 2px}
+.ov-rt-meta-grid dd{margin:0;font-size:var(--text-sm);color:var(--ink,var(--text-primary));font-weight:500;overflow-wrap:anywhere}
+.ov-rt-inv-details{margin-top:9px;padding-top:8px;border-top:1px dashed var(--border-subtle)}
+.ov-rt-inv-details>summary,.ov-rt-manual-hist>summary{cursor:pointer;font-size:var(--text-xs);font-weight:600;color:var(--accent)}
+.ov-rt-manual-hist{margin-top:10px;padding-top:8px;border-top:1px dashed var(--border-subtle)}
+.ov-rt-kpi-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.ov-rt-kpi{display:flex;flex-direction:column;gap:4px;padding:10px 12px;border:1px solid var(--border-subtle);border-radius:var(--radius);background:var(--surface-panel);min-width:0}
+.ov-rt-kpi-lbl{font-size:var(--text-xs);font-weight:600;color:var(--text-secondary)}
+.ov-rt-kpi-val{font-family:var(--font-mono);font-size:16px;font-weight:700;line-height:1.25;color:var(--ink,var(--text-primary))}
+.ov-rt-kpi-val small{font-family:var(--font-sans);font-size:var(--text-xs);font-weight:500;color:var(--text-muted)}
+.ov-rt-kpi-sub{font-size:var(--text-xs);color:var(--text-secondary);line-height:1.35;display:flex;flex-wrap:wrap;align-items:center;gap:3px 6px}
+.ov-rt-kpi-sub b{color:var(--ink,var(--text-primary));font-family:var(--font-mono);font-weight:600}
+.ov-rt-kpi-bar{display:flex;height:9px;border-radius:999px;overflow:hidden;background:var(--surface-muted);gap:1px;margin:4px 0 2px}
+.ov-rt-na{color:var(--text-muted);font-family:var(--font-sans);font-size:var(--text-xs);font-weight:500}
+.ov-rt-sub{color:var(--text-muted);font-size:var(--text-xs);font-weight:400}
+.ov-rt-section{display:flex;flex-direction:column;gap:8px;padding:12px 14px;border:1px solid var(--border-subtle);border-radius:var(--radius);background:var(--surface-subtle);min-width:0}
+.ov-rt-sec-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.ov-rt-count{font-family:var(--font-mono);font-size:var(--text-xs);font-weight:500;color:var(--text-muted)}
+.ov-rt-tl-bar{display:flex;align-items:center;justify-content:space-between;gap:6px 10px;flex-wrap:wrap}
+.ov-rt-leg{display:inline-flex;align-items:center;gap:6px 10px;flex-wrap:wrap;font-size:var(--text-xs);color:var(--text-secondary)}
+.ov-rt-leg-item{display:inline-flex;align-items:center;gap:4px;white-space:nowrap}
+.ov-rt-swatch{display:inline-block;width:9px;height:9px;border-radius:2px;opacity:.55}
+.ov-rt-swatch.is-solid{opacity:.9}
+.ov-rt-swatch.is-hatch{opacity:.85;background-image:repeating-linear-gradient(45deg,transparent 0 2px,var(--surface-panel) 2px 4px)}
+.ov-rt-toggle-btn,.ov-rt-csv-btn,.ov-rt-pill{display:inline-flex;align-items:center;gap:4px;padding:3px 9px;border:1px solid var(--border-default);border-radius:var(--radius-sm);background:var(--surface-panel);color:var(--text-secondary);font-family:var(--font-sans);font-size:var(--text-xs);font-weight:500;cursor:pointer;transition:border-color .12s,background .12s,color .12s}
+.ov-rt-toggle-btn:hover,.ov-rt-csv-btn:hover:not(:disabled),.ov-rt-pill:hover{border-color:var(--accent);color:var(--ink,var(--text-primary))}
+.ov-rt-toggle-btn[aria-pressed="true"],.ov-rt-pill[aria-pressed="true"]{border-color:var(--accent);background:var(--accent);color:#fff;font-weight:600}
+.ov-rt-toggle-btn:focus-visible,.ov-rt-csv-btn:focus-visible,.ov-rt-pill:focus-visible,.ov-rt-timeline-svg:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+.ov-rt-csv-btn:disabled{opacity:.48;cursor:not-allowed}
+.ov-rt-readout{padding:6px 10px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-panel);font-family:var(--font-mono);font-size:var(--text-xs);color:var(--text-secondary);min-height:28px;display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px}
+.ov-rt-readout b{color:var(--ink,var(--text-primary));font-weight:600}
+.ov-rt-plot-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch;border-radius:var(--radius-sm)}
+.ov-rt-plot-inner{min-width:600px}
+.ov-rt-timeline-svg{cursor:crosshair;touch-action:pan-y}
+.ov-rt-threads-layer{display:none}
+.ov-rt-timeline-svg.show-threads .ov-rt-threads-layer{display:inline}
+.ov-rt-track-title{font-family:var(--font-sans);font-size:9.5px;font-weight:650;fill:var(--text-secondary)}
+.ov-rt-quota-lbl{font-family:var(--font-mono);font-size:8.5px;font-weight:600;fill:var(--accent)}
+.ov-rt-peak-lbl{font-family:var(--font-mono);font-size:8.5px;font-weight:650;fill:var(--ds-0)}
+.ov-rt-thr-ax{font-family:var(--font-mono);font-size:8px;font-weight:500;fill:var(--ds-4)}
+.ov-rt-xhair{stroke:var(--ink,var(--text-primary));stroke-width:1;stroke-dasharray:3 2;pointer-events:none}
+.ov-rt-xpt{stroke:var(--surface-panel);stroke-width:1.4;pointer-events:none}
+.ov-rt-xpt.is-mem{fill:var(--ds-0)}
+.ov-rt-xpt.is-cpu{fill:var(--ds-1)}
+.ov-rt-xpt.is-thr{fill:var(--ds-4)}
+.ov-rt-xpt.is-dsk{fill:var(--ds-3)}
+.ov-rt-line{fill:none;stroke-width:1.7;stroke-linejoin:round}
+.ov-rt-line.is-mem{stroke:var(--ds-0)}
+.ov-rt-line.is-cpu{stroke:var(--ds-1)}
+.ov-rt-line.is-ws{stroke:var(--ds-2);stroke-width:1.3}
+.ov-rt-line.is-sc{stroke:var(--ds-3);stroke-width:1.4}
+.ov-rt-thr-line{fill:none;stroke:var(--ds-4);stroke-width:1.2;stroke-dasharray:3 2.5}
+.ov-rt-area{stroke:none;fill-opacity:.16}
+.ov-rt-area.is-mem{fill:var(--ds-0)}
+.ov-rt-area.is-cpu{fill:var(--ds-1)}
+.ov-rt-area.is-ws{fill:var(--ds-2);fill-opacity:.24}
+.ov-rt-area.is-sc{fill:var(--ds-3);fill-opacity:.28}
+.rt-ax{stroke:var(--border-subtle);stroke-width:.8}
+.rt-grid{stroke:var(--border-subtle);stroke-dasharray:2.5 3;stroke-width:.7}
+.rt-cl{text-anchor:end;font-family:var(--font-mono);font-size:var(--svg-label);font-weight:600;fill:var(--text-secondary)}
+.rt-dm{fill:var(--ds-3);stroke:var(--surface-panel);stroke-width:.8}
+.rt-d{display:inline-block;width:7px;height:7px;border-radius:2px;margin-right:4px;vertical-align:middle}
+.ov-rt-table-v1 td:nth-child(2){white-space:nowrap}
+.ov-rt-table-v1 small,.ov-rt-table-v1 th>div{color:var(--text-muted);font-size:var(--text-xs);font-weight:400}
+.rt-c1{fill:var(--ds-0)}.rt-c2{fill:url(#ov-rt-pat-cpu);stroke:var(--ds-1);stroke-width:.75}
+.rt-r1{fill:var(--ds-2)}.rt-r2{fill:url(#ov-rt-pat-dsk);stroke:var(--ds-3);stroke-width:.75}
+.rt-g-prepare{background:var(--ds-5)}.rt-g-alignment{background:var(--ds-0)}.rt-g-q0{background:var(--ds-2)}.rt-g-lgz{background:var(--ds-1)}.rt-g-gap{background:var(--gen-closed)}.rt-g-tel{background:var(--ds-3)}.rt-g-delivery{background:var(--border-strong)}.rt-g-parallel{background:var(--ds-4)}.rt-g-other{background:var(--text-muted)}
+.ov-rt-empty-timeline{padding:14px 16px;border:1px dashed var(--border-default);border-radius:var(--radius-sm);background:var(--surface-panel)}
+.ov-rt-empty-title{margin:0 0 4px;font-size:var(--text-sm);font-weight:650;color:var(--ink,var(--text-primary))}
+.ov-rt-empty-desc{margin:0;font-size:var(--text-xs);color:var(--text-secondary);line-height:1.5}
+.ov-rt-cmp-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.ov-rt-cmp-miss{font-family:var(--font-sans);font-size:8.5px;fill:var(--text-muted)}
+.ov-rt-cmp-note{margin:6px 0 0;font-size:var(--text-xs);color:var(--text-muted);line-height:1.45}
+.ov-rt-filters{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+.ov-rt-table-scroll{overflow-x:auto;max-height:360px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-panel)}
+.ov-rt-grp-tag{display:inline-flex;align-items:center;gap:4px;white-space:nowrap}
+@media (prefers-reduced-motion:reduce){
+  .ov-rt-toggle-btn,.ov-rt-csv-btn,.ov-rt-pill,.ov-runtime-bar{transition:none}
+}
 @media (max-width:860px){
-  .ov-charts-grid{grid-template-columns:1fr}
+  .ov-charts-grid,.ov-rt-cmp-grid{grid-template-columns:1fr}
   .ov-stepper{flex-wrap:wrap;gap:.35rem}
   .ov-step{flex:1 1 118px}
   .ov-step-conn{display:none}
 }
+@media (max-width:850px){
+  .ov-rt-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
 @media (max-width:760px){
-  .ov-axis,.ov-chr-row>summary,.ov-stage-row{grid-template-columns:116px minmax(0,1fr);gap:.45rem;padding-left:.65rem;padding-right:.65rem}
+  .ov-axis,.ov-chr-row>summary,.ov-stage-row{grid-template-columns:144px minmax(0,1fr);gap:.45rem;padding-left:.65rem;padding-right:.65rem}
   .ov-chr-detail{padding:.32rem .65rem .42rem}
   .ov-chr-summary,.ov-stage-lbl{padding-left:.35rem}
   .ov-chr-name{font-size:var(--text-xs)}
   .ov-bar-sep{display:none}
-  .story-zoom-stage .ov-axis,.story-zoom-stage .ov-chr-row>summary,.story-zoom-stage .ov-stage-row{grid-template-columns:136px minmax(0,1fr);gap:0;padding:0}
+  .story-zoom-stage .ov-axis,.story-zoom-stage .ov-chr-row>summary,.story-zoom-stage .ov-stage-row{grid-template-columns:160px minmax(0,1fr);gap:0;padding:0}
+}
+@media (max-width:640px){
+  .ov-rt-hide-sm{display:none}
+}
+@media (max-width:520px){
+  .ov-rt-kpi-grid{grid-template-columns:1fr}
 }
 </style>"""
 
-SCRIPT = """<script data-cgat-ui="1">(()=>{
+SCRIPT = r"""<script data-cgat-ui="1">(()=>{
 const card=document.getElementById('assembly-overview'),raw=document.getElementById('ov-stage-data');
-if(!card||!raw)return;
-let data;try{data=JSON.parse(raw.textContent||'{}');}catch(_){return;}
+if(card&&raw){
+let data;try{data=JSON.parse(raw.textContent||'{}');}catch(_){data=null;}
+if(data){
 const btns=Array.from(card.querySelectorAll('[data-ov-stage]'));
 const conns=Array.from(card.querySelectorAll('[data-ov-conn]'));
 const jump=card.querySelector('[data-ov-jump]'),jumpLbl=card.querySelector('[data-ov-jump-lbl]');
@@ -2105,8 +3942,15 @@ function applyStage(key){
   for(const row of card.querySelectorAll('[data-ov-chr]')){
     const cname=row.dataset.ovChr,info=(st.rows||{})[cname];
     if(!info)continue;
-    const lenEl=row.querySelector('[data-ov-len]'),gapEl=row.querySelector('[data-ov-gap]'),rail=row.querySelector('[data-ov-rail]');
+    const lenEl=row.querySelector('[data-ov-len]'),covEl=row.querySelector('[data-ov-cov]'),gapEl=row.querySelector('[data-ov-gap]'),rail=row.querySelector('[data-ov-rail]');
     if(lenEl)lenEl.textContent=info.l||'';
+    const rlen=(data.ref||{})[cname]||0;
+    if(covEl&&rlen>0&&Number.isFinite(info.bp)){
+      const pct=100*info.bp/rlen;
+      covEl.textContent=pct.toFixed(1)+'%';
+      covEl.classList.toggle('is-low',pct<70);
+      covEl.title='Assembly / Ref: '+info.bp.toLocaleString('en-US')+' / '+rlen.toLocaleString('en-US')+' bp ('+pct.toFixed(1)+'%)';
+    }
     if(gapEl){gapEl.textContent=String(info.g)+'G';gapEl.classList.toggle('is-zero',info.g===0);}
     if(rail)fillRail(rail,cname,info,!!st.show_tel);
     for(const sr of row.querySelectorAll('[data-ov-stage-row]')){
@@ -2119,4 +3963,378 @@ document.addEventListener('toggle',e=>{
   const d=e.target;
   if(d&&d.matches&&d.matches('details.ov-chr-row[data-ov-chr]')&&d.open&&!d.dataset.ovRendered)renderDetail(d);
 },true);
+}
+}
+})();(()=>{
+const CSV_HDR=['profile_version','invocation_id','attempt_id','unit_id','stage_group','status','execution','product','start_s','end_s','wall_s','cpu_s','avg_effective_cores','peak_effective_cores','peak_tree_rss_bytes','single_process_max_rss_bytes','peak_storage_bytes','peak_scratch_bytes','delivery_bytes','requested_threads','memory_limit_gib','cpu_meter','rss_meter','storage_basis','quality','flags'];
+const GRP_LBL={prepare:['准备','Prepare'],alignment:['比对','Alignment'],q0:['Q0','Q0'],lgz:['LGZ','LGZ'],gap:['补洞','Gap'],tel:['端粒','Telomere'],delivery:['交付','Delivery'],parallel:['并行重叠','Parallel'],other:['其他','Other']};
+function mkBi(zh,en){
+  const f=document.createDocumentFragment();
+  const s1=document.createElement('span');s1.className='t-zh';s1.textContent=zh;
+  const s2=document.createElement('span');s2.className='t-en';s2.textContent=en;
+  f.append(s1,s2);return f;
+}
+function fmtDur(s){
+  if(s===null||s===undefined||!Number.isFinite(s)||s<0)return '—';
+  if(s===0)return '0s';
+  if(s>=3600){let h=Math.floor(s/3600),m=Math.round((s-h*3600)/60);if(m===60){h++;m=0;}return m?h+'h '+m+'m':h+'h';}
+  if(s>=60){const m=s/60;return m>=100?m.toFixed(0)+'m':m.toFixed(1)+'m';}
+  return s>=10?s.toFixed(0)+'s':s.toFixed(1)+'s';
+}
+function fmtMemMiB(m){
+  if(m===null||m===undefined||!Number.isFinite(m)||m<0)return '—';
+  if(m===0)return '0 GiB';
+  const g=m/1024;
+  if(g>=100)return g.toFixed(1)+' GiB';
+  if(g>=0.01)return g.toFixed(2)+' GiB';
+  return m>=1?m.toFixed(1)+' MiB':m.toFixed(2)+' MiB';
+}
+function fmtCores(c){
+  if(c===null||c===undefined||!Number.isFinite(c)||c<0)return '—';
+  if(c===0)return '0';
+  return c>=10?c.toFixed(1):c.toFixed(2);
+}
+function csvNum(v){
+  return(typeof v==='number'&&Number.isFinite(v))?String(v):'';
+}
+function csvText(v){
+  if(v===null||v===undefined)return '';
+  let s=String(v);
+  if(/^[ \f\v\u00a0\n]*[=+\-@\t\r]/.test(s))s="'"+s;
+  if(/[",\r\n]/.test(s))s='"'+s.replace(/"/g,'""')+'"';
+  return s;
+}
+function matchFilter(grp,flt){
+  return flt==='all'||grp===flt||(flt==='other'&&grp==='parallel');
+}
+function buildCsv(payload,flt){
+  const env=payload.env||{},invs=payload.invs||{},units=payload.units||[];
+  const lines=[CSV_HDR.join(',')];
+  for(const u of units){
+    if(!matchFilter(u[3],flt))continue;
+    const inv=invs[u[0]]||null;
+    const rt=(inv&&inv[1]!==null&&inv[1]!==undefined)?inv[1]:env.rt;
+    const ml=(inv&&inv[2]!==null&&inv[2]!==undefined)?inv[2]:env.ml;
+    const sb=(inv&&inv[3])?inv[3]:env.sb;
+    const row=[
+      csvNum(payload.v||1),csvText(u[0]),csvText(u[1]),csvText(u[2]),csvText(u[3]),
+      csvText(u[4]),csvText(u[5]),csvText(u[6]),
+      csvNum(u[7]),csvNum(u[8]),csvNum(u[9]),csvNum(u[10]),
+      csvNum(u[11]),csvNum(u[12]),csvNum(u[13]),csvNum(u[14]),
+      csvNum(u[15]),csvNum(u[16]),csvNum(u[17]),
+      csvNum(rt),csvNum(ml),
+      csvText(u[18]!==null&&u[18]!==undefined?u[18]:env.cm),
+      csvText(u[19]!==null&&u[19]!==undefined?u[19]:env.rm),
+      csvText(sb),csvText(u[20]),csvText(u[21])
+    ];
+    lines.push(row.join(','));
+  }
+  return lines.join('\r\n')+'\r\n';
+}
+function initProfile(root){
+  if(!root||root.dataset.rtBound==='1')return;
+  root.dataset.rtBound='1';
+  const rawEl=root.querySelector('script[data-rt-json="1"]');
+  let payload=null;
+  if(rawEl){try{payload=JSON.parse(rawEl.textContent||'{}');}catch(_){payload=null;}}
+  if(!payload)return;
+
+  let activeFilter='all';
+  const filterWrap=root.querySelector('.ov-rt-filters');
+  const countEl=root.querySelector('[data-rt-count="1"]');
+  const tableRows=Array.from(root.querySelectorAll('tbody tr[data-rt-group]'));
+  for(const area of root.querySelectorAll('[data-rt-area="1"]')){
+    const line=area.nextElementSibling;
+    const ld=line&&line.getAttribute?line.getAttribute('d'):'';
+    if(ld&&area.dataset.base&&area.dataset.x0)area.setAttribute('d',ld+'V'+area.dataset.base+'H'+area.dataset.x0+'Z');
+  }
+  if(filterWrap){
+    filterWrap.addEventListener('click',ev=>{
+      const btn=ev.target&&ev.target.closest?ev.target.closest('[data-rt-filter]'):null;
+      if(!btn)return;
+      activeFilter=btn.dataset.rtFilter||'all';
+      for(const b of filterWrap.querySelectorAll('[data-rt-filter]')){
+        b.setAttribute('aria-pressed',b===btn?'true':'false');
+      }
+      let shown=0;
+      for(const tr of tableRows){
+        const ok=matchFilter(tr.dataset.rtGroup||'other',activeFilter);
+        tr.hidden=!ok;
+        if(ok)shown++;
+      }
+      if(countEl)countEl.textContent=activeFilter==='all'?'('+tableRows.length+')':'('+shown+'/'+tableRows.length+')';
+    });
+  }
+
+  const csvBtn=root.querySelector('[data-rt-csv="1"]');
+  if(csvBtn){
+    const canBlob=typeof Blob==='function'&&typeof URL!=='undefined'&&typeof URL.createObjectURL==='function';
+    if(!canBlob&&!csvBtn.disabled){
+      csvBtn.disabled=true;
+      csvBtn.title='CSV download unsupported in this environment / 当前环境不支持本地 CSV 导出';
+    }
+    csvBtn.addEventListener('click',()=>{
+      if(csvBtn.disabled||!canBlob)return;
+      const csv=buildCsv(payload,activeFilter);
+      const blob=new Blob(['\ufeff'+csv],{type:'text/csv;charset=utf-8'});
+      const url=URL.createObjectURL(blob);
+      const a=document.createElement('a');
+      a.href=url;a.download='cgat-runtime-resources.csv';
+      a.click();
+      setTimeout(()=>{try{if(typeof URL.revokeObjectURL==='function')URL.revokeObjectURL(url);}catch(_){}},0);
+    });
+  }
+
+  const svg=root.querySelector('[data-rt-svg="1"]');
+  const readout=root.querySelector('[data-rt-readout="1"]');
+  const thrBtn=root.querySelector('[data-rt-toggle-threads="1"]');
+  if(!svg||!readout)return;
+
+  const geom=payload.geom||[0,1,1,1,1,1];
+  const tMin=geom[0],tMax=Math.max(tMin+1e-6,geom[1]),tSpan=tMax-tMin;
+  const yMaxMem=Math.max(1e-6,geom[2]),yMaxCpu=Math.max(1e-6,geom[3]),yMaxThr=Math.max(1e-6,geom[4]),yMaxDsk=Math.max(1e-6,geom[5]);
+  const segMap=new Map();
+  for(const s of (payload.segs||[]))segMap.set(s[0],s);
+
+  const runs=[],validPts=[];
+  let curRun=null,prevSeg=null,lastDisk=null;
+  for(const r of (payload.rows||[])){
+    const seg=r[0],t_s=r[1];
+    const v2=r.length>2?r[2]:null,v3=r.length>3?r[3]:null,v4=r.length>4?r[4]:null,v5=r.length>5?r[5]:null,v6=r.length>6?r[6]:null,v7=r.length>7?r[7]:null;
+    const isSep=v2===null&&v3===null&&v4===null&&v5===null&&v6===null&&v7===null;
+    if(isSep||(prevSeg!==null&&seg!==prevSeg)){
+      if(curRun&&curRun.pts.length)runs.push(curRun);
+      curRun=null;lastDisk=null;
+    }
+    prevSeg=seg;
+    if(isSep)continue;
+    let dWs=null,dSc=null,dAge=null;
+    if(v6!==null&&v7!==null){
+      lastDisk={t_s,ws:v6,sc:v7};
+      dWs=v6;dSc=v7;dAge=0;
+    }else if((v6===null)!==(v7===null)){
+      lastDisk=null;
+    }else if(lastDisk!==null){
+      dWs=lastDisk.ws;dSc=lastDisk.sc;dAge=Math.max(0,t_s-lastDisk.t_s);
+    }
+    const segInfo=segMap.get(seg)||null;
+    const pt={
+      idx:validPts.length,seg,t_s,tree:v2,cores:v3,thr:v4,procs:v5,
+      dWs,dSc,dAge,segInfo
+    };
+    validPts.push(pt);
+    if(!curRun)curRun={seg,start_s:t_s,end_s:t_s,pts:[]};
+    curRun.end_s=t_s;
+    curRun.pts.push(pt);
+  }
+  if(curRun&&curRun.pts.length)runs.push(curRun);
+
+  const xLine=svg.querySelector('[data-rt-xhair-line="1"]');
+  const ptMem=svg.querySelector('[data-rt-xpt="mem"]');
+  const ptCpu=svg.querySelector('[data-rt-xpt="cpu"]');
+  const ptThr=svg.querySelector('[data-rt-xpt="thr"]');
+  const ptDsk=svg.querySelector('[data-rt-xpt="dsk"]');
+  const hit=svg.querySelector('[data-rt-hit="1"]')||svg;
+  let activeIdx=-1;
+
+  function clamp01(v){return Math.max(0,Math.min(1,v));}
+  function findBand(seg,t_s){
+    for(const b of (payload.bands||[])){
+      if(b[0]===seg&&b[1]!==null&&b[2]!==null&&t_s>=b[1]-1e-6&&t_s<=b[2]+1e-6)return b;
+    }
+    return null;
+  }
+  function hideCrosshair(msgZh,msgEn){
+    if(xLine)xLine.setAttribute('visibility','hidden');
+    for(const p of [ptMem,ptCpu,ptThr,ptDsk]){if(p)p.setAttribute('visibility','hidden');}
+    if(msgZh&&msgEn){
+      const f=document.createDocumentFragment();
+      f.append(mkBi(msgZh,msgEn));
+      readout.replaceChildren(f);
+    }
+  }
+  function showPoint(pt){
+    if(!pt){hideCrosshair();return;}
+    activeIdx=pt.idx;
+    const x=78+860*clamp01((pt.t_s-tMin)/tSpan);
+    if(xLine){
+      xLine.setAttribute('x1',x.toFixed(1));xLine.setAttribute('x2',x.toFixed(1));
+      xLine.setAttribute('visibility','visible');
+    }
+    if(ptMem){
+      if(pt.tree!==null){
+        const ym=108-74*clamp01((pt.tree/1024)/yMaxMem);
+        ptMem.setAttribute('cx',x.toFixed(1));ptMem.setAttribute('cy',ym.toFixed(1));
+        ptMem.setAttribute('visibility','visible');
+      }else ptMem.setAttribute('visibility','hidden');
+    }
+    if(ptCpu){
+      if(pt.cores!==null){
+        const yc=213-74*clamp01(pt.cores/yMaxCpu);
+        ptCpu.setAttribute('cx',x.toFixed(1));ptCpu.setAttribute('cy',yc.toFixed(1));
+        ptCpu.setAttribute('visibility','visible');
+      }else ptCpu.setAttribute('visibility','hidden');
+    }
+    if(ptThr){
+      const showT=svg.classList.contains('show-threads')&&pt.thr!==null;
+      if(showT){
+        const yt=213-74*clamp01(pt.thr/yMaxThr);
+        ptThr.setAttribute('cx',x.toFixed(1));ptThr.setAttribute('cy',yt.toFixed(1));
+        ptThr.setAttribute('visibility','visible');
+      }else ptThr.setAttribute('visibility','hidden');
+    }
+    if(ptDsk){
+      if(pt.dWs!==null&&pt.dSc!==null){
+        const yd=318-74*clamp01(((pt.dWs+pt.dSc)/1024)/yMaxDsk);
+        ptDsk.setAttribute('cx',x.toFixed(1));ptDsk.setAttribute('cy',yd.toFixed(1));
+        ptDsk.setAttribute('visibility','visible');
+      }else ptDsk.setAttribute('visibility','hidden');
+    }
+    const frag=document.createDocumentFragment();
+    const band=findBand(pt.seg,pt.t_s);
+    const gl=band?(GRP_LBL[band[3]]||[band[3],band[3]]):['—','—'];
+    const addSpan=(zh,en,val)=>{
+      const sp=document.createElement('span');
+      sp.append(mkBi(zh+' ',en+' '));
+      const b=document.createElement('b');b.textContent=val;sp.append(b);
+      frag.append(sp);
+    };
+    const stSp=document.createElement('span');
+    stSp.append(mkBi('阶段 ','Stage '));
+    const stB=document.createElement('b');
+    stB.append(mkBi(gl[0]+(band&&band[4]?' ('+band[4]+')':''),gl[1]+(band&&band[4]?' ('+band[4]+')':'')));
+    stSp.append(stB);frag.append(stSp);
+    let tLbl=fmtDur(pt.t_s);
+    if(pt.segInfo&&pt.segInfo[4]==='active_concatenated'){
+      tLbl+=' (active)';
+    }else if(pt.segInfo&&pt.segInfo[1]&&payload.invs&&payload.invs[pt.segInfo[1]]){
+      const baseUtc=payload.invs[pt.segInfo[1]][0];
+      const baseMs=baseUtc?Date.parse(baseUtc):NaN;
+      if(Number.isFinite(baseMs)){
+        const segOff=Number.isFinite(pt.segInfo[2])?pt.segInfo[2]:0;
+        const dt=new Date(baseMs+Math.round((pt.t_s-segOff)*1000));
+        if(Number.isFinite(dt.getTime()))tLbl+=' · '+dt.toISOString().slice(11,19)+'Z';
+      }
+    }
+    addSpan('时刻','t',tLbl);
+    addSpan('树 RSS','Tree RSS',fmtMemMiB(pt.tree));
+    addSpan('等效核','Cores',fmtCores(pt.cores));
+    const tpStr=(pt.thr!==null?String(pt.thr):'—')+' / '+(pt.procs!==null?String(pt.procs):'—');
+    addSpan('线程/进程','Thr/Proc',tpStr);
+    if(pt.dWs!==null&&pt.dSc!==null){
+      const dStr=fmtMemMiB(pt.dWs)+' + '+fmtMemMiB(pt.dSc)+' ('+(pt.dAge===0?'0s':('+'+fmtDur(pt.dAge)))+(pt.segInfo&&pt.segInfo[5]?', '+pt.segInfo[5]:'')+')';
+      addSpan('存储(工作区+临时)','Disk(ws+scr)',dStr);
+    }else{
+      addSpan('存储','Disk','—');
+    }
+    const note=document.createElement('span');note.className='ov-rt-sub';
+    note.append(mkBi('（保留观测点）','(retained sample)'));
+    frag.append(note);
+    readout.replaceChildren(frag);
+  }
+  function findNearestInSegment(t_s){
+    const segs=payload.segs||[];
+    let segMatch=null;
+    if(segs.length){
+      for(const s of segs){
+        if(s[2]!==null&&s[3]!==null&&t_s>=s[2]-tSpan*0.005&&t_s<=s[3]+tSpan*0.005){segMatch=s[0];break;}
+      }
+      if(segMatch===null)return null;
+    }
+    let bestRun=null;
+    for(const run of runs){
+      if(segMatch!==null&&run.seg!==segMatch)continue;
+      const eps=run.pts.length===1?tSpan*0.012:tSpan*0.004;
+      if(t_s>=run.start_s-eps&&t_s<=run.end_s+eps){bestRun=run;break;}
+    }
+    if(!bestRun)return null;
+    const pts=bestRun.pts;
+    let lo=0,hi=pts.length-1;
+    while(lo<hi){
+      const mid=(lo+hi)>>1;
+      if(pts[mid].t_s<t_s)lo=mid+1;else hi=mid;
+    }
+    if(lo>0&&Math.abs(pts[lo-1].t_s-t_s)<=Math.abs(pts[lo].t_s-t_s))return pts[lo-1];
+    return pts[lo];
+  }
+  function clientToSvgX(clientX,clientY){
+    if(typeof svg.getScreenCTM==='function'&&typeof svg.createSVGPoint==='function'){
+      const ctm=svg.getScreenCTM();
+      if(ctm&&typeof ctm.inverse==='function'){
+        const pt=svg.createSVGPoint();
+        pt.x=clientX;pt.y=clientY;
+        const loc=pt.matrixTransform(ctm.inverse());
+        if(loc&&Number.isFinite(loc.x))return loc.x;
+      }
+    }
+    if(typeof svg.getBoundingClientRect==='function'){
+      const r=svg.getBoundingClientRect();
+      if(r&&r.width>0)return((clientX-r.left)/r.width)*960;
+    }
+    return null;
+  }
+  function handlePointer(clientX,clientY){
+    const sx=clientToSvgX(clientX,clientY);
+    if(sx===null||sx<78||sx>938)return;
+    const t_s=tMin+((sx-78)/860)*tSpan;
+    const pt=findNearestInSegment(t_s);
+    if(!pt){
+      hideCrosshair('间隔区间（无连续采样，不跨间隔吸附）','Gap interval (no continuous sample; not snapping across gap)');
+      return;
+    }
+    showPoint(pt);
+  }
+  if(thrBtn){
+    const thrPath=svg.querySelector('[data-rt-thr-path="1"]');
+    let thrBuilt=false;
+    thrBtn.addEventListener('click',()=>{
+      const on=!svg.classList.contains('show-threads');
+      if(on&&thrPath&&!thrBuilt){
+        thrBuilt=true;
+        const segsD=[];
+        for(const run of runs){
+          let cmd='M',sub='';
+          for(const pt of run.pts){
+            if(pt.thr===null){cmd='M';continue;}
+            const tx=Math.round(78+860*clamp01((pt.t_s-tMin)/tSpan));
+            const ty=Math.round(213-74*clamp01(pt.thr/yMaxThr));
+            sub+=cmd+tx+','+ty;cmd='L';
+          }
+          if(sub)segsD.push(sub);
+        }
+        thrPath.setAttribute('d',segsD.join(''));
+      }
+      svg.classList.toggle('show-threads',on);
+      thrBtn.setAttribute('aria-pressed',on?'true':'false');
+      if(activeIdx>=0&&validPts[activeIdx])showPoint(validPts[activeIdx]);
+    });
+  }
+  hit.addEventListener('pointermove',ev=>handlePointer(ev.clientX,ev.clientY));
+  hit.addEventListener('pointerdown',ev=>handlePointer(ev.clientX,ev.clientY));
+  hit.addEventListener('touchmove',ev=>{if(ev.touches&&ev.touches[0])handlePointer(ev.touches[0].clientX,ev.touches[0].clientY);},{passive:true});
+  svg.addEventListener('pointerleave',()=>{if(document.activeElement!==svg)hideCrosshair();});
+  svg.addEventListener('keydown',ev=>{
+    if(!validPts.length)return;
+    if(ev.key==='ArrowRight'){ev.preventDefault();showPoint(validPts[activeIdx<0?0:Math.min(validPts.length-1,activeIdx+1)]);}
+    else if(ev.key==='ArrowLeft'){ev.preventDefault();showPoint(validPts[activeIdx<0?validPts.length-1:Math.max(0,activeIdx-1)]);}
+    else if(ev.key==='Home'){ev.preventDefault();showPoint(validPts[0]);}
+    else if(ev.key==='End'){ev.preventDefault();showPoint(validPts[validPts.length-1]);}
+  });
+}
+function syncDialog(){
+  const dlg=document.getElementById('path-event-dialog');
+  const prof=dlg?dlg.querySelector('.ov-rt-profile'):document.querySelector('.ov-rt-profile');
+  if(dlg)dlg.classList.toggle('is-rt-profile',!!(dlg.querySelector('.ov-rt-profile')));
+  if(prof)initProfile(prof);
+}
+document.addEventListener('cgat-story-open',syncDialog);
+const dlg=document.getElementById('path-event-dialog');
+if(dlg){
+  dlg.addEventListener('close',()=>dlg.classList.remove('is-rt-profile'));
+  const body=dlg.querySelector('[data-story-content]');
+  if(body&&typeof MutationObserver!=='undefined'){
+    new MutationObserver(syncDialog).observe(body,{childList:true});
+  }
+}
+syncDialog();
 })();</script>"""
