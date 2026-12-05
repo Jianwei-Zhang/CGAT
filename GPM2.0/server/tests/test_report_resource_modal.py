@@ -274,7 +274,7 @@ class ReportResourceModalTests(unittest.TestCase):
         rp = _make_realistic_8tool_profile(n_rows=20, cutoff="pre_delivery", flags=["pre_delivery"])
         vm = {"lgz_summary": {"timing": {"units": [], "resource_profile": rp}}}
         html = _runtime_bar_html(vm)
-        self.assertIn('button type="button" class="ov-runtime-bar is-profile-v1" data-story-open="ov-runtime-modal"', html)
+        self.assertIn('button type="button" class="ov-runtime-bar ov-rt-card-btn is-profile-v1" data-story-open="ov-runtime-modal"', html)
         self.assertIn('<template id="ov-runtime-modal" data-title-zh="运行耗时与资源详情" data-title-en="Runtime &amp; Resource Details">', html)
         self.assertIn('class="ov-rt-profile" data-rt-profile="1"', html)
         self.assertIn("Pre-delivery snapshot", html)
@@ -381,10 +381,10 @@ class ReportResourceModalTests(unittest.TestCase):
             "flags": [],
         }
         html = _runtime_bar_html({"lgz_summary": {"timing": {"resource_profile": rp}}})
-        # Collapsed bar must label single-proc RSS distinctly and NOT claim Peak tree RSS
+        # Collapsed 4th-card trigger must label single-proc RSS distinctly and NOT claim Peak tree RSS
         bar = html.split("</button>", 1)[0]
         self.assertIn("Single-proc RSS", bar)
-        self.assertNotIn("Peak tree RSS", bar)
+        self.assertNotIn("Peak RSS", bar)
         self.assertIn("0s", bar)
         self.assertIn("0 CPU-h", bar)
         # KPI 2: Peak concurrent tree RSS is Not recorded, while wait4 max is 2.00 GiB
@@ -941,6 +941,157 @@ setTimeout(() => {
         proc = subprocess.run([node_bin, "-e", harness], env=env, text=True, capture_output=True, timeout=15)
         self.assertEqual(proc.returncode, 0, f"Node harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
         self.assertIn("NODE_HARNESS_OK", proc.stdout)
+
+    def test_option_a_fourth_card_replaces_chr_coverage_and_folds_t2t_and_ref_pct(self):
+        # Dead helper removed
+        self.assertFalse(hasattr(ros, "_svg_chr_coverage_t2t"))
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+
+        # 1) Layer C v1 mode inside 2x2 .ov-charts-grid
+        vm_v1 = workspace(Path(tmp.name) / "v1", "success")
+        vm_v1["lgz_summary"]["timing"]["resource_profile"] = _make_realistic_8tool_profile(n_rows=24)
+        page_v1 = render_overview(vm_v1)
+
+        # Exactly 4 chart cards inside .ov-charts-grid (excluding inert <template> modal cards); Runtime & Resources replaces Chr Coverage & T2T
+        grid_block = page_v1.split('<div class="ov-charts-grid">', 1)[1].split('<script type="application/json" id="ov-stage-data">', 1)[0]
+        grid_visible = re.sub(r'<template id="ov-runtime-modal".*?</template>', "", grid_block, flags=re.S)
+        self.assertEqual(grid_visible.count('<article class="ov-chart-card'), 4)
+        self.assertNotIn("Chr Coverage &amp; T2T", grid_visible)
+        self.assertNotIn("染色体覆盖与 T2T", grid_visible)
+        self.assertIn("Runtime &amp; Resources", grid_visible)
+        self.assertIn("运行耗时与资源", grid_visible)
+        self.assertIn("Details &amp; Curves ↗", grid_visible)
+        self.assertIn("详情 &amp; 曲线 ↗", grid_visible)
+        self.assertIn("ov-rt-mini-grid", grid_visible)
+        self.assertIn("Peak Storage", grid_visible)
+        # Standalone bottom runtime bar removed (runtime opener is inside the 4th <article class="ov-chart-card ov-rt-card">)
+        after_grid = grid_visible.split("</article>")[-1]
+        self.assertNotIn("ov-runtime-bar", after_grid)
+
+        # Whole-genome T2T & Avg coverage folded into Chart 3 (Structural Completeness) header meta
+        c3_card = grid_block.split("Structural Completeness", 1)[1].split("</article>", 1)[0]
+        c3_head = c3_card.split("<svg", 1)[0]
+        self.assertTrue("T2T " in c3_head or "Gap-free " in c3_head, c3_head)
+        self.assertIn("Avg ", c3_head)
+        self.assertIn("均覆盖 ", c3_head)
+
+        # Per-chromosome vs Ref % folded into P1 .ov-chr-stats and stage_payload
+        self.assertIn('class="ov-track-list" aria-label="Chromosome coverage"', page_v1)
+        self.assertIn('data-ov-cov', page_v1)
+        self.assertIn('title="Assembly / Ref:', page_v1)
+        m_stage = re.search(r'<script type="application/json" id="ov-stage-data">(.*?)</script>', page_v1, re.S)
+        self.assertIsNotNone(m_stage)
+        stage_data = json.loads(m_stage.group(1))
+        self.assertIn("ref", stage_data)
+        self.assertTrue(all(v > 0 for v in stage_data["ref"].values()))
+        first_stage = stage_data["stages"][stage_data["order"][0]]
+        self.assertTrue(all("bp" in r for r in first_stage["rows"].values()))
+
+        # 2) Legacy mode renders inside 4th card with legacy modal and zero fabricated v1 metrics
+        vm_leg = workspace(Path(tmp.name) / "leg", "success")
+        vm_leg["lgz_summary"]["timing"] = {
+            "peak_rss_mb": 1024.0,
+            "units": [{"unit": "q0", "stage": "q0", "status": "success", "execution": "computed", "elapsed_seconds": 35.0, "peak_rss_mb": 1024.0}],
+        }
+        page_leg = render_overview(vm_leg)
+        self.assertIn("ov-rt-card-btn is-legacy", page_leg)
+        self.assertIn('aria-label="Unit duration breakdown"', page_leg)
+        self.assertNotIn('data-rt-profile="1"', page_leg)
+
+        # 3) No timing data at all renders symmetric empty-state inside 4th card
+        vm_empty = workspace(Path(tmp.name) / "empty", "success")
+        vm_empty["lgz_summary"]["timing"] = {}
+        vm_empty["refinement_summary"]["tools"] = []
+        vm_empty["manual_summary"] = {"batches": []}
+        page_empty = render_overview(vm_empty)
+        self.assertIn("ov-rt-card-empty", page_empty)
+        self.assertIn("No runtime or resource telemetry recorded", page_empty)
+        self.assertIn("暂无运行耗时与资源记录", page_empty)
+
+        # 4) No reference tracks (e.g., Mode B/C without external reference) omits vs Ref % and Avg coverage cleanly
+        vm_noref = workspace(Path(tmp.name) / "noref", "success")
+        vm_noref["lgz_summary"]["reference_tracks"] = {}
+        page_noref = render_overview(vm_noref)
+        p1_noref = page_noref.split('class="ov-track-list"', 1)[1].split('<div class="ov-subblock">', 1)[0]
+        self.assertNotIn("data-ov-cov", p1_noref)
+        self.assertNotIn('class="ov-chr-cov', page_noref)
+        c3_noref = page_noref.split("Structural Completeness", 1)[1].split("<svg", 1)[0]
+        self.assertNotIn("Avg ", c3_noref)
+        self.assertNotIn("均覆盖 ", c3_noref)
+
+        # 5) Dynamic stage switching updates data-ov-cov via Node harness
+        node_bin = shutil.which("node")
+        if node_bin:
+            script_js = re.search(r"<script[^>]*>(.*)</script>", SCRIPT, re.S).group(1)
+            stage_data_custom = {
+                "domain": 1000,
+                "active": "q3",
+                "order": ["q0", "q3"],
+                "ref": {"chr1": 1000},
+                "stages": {
+                    "q0": {"tag": "q0", "zh": "q0", "en": "q0", "href": "#q0", "jump_zh": "q0", "jump_en": "q0", "show_tel": False, "is_final": False,
+                           "rows": {"chr1": {"l": "600 bp", "bp": 600, "g": 2, "s": [[0, 600, 0]]}}},
+                    "q3": {"tag": "q3", "zh": "q3", "en": "q3", "href": "#q3", "jump_zh": "q3", "jump_en": "q3", "show_tel": True, "is_final": True,
+                           "rows": {"chr1": {"l": "985 bp", "bp": 985, "g": 0, "s": [[0, 985, 0]]}}},
+                },
+                "tel": {},
+                "cen": {},
+            }
+            js_test = r"""
+const assert = require('assert');
+class CL { constructor(a=[]) { this.s = new Set(a); } contains(c){return this.s.has(c);} toggle(c,f){const on=f===undefined?!this.s.has(c):!!f;if(on)this.s.add(c);else this.s.delete(c);return on;} }
+class E {
+  constructor(t, a={}) { this.tagName=t.toUpperCase(); this.attrs={}; this.dataset={}; this.classList=new CL(); this.children=[]; this.listeners={}; this.style={}; this.textContent=''; this.title=''; for (const [k,v] of Object.entries(a)) this.setAttribute(k,v); }
+  setAttribute(k,v){ v=String(v); this.attrs[k]=v; if(k==='class') this.classList=new CL(v.split(/\s+/).filter(Boolean)); if(k.startsWith('data-')) this.dataset[k.slice(5).replace(/-([a-z])/g,(_,c)=>c.toUpperCase())]=v; }
+  getAttribute(k){ return this.attrs[k] ?? null; }
+  append(...ns){ for(const n of ns){ if(n&&n._f)this.append(...n.children); else this.children.push(n); } }
+  appendChild(n){ this.append(n); return n; }
+  replaceChildren(...ns){ this.children=[]; this.append(...ns); }
+  addEventListener(ev,fn){ (this.listeners[ev]||=[]).push(fn); }
+  dispatchEvent(ev){ for(const fn of (this.listeners[ev.type]||[])) fn(ev); }
+  matches(sel){ const m=sel.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/); if(!m) return false; const cur=this.getAttribute(m[1]); return m[2]===undefined?cur!==null:cur===m[2]; }
+  querySelectorAll(sel){ const out=[]; const w=n=>{ for(const c of n.children){ if(c.matches(sel)) out.push(c); w(c); } }; w(this); return out; }
+  querySelector(sel){ return this.querySelectorAll(sel)[0]||null; }
+}
+const card = new E('section', { id: 'assembly-overview' });
+const btnQ0 = new E('button', { 'data-ov-stage': 'q0', 'data-ov-idx': '0' });
+const btnQ3 = new E('button', { 'data-ov-stage': 'q3', 'data-ov-idx': '1' });
+const row = new E('details', { 'data-ov-chr': 'chr1' });
+const lenEl = new E('small', { 'data-ov-len': '' });
+const covEl = new E('small', { 'data-ov-cov': '' });
+const gapEl = new E('small', { 'data-ov-gap': '' });
+const rail = new E('span', { 'data-ov-rail': '' });
+row.append(lenEl, covEl, gapEl, rail);
+card.append(btnQ0, btnQ3, row);
+const raw = new E('script', { id: 'ov-stage-data' });
+raw.textContent = process.env.STAGE_JSON;
+global.document = {
+  getElementById(id){ return id==='assembly-overview'?card:(id==='ov-stage-data'?raw:null); },
+  querySelector(){ return null; },
+  createDocumentFragment(){ const f=new E('frag'); f._f=true; return f; },
+  createElement(t){ return new E(t); },
+  addEventListener(){},
+};
+new Function(process.env.RT_SCRIPT)();
+btnQ0.dispatchEvent({ type: 'click' });
+assert.strictEqual(covEl.textContent, '60.0%');
+assert.strictEqual(covEl.classList.contains('is-low'), true);
+assert.ok(covEl.title.includes('600 / 1,000 bp (60.0%)'), covEl.title);
+btnQ3.dispatchEvent({ type: 'click' });
+assert.strictEqual(covEl.textContent, '98.5%');
+assert.strictEqual(covEl.classList.contains('is-low'), false);
+assert.ok(covEl.title.includes('985 / 1,000 bp (98.5%)'), covEl.title);
+console.log('STAGE_COV_OK');
+"""
+            p = subprocess.run(
+                [node_bin, "-e", js_test],
+                env={"PATH": str(Path(node_bin).parent), "STAGE_JSON": json.dumps(stage_data_custom), "RT_SCRIPT": script_js},
+                text=True, capture_output=True, timeout=15,
+            )
+            self.assertEqual(p.returncode, 0, f"Stage cov Node test failed:\n{p.stdout}\n{p.stderr}")
+            self.assertIn("STAGE_COV_OK", p.stdout)
 
 
 if __name__ == "__main__":

@@ -951,8 +951,8 @@ def _donut_svg(cx, cy, r, sw, slices, center_big, center_sub):
     return "".join(out)
 
 
-def _svg_donuts(sv, fstats, tel_info, lgz, colors, auto, eo=None):
-    """Chart 3: Refined 3-donut structural completeness trio + Anchoring & N% header meta."""
+def _svg_donuts(sv, fstats, tel_info, lgz, colors, auto, eo=None, chr_order=None):
+    """Chart 3: Refined 3-donut structural completeness trio + T2T/Ref coverage/Anchoring/N% header meta."""
     W, H = 460, 172
     r, sw, cy = 34, 8.5, 58
     cxs = (78, 230, 382)
@@ -1056,31 +1056,14 @@ def _svg_donuts(sv, fstats, tel_info, lgz, colors, auto, eo=None):
     )
     svg.append("</svg>")
 
-    # Header right meta: Anchoring rate & N%
+    # Header right meta: T2T / Avg vs Ref coverage (absorbed from retired Chart 4) + Anchoring rate & N%
     meta_bits = []
-    sel_bp = (lgz.get("q0") or {}).get("selected_source_bp")
-    in_bp = sum(int((a.get("stats") or {}).get("length_bp") or 0) for a in assemblies)
-    if sel_bp and in_bp > 0:
-        anc = min(100.0, 100.0 * sel_bp / in_bp)
-        meta_bits.append(bi(f"锚定 {anc:.1f}%", f"Anchored {anc:.1f}%"))
-    tot_fin_bp = (fstats or {}).get("total_bp") or (sv.get("q3") or {}).get("length_bp") or 0
-    fin_nbp = (fstats or {}).get("gap_bp") if fstats is not None else (sv.get("q3") or {}).get("n_bp")
-    if tot_fin_bp > 0 and fin_nbp is not None:
-        npct = 100.0 * fin_nbp / tot_fin_bp
-        meta_bits.append(f"N {npct:.2f}%")
-    meta = f'<span class="ov-chart-meta">{" · ".join(meta_bits)}</span>' if meta_bits else ""
-    return "".join(svg), meta
-
-
-def _svg_chr_coverage_t2t(lgz, chr_order, fstats, tel_info, cen_map):
-    """Chart 4: Per-chromosome Assembly/Ref coverage ratio & T2T structural badges."""
-    W, H = 460, 172
     refs = lgz.get("reference_tracks") or {}
     chrs_map = {c.get("chromosome"): c for c in (lgz.get("chromosomes") or []) if isinstance(c, dict)}
     fper = (fstats or {}).get("per_chr") or {}
-
-    items = []
-    for cname in chr_order:
+    cnames = list(chr_order or []) or list(fper.keys()) or list(chrs_map.keys())
+    cov_items = []
+    for cname in cnames:
         if cname in fper:
             clen, cgaps = fper[cname]["len"], fper[cname]["gaps"]
         elif cname in chrs_map:
@@ -1093,71 +1076,30 @@ def _svg_chr_coverage_t2t(lgz, chr_order, fstats, tel_info, cen_map):
         tpair = tel_info["per_chr"].get(cname) if tel_info["available"] else None
         ok5 = bool(tpair and tpair[0] in ("already_present", "extended", "accepted", "added"))
         ok3 = bool(tpair and tpair[1] in ("already_present", "extended", "accepted", "added"))
-        has_cen = bool(cen_map.get(cname))
         is_t2t = (cgaps == 0) and (not tel_info["available"] or (ok5 and ok3))
-        items.append({
-            "chr": cname, "len": clen, "gaps": cgaps, "ref_len": rlen,
-            "ratio": ratio, "ok5": ok5, "ok3": ok3, "has_cen": has_cen, "t2t": is_t2t,
-        })
-
-    if not items:
-        return '<p class="muted" style="margin:.5rem 0">' + bi("暂无染色体统计数据。", "No chromosome data.") + "</p>", ""
-
-    has_ref = any(x["ratio"] is not None for x in items)
-    max_len = max(1, max(x["len"] for x in items))
-    shown = items[:6] if len(items) > 6 else items
-    row_h = min(24.0, (H - 34.0) / max(1, len(shown)))
-    bar_x, bar_w = 92, 198
-
-    svg = [f'<svg class="ov-svg" viewBox="0 0 {W} {H}" role="img" aria-label="Chromosome coverage">']
-    # Reference 100% dashed vertical guide line
-    if has_ref:
-        svg.append(f'<line x1="{bar_x + bar_w}" y1="10" x2="{bar_x + bar_w}" y2="{12 + len(shown) * row_h:.1f}" stroke="var(--border-default)" stroke-dasharray="2.5 3"/>')
-        svg.append(f'<text x="{bar_x + bar_w}" y="{H - 8}" text-anchor="end" class="ov-ax-txt">Ref 100%</text>')
-
-    for i, it in enumerate(shown):
-        y = 14 + i * row_h
-        frac = min(1.0, (it["ratio"] / 100.0)) if (has_ref and it["ratio"] is not None) else (it["len"] / max_len)
-        bw = max(4.0, bar_w * frac)
-        if it["t2t"]:
-            fill = "var(--gen-closed)"
-        elif has_ref and it["ratio"] is not None and it["ratio"] < 70.0:
-            fill = "var(--gen-patch)"
+        cov_items.append((ratio, is_t2t))
+    if cov_items:
+        t2t_n = sum(1 for _, ok in cov_items if ok)
+        if tel_info["available"]:
+            meta_bits.append(f"T2T {t2t_n}/{len(cov_items)}")
         else:
-            fill = "var(--brand)"
-        tip = f'{it["chr"]}: {it["len"]:,} bp' + (f' / Ref {it["ref_len"]:,} bp ({it["ratio"]:.1f}%)' if it["ratio"] is not None else "") + f' · {it["gaps"]} gaps'
-        svg.append(f'<text x="{bar_x - 8}" y="{y + 10:.1f}" text-anchor="end" class="ov-bar-lbl">{esc(it["chr"])}</text>')
-        svg.append(f'<rect x="{bar_x}" y="{y + 2:.1f}" width="{bar_w}" height="10" rx="2" fill="var(--surface-muted)"/>')
-        svg.append(f'<rect x="{bar_x}" y="{y + 2:.1f}" width="{bw:.1f}" height="10" rx="2" fill="{fill}" opacity=".9"><title>{esc(tip)}</title></rect>')
+            meta_bits.append(bi(f"无Gap {t2t_n}/{len(cov_items)}", f"Gap-free {t2t_n}/{len(cov_items)}"))
+        ratios = [r for r, _ in cov_items if r is not None]
+        if ratios:
+            avg_cov = sum(ratios) / len(ratios)
+            meta_bits.append(bi(f"均覆盖 {avg_cov:.1f}%", f"Avg {avg_cov:.1f}%"))
 
-        val_str = f"{it['ratio']:.1f}%" if it["ratio"] is not None else _fmt_compact_bp(it["len"])
-        t_str = f" · {'●' if it['ok5'] else '○'}{'●' if it['ok3'] else '○'}" if tel_info["available"] else ""
-        c_str = " ◆" if it["has_cen"] else ""
-        vcls = "ov-bar-val is-win" if it["t2t"] else "ov-bar-val"
-        svg.append(f'<text x="{bar_x + bar_w + 8}" y="{y + 10:.1f}" class="{vcls}">{esc(val_str)} · {it["gaps"]}G{t_str}{c_str}</text>')
-
-    # Compact symbol legend bottom-left
-    leg_bits = []
-    if tel_info["available"]:
-        leg_bits.append("●/○ 5′/3′ 端粒" )
-    if any(x["has_cen"] for x in items):
-        leg_bits.append("◆ 着丝粒")
-    if len(items) > len(shown):
-        leg_bits.append(f"前 {len(shown)}/{len(items)} 条")
-    if leg_bits:
-        svg.append(f'<text x="{bar_x}" y="{H - 8}" class="ov-leg-txt">{esc(" · ".join(leg_bits))}</text>')
-    svg.append("</svg>")
-
-    t2t_n = sum(1 for x in items if x["t2t"])
-    meta_bits = []
-    if tel_info["available"]:
-        meta_bits.append(f"T2T {t2t_n}/{len(items)}")
-    else:
-        meta_bits.append(bi(f"无Gap {t2t_n}/{len(items)}", f"Gap-free {t2t_n}/{len(items)}"))
-    if has_ref:
-        avg_cov = sum(x["ratio"] for x in items if x["ratio"] is not None) / max(1, sum(1 for x in items if x["ratio"] is not None))
-        meta_bits.append(bi(f"均覆盖 {avg_cov:.1f}%", f"Avg {avg_cov:.1f}%"))
-    meta = f'<span class="ov-chart-meta">{" · ".join(meta_bits)}</span>'
+    sel_bp = (lgz.get("q0") or {}).get("selected_source_bp")
+    in_bp = sum(int((a.get("stats") or {}).get("length_bp") or 0) for a in assemblies)
+    if sel_bp and in_bp > 0:
+        anc = min(100.0, 100.0 * sel_bp / in_bp)
+        meta_bits.append(bi(f"锚定 {anc:.1f}%", f"Anchored {anc:.1f}%"))
+    tot_fin_bp = (fstats or {}).get("total_bp") or (sv.get("q3") or {}).get("length_bp") or 0
+    fin_nbp = (fstats or {}).get("gap_bp") if fstats is not None else (sv.get("q3") or {}).get("n_bp")
+    if tot_fin_bp > 0 and fin_nbp is not None:
+        npct = 100.0 * fin_nbp / tot_fin_bp
+        meta_bits.append(f"N {npct:.2f}%")
+    meta = f'<span class="ov-chart-meta">{" · ".join(meta_bits)}</span>' if meta_bits else ""
     return "".join(svg), meta
 
 
@@ -2641,44 +2583,83 @@ def _resource_profile_runtime_html(vm, rp):
         pct = 100.0 * sv / max(1e-9, share_tot)
         dur = _rp_fmt_dur(sv) or "0s"
         tip = f"{zh} / {en}: {dur} ({pct:.1f}%)"
-        bar_segs.append(f'<span class="ov-rt-seg" style="width:{max(1.2, pct):.3f}%;background:{col}" title="{esc(tip)}"></span>')
+        bar_segs.append(f'<span class="ov-rt-seg rt-g-{grp_key}" style="width:{max(1.2, pct):.1f}%" title="{esc(tip)}"></span>')
 
-    # Collapsed Entry Bar (Desktop: Wall · CPU-h · sampled peak RSS · compact hint · stage strip · Details ↗)
+    # 4th Overview Card Body (2x2 mini KPI grid + stacked stage bar + concise legend + quota/cache footer)
     wall_txt = _rp_fmt_dur(wall_s)
     cpu_txt = _rp_fmt_cpuh(cpu_s)
+    avg_c_txt = _rp_fmt_cores(avg_cores)
     rss_txt = _rp_fmt_gib(tree_peak_b)
     single_txt = _rp_fmt_gib(single_max_b)
     stor_txt = _rp_fmt_gib(stor_peak_b)
 
-    bar_bits = [
-        f'<span class="ov-rt-head">{bi("运行耗时", "Wall")} <b>{esc(wall_txt) if wall_txt is not None else "—"}</b></span>'
-    ]
-    if cpu_txt is not None:
-        bar_bits.append(f'<span class="ov-rt-chip ov-rt-hide-sm">{bi("CPU", "CPU")} <b>{esc(cpu_txt)}</b></span>')
     if rss_txt is not None:
-        bar_bits.append(f'<span class="ov-rt-mem">{bi("进程树峰值 RSS", "Peak tree RSS")} <b>{esc(rss_txt)}</b></span>')
+        rss_tile_lbl = bi("峰值树内存", "Peak RSS")
+        rss_tile_val = esc(rss_txt)
+        rss_tile_cls = " is-ok"
     elif single_txt is not None:
-        bar_bits.append(f'<span class="ov-rt-mem">{bi("单进程峰值 RSS", "Single-proc RSS")} <b>{esc(single_txt)}</b></span>')
-    if stor_txt is not None:
-        bar_bits.append(f'<span class="ov-rt-chip ov-rt-hide-sm">{bi("存储峰值", "Peak disk")} <b>{esc(stor_txt)}</b></span>')
+        rss_tile_lbl = bi("单进程峰值", "Single-proc RSS")
+        rss_tile_val = esc(single_txt)
+        rss_tile_cls = ""
     else:
-        req_t = _rp_int_nonneg(env.get("requested_threads"))
-        mem_l = _rp_nonneg(env.get("memory_limit_gib"))
-        if req_t is not None or mem_l is not None:
-            q_parts = []
-            if req_t is not None:
-                q_parts.append(f"{req_t}C")
-            if mem_l is not None:
-                q_parts.append(_rp_fmt_gib_num(mem_l))
-            bar_bits.append(f'<span class="ov-rt-chip ov-rt-hide-sm">{bi("配额", "Quota")} <b>{esc(" / ".join(q_parts))}</b></span>')
+        rss_tile_lbl = bi("峰值树内存", "Peak RSS")
+        rss_tile_val = "—"
+        rss_tile_cls = ""
+
+    cpu_tile_parts = []
+    if cpu_txt is not None:
+        cpu_tile_parts.append(cpu_txt)
+    if avg_c_txt is not None:
+        cpu_tile_parts.append(f"{avg_c_txt}C")
+    cpu_tile_val = esc(" · ".join(cpu_tile_parts)) if cpu_tile_parts else "—"
+
+    mini_grid = (
+        '<span class="ov-rt-mini-grid">'
+        f'<span class="ov-rt-mini-tile"><small>{bi("墙钟", "Wall")}</small><b>{esc(wall_txt) if wall_txt is not None else "—"}</b></span>'
+        f'<span class="ov-rt-mini-tile"><small>{rss_tile_lbl}</small><b class="{rss_tile_cls.strip()}">{rss_tile_val}</b></span>'
+        f'<span class="ov-rt-mini-tile"><small>{bi("核时 / 有效核", "CPU-h / Cores")}</small><b>{cpu_tile_val}</b></span>'
+        f'<span class="ov-rt-mini-tile"><small>{bi("峰值存储", "Peak Storage")}</small><b>{esc(stor_txt) if stor_txt is not None else "—"}</b></span>'
+        "</span>"
+    )
+
+    top_card_stages = sorted(share_items, key=lambda x: -x[4])[:4]
+    card_leg_bits = [
+        f'<span class="ov-rt-item"><i class="rt-d rt-g-{grp_key}"></i>{_rp_bi(zh, en)} <b>{esc(_rp_fmt_dur(sv) or "0s")}</b></span>'
+        for grp_key, zh, en, _, sv in top_card_stages
+    ]
+    stage_block = ""
     if bar_segs:
-        bar_bits.append(f'<span class="ov-rt-track ov-rt-hide-sm" aria-hidden="true">{"".join(bar_segs)}</span>')
-    bar_bits.append(f'<span class="ov-rt-more">{bi("详情 ↗", "Details ↗")}</span>')
+        stage_block = (
+            '<span class="ov-rt-card-stage">'
+            f'<span class="ov-rt-track" aria-hidden="true">{"".join(bar_segs)}</span>'
+            f'<span class="ov-rt-card-leg">{"".join(card_leg_bits)}</span>'
+            "</span>"
+        )
+
+    foot_bits = []
+    req_t_f = _rp_int_nonneg(env.get("requested_threads"))
+    mem_l_f = _rp_nonneg(env.get("memory_limit_gib"))
+    if req_t_f is not None or mem_l_f is not None:
+        qp = []
+        if req_t_f is not None:
+            qp.append(f"{req_t_f}C")
+        if mem_l_f is not None:
+            qp.append(_rp_fmt_gib_num(mem_l_f))
+        foot_bits.append(esc(" / ".join(qp)))
+    rc_f = _rp_str(env.get("run_class"))
+    if rc_f in _RP_RUN_CLASS_LABELS:
+        foot_bits.append(bi(_RP_RUN_CLASS_LABELS[rc_f][0], _RP_RUN_CLASS_LABELS[rc_f][1]))
+    cs_f = _rp_str(env.get("cache_scope"))
+    if cs_f in _RP_CACHE_SCOPE_LABELS:
+        foot_bits.append(bi(_RP_CACHE_SCOPE_LABELS[cs_f][0], _RP_CACHE_SCOPE_LABELS[cs_f][1]))
+    foot_html = f'<span class="ov-rt-card-foot">{" · ".join(foot_bits)}</span>' if foot_bits else ""
 
     bar_html = (
-        '<button type="button" class="ov-runtime-bar is-profile-v1" data-story-open="ov-runtime-modal" '
-        'title="点击查看运行耗时、资源曲线、工具对比与阶段明细 / Click for runtime, telemetry timeline, tool comparison & stage details">'
-        + "".join(bar_bits)
+        '<button type="button" class="ov-runtime-bar ov-rt-card-btn is-profile-v1" data-story-open="ov-runtime-modal" '
+        'title="点击查看运行耗时、资源曲线、工具对比与阶段明细 / Click for runtime, telemetry timeline, tool comparison &amp; stage details">'
+        + mini_grid
+        + stage_block
+        + foot_html
         + "</button>"
     )
 
@@ -2855,8 +2836,8 @@ def _resource_profile_runtime_html(vm, rp):
         top_shares = sorted(share_items, key=lambda x: -x[4])[:3]
         k5_bar = f'<div class="ov-rt-kpi-bar" aria-hidden="true">{"".join(bar_segs)}</div>'
         k5_subs = [
-            f'<span><i class="ov-rt-dot" style="background:{col}"></i>{bi(zh, en)} <b>{esc(_rp_fmt_dur(sv))}</b> ({100.0 * sv / share_tot:.0f}%)</span>'
-            for _, zh, en, col, sv in top_shares
+            f'<span><i class="rt-d rt-g-{grp_key}"></i>{_rp_bi(zh, en)} <b>{esc(_rp_fmt_dur(sv))}</b> ({100.0 * sv / share_tot:.0f}%)</span>'
+            for grp_key, zh, en, _, sv in top_shares
         ]
         k5_val = k5_bar
     else:
@@ -2886,7 +2867,7 @@ def _resource_profile_runtime_html(vm, rp):
         sub_html = "".join(f'<div class="ov-rt-kpi-sub">{s}</div>' for s in subs)
         return (
             '<article class="ov-rt-kpi">'
-            f'<div class="ov-rt-kpi-lbl">{bi(title_zh, title_en)}</div>'
+            f'<div class="ov-rt-kpi-lbl">{_rp_bi(title_zh, title_en)}</div>'
             f'<div class="ov-rt-kpi-val">{val_html}</div>'
             f'{sub_html}'
             "</article>"
@@ -3173,24 +3154,89 @@ def _runtime_bar_html(vm):
         segs.append(f'<span class="ov-rt-seg" style="width:{max(1.2, pct):.3f}%;background:{col}" title="{esc(tip)}"></span>')
         legs.append(f'<span class="ov-rt-item"><i class="ov-rt-dot" style="background:{col}"></i>{bi(zh, en)} <b>{esc(dur)}</b></span>')
 
-    mem_bit = f'<span class="ov-rt-mem">{bi("峰值内存", "Peak")} <b>{esc(_fmt_mem(max_rss))}</b></span>' if max_rss else ""
     modal = _runtime_modal_html(units, buckets, total, wall_span, max_rss)
     skipped = [u for u in units if u.get("execution") == "not_run"]
-    role = ""
+    role_html = ""
     if skipped:
         cfg = vm.get("backbone_entry", {})
-        role = bi("初始骨架", "Input backbone") + " · " + (bi("外部比较参考", "External comparison reference") if cfg.get("reference_mode")=="external" else bi("自身骨架坐标", "Initial backbone comparison"))
+        role = bi("初始骨架", "Input backbone") + " · " + (bi("外部比较参考", "External comparison reference") if cfg.get("reference_mode") == "external" else bi("自身骨架坐标", "Initial backbone comparison"))
         role += " · " + bi("未运行", "Not run") + f": {len(skipped)}"
+        role_html = f'<span class="ov-rt-card-foot">{role}</span>'
+
+    n_comp = sum(1 for u in units if u.get("execution") == "computed")
+    n_cache = sum(1 for u in units if u.get("execution") == "cache_reused")
+    time_lbl = bi("墙钟 / 累计", "Wall / Total") if (wall_span is not None and wall_span > 0) else bi("累计耗时", "Runtime")
+    time_val = f"{_fmt_dur(wall_span)} / {_fmt_dur(total)}" if (wall_span is not None and wall_span > 0 and abs(wall_span - total) >= 1.0) else _fmt_dur(total)
+    units_val = bi(f"{len(units)}（算 {n_comp} · 复 {n_cache}）", f"{len(units)} ({n_comp} run · {n_cache} cache)")
+    mem_val = esc(_fmt_mem(max_rss)) if max_rss else bi("未采集", "N/A")
+    mem_cls = "is-ok" if max_rss else ""
+
+    mini_legacy = (
+        '<span class="ov-rt-mini-grid is-legacy">'
+        f'<span class="ov-rt-mini-tile"><small>{time_lbl}</small><b>{esc(time_val)}</b></span>'
+        f'<span class="ov-rt-mini-tile"><small>{bi("执行单元", "Units")}</small><b>{units_val}</b></span>'
+        f'<span class="ov-rt-mini-tile"><small>{bi("峰值内存", "Peak RSS")}</small><b class="{mem_cls}">{mem_val}</b></span>'
+        "</span>"
+    )
+    stage_block = ""
+    if segs:
+        stage_block = (
+            '<span class="ov-rt-card-stage">'
+            f'<span class="ov-rt-track" aria-hidden="true">{"".join(segs)}</span>'
+            f'<span class="ov-rt-card-leg">{"".join(legs[:4])}</span>'
+            "</span>"
+        )
     return (
-        '<button type="button" class="ov-runtime-bar" data-story-open="ov-runtime-modal" '
-        'title="点击查看各任务与工具耗时、时间轴及内存详情 / Click for per-unit & per-tool runtime details">'
-        f'<span class="ov-rt-head">{bi("运行耗时", "Runtime")} <b>{esc(_fmt_dur(total))}</b></span>'
-        f"{role}{mem_bit}"
-        f'<span class="ov-rt-track" aria-hidden="true">{"".join(segs)}</span>'
-        f'<span class="ov-rt-legend">{"".join(legs)}</span>'
-        f'<span class="ov-rt-more">{bi("详情 ↗", "Details ↗")}</span>'
-        "</button>"
+        '<button type="button" class="ov-runtime-bar ov-rt-card-btn is-legacy" data-story-open="ov-runtime-modal" '
+        'title="点击查看各任务与工具耗时、时间轴及内存详情 / Click for per-unit &amp; per-tool runtime details">'
+        + mini_legacy
+        + stage_block
+        + role_html
+        + "</button>"
         + modal
+    )
+
+
+def _runtime_card_html(vm):
+    """Render 4th overview card (Runtime & Resources) in v1, legacy, or symmetric empty mode."""
+    lgz = vm.get("lgz_summary") or {}
+    timing = lgz.get("timing") or {}
+    rp = timing.get("resource_profile")
+    rt_body = _runtime_bar_html(vm)
+    head_bits = []
+    if _is_valid_resource_profile_v1(rp):
+        env = rp.get("environment") or {}
+        cutoff = _rp_str(rp.get("cutoff")) or "pre_delivery"
+        cut_info = _RP_CUTOFF_LABELS.get(cutoff)
+        req_t = _rp_int_nonneg(env.get("requested_threads"))
+        mem_l = _rp_nonneg(env.get("memory_limit_gib"))
+        if req_t is not None and mem_l is not None:
+            head_bits.append(f'<span class="ov-chart-meta">{req_t}C · {esc(_rp_fmt_gib_num(mem_l))}</span>')
+        elif cut_info:
+            head_bits.append(f'<span class="ov-chart-meta">{bi(cut_info[0], cut_info[1])}</span>')
+        head_bits.append(
+            '<button type="button" class="ov-rt-head-cue" data-story-open="ov-runtime-modal">'
+            + bi("详情 & 曲线 ↗", "Details & Curves ↗")
+            + "</button>"
+        )
+    elif rt_body:
+        head_bits.append(
+            '<button type="button" class="ov-rt-head-cue" data-story-open="ov-runtime-modal">'
+            + bi("详情 & 曲线 ↗", "Details & Curves ↗")
+            + "</button>"
+        )
+    else:
+        rt_body = (
+            '<div class="ov-rt-card-empty">'
+            f'<p class="ov-rt-empty-msg">{bi("暂无运行耗时与资源记录", "No runtime or resource telemetry recorded")}</p>'
+            "</div>"
+        )
+    head_right = f'<span class="ov-rt-head-right">{"".join(head_bits)}</span>' if head_bits else ""
+    return (
+        '<article class="ov-chart-card ov-rt-card">'
+        f'<div class="ov-chart-head"><h4>{bi("运行耗时与资源", "Runtime & Resources")}</h4>{head_right}</div>'
+        f"{rt_body}"
+        "</article>"
     )
 
 
@@ -3334,6 +3380,13 @@ def overview_summary_card(vm):
         + "</span></div>"
     )
 
+    refs_map = lgz.get("reference_tracks") or {}
+    ref_lens = {
+        cname: int((refs_map.get(cname) or {}).get("length_bp") or 0)
+        for cname in chr_order
+        if int((refs_map.get(cname) or {}).get("length_bp") or 0) > 0
+    }
+
     def _chr_row_html(cname):
         r = (active_stage["rows"] or {}).get(cname) if active_stage["rows"] else None
         clen = r["len"] if r else 0
@@ -3346,6 +3399,13 @@ def overview_summary_card(vm):
             cen_marks=cen_map.get(cname),
         )
         gcls = "ov-chr-gap is-zero" if cgaps == 0 else "ov-chr-gap"
+        rlen = ref_lens.get(cname, 0)
+        cov_html = ""
+        if rlen > 0:
+            cov_pct = 100.0 * clen / rlen
+            cov_cls = "ov-chr-cov is-low" if cov_pct < 70.0 else "ov-chr-cov"
+            cov_tip = f"Assembly / Ref: {clen:,} / {rlen:,} bp ({cov_pct:.1f}%)"
+            cov_html = f'<small class="{cov_cls}" data-ov-cov title="{esc(cov_tip)}">{cov_pct:.1f}%</small>'
         return (
             f'<details class="ov-chr-row" data-ov-chr="{esc(cname)}">'
             f'<summary>'
@@ -3353,6 +3413,7 @@ def overview_summary_card(vm):
             f'<strong class="ov-chr-name" title="{esc(cname)}">{esc(cname)}</strong>'
             f'<span class="ov-chr-stats">'
             f'<small class="ov-chr-len" data-ov-len>{esc(fmt_bp_short(clen))}</small>'
+            f"{cov_html}"
             f'<small class="{gcls}" data-ov-gap>{cgaps}G</small>'
             f"</span></span>"
             f'<span class="ov-rail" data-ov-rail>{rail}</span>'
@@ -3372,7 +3433,7 @@ def overview_summary_card(vm):
                 + "</details>"
             )
         zbtn = zoom_button("总览 · 阶段演化放大视图", "Overview · Stage Evolution Zoom")
-        p1_tracks = f'<div class="ov-track-frame" data-zoom-frame="1">{ruler}<div class="ov-track-list">{rows_html}</div>{zbtn}</div>'
+        p1_tracks = f'<div class="ov-track-frame" data-zoom-frame="1">{ruler}<div class="ov-track-list" aria-label="Chromosome coverage">{rows_html}</div>{zbtn}</div>'
     else:
         p1_tracks = '<p class="muted" style="margin:.4rem 0">' + bi("当前摘要未附带分阶段片段坐标。", "Per-stage segment coordinates were not recorded.") + "</p>"
 
@@ -3380,13 +3441,14 @@ def overview_summary_card(vm):
         "domain": domain,
         "active": default_key,
         "order": [st["key"] for st in stages if st["rows"]],
+        "ref": ref_lens,
         "stages": {
             st["key"]: {
                 "tag": st["tag"], "zh": st["zh"], "en": st["en"],
                 "href": st["href"], "jump_zh": st["jump_zh"], "jump_en": st["jump_en"],
                 "show_tel": st["show_tel"], "is_final": st["is_final"],
                 "rows": {
-                    cname: {"l": fmt_bp_short(r["len"]), "g": r["gaps"], "s": r["segs"]}
+                    cname: {"l": fmt_bp_short(r["len"]), "bp": int(r["len"]), "g": r["gaps"], "s": r["segs"]}
                     for cname, r in (st["rows"] or {}).items()
                 },
             }
@@ -3403,12 +3465,11 @@ def overview_summary_card(vm):
     }
     payload_json = json.dumps(stage_payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
 
-    # P2: 4 genome quality charts + compact runtime strip
+    # P2: 2x2 Key Metrics grid (Gap Count & Length, Contig Continuity, Structural Completeness, Runtime & Resources)
     c1_svg, c1_meta = _svg_gap_combo(vm, sv, versions, tools, winning_v, fstats, auto, eo)
     c2_svg, c2_meta = _svg_contig_continuity(stages, sv, fstats, auto, eo)
-    c3_svg, c3_meta = _svg_donuts(sv, fstats, tel_info, lgz, colors, auto, eo)
-    c4_svg, c4_meta = _svg_chr_coverage_t2t(lgz, chr_order, fstats, tel_info, cen_map)
-    rt_html = _runtime_bar_html(vm)
+    c3_svg, c3_meta = _svg_donuts(sv, fstats, tel_info, lgz, colors, auto, eo, chr_order=chr_order)
+    rt_card = _runtime_card_html(vm)
 
     p2_html = (
         '<div class="ov-subblock">'
@@ -3417,9 +3478,8 @@ def overview_summary_card(vm):
         f'<article class="ov-chart-card"><div class="ov-chart-head"><h4>{bi("Gap 数量与长度", "Gap Count & Length")}</h4>{c1_meta}</div>{c1_svg}</article>'
         f'<article class="ov-chart-card"><div class="ov-chart-head"><h4>{bi("连续性跃升", "Contig Continuity")}</h4>{c2_meta}</div>{c2_svg}</article>'
         f'<article class="ov-chart-card"><div class="ov-chart-head"><h4>{bi("结构完整度", "Structural Completeness")}</h4>{c3_meta}</div>{c3_svg}</article>'
-        f'<article class="ov-chart-card"><div class="ov-chart-head"><h4>{bi("染色体覆盖与 T2T", "Chr Coverage & T2T")}</h4>{c4_meta}</div>{c4_svg}</article>'
+        f"{rt_card}"
         "</div>"
-        f"{rt_html}"
         "</div>"
     )
 
@@ -3510,7 +3570,7 @@ STYLE = """<style>
 @media (prefers-reduced-motion:reduce){.ov-conn-flow{animation:none}}
 .ov-tel-swatch{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--brand);border:1.5px solid var(--surface-panel);box-shadow:0 0 0 1px var(--brand)}
 .ov-track-frame{position:relative;border:1px solid var(--border-subtle);border-radius:var(--radius);background:var(--surface-panel);overflow:hidden;padding-bottom:2.3rem}
-.ov-axis,.ov-chr-row>summary,.ov-stage-row{display:grid;grid-template-columns:168px minmax(0,1fr);align-items:center;gap:.75rem}
+.ov-axis,.ov-chr-row>summary,.ov-stage-row{display:grid;grid-template-columns:206px minmax(0,1fr);align-items:center;gap:.75rem}
 .ov-axis{padding:.42rem .85rem .36rem;background:var(--surface-subtle);border-bottom:1px solid var(--border-subtle);color:var(--text-secondary);font-size:var(--text-xs);font-weight:600}
 .ov-axis .story-ruler{font-weight:500;color:var(--text-muted);font-size:var(--text-xs)}
 .ov-chr-row{border-bottom:1px solid var(--border-subtle)}
@@ -3522,8 +3582,10 @@ STYLE = """<style>
 .ov-chr-name{display:inline-flex;align-items:center;gap:.32rem;font-family:var(--font-mono);font-size:var(--text-sm);font-weight:600;line-height:1.25;color:var(--text-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ov-chr-name::before{content:'▸';font-size:10px;color:var(--text-muted);flex-shrink:0}
 .ov-chr-row[open]>summary .ov-chr-name::before{content:'▾'}
-.ov-chr-stats{display:inline-flex;align-items:baseline;gap:.3rem;flex-shrink:0;font-variant-numeric:tabular-nums}
+.ov-chr-stats{display:inline-flex;align-items:baseline;gap:.28rem;flex-shrink:0;font-variant-numeric:tabular-nums}
 .ov-chr-len{font-size:var(--text-xs);color:var(--text-muted)}
+.ov-chr-cov{font-family:var(--font-mono);font-size:10.5px;font-weight:500;line-height:1.2;padding:.02rem .24rem;border-radius:3px;background:var(--surface-subtle);border:1px solid var(--border-subtle);color:var(--text-secondary)}
+.ov-chr-cov.is-low{background:var(--tone-warn-bg);border-color:var(--tone-warn-line);color:var(--tone-warn-ink)}
 .ov-chr-gap{font-family:var(--font-mono);font-size:var(--text-xs);font-weight:600;line-height:1.2;padding:.02rem .28rem;border-radius:3px;background:var(--surface-muted);color:var(--text-secondary)}
 .ov-chr-gap.is-zero{background:var(--tone-ok-bg);color:var(--tone-ok-ink)}
 .ov-chr-detail{padding:.38rem .85rem .5rem;border-top:1px dashed var(--border-subtle);background:var(--surface-subtle)}
@@ -3570,9 +3632,9 @@ STYLE = """<style>
 .story-zoom-stage .ov-seg.is-src,.story-zoom-stage .ov-seg.is-gap,.story-zoom-stage .ov-seg.is-patch{min-width:6px}
 .ov-charts-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.8rem}
 .ov-chart-card{display:flex;flex-direction:column;border:1px solid var(--border-subtle);border-radius:var(--radius);background:var(--surface-subtle);padding:.68rem .85rem .58rem;min-width:0}
-.ov-chart-head{display:flex;align-items:baseline;justify-content:space-between;gap:.5rem;margin:0 0 .32rem}
+.ov-chart-head{display:flex;align-items:baseline;justify-content:space-between;gap:.35rem .5rem;flex-wrap:wrap;margin:0 0 .32rem}
 .ov-chart-head h4{margin:0;font-size:var(--text-sub);font-weight:600;color:var(--text-primary)}
-.ov-chart-meta{font-family:var(--font-mono);font-size:var(--text-xs);font-weight:500;line-height:1.2;color:var(--text-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.ov-chart-meta{font-family:var(--font-mono);font-size:var(--text-xs);font-weight:500;line-height:1.25;color:var(--text-muted);font-variant-numeric:tabular-nums}
 .ov-chart-meta.is-ok{color:var(--gen-closed);font-weight:600}
 .ov-svg{display:block;width:100%;height:auto;flex:1 1 auto;background:var(--surface-panel);border:1px solid var(--border-subtle);border-radius:var(--radius-sm);padding:.18rem}
 .ov-ax-txt{font-family:var(--font-mono);font-size:var(--svg-micro);font-weight:500;fill:var(--text-muted)}
@@ -3593,6 +3655,24 @@ STYLE = """<style>
 .ov-bar-val.is-win{fill:var(--gen-closed)}
 .ov-runtime-bar{width:100%;display:flex;align-items:center;gap:.55rem .85rem;flex-wrap:wrap;margin-top:.75rem;padding:.48rem .78rem;border:1px solid var(--border-subtle);border-radius:var(--radius);background:var(--surface-subtle);font-family:var(--font-sans);font-size:var(--text-xs);color:var(--text-secondary);font-variant-numeric:tabular-nums;text-align:left;cursor:pointer;transition:border-color .12s,background .12s,box-shadow .12s}
 .ov-runtime-bar:hover{border-color:var(--brand);background:var(--surface-panel);box-shadow:0 1px 3px rgba(15,23,42,.06)}
+.ov-rt-head-right{display:inline-flex;align-items:center;gap:.45rem;flex-wrap:wrap}
+.ov-rt-head-cue{border:0;background:transparent;padding:0;font-family:var(--font-sans);font-size:var(--text-xs);font-weight:600;color:var(--accent);cursor:pointer;white-space:nowrap}
+.ov-rt-head-cue:hover{text-decoration:underline}
+.ov-rt-head-cue:focus-visible,.ov-rt-card-btn:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+.ov-rt-card-btn{margin-top:0;flex:1 1 auto;min-height:166px;display:flex;flex-direction:column;align-items:stretch;justify-content:space-between;gap:8px;padding:10px 12px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-panel)}
+.ov-rt-card-btn:hover{border-color:var(--accent);background:var(--surface-panel);box-shadow:0 2px 6px rgba(15,23,42,.07)}
+.ov-rt-mini-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 8px;width:100%}
+.ov-rt-mini-grid.is-legacy{grid-template-columns:repeat(3,minmax(0,1fr))}
+.ov-rt-mini-tile{display:flex;flex-direction:column;gap:1px;padding:5px 8px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-subtle);min-width:0}
+.ov-rt-mini-tile small{font-size:10.5px;color:var(--text-muted);line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ov-rt-mini-tile b{font-family:var(--font-mono);font-size:12.5px;font-weight:700;color:var(--ink,var(--text-primary));line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ov-rt-mini-tile b.is-ok{color:var(--gen-closed)}
+.ov-rt-card-stage{display:flex;flex-direction:column;gap:5px;width:100%}
+.ov-rt-card-btn .ov-rt-track{flex:none;width:100%;min-width:0;height:8px}
+.ov-rt-card-leg{display:flex;align-items:center;gap:4px 10px;flex-wrap:wrap;font-size:10.5px;color:var(--text-secondary)}
+.ov-rt-card-foot{font-family:var(--font-mono);font-size:10.5px;color:var(--text-muted);border-top:1px dashed var(--border-subtle);padding-top:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ov-rt-card-empty{flex:1 1 auto;min-height:166px;display:flex;align-items:center;justify-content:center;padding:16px;border:1px dashed var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-panel);text-align:center}
+.ov-rt-empty-msg{margin:0;font-size:var(--text-xs);color:var(--text-muted)}
 .ov-rt-head{white-space:nowrap;color:var(--text-muted)}
 .ov-rt-head b{color:var(--text-primary);font-family:var(--font-mono);font-weight:600}
 .ov-rt-mem{white-space:nowrap;color:var(--text-muted)}
@@ -3711,12 +3791,12 @@ STYLE = """<style>
   .ov-rt-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
 @media (max-width:760px){
-  .ov-axis,.ov-chr-row>summary,.ov-stage-row{grid-template-columns:116px minmax(0,1fr);gap:.45rem;padding-left:.65rem;padding-right:.65rem}
+  .ov-axis,.ov-chr-row>summary,.ov-stage-row{grid-template-columns:144px minmax(0,1fr);gap:.45rem;padding-left:.65rem;padding-right:.65rem}
   .ov-chr-detail{padding:.32rem .65rem .42rem}
   .ov-chr-summary,.ov-stage-lbl{padding-left:.35rem}
   .ov-chr-name{font-size:var(--text-xs)}
   .ov-bar-sep{display:none}
-  .story-zoom-stage .ov-axis,.story-zoom-stage .ov-chr-row>summary,.story-zoom-stage .ov-stage-row{grid-template-columns:136px minmax(0,1fr);gap:0;padding:0}
+  .story-zoom-stage .ov-axis,.story-zoom-stage .ov-chr-row>summary,.story-zoom-stage .ov-stage-row{grid-template-columns:160px minmax(0,1fr);gap:0;padding:0}
 }
 @media (max-width:640px){
   .ov-rt-hide-sm{display:none}
@@ -3862,8 +3942,15 @@ function applyStage(key){
   for(const row of card.querySelectorAll('[data-ov-chr]')){
     const cname=row.dataset.ovChr,info=(st.rows||{})[cname];
     if(!info)continue;
-    const lenEl=row.querySelector('[data-ov-len]'),gapEl=row.querySelector('[data-ov-gap]'),rail=row.querySelector('[data-ov-rail]');
+    const lenEl=row.querySelector('[data-ov-len]'),covEl=row.querySelector('[data-ov-cov]'),gapEl=row.querySelector('[data-ov-gap]'),rail=row.querySelector('[data-ov-rail]');
     if(lenEl)lenEl.textContent=info.l||'';
+    const rlen=(data.ref||{})[cname]||0;
+    if(covEl&&rlen>0&&Number.isFinite(info.bp)){
+      const pct=100*info.bp/rlen;
+      covEl.textContent=pct.toFixed(1)+'%';
+      covEl.classList.toggle('is-low',pct<70);
+      covEl.title='Assembly / Ref: '+info.bp.toLocaleString('en-US')+' / '+rlen.toLocaleString('en-US')+' bp ('+pct.toFixed(1)+'%)';
+    }
     if(gapEl){gapEl.textContent=String(info.g)+'G';gapEl.classList.toggle('is-zero',info.g===0);}
     if(rail)fillRail(rail,cname,info,!!st.show_tel);
     for(const sr of row.querySelectorAll('[data-ov-stage-row]')){
