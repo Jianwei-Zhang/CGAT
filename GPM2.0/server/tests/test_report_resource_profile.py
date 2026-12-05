@@ -441,3 +441,45 @@ class ProfileTests(unittest.TestCase):
         self.assertTrue(t._same_file_key([dev_a, ino, 100, 1, 2], [dev_b, ino, 100, 1, 2]))
         self.assertFalse(t._same_file_key([dev_a, ino, 100, 1, 2], [dev_b, ino, 101, 1, 2]))
         self.assertFalse(t._same_file_key([dev_blk_a, ino, 100, 1, 2], [dev_blk_b, ino, 100, 1, 2]))
+
+    def test_in_place_refresh_embeds_final_profile_and_rebinds_cleanly(self):
+        from report_scenarios_fixture import workspace, RUN
+        from regenerate_reports import main as regen_main
+        from post_lgz_refinement import validate_completion
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "job"
+            workspace(root, "success")
+            l = WorkspaceLayout.detect(root)
+            proof = t._json(l.path(".runtime/refinement/project-delivery/committed.json"))
+            pair = t._receipt_pair(root, [proof["files"][k] for k in ("full", "light")])
+            tr = Trace(RUN)
+            tr.sample(0, 5000, 0)
+            tr.add(1, "delivery", pair)
+            tr.sample(2, 1000, 4)
+            tr.close(2)
+            tr.seal(root, t._binding(root, RUN), pair)
+            t.consolidate(root, tr.inv)
+
+            html_path = l.path("06_report/report.html")
+            self.assertNotIn('data-rt-profile="1"', html_path.read_text())
+
+            # First --in-place refresh embeds cutoff="final" directly into 06_report/report.html
+            regen_main(["--server-dir", str(root), "--in-place"])
+            updated = html_path.read_text()
+            self.assertIn('data-rt-profile="1"', updated)
+            self.assertIn('viewBox="0 0 960 356"', updated)
+            self.assertTrue(validate_completion(root, RUN)[0])
+
+            # Telemetry binding remains valid after rebind; second --in-place stays idempotent
+            prof = optional_resource_profile(l, RUN, detached=True)
+            self.assertIsNotNone(prof)
+            self.assertEqual(prof["cutoff"], "final")
+            regen_main(["--server-dir", str(root), "--in-place"])
+            self.assertTrue(validate_completion(root, RUN)[0])
+            self.assertIsNotNone(optional_resource_profile(l, RUN, detached=True))
+
+            # Tampering with completion receipt afterward still breaks detached_profile verification
+            receipt = root / ".runtime/refinement/completions" / f"{RUN}.json"
+            receipt.write_bytes(receipt.read_bytes() + b" ")
+            self.assertIsNone(optional_resource_profile(l, RUN, detached=True))

@@ -2637,6 +2637,48 @@ def detached_profile(layout, run):
     return profile
 
 
+def rebind_after_overview_refresh(root, run):
+    """Re-seal telemetry completion binding after an authorized in-place overview refresh.
+
+    Only updates completion_digest when baseline_digest and request_digest remain identical,
+    then republishes the consolidated stage_resources.json projection atomically.
+    """
+    _safe_run(run)
+    root = Path(root).resolve()
+    home = _metrics(root)
+    try:
+        envelope = _json(home / "stage_resources.json", 128 << 10)
+    except (FileNotFoundError, OSError, ValueError):
+        return False
+    if envelope.get("schema") != SCHEMA:
+        return False
+    selection = envelope.get("selection")
+    if not isinstance(selection, list) or not selection:
+        return False
+    updated = False
+    for row in selection:
+        if row.get("run_id") != run:
+            continue
+        tail = _shard(home, row["inv"])
+        closed = _json(tail / "closed.json")
+        old_binding = closed.get("binding") or {}
+        new_binding = _binding(root, run, current=(row is selection[-1]))
+        if (
+            old_binding.get("baseline_digest") != new_binding.get("baseline_digest")
+            or old_binding.get("request_digest") != new_binding.get("request_digest")
+            or not new_binding.get("completion_digest")
+        ):
+            raise ValueError("cannot rebind telemetry: non-overview binding changed")
+        if old_binding.get("completion_digest") != new_binding["completion_digest"]:
+            closed["binding"] = new_binding
+            with directory(tail) as dest:
+                atomic(dest, "closed.json", encode(closed))
+            updated = True
+    if updated:
+        consolidate(root, selection[-1]["inv"], publish=True)
+    return updated
+
+
 if __name__ == "__main__" and sys.argv[1:2] == ["--collector"]:
     fd, rx, root, pid, key, inv, run, entry, ns, clock, threads, endpoint, rc = sys.argv[2:]
     try:

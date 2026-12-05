@@ -420,6 +420,30 @@ def regenerate(root, output, *, recover_gap_positions=False):
     return output
 
 
+def refresh_in_place(layout, lock):
+    """Refresh only the receipt-bound 06_report/report.html in place, embedding validated final telemetry."""
+    from refinement_jobs_index import refresh_after_delivery
+    from report_overview_data import current_completion
+    from server_report_collect import optional_resource_profile
+
+    if layout.version != 2:
+        raise ValueError("legacy workspaces have no sealed overview; use --out-dir")
+    lgz = obj(layout.root, layout.relative("report") + "/manifest.json")
+    completion = current_completion(layout, lgz["run_id"], recover=True)
+    if not completion:
+        raise ValueError("no sealed automatic batch; use --out-dir")
+    run = Path(completion).stem
+    profile = optional_resource_profile(layout, lgz["run_id"], detached=True)
+    result = refresh_after_delivery(
+        layout.root, run, lock, verify_content=False, resource_profile=profile
+    )
+    if profile is not None:
+        import resource_telemetry
+
+        resource_telemetry.rebind_after_overview_refresh(layout.root, run)
+    return result
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server-dir", type=Path, required=True)
@@ -438,7 +462,6 @@ def main(argv=None):
     if args.recover_gap_positions:
         parser.error('--recover-gap-positions requires --out-dir')
     from run_all_runner import WorkspaceLock, new_run_id
-    from refinement_jobs_index import refresh_after_delivery
 
     layout = WorkspaceLayout.detect(args.server_dir)
     if layout.version != 2:
@@ -446,14 +469,7 @@ def main(argv=None):
     lock = WorkspaceLock(layout.root, new_run_id())
     lock.acquire()
     try:
-        from report_overview_data import current_completion
-
-        lgz = obj(layout.root, layout.relative("report") + "/manifest.json")
-        completion = current_completion(layout, lgz["run_id"], recover=True)
-        if not completion:
-            raise ValueError("no sealed automatic batch; use --out-dir")
-        run = Path(completion).stem
-        refresh_after_delivery(layout.root, run, lock, verify_content=False)
+        refresh_in_place(layout, lock)
     finally:
         lock.release()
 

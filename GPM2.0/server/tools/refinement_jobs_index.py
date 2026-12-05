@@ -104,7 +104,7 @@ def write_automatic_index(layout, completion_path):
     return index
 
 
-def refresh_after_delivery(root, run_id, lock, *, verify_content=True):
+def refresh_after_delivery(root, run_id, lock, *, verify_content=True, resource_profile=None):
     """Reseal only our previous automatic HTML, under the publishing lock. A
     durable before/after intent makes the two atomic replacements retryable."""
     from refinement_commit import layout_and_lock
@@ -151,7 +151,7 @@ def refresh_after_delivery(root, run_id, lock, *, verify_content=True):
     if actual != old:
         raise ValueError('automatic overview changed before refresh')
     import tempfile
-    html=overview_html(layout,batch,verify_content=verify_content)
+    html=overview_html(layout,batch,verify_content=verify_content,resource_profile=resource_profile)
     with tempfile.TemporaryDirectory(dir=report.parent) as directory:
         staged = Path(directory)/'report.html'
         _write_text(staged, html)

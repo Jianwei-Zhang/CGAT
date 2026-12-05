@@ -99,10 +99,12 @@ def write_html(path, contents):
         temporary.unlink(missing_ok=True)
 
 
-def overview_html(layout, batch=None, *, mode=None, verify_content=False):
+def overview_html(layout, batch=None, *, mode=None, verify_content=False, resource_profile=None):
     from report_overview_data import build_overview_view_model
     from render_overview_report import render_overview as render_page
     vm = build_overview_view_model(layout.root, batch, mode=mode, verify_content=verify_content)
+    if resource_profile is not None:
+        vm["lgz_summary"].setdefault("timing", {})["resource_profile"] = resource_profile
     return render_page(vm)  # Optional telomere link comes from the verified workspace view model.
 
 

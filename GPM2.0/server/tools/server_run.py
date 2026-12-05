@@ -324,6 +324,14 @@ def execute(argv: list[str], server_source: Path) -> int:
         try:
             if telemetry:
                 telemetry.close_session(session, code)
+            if telemetry and session and code == 0:
+                try:
+                    from regenerate_reports import refresh_in_place
+                    layout = WorkspaceLayout.detect(root)
+                    if layout.version == 2:
+                        refresh_in_place(layout, lock)
+                except Exception:
+                    pass
         finally:
             lock.release()
 
