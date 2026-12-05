@@ -1213,7 +1213,35 @@ def _runtime_modal_html(units, buckets, total_sec, wall_span, max_rss):
         t_min = min(x[2] for x in gantt_items)
         t_max = max(x[3] for x in gantt_items)
         span = max(1.0, t_max - t_min)
-        g_shown = gantt_items[:18]
+        g_shown = gantt_items
+        if len(g_shown) > 24:
+            # Collapse repetitive multi-chromosome / multi-assembly prefix batches
+            # so late stages (LGZ, refinement, delivery) are never truncated off the right side.
+            grouped = []
+            buckets_g = {}
+            for item in g_shown:
+                uname, st, t0, t1, sec, is_cached = item
+                pfx = uname.split(":", 1)[0] if ":" in uname else None
+                if pfx in ("ref", "q0_chr", "chr"):
+                    slot = buckets_g.get((pfx, st))
+                    if slot is None:
+                        slot = [f"{pfx}:*", st, t0, t1, float(sec or 0.0), is_cached, 1]
+                        buckets_g[(pfx, st)] = slot
+                        grouped.append(slot)
+                    else:
+                        slot[2] = min(slot[2], t0)
+                        slot[3] = max(slot[3], t1)
+                        slot[4] += float(sec or 0.0)
+                        slot[5] = slot[5] and is_cached
+                        slot[6] += 1
+                else:
+                    grouped.append([uname, st, t0, t1, sec, is_cached, 1])
+            g_shown = [
+                (f"{r[0]} ({r[6]})" if r[6] > 1 else r[0], r[1], r[2], r[3], r[4], r[5])
+                for r in grouped
+            ]
+            if len(g_shown) > 26:
+                g_shown = g_shown[:20] + g_shown[-6:]
         rh_g = 18
         H_g = max(144, 18 + len(g_shown) * rh_g + 22)
         bx_g, bw_g = 128, 312
@@ -1606,12 +1634,19 @@ def _rp_i(val: float) -> str:
 
 
 def _rp_dedup_pts(pts):
-    """Collapse consecutive identical integer SVG points to keep paths lean."""
+    """Collapse consecutive duplicate and collinear integer SVG points to keep paths lean."""
     out = []
     for x, y in pts:
         ix, iy = int(round(x)), int(round(y))
-        if not out or out[-1][0] != ix or out[-1][1] != iy:
-            out.append((ix, iy))
+        if out and out[-1][0] == ix and out[-1][1] == iy:
+            continue
+        if len(out) >= 2:
+            x0, y0 = out[-2]
+            x1, y1 = out[-1]
+            if (x1 - x0) * (iy - y1) == (y1 - y0) * (ix - x1) and (x1 - x0) * (ix - x1) >= 0 and (y1 - y0) * (iy - y1) >= 0:
+                out[-1] = (ix, iy)
+                continue
+        out.append((ix, iy))
     return out
 
 
@@ -1626,6 +1661,8 @@ def _rp_path_d(ipts):
             parts.append(f"h{dx}")
         elif dx == 0:
             parts.append(f"v{dy}")
+        elif dy < 0:
+            parts.append(f"l{dx}{dy}")
         else:
             parts.append(f"l{dx},{dy}")
         px, py = x, y
@@ -2030,6 +2067,7 @@ def _rp_svg_timeline(rp, parsed_rows, force_budget_limited=False):
 
     # Stage background bands behind all 3 tracks (1 rect per band + 2 gutter masks)
     present_groups = []
+    band_rects = []
     for b in bands:
         bs = _rp_nonneg(b.get("start_s"))
         be = _rp_nonneg(b.get("end_s"))
@@ -2043,9 +2081,11 @@ def _rp_svg_timeline(rp, parsed_rows, force_budget_limited=False):
         col = _RP_GROUP_META[grp][2]
         bx0, bx1 = tx(bs), tx(be)
         bw = max(1.0, bx1 - bx0)
-        svg.append(f'<rect x="{_rp_i(bx0)}" y="34" width="{_rp_i(bw)}" height="284" fill="{col}" fill-opacity=".09"/>')
+        band_rects.append(f'<rect x="{_rp_i(bx0)}" y="34" width="{_rp_i(bw)}" height="284" fill="{col}"/>')
         if grp == "parallel":
-            svg.append(f'<rect x="{_rp_i(bx0)}" y="34" width="{_rp_i(bw)}" height="284" fill="url(#ov-rt-hatch-par)"/>')
+            band_rects.append(f'<rect x="{_rp_i(bx0)}" y="34" width="{_rp_i(bw)}" height="284" fill="url(#ov-rt-hatch-par)" fill-opacity="1"/>')
+    if band_rects:
+        svg.append(f'<g fill-opacity=".09">{"".join(band_rects)}</g>')
 
     # Inter-segment gap visual markers (when multiple segments have non-contiguous bounds)
     if len(segs) >= 2:
@@ -2266,7 +2306,9 @@ def _rp_svg_timeline(rp, parsed_rows, force_budget_limited=False):
             tot_pts = _rp_dedup_pts(tot_top)
             ws_line = _rp_path_d(ws_pts)
             tot_line = _rp_path_d(tot_pts)
-            sc_area = f"{tot_line}" + "".join(f"L{x},{y}" for x, y in reversed(ws_pts)) + "Z"
+            rev_ws = list(reversed(ws_pts))
+            sc_tail = _rp_path_d(rev_ws)[1:]  # skip leading M -> prepend L
+            sc_area = f"{tot_line}L{sc_tail}Z"
             svg.append(f'<path class="ov-rt-area is-ws" data-rt-area="1" data-base="{int(DSK_B)}" data-x0="{ws_pts[0][0]}"/>')
             svg.append(f'<path class="ov-rt-line is-ws" data-rt-line="1" d="{ws_line}"/>')
             svg.append(f'<path class="ov-rt-area is-sc" d="{sc_area}"/>')
@@ -2422,33 +2464,26 @@ def _rp_svg_tool_comparisons(rp, unit_rows):
             tlbl = "0" if i == 0 else (f"{val:.0f}{unit_sfx}" if val >= 10 else f"{val:.1f}{unit_sfx}")
             svg.append(f'<text x="{_rp_i(gx)}" y="264" text-anchor="{"start" if i == 0 else ("end" if i == 4 else "middle")}" class="ov-ax-txt">{esc(tlbl)}</text>')
 
+        lbl_els = []
+        row_els = []
         for idx, r in enumerate(rows):
             y = int(ROW_Y0 + idx * ROW_H)
             if r["zh"] != r["en"]:
-                svg.append(f'<text x="100" y="{y + 14}" class="rt-cl t-zh">{esc(r["zh"])}</text>')
-                svg.append(f'<text x="100" y="{y + 14}" class="rt-cl t-en">{esc(r["en"])}</text>')
+                lbl_els.append(f'<text x="100" y="{y + 14}" class="t-zh">{esc(r["zh"])}</text><text x="100" y="{y + 14}" class="t-en">{esc(r["en"])}</text>')
             else:
-                svg.append(f'<text x="100" y="{y + 14}" class="rt-cl">{esc(r["en"])}</text>')
+                lbl_els.append(f'<text x="100" y="{y + 14}">{esc(r["en"])}</text>')
 
             v1, v2 = r[k1], r[k2]
             if v1 is None and v2 is None:
-                svg.append(f'<text x="110" y="{y + 14}" class="ov-rt-cmp-miss t-zh">— ({esc(r["reason_zh"])})</text>')
-                svg.append(f'<text x="110" y="{y + 14}" class="ov-rt-cmp-miss t-en">— ({esc(r["reason_en"])})</text>')
+                row_els.append(f'<text x="110" y="{y + 14}" class="ov-rt-cmp-miss t-zh">— ({esc(r["reason_zh"])})</text><text x="110" y="{y + 14}" class="ov-rt-cmp-miss t-en">— ({esc(r["reason_en"])})</text>')
                 continue
 
-            if v1 is not None:
-                bw1 = 2.0 if v1 == 0.0 else max(3.0, PW * min(1.0, v1 / vmax))
-                s1 = fmt_v(v1)
-                svg.append(f'<rect x="106" y="{y + 3}" width="{_rp_f(bw1)}" height="8" rx="1.5" class="{cls1}"><title>{esc(r["en"])}: {esc(s1)}</title></rect>')
-            else:
-                s1 = "—"
-            if v2 is not None:
-                bw2 = 2.0 if v2 == 0.0 else max(3.0, PW * min(1.0, v2 / vmax))
-                s2 = fmt_v(v2)
-                svg.append(f'<rect x="106" y="{y + 12}" width="{_rp_f(bw2)}" height="8" rx="1.5" class="{cls2}"><title>{esc(r["en"])}: {esc(s2)}</title></rect>')
-            else:
-                s2 = "—"
-            svg.append(f'<text x="378" y="{y + 14}" class="ov-bar-val">{esc(s1)} / {esc(s2)}</text>')
+            s1 = fmt_v(v1) if v1 is not None else "—"
+            s2 = fmt_v(v2) if v2 is not None else "—"
+            b1 = f'<rect x="106" y="{y + 3}" width="{2 if v1 == 0.0 else max(3, int(round(PW * min(1.0, v1 / vmax))))}" height="8" class="{cls1}"/>' if v1 is not None else ""
+            b2 = f'<rect x="106" y="{y + 12}" width="{2 if v2 == 0.0 else max(3, int(round(PW * min(1.0, v2 / vmax))))}" height="8" class="{cls2}"/>' if v2 is not None else ""
+            row_els.append(f'<g><title>{esc(r["en"])}: {esc(s1)} / {esc(s2)}</title>{b1}{b2}<text x="378" y="{y + 14}">{esc(s1)} / {esc(s2)}</text></g>')
+        svg.append(f'<g class="rt-cl">{"".join(lbl_els)}</g><g class="ov-bar-val">{"".join(row_els)}</g>')
 
         svg.append("</svg>")
         return "".join(svg)
@@ -2534,6 +2569,283 @@ def _rp_legacy_manual_section(vm):
         f'<th scope="col">{bi("单进程峰值 RSS", "Single-proc peak RSS")}</th></tr></thead>'
         f'<tbody>{"".join(rows)}</tbody></table></div></details>'
     )
+
+
+_RP_FINE_UNITS = (
+    ("prepare", "准备", "Prepare", "prepare"),
+    ("alignment", "比对", "Alignment", "alignment"),
+    ("q0", "Q0 构建", "Q0 Build", "q0"),
+    ("step1", "LGZ Step1", "LGZ Step1", "lgz"),
+    ("step2", "LGZ Step2", "LGZ Step2", "lgz"),
+    ("step3", "LGZ Step3", "LGZ Step3", "lgz"),
+    ("lgz_finalize", "LGZ 归档", "LGZ Finalize", "lgz"),
+    ("gap.degap", "补洞·DEGAP", "Gap·DEGAP", "gap"),
+    ("gap.quartet", "补洞·QuarTeT", "Gap·QuarTeT", "gap"),
+    ("gap.tgsgapcloser", "补洞·TGS", "Gap·TGS", "gap"),
+    ("gap.lrgapcloser", "补洞·LR", "Gap·LR", "gap"),
+    ("tel.telseeker", "端粒·DEGAP", "Tel·DEGAP", "tel"),
+    ("tel.teloclip", "端粒·Teloclip", "Tel·Teloclip", "tel"),
+    ("tel.telocomp", "端粒·TeloComp", "Tel·TeloComp", "tel"),
+    ("delivery", "打包交付", "Delivery", "delivery"),
+)
+_RP_COARSE_ORDER = ("prepare", "alignment", "q0", "lgz", "gap", "tel", "delivery")
+
+
+def _rp_union_span(intervals):
+    if not intervals:
+        return 0.0
+    total = 0.0
+    stop = None
+    for a, b in sorted(intervals):
+        if b <= a:
+            continue
+        start = a if stop is None else max(a, stop)
+        if b > start:
+            total += b - start
+            stop = b
+    return total
+
+
+def _rp_stage_resource_buckets(rp, unit_rows, parsed_rows, *, fine=False):
+    """Aggregate per-stage (coarse) or per-unit/tool (fine) Mem / Disk / Peak+Avg Cores / Peak Threads."""
+    summary = rp.get("summary") or {}
+    stage_share = summary.get("stage_share_s") if isinstance(summary.get("stage_share_s"), dict) else {}
+    bands = [b for b in (rp.get("bands") or []) if isinstance(b, dict)]
+
+    # Pre-index non-separator series rows by segment for fast band hydration (essential for parallel stages)
+    non_sep = [r for r in parsed_rows if any(v is not None for v in r[2:])]
+    by_seg = {}
+    for r in non_sep:
+        by_seg.setdefault(r[0], []).append(r)
+
+    if fine:
+        spec = [(uid, zh, en, grp) for uid, zh, en, grp in _RP_FINE_UNITS]
+    else:
+        spec = [(g, _RP_GROUP_META[g][0], _RP_GROUP_META[g][1], g) for g in _RP_COARSE_ORDER]
+
+    buckets = []
+    for key, zh, en, grp in spec:
+        col = _RP_GROUP_META.get(grp, ("", "", "var(--text-muted)"))[2]
+        matched_u = [
+            u for u in unit_rows
+            if (u["unit_id"] == key if fine else u["group"] == key)
+            and u["status"] != "not_requested"
+        ]
+        matched_b = [
+            b for b in bands
+            if (
+                (b.get("unit_id") == key or (key in ("alignment", "q0") and b.get("group") == key))
+                if fine
+                else b.get("group") == key
+            )
+            and _rp_nonneg(b.get("start_s")) is not None
+            and _rp_nonneg(b.get("end_s")) is not None
+            and float(b["end_s"]) > float(b["start_s"])
+        ]
+
+        # Wall time
+        wall_s = None
+        if not fine:
+            sv = _rp_nonneg(stage_share.get(key))
+            if sv is not None and sv > 0.0:
+                wall_s = sv
+        if wall_s is None and matched_u:
+            spans = [
+                (u["start_s"], u["end_s"])
+                for u in matched_u
+                if u["start_s"] is not None and u["end_s"] is not None and u["end_s"] > u["start_s"]
+            ]
+            if spans:
+                wall_s = _rp_union_span(spans)
+            else:
+                ws_vals = [u["wall_s"] for u in matched_u if u["wall_s"] is not None]
+                if ws_vals:
+                    wall_s = sum(ws_vals)
+        if wall_s is None and matched_b:
+            wall_s = sum(float(b["end_s"]) - float(b["start_s"]) for b in matched_b)
+
+        # Aggregate from unit_metrics
+        mem_gib = None
+        stor_gib = None
+        peak_cores = None
+        cpu_sum = 0.0
+        has_cpu = False
+        avg_cores_vals = []
+        for u in matched_u:
+            mb = u["tree_peak_bytes"] if u["tree_peak_bytes"] is not None else u["single_max_rss_bytes"]
+            if mb is not None:
+                mg = mb / _GIB
+                mem_gib = mg if mem_gib is None else max(mem_gib, mg)
+            if u["storage_peak_bytes"] is not None:
+                sg = u["storage_peak_bytes"] / _GIB
+                stor_gib = sg if stor_gib is None else max(stor_gib, sg)
+            if u["peak_cores"] is not None:
+                peak_cores = u["peak_cores"] if peak_cores is None else max(peak_cores, u["peak_cores"])
+            if u["cpu_s"] is not None:
+                cpu_sum += u["cpu_s"]
+                has_cpu = True
+            if u["avg_cores"] is not None:
+                avg_cores_vals.append(u["avg_cores"])
+
+        # Augment from time-series rows overlapping matching bands (captures parallel stages & OS threads)
+        peak_threads = None
+        band_core_vals = []
+        for b in matched_b:
+            seg = _rp_int_nonneg(b.get("segment"))
+            b0_ms = float(b["start_s"]) * 1000.0
+            b1_ms = float(b["end_s"]) * 1000.0
+            for r in by_seg.get(seg, ()):
+                if r[1] < b0_ms or r[1] > b1_ms:
+                    continue
+                if r[2] is not None:
+                    mg = r[2] / 1024.0
+                    mem_gib = mg if mem_gib is None else max(mem_gib, mg)
+                if r[3] is not None:
+                    peak_cores = r[3] if peak_cores is None else max(peak_cores, r[3])
+                    band_core_vals.append(r[3])
+                if r[4] is not None:
+                    peak_threads = r[4] if peak_threads is None else max(peak_threads, r[4])
+                if r[6] is not None and r[7] is not None:
+                    sg = (r[6] + r[7]) / 1024.0
+                    stor_gib = sg if stor_gib is None else max(stor_gib, sg)
+
+        avg_cores = None
+        if has_cpu and wall_s and wall_s > 0.0:
+            avg_cores = cpu_sum / wall_s
+        elif band_core_vals:
+            avg_cores = sum(band_core_vals) / len(band_core_vals)
+        elif avg_cores_vals:
+            avg_cores = max(avg_cores_vals)
+        if peak_cores is None and avg_cores is not None:
+            peak_cores = avg_cores
+
+        active = (
+            (wall_s is not None and wall_s > 0.0)
+            or any(v is not None for v in (mem_gib, stor_gib, peak_cores))
+            or any(u["execution"] not in ("not_run",) and u["status"] != "skipped" for u in matched_u)
+        )
+        if not active:
+            continue
+        buckets.append({
+            "key": key,
+            "zh": zh,
+            "en": en,
+            "grp": grp,
+            "col": col,
+            "wall_s": wall_s,
+            "mem_gib": mem_gib,
+            "stor_gib": stor_gib,
+            "peak_cores": peak_cores,
+            "avg_cores": avg_cores,
+            "peak_threads": peak_threads,
+        })
+    return buckets
+
+
+def _rp_svg_stage_profile(buckets, env):
+    """Render compact shared-Y-axis horizontal 3-column resource profile for Card #4 (Y=stages, X=Mem|Disk|Peak Cores)."""
+    if not buckets:
+        return ""
+
+    mem_vals = [b["mem_gib"] for b in buckets if b["mem_gib"] is not None]
+    dsk_vals = [b["stor_gib"] for b in buckets if b["stor_gib"] is not None]
+    cpu_vals = [b["peak_cores"] for b in buckets if b["peak_cores"] is not None]
+    max_mem = max(mem_vals) if mem_vals and max(mem_vals) > 0 else 1.0
+    max_dsk = max(dsk_vals) if dsk_vals and max(dsk_vals) > 0 else 1.0
+    max_cpu = max(cpu_vals) if cpu_vals and max(cpu_vals) > 0 else (_rp_nonneg(env.get("requested_threads")) or 1.0)
+
+    def _fg(v):
+        if v is None:
+            return "—"
+        if v == 0.0:
+            return "0G"
+        return f"{v:.0f}G" if v >= 100 else (f"{v:.1f}G" if v >= 10 else f"{v:.2f}G")
+
+    def _fc(v):
+        if v is None:
+            return "—"
+        if v == 0.0:
+            return "0C"
+        return f"{v:.0f}C" if v >= 100 else f"{v:.1f}C"
+
+    W, row_h, top_y = 464, 19, 20
+    H = top_y + len(buckets) * row_h + 4
+    cols = (
+        (112, 70, "内存(G)", "Mem(G)"),
+        (230, 70, "存储(G)", "Disk(G)"),
+        (348, 70, "峰值核数", "Peak C"),
+    )
+    svg = [
+        f'<svg class="ov-svg ov-rt-stage-svg" data-rt-stage-chart="coarse" viewBox="0 0 {W} {H}" role="img" aria-label="Stage resource usage">'
+        '<text x="12" y="13" class="hd t-zh">阶段</text><text x="12" y="13" class="hd t-en">Stage</text>'
+    ]
+    bh = H - top_y - 2
+    for cx, cw, hzh, hen in cols:
+        svg.append(
+            f'<text x="{cx}" y="13" class="hd t-zh">{hzh}</text>'
+            f'<text x="{cx}" y="13" class="hd t-en">{hen}</text>'
+            f'<rect x="{cx}" y="{top_y}" width="{cw}" height="{bh}" class="bg"/>'
+        )
+    for i, b in enumerate(buckets):
+        gy = top_y + i * row_h + 5
+        dur_s = _rp_fmt_dur(b["wall_s"]) if b["wall_s"] is not None else "—"
+        lbl_svg = (
+            f'<text x="12" y="8" class="l t-zh">{esc(b["zh"])}</text>'
+            f'<text x="12" y="8" class="l t-en">{esc(b["en"])}</text>'
+            if b["zh"] != b["en"]
+            else f'<text x="12" y="8" class="l">{esc(b["en"])}</text>'
+        )
+        m_bar = ""
+        if b["mem_gib"] is not None:
+            bw = 2 if b["mem_gib"] == 0 else max(3, int(round(70 * min(1.0, b["mem_gib"] / max_mem))))
+            m_bar = f'<rect x="112" width="{bw}" height="9" class="m"/>'
+        d_bar = ""
+        if b["stor_gib"] is not None:
+            bw = 2 if b["stor_gib"] == 0 else max(3, int(round(70 * min(1.0, b["stor_gib"] / max_dsk))))
+            d_bar = f'<rect x="230" width="{bw}" height="9" class="d"/>'
+        c_bar = ""
+        if b["peak_cores"] is not None:
+            bw = 2 if b["peak_cores"] == 0 else max(3, int(round(70 * min(1.0, b["peak_cores"] / max_cpu))))
+            c_bar = f'<rect x="348" width="{bw}" height="9" class="c"/>'
+        if b["avg_cores"] is not None and b["avg_cores"] > 0:
+            aw = max(2, int(round(70 * min(1.0, b["avg_cores"] / max_cpu))))
+            c_bar += f'<rect x="348" width="{aw}" height="9" class="a"/>'
+        svg.append(
+            f'<g transform="translate(0,{gy})">'
+            f'<circle cx="6" cy="4" r="3" class="rt-g-{b["grp"]}"/>'
+            f'{lbl_svg}<text x="106" y="8" text-anchor="end" class="dr">{esc(dur_s)}</text>'
+            f'{m_bar}<text x="186" y="8">{esc(_fg(b["mem_gib"]))}</text>'
+            f'{d_bar}<text x="304" y="8">{esc(_fg(b["stor_gib"]))}</text>'
+            f'{c_bar}<text x="422" y="8">{esc(_fc(b["peak_cores"]))}</text></g>'
+        )
+    svg.append("</svg>")
+    return "".join(svg)
+
+
+def _rp_compact_fine_buckets(buckets):
+    def _r(v, nd=2):
+        if v is None:
+            return None
+        if v == 0:
+            return 0
+        val = round(v, nd)
+        return int(val) if isinstance(val, float) and val.is_integer() else val
+
+    out = []
+    for b in buckets:
+        row = [
+            b["key"],
+            _r(b["wall_s"], 1),
+            _r(b["mem_gib"], 2),
+            _r(b["stor_gib"], 2),
+            _r(b["peak_cores"], 2),
+            _r(b["avg_cores"], 2),
+            b["peak_threads"],
+        ]
+        while len(row) > 2 and row[-1] is None:
+            row.pop()
+        out.append(row)
+    return out
 
 
 def _resource_profile_runtime_html(vm, rp):
@@ -2622,13 +2934,21 @@ def _resource_profile_runtime_html(vm, rp):
         "</span>"
     )
 
-    top_card_stages = sorted(share_items, key=lambda x: -x[4])[:4]
-    card_leg_bits = [
-        f'<span class="ov-rt-item"><i class="rt-d rt-g-{grp_key}"></i>{_rp_bi(zh, en)} <b>{esc(_rp_fmt_dur(sv) or "0s")}</b></span>'
-        for grp_key, zh, en, _, sv in top_card_stages
-    ]
+    # Coarse stage resource chart directly inside the 4th Overview card (Y=stages, X=Mem | Disk | Peak Cores)
+    coarse_buckets = _rp_stage_resource_buckets(rp, unit_rows, parsed_rows, fine=False)
+    fine_buckets = _rp_stage_resource_buckets(rp, unit_rows, parsed_rows, fine=True)
+    coarse_svg = _rp_svg_stage_profile(coarse_buckets, env)
+    fine_compact = _rp_compact_fine_buckets(fine_buckets)
+
     stage_block = ""
-    if bar_segs:
+    if coarse_svg:
+        stage_block = f'<span class="ov-rt-card-stage">{coarse_svg}</span>'
+    elif bar_segs:
+        top_card_stages = sorted(share_items, key=lambda x: -x[4])[:4]
+        card_leg_bits = [
+            f'<span class="ov-rt-item"><i class="rt-d rt-g-{grp_key}"></i>{_rp_bi(zh, en)} <b>{esc(_rp_fmt_dur(sv) or "0s")}</b></span>'
+            for grp_key, zh, en, _, sv in top_card_stages
+        ]
         stage_block = (
             '<span class="ov-rt-card-stage">'
             f'<span class="ov-rt-track" aria-hidden="true">{"".join(bar_segs)}</span>'
@@ -3008,6 +3328,9 @@ def _resource_profile_runtime_html(vm, rp):
     ]
     env_cm = _rp_str(env.get("cpu_meter")) or ""
     env_rm = _rp_str(env.get("rss_meter")) or ""
+    def _rn(v):
+        return int(v) if isinstance(v, float) and v.is_integer() else v
+
     units_compact = [
         [
             u["inv_id"],
@@ -3017,12 +3340,12 @@ def _resource_profile_runtime_html(vm, rp):
             u["status"],
             u["execution"],
             u["product"],
-            u["start_s"],
-            u["end_s"],
-            u["wall_s"],
-            u["cpu_s"],
-            u["avg_cores"],
-            u["peak_cores"],
+            _rn(u["start_s"]),
+            _rn(u["end_s"]),
+            _rn(u["wall_s"]),
+            _rn(u["cpu_s"]),
+            _rn(u["avg_cores"]),
+            _rn(u["peak_cores"]),
             u["tree_peak_bytes"],
             u["single_max_rss_bytes"],
             u["storage_peak_bytes"],
@@ -3053,8 +3376,18 @@ def _resource_profile_runtime_html(vm, rp):
             "geom": geom,
             "rows": [_rp_compact_row(r) for r in rows_out],
             "units": units_compact,
+            "sf": fine_compact,
         }
         json_str = _safe_json_for_script(payload)
+        stage_prof_section = (
+            '<section class="ov-rt-section" data-rt-stage-profile="1">'
+            '<div class="ov-rt-sec-head">'
+            f'<h4>{bi("分阶段资源剖面", "Per-Stage Resource Profile")}</h4>'
+            f'<span class="ov-rt-sub">{bi("内存 · 存储 · 峰/均核数 (线程)", "Mem · Disk · Peak/Avg Cores (Thr)")}</span>'
+            "</div>"
+            '<div data-rt-stage-fine="1"></div>'
+            "</section>"
+        ) if fine_compact else ""
         tl_section = (
             '<section class="ov-rt-section">'
             '<div class="ov-rt-sec-head">'
@@ -3076,6 +3409,7 @@ def _resource_profile_runtime_html(vm, rp):
             '<div class="ov-rt-profile" data-rt-profile="1">'
             + banner_html
             + kpi_grid_html
+            + stage_prof_section
             + tl_section
             + cmp_section
             + table_zone_html
@@ -3178,8 +3512,46 @@ def _runtime_bar_html(vm):
         f'<span class="ov-rt-mini-tile"><small>{bi("峰值内存", "Peak RSS")}</small><b class="{mem_cls}">{mem_val}</b></span>'
         "</span>"
     )
+    # Legacy coarse stage chart (Y=stage, X=Duration | Peak RSS) so legacy cards also fill cleanly
+    leg_rows = []
+    for k, zh, en, col in buckets:
+        if not seen[k]:
+            continue
+        st_rss = [float(u["peak_rss_mb"]) for u in units if (u.get("stage") or "") == k and u.get("peak_rss_mb") is not None and float(u["peak_rss_mb"]) > 0]
+        leg_rows.append((zh, en, col, sums[k], max(st_rss) / 1024.0 if st_rss else None))
+    leg_svg = ""
+    if leg_rows:
+        m_dur = max((r[3] for r in leg_rows), default=1.0) or 1.0
+        m_mem = max((r[4] for r in leg_rows if r[4] is not None), default=1.0) or 1.0
+        H_l = 20 + len(leg_rows) * 19 + 4
+        ls = [f'<svg class="ov-svg ov-rt-stage-svg" data-rt-stage-chart="legacy" viewBox="0 0 464 {H_l}" role="img" aria-label="Stage runtime and peak memory">']
+        ls.append('<text x="12" y="13" class="rt-sm-hd t-zh">阶段区段</text><text x="12" y="13" class="rt-sm-hd t-en">Stage</text>')
+        ls.append('<text x="112" y="13" class="rt-sm-hd t-zh">阶段耗时</text><text x="112" y="13" class="rt-sm-hd t-en">Duration</text>')
+        ls.append('<text x="292" y="13" class="rt-sm-hd t-zh">峰值内存 (GB)</text><text x="292" y="13" class="rt-sm-hd t-en">Peak RSS (GB)</text>')
+        for idx_l, (zh, en, col, d_s, m_g) in enumerate(leg_rows):
+            yy = 20 + idx_l * 19
+            by = yy + 5
+            ty = by + 8
+            dw = max(3, int(round(122 * min(1.0, d_s / m_dur)))) if d_s > 0 else 2
+            ls.append(f'<g><circle cx="6" cy="{by + 4}" r="3" fill="{col}"/>')
+            ls.append(f'<text x="12" y="{ty}" class="rt-sm-lbl t-zh">{esc(zh)}</text><text x="12" y="{ty}" class="rt-sm-lbl t-en">{esc(en)}</text>')
+            ls.append(f'<rect x="112" y="{by}" width="122" height="9" rx="2" class="rt-sm-bg"/><rect x="112" y="{by}" width="{dw}" height="9" rx="2" fill="{col}" opacity=".85"/>')
+            ls.append(f'<text x="238" y="{ty}" class="rt-sm-val">{esc(_fmt_dur(d_s))}</text>')
+            ls.append(f'<rect x="292" y="{by}" width="118" height="9" rx="2" class="rt-sm-bg"/>')
+            if m_g is not None:
+                mw = max(3, int(round(118 * min(1.0, m_g / m_mem))))
+                ls.append(f'<rect x="292" y="{by}" width="{mw}" height="9" rx="2" class="rt-sm-m"/>')
+                m_lbl = f"{m_g:.1f}G" if m_g >= 10 else f"{m_g:.2f}G"
+            else:
+                m_lbl = "—"
+            ls.append(f'<text x="414" y="{ty}" class="rt-sm-val">{esc(m_lbl)}</text></g>')
+        ls.append("</svg>")
+        leg_svg = "".join(ls)
+
     stage_block = ""
-    if segs:
+    if leg_svg:
+        stage_block = f'<span class="ov-rt-card-stage">{leg_svg}</span>'
+    elif segs:
         stage_block = (
             '<span class="ov-rt-card-stage">'
             f'<span class="ov-rt-track" aria-hidden="true">{"".join(segs)}</span>'
@@ -3661,13 +4033,43 @@ STYLE = """<style>
 .ov-rt-head-cue:focus-visible,.ov-rt-card-btn:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
 .ov-rt-card-btn{margin-top:0;flex:1 1 auto;min-height:166px;display:flex;flex-direction:column;align-items:stretch;justify-content:space-between;gap:8px;padding:10px 12px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-panel)}
 .ov-rt-card-btn:hover{border-color:var(--accent);background:var(--surface-panel);box-shadow:0 2px 6px rgba(15,23,42,.07)}
-.ov-rt-mini-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 8px;width:100%}
+.ov-rt-mini-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px 6px;width:100%}
 .ov-rt-mini-grid.is-legacy{grid-template-columns:repeat(3,minmax(0,1fr))}
-.ov-rt-mini-tile{display:flex;flex-direction:column;gap:1px;padding:5px 8px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-subtle);min-width:0}
-.ov-rt-mini-tile small{font-size:10.5px;color:var(--text-muted);line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.ov-rt-mini-tile b{font-family:var(--font-mono);font-size:12.5px;font-weight:700;color:var(--ink,var(--text-primary));line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ov-rt-mini-tile{display:flex;flex-direction:column;gap:1px;padding:4px 7px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-subtle);min-width:0}
+.ov-rt-mini-tile small{font-size:10px;color:var(--text-muted);line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ov-rt-mini-tile b{font-family:var(--font-mono);font-size:12px;font-weight:700;color:var(--ink,var(--text-primary));line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ov-rt-mini-tile b.is-ok{color:var(--gen-closed)}
-.ov-rt-card-stage{display:flex;flex-direction:column;gap:5px;width:100%}
+.ov-rt-card-stage{display:flex;flex-direction:column;gap:4px;width:100%;flex:1 1 auto;justify-content:center}
+.ov-rt-stage-svg{width:100%;height:auto;display:block}
+.ov-rt-stage-svg text{font-family:var(--font-mono);font-size:8.5px;font-weight:600;fill:var(--text-secondary)}
+.ov-rt-stage-svg.is-fine text{font-size:10px}
+.ov-rt-stage-svg .hd{font-family:var(--font-sans);font-size:9px;font-weight:650;fill:var(--text-muted)}
+.ov-rt-stage-svg.is-fine .hd{font-size:10.5px}
+.ov-rt-stage-svg .l{font-family:var(--font-sans);font-size:9.5px;font-weight:600;fill:var(--ink,var(--text-primary))}
+.ov-rt-stage-svg.is-fine .l{font-size:11px}
+.ov-rt-stage-svg .dr{font-family:var(--font-mono);font-size:8.5px;font-weight:500;fill:var(--text-muted)}
+.ov-rt-stage-svg.is-fine .dr{font-size:10px}
+.ov-rt-stage-svg .v{font-family:var(--font-mono);font-size:8.5px;font-weight:600;fill:var(--text-secondary)}
+.ov-rt-stage-svg.is-fine .v{font-size:10px}
+.ov-rt-stage-svg .bg{fill:var(--surface-muted);opacity:.42}
+.ov-rt-stage-svg .m{fill:var(--ds-0);opacity:.88}
+.ov-rt-stage-svg .d{fill:var(--ds-3);opacity:.85}
+.ov-rt-stage-svg .c{fill:var(--ds-1);opacity:.38}
+.ov-rt-stage-svg .a{fill:var(--ds-1);opacity:.95}
+.ov-rt-stage-svg circle.rt-g-prepare{fill:var(--ds-5)}
+.ov-rt-stage-svg circle.rt-g-alignment{fill:var(--ds-0)}
+.ov-rt-stage-svg circle.rt-g-q0{fill:var(--ds-2)}
+.ov-rt-stage-svg circle.rt-g-lgz{fill:var(--ds-1)}
+.ov-rt-stage-svg circle.rt-g-gap{fill:var(--gen-closed)}
+.ov-rt-stage-svg circle.rt-g-tel{fill:var(--ds-3)}
+.ov-rt-stage-svg circle.rt-g-delivery{fill:var(--border-strong)}
+.ov-rt-stage-svg circle.rt-g-parallel{fill:var(--ds-4)}
+.ov-rt-stage-svg circle.rt-g-other{fill:var(--text-muted)}
+.ov-rt-stage-svg .rt-sm-hd{font-family:var(--font-sans);font-size:9px;font-weight:650;fill:var(--text-muted)}
+.ov-rt-stage-svg .rt-sm-lbl{font-family:var(--font-sans);font-size:9.5px;font-weight:600;fill:var(--ink,var(--text-primary))}
+.ov-rt-stage-svg .rt-sm-val{font-family:var(--font-mono);font-size:8.5px;font-weight:600;fill:var(--text-secondary)}
+.ov-rt-stage-svg .rt-sm-bg{fill:var(--surface-muted);opacity:.75}
+.ov-rt-stage-svg .rt-sm-m{fill:var(--ds-0);opacity:.88}
 .ov-rt-card-btn .ov-rt-track{flex:none;width:100%;min-width:0;height:8px}
 .ov-rt-card-leg{display:flex;align-items:center;gap:4px 10px;flex-wrap:wrap;font-size:10.5px;color:var(--text-secondary)}
 .ov-rt-card-foot{font-family:var(--font-mono);font-size:10.5px;color:var(--text-muted);border-top:1px dashed var(--border-subtle);padding-top:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -4047,6 +4449,53 @@ function initProfile(root){
     const line=area.nextElementSibling;
     const ld=line&&line.getAttribute?line.getAttribute('d'):'';
     if(ld&&area.dataset.base&&area.dataset.x0)area.setAttribute('d',ld+'V'+area.dataset.base+'H'+area.dataset.x0+'Z');
+  }
+  const fineHost=root.querySelector('[data-rt-stage-fine="1"]');
+  if(fineHost&&Array.isArray(payload.sf)&&payload.sf.length){
+    const sf=payload.sf;
+    const fineMeta={prepare:['准备','Prepare','prepare'],alignment:['比对','Alignment','alignment'],q0:['Q0 构建','Q0 Build','q0'],step1:['LGZ Step1','LGZ Step1','lgz'],step2:['LGZ Step2','LGZ Step2','lgz'],step3:['LGZ Step3','LGZ Step3','lgz'],lgz_finalize:['LGZ 归档','LGZ Finalize','lgz'],'gap.degap':['补洞·DEGAP','Gap·DEGAP','gap'],'gap.quartet':['补洞·QuarTeT','Gap·QuarTeT','gap'],'gap.tgsgapcloser':['补洞·TGS','Gap·TGS','gap'],'gap.lrgapcloser':['补洞·LR','Gap·LR','gap'],'tel.telseeker':['端粒·DEGAP','Tel·DEGAP','tel'],'tel.teloclip':['端粒·Teloclip','Tel·Teloclip','tel'],'tel.telocomp':['端粒·TeloComp','Tel·TeloComp','tel'],delivery:['打包交付','Delivery','delivery']};
+    const grpCol={prepare:'var(--ds-5)',alignment:'var(--ds-0)',q0:'var(--ds-2)',lgz:'var(--ds-1)',gap:'var(--gen-closed)',tel:'var(--ds-3)',delivery:'var(--border-strong)',parallel:'var(--ds-4)',other:'var(--text-muted)'};
+    const esc=s=>String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    const fg=v=>v==null?'—':(v===0?'0G':(v>=100?v.toFixed(0)+'G':(v>=10?v.toFixed(1)+'G':v.toFixed(2)+'G')));
+    const fc=v=>v==null?'—':(v===0?'0C':(v>=100?v.toFixed(0)+'C':v.toFixed(1)+'C'));
+    const fd=s=>{if(s==null)return'—';if(s>=3600){const h=Math.floor(s/3600),m=Math.round((s%3600)/60);return m?h+'h '+m+'m':h+'h';}if(s>=60){const m=s/60;return(m>=100?m.toFixed(0):m.toFixed(1))+'m';}return(s>=10?s.toFixed(0):s.toFixed(1))+'s';};
+    const mMem=Math.max(1e-6,...sf.map(r=>r[2]||0));
+    const mDsk=Math.max(1e-6,...sf.map(r=>r[3]||0));
+    const mCpu=Math.max(1e-6,(payload.env&&payload.env.rt)||0,...sf.map(r=>r[4]||0));
+    const rowH=24,topY=26,W=960,H=topY+sf.length*rowH+8,bh=H-topY-4;
+    const cols=[[196,174,376,'峰值内存 (GiB)','Peak Mem (GiB)'],[450,174,630,'峰值存储 (GiB)','Peak Disk (GiB)'],[704,148,858,'峰值核数 (均·线程)','Peak Cores (avg·thr)']];
+    let out='<svg class="ov-svg ov-rt-stage-svg is-fine" data-rt-stage-chart="fine" viewBox="0 0 '+W+' '+H+'" role="img" aria-label="Fine-grained per-stage resource profile">';
+    out+='<text x="16" y="19" class="hd t-zh">细分阶段 / 工具</text><text x="16" y="19" class="hd t-en">Stage / Tool</text>';
+    for(const [cx,cw,,hz,he] of cols){
+      out+='<text x="'+cx+'" y="19" class="hd t-zh">'+hz+'</text><text x="'+cx+'" y="19" class="hd t-en">'+he+'</text>';
+      out+='<rect x="'+cx+'" y="'+topY+'" width="'+cw+'" height="'+bh+'" rx="2" class="bg"/>';
+      out+='<line class="rt-grid" x1="'+(cx+Math.round(cw/2))+'" y1="'+topY+'" x2="'+(cx+Math.round(cw/2))+'" y2="'+(topY+bh)+'"/>';
+      out+='<line class="rt-grid" x1="'+(cx+cw)+'" y1="'+topY+'" x2="'+(cx+cw)+'" y2="'+(topY+bh)+'"/>';
+    }
+    sf.forEach((r,i)=>{
+      const key=r[0],ws=r[1]??null,mg=r[2]??null,dg=r[3]??null,pc=r[4]??null,ac=r[5]??null,pt=r[6]??null;
+      const meta=fineMeta[key]||[key,key,'other'];
+      const [zh,en,grp]=meta;
+      const by=topY+i*rowH+6,ty=by+10,col=grpCol[grp]||'var(--text-muted)',dur=fd(ws);
+      let cLbl=fc(pc);
+      const sub=[];
+      if(ac!=null)sub.push(fc(ac));
+      if(pt!=null)sub.push(pt+'T');
+      if(pc!=null&&sub.length)cLbl+=' ('+sub.join('·')+')';
+      const tip=esc(zh+' / '+en+' ('+dur+') · Mem '+fg(mg)+' · Disk '+fg(dg)+' · Cores '+cLbl);
+      out+='<g><title>'+tip+'</title><circle cx="9" cy="'+(by+5)+'" r="3.2" fill="'+col+'"/>';
+      out+=zh!==en?'<text x="16" y="'+ty+'" class="l t-zh">'+esc(zh)+'</text><text x="16" y="'+ty+'" class="l t-en">'+esc(en)+'</text>':'<text x="16" y="'+ty+'" class="l">'+esc(en)+'</text>';
+      out+='<text x="188" y="'+ty+'" text-anchor="end" class="dr">'+esc(dur)+'</text>';
+      if(mg!=null){const w=mg===0?2:Math.max(3,Math.round(174*Math.min(1,mg/mMem)));out+='<rect x="196" y="'+by+'" width="'+w+'" height="11" rx="2" class="m"/>';}
+      out+='<text x="376" y="'+ty+'" class="v">'+esc(fg(mg))+'</text>';
+      if(dg!=null){const w=dg===0?2:Math.max(3,Math.round(174*Math.min(1,dg/mDsk)));out+='<rect x="450" y="'+by+'" width="'+w+'" height="11" rx="2" class="d"/>';}
+      out+='<text x="630" y="'+ty+'" class="v">'+esc(fg(dg))+'</text>';
+      if(pc!=null){const w=pc===0?2:Math.max(3,Math.round(148*Math.min(1,pc/mCpu)));out+='<rect x="704" y="'+by+'" width="'+w+'" height="11" rx="2" class="c"/>';}
+      if(ac!=null&&ac>0){const w=Math.max(2,Math.round(148*Math.min(1,ac/mCpu)));out+='<rect x="704" y="'+by+'" width="'+w+'" height="11" rx="2" class="a"/>';}
+      out+='<text x="858" y="'+ty+'" class="v">'+esc(cLbl)+'</text></g>';
+    });
+    out+='</svg>';
+    fineHost.innerHTML=out;
   }
   if(filterWrap){
     filterWrap.addEventListener('click',ev=>{

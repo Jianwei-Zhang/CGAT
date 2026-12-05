@@ -1093,6 +1093,130 @@ console.log('STAGE_COV_OK');
             self.assertEqual(p.returncode, 0, f"Stage cov Node test failed:\n{p.stdout}\n{p.stderr}")
             self.assertIn("STAGE_COV_OK", p.stdout)
 
+    def test_coarse_card_and_fine_modal_stage_resource_profiles_with_node_hydration(self):
+        rp = _make_realistic_8tool_profile(n_rows=120)
+        # Simulate parallel q0 stage where per-attempt tree_peak_bytes/peak_cores are None,
+        # verifying band x series hydration still populates Mem, Disk, Peak Cores & OS Threads.
+        rp["unit_metrics"]["q0"][0]["tree_peak_bytes"] = None
+        rp["unit_metrics"]["q0"][0]["single_max_rss_bytes"] = None
+        rp["unit_metrics"]["q0"][0]["storage_peak_bytes"] = None
+        rp["unit_metrics"]["q0"][0]["peak_cores"] = None
+        rp["unit_metrics"]["q0"][0]["avg_cores"] = None
+        rp["unit_metrics"]["q0"][0]["cpu_s"] = None
+        html = _runtime_bar_html({"lgz_summary": {"timing": {"resource_profile": rp}}})
+        self.assertIn('data-rt-stage-chart="coarse"', html)
+        self.assertIn('data-rt-stage-profile="1"', html)
+        self.assertIn('data-rt-stage-fine="1"', html)
+        # Verify compact sf array in embedded JSON
+        m = re.search(r'<script type="application/json" data-rt-json="1">(.*?)</script>', html)
+        self.assertIsNotNone(m)
+        payload = json.loads(m.group(1))
+        sf = payload.get("sf") or []
+        keys = [row[0] for row in sf]
+        self.assertIn("q0", keys)
+        self.assertIn("step1", keys)
+        self.assertIn("gap.degap", keys)
+        self.assertIn("tel.telseeker", keys)
+        q0_row = next(row for row in sf if row[0] == "q0")
+        # q0 row must have hydrated mem_gib (idx 2), peak_cores (idx 4), and peak_threads (idx 6) from series x bands
+        self.assertIsNotNone(q0_row[2])
+        self.assertGreater(q0_row[2], 0)
+        self.assertIsNotNone(q0_row[4])
+        self.assertGreater(q0_row[4], 0)
+        self.assertGreaterEqual(len(q0_row), 7)
+        self.assertGreater(q0_row[6], 0)
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            script_js = re.sub(r"</?script[^>]*>", "", SCRIPT).strip()
+            js_test = r"""
+const assert = require('assert');
+class E {
+  constructor(tag, attrs={}){ this.tag=tag; this.attrs={...attrs}; this.dataset={}; this.children=[]; this.innerHTML=''; this.textContent=''; this.listeners={};
+    for(const [k,v] of Object.entries(attrs)){ if(k.startsWith('data-')) this.dataset[k.slice(5).replace(/-([a-z])/g,(_,c)=>c.toUpperCase())]=String(v); } }
+  getAttribute(k){ return this.attrs[k] ?? null; }
+  setAttribute(k,v){ this.attrs[k]=String(v); }
+  append(...ns){ this.children.push(...ns); }
+  addEventListener(ev,fn){ (this.listeners[ev]||=[]).push(fn); }
+  matches(sel){
+    if(sel.startsWith('script[')) sel=sel.slice(6);
+    const m=sel.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/);
+    if(!m) return false;
+    const cur=this.getAttribute(m[1]);
+    return m[2]===undefined ? cur!==null : cur===m[2];
+  }
+  querySelectorAll(sel){ const out=[]; const w=n=>{ for(const c of n.children){ if(c.matches(sel)) out.push(c); w(c); } }; w(this); return out; }
+  querySelector(sel){ return this.querySelectorAll(sel)[0]||null; }
+}
+const root = new E('div', { 'data-rt-profile': '1' });
+const fineHost = new E('div', { 'data-rt-stage-fine': '1' });
+const raw = new E('script', { 'data-rt-json': '1' });
+raw.textContent = process.env.PAYLOAD_JSON;
+root.append(fineHost, raw);
+global.document = {
+  getElementById(){ return null; },
+  querySelector(sel){ return sel === '.ov-rt-profile' ? root : null; },
+  querySelectorAll(){ return []; },
+  addEventListener(){},
+};
+new Function(process.env.RT_SCRIPT)();
+assert.ok(fineHost.innerHTML.includes('data-rt-stage-chart="fine"'), 'missing fine SVG');
+assert.ok(fineHost.innerHTML.includes('viewBox="0 0 960 '), 'missing 960 viewBox');
+assert.ok(fineHost.innerHTML.includes('LGZ Step1'), 'missing fine LGZ Step1 row');
+assert.ok(fineHost.innerHTML.includes('T)'), 'missing OS threads annotation in fine SVG');
+console.log('FINE_STAGE_SVG_OK');
+"""
+            p = subprocess.run(
+                [node_bin, "-e", js_test],
+                env={"PATH": str(Path(node_bin).parent), "PAYLOAD_JSON": m.group(1), "RT_SCRIPT": script_js},
+                text=True, capture_output=True, timeout=15,
+            )
+            self.assertEqual(p.returncode, 0, f"Fine stage SVG Node test failed:\n{p.stdout}\n{p.stderr}")
+            self.assertIn("FINE_STAGE_SVG_OK", p.stdout)
+
+    def test_legacy_gantt_39_units_covers_full_right_span_without_truncating_late_stages(self):
+        # 5 ref + assign + 12 q0_chr in first 10m, then LGZ/telomere/package spanning to 1h46m
+        import datetime as _dt
+        t0 = _dt.datetime(2026, 12, 5, 19, 50, 0, tzinfo=_dt.timezone.utc)
+        def _iso(sec):
+            return (t0 + _dt.timedelta(seconds=sec)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        units = []
+        for i in range(5):
+            units.append({"unit": f"ref:DS{i+1}", "stage": "alignment", "status": "success", "execution": "computed",
+                          "elapsed_seconds": 60.0, "peak_rss_mb": 12000.0, "started_at": _iso(i * 40), "ended_at": _iso(i * 40 + 60)})
+        units.append({"unit": "assign", "stage": "alignment", "status": "success", "execution": "computed",
+                      "elapsed_seconds": 30.0, "peak_rss_mb": 4000.0, "started_at": _iso(220), "ended_at": _iso(250)})
+        for i in range(12):
+            units.append({"unit": f"q0_chr:Chr{i+1:02d}", "stage": "q0", "status": "success", "execution": "computed",
+                          "elapsed_seconds": 180.0, "peak_rss_mb": 18000.0, "started_at": _iso(260), "ended_at": _iso(440)})
+        for i in range(12):
+            units.append({"unit": f"chr:Chr{i+1:02d}", "stage": "lgz", "status": "success", "execution": "computed",
+                          "elapsed_seconds": 30.0, "peak_rss_mb": 2000.0, "started_at": _iso(3200), "ended_at": _iso(3230)})
+        late = [
+            ("lgz_prepare", "lgz", 450, 600, 15000.0),
+            ("grt_step1", "lgz", 600, 1800, 22000.0),
+            ("grt_step2", "lgz", 1800, 2400, 19000.0),
+            ("grt_step3", "lgz", 2400, 3200, 16000.0),
+            ("telomere_refinement", "refinement", 3250, 6000, 14000.0),
+            ("package_full", "delivery", 6000, 6360, 4000.0),
+        ]
+        for name, st, a, b, rss in late:
+            units.append({"unit": name, "stage": st, "status": "success", "execution": "computed",
+                          "elapsed_seconds": float(b - a), "peak_rss_mb": rss, "started_at": _iso(a), "ended_at": _iso(b)})
+        html = _runtime_bar_html({"lgz_summary": {"timing": {"units": units}}})
+        self.assertIn('data-rt-stage-chart="legacy"', html)
+        self.assertIn("ref:* (5)", html)
+        self.assertIn("q0_chr:* (12)", html)
+        for late_name in ("grt_step1", "telomere_refinement", "package_full"):
+            self.assertIn(late_name, html)
+        # Verify the rightmost Gantt bar reaches the right edge (bx_g=128 + bw_g=312 = 440)
+        gantt_m = re.search(r'aria-label="Execution timeline">(.*?)</svg>', html)
+        self.assertIsNotNone(gantt_m)
+        rects = re.findall(r'<rect x="([0-9.]+)" y="[0-9.]+" width="([0-9.]+)"', gantt_m.group(1))
+        max_right = max(float(x) + float(w) for x, w in rects)
+        self.assertGreaterEqual(max_right, 435.0, f"Gantt bars did not span right half (max_right={max_right})")
+
 
 if __name__ == "__main__":
     unittest.main()
