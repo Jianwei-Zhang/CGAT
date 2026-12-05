@@ -60,7 +60,7 @@ SCHEMA = "cgat.stage-resources.v1"
 MAX_INT = 2**53 - 1
 MAX_LINE = 16384
 MAX_RECORDS = 1_000_000
-PROFILE_BYTES = 44000  # reserve headroom for modal markup and client code
+PROFILE_BYTES = 58000  # strict <60 KiB JSON budget while keeping multi-chr timelines intact
 GIB = 1 << 30
 MIB = 1 << 20
 
@@ -300,19 +300,29 @@ class Meter:
                 parent, key, state, cpu, n = rows[pid]
                 ticks += cpu
                 if state != b"Z":
+                    resident = None
                     try:
-                        resident = int((proc / str(pid) / "statm").read_text().split()[1]) * os.sysconf(
-                            "SC_PAGE_SIZE"
+                        m_pss = re.search(
+                            r"^Pss:\s+(\d+) kB$", (proc / str(pid) / "smaps_rollup").read_text(), re.M
                         )
-                    except (FileNotFoundError, ValueError, IndexError):
-                        resident = (
-                            int(
-                                re.search(
-                                    r"^VmRSS:\s+(\d+) kB$", (proc / str(pid) / "status").read_text(), re.M
-                                )[1]
+                        if m_pss:
+                            resident = int(m_pss[1]) * 1024
+                    except OSError:
+                        pass
+                    if resident is None:
+                        try:
+                            resident = int((proc / str(pid) / "statm").read_text().split()[1]) * os.sysconf(
+                                "SC_PAGE_SIZE"
                             )
-                            * 1024
-                        )
+                        except (FileNotFoundError, ValueError, IndexError):
+                            resident = (
+                                int(
+                                    re.search(
+                                        r"^VmRSS:\s+(\d+) kB$", (proc / str(pid) / "status").read_text(), re.M
+                                    )[1]
+                                )
+                                * 1024
+                            )
                     rss += resident
                     procs += 1
                     threads += n
@@ -455,9 +465,11 @@ def storage(workspace, scratch=None, *, proc=Path("/proc"), exclude=(), deadline
         enclosing = [r for r in table if path.is_relative_to(r[2])]
         if not enclosing:
             raise ValueError("unknown mount")
-        mount = max(enclosing, key=lambda r: len(r[2].parts))
-        if "ro" in mount[3] or mount[4] in ("nfs", "nfs4", "cifs", "sshfs", "fuse.sshfs", "lustre", "gpfs"):
-            raise ValueError("unowned or remote root")
+        # Stacked mounts (e.g., autofs + dpc/lustre/gpfs/nfs at the same mountpoint)
+        # appear in stack order in mountinfo; the topmost (last) entry owns the fd.
+        mount = max(enumerate(enclosing), key=lambda pair: (len(pair[1][2].parts), pair[0]))[1]
+        if "ro" in mount[3]:
+            raise ValueError("unowned or read-only root")
 
         def walk(fd, p, depth):
             nonlocal entries
@@ -511,8 +523,8 @@ def storage(workspace, scratch=None, *, proc=Path("/proc"), exclude=(), deadline
 class DiskWorker:
     """A stuck syscall consumes at most one daemon worker, never a join."""
 
-    def __init__(self, scan, clock=time.monotonic_ns):
-        self.scan, self.clock = scan, clock
+    def __init__(self, scan, clock=time.monotonic_ns, timeout_ns=1_500_000_000):
+        self.scan, self.clock, self.timeout_ns = scan, clock, int(timeout_ns)
         self.results = queue.SimpleQueue()
         self.running = False
         self.expired = False
@@ -541,12 +553,12 @@ class DiskWorker:
             end, value = self.results.get_nowait()
             self.running = False
         except queue.Empty:
-            if now - self.start < 1_500_000_000 or self.expired:
+            if now - self.start < self.timeout_ns or self.expired:
                 return None
-            end, value = self.start + 1_500_000_000, None
+            end, value = self.start + self.timeout_ns, None
         if self.expired:
             return None
-        if end - self.start >= 1_500_000_000:
+        if end - self.start >= self.timeout_ns:
             self.expired = True
             value = None
         w, s, b = value or (None, None, "unavailable")
@@ -1145,6 +1157,15 @@ def project(shards, cutoff, *, limit=480, budget=PROFILE_BYTES, planned=()):
             if sum(a["status"] not in ("not_requested", "skipped") for a in attempts) > 1:
                 r["flags"].append("retry")
                 flags.add("retry")
+    for b in bands:
+        for fk in ("start_s", "end_s"):
+            if isinstance(b.get(fk), float):
+                b[fk] = round(b[fk], 3)
+    for attempts_list in metrics.values():
+        for a in attempts_list:
+            for fk in ("start_s", "end_s", "wall_s", "cpu_s", "avg_cores", "peak_cores"):
+                if isinstance(a.get(fk), float):
+                    a[fk] = round(a[fk], 3)
     profile["flags"] = sorted(flags)
     # Join compatible independent observations at the very same timestamp;
     # never cross an explicit epoch/gap separator or overwrite a real value.
@@ -1176,7 +1197,7 @@ def project(shards, cutoff, *, limit=480, budget=PROFILE_BYTES, planned=()):
         if render:
             html = render({"lgz_summary": {"timing": {"resource_profile": profile}}}, profile)
             visible = any(any(v is not None for v in r[2:]) for r in profile["series"]["rows"])
-            return len(html.encode("utf-8")) < 60000 and not (
+            return len(html.encode("utf-8")) < 96000 and not (
                 visible and 'data-rt-empty-timeline="1"' in html
             )
         return True
@@ -1724,11 +1745,11 @@ def _collect(
                 except FileNotFoundError:
                     pass
             exclude = excluded
-        return storage(root, scratch, exclude=exclude)
+        return storage(root, scratch, exclude=exclude, deadline=time.monotonic() + 20.0)
 
     grants = set()
     planned = set()
-    disk = DiskWorker(scan)
+    disk = DiskWorker(scan, timeout_ns=20_000_000_000)
     snapshots = queue.Queue(maxsize=1)
 
     def publish_snapshots():
@@ -1745,17 +1766,21 @@ def _collect(
     threading.Thread(target=publish_snapshots, daemon=True).start()
     digest = hashlib.sha256()
     sequence = 0
+    last_mono_ns = 0
     with directory(shard, create_below=root / ".runtime") as fd:
         handle = os.open("timeline.jsonl", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=fd)
         with os.fdopen(handle, "wb", buffering=0) as out:
 
             def log(kind, p, at=None):
-                nonlocal sequence
+                nonlocal sequence, last_mono_ns
+                ts = at if at is not None else time.monotonic_ns()
+                if ts > last_mono_ns:
+                    last_mono_ns = ts
                 r = dict(
                     v=1,
                     inv=inv,
                     seq=sequence,
-                    mono_ns=at if at is not None else time.monotonic_ns(),
+                    mono_ns=ts,
                     kind=kind,
                     payload=p,
                 )
@@ -1871,6 +1896,8 @@ def _collect(
                         snapshots.put_nowait((addr, clients[addr], len(records), tuple(planned)))
                 except (ValueError, KeyError, TypeError, OSError):
                     dropped += 1
+            if status is not None and stop_ns < last_mono_ns:
+                stop_ns = last_mono_ns
             if status == "success" and number(p.get("endpoint")) is not None:
                 log("sample", _endpoint_sample(p["endpoint"]), stop_ns)
             if status is not None:

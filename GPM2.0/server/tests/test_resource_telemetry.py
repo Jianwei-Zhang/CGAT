@@ -181,6 +181,16 @@ class MeterTests(unittest.TestCase):
         with patch.object(sys, "platform", "darwin"):
             self.assertEqual(self.meter().sample()["quality"], "unavailable")
 
+    def test_smaps_rollup_pss_deduplicates_cow_shared_pages(self):
+        # Forked workers sharing 40 MiB CoW pages: VmRSS=40 MiB each, Pss=20 MiB each
+        for pid in (10, 11):
+            put(
+                self.proc / str(pid) / "smaps_rollup",
+                "4000-5000 ---p 0000 00:00 0 [rollup]\nRss: 40960 kB\nPss: 20480 kB\n",
+            )
+        s = self.meter().sample()
+        self.assertEqual(s["tree_rss_bytes"], 2 * 20480 * 1024)
+
 
 class DiskTests(unittest.TestCase):
     def setUp(self):
@@ -256,3 +266,16 @@ class DiskTests(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 0.5)
         self.assertEqual(calls, [1])
         release.set()
+
+    def test_stacked_autofs_and_cluster_fs_mount_selects_topmost_mount(self):
+        # Stacked autofs + writable cluster filesystem (dpc/lustre/gpfs) at the exact same mountpoint
+        put(
+            self.proc / "self/mountinfo",
+            f"10 1 1:2 / {self.home} rw - autofs auto rw\n"
+            f"12 10 0:59 / {self.home} rw - dpc cluster rw\n"
+            f"13 12 1:2 /other {self.ws}/02_alignments ro - ext4 disk ro\n",
+        )
+        owned = put(self.ws / "own.bin", "hello")
+        put(self.ws / "02_alignments/ro.paf", "skip")
+        w, s, b = t.storage(self.ws, None, proc=self.proc)
+        self.assertEqual((w, s, b), (owned.stat().st_blocks * 512, 0, "allocated"))
