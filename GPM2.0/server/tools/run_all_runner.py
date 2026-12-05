@@ -167,6 +167,12 @@ def load_plan(server_dir: Path) -> list[PlanUnit]:
     return units
 
 
+try:
+    import resource_telemetry as telemetry
+except ImportError:  # an older prepared runtime has no observer
+    telemetry = None
+
+
 def _wait_with_rusage(child: subprocess.Popen) -> tuple[int, float | None]:
     if child.returncode is not None:
         return child.returncode, None
@@ -181,6 +187,8 @@ def _wait_with_rusage(child: subprocess.Popen) -> tuple[int, float | None]:
                 return child.wait(), None
         code = -os.WTERMSIG(status) if os.WIFSIGNALED(status) else os.WEXITSTATUS(status)
         child.returncode = code
+        if telemetry:
+            telemetry.wait_usage(child, rusage)
         rss = getattr(rusage, "ru_maxrss", 0) or 0
         if rss > 0:
             mb = rss / (1024.0 * 1024.0) if sys.platform == "darwin" else rss / 1024.0
@@ -400,6 +408,9 @@ class Runner:
             )
             position = f"{index}/{len(self.units)}"
             unit_id = unit.unit_id
+        if telemetry and unit is not None:
+            telemetry.event(event, unit_id, no_tasks=message.startswith("no generated tasks"),
+                            peak_mib=self._row(unit).get("peak_rss_mb") if event in ("SUCCESS", "FAILED", "INTERRUPTED") else None)
         message = plain(message)
         line = (
             f"{timestamp()} [run={self.run_id}] [{position}] "
@@ -766,6 +777,9 @@ class Runner:
             self.progress.header(self.run_id, mode, self.server_dir, threads)
             log_handle.write(separator + "\n")
             resources = read_resources(self.server_dir)
+            if telemetry:
+                telemetry.plan(u.unit_id for u in self.units)
+                telemetry.grant(resources.get("effective", {}).get("threads") or options.get("threads"))
             if resources["effective"]:
                 self._event("RESOURCES", None, json.dumps(resources, sort_keys=True))
             if mode == "resume":
@@ -826,7 +840,11 @@ class Runner:
                                 break
                             group.append(candidate)
                             plans[candidate.unit_id] = candidate_plan
-                        result = self._run_alignment_group(group, plans, int(threads))
+                        from contextlib import nullcontext
+                        with telemetry.phase(unit.unit_id, "alignment_group") if telemetry else nullcontext() as phase:
+                            result = self._run_alignment_group(group, plans, int(threads))
+                            if phase and result:
+                                phase["status"] = "interrupted" if self.received_signal else "failed"
                         handled.update(candidate.unit_id for candidate in group)
                         if result:
                             return result
@@ -928,6 +946,7 @@ class Runner:
                              DEFER_ENV: "1" if self.contract_channel and unit.unit_id == "finalize_evidence" else "",
                              CHANNEL_ENV: str(self.contract_channel) if (self.contract_channel and unit.unit_id == "refinement"
                                  and unit_index > 0 and self.units[unit_index - 1].unit_id == "finalize_evidence") else "",
+                             **(telemetry.channel() if telemetry and unit.unit_id in ("refinement", "telomere_refinement") else {}),
                              "GPM_REPORT_UNIT_ID": unit.unit_id,
                              **({"GPM_TASK_THREADS": str(child_threads)} if threads != "unknown" else {})},
                     )
@@ -938,6 +957,8 @@ class Runner:
                     self._stream_child(unit, child)
                     self._finish_refinement_group()
                     child_return_code, peak_rss_mb = _wait_with_rusage(child)
+                    if telemetry:
+                        telemetry.event("WAIT", unit.unit_id, child=child.pid)
                     exit_code = (
                         128 - child_return_code
                         if child_return_code < 0
@@ -1052,6 +1073,7 @@ class Runner:
                             print(f"[REPORT] diagnostic overview unavailable: {exc}", file=sys.stderr)
                 deliveries = self._delivery_stagings()
                 if completed and deliveries:
+                    phase = telemetry.begin("delivery", "final_publication") if telemetry else None
                     try:
                         if WorkspaceLayout.detect(self.server_dir).project_delivery:
                             from project_delivery_publish import publish_current
@@ -1060,6 +1082,8 @@ class Runner:
                             refresh_after_delivery(self.server_dir, self.run_id, self.workspace_lock)
                         else:
                             artifacts = finalize_delivery_archives_from_staging(self.server_dir, deliveries)
+                        if telemetry:
+                            telemetry.publication(artifacts)
                         if WorkspaceLayout.detect(self.server_dir).version == 2:
                             from post_lgz_refinement import compact_after_delivery
                             compact_after_delivery(self.server_dir, self.run_id, self.workspace_lock)
@@ -1069,6 +1093,9 @@ class Runner:
                         self._emit_incomplete_summary()
                         self.log_handle = None
                         raise RunnerError(message) from exc
+                    finally:
+                        if telemetry:
+                            telemetry.end(phase, "failed" if sys.exc_info()[0] else "success", "computed")
                     self._emit_success_summary(artifacts)
                 elif completed:
                     self._emit_summary(
@@ -1128,8 +1155,11 @@ def main() -> int:
     except (OSError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
+    session = code = None
     try:
         lock.acquire()
+        if telemetry:
+            session = telemetry.open_session(server_dir, run_id, "prepared_plan", threads=args.threads)
         from refinement_config import ensure_plan, resolve, preflight
         supplied = {"--" + kind: [[str(Path(path).resolve())] for path in getattr(args, kind)]
                     for kind in ("hifi", "ont") if getattr(args, kind) is not None}
@@ -1158,12 +1188,18 @@ def main() -> int:
             from resume_reference import handoff
             report = handoff(server_dir, workspace_join(server_dir, ".prepare_lib"), run_id, units, OuterCheckpointManager(server_dir))
             print("[REFERENCE HANDOFF] " + json.dumps(report, ensure_ascii=True), flush=True)
-        return run_locked_plan(server_dir, units, lock, log_style=args.log_style, color=args.color)
+        code = run_locked_plan(server_dir, units, lock, log_style=args.log_style, color=args.color)
+        return code
     except (OSError, ValueError, RunnerError, OrchestrationContractError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
-        return 2
+        code = 2
+        return code
     finally:
-        lock.release()
+        try:
+            if telemetry:
+                telemetry.close_session(session, code)
+        finally:
+            lock.release()
 
 
 

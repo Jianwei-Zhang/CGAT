@@ -30,6 +30,12 @@ from refinement_jobs_index import write_automatic_index
 from lgz_final import publish_baseline, validate_baseline
 
 
+try:
+    import resource_telemetry as telemetry
+except ImportError:  # an older prepared runtime has no observer
+    telemetry = None
+
+
 class Terminated(KeyboardInterrupt):
     def __init__(self, number):
         self.signal_number = number
@@ -358,6 +364,8 @@ def main():
         lock = ParentLock(root, run_id) if args.runner_owned else WorkspaceLock(root, run_id)
         if not args.runner_owned:
             lock.acquire()
+        session = telemetry.open_session(root, run_id, "gap_standalone", attached=args.runner_owned, threads=args.threads) if telemetry else None
+        code = None
         previous = {}
         try:
             if not args.runner_owned:
@@ -375,7 +383,7 @@ def main():
             if not args.runner_owned:
                 code = run_child_group(
                     [sys.executable, "-B", str(Path(__file__).resolve()), "--server-dir", str(root), "--runner-owned"],
-                    environment={**os.environ, "GPM_REPORT_RUN_ID": run_id},
+                    environment={**os.environ, **(telemetry.channel() if telemetry else {}), "GPM_REPORT_RUN_ID": run_id},
                 )
                 if WorkspaceLayout.detect(root).project_delivery:
                     # Aggregate nonzero may still have published some tools. Do not update the
@@ -383,7 +391,15 @@ def main():
                     completion = WorkspaceLayout.detect(root).path(f".runtime/refinement/completions/{run_id}.json")
                     if completion.is_file():
                         from project_delivery_publish import publish_current
-                        for file in publish_current(root,lock):
+                        phase = telemetry.begin("delivery") if telemetry else None
+                        try:
+                            artifacts = publish_current(root,lock)
+                            if telemetry:
+                                telemetry.publication(artifacts)
+                        finally:
+                            if telemetry:
+                                telemetry.end(phase, "failed" if sys.exc_info()[0] else "success")
+                        for file in artifacts:
                             print(f"[PROJECT APP DELIVERY] {file['path']}", flush=True)
                         from refinement_jobs_index import refresh_after_delivery
                         refresh_after_delivery(root, run_id, lock)
@@ -392,12 +408,17 @@ def main():
                 return code
             for number in (signal.SIGINT, signal.SIGTERM):
                 previous[number] = signal.signal(number, lambda n, _frame: (_ for _ in ()).throw(Terminated(n)))
-            return run(root, lock, request)
+            code = run(root, lock, request)
+            return code
         finally:
             for number, handler in previous.items():
                 signal.signal(number, handler)
-            if not args.runner_owned:
-                lock.release()
+            try:
+                if telemetry:
+                    telemetry.close_session(session, code)
+            finally:
+                if not args.runner_owned:
+                    lock.release()
     except KeyboardInterrupt as error:
         return 128 + getattr(error, "signal_number", signal.SIGINT)
     except (OSError, ValueError, KeyError, TypeError) as error:

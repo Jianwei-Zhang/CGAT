@@ -580,6 +580,10 @@ def build_overview_view_model(root, batch=None, *, mode=None, verify_content=Fal
         lgz["diagnostics"] = lgz["diagnostics"][:200]
     if batch is None and mode not in ("lgz_failed", "manual_only") and layout.version == 2:
         batch = read_current_batch(layout, lgz.get("run_id"))
+    from server_report_collect import optional_resource_profile
+    profile = optional_resource_profile(layout, lgz.get("run_id"), batch)
+    if profile is not None:
+        lgz.setdefault("timing", {})["resource_profile"] = profile
     ref = refinement(layout, batch)
     if ref["gap_matrix"]["total_gap_count"] is not None:
         by_name = {r["chromosome"]: r for r in ref["by_chromosome"]}

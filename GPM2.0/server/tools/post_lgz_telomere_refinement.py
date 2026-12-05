@@ -110,6 +110,12 @@ def validate_projection(root, batch):
         return False, str(e)
 
 
+try:
+    import resource_telemetry as telemetry
+except ImportError:  # an older prepared runtime has no observer
+    telemetry = None
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--server-dir", required=True, type=Path)
@@ -146,6 +152,8 @@ def main(argv=None):
     lock = ParentLock(root, run_id) if a.runner_owned else WorkspaceLock(root, run_id)
     if not a.runner_owned:
         lock.acquire()
+    session = telemetry.open_session(root, run_id, "tel_standalone", attached=a.runner_owned, threads=a.threads) if telemetry and not a.configure_prepare else None
+    code = None
     try:
         if a.runner_owned:
             request = load_record(layout, run_id)
@@ -155,13 +163,14 @@ def main(argv=None):
             cap = execution_threads(int(meta.get("threads", 1)), root=root)
             if a.threads is not None:
                 cap = min(cap, a.threads)
-            return run(
+            code = run(
                 layout,
                 lock,
                 request,
                 min(cap, len(os.sched_getaffinity(0))),
                 integrated=not a.standalone_child,
             )
+            return code
         _, g = reads_config(root, opts)
         req = save(
             root,
@@ -172,8 +181,9 @@ def main(argv=None):
             standalone=not a.configure_prepare,
         )
         if a.configure_prepare or req is None:
-            return 0
-        return run_child_group(
+            code = 0
+            return code
+        code = run_child_group(
             [
                 sys.executable,
                 "-B",
@@ -184,11 +194,16 @@ def main(argv=None):
                 "--standalone-child",
                 *(["--threads", str(a.threads)] if a.threads else []),
             ],
-            environment={**os.environ, "GPM_REPORT_RUN_ID": run_id},
+            environment={**os.environ, **(telemetry.channel() if telemetry else {}), "GPM_REPORT_RUN_ID": run_id},
         )
+        return code
     finally:
-        if not a.runner_owned:
-            lock.release()
+        try:
+            if telemetry:
+                telemetry.close_session(session, code)
+        finally:
+            if not a.runner_owned:
+                lock.release()
 
 
 if __name__ == "__main__":
