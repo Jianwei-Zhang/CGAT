@@ -93,10 +93,12 @@ def prepare_publication(staging: Path, baseline: dict, baseline_fasta: Path, cat
     remaining = []
     write_assembly(final, catalog, staging / "assembly.fa", remaining=remaining)
     write_json(staging / "final_path.json", final)
+    source_keys = {(r["dataset"], r["contig"]) for r in catalog.manifest_rows(final)}
+    for edit in edits:
+        for key in ("assembly_bridge_source", "short_island_bridge"):
+            source_keys.update(trace_source_keys(edit.evidence.get(key)))
     write_table(staging / "sources.tsv", ["dataset", "contig", "length", "fasta_path", "path_scope", "origin", "fasta_sha256"],
-                catalog.source_rows({(r['dataset'],r['contig']) for r in catalog.manifest_rows(final)} |
-                                    set(trace_source_keys([e.evidence['assembly_bridge_source'] for e in edits
-                                                           if 'assembly_bridge_source' in e.evidence]))))
+                catalog.source_rows(source_keys))
     write_table(staging / "remaining_gaps.tsv", ["chromosome", "start", "end", "original_gap_ids", "attribution"],
                 [{**row, "original_gap_ids": json.dumps(row["original_gap_ids"], separators=(",", ":"))} for row in remaining])
     original_gaps = final["original_gaps"]
@@ -106,11 +108,12 @@ def prepare_publication(staging: Path, baseline: dict, baseline_fasta: Path, cat
     if touched & residual or touched & withheld.keys():
         raise PathError("incomplete gap cannot enter the published Final Path")
     chromosomes = {row["chr"]: row for row in final["chromosomes"]}
+    diagnostics = {gid: r for r in execution.get("diagnostic_bridges", []) for gid in r["gap_ids"]}
     outcomes = []
     for gap in original_gaps:
         gid = gap["gap_id"]
         status = "closed" if gid in touched else ("rejected" if gid in rejected_ids else "unfilled")
-        retention = {}
+        retention = {"reason": diagnostics[gid]["reason"], "family_status": diagnostics[gid]["family_status"]} if gid in diagnostics and gid not in touched else {}
         if gid in withheld:
             if gid not in residual or lift_interval(chromosomes[gap["chromosome"]], gap["start"], gap["end"]) is None:
                 raise PathError("withheld gap was not retained intact")
@@ -123,6 +126,9 @@ def prepare_publication(staging: Path, baseline: dict, baseline_fasta: Path, cat
                          "edit_ids": [edit.edit_id for edit in edits if gid in edit.gap_ids],
                          "residual_attribution": "joint" if any(gid in row["original_gap_ids"] and row["attribution"] == "joint"
                                                                  for row in remaining) else "single"})
+    bridges = [{"edit_id": edit.edit_id, "evidence": edit.evidence["bridge"],
+                **({"short_island_bridge": edit.evidence["short_island_bridge"]} if "short_island_bridge" in edit.evidence else {})}
+               for edit in edits if "bridge" in edit.evidence]
     provenance = {"schema": "cgat.refinement-publication", "schema_version": 1, "tool": execution["tool"],
                   "run_id": execution["run_id"], "status": ("native_" + execution["native_outcome"]
                       if execution.get("native_outcome") in {"no_candidates", "no_eligible_gaps", "no_eligible_flanks", "no_remaining_gaps"}
@@ -130,8 +136,7 @@ def prepare_publication(staging: Path, baseline: dict, baseline_fasta: Path, cat
                   "execution": execution, "baseline": final["baseline"], "accepted_edit_count": len(edits),
                   "trace_sources": [{**row, "availability": "server_audit_artifact"}
                                     for row in catalog.source_rows(set(trace_source_keys([edit.evidence for edit in edits])))],
-                  **({'bridges':[{'edit_id':e.edit_id,'evidence':e.evidence['bridge']} for e in edits if 'bridge' in e.evidence]}
-                     if any('bridge' in e.evidence for e in edits) else {}),
+                  **({"bridges": bridges} if bridges else {}),
                   "original_gap_count": len(original_gaps), "gap_outcomes": outcomes, "rejected_candidates": rejected,
                   "counts": {status: sum(g["status"] == status for g in outcomes) for status in ("closed", "partial", "unfilled", "rejected")},
                   "sequence_validation": "reconstructed_from_sources",

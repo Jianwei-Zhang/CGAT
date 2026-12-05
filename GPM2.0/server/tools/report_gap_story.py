@@ -91,7 +91,7 @@ def degap_geometry(proof, before, output_bp):
     """
     method=proof.get('method')
     classic=('exact_anchors_gap_repair','exact_anchors_joint_repair','exact_anchors_gap_deletion','exact_anchors_overlap_closure')
-    if method not in (*classic,'sealed_family_overlap','sealed_family_junction') or not SHA.fullmatch(proof.get('candidate_sha256') or ''):
+    if method not in (*classic,'sealed_family_overlap','sealed_family_junction','short_island_bridge') or not SHA.fullmatch(proof.get('candidate_sha256') or ''):
         return None, []
     if proof.get('parent_native_edit_id'):
         original=source(proof.get('native_source'))
@@ -191,7 +191,8 @@ def gap_evidence(rows, tool, prov, final):
     if prov.get("baseline") != final.get("baseline") or final.get("tool", tool) != tool:
         raise ValueError("inconsistent tool baseline")
     edits = {e["edit_id"]:e for e in final["edits"]}; rejected = defaultdict(list)
-    for r in [*prov.get("rejected_candidates", []), *prov.get("execution", {}).get("withheld_candidates", [])]:
+    for r in [*prov.get("rejected_candidates", []), *prov.get("execution", {}).get("withheld_candidates", []),
+              *prov.get("execution", {}).get("diagnostic_bridges", [])]:
         for gid in r.get("gap_ids", []):
             if gid in known: rejected[gid].append(r)
     out = {}
@@ -213,7 +214,7 @@ def gap_evidence(rows, tool, prov, final):
                 before = proposal.get("baseline_interval")
                 candidates.append(dict(before=span(before, empty=True) if before is not None else None,
                                        source=source(proposal.get("replacement")),
-                                       reason=next((v for v in (r.get("detail"), r.get("reason")) if v in REASONS), None),
+                                       reason=next((v for v in (r.get("island_reason"), r.get("detail"), r.get("reason")) if v in REASONS), None),
                                        gap_ids=[k for k in r.get("gap_ids", []) if k in known]))
         residual = g.get("candidate_residual_n_bp")
         if residual is not None and (type(residual) is not int or residual < 0): raise ValueError("invalid residual N count")
@@ -223,7 +224,8 @@ def gap_evidence(rows, tool, prov, final):
     return out
 
 
-REASONS = {"incomplete_gap_kept_original", "unanchored_partial_closure", "native_change_not_bound_to_an_original_gap", "projected_gap_unchanged",
+REASONS = {"repeat_slippage_unresolved_length", "island_not_proven_trim_residual", "island_no_independent_consensus", "island_locus_not_unique",
+           "incomplete_gap_kept_original", "unanchored_partial_closure", "native_change_not_bound_to_an_original_gap", "projected_gap_unchanged",
            "native_anchor_absent", "native_anchor_not_unique", "gap_and_flank_cannot_be_separated",
            "missing_native_candidate", "candidate_shorter_than_anchors", "native_anchors_do_not_reconstruct_baseline",
            "native_junction_exterior_does_not_reconstruct_baseline", "native_integration_slice_disagrees_with_full_candidate",

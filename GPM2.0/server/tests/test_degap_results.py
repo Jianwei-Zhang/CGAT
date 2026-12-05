@@ -58,6 +58,19 @@ class DegapResultsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "new family manifest"):
             results.record(self.recipe)
 
+    def test_withheld_read_proposal_keeps_native_stop_without_app_fasta(self):
+        from test_refinement_short_island import Fixture, diagnostic_manifest
+        fixture = Fixture(self.root / "synthetic")
+        results.begin(self.recipe)
+        results.seed(self.recipe)
+        diagnostic_manifest(self.out, fixture.bridge)
+        results.record(self.recipe)
+        receipt = json.loads((self.out / ".gpm_degap_result.json").read_text())
+        self.assertEqual(receipt["status"], "exhausted")
+        self.assertEqual(receipt["bridge_reason"], "repeat_slippage_unresolved_length")
+        self.assertNotIn("fasta", receipt)
+        self.assertFalse((self.out / ".gpm_degap_candidate.fa").exists())
+
     def test_current_bundled_runtime_does_not_collect_bare_legacy_fasta(self):
         results.begin(self.recipe)
         results.seed(self.recipe)

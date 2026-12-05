@@ -810,7 +810,7 @@ def extract_recorded_reasons(obj):
     if not isinstance(obj, dict):
         return []
     found = []
-    for key in ("reason", "status_message", "message", "error", "detail", "note"):
+    for key in ("reason", "island_reason", "bridge_reason", "status_message", "message", "error", "detail", "note"):
         val = obj.get(key)
         if isinstance(val, str) and val.strip():
             found.append((key, val.strip()))
@@ -1139,6 +1139,11 @@ def _summarize_reasons_html(rows, *, empty_zh="无记录", empty_en="None record
     if not rows:
         return '<p class="muted">' + bi(empty_zh, empty_en) + '</p>'
     descriptions = {
+        'repeat_slippage_unresolved_length': ('重复区插入长度未定，保留原缺口', 'Repeat insertion length unresolved; original gap retained'),
+        'island_not_proven_trim_residual': ('未证实为修剪残段', 'Clipped source remnant not established'),
+        'island_no_independent_consensus': ('独立分子共识不足', 'Insufficient independent consensus'),
+        'island_locus_not_unique': ('缺少全基因组唯一定位证据', 'Genome-wide unique placement not established'),
+        'short_island_bridge': ('共识序列替换已核实的短残段', 'Consensus replaced a verified short remnant'),
         "gap_and_flank_cannot_be_separated": (
             "无法可靠区分缺口补丁和已有组装序列",
             "Gap and original sequence could not be separated reliably",

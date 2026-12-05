@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from server.tools.refinement_admission import degap_proposal, degap_family_proposal, exclude_conflicts
 from server.tools.refinement_path import Gap
 
@@ -131,6 +133,16 @@ class RefinementAdmissionTests(unittest.TestCase):
                                              junction_policy="test", max_flank_replacement_bp=2)
         self.assertEqual(reason, "accepted")
         self.assertEqual((edit.start, edit.end, edit.replacement), (6, 10, None))
+
+    def test_diagnosed_single_gap_never_reaches_either_admission_path(self):
+        for row in ({"diagnostic_bridge": {"assessment": {"decision": "diagnostic_only"}}},
+                    {"bridge": {"assessment": {"decision": "diagnostic_only"}}}):
+            args = dict(source_dataset="patch", native_job="sealed", artifact_sha256="a" * 64)
+            for edit, reason in (degap_proposal(dict(row, filled=True), None, None, [], **args),
+                                 degap_family_proposal(dict(row, filled=True), None, None, None, [], **args,
+                                                       junction_policy="test", max_flank_replacement_bp=0)):
+                self.assertIsNone(edit)
+                self.assertEqual(reason, "repeat_slippage_unresolved_length")
 
     def test_all_overlapping_proposals_are_rejected(self):
         edit, _ = proposal("AANNGG", "AATTTGG", [Gap("g", "chr1", 2, 4)], 2, 4, 2, 2)

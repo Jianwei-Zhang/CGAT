@@ -1,9 +1,11 @@
 """Pure native trace composition, independent of aligners or installed runtimes."""
 import hashlib
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from server.tools import refinement_path as paths
 from server.tools.refinement_native_trace import (
     closed_gap_edits, filter_unanchored_lr_edits, retained, inserted, normalized_edits,

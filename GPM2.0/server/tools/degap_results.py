@@ -130,13 +130,16 @@ def seed(recipe):
         "source_proof": source_proof})
 
 
-def candidate(recipe, *, family_required=False):
+def candidate(recipe, *, family_required=False, diagnostics=None):
     out = Path(recipe["out_path"])
     if recipe["job_type"] == "gapfiller":
         manifest = out / FAMILY
         if manifest.exists() or manifest.is_symlink():
             family = family_result(out)
             if family["status"] != "closed":
+                withheld = family.get("diagnostic_bridge")
+                if diagnostics is not None and withheld is not None:
+                    diagnostics.update(bridge_reason=withheld["assessment"]["reason"], diagnostic_bridge=withheld)
                 return None, family["status"]  # Unclosed family records are not an App candidate.
             if family["final_sequence"] != f"{out.name}.final.fa":
                 raise ValueError("DEGAP family sequence does not match the exported job identity")
@@ -178,8 +181,10 @@ def record(recipe):
     previous = seed_record["previous_outputs"]
     if FAMILY in previous and previous[FAMILY] == output_signatures(recipe).get(FAMILY):
         raise ValueError("DEGAP did not produce a new family manifest in this run; use the existing result package")
-    result, status = candidate(recipe, family_required=runtime.get("revision") == ENGINE_REVISION)
+    diagnostics = {}
+    result, status = candidate(recipe, family_required=runtime.get("revision") == ENGINE_REVISION, diagnostics=diagnostics)
     entry = {"recipe": recipe, "status": status, "seed_sha256": seed_record["sha256"], "runtime": runtime}
+    entry.update(diagnostics)
     if "seed_plans" in recipe:
         proof = seed_record.get("source_proof")
         if (seed_hashes(recipe) != seed_record["sha256"] or not isinstance(proof, dict) or proof.get("token") != recipe["token"]
@@ -354,7 +359,8 @@ def collect_locked(jobs, *, lock=None):
         if entry.get("recipe") != recipe:
             raise ValueError(f"Stale result receipt: {recipe['job_id']}")
         if entry["status"] != "candidate":
-            notes.append({"job_id": recipe["job_id"], "status": entry["status"]})
+            notes.append({"job_id": recipe["job_id"], "status": entry["status"],
+                          **({"bridge_reason": entry["bridge_reason"]} if "bridge_reason" in entry else {})})
             continue
         fasta = safe_path(Path(recipe["out_path"]), entry["fasta"])
         if digest(fasta) != entry["sha256"]:
