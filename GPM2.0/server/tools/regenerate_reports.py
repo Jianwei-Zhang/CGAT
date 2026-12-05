@@ -309,6 +309,11 @@ def regenerate(root, output, *, recover_gap_positions=False):
     ):
         raise ValueError("no existing Server report to regenerate")
     vm = build_overview_view_model(root, recover_gap_positions=recover_gap_positions)
+    from server_report_collect import optional_resource_profile
+    lgz = vm["lgz_summary"]
+    profile = optional_resource_profile(layout, lgz.get("run_id"), detached=True)
+    if profile is not None:
+        lgz.setdefault("timing", {})["resource_profile"] = profile
     private = private_paths(layout)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:

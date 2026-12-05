@@ -227,7 +227,14 @@ def execute(argv: list[str], server_source: Path) -> int:
     run_id = new_run_id()
     lock = WorkspaceLock(root, run_id)
     try:
+        import resource_telemetry as telemetry
+    except ImportError:
+        telemetry = None
+    session = code = None
+    try:
         lock.acquire()
+        if telemetry:
+            session = telemetry.open_session(root, run_id, "full", fresh=fresh, threads=options.get("--threads", [[None]])[-1][0])
         saved = json.loads(manifest_path.read_text()) if manifest_path.exists() else None
         ready = saved.get("prepared", False) if saved else (workspace_join(root, "run_all.sh")).is_file()
         if saved:
@@ -285,9 +292,16 @@ def execute(argv: list[str], server_source: Path) -> int:
                 if prepare_argv[i + 1:i + 2] not in (["shared"], ["exclusive"]):
                     raise RunnerError("Invalid saved reference schedule")
                 prepare_argv = prepare_argv[:i] + prepare_argv[i + 2:]
-            status = prepare_workspace(server_source / "prepare.sh", prepare_argv, root)
+            phase = telemetry.begin("prepare") if telemetry else None
+            status = None
+            try:
+                status = prepare_workspace(server_source / "prepare.sh", prepare_argv, root)
+            finally:
+                if telemetry:
+                    telemetry.end(phase, "success" if status == 0 else "failed", "computed")
             if status:
-                return record_early_failure(root, lock, run_id, status)
+                code = record_early_failure(root, lock, run_id, status)
+                return code
             load_plan(root)
             saved["prepared"] = True
             atomic_write_json(manifest_path, saved)
@@ -302,9 +316,14 @@ def execute(argv: list[str], server_source: Path) -> int:
         ensure_plan(root)
         ensure_tel_plan(root)
         units = load_plan(root)
-        return run_locked_plan(root, units, lock)
+        code = run_locked_plan(root, units, lock)
+        return code
     finally:
-        lock.release()
+        try:
+            if telemetry:
+                telemetry.close_session(session, code)
+        finally:
+            lock.release()
 
 
 def main() -> int:

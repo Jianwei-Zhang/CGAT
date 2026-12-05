@@ -642,3 +642,16 @@ collect_grt_result = collect_lgz_result
 
 # Compatibility constants; persisted values remain unchanged.
 GRT_STAGES = LGZ_STAGES
+
+
+def optional_resource_profile(layout, run_id, batch=None, *, detached=False):
+    """Read optional invocation telemetry only when composing an overview."""
+    try:
+        import resource_telemetry
+        if layout.version == 2:
+            if detached:
+                return resource_telemetry.detached_profile(layout, run_id)
+            return resource_telemetry.live_profile(layout.root, run_id, (batch or {}).get("batch_id"))
+    except Exception:
+        # An absent/malformed/mismatched optional meter never invalidates a report.
+        return None

@@ -5,8 +5,9 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import sys
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from job_final_catalog import _read_catalog, _manual_rows, _encode, _inspect_entry, OWNERS
 from refine_report import automatic_overview_digest
 from refinement_batch import check_seal
@@ -98,12 +99,23 @@ def materialize(directory, patch, parent, lineage, key, accepted, decisions, rul
     return desc
 
 
+try:
+    import resource_telemetry as telemetry
+except ImportError:  # an older prepared runtime has no observer
+    telemetry = None
+
+
 def run(layout, lock, request, threads, *, integrated=True):
     layout_and_lock(layout.root, lock)
     recover(layout, lock)
     run_id = request["run_id"]
     rid = fingerprint(request)
     done = layout.path(f"{HOME}/completions/{run_id}.json")
+    if telemetry:
+        selected = {canonical_tool(t) for t in request["selected"]}
+        for tool, unit in zip(("degap", "teloclip", "telocomp"), telemetry.TEL):
+            if tool not in selected:
+                telemetry.end(telemetry.begin(unit), "not_requested", "not_run")
     if not request["selected"]:
         durable_json(
             done,
@@ -117,6 +129,10 @@ def run(layout, lock, request, threads, *, integrated=True):
     try:
         parent_dir, lineage, seal = resolve(layout, request, integrated)
     except (OSError, ValueError, KeyError) as e:
+        if telemetry:
+            for tool in selected:
+                unit = "tel.telseeker" if tool == "degap" else "tel." + tool
+                telemetry.end(telemetry.begin(unit, "blocked_parent", batch=batch), "skipped", "not_run")
         durable_json(progress, dict(status="blocked_parent", request_sha256=rid, error=str(e)))
         raise
     state = current(layout) or {}
@@ -140,7 +156,12 @@ def run(layout, lock, request, threads, *, integrated=True):
             if base == "lgz"
             else stack.enter_context(Genome(layout.path("05_final/00_lgz/assembly.fa"), temp))
         )
-        rules, counts = census(layout, q3, parent)
+        census_phase = telemetry.begin("other", "tel_census", batch=batch) if telemetry else None
+        try:
+            rules, counts = census(layout, q3, parent)
+        finally:
+            if telemetry:
+                telemetry.end(census_phase, "failed" if sys.exc_info()[0] else "success")
         if not counts["skip"]:
             for group in request["groups"].values():
                 for f in group:
@@ -156,6 +177,8 @@ def run(layout, lock, request, threads, *, integrated=True):
             durable_json(
                 progress, dict(batch=batch, status="running", request_sha256=rid, parent=lineage, tools=tools)
             )
+            unit = "tel.telseeker" if tool == "degap" else "tel." + tool
+            phase = telemetry.begin(unit, batch=batch, tool_attempt=attempt, parent_variant=base) if telemetry else None
             try:
                 if counts["skip"]:
                     record.update(status=counts["skip"])
@@ -209,6 +232,9 @@ def run(layout, lock, request, threads, *, integrated=True):
                 )
                 native_status = "failed"
                 decisions = {}
+            finally:
+                if telemetry:
+                    telemetry.outcome(phase, record)
             all_rows.extend(end_rows(batch, lineage, tool, counts, native_status, decisions))
             old = catalog.get(key, [key, "", "", "", "", "", "", ""])
             catalog[key] = [key, attempt, record["status"], *old[3:]]
@@ -229,16 +255,17 @@ def run(layout, lock, request, threads, *, integrated=True):
                 if cand_native.is_dir():
                     native_dirs["degap"] = cand_native
         private_reads_list = [f for grp in request["groups"].values() for f in grp]
-        comparison_payload = write(
-            report,
-            batch,
-            lineage,
-            counts,
-            tools,
-            all_rows,
-            native_dirs=native_dirs,
-            private_paths=private_reads_list,
-        )
+        with telemetry.phase("other", "tel_report", batch=batch) if telemetry else nullcontext():
+            comparison_payload = write(
+                report,
+                batch,
+                lineage,
+                counts,
+                tools,
+                all_rows,
+                native_dirs=native_dirs,
+                private_paths=private_reads_list,
+            )
         if "backbone_entry" in lineage:
             from backbone_comparison import measure
             from backbone_entry import entry
@@ -424,6 +451,13 @@ def run(layout, lock, request, threads, *, integrated=True):
             ):
                 from project_delivery_publish import publish_current
 
-                publish_current(layout.root, lock)
+                phase = telemetry.begin("delivery", batch=batch) if telemetry else None
+                try:
+                    artifacts = publish_current(layout.root, lock)
+                    if telemetry:
+                        telemetry.publication(artifacts)
+                finally:
+                    if telemetry:
+                        telemetry.end(phase, "failed" if sys.exc_info()[0] else "success")
         print("[TELOMERE]", base, report_rel, flush=True)
         return code

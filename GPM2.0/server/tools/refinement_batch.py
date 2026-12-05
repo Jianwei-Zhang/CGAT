@@ -13,6 +13,7 @@ import io
 import json
 from pathlib import Path
 import re
+import sys
 import uuid
 
 try:
@@ -41,6 +42,12 @@ except ModuleNotFoundError:
     from .refinement_source_evidence import build as build_source_evidence
     from .refinement_source_marks import annotation_inputs
     from .degap_manual_catalog import content_digest
+
+
+try:
+    import resource_telemetry as telemetry
+except ImportError:  # an older prepared runtime has no observer
+    telemetry = None
 
 
 def baseline_seal(root):
@@ -108,6 +115,10 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None):
     target = root / ".runtime/refinement/batches" / (batch_id + ".json")
     if target.exists() or target.is_symlink():
         raise ToolError("refinement batch already exists; resume requires content validation")
+    if telemetry:
+        for unit in telemetry.GAP:
+            if unit[4:] not in selected:
+                telemetry.end(telemetry.begin(unit, batch=batch_id), "not_requested", "not_run")
     # No tools selected does not fabricate a refined result or require new reads.
     if not selected:
         batch = {"schema": "cgat.refinement-batch", "schema_version": 1, "batch_id": batch_id,
@@ -126,6 +137,9 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None):
         else:
             has_gap = any(not line.startswith(b'>') and (b'N' in line or b'n' in line) for line in fasta)
     if not has_gap:
+        if telemetry:
+            for tool in selected:
+                telemetry.end(telemetry.begin("gap." + tool, batch=batch_id), "skipped", "not_run")
         print('[REFINEMENT] 0 gaps in LGZ baseline; skipping all requested tools', flush=True)
         batch = {'schema': 'cgat.refinement-batch', 'schema_version': 1, 'batch_id': batch_id,
                  'status': 'no_remaining_gaps', 'gap_count': 0, 'exit_code': 0,
@@ -152,65 +166,73 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None):
             attempt = uuid.uuid4().hex
             record.update(status="running", run_id=attempt, phase="native")
             atomic_json(target, batch)
+            phase = telemetry.begin("gap." + tool, batch=batch_id, tool_attempt=attempt) if telemetry else None
             result = None
             try:
-                if tool == "degap":
-                    sync_workspace(root)
-                result = find_completed(root, tool, groups)
-                if result is None:
-                    result = stage_refinement(root, tool, groups, threads, run_id=attempt)
-                    if final.get("backbone_mode") == "user_supplied":
-                        from backbone_refinement import admit
-                        admit(root, result)
-                else:
-                    record["reused_from"] = result["run_id"]
-                    record["requested_reads"] = select_reads(tool, groups)
-                record.update(status="staged", run_id=result["run_id"], final_staging=result["staging"])
-                staged[tool] = result
-                execution = result.get("provenance", {}).get("execution", {})
-                record.update(phase="source_evidence", native_status="staged", native_reused=execution.get("native_reused", False),
-                              native_origin=execution.get("native_origin"))
-                atomic_json(target, batch)
-                result["source_evidence"] = build_source_evidence(root, result, threads)
-                record["source_evidence"] = result["source_evidence"]
-                record["phase"] = "report"
-                record["report"] = build_tool_report(root, result)
-                record["phase"] = "staged"
-            except Exception as error:
-                record.update(status="failed", error_type=type(error).__name__, error=str(error))
-                if record["phase"] == "native":
-                    marker = automatic_dir(root, tool) / "02_jobs" / record["run_id"] / "invocation.json"
-                    try:
-                        if marker.is_symlink():
-                            raise ValueError("invalid invocation marker")
-                        state = json.loads(marker.read_text())
-                        if state.get("native_status") == "success" and state.get("phase") == "admission":
-                            record.update(phase="admission", native_status="success", native_reused=state.get("native_reused", False),
-                                          native_origin=state.get("native_origin"))
-                    except (OSError, ValueError, TypeError):
-                        pass
                 try:
-                    record["report"] = build_failure_report(root, tool, record["run_id"], error, phase=record["phase"])
-                except Exception as report_error:
-                    record["report_error"] = str(report_error)
-            recipe_path = automatic_dir(root, tool) / "01_inputs" / attempt / "recipe.json"
-            try:
-                # Failed native attempts still attest which reads were actually
-                # used. Their failure must not make later tools switch input bytes.
-                if result is not None:
-                    recipe = result["provenance"]["execution"]["recipe"]
-                else:
-                    recipe = json.loads(recipe_path.read_text()) if recipe_path.is_file() else {"reads": []}
-                for path, sha in read_bindings(recipe).items():
-                    if path in shared_reads and shared_reads[path] != sha:
-                        raise ToolError("tools consumed different bytes for the same selected reads input")
-                    shared_reads[path] = sha
-                check_seal(sealed)
-                check_seal(shared_reads)
-            except (OSError, ValueError, KeyError) as error:
-                invalidated = True
-                record.update(status="invalidated", error=str(error))
-                break
+                    if tool == "degap":
+                        sync_workspace(root)
+                    result = find_completed(root, tool, groups)
+                    if result is None:
+                        result = stage_refinement(root, tool, groups, threads, run_id=attempt)
+                        if final.get("backbone_mode") == "user_supplied":
+                            from backbone_refinement import admit
+                            admit(root, result)
+                    else:
+                        record["reused_from"] = result["run_id"]
+                        record["requested_reads"] = select_reads(tool, groups)
+                    record.update(status="staged", run_id=result["run_id"], final_staging=result["staging"])
+                    staged[tool] = result
+                    execution = result.get("provenance", {}).get("execution", {})
+                    record.update(phase="source_evidence", native_status="staged", native_reused=execution.get("native_reused", False),
+                                  native_origin=execution.get("native_origin"))
+                    atomic_json(target, batch)
+                    result["source_evidence"] = build_source_evidence(root, result, threads)
+                    record["source_evidence"] = result["source_evidence"]
+                    record["phase"] = "report"
+                    record["report"] = build_tool_report(root, result)
+                    record["phase"] = "staged"
+                except Exception as error:
+                    record.update(status="failed", error_type=type(error).__name__, error=str(error))
+                    if record["phase"] == "native":
+                        marker = automatic_dir(root, tool) / "02_jobs" / record["run_id"] / "invocation.json"
+                        try:
+                            if marker.is_symlink():
+                                raise ValueError("invalid invocation marker")
+                            state = json.loads(marker.read_text())
+                            if state.get("native_status") == "success" and state.get("phase") == "admission":
+                                record.update(phase="admission", native_status="success", native_reused=state.get("native_reused", False),
+                                              native_origin=state.get("native_origin"))
+                        except (OSError, ValueError, TypeError):
+                            pass
+                    try:
+                        record["report"] = build_failure_report(root, tool, record["run_id"], error, phase=record["phase"])
+                    except Exception as report_error:
+                        record["report_error"] = str(report_error)
+                recipe_path = automatic_dir(root, tool) / "01_inputs" / attempt / "recipe.json"
+                try:
+                    # Failed native attempts still attest which reads were actually
+                    # used. Their failure must not make later tools switch input bytes.
+                    if result is not None:
+                        recipe = result["provenance"]["execution"]["recipe"]
+                    else:
+                        recipe = json.loads(recipe_path.read_text()) if recipe_path.is_file() else {"reads": []}
+                    for path, sha in read_bindings(recipe).items():
+                        if path in shared_reads and shared_reads[path] != sha:
+                            raise ToolError("tools consumed different bytes for the same selected reads input")
+                        shared_reads[path] = sha
+                    check_seal(sealed)
+                    check_seal(shared_reads)
+                except (OSError, ValueError, KeyError) as error:
+                    invalidated = True
+                    record.update(status="invalidated", error=str(error))
+                    break
+            finally:
+                if telemetry:
+                    if sys.exc_info()[0]:
+                        telemetry.end(phase, "interrupted" if isinstance(sys.exc_info()[1], KeyboardInterrupt) else "failed")
+                    else:
+                        telemetry.outcome(phase, record, result)
             atomic_json(target, batch)
         if invalidated:
             for record in batch["tools"].values():
@@ -266,6 +288,7 @@ def publish_batch(root, lock, batch_result):
         record = batch["tools"][tool]
         if record["status"] not in {"staged", "published"}:
             continue
+        phase = telemetry.begin("delivery", "gap." + tool, batch=batch["batch_id"], tool_attempt=record.get("run_id")) if telemetry else None
         try:
             previous = current_publication(layout.root, tool)
             if (previous and previous["run_id"] == result["run_id"]
@@ -285,6 +308,9 @@ def publish_batch(root, lock, batch_result):
                 release_published_stages(layout,tool,result,record,receipt,Path(delivery),batch)
         except Exception as error:
             record.update(status="failed", error_type=type(error).__name__, error=str(error))
+        finally:
+            if telemetry:
+                telemetry.end(phase, "failed" if record["status"] == "failed" else "success")
         atomic_json(layout.path(f".runtime/refinement/batches/{batch['batch_id']}.json"), batch)
     failed = any(row["status"] != "published" for row in batch["tools"].values())
     success = any(row["status"] == "published" for row in batch["tools"].values())
