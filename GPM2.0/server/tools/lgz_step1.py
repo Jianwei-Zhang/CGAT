@@ -8,7 +8,7 @@ import argparse
 
 try:
     from lgz_core.repair_runtime import (
-        DEFAULT_MUMMER_SCOPE,
+        DEFAULT_STEP1_MUMMER_SCOPE,
         MUMMER_SCOPES,
         add_common_cli_arguments,
         validate_common_cli_arguments,
@@ -16,7 +16,7 @@ try:
     from lgz_core.step1_engine import execute_step1
 except ModuleNotFoundError:  # Imported as server.tools.grt_step1.
     from .lgz_core.repair_runtime import (
-        DEFAULT_MUMMER_SCOPE,
+        DEFAULT_STEP1_MUMMER_SCOPE,
         MUMMER_SCOPES,
         add_common_cli_arguments,
         validate_common_cli_arguments,
@@ -30,7 +30,7 @@ def main() -> None:
     parser.add_argument(
         "--step1-mummer-scope",
         choices=sorted(MUMMER_SCOPES),
-        default=DEFAULT_MUMMER_SCOPE,
+        default=DEFAULT_STEP1_MUMMER_SCOPE,
         help=(
             "Step1 MUMmer scope: full keeps the established path; gap-screen "
             "screens local gap windows and reruns selected partitions against "

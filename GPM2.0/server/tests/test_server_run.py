@@ -175,6 +175,13 @@ class ServerRunTests(unittest.TestCase):
                 self.assertEqual(prepare.call_args.args[1], expected)
                 self.assertEqual(json.loads(manifest.read_text()), legacy)
 
+    def test_step1_scope_is_explicit_and_canonical(self):
+        for alias in ("--lgz-step1-mummer-scope", "--grt-step1-mummer-scope"):
+            self.assertEqual(server_run.parse_options([alias, "gap-screen"], Path.cwd()),
+                             {"--grt-step1-mummer-scope": [["gap-screen"]]})
+            with self.assertRaises(server_run.RunnerError):
+                server_run.parse_options([alias, "invalid"], Path.cwd())
+
     def test_removed_q0_supplement_scope_is_rejected(self):
         with self.assertRaisesRegex(server_run.RunnerError, "q0-supplement-scope"):
             server_run.parse_options(["--q0-supplement-scope", "full"], Path.cwd())

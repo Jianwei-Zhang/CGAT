@@ -83,7 +83,7 @@ Always verify `bash "$SERVER/run.sh" --help` and companion `README.md` before la
 - **Mode A (`reference_guided_lgz`)**: `--ref REF --ds PRIMARY [--ds SUPPORT ...] [--hifi ... --ont ...]`
   Reference alignment (`asm10`, project-wide `-f 0.005`, `-K 1G` query batch, automatic
   5 Mb core + 100 kb context windowing for `>=100 Mb` ultra-long queries) -> Q0 chromosome
-  routing -> LGZ 3-step repair (**Step 1** full MUMmer search `q1`, **Step 2** anchor-safe
+  routing -> LGZ 3-step repair (**Step 1** full MUMmer search `q1` by default (`--lgz-step1-mummer-scope gap-screen` is experimental, not equivalent evidence), **Step 2** anchor-safe
   `gap-screen` & batched `.mmi`-reusing refill `q2`, **Step 3** telomere recovery & Final
   Path `q3`) -> optional Gap + Telomere refinement. First `--ds` is primary metadata.
 - **Mode B (`user_backbone_lgz`)**: `-b chromosomes.fa --ds DONOR [--ds ...] [--ref EXTERNAL] [--hifi ... --ont ...]`
@@ -160,7 +160,7 @@ and completion gates, and [diagnosis](references/troubleshooting.md) on any fail
   MUMmer gating (`GPM_MUMMER_GATE_MODE=auto` using verified cgroup/scheduler/proc headroom
   `JobProcSample` with RAM-bounded cold-start and warm scaling) bounds `nucmer` workers;
   for giant polyploid genomes when explicitly authorized, `tools/lgz_mummer_prewarm.py`
-  prewarms sharded Step 1 raw-MUMmer caches outside a read-only workspace.
+  prewarms sharded Step 1 raw-MUMmer caches outside a read-only workspace. Use `--scope gap-screen` only for window keys; keep them in a separate `raw_mummer_screen/v1` root.
 - **Non-destructive boundaries**: Never alter dataset order, scientific thresholds (`-f`,
   `-s`, `--tel`), or mode inputs just to get a green run. Never delete caches, results, or
   live locks, edit shared modules/shell startup files, or upload sequences/credentials.

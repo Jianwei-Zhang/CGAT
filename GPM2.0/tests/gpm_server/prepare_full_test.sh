@@ -700,6 +700,7 @@ test_custom_output_root() {
     --ds ds_a "$ds_a" \
     --ds ds_b "$ds_b" \
     --lgz-execution-profile optimized \
+    --lgz-step1-mummer-scope gap-screen \
     --lgz-step2-mummer-scope gap-screen \
     --lgz-qc-memory-gb 80 \
     --lgz-kmer-size 21 \
@@ -735,6 +736,7 @@ test_custom_output_root() {
   assert_file "${output_root}/.runtime/commands/prepare_lgz_inputs.sh"
   [[ -f "${output_root}/.runtime/commands/run_lgz_step1.sh" ]]
   assert_file "${output_root}/.runtime/commands/run_lgz_step1.sh"
+  grep -F -- "--step1-mummer-scope gap-screen" "${output_root}/.runtime/commands/run_lgz_step1.sh" >/dev/null
   assert_file "${output_root}/.runtime/commands/run_lgz_step2.sh"
   assert_file "${output_root}/.runtime/commands/run_lgz_step3.sh"
   assert_file "${output_root}/.runtime/commands/finalize_lgz_evidence.sh"

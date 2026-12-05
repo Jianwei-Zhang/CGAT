@@ -44,6 +44,7 @@ LGZ_QC_MEMORY_GB="80"
 LGZ_KMER_SIZE="21"
 LGZ_REFILL_MAX_LENGTH="1000000"
 LGZ_EXECUTION_PROFILE="optimized"
+LGZ_STEP1_MUMMER_SCOPE="full"
 LGZ_STEP2_MUMMER_SCOPE="gap-screen"
 
 usage() {
@@ -72,6 +73,7 @@ Usage:
     [--lgz-kmer-size <kmer_size>] \
     [--max-fill <bp>] \
     [--lgz-execution-profile optimized|baseline] \
+    [--lgz-step1-mummer-scope full|gap-screen] \
     [--lgz-step2-mummer-scope gap-screen|full] \
     [--ds [<dataset_name>] <dataset_fasta_path> ...]
 
@@ -471,7 +473,7 @@ write_prepare_options_metadata() {
     printf 'grt_craq\t%s\n' "$LGZ_CRAQ"
     printf 'grt_refill_max_length\t%s\n' "$LGZ_REFILL_MAX_LENGTH"
     printf 'grt_execution_profile\t%s\n' "$LGZ_EXECUTION_PROFILE"
-    printf 'grt_step1_mummer_scope\tfull\n'
+    printf 'grt_step1_mummer_scope\t%s\n' "$LGZ_STEP1_MUMMER_SCOPE"
     printf 'grt_step2_mummer_scope\t%s\n' "$LGZ_STEP2_MUMMER_SCOPE"
     printf 'grt_qc_memory_gb\t%s\n' "$LGZ_QC_MEMORY_GB"
     printf 'grt_kmer_size\t%s\n' "$LGZ_KMER_SIZE"
@@ -572,7 +574,7 @@ write_lgz_step1_script() {
   {
     printf '#!/usr/bin/env bash\n'
     printf 'set -euo pipefail\n'
-    printf 'python3 %s --server-dir %s --threads %s --minimap2 %s --nucmer %s --delta-filter %s --show-coords %s --execution-profile %s --step1-mummer-scope full\n' \
+    printf 'python3 %s --server-dir %s --threads %s --minimap2 %s --nucmer %s --delta-filter %s --show-coords %s --execution-profile %s --step1-mummer-scope %s\n' \
       "$(repair_entry "$work_root" 1)" \
       "$(shell_quote "$work_root")" \
       "$(shell_quote "$THREADS")" \
@@ -580,7 +582,8 @@ write_lgz_step1_script() {
       "$(shell_quote "$LGZ_NUCMER")" \
       "$(shell_quote "$LGZ_DELTA_FILTER")" \
       "$(shell_quote "$LGZ_SHOW_COORDS")" \
-      "$(shell_quote "$LGZ_EXECUTION_PROFILE")"
+      "$(shell_quote "$LGZ_EXECUTION_PROFILE")" \
+      "$(shell_quote "$LGZ_STEP1_MUMMER_SCOPE")"
   } > "$output_path"
   make_executable_if_supported "$output_path"
 }
@@ -833,6 +836,11 @@ while [[ $# -gt 0 ]]; do
     --lgz-execution-profile|--grt-execution-profile)
       [[ $# -ge 2 ]] || die "$1 requires optimized or baseline"
       case "$2" in optimized|baseline) LGZ_EXECUTION_PROFILE="$2" ;; *) die "Invalid $1 '$2'." ;; esac
+      shift 2
+      ;;
+    --lgz-step1-mummer-scope|--grt-step1-mummer-scope)
+      [[ $# -ge 2 ]] || die "$1 requires gap-screen or full"
+      case "$2" in gap-screen|full) LGZ_STEP1_MUMMER_SCOPE="$2" ;; *) die "Invalid $1 '$2'." ;; esac
       shift 2
       ;;
     --lgz-step2-mummer-scope|--grt-step2-mummer-scope)

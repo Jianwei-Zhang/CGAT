@@ -832,6 +832,30 @@ else:
         )
         self.assertEqual(len([row for row in self.calls() if row[1] == "start"]), 4)
 
+    def test_mixed_source_plan_is_pinned_across_cache_growth(self):
+        self.query = "C"*1_200_000 + "N"*100 + "C"*1_200_000
+        self.run_alignment()
+        raw = self.server / "grt/cache/step12/raw_mummer/v1"
+        entries = sorted(raw.iterdir())
+        for entry in entries[1:]:
+            entry.rename(self.root / entry.name)
+        mixed, hit, _ = self.run_alignment(source="mixed", mummer_scope="gap-screen")
+        rows = engine.read_tsv(mixed / "screen_partitions.tsv")
+        self.assertEqual(sum(r["evidence_origin"]=="full_raw_hit" for r in rows), 1)
+        self.assertEqual(sum(r["query_kind"]=="gap_windows" for r in rows), 2)
+        # The full row near the chromosome start is irrelevant to this gap;
+        # a projected guard-edge screen fragment still nominates its partition.
+        for r in rows:
+            self.assertEqual(r["selected"], "false" if r["query_kind"] == "full_q0" else "true")
+        self.assertEqual(len(list(raw.iterdir())),3)
+        self.assertEqual(self.run_alignment(source="mixed", mummer_scope="gap-screen")[:2], (mixed, True))
+        whole = self.run_alignment(source="other", mummer_scope="gap-screen")[0]
+        self.assertFalse((whole / "screen_partitions.tsv").exists())
+        self.assertEqual(self.run_alignment(source="other", mummer_scope="full")[:2], (whole, True))
+        entries[0].rename(self.root / entries[0].name)
+        with self.assertRaisesRegex(SystemExit, "pinned full"):
+            self.run_alignment(source="mixed", mummer_scope="gap-screen")
+
     def test_screen_preserves_one_sided_anchors_that_stop_window_expansion(self):
         gap_pos = 1_000_050
         gap = {"start0": 1_000_000, "end0": 1_000_100}
@@ -935,7 +959,7 @@ else:
     def collect_alignment(self, profile, *, scope="full", threads=2, label="collect"):
         temporary = self.server / label
         temporary.mkdir()
-        query = "C" * 20000 + "N" * 100 + "C" * 20000
+        query = "C" * 20000 + "N" * 100 + "C" * (1_100_000 if scope == "gap-screen" else 20000)
         return engine.collect_mummer(
             self.server, temporary, "grt/artifacts/step1/fixture", "step1", "source",
             ["Chr01", "Chr02"], {"Chr01": query, "Chr02": query}, [],
@@ -1083,6 +1107,10 @@ while not Path({str(self.root)!r}, 'started-' + other).exists():
         screen = next((self.server / "grt/cache/step12/raw_mummer_screen/v1").iterdir())
         (screen / "result.coords").write_text("corrupt\n")
         shutil.rmtree(self.server / "grt/cache/step12/step1")
+        with self.assertRaisesRegex(SystemExit, "invalid immutable"):
+            run_pair("same-window-corrupt")
+        self.assertEqual((screen / "result.coords").read_bytes(), b"corrupt\n")
+        screen.rename(self.root / "quarantined-screen")
         repaired, _, _ = run_pair("same-window-repaired")
         self.assertEqual(starts(), 4)
         self.assertEqual(repaired, first)

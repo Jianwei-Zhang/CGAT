@@ -1,5 +1,6 @@
 """Collection-scoped controller. Default mode never constructs this controller."""
 
+from collections import OrderedDict
 from concurrent.futures import Future, InvalidStateError
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -7,7 +8,8 @@ from itertools import count
 import logging
 import os
 from threading import Event, Lock, Thread
-from queue import Empty, Queue
+from queue import Empty, Full, Queue
+import stat
 import time
 
 from . import job_headroom, mummer_attempt, mummer_rss
@@ -26,6 +28,60 @@ class Work:
     queued: float
     query: int
     io_budget: int = 0
+    probe: tuple = ()
+    probe_after: float = 0
+    probe_epoch: int = 0
+    hinted_path: object = None
+    bypassed_at: float | None = None
+    bypasses: int = 0
+
+
+class ProbeService:
+    """Hints only. Even a permanently blocked stat cannot hold the gate or its owner."""
+    def __init__(self, stop, wake):
+        self.requests, self.results = Queue(64), Queue()
+        self.inflight = {}
+        self.negative = OrderedDict()
+        self.expiry = {}
+        self.closed = Event()
+        for _ in range(2):
+            Thread(target=self.worker, args=(stop, wake), daemon=True, name="mummer-cache-stat").start()
+
+    def worker(self, stop, wake):
+        while not (stop.is_set() or self.closed.is_set()):
+            try:
+                descriptor, token = self.requests.get(timeout=.5)
+            except Empty:
+                continue
+            if self.closed.is_set() or stop.is_set():
+                return
+            hint = None
+            for path in descriptor[2]:
+                try:
+                    st = path.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    hint = path, max(512 << 20, 128 * st.st_size)
+                break
+            self.results.put((descriptor, token, hint))
+            wake.set()
+
+    def offer(self, work, now):
+        descriptor = work.probe
+        if (not descriptor or self.closed.is_set() or now < self.negative.get(descriptor, 0)
+                or now < work.probe_after or work.io_budget or work.task.heavy or work.task.evictions
+                or descriptor in self.inflight or len(self.inflight) >= 64):
+            return
+        work.probe_epoch += 1
+        token = (work.task.ticket, work.task.generation, work.probe_epoch)
+        try:
+            self.requests.put_nowait((descriptor, token))
+        except Full:
+            return
+        self.inflight[descriptor] = token
+        self.expiry[descriptor] = now + 30
+        work.probe_after = now + 30
 
 
 def bounded_read(fn, timeout=4):
@@ -68,11 +124,18 @@ class Controller:
         self.grant_at = time.monotonic()
         self.grant_busy = False
         self.pending = []
+        self.by_ticket = {}
         self.active = {}
         self.tickets = count()
         self.lock = Lock()
         self.stop = Event()
         self.wake = Event()
+        self.buckets = OrderedDict()
+        self.bypass_scan = None
+        self.fair_ticket = None
+        self.next_probe_scan = 0
+        self.probe_cursor = 0
+        self.probes = None
         self.failure = None
         self.loss = False
         self.transient_misses = 0
@@ -96,6 +159,12 @@ class Controller:
 
     def close(self):
         self.stop.set()
+        with self.lock:
+            if self.probes:
+                self.probes.closed.set()
+            pending = self._take_pending()
+        for w in pending:
+            fail_pending(w, RuntimeError("MUMmer controller closed"))
         self.wake.set()
         if self.thread:
             self.thread.join(timeout=8)
@@ -110,7 +179,7 @@ class Controller:
             if t:
                 t.high = peak
 
-    def submit_task(self, size, query, fn, args, key, cohort, io_budget=0):
+    def submit_task(self, size, query, fn, args, key, cohort, io_budget=0, probe=()):
         t = Task(key, cohort, size, self.legacy.base(size, query), next(self.tickets))
         if self.mode == "shadow":
 
@@ -159,12 +228,16 @@ class Controller:
                         self.shadow_active.pop(t.ticket, None)
 
             return self.legacy.submit(size, query, shadow, ())
-        work = Work(t, fn, args, Future(), time.monotonic(), query, io_budget)
+        work = Work(t, fn, args, Future(), time.monotonic(), query, io_budget, probe)
         with self.lock:
-            if self.failure:
-                work.future.set_exception(self.failure)
+            if self.failure or self.stop.is_set():
+                work.future.set_exception(self.failure or RuntimeError("MUMmer controller closed"))
             else:
-                self.pending.append(work)
+                self._enqueue(work)
+                if probe and not self.loss and self.mode == "adaptive":
+                    if self.probes is None:
+                        self.probes = ProbeService(self.stop, self.wake)
+                    self.probes.offer(work, time.monotonic())
         self.wake.set()
         return work.future
 
@@ -345,7 +418,13 @@ class Controller:
     def _abort(self, exc):
         self.failure = exc
         self.cancel.set()
+        return self._take_pending()
+
+    def _take_pending(self):
         work, self.pending = self.pending, []
+        self.by_ticket.clear()
+        self.buckets.clear()
+        self.bypass_scan = self.fair_ticket = None
         return work
 
     def _loop(self):
@@ -361,10 +440,12 @@ class Controller:
                     if self.cancel.is_set():
                         raise RuntimeError("MUMmer collection cancelled")
                     if self.loss:
+                        if self.probes:
+                            self.probes.closed.set()
                         if not self.active:
-                            transfer, self.pending = self.pending, []
+                            transfer = self._take_pending()
                     elif self.sample.at >= self.last_exit:
-                        self._dispatch(time.monotonic())
+                        self._dispatch(time.monotonic(), deadline=due)
                 for w in transfer:
                     self._legacy_transfer(w)
                 self.wake.wait(2 if self.loss else max(0.01, due - time.monotonic()))
@@ -400,8 +481,121 @@ class Controller:
 
         f.add_done_callback(done)
 
-    def _dispatch(self, now):
-        self.pending[:] = [w for w in self.pending if not w.future.cancelled()]
+    def _bucket(self, t):
+        return t.cohort, t.size, t.base, t.high
+
+    def _enqueue(self, w):
+        self.pending.append(w)
+        self.by_ticket[w.task.ticket] = w
+        if self.policy and w.task.size < min(self.policy.tail, GIANT) and not w.task.evictions:
+            bucket = self.buckets.setdefault(self._bucket(w.task), OrderedDict())
+            bucket[w.task.ticket] = w
+            if w.task.generation:
+                # A stale reader requeues with its original ticket, not a new FIFO age.
+                self.buckets[self._bucket(w.task)] = OrderedDict(sorted(bucket.items()))
+
+    def _remove(self, w):
+        if self.fair_ticket == w.task.ticket:
+            self.fair_ticket = None
+        self.pending.remove(w)
+        self.by_ticket.pop(w.task.ticket, None)
+        key = self._bucket(w.task)
+        if key in self.buckets:
+            self.buckets[key].pop(w.task.ticket, None)
+            if not self.buckets[key]:
+                del self.buckets[key]
+
+    def _probe_tick(self, now):
+        if not self.probes:
+            return
+        while True:
+            try:
+                desc, token, hint = self.probes.results.get_nowait()
+            except Empty:
+                break
+            self.probes.inflight.pop(desc, None)
+            self.probes.expiry.pop(desc, None)
+            if not hint:
+                self.probes.negative[desc] = now + 30
+                self.probes.negative.move_to_end(desc)
+                if len(self.probes.negative) > 256:
+                    self.probes.negative.popitem(last=False)
+            w = self.by_ticket.get(token[0])
+            if (w and not self.probes.closed.is_set() and not w.task.evictions and not w.task.heavy and not w.io_budget
+                    and token[1:] == (w.task.generation, w.probe_epoch) and hint):
+                w.hinted_path, w.io_budget = hint
+        if any(deadline < now for deadline in self.probes.expiry.values()):
+            self.probes.closed.set()
+            return
+        if now < self.next_probe_scan:
+            return
+        self.next_probe_scan = now + .25
+        window = []
+        for _ in range(min(64, len(self.pending))):
+            self.probe_cursor %= len(self.pending)
+            window.append(self.pending[self.probe_cursor])
+            self.probe_cursor += 1
+        # Alternate an unmodified FIFO half with expensive/aged first in the
+        # remainder. A saturated service never creates extra threads.
+        for w in [*window[:32], *sorted(window[32:], key=lambda v: (now-v.queued <= 300, -v.task.base, v.task.ticket))]:
+            self.probes.offer(w, now)
+
+    def _start(self, w, now):
+        self._remove(w)
+        t = w.task
+        if not t.generation and not w.future.set_running_or_notify_cancel():
+            return False
+        t.generation += 1
+        a = mummer_attempt.Attempt(self, t)
+        a.io_budget, a.hinted_path = w.io_budget, w.hinted_path
+        if not a.io_budget:
+            a.admit_price, a.admit_upper = self.policy.prices(t)
+            if t.size >= self.policy.tail:
+                self.policy.last_tail = now
+        self.active[t.ticket] = a
+        self.legacy.pool.submit(self._run, w, a)
+        return True
+
+    def _count_bypasses(self):
+        if self.bypass_scan is None:
+            return True
+        older, cost, admitted, at = self.bypass_scan
+        start = time.monotonic()
+        for _ in range(64):
+            w = next(older, None)
+            if w is None:
+                self.bypass_scan = None
+                return True
+            if not w.future.cancelled() and cost(w.task) > admitted:
+                w.bypasses += 1
+                if w.bypassed_at is None:
+                    w.bypassed_at = at
+            if time.monotonic() - start >= .010:
+                break
+        self.wake.set()
+        return False
+
+    def _pack(self, ready, ordinary, rows, clock, io, quote):
+        best = chosen = None
+        scan = time.monotonic()
+        for _ in range(min(64, len(self.buckets))):
+            key, bucket = next(iter(self.buckets.items()))
+            self.buckets.move_to_end(key)
+            rep = next((v for v in bucket.values() if ready(v) and ordinary(v)), None)
+            if rep and self.policy.fits(rep.task, rows, clock, io, quote=quote):
+                cost = (*quote(rep.task), rep.task.ticket)
+                if best is None or cost < best:
+                    best, chosen = cost, rep
+            if time.monotonic() - scan >= .010:
+                break
+        return chosen
+
+    def _dispatch(self, now, deadline=float("inf")):
+        if self.stop.is_set() or self.loss or self.cancel.is_set() or now >= deadline:
+            return
+        for w in list(self.pending):
+            if w.future.cancelled():
+                self._remove(w)
         if self.relief is not None and self.samples_since_exit < 2:
             return
         if self.victim or self.drain_only:
@@ -409,82 +603,110 @@ class Controller:
                 return
             if self.drain_only:
                 raise RuntimeError("no verified reclaim; drained, refusing optimistic restart")
-        if any(a.task.heavy for a in self.active.values()):
-            return
-        io = sum(a.io_budget for a in self.active.values())
-        readers = sum(bool(a.io_budget) for a in self.active.values())
-        rows = self._rows()
-        aged = next(
-            (
-                w
-                for w in self.pending
-                if w.task.size >= self.policy.tail
-                and now - w.queued > 300
-                and self.policy.fits(
-                    w.task,
-                    [
-                        row
-                        for row in rows
-                        if row[0].size >= (GIANT if w.task.size >= GIANT else self.policy.tail)
-                    ],
-                    now,
-                )
-            ),
-            None,
-        )
-        protected = next((w for w in self.pending if w.task.heavy), None)
-        if not protected and not aged:
-            for w in list(self.pending):
-                if readers >= 2 or len(self.active) >= self.policy.capacity:
-                    break
-                if not w.io_budget or not self.policy.fits_io(w.io_budget + io, self._rows(), now):
-                    continue
-                self.pending.remove(w)
-                if not w.task.generation and not w.future.set_running_or_notify_cancel():
-                    continue
-                w.task.generation += 1
-                a = mummer_attempt.Attempt(self, w.task)
-                a.io_budget = w.io_budget
-                self.active[w.task.ticket] = a
-                readers += 1
-                io += w.io_budget
-                self.legacy.pool.submit(self._run, w, a)
-        # Do not turn an old ordinary queue into a permanently serial drain lane.
-        blocking = protected
-        if aged and not protected and self.active and len(rows) < self.policy.width:
-            if not self.policy.fits(aged.task, rows, now, io):
+        self._probe_tick(now)
+        p = self.policy
+        started = time.monotonic()
+        while self.pending and len(self.active) < p.capacity:
+            if not self._count_bypasses():
                 return
-        for w in [blocking] if blocking else list(self.pending):
-            t = w.task
-            if len(self.active) >= self.policy.capacity:
-                break
-            if len(self.active) - readers >= self.policy.width or self.policy.braked or self.policy.alarm:
-                if self.active:
+            clock = now + (time.monotonic() - started)
+            if clock >= deadline or clock - p.sample.at > 4:
+                return
+            if any(a.task.heavy for a in self.active.values()):
+                return
+            rows = self._rows()
+            keys = {a.task.key for a in self.active.values()}
+            io = sum(a.io_budget for a in self.active.values())
+            readers = len(self.active) - len(rows)
+            def ready(w):
+                return w.task.key not in keys and w.task.after <= clock
+            def ordinary(w):
+                return not w.io_budget and not w.task.evictions and w.task.size < min(GIANT, p.tail)
+            def fits(w):
+                return p.fits(w.task, rows, clock, io)
+            heavy = next((w for w in self.pending if w.task.heavy), None)
+            fair = self.by_ticket.get(self.fair_ticket)
+            if fair is None:
+                fair = min((w for w in self.pending if ordinary(w) and ready(w) and w.bypassed_at is not None
+                            and clock - w.bypassed_at >= 300), key=lambda w: w.task.ticket, default=None)
+                self.fair_ticket = fair.task.ticket if fair else None
+            if fair and not ready(fair):
+                fair = None  # keep the latch until its duplicate/retry has finished
+            giants = [r for r in rows if r[0].size >= GIANT]
+            pinned = fair and giants and not p.fits(fair.task, giants, clock)
+            aged = next((w for w in self.pending if not w.io_budget and ready(w)
+                         and w.task.size >= min(p.tail, GIANT) and clock - w.queued > 300
+                         and not (pinned and w.task.size >= GIANT and w.task.ticket > fair.task.ticket)
+                         and p.fits(w.task, [r for r in rows if r[0].size >=
+                                             (GIANT if w.task.size >= GIANT else p.tail)], clock)), None)
+            priority = heavy or aged or (fair if not pinned else None)
+            if priority and priority.io_budget:
+                if readers >= 2 or not p.fits_io(priority.io_budget + io, rows, clock):
+                    return
+                self._start(priority, clock)
+                continue
+            if priority:
+                if heavy and (self.active or not ready(heavy)):
+                    return
+                candidates = [priority]
+            else:
+                reader = next((w for w in self.pending if readers < 2 and ready(w) and w.io_budget
+                               and p.fits_io(w.io_budget + io, rows, clock)), None)
+                if reader:
+                    if not p.fits_io(reader.io_budget + io, rows, now + time.monotonic() - started):
+                        return
+                    self._start(reader, clock)
+                    continue
+                candidates = self.pending
+            if len(rows) >= p.width or ((p.braked or p.alarm) and self.active):
+                return
+            packing = not priority and (giants or p.charges(io, rows)[0] >= (p.sample.limit-p.b0-p.reserve)//2)
+            quote = p.quote_wave(rows, io) if packing else None
+            chosen = slot = None
+            for w in candidates:
+                if w.io_budget or not ready(w) or (pinned and w.task.size >= GIANT and w is not aged):
+                    continue
+                if packing and ordinary(w):
+                    # Only change relative ordinary order. Rotate across distinct prices,
+                    # not tickets: identical partitions must not monopolize the scan.
+                    chosen = self._pack(ready, ordinary, rows, clock, io, quote)
+                    if chosen:
+                        slot = w
+                        break
+                    # Continue looking for special classes without rescanning ordinary buckets.
+                    candidates = None
                     break
-            if blocking and self.active:
-                break
-            if t.heavy and self.sample.own * 2 <= self.sample.limit and now - max(w.queued, t.after) <= 300:
-                break
-            if now < t.after or any(a.task.key == t.key for a in self.active.values()):
-                continue
-            if (t.heavy and self.sample.own * 2 <= self.sample.limit) or not self.policy.fits(
-                t, self._rows(), now, io
-            ):
-                if not self.active and now - max(w.queued, t.after) > 300:
-                    raise RuntimeError(
-                        f"MUMmer no fit: key={t.key} limit={self.sample.limit} headroom={self.sample.bound}"
-                    )
-                continue
-            self.pending.remove(w)
-            if not t.generation and not w.future.set_running_or_notify_cancel():
-                continue
-            t.generation += 1
-            a = mummer_attempt.Attempt(self, t)
-            a.admit_price, a.admit_upper = self.policy.prices(t)
-            self.active[t.ticket] = a
-            if t.size >= self.policy.tail:
-                self.policy.last_tail = now
-            self.legacy.pool.submit(self._run, w, a)
+                if (not w.task.heavy or self.sample.own * 2 > self.sample.limit) and fits(w):
+                    chosen = w
+                    break
+            if candidates is None:
+                chosen = next((w for w in self.pending if not ordinary(w) and not w.io_budget
+                               and ready(w) and not (pinned and w.task.size >= GIANT) and fits(w)), None)
+            if chosen is None:
+                if not self.active:
+                    overdue = next((w for w in self.pending if ready(w) and clock - max(w.queued,w.task.after)>300), None)
+                    if overdue:
+                        raise RuntimeError(f"MUMmer no fit: key={overdue.task.key} limit={self.sample.limit} headroom={self.sample.bound}")
+                return
+            clock = now + (time.monotonic() - started)
+            if clock >= deadline or not p.fits(chosen.task, self._rows(), clock, io):
+                return
+            if slot is not None and slot is not chosen:
+                # Consume this ordinary slot, not another slot ahead of an intervening
+                # tail/GIANT. Tickets, wait times and the per-price FIFOs do not move.
+                first, picked = self.pending.index(slot), self.pending.index(chosen)
+                self.pending[first], self.pending[picked] = chosen, slot
+            if self._start(chosen, clock) and ordinary(chosen):
+                # Snapshot readiness at the actual admission, including non-fitting older
+                # work. Charge every bypass, in bounded slices, before another packing pass.
+                older = [w for w in self.pending if w.task.ticket < chosen.task.ticket and ready(w) and ordinary(w)]
+                if older:
+                    quote = quote or p.quote_wave(rows, io)
+                    self.bypass_scan = iter(older), quote, quote(chosen.task), clock
+                    self._count_bypasses()
+            if time.monotonic() - started > .020:
+                self.wake.set()
+                return
 
     def _run(self, w, a):
         token = mummer_attempt.current.set(a)
@@ -494,8 +716,9 @@ class Controller:
         failed = []
         try:
             result = w.fn(*w.args)
-        except mummer_attempt.NeedsNativePermit:
+        except mummer_attempt.NeedsNativePermit as reason:
             miss = True
+            replacement = reason.args
         except mummer_attempt.PreemptedForMemory:
             if t.heavy or t.evictions >= 2:
                 exc = RuntimeError("protected retry cannot be preempted")
@@ -513,13 +736,16 @@ class Controller:
             if self.victim is a:
                 self.victim = None
                 self.release_at = now
+            if self.stop.is_set() and (retry or miss):
+                exc = RuntimeError("MUMmer controller closed before retry")
             if self.cancel.is_set() and not exc:
                 exc = RuntimeError("MUMmer collection cancelled")
             if exc:
                 failed = self._abort(exc)
             elif miss:
-                w.io_budget = 0
-                self.pending.append(w)
+                w.hinted_path, w.io_budget = replacement or (None, 0)
+                w.probe_after = now + 30
+                self._enqueue(w)
             elif retry:
                 p = a.admit_price
                 t.high = max(t.high, a.peak)
@@ -530,9 +756,8 @@ class Controller:
                     t.evictions >= 2 or t.high >= max(16 * G, self.sample.limit // 10) or t.high >= 2 * p
                 )
                 t.after = now + min(300, 30 * 2 ** (t.evictions - 1))
-                w.queued = now
-                self.pending.append(w)
-            elif a.measured:
+                self._enqueue(w)
+            elif a.measured and not a.io_budget:
                 if a.measured > a.admit_upper and t.size < (1 << 27):
                     self.policy.freeze(t, now)
                 self.policy.stats(t).danger(t.base, a.measured)

@@ -470,6 +470,21 @@ Path(prefix + '.delta').write_text(
             "evidence_ids": [],
         }
 
+    def test_full_row_screen_negative_can_change_strategy_without_a_winner(self):
+        from server.tools.lgz_core.repair_mummer import step1_screen_partition_relevant
+        from server.tools.lgz_core.step1_engine import build_step1_candidates
+        gap = dict(chr="Q", start0=2_000_000, end0=2_000_100, object_id="gap")
+        member = dict(member_id="d", dataset_name="D", contig_name="d", source_start=1, orientation="+")
+        rows = [dict(chr="Q", ref_record="d", orientation="+", identity=99., query_aligned=10_000,
+                     ref_min=r, ref_max=r+9999, query_min=q, query_max=q+9999, line_number=i)
+                for i,(q,r) in enumerate([(900_000,1),(3_100_000,30_000)],1)]
+        self.assertFalse(step1_screen_partition_relevant([gap],rows))
+        for indexed in (False, True):
+            candidates, rejected = build_step1_candidates([gap], rows, {"d": member}, {"d": range(40_000)}, use_index=indexed)
+            self.assertEqual([r["reason"] for r in rejected], ["mummer_anchor_distance_gt_1000000"])
+            self.assertEqual(step1_strategy(1,len(candidates),0), "full_fixer_reuse_patches")
+        self.assertEqual(step1_strategy(1,0,0), "no_patch_fixer")
+
     def test_grt_server_golden_decisions_match_documented_source_strategies(self):
         golden = json.loads(
             (REPO_ROOT / "server/tests/fixtures/grt_server_golden.json").read_text(

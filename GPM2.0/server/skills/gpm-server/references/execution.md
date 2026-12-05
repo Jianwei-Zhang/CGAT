@@ -50,7 +50,7 @@ New numbered v2 workspaces store their copied runtime in `.lib/` (legacy `.prepa
 and `.runtime/prepared/` are compatibility read/migration paths only) and metadata under
 `.runtime/metadata/`. Fresh LGZ workspaces default to:
 - `lgz_execution_profile=optimized`
-- **Step 1** (`run_lgz_step1.sh` -> `q1`): `full` MUMmer scope;
+- **Step 1** (`run_lgz_step1.sh` -> `q1`): `full` MUMmer scope by default; `--lgz-step1-mummer-scope gap-screen` is experimental and may change evidence, strategy and outputs;
 - **Step 2** (`run_lgz_step2.sh` -> `q2`): anchor-safe `gap-screen` MUMmer scope with
   content/preset-validated batched flank refill and `.mmi` reuse (`--max-fill` default `1000000`);
 - **Step 3** (`run_lgz_step3.sh` -> `q3`): telomere recovery and Final Path;
@@ -109,7 +109,7 @@ Key execution semantics:
   headroom `JobProcSample`) gates `nucmer` concurrency from verified job RAM rather than
   whole-node free memory. For giant polyploid genomes when explicitly authorized by the
   user, `python3 "$SERVER/tools/lgz_mummer_prewarm.py" --workspace "$WORK" --cache-out <raw_mummer_v1_dir> --shard i/N`
-  can prewarm Step 1 raw MUMmer caches across multi-node jobs before resuming.
+  can prewarm Step 1 raw MUMmer caches across multi-node jobs before resuming. To warm experimental window keys, add `--scope gap-screen` and use a separate `raw_mummer_screen/v1` output; pass it to the owner via `--extra-screen-cache` or `GPM_LGZ_EXTRA_RAW_MUMMER_SCREEN_CACHE`.
 - Use `set -euo pipefail` when piping to `tee`, submit once, record the scheduler job ID,
   and monitor read-only via `python3 "$SERVER/tools/view_run_log.py" --server-dir "$WORK" --follow`
   or `tail -F "$WORK/.runtime/logs/progress.log"`.

@@ -185,14 +185,14 @@ bash ~/bin/GPM_Server/update.sh
 新生成的正式工作流默认启用以下优化路线：
 
 - `--lgz-execution-profile optimized`：启用跨染色体共享且受 CPU / 内存约束的 `nucmer` 池、大分区优先调度、分区 FASTA 复用、精确锚点索引与坐标解析缓存复用，并保持输出与平局选择顺序确定性。
-- Step1 默认使用 **full 全量范围**。
+- Step1 默认使用 **full 全量范围**。`--lgz-step1-mummer-scope gap-screen` 是实验选项：局部窗口可能漏掉竞争候选或改变修复策略，即使 Q1 序列相同。需要完整证据时使用 `full`。
 - `--lgz-step2-mummer-scope gap-screen`：使用锚点安全筛选，选中的原始供体分区仍与完整染色体比对。
 - optimized Step2 refill 会同轮合并侧翼查询，并复用经内容校验的 `.mmi` 索引。
 
 如需在**新建工作区**时回退为无筛选基线配置，可向 `run.sh` 或 `prepare.sh` 传入：
 
 ```bash
---lgz-execution-profile baseline --lgz-step2-mummer-scope full
+--lgz-execution-profile baseline --lgz-step1-mummer-scope full --lgz-step2-mummer-scope full
 ```
 
 新 `run.sh` 和新生成的 `run_all.sh` 在分析与运行锁之前先检查更新，更新后重新加载代码，不需要用户配置。联网检查前也会从校验通过的本地安装同步已停止的工作区运行库；旧 updater 漏复制嵌套模块时，离线计算节点不必再下载一次。网络或更新检查在写入前失败时，可继续使用通过完整性校验的已安装运行库；写入或回滚失败则停止启动。Git/开发包及仅查看帮助时不联网更新。停止任务后显式执行 `update.sh` 可同步运行库，并备份后升级逐字节识别的旧 `run_all.sh`；自定义脚本不覆盖。

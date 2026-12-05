@@ -652,13 +652,25 @@ grep -F -- "--execution-profile optimized --step1-mummer-scope full" "${TMP_DIR}
 grep -F -- "--execution-profile optimized --step2-mummer-scope gap-screen" "${TMP_DIR}/default-tar-output/.runtime/commands/run_lgz_step2.sh" >/dev/null
 PATH="${FAKE_BIN}:$PATH" "$PREPARE_BASH" "$SCRIPT" \
   --ref refill_ref "$ref" --ds refill_ds "$ds" --max-fill 2000000 \
-  --grt-execution-profile baseline --grt-step2-mummer-scope full \
+  --grt-execution-profile baseline --grt-step1-mummer-scope gap-screen --grt-step2-mummer-scope full \
   -o "${TMP_DIR}/refill-output" >/dev/null
 assert_prepare_option "${TMP_DIR}/refill-output/.runtime/metadata/prepare_options.tsv" grt_refill_max_length 2000000
 assert_prepare_option "${TMP_DIR}/refill-output/.runtime/metadata/prepare_options.tsv" grt_execution_profile baseline
 assert_prepare_option "${TMP_DIR}/refill-output/.runtime/metadata/prepare_options.tsv" grt_step2_mummer_scope full
 grep -F -- "--execution-profile baseline --step2-mummer-scope full" "${TMP_DIR}/refill-output/.runtime/commands/run_lgz_step2.sh" >/dev/null
 grep -F -- "--max-fill 2000000" "${TMP_DIR}/refill-output/.runtime/commands/run_lgz_step2.sh" >/dev/null
+assert_prepare_option "${TMP_DIR}/refill-output/.runtime/metadata/prepare_options.tsv" grt_step1_mummer_scope gap-screen
+grep -F -- "--step1-mummer-scope gap-screen" "${TMP_DIR}/refill-output/.runtime/commands/run_lgz_step1.sh" >/dev/null
+PATH="${FAKE_BIN}:$PATH" "$PREPARE_BASH" "$SCRIPT" --backbone "$ref" --ds explicit "$ds" \
+  --lgz-step1-mummer-scope gap-screen -o "${TMP_DIR}/backbone-screen" >/dev/null
+assert_prepare_option "${TMP_DIR}/backbone-screen/.runtime/metadata/prepare_options.tsv" grt_step1_mummer_scope gap-screen
+grep -F -- "backbone_repair.py --stage 1" "${TMP_DIR}/backbone-screen/.runtime/commands/run_lgz_step1.sh" >/dev/null
+grep -F -- "--step1-mummer-scope gap-screen" "${TMP_DIR}/backbone-screen/.runtime/commands/run_lgz_step1.sh" >/dev/null
+for invalid_scope in bogus ''; do
+  if PATH="${FAKE_BIN}:$PATH" "$PREPARE_BASH" "$SCRIPT" --lgz-step1-mummer-scope "$invalid_scope" >/dev/null 2>&1; then
+    echo "invalid Step1 scope accepted" >&2; exit 1
+  fi
+done
 for invalid_limit in 0 -1 1.5 nope; do
   if PATH="${FAKE_BIN}:$PATH" "$PREPARE_BASH" "$SCRIPT" --max-fill "$invalid_limit" >/dev/null 2>&1; then
     echo "expected invalid refill limit to fail: $invalid_limit" >&2
