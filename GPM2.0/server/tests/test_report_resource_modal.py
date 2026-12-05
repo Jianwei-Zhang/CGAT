@@ -1217,6 +1217,41 @@ console.log('FINE_STAGE_SVG_OK');
         max_right = max(float(x) + float(w) for x, w in rects)
         self.assertGreaterEqual(max_right, 435.0, f"Gantt bars did not span right half (max_right={max_right})")
 
+    def test_modal_decluttered_4kpi_sleek_envbar_and_default_collapsed_secondary_sections(self):
+        rp = _make_realistic_8tool_profile(
+            n_rows=40,
+            cutoff="final",
+            flags=["cache_unknown", "scope_partial", "storage_timeout"],
+        )
+        rp["environment"]["run_class"] = "fresh_unverified"
+        rp["environment"]["cache_scope"] = "unknown"
+        html = _runtime_bar_html({"lgz_summary": {"timing": {"resource_profile": rp}}})
+
+        # Card #4 omits redundant quota/fresh_unverified footer on normal final runs
+        card_btn = html.split("</button>", 1)[0]
+        self.assertNotIn("ov-rt-card-foot", card_btn)
+
+        # Modal top envbar is clean with zero routine telemetry badge spam
+        env_row = html.split('<div class="ov-rt-env-row">', 1)[1].split("</div><details", 1)[0]
+        self.assertNotIn("badge", env_row)
+        self.assertNotIn("缓存状态未知", html)  # deduplicated against cache_scope == "unknown"
+
+        # Routine notes & meters live cleanly inside default-collapsed audit disclosure
+        self.assertIn('<details class="ov-rt-audit-details">', html)
+        self.assertNotIn('<details class="ov-rt-audit-details" open', html)
+
+        # Exactly 4 crisp KPI cards (no redundant Stage share or Pipeline coverage KPI cards)
+        kpi_block = html.split('<div class="ov-rt-kpi-grid">', 1)[1].split("</div><section", 1)[0]
+        self.assertEqual(kpi_block.count('<article class="ov-rt-kpi">'), 4)
+        self.assertNotIn("Stage share", kpi_block)
+        self.assertNotIn("Pipeline coverage", kpi_block)
+
+        # Tool Comparison and Unit Details are default-collapsed <details class="ov-rt-fold">
+        self.assertIn('<details class="ov-rt-fold" data-rt-fold="tools">', html)
+        self.assertIn('<details class="ov-rt-fold" data-rt-fold="units">', html)
+        self.assertNotIn('data-rt-fold="tools" open', html)
+        self.assertNotIn('data-rt-fold="units" open', html)
+
 
 if __name__ == "__main__":
     unittest.main()

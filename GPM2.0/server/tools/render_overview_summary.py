@@ -1439,7 +1439,7 @@ def _safe_json_for_script(obj) -> str:
 
 
 _RP_MAX_SAFE_INT = 9007199254740991
-_RP_BUDGET_BYTES = 122_000
+_RP_BUDGET_BYTES = 115_000
 _GIB = 1073741824.0
 _MIB = 1048576.0
 
@@ -2366,8 +2366,8 @@ def _rp_svg_timeline(rp, parsed_rows, force_budget_limited=False):
         )
 
     readout_hint = bi(
-        "悬停、触摸或聚焦图表后使用 ←/→/Home/End 查看保留观测点（不跨间隔吸附）。",
-        "Hover, touch, or focus chart and use ←/→/Home/End to inspect retained observations (no snapping across gaps).",
+        "悬停或使用 ←/→ 键查看各时刻采样值（不跨间隔吸附）",
+        "Hover or use ←/→ keys to inspect observations (no snapping across gaps)",
     )
     html_block = (
         '<div class="ov-rt-tl-bar">'
@@ -2961,46 +2961,51 @@ def _resource_profile_runtime_html(vm, rp):
         )
 
     foot_bits = []
-    req_t_f = _rp_int_nonneg(env.get("requested_threads"))
-    mem_l_f = _rp_nonneg(env.get("memory_limit_gib"))
-    if req_t_f is not None or mem_l_f is not None:
-        qp = []
-        if req_t_f is not None:
-            qp.append(f"{req_t_f}C")
-        if mem_l_f is not None:
-            qp.append(_rp_fmt_gib_num(mem_l_f))
-        foot_bits.append(esc(" / ".join(qp)))
+    if cutoff in ("pre_delivery", "interrupted"):
+        ci = _RP_CUTOFF_LABELS.get(cutoff)
+        if ci:
+            foot_bits.append(bi(ci[0], ci[1]))
     rc_f = _rp_str(env.get("run_class"))
-    if rc_f in _RP_RUN_CLASS_LABELS:
+    if rc_f in ("resume", "fork", "mixed"):
         foot_bits.append(bi(_RP_RUN_CLASS_LABELS[rc_f][0], _RP_RUN_CLASS_LABELS[rc_f][1]))
     cs_f = _rp_str(env.get("cache_scope"))
-    if cs_f in _RP_CACHE_SCOPE_LABELS:
+    if cs_f in ("prior_reuse", "mixed"):
         foot_bits.append(bi(_RP_CACHE_SCOPE_LABELS[cs_f][0], _RP_CACHE_SCOPE_LABELS[cs_f][1]))
     foot_html = f'<span class="ov-rt-card-foot">{" · ".join(foot_bits)}</span>' if foot_bits else ""
 
     bar_html = (
         '<button type="button" class="ov-runtime-bar ov-rt-card-btn is-profile-v1" data-story-open="ov-runtime-modal" '
-        'title="点击查看运行耗时、资源曲线、工具对比与阶段明细 / Click for runtime, telemetry timeline, tool comparison &amp; stage details">'
+        'title="点击查看分阶段资源剖面、时间轴曲线与明细 / Click for per-stage profile, timeline &amp; details">'
         + mini_grid
         + stage_block
         + foot_html
         + "</button>"
     )
 
-    # Zone 1A: Identity Banner
+    # Zone 1A: Sleek 1-line Environment Strip + Collapsible Audit Metadata
     cut_info = _RP_CUTOFF_LABELS.get(cutoff, (cutoff, cutoff, "tone-neutral"))
-    badges = [f'<span class="badge {cut_info[2]}">{bi(cut_info[0], cut_info[1])}</span>']
     rc = _rp_str(env.get("run_class"))
-    if rc in _RP_RUN_CLASS_LABELS:
-        badges.append(f'<span class="badge tone-neutral">{bi(_RP_RUN_CLASS_LABELS[rc][0], _RP_RUN_CLASS_LABELS[rc][1])}</span>')
     cs = _rp_str(env.get("cache_scope"))
-    if cs in _RP_CACHE_SCOPE_LABELS:
-        badges.append(f'<span class="badge tone-neutral">{bi(_RP_CACHE_SCOPE_LABELS[cs][0], _RP_CACHE_SCOPE_LABELS[cs][1])}</span>')
+
+    # Top strip shows ONLY high-signal status/alert badges (never spams routine telemetry labels).
+    top_badges = []
+    if cutoff != "final":
+        top_badges.append(f'<span class="badge {cut_info[2]}">{bi(cut_info[0], cut_info[1])}</span>')
+    if rc in ("resume", "fork", "mixed"):
+        top_badges.append(f'<span class="badge tone-neutral">{bi(_RP_RUN_CLASS_LABELS[rc][0], _RP_RUN_CLASS_LABELS[rc][1])}</span>')
+    _ALERT_FLAGS = {"budget_limited", "quota_mismatch", "drop", "clock_gap", "counter_reset"}
+    audit_flag_badges = []
     for fcode in flags:
         if fcode == "pre_delivery" and cutoff == "pre_delivery":
             continue
+        if fcode == "cache_unknown" and cs == "unknown":
+            continue
         fzh, fen, ftone = _RP_KNOWN_FLAGS[fcode]
-        badges.append(f'<span class="badge {ftone}" data-rt-flag="{esc(fcode)}">{bi(fzh, fen)}</span>')
+        b_html = f'<span class="badge {ftone}" data-rt-flag="{esc(fcode)}">{bi(fzh, fen)}</span>'
+        if fcode in _ALERT_FLAGS:
+            top_badges.append(b_html)
+        else:
+            audit_flag_badges.append(b_html)
 
     req_t = _rp_int_nonneg(env.get("requested_threads"))
     eff_c = _rp_nonneg(env.get("effective_cpu_limit"))
@@ -3040,11 +3045,59 @@ def _resource_profile_runtime_html(vm, rp):
     plat_parts = [p for p in (arch, plat) if p]
     plat_val = esc(" · ".join(plat_parts)) if plat_parts else _rp_not_recorded()
 
+    # Concise 1-line env strip items
+    env_items = []
+    if req_t is not None:
+        c_str = bi(f"{req_t} 核", f"{req_t} cores")
+        if eff_c is not None and abs(eff_c - req_t) > 1e-6:
+            c_str += f' <span class="ov-rt-sub">(≤{_rp_fmt_cores(eff_c)}C)</span>'
+        env_items.append(f'<span class="ov-rt-env-item"><b>{c_str}</b></span>')
+    elif eff_c is not None:
+        env_items.append(f'<span class="ov-rt-env-item"><b>≤{_rp_fmt_cores(eff_c)}C</b></span>')
+    elif has_hetero_cpu:
+        env_items.append(f'<span class="ov-rt-env-item">{bi("多调用配额不同", "Varies by invocation")}</span>')
+
+    if mem_l is not None:
+        env_items.append(f'<span class="ov-rt-env-item"><b>{esc(_rp_fmt_gib_num(mem_l))}</b></span>')
+    elif has_hetero_mem and not has_hetero_cpu:
+        env_items.append(f'<span class="ov-rt-env-item">{bi("内存上限随调用变化", "Varies by invocation")}</span>')
+
+    if plat_parts:
+        env_items.append(f'<span class="ov-rt-env-item">{esc(" · ".join(plat_parts))}</span>')
+
     meters_val = (
         f'RSS: {_rp_enum_bi(_RP_RSS_METER_LABELS, env.get("rss_meter"))} · '
         f'CPU: {_rp_enum_bi(_RP_CPU_METER_LABELS, env.get("cpu_meter"))} · '
         f'{bi("存储", "Disk")}: {_rp_enum_bi(_RP_STORAGE_BASIS_LABELS, env.get("storage_basis"))}'
     )
+
+    def _cnt_str(v):
+        return str(v) if v is not None else "—"
+
+    n_skip = sum(1 for u in unit_rows if u["status"] in ("skipped", "not_requested") or u["execution"] == "not_run")
+    n_cached = sum(1 for u in unit_rows if u["execution"] == "cache_reused")
+    n_fail = sum(1 for u in unit_rows if u["status"] in ("failed", "interrupted"))
+    cov_parts = [f"<b>{_cnt_str(meas_u)} / {_cnt_str(exe_u)} / {_cnt_str(exp_u)}</b> <span class=\"ov-rt-sub\">({bi('已测/已执行/已请求', 'meas/exec/req')})</span>"]
+    if n_skip:
+        cov_parts.append(bi(f"跳过 {n_skip}", f"{n_skip} skipped"))
+    if n_cached:
+        cov_parts.append(bi(f"复用 {n_cached}", f"{n_cached} cached"))
+    if n_fail:
+        cov_parts.append(bi(f"失败 {n_fail}", f"{n_fail} failed"))
+    if disk_scans is not None:
+        cov_parts.append(bi(f"磁盘扫描 {disk_scans} 次", f"{disk_scans} disk scans"))
+    if rss_txt is not None and single_txt is not None:
+        cov_parts.append(f'{bi("单进程 wait4", "wait4 max")} {esc(single_txt)}')
+    if rss_cov_s is not None and wall_s is not None and wall_s > 0 and rss_cov_s + 1.0 < wall_s:
+        cov_parts.append(f'RSS {bi("覆盖", "obs")} {esc(_rp_fmt_dur(rss_cov_s))}')
+    if cpu_cov_s is not None and wall_s is not None and wall_s > 0 and cpu_cov_s + 1.0 < wall_s:
+        cov_parts.append(f'CPU {bi("覆盖", "obs")} {esc(_rp_fmt_dur(cpu_cov_s))}')
+
+    run_scope_bits = [f'<span class="badge {cut_info[2]}">{bi(cut_info[0], cut_info[1])}</span>']
+    if rc in _RP_RUN_CLASS_LABELS:
+        run_scope_bits.append(bi(_RP_RUN_CLASS_LABELS[rc][0], _RP_RUN_CLASS_LABELS[rc][1]))
+    if cs in _RP_CACHE_SCOPE_LABELS:
+        run_scope_bits.append(f'{bi("缓存", "Cache")}: {bi(_RP_CACHE_SCOPE_LABELS[cs][0], _RP_CACHE_SCOPE_LABELS[cs][1])}')
 
     inv_disclosure = ""
     if len(invs) >= 2 or "quota_mismatch" in flags:
@@ -3086,106 +3139,90 @@ def _resource_profile_runtime_html(vm, rp):
                 f'<tbody>{"".join(irows)}</tbody></table></div></details>'
             )
 
-    banner_html = (
-        '<section class="ov-rt-banner" aria-label="Quota and measurement scope">'
-        '<div class="ov-rt-banner-top">'
-        f'<h4>{bi("运行配额与采样范围", "Quota & measurement scope")}</h4>'
-        f'<div class="ov-rt-badges">{"".join(badges)}</div>'
-        "</div>"
+    audit_notes_row = (
+        f'<div><dt>{bi("遥测备注", "Telemetry notes")}</dt><dd class="ov-rt-badges">{"".join(audit_flag_badges)}</dd></div>'
+        if audit_flag_badges
+        else ""
+    )
+    audit_hint = (
+        f' <span class="ov-rt-sub">({len(audit_flag_badges)} {bi("项备注", "notes")})</span>'
+        if audit_flag_badges
+        else ""
+    )
+    audit_details_html = (
+        '<details class="ov-rt-audit-details">'
+        f'<summary>{bi("采样口径与运行信息", "Measurement & run metadata")}{audit_hint}</summary>'
         '<dl class="ov-rt-meta-grid">'
         f'<div><dt>{bi("CPU 配额", "CPU grant")}</dt><dd>{cpu_grant_val}</dd></div>'
         f'<div><dt>{bi("内存上限", "Memory cap")}</dt><dd>{mem_cap_val}</dd></div>'
-        f'<div><dt>{bi("架构 / 平台", "Arch / Platform")}</dt><dd>{plat_val}</dd></div>'
-        f'<div><dt>{bi("计量与口径", "Meters & basis")}</dt><dd>{meters_val}</dd></div>'
+        f'<div><dt>{bi("运行与缓存口径", "Run & cache scope")}</dt><dd>{" · ".join(run_scope_bits)}</dd></div>'
+        f'<div><dt>{bi("计量方式", "Meters & basis")}</dt><dd>{meters_val}</dd></div>'
+        f'<div><dt>{bi("采样覆盖与扫描", "Coverage & scans")}</dt><dd>{" · ".join(cov_parts)}</dd></div>'
+        f'{audit_notes_row}'
         "</dl>"
         f"{inv_disclosure}"
+        "</details>"
+    )
+
+    badges_wrap = f'<div class="ov-rt-badges">{"".join(top_badges)}</div>' if top_badges else ""
+    banner_html = (
+        '<section class="ov-rt-envbar" aria-label="Environment and measurement scope">'
+        '<div class="ov-rt-env-row">'
+        f'<div class="ov-rt-env-items">{(" · ").join(env_items) if env_items else plat_val}</div>'
+        f'{badges_wrap}'
+        "</div>"
+        f"{audit_details_html}"
         "</section>"
     )
 
-    # Zone 1B: 3x2 KPI Grid
-    # 1) Wall time (+ CPU-hours & elapsed span)
+    # Zone 1B: Crisp 1x4 KPI Grid (zero duplication with stage profile)
+    # 1) Wall time (+ CPU-hours & elapsed span if different)
     k1_val = esc(wall_txt) if wall_txt is not None else _rp_not_recorded()
     k1_subs = []
     if cpu_txt is not None:
-        k1_subs.append(f'{bi("累计 CPU", "Total CPU")}: <b>{esc(cpu_txt)}</b>')
+        k1_subs.append(f'{bi("累计", "Total")}: <b>{esc(cpu_txt)}</b>')
     else:
-        k1_subs.append(f'{bi("累计 CPU", "Total CPU")}: {_rp_not_recorded()}')
+        k1_subs.append(f'CPU: {_rp_not_recorded()}')
     if elapsed_span_s is not None and (wall_s is None or abs(elapsed_span_s - wall_s) >= 1.0):
-        k1_subs.append(f'{bi("总跨度", "Elapsed span")}: <b>{esc(_rp_fmt_dur(elapsed_span_s))}</b>')
+        k1_subs.append(f'{bi("总跨度", "Span")}: <b>{esc(_rp_fmt_dur(elapsed_span_s))}</b>')
 
-    # 2) Peak concurrent tree RSS (+% quota, single-proc wait4 max distinctly labeled)
+    # 2) Peak concurrent tree RSS (+% quota; show wait4 max prominently ONLY when tree RSS is unavailable)
     k2_val = esc(rss_txt) if rss_txt is not None else _rp_not_recorded()
     k2_subs = []
     if tree_peak_pct is not None:
         k2_subs.append(f'{bi("占配额", "of quota")}: <b>{esc(_rp_fmt_pct(tree_peak_pct))}</b>')
-    if single_txt is not None:
+    if rss_txt is None and single_txt is not None:
         k2_subs.append(f'{bi("单进程 wait4 峰值", "Single-proc wait4 max")}: <b>{esc(single_txt)}</b>')
-    if rss_cov_s is not None and wall_s is not None and wall_s > 0 and rss_cov_s + 1.0 < wall_s:
-        k2_subs.append(f'{bi("已覆盖", "Observed")}: {esc(_rp_fmt_dur(rss_cov_s))}')
 
     # 3) Effective cores (avg, peak, % requested)
     avg_c_txt = _rp_fmt_cores(avg_cores)
     peak_c_txt = _rp_fmt_cores(peak_cores)
     k3_val = (f'{esc(avg_c_txt)} <small>{bi("均核", "avg")}</small>') if avg_c_txt is not None else _rp_not_recorded()
     k3_subs = []
+    k3_bits = []
     if peak_c_txt is not None:
-        k3_subs.append(f'{bi("峰值", "Peak")}: <b>{esc(peak_c_txt)}</b>')
+        k3_bits.append(f'{bi("峰值", "Peak")} <b>{esc(peak_c_txt)}C</b>')
     if cpu_util_pct is not None:
-        k3_subs.append(f'{bi("占请求核心", "of requested")}: <b>{esc(_rp_fmt_pct(cpu_util_pct))}</b>')
-    if cpu_cov_s is not None and wall_s is not None and wall_s > 0 and cpu_cov_s + 1.0 < wall_s:
-        k3_subs.append(f'{bi("已覆盖", "Observed")}: {esc(_rp_fmt_dur(cpu_cov_s))}')
+        k3_bits.append(f'{bi("利用率", "util")} <b>{esc(_rp_fmt_pct(cpu_util_pct))}</b>')
+    if k3_bits:
+        k3_subs.append(" · ".join(k3_bits))
 
-    # 4) Observed peak storage (+ scratch peak, final full/light delivery or pre-delivery note)
+    # 4) Observed peak storage (+ non-zero scratch, final full/light delivery or pre-delivery note)
     k4_val = esc(stor_txt) if stor_txt is not None else _rp_not_recorded()
     k4_subs = []
-    scr_txt = _rp_fmt_gib(scratch_peak_b)
-    if scr_txt is not None:
-        k4_subs.append(f'{bi("临时峰值", "Scratch peak")}: <b>{esc(scr_txt)}</b>')
     if deliv_full_b is not None or deliv_light_b is not None or deliv_tot_b is not None:
         d_parts = []
         if deliv_full_b is not None:
             d_parts.append(f'{bi("完整包", "Full")} <b>{esc(_rp_fmt_gib(deliv_full_b))}</b>')
         if deliv_light_b is not None:
-            d_parts.append(f'{bi("轻量包", "Light")} <b>{esc(_rp_fmt_gib(deliv_light_b))}</b>')
+            d_parts.append(f'{bi("轻量", "Light")} <b>{esc(_rp_fmt_gib(deliv_light_b))}</b>')
         if not d_parts and deliv_tot_b is not None:
             d_parts.append(f'{bi("交付包", "Delivery")} <b>{esc(_rp_fmt_gib(deliv_tot_b))}</b>')
         k4_subs.append(" · ".join(d_parts))
     elif cutoff == "pre_delivery":
-        k4_subs.append(bi("交付前快照（最终交付包大小待独立报告）", "Pre-delivery snapshot (final sizes unavailable)"))
-    if disk_scans is not None:
-        k4_subs.append(bi(f"完整扫描 {disk_scans} 次", f"{disk_scans} complete scans"))
-
-    # 5) Stage share (mutually exclusive active wall stacked bar)
-    if share_items:
-        top_shares = sorted(share_items, key=lambda x: -x[4])[:3]
-        k5_bar = f'<div class="ov-rt-kpi-bar" aria-hidden="true">{"".join(bar_segs)}</div>'
-        k5_subs = [
-            f'<span><i class="rt-d rt-g-{grp_key}"></i>{_rp_bi(zh, en)} <b>{esc(_rp_fmt_dur(sv))}</b> ({100.0 * sv / share_tot:.0f}%)</span>'
-            for grp_key, zh, en, _, sv in top_shares
-        ]
-        k5_val = k5_bar
-    else:
-        k5_val = _rp_not_recorded()
-        k5_subs = [bi("互斥活跃阶段耗时", "Mutually exclusive active wall")]
-
-    # 6) Pipeline coverage (measured / executed / requested + skips)
-    def _cnt_str(v):
-        return str(v) if v is not None else "—"
-
-    k6_val = f"{_cnt_str(meas_u)} / {_cnt_str(exe_u)} / {_cnt_str(exp_u)}"
-    n_skip = sum(1 for u in unit_rows if u["status"] in ("skipped", "not_requested") or u["execution"] == "not_run")
-    n_cached = sum(1 for u in unit_rows if u["execution"] == "cache_reused")
-    n_fail = sum(1 for u in unit_rows if u["status"] in ("failed", "interrupted"))
-    k6_subs = [bi("已测 / 已执行 / 已请求单元", "Measured / executed / requested")]
-    extra_cov = []
-    if n_skip:
-        extra_cov.append(bi(f"跳过 {n_skip}", f"{n_skip} skipped"))
-    if n_cached:
-        extra_cov.append(bi(f"复用 {n_cached}", f"{n_cached} cached"))
-    if n_fail:
-        extra_cov.append(bi(f"失败/中断 {n_fail}", f"{n_fail} failed"))
-    if extra_cov:
-        k6_subs.append(" · ".join(extra_cov))
+        k4_subs.append(bi("交付前快照（无最终包大小）", "Pre-delivery snapshot"))
+    if scratch_peak_b is not None and scratch_peak_b > 0:
+        k4_subs.append(f'{bi("临时峰值", "Scratch")}: <b>{esc(_rp_fmt_gib(scratch_peak_b))}</b>')
 
     def _kpi_card(title_zh, title_en, val_html, subs):
         sub_html = "".join(f'<div class="ov-rt-kpi-sub">{s}</div>' for s in subs)
@@ -3203,15 +3240,13 @@ def _resource_profile_runtime_html(vm, rp):
         + _kpi_card("并发进程树 RSS 峰值", "Peak concurrent tree RSS", k2_val, k2_subs)
         + _kpi_card("等效核心", "Effective cores", k3_val, k3_subs)
         + _kpi_card("观测存储峰值", "Observed peak storage", k4_val, k4_subs)
-        + _kpi_card("阶段时间占比", "Stage share", k5_val, k5_subs)
-        + _kpi_card("流程覆盖", "Pipeline coverage", k6_val, k6_subs)
         + "</div>"
     )
 
-    # Zone 3: Dual side-by-side tool comparison SVGs
+    # Zone 3: Dual side-by-side tool comparison SVGs (collapsed by default)
     cmp_html = _rp_svg_tool_comparisons(rp, unit_rows)
 
-    # Zone 4: Filterable Stage & Tool Detail Table + Pure-Client CSV Export
+    # Zone 4: Filterable Stage & Tool Detail Table + Pure-Client CSV Export (collapsed by default)
     pills_html = "".join(
         f'<button type="button" class="ov-rt-pill" data-rt-filter="{key}" aria-pressed="{"true" if key == "all" else "false"}">{bi(zh, en)}</button>'
         for key, zh, en in _RP_FILTER_PILLS
@@ -3220,9 +3255,10 @@ def _resource_profile_runtime_html(vm, rp):
     csv_btn = (
         '<button type="button" class="ov-rt-csv-btn" data-rt-csv="1"'
         + (' disabled title="Summary-only mode: attempt rows not embedded / 摘要模式未嵌入明细行"' if csv_disabled else "")
-        + f'>{bi("导出筛选结果 CSV", "Export filtered CSV")}</button>'
+        + f'>{bi("导出 CSV", "Export CSV")}</button>'
     )
 
+    show_att_sub = multi_inv or any(u["attempt_id"] not in ("", "a1") for u in unit_rows)
     trows = []
     for u in unit_rows:
         g_zh, g_en, g_col = _RP_GROUP_META.get(u["group"], ("其他", "Other", "var(--text-muted)"))
@@ -3238,61 +3274,80 @@ def _resource_profile_runtime_html(vm, rp):
         cores_cell = f"{ac_txt if ac_txt is not None else '—'} / {pc_txt if pc_txt is not None else '—'}"
         trss_txt = _rp_fmt_gib(u["tree_peak_bytes"])
         srss_txt = _rp_fmt_gib(u["single_max_rss_bytes"])
+        if trss_txt is not None:
+            mem_cell = esc(trss_txt)
+        elif srss_txt is not None:
+            mem_cell = f'{esc(srss_txt)} <small>wait4</small>'
+        else:
+            mem_cell = "—"
         dsk_txt = _rp_fmt_gib(u["storage_peak_bytes"])
-        scr_txt = _rp_fmt_gib(u["scratch_peak_bytes"])
-        dsk_cell = f"{dsk_txt if dsk_txt is not None else '—'} / {scr_txt if scr_txt is not None else '—'}"
+        scr_b = u["scratch_peak_bytes"]
+        if dsk_txt is not None and scr_b is not None and scr_b > 0:
+            dsk_cell = f'{esc(dsk_txt)} <small>+{esc(_rp_fmt_gib(scr_b))}</small>'
+        else:
+            dsk_cell = esc(dsk_txt) if dsk_txt is not None else "—"
 
-        u_flags_html = "".join(
-            f'<span class="badge {_RP_KNOWN_FLAGS[fc][2]}">{bi(_RP_KNOWN_FLAGS[fc][0], _RP_KNOWN_FLAGS[fc][1])}</span>'
-            for fc in u["flags"]
-        )
-        prod_bit = f' <small>{_rp_bi(pr_zh, pr_en)}</small>' if u["product"] == "superseded" else ""
-        att_meta = " · ".join(x for x in (u["attempt_id"], u["inv_id"]) if x)
+        # Keep status cell ultra-clean: calm text for normal computed success; badges only for non-default states/alerts.
+        st_bits = []
+        if u["status"] == "success":
+            st_bits.append(f'<span class="ov-rt-st-ok">{_rp_bi(st_zh, st_en)}</span>')
+        else:
+            st_bits.append(f'<span class="badge {st_cls}">{_rp_bi(st_zh, st_en)}</span>')
+        if u["execution"] not in ("computed", "unknown"):
+            st_bits.append(f'<small>{_rp_bi(ex_zh, ex_en)}</small>')
+        if u["product"] == "superseded":
+            st_bits.append(f'<small>{_rp_bi(pr_zh, pr_en)}</small>')
+        if u["quality"] not in ("measured", "unavailable"):
+            st_bits.append(f'<span class="badge {q_cls}">{_rp_bi(q_zh, q_en)}</span>')
+        for fc in u["flags"]:
+            if fc in _ALERT_FLAGS or fc == "retry":
+                st_bits.append(f'<span class="badge {_RP_KNOWN_FLAGS[fc][2]}">{bi(_RP_KNOWN_FLAGS[fc][0], _RP_KNOWN_FLAGS[fc][1])}</span>')
+
+        att_meta = " · ".join(x for x in (u["attempt_id"], u["inv_id"]) if x) if show_att_sub else ""
         att_sub = f'<div>{esc(att_meta)}</div>' if att_meta else ""
 
         trows.append(
             f'<tr data-rt-group="{esc(u["group"])}">'
             f'<th scope="row"><code>{esc(u["unit_id"])}</code>{att_sub}</th>'
             f'<td><i class="rt-d rt-g-{esc(u["group"])}"></i>{_rp_bi(g_zh, g_en)}</td>'
-            f'<td><span class="badge {st_cls}">{_rp_bi(st_zh, st_en)}</span> <small>{_rp_bi(ex_zh, ex_en)}</small>{prod_bit}</td>'
+            f'<td>{" ".join(st_bits)}</td>'
             f'<td>{esc(w_txt) if w_txt is not None else "—"}</td>'
             f'<td>{esc(c_txt) if c_txt is not None else "—"}</td>'
             f'<td>{esc(cores_cell)}</td>'
-            f'<td>{esc(trss_txt) if trss_txt is not None else "—"}</td>'
-            f'<td>{esc(srss_txt) if srss_txt is not None else "—"}</td>'
-            f'<td>{esc(dsk_cell)}</td>'
-            f'<td><span class="badge {q_cls}">{_rp_bi(q_zh, q_en)}</span>{(" " + u_flags_html) if u_flags_html else ""}</td>'
+            f'<td>{mem_cell}</td>'
+            f'<td>{dsk_cell}</td>'
             "</tr>"
         )
 
     if trows:
         tbody_html = "".join(trows)
     else:
-        tbody_html = f'<tr><td colspan="10" class="muted">{bi("暂无阶段明细记录。", "No stage unit records available.")}</td></tr>'
+        tbody_html = f'<tr><td colspan="8" class="muted">{bi("暂无阶段明细记录。", "No stage unit records available.")}</td></tr>'
 
     table_zone_html = (
-        '<section class="ov-rt-section">'
-        '<div class="ov-rt-sec-head">'
-        f'<h4>{bi("阶段明细", "Stage details")} <span class="ov-rt-count" data-rt-count="1">({len(unit_rows)})</span></h4>'
-        f'<div class="ov-rt-sec-actions">{csv_btn}</div>'
-        "</div>"
-        f'<div class="ov-rt-filters" role="group" aria-label="Stage group filter">{pills_html}</div>'
+        '<section class="ov-rt-section is-fold">'
+        '<details class="ov-rt-fold" data-rt-fold="units">'
+        '<summary class="ov-rt-fold-sum">'
+        f'<span class="ov-rt-fold-title">{bi("原始单元执行明细", "Unit Execution Details")} '
+        f'<span class="ov-rt-count" data-rt-count="1">({len(unit_rows)})</span></span>'
+        f'<span class="ov-rt-fold-meta">{bi("按阶段筛选 · 导出完整 CSV", "Filter by stage · Export full CSV")}</span>'
+        "</summary>"
+        '<div class="ov-rt-fold-body">'
+        f'<div class="ov-rt-tbl-bar"><div class="ov-rt-filters" role="group" aria-label="Stage group filter">{pills_html}</div>{csv_btn}</div>'
         '<div class="ov-rt-table-scroll">'
         '<table class="project-dataset-table ov-rt-table ov-rt-table-v1">'
         "<thead><tr>"
-        f'<th scope="col">{bi("单元 / 尝试", "Unit / Attempt")}</th>'
+        f'<th scope="col">{bi("单元", "Unit")}</th>'
         f'<th scope="col">{bi("阶段", "Stage")}</th>'
-        f'<th scope="col">{bi("状态 / 方式", "Status / Mode")}</th>'
-        f'<th scope="col">{bi("实际耗时", "Wall")}</th>'
+        f'<th scope="col">{bi("状态", "Status")}</th>'
+        f'<th scope="col">{bi("耗时", "Wall")}</th>'
         f'<th scope="col">{bi("CPU", "CPU-h")}</th>'
-        f'<th scope="col">{bi("均/峰核心", "Avg/Peak Cores")}</th>'
-        f'<th scope="col">{bi("树 RSS 峰值", "Peak Tree RSS")}</th>'
-        f'<th scope="col">{bi("单进程峰值", "Single-Proc Max")}</th>'
-        f'<th scope="col">{bi("存储 / 临时峰值", "Peak / Scratch Disk")}</th>'
-        f'<th scope="col">{bi("质量 / 标记", "Quality / Flags")}</th>'
+        f'<th scope="col">{bi("均/峰核", "Avg/Peak C")}</th>'
+        f'<th scope="col">{bi("峰值内存", "Peak RSS")}</th>'
+        f'<th scope="col">{bi("存储峰值", "Peak Disk")}</th>'
         f'</tr></thead><tbody>{tbody_html}</tbody></table></div>'
         + _rp_legacy_manual_section(vm)
-        + "</section>"
+        + "</div></details></section>"
     )
 
     # Compact public JSON embedded once for crosshair + CSV export
@@ -3387,7 +3442,7 @@ def _resource_profile_runtime_html(vm, rp):
             '<section class="ov-rt-section" data-rt-stage-profile="1">'
             '<div class="ov-rt-sec-head">'
             f'<h4>{bi("分阶段资源剖面", "Per-Stage Resource Profile")}</h4>'
-            f'<span class="ov-rt-sub">{bi("内存 · 存储 · 峰/均核数 (线程)", "Mem · Disk · Peak/Avg Cores (Thr)")}</span>'
+            f'<span class="ov-rt-sub">{bi("纵轴：细分阶段/工具 · 横轴：内存 / 存储 / 峰·均核数 (线程)", "Y: Stage/Tool · X: Mem / Disk / Peak·Avg Cores (Thr)")}</span>'
             "</div>"
             '<div data-rt-stage-fine="1"></div>'
             "</section>"
@@ -3401,12 +3456,14 @@ def _resource_profile_runtime_html(vm, rp):
             "</section>"
         )
         cmp_section = (
-            '<section class="ov-rt-section">'
-            '<div class="ov-rt-sec-head">'
-            f'<h4>{bi("工具耗时与资源对比", "Tool Runtime & Resource Comparison")}</h4>'
-            "</div>"
-            f"{cmp_html}"
-            "</section>"
+            '<section class="ov-rt-section is-fold">'
+            '<details class="ov-rt-fold" data-rt-fold="tools">'
+            '<summary class="ov-rt-fold-sum">'
+            f'<span class="ov-rt-fold-title">{bi("工具专项对比", "Tool Comparison")}</span>'
+            f'<span class="ov-rt-fold-meta">{bi("含 CPU 核时与跳过状态", "Includes CPU-h & skip reasons")}</span>'
+            "</summary>"
+            f'<div class="ov-rt-fold-body">{cmp_html}</div>'
+            "</details></section>"
         )
         return (
             '<template id="ov-runtime-modal" data-title-zh="运行耗时与资源详情" data-title-en="Runtime &amp; Resource Details">'
@@ -4094,33 +4151,54 @@ STYLE = """<style>
 .ov-rt-strip b.is-ok{color:var(--gen-closed)}
 .ov-rt-table th,.ov-rt-table td{padding:7px 10px;font-size:var(--text-sm)}
 .ov-rt-table thead th{font-size:var(--text-xs)}
-.ov-rt-table-v1 td:nth-child(n+4):nth-child(-n+9){text-align:right;font-family:var(--font-mono);white-space:nowrap}
+.ov-rt-table-v1 td:nth-child(n+4):nth-child(-n+8){text-align:right;font-family:var(--font-mono);white-space:nowrap}
+.ov-rt-st-ok{color:var(--text-secondary);font-size:var(--text-xs);font-weight:500}
 .ov-rt-chip{white-space:nowrap;color:var(--text-muted)}
 .ov-rt-chip b{color:var(--ink,var(--text-primary));font-family:var(--font-mono);font-weight:600}
 #path-event-dialog:has(.ov-rt-profile),#path-event-dialog.is-rt-profile{width:min(1120px,calc(100vw - 2rem));max-height:min(90dvh,960px)}
 #path-event-dialog[open]:has(.ov-rt-profile),#path-event-dialog[open].is-rt-profile{display:flex;flex-direction:column;overflow:hidden}
 #path-event-dialog:has(.ov-rt-profile) .story-dlg-head,#path-event-dialog.is-rt-profile .story-dlg-head{flex:0 0 auto;position:sticky;top:0;z-index:8;padding:14px 22px}
-#path-event-dialog:has(.ov-rt-profile) .story-dlg-body,#path-event-dialog.is-rt-profile .story-dlg-body{flex:1 1 auto;overflow-y:auto;padding:18px 22px 22px}
-.ov-rt-profile{display:flex;flex-direction:column;gap:14px;color:var(--ink,var(--text-primary));font-variant-numeric:tabular-nums}
-.ov-rt-banner{padding:12px 14px;border:1px solid var(--border-subtle);border-radius:var(--radius);background:var(--surface-subtle)}
-.ov-rt-banner-top{display:flex;align-items:center;justify-content:space-between;gap:8px 12px;flex-wrap:wrap;margin-bottom:8px}
-.ov-rt-banner-top h4,.ov-rt-sec-head h4{margin:0;font-size:var(--text-sub);font-weight:650;color:var(--ink,var(--text-primary))}
+#path-event-dialog:has(.ov-rt-profile) .story-dlg-body,#path-event-dialog.is-rt-profile .story-dlg-body{flex:1 1 auto;overflow-y:auto;padding:16px 22px 22px}
+.ov-rt-profile{display:flex;flex-direction:column;gap:12px;color:var(--ink,var(--text-primary));font-variant-numeric:tabular-nums}
+.ov-rt-envbar{padding:9px 14px;border:1px solid var(--border-subtle);border-radius:var(--radius);background:var(--surface-subtle);display:flex;flex-direction:column;gap:6px}
+.ov-rt-env-row{display:flex;align-items:center;justify-content:space-between;gap:8px 14px;flex-wrap:wrap}
+.ov-rt-env-items{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:var(--text-sm);color:var(--text-secondary)}
+.ov-rt-env-item b{color:var(--ink,var(--text-primary));font-family:var(--font-mono);font-weight:650}
+.ov-rt-audit-details{border-top:1px dashed var(--border-subtle);padding-top:6px}
+.ov-rt-audit-details>summary{cursor:pointer;list-style:none;display:inline-flex;align-items:center;gap:5px;font-size:var(--text-xs);font-weight:600;color:var(--text-muted);user-select:none}
+.ov-rt-audit-details>summary::-webkit-details-marker{display:none}
+.ov-rt-audit-details>summary::before{content:"▸";display:inline-block;transition:transform .14s}
+.ov-rt-audit-details[open]>summary::before{transform:rotate(90deg)}
+.ov-rt-audit-details>summary:hover{color:var(--ink,var(--text-primary))}
+.ov-rt-audit-details>.ov-rt-meta-grid{margin-top:8px}
+.ov-rt-sec-head h4{margin:0;font-size:var(--text-sub);font-weight:650;color:var(--ink,var(--text-primary))}
 .ov-rt-badges{display:inline-flex;align-items:center;gap:5px;flex-wrap:wrap}
-.ov-rt-meta-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px 14px;margin:0}
+.ov-rt-meta-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px 14px;margin:0}
 .ov-rt-meta-grid>div{border-left:2px solid var(--border-subtle);padding-left:9px;min-width:0}
 .ov-rt-meta-grid dt{font-size:var(--text-xs);color:var(--text-muted);margin:0 0 2px}
-.ov-rt-meta-grid dd{margin:0;font-size:var(--text-sm);color:var(--ink,var(--text-primary));font-weight:500;overflow-wrap:anywhere}
-.ov-rt-inv-details{margin-top:9px;padding-top:8px;border-top:1px dashed var(--border-subtle)}
+.ov-rt-meta-grid dd{margin:0;font-size:var(--text-xs);color:var(--ink,var(--text-primary));font-weight:500;overflow-wrap:anywhere;line-height:1.45}
+.ov-rt-inv-details{margin-top:8px;padding-top:8px;border-top:1px dashed var(--border-subtle)}
 .ov-rt-inv-details>summary,.ov-rt-manual-hist>summary{cursor:pointer;font-size:var(--text-xs);font-weight:600;color:var(--accent)}
 .ov-rt-manual-hist{margin-top:10px;padding-top:8px;border-top:1px dashed var(--border-subtle)}
-.ov-rt-kpi-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
-.ov-rt-kpi{display:flex;flex-direction:column;gap:4px;padding:10px 12px;border:1px solid var(--border-subtle);border-radius:var(--radius);background:var(--surface-panel);min-width:0}
-.ov-rt-kpi-lbl{font-size:var(--text-xs);font-weight:600;color:var(--text-secondary)}
-.ov-rt-kpi-val{font-family:var(--font-mono);font-size:16px;font-weight:700;line-height:1.25;color:var(--ink,var(--text-primary))}
+.ov-rt-kpi-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.ov-rt-kpi{display:flex;flex-direction:column;gap:4px;padding:11px 13px;border:1px solid var(--border-subtle);border-radius:var(--radius);background:var(--surface-panel);min-width:0}
+.ov-rt-kpi-lbl{font-size:var(--text-xs);font-weight:600;color:var(--text-muted)}
+.ov-rt-kpi-val{font-family:var(--font-mono);font-size:18px;font-weight:700;line-height:1.2;color:var(--ink,var(--text-primary))}
 .ov-rt-kpi-val small{font-family:var(--font-sans);font-size:var(--text-xs);font-weight:500;color:var(--text-muted)}
 .ov-rt-kpi-sub{font-size:var(--text-xs);color:var(--text-secondary);line-height:1.35;display:flex;flex-wrap:wrap;align-items:center;gap:3px 6px}
 .ov-rt-kpi-sub b{color:var(--ink,var(--text-primary));font-family:var(--font-mono);font-weight:600}
-.ov-rt-kpi-bar{display:flex;height:9px;border-radius:999px;overflow:hidden;background:var(--surface-muted);gap:1px;margin:4px 0 2px}
+.ov-rt-section.is-fold{padding:0;background:var(--surface-panel)}
+.ov-rt-fold-sum{cursor:pointer;list-style:none;display:flex;align-items:center;justify-content:space-between;gap:8px 12px;flex-wrap:wrap;padding:10px 14px;user-select:none}
+.ov-rt-fold-sum::-webkit-details-marker{display:none}
+.ov-rt-fold-title{display:inline-flex;align-items:center;gap:6px;font-size:var(--text-sub);font-weight:650;color:var(--ink,var(--text-primary))}
+.ov-rt-fold-title::before{content:"▸";font-size:11px;color:var(--text-muted);transition:transform .14s}
+.ov-rt-fold[open] .ov-rt-fold-title::before{transform:rotate(90deg);color:var(--accent)}
+.ov-rt-fold-meta{font-size:var(--text-xs);color:var(--text-muted)}
+.ov-rt-fold-sum:hover{background:var(--surface-subtle);border-radius:var(--radius)}
+.ov-rt-fold-body{padding:4px 14px 14px;display:flex;flex-direction:column;gap:8px;border-top:1px solid var(--border-subtle)}
+.ov-rt-tbl-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding-top:6px}
+.ov-rt-stage-svg .alt{fill:var(--surface-panel);opacity:.55}
+.ov-rt-stage-svg .sc{font-family:var(--font-mono);font-size:8.5px;font-weight:500;fill:var(--text-muted)}
 .ov-rt-na{color:var(--text-muted);font-family:var(--font-sans);font-size:var(--text-xs);font-weight:500}
 .ov-rt-sub{color:var(--text-muted);font-size:var(--text-xs);font-weight:400}
 .ov-rt-section{display:flex;flex-direction:column;gap:8px;padding:12px 14px;border:1px solid var(--border-subtle);border-radius:var(--radius);background:var(--surface-subtle);min-width:0}
@@ -4466,12 +4544,14 @@ function initProfile(root){
     const mMem=Math.max(1e-6,...sf.map(r=>r[2]||0));
     const mDsk=Math.max(1e-6,...sf.map(r=>r[3]||0));
     const mCpu=Math.max(1e-6,(payload.env&&payload.env.rt)||0,...sf.map(r=>r[4]||0));
-    const rowH=24,topY=26,W=960,H=topY+sf.length*rowH+8,bh=H-topY-4;
-    const cols=[[196,174,376,'峰值内存 (GiB)','Peak Mem (GiB)'],[450,174,630,'峰值存储 (GiB)','Peak Disk (GiB)'],[704,148,858,'峰值核数 (均·线程)','Peak Cores (avg·thr)']];
+    const rowH=26,topY=28,W=960,H=topY+sf.length*rowH+6,bh=H-topY-4;
+    const cols=[[188,160,354,'峰值内存 (GiB)','Peak Mem (GiB)',fg(mMem)],[428,160,594,'峰值存储 (GiB)','Peak Disk (GiB)',fg(mDsk)],[668,140,814,'峰/均核数 (线程)','Peak/Avg Cores (Thr)',fc(mCpu)]];
     let out='<svg class="ov-svg ov-rt-stage-svg is-fine" data-rt-stage-chart="fine" viewBox="0 0 '+W+' '+H+'" role="img" aria-label="Fine-grained per-stage resource profile">';
     out+='<text x="16" y="19" class="hd t-zh">细分阶段 / 工具</text><text x="16" y="19" class="hd t-en">Stage / Tool</text>';
-    for(const [cx,cw,,hz,he] of cols){
+    for(let i=1;i<sf.length;i+=2)out+='<rect x="2" y="'+(topY+i*rowH)+'" width="'+(W-4)+'" height="'+rowH+'" rx="3" class="alt"/>';
+    for(const [cx,cw,,hz,he,mx] of cols){
       out+='<text x="'+cx+'" y="19" class="hd t-zh">'+hz+'</text><text x="'+cx+'" y="19" class="hd t-en">'+he+'</text>';
+      out+='<text x="'+(cx+cw)+'" y="19" text-anchor="end" class="sc">'+esc(mx)+'</text>';
       out+='<rect x="'+cx+'" y="'+topY+'" width="'+cw+'" height="'+bh+'" rx="2" class="bg"/>';
       out+='<line class="rt-grid" x1="'+(cx+Math.round(cw/2))+'" y1="'+topY+'" x2="'+(cx+Math.round(cw/2))+'" y2="'+(topY+bh)+'"/>';
       out+='<line class="rt-grid" x1="'+(cx+cw)+'" y1="'+topY+'" x2="'+(cx+cw)+'" y2="'+(topY+bh)+'"/>';
@@ -4480,7 +4560,7 @@ function initProfile(root){
       const key=r[0],ws=r[1]??null,mg=r[2]??null,dg=r[3]??null,pc=r[4]??null,ac=r[5]??null,pt=r[6]??null;
       const meta=fineMeta[key]||[key,key,'other'];
       const [zh,en,grp]=meta;
-      const by=topY+i*rowH+6,ty=by+10,col=grpCol[grp]||'var(--text-muted)',dur=fd(ws);
+      const ry=topY+i*rowH,by=ry+7,ty=by+10,col=grpCol[grp]||'var(--text-muted)',dur=fd(ws);
       let cLbl=fc(pc);
       const sub=[];
       if(ac!=null)sub.push(fc(ac));
@@ -4489,14 +4569,14 @@ function initProfile(root){
       const tip=esc(zh+' / '+en+' ('+dur+') · Mem '+fg(mg)+' · Disk '+fg(dg)+' · Cores '+cLbl);
       out+='<g><title>'+tip+'</title><circle cx="9" cy="'+(by+5)+'" r="3.2" fill="'+col+'"/>';
       out+=zh!==en?'<text x="16" y="'+ty+'" class="l t-zh">'+esc(zh)+'</text><text x="16" y="'+ty+'" class="l t-en">'+esc(en)+'</text>':'<text x="16" y="'+ty+'" class="l">'+esc(en)+'</text>';
-      out+='<text x="188" y="'+ty+'" text-anchor="end" class="dr">'+esc(dur)+'</text>';
-      if(mg!=null){const w=mg===0?2:Math.max(3,Math.round(174*Math.min(1,mg/mMem)));out+='<rect x="196" y="'+by+'" width="'+w+'" height="11" rx="2" class="m"/>';}
-      out+='<text x="376" y="'+ty+'" class="v">'+esc(fg(mg))+'</text>';
-      if(dg!=null){const w=dg===0?2:Math.max(3,Math.round(174*Math.min(1,dg/mDsk)));out+='<rect x="450" y="'+by+'" width="'+w+'" height="11" rx="2" class="d"/>';}
-      out+='<text x="630" y="'+ty+'" class="v">'+esc(fg(dg))+'</text>';
-      if(pc!=null){const w=pc===0?2:Math.max(3,Math.round(148*Math.min(1,pc/mCpu)));out+='<rect x="704" y="'+by+'" width="'+w+'" height="11" rx="2" class="c"/>';}
-      if(ac!=null&&ac>0){const w=Math.max(2,Math.round(148*Math.min(1,ac/mCpu)));out+='<rect x="704" y="'+by+'" width="'+w+'" height="11" rx="2" class="a"/>';}
-      out+='<text x="858" y="'+ty+'" class="v">'+esc(cLbl)+'</text></g>';
+      out+='<text x="180" y="'+ty+'" text-anchor="end" class="dr">'+esc(dur)+'</text>';
+      if(mg!=null){const w=mg===0?2:Math.max(3,Math.round(160*Math.min(1,mg/mMem)));out+='<rect x="188" y="'+by+'" width="'+w+'" height="11" rx="2" class="m"/>';}
+      out+='<text x="354" y="'+ty+'" class="v">'+esc(fg(mg))+'</text>';
+      if(dg!=null){const w=dg===0?2:Math.max(3,Math.round(160*Math.min(1,dg/mDsk)));out+='<rect x="428" y="'+by+'" width="'+w+'" height="11" rx="2" class="d"/>';}
+      out+='<text x="594" y="'+ty+'" class="v">'+esc(fg(dg))+'</text>';
+      if(pc!=null){const w=pc===0?2:Math.max(3,Math.round(140*Math.min(1,pc/mCpu)));out+='<rect x="668" y="'+by+'" width="'+w+'" height="11" rx="2" class="c"/>';}
+      if(ac!=null&&ac>0){const w=Math.max(2,Math.round(140*Math.min(1,ac/mCpu)));out+='<rect x="668" y="'+by+'" width="'+w+'" height="11" rx="2" class="a"/>';}
+      out+='<text x="814" y="'+ty+'" class="v">'+esc(cLbl)+'</text></g>';
     });
     out+='</svg>';
     fineHost.innerHTML=out;
