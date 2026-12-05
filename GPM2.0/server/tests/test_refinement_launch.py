@@ -43,7 +43,7 @@ class RefinementResultSummaryTests(unittest.TestCase):
 
 class RefinementConfigTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
+        self.temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name) / "workspace"
         self.layout = initialize_workspace(self.root)

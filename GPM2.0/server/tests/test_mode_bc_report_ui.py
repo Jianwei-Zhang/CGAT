@@ -308,7 +308,7 @@ class ModeBCReportUITests(unittest.TestCase):
                 ("first-repair", "04"),
                 ("structural-repair", "05"),
                 ("terminal-process", "06"),
-                ("auto-refinement", "07"),
+                ("auto-refinement", "07a"),
                 ("final-path", "08"),
             ],
         )

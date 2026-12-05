@@ -12,13 +12,19 @@ import re
 from dataclasses import dataclass, replace
 
 try:
-    from degap_core.bin.TandemTail import clean_core, genomic_unique
     from lgz_core.common import stable_id
     from refinement_path import COMPLEMENT, PathError, path_slice, source_blocks
 except ModuleNotFoundError:
-    from .degap_core.bin.TandemTail import clean_core, genomic_unique
     from .lgz_core.common import stable_id
     from .refinement_path import COMPLEMENT, PathError, path_slice, source_blocks
+
+try:
+    from degap_core.bin.TandemTail import clean_core, genomic_unique
+except ModuleNotFoundError:
+    if __package__:
+        from .degap_core.bin.TandemTail import clean_core, genomic_unique
+    else:
+        clean_core = genomic_unique = None
 
 POLISHED = {"unanimous_full_span_consensus", "anchored_poa", "racon"}
 SLIPPAGE = "repeat_slippage_unresolved_length"

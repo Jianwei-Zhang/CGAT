@@ -34,7 +34,10 @@ pub(super) fn dispatch(command: Commands) -> Result<Option<Commands>> {
                 })
             );
             println!("package_summary_json={}", options.package_summary);
-            println!("grt_recipe_json={}", serde_json::to_string(&options.grt_recipe)?);
+            println!(
+                "grt_recipe_json={}",
+                serde_json::to_string(&options.grt_recipe)?
+            );
             println!(
                 "package_metadata_json={}",
                 serde_json::to_string(&serde_json::json!({
