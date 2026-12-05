@@ -11,6 +11,7 @@ G = 1 << 30
 GIANT = 1 << 27
 PROBE_ROWS = 4
 PROBE_WIDTH = 8
+TAIL_PROBE_ROWS = 4
 
 
 def p90(values):
@@ -84,8 +85,19 @@ class Policy:
         room = min(s.own, s.bound - self.reserve, s.host - min(16 * G, 15 * s.limit // 100))
         return room if room >= 64 * G else 0
 
+    def _tail(self, task):
+        return self.tail <= task.size < GIANT
+
+    def _measured_tail(self, task):
+        if not self._tail(task) or not self._probe_room():
+            return False
+        c = self.stats(task)
+        return not c.frozen and len(c.rows) >= TAIL_PROBE_ROWS
+
     def stats(self, task):
-        key = task.cohort
+        # The percentile cutoff can bisect a size band. Ordinary completions
+        # in that band are danger priors, not successful tail pilots.
+        key = (task.cohort, self._tail(task))
         if key not in self.cohorts:
             if len(self.cohorts) == 256:
                 self.cohorts.popitem(last=False)
@@ -102,7 +114,7 @@ class Policy:
         prior = max(
             (
                 max(peer.high, ceil(peer.ratio * b))
-                for k, peer in self.cohorts.items()
+                for (k, _), peer in self.cohorts.items()
                 if k[:2] == task.cohort[:2] and k[3:] == task.cohort[3:]
             ),
             default=0,
@@ -110,6 +122,14 @@ class Policy:
         if task.size >= GIANT:
             p = max((L + 2) // 3, 16 * b, (5 * prior + 3) // 4, task.high)
             return p, p
+        if self._tail(task) and len(c.rows) >= TAIL_PROBE_ROWS:
+            p = max(2 * b, (3 * known + 1) // 2, prior)
+            h = max(p, 2 * known, 4 * G, (115 * prior + 99) // 100, task.high)
+            if c.frozen or not self._probe_room():
+                h = max(h, 8 * b, (L + 2) // 3)
+                if downgrade:
+                    p = h
+            return p, h
         warm = len(c.rows) >= 32
         if not warm and task.size < self.tail and self._probe_room():
             # base is already max(512 MiB, 32 * target_bp + 4 * query_bp),
@@ -246,19 +266,25 @@ class Policy:
             giants = [a for a in peers if a.size >= GIANT]
             if len(giants) >= 2 or (len(cohort.rows) < 3 and any(a.cohort[2] == t.cohort[2] for a in giants)):
                 return False
-        elif not warm:
-            cold = [a for a in peers if a.size < GIANT and len(self.stats(a).rows) < 32]
-            if t.size < self.tail and not cohort.frozen and self._probe_room():
-                probe = len(cohort.rows) < PROBE_ROWS
-                if probe and sum(len(self.stats(a).rows) < PROBE_ROWS for a in cold) >= PROBE_WIDTH:
+        elif not self._measured_tail(t):
+            if not warm:
+                cold = [a for a in peers if a.size < GIANT and len(self.stats(a).rows) < 32
+                        and not self._measured_tail(a)]
+                if t.size < self.tail and not cohort.frozen and self._probe_room():
+                    probe = len(cohort.rows) < PROBE_ROWS
+                    if probe and sum(len(self.stats(a).rows) < PROBE_ROWS for a in cold) >= PROBE_WIDTH:
+                        return False
+                elif len(cold) >= 2 or any(a.cohort == t.cohort for a in cold):
                     return False
-            elif len(cold) >= 2 or any(a.cohort == t.cohort for a in cold):
-                return False
-        if self.tail <= t.size < GIANT:
-            if not warm and sum(a.size >= self.tail for a in peers) >= 2:
-                return False
-            if warm and now - self.last_tail < 30:
-                return False
+            if self._tail(t):
+                # Measured peers spend their upper in fits_io, not a pilot slot.
+                risky = [a for a in peers if a.size >= self.tail and not self._measured_tail(a)]
+                if (not warm or cohort.frozen) and (
+                    len(risky) >= 2 or any(a.cohort == t.cohort for a in risky)
+                ):
+                    return False
+                if warm and now - self.last_tail < 30:
+                    return False
         return self.fits_io(io_budget, [*active, (t, 0, 0, 0)], now, full_wave=probe)
 
     def fits_io(self, io_budget, active, now, *, full_wave=False):
@@ -278,7 +304,9 @@ class Policy:
                 s.limit >= 96 * G and a.size < min(GIANT, self.tail)
                 and len(self.stats(a).rows) < PROBE_ROWS
             )
-            price = max(p if quantile and not (full_wave or blind) else h, peak, a.high)
+            # Tail peaks may be correlated. Reserve *every* tail upper, also
+            # when a later admission is for IO or an ordinary partition.
+            price = max(p if quantile and not (full_wave or blind or self._tail(a)) else h, peak, a.high)
             if a.heavy:
                 price = max(price, h, (5 * a.high + 3) // 4)
             total += price

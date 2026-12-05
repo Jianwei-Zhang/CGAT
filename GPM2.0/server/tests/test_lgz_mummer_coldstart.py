@@ -16,7 +16,7 @@ from unittest.mock import MagicMock, patch
 
 from server.tools.lgz_core import job_headroom as meter
 from server.tools.lgz_core.mummer_controller import Controller
-from server.tools.lgz_core.mummer_policy import G, GIANT, Policy, Task
+from server.tools.lgz_core.mummer_policy import G, GIANT, TAIL_PROBE_ROWS, Policy, Task
 from server.tools.lgz_core.repair_mummer import MemoryGate
 
 
@@ -143,6 +143,112 @@ class Admission(unittest.TestCase):
         p.tick(p.sample._replace(at=4, own=112 * G), [], True)
         self.assertTrue(p.braked)
         self.assertFalse(p.fits(t, [], 4))
+
+
+class MeasuredTailAdmission(unittest.TestCase):
+    cutoff = 12 << 20  # deliberately bisects the 8..16 MiB band
+
+    def tail(self, i, query="2D"):
+        return task(i, self.cutoff, query)
+
+    def test_96_light_tails_calibrate_then_fill_width_without_stagger(self):
+        for cls in (meter.FastSample, meter.JobProcSample, meter.AdmissionSample):
+            with self.subTest(contract=cls.__name__):
+                s = sample(440, cls)
+                p = Policy(s, 88, self.cutoff, 32 * G)
+                tasks = [self.tail(i) for i in range(96)]
+                running = []  # (admission time, task); synthetic 400 s, 2 GiB each
+                launched = done = widest = 0
+                for at in range(0, 16000, 10):
+                    for start, t in running[:]:
+                        if at - start >= 400:
+                            p.stats(t).observe(t.key, t.base, 2 * G)
+                            running.remove((start, t))
+                            done += 1
+                    if done == len(tasks):
+                        break
+                    active = [(t, 2 * G, 2 * G, 2 * G) for _, t in running]
+                    room = s.own - 2 * G * len(active)
+                    p.tick(s._replace(at=at, own=room, bound=room), active, launched < len(tasks))
+                    while launched < len(tasks) and p.fits(tasks[launched], active, at):
+                        active.append(row(tasks[launched]))
+                        running.append((at, tasks[launched]))
+                        p.last_tail = at
+                        launched += 1
+                    if done < TAIL_PROBE_ROWS:
+                        self.assertEqual(len(active), 1)
+                    elif done == TAIL_PROBE_ROWS and at == 400 * TAIL_PROBE_ROWS:
+                        self.assertEqual(len(active), 8)  # same dispatch, not 30 s apart
+                    widest = max(widest, len(active))
+                self.assertEqual(done, 96)
+                self.assertGreater(widest, 12)
+
+    def test_pilots_require_distinct_local_tail_successes_not_ordinary_or_peer_votes(self):
+        p = Policy(sample(440), 88, self.cutoff, 32 * G)
+        t, peer = self.tail(1), self.tail(2, "3D")
+        below = task(3, self.cutoff - 1, "2D")
+        self.assertEqual(below.cohort, t.cohort)
+        for i in range(32):
+            p.stats(below).observe(str(i), below.base, 2 * G)
+        self.assertTrue(p.fits(peer, [row(t)], 0))
+        self.assertFalse(p.fits(self.tail(4, "1D"), [row(t), row(peer)], 0))
+        for i in range(TAIL_PROBE_ROWS):
+            p.stats(peer).observe(str(i), peer.base, 60 * G)
+            p.stats(t).observe("replay", t.base, 2 * G)
+            p.stats(t).observe(str(i), t.base, 0)
+        self.assertFalse(p.fits(self.tail(5), [row(t)], 0))
+        self.assertGreaterEqual(p.prices(t)[0], (p.sample.limit + 2) // 3)
+        for i in range(TAIL_PROBE_ROWS - 1):
+            p.stats(t).observe(str(i), t.base, 2 * G)
+        self.assertEqual(p.prices(t)[0], 60 * G)  # peer high remains a danger floor
+        self.assertTrue(p.fits(self.tail(6, "1D"), [row(t), row(t)], 0))
+
+    def test_heavy_tail_upper_is_reserved_for_every_worker_and_io(self):
+        p = Policy(sample(440), 88, self.cutoff, 32 * G)
+        t = self.tail(0)
+        for i in range(40):  # warm p90 must not erase an early heavy observation
+            p.stats(t).observe(str(i), t.base, (60 if i == 0 else 2) * G)
+        self.assertEqual(p.prices(t), (90 * G, 120 * G))
+        active = []
+        for i in range(3):
+            self.assertTrue(p.fits(self.tail(i), active, 0))
+            active.append(row(self.tail(i)))
+        self.assertFalse(p.fits(self.tail(4), active, 0))
+        io = min(p.sample.bound - p.reserve, p.sample.host - 16 * G) - (16 + 3 * 120) * G
+        self.assertTrue(p.fits_io(io, active, 0))
+        self.assertFalse(p.fits_io(io + 1, active, 0))
+        p.debt = 1
+        self.assertFalse(p.fits_io(io, active, 0))
+        width = p.width
+        spike = 121 * G
+        p.tick(p.sample._replace(at=2), [(t, spike, spike, 0)], True)
+        self.assertTrue(p.stats(t).frozen)
+        self.assertEqual(p.width, width // 2)
+        self.assertFalse(p.fits(self.tail(5), [row(t)], 2))
+
+    def test_unverified_or_lost_room_cannot_use_measured_fast_path(self):
+        for s in (sample(440, meter.ProcSample), sample(440)._replace(own=280 * G),
+                  sample(440)._replace(host=60 * G), sample(440)._replace(bound=80 * G)):
+            p = Policy(sample(440), 88, self.cutoff, 32 * G)
+            t = self.tail(0)
+            for i in range(TAIL_PROBE_ROWS):
+                p.stats(t).observe(str(i), t.base, 2 * G)
+            self.assertTrue(p.fits(self.tail(1), [row(t)], 0))
+            p.sample = s
+            self.assertFalse(p.fits(self.tail(1), [row(t)], 0))
+            self.assertGreaterEqual(p.prices(t)[0], (s.limit + 2) // 3)
+
+    def test_giant_boundary_and_maize_peak_keep_original_floor_and_cap(self):
+        p = Policy(sample(440), 88, self.cutoff, 32 * G)
+        for size in (GIANT, 270_000_000):
+            t = task(0, size)
+            self.assertFalse(p.fits(task(1, size), [row(t)], 0))
+            for i in range(32):
+                p.stats(t).observe(str(i), t.base, 97 * G)
+            price = max((440 * G + 2) // 3, 16 * t.base, (5 * 97 * G + 3) // 4)
+            self.assertEqual(p.prices(t), (price, price))
+            self.assertTrue(p.fits(task(1, size), [row(t)], 0))
+            self.assertFalse(p.fits(task(2, size), [row(t), row(task(1, size))], 0))
 
 
 class FastScan(unittest.TestCase):
@@ -369,7 +475,7 @@ class MultiSchedulerScopeTests(unittest.TestCase):
 
     def test_rmtree_best_effort_survives_transient_enotempty(self):
         import errno
-        from lgz_core import repair_mummer
+        from server.tools.lgz_core import repair_mummer
 
         with tempfile.TemporaryDirectory() as d:
             scratch = Path(d) / "part-0294"

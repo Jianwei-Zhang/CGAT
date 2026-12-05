@@ -134,7 +134,10 @@ class Replay(unittest.TestCase):
             c.observe(str(i), t.base, G if i % 2 else 2 * G)
         self.assertTrue(p.fits(t, [row(t), row(t)], 0))
         p.last_tail = 0
+        self.assertTrue(p.fits(t, [row(t)] * 2, 0))  # verified measured tails need no stagger
+        p.sample = sample(bound=90 * G)  # insufficient verified probe room after reserve
         self.assertFalse(p.fits(t, [row(t)] * 2, 0))
+        p.sample = sample()
         self.assertEqual(c.high, 2 * G)
         young = task(size=t.size, chrom="unseen")
         self.assertFalse(p.stats(young).rows)
