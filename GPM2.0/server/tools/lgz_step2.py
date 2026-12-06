@@ -45,7 +45,7 @@ def main() -> None:
         default=DEFAULT_STEP2_MUMMER_SCOPE,
         help=(
             "Step2 MUMmer scope: full keeps the established path; gap-screen "
-            "screens local gap windows and reruns selected partitions against "
+            "aligns gap windows directly, resolving clipped fenced sources against "
             "the complete Q1 chromosome (default: gap-screen; full preserves the complete alignment scope)"
         ),
     )

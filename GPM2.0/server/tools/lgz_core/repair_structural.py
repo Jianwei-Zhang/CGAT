@@ -316,6 +316,7 @@ def promote_direct_source_overlap_merges(
             primary_left_dataset=left["dataset_name"], primary_left_contig=left["contig_name"], primary_left_orientation=left["orientation"],
             primary_right_dataset=right["dataset_name"], primary_right_contig=right["contig_name"], primary_right_orientation=right["orientation"],
         )
+    reject_window_cuts(candidates)
 
 
 def promote_direct_primary_overlap_merges(gaps, candidates, input_paths, sources, primary_dataset, **kwargs):
@@ -450,6 +451,25 @@ def _step2_anchor_pairs(
 
 
 
+def clipped_window_anchor(row):
+    return row.get('synthetic_edge_left', False) or row.get('synthetic_edge_right', False)
+
+
+def reject_window_cuts(candidates):
+    """Check the final edit, including type5 margin, gap inclusion and promoted overlap."""
+    for candidate in candidates:
+        bounds = candidate.get('_gap_window')
+        if not bounds or candidate.get('reason', '').startswith('source_overlap_not_proven:'):
+            continue
+        start, end, length = bounds
+        if ((start > 1 and candidate['input_start'] <= start) or
+                (end < length and candidate['input_end'] >= end)):
+            reason = 'structural_cut_at_window_edge'
+            features = sorted(set([*candidate['error_features'], reason]))
+            candidate.update(outcome='rejected', eligible=False, reason=reason, repair_reason=reason,
+                             error_features=features, error_features_json=canonical_json(features))
+
+
 def build_correction_candidates(
     gaps: list[dict[str, object]],
     alignments: list[dict[str, object]],
@@ -460,7 +480,7 @@ def build_correction_candidates(
     use_index: bool = False,
     input_paths=None,
     sources=None,
-    input_records=None,
+    input_records=None, defer_window_cuts=False,
 ) -> list[dict[str, object]]:
     """Build Server-native Type1--Type6 CorrectRefill candidates.
 
@@ -499,7 +519,7 @@ def build_correction_candidates(
             source_start, source_end = member_source_interval(member, int(row["ref_min"]), int(row["ref_max"]))
             return equivalent_sequence_context(row, None, member, source_start, source_end,
                                                input_records, sources, context_cache)
-        if not crossing or all(context_only(row) for row in crossing):
+        if not crossing or all(clipped_window_anchor(row) or context_only(row) for row in crossing):
             # Neither a self hit nor its renamed sequence-equivalent copy may
             # hide the two anchors of a genuinely different bridge.
             prototypes.extend(_step2_anchor_pairs(gap_pos, chromosome_alignments, coordinate_index))
@@ -554,6 +574,9 @@ def build_correction_candidates(
                     eligible = False
                     repair_reason = "guide_confirms_existing_sequence_context"
                     feature_names = [*feature_names, "equivalent_sequence_context"]
+            if right is None and clipped_window_anchor(left):
+                eligible, repair_reason = False, 'crossing_cut_at_window_edge'
+                feature_names = [*feature_names, repair_reason]
             payload = {
                 "stage": "step2",
                 "object_id": gap["object_id"],
@@ -626,10 +649,29 @@ def build_correction_candidates(
                     "final_path_segment_id": "",
                 }
             )
+            if right is not None:
+                for row in (left, right):
+                    if (row.get('raw_query_kind') == 'gap_windows' and
+                            row['window_start'] <= gap_pos <= row['window_end']):
+                        candidates[-1]['_gap_window'] = (row['window_start'], row['window_end'], query_length)
+                        break
+    if not defer_window_cuts:
+        reject_window_cuts(candidates)
     unique = {}
     for candidate in candidates:
         unique.setdefault(candidate["candidate_id"], candidate)
     return list(unique.values())
+
+
+def build_structural_pool(gaps, rows, members, repair_mode, *, use_index, input_paths, sources,
+                          input_records, overlap_support):
+    """Same pre-arbitration pool for deciding Rule C and for the final edit."""
+    promote = input_paths is not None and sources is not None
+    pool = build_correction_candidates(gaps, rows, members, repair_mode, use_index=use_index,
+        input_paths=input_paths, sources=sources, input_records=input_records, defer_window_cuts=promote)
+    if promote:
+        promote_direct_source_overlap_merges(gaps, pool, input_paths, sources, support=overlap_support)
+    return pool
 
 
 def reject_ambiguous_reference_anchors(
@@ -1120,3 +1162,34 @@ def apply_corrections(
                 "correction_candidate_id": "",
             }
     return output_paths, output_records, prototypes, gap_origin_by_output
+
+
+def fenced_edge_rows(rows, fences):
+    from .q0_sources import SourceKey
+    return {row['line_number']: (row['partition'], edges) for row in rows
+            if clipped_window_anchor(row) and
+            (edges := fences.get(SourceKey(row['source_dataset'], row['source_contig'])))}
+
+
+def fence_resolution_partitions(candidates, clipped, needed=None):
+    """Every otherwise viable clipped candidate matters, not just an arbitration winner."""
+    from .q0_breakpoints import crosses
+    needed = {} if needed is None else needed
+    for c in candidates:
+        if c['outcome'] != 'candidate':
+            continue
+        witness = clipped.get(c['left_line']) or clipped.get(c['right_line'])
+        if witness is None:
+            continue
+        partition, edges = witness
+        addition = c['source_start'], c['source_end']
+        hull = c.get('anchor_source_interval') or addition
+        if not any(crosses(start-1, end, edges) for start, end in (hull, addition)):
+            needed.setdefault(partition, []).append({
+                'candidate_id': c['candidate_id'], 'object_id': c['object_id'], 'action': c['action'],
+                'dataset': c['source_dataset'], 'contig': c['source_contig'], 'source_hull': list(hull),
+                'addition': list(addition) if c.get('source_consumable') is not False else None,
+                'forbidden_edges': list(edges),
+                'provisional_lines': [int(c[k]) for k in ('left_line', 'right_line') if c.get(k)],
+            })
+    return needed

@@ -659,12 +659,12 @@ print(f'1 10000 | 1 10000 | 10000 10000 | 99.00 | {length} {qlength} | {name} {q
         self.donor_set = {"donor_set_id": "target", "fasta_relpath": "target.fa",
                           "fasta_sha256": hashlib.sha256(self.target.read_bytes()).hexdigest()}
 
-    def run_alignment(self, stage="step1", source="source", threads=2, mummer_scope="full"):
+    def run_alignment(self, stage="step1", source="source", threads=2, mummer_scope="full", **kwargs):
         return engine.cached_mummer_chromosome(
             self.server, stage, "Chr01", source, self.query, [], self.donor_set,
             self.members, self.lengths, self.tools, threads, True,
             target_kind="correction",
-            mummer_scope=mummer_scope,
+            mummer_scope=mummer_scope, **kwargs,
         )
 
     def calls(self):
@@ -750,7 +750,7 @@ print(f'1 10000 | 1 10000 | 10000 10000 | 99.00 | {length} {qlength} | {name} {q
         self.assertEqual(starts(), 14)
         self.assertIn(" -l 11000 ", (changed / "delta_filter.command.txt").read_text())
 
-    def test_step2_gap_screen_reruns_only_candidate_partitions_against_full_query(self):
+    def test_step2_direct_window_preserves_no_hit_block_headers(self):
         self.query = "C" * 600_000 + "N" * 100 + "C" * 600_000
         coords_tool = self.executable("screen-show-coords", '''import sys
 from pathlib import Path
@@ -773,28 +773,24 @@ else:
 ''')
         self.tools["show-coords"] = self.identity(coords_tool)
 
-        result, wrapper_hit, _key = self.run_alignment(
-            stage="step2", source="screened", threads=2, mummer_scope="gap-screen"
-        )
+        rows = []
+        result, hit, _ = self.run_alignment(stage='step2', mummer_scope='gap-screen', parsed_rows=rows)
+        self.assertFalse(hit)
+        self.assertEqual([(r['ref_record'], r['line_number'], r['query_length']) for r in rows],
+                         [('donor-2', 5, len(self.query))])
+        self.assertEqual(rows[0]['query_min'], 595001)
+        entries = json.loads((result/'screen_windows.json').read_text())['partitions']
+        self.assertEqual([(e['line_start'], e['line_end'], e['alignment_count']) for e in entries],
+                         [(1,2,0), (3,5,1), (6,7,0)])
+        self.assertFalse((result/'full_query.fa').exists())
+        before = self.calls()
+        self.assertEqual(len([r for r in before if r[1]=='start']), 3)
+        warm = []
+        self.assertTrue(self.run_alignment(stage='step2', mummer_scope='gap-screen', parsed_rows=warm)[1])
+        self.assertEqual(warm, rows)
+        self.assertEqual(before, self.calls())
 
-        self.assertFalse(wrapper_hit)
-        self.assertEqual([row["ref_record"] for row in self.parsed(result)], ["donor-2"])
-        manifest = json.loads((result / "target_partitions.json").read_text())
-        self.assertEqual(
-            [row["partition"] for row in manifest if row["selected"]],
-            [2],
-        )
-        screen_rows = (result / "screen_partitions.tsv").read_text().splitlines()
-        self.assertEqual(sum("\ttrue\t" in row for row in screen_rows[1:]), 1)
-        self.assertEqual(len([row for row in self.calls() if row[1] == "start"]), 4)
-        reused, wrapper_hit, _key = self.run_alignment(
-            stage="step2", source="screened", threads=2, mummer_scope="gap-screen"
-        )
-        self.assertTrue(wrapper_hit)
-        self.assertEqual(reused, result)
-        self.assertEqual(len([row for row in self.calls() if row[1] == "start"]), 4)
-
-    def test_step1_gap_screen_reruns_only_candidate_partitions_against_full_query(self):
+    def test_step1_direct_window_keeps_both_anchors(self):
         self.query = "C" * 1_200_000 + "N" * 100 + "C" * 1_200_000
         coords_tool = self.executable("step1-screen-show-coords", '''import sys
 from pathlib import Path
@@ -818,43 +814,32 @@ else:
 ''')
         self.tools["show-coords"] = self.identity(coords_tool)
 
-        result, wrapper_hit, _key = self.run_alignment(
-            stage="step1", source="screened-step1", threads=2,
-            mummer_scope="gap-screen",
-        )
+        rows = []
+        directory, hit, _ = self.run_alignment(mummer_scope='gap-screen', parsed_rows=rows)
+        self.assertEqual([r['ref_record'] for r in rows], ['donor-2']*2)
+        self.assertTrue(all(r['raw_query_kind'] == 'gap_windows' for r in rows))
+        self.assertFalse(hit or (directory/'full_query.fa').exists())
+        self.assertEqual(sum(r[1]=='start' for r in self.calls()), 3)
+        before = self.calls()
+        self.assertTrue(self.run_alignment(mummer_scope='gap-screen')[1])
+        self.assertEqual(self.calls(), before)
 
-        self.assertFalse(wrapper_hit)
-        self.assertEqual([row["ref_record"] for row in self.parsed(result)], ["donor-2"])
-        manifest = json.loads((result / "target_partitions.json").read_text())
-        self.assertEqual(
-            [row["partition"] for row in manifest if row["selected"]],
-            [2],
-        )
-        self.assertEqual(len([row for row in self.calls() if row[1] == "start"]), 4)
-
-    def test_mixed_source_plan_is_pinned_across_cache_growth(self):
-        self.query = "C"*1_200_000 + "N"*100 + "C"*1_200_000
+    def test_direct_execution_independent_of_partial_and_complete_full_cache(self):
+        self.query = 'C'*1_200_000 + 'N'*100 + 'C'*1_200_000
+        def direct(label):
+            rows = []
+            directory, _, _ = self.run_alignment(source=label, mummer_scope='gap-screen', parsed_rows=rows)
+            self.assertFalse((directory/'full_query.fa').exists())
+            self.assertEqual([r['raw_query_kind'] for r in rows], ['gap_windows']*3)
+            return rows
+        cold = direct('cold')
         self.run_alignment()
-        raw = self.server / "grt/cache/step12/raw_mummer/v1"
-        entries = sorted(raw.iterdir())
-        for entry in entries[1:]:
-            entry.rename(self.root / entry.name)
-        mixed, hit, _ = self.run_alignment(source="mixed", mummer_scope="gap-screen")
-        rows = engine.read_tsv(mixed / "screen_partitions.tsv")
-        self.assertEqual(sum(r["evidence_origin"]=="full_raw_hit" for r in rows), 1)
-        self.assertEqual(sum(r["query_kind"]=="gap_windows" for r in rows), 2)
-        # The full row near the chromosome start is irrelevant to this gap;
-        # a projected guard-edge screen fragment still nominates its partition.
-        for r in rows:
-            self.assertEqual(r["selected"], "false" if r["query_kind"] == "full_q0" else "true")
-        self.assertEqual(len(list(raw.iterdir())),3)
-        self.assertEqual(self.run_alignment(source="mixed", mummer_scope="gap-screen")[:2], (mixed, True))
-        whole = self.run_alignment(source="other", mummer_scope="gap-screen")[0]
-        self.assertFalse((whole / "screen_partitions.tsv").exists())
-        self.assertEqual(self.run_alignment(source="other", mummer_scope="full")[:2], (whole, True))
-        entries[0].rename(self.root / entries[0].name)
-        with self.assertRaisesRegex(SystemExit, "pinned full"):
-            self.run_alignment(source="mixed", mummer_scope="gap-screen")
+        starts = self.calls()
+        self.assertEqual(cold, direct('all-full-warm'))
+        raw = self.server/'grt/cache/step12/raw_mummer/v1'
+        shutil.rmtree(next(raw.iterdir()))
+        self.assertEqual(cold, direct('partial-full'))
+        self.assertEqual(starts, self.calls())
 
     def test_screen_preserves_one_sided_anchors_that_stop_window_expansion(self):
         gap_pos = 1_000_050
@@ -914,30 +899,171 @@ else:
             self.tools, 2, target_kind="correction", mummer_scope="gap-screen",
         )
 
-    def test_unchanged_q1_with_partial_raw_cache_still_screens(self):
-        self.query = "C" * 20_000 + "N" * 100 + "C" * 20_000
-        self.run_alignment(stage="step1")
-        query_sha = engine.sha256_bytes(engine.fasta_bytes([("Chr01", self.query)]))
-        _target, _payload, _fingerprint, cache_dir, _names = engine.raw_mummer_cache_identity(
-            self.server, [self.records[1]], query_sha, self.tools,
-        )
-        shutil.rmtree(cache_dir)
-        before = len([row for row in self.calls() if row[1] == "start"])
-        with patch.object(engine, "screen_mummer_partitions", return_value=({2}, [], [])) as screen:
-            alignments, _identities, _tasks = self.collect_unchanged_q1()
-        screen.assert_called_once()
-        self.assertEqual([row["ref_record"] for row in alignments], ["donor-2"])
-        self.assertEqual(len([row for row in self.calls() if row[1] == "start"]), before + 1)
-
-    def test_unchanged_q1_with_complete_raw_cache_never_launches_nucmer(self):
-        self.query = "C" * 20_000 + "N" * 100 + "C" * 20_000
-        self.run_alignment(stage="step1")
+    def test_unchanged_q1_still_uses_exact_step2_window_key(self):
+        self.query = 'C'*600_000 + 'N'*100 + 'C'*600_000
+        self.run_alignment(stage='step1')
         before = self.calls()
-        with patch.object(engine, "screen_mummer_partitions") as screen:
-            alignments, _identities, _tasks = self.collect_unchanged_q1()
-        screen.assert_not_called()
-        self.assertEqual([row["ref_record"] for row in alignments], list(self.members))
-        self.assertEqual(self.calls(), before)
+        alignments, _, tasks = self.collect_unchanged_q1()
+        self.assertEqual([row['raw_query_kind'] for row in alignments], ['gap_windows']*3)
+        self.assertEqual(tasks[0]['effective_scope'], 'gap-screen')
+        self.assertEqual(len(self.calls()), len(before)+6)
+
+    def test_fence_resolution_replaces_one_partition_in_both_profiles_and_stages(self):
+        from server.tools.lgz_core.repair_structural import (build_correction_candidates,
+            fence_resolution_partitions, fenced_edge_rows)
+        from server.tools.lgz_core.source_intervals import SourceAuthorization, SourceKey
+
+        self.query = 'C'*30000 + 'N'*100 + 'C'*30000
+        for member in self.members.values():
+            member.update(source_start='1', source_end='1000000', orientation='+')
+        # Part 1 has no bytes, 2 has two clipped collinear anchors, 3 has a
+        # reverse row. Headers cannot serve as alignment ordinals.
+        show = self.executable('project-coords', """import sys
+from pathlib import Path
+ref, query = Path(sys.argv[-1]).read_text().splitlines()
+def fasta(p):
+    lines = Path(p).read_text().splitlines()
+    return lines[0][1:], len(''.join(lines[1:]))
+r, lr = fasta(ref)
+q, lq = fasta(query)
+if r == 'donor-1': raise SystemExit(0)
+print('NUCMER')
+print()
+window = q.startswith('screen_')
+offset = 10000 if window else 0
+pairs = [(20001 if window else 10001, 39990, 10001 if window else 1, 29990),
+         (40101, 60100, 30101, 50100)] if r == 'donor-2' else [(10001,20000,25000,15001)]
+for a,b,c,d in pairs:
+    print(f'{a} {b} | {c-offset} {d-offset} | {b-a+1} {abs(c-d)+1} | 99.00 | {lr} {lq} | {r} {q}')
+""")
+        self.tools['show-coords'] = self.identity(show)
+        member_rows = [dict(row, fasta_record_name=n) for n,row in self.members.items()]
+        key = SourceKey('support','donor-2')
+        gaps = engine.gap_objects('Chr01', 'q0', self.query)
+        root = self.server/'grt/cache/step12'
+        def starts():
+            return sum(r[1]=='start' for r in self.calls()) if self.events.exists() else 0
+        for stage in ('step1','step2'):
+            for name, cut, expected, rejection in [('no-fence',None,[],None),
+                    ('already-crossed',30000,[],'donor_crosses_forbidden_junction'),
+                    ('outside-local',15000,[2],'donor_crosses_forbidden_junction'),
+                    ('outside-full',80000,[2],None)]:
+                fences = {key:[(cut,cut)]} if cut else {SourceKey('different','donor-2'):[(15000,15000)]}
+                def resolve(chr_, rows):
+                    return fence_resolution_partitions(build_correction_candidates(gaps, rows, self.members),
+                                                       fenced_edge_rows(rows, fences))
+                for profile in ('baseline','optimized'):
+                    dest = self.server/f'{stage}-{name}-{profile}'
+                    dest.mkdir()
+                    before = starts()
+                    with patch.object(engine,'screen_geometry',return_value={'screen_test':{'start':10001,'end':50100}}):
+                        rows, ids, tasks = engine.collect_mummer(self.server,dest,'evidence',stage,'qhash',
+                            ['Chr01'],{'Chr01':self.query},[],self.donor_set,member_rows,self.tools,2,
+                            target_kind='correction',mummer_scope='gap-screen',execution_profile=profile,
+                            resolve_fences=resolve, resolution_context=(name,profile))
+                    # Raw numerical keys are shared across stages and profiles.
+                    expected_starts = (3 if name=='no-fence' else 1 if name=='outside-local' else 0
+                                      ) if stage=='step1' and profile=='baseline' else 0
+                    self.assertEqual(starts()-before, expected_starts)
+                    self.assertEqual(tasks[0]['escalated_partitions'],expected)
+                    wrapper = next((dest/'mummer/by_chr').iterdir())
+                    manifest = json.loads((wrapper/'screen_windows.json').read_text())
+                    parts = manifest['partitions']
+                    self.assertEqual([(p['line_start'],p['line_end']) for p in parts], [(1,0),(1,4),(5,7)])
+                    self.assertEqual([p['kind'] for p in parts], ['gap_windows','full' if expected else 'gap_windows','gap_windows'])
+                    block = b''
+                    logs = {name: b'' for name in engine.MUMMER_LOG_NAMES}
+                    for part in parts:
+                        folder = 'raw_mummer' if part['kind']=='full' else 'raw_mummer_screen'
+                        raw = root/folder/'v1'/part['input_key']/'result.coords'
+                        self.assertEqual(part['byte_start0'],len(block))
+                        block += raw.read_bytes()
+                        self.assertEqual(part['byte_end0'],len(block))
+                        for log in logs:
+                            logs[log] += f"# part-{part['partition']:04d}\n".encode()+(raw.parent/log).read_bytes()
+                    for log, content in logs.items():
+                        self.assertEqual((wrapper/log).read_bytes(),content)
+                    public = engine.read_tsv(dest/'mummer/alignments.tsv')
+                    self.assertEqual([r['raw_line'] for r in public], [r['raw_line'] for r in rows])
+                    self.assertEqual([block.splitlines()[int(r['line_number'])-1].decode() for r in public],
+                                     [r['raw_line'] for r in rows])
+                    self.assertEqual((wrapper/'result.coords').read_bytes(),block)
+                    self.assertEqual([r['line_number'] for r in rows],[3,4,7])
+                    self.assertEqual((rows[-1]['query_start'],rows[-1]['query_end'],rows[-1]['orientation']), (25000,15001,'-'))
+                    self.assertTrue(all(r['query_length']==len(self.query) for r in rows))
+                    self.assertEqual((wrapper/'full_query.fa').exists(),bool(expected))
+                    if expected:
+                        self.assertEqual((wrapper/'full_query.fa').read_bytes(),engine.fasta_bytes([('Chr01',self.query)]))
+                        self.assertTrue((root/'raw_mummer_screen/v1'/parts[1]['trigger_key']).is_dir())
+                        self.assertEqual(parts[1]['escalation_reason'],'source_fence_clipped_anchor')
+                    c, = build_correction_candidates(gaps,rows,self.members)
+                    c['interval_edit_kind'] = 'remove'
+                    auth = SourceAuthorization({}, {}, {}, fingerprint='fixture', fences=fences)
+                    frame = auth.frame({'Chr01':[dict(segment_kind='gap',length=len(self.query),evidence_ids=[])]},'D0','q1')
+                    self.assertEqual(frame.try_accept(c),rejection)
+                    for lines, filename in [((3,4),'full_query.fa' if expected else 'query.fa'),((7,''),'query.fa')]:
+                        actual, params = engine.mummer_evidence(ids['Chr01'],dict(zip(('left_line','right_line'),lines)))
+                        projection = params['mummer_window_projection']
+                        self.assertEqual(Path(actual['query_relpath']).name,filename)
+                        self.assertEqual(projection['query_sha256'],engine.sha256_file(wrapper/filename))
+                        self.assertEqual(projection['map_sha256'],engine.sha256_file(wrapper/'screen_windows.json'))
+                    if profile=='baseline':
+                        baseline = rows
+                    else:
+                        self.assertEqual(rows,baseline)
+
+    def test_direct_rejects_malformed_streams_and_tampered_wrapper(self):
+        self.query = 'C'*600000+'N'*100+'C'*600000
+        wrapper, _, _ = self.run_alignment(stage='step2',mummer_scope='gap-screen')
+        path = wrapper/'screen_windows.json'
+        manifest = json.loads(path.read_text())
+        manifest['partitions'][1]['line_start'] -= 1
+        path.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(SystemExit,'invalid MUMmer wrapper'):
+            self.run_alignment(stage='step2',mummer_scope='gap-screen')
+        cp = wrapper/'cache.json'
+        checkpoint = json.loads(cp.read_text())
+        checkpoint['output_hashes'][path.name] = engine.sha256_file(path)
+        cp.write_text(json.dumps(checkpoint))
+        with self.assertRaisesRegex(SystemExit,'projection partition extent'):
+            self.run_alignment(stage='step2',mummer_scope='gap-screen')
+        show = self.executable('bad-newline', "import sys;sys.stdout.write('NUCMER')")
+        self.tools['show-coords'] = self.identity(show)
+        with self.assertRaisesRegex(SystemExit,'unterminated non-final'):
+            self.run_alignment(stage='step2',mummer_scope='gap-screen')
+
+    def test_required_full_failure_never_publishes_window_only_success(self):
+        self.query = 'C'*600000+'N'*100+'C'*600000
+        def require_full(chr_, rows):
+            self.failure.touch()  # fake nucmer now fails for donor-2
+            row = next(r for r in rows if r['partition']==2)
+            return {2: [{'provisional_lines':[row['line_number']]}]}
+        with self.assertRaisesRegex(SystemExit,'injected partition failure'):
+            self.run_alignment(stage='step2',mummer_scope='gap-screen',resolve_fences=require_full,
+                               resolution_context='required-failure')
+        self.assertFalse(list((self.server/'grt/cache/step12/step2/mummer').rglob('cache.json')))
+        self.assertEqual(len(list((self.server/'grt/cache/step12/raw_mummer_screen/v1').iterdir())),3)
+
+    def test_skipped_direct_wrapper_has_no_query_or_partition_work(self):
+        receipt = {}
+        directory, _, _ = engine.cached_mummer_chromosome(self.server, 'step2', 'Chr01', 'qhash', self.query,
+            [], self.donor_set, self.members, self.lengths, self.tools, 1, False, 'correction', 'gap-screen',
+            scope_receipt=receipt)
+        self.assertEqual((directory/'query.fa').read_bytes(), b'')
+        self.assertEqual((directory/'result.coords').read_bytes(), b'')
+        self.assertEqual(json.loads((directory/'screen_windows.json').read_text())['partitions'], [])
+        self.assertEqual(receipt['scope_reason'], 'no_alignment_required')
+        self.assertFalse(self.events.exists())
+
+    def test_whole_window_uses_full_once_in_both_stages(self):
+        self.query = 'C'*20_000 + 'N'*100 + 'C'*20_000
+        for stage in ('step1', 'step2'):
+            receipt = {}
+            directory, _, _ = self.run_alignment(stage=stage, mummer_scope='gap-screen', scope_receipt=receipt)
+            self.assertEqual((receipt['effective_scope'],receipt['scope_reason']), ('full','windows_cover_chromosome'))
+            self.assertFalse((directory/'screen_windows.json').exists())
+            self.assertEqual((directory/'query.fa').read_bytes(), engine.fasta_bytes([('Chr01',self.query)]))
+        self.assertEqual(sum(r[1]=='start' for r in self.calls()), 3)
 
     def test_failure_keeps_completed_partitions_and_cancels_workers(self):
         self.failure.touch()
@@ -1102,8 +1228,8 @@ while not Path({str(self.root)!r}, 'started-' + other).exists():
 
         first, _, _ = run_pair("same-window-first")
         starts = lambda: len([row for row in self.calls() if row[1] == "start"])
-        # One shared screen, plus one full-query alignment for each chromosome.
-        self.assertEqual(starts(), 3)
+        # Identical serialized windows share one numerical entry, never a full rerun.
+        self.assertEqual(starts(), 1)
         screen = next((self.server / "grt/cache/step12/raw_mummer_screen/v1").iterdir())
         (screen / "result.coords").write_text("corrupt\n")
         shutil.rmtree(self.server / "grt/cache/step12/step1")
@@ -1112,7 +1238,7 @@ while not Path({str(self.root)!r}, 'started-' + other).exists():
         self.assertEqual((screen / "result.coords").read_bytes(), b"corrupt\n")
         screen.rename(self.root / "quarantined-screen")
         repaired, _, _ = run_pair("same-window-repaired")
-        self.assertEqual(starts(), 4)
+        self.assertEqual(starts(), 2)
         self.assertEqual(repaired, first)
         checkpoint = json.loads((screen / "cache.json").read_text())
         if hasattr(os, 'wait4'):

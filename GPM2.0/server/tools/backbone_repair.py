@@ -333,7 +333,7 @@ if __name__ == "__main__":
     p.add_argument("--stage", type=int, required=True, choices=(1, 2, 3))
     p.add_argument("--max-fill", type=int, dest="refill_max_length", default=1000000)
     p.add_argument("--step1-mummer-scope", choices=rt.MUMMER_SCOPES, default=rt.DEFAULT_STEP1_MUMMER_SCOPE)
-    p.add_argument("--step2-mummer-scope", default="gap-screen")
+    p.add_argument("--step2-mummer-scope", choices=rt.MUMMER_SCOPES, default=rt.DEFAULT_STEP2_MUMMER_SCOPE)
     args = p.parse_args()
     rt.validate_common_cli_arguments(args)
     repair(args.server_dir, args.stage, args)

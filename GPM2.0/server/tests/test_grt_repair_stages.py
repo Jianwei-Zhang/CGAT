@@ -1030,6 +1030,81 @@ Path(prefix + '.delta').write_text(
             [],
         )
 
+    def test_window_crossing_cut_keeps_witness_and_unblocks_pairs(self):
+        from server.tools.lgz_core.mummer import decode_mummer_line
+        member = dict(member_id='m',dataset_name='support',contig_name='d',orientation='+',source_start='1')
+        gap = dict(chr='C',object_id='gap',start0=999,end0=1099)
+        for start, end, clipped in [(101,2500,True), (1,2500,False), (1,1950,True), (1,3000,False)]:
+            def row(n, a, b, x, y):
+                raw = f'{a} {b} | {x-start+1} {y-start+1} | {b-a+1} {y-x+1} | 99 | 5000 {end-start+1} | d W'
+                return decode_mummer_line(raw,'fixture',n,'step2','C',3000,{'d':member},{'d':5000},
+                                          {'W':dict(start=start,end=end)})
+            crossing = row(1,1,1950,start,1950 if end<3000 else end)
+            left, right = row(2,1,700,200,899), row(3,1501,1800,1100,1399)
+            for indexed in (False,True):
+                candidates = build_correction_candidates([gap],[crossing,left,right],{'d':member},use_index=indexed)
+                self.assertEqual(len(candidates), 2 if clipped else 1)
+                c = candidates[0]
+                if clipped:
+                    self.assertEqual((c['eligible'],c['outcome'],c['reason'],c['repair_reason']),
+                                     (False,'rejected','crossing_cut_at_window_edge','crossing_cut_at_window_edge'))
+                    self.assertIn(c['reason'],c['error_features'])
+                    self.assertTrue(candidates[1]['eligible'])
+                else:
+                    self.assertTrue(c['eligible'])
+
+    def test_window_structural_cuts_check_final_interval_not_supporting_anchor(self):
+        from server.tools.lgz_core.mummer import decode_mummer_line
+        member = dict(member_id='m',dataset_name='support',contig_name='d',orientation='+',source_start='1')
+        gap = dict(chr='C',object_id='gap',start0=999,end0=1099)
+        for edge, expected in [(1199,True),(1200,True),(1201,False),(3000,False)]:
+            def row(n, a, b, x, y):
+                return decode_mummer_line(f'{a} {b} | {x} {y} | {b-a+1} {y-x+1} | 99 | 5000 {edge} | d W',
+                    'fixture',n,'step2','C',3000,{'d':member},{'d':5000},{'W':dict(start=1,end=edge)})
+            # Single-base reference overlap projects to 1100; type5 adds 100.
+            anchors = [row(1,1,900,1,900),row(2,900,900+edge-1100,1100,edge)]
+            c, = build_correction_candidates([gap],anchors,{'d':member})
+            self.assertEqual(c['input_end'],1200)
+            self.assertEqual(c['eligible'],not expected)
+            if expected:
+                self.assertEqual((c['reason'],c['repair_reason']),('structural_cut_at_window_edge',)*2)
+                self.assertIn(c['reason'],c['error_features'])
+        # Test the final gap-cover interval, not just the anchor-derived cut.
+        from server.tools.lgz_core.repair_structural import reject_window_cuts
+        c.update(_gap_window=(1000,2999,3000),input_start=gap['start0']+1)
+        reject_window_cuts([c])
+        self.assertEqual(c['reason'],'structural_cut_at_window_edge')
+
+    def test_source_fence_checks_nonwinning_candidates_and_actual_addition(self):
+        from server.tools.lgz_core.repair_structural import fence_resolution_partitions
+        patch = dict(action='patch', candidate_id='winner', object_id='gap', outcome='candidate',
+                     left_line=1,right_line=2,source_dataset='x',source_contig='a',
+                     source_start=100,source_end=200,anchor_source_interval=(10,299))
+        alternative = dict(patch,candidate_id='alternative',source_contig='b',left_line=3,right_line=4)
+        clipped = {4:(2,[(350,350)])}
+        triggers = fence_resolution_partitions([patch,alternative],clipped)
+        self.assertEqual(list(triggers),[2])
+        self.assertEqual(triggers[2][0]['candidate_id'],'alternative')
+        for c in [dict(alternative,source_end=351),dict(alternative,anchor_source_interval=(10,380)),
+                  dict(alternative,outcome='rejected')]:
+            self.assertFalse(fence_resolution_partitions([c],clipped))
+
+    def test_strict_window_decoder_rejects_stale_domain_or_malformed_columns(self):
+        from server.tools.lgz_core.mummer import decode_mummer_line
+        member = dict(member_id='m',dataset_name='support',contig_name='d')
+        line = '1 10 | 10 1 | 10 10 | 99 | 100 20 | d win'
+        decode = lambda raw: decode_mummer_line(raw,'coords',7,'step1','win',1000,{'d':member},{'d':100},
+                                                 {'win':dict(start=501,end=520)})
+        row = decode(line)
+        self.assertEqual((row['line_number'],row['query_start'],row['query_end'],row['query_length']),
+                         (7,510,501,1000))
+        self.assertEqual(row['raw_line'],line)
+        for bad in [line.replace('100 20','100 1000'),line.replace('d win','wrong win'),
+                    line.replace('d win','d chr'),line.replace('10 1 |','21 1 |'),line+' column',
+                    '[invalid header]', 'NUCMER_invalid',line.replace('99','nan')]:
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                decode(bad)
+
     def test_step2_small_reference_overlap_uses_type5_and_covers_origin_gap(self):
         member = {
             "member_id": "m-d1",
@@ -1161,6 +1236,14 @@ Path(prefix + '.delta').write_text(
             "source_end": len(left_oriented) + 3000, "orientation": "+",
         }
         sources[("guide", "bridge")] = left_oriented + right_oriented[19542:]
+
+        # The original proposed cut is internal, but the independently proven
+        # exact overlap promotes it past the synthetic right end.
+        clipped = {**candidate, '_gap_window': (1, int(gap['end0'])+15000, len(left_oriented)+100+len(right_oriented))}
+        promote_direct_primary_overlap_merges([gap], [clipped], {'Chr05': path}, sources, 'hifiasm')
+        self.assertEqual(clipped['input_end'], int(gap['end0'])+19542)
+        self.assertEqual(clipped['source_overlap_support']['status'],'supported')
+        self.assertEqual((clipped['reason'],clipped['eligible']),('structural_cut_at_window_edge',False))
 
         promote_direct_primary_overlap_merges(
             [gap],
@@ -1802,6 +1885,74 @@ else:
             check=False, capture_output=True, text=True, env=env,
         )
         return step1, step2
+
+    def test_stage_receipts_and_evidence_use_authoritative_partition_query(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from server.tools.lgz_core import repair_mummer as mummer
+        from server.tools.lgz_core.step1_engine import execute_step1
+        from server.tools.lgz_core.step2_engine import execute_step2
+        from server.tools.lgz_core.source_intervals import SourceAuthorization, SourceKey
+        # Shrink only test-window geometry. The frozen synthetic chromosomes
+        # are ~36 kb; the production margins are covered by separate tests.
+        for mode in ('direct', 'patch_fence', 'fixer_fence'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                server = self.make_server(root)
+                tools = self.make_tools(root)
+                args = SimpleNamespace(server_dir=server, threads=1, repair_mode='aggressive',
+                    refill_max_length=1000000, step1_mummer_scope='gap-screen', step2_mummer_scope='gap-screen',
+                    execution_profile='optimized', **{k:str(v) for k,v in tools.items()})
+                if mode != 'direct':
+                    show = tools['show_coords']
+                    source = show.read_text().replace("if stage == 'step1':", 'if True:')
+                    if mode == 'fixer_fence':
+                        # Patch order fails, but this independent type5 pair can
+                        # guide a removal. It too must be resolved before use.
+                        source = source.replace('10201 20200 |','9995 19994 |')
+                    show.write_text(source)
+                original = SourceAuthorization.load
+                def authority(*a, **kw):
+                    auth = original(*a, **kw)
+                    if mode != 'direct':
+                        auth.fences = {SourceKey('support','s_unplaced'): [(31000,31000)]}
+                    return auth
+                with patch.dict(os.environ, FAKE_GRT_MINIMAP_LOG=str(root/'minimap.log'),
+                                FAKE_GRT_MUMMER_LOG=str(root/'mummer.log')), \
+                     patch.object(mummer,'STEP1_SCREEN_GUARD_BP',0), \
+                     patch.object(mummer,'PATCH_MAX_ANCHOR_DISTANCE',10000), \
+                     patch.object(mummer,'CORRECTION_SEARCH_RANGE',0), \
+                     patch.object(SourceAuthorization,'load',side_effect=authority):
+                    first = execute_step1(args)
+                    second = execute_step2(args)
+                for stage, result in [('step1',first),('step2',second)]:
+                    by_chr = {t['chr']:t for t in result['mummer_scope_receipts']}
+                    active = by_chr['Chr01']
+                    self.assertEqual(by_chr['Chr02']['scope_reason'],'no_alignment_required')
+                    self.assertEqual(active['effective_scope'],'gap-screen')
+                    self.assertEqual(active['escalated_partitions'], [] if mode=='direct' else [1])
+                    evidence = [e for e in result['evidence_rows'] if e['coordinate_system']=='mummer_1_based_closed']
+                    self.assertTrue(evidence)
+                    if mode=='fixer_fence' and stage=='step1':
+                        self.assertIn('patchrepair_structural_fixer',{e['evidence_type'] for e in evidence})
+                    for e in evidence:
+                        binding = json.loads(e['parameters_json'])['mummer_window_projection']
+                        self.assertEqual(binding['raw_query_kind'],'gap_windows' if mode=='direct' else 'full')
+                        self.assertEqual(binding['query_relpath'], e['query_artifact_relpath'])
+                        self.assertEqual(binding['map_sha256'],mummer.sha256_file(server/binding['map_relpath']))
+                        self.assertEqual(e['query_sha256'],mummer.sha256_file(server/binding['query_relpath']))
+                        self.assertEqual(e['target_chr'],'Chr01')
+                        from functools import partial
+                        from server.tools.lgz_core.contract.validator import validate_mummer_projection
+                        from server.tools.lgz_core.contract.artifacts import validate_artifact
+                        from server.tools.lgz_core.contract.errors import ContractError
+                        validate = partial(validate_mummer_projection, server, e, mummer_maps={},
+                                           cached_validate_artifact=partial(validate_artifact,server))
+                        validate({'mummer_window_projection':binding})
+                        for bad in [{}, {'mummer_window_projection':dict(binding,map_sha256='0'*64)},
+                                    {'mummer_window_projection':dict(binding,lines=[0])}]:
+                            with self.assertRaises(ContractError):
+                                validate(bad)
 
     def test_independent_step1_then_step2_leave_stage_specific_checkpoints(self):
         with tempfile.TemporaryDirectory() as temporary_dir:

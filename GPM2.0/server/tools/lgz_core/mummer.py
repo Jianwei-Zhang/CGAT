@@ -187,78 +187,91 @@ def run_logged(
         )
     return peak
 
-def parse_mummer_coords(
-    path: Path,
-    stage: str,
-    chromosome: str,
-    chromosome_length: int,
-    members_by_record: dict[str, dict[str, str]],
-    donor_lengths: dict[str, int],
-) -> list[dict[str, object]]:
-    rows: list[dict[str, object]] = []
+def decode_mummer_line(raw, path, line_number, stage, chromosome, chromosome_length,
+                       members_by_record, donor_lengths, windows=None):
+    line = raw.rstrip("\r\n")
+    stripped = line.strip()
+    if (
+        not stripped
+        or (stripped.startswith("/") and any(tag.startswith("/") for tag in stripped.split()[1:]))
+        or stripped == "NUCMER"
+        or " ".join(stripped.split()) == "[S1] [E1] | [S2] [E2] | [LEN 1] [LEN 2] | [% IDY] | [LEN R] [LEN Q] | [TAGS]"
+        or set(stripped) == {"="}
+    ):
+        return None
+    fields = [value for value in stripped.split() if value != "|"]
+    if len(fields) != 11:
+        fail(f"invalid MUMmer coords row at {path}:{line_number}")
+    try:
+        ref_start, ref_end, query_start, query_end = map(int, fields[:4])
+        ref_aligned, query_aligned = map(int, fields[4:6])
+        identity = float(fields[6])
+        ref_length, query_length = map(int, fields[7:9])
+    except ValueError:
+        fail(f"non-numeric MUMmer coords row at {path}:{line_number}")
+    ref_record, query_record = fields[-2:]
+    if ref_record not in members_by_record:
+        fail(f"MUMmer coords references unknown D0 member at {path}:{line_number}")
+    window = windows.get(query_record) if windows is not None else None
+    if (windows is not None and window is None) or (windows is None and query_record != chromosome):
+        fail(f"MUMmer coords query is not {chromosome} at {path}:{line_number}")
+    if ref_length != donor_lengths[ref_record] or query_length != (window["end"] - window["start"] + 1 if window else chromosome_length):
+        fail(f"MUMmer coords length columns disagree with FASTA at {path}:{line_number}")
+    if not (
+        1 <= min(ref_start, ref_end) <= max(ref_start, ref_end) <= ref_length
+        and 1 <= min(query_start, query_end) <= max(query_start, query_end) <= query_length
+        and ref_aligned >= 1
+        and query_aligned >= 1
+        and 0 <= identity <= 100
+    ):
+        fail(f"MUMmer coords has invalid coordinates at {path}:{line_number}")
+    member = members_by_record[ref_record]
+    orientation = "+" if (ref_end - ref_start) * (query_end - query_start) >= 0 else "-"
+    start, end = (window['start'], window['end']) if window else (1, chromosome_length)
+    query_start += start - 1
+    query_end += start - 1
+    return {
+        "stage": stage,
+        "chr": chromosome,
+        "line_number": line_number,
+        "member_id": member["member_id"],
+        "source_dataset": member["dataset_name"],
+        "source_contig": member["contig_name"],
+        "ref_record": ref_record,
+        "ref_start": ref_start,
+        "ref_end": ref_end,
+        "ref_min": min(ref_start, ref_end),
+        "ref_max": max(ref_start, ref_end),
+        "query_start": query_start,
+        "query_end": query_end,
+        "query_min": min(query_start, query_end),
+        "query_max": max(query_start, query_end),
+        "orientation": orientation,
+        "identity": identity / 100.0,
+        "ref_aligned": ref_aligned,
+        "query_aligned": query_aligned,
+        "ref_length": ref_length,
+        "query_length": chromosome_length,
+        "raw_query_kind": "gap_windows" if window else "full",
+        "window_name": query_record if window else "", "window_start": start, "window_end": end,
+        "synthetic_edge_left": start > 1 and min(query_start, query_end) <= start,
+        "synthetic_edge_right": end < chromosome_length and max(query_start, query_end) >= end,
+        "raw_line": line,
+    }
+
+
+def iter_mummer_coords(path, stage, chromosome, chromosome_length, members_by_record, donor_lengths, windows=None):
     with path.open(encoding="utf-8") as handle:
-        for line_number, raw in enumerate(handle, start=1):
-            line = raw.rstrip("\n")
-            stripped = line.strip()
-            if (
-                not stripped
-                or stripped.startswith("/")
-                or stripped.startswith("NUCMER")
-                or stripped.startswith("[")
-                or stripped.startswith("=")
-            ):
-                continue
-            fields = [value for value in stripped.split() if value != "|"]
-            if len(fields) < 11:
-                fail(f"invalid MUMmer coords row at {path}:{line_number}")
-            try:
-                ref_start, ref_end, query_start, query_end = map(int, fields[:4])
-                ref_aligned, query_aligned = map(int, fields[4:6])
-                identity = float(fields[6])
-                ref_length, query_length = map(int, fields[7:9])
-            except ValueError:
-                fail(f"non-numeric MUMmer coords row at {path}:{line_number}")
-            ref_record, query_record = fields[-2:]
-            if ref_record not in members_by_record:
-                fail(f"MUMmer coords references unknown D0 member at {path}:{line_number}")
-            if query_record != chromosome:
-                fail(f"MUMmer coords query is not {chromosome} at {path}:{line_number}")
-            if ref_length != donor_lengths[ref_record] or query_length != chromosome_length:
-                fail(f"MUMmer coords length columns disagree with FASTA at {path}:{line_number}")
-            if not (
-                1 <= min(ref_start, ref_end) <= max(ref_start, ref_end) <= ref_length
-                and 1 <= min(query_start, query_end) <= max(query_start, query_end) <= query_length
-                and ref_aligned >= 1
-                and query_aligned >= 1
-                and 0 <= identity <= 100
-            ):
-                fail(f"MUMmer coords has invalid coordinates at {path}:{line_number}")
-            member = members_by_record[ref_record]
-            orientation = "+" if (ref_end - ref_start) * (query_end - query_start) >= 0 else "-"
-            rows.append(
-                {
-                    "stage": stage,
-                    "chr": chromosome,
-                    "line_number": line_number,
-                    "member_id": member["member_id"],
-                    "source_dataset": member["dataset_name"],
-                    "source_contig": member["contig_name"],
-                    "ref_record": ref_record,
-                    "ref_start": ref_start,
-                    "ref_end": ref_end,
-                    "ref_min": min(ref_start, ref_end),
-                    "ref_max": max(ref_start, ref_end),
-                    "query_start": query_start,
-                    "query_end": query_end,
-                    "query_min": min(query_start, query_end),
-                    "query_max": max(query_start, query_end),
-                    "orientation": orientation,
-                    "identity": identity / 100.0,
-                    "ref_aligned": ref_aligned,
-                    "query_aligned": query_aligned,
-                    "ref_length": ref_length,
-                    "query_length": query_length,
-                    "raw_line": line,
-                }
-            )
-    return rows
+        for number, raw in enumerate(handle, 1):
+            row = decode_mummer_line(raw, path, number, stage, chromosome, chromosome_length,
+                                     members_by_record, donor_lengths, windows)
+            if row is not None:
+                yield row
+
+
+def parse_mummer_window_coords(path, stage, chromosome, chromosome_length, members_by_record, donor_lengths, windows):
+    return list(iter_mummer_coords(path, stage, chromosome, chromosome_length, members_by_record, donor_lengths, windows))
+
+
+def parse_mummer_coords(path, stage, chromosome, chromosome_length, members_by_record, donor_lengths):
+    return parse_mummer_window_coords(path, stage, chromosome, chromosome_length, members_by_record, donor_lengths, None)

@@ -47,7 +47,13 @@ def repair_engine_sha256(core_root: Path | None = None) -> str:
         for path in files
     }).encode("utf-8"))
 
-ENGINE_VERSION = 15
+ENGINE_VERSION = 16
+WINDOW_POLICY = {"projection": "grt_mummer_window_projection_v1",
+                 "crossing": "reject_synthetic_edge_before_pair_search",
+                 "structural_cut": "reject_after_overlap_promotion",
+                 "source_fence": "replace_clipped_viable_partition_with_full"}
+SCOPE_FIELDS = ("requested_scope", "effective_scope", "scope_reason", "window_count",
+                "window_bp", "chromosome_bp", "escalated_partitions")
 MUMMER_MIN_CLUSTER = 1_000
 MUMMER_MIN_MATCH = 100
 MUMMER_MIN_ALIGNMENT = 10_000

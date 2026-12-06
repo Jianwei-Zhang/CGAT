@@ -16,7 +16,7 @@ from .structural_support import OverlapSupport, ReferenceSupport, POLICY as SOUR
 from .refill_batch import RefillBatchAlignment
 from .stage_cache import materialize_chromosome_alignment, plan_chromosome_alignment
 from .repair_mummer import (
-    collect_mummer,
+    collect_mummer, mummer_evidence,
     lgz_mummer_parameters,
 )
 from .repair_runtime import (
@@ -25,7 +25,7 @@ from .repair_runtime import (
 )
 from .repair_structural import (
     apply_corrections,
-    build_correction_candidates,
+    build_correction_candidates, build_structural_pool, fenced_edge_rows, fence_resolution_partitions,
     correction_usage_rows,
     promote_direct_source_overlap_merges,
 )
@@ -837,6 +837,7 @@ def run_step2(
         "tools": {name: command_identity(value) for name, value in {**tools, "minimap2": minimap}.items()},
         "mummer_parameters": lgz_mummer_parameters(threads),
         "mummer_scope": mummer_scope,
+        "window_policy": WINDOW_POLICY if mummer_scope == "gap-screen" else None,
         "execution_profile": execution_profile,
         "execution_helper_sha256": EXECUTION_HELPER_SHA256 if execution_profile == "optimized" else None,
         "correction_parameters": {
@@ -883,7 +884,33 @@ def run_step2(
     q_output_temporary = workspace_join(server_dir, f"grt/q/.q2.fa.tmp.{os.getpid()}")
     try:
         donor_records = {r["fasta_record_name"]: sources[r["dataset_name"], r["contig_name"]] for r in donor_members}
-        alignments, mummer_identities, _tasks = collect_mummer(
+        members_by_record = {row["fasta_record_name"]: row for row in donor_members}
+        fragment_rows = [
+            row
+            for row in read_tsv(
+                workspace_join(server_dir, "metadata/grt_donor_fragments.tsv"),
+                DONOR_FRAGMENT_FIELDS,
+            )
+            if row["donor_set_id"] == donor_set["donor_set_id"]
+        ]
+        def overlap_support():
+            return OverlapSupport(sources, ReferenceSupport(authorization.reference_placements,
+                                  authority=authorization.fingerprint, fences=authorization.fences))
+
+        def resolve_fences(chromosome, rows):
+            clipped = fenced_edge_rows(rows, authorization.fences)
+            if not clipped:
+                return set()
+            gaps = gap_objects(chromosome, "q1", input_records[chromosome])
+            structural = build_structural_pool(gaps, rows, members_by_record, repair_mode,
+                input_paths=input_paths, sources=sources, input_records=input_records,
+                use_index=execution_profile == 'optimized', overlap_support=overlap_support())
+            reject_candidates_spanning_other_gaps(structural, gaps)
+            annotate_candidate_fragments(structural, donor_members, fragment_rows)
+            needed = fence_resolution_partitions(structural, clipped)
+            return needed
+
+        alignments, mummer_identities, mummer_tasks = collect_mummer(
             server_dir,
             temporary,
             artifact_relpath,
@@ -896,36 +923,15 @@ def run_step2(
             donor_members,
             tools,
             threads,
-            loaded_target_records=donor_records,
+            loaded_target_records=donor_records, resolve_fences=resolve_fences if authorization.fences else None,
+            resolution_context=fingerprint if authorization.fences else None,
             mummer_scope=mummer_scope,
             execution_profile=execution_profile,
         )
-        members_by_record = {row["fasta_record_name"]: row for row in donor_members}
-        fragment_rows = [
-            row
-            for row in read_tsv(
-                workspace_join(server_dir, "metadata/grt_donor_fragments.tsv"),
-                DONOR_FRAGMENT_FIELDS,
-            )
-            if row["donor_set_id"] == donor_set["donor_set_id"]
-        ]
         gaps = [gap for chromosome in chromosome_order for gap in gap_objects(chromosome, "q1", input_records[chromosome])]
-        correction_candidates = build_correction_candidates(
-            gaps,
-            alignments,
-            members_by_record,
-            repair_mode=repair_mode,
-            structural_target="ordinary_donor",
-            use_index=execution_profile == "optimized",
-            input_paths=input_paths, sources=sources, input_records=input_records,
-        )
-        promote_direct_source_overlap_merges(
-            gaps,
-            correction_candidates,
-            input_paths,
-            sources,
-            support=OverlapSupport(sources, ReferenceSupport(authorization.reference_placements, authority=authorization.fingerprint, fences=authorization.fences)),
-        )
+        correction_candidates = build_structural_pool(gaps, alignments, members_by_record, repair_mode,
+            use_index=execution_profile == 'optimized', input_paths=input_paths, sources=sources,
+            input_records=input_records, overlap_support=overlap_support())
         reject_candidates_spanning_other_gaps(correction_candidates, gaps)
         annotate_candidate_fragments(
             correction_candidates, donor_members, fragment_rows
@@ -944,7 +950,7 @@ def run_step2(
             evidence_id = stable_id("ev-step2-correction", candidate["candidate_id"], 22)
             candidate["evidence_id"] = evidence_id
             candidate["evidence_ids"] = [evidence_id]
-            identity = mummer_identities[str(candidate["chr"])]
+            identity, projection = mummer_evidence(mummer_identities[str(candidate["chr"])], candidate)
             correction_evidence.append(evidence_row(
                     evidence_id=evidence_id,
                     stage="step2",
@@ -963,7 +969,7 @@ def run_step2(
                     preset="nucmer-maxmatch-c1000-l100;delta-filter-l10000;show-coords-r-l",
                     parameters={
                         **lgz_mummer_parameters(threads),
-                        **fingerprint_payload["correction_parameters"],
+                        **fingerprint_payload["correction_parameters"], **projection,
                         "source_structural_support": candidate.get("source_structural_support"),
                         "source_overlap_support": candidate.get("source_overlap_support"),
                         "classification": {
@@ -1419,6 +1425,8 @@ def run_step2(
             "classification_rows": classification_rows,
             "accepted_intervals": accepted_intervals,
         }
+        if mummer_scope == "gap-screen":
+            result["mummer_scope_receipts"] = [{k: t[k] for k in ("chr", *SCOPE_FIELDS, "cache_key")} for t in mummer_tasks]
         (temporary / "result.json").write_text(
             json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",

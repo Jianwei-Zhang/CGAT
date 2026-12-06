@@ -18,7 +18,9 @@ except ModuleNotFoundError:  # Imported through server.tools.
 from .repair_common import *
 from . import raw_cache, job_headroom, mummer_rss, mummer_attempt, mummer_controller
 from contextlib import ExitStack, contextmanager
-from .mummer import active_group_observer
+from .mummer import active_group_observer, decode_mummer_line, iter_mummer_coords, parse_mummer_window_coords
+import hashlib
+import errno
 from threading import Condition, Timer
 from queue import Queue
 from concurrent.futures import FIRST_COMPLETED, Future, wait
@@ -269,70 +271,11 @@ def parse_mummer_screen_coords(
     members_by_record: dict[str, dict[str, str]],
     donor_lengths: dict[str, int],
 ) -> list[dict[str, object]]:
-    """Parse window-query coords and project them into whole-Q1 coordinates."""
-    rows: list[dict[str, object]] = []
-    with path.open(encoding="utf-8") as handle:
-        for line_number, raw in enumerate(handle, start=1):
-            line = raw.rstrip("\n")
-            stripped = line.strip()
-            if (
-                not stripped
-                or stripped.startswith("/")
-                or stripped.startswith("NUCMER")
-                or stripped.startswith("[")
-                or stripped.startswith("=")
-            ):
-                continue
-            fields = [value for value in stripped.split() if value != "|"]
-            if len(fields) < 11:
-                fail(f"invalid MUMmer screen coords row at {path}:{line_number}")
-            try:
-                ref_start, ref_end, query_start, query_end = map(int, fields[:4])
-                ref_aligned, query_aligned = map(int, fields[4:6])
-                identity = float(fields[6])
-                ref_length, query_length = map(int, fields[7:9])
-            except ValueError:
-                fail(f"non-numeric MUMmer screen coords row at {path}:{line_number}")
-            ref_record, query_record = fields[-2:]
-            if ref_record not in members_by_record:
-                fail(f"MUMmer screen references unknown D0 member at {path}:{line_number}")
-            if query_record not in windows:
-                fail(f"MUMmer screen references unknown query window at {path}:{line_number}")
-            window = windows[query_record]
-            expected_query_length = int(window["end"]) - int(window["start"]) + 1
-            if ref_length != donor_lengths[ref_record] or query_length != expected_query_length:
-                fail(f"MUMmer screen length columns disagree with FASTA at {path}:{line_number}")
-            if not (
-                1 <= min(ref_start, ref_end) <= max(ref_start, ref_end) <= ref_length
-                and 1 <= min(query_start, query_end) <= max(query_start, query_end) <= query_length
-                and ref_aligned >= 1
-                and query_aligned >= 1
-                and 0 <= identity <= 100
-            ):
-                fail(f"MUMmer screen has invalid coordinates at {path}:{line_number}")
-            offset = int(window["start"]) - 1
-            query_start += offset
-            query_end += offset
-            rows.append(
-                {
-                    "line_number": line_number,
-                    "ref_record": ref_record,
-                    "ref_start": ref_start,
-                    "ref_end": ref_end,
-                    "ref_min": min(ref_start, ref_end),
-                    "ref_max": max(ref_start, ref_end),
-                    "query_start": query_start,
-                    "query_end": query_end,
-                    "query_min": min(query_start, query_end),
-                    "query_max": max(query_start, query_end),
-                    "identity": identity / 100.0,
-                    "ref_aligned": ref_aligned,
-                    "query_aligned": query_aligned,
-                    "raw_line": line,
-                }
-            )
-    return rows
-
+    # The prewarmer only validates a numerical key; it has no chromosome authority.
+    members = {name: {"member_id": "", "dataset_name": "", "contig_name": "", **member}
+               for name, member in members_by_record.items()}
+    return parse_mummer_window_coords(path, "", "", max((w["end"] for w in windows.values()), default=0),
+                                      members, donor_lengths, windows)
 
 
 def step2_screen_partition_relevant(
@@ -923,6 +866,19 @@ def valid_mummer_cache(directory: Path, fingerprint: str, names: list[str]) -> b
 
 
 
+def raw_recipe(query_sha256, target_sha256, tools, *, screen):
+    payload = {
+        "raw_alignment_version": 1,
+        "query_sha256": query_sha256,
+        "target_sha256": target_sha256,
+        "tools": {name: command_identity(value) for name, value in tools.items()},
+        "parameters": lgz_mummer_parameters(1),
+    }
+    if screen:
+        payload["screen_version"] = 1
+    return payload
+
+
 def raw_mummer_cache_identity(
     server_dir: Path,
     partition: list[tuple[str, str]],
@@ -934,15 +890,7 @@ def raw_mummer_cache_identity(
     """Numerical identity; a screen version never aliases a full-query key."""
     target_payload = None if prepared_input is not None else fasta_bytes(partition)
     target_sha256 = prepared_input.sha256 if prepared_input is not None else sha256_bytes(target_payload)
-    payload = {
-        "raw_alignment_version": 1,
-        "query_sha256": query_sha256,
-        "target_sha256": target_sha256,
-        "tools": {name: command_identity(value) for name, value in tools.items()},
-        "parameters": lgz_mummer_parameters(1),
-    }
-    if screen:
-        payload["screen_version"] = 1
+    payload = raw_recipe(query_sha256, target_sha256, tools, screen=screen)
     namespace = "raw_mummer_screen" if screen else "raw_mummer"
     fingerprint = json_hash(payload)
     cache_dir = workspace_join(server_dir, f"grt/cache/step12/{namespace}/v1", fingerprint)
@@ -1065,7 +1013,7 @@ def cached_mummer_partition(
     tools: dict[str, dict[str, str]], cancel_event: Event,
     prepared_input: PreparedMummerInput | None = None,
     execution: MummerExecution | None = None,
-    *, require_hit=False,
+    *, query_filename="query.fa",
 ) -> tuple[Path, bool, float]:
     """Cache numerical alignments independently of repair stage/provenance."""
     started = time.monotonic()
@@ -1086,8 +1034,6 @@ def cached_mummer_partition(
             elapsed = time.monotonic() - started
             print(f"LGZ {stage} MUMmer {chromosome} {index}/{total}: CACHE_HIT ({elapsed:.2f}s)", flush=True)
             return hit, True, elapsed
-        if require_hit:
-            fail(f"pinned full raw entry unavailable: {fingerprint}")
         work = mummer_attempt.scratch(temporary, label)
         target_path = prepared_input.path if prepared_input is not None else work / "target.fa"
         if prepared_input is None:
@@ -1104,7 +1050,7 @@ def cached_mummer_partition(
             ("nucmer", [tools["nucmer"]["resolved"], "--maxmatch", "-c", str(nucmer_parameters["min_cluster"]),
                         "-l", str(nucmer_parameters["min_match"]),
                         f"--batch={nucmer_parameters['batch']}", "-t", str(nucmer_parameters["threads"]),
-                        "-p", str(work / "result"), str(target_path), str(temporary / "query.fa")], None),
+                        "-p", str(work / "result"), str(target_path), str(temporary / query_filename)], None),
             ("delta_filter", [tools["delta-filter"]["resolved"], "-l",
                               str(payload["parameters"]["delta_filter"]["min_alignment"]), str(delta)], filtered),
             ("show_coords", [tools["show-coords"]["resolved"], "-r", "-l", str(filtered)], coords),
@@ -1166,8 +1112,9 @@ def cached_mummer_screen_partition(
     cancel_event: Event,
     prepared_input: PreparedMummerInput | None = None,
     execution: MummerExecution | None = None,
-) -> tuple[Path, bool, float, list[dict[str, object]], bool]:
-    """Cache a local-window screen used only to select exact full-Q1 reruns."""
+    *, count_for_chromosome_length=None,
+) -> tuple[Path, bool, float, list[dict[str, object]] | int, bool]:
+    """Publish or reuse the immutable window-domain numerical result."""
     started = time.monotonic()
     label = f"part-{index:04d}"
     target_payload, payload, fingerprint, primary, names = raw_mummer_cache_identity(
@@ -1176,6 +1123,9 @@ def cached_mummer_screen_partition(
     cache_dir = locations[0]
     members_by_record = partition_members(partition, index, execution, members_by_record)
     def parse(path):
+        if count_for_chromosome_length is not None:
+            return sum(1 for _ in iter_mummer_coords(path, stage, chromosome, count_for_chromosome_length,
+                       members_by_record, donor_lengths, windows))
         return parse_mummer_screen_coords(path, windows, members_by_record, donor_lengths)
     with _attempt_key(execution, cache_dir):
         if cancel_event.is_set():
@@ -1259,7 +1209,7 @@ def cached_mummer_screen_partition(
                 f"partitioned MUMmer screen did not create filtered coordinates for "
                 f"{stage}:{chromosome}:{label}"
             )
-        rows = parse_mummer_screen_coords(coords, windows, members_by_record, donor_lengths)
+        rows = parse(coords)
         if execution and execution.gate:
             query_bp = sum(w['end'] - w['start'] + 1 for w in windows.values())
             execution.gate.observe(execution.gate.sizes[index - 1], query_bp, max((v or 0 for v in peaks.values()), default=0))
@@ -1286,7 +1236,7 @@ def cached_mummer_screen_partition(
             if path == cache_dir:
                 # The staged copy has the hashes of the context-validated private
                 # result. On a race, only the actual winner's rows may escape.
-                rows.clear()
+                rows = None
                 rows = parse(path / "result.coords")
 
         try:
@@ -1304,174 +1254,142 @@ def cached_mummer_screen_partition(
 
 
 
-SCREEN_FIELDS = ["partition", "selected", "alignment_count", "cache_hit", "elapsed_seconds",
-                 "evidence_origin", "input_key", "query_kind", "publication_race", "coords_bytes", "source_root"]
+def wrapped_fasta_sha256(records):
+    """Hash exactly the bytes write_fasta submits, without a second chromosome-sized buffer."""
+    digest = hashlib.sha256()
+
+    class Sink:
+        def write(self, text):
+            digest.update(text.encode('utf-8'))
+
+    sink = Sink()
+    for name, seq in records:
+        sink.write(f'>{name}\n')
+        write_wrapped_sequence(sink, seq, 0, len(seq))
+    return digest.hexdigest()
 
 
-def pin_source_plan(server, identity, choices, make):
-    """Only the first writer chooses sources; subsequent raw hits cannot change science."""
-    root = workspace_join(server, "grt/cache/step12/step1_screen_plans/v1")
-    path = root / json_hash(identity)
-    if not entry_exists(path):
-        plan = make()
-        root.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=root) as tmp:
-            tmp.write(canonical_json({"entries": plan, "digest": json_hash(plan)}).encode())
-            tmp.flush()
-            os.fsync(tmp.fileno())
-            try:
-                os.link(tmp.name, path)
-            except FileExistsError:
-                pass
+def projection_header(stage, chromosome, source_hash, sequence, windows, query_digest):
+    return {"schema_version": WINDOW_POLICY["projection"], "coordinate_system": "mummer_1_based_closed",
+            "stage": stage, "chr": chromosome,
+            "q_source_sha256": source_hash, "chromosome_length": len(sequence),
+            "q_chromosome_sha256": sha256_bytes(sequence.encode("ascii")),
+            "window_query_sha256": query_digest, "windows": windows,
+            "geometry": {"search_range": PATCH_MAX_ANCHOR_DISTANCE if stage == "step1" else CORRECTION_SEARCH_RANGE,
+                         "guard_bp": STEP1_SCREEN_GUARD_BP if stage == "step1" else MUMMER_MIN_ALIGNMENT}}
+
+
+def parse_projected_wrapper(directory, header, partitions, members, lengths, sequence, tools, inputs=None):
+    """Decode by physical partition extent, never by guessing the query tag."""
+    manifest = json.loads((directory / "screen_windows.json").read_text())
+    if (any(manifest.get(k) != v for k, v in header.items()) or
+            list(manifest['windows']) != list(header['windows']) or
+            sha256_file(directory / 'query.fa') != header['window_query_sha256']):
+        fail(f"invalid MUMmer window projection binding: {directory}")
+    entries = manifest['partitions']
+    if len(entries) != len(partitions):
+        fail("invalid MUMmer projection partition count")
+    full = directory / 'full_query.fa'
+    mixed = any(e['kind'] == 'full' for e in entries)
+    if full.exists() != mixed or manifest['full_query_sha256'] != (
+            wrapped_fasta_sha256([(header['chr'], sequence)]) if mixed else '') or (
+            mixed and sha256_file(full) != manifest['full_query_sha256']):
+        fail("invalid MUMmer full query binding")
+    rows, number, combined = [], 0, hashlib.sha256()
+    path = directory / 'result.coords'
+    with path.open('rb') as stream:
+        for i, (entry, partition) in enumerate(zip(entries, partitions), 1):
+            kind = entry['kind']
+            if (entry['partition'] != i or kind not in ('gap_windows', 'full') or
+                    entry['line_start'] != number+1 or entry['line_end'] < number or entry['byte_start0'] != stream.tell() or
+                    bool(entry['trigger_key']) != (kind == 'full') or
+                    bool(entry['escalation_reason']) != (kind == 'full')):
+                fail("invalid MUMmer projection partition extent or kind")
+            target_digest = inputs[i].sha256 if inputs else wrapped_fasta_sha256(partition)
+            screen_key = json_hash(raw_recipe(header['window_query_sha256'], target_digest, tools, screen=True))
+            if kind == 'full':
+                key = json_hash(raw_recipe(manifest['full_query_sha256'], target_digest, tools, screen=False))
+                proof = entry.get('trigger_evidence')
+                if (entry['trigger_key'] != screen_key or entry['escalation_reason'] != 'source_fence_clipped_anchor' or
+                        not isinstance(proof, dict) or proof.get('key') != screen_key or not proof.get('window_rows') or
+                        not proof.get('candidates') or not re.fullmatch('[0-9a-f]{64}', proof.get('coords_sha256', ''))):
+                    fail('invalid MUMmer escalation provenance')
             else:
-                fd = os.open(root, os.O_DIRECTORY)
-                try:
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
-    if path.is_symlink() or not path.is_file():
-        fail("invalid Step1 source plan")
-    seal = json.loads(path.read_bytes())
-    plan = seal["entries"]
-    if (json_hash(plan) != seal["digest"] or len(plan) != len(choices) or
-            any(entry not in options for entry, options in zip(plan, choices))):
-        fail("invalid Step1 source plan identity")
-    return plan
+                key = screen_key
+            if entry['input_key'] != key:
+                fail('invalid MUMmer authoritative partition key')
+            allowed = {name: members[name] for name, _ in partition}
+            count, digest = 0, hashlib.sha256()
+            while number < entry['line_end']:
+                raw = stream.readline()
+                if not raw or (i < len(entries) and not raw.endswith(b'\n')):
+                    fail("incomplete MUMmer partition line")
+                digest.update(raw)
+                combined.update(raw)
+                number += 1
+                row = decode_mummer_line(raw.decode('utf-8'), path, number, header['stage'], header['chr'],
+                                         len(sequence), allowed, lengths, header['windows'] if kind == 'gap_windows' else None)
+                if row is not None:
+                    row['partition'] = i
+                    rows.append(row)
+                    count += 1
+            if (digest.hexdigest() != entry['coords_sha256'] or count != entry['alignment_count'] or
+                    stream.tell() != entry['byte_end0']):
+                fail("invalid MUMmer projection block hash or row count")
+        if stream.read(1) or combined.hexdigest() != manifest.get("coords_sha256"):
+            fail("MUMmer combined stream differs from projection map")
+    return rows
 
 
-def screen_mummer_partitions(
-    server_dir: Path,
-    temporary: Path,
-    stage: str,
-    chromosome: str,
-    q_sequence: str,
-    target_partitions: list[list[tuple[str, str]]],
-    members_by_record: dict[str, dict[str, str]],
-    donor_lengths: dict[str, int],
-    tools: dict[str, dict[str, str]],
-    threads: int,
-    execution: MummerExecution | None = None,
-    source_plan=None,
-) -> tuple[set[int], list[dict[str, object]], list[tuple[str, str]]]:
-    """Select partitions, then let the caller rerun them against the full Q."""
-    query_records, windows = mummer_screen_windows(chromosome, stage, q_sequence)
-    if not query_records:
-        return set(), [], []
-    query_payload = fasta_bytes(query_records)
-    screen_root = temporary / "screen"
-    screen_root.mkdir()
-    (screen_root / "query.fa").write_bytes(query_payload)
-    q_version = "q0" if stage == "step1" else "q1"
-    gaps = gap_objects(chromosome, q_version, q_sequence)
-    workers = execution.admitted_workers if execution is not None else mummer_partition_workers(
-        threads,
-        [sum(len(sequence) for _name, sequence in part) for part in target_partitions],
-        sum(len(sequence) for _name, sequence in query_records),
-    )
-    print(
-        f"LGZ {stage} screen {chromosome}: {len(target_partitions)} partitions, "
-        f"windows={len(query_records)}, workers={workers}",
-        flush=True,
-    )
-    cancel_event = execution.cancel_event if execution is not None else Event()
-    results = {}
-    pool = execution.pool if execution is not None else ThreadPoolExecutor(max_workers=workers)
-    indices = execution.indices() if execution is not None else range(1, len(target_partitions) + 1)
-    futures = {}
-    query_bp = sum(len(seq) for _, seq in query_records)
-    query_digest = sha256_bytes(query_payload)
-    full_digest = sha256_bytes(fasta_bytes([(chromosome, q_sequence)])) if source_plan else None
-
-    def classify(server, index, full):
-        prepared = execution.inputs[index] if execution else None
-        partition = target_partitions[index-1]
-        race = False
-        if full:
-            started = time.monotonic()
-            _, payload, key, primary, names = raw_mummer_cache_identity(server, partition, full_digest, tools, prepared)
-            hit = find_raw_entry(raw_locations(primary, execution), payload, names)
-            if hit is None:
-                fail(f"pinned full raw entry unavailable: {key}")
-            rows = parse_mummer_coords(hit / "result.coords", stage, chromosome, len(q_sequence),
-                                       partition_members(partition, index, execution, members_by_record), donor_lengths)
-            selected = step1_screen_partition_relevant(gaps, rows)
-            directory = hit
-            reused, elapsed, origin, kind = True, time.monotonic()-started, "full_raw_hit", "full_q0"
-        else:
-            result = cached_mummer_screen_partition(server, screen_root, stage, chromosome, index,
-                    len(target_partitions), partition, query_digest, windows, members_by_record,
-                    donor_lengths, tools, cancel_event, prepared, execution)
-            directory, reused, elapsed, rows, race = result
-            key, kind = directory.name, "gap_windows"
-            origin = "screen_raw_hit" if reused else "screen_native"
-            # Every retained projected span intersects its own padded window, including
-            # a fragment ending in the guard. The full rerun alone supplies decision rows.
-            selected = bool(rows) if stage == "step1" else step2_screen_partition_relevant(gaps, rows)
-        namespace = "raw_mummer" if full else "raw_mummer_screen"
-        primary = workspace_join(server, f"grt/cache/step12/{namespace}/v1", key)
-        slot = raw_locations(primary, execution, not full).index(directory)
-        return {"coords_bytes": str((directory / "result.coords").stat().st_size),
-                "source_root": "primary" if slot == 0 else f"extra_{slot}",
-                "partition": str(index), "selected": str(selected).lower(), "alignment_count": str(len(rows)),
-                "cache_hit": str(reused).lower(), "elapsed_seconds": f"{elapsed:.3f}", "evidence_origin": origin,
-                "input_key": key, "query_kind": kind, "publication_race": str(race).lower()}
-
-    try:
-        for index in indices:
-            full = source_plan and source_plan[index-1][0] == "full_q0"
-            submit = partial(execution.submit_part, index, len(q_sequence) if full else query_bp,
-                             kind="full" if full else "screen", query_digest=full_digest if full else query_digest,
-                             tools=tools) if execution else pool.submit
-            futures[submit(classify, server_dir, index, full)] = index
-        for future in as_completed(futures):
-            results[futures[future]] = future.result()
-    except BaseException:
-        cancel_event.set()
-        for future in futures:
-            future.cancel()
-        if execution and isinstance(execution.gate, mummer_controller.Controller):
-            for future in futures:
-                if not future.cancelled(): future.exception()
-        raise
-    finally:
-        if execution is None:
-            pool.shutdown(wait=True, cancel_futures=True)
-    rows = [results[index] for index in sorted(results)]
-    selected = {i for i, r in results.items() if r["selected"] == "true"}
-    print(
-        f"LGZ {stage} screen {chromosome}: selected={len(selected)}/{len(target_partitions)}",
-        flush=True,
-    )
-    _rmtree_best_effort(screen_root)
-    return selected, rows, query_records
+@dataclass(frozen=True)
+class PartitionResult:
+    directory: Path
+    cache_hit: bool
+    elapsed: float
+    alignment_count: int
+    publication_race: bool | None = None  # Full worker reports hit, not distinct race status.
 
 
-
-def screen_step2_mummer_partitions(
-    server_dir: Path,
-    temporary: Path,
-    chromosome: str,
-    q_sequence: str,
-    target_partitions: list[list[tuple[str, str]]],
-    members_by_record: dict[str, dict[str, str]],
-    donor_lengths: dict[str, int],
-    tools: dict[str, dict[str, str]],
-    threads: int,
-) -> tuple[set[int], list[dict[str, object]], list[tuple[str, str]]]:
-    """Compatibility wrapper for the original Step2-only screen helper."""
-    return screen_mummer_partitions(
-        server_dir,
-        temporary,
-        "step2",
-        chromosome,
-        q_sequence,
-        target_partitions,
-        members_by_record,
-        donor_lengths,
-        tools,
-        threads,
-    )
-
+def assemble_parts(directory, results, triggers, *, direct):
+    """Stream verbatim authoritative blocks in input order (including empty blocks)."""
+    entries, number, combined = [], 0, hashlib.sha256()
+    with ExitStack() as stack:
+        coords = stack.enter_context((directory / 'result.coords').open('wb'))
+        logs = {n: stack.enter_context((directory / n).open('wb')) for n in MUMMER_LOG_NAMES}
+        for i, result in sorted(results.items()):
+            part = result.directory
+            trigger = triggers.get(i)
+            start, byte_start, digest = number + 1, coords.tell(), hashlib.sha256()
+            with (part / 'result.coords').open('rb') as src:
+                if not direct:
+                    # Full has no projection map and needs no per-line Python loop.
+                    if i < len(results) and src.seek(0, os.SEEK_END):
+                        src.seek(-1, os.SEEK_END)
+                        if src.read(1) != b'\n':
+                            fail(f"unterminated non-final MUMmer partition {i}")
+                    src.seek(0)
+                    shutil.copyfileobj(src, coords)
+                else:
+                    for raw in src:
+                        if i != len(results) and not raw.endswith(b'\n'):
+                            fail(f"unterminated non-final MUMmer partition {i}")
+                        coords.write(raw)
+                        digest.update(raw)
+                        combined.update(raw)
+                        number += 1
+            for name, output in logs.items():
+                output.write(f"# part-{i:04d}\n".encode())
+                with (part / name).open('rb') as src:
+                    shutil.copyfileobj(src, output)
+            if not direct:
+                continue
+            entries.append(dict(partition=i, kind='gap_windows' if direct and not trigger else 'full',
+                                input_key=part.name, coords_sha256=digest.hexdigest(), line_start=start,
+                                line_end=number, byte_start0=byte_start, byte_end0=coords.tell(),
+                                alignment_count=result.alignment_count, trigger_key=trigger['key'] if trigger else '',
+                                trigger_evidence=trigger,
+                                escalation_reason='source_fence_clipped_anchor' if trigger else ''))
+    return entries, combined.hexdigest()
 
 
 def cached_mummer_chromosome(
@@ -1491,14 +1409,14 @@ def cached_mummer_chromosome(
     mummer_scope: str = DEFAULT_MUMMER_SCOPE,
     execution: MummerExecution | None = None,
     parsed_rows: list[dict[str, object]] | None = None,
-    scope_receipt=None,
+    scope_receipt=None, *, resolve_fences=None, resolution_context=None,
 ) -> tuple[Path, bool, str]:
+    if resolve_fences is not None and resolution_context is None:
+        fail("source-fence resolver requires a fingerprinted authorization context")
     if mummer_scope not in MUMMER_SCOPES:
         fail(f"unsupported MUMmer scope: {mummer_scope}")
     if mummer_scope == "gap-screen" and stage not in {"step1", "step2"}:
         fail("gap-screen MUMmer scope is only supported for Step1/Step2")
-    query_payload = fasta_bytes([(chromosome, q_sequence)])
-    query_sha256 = sha256_bytes(query_payload)
     parameters = lgz_mummer_parameters(threads)
     target_records = execution.records if execution is not None else dict(
         read_fasta_allow_empty(workspace_join(server_dir, donor_set["fasta_relpath"]))
@@ -1507,36 +1425,30 @@ def cached_mummer_chromosome(
     partition_manifest = execution.manifest if execution is not None else mummer_partition_manifest(target_partitions)
     requested = mummer_scope
     reason = "requested" if should_align else "no_alignment_required"
-    plan = None
-    if stage == "step1" and mummer_scope == "gap-screen" and should_align and target_partitions:
+    windows = {}
+    records = []
+    if requested == "gap-screen":
         records, windows = mummer_screen_windows(chromosome, stage, q_sequence)
-        if list(windows.values()) == [{"start": 1, "end": len(q_sequence)}]:
+        if should_align and list(windows.values()) == [{"start": 1, "end": len(q_sequence)}]:
             mummer_scope, reason = "full", "windows_cover_chromosome"
-        else:
-            window_digest = sha256_bytes(fasta_bytes(records))
-            choices, locations = [], []
-            for i, partition in enumerate(target_partitions, 1):
-                prepared = execution.inputs[i] if execution else None
-                _, _, full_key, primary, _ = raw_mummer_cache_identity(server_dir, partition, query_sha256, tools, prepared)
-                _, _, window_key, _, _ = raw_mummer_cache_identity(server_dir, partition, window_digest, tools, prepared, screen=True)
-                choices.append([["full_q0", full_key], ["gap_windows", window_key]])
-                locations.append(raw_locations(primary, execution))
-            plan = pin_source_plan(server_dir, [ENGINE_SHA256, q_source_sha256, chromosome, donor_set, choices], choices,
-                                   lambda: [options[0 if any(entry_exists(p) for p in paths) else 1]
-                                            for options, paths in zip(choices, locations)])
-            if all(kind == "full_q0" for kind, key in plan):
-                if not complete_raw_mummer_cache(server_dir, chromosome, q_sequence, target_partitions, tools, execution):
-                    fail("pinned full-query cache is incomplete")
-                mummer_scope, reason = "full", "verified_full_cache"
-            else:
-                reason = "pinned_partition_sources"
-                for (kind,key), paths in zip(plan, locations):
-                    if kind == "full_q0" and not any(entry_exists(p) for p in paths):
-                        fail(f"pinned full raw entry unavailable: {key}")
-        del records, windows
-    if scope_receipt is not None:
-        scope_receipt.update(requested_scope=requested, effective_scope=mummer_scope, scope_reason=reason,
-                             source_plan_sha256=json_hash(plan) if plan else "")
+    window_bp = sum(len(seq) for _, seq in records)
+    direct = mummer_scope == "gap-screen"
+    queries = (records if should_align else []) if direct else [(chromosome, q_sequence)]
+    query_sha256 = wrapped_fasta_sha256(queries)
+    del records
+    header = projection_header(stage, chromosome, q_source_sha256, q_sequence, windows, query_sha256) if direct else None
+    active = target_partitions if should_align else []
+    def decode(directory):
+        if direct:
+            return parse_projected_wrapper(directory, header, active, members_by_record, donor_lengths, q_sequence,
+                                           tools, execution.inputs if execution else None)
+        return parse_mummer_coords(directory / 'result.coords', stage, chromosome, len(q_sequence), members_by_record, donor_lengths)
+    def receipt(directory):
+        if scope_receipt is not None:
+            entries = json.loads((directory / 'screen_windows.json').read_text())['partitions'] if direct else []
+            scope_receipt.update(requested_scope=requested, effective_scope=mummer_scope, scope_reason=reason,
+                                 window_count=len(windows), window_bp=window_bp, chromosome_bp=len(q_sequence),
+                                 escalated_partitions=[e['partition'] for e in entries if e['trigger_key']])
     fingerprint_payload = {
         "workflow": WORKFLOW,
         "engine_version": ENGINE_VERSION,
@@ -1544,10 +1456,11 @@ def cached_mummer_chromosome(
         "stage": stage,
         "chr": chromosome,
         "q_source_sha256": q_source_sha256,
-        "q_chromosome_sha256": sha256_bytes(q_sequence.encode("ascii")),
+        "q_chromosome_sha256": header["q_chromosome_sha256"] if direct else sha256_bytes(q_sequence.encode("ascii")),
         "q_segments_sha256": json_hash(q_segment_rows),
         "query_artifact_sha256": query_sha256,
         "target_kind": target_kind,
+        "member_manifest_sha256": json_hash(members_by_record),
         "target_id": donor_set["donor_set_id"],
         "target_sha256": donor_set["fasta_sha256"],
         "donor_fragment_index_sha256": (
@@ -1558,24 +1471,10 @@ def cached_mummer_chromosome(
         "tools": {name: command_identity(value) for name, value in tools.items()},
         "parameters": parameters,
         "mummer_scope": mummer_scope,
-        "screen_parameters": (
-            {
-                "search_range": (
-                    PATCH_MAX_ANCHOR_DISTANCE
-                    if stage == "step1"
-                    else CORRECTION_SEARCH_RANGE
-                ),
-                "guard_bp": STEP1_SCREEN_GUARD_BP if stage == "step1" else MUMMER_MIN_ALIGNMENT,
-                "selection": (
-                    "step1_v2_padded_intersection_or_full_row_extrema_structural"
-                    if stage == "step1"
-                    else "crossing_or_any_window_affecting_anchor"
-                ),
-                "final_alignment": f"selected_partitions_against_full_{'q0' if stage == 'step1' else 'q1'}",
-            }
-            if mummer_scope == "gap-screen"
-            else None
-        ),
+        "requested_scope": requested,
+        "window_policy": WINDOW_POLICY if requested == "gap-screen" else None,
+        "window_projection": header,
+        "resolution_context": resolution_context if direct else None,
         "target_partitioning": {
             "large_record_min_bp": MUMMER_LARGE_TARGET_BP,
             "small_chunk_max_bp": MUMMER_SMALL_CHUNK_BP,
@@ -1583,193 +1482,130 @@ def cached_mummer_chromosome(
         },
         "should_align": should_align,
     }
-    if plan and mummer_scope == "gap-screen":
-        fingerprint_payload["screen_parameters"]["source_plan"] = plan
     fingerprint = json_hash(fingerprint_payload)
     chromosome_key = stable_id("chr", chromosome, 16)
     cache_parent = workspace_join(server_dir, f"grt/cache/step12/{stage}/mummer/{chromosome_key}")
     cache_dir = cache_parent / fingerprint
     checkpoint_path = cache_dir / "cache.json"
-    output_names = [
-        "query.fa",
-        "result.coords",
-        "target_partitions.json",
-        "nucmer.command.txt",
-        "nucmer.stdout.log",
-        "nucmer.stderr.log",
-        "delta_filter.command.txt",
-        "delta_filter.stdout.log",
-        "delta_filter.stderr.log",
-        "show_coords.command.txt",
-        "show_coords.stdout.log",
-        "show_coords.stderr.log",
-    ]
-    if mummer_scope == "gap-screen":
-        output_names.extend(["screen_query.fa", "screen_partitions.tsv"])
+    output_names = ["query.fa", "result.coords", "target_partitions.json", *MUMMER_LOG_NAMES]
+    if direct:
+        output_names.extend(["screen_windows.json", "screen_partitions.tsv"])
+    def load_winner():
+        checkpoint = json.loads(checkpoint_path.read_text())
+        hashes = checkpoint.get("output_hashes", {})
+        expected = set(output_names)
+        if direct and (cache_dir / 'full_query.fa').exists():
+            expected.add('full_query.fa')
+        if (checkpoint.get("status") != "success" or checkpoint.get("input_fingerprint") != fingerprint or
+                json_hash(checkpoint.get('fingerprint_payload')) != fingerprint or set(hashes) != expected or
+                any(sha256_file(cache_dir / n) != h for n,h in hashes.items())):
+            fail(f"invalid MUMmer wrapper checkpoint: {cache_dir}")
+        validated_rows = decode(cache_dir)
+        if parsed_rows is not None:
+            parsed_rows.extend(validated_rows)
+        receipt(cache_dir)
+        return cache_dir, True, chromosome_key
+
     if checkpoint_path.is_file():
-        try:
-            checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-            hashes = checkpoint.get("output_hashes", {})
-            if (
-                checkpoint.get("status") == "success"
-                and checkpoint.get("input_fingerprint") == fingerprint
-                and set(hashes) == set(output_names)
-                and all(
-                    (cache_dir / name).is_file()
-                    and sha256_file(cache_dir / name) == expected
-                    for name, expected in hashes.items()
-                )
-            ):
-                validated_rows = parse_mummer_coords(
-                    cache_dir / "result.coords",
-                    stage,
-                    chromosome,
-                    len(q_sequence),
-                    members_by_record,
-                    donor_lengths,
-                )
-                if parsed_rows is not None:
-                    parsed_rows.extend(validated_rows)
-                return cache_dir, True, chromosome_key
-        except (OSError, TypeError, ValueError, json.JSONDecodeError, SystemExit):
-            pass
+        return load_winner()
     cache_parent.mkdir(parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(prefix=f".{fingerprint}.", dir=cache_parent))
     try:
-        (temporary / "query.fa").write_bytes(query_payload)
-        del query_payload
-        coords = temporary / "result.coords"
-        if should_align:
-            selected_partitions = set(range(1, len(target_partitions) + 1))
-            if mummer_scope == "gap-screen":
-                selected_partitions, screen_rows, screen_query_records = (
-                    screen_mummer_partitions(
-                        server_dir,
-                        temporary,
-                        stage,
-                        chromosome,
-                        q_sequence,
-                        target_partitions,
-                        members_by_record,
-                        donor_lengths,
-                        tools,
-                        threads,
-                        execution, plan,
-                    )
-                )
-                (temporary / "screen_query.fa").write_bytes(
-                    fasta_bytes(screen_query_records)
-                )
-                write_tsv(
-                    temporary / "screen_partitions.tsv",
-                    SCREEN_FIELDS,
-                    screen_rows,
-                )
-            partition_manifest = [
-                {**row, "selected": index in selected_partitions}
-                for index, row in enumerate(partition_manifest, start=1)
-            ]
-            (temporary / "target_partitions.json").write_text(
-                json.dumps(partition_manifest, ensure_ascii=False, indent=2, sort_keys=True)
-                + "\n",
-                encoding="utf-8",
-                newline="",
-            )
-            aggregate: dict[str, list[bytes]] = {
-                f"{tool_name}.{suffix}": []
-                for tool_name in ("nucmer", "delta_filter", "show_coords")
-                for suffix in ("command.txt", "stdout.log", "stderr.log")
-            }
-            workers = execution.admitted_workers if execution is not None else mummer_partition_workers(
-                threads,
-                [
-                    sum(len(seq) for _name, seq in target_partitions[index - 1])
-                    for index in sorted(selected_partitions)
-                ],
-                len(q_sequence),
-            )
-            print(f"LGZ {stage} MUMmer {chromosome}: {len(selected_partitions)}/"
-                  f"{len(target_partitions)} partitions, "
-                  f"workers={workers}, nucmer_threads=1, thread_budget={execution_threads(threads)}", flush=True)
-            cancel_event = execution.cancel_event if execution is not None else Event()
-            results: dict[int, tuple[Path, bool, float]] = {}
-            pool = execution.pool if execution is not None else ThreadPoolExecutor(max_workers=workers)
-            indices = execution.indices(selected_partitions) if execution is not None else sorted(selected_partitions)
-            futures = {}
-            try:
-                futures = {
-                    (partial(execution.submit_part, index, len(q_sequence), kind="full", query_digest=query_sha256, tools=tools) if execution else pool.submit)(
-                        (partial(cached_mummer_partition, require_hit=True)
-                         if plan and plan[index-1][0] == "full_q0" else cached_mummer_partition),
-                        server_dir, temporary, stage, chromosome,
-                        index, len(target_partitions), target_partitions[index - 1], query_sha256,
-                        len(q_sequence), target_kind, members_by_record, donor_lengths,
-                        tools, cancel_event,
-                        execution.inputs[index] if execution is not None else None,
-                        execution,
-                    ): index
-                    for index in indices
-                }
-                for future in as_completed(futures):
-                    results[futures[future]] = future.result()
-                    if (execution is not None and execution.partition_tail is not None
-                            and len(futures) - len(results) == execution.admitted_workers - 1
-                            and len(futures) >= execution.admitted_workers):
-                        execution.partition_tail(chromosome)
-            except BaseException:
-                cancel_event.set()
-                for future in futures:
-                    future.cancel()
-                if execution and isinstance(execution.gate, mummer_controller.Controller):
+        write_fasta(temporary / "query.fa", queries)
+        del queries
+        (temporary / 'target_partitions.json').write_text(json.dumps([
+            {**part, 'selected': bool(should_align)} for part in partition_manifest], indent=2) + '\n')
+        cancel_event = execution.cancel_event if execution else Event()
+        results, triggers = {}, {}
+        def batch(indices, kind, digest, query_bp):
+            def work(server, index):
+                part = target_partitions[index-1]
+                args = (server, temporary, stage, chromosome, index, len(active), part, digest)
+                tail = (members_by_record, donor_lengths, tools, cancel_event,
+                        execution.inputs[index] if execution else None, execution)
+                if kind == 'screen':
+                    directory, hit, elapsed, count, race = cached_mummer_screen_partition(
+                        *args, windows, *tail, count_for_chromosome_length=len(q_sequence))
+                    return PartitionResult(directory, hit, elapsed, count, race)
+                directory, hit, elapsed = cached_mummer_partition(*args, len(q_sequence), target_kind, *tail,
+                    query_filename='full_query.fa' if direct else 'query.fa')
+                # Only a projected wrapper needs per-block row counts.
+                count = (sum(1 for _ in iter_mummer_coords(directory / 'result.coords', stage, chromosome, len(q_sequence),
+                         {name: members_by_record[name] for name, _ in part}, donor_lengths)) if direct else 0)
+                return PartitionResult(directory, hit, elapsed, count)
+            if not indices:
+                return
+            with ExitStack() as stack:
+                if not execution:
+                    sizes = [sum(len(seq) for _, seq in target_partitions[i-1]) for i in indices]
+                    pool = stack.enter_context(ThreadPoolExecutor(max_workers=mummer_partition_workers(threads, sizes, query_bp)))
+                futures = {}
+                try:
+                    for i in execution.indices(indices) if execution else sorted(indices):
+                        future = (execution.submit_part(i, query_bp, work, server_dir, i, kind=kind, query_digest=digest,
+                                                        tools=tools) if execution else pool.submit(work, server_dir, i))
+                        futures[future] = i
+                    for finished, future in enumerate(as_completed(futures), 1):
+                        results[futures[future]] = future.result()
+                        if (execution and execution.partition_tail and len(futures) >= execution.admitted_workers and
+                                len(futures) - finished == execution.admitted_workers - 1):
+                            execution.partition_tail(chromosome)
+                except BaseException:
+                    cancel_event.set()
                     for future in futures:
-                        if not future.cancelled(): future.exception()
-                raise
-            finally:
-                if execution is None:
-                    pool.shutdown(wait=True, cancel_futures=True)
-            # Completion order must never change coordinate line numbers or
-            # candidate tie breaking. Aggregate in the original partition order.
-            with coords.open("wb") as handle:
-                for index in sorted(selected_partitions):
-                    part_dir, _hit, _elapsed = results[index]
-                    with (part_dir / "result.coords").open("rb") as part_handle:
-                        shutil.copyfileobj(part_handle, handle)
-                    marker = f"# part-{index:04d}\n".encode("utf-8")
-                    for name in aggregate:
-                        aggregate[name].extend([marker, (part_dir / name).read_bytes()])
-            for name, parts in aggregate.items():
-                (temporary / name).write_bytes(b"".join(parts))
-        else:
-            (temporary / "target_partitions.json").write_text(
-                json.dumps(partition_manifest, ensure_ascii=False, indent=2, sort_keys=True)
-                + "\n",
-                encoding="utf-8",
-                newline="",
-            )
-            coords.write_bytes(b"")
-            for prefix in ("nucmer", "delta_filter", "show_coords"):
-                (temporary / f"{prefix}.command.txt").write_text(
-                    f"skipped: no remaining gap or {target_kind} target is empty\n",
-                    encoding="utf-8",
-                    newline="",
-                )
-                (temporary / f"{prefix}.stdout.log").write_text("", encoding="utf-8")
-                (temporary / f"{prefix}.stderr.log").write_text("", encoding="utf-8")
-            if mummer_scope == "gap-screen":
-                (temporary / "screen_query.fa").write_bytes(b"")
-                write_tsv(
-                    temporary / "screen_partitions.tsv",
-                    SCREEN_FIELDS,
-                    [],
-                )
-        validated_rows = parse_mummer_coords(
-            coords,
-            stage,
-            chromosome,
-            len(q_sequence),
-            members_by_record,
-            donor_lengths,
-        )
+                        future.cancel()
+                    if execution and isinstance(execution.gate, mummer_controller.Controller):
+                        for future in futures:
+                            if not future.cancelled(): future.exception()
+                    raise
+        batch(set(range(1,len(active)+1)), 'screen' if direct else 'full', query_sha256,
+              window_bp if direct else len(q_sequence))
+        full_digest = ''
+        while True:
+            entries, combined = assemble_parts(temporary, results, triggers, direct=direct)
+            if not active:
+                for tool in ('nucmer', 'delta_filter', 'show_coords'):
+                    (temporary / f'{tool}.command.txt').write_text(f'skipped: no remaining gap or {target_kind} target is empty\n')
+            if direct:
+                (temporary / 'screen_windows.json').write_text(json.dumps({**header, 'full_query_sha256': full_digest, 'coords_sha256': combined,
+                    'partitions': entries}, indent=2) + '\n')
+            validated_rows = decode(temporary)
+            needed = resolve_fences(chromosome, validated_rows) if direct and resolve_fences else set()
+            if not needed:
+                break
+            if not needed.keys() <= results.keys() - triggers.keys():
+                fail('invalid repeated or unknown source-fence escalation')
+            for i, candidates in needed.items():
+                lines = {n for c in candidates for n in c['provisional_lines']}
+                triggers[i] = {'key': results[i].directory.name, 'coords_sha256': entries[i-1]['coords_sha256'],
+                               'candidates': candidates, 'window_rows': [
+                                   {'line_in_raw_part': row['line_number'] - entries[i-1]['line_start'] + 1,
+                                    'provisional_line': row['line_number'], 'raw_line': row['raw_line']}
+                                   for row in validated_rows if row['partition'] == i and row['line_number'] in lines]}
+
+            if not full_digest:
+                write_fasta(temporary / 'full_query.fa', [(chromosome, q_sequence)])
+                full_digest = sha256_file(temporary / 'full_query.fa')
+                output_names.append('full_query.fa')
+            del validated_rows
+            batch(needed, 'full', full_digest, len(q_sequence))
+        if direct:
+            stats = []
+            for entry in entries:
+                result = results[entry['partition']]
+                screen = entry['kind'] == 'gap_windows'
+                namespace = 'raw_mummer_screen' if screen else 'raw_mummer'
+                primary = workspace_join(server_dir, f'grt/cache/step12/{namespace}/v1', entry['input_key'])
+                slot = raw_locations(primary, execution, screen).index(result.directory)
+                stats.append({**{k: v for k,v in entry.items() if k != 'trigger_evidence'},
+                    'evidence_origin': ('screen' if screen else 'full') + ('_raw_hit' if result.cache_hit else '_native'),
+                    'cache_hit': str(result.cache_hit).lower(), 'elapsed_seconds': f'{result.elapsed:.3f}',
+                    'source_root': 'primary' if slot == 0 else f'extra_{slot}',
+                    'coords_bytes': (result.directory / 'result.coords').stat().st_size,
+                    'publication_race': '' if result.publication_race is None else str(result.publication_race).lower()})
+            write_tsv(temporary / 'screen_partitions.tsv', ['partition', 'kind', 'input_key', 'alignment_count',
+                'coords_sha256', 'line_start', 'line_end', 'byte_start0', 'byte_end0', 'escalation_reason', 'trigger_key', 'evidence_origin',
+                'cache_hit', 'elapsed_seconds', 'source_root', 'coords_bytes', 'publication_race'], stats)
         checkpoint = {
             "workflow": WORKFLOW,
             "engine_version": ENGINE_VERSION,
@@ -1786,11 +1622,20 @@ def cached_mummer_chromosome(
             encoding="utf-8",
             newline="",
         )
-        if cache_dir.exists():
-            shutil.rmtree(cache_dir)
-        os.replace(temporary, cache_dir)
+        try:
+            os.rename(temporary, cache_dir)
+        except OSError as exc:
+            if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not checkpoint_path.is_file():
+                raise
+            # A concurrent writer won. Never delete it under a live reader;
+            # bind the caller to the winner, not our provisional logs/lines.
+            del validated_rows
+            winner = load_winner()
+            _rmtree_best_effort(temporary)
+            return winner
         if parsed_rows is not None:
             parsed_rows.extend(validated_rows)
+        receipt(cache_dir)
         return cache_dir, False, chromosome_key
     except BaseException as error:
         if temporary.exists():
@@ -1835,6 +1680,7 @@ def collect_mummer(
     loaded_target_records: dict[str, str] | None = None,
     mummer_scope: str = DEFAULT_MUMMER_SCOPE,
     execution_profile: str = DEFAULT_EXECUTION_PROFILE,
+    resolve_fences=None, resolution_context=None,
 ) -> tuple[list[dict[str, object]], dict[str, dict[str, str]], list[dict[str, object]]]:
     started = time.monotonic()
     if execution_profile not in EXECUTION_PROFILES:
@@ -1849,9 +1695,6 @@ def collect_mummer(
         fail(f"{target_kind} FASTA records differ from its alignment target manifest")
     donor_lengths = {name: len(sequence) for name, sequence in donor_records.items()}
     target_partitions = partition_mummer_targets(donor_records)
-    q0_records: dict[str, str] = {}
-    if stage == "step2" and mummer_scope == "gap-screen":
-        q0_records = dict(read_fasta(workspace_join(server_dir, "grt/q/q0.fa")))
     execution = None
     input_seconds = 0.0
 
@@ -1859,22 +1702,13 @@ def collect_mummer(
         chromosome_rows = [row for row in q_rows if row["chr"] == chromosome]
         should_align = bool(donor_records) and bool(gap_objects(chromosome, stage, records[chromosome]))
         chromosome_scope = mummer_scope
-        if should_align and chromosome_scope == "gap-screen" and q0_records.get(chromosome) == records[chromosome]:
-            if complete_raw_mummer_cache(
-                server_dir, chromosome, records[chromosome], target_partitions, tools, execution
-            ):
-                chromosome_scope = "full"
-                print(f"LGZ step2 MUMmer {chromosome}: Q1 unchanged from Q0; "
-                      "all full-query partition caches validated", flush=True)
-            else:
-                print(f"LGZ step2 MUMmer {chromosome}: Q1 unchanged from Q0 but "
-                      "full-query cache is incomplete; using gap-screen", flush=True)
         parsed = [] if optimized else None
         receipt = {}
         cache_dir, cache_hit, chromosome_key = cached_mummer_chromosome(
             server_dir, stage, chromosome, q_source_sha256, records[chromosome],
             chromosome_rows, active_set, members_by_record, donor_lengths, tools,
             threads, should_align, target_kind, chromosome_scope, execution, parsed, receipt,
+            resolve_fences=resolve_fences, resolution_context=resolution_context,
         )
         print(f"LGZ {stage} MUMmer {chromosome}: {'cache hit' if cache_hit else 'computed'}")
         destination = temporary / "mummer" / "by_chr" / chromosome_key
@@ -1883,10 +1717,19 @@ def collect_mummer(
         shutil.copytree(cache_dir, destination)
         copy_seconds = time.monotonic() - copy_started
         parse_started = time.monotonic()
-        chromosome_alignments = parsed if parsed is not None else parse_mummer_coords(
-            destination / "result.coords", stage, chromosome,
-            len(records[chromosome]), members_by_record, donor_lengths,
-        )
+        mapped = receipt['effective_scope'] == 'gap-screen'
+        if parsed is not None:
+            chromosome_alignments = parsed
+        elif mapped:
+            queries, windows = mummer_screen_windows(chromosome, stage, records[chromosome])
+            h = projection_header(stage, chromosome, q_source_sha256, records[chromosome], windows,
+                                  wrapped_fasta_sha256(queries if should_align else []))
+            del queries
+            chromosome_alignments = parse_projected_wrapper(destination, h, target_partitions if should_align else [],
+                                                            members_by_record, donor_lengths, records[chromosome], tools)
+        else:
+            chromosome_alignments = parse_mummer_coords(destination / 'result.coords', stage, chromosome,
+                                                       len(records[chromosome]), members_by_record, donor_lengths)
         print(f"LGZ {stage} {chromosome} artifact metrics: copy_seconds={copy_seconds:.3f} "
               f"post_copy_parse_seconds={time.monotonic() - parse_started:.3f} "
               f"parse_reused={parsed is not None}", flush=True)
@@ -1896,10 +1739,14 @@ def collect_mummer(
             "coords_relpath": f"{artifact_relpath}/mummer/by_chr/{chromosome_key}/result.coords",
             "coords_sha256": sha256_file(destination / "result.coords"),
         }
+        if mapped:
+            path = destination / 'screen_windows.json'
+            manifest = json.loads(path.read_text())
+            identity['projection'] = (sha256_file(path), manifest['partitions'], manifest['full_query_sha256'])
         return chromosome_alignments, identity, {
             "chr": chromosome, "chromosome_key": chromosome_key,
-            "cache_key": cache_dir.name, **identity,
-            **(receipt if stage == "step1" and mummer_scope == "gap-screen" else {}),
+            "cache_key": cache_dir.name, **{k:v for k,v in identity.items() if k != "projection"},
+            **(receipt if mummer_scope == "gap-screen" else {}),
         }
 
     collected = {}
@@ -1980,23 +1827,40 @@ def collect_mummer(
             "query_sha256",
             "coords_relpath",
             "coords_sha256",
-            *(["requested_scope", "effective_scope", "scope_reason", "source_plan_sha256"]
-              if stage == "step1" and mummer_scope == "gap-screen" else []),
+            *(SCOPE_FIELDS if mummer_scope == "gap-screen" else []),
         ],
         tasks,
     )
     write_tsv(
         temporary / "mummer" / "alignments.tsv",
         MUMMER_ALIGNMENT_FIELDS,
-        [
+        (
             {
                 **{field: row.get(field, "") for field in MUMMER_ALIGNMENT_FIELDS},
                 "identity": f"{float(row['identity']):.9f}",
             }
             for row in alignments
-        ],
+        ),
     )
     return alignments, identities, tasks
+
+
+def mummer_evidence(identity, candidate):
+    if 'projection' not in identity:
+        return identity, {}
+    map_hash, entries, full_digest = identity['projection']
+    lines = [int(candidate[k]) for k in ('left_line', 'right_line') if candidate.get(k)]
+    entry = next((e for e in entries if lines and e['line_start'] <= min(lines) <= max(lines) <= e['line_end']), None)
+    if entry is None:
+        fail('MUMmer candidate witnesses do not belong to one authoritative partition')
+    base = identity['query_relpath'].rsplit('/', 1)[0]
+    binding = {'map_relpath': base+'/screen_windows.json', 'map_sha256': map_hash,
+               'partition': entry['partition'], 'raw_query_kind': entry['kind'], 'lines': lines,
+               'query_relpath': identity['query_relpath'], 'query_sha256': identity['query_sha256']}
+    if entry['kind'] == 'full':
+        binding.update(query_relpath=base+'/full_query.fa', query_sha256=full_digest)
+    return {**identity, 'query_relpath': binding['query_relpath'], 'query_sha256': binding['query_sha256']}, {
+        'mummer_window_projection': binding}
 
 
 # Compatibility aliases for existing Python consumers.

@@ -19,10 +19,11 @@ from server.tools.lgz_core import (
     memory_scope as scopes,
     raw_cache,
 )
-from lgz_mummer_prewarm import shard, assign, Record, index_fasta, emit
 
 G = 1 << 30
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
+sys.path.insert(0, str(TOOLS))
+from lgz_mummer_prewarm import shard, assign, Record, index_fasta, emit
 
 
 class UniversalMeter(unittest.TestCase):

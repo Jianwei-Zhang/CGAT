@@ -33,7 +33,7 @@ def main() -> None:
         default=DEFAULT_STEP1_MUMMER_SCOPE,
         help=(
             "Step1 MUMmer scope: full keeps the established path; gap-screen "
-            "screens local gap windows and reruns selected partitions against "
+            "aligns gap windows directly, resolving clipped fenced sources against "
             "the complete Q0 chromosome (experimental, default: full)"
         ),
     )

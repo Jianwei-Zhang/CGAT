@@ -15,6 +15,44 @@ from .tables import *
 from .validation_pass import ValidationPass, signature
 
 
+def validate_mummer_projection(bundle_root, row, evidence_parameters, mummer_maps, cached_validate_artifact):
+    evidence_id = row['evidence_id']
+    raw = Path(row['raw_artifact_relpath'])
+    projection = evidence_parameters.get('mummer_window_projection')
+    # Legacy full wrappers have no map. A direct/mixed wrapper must
+    # never quietly lose its per-row binding during publication.
+    neighbor = bundle_path(bundle_root, str(raw), 'MUMmer coords').with_name('screen_windows.json')
+    if projection is not None or neighbor.is_file():
+        if not isinstance(projection, dict):
+            fail('INVALID_VALUE', f'evidence {evidence_id} missing MUMmer window projection')
+        mp = str(raw.with_name('screen_windows.json'))
+        if projection.get('map_relpath') != mp or not isinstance(projection.get('map_sha256'), str):
+            fail('INVALID_VALUE', f'evidence {evidence_id} MUMmer map path mismatch')
+        path = cached_validate_artifact(mp, projection.get('map_sha256', ''), 'MUMmer window projection')
+        if path not in mummer_maps:
+            mummer_maps[path] = parse_json(path.read_text(), 'MUMmer window projection', dict)
+        manifest = mummer_maps[path]
+        kind, number, lines = (projection.get(k) for k in ('raw_query_kind', 'partition', 'lines'))
+        parts = manifest.get('partitions')
+        if (manifest.get('schema_version') != 'grt_mummer_window_projection_v1' or
+                manifest.get('stage') != row['stage'] or manifest.get('chr') != row['target_chr'] or
+                manifest.get('q_source_sha256') != row['q_source_sha256'] or
+                manifest.get('coords_sha256') != row['raw_artifact_sha256'] or
+                not isinstance(parts, list) or type(number) != int or not 1 <= number <= len(parts)):
+            fail('INVALID_VALUE', f'evidence {evidence_id} invalid MUMmer projection context')
+        part = parts[number-1]
+        query = raw.with_name('full_query.fa' if kind == 'full' else 'query.fa')
+        digest = manifest.get('full_query_sha256' if kind == 'full' else 'window_query_sha256')
+        if (kind not in ('full', 'gap_windows') or not isinstance(part, dict) or
+                part.get('partition') != number or part.get('kind') != kind or
+                type(part.get('line_start')) != int or type(part.get('line_end')) != int or
+                not isinstance(lines, list) or not lines or
+                not all(type(n) == int and part['line_start'] <= n <= part['line_end'] for n in lines) or
+                projection.get('query_relpath') != str(query) or row['query_artifact_relpath'] != str(query) or
+                projection.get('query_sha256') != digest or row['query_sha256'] != digest):
+            fail('INVALID_VALUE', f'evidence {evidence_id} MUMmer partition/query binding mismatch')
+
+
 def validate_contract(bundle_root, schema_path=DEFAULT_SCHEMA_PATH, *, capture=None, publication=False):
     root = Path(bundle_root).resolve()
     check = ValidationPass(root)
@@ -469,6 +507,7 @@ def _validate_contract(bundle_root, schema_path, publication):
 
     evidence_rows = tables["metadata/grt_evidence_registry.tsv"]
     evidence = unique_index(evidence_rows, "evidence_id", "metadata/grt_evidence_registry.tsv")
+    mummer_maps = {}
     for evidence_id, row in evidence.items():
         if row["stage"] not in enums["evidence_stage"]:
             fail("INVALID_VALUE", f"evidence {evidence_id} has invalid stage")
@@ -485,6 +524,8 @@ def _validate_contract(bundle_root, schema_path, publication):
             if not isinstance(projection_path, str) or not isinstance(projection_hash, str) or not projection_path or not projection_hash:
                 fail("INVALID_VALUE", f"evidence {evidence_id} has partial flank projection identity")
             cached_validate_artifact(projection_path, projection_hash, f"evidence {evidence_id}.flank_projection")
+        if row['coordinate_system'] == 'mummer_1_based_closed':
+            validate_mummer_projection(bundle_root, row, evidence_parameters, mummer_maps, cached_validate_artifact)
         source_fields = [row["source_dataset"], row["source_contig"], row["source_start"], row["source_end"]]
         if any(source_fields):
             if not all(source_fields):
