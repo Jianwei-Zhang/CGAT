@@ -20,6 +20,7 @@ from refinement_tools import (
     load_lock as gap_lock,
     package_receipt,
     safe_path,
+    strip_source_backed_pyc,
     validate_runtime,
 )
 from telomere_config import TOOLS, canonical_tool
@@ -114,6 +115,21 @@ def python_command(home, tool, code, *args):
         "import sys; sys.path[:0]=" + repr(paths) + "; " + code,
         *map(str, args),
     ]
+
+
+def _normalize_telomere_receipt(record):
+    if not isinstance(record, dict) or not isinstance(record.get("managed"), dict):
+        return record
+    managed = record["managed"]
+    if isinstance(managed.get("tools"), dict) and isinstance(managed.get("dependencies"), dict):
+        normalized = {
+            **managed,
+            "tools": {k: strip_source_backed_pyc(v) for k, v in managed["tools"].items()},
+            "dependencies": {k: strip_source_backed_pyc(v) for k, v in managed["dependencies"].items()},
+        }
+    else:
+        normalized = {k: strip_source_backed_pyc(v) for k, v in managed.items()}
+    return {**record, "managed": normalized}
 
 
 def resolve(tool, *, install=False, prefix=None, lock=None):
@@ -221,6 +237,6 @@ def resolve(tool, *, install=False, prefix=None, lock=None):
         if (json.loads(receipt.read_bytes()) if receipt.exists() else None) != old:
             raise ToolError("telomere install raced against another writer")
         durable_json(receipt, actual)
-    if not receipt.is_file() or json.loads(receipt.read_text()) != actual:
+    if not receipt.is_file() or _normalize_telomere_receipt(json.loads(receipt.read_text())) != actual:
         raise ToolError("missing or stale telomere receipt; run install.sh")
     return actual

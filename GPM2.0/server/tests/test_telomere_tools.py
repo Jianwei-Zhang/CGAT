@@ -52,3 +52,45 @@ class Lock(Case):
             )
             self.assertEqual(resolve(tool, prefix=prefix, lock=new), actual)
             self.assertEqual(resolve("telseeker", prefix=prefix, lock=new), actual)
+
+    def test_resolve_accepts_legacy_telomere_receipt_with_source_backed_pyc(self):
+        import json
+        from telomere_tools import resolve
+
+        lock = load_lock()
+        d = lock["tools"]["degap"]
+        dep_clean = {
+            "name": "python",
+            "version": "3.11.14",
+            "build": "controlled",
+            "files_sha256": {"lib/python3.11/_sysconfigdata.py": "a" * 64},
+        }
+        dep_legacy = {
+            **dep_clean,
+            "files_sha256": {
+                **dep_clean["files_sha256"],
+                "lib/python3.11/__pycache__/_sysconfigdata.cpython-311.pyc": "b" * 64,
+            },
+        }
+        mocked = {
+            "tools": {"degap": {"revision": d["revision"], "manifest_sha256": d["source"]["sha256"]}},
+            "dependencies": {"python": dep_clean},
+        }
+        prefix = self.dir / "legacy_pyc"
+        (prefix / "conda-meta").mkdir(parents=True)
+        (prefix / "bin").mkdir()
+        binary = prefix / "bin/minimap2"
+        binary.touch()
+        binary.chmod(0o755)
+        with (
+            patch.dict("os.environ", PATH=str(prefix / "bin")),
+            patch("telomere_tools.validate_runtime", return_value=mocked),
+        ):
+            installed = resolve("degap", install=True, prefix=prefix, lock=lock)
+            receipt_path = prefix / "conda-meta/cgat-telomere-degap.json"
+            legacy_saved = {
+                **installed,
+                "managed": {**installed["managed"], "dependencies": {"python": dep_legacy}},
+            }
+            receipt_path.write_text(json.dumps(legacy_saved))
+            self.assertEqual(resolve("degap", prefix=prefix, lock=lock), installed)

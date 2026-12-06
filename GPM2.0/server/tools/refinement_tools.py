@@ -105,6 +105,30 @@ def verify_directory_links(runtime, prefix=None):
                     raise ToolError("managed runtime directory link changed: " + relative)
 
 
+def _source_backed_pyc(relative, members):
+    """True when a conda-tracked __pycache__/*.pyc has its .py source in the same package."""
+    path = PurePosixPath(relative)
+    if path.parent.name != "__pycache__" or path.suffix != ".pyc":
+        return False
+    parts = path.name.split(".")
+    if len(parts) < 3 or not parts[0] or parts[-1] != "pyc":
+        return False
+    source = (path.parent.parent / f"{parts[0]}.py").as_posix()
+    return source in members
+
+
+def strip_source_backed_pyc(record):
+    """Drop legacy source-backed __pycache__/*.pyc hashes so existing receipts stay valid."""
+    if not isinstance(record, dict) or not isinstance(record.get("files_sha256"), dict):
+        return record
+    files = record["files_sha256"]
+    members = set(files)
+    cleaned = {k: v for k, v in files.items() if not _source_backed_pyc(k, members)}
+    if len(cleaned) == len(files):
+        return record
+    return {**record, "files_sha256": cleaned}
+
+
 def package_receipt(prefix, name, definition, architecture):
     pin = package_pin(definition, architecture)
     records = []
@@ -129,6 +153,8 @@ def package_receipt(prefix, name, definition, architecture):
         if row.get("path_type") == "directory":
             continue
         relative = row.get("_path")
+        if isinstance(relative, str) and _source_backed_pyc(relative, members):
+            continue
         path = safe_path(prefix, relative)
         if row.get("path_type") == "softlink" and path.is_dir():
             link = directory_link(prefix, relative)
@@ -233,6 +259,12 @@ def validate_runtime(prefix=None, lock=None, tool=None):
     if tool:
         saved = {**saved, "tools": {tool: saved.get("tools", {}).get(tool)},
                  "dependencies": {name: saved.get("dependencies", {}).get(name) for name in TOOL_DEPENDENCIES[tool]}}
+    if isinstance(saved, dict):
+        saved = dict(saved)
+        if isinstance(saved.get("tools"), dict):
+            saved["tools"] = {k: strip_source_backed_pyc(v) for k, v in saved["tools"].items()}
+        if isinstance(saved.get("dependencies"), dict):
+            saved["dependencies"] = {k: strip_source_backed_pyc(v) for k, v in saved["dependencies"].items()}
     if saved != actual:
         raise ToolError("refinement runtime receipt is stale or its content changed; rerun install.sh")
     expected_samtools = (prefix / "bin/samtools").resolve()

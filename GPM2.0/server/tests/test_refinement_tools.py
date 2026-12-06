@@ -61,6 +61,76 @@ class LockedToolTests(unittest.TestCase):
             with self.assertRaisesRegex(tools.ToolError, "content changed"):
                 tools.package_receipt(root, "python", {"version":"3.11.14"}, "linux-64")
 
+    def test_source_backed_pyc_regeneration_is_ignored_while_source_and_orphan_pyc_stay_bound(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "conda-meta").mkdir()
+            (root / "bin").mkdir()
+            samtools = root / "bin/samtools"
+            samtools.write_text("#!/bin/sh\nexit 0\n")
+            samtools.chmod(0o755)
+            library = root / "lib/python3.11"
+            cache = library / "__pycache__"
+            cache.mkdir(parents=True)
+            source = library / "_sysconfigdata__linux_aarch64-linux-gnu.py"
+            source.write_text("build_time_vars = {'HOST': 'aarch64'}\n")
+            pyc = cache / "_sysconfigdata__linux_aarch64-linux-gnu.cpython-311.pyc"
+            pyc.write_bytes(b"original-conda-pyc")
+            orphan_pyc = cache / "sourceless.cpython-311.pyc"
+            orphan_pyc.write_bytes(b"sourceless-bytecode")
+            src_sha = tools.digest(source)
+            pyc_sha = tools.digest(pyc)
+            orphan_sha = tools.digest(orphan_pyc)
+            record = {
+                "name": "python",
+                "version": "3.11.14",
+                "build": "controlled",
+                "sha256": "a" * 64,
+                "paths_data": {
+                    "paths": [
+                        {"_path": "lib/python3.11/_sysconfigdata__linux_aarch64-linux-gnu.py", "path_type": "hardlink", "sha256_in_prefix": src_sha},
+                        {"_path": "lib/python3.11/__pycache__/_sysconfigdata__linux_aarch64-linux-gnu.cpython-311.pyc", "path_type": "hardlink", "sha256_in_prefix": pyc_sha},
+                        {"_path": "lib/python3.11/__pycache__/sourceless.cpython-311.pyc", "path_type": "hardlink", "sha256_in_prefix": orphan_sha},
+                    ]
+                },
+            }
+            (root / "conda-meta/python-3.11.14-controlled.json").write_text(json.dumps(record))
+            receipt = tools.package_receipt(root, "python", {"version": "3.11.14"}, "linux-64")
+            self.assertIn("lib/python3.11/_sysconfigdata__linux_aarch64-linux-gnu.py", receipt["files_sha256"])
+            self.assertNotIn("lib/python3.11/__pycache__/_sysconfigdata__linux_aarch64-linux-gnu.cpython-311.pyc", receipt["files_sha256"])
+            self.assertIn("lib/python3.11/__pycache__/sourceless.cpython-311.pyc", receipt["files_sha256"])
+
+            # Rewriting the source-backed .pyc (as CPython does without -B) must not fail,
+            # and legacy saved receipts that still recorded that .pyc must remain valid.
+            pyc.write_bytes(b"recompiled-by-cpython-without-B")
+            self.assertEqual(tools.package_receipt(root, "python", {"version": "3.11.14"}, "linux-64"), receipt)
+
+            legacy_dep = {
+                **receipt,
+                "files_sha256": {
+                    **receipt["files_sha256"],
+                    "lib/python3.11/__pycache__/_sysconfigdata__linux_aarch64-linux-gnu.cpython-311.pyc": pyc_sha,
+                },
+            }
+            lock = {"schema": "cgat.refinement-tool-lock", "schema_version": 1, "tools": {t: {} for t in tools.TOOLS}, "dependencies": {}}
+            actual = {"schema": "cgat.refinement-runtime", "schema_version": 1, "platform": "linux-64",
+                      "lock_sha256": tools.fingerprint(lock), "tools": {"quartet": {"version": "1"}},
+                      "dependencies": {"python": receipt}}
+            saved = {**actual, "dependencies": {"python": legacy_dep}}
+            (root / tools.RECEIPT).write_text(json.dumps(saved))
+            with mock.patch.object(tools, "collect_receipt", return_value=actual), \
+                    mock.patch.object(tools.shutil, "which", return_value=str(samtools)):
+                self.assertEqual(tools.validate_runtime(prefix=root, lock=lock), actual)
+
+            # Tampering either an orphan sourceless .pyc or the .py source must still fail.
+            orphan_pyc.write_bytes(b"tampered-sourceless")
+            with self.assertRaisesRegex(tools.ToolError, "content changed"):
+                tools.package_receipt(root, "python", {"version": "3.11.14"}, "linux-64")
+            orphan_pyc.write_bytes(b"sourceless-bytecode")
+            source.write_text("build_time_vars = {'HOST': 'tampered'}\n")
+            with self.assertRaisesRegex(tools.ToolError, "content changed"):
+                tools.package_receipt(root, "python", {"version": "3.11.14"}, "linux-64")
+
     def test_directory_link_retargeting_escape_and_type_changes_are_not_accepted(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "prefix"

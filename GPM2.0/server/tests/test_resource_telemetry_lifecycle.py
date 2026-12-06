@@ -279,8 +279,8 @@ t.close_session(c,0)"""
         self.assertEqual(ENGINE_SHA256, golden_engine_sha)
         self.assertNotIn(TOOLS / "resource_telemetry.py", engine_source_files(TOOLS))
         for module, h in [
-            (refinement_native, "e8e534513353275cebf5e86bc22af4e6228c194367630bcc7295d72099782248"),
-            (refinement_degap, "d057f1309e50b1bd487fdfa2b4dce4418c054ade68cbf847d971c08114e392dc"),
+            (refinement_native, "d7b80f94a6e7ac0903ca08cf461c0ae145e9f57ceca9098c248e5bb4d3f517ff"),
+            (refinement_degap, "44e4530451063fc49db20584136e609fe5a6779c36add87101c27e8808ea6101"),
         ]:
             self.assertEqual(
                 t.sha(t.encode({f: t.sha((TOOLS / f).read_bytes()) for f in module.ADAPTER_FILES})), h
