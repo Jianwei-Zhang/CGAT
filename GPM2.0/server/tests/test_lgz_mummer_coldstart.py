@@ -49,7 +49,7 @@ class Admission(unittest.TestCase):
         fill(0)
         self.assertEqual(len(active), 8)
         p.tick(s._replace(at=120), active, True)
-        self.assertEqual(p.width, 9)
+        self.assertEqual(p.width, 10)
         fill(120)
         self.assertEqual(len(active), 8)  # Width is not a license for a ninth blind probe.
         for i in range(48):
@@ -57,7 +57,7 @@ class Admission(unittest.TestCase):
             c.observe(t.key, t.base, peak)
             fill(120)
             if i in (2, 3):
-                self.assertEqual(len(active), 8 if i == 2 else 9)
+                self.assertEqual(len(active), 8 if i == 2 else p.width)
             if i in (3, 31):
                 price, high = p.prices(t)
                 self.assertGreaterEqual(high, peak)
@@ -114,7 +114,9 @@ class Admission(unittest.TestCase):
             self.assertFalse(p.fits(tasks[-1], active, 0, io))
 
     def test_tight_unverified_or_constrained_samples_keep_legacy_pilots(self):
-        for s in (sample(16), sample(24), sample(48), sample(cls=meter.ProcSample),
+        for s in (sample(16), sample(80, meter.ProcSample), sample(cls=meter.ProcSample),
+                  sample(80)._replace(own=52*G), sample(80)._replace(host=31*G),
+                  sample(80)._replace(bound=27*G),
                   sample()._replace(host=60 * G), sample()._replace(bound=60 * G)):
             p = Policy(s, 64, GIANT, s.limit // 10)
             t = task(0)
@@ -123,8 +125,91 @@ class Admission(unittest.TestCase):
             self.assertFalse(p.fits(t, [row(task(1))], 0))
             self.assertFalse(p.fits(t, [], 0, s.limit - p.b0 - p.reserve))
 
+    def test_verified_grants_price_blind_screen_and_full_waves_by_budget(self):
+        for limit, width in [(32, 2), (48, 4), (64, 6), (80, 8),
+                             (112, 8), (160, 8), (320, 8), (440, 8)]:
+            for cls in (meter.FastSample, meter.AdmissionSample, meter.JobProcSample):
+                with self.subTest(limit=limit, meter=cls.__name__):
+                    s = sample(limit, cls)
+                    reserve = min(32*G, max(8*G, 15*s.limit//100))
+                    p = Policy(s, 64, GIANT, reserve)
+                    self.assertEqual(p.width, width)
+                    for kind, base in [('screen', G//2), ('full', 2*G)]:
+                        active = []
+                        for i in range(width + 1):
+                            t = Task(str(i), (kind, 'recipe', 'q', 20), 1<<20, base, i)
+                            self.assertEqual(p.prices(t)[1], 8*base)
+                            if not p.fits(t, active, 0):
+                                break
+                            active.append(row(t))
+                        margin = min(16*G, s.limit//12) if cls == meter.JobProcSample else 0
+                        budget = min(s.own-reserve, s.bound-reserve, s.host-min(16*G,15*s.limit//100)) - margin
+                        self.assertEqual(len(active), min(width, budget//(8*base)))
+                        if len(active) < width:
+                            self.assertFalse(p.within_budget(*p.candidate_charges(t, active, 0)))
+                            self.assertFalse(p.fits(t, active, 0, quote=p.quote_wave(active, 0)))
+
+    def test_24_gib_probe_boundary_needs_at_least_16_gib_after_reserve(self):
+        s = sample(24)
+        p = Policy(s, 32, GIANT, 6*G)
+        self.assertEqual((p._probe_room(), p.width), (16*G, 2))
+        p = Policy(s, 32, GIANT, 6*G+1)
+        self.assertEqual((p._probe_room(), p.width), (0, 2))
+        self.assertFalse(p.fits(task(1), [row(task(0))], 0))
+
+    def test_fast_measured_screen_waves_widen_until_individual_fit_fails(self):
+        for limit in (48, 64, 80):
+            s = sample(limit)
+            p = Policy(s, 64, GIANT, s.limit//10)
+            def screen(i):
+                return Task(str(i), ('screen', 'recipe', 'windows', 20), 1<<20, G//2, i)
+            # Four distinct successful numerical keys, not cache hits. The
+            # intermediate (not yet warm) upper for this small cohort is 2 GiB.
+            for i in range(4):
+                p.stats(screen(i)).observe(str(i), G//2, G//2)
+            start_width = p.width
+            saturated = True
+            for at in range(2, 242, 2):
+                p.tick(s._replace(at=at), [], True, saturated=saturated)
+                wave = []
+                while p.fits(screen(len(wave)+4), wave, at):
+                    wave.append(row(screen(len(wave)+4)))
+                saturated = len(wave) == p.width
+            self.assertGreater(len(wave), start_width)
+            self.assertLess(len(wave), p.width)
+            self.assertTrue(p.within_budget(*p.charges(0, wave)))
+            self.assertFalse(p.within_budget(*p.candidate_charges(screen(100), wave, 0)))
+
+    def test_saturated_between_polls_ramps_only_with_verified_spare_room(self):
+        s = sample(320)
+        p = Policy(s, 64, GIANT, 32*G)
+        # Small measured workers all finish before each poll. No active-row
+        # count in these snapshots would ever justify growing the width alone.
+        for at in range(2, 241, 2):
+            previous = p.width
+            p.tick(s._replace(at=at), [], True, saturated=True)
+            self.assertLessEqual(p.width-previous, max(2, (previous+3)//4))
+            if at < 60:
+                self.assertEqual(p.width, 8)
+        self.assertEqual(p.width, 64)
+        for running, pending in [(False, True), (True, False)]:
+            p = Policy(s, 64, GIANT, 32*G)
+            p.tick(s._replace(at=120), [], pending, saturated=running)
+            self.assertEqual((p.width, p.epoch), (8, 120))
+        p = Policy(s, 64, GIANT, 32*G)
+        p.tick(s._replace(at=58), [], True, saturated=True)
+        # Live growth creates debt, even though the limit and free-room test pass.
+        high = s._replace(at=60, own=s.own-2*G, bound=s.bound-2*G)
+        p.tick(high, [], True, saturated=True)
+        self.assertGreaterEqual(p.debt*4, p._probe_room())
+        self.assertEqual(p.width, 8)
+        p.tick(high._replace(at=62, own=10*G), [], True, saturated=True)
+        self.assertTrue(p.alarm and p.braked)
+        self.assertEqual(p.width, 4)
+        self.assertFalse(p.fits(task(1), [], 62))
+
     def test_small_wide_ramp_tail_giant_freeze_and_pressure(self):
-        p = Policy(sample(112, meter.AdmissionSample), 64, 1 << 26, 32 * G)
+        p = Policy(sample(48, meter.AdmissionSample), 64, 1 << 26, 8 * G)
         self.assertEqual(p.width, 4)
         p.tick(p.sample._replace(at=30), [row(task(i)) for i in range(4)], True)
         self.assertEqual(p.width, 6)
@@ -401,7 +486,7 @@ class ControllerStarvationAndGrantResilienceTests(unittest.TestCase):
             p.tick(p.sample._replace(at=at), [row(task(i)) for i in range(p.width)], True)
         tick(120)
         self.assertEqual(p.width, 16)
-        for at, expected in [(121,20),(122,20),(151,24),(181,28),(211,32),(241,33)]:
+        for at, expected in [(121,20),(122,20),(151,24),(181,28),(211,32),(241,40)]:
             tick(at)
             self.assertEqual(p.width, expected)
         self.assertEqual(p.recover_to, 0)

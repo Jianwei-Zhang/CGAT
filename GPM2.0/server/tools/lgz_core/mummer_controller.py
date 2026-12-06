@@ -145,7 +145,9 @@ class Controller:
         self.signals = []
         self.drain_only = False
         self.sample = sample
+        self.saturated_epoch = False
         self.last_exit = 0
+        self.pressure_exit = False
         self.samples_since_exit = 0
         self.shadow_active = {}
         self.critical_since = None
@@ -327,6 +329,7 @@ class Controller:
                 )
                 return
             self.transient_misses = 0
+            previous_at = self.sample.at
             self.sample = s
             for a, g, i, r in readings:
                 if a.group != g or a.serial != i:
@@ -340,8 +343,10 @@ class Controller:
                 a.rss, peak, a.private = r
                 a.peak = max(a.peak, peak)
             active = self._rows()
-            self.policy.tick(s, active, bool(self.pending))
-            if s.at > self.last_exit:
+            self.policy.tick(s, active, bool(self.pending),
+                             saturated=self.saturated_epoch or len(active) >= self.policy.width)
+            self.saturated_epoch = False
+            if s.at > max(self.last_exit, previous_at):
                 self.samples_since_exit += 1
             if isinstance(s, job_headroom.AdmissionSample):
                 # RSS omits page cache/kernel charges, and a shared ancestor may
@@ -444,7 +449,7 @@ class Controller:
                             self.probes.closed.set()
                         if not self.active:
                             transfer = self._take_pending()
-                    elif self.sample.at >= self.last_exit:
+                    else:
                         self._dispatch(time.monotonic(), deadline=due)
                 for w in transfer:
                     self._legacy_transfer(w)
@@ -553,6 +558,8 @@ class Controller:
             if t.size >= self.policy.tail:
                 self.policy.last_tail = now
         self.active[t.ticket] = a
+        if not a.io_budget and len(self._rows()) >= self.policy.width:
+            self.saturated_epoch = True
         self.legacy.pool.submit(self._run, w, a)
         return True
 
@@ -596,7 +603,9 @@ class Controller:
         for w in list(self.pending):
             if w.future.cancelled():
                 self._remove(w)
-        if self.relief is not None and self.samples_since_exit < 2:
+        pressure = (self.pressure_exit or self.relief is not None or self.victim is not None
+                    or self.policy.braked or self.policy.alarm)
+        if pressure and (self.sample.at < self.last_exit or self.samples_since_exit < 2):
             return
         if self.victim or self.drain_only:
             if self.active:
@@ -731,6 +740,14 @@ class Controller:
         with self.lock:
             self.active.pop(t.ticket)
             now = time.monotonic()
+            # A healthy exit frees a slot, not extra measured headroom. Refill
+            # against the same fresh sample and normal fit checks. A pressure
+            # exit (including a successful evicted retry) needs fresh samples.
+            self.pressure_exit = bool(
+                (self.pressure_exit and self.samples_since_exit < 2)
+                or self.relief is not None or self.victim is not None or self.policy.braked or self.policy.alarm
+                or retry or t.evictions or (not a.io_budget and a.measured > a.admit_upper)
+            )
             self.last_exit = now
             self.samples_since_exit = 0
             if self.victim is a:

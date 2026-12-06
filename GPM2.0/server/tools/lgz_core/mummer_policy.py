@@ -12,6 +12,8 @@ G = 1 << 30
 GIANT = 1 << 27
 PROBE_ROWS = 4
 PROBE_WIDTH = 8
+MIN_PROBE_LIMIT = 24 * G
+FAST_RAMP_SECONDS = 20
 TAIL_PROBE_ROWS = 4
 
 
@@ -68,7 +70,7 @@ class Policy:
         self.capacity = width
         self.tail = tail
         self.reserve = reserve
-        self.width = min(width, max(2, min(PROBE_WIDTH, self._probe_room() // (16 * G))))
+        self.width = min(width, max(2, min(PROBE_WIDTH, self._probe_room() // (8 * G))))
         self.initial_base = self.b0 = sample.limit - sample.own
         self.recover_to = 0
         self.last_cut = float("-inf")
@@ -85,10 +87,10 @@ class Policy:
         s = self.sample
         if isinstance(s, ProcSample) and not isinstance(s, JobProcSample):
             return 0
-        if s.limit < 96 * G or s.own * 100 <= 65 * s.limit:
+        if s.limit < MIN_PROBE_LIMIT or s.own * 100 <= 65 * s.limit:
             return 0
         room = min(s.own, s.bound - self.reserve, s.host - min(16 * G, 15 * s.limit // 100))
-        return room if room >= 64 * G else 0
+        return room if room >= max(16 * G, s.limit // 4) else 0
 
     def _tail(self, task):
         return self.tail <= task.size < GIANT
@@ -180,7 +182,7 @@ class Policy:
         c.fresh = 0
         c.quiet = self.quiet = now
 
-    def tick(self, sample, active, pending):
+    def tick(self, sample, active, pending, *, saturated: bool | None = None):
         """active = (task, resident, native high, private bytes) coherent snapshot."""
         now, L, J, bound, host, events, _ = sample
         prev = self.sample
@@ -259,14 +261,25 @@ class Policy:
                 self.freeze(t, now)
             elif c.frozen and c.fresh >= 32 and now - max(c.quiet, self.quiet) >= 240:
                 c.frozen = False
-        if not pending or len(active) < self.width or self.braked or self.alarm:
+        if saturated is None:
+            saturated = len(active) >= self.width
+        room = self._probe_room()
+        spare = self.debt * 4 < room
+        recovering = self.width < self.recover_to
+        # Growth is a concurrency ceiling, never an admission. Keep post-cut
+        # recovery on its old cadence; only accelerate verified, quiet waves.
+        fast = self.width >= 8 and not recovering and spare and now - self.quiet >= 60
+        if (not pending or not saturated or self.braked or self.alarm
+                or self.debt * 4 >= bound - self.reserve or (room and not spare)):
             self.epoch = now
-        elif now - self.epoch >= 30 and (
-            self.width < 8 or (now - self.quiet >= 120 and self.debt * 4 < bound - self.reserve)
-        ):
-            step = 2 if self.width < 8 and self.debt * 4 < self._probe_room() else 1
-            if 8 < self.width < self.recover_to and self._probe_room():
-                step = min(4, max(1, self.width // 4), self.recover_to - self.width)
+        elif now - self.epoch >= (FAST_RAMP_SECONDS if fast else 30) and (
+                self.width < 8 or fast or now - self.quiet >= 120):
+            if fast:
+                step = max(2, (self.width + 3) // 4)
+            elif 8 < self.width and recovering and spare:
+                step = min(4, self.width // 4, self.recover_to - self.width)
+            else:
+                step = 2 if self.width < 8 and spare else 1
             self.width = min(self.capacity, self.width + step)
             if self.width >= self.recover_to:
                 self.recover_to = 0
@@ -328,7 +341,8 @@ class Policy:
 
     def charge_row(self, a, peak, private, full_wave):
         p, h = self.prices(a)
-        blind = (self.sample.limit >= 96 * G and a.size < min(GIANT, self.tail)
+        # Do not discount active blind probes if verified room shrinks mid-wave.
+        blind = (self.sample.limit >= MIN_PROBE_LIMIT and a.size < min(GIANT, self.tail)
                  and len(self.quote_stats(a).rows) < PROBE_ROWS)
         quantile = not isinstance(self.sample, AdmissionSample) or isinstance(self.sample, JobProcSample)
         price = max(p if quantile and not (full_wave or blind or self._tail(a)) else h, peak, a.high)

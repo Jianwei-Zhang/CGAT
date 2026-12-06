@@ -1210,11 +1210,17 @@ while not Path({str(self.root)!r}, 'started-' + other).exists():
         original_worker = engine.cached_mummer_screen_partition
         original_valid = engine.valid_mummer_cache
 
+        worker_errors = []
+
         def run_pair(label):
             simultaneous = Barrier(2)
             def worker(*args, **kwargs):
                 simultaneous.wait(timeout=20)
-                return original_worker(*args, **kwargs)
+                try:
+                    return original_worker(*args, **kwargs)
+                except SystemExit as error:
+                    worker_errors.append(str(error))
+                    raise
             def validate(directory, *args):
                 valid = original_valid(directory, *args)
                 if not valid and "raw_mummer_screen" in str(directory):
@@ -1233,8 +1239,12 @@ while not Path({str(self.root)!r}, 'started-' + other).exists():
         screen = next((self.server / "grt/cache/step12/raw_mummer_screen/v1").iterdir())
         (screen / "result.coords").write_text("corrupt\n")
         shutil.rmtree(self.server / "grt/cache/step12/step1")
-        with self.assertRaisesRegex(SystemExit, "invalid immutable"):
+        # Either coordinator can report first: one detects corruption; the
+        # other may observe cancellation. Require the original worker error too.
+        with self.assertRaisesRegex(SystemExit, "invalid immutable|screen partition cancelled"):
             run_pair("same-window-corrupt")
+        self.assertTrue(any("invalid immutable" in message for message in worker_errors), worker_errors)
+        self.assertEqual(starts(), 1)
         self.assertEqual((screen / "result.coords").read_bytes(), b"corrupt\n")
         screen.rename(self.root / "quarantined-screen")
         repaired, _, _ = run_pair("same-window-repaired")

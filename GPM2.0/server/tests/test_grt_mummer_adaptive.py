@@ -266,7 +266,14 @@ class Lifecycle(unittest.TestCase):
             ) as mark:
                 while not f.done():
                     now = max(time.monotonic(), w.task.after)
-                    g.policy.sample = g.sample = sample(now)
+                    # Advance the same two post-exit observations required of
+                    # a real retry, not just its time-based backoff deadline.
+                    if n:
+                        for at in (now - 1, now):
+                            with patch.object(controller.time, 'monotonic', return_value=at), \
+                                    patch.object(meter, 'fast_job_sample', return_value=sample(at)):
+                                g.grant_at = at
+                                g._epoch()
                     with g.lock:
                         g._dispatch(now)
                     fn, *args = g.legacy.pool.submit.call_args.args
@@ -290,6 +297,71 @@ class Lifecycle(unittest.TestCase):
                 self.assertEqual(f.result(), 17)
                 self.assertEqual(n, 3)
                 self.assertFalse(g.failure)
+
+    def test_healthy_exit_refills_mid_poll_but_pressure_exit_waits(self):
+        for exit_kind in ('ordinary', 'braked', 'eviction', 'completed-retry'):
+            with self.subTest(exit_kind=exit_kind):
+                g = self.gate()
+                g.policy.width = 1
+                def first():
+                    if exit_kind == 'eviction':
+                        raise life.PreemptedForMemory()
+                for i, fn in enumerate((first, lambda: 2)):
+                    t = task(i)
+                    g.submit_task(1, 1, fn, (), t.key, t.cohort)
+                origin = g.sample.at
+                clock = [origin]
+                starts = []
+                def wait(_timeout):
+                    starts.append(g.legacy.pool.submit.call_count)
+                    if len(starts) == 1:
+                        clock[0] = origin + 1  # completion between two meter polls
+                        a = next(iter(g.active.values()))
+                        if exit_kind == 'braked':
+                            g.policy.braked = True
+                        elif exit_kind == 'eviction':
+                            g.victim, g.relief = a, g.sample.own-G
+                        elif exit_kind == 'completed-retry':
+                            a.task.evictions = 1  # relief already cleared, task now succeeds
+                        fn, *args = g.legacy.pool.submit.call_args.args
+                        fn(*args)
+                    elif len(starts) == 2:
+                        clock[0] = origin + 2
+                    elif len(starts) == 3:
+                        clock[0] = origin + 4
+                    else:
+                        g.stop.set()
+                with patch.object(controller.time, 'monotonic', side_effect=lambda: clock[0]), \
+                        patch.object(controller, 'bounded_read', side_effect=lambda read: read()), \
+                        patch.object(meter, 'fast_job_sample', side_effect=lambda *a, **k: sample(clock[0])), \
+                        patch.object(g.wake, 'wait', side_effect=wait):
+                    g._loop()
+                self.assertIsNone(g.failure)
+                # Initial dispatch, healthy-exit wake, first poll, second poll.
+                self.assertEqual(starts, [1,2,2,2] if exit_kind=='ordinary' else [1,1,1,2])
+
+    def test_controller_consumes_native_saturation_once_at_poll(self):
+        g = self.gate()
+        g.policy.width = 2
+        for i in range(3):
+            t = task(i)
+            g.submit_task(1, 1, lambda: None, (), t.key, t.cohort)
+        g._dispatch(g.sample.at)
+        self.assertTrue(g.saturated_epoch)
+        for call in g.legacy.pool.submit.call_args_list:
+            fn, *args = call.args
+            fn(*args)
+        self.assertFalse(g.active)
+        start = g.sample.at
+        for offset, expected_epoch in [(30,30),(32,32)]:
+            at = start + offset
+            with patch.object(controller.time,'monotonic',return_value=at), \
+                    patch.object(meter,'fast_job_sample',return_value=sample(at)):
+                g.grant_at = at
+                g._epoch()
+            self.assertEqual(g.policy.width,4)
+            self.assertFalse(g.saturated_epoch)
+            self.assertEqual(g.policy.epoch,start+expected_epoch)
 
     def test_identity_cleanup_and_non_preemptible_commit(self):
         g = self.gate()
@@ -727,7 +799,7 @@ class Controls(unittest.TestCase):
             for at in range(0, 1000, 2):
                 previous = p.width
                 p.tick(sample(at), active, True)
-                self.assertLessEqual(p.width, previous + 1)
+                self.assertLessEqual(p.width, previous + max(2, (previous + 3) // 4))
                 while p.fits(t, active, at):
                     active.append(row(t))
                     if is_tail:
