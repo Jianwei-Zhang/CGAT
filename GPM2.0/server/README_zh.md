@@ -185,8 +185,7 @@ bash ~/bin/GPM_Server/update.sh
 新生成的正式工作流默认启用以下优化路线：
 
 - `--lgz-execution-profile optimized`：启用跨染色体共享且受 CPU / 内存约束的 `nucmer` 池、大分区优先调度、分区 FASTA 复用、精确锚点索引与坐标解析缓存复用，并保持输出与平局选择顺序确定性。
-- Step1 默认使用 **full 全量范围**。`--lgz-step1-mummer-scope gap-screen` 是实验选项：局部窗口可能漏掉竞争候选或改变修复策略，即使 Q1 序列相同。需要完整证据时使用 `full`。
-- `--lgz-step2-mummer-scope gap-screen`：使用锚点安全筛选，选中的原始供体分区仍与完整染色体比对。
+- `--lgz-step1-mummer-scope gap-screen` 与 `--lgz-step2-mummer-scope gap-screen`（默认同时启用）：直接对 gap 侧翼窗口做 MUMmer 比对并投影回全染色体坐标，内置合成边界裁剪保护与针对含禁跨断点（fence）供体的定向全长解析。如需无条件全染色体基线比对，可显式传入 `full`。
 - optimized Step2 refill 会同轮合并侧翼查询，并复用经内容校验的 `.mmi` 索引。
 
 如需在**新建工作区**时回退为无筛选基线配置，可向 `run.sh` 或 `prepare.sh` 传入：

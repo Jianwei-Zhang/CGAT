@@ -240,7 +240,7 @@
         "tools/lgz_core/raw_cache.py": "664ba881faa1287aaa88a167d8899b40ea91c66f4e0175f91bbe319a913ea9b5",
         "tools/lgz_core/reference_rows.py": "0ed195a5362782b8c3f9fc615bc728862074db0280fe6c0d94bdc588b2191aaf",
         "tools/lgz_core/refill_batch.py": "3728ecec8525127c80e32964458c51e68cf40f762af454b9e08e4dff2afdb3df",
-        "tools/lgz_core/repair_common.py": "05f5aa9d934161f86a626e91fe9f17dd051f8bb05e2a20b71986c2d9fad9dd25",
+        "tools/lgz_core/repair_common.py": "cc1923db84716e60a26ad2eee30c3589f899a6d84b48ba24fe358a5059cfff31",
         "tools/lgz_core/repair_mummer.py": "f5444837a0044b51c41ce507eb75d5798b7a26c52bdd0ac870268988ecdc304a",
         "tools/lgz_core/repair_runtime.py": "40a21bb4fca0b21c068c855a9874fde202848a2b0755e7922f1347b2df6d2a12",
         "tools/lgz_core/repair_structural.py": "d3b4faa368b5193b2e244e5f842853134bebb721847620e090f5ee5f49b16f94",
@@ -261,7 +261,7 @@
         "tools/lgz_mummer_prewarm.py": "672c166adfd28a9eba5ec238e12fd831ae6c8eba37a4be566c3fd160e276febb",
         "tools/lgz_prepare_evidence.py": "8b87ec18b9ae20aa4304996cebce664d66e35319d1a82860e8ae9e07cc9e8e7f",
         "tools/lgz_prepare_inputs.py": "1f5547b748572840b698cbb637ec70f48fb45831e391050b9261dc7d0ac85b4e",
-        "tools/lgz_step1.py": "22e95c4cba42bd32ea99c8fa9774338f2b2e702f035c229a766a6e495db8f88f",
+        "tools/lgz_step1.py": "fb741c5e25fdaa19accc6091f506f745be31654492a28cd997272ba5a952ca36",
         "tools/lgz_step2.py": "0ba692afb4aea0d07288db63ae6e19be6629c0f5b05c2f72626e0ede0a2e6274",
         "tools/lgz_step3.py": "104e676e2bfc155e231ee30ab9126f75fcee29647bc74adca5d82890d9d922b8",
         "tools/lgz_telomere_finalize.py": "c2230936fdbbe836acd0940c1de646ca703d38bac7b77a1e6596dda0ade81dfe",
@@ -390,7 +390,7 @@
       "reference_launch_checkpoint_recipe_equal": true
     }
   ],
-  "base_prepare_sha256": "7c0cf481c218aae90b115b25be91901e018ac19485f19475d646d072207fcc87",
+  "base_prepare_sha256": "f0c94b009643524b7014c548ab492db6eed3c3a7ab5da6a7ff8824fe1ed3d502",
   "source_revision": {
     "worktree_source_bound_by_file_hashes": true
   }

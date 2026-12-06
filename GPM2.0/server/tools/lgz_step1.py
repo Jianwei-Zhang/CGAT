@@ -32,9 +32,9 @@ def main() -> None:
         choices=sorted(MUMMER_SCOPES),
         default=DEFAULT_STEP1_MUMMER_SCOPE,
         help=(
-            "Step1 MUMmer scope: full keeps the established path; gap-screen "
-            "aligns gap windows directly, resolving clipped fenced sources against "
-            "the complete Q0 chromosome (experimental, default: full)"
+            "Step1 MUMmer scope: gap-screen aligns gap windows directly, "
+            "resolving clipped fenced sources against the complete Q0 chromosome "
+            "(default: gap-screen; full preserves the complete alignment scope)"
         ),
     )
     args = parser.parse_args()

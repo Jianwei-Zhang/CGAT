@@ -202,8 +202,7 @@ above refer to their original matching runtime, not to a numbering migration.
 Newly prepared workflows enable the validated optimization route by default:
 
 - `--lgz-execution-profile optimized`: uses a shared CPU/memory-bounded `nucmer` pool, largest-target-first scheduling, verified partition FASTA reuse, exact anchor indexes, and coordinate-parse cache reuse while preserving deterministic output and tie-breaking order.
-- Step1 runs at **full scope** by default. `--lgz-step1-mummer-scope gap-screen` is experimental: a clipped query may miss competitors or change the repair strategy even if Q1 is identical. Use `full` for the reference evidence.
-- `--lgz-step2-mummer-scope gap-screen`: screens donor partitions safely by anchor before running full-chromosome alignment on selected partitions.
+- `--lgz-step1-mummer-scope gap-screen` and `--lgz-step2-mummer-scope gap-screen` (both enabled by default): align local gap-flank windows directly and project coordinates back to whole-chromosome space, with boundary-clip guards and source-specific full-chromosome resolution for fenced donor contigs. Pass `full` to run unconditional whole-chromosome alignment for reference audits.
 - Optimized Step2 refill batches same-round flank queries and reuses content-verified `.mmi` indexes.
 
 To fall back to the unscreened baseline profile when preparing a **new** workspace, pass:

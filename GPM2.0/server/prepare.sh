@@ -44,7 +44,7 @@ LGZ_QC_MEMORY_GB="80"
 LGZ_KMER_SIZE="21"
 LGZ_REFILL_MAX_LENGTH="1000000"
 LGZ_EXECUTION_PROFILE="optimized"
-LGZ_STEP1_MUMMER_SCOPE="full"
+LGZ_STEP1_MUMMER_SCOPE="gap-screen"
 LGZ_STEP2_MUMMER_SCOPE="gap-screen"
 
 usage() {
@@ -73,7 +73,7 @@ Usage:
     [--lgz-kmer-size <kmer_size>] \
     [--max-fill <bp>] \
     [--lgz-execution-profile optimized|baseline] \
-    [--lgz-step1-mummer-scope full|gap-screen] \
+    [--lgz-step1-mummer-scope gap-screen|full] \
     [--lgz-step2-mummer-scope gap-screen|full] \
     [--ds [<dataset_name>] <dataset_fasta_path> ...]
 
@@ -112,10 +112,10 @@ Behavior:
   - Reads do not filter q0 or rank LGZ donors in new workspaces; original LGZ outputs stay unchanged
   - --max-fill sets the Step2 optimized refill length limit in bp, default: 1000000
   - Legacy --grt-* options remain accepted aliases for --lgz-* options
-  - LGZ defaults: optimized execution, full Step1, anchor-safe gap-screen Step2
+  - LGZ defaults: optimized execution, direct gap-window gap-screen Step1 and Step2
   - --lgz-execution-profile baseline restores legacy scheduling and per-chromosome refill
   - Q0 selects one assembly backbone per chromosome using existing dataset-to-reference alignments.
-  - --lgz-step2-mummer-scope full restores the complete Step2 MUMmer alignment scope
+  - --lgz-step1-mummer-scope full / --lgz-step2-mummer-scope full restore the complete MUMmer alignment scope
   - Project-wide -f/--minimap-filter defaults to 0.005; an override may change alignments. No automatic calibration for new projects.
   - Discovers minimap2, nucmer, delta-filter, and show-coords from PATH and records their resolved paths
   - No reads: LGZ-only; later append with bash run_all.sh --hifi reads.fq.gz [--ont reads.fq.gz]
