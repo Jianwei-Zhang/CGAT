@@ -335,6 +335,26 @@ class MeasuredTailAdmission(unittest.TestCase):
             self.assertTrue(p.fits(task(1, size), [row(t)], 0))
             self.assertFalse(p.fits(task(2, size), [row(t), row(task(1, size))], 0))
 
+    def test_screen_giant_donor_fits_160gib_while_full_keeps_16x_floor(self):
+        # A 311 Mb maize donor under direct gap-window screening has base ~9.3 GiB.
+        # Full-chromosome GIANT still keeps 16*base (148.3 GiB), whereas screen
+        # uses 4*base (37.1 GiB) with the L/3 floor and scales up if a peak spikes.
+        s = sample(160, meter.JobProcSample)._replace(
+            own=148 * G, bound=148 * G, host=300 * G
+        )
+        p = Policy(s, 32, self.cutoff, 24 * G)
+        maize_bp = 311_000_000
+        base = 32 * maize_bp + 4 * 6_300_000
+        screen_t = Task("s1", ("screen", "t", "chr1", "b"), maize_bp, base, 1)
+        full_t = Task("f1", ("full", "t", "chr1", "b"), maize_bp, base, 2)
+        self.assertEqual(p.prices(screen_t), ((160 * G + 2) // 3,) * 2)
+        self.assertTrue(p.fits(screen_t, [], 0))
+        self.assertEqual(p.prices(full_t), (16 * base, 16 * base))
+        self.assertFalse(p.fits(full_t, [], 0))
+        # Observed high peak on a screen GIANT still raises price immediately.
+        p.stats(screen_t).observe("s1", base, 70 * G)
+        self.assertEqual(p.prices(screen_t)[0], (5 * 70 * G + 3) // 4)
+
 
 class FastScan(unittest.TestCase):
     group = "/batch/container_12_rg0_e01"

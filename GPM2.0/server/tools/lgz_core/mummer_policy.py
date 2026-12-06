@@ -130,7 +130,8 @@ class Policy:
             prior = max((max(peer.high, ceil(peer.ratio * b)) for (k, _), peer in self.cohorts.items()
                          if k[:2] + k[3:] == band), default=0)
         if task.size >= GIANT:
-            p = max((L + 2) // 3, 16 * b, (5 * prior + 3) // 4, task.high)
+            floor = 4 * b if task.cohort and task.cohort[0] == "screen" else 16 * b
+            p = max((L + 2) // 3, floor, (5 * prior + 3) // 4, task.high)
             return p, p
         if self._tail(task) and len(c.rows) >= TAIL_PROBE_ROWS:
             p = max(2 * b, (3 * known + 1) // 2, prior)
