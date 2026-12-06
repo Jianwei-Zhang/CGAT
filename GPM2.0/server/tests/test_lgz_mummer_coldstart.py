@@ -789,3 +789,142 @@ class MultiSchedulerScopeTests(unittest.TestCase):
             self.assertEqual(len(calls), 3)
             self.assertTrue(calls[-1][1])
             self.assertFalse(scratch.exists())
+
+    def test_exiting_zombie_child_detached_to_root_cgroup_is_not_migration(self):
+        cases = [
+            (
+                "donau",
+                "0::/batch/container_555_rg0_a",
+                {},
+                (200 * G, "donau", 256 * G),
+            ),
+            (
+                "slurm",
+                "0::/slurm/uid_1000/job_555/step_0",
+                {"SLURM_JOB_ID": "555", "SLURM_MEM_PER_NODE": str(256 * 1024)},
+                (None, "scheduler_unavailable", None),
+            ),
+            (
+                "lsf",
+                "1:memory:/lsf/cluster/job.777.1234.1",
+                {"LSB_JOBID": "777", "LSB_DJOB_MEMLIMIT": str(256 * 1024), "LSF_UNIT_FOR_LIMITS": "MB"},
+                (None, "scheduler_unavailable", None),
+            ),
+        ]
+        for label, cg, env, grant in cases:
+            for exit_state in ("Z", "X"):
+                with self.subTest(scheduler=label, exit_state=exit_state):
+                    proc = self._make_proc(cg)
+                    child = proc / "99999"
+                    child.mkdir()
+                    (child / "stat").write_text(f"99999 (nucmer) R {os.getpid()} " + "0 " * 17 + "77 0")
+                    (child / "statm").write_text("16 16")
+                    (child / "status").write_text("VmSwap: 0 kB")
+                    (child / "cgroup").write_text(cg)
+
+                    real_read_bytes = Path.read_bytes
+
+                    def race_to_zombie(path):
+                        if path == child / "statm":
+                            # Simulate Linux do_exit() -> cgroup_exit() moving an exiting
+                            # child to root cgroup '/' before waitpid() reaps it.
+                            (child / "stat").write_text(
+                                f"99999 (nucmer) {exit_state} {os.getpid()} " + "0 " * 17 + "77 0"
+                            )
+                            (child / "cgroup").write_text("0::/\n" if cg.startswith("0::") else "1:memory:/\n")
+                        return real_read_bytes(path)
+
+                    errors = []
+                    with patch.object(Path, "read_bytes", race_to_zombie), \
+                         patch.object(meter, "host_available", return_value=400 * G):
+                        s = meter.fast_job_sample(grant, proc=proc, env=env, on_unavailable=errors.append)
+                    self.assertIsInstance(s, meter.JobProcSample)
+                    self.assertEqual(errors, [])
+                    self.assertEqual(s.limit - s.own, 8 * os.sysconf("SC_PAGE_SIZE"))
+
+    def test_live_child_cgroup_migration_still_refuses_immediately(self):
+        cg = "0::/slurm/uid_1000/job_555/step_0"
+        env = {"SLURM_JOB_ID": "555", "SLURM_MEM_PER_NODE": str(256 * 1024)}
+        proc = self._make_proc(cg)
+        child = proc / "99998"
+        child.mkdir()
+        (child / "stat").write_text(f"99998 (nucmer) S {os.getpid()} " + "0 " * 17 + "77 0")
+        (child / "statm").write_text("16 16")
+        (child / "status").write_text("VmSwap: 0 kB")
+        (child / "cgroup").write_text(cg)
+
+        real_read_bytes = Path.read_bytes
+
+        def migrate_live(path):
+            if path == child / "statm":
+                (child / "cgroup").write_text("0::/slurm/uid_1000/job_999/step_0\n")
+            return real_read_bytes(path)
+
+        errors = []
+        with patch.object(Path, "read_bytes", migrate_live), \
+             patch.object(meter, "host_available", return_value=400 * G):
+            s = meter.fast_job_sample(
+                (None, "scheduler_unavailable", None), proc=proc, env=env, on_unavailable=errors.append
+            )
+        self.assertIsNone(s)
+        self.assertTrue(any("process migrated while sampling" in msg for msg in errors))
+
+    def test_iter_n_runs_and_sha256_ascii_match_regex_across_chunk_boundaries(self):
+        import re
+        from server.tools.lgz_core import common, stage_io
+
+        samples = [
+            "",
+            "ACGT" * 80,
+            "A" * 200 + "N" * 99 + "A" * 200,
+            "A" * 200 + "N" * 100 + "A" * 200,
+            "A" * 210 + "N" * 100 + "A" * 200,  # straddles chunk=250
+            "A" * 151 + "N" * 99 + "N" * 1 + "A" * 50,  # ends right at chunk=250
+            "N" * 100 + "A" * 50 + "N" * 600 + "C" * 30 + "N" * 99 + "T" * 10 + "N" * 101,
+            "N" * 800,
+        ]
+        for seq in samples:
+            expected = [(m.start(), m.end()) for m in re.finditer(r"N{100,}", seq)]
+            self.assertEqual(list(common.iter_n_runs(seq, 100, chunk_size=250)), expected)
+            self.assertEqual(common.has_n_run(seq, 100, chunk_size=250), bool(expected))
+            self.assertEqual(
+                common.sha256_ascii(seq, chunk_size=128),
+                common.sha256_bytes(seq.encode("ascii")),
+            )
+            gaps = stage_io.gap_objects("chr1", "q0", seq)
+            self.assertEqual([(g["start0"], g["end0"]) for g in gaps], expected)
+
+    def test_controller_loop_spaces_retries_after_slow_epoch(self):
+        now = time.monotonic()
+        s = meter.JobProcSample(now, 320 * G, 280 * G, 280 * G, 300 * G, 0, "/batch/container_9_rg0_a")
+        legacy = MagicMock(capacity=16, tail=32 << 20)
+        legacy.base.side_effect = lambda size, q: max(512 << 20, 32 * size + 4 * q)
+        legacy.pool = MagicMock()
+        cancel = threading.Event()
+        wait_timeouts = []
+        calls = 0
+
+        with patch.object(Controller, "_loop", return_value=None):
+            ctrl = Controller(legacy, cancel, "adaptive", (280 * G, "donau", 320 * G), s, 32 * G)
+        ctrl.POLL_SECONDS = 0.2
+
+        def slow_epoch():
+            nonlocal calls
+            calls += 1
+            time.sleep(0.08)
+            if calls >= 2:
+                ctrl.stop.set()
+
+        real_wait = ctrl.wake.wait
+
+        def record_wait(timeout=None):
+            wait_timeouts.append(timeout)
+            return real_wait(0.01)
+
+        ctrl._epoch = slow_epoch
+        ctrl.wake.wait = record_wait
+        Controller._loop(ctrl)
+        self.assertGreaterEqual(len(wait_timeouts), 1)
+        # First poll timeout must reflect full POLL_SECONDS after slow_epoch(),
+        # not collapse to 0.01s from pre-epoch `now`.
+        self.assertGreater(wait_timeouts[0], 0.15)

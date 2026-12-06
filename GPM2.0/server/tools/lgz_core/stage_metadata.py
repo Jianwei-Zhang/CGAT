@@ -63,18 +63,18 @@ def read_donor_fragments(
         fragment = sequence[start - 1 : end]
         if (
             int(row["fragment_length"]) != len(fragment)
-            or row["sequence_sha256"] != sha256_bytes(fragment.encode("ascii"))
-            or re.search(r"N{100,}", fragment)
+            or row["sequence_sha256"] != sha256_ascii(fragment)
+            or has_n_run(fragment)
         ):
             fail("D0 fragment content or checksum is invalid")
         actual_by_record[row["fasta_record_name"]].append((start, end))
     for record_name, sequence in donor_records.items():
         expected: list[tuple[int, int]] = []
         cursor = 0
-        for match in re.finditer(r"N{100,}", sequence):
-            if cursor < match.start():
-                expected.append((cursor + 1, match.start()))
-            cursor = match.end()
+        for start0, end0 in iter_n_runs(sequence):
+            if cursor < start0:
+                expected.append((cursor + 1, start0))
+            cursor = end0
         if cursor < len(sequence):
             expected.append((cursor + 1, len(sequence)))
         if sorted(actual_by_record.get(record_name, [])) != expected:

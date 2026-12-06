@@ -247,21 +247,21 @@ def q_rows_for_paths(
 
 def gap_objects(chromosome: str, q_version: str, sequence: str) -> list[dict[str, object]]:
     objects: list[dict[str, object]] = []
-    for index, match in enumerate(re.finditer(r"N{100,}", sequence), start=1):
+    for index, (start0, end0) in enumerate(iter_n_runs(sequence), start=1):
         identity = {
             "q_version": q_version,
             "chr": chromosome,
             "index": index,
-            "start": match.start() + 1,
-            "end": match.end(),
-            "sequence_sha256": sha256_bytes(match.group().encode("ascii")),
+            "start": start0 + 1,
+            "end": end0,
+            "sequence_sha256": sha256_ascii(sequence[start0:end0]),
         }
         objects.append(
             {
                 "chr": chromosome,
                 "object_id": stable_id("gap", identity, 20),
-                "start0": match.start(),
-                "end0": match.end(),
+                "start0": start0,
+                "end0": end0,
                 "index": index,
             }
         )

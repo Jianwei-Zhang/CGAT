@@ -184,7 +184,7 @@ def mummer_partition_manifest(partitions: list[list[tuple[str, str]]]) -> list[d
     return [
         {"partition": index, "records": [
             {"name": name, "length": len(sequence),
-             "sha256": sha256_bytes(sequence.encode("ascii"))}
+             "sha256": sha256_ascii(sequence)}
             for name, sequence in partition]}
         for index, partition in enumerate(partitions, start=1)
     ]
@@ -1273,7 +1273,7 @@ def projection_header(stage, chromosome, source_hash, sequence, windows, query_d
     return {"schema_version": WINDOW_POLICY["projection"], "coordinate_system": "mummer_1_based_closed",
             "stage": stage, "chr": chromosome,
             "q_source_sha256": source_hash, "chromosome_length": len(sequence),
-            "q_chromosome_sha256": sha256_bytes(sequence.encode("ascii")),
+            "q_chromosome_sha256": sha256_ascii(sequence),
             "window_query_sha256": query_digest, "windows": windows,
             "geometry": {"search_range": PATCH_MAX_ANCHOR_DISTANCE if stage == "step1" else CORRECTION_SEARCH_RANGE,
                          "guard_bp": STEP1_SCREEN_GUARD_BP if stage == "step1" else MUMMER_MIN_ALIGNMENT}}
@@ -1456,7 +1456,7 @@ def cached_mummer_chromosome(
         "stage": stage,
         "chr": chromosome,
         "q_source_sha256": q_source_sha256,
-        "q_chromosome_sha256": header["q_chromosome_sha256"] if direct else sha256_bytes(q_sequence.encode("ascii")),
+        "q_chromosome_sha256": header["q_chromosome_sha256"] if direct else sha256_ascii(q_sequence),
         "q_segments_sha256": json_hash(q_segment_rows),
         "query_artifact_sha256": query_sha256,
         "target_kind": target_kind,
@@ -1700,7 +1700,7 @@ def collect_mummer(
 
     def align(chromosome: str):
         chromosome_rows = [row for row in q_rows if row["chr"] == chromosome]
-        should_align = bool(donor_records) and bool(gap_objects(chromosome, stage, records[chromosome]))
+        should_align = bool(donor_records) and has_n_run(records[chromosome])
         chromosome_scope = mummer_scope
         parsed = [] if optimized else None
         receipt = {}

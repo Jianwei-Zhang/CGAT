@@ -148,6 +148,47 @@ def canonical_json(value: object) -> str:
 def sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
+def sha256_ascii(sequence: str, chunk_size: int = 4 << 20) -> str:
+    """Hash an ASCII sequence in bounded chunks to avoid large temp buffers and long GIL holds."""
+    if len(sequence) <= chunk_size:
+        return hashlib.sha256(sequence.encode("ascii")).hexdigest()
+    digest = hashlib.sha256()
+    for offset in range(0, len(sequence), chunk_size):
+        digest.update(sequence[offset : offset + chunk_size].encode("ascii"))
+    return digest.hexdigest()
+
+def iter_n_runs(sequence: str, min_length: int = Q_GAP_LENGTH, chunk_size: int = 16 << 20):
+    """Yield (start0, end0) for every maximal 'N' run of length >= min_length without long GIL stalls."""
+    if min_length <= 0:
+        raise ValueError("min_length must be positive")
+    needle = "N" * min_length
+    length = len(sequence)
+    step = max(chunk_size, min_length * 2)
+    pos = 0
+    while pos < length:
+        limit = min(length, pos + step)
+        idx = sequence.find(needle, pos, limit)
+        if idx < 0:
+            if limit >= length:
+                break
+            pos = max(pos + 1, limit - (min_length - 1))
+            continue
+        while idx > 0 and sequence[idx - 1] == "N":
+            idx -= 1
+        end = idx + min_length
+        while end < length and sequence[end] == "N":
+            block = sequence[end : end + (1 << 20)]
+            advance = len(block) - len(block.lstrip("N"))
+            if not advance:
+                break
+            end += advance
+        yield idx, end
+        pos = end
+
+def has_n_run(sequence: str, min_length: int = Q_GAP_LENGTH, chunk_size: int = 16 << 20) -> bool:
+    """Return True if sequence contains any 'N' run of length >= min_length without long GIL stalls."""
+    return next(iter_n_runs(sequence, min_length, chunk_size), None) is not None
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -177,14 +218,15 @@ def donor_fragment_rows(
         sequence = sequences[(member["dataset_name"], member["contig_name"])]
         intervals: list[tuple[int, int]] = []
         cursor = 0
-        for match in re.finditer(r"N{100,}", sequence):
-            if cursor < match.start():
-                intervals.append((cursor, match.start()))
-            cursor = match.end()
+        for start0, end0 in iter_n_runs(sequence):
+            if cursor < start0:
+                intervals.append((cursor, start0))
+            cursor = end0
         if cursor < len(sequence):
             intervals.append((cursor, len(sequence)))
         for start0, end0 in intervals:
             fragment = sequence[start0:end0]
+            fragment_sha256 = sha256_ascii(fragment)
             fragment_start = start0 + 1
             fragment_end = end0
             fragment_id = stable_id(
@@ -194,7 +236,7 @@ def donor_fragment_rows(
                     "member_id": member["member_id"],
                     "start": fragment_start,
                     "end": fragment_end,
-                    "sequence_sha256": sha256_bytes(fragment.encode("ascii")),
+                    "sequence_sha256": fragment_sha256,
                 },
                 20,
             )
@@ -207,7 +249,7 @@ def donor_fragment_rows(
                     "fragment_start": fragment_start,
                     "fragment_end": fragment_end,
                     "fragment_length": len(fragment),
-                    "sequence_sha256": sha256_bytes(fragment.encode("ascii")),
+                    "sequence_sha256": fragment_sha256,
                     "left_boundary": str(start0 == 0).lower(),
                     "right_boundary": str(end0 == len(sequence)).lower(),
                 }

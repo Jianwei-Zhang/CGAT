@@ -206,11 +206,14 @@ def process_rss(proc, member, *, scope=None, pid=None, charge_swap=False):
             if p.stat().st_uid != os.getuid():
                 continue
             stat = (p / "stat").read_bytes().rsplit(b")", 1)[1].split()
+            entry_pid = int(p.name)
+            if entry_pid != pid and stat[0] in (b"Z", b"X", b"x"):
+                continue
             if scope and not any(
                 Path(m).is_relative_to(scope) for _, m in memberships(p / "cgroup")
             ):
                 continue
-            rows[int(p.name)] = (int(stat[1]), stat[19])
+            rows[entry_pid] = (int(stat[1]), stat[19])
         except (FileNotFoundError, ProcessLookupError):
             if p.exists():
                 raise ValueError(f"unreadable live process: {p}")
@@ -245,11 +248,23 @@ def process_rss(proc, member, *, scope=None, pid=None, charge_swap=False):
                         break
             if rss < 0:
                 raise ValueError("negative RSS")
-            if (p / "stat").read_bytes().rsplit(b")", 1)[1].split()[19] != rows[i][1]:
+            stat = (p / "stat").read_bytes().rsplit(b")", 1)[1].split()
+            if stat[19] != rows[i][1]:
                 raise ValueError("pid changed during RSS sampling")
+            if i != pid and stat[0] in (b"Z", b"X", b"x"):
+                continue
             if scope and not any(
                 Path(m).is_relative_to(scope) for _, m in memberships(p / "cgroup")
             ):
+                # Linux cgroup_exit() moves exiting tasks to the root cgroup before
+                # waitpid() reaps the zombie. Re-check state so genuine live
+                # migrations still fail while exiting children are skipped cleanly.
+                if i != pid:
+                    recheck = (p / "stat").read_bytes().rsplit(b")", 1)[1].split()
+                    if recheck[19] != rows[i][1]:
+                        raise ValueError("pid changed during RSS sampling")
+                    if recheck[0] in (b"Z", b"X", b"x"):
+                        continue
                 raise ValueError("process migrated while sampling")
             pages += rss
         except (FileNotFoundError, ProcessLookupError):

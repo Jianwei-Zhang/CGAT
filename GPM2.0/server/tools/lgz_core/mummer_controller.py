@@ -439,7 +439,7 @@ class Controller:
                 now = time.monotonic()
                 if not self.loss and now >= due:
                     self._epoch()
-                    due = now + self.POLL_SECONDS
+                    due = time.monotonic() + self.POLL_SECONDS
                 transfer = []
                 with self.lock:
                     if self.cancel.is_set():
