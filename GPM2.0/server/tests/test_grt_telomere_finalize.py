@@ -73,9 +73,12 @@ class GrtTelomereFinalizeTests(unittest.TestCase):
         # Install metadata variants before the current q0 freeze. Finalized
         # schema-3 evidence must not be edited to manufacture an assignment.
         assigned = assignments[-1]
-        if assignment_variant == "signed":
+        if assignment_variant in {"signed", "signed_weak_secondary"}:
             assigned["anchor_start"] = "-205687"
-            assignments.append({**assigned, "assigned_chr_name": "Chr02", "anchor_start": "-172703"})
+            secondary = {**assigned, "assigned_chr_name": "Chr02", "anchor_start": "-172703"}
+            if assignment_variant == "signed_weak_secondary":
+                secondary.update(support_bp=14000, support_percent="70.000")
+            assignments.append(secondary)
         elif assignment_variant == "cross_chr":
             assigned["assigned_chr_name"] = "Chr02"
         elif assignment_variant != "normal":
@@ -101,10 +104,11 @@ class GrtTelomereFinalizeTests(unittest.TestCase):
             handle.write(
                 "s_tel_assigned\t20000\t0\t20000\t+\tChr01\t60000\t0\t20000\t20000\t20000\t60\n"
             )
-        if assignment_variant == "signed":
+        if assignment_variant in {"signed", "signed_weak_secondary"}:
             with (server / "runs/support_vs_ref/result.paf").open("a", encoding="utf-8") as handle:
-                handle.write("s_tel_assigned\t20000\t1000\t20000\t+\tChr02\t60000\t100\t19100"
-                             "\t19000\t19000\t60\tcg:Z:19000M\n")
+                span = 14000 if assignment_variant == "signed_weak_secondary" else 19000
+                handle.write(f"s_tel_assigned\t20000\t1000\t{1000 + span}\t+\tChr02\t60000\t100\t{100 + span}"
+                             f"\t{span}\t{span}\t60\tcg:Z:{span}M\n")
         from server.tests.q0_test_support import seed_q0_evidence
         seed_q0_evidence(server)
         completed = subprocess.run(

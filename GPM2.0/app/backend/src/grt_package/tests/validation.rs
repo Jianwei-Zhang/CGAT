@@ -930,6 +930,46 @@ fn historical_source_free_edits_and_structural_guidance_do_not_require_source_se
     }
 }
 
+// Import contract only: delete the synthetic N + repeated prefix from q1.
+// This path exercises the importer on every OS without a shell or mapper.
+#[test]
+fn imports_guideless_step2_boundary_without_external_tools() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    copy_tree(&fixture_root(), root);
+    let q1 = root.join("grt/q/q1.fa");
+    let original = sha256_file(&q1).unwrap();
+    fs::write(&q1, ">Chr01\nAAAANCCCCC\n").unwrap();
+    let new_hash = sha256_file(&q1).unwrap();
+    let stages = root.join("metadata/grt_stage_status.tsv");
+    let rows = fs::read_to_string(&stages)
+        .unwrap()
+        .replace(&format!("q1\t{original}"), &format!("q1\t{new_hash}"));
+    fs::write(stages, rows).unwrap();
+    let event = serde_json::json!({
+        "event_id": "boundary-test", "object_id": "gap-test", "run_id": "run-test",
+        "stage": "step2", "chr": "Chr01", "action": "correct_boundary", "status": "accepted",
+        "reason": "step2_guideless_dovetail_v1", "source": null, "source_card_key": "",
+        "final_path_segment_id": "", "evidence_ids": [], "usage_ids": [],
+        "q_before": {"version": "q1", "start": 5, "end": 6, "sha256": new_hash},
+        "q_after": {"version": "q2", "start": 5, "end": 5, "sha256": original},
+        "edit": {"operation": "replace_interval", "replacement_kind": "none", "replacement_length": 0,
+                 "input_coordinate_space": "after_refills_1_based_closed", "input_start": 5, "input_end": 6,
+                 "replacement_sequence_sha256": sha256_bytes(b"")},
+        "suppressed": {"dataset": "support", "contig": "donor1", "start": 0, "end": 1}
+    });
+    let mut events = fs::OpenOptions::new()
+        .append(true)
+        .open(root.join("metadata/grt_events.jsonl"))
+        .unwrap();
+    writeln!(events, "{event}").unwrap();
+    drop(events);
+    assert_guideless_boundary_import(root);
+}
+
+// The producer fixture executes POSIX scripts. Keep its independent end-to-end
+// check mandatory on Unix; Windows runs the portable import contract above.
+#[cfg(unix)]
 #[test]
 fn imports_generated_guideless_step2_boundary_without_a_donor_card() {
     let temp = tempdir().unwrap();
@@ -946,15 +986,18 @@ fn imports_generated_guideless_step2_boundary_without_a_donor_card() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let root = temp.path().join("gpm_server");
-    validate_grt_package(&root).unwrap();
+    assert_guideless_boundary_import(&temp.path().join("gpm_server"));
+}
+
+fn assert_guideless_boundary_import(root: &Path) {
+    validate_grt_package(root).unwrap();
     let events = fs::read_to_string(root.join("metadata/grt_events.jsonl")).unwrap();
     let event = events
         .lines()
         .map(|s| serde_json::from_str::<Value>(s).unwrap())
         .find(|e| e["reason"] == "step2_guideless_dovetail_v1")
         .unwrap();
-    let (outcome, _) = crate::importer::import_from_extracted_bundle(&root).unwrap();
+    let (outcome, _) = crate::importer::import_from_extracted_bundle(root).unwrap();
     let trace = load_grt_event_trace(
         &outcome.project_db_path,
         event["event_id"].as_str().unwrap(),

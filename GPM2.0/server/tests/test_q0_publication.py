@@ -152,7 +152,7 @@ class Q0PublicationTests(unittest.TestCase):
             name: (root / name).read_bytes()
             for name in (FREEZE, SELECTION, "grt/checkpoints/donor_freeze.json")
         }
-        args = argparse.Namespace(server_dir=root, threads=1)
+        args = argparse.Namespace(server_dir=root, reads=[], reads_qc="standard", threads=1, memory_gb=80, kmer_size=21)
         with (
             mock.patch.object(producer, "publication_identity", return_value="new-science"),
             mock.patch.object(
@@ -161,6 +161,36 @@ class Q0PublicationTests(unittest.TestCase):
         ):
             producer.prepare(args)
         self.assertEqual(before, {name: (root / name).read_bytes() for name in before})
+
+    def test_pre_assignment_v3_cache_does_not_acquire_new_authority(self):
+        fixture, _ = bridge_fixture()
+        root = complete_workspace(fixture, self.directory)
+        self.assertEqual(run_prepare(root).returncode, 0)
+        path = root / "grt/checkpoints/donor_freeze.json"
+        checkpoint = json.loads(path.read_bytes())
+        # Represent the narrower inventory of a pre-1B v3 producer.
+        payload = checkpoint["fingerprint_payload"]
+        payload.pop("assignment_policy")
+        payload.pop("repair_matrix_manifest_sha256")
+        payload["q0_publication_identity"] = "previous-builder"
+        checkpoint["input_fingerprint"] = producer.sha256_bytes(producer.canonical_json(payload).encode())
+        path.write_text(json.dumps(checkpoint))
+        status = root / "metadata/grt_stage_status.tsv"
+        rows = read_tsv(status)
+        rows[0]["checkpoint_sha256"] = sha256_file(path)
+        write_tsv(status, list(rows[0]), rows)
+        (root / "runs/a_vs_ref/command.sh").write_text("# not bound by the historical producer\n")
+        tracked = [root / FREEZE, root / SELECTION, path]
+        before = [(p.stat().st_mtime_ns, sha256_file(p)) for p in tracked]
+        result = run_prepare(root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("LGZ prepare inputs are current:", result.stdout)
+        self.assertEqual(before, [(p.stat().st_mtime_ns, sha256_file(p)) for p in tracked])
+        # An unbound replacement checkpoint is not a cache miss to rebuild.
+        path.write_bytes(path.read_bytes() + b"\n")
+        result = run_prepare(root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid published donor freeze checkpoint", result.stderr)
 
     def test_reordering_dataset_metadata_preserves_q0_source_choices(self):
         fixture, truth = bridge_fixture()
@@ -174,7 +204,7 @@ class Q0PublicationTests(unittest.TestCase):
         stale_metadata.write_text("{}\n")
         rows = read_tsv(root / "metadata/datasets.tsv")
         write_tsv(root / "metadata/datasets.tsv", SCHEMA["tables"]["metadata/datasets.tsv"]["header"], list(reversed(rows)))
-        seed_q0_evidence(root)
+        # Only reorder the catalog; do not publish a different Step 19 receipt.
         completed = run_prepare(root)
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(dict(read_fasta(root / "grt/q/q0.fa")), {"chr1": truth[2600:]})

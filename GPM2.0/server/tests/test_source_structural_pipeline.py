@@ -19,6 +19,23 @@ from server.tools.lgz_core.source_intervals import SourceAuthorization
 from server.tools.lgz_core.stage_io import load_q_paths, source_catalog
 
 
+def terminal_extension_workspace(directory):
+    """Unassigned terminal donor with a bound whole-reference search on both sources."""
+    backbone, terminal = dna(50000, 601), "TTTAGGG" * 80
+    fixture = EvidenceFixture({"chr1": 60000})
+    fixture.reference_sequences = {"chr1": backbone + dna(10000, 602)}
+    source = fixture.source("backbone", backbone, dataset="primary")
+    donor = fixture.source("tel", backbone[-30000:] + terminal)
+    fixture.ref(source, (0, 50000), (0, 50000))
+    fixture.ref(donor, (0, 30000), (20000, 50000))
+    root = complete_workspace(fixture, directory, unassign=(donor,))
+    for ds in (source.dataset, donor.dataset):
+        (root / f"runs/{ds}_vs_ref/command.sh").write_text(
+            f"minimap2 -c -x asm10 ../../data/reference/ref.fa ../../data/datasets/{ds}.fa > result.paf\n"
+        )
+    return root, backbone, terminal
+
+
 class RealSourceStructuralPipelineTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -126,6 +143,8 @@ class RealSourceStructuralPipelineTests(unittest.TestCase):
             right = fixture.source("right", common + after, dataset="backbone")
             fixture.ref(left, (0, 13000), (0, 13000))
             fixture.ref(right, (12000, 25000), (25000, 38000))
+            # Only the released prefix supports chr2; the chr1 flank remains occupied.
+            fixture.ref(right, (0, 12000), (20000, 32000), chromosome="chr2")
             fixture.source("bridge", before[-4000:] + common + after[:4000], dataset="z-guide")
             x_prefix, y_suffix = dna(20000, 504), dna(21000, 505)
             x = fixture.source("x", x_prefix + common[:2000], dataset="chr2_ds")
@@ -196,16 +215,16 @@ class RealSourceStructuralPipelineTests(unittest.TestCase):
 
     def test_real_terminal_extension_uses_frozen_dtel_and_live_source_guard(self):
         with tempfile.TemporaryDirectory() as directory:
-            fixture = EvidenceFixture({"chr1": 60000})
-            backbone, terminal = dna(50000, 601), "TTTAGGG" * 80
-            source = fixture.source("backbone", backbone)
-            fixture.ref(source, (0, len(backbone)), (0, len(backbone)))
-            fixture.source("tel", backbone[-30000:] + terminal)
-            root = complete_workspace(fixture, Path(directory))
+            root, backbone, terminal = terminal_extension_workspace(Path(directory))
             prepared = run_prepare(root)
             self.assertEqual(prepared.returncode, 0, prepared.stderr)
             self.assertEqual(dict(read_fasta(root / "grt/q/q0.fa")), {"chr1": backbone})
             self.assertEqual(self.run_pipeline(root), {"chr1": backbone + terminal})
+            ledger = json.loads((root / "grt/evidence/step3/assignment_decisions.json").read_bytes())
+            self.assertTrue(any(c["source_contig"] == "tel" and c["outcome"] == "accepted"
+                                and c["assignment_decision"]["tier"] == 2
+                                and c["assignment_anchor_proof"]["schema"] == "terminal_unique_anchor_v1"
+                                for c in ledger))
             terminal_evidence = [row for row in read_tsv(root / "metadata/grt_evidence_registry.tsv")
                                  if row["stage"] == "step3" and row["status"] == "accepted"
                                  and row["evidence_type"] in {"mummer_telomere_anchor", "minimap2_terminal_overlap_validation"}]

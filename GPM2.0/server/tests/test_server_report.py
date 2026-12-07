@@ -22,7 +22,7 @@ from server_report import ReportSession, prepare_finish, prepare_start, record_g
 from server_report_collect import capture_final, final_summary, paf_summary, table as collect_report_table
 from server_report_io import SCHEMA, digest, fasta_stats, read_json, write_json
 from render_server_report import REPORT_PREVIEW_ROWS, project_report_facts, render
-import test_run_all_runner as runner_fixture
+from server.tests import test_run_all_runner as runner_fixture
 
 
 class ServerReportTests(unittest.TestCase):
@@ -399,17 +399,10 @@ def make_grt_report_fixture(root: Path) -> tuple[Path, dict]:
     This no longer calls the removed schema-2 q0 producer. The terminal donor
     gives a real accepted source event for report reconciliation and replay.
     """
-    from server.tests.test_q0_admission import EvidenceFixture, dna
-    from server.tests.test_q0_publication import complete_workspace
-    from server.tests.test_source_structural_pipeline import RealSourceStructuralPipelineTests
+    from server.tests.test_source_structural_pipeline import RealSourceStructuralPipelineTests, terminal_extension_workspace
 
     RealSourceStructuralPipelineTests.setUpClass()
-    fixture = EvidenceFixture({"chr1": 60000})
-    backbone = dna(50000, 601)
-    source = fixture.source("primary", backbone)
-    fixture.ref(source, (0, len(backbone)), (0, len(backbone)))
-    fixture.source("tel", backbone[-30000:] + "TTTAGGG" * 80)
-    server = complete_workspace(fixture, root)
+    server, _, _ = terminal_extension_workspace(root)
     step_tools = {name.replace("-", "_"): Path(path) for name, path in RealSourceStructuralPipelineTests.tools.items()}
     step_tools["minimap2"] = Path(shutil.which("minimap2"))
     tel_tools = step_tools

@@ -676,6 +676,19 @@ printf 'craq-end:%s\\n' "$dataset" >> "$FAKE_QC_LOG"
             self.assertIn("CACHE_HIT", rebuilt.stdout)
             self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), 19)
 
+            # Both read content and read identity belong to the preparation recipe.
+            for new_path in (False, True):
+                if new_path:
+                    reads = reads.rename(root / "renamed.fastq")
+                else:
+                    reads.write_text("@r2\nTGCA\n+\n!!!!\n", encoding="utf-8")
+                before = log.read_text().splitlines()
+                changed = self.run_tool(server, "--reads", reads, "--reads-qc", "full", "--threads", "8",
+                                        "--meryl", fake_bin / "meryl", "--merqury", fake_bin / "merqury.sh",
+                                        "--craq", fake_bin / "craq", env=env)
+                self.assertEqual(changed.returncode, 0, changed.stderr)
+                self.assertEqual(log.read_text().splitlines()[len(before)], "meryl")
+
     def test_atomic_publish_restores_previous_outputs_when_metadata_install_fails(self):
         with tempfile.TemporaryDirectory() as temporary_dir:
             root = Path(temporary_dir)

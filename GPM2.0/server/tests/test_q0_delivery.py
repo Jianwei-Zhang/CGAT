@@ -167,12 +167,7 @@ class Q0DeliveryTests(unittest.TestCase):
 
     def test_real_telomere_event_and_q0_root_have_separate_provenance(self):
         with tempfile.TemporaryDirectory() as directory:
-            fixture = EvidenceFixture({"chr1": 60000})
-            backbone, terminal = dna(50000, 601), "TTTAGGG" * 80
-            source = fixture.source("backbone", backbone)
-            fixture.ref(source, (0, len(backbone)), (0, len(backbone)))
-            fixture.source("tel", backbone[-30000:] + terminal)
-            root = complete_workspace(fixture, Path(directory))
+            root, backbone, terminal = pipeline.terminal_extension_workspace(Path(directory))
             prepared = run_prepare(root)
             self.assertEqual(prepared.returncode, 0, prepared.stderr)
             self.assertEqual(self.run_pipeline(root), {"chr1": backbone + terminal})
@@ -181,8 +176,8 @@ class Q0DeliveryTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             validate_contract(root)
             cards = {card["dataset_name"]: card for card in read_tsv(root / "metadata/grt_used_contigs.tsv")}
-            self.assertEqual(set(cards), {"backbone", "tel"})
-            self.assertEqual(json.loads(cards["backbone"]["accepted_event_ids_json"]), [])
+            self.assertEqual(set(cards), {"primary", "tel"})
+            self.assertEqual(json.loads(cards["primary"]["accepted_event_ids_json"]), [])
             self.assertEqual(len(json.loads(cards["tel"]["accepted_event_ids_json"])), 1)
             self.assertEqual(cards["tel"]["original_assignment"], "unplaced")
             self.assertTrue(json.loads(cards["tel"]["pairwise_evidence_ids_json"]))

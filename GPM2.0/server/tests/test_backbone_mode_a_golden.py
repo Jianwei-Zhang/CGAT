@@ -13,7 +13,7 @@ from refinement_native import ADAPTER_FILES
 class LegacyIdentity(unittest.TestCase):
     def test_legacy_science(self):
         self.assertEqual(
-            publication_identity(), "q0-publication-63c74b400faee2ccbf9b1400"
+            publication_identity(), "q0-publication-e7667aeac72572fcf7c2d65d"
         )
         hashes = json.loads(
             Path(__file__).with_name("backbone_mode_a_golden.json").read_bytes()
