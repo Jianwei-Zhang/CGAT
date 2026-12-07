@@ -24,7 +24,9 @@ from telomere_alignment_cache import (
     validate_producer_receipt,
 )
 from telomere_tools import resolve, load_lock, runtime_path, python_command
-from workspace_migration import sync_directories
+from workspace_migration import durable_json, sync_directories
+
+BAM_READY_SCHEMA = "cgat.telomere-bam-ready.v1"
 
 
 def bind_reads(evidence, conversions):
@@ -61,14 +63,81 @@ def _source_signature(path: Path) -> tuple[tuple[int, int, int, int, int, int], 
     return ident, sha256_file(path)
 
 
-def _write_exact_durable_bytes(dest: Path, payload: bytes) -> None:
+def _fsync_file(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _ensure_contained_regular_dir(root: Path, directory: Path) -> None:
+    """Verify all existing ancestors are non-symlinked and contained in root BEFORE creating any directory.
+
+    Fsyncs every newly created directory level up to its parent.
+    """
+    root_resolved = root.resolve()
+    if root.is_symlink() or not root_resolved.is_dir():
+        raise AlignmentCacheError(f"workspace root is invalid or symlinked: {root}")
+    try:
+        rel = directory.relative_to(root)
+    except ValueError:
+        try:
+            rel = directory.relative_to(root_resolved)
+        except ValueError as exc:
+            raise AlignmentCacheError(f"directory escapes workspace root: {directory}") from exc
+    if ".." in rel.parts:
+        raise AlignmentCacheError(f"directory path contains parent traversal: {directory}")
+
+    cursor = root_resolved
+    to_create: list[Path] = []
+    for part in rel.parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise AlignmentCacheError(f"refusing symlinked directory component inside workspace: {cursor}")
+        if cursor.exists():
+            if not cursor.is_dir():
+                raise AlignmentCacheError(f"expected directory inside workspace, found non-directory: {cursor}")
+            if not cursor.resolve().is_relative_to(root_resolved):
+                raise AlignmentCacheError(f"directory component escapes workspace root: {cursor}")
+        else:
+            to_create.append(cursor)
+
+    for new_dir in to_create:
+        new_dir.mkdir(mode=0o700, exist_ok=False)
+        sync_directories(new_dir.parent)
+
+
+def _write_exact_durable_bytes(dest: Path, payload: bytes, *, contained_root: Path | None = None) -> None:
+    if contained_root is not None:
+        _ensure_contained_regular_dir(contained_root, dest.parent)
+    else:
+        if dest.parent.is_symlink():
+            raise AlignmentCacheError(f"durable receipt parent directory must not be a symlink: {dest.parent}")
+        missing: list[Path] = []
+        cursor = dest.parent
+        while not cursor.exists():
+            if cursor.is_symlink():
+                raise AlignmentCacheError(f"durable receipt ancestor is a broken symlink: {cursor}")
+            missing.append(cursor)
+            cursor = cursor.parent
+        if cursor.is_symlink() or not cursor.is_dir():
+            raise AlignmentCacheError(f"durable receipt parent is not a regular directory: {cursor}")
+        for new_dir in reversed(missing):
+            new_dir.mkdir(mode=0o700, exist_ok=False)
+            sync_directories(new_dir.parent)
+
     if dest.is_symlink():
         raise AlignmentCacheError(f"durable producer receipt path must not be a symlink: {dest}")
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    if contained_root is not None and not dest.parent.resolve().is_relative_to(contained_root.resolve()):
+        raise AlignmentCacheError(f"durable producer receipt parent escapes workspace root: {dest.parent}")
+
     if dest.exists():
-        if dest.is_file() and hashlib.sha256(dest.read_bytes()).hexdigest() == hashlib.sha256(payload).hexdigest():
+        existing = _read_regular_bytes_once(dest, "existing durable producer receipt")
+        if hashlib.sha256(existing).hexdigest() == hashlib.sha256(payload).hexdigest():
             return
         raise AlignmentCacheError(f"conflicting existing durable producer receipt at {dest}")
+
     tmp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.tmp")
     try:
         with tmp.open("xb") as out:
@@ -85,23 +154,36 @@ def _write_exact_durable_bytes(dest: Path, payload: bytes) -> None:
 def _persist_durable_producer_receipt(layout, job: Path, kind: str, cached) -> str:
     """Persist an exact byte-identical copy of the verified producer receipt inside layout.root.
 
-    Always returns a strictly contained workspace-relative POSIX path, never a host-absolute
-    or external scratch path.
+    Checks non-symlinked containment of every ancestor BEFORE creating any directory or file,
+    and always returns a strictly contained workspace-relative POSIX path.
     """
     raw = _read_regular_bytes_once(cached.producer_receipt_path, "producer receipt")
     if hashlib.sha256(raw).hexdigest() != cached.producer_receipt_sha256:
         raise AlignmentCacheError("producer receipt checksum mismatch while persisting durable workspace copy")
 
     ws_root = layout.root.resolve()
-    job_resolved = job.resolve()
-    if job_resolved.is_relative_to(ws_root):
-        durable_dest = job / "alignment_producers" / f"{kind}.producer.json"
+    job_in_ws = False
+    try:
+        job_rel = job.relative_to(layout.root)
+        if ".." not in job_rel.parts:
+            job_in_ws = True
+    except ValueError:
+        try:
+            job_rel = job.relative_to(ws_root)
+            if ".." not in job_rel.parts:
+                job_in_ws = True
+        except ValueError:
+            job_in_ws = False
+
+    if job_in_ws:
+        durable_dest = ws_root / job_rel / "alignment_producers" / f"{kind}.producer.json"
+        _write_exact_durable_bytes(durable_dest, raw, contained_root=ws_root)
     else:
         durable_dest = layout.path(f".runtime/telomere/producer_receipts/{cached.producer_receipt_sha256}.json")
+        _write_exact_durable_bytes(durable_dest, raw, contained_root=ws_root)
         # Also write an attempt-local copy for diagnostics.
         _write_exact_durable_bytes(job / "alignment_producers" / f"{kind}.producer.json", raw)
 
-    _write_exact_durable_bytes(durable_dest, raw)
     validate_producer_receipt(durable_dest, cached.producer_receipt_sha256)
 
     rel = durable_dest.resolve().relative_to(ws_root).as_posix()
@@ -112,15 +194,70 @@ def _persist_durable_producer_receipt(layout, job: Path, kind: str, cached) -> s
     return rel
 
 
-def _run_consumer_pipeline(*, cached, sam, bam, filt_cmd, sort_cmd, cwd, log_path, env):
-    """Stream authenticated SAM into filt | samtools sort in an isolated stage, committing BAM+BAI atomically."""
-    # Authenticate stored and logical SAM bytes upfront before launching any child process.
-    with cached.open_stream() as sam_stream:
+def verify_committed_bam_pair(cwd: Path, bam: str) -> dict:
+    """Verify an atomically committed BAM + BAI pair via its post-sync completion marker."""
+    ready_path = Path(cwd) / f"{bam}.ready"
+    raw = _read_regular_bytes_once(ready_path, "BAM publication completion marker")
+    try:
+        marker = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AlignmentCacheError(f"invalid BAM completion marker JSON: {exc}") from exc
+    if (
+        not isinstance(marker, dict)
+        or marker.get("schema") != BAM_READY_SCHEMA
+        or marker.get("bam") != bam
+        or marker.get("bai") != bam + ".bai"
+    ):
+        raise AlignmentCacheError("invalid BAM publication completion marker")
+    bam_path = Path(cwd) / bam
+    bai_path = Path(cwd) / (bam + ".bai")
+    if bam_path.is_symlink() or not bam_path.is_file():
+        raise AlignmentCacheError(f"committed BAM missing or symlinked: {bam_path}")
+    if bai_path.is_symlink() or not bai_path.is_file():
+        raise AlignmentCacheError(f"committed BAI missing or symlinked: {bai_path}")
+    if sha256_file(bam_path) != marker.get("bam_sha256"):
+        raise AlignmentCacheError(f"committed BAM digest mismatch: {bam_path}")
+    if sha256_file(bai_path) != marker.get("bai_sha256"):
+        raise AlignmentCacheError(f"committed BAI digest mismatch: {bai_path}")
+    return marker
+
+
+def _cleanup_consumer_partials(cwd: Path, bam: str) -> None:
+    """Remove attempt-owned interrupted staging dirs and un-fenced partial BAM/BAI files."""
+    cwd = Path(cwd)
+    prefix = f".bam-stage-{bam}-"
+    removed = False
+    for child in list(cwd.iterdir()):
+        if child.name.startswith(prefix):
+            if child.is_symlink() or child.is_file():
+                child.unlink(missing_ok=True)
+            elif child.is_dir():
+                shutil.rmtree(child, ignore_errors=True)
+            removed = True
+    ready_path = cwd / f"{bam}.ready"
+    if not ready_path.exists():
+        for partial in (cwd / bam, cwd / (bam + ".bai")):
+            if partial.exists() or partial.is_symlink():
+                partial.unlink(missing_ok=True)
+                removed = True
+    if removed:
+        sync_directories(cwd)
+
+
+def _run_consumer_pipeline(*, cached, sam, bam, filt_cmd, sort_cmd, cwd, log_path, env, sam_stream=None):
+    """Stream authenticated SAM into filt | samtools sort in an isolated stage and commit BAM+BAI with a ready fence."""
+    owns_stream = sam_stream is None
+    if owns_stream:
+        # Authenticate stored and logical SAM bytes upfront before launching any child process.
+        sam_stream = cached.open_stream()
+    try:
+        _cleanup_consumer_partials(cwd, bam)
         stage_dir = cwd / f".bam-stage-{bam}-{uuid.uuid4().hex}"
         stage_dir.mkdir(mode=0o700, exist_ok=False)
         p_filt = None
         p_sort = None
-        committed_bam = False
+        committed_any = False
+        committed_ready = False
         try:
             with log_path.open("ab") as log_out:
                 header = (
@@ -213,20 +350,42 @@ def _run_consumer_pipeline(*, cached, sam, bam, filt_cmd, sort_cmd, cwd, log_pat
             if not staged_bam.is_file() or not staged_bai.is_file():
                 raise RuntimeError("staged BAM or BAI missing after consumer pipeline")
 
+            bam_sha = sha256_file(staged_bam)
+            bai_sha = sha256_file(staged_bai)
+            _fsync_file(staged_bam)
+            _fsync_file(staged_bai)
+            sync_directories(stage_dir)
+
             final_bam = cwd / bam
             final_bai = cwd / (bam + ".bai")
+            committed_any = True
             os.replace(staged_bam, final_bam)
-            committed_bam = True
             os.replace(staged_bai, final_bai)
             sync_directories(cwd)
+
+            durable_json(
+                cwd / f"{bam}.ready",
+                {
+                    "schema": BAM_READY_SCHEMA,
+                    "bam": bam,
+                    "bam_sha256": bam_sha,
+                    "bai": bam + ".bai",
+                    "bai_sha256": bai_sha,
+                },
+            )
+            committed_ready = True
         except BaseException:
-            if committed_bam:
+            if committed_any and not committed_ready:
+                (cwd / f"{bam}.ready").unlink(missing_ok=True)
                 (cwd / bam).unlink(missing_ok=True)
                 (cwd / (bam + ".bai")).unlink(missing_ok=True)
             raise
         finally:
             if stage_dir.exists():
                 shutil.rmtree(stage_dir, ignore_errors=True)
+    finally:
+        if owns_stream:
+            sam_stream.close()
 
 
 def execute(
@@ -326,12 +485,17 @@ def execute(
             )
             sort_cmd = [sam, "sort", "-m", "256M", "-o", bam, "-"]
             cached = None
+            sam_stream = None
             if active_cache is not None and tool in {"teloclip", "telocomp"}:
+                mapper_resolved = Path(mapper).resolve()
+                sam_resolved = Path(sam).resolve()
                 pre_sigs = {
                     "ref_fasta": _source_signature(job / "ref.fa"),
                     "ref_fai": _source_signature(job / "ref.fa.fai"),
                     "targets_bed": _source_signature(job / "targets.bed"),
                     "converted_fasta": _source_signature(Path(conv["fasta"])),
+                    "mapper": _source_signature(mapper_resolved),
+                    "samtools": _source_signature(sam_resolved),
                 }
                 try:
                     cached = active_cache.get_or_produce(
@@ -351,17 +515,25 @@ def execute(
                         log_path=log,
                         env=proc_env,
                     )
+                    # Authenticate and spool BEFORE spawning children so pre-child spool
+                    # quota/space pressure uses the same source+binary-revalidated fallback.
+                    sam_stream = cached.open_stream()
                 except CacheQuotaError as exc:
-                    # Revalidate sources before falling back to direct streaming.
+                    if sam_stream is not None:
+                        sam_stream.close()
+                        sam_stream = None
+                    # Revalidate all 4 data sources AND both binaries before falling back to direct.
                     post_sigs = {
                         "ref_fasta": _source_signature(job / "ref.fa"),
                         "ref_fai": _source_signature(job / "ref.fa.fai"),
                         "targets_bed": _source_signature(job / "targets.bed"),
                         "converted_fasta": _source_signature(Path(conv["fasta"])),
+                        "mapper": _source_signature(Path(mapper).resolve()),
+                        "samtools": _source_signature(Path(sam).resolve()),
                     }
                     if post_sigs != pre_sigs:
                         raise AlignmentCacheError(
-                            "source inputs changed during cache quota fallback; refusing direct retry"
+                            "source inputs or binaries changed during cache quota fallback; refusing direct retry"
                         ) from exc
                     with log.open("ab") as out:
                         out.write(
@@ -369,16 +541,22 @@ def execute(
                         )
                     cached = None
             if cached is not None:
-                _run_consumer_pipeline(
-                    cached=cached,
-                    sam=sam,
-                    bam=bam,
-                    filt_cmd=filt,
-                    sort_cmd=sort_cmd,
-                    cwd=job,
-                    log_path=log,
-                    env=proc_env,
-                )
+                try:
+                    _run_consumer_pipeline(
+                        cached=cached,
+                        sam=sam,
+                        bam=bam,
+                        filt_cmd=filt,
+                        sort_cmd=sort_cmd,
+                        cwd=job,
+                        log_path=log,
+                        env=proc_env,
+                        sam_stream=sam_stream,
+                    )
+                finally:
+                    if sam_stream is not None:
+                        sam_stream.close()
+                verify_committed_bam_pair(job, bam)
                 receipt_rel = _persist_durable_producer_receipt(layout, job, kind, cached)
                 shared_alignment_producers[kind] = {
                     "producer_receipt_relpath": receipt_rel,

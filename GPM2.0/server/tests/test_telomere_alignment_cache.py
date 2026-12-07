@@ -35,7 +35,12 @@ from telomere_alignment_cache import (
 )
 from telomere_fixture import Case, RULES
 from telomere_path import Genome
-from telomere_recipes import _run_consumer_pipeline, execute as execute_tel_recipe
+from telomere_recipes import (
+    _cleanup_consumer_partials,
+    _run_consumer_pipeline,
+    execute as execute_tel_recipe,
+    verify_committed_bam_pair,
+)
 
 
 def _make_dna(seed: int, length: int) -> str:
@@ -583,12 +588,13 @@ class TestTelomereAlignmentCache(Case):
     def test_finding5_strict_quota_first_entry_concurrent_keys_enospc_edquot_and_post_rename_sync(self):
         job, ref, fai, bed = self._prepare_job("f5_job")
 
-        # Measure actual entry size (SAM + receipt) first.
+        # Measure actual entry size (SAM + receipt + pin) first.
         probe_cache = TelomereAlignmentCache(self.dir / "f5_probe")
         probe = self._call_cache(probe_cache, job, ref, fai, bed)
         sam_size = probe.sam_path.stat().st_size
         receipt_size = probe.producer_receipt_path.stat().st_size
-        full_entry_size = sam_size + receipt_size
+        pin_size = (self.dir / "f5_probe" / ".pins" / f"{probe.key}.json").stat().st_size
+        full_entry_size = sam_size + receipt_size + pin_size
 
         # 1. First-entry oversize: max_cache_bytes=1 MUST reject the very first entry and leave nothing published!
         cap1_root = self.dir / "f5_cap1"
@@ -598,14 +604,15 @@ class TestTelomereAlignmentCache(Case):
         self.assertEqual([p for p in cap1_root.iterdir() if not p.name.startswith(".")], [])
         self.assertEqual([p for p in cap1_root.iterdir() if p.name.startswith(".staging-")], [])
 
-        # 2. Cap equal to SAM bytes alone (excluding receipt bytes) MUST reject!
+        # 2. Cap equal to SAM bytes alone (excluding receipt + pin bytes) MUST reject!
         cap_no_rcpt_root = self.dir / "f5_cap_no_rcpt"
         cap_no_rcpt = TelomereAlignmentCache(cap_no_rcpt_root, max_cache_bytes=sam_size)
         with self.assertRaises(CacheQuotaError):
             self._call_cache(cap_no_rcpt, job, ref, fai, bed)
         self.assertEqual([p for p in cap_no_rcpt_root.iterdir() if not p.name.startswith(".")], [])
 
-        # 3. Concurrent DIFFERENT keys racing a cap that fits only ONE entry -> exactly 1 commits, 1 gets CacheQuotaError!
+        # 3. Concurrent DIFFERENT keys racing a cap that fits only ONE entry:
+        #    monitor PEAK bytes (staged + committed + pins) throughout execution!
         race_root = self.dir / "f5_race"
         race_cap = full_entry_size + 512  # enough for 1 entry, strictly less than 2 entries
         self.assertLess(race_cap, full_entry_size * 2)
@@ -618,6 +625,24 @@ class TestTelomereAlignmentCache(Case):
             f"exec {self.minimap2} \"$@\"\n",
         )
         barrier = threading.Barrier(2)
+        stop_monitor = threading.Event()
+        peak_observed = [0]
+
+        def monitor_peak():
+            while not stop_monitor.is_set():
+                total = 0
+                if race_root.is_dir():
+                    for r, _, files in os.walk(race_root, followlinks=False):
+                        for fn in files:
+                            p = Path(r) / fn
+                            if not p.is_symlink():
+                                try:
+                                    total += p.stat().st_size
+                                except FileNotFoundError:
+                                    pass
+                if total > peak_observed[0]:
+                    peak_observed[0] = total
+                stop_monitor.wait(0.005)
 
         def run_key(thread_arg: int):
             barrier.wait()
@@ -627,12 +652,20 @@ class TestTelomereAlignmentCache(Case):
             except CacheQuotaError:
                 return ("quota", None)
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f1 = pool.submit(run_key, 1)
-            f2 = pool.submit(run_key, 2)
-            outcomes = [f1.result(), f2.result()]
+        mon_thread = threading.Thread(target=monitor_peak, daemon=True)
+        mon_thread.start()
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(run_key, 1)
+                f2 = pool.submit(run_key, 2)
+                outcomes = [f1.result(), f2.result()]
+        finally:
+            stop_monitor.set()
+            mon_thread.join(timeout=2)
+
         statuses = sorted(o[0] for o in outcomes)
         self.assertEqual(statuses, ["ok", "quota"])
+        self.assertLessEqual(peak_observed[0], race_cap)
         committed = [p for p in race_root.iterdir() if not p.name.startswith(".")]
         self.assertEqual(len(committed), 1)
         committed_bytes = sum(f.stat().st_size for f in committed[0].iterdir() if f.is_file())
@@ -662,13 +695,13 @@ class TestTelomereAlignmentCache(Case):
             with self.assertRaises(CacheQuotaError):
                 self._call_cache(lock_err_cache, job, ref, fai, bed)
 
-        # 6. Post-rename sync failure -> AlignmentCacheError (NOT CacheQuotaError!), entry already visible!
+        # 6. Post-rename sync failure -> AlignmentCacheError (NOT CacheQuotaError!),
+        #    AND the NEXT caller (fresh cache instance) MUST NOT reuse the un-fenced entry!
         sync_root = self.dir / "f5_post_rename_sync"
         sync_cache = TelomereAlignmentCache(sync_root)
         orig_sync = __import__("telomere_alignment_cache").sync_directories
 
         def fail_post_rename_sync(*paths):
-            # Fail only once an entry directory (non-dot) is visible under sync_root!
             if sync_root.is_dir() and any(not p.name.startswith(".") for p in sync_root.iterdir()):
                 raise OSError(errno.EIO, "fsync failed after rename")
             return orig_sync(*paths)
@@ -677,6 +710,11 @@ class TestTelomereAlignmentCache(Case):
             with self.assertRaises(AlignmentCacheError) as ctx:
                 self._call_cache(sync_cache, job, ref, fai, bed)
             self.assertNotIsInstance(ctx.exception, CacheQuotaError)
+
+        # Next caller with a brand-new TelomereAlignmentCache instance MUST fail closed!
+        next_cache = TelomereAlignmentCache(sync_root)
+        with self.assertRaisesRegex(AlignmentCacheError, "durability pin"):
+            self._call_cache(next_cache, job, ref, fai, bed)
 
     def test_finding6_malformed_newline_terminated_sam_rejected_and_genuine_no_hit_accepted(self):
         cache = TelomereAlignmentCache(self.dir / "cache_f6")
@@ -1270,6 +1308,11 @@ class TestTelomereAlignmentCache(Case):
             comp_warm = run_one("telocomp", "comp_warm", use_shared_cache=True, parent_lineage=self.lineage)
             clip_warm = run_one("teloclip", "clip_warm", use_shared_cache=True, parent_lineage=self.lineage)
 
+            # Separate fresh cache so telocomp ALSO runs its own cold miss followed by warm reuse!
+            comp_fresh_cache = TelomereAlignmentCache(self.dir / "comp_cold_cache")
+            comp_cold = run_one("telocomp", "comp_cold", alignment_cache=comp_fresh_cache, parent_lineage=self.lineage)
+            comp_warm2 = run_one("telocomp", "comp_warm2", alignment_cache=comp_fresh_cache, parent_lineage=self.lineage)
+
             # Verify genuine non-trivial terminal extensions were proposed, bound, and ADMITTED!
             self.assertEqual(set(clip_direct["accepted"].keys()), {"chr1.L", "chr1.R"})
             self.assertEqual(set(comp_direct["accepted"].keys()), {"chr1.L", "chr1.R"})
@@ -1280,16 +1323,22 @@ class TestTelomereAlignmentCache(Case):
                 self.assertEqual(clip_direct["evidence"][end]["bindings"][0]["original_id"], expected_mol)
                 self.assertEqual(comp_direct["evidence"][end]["bindings"][0]["original_id"], expected_mol)
 
-            # Verify cold vs warm cache reuse & provenance binding
+            # Verify cold vs warm cache reuse & provenance binding for BOTH tools!
             self.assertFalse(clip_cold["meta"]["shared_alignment_producers"]["hifi"]["reused"])
             self.assertTrue(comp_warm["meta"]["shared_alignment_producers"]["hifi"]["reused"])
             self.assertTrue(clip_warm["meta"]["shared_alignment_producers"]["hifi"]["reused"])
+            self.assertFalse(comp_cold["meta"]["shared_alignment_producers"]["hifi"]["reused"])
+            self.assertTrue(comp_warm2["meta"]["shared_alignment_producers"]["hifi"]["reused"])
             self.assertEqual(
                 clip_cold["meta"]["shared_alignment_producers"]["hifi"]["producer_receipt_sha256"],
                 comp_warm["meta"]["shared_alignment_producers"]["hifi"]["producer_receipt_sha256"],
             )
+            self.assertEqual(
+                comp_cold["meta"]["shared_alignment_producers"]["hifi"]["producer_receipt_sha256"],
+                comp_warm2["meta"]["shared_alignment_producers"]["hifi"]["producer_receipt_sha256"],
+            )
 
-            # Exact parity across Direct vs Cold vs Warm for teloclip AND Direct vs Warm for telocomp!
+            # Exact parity across Direct vs Cold vs Warm for BOTH teloclip AND telocomp!
             parity_fields = (
                 "filter_in",
                 "filter_out",
@@ -1309,8 +1358,12 @@ class TestTelomereAlignmentCache(Case):
                     self.assertEqual(clip_cold[field], clip_direct[field])
                 with self.subTest(tool="teloclip", compare="warm_vs_direct", field=field):
                     self.assertEqual(clip_warm[field], clip_direct[field])
+                with self.subTest(tool="telocomp", compare="cold_vs_direct", field=field):
+                    self.assertEqual(comp_cold[field], comp_direct[field])
                 with self.subTest(tool="telocomp", compare="warm_vs_direct", field=field):
                     self.assertEqual(comp_warm[field], comp_direct[field])
+                with self.subTest(tool="telocomp", compare="warm2_vs_direct", field=field):
+                    self.assertEqual(comp_warm2[field], comp_direct[field])
 
             # Quota fallback in execute() succeeds when sources stay intact and produces exact parity!
             tight = TelomereAlignmentCache(self.dir / "tight_f8_cache", min_free_bytes=10**18)
@@ -1341,6 +1394,381 @@ class TestTelomereAlignmentCache(Case):
                     alignment_cache=_MutatingQuotaCache(self.dir / "mut_fb_cache"),
                     parent_lineage=self.lineage,
                 )
+
+    def test_item1_interrupted_bam_bai_replace_fence_and_recovery(self):
+        cache = TelomereAlignmentCache(self.dir / "cache_item1")
+        job, ref, fai, bed = self._prepare_job("item1_job")
+        res = self._call_cache(cache, job, ref, fai, bed)
+        log = job / "commands.log"
+        bam = "hifi.bam"
+        pass_filt = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"]
+        sort_cmd = [str(self.samtools), "sort", "-m", "256M", "-o", bam, "-"]
+
+        # Simulate abrupt interruption right between first os.replace(bam) and second os.replace(bai),
+        # bypassing Python exception cleanup (as on SIGKILL): leave hifi.bam present, bai absent,
+        # ready marker absent, and an orphaned .bam-stage-* dir.
+        orig_replace = os.replace
+        calls = [0]
+
+        def simulate_sigkill_after_bam_replace(src, dst):
+            calls[0] += 1
+            orig_replace(src, dst)
+            if calls[0] == 1:
+                raise SystemExit(99)
+
+        with patch("telomere_recipes.os.replace", side_effect=simulate_sigkill_after_bam_replace):
+            with self.assertRaises(SystemExit):
+                _run_consumer_pipeline(
+                    cached=res,
+                    sam=str(self.samtools),
+                    bam=bam,
+                    filt_cmd=pass_filt,
+                    sort_cmd=sort_cmd,
+                    cwd=job,
+                    log_path=log,
+                    env=dict(os.environ),
+                )
+        # Re-create an orphaned half-published state (SIGKILL leaves bam + stage without cleanup).
+        (job / bam).write_bytes(b"half-published-bam")
+        orphan_stage = job / f".bam-stage-{bam}-orphan"
+        orphan_stage.mkdir()
+        (orphan_stage / "hifi.bam.bai").write_bytes(b"orphan-bai")
+
+        # Reader MUST reject the incomplete pair lacking a verified completion marker!
+        with self.assertRaises(AlignmentCacheError):
+            verify_committed_bam_pair(job, bam)
+
+        # Restarting _run_consumer_pipeline cleans up attempt-owned partials and commits a verified pair!
+        _run_consumer_pipeline(
+            cached=res,
+            sam=str(self.samtools),
+            bam=bam,
+            filt_cmd=pass_filt,
+            sort_cmd=sort_cmd,
+            cwd=job,
+            log_path=log,
+            env=dict(os.environ),
+        )
+        self.assertFalse(orphan_stage.exists())
+        marker = verify_committed_bam_pair(job, bam)
+        self.assertEqual(marker["bam"], bam)
+        self.assertEqual(marker["bam_sha256"], hashlib.sha256((job / bam).read_bytes()).hexdigest())
+        self.assertEqual(marker["bai_sha256"], hashlib.sha256((job / (bam + ".bai")).read_bytes()).hexdigest())
+
+    def test_item2_relative_path_env_anchored_to_job_cwd(self):
+        caller_dir = self.dir / "item2_caller"
+        job_dir, ref, fai, bed = self._prepare_job("item2_job")
+        (caller_dir / "bin").mkdir(parents=True)
+        (job_dir / "bin").mkdir(parents=True)
+
+        caller_mm = _write_executable(
+            caller_dir / "bin/minimap2",
+            f"#!/usr/bin/env bash\n"
+            f"if [ \"${{1:-}}\" = \"--version\" ]; then echo '2.31-caller'; exit 0; fi\n"
+            f"exec {self.minimap2} \"$@\"\n",
+        )
+        _write_executable(
+            caller_dir / "bin/samtools",
+            f"#!/usr/bin/env bash\n"
+            f"if [ \"${{1:-}}\" = \"--version\" ]; then echo 'samtools-caller'; exit 0; fi\n"
+            f"exec {self.samtools} \"$@\"\n",
+        )
+        job_mm = _write_executable(
+            job_dir / "bin/minimap2",
+            f"#!/usr/bin/env bash\n"
+            f"if [ \"${{1:-}}\" = \"--version\" ]; then echo \"2.31-job-$(basename $PWD)\"; exit 0; fi\n"
+            f"exec {self.minimap2} \"$@\"\n",
+        )
+        job_st = _write_executable(
+            job_dir / "bin/samtools",
+            f"#!/usr/bin/env bash\n"
+            f"if [ \"${{1:-}}\" = \"--version\" ]; then echo \"samtools-job-$(basename $PWD)\"; exit 0; fi\n"
+            f"exec {self.samtools} \"$@\"\n",
+        )
+
+        cache = TelomereAlignmentCache(self.dir / "cache_item2")
+        prev_cwd = os.getcwd()
+        os.chdir(caller_dir)
+        try:
+            for rel_path_val in ("bin", ":bin"):
+                env_rel = {**os.environ, "PATH": f"{rel_path_val}:{os.environ.get('PATH', '')}"}
+                res = self._call_cache(
+                    cache,
+                    job_dir,
+                    ref,
+                    fai,
+                    bed,
+                    mapper=Path("minimap2"),
+                    samtools=Path("samtools"),
+                    env=env_rel,
+                )
+                rec = validate_producer_receipt(res.producer_receipt_path, res.producer_receipt_sha256)
+                self.assertEqual(rec["binding"]["mapper_binary_sha256"], hashlib.sha256(job_mm.read_bytes()).hexdigest())
+                self.assertNotEqual(
+                    rec["binding"]["mapper_binary_sha256"], hashlib.sha256(caller_mm.read_bytes()).hexdigest()
+                )
+                self.assertEqual(rec["binding"]["samtools_binary_sha256"], hashlib.sha256(job_st.read_bytes()).hexdigest())
+                self.assertEqual(rec["tool_versions"]["minimap2"], "2.31-job-item2_job")
+                self.assertEqual(rec["tool_versions"]["samtools"], "samtools-job-item2_job")
+        finally:
+            os.chdir(prev_cwd)
+
+    def test_item3_cross_instance_pin_and_cold_expected_digest_pre_rename(self):
+        job, ref, fai, bed = self._prepare_job("item3_job")
+
+        # (a) Cross-instance provenance pin detects substitution of a genuinely produced entry
+        #     with a different storage encoding / receipt digest!
+        cache_root = self.dir / "cache_item3_main"
+        alt_root = self.dir / "cache_item3_alt"
+        c_gz = TelomereAlignmentCache(cache_root, compress=True)
+        c_plain = TelomereAlignmentCache(alt_root, compress=False)
+        r_gz = self._call_cache(c_gz, job, ref, fai, bed)
+        r_plain = self._call_cache(c_plain, job, ref, fai, bed)
+        self.assertEqual(r_gz.key, r_plain.key)
+        self.assertNotEqual(r_gz.producer_receipt_sha256, r_plain.producer_receipt_sha256)
+
+        # Substitute entry_dir in cache_root with the genuinely produced uncompressed entry
+        # while leaving .pins/<key>.json untouched.
+        target_entry = cache_root / r_gz.key
+        for p in target_entry.iterdir():
+            p.chmod(0o600)
+        shutil.rmtree(target_entry)
+        shutil.copytree(alt_root / r_plain.key, target_entry)
+
+        # A BRAND-NEW TelomereAlignmentCache instance MUST reject the substituted entry!
+        fresh = TelomereAlignmentCache(cache_root, compress=True)
+        with self.assertRaisesRegex(AlignmentCacheError, "persisted pin"):
+            self._call_cache(fresh, job, ref, fai, bed)
+
+        # (b) Cold call with an intentionally wrong expected_receipt_sha256 MUST fail BEFORE rename
+        #     and leave NO published entry on disk for a subsequent unpinned call!
+        cold_root = self.dir / "cache_item3_cold_pin"
+        cold_cache = TelomereAlignmentCache(cold_root)
+        with self.assertRaisesRegex(AlignmentCacheError, "expected_receipt_sha256"):
+            self._call_cache(cold_cache, job, ref, fai, bed, expected_receipt_sha256="0" * 64)
+        self.assertEqual([p for p in cold_root.iterdir() if not p.name.startswith(".")], [])
+        self.assertEqual(list((cold_root / ".pins").iterdir()), [])
+
+        # Subsequent unpinned call runs a fresh cold miss (NOT a reuse of a leaked entry!).
+        unpinned = self._call_cache(TelomereAlignmentCache(cold_root), job, ref, fai, bed)
+        self.assertFalse(unpinned.reused)
+
+    def test_item4_spool_cap_fd_cleanup_error_priority_and_spool_fallback(self):
+        job, ref, fai, bed = self._prepare_job("item4_job")
+
+        # 1. Spool cap: entry fits compressed under max_cache_bytes, but uncompressed spool exceeds remaining cap!
+        probe_cache = TelomereAlignmentCache(self.dir / "item4_probe")
+        probe = self._call_cache(probe_cache, job, ref, fai, bed)
+        entry_total = (
+            probe.sam_path.stat().st_size
+            + probe.producer_receipt_path.stat().st_size
+            + (self.dir / "item4_probe" / ".pins" / f"{probe.key}.json").stat().st_size
+        )
+        tight_spool_cap = entry_total + 128
+        self.assertLess(tight_spool_cap - entry_total, probe.uncompressed_bytes)
+        capped_cache = TelomereAlignmentCache(self.dir / "item4_spool_cap", max_cache_bytes=tight_spool_cap)
+        r_capped = self._call_cache(capped_cache, job, ref, fai, bed)
+        with self.assertRaises(CacheQuotaError):
+            r_capped.open_stream()
+
+        # 2. ENOSPC at TemporaryFile() during open_stream() -> CacheQuotaError (not raw OSError) + ZERO fd leak!
+        open_fds_before = len(os.listdir("/proc/self/fd"))
+        with patch("telomere_alignment_cache.tempfile.TemporaryFile", side_effect=OSError(errno.ENOSPC, "no space")):
+            with self.assertRaises(CacheQuotaError):
+                probe.open_stream()
+        open_fds_after = len(os.listdir("/proc/self/fd"))
+        self.assertEqual(open_fds_before, open_fds_after)
+
+        # 3. Spool dir creation failure with ENOSPC raises CacheQuotaError (never silently relocates to /tmp!).
+        spool_root = self.dir / "item4_spool_mkdir_fail"
+        spool_cache = TelomereAlignmentCache(spool_root)
+        r_spool = self._call_cache(spool_cache, job, ref, fai, bed)
+        orig_mkdir = Path.mkdir
+
+        def fail_spool_mkdir(self_p, *args, **kwargs):
+            if self_p.name == ".spool":
+                raise OSError(errno.ENOSPC, "no space for spool dir")
+            return orig_mkdir(self_p, *args, **kwargs)
+
+        with patch.object(Path, "mkdir", autospec=True, side_effect=fail_spool_mkdir):
+            with self.assertRaises(CacheQuotaError):
+                r_spool.open_stream()
+
+        # 4. Error priority: minimap2 exits 7 AND commands.log open raises ENOSPC ->
+        #    MUST preserve RuntimeError("minimap2 failed with exit code 7"), NEVER CacheQuotaError!
+        mm_exit7 = _write_executable(
+            self.dir / "item4_mm_exit7",
+            "#!/usr/bin/env bash\n"
+            "if [ \"${1:-}\" = \"--version\" ]; then echo '2.31-r1302'; exit 0; fi\n"
+            "echo 'mapper failed stderr' >&2\n"
+            "printf '@HD\\tVN:1.6\\tSO:unsorted\\n@SQ\\tSN:chr1\\tLN:6000\\n'\n"
+            "exit 7\n",
+        )
+        orig_path_open = Path.open
+
+        def fail_log_open(self_p, *args, **kwargs):
+            if self_p.name == "commands.log":
+                raise OSError(errno.ENOSPC, "log filesystem full")
+            return orig_path_open(self_p, *args, **kwargs)
+
+        prio_cache = TelomereAlignmentCache(self.dir / "item4_err_prio")
+        with patch.object(Path, "open", autospec=True, side_effect=fail_log_open):
+            with self.assertRaisesRegex(RuntimeError, "minimap2 failed with exit code 7"):
+                self._call_cache(prio_cache, job, ref, fai, bed, mapper=mm_exit7)
+
+        # 5. Pre-child spool CacheQuotaError inside execute() triggers source+binary-revalidated direct fallback!
+        parent_fa = self.dir / "parent_item4.fa"
+        parent_fa.write_bytes(self.ref_bytes)
+        parent = self.stack.enter_context(Genome(parent_fa, self.dir))
+        clip_home, _ = self._build_realistic_consumer_overlays()
+        fake_lock = {"tools": {"teloclip": {"recipe": "cgat.tel.clip.additions.v1"}}}
+        census = {"motif": "TTAGGG", "targets": ["chr1.L", "chr1.R", "chr2.L"]}
+        groups = {"hifi": [str(self.raw_reads)], "ont": []}
+        pysam_mod = _samtools_pysam_shim(self.samtools)
+
+        job_spool_fb = self.layout.path("04_refinement/automatic/telomere/lgz/teloclip/02_jobs/item4_spool_fb")
+        job_spool_fb.mkdir(parents=True)
+        with (
+            patch("telomere_recipes.resolve", return_value={"tool": "teloclip", "schema": "cgat.telomere-runtime.v1"}),
+            patch("telomere_recipes.load_lock", return_value=fake_lock),
+            patch("telomere_recipes.runtime_path", return_value=clip_home),
+            patch("telomere_recipes.prepare_native_reads", return_value={"conversions": {"hifi": self.conv}}),
+            patch.dict(sys.modules, {"pysam": pysam_mod}),
+        ):
+            _, status, _, meta = execute_tel_recipe(
+                "teloclip",
+                self.layout,
+                job_spool_fb,
+                parent,
+                census,
+                groups,
+                4,
+                alignment_cache=capped_cache,
+                parent_lineage=self.lineage,
+            )
+            self.assertEqual(status, "completed")
+            self.assertNotIn("shared_alignment_producers", meta)
+
+            # Binary change during quota fallback MUST fail closed (NOT silently retry direct)!
+            job_bin_mut = self.layout.path("04_refinement/automatic/telomere/lgz/teloclip/02_jobs/item4_bin_mut")
+            job_bin_mut.mkdir(parents=True)
+            orig_sig = __import__("telomere_recipes")._source_signature
+            sig_calls = [0]
+
+            def mutated_mapper_on_recheck(p: Path):
+                sig_calls[0] += 1
+                ident, sha = orig_sig(p)
+                if sig_calls[0] > 6 and p.name == "minimap2":
+                    return ident, "f" * 64
+                return ident, sha
+
+            with patch("telomere_recipes._source_signature", side_effect=mutated_mapper_on_recheck):
+                with self.assertRaisesRegex(AlignmentCacheError, "changed during cache quota fallback"):
+                    execute_tel_recipe(
+                        "teloclip",
+                        self.layout,
+                        job_bin_mut,
+                        parent,
+                        census,
+                        groups,
+                        4,
+                        alignment_cache=capped_cache,
+                        parent_lineage=self.lineage,
+                    )
+
+    def test_item5_utf8_pg_cl_parity_and_strict_hd_vn_and_duplicate_sq_tags(self):
+        # 1. Real managed minimap2 | samtools with UTF-8 pathname in converted FASTA -> exact parity!
+        utf8_dir = self.dir / "café_测试_reads"
+        utf8_dir.mkdir()
+        utf8_reads = utf8_dir / "reads.fa"
+        utf8_reads.write_bytes(self.converted_fasta.read_bytes())
+
+        job, ref, fai, bed = self._prepare_job("item5_utf8_job")
+        # Direct native output
+        p1 = subprocess.Popen(
+            [str(self.minimap2), "-ax", "map-hifi", "-I", "8G", "-t", "1", "ref.fa", str(utf8_reads)],
+            cwd=job,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert p1.stdout is not None
+        p2 = subprocess.Popen(
+            [str(self.samtools), "view", "-h", "-L", "targets.bed", "-"],
+            cwd=job,
+            stdin=p1.stdout,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        p1.stdout.close()
+        direct_utf8_sam, _ = p2.communicate()
+        p1.communicate()
+        self.assertEqual(p1.returncode, 0)
+        self.assertEqual(p2.returncode, 0)
+        self.assertIn("café_测试_reads".encode("utf-8"), direct_utf8_sam)
+
+        cache = TelomereAlignmentCache(self.dir / "cache_item5")
+        cached = self._call_cache(cache, job, ref, fai, bed, converted_fasta=utf8_reads)
+        with cached.open_stream() as s:
+            self.assertEqual(s.read(), direct_utf8_sam)
+
+        # 2. Negative header grammar checks: VN:nonsense and duplicate SN/LN tags in @SQ!
+        bad_headers = {
+            "hd_vn_nonsense": b"@HD\tVN:nonsense\tSO:unsorted\n@SQ\tSN:chr1\tLN:6000\n",
+            "sq_dup_sn": b"@HD\tVN:1.6\n@SQ\tSN:chr1\tSN:chr2\tLN:6000\n",
+            "sq_dup_ln": b"@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:6000\tLN:6000\n",
+            "hd_dup_vn": b"@HD\tVN:1.6\tVN:1.6\n@SQ\tSN:chr1\tLN:6000\n",
+        }
+        for name, payload in bad_headers.items():
+            fake_st = _write_executable(
+                self.dir / f"item5_bad_{name}",
+                f"#!/usr/bin/env bash\n"
+                f"if [ \"${{1:-}}\" = \"--version\" ]; then echo 'samtools 1.23.1'; exit 0; fi\n"
+                f"cat >/dev/null\n"
+                f"{sys.executable} -c \"import sys; sys.stdout.buffer.write({payload!r})\"\n"
+                f"exit 0\n",
+            )
+            with self.subTest(bad_header=name):
+                with self.assertRaises(AlignmentCacheError):
+                    self._call_cache(cache, job, ref, fai, bed, samtools=fake_st)
+
+    def test_item6_symlinked_alignment_producers_writes_nothing_outside_workspace(self):
+        parent_fa = self.dir / "parent_item6.fa"
+        parent_fa.write_bytes(self.ref_bytes)
+        parent = self.stack.enter_context(Genome(parent_fa, self.dir))
+        clip_home, _ = self._build_realistic_consumer_overlays()
+        fake_lock = {"tools": {"teloclip": {"recipe": "cgat.tel.clip.additions.v1"}}}
+        census = {"motif": "TTAGGG", "targets": ["chr1.L", "chr1.R", "chr2.L"]}
+        groups = {"hifi": [str(self.raw_reads)], "ont": []}
+        pysam_mod = _samtools_pysam_shim(self.samtools)
+
+        outside_dir = Path(self.stack.enter_context(tempfile.TemporaryDirectory())) / "outside_target"
+        outside_dir.mkdir()
+        job = self.layout.path("04_refinement/automatic/telomere/lgz/teloclip/02_jobs/item6_symlink_job")
+        job.mkdir(parents=True)
+        (job / "alignment_producers").symlink_to(outside_dir)
+
+        with (
+            patch("telomere_recipes.resolve", return_value={"tool": "teloclip", "schema": "cgat.telomere-runtime.v1"}),
+            patch("telomere_recipes.load_lock", return_value=fake_lock),
+            patch("telomere_recipes.runtime_path", return_value=clip_home),
+            patch("telomere_recipes.prepare_native_reads", return_value={"conversions": {"hifi": self.conv}}),
+            patch.dict(sys.modules, {"pysam": pysam_mod}),
+        ):
+            with self.assertRaisesRegex(AlignmentCacheError, "symlink"):
+                execute_tel_recipe(
+                    "teloclip",
+                    self.layout,
+                    job,
+                    parent,
+                    census,
+                    groups,
+                    4,
+                    use_shared_cache=True,
+                    parent_lineage=self.lineage,
+                )
+
+        # ZERO files or temporary files may have been written into outside_dir!
+        self.assertEqual(list(outside_dir.iterdir()), [])
 
 
 if __name__ == "__main__":
