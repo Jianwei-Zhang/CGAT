@@ -18,6 +18,9 @@ from FamilyTools import content_hash
 ASSEMBLED_TELOMERE_WINDOW_BP = 2000
 ASSEMBLED_TELOMERE_MIN_REPEAT = 5
 ASSEMBLED_TELOMERE_MIN_BP = 500
+ASSEMBLED_TELOMERE_TIP_MAX_OFFSET_BP = 200
+ASSEMBLED_TELOMERE_MAX_DEGENERATE_GAP_BP = 28
+ASSEMBLED_TELOMERE_MIN_DENSITY = 0.60
 _COMPLEMENT = str.maketrans("ACGTacgt", "TGCAtgca")
 
 
@@ -74,7 +77,8 @@ def detect_assembled_terminal_telomere(
     window = sequence[offset : offset + width]
     best = None
     pattern = f"(?:{re.escape(expected_motif)}){{{min_repeat},}}"
-    for match in re.finditer(pattern, window):
+    exact_runs = list(re.finditer(pattern, window))
+    for match in exact_runs:
         length = match.end() - match.start()
         if length < min_telomere_bp:
             continue
@@ -89,6 +93,64 @@ def detect_assembled_terminal_telomere(
             "end1": offset + match.end(),
             "max_telomere_bp": length,
             "repeat_count": length // len(expected_motif),
+            "sequence_length": len(sequence),
+        }
+        if best is None or (candidate["max_telomere_bp"], -candidate["start1"]) > (
+            best["max_telomere_bp"], -best["start1"]
+        ):
+            best = candidate
+    if best is not None or not exact_runs:
+        return best
+
+    # Natural plant/eukaryotic telomeres often intersperse canonical repeats
+    # (e.g. TTTAGGG) with short variant units (e.g. TTAGGG, TTTTAGGG, TTTCGGG)
+    # every 10-30 copies. Accept a tip-anchored degenerate array only when it
+    # contains at least one >=min_repeat exact run, reaches within 200 bp of the
+    # physical tip, spans >=min_telomere_bp with >=60% canonical motif coverage,
+    # and accumulates >=min_telomere_bp of oriented canonical motif bases.
+    rotations = sorted({expected_motif[i:] + expected_motif[:i] for i in range(len(expected_motif))})
+    rot_pat = re.compile("|".join(re.escape(r) for r in rotations))
+    clusters = []
+    for m in rot_pat.finditer(window):
+        s, e = m.start(), m.end()
+        if clusters and s - clusters[-1][1] <= ASSEMBLED_TELOMERE_MAX_DEGENERATE_GAP_BP:
+            clusters[-1][1] = e
+            clusters[-1][2] += e - s
+        else:
+            clusters.append([s, e, e - s])
+
+    opp_motif = _reverse_complement(expected_motif)
+    opp_rots = sorted({opp_motif[i:] + opp_motif[:i] for i in range(len(opp_motif))})
+    opp_pat = re.compile("|".join(re.escape(r) for r in opp_rots))
+
+    for c_start, c_end, canon_bp in clusters:
+        tip_dist = c_start if end_type == "L" else (len(window) - c_end)
+        if tip_dist > ASSEMBLED_TELOMERE_TIP_MAX_OFFSET_BP:
+            continue
+        arr_len = c_end - c_start
+        if arr_len < min_telomere_bp or canon_bp < min_telomere_bp:
+            continue
+        density = canon_bp / arr_len
+        if density < ASSEMBLED_TELOMERE_MIN_DENSITY:
+            continue
+        if not any(r.start() >= c_start and r.end() <= c_end for r in exact_runs):
+            continue
+        opp_bp = sum(m.end() - m.start() for m in opp_pat.finditer(window[c_start:c_end]))
+        if opp_bp >= 0.10 * canon_bp:
+            continue
+        candidate = {
+            "motif": motif_upper,
+            "expected_motif": expected_motif,
+            "end_type": end_type,
+            "window_bp": window_bp,
+            "min_repeat": min_repeat,
+            "min_telomere_bp": min_telomere_bp,
+            "start1": offset + c_start + 1,
+            "end1": offset + c_end,
+            "max_telomere_bp": arr_len,
+            "canonical_motif_bp": canon_bp,
+            "motif_density": round(density, 4),
+            "repeat_count": canon_bp // len(expected_motif),
             "sequence_length": len(sequence),
         }
         if best is None or (candidate["max_telomere_bp"], -candidate["start1"]) > (

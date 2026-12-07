@@ -22,7 +22,7 @@
     "bin/FamilyReportStyle.py": "84b0282eadc486e5bdb6ccfc1acbd8c01dc05860ebf05c40aa1b852bd76b8fde",
     "bin/FamilyResult.py": "b0f4eed18261b96603070b030321a80e7ca8d8dcc9bbd23ca159dba4a745cde6",
     "bin/FamilyRound.py": "9a8ace28c2d043797b2259948bec449c1dec0cec753fa5330f9b6ac142708626",
-    "bin/FamilyTelomere.py": "8b00ef8be8d2374f08b3e0b7dce417ae8e3db52fac4af1ce871e090a32fa781a",
+    "bin/FamilyTelomere.py": "d4eed5fe1a2dce78614cfec87b9a53508d7e88d226b18f127255604a89ce5d2c",
     "bin/FamilyTools.py": "cd63ff471a063c43159d182568fe6edce21641168d6038eea84689e13ad75926",
     "bin/FindExtensionContigs.py": "cc59ed3af8dcee1981b03f40dd4d444dae883e83d9d21403e8c7cb524f0a804d",
     "bin/FindExtensionReads.py": "1839b64c1cb29174fbf6b4fbd20ccb28ab83c13768ecf70fa500b349b0239d34",
@@ -55,6 +55,6 @@
     "environment.yml": "8bdc2cf1c077ba273a81912b92f9e8fc03f53d4d93b2b49896db99521350c7a8"
   },
   "repository": "https://github.com/Jianwei-Zhang/DEGAP",
-  "revision": "c581ed3190cc368d04fd70c465ad7e878a8c26d7",
+  "revision": "6443902bb41fb6b688325209a3432fcaa5587f26",
   "schema": "gpm.degap.runtime.v1"
 }
