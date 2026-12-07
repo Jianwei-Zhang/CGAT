@@ -44,7 +44,8 @@ class Batch(Case):
             "lgz_sha256": sha256_file(parent_dir / "assembly.fa"),
         }
         base_seal = {str(parent_dir / "assembly.fa"): lineage["assembly_sha256"]}
-        full_seal = {**base_seal, str(reads): sha256_file(reads)}
+        rst = reads.stat()
+        full_seal = {**base_seal, str(reads): {"size": rst.st_size, "mtime_ns": rst.st_mtime_ns}}
         batch_id = "a" * 32
         attempt_id = "b" * 32
         key = "tel-lgz-degap"
@@ -157,9 +158,10 @@ class Batch(Case):
         self.assertTrue(validate_completion(self.layout.root, "run1")[0])
         self.assertTrue(validate_completion(self.layout.root, "run2")[0])
 
-        # Mutating reads invalidates reuse immediately.
-        reads.write_text("@r1\nTTTT\n+\nIIII\n", encoding="utf-8")
-        mutated_seal = {**base_seal, str(reads): sha256_file(reads)}
+        # Mutating reads invalidates reuse immediately (O(1) stat token changes).
+        reads.write_text("@r1\nTTTTTTTT\n+\nIIIIIIII\n", encoding="utf-8")
+        rst2 = reads.stat()
+        mutated_seal = {**base_seal, str(reads): {"size": rst2.st_size, "mtime_ns": rst2.st_mtime_ns}}
         with (
             patch("telomere_batch.project_policy", return_value={"preset": "test"}),
             patch("telomere_batch.resolve_tool_runtime", return_value=fake_runtime),

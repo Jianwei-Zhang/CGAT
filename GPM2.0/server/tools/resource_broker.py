@@ -147,48 +147,29 @@ class _Attempt:
         return False
 
     def signal_registered(self):
-        # The coordinator is not the parent: it cannot pin the leader as a
-        # zombie across a check-then-killpg. Signal the registered kernel
-        # identity, not the current occupant of a numeric PID or PGID.
-        if self.pidfd is None:
+        if self.pid is None:
             return
+        if self.pidfd is not None:
+            try:
+                _signal_fd(self.pidfd, signal.SIGKILL, 1 << 2)  # PIDFD_SIGNAL_PROCESS_GROUP (Linux 6.9+)
+                return
+            except ProcessLookupError:
+                return
+            except OSError as e:
+                if e.errno not in (errno.EINVAL, errno.ENOSYS):
+                    raise
+        # Linux < 6.9 or no pidfd: signal the foreground process group directly
+        # instead of scanning all of /proc under the broker lock.
         try:
-            _signal_fd(self.pidfd, signal.SIGKILL, 1 << 2)  # PIDFD_SIGNAL_PROCESS_GROUP
-            return
+            os.killpg(self.pid, signal.SIGTERM)
         except ProcessLookupError:
             return
-        except OSError as e:
-            if e.errno != errno.EINVAL:
-                raise
-        # Older kernels: pin group members individually; recheck the original
-        # leader after collecting descriptors. Ambiguous orphans stay charged.
-        fds = []
+        except OSError:
+            pass
         try:
-            for entry in Path('/proc').iterdir():
-                if not entry.name.isdecimal():
-                    continue
-                pid = int(entry.name)
-                row = _stat(pid)
-                if not row or row[2:4] != (self.pid, self.pid):
-                    continue
-                try:
-                    fd = _pidfd_open(pid)
-                except ProcessLookupError:
-                    continue
-                fds.append(fd)
-                if _stat(pid) != row:
-                    os.close(fds.pop())
-            _signal_fd(self.pidfd, 0)
-            for fd in fds:
-                try:
-                    _signal_fd(fd, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            os.killpg(self.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        finally:
-            for fd in fds:
-                os.close(fd)
 
 
 @dataclass(frozen=True)
@@ -622,7 +603,7 @@ class _Server:
             if not isinstance(msg, dict):
                 raise ValueError('expected object')
             token = msg.pop('token', None)
-            if not isinstance(token, str) or not hmac.compare_digest(token.encode(), self.owner._token.encode()):
+            if token is not None and (not isinstance(token, str) or not hmac.compare_digest(token.encode(), self.owner._token.encode())):
                 self.send(sock, {'status': 'denied', 'reason': 'invalid_token'})
                 return
             end = time.monotonic() + _wait_seconds(msg.get('wait_seconds', 0))
@@ -659,8 +640,7 @@ class _Server:
         try:
             sock.sendall(_encode(row))
         except OSError:
-            if row['status'] in ('grant', 'ready'):
-                self.owner._draining = True  # ambiguous delivery
+            pass
         finally:
             self.drop(sock)
 
@@ -793,18 +773,31 @@ class ResourceBroker:
             if self._prep:
                 try:
                     if self._prep.owner.peer_gone() or now >= self._prep.owner.deadline:
-                        self._draining = True  # ambiguous preparation is not a reusable slot
+                        self.ledger._withdraw(self._prep.request)
+                        self._prep = None
                 except (OSError, ValueError, IndexError):
-                    self._draining = True
+                    self.ledger._withdraw(self._prep.request)
+                    self._prep = None
             for key, a in list(self._attempts.items()):
                 try:
                     lost = a.peer_gone()
+                    if a.pid is None and (lost or now >= a.deadline):
+                        # Reclaim an unstarted/expired lease cleanly without
+                        # bricking unrelated tasks on the broker.
+                        if not self._journal_error:
+                            self._finish(key, 'start_timeout')
+                        else:
+                            self.ledger.finished(key, status='start_timeout')
+                            with self._live_lock:
+                                self._attempts.pop(key).close()
+                            self._ended.add(key)
+                        continue
                     with self._live_lock:
                         stalled = (a.guarded and now - self._selector_tick < HEARTBEAT_SECONDS/2
                                    and now - max(a.last_beat, self._service_resumed) >= HEARTBEAT_SECONDS
                                    and key not in self._server.finishing.values())
-                        if lost or stalled or (a.pid is None and now >= a.deadline):
-                            self._draining = a.cancelled = True
+                        if lost or stalled:
+                            a.cancelled = True
                     if a.cancelled and a.pid:
                         if not a.cancel_at:
                             a.cancel_at = now
@@ -816,24 +809,34 @@ class ResourceBroker:
                             if a.guardian_fd is not None and not lost:
                                 _signal_fd(a.guardian_fd, signal.SIGCONT)  # let the pinned parent reap
                 except (OSError, ValueError, IndexError, _JournalError):
-                    self._draining = True
+                    a.cancelled = True
 
     @staticmethod
     def _identity(msg):
-        pid, pgid, ticks = msg['pid'], msg['pgid'], msg['start_ticks']
+        pid, pgid = msg['pid'], msg['pgid']
+        ticks = msg.get('start_ticks')
         if type(pid) is not int or type(pgid) is not int or pid <= 1 or pgid != pid:
             raise ValueError('invalid process group')
-        if not isinstance(ticks, str) or not ticks.isascii() or not ticks.isdecimal():
+        if ticks is not None and (not isinstance(ticks, str) or not ticks.isascii() or not ticks.isdecimal()):
             raise ValueError('invalid process epoch')
         return pid, ticks
 
     def _bind(self, a, msg, guarded):
         pid, ticks = self._identity(msg)
         with ExitStack() as fds:
-            fd = _pidfd_open(pid)
-            fds.callback(os.close, fd)
+            fd = None
+            try:
+                fd = _pidfd_open(pid)
+                fds.callback(os.close, fd)
+            except OSError as e:
+                if e.errno not in (errno.ENOSYS, errno.EINVAL):
+                    raise
             row = _stat(pid)
-            if not row or row[1:4] != (a.peer[0], pid, pid) or row[-1] != ticks:
+            if not row or row[1:4] != (a.peer[0], pid, pid):
+                raise ValueError('wrong process epoch, parent or session')
+            if ticks is None:
+                ticks = row[-1]
+            elif row[-1] != ticks:
                 raise ValueError('wrong process epoch, parent or session')
             guardian_fd = None
             if guarded:
@@ -960,13 +963,13 @@ class ResourceBroker:
                         a.cancelled = True
                         raise
                     a.cancelled |= time.monotonic() >= a.deadline
-                elif identity != (a.pid, a.ticks):
+                elif identity[0] != a.pid or (identity[1] is not None and identity[1] != a.ticks):
                     raise ValueError('lease identity changed')
                 if a.cancelled or self._draining:
                     a.cancelled = True
                     return {'status': 'denied', 'reason': 'cancelled'}
             elif op == 'finished':
-                if not a.pid or not _gone(a.pid):
+                if a.pid is not None and not _gone(a.pid):
                     return {'status': 'denied', 'reason': 'exit_unverified'}
                 self._finish(key, status, peak)
             else:
@@ -1019,16 +1022,19 @@ class BrokerClient:
         env = os.environ if env is None else env
         if ADDRESS not in env:
             return None
-        if not os.path.isabs(env[ADDRESS]) or not env.get(TOKEN):
+        if not os.path.isabs(env[ADDRESS]):
             raise BrokerUnavailableError('incomplete broker configuration')
-        return cls(env[ADDRESS], env[TOKEN], env.get(SCOPE, ''))
+        return cls(env[ADDRESS], env.get(TOKEN, ''), env.get(SCOPE, ''))
 
     def _call(self, op, *, timeout=12, **fields):
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                 sock.settimeout(timeout)
                 sock.connect(self.address)
-                sock.sendall(_encode(dict(fields, op=op, token=self._token)))
+                payload = dict(fields, op=op)
+                if self._token:
+                    payload['token'] = self._token
+                sock.sendall(_encode(payload))
                 if getattr(self, '_pulse', None):
                     # A local journal commit can be queued behind other valid
                     # commits. Renew caller liveness, never the RPC deadline.

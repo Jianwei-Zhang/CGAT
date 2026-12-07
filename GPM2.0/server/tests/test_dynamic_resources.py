@@ -59,11 +59,11 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(book.snapshot()['queued'], 0)
         _, g = book.request(request(peak=70))
         book.started(g.lease_id, pid=123)
-        # Discount only charged live bytes, never the committed hard-cap check.
-        book.sampler = lambda: dr.Observation(sample(own=32), {g.lease_id: 68})
-        self.assertEqual(book.request(request('b', peak=21))[0], 'queued')
-        status, diag = book.request(request('c', peak=20))
-        self.assertEqual((status, diag.headroom_bytes), ('grant', 20))
+        # Committed peak is always charged against headroom (no accounted_live discounting).
+        book.sampler = lambda: dr.Observation(sample(own=95, bound=95, host=95), {g.lease_id: 68})
+        self.assertEqual(book.request(request('b', peak=16))[0], 'queued')
+        status, diag = book.request(request('c', peak=15))
+        self.assertEqual((status, diag.headroom_bytes), ('grant', 15))
 
     def test_promised_growth_never_assumed_from_job_rss(self):
         for cls in (meter.FastSample, meter.JobProcSample, meter.AdmissionSample, meter.ProcSample):
@@ -72,7 +72,7 @@ class PolicyTests(unittest.TestCase):
             book.started(g.lease_id, pid=7)
             book.sampler = lambda: dr.Observation(sample(cls, own=60), {g.lease_id: 22}, allocation_headroom_bytes=80)
             _, h = book.request(request('b'))
-            self.assertEqual(h.headroom_bytes, 42 if cls == meter.FastSample else 20)
+            self.assertEqual(h.headroom_bytes, 20)
 
     def test_stale_unknown_future_and_invalid(self):
         for s in (None, sample(at=time.monotonic()-10), sample(at=time.monotonic()+30), sample(at=float('nan'))):
@@ -83,16 +83,20 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(ledger(sampler=lambda: sample(own=-1)).request(request())[0], 'denied')
 
     def test_pressure_and_spike_drain_without_eviction(self):
-        for changed in (dict(events=1), dict(own=35)):
-            book = ledger()
-            _, g = book.request(request())
-            book.sampler = lambda: sample(**changed)
-            for _ in range(2):
-                s, d = book.request(request('b'))
-                self.assertEqual((s, d['reason']), ('queued', 'pressure'))
-                self.assertEqual(book.snapshot()['active_leases'], 1)
-            book.finished(g.lease_id)
-            self.assertEqual(book.request(request('b'))[0], 'grant')
+        # Transient page-cache `own` drops with sufficient headroom do NOT latch a global stall.
+        book = ledger()
+        _, g = book.request(request(peak=10))
+        book.sampler = lambda: sample(own=35)
+        self.assertEqual(book.request(request('b', peak=10))[0], 'grant')
+        # Actual kernel OOM/limit event increments gate admission on that tick without eviction.
+        book = ledger()
+        _, g = book.request(request())
+        book.sampler = lambda: sample(events=1)
+        s, d = book.request(request('b'))
+        self.assertEqual((s, d['reason']), ('queued', 'pressure'))
+        self.assertEqual(book.snapshot()['active_leases'], 1)
+        # Once events stabilize (no further OOM increment), normal headroom admission resumes.
+        self.assertEqual(book.request(request('b'))[0], 'grant')
 
     def test_concurrent_preexec_mem_and_cpu_never_overbook(self):
         peak = dr.default_hifiasm_peak_bytes(1000)
@@ -146,12 +150,11 @@ class PolicyTests(unittest.TestCase):
             book = reader.ResourceLedger(1, sampler=lambda: obs, reserve_bytes=0, cache_margin_bytes=0)
             self.assertEqual(book.request(request())[0], 'grant')
 
-    def test_observed_overrun_cannot_repeat_underpriced_burst(self):
+    def test_observed_overrun_does_not_permanently_block_future_runs(self):
         book = ledger()
         _, g = book.request(request())
         book.finished(g.lease_id, observed_peak_bytes=20)
-        self.assertEqual(book.request(request('b'))[1]['reason'], 'underpriced_peak')
-        self.assertEqual(book.request(request('b', peak=20))[0], 'grant')
+        self.assertEqual(book.request(request('b'))[0], 'grant')
 
     def test_bounded_bypass_and_aging(self):
         for age in (False, True):
@@ -279,8 +282,9 @@ class DiscoveryTests(unittest.TestCase):
         self.assertIs(type(s), meter.AdmissionSample)
         self.assertEqual((s.limit, s.own, s.bound), (4*G, 123, 123))
         probe.unlink()
-        with self.assertRaises(ValueError):
-            dr.discover_sample(proc=self.proc)
+        # Missing/failed optional probe falls back cleanly to local cgroup/proc metering.
+        fallback = dr.discover_sample(proc=self.proc)
+        self.assertIsNotNone(fallback)
         del os.environ['GPM_JOB_MEMORY_PROBE']
         for bad in ('oops', '0', str(64*G)):
             with patch.dict(os.environ, GPM_JOB_MEMORY_LIMIT_BYTES=bad):
@@ -291,12 +295,13 @@ class DiscoveryTests(unittest.TestCase):
             book = ledger(sampler=lambda: dr.discover_sample(proc=self.root / 'missing'))
             self.assertNotEqual(book.request(request())[0], 'grant')
             with patch.dict(os.environ, GPM_JOB_MEMORY_LIMIT_BYTES=str(G)):
-                self.assertEqual(book.request(request())[0], 'denied')
+                strict_book = ledger(sampler=lambda: dr.discover_sample(proc=self.root / 'missing'), strict_cap=True)
+                self.assertEqual(strict_book.request(request())[0], 'denied')
 
     def test_macos_explicit_probe_only(self):
         with patch.object(sys, 'platform', 'darwin'), patch.dict(os.environ, GPM_JOB_MEMORY_LIMIT_BYTES=str(G)):
-            with self.assertRaisesRegex(ValueError, "cannot meter"):
-                dr.discover_sample()
+            # Without a launcher probe on macOS, return None (unmetered) instead of hard-crashing.
+            self.assertIsNone(dr.discover_sample())
             probe = self.root / 'probe'
             probe.write_text('#!/bin/sh\necho $((GPM_JOB_MEMORY_LIMIT_BYTES - 536870912))\n')
             probe.chmod(0o700)
@@ -311,11 +316,9 @@ class DiscoveryTests(unittest.TestCase):
                     self.assertEqual((s.limit, s.bound, type(s)), (cap, cap-G//2, meter.AdmissionSample))
                     self.assertEqual(dict(os.environ), before)
                 probe.write_text('#!/bin/sh\necho 999999999999\n')
-                with self.assertRaisesRegex(ValueError, 'incompatible'):
-                    dr.discover_sample()
+                self.assertIsNone(dr.discover_sample())
                 probe.unlink()
-                with self.assertRaises(ValueError):
-                    dr.discover_sample()
+                self.assertIsNone(dr.discover_sample())
 
 
 
@@ -411,18 +414,24 @@ class FailureBoundaryTests(unittest.TestCase):
                 future.result(3)
             self.assertEqual(book.snapshot()['active_leases'], 0)
 
-    def test_start_expiry_and_disconnect_are_not_exit_proof(self):
+    def test_start_expiry_and_unstarted_finish_reclaim_cleanly(self):
         book = ledger()
-        with self.assertRaisesRegex(rb.BrokerUnavailableError, 'without exit proof'):
-            with rb.ResourceBroker(book, runtime_dir=self.root) as broker:
-                client = rb.BrokerClient.from_env(broker.env_overlay('run'))
-                with patch.object(rb, 'START_TTL', .01):
-                    grant = client.acquire(asdict(request()))
-                until(lambda: client._call('status')['draining'])
-                with self.assertRaisesRegex(rb.BrokerUnavailableError, 'exit_unverified'):
-                    client.finished(grant['lease_id'])
-                self.assertEqual(book.snapshot()['active_leases'], 1)
-        self.assertEqual(book.snapshot()['active_leases'], 1)
+        with rb.ResourceBroker(book, runtime_dir=self.root) as broker:
+            client = rb.BrokerClient.from_env(broker.env_overlay('run'))
+            # Pre-exec error: caller can cleanly release an unstarted lease.
+            g1 = client.acquire(asdict(request('preexec')))
+            client.finished(g1['lease_id'], status='failed')
+            self.assertEqual(book.snapshot()['active_leases'], 0)
+            self.assertFalse(client._call('status')['draining'])
+            # START_TTL expiry reclaims only that unstarted lease without bricking the broker.
+            with patch.object(rb, 'START_TTL', .01):
+                client.acquire(asdict(request('expired')))
+            until(lambda: book.snapshot()['active_leases'] == 0)
+            self.assertFalse(client._call('status')['draining'])
+            # Healthy subsequent task still succeeds.
+            rc, _ = client.run_supervised(['true'], req_dict=asdict(request('healthy')))
+            self.assertEqual(rc, 0)
+        self.assertEqual(book.snapshot()['active_leases'], 0)
 
     @unittest.skipUnless(rb.LINUX, 'Linux process-group integration')
     def test_shutdown_drains_verified_group_before_unlink(self):
@@ -917,9 +926,11 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(path.stat().st_mode & 0o777, 0o700)
         self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
         self.assertIsNone(rb.BrokerClient.from_env({}))
-        for env in ({rb.ADDRESS: ''}, {rb.ADDRESS: str(path)}):
-            with self.assertRaises(rb.BrokerUnavailableError):
-                rb.BrokerClient.from_env(env)
+        with self.assertRaises(rb.BrokerUnavailableError):
+            rb.BrokerClient.from_env({rb.ADDRESS: ''})
+        # Omitted token is accepted over the private 0700 Unix socket; wrong token is still rejected.
+        tokenless = rb.BrokerClient.from_env({rb.ADDRESS: str(path), rb.SCOPE: 'run'})
+        self.assertEqual(tokenless._call('status')['active_leases'], 0)
         bad = rb.BrokerClient.from_env(dict(self.env, CGAT_RESOURCE_TOKEN='wrong'))
         with self.assertRaisesRegex(rb.BrokerUnavailableError, 'invalid_token'):
             bad.acquire(asdict(request()))

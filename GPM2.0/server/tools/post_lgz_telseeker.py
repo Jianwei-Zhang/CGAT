@@ -61,11 +61,56 @@ def plan(rows, rules):
     return ends, targets, counts, top[0] if len(top) == 1 else None
 
 
+def _read_fai_window(stream, offset: int, length: int, linebases: int, linewidth: int, start: int, count: int) -> str:
+    """Seek directly into an indexed FASTA and read `count` sequence bases starting at `start`."""
+    if count <= 0 or start >= length:
+        return ""
+    count = min(count, length - start)
+    byte_start = offset + (start // linebases) * linewidth + (start % linebases)
+    end = start + count
+    byte_end = offset + ((end - 1) // linebases) * linewidth + ((end - 1) % linebases) + 1
+    stream.seek(byte_start)
+    raw = stream.read(byte_end - byte_start)
+    return raw.decode("ascii").replace("\n", "").replace("\r", "")
+
+
 def scan_ends(fasta, ends, rules):
-    """Keep only the Q3 windows (not two whole assemblies); use the real Q3 caller."""
-    signals, seen = {}, set()
-    chrom = None
+    """Keep only the Q3 windows (not two whole assemblies); use .fai seek when available."""
+    fasta_path = Path(fasta)
+    fai_path = Path(str(fasta_path) + ".fai")
     width = q3.END_SEARCH_WINDOW
+    signals, seen = {}, set()
+
+    if fai_path.is_file() and fai_path.stat().st_size > 0:
+        with fai_path.open("r", encoding="utf-8") as index, fasta_path.open("rb") as stream:
+            for row in index:
+                row = row.strip()
+                if not row:
+                    continue
+                parts = row.split("\t")
+                if len(parts) < 5:
+                    raise ValueError(f"Malformed FASTA index: {fai_path}")
+                chrom = parts[0]
+                length, offset, linebases, linewidth = map(int, parts[1:5])
+                if chrom in seen:
+                    raise ValueError(f"Duplicate FASTA chromosome: {chrom}")
+                if length <= 0:
+                    raise ValueError(f"Empty FASTA chromosome: {chrom}")
+                seen.add(chrom)
+                left = _read_fai_window(stream, offset, length, linebases, linewidth, 0, width)
+                tail_start = max(0, length - width)
+                right = _read_fai_window(stream, offset, length, linebases, linewidth, tail_start, length - tail_start)
+                for term, chunk in [("5prime", left), ("3prime", right)]:
+                    sig = q3.terminal_signal(chunk, term, rules)
+                    signals[f"{chrom}.{SIDES[term]}"] = {
+                        k: sig[k] for k in ("present", "max_telomere_bp", "max_repeat_count", "matched_rule_ids")
+                    }
+                    signals[f"{chrom}.{SIDES[term]}"]["chromosome_bp"] = length
+        if signals.keys() != ends.keys():
+            raise ValueError(f"{fasta}: FASTA chromosomes and Q3 census differ")
+        return signals
+
+    chrom = None
 
     def finish():
         if chrom is None:
@@ -77,7 +122,7 @@ def scan_ends(fasta, ends, rules):
             signals[f'{chrom}.{SIDES[term]}'] = {k: sig[k] for k in ('present', 'max_telomere_bp', 'max_repeat_count', 'matched_rule_ids')}
             signals[f'{chrom}.{SIDES[term]}']['chromosome_bp'] = length
 
-    with Path(fasta).open() as stream:
+    with fasta_path.open() as stream:
         for line in stream:
             if line.startswith('>'):
                 finish()
@@ -177,8 +222,6 @@ def evaluate_locked(run, out, scratch, reads, *, threads=8, work=None, remove=1)
         for path in (run, genome, ENGINE, scratch, out):
             native_safe_path(path)
         cache = scratch / ('cgat-refinement-' + fingerprint(str(run))[:24]) / 'converted'
-        if cache.is_symlink() or cache.parent.is_symlink():
-            raise ValueError('Redirected refinement cache')
         prepared = prepare_native_reads('degap', reads, cache, shared_degap=True)
         (out / 'target_ends.txt').write_text(''.join(end + '\n' for end in targets))
         cmd, env, recipe = invocation(run, out, genome, motif, prepared, len(targets), threads, work, remove)

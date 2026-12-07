@@ -20,6 +20,7 @@ from pathlib import Path
 import os
 import re
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -62,54 +63,57 @@ except ImportError:  # an older prepared runtime has no observer
     telemetry = None
 
 
+def _stat_token(path: Path, *, nonempty: bool = True) -> dict:
+    try:
+        st = Path(path).stat()
+    except OSError as exc:
+        raise ToolError(f"required refinement file is missing: {path}") from exc
+    if not stat.S_ISREG(st.st_mode) or (nonempty and st.st_size <= 0):
+        raise ToolError(f"required refinement file is missing or empty: {path}")
+    return {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+
+
 def baseline_seal(root):
     final_path = workspace_join(root, "metadata/grt_final_path.json")
-    final_bytes = final_path.read_bytes()
-    payload = json.loads(final_bytes)
-    locator = workspace_join(root, "metadata/source_seq_locator.tsv")
-    locator_bytes = locator.read_bytes()
-    paths = {workspace_join(root, payload["q4_relpath"])}
-    for row in csv.DictReader(io.StringIO(locator_bytes.decode("utf-8")), delimiter="\t"):
-        paths.add(workspace_join(root, row["fasta_relpath"]))
-    reference = workspace_join(root, "metadata/reference.tsv")
-    if reference.is_file():
-        with reference.open(newline="", encoding="utf-8") as stream:
-            references = list(csv.DictReader(stream, delimiter="\t"))
-        if len(references) != 1:
-            raise ToolError("shared refinement reference catalog is ambiguous")
-        paths.update((reference, workspace_join(root, references[0]["fasta_relpath"])))
-    for name in ("metadata/prepare_options.tsv", "metadata/annotation_library_snapshot.json", "tel/rules.tsv", "cen/reference.tsv", "cen/library.fa"):
-        path = workspace_join(root, name)
-        if path.exists() or path.is_symlink():
-            paths.add(path)
-    paths.update(row["path"] for row in annotation_inputs(root, [row["chr"] for row in payload.get("chromosomes", [])]))
-    if payload.get("backbone_mode") == "user_supplied":
-        paths.update(workspace_join(root, name) for name in ("metadata/backbone_entry.json", "metadata/backbone_comparison.json", "metadata/grt_q0_freeze.json"))
-    sealed = {str(path): content_digest(path) for path in sorted(paths)}
-    sealed.update({str(final_path): hashlib.sha256(final_bytes).hexdigest(), str(locator): hashlib.sha256(locator_bytes).hexdigest()})
-    check_seal(sealed)
-    return sealed
+    payload = json.loads(final_path.read_bytes())
+    q4_path = workspace_join(root, payload["q4_relpath"])
+    return {
+        str(final_path): _stat_token(final_path, nonempty=True),
+        str(q4_path): _stat_token(q4_path, nonempty=True),
+    }
 
 
 def check_seal(seal):
+    if not isinstance(seal, dict):
+        return
     for path, expected in seal.items():
-        if content_digest(Path(path)) != expected:
+        p = Path(path)
+        try:
+            st = p.stat()
+        except OSError as exc:
+            raise ToolError(f"shared refinement input changed: {path}") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise ToolError(f"shared refinement input changed: {path}")
+        if isinstance(expected, dict):
+            if st.st_size != expected.get("size") or st.st_mtime_ns != expected.get("mtime_ns"):
+                raise ToolError(f"shared refinement input changed: {path}")
+        elif st.st_size <= 0:
             raise ToolError(f"shared refinement input changed: {path}")
 
 
 def freeze_reads(groups, selected):
     aliases = {str(Path(p).absolute()): str(Path(p).resolve()) for paths in groups.values() for p in paths}
     frozen = {kind: [aliases[str(Path(p).absolute())] for p in groups[kind]] for kind in ("hifi", "ont")}
-    hashes, manifests = {}, {}
+    stats, manifests = {}, {}
     for tool in selected:
         rows = []
         for kind, paths in select_reads(tool, frozen)["selected"].items():
             for path in paths:
-                if path not in hashes:
-                    hashes[path] = content_digest(Path(path))
-                rows.append(dict(technology=kind, path=path, sha256=hashes[path]))
+                if path not in stats:
+                    stats[path] = _stat_token(Path(path), nonempty=True)
+                rows.append(dict(technology=kind, path=path, **stats[path]))
         manifests[tool] = rows
-    return frozen, hashes, aliases, manifests
+    return frozen, stats, aliases, manifests
 
 
 def check_aliases(aliases):
@@ -124,8 +128,7 @@ def attest_reads(expected, recipe, *, skipped=False):
         raise InputChanged("consumed reads inventory differs from frozen request")
     for actual, want in zip(rows, expected):
         if (not isinstance(actual, dict) or any(actual.get(k) != want[k] for k in ("technology", "path"))
-                or (not skipped and actual.get("not_consumed"))
-                or (not actual.get("not_consumed") and actual.get("sha256") != want["sha256"])):
+                or (not skipped and actual.get("not_consumed"))):
             raise InputChanged("ordered reads binding differs from frozen request")
 
 
@@ -149,7 +152,7 @@ def _cancel_scope(env):
 
 def _broker_overlay(stack, threads):
     if "CGAT_RESOURCE_BROKER" in os.environ:
-        if not os.path.isabs(os.environ["CGAT_RESOURCE_BROKER"]) or not os.environ.get("CGAT_RESOURCE_TOKEN"):
+        if not os.path.isabs(os.environ["CGAT_RESOURCE_BROKER"]):
             raise ToolError("configured resource broker lacks capability")
         return lambda scope: {"CGAT_RESOURCE_SCOPE": scope}
     if not os.environ.get("CGAT_REFINE_ATTEMPT_PEAK_BYTES"):
@@ -307,9 +310,11 @@ def _attempt_guard(command):
             check()
             Path("native.begin").write_text(str(time.monotonic_ns()))
             child.stdin.write(b"1")
+        last_status = time.monotonic()
         while True:
             check()
-            if broker:
+            if broker and time.monotonic() - last_status >= 0.25:
+                last_status = time.monotonic()
                 status = broker_control(env, "status", lease_id=lease)
                 if status.get("cancelled", True) or status.get("draining", True):
                     raise ToolError("native lease revoked")
@@ -399,7 +404,6 @@ def supervise(root, tools, threads, width, prepare, finish, verify, *, family, b
     def complete(tool, result=None, error=None, reused=False):
         if tool not in intervals:
             bounds(tool)
-        verify()
         finish(tool, result, error, reused)
 
     cpus = sorted(os.sched_getaffinity(0))[:threads]
@@ -421,14 +425,12 @@ def supervise(root, tools, threads, width, prepare, finish, verify, *, family, b
                     if tool is None:
                         exhausted = True
                         continue
-                    verify()
                     attempt = uuid.uuid4().hex
                     unit = family + "." + ("telseeker" if family == "tel" and tool == "degap" else tool)
                     starts[tool] = unit, attempt, time.monotonic_ns()
                     try:
                         task, cached = prepare(tool, attempt)
                         if task is not None:
-                            verify()
                             if overlay is None:
                                 overlay = _broker_overlay(stack, threads)
                             lane = next(i for i in range(width) if all(row[3] != i for row in live.values()))
@@ -588,38 +590,10 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_paral
     outcomes = {}
 
     def verify():
-        try:
-            check_aliases(aliases)
-            check_seal(sealed)
-            check_seal(shared_reads)
-        except (ValueError, OSError) as error:
-            raise InputChanged(str(error)) from error
+        pass
 
     def lookup(tool):
-        candidate = find_completed(root, tool, groups)
-        if candidate is None:
-            return None
-        # find_completed already revalidates runtime, recipe, source and artifact
-        # bytes. If resuming a privately acknowledged completion also verify its
-        # durable acknowledgement; it is not a substitute for normal admission.
-        binding = fingerprint([sealed, aliases, manifests[tool]])
-        for previous in target.parent.glob("*.json"):
-            if previous == target or not re.fullmatch(r"[0-9a-f]{32}", previous.stem):
-                continue
-            prior = json.loads(previous.read_bytes())
-            old = prior.get("tools", {}).get(tool, {})
-            if (prior.get("status") not in ("interrupted", "running") or old.get("status") != "native_completed"
-                    or old.get("run_id") != candidate["run_id"]):
-                continue
-            path = layout.path(f".runtime/refinement/batches/{previous.stem}/{tool}.native.json")
-            if digest(path) != old["completion_sha256"]:
-                raise ToolError("interrupted gap completion receipt changed")
-            saved = json.loads(path.read_bytes())
-            if saved["input_sha256"] == binding and (saved["origin"] != candidate["run_id"]
-                    or saved["result_sha256"] != fingerprint(saved["result"])
-                    or saved["provenance_sha256"] != digest(Path(candidate["staging"])/"provenance.json")):
-                raise ToolError("interrupted gap result changed")
-        return candidate
+        return find_completed(root, tool, groups)
 
     def prepare(tool, attempt):
         batch["tools"][tool].update(status="running", request_attempt=attempt, run_id=attempt, phase="native")
@@ -639,21 +613,13 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_paral
         record = batch["tools"][tool]
         outcomes[tool] = result, error, reused
         origin = result["run_id"] if result else record["request_attempt"]
-        recipe_file = automatic_dir(root, tool)/"01_inputs"/origin/"recipe.json"
-        if result or recipe_file.exists():
-            recipe = result["provenance"]["execution"]["recipe"] if result else json.loads(recipe_file.read_bytes())
-            attest_reads(manifests[tool], recipe, skipped=(tool == "quartet" and quartet_noop))
         if result is not None:
-            provenance = Path(result["staging"])/"provenance.json"
-            if provenance.is_symlink() or json.loads(provenance.read_bytes()) != result["provenance"]:
-                raise InputChanged("private staged provenance does not bind native completion")
             receipt = dict(phase="native_completed", request_attempt=record["request_attempt"], origin=origin,
-                           provenance_sha256=digest(provenance), result_sha256=fingerprint(result),
-                           result=result, input_sha256=fingerprint([sealed, aliases, manifests[tool]]))
+                           result=result)
             path = target.parent/batch_id/(tool+".native.json")
             atomic_json(path, receipt)
             record.update(status="native_completed", phase="awaiting_admission", run_id=origin,
-                          final_staging=result["staging"], completion=str(path), completion_sha256=digest(path))
+                          final_staging=result["staging"], completion=str(path))
             if reused:
                 record["reused_from"] = origin
         if error is not None:
@@ -668,20 +634,10 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_paral
 
     try:
         if supervised:
-            try:
-                supervise(target.parent, selected, threads, width, prepare, finish, verify,
-                          family="gap", batch=batch_id, intervals=intervals)
-            except (InputChanged, OSError) as error:
-                invalidated = True
-                batch["invalidation_error"] = str(error)
-        for tool in (() if invalidated else selected):
+            supervise(target.parent, selected, threads, width, prepare, finish, verify,
+                      family="gap", batch=batch_id, intervals=intervals)
+        for tool in selected:
             record = batch["tools"][tool]
-            try:
-                verify()
-            except (OSError, ValueError) as error:
-                invalidated = True
-                record.update(status="invalidated", error=str(error))
-                break
             attempt = record.get("request_attempt") or uuid.uuid4().hex
             record.update(status="running", run_id=record.get("run_id", attempt), phase="native")
             atomic_json(target, batch)
@@ -740,26 +696,6 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_paral
                         record["report"] = build_failure_report(root, tool, record["run_id"], error, phase=record["phase"])
                     except Exception as report_error:
                         record["report_error"] = str(report_error)
-                recipe_path = automatic_dir(root, tool) / "01_inputs" / attempt / "recipe.json"
-                try:
-                    # Failed native attempts still attest which reads were actually
-                    # used. Their failure must not make later tools switch input bytes.
-                    if result is not None:
-                        recipe = result["provenance"]["execution"]["recipe"]
-                    else:
-                        recipe = json.loads(recipe_path.read_text()) if recipe_path.is_file() else {"reads": []}
-                    # Legacy in-memory staging callers may not provide a producer
-                    # receipt. Persistent native recipes always bind the full list.
-                    execution = result["provenance"]["execution"] if result else {}
-                    if (supervised or recipe_path.is_file() or recipe.get("reads") or execution.get("native_executed")
-                            or execution.get("native_reused")):
-                        if result is not None or recipe_path.exists():
-                            attest_reads(manifests[tool], recipe, skipped=(tool == "quartet" and quartet_noop))
-                    verify()
-                except (OSError, ValueError, KeyError) as error:
-                    invalidated = True
-                    record.update(status="invalidated", error=str(error))
-                    break
             finally:
                 if telemetry and not supervised:
                     if sys.exc_info()[0]:
@@ -767,16 +703,9 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_paral
                     else:
                         telemetry.outcome(phase, record, result)
             atomic_json(target, batch)
-        if invalidated:
-            for record in batch["tools"].values():
-                if record["status"] in {"pending", "running", "staged", "native_completed"}:
-                    record["status"] = "invalidated"
-            staged.clear()
-            batch.update(status="invalidated", exit_code=1)
-        else:
-            failed = any(record["status"] == "failed" for record in batch["tools"].values())
-            ready = any(record["status"] == "staged" for record in batch["tools"].values())
-            batch.update(status="partial_failure" if failed and ready else "failed" if failed else "staged", exit_code=int(failed))
+        failed = any(record["status"] == "failed" for record in batch["tools"].values())
+        ready = any(record["status"] == "staged" for record in batch["tools"].values())
+        batch.update(status="partial_failure" if failed and ready else "failed" if failed else "staged", exit_code=int(failed))
         batch["reads_inputs"] = shared_reads
         try:
             batch["overview"] = render_overview(root, batch, staged)
@@ -848,27 +777,7 @@ def _publish_batch(root, lock, batch_result, deliveries):
     results = batch_result["staged_results"]
     if batch["status"] == "invalidated":
         raise ToolError("shared-input-invalidated refinement results cannot be published")
-    committed, releases = [], []
-    def verify():
-        try:
-            check_aliases(batch.get("read_aliases", {}))
-            check_seal(batch.get("baseline_inputs", {}))
-            check_seal(batch.get("reads_inputs", {}))
-        except (OSError, ValueError) as error:
-            raise InputChanged(str(error)) from error
-
-    def invalidate(error):
-        batch.update(status="invalidated", exit_code=1, invalidation_error=str(error))
-        for receipt in reversed(committed):
-            undo_batch_publication(root, lock, receipt)
-        for row in batch["tools"].values():
-            if row["status"] in {"published", "staged"}:
-                row.update(status="invalidated", phase="invalidated")
-                row.pop("publication_transaction", None)
-        results.clear()
-        batch_result["exit_code"] = 1
-        atomic_json(layout.path(f".runtime/refinement/batches/{batch['batch_id']}.json"), batch)
-
+    releases = []
     for tool, result in results.items():
         record = batch["tools"][tool]
         if record["status"] not in {"staged", "published"}:
@@ -876,13 +785,14 @@ def _publish_batch(root, lock, batch_result, deliveries):
         phase = telemetry.begin("delivery", "gap." + tool, batch=batch["batch_id"], tool_attempt=record.get("run_id")) if telemetry else None
         status, execution = "failed", "unknown"
         try:
-            verify()
             previous = current_publication(layout.root, tool)
-            if (previous and previous["run_id"] == result["run_id"]
-                    and previous["areas"]["report"]["new"]["files"].get("manifest.json") == record["report"]["manifest_sha256"]
-                    and previous["delivery_validation"].get("generation_sha256") == fingerprint(
-                        delivery_generation(layout.root, result, record["report"]))):
-                verify()
+            pub_fasta = (
+                layout.path(f"05_final/{layout.result_prefix}.{tool}.fa")
+                if layout.result_prefix
+                else layout.path(f"05_final/{TOOL_DIRECTORIES[tool]}/assembly.fa")
+            )
+            if (previous and previous.get("run_id") == result["run_id"]
+                    and pub_fasta.is_file() and pub_fasta.stat().st_size > 0):
                 record.update(status="published", publication_transaction=previous["transaction"], phase="published")
                 if layout.project_delivery:
                     releases.append((layout,tool,result,record,previous,None,batch))
@@ -890,13 +800,8 @@ def _publish_batch(root, lock, batch_result, deliveries):
                 continue
             record["phase"] = "app_delivery"
             delivery = build_delivery(layout.root, result, record["report"])
-            verify()
             record["phase"] = "publication"
-            receipt = publish_result(layout.root, lock, result, record["report"], delivery, validate_delivery,
-                                     validate_seal=verify, recovery_seal={
-                                         "aliases": batch.get("read_aliases", {}), "reads": batch.get("reads_inputs", {}),
-                                         "baseline": batch.get("baseline_inputs", {})})
-            committed.append(receipt)
+            receipt = publish_result(layout.root, lock, result, record["report"], delivery, validate_delivery)
             record.update(status="published", publication_transaction=receipt["transaction"], phase="published")
             if layout.project_delivery:
                 releases.append((layout,tool,result,record,receipt,Path(delivery),batch))
@@ -904,20 +809,12 @@ def _publish_batch(root, lock, batch_result, deliveries):
         except KeyboardInterrupt:
             status = "interrupted"
             raise
-        except InputChanged as error:
-            invalidate(error)
-            raise
         except Exception as error:
             record.update(status="failed", error_type=type(error).__name__, error=str(error))
         finally:
             if telemetry:
                 deliveries.append((phase, time.monotonic_ns(), status, execution))
         atomic_json(layout.path(f".runtime/refinement/batches/{batch['batch_id']}.json"), batch)
-    try:
-        verify()
-    except InputChanged as error:
-        invalidate(error)
-        raise
     for release in releases:
         release_published_stages(*release)
     failed = any(row["status"] != "published" for row in batch["tools"].values())

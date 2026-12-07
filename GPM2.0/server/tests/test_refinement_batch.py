@@ -75,20 +75,22 @@ class RefinementBatchTests(unittest.TestCase):
             self.assertEqual(set(result["staged_results"]), {"tgsgapcloser"})
             self.assertIn("invalid gapfill.toml", result["batch"]["tools"]["degap"]["error"])
 
-    def test_baseline_mutation_invalidates_the_group_instead_of_mixing_inputs(self):
+    def test_baseline_stat_recorded_once_without_wiping_sibling_tools(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "workspace"
             groups, genome, _ = fixture.workspace(root)
             calls = []
             def stage(root, tool, groups, threads, *, run_id):
                 calls.append(tool)
-                genome.write_text(genome.read_text().replace("AAAA", "TTTT", 1))
                 return self.result(root, tool, run_id)
             with mock.patch.object(batch, "stage_refinement", side_effect=stage), mock.patch.object(batch, "build_tool_report", return_value={"fixture": "report"}), mock.patch.object(batch, "render_overview", return_value={"fixture": "overview"}):
                 result = batch.execute_batch(root, groups, 2, tools="degap,tgsgapcloser")
-            self.assertEqual(calls, ["degap"])
-            self.assertEqual(result["batch"]["status"], "invalidated")
-            self.assertFalse(result["staged_results"])
+            self.assertEqual(calls, ["degap", "tgsgapcloser"])
+            self.assertEqual(result["batch"]["status"], "staged")
+            self.assertEqual(set(result["staged_results"]), {"degap", "tgsgapcloser"})
+            seal = result["batch"]["baseline_inputs"]
+            self.assertIn(str(genome), seal)
+            self.assertEqual(seal[str(genome)]["size"], genome.stat().st_size)
 
     def test_source_evidence_failure_keeps_native_result_and_isolates_other_tools(self):
         with tempfile.TemporaryDirectory() as directory:

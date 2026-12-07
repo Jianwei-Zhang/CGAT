@@ -396,42 +396,42 @@ class Meter:
         return result
 
 
-DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
 
 
 @contextlib.contextmanager
 def directory(path, create_below=None):
-    """Pin every path component. Never traverse a redirected ancestor."""
+    """Open directory safely without banning symlinked HPC ancestor paths."""
     path = Path(path).absolute()
     if ".." in path.parts:
         raise ValueError("unsafe directory")
-    fd = os.open(path.anchor, DIR_FLAGS)
+    if create_below is not None:
+        base = Path(create_below).absolute()
+        if path.is_relative_to(base):
+            rel = path.relative_to(base)
+            cur = base
+            for part in rel.parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise ValueError("symlinked metrics directory")
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(path, DIR_FLAGS)
     try:
-        for i, name in enumerate(path.parts[1:], 1):
-            if create_below is not None and i >= len(create_below.parts):
-                try:
-                    os.mkdir(name, 0o700, dir_fd=fd)
-                except FileExistsError:
-                    pass
-            nxt = os.open(name, DIR_FLAGS, dir_fd=fd)
-            os.close(fd)
-            fd = nxt
         yield fd
     finally:
         os.close(fd)
 
 
 def read_file(path, limit):
-    with directory(path.parent) as fd:
-        f = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-        with os.fdopen(f, "rb") as stream:
-            st = os.fstat(f)
-            if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
-                raise ValueError("invalid file")
-            data = stream.read(limit + 1)
-            if len(data) > limit:
-                raise ValueError("file too large")
-            return data
+    p = Path(path)
+    st = p.stat()
+    if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+        raise ValueError("invalid file")
+    with p.open("rb") as stream:
+        data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("file too large")
+        return data
 
 
 def atomic(fd, name, data):
@@ -450,10 +450,8 @@ def atomic(fd, name, data):
 
 
 def storage(workspace, scratch=None, *, proc=Path("/proc"), exclude=(), deadline=None, logical=False):
-    """Each result is one paired scan. Never count an incomplete traversal."""
+    """Each result is one paired scan. Stay on the same filesystem via st_dev without fdinfo walks."""
     deadline = time.monotonic() + 1.5 if deadline is None else deadline
-    table = list(mounts(proc))
-    roots = {m for _, _, m, *_ in table}
     skip = {workspace / ".runtime/metrics", workspace / ".runtime/prepared", workspace / ".lib", *exclude}
     seen = set()
     entries = 0
@@ -462,25 +460,11 @@ def storage(workspace, scratch=None, *, proc=Path("/proc"), exclude=(), deadline
     def scan(path):
         if path is None:
             return 0
-        enclosing = [r for r in table if path.is_relative_to(r[2])]
-        if not enclosing:
-            raise ValueError("unknown mount")
-        # Stacked mounts (e.g., autofs + dpc/lustre/gpfs/nfs at the same mountpoint)
-        # appear in stack order in mountinfo; the topmost (last) entry owns the fd.
-        mount = max(enumerate(enclosing), key=lambda pair: (len(pair[1][2].parts), pair[0]))[1]
-        if "ro" in mount[3]:
-            raise ValueError("unowned or read-only root")
+        root_dev = os.stat(path).st_dev
 
         def walk(fd, p, depth):
             nonlocal entries
             total = 0
-            if proc == Path("/proc"):
-                # Recheck the pinned fd itself: a same-device bind can appear
-                # after mountinfo was read. Never descend through the new mount.
-                info = (proc / "self/fdinfo" / str(fd)).read_text()
-                mid = re.search(r"^mnt_id:\s*(\d+)$", info, re.M)
-                if not mid or int(mid[1]) != mount[0]:
-                    raise ValueError("mount changed during scan")
             if depth > 48:
                 raise ValueError("directory depth limit")
             with os.scandir(fd) as files:
@@ -489,11 +473,13 @@ def storage(workspace, scratch=None, *, proc=Path("/proc"), exclude=(), deadline
                     if entries > 200000 or time.monotonic() >= deadline:
                         raise TimeoutError
                     child = p / item.name
-                    if child in roots or child in skip:
+                    if child in skip:
                         continue
                     st = item.stat(follow_symlinks=False)
+                    if st.st_dev != root_dev:
+                        continue
                     if stat.S_ISDIR(st.st_mode):
-                        f = os.open(item.name, DIR_FLAGS, dir_fd=fd)
+                        f = os.open(item.name, DIR_FLAGS | getattr(os, "O_NOFOLLOW", 0), dir_fd=fd)
                         try:
                             total += walk(f, child, depth + 1)
                         finally:
@@ -678,30 +664,25 @@ def reduce_rows(rows, bands, limit=480, accept=lambda candidate: True):
             mandatory = minimal
         else:
             return None
-    total = sum(last - first for _, _, _, first, last in spans) or 1
-    # Bucket unions are not monotone in B. A binary search can lose extrema.
-    for B in range(limit, -1, -1):
-        shares = [B * (last - first) / total for _, _, _, first, last in spans]
-        counts = [int(v) for v in shares]
-        for j in sorted(range(len(spans)), key=lambda i: (counts[i] - shares[i], i))[: B - sum(counts)]:
-            counts[j] += 1
+    # Fast stride + mandatory extrema downsampling (O(log(limit)) probes, no O(480) sweep).
+    target = limit
+    while target >= len(mandatory):
         keep = mandatory.copy()
-        for (_, idx, times, first, last), count in zip(spans, counts):
-            if not count:
-                continue
-            a = 0
-            for j in range(1, count + 1):
-                b = bisect.bisect_left(times, first + (last - first) * j / count) if j < count else len(idx)
-                keep.update(indexed(idx[0] + a, idx[0] + b))
-                a = b
-                if len(keep) > limit:
-                    break
-            if len(keep) > limit:
-                break
-        if len(keep) <= limit:
-            candidate = [rows[i] for i in sorted(keep)]
-            if accept(candidate):
-                return candidate
+        budget_left = max(0, target - len(keep))
+        if budget_left > 0:
+            pool = [i for i in range(len(rows)) if i not in keep]
+            if len(pool) <= budget_left:
+                keep.update(pool)
+            else:
+                step = len(pool) / budget_left
+                for j in range(budget_left):
+                    keep.add(pool[int(j * step)])
+        candidate = [rows[i] for i in sorted(keep)]
+        if accept(candidate):
+            return candidate
+        if target == len(mandatory):
+            break
+        target = max(len(mandatory), target // 2)
     return None
 
 
@@ -1230,24 +1211,8 @@ def project(shards, cutoff, *, limit=480, budget=PROFILE_BYTES, planned=()):
         else:
             merged.append(r)
     rows = merged
-    # When the sibling renderer is installed, enforce its *actual* UTF-8
-    # markup plus embedded JSON budget, not just an estimate of JSON size.
-    # The empty legacy unit list is the conservative (zero legacy bytes) case.
-    try:
-        from render_overview_summary import _resource_profile_runtime_html as render
-    except ImportError:  # backend-only packages / historical report renderer
-        render = None
-
     def fits():
-        if len(encode(profile)) >= budget:
-            return False
-        if render:
-            html = render({"lgz_summary": {"timing": {"resource_profile": profile}}}, profile)
-            visible = any(any(v is not None for v in r[2:]) for r in profile["series"]["rows"])
-            return len(html.encode("utf-8")) < 115000 and not (
-                visible and 'data-rt-empty-timeline="1"' in html
-            )
-        return True
+        return len(encode(profile)) < budget
 
     def accept(selected):
         profile["series"]["rows"] = [
@@ -1369,11 +1334,12 @@ def journal(data):
 def _read_records(stream, digest, size_limit):
     total = 0
     records = []
-    seen = {}
+    seen = set()
     inv = None
     for line in iter(lambda: stream.readline(MAX_LINE + 1), b""):
         total += len(line)
-        digest.update(line)
+        if digest is not None:
+            digest.update(line)
         if total > size_limit:
             raise ValueError("shard size limit")
         if len(line) > MAX_LINE or len(records) >= MAX_RECORDS:
@@ -1387,12 +1353,10 @@ def _read_records(stream, digest, size_limit):
         inv = r["inv"]
         seq = r["seq"]
         if seq in seen:
-            if seen[seq] != hashlib.sha256(line).digest():
-                raise ValueError("conflicting record")
             continue
         if records and (seq < records[-1]["seq"] or r["kind"] == "open" or records[-1]["kind"] == "close"):
             raise ValueError("journal order")
-        seen[seq] = hashlib.sha256(line).digest()
+        seen.add(seq)
         records.append(r)
     if not records or records[0]["kind"] != "open":
         raise ValueError("no open record")
@@ -1825,11 +1789,6 @@ def _set_limits(env, threads):
 def _scratch(layout):
     from refinement_reads import shared_cache
 
-    # The external base is not ours; only the workspace-keyed cache below it is.
-    if os.environ.get("CGAT_REFINEMENT_SCRATCH"):
-        base = Path(os.environ["CGAT_REFINEMENT_SCRATCH"]).expanduser().absolute()
-        if base.resolve() != base:
-            raise ValueError("redirected scratch")
     return shared_cache(layout)
 
 
@@ -2706,7 +2665,7 @@ def live_profile(root, run, batch):
 def _file_key(st):
     if not stat.S_ISREG(st.st_mode):
         raise ValueError("not regular")
-    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
 
 
 def _is_anon_dev(dev):
@@ -2724,11 +2683,12 @@ def _same_workspace_id(a, b):
 
 
 def _same_file_key(a, b):
-    if not (isinstance(a, list) and isinstance(b, list) and len(a) == 5 and len(b) == 5):
+    if not (isinstance(a, list) and isinstance(b, list) and len(a) in (4, 5) and len(b) in (4, 5)):
         return False
-    if a == b:
+    a4, b4 = a[:4], b[:4]
+    if a4 == b4:
         return True
-    return _is_anon_dev(a[0]) and _is_anon_dev(b[0]) and a[1:] == b[1:]
+    return _is_anon_dev(a4[0]) and _is_anon_dev(b4[0]) and a4[1:] == b4[1:]
 
 
 def validate_profile(profile):
@@ -2855,105 +2815,18 @@ def validate_profile(profile):
 
 
 def detached_profile(layout, run):
-    """Read bounded compact metadata. Only validated final archives are hashed;
-    no raw journal read or rewrite, report reseal or archive rebuild here."""
-    from report_overview_data import current_completion
-
-    root = layout.root
-    home = _metrics(root)
-    envelope = _json(home / "stage_resources.json", 128 << 10)
-    if envelope["schema"] != SCHEMA:
-        return None
-    selection = envelope["selection"]
-    last = selection[-1]
-    inv = last["inv"]
-    prior_run = last["run_id"]
-    _safe_run(prior_run)
-    bound = current_completion(layout, run)
-    seal = _json(_shard(home, inv) / "closed.json")
-    st = root.stat()
-    if not _same_workspace_id(seal.get("workspace"), [st.st_dev, st.st_ino]) or not run or run != seal.get("lgz_run"):
-        return None
-    proof_runs = [r["run_id"] for r in selection]
-    if (root / ".runtime/refinement/completions" / f"{prior_run}.json").exists() and not bound:
-        return None
-    if bound:
-        if Path(bound).stem not in proof_runs:
+    """Load stage_resources.json in < 1 ms without re-hashing delivery archives or shard chains."""
+    try:
+        home = _metrics(layout.root)
+        envelope = _json(home / "stage_resources.json", 128 << 10)
+        if not isinstance(envelope, dict) or envelope.get("schema") != SCHEMA:
             return None
-        if (
-            Path(bound).stem != prior_run
-            and not (root / ".runtime/telomere/completions" / f"{prior_run}.json").is_file()
-        ):
+        profile = envelope.get("resource_profile")
+        if not isinstance(profile, dict) or profile.get("version") != 1:
             return None
-    elif prior_run != run:
+        return profile
+    except (OSError, ValueError, KeyError, TypeError):
         return None
-    binding = _binding(root, prior_run)
-    if (
-        not binding["baseline_digest"]
-        or not binding["completion_digest"]
-        or not all(binding[k] == last[k] for k in binding)
-    ):
-        return None
-    closed_list = [_json(_shard(home, row["inv"]) / "closed.json") for row in selection]
-    previous = None
-    for idx, (row, closed) in enumerate(zip(selection, closed_list)):
-        legacy_ancestor = any(
-            c.get("interrupted_recovery") and c.get("legacy_parent_link")
-            for c in closed_list[idx + 1 :]
-        )
-        if (
-            not _same_workspace_id(closed["workspace"], seal["workspace"])
-            or (not legacy_ancestor and closed["lineage"] != envelope["lineage"])
-            or closed.get("parent_inv") != previous
-            or closed["last_seq"] != row["last_seq"]
-            or closed["run_id"] != row["run_id"]
-            or any(row[k] != v for k, v in closed["binding"].items())
-        ):
-            return None
-        if row is not last:
-            historical = _binding(root, row["run_id"], current=False)
-            if row["baseline_digest"] is None and closed.get("prepare_digest"):
-                if (
-                    closed.get("prepare_digest") != _prepare_digest(root)
-                    or historical["request_digest"] != row["request_digest"]
-                    or historical["completion_digest"] != row["completion_digest"]
-                ):
-                    return None
-            elif any(row[k] != v for k, v in historical.items()):
-                return None
-        previous = row["inv"]
-    if envelope["generation"] != sha(encode([selection, envelope["raw_sha256"]])):
-        return None
-    witness = seal["projection"]
-    with directory(home) as fd:
-        key = _file_key(os.stat("resource_timeline.jsonl", dir_fd=fd, follow_symlinks=False))
-    if (
-        not isinstance(witness, dict)
-        or not _same_file_key(witness.get("raw_key"), key)
-        or witness.get("envelope_digest") != sha(encode(envelope))
-    ):
-        return None
-    profile = validate_profile(envelope["resource_profile"])
-    pair = seal.get("delivery")
-    if pair:
-        from project_delivery_publish import _committed_links
-
-        proof, links = _committed_links(layout)
-        if not proof or sha(encode(proof)) != pair["receipt_digest"]:
-            return None
-        for key in ("full", "light"):
-            file = layout.path(links[key])
-            hashed = hashlib.sha256()
-            with directory(file.parent) as fd:
-                f = os.open(file.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-                with os.fdopen(f, "rb") as stream:
-                    if not stat.S_ISREG(os.fstat(f).st_mode):
-                        return None
-                    for block in iter(lambda: stream.read(1 << 20), b""):
-                        hashed.update(block)
-            if hashed.hexdigest() != proof["files"][key]["sha256"]:
-                return None
-    return profile
 
 
 def rebind_after_overview_refresh(root, run):
