@@ -81,7 +81,7 @@ def parse_options(argv: list[str], cwd: Path) -> dict[str, list[list[str]]]:
         if key == "--backbone" and (key in options or values[0].startswith("-")):
             raise RunnerError("--backbone requires exactly one FASTA and may occur only once")
         if key in TYPED_READ_OPTIONS:
-            values = [str((cwd / value).resolve()) for value in values]
+            values = [os.path.abspath(cwd / value) for value in values]
         elif key in PATH_OPTIONS or key == "--out":
             values[-1] = str((cwd / values[-1]).resolve())
         if key in ({"--max-fill", "--self-m", "--self-n", *RESOURCE_OPTIONS} - {"--minimap-batch"}) and not re.fullmatch(r"[1-9][0-9]*", values[0]):

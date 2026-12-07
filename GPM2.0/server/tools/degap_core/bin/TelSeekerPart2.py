@@ -10,6 +10,7 @@ import shutil
 from pathlib import Path
 from typing import List, Tuple, Optional, Dict
 from multiprocessing import Pool, Value
+from ResourceLeaseClient import OwnedJobs, job_runtime, positive, set_round_provider
 from Bio import SeqIO
 
 
@@ -582,6 +583,7 @@ def check_single_chr_end(chr_end: str, work_path: Path, edge: int = 500, threads
 
 
 def stage_budget(work, threads, ends):
+    positive(work); positive(threads)
     workers = max(1, min(work, len(ends)))
     return workers, max(1, work * threads // workers)
 
@@ -591,16 +593,20 @@ def stage_budget(work, threads, ends):
 _stage_grant = None
 
 
-def _init_grant(remaining, slots, total):
+def _init_grant(remaining, slots, total, runtime=None):
+    if runtime:
+        os.environ["DEGAP_SCAN_RUNTIME"] = runtime
     global _stage_grant
     _stage_grant = remaining, slots, total
+    return set_round_provider(_current_threads)
 
 
 def _current_threads(default):
+    positive(default)
     if _stage_grant is None:
         return default
     remaining, slots, total = _stage_grant
-    return max(1, total // max(1, min(slots, remaining.value)))
+    return positive(total) // min(positive(slots), positive(remaining.value))
 
 
 def _run_end(fn, args):
@@ -612,12 +618,36 @@ def _run_end(fn, args):
             remaining.value -= 1
 
 
+class _ReadyCount:
+    """Single coordinator writer; a killed reader cannot strand a semaphore."""
+    def __init__(self, directory):
+        self.path = Path(directory) / 'ready-ends'
+
+    @property
+    def value(self):
+        return int(self.path.read_text())
+
+    def publish(self, count):
+        pending = self.path.with_suffix('.pending')
+        pending.write_text(str(count))
+        os.replace(pending, self.path)
+
+
 def _map_ends(fn, args, slots, total):
-    if slots == 1 or len(args) <= 1:
-        return [fn(*a) for a in args]
-    remaining = Value('i', len(args))
-    with Pool(processes=slots, initializer=_init_grant, initargs=(remaining, slots, total)) as pool:
-        return pool.starmap(_run_end, [(fn, a) for a in args], chunksize=1)
+    if not args:
+        return []
+    slots = min(positive(total), positive(slots), len(args))
+    def endpoint(arg, runtime):
+        _init_grant(remaining, slots, total, runtime if slots > 1 else None)
+        return fn(*arg)
+    with job_runtime("degap-ends-") as runtime, OwnedJobs(slots, runtime) as pool:
+        remaining = _ReadyCount(runtime)
+        remaining.publish(len(args))
+        futures = [pool.submit(endpoint, a, runtime) for a in args]
+        for completed in range(1, len(futures)+1):
+            pool.next_done().result()  # includes successful group-drain proof
+            remaining.publish(len(args)-completed)
+        return [f.result() for f in futures]
 
 
 class DirectConnectionChecker:

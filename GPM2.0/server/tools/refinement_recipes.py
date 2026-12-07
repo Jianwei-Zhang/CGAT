@@ -454,10 +454,14 @@ def materialize_native_driver(invocation: Invocation) -> Path | None:
     patch = invocation.recipe["driver_patch"]
     original = Path(invocation.environment["CGAT_LR_PROGRAM_DIR"]) / "LR_Gapcloser.sh"
     payload = original.read_bytes()
+    if hashlib.sha256(payload).hexdigest() != patch["before_sha256"]:
+        raise ToolError("LR driver differs from the pinned packaging patch input")
     old, new = patch["old"].encode(), patch["new"].encode()
     if payload.count(old) != 1:
         raise ToolError("LR helper directory patch does not match exactly once")
     payload = payload.replace(old, new)
+    if hashlib.sha256(payload).hexdigest() != patch["after_sha256"]:
+        raise ToolError("LR patched driver checksum differs from lock")
     path = Path(invocation.command[4])
     with path.open("xb") as stream:
         stream.write(payload)

@@ -271,11 +271,11 @@ class ParallelTests(unittest.TestCase):
         self.qualified()
         try:
             from dynamic_resources import ResourceLedger
-            from resource_broker import ResourceBroker
+            from resource_broker import IsolatedSampler, ResourceBroker
         except ImportError:
             self.skipTest("requires the shared broker branch")
         journal = self.root/"journal"
-        ledger = ResourceLedger(4, sampler=broker_sample)
+        ledger = ResourceLedger(4, sampler=IsolatedSampler(broker_sample))
         with ResourceBroker(ledger, runtime_dir=self.root/"broker", journal_path=journal) as broker:
             with patch.dict(os.environ, broker.env_overlay("gap.tgsgapcloser:fixture")):
                 self.trial(self.argv(), SERIAL, run=tgs.broker_runner())

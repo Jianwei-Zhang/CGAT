@@ -15,6 +15,7 @@ AutoGapfiller v2.0 - Main Pipeline Script
 """
 
 import sys
+from ResourceLeaseClient import positive, cli_threads
 import OutputRetention
 import json
 from pathlib import Path
@@ -45,6 +46,8 @@ class AutoGapfiller:
         Args:
             args: 命令行参数对象
         """
+        cli_threads(args.thread)
+        positive(args.work)
         self.args = args
         self.output_dir = Path(args.output)
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -217,7 +220,8 @@ class AutoGapfiller:
 
         # Step 3.2: Execute gap filling jobs
         print(f"\n[Step 3.2] Executing gap filling jobs...")
-        executor = JobExecutor(self.output_dir, workers=self.args.work)
+        executor = JobExecutor(self.output_dir, workers=self.args.work,
+                               total_cpu=cli_threads(self.args.thread) * positive(self.args.work))
         result = executor.execute_jobs()
 
         step_end = datetime.now()

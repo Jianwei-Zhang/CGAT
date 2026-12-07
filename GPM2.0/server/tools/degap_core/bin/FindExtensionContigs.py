@@ -14,9 +14,21 @@ import tempfile
 import time
 from pathlib import Path
 from ExtensionConsensus import anchored_consensus
+from ResourceLeaseClient import cli_threads, assembly_policy, BrokerClient, BrokerUnavailableError, request, round_threads
+import shlex
+import shutil
 
 class HifiasmExecutionError(RuntimeError):
 	"""A tool error must never become a normal exhausted-family result."""
+
+
+def hifiasm_peak_bytes(inputs):
+	"""Admission estimate, not an RSS measurement. Include both mixed-mode inputs."""
+	size = 0
+	for path in inputs:
+		st_size = os.stat(path).st_size
+		size += st_size * 4 if str(path).endswith('.gz') else st_size
+	return max((16 << 30) + 12 * size, (6 << 30) + 32 * size)
 
 
 class FindExtensionContigs(object):
@@ -606,14 +618,23 @@ class FindExtensionContigs(object):
 			# 运行 minimap2 all-vs-all 比对
 			# 使用 -N 1 参数：每个query只保留最优比对，大幅减少PAF文件大小
 			paf_output = self.extensionReads.roundInput.elongation.roundDir+'/all_vs_all.paf'
-			thread_num = self.extensionReads.roundInput.elongation.base.thread
+			thread_num = round_threads(self.extensionReads.roundInput.elongation.base.thread)
 			
 			minimap2_cmd = f"minimap2 -x {minimap2_preset} -N 1 -t {thread_num} {filtered_reads_file} {filtered_reads_file} > {paf_output}"
 			
 			print(f"Running minimap2 all-vs-all with -N 1: {minimap2_cmd}")
 			
 			try:
-				result = subprocess.run(minimap2_cmd, shell=True, capture_output=True, text=True)
+				client = BrokerClient.from_env()
+				if client:
+					with open(paf_output, 'wb') as paf:
+						code, _ = client.run_supervised(lambda cpu: ['minimap2', '-x', minimap2_preset,
+							'-N', '1', '-t', str(cpu), filtered_reads_file, filtered_reads_file],
+							req_dict=request('overlap-mapping', paf_output, thread_num,
+								(2 << 30) + 8 * os.stat(filtered_reads_file).st_size), stdout=paf)
+					result = subprocess.CompletedProcess(minimap2_cmd, code, stderr='see native stderr')
+				else:
+					result = subprocess.run(minimap2_cmd, shell=True, capture_output=True, text=True)
 				if result.returncode != 0:
 					print(f"Warning: minimap2 failed: {result.stderr}")
 					raise Exception("minimap2 all-vs-all failed")
@@ -728,7 +749,7 @@ class FindExtensionContigs(object):
 					pass
 				
 			except Exception as e:
-				if getattr(self, "strict_tools", False):
+				if self.strict_tools or isinstance(e, BrokerUnavailableError):
 					raise
 				print(f"Error during minimap2 all-vs-all: {e}")
 				print("Falling back to original MUMmer-based pairwise comparison...")
@@ -1027,7 +1048,11 @@ class FindExtensionContigs(object):
 		hifiasmID=self.hifiasmDir+"/PotentialExtensionContig.asm"
 		self.hifiasmResult=hifiasmID+".p_ctg.fa"
 		# Build hifiasm command based on data type
-		threads = self.extensionReads.roundInput.elongation.base.thread
+		# Real assembler decisions under a different -t need a paired biological
+		# qualification. Scans may lend CPUs without changing this native recipe.
+		elastic = assembly_policy() == 'elastic'
+		logical_threads = cli_threads(self.extensionReads.roundInput.elongation.base.thread)
+		threads = round_threads(logical_threads) if elastic else logical_threads
 
 		# Convert extension reads FASTA to FASTQ for hifiasm
 		reads_file = self.prepareHifiasmReads()
@@ -1044,29 +1069,36 @@ class FindExtensionContigs(object):
 			return
 
 		assembly_mode = self._assembly_mode()
+		inputs = [str(reads_file)]
+		mode_flags = []
 		if assembly_mode == 'mixed':
-			# Mixed mode: HiFi + Ultra-long ONT
-			# Prepare ONT extension reads FASTQ
-			ont_extension_fastq = self.prepareONTHifiasmReads()
-
-			if ont_extension_fastq and os.path.exists(ont_extension_fastq):
-				self.hifiasmCommand = f"hifiasm -i -n 1 -o {hifiasmID} -t {threads} --ul {ont_extension_fastq} {reads_file}"
-				print(f"Using Mixed mode for hifiasm assembly with filtered reads:")
-				print(f"  HiFi extension reads: {reads_file}")
-				print(f"  ONT extension reads: {ont_extension_fastq}")
-			else:
-				print("Warning: ONT extension reads not available, falling back to HiFi-only mode")
-				self.hifiasmCommand = f"hifiasm -i -n 1 -o {hifiasmID} -t {threads} {reads_file}"
-				print("Using HiFi-only mode for hifiasm assembly")
+			ont = self.prepareONTHifiasmReads()
+			if ont and os.path.exists(ont):
+				mode_flags = ['--ul']
+				inputs.insert(0, str(ont))
 		elif assembly_mode == 'ont':
-			# ONT mode: use --ont parameter
-			self.hifiasmCommand = f"hifiasm -i -n 1 -o {hifiasmID} -t {threads} --ont {reads_file}"
-			print("Using ONT mode for hifiasm assembly")
-		else:
-			# HiFi mode: default mode for HiFi reads
-			self.hifiasmCommand = f"hifiasm -i -n 1 -o {hifiasmID} -t {threads} {reads_file}"
-			print("Using HiFi mode for hifiasm assembly")
-		if os.path.exists(self.hifiasmResult)!=True or os.path.getsize(self.hifiasmResult)==0:
+			mode_flags = ['--ont']
+		def command(cpu):
+			return ['hifiasm', '-i', '-n', '1', '-o', hifiasmID, '-t', str(cpu), *mode_flags, *inputs]
+		self.hifiasmCommand = shlex.join(command(threads))
+		from ExtensionFamilies import atomic_json, fingerprint, read_json
+		from FamilyTools import content_hash
+		import ResourceLeaseClient
+		binding = dict(policy=assembly_policy(), logical_threads=logical_threads,
+		               helper=content_hash(ResourceLeaseClient.__file__), inputs=[content_hash(p) for p in inputs]) if all(Path(p).is_file() for p in inputs) else None
+		receipt_file = Path(self.hifiasmDir) / 'launch.json'
+		cached = Path(self.hifiasmResult).is_file() and Path(self.hifiasmResult).stat().st_size > 0
+		if cached:
+			receipt = read_json(receipt_file) if receipt_file.exists() else {}
+			if (binding is None or receipt.get('binding') != binding or receipt.get('digest') != fingerprint(receipt.get('launch'))
+			    or receipt.get('fasta') != content_hash(self.hifiasmResult)):
+				raise ValueError('Incompatible cached assembler recipe or artifact; use a new workspace')
+			self.assembly_launch = receipt['launch']
+			actual = self.assembly_launch['grant']['cpu']
+			if self.assembly_launch['argv'] != command(actual) or (not elastic and actual != logical_threads):
+				raise ValueError('Invalid cached assembler command')
+			self.hifiasmCommand = shlex.join(self.assembly_launch['argv'])
+		if not cached:
 			print(f"Executing hifiasm command: {self.hifiasmCommand}")
 
 			# Pre-execution checks
@@ -1076,8 +1108,8 @@ class FindExtensionContigs(object):
 			print(f"Expected result file: {self.hifiasmResult}")
 
 			# Check input files
-			command_parts = self.hifiasmCommand.split()
-			input_files = [part for part in command_parts if part.endswith(('.fq', '.fastq', '.fq.gz', '.fastq.gz', '.fa', '.fasta'))]
+			client = BrokerClient.from_env()
+			input_files = inputs
 			has_empty_files = False
 			for input_file in input_files:
 				if os.path.exists(input_file):
@@ -1098,71 +1130,45 @@ class FindExtensionContigs(object):
 				print("This prevents hifiasm crashes and core file generation")
 				return
 
-			# Check if hifiasm is available and version compatibility
-			import subprocess  # ensure available before first use
-			try:
-				hifiasm_check = subprocess.run("which hifiasm", shell=True, capture_output=True, text=True)
-				if hifiasm_check.returncode == 0:
-					hifiasm_path = hifiasm_check.stdout.strip()
-					print(f"hifiasm found at: {hifiasm_path}")
-
-					# Get hifiasm version and check compatibility
-					version_check = subprocess.run("hifiasm --version", shell=True, capture_output=True, text=True)
-					if version_check.returncode == 0:
-						version_output = version_check.stdout.strip()
-						print(f"hifiasm version: {version_output}")
-
-						# Check for known problematic versions or provide recommendations
-						if "0.16" in version_output or "0.17" in version_output:
-							print("✅ Using recommended hifiasm version")
-						elif "0.15" in version_output or "0.14" in version_output:
-							print("⚠️  Using older hifiasm version - consider updating to 0.16+ for better stability")
-						elif "0.18" in version_output or "0.19" in version_output:
-							print("ℹ️  Using newer hifiasm version - if issues occur, consider downgrading to 0.16-0.17")
-						else:
-							print("ℹ️  Unknown hifiasm version - recommended versions: 0.16-0.17")
-					else:
-						print("hifiasm version: Unknown (version check failed)")
-				else:
-					if self.strict_tools:
-						raise FileNotFoundError("hifiasm is unavailable")
-					print("❌ Error: hifiasm not found in PATH")
-					print("Please ensure hifiasm is installed and accessible")
-					return
-			except Exception as e:
+			# Check if hifiasm is available
+			debug_snapshot = os.environ.get("DEGAP_DEBUG_SYSTEM_SNAPSHOT") == "1"
+			hifiasm_path = shutil.which("hifiasm")
+			if hifiasm_path:
+				print(f"hifiasm found at: {hifiasm_path}")
+			else:
 				if self.strict_tools:
-					raise
-				print(f"Error checking hifiasm availability: {e}")
-				print("Proceeding with caution...")
+					raise FileNotFoundError("hifiasm is unavailable")
+				print("❌ Error: hifiasm not found in PATH")
+				print("Please ensure hifiasm is installed and accessible")
+				return
 
-			# Capture pre-execution system snapshot
-			try:
-				pre_snap = os.path.join(self.hifiasmDir, "hifiasm.pre.snapshot.txt")
-				with open(pre_snap, 'w') as sf:
-					for cmd in [
-						"date",
-						"uname -a || true",
-						"nproc || true",
-						"uptime || true",
-						"free -m || true",
-						"df -h . || true",
-						"top -b -n1 | head -n 30 || true"
-					]:
-						try:
-							res = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-							sf.write(f"\n===== {cmd} =====\n")
-							sf.write(res.stdout or res.stderr or "")
-						except Exception as _:
-							pass
-			except Exception as _:
-				pass
+			# Capture pre-execution system snapshot (opt-in only)
+			if debug_snapshot:
+				try:
+					pre_snap = os.path.join(self.hifiasmDir, "hifiasm.pre.snapshot.txt")
+					with open(pre_snap, 'w') as sf:
+						for cmd in [
+							"date",
+							"uname -a || true",
+							"nproc || true",
+							"uptime || true",
+							"free -m || true",
+							"df -h . || true",
+							"top -b -n1 | head -n 30 || true"
+						]:
+							try:
+								res = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+								sf.write(f"\n===== {cmd} =====\n")
+								sf.write(res.stdout or res.stderr or "")
+							except Exception as _:
+								pass
+				except Exception as _:
+					pass
 			print("=== Executing hifiasm ===")
 			try:
 				# Use subprocess with additional safety measures
-				import subprocess
 				import signal
 				import resource
-				import time
 
 				# Set CPU time limit to prevent runaway processes (memory managed by LSF)
 				def set_limits():
@@ -1177,14 +1183,24 @@ class FindExtensionContigs(object):
 				start_time = time.time()
 
 				# Execute with timeout and resource limits (reduced to 1 hour)
-				result = subprocess.run(
-					self.hifiasmCommand,
-					shell=True,
-					capture_output=True,
-					text=True,
-					timeout=3600,  # 1 hour timeout (reduced from 2 hours)
-					preexec_fn=set_limits
-				)
+				if client:
+					peak = hifiasm_peak_bytes(inputs)
+					with tempfile.TemporaryFile(mode='w+') as out, tempfile.TemporaryFile(mode='w+') as err:
+						req = request('hifiasm', self.hifiasmDir, threads, peak)
+						if not elastic:
+							req['min_cpu'] = threads
+						code, grant = client.run_supervised(command, req_dict=req,
+							stdout=out, stderr=err, timeout=3600)
+						self.hifiasmCommand = shlex.join(command(grant['cpu']))
+						out.seek(0); err.seek(0)
+						result = subprocess.CompletedProcess(self.hifiasmCommand, code, out.read(), err.read())
+				else:
+					result = subprocess.run(self.hifiasmCommand, shell=True, capture_output=True, text=True,
+						timeout=3600, preexec_fn=set_limits)
+
+				self.assembly_launch = dict(policy=assembly_policy(), argv=shlex.split(self.hifiasmCommand),
+					executed_argv=grant["argv"] if client else shlex.split(self.hifiasmCommand),
+					grant={k: grant[k] for k in ("cpu", "peak_bytes", "lease_id")} if client else {"cpu":threads})
 				# Persist stdout/stderr
 				try:
 					with open(os.path.join(self.hifiasmDir, 'hifiasm.stdout.log'), 'w') as so:
@@ -1237,25 +1253,26 @@ class FindExtensionContigs(object):
 					print("✅ hifiasm command completed successfully")
 					if core_files_detected:
 						print("⚠️  Note: Core files were detected but hifiasm reported success")
-					# Capture post-execution snapshot on success
-					try:
-						post_snap = os.path.join(self.hifiasmDir, "hifiasm.post.snapshot.txt")
-						with open(post_snap, 'w') as sf:
-							for cmd in [
-								"date",
-								"uptime || true",
-								"free -m || true",
-								"df -h . || true",
-								"top -b -n1 | head -n 30 || true"
-							]:
-								try:
-									res = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-									sf.write(f"\n===== {cmd} =====\n")
-									sf.write(res.stdout or res.stderr or "")
-								except Exception:
-									pass
-					except Exception:
-						pass
+					# Capture post-execution snapshot on success (opt-in only)
+					if debug_snapshot:
+						try:
+							post_snap = os.path.join(self.hifiasmDir, "hifiasm.post.snapshot.txt")
+							with open(post_snap, 'w') as sf:
+								for cmd in [
+									"date",
+									"uptime || true",
+									"free -m || true",
+									"df -h . || true",
+									"top -b -n1 | head -n 30 || true"
+								]:
+									try:
+										res = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+										sf.write(f"\n===== {cmd} =====\n")
+										sf.write(res.stdout or res.stderr or "")
+									except Exception:
+										pass
+						except Exception:
+							pass
 
 			except subprocess.TimeoutExpired as te:
 				if getattr(self, "strict_tools", False):
@@ -1283,27 +1300,28 @@ class FindExtensionContigs(object):
 						print("⚠️  This indicates hifiasm crashed during timeout")
 				except:
 					pass
-				# Capture post-execution snapshot even on timeout
-				try:
-					post_snap = os.path.join(self.hifiasmDir, "hifiasm.post.snapshot.txt")
-					with open(post_snap, 'w') as sf:
-						for cmd in [
-							"date",
-							"uptime || true",
-							"free -m || true",
-							"df -h . || true",
-							"top -b -n1 | head -n 30 || true"
-						]:
-							try:
-								res = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-								sf.write(f"\n===== {cmd} =====\n")
-								sf.write(res.stdout or res.stderr or "")
-							except Exception:
-								pass
-				except Exception:
-					pass
+				# Capture post-execution snapshot even on timeout (opt-in only)
+				if debug_snapshot:
+					try:
+						post_snap = os.path.join(self.hifiasmDir, "hifiasm.post.snapshot.txt")
+						with open(post_snap, 'w') as sf:
+							for cmd in [
+								"date",
+								"uptime || true",
+								"free -m || true",
+								"df -h . || true",
+								"top -b -n1 | head -n 30 || true"
+							]:
+								try:
+									res = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+									sf.write(f"\n===== {cmd} =====\n")
+									sf.write(res.stdout or res.stderr or "")
+								except Exception:
+									pass
+					except Exception:
+						pass
 
-			except HifiasmExecutionError:
+			except (HifiasmExecutionError, BrokerUnavailableError):
 				raise
 			except Exception as e:
 				if getattr(self, "strict_tools", False):
@@ -1350,6 +1368,8 @@ class FindExtensionContigs(object):
 		if not os.path.exists(self.hifiasmResultInput):
 			raise HifiasmExecutionError("hifiasm produced no primary-contig GFA: " + self.hifiasmResultInput)
 
+		if cached and receipt.get('gfa') != content_hash(self.hifiasmResultInput):
+			raise ValueError('Cached assembler GFA changed')
 		try:
 			file1=open(self.hifiasmResultInput,'r')
 			file2=open(self.hifiasmResult,'w')
@@ -1371,6 +1391,10 @@ class FindExtensionContigs(object):
 			file1.close()
 			file2.close()
 			self.hifiasmResultDict=hifiasmResultDict
+			if not cached and hasattr(self,'assembly_launch'):
+				atomic_json(receipt_file, dict(binding=binding, launch=self.assembly_launch,
+				                               digest=fingerprint(self.assembly_launch), gfa=content_hash(self.hifiasmResultInput),
+				                               fasta=content_hash(self.hifiasmResult)))
 			print(f"Successfully processed hifiasm result file with {len(hifiasmResultDict)} contigs")
 
 		except Exception as e:

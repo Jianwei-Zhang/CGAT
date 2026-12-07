@@ -321,6 +321,9 @@ def run_telomere(extender, *, extend=None):
     def attempt(family, directory):
         if extend is None:  # Real GapFiller; do not change an in-flight native invocation.
             extender.refresh_round_threads()
+            # Keep runner.base (and the recoverable mapper command) logical.
+            # Native launches consult this same endpoint pool via round_threads.
+            print(f"[grant] telomere round={family.attempts} local_thread_ceiling={extender.base.thread}", flush=True)
         result = extension(family, directory)
         if result.sequence_path:
             # Local reassembly can clip more of the seed than it adds. Keep

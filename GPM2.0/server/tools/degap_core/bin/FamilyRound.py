@@ -30,7 +30,10 @@ def _state(obj, excluded=()):
 class SingleRound:
     def __init__(self, base, *, context, shared_cache=None):
         self.base = base
-        self.context = context
+        from ResourceLeaseClient import assembly_policy
+        from FamilyTools import SCAN_POLICY
+        self.context = dict(context, assembly_policy=assembly_policy(), rough_reader=SCAN_POLICY,
+                            launch_helper=file_hash(Path(__file__).with_name("ResourceLeaseClient.py")))
         self.shared_cache = Path(shared_cache) if shared_cache is not None else None
 
     def _elongation(self, family, directory):
@@ -142,6 +145,9 @@ class SingleRound:
         return result
 
     def _call(self, family, directory):
+        from ResourceLeaseClient import assembly_policy
+        if self.context["assembly_policy"] != assembly_policy():
+            raise ValueError("Assembler policy changed during family search")
         if self.shared_cache is None:
             return self._execute(family, Path(directory))
         # Opposite endpoints do not affect a single extension attempt. Reuse its

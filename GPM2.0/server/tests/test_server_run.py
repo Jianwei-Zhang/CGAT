@@ -211,3 +211,21 @@ class ServerRunTests(unittest.TestCase):
             )
             self.assertNotEqual(completed.returncode, 0)
             self.assertIn("Unknown argument: --aligner", completed.stderr)
+
+    def test_typed_read_symlinks_preserve_requested_alias(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target_hifi = root / "real_hifi.fq"
+            target_ont = root / "real_ont.fq"
+            target_hifi.write_text(">r\nACGT\n", encoding="utf-8")
+            target_ont.write_text(">r\nTGCA\n", encoding="utf-8")
+            alias_hifi = root / "alias_hifi.fq"
+            alias_ont = root / "alias_ont.fq"
+            alias_hifi.symlink_to(target_hifi)
+            alias_ont.symlink_to(target_ont)
+            parsed = server_run.parse_options(
+                ["--hifi", "alias_hifi.fq", "--ont", "alias_ont.fq"],
+                root,
+            )
+            self.assertEqual(parsed["--hifi"], [[str(alias_hifi)]])
+            self.assertEqual(parsed["--ont"], [[str(alias_ont)]])

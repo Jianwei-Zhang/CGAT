@@ -76,14 +76,17 @@ def load_lock():
     return lock
 
 
-# Only these exact tool definitions differ solely by removed Python adapter pins.
+# Only these exact tool definitions keep identical non-bundled teloclip/quartet
+# installs (differing solely by removed Python adapter pins or bundled degap bumps).
 # Keep their original versioned install directory (also for subsequent upgrades).
 _LEGACY_LOCK = "241565640fb4353c4ad362356845242f36d218bba340d27572119c6c6aa673c5"
-_ADAPTER_FREE_LOCK = "bc66a649221608435974c4246cc6d2fb514d4d3954b7be5d8a509072c45a5566"
+_PREV_ADAPTER_FREE_LOCK = "bc66a649221608435974c4246cc6d2fb514d4d3954b7be5d8a509072c45a5566"
+_ADAPTER_FREE_LOCK = "64b70c40775067a74321f33f2f235f1a74e7d76a885aae79062035074a692060"
+_LEGACY_LOCKS = (_LEGACY_LOCK, _PREV_ADAPTER_FREE_LOCK)
 
 
 def _runtime_home(prefix, tool, tag):
-    directory = _LEGACY_LOCK if tag == _ADAPTER_FREE_LOCK else tag
+    directory = _LEGACY_LOCK if tag in (_PREV_ADAPTER_FREE_LOCK, _ADAPTER_FREE_LOCK) else tag
     return safe_path(prefix, f"share/cgat/telomere/{tool}/{directory}")
 
 
@@ -187,8 +190,9 @@ def _default_lock(stamp):
     return lock, fingerprint(lock)
 
 
-def _effective_receipt(old, tag):
-    if old is not None and old.get("lock_sha256") == _LEGACY_LOCK and tag == _ADAPTER_FREE_LOCK:
+def _effective_receipt(old, tag, expected_revision=None):
+    if (old is not None and old.get("lock_sha256") in _LEGACY_LOCKS and tag == _ADAPTER_FREE_LOCK
+            and (expected_revision is None or old.get("revision") == expected_revision)):
         saved = dict(old, lock_sha256=tag)
         saved.pop("adapter_files", None)
         return saved
@@ -210,8 +214,8 @@ def _flat_tables(node):
 
 
 @lru_cache(maxsize=8)
-def _fast_receipt(path, stamp, tag):
-    saved = _normalize_telomere_receipt(_effective_receipt(json.loads(path.read_bytes()), tag))
+def _fast_receipt(path, stamp, tag, expected_revision):
+    saved = _normalize_telomere_receipt(_effective_receipt(json.loads(path.read_bytes()), tag, expected_revision))
     return saved, tuple(_flat_tables(saved))
 
 
@@ -235,7 +239,7 @@ def resolve(tool, *, install=False, prefix=None, lock=None):
     if receipt.is_symlink():
         raise ToolError("linked telomere receipt")
     if not install and not strict_verify():
-        saved, tables = _fast_receipt(receipt, _stamp(receipt), tag)
+        saved, tables = _fast_receipt(receipt, _stamp(receipt), tag, definition["revision"])
         if saved.get("lock_sha256") != tag:
             raise ToolError("telomere lock changed; run install.sh --telomere-tools " + tool)
         if (saved.get("schema") != "cgat.telomere-runtime.v1" or saved.get("platform") != arch
@@ -251,7 +255,7 @@ def resolve(tool, *, install=False, prefix=None, lock=None):
         # Never expose the cached object: callers still receive independent JSON.
         return deepcopy(saved, {id(table): table.copy() for table in tables})
     old = json.loads(receipt.read_bytes()) if receipt.exists() else None
-    saved = _effective_receipt(old, tag)
+    saved = _effective_receipt(old, tag, definition["revision"])
     migrate = saved is not old
     upgrade = saved is not None and saved.get("lock_sha256") != tag
     if upgrade:

@@ -401,15 +401,16 @@ class BoundaryVerifier:
         self.origins = {key: Version.capture(key, 0, path) for key, _, path in seeds}
         self.directory = Path(directory)
         self.policy = dict(POLICY, **(policy or {}))
+        from FamilyTools import stat_fingerprint
         self.tool = shutil.which("minimap2")
-        self.tool_hash = digest(self.tool) if self.tool else None
+        self.tool_hash = stat_fingerprint(self.tool) if self.tool else None
         self.sources = []
         for platform in ("hifi", "ont"):
             path = (getattr(base, "reads_info", {}) or {}).get("working_"+platform)
             if path:
                 cache = getattr(base, "_junction_source_hashes", {})
                 if path not in cache:
-                    cache[path] = digest(path)
+                    cache[path] = stat_fingerprint(path)
                 base._junction_source_hashes = cache
                 self.sources.append((platform, str(Path(path).resolve()), cache[path]))
 
@@ -442,8 +443,8 @@ class BoundaryVerifier:
         screen_hi = int(window[1]) + self.WINDOW_SCREEN_PAD_BP
         screen_cmd = [self.tool, "-x", preset, "--secondary=no", "-t", threads, str(reference), str(queries)]
         exact_flags = [self.tool, "-x", preset, "-c", "--cs=long", "--secondary=no", "-t", threads]
-        from FamilyTools import content_hash
-        current_source = content_hash(queries)
+        from FamilyTools import stat_fingerprint
+        current_source = stat_fingerprint(queries)
         if source_hash and current_source != source_hash:
             raise ValueError("Original reads changed during junction validation")
         identity = fingerprint(["window-v1", screen_cmd, exact_flags, digest(reference), current_source,
@@ -498,8 +499,8 @@ class BoundaryVerifier:
         path, receipt = root/(name+".paf"), root/(name+".json")
         command = [self.tool, "-x", preset, "-c", "--cs=long", "--secondary=no",
                    "-t", str(getattr(self.base, "thread", 1)), str(reference), str(queries)]
-        from FamilyTools import content_hash
-        current_source = content_hash(queries)
+        from FamilyTools import stat_fingerprint
+        current_source = stat_fingerprint(queries)
         if source_hash and current_source != source_hash:
             raise ValueError("Original reads changed during junction validation")
         identity = fingerprint([command, digest(reference), current_source, self.tool_hash])

@@ -1210,7 +1210,7 @@ def main() -> int:
         if telemetry:
             session = telemetry.open_session(server_dir, run_id, "prepared_plan", threads=args.threads)
         from refinement_config import ensure_plan, resolve, preflight
-        supplied = {"--" + kind: [[str(Path(path).resolve())] for path in getattr(args, kind)]
+        supplied = {"--" + kind: [[os.path.abspath(path)] for path in getattr(args, kind)]
                     for kind in ("hifi", "ont") if getattr(args, kind) is not None}
         if args.gapfill_tools is not None:
             supplied["--gapfill-tools"] = [[args.gapfill_tools]]

@@ -7,13 +7,14 @@ Author: DEGAPv2 Team
 """
 
 import os
+from ResourceLeaseClient import cli_threads, positive
 import sys
 import json
 import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from ResourceLeaseClient import OwnedJobs, job_runtime
 from GapFillDefaults import add_options, format_options
 
 
@@ -92,7 +93,7 @@ class JobManager:
             for p in ('hifi', 'ont')
         )
         self._create_working_directories(gaps_by_chromosome)
-        setup_threads = int(self.degap_params.get('setup_threads') or self.degap_params.get('thread', 1))
+        setup_threads = cli_threads(self.degap_params.get('setup_threads', self.degap_params.get('thread', 1)))
         external_closed = set()
         if self.degap_params.get('bridge_contigs'):
             from DirectBridge import batch_plan
@@ -672,7 +673,7 @@ class GapFillingAnalyzer:
 class JobExecutor:
     """执行 gap filling 任务的并行管理器"""
 
-    def __init__(self, output_dir, workers=4):
+    def __init__(self, output_dir, workers=4, total_cpu=None):
         """
         初始化任务执行器
 
@@ -682,7 +683,8 @@ class JobExecutor:
         """
         self.main_output_dir = Path(output_dir)
         self.gap_filling_dir = self.main_output_dir / "03.gap_filling"
-        self.workers = workers
+        self.total_cpu = positive(total_cpu) if total_cpu is not None else None
+        self.workers = min(positive(workers), self.total_cpu or workers)
 
         # 读取 job 配置
         config_file = self.gap_filling_dir / "job_manager_config.json"
@@ -819,6 +821,22 @@ class JobExecutor:
                 print(f"  Removed right job from job list")
                 break
 
+    def _worker_env(self):
+        env = os.environ.copy()
+        if getattr(self, 'runtime_dir', None):
+            if self.workers > 1:
+                env['DEGAP_SCAN_RUNTIME'] = self.runtime_dir
+            if self.total_cpu:
+                env['DEGAP_GAP_BUDGET'] = str(Path(self.runtime_dir) / 'budget')
+        return env
+
+    def _publish_remaining(self, remaining):
+        if self.total_cpu:
+            path = Path(self.runtime_dir) / 'budget'
+            pending = path.with_suffix('.next')
+            pending.write_text(f'{self.total_cpu} {self.workers} {remaining}')
+            os.replace(pending, path)
+
     def _run_single_job(self, job_info):
         """
         执行单个 gapfiller 任务
@@ -845,6 +863,7 @@ class JobExecutor:
             result = subprocess.run(
                 ['bash', str(run_script)],
                 cwd=str(job_dir),
+                env=self._worker_env(),
                 capture_output=True,
                 text=True,
                 timeout=None  # 不设置超时
@@ -1044,8 +1063,9 @@ class JobExecutor:
 
             jobs_by_gap[gap_key][direction] = job_info
 
-        # 使用 ProcessPoolExecutor 并行执行
-        with ProcessPoolExecutor(max_workers=self.workers) as executor:
+        # Return a worker slot only after the job guardian proves group exit.
+        with job_runtime('degap-gaps-') as self.runtime_dir, OwnedJobs(self.workers,self.runtime_dir) as executor:
+            self._publish_remaining(len(jobs_by_gap))
             # 跟踪每个 gap 的状态
             gap_status = {}  # gap_key -> {'left_done': bool, 'left_success': bool}
 
@@ -1094,87 +1114,75 @@ class JobExecutor:
             print(f"Waiting for tasks to complete...")
             print(f"{'='*60}\n")
 
-            # 处理任务完成（使用 as_completed 高效等待）
             while active_futures:
-                # 使用 as_completed 等待任意一个任务完成
-                # 注意：需要复制 keys，因为在迭代过程中会修改 active_futures
-                current_futures = list(active_futures.keys())
+                future = executor.next_done()
+                job_info = active_futures.pop(future)
+                gap_key = job_info['gap_key']
+                direction = job_info['job']['direction']
 
-                # 等待至少一个任务完成
-                for future in as_completed(current_futures):
-                    # 检查这个 future 是否还在 active_futures 中
-                    # （可能已经被之前的迭代处理过了）
-                    if future not in active_futures:
-                        continue
+                try:
+                    result = future.result()
 
-                    job_info = active_futures.pop(future)
-                    gap_key = job_info['gap_key']
-                    direction = job_info['job']['direction']
+                    # 打印任务完成信息（在主进程中）
+                    if result['status'] == 'success':
+                        print(f"  ✓ [Success] {result['job_name']} (elapsed: {result['elapsed_time']:.1f}s)")
+                        self.completed_jobs.append(result)
+                    elif result['status'] == 'failed':
+                        error_info = result.get('error', 'Unknown error')
+                        # 只显示错误信息的第一行
+                        error_first_line = error_info.split('\n')[0]
+                        print(f"  ✗ [Failed] {result['job_name']} (elapsed: {result['elapsed_time']:.1f}s) - {error_first_line}")
+                        self.failed_jobs.append(result)
+                    else:
+                        # timeout, error, etc.
+                        print(f"  ✗ [{result['status'].upper()}] {result['job_name']} - {result.get('error', 'Unknown error')}")
+                        self.failed_jobs.append(result)
 
-                    try:
-                        result = future.result()
+                    # 如果是 left 任务完成
+                    if direction == 'left':
+                        gap_status[gap_key]['left_done'] = True
+                        gap_status[gap_key]['left_success'] = (result['status'] == 'success')
 
-                        # 打印任务完成信息（在主进程中）
-                        if result['status'] == 'success':
-                            print(f"  ✓ [Success] {result['job_name']} (elapsed: {result['elapsed_time']:.1f}s)")
-                            self.completed_jobs.append(result)
-                        elif result['status'] == 'failed':
-                            error_info = result.get('error', 'Unknown error')
-                            # 只显示错误信息的第一行
-                            error_first_line = error_info.split('\n')[0]
-                            print(f"  ✗ [Failed] {result['job_name']} (elapsed: {result['elapsed_time']:.1f}s) - {error_first_line}")
-                            self.failed_jobs.append(result)
-                        else:
-                            # timeout, error, etc.
-                            print(f"  ✗ [{result['status'].upper()}] {result['job_name']} - {result.get('error', 'Unknown error')}")
-                            self.failed_jobs.append(result)
+                        # 决定是否提交 right 任务
+                        if gap_key in pending_right_jobs:
+                            right_job_info = pending_right_jobs.pop(gap_key)
 
-                        # 如果是 left 任务完成
-                        if direction == 'left':
-                            gap_status[gap_key]['left_done'] = True
-                            gap_status[gap_key]['left_success'] = (result['status'] == 'success')
-
-                            # 决定是否提交 right 任务
-                            if gap_key in pending_right_jobs:
-                                right_job_info = pending_right_jobs.pop(gap_key)
-
-                                if result['status'] == 'success':
-                                    # left 成功，跳过 right，记录到 skipped_jobs
-                                    print(f"  ⊘ [Skipped] {right_job_info['job']['job_name']} (LEFT succeeded)")
-                                    self.skipped_jobs.append({
-                                        'job_name': right_job_info['job']['job_name'],
-                                        'status': 'skipped',
-                                        'elapsed_time': 0,
-                                        'job_dir': right_job_info['job']['job_dir'],
-                                        'reason': 'LEFT task succeeded'
-                                    })
-                                else:
-                                    # left 失败，提交 right
-                                    print(f"  → Submitting: {right_job_info['job']['job_name']} (LEFT failed)")
-                                    right_future = executor.submit(self._run_single_job, right_job_info)
-                                    active_futures[right_future] = right_job_info
-
-                    except Exception as e:
-                        print(f"  ✗ [Exception] {job_info['job']['job_name']}: {e}")
-                        self.failed_jobs.append({
-                            'job_name': job_info['job']['job_name'],
-                            'status': 'exception',
-                            'error': str(e)
-                        })
-
-                        # 如果是 left 任务异常，标记为失败并提交 right
-                        if direction == 'left':
-                            gap_status[gap_key]['left_done'] = True
-                            gap_status[gap_key]['left_success'] = False
-
-                            if gap_key in pending_right_jobs:
-                                right_job_info = pending_right_jobs.pop(gap_key)
-                                print(f"  → Submitting: {right_job_info['job']['job_name']} (LEFT exception)")
+                            if result['status'] == 'success':
+                                # left 成功，跳过 right，记录到 skipped_jobs
+                                print(f"  ⊘ [Skipped] {right_job_info['job']['job_name']} (LEFT succeeded)")
+                                self.skipped_jobs.append({
+                                    'job_name': right_job_info['job']['job_name'],
+                                    'status': 'skipped',
+                                    'elapsed_time': 0,
+                                    'job_dir': right_job_info['job']['job_dir'],
+                                    'reason': 'LEFT task succeeded'
+                                })
+                            else:
+                                # left 失败，提交 right
+                                print(f"  → Submitting: {right_job_info['job']['job_name']} (LEFT failed)")
                                 right_future = executor.submit(self._run_single_job, right_job_info)
                                 active_futures[right_future] = right_job_info
 
-                    # 只处理一个完成的任务后就跳出，重新检查 active_futures
-                    break
+                except Exception as e:
+                    print(f"  ✗ [Exception] {job_info['job']['job_name']}: {e}")
+                    self.failed_jobs.append({
+                        'job_name': job_info['job']['job_name'],
+                        'status': 'exception',
+                        'error': str(e)
+                    })
+
+                    # 如果是 left 任务异常，标记为失败并提交 right
+                    if direction == 'left':
+                        gap_status[gap_key]['left_done'] = True
+                        gap_status[gap_key]['left_success'] = False
+
+                        if gap_key in pending_right_jobs:
+                            right_job_info = pending_right_jobs.pop(gap_key)
+                            print(f"  → Submitting: {right_job_info['job']['job_name']} (LEFT exception)")
+                            right_future = executor.submit(self._run_single_job, right_job_info)
+                            active_futures[right_future] = right_job_info
+
+                self._publish_remaining(len(active_futures))
 
         # 统计结果
         print(f"\n{'='*60}")
@@ -1270,6 +1278,8 @@ Note: This script requires preprocessing and gap detection to be completed first
     parser.add_argument('--kmer_num', '-kn', type=int, help='Number of k-mers for filtering (default: 20)')
 
     args = parser.parse_args()
+    cli_threads(args.thread)
+    positive(args.work)
 
     # 检查至少指定了 HiFi 或 ONT
     if not args.hifi and not args.ont:
@@ -1306,7 +1316,7 @@ Note: This script requires preprocessing and gap detection to be completed first
         print("\n" + "="*60)
         print("STEP 2: Executing gap filling jobs")
         print("="*60)
-        executor = JobExecutor(args.output, workers=args.work)
+        executor = JobExecutor(args.output, workers=args.work, total_cpu=cli_threads(args.thread) * positive(args.work))
         exec_result = executor.execute_jobs()
 
         # Final summary

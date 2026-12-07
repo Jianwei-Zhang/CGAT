@@ -27,6 +27,7 @@ def prepare_context(base, overlap_contract):
     finder.roundInput = SimpleNamespace(elongation=SimpleNamespace(base=base, roundDir=base.out))
     platforms = ["hifi", "ont"] if base.data_type == "mixed" else [base.data_type]
     files = {}
+    shard_order = {}
     reads_info = dict(getattr(base, "original_reads_info", None) or {})
     reads_info.update(getattr(base, "reads_info", None) or {})
     for platform in platforms:
@@ -59,6 +60,7 @@ def prepare_context(base, overlap_contract):
             parts = sorted(part_directory.glob("*.fa*"))
             if not parts:
                 raise FileNotFoundError(f"Missing prepared reads parts: {part_directory}")
+            shard_order[platform] = [[part.name, str(part.resolve())] for part in parts]
             for part in parts:
                 files[str(part.resolve())] = content_hash(part)
     for filename in ("HiFi.reads.stat", "ONT.reads.stat"):
@@ -77,11 +79,14 @@ def prepare_context(base, overlap_contract):
         # Initial direct closure needs no assembly tools. If extension is needed,
         # checked execution reports a missing tool rather than a biological stop.
         tools[name] = {"path": path, "sha256": content_hash(path) if path else None}
-    code_files = ["TandemTail.py", "ExtensionConsensus.py", "FamilyGap.py", "ExtensionFamilies.py", "FamilyOverlap.py", "FamilyRound.py", "FamilyTools.py",
+    from FamilyTools import SCAN_POLICY
+    from ResourceLeaseClient import assembly_policy
+    code_files = ["ResourceLeaseClient.py", "TandemTail.py", "ExtensionConsensus.py", "FamilyGap.py", "ExtensionFamilies.py", "FamilyOverlap.py", "FamilyRound.py", "FamilyTools.py",
                   "FindExtensionReads.py", "FindExtensionContigs.py", "GapFillerClass.py", "ONTAssemblyReads.py", "JunctionRepair.py",
                   "PreparedReads.py", "FamilyResult.py", "FamilyReport.py", "FamilyReportStyle.py",
                   "JunctionReport.py", "ReportStyle.py"]
     return {
+        "assembly_policy": assembly_policy(), "rough_reader": SCAN_POLICY, "shard_order": shard_order,
         "driver": "family-gap-v2-tandem", "files": files, "tools": tools, "overlap": overlap_contract,
         "code": {name: content_hash(Path(__file__).parent / name) for name in code_files},
         "parameters": {name: getattr(base, name, None) for name in

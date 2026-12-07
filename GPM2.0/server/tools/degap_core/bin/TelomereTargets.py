@@ -8,6 +8,7 @@ terminal-window certificate proves a crop cannot change the decision.
 from TelomereEvidence import terminal_array, chained_tail, landmarks, relaxed_witness, locus_probes, unique_on_chromosome, chain_probes
 import TelomereEvidence
 import csv
+import json
 import fcntl
 import hashlib
 import math
@@ -15,6 +16,8 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import sys
+from ResourceLeaseClient import BrokerClient, request
 import subprocess
 import tempfile
 from collections import Counter
@@ -620,18 +623,9 @@ class TelomereTargets:
             with pool.open("w") as stream:
                 for row,sequence in batch:
                     stream.write(f">tel_{row['number']:012d}\n{sequence}\n")
-            out = directory / "alignment"
-            delta = directory / "alignment.delta"
-            filtered = directory / "alignment.filtered.delta"
-            coords = directory / "alignment.coords"
-            self.aligner._stage(directory, "nucmer", [self.aligner.tools["nucmer"], *self.thread_options, "-c","90","-l","40",
-                "-p",str(out),str(native_ref),str(pool)], [native_ref,pool], delta, generated=delta)
-            if window_len != len(reference):
-                lifted = directory / 'alignment.full-coordinates.delta'
-                lift_delta(delta, lifted, query, pool, offset, window_len, len(reference))
-                delta = lifted
-            self.aligner._stage(directory, "delta-filter", [self.aligner.tools["delta-filter"],"-m",str(delta)], [delta], filtered)
-            self.aligner._stage(directory, "coords", [self.aligner.tools["show-coords"],"-TrHcl",str(filtered)], [filtered], coords)
+            _admit_alignment(self.aligner, self.thread_options, directory, native_ref, pool,
+                             query, offset, window_len, len(reference))
+            coords = directory / 'alignment.coords'
             return coords, [r["number"] for r,_ in batch], offset, window_len
 
         def parse(artifact, *, tandem_only=False):
@@ -1010,3 +1004,89 @@ def check_log_lines(diagnostics):
             f"Support Scope: {d['support_covers']}\n"
             f"Chromosome Sequence Retained At Join: Yes\n"
             f"Evidence: connection-diagnostics.json, connection-support.json, candidates.tsv\n")
+
+
+def _admit_alignment(aligner, thread_options, directory, native_ref, pool, query, offset, window_len, ref_len):
+    class MissingStage(Exception):
+        pass
+
+    def verify(directory, name, command, inputs, output, **_):
+        path = directory / (name + '.json')
+        if not path.exists():
+            raise MissingStage
+        receipt = read_json(path)
+        identity = fingerprint(dict(contract=aligner.contract, name=name, command=command,
+                                    inputs={str(p):content_hash(p) for p in inputs}))
+        if receipt.get('identity') != identity or receipt.get('sha256') != content_hash(output):
+            raise ValueError(f'Invalid completed overlap stage: {path}')
+    try:
+        _align_stages(aligner, thread_options, directory, native_ref, pool, query,
+                      offset, window_len, ref_len, stage=verify)
+        return
+    except MissingStage:
+        pass  # Only a verified miss enters resource admission.
+    client = BrokerClient.from_env()
+    if client is None:
+        _align_stages(aligner, thread_options, directory, native_ref, pool,
+                      query, offset, window_len, ref_len)
+    else:
+        # One CPU for this batch, not a second lease for the enclosing end.
+        # Run the original cached stages in their own supervised group.
+        spec = [aligner.tools, aligner.contract, thread_options,
+                str(directory), str(native_ref), str(pool), str(query), offset, window_len, ref_len]
+        cmd = [sys.executable, __file__, 'align-batch', json.dumps(spec)]
+        peak = (512 << 20) + 48 * (native_ref.stat().st_size + pool.stat().st_size)
+        code, _ = client.run_supervised(cmd, req_dict=request('tel-alignment', directory, 1, peak),
+                                        env=dict(os.environ, OPENBLAS_NUM_THREADS='1'))
+        if code:
+            raise subprocess.CalledProcessError(code, cmd[:3])
+
+
+def _align_stages(aligner, thread_options, directory, native_ref, pool, query, offset, window_len, ref_len, stage=None):
+    validate_only = stage is not None
+    stage = stage or aligner._stage
+    out = directory / "alignment"
+    delta = directory / "alignment.delta"
+    filtered = directory / "alignment.filtered.delta"
+    coords = directory / "alignment.coords"
+    stage(directory, "nucmer", [aligner.tools["nucmer"], *thread_options, "-c","90","-l","40",
+        "-p",str(out),str(native_ref),str(pool)], [native_ref,pool], delta, generated=delta)
+    if window_len != ref_len:
+        lifted = directory / 'alignment.full-coordinates.delta'
+        if validate_only:
+            if (directory/'delta-filter.json').exists():
+                with tempfile.TemporaryDirectory(dir=directory) as tmp:
+                    expected = Path(tmp)/'lifted.delta'
+                    lift_delta(delta, expected, query, pool, offset, window_len, ref_len)
+                    if content_hash(expected) != content_hash(lifted):
+                        raise ValueError('Cached lifted delta changed')
+        elif lifted.is_file() and (directory/'delta-filter.json').exists():
+            # Preserve an already-verified lifted delta so resuming a later stage
+            # (e.g. show-coords) does not bump its mtime_ns and invalidate delta-filter's receipt.
+            with tempfile.TemporaryDirectory(dir=directory) as tmp:
+                expected = Path(tmp)/'lifted.delta'
+                lift_delta(delta, expected, query, pool, offset, window_len, ref_len)
+                if content_hash(expected) != content_hash(lifted):
+                    raise ValueError('Cached lifted delta changed')
+        else:
+            pending_lifted = lifted.with_name(lifted.name + '.pending')
+            try:
+                lift_delta(delta, pending_lifted, query, pool, offset, window_len, ref_len)
+                os.replace(pending_lifted, lifted)
+            finally:
+                if pending_lifted.exists():
+                    try:
+                        pending_lifted.unlink()
+                    except OSError:
+                        pass
+        delta = lifted
+    stage(directory, "delta-filter", [aligner.tools["delta-filter"],"-m",str(delta)], [delta], filtered)
+    stage(directory, "coords", [aligner.tools["show-coords"],"-TrHcl",str(filtered)], [filtered], coords)
+
+
+if __name__ == '__main__' and sys.argv[1:2] == ['align-batch']:
+    tools, contract, options, directory, ref, pool, query, offset, length, ref_len = json.loads(sys.argv[2])
+    # _stage only needs the exact original tool contract for receipt validation.
+    aligner = MummerOverlap.__new__(MummerOverlap)
+    aligner.tools, aligner.contract = tools, contract
+    _align_stages(aligner, options, Path(directory), Path(ref), Path(pool), Path(query), offset, length, ref_len)
