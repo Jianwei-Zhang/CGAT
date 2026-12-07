@@ -16,14 +16,16 @@ import errno
 import fcntl
 import gzip
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import subprocess
+import sys
+import tempfile
 import threading
 import uuid
 from typing import BinaryIO, Iterator
@@ -33,22 +35,40 @@ try:
     from refinement_commit import sync_tree
     from refinement_tools import fingerprint
     from run_orchestration import sha256_file
-    from workspace_migration import durable_json, rename_synced, sync_directories
+    from workspace_migration import durable_json, sync_directories
 except ModuleNotFoundError:
     from .project_minimap import mapping_flags
     from .refinement_commit import sync_tree
     from .refinement_tools import fingerprint
     from .run_orchestration import sha256_file
-    from .workspace_migration import durable_json, rename_synced, sync_directories
+    from .workspace_migration import durable_json, sync_directories
 
 KEY_SCHEMA = "cgat.telomere-alignment-cache-key.v1"
 RECEIPT_SCHEMA = "cgat.telomere-alignment-producer.v1"
 SUPPORTED_PLATFORMS = frozenset({"hifi", "ont"})
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _HEADER_TAG_RE = re.compile(rb"^@[A-Z]{2}$")
+_HEADER_FIELD_RE = re.compile(rb"^[A-Za-z][A-Za-z0-9]:[\x20-\x7e]+$")
+_QNAME_RE = re.compile(rb"^[!-?A-~]{1,254}$")
+_RNAME_RE = re.compile(rb"^(?:\*|[0-9A-Za-z!#$%&+./:;?@^_|~-][0-9A-Za-z!#$%&*+./:;=?@^_|~-]*)$")
+_RNEXT_RE = re.compile(rb"^(?:\*|=|[0-9A-Za-z!#$%&+./:;?@^_|~-][0-9A-Za-z!#$%&*+./:;=?@^_|~-]*)$")
+_CIGAR_RE = re.compile(rb"^(?:\*|(?:[0-9]+[MIDNSHPX=])+)$")
+_SEQ_RE = re.compile(rb"^(?:\*|[A-Za-z=.]+)$")
+_QUAL_RE = re.compile(rb"^(?:\*|[!-~]+)$")
+_UINT_RE = re.compile(rb"^[0-9]+$")
+_INT_RE = re.compile(rb"^-?[0-9]+$")
+_OPT_TAG_RE = re.compile(rb"^[A-Za-z][A-Za-z0-9]:([AifZHB]):([\x20-\x7e]*)$")
+_FLOAT_RE = re.compile(rb"^[-+]?(?:[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?|[0-9]+\.?[0-9]*(?:[eE][-+]?[0-9]+)?)$")
+_HEX_RE = re.compile(rb"^[0-9A-Fa-f]+$")
+_ARRAY_RE = re.compile(
+    rb"^[cCsSiIf](?:,[-+]?(?:[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?|[0-9]+\.?[0-9]*(?:[eE][-+]?[0-9]+)?))*$"
+)
 _CHUNK_SIZE = 256 * 1024
+_LOG_COPY_CHUNK = 64 * 1024
 _DEFAULT_MIN_FREE_FLOOR = 16 * 1024 * 1024
 _DEFAULT_MIN_FREE_CAP = 512 * 1024 * 1024
+_SPACE_ERRNOS = frozenset({errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)})
+_RECEIPT_TOP_KEYS = frozenset({"schema", "schema_version", "key", "binding", "tool_versions", "artifact", "exit_codes"})
 
 _PROCESS_LOCKS_GUARD = threading.Lock()
 _PROCESS_LOCKS: dict[tuple[str, str], threading.Lock] = {}
@@ -62,16 +82,53 @@ class CacheQuotaError(AlignmentCacheError):
     """Insufficient scratch headroom or configured cache quota exceeded."""
 
 
+def _is_space_error(exc: OSError) -> bool:
+    return exc.errno in _SPACE_ERRNOS
+
+
 def _is_hex64(value: object) -> bool:
     return isinstance(value, str) and bool(_HEX64_RE.fullmatch(value))
 
 
-def _file_identity(path: Path) -> tuple[int, int, int, int]:
+def _canonical_receipt_bytes(receipt: dict) -> bytes:
+    return (json.dumps(receipt, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
+
+
+def _open_regular_nofollow(path: Path, label: str) -> int:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise AlignmentCacheError(f"{label} must not be a symlink: {path}") from exc
+        raise AlignmentCacheError(f"{label} is missing or unreadable: {path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise AlignmentCacheError(f"{label} must be a regular file: {path}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_regular_bytes_once(path: Path, label: str) -> bytes:
+    fd = _open_regular_nofollow(path, label)
+    try:
+        with os.fdopen(fd, "rb", closefd=True) as stream:
+            return stream.read()
+    except OSError as exc:
+        raise AlignmentCacheError(f"failed reading {label}: {path}: {exc}") from exc
+
+
+def _file_identity(path: Path) -> tuple[int, int, int, int, int, int]:
     st = path.stat()
-    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mode, st.st_mtime_ns, st.st_ctime_ns)
 
 
-def _fingerprint_source(path: Path, label: str, *, allow_symlink: bool = False) -> tuple[tuple[int, int, int, int], str, int]:
+def _fingerprint_source(
+    path: Path, label: str, *, allow_symlink: bool = False
+) -> tuple[tuple[int, int, int, int, int, int], str, int]:
     if not allow_symlink and path.is_symlink():
         raise AlignmentCacheError(f"{label} must not be a symlink: {path}")
     if not path.is_file():
@@ -84,38 +141,74 @@ def _fingerprint_source(path: Path, label: str, *, allow_symlink: bool = False) 
     return before, digest, before[2]
 
 
-def _relative_arg(path: Path, cwd: Path) -> str:
-    if not path.is_absolute():
-        return path.as_posix()
+def _resolve_operand(path: Path, cwd: Path, label: str, *, prefer_cwd_relative: bool) -> tuple[Path, str]:
+    raw = Path(path)
+    if not str(raw):
+        raise AlignmentCacheError(f"{label} path must not be empty")
+    if not raw.is_absolute():
+        actual = cwd / raw
+        return actual, raw.as_posix()
+    actual = raw
+    if not prefer_cwd_relative:
+        return actual, str(raw)
     try:
-        return path.relative_to(cwd).as_posix()
+        rel = raw.relative_to(cwd).as_posix()
     except ValueError:
         try:
-            return path.resolve().relative_to(cwd.resolve()).as_posix()
+            rel = raw.resolve().relative_to(cwd.resolve()).as_posix()
         except ValueError:
-            return str(path)
+            return actual, str(raw)
+    candidate = cwd / rel
+    if candidate.exists() and candidate.resolve() == raw.resolve():
+        return actual, rel
+    return actual, str(raw)
 
 
-def _probe_tool_version(binary: Path, args: list[str], env: dict[str, str]) -> str:
+def _resolve_executable(binary: Path, cwd: Path, env: dict[str, str], label: str) -> tuple[Path, str]:
+    raw_str = str(binary)
+    if not raw_str:
+        raise AlignmentCacheError(f"{label} executable path must not be empty")
+    if os.sep in raw_str or (os.altsep and os.altsep in raw_str):
+        candidate = Path(raw_str) if Path(raw_str).is_absolute() else (cwd / raw_str)
+        if not candidate.exists():
+            raise AlignmentCacheError(f"{label} executable not found: {candidate}")
+        resolved = candidate.resolve(strict=True)
+    else:
+        found = shutil.which(raw_str, path=env.get("PATH", os.defpath))
+        if not found:
+            raise AlignmentCacheError(f"{label} executable not found on PATH: {raw_str}")
+        resolved = Path(found).resolve(strict=True)
+    if not resolved.is_file() or not os.access(resolved, os.X_OK):
+        raise AlignmentCacheError(f"{label} is not an executable regular file: {resolved}")
+    return resolved, raw_str
+
+
+def _probe_tool_version(actual_binary: Path, args: list[str], env: dict[str, str], label: str) -> str:
     try:
         proc = subprocess.run(
-            [str(binary), *args],
+            [str(actual_binary), *args],
+            executable=str(actual_binary),
             capture_output=True,
             text=True,
             timeout=5,
             check=False,
             env=env,
         )
-    except (OSError, subprocess.SubprocessError):
-        return "unknown"
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise AlignmentCacheError(f"failed to probe verified {label} version: {exc}") from exc
     text = (proc.stdout or proc.stderr or "").strip()
     if proc.returncode != 0 or not text:
-        return "unknown"
-    return text.splitlines()[0].strip()[:200]
+        raise AlignmentCacheError(
+            f"unable to verify {label} version (exit={proc.returncode}, empty={not bool(text)})"
+        )
+    line = text.splitlines()[0].strip()[:200]
+    if not line or line.lower() == "unknown":
+        raise AlignmentCacheError(f"unverified {label} version string: {line!r}")
+    return line
 
 
-def _process_lock_for(cache_root: Path, key: str) -> threading.Lock:
-    token = (str(cache_root.resolve()), key)
+def _process_lock_for(cache_root: Path, name: str) -> threading.Lock:
+    token = (str(cache_root.resolve()), name)
     with _PROCESS_LOCKS_GUARD:
         lock = _PROCESS_LOCKS.get(token)
         if lock is None:
@@ -125,97 +218,180 @@ def _process_lock_for(cache_root: Path, key: str) -> threading.Lock:
 
 
 class _SamStreamValidator:
-    """Constant-memory validator for literal ordered SAM byte streams.
+    """Streaming structural validator for literal ordered SAM byte streams.
 
-    Accepts header-only alignments (zero alignment records) as long as the
-    stream begins with a valid @HD or @SQ header and ends on a newline.
-    Never modifies or normalizes any bytes.
+    Validates SAM v1.6 header structure (@HD/@SQ/@PG/@RG/@CO) and alignment
+    records (11 non-empty mandatory typed fields + optional TAG:TYPE:VALUE)
+    without rewriting, normalizing, or reordering any bytes. Accepts genuine
+    header-only zero-hit SAM streams containing at least one valid @SQ line.
     """
 
     def __init__(self) -> None:
         self.total_bytes = 0
         self.header_lines = 0
+        self.sq_count = 0
         self.alignment_records = 0
         self._in_header = True
         self._line_index = 0
-        self._prefix = bytearray()
-        self._line_len = 0
-        self._line_tabs = 0
-        self._last_byte = b""
+        self._buf = bytearray()
 
-    def _finish_line(self) -> None:
-        self._line_index += 1
-        if self._line_len == 0:
-            raise AlignmentCacheError("SAM stream contains an empty line")
-        if self._line_index == 1:
-            if not (self._prefix.startswith(b"@HD\t") or self._prefix.startswith(b"@SQ\t")):
-                raise AlignmentCacheError("SAM stream must start with a valid @HD or @SQ header line")
-        is_header = self._prefix.startswith(b"@")
-        if is_header:
-            if not self._in_header:
-                raise AlignmentCacheError("SAM header line appeared after alignment records")
-            if len(self._prefix) < 3 or not _HEADER_TAG_RE.fullmatch(bytes(self._prefix[:3])):
-                raise AlignmentCacheError("SAM stream contains malformed header tag")
-            tag = bytes(self._prefix[:3])
-            if tag == b"@CO":
-                if self._line_len > 3 and self._prefix[3:4] != b"\t":
-                    raise AlignmentCacheError("SAM @CO header line must be tab-delimited")
-            else:
-                if len(self._prefix) < 4 or self._prefix[3:4] != b"\t":
-                    raise AlignmentCacheError("SAM header line must be tab-delimited")
+    def _validate_header_line(self, line: bytes) -> None:
+        if not self._in_header:
+            raise AlignmentCacheError("SAM header line appeared after alignment records")
+        if len(line) < 4 or not _HEADER_TAG_RE.fullmatch(line[:3]) or line[3:4] != b"\t":
+            raise AlignmentCacheError("SAM header line must start with @XX<TAB>")
+        tag = line[:3]
+        if self._line_index == 1 and tag not in (b"@HD", b"@SQ"):
+            raise AlignmentCacheError("SAM stream must start with a valid @HD or @SQ header line")
+        if tag == b"@CO":
+            # @CO<TAB><comment>: disallow NUL/CR control chars
+            if b"\x00" in line or b"\r" in line:
+                raise AlignmentCacheError("SAM @CO header contains invalid control bytes")
             self.header_lines += 1
+            return
+
+        fields = line.split(b"\t")[1:]
+        if not fields:
+            raise AlignmentCacheError(f"SAM {tag.decode('ascii')} header has no TAG:VALUE fields")
+        seen_tags: dict[bytes, bytes] = {}
+        for field in fields:
+            if not _HEADER_FIELD_RE.fullmatch(field):
+                raise AlignmentCacheError(f"SAM {tag.decode('ascii')} header contains malformed field")
+            seen_tags[field[:2]] = field[3:]
+        if tag == b"@HD":
+            if b"VN" not in seen_tags:
+                raise AlignmentCacheError("SAM @HD header missing required VN tag")
+        elif tag == b"@SQ":
+            sn = seen_tags.get(b"SN")
+            ln = seen_tags.get(b"LN")
+            if not sn or sn == b"*" or not _RNAME_RE.fullmatch(sn):
+                raise AlignmentCacheError("SAM @SQ header missing valid SN tag")
+            if not ln or not _UINT_RE.fullmatch(ln):
+                raise AlignmentCacheError("SAM @SQ header missing valid integer LN tag")
+            ln_val = int(ln)
+            if not 1 <= ln_val <= 2_147_483_647:
+                raise AlignmentCacheError("SAM @SQ header LN out of range")
+            self.sq_count += 1
+        elif tag in (b"@PG", b"@RG"):
+            if b"ID" not in seen_tags:
+                raise AlignmentCacheError(f"SAM {tag.decode('ascii')} header missing required ID tag")
+        self.header_lines += 1
+
+    def _validate_alignment_line(self, line: bytes) -> None:
+        if self._line_index == 1:
+            raise AlignmentCacheError("SAM stream must start with a valid @HD or @SQ header line")
+        self._in_header = False
+        fields = line.split(b"\t")
+        if len(fields) < 11:
+            raise AlignmentCacheError("SAM alignment record has fewer than 11 mandatory tab-separated fields")
+        qname, flag_b, rname, pos_b, mapq_b, cigar, rnext, pnext_b, tlen_b, seq, qual = fields[:11]
+        if any(len(f) == 0 for f in fields[:11]):
+            raise AlignmentCacheError("SAM alignment record contains an empty mandatory field")
+        if not _QNAME_RE.fullmatch(qname):
+            raise AlignmentCacheError("SAM alignment record has invalid QNAME")
+        if not _UINT_RE.fullmatch(flag_b) or not 0 <= int(flag_b) <= 65535:
+            raise AlignmentCacheError("SAM alignment record has invalid FLAG")
+        if not _RNAME_RE.fullmatch(rname):
+            raise AlignmentCacheError("SAM alignment record has invalid RNAME")
+        if not _UINT_RE.fullmatch(pos_b) or not 0 <= int(pos_b) <= 2_147_483_647:
+            raise AlignmentCacheError("SAM alignment record has invalid POS")
+        if not _UINT_RE.fullmatch(mapq_b) or not 0 <= int(mapq_b) <= 255:
+            raise AlignmentCacheError("SAM alignment record has invalid MAPQ")
+        if not _CIGAR_RE.fullmatch(cigar):
+            raise AlignmentCacheError("SAM alignment record has invalid CIGAR")
+        if not _RNEXT_RE.fullmatch(rnext):
+            raise AlignmentCacheError("SAM alignment record has invalid RNEXT")
+        if not _UINT_RE.fullmatch(pnext_b) or not 0 <= int(pnext_b) <= 2_147_483_647:
+            raise AlignmentCacheError("SAM alignment record has invalid PNEXT")
+        if not _INT_RE.fullmatch(tlen_b) or not -2_147_483_647 <= int(tlen_b) <= 2_147_483_647:
+            raise AlignmentCacheError("SAM alignment record has invalid TLEN")
+        if not _SEQ_RE.fullmatch(seq):
+            raise AlignmentCacheError("SAM alignment record has invalid SEQ")
+        if not _QUAL_RE.fullmatch(qual):
+            raise AlignmentCacheError("SAM alignment record has invalid QUAL")
+        if seq != b"*" and qual != b"*" and len(qual) != len(seq):
+            raise AlignmentCacheError("SAM alignment record SEQ and QUAL lengths differ")
+        for opt in fields[11:]:
+            match = _OPT_TAG_RE.fullmatch(opt)
+            if not match:
+                raise AlignmentCacheError("SAM alignment record has malformed optional tag")
+            kind, val = match.group(1), match.group(2)
+            if kind == b"A":
+                if len(val) != 1 or not 33 <= val[0] <= 126:
+                    raise AlignmentCacheError("SAM optional A tag must be a single printable ASCII character")
+            elif kind == b"i":
+                if not _INT_RE.fullmatch(val):
+                    raise AlignmentCacheError("SAM optional i tag must be an integer")
+            elif kind == b"f":
+                if not _FLOAT_RE.fullmatch(val):
+                    raise AlignmentCacheError("SAM optional f tag must be a float")
+            elif kind == b"H":
+                if not val or len(val) % 2 != 0 or not _HEX_RE.fullmatch(val):
+                    raise AlignmentCacheError("SAM optional H tag must be even-length hex")
+            elif kind == b"B":
+                if not _ARRAY_RE.fullmatch(val):
+                    raise AlignmentCacheError("SAM optional B tag has invalid numeric array syntax")
+        self.alignment_records += 1
+
+    def _validate_line(self, line: bytes) -> None:
+        self._line_index += 1
+        if not line:
+            raise AlignmentCacheError("SAM stream contains an empty line")
+        if line.startswith(b"@"):
+            self._validate_header_line(line)
         else:
-            self._in_header = False
-            if self._line_tabs < 10:
-                raise AlignmentCacheError("SAM alignment record has fewer than 11 mandatory tab-separated fields")
-            self.alignment_records += 1
-        self._prefix.clear()
-        self._line_len = 0
-        self._line_tabs = 0
+            self._validate_alignment_line(line)
 
     def feed(self, chunk: bytes) -> None:
         if not chunk:
             return
         self.total_bytes += len(chunk)
-        self._last_byte = chunk[-1:]
         pos = 0
         n = len(chunk)
         while pos < n:
             nl = chunk.find(b"\n", pos)
-            end = n if nl == -1 else nl
-            segment = chunk[pos:end]
-            if len(self._prefix) < 4 and segment:
-                need = 4 - len(self._prefix)
-                self._prefix.extend(segment[:need])
-            self._line_len += len(segment)
-            if not self._in_header or (self._prefix and not self._prefix.startswith(b"@")):
-                self._line_tabs += segment.count(b"\t")
-            if nl != -1:
-                self._finish_line()
-                pos = nl + 1
+            if nl == -1:
+                self._buf.extend(chunk[pos:])
+                return
+            if self._buf:
+                self._buf.extend(chunk[pos:nl])
+                line = bytes(self._buf)
+                self._buf.clear()
             else:
-                pos = n
+                line = chunk[pos:nl]
+            self._validate_line(line)
+            pos = nl + 1
 
     def finish(self) -> None:
         if self.total_bytes == 0:
             raise AlignmentCacheError("SAM stream is empty")
-        if self._last_byte != b"\n" or self._line_len > 0:
+        if self._buf:
             raise AlignmentCacheError("SAM stream is truncated (missing trailing newline)")
-        if self.header_lines < 1:
-            raise AlignmentCacheError("SAM stream is missing header lines")
+        if self.header_lines < 1 or self.sq_count < 1:
+            raise AlignmentCacheError("SAM stream is missing required @HD/@SQ header lines")
 
 
 class _HashingWriter:
-    """Pass-through binary writer that computes SHA-256 and byte count of written bytes."""
+    """Pass-through binary writer computing SHA-256 and enforcing an optional byte cap."""
 
-    def __init__(self, wrapped: BinaryIO) -> None:
+    def __init__(self, wrapped: BinaryIO, *, max_bytes: int | None = None) -> None:
         self._wrapped = wrapped
         self._hasher = hashlib.sha256()
         self.byte_count = 0
+        self._max_bytes = max_bytes
 
     def write(self, data: bytes | bytearray | memoryview) -> int:
         raw = bytes(data)
-        written = self._wrapped.write(raw)
+        if self._max_bytes is not None and self.byte_count + len(raw) > self._max_bytes:
+            raise CacheQuotaError(
+                f"staged telomere SAM stream exceeds max_cache_bytes limit ({self._max_bytes} bytes)"
+            )
+        try:
+            written = self._wrapped.write(raw)
+        except OSError as exc:
+            if _is_space_error(exc):
+                raise CacheQuotaError(f"ran out of disk space writing cached SAM: {exc}") from exc
+            raise
         if written is None:
             written = len(raw)
         self._hasher.update(raw[:written])
@@ -223,7 +399,12 @@ class _HashingWriter:
         return written
 
     def flush(self) -> None:
-        self._wrapped.flush()
+        try:
+            self._wrapped.flush()
+        except OSError as exc:
+            if _is_space_error(exc):
+                raise CacheQuotaError(f"ran out of disk space flushing cached SAM: {exc}") from exc
+            raise
 
     def hexdigest(self) -> str:
         return self._hasher.hexdigest()
@@ -262,58 +443,22 @@ class _HashingReader:
         return self._hasher.hexdigest()
 
 
-class _VerifiedSamStream:
-    """Binary stream yielding exact literal SAM bytes and verifying SHA-256 at EOF."""
+class _AuthenticatedSamStream:
+    """Binary stream backed by an unlinked, pre-authenticated SAM snapshot fd."""
 
-    def __init__(self, sam_path: Path, *, compressed: bool, expected_uncompressed_sha256: str, expected_stored_sha256: str) -> None:
-        if sam_path.is_symlink() or not sam_path.is_file():
-            raise AlignmentCacheError(f"cached SAM file is missing or symlinked: {sam_path}")
-        self._raw = sam_path.open("rb")
-        self._stored_reader = _HashingReader(self._raw)
-        try:
-            self._stream: BinaryIO = (
-                gzip.GzipFile(mode="rb", fileobj=self._stored_reader) if compressed else self._stored_reader  # type: ignore[assignment]
-            )
-        except BaseException:
-            self._raw.close()
-            raise
-        self._compressed = compressed
-        self._expected_uncompressed = expected_uncompressed_sha256
-        self._expected_stored = expected_stored_sha256
-        self._uncompressed_hasher = hashlib.sha256()
-        self._verified = False
+    def __init__(self, snapshot: BinaryIO) -> None:
+        self._snapshot = snapshot
         self._closed = False
 
-    def _verify_eof(self) -> None:
-        if self._verified:
-            return
-        # Drain any remaining raw bytes (e.g. gzip trailer / trailing garbage check)
-        if self._compressed:
-            while self._stored_reader.read(_CHUNK_SIZE):
-                pass
-        if self._stored_reader.hexdigest() != self._expected_stored:
-            raise AlignmentCacheError("cached SAM stored bytes checksum mismatch")
-        if self._uncompressed_hasher.hexdigest() != self._expected_uncompressed:
-            raise AlignmentCacheError("cached SAM uncompressed bytes checksum mismatch")
-        self._verified = True
-
     def read(self, size: int = -1) -> bytes:
-        try:
-            data = self._stream.read(size)
-        except (OSError, EOFError, gzip.BadGzipFile) as exc:
-            raise AlignmentCacheError(f"corrupt cached SAM stream: {exc}") from exc
-        if data:
-            self._uncompressed_hasher.update(data)
-            if size is None or size < 0:
-                self._verify_eof()
-            return data
-        if size != 0:
-            self._verify_eof()
-        return b""
+        return self._snapshot.read(size)
+
+    def readline(self, size: int = -1) -> bytes:
+        return self._snapshot.readline(size)
 
     def __iter__(self) -> Iterator[bytes]:
         while True:
-            chunk = self.read(_CHUNK_SIZE)
+            chunk = self._snapshot.read(_CHUNK_SIZE)
             if not chunk:
                 break
             yield chunk
@@ -321,17 +466,92 @@ class _VerifiedSamStream:
     def close(self) -> None:
         if not self._closed:
             self._closed = True
-            try:
-                if self._compressed:
-                    self._stream.close()
-            finally:
-                self._raw.close()
+            self._snapshot.close()
 
-    def __enter__(self) -> "_VerifiedSamStream":
+    def __enter__(self) -> "_AuthenticatedSamStream":
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
+
+
+def _materialize_authenticated_sam_snapshot(
+    sam_path: Path,
+    *,
+    compressed: bool,
+    expected_uncompressed_sha256: str,
+    expected_stored_sha256: str,
+    expected_uncompressed_bytes: int = 0,
+    expected_stored_bytes: int = 0,
+    spool_parent: Path | None = None,
+) -> _AuthenticatedSamStream:
+    """Authenticate both stored and logical SAM bytes from a single nofollow fd before exposing any bytes."""
+    fd = _open_regular_nofollow(sam_path, "cached SAM artifact")
+    spool_dir: Path | None = None
+    if spool_parent is not None:
+        if spool_parent.is_symlink():
+            os.close(fd)
+            raise AlignmentCacheError(f"alignment cache root must not be a symlink: {spool_parent}")
+        candidate = spool_parent / ".spool"
+        if candidate.is_symlink():
+            os.close(fd)
+            raise AlignmentCacheError(f"alignment cache spool dir must not be a symlink: {candidate}")
+        try:
+            candidate.mkdir(mode=0o700, exist_ok=True)
+            if candidate.is_dir() and not candidate.is_symlink():
+                spool_dir = candidate
+        except OSError:
+            spool_dir = None
+
+    snapshot = tempfile.TemporaryFile(dir=spool_dir, prefix="cgat-sam-auth-")
+    try:
+        validator = _SamStreamValidator()
+        uncompressed_hasher = hashlib.sha256()
+        with os.fdopen(fd, "rb", closefd=True) as raw:
+            fd = -1
+            stored_reader = _HashingReader(raw)
+            stream: BinaryIO = (
+                gzip.GzipFile(mode="rb", fileobj=stored_reader) if compressed else stored_reader  # type: ignore[assignment]
+            )
+            try:
+                while True:
+                    chunk = stream.read(_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    uncompressed_hasher.update(chunk)
+                    validator.feed(chunk)
+                    snapshot.write(chunk)
+                if compressed:
+                    while stored_reader.read(_CHUNK_SIZE):
+                        pass
+            finally:
+                if compressed:
+                    stream.close()
+
+        validator.finish()
+        if stored_reader.hexdigest() != expected_stored_sha256:
+            raise AlignmentCacheError("cached SAM stored bytes checksum mismatch")
+        if expected_stored_bytes > 0 and stored_reader.byte_count != expected_stored_bytes:
+            raise AlignmentCacheError("cached SAM stored byte length mismatch")
+        if uncompressed_hasher.hexdigest() != expected_uncompressed_sha256:
+            raise AlignmentCacheError("cached SAM uncompressed bytes checksum mismatch")
+        if expected_uncompressed_bytes > 0 and validator.total_bytes != expected_uncompressed_bytes:
+            raise AlignmentCacheError("cached SAM uncompressed byte length mismatch")
+        snapshot.flush()
+        snapshot.seek(0)
+        return _AuthenticatedSamStream(snapshot)
+    except (OSError, EOFError, gzip.BadGzipFile) as exc:
+        snapshot.close()
+        if fd >= 0:
+            os.close(fd)
+        if isinstance(exc, OSError) and _is_space_error(exc):
+            raise CacheQuotaError(f"insufficient space materializing verified SAM snapshot: {exc}") from exc
+        raise AlignmentCacheError(f"cached SAM stream authentication failed: {exc}") from exc
+    except BaseException:
+        snapshot.close()
+        if fd >= 0:
+            os.close(fd)
+        raise
 
 
 @dataclass(frozen=True)
@@ -349,39 +569,30 @@ class CachedSamResult:
     uncompressed_bytes: int = 0
     stored_bytes: int = 0
 
-    def open_stream(self) -> _VerifiedSamStream:
-        """Open a binary stream yielding the exact literal uncompressed SAM bytes."""
-        return _VerifiedSamStream(
+    def open_stream(self) -> _AuthenticatedSamStream:
+        """Authenticate stored and logical SAM bytes upfront and return an immutable snapshot stream."""
+        spool_parent = (
+            self.sam_path.parent.parent
+            if self.sam_path.parent != self.sam_path and (self.sam_path.parent.parent / ".locks").is_dir()
+            else None
+        )
+        return _materialize_authenticated_sam_snapshot(
             self.sam_path,
             compressed=self.compressed,
             expected_uncompressed_sha256=self.uncompressed_sha256,
             expected_stored_sha256=self.stored_sha256,
+            expected_uncompressed_bytes=self.uncompressed_bytes,
+            expected_stored_bytes=self.stored_bytes,
+            spool_parent=spool_parent,
         )
 
 
-def validate_producer_receipt(receipt_path: Path, expected_sha256: str) -> dict:
-    """Cryptographically validate a producer receipt without requiring scratch SAM bytes on disk.
-
-    Raises ValueError (AlignmentCacheError) on any checksum mismatch, symlink,
-    malformed schema, or key/binding inconsistency.
-    """
-    if not _is_hex64(expected_sha256):
-        raise AlignmentCacheError("expected producer receipt SHA-256 must be a 64-char hex digest")
-    path = Path(receipt_path)
-    if path.is_symlink() or not path.is_file():
-        raise AlignmentCacheError(f"producer receipt is missing or symlinked: {path}")
-    actual_sha = sha256_file(path)
-    if actual_sha != expected_sha256:
-        raise AlignmentCacheError(
-            f"producer receipt checksum mismatch: expected {expected_sha256}, got {actual_sha}"
-        )
-    try:
-        receipt = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise AlignmentCacheError(f"invalid producer receipt JSON: {exc}") from exc
+def _validate_receipt_dict(receipt: object) -> dict:
     if not isinstance(receipt, dict):
         raise AlignmentCacheError("producer receipt must be a JSON object")
-    if receipt.get("schema") != RECEIPT_SCHEMA or receipt.get("schema_version") != 1:
+    if set(receipt.keys()) != _RECEIPT_TOP_KEYS:
+        raise AlignmentCacheError("producer receipt contains unexpected or missing top-level keys")
+    if receipt.get("schema") != RECEIPT_SCHEMA or type(receipt.get("schema_version")) is not int or receipt["schema_version"] != 1:
         raise AlignmentCacheError("unsupported producer receipt schema")
 
     key = receipt.get("key")
@@ -417,12 +628,40 @@ def validate_producer_receipt(receipt_path: Path, expected_sha256: str) -> dict:
     ):
         if not _is_hex64(binding.get(digest_field)):
             raise AlignmentCacheError(f"producer receipt has invalid {digest_field}")
+
+    binding_versions = binding.get("tool_versions")
+    top_versions = receipt.get("tool_versions")
+    for label, vers in (("binding.tool_versions", binding_versions), ("tool_versions", top_versions)):
+        if (
+            not isinstance(vers, dict)
+            or set(vers.keys()) != {"minimap2", "samtools"}
+            or any(
+                not isinstance(v, str) or not v.strip() or v.strip().lower() == "unknown"
+                for v in vers.values()
+            )
+        ):
+            raise AlignmentCacheError(f"producer receipt has invalid or unverified {label}")
+    if top_versions != binding_versions:
+        raise AlignmentCacheError("producer receipt tool_versions disagree with bound tool_versions")
+
     if fingerprint(binding) != key:
         raise AlignmentCacheError("producer receipt key does not match binding digest")
 
     artifact = receipt.get("artifact")
     if not isinstance(artifact, dict):
         raise AlignmentCacheError("producer receipt missing artifact section")
+    expected_artifact_keys = {
+        "filename",
+        "compressed",
+        "stored_sha256",
+        "stored_bytes",
+        "uncompressed_sha256",
+        "uncompressed_bytes",
+        "header_lines",
+        "alignment_records",
+    }
+    if set(artifact.keys()) != expected_artifact_keys:
+        raise AlignmentCacheError("producer receipt artifact section has unexpected or missing keys")
     filename = artifact.get("filename")
     compressed = artifact.get("compressed")
     if filename not in {"alignment.sam.gz", "alignment.sam"} or type(compressed) is not bool:
@@ -452,10 +691,39 @@ def validate_producer_receipt(receipt_path: Path, expected_sha256: str) -> dict:
         raise AlignmentCacheError("uncompressed producer receipt stored and uncompressed metadata disagree")
 
     exit_codes = receipt.get("exit_codes")
-    if exit_codes != {"minimap2": 0, "samtools": 0}:
-        raise AlignmentCacheError("producer receipt does not prove zero exit codes for both subprocesses")
+    if (
+        not isinstance(exit_codes, dict)
+        or set(exit_codes.keys()) != {"minimap2", "samtools"}
+        or type(exit_codes["minimap2"]) is not int
+        or type(exit_codes["samtools"]) is not int
+        or exit_codes["minimap2"] != 0
+        or exit_codes["samtools"] != 0
+    ):
+        raise AlignmentCacheError("producer receipt does not prove integer zero exit codes for both subprocesses")
 
     return receipt
+
+
+def validate_producer_receipt(receipt_path: Path, expected_sha256: str) -> dict:
+    """Cryptographically validate a producer receipt from one immutable read without requiring SAM on disk.
+
+    Raises ValueError (AlignmentCacheError) on any checksum mismatch, symlink,
+    malformed schema, unverified version, non-integer exit code, or key/binding inconsistency.
+    """
+    if not _is_hex64(expected_sha256):
+        raise AlignmentCacheError("expected producer receipt SHA-256 must be a 64-char hex digest")
+    path = Path(receipt_path)
+    raw = _read_regular_bytes_once(path, "producer receipt")
+    actual_sha = hashlib.sha256(raw).hexdigest()
+    if actual_sha != expected_sha256:
+        raise AlignmentCacheError(
+            f"producer receipt checksum mismatch: expected {expected_sha256}, got {actual_sha}"
+        )
+    try:
+        receipt = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AlignmentCacheError(f"invalid producer receipt JSON: {exc}") from exc
+    return _validate_receipt_dict(receipt)
 
 
 class TelomereAlignmentCache:
@@ -479,6 +747,8 @@ class TelomereAlignmentCache:
             raise ValueError("compresslevel must be between 1 and 9")
         self.min_free_bytes = min_free_bytes
         self.max_cache_bytes = max_cache_bytes
+        self._pinned_receipts_guard = threading.Lock()
+        self._pinned_receipts: dict[str, str] = {}
 
     def _ensure_dir_safe(self, path: Path) -> None:
         if path.is_symlink():
@@ -499,23 +769,39 @@ class TelomereAlignmentCache:
                 directory.mkdir(mode=0o700, exist_ok=True)
             except FileExistsError:
                 pass
+            except OSError as exc:
+                if _is_space_error(exc):
+                    raise CacheQuotaError(f"out of disk space creating cache directory {directory}: {exc}") from exc
+                raise
             if directory.is_symlink() or not directory.is_dir():
                 raise AlignmentCacheError(f"alignment cache path is not a regular directory: {directory}")
-            sync_directories(directory.parent)
+            try:
+                sync_directories(directory.parent)
+            except OSError as exc:
+                if _is_space_error(exc):
+                    raise CacheQuotaError(f"out of disk space syncing cache directory {directory.parent}: {exc}") from exc
+                raise
 
     def _ensure_root(self) -> None:
         self._ensure_dir_safe(self.cache_root)
         self._ensure_dir_safe(self.cache_root / ".locks")
 
     @contextmanager
-    def _key_lock(self, key: str) -> Iterator[None]:
+    def _named_lock(self, lock_name: str) -> Iterator[None]:
         self._ensure_root()
-        thread_lock = _process_lock_for(self.cache_root, key)
-        lock_path = self.cache_root / ".locks" / f"{key}.lock"
+        thread_lock = _process_lock_for(self.cache_root, lock_name)
+        lock_path = self.cache_root / ".locks" / f"{lock_name}.lock"
         if lock_path.is_symlink():
             raise AlignmentCacheError(f"alignment cache lock file must not be a symlink: {lock_path}")
         with thread_lock:
-            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            except OSError as exc:
+                if _is_space_error(exc):
+                    raise CacheQuotaError(f"out of disk space creating cache lock {lock_path}: {exc}") from exc
+                if exc.errno == errno.ELOOP:
+                    raise AlignmentCacheError(f"alignment cache lock file must not be a symlink: {lock_path}") from exc
+                raise
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX)
                 try:
@@ -525,6 +811,17 @@ class TelomereAlignmentCache:
             finally:
                 os.close(fd)
 
+    @contextmanager
+    def _key_lock(self, key: str) -> Iterator[None]:
+        with self._named_lock(key):
+            yield
+
+    @contextmanager
+    def _quota_lock(self) -> Iterator[None]:
+        # Always acquired strictly INSIDE _key_lock (never vice versa) to prevent deadlock.
+        with self._named_lock("_quota"):
+            yield
+
     def _cleanup_interrupted_staging(self, key: str) -> None:
         prefix = f".staging-{key}-"
         for child in list(self.cache_root.iterdir()):
@@ -533,44 +830,110 @@ class TelomereAlignmentCache:
                     child.unlink(missing_ok=True)
                 elif child.is_dir():
                     shutil.rmtree(child, ignore_errors=True)
-        sync_directories(self.cache_root)
+        try:
+            sync_directories(self.cache_root)
+        except OSError as exc:
+            if _is_space_error(exc):
+                raise CacheQuotaError(f"out of disk space syncing cache root after cleanup: {exc}") from exc
+            raise
 
-    def _check_quota(self, estimated_input_bytes: int) -> None:
-        self._ensure_root()
-        usage = shutil.disk_usage(self.cache_root)
+    def _dir_bytes(self, path: Path) -> int:
+        total = 0
+        for root_dir, _, files in os.walk(path, followlinks=False):
+            for name in files:
+                p = Path(root_dir) / name
+                if not p.is_symlink():
+                    try:
+                        total += p.stat().st_size
+                    except FileNotFoundError:
+                        pass
+        return total
+
+    def _committed_bytes(self) -> int:
+        total = 0
+        if not self.cache_root.is_dir():
+            return 0
+        for child in self.cache_root.iterdir():
+            if child.name.startswith(".") or child.is_symlink() or not child.is_dir():
+                continue
+            total += self._dir_bytes(child)
+        return total
+
+    def _active_staging_bytes(self, *, exclude: Path | None = None) -> int:
+        total = 0
+        if not self.cache_root.is_dir():
+            return 0
+        for child in self.cache_root.iterdir():
+            if not child.name.startswith(".staging-") or child.is_symlink() or not child.is_dir():
+                continue
+            if exclude is not None and child == exclude:
+                continue
+            total += self._dir_bytes(child)
+        return total
+
+    def _required_free_bytes(self, estimated_input_bytes: int) -> int:
         if self.min_free_bytes is not None:
-            required = self.min_free_bytes
-        else:
-            required = max(_DEFAULT_MIN_FREE_FLOOR, min(estimated_input_bytes, _DEFAULT_MIN_FREE_CAP))
-        if usage.free < required:
-            raise CacheQuotaError(
-                f"insufficient free space for telomere alignment cache: free={usage.free} < required={required}"
-            )
-        if self.max_cache_bytes is not None:
-            used = 0
-            for root_dir, _, files in os.walk(self.cache_root, followlinks=False):
-                for name in files:
-                    p = Path(root_dir) / name
-                    if not p.is_symlink():
-                        try:
-                            used += p.stat().st_size
-                        except FileNotFoundError:
-                            pass
-            if used >= self.max_cache_bytes:
+            return self.min_free_bytes
+        return max(_DEFAULT_MIN_FREE_FLOOR, min(estimated_input_bytes, _DEFAULT_MIN_FREE_CAP))
+
+    def _check_pre_produce_quota(self, estimated_input_bytes: int) -> int | None:
+        """Check disk headroom and max_cache_bytes before starting production.
+
+        Returns the maximum bytes the new entry is allowed to occupy (or None if uncapped).
+        """
+        self._ensure_root()
+        with self._quota_lock():
+            usage = shutil.disk_usage(self.cache_root)
+            required = self._required_free_bytes(estimated_input_bytes)
+            if usage.free < required:
+                raise CacheQuotaError(
+                    f"insufficient free space for telomere alignment cache: free={usage.free} < required={required}"
+                )
+            if self.max_cache_bytes is None:
+                return None
+            used = self._committed_bytes() + self._active_staging_bytes()
+            remaining = self.max_cache_bytes - used
+            if remaining <= 0:
                 raise CacheQuotaError(
                     f"telomere alignment cache size quota reached: used={used} >= max={self.max_cache_bytes}"
                 )
+            return remaining
 
-    def _validate_entry(self, entry_dir: Path, expected_key: str, expected_binding: dict, *, reused: bool) -> CachedSamResult:
+    def _validate_entry(
+        self,
+        entry_dir: Path,
+        expected_key: str,
+        expected_binding: dict,
+        *,
+        reused: bool,
+        expected_receipt_sha256: str | None = None,
+    ) -> CachedSamResult:
         if entry_dir.is_symlink() or not entry_dir.is_dir():
             raise AlignmentCacheError(f"cached alignment entry is invalid or symlinked: {entry_dir}")
         receipt_path = entry_dir / "producer.json"
-        if receipt_path.is_symlink() or not receipt_path.is_file():
-            raise AlignmentCacheError(f"cached alignment entry missing producer receipt: {entry_dir}")
-        receipt_sha = sha256_file(receipt_path)
-        receipt = validate_producer_receipt(receipt_path, receipt_sha)
+        raw_receipt = _read_regular_bytes_once(receipt_path, "producer receipt")
+        receipt_sha = hashlib.sha256(raw_receipt).hexdigest()
+        with self._pinned_receipts_guard:
+            pinned_sha = self._pinned_receipts.get(expected_key)
+        if expected_receipt_sha256 is not None and receipt_sha != expected_receipt_sha256:
+            raise AlignmentCacheError(
+                f"cached producer receipt checksum mismatch against expected digest: {receipt_sha} != {expected_receipt_sha256}"
+            )
+        if pinned_sha is not None and receipt_sha != pinned_sha:
+            raise AlignmentCacheError(
+                f"cached producer receipt changed since prior observation for key {expected_key}"
+            )
+        try:
+            receipt = json.loads(raw_receipt.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise AlignmentCacheError(f"invalid producer receipt JSON: {exc}") from exc
+        receipt = _validate_receipt_dict(receipt)
+        if raw_receipt != _canonical_receipt_bytes(receipt):
+            raise AlignmentCacheError("cached producer receipt is not in canonical serialized form (tampered bytes)")
         if receipt["key"] != expected_key or receipt["binding"] != expected_binding:
             raise AlignmentCacheError("cached alignment producer receipt does not match requested cache key")
+        if receipt["tool_versions"] != expected_binding["tool_versions"]:
+            raise AlignmentCacheError("cached alignment producer tool_versions do not match live runtime")
 
         artifact = receipt["artifact"]
         sam_name = artifact["filename"]
@@ -581,14 +944,13 @@ class TelomereAlignmentCache:
                 f"cached alignment entry contains unexpected or missing files: {sorted(actual_entries)}"
             )
         sam_path = entry_dir / sam_name
-        if sam_path.is_symlink() or not sam_path.is_file():
-            raise AlignmentCacheError(f"cached SAM artifact is missing or symlinked: {sam_path}")
+        fd = _open_regular_nofollow(sam_path, "cached SAM artifact")
 
         compressed = artifact["compressed"]
         validator = _SamStreamValidator()
         uncompressed_hasher = hashlib.sha256()
         try:
-            with sam_path.open("rb") as raw:
+            with os.fdopen(fd, "rb", closefd=True) as raw:
                 stored_reader = _HashingReader(raw)
                 stream: BinaryIO = (
                     gzip.GzipFile(mode="rb", fileobj=stored_reader) if compressed else stored_reader  # type: ignore[assignment]
@@ -601,7 +963,6 @@ class TelomereAlignmentCache:
                         uncompressed_hasher.update(chunk)
                         validator.feed(chunk)
                     if compressed:
-                        # Drain trailing bytes so stored_reader hashes the entire file.
                         while stored_reader.read(_CHUNK_SIZE):
                             pass
                 finally:
@@ -623,6 +984,9 @@ class TelomereAlignmentCache:
         ):
             raise AlignmentCacheError("cached SAM artifact integrity check failed (tampered or corrupt bytes)")
 
+        with self._pinned_receipts_guard:
+            self._pinned_receipts.setdefault(expected_key, receipt_sha)
+
         return CachedSamResult(
             key=expected_key,
             sam_path=sam_path,
@@ -636,6 +1000,44 @@ class TelomereAlignmentCache:
             stored_bytes=stored_reader.byte_count,
         )
 
+    def _stream_stderr_to_log(
+        self,
+        *,
+        log_path: Path,
+        key: str,
+        minimap2_argv: list[str],
+        samtools_argv: list[str],
+        err_files: tuple[Path, Path],
+    ) -> None:
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("ab") as log_out:
+                header_cmd = (
+                    f"# [telomere-alignment-cache] key={key}\n"
+                    + shlex.join(minimap2_argv)
+                    + " | "
+                    + shlex.join(samtools_argv)
+                    + "\n"
+                )
+                log_out.write(header_cmd.encode("utf-8"))
+                for err_file in err_files:
+                    if not err_file.is_file():
+                        continue
+                    last_byte = b""
+                    with err_file.open("rb") as src:
+                        while True:
+                            block = src.read(_LOG_COPY_CHUNK)
+                            if not block:
+                                break
+                            log_out.write(block)
+                            last_byte = block[-1:]
+                    if last_byte and last_byte != b"\n":
+                        log_out.write(b"\n")
+                log_out.flush()
+        finally:
+            for err_file in err_files:
+                err_file.unlink(missing_ok=True)
+
     def _produce_into_stage(
         self,
         *,
@@ -644,12 +1046,13 @@ class TelomereAlignmentCache:
         binding: dict,
         minimap2_argv: list[str],
         samtools_argv: list[str],
-        mapper: Path,
-        samtools: Path,
+        actual_mapper: Path,
+        actual_samtools: Path,
         cwd: Path,
         log_path: Path,
         proc_env: dict[str, str],
-    ) -> None:
+        max_entry_bytes: int | None,
+    ) -> int:
         sam_name = "alignment.sam.gz" if self.compress else "alignment.sam"
         sam_stage = stage_dir / sam_name
         mm_err_path = stage_dir / ".minimap2.stderr"
@@ -664,6 +1067,7 @@ class TelomereAlignmentCache:
             with mm_err_path.open("wb") as mm_err, st_err_path.open("wb") as st_err:
                 p_mm = subprocess.Popen(
                     minimap2_argv,
+                    executable=str(actual_mapper),
                     cwd=cwd,
                     stdout=subprocess.PIPE,
                     stderr=mm_err,
@@ -672,6 +1076,7 @@ class TelomereAlignmentCache:
                 assert p_mm.stdout is not None
                 p_st = subprocess.Popen(
                     samtools_argv,
+                    executable=str(actual_samtools),
                     cwd=cwd,
                     stdin=p_mm.stdout,
                     stdout=subprocess.PIPE,
@@ -683,7 +1088,7 @@ class TelomereAlignmentCache:
                 assert p_st.stdout is not None
 
                 with sam_stage.open("xb") as raw_out:
-                    stored_writer = _HashingWriter(raw_out)
+                    stored_writer = _HashingWriter(raw_out, max_bytes=max_entry_bytes)
                     if self.compress:
                         gz_out = gzip.GzipFile(
                             filename="",
@@ -701,7 +1106,14 @@ class TelomereAlignmentCache:
                                 validator.feed(chunk)
                                 gz_out.write(chunk)
                         finally:
-                            gz_out.close()
+                            try:
+                                gz_out.close()
+                            except CacheQuotaError:
+                                raise
+                            except OSError as exc:
+                                if _is_space_error(exc):
+                                    raise CacheQuotaError(f"ran out of disk space closing gzip stream: {exc}") from exc
+                                raise
                     else:
                         while True:
                             chunk = p_st.stdout.read(_CHUNK_SIZE)
@@ -718,8 +1130,8 @@ class TelomereAlignmentCache:
                 rc_st = p_st.wait()
                 rc_mm = p_mm.wait()
         except OSError as exc:
-            if exc.errno == errno.ENOSPC:
-                raise CacheQuotaError("ran out of disk space while caching telomere SAM stream") from exc
+            if _is_space_error(exc):
+                raise CacheQuotaError(f"ran out of disk space while caching telomere SAM stream: {exc}") from exc
             raise
         finally:
             for proc in (p_st, p_mm):
@@ -740,29 +1152,20 @@ class TelomereAlignmentCache:
                                 proc.wait(timeout=5)
                             except (OSError, subprocess.SubprocessError):
                                 pass
-            # Append producer command line and captured stderrs to caller's log for diagnostics.
+            active_exc = sys.exc_info()[1]
             try:
-                log_path.parent.mkdir(parents=True, exist_ok=True)
-                with log_path.open("ab") as log_out:
-                    header_cmd = (
-                        f"# [telomere-alignment-cache] key={key}\n"
-                        + shlex.join(minimap2_argv)
-                        + " | "
-                        + shlex.join(samtools_argv)
-                        + "\n"
-                    )
-                    log_out.write(header_cmd.encode("utf-8"))
-                    for err_file in (mm_err_path, st_err_path):
-                        if err_file.is_file():
-                            data = err_file.read_bytes()
-                            if data:
-                                log_out.write(data)
-                                if not data.endswith(b"\n"):
-                                    log_out.write(b"\n")
-                    log_out.flush()
-            finally:
-                mm_err_path.unlink(missing_ok=True)
-                st_err_path.unlink(missing_ok=True)
+                self._stream_stderr_to_log(
+                    log_path=log_path,
+                    key=key,
+                    minimap2_argv=minimap2_argv,
+                    samtools_argv=samtools_argv,
+                    err_files=(mm_err_path, st_err_path),
+                )
+            except OSError as exc:
+                if active_exc is None:
+                    if _is_space_error(exc):
+                        raise CacheQuotaError(f"ran out of disk space writing producer log: {exc}") from exc
+                    raise
 
         if rc_mm != 0:
             raise RuntimeError(f"telomere alignment cache producer minimap2 failed with exit code {rc_mm}")
@@ -778,10 +1181,7 @@ class TelomereAlignmentCache:
             "schema_version": 1,
             "key": key,
             "binding": binding,
-            "tool_versions": {
-                "minimap2": _probe_tool_version(mapper, ["--version"], proc_env),
-                "samtools": _probe_tool_version(samtools, ["--version"], proc_env),
-            },
+            "tool_versions": dict(binding["tool_versions"]),
             "artifact": {
                 "filename": sam_name,
                 "compressed": self.compress,
@@ -793,14 +1193,26 @@ class TelomereAlignmentCache:
                 "alignment_records": validator.alignment_records,
             },
             "exit_codes": {
-                "minimap2": rc_mm,
-                "samtools": rc_st,
+                "minimap2": int(rc_mm),
+                "samtools": int(rc_st),
             },
         }
-        durable_json(stage_dir / "producer.json", receipt)
-        for product in stage_dir.iterdir():
-            product.chmod(product.stat().st_mode & ~0o222)
-        sync_tree(stage_dir)
+        receipt_bytes = _canonical_receipt_bytes(receipt)
+        total_entry_bytes = stored_writer.byte_count + len(receipt_bytes)
+        if max_entry_bytes is not None and total_entry_bytes > max_entry_bytes:
+            raise CacheQuotaError(
+                f"staged cache entry ({total_entry_bytes} bytes including receipt) exceeds max_cache_bytes limit ({max_entry_bytes} bytes)"
+            )
+        try:
+            durable_json(stage_dir / "producer.json", receipt)
+            for product in stage_dir.iterdir():
+                product.chmod(product.stat().st_mode & ~0o222)
+            sync_tree(stage_dir)
+        except OSError as exc:
+            if _is_space_error(exc):
+                raise CacheQuotaError(f"ran out of disk space finalizing cache entry: {exc}") from exc
+            raise
+        return total_entry_bytes
 
     def get_or_produce(
         self,
@@ -820,6 +1232,7 @@ class TelomereAlignmentCache:
         cwd: Path,
         log_path: Path,
         env: dict[str, str] | None = None,
+        expected_receipt_sha256: str | None = None,
     ) -> CachedSamResult:
         """Return a verified CachedSamResult, running the producer once on cache miss."""
         if self.cache_root.is_symlink():
@@ -836,25 +1249,35 @@ class TelomereAlignmentCache:
             raise AlignmentCacheError("parent_lineage must be a dict")
         if not isinstance(target_ends, (list, tuple)) or not all(isinstance(e, str) for e in target_ends):
             raise AlignmentCacheError("target_ends must be a sequence of strings")
+        if expected_receipt_sha256 is not None and not _is_hex64(expected_receipt_sha256):
+            raise AlignmentCacheError("expected_receipt_sha256 must be a 64-char hex digest")
 
-        ref_fasta = Path(ref_fasta)
-        ref_fai = Path(ref_fai)
-        targets_bed = Path(targets_bed)
-        converted_fasta = Path(converted_fasta)
-        mapper = Path(mapper)
-        samtools = Path(samtools)
-        cwd = Path(cwd)
+        cwd_path = Path(cwd).resolve()
+        if not cwd_path.is_dir():
+            raise AlignmentCacheError(f"working directory does not exist: {cwd}")
         log_path = Path(log_path)
+        if not log_path.is_absolute():
+            log_path = cwd_path / log_path
+        proc_env = dict(os.environ) if env is None else dict(env)
+
+        actual_ref, ref_arg = _resolve_operand(Path(ref_fasta), cwd_path, "ref_fasta", prefer_cwd_relative=True)
+        actual_fai, _ = _resolve_operand(Path(ref_fai), cwd_path, "ref_fai", prefer_cwd_relative=True)
+        actual_bed, bed_arg = _resolve_operand(Path(targets_bed), cwd_path, "targets_bed", prefer_cwd_relative=True)
+        actual_reads, reads_arg = _resolve_operand(
+            Path(converted_fasta), cwd_path, "converted_fasta", prefer_cwd_relative=False
+        )
+        actual_mapper, mapper_arg = _resolve_executable(Path(mapper), cwd_path, proc_env, "mapper")
+        actual_samtools, samtools_arg = _resolve_executable(Path(samtools), cwd_path, proc_env, "samtools")
 
         source_specs = [
-            ("ref_fasta", ref_fasta, False),
-            ("ref_fai", ref_fai, False),
-            ("targets_bed", targets_bed, False),
-            ("converted_fasta", converted_fasta, False),
-            ("mapper", mapper, True),
-            ("samtools", samtools, True),
+            ("ref_fasta", actual_ref, False),
+            ("ref_fai", actual_fai, False),
+            ("targets_bed", actual_bed, False),
+            ("converted_fasta", actual_reads, False),
+            ("mapper", actual_mapper, False),
+            ("samtools", actual_samtools, False),
         ]
-        identities: dict[str, tuple[Path, tuple[int, int, int, int]]] = {}
+        identities: dict[str, tuple[Path, tuple[int, int, int, int, int, int]]] = {}
         digests: dict[str, str] = {}
         sizes: dict[str, int] = {}
         for label, path, allow_symlink in source_specs:
@@ -863,22 +1286,21 @@ class TelomereAlignmentCache:
             digests[label] = sha
             sizes[label] = size
 
-        def verify_sources_unchanged(phase: str) -> None:
+        def verify_sources_unchanged(phase: str, *, verify_digests: bool = True) -> None:
             for label, (path, expected_ident) in identities.items():
-                if not path.is_file() or _file_identity(path) != expected_ident:
+                if path.is_symlink() or not path.is_file() or _file_identity(path) != expected_ident:
                     raise AlignmentCacheError(f"{label} changed during {phase}: {path}")
-            # Re-verify tiny critical metadata files by content digest too.
-            if sha256_file(targets_bed) != digests["targets_bed"]:
-                raise AlignmentCacheError(f"targets_bed content changed during {phase}")
-            if sha256_file(ref_fai) != digests["ref_fai"]:
-                raise AlignmentCacheError(f"ref_fai content changed during {phase}")
+                if verify_digests and sha256_file(path) != digests[label]:
+                    raise AlignmentCacheError(f"{label} content digest changed during {phase}: {path}")
 
-        ref_arg = _relative_arg(ref_fasta, cwd)
-        bed_arg = _relative_arg(targets_bed, cwd)
-        reads_arg = str(converted_fasta)
+        tool_versions = {
+            "minimap2": _probe_tool_version(actual_mapper, ["--version"], proc_env, "minimap2"),
+            "samtools": _probe_tool_version(actual_samtools, ["--version"], proc_env, "samtools"),
+        }
+
         policy_flags = mapping_flags(mapper_policy)
         minimap2_argv = [
-            str(mapper),
+            mapper_arg,
             "-ax",
             "map-" + platform,
             "-I",
@@ -889,7 +1311,7 @@ class TelomereAlignmentCache:
             ref_arg,
             reads_arg,
         ]
-        samtools_argv = [str(samtools), "view", "-h", "-L", bed_arg, "-"]
+        samtools_argv = [samtools_arg, "view", "-h", "-L", bed_arg, "-"]
 
         binding = {
             "schema": KEY_SCHEMA,
@@ -905,6 +1327,7 @@ class TelomereAlignmentCache:
             "conversion_binding_sha256": fingerprint(conversion_binding),
             "mapper_binary_sha256": digests["mapper"],
             "samtools_binary_sha256": digests["samtools"],
+            "tool_versions": tool_versions,
             "parent_lineage": dict(parent_lineage),
             "target_ends": list(target_ends),
         }
@@ -913,49 +1336,103 @@ class TelomereAlignmentCache:
 
         # Fast path: already published.
         if entry_dir.exists() or entry_dir.is_symlink():
-            result = self._validate_entry(entry_dir, key, binding, reused=True)
-            verify_sources_unchanged("cache hit validation")
+            result = self._validate_entry(
+                entry_dir,
+                key,
+                binding,
+                reused=True,
+                expected_receipt_sha256=expected_receipt_sha256,
+            )
+            verify_sources_unchanged("cache hit validation", verify_digests=True)
             return result
 
-        proc_env = dict(os.environ) if env is None else dict(env)
+        estimated_input_bytes = sizes["ref_fasta"] + sizes["converted_fasta"]
 
         with self._key_lock(key):
             # Re-check after acquiring the single-flight lock (another worker may have published it).
             if entry_dir.exists() or entry_dir.is_symlink():
-                result = self._validate_entry(entry_dir, key, binding, reused=True)
-                verify_sources_unchanged("cache hit validation")
+                result = self._validate_entry(
+                    entry_dir,
+                    key,
+                    binding,
+                    reused=True,
+                    expected_receipt_sha256=expected_receipt_sha256,
+                )
+                verify_sources_unchanged("cache hit validation", verify_digests=True)
                 return result
 
             # Safe to clean any dead/interrupted staging dirs for this exact key while holding its lock.
             self._cleanup_interrupted_staging(key)
-            self._check_quota(sizes["ref_fasta"] + sizes["converted_fasta"])
-            verify_sources_unchanged("pre-production check")
+            max_entry_bytes = self._check_pre_produce_quota(estimated_input_bytes)
+            verify_sources_unchanged("pre-production check", verify_digests=True)
 
             stage_dir = self.cache_root / f".staging-{key}-{os.getpid()}-{uuid.uuid4().hex}"
-            stage_dir.mkdir(mode=0o700, exist_ok=False)
-            published = False
             try:
-                self._produce_into_stage(
+                stage_dir.mkdir(mode=0o700, exist_ok=False)
+            except OSError as exc:
+                if _is_space_error(exc):
+                    raise CacheQuotaError(f"out of disk space creating staging directory: {exc}") from exc
+                raise
+
+            renamed = False
+            try:
+                entry_total_bytes = self._produce_into_stage(
                     stage_dir=stage_dir,
                     key=key,
                     binding=binding,
                     minimap2_argv=minimap2_argv,
                     samtools_argv=samtools_argv,
-                    mapper=mapper,
-                    samtools=samtools,
-                    cwd=cwd,
+                    actual_mapper=actual_mapper,
+                    actual_samtools=actual_samtools,
+                    cwd=cwd_path,
                     log_path=log_path,
                     proc_env=proc_env,
+                    max_entry_bytes=max_entry_bytes,
                 )
-                verify_sources_unchanged("alignment production")
-                if entry_dir.exists() or entry_dir.is_symlink():
-                    raise AlignmentCacheError("cache entry appeared unexpectedly under single-flight lock")
-                rename_synced(stage_dir, entry_dir)
-                published = True
+                verify_sources_unchanged("alignment production", verify_digests=True)
+
+                # Serialize final quota admission and atomic publish across concurrent different keys.
+                with self._quota_lock():
+                    usage = shutil.disk_usage(self.cache_root)
+                    required = self._required_free_bytes(estimated_input_bytes)
+                    if usage.free < required:
+                        raise CacheQuotaError(
+                            f"insufficient free space before publishing cache entry: free={usage.free} < required={required}"
+                        )
+                    if self.max_cache_bytes is not None:
+                        committed = self._committed_bytes()
+                        if committed + entry_total_bytes > self.max_cache_bytes:
+                            raise CacheQuotaError(
+                                f"committing cache entry ({entry_total_bytes} B) would exceed max_cache_bytes "
+                                f"({self.max_cache_bytes} B, committed={committed} B)"
+                            )
+                    if entry_dir.exists() or entry_dir.is_symlink():
+                        raise AlignmentCacheError("cache entry appeared unexpectedly under single-flight lock")
+                    try:
+                        stage_dir.rename(entry_dir)
+                        renamed = True
+                    except OSError as exc:
+                        if _is_space_error(exc):
+                            raise CacheQuotaError(f"out of disk space publishing cache entry: {exc}") from exc
+                        raise
+                    try:
+                        sync_directories(self.cache_root)
+                    except OSError as exc:
+                        # Entry is ALREADY visible on disk; fail closed with AlignmentCacheError
+                        # (never misclassify as a clean pre-publish miss / quota fallback).
+                        raise AlignmentCacheError(
+                            f"post-rename directory fsync failed after cache entry became visible: {exc}"
+                        ) from exc
             finally:
-                if not published and stage_dir.exists():
+                if not renamed and stage_dir.exists():
                     shutil.rmtree(stage_dir, ignore_errors=True)
 
-            result = self._validate_entry(entry_dir, key, binding, reused=False)
-            verify_sources_unchanged("post-publish validation")
+            result = self._validate_entry(
+                entry_dir,
+                key,
+                binding,
+                reused=False,
+                expected_receipt_sha256=expected_receipt_sha256,
+            )
+            verify_sources_unchanged("post-publish validation", verify_digests=True)
             return result
