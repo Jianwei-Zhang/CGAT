@@ -164,6 +164,77 @@ class JobMemoryTests(unittest.TestCase):
             with patch('lgz_core.job_headroom.fast_job_sample', return_value=bare_sample):
                 self.assertEqual(tgs.standalone_available_bytes(proc, env), 0)
 
+    def test_dpc_nfs_fsync_staged_close_and_lease_anchor_contracts(self):
+        # Pure unit coverage (no minimap2 binary required) for parallel/network FS
+        # safety: fsync before bound_stamp, close fd before unlink, and no open
+        # unlinked reservation file inside ephemeral tempdirs.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) attest_worker must fsync out & err before capturing bound_stamp.
+            paf = root / "part-0.paf"
+            log = root / "part-0.log"
+            paf.write_bytes(b"q1\t100\t0\t90\t+\tt1\t100\t0\t90\t90\t90\t60\n")
+            log.write_bytes(b"[M::mm_mapopt_update::0.010*1.00] mid_occ = 89\n")
+            fsynced, stamped = [], []
+            orig_fsync, orig_stamp = tgs.os.fsync, tgs.bound_stamp
+            def rec_fsync(fd):
+                fsynced.append(fd)
+                return orig_fsync(fd)
+            def rec_stamp(stream, path, expected=None):
+                if expected is None:
+                    self.assertIn(stream.fileno(), fsynced)
+                    stamped.append(path.name)
+                return orig_stamp(stream, path, expected)
+            with paf.open("r+b") as out, log.open("r+b") as err, \
+                 verify_env.dict(os.environ, CGAT_STRICT_VERIFY="0"), \
+                 patch.object(tgs.os, "fsync", side_effect=rec_fsync), \
+                 patch.object(tgs, "bound_stamp", side_effect=rec_stamp):
+                row, _, _ = tgs.attest_worker(["minimap2"], {"ordinal": 0, "records": 1, "bases": 100}, None, 1 << 20, out, err)
+            self.assertEqual(row["mid_occ"], 89)
+            self.assertEqual(stamped, ["part-0.paf", "part-0.log"])
+
+            # 2) staged_input must close its fd before unlinking the staged shard.
+            src = root / "src.fa"
+            shard_path = root / "part-0.fa"
+            data = b">r1\nACGTACGT\n"
+            src.write_bytes(data)
+            sha = hashlib.sha256(data).hexdigest()
+            orig_unlink = Path.unlink
+            checked = []
+            def check_closed_unlink(self_path, *args, **kwargs):
+                if self_path == shard_path:
+                    target = str(self_path.resolve())
+                    leaked = []
+                    for fd_link in Path("/proc/self/fd").iterdir():
+                        try:
+                            if os.readlink(fd_link) == target:
+                                leaked.append(fd_link.name)
+                        except OSError:
+                            pass
+                    self.assertEqual(leaked, [])
+                    checked.append(self_path.name)
+                return orig_unlink(self_path, *args, **kwargs)
+            with patch.object(Path, "unlink", autospec=True, side_effect=check_closed_unlink):
+                with tgs.staged_input(src, shard_path, 0, len(data), sha) as fd_path:
+                    self.assertEqual(fd_path.read_bytes(), data)
+            self.assertEqual(checked, ["part-0.fa"])
+            self.assertFalse(shard_path.exists())
+
+            # 3) Non-strict scratch_budget closes its probe file before yielding,
+            #    so an inner TemporaryDirectory never holds an open unlinked fd.
+            probe_dir = root / "probe"
+            probe_dir.mkdir()
+            with verify_env.dict(os.environ, CGAT_STRICT_VERIFY="0"), tgs.scratch_budget(probe_dir, 4096):
+                open_in_probe = []
+                prefix = str(probe_dir.resolve()) + "/"
+                for fd_link in Path("/proc/self/fd").iterdir():
+                    try:
+                        if os.readlink(fd_link).startswith(prefix):
+                            open_in_probe.append(os.readlink(fd_link))
+                    except OSError:
+                        pass
+                self.assertEqual(open_in_probe, [])
+
 
 class ParallelTests(unittest.TestCase):
     def setUp(self):
@@ -696,6 +767,66 @@ class ParallelTests(unittest.TestCase):
         receipt = next(jobs.rglob(tgs.RECEIPT)); v = tgs.checked_json(self.root, receipt)
         v["execution"]["seconds"] += 1; tgs.seal(receipt,v)
         self.failed(2)
+
+    def test_dpc_nfs_fsync_before_bound_stamp_and_external_lease_anchors(self):
+        orig_fsync, orig_stamp, orig_reserve, orig_unlink = (
+            tgs.os.fsync, tgs.bound_stamp, tgs.scratch_budget, Path.unlink
+        )
+        for run_no, strict in ((1, "0"), (2, "1")):
+            trace_file = self.root / f"dpc_trace_{run_no}.jsonl"
+            fsynced_fds = set()
+
+            def record(kind, value):
+                with trace_file.open("a") as out:
+                    out.write(json.dumps([kind, value]) + "\n")
+
+            def tracked_fsync(fd):
+                fsynced_fds.add(fd)
+                return orig_fsync(fd)
+
+            def tracked_stamp(stream, path, expected=None):
+                if path.name.startswith("part-") and path.suffix in (".paf", ".log") and expected is None:
+                    self.assertIn(stream.fileno(), fsynced_fds)
+                    record("fsync_before_stamp", path.name)
+                return orig_stamp(stream, path, expected)
+
+            @contextmanager
+            def tracked_reserve(parent, size):
+                # Never anchor scratch_budget inside ephemeral tempdirs that rmtree before leases close.
+                self.assertFalse(parent.name.startswith("parts-"), f"ephemeral scratch dir: {parent}")
+                self.assertFalse(parent.name.startswith(".tgs-streams-"), f"ephemeral stream dir: {parent}")
+                record("reserve_anchor", parent.name)
+                with orig_reserve(parent, size):
+                    yield
+
+            def checked_unlink(self_path, *args, **kwargs):
+                if self_path.name.startswith("part-") and self_path.suffix == ".fa":
+                    target_str = str(self_path.resolve())
+                    open_links = []
+                    for fd_entry in Path("/proc/self/fd").iterdir():
+                        try:
+                            if os.readlink(fd_entry) == target_str:
+                                open_links.append(fd_entry.name)
+                        except OSError:
+                            pass
+                    self.assertEqual(open_links, [], f"part file still open when unlinked: {open_links}")
+                    record("closed_before_unlink", self_path.name)
+                return orig_unlink(self_path, *args, **kwargs)
+
+            def hooks():
+                tgs.os.fsync = tracked_fsync
+                tgs.bound_stamp = tracked_stamp
+                tgs.scratch_budget = tracked_reserve
+                Path.unlink = checked_unlink
+
+            rc, _, native = self.execute(run_no, env={"CGAT_STRICT_VERIFY": strict}, hooks=hooks)
+            self.assertEqual(rc, 0, (native/"map.log").read_text())
+            rows = [json.loads(line) for line in trace_file.read_text().splitlines()]
+            anchors = [v for k, v in rows if k == "reserve_anchor"]
+            self.assertGreaterEqual(len(anchors), 2, rows)
+            if run_no == 1:
+                self.assertTrue(any(k == "fsync_before_stamp" for k, _ in rows), rows)
+                self.assertTrue(any(k == "closed_before_unlink" for k, _ in rows), rows)
 
 
 if __name__ == "__main__":

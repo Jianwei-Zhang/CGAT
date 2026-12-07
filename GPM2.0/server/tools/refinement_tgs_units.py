@@ -390,7 +390,7 @@ def scratch_budget(parent, size):
                 if exc.errno in (errno.ENOSPC, errno.EDQUOT, errno.EOPNOTSUPP):
                     raise SerialOnly from exc
                 raise
-            yield
+        yield
         return
     with tempfile.TemporaryFile(dir=parent) as reserve:
         try:
@@ -420,13 +420,23 @@ def staged_input(source, path, offset, size, sha):
             raise PathError("TGS staged worker input changed")
     verify()
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    with os.fdopen(fd, 'rb'):
-        if (os.fstat(fd).st_dev, os.fstat(fd).st_ino) != identity[:2]:
-            raise PathError("TGS staged input inode changed")
-        try:
-            yield Path(f"/proc/{os.getpid()}/fd/{fd}")
-        finally:
-            verify()
+    try:
+        stream = os.fdopen(fd, 'rb')
+    except BaseException:
+        os.close(fd)
+        raise
+    should_unlink = False
+    try:
+        with stream:
+            if (os.fstat(fd).st_dev, os.fstat(fd).st_ino) != identity[:2]:
+                raise PathError("TGS staged input inode changed")
+            try:
+                yield Path(f"/proc/{os.getpid()}/fd/{fd}")
+            finally:
+                verify()
+                should_unlink = True
+    finally:
+        if should_unlink:
             path.unlink()
 
 
@@ -435,6 +445,10 @@ def attest_worker(cmd, part, cutoff, paf_budget, out, err):
     # In particular, a replacement empty regular file is not an empty-hit part.
     paf, log = Path(out.name), Path(err.name)
     out.flush(); err.flush()
+    # Flush distributed/parallel filesystem metadata (e.g. OceanStor DPC / NFS)
+    # before recording bound stamps so a subsequent open() in paf_edges() does
+    # not commit/round mtime/ctime and trigger a false tamper error.
+    os.fsync(out.fileno()); os.fsync(err.fileno())
     ps, ls = bound_stamp(out, paf), bound_stamp(err, log)
     if ps[2] > paf_budget:
         raise PathError("TGS part PAF exceeds scratch reservation")
@@ -453,7 +467,7 @@ def attest_worker(cmd, part, cutoff, paf_budget, out, err):
                 paf_bytes=ps[2], paf_sha256=paf_sha), ps, ls
 
 
-def run_parts(real, argv, binding, scratch, merged, workers, limit, runner, *, lifetime=None, archive=None):
+def run_parts(real, argv, binding, scratch, merged, workers, limit, runner, *, lifetime=None, archive=None, lease_dirs=None):
     logical = [str(real), *argv]
     inputs = binding["inputs"]
     target, query = map(Path, argv[-2:])
@@ -477,7 +491,8 @@ def run_parts(real, argv, binding, scratch, merged, workers, limit, runner, *, l
     merge_bytes = len(parts)*paf_budget
     with ExitStack() as stack:
         lease = lifetime if lifetime is not None else stack
-        for directory, size in ((scratch, scratch_bytes + merge_bytes), (merged.parent, merge_bytes)):
+        scratch_anchor, merge_anchor = lease_dirs if lease_dirs is not None else (scratch, merged.parent)
+        for directory, size in ((scratch_anchor, scratch_bytes + merge_bytes), (merge_anchor, merge_bytes)):
             if shutil.disk_usage(directory).free < 2*size:
                 raise SerialOnly
             lease.enter_context(scratch_budget(directory, size))
@@ -635,7 +650,7 @@ def standalone_available_bytes(proc=Path("/proc"), env=None):
         return 0
 
 
-def parallel_command(real, argv, binding, directory, merged, check_inputs, lifetime=None):
+def parallel_command(real, argv, binding, directory, merged, check_inputs, lifetime=None, *, lease_dirs=None):
     raw_mode = os.environ.get("CGAT_TGS_PARALLEL_PARTS")
     if raw_mode is None or raw_mode == "":
         raw_mode = "auto"
@@ -663,7 +678,7 @@ def parallel_command(real, argv, binding, directory, merged, check_inputs, lifet
     with tempfile.TemporaryDirectory(prefix="parts-", dir=directory) as d:
         scratch = Path(d)
         try:
-            manifest = run_parts(real, argv, binding, scratch, merged, workers, limit, runner, lifetime=lifetime, archive=directory)
+            manifest = run_parts(real, argv, binding, scratch, merged, workers, limit, runner, lifetime=lifetime, archive=directory, lease_dirs=lease_dirs)
         except SerialOnly:
             check_inputs()
             for i, path in enumerate(argv[-2:] if strict_verify() else ()):
@@ -900,8 +915,8 @@ class TgsUnits:
                 stream_bytes = sum((receipt.parent/n).stat().st_size for n in (paf.name, err.name))
                 archive_bytes = sum((receipt.parent/n).stat().st_size for n in producer["artifacts"]) + receipt.stat().st_size
                 try:
-                    leases.enter_context(scratch_budget(work, max(1, stream_bytes)))
-                    leases.enter_context(scratch_budget(bundle, max(1, archive_bytes)))
+                    leases.enter_context(scratch_budget(self.native, max(1, stream_bytes)))
+                    leases.enter_context(scratch_budget(self.directory, max(1, archive_bytes)))
                 except SerialOnly as exc:
                     raise PathError("insufficient scratch for private TGS replay") from exc
                 for name, expected in producer["artifacts"].items():
@@ -918,7 +933,7 @@ class TgsUnits:
                               receipt_sha256=digest(bundle/"producer.json"))
                 artifacts = {**producer["artifacts"], "producer.json": origin["receipt_sha256"]}
             else:
-                plan = parallel_command(real, argv, binding, bundle, paf, check_inputs, leases)
+                plan = parallel_command(real, argv, binding, bundle, paf, check_inputs, leases, lease_dirs=(self.directory, self.native))
                 if plan is None:
                     return False
                 err.write_bytes(b"CGAT parallel minimap2: native stderr is sealed in per-part logs (parallel.json).\n")
