@@ -53,7 +53,9 @@
   --final-path-selection-stroke: #c2410c;
   --final-path-selection-fill: rgba(234, 88, 12, 0.22);
   --preview-selection-fill: rgba(234, 88, 12, 0.10);
-  /* Identity legend endpoints mirror the band paint scale at 80% and 100%. */
+  /* Identity legend endpoints mirror the neutral light-gray band paint scale at 80% and 100%. */
+  --alignment-legend-neutral-low: rgba(236, 237, 239, 0.62);
+  --alignment-legend-neutral-high: rgba(182, 188, 194, 0.62);
   --alignment-legend-primary-low: rgba(227, 232, 240, 0.62);
   --alignment-legend-primary-high: rgba(148, 169, 197, 0.62);
   --alignment-legend-companion-low: rgba(237, 232, 223, 0.62);
@@ -109,3 +111,100 @@ button { overflow-wrap: anywhere; }
 button, input:not([type="checkbox"]):not([type="radio"]), select { min-height: 2em; }
 label { line-height: 1.5; }
 code, pre { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; }
+
+/* Unified Tel / Cen visibility toggle pills shared across Project Preview, Main View, Local View, and Final Path. */
+.end-marker-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  font-size: var(--font-small);
+}
+.end-marker-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  min-height: 24px;
+  padding: 0 8px;
+  margin: 0;
+  border: 1px solid var(--border-default, #cbd5e1);
+  border-radius: 5px;
+  background: var(--surface-panel, #ffffff);
+  color: var(--text-muted, #64748b);
+  font-family: inherit;
+  font-size: var(--font-small);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
+}
+:is([data-main-track-toolbar], [data-subview-toolbar], .project-preview-controls) .end-marker-pill {
+  height: 26px;
+  min-height: 26px;
+}
+.end-marker-pill:hover {
+  border-color: var(--border-strong, #94a3b8);
+  color: var(--text-primary, #1e293b);
+}
+.end-marker-pill:focus-visible,
+.end-marker-pill:has(.end-marker-pill-input:focus-visible) {
+  outline: 2px solid var(--focus-ring, #4f82b5);
+  outline-offset: 1px;
+}
+.end-marker-pill-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  border: 0;
+  white-space: nowrap;
+}
+.end-marker-pill-dot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 7px;
+  border-radius: 50%;
+  border: 1.5px solid var(--text-muted, #94a3b8);
+  background: transparent;
+  opacity: 0.6;
+  transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease, box-shadow 120ms ease;
+}
+.end-marker-pill.is-tel.is-active,
+.end-marker-pill.is-tel[aria-pressed="true"],
+.end-marker-pill.is-tel:has(.end-marker-pill-input:checked) {
+  border-color: var(--end-marker-tel-border, rgba(179, 63, 74, 0.56));
+  background: var(--end-marker-tel-bg, rgba(179, 63, 74, 0.13));
+  color: var(--end-marker-tel-text, #8f2d37);
+  font-weight: 600;
+}
+.end-marker-pill.is-tel.is-active .end-marker-pill-dot,
+.end-marker-pill.is-tel[aria-pressed="true"] .end-marker-pill-dot,
+.end-marker-pill.is-tel:has(.end-marker-pill-input:checked) .end-marker-pill-dot {
+  border-color: var(--end-marker-tel-dot, #b33f4a);
+  background: var(--end-marker-tel-dot, #b33f4a);
+  opacity: 1;
+  box-shadow: 0 0 0 1.5px var(--end-marker-tel-ring, rgba(179, 63, 74, 0.22));
+}
+.end-marker-pill.is-cen.is-active,
+.end-marker-pill.is-cen[aria-pressed="true"],
+.end-marker-pill.is-cen:has(.end-marker-pill-input:checked) {
+  border-color: var(--end-marker-cen-border, rgba(15, 118, 110, 0.54));
+  background: var(--end-marker-cen-bg, rgba(15, 118, 110, 0.13));
+  color: var(--end-marker-cen-text, #0b5d56);
+  font-weight: 600;
+}
+.end-marker-pill.is-cen.is-active .end-marker-pill-dot,
+.end-marker-pill.is-cen[aria-pressed="true"] .end-marker-pill-dot,
+.end-marker-pill.is-cen:has(.end-marker-pill-input:checked) .end-marker-pill-dot {
+  border-color: var(--end-marker-cen-dot, #0f766e);
+  background: var(--end-marker-cen-dot, #0f766e);
+  opacity: 1;
+  box-shadow: 0 0 0 1.5px var(--end-marker-cen-ring, rgba(15, 118, 110, 0.22));
+}

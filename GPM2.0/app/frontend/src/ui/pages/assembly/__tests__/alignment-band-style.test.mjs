@@ -53,66 +53,60 @@ test("SVG export attributes and exact tooltip distinguish unknown from zero", ()
 });
 
 
-test("100 percent identity uses a softened translucent endpoint with a stronger but restrained outline", () => {
-  for (const [tone,fill,stroke,oldBase] of [
-    ["primary","rgba(148, 169, 197, 0.62)","rgb(132, 157, 189)",[97,129,170]],
-    ["companion","rgba(186, 167, 135, 0.62)","rgb(176, 154, 117)",[154,126,78]],
-  ]) {
-    const style=resolveAlignmentBandStyle(tone,100);
-    assert.deepEqual(style,{fill,stroke});
-    const channels=style.fill.match(/\d+/g).slice(0, 3).map(Number);
-    const outline=style.stroke.match(/\d+/g).map(Number);
-    channels.forEach((channel,i)=>{assert.ok(channel>oldBase[i]);assert.ok(outline[i]<channel);});
-    assert.deepEqual(resolveAlignmentBandStyle(tone,110),style);
-    assert.notEqual(resolveAlignmentBandStyle(tone,99).fill,style.fill,"99 and 100 remain distinguishable");
-    assert.equal(alignmentBandTooltipMetrics({identityPct:100}),"Identity: 100.00% | Alignment length: Unknown");
+test("100 percent identity uses a softened translucent neutral light-gray endpoint with a stronger but restrained outline", () => {
+  const fill = "rgba(182, 188, 194, 0.62)";
+  const stroke = "rgb(172, 178, 186)";
+  const base = [148, 156, 166];
+  for (const tone of ["primary", "companion", "ds-0", "ds-2"]) {
+    const style = resolveAlignmentBandStyle(tone, 100);
+    assert.deepEqual(style, { fill, stroke });
+    const channels = style.fill.match(/\d+/g).slice(0, 3).map(Number);
+    const outline = style.stroke.match(/\d+/g).map(Number);
+    channels.forEach((channel, i) => { assert.ok(channel > base[i]); assert.ok(outline[i] < channel); });
+    assert.deepEqual(resolveAlignmentBandStyle(tone, 110), style);
+    assert.notEqual(resolveAlignmentBandStyle(tone, 99).fill, style.fill, "99 and 100 remain distinguishable");
+    assert.equal(alignmentBandTooltipMetrics({ identityPct: 100 }), "Identity: 100.00% | Alignment length: Unknown");
   }
 });
 
-test("legend endpoints stay identical to the main/local/export paint scale without rescaling identity", () => {
-  const html=renderAlignmentIdentityLegend({},value=>value);
-  // Swatches resolve the same endpoints through tokens, so the legend follows
-  // the active theme without duplicating the paint scale.
-  for (const tone of ["primary","companion"]) {
-    assert.ok(html.includes(`linear-gradient(to right, var(--alignment-legend-${tone}-low), var(--alignment-legend-${tone}-high))`));
-    assert.ok(alignmentBandSvgAttrs({identityPct:100},tone).includes(`fill="${resolveAlignmentBandStyle(tone,100).fill}"`));
+test("legend endpoints stay identical to the unified neutral light-gray paint scale without rescaling identity", () => {
+  const html = renderAlignmentIdentityLegend({}, value => value);
+  assert.ok(html.includes("linear-gradient(to right, var(--alignment-legend-neutral-low,"));
+  assert.ok(html.includes("var(--alignment-legend-neutral-high,"));
+  for (const tone of ["primary", "companion", "ds-2"]) {
+    assert.ok(alignmentBandSvgAttrs({ identityPct: 100 }, tone).includes(`fill="${resolveAlignmentBandStyle(tone, 100).fill}"`));
   }
-  assert.match(html,/≤80%/);assert.match(html,/100%/);assert.match(html,/softened/);
-  assert.doesNotMatch(html,/rgba\(|opacity/);
+  assert.match(html, /≤80%/);
+  assert.match(html, /100%/);
+  assert.match(html, /softened/);
 });
 
-test("dark band ramp keeps primary and companion hues apart and monotonic with constant alpha", () => {
-  const levels=[0,80,85,90,95,100];
-  const ramp=(tone)=>levels.map((identity)=>resolveDarkAlignmentBandStyle(tone,identity));
-  for (const tone of ["primary","companion"]) {
-    const styles=ramp(tone);
-    styles.forEach(({fill,stroke})=>{
-      assert.match(fill,/^rgba\(\d+, \d+, \d+, 0\.62\)$/);
-      assert.match(stroke,/^rgb\(\d+, \d+, \d+\)$/);
+test("dark band ramp keeps neutral slate gray monotonic with constant alpha across all tones", () => {
+  const levels = [0, 80, 85, 90, 95, 100];
+  const ramp = (tone) => levels.map((identity) => resolveDarkAlignmentBandStyle(tone, identity));
+  for (const tone of ["primary", "companion", "ds-2"]) {
+    const styles = ramp(tone);
+    styles.forEach(({ fill, stroke }) => {
+      assert.match(fill, /^rgba\(\d+, \d+, \d+, 0\.62\)$/);
+      assert.match(stroke, /^rgb\(\d+, \d+, \d+\)$/);
     });
-    assert.deepEqual(styles[0],styles[1],"unknown/<=80 share the darkest floor");
-    const luminances=styles.slice(1).map(({fill})=>{
-      const [r,g,b]=fill.match(/\d+/g).slice(0, 3).map(Number);
-      return 0.2126*r+0.7152*g+0.0722*b;
+    assert.deepEqual(styles[0], styles[1], "unknown/<=80 share the darkest floor");
+    const luminances = styles.slice(1).map(({ fill }) => {
+      const [r, g, b] = fill.match(/\d+/g).slice(0, 3).map(Number);
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
     });
-    luminances.slice(1).forEach((value,index)=>assert.ok(value>luminances[index],`${tone} ramp brightens with identity`));
-    assert.notEqual(resolveDarkAlignmentBandStyle(tone,null).fill,styles[0].fill,"unknown is not a measured zero");
+    luminances.slice(1).forEach((value, index) => assert.ok(value > luminances[index], `${tone} ramp brightens with identity`));
+    assert.notEqual(resolveDarkAlignmentBandStyle(tone, null).fill, styles[0].fill, "unknown is not a measured zero");
   }
-  levels.forEach((identity)=>{
-    const primary=resolveDarkAlignmentBandStyle("primary",identity).fill;
-    const companion=resolveDarkAlignmentBandStyle("companion",identity).fill;
-    assert.notEqual(primary,companion,`tone separation at identity ${identity}`);
-    const [pr,pg,pb]=primary.match(/\d+/g).map(Number);
-    const [cr,cg,cb]=companion.match(/\d+/g).map(Number);
-    assert.ok(pb>cr,"primary stays bluer than companion at every level");
-    assert.ok(cg>=pg-14,"companion stays warmer than primary at every level");
+  levels.forEach((identity) => {
+    assert.equal(resolveDarkAlignmentBandStyle("primary", identity).fill, resolveDarkAlignmentBandStyle("companion", identity).fill);
   });
   // The mounted dark ramp must stay below the pale light ramp so bars do not glow.
-  for (const tone of ["primary","companion"]) {
-    for (const identity of [80,100]) {
-      const light=resolveAlignmentBandStyle(tone,identity).fill.match(/\d+/g).slice(0, 3).map(Number);
-      const dark=resolveDarkAlignmentBandStyle(tone,identity).fill.match(/\d+/g).slice(0, 3).map(Number);
-      assert.ok(dark.reduce((a,b)=>a+b,0)<light.reduce((a,b)=>a+b,0),
+  for (const tone of ["primary", "companion"]) {
+    for (const identity of [80, 100]) {
+      const light = resolveAlignmentBandStyle(tone, identity).fill.match(/\d+/g).slice(0, 3).map(Number);
+      const dark = resolveDarkAlignmentBandStyle(tone, identity).fill.match(/\d+/g).slice(0, 3).map(Number);
+      assert.ok(dark.reduce((a, b) => a + b, 0) < light.reduce((a, b) => a + b, 0),
         `${tone} ${identity}% dark fill is deeper than the light fill`);
     }
   }

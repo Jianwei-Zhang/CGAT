@@ -408,6 +408,7 @@ function renderMember(member, candidate, candidatesLoaded, cuts, y, labels, {
   escapeHtml,
   escapeAttr,
   resolveTrackToneClass,
+  supportContext = null,
   grtOverlay = "",
   splitSourceCuts = [],
   selected = false,
@@ -416,7 +417,10 @@ function renderMember(member, candidate, candidatesLoaded, cuts, y, labels, {
 }) {
   const { BAR_HEIGHT } = getCompositionVerticalMetrics();
   const role = member.source?.role || "support";
-  const tone = resolveTrackToneClass(role);
+  const tone = resolveTrackToneClass(role, {
+    datasetId: member.source?.datasetId ?? candidate?.ctg?.datasetId ?? (role === "primary" ? supportContext?.primaryDatasetId : supportContext?.supportDatasetId),
+    datasetName: member.source?.datasetName ?? candidate?.ctg?.datasetName,
+  }, supportContext);
   const source = sourceName(member, labels);
   const label = memberDisplayLabel(member);
   const worldStartBp = resolveSubviewWorldStartBp({ startBp: member.xBp });
@@ -626,7 +630,7 @@ export function renderSubviewCompositionAlignmentCard({
       member.lane === "top" ? TOP_Y : BOTTOM_Y,
       i18n,
       {
-        escapeHtml, escapeAttr, resolveTrackToneClass,
+        escapeHtml, escapeAttr, resolveTrackToneClass, supportContext,
         splitSourceCuts: splitCuts(member),
         selected: (subview.trackPairSelectedCtgs || []).some((entry) => entry.compositionEntityKey
           ? entry.compositionEntityKey === member.entityKey

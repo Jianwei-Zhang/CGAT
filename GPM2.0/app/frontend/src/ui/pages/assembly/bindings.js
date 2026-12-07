@@ -485,7 +485,10 @@ export function bindAssemblyPage(host, store, deps, options = {}) {
   const paintVisibility = (root, field, checked) => {
     for (const view of root?.querySelectorAll?.(markerPanels) || []) view.dataset[field] = String(checked);
     if (root?.matches?.(markerPanels)) root.dataset[field] = String(checked);
-    for (const control of root?.querySelectorAll?.(`[data-track-marker-visibility="${field}"]`) || []) control.checked = checked;
+    for (const control of root?.querySelectorAll?.(`[data-track-marker-visibility="${field}"]`) || []) {
+      control.checked = checked;
+      control.closest?.(".end-marker-pill")?.classList?.toggle("is-active", checked);
+    }
   };
   // A background Local renderer can finish after a click in another window.
   // Bind the freshly mounted nodes to live project prefs, never to stale markup.

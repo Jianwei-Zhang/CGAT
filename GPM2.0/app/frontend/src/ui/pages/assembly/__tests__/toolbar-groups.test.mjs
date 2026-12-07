@@ -95,7 +95,8 @@ test("main render groups existing fields once and puts track creation with histo
   const filter = toolbar.indexOf('data-toolbar-group="filter"');
   const edit = toolbar.indexOf('data-toolbar-group="edit"');
   assert.ok(display >= 0 && filter > display && edit > filter);
-  assert.ok(toolbar.indexOf('data-marker-display-toggle') < filter);
+  assert.ok(toolbar.indexOf('data-track-marker-visibility="showTelomeres"') < filter);
+  assert.ok(toolbar.indexOf('data-track-marker-visibility="showCentromeres"') < filter);
   assert.ok(toolbar.indexOf('id="assembly-track-alignment-length"') > filter);
   assert.ok(toolbar.indexOf('data-create-phased-track') > edit);
   assert.ok(toolbar.indexOf('data-main-history-action="undo"') > edit);

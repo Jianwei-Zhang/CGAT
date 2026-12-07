@@ -91,8 +91,8 @@
   .project-preview-card-heading .project-preview-open { padding: 8px 6px; }
 }
 
-.project-preview-page [data-preview-mark] { position: absolute; min-width: 2px; height: 5px; z-index: 4; pointer-events: none; }
-.project-preview-page [data-preview-mark="tel"] { top: 0; background: #b33f4a; }
-.project-preview-page [data-preview-mark="cen"] { bottom: 0; background: #0f766e; }
+.project-preview-page [data-preview-mark] { position: absolute; top: 1px; bottom: 1px; min-width: 6px; max-width: 100%; border-radius: 1.5px; opacity: 0.92; z-index: 4; pointer-events: none; }
+.project-preview-page [data-preview-mark="tel"] { background: #b33f4a; z-index: 5; }
+.project-preview-page [data-preview-mark="cen"] { background: #0f766e; }
 .project-preview-page[data-show-telomeres="false"] [data-preview-mark="tel"],
 .project-preview-page[data-show-centromeres="false"] [data-preview-mark="cen"] { display: none; }

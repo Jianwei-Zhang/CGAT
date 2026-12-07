@@ -99,8 +99,9 @@ export function buildProjectPreviewSvgSnapshot(state, { width = 1440, style = re
         `fill="${xml(colors.text)}" font-size="${style.graphSize}"`));
     };
     const endMarks = (layout, yy) => {
-      for (const m of layout.marks || []) if (visibility[markerFields[m.kind]] && m.width > 0) {
-        content.push(rect(left + m.x, yy + (m.kind === "tel" ? 1 : 10), m.width, 5, markerColors[m.kind], "none", `data-preview-mark="${m.kind}"`));
+      const ordered = [...(layout.marks || [])].sort((a, b) => (a.kind === "tel" ? 1 : 0) - (b.kind === "tel" ? 1 : 0));
+      for (const m of ordered) if (visibility[markerFields[m.kind]] && m.width > 0) {
+        content.push(rect(left + m.x, yy + 1, m.width, 14, markerColors[m.kind], "none", `rx="1.5" ry="1.5" fill-opacity="0.92" data-preview-mark="${m.kind}"`));
       }
     };
     const used = (layout, yy, role, height) => {

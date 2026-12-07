@@ -1571,3 +1571,113 @@ test("top and bottom length filters act independently on each track and never fi
   assert.match(html, /辅助数据集轨道（hifiasm）/);
   assert.match(html, /主数据集轨道（canu）/);
 });
+
+test("swapping main view top and bottom datasets keeps globally unified per-dataset color slots across main, mirror, and final path", () => {
+  const html = renderAssemblyPage(createState({
+    initializer: {
+      datasets: [
+        { datasetId: 11, name: "DS1_hifiasm", label: "DS1_hifiasm" },
+        { datasetId: 22, name: "DS2_flye", label: "DS2_flye" },
+        { datasetId: 33, name: "DS3_verkko", label: "DS3_verkko" },
+      ],
+      existingProjects: [{ projectId: 7, primaryDatasetId: 11, supportDatasetIds: [22, 33] }],
+    },
+    assembly: {
+      supportDatasetId: 11,
+      primaryTrackDatasetId: 33,
+      trackView: {
+        primaryTrackDatasetId: 33,
+      },
+      supportChrCtgs: [
+        {
+          assemblyCtgId: 101,
+          datasetId: 11,
+          datasetName: "DS1_hifiasm",
+          name: "ptg000012l",
+          totalLength: 40000,
+          anchorStart: 100,
+          hits: [{ refStart: 100, refEnd: 20000, ctgStart: 1, ctgEnd: 19900, identityPct: 99, strand: "+" }],
+        },
+      ],
+      chrCtgs: [
+        {
+          assemblyCtgId: 301,
+          datasetId: 33,
+          datasetName: "DS3_verkko",
+          name: "contig-0003405",
+          totalLength: 35000,
+          anchorStart: 100,
+          hits: [{ refStart: 100, refEnd: 20000, ctgStart: 1, ctgEnd: 19900, identityPct: 98, strand: "-" }],
+        },
+      ],
+      supportMirroredCtgs: [
+        {
+          datasetId: 22,
+          datasetName: "DS2_flye",
+          chrName: "Chr01",
+          assemblyCtgId: 201,
+          name: "flye_mirror",
+          totalLength: 10000,
+          lengthBp: 10000,
+          startBp: 1,
+          endBp: 10000,
+          anchorStart: 500,
+          hits: [],
+        },
+      ],
+      finalPathViewMode: "graph",
+      finalPathByChr: {
+        Chr01: {
+          mode: "segments",
+          segments: [
+            {
+              segmentId: "fp-ds3",
+              type: "ctg",
+              assemblyCtgId: 301,
+              datasetId: 33,
+              datasetName: "DS3_verkko",
+              ctgName: "contig-0003405",
+              orientation: "-",
+              start: 1,
+              end: 20000,
+              overallLen: 35000,
+            },
+            {
+              segmentId: "fp-ds1",
+              type: "ctg",
+              assemblyCtgId: 101,
+              datasetId: 11,
+              datasetName: "DS1_hifiasm",
+              ctgName: "ptg000012l",
+              orientation: "+",
+              start: 1,
+              end: 15000,
+              overallLen: 40000,
+            },
+          ],
+        },
+      },
+    },
+  }));
+
+  // Main View top track shows DS1 (primary blue, no is-companion), bottom track shows DS3 (companion beige), mirror track shows DS2 (companion beige).
+  const topCtgGroup = html.match(/<g class="([^"]*)"[^>]*data-track-contig-id="101"/)?.[1] || "";
+  const bottomCtgGroup = html.match(/<g class="([^"]*)"[^>]*data-track-contig-id="301"/)?.[1] || "";
+  const mirrorCtgGroup = html.match(/<g class="([^"]*)"[^>]*data-track-contig-id="201"/)?.[1] || "";
+  assert.ok(topCtgGroup.includes("track-ctg-group") && !topCtgGroup.includes("is-companion"), `DS1 on top stays blue: ${topCtgGroup}`);
+  assert.ok(bottomCtgGroup.includes("is-companion"), `DS3 on bottom stays beige: ${bottomCtgGroup}`);
+  assert.ok(mirrorCtgGroup.includes("is-companion"), `DS2 mirror stays beige: ${mirrorCtgGroup}`);
+
+  // Collinearity legend renders a single neutral light-gray identity gradient bar.
+  assert.match(html, /var\(--alignment-legend-neutral-low/);
+
+  // Final Path segments keep the exact same dataset-object colors as Main View (DS3 -> companion beige, DS1 -> primary blue).
+  const fpDs3Group = html.match(/<g\s+class="([^"]*)"\s+data-final-path-segment-id="fp-ds3"/)?.[1] || "";
+  const fpDs1Group = html.match(/<g\s+class="([^"]*)"\s+data-final-path-segment-id="fp-ds1"/)?.[1] || "";
+  assert.ok(fpDs3Group.includes("is-companion"), `Final Path DS3 stays beige: ${fpDs3Group}`);
+  assert.ok(fpDs1Group.includes("track-ctg-group") && !fpDs1Group.includes("is-companion"), `Final Path DS1 stays blue: ${fpDs1Group}`);
+
+  // Unified Tel/Cen pill toggles render across Main View and Final Path.
+  assert.match(html, /class="end-marker-pill is-tel is-active"/);
+  assert.match(html, /class="end-marker-pill is-cen is-active"/);
+});

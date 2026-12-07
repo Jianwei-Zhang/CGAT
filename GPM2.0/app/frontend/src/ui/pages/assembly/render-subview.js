@@ -1672,8 +1672,16 @@ function renderSubviewAlignmentCard(
   const selectedEntries = normalizeSubviewTrackPairSelectionCtgs(subview.trackPairSelectedCtgs);
   const selectionClass = (selection) => selectedEntries.some((entry) =>
     entry.trackRole === selection.role && entry.contigId === selection.contigId) ? " is-multi-selected" : "";
-  const topRowClass = resolveTrackToneClass(topSelection.role) + selectionClass(topSelection);
-  const bottomRowClass = resolveTrackToneClass(bottomSelection.role) + selectionClass(bottomSelection);
+  const topDatasetInfo = {
+    datasetId: topCtg?.datasetId ?? (topSelection.role === "primary" ? supportContext?.primaryDatasetId : supportContext?.supportDatasetId),
+    datasetName: topCtg?.datasetName || (topSelection.role === "primary" ? supportContext?.primaryDatasetName : supportContext?.supportDatasetName),
+  };
+  const bottomDatasetInfo = {
+    datasetId: bottomCtg?.datasetId ?? (bottomSelection.role === "primary" ? supportContext?.primaryDatasetId : supportContext?.supportDatasetId),
+    datasetName: bottomCtg?.datasetName || (bottomSelection.role === "primary" ? supportContext?.primaryDatasetName : supportContext?.supportDatasetName),
+  };
+  const topRowClass = resolveTrackToneClass(topSelection.role, topDatasetInfo, supportContext) + selectionClass(topSelection);
+  const bottomRowClass = resolveTrackToneClass(bottomSelection.role, bottomDatasetInfo, supportContext) + selectionClass(bottomSelection);
   const connectorClass = topSelection.role === "support" ? " is-companion" : "";
   const bandTone = topSelection.role === "support" ? "companion" : "primary";
   const topLabelText = resolveSubviewCtgLabelText(topCtg, topSelection.contigId);
@@ -3011,8 +3019,12 @@ function renderSubviewTrackPairAlignmentCard(
       buildSubviewTrackPairHiddenCtgKey(entry.trackRole, entry.contigId),
     ),
   );
-  const topRoleClass = resolveTrackToneClass(topTrack.role);
-  const bottomRoleClass = resolveTrackToneClass(bottomTrack.role);
+  const topRoleClass = resolveTrackToneClass(topTrack.role, {
+    datasetId: topTrack.datasetId ?? (topTrack.role === "primary" ? supportContext?.primaryDatasetId : supportContext?.supportDatasetId),
+  }, supportContext);
+  const bottomRoleClass = resolveTrackToneClass(bottomTrack.role, {
+    datasetId: bottomTrack.datasetId ?? (bottomTrack.role === "primary" ? supportContext?.primaryDatasetId : supportContext?.supportDatasetId),
+  }, supportContext);
   const trackOrderButtonTopPx = (
     (Number(resolvedTopLayout.labelTop) + Number(resolvedBottomLayout.labelTop)) / 2
   ).toFixed(2);

@@ -113,6 +113,8 @@ textarea { background: var(--surface-panel); color: var(--text-primary); }
   --final-path-selection-stroke: #facc15;
   --final-path-selection-fill: rgba(250, 204, 21, 0.24);
   --preview-selection-fill: rgba(250, 204, 21, 0.12);
+  --alignment-legend-neutral-low: rgba(62, 72, 86, 0.62);
+  --alignment-legend-neutral-high: rgba(126, 138, 152, 0.62);
   --alignment-legend-primary-low: rgba(45, 68, 96, 0.62);
   --alignment-legend-primary-high: rgba(81, 127, 180, 0.62);
   --alignment-legend-companion-low: rgba(75, 69, 59, 0.62);
@@ -198,4 +200,14 @@ textarea { background: var(--surface-panel); color: var(--text-primary); }
   --grt-mummer-stroke: rgba(162, 150, 180, 0.55);
   --grt-minimap-fill: rgba(130, 161, 157, 0.16);
   --grt-minimap-stroke: rgba(139, 168, 164, 0.55);
+  --end-marker-tel-dot: #e06c77;
+  --end-marker-tel-bg: rgba(224, 108, 119, 0.22);
+  --end-marker-tel-border: rgba(224, 108, 119, 0.64);
+  --end-marker-tel-text: #f7b8be;
+  --end-marker-tel-ring: rgba(224, 108, 119, 0.28);
+  --end-marker-cen-dot: #2dd4bf;
+  --end-marker-cen-bg: rgba(45, 212, 191, 0.18);
+  --end-marker-cen-border: rgba(45, 212, 191, 0.58);
+  --end-marker-cen-text: #99f6e4;
+  --end-marker-cen-ring: rgba(45, 212, 191, 0.26);
 }

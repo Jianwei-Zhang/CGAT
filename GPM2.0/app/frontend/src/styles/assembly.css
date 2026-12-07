@@ -1455,8 +1455,8 @@
 }
 .alignment-identity-scale i {
   display: block;
-  height: 4px;
-  border-radius: 2px;
+  height: 6px;
+  border-radius: 3px;
 }
 
 .track-collinearity-band {
@@ -1596,8 +1596,6 @@
 [data-show-centromeres="false"] .track-centromere-marker,
 [data-show-telomeres="false"] [data-path-mark="tel"],
 [data-show-centromeres="false"] [data-path-mark="cen"] { display: none; }
-.end-marker-controls { display: inline-flex; align-items: center; gap: 0.5em; font-size: var(--font-small); }
-.end-marker-controls label { display: inline-flex; align-items: center; white-space: nowrap; }
 
 .track-telomere-marker {
   fill: #b33f4a;

@@ -115,9 +115,9 @@ test("custom track colors update publication exports, alignment bands, and notif
     assert.equal(exportPalette.companion.fill, "#f97316");
     assert.equal(exportPalette.ref.fill, DEFAULT_TRACK_BASE_COLORS.ref);
 
-    // Alignment band ramps follow the custom track hues in both light and dark modes.
-    assert.notDeepEqual(resolveAlignmentBandStyle("primary", 95), defaultBand);
-    assert.notDeepEqual(resolveDarkAlignmentBandStyle("primary", 95), defaultDarkBand);
+    // Collinearity bands stay neutral light gray regardless of dataset track colors.
+    assert.deepEqual(resolveAlignmentBandStyle("primary", 95), defaultBand);
+    assert.deepEqual(resolveDarkAlignmentBandStyle("primary", 95), defaultDarkBand);
     assert.ok(Array.isArray(deriveAlignmentBandBaseRgb("#22c55e", { dark: false })));
     assert.equal(TRACK_COLOR_KEYS.length, 5);
   } finally {

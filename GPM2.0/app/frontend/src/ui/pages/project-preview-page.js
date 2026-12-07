@@ -1,5 +1,5 @@
 import { previewLabels } from "../i18n/index.js";
-import { markerFields, markerVisibilityAttrs } from "./assembly/end-marker-projection.js";
+import { markerFields, markerVisibilityAttrs, renderPreviewMarkerToggleButtons } from "./assembly/end-marker-projection.js";
 import { projectPreviewSession, toggleProjectPreviewChromosome, setProjectPreviewExpandedAll } from "./project-preview-session.js";
 import { cardHasGaps, filterPreviewCards, getPreviewFilterState, setPreviewFilterState } from "./project-overview-sections.js";
 import {planPreviewSourceDelta,mergePreviewSourceDelta} from "./project-preview-source-delta.js";
@@ -166,10 +166,7 @@ export function renderProjectPreviewControls(state) {
   const showGapsToggle = gapCardCount > 0 || filter.gapsOnly;
   const showToggleAll = preview.cards.length >= 2;
   const markerLabels = getMessages(state, "assembly").trackControls;
-  const markers = Object.entries(markerFields).map(([kind,field]) => {
-    const label = kind === "tel" ? markerLabels.telomereMarkers : markerLabels.centromereMarkers;
-    return `<button type="button" class="button ghost project-preview-control-btn${projectPreviewSession(key)[field] ? " is-active" : ""}" data-preview-marker-toggle="${field}" aria-pressed="${projectPreviewSession(key)[field]}" aria-label="${html(label)}">${kind === "tel" ? "Tel" : "Cen"}</button>`;
-  }).join("");
+  const markers = `<span class="end-marker-controls" role="group" aria-label="${html(markerLabels.markerDisplay)}">${renderPreviewMarkerToggleButtons(projectPreviewSession(key), markerLabels, html)}</span>`;
   return `${markers}${showSearch ? `<input type="search" class="project-preview-filter-input" data-preview-filter-input value="${html(filter.query)}" placeholder="${html(labels.filterPlaceholder)}" aria-label="${html(labels.filterPlaceholder)}" autocomplete="off" spellcheck="false" />` : ""}${showGapsToggle ? `<button type="button" class="button ghost project-preview-control-btn${filter.gapsOnly ? " is-active" : ""}" data-preview-filter-gaps aria-pressed="${Boolean(filter.gapsOnly)}">${html(labels.gapsOnly)} (${gapCardCount})</button>` : ""}${showToggleAll ? `<button type="button" class="button ghost project-preview-control-btn" data-preview-toggle-all data-preview-all-expanded="${allVisibleExpanded}"${visibleCards.length ? "" : " disabled"}>${html(allVisibleExpanded ? labels.collapseAll : labels.expandAll)}</button>` : ""}`;
 }
 

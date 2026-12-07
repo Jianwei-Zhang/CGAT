@@ -49,9 +49,57 @@ function normalizeDataset(value) {
   return name === "-" ? "" : name;
 }
 
-export function createContigColorResolver({ primaryDatasetName = "", primaryCtgs = [], supportCtgs = [] } = {}) {
+function normalizePositiveDatasetId(value) {
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+// Keep the classic two-tone palette bound to the dataset object rather than track
+// position: the project's primary dataset (DS1) always stays blue ("primary"),
+// while all non-primary datasets stay warm beige ("companion"), everywhere.
+export function resolveDatasetColorRole({
+  datasetId = null,
+  datasetName = "",
+  projectPrimaryDatasetId = null,
+  projectPrimaryDatasetName = "",
+  role = "",
+} = {}) {
+  const normalizedRole = String(role || "").trim().toLowerCase();
+  if (normalizedRole === "ref") return "ref";
+  const dsId = normalizePositiveDatasetId(datasetId);
+  const primaryId = normalizePositiveDatasetId(projectPrimaryDatasetId);
+  if (dsId !== null && primaryId !== null) {
+    return dsId === primaryId ? "primary" : "companion";
+  }
+  const dsName = normalizeDataset(datasetName);
+  const primaryName = normalizeDataset(projectPrimaryDatasetName);
+  if (dsName && primaryName) {
+    return dsName === primaryName ? "primary" : "companion";
+  }
+  return normalizedRole === "support" || normalizedRole === "companion" ? "companion" : "primary";
+}
+
+export function createContigColorResolver({
+  primaryDatasetId = null,
+  primaryDatasetName = "",
+  primaryCtgs = [],
+  supportCtgs = [],
+  supportMirroredCtgs = [],
+  sourceCtgs = [],
+} = {}) {
+  const normalizedPrimaryId = normalizePositiveDatasetId(primaryDatasetId);
   const primaryDataset = normalizeDataset(primaryDatasetName);
   const rolesById = new Map();
+  const datasetIdByCtgId = new Map();
+  for (const list of [sourceCtgs, supportMirroredCtgs, supportCtgs, primaryCtgs]) {
+    for (const ctg of Array.isArray(list) ? list : []) {
+      const ctgId = Number(ctg?.assemblyCtgId);
+      const dsId = normalizePositiveDatasetId(ctg?.datasetId);
+      if (Number.isSafeInteger(ctgId) && ctgId > 0 && dsId !== null && !datasetIdByCtgId.has(ctgId)) {
+        datasetIdByCtgId.set(ctgId, dsId);
+      }
+    }
+  }
   for (const [role, ctgs] of [["companion", supportCtgs], ["primary", primaryCtgs]]) {
     for (const ctg of Array.isArray(ctgs) ? ctgs : []) {
       const id = Number(ctg?.assemblyCtgId);
@@ -60,6 +108,18 @@ export function createContigColorResolver({ primaryDatasetName = "", primaryCtgs
   }
   return (segment) => {
     if (isFinalPathRefSegment(segment)) return "ref";
+    if (normalizedPrimaryId !== null) {
+      const directDatasetId = normalizePositiveDatasetId(segment?.datasetId ?? segment?.source?.datasetId);
+      if (directDatasetId !== null) {
+        return directDatasetId === normalizedPrimaryId ? "primary" : "companion";
+      }
+      for (const id of [segment?.splitFragmentCtgId, segment?.assemblyCtgId]) {
+        const ctgDatasetId = datasetIdByCtgId.get(Number(id));
+        if (ctgDatasetId !== undefined) {
+          return ctgDatasetId === normalizedPrimaryId ? "primary" : "companion";
+        }
+      }
+    }
     // Actual track membership wins for derived ctgs assigned to the primary lane.
     // Split/cross-chr copies keep their own IDs; never infer identity from a label.
     for (const id of [segment?.splitFragmentCtgId, segment?.assemblyCtgId]) {

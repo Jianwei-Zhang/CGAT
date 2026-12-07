@@ -63,6 +63,7 @@ export function createSegmentMarkerProjector(ctgs = []) {
   };
 }
 
+export const DEFAULT_END_MARKER_MIN_WIDTH_PX = 6;
 export const markerFields = { tel: "showTelomeres", cen: "showCentromeres" };
 export const markerColors = { tel: "#b33f4a", cen: "#0f766e" };
 export function markerVisibilityAttrs(prefs) {
@@ -70,13 +71,25 @@ export function markerVisibilityAttrs(prefs) {
 }
 export function markerCheckboxes(prefs, labels, escape) {
   return Object.entries(markerFields).map(([kind, field]) => {
-    const label = kind === "tel" ? labels?.telomereMarkers || "Tel" : labels?.centromereMarkers || "Cen";
-    return `<label><input type="checkbox" data-track-marker-visibility="${field}" ${prefs?.[field] !== false ? "checked" : ""}>${escape(label)}</label>`;
+    const fullLabel = kind === "tel" ? labels?.telomereMarkers || "Tel" : labels?.centromereMarkers || "Cen";
+    const shortLabel = kind === "tel" ? "Tel" : "Cen";
+    const checked = prefs?.[field] !== false;
+    return `<label class="end-marker-pill is-${kind}${checked ? " is-active" : ""}" data-end-marker-kind="${kind}" data-app-tooltip="${escape(fullLabel)}" aria-label="${escape(fullLabel)}"><input type="checkbox" class="end-marker-pill-input" data-track-marker-visibility="${field}" ${checked ? "checked" : ""}><span class="end-marker-pill-dot" aria-hidden="true"></span><span class="end-marker-pill-text">${shortLabel}</span></label>`;
   }).join("");
 }
 
-// Minimum ink width is bounded by the containing bar (even for one-base parts).
-export function markerBarRect(mark, length, rect, minWidth = 2) {
+export function renderPreviewMarkerToggleButtons(prefs, labels, escape) {
+  return Object.entries(markerFields).map(([kind, field]) => {
+    const fullLabel = kind === "tel" ? labels?.telomereMarkers || "Tel" : labels?.centromereMarkers || "Cen";
+    const shortLabel = kind === "tel" ? "Tel" : "Cen";
+    const active = prefs?.[field] !== false;
+    return `<button type="button" class="end-marker-pill is-${kind}${active ? " is-active" : ""}" data-end-marker-kind="${kind}" data-preview-marker-toggle="${field}" aria-pressed="${active}" data-app-tooltip="${escape(fullLabel)}" aria-label="${escape(fullLabel)}"><span class="end-marker-pill-dot" aria-hidden="true"></span><span class="end-marker-pill-text">${shortLabel}</span></button>`;
+  }).join("");
+}
+
+// Minimum ink width is bounded by the containing bar (even for one-base parts),
+// matching Main View's inspectable 6px floor across Preview and Final Path.
+export function markerBarRect(mark, length, rect, minWidth = DEFAULT_END_MARKER_MIN_WIDTH_PX) {
   const width = Math.min(rect.width, Math.max(minWidth, (mark.end - mark.start) / length * rect.width));
   const center = (mark.start + mark.end) / (2 * length) * rect.width;
   return { x: rect.x + Math.max(0, Math.min(rect.width - width, center - width / 2)), width };

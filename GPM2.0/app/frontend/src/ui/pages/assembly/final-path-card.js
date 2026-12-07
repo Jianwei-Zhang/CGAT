@@ -1344,7 +1344,7 @@ export function renderFinalPathGraph({
           </rect>
           ${projectMarks(segment).map(mark => {
             const ink = markerBarRect(mark, resolveFinalPathSegmentLengthBp(segment), { x: visualStartX, width: barWidth });
-            return `<rect data-path-mark="${mark.kind}" x="${ink.x.toFixed(2)}" y="${graphMetrics.barY + 1}" width="${ink.width.toFixed(2)}" height="${graphMetrics.barHeight - 2}" fill="${markerColors[mark.kind]}" pointer-events="none"/>`;
+            return `<rect data-path-mark="${mark.kind}" x="${ink.x.toFixed(2)}" y="${graphMetrics.barY + 1}" width="${ink.width.toFixed(2)}" height="${graphMetrics.barHeight - 2}" rx="1.5" ry="1.5" fill="${markerColors[mark.kind]}" fill-opacity="0.92" pointer-events="none"/>`;
           }).join("")}
           ${labelPlacement && !labelPlacement.hidden
             ? `<text class="track-ctg-label${toneClass}${labelPlacement.classSuffix}" x="${labelPlacement.x.toFixed(2)}" y="${labelPlacement.y.toFixed(2)}"${labelPlacement.transformAttr} text-anchor="${labelPlacement.textAnchor}">${escapeHtml(graphLabelText)}</text>`

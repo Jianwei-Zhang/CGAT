@@ -1,4 +1,5 @@
 import { markerCheckboxes } from "./end-marker-projection.js";
+import { resolveDatasetColorRole } from "./contig-colors.js";
 import { renderEndMarkers } from "./end-markers.js";
 import { renderToolbarGroup } from "./toolbar-groups.js";
 import { renderTrackIdentity } from "./track-identity.js";
@@ -434,15 +435,19 @@ function createRenderTracksRenderer(deps = {}) {
       : (compact ? i18n.trackControls.supportTrackLabelCompact : i18n.trackControls.supportTrackLabel);
   }
 
-  function resolveTrackToneClass(role) {
+  function resolveTrackToneClass(role, datasetInfo = null, supportContext = null) {
     const normalizedRole = normalizeTrackRole(role);
-    if (normalizedRole === "support") {
-      return " is-companion";
-    }
     if (normalizedRole === "ref") {
       return " is-ref";
     }
-    return "";
+    const colorRole = resolveDatasetColorRole({
+      datasetId: datasetInfo?.datasetId,
+      datasetName: datasetInfo?.datasetName,
+      projectPrimaryDatasetId: supportContext?.projectPrimaryDatasetId,
+      projectPrimaryDatasetName: supportContext?.projectPrimaryDatasetName,
+      role: normalizedRole,
+    });
+    return colorRole === "companion" ? " is-companion" : "";
   }
 
   function getSubviewState(assembly) {
@@ -603,6 +608,12 @@ function createRenderTracksRenderer(deps = {}) {
   const supportDatasetOptions = getSupportDatasetOptions(state, currentProject);
   const mainTrackDatasetOptions = resolveMainTrackDatasetOptions(state, currentProject, supportDatasetOptions);
   const supportDatasetId = normalizeSupportDatasetId(assembly.supportDatasetId);
+  const projectPrimaryDatasetId = normalizeSupportDatasetId(currentProject?.primaryDatasetId);
+  const projectPrimaryDatasetName = resolveDatasetDisplayLabel(
+    state,
+    projectPrimaryDatasetId,
+    mainTrackDatasetOptions,
+  );
   const primaryTrackDatasetId = resolvePrimaryTrackDatasetId(assembly, currentProject);
   const primaryDatasetName = resolveDatasetDisplayLabel(
     state,
@@ -679,6 +690,8 @@ function createRenderTracksRenderer(deps = {}) {
             hasSupportTrack: supportDatasetId !== null,
             primaryDatasetName,
             primaryTrackDatasetId,
+            projectPrimaryDatasetId,
+            projectPrimaryDatasetName,
             supportDatasetName,
             mainTrackDatasetOptions,
             supportDatasetOptions,
@@ -793,12 +806,18 @@ function createRenderTracksRenderer(deps = {}) {
       primaryCtgs: assembly.chrCtgs || [],
       deletedCtgs: assembly.deletedCtgs,
     });
+    const projectPrimaryDatasetId = normalizeSupportDatasetId(currentProject?.primaryDatasetId);
+    const projectPrimaryDatasetName =
+      allTrackDatasetOptions.find((item) => item.datasetId === projectPrimaryDatasetId)?.label
+      || getDatasetNameById(state.initializer?.datasets || [], projectPrimaryDatasetId);
     const supportContext = {
       supportDatasetId,
       supportDatasetOptions: allTrackDatasetOptions,
       supportDatasetName: selectedSupportDataset?.label || "",
       primaryDatasetId: primaryTrackDatasetId,
       primaryDatasetName,
+      projectPrimaryDatasetId,
+      projectPrimaryDatasetName,
       primaryCtgs: primaryTrackCtgs,
       supportCtgs: supportSubviewCtgs,
       supportMirrorCtgs: normalizeSupportMirroredCtgs(supportMirroredCtgs),
@@ -984,12 +1003,9 @@ function renderAssemblyTrackInlineControls({
     i18n,
   });
   const displayControls = [leadingControls, `
-      <div class="assembly-marker-display">
-        <button type="button" class="button ghost tiny" data-marker-display-toggle aria-expanded="false" aria-controls="assembly-marker-display-menu">${escapeHtml(i18n.trackControls.markerDisplay)}</button>
-        <div id="assembly-marker-display-menu" class="assembly-marker-display-menu" role="group" aria-label="${escapeAttr(i18n.trackControls.markerDisplay)}" hidden>
-          ${markerCheckboxes(trackPrefs, i18n.trackControls, escapeHtml)}
-        </div>
-      </div>`, `
+      <span class="end-marker-controls" role="group" aria-label="${escapeAttr(i18n.trackControls.markerDisplay)}">
+        ${markerCheckboxes(trackPrefs, i18n.trackControls, escapeHtml)}
+      </span>`, `
       <label class="assembly-track-inline-field">
         <span data-app-tooltip="${escapeAttr(topDatasetHint)}">${escapeHtml(topDatasetLabel)}</span>
         ${
@@ -1255,6 +1271,8 @@ function renderAssemblyTracks(args) {
     hasSupportTrack,
     primaryDatasetName,
     primaryTrackDatasetId = null,
+    projectPrimaryDatasetId = null,
+    projectPrimaryDatasetName = "",
     supportDatasetName,
     mainTrackDatasetOptions = [],
     supportDatasetOptions,
@@ -1351,6 +1369,13 @@ function renderAssemblyTracks(args) {
     fallbackTickBp: trackPrefs?.tickBp,
   });
   const visualWindowEnd = visualWindowStart + visualDomainSpanBp;
+  const isCompanionTrackDataset = (datasetId, datasetName, fallbackRole) => resolveDatasetColorRole({
+    datasetId,
+    datasetName,
+    projectPrimaryDatasetId,
+    projectPrimaryDatasetName,
+    role: fallbackRole,
+  }) === "companion";
   const trackRows = [];
   if (hasSupportTrack) {
     trackRows.push({
@@ -1367,7 +1392,7 @@ function renderAssemblyTracks(args) {
       trackModel: model.companion,
       selectable: true,
       emptyMessage: i18n.trackControls.supportTrackEmpty,
-      className: "is-companion",
+      className: isCompanionTrackDataset(supportDatasetId, supportDatasetName, "support") ? "is-companion" : "",
       connectorDirection: "down",
       includeBands: true,
       datasetId: supportDatasetId,
@@ -1403,7 +1428,7 @@ function renderAssemblyTracks(args) {
     trackModel: model.primary,
     selectable: true,
     emptyMessage: hasPrimaryData ? i18n.trackControls.primaryTrackEmpty : i18n.noContigsInChr,
-    className: "",
+    className: isCompanionTrackDataset(primaryTrackDatasetId, primaryDatasetName, "primary") ? "is-companion" : "",
     connectorDirection: "up",
     includeBands: String(activeHitsTrackKey) === "primary",
     datasetId: normalizeSupportDatasetId(primaryTrackDatasetId),
@@ -1419,6 +1444,7 @@ function renderAssemblyTracks(args) {
   trackRows.push(
     ...mirrorRows.map((row) => ({
       ...row,
+      className: `${isCompanionTrackDataset(row.datasetId, row.datasetName, "support") ? "is-companion " : ""}is-mirror-track`,
       alignWithSupport:
         hasSupportTrack
         && normalizedSupportDatasetId !== null
@@ -2761,6 +2787,7 @@ function buildSupportMirrorTrackRows(supportMirroredCtgs, i18n) {
         connectorDirection: "down",
         includeBands: false,
         datasetId,
+        datasetName,
         isMirror: true,
       };
     });

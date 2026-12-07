@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createSegmentMarkerProjector } from "../end-marker-projection.js";
+import { createSegmentMarkerProjector, markerBarRect, markerCheckboxes, renderPreviewMarkerToggleButtons } from "../end-marker-projection.js";
 import { runFinalPathExportStep, buildViewportScopedSvgMarkup } from "../final-path-export-runtime.js";
 import { PDFDocument } from "pdf-lib";
 
@@ -37,4 +37,25 @@ for (const kind of ["png","svg","pdf"]) test(`Final Path ${kind} uses shared pre
   assert.match(markup, /<rect data-path-mark="cen"/);
   assert.doesNotMatch(markup, /<rect data-path-mark="tel"/);
   if (kind === "pdf") assert.equal((await PDFDocument.load(bytes)).getPageCount(),1);
+});
+
+test("markerBarRect enforces a 6px minimum visible width bounded by bar width and unified toggles share pill semantics", () => {
+  const tinyOnWide = markerBarRect({ start: 0, end: 10 }, 10_000_000, { x: 100, width: 400 });
+  assert.equal(tinyOnWide.width, 6);
+  assert.equal(tinyOnWide.x, 100);
+
+  const tinyOnNarrow = markerBarRect({ start: 0, end: 10 }, 10_000_000, { x: 50, width: 4 });
+  assert.equal(tinyOnNarrow.width, 4);
+  assert.equal(tinyOnNarrow.x, 50);
+
+  const escape = (v) => String(v);
+  const labels = { telomereMarkers: "Tel 标记", centromereMarkers: "着丝粒候选区域" };
+  const assemblyMarkup = markerCheckboxes({ showTelomeres: true, showCentromeres: false }, labels, escape);
+  assert.match(assemblyMarkup, /class="end-marker-pill is-tel is-active"[^>]*data-app-tooltip="Tel 标记"/);
+  assert.match(assemblyMarkup, /class="end-marker-pill is-cen"[^>]*data-app-tooltip="着丝粒候选区域"/);
+  assert.match(assemblyMarkup, /end-marker-pill-dot/);
+
+  const previewMarkup = renderPreviewMarkerToggleButtons({ showTelomeres: false, showCentromeres: true }, labels, escape);
+  assert.match(previewMarkup, /class="end-marker-pill is-tel"[^>]*data-preview-marker-toggle="showTelomeres" aria-pressed="false"/);
+  assert.match(previewMarkup, /class="end-marker-pill is-cen is-active"[^>]*data-preview-marker-toggle="showCentromeres" aria-pressed="true"/);
 });
