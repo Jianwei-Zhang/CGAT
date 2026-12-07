@@ -280,6 +280,9 @@ function resolveTrackPrefValue(trackPrefs, field) {
   if (field === "supportDsCtgLen") {
     return trackPrefs.supportDsCtgLen;
   }
+  if (field === "primaryDsCtgLen") {
+    return trackPrefs.primaryDsCtgLen;
+  }
   if (field === "minTickUnitKb") {
     return trackPrefs.minTickUnitKb;
   }
@@ -396,6 +399,7 @@ export function bindAssemblyPage(host, store, deps, options = {}) {
   const isFullPageBinding = bindingScope === "all";
   const {
     appendFinalPathRow,
+    applyPrimaryTrackDatasetSelection = async () => false,
     applySupportDatasetSelection,
     cancelSubviewPairwiseEvidence,
     bindAssemblyActionFeedbackDismiss,
@@ -530,8 +534,10 @@ export function bindAssemblyPage(host, store, deps, options = {}) {
   );
   const memberSelect = queryHost("#member-select");
   const supportDatasetSelect = queryHost("#assembly-support-dataset-id");
+  const primaryDatasetSelect = queryHost("#assembly-primary-dataset-id");
   const trackMinTickUnitKbInput = queryHost("#assembly-track-min-tick-unit-kb");
   const trackSupportDsCtgLenInput = queryHost("#assembly-track-support-ds-ctg-len");
+  const trackPrimaryDsCtgLenInput = queryHost("#assembly-track-primary-ds-ctg-len");
   const trackMaxTickCountInput = queryHost("#assembly-track-max-tick-count");
   const trackAlignmentLengthInput = queryHost("#assembly-track-alignment-length");
   const trackIdentityInput = queryHost("#assembly-track-identity-pct");
@@ -1402,7 +1408,7 @@ export function bindAssemblyPage(host, store, deps, options = {}) {
           })
           : current.finalPathTrackScrollState,
       trackSelectedCtgIds:
-        viewKey === "trackView" && field === "supportDsCtgLen"
+        viewKey === "trackView" && (field === "supportDsCtgLen" || field === "primaryDsCtgLen")
           ? []
           : current.trackSelectedCtgIds,
     };
@@ -1460,6 +1466,7 @@ export function bindAssemblyPage(host, store, deps, options = {}) {
 
   const flushPendingMainTrackInputs = () => {
     commitTrackComboInput("supportDsCtgLen", trackSupportDsCtgLenInput, "trackView");
+    commitTrackComboInput("primaryDsCtgLen", trackPrimaryDsCtgLenInput, "trackView");
     commitTrackComboInput("minTickUnitKb", trackMinTickUnitKbInput, "trackView");
     commitTrackComboInput("maxTickCount", trackMaxTickCountInput, "trackView");
     commitTrackComboInput("alignmentLength", trackAlignmentLengthInput, "trackView");
@@ -1496,6 +1503,7 @@ export function bindAssemblyPage(host, store, deps, options = {}) {
   };
 
   bindTrackNumberInput("supportDsCtgLen", trackSupportDsCtgLenInput, "trackView");
+  bindTrackNumberInput("primaryDsCtgLen", trackPrimaryDsCtgLenInput, "trackView");
   bindTrackNumberInput("minTickUnitKb", trackMinTickUnitKbInput, "trackView");
   bindTrackNumberInput("maxTickCount", trackMaxTickCountInput, "trackView");
   bindTrackNumberInput("alignmentLength", trackAlignmentLengthInput, "trackView");
@@ -1513,6 +1521,14 @@ export function bindAssemblyPage(host, store, deps, options = {}) {
   });
   supportDatasetSelect?.addEventListener("change", async () => {
     await applySupportDatasetSelection(host, store, supportDatasetSelect.value);
+  });
+  bindSupportDatasetPicker({
+    select: primaryDatasetSelect,
+    setOpen: setTrackComboOpenState,
+    closeOthers: combo => closeTrackComboMenus(host, combo),
+  });
+  primaryDatasetSelect?.addEventListener("change", async () => {
+    await applyPrimaryTrackDatasetSelection(host, store, primaryDatasetSelect.value);
   });
 
   bindCtgActions(host, store);

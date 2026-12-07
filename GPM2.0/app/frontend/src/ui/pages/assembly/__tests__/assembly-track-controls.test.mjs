@@ -39,15 +39,18 @@ test("assembly main view renders v1-style collapsible menus with selectable pres
   assert.doesNotMatch(html, /id="assembly-export-chr-ctg-pmolecule-button"/);
   assert.doesNotMatch(html, /id="assembly-export-agp-button"/);
   assert.doesNotMatch(html, /Controls \/ 控件/);
-  assert.match(html, /辅助长度 \(bp\)/);
+  assert.match(html, /上轨长度 \(bp\)/);
+  assert.match(html, /下轨长度 \(bp\)/);
   assert.doesNotMatch(html, /刻度间隔 \(kb\)/);
   assert.doesNotMatch(html, /view-display-settings/);
   assert.doesNotMatch(html, /data-view-tick-control|data-view-tick-interval/);
   assert.doesNotMatch(html, /data-track-combo-field="(?:minTickUnitKb|maxTickCount)"/);
-  assert.ok(html.indexOf("辅助长度 ") < html.indexOf("比对长度 (bp)"));
+  assert.ok(html.indexOf("上轨长度 ") < html.indexOf("下轨长度 "));
+  assert.ok(html.indexOf("下轨长度 ") < html.indexOf("比对长度 (bp)"));
   assert.match(html, /比对长度 \(bp\)/);
   assert.match(html, /一致性 \(%\)/);
-  assert.ok(html.indexOf("辅助数据集") < html.indexOf("辅助长度 "));
+  assert.ok(html.indexOf("上轨数据集") < html.indexOf("下轨数据集"));
+  assert.ok(html.indexOf("下轨数据集") < html.indexOf("上轨长度 "));
   assert.ok(html.indexOf("比对长度 (bp)") < html.indexOf("一致性 (%)"));
 
   assert.match(
@@ -56,11 +59,23 @@ test("assembly main view renders v1-style collapsible menus with selectable pres
   );
   assert.match(
     html,
+    /<div class="assembly-track-combo" data-track-combo-field="primaryDsCtgLen">/,
+  );
+  assert.match(
+    html,
     /<input\s+id="assembly-track-support-ds-ctg-len"\s+class="assembly-track-combo-input"\s+type="text"\s+inputmode="numeric"\s+pattern="\[0-9\]\*"\s+value="0"\s+autocomplete="off"[^>]*>/,
   );
   assert.match(
     html,
-    /<button type="button" class="assembly-track-combo-toggle" data-track-combo-toggle aria-label="打开辅助长度 \(bp\)候选值" aria-expanded="false" aria-controls="assembly-track-support-ds-ctg-len-menu">/,
+    /<input\s+id="assembly-track-primary-ds-ctg-len"\s+class="assembly-track-combo-input"\s+type="text"\s+inputmode="numeric"\s+pattern="\[0-9\]\*"\s+value="0"\s+autocomplete="off"[^>]*>/,
+  );
+  assert.match(
+    html,
+    /<button type="button" class="assembly-track-combo-toggle" data-track-combo-toggle aria-label="打开上轨长度 \(bp\)候选值" aria-expanded="false" aria-controls="assembly-track-support-ds-ctg-len-menu">/,
+  );
+  assert.match(
+    html,
+    /<button type="button" class="assembly-track-combo-toggle" data-track-combo-toggle aria-label="打开下轨长度 \(bp\)候选值" aria-expanded="false" aria-controls="assembly-track-primary-ds-ctg-len-menu">/,
   );
   assert.match(html, /<div id="assembly-track-support-ds-ctg-len-menu" class="assembly-track-combo-menu is-hidden" role="listbox">/);
   assert.match(html, /data-track-combo-value="0"/);
@@ -107,18 +122,22 @@ test("assembly main view renders v1-style collapsible menus with selectable pres
   assert.doesNotMatch(html, /<datalist id="assembly-track-support-ds-ctg-len-options">/);
 });
 
-test("auxiliary length presets and positive input values use the theme danger color only in this control", () => {
+test("top and bottom track length presets and positive input values use the theme danger color only in those controls", () => {
   for (const value of [0, 1, 1000, 12345]) {
-    const html = renderAssemblyPage(createState({ assembly: { trackView: { supportDsCtgLen: value } } }));
-    const input = html.match(/<input\s+id="assembly-track-support-ds-ctg-len"[^>]*>/)[0];
-    assert.ok(input.includes(`value="${value}"`));
-    assert.ok(input.includes(`data-track-nonzero="${value > 0}"`));
+    const html = renderAssemblyPage(createState({
+      assembly: { trackView: { supportDsCtgLen: value, primaryDsCtgLen: value } },
+    }));
+    for (const id of ["assembly-track-support-ds-ctg-len", "assembly-track-primary-ds-ctg-len"]) {
+      const input = html.match(new RegExp(`<input\\s+id="${id}"[^>]*>`))[0];
+      assert.ok(input.includes(`value="${value}"`));
+      assert.ok(input.includes(`data-track-nonzero="${value > 0}"`));
+    }
     for (const id of ["assembly-track-alignment-length", "assembly-track-identity-pct"]) {
       assert.doesNotMatch(html.match(new RegExp(`<input\\s+id="${id}"[^>]*>`))[0], /data-track-nonzero/);
     }
   }
   const css = readStylesheetTree(new URL("../../../../styles/components.css", import.meta.url), "utf8");
-  assert.match(css, /\.assembly-track-combo\[data-track-combo-field="supportDsCtgLen"\] \.assembly-track-combo-input\[data-track-nonzero="true"\],\s*\.assembly-track-combo\[data-track-combo-field="supportDsCtgLen"\] \.assembly-track-combo-option:not\(\[data-track-combo-value="0"\]\)\s*\{\s*color: var\(--danger, #b91c1c\);/);
+  assert.match(css, /\.assembly-track-combo\[data-track-combo-field="supportDsCtgLen"\] \.assembly-track-combo-input\[data-track-nonzero="true"\],\s*\.assembly-track-combo\[data-track-combo-field="supportDsCtgLen"\] \.assembly-track-combo-option:not\(\[data-track-combo-value="0"\]\),\s*\.assembly-track-combo\[data-track-combo-field="primaryDsCtgLen"\] \.assembly-track-combo-input\[data-track-nonzero="true"\],\s*\.assembly-track-combo\[data-track-combo-field="primaryDsCtgLen"\] \.assembly-track-combo-option:not\(\[data-track-combo-value="0"\]\)\s*\{\s*color: var\(--danger, #b91c1c\);/);
 });
 
 test("main and local parameter explanations belong to label text, not input containers, in both languages", () => {
@@ -135,19 +154,19 @@ test("main and local parameter explanations belong to label text, not input cont
       },
     } });
     const html = renderAssemblyPage({ ...state, locale });
-    for (const key of ["supportDatasetHint", "supportDatasetLengthHint", "alignmentLengthHint", "identityHint"]) {
+    for (const key of ["topTrackDatasetHint", "bottomTrackDatasetHint", "topTrackLengthHint", "bottomTrackLengthHint", "alignmentLengthHint", "identityHint"]) {
       assert.ok(labels[key]?.length > 0, key);
-      const marker = key === "supportDatasetLengthHint"
+      const marker = key === "topTrackLengthHint" || key === "bottomTrackLengthHint"
         ? `<span class="assembly-support-ds-len-label" data-app-tooltip="${labels[key]}">`
         : `<span data-app-tooltip="${labels[key]}">`;
       assert.equal(html.split(marker).length - 1, key === "alignmentLengthHint" || key === "identityHint" ? 2 : 1, key);
     }
     assert.doesNotMatch(html, /<label class="assembly-track-inline-field"[^>]*data-app-tooltip/);
-    const inputs = [...html.matchAll(/<input\s+id="(?:assembly|subview)-track-(?:support-ds-ctg-len|alignment-length|identity-pct)"[^>]*>/g)];
-    assert.equal(inputs.length, 5);
+    const inputs = [...html.matchAll(/<input\s+id="(?:assembly|subview)-track-(?:support-ds-ctg-len|primary-ds-ctg-len|alignment-length|identity-pct)"[^>]*>/g)];
+    assert.equal(inputs.length, 6);
     for (const [input] of inputs) assert.doesNotMatch(input, /data-app-tooltip|\stitle=/);
     const combos = [...html.matchAll(/<div class="assembly-track-combo"[^>]*>[\s\S]*?<\/div>/g)];
-    assert.equal(combos.length, 5);
+    assert.equal(combos.length, 6);
     for (const [combo] of combos) assert.doesNotMatch(combo, /data-app-tooltip|\stitle=/);
     assert.ok(html.includes(`data-app-tooltip="${labels.supportDatasetLengthRulesSettings}"`));
     assert.doesNotMatch(html, /辅助组装 Contig 长度/);
@@ -167,7 +186,7 @@ test("advanced auxiliary length summary is tooltip-free while retaining accessib
     const input = html.match(/<input\s+id="assembly-track-support-ds-ctg-len"[^>]*>/)[0];
     assert.match(input, /readonly/);
     assert.doesNotMatch(input, /data-app-tooltip|\stitle=/);
-    assert.ok(input.includes(`aria-label="${labels.supportDatasetLengthBp}"`));
+    assert.ok(input.includes(`aria-label="${labels.topTrackLengthBp}"`));
     assert.ok(input.includes(`aria-description="${labels.supportDatasetLengthAdvancedTitle.replace("{count}", "2")}"`));
     assert.ok(html.includes(`data-app-tooltip="${labels.supportDatasetLengthRulesSettings}"`));
   }
@@ -1424,8 +1443,10 @@ test("support dataset selection persists project-scoped main track view state", 
         alignmentLength: 10000,
         minIdentityPct: 95,
       },
+      supportDsCtgLenRulesByChr: {},
       supportMirroredCtgs: [],
       hiddenPrimaryCtgIds: [],
+      hiddenPrimaryCtgIdsByChr: {},
       trackDragOffsets: [],
       subviewTrackDragOffsets: [],
       subviewAnchorStateByKey: {},
@@ -1436,25 +1457,30 @@ test("support dataset selection persists project-scoped main track view state", 
       membersCardCollapsed: true,
       finalPathViewMode: "graph",
       finalPathByChr: store.getState().assembly.finalPathByChr,
+      degapProjectState: {},
     },
   ]);
 });
 
 
-test("four dataset Assembly renders all three support options, even without placed support contigs", () => {
+test("four dataset Assembly renders all four project datasets on both top and bottom track menus", () => {
   const html = renderAssemblyPage(createState({
     initializer: {existingProjects:[{projectId:7, primaryDatasetId:11, supportDatasetIds:[22,33,44]}],
       datasets:[11,22,33,44].map(datasetId=>({datasetId,name:datasetId === 22 ? "nextdenovo_with_a_very_long_name" : `ds-${datasetId}`}))},
-    assembly: {supportDatasetId:22, supportChrCtgs:[]},
+    assembly: {supportDatasetId:22, primaryTrackDatasetId:33, supportChrCtgs:[]},
   }));
   const options = html.match(/<select[^>]*id="assembly-support-dataset-id"[^>]*>([\s\S]*?)<\/select>/)?.[1];
-  assert.ok(options, "support dataset select is rendered");
-  assert.deepEqual([...options.matchAll(/<option value="(\d+)"/g)].map(match=>Number(match[1])), [22,33,44]);
+  assert.ok(options, "top track dataset select is rendered");
+  assert.deepEqual([...options.matchAll(/<option value="(\d+)"/g)].map(match=>Number(match[1])), [11,22,33,44]);
+  const primaryOptions = html.match(/<select[^>]*id="assembly-primary-dataset-id"[^>]*>([\s\S]*?)<\/select>/)?.[1];
+  assert.ok(primaryOptions, "bottom track dataset select is rendered");
+  assert.deepEqual([...primaryOptions.matchAll(/<option value="(\d+)"/g)].map(match=>Number(match[1])), [11,22,33,44]);
+  assert.match(primaryOptions, /<option value="33" selected>/);
   assert.match(html, /<select[^>]*id="assembly-support-dataset-id"[^>]*hidden/);
   assert.match(html, /id="assembly-support-dataset-id-toggle"[^>]*aria-haspopup="listbox"[^>]*aria-expanded="false"[^>]*aria-controls="assembly-support-dataset-id-menu"/);
   const menu = html.match(/<div id="assembly-support-dataset-id-menu" class="assembly-track-combo-menu is-hidden"[^>]*>([\s\S]*?)<\/div>/)?.[1];
-  assert.ok(menu, "support datasets use the same menu class as numeric presets");
-  assert.deepEqual([...menu.matchAll(/data-support-dataset-option="(\d+)"/g)].map(match => Number(match[1])), [22,33,44]);
+  assert.ok(menu, "top track datasets use the same menu class as numeric presets");
+  assert.deepEqual([...menu.matchAll(/data-support-dataset-option="(\d+)"/g)].map(match => Number(match[1])), [11,22,33,44]);
   assert.match(menu, /class="assembly-track-combo-option is-active" data-support-dataset-option="22" role="option" aria-selected="true"/);
   assert.match(menu, /class="assembly-track-combo-option" data-support-dataset-option="33"/);
   const css = readStylesheetTree(new URL("../../../../styles/components.css", import.meta.url), "utf8");
@@ -1491,4 +1517,57 @@ test("overlapping Main and Local contigs keep opaque outlines and translucent fi
   const css = readStylesheetTree(new URL("../../../../styles/components.css", import.meta.url));
   assert.match(css, /\.assembly-track-svg:not\(\.assembly-final-path-svg\) \.track-ctg,[\s\S]*?fill-opacity: 0\.68;/);
   assert.doesNotMatch(css, /\.track-ctg\s*\{[^}]*[^-]opacity:/);
+});
+
+test("top and bottom length filters act independently on each track and never filter mirror tracks", () => {
+  const html = renderAssemblyPage(createState({
+    initializer: {
+      datasets: [
+        { datasetId: 11, name: "hifiasm", label: "hifiasm" },
+        { datasetId: 22, name: "flye", label: "flye" },
+        { datasetId: 33, name: "canu", label: "canu" },
+      ],
+      existingProjects: [{ projectId: 7, primaryDatasetId: 11, supportDatasetIds: [22, 33] }],
+    },
+    assembly: {
+      supportDatasetId: 11,
+      primaryTrackDatasetId: 33,
+      trackView: {
+        supportDsCtgLen: 20000,
+        primaryDsCtgLen: 15000,
+        primaryTrackDatasetId: 33,
+      },
+      supportChrCtgs: [
+        { assemblyCtgId: 101, name: "top_short", totalLength: 10000, anchorStart: 100, hits: [] },
+        { assemblyCtgId: 102, name: "top_long", totalLength: 25000, anchorStart: 1000, hits: [] },
+      ],
+      chrCtgs: [
+        { assemblyCtgId: 201, name: "bottom_short", totalLength: 12000, anchorStart: 100, hits: [] },
+        { assemblyCtgId: 202, name: "bottom_long", totalLength: 18000, anchorStart: 1000, hits: [] },
+      ],
+      supportMirroredCtgs: [
+        {
+          datasetId: 22,
+          datasetName: "flye",
+          chrName: "Chr01",
+          assemblyCtgId: 301,
+          name: "mirror_short",
+          totalLength: 3000,
+          lengthBp: 3000,
+          startBp: 1,
+          endBp: 3000,
+          anchorStart: 500,
+          hits: [],
+        },
+      ],
+    },
+  }));
+
+  assert.doesNotMatch(html, /data-track-contig-id="101"/);
+  assert.match(html, /data-track-contig-id="102"[^>]*data-track-role="support"/);
+  assert.doesNotMatch(html, /data-track-contig-id="201"/);
+  assert.match(html, /data-track-contig-id="202"[^>]*data-track-role="primary"[^>]*data-track-dataset-id="33"/);
+  assert.match(html, /data-track-contig-id="301"[^>]*data-track-role="support"[^>]*data-track-is-mirror="1"/);
+  assert.match(html, /辅助数据集轨道（hifiasm）/);
+  assert.match(html, /主数据集轨道（canu）/);
 });

@@ -108,7 +108,7 @@ export function invalidateAssemblyDomCache(state) {
 
 function assemblyDomIdentity(state) {
   const a = state?.assembly || {};
-  return [a.selectedChrName, a.supportDatasetId, a.loading, a.sourceEditingReloadRequired,
+  return [a.selectedChrName, a.supportDatasetId, a.primaryTrackDatasetId, a.loading, a.sourceEditingReloadRequired,
     a.chrCtgs, a.supportChrCtgs, a.refTrackMembers, a.phasedChrTracks, a.deletedCtgs,
     a.trackView, a.trackDragOffsets, a.selectedCtgId, a.trackSelectedCtgIds,
     a.hiddenPrimaryCtgIds, a.finalPathByChr, a.finalPathViewMode]

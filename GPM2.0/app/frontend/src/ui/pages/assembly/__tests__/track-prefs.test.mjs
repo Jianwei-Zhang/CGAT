@@ -10,12 +10,12 @@ import {
 } from "../track-prefs.js";
 
 test("manual track inputs accept only safe decimal integers within the field range", () => {
-  for (const field of ["minTickUnitKb", "maxTickCount", "alignmentLength", "supportDsCtgLen", "minIdentityPct"]) {
+  for (const field of ["minTickUnitKb", "maxTickCount", "alignmentLength", "supportDsCtgLen", "primaryDsCtgLen", "minIdentityPct"]) {
     for (const invalid of ["", " ", " 1", "1 ", "-1", "+1", "1.5", "1e2", "0x10", "12bp", "１２", "9007199254740992"]) {
       assert.equal(normalizeTrackPrefInputValue(field, invalid), null, `${field}: ${invalid}`);
     }
     assert.equal(normalizeTrackPrefInputValue(field, "0012"), 12);
-    assert.equal(normalizeTrackPrefInputValue(field, "0"), ["supportDsCtgLen", "minIdentityPct"].includes(field) ? 0 : null);
+    assert.equal(normalizeTrackPrefInputValue(field, "0"), ["supportDsCtgLen", "primaryDsCtgLen", "minIdentityPct"].includes(field) ? 0 : null);
   }
   assert.equal(normalizeTrackPrefInputValue("minIdentityPct", "100"), 100);
   assert.equal(normalizeTrackPrefInputValue("minIdentityPct", "101"), null);
@@ -31,6 +31,8 @@ test("resolveTrackPrefs returns v1 discrete defaults", () => {
     showCentromeres: true,
     supportDsCtgLen: 0,
     supportDsCtgLenBp: 0,
+    primaryDsCtgLen: 0,
+    primaryDsCtgLenBp: 0,
     minTickUnitKb: 10000,
     minTickKb: 10000,
     maxTickCount: 10,
@@ -63,6 +65,8 @@ test("resolveTrackPrefs keeps positive integers for new v1 track fields", () => 
     {
       supportDsCtgLen: 0,
       supportDsCtgLenBp: 0,
+      primaryDsCtgLen: 0,
+      primaryDsCtgLenBp: 0,
       minTickUnitKb: 10000,
       minTickKb: 10000,
       maxTickCount: 10,
@@ -114,6 +118,8 @@ test("resolveTrackPrefs falls back to defaults for invalid and non-positive valu
     {
       supportDsCtgLen: 0,
       supportDsCtgLenBp: 0,
+      primaryDsCtgLen: 0,
+      primaryDsCtgLenBp: 0,
       minTickUnitKb: 10000,
       minTickKb: 10000,
       maxTickCount: 10,
@@ -146,6 +152,11 @@ test("resolveTrackPrefs keeps free non-negative support ds ctg length input with
   assert.equal(resolveTrackPrefs({ supportDsCtgLen: 0 }).supportDsCtgLen, 0);
   assert.equal(resolveTrackPrefs({ supportDsCtgLen: 12345 }).supportDsCtgLen, 12345);
   assert.equal(resolveTrackPrefs({ supportDsCtgLen: -1 }).supportDsCtgLen, 0);
+  assert.equal(resolveTrackPrefs({ primaryDsCtgLen: 0 }).primaryDsCtgLen, 0);
+  assert.equal(resolveTrackPrefs({ primaryDsCtgLen: 23456 }).primaryDsCtgLen, 23456);
+  assert.equal(resolveTrackPrefs({ primaryDsCtgLen: -1 }).primaryDsCtgLen, 0);
+  assert.equal(resolveTrackPrefs({ primaryTrackDatasetId: 33 }).primaryTrackDatasetId, 33);
+  assert.equal(Object.hasOwn(resolveTrackPrefs({}), "primaryTrackDatasetId"), false);
 });
 
 test("resolveTrackPrefs overrides persisted manual tick mode without changing viewport or filters", () => {

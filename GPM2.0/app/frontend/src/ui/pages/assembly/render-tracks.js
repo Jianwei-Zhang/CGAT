@@ -62,6 +62,10 @@ import {
   getSupportDsCtgLenRulesForChr,
   hasAdvancedSupportDsCtgLenRules,
 } from "./support-ds-ctg-len-rules.js";
+import {
+  buildMainTrackDatasetOptions,
+  resolvePrimaryTrackDatasetId,
+} from "./support-dataset-options.js";
 import { renderAssemblyFinalPathCard as renderAssemblyFinalPathCardImpl } from "./render-final-path.js";
 import {
   buildTrackCtgHoverTitle,
@@ -179,6 +183,7 @@ function createRenderTracksRenderer(deps = {}) {
     getCurrentProject,
     getDatasetNameById,
     getMeasuredTrackViewportPx: getMeasuredTrackViewportPxImpl,
+    getMainTrackDatasetOptions = null,
     getSupportDatasetOptions,
     getMainTrackDragPreviewOffset = () => null,
     getSubviewTrackDragPreview = () => null,
@@ -556,16 +561,59 @@ function createRenderTracksRenderer(deps = {}) {
       </article>
     `;
   }
+  function resolveMainTrackDatasetOptions(state, currentProject, supportDatasetOptions = []) {
+    const base = typeof getMainTrackDatasetOptions === "function"
+      ? getMainTrackDatasetOptions(state, currentProject)
+      : buildMainTrackDatasetOptions(currentProject, state.initializer?.datasets || []);
+    const merged = [];
+    const seen = new Set();
+    for (const item of [...(Array.isArray(base) ? base : []), ...(Array.isArray(supportDatasetOptions) ? supportDatasetOptions : [])]) {
+      const datasetId = normalizeSupportDatasetId(item?.datasetId);
+      if (datasetId === null || seen.has(datasetId)) {
+        continue;
+      }
+      seen.add(datasetId);
+      merged.push({
+        datasetId,
+        label: item?.label || getDatasetNameById(state.initializer?.datasets || [], datasetId) || `ds-${datasetId}`,
+      });
+    }
+    return merged;
+  }
+
+  function resolveDatasetDisplayLabel(state, datasetId, options = []) {
+    const normalizedId = normalizeSupportDatasetId(datasetId);
+    if (normalizedId === null) {
+      return "";
+    }
+    const matchedOption = (Array.isArray(options) ? options : []).find(
+      (item) => normalizeSupportDatasetId(item?.datasetId) === normalizedId,
+    );
+    if (matchedOption?.label) {
+      return matchedOption.label;
+    }
+    const matchedDataset = (Array.isArray(state.initializer?.datasets) ? state.initializer.datasets : []).find(
+      (item) => Number(item?.datasetId) === normalizedId,
+    );
+    return matchedDataset?.displayName || getDatasetNameById(state.initializer?.datasets || [], normalizedId) || "";
+  }
+
   const currentProject = getCurrentProject(state);
   const selectedChromosome = getSelectedChromosome(assembly);
   const supportDatasetOptions = getSupportDatasetOptions(state, currentProject);
+  const mainTrackDatasetOptions = resolveMainTrackDatasetOptions(state, currentProject, supportDatasetOptions);
   const supportDatasetId = normalizeSupportDatasetId(assembly.supportDatasetId);
-  const primaryDatasetName = getDatasetNameById(
-    state.initializer?.datasets || [],
-    currentProject?.primaryDatasetId,
+  const primaryTrackDatasetId = resolvePrimaryTrackDatasetId(assembly, currentProject);
+  const primaryDatasetName = resolveDatasetDisplayLabel(
+    state,
+    primaryTrackDatasetId,
+    mainTrackDatasetOptions,
   );
-  const selectedSupportDataset =
-    supportDatasetOptions.find((item) => item.datasetId === supportDatasetId) || null;
+  const supportDatasetName = resolveDatasetDisplayLabel(
+    state,
+    supportDatasetId,
+    mainTrackDatasetOptions,
+  );
   const trackPrefs = resolveTrackPrefs(assembly.trackView);
   const subviewTrackPrefs = resolveTrackPrefs(assembly.subviewTrackView || assembly.trackView);
   // Completed windows own their selection. Main only displays an unfinished draft.
@@ -576,6 +624,7 @@ function createRenderTracksRenderer(deps = {}) {
     ? buildGrtResultPlan(grtResultContext.baselineEntry)
     : null;
   const supportDsCtgLenBp = Math.max(0, normalizeNonNegativeInt(trackPrefs.supportDsCtgLen) ?? 0);
+  const primaryDsCtgLenBp = Math.max(0, normalizeNonNegativeInt(trackPrefs.primaryDsCtgLen) ?? 0);
   const selectedChrName = String(assembly.selectedChrName || "").trim();
   const supportDsCtgLenRules = getSupportDsCtgLenRulesForChr(
     assembly.supportDsCtgLenRulesByChr,
@@ -589,8 +638,13 @@ function createRenderTracksRenderer(deps = {}) {
         chrLength: selectedChromosome?.chrLength,
       })
     : [];
+  const primaryTrackCtgs = filterSupportCtgsBySupportDsCtgLenRules(assembly.chrCtgs || [], {
+    rules: [],
+    defaultSupportDsCtgLen: primaryDsCtgLenBp,
+    chrLength: selectedChromosome?.chrLength,
+  });
   const trackModel = buildDualTrackModel({
-    primaryCtgs: assembly.chrCtgs,
+    primaryCtgs: primaryTrackCtgs,
     companionCtgs: supportTrackCtgs,
     selectedPrimaryCtgId: assembly.selectedCtgId,
     selectedCompanionCtgId: assembly.selectedCtgId,
@@ -601,9 +655,9 @@ function createRenderTracksRenderer(deps = {}) {
     supportMirroredCtgs: assembly.supportMirroredCtgs,
     selectedChrName,
     supportDatasetId,
-    supportDatasetName: selectedSupportDataset?.label || "",
+    supportDatasetName,
     supportModelCtgs: trackModel.companion?.ctgs || [],
-    supportDatasetOptions,
+    supportDatasetOptions: mainTrackDatasetOptions,
   });
   const subviewPanel = options.includeSubview === false
     ? ""
@@ -623,8 +677,10 @@ function createRenderTracksRenderer(deps = {}) {
             mainAnchorKeys: mainActiveAnchorKeys(assembly),
             hasPrimaryData: assembly.chrCtgs.length > 0,
             hasSupportTrack: supportDatasetId !== null,
-            primaryDatasetName: state.initializer?.datasets?.find(item => Number(item.datasetId) === Number(currentProject?.primaryDatasetId))?.displayName || primaryDatasetName,
-            supportDatasetName: selectedSupportDataset?.label || "",
+            primaryDatasetName,
+            primaryTrackDatasetId,
+            supportDatasetName,
+            mainTrackDatasetOptions,
             supportDatasetOptions,
             supportDatasetId,
             hasSupportDatasetOptions: supportDatasetOptions.length > 0,
@@ -669,18 +725,27 @@ function createRenderTracksRenderer(deps = {}) {
     if (restoring) return restoring;
     const currentProject = getCurrentProject(state);
     const supportDatasetOptions = getSupportDatasetOptions(state, currentProject);
+    const mainTrackDatasetOptions = typeof getMainTrackDatasetOptions === "function"
+      ? getMainTrackDatasetOptions(state, currentProject)
+      : buildMainTrackDatasetOptions(currentProject, state.initializer?.datasets || []);
+    const allTrackDatasetOptions = mainTrackDatasetOptions.length
+      ? mainTrackDatasetOptions
+      : supportDatasetOptions;
     const supportDatasetId = normalizeSupportDatasetId(assembly.supportDatasetId);
-    const primaryDatasetName = getDatasetNameById(
-      state.initializer?.datasets || [],
-      currentProject?.primaryDatasetId,
-    );
+    const primaryTrackDatasetId = resolvePrimaryTrackDatasetId(assembly, currentProject);
+    const primaryDatasetName =
+      allTrackDatasetOptions.find((item) => item.datasetId === primaryTrackDatasetId)?.label
+      || getDatasetNameById(state.initializer?.datasets || [], primaryTrackDatasetId);
     const selectedSupportDataset =
-      supportDatasetOptions.find((item) => item.datasetId === supportDatasetId) || null;
+      allTrackDatasetOptions.find((item) => item.datasetId === supportDatasetId)
+      || supportDatasetOptions.find((item) => item.datasetId === supportDatasetId)
+      || null;
     const selectedChromosome = getSelectedChromosome(assembly);
     const trackPrefs = resolveTrackPrefs(assembly.trackView);
     const subviewTrackPrefs = resolveTrackPrefs(assembly.subviewTrackView || assembly.trackView);
     const subview = getSubviewStateImpl(assembly);
     const supportDsCtgLenBp = Math.max(0, normalizeNonNegativeInt(trackPrefs.supportDsCtgLen) ?? 0);
+    const primaryDsCtgLenBp = Math.max(0, normalizeNonNegativeInt(trackPrefs.primaryDsCtgLen) ?? 0);
     const selectedChrName = String(assembly.selectedChrName || "").trim();
     const supportDsCtgLenRules = getSupportDsCtgLenRulesForChr(
       assembly.supportDsCtgLenRulesByChr,
@@ -694,8 +759,13 @@ function createRenderTracksRenderer(deps = {}) {
           chrLength: selectedChromosome?.chrLength,
         })
       : [];
+    const primaryTrackCtgs = filterSupportCtgsBySupportDsCtgLenRules(assembly.chrCtgs || [], {
+      rules: [],
+      defaultSupportDsCtgLen: primaryDsCtgLenBp,
+      chrLength: selectedChromosome?.chrLength,
+    });
     const trackModel = buildDualTrackModel({
-      primaryCtgs: assembly.chrCtgs,
+      primaryCtgs: primaryTrackCtgs,
       companionCtgs: supportTrackCtgs,
       selectedPrimaryCtgId: assembly.selectedCtgId,
       selectedCompanionCtgId: assembly.selectedCtgId,
@@ -708,7 +778,7 @@ function createRenderTracksRenderer(deps = {}) {
       supportDatasetId,
       supportDatasetName: selectedSupportDataset?.label || "",
       supportModelCtgs: trackModel.companion?.ctgs || [],
-      supportDatasetOptions,
+      supportDatasetOptions: allTrackDatasetOptions,
     });
     const supportSubviewCtgs = buildSupportSubviewCtgPool({
       supportChrCtgs: supportTrackCtgs,
@@ -725,11 +795,11 @@ function createRenderTracksRenderer(deps = {}) {
     });
     const supportContext = {
       supportDatasetId,
-      supportDatasetOptions,
+      supportDatasetOptions: allTrackDatasetOptions,
       supportDatasetName: selectedSupportDataset?.label || "",
-      primaryDatasetId: normalizeSupportDatasetId(currentProject?.primaryDatasetId),
+      primaryDatasetId: primaryTrackDatasetId,
       primaryDatasetName,
-      primaryCtgs: assembly.chrCtgs,
+      primaryCtgs: primaryTrackCtgs,
       supportCtgs: supportSubviewCtgs,
       supportMirrorCtgs: normalizeSupportMirroredCtgs(supportMirroredCtgs),
       phasedCtgs: phasedSubviewCtgs,
@@ -738,11 +808,11 @@ function createRenderTracksRenderer(deps = {}) {
         refTrackMembers: assembly.refTrackMembers || [],
         subview,
         supportContext: {
-          primaryDatasetId: normalizeSupportDatasetId(currentProject?.primaryDatasetId),
+          primaryDatasetId: primaryTrackDatasetId,
           supportDatasetId,
           selectedChrName,
           refTrackLabel: i18n.workingAxis ? `${i18n.workingAxis} · ${assembly.selectedChrName}` : resolveReferenceTrackLabel(assembly.selectedChrName),
-          primaryCtgs: assembly.chrCtgs,
+          primaryCtgs: primaryTrackCtgs,
           supportCtgs: supportSubviewCtgs,
           supportMirrorCtgs: normalizeSupportMirroredCtgs(supportMirroredCtgs),
           phasedCtgs: phasedSubviewCtgs,
@@ -830,31 +900,66 @@ function renderAssemblyTrackInlineControls({
   trackPrefs,
   supportDsCtgLenRules = [],
   chrLength = null,
-  supportDatasetOptions,
+  mainTrackDatasetOptions = [],
+  supportDatasetOptions = [],
   supportDatasetId,
+  primaryTrackDatasetId = null,
   selectedChrName,
   mainViewHistory,
   i18n,
   leadingControls = "",
   editingControls = "",
 }) {
-  const supportDatasetSelect = supportDatasetOptions.length
-    ? renderSupportDatasetSelect({
-        options: supportDatasetOptions,
+  const trackDatasetOptions = mainTrackDatasetOptions.length
+    ? mainTrackDatasetOptions
+    : supportDatasetOptions;
+  const topDatasetLabel = i18n.trackControls.topTrackDataset || i18n.trackControls.supportDataset;
+  const topDatasetHint = i18n.trackControls.topTrackDatasetHint || i18n.trackControls.supportDatasetHint;
+  const bottomDatasetLabel = i18n.trackControls.bottomTrackDataset || i18n.trackControls.primaryTrackLabel;
+  const bottomDatasetHint = i18n.trackControls.bottomTrackDatasetHint || topDatasetHint;
+  const topLengthLabel = i18n.trackControls.topTrackLengthBp || i18n.trackControls.supportDatasetLengthBp;
+  const topLengthHint = i18n.trackControls.topTrackLengthHint || i18n.trackControls.supportDatasetLengthHint;
+  const bottomLengthLabel = i18n.trackControls.bottomTrackLengthBp || topLengthLabel;
+  const bottomLengthHint = i18n.trackControls.bottomTrackLengthHint || topLengthHint;
+  const supportDatasetSelect = trackDatasetOptions.length
+    ? renderTrackDatasetSelect({
+        id: "assembly-support-dataset-id",
+        field: "supportDatasetId",
+        options: trackDatasetOptions,
         value: supportDatasetId,
-        label: i18n.trackControls.supportDataset,
+        label: topDatasetLabel,
+        emptyLabel: i18n.trackControls.unselectedTrackOption || i18n.trackControls.unconfigured,
+      })
+    : "";
+  const primaryDatasetSelect = trackDatasetOptions.length
+    ? renderTrackDatasetSelect({
+        id: "assembly-primary-dataset-id",
+        field: "primaryTrackDatasetId",
+        options: trackDatasetOptions,
+        value: primaryTrackDatasetId,
+        label: bottomDatasetLabel,
+        emptyLabel: i18n.trackControls.unselectedTrackOption || i18n.trackControls.unconfigured,
       })
     : "";
   const supportDsCtgLenInput = renderSupportDsCtgLenControl({
     field: "supportDsCtgLen",
     id: "assembly-track-support-ds-ctg-len",
-    label: i18n.trackControls.supportDatasetLengthBp,
-    openOptionLabel: i18n.trackControls.openOptionCandidates.replace("{label}", i18n.trackControls.supportDatasetLengthBp),
+    label: topLengthLabel,
+    openOptionLabel: i18n.trackControls.openOptionCandidates.replace("{label}", topLengthLabel),
     value: trackPrefs.supportDsCtgLen,
     options: SUPPORT_DS_CTG_LEN_BP_OPTIONS,
     supportDsCtgLenRules,
     chrLength,
     i18n,
+  });
+  const primaryDsCtgLenInput = renderTrackNumberInput({
+    field: "primaryDsCtgLen",
+    id: "assembly-track-primary-ds-ctg-len",
+    label: bottomLengthLabel,
+    openOptionLabel: i18n.trackControls.openOptionCandidates.replace("{label}", bottomLengthLabel),
+    value: trackPrefs.primaryDsCtgLen,
+    options: SUPPORT_DS_CTG_LEN_BP_OPTIONS,
+    allowZero: true,
   });
   const alignmentInput = renderTrackNumberInput({
     field: "alignmentLength",
@@ -886,17 +991,29 @@ function renderAssemblyTrackInlineControls({
         </div>
       </div>`, `
       <label class="assembly-track-inline-field">
-        <span data-app-tooltip="${escapeAttr(i18n.trackControls.supportDatasetHint)}">${escapeHtml(i18n.trackControls.supportDataset)}</span>
+        <span data-app-tooltip="${escapeAttr(topDatasetHint)}">${escapeHtml(topDatasetLabel)}</span>
         ${
-          supportDatasetOptions.length
+          trackDatasetOptions.length
             ? supportDatasetSelect
+            : `<span class="muted">${escapeHtml(i18n.trackControls.unconfigured)}</span>`
+        }
+      </label>`, `
+      <label class="assembly-track-inline-field">
+        <span data-app-tooltip="${escapeAttr(bottomDatasetHint)}">${escapeHtml(bottomDatasetLabel)}</span>
+        ${
+          trackDatasetOptions.length
+            ? primaryDatasetSelect
             : `<span class="muted">${escapeHtml(i18n.trackControls.unconfigured)}</span>`
         }
       </label>`];
   const filterControls = [`
       <label class="assembly-track-inline-field">
-        ${renderSupportDsCtgLenLabel(i18n)}
+        <span class="assembly-support-ds-len-label" data-app-tooltip="${escapeAttr(topLengthHint)}">${escapeHtml(topLengthLabel)}</span>
         <div class="assembly-split-field">${supportDsCtgLenInput}${renderSupportDsCtgLenSettingsButton(i18n)}</div>
+      </label>`, `
+      <label class="assembly-track-inline-field">
+        <span class="assembly-support-ds-len-label" data-app-tooltip="${escapeAttr(bottomLengthHint)}">${escapeHtml(bottomLengthLabel)}</span>
+        ${primaryDsCtgLenInput}
       </label>`, renderViewTickControl(trackPrefs, i18n, "trackView"), `
       <label class="assembly-track-inline-field">
         <span data-app-tooltip="${escapeAttr(i18n.trackControls.alignmentLengthHint)}">${escapeHtml(i18n.trackControls.alignmentLengthBp)}</span>
@@ -994,24 +1111,48 @@ function renderCreatePhasedTrackButton({ phasedAssemblyEnabled, phasedTrackCount
   return `<button type="button" class="button ghost tiny" data-create-phased-track="1" ${disabled}>${escapeHtml(label)}</button>`;
 }
 
-function renderSupportDatasetSelect({ options, value, label }) {
-  const id = "assembly-support-dataset-id";
-  const selected = options.find(dataset => dataset.datasetId === value) || options[0];
-  const optionsHtml = options.map(dataset =>
+function renderTrackDatasetSelect({
+  id = "assembly-support-dataset-id",
+  field = "supportDatasetId",
+  options,
+  value,
+  label,
+  emptyLabel = "",
+}) {
+  const normalizedValue = normalizeSupportDatasetId(value);
+  const selected = normalizedValue !== null
+    ? options.find((dataset) => dataset.datasetId === normalizedValue) || null
+    : null;
+  const displayLabel = selected ? selected.label : (emptyLabel || options[0]?.label || "");
+  const emptyOptionHtml = !selected && emptyLabel
+    ? `<option value="" selected>${escapeHtml(emptyLabel)}</option>`
+    : "";
+  const optionsHtml = emptyOptionHtml + options.map((dataset) =>
     `<option value="${dataset.datasetId}" ${dataset === selected ? "selected" : ""}>${escapeHtml(dataset.label)}</option>`,
   ).join("");
-  const menuHtml = options.map(dataset => {
+  const menuHtml = options.map((dataset) => {
     const active = dataset === selected;
     return `<button type="button" class="assembly-track-combo-option${active ? " is-active" : ""}" data-support-dataset-option="${dataset.datasetId}" role="option" aria-selected="${active}" tabindex="-1" data-app-tooltip="${escapeAttr(dataset.label)}" data-app-tooltip-overflow>${escapeHtml(dataset.label)}</button>`;
   }).join("");
+  const emptyLabelAttr = emptyLabel ? ` data-support-dataset-empty-label="${escapeAttr(emptyLabel)}"` : "";
   return `
-    <div class="assembly-track-select-shell assembly-track-combo is-support" data-track-combo-field="supportDatasetId">
-      <button type="button" id="${id}-toggle" class="assembly-track-fixed-select assembly-support-dataset-toggle" data-track-combo-toggle data-support-dataset-label="${escapeAttr(label)}" aria-label="${escapeAttr(`${label}: ${selected.label}`)}" aria-haspopup="listbox" aria-expanded="false" aria-controls="${id}-menu" data-app-tooltip="${escapeAttr(selected.label)}" data-app-tooltip-overflow>${escapeHtml(selected.label)}</button>
+    <div class="assembly-track-select-shell assembly-track-combo is-support" data-track-combo-field="${escapeAttr(field)}">
+      <button type="button" id="${id}-toggle" class="assembly-track-fixed-select assembly-support-dataset-toggle" data-track-combo-toggle data-support-dataset-label="${escapeAttr(label)}"${emptyLabelAttr} aria-label="${escapeAttr(`${label}: ${displayLabel}`)}" aria-haspopup="listbox" aria-expanded="false" aria-controls="${id}-menu" data-app-tooltip="${escapeAttr(displayLabel)}" data-app-tooltip-overflow>${escapeHtml(displayLabel)}</button>
       <select id="${id}" class="assembly-support-dataset-value" hidden aria-hidden="true" tabindex="-1">${optionsHtml}</select>
       <span class="assembly-track-control-marker" aria-hidden="true">▾</span>
       <div id="${id}-menu" class="assembly-track-combo-menu is-hidden" role="listbox" aria-label="${escapeAttr(label)}">${menuHtml}</div>
     </div>
   `;
+}
+
+function renderSupportDatasetSelect({ options, value, label }) {
+  return renderTrackDatasetSelect({
+    id: "assembly-support-dataset-id",
+    field: "supportDatasetId",
+    options,
+    value,
+    label,
+  });
 }
 
 function renderSupportDsCtgLenControl({
@@ -1092,7 +1233,7 @@ function renderTrackNumberInput({ field, id, label, openOptionLabel = "", value,
         pattern="[0-9]*"
         value="${escapeAttr(String(normalized))}"
         autocomplete="off"
-        ${field === "supportDsCtgLen" ? `data-track-nonzero="${normalized > 0}"` : ""}
+        ${field === "supportDsCtgLen" || field === "primaryDsCtgLen" ? `data-track-nonzero="${normalized > 0}"` : ""}
         aria-controls="${escapeAttr(menuId)}"
         aria-expanded="false"
       >
@@ -1113,7 +1254,9 @@ function renderAssemblyTracks(args) {
     hasPrimaryData,
     hasSupportTrack,
     primaryDatasetName,
+    primaryTrackDatasetId = null,
     supportDatasetName,
+    mainTrackDatasetOptions = [],
     supportDatasetOptions,
     supportDatasetId,
     hasSupportDatasetOptions,
@@ -1263,7 +1406,7 @@ function renderAssemblyTracks(args) {
     className: "",
     connectorDirection: "up",
     includeBands: String(activeHitsTrackKey) === "primary",
-    datasetId: null,
+    datasetId: normalizeSupportDatasetId(primaryTrackDatasetId),
   });
   const phasedRows = buildPhasedTrackRows({
     phasedChrTracks,
@@ -2172,8 +2315,10 @@ function renderAssemblyTracks(args) {
     trackPrefs,
     supportDsCtgLenRules,
     chrLength,
+    mainTrackDatasetOptions,
     supportDatasetOptions,
     supportDatasetId,
+    primaryTrackDatasetId,
     selectedChrName,
     mainViewHistory,
     i18n,

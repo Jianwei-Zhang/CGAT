@@ -2592,3 +2592,155 @@ test("loadAssemblyView recovers when subview is null after project switching wit
   assert.deepEqual(store.getState().assembly.chrCtgs.map((ctg) => ctg.assemblyCtgId), [11]);
   assert.deepEqual(store.getState().assembly.degap.manualRefinement.loci, []);
 });
+
+test("top/bottom track dataset selections and filter lengths stay sticky across chr switches and project reloads", async () => {
+  const baseProject = { projectId: 9, primaryDatasetId: 11, supportDatasetIds: [22, 33] };
+  const datasets = [
+    { datasetId: 11, name: "hifiasm" },
+    { datasetId: 22, name: "flye" },
+    { datasetId: 33, name: "canu" },
+  ];
+  const persistedMirrors = [
+    { datasetId: 22, chrName: "Chr01", assemblyCtgId: 501, name: "mirror_short", totalLength: 2000, lengthBp: 2000, startBp: 1, endBp: 2000 },
+  ];
+  const chrReadLog = [];
+  const createDeps = (persistedViewState) => ({
+    buildClearedSubviewState() {
+      return { mode: "2-contig", summary: null, trackPairHiddenCtgs: [], trackPairSelectedCtgs: [] };
+    },
+    buildSubviewTrackPairHiddenCtgKey() { return ""; },
+    buildSubviewTrackPairPoolsFromAssembly() {
+      return { primaryCtgs: [], supportCtgs: [], supportMirrorCtgs: [], phasedCtgs: [], refCtgs: [] };
+    },
+    filterPrimaryTrackSelectionCtgIds(ids) { return Array.isArray(ids) ? ids : []; },
+    filterSubviewTrackDragOffsetsBySummary(values) { return values; },
+    filterSubviewTrackPairHiddenCtgs(values) { return values; },
+    filterSubviewTrackPairSelectionCtgs(values) { return values; },
+    filterTrackDragOffsets(values) { return values; },
+    getCurrentProject(currentState) { return currentState.initializer.existingProjects[0]; },
+    getMainTrackDatasetOptions() { return datasets.map((d) => ({ datasetId: d.datasetId, label: d.name })); },
+    getSupportDatasetOptions() { return datasets.slice(1).map((d) => ({ datasetId: d.datasetId, label: d.name })); },
+    async getProjectAssemblyViewState() { return persistedViewState; },
+    async listChrViewCtgs({ chrName, datasetId }) {
+      chrReadLog.push({ track: "bottom", chrName, datasetId });
+      return { items: [{ assemblyCtgId: datasetId * 10 + 1, name: `ds${datasetId}_${chrName}`, datasetId, totalLength: 50000 }] };
+    },
+    async listProjectChromosomes() {
+      return {
+        referenceGenomeId: 1,
+        unplacedCtgCount: 0,
+        unplacedBp: 0,
+        items: [
+          { chrName: "Chr01", chrOrder: 1, chrLength: 100000 },
+          { chrName: "Chr02", chrOrder: 2, chrLength: 100000 },
+        ],
+      };
+    },
+    async loadDatasetChrCtgs(_ws, _pid, chrName, datasetId) {
+      chrReadLog.push({ track: "top", chrName, datasetId });
+      return [{ assemblyCtgId: datasetId * 100 + 1, name: `top_ds${datasetId}_${chrName}`, datasetId, totalLength: 50000 }];
+    },
+    async loadDeletedCtgsForChr(_ws, _pid, chrName, datasetId) {
+      chrReadLog.push({ track: "deleted", chrName, datasetId });
+      return [];
+    },
+    async loadSideDataForCtg() {
+      return { detail: { members: [] }, candidates: { moveTargetCtgs: [], addSeqCandidates: [] } };
+    },
+    mapAssemblyError({ error }) { return { userMessage: String(error?.message || error) }; },
+    normalizeDeletedCtgRecordIds(ids) { return Array.isArray(ids) ? ids : []; },
+    normalizeSupportDatasetId(value) {
+      const parsed = Number(value);
+      return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : null;
+    },
+    normalizeSupportMirroredCtgs(values) { return Array.isArray(values) ? values : []; },
+    normalizeTrackSelectionCtgIds(ids) { return Array.isArray(ids) ? ids : []; },
+    rerender() {},
+  });
+
+  // 1. Project reloads (e.g. after switching away to another project and returning)
+  // restore top=DS1 (11), bottom=DS3 (33), topLen=30000, bottomLen=40000, and mirrors untouched.
+  let state = {
+    activeRoute: "assembly",
+    session: { workspacePath: "/tmp/ws", projectId: 9, projectName: "p9" },
+    initializer: { datasets, existingProjects: [baseProject] },
+    assembly: {
+      loading: false,
+      selectedChrName: "",
+      chromosomes: [],
+      chrCtgs: [],
+      supportChrCtgs: [],
+      supportDatasetId: null,
+      primaryTrackDatasetId: null,
+      supportMirroredCtgs: [],
+      trackView: { supportDsCtgLen: 0, primaryDsCtgLen: 0 },
+      degap: { jobs: [] },
+    },
+  };
+  const store = {
+    getState() { return state; },
+    setState(patch) { state = { ...state, ...patch }; },
+  };
+  const deps = createDeps({
+    supportDatasetId: 11,
+    trackView: {
+      primaryTrackDatasetId: 33,
+      supportDsCtgLen: 30000,
+      primaryDsCtgLen: 40000,
+    },
+    supportMirroredCtgs: persistedMirrors,
+    finalPathByChr: {},
+  });
+
+  await loadAssemblyView({}, store, { keepCurrentChr: false, keepCurrentCtg: false }, deps);
+  assert.equal(store.getState().assembly.supportDatasetId, 11);
+  assert.equal(store.getState().assembly.primaryTrackDatasetId, 33);
+  assert.equal(store.getState().assembly.trackView.supportDsCtgLen, 30000);
+  assert.equal(store.getState().assembly.trackView.primaryDsCtgLen, 40000);
+  assert.deepEqual(store.getState().assembly.supportMirroredCtgs, persistedMirrors);
+  assert.deepEqual(chrReadLog.slice(0, 3), [
+    { track: "bottom", chrName: "Chr01", datasetId: 33 },
+    { track: "top", chrName: "Chr01", datasetId: 11 },
+    { track: "deleted", chrName: "Chr01", datasetId: 33 },
+  ]);
+
+  // 2. Switch Chr01 -> Chr02, mutate filter lengths on Chr02, then switch back to Chr01.
+  // Restoring Chr01's cached view must NOT revert the updated filter lengths or dataset selections!
+  chrReadLog.length = 0;
+  await selectChromosome({}, store, "Chr02", deps);
+  assert.equal(store.getState().assembly.supportDatasetId, 11);
+  assert.equal(store.getState().assembly.primaryTrackDatasetId, 33);
+  assert.equal(store.getState().assembly.trackView.supportDsCtgLen, 30000);
+  assert.equal(store.getState().assembly.trackView.primaryDsCtgLen, 40000);
+  assert.deepEqual(chrReadLog, [
+    { track: "bottom", chrName: "Chr02", datasetId: 33 },
+    { track: "top", chrName: "Chr02", datasetId: 11 },
+    { track: "deleted", chrName: "Chr02", datasetId: 33 },
+  ]);
+
+  store.setState({
+    assembly: {
+      ...store.getState().assembly,
+      trackView: {
+        ...store.getState().assembly.trackView,
+        supportDsCtgLen: 60000,
+        supportDsCtgLenBp: 60000,
+        primaryDsCtgLen: 70000,
+        primaryDsCtgLenBp: 70000,
+      },
+    },
+  });
+
+  chrReadLog.length = 0;
+  await selectChromosome({}, store, "Chr01", deps);
+  assert.equal(store.getState().assembly.supportDatasetId, 11);
+  assert.equal(store.getState().assembly.primaryTrackDatasetId, 33);
+  assert.equal(store.getState().assembly.trackView.supportDsCtgLen, 60000);
+  assert.equal(store.getState().assembly.trackView.primaryDsCtgLen, 70000);
+  assert.deepEqual(store.getState().assembly.supportMirroredCtgs, persistedMirrors);
+  assert.deepEqual(chrReadLog, [
+    { track: "bottom", chrName: "Chr01", datasetId: 33 },
+    { track: "top", chrName: "Chr01", datasetId: 11 },
+    { track: "deleted", chrName: "Chr01", datasetId: 33 },
+  ]);
+});

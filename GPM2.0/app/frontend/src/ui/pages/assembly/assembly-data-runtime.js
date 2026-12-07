@@ -1,4 +1,5 @@
 import { rememberChromosomeView, restoreChromosomeView } from "./chromosome-view-state.js";
+import { buildMainTrackDatasetOptions, resolvePrimaryTrackDatasetId } from "./support-dataset-options.js";
 import { cancelAssemblyConfirmDialog } from "./confirm-controller.js";
 import { taskScopeKey } from "./subview-task-state.js";
 import { hasDeferredReferenceHits } from "../../../services/workflow/reference-evidence.js";
@@ -420,6 +421,14 @@ export async function loadAssemblyView(host, store, options, deps) {
     const currentProject = deps.getCurrentProject(state);
     const primaryDatasetId = deps.normalizeSupportDatasetId(currentProject?.primaryDatasetId);
     const supportDatasetOptions = deps.getSupportDatasetOptions(state, currentProject);
+    const mainTrackDatasetOptions = typeof deps.getMainTrackDatasetOptions === "function"
+      ? deps.getMainTrackDatasetOptions(state, currentProject)
+      : buildMainTrackDatasetOptions(currentProject, state.initializer?.datasets || []);
+    const mainTrackDatasetIdSet = new Set([
+      ...mainTrackDatasetOptions.map((item) => item.datasetId),
+      ...supportDatasetOptions.map((item) => item.datasetId),
+      ...(primaryDatasetId !== null ? [primaryDatasetId] : []),
+    ]);
     const projectArgs = { workspaceRoot: state.session.workspacePath, projectId: state.session.projectId };
     const [projectAssemblyViewState, rawGrtProjectView, chromosomeResult, refinementScopesResult, manualRefinementResultsResult] = await Promise.all([
       Promise.resolve().then(() => deps.getProjectAssemblyViewState(projectArgs)),
@@ -488,14 +497,32 @@ export async function loadAssemblyView(host, store, options, deps) {
     const persistedFinalPathTrackScrollState = projectAssemblyViewState?.finalPathTrackScrollState
       || state.assembly.finalPathTrackScrollState;
     const currentSupportDatasetId = deps.normalizeSupportDatasetId(state.assembly.supportDatasetId);
-    const supportDatasetId = supportDatasetOptions.some(
-      (item) => item.datasetId === persistedSupportDatasetId,
-    )
+    const supportDatasetId = persistedSupportDatasetId !== null && mainTrackDatasetIdSet.has(persistedSupportDatasetId)
       ? persistedSupportDatasetId
-      : supportDatasetOptions.some((item) => item.datasetId === currentSupportDatasetId)
+      : currentSupportDatasetId !== null && mainTrackDatasetIdSet.has(currentSupportDatasetId)
         ? currentSupportDatasetId
         : supportDatasetOptions[0]?.datasetId || null;
-    const shouldResetSubview = supportDatasetId !== currentSupportDatasetId;
+    const persistedPrimaryTrackDatasetId = deps.normalizeSupportDatasetId(
+      projectAssemblyViewState?.trackView?.primaryTrackDatasetId,
+    );
+    const currentPrimaryTrackDatasetId = deps.normalizeSupportDatasetId(
+      state.assembly.primaryTrackDatasetId ?? state.assembly.trackView?.primaryTrackDatasetId,
+    );
+    const primaryTrackDatasetId =
+      persistedPrimaryTrackDatasetId !== null && mainTrackDatasetIdSet.has(persistedPrimaryTrackDatasetId)
+        ? persistedPrimaryTrackDatasetId
+        : currentPrimaryTrackDatasetId !== null && mainTrackDatasetIdSet.has(currentPrimaryTrackDatasetId)
+          ? currentPrimaryTrackDatasetId
+          : primaryDatasetId ?? mainTrackDatasetOptions[0]?.datasetId ?? null;
+    const resolvedTrackView =
+      primaryTrackDatasetId !== null && persistedTrackView && typeof persistedTrackView === "object"
+        ? (persistedPrimaryTrackDatasetId !== null || primaryTrackDatasetId !== primaryDatasetId
+            ? { ...persistedTrackView, primaryTrackDatasetId }
+            : persistedTrackView)
+        : persistedTrackView;
+    const shouldResetSubview =
+      supportDatasetId !== currentSupportDatasetId
+      || (currentPrimaryTrackDatasetId !== null && primaryTrackDatasetId !== currentPrimaryTrackDatasetId);
     const nextSubview = shouldResetSubview || !state.assembly.subview || typeof state.assembly.subview !== "object"
       ? deps.buildClearedSubviewState(state.assembly)
       : state.assembly.subview;
@@ -507,7 +534,7 @@ export async function loadAssemblyView(host, store, options, deps) {
     );
     const chrArgs = { ...projectArgs, chrName: selectedChrName };
     const primaryPromise = selectedChrName
-      ? Promise.resolve().then(() => deps.listChrViewCtgs({ ...chrArgs, datasetId: primaryDatasetId }))
+      ? Promise.resolve().then(() => deps.listChrViewCtgs({ ...chrArgs, datasetId: primaryTrackDatasetId }))
       : Promise.resolve({ items: [] });
     const [historyResult, chrCtgResult, phasedChrTracks, refTrackMemberResult, supportChrCtgs,
       deletedCtgs, sideData] = await Promise.all([
@@ -526,7 +553,7 @@ export async function loadAssemblyView(host, store, options, deps) {
         : [],
       selectedChrName
         ? Promise.resolve().then(() => deps.loadDeletedCtgsForChr(
-            projectArgs.workspaceRoot, projectArgs.projectId, selectedChrName, primaryDatasetId,
+            projectArgs.workspaceRoot, projectArgs.projectId, selectedChrName, primaryTrackDatasetId,
           ))
         : [],
       primaryPromise.then((result) => !renderResult && isCurrentRequest()
@@ -664,7 +691,8 @@ export async function loadAssemblyView(host, store, options, deps) {
         activeHitsTrackKey,
         refTrackMembers: refTrackMemberResult.items,
         supportDatasetId,
-        trackView: persistedTrackView,
+        primaryTrackDatasetId,
+        trackView: resolvedTrackView,
         supportDsCtgLenRulesByChr: persistedSupportDsCtgLenRulesByChr,
         supportDsCtgLenRulesDialogOpen: false,
         supportChrCtgs: annotatedSupportCtgs,
@@ -844,7 +872,7 @@ export async function selectChromosome(host, store, chrName, deps) {
 
   try {
     const currentProject = deps.getCurrentProject(state);
-    const primaryDatasetId = deps.normalizeSupportDatasetId(currentProject?.primaryDatasetId);
+    const primaryDatasetId = resolvePrimaryTrackDatasetId(state.assembly, currentProject);
     const supportDatasetId = deps.normalizeSupportDatasetId(state.assembly.supportDatasetId);
     const args = {
       workspaceRoot: state.session.workspacePath,

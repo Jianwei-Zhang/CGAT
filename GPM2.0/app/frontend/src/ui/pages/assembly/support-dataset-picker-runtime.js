@@ -3,20 +3,27 @@ const BOUND = Symbol("supportDatasetPickerBound");
 
 // Keep the existing select/change data contract; only the visible popup is custom.
 export function bindSupportDatasetPicker({ select, setOpen, closeOthers }) {
-  const combo = select?.closest?.('[data-track-combo-field="supportDatasetId"]');
+  const combo = select?.closest?.("[data-track-combo-field]");
   const toggle = combo?.querySelector("[data-track-combo-toggle]");
   const options = [...(combo?.querySelectorAll("[data-support-dataset-option]") || [])];
   if (!toggle || !options.length || combo[BOUND]) return;
   combo[BOUND] = true;
   const closeTimer = Symbol("supportDatasetCloseTimer");
   const isOpen = () => combo.classList.contains("is-open");
-  const activeIndex = () => Math.max(0, options.findIndex(option => option.dataset.supportDatasetOption === select.value));
+  const activeIndex = () => {
+    const matched = options.findIndex(option => option.dataset.supportDatasetOption === select.value);
+    return matched >= 0 ? matched : 0;
+  };
   const sync = () => {
-    const selected = options[activeIndex()];
-    toggle.textContent = selected.textContent;
-    toggle.setAttribute("data-app-tooltip", selected.textContent);
+    const matchedIndex = options.findIndex(option => option.dataset.supportDatasetOption === select.value);
+    const selected = matchedIndex >= 0 ? options[matchedIndex] : null;
+    const displayText = selected
+      ? selected.textContent
+      : (toggle.dataset.supportDatasetEmptyLabel || toggle.textContent || "");
+    toggle.textContent = displayText;
+    toggle.setAttribute("data-app-tooltip", displayText);
     toggle.setAttribute("data-app-tooltip-overflow", "");
-    toggle.setAttribute("aria-label", `${toggle.dataset.supportDatasetLabel}: ${selected.textContent}`);
+    toggle.setAttribute("aria-label", `${toggle.dataset.supportDatasetLabel}: ${displayText}`);
     options.forEach(option => {
       const active = option === selected;
       option.classList.toggle("is-active", active);

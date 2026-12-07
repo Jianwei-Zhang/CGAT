@@ -31,7 +31,11 @@ import { prepareSourceOwnedSubviewHistory } from "./assembly/subview-fragment-hi
 import { createSubviewFragmentController, resolveLocalFragmentMenu } from "./assembly/subview-fragment-controller.js";
 import { clearOtherViewSelection } from "./assembly/selection-state.js";
 import { bindAlignmentTooltips } from "./assembly/alignment-tooltip-runtime.js";
-import { buildSupportDatasetOptions } from "./assembly/support-dataset-options.js";
+import {
+  buildMainTrackDatasetOptions,
+  buildSupportDatasetOptions,
+  resolvePrimaryTrackDatasetId,
+} from "./assembly/support-dataset-options.js";
 import { openContigChrAlignments, chrAlignmentCopy, resolveContigChrAlignmentModel } from "./assembly/contig-chr-alignments.js";
 import { normalizeMainViewHistoryStatus } from "./assembly/main-view-history-state.js";
 import { splitCopy, resolveContigUnsplitModel, resolveContigSplitModel, isCurrentContigSplitAnchor } from "./assembly/contig-split-boundary.js";
@@ -364,6 +368,7 @@ const renderTracksDeps = {
   getCurrentProject,
   getDatasetNameById,
   getMeasuredTrackViewportPx: (role) => getMeasuredTrackViewportPx(role),
+  getMainTrackDatasetOptions,
   getSupportDatasetOptions,
   getSubviewTrackDragPreview: (assembly) => {
     const preview = assemblyPageSession.subviewTrackDragPreview;
@@ -622,11 +627,25 @@ const {
   rerenderAssemblyMainTab: (host, store) => rerenderAssemblyMainTab(host, store),
 });
 const {
+  applyPrimaryTrackDatasetSelection,
   applySupportDatasetSelection,
   syncSupportDatasetSelection,
 } = createSupportDatasetController({
   buildClearedSubviewState,
+  getCurrentProject,
+  getMainTrackDatasetOptions,
   getSupportDatasetOptions,
+  loadDeletedCtgsForChr: (workspaceRoot, projectId, chrName, datasetId) =>
+    loadDeletedCtgsForChr(workspaceRoot, projectId, chrName, datasetId),
+  loadPrimaryChrCtgs: async (workspaceRoot, projectId, chrName, datasetId) => {
+    const result = await listChrViewCtgs({
+      workspaceRoot,
+      projectId,
+      chrName,
+      datasetId,
+    });
+    return Array.isArray(result?.items) ? result.items : [];
+  },
   loadSupportChrCtgs: (workspaceRoot, projectId, chrName, datasetId) =>
     loadDatasetChrCtgs(workspaceRoot, projectId, chrName, datasetId),
   persistProjectAssemblyViewState: (args) =>
@@ -1051,6 +1070,7 @@ function createAssemblyPageBindingDeps(options = {}) {
   return {
     appendFinalPathRow,
     createEmptyFinalPathRow,
+    applyPrimaryTrackDatasetSelection,
     applySupportDatasetSelection,
     cancelSubviewPairwiseEvidence,
     bindAssemblyActionFeedbackDismiss: (host, store) => bindAssemblyActionFeedbackDismiss(
@@ -1267,6 +1287,7 @@ const assemblyDataRuntimeDeps = {
   getGrtProjectView,
   getMainViewHistoryStatus,
   getProjectAssemblyViewState: (args) => loadProjectAssemblyViewStateImpl(args),
+  getMainTrackDatasetOptions,
   getSupportDatasetOptions,
   listChrViewCtgs,
   listManualRefinementResults,
@@ -1794,6 +1815,10 @@ function getCurrentProject(state) {
 
 function getSupportDatasetOptions(state, currentProject = getCurrentProject(state)) {
   return buildSupportDatasetOptions(currentProject, state.initializer?.datasets || []);
+}
+
+function getMainTrackDatasetOptions(state, currentProject = getCurrentProject(state)) {
+  return buildMainTrackDatasetOptions(currentProject, state.initializer?.datasets || []);
 }
 
 function getDatasetNameById(datasets, datasetId) {
@@ -2602,11 +2627,23 @@ async function persistProjectAssemblyViewStateFromStoreNow(
         [selectedChrName]: nextEntry,
       };
     })();
+    const persistedPrimaryTrackDatasetId = resolvePrimaryTrackDatasetId(
+      state.assembly,
+      getCurrentProject(state),
+    );
+    const trackViewToPersist = persistedPrimaryTrackDatasetId !== null
+      && state.assembly.primaryTrackDatasetId !== null
+      && state.assembly.primaryTrackDatasetId !== undefined
+      ? {
+          ...(state.assembly.trackView || {}),
+          primaryTrackDatasetId: persistedPrimaryTrackDatasetId,
+        }
+      : state.assembly.trackView;
     await deps.persistProjectAssemblyViewState({
       workspaceRoot: requestedIdentity.workspaceRoot,
       projectId: requestedIdentity.projectId,
       supportDatasetId: normalizeSupportDatasetId(state.assembly.supportDatasetId),
-      trackView: state.assembly.trackView,
+      trackView: trackViewToPersist,
       supportDsCtgLenRulesByChr:
         state.assembly.supportDsCtgLenRulesByChr
         && typeof state.assembly.supportDsCtgLenRulesByChr === "object"

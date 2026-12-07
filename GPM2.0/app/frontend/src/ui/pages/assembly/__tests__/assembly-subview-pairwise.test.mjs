@@ -1163,6 +1163,7 @@ test("enterSubviewFromCandidates inherits main-track filters and starts in full 
     fullRange: true,
     allowSubViewportScale: true,
     supportDsCtgLen: 10000,
+    primaryDsCtgLen: 0,
     minTickUnitKb: 750,
     minTickKb: 750,
     maxTickCount: 18,

@@ -1,4 +1,5 @@
 import { filterPrimaryTrackSelectionCtgIds, normalizeTrackSelectionCtgIds } from "./selection-state.js";
+import { resolvePrimaryTrackDatasetId } from "./support-dataset-options.js";
 import { getSupportDsCtgLenRulesForChr, resolveEffectiveSupportDsCtgLenForCtg } from "./support-ds-ctg-len-rules.js";
 import { hiddenSupportCtgIds } from "./support-visibility-state.js";
 import { resolveTrackCtgDisplayName } from "./track-label-geometry.js";
@@ -6,19 +7,23 @@ import { resolveTrackCtgDisplayName } from "./track-label-geometry.js";
 export function resolveTrackMembersScope(state, context) {
   if (context?.isMirror || !["primary", "support"].includes(context?.trackRole)) return null;
   const project = state.initializer?.existingProjects?.find(item => Number(item.projectId) === Number(state.session?.projectId));
-  const datasetId = Number(context.datasetId || (context.trackRole === "primary" ? project?.primaryDatasetId : state.assembly?.supportDatasetId));
+  const activePrimaryDatasetId = resolvePrimaryTrackDatasetId(state.assembly, project);
+  const datasetId = Number(context.datasetId || (context.trackRole === "primary" ? activePrimaryDatasetId : state.assembly?.supportDatasetId));
   if (!Number.isSafeInteger(datasetId) || datasetId <= 0 || !state.assembly?.selectedChrName) return null;
   if (context.trackRole === "support" && datasetId !== Number(state.assembly.supportDatasetId)) return null;
-  if (context.trackRole === "primary" && datasetId !== Number(project?.primaryDatasetId)) return null;
+  if (context.trackRole === "primary" && datasetId !== Number(activePrimaryDatasetId)) return null;
   return { workspacePath: state.session?.workspacePath, projectId: state.session?.projectId,
     chrName: state.assembly.selectedChrName, datasetId, trackRole: context.trackRole,
     name: state.initializer?.datasets?.find(item => Number(item.datasetId) === datasetId)?.name || `ds-${datasetId}` };
 }
 
 export function matchesTrackMembersScope(state, scope) {
+  const project = state.initializer?.existingProjects?.find(item => Number(item.projectId) === Number(state.session?.projectId));
+  const activePrimaryDatasetId = resolvePrimaryTrackDatasetId(state.assembly, project);
   return state.session?.workspacePath === scope.workspacePath && state.session?.projectId === scope.projectId
     && state.assembly?.selectedChrName === scope.chrName
-    && (scope.trackRole !== "support" || Number(state.assembly.supportDatasetId) === scope.datasetId);
+    && (scope.trackRole !== "support" || Number(state.assembly.supportDatasetId) === scope.datasetId)
+    && (scope.trackRole !== "primary" || Number(activePrimaryDatasetId) === scope.datasetId);
 }
 
 export function trackMemberRows(state, scope, deleted = []) {
@@ -27,10 +32,11 @@ export function trackMemberRows(state, scope, deleted = []) {
   const hidden = support ? hiddenSupportCtgIds(assembly, scope.datasetId) : new Set(assembly.hiddenPrimaryCtgIds || []);
   const chrLength = assembly.chromosomes?.find(chr => chr.chrName === scope.chrName)?.chrLength;
   const rules = getSupportDsCtgLenRulesForChr(assembly.supportDsCtgLenRulesByChr, scope.chrName, { chrLength });
+  const primaryThreshold = Math.max(0, Number(assembly.trackView?.primaryDsCtgLen ?? assembly.trackView?.primaryDsCtgLenBp) || 0);
   return [...(support ? assembly.supportChrCtgs || [] : assembly.chrCtgs || []).map(ctg => {
     const threshold = support ? resolveEffectiveSupportDsCtgLenForCtg(ctg, {
       rules, defaultSupportDsCtgLen: assembly.trackView?.supportDsCtgLen ?? assembly.trackView?.supportDsCtgLenBp ?? 0, chrLength,
-    }) : 0;
+    }) : primaryThreshold;
     const length = Math.max(0, Number(ctg.totalLength ?? ctg.lengthBp) || 0);
     const filtered = length < threshold;
     const isHidden = hidden.has(Number(ctg.assemblyCtgId));

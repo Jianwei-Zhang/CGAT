@@ -156,6 +156,7 @@ const store = createStore({
     },
     trackView: {
       supportDsCtgLen: 0,
+      primaryDsCtgLen: 0,
       minTickUnitKb: 10000,
       maxTickCount: 10,
       alignmentLength: 10000,
@@ -163,6 +164,7 @@ const store = createStore({
     },
     subviewTrackView: {
       supportDsCtgLen: 0,
+      primaryDsCtgLen: 0,
       minTickUnitKb: 10000,
       maxTickCount: 10,
       alignmentLength: 10000,
@@ -176,6 +178,7 @@ const store = createStore({
     junctionError: "",
     junctionReport: null,
     supportDatasetId: null,
+    primaryTrackDatasetId: null,
     supportChrCtgs: [],
     supportMirroredCtgs: [],
     supportDsCtgLenRulesByChr: {},

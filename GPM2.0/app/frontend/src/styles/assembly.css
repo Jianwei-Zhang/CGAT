@@ -1134,7 +1134,9 @@
 }
 
 .assembly-track-combo[data-track-combo-field="supportDsCtgLen"] .assembly-track-combo-input[data-track-nonzero="true"],
-.assembly-track-combo[data-track-combo-field="supportDsCtgLen"] .assembly-track-combo-option:not([data-track-combo-value="0"]) {
+.assembly-track-combo[data-track-combo-field="supportDsCtgLen"] .assembly-track-combo-option:not([data-track-combo-value="0"]),
+.assembly-track-combo[data-track-combo-field="primaryDsCtgLen"] .assembly-track-combo-input[data-track-nonzero="true"],
+.assembly-track-combo[data-track-combo-field="primaryDsCtgLen"] .assembly-track-combo-option:not([data-track-combo-value="0"]) {
   color: var(--danger, #b91c1c);
 }
 
@@ -1192,7 +1194,8 @@
   min-width: 86px;
 }
 
-.assembly-track-inline-field [data-track-combo-field="supportDsCtgLen"] {
+.assembly-track-inline-field [data-track-combo-field="supportDsCtgLen"],
+.assembly-track-inline-field [data-track-combo-field="primaryDsCtgLen"] {
   width: 86px;
   min-width: 86px;
 }

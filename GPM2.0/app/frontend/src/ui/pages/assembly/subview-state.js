@@ -159,12 +159,7 @@ function buildSupportMirrorCtgPool({
         hits: liveCtg && Array.isArray(liveCtg?.hits) ? cloneHits(liveCtg.hits) : cloneHits(entry.hits),
         subviewSource: "mirror",
       };
-    })
-    .filter((entry) => filterSupportCtgsBySupportDsCtgLenRules([entry], {
-      rules: supportDsCtgLenRules,
-      defaultSupportDsCtgLen: minSupportLengthBp,
-      chrLength: supportDsCtgLenRulesChrLength,
-    }).length > 0);
+    });
 }
 
 export function buildSupportSubviewCtgPool({
@@ -1058,6 +1053,7 @@ export function buildSubviewTrackPairPoolsFromAssembly(assembly) {
   const deletedCtgs = Array.isArray(assembly?.deletedCtgs) ? assembly.deletedCtgs : [];
   const trackPrefs = resolveTrackPrefs(assembly?.trackView);
   const minSupportLengthBp = Math.max(0, normalizeNonNegativeInt(trackPrefs?.supportDsCtgLen) ?? 0);
+  const minPrimaryLengthBp = Math.max(0, normalizeNonNegativeInt(trackPrefs?.primaryDsCtgLen) ?? 0);
   const selectedChrName = String(assembly?.selectedChrName || "").trim();
   const chrLengthsByName = buildChrLengthsByName(assembly?.chromosomes);
   const supportDsCtgLenRules = getSupportDsCtgLenRulesForChr(
@@ -1076,10 +1072,22 @@ export function buildSubviewTrackPairPoolsFromAssembly(assembly) {
     supportDsCtgLenRulesChrLength: chrLengthsByName[selectedChrName],
   });
   const refDatasetId = resolveSubviewSummaryRefDatasetId(assembly?.subview?.summary, {
-    primaryDatasetId: assembly?.primaryDatasetId,
+    primaryDatasetId:
+      assembly?.primaryTrackDatasetId
+      ?? assembly?.trackView?.primaryTrackDatasetId
+      ?? assembly?.primaryDatasetId,
   });
+  const deletedCtgIds = buildDeletedAssemblyCtgIdSet(deletedCtgs);
+  const primaryCtgs = filterSupportCtgsBySupportDsCtgLenRules(
+    filterDeletedAssemblyCtgs(assembly?.chrCtgs, deletedCtgIds),
+    {
+      rules: [],
+      defaultSupportDsCtgLen: minPrimaryLengthBp,
+      chrLength: chrLengthsByName[selectedChrName],
+    },
+  );
   return {
-    primaryCtgs: filterDeletedAssemblyCtgs(assembly?.chrCtgs, buildDeletedAssemblyCtgIdSet(deletedCtgs)),
+    primaryCtgs,
     supportCtgs: buildSupportSubviewCtgPool({
       supportChrCtgs: assembly?.supportChrCtgs || [],
       supportMirroredCtgs: supportMirrorCtgs,

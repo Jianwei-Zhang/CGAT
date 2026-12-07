@@ -235,7 +235,9 @@ export function bindTrackContigDrag(host, store, deps) {
         && next.session?.workspacePath === state.session?.workspacePath
         && next.session?.projectId === state.session?.projectId
         && next.assembly?.selectedChrName === state.assembly?.selectedChrName
-        && next.assembly?.supportDatasetId === state.assembly?.supportDatasetId;
+        && next.assembly?.supportDatasetId === state.assembly?.supportDatasetId
+        && (next.assembly?.primaryTrackDatasetId ?? next.assembly?.trackView?.primaryTrackDatasetId ?? null)
+          === (state.assembly?.primaryTrackDatasetId ?? state.assembly?.trackView?.primaryTrackDatasetId ?? null);
     };
 
     const scheduler = createFrameScheduler(host, () => {

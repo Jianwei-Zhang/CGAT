@@ -39,3 +39,35 @@ export function buildSupportDatasetOptions(project, datasets = []) {
     })
     .filter(Boolean);
 }
+
+// Both Main View tracks (top and bottom) can choose any non-internal dataset in the project.
+export function buildMainTrackDatasetOptions(project, datasets = []) {
+  if (!project) return [];
+  const rawIds = [project.primaryDatasetId, ...(project.supportDatasetIds || [])];
+  const seen = new Set();
+  const options = [];
+  for (const rawId of rawIds) {
+    const datasetId = normalizeSupportDatasetId(rawId);
+    if (datasetId === null || seen.has(datasetId)) {
+      continue;
+    }
+    const dataset = datasets.find((item) => Number(item.datasetId) === datasetId);
+    if (datasetId !== normalizeSupportDatasetId(project.primaryDatasetId) && isInternalRefinementPatchDataset(dataset)) {
+      continue;
+    }
+    seen.add(datasetId);
+    options.push({
+      datasetId,
+      label: dataset?.displayName || dataset?.name || dataset?.label || `ds-${datasetId}`,
+    });
+  }
+  return options;
+}
+
+export function resolvePrimaryTrackDatasetId(assembly, project = null) {
+  return (
+    normalizeSupportDatasetId(assembly?.primaryTrackDatasetId)
+    ?? normalizeSupportDatasetId(assembly?.trackView?.primaryTrackDatasetId)
+    ?? normalizeSupportDatasetId(project?.primaryDatasetId)
+  );
+}

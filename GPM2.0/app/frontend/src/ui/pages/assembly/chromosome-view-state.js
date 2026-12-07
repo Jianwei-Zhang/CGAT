@@ -4,7 +4,11 @@ const sessions = new WeakMap();
 const fields = ["trackView", "trackScrollState", "finalPathTrackScrollState", "selectedCtgId",
   "selectedMemberSeqId", "trackSelectedCtgIds", "selectedDeletedCtgRecordIds"];
 const projectKey = state => JSON.stringify([state.session?.workspacePath, state.session?.projectId]);
-const scopeKey = (state, chrName) => JSON.stringify([chrName, state.assembly?.supportDatasetId ?? null]);
+const scopeKey = (state, chrName) => JSON.stringify([
+  chrName,
+  state.assembly?.supportDatasetId ?? null,
+  state.assembly?.primaryTrackDatasetId ?? state.assembly?.trackView?.primaryTrackDatasetId ?? null,
+]);
 function session(store, state) {
   const root = store.localViewRootStore || store;
   let cached = sessions.get(root);
@@ -22,9 +26,38 @@ export function restoreChromosomeView(store, chrName, state = store.getState()) 
   const snapshot = session(store, state).chromosomes.get(scopeKey(state, chrName));
   if (!snapshot) return null;
   if (!snapshot.trackView) return snapshot;
-  // Hidden auxiliary objects are project data, not a viewing preference. Never
-  // undo another chromosome's hide/restore by restoring an older prefs object.
-  const { hiddenSupportCtgs: _hidden, ...prefs } = snapshot.trackView;
-  const hidden = state.assembly?.trackView?.hiddenSupportCtgs;
-  return { ...snapshot, trackView: { ...prefs, ...(hidden ? { hiddenSupportCtgs: hidden } : {}) } };
+  // Project-level sticky track selections/filter lengths and hidden auxiliary
+  // objects must never be reverted by an older chromosome snapshot.
+  const {
+    hiddenSupportCtgs: _hidden,
+    supportDsCtgLen: _supportLen,
+    supportDsCtgLenBp: _supportLenBp,
+    primaryDsCtgLen: _primaryLen,
+    primaryDsCtgLenBp: _primaryLenBp,
+    primaryTrackDatasetId: _primaryDatasetId,
+    ...prefs
+  } = snapshot.trackView;
+  const liveTrackView = state.assembly?.trackView || {};
+  const stickyPatch = {};
+  if (liveTrackView.hiddenSupportCtgs) {
+    stickyPatch.hiddenSupportCtgs = liveTrackView.hiddenSupportCtgs;
+  }
+  if (liveTrackView.supportDsCtgLen !== undefined) {
+    stickyPatch.supportDsCtgLen = liveTrackView.supportDsCtgLen;
+    stickyPatch.supportDsCtgLenBp = liveTrackView.supportDsCtgLen;
+  } else if (liveTrackView.supportDsCtgLenBp !== undefined) {
+    stickyPatch.supportDsCtgLen = liveTrackView.supportDsCtgLenBp;
+    stickyPatch.supportDsCtgLenBp = liveTrackView.supportDsCtgLenBp;
+  }
+  if (liveTrackView.primaryDsCtgLen !== undefined) {
+    stickyPatch.primaryDsCtgLen = liveTrackView.primaryDsCtgLen;
+    stickyPatch.primaryDsCtgLenBp = liveTrackView.primaryDsCtgLen;
+  } else if (liveTrackView.primaryDsCtgLenBp !== undefined) {
+    stickyPatch.primaryDsCtgLen = liveTrackView.primaryDsCtgLenBp;
+    stickyPatch.primaryDsCtgLenBp = liveTrackView.primaryDsCtgLenBp;
+  }
+  if (liveTrackView.primaryTrackDatasetId !== undefined) {
+    stickyPatch.primaryTrackDatasetId = liveTrackView.primaryTrackDatasetId;
+  }
+  return { ...snapshot, trackView: { ...prefs, ...stickyPatch } };
 }

@@ -2,6 +2,7 @@ import {
   filterPrimaryTrackSelectionCtgIds,
   normalizeSupportDatasetId,
 } from "./selection-state.js";
+import { resolvePrimaryTrackDatasetId } from "./support-dataset-options.js";
 import { normalizeNonNegativeInt } from "./track-prefs.js";
 
 function updateChromosomeSummariesAfterLocalDelete(chromosomes, chrName, removedCtgs) {
@@ -49,7 +50,7 @@ export function createBatchDeleteRefreshController({
     );
     const deletedIdSet = new Set(deletedIds);
     const currentProject = getCurrentProject(state);
-    const primaryDatasetId = normalizeSupportDatasetId(currentProject?.primaryDatasetId);
+    const primaryDatasetId = resolvePrimaryTrackDatasetId(state.assembly, currentProject);
     const requestWorkspacePath = state.session.workspacePath;
     const requestProjectId = state.session.projectId;
     const requestChrName = state.assembly.selectedChrName;

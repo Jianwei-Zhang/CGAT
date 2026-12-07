@@ -296,11 +296,16 @@ test("buildSubviewTrackPairPoolsFromAssembly includes ref members and never crea
   );
 });
 
-test("buildSubviewTrackPairPoolsFromAssembly keeps only support ctgs visible in the main track length filter", () => {
+test("buildSubviewTrackPairPoolsFromAssembly filters top and bottom tracks independently while leaving mirror tracks untouched", () => {
   const pools = buildSubviewTrackPairPoolsFromAssembly({
     trackView: {
       supportDsCtgLen: 10000,
+      primaryDsCtgLen: 12000,
     },
+    chrCtgs: [
+      { assemblyCtgId: 10, name: "bottom-short", totalLength: 9000, anchorStart: 100 },
+      { assemblyCtgId: 11, name: "bottom-long", totalLength: 15000, anchorStart: 200 },
+    ],
     supportChrCtgs: [
       { assemblyCtgId: 30, name: "support-short", totalLength: 8000, anchorStart: 320 },
       { assemblyCtgId: 31, name: "support-long", totalLength: 15000, anchorStart: 640 },
@@ -335,8 +340,16 @@ test("buildSubviewTrackPairPoolsFromAssembly keeps only support ctgs visible in 
   });
 
   assert.deepEqual(
+    pools.primaryCtgs.map((item) => item.assemblyCtgId),
+    [11],
+  );
+  assert.deepEqual(
     pools.supportCtgs.map((item) => item.assemblyCtgId),
-    [31, 41],
+    [31, 40, 41],
+  );
+  assert.deepEqual(
+    pools.supportMirrorCtgs.map((item) => item.assemblyCtgId),
+    [40, 41],
   );
 });
 

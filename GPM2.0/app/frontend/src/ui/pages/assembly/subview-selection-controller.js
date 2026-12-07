@@ -8,6 +8,7 @@ import {
   normalizeSupportDatasetId,
   swapSubviewTrackDragOffsetsForSummarySwap,
 } from "./selection-state.js";
+import { resolvePrimaryTrackDatasetId } from "./support-dataset-options.js";
 import { resolveTrackPrefs } from "./track-prefs.js";
 import { resolveSubviewAnchorStateForSummary } from "./subview-anchor-state.js";
 import {
@@ -56,6 +57,7 @@ export function createSubviewSelectionController({
       fullRange: true,
       allowSubViewportScale: true,
       supportDsCtgLen: mainTrackPrefs.supportDsCtgLen,
+      primaryDsCtgLen: mainTrackPrefs.primaryDsCtgLen,
       minTickUnitKb: mainTrackPrefs.minTickUnitKb,
       minTickKb: mainTrackPrefs.minTickUnitKb,
       maxTickCount: mainTrackPrefs.maxTickCount,
@@ -143,7 +145,7 @@ export function createSubviewSelectionController({
     const pools = buildSubviewTrackPairPoolsFromAssembly(entry.assembly);
     const nextSubview = clearSubviewActiveHistory(selectSubviewCandidate({
       mode: "2-contig",
-      primaryDatasetId: normalizeSupportDatasetId(currentProject?.primaryDatasetId),
+      primaryDatasetId: resolvePrimaryTrackDatasetId(entry.assembly, currentProject),
       supportDatasetId: normalizeSupportDatasetId(entry.assembly.supportDatasetId),
       primaryCtgs: pools.primaryCtgs,
       supportCtgs: pools.supportCtgs,
@@ -372,7 +374,7 @@ export function createSubviewSelectionController({
       refCtgs: pools.refCtgs,
       phasedCtgs: pools.phasedCtgs,
       datasets: state.initializer?.datasets || [],
-      primaryDatasetId: normalizeSupportDatasetId(currentProject?.primaryDatasetId),
+      primaryDatasetId: resolvePrimaryTrackDatasetId(state.assembly, currentProject),
       supportDatasetId: normalizeSupportDatasetId(state.assembly.supportDatasetId),
       stateOrLocale: state,
     });

@@ -68,7 +68,7 @@ function createController(root, store, window) {
     || node?.closest?.(".assembly-track-scroll[data-track-role]")?.dataset?.trackRole : null;
   const contextKey = (role) => {
     const state = store.getState(), a = state.assembly || {};
-    return `${state.session?.projectId || ""}:${a.selectedChrName || ""}:${role === "primary" ? a.supportDatasetId || "" : JSON.stringify(a.subview?.summary || {})}`;
+    return `${state.session?.projectId || ""}:${a.selectedChrName || ""}:${role === "primary" ? `${a.supportDatasetId || ""}:${a.primaryTrackDatasetId || a.trackView?.primaryTrackDatasetId || ""}` : JSON.stringify(a.subview?.summary || {})}`;
   };
   function persist(role, viewKey = viewKeyFor(role)) {
     clearTimeout(controller.persistTimers.get(viewKey));

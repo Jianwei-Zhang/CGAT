@@ -94,6 +94,7 @@ export function buildEmptyAssemblyViewState(stateOrLocale) {
     junctionError: "",
     junctionReport: null,
     supportDatasetId: null,
+    primaryTrackDatasetId: null,
     supportChrCtgs: [],
     supportMirroredCtgs: [],
     supportDsCtgLenRulesByChr: {},

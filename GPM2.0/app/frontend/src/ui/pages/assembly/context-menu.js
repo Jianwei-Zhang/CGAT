@@ -34,6 +34,7 @@ import {
   resolveManualRefinementTerminalSides,
 } from "./manual-refinement-state.js";
 import { getCurrentChrFinalPath } from "./final-path-state.js";
+import { resolvePrimaryTrackDatasetId } from "./support-dataset-options.js";
 import { buildFinalPathRefinementMenuItems } from "./final-path-refinement-menu.js";
 import { getAssemblyI18n, tAssembly } from "./i18n.js";
 
@@ -1172,7 +1173,7 @@ export function buildAssemblyContextMenuItems({
       : null;
     const targetDatasetId = normalizeSupportDatasetId(trackLabelContext?.datasetId)
       || (trackLabelContext?.trackRole === "primary"
-        ? normalizeSupportDatasetId(currentProject?.primaryDatasetId)
+        ? resolvePrimaryTrackDatasetId(state.assembly, currentProject)
         : null);
     const targetChr = String(state.assembly?.selectedChrName || "").trim();
     const targetTrack = String(

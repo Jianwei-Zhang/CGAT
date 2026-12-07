@@ -2,7 +2,7 @@ import { normalizeSupportDatasetId } from "./selection-state.js";
 import { paintBandCanvasScene } from "./band-canvas-runtime.js";
 import { renderAssemblySubviewPanel } from "./render-tracks.js";
 import { getAssemblyI18n } from "./i18n.js";
-import { buildSupportDatasetOptions } from "./support-dataset-options.js";
+import { buildMainTrackDatasetOptions, buildSupportDatasetOptions } from "./support-dataset-options.js";
 import { setAppSettings } from "../../../services/app-settings.js";
 import { applySubviewRenderDelta, splitSubviewRenderMarkup } from "./subview-render-packet.js";
 
@@ -24,6 +24,7 @@ export function renderSubviewInWorker(state, { settings, widths, theme = "light"
       const item = Array.isArray(datasets) ? datasets.find(item => Number(item.datasetId) === normalizedId) : null;
       return String(item?.name || item?.label || `ds-${normalizedId}`);
     },
+    getMainTrackDatasetOptions: (state, project = getCurrentProject(state)) => buildMainTrackDatasetOptions(project, state.initializer?.datasets || []),
     getSupportDatasetOptions: (state, project = getCurrentProject(state)) => buildSupportDatasetOptions(project, state.initializer?.datasets || []),
     getMeasuredTrackViewportPx: role => widths?.[role],
   });

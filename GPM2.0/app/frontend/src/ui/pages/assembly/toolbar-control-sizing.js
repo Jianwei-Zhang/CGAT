@@ -26,7 +26,8 @@ export function syncToolbarControlWidth(combo) {
   }
   const style = win.getComputedStyle(control), shell = win.getComputedStyle(combo);
   context.font = style.font || `${style.fontWeight || "400"} ${style.fontSize || "13px"} ${style.fontFamily || "sans-serif"}`;
-  const support = combo.dataset?.trackComboField === "supportDatasetId";
+  const field = combo.dataset?.trackComboField;
+  const support = field === "supportDatasetId" || field === "primaryTrackDatasetId";
   const value = String((support ? control.textContent : control.value) ?? "");
   const textWidth = context.measureText(value).width
     + Math.max(0, [...value].length - 1) * pixels(style.letterSpacing);

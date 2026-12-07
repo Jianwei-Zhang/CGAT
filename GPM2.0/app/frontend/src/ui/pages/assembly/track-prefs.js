@@ -18,6 +18,7 @@ export const DEFAULT_SUPPORT_DS_CTG_LEN_BP = SUPPORT_DS_CTG_LEN_BP_OPTIONS[0];
 export const MAX_TRACK_RENDER_PX = 4_000_000;
 export const TRACK_PREF_OPTIONS = Object.freeze({
   supportDsCtgLen: SUPPORT_DS_CTG_LEN_BP_OPTIONS,
+  primaryDsCtgLen: SUPPORT_DS_CTG_LEN_BP_OPTIONS,
   minTickUnitKb: MIN_TICK_UNIT_KB_OPTIONS,
   maxTickCount: MAX_TICK_COUNT_OPTIONS,
   alignmentLength: ALIGNMENT_LENGTH_OPTIONS,
@@ -29,7 +30,12 @@ export function normalizeTrackPrefInputValue(field, rawValue) {
   const text = String(rawValue ?? "");
   if (!/^[0-9]+$/.test(text)) return null;
   const value = Number(text);
-  const minimum = field === "minIdentityPct" || field === "supportDsCtgLen" ? 0 : 1;
+  const minimum =
+    field === "minIdentityPct"
+    || field === "supportDsCtgLen"
+    || field === "primaryDsCtgLen"
+      ? 0
+      : 1;
   const maximum = field === "minIdentityPct" ? 100 : Number.MAX_SAFE_INTEGER;
   return Number.isSafeInteger(value) && value >= minimum && value <= maximum ? value : null;
 }
@@ -80,10 +86,17 @@ export function resolveTrackPrefs(trackView) {
     ["supportDsCtgLen", "supportDsCtgLenBp"],
     DEFAULT_SUPPORT_DS_CTG_LEN_BP,
   );
+  const primaryDsCtgLen = resolveNonNegativeTrackPref(
+    trackView,
+    ["primaryDsCtgLen", "primaryDsCtgLenBp"],
+    DEFAULT_SUPPORT_DS_CTG_LEN_BP,
+  );
+  const primaryTrackDatasetId = normalizePositiveInt(trackView?.primaryTrackDatasetId);
 
   const hiddenSupportCtgs = normalizeHiddenSupportCtgs(trackView?.hiddenSupportCtgs);
   return {
     ...(hiddenSupportCtgs.length ? { hiddenSupportCtgs } : {}),
+    ...(primaryTrackDatasetId !== null ? { primaryTrackDatasetId } : {}),
     // Full range is sticky until the user explicitly narrows the window.
     ...(trackView?.fullRange === true ? { fullRange: true } : {}),
     // Explicit navigation may fit content that extends beyond the base ruler.
@@ -98,6 +111,8 @@ export function resolveTrackPrefs(trackView) {
     showCentromeres: trackView?.showCentromeres !== false,
     supportDsCtgLen,
     supportDsCtgLenBp: supportDsCtgLen,
+    primaryDsCtgLen,
+    primaryDsCtgLenBp: primaryDsCtgLen,
     minTickUnitKb,
     minTickKb: minTickUnitKb,
     maxTickCount,

@@ -22,10 +22,18 @@ export function loadSupportDsState(workspacePath, projectId, storage = getDefaul
     }
     const parsed = JSON.parse(raw);
     const supportDatasetId = normalizeId(parsed?.supportDatasetId);
-    if (supportDatasetId === null) {
+    const primaryTrackDatasetId = normalizeId(parsed?.primaryTrackDatasetId);
+    if (supportDatasetId === null && primaryTrackDatasetId === null) {
       return null;
     }
-    return { supportDatasetId };
+    const next = {};
+    if (supportDatasetId !== null) {
+      next.supportDatasetId = supportDatasetId;
+    }
+    if (primaryTrackDatasetId !== null) {
+      next.primaryTrackDatasetId = primaryTrackDatasetId;
+    }
+    return next;
   } catch {
     return null;
   }
@@ -38,12 +46,27 @@ export function saveSupportDsState(workspacePath, projectId, supportState, stora
   }
 
   try {
-    const supportDatasetId = normalizeId(supportState?.supportDatasetId);
-    if (supportDatasetId === null) {
+    const existing = loadSupportDsState(workspacePath, projectId, storage) || {};
+    const hasSupportField = supportState && Object.prototype.hasOwnProperty.call(supportState, "supportDatasetId");
+    const hasPrimaryField = supportState && Object.prototype.hasOwnProperty.call(supportState, "primaryTrackDatasetId");
+    const supportDatasetId = hasSupportField
+      ? normalizeId(supportState?.supportDatasetId)
+      : normalizeId(existing.supportDatasetId);
+    const primaryTrackDatasetId = hasPrimaryField
+      ? normalizeId(supportState?.primaryTrackDatasetId)
+      : normalizeId(existing.primaryTrackDatasetId);
+    if (supportDatasetId === null && primaryTrackDatasetId === null) {
       storage.removeItem(storageKey);
       return;
     }
-    storage.setItem(storageKey, JSON.stringify({ supportDatasetId }));
+    const payload = {};
+    if (supportDatasetId !== null) {
+      payload.supportDatasetId = supportDatasetId;
+    }
+    if (primaryTrackDatasetId !== null) {
+      payload.primaryTrackDatasetId = primaryTrackDatasetId;
+    }
+    storage.setItem(storageKey, JSON.stringify(payload));
   } catch {
     // ignore storage failures
   }
