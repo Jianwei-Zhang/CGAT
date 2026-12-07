@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import ctypes
 from contextlib import contextmanager, ExitStack
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from concurrent.futures import ThreadPoolExecutor
 import errno
 import hmac
@@ -120,6 +120,43 @@ def _signal_fd(fd, sig, flags=0):
         _libc_call('pidfd_send_signal', fd, sig, None, flags)
 
 
+def _safe_stat(pid):
+    try:
+        return _stat(pid)
+    except (OSError, ValueError):
+        return None
+
+
+def _pidfd_alive(fd):
+    if fd is None:
+        return False
+    try:
+        _signal_fd(fd, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError as e:
+        if e.errno in (errno.EINVAL, errno.ENOSYS):
+            return False
+        raise
+
+
+def _is_descendant(pid, ancestor_pid, rows):
+    cur = pid
+    seen = set()
+    for _ in range(64):
+        if cur == ancestor_pid:
+            return True
+        if cur in seen or cur <= 1:
+            return False
+        seen.add(cur)
+        row = rows.get(cur)
+        if not row:
+            return False
+        cur = row[1]
+    return False
+
+
 @dataclass
 class _Attempt:
     scope: str
@@ -136,17 +173,55 @@ class _Attempt:
     cancel_at: float = 0
     prep_id: str | None = None
     attempt_key: tuple | None = None
+    pinned_members: dict = field(default_factory=dict)
 
     def close(self):
         for fd in (self.pidfd, self.guardian_fd):
             if fd is not None:
                 os.close(fd)
+        for fd in list(self.pinned_members.values()):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self.pinned_members.clear()
 
     def peer_gone(self):
         if self.peer:
-            row = _stat(self.peer[0])
+            row = _safe_stat(self.peer[0])
             return not row or row[-1] != self.peer[1] or row[0] in (b'Z', b'X')
         return False
+
+    def _pin_member(self, mpid, mrow):
+        key = (mpid, mrow[-1])
+        if key in self.pinned_members:
+            return
+        try:
+            mfd = _pidfd_open(mpid)
+        except (ProcessLookupError, OSError):
+            return
+        mrow2 = _safe_stat(mpid)
+        if not mrow2 or mrow2[2:4] != (self.pid, self.pid) or mrow2[-1] != mrow[-1]:
+            os.close(mfd)
+            return
+        self.pinned_members[key] = mfd
+
+    def _signal_pinned(self):
+        any_alive = False
+        for key, mfd in list(self.pinned_members.items()):
+            try:
+                _signal_fd(mfd, signal.SIGKILL)
+                any_alive = True
+            except ProcessLookupError:
+                self.pinned_members.pop(key, None)
+                try:
+                    os.close(mfd)
+                except OSError:
+                    pass
+            except OSError as e:
+                if e.errno not in (errno.EINVAL, errno.ENOSYS):
+                    raise
+        return any_alive
 
     def signal_registered(self):
         if self.pid is None or self.pid <= 1 or self.pid == os.getpgrp():
@@ -162,62 +237,74 @@ class _Attempt:
                 if e.errno not in (errno.EINVAL, errno.ENOSYS):
                     raise
         # Exceptional old-kernel (< 6.9), reaped-leader, or no-pidfd fallback:
-        # never blindly signal a numeric PGID. Signal the pinned leader via pidfd
-        # (if alive), then signal each surviving session/group member whose
-        # pgrp == sid == self.pid and starttime >= registered leader start_ticks,
-        # pinned via pidfd_open + re-verified stat before SIGKILL.
+        # require an active ownership anchor (live registered leader, live pinned
+        # guardian, or previously pinned session member) before scanning /proc.
+        # Never signal an unanchored numeric PGID that may belong to a later session.
         if LINUX:
-            leader_row = _stat(self.pid)
-            if leader_row is not None:
-                if leader_row[2:4] != (self.pid, self.pid):
-                    return
-                if self.ticks is not None and leader_row[-1] != self.ticks:
-                    return
-                if self.pidfd is not None:
+            leader_row = _safe_stat(self.pid)
+            leader_alive = (
+                leader_row is not None
+                and leader_row[2:4] == (self.pid, self.pid)
+                and (self.ticks is None or leader_row[-1] == self.ticks)
+                and (self.pidfd is None or _pidfd_alive(self.pidfd))
+            )
+            guardian_alive = (
+                self.guardian_fd is not None
+                and self.peer is not None
+                and not self.peer_gone()
+                and _pidfd_alive(self.guardian_fd)
+            )
+            # Prune dead pinned members and check whether any pinned member still anchors the group.
+            pinned_anchor = False
+            for key, mfd in list(self.pinned_members.items()):
+                if _pidfd_alive(mfd):
+                    pinned_anchor = True
+                else:
+                    self.pinned_members.pop(key, None)
                     try:
-                        _signal_fd(self.pidfd, signal.SIGKILL)
-                    except ProcessLookupError:
+                        os.close(mfd)
+                    except OSError:
                         pass
-                    except OSError as e:
-                        if e.errno not in (errno.EINVAL, errno.ENOSYS):
-                            raise
+            if not leader_alive and not guardian_alive and not pinned_anchor:
+                return
             leader_ticks = int(self.ticks) if self.ticks is not None else None
             my_pid = os.getpid()
-            for entry in os.listdir('/proc'):
+            rows = {}
+            try:
+                entries = os.listdir('/proc')
+            except OSError:
+                entries = ()
+            for entry in entries:
                 if not entry.isdigit():
                     continue
                 mpid = int(entry)
                 if mpid <= 1 or mpid == my_pid:
                     continue
-                mrow = _stat(mpid)
-                if not mrow or mrow[2:4] != (self.pid, self.pid):
+                mrow = _safe_stat(mpid)
+                if mrow is not None:
+                    rows[mpid] = mrow
+            for mpid, mrow in rows.items():
+                if mrow[2:4] != (self.pid, self.pid):
                     continue
                 if mpid == self.pid:
-                    if self.ticks is not None and mrow[-1] != self.ticks:
+                    if not leader_alive:
                         continue
                 elif leader_ticks is not None and int(mrow[-1]) < leader_ticks:
                     continue
-                mfd = None
-                try:
-                    mfd = _pidfd_open(mpid)
-                except ProcessLookupError:
-                    continue
-                except OSError as e:
-                    if e.errno not in (errno.EINVAL, errno.ENOSYS):
+                if not leader_alive and not pinned_anchor:
+                    # Guardian-only anchor: only pin verified descendants of the live guardian.
+                    if not _is_descendant(mpid, self.peer[0], rows):
                         continue
+                self._pin_member(mpid, mrow)
+            if leader_alive and self.pidfd is not None:
                 try:
-                    mrow2 = _stat(mpid)
-                    if not mrow2 or mrow2[2:4] != (self.pid, self.pid) or mrow2[-1] != mrow[-1]:
-                        continue
-                    if mfd is not None:
-                        _signal_fd(mfd, signal.SIGKILL)
-                    else:
-                        os.kill(mpid, signal.SIGKILL)
+                    _signal_fd(self.pidfd, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                finally:
-                    if mfd is not None:
-                        os.close(mfd)
+                except OSError as e:
+                    if e.errno not in (errno.EINVAL, errno.ENOSYS):
+                        raise
+            self._signal_pinned()
             return
         try:
             os.killpg(self.pid, signal.SIGKILL)

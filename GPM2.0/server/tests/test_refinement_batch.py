@@ -333,6 +333,74 @@ class RefinementBatchTests(unittest.TestCase):
             )
             self.assertEqual(v_bad, [])
 
+    def test_project_layout_publish_reclaim_unchanged_reuse_preserves_transaction(self):
+        from refinement_bundle_fixture import create
+        from refinement_commit import current_publication
+        import refinement_delivery as delivery_module
+        from refinement_reports import build_tool_report
+        from refinement_source_evidence import build as build_source_evidence
+        from run_all_runner import WorkspaceLock
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "job"
+            result, _, _ = create(root, job_outputs=True, project_delivery=True, with_source_evidence=True)
+            private_final = Path(result["staging"])
+            self.assertTrue(private_final.is_dir())
+            report = build_tool_report(root, result)
+            lock = WorkspaceLock(root, "project-reuse-fixture")
+            lock.acquire()
+            try:
+                # 1. First publish commits and reclaims private .runtime/.../final staging
+                batch1 = {
+                    "batch_id": "a" * 32,
+                    "status": "staged",
+                    "exit_code": 0,
+                    "tools": {"degap": {"status": "staged", "run_id": result["run_id"], "report": dict(report)}},
+                }
+                out1 = batch.publish_batch(root, lock, {"batch": batch1, "staged_results": {"degap": dict(result)}, "exit_code": 0})
+                self.assertEqual(out1["exit_code"], 0, out1)
+                self.assertEqual(out1["batch"]["tools"]["degap"]["status"], "published")
+                tx1 = out1["batch"]["tools"]["degap"]["publication_transaction"]
+                self.assertFalse(private_final.exists(), "project layout should reclaim private final stage")
+
+                # Confirm committed Light projection contains at least one valid 0-byte member (e.g. no-hit result.paf)
+                pub1 = current_publication(root, "degap", verify=False)
+                self.assertIn(batch._EMPTY_FILE_SHA256, pub1["areas"]["delivery"]["new"]["files"].values())
+
+                # 2. Second unchanged pass (after stage reclamation) MUST reuse exact same transaction without rebuilding delivery
+                reused_result = dict(result, staging=str(root / "05_final/details/01_degap"))
+                reused_result["source_evidence"] = build_source_evidence(root, reused_result, 1)
+                reused_report = build_tool_report(root, reused_result)
+                batch2 = {
+                    "batch_id": "b" * 32,
+                    "status": "staged",
+                    "exit_code": 0,
+                    "tools": {"degap": {"status": "staged", "run_id": result["run_id"], "report": reused_report}},
+                }
+                with mock.patch.object(delivery_module, "build_delivery", side_effect=AssertionError("unchanged project delivery rebuilt")):
+                    out2 = batch.publish_batch(root, lock, {"batch": batch2, "staged_results": {"degap": reused_result}, "exit_code": 0})
+                self.assertEqual(out2["exit_code"], 0, out2)
+                self.assertEqual(out2["batch"]["tools"]["degap"]["status"], "published")
+                self.assertEqual(out2["batch"]["tools"]["degap"]["publication_transaction"], tx1)
+
+                # 3. Truncating a non-empty-digest delivery member (delivery.json) rejects reuse and enters build_delivery
+                from refinement_commit import targets as commit_targets
+                from workspace_layout import WorkspaceLayout
+                live_deliv_json = commit_targets(WorkspaceLayout.detect(root), "degap")["delivery"] / "delivery.json"
+                live_deliv_json.write_bytes(b"")
+                batch3 = {
+                    "batch_id": "c" * 32,
+                    "status": "staged",
+                    "exit_code": 0,
+                    "tools": {"degap": {"status": "staged", "run_id": result["run_id"], "report": reused_report}},
+                }
+                with mock.patch.object(delivery_module, "build_delivery", side_effect=RuntimeError("rebuilt-after-truncation")) as spy_build:
+                    out3 = batch.publish_batch(root, lock, {"batch": batch3, "staged_results": {"degap": reused_result}, "exit_code": 0})
+                self.assertEqual(spy_build.call_count, 1)
+                self.assertIn("rebuilt-after-truncation", out3["batch"]["tools"]["degap"]["error"])
+            finally:
+                lock.release()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -758,6 +758,50 @@ def publish_batch(root, lock, batch_result):
         _fold_telemetry(batch_result.pop("_native_intervals", {}), batch_result["batch"], batch_result["staged_results"])
 
 
+_EMPTY_FILE_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+
+def _reuse_generation_sha(layout, tool, result, report, delivery_module):
+    """Compute the exact delivery_generation digest while resolving reclaimed project final stages."""
+    try:
+        from delivery_archive import archive_options
+        from refinement_source_evidence import load as load_evidence, verify_inputs as verify_evidence_inputs, RECEIPT as EVIDENCE_RECEIPT
+    except ModuleNotFoundError:
+        from .delivery_archive import archive_options
+        from .refinement_source_evidence import load as load_evidence, verify_inputs as verify_evidence_inputs, RECEIPT as EVIDENCE_RECEIPT
+    final, directory = Path(result["staging"]), Path(report["directory"])
+    if not (final / "provenance.json").is_file() and layout.project_delivery:
+        committed_final = layout.path(f"05_final/{TOOL_DIRECTORIES[tool]}")
+        if (committed_final / "provenance.json").is_file():
+            final = committed_final
+    if digest(directory / "manifest.json") != report["manifest_sha256"]:
+        raise ToolError("portable refinement report changed before delivery")
+    evidence = result.get("source_evidence")
+    if not evidence:
+        raise ToolError("complete accepted-source measurements before creating refinement delivery")
+    receipt = load_evidence(evidence["directory"])
+    verify_evidence_inputs(receipt["recipe"], layout.root)
+    prov_sha = digest(final / "provenance.json")
+    if (digest(Path(evidence["directory"]) / EVIDENCE_RECEIPT) != evidence["receipt_sha256"]
+            or receipt["recipe"]["provenance_sha256"] != prov_sha):
+        raise ToolError("source measurements do not bind this admitted refinement")
+    report_binding = json.loads((directory / "manifest.json").read_text())["binding"]
+    if report_binding.get("source_evidence_receipt_sha256") != evidence["receipt_sha256"]:
+        raise ToolError("report lacks the current accepted-source measurements")
+    format_name, _ = archive_options(layout.root)
+    base_dir = Path(delivery_module.__file__).parent
+    gen = {
+        "schema": "cgat.refinement-delivery-generation",
+        "schema_version": 1,
+        "source_evidence_receipt_sha256": evidence["receipt_sha256"],
+        "provenance_sha256": prov_sha,
+        "report_manifest_sha256": report["manifest_sha256"],
+        "archive_format": format_name,
+        "generators": {name: digest(base_dir / name) for name in delivery_module.GENERATOR_FILES},
+    }
+    return fingerprint(gen)
+
+
 def _publish_batch(root, lock, batch_result, deliveries):
     """Publish every successful branch with the real full/light App validator.
 
@@ -765,11 +809,13 @@ def _publish_batch(root, lock, batch_result, deliveries):
     owns the existing outer lock for execution, archive creation and publication.
     """
     try:
-        from refinement_commit import layout_and_lock, publish_result, current_publication, release_published_stages, undo_batch_publication
-        from refinement_delivery import build_delivery, validate_delivery, delivery_generation
+        from refinement_commit import layout_and_lock, publish_result, current_publication, release_published_stages, undo_batch_publication, targets
+        import refinement_delivery as delivery_module
+        from refinement_delivery import build_delivery, validate_delivery
     except ModuleNotFoundError:
-        from .refinement_commit import layout_and_lock, publish_result, current_publication, release_published_stages, undo_batch_publication
-        from .refinement_delivery import build_delivery, validate_delivery, delivery_generation
+        from .refinement_commit import layout_and_lock, publish_result, current_publication, release_published_stages, undo_batch_publication, targets
+        from . import refinement_delivery as delivery_module
+        from .refinement_delivery import build_delivery, validate_delivery
     layout = layout_and_lock(root, lock)
     batch = batch_result["batch"]
     if not batch["tools"] or batch['status'] == 'no_remaining_gaps':
@@ -786,12 +832,8 @@ def _publish_batch(root, lock, batch_result, deliveries):
         status, execution = "failed", "unknown"
         try:
             previous = current_publication(layout.root, tool, verify=False)
-            code = TOOL_DIRECTORIES[tool]
-            pub_fasta = (
-                layout.path(f"05_final/{layout.result_prefix}.{tool}.fa")
-                if layout.result_prefix
-                else layout.path(f"05_final/{code}/assembly.fa")
-            )
+            live = targets(layout, tool)
+            pub_fasta = live["final"] / "assembly.fa"
             prev_manifest = (
                 ((previous or {}).get("areas") or {})
                 .get("report", {})
@@ -800,8 +842,8 @@ def _publish_batch(root, lock, batch_result, deliveries):
                 .get("manifest.json")
             )
             cur_manifest = (record.get("report") or {}).get("manifest_sha256")
-            live_manifest = layout.path(f"06_report/02_refinement/{code}/manifest.json")
-            live_delivery_dir = layout.path(f"07_delivery/{code}")
+            live_manifest = live["report"] / "manifest.json"
+            live_delivery_dir = live["delivery"]
             delivery_files = (
                 ((previous or {}).get("areas") or {})
                 .get("delivery", {})
@@ -812,13 +854,14 @@ def _publish_batch(root, lock, batch_result, deliveries):
                 isinstance(delivery_files, dict)
                 and bool(delivery_files)
                 and all(
-                    (live_delivery_dir / rel).is_file() and (live_delivery_dir / rel).stat().st_size > 0
-                    for rel in delivery_files
+                    (p := live_delivery_dir / rel).is_file()
+                    and (p.stat().st_size > 0 or expected_sha == _EMPTY_FILE_SHA256)
+                    for rel, expected_sha in delivery_files.items()
                 )
             ) if delivery_files is not None else True
             gen_ok = True
             if previous and result.get("source_evidence") and (record.get("report") or {}).get("directory"):
-                expected_gen = fingerprint(delivery_generation(layout.root, result, record["report"]))
+                expected_gen = _reuse_generation_sha(layout, tool, result, record["report"], delivery_module)
                 gen_ok = (previous.get("delivery_validation") or {}).get("generation_sha256") == expected_gen
             if (previous and previous.get("run_id") == result["run_id"]
                     and prev_manifest is not None and prev_manifest == cur_manifest

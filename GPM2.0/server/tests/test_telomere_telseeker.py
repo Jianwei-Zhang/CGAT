@@ -176,3 +176,40 @@ class TelSeekerAssembledSupportTests(Case):
         _, status, evidence = collect_evidence(native, parent, ["chr.R"])
         self.assertEqual(status, "completed")
         self.assertEqual(evidence["chr.R"]["reads"], [])
+
+    def test_direct_connection_without_linker_file_withholds_primary_read(self):
+        root = self.dir / "direct_no_linker"
+        native = root / "native"
+        end = native / "part2.chr.end.job" / "chr.R"
+        direct_dir = end / "direct.check"
+        part3 = native / "part3.integration.results"
+        for d in (direct_dir, part3):
+            d.mkdir(parents=True, exist_ok=True)
+        parent = self.genome("direct_no_linker_parent", BODY)
+        seed_seq = BODY[-200:]
+        linker_seq = seed_seq + TRACT
+        (end / "seed.fa").write_bytes(b">seed\n" + seed_seq + b"\n")
+        linker_fa = end / "linker.fa"
+        linker_fa.write_bytes(b">linker\n" + linker_seq + b"\n")
+        (part3 / "final.genome.fa").write_bytes(b">chr\n" + BODY + TRACT + b"\n")
+        (part3 / "check_part2_jobs.csv").write_text(
+            "Chr_end,Extended,Connected_read,Round_num,Connection_type,Support_tier\n"
+            "chr.R,yes,read_A,0,direct,NA\n"
+        )
+        # 1. Missing linker_file in direct connection -> read_A MUST NOT be credited
+        direct_receipt = _sign({
+            "schema": "telomere-check-v1",
+            "connection": {"success": True, "method": "direct", "read_id": "read_A"},
+            "files": {},
+        })
+        (direct_dir / "telomere-check.json").write_text(json.dumps(direct_receipt))
+        _, status, evidence = collect_evidence(native, parent, ["chr.R"])
+        self.assertEqual(status, "completed")
+        self.assertEqual(evidence["chr.R"]["reads"], [])
+
+        # 2. Matching linker_file present -> read_A IS credited
+        direct_receipt["connection"]["linker_file"] = str(linker_fa)
+        (direct_dir / "telomere-check.json").write_text(json.dumps(_sign({k: v for k, v in direct_receipt.items() if k != "payload_sha256"})))
+        _, status2, evidence2 = collect_evidence(native, parent, ["chr.R"])
+        self.assertEqual(status2, "completed")
+        self.assertEqual(evidence2["chr.R"]["reads"], ["read_A"])

@@ -1254,26 +1254,58 @@ time.sleep(20)
 
     @unittest.skipUnless(rb.LINUX, 'requires Linux procfs and pidfd')
     def test_old_kernel_cancel_reaped_leader_terminates_surviving_helper(self):
-        helper_file = self.root / 'helper_pid'
-        script = (
-            'import os, subprocess, sys\n'
-            'h = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])\n'
-            'open(sys.argv[1], "w").write(str(h.pid))\n'
+        # Real subreaper guardian + isolated session leader + surviving sleep helper:
+        # leader exits and is reaped while helper stays alive (reparented to live guardian).
+        # Old-kernel EINVAL on pidfd group flag still terminates helper via guardian anchor.
+        marker = self.root / 'reaped_leader_info'
+        guardian_script = (
+            'import ctypes, json, os, socket, subprocess, sys, time\n'
+            'from pathlib import Path\n'
+            'ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)\n'  # PR_SET_CHILD_SUBREAPER
+            'sock_path, token, scope, marker_path = sys.argv[1:5]\n'
+            'def rpc(payload):\n'
+            '    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:\n'
+            '        s.connect(sock_path)\n'
+            '        s.sendall(json.dumps(payload).encode() + b"\\n")\n'
+            '        with s.makefile("rb") as f:\n'
+            '            return json.loads(f.readline())\n'
+            'grant = rpc({"op": "request", "token": token, "scope": scope, "attempt": "reaped-leader",\n'
+            '             "stage": "assemble", "min_cpu": 1, "desired_cpu": 1, "peak_bytes": 10, "wait_seconds": 1})\n'
+            'assert grant["status"] == "grant", grant\n'
+            'hfile = marker_path + ".h"\n'
+            'lcode = "import subprocess, sys; h=subprocess.Popen([sys.executable, \'-c\', \'import time; time.sleep(30)\']); open(sys.argv[1], \'w\').write(str(h.pid))"\n'
+            'leader = subprocess.Popen([sys.executable, "-c", lcode, hfile], start_new_session=True)\n'
+            'ticks = Path(f"/proc/{leader.pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]\n'
+            'st = rpc({"op": "started", "token": token, "scope": scope, "lease_id": grant["lease_id"],\n'
+            '          "pid": leader.pid, "pgid": leader.pid, "start_ticks": ticks, "guarded": True})\n'
+            'assert st["status"] == "ok", st\n'
+            'leader.wait(5)\n'
+            'while not os.path.exists(hfile) or not Path(hfile).read_text().strip().isdigit(): time.sleep(0.01)\n'
+            'hpid = int(Path(hfile).read_text().strip())\n'
+            'Path(marker_path).write_text(f"{leader.pid} {hpid} {grant[\'lease_id\']}")\n'
+            '# Wait for helper to be killed by broker cancel, then reap & finish\n'
+            'deadline = time.monotonic() + 10\n'
+            'while time.monotonic() < deadline:\n'
+            '    try:\n'
+            '        pid, _ = os.waitpid(-1, os.WNOHANG)\n'
+            '        if pid == hpid:\n'
+            '            break\n'
+            '    except ChildProcessError:\n'
+            '        break\n'
+            '    time.sleep(0.02)\n'
+            'rpc({"op": "finished", "token": token, "scope": scope, "lease_id": grant["lease_id"], "exit_status": "cancelled"})\n'
         )
-        grant = self.client.acquire(asdict(request('reaped-leader')))
-        key = grant['lease_id']
-        leader = subprocess.Popen([sys.executable, '-c', script, str(helper_file)], start_new_session=True)
+        g = subprocess.Popen([
+            sys.executable, '-c', guardian_script,
+            self.env[rb.ADDRESS], self.env[rb.TOKEN], self.env[rb.SCOPE], str(marker),
+        ])
         helper_pid = None
         try:
-            ticks = Path(f'/proc/{leader.pid}/stat').read_text().rsplit(') ', 1)[1].split()[19]
-            self.client.started(key, pid=leader.pid, pgid=leader.pid, start_ticks=ticks)
-            until(lambda: helper_file.exists() and helper_file.read_text().strip().isdigit())
-            helper_pid = int(helper_file.read_text().strip())
-            # Wait for leader to exit and be reaped while helper stays alive in the same PGID/SID
-            leader.wait(5)
-            self.assertIsNone(rb._stat(leader.pid))
-            self.assertFalse(rb._gone(leader.pid))
-            # Simulate Linux < 6.9 returning EINVAL ONLY for PIDFD_SIGNAL_PROCESS_GROUP (flags != 0)
+            until(lambda: marker.exists() and len(marker.read_text().split()) == 3, timeout=5)
+            leader_pid, helper_pid, _lease_id = marker.read_text().split()
+            leader_pid, helper_pid = int(leader_pid), int(helper_pid)
+            self.assertIsNone(rb._stat(leader_pid))
+            self.assertFalse(rb._gone(leader_pid))
             real_signal_fd = rb._signal_fd
             def old_kernel_signal_fd(fd, sig, flags=0):
                 if flags:
@@ -1281,10 +1313,68 @@ time.sleep(20)
                 return real_signal_fd(fd, sig, 0)
             with patch.object(rb, '_signal_fd', side_effect=old_kernel_signal_fd):
                 self.client._call('cancel', scope='run')
-                until(lambda: rb._gone(leader.pid), timeout=5)
+                until(lambda: rb._gone(leader_pid), timeout=5)
                 until(lambda: self.book.snapshot()['active_leases'] == 0, timeout=5)
-            self.assertTrue(rb._gone(leader.pid))
+            g.wait(5)
+            self.assertEqual(g.returncode, 0)
+            self.assertTrue(rb._gone(leader_pid))
             self.assertEqual(self.book.snapshot()['active_leases'], 0)
+        finally:
+            if helper_pid is not None:
+                try:
+                    os.kill(helper_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            if g.poll() is None:
+                g.kill()
+                g.wait(3)
+
+    @unittest.skipUnless(rb.LINUX, 'requires Linux procfs and pidfd')
+    def test_old_kernel_member_scan_skips_eacces_and_refuses_unanchored_pgid(self):
+        # Part A: unrelated /proc/<pid>/stat raising EACCES before owned helper must NOT abort cleanup
+        helper_file = self.root / 'eacces_helper_pid'
+        script = (
+            'import subprocess, sys, time\n'
+            'h = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])\n'
+            'open(sys.argv[1], "w").write(str(h.pid))\n'
+            'time.sleep(30)\n'
+        )
+        leader = subprocess.Popen([sys.executable, '-c', script, str(helper_file)], start_new_session=True)
+        helper_pid = None
+        try:
+            until(lambda: helper_file.exists() and helper_file.read_text().strip().isdigit(), timeout=5)
+            helper_pid = int(helper_file.read_text().strip())
+            ticks = Path(f'/proc/{leader.pid}/stat').read_text().rsplit(') ', 1)[1].split()[19]
+            attempt = rb._Attempt('run', (os.getpid(), '0'), time.monotonic() + 10)
+            attempt.pid = leader.pid
+            attempt.ticks = ticks
+            attempt.pidfd = rb._pidfd_open(leader.pid)
+            real_stat = rb._stat
+            real_listdir = os.listdir
+            real_signal_fd = rb._signal_fd
+            try:
+                def listdir_with_forbidden(path):
+                    if path == '/proc':
+                        return ['99999998', *real_listdir(path)]
+                    return real_listdir(path)
+                def stat_with_eacces(pid):
+                    if pid == 99999998:
+                        raise PermissionError(errno.EACCES, 'unreadable foreign proc entry')
+                    return real_stat(pid)
+                def old_kernel_signal_fd(fd, sig, flags=0):
+                    if flags:
+                        raise OSError(errno.EINVAL, 'unsupported pidfd group flag')
+                    return real_signal_fd(fd, sig, 0)
+                with (
+                    patch('os.listdir', side_effect=listdir_with_forbidden),
+                    patch.object(rb, '_stat', side_effect=stat_with_eacces),
+                    patch.object(rb, '_signal_fd', side_effect=old_kernel_signal_fd),
+                ):
+                    attempt.signal_registered()
+                leader.wait(5)
+                until(lambda: rb._stat(helper_pid) is None or rb._stat(helper_pid)[0] == b'Z', timeout=5)
+            finally:
+                attempt.close()
         finally:
             if helper_pid is not None:
                 try:
@@ -1294,6 +1384,32 @@ time.sleep(20)
             if leader.poll() is None:
                 leader.kill()
                 leader.wait(3)
+
+        # Part B: unanchored dead leader + mocked later-session member reusing same numeric PGID -> ZERO signals
+        unanchored = rb._Attempt('run', None, time.monotonic() + 10)
+        unanchored.pid = 424242
+        unanchored.ticks = '100'
+        unanchored.pidfd = None
+        unanchored.guardian_fd = None
+        def fake_stat(pid):
+            if pid == 424242:
+                return None  # registered leader already exited & reaped
+            if pid == 555555:
+                return (b'S', 1, 424242, 424242, '200')  # later session reusing numeric PGID/SID
+            return None
+        with (
+            patch('os.listdir', return_value=['555555']),
+            patch.object(rb, '_stat', side_effect=fake_stat),
+            patch.object(rb, '_pidfd_open') as mock_pidfd,
+            patch.object(rb, '_signal_fd') as mock_sigfd,
+            patch('os.kill') as mock_kill,
+            patch('os.killpg') as mock_killpg,
+        ):
+            unanchored.signal_registered()
+            mock_pidfd.assert_not_called()
+            mock_sigfd.assert_not_called()
+            mock_kill.assert_not_called()
+            mock_killpg.assert_not_called()
 
     def test_cached_oom_event_holds_brake_until_fresh_stable_sample_or_drain(self):
         now = time.monotonic()

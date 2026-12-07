@@ -132,14 +132,16 @@ def collect_evidence(native, parent, targets):
         }
         if fam_payload is not None and (end / "extension/telomere-result.json").is_file():
             evidence_files["extension/telomere-result.json"] = (end / "extension/telomere-result.json").stat().st_size
+        primary = [read] if (linker_verified and read != "assembled_telomere") else []
         evidence[k] = dict(
             trim=t,
             net=len(ext) - t,
             extension=ext,
             # A family motif marker is not a sequenced molecule; require real
-            # supporting read IDs (either in connection_info or sealed inside the
-            # verified winning assembled_telomere round receipt).
-            reads=sorted(set(([] if read == "assembled_telomere" else [read]) + supporting)),
+            # supporting read IDs backed by a verified linker (either matching
+            # connection_info.linker_file or sealed inside the verified winning
+            # assembled_telomere round receipt).
+            reads=sorted(set(primary + supporting)),
             support_tier="tool_native_read_support" if tier == "NA" else tier,
             method=row["Connection_type"],
             winner=read,
