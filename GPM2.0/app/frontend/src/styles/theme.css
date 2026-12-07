@@ -200,14 +200,7 @@ textarea { background: var(--surface-panel); color: var(--text-primary); }
   --grt-mummer-stroke: rgba(162, 150, 180, 0.55);
   --grt-minimap-fill: rgba(130, 161, 157, 0.16);
   --grt-minimap-stroke: rgba(139, 168, 164, 0.55);
-  --end-marker-tel-dot: #e06c77;
-  --end-marker-tel-bg: rgba(224, 108, 119, 0.22);
-  --end-marker-tel-border: rgba(224, 108, 119, 0.64);
-  --end-marker-tel-text: #f7b8be;
-  --end-marker-tel-ring: rgba(224, 108, 119, 0.28);
-  --end-marker-cen-dot: #2dd4bf;
-  --end-marker-cen-bg: rgba(45, 212, 191, 0.18);
-  --end-marker-cen-border: rgba(45, 212, 191, 0.58);
-  --end-marker-cen-text: #99f6e4;
-  --end-marker-cen-ring: rgba(45, 212, 191, 0.26);
+  --end-marker-tel-color: #d65a66;
+  --end-marker-cen-color: #14b8a6;
+  --end-marker-toggle-active-bg: var(--surface-muted, #243041);
 }

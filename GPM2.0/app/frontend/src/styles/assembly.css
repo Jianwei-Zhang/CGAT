@@ -1598,10 +1598,10 @@
 [data-show-centromeres="false"] [data-path-mark="cen"] { display: none; }
 
 .track-telomere-marker {
-  fill: #b33f4a;
+  fill: var(--end-marker-tel-color, #b33f4a);
   stroke: var(--theme-line, #ffffff);
   stroke-width: 0.8;
-  opacity: 0.9;
+  opacity: 0.92;
   pointer-events: all;
   cursor: pointer;
   transition: opacity 110ms ease, stroke-width 110ms ease, filter 110ms ease;
@@ -1615,38 +1615,22 @@
   filter: brightness(1.14);
 }
 
-.track-telomere-marker.is-rule-1 {
-  fill: #b33f4a;
-}
-
-.track-telomere-marker.is-rule-2 {
-  fill: #7b5db8;
-}
-
-.track-telomere-marker.is-rule-3 {
-  fill: #2f7d73;
-}
-
-.track-telomere-marker.is-rule-4 {
-  fill: #c27a25;
-}
-
-.track-telomere-marker.is-rule-5 {
-  fill: #4e78a8;
-}
-
-.track-telomere-marker.is-rule-6 {
-  fill: #8b5a2b;
-}
-
 .track-centromere-marker {
-  fill: #0f766e;
+  fill: var(--end-marker-cen-color, #0f766e);
   stroke: var(--theme-line, #ffffff);
   stroke-width: 0.9;
   opacity: 0.92;
   pointer-events: all;
   cursor: pointer;
   transition: opacity 110ms ease, stroke-width 110ms ease, filter 110ms ease;
+}
+
+[data-path-mark="tel"] {
+  fill: var(--end-marker-tel-color, #b33f4a);
+}
+
+[data-path-mark="cen"] {
+  fill: var(--end-marker-cen-color, #0f766e);
 }
 
 .track-centromere-marker:hover {
