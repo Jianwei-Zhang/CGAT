@@ -19,6 +19,7 @@ except ModuleNotFoundError:
     from ..project_minimap import mapping_flags
 
 from .repair_common import *
+from .source_store import IndexedSourceCatalog, LazyDonorRecords
 from .source_intervals import SourceAuthorization, attach_authorizations
 from .structural_support import OverlapSupport, ReferenceSupport, POLICY as SOURCE_SUPPORT_POLICY
 from .repair_mummer import (
@@ -745,7 +746,8 @@ def run_step1(
     try:
         # Published D0 members are whole, forward source records. Reuse their
         # original strings; the entry context already bound the D0 FASTA and registry.
-        donor_records = {r["fasta_record_name"]: sources[r["dataset_name"], r["contig_name"]] for r in donor_members}
+        donor_records = (LazyDonorRecords(sources, donor_members) if isinstance(sources, IndexedSourceCatalog) else
+                         {r["fasta_record_name"]: sources[r["dataset_name"], r["contig_name"]] for r in donor_members})
         members_by_record = {row["fasta_record_name"]: row for row in donor_members}
         fragment_rows = [
             row

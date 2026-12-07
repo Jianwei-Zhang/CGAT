@@ -19,6 +19,7 @@ from typing import Iterable
 
 from .common import *
 from .stage_schema import *
+from .source_store import open_sources
 
 def read_single(path: Path, header: list[str] | None = None) -> dict[str, str]:
     rows = read_tsv(path, header)
@@ -69,7 +70,7 @@ def atomic_write_json(path: Path, value: object, *, pretty: bool = False) -> Non
 def json_hash(value: object) -> str:
     return sha256_bytes(canonical_json(value).encode("utf-8"))
 
-def source_catalog(server_dir: Path) -> dict[tuple[str, str], str]:
+def source_catalog(server_dir: Path):
     datasets = read_tsv(
         workspace_join(server_dir, "metadata/datasets.tsv"),
         [
@@ -81,13 +82,13 @@ def source_catalog(server_dir: Path) -> dict[tuple[str, str], str]:
             "self_alignment_available",
         ],
     )
-    sources: dict[tuple[str, str], str] = {}
-    for dataset in datasets:
-        for name, sequence in read_fasta(workspace_join(server_dir, dataset["fasta_relpath"])):
-            key = (dataset["dataset_name"], name)
-            if key in sources:
-                fail(f"duplicate source identity: {key[0]}:{key[1]}")
-            sources[key] = sequence
+    # Schema-6 user-backbone producers have their own byte-sealed code and
+    # depend on the Python string/regex API. Do not change their freeze.
+    sources = open_sources(
+        ((d["dataset_name"], workspace_join(server_dir, d["fasta_relpath"]),
+          workspace_join(server_dir, d["fai_relpath"]) if d["fai_relpath"] else None) for d in datasets),
+        eager=workspace_join(server_dir, "metadata/backbone_entry.json").is_file(),
+    )
     locator_keys = {
         (row["dataset_name"], row["seq_name"])
         for row in read_tsv(

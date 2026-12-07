@@ -19,10 +19,10 @@ import json
 from pathlib import Path
 
 from .common import canonical_json, read_tsv, sha256_file, stable_id
-from .q0_publication import FREEZE, FREEZE_SCHEMA, FREEZE_SCHEMAS, validate_prepared_q0
+from .q0_publication import FREEZE, FREEZE_SCHEMA, FREEZE_SCHEMAS, source_profile, validate_prepared_q0
 from .q0_breakpoints import crosses
 from .reference_rows import ReferenceRows
-from .q0_sources import Interval, Q0EvidenceError, SourceKey, merged_intervals, split_source, subtract_intervals
+from .q0_sources import Interval, Q0EvidenceError, SourceKey, merged_intervals, subtract_intervals
 
 POLICY_VERSION = "live_source_intervals_v1"
 
@@ -135,10 +135,7 @@ class SourceAuthorization:
             informative = {}
             for key, sequence in sources.items():
                 source = SourceKey(*key)
-                try:
-                    informative[source] = tuple(part.interval for part in split_source(source, sequence).segments)
-                except Q0EvidenceError:
-                    informative[source] = ()
+                informative[source] = source_profile(key, sequence)[2]
             chromosomes = None
             fingerprint = stable_id(POLICY_VERSION, [members, [(asdict(k), [asdict(i) for i in v]) for k, v in sorted(informative.items())]])
         else:

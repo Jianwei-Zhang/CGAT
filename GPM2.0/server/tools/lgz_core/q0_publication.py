@@ -14,15 +14,18 @@ except ModuleNotFoundError:
 
 from collections import defaultdict
 from dataclasses import asdict
+import hashlib
 import json
 from pathlib import Path
 
-from .common import (CHR_ASSIGNMENT_FIELDS, DONOR_MEMBER_FIELDS, EVIDENCE_FIELDS, Q_SEGMENT_FIELDS, canonical_json, read_fasta, read_tsv,
+from .common import (CHR_ASSIGNMENT_FIELDS, DONOR_MEMBER_FIELDS, EVIDENCE_FIELDS, Q_SEGMENT_FIELDS, canonical_json, read_tsv,
                      reverse_complement, sha256_bytes, sha256_file, stable_id, write_tsv)
 from .q0_backbone_prepare import Backbone
 from .q0_breakpoints import CONSTRUCTION, SELECTOR, crosses, review, require, validate_arm_index
 from .q0_preparation import artifact_path
 from .q0_sources import Interval, Q0EvidenceError, SourceKey, merged_intervals, split_source, subtract_intervals
+from .source_store import open_sources, LazySequence
+from .common import DNA_ALPHABET, chunk_n_runs, sequence_chunks
 from .stage_replay import source_assignment
 
 PACKAGE_SCHEMA_VERSION = "4"
@@ -71,6 +74,20 @@ def cut_map(decisions):
 
 
 def source_profile(key, sequence):
+    if isinstance(sequence, LazySequence):
+        digest = hashlib.sha256()
+        valid = bool(sequence)
+
+        def blocks():
+            nonlocal valid
+            for block in sequence.iter_chunks():
+                digest.update(block.encode("ascii"))
+                valid = valid and not (set(block) - DNA_ALPHABET)
+                yield block
+
+        gaps = [Interval(a, b) for a, b in chunk_n_runs(blocks(), 100)]
+        spans = subtract_intervals(Interval(0, len(sequence)), gaps) if valid else ()
+        return valid, digest.hexdigest(), spans
     try:
         index = split_source(SourceKey(*key), sequence)
     except Q0EvidenceError:
@@ -290,8 +307,7 @@ def validate_prepared_q0(root: Path, *, source_root: Path | None = None, expecte
     for relative, digest in envelope["artifact_hashes"].items():
         if sha256_file(resolve(relative)) != digest:
             raise Q0EvidenceError(f"q0 raw alignment evidence changed: {relative}")
-    sources = {(dataset, name): sequence for dataset, relative in frozen["source_fastas"].items()
-               for name, sequence in read_fasta(resolve(relative))}
+    sources = open_sources((dataset, resolve(relative), None) for dataset, relative in frozen["source_fastas"].items())
     if len(frozen["sources"]) != len(sources) or {(r["source"]["dataset"], r["source"]["contig"]) for r in frozen["sources"]} != set(sources):
         raise Q0EvidenceError("q0 freeze sources do not cover original FASTAs")
     fallback = decisions.get("primary_fallback")
@@ -338,11 +354,28 @@ def validate_prepared_q0(root: Path, *, source_root: Path | None = None, expecte
     rows = [row for row in read_tsv(resolve("metadata/grt_q_segments.tsv"), Q_SEGMENT_FIELDS) if row["q_version"] == "q0"]
     if rows != q0_rows(decisions, assignments) or row_hash(rows, Q_SEGMENT_FIELDS) != frozen["q0_rows_sha256"]:
         raise Q0EvidenceError("q0 source mapping differs from selected paths")
-    reconstructed = defaultdict(list)
+    # Compare the reconstruction as a stream; do not retain a second copy of Q0.
+    published_q = open_sources([("q0", resolve("grt/q/q0.fa"), None)])
+    positions = defaultdict(int)
+
+    def compare(chrom, length, source=None, interval=None, strand="+"):
+        target = published_q.get(("q0", chrom))
+        pos = positions[chrom]
+        if target is None or pos + length > len(target):
+            raise Q0EvidenceError("q0 cannot be reconstructed from selected original sources")
+        observed = sequence_chunks(target, pos, pos+length)
+        if source is None:
+            matches = all(block.count("N") == len(block) for block in observed)
+        else:
+            expected = sequence_chunks(source, interval.start, interval.end, strand=strand)
+            matches = all(a == b for a, b in zip(observed, expected, strict=True))
+        if not matches:
+            raise Q0EvidenceError("q0 cannot be reconstructed from selected original sources")
+        positions[chrom] += length
     for row in rows:
         length = int(row["q_end"]) - int(row["q_start"]) + 1
         if row["segment_kind"] == "gap":
-            reconstructed[row["chr"]].append("N" * length)
+            compare(row["chr"], length)
             continue
         source = SourceKey(row["dataset_name"], row["contig_name"])
         interval = Interval(int(row["source_start"]) - 1, int(row["source_end"]))
@@ -352,19 +385,20 @@ def validate_prepared_q0(root: Path, *, source_root: Path | None = None, expecte
         if any(interval.intersection(other) for other in actual_occupied[source]):
             raise Q0EvidenceError("q0 repeats an occupied source interval")
         actual_occupied[source].append(interval)
-        piece = sequence[interval.start:interval.end]
-        reconstructed[row["chr"]].append(piece if row["orientation"] == "+" else reverse_complement(piece))
+        compare(row["chr"], length, sequence, interval, row["orientation"])
     for search in [*decisions['searches'].values(), *(r for r in (fallback or {}).get('records', ()) if 'path' in r)]:
         if search["path"] is None:
             continue
         for join in search["path"]["joins"]:
             if join["kind"] == "input_assembly_gap":
                 source, interval = SourceKey(**join["gap_source"]), Interval(**join["gap_interval"])
-                sequence = sources[(source.dataset, source.contig)][interval.start:interval.end]
-                if len(sequence) != join["n_bp"] or set(sequence) != {"N"} or any(interval.intersection(i) for i in actual_occupied[source]):
+                sequence = sources[(source.dataset, source.contig)]
+                if (interval.end > len(sequence) or interval.length != join["n_bp"]
+                        or any(block.count("N") != len(block) for block in sequence_chunks(sequence, interval.start, interval.end))
+                        or any(interval.intersection(i) for i in actual_occupied[source])):
                     raise Q0EvidenceError("invalid or repeated original q0 N interval")
                 actual_occupied[source].append(interval)
-    if {chromosome: "".join(parts) for chromosome, parts in reconstructed.items()} != dict(read_fasta(resolve("grt/q/q0.fa"))):
+    if positions != {chrom: len(seq) for (_, chrom), seq in published_q.items()}:
         raise Q0EvidenceError("q0 cannot be reconstructed from selected original sources")
     if current:
         published = source_occupancy(Backbone({}, decisions))
@@ -399,7 +433,8 @@ def validate_prepared_q0(root: Path, *, source_root: Path | None = None, expecte
         if read_tsv(resolve(donor_set["manifest_relpath"]), DONOR_MEMBER_FIELDS) != rows_for_set:
             raise Q0EvidenceError("frozen donor manifest differs from member registry")
         fasta = resolve(donor_set["fasta_relpath"])
-        records = dict(read_fasta(fasta)) if fasta.stat().st_size else {}
+        index = open_sources([(set_id, fasta, None)] if fasta.stat().st_size else [])
+        records = {name: index[ds, name] for ds, name in index}
         if set(records) != {row["fasta_record_name"] for row in rows_for_set}:
             raise Q0EvidenceError("frozen donor FASTA inventory differs from its manifest")
         donor_records[set_id] = records

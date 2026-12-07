@@ -324,6 +324,12 @@ class OuterCheckpointManager:
         outputs = self._output_identities(prepared)
         if expect_no_outputs and outputs:
             raise OrchestrationContractError("empty chromosome plan unexpectedly declares outputs")
+        if not strict_verify() and prepared.kind == "q0_chromosome_alignments":
+            # Re-stat the original inputs before publishing a fast receipt. No
+            # second tool probe, directory walk, or chromosome-sized hash.
+            before = prepared.input_payload["inputs"]
+            if self._identities(self.server_dir / row["path"] for row in before) != before:
+                raise OrchestrationContractError("q0 alignment inputs changed during execution")
         if strict_verify() and prepared.kind == "q0_chromosome_alignments":
             # Bind outputs to the inputs captured BEFORE execution, including
             # manual runs. A new manager also refreshes tool/option identities.

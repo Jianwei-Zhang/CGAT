@@ -16,6 +16,7 @@ from pathlib import Path
 from .common import *
 from .stage_schema import *
 from .stage_io import *
+from .source_store import IndexedSourceCatalog
 
 def stage_status_row(server_dir: Path, result: dict[str, object]) -> dict[str, object]:
     stage = str(result["stage"])
@@ -60,11 +61,9 @@ def read_donor_fragments(
         start, end = int(row["fragment_start"]), int(row["fragment_end"])
         if not (1 <= start <= end <= len(sequence)):
             fail("D0 fragment has invalid member coordinates")
-        fragment = sequence[start - 1 : end]
         if (
-            int(row["fragment_length"]) != len(fragment)
-            or row["sequence_sha256"] != sha256_ascii(fragment)
-            or has_n_run(fragment)
+            int(row["fragment_length"]) != end-start+1
+            or row["sequence_sha256"] != sha256_interval(sequence, start-1, end)
         ):
             fail("D0 fragment content or checksum is invalid")
         actual_by_record[row["fasta_record_name"]].append((start, end))
@@ -148,19 +147,13 @@ def verify_donor_freeze(
     if manifest_rows != member_rows:
         fail("frozen ordinary donor manifest differs from member registry")
     if verify_fragments and not trust_upstream():
-        read_donor_fragments(
-            server_dir,
-            donor_set,
-            member_rows,
-            dict(read_fasta_allow_empty(donor_path)),
-        )
+        files = [("D0", donor_path, None)] if donor_path.stat().st_size else []
+        with IndexedSourceCatalog(files) as frozen:
+            read_donor_fragments(server_dir, donor_set, member_rows, {name: frozen[ds, name] for ds, name in frozen})
     return donor_set, member_rows, published_stage_row(server_dir, "donor_freeze", recipe["donor_set_id"])
 
 
 def _verify_repair_sources(sources, rows, threads):
-    # Check the already loaded strings, not the source files. Bound temporary
-    # ASCII buffers per active thread even for a chromosome-sized contig.
-    from hashlib import sha256
     todo, lock = iter(rows), Lock()
     def worker():
         while True:
@@ -169,10 +162,8 @@ def _verify_repair_sources(sources, rows, threads):
             if row is None:
                 return
             key = row["source"]["dataset"], row["source"]["contig"]
-            sequence, digest = sources[key], sha256()
-            for start in range(0, len(sequence), 1 << 20):
-                digest.update(sequence[start:start + (1 << 20)].encode("ascii"))
-            if digest.hexdigest() != row["sequence_sha256"]:
+            digest = sources.sha256(key) if isinstance(sources, IndexedSourceCatalog) else sha256_ascii(sources[key])
+            if digest != row["sequence_sha256"]:
                 fail(f"LGZ repair original source differs from frozen sequence: {key}")
 
     slots = min(threads, len(rows))
@@ -200,6 +191,12 @@ def published_repair_freeze(root, stage_row, recipe, q0_rows, sources, threads, 
     if frozen["schema"] not in FREEZE_SCHEMAS or frozen["selection"] != SELECTION:
         fail("unsupported LGZ repair donor freeze")
     if trust_upstream():
+        for row in frozen["sources"]:
+            key = row["source"]["dataset"], row["source"]["contig"]
+            if key not in sources or len(sources[key]) != row["length"]:
+                fail(f"LGZ repair original source differs from frozen sequence: {key}")
+            if isinstance(sources, IndexedSourceCatalog):
+                sources[key].record.check()
         return frozen
     # Immutable consumer inputs only. The per-version rows live in two mutable
     # registries: Q1/Q2 may already exist on resume, so bind only their Q0 rows.

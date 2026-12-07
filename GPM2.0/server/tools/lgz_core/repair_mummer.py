@@ -154,7 +154,7 @@ class MummerExecution:
             recipe = {"tools": {n: command_identity(v) for n,v in tools.items()},
                       "parameters": lgz_mummer_parameters(1)}
             screen = kind == "screen"
-            _, _, key, directory, _ = raw_mummer_cache_identity(
+            _, key, directory, _ = raw_mummer_cache_identity(
                 args[0], [], query_digest, tools, self.inputs[index], screen=screen)
             probe = ()
             if self.gate.mode == 'adaptive':
@@ -204,15 +204,14 @@ def prepare_mummer_inputs(
     parent.mkdir(parents=True, exist_ok=True)
     inputs = {}
     for index, partition in enumerate(partitions, start=1):
-        payload = fasta_bytes(partition)
-        digest = sha256_bytes(payload)
+        digest = wrapped_fasta_sha256(partition)
         path = parent / f"{digest}.fa"
         if not path.is_file() or sha256_file(path) != digest:
             descriptor, name = tempfile.mkstemp(prefix=f".{digest}.", dir=parent)
             temporary = Path(name)
             try:
-                with os.fdopen(descriptor, "wb") as handle:
-                    handle.write(payload)
+                with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as handle:
+                    write_fasta_records(handle, partition)
                 os.replace(temporary, path)
             finally:
                 temporary.unlink(missing_ok=True)
@@ -886,15 +885,14 @@ def raw_mummer_cache_identity(
     tools: dict[str, dict[str, str]],
     prepared_input: PreparedMummerInput | None = None,
     *, screen=False,
-) -> tuple[bytes | None, dict[str, object], str, Path, list[str]]:
+) -> tuple[dict[str, object], str, Path, list[str]]:
     """Numerical identity; a screen version never aliases a full-query key."""
-    target_payload = None if prepared_input is not None else fasta_bytes(partition)
-    target_sha256 = prepared_input.sha256 if prepared_input is not None else sha256_bytes(target_payload)
+    target_sha256 = prepared_input.sha256 if prepared_input is not None else wrapped_fasta_sha256(partition)
     payload = raw_recipe(query_sha256, target_sha256, tools, screen=screen)
     namespace = "raw_mummer_screen" if screen else "raw_mummer"
     fingerprint = json_hash(payload)
     cache_dir = workspace_join(server_dir, f"grt/cache/step12/{namespace}/v1", fingerprint)
-    return target_payload, payload, fingerprint, cache_dir, ["result.coords", *MUMMER_LOG_NAMES]
+    return payload, fingerprint, cache_dir, ["result.coords", *MUMMER_LOG_NAMES]
 
 
 
@@ -964,9 +962,9 @@ def complete_raw_mummer_cache(
     execution: MummerExecution | None = None,
 ) -> bool:
     """Return true only when every full-query partition cache is validated."""
-    query_sha256 = sha256_bytes(fasta_bytes([(chromosome, q_sequence)]))
+    query_sha256 = wrapped_fasta_sha256([(chromosome, q_sequence)])
     for index, partition in enumerate(target_partitions, start=1):
-        _target, _payload, fingerprint, cache_dir, names = raw_mummer_cache_identity(
+        _payload, fingerprint, cache_dir, names = raw_mummer_cache_identity(
             server_dir, partition, query_sha256, tools,
             execution.inputs[index] if execution is not None else None,
         )
@@ -1018,7 +1016,7 @@ def cached_mummer_partition(
     """Cache numerical alignments independently of repair stage/provenance."""
     started = time.monotonic()
     label = f"part-{index:04d}"
-    target_payload, payload, fingerprint, cache_dir, names = raw_mummer_cache_identity(
+    payload, fingerprint, cache_dir, names = raw_mummer_cache_identity(
         server_dir, partition, query_sha256, tools, prepared_input
     )
     locations = raw_locations(cache_dir, execution)
@@ -1037,8 +1035,7 @@ def cached_mummer_partition(
         work = mummer_attempt.scratch(temporary, label)
         target_path = prepared_input.path if prepared_input is not None else work / "target.fa"
         if prepared_input is None:
-            target_path.write_bytes(target_payload)
-        del target_payload
+            write_fasta(target_path, partition)
         if target_kind == "ordinary_donor" and prepared_input is None:
             write_tsv(target_path.with_suffix(".manifest.tsv"), DONOR_MEMBER_FIELDS,
                       [members_by_record[name] for name, _sequence in partition])
@@ -1117,7 +1114,7 @@ def cached_mummer_screen_partition(
     """Publish or reuse the immutable window-domain numerical result."""
     started = time.monotonic()
     label = f"part-{index:04d}"
-    target_payload, payload, fingerprint, primary, names = raw_mummer_cache_identity(
+    payload, fingerprint, primary, names = raw_mummer_cache_identity(
         server_dir, partition, query_sha256, tools, prepared_input, screen=True)
     locations = raw_locations(primary, execution, True)
     cache_dir = locations[0]
@@ -1142,8 +1139,7 @@ def cached_mummer_screen_partition(
         work = mummer_attempt.scratch(temporary, label)
         target_path = prepared_input.path if prepared_input is not None else work / "target.fa"
         if prepared_input is None:
-            target_path.write_bytes(target_payload)
-        del target_payload
+            write_fasta(target_path, partition)
         delta = work / "result.delta"
         filtered = work / "filtered.delta"
         coords = work / "result.coords"
@@ -1262,10 +1258,7 @@ def wrapped_fasta_sha256(records):
         def write(self, text):
             digest.update(text.encode('utf-8'))
 
-    sink = Sink()
-    for name, seq in records:
-        sink.write(f'>{name}\n')
-        write_wrapped_sequence(sink, seq, 0, len(seq))
+    write_fasta_records(Sink(), records)
     return digest.hexdigest()
 
 

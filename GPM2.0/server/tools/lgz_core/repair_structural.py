@@ -1532,7 +1532,7 @@ def late_dovetails(
             k = (ds, seg["contig_name"])
             domain = (seg["source_start"] - 1, seg["source_end"])
             proof.setdefault("source_slices", []).append(
-                dict(source=k, domain=domain, sha256=sha256_ascii(sources[k][domain[0] : domain[1]]))
+                dict(source=k, domain=domain, sha256=sha256_interval(sources[k], *domain))
             )
         n = proof["right_span"]
         start = sum(s["length"] for s in path[:i])

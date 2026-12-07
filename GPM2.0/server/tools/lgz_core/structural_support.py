@@ -164,14 +164,6 @@ class OverlapSupport:
     def __init__(self, sources, reference=None):
         self.sources = sources
         self.reference = reference or ReferenceSupport()
-        self.oriented = {}
-
-    def sequence(self, key, orientation):
-        cache_key = (*key, orientation)
-        if cache_key not in self.oriented:
-            text = self.sources[key]
-            self.oriented[cache_key] = text if orientation == "+" else reverse_complement(text)
-        return self.oriented[cache_key]
 
     def prove(self, left, right, overlap, candidate):
         proof = {"policy": POLICY, "overlap_bp": overlap, "status": "rejected"}
@@ -217,13 +209,22 @@ class OverlapSupport:
         if guide_key not in self.sources:
             return reject("missing_sequence_guide")
         orientation = str(candidate.get("orientation", "+"))
-        guide = self.sequence(guide_key, orientation)
-        left_pos, right_pos = _unique_position(guide, before), _unique_position(guide, after)
+        guide = self.sources[guide_key]
+        def oriented_position(needle):
+            if orientation == "+":
+                return _unique_position(guide, needle)
+            pos = _unique_position(guide, reverse_complement(needle))
+            return None if pos is None else len(guide) - pos - len(needle)
+
+        def oriented_slice(lo, hi):
+            return guide[lo:hi] if orientation == "+" else reverse_complement(guide[len(guide)-hi:len(guide)-lo])
+
+        left_pos, right_pos = oriented_position(before), oriented_position(after)
         if left_pos is None or right_pos is None:
             return reject("nonunique_or_missing_guide_flanks")
         if right_pos != left_pos + flank + overlap:
             return reject("guide_flank_geometry_disagrees")
-        middle = guide[left_pos+flank:right_pos]
+        middle = oriented_slice(left_pos+flank, right_pos)
         if set(middle) - set("ACGT") or sum(a == b for a, b in zip(middle, common)) / overlap < POLICY["guide_identity"]:
             return reject("guide_does_not_support_shared_overlap")
         start, end = left_pos, right_pos + flank
@@ -236,7 +237,7 @@ class OverlapSupport:
             return reject("guide_support_outside_alignment_evidence")
         proof.update(status="supported", guide_source={"dataset": guide_key[0], "contig": guide_key[1]},
                      guide_interval={"start": start, "end": end}, guide_orientation=orientation,
-                     guide_sequence_sha256=sha256_bytes(guide[left_pos:right_pos+flank].encode("ascii")),
+                     guide_sequence_sha256=sha256_bytes(oriented_slice(left_pos, right_pos+flank).encode("ascii")),
                      overlap_sequence_sha256=sha256_bytes(common.encode("ascii")))
         return proof
 

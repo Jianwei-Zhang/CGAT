@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import csv
 import io
-import re
 from bisect import bisect_left
 from contextlib import contextmanager
 from itertools import islice
@@ -11,7 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryFile
 from weakref import finalize
 
-_N_RUN = re.compile("N+")
+from .common import iter_n_runs
 
 
 class DonorGaps:
@@ -26,12 +25,9 @@ class DonorGaps:
         if target not in self.runs:
             seq = self.records[target]
             starts, ends = [], []
-            pos = seq.find("N" * 100)
-            while pos >= 0:
-                stop = _N_RUN.match(seq, pos).end()
+            for pos, stop in iter_n_runs(seq, 100):
                 starts.append(pos)
                 ends.append(stop)
-                pos = seq.find("N" * 100, stop)
             self.runs[target] = starts, ends
         starts, ends = self.runs[target]
         i = bisect_left(ends, start + 100)

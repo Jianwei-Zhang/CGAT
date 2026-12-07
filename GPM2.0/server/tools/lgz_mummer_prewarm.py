@@ -449,7 +449,7 @@ def run(a):
                         )
                     )
                     continue
-                _, payload, key, _, names = engine.raw_mummer_cache_identity(
+                payload, key, _, names = engine.raw_mummer_cache_identity(
                     ws, [], qsha, tools, prepared[j], screen=screen
                 )
                 dest = out / key

@@ -150,6 +150,8 @@ def sha256_bytes(value: bytes) -> str:
 
 def sha256_ascii(sequence: str, chunk_size: int = 4 << 20) -> str:
     """Hash an ASCII sequence in bounded chunks to avoid large temp buffers and long GIL holds."""
+    if hasattr(sequence, "iter_chunks"):
+        return sha256_interval(sequence, 0, len(sequence))
     if len(sequence) <= chunk_size:
         return hashlib.sha256(sequence.encode("ascii")).hexdigest()
     digest = hashlib.sha256()
@@ -157,10 +159,58 @@ def sha256_ascii(sequence: str, chunk_size: int = 4 << 20) -> str:
         digest.update(sequence[offset : offset + chunk_size].encode("ascii"))
     return digest.hexdigest()
 
+def sequence_chunks(sequence, start, end, *, strand="+"):
+    if hasattr(sequence, "iter_chunks"):
+        yield from sequence.iter_chunks(start=start, end=end, strand=strand)
+    elif strand == "+":
+        for i in range(start, end, 1 << 20):
+            yield sequence[i:min(i + (1 << 20), end)]
+    else:
+        for i in range(end, start, -(1 << 20)):
+            yield reverse_complement(sequence[max(start, i - (1 << 20)):i])
+
+
+def sha256_interval(sequence, start, end):
+    digest = hashlib.sha256()
+    for block in sequence_chunks(sequence, start, end):
+        digest.update(block.encode("ascii"))
+    return digest.hexdigest()
+
+
+_N_RUN = re.compile(r"N+")
+
+
+def chunk_n_runs(blocks, min_length):
+    # Merge runs crossing an I/O boundary before applying the cutoff.
+    offset, pending = 0, None
+    for block in blocks:
+        prefix = len(block) - len(block.lstrip("N"))
+        if pending is not None and prefix < len(block):
+            if offset + prefix - pending >= min_length:
+                yield pending, offset + prefix
+            pending = None
+        elif pending is not None:
+            offset += len(block)
+            continue
+        else:
+            prefix = 0
+        for match in _N_RUN.finditer(block, prefix):
+            if match.end() == len(block):
+                pending = offset + match.start()
+            elif match.end() - match.start() >= min_length:
+                yield offset + match.start(), offset + match.end()
+        offset += len(block)
+    if pending is not None and offset-pending >= min_length:
+        yield pending, offset
+
+
 def iter_n_runs(sequence: str, min_length: int = Q_GAP_LENGTH, chunk_size: int = 16 << 20):
     """Yield (start0, end0) for every maximal 'N' run of length >= min_length without long GIL stalls."""
     if min_length <= 0:
         raise ValueError("min_length must be positive")
+    if hasattr(sequence, "iter_chunks"):
+        yield from chunk_n_runs(sequence.iter_chunks(), min_length)
+        return
     needle = "N" * min_length
     length = len(sequence)
     step = max(chunk_size, min_length * 2)
@@ -225,8 +275,7 @@ def donor_fragment_rows(
         if cursor < len(sequence):
             intervals.append((cursor, len(sequence)))
         for start0, end0 in intervals:
-            fragment = sequence[start0:end0]
-            fragment_sha256 = sha256_ascii(fragment)
+            fragment_sha256 = sha256_interval(sequence, start0, end0)
             fragment_start = start0 + 1
             fragment_end = end0
             fragment_id = stable_id(
@@ -248,7 +297,7 @@ def donor_fragment_rows(
                     "fasta_record_name": member["fasta_record_name"],
                     "fragment_start": fragment_start,
                     "fragment_end": fragment_end,
-                    "fragment_length": len(fragment),
+                    "fragment_length": end0 - start0,
                     "sequence_sha256": fragment_sha256,
                     "left_boundary": str(start0 == 0).lower(),
                     "right_boundary": str(end0 == len(sequence)).lower(),
@@ -308,19 +357,29 @@ def write_wrapped_sequence(handle, sequence: str, start: int, end: int, *, upper
     """Write an interval with 80-character lines, without copying the whole source interval."""
     for i in range(start, end, _FASTA_BLOCK_BASES):
         j = min(i + _FASTA_BLOCK_BASES, end)
-        if uppercase:
+        if not isinstance(sequence, str):
+            block = sequence[i:j]
+            lines = _FASTA_WRAP_LINES.findall(block.upper() if uppercase else block)
+        elif uppercase:
             lines = _FASTA_WRAP_LINES.findall(sequence[i:j].upper())
         else:
             lines = _FASTA_WRAP_LINES.findall(sequence, i, j)
         handle.write("\n".join(lines) + "\n")
 
 
+def write_fasta_records(handle, records):
+    for name, sequence in records:
+        if hasattr(sequence, "write_fasta_record"):
+            sequence.write_fasta_record(handle, name)
+        else:
+            handle.write(f">{name}\n")
+            write_wrapped_sequence(handle, sequence, 0, len(sequence))
+
+
 def write_fasta(path: Path, records: Iterable[tuple[str, str]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8", newline="") as handle:
-        for name, sequence in records:
-            handle.write(f">{name}\n")
-            write_wrapped_sequence(handle, sequence, 0, len(sequence))
+        write_fasta_records(handle, records)
 
 def write_tsv(path: Path, fields: list[str], rows: Iterable[dict[str, object]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)

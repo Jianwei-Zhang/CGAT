@@ -11,6 +11,7 @@ except ModuleNotFoundError:
 
 
 from .repair_common import *
+from .source_store import IndexedSourceCatalog, LazyDonorRecords
 from .source_intervals import SourceAuthorization, attach_authorizations
 from .structural_support import OverlapSupport, ReferenceSupport, POLICY as SOURCE_SUPPORT_POLICY
 from .refill_batch import RefillBatchAlignment
@@ -894,7 +895,8 @@ def run_step2(
     temporary = Path(tempfile.mkdtemp(prefix=".step2.", dir=artifact_dir.parent))
     q_output_temporary = workspace_join(server_dir, f"grt/q/.q2.fa.tmp.{os.getpid()}")
     try:
-        donor_records = {r["fasta_record_name"]: sources[r["dataset_name"], r["contig_name"]] for r in donor_members}
+        donor_records = (LazyDonorRecords(sources, donor_members) if isinstance(sources, IndexedSourceCatalog) else
+                         {r["fasta_record_name"]: sources[r["dataset_name"], r["contig_name"]] for r in donor_members})
         members_by_record = {row["fasta_record_name"]: row for row in donor_members}
         fragment_rows = [
             row
