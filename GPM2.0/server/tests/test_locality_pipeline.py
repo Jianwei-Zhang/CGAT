@@ -59,7 +59,7 @@ class LocalityPipelineTests(unittest.TestCase):
                 facade_validate(root, publication=True, runtime=True)
 
     def test_pinned_v2_pipeline_publishes_and_detects_snapshot_tamper(self):
-        from server.tools.lgz_contract import validate_contract as facade_validate
+        from server.tools.lgz_contract import ContractError as FacadeContractError, validate_contract as facade_validate
         from server.tools.lgz_core.contract.errors import ContractError
         from server.tools.lgz_core.contract.validator import validate_contract
         from server.tools.run_outer_checkpoints import OuterCheckpointManager
@@ -97,14 +97,14 @@ class LocalityPipelineTests(unittest.TestCase):
             path.write_bytes(original.replace(b'"unaligned"', b'"unique_single_arm"', 1))
             for strict in ("0", "1"):
                 with patch.dict(os.environ, {"CGAT_STRICT_VERIFY": strict}):
-                    with self.assertRaises(ContractError):
+                    with self.assertRaises(FacadeContractError):
                         facade_validate(root, publication=True, runtime=True)
                     with self.assertRaises(ContractError):
                         validate_contract(root, publication=True)
             path.unlink()
             for strict in ("0", "1"):
                 with patch.dict(os.environ, {"CGAT_STRICT_VERIFY": strict}):
-                    with self.assertRaises(ContractError):
+                    with self.assertRaises(FacadeContractError):
                         facade_validate(root, publication=True, runtime=True)
                     with self.assertRaises(ContractError):
                         validate_contract(root, publication=True)
@@ -131,7 +131,7 @@ class LocalityPipelineTests(unittest.TestCase):
             self.assertTrue(mgr.validate_lgz_unit("grt_step1")[0])
 
     def test_layout_v2_end_to_end_pipeline_and_assignment_inputs(self):
-        from server.tools.lgz_contract import validate_contract as facade_validate
+        from server.tools.lgz_contract import ContractError as FacadeContractError, validate_contract as facade_validate
         from server.tools.lgz_core.contract.errors import ContractError
         from server.tools.run_outer_checkpoints import OuterCheckpointManager
         from server.tools.workspace_layout import WorkspaceLayout, initialize_workspace, workspace_join
@@ -176,7 +176,7 @@ class LocalityPipelineTests(unittest.TestCase):
             phys2.unlink()
             for strict in ("0", "1"):
                 with patch.dict(os.environ, {"CGAT_STRICT_VERIFY": strict}):
-                    with self.assertRaises(ContractError):
+                    with self.assertRaises(FacadeContractError):
                         facade_validate(v2_root, publication=True, runtime=True)
             phys2.write_bytes(orig)
             self.validate(v2_root)
