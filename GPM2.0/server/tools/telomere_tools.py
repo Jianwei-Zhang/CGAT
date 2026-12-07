@@ -12,6 +12,7 @@ import tempfile
 import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
+import refinement_tools as _refinement_tools
 from refinement_tools import (
     ToolError,
     current_platform,
@@ -20,9 +21,33 @@ from refinement_tools import (
     load_lock as gap_lock,
     package_receipt,
     safe_path,
-    strip_source_backed_pyc,
     validate_runtime,
 )
+
+
+def _fallback_strip_source_backed_pyc(record):
+    if not isinstance(record, dict) or not isinstance(record.get("files_sha256"), dict):
+        return record
+    files = record["files_sha256"]
+    members = set(files)
+    cleaned = {}
+    for relative, sha in files.items():
+        path = PurePosixPath(relative)
+        parts = path.name.split(".")
+        if (
+            path.parent.name == "__pycache__"
+            and path.suffix == ".pyc"
+            and len(parts) >= 3
+            and parts[0]
+            and parts[-1] == "pyc"
+            and (path.parent.parent / f"{parts[0]}.py").as_posix() in members
+        ):
+            continue
+        cleaned[relative] = sha
+    return record if len(cleaned) == len(files) else {**record, "files_sha256": cleaned}
+
+
+strip_source_backed_pyc = getattr(_refinement_tools, "strip_source_backed_pyc", _fallback_strip_source_backed_pyc)
 from telomere_config import TOOLS, canonical_tool
 from workspace_migration import durable_json, rename_synced
 from refinement_commit import inventory, sync_tree
@@ -237,6 +262,9 @@ def resolve(tool, *, install=False, prefix=None, lock=None):
         if (json.loads(receipt.read_bytes()) if receipt.exists() else None) != old:
             raise ToolError("telomere install raced against another writer")
         durable_json(receipt, actual)
-    if not receipt.is_file() or _normalize_telomere_receipt(json.loads(receipt.read_text())) != actual:
+    if (
+        not receipt.is_file()
+        or _normalize_telomere_receipt(json.loads(receipt.read_text())) != _normalize_telomere_receipt(actual)
+    ):
         raise ToolError("missing or stale telomere receipt; run install.sh")
     return actual

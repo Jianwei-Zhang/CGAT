@@ -94,3 +94,11 @@ class Lock(Case):
             }
             receipt_path.write_text(json.dumps(legacy_saved))
             self.assertEqual(resolve("degap", prefix=prefix, lock=lock), installed)
+            # Also accept when an older in-memory refinement_tools lacks strip_source_backed_pyc
+            # and returns legacy .pyc hashes in actual["managed"].
+            mocked_legacy = {
+                "tools": {"degap": {"revision": d["revision"], "manifest_sha256": d["source"]["sha256"]}},
+                "dependencies": {"python": dep_legacy},
+            }
+            with patch("telomere_tools.validate_runtime", return_value=mocked_legacy):
+                self.assertEqual(resolve("degap", prefix=prefix, lock=lock)["tool"], "degap")
