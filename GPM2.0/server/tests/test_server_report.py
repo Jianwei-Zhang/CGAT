@@ -474,7 +474,11 @@ class GrtReportIntegrationTests(unittest.TestCase):
             self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
             records = [read_json(path) for path in (report / "steps").glob("[0-9]*.json")]
             self.assertTrue(any(row["execution"] == "cache_reused" for row in records))
-            self.assertEqual(read_json(report / "steps/grt-step1.json")["execution"], "cache_reused")
+            reused = read_json(report / "steps/grt-step1.json")
+            self.assertEqual(reused["execution"], "cache_reused")
+            self.assertEqual(reused["facts"]["result"]["q_output_sha256"], stage1["facts"]["result"]["q_output_sha256"])
+            if os.environ.get("CGAT_STRICT_VERIFY") == "0":
+                self.assertEqual(reused["facts_source_run_id"], stage1["run_id"])
             (server / "grt_step2.sh").write_text("#!/bin/bash\necho deliberate-failure >&2\nexit 19\n")
             failed = helper.run_runner(server, env=environment)
             self.assertEqual(failed.returncode, 19, failed.stdout + failed.stderr)

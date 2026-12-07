@@ -179,8 +179,15 @@ class OuterCheckpointManager:
                     if stream.read(1) != b">":
                         raise OrchestrationContractError(f"{unit_id}: invalid FASTA input: {p}")
 
-    def record_lgz_outputs(self, unit_id):
+    def _lgz_command_stamp(self, command_relpath):
+        path = self._server_artifact(command_relpath)
+        stat = path.stat()
+        return [command_relpath, stat.st_size, stat.st_mtime_ns]
+
+    def record_lgz_outputs(self, unit_id, command_relpath=None):
         paths, decision = [], {}
+        if command_relpath is not None:
+            decision["command_stamp"] = self._lgz_command_stamp(command_relpath)
         for stage in LGZ_STAGE_MAP[unit_id]:
             path = workspace_join(self.server_dir, f"grt/checkpoints/{stage}.json")
             paths.append(path)
@@ -200,7 +207,7 @@ class OuterCheckpointManager:
         slug = "".join(c if c.isalnum() else "-" for c in unit_id)
         return self.checkpoint_dir / f"{slug[:48]}.{fingerprint(unit_id)[:16]}.json"
 
-    def fast_validate(self, unit_id):
+    def fast_validate(self, unit_id, command_relpath=None):
         """Read only the committed receipt and stat its recorded outputs."""
         try:
             cp = json.loads(self.checkpoint_path(unit_id).read_bytes())
@@ -215,6 +222,9 @@ class OuterCheckpointManager:
                 if (stage == 'step2' or stage == 'step1' and cp.get('stage0_dovetail') not in ('disabled', 'not_applicable')):
                     if stage + '_competition' not in cp or cp[stage + '_competition'] not in (DOVETAIL_COMPETITION, 'not_applicable'):
                         return False, "dovetail competition policy differs or is not recorded"
+            if unit_id in LGZ_STAGE_MAP and command_relpath is not None:
+                if cp.get("command_stamp") != self._lgz_command_stamp(command_relpath):
+                    return False, "LGZ command changed or not recorded"
             for record in cp["outputs"]:
                 path = self._server_artifact(record["path"])
                 size = record["size"]

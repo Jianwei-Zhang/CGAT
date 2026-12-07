@@ -659,7 +659,7 @@ class Runner:
             return ""
         return str(self.contract_channel.with_name(f"app-pair-{first}.json"))
 
-    def _terminal_validation(self, unit_id: str) -> tuple[bool, str]:
+    def _terminal_validation(self, unit_id: str, command_relpath: str) -> tuple[bool, str]:
         if unit_id == "telomere_refinement":
             from post_lgz_telomere_refinement import validate_completion
             return validate_completion(self.server_dir, self.run_id)
@@ -672,7 +672,7 @@ class Runner:
         if unit_id in LGZ_CACHE_MARKERS:
             valid, reason = self.outer_checkpoints.validate_lgz_unit(unit_id)
             if valid and not strict_verify():
-                self.outer_checkpoints.record_lgz_outputs(unit_id)
+                self.outer_checkpoints.record_lgz_outputs(unit_id, command_relpath)
             return valid, reason
         if unit_id == "finalize_evidence":
             if self.contract_channel is not None and READY in self.child_cache_markers:
@@ -856,7 +856,7 @@ class Runner:
                                     "elapsed=0.000s validated original-engine frozen LGZ; no new-engine checkpoint created")
                         continue
                     if fast_prefix:
-                        valid, reason = self.outer_checkpoints.fast_validate(unit.unit_id)
+                        valid, reason = self.outer_checkpoints.fast_validate(unit.unit_id, unit.command_relpath)
                         if valid and prior.get(unit.unit_id, {}).get("state", "success") == "success":
                             self._row(unit).update(state="success", ended_at=timestamp(), elapsed_seconds="0.000", exit_code="0")
                             atomic_write_status(self.status_path, self.status_rows)
@@ -1042,7 +1042,7 @@ class Runner:
                             continue
                         return exit_code
                     try:
-                        valid, reason = self._terminal_validation(unit.unit_id)
+                        valid, reason = self._terminal_validation(unit.unit_id, unit.command_relpath)
                     except (OSError, OrchestrationContractError) as exc:
                         valid, reason = False, str(exc)
                     if unit.unit_id == "finalize_evidence":
