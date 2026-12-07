@@ -3,7 +3,7 @@
 import csv
 import io
 import re
-from refinement_config import ConfigError, json_file, resolve, save_request, SCRIPT, TYPED_READ_OPTIONS
+from refinement_config import ConfigError, json_file, requested_read_groups, resolve, save_request, SCRIPT, TYPED_READ_OPTIONS
 from refinement_tools import TOOLS as GAP, fingerprint
 from run_orchestration import atomic_write_json, sha256_file
 from workspace_layout import WorkspaceLayout
@@ -65,6 +65,7 @@ def save_run_requests(root, options, run, *, fresh=False, saved_reads=None):
 
 def save(root, options, run, groups, *, fresh=False, standalone=False, previous_gap=None):
     layout = WorkspaceLayout.detect(root)
+    groups = requested_read_groups(options, groups)
     if not re.fullmatch(r"[\w.-]+", run) or run in (".", ".."):
         raise ConfigError("invalid telomere run id")
     path = layout.path(HOME + "/config.json")

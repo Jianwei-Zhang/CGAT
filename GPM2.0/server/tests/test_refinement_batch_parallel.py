@@ -805,9 +805,38 @@ def frozen_worker():
         runpy.run_path(str(TOOLS/"refinement_batch.py"), run_name="__main__")
 
 
+class ExplicitReadOptionTests(unittest.TestCase):
+    def test_both_configure_prepare_clis_keep_relative_read_aliases(self):
+        from refinement_config import CONFIG
+        from telomere_config import HOME, load_record
+        from workspace_layout import initialize_workspace
+
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        layout = initialize_workspace(folder/"project", job_outputs=True, project_delivery=True)
+        for kind in ("hifi", "ont"):
+            target = folder/(kind + ".fa")
+            target.write_text(">r\nACGT\n")
+            (folder/kind).symlink_to(target.name)
+        expected = {kind: [str(folder/kind)] for kind in ("hifi", "ont")}
+        for script, option, config in (("post_lgz_refinement.py", "--gap-tools", CONFIG),
+                                       ("post_lgz_telomere_refinement.py", "--tel-tools", HOME + "/config.json")):
+            with self.subTest(script=script):
+                subprocess.run([sys.executable, "-B", str(TOOLS/script), "--server-dir", str(layout.root),
+                                "--configure-prepare", option, "degap", "--hifi", "hifi", "--ont", "ont"],
+                               cwd=folder, check=True)
+                self.assertEqual(json.loads(layout.path(config).read_bytes())["groups"], expected)
+        request, = layout.path(HOME + "/requests").glob("*.json")
+        self.assertEqual(load_record(layout, request.stem)["groups"], expected)
+
+
 class ContinuationTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("samtools"), "tiny indexing fixture required")
     def test_parallel_frozen_continuation_only_downstream_native_boundaries(self):
+        for kind in ("hifi", "ont"):
+            with self.subTest(kind=kind):
+                self.check_explicit_gap_continuation(kind)
+
+    def check_explicit_gap_continuation(self, kind):
         from refinement_bundle_fixture import FIXTURE
         from run_all_runner import WorkspaceLock
         from workspace_layout import initialize_workspace
@@ -834,14 +863,18 @@ class ContinuationTests(unittest.TestCase):
                   "from test_refinement_batch_parallel import frozen_worker;frozen_worker()", str(TESTS)]
         tools = ["tgsgapcloser", "lrgapcloser"]
         from refinement_config import save_request
-        options = {"--gapfill-tools": [[",".join(tools)]]}
-        req = save_request(root, options, "parallel", saved_reads={"--hifi": [[str(alias)]]})
+        options = {"--gapfill-tools": [[",".join(tools)]], "--" + kind: [[str(alias)]]}
+        req = save_request(root, options, "parallel")
+        self.assertEqual(req["groups"][kind], [str(alias)])
         with (patch.object(batch, "_worker_command", return_value=worker),
               patch.dict(os.environ, CGAT_REFINEMENT_SCRATCH=str(folder/"scratch")),
               patch.object(subprocess, "Popen", side_effect=owner_launch)):
             code = downstream.run(root, lock, req, max_parallel_tools=2)
         state = json.loads(next(layout.path(".runtime/refinement/batches").glob("*.json")).read_bytes())
         self.assertEqual(code, 0, state["tools"])
+        self.assertEqual(state["read_aliases"], {str(alias): str(reads)})
+        for tool in tools:
+            self.assertEqual(state["read_manifests"][tool], [dict(technology=kind, path=str(reads), sha256=batch.digest(reads))])
         self.assertEqual({r["status"] for r in state["tools"].values()}, {"published"})
         self.assertEqual(lgz_contract.validate_contract(root), proof)
         self.assertEqual({p:batch.digest(p) for p in before}, before)
@@ -1005,11 +1038,11 @@ class TelomereParallelTests(unittest.TestCase):
         return tel, layout, lock, req
 
     def test_published_cache_binds_order_platform_and_live_alias(self):
-        from telomere_config import save, HOME
+        from telomere_config import save_run_requests, HOME
         from post_lgz_telomere_refinement import validate_completion
         tel, layout, lock, _ = self.fixture("teloclip")
-        a, b, alias = [layout.root.parent/name for name in ("A", "B", "link")]
-        a.write_text(">r\nAAA\n"); b.write_bytes(a.read_bytes()); alias.symlink_to(a)
+        a, b, alias, ont_alias = [layout.root.parent/name for name in ("A", "B", "link", "ont-link")]
+        a.write_text(">r\nAAA\n"); b.write_bytes(a.read_bytes()); alias.symlink_to(a); ont_alias.symlink_to(b)
         opts = {"--telomere-tools": [["teloclip"]]}
         policy = {"preset": "controlled"}
         runtime = {"tool": "teloclip"}
@@ -1019,9 +1052,13 @@ class TelomereParallelTests(unittest.TestCase):
         with (patch.object(tel, "execute", side_effect=native) as worker,
               patch.object(tel, "project_policy", return_value=policy),
               patch.object(tel, "resolve_tool_runtime", return_value=runtime)):
-            for run, hifi, ont, calls in (("original", [alias,b], [], 1), ("identical", [alias,b], [], 1),
-                                          ("reorder", [b,alias], [], 2), ("retype", [alias], [b], 3)):
-                req = save(layout.root, opts, run, dict(hifi=list(map(str,hifi)), ont=list(map(str,ont))))
+            for run, hifi, ont, calls in (("original", [alias,ont_alias], [], 1), ("identical", [alias,ont_alias], [], 1),
+                                          ("reorder", [ont_alias,alias], [], 2), ("retype", [alias], [ont_alias], 3),
+                                          ("mixed-hit", [alias], [ont_alias], 3)):
+                groups = {"hifi": list(map(str, hifi)), "ont": list(map(str, ont))}
+                explicit = {"--" + k: [[path] for path in paths] for k, paths in groups.items() if paths}
+                req = save_run_requests(layout.root, {**opts, **explicit}, run)
+                self.assertEqual(req["groups"], groups)
                 if run in ("reorder", "retype"):
                     # Simulate the incorrect hit the old lookup would have issued:
                     # the independent completion validator must reject it too.
@@ -1044,19 +1081,20 @@ class TelomereParallelTests(unittest.TestCase):
                     del legacy["read_manifest"]
                     tel.validate_read_binding(layout, req, legacy)
                     with self.assertRaisesRegex(ValueError, "ordered typed"):
-                        tel.validate_read_binding(layout, dict(req, groups=dict(hifi=[str(b), str(alias)], ont=[])), legacy)
+                        tel.validate_read_binding(layout, dict(req, groups=dict(hifi=[str(ont_alias), str(alias)], ont=[])), legacy)
                     with self.assertRaisesRegex(ValueError, "authenticate original"):
                         tel.validate_read_binding(layout, req, dict(legacy, request_sha256="0" * 64))
                 done = json.loads(layout.path(f"{HOME}/completions/{run}.json").read_bytes())
-                self.assertEqual(done.get("reused_from_run_id"), "original" if run == "identical" else None)
+                self.assertEqual(done.get("reused_from_run_id"), {"identical": "original", "mixed-hit": "retype"}.get(run))
                 ok, reason = validate_completion(layout.root, run)
                 self.assertTrue(ok, reason)
-                if run == "identical":
-                    alias.unlink(); alias.symlink_to(b)
-                    for prior in ("original", "identical"):
+                if run in ("identical", "mixed-hit"):
+                    link, old, new = (alias, a, b) if run == "identical" else (ont_alias, b, a)
+                    link.unlink(); link.symlink_to(new)
+                    for prior in (done["reused_from_run_id"], run):
                         ok, reason = validate_completion(layout.root, prior)
                         self.assertFalse(ok); self.assertIn("alias", reason)
-                    alias.unlink(); alias.symlink_to(a)
+                    link.unlink(); link.symlink_to(old)
 
     def test_cancel_and_resume_verified_native_without_early_publication(self):
         tel, layout, lock, req = self.fixture()

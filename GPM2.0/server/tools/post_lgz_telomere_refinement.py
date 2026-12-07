@@ -142,7 +142,7 @@ def main(argv=None):
     root = a.server_dir.resolve()
     layout = WorkspaceLayout.detect(root)
     opts = {
-        "--" + k: [[str(Path(v).resolve())] for v in getattr(a, k)] for k in ("hifi", "ont") if getattr(a, k)
+        "--" + k: [[v] for v in getattr(a, k)] for k in ("hifi", "ont") if getattr(a, k)
     }
     for k, v in [
         ("--telomere-tools", a.tel_tools),

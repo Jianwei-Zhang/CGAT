@@ -55,6 +55,14 @@ def validate_config(value):
     return value
 
 
+def requested_read_groups(options, fallback):
+    """Keep the requested name; freeze_reads binds its target at execution time."""
+    if TYPED_READ_OPTIONS.isdisjoint(options):
+        return fallback  # historical canonical-only requests have no recoverable alias
+    return {kind: [str(Path(row[0]).absolute()) for row in options.get("--" + kind, [])]
+            for kind in ("hifi", "ont")}
+
+
 def resolve(root, options, *, saved_reads=None):
     layout = WorkspaceLayout.detect(root)
     if layout.version != 2:
@@ -67,8 +75,7 @@ def resolve(root, options, *, saved_reads=None):
     groups = saved["groups"]
     if not file.exists() and saved_reads:
         groups = {kind: [row[0] for row in saved_reads.get("--" + kind, [])] for kind in ("hifi", "ont")}
-    if any("--" + kind in options for kind in ("hifi", "ont")):
-        groups = {kind: [str(Path(row[0]).resolve()) for row in options.get("--" + kind, [])] for kind in ("hifi", "ont")}
+    groups = requested_read_groups(options, groups)
     explicit = options.get("--gapfill-tools", [[None]])[-1][0]
     choice = saved["tools"] if explicit in {None, "none"} else explicit
     effective = "none" if explicit == "none" else choice

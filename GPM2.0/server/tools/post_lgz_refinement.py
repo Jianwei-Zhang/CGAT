@@ -353,7 +353,7 @@ def main():
     if args.keep_native_intermediates:
         os.environ['CGAT_KEEP_NATIVE_INTERMEDIATES'] = '1'
     root = args.server_dir.resolve()
-    supplied = {"--" + kind: [[str(Path(path).resolve())] for path in getattr(args, kind)]
+    supplied = {"--" + kind: [[path] for path in getattr(args, kind)]
                 for kind in ("hifi", "ont") if getattr(args, kind) is not None}
     if args.gapfill_tools is not None:
         supplied["--gapfill-tools"] = [[args.gapfill_tools]]
