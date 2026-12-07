@@ -253,7 +253,7 @@ class SelfContextTests(unittest.TestCase):
 
 class GuidelessKernelTests(unittest.TestCase):
     @staticmethod
-    def kernel(indel=0, sub=0, orientation="+", competitor=False, overhang=False, distinct=None, split=(), misjoin=None):
+    def kernel(indel=0, sub=0, orientation="+", competitor=False, overhang=False, distinct=None, split=(), misjoin=None, spans=None, substitutions=()):
         from server.tests.test_q0_admission import dna
         from server.tools.lgz_core.structural_support import verify_dovetail, paf_fields
         from server.tools.lgz_core.common import reverse_complement
@@ -358,11 +358,15 @@ class GuidelessKernelTests(unittest.TestCase):
         if split:
             # Same frozen sequences and orientation as the right endpoint. Split the
             # 25 kb overlap in half; the second reference piece also covers its flank.
-            sources['ds', 'other'] = sources['ds', 'r']
+            variant = list(right)
+            for pos in substitutions:
+                variant[pos] = 'C' if variant[pos] == 'A' else 'A'
+            variant = ''.join(variant)
+            sources['ds', 'other'] = reverse_complement(variant) if flip else variant
             if misjoin == 'weak_duplicate':
                 sources['ds', 'other'] = 'A' * rl
             sources['ds', 'other2'] = sources['ds', 'r']
-            for start, end in ((0, 12500), (12500, n)):
+            for start, end in spans or ((0, 12500), (12500, n)):
                 name = 'other2' if start and misjoin == 'source' else 'other'
                 shift = int(bool(start and misjoin == 'offset'))
                 def source_span(stop):
@@ -407,6 +411,59 @@ class GuidelessKernelTests(unittest.TestCase):
                     self.assertIsNone(self.kernel(orientation=strand, split=split))
                     for misjoin in ('offset', 'source', 'weak_duplicate'):
                         self.assertIsNotNone(self.kernel(orientation=strand, split=split, misjoin=misjoin))
+
+    def test_weak_prefix_does_not_hide_a_strong_internal_rival(self):
+        for strand in ('+', '-'):
+            for route in ('pair', 'ref'):
+                for spans in (((0, 1000), (1000, 25000)), ((0, 1000), (1000, 13000), (13000, 25000)),
+                              ((0, 25000),)):
+                    with self.subTest(strand=strand, route=route, spans=spans):
+                        self.assertIsNone(self.kernel(orientation=strand, split=(route,), spans=spans,
+                                                      substitutions=range(0, 1000, 4)))
+
+    def test_whole_and_split_weak_rival_remains_noncompetitive(self):
+        whole, halves = ((0, 25000),), ((0, 12500), (12500, 25000))
+        for strand in ('+', '-'):
+            for route in ('pair', 'ref'):
+                for spans in (whole, halves, whole + halves):
+                    with self.subTest(strand=strand, route=route, spans=spans):
+                        self.assertIsNotNone(self.kernel(orientation=strand, split=(route,), spans=spans,
+                                                         substitutions=range(0, 25000, 50)))
+
+    def test_equivalent_cigar_spellings_collapse_to_one_transcript(self):
+        from server.tools.lgz_core.structural_support import _rival_chains
+        from server.tools.lgz_core.q0_sources import Q0EvidenceError
+
+        owner = ('other', 'contig')
+        rows = [(owner, dict(q='contig', t='left', qn=48, tn=48, strand='+',
+                             a=i, b=i+2, c=i, d=i+2, ops=ops))
+                for i in range(0, 48, 2) for ops in ([(2, 'M')], [(1, '='), (1, 'X')])]
+        args = 0, 48, {owner: 'AC' * 24}, 'A' * 48
+        (_, rival), = _rival_chains(rows, *args)
+        self.assertEqual(rival['ops'], [(48, 'M')])  # not 2**24 equivalent paths
+        with self.assertRaisesRegex(Q0EvidenceError, 'contradicts'):
+            list(_rival_chains(rows + [(owner, dict(rows[0][1], ops=[(2, '=')]))], *args))
+
+    def test_alternative_transcripts_are_scored_on_their_own_columns(self):
+        from server.tools.lgz_core.common import reverse_complement
+        from server.tools.lgz_core.structural_support import competing_placement
+
+        # Every transcript has identical endpoints. Shifting the interior by a
+        # base in either direction produces a weak rival, not an unknown one.
+        reference = 'ACGT' * 3500
+        selected, rival = ('ds', 'selected'), ('ds', 'rival')
+        base = dict(q='selected', t='chr', qn=14000, tn=14000, a=0, b=14000, c=0, d=14000,
+                    strand='+', ops=[(14000, 'M')])
+        for strand in ('+', '-'):
+            sources = {selected: reference, rival: reference if strand == '+' else reverse_complement(reference)}
+            exact = dict(base, q='rival', strand=strand)
+            weak = [(rival, dict(exact, ops=[(2000, 'M'), (1, op), (9999, 'M'), (1, other), (2000, 'M')]))
+                    for op, other in [('I', 'D'), ('D', 'I')]]
+            for left in (True, False):
+                with self.subTest(strand=strand, left=left):
+                    args = sources, reference, 2000, 12000, left, {selected}
+                    self.assertFalse(competing_placement((selected, base), weak, *args))
+                    self.assertTrue(competing_placement((selected, base), weak + [(rival, exact)], *args))
 
 
 if __name__ == "__main__":

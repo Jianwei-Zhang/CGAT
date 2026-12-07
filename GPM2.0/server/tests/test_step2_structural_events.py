@@ -68,6 +68,10 @@ class Step1StructuralEventsTests(unittest.TestCase):
             self.assertLessEqual(after["start"], after["end"])
             self.assertLessEqual(after["end"], len(output_records["Chr01"]))
         edits = [event for event in events if event["status"] == "accepted"]
+        if edits:
+            primary, = edits
+            self.assertEqual(candidate["event_id"], primary["event_id"])
+            self.assertEqual(candidate["object_id"], primary["object_id"])
         self.assertEqual(replay_step2(records, edits, [], sources), output_records)
         return events, attempts, output_paths, output_records
 
@@ -186,7 +190,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
-def generated_dovetail_package(parent, *, pair_evidence=True, stage0=False, mixed=False, rival=False, overlap=4000, toggle=False, late_only=False, distinct=False):
+def generated_dovetail_package(parent, *, pair_evidence=True, stage0=False, mixed=False, rival=False, overlap=4000, toggle=False, late_only=False, distinct=False, second_gap=False):
     """A tiny producer-to-import fixture; aligners return injected rows only."""
     import json, os, subprocess, sys
     from pathlib import Path
@@ -201,8 +205,14 @@ def generated_dovetail_package(parent, *, pair_evidence=True, stage0=False, mixe
     placed = span + 6000
     declined = distinct or not pair_evidence or rival or overlap > 350000
     size = placed + 16000 if mixed else placed
+    tail_end = size
+    if second_gap:
+        assert mixed
+        size += 8100
     f = EvidenceFixture({"chr1": size})
     seq = dna(size, 7781)
+    if second_gap:
+        seq = seq[:tail_end] + "N"*100 + seq[tail_end+100:]
     f.reference_sequences = {"chr1": seq}
     a = f.source("left", seq[:span], "assembly")
     right = seq[6000:placed]
@@ -215,8 +225,11 @@ def generated_dovetail_package(parent, *, pair_evidence=True, stage0=False, mixe
         f.ref(rival_key, (0, span), (6000, placed), strand='-')
         f.pair(a, rival_key, (6000, span), (6000, span), strand='-')
     if mixed:
-        tail = f.source("tail", seq[placed + 200:], "assembly")
-        f.ref(tail, (0, size - placed - 200), (placed + 200, size))
+        tail = f.source("tail", seq[placed + 200:tail_end], "assembly")
+        f.ref(tail, (0, tail_end - placed - 200), (placed + 200, tail_end))
+        if second_gap:
+            extra = f.source("extra", seq[tail_end+100:], "assembly")
+            f.ref(extra, (0, size-tail_end-100), (tail_end+100, size))
         f.source("s_unplaced", seq[placed - 10000:placed + 10200], "assembly")
     root = complete_workspace(f, parent)
     (root / "metadata/reference_chr_locator.tsv").write_text(
@@ -231,6 +244,8 @@ def generated_dovetail_package(parent, *, pair_evidence=True, stage0=False, mixe
     if mixed:
         with (root / "metadata/track_member_orders.tsv").open("a") as stream:
             stream.write("assembly\tchr1\tassembly\ttail\t3\n")
+            if second_gap:
+                stream.write("assembly\tchr1\tassembly\textra\t4\n")
     prepared = run_prepare(root)
     assert prepared.returncode == 0, prepared.stderr
     helper = GrtRepairStagesTests()
@@ -260,6 +275,8 @@ out.write_text({''.join(pair_rows)!r} if ready else '')
         normal.write_text(validation_mapper)
         mapper.write_text(mapper.read_text().replace("if '-d' in sys.argv:",
             f"if any('validation' in arg for arg in sys.argv[1:]): import os; os.execv(sys.executable, [sys.executable, {str(normal)!r}, *sys.argv[1:]])\nif '-d' in sys.argv:"))
+        if second_gap:
+            show_coords = show_coords.replace("stage = values['STAGE']", "stage = values['STAGE']\nif stage == 'step2': raise SystemExit(0)")
         # Two donors offer the residual fill. The local, higher-ranked right donor's
         # 10001..10200 lies in its removed reverse prefix, unlike the unplaced donor.
         anchor_lines = show_coords[show_coords.index("        print(f'1 10000"):show_coords.index("\nelse:\n    query_start")]
@@ -467,6 +484,45 @@ class GuidelessPublicationTests(unittest.TestCase):
             stage['checkpoint_sha256'] = sha256_file(cp)
             write_tsv(status, list(stage), rows)
             with self.assertRaisesRegex(ContractError, 'frozen gap object'):
+                validate_contract(root, publication=True)
+
+    def test_blank_candidate_link_cannot_relocate_accepted_evidence_to_another_gap(self):
+        import json, tempfile
+        from server.tools.lgz_core.common import sha256_file, read_tsv, write_tsv
+        from server.tools.lgz_core.stage_io import gap_objects
+        from server.tools.lgz_core.contract.validator import validate_contract, ContractError
+        with tempfile.TemporaryDirectory() as parent:
+            root = generated_dovetail_package(parent, stage0=True, mixed=True, overlap=24000, second_gap=True)
+            rel = 'grt/evidence/step1/candidates.tsv'
+            candidates = read_tsv(root / rel)
+            self.assertTrue(any(not c['event_id'] and c['outcome'] != 'accepted' for c in candidates))
+            validate_contract(root, publication=True)  # non-applied rows need no event link
+            winner, = [c for c in candidates if c['outcome'] == 'accepted']
+            self.assertTrue(winner['event_id'])
+            self.assertEqual((winner['q0_target_start'], winner['q0_target_end']), ('60101', '60200'))
+            q0 = ''.join((root/'grt/q/q0.fa').read_text().splitlines()[1:])
+            other, = [g for g in gap_objects('chr1', 'q0', q0) if (g['start0'], g['end0']) == (76000, 76100)]
+            winner.update(event_id='', object_id=other['object_id'], target_start='51901', target_end='52000',
+                          q0_target_start='76001', q0_target_end='76100')
+            write_tsv(root / rel, list(winner), candidates)
+            path = root/'metadata/grt_evidence_registry.tsv'
+            rows = read_tsv(path)
+            changed = [r for r in rows if r['status'] == 'accepted' and r['q_version'] == 'q0'
+                       and r['evidence_type'] in ('mummer_gap_anchor_pair', 'patch_flank_revalidation')]
+            self.assertEqual(len(changed), 2)
+            for row in changed:
+                row.update(target_start='76001', target_end='76100')
+            write_tsv(path, list(rows[0]), rows)
+            status = root/'metadata/grt_stage_status.tsv'
+            stages = read_tsv(status)
+            stage, = [r for r in stages if r['stage'] == 'step1']
+            cp = root/stage['checkpoint_relpath']
+            payload = json.loads(cp.read_bytes())
+            payload['output_hashes'][rel] = sha256_file(root/rel)
+            cp.write_text(json.dumps(payload))
+            stage['checkpoint_sha256'] = sha256_file(cp)
+            write_tsv(status, list(stage), stages)
+            with self.assertRaisesRegex(ContractError, 'emitting Step1 event'):
                 validate_contract(root, publication=True)
 
     def test_strict_rejects_false_public_patch_locus(self):

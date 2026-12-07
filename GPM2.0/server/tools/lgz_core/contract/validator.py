@@ -1588,6 +1588,21 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
                                       for g in gap_objects(chrom, 'q0', q_records['q0'][chrom])}
         return frozen_gap_loci[chrom].get(object_id)
 
+    # Use the original emitting edits: later steps may supersede the event and
+    # clear its final segment. A patch lists evidence for losing candidates too;
+    # only the winner generated its candidate-derived segment identity.
+    emitting = {event['event_id'] for event in events.values() if event['stage'] == 'step1' and
+                event.get('edit') and event['reason'] != DOVETAIL and event['status'] in ('accepted', 'superseded')}
+    event_for_evidence = {}
+    with artifact('step1', 'grt/evidence/step1/events.jsonl').open(encoding='utf-8') as handle:
+        for line in handle:
+            event = json.loads(line)
+            if event['status'] != 'accepted' or not event.get('edit') or event['reason'] == DOVETAIL:
+                continue
+            for eid in event['evidence_ids']:
+                require(eid not in event_for_evidence, 'nonunique emitting Step1 event')
+                event_for_evidence[eid] = event
+    matched_events = set()
     bound_ids = set()
     with artifact('step1', 'grt/evidence/step1/candidates.tsv').open(encoding='utf-8', newline='') as handle:
         for candidate in csv.DictReader(handle, delimiter='\t'):
@@ -1595,9 +1610,21 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
             locus_q0 = tuple(cuts.frozen(chrom, int(candidate[k])) for k in ('target_start', 'target_end'))
             require(gap_locus(chrom, candidate['object_id']) == locus_q0,
                     'ordinary Step1 target differs from frozen gap object')
+            cid = candidate['candidate_id']
+            event = event_for_evidence.get(stable_id('ev-step1-mummer', cid, 22))
+            winner = event is not None and (not event['source'] or event['final_path_segment_id'] ==
+                                            stable_id('grt-segment', [event['event_id'], cid], 24))
+            require((candidate['outcome'] == 'accepted') == winner,
+                    'candidate outcome differs from emitting Step1 event')
+            if winner:
+                event_id = event['event_id']
+                require(candidate['event_id'] == event_id and event_id not in matched_events and
+                        (event['chr'], event['object_id']) == (chrom, candidate['object_id']),
+                        'accepted candidate differs from emitting Step1 event')
+                matched_events.add(event_id)
             if candidate['event_id']:
-                event = events[candidate['event_id']]
-                require((event['stage'], event['chr'], event['object_id']) == ('step1', chrom, candidate['object_id']),
+                event = events.get(candidate['event_id'])
+                require(event and (event['stage'], event['chr'], event['object_id']) == ('step1', chrom, candidate['object_id']),
                         'Step1 event and candidate identify different frozen objects')
             for field in ('input_start', 'input_end', 'target_start', 'target_end'):
                 if 'q0_' + field in candidate:
@@ -1613,6 +1640,7 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
                         and (int(row['target_start']), int(row['target_end'])) == locus_q0,
                         'ordinary Step1 evidence differs from projected candidate locus')
                 bound_ids.add(eid)
+    require(matched_events == emitting, 'emitting Step1 event has no accepted candidate')
     require(all(eid in bound_ids for eid, r in evidence.items() if r['stage'] in ('step1', 'candidate_validation')
                 and r['evidence_type'] != DOVETAIL and r['q_version'] == 'q0'),
             'ordinary Step1 evidence has no bound candidate')

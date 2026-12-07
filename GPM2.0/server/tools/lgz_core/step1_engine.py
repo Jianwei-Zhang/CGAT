@@ -1656,6 +1656,7 @@ def build_step1_structural_events(
                     "dominated_side": accepted["dominated_side"],
                     "support_sequence_inserted": False,
                 }
+            accepted["event_id"] = event_id
             primary_events[object_id] = event
         classification = accepted or (related[0] if related else None)
         if classification is not None:
