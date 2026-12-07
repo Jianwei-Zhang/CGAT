@@ -522,8 +522,10 @@ class GuidelessPublicationTests(unittest.TestCase):
             cp.write_text(json.dumps(payload))
             stage['checkpoint_sha256'] = sha256_file(cp)
             write_tsv(status, list(stage), stages)
-            with self.assertRaisesRegex(ContractError, 'emitting Step1 event'):
-                validate_contract(root, publication=True)
+            from server.tools.lgz_core.contract.fast import validate_contract_fast
+            for validate in (validate_contract, validate_contract_fast):
+                with self.assertRaisesRegex(ContractError, 'emitting Step1 event'):
+                    validate(root, publication=True)
 
     def test_strict_rejects_false_public_patch_locus(self):
         import tempfile

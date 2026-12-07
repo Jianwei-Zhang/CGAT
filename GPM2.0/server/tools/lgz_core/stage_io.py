@@ -146,7 +146,13 @@ def load_assignment_policy(root, frozen, stage, sources):
         if not path.is_file() or path.read_bytes() != policy.payload:
             fail("missing or altered Step1 assignment snapshot")
     if stage != "step1":
+        from .contract.errors import ContractError
+        from .contract.step1_ledger import validate_step1_ledger
         cp = checkpoint("step1")
+        try:
+            validate_step1_ledger(root, cp, required=True)
+        except ContractError as exc:
+            fail(str(exc))
         if (
             cp["fingerprint_payload"].get("assignment_policy") != policy.binding
             or cp["output_hashes"].get(path.relative_to(root).as_posix(), cp["output_hashes"].get(SNAPSHOT))
@@ -160,7 +166,7 @@ def load_assignment_policy(root, frozen, stage, sources):
 
 
 STEP1_BACKLINK_VERSION = 2
-DOVETAIL_COMPETITION = "frozen_source_competition_v4"
+DOVETAIL_COMPETITION = "frozen_source_competition_v5"
 STAGE0_BEFORE_MUMMER = "before_mummer_v1"
 
 

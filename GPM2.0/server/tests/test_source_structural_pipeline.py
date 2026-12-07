@@ -141,6 +141,32 @@ class RealSourceStructuralPipelineTests(unittest.TestCase):
                 self.assertEqual((right_row["source_start"], right_row["source_end"]), ("12001", "25000"))
                 self.assertNotIn("guide", {row["dataset_name"] for row in source_rows})
 
+    def _publication_workspace(self, directory, *, tail_bp=0):
+        root, *_ = overlap_workspace(directory, tail_bp=tail_bp)
+        (root / 'metadata/reference_chr_locator.tsv').write_text(
+            'reference_chr_name\tfasta_relpath\nchr1\tdata/reference/ref.fa\n')
+        (root / 'metadata/source_seq_n_regions.tsv').write_text('dataset_name\tseq_name\tstart_bp\tend_bp\tlength_bp\n')
+        (root / 'metadata/track_member_orders.tsv').write_text(
+            'target_track\ttarget_chr\tmember_dataset\tmember_ctg\tmember_order\n'
+            'backbone\tchr1\tbackbone\tleft\t1\nbackbone\tchr1\tbackbone\tright\t2\n')
+        prepared = run_prepare(root)
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+
+        def run_tool(script, tools_dir=PROJECT / 'server/tools', *, reject=False):
+            cmd = [sys.executable, str(tools_dir / script), '--server-dir', str(root), '--threads', '1']
+            if script != 'lgz_evidence_package.py':
+                for name, executable in self.tools.items():
+                    cmd.extend(['--' + name, executable])
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            if reject:
+                self.assertNotEqual(proc.returncode, 0, proc.stdout)
+                self.assertIn('accepted candidate differs from emitting Step1 event', proc.stderr)
+            else:
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            return proc.stdout
+
+        return root, run_tool
+
     def _write_pre_backlink_step1(self, root, run_tool):
         """Create a consistent historical receipt, without depending on a Git checkout."""
         from server.tools.lgz_core.common import write_tsv, sha256_file
@@ -177,25 +203,7 @@ class RealSourceStructuralPipelineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             # Extend the distal flank past the 1.05 Mb screen margin so this
             # is a real window, not the automatic full-chromosome shortcut.
-            root, *_ = overlap_workspace(directory, tail_bp=1_050_000)
-            (root / 'metadata/reference_chr_locator.tsv').write_text(
-                'reference_chr_name\tfasta_relpath\nchr1\tdata/reference/ref.fa\n')
-            (root / 'metadata/source_seq_n_regions.tsv').write_text('dataset_name\tseq_name\tstart_bp\tend_bp\tlength_bp\n')
-            (root / 'metadata/track_member_orders.tsv').write_text(
-                'target_track\ttarget_chr\tmember_dataset\tmember_ctg\tmember_order\n'
-                'backbone\tchr1\tbackbone\tleft\t1\nbackbone\tchr1\tbackbone\tright\t2\n')
-            prepared = run_prepare(root)
-            self.assertEqual(prepared.returncode, 0, prepared.stderr)
-
-            def run_tool(script, tools_dir=PROJECT / 'server/tools'):
-                cmd = [sys.executable, str(tools_dir / script), '--server-dir', str(root), '--threads', '1']
-                if script != 'lgz_evidence_package.py':
-                    for name, executable in self.tools.items():
-                        cmd.extend(['--' + name, executable])
-                proc = subprocess.run(cmd, capture_output=True, text=True)
-                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-                return proc.stdout
-
+            root, run_tool = self._publication_workspace(directory, tail_bp=1_050_000)
             self._write_pre_backlink_step1(root, run_tool)
             stage = root / 'grt/evidence/step1'
             checkpoint = root / 'grt/checkpoints/step1.json'
@@ -226,6 +234,71 @@ class RealSourceStructuralPipelineTests(unittest.TestCase):
             for script in ('lgz_step2.py', 'lgz_step3.py', 'lgz_evidence_package.py'):
                 run_tool(script)
             validate_contract(root, publication=True)
+
+    @patch.dict(os.environ, GPM_LGZ_STAGE0_DOVETAIL='0')
+    def test_direct_downstream_entry_and_publication_verify_pre_versioned_winners(self):
+        from server.tools.lgz_core.common import write_tsv, sha256_file
+        from server.tools.run_outer_checkpoints import OuterCheckpointManager
+
+        with tempfile.TemporaryDirectory() as directory:
+            root, run_tool = self._publication_workspace(directory)
+            self._write_pre_backlink_step1(root, run_tool)
+            cp_path = root / 'grt/checkpoints/step1.json'
+            old_cp = cp_path.read_bytes()
+            rel = 'grt/evidence/step1/candidates.tsv'
+            table = root / rel
+            original = table.read_bytes()
+            rows = read_tsv(table)
+            winner, = [r for r in rows if r['outcome'] == 'accepted']
+            self.assertFalse(winner['event_id'])
+            events = (table.parent / 'events.jsonl').read_text().splitlines()
+            edit, = [e for e in map(json.loads, events) if e['status'] == 'accepted']
+            self.assertEqual(edit['action'], 'delete')
+
+            def bind_checkpoint():
+                path = root / 'metadata/grt_stage_status.tsv'
+                stages = read_tsv(path)
+                next(r for r in stages if r['stage'] == 'step1')['checkpoint_sha256'] = sha256_file(cp_path)
+                write_tsv(path, list(stages[0]), stages)
+
+            def reseal(backlink):
+                winner['event_id'] = backlink
+                write_tsv(table, list(winner), rows)
+                cp = json.loads(old_cp)
+                self.assertNotIn('applied_candidate_backlink_version', cp['fingerprint_payload'])
+                cp['output_hashes'][rel] = sha256_file(table)
+                cp_path.write_text(json.dumps(cp))
+                bind_checkpoint()
+
+            # A real pre-v2 ledger with the correct link remains publishable.
+            # Leave complete downstream products in place so lack of Step2/3
+            # cannot be the reason the historical ledger subsequently fails.
+            reseal(edit['event_id'])
+            manager = OuterCheckpointManager(root)
+            self.assertTrue(manager.validate_lgz_unit('grt_step1')[0])
+            for script in ('lgz_step2.py', 'lgz_step3.py', 'lgz_evidence_package.py'):
+                run_tool(script)
+            summary = root / 'metadata/grt_contract_summary.json'
+            summary.unlink()
+            for link in ('', 'wrong-emitter'):
+                if link:
+                    reseal(link)
+                else:
+                    table.write_bytes(original)
+                    cp_path.write_bytes(old_cp)
+                    bind_checkpoint()
+                for mode in ('0', '1'):
+                    with self.subTest(backlink=link, stage0=mode), patch.dict(os.environ, GPM_LGZ_STAGE0_DOVETAIL=mode):
+                        for unit in ('grt_step1', 'grt_step12', 'grt_step2', 'grt_step3'):
+                            valid, reason = manager.validate_lgz_unit(unit)
+                            self.assertFalse(valid, unit)
+                            self.assertIn('emitting Step1 event', reason)
+                        for script in ('lgz_step2.py', 'lgz_step3.py', 'lgz_evidence_package.py'):
+                            run_tool(script, reject=True)
+                        valid, reason = manager.publish_validated_evidence(root/'handoff', 'owner')
+                        self.assertFalse(valid)
+                        self.assertIn('emitting Step1 event', reason)
+                        self.assertFalse(summary.exists())
 
     def test_removed_overlap_becomes_usable_on_another_chromosome(self):
         with tempfile.TemporaryDirectory() as directory:

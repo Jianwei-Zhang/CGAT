@@ -253,7 +253,7 @@ class SelfContextTests(unittest.TestCase):
 
 class GuidelessKernelTests(unittest.TestCase):
     @staticmethod
-    def kernel(indel=0, sub=0, orientation="+", competitor=False, overhang=False, distinct=None, split=(), misjoin=None, spans=None, substitutions=()):
+    def kernel(indel=0, sub=0, orientation="+", competitor=False, overhang=False, distinct=None, split=(), misjoin=None, spans=None, substitutions=(), selected_cigar=None):
         from server.tests.test_q0_admission import dna
         from server.tools.lgz_core.structural_support import verify_dovetail, paf_fields
         from server.tools.lgz_core.common import reverse_complement
@@ -307,7 +307,7 @@ class GuidelessKernelTests(unittest.TestCase):
                     )
                 )
             ],
-            "r": [paf_fields(hit("r", rl, 0, rl, orientation, "chr", f, 3000, f, rl, rl + indel, ops))],
+            "r": [paf_fields(hit("r", rl, 0, rl, orientation, "chr", f, 3000, f, rl-sub, rl + indel, selected_cigar or ops))],
         }
         x, y = (rl - n, rl) if flip else (0, n)
         ops = [(8000 - overhang, "M")] + ([(indel, "I")] if indel else []) + [(n - 8000, "M")]
@@ -383,6 +383,15 @@ class GuidelessKernelTests(unittest.TestCase):
                     row = paf_fields(hit(name, rl, *source_span(stop), orientation, 'chr', f,
                                          3000+start, 3000+stop, size, size, f'{size}M'))
                     rivals.append((('ds', name), row))
+            if misjoin in ('strand', 'discordant'):
+                for records in (incident, rivals):
+                    if records:
+                        row = records[-1][-1]
+                        if misjoin == 'strand':
+                            row['strand'] = '-' if row['strand'] == '+' else '+'
+                        else:
+                            n = row['d'] - row['c']
+                            row['ops'] = [(1, 'D'), (1, 'I'), (n-2, 'M'), (1, 'D'), (1, 'I')]
             if misjoin in ('conflicting_claims', 'branching'):
                 for records in (incident, rivals):
                     for *keys, row in records.copy():
@@ -418,6 +427,44 @@ class GuidelessKernelTests(unittest.TestCase):
                     self.assertIsNone(self.kernel(orientation=strand, split=split))
                     for misjoin in ('offset', 'source', 'weak_duplicate'):
                         self.assertIsNotNone(self.kernel(orientation=strand, split=split, misjoin=misjoin))
+
+    def test_selected_reference_claims_include_the_entire_outer_flank(self):
+        from server.tools.lgz_core.q0_sources import Q0EvidenceError
+
+        for strand in ('+', '-'):
+            for route in ((), ('ref',)):
+                args = dict(orientation=strand, split=route, sub=1, substitutions=range(50, 25000, 50))
+                self.assertIsNotNone(self.kernel(selected_cigar='1X28199=', **args))
+                for cigar in ('1M28197=1X1M', '28200X'):
+                    with self.subTest(strand=strand, route=route, cigar=cigar), self.assertRaisesRegex(Q0EvidenceError, 'contradicts'):
+                        self.kernel(selected_cigar=cigar, **args)
+
+    def test_overlapping_rivals_share_only_agreeing_columns(self):
+        for strand in ('+', '-'):
+            for route in ('pair', 'ref'):
+                for redundant in (1, 1000):
+                    args = dict(orientation=strand, split=(route,), spans=((0, 12500+redundant), (12500, 25000)))
+                    with self.subTest(strand=strand, route=route, redundant=redundant):
+                        self.assertIsNone(self.kernel(**args))
+                        self.assertIsNotNone(self.kernel(**args, substitutions=range(0, 25000, 50)))
+                        for incompatible in ('source', 'strand', 'offset', 'discordant'):
+                            with self.subTest(incompatible=incompatible):
+                                self.assertIsNotNone(self.kernel(**args, misjoin=incompatible))
+
+    def test_overlapping_chain_preserves_gapped_transcript_once(self):
+        from server.tools.lgz_core.structural_support import _rival_chains
+        owner = ('ds', 'rival')
+        for strand in ('+', '-'):
+            def row(a, b, ops):
+                return owner, dict(q='rival', t='t', qn=100, tn=100, strand=strand,
+                                   a=a if strand=='+' else 100-b, b=b if strand=='+' else 100-a,
+                                   c=a, d=b, ops=ops)
+            shared = [(3, 'M'), (2, 'I'), (2, 'D'), (5, 'M')]
+            rows = [row(0,40, [(40,'M')]), row(35,75, [(33,'M'), *shared[1:]]),
+                    row(65,100, [*shared, (25,'M')])]
+            (_, chain), = _rival_chains(rows, 0, 100, {owner:'A'*100}, 'A'*100)
+            self.assertEqual((chain['a'], chain['b'], chain['c'], chain['d']), (0, 100, 0, 100))
+            self.assertEqual(chain['ops'], [(68,'M'), (2,'I'), (2,'D'), (30,'M')])
 
     def test_weak_prefix_does_not_hide_a_strong_internal_rival(self):
         for strand in ('+', '-'):

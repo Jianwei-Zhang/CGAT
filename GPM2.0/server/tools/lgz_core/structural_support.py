@@ -6,6 +6,8 @@ independent evidence or that identical repeats occupy the same reference locus.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+import heapq
+from itertools import groupby
 import math
 import re
 
@@ -359,6 +361,8 @@ def flank_columns(row, seq, reference, lo, hi):
     count = m = cols = 0
     if row["t"] not in reference or row["tn"] != len(reference[row["t"]]) or row["qn"] != len(seq):
         raise ValueError("reference evidence axes differ from original sequences")
+    if any(op in '=X' for _, op in row['ops']):
+        _rival_geometry(row['ops'], (r, q), row['strand'], seq, reference[row['t']])
     for size, op in row["ops"]:
         advance = size if row["strand"] == "+" else -size
         if op == "D":
@@ -468,7 +472,7 @@ def _rival_geometry(ops, start, strand, source, target):
     """Check explicit assertions on frozen axes, then canonicalize paired runs."""
     from .q0_sources import Q0EvidenceError
 
-    t, q = start
+    t, q = start[:2]
     forward = strand == '+'
     runs = []
     for n, op in ops:
@@ -510,8 +514,125 @@ def _extend_rival_path(nodes, ids, path, ops):
     return path
 
 
+def _split_geometry(start, ops, vertex, direction):
+    """Split a canonical CIGAR at an exact vertex on both axes, including inside I/D."""
+    t, q = start
+    for index, (n, op) in enumerate(ops):
+        dt, dq = vertex[0] - t, direction * (vertex[1] - q)
+        k = max(dt, dq)
+        if 0 <= k <= n and dt == (0 if op == 'I' else k) and dq == (0 if op == 'D' else k):
+            prefix, suffix = ops[:index], ops[index+1:]
+            if k:
+                prefix += ((k, op),)
+            if k < n:
+                suffix = ((n-k, op),) + suffix
+            return prefix, suffix
+        t += 0 if op == 'I' else n
+        q += 0 if op == 'D' else direction*n
+    return None
+
+
+def _link_overlapping_rows(edges, strand, source, target, lo, hi, outer_left):
+    """Add only the unconsumed suffix of a compatible crossing alignment.
+
+    A private end vertex remembers *which row* supplied the overlap. Two
+    discordant rows ending at the same coordinates cannot borrow each other's
+    suffix. Exact-endpoint successors still use the ordinary shared vertex.
+    """
+    rows = sorted((start, end, ops) for start, outgoing in edges.items()
+                  for end, spellings in outgoing.items() for ops in spellings)
+    direction = 1 if strand == '+' else -1
+    if all(ops and all(op in 'M=X' for _, op in ops) for _, _, ops in rows):
+        # A diagonal fixes every paired column. Union its intervals in one sweep;
+        # even a dense pile of redundant weak hits must not spend a branch budget.
+        diagonals = defaultdict(list)
+        for start, end, ops in rows:
+            diagonals[start[1] - direction*start[0]].append((start, end, ops))
+        edges.clear()
+        for intervals in diagonals.values():
+            a = 0
+            while a < len(intervals):
+                start, end, _ = intervals[a]
+                b = a + 1
+                while b < len(intervals) and intervals[b][0][0] <= end[0]:
+                    end = max(end, intervals[b][1])
+                    b += 1
+                if _can_span(start[0], end[0], lo, hi, outer_left):
+                    for first, _, ops in intervals[a:b]:
+                        if any(op in '=X' for _, op in ops):
+                            _rival_geometry(ops, first, strand, source, target)
+                    edges[start][end] = {((end[0]-start[0], 'M'),)}
+                a = b
+        return True
+    ports, normalized, links = {}, {}, set()
+
+    def geometry(i):
+        if i not in normalized:
+            start, _, ops = rows[i]
+            normalized[i] = _rival_geometry(ops, start, strand, source, target)
+        return normalized[i]
+
+    def port(i):
+        return ports.setdefault(i, (*rows[i][1], i))
+
+    # Sweep by start; the heap enumerates proper crossings, not all pairs of
+    # nested/adjacent intervals. Only a target-connected component with enough
+    # reach is relevant. Bound dense crossing work in addition to the path cap.
+    a = 0
+    while a < len(rows):
+        b, reach = a+1, rows[a][1][0]
+        while b < len(rows) and rows[b][0][0] <= reach:
+            reach = max(reach, rows[b][1][0])
+            b += 1
+        if _can_span(rows[a][0][0], reach, lo, hi, outer_left):
+            active = []
+            budget = (b-a) + MAX_LOCUS_TRANSCRIPTS
+            for t, batch in groupby(range(a, b), key=lambda i: rows[i][0][0]):
+                batch = list(batch)
+                while active and active[0][0] <= t:
+                    heapq.heappop(active)
+                for j in batch:
+                    start, end, _ = rows[j]
+                    crossed = []
+                    while active and active[0][0] < end[0]:
+                        budget -= 1
+                        if budget < 0:
+                            return False
+                        item = heapq.heappop(active)
+                        crossed.append(item)
+                        _, i = item
+                        first, seam, _ = rows[i]
+                        if not (direction*first[1] <= direction*start[1] <= direction*seam[1] <= direction*end[1]):
+                            continue
+                        left, right = geometry(i), geometry(j)
+                        x = _split_geometry(first, left, start, direction) if left else None
+                        y = _split_geometry(start, right, seam, direction) if right else None
+                        if (left and x is None) or (right and y is None) or (x and y and x[1] != y[0]):
+                            continue
+                        # Absent transcripts remain unscorable, never proof of uniqueness.
+                        links.add((port(i), port(j), y[1] if y else ()))
+                    for item in crossed:
+                        heapq.heappush(active, item)
+                for j in batch:
+                    heapq.heappush(active, (rows[j][1][0], j))
+        a = b
+
+    for i, private in ports.items():
+        start, end, ops = rows[i]
+        spellings = edges[start][end]
+        spellings.remove(ops)
+        if not spellings:
+            del edges[start][end]
+        edges[start][private] = {geometry(i)}
+        if end in edges:
+            links.add((private, end, None))  # epsilon, not a missing transcript
+    for start, end, ops in links:
+        edges[start].setdefault(end, set()).add(ops)
+    return True
+
+
 def _rival_chains(records, lo, hi, sources, target, *, outer_left=None):
-    """Yield exact-endpoint chains; (owner, None) means ambiguity vetoes this locus."""
+    """Yield compatible collinear chains; (owner, None) vetoes an unresolved locus."""
     branch_budget = MAX_LOCUS_TRANSCRIPTS
     published = 0
     groups = defaultdict(lambda: defaultdict(dict))
@@ -529,7 +650,11 @@ def _rival_chains(records, lo, hi, sources, target, *, outer_left=None):
 
         # Do not expand off-locus branches. The bound follows real endpoint
         # edges; a disconnected hit elsewhere on the chromosome adds no reach.
-        ordered = sorted(edges.items())
+        if not _link_overlapping_rows(edges, strand, sources[owner], target, lo, hi, outer_left):
+            yield owner, None
+            return
+        # Private endpoints precede public vertices at the same target coordinate.
+        ordered = sorted(edges.items(), key=lambda item: (item[0][0], len(item[0]) == 2, item[0]))
         reach = {}
         for start, outgoing in reversed(ordered):
             reach[start] = max(reach.get(end, end[0]) for end in outgoing)
@@ -538,6 +663,8 @@ def _rival_chains(records, lo, hi, sources, target, *, outer_left=None):
         for start, outgoing in ordered:
             incoming = paths.pop(start, set())
             live -= len(incoming)
+            if len(start) == 3 and not incoming:
+                continue
             for end, spellings in outgoing.items():
                 viable = [(first, path) for first, path in incoming or ((start, 0),)
                           if _can_span(first[0], reach.get(end, end[0]), lo, hi, outer_left)]
@@ -548,7 +675,7 @@ def _rival_chains(records, lo, hi, sources, target, *, outer_left=None):
                 # interning prefixes, across all owners at this locus.
                 geometries = set()
                 for ops in spellings:
-                    geometries.add(_rival_geometry(ops, start, strand, sources[owner], target))
+                    geometries.add(None if ops is None else _rival_geometry(ops, start, strand, sources[owner], target))
                     if len(viable) * len(geometries) > max(1, branch_budget):
                         yield owner, None
                         return
@@ -557,7 +684,7 @@ def _rival_chains(records, lo, hi, sources, target, *, outer_left=None):
                     branch_budget -= work
                 for ops in geometries:
                     for first, path in viable:
-                        state = first, _extend_rival_path(nodes, ids, path, ops)
+                        state = first, path if ops is None else _extend_rival_path(nodes, ids, path, ops)
                         if state not in paths[end]:
                             if live == MAX_LOCUS_TRANSCRIPTS:
                                 yield owner, None
