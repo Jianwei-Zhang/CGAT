@@ -1170,7 +1170,7 @@ for a,b,c,d in pairs:
         def setup(*args):
             nonlocal gate
             gate = configure(*args)
-            gate.budget = 1 << 30  # two 512 MiB validation reservations
+            self.assertEqual(gate.budget, 1 << 30)  # two 512 MiB validation reservations
             return gate
         def validate(chrom, alignments):
             barrier.wait(timeout=15)  # four coordinators, not four independent native budgets
@@ -1185,6 +1185,7 @@ for a,b,c,d in pairs:
                 active += threads
                 high = max(high, active)
                 charges = [c for c in gate.running.values() if str(c.query_scope).startswith('resolver-')]
+                self.assertEqual(gate.budget, 1 << 30)
                 self.assertLessEqual(active, len(charges))
                 self.assertLessEqual(sum(gate._estimate(c) for c in gate.running.values()), gate.budget)
             admitted.wait(timeout=10)
@@ -1198,7 +1199,9 @@ for a,b,c,d in pairs:
         dest = self.server/'resolver'
         dest.mkdir()
         # The coordinator cap remains four while the native memory budget admits only two.
-        with patch.dict(os.environ, GPM_MUMMER_GATE_MODE='legacy'), patch.object(engine, 'configured_gate', setup), \
+        # A real sample refresh must preserve the test budget, too.
+        with patch.object(engine, '_job_reserve', return_value=15 << 30), \
+             patch.dict(os.environ, GPM_MUMMER_GATE_MODE='legacy'), patch.object(engine, 'configured_gate', setup), \
              patch.object(step1, 'execution_threads', return_value=4), patch.object(step1, 'run_logged', mapper):
             _, _, tasks = engine.collect_mummer(self.server, dest, 'resolver', 'step1', 'frozen', order, records, [],
                 self.donor_set, [dict(r, fasta_record_name=k) for k, r in self.members.items()], self.tools, 4,
