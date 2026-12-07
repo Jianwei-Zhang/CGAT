@@ -85,7 +85,7 @@ def resolve(layout, request, integrated, *, lock=None):
     selector = request["baseline"]
     batch = None
     if selector != "lgz":
-        if integrated:
+        if integrated and os.environ.get("GPM_BREAKPOINT_SKIPPED_REFINEMENT") != "1":
             batch = gap_batch(layout, run)
         elif selector == "auto":
             from report_overview_data import current_completion

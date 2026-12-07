@@ -80,13 +80,16 @@ def load_lock():
 # installs (differing solely by removed Python adapter pins or bundled degap bumps).
 # Keep their original versioned install directory (also for subsequent upgrades).
 _LEGACY_LOCK = "241565640fb4353c4ad362356845242f36d218bba340d27572119c6c6aa673c5"
-_PREV_ADAPTER_FREE_LOCK = "bc66a649221608435974c4246cc6d2fb514d4d3954b7be5d8a509072c45a5566"
-_ADAPTER_FREE_LOCK = "64b70c40775067a74321f33f2f235f1a74e7d76a885aae79062035074a692060"
-_LEGACY_LOCKS = (_LEGACY_LOCK, _PREV_ADAPTER_FREE_LOCK)
+_PREV_ADAPTER_FREE_LOCKS = (
+    "bc66a649221608435974c4246cc6d2fb514d4d3954b7be5d8a509072c45a5566",
+    "64b70c40775067a74321f33f2f235f1a74e7d76a885aae79062035074a692060",
+)
+_ADAPTER_FREE_LOCK = "12218555ee053d20d3bf7eacb2af43e6257be0dbe20731e20d7ee3f42e06f8a3"
+_LEGACY_LOCKS = (_LEGACY_LOCK, *_PREV_ADAPTER_FREE_LOCKS)
 
 
 def _runtime_home(prefix, tool, tag):
-    directory = _LEGACY_LOCK if tag in (_PREV_ADAPTER_FREE_LOCK, _ADAPTER_FREE_LOCK) else tag
+    directory = _LEGACY_LOCK if tag in (*_PREV_ADAPTER_FREE_LOCKS, _ADAPTER_FREE_LOCK) else tag
     return safe_path(prefix, f"share/cgat/telomere/{tool}/{directory}")
 
 

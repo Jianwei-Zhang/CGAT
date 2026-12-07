@@ -833,6 +833,7 @@ class Runner:
                         self._event("PREFLIGHT", None, f"minimap2 evidence unavailable: {exc}; parameters unchanged")
                 handled: set[str] = set()
                 fast_prefix = start is None and not strict_verify()
+                breakpoint_skipped: set[str] = set()
                 for unit_index, unit in enumerate(self.units):
                     if unit.unit_id in handled:
                         continue
@@ -844,6 +845,7 @@ class Runner:
                         )
                         return 128 + self.received_signal
                     if start is not None and unit_index < start:
+                        breakpoint_skipped.add(unit.unit_id)
                         self._row(unit).update(state="skipped", ended_at=timestamp(), elapsed_seconds="0.000", exit_code="")
                         atomic_write_status(self.status_path, self.status_rows)
                         self._event("SKIP_BREAKPOINT", unit, "elapsed=0.000s; not verified or executed")
@@ -991,6 +993,7 @@ class Runner:
                              ) else "",
                              **(telemetry.channel() if telemetry and unit.unit_id in ("refinement", "telomere_refinement", "package_full", "package_light") else {}),
                              "GPM_REPORT_UNIT_ID": unit.unit_id,
+                             **({"GPM_BREAKPOINT_SKIPPED_REFINEMENT": "1"} if unit.unit_id == "telomere_refinement" and "refinement" in breakpoint_skipped else {}),
                              **({"GPM_TASK_THREADS": str(child_threads)} if threads != "unknown" else {})},
                     )
                     self.active_child = child

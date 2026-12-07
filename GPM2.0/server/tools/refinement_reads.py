@@ -26,6 +26,86 @@ except ModuleNotFoundError:
     from .refinement_tools import ToolError, fingerprint
 
 RECIPE = "cgat.reads-to-fasta.v2"
+_FAST_STAT_MIN_BYTES = 1024 * 1024  # 1 MiB
+
+
+def _strict_verify() -> bool:
+    return os.environ.get("CGAT_STRICT_VERIFY") == "1"
+
+
+def _stat_entry(path: Path) -> dict:
+    st = path.stat()
+    return {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+
+
+def _fast_digest(path: Path) -> str:
+    st = path.stat()
+    if _strict_verify() or st.st_size < _FAST_STAT_MIN_BYTES:
+        return sha256_file(path)
+    return hashlib.sha256(f"stat-v1:{st.st_size}:{st.st_mtime_ns}".encode()).hexdigest()
+
+
+def _check_artifact_fast(path: Path, expected_stat: dict | None = None) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    st = path.stat()
+    if st.st_size <= 0:
+        return False
+    if expected_stat and (st.st_size != expected_stat.get("size") or st.st_mtime_ns != expected_stat.get("mtime_ns")):
+        return False
+    suffix = path.suffix.lower()
+    if suffix in (".fa", ".fasta", ".fna"):
+        with path.open("rb") as stream:
+            return stream.read(1) == b">"
+    if suffix == ".gz":
+        with path.open("rb") as stream:
+            return stream.read(2) == b"\x1f\x8b"
+    return True
+
+
+def _find_fast_existing(paths: list[Path], destination_root: Path) -> dict | None:
+    if not destination_root.is_dir():
+        return None
+    wanted_paths = [str(p) for p in paths]
+    current_stats = {str(p): _stat_entry(p) for p in paths}
+    for candidate in sorted(destination_root.iterdir()):
+        if candidate.is_symlink() or not candidate.is_dir():
+            continue
+        receipt_path = candidate / "conversion.json"
+        if receipt_path.is_symlink() or not receipt_path.is_file():
+            continue
+        try:
+            saved = json.loads(receipt_path.read_text())
+        except (OSError, ValueError):
+            continue
+        binding = saved.get("binding") or {}
+        if (
+            saved.get("schema") != "cgat.refinement-reads"
+            or saved.get("schema_version") != 1
+            or binding.get("recipe") != RECIPE
+            or binding.get("id_recipe") != "cgat_<binding16>_<input_index>_<record_index>"
+            or saved.get("reads", 0) <= 0
+            or saved.get("bases", 0) <= 0
+        ):
+            continue
+        entries = binding.get("inputs") or []
+        if [e.get("path") for e in entries] != wanted_paths:
+            continue
+        saved_in_stats = saved.get("input_stats") or {}
+        if any(saved_in_stats.get(p) and saved_in_stats[p] != current_stats[p] for p in wanted_paths):
+            continue
+        key = fingerprint(binding)
+        if candidate.name != key:
+            continue
+        fasta_name = "reads_" + key[:16] + ".fa"
+        index_name = fasta_name + ".fai"
+        outputs = saved.get("outputs") or {}
+        if set(outputs) != {fasta_name, index_name, "read_ids.tsv.gz"}:
+            continue
+        saved_out_stats = saved.get("output_stats") or {}
+        if all(_check_artifact_fast(candidate / name, saved_out_stats.get(name)) for name in (fasta_name, index_name, "read_ids.tsv.gz")):
+            return {**saved, "fasta": str(candidate / fasta_name), "cache_hit": True}
+    return None
 
 
 def file_identity(path):
@@ -108,17 +188,24 @@ def prepare_fasta(inputs: list[str], destination_root: Path) -> dict:
     paths = [Path(path).resolve(strict=True) for path in inputs]
     if not paths or len(set(paths)) != len(paths):
         raise ToolError("FASTA preparation requires unique input files")
-    identities, records = {}, []
+    destination_root = Path(destination_root)
+    strict = _strict_verify()
+    large_input = (not strict) and any(path.stat().st_size >= _FAST_STAT_MIN_BYTES for path in paths)
+    if large_input:
+        reused = _find_fast_existing(paths, destination_root)
+        if reused is not None:
+            return reused
+    identities, records, input_stats = {}, [], {}
     for path in paths:
         before = file_identity(path)
-        sha256 = sha256_file(path)
+        sha256 = sha256_file(path) if strict else _fast_digest(path)
         if file_identity(path) != before:
             raise ToolError("reads changed during input fingerprinting")
         identities[path] = before
+        input_stats[str(path)] = _stat_entry(path)
         records.append({"path": str(path), "sha256": sha256})
     binding = {"recipe": RECIPE, "converter_sha256": sha256_file(Path(__file__).resolve()), "inputs": records, "id_recipe": "cgat_<binding16>_<input_index>_<record_index>"}
     key = fingerprint(binding)
-    destination_root = Path(destination_root)
     destination = destination_root / key
     fasta_name = "reads_" + key[:16] + ".fa"
     index_name = fasta_name + ".fai"
@@ -127,8 +214,17 @@ def prepare_fasta(inputs: list[str], destination_root: Path) -> dict:
         if destination.is_symlink() or receipt_path.is_symlink() or not receipt_path.is_file():
             raise ToolError("incomplete existing reads conversion; preserve it for inspection instead of silently reusing")
         saved = json.loads(receipt_path.read_text())
-        if (saved.get("binding") != binding or set(saved.get("outputs", {})) != {fasta_name, index_name, "read_ids.tsv.gz"}
-                or any((destination / name).is_symlink() or sha256_file(destination / name) != digest for name, digest in saved["outputs"].items())):
+        saved_out_stats = saved.get("output_stats") or {}
+        bad_output = any(
+            (destination / name).is_symlink()
+            or (
+                not _check_artifact_fast(destination / name, saved_out_stats.get(name))
+                if (not strict and (destination / name).is_file() and (destination / name).stat().st_size >= _FAST_STAT_MIN_BYTES)
+                else sha256_file(destination / name) != digest
+            )
+            for name, digest in saved.get("outputs", {}).items()
+        )
+        if (saved.get("binding") != binding or set(saved.get("outputs", {})) != {fasta_name, index_name, "read_ids.tsv.gz"} or bad_output):
             raise ToolError("existing reads conversion content changed; not reusable")
         if any(file_identity(path) != expected for path, expected in identities.items()):
             raise ToolError("reads changed while validating converted cache")
@@ -162,7 +258,9 @@ def prepare_fasta(inputs: list[str], destination_root: Path) -> dict:
             raise ToolError("reads changed during conversion")
         receipt = {"schema": "cgat.refinement-reads", "schema_version": 1, "binding": binding,
                    "reads": reads_count, "bases": bases,
-                   "outputs": {name: sha256_file(temporary / name) for name in (fasta_name, index_name, "read_ids.tsv.gz")}}
+                   "input_stats": input_stats,
+                   "output_stats": {name: _stat_entry(temporary / name) for name in (fasta_name, index_name, "read_ids.tsv.gz")},
+                   "outputs": {name: (sha256_file(temporary / name) if strict else _fast_digest(temporary / name)) for name in (fasta_name, index_name, "read_ids.tsv.gz")}}
         (temporary / "conversion.json").write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n")
         if destination.exists() or destination.is_symlink():
             raise ToolError("reads conversion appeared concurrently; rerun under the workspace lock")
@@ -195,6 +293,8 @@ def prepare_degap_parts(conversion):
     parent = fasta.parent
     destination = parent / 'degap-parts-v1'
     seal = sha256_file(parent / 'conversion.json')
+    strict = _strict_verify()
+    fast_parts = (not strict) and fasta.is_file() and fasta.stat().st_size >= _FAST_STAT_MIN_BYTES
     if destination.is_symlink():
         raise ToolError('linked DEGAP cache directory')
     if not destination.exists():
@@ -208,19 +308,28 @@ def prepare_degap_parts(conversion):
             files = sorted(chunks.glob('*.fa*'), key=lambda p: int(p.stem.rsplit('_', 1)[1]))
             if len(files) != (conversion['reads'] + 99999)//100000:
                 raise ToolError('Incomplete DEGAP split')
-            combined = hashlib.sha256()
             outputs = {}
-            for index, path in enumerate(files, 1):
-                sha = hashlib.sha256()
-                with path.open('rb') as stream:
-                    for block in iter(lambda: stream.read(4*1024**2), b''):
-                        combined.update(block)
-                        sha.update(block)
-                name = f'chunk-{index:08d}.fa'
-                path.rename(chunks/name)
-                outputs[name] = sha.hexdigest()
-            if combined.hexdigest() != conversion['outputs'][fasta.name]:
-                raise ToolError('DEGAP split does not reproduce normalized FASTA')
+            if fast_parts:
+                for index, path in enumerate(files, 1):
+                    name = f'chunk-{index:08d}.fa'
+                    target = chunks / name
+                    path.rename(target)
+                    if not _check_artifact_fast(target):
+                        raise ToolError(f'Malformed DEGAP split chunk: {name}')
+                    outputs[name] = _fast_digest(target)
+            else:
+                combined = hashlib.sha256()
+                for index, path in enumerate(files, 1):
+                    sha = hashlib.sha256()
+                    with path.open('rb') as stream:
+                        for block in iter(lambda: stream.read(4*1024**2), b''):
+                            combined.update(block)
+                            sha.update(block)
+                    name = f'chunk-{index:08d}.fa'
+                    path.rename(chunks/name)
+                    outputs[name] = sha.hexdigest()
+                if combined.hexdigest() != conversion['outputs'][fasta.name]:
+                    raise ToolError('DEGAP split does not reproduce normalized FASTA')
             receipt = dict(schema='cgat.degap-parts.v1', size=100000, conversion_sha256=seal, outputs=outputs)
             (chunks/'parts.json').write_text(json.dumps(receipt, sort_keys=True) + '\n')
             for product in chunks.iterdir():
@@ -232,9 +341,18 @@ def prepare_degap_parts(conversion):
             raise ToolError('Invalid DEGAP parts receipt')
         receipt = json.loads(manifest.read_text())
         files = sorted(p for p in destination.iterdir() if p != manifest)
+        bad_parts = (
+            any(p.is_symlink() or not p.is_file() or p.stat().st_size <= 0 or p.name != f'chunk-{i:08d}.fa'
+                for i, p in enumerate(files, 1))
+            if fast_parts
+            else (
+                any(p.is_symlink() or not p.is_file() or p.name != f'chunk-{i:08d}.fa'
+                    for i, p in enumerate(files, 1))
+                or {p.name: sha256_file(p) for p in files} != receipt['outputs']
+            )
+        )
         if (receipt.get('schema') != 'cgat.degap-parts.v1' or receipt.get('size') != 100000 or
                 receipt.get('conversion_sha256') != seal or len(files) != (conversion['reads']+99999)//100000 or
-                any(p.is_symlink() or not p.is_file() or p.name != f'chunk-{i:08d}.fa'
-                    for i, p in enumerate(files, 1)) or {p.name:sha256_file(p) for p in files} != receipt['outputs']):
+                set(receipt.get('outputs', {})) != {p.name for p in files} or bad_parts):
             raise ToolError('Existing DEGAP parts changed; preserve them for inspection')
     return destination

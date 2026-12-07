@@ -7,14 +7,14 @@ import subprocess
 import tempfile
 
 from ExtensionFamilies import atomic_json, read_json
-from FamilyTools import content_hash
+from FamilyTools import read_digest
 
 
 def sources(paths):
     if isinstance(paths, (str, os.PathLike)):
         paths = [paths]
     resolved = [Path(path).resolve() for path in paths or ()]
-    return [{"path": str(path), "sha256": content_hash(path)} for path in resolved]
+    return [{"path": str(path), "sha256": read_digest(path)} for path in resolved]
 
 
 def contract(hifi, ont):
@@ -23,7 +23,7 @@ def contract(hifi, ont):
         raise FileNotFoundError("seqkit is required to prepare and verify reads")
     converter = Path(converter).resolve()
     return {"schema": "prepared-reads-v1",
-            "converter": {"path": str(converter), "sha256": content_hash(converter)},
+            "converter": {"path": str(converter), "sha256": read_digest(converter)},
             "sources": {"hifi": sources(hifi), "ont": sources(ont)}}
 
 
@@ -43,7 +43,7 @@ def prepare(directory, expected, external=None):
         if artifacts is None:
             return False
         if set(artifacts) != set(outputs) or any(
-                not path.is_file() or artifacts[kind] != content_hash(path)
+                not path.is_file() or artifacts[kind] != read_digest(path)
                 for kind, path in outputs.items()):
             raise ValueError(f"Prepared reads changed; use a new output directory: {directory}")
         return True
@@ -68,7 +68,7 @@ def prepare(directory, expected, external=None):
             if external and kind in external:
                 from ExternalReads import bind
                 bind(path, external[kind]['path'])
-                artifacts[kind] = content_hash(path)
+                artifacts[kind] = read_digest(path)
                 continue
             with tempfile.TemporaryDirectory(prefix=".prepare-", dir=directory) as work:
                 pending = Path(work) / path.name
@@ -76,9 +76,9 @@ def prepare(directory, expected, external=None):
                                 *(entry["path"] for entry in entries)], check=True)
                 if not pending.is_file() or not pending.stat().st_size:
                     raise ValueError(f"No {kind} reads were produced during FASTA preparation")
-                if any(content_hash(e["path"]) != e["sha256"] for e in entries):
+                if any(read_digest(e["path"]) != e["sha256"] for e in entries):
                     raise ValueError(f"Original {kind} reads changed during FASTA preparation")
-                artifacts[kind] = content_hash(pending)
+                artifacts[kind] = read_digest(pending)
                 os.replace(pending, path)
         atomic_json(receipt, {"contract": expected, "artifacts": artifacts,
                               "normalized_ids": {k: v["id_prefix"] for k, v in (external or {}).items() if "id_prefix" in v}})

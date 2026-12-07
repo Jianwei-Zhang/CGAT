@@ -537,7 +537,9 @@ def standalone_available_bytes(proc=Path("/proc"), env=None):
 
 
 def parallel_command(real, argv, binding, directory, merged, check_inputs, lifetime=None):
-    raw_mode = os.environ.get("CGAT_TGS_PARALLEL_PARTS", "")
+    raw_mode = os.environ.get("CGAT_TGS_PARALLEL_PARTS")
+    if raw_mode is None or raw_mode == "":
+        raw_mode = "auto"
     mode = raw_mode.lstrip("0") if raw_mode.isascii() and raw_mode.isdecimal() else raw_mode
     unit = binding["unit"]
     if (unit["program"] != "minimap2" or unit["stdout"] not in {"tgs.fill.paf", "tgs.sub.paf"}
@@ -546,8 +548,9 @@ def parallel_command(real, argv, binding, directory, merged, check_inputs, lifet
     limit = index_limit(argv)
     if limit is None or binding["inputs"]["0"]["bytes"] <= limit or any(path_links(p) for p in argv[-2:]):
         return None
-    requested = 2 if mode == "auto" else int(mode[:2])  # already capped at 8 for any two-digit prefix
-    workers = min(8, int(option(argv, "-t")), requested)
+    t_budget = int(option(argv, "-t"))
+    requested = (4 if t_budget >= 16 else 2) if mode == "auto" else int(mode[:2])  # already capped at 8 for any two-digit prefix
+    workers = min(8, t_budget, requested)
     if workers < 2:
         return None
     runner = broker_runner()
@@ -775,7 +778,9 @@ class TgsUnits:
 
 
     def try_v2(self, real, argv, binding, key, cached, streams, bundle, started, check_inputs):
-        if cached is None and (not os.environ.get("CGAT_TGS_PARALLEL_PARTS") or not index_limit(argv)):
+        raw_mode = os.environ.get("CGAT_TGS_PARALLEL_PARTS")
+        parallel_disabled = raw_mode in ("0", "1", "off", "false")
+        if cached is None and (parallel_disabled or not index_limit(argv)):
             return False
         final = self.directory/key
         if final.exists() or final.is_symlink():

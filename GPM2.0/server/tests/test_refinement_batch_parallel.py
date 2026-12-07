@@ -304,7 +304,10 @@ class ParallelTests(unittest.TestCase):
     def test_worker_caps_and_serial_default(self):
         self.genome.write_text(">chr\n" + ("A" + "N" * 100) * 16 + "A\n")
         with patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(batch.parallel_width(64, 4, None), 1)
+            self.assertEqual(batch.parallel_width(64, 4, None), 2)
+            self.assertEqual(batch.parallel_width(4, 4, None), 1)
+            with patch.dict(os.environ, CGAT_REFINE_PARALLEL_TOOLS="1"):
+                self.assertEqual(batch.parallel_width(64, 4, None), 1)
             self.assertEqual(degap_worker_budget(self.genome, 64)[0], 4)
             with patch.dict(os.environ, CGAT_DEGAP_MAX_WORKERS="7", CGAT_TELSEEKER_MAX_WORKERS="6"):
                 self.assertEqual(degap_worker_budget(self.genome, 64), (7, 9))

@@ -22,7 +22,7 @@ from Bio.Seq import Seq
 from Bio.SeqIO.QualityIO import FastqGeneralIterator
 
 from ExtensionFamilies import atomic_json, fingerprint, read_json
-from FamilyTools import content_hash
+from FamilyTools import read_digest as content_hash
 
 # Below this total source byte size, build a full SQLite index once (fast and
 # convenient for small datasets/tests). Above it, stream only selected reads.

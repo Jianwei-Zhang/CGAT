@@ -133,9 +133,9 @@ def attest_reads(expected, recipe, *, skipped=False):
 
 
 def parallel_width(threads, count, explicit):
-    value = explicit if explicit is not None else os.environ.get("CGAT_REFINE_PARALLEL_TOOLS", "1")
+    value = explicit if explicit is not None else os.environ.get("CGAT_REFINE_PARALLEL_TOOLS", "auto")
     if value == "auto":
-        value = 1
+        value = 2 if threads >= 8 else 1
     if not re.fullmatch(r"[1-9][0-9]*", str(value)):
         raise ToolError("max_parallel_tools must be positive")
     return min(int(value), threads, count)

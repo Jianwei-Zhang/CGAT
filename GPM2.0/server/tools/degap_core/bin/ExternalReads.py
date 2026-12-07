@@ -2,7 +2,8 @@
 import gzip
 import hashlib
 import json
-from FamilyTools import content_hash, drop_file_cache
+import os
+from FamilyTools import content_hash, drop_file_cache, _STAT_FINGERPRINT_MIN_BYTES
 from pathlib import Path
 
 from Bio.SeqIO.FastaIO import SimpleFastaParser
@@ -47,7 +48,27 @@ def _digest(paths, *, chunks=False, raw=False):
     return digest.hexdigest()
 
 
+def _check_large_artifact(path, expected_stats=None):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f'Changed prepared artifact: {path}')
+    st = path.stat()
+    if st.st_size <= 0:
+        raise ValueError(f'Empty prepared artifact: {path}')
+    if expected_stats and (st.st_size != expected_stats.get('size') or st.st_mtime_ns != expected_stats.get('mtime_ns')):
+        raise ValueError(f'Changed prepared artifact: {path}')
+    suffix = path.suffix.lower()
+    if suffix in ('.fa', '.fasta', '.fna'):
+        with path.open('rb') as stream:
+            if stream.read(1) != b'>':
+                raise ValueError(f'Malformed prepared FASTA: {path}')
+    elif suffix == '.gz':
+        with path.open('rb') as stream:
+            if stream.read(2) != b'\x1f\x8b':
+                raise ValueError(f'Malformed prepared gzip artifact: {path}')
+
+
 def _from_manifest(raw, fasta, parts, output, manifest):
+    strict = os.environ.get('CGAT_STRICT_VERIFY') == '1'
     receipt = json.loads(Path(manifest).read_text())
     binding = receipt['binding']
     key = hashlib.sha256(json.dumps(binding, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
@@ -58,12 +79,34 @@ def _from_manifest(raw, fasta, parts, output, manifest):
             receipt['reads'] <= 0 or receipt['bases'] <= 0):
         raise ValueError('Invalid CGAT conversion receipt or FASTA binding')
     if raw:
-        from PreparedReads import sources
-        if sources(raw) != binding['inputs']:
-            raise ValueError('Original inputs do not match CGAT conversion receipt')
+        raw_list = [raw] if isinstance(raw, (str, os.PathLike)) else list(raw)
+        resolved_raw = [Path(p).resolve() for p in raw_list]
+        large_raw = (not strict) and any(p.is_file() and p.stat().st_size >= _STAT_FINGERPRINT_MIN_BYTES for p in resolved_raw)
+        if large_raw:
+            expected_paths = [entry['path'] for entry in binding.get('inputs', [])]
+            if [str(p) for p in resolved_raw] != expected_paths:
+                raise ValueError('Original inputs do not match CGAT conversion receipt')
+            input_stats = receipt.get('input_stats') or {}
+            for p in resolved_raw:
+                if not p.is_file() or p.stat().st_size <= 0:
+                    raise ValueError('Original inputs missing or empty')
+                saved_st = input_stats.get(str(p))
+                if saved_st:
+                    st = p.stat()
+                    if st.st_size != saved_st.get('size') or st.st_mtime_ns != saved_st.get('mtime_ns'):
+                        raise ValueError('Original inputs changed since CGAT conversion')
+        else:
+            from PreparedReads import sources
+            if sources(raw) != binding['inputs']:
+                raise ValueError('Original inputs do not match CGAT conversion receipt')
+    output_stats = receipt.get('output_stats') or {}
     for name in (fasta.name, fasta.name + '.fai', 'read_ids.tsv.gz'):
         path = fasta.parent / name
-        if path.is_symlink() or content_hash(path) != receipt['outputs'][name]:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f'Changed prepared artifact: {path}')
+        if not strict and path.stat().st_size >= _STAT_FINGERPRINT_MIN_BYTES:
+            _check_large_artifact(path, output_stats.get(name))
+        elif content_hash(path) != receipt['outputs'][name]:
             raise ValueError(f'Changed prepared artifact: {path}')
     info = {'path': str(fasta), 'manifest_sha256': content_hash(manifest), 'id_prefix': 'cgat_' + key[:16]}
     if parts:
@@ -72,12 +115,14 @@ def _from_manifest(raw, fasta, parts, output, manifest):
             raise ValueError('Expected external parts directory')
         split = json.loads((directory / 'parts.json').read_text())
         files = sorted(directory.glob('*.fa*'))
+        fast_parts = (not strict) and fasta.stat().st_size >= _STAT_FINGERPRINT_MIN_BYTES
         if (split.get('schema') != 'cgat.degap-parts.v1' or split.get('size') != 100000 or
                 split.get('conversion_sha256') != info['manifest_sha256'] or
                 len(files) != (receipt['reads'] + 99999)//100000 or
                 set(split['outputs']) != {p.name for p in files} or
-                any(p.is_symlink() or p.suffix not in ('.fa', '.fasta') or
-                    content_hash(p) != split['outputs'][p.name] for p in files)):
+                any(p.is_symlink() or p.suffix not in ('.fa', '.fasta') or not p.is_file() or
+                    (p.stat().st_size <= 0 if fast_parts else content_hash(p) != split['outputs'][p.name])
+                    for p in files)):
             raise ValueError('Invalid or changed prepared FASTA parts')
         info.update(parts=str(directory), parts_manifest_sha256=content_hash(directory / 'parts.json'))
     return info

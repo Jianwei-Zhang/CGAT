@@ -234,6 +234,13 @@ def fast_file_fingerprint(path):
     return _read_hash(str(resolved))
 
 
+def read_digest(path):
+    """Exact byte SHA-256 for <1 MiB files or CGAT_STRICT_VERIFY=1; O(1) stat token for >=1 MiB."""
+    if os.environ.get("CGAT_STRICT_VERIFY") == "1":
+        return content_hash(path)
+    return fast_file_fingerprint(path)
+
+
 @lru_cache(maxsize=256)
 def _memoized_sha256(path, size, mtime_ns, ino):
     return _read_hash(path)
