@@ -16,12 +16,18 @@ except ModuleNotFoundError:  # Imported through server.tools.
     from ..run_resources import execution_threads
 
 from .repair_common import *
+from .common import sha256_file as uncached_sha256_file
+try:
+    from runtime_verification import stat_identity, strict_verify
+except ModuleNotFoundError:
+    from ..runtime_verification import stat_identity, strict_verify
 from .source_store import IndexedSourceCatalog
 from . import raw_cache, job_headroom, mummer_rss, mummer_attempt, mummer_controller
 from contextlib import ExitStack, contextmanager
 from .mummer import active_group_observer, decode_mummer_line, iter_mummer_coords, parse_mummer_window_coords
 import hashlib
 import errno
+import stat
 from threading import Condition, Timer
 from queue import Queue
 from concurrent.futures import FIRST_COMPLETED, Future, wait
@@ -109,11 +115,30 @@ def partition_mummer_targets(
 
 
 
+def _partition_stamp(path):
+    # A prepared target is a regular file, never a path alias.
+    try:
+        link, target = path.lstat(), path.stat()
+    except OSError as exc:
+        fail(f"prepared partition unavailable: {path}: {exc}")
+    if not stat.S_ISREG(link.st_mode) or stat_identity(link) != stat_identity(target):
+        fail(f"invalid prepared partition: {path}")
+    return stat_identity(link), stat_identity(target)
+
+
 @dataclass(frozen=True)
 class PreparedMummerInput:
     path: Path
     sha256: str
+    stamp: tuple | None = None  # None is a recipe-only prewarm plan, not executable.
 
+    def check_native_input(self):
+        if self.stamp is None or _partition_stamp(self.path) != self.stamp:
+            fail(f"prepared partition changed: {self.path}")
+        if strict_verify():
+            verify_partition_bytes(self.path, self.sha256)
+            if _partition_stamp(self.path) != self.stamp:
+                fail(f"prepared partition changed while hashing: {self.path}")
 
 
 @dataclass
@@ -193,7 +218,7 @@ def mummer_partition_manifest(partitions: list[list[tuple[str, str]]]) -> list[d
 
 
 def verify_partition_bytes(path, expected):
-    if sha256_file(path) != expected:
+    if uncached_sha256_file(path) != expected:
         fail(f"MUMmer target bytes differ from partition digest: {path}")
 
 
@@ -201,6 +226,54 @@ def indexed_targets(server_dir, target_set):
     path = workspace_join(server_dir, target_set["fasta_relpath"])
     store = IndexedSourceCatalog([("target", path, None)] if path.stat().st_size else [])
     return {name: store[key, name] for key, name in store}
+
+
+def materialize_partition(directory, emit, *, shared_dir=None):
+    """Read source records once. Publish only bytes verified after the writer closes.
+
+    A prewarmer owns only its scratch directory; never chmod or repair a
+    workspace target there. Reuse a valid read-only target without replacing
+    its inode (other workers may already have it bound).
+    """
+    fd, name = tempfile.mkstemp(dir=directory, prefix=".partition-")
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            digest = emit(handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        written = _partition_stamp(temporary)
+        verify_partition_bytes(temporary, digest)
+        if _partition_stamp(temporary) != written:
+            fail(f"partition changed during closed-file verification: {temporary}")
+        temporary.chmod(0o444)
+        sealed = _partition_stamp(temporary)
+        if sealed[1][:-1] != written[1][:-1]:  # chmod may advance ctime
+            fail(f"partition replaced while sealing: {temporary}")
+        destination = directory / f"{digest}.fa"
+        for candidate in ([shared_dir / destination.name, destination] if shared_dir else [destination]):
+            if not candidate.exists():
+                continue
+            before = _partition_stamp(candidate)
+            valid = uncached_sha256_file(candidate) == digest
+            if before != _partition_stamp(candidate):
+                fail(f"prepared partition changed while hashing: {candidate}")
+            if valid and stat.S_IMODE(candidate.stat().st_mode) == 0o444:
+                return PreparedMummerInput(candidate, digest, before)
+            if not valid and candidate != destination:
+                fail(f"corrupt shared prepared partition: {candidate}")
+            # Repair corrupt owned entries and upgrade writable legacy entries
+            # by replacing them, never by mutating a shared or linked inode.
+        if _partition_stamp(temporary) != sealed:
+            fail(f"sealed partition changed before publication: {temporary}")
+        os.replace(temporary, destination)
+        published = _partition_stamp(destination)
+        # rename can advance ctime; bind its new value on the verified inode.
+        if published[1][:-1] != sealed[1][:-1]:
+            fail(f"prepared partition replaced during publication: {destination}")
+        return PreparedMummerInput(destination, digest, published)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def prepare_mummer_inputs(
@@ -216,18 +289,8 @@ def prepare_mummer_inputs(
     parent.mkdir(parents=True, exist_ok=True)
     inputs = {}
     for index, partition in enumerate(partitions, start=1):
-        digest = wrapped_fasta_sha256(partition)
-        path = parent / f"{digest}.fa"
-        if not path.is_file() or sha256_file(path) != digest:
-            descriptor, name = tempfile.mkstemp(prefix=f".{digest}.", dir=parent)
-            temporary = Path(name)
-            try:
-                with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as handle:
-                    write_fasta_records(handle, partition)
-                verify_partition_bytes(temporary, digest)
-                os.replace(temporary, path)
-            finally:
-                temporary.unlink(missing_ok=True)
+        prepared = materialize_partition(parent, partial(wrapped_fasta_sha256, partition))
+        path, digest = prepared.path, prepared.sha256
         if members_by_record is not None:
             descriptor, name = tempfile.mkstemp(prefix=f".{digest}.manifest.", dir=parent)
             os.close(descriptor)
@@ -238,7 +301,7 @@ def prepare_mummer_inputs(
                 os.replace(temporary, path.with_suffix(".manifest.tsv"))
             finally:
                 temporary.unlink(missing_ok=True)
-        inputs[index] = PreparedMummerInput(path, digest)
+        inputs[index] = prepared
     return inputs
 
 
@@ -1067,6 +1130,8 @@ def cached_mummer_partition(
             ("show_coords", [tools["show-coords"]["resolved"], "-r", "-l", str(filtered)], coords),
         ]
         print(f"LGZ {stage} MUMmer {chromosome} {index}/{total}: START", flush=True)
+        if prepared_input is not None:
+            prepared_input.check_native_input()
         peaks = {}
         header_only_delta = False
         for tool_name, command, output in commands:
@@ -1093,6 +1158,8 @@ def cached_mummer_partition(
             execution.gate.observe(execution.gate.sizes[index - 1], query_length, max((v or 0 for v in peaks.values()), default=0))
         # Publish only a fully validated partition. A failed neighbour never
         # removes this checkpoint; partial work remains in the stage diagnostics.
+        if prepared_input is not None:
+            prepared_input.check_native_input()
         for path in work.iterdir():
             if path.name not in names:
                 path.unlink()
@@ -1196,6 +1263,8 @@ def cached_mummer_screen_partition(
             ),
         ]
         print(f"LGZ {stage} screen {chromosome} {index}/{total}: START", flush=True)
+        if prepared_input is not None:
+            prepared_input.check_native_input()
         peaks = {}
         header_only_delta = False
         for tool_name, command, output in commands:
@@ -1233,6 +1302,8 @@ def cached_mummer_screen_partition(
             "peak_rss_bytes": peaks,
             "output_hashes": {name: sha256_file(work / name) for name in names},
         }
+        if prepared_input is not None:
+            prepared_input.check_native_input()
         for path in work.iterdir():
             if path.name not in names:
                 path.unlink()
@@ -1265,13 +1336,16 @@ def cached_mummer_screen_partition(
 
 
 
-def wrapped_fasta_sha256(records):
+def wrapped_fasta_sha256(records, out=None):
     """Hash exactly the bytes write_fasta submits, without a second chromosome-sized buffer."""
     digest = hashlib.sha256()
 
     class Sink:
         def write(self, text):
-            digest.update(text.encode('utf-8'))
+            data = text.encode('utf-8')
+            digest.update(data)
+            if out is not None:
+                out.write(data)
 
     write_fasta_records(Sink(), records)
     return digest.hexdigest()

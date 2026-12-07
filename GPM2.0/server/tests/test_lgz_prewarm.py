@@ -448,6 +448,34 @@ class CacheAndShards(unittest.TestCase):
             results.close()
             results.join_thread()
 
+    def test_prewarm_rejects_faulty_sink_before_publication_or_dispatch(self):
+        from types import SimpleNamespace
+        import lgz_mummer_prewarm as warm
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); ws = root / "ws"; ws.mkdir()
+            d, q = ws / "d.fa", ws / "q.fa"
+            d.write_bytes(b">D\nACGT\n"); q.write_bytes(b">Q\n" + b"N"*100 + b"\n")
+            opts = SimpleNamespace(workspace=ws, cache_out=root/"cache", work_dir=root/"scratch",
+                                   extra_raw_cache=[], import_from=[], threads=1, memory_limit_gib=None,
+                                   shard="1/1", chromosomes=None, plan_only=False, verify_only=False,
+                                   nucmer="unused", delta_filter="unused", show_coords="unused")
+            emit = warm.emit
+            def corrupt(path, index, names, out):
+                self.assertEqual(path, d)
+                class Sink:
+                    def write(self, data):
+                        return out.write(data.replace(b"ACGT", b"TTTT"))
+                return emit(path, index, names, Sink())
+            with patch.object(warm, "inputs", return_value=(q,d,[{"fasta_record_name":"D"}])), \
+                    patch.object(warm.engine,"executable_identity",return_value={}), \
+                    patch.object(warm, "emit", side_effect=corrupt) as writer, \
+                    patch.object(warm.os, "replace", wraps=os.replace) as publish:
+                with self.assertRaisesRegex(SystemExit, "partition digest"):
+                    warm.run(opts)
+            writer.assert_called_once()
+            publish.assert_not_called()
+            self.assertFalse(list(opts.work_dir.rglob("*.fa")))
+
     def test_window_warmer_build_verify_import_and_external_owner(self):
         from types import SimpleNamespace
         import lgz_mummer_prewarm as warm

@@ -2,6 +2,7 @@ import contextlib
 import io
 import hashlib
 import json
+import mmap
 import os
 import shutil
 import sys
@@ -899,6 +900,49 @@ else:
             self.tools, 2, target_kind="correction", mummer_scope="gap-screen",
         )
 
+    def test_changed_prepared_target_cannot_publish_full_or_screen_raw_cache(self):
+        from threading import Event
+        part = self.records[:1]
+        native = engine.run_logged
+        for screen in (False, True):
+            for when in ("before", "during"):
+                with self.subTest(screen=screen, when=when), tempfile.TemporaryDirectory(dir=self.root) as td:
+                    work = Path(td)
+                    (work / "query.fa").write_text(">Q\n" + self.query + "\n")
+                    target = engine.prepare_mummer_inputs(work, [part])[1]
+                    path = target.path
+                    path.chmod(0o644)
+                    with path.open("r+b") as f, mmap.mmap(f.fileno(), 0) as mapping:
+                        pos = mapping.find(b"AAAA"); self.assertGreater(pos, 0)
+                        path.chmod(0o444); mapping[pos] = ord("A")
+                        # Bind the verified, already-dirty inode through the normal warm path.
+                        target = engine.prepare_mummer_inputs(work, [part])[1]
+                        def edit():
+                            st = path.stat()
+                            mapping[pos] = ord("T")
+                            if engine.strict_verify():
+                                self.assertEqual(path.stat().st_ctime_ns, st.st_ctime_ns)
+                            else:
+                                os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+                                self.assertNotEqual(path.stat().st_ctime_ns, st.st_ctime_ns)
+                        def native_then_edit(command, *args, **kwargs):
+                            result = native(command, *args, **kwargs)
+                            if command[0] == self.tools["nucmer"]["resolved"]:
+                                edit()
+                            return result
+                        if when == "before":
+                            edit()
+                        args = (work, work, "step1", "Q", 1, 1, part, "query-sha")
+                        tail = (self.members, self.lengths, self.tools, Event(), target)
+                        with patch.object(engine, "run_logged", side_effect=native_then_edit) as runner:
+                            with self.assertRaisesRegex(SystemExit, "partition"):
+                                if screen:
+                                    engine.cached_mummer_screen_partition(*args, {"Q": {"start":1, "end":len(self.query)}}, *tail)
+                                else:
+                                    engine.cached_mummer_partition(*args, len(self.query), "correction", *tail)
+                        self.assertEqual(runner.call_count, 0 if when == "before" else 3)
+                        self.assertEqual(list(work.rglob("cache.json")), [])
+
     def test_baseline_reuses_partition_view_without_reopening_donor_fasta(self):
         donors = engine.indexed_targets(self.server, self.donor_set)
         dest = self.server / "baseline"
@@ -1145,6 +1189,8 @@ while not Path({str(self.root)!r}, 'started-' + other).exists():
         self.assertEqual(peak, 2)
         paths = list((self.server / "grt/cache/step12/inputs/v1").glob("*.fa"))
         self.assertEqual(len(paths), 1)
+        self.assertEqual(paths[0].stat().st_mode & 0o777, 0o444)
+        paths[0].chmod(0o644)  # simulate external corruption of a published target
         paths[0].write_text("corrupt\n")
         before = len(self.calls())
         self.collect_alignment("optimized", label="repaired-input")

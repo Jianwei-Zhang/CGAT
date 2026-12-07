@@ -263,8 +263,8 @@ def _remember_sha256(signature: tuple, digest: str) -> None:
             _SHA256_CACHE.popitem(last=False)
 
 
-def _sha256_with_signature(path: Path, signature: tuple) -> str:
-    cached = _cached_sha256(signature)
+def _sha256_with_signature(path: Path, signature: tuple, *, fresh=False) -> str:
+    cached = None if fresh else _cached_sha256(signature)
     if cached is not None:
         if file_signature(path) != signature:
             raise OrchestrationContractError(f"file changed during hash reuse: {path}")
@@ -281,7 +281,7 @@ def sha256_file(path: Path) -> str:
 
 
 def file_identity(path: Path, *, relative_to: Path | None = None,
-                  within: Path | None = None) -> dict[str, object]:
+                  within: Path | None = None, fresh: bool = False) -> dict[str, object]:
     signature = file_signature(path)
     # Check containment against the SAME resolved target that we will hash.
     # Keep checking the original pathname at the end, including on cache hits.
@@ -290,7 +290,7 @@ def file_identity(path: Path, *, relative_to: Path | None = None,
     label = path.relative_to(relative_to).as_posix() if relative_to is not None else str(path)
     # Use the same initial and final signatures for both the declared size
     # and the digest. The hit check and cold hash's fd checks remain intact.
-    digest = _sha256_with_signature(path, signature)
+    digest = _sha256_with_signature(path, signature, fresh=fresh)
     return {"path": label, "size": signature[3], "sha256": digest}
 
 

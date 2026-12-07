@@ -351,28 +351,17 @@ def run(a):
                 os.environ[var] = str(scratch)
         for j, part in enumerate(parts, 1):
             names = [k for k, _ in part]
-            h = emit(d, di, names)
-            path = workspace_join(ws, "grt/cache/step12/inputs/v1", h + ".fa")
+            emit_target = partial(emit, d, di, names)
+            shared = workspace_join(ws, "grt/cache/step12/inputs/v1")
             if execute:
-                if path.exists():
-                    if engine.sha256_file(path) != h:
-                        raise ValueError("corrupt prepared target")
-                else:
-                    path = scratch / (h + ".fa")
-                    with tempfile.NamedTemporaryFile(dir=scratch, delete=False) as f:
-                        temporary = Path(f.name)
-                        actual = emit(d, di, names, f)
-                    # Scratch is private and owned by the enclosing ExitStack;
-                    # only a fully verified target can acquire the digest name.
-                    if actual != h:
-                        raise ValueError("target changed")
-                    os.replace(temporary, path)
-                    engine.write_tsv(
-                        path.with_suffix(".manifest.tsv"),
-                        engine.DONOR_MEMBER_FIELDS,
-                        [members[k] for k in names],
-                    )
-            prepared[j] = engine.PreparedMummerInput(path, h)
+                target = engine.materialize_partition(scratch, emit_target, shared_dir=shared)
+                if target.path.parent == scratch:
+                    engine.write_tsv(target.path.with_suffix(".manifest.tsv"), engine.DONOR_MEMBER_FIELDS,
+                                     [members[k] for k in names])
+            else:
+                h = emit_target()
+                target = engine.PreparedMummerInput(shared / (h + ".fa"), h)
+            prepared[j] = target
         if execute:
             width = min(
                 a.threads,

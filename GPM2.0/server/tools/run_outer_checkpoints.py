@@ -551,7 +551,8 @@ class OuterCheckpointManager:
             raise OrchestrationContractError(f"datasets table is empty: {path}")
         return rows
 
-    def _identities(self, paths: Iterable[Path], *, validate_paf_geometry: bool = False) -> list[dict[str, object]]:
+    def _identities(self, paths: Iterable[Path], *, validate_paf_geometry: bool = False,
+                    fresh: bool = False) -> list[dict[str, object]]:
         if not strict_verify():
             result = []
             for path in sorted({p.resolve() for p in paths}, key=str):
@@ -572,7 +573,7 @@ class OuterCheckpointManager:
             return result
         if not validate_paf_geometry:
             unique = sorted({path.resolve() for path in paths}, key=str)
-            return [file_identity(path, relative_to=self.server_dir) for path in unique]
+            return [file_identity(path, relative_to=self.server_dir, fresh=fresh) for path in unique]
         # Determine validation from the declared filename, but keep receipt
         # labels/order on the same resolved paths as the content proof.
         resolutions = [(path, path.resolve()) for path in paths]
@@ -822,7 +823,9 @@ class OuterCheckpointManager:
                 "tel_enabled", "cen_enabled", "cen_min_len", "cen_min_identity",
             ]),
             "tools": tools,
-            "inputs": self._identities(paths),
+            # Strict Q0 prepare and commit must each observe the actual bytes,
+            # even if a dirty shared mmap has not advanced the stat signature.
+            "inputs": self._identities(paths, fresh=alignment_only),
         }
 
     def _output_identities(

@@ -418,7 +418,18 @@ class LazySequence:
             if isinstance(other, LazySequence)
             else (other[i : i + CHUNK] for i in range(0, len(other), CHUNK))
         )
-        return all(a == b for a, b in zip(self.iter_chunks(), blocks))
+        # strict=True advances the right iterator to EOF as well: its digest
+        # check runs *after* the final yield. Never certify an unchecked tail.
+        pairs = zip(self.iter_chunks(), blocks, strict=True)
+        if self.record.digest is None and not (
+            isinstance(other, LazySequence) and other.record.digest is not None
+        ):
+            return all(a == b for a, b in pairs)
+        equal = True
+        for a, b in pairs:  # drain both strict streams even on a content mismatch
+            if a != b:
+                equal = False
+        return equal
 
     def _search(self, sub, start, end, reverse):
         lo, hi, _ = slice(start, end).indices(len(self))

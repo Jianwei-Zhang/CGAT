@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import mmap
 import os
 import random
 import shutil
@@ -204,40 +205,60 @@ class SourceStoreTests(unittest.TestCase):
                     with self.assertRaisesRegex(SystemExit, "digest changed"):
                         list(seq.iter_chunks(2, strand="-"))
 
-    def test_partition_edit_between_digest_and_write_is_not_published(self):
+    def test_strict_equality_authenticates_changed_right_operand(self):
+        source, donor = self.root / "source.fa", self.root / "donor.fa"
+        source.write_bytes(b">x\nACGT\n")
+        donor.write_bytes(b">x\nTTTT\n")
+        with (
+            patch.dict(os.environ, CGAT_STRICT_VERIFY="1"),
+            source.open("r+b") as f,
+            mmap.mmap(f.fileno(), 0) as mapping,
+        ):
+            mapping[3:7] = b"ACGT"  # dirty the page before binding its stat and digest
+            catalog = self.store(source, donor)
+            before = source.stat()
+            mapping[3:7] = b"TTTT"
+            self.assertEqual(source.stat().st_ctime_ns, before.st_ctime_ns)
+            with self.assertRaisesRegex(SystemExit, "digest changed"):
+                _ = catalog["donor", "x"] == catalog["source", "x"]
+
+    def test_partition_reads_source_once_and_rejects_corrupt_write_sink(self):
         from server.tools.lgz_core import repair_mummer as engine
 
         p = self.root / "a.fa"
         p.write_bytes(b">x\nACGT\n")
-        partitions = [[("donor", self.store(p)["a", "x"])]]
+        partition = [("donor", self.store(p)["a", "x"])]
         original = engine.wrapped_fasta_sha256
 
-        def digest_then_edit(partition):
-            key = original(partition)
-            st = p.stat()
-            p.write_bytes(b">x\nTTTT\n")
-            os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
-            return key
+        def corrupt(records, output):
+            class Sink:
+                def write(self, data):
+                    return output.write(data.replace(b"ACGT", b"TTTT"))
 
-        with patch.object(engine, "wrapped_fasta_sha256", side_effect=digest_then_edit):
-            with self.assertRaisesRegex(SystemExit, "source FASTA changed"):
-                engine.prepare_mummer_inputs(self.root, partitions)
+            return original(records, Sink())
+
+        with patch.object(engine, "wrapped_fasta_sha256", side_effect=corrupt) as emit:
+            with self.assertRaisesRegex(SystemExit, "partition digest"):
+                engine.prepare_mummer_inputs(self.root, [partition])
+        emit.assert_called_once()
         cache = self.root / "grt/cache/step12/inputs/v1"
         self.assertEqual(list(cache.iterdir()), [])
-        # Independently fault the serializer: the file check must stand even
-        # without a lazy source stat check. Neither key nor temp can survive.
-        with patch.object(
-            engine, "write_fasta_records", side_effect=lambda h, _: h.write(">bad\n")
-        ):
-            with self.assertRaisesRegex(SystemExit, "partition digest"):
-                # Leave pass 1 unmodified: wrapped_fasta_sha256 also uses this writer.
-                with patch.object(
-                    engine,
-                    "wrapped_fasta_sha256",
-                    return_value=hashlib.sha256(b">donor\nACGT\n").hexdigest(),
-                ):
-                    engine.prepare_mummer_inputs(self.root, [[("donor", "ACGT")]])
-        self.assertEqual(list(cache.iterdir()), [])
+        with patch("os.pread", wraps=os.pread) as reads:
+            target = engine.prepare_mummer_inputs(self.root, [partition])[1]
+        self.assertEqual(reads.call_count, 1)
+        self.assertEqual(target.path.read_bytes(), b">donor\nACGT\n")
+        self.assertEqual(target.path.stat().st_mode & 0o777, 0o444)
+        # There is no second source pass. A later edit cannot contaminate the
+        # sealed target; trying to emit from the stale catalog still fails.
+        st = p.stat()
+        p.write_bytes(b">x\nTTTT\n")
+        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+        with self.assertRaisesRegex(SystemExit, "source FASTA changed"):
+            engine.prepare_mummer_inputs(self.root, [partition])
+        self.assertEqual(list(cache.iterdir()), [target.path])
+        self.assertEqual(
+            target.sha256, hashlib.sha256(target.path.read_bytes()).hexdigest()
+        )
 
     def test_overlap_probe_reads_only_oriented_endpoints(self):
         from server.tools.lgz_core.structural_support import OverlapSupport

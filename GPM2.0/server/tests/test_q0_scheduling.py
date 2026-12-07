@@ -1,6 +1,7 @@
 """Early q0 evidence tasks and late annotation tasks must not share receipts."""
 from pathlib import Path
 import json
+import mmap
 import os
 import shlex
 import shutil
@@ -215,6 +216,24 @@ class Q0SchedulingTests(unittest.TestCase):
                                     env=environment, capture_output=True, text=True)
             self.assertEqual(result.returncode, 17)
             self.assertFalse((server / ".run_all/checkpoints").exists())
+
+    def test_strict_commit_rehashes_persistent_same_stat_mmap_edit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _, server, environment = self.make_pipeline(Path(directory))
+            run = server / "runs/chr_Chr1"
+            path = run / "datasets/ds.fa"
+            (run / "ds_vs_self/result.paf").write_text(PAF)
+            with mock.patch.dict(os.environ, environment | {"CGAT_STRICT_VERIFY": "1"}), path.open("r+b") as f, mmap.mmap(f.fileno(), 0) as mapping:
+                pos = mapping.find(b"AAAA"); self.assertGreater(pos, 0)
+                mapping[pos] = ord("A")
+                manager = OuterCheckpointManager(server)
+                prepared = manager.prepare("q0_chr:Chr1", "runs/chr_Chr1/q0_command.sh")
+                st = path.stat()
+                mapping[pos] = ord("T")
+                self.assertEqual((path.stat().st_mtime_ns, path.stat().st_ctime_ns), (st.st_mtime_ns, st.st_ctime_ns))
+                with self.assertRaisesRegex(OrchestrationContractError, "inputs changed during execution"):
+                    manager.commit(prepared)
+                self.assertFalse(prepared.path.exists())
 
     def test_declared_q0_alias_and_target_are_bound_through_commit(self):
         for attack in ("retarget", "replace", "identical_replacement"):
