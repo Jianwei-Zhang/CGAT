@@ -235,6 +235,7 @@ def _validation_alignment(server_dir, chromosome, q_source_sha256, q_sequence, q
             **({"cancel_event": execution.cancel_event} if execution else {}),
         )
         if execution and execution.gate and peak:
+            # The shared gate attributes the sample to the submitting resolver work class.
             execution.gate.observe(len(q_sequence), sum(len(seq) for _, seq in query_records), peak)
         if not paf_path.is_file():
             fail(f"minimap2 did not create candidate-validation PAF for {chromosome}")

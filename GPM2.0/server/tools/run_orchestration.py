@@ -263,8 +263,8 @@ def _remember_sha256(signature: tuple, digest: str) -> None:
             _SHA256_CACHE.popitem(last=False)
 
 
-def _sha256_with_signature(path: Path, signature: tuple) -> str:
-    cached = _cached_sha256(signature)
+def _sha256_with_signature(path: Path, signature: tuple, *, reuse=True) -> str:
+    cached = _cached_sha256(signature) if reuse else None
     if cached is not None:
         if file_signature(path) != signature:
             raise OrchestrationContractError(f"file changed during hash reuse: {path}")
@@ -276,8 +276,8 @@ def _sha256_with_signature(path: Path, signature: tuple) -> str:
     return digest
 
 
-def sha256_file(path: Path) -> str:
-    return _sha256_with_signature(path, file_signature(path))
+def sha256_file(path: Path, *, reuse=True) -> str:
+    return _sha256_with_signature(path, file_signature(path), reuse=reuse)
 
 
 def file_identity(path: Path, *, relative_to: Path | None = None,

@@ -251,117 +251,144 @@ class SelfContextTests(unittest.TestCase):
         self.assertEqual(self_context_lines(rows, paths, {"guide": member("assembly", "ctg", 1300)}), {("chr1", 1)})
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class GuidelessKernelTests(unittest.TestCase):
-    def test_integer_indels_and_offset_or_overhang_veto(self):
+    @staticmethod
+    def kernel(indel=0, sub=0, orientation="+", competitor=False, overhang=False, distinct=None, split=(), misjoin=None):
         from server.tests.test_q0_admission import dna
         from server.tools.lgz_core.structural_support import verify_dovetail, paf_fields
         from server.tools.lgz_core.common import reverse_complement
 
-        def run(indel=0, sub=0, orientation="+", competitor=False, overhang=False, distinct=None):
-            ov = dna(25000 - indel, 42)
-            left = dna(3000, 45) + ov[:8000] + "G" * indel + ov[8000:]
-            after = dna(3200, 46)
-            right = "".join(("A" if b != "A" else "C") if i < sub else b for i, b in enumerate(ov)) + after
-            ref = left + after
-            sources = {
-                ("ds", "l"): left,
-                ("ds", "r"): right if orientation == "+" else reverse_complement(right),
-            }
+        ov = dna(25000 - indel, 42)
+        left = dna(3000, 45) + ov[:8000] + "G" * indel + ov[8000:]
+        after = dna(3200, 46)
+        right = "".join(("A" if b != "A" else "C") if i < sub else b for i, b in enumerate(ov)) + after
+        ref = left + after
+        sources = {
+            ("ds", "l"): left,
+            ("ds", "r"): right if orientation == "+" else reverse_complement(right),
+        }
 
-            def segment(q):
-                return dict(
-                    dataset_name="ds",
-                    contig_name=q,
-                    source_start=1,
-                    source_end=len(sources["ds", q]),
-                    length=len(sources["ds", q]),
-                    orientation="+" if q == "l" else orientation,
-                )
-
-            def hit(q, ql, a, b, st, t, tl, c, d, m, k, cg, mq=60):
-                return "\t".join(map(str, (q, ql, a, b, st, t, tl, c, d, m, k, mq, "cg:Z:" + cg)))
-
-            l, r = segment("l"), segment("r")
-            n = len(ov)
-            f = len(ref)
-            rl = len(right)
-            flip = orientation == "-"
-            # Reference forward includes the extra left allele; right has a deletion.
-            ops = f"8000M{indel}D{rl - 8000}M" if indel else f"{rl}M"
-            refs = {
-                "l": [
-                    paf_fields(
-                        hit(
-                            "l",
-                            len(left),
-                            0,
-                            len(left),
-                            "+",
-                            "chr",
-                            f,
-                            0,
-                            len(left),
-                            len(left),
-                            len(left),
-                            f"{len(left)}M",
-                        )
-                    )
-                ],
-                "r": [paf_fields(hit("r", rl, 0, rl, orientation, "chr", f, 3000, f, rl, rl + indel, ops))],
-            }
-            x, y = (rl - n, rl) if flip else (0, n)
-            ops = [(8000 - overhang, "M")] + ([(indel, "I")] if indel else []) + [(n - 8000, "M")]
-            if flip:
-                ops.reverse()
-            pair = hit(
-                "l",
-                len(left),
-                3000,
-                len(left) - overhang,
-                orientation,
-                "r",
-                rl,
-                x,
-                y - overhang,
-                n - sub - overhang,
-                n + indel - overhang,
-                "".join(f"{i}{op}" for i, op in ops),
-                0,
+        def segment(q):
+            return dict(
+                dataset_name="ds",
+                contig_name=q,
+                source_start=1,
+                source_end=len(sources["ds", q]),
+                length=len(sources["ds", q]),
+                orientation="+" if q == "l" else orientation,
             )
-            rows = [pair]
-            if distinct:
-                sources['ds', 'other'] = sources['ds', 'r']
-                if distinct == 'pair':
-                    rows.append(pair.replace('\tr\t', '\tother\t'))
-                if distinct == 'reference':
-                    refs['other'] = [dict(refs['r'][0], q='other')]
 
-            if competitor:
-                rows.append(
+        def hit(q, ql, a, b, st, t, tl, c, d, m, k, cg, mq=60):
+            return "\t".join(map(str, (q, ql, a, b, st, t, tl, c, d, m, k, mq, "cg:Z:" + cg)))
+
+        l, r = segment("l"), segment("r")
+        n = len(ov)
+        f = len(ref)
+        rl = len(right)
+        flip = orientation == "-"
+        # Reference forward includes the extra left allele; right has a deletion.
+        ops = f"8000M{indel}D{rl - 8000}M" if indel else f"{rl}M"
+        refs = {
+            "l": [
+                paf_fields(
                     hit(
                         "l",
                         len(left),
-                        3001,
-                        len(left),
-                        orientation,
-                        "r",
-                        rl,
-                        x + 1,
-                        y,
-                        n - 1,
-                        n - 1,
-                        f"{n - 1}M",
                         0,
+                        len(left),
+                        "+",
+                        "chr",
+                        f,
+                        0,
+                        len(left),
+                        len(left),
+                        len(left),
+                        f"{len(left)}M",
                     )
                 )
-            return verify_dovetail(
-                l, r, pair_hits=rows, ref_hits=refs, sources=sources, reference={"chr": ref}, chromosome="chr"
-            )
+            ],
+            "r": [paf_fields(hit("r", rl, 0, rl, orientation, "chr", f, 3000, f, rl, rl + indel, ops))],
+        }
+        x, y = (rl - n, rl) if flip else (0, n)
+        ops = [(8000 - overhang, "M")] + ([(indel, "I")] if indel else []) + [(n - 8000, "M")]
+        if flip:
+            ops.reverse()
+        pair = hit(
+            "l",
+            len(left),
+            3000,
+            len(left) - overhang,
+            orientation,
+            "r",
+            rl,
+            x,
+            y - overhang,
+            n - sub - overhang,
+            n + indel - overhang,
+            "".join(f"{i}{op}" for i, op in ops),
+            0,
+        )
+        rows = [pair]
+        if distinct:
+            sources['ds', 'other'] = sources['ds', 'r']
+            if distinct == 'pair':
+                rows.append(pair.replace('\tr\t', '\tother\t'))
+            if distinct == 'reference':
+                refs['other'] = [dict(refs['r'][0], q='other')]
 
+        if competitor:
+            rows.append(
+                hit(
+                    "l",
+                    len(left),
+                    3001,
+                    len(left),
+                    orientation,
+                    "r",
+                    rl,
+                    x + 1,
+                    y,
+                    n - 1,
+                    n - 1,
+                    f"{n - 1}M",
+                    0,
+                )
+            )
+        incident, rivals = [], []
+        if split:
+            # Same frozen sequences and orientation as the right endpoint. Split the
+            # 25 kb overlap in half; the second reference piece also covers its flank.
+            sources['ds', 'other'] = sources['ds', 'r']
+            if misjoin == 'weak_duplicate':
+                sources['ds', 'other'] = 'A' * rl
+            sources['ds', 'other2'] = sources['ds', 'r']
+            for start, end in ((0, 12500), (12500, n)):
+                name = 'other2' if start and misjoin == 'source' else 'other'
+                shift = int(bool(start and misjoin == 'offset'))
+                def source_span(stop):
+                    a, b = start-shift, stop-shift
+                    return (rl-b, rl-a) if flip else (a, b)
+                if 'pair' in split:
+                    size = end-start
+                    row = paf_fields(hit('l', len(left), 3000+start, 3000+end, orientation,
+                                         name, rl, *source_span(end), size, size, f'{size}M'))
+                    incident.append((('ds', 'l'), ('ds', name), row))
+                if 'ref' in split:
+                    stop = rl if end == n else end
+                    size = stop-start
+                    row = paf_fields(hit(name, rl, *source_span(stop), orientation, 'chr', f,
+                                         3000+start, 3000+stop, size, size, f'{size}M'))
+                    rivals.append((('ds', name), row))
+            if misjoin == 'weak_duplicate':
+                incident *= 2
+                rivals *= 2
+        return verify_dovetail(
+            l, r, pair_hits=rows, ref_hits=refs, sources=sources, reference={"chr": ref}, chromosome="chr",
+            incident_hits=incident, rival_hits=rivals if split else None
+        )
+
+    def test_integer_indels_and_offset_or_overhang_veto(self):
+        run = self.kernel
         self.assertIsNone(run(distinct='pair'))
         self.assertIsNone(run(distinct='reference'))
         self.assertIsNotNone(run(distinct='no_hit'))
@@ -369,4 +396,18 @@ class GuidelessKernelTests(unittest.TestCase):
         self.assertIsNone(run(indel=51))
         self.assertIsNotNone(run(sub=125))
         self.assertIsNone(run(sub=126))
-        self.assertIsNotNone(run(orientation='-'));self.assertIsNone(run(overhang=True));self.assertIsNone(run(competitor=True))
+        self.assertIsNotNone(run(orientation='-'))
+        self.assertIsNone(run(overhang=True))
+        self.assertIsNone(run(competitor=True))
+
+    def test_split_collinear_rivals_veto_but_incompatible_halves_do_not(self):
+        for strand in ('+', '-'):
+            for split in (('pair',), ('ref',), ('pair','ref')):
+                with self.subTest(strand=strand, split=split):
+                    self.assertIsNone(self.kernel(orientation=strand, split=split))
+                    for misjoin in ('offset', 'source', 'weak_duplicate'):
+                        self.assertIsNotNone(self.kernel(orientation=strand, split=split, misjoin=misjoin))
+
+
+if __name__ == "__main__":
+    unittest.main()

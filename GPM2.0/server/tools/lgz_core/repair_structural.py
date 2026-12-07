@@ -1409,7 +1409,8 @@ def rival_placements(root, selection, inputs, windows):
                 if len(fields) < 9 or fields[5] not in windows:
                     continue
                 start, end = int(fields[7]), int(fields[8])
-                if any(start < b and a < end for a, b in windows[fields[5]]):
+                # Include a separate collinear row providing the required outer flank.
+                if any(start < b + 2000 and a - 2000 < end for a, b in windows[fields[5]]):
                     hits[fields[5]].append(((ds, fields[0]), paf_fields(line)))
     return hits
 

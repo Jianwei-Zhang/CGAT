@@ -182,7 +182,7 @@ class OuterCheckpointManager:
     def _lgz_command_stamp(self, command_relpath):
         path = self._server_artifact(command_relpath)
         stat = path.stat()
-        return [command_relpath, stat.st_size, stat.st_mtime_ns]
+        return [command_relpath, stat.st_size, stat.st_mtime_ns, sha256_file(path, reuse=False)]
 
     def record_lgz_outputs(self, unit_id, command_relpath=None):
         paths, decision = [], {}
@@ -208,7 +208,7 @@ class OuterCheckpointManager:
         return self.checkpoint_dir / f"{slug[:48]}.{fingerprint(unit_id)[:16]}.json"
 
     def fast_validate(self, unit_id, command_relpath=None):
-        """Read only the committed receipt and stat its recorded outputs."""
+        """Hash only the small LGZ command; stat the recorded outputs without reading them."""
         try:
             cp = json.loads(self.checkpoint_path(unit_id).read_bytes())
             if (cp.get("workflow") != WORKFLOW or cp.get("unit_id") != unit_id or cp.get("status") != "success"

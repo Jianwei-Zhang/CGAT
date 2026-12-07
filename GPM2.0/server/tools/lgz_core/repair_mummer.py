@@ -177,7 +177,7 @@ class MummerExecution:
             cohort = ("resolver", "minimap2", identity, target_bp.bit_length())
             future = self.gate.submit_task(target_bp, query_bp, fn, args, identity, cohort)
         elif self.gate:
-            future = self.gate.submit(target_bp, query_bp, fn, args, query_scope=identity, strict_budget=True)
+            future = self.gate.submit(target_bp, query_bp, fn, args, query_scope=identity, work_class="resolver")
         else:
             future = self.submit(fn, *args)
         return future.result()
@@ -361,7 +361,7 @@ def _job_reserve(room):
     return min(32 << 30, room * 30 // 100, max(8 << 30, room * 15 // 100))
 
 
-_legacy_query_scope = ContextVar("legacy_mummer_query_scope", default=None)
+_legacy_worker = ContextVar("legacy_mummer_worker", default=None)
 
 
 @dataclass
@@ -374,7 +374,7 @@ class WorkerCharge:
     admitted_reserve: int = 0
     pilot_reserve: int = 0
     query_scope: object = None
-    strict_budget: bool = False
+    work_class: str = "nucmer"
 
 
 def _growth_debt(history, now, used, window, interval):
@@ -411,6 +411,7 @@ class MemoryGate:
         self.pool_history = []
         self.pressure = self.braked = False
         self.class_scale = {}
+        self.resolver_scale = {}  # minimap2 high-water ratios, never nucmer pilot votes
         self.tail_completions = {}
         self.query_pilots = {}
         self.tail_admitted_at = None
@@ -505,6 +506,11 @@ class MemoryGate:
 
     def _estimate(self, charge):
         band = charge.size.bit_length()
+        if charge.work_class == "resolver":
+            # Resolver completions may raise their own floor, never retire a blind nucmer pilot.
+            factor = max(self.surge_factor * 1024, self.wave_scale, self.resolver_scale.get(band, 1024))
+            return max(charge.admitted_reserve, charge.pilot_reserve, self._pilot_reserve(charge),
+                       charge.peak, (charge.base * factor + 1023) // 1024)
         scale = self.class_scale.get(band, 1024)
         measured = self.tail_completions.get(band, 0) >= self.TAIL_PILOT_COMPLETIONS
         # Do not lend a cheap chromosome's measurements to a blind query.
@@ -521,23 +527,31 @@ class MemoryGate:
         # Price only actual candidates, not an idle blanket reserve. Once
         # admitted, siblings finishing cheaply cannot refund its pilot credit.
         if (self.job_limit and charge.size >= self.tail and
-                self.tail_completions.get(charge.size.bit_length(), 0) < self.TAIL_PILOT_COMPLETIONS):
+                (charge.work_class == "resolver" or
+                 self.tail_completions.get(charge.size.bit_length(), 0) < self.TAIL_PILOT_COMPLETIONS)):
             return self.job_limit // 3
         return 0
 
-    def _learn(self, size, base, peak):
+    def _learn(self, size, base, peak, work_class):
         band = size.bit_length()
         factor = (1024 * peak + base - 1) // base
+        if work_class == "resolver":
+            self.resolver_scale[band] = max(self.resolver_scale.get(band, 1024), factor)
+            return
         self.class_scale[band] = max(self.class_scale.get(band, 1024), factor)
         self.observed_scale = max(self.observed_scale, factor)
 
     def observe(self, size, query, peak):
         if peak:
             with self.lock:
-                self._learn(size, self.base(size, query), peak)
+                worker = _legacy_worker.get()
+                work_class = worker.work_class if worker is not None else "nucmer"
+                self._learn(size, self.base(size, query), peak, work_class)
+                if work_class == "resolver":
+                    return
                 if size >= self.tail:
                     band = size.bit_length()
-                    key = (band, _legacy_query_scope.get() or query)
+                    key = (band, worker.query_scope if worker is not None else query)
                     self.query_pilots[key] = self.query_pilots.get(key, 0) + 1
                     self.tail_completions[band] = self.tail_completions.get(band, 0) + 1
                 if size * 2 >= self.heavy:
@@ -559,7 +573,7 @@ class MemoryGate:
             charge.rss, peak = reading or (0, 0)  # unknown gets NO residual credit
             if peak > charge.peak:
                 charge.peak = peak
-                self._learn(charge.size, charge.base, peak)
+                self._learn(charge.size, charge.base, peak, charge.work_class)
         self.live_pool_rss = sum(c.rss for c in self.running.values())
         self.pool_debt = _growth_debt(self.pool_history, now, self.live_pool_rss,
                                       self.SURGE_WINDOW_SECONDS, self.WARMUP_SECONDS)
@@ -591,13 +605,15 @@ class MemoryGate:
                     self._set_sample(sample)
                     self._apply_native(readings, self.live_checked_at)
 
-    def submit(self, size, query, fn, args, *, query_scope=None, strict_budget=False):
+    def submit(self, size, query, fn, args, *, query_scope=None, work_class="nucmer"):
+        if work_class not in {"nucmer", "resolver"}:
+            raise ValueError(f"unknown native work class: {work_class}")
         self._refresh_live()
         future = Future()
         with self.lock:
             if self.failure is None:
                 charge = WorkerCharge(size, self.base(size, query), query_scope=query_scope or query,
-                                      strict_budget=strict_budget)
+                                      work_class=work_class)
                 self.pending.append((charge, future, fn, args))
                 self.dispatch()
             else:
@@ -667,7 +683,7 @@ class MemoryGate:
             paused = self.running and self.braked
             for i, (charge, future, fn, args) in enumerate(() if paused else self.pending):
                 est = self._estimate(charge)
-                if charge.strict_budget and self.budget is not None and est > self.budget:
+                if charge.work_class == "resolver" and self.budget is not None and est > self.budget:
                     if self.running:
                         continue
                     break  # An oversized resolver must not use the single blind MUMmer pilot.
@@ -708,7 +724,7 @@ class MemoryGate:
             self.pending.pop(i)
             if not future.set_running_or_notify_cancel():
                 continue
-            if charge.strict_budget and self.budget is not None and est > self.budget:
+            if charge.work_class == "resolver" and self.budget is not None and est > self.budget:
                 future.set_exception(RuntimeError("resolver reservation exceeds collection memory budget"))
                 continue
             charge.admitted_reserve = est
@@ -741,7 +757,7 @@ class MemoryGate:
             self._cancel_wake()
 
     def run(self, future, fn, args):
-        scope_token = _legacy_query_scope.set(self.running[future].query_scope)
+        scope_token = _legacy_worker.set(self.running[future])
         token = active_group_observer.set(partial(self._register, future))
         try:
             result = fn(*args)
@@ -758,7 +774,7 @@ class MemoryGate:
             future.set_result(result)
         finally:
             active_group_observer.reset(token)
-            _legacy_query_scope.reset(scope_token)
+            _legacy_worker.reset(scope_token)
             self._refresh_live()
             with self.lock:
                 self.running.pop(future, None)

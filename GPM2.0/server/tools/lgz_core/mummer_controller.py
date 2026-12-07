@@ -226,7 +226,7 @@ class Controller:
                         self.shadow_active.pop(t.ticket, None)
 
             return self.legacy.submit(size, query, shadow, (), query_scope=cohort[2],
-                                      **({"strict_budget": True} if cohort[0] == "resolver" else {}))
+                                      **({"work_class": "resolver"} if cohort[0] == "resolver" else {}))
         work = Work(t, fn, args, Future(), time.monotonic(), query, io_budget, probe)
         with self.lock:
             if self.failure or self.stop.is_set():
@@ -520,7 +520,7 @@ class Controller:
         # Legacy gate owns every admission after drain. The public future is not resubmitted.
         try:
             f = self.legacy.submit(w.task.size, w.query, w.fn, w.args, query_scope=w.task.cohort[2],
-                                   **({"strict_budget": True} if w.task.cohort[0] == "resolver" else {}))
+                                   **({"work_class": "resolver"} if w.task.cohort[0] == "resolver" else {}))
         except BaseException as exc:
             fail_pending(w, exc)
             return

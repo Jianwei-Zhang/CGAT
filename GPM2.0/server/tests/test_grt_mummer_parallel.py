@@ -28,7 +28,7 @@ class MummerJobMemoryTests(unittest.TestCase):
         pool = Mock()
         gate = engine.MemoryGate(pool, 4, [100], 20 << 30)
         gate.budget = 1
-        future = gate.submit(100, 100, lambda: None, (), strict_budget=True)
+        future = gate.submit(100, 100, lambda: None, (), work_class="resolver")
         with self.assertRaisesRegex(RuntimeError, 'resolver reservation'):
             future.result(timeout=1)
         pool.submit.assert_not_called()
@@ -262,14 +262,37 @@ class MummerJobMemoryTests(unittest.TestCase):
         charge = gate.running[f]
         self.assertEqual(charge.pilot_reserve, 0)
         self.assertEqual(gate._estimate(charge), 96*G)
-        token = engine._legacy_query_scope.set('B')
+        token = engine._legacy_worker.set(charge)
         try:
             for _ in range(3):
                 gate.observe(size, 0, 2*G)
         finally:
-            engine._legacy_query_scope.reset(token)
+            engine._legacy_worker.reset(token)
         self.assertEqual(gate._estimate(engine.WorkerCharge(size, 4*G, query_scope='B')), 5*G)
         self.assertEqual(gate._estimate(charge), 96*G)
+
+    def test_resolver_completions_cannot_retire_a_blind_nucmer_pilot(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        M, G = 1 << 20, 1 << 30
+        size = 64*M
+        sample = engine.job_headroom.Sample(288*G, 'scope', 400*G, 288*G, 'scope', 320*G)
+        with ThreadPoolExecutor(4) as pool:
+            gate = engine.MemoryGate(pool, 4, [M]*20 + [size]*4, sample)
+            execution = engine.MummerExecution({}, [], [], {}, pool, 4, Event(), gate=gate)
+            unseen = engine.WorkerCharge(size, gate.base(size, 0), query_scope='unseen')
+            initial = gate._estimate(unseen)
+            self.assertEqual(initial, 320*G//3)
+            for i in range(3):
+                execution.validation(size, 0, f'resolver-{i}', gate.observe, (size, 0, G))
+            self.assertTrue(gate.resolver_scale)  # real reports, not discarded completions
+            self.assertFalse(gate.calibrated)
+            self.assertEqual((gate.class_scale, gate.tail_completions, gate.query_pilots), ({}, {}, {}))
+            self.assertEqual(gate._estimate(unseen), initial)
+            for i in range(3):  # the same three actual nucmer observations do count
+                gate.submit(size, 0, gate.observe, (size, 0, G), query_scope='screen').result(timeout=3)
+            self.assertTrue(gate.calibrated)
+            self.assertEqual(gate.tail_completions[size.bit_length()], 3)
 
     def _tail_gate(self, measured, peak_gib):
         from unittest.mock import Mock

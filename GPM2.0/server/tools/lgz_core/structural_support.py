@@ -480,13 +480,77 @@ def _reference_score(hit, source, reference, lo, hi):
     return paired, matches, columns
 
 
+def _rival_chains(records):
+    """Original rows plus contiguous paths on *both* forward target and oriented query.
+
+    Keep different contigs, datasets, strands and placements apart. At a branch
+    with multiple routes to the same endpoint, a continuous path exists, but
+    no single transcript is justified: keep its reach as an unscorable rival.
+    """
+    groups = defaultdict(list)
+    for owner, h in records:
+        yield owner, h
+        groups[owner, h['q'], h['t'], h['qn'], h['tn'], h['strand']].append(h)
+    for (owner, _, _, _, _, strand), rows in groups.items():
+        if len(rows) < 2:
+            continue
+        # Follow exact endpoint edges in target order. Paths with different
+        # starting loci never share a score, even if they reach the same end.
+        paths = defaultdict(dict)
+        seen = set()
+        starts = set()
+        for h in sorted(rows, key=lambda h: h['c']):
+            qa, qb = (h['a'], h['b']) if strand == '+' else (h['b'], h['a'])
+            start, end = (h['c'], qa), (h['d'], qb)
+            edge = (start, end, tuple(h['ops']))
+            if edge in seen:
+                continue  # Duplicate PAF records are not competing transcripts.
+            seen.add(edge)
+            starts.add(start)
+            incoming = paths.get(start)
+            for first, (prev, _) in (incoming or {start: ((), False)}).items():
+                # Transcripts are linked in target order, without copying prefixes.
+                chain = (h['ops'], prev) if h['ops'] and prev is not None else None
+                joined = bool(incoming)
+                if first in paths[end]:
+                    chain = None  # same endpoints, ambiguous edit transcript
+                    joined |= paths[end][first][1]
+                paths[end][first] = chain, joined
+        for end in paths.keys() - starts:
+            for first, (chain, joined) in paths[end].items():
+                if not joined:
+                    continue  # already yielded as an original row
+                parts = []
+                while chain:
+                    ops, chain = chain
+                    parts.append(ops)
+                a, b = sorted((first[1], end[1]))
+                yield owner, dict(q=rows[0]['q'], t=rows[0]['t'], qn=rows[0]['qn'], tn=rows[0]['tn'],
+                                  strand=strand, a=a, b=b, c=first[0], d=end[0],
+                                  ops=[op for part in reversed(parts) for op in part])
+
+
+def _incident_rivals(rows, endpoint, other_endpoint, lo, hi):
+    """Normalize both PAF directions to distinct-source query vs selected target."""
+    for qkey, tkey, h in rows:
+        if endpoint not in (qkey, tkey) or other_endpoint in (qkey, tkey) or qkey == tkey:
+            continue
+        if qkey == endpoint:
+            ops = h['ops'] if h['strand'] == '+' else reversed(h['ops'])
+            h = dict(h, q=h['t'], t=h['q'], qn=h['tn'], tn=h['qn'], a=h['c'], b=h['d'],
+                     c=h['a'], d=h['b'], ops=[(n, {'I':'D', 'D':'I'}.get(op, op)) for n, op in ops])
+            qkey = tkey
+        if h['c'] < hi and lo < h['d']:
+            yield qkey, h
+
+
 def competing_placement(selected, placements, sources, reference, lo, hi, outer_left, excluded):
     """A distinct frozen source can rival either endpoint even with a different name/strand."""
     key, hit = selected
     baseline = None
-    for other, row in placements:
-        if other in excluded or row['t'] != hit['t']:
-            continue
+    nearby = ((other, row) for other, row in placements if other not in excluded
+              and row['t'] == hit['t'] and row['c'] < hi + 2000 and lo - 2000 < row['d'])
+    for other, row in _rival_chains(nearby):
         # A rival needs the overlap and independent continuation on this side.
         if (min(hi, row['d']) - max(lo, row['c'])) * 10 < 9 * (hi-lo):
             continue
@@ -562,25 +626,23 @@ def verify_dovetail(left, right, *, pair_hits, ref_hits, sources, reference, chr
         B = counts["columns"]
         if any(k != key and 10 * x >= 9 * m and 200 * x * B >= (200 * m - B) * y for k, x, y in competitors):
             return None
-        for qkey, tkey, h in distinct:
-            if (qkey in sources_lr) == (tkey in sources_lr):
-                continue
-            endpoint = qkey if qkey in sources_lr else tkey
-            lo, hi = key[:2] if endpoint == sources_lr[0] else key[2:4]
-            a, b = (h['a'], h['b']) if endpoint == qkey else (h['c'], h['d'])
-            if 10 * (min(hi, b) - max(lo, a)) < 9 * (hi-lo):
-                continue
-            qs, ts = sources[qkey], sources[tkey]
-            if len(qs) != h['qn'] or len(ts) != h['tn']:
-                raise ValueError('competing pair differs from frozen source lengths')
-            if max(b-a, h['d']-h['c'], h['b']-h['a']) > 400000 or not h['ops']:
-                return None  # bounded replay cannot exclude this rival
-            qs = qs[h['a']:h['b']]
-            score = pair_concordance(qs if h['strand'] == '+' else reverse_complement(qs),
-                                     ts[h['c']:h['d']], h['ops'])
-            if score is None or (10 * score['matches'] >= 9*m and
-                                 200 * score['matches'] * B >= (200*m-B) * score['columns']):
-                return None
+        for index, endpoint in enumerate(sources_lr):
+            lo, hi = key[:2] if index == 0 else key[2:4]
+            nearby = _incident_rivals(distinct, endpoint, sources_lr[1-index], lo, hi)
+            for qkey, h in _rival_chains(nearby):
+                if 10 * (min(hi, h['d']) - max(lo, h['c'])) < 9 * (hi-lo):
+                    continue
+                qs, ts = sources[qkey], sources[endpoint]
+                if len(qs) != h['qn'] or len(ts) != h['tn']:
+                    raise ValueError('competing pair differs from frozen source lengths')
+                if max(h['d']-h['c'], h['b']-h['a']) > 400000 or not h['ops']:
+                    return None  # bounded replay cannot exclude this rival
+                qs = qs[h['a']:h['b']]
+                score = pair_concordance(qs if h['strand'] == '+' else reverse_complement(qs),
+                                         ts[h['c']:h['d']], h['ops'])
+                if score is None or (10 * score['matches'] >= 9*m and
+                                     200 * score['matches'] * B >= (200*m-B) * score['columns']):
+                    return None
         proofs = []
         for seg, outer, edges in (
             (left, (ln - nl - 2000, ln - nl), (ln - nl, ln - 1)),

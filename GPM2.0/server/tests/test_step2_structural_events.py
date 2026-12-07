@@ -396,6 +396,79 @@ class GuidelessPublicationTests(unittest.TestCase):
             valid, reason = manager.fast_validate('grt_step1')
             self.assertTrue(valid, reason)
 
+    def test_split_anchors_render_shared_source_without_piece_ribbons(self):
+        import json, tempfile
+        from report_repair_story import capture_step1_evidence
+        from render_repair_story import _anchor_tip, _clip_anchor_source, _zoom
+        with tempfile.TemporaryDirectory() as parent:
+            root = generated_dovetail_package(parent, stage0=True, mixed=True, overlap=24000)
+            result = json.loads((root / 'grt/evidence/step1/result.json').read_bytes())
+            patch = next(e for e in result['events'] if e['status'] == 'accepted' and e['source'])
+            anchors = capture_step1_evidence(root, result)[patch['event_id']]['anchors']
+            for a in anchors[:2]:
+                tip = _anchor_tip(a, 'Q0', 'Donor')
+                self.assertIn('shared whole-hit span: Donor 1–10,000', tip)
+                self.assertNotIn('↔', tip)
+                self.assertEqual(_clip_anchor_source(a, a['q'][0]+1, a['q'][1]-1), (0, 10000))
+            plot = dict(anchors=anchors, before=[60100, 60200], source=dict(start=10000, end=10200, strand='+'))
+            # The extra distant anchor forces clamping without changing either split piece.
+            for extra in ([], [dict(anchors[-1], q=[180000, 190000])]):
+                svg = _zoom(dict(plot, anchors=anchors+extra))
+                self.assertEqual(svg.count('<polygon '), 1)  # only the intact right anchor
+                self.assertEqual(svg.count('<title>Donor 1–10,000 · shared whole-hit span</title>'), 1)
+
+    def test_fast_receipt_hashes_command_even_when_stat_is_preserved(self):
+        import os, tempfile
+        from unittest.mock import patch
+        from server.tools import run_outer_checkpoints as outer
+        with tempfile.TemporaryDirectory() as parent:
+            root = generated_dovetail_package(parent, stage0=True, mixed=True, overlap=24000)
+            manager = outer.OuterCheckpointManager(root)
+            cmd = root / 'step1.sh'
+            cmd.write_bytes(b'exit 0\n')
+            manager.record_lgz_outputs('grt_step1', cmd.name)
+            stamp = cmd.stat()
+            with patch.object(outer, 'sha256_file', wraps=outer.sha256_file) as hashed:
+                self.assertTrue(manager.fast_validate('grt_step1', cmd.name)[0])
+                cmd.write_bytes(b'exit 1\n')
+                os.utime(cmd, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                self.assertFalse(manager.fast_validate('grt_step1', cmd.name)[0])
+                self.assertEqual([call.args[0] for call in hashed.call_args_list], [cmd, cmd])
+                self.assertTrue(all(call.kwargs == {"reuse": False} for call in hashed.call_args_list))
+
+    def test_rehashed_candidates_and_registry_still_need_the_frozen_gap(self):
+        import json, tempfile
+        from server.tools.lgz_core.common import sha256_file, read_tsv, write_tsv
+        from server.tools.lgz_core.contract.validator import validate_contract, ContractError
+        with tempfile.TemporaryDirectory() as parent:
+            root = generated_dovetail_package(parent, stage0=True, mixed=True, overlap=24000)
+            rel = 'grt/evidence/step1/candidates.tsv'
+            candidates = read_tsv(root / rel)
+            winner, = [r for r in candidates if r['outcome'] == 'accepted']
+            self.assertEqual((winner['q0_target_start'], winner['q0_target_end']), ('60101','60200'))
+            for field in ('target_start', 'target_end', 'q0_target_start', 'q0_target_end'):
+                winner[field] = '1'
+            write_tsv(root / rel, list(winner), candidates)
+            path = root / 'metadata/grt_evidence_registry.tsv'
+            rows = read_tsv(path)
+            modified = [r for r in rows if r['status'] == 'accepted' and r['q_version'] == 'q0'
+                        and r['evidence_type'] in ('mummer_gap_anchor_pair', 'patch_flank_revalidation')]
+            self.assertEqual(len(modified), 2)
+            for row in modified:
+                row.update(target_start='1', target_end='1')
+            write_tsv(path, list(rows[0]), rows)
+            status = root / 'metadata/grt_stage_status.tsv'
+            rows = read_tsv(status)
+            stage, = [r for r in rows if r['stage'] == 'step1']
+            cp = root / stage['checkpoint_relpath']
+            checkpoint = json.loads(cp.read_bytes())
+            checkpoint['output_hashes'][rel] = sha256_file(root / rel)
+            cp.write_text(json.dumps(checkpoint))
+            stage['checkpoint_sha256'] = sha256_file(cp)
+            write_tsv(status, list(stage), rows)
+            with self.assertRaisesRegex(ContractError, 'frozen gap object'):
+                validate_contract(root, publication=True)
+
     def test_strict_rejects_false_public_patch_locus(self):
         import tempfile
         from server.tools.lgz_core.common import read_tsv, write_tsv

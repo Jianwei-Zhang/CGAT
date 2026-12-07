@@ -1579,11 +1579,26 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
             'invalid guideless stage')
     mask = [e['suppressed'] for e in early]
     cuts = Stage0Cuts(early)
+    # Reconstruct gap identities on pristine Q0, never from candidate coordinates.
+    # Scan each needed chromosome only once (including the closure check below).
+    frozen_gap_loci = {}
+    def gap_locus(chrom, object_id):
+        if chrom not in frozen_gap_loci:
+            frozen_gap_loci[chrom] = {g['object_id']: (g['start0'] + 1, g['end0'])
+                                      for g in gap_objects(chrom, 'q0', q_records['q0'][chrom])}
+        return frozen_gap_loci[chrom].get(object_id)
+
     bound_ids = set()
     with artifact('step1', 'grt/evidence/step1/candidates.tsv').open(encoding='utf-8', newline='') as handle:
         for candidate in csv.DictReader(handle, delimiter='\t'):
             chrom = candidate['chr']
             locus_q0 = tuple(cuts.frozen(chrom, int(candidate[k])) for k in ('target_start', 'target_end'))
+            require(gap_locus(chrom, candidate['object_id']) == locus_q0,
+                    'ordinary Step1 target differs from frozen gap object')
+            if candidate['event_id']:
+                event = events[candidate['event_id']]
+                require((event['stage'], event['chr'], event['object_id']) == ('step1', chrom, candidate['object_id']),
+                        'Step1 event and candidate identify different frozen objects')
             for field in ('input_start', 'input_end', 'target_start', 'target_end'):
                 if 'q0_' + field in candidate:
                     require(int(candidate['q0_' + field]) == cuts.frozen(chrom, int(candidate[field])),
@@ -1609,11 +1624,10 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
         intermediate = dict(frozen_paths)
         for chrom, intervals in cuts.by_chr.items():
             path = frozen_paths[chrom]
-            gaps = {(g['start0'] + 1, g['end0']): g['object_id'] for g in gap_objects(chrom, 'q0', frozen_records[chrom])}
             retained = []
             cursor = 0
             for a, b, _ in intervals:
-                require(any(e['object_id'] == gaps.get((a, a + 99)) and e['chr'] == chrom and
+                require(any(e['chr'] == chrom and gap_locus(chrom, e['object_id']) == (a, a + 99) and
                             e['q_before']['start'] == a for e in early), 'wrong frozen gap object')
                 retained.extend(slice_path(path, cursor, a - 1))
                 cursor = b
