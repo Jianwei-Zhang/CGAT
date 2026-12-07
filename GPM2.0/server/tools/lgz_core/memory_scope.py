@@ -99,6 +99,32 @@ def memberships(path):
             yield not controllers, member
 
 
+def job_owner(member, env, donau=None, *, generic=False):
+    """Cgroup membership path for the job itself, never a task or shared parent."""
+    if donau:
+        pattern = rf"^/batch/container_{re.escape(donau)}_rg0_[A-Za-z0-9_]+"
+    elif env.get("SLURM_JOB_ID"):
+        pattern = rf"/job[_-]{re.escape(env['SLURM_JOB_ID'])}"
+    elif env.get("LSB_JOBID"):
+        pattern = rf"/(?:lsf/[^/]+/)?job[._-]{re.escape(env['LSB_JOBID'])}(?:\.[^/]+)?"
+    elif env.get("PBS_JOBID"):
+        full = re.escape(env["PBS_JOBID"])
+        num = re.escape(env["PBS_JOBID"].split(".", 1)[0])
+        pattern = rf"/(?:pbs_jobs\.service/jobid/|pbspro\.jobs/|job[._-])(?:{full}|{num})"
+    elif env.get("JOB_ID"):
+        jid = re.escape(env["JOB_ID"])
+        pattern = rf"/(?:sge/[^/]+/{jid}(?:\.[^/]+)?|job[._-]{jid}(?:\.[^/]+)?)"
+    elif generic and env.get("CCS_JOB_ID"):
+        pattern = rf"^/batch/container_{re.escape(env['CCS_JOB_ID'])}_rg0_[A-Za-z0-9_]+"
+    elif generic:
+        # A job-labelled cgroup (e.g. /batch/job42) with no scheduler ID.
+        pattern = r"(?:/job[._-]?[0-9]+|^/batch/container_[0-9]+_rg0_[A-Za-z0-9_]+)"
+    else:
+        return None
+    match = re.search(pattern + r"(?=/|$)", member)
+    return Path(member[:match.end()]) if match else None
+
+
 def mount_scope(proc, v2, member):
     by_superblock = {}
     for line in (proc / "self/mountinfo").read_text().splitlines():
@@ -121,7 +147,7 @@ def mount_scope(proc, v2, member):
         if Path(member).is_relative_to(root):
             cand = (mount, mount / Path(member).relative_to(root), root)
         elif member == "/":  # namespaced container root mounted from a subtree
-            cand = (mount, mount, Path("/"))
+            cand = (mount, mount, root)
         else:
             continue
         key = (fs, dev, root)
@@ -143,8 +169,8 @@ def counter(p):
     return int(v)
 
 
-def hierarchy(mount, leaf, v2, *, charge_swap=False, require_readable_limits=False):
-    """Return finite scopes, nearest first. Missing controller ≠ unlimited memory."""
+def hierarchy(mount, leaf, v2, *, charge_swap=False, require_readable_limits=False, owner=None):
+    """Finite bounds, nearest first, plus the requested owner even if unlimited."""
     rows = []
     for p in (leaf, *leaf.parents):
         lim = p / ("memory.max" if v2 else "memory.limit_in_bytes")
@@ -189,7 +215,7 @@ def hierarchy(mount, leaf, v2, *, charge_swap=False, require_readable_limits=Fal
                 # Keep a visible hard cap even when its charge cannot be read.
                 # An incomplete observation cannot authorize kernel-tier eviction.
                 used, left = None, maximum
-            if 0 < maximum < UNLIMITED or left < UNLIMITED:
+            if p == owner or 0 < maximum < UNLIMITED or left < UNLIMITED:
                 rows.append((p, maximum, used, left))
         if p == mount:
             break

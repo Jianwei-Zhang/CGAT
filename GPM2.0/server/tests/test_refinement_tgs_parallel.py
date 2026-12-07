@@ -35,20 +35,23 @@ def broker_sample():
 
 
 class JobMemoryTests(unittest.TestCase):
+    def hierarchy(self, tmp, v2, member):
+        proc, mount = Path(tmp)/'proc', Path(tmp)/'cg'
+        (proc/'self').mkdir(parents=True)
+        leaf = mount/member.lstrip('/')
+        leaf.mkdir(parents=True)
+        (proc/'meminfo').write_text('MemTotal: 134217728 kB\nMemAvailable: 67108864 kB\n')
+        (proc/'self/cgroup').write_text(('0::' if v2 else '7:memory:') + member + '\n')
+        fs = 'cgroup2 cgroup rw' if v2 else 'cgroup memory rw,memory'
+        (proc/'self/mountinfo').write_text(f'31 22 0:25 / {mount} rw - {fs}\n')
+        limit, usage = ('memory.max', 'memory.current') if v2 else ('memory.limit_in_bytes', 'memory.usage_in_bytes')
+        return proc, mount, leaf, limit, usage, 'max' if v2 else str(1 << 62)
+
     def test_job_headroom_uses_hierarchy_host_and_declared_caps(self):
         gib = 1 << 30
         for v2 in (True, False):
             with self.subTest(v2=v2), tempfile.TemporaryDirectory() as tmp:
-                proc, mount = Path(tmp)/'proc', Path(tmp)/'cg'
-                (proc/'self').mkdir(parents=True)
-                leaf = mount/'batch/job42'
-                leaf.mkdir(parents=True)
-                (proc/'meminfo').write_text('MemTotal: 134217728 kB\nMemAvailable: 67108864 kB\n')
-                (proc/'self/cgroup').write_text(('0::' if v2 else '7:memory:') + '/batch/job42\n')
-                fs = 'cgroup2 cgroup rw' if v2 else 'cgroup memory rw,memory'
-                (proc/'self/mountinfo').write_text(f'31 22 0:25 / {mount} rw - {fs}\n')
-                limit, usage = ('memory.max', 'memory.current') if v2 else ('memory.limit_in_bytes', 'memory.usage_in_bytes')
-                unlimited = 'max' if v2 else str(1 << 62)
+                proc, mount, leaf, limit, usage, unlimited = self.hierarchy(tmp, v2, '/batch/job42')
                 (mount/limit).write_text(unlimited)
                 (leaf/limit).write_text(str(2*gib))
                 (leaf/usage).write_text(str(gib))
@@ -72,6 +75,58 @@ class JobMemoryTests(unittest.TestCase):
                 self.assertEqual(tgs.standalone_available_bytes(proc, {}), 0)
                 (leaf/limit).write_text(unlimited)
                 self.assertEqual(tgs.standalone_available_bytes(proc, {'PBS_JOBID':'42'}), 0)
+
+    def test_job_cap_charges_whole_job_even_with_unlimited_kernel_limit(self):
+        gib = 1 << 30
+        for v2 in (True, False):
+            for job, env in [('/batch/container_42_rg0_0', {}), ('/slurm/uid_500/job_42', {'SLURM_JOB_ID':'42'}),
+                             ('/lsf/test/job.42', {'LSB_JOBID':'42'}), ('/pbs_jobs.service/jobid/42.site', {'PBS_JOBID':'42.site'}),
+                             ('/sge/queue/42.1', {'JOB_ID':'42'}), ('/batch/job42', {})]:
+                with self.subTest(v2=v2, job=job), tempfile.TemporaryDirectory() as tmp, \
+                        patch('lgz_core.job_headroom.scheduler_headroom', return_value=(None, 'unavailable', None)):
+                    proc, _, task, limit, usage, unlimited = self.hierarchy(tmp, v2, job + '/task1')
+                    (task/limit).write_text(str(16*gib)); (task/usage).write_text(str(gib))
+                    (task.parent/limit).write_text(unlimited); (task.parent/usage).write_text(str(7*gib))
+                    # A finite task bounds the result; it does not prove a job allocation.
+                    self.assertEqual(tgs.standalone_available_bytes(proc, env), 0)
+                    env = {**env, 'GPM_JOB_MEMORY_LIMIT_BYTES':str(8*gib)}
+                    self.assertEqual(tgs.standalone_available_bytes(proc, env), gib)
+                    (task/limit).write_text(str(gib + 100))
+                    self.assertEqual(tgs.standalone_available_bytes(proc, env), 100)
+                    (task.parent/usage).unlink()
+                    self.assertEqual(tgs.standalone_available_bytes(proc, env), 0)
+
+    def test_only_shared_batch_ancestor_never_establishes_job_headroom(self):
+        gib = 1 << 30
+        for v2 in (True, False):
+            with self.subTest(v2=v2), tempfile.TemporaryDirectory() as tmp, \
+                    patch('lgz_core.job_headroom.scheduler_headroom', return_value=(None, 'unavailable', None)):
+                proc, _, job, limit, usage, unlimited = self.hierarchy(tmp, v2, '/batch/container_42_rg0_0')
+                (job/limit).write_text(unlimited); (job/usage).write_text(str(gib))
+                (job.parent/limit).write_text(str(32*gib)); (job.parent/usage).write_text(str(8*gib))
+                self.assertEqual(tgs.standalone_available_bytes(proc, {}), 0)
+                # Siblings are not charged to a known allocation either.
+                self.assertEqual(tgs.standalone_available_bytes(proc, {'GPM_JOB_MEMORY_LIMIT_BYTES':str(8*gib)}), 7*gib)
+
+    def test_job_visible_only_to_cpu_controller_has_no_memory_grant(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch('lgz_core.job_headroom.scheduler_headroom', return_value=(None, 'unavailable', None)):
+            proc, *_ = self.hierarchy(tmp, False, '/batch/container_42_rg0_0')
+            (proc/'self/cgroup').write_text('2:cpu:/batch/container_42_rg0_0/task1\n')
+            self.assertEqual(tgs.standalone_available_bytes(proc, {}), 0)
+
+    def test_mounted_task_subtree_cannot_impersonate_job_root(self):
+        gib = 1 << 30
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, mount, leaf, limit, usage, _ = self.hierarchy(tmp, True, '/')
+            (leaf/limit).write_text(str(16*gib)); (leaf/usage).write_text(str(gib))
+            info = proc/'self/mountinfo'
+            for root, expected in [('/batch/container_42_rg0_a', 7*gib), ('/batch/container_42_rg0_a/task1', 0)]:
+                info.write_text(f'31 22 0:25 {root} {mount} rw - cgroup2 cgroup rw\n')
+                self.assertEqual(tgs.standalone_available_bytes(proc, {'GPM_JOB_MEMORY_LIMIT_BYTES':str(8*gib)}), expected)
+            # A namespace-relative member that cannot be mapped is not a bare host.
+            (proc/'self/cgroup').write_text('0::/worker\n')
+            self.assertEqual(tgs.standalone_available_bytes(proc, {}), 0)
 
 
 class ParallelTests(unittest.TestCase):

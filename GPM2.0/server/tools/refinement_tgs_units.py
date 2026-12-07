@@ -490,9 +490,10 @@ def standalone_available_bytes(proc=Path("/proc"), env=None):
         bounds = [host]
         cap, _ = scope.declared_cap(env, proc)
         members = list(scope.memberships(proc / "self/cgroup"))
-        batch |= any(member.startswith("/batch/") for _, member in members)
+        donau = job_headroom.resources._donau_job_id(proc)
+        batch |= donau is not None or any(Path(member).is_relative_to("/batch") for _, member in members)
         metered = False
-        if env.get("GPM_JOB_MEMORY_PROBE") or env.get("CCS_JOB_ID") or job_headroom.resources._donau_job_id(proc):
+        if env.get("GPM_JOB_MEMORY_PROBE") or env.get("CCS_JOB_ID") or donau:
             scheduler_room, _, scheduler_cap = job_headroom.scheduler_headroom(include_limit=True)
             if scheduler_cap is not None:
                 cap = scheduler_cap if cap is None else min(cap, scheduler_cap)
@@ -504,17 +505,29 @@ def standalone_available_bytes(proc=Path("/proc"), env=None):
                     # A smaller CLI cap must also be charged for current job usage.
                     bounds.append(max(0, cap - (scheduler_cap - scheduler_room)))
                     metered = True
+        mapped = False
         for v2, member in members:
+            job = scope.job_owner(member, env, donau, generic=True)
+            batch |= job is not None
             for mount, leaf, root in scope.mount_scope(proc, v2, member):
-                for directory, _, used, left in scope.hierarchy(mount, leaf, v2, require_readable_limits=True):
+                mapped = True
+                # Namespaced membership "/" may denote a mounted job or merely one task.
+                physical = root / leaf.relative_to(mount)
+                visible_job = job if str(physical) == member else scope.job_owner(str(physical), env, donau, generic=True)
+                batch |= visible_job is not None or physical.is_relative_to("/batch")
+                owner = (mount / visible_job.relative_to(root)
+                         if visible_job is not None and visible_job.is_relative_to(root) else None)
+                rows = scope.hierarchy(mount, leaf, v2, owner=owner if cap is not None else None,
+                                       require_readable_limits=True)
+                for directory, maximum, used, left in rows:
                     if used is None:
-                        return 0  # a limit without its charge is not measured headroom
-                    bounds.append(left)
-                    # A machine-wide mount-root limit alone is not a batch allocation.
-                    metered |= directory != mount or root != Path("/") or member == "/" or cap is not None
-                    if cap is not None:
-                        bounds.append(max(0, cap - used))
-        if (batch or cap is not None) and not metered:
+                        return 0
+                    bounds.append(left)  # every visible hard limit can restrict admission
+                    if directory == owner:
+                        if cap is not None:
+                            bounds.append(max(0, cap - used))
+                        metered |= cap is not None or maximum < scope.UNLIMITED
+        if (batch or cap is not None or not mapped) and not metered:
             return 0
         if cap is not None:
             bounds.append(cap)

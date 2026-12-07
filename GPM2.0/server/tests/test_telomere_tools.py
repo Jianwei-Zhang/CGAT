@@ -15,6 +15,68 @@ class Lock(Case):
         for w in lock["wheels"].values():
             self.assertEqual(set(w["packages"]), PLATFORMS)
 
+    def test_warm_degap_lookup_uses_stamped_receipt_not_cached_executable_checks(self):
+        import json
+        import os
+        import statistics
+        import time
+        import refinement_tools as gap
+        import telomere_tools as tel
+
+        prefix = self.dir/'runtime'
+        meta = prefix/'conda-meta'; meta.mkdir(parents=True)
+        (prefix/'bin').mkdir()
+        for cmd in ('python', 'samtools', 'minimap2'):
+            executable = prefix/'bin'/cmd
+            executable.touch(); executable.chmod(0o755)
+        lock = gap.load_lock()
+        source = lock['tools']['degap']
+        deps = {k:{'name': k} for k in gap.TOOL_DEPENDENCIES['degap']}
+        deps['python']['files_sha256'] = {f'lib/module{i}.py': 'a'*64 for i in range(6000)}
+        managed = dict(schema='cgat.refinement-runtime', schema_version=1, platform=gap.current_platform(),
+                       lock_sha256=gap.fingerprint(lock), dependencies=deps,
+                       tools={'degap':{k:source[k] for k in ('version','revision','manifest_sha256')}})
+        (prefix/gap.RECEIPT).write_text(json.dumps(managed))
+        tlock = tel.load_lock()
+        expected = dict(schema='cgat.telomere-runtime.v1', tool='degap', platform=gap.current_platform(),
+                        lock_sha256=gap.fingerprint(tlock), revision=tlock['tools']['degap']['revision'],
+                        files={}, managed=managed)
+        receipt = meta/'cgat-telomere-degap.json'
+        canonical = gap.fingerprint(expected)
+        with patch.dict(os.environ, PATH=str(prefix/'bin'), CGAT_STRICT_VERIFY='0'):
+            for tag in (tel._LEGACY_LOCK, expected['lock_sha256']):
+                saved = dict(expected, lock_sha256=tag)
+                if tag == tel._LEGACY_LOCK:
+                    saved['adapter_files'] = {'obsolete.py': 'f'*64}
+                receipt.write_text(json.dumps(saved))
+                actual = tel.resolve('degap', prefix=prefix)
+                self.assertEqual(gap.fingerprint(actual), canonical)
+                actual['managed']['dependencies']['python']['files_sha256'].clear()
+                with patch.object(tel, '_normalize_telomere_receipt', side_effect=AssertionError('warm normalization')):
+                    samples = []
+                    for _ in range(31):
+                        start = time.perf_counter_ns(); actual = tel.resolve('degap', prefix=prefix)
+                        samples.append(time.perf_counter_ns() - start)
+                    self.assertEqual(actual, expected)
+                ms = statistics.median(samples) / 1e6
+                print(f'telomere resolve (6000 entries, legacy={tag == tel._LEGACY_LOCK}): {ms:.3f} ms warm median')
+                self.assertLess(ms, 1.)
+            (prefix/'bin/samtools').chmod(0o644)
+            with self.assertRaisesRegex(ToolError, 'samtools'):
+                tel.resolve('degap', prefix=prefix)
+            (prefix/'bin/samtools').chmod(0o755)
+            with patch.dict(os.environ, CGAT_STRICT_VERIFY='1'), \
+                    patch.object(gap, 'collect_receipt', return_value=managed) as audit:
+                self.assertEqual(tel.resolve('degap', prefix=prefix), expected)
+                audit.assert_called_once()
+            # Atomic replacement must miss even if size and mtime are unchanged.
+            st = receipt.stat(); other = receipt.with_suffix('.new')
+            other.write_text(json.dumps(dict(expected, tool='wrong')))
+            self.assertEqual(other.stat().st_size, st.st_size)
+            os.utime(other, ns=(st.st_atime_ns, st.st_mtime_ns)); other.replace(receipt)
+            with self.assertRaisesRegex(ToolError, 'incompatible'):
+                tel.resolve('degap', prefix=prefix)
+
     def test_offline_tamper(self):
         sha = "1" * 64
         (self.dir / sha).write_bytes(b"wrong")
