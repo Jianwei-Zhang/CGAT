@@ -18,6 +18,8 @@ import subprocess
 import sys
 import uuid
 from project_minimap import project_policy, mapping_flags
+from refinement_presets import effective as effective_degap
+from refinement_read_subtraction import prepare_read_subtraction_for_conversions
 from refinement_reads import shared_cache
 from refinement_recipes import prepare_native_reads
 from refinement_tools import fingerprint
@@ -27,6 +29,7 @@ from telomere_alignment_cache import (
     CacheQuotaError,
     TelomereAlignmentCache,
     _read_regular_bytes_once,
+    single_part_index_size_arg,
     validate_producer_receipt,
 )
 from telomere_tools import resolve, load_lock, runtime_path, python_command
@@ -438,7 +441,10 @@ def execute(
     runtime = resolve(tool)
     lock = load_lock()
     home = runtime_path(Path(sys.prefix), tool, lock)
-    prepared = prepare_native_reads("degap", groups, shared_cache(layout), shared_degap=True)
+    if tool == "degap":
+        prepared = prepare_native_reads("degap", groups, shared_cache(layout), shared_degap=True, include_degap_parts=False)
+    else:
+        prepared = prepare_native_reads(tool, groups, shared_cache(layout))
     shutil.copy2(parent.path, job / "ref.fa")  # Preserve source mtime across independent consumer jobs.
     motif = census["motif"]
     targets = census["targets"]
@@ -473,17 +479,40 @@ def execute(
         active_cache = None
 
     shared_alignment_producers = {}
+    degap_params = None
+    read_subtraction = {}
 
     (job / "native-started").touch(exist_ok=False)
     if tool == "degap":
         from telomere_telseeker import execute as seek
 
-        proposal, status, evidence = seek(layout.root, job, parent, motif, targets, prepared, threads)
+        degap_params = effective_degap(layout.root)
+        sub_mode = degap_params.get("read_subtraction", "off")
+        if sub_mode in ("shadow", "auto") and prepared.get("conversions"):
+            read_subtraction = prepare_read_subtraction_for_conversions(
+                prepared["conversions"],
+                Path(parent.path),
+                mode=sub_mode,
+                threads=threads,
+                policy=policy,
+                motif=motif,
+                allow_step3_reuse=True,
+            )
+        proposal, status, evidence = seek(
+            layout.root,
+            job,
+            parent,
+            motif,
+            targets,
+            prepared,
+            threads,
+            degap_parameters=degap_params,
+            read_subtraction=read_subtraction or None,
+        )
     else:
         from telomere_teloclip import TeloclipProjection
 
-        if sum(n for _, n, _ in parent.records.values()) >= 8_000_000_000:
-            raise ValueError("single-part mapper index not guaranteed")
+        index_size_arg = single_part_index_size_arg(sum(n for _, n, _ in parent.records.values()))
         sam = str(Path(sys.prefix) / "bin/samtools")
         mapper = str(Path(sys.prefix) / "bin/minimap2")
         run(sam, "faidx", "ref.fa")
@@ -605,7 +634,7 @@ def execute(
                         "-ax",
                         "map-" + kind,
                         "-I",
-                        "8G",
+                        index_size_arg,
                         *mapping_flags(policy),
                         "-t",
                         str(max(1, threads - 3)),
@@ -661,4 +690,19 @@ def execute(
     )
     if shared_alignment_producers:
         recipe_meta["shared_alignment_producers"] = shared_alignment_producers
+    if degap_params is not None:
+        recipe_meta["degap_presets"] = degap_params
+    if read_subtraction:
+        recipe_meta["read_subtraction"] = {
+            kind: {
+                "mode": info["mode"],
+                "receipt_path": info["receipt_path"],
+                "receipt_sha256": info["receipt_sha256"],
+                "output_fasta": info["output_fasta"],
+                "baseline_sha256": info["baseline_sha256"],
+                "motif": info.get("motif"),
+                "reused_from_step3": bool(info.get("reused_from_step3")),
+            }
+            for kind, info in sorted(read_subtraction.items())
+        }
     return proposal, status, evidence, recipe_meta

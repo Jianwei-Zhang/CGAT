@@ -16,3 +16,11 @@ max_extension_bp = 500000
 # true enables candidate-read k-mer filtering before alignment; false disables it.
 # true 开启候选 reads 的 k-mer 过滤；false 关闭。
 kmer_filter = true
+
+# K-mer filtering policy: "auto" uses direct minimap2 up to kmer_auto_max_gb GiB per library,
+# "on" forces k-mer screening (with automatic direct fallback on <3 hits), "off" disables k-mer screening.
+kmer_mode = "auto"
+kmer_auto_max_gb = 40.0
+
+# Whole-genome interior read subtraction: "off" (default), "shadow" (audit only), or "auto" (subtract interior reads).
+read_subtraction = "off"

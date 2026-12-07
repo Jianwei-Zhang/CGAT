@@ -1,5 +1,6 @@
 """Public two-boundary gap filling through the shared family engine."""
 import copy
+import os
 from datetime import datetime
 from pathlib import Path
 import shutil
@@ -30,9 +31,15 @@ def prepare_context(base, overlap_contract):
     shard_order = {}
     reads_info = dict(getattr(base, "original_reads_info", None) or {})
     reads_info.update(getattr(base, "reads_info", None) or {})
+    base.reads_info = reads_info
     for platform in platforms:
         path = Path(finder._get_reads_path(platform)).resolve()
         files[str(path)] = content_hash(path)
+        receipt = Path(base.out)/'read-subtraction'/platform/'read-subtraction.json'
+        if not receipt.exists():
+            receipt = path.parent/'read-subtraction.json'
+        if receipt.is_file():
+            files[str(receipt.resolve())] = content_hash(receipt)
         reads_info["working_" + platform] = str(path)
     base.reads_info = reads_info
     from PreparedReads import sources
@@ -55,7 +62,10 @@ def prepare_context(base, overlap_contract):
         for source in base.ont_quality_sources:
             files[source["path"]] = source["sha256"]
     if getattr(base, "kmer_filter", False):
+        from GapFillDefaults import enabled
         for platform in platforms:
+            if not enabled(base.kmer_filter, platform):
+                continue
             part_directory = Path(base.out) / (platform + "_reads_part")
             parts = sorted(part_directory.glob("*.fa*"))
             if not parts:
@@ -81,11 +91,12 @@ def prepare_context(base, overlap_contract):
         tools[name] = {"path": path, "sha256": content_hash(path) if path else None}
     from FamilyTools import SCAN_POLICY
     from ResourceLeaseClient import assembly_policy
-    code_files = ["ResourceLeaseClient.py", "TandemTail.py", "ExtensionConsensus.py", "FamilyGap.py", "ExtensionFamilies.py", "FamilyOverlap.py", "FamilyRound.py", "FamilyTools.py",
+    code_files = ["ReadStore.py", "ReadSubtraction.py", "GapFillDefaults.py", "ResourceLeaseClient.py", "TandemTail.py", "ExtensionConsensus.py", "FamilyGap.py", "ExtensionFamilies.py", "FamilyOverlap.py", "FamilyRound.py", "FamilyTools.py",
                   "FindExtensionReads.py", "FindExtensionContigs.py", "GapFillerClass.py", "ONTAssemblyReads.py", "JunctionRepair.py",
                   "PreparedReads.py", "FamilyResult.py", "FamilyReport.py", "FamilyReportStyle.py",
                   "JunctionReport.py", "ReportStyle.py"]
     return {
+        "no_kmer_fallback": os.environ.get("DEGAP_NO_KMER_FALLBACK") == "1",
         "assembly_policy": assembly_policy(), "rough_reader": SCAN_POLICY, "shard_order": shard_order,
         "driver": "family-gap-v2-tandem", "files": files, "tools": tools, "overlap": overlap_contract,
         "code": {name: content_hash(Path(__file__).parent / name) for name in code_files},

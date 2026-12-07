@@ -18,8 +18,20 @@ class RefinementPresetTests(unittest.TestCase):
         reads = {'hifi': ['/reads/one.fq.gz'], 'ont': []}
         args = [Path('/base.fa'), reads, Path('/run/native'), 2]
         degap = make_invocation('degap', *args, runtime=runtime, lock=lock)
-        self.assertEqual(degap.recipe['extension_parameters'], {'max_extension_rounds': 10, 'max_extension_bp': 500000, 'kmer_filter': True})
-        self.assertIn('--kmer_filter', degap.command)
+        self.assertEqual(
+            degap.recipe['extension_parameters'],
+            {
+                'max_extension_rounds': 10,
+                'max_extension_bp': 500000,
+                'kmer_filter': True,
+                'kmer_mode': 'auto',
+                'kmer_auto_max_gb': 40.0,
+                'read_subtraction': 'off',
+            },
+        )
+        self.assertEqual(degap.command[degap.command.index('--kmer-mode') + 1], 'auto')
+        self.assertEqual(degap.command[degap.command.index('--kmer-auto-max-gb') + 1], '40.0')
+        self.assertNotIn('--kmer_filter', degap.command)
         for option, expected in (('--MaximumExtensionRound', '10'), ('--MaximumExtensionLength', '500000')):
             self.assertEqual(degap.command[degap.command.index(option) + 1], expected)
         tgs = make_invocation('tgsgapcloser', *args, runtime=runtime, lock=lock)
@@ -42,7 +54,14 @@ class RefinementPresetTests(unittest.TestCase):
             config = installed/'tools/gapfill.toml'
             content = b'# local\n[degap]\nmax_extension_rounds = "unlimited"\nkmer_filter = false\n'
             config.write_bytes(content)
-            expected = {'max_extension_rounds': 'unlimited', 'max_extension_bp': 500000, 'kmer_filter': False}
+            expected = {
+                'max_extension_rounds': 'unlimited',
+                'max_extension_bp': 500000,
+                'kmer_filter': False,
+                'kmer_mode': 'off',
+                'kmer_auto_max_gb': 40.0,
+                'read_subtraction': 'off',
+            }
             self.assertEqual(presets.sync_workspace(root), expected)
             self.assertEqual(presets.effective(root), expected)
             self.assertEqual(config.read_bytes(), content)

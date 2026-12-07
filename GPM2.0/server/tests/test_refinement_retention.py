@@ -37,7 +37,7 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual([x["prepared"]["ont"] for x in inputs], [[str(fasta)]] * 3)
         self.assertFalse((fasta.parent / "degap-parts-v1").exists())
         def degap():
-            return prepare_native_reads("degap", groups, cache, shared_degap=True)["conversions"]
+            return prepare_native_reads("degap", groups, cache, shared_degap=True, include_degap_parts=True)["conversions"]
         converted = degap()
         with patch("subprocess.run", side_effect=AssertionError("repeated split")):
             self.assertEqual(converted, degap())
@@ -45,7 +45,8 @@ class RetentionTests(unittest.TestCase):
         for keep, expected in (("0", "1"), ("1", "3")):
             with patch.dict(os.environ, CGAT_KEEP_NATIVE_INTERMEDIATES=keep):
                 cmd = make_invocation("degap", self.root/"genome.fa", groups, self.root/"out", 2,
-                                      lock=lock, runtime={"lock_sha256":fingerprint(lock)}, shared_degap=converted).command
+                                      lock=lock, runtime={"lock_sha256":fingerprint(lock)}, shared_degap=converted,
+                                      include_degap_parts=True).command
                 self.assertEqual(cmd[cmd.index("--remove")+1], expected)
                 for flag, value in (("--ont", raw), ("--prepared-ont-fasta", fasta), ("--prepared-ont-manifest", fasta.parent/"conversion.json"),
                                     ("--prepared-ont-parts", converted["ont"]["parts"])):

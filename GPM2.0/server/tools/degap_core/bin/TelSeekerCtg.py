@@ -264,8 +264,8 @@ class TelSeekerCtg:
         payload = _manifest_payload(self.read_inputs, self.motif, self.tel_params)
         payload["shared_artifacts"] = {
             "processed_reads": str(self.out / "processed_reads"),
-            "hifi_reads_idx": str(self.out / "hifi_reads.idx"),
-            "ont_reads_idx": str(self.out / "ont_reads.idx"),
+            "hifi_reads_idx": self.readsDict if self.data_type != "ont" else None,
+            "ont_reads_idx": self.readsDict if self.data_type == "ont" else self.ont_readsdict,
             "hifi_reads_part": str(self.out / "hifi_reads_part"),
             "ont_reads_part": str(self.out / "ont_reads_part"),
             "part1_telo_reads": str(self.part1_dir),

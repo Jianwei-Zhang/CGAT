@@ -3968,6 +3968,22 @@ def _resolve_read_pool(base, directory, platform):
     return (Path(directory) / "processed_reads" / f"{platform}_reads.fa").resolve()
 
 
+def _pool_binding(path):
+    from FamilyTools import content_hash
+    path = Path(path).resolve(strict=True)
+    meta = {'size':path.stat().st_size, 'sha256':content_hash(path)}
+    receipts = {name:content_hash(path.parent/name) for name in
+                ('read-subtraction.json', 'conversion.json', 'manifest.json') if (path.parent/name).is_file()}
+    if receipts:
+        meta['receipt_sha256'] = receipts
+    return meta
+
+
+def _verify_pool(path, meta):
+    if _pool_binding(path) != meta:
+        raise ValueError('Changed prepared read pool; regenerate bridge plan: ' + str(path))
+
+
 def batch_read_plan(
     jobs,
     preproc_dir,
@@ -3979,6 +3995,8 @@ def batch_read_plan(
     skip_gaps=(),
     baseline=None,
     parallel=True,
+    pools=None,
+    polishing_pools=None,
 ):
     """Scan prepared HiFi/ONT libraries once across all gaps and seal compact per-job plans."""
     from ExtensionFamilies import atomic_json
@@ -3986,11 +4004,12 @@ def batch_read_plan(
     if not jobs:
         return
     preproc = Path(preproc_dir) / "processed_reads"
-    pools = [
-        (p, (preproc / f"{p}_reads.fa").resolve())
-        for p in ("hifi", "ont")
-        if (preproc / f"{p}_reads.fa").is_file() and (preproc / f"{p}_reads.fa").stat().st_size > 0
-    ]
+    if pools is None:
+        pools = [(p, preproc / f"{p}_reads.fa") for p in ('hifi','ont') if (preproc/f"{p}_reads.fa").is_file()]
+    pools = [(p, Path(path).resolve(strict=True)) for p,path in pools]
+    polish = pools if polishing_pools is None else [(p, Path(path).resolve(strict=True)) for p,path in polishing_pools]
+    pool_meta = {p:_pool_binding(path) for p,path in pools}
+    polish_meta = {} if polish == pools else {p:dict(binding=_pool_binding(path), source=str(path)) for p,path in polish}
     if not pools:
         return
     all_wings = {
@@ -4032,10 +4051,14 @@ def batch_read_plan(
             drafts[g] = choice[0]["seq"]
     recruit_kwargs = {} if parallel else {"parallel": False}
     polish_ptrs = _recruit_polishing_pointers(
-        pools, drafts, exclude_ids, threads, directory, **recruit_kwargs
+        polish, drafts, exclude_ids, threads, directory, **recruit_kwargs
     )
     locus_cache = _batch_locus_census(jobs, found, all_wings, dict(pools), baseline)
-    pool_meta = {p: {"size": path.stat().st_size} for p, path in pools}
+    for p,path in pools:
+        _verify_pool(path, pool_meta[p])
+    if polish_meta:
+        for p, path in polish:
+            _verify_pool(path, polish_meta[p]['binding'])
     for j in jobs:
         g = j["job_name"]
         atomic_json(
@@ -4044,6 +4067,7 @@ def batch_read_plan(
                 schema="degap-read-bridge-plan-v2", tandem_alternatives=alternatives.get(g,[]),
                 wings=list(map(sha, all_wings[g])),
                 pools=pool_meta,
+                **({"polishing_pools":polish_meta} if polish != pools else {}),
                 candidates=[summary(c) for c in found.get(g, [])],
                 polishing_reads=polish_ptrs.get(g, []),
                 **({"locus_census": locus_cache[g]} if g in locus_cache else {}),
@@ -4370,8 +4394,7 @@ def read_bridge(search, base, wings):
         pool_paths = {}
         for p, meta in pools.items():
             ppath = _resolve_read_pool(base, directory, p)
-            if not ppath.is_file() or ppath.stat().st_size != meta["size"]:
-                raise ValueError("Changed prepared read pool: " + p)
+            _verify_pool(ppath, meta)
             pool_paths[p] = ppath
         for cand in rplan.get("candidates", []):
             p = cand["platform"]
@@ -4391,9 +4414,16 @@ def read_bridge(search, base, wings):
             if sha(text) != cand["sha256"] or not re.fullmatch("[ACGT]+", text):
                 raise ValueError("Unverified planned read bridge interval")
             plan_rows.append(dict(cand, seq=text))
+        polish_paths = pool_paths
+        if 'polishing_pools' in rplan:
+            polish_paths = {}
+            for p, entry in rplan['polishing_pools'].items():
+                path = Path(entry['source'])
+                _verify_pool(path, entry['binding'])
+                polish_paths[p] = path
         for ptr in rplan.get("polishing_reads", []):
             p = ptr["platform"]
-            ppath = pool_paths[p]
+            ppath = polish_paths[p]
             pseq = _seek_record(ppath, ptr["record_offset"], ptr["id"], ptr["sha256"])
             if (p, ptr["id"]) in local and local[p, ptr["id"]] not in (pseq, rc(pseq)):
                 raise ValueError("Conflicting molecule sequences: " + ptr["id"])

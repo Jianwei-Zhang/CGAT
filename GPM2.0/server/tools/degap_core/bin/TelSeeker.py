@@ -676,7 +676,10 @@ class TelSeeker:
         ]
 
         # Forward explicit kmer_filter state so TelSeekerPart2 honors --no-kmer-filter
-        cmd.append('--kmer_filter' if self.kmer_filter else '--no-kmer-filter')
+        if isinstance(self.kmer_filter, dict):
+            cmd.extend(['--direct-platform', next(p for p,on in self.kmer_filter.items() if not on)])
+        else:
+            cmd.append('--kmer_filter' if self.kmer_filter else '--no-kmer-filter')
 
         # Add max_rounds parameter (unified with gapfiller and ctglinker)
         if hasattr(self, 'MaximumExtensionRound') and self.MaximumExtensionRound is not None:

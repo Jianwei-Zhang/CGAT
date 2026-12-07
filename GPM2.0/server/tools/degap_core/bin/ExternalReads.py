@@ -128,7 +128,7 @@ def _from_manifest(raw, fasta, parts, output, manifest):
     return info
 
 
-def validate(kind, raw, fasta, parts, output, manifest=None):
+def validate(kind, raw, fasta, parts, output, manifest=None, *, baseline=None):
     if not fasta:
         if parts or manifest:
             raise ValueError(f'--prepared-{kind}-parts requires --prepared-{kind}-fasta')
@@ -137,6 +137,22 @@ def validate(kind, raw, fasta, parts, output, manifest=None):
     if fasta.suffix.lower() not in ('.fa', '.fasta', '.fna') or fasta.is_relative_to(output.resolve()):
         raise ValueError(f'Expected external plain FASTA outside output: {fasta}')
     if manifest:
+        from ReadSubtraction import SCHEMA, verify
+        receipt = json.loads(Path(manifest).read_text())
+        if receipt.get('schema') == SCHEMA:
+            if not baseline:
+                raise ValueError('A whole-genome baseline is required to verify a subtraction receipt')
+            verify(receipt, platform=kind, output=fasta, baseline=baseline)
+            parent = Path(receipt['parent_fasta']['path'])
+            info = {'path':str(fasta), 'parent_fasta':str(parent), 'manifest_sha256':content_hash(manifest)}
+            if (parent.parent/'conversion.json').is_file():
+                original = _from_manifest(raw, parent, None, output, parent.parent/'conversion.json')
+                info['id_prefix'] = original['id_prefix']
+            elif raw and _digest([parent]) != _digest(raw if isinstance(raw,(tuple,list)) else [raw], raw=True):
+                raise ValueError('Subtraction parent does not match raw input')
+            if parts:
+                info['parts'] = validate(kind, None, fasta, parts, output)['parts']
+            return info
         return _from_manifest(raw, fasta, parts, output, manifest)
     digest = _digest([fasta])
     if raw and _digest(raw if isinstance(raw, (list, tuple)) else [raw], raw=True) != digest:

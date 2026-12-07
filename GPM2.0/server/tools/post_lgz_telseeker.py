@@ -21,14 +21,16 @@ import sys
 if __package__:
     from . import lgz_step3 as q3
     from .project_minimap import project_policy
-    from .refinement_presets import defaults, degap_args
+    from .refinement_presets import defaults, degap_args, effective as effective_degap
+    from .refinement_read_subtraction import prepare_read_subtraction_for_conversions
     from .refinement_recipes import native_safe_path, prepare_native_reads, worker_limit
     from .refinement_tools import fingerprint
     from .workspace_layout import WorkspaceLayout
 else:
     import lgz_step3 as q3
     from project_minimap import project_policy
-    from refinement_presets import defaults, degap_args
+    from refinement_presets import defaults, degap_args, effective as effective_degap
+    from refinement_read_subtraction import prepare_read_subtraction_for_conversions
     from refinement_recipes import native_safe_path, prepare_native_reads, worker_limit
     from refinement_tools import fingerprint
     from workspace_layout import WorkspaceLayout
@@ -203,7 +205,8 @@ def scan_ends(fasta, ends, rules):
     return signals
 
 
-def invocation(run, out, genome, motif, prepared, target_count, threads, work, remove):
+def invocation(run, out, genome, motif, prepared, target_count, threads, work, remove, *,
+               degap_parameters=None, read_subtraction=None):
     work = worker_limit("TELSEEKER", threads, work)
     if min(target_count, threads, work) < 1 or remove not in (1, 2, 3):
         raise ValueError('Invalid TelSeeker resource/retention budget')
@@ -222,18 +225,46 @@ def invocation(run, out, genome, motif, prepared, target_count, threads, work, r
         wrapper.write_text('#!/bin/sh\nexec ' + shlex.join([str(Path(mapper).resolve()), '-f', fraction]) + ' "$@"\n')
         wrapper.chmod(0o700)
         env['PATH'] = str(bindir) + os.pathsep + env['PATH']
+    params = dict(effective_degap(run) if degap_parameters is None else degap_parameters)
     command = [sys.executable, '-B', str(ENGINE), '--mode', 'telseeker', '--genome', str(genome),
                '--motif', motif, '--target_ends', str(out / 'target_ends.txt'), '-o', str(out / 'native'),
-               '--work', str(workers), '-t', str(per_worker), '--remove', str(remove), *degap_args(defaults())]
+               '--work', str(workers), '-t', str(per_worker), '--remove', str(remove),
+               *degap_args(params, read_subtraction_override=('off' if read_subtraction else None))]
+    if read_subtraction:
+        baselines = {str(Path(info['baseline_fasta']).resolve()) for info in read_subtraction.values()}
+        if len(baselines) != 1:
+            raise ValueError('ReadSubtraction entries across platforms disagree on baseline')
+        sub_baseline = next(iter(baselines))
+        native_safe_path(Path(sub_baseline))
+        command.extend(['--tandem-baseline', sub_baseline])
     for kind, conversion in prepared['conversions'].items():
         raw = prepared['prepared'][kind]
-        fasta = Path(conversion['fasta'])
-        for path in (*raw, fasta, conversion['parts']):
+        sub = (read_subtraction or {}).get(kind)
+        if sub:
+            fasta = Path(sub['output_fasta'])
+            manifest = Path(sub['receipt_path'])
+        else:
+            fasta = Path(conversion['fasta'])
+            manifest = Path(conversion.get('manifest') or (fasta.parent / 'conversion.json'))
+        for path in (*raw, fasta, manifest):
             native_safe_path(Path(path))
         command.extend(['--' + kind, *raw, f'--prepared-{kind}-fasta', str(fasta),
-                        f'--prepared-{kind}-parts', conversion['parts'],
-                        f'--prepared-{kind}-manifest', str(fasta.parent / 'conversion.json')])
-    return command, env, {**policy, 'workers': workers, 'threads_per_worker': per_worker}
+                        f'--prepared-{kind}-manifest', str(manifest)])
+    recipe = {**policy, 'workers': workers, 'threads_per_worker': per_worker, 'degap_presets': params}
+    if read_subtraction:
+        recipe['read_subtraction'] = {
+            kind: {
+                'mode': info['mode'],
+                'receipt_path': info['receipt_path'],
+                'receipt_sha256': info['receipt_sha256'],
+                'output_fasta': info['output_fasta'],
+                'baseline_sha256': info['baseline_sha256'],
+                'motif': info.get('motif'),
+                'reused_from_step3': bool(info.get('reused_from_step3')),
+            }
+            for kind, info in sorted(read_subtraction.items())
+        }
+    return command, env, recipe
 
 
 def native_output(native, targets):
@@ -281,9 +312,27 @@ def evaluate_locked(run, out, scratch, reads, *, threads=8, work=None, remove=1)
         for path in (run, genome, ENGINE, scratch, out):
             native_safe_path(path)
         cache = scratch / ('cgat-refinement-' + fingerprint(str(run))[:24]) / 'converted'
-        prepared = prepare_native_reads('degap', reads, cache, shared_degap=True)
+        prepared = prepare_native_reads('degap', reads, cache, shared_degap=True, include_degap_parts=False)
+        params = effective_degap(run)
+        sub_mode = params.get('read_subtraction', 'off')
+        read_subtraction = (
+            prepare_read_subtraction_for_conversions(
+                prepared['conversions'],
+                genome,
+                mode=sub_mode,
+                threads=threads,
+                policy=project_policy(run),
+                motif=motif,
+                allow_step3_reuse=True,
+            )
+            if sub_mode in ('shadow', 'auto') and prepared['conversions']
+            else None
+        )
         (out / 'target_ends.txt').write_text(''.join(end + '\n' for end in targets))
-        cmd, env, recipe = invocation(run, out, genome, motif, prepared, len(targets), threads, work, remove)
+        cmd, env, recipe = invocation(
+            run, out, genome, motif, prepared, len(targets), threads, work, remove,
+            degap_parameters=params, read_subtraction=read_subtraction,
+        )
         recipe['argv'] = cmd
         with (out / 'native.log').open('x') as log:
             subprocess.run(cmd, cwd=out, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)

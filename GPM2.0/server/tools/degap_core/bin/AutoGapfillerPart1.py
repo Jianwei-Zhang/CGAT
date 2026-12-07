@@ -50,11 +50,12 @@ class ReadsPreprocessor:
         self.ont_fasta = None
         self.hifi_stats = {}
         self.ont_stats = {}
+        self.stats_sources = {}
         self.data_type = None
     
     def process(self, hifi_reads=None, ont_reads=None, *, prepared_hifi_fasta=None,
                 prepared_ont_fasta=None, prepared_hifi_parts=None, prepared_ont_parts=None,
-                prepared_hifi_manifest=None, prepared_ont_manifest=None):
+                prepared_hifi_manifest=None, prepared_ont_manifest=None, routing=None):
         """
         处理reads文件
 
@@ -65,6 +66,9 @@ class ReadsPreprocessor:
         Returns:
             dict: 包含处理结果的字典
         """
+        routing = routing or {}
+        if routing.get('read_subtraction', 'off') != 'off' and any(v is not None for v in (self.filterDepthHifi,self.filterDepthOnt)):
+            raise ValueError('Use either whole-genome subtraction or legacy depth filtering, not both')
         external = {}
         for kind, raw, fasta, parts, depth in (
                 ('hifi', hifi_reads, prepared_hifi_fasta, prepared_hifi_parts, self.filterDepthHifi),
@@ -72,9 +76,13 @@ class ReadsPreprocessor:
             if fasta and depth:
                 raise ValueError(f'Depth filtering cannot be combined with prepared {kind} input')
             info = ExternalReads.validate(kind, raw, fasta, parts, self.main_output_dir,
-                                          prepared_hifi_manifest if kind == "hifi" else prepared_ont_manifest)
+                                          prepared_hifi_manifest if kind == "hifi" else prepared_ont_manifest, baseline=routing.get("baseline"))
             if info:
+                if info.get('parent_fasta') and info['path'] != info['parent_fasta'] and routing.get('read_subtraction','off') != 'off':
+                    raise ValueError('Use --read-subtraction off to consume a pre-subtracted library')
                 external[kind] = info
+                if routing.get("read_subtraction") == "auto":
+                    info.pop("parts", None)
         hifi_reads = hifi_reads or prepared_hifi_fasta
         ont_reads = ont_reads or prepared_ont_fasta
         if not hifi_reads and not ont_reads:
@@ -85,6 +93,10 @@ class ReadsPreprocessor:
         input_contract = {"reads": reads_contract(hifi_reads, ont_reads),
                           "depth_hifi": self.filterDepthHifi, "depth_ont": self.filterDepthOnt}
         config = read_json(config_file) if config_file.exists() else None
+        from GapFillDefaults import ROUTING_KEYS, use_kmers
+        from ReadSubtraction import route
+        if routing.get('read_subtraction', 'off') != 'off' or routing.get('kmer_mode') or routing.get('kmer_filter') is False:
+            input_contract['routing'] = {key: routing[key] for key in (*ROUTING_KEYS,'edge','baseline','kmer_filter') if key in routing}
         if external:
             input_contract['external'] = external
         if ((config is not None and config.get("input_contract") != input_contract) or
@@ -103,6 +115,53 @@ class ReadsPreprocessor:
             if 'parts' in info:
                 ExternalReads.bind(self.output_dir / f'{kind}_reads_part', info['parts'])
         if config is not None:
+            from ReadStore import fasta_stats, read_stats_file, stats_match_parent
+            from ReadSubtraction import verify_parts
+            for kind, parent in prepared.items():
+                label = 'HiFi' if kind == 'hifi' else 'ONT'
+                full_parent = Path(external.get(kind, {}).get('parent_fasta', parent)).resolve()
+                depth_active = (self.filterDepthHifi is not None) if kind == 'hifi' else (self.filterDepthOnt is not None)
+                recorded_source = (config.get('stats_sources') or {}).get(kind)
+                if routing.get('read_subtraction', 'off') != 'off':
+                    stats_parent = full_parent
+                    if recorded_source and Path(recorded_source.get('path', '')).resolve() != full_parent:
+                        raise ValueError(f"Saved {label} statistics source mismatches full parent library")
+                elif recorded_source:
+                    stats_parent = Path(recorded_source['path']).resolve()
+                    if not depth_active and stats_parent != full_parent:
+                        raise ValueError(f"Saved {label} statistics source mismatches full parent library")
+                    if not self._verify_stats_source(recorded_source, stats_parent):
+                        raise ValueError(f"Saved {label} statistics source missing or changed: {stats_parent}")
+                elif depth_active and config.get(kind + '_fasta'):
+                    stats_parent = Path(config[kind + '_fasta']).resolve()
+                else:
+                    stats_parent = full_parent
+                saved_stats = config.get(kind + '_stats')
+                stats_file = self.output_dir / f"{label}.reads.stat"
+                if saved_stats or routing.get('read_subtraction', 'off') != 'off' or stats_file.exists():
+                    expected = fasta_stats(stats_parent, directory=self._parent_stats_index_dir(stats_parent))
+                    if not stats_match_parent(saved_stats, expected):
+                        raise ValueError(f"Saved {label} statistics mismatch source library")
+                    if stats_file.exists() and not stats_match_parent(read_stats_file(stats_file), expected):
+                        raise ValueError(f"Saved {label}.reads.stat mismatches source library")
+                if routing.get('read_subtraction','off') != 'off':
+                    pool = Path(route(routing, parent, kind, self.output_dir, config[kind+'_stats']['SeedLength']))
+                else:
+                    pool = Path(config.get(kind + '_fasta') or parent)
+                recorded_parts = config.get(kind + '_reads_part')
+                parts_required = bool(recorded_parts) or (
+                    'routing' in input_contract
+                    and pool.is_file()
+                    and pool.stat().st_size > 0
+                    and use_kmers(routing, pool)
+                )
+                if parts_required:
+                    parts_dir = Path(recorded_parts) if recorded_parts else (self.output_dir / f"{kind}_reads_part")
+                    shards = sorted(parts_dir.glob('*.fa*')) if parts_dir.is_dir() else []
+                    if not shards or any(not shard.is_file() or shard.stat().st_size <= 0 for shard in shards):
+                        raise ValueError(f"Missing or empty required {kind} reads parts: {parts_dir}")
+                    if routing.get('read_subtraction') == 'auto':
+                        verify_parts(pool, parts_dir)
             print(f"Using verified preprocessing: {config_file}")
             return {
                 'data_type': config.get('data_type'),
@@ -136,23 +195,18 @@ class ReadsPreprocessor:
 
         # 建立索引和生成统计（使用过滤后的文件）
         print("\n[4/5] Building index and generating statistics...")
-        if final_hifi_fasta:
-            self._build_index(final_hifi_fasta, 'HiFi')
-            self.hifi_stats = self._generate_stats(final_hifi_fasta, 'HiFi')
-        if final_ont_fasta:
-            self._build_index(final_ont_fasta, 'ONT')
-            self.ont_stats = self._generate_stats(final_ont_fasta, 'ONT')
-
-        # 更新为最终文件路径
-        self.hifi_fasta = final_hifi_fasta
-        self.ont_fasta = final_ont_fasta
-
-        # 分割 reads（默认总是执行，与 DEGAP.py 一致）
-        print("\n[5/5] Splitting reads file...")
-        if self.hifi_fasta and 'parts' not in external.get('hifi', {}):
-            self._split_reads(self.hifi_fasta, 'hifi')
-        if self.ont_fasta and 'parts' not in external.get('ont', {}):
-            self._split_reads(self.ont_fasta, 'ont')
+        for kind, label, parent in [('hifi', 'HiFi', final_hifi_fasta), ('ont', 'ONT', final_ont_fasta)]:
+            if not parent:
+                continue
+            stats_source = Path(external.get(kind, {}).get('parent_fasta', parent)).resolve()
+            stats = self._generate_stats(stats_source, label)
+            self.stats_sources[kind] = self._stats_source_binding(stats_source)
+            pool = Path(route(routing, parent, kind, self.output_dir, stats.get('SeedLength', 0)))
+            setattr(self, kind+'_stats', stats)
+            setattr(self, kind+'_fasta', pool)
+            self._build_index(pool, label)
+            if use_kmers(routing, pool) and pool.stat().st_size and 'parts' not in external.get(kind, {}):
+                self._split_reads(pool, kind)
 
         # 保存配置
         print("\nSaving preprocessing configuration...")
@@ -165,9 +219,10 @@ class ReadsPreprocessor:
             'ont_fasta': str(self.ont_fasta) if self.ont_fasta else None,
             'hifi_stats': self.hifi_stats,
             'ont_stats': self.ont_stats,
+            'stats_sources': self.stats_sources,
             'seed_length': self._get_unified_seed_length(),
-            'hifi_reads_part': str(self.output_dir / 'hifi_reads_part') if self.hifi_fasta else None,
-            'ont_reads_part': str(self.output_dir / 'ont_reads_part') if self.ont_fasta else None
+            'hifi_reads_part': str(self.output_dir / 'hifi_reads_part') if (self.output_dir/'hifi_reads_part').is_dir() else None,
+            'ont_reads_part': str(self.output_dir / 'ont_reads_part') if (self.output_dir/'ont_reads_part').is_dir() else None
         }
 
         print(f"\n{'='*60}")
@@ -177,64 +232,47 @@ class ReadsPreprocessor:
         return result
     
     def _build_index(self, fasta_file, label):
-        """
-        构建FASTA索引（包括 .fai 和 .idx 两种格式）
+        from ReadStore import FaiReadStore, open_store
+        with FaiReadStore(fasta_file, directory=self.processed_dir):
+            pass
+        if os.environ.get('DEGAP_LEGACY_INDEX_DB')=='1' or (self.output_dir/(label.lower()+'_reads.idx')).exists():
+            open_store(fasta_file, self.output_dir, label.lower()).close()
 
-        Args:
-            fasta_file: FASTA文件路径
-            label: 标签 ('HiFi' 或 'ONT')
-        """
-        # 1. 构建 samtools .fai 索引
-        fai_index_file = Path(str(fasta_file) + '.fai')
+    @staticmethod
+    def _stats_source_binding(path):
+        from FamilyTools import content_hash, _STAT_FINGERPRINT_MIN_BYTES
+        resolved = Path(path).resolve()
+        st = resolved.stat()
+        info = {
+            'path': str(resolved),
+            'size': st.st_size,
+            'mtime_ns': st.st_mtime_ns,
+            'ctime_ns': st.st_ctime_ns,
+        }
+        if os.environ.get('CGAT_STRICT_VERIFY') == '1' or st.st_size < _STAT_FINGERPRINT_MIN_BYTES:
+            info['sha256'] = content_hash(resolved)
+        return info
 
-        if fai_index_file.exists():
-            print(f"  ✓ {label} .fai index already exists: {fai_index_file}")
-        else:
-            print(f"  Building {label} .fai index with samtools faidx...")
+    @staticmethod
+    def _verify_stats_source(recorded, path):
+        from FamilyTools import content_hash
+        resolved = Path(path).resolve()
+        if not isinstance(recorded, dict) or str(resolved) != recorded.get('path') or not resolved.is_file():
+            return False
+        st = resolved.stat()
+        if st.st_size != recorded.get('size'):
+            return False
+        if 'sha256' in recorded:
+            return content_hash(resolved) == recorded['sha256']
+        return st.st_mtime_ns == recorded.get('mtime_ns') and st.st_ctime_ns == recorded.get('ctime_ns')
 
-            try:
-                cmd = ['samtools', 'faidx', str(fasta_file)]
-                subprocess.run(cmd, check=True, capture_output=True, text=True)
-                print(f"  ✓ .fai index created: {fai_index_file}")
-            except subprocess.CalledProcessError as e:
-                print(f"  ✗ Error building .fai index:")
-                print(f"    {e.stderr}")
-                sys.exit(1)
-            except FileNotFoundError:
-                print(f"  ✗ Error: samtools not found. Please install samtools:")
-                print(f"    conda install -c bioconda samtools")
-                sys.exit(1)
+    def _parent_stats_index_dir(self, fasta_file):
+        fasta = Path(fasta_file).absolute()
+        processed = self.processed_dir.absolute()
+        if fasta.parent == processed and not processed.is_symlink():
+            return processed
+        return self.output_dir.absolute()
 
-        # 2. 构建 BioPython .idx 索引（用于 DEGAP.py）
-        # 索引文件保存在主输出目录下，与 DEGAP.py 保持一致
-        if label == 'HiFi':
-            idx_file = self.output_dir / 'hifi_reads.idx'
-        else:  # ONT
-            idx_file = self.output_dir / 'ont_reads.idx'
-
-        if idx_file.exists() and idx_file.stat().st_size > 0:
-            try:
-                # 尝试加载已存在的索引
-                test_dict = SeqIO.index_db(str(idx_file))
-                if test_dict:
-                    print(f"  ✓ {label} .idx index already exists and is valid: {idx_file}")
-                    test_dict.close()
-                    return
-            except Exception as e:
-                print(f"  ⚠ Existing .idx index is invalid ({e}), rebuilding...")
-
-        print(f"  Building {label} .idx index with BioPython...")
-        try:
-            # 使用 SeqIO.index_db 创建索引
-            readsdict = SeqIO.index_db(str(idx_file), str(fasta_file), 'fasta')
-            readsdict.close()
-            from FamilyTools import drop_file_cache
-            drop_file_cache(fasta_file)
-            print(f"  ✓ .idx index created: {idx_file}")
-        except Exception as e:
-            print(f"  ✗ Error building .idx index: {e}")
-            sys.exit(1)
-    
     def _generate_stats(self, fasta_file, label):
         """
         生成reads统计信息
@@ -246,12 +284,18 @@ class ReadsPreprocessor:
         Returns:
             dict: 统计信息字典
         """
+        from ReadStore import fasta_stats, stats_match_parent
+
         stats_file = self.output_dir / f"{label}.reads.stat"
+        expected = fasta_stats(fasta_file, directory=self._parent_stats_index_dir(fasta_file))
         
-        # 检查是否已存在
+        # 检查是否已存在且与完整母库一致
         if stats_file.exists() and stats_file.stat().st_size > 0:
-            print(f"  ✓ {label} statistics file already exists: {stats_file}")
-            return self._read_stats_file(stats_file)
+            existing = self._read_stats_file(stats_file)
+            if stats_match_parent(existing, expected):
+                print(f"  ✓ {label} statistics file already exists: {stats_file}")
+                return existing
+            print(f"  ⚠ Existing {label} statistics file mismatches parent library; recomputing: {stats_file}")
         
         print(f"  Generating {label} statistics with seqkit stats...")
         
@@ -292,6 +336,9 @@ class ReadsPreprocessor:
                 'SeedLength': seed_len
             }
             
+            if not stats_match_parent(stats, expected):
+                raise ValueError(f"Computed {label} statistics mismatch full parent library")
+
             # 保存统计文件
             self._write_stats_file(stats_file, stats)
             
@@ -448,16 +495,11 @@ class ReadsPreprocessor:
             return self.ont_stats.get('SeedLength', 10000)
     
     def _split_reads(self, fasta_file, reads_type):
-        """
-        分割reads文件（用于k-mer过滤）
+        self.split_pool(self.output_dir, fasta_file, reads_type)
 
-        Args:
-            fasta_file: FASTA文件路径
-            reads_type: 'hifi' 或 'ont'
-        """
-        # 确定输出目录
-        split_dir = self.output_dir / f"{reads_type}_reads_part"
-
+    @staticmethod
+    def split_pool(output_dir, fasta_file, reads_type):
+        split_dir = Path(output_dir) / f"{reads_type}_reads_part"
         # 检查是否已存在分割文件
         if split_dir.exists() and list(split_dir.glob('*.fa*')):
             split_files = list(split_dir.glob('*.fa*'))
@@ -472,13 +514,18 @@ class ReadsPreprocessor:
         print(f"    Output: {split_dir}/")
 
         try:
-            with tempfile.TemporaryDirectory(dir=self.output_dir, prefix='.split-') as work:
+            with tempfile.TemporaryDirectory(dir=output_dir, prefix='.split-') as work:
                 chunks = Path(work) / 'chunks'
-                cmd = ['seqkit', 'split', str(fasta_file), '-O', str(chunks),
+                source = Path(work)/Path(fasta_file).name
+                source.symlink_to(Path(fasta_file).resolve(strict=True))
+                cmd = ['seqkit', 'split', str(source), '-O', str(chunks),
                        '--by-size', '100000', '--two-pass', '-w', '0']
                 subprocess.run(cmd, check=True, capture_output=True, text=True)
                 if not any(chunks.glob('*.fa*')):
                     raise ValueError(f'No {reads_type} FASTA parts produced')
+                if (Path(fasta_file).resolve().parent/'read-subtraction.json').is_file():
+                    from ReadSubtraction import parts_binding
+                    atomic_json(chunks/'subtraction-parts.json', parts_binding(fasta_file, chunks))
                 os.replace(chunks, split_dir)
 
             # 统计生成的文件数
@@ -499,9 +546,10 @@ class ReadsPreprocessor:
             'ont_fasta': str(self.ont_fasta.resolve()) if self.ont_fasta else None,
             'hifi_stats': self.hifi_stats,
             'ont_stats': self.ont_stats,
+            'stats_sources': self.stats_sources,
             'seed_length': self._get_unified_seed_length(),
-            'hifi_reads_part': str((self.output_dir / 'hifi_reads_part').resolve()) if self.hifi_fasta else None,
-            'ont_reads_part': str((self.output_dir / 'ont_reads_part').resolve()) if self.ont_fasta else None,
+            'hifi_reads_part': str((self.output_dir / 'hifi_reads_part').resolve()) if (self.output_dir/'hifi_reads_part').is_dir() else None,
+            'ont_reads_part': str((self.output_dir / 'ont_reads_part').resolve()) if (self.output_dir/'ont_reads_part').is_dir() else None,
             'output_dir': str(self.output_dir.resolve()),
             'processed_dir': str(self.processed_dir.resolve())
         }
@@ -537,6 +585,9 @@ Supported formats: .fa, .fasta, .fq, .fastq (with optional .gz compression)
     parser.add_argument('--ont', nargs='+', help='ONT reads file(s) (FASTA/FASTQ, .gz supported; multiple files supported)')
     parser.add_argument('--output', '-o', required=True, help='Output directory')
     ExternalReads.add_options(parser)
+    from GapFillDefaults import add_options
+    add_options(parser, parser, gapfill=True)
+    parser.add_argument("--genome", dest="baseline", help="Whole-genome baseline for subtraction")
 
     args = parser.parse_args()
 
@@ -546,7 +597,7 @@ Supported formats: .fa, .fasta, .fq, .fastq (with optional .gz compression)
         sys.exit(1)
 
     preprocessor = ReadsPreprocessor(args.output)
-    result = preprocessor.process(args.hifi, args.ont, **ExternalReads.options(args))
+    result = preprocessor.process(args.hifi, args.ont, routing=vars(args), **ExternalReads.options(args))
 
     print("\nPreprocessing result:")
     print(json.dumps(result, indent=2, default=str))

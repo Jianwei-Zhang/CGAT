@@ -242,7 +242,7 @@ def read_digest(path):
 
 
 @lru_cache(maxsize=256)
-def _memoized_sha256(path, size, mtime_ns, ino):
+def _memoized_sha256(path, size, mtime_ns, dev, ino, ctime_ns):
     return _read_hash(path)
 
 
@@ -251,7 +251,7 @@ def content_hash(path):
     resolved = Path(path).resolve()
     st = resolved.stat()
     if st.st_size >= _STAT_FINGERPRINT_MIN_BYTES:
-        return _memoized_sha256(str(resolved), st.st_size, st.st_mtime_ns, st.st_ino)
+        return _memoized_sha256(str(resolved), st.st_size, st.st_mtime_ns, st.st_dev, st.st_ino, st.st_ctime_ns)
     return _read_hash(str(resolved))
 
 

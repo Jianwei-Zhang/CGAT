@@ -23,11 +23,11 @@ import tempfile
 try:
     from project_minimap import project_policy
     from refinement_tools import TOOLS, ToolError, load_lock, source_location, validate_runtime, fingerprint
-    from refinement_presets import defaults as default_degap, degap_args
+    from refinement_presets import defaults as default_degap, degap_args, needs_degap_parts
 except ModuleNotFoundError:
     from .project_minimap import project_policy
     from .refinement_tools import TOOLS, ToolError, load_lock, source_location, validate_runtime, fingerprint
-    from .refinement_presets import defaults as default_degap, degap_args
+    from .refinement_presets import defaults as default_degap, degap_args, needs_degap_parts
 
 
 @dataclass(frozen=True)
@@ -219,7 +219,9 @@ def _fast_runtime_check(prefix: Path, tool: str, definition: dict) -> dict:
 
 def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir: Path, threads: int,
                     *, prefix: Path | None = None, runtime: dict | None = None, lock=None, jobs_dir: Path | None = None,
-                    shared_degap=None, bridge_pool=None, project_root: Path | None = None, degap_parameters: dict | None = None, tool_parameters: dict | None = None) -> Invocation:
+                    shared_degap=None, bridge_pool=None, project_root: Path | None = None, degap_parameters: dict | None = None,
+                    tool_parameters: dict | None = None, include_degap_parts: bool | None = None,
+                    read_subtraction: dict | None = None) -> Invocation:
     if "CGAT_RESOURCE_BROKER" in os.environ:
         raise ToolError("native invocation requires the attempt lease owner")
     prefix = Path(prefix or sys.prefix).resolve()
@@ -288,7 +290,21 @@ def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir:
         if overrides:
             effective_degap.update(overrides)
         recipe["extension_parameters"] = effective_degap
-        command.extend(degap_args(effective_degap))
+        if read_subtraction:
+            recipe["read_subtraction"] = {
+                kind: {
+                    "mode": info["mode"],
+                    "receipt_sha256": info["receipt_sha256"],
+                    "output_fasta": info["output_fasta"],
+                    "baseline_sha256": info["baseline_sha256"],
+                    "motif": info.get("motif"),
+                    "reused_from_step3": bool(info.get("reused_from_step3")),
+                }
+                for kind, info in sorted(read_subtraction.items())
+            }
+            command.extend(degap_args(effective_degap, read_subtraction_override="off"))
+        else:
+            command.extend(degap_args(effective_degap))
         if effective_degap.get("kmer_size") is not None:
             command.extend(("--kmer_size", str(effective_degap["kmer_size"])))
         if effective_degap.get("kmer_num") is not None:
@@ -303,10 +319,29 @@ def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir:
             if paths:
                 command += ["--" + kind, *paths]
         for kind, conversion in (shared_degap or {}).items():
-            fasta = Path(conversion['fasta'])
-            for key, path in [('fasta', fasta), ('parts', Path(conversion['parts'])), ('manifest', fasta.parent/'conversion.json')]:
+            sub_info = (read_subtraction or {}).get(kind)
+            if sub_info:
+                fasta = Path(sub_info["output_fasta"])
+                manifest = Path(sub_info["receipt_path"])
+                parts_dir = conversion.get("parts") if sub_info["mode"] != "auto" else None
+            else:
+                fasta = Path(conversion["fasta"])
+                manifest = Path(conversion.get("manifest") or (fasta.parent / "conversion.json"))
+                parts_dir = conversion.get("parts")
+            want_parts = False
+            if parts_dir:
+                if include_degap_parts is True:
+                    want_parts = True
+                elif include_degap_parts is False:
+                    want_parts = False
+                else:
+                    want_parts = needs_degap_parts(effective_degap, fasta if fasta.is_file() else None)
+            items = [("fasta", fasta), ("manifest", manifest)]
+            if want_parts:
+                items.insert(1, ("parts", Path(parts_dir)))
+            for key, path in items:
                 native_safe_path(path)
-                command.extend([f'--prepared-{kind}-{key}', str(path)])
+                command.extend([f"--prepared-{kind}-{key}", str(path)])
         outputs = ("03.gap_filling/gap_filling_results.json", "04.genome_integration/genome.filled.fasta")
         cwd = native_dir.parent
     elif tool == "quartet":
@@ -421,14 +456,18 @@ def _conversion_flight(cache_root, paths):
         os.close(fd)
 
 
-def prepare_native_reads(tool: str, groups: dict, cache_root: Path, *, shared_degap=False) -> dict:
+def prepare_native_reads(tool: str, groups: dict, cache_root: Path, *, shared_degap=False,
+                         include_degap_parts: bool = False) -> dict:
     try:
         from refinement_reads import prepare_fasta, prepare_degap_parts
     except ModuleNotFoundError:
         from .refinement_reads import prepare_fasta, prepare_degap_parts
     if "CGAT_RESOURCE_BROKER" in os.environ:
         raise ToolError("read conversion requires the attempt lease owner")
-    selection = select_reads(tool, groups)
+    if tool in {"teloclip", "telocomp"}:
+        selection = select_reads("quartet", groups)
+    else:
+        selection = select_reads(tool, groups)
     if tool == "degap" and not shared_degap:
         return {"original_selection": selection, "prepared": selection["selected"], "conversions": {}}
     prepared, conversions = {"hifi": [], "ont": []}, {}
@@ -436,9 +475,9 @@ def prepare_native_reads(tool: str, groups: dict, cache_root: Path, *, shared_de
         if paths:
             with _conversion_flight(cache_root, paths):
                 conversion = prepare_fasta(paths, cache_root)
-                if tool == 'degap':
-                    conversion['parts'] = str(prepare_degap_parts(conversion))
-            prepared[kind] = paths if tool == 'degap' else [conversion['fasta']]
+                if tool == "degap" and include_degap_parts:
+                    conversion["parts"] = str(prepare_degap_parts(conversion))
+            prepared[kind] = paths if tool == "degap" else [conversion["fasta"]]
             conversions[kind] = conversion
     return {"original_selection": selection, "prepared": prepared, "conversions": conversions}
 

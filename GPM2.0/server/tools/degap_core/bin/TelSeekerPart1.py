@@ -274,6 +274,9 @@ def classify_read_by_terminal_telomere(sequence: str, motif: str,
 
 
 def shard_name(path):
+    if isinstance(path, tuple):
+        kind, index, *_ = path
+        return f'{kind}-range-{index:08d}.fa'
     path = Path(path)
     # CGAT deliberately uses identical ordered chunk names for both technologies.
     parent = path.parent.name
@@ -284,7 +287,17 @@ def scan_shard(source, directory, motif, tel_n, tel_r, tel_mm):
     name = shard_name(source)
     total = left = right = both = 0
     with (directory / ('left_' + name)).open('w') as left_out, (directory / ('right_' + name)).open('w') as right_out:
-        for record in SeqIO.parse(source, 'fasta'):
+        if isinstance(source, tuple):
+            from ReadStore import identity, iter_fasta_range
+            from Bio.Seq import Seq
+            _, _, fasta, lo, hi, expected, stamp = source
+            if identity(os.stat(fasta)) != stamp:
+                raise ValueError('FASTA changed since range planning')
+            records = (SeqRecord(Seq(seq), id=key, name=key, description=desc)
+                       for key, desc, seq in iter_fasta_range(fasta, lo, hi))
+        else:
+            records = SeqIO.parse(source, 'fasta')
+        for record in records:
             total += 1
             width = tel_n * len(motif)
             if _cannot_pass(str(record.seq[:width]).upper(), str(record.seq[-width:]).upper(),
@@ -298,6 +311,8 @@ def scan_shard(source, directory, motif, tel_n, tel_r, tel_mm):
                 SeqIO.write(record, right_out, 'fasta')
                 right += 1
             both += int(result['left_pass'] and result['right_pass'])
+    if isinstance(source, tuple) and (identity(os.stat(fasta)) != stamp or total != expected):
+        raise ValueError('FASTA changed during logical scan')
     (directory / ('stats_' + name + '.txt')).write_text(f'total={total}\nleft={left}\nright={right}\nboth={both}\n')
 
 
@@ -458,7 +473,6 @@ class TeloReadsExtractor:
         
     def _find_split_files(self):
         """Find all split read files and categorize by platform"""
-        split_files = []
         self.hifi_files = []  # Store HiFi files separately
         self.ont_files = []   # Store ONT files separately
         
@@ -466,17 +480,25 @@ class TeloReadsExtractor:
         if os.path.exists(self.hifi_reads_part_dir):
             hifi_files = sorted(glob.glob(os.path.join(self.hifi_reads_part_dir, "*.fa*")))
             self.hifi_files = hifi_files
-            split_files.extend(hifi_files)
             print(f"[Part1-NEW] Found {len(hifi_files)} HiFi split files")
         
         # Check ONT reads_part
         if os.path.exists(self.ont_reads_part_dir):
             ont_files = sorted(glob.glob(os.path.join(self.ont_reads_part_dir, "*.fa*")))
             self.ont_files = ont_files
-            split_files.extend(ont_files)
             print(f"[Part1-NEW] Found {len(ont_files)} ONT split files")
         
-        return split_files
+        from ReadStore import working_fasta, identity, plan_fai_ranges
+        for kind in ('hifi', 'ont'):
+            files = getattr(self, kind+'_files')
+            if not files:
+                path = working_fasta(self.output_dir, kind)
+                if path.is_file():
+                    stamp = identity(path.stat())
+                    ranges = plan_fai_ranges(path, num_ranges=max(1, 4*int(self.threads)),
+                                             directory=self.output_dir)
+                    files.extend((kind, i, path, lo, hi, n, stamp) for i, lo, hi, n in ranges or [(0, 0, 0, 0)])
+        return self.hifi_files + self.ont_files
     
     def _process_split_files_parallel(self, split_files):
         """Process split files using GNU parallel"""
@@ -486,6 +508,14 @@ class TeloReadsExtractor:
         temp_dir = os.path.join(self.telo_reads_dir, "temp_parallel")
         os.makedirs(temp_dir, exist_ok=True)
 
+        if any(isinstance(p, tuple) for p in split_files):
+            from concurrent.futures import ProcessPoolExecutor
+            with ProcessPoolExecutor(max_workers=min(int(self.threads), len(split_files))) as pool:
+                futures = [pool.submit(scan_shard, p, Path(temp_dir), self.motif, self.tel_n,
+                                       self.tel_r, self.tel_mm) for p in split_files]
+                for future in futures:
+                    future.result()
+            return
         script = self._create_processing_script(temp_dir)
         file_list = Path(temp_dir) / 'file_list.txt'
         file_list.write_text(''.join(f'{p}\n' for p in split_files))

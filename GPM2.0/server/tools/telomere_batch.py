@@ -31,6 +31,7 @@ from telomere_commit import Transaction, identity, recover
 from telomere_path import Genome, write_assembly
 from telomere_recipes import execute
 from project_minimap import project_policy
+from refinement_presets import defaults as default_degap, effective as effective_degap
 from telomere_report import end_rows, table, write, overlay, extract_batch
 from telomere_tools import resolve as resolve_tool_runtime, _normalize_telomere_receipt
 from refinement_policy import canonical_utf8_json
@@ -295,6 +296,14 @@ def _can_reuse_published_batch(layout, request, lineage, seal, counts, state):
                 or recipe.get("target_ends") != counts["targets"]
             ):
                 return False
+            if tool == "degap":
+                current_degap = effective_degap(layout.root)
+                saved_degap = recipe.get("degap_presets")
+                if saved_degap is not None:
+                    if saved_degap != current_degap:
+                        return False
+                elif current_degap != default_degap(include_env=False):
+                    return False
         overview = layout.path("06_report/report.html")
         if not overview.is_file() or overview.stat().st_size <= 0:
             return False

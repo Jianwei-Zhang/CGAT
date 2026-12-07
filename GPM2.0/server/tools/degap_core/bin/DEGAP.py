@@ -26,7 +26,7 @@ from GapFillDefaults import add_options, resolve_defaults
 def generate_stats_with_seqkit(input_file, output_file):
 	try:
 		# 直接调用 seqkit（不检查是否安装，不做本地检测）
-		cmd = ['seqkit', 'stats', input_file, '-T']  # TSV 输出：file\tformat\ttype\tnum_seqs\tsum_len\tmin_len\tavg_len\tmax_len
+		cmd = ['seqkit', 'stats', str(input_file), '-T']  # TSV 输出：file\tformat\ttype\tnum_seqs\tsum_len\tmin_len\tavg_len\tmax_len
 		result = subprocess.run(cmd, capture_output=True, text=True, check=True)
 		lines = [l for l in result.stdout.strip().split('\n') if l.strip()]
 		if len(lines) < 2:
@@ -144,7 +144,9 @@ def usage():
 	print ("                                 GapFiller defaults: 10 attempts and 500000 bp; other modes unchanged")
 	print ("\nK-mer Filtering Options:")
 	print ("--kmer_filter / --no-kmer-filter        On by default in all modes; use --no-kmer-filter to disable")
-	print ("                                 Note: K-mer filtering can significantly speed up processing for large datasets")
+	print ("--kmer-mode auto|on|off --kmer-auto-max-gb N  auto: direct mapping below or at N GiB per library (40 by default)")
+	print ("--read-subtraction off|shadow|auto       Experimental whole-genome routing; default off, shadow audits only")
+	print ("                                 Use --genome or --tandem-baseline with the complete draft.")
 	print ("                                 If extension fails with this option, try --no-kmer-filter")
 	print ("--kmer_size | -ks num            K-mer size for filtering reads (default: 41, only used when --kmer_filter is enabled)")
 	print ("--kmer_num | -kn num             Number of k-mers to use for filtering (default: 20, only used when --kmer_filter is enabled)")
@@ -285,15 +287,22 @@ def getoptions():
 		print("Mode must be specified (gapfiller or ctglinker or telseeker or telseeker_ctg)")
 		sys.exit()
 
+	if getattr(args,'read_subtraction','off') != 'off' and any(v is not None for v in (args.filterDepthHifi,args.filterDepthOnt)):
+		parser.error('Use either whole-genome subtraction or legacy depth filtering, not both')
 	external = {}
 	for kind in ('hifi', 'ont'):
 		fasta = getattr(args, f'prepared_{kind}_fasta')
 		if fasta and getattr(args, 'filterDepth' + ('Hifi' if kind == 'hifi' else 'Ont')) is not None:
 			parser.error('Depth filtering cannot be combined with prepared ' + kind + ' input')
 		info = ExternalReads.validate(kind, getattr(args, kind), fasta, getattr(args, f'prepared_{kind}_parts'),
-		                              Path(args.out or '.'), getattr(args, f'prepared_{kind}_manifest'))
+		                              Path(args.out or '.'), getattr(args, f'prepared_{kind}_manifest'),
+		                              baseline=args.tandem_baseline or args.genome or args.ctgseq)
 		if info:
+			if info.get('parent_fasta') and info['path'] != info['parent_fasta'] and getattr(args,'read_subtraction','off') != 'off':
+				parser.error('Use --read-subtraction off to consume a pre-subtracted library; never profile a subset')
 			external[kind] = info
+			if getattr(args, 'read_subtraction', 'off') == 'auto':
+				info.pop('parts', None)  # parent shards cannot serve a residual pool
 			if not getattr(args, kind):
 				setattr(args, kind, [info['path']])
 
@@ -379,7 +388,7 @@ def getoptions():
 
 		return [args.mode, args.remove, args.thread or '20', reads_file, args.out,
 		        seqleft, seqright, args.flag, args.edge, args.filterDepthHifi, args.filterDepthOnt,
-		        args.MaximumExtensionLength, args.MaximumExtensionRound, data_type, ont_reads], kparameters, resume_params, external
+		        args.MaximumExtensionLength, args.MaximumExtensionRound, data_type, ont_reads], kparameters, resume_params, external, vars(args)
 	elif args.mode == "telseeker":
 		# Validate required parameters for telseeker
 		# Support both --genome (new) and --chr (deprecated)
@@ -433,7 +442,7 @@ def getoptions():
 		        genome_file, motif, work, args.edge, args.filterDepthHifi, args.filterDepthOnt,
 		        args.MaximumExtensionLength, args.MaximumExtensionRound, data_type, ont_reads,
 		        target_ends,
-		        {'tel_n': args.tel_n, 'tel_r': args.tel_r, 'tel_mm': args.tel_mm}], kparameters, resume_params, external
+		        {'tel_n': args.tel_n, 'tel_r': args.tel_r, 'tel_mm': args.tel_mm}], kparameters, resume_params, external, vars(args)
 
 	elif args.mode == "telseeker_ctg":
 		if not args.ctg:
@@ -472,7 +481,7 @@ def getoptions():
 		return [args.mode, args.remove, args.thread or '20', reads_file, args.out,
 		        args.ctg, motif, work, args.edge, args.filterDepthHifi, args.filterDepthOnt,
 		        args.MaximumExtensionLength, args.MaximumExtensionRound, data_type, ont_reads,
-		        {'tel_n': args.tel_n, 'tel_r': args.tel_r, 'tel_mm': args.tel_mm}, read_inputs], kparameters, resume_params, external
+		        {'tel_n': args.tel_n, 'tel_r': args.tel_r, 'tel_mm': args.tel_mm}, read_inputs], kparameters, resume_params, external, vars(args)
 
 	elif args.mode == "ctglinker":
 		# Check files required for ctglinker mode
@@ -488,13 +497,13 @@ def getoptions():
 
 		return [args.mode, args.remove, args.thread or '20', reads_file, args.out,
 		        seqfile, args.edge, args.filterDepthHifi, args.filterDepthOnt,
-		        args.MaximumExtensionLength, args.MaximumExtensionRound, data_type, ont_reads], kparameters, resume_params, external
+		        args.MaximumExtensionLength, args.MaximumExtensionRound, data_type, ont_reads], kparameters, resume_params, external, vars(args)
 
 	else:
 		print("You should use gapfiller or ctglinker or telseeker or telseeker_ctg!")
 		sys.exit()
 
-parameter, kparameters, resume_params, external = getoptions()
+parameter, kparameters, resume_params, external, routing = getoptions()
 
 #parameter: mode,remove,thread,reads,out,seqleft,seqright,flag,edge,filterDepthHifi,filterDepthOnt,MaximumExtensionLength,MaximumExtensionRound,data_type,ont_reads
 
@@ -723,471 +732,68 @@ else:
 	if data_type == 'mixed':
 		print(f"  ONT: {final_ont_fa}")
 
-# Update parameter list with final working files
-# For ONT-only mode, parameter[3] should contain ONT reads
-if data_type == 'ont':
-	parameter[3] = final_ont_fa if final_ont_fa else final_hifi_fa
-else:
-	parameter[3] = final_hifi_fa
+# Resolve each platform independently: stats belong to the parent, offsets and
+# rough-scan shards belong to the effective pool. Never rewrite a prepared alias.
+from GapFillDefaults import use_kmers
+from ReadStore import fasta_stats, open_store, read_stats_file, stats_match_parent
+from ReadSubtraction import route
+from AutoGapfillerPart1 import ReadsPreprocessor
 
-	if final_ont_fa and data_type == 'mixed':
-		if parameter[0] == "gapfiller":
-			parameter[14] = final_ont_fa
-		elif parameter[0] == "ctglinker":
-			parameter[12] = final_ont_fa
-		elif parameter[0] in ["telseeker", "telseeker_ctg"]:
-			parameter[14] = final_ont_fa
+routing['baseline'] = routing.get('tandem_baseline') or routing.get('genome') or routing.get('ctgseq')
+platforms = ('hifi', 'ont') if data_type == 'mixed' else (data_type,)
+parents = {'hifi': final_hifi_fa, 'ont': final_ont_fa or final_hifi_fa}
+stats, policy, handles, paths, effective = {}, {}, {}, {}, {}
+prepared_dir = Path(out).absolute() / 'processed_reads'
+for kind in platforms:
+    label = 'HiFi' if kind == 'hifi' else 'ONT'
+    parent = parents[kind]
+    stats_parent = external.get(kind, {}).get('parent_fasta', parent)
+    stat = Path(out)/(label+'.reads.stat')
+    stats_index_dir = (
+        prepared_dir
+        if Path(stats_parent).absolute().parent == prepared_dir and not prepared_dir.is_symlink()
+        else Path(out).absolute()
+    )
+    expected_stats = fasta_stats(stats_parent, directory=stats_index_dir)
+    loaded_stats = read_stats_file(stat) if stat.is_file() and stat.stat().st_size else None
+    if not stats_match_parent(loaded_stats, expected_stats):
+        generate_stats_with_seqkit(stats_parent, stat)
+        loaded_stats = read_stats_file(stat)
+        if not stats_match_parent(loaded_stats, expected_stats):
+            raise ValueError(f"Generated {label} statistics mismatch full parent library")
+    stats[kind] = loaded_stats
+    pool = str(route(routing, parent, kind, out, int(float(stats[kind]['SeedLength']))))
+    effective[kind] = pool
+    original_reads_info['working_'+kind] = pool
+    policy[kind] = bool(Path(pool).stat().st_size) and use_kmers(routing, pool)
+    idx = Path(out)/(kind+'_reads.idx')
+    if (external.get(kind, {}).get('parts') and parameter[0].startswith('telseeker') and not idx.exists()):
+        # Explicit legacy parts retain the SQLite path exposed to native callers.
+        SeqIO.index_db(str(idx), [pool], 'fasta').close()
+    handles[kind] = open_store(pool, out, kind, legacy_path=Path(out)/'reads.idx' if len(platforms)==1 else None)
+    paths[kind] = str(idx if idx.exists() else Path(out)/'reads.idx' if len(platforms)==1 and (Path(out)/'reads.idx').exists() else pool)
+    parts = Path(out)/(kind+'_reads_part')
+    if policy[kind] and Path(pool).stat().st_size and not any(parts.glob('*.fa*')):
+        old = Path(out)/'reads_part'
+        if len(platforms)==1 and any(old.glob('*.fa*')) and not parts.exists() and routing.get('read_subtraction','off')=='off':
+            parts.symlink_to(old.resolve())
+        else:
+            ReadsPreprocessor.split_pool(out, pool, kind)
 
-# ============================================================
-# STEP 3: Build Index, Calculate Stats, Split Reads
-# ============================================================
-# Use final working files (filtered or original preprocessed) for:
-# - Building reads index (.idx)
-# - Calculating statistics (.stat)
-# - Splitting reads (_part/)
-
-print ("\n=== Step 3: Build Index, Calculate Stats, Split Reads ===")
-print(f"Processing files: HiFi={final_hifi_fa}, ONT={final_ont_fa}")
-
-# For mixed mode, create separate indices for HiFi and ONT
+primary = platforms[0]
+kparameters[2] = policy[primary] if len(set(policy.values()))==1 else policy
+parameter[3] = effective[primary]
 if data_type == 'mixed':
-    # HiFi index
-    hifi_idx_path = out+"/hifi_reads.idx"
-    hifi_stats_path = out+"/HiFi.reads.stat"
-
-    # ONT index
-    ont_idx_path = out+"/ont_reads.idx"
-    ont_stats_path = out+"/ONT.reads.stat"
-
-    # Check HiFi index
-    rebuild_hifi_index = True
-    if os.path.exists(hifi_idx_path) and os.path.getsize(hifi_idx_path) > 0:
-        try:
-            print("Detected existing HiFi index file, attempting to load...")
-            hifi_readsdict = SeqIO.index_db(hifi_idx_path)
-            if hifi_readsdict:
-                print("HiFi index file loaded successfully, skipping HiFi index rebuild")
-                rebuild_hifi_index = False
-        except Exception as e:
-            print(f"Failed to load HiFi index file: {e}")
-            print("Will rebuild HiFi index")
-
-    if rebuild_hifi_index:
-        print("Building HiFi reads index file...")
-        print(f"Creating HiFi index for working file: {final_hifi_fa}")
-        hifi_readsdict = SeqIO.index_db(hifi_idx_path, final_hifi_fa, 'fasta')
-        from FamilyTools import drop_file_cache
-        drop_file_cache(final_hifi_fa)
-        print("HiFi index construction completed")
-
-    # Check ONT index
-    rebuild_ont_index = True
-    if final_ont_fa and os.path.exists(final_ont_fa):
-        if os.path.exists(ont_idx_path) and os.path.getsize(ont_idx_path) > 0:
-            try:
-                print("Detected existing ONT index file, attempting to load...")
-                ont_readsdict = SeqIO.index_db(ont_idx_path)
-                if ont_readsdict:
-                    print("ONT index file loaded successfully, skipping ONT index rebuild")
-                    rebuild_ont_index = False
-            except Exception as e:
-                print(f"Failed to load ONT index file: {e}")
-                print("Will rebuild ONT index")
-
-        if rebuild_ont_index:
-            print("Building ONT reads index file...")
-            print(f"Creating ONT index for working file: {final_ont_fa}")
-            ont_readsdict = SeqIO.index_db(ont_idx_path, final_ont_fa, 'fasta')
-            from FamilyTools import drop_file_cache
-            drop_file_cache(final_ont_fa)
-            print("ONT index construction completed")
-    else:
-        print("No ONT reads available for indexing")
-        ont_readsdict = None
-
-    # Use HiFi index as main readsdict for compatibility
-    readsdict = hifi_readsdict
-
-else:
-    # Single data type mode
-    # Determine file names and working file based on data_type
-    if data_type == 'ont':
-        idx_path = out+"/ont_reads.idx"
-        stats_path = out+"/ONT.reads.stat"
-        data_type_label = "ONT"
-        working_file = final_ont_fa  # For ONT-only, use ont file
-        print(f"ONT-only mode: using index {idx_path} and stats {stats_path}")
-    else:
-        idx_path = out+"/hifi_reads.idx"
-        stats_path = out+"/HiFi.reads.stat"
-        data_type_label = "HiFi"
-        working_file = final_hifi_fa  # For HiFi-only, use hifi file
-        print(f"HiFi-only mode: using index {idx_path} and stats {stats_path}")
-
-    old_idx_path = out+"/reads.idx"  # For backward compatibility
-
-    # Check if index file exists and is valid
-    rebuild_index = True
-
-    # First check new naming convention
-    if os.path.exists(idx_path) and os.path.getsize(idx_path) > 0:
-        try:
-            print(f"Detected existing {data_type_label} index file, attempting to load...")
-            readsdict = SeqIO.index_db(idx_path)
-            if readsdict:
-                print(f"{data_type_label} index file loaded successfully, skipping index rebuild")
-                rebuild_index = False
-        except Exception as e:
-            print(f"Failed to load {data_type_label} index file: {e}")
-            print(f"Will rebuild {data_type_label} index")
-
-    # Backward compatibility: check old naming convention
-    elif os.path.exists(old_idx_path) and os.path.getsize(old_idx_path) > 0:
-        try:
-            print("Detected existing old-format index file, attempting to migrate...")
-            readsdict = SeqIO.index_db(old_idx_path)
-            if readsdict:
-                print(f"Old index file loaded successfully, migrating to new naming convention ({data_type_label})")
-                # Copy to new location
-                import shutil
-                shutil.copy2(old_idx_path, idx_path)
-                print("Index file migrated to new naming convention")
-                rebuild_index = False
-        except Exception as e:
-            print(f"Failed to load old index file: {e}")
-            print(f"Will rebuild {data_type_label} index")
-
-    if rebuild_index:
-        print(f"Building {data_type_label} reads index file...")
-        file_format = 'fasta'
-        print(f"Using file format: {file_format} (preprocessed working file)")
-        print(f"Creating {data_type_label} index for working file: {working_file}")
-        readsdict = SeqIO.index_db(idx_path, working_file, file_format)
-        from FamilyTools import drop_file_cache
-        drop_file_cache(working_file)
-        print(f"{data_type_label} index construction completed")
-
-print ("BUILD DICT SUCCEED")
-# Store readsdict separately to avoid modifying parameter list length before selectRawReads call
-main_readsdict = readsdict
-
-# Store ONT readsdict for mixed mode (will be passed to GapFiller)
-main_ont_readsdict = None
-if data_type == 'mixed' and 'ont_readsdict' in locals():
-    main_ont_readsdict = ont_readsdict
-
-print("Splitting reads file")
-# Split reads by record count (100,000 records per file)
-
-if data_type == 'mixed':
-    # Mixed mode: separate directories for HiFi and ONT
-    hifi_reads_part_dir = out+"/hifi_reads_part"
-    ont_reads_part_dir = out+"/ont_reads_part"
-
-    # Create directories
-    if not os.path.exists(hifi_reads_part_dir):
-        os.makedirs(hifi_reads_part_dir)
-    if not os.path.exists(ont_reads_part_dir):
-        os.makedirs(ont_reads_part_dir)
-
-    # Check if HiFi directory exists and is not empty
-    if os.path.exists(hifi_reads_part_dir) and os.listdir(hifi_reads_part_dir):
-        hifi_split_files = glob.glob(f"{hifi_reads_part_dir}/*.fa*")
-        if hifi_split_files:
-            print(f"Found {len(hifi_split_files)} existing HiFi split files in {hifi_reads_part_dir}, skipping HiFi split")
-        else:
-            print(f"HiFi directory exists but no valid split files found, will perform splitting")
-            # Perform splitting
-            print("Splitting HiFi reads...")
-            print(f"Splitting HiFi working file: {final_hifi_fa}")
-            hifi_cmd = ["seqkit", "split", final_hifi_fa, "-O", hifi_reads_part_dir, "--force", "--by-size", "100000", "--two-pass", "-w", "0"]
-            try:
-                subprocess.run(hifi_cmd, check=True)
-                print(f"HiFi reads splitting completed")
-            except subprocess.CalledProcessError as e:
-                print(f"HiFi reads splitting failed: {e}")
-                sys.exit(1)
-    else:
-        print("Splitting HiFi reads...")
-        print(f"Splitting HiFi working file: {final_hifi_fa}")
-        hifi_cmd = ["seqkit", "split", final_hifi_fa, "-O", hifi_reads_part_dir, "--force", "--by-size", "100000", "--two-pass", "-w", "0"]
-        try:
-            subprocess.run(hifi_cmd, check=True)
-            print(f"HiFi reads splitting completed")
-        except subprocess.CalledProcessError as e:
-            print(f"HiFi reads splitting failed: {e}")
-            sys.exit(1)
-
-    # Check if ONT directory exists and is not empty
-    if final_ont_fa and os.path.exists(final_ont_fa):
-        if os.path.exists(ont_reads_part_dir) and os.listdir(ont_reads_part_dir):
-            ont_split_files = glob.glob(f"{ont_reads_part_dir}/*.fa*")
-            if ont_split_files:
-                print(f"Found {len(ont_split_files)} existing ONT split files in {ont_reads_part_dir}, skipping ONT split")
-            else:
-                print(f"ONT directory exists but no valid split files found, will perform splitting")
-                # Perform splitting
-                print("Splitting ONT reads...")
-                print(f"Splitting ONT working file: {final_ont_fa}")
-                ont_cmd = ["seqkit", "split", final_ont_fa, "-O", ont_reads_part_dir, "--force", "--by-size", "100000", "--two-pass", "-w", "0"]
-                try:
-                    subprocess.run(ont_cmd, check=True)
-                    print(f"ONT reads splitting completed")
-                except subprocess.CalledProcessError as e:
-                    print(f"ONT splitting failed: {e}")
-                    # Don't exit, ONT splitting failure shouldn't stop the process
-        else:
-            print("Splitting ONT reads...")
-            print(f"Splitting ONT working file: {final_ont_fa}")
-            ont_cmd = ["seqkit", "split", final_ont_fa, "-O", ont_reads_part_dir, "--force", "--by-size", "100000", "--two-pass", "-w", "0"]
-            try:
-                subprocess.run(ont_cmd, check=True)
-                print(f"ONT reads splitting completed")
-            except subprocess.CalledProcessError as e:
-                print(f"ONT splitting failed: {e}")
-                # Don't exit, ONT splitting failure shouldn't stop the process
-    else:
-        print("No ONT reads available for splitting")
-
-    # Set reads_part_dir to HiFi directory for compatibility with existing code
-    reads_part_dir = hifi_reads_part_dir
-
-else:
-    # Single data type mode
-    # Determine directory name based on data_type
-    if data_type == 'ont':
-        reads_part_dir = out+"/ont_reads_part"  # ONT-only uses ont_reads_part
-        data_type_label = "ONT"
-        print(f"ONT-only mode: using directory {reads_part_dir}")
-    else:
-        reads_part_dir = out+"/hifi_reads_part"  # HiFi-only uses hifi_reads_part
-        data_type_label = "HiFi"
-        print(f"HiFi-only mode: using directory {reads_part_dir}")
-
-    old_reads_part_dir = out+"/reads_part"  # For backward compatibility
-
-    # Check for existing split files in new location
-    if os.path.exists(reads_part_dir):
-        split_files = glob.glob(f"{reads_part_dir}/*.fa*")
-        if split_files:
-            print(f"Found {len(split_files)} existing {data_type_label} split files in {reads_part_dir}, skipping split step")
-            need_splitting = False
-        else:
-            need_splitting = True
-    # Backward compatibility: check old location
-    elif os.path.exists(old_reads_part_dir):
-        old_split_files = glob.glob(f"{old_reads_part_dir}/*.fa*")
-        if old_split_files:
-            print(f"Found {len(old_split_files)} existing split files in old location, migrating to new naming...")
-            # Create new directory and move files
-            os.makedirs(reads_part_dir, exist_ok=True)
-            import shutil
-            for old_file in old_split_files:
-                new_file = os.path.join(reads_part_dir, os.path.basename(old_file))
-                shutil.copy2(old_file, new_file)
-            print("Migration completed, skipping split step")
-            need_splitting = False
-        else:
-            need_splitting = True
-    else:
-        # Neither directory exists
-        os.makedirs(reads_part_dir)
-        need_splitting = True
-
-    if need_splitting:
-        print(f"No {data_type_label} split files found, performing {data_type_label} reads splitting...")
-        print(f"Splitting {data_type_label} working file: {working_file}")
-        cmd = ["seqkit", "split", working_file, "-O", reads_part_dir, "--force", "--by-size", "100000", "--two-pass", "-w", "0"]
-        try:
-            subprocess.run(cmd, check=True)
-            print(f"{data_type_label} reads splitting completed")
-        except subprocess.CalledProcessError as e:
-            print(f"{data_type_label} reads splitting failed: {e}")
-            sys.exit(1)
-
-# Calculate read length statistics
-# Initialize seed lengths
-hifiseedlen = None
-ontseedlen = None
-
-if data_type == 'mixed':
-    # For mixed mode, read both HiFi and ONT statistics
-    hifi_pwd = hifi_stats_path
-    ont_pwd = ont_stats_path
-
-    # Read HiFi statistics
-    if os.path.exists(hifi_pwd) and os.path.getsize(hifi_pwd) > 0:
-        try:
-            print(f"Reading HiFi statistics file: {hifi_pwd}")
-            with open(hifi_pwd, 'r') as file1:
-                for i in file1:
-                    i1 = i.rstrip().split("\t")
-                    if i1[0] == "MaxLength":
-                        lenmax = int(i1[1])
-                        print(f"  HiFi MaxLength: {lenmax}")
-                    elif i1[0] == "SeedLength":
-                        hifiseedlen = int(float(i1[1]))
-                        print(f"  HiFi SeedLength: {hifiseedlen}")
-                    elif i1[0] == "Number":
-                        reads_count = int(i1[1])
-                        print(f"  HiFi Number: {reads_count}")
-                    elif i1[0] == "TolalLenth" or i1[0] == "TotalLength":
-                        total_length = int(i1[1])
-                        print(f"  HiFi TotalLength: {total_length}")
-        except Exception as e:
-            print(f"Error reading HiFi statistics: {e}")
-
-    # Read ONT statistics
-    if os.path.exists(ont_pwd) and os.path.getsize(ont_pwd) > 0:
-        try:
-            print(f"Reading ONT statistics file: {ont_pwd}")
-            with open(ont_pwd, 'r') as file1:
-                for i in file1:
-                    i1 = i.rstrip().split("\t")
-                    if i1[0] == "SeedLength":
-                        ontseedlen = int(float(i1[1]))
-                        print(f"  ONT SeedLength: {ontseedlen}")
-        except Exception as e:
-            print(f"Error reading ONT statistics: {e}")
-
-    # Set primary seedlen for compatibility (use HiFi)
-    seedlen = hifiseedlen
-    pwd1 = hifi_pwd
-else:
-    # Single data type mode
-    pwd1 = stats_path
-
-if data_type != 'mixed' and os.path.exists(pwd1) and os.path.getsize(pwd1) > 0:
-    # Read existing statistics file for single mode
-    try:
-        print(f"Detected existing statistics file, attempting to load: {pwd1}")
-        file1 = open(pwd1, 'r')
-        mean_length = None
-        reads_count = None
-        total_length = None
-        lenmax = None
-        seedlen = None
-
-        print("Reading statistics file content:")
-        for i in file1:
-            i1 = i.rstrip().split("\t")
-            print(f"  Line: {i.rstrip()} -> Split: {i1}")
-            if i1[0] == "MaxLength":
-                lenmax = int(i1[1])
-                print(f"  Found MaxLength: {lenmax}")
-            elif i1[0] == "SeedLength":
-                seedlen = int(float(i1[1]))
-                print(f"  Found SeedLength: {seedlen}")
-                # Set appropriate seed length for single mode
-                if data_type == 'hifi':
-                    hifiseedlen = seedlen
-                elif data_type == 'ont':
-                    ontseedlen = seedlen
-            elif i1[0] == "Number":
-                reads_count = int(i1[1])
-                print(f"  Found Number: {reads_count}")
-            elif i1[0] == "TolalLenth" or i1[0] == "TotalLength":  # Compatible with both spellings
-                total_length = int(i1[1])
-                print(f"  Found TotalLength: {total_length}")
-        file1.close()
-
-        # Verify if all necessary information was obtained
-        print(f"Statistics parsing results: lenmax={lenmax}, seedlen={seedlen}, reads_count={reads_count}, total_length={total_length}")
-        if lenmax is not None and seedlen is not None and reads_count is not None and total_length is not None:
-            mean_length = total_length / reads_count
-            print(f"Statistics file loaded successfully: average read length {mean_length:.2f} bp, maximum read length {lenmax} bp, seed length {seedlen} bp")
-        else:
-            print("Statistics file format incorrect or missing key information, will recalculate")
-            print(f"Missing values: lenmax={lenmax is None}, seedlen={seedlen is None}, reads_count={reads_count is None}, total_length={total_length is None}")
-            mean_length = None  # Trigger recalculation
-    except Exception as e:
-        print(f"Failed to read statistics file: {e}")
-        mean_length = None  # Trigger recalculation
-else:
-    mean_length = None  # Trigger recalculation
-
-# If no valid statistics information, recalculate
-if mean_length is None:
-    if data_type == 'mixed':
-        # Check if HiFi statistics file already exists and is valid
-        if os.path.exists(hifi_stats_path) and os.path.getsize(hifi_stats_path) > 0:
-            print(f"HiFi statistics file already exists: {hifi_stats_path}, skipping HiFi statistics generation")
-            # Read existing HiFi statistics to get necessary values
-            try:
-                with open(hifi_stats_path, 'r') as f:
-                    for line in f:
-                        line_parts = line.rstrip().split('\t')
-                        if line_parts[0] == "MaxLength":
-                            lenmax = int(line_parts[1])
-                        elif line_parts[0] == "SeedLength":
-                            seedlen = int(float(line_parts[1]))
-                        elif line_parts[0] == "Number":
-                            reads_count = int(line_parts[1])
-                        elif line_parts[0] == "TolalLenth" or line_parts[0] == "TotalLength":
-                            total_length = int(line_parts[1])
-                if reads_count and total_length:
-                    mean_length = total_length / reads_count
-                    print(f"Loaded HiFi statistics: average read length {mean_length:.2f} bp, maximum read length {lenmax} bp, seed length {seedlen} bp")
-            except Exception as e:
-                print(f"Error reading existing HiFi statistics file: {e}")
-                print("Will regenerate HiFi statistics...")
-                # Fall through to regenerate statistics
-        else:
-            # Generate HiFi statistics using seqkit (remove Python fallback)
-            print("Creating HiFi read length statistics file using seqkit...")
-            n, total_length, lenmax, mean_length, seedlen = generate_stats_with_seqkit(final_hifi_fa, hifi_stats_path)
-            print(f"HiFi statistics complete using seqkit: average read length {mean_length:.2f} bp, maximum read length {lenmax} bp")
-
-        # Check if ONT statistics file already exists and is valid
-        if ont_readsdict is not None:
-            if os.path.exists(ont_stats_path) and os.path.getsize(ont_stats_path) > 0:
-                print(f"ONT statistics file already exists: {ont_stats_path}, skipping ONT statistics generation")
-            else:
-                print("Creating ONT read length statistics file using seqkit...")
-                ont_n, ont_total_length, ont_lenmax, ont_mean_length, ont_seedlen = generate_stats_with_seqkit(final_ont_fa, ont_stats_path)
-                if external:
-                    ontseedlen = ont_seedlen
-                print(f"ONT statistics complete using seqkit: average read length {ont_mean_length:.2f} bp, maximum read length {ont_lenmax} bp")
-        else:
-            print("No ONT reads available for statistics generation")
-
-    else:
-        # Single data type mode using seqkit (remove Python fallback)
-        print("Creating read length statistics file using seqkit...")
-        n, total_length, lenmax, mean_length, seedlen = generate_stats_with_seqkit(working_file, pwd1)
-        print(f"Statistics complete using seqkit: average read length {mean_length:.2f} bp, maximum read length {lenmax} bp")
-
-# kmer_length parameter has been removed, using optimized k-mer extraction strategy
-print(f"Average read length: {mean_length:.2f} bp")
-print(f"Using optimized k-mer extraction strategy with multiplier=3, range_multiplier=10")
-
-print(f"Final values before parameter processing:")
-print(f"  lenmax: {lenmax}")
-print(f"  seedlen: {seedlen}")
-print(f"  seedlen type: {type(seedlen)}")
-
-if seedlen is None:
-    print("ERROR: seedlen is None! This will cause issues in GapFiller.")
-    print("Checking if HiFi.reads.stat file exists and has correct format...")
-    stats_file = out + "/HiFi.reads.stat"
-    if os.path.exists(stats_file):
-        print(f"HiFi.reads.stat file exists: {stats_file}")
-        with open(stats_file, 'r') as f:
-            content = f.read()
-            print(f"File content:\n{content}")
-    else:
-        print(f"HiFi.reads.stat file does not exist: {stats_file}")
-else:
-    print(f"seedlen is properly set: {seedlen}")
-# Append readsDict to parameter list
-# Note: Depth filtering was already performed earlier if enabled
-# The main_readsdict was built using the filtered reads (if filtering was enabled)
-if parameter[0] in ["telseeker", "telseeker_ctg"]:
-	# TelSeeker workers open their primary index by path.
-	parameter.append(out + ("/ont_reads.idx" if data_type == 'ont' else "/hifi_reads.idx"))
-else:
-	# For other modes, pass the readsdict object
-	parameter.append(main_readsdict)
+    parameter[12 if parameter[0]=='ctglinker' else 14] = effective['ont']
+main_readsdict = handles[primary]
+main_ont_readsdict = handles.get('ont') if data_type=='mixed' else None
+main_stats = stats[primary]
+lenmax = int(main_stats['MaxLength'])
+mean_length = int(main_stats.get('TolalLenth', main_stats.get('TotalLength'))) / int(main_stats['Number'])
+seedlen = int(float(main_stats['SeedLength']))
+hifiseedlen = int(float(stats['hifi']['SeedLength'])) if 'hifi' in stats else None
+ontseedlen = int(float(stats['ont']['SeedLength'])) if 'ont' in stats else None
+parameter.append(paths[primary] if parameter[0].startswith('telseeker') else main_readsdict)
 
 # Ensure maximum read length and seed lengths are added to parameter list
 parameter.append(lenmax)  # Add maxReadsLen
@@ -1224,20 +830,7 @@ parameter.append(original_reads_info)
 
 # Add ONT readsDict for mixed mode
 # For telseeker, pass ONT index path string (if available) instead of object
-if parameter[0] in ["telseeker", "telseeker_ctg"]:
-	# Explicitly check for mixed mode and use the ont_reads.idx path
-	if data_type == 'mixed' and main_ont_readsdict is not None:
-		ont_index_path = out + "/ont_reads.idx"
-		if os.path.exists(ont_index_path):
-			parameter.append(ont_index_path)
-			print(f"Added ONT readsDict index path to parameters: {ont_index_path}")
-		else:
-			print(f"Warning: ONT index file not found: {ont_index_path}")
-			parameter.append(None)
-	else:
-		parameter.append(None)
-else:
-	parameter.append(main_ont_readsdict)
+parameter.append(paths.get('ont') if data_type=='mixed' and parameter[0].startswith('telseeker') else main_ont_readsdict)
 
 print("Calculating average and maximum read lengths...")
 print(f"Average read length: {mean_length:.2f}, maximum read length: {lenmax}")

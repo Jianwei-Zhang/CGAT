@@ -54,12 +54,14 @@ class StandaloneTests(unittest.TestCase):
                 self.assertTrue((out/'summary.tsv').is_file()); self.assertFalse(self.cache.exists())
 
     def test_q3_after_requires_actual_genome_and_uses_exact_terminal_rule(self):
-        prepared = {'prepared': {'hifi':['/raw.fq']}, 'conversions': {'hifi':{'fasta':'/cache/reads.fa','parts':'/cache/parts'}}}
+        prepared = {'prepared': {'hifi':['/raw.fq']}, 'conversions': {'hifi':{'fasta':'/cache/reads.fa'}}}
         def native(cmd, **kw):
             self.assertEqual(cmd[cmd.index('--motif')+1], 'TTTAGGG')
             self.assertEqual((self.out/'target_ends.txt').read_text(), 'chr.R\n')
-            for option in ('--prepared-hifi-parts', '--prepared-hifi-manifest', '--prepared-hifi-fasta', '--kmer_filter'):
+            for option in ('--prepared-hifi-manifest', '--prepared-hifi-fasta', '--kmer-mode'):
                 self.assertIn(option, cmd)
+            self.assertNotIn('--prepared-hifi-parts', cmd)
+            self.assertEqual(cmd[cmd.index('--kmer-mode')+1], 'auto')
             self.assertEqual(cmd[cmd.index('--MaximumExtensionLength')+1], '500000')
             self.assertEqual(cmd[cmd.index('--MaximumExtensionRound')+1], '10')
             part3=self.out/'native/part3.integration.results'; part3.mkdir(parents=True)
@@ -70,6 +72,7 @@ class StandaloneTests(unittest.TestCase):
         with patch.object(telo, 'prepare_native_reads', return_value=prepared) as prep, patch.object(telo.subprocess, 'run', native):
             result = telo.evaluate_locked(self.root, self.out, self.cache, self.groups, threads=16)
         self.assertTrue(prep.call_args.kwargs['shared_degap'])
+        self.assertFalse(prep.call_args.kwargs.get('include_degap_parts', False))
         self.assertEqual(result['motif_counts'], {'TTTAGGG':1})
         self.assertEqual((result['before_present'],result['after_present'],result['gain']), (1,2,1))
         self.assertEqual(result['ends']['chr.R']['after']['max_telomere_bp'], 35)

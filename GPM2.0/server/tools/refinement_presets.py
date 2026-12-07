@@ -1,6 +1,7 @@
 """Local editable refinement settings, separate from the authenticated tool lock."""
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 from stat import S_ISREG
@@ -15,6 +16,12 @@ except ModuleNotFoundError:
 FILENAME = 'gapfill.toml'
 TEMPLATE = Path(__file__).with_name('gapfill.default.toml')
 LIMITS = {'max_extension_rounds': '--MaximumExtensionRound', 'max_extension_bp': '--MaximumExtensionLength'}
+KMER_MODES = ('auto', 'on', 'off')
+READ_SUBTRACTION_MODES = ('off', 'shadow', 'auto')
+ALL_KEYS = set(LIMITS) | {'kmer_filter', 'kmer_mode', 'kmer_auto_max_gb', 'read_subtraction'}
+ENV_KMER_MODE = 'CGAT_DEGAP_KMER_MODE'
+ENV_KMER_AUTO_MAX_GB = 'CGAT_DEGAP_KMER_AUTO_MAX_GB'
+ENV_READ_SUBTRACTION = 'CGAT_DEGAP_READ_SUBTRACTION'
 
 
 def regular_bytes(path):
@@ -31,28 +38,82 @@ def regular_bytes(path):
     return data
 
 
+def _validate_nonnegative_gb(value, name):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ValueError(f'{name} must be a nonnegative finite number')
+    return float(value)
+
+
 def parse(data, path):
     try:
         config = tomllib.loads(data.decode('utf-8'))
         values = config.get('degap', {})
-        if set(config) - {'degap'} or not isinstance(values, dict) or set(values) - (set(LIMITS) | {'kmer_filter'}):
+        if set(config) - {'degap'} or not isinstance(values, dict) or set(values) - ALL_KEYS:
             raise ValueError('unknown section or DEGAP setting')
+        parsed = {}
         for name, value in values.items():
             if name == 'kmer_filter':
                 if type(value) is not bool:
                     raise ValueError(f'{name} must be true or false')
+                parsed[name] = value
+            elif name == 'kmer_mode':
+                if not isinstance(value, str) or value not in KMER_MODES:
+                    raise ValueError(f'{name} must be one of {", ".join(KMER_MODES)}')
+                parsed[name] = value
+            elif name == 'kmer_auto_max_gb':
+                parsed[name] = _validate_nonnegative_gb(value, name)
+            elif name == 'read_subtraction':
+                if not isinstance(value, str) or value not in READ_SUBTRACTION_MODES:
+                    raise ValueError(f'{name} must be one of {", ".join(READ_SUBTRACTION_MODES)}')
+                parsed[name] = value
             elif value != 'unlimited' and (type(value) is not int or value < 1):
                 raise ValueError(f'{name} must be a positive integer or "unlimited"')
-        return values
+            else:
+                parsed[name] = value
+        return parsed
     except (ValueError, UnicodeError) as error:
         raise ValueError(f'{path}: {error}') from error
 
 
-def defaults():
+def apply_env_overrides(values):
+    result = dict(values)
+    raw_kmer = os.environ.get(ENV_KMER_MODE)
+    if raw_kmer is not None and raw_kmer.strip():
+        mode = raw_kmer.strip().lower()
+        if mode not in KMER_MODES:
+            raise ValueError(f'{ENV_KMER_MODE}: must be one of {", ".join(KMER_MODES)}')
+        result['kmer_mode'] = mode
+        result['kmer_filter'] = mode != 'off'
+    raw_max_gb = os.environ.get(ENV_KMER_AUTO_MAX_GB)
+    if raw_max_gb is not None and raw_max_gb.strip():
+        try:
+            parsed_gb = float(raw_max_gb.strip())
+        except ValueError as exc:
+            raise ValueError(f'{ENV_KMER_AUTO_MAX_GB}: invalid float') from exc
+        result['kmer_auto_max_gb'] = _validate_nonnegative_gb(parsed_gb, ENV_KMER_AUTO_MAX_GB)
+    raw_sub = os.environ.get(ENV_READ_SUBTRACTION)
+    if raw_sub is not None and raw_sub.strip():
+        sub = raw_sub.strip().lower()
+        if sub not in READ_SUBTRACTION_MODES:
+            raise ValueError(f'{ENV_READ_SUBTRACTION}: must be one of {", ".join(READ_SUBTRACTION_MODES)}')
+        result['read_subtraction'] = sub
+    return result
+
+
+def _merge(base, override):
+    merged = {**base, **override}
+    if 'kmer_filter' in override and 'kmer_mode' not in override and override['kmer_filter'] is False:
+        merged['kmer_mode'] = 'off'
+    elif 'kmer_mode' in override and 'kmer_filter' not in override:
+        merged['kmer_filter'] = override['kmer_mode'] != 'off'
+    return apply_env_overrides(merged)
+
+
+def defaults(*, include_env: bool = True):
     values = parse(TEMPLATE.read_bytes(), TEMPLATE)
-    if set(values) != set(LIMITS) | {'kmer_filter'}:
+    if set(values) != ALL_KEYS:
         raise ValueError(f'{TEMPLATE}: missing a packaged DEGAP default')
-    return values
+    return apply_env_overrides(values) if include_env else values
 
 
 def workspace_file(layout):
@@ -62,7 +123,8 @@ def workspace_file(layout):
 def effective(root):
     path = workspace_file(WorkspaceLayout.detect(root))
     data = regular_bytes(path)
-    return {**defaults(), **(parse(data, path) if data is not None else {})}
+    base = defaults(include_env=False)
+    return _merge(base, parse(data, path) if data is not None else {})
 
 
 def sync_workspace(root):
@@ -81,7 +143,7 @@ def sync_workspace(root):
     data = regular_bytes(path)
     if data is None:
         data = TEMPLATE.read_bytes()
-    final = {**defaults(), **parse(data, path)}
+    final = _merge(defaults(include_env=False), parse(data, path))
     copy = workspace_file(layout)
     if regular_bytes(copy) != data:
         # Same-dir atomic replacement; later runs never alter the stored recipe.
@@ -97,9 +159,37 @@ def sync_workspace(root):
     return final
 
 
-def degap_args(values):
+def needs_degap_parts(values, pool_path=None) -> bool:
+    """Return True only when physical 100k-record shards are genuinely needed."""
+    mode = values.get('kmer_mode')
+    if mode == 'off' or (mode is None and values.get('kmer_filter') is False):
+        return False
+    if mode == 'auto':
+        if pool_path is None:
+            return False
+        path = Path(pool_path)
+        if not path.is_file():
+            return False
+        threshold = float(values.get('kmer_auto_max_gb', 40.0)) * (2 ** 30)
+        return path.stat().st_size > threshold
+    return True
+
+
+def degap_args(values, *, read_subtraction_override: str | None = None):
     args = []
     for name, flag in LIMITS.items():
         args.extend((flag, str(values[name])))
-    args.append('--kmer_filter' if values['kmer_filter'] else '--no-kmer-filter')
+    mode = values.get('kmer_mode')
+    if mode in KMER_MODES:
+        if mode == 'off':
+            args.append('--no-kmer-filter')
+        else:
+            args.extend(('--kmer-mode', mode))
+            if mode == 'auto' and 'kmer_auto_max_gb' in values:
+                args.extend(('--kmer-auto-max-gb', str(values['kmer_auto_max_gb'])))
+    else:
+        args.append('--kmer_filter' if values.get('kmer_filter', True) else '--no-kmer-filter')
+    sub_mode = read_subtraction_override if read_subtraction_override is not None else values.get('read_subtraction')
+    if sub_mode in READ_SUBTRACTION_MODES and (read_subtraction_override is not None or sub_mode != 'off'):
+        args.extend(('--read-subtraction', sub_mode))
     return args

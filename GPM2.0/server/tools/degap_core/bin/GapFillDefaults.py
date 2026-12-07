@@ -1,5 +1,7 @@
 """Shared public options for the single-gap and whole-genome gap-filling CLIs."""
 import argparse
+import math
+from pathlib import Path
 
 ROUNDS = 'MaximumExtensionRound'
 LENGTH = 'MaximumExtensionLength'
@@ -19,6 +21,35 @@ def extension_limit(value):
     return number
 
 
+def nonnegative_size(value):
+    n = float(value)
+    if not math.isfinite(n) or n < 0:
+        raise argparse.ArgumentTypeError('expected a nonnegative finite size in GiB')
+    return n
+
+
+def add_kmer_mode(parser, switches):
+    switches.add_argument('--kmer-mode', choices=('auto', 'on', 'off'), default=argparse.SUPPRESS,
+                          help='auto uses direct mapping for pools up to --kmer-auto-max-gb; default: on')
+    parser.add_argument('--kmer-auto-max-gb', type=nonnegative_size, default=argparse.SUPPRESS,
+                        help='per-platform direct mapping threshold in GiB (default: 40)')
+
+
+def use_kmers(options, path):
+    mode = options.get('kmer_mode')
+    if mode == 'auto':
+        return Path(path).stat().st_size > options.get('kmer_auto_max_gb', 40.) * 2**30
+    return mode == 'on' if mode else options.get('kmer_filter', True)
+
+
+def enabled(policy, platform):
+    return policy[platform] if isinstance(policy, dict) else policy
+
+
+ROUTING_KEYS = ('kmer_mode', 'kmer_auto_max_gb', 'read_subtraction', 'read_subtraction_motif',
+                'read_subtraction_min_gap_dist_hifi', 'read_subtraction_min_gap_dist_ont')
+
+
 def add_options(limits, filtering, *, gapfill=None):
     """gapfill=None defers defaults until DEGAP.py has resolved its mode."""
     filtering.add_argument('--bridge-contigs', metavar='FASTA', default=argparse.SUPPRESS,
@@ -30,6 +61,12 @@ def add_options(limits, filtering, *, gapfill=None):
                         default=argparse.SUPPRESS,
                         help='Shared cumulative extension budget in bp; last completed attempt may cross it (GapFiller default: 500000)')
     switches = filtering.add_mutually_exclusive_group()
+    add_kmer_mode(filtering, switches)
+    filtering.add_argument('--read-subtraction', choices=('off', 'shadow', 'auto'), default=argparse.SUPPRESS,
+                          help='Experimental interior-read routing; default off. Shadow only records decisions.')
+    filtering.add_argument('--read-subtraction-motif', default=argparse.SUPPRESS)
+    for kind in ('hifi', 'ont'):
+        filtering.add_argument('--read-subtraction-min-gap-dist-' + kind, type=int, default=argparse.SUPPRESS)
     switches.add_argument('--kmer_filter', action='store_true', default=argparse.SUPPRESS,
                           help='Filter candidate reads by k-mers (on by default in all modes)')
     switches.add_argument('--no-kmer-filter', dest='kmer_filter', action='store_false', default=argparse.SUPPRESS,
@@ -55,6 +92,9 @@ def format_options(params):
         if key in params:
             value = params[key]
             options.append(('--' + key, 'unlimited' if value is None else str(value)))
-    if 'kmer_filter' in params:
+    for key in ROUTING_KEYS:
+        if key in params:
+            options.append(('--'+key.replace('_','-'), str(params[key])))
+    if 'kmer_filter' in params and 'kmer_mode' not in params:
         options.append(('--kmer_filter' if params['kmer_filter'] else '--no-kmer-filter',))
     return options

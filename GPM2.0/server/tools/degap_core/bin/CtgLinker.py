@@ -88,6 +88,7 @@ class CtgLinker(object):
 			self.ont_readsDict = None
 		else:
 			raise ValueError(f"Unsupported parameter list length for CtgLinker: {len(parameterlist)}. Expected 12, 15, 16, 19, or 21+ parameters.")
+		self.reads_info = dict(self.original_reads_info or {})
 		# Unpack kparameters - contains kmer_size, kmer_num, and kmer_filter
 		if len(kparameters) == 3:
 			# Standard format: [kmer_size, kmer_num, kmer_filter]
@@ -895,12 +896,11 @@ class CtgLinker(object):
 		print(f"  Data type: {self.data_type}")
 
 		# List of items to link from --out/ directory
-		items_to_link = []
+		items_to_link = ['processed_reads', 'read-subtraction']
 
 		# Add HiFi-related files
 		if self.data_type in ['hifi', 'mixed']:
 			items_to_link.extend([
-				'processed_reads',
 				'HiFi.reads.stat',
 				'hifi_reads.idx',
 				'hifi_reads_part'

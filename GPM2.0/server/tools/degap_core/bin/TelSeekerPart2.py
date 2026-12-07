@@ -116,6 +116,9 @@ def parse_arguments():
     )
 
     kmer_switch = parser.add_mutually_exclusive_group()
+    from GapFillDefaults import add_kmer_mode
+    add_kmer_mode(parser, kmer_switch)
+    parser.add_argument('--direct-platform', choices=('hifi','ont'), help=argparse.SUPPRESS)
     kmer_switch.add_argument(
         '--kmer_filter',
         dest='kmer_filter',
@@ -144,7 +147,15 @@ def parse_arguments():
         help='Minimum tandem telomere repeat length in bp within the outermost 2,000 bp window for assembled_telomere_reached (default: 500)'
     )
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    from GapFillDefaults import use_kmers
+    from ReadStore import working_fasta
+    if args.direct_platform:
+        args.kmer_filter = {k:k!=args.direct_platform for k in ('hifi', 'ont')}
+    elif hasattr(args, 'kmer_mode'):
+        args.kmer_filter = {k:use_kmers(vars(args), working_fasta(args.out,k)) for k in ('hifi','ont')
+                            if working_fasta(args.out,k).exists()}
+    return args
 
 
 def read_fasta(fasta_file: Path) -> Dict[str, str]:
@@ -1008,7 +1019,7 @@ class WorkspaceBuilder:
             'ONT.reads.stat',
             'ont_reads_part',
             'ont_reads.idx',
-            'processed_reads',
+            'processed_reads', 'read-subtraction',
             'HiFi.reads.stat',
             'hifi_reads.idx',
             'hifi_reads_part'
@@ -1470,6 +1481,13 @@ def prepare_base_object(chr_end: str, work_path: Path, out_dir: Path,
     ont_reads_idx = work_path / 'ont_reads.idx'
     hifi_reads_idx = work_path / 'hifi_reads.idx'
     
+    from ReadStore import FaiReadStore, working_fasta
+    def open_index(path):
+        return SeqIO.index_db(str(path)) if path.suffix=='.idx' else FaiReadStore(path, directory=work_path)
+    if not ont_reads_idx.exists():
+        ont_reads_idx = working_fasta(work_path, 'ont')
+    if not hifi_reads_idx.exists():
+        hifi_reads_idx = working_fasta(work_path, 'hifi')
     if base.data_type == 'mixed':
         base.reads = str(hifi_reads_idx) if hifi_reads_idx.exists() else None
         base.ont_reads = str(ont_reads_idx) if ont_reads_idx.exists() else None
@@ -1488,7 +1506,7 @@ def prepare_base_object(chr_end: str, work_path: Path, out_dir: Path,
     if base.data_type in ['hifi', 'mixed'] and hifi_reads_idx.exists():
         try:
             logger.info(f"  [{chr_end}] Loading HiFi readsDict from {hifi_reads_idx}")
-            base.readsDict = SeqIO.index_db(str(hifi_reads_idx))
+            base.readsDict = open_index(hifi_reads_idx)
             logger.info(f"  [{chr_end}] HiFi readsDict loaded: {len(base.readsDict)} entries")
         except Exception as e:
             logger.error(f"  [{chr_end}] Failed to load HiFi readsDict: {e}")
@@ -1497,7 +1515,7 @@ def prepare_base_object(chr_end: str, work_path: Path, out_dir: Path,
         # For ONT-only mode, load ONT reads as main readsDict
         try:
             logger.info(f"  [{chr_end}] Loading ONT readsDict from {ont_reads_idx}")
-            base.readsDict = SeqIO.index_db(str(ont_reads_idx))
+            base.readsDict = open_index(ont_reads_idx)
             logger.info(f"  [{chr_end}] ONT readsDict loaded: {len(base.readsDict)} entries")
         except Exception as e:
             logger.error(f"  [{chr_end}] Failed to load ONT readsDict: {e}")
@@ -1552,13 +1570,17 @@ def prepare_base_object(chr_end: str, work_path: Path, out_dir: Path,
         original_reads_info['original_ont'] = original_ont
     base.original_reads_info = original_reads_info if original_reads_info else None
     base.reads_info = dict(original_reads_info)
+    for platform in ('hifi', 'ont'):
+        path = working_fasta(work_path, platform)
+        if path.is_file():
+            base.reads_info['working_'+platform] = str(path)
     
     # Load ONT readsDict for mixed mode
     base.ont_readsDict = None
     if base.data_type == 'mixed' and ont_reads_idx.exists():
         try:
             logger.info(f"  [{chr_end}] Loading ONT readsDict from {ont_reads_idx}")
-            base.ont_readsDict = SeqIO.index_db(str(ont_reads_idx))
+            base.ont_readsDict = open_index(ont_reads_idx)
             logger.info(f"  [{chr_end}] ONT readsDict loaded: {len(base.ont_readsDict)} entries")
         except Exception as e:
             logger.error(f"  [{chr_end}] Failed to load ONT readsDict: {e}")

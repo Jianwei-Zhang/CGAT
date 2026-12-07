@@ -223,20 +223,21 @@ class TestTelomereAlignmentCache(Case):
         )
 
     def test_fast_stream_uses_linked_scratch_without_spooling_or_directory_census(self):
-        physical = self.dir / "real-scratch"
-        physical.mkdir()
-        scratch = self.dir / "linked-scratch"
-        scratch.symlink_to(physical, target_is_directory=True)
-        cache = TelomereAlignmentCache(scratch)
-        job, ref, fai, bed = self._prepare_job("linked")
-        cold = self._call_cache(cache, job, ref, fai, bed)
-        (cold.sam_path.parent / ".nfs123").touch()
-        with patch("telomere_alignment_cache._materialize_authenticated_sam_snapshot", side_effect=AssertionError("spool")):
-            warm = self._call_cache(cache, job, ref, fai, bed)
-            self.assertTrue(warm.reused)
-            with warm.open_stream() as stream:
-                self.assertEqual(stream.read(), self._direct_sam(job))
-        self.assertFalse((physical / ".spool").exists())
+        with patch.dict(os.environ, {"CGAT_STRICT_VERIFY": "0"}):
+            physical = self.dir / "real-scratch"
+            physical.mkdir()
+            scratch = self.dir / "linked-scratch"
+            scratch.symlink_to(physical, target_is_directory=True)
+            cache = TelomereAlignmentCache(scratch)
+            job, ref, fai, bed = self._prepare_job("linked")
+            cold = self._call_cache(cache, job, ref, fai, bed)
+            (cold.sam_path.parent / ".nfs123").touch()
+            with patch("telomere_alignment_cache._materialize_authenticated_sam_snapshot", side_effect=AssertionError("spool")):
+                warm = self._call_cache(cache, job, ref, fai, bed)
+                self.assertTrue(warm.reused)
+                with warm.open_stream() as stream:
+                    self.assertEqual(stream.read(), self._direct_sam(job))
+            self.assertFalse((physical / ".spool").exists())
 
     def test_bit_exact_sam_cold_warm_and_direct_plus_receipt_validation(self):
         for platform in ("hifi", "ont"):

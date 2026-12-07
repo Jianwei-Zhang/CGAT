@@ -37,7 +37,7 @@ except ModuleNotFoundError:
 
 NO_FILL = "Job execution completed but did not produce expected results"
 LOGS = ("process.log", "run.stdout.log", "run.stderr.log")
-ENGINE_REVISION = "af98aa62a12751737148beaad8d51cc8c47f4a54"
+ENGINE_REVISION = "f53eb6c878b003ddba6158ea6c6caff2c027ae37"
 FAMILY = "family-result.json"
 FAMILY_NO_FILL = frozenset({"terminal", "round_limit", "length_limit", "exhausted"})
 FAMILY_FILES = {"connection-diagnostics.json", "family-components.fa", "family-report.html", "process.agp",
@@ -243,17 +243,28 @@ def input_binding(root, native, job, request=None):
     aliases = {}
     command = (request or {}).get('command', [])
     sealed = (request or {}).get('session', {}).get('native_binding', {}).get('native_inputs', {})
+    external_facts, external_stamps = {}, {}
     for kind in ('hifi', 'ont'):
         flag = f'--prepared-{kind}-fasta'
+        parts_flag = f'--prepared-{kind}-parts'
+        manifest_flag = f'--prepared-{kind}-manifest'
         if flag in command:
             fasta = Path(command[command.index(flag)+1])
-            parts = Path(command[command.index(f'--prepared-{kind}-parts')+1])
             aliases[preprocessor/'processed_reads'/f'{kind}_reads.fa'] = fasta
             aliases[preprocessor/'processed_reads'/f'{kind}_reads.fa.fai'] = Path(str(fasta)+'.fai')
-            aliases[preprocessor/f'{kind}_reads_part'] = parts
-    external_facts, external_stamps = {}, {}
+            if parts_flag in command:
+                parts = Path(command[command.index(parts_flag)+1])
+                aliases[preprocessor/f'{kind}_reads_part'] = parts
+            if manifest_flag in command:
+                manifest = Path(command[command.index(manifest_flag)+1])
+                if manifest.is_symlink() or not manifest.is_file() or str(manifest) not in sealed:
+                    raise PathError('Unsealed DEGAP shared reads manifest')
+                external_facts['shared/' + str(manifest)] = sealed[str(manifest)]
+                external_stamps[manifest] = stat_key(manifest)
+        elif parts_flag in command or manifest_flag in command:
+            raise PathError(f'DEGAP prepared {kind} parts/manifest without prepared FASTA')
     for link, target in aliases.items():
-        if not link.is_symlink() or link.resolve(strict=True) != target:
+        if not link.is_symlink() or link.resolve(strict=True) != target.resolve(strict=True):
             raise PathError('DEGAP shared reads alias differs from native launch')
         for member in sorted(target.iterdir()) if target.is_dir() else [target]:
             if member.is_symlink() or not member.is_file() or str(member) not in sealed:

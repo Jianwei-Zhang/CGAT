@@ -16,8 +16,9 @@ import time
 from datetime import datetime, timezone
 
 try:
+    from project_minimap import project_policy
     from refinement_short_island import IslandContext, census, read_locators, diagnostic
-    from refinement_reads import shared_cache
+    from refinement_reads import shared_cache, prepare_degap_parts
     from workspace_layout import automatic_dir, WorkspaceLayout, workspace_join
     from post_lgz_degap import IndexedFasta, check_environment, digest, stat_key, atomic_json, read_groups
     from runtime_verification import fast_digest
@@ -27,13 +28,15 @@ try:
     from refinement_native_trace import CLOSED_GAP_POLICY, closed_gap_edits
     from refinement_publication import prepare_publication, verify_baseline
     from refinement_tools import validate_runtime, load_lock, verify_directory_links
-    from refinement_recipes import make_invocation, prepare_native_reads
-    from refinement_presets import effective as effective_degap
+    from refinement_recipes import make_invocation, prepare_native_reads, _conversion_flight
+    from refinement_presets import effective as effective_degap, needs_degap_parts
+    from refinement_read_subtraction import prepare_read_subtraction_for_conversions, resolve_workspace_telomere_motif
     from refinement_degap_units import ENGINE_REVISION as PIN, FAMILY, family_result
     from refinement_native_checkpoint import execute as execute_native, validate_native_job_summary
 except ModuleNotFoundError:
+    from .project_minimap import project_policy
     from .refinement_short_island import IslandContext, census, read_locators, diagnostic
-    from .refinement_reads import shared_cache
+    from .refinement_reads import shared_cache, prepare_degap_parts
     from .workspace_layout import automatic_dir, WorkspaceLayout, workspace_join
     from .post_lgz_degap import IndexedFasta, check_environment, digest, stat_key, atomic_json, read_groups
     from .runtime_verification import fast_digest
@@ -43,15 +46,17 @@ except ModuleNotFoundError:
     from .refinement_native_trace import CLOSED_GAP_POLICY, closed_gap_edits
     from .refinement_publication import prepare_publication, verify_baseline
     from .refinement_tools import validate_runtime, load_lock, verify_directory_links
-    from .refinement_recipes import make_invocation, prepare_native_reads
-    from .refinement_presets import effective as effective_degap
+    from .refinement_recipes import make_invocation, prepare_native_reads, _conversion_flight
+    from .refinement_presets import effective as effective_degap, needs_degap_parts
+    from .refinement_read_subtraction import prepare_read_subtraction_for_conversions, resolve_workspace_telomere_motif
     from .refinement_degap_units import ENGINE_REVISION as PIN, FAMILY, family_result
     from .refinement_native_checkpoint import execute as execute_native, validate_native_job_summary
 
 RECIPE = "cgat.degap.family-junction.v3"
 ADAPTER_FILES = ("refinement_short_island.py", "refinement_degap.py", "refinement_admission.py", "refinement_path.py",
                  "refinement_sources.py", "refinement_publication.py", "refinement_tools.py",
-                 "refinement_recipes.py", "refinement_reads.py", "refinement_presets.py", "refinement_native_trace.py", "refinement_native_checkpoint.py",
+                 "refinement_recipes.py", "refinement_reads.py", "refinement_presets.py", "refinement_read_subtraction.py",
+                 "refinement_native_trace.py", "refinement_native_checkpoint.py",
                  "refinement_native_units.py", "refinement_native_runner.py", "refinement_degap_units.py", "refinement_tgs_units.py", "refinement_lr_units.py")
 
 
@@ -294,23 +299,73 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
               "baseline_source_files": catalog.baseline_bindings(), "baseline_sha256": digest(baseline_fasta), "baseline_final_path_sha256": baseline_digest,
               "adapter_sources": {name: digest(tools_root / name) for name in ADAPTER_FILES}}
     recipe["island_lineage"] = bind_lineage(root, identities) if gaps else {}
-    shared = prepare_native_reads('degap', groups, shared_cache(layout), shared_degap=True)['conversions'] if gaps else {}
+    shared = prepare_native_reads('degap', groups, shared_cache(layout), shared_degap=True, include_degap_parts=False)['conversions'] if gaps else {}
+    sub_mode = parameters.get("read_subtraction", "off")
+    read_subtraction = {}
+    if gaps and shared and sub_mode in ("shadow", "auto"):
+        motif = resolve_workspace_telomere_motif(root)
+        read_subtraction = prepare_read_subtraction_for_conversions(
+            shared,
+            baseline_fasta,
+            mode=sub_mode,
+            threads=threads,
+            policy=project_policy(root),
+            motif=motif,
+            edge=parameters.get("edge", 500),
+            allow_step3_reuse=False,
+        )
+    if gaps and shared and sub_mode != "auto":
+        cache_root = shared_cache(layout)
+        for kind, conversion in shared.items():
+            fasta_path = Path(conversion['fasta'])
+            if needs_degap_parts(parameters, fasta_path):
+                with _conversion_flight(cache_root, groups[kind]):
+                    conversion['parts'] = str(prepare_degap_parts(conversion))
     pool = unused_bridge_pool(catalog, baseline, shared_cache(layout)) if gaps else None
     dependencies = {}
     if pool:
         recipe['bridge_pool'] = pool
         dependencies[pool['path']] = pool['sha256']
         identities[Path(pool['path'])] = stat_key(Path(pool['path']))
-    for conversion in shared.values():
+    for kind, conversion in shared.items():
         parent = Path(conversion['fasta']).parent
-        parts = Path(conversion['parts'])
-        for path in [*(parent/name for name in conversion['outputs']), parent/'conversion.json', *parts.iterdir()]:
+        members = [*(parent / name for name in conversion['outputs']), parent / 'conversion.json']
+        if conversion.get('parts'):
+            members.extend(sorted(Path(conversion['parts']).iterdir()))
+        for path in members:
             identities[path] = stat_key(path)
             dependencies[str(path)] = fast_digest(path)
+        if kind in read_subtraction:
+            sub = read_subtraction[kind]
+            receipt_path = Path(sub['receipt_path'])
+            identities[receipt_path] = stat_key(receipt_path)
+            dependencies[str(receipt_path)] = digest(receipt_path)
+            for extra_key in ('output_fasta', 'output_fai', 'subtracted_ids'):
+                raw_extra = sub.get(extra_key)
+                if raw_extra:
+                    extra_path = Path(raw_extra)
+                    if extra_path.is_file():
+                        identities[extra_path] = stat_key(extra_path)
+                        dependencies[str(extra_path)] = fast_digest(extra_path)
     recipe['shared_reads'] = {k:v for k,v in dependencies.items() if not pool or k != pool['path']}
+    if read_subtraction:
+        recipe['read_subtraction'] = {
+            kind: {
+                'mode': sub['mode'],
+                'receipt_path': sub['receipt_path'],
+                'receipt_sha256': sub['receipt_sha256'],
+                'output_fasta': sub['output_fasta'],
+                'baseline_sha256': sub['baseline_sha256'],
+                'motif': sub['motif'],
+                'reused_from_step3': sub['reused_from_step3'],
+            }
+            for kind, sub in sorted(read_subtraction.items())
+        }
     dependencies.update({str(workspace_join(root, name)): sha for name, sha in recipe["island_lineage"].items()})
     native_invocation = make_invocation("degap", baseline_fasta, groups, paths["03_native"], threads,
-                                        runtime=runtime, lock=lock, project_root=root, jobs_dir=paths["02_jobs"], degap_parameters=parameters, shared_degap=shared, bridge_pool=pool)
+                                        runtime=runtime, lock=lock, project_root=root, jobs_dir=paths["02_jobs"],
+                                        degap_parameters=parameters, shared_degap=shared, bridge_pool=pool,
+                                        read_subtraction=read_subtraction or None)
     # This reader validates native terminal receipts as well as downstream edits.
     # Reuse a native completion only under the same reader and lineage bindings.
     native_invocation = replace(native_invocation, recipe={**native_invocation.recipe,

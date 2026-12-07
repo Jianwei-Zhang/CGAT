@@ -152,9 +152,21 @@ def collect_evidence(native, parent, targets):
     return genome or parent.path, status, evidence
 
 
-def execute(root, job, parent, motif, targets, prepared, threads):
+def execute(root, job, parent, motif, targets, prepared, threads, *, degap_parameters=None, read_subtraction=None):
     (job / "target_ends.txt").write_text("".join(t + "\n" for t in targets))
-    cmd, env, _ = invocation(root, job, job / "ref.fa", motif, prepared, len(targets), threads, None, 3)
+    cmd, env, _ = invocation(
+        root,
+        job,
+        job / "ref.fa",
+        motif,
+        prepared,
+        len(targets),
+        threads,
+        None,
+        3,
+        degap_parameters=degap_parameters,
+        read_subtraction=read_subtraction,
+    )
     (job / "argv.json").write_text(json.dumps(cmd))
     with (job / "native.log").open("xb") as log:
         subprocess.run(cmd, env=env, cwd=job, stdout=log, stderr=subprocess.STDOUT, check=True)

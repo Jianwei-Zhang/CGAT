@@ -17,6 +17,7 @@ import fcntl
 import gzip
 import hashlib
 import json
+import math
 import os
 
 try:
@@ -54,6 +55,32 @@ RECEIPT_SCHEMA = "cgat.telomere-alignment-producer.v1"
 PIN_SCHEMA = "cgat.telomere-alignment-pin.v1"
 DURABLE_SCHEMA = "cgat.telomere-alignment-durable.v1"
 SUPPORTED_PLATFORMS = frozenset({"hifi", "ont"})
+
+
+def single_part_index_size_arg(genome_bp: int) -> str:
+    """Return '8G' for <8 Gb genomes (byte-identical v1 cache keys); scale up for >=8 Gb."""
+    if genome_bp < 8_000_000_000:
+        return "8G"
+    return f"{max(8, math.ceil(genome_bp / 1_000_000_000) + 1)}G"
+
+
+def _fai_total_bp(fai_path: Path, fallback_bytes: int) -> int:
+    try:
+        total = 0
+        parsed = False
+        with fai_path.open("r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                row = line.strip()
+                if not row:
+                    continue
+                fields = row.split("\t")
+                if len(fields) < 2:
+                    return fallback_bytes
+                total += int(fields[1])
+                parsed = True
+        return total if parsed else fallback_bytes
+    except (OSError, ValueError):
+        return fallback_bytes
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 _HEADER_TAG_RE = re.compile(rb"^@[A-Z]{2}$")
@@ -1889,12 +1916,13 @@ class TelomereAlignmentCache:
         }
 
         policy_flags = mapping_flags(mapper_policy)
+        index_size_arg = single_part_index_size_arg(_fai_total_bp(actual_fai, sizes["ref_fasta"]))
         minimap2_argv = [
             mapper_arg,
             "-ax",
             "map-" + platform,
             "-I",
-            "8G",
+            index_size_arg,
             *policy_flags,
             "-t",
             str(threads),

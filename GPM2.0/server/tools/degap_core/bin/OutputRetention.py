@@ -48,9 +48,30 @@ def _heavy(directory):
             _heavy(p)
 
 
+def _prune_read_subtraction(directory, level):
+    for p in directory.iterdir():
+        if p.is_symlink():
+            if level == 1 and (
+                p.name.startswith(('filtered_hifi.fa', 'filtered_ont.fa')) or p.suffix in HEAVY
+            ):
+                _remove(p)
+            continue
+        if p.is_dir():
+            _prune_read_subtraction(p, level)
+        elif p.suffix in HEAVY or (
+            level == 1
+            and (p.name.startswith(('filtered_hifi.fa', 'filtered_ont.fa')) or p.suffix == '.fai')
+        ):
+            _remove(p)
+
+
 def _prune(root, level, keep):
     for p in root.iterdir():
         if p.name in keep:
+            continue
+        if p.name == 'read-subtraction':
+            if not p.is_symlink() and p.is_dir():
+                _prune_read_subtraction(p, level)
             continue
         work = p.name in WORK or re.fullmatch(r'round[._-]?\d+', p.name)
         reads = (p.name in READS or p.name.endswith('.depthfilter.idx') or

@@ -21,7 +21,7 @@ import json
 from pathlib import Path
 from datetime import datetime
 import argparse
-from GapFillDefaults import add_options, format_options
+from GapFillDefaults import add_options, format_options, ROUTING_KEYS
 
 # 导入各个 Part 的类
 try:
@@ -161,7 +161,7 @@ class AutoGapfiller:
             filterDepthOnt=self.args.filterDepthOnt
         )
         import ExternalReads
-        result = preprocessor.process(self.args.hifi, self.args.ont, **ExternalReads.options(self.args))
+        result = preprocessor.process(self.args.hifi, self.args.ont, routing=dict(vars(self.args), baseline=str(Path(self.args.genome).resolve())), **ExternalReads.options(self.args))
         
         step_end = datetime.now()
         step_duration = step_end - step_start
@@ -374,6 +374,7 @@ class AutoGapfiller:
         params.update(MaximumExtensionLength=self.args.MaximumExtensionLength,
                       MaximumExtensionRound=self.args.MaximumExtensionRound,
                       kmer_filter=self.args.kmer_filter)
+        params.update({key: vars(self.args)[key] for key in ROUTING_KEYS if key in vars(self.args)})
         if self.args.kmer_size is not None:
             params['kmer_size'] = self.args.kmer_size
         if self.args.kmer_num is not None:
@@ -399,6 +400,7 @@ class AutoGapfiller:
                 'workers': self.args.work,
                 'thread': self.args.thread,
                 'kmer_filter': self.args.kmer_filter,
+                **{k:vars(self.args)[k] for k in ROUTING_KEYS if k in vars(self.args)},
                 'kmer_size': self.args.kmer_size,
                 'kmer_num': self.args.kmer_num,
                 'MaximumExtensionLength': self.args.MaximumExtensionLength,
@@ -507,6 +509,7 @@ class AutoGapfiller:
                 'workers': self.args.work,
                 'thread': self.args.thread,
                 'kmer_filter': self.args.kmer_filter,
+                **{k:vars(self.args)[k] for k in ROUTING_KEYS if k in vars(self.args)},
                 'setup_only': True
             },
             'results': self.results

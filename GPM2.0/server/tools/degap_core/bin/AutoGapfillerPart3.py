@@ -15,6 +15,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from ResourceLeaseClient import OwnedJobs, job_runtime
+import shlex
 from GapFillDefaults import add_options, format_options
 
 
@@ -103,10 +104,17 @@ class JobManager:
             ) or set()
         if self.job_dirs and self._has_prepared_reads:
             from DirectBridge import batch_read_plan
+            pool_options = {}
+            if self.degap_params.get('read_subtraction') == 'auto':
+                from ReadStore import working_fasta
+                parents = [(p,self.preprocessing_dir/'processed_reads'/(p+'_reads.fa')) for p in ('hifi','ont')]
+                parents = [(p,path) for p,path in parents if path.is_file()]
+                pool_options = dict(pools=[(p, working_fasta(self.preprocessing_dir,p)) for p,_ in parents],
+                                    polishing_pools=parents)
             batch_read_plan(
                 self.job_dirs, self.preprocessing_dir, self.degap_params.get('edge', 500),
                 self.degap_params.get('MaximumExtensionLength'), setup_threads, self.output_dir,
-                skip_gaps=external_closed, baseline=self.gap_config.get("genome_file"),
+                skip_gaps=external_closed, baseline=self.gap_config.get("genome_file"), **pool_options,
             )
         
         print(f"\n[3/3] Saving job configuration...")
@@ -294,16 +302,13 @@ class JobManager:
                 cmd_parts.append(f"    {param_flag} {self.degap_params[param_key]} \\")
 
         if self.degap_params.get('bridge_contigs'):
-            import shlex
             cmd_parts.append("    --bridge-plan " + shlex.quote(str(job_dir.resolve() / 'bridge-input.json')) + " " + chr(92))
         if getattr(self,'gap_config',{}).get('genome_file'):
-            import shlex
             cmd_parts.append('    --tandem-baseline ' + shlex.quote(str(self.gap_config['genome_file'])) + ' ' + chr(92))
         if getattr(self, '_has_prepared_reads', False):
-            import shlex
             cmd_parts.append("    --read-bridge-plan " + shlex.quote(str(job_dir.resolve() / 'read-bridge-plan.json')) + " " + chr(92))
         for option in format_options(self.degap_params):
-            cmd_parts.append("    " + " ".join(option) + " \\")
+            cmd_parts.append("    " + shlex.join(option) + " \\")
 
         # 移除最后一行的反斜杠
         if cmd_parts[-1].endswith(" \\"):
@@ -1304,6 +1309,9 @@ Note: This script requires preprocessing and gap detection to be completed first
             'kmer_num': args.kmer_num
             # Note: -j parameter removed, parallel control unified under -t parameter
         }
+
+        from GapFillDefaults import ROUTING_KEYS
+        degap_params.update({k:vars(args)[k] for k in ROUTING_KEYS if k in vars(args)})
 
         # Step 1: Setup working directories
         print("\n" + "="*60)

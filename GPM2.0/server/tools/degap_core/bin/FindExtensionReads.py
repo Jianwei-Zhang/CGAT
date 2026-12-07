@@ -7,12 +7,21 @@ import getopt
 import subprocess
 from FamilyTools import mapper_command, rg_extract_script, rg_count_script, mapped_mapper_bam as mapped_bam, run_parallel, batched_rough_inputs, DetachedRoughReplay, RoughScanError
 from ResourceLeaseClient import BrokerUnavailableError
+from ReadStore import ReadStoreIntegrityError
 import pysam
 import time
 from pysam import AlignmentFile
 import Bio
 from Bio import SeqIO
 from collections import defaultdict
+
+_PROPAGATED_TOOL_ERRORS = (
+    OSError,
+    subprocess.SubprocessError,
+    BrokerUnavailableError,
+    RoughScanError,
+    ReadStoreIntegrityError,
+)
 
 # Keep the single longest FASTA record (including multi-line wrapped records)
 # in O(1) RAM without loading/sorting the entire chunk via seqkit sort.
@@ -120,7 +129,7 @@ class FindExtensionReads(object):
 				os.makedirs(self.roundInput.elongation.roundDir)
 				print(f"Created output directory: {self.roundInput.elongation.roundDir}")
 			except Exception as e:
-				if getattr(self, "strict_tools", False):
+				if getattr(self, "strict_tools", False) or isinstance(e, _PROPAGATED_TOOL_ERRORS):
 					raise
 				print(f"Failed to create output directory: {e}")
 
@@ -179,7 +188,7 @@ class FindExtensionReads(object):
 					self.minimumThresholdExtensionReads = None
 					self.minimumThresholdExtensionReadsID = []
 			except Exception as e:
-				if self.strict_tools or isinstance(e, (BrokerUnavailableError, RoughScanError)):
+				if getattr(self, "strict_tools", False) or isinstance(e, _PROPAGATED_TOOL_ERRORS):
 					raise
 				import traceback
 				print(f"Error during initialization: {e}")
@@ -245,7 +254,7 @@ class FindExtensionReads(object):
 						print(f"Info: No extension reads found even after binary search relaxation. This is normal for some gaps.")
 					
 				except Exception as e:
-					if getattr(self, "strict_tools", False):
+					if getattr(self, "strict_tools", False) or isinstance(e, _PROPAGATED_TOOL_ERRORS):
 						raise
 					import traceback
 					print(f"Error in binary search extension reads: {e}")
@@ -311,6 +320,7 @@ class FindExtensionReads(object):
 					mixed_status_line = f"mixed_mode_status\t{self.mixed_mode_status}\n"
 					logfilet.writelines(mixed_status_line)
 
+			logfilet.writelines(getattr(self, '_fallback_events', ()))
 			logfilet.close()
 
 	def processONTExtensionReads(self):
@@ -336,7 +346,8 @@ class FindExtensionReads(object):
 			return
 
 		# 检查 k-mer 过滤是否启用
-		kmer_filter_enabled = getattr(self.roundInput.elongation.base, 'kmer_filter', False)
+		from GapFillDefaults import enabled
+		kmer_filter_enabled = enabled(getattr(self.roundInput.elongation.base, 'kmer_filter', False), 'ont')
 
 		if kmer_filter_enabled:
 			# K-mer 过滤启用：尝试使用 k-mer 过滤后的 ONT reads
@@ -345,17 +356,16 @@ class FindExtensionReads(object):
 			ont_kmer_reads_file_flag = self.roundInput.elongation.roundDir + f"/ont.kmer.Reads.{self.roundInput.elongation.base.flag}.fa"
 			ont_reads_to_use = None
 
-			if os.path.exists(ont_kmer_reads_file_tag) and os.path.getsize(ont_kmer_reads_file_tag) > 0:
+			if hasattr(self, '_ont_screen_result'):
+				ont_reads_to_use = self._ont_screen_result
+			elif os.path.exists(ont_kmer_reads_file_tag) and os.path.getsize(ont_kmer_reads_file_tag) > 0:
 				ont_reads_to_use = ont_kmer_reads_file_tag
 				print(f"Using ONT k-mer filtered reads (tag): {ont_reads_to_use}")
 			elif os.path.exists(ont_kmer_reads_file_flag) and os.path.getsize(ont_kmer_reads_file_flag) > 0:
 				ont_reads_to_use = ont_kmer_reads_file_flag
 				print(f"Using ONT k-mer filtered reads (flag): {ont_reads_to_use}")
-			else:
-				# K-mer 粗筛没有结果，直接结束 ONT 处理，不回退到全部 reads
-				print(f"ONT k-mer filtered reads not found or empty, ending ONT extension")
-				print(f"  Checked: {ont_kmer_reads_file_tag}")
-				print(f"  Checked: {ont_kmer_reads_file_flag}")
+			ont_reads_to_use = self._candidate_pool(ont_reads_to_use, 'ont')
+			if ont_reads_to_use is None:
 				self.ont_extensionReadsNum = 0
 				return
 		else:
@@ -365,9 +375,7 @@ class FindExtensionReads(object):
 
 		# 检查 ONT reads 文件是否存在
 		if not ont_reads_to_use or not os.path.exists(ont_reads_to_use):
-			print(f"Error: ONT reads file not found: {ont_reads_to_use}")
-			self.ont_extensionReadsNum = 0
-			return
+			raise FileNotFoundError(f"ONT reads file not found: {ont_reads_to_use}")
 
 		print(f"Using ONT reads file: {ont_reads_to_use}")
 
@@ -375,31 +383,14 @@ class FindExtensionReads(object):
 			# Stage 1: ONT minimap2 alignment
 			print("Stage 1: ONT minimap2 alignment...")
 			ont_potential_aln = self.roundInput.elongation.roundDir + f"/ont.potentialExtensionReads.{self.roundInput.elongation.base.tag}.bam"
-			ont_input_sequence = self.roundInput.elongation.roundDir + f"/ont.inputCutSequence.fasta"
 
 			# 始终使用单进程 minimap2（benchmark 证明单进程性能更好）
 			# Use os.system() like v1 - no timeout limit
 			if self.strict_tools and hasattr(self.roundInput.elongation.base, "family_mapping_dir"):
 				os.makedirs(self.roundInput.elongation.base.family_mapping_dir, exist_ok=True)
 				ont_potential_aln = os.path.join(self.roundInput.elongation.base.family_mapping_dir, "ont.potential.bam")
-			minimap_cmd = f"minimap2 -t {self.roundInput.elongation.base.thread} -U {SEED_MINIMIZER_BOUNDS} --secondary=no -Y -ax map-ont {ont_input_sequence} {ont_reads_to_use} | samtools view -bS > {ont_potential_aln}"
-			print(f"Executing ONT minimap2 (single-process): {minimap_cmd}")
-			if self.strict_tools:
-				result = mapped_bam(minimap_cmd, ont_potential_aln, [ont_input_sequence, ont_reads_to_use])
-			else:
-				result = mapper_command(minimap_cmd, False)
-
-			# Check return code and retry if failed (matches v1 behavior)
-			if result != 0:
-				minimaptag = 1
-				while result != 0:
-					print(f"ONT minimap2 command execution failed, return code: {result}")
-					print(f"Retry {minimaptag} of ONT minimap2 command...")
-					result = mapper_command(minimap_cmd, self.strict_tools)
-					minimaptag += 1
-					if minimaptag >= 3:
-						print("ONT minimap2 cannot do proper alignment!!!")
-						raise Exception("ONT minimap2 failed after 3 retries")
+			self._single_process_minimap2(ont_reads_to_use, ont_potential_aln, self.ont_extensionReads,
+			                              platform='ont')
 
 			# Stage 2: ONT minimum threshold filtering
 			print("Stage 2: ONT minimum threshold filtering...")
@@ -456,7 +447,7 @@ class FindExtensionReads(object):
 					self.ont_extensionReadsNum = 0
 					
 			except Exception as e:
-				if getattr(self, "strict_tools", False):
+				if getattr(self, "strict_tools", False) or isinstance(e, _PROPAGATED_TOOL_ERRORS):
 					raise
 				print(f"Error in ONT binary search: {e}")
 				import traceback
@@ -464,7 +455,7 @@ class FindExtensionReads(object):
 				self.ont_extensionReadsNum = 0
 
 		except Exception as e:
-			if self.strict_tools or isinstance(e, (BrokerUnavailableError, RoughScanError)):
+			if getattr(self, "strict_tools", False) or isinstance(e, _PROPAGATED_TOOL_ERRORS):
 				raise
 			print(f"Error processing ONT extension reads: {e}")
 			import traceback
@@ -577,7 +568,7 @@ class FindExtensionReads(object):
 			return len(ext_reads) if ext_reads else 0
 			
 		except Exception as e:
-			if getattr(self, "strict_tools", False):
+			if getattr(self, "strict_tools", False) or isinstance(e, _PROPAGATED_TOOL_ERRORS):
 				raise
 			print(f"[_test_params_quick] Error: {e}")
 			return 0
@@ -773,7 +764,7 @@ class FindExtensionReads(object):
 			)
 			print(f"Found {len(self.minimumThresholdExtensionReadsID)} minimum threshold extension reads")
 		except Exception as e:
-			if getattr(self, "strict_tools", False):
+			if getattr(self, "strict_tools", False) or isinstance(e, _PROPAGATED_TOOL_ERRORS):
 				raise
 			print(f"Error finding minimum threshold extension reads: {str(e)}")
 			traceback.print_exc()
@@ -832,11 +823,12 @@ class FindExtensionReads(object):
 					print(f"[extensionFinder] Successfully loaded readsDict from index_db")
 				else:
 					# It's a FASTA file
-					readsDict = SeqIO.index(readsDict, 'fasta')
+					from ReadStore import FaiReadStore
+					readsDict = FaiReadStore(readsDict, directory=self.roundInput.elongation.roundDir)
 					print(f"[extensionFinder] Successfully loaded readsDict from FASTA file")
 				print(f"[extensionFinder] ReadsDict type: {type(readsDict).__name__}, contains {len(readsDict)} entries")
 			except Exception as e:
-				if getattr(self, "strict_tools", False):
+				if getattr(self, "strict_tools", False) or isinstance(e, _PROPAGATED_TOOL_ERRORS):
 					raise
 				print(f"[extensionFinder] Error loading readsDict: {str(e)}")
 				import traceback
@@ -1570,7 +1562,7 @@ class FindExtensionReads(object):
 			f.write("\n")
 			# 使用流式 rg (--no-mmap -j 1) + awk 统计频次，避免写出大 .raw 文件与全量 sort
 			f.write("# 使用流式 rg + awk 搜索所有序列并统计频次\n")
-			f.write(rg_count_script("$COUNT_FILE", strict=self.strict_tools))
+			f.write(rg_count_script("$COUNT_FILE", strict=True))
 
 		os.chmod(script_path, 0o755)
 
@@ -1583,13 +1575,7 @@ class FindExtensionReads(object):
 		# 4. 并行执行（与 jellyfish 版本完全一致）
 		thread_num = self.roundInput.elongation.base.thread
 
-		try:
-			run_parallel("rg-count", script_path, parts_list_file, thread_num)
-		except subprocess.CalledProcessError as e:
-			if getattr(self, "strict_tools", False):
-				raise
-			print(f"Warning: rg counting parallel execution failed: {e}")
-			return {}
+		run_parallel("rg-count", script_path, parts_list_file, thread_num)
 
 		# 5. 合并结果 - 先统计每个序列（kmer或rc）的总频次
 		seq_counts = defaultdict(int)  # 存储每个序列的总频次
@@ -1608,10 +1594,8 @@ class FindExtensionReads(object):
 							seq = parts[0]
 							count = int(parts[1])
 							seq_counts[seq] += count
-			except Exception as e:
-				if getattr(self, "strict_tools", False):
-					raise
-				print(f"Warning: error reading count file {cfile}: {e}")
+			except (OSError, ValueError) as e:
+				raise RoughScanError(f"Invalid count file: {cfile}") from e
 
 		# 6. 为每个原始 kmer 合并频数（kmer + rc）
 		kmer_total_counts = {}
@@ -1695,7 +1679,7 @@ class FindExtensionReads(object):
 			        'elif [ "$#" -eq 3 ] && [ "$1" = "--replay-output" ]; then OUTPUT_DIR="$2"; fi\n')
 			f.write("RG_OUT=\"$OUTPUT_DIR/${BASENAME}.rough.fa\"\n")
 			f.write("TOP1_OUT=\"$OUTPUT_DIR/${BASENAME}.top1.fa\"\n")
-			f.write(rg_extract_script("$RG_OUT", top1_destination="$TOP1_OUT", strict=self.strict_tools or compressed))
+			f.write(rg_extract_script("$RG_OUT", top1_destination="$TOP1_OUT", strict=True))
 		os.chmod(stage1_script, 0o755)
 		
 		parts_file = os.path.join(output_dir, f"{platform}_parts.txt")
@@ -1723,10 +1707,7 @@ class FindExtensionReads(object):
 		except subprocess.CalledProcessError as e:
 			if compressed and not self.strict_tools:
 				raise RoughScanError("Compressed rough-scan source could not be read") from e
-			if getattr(self, "strict_tools", False):
-				raise
-			print(f"[{platform.upper()}] Warning: 第一阶段提取出错: {e}")
-			return None, 0, 0, 0, 0
+			raise
 		
 		stage1_files = [os.path.join(stage1_dir, os.path.basename(p) + ".rough.fa") for p in parts]
 		valid_stage1_files = [f for f in stage1_files if os.path.getsize(f) > 0]
@@ -1781,7 +1762,7 @@ class FindExtensionReads(object):
 			f.write("BASENAME=$(basename \"$PART_FILE\")\n")
 			f.write("FINAL_OUT=\"$OUTPUT_DIR/${BASENAME}.final.fa\"\n")
 			f.write("if [ ! -s \"$PART_FILE\" ] || [ ! -s \"$KMER_FILE\" ]; then touch \"$FINAL_OUT\"; exit 0; fi\n")
-			f.write(rg_extract_script("$FINAL_OUT", strict=self.strict_tools))
+			f.write(rg_extract_script("$FINAL_OUT", strict=True))
 		os.chmod(stage2_script, 0o755)
 		
 		stage1_list_file = os.path.join(output_dir, f"{platform}_stage1_files.txt")
@@ -1789,12 +1770,7 @@ class FindExtensionReads(object):
 			for part in valid_stage1_files:
 				f.write(f"{part}\n")
 		
-		try:
-			run_parallel("rg-fine", stage2_script, stage1_list_file, thread_num)
-		except subprocess.CalledProcessError as e:
-			if getattr(self, "strict_tools", False):
-				raise
-			print(f"[{platform.upper()}] Warning: 第二阶段筛选出错: {e}")
+		run_parallel("rg-fine", stage2_script, stage1_list_file, thread_num)
 		
 		# Step 5: 归并结果（简化：直接合并该平台的所有结果）
 		print(f"[{platform.upper()}] Step 4: 归并结果...")
@@ -1908,7 +1884,7 @@ class FindExtensionReads(object):
 		# 计算粗筛间隔: min(9*kmer_size, floor(seedlen/kmer_num))
 		default_interval = 9 * self.kmer_size
 		adaptive_interval = hifi_seedlen // self.kmer_num
-		rough_interval = min(default_interval, adaptive_interval)
+		rough_interval = max(1, min(default_interval, adaptive_interval))
 		
 		print(f"\n{'='*80}")
 		print(f"独立平台 K-mer 过滤流程（HiFi 和 ONT 分别独立处理）")
@@ -1995,11 +1971,16 @@ class FindExtensionReads(object):
 		print(f"找到HiFi分片: {len(hifi_parts)}个")
 		print(f"找到ONT分片: {len(ont_parts)}个")
 		
+		from GapFillDefaults import enabled
+		base = self.roundInput.elongation.base
+		policy = getattr(base, 'kmer_filter', True)
+		for platform, parts in [('hifi', hifi_parts), ('ont', ont_parts)]:
+			if base.data_type not in (platform, 'mixed') or not enabled(policy, platform):
+				parts.clear()
+			elif not parts:
+				raise FileNotFoundError('Missing k-mer parts for ' + platform)
 		if not hifi_parts and not ont_parts:
-			if self.strict_tools:
-				raise FileNotFoundError("K-mer filtering requires prepared reads parts")
-			print("Error: 未找到任何reads分片文件")
-			return None, None, {}
+			raise FileNotFoundError("K-mer filtering requires prepared reads parts")
 		
 		thread_num = self.roundInput.elongation.base.thread
 		
@@ -2068,51 +2049,60 @@ class FindExtensionReads(object):
 			Filtered reads file path
 		"""
 		from Bio import SeqIO
-		
+
 		print(f"执行简化版并行kmer过滤流程，参数: kmer_size={kmer_size}, kmer_num={kmer_num}")
-		
-		try:
-			# 提取序列
-			kmerseq = ""
-			for seq_record in SeqIO.parse(inputSeq, "fasta"):
-				kmerseq += str(seq_record.seq)
-				break
-			
-			flag = self.roundInput.elongation.base.flag
-			
-			# 调用简化版并行过滤
-			hifi_output, ont_output, log_data = self.kmerfilter_simplified_parallel(kmerseq, flag)
-			
-			# Determine which output to use based on data_type
-			data_type = getattr(self.roundInput.elongation.base, 'data_type', 'hifi')
-			
-			if data_type == 'ont':
-				selected_output = ont_output
-				output_type = 'ONT'
-			else:
-				selected_output = hifi_output
-				output_type = 'HiFi'
-			
-			# Log for debugging
-			print(f"K-mer filtering completed for data_type={data_type}")
-			print(f"  HiFi output: {hifi_output}")
-			print(f"  ONT output: {ont_output}")
-			print(f"  Selected output ({output_type}): {selected_output}")
-			
-			if not selected_output:
-				print(f"简化版并行kmer过滤失败: {output_type} output is None")
-				return None
-			
-			print(f"简化版并行kmer过滤完成")
-			return selected_output
-			
-		except Exception as e:
-			if self.strict_tools or isinstance(e, (BrokerUnavailableError, RoughScanError)):
-				raise
-			print(f"kmer过滤过程中发生错误: {e}")
-			import traceback
-			traceback.print_exc()
+
+		# 提取序列
+		kmerseq = ""
+		for seq_record in SeqIO.parse(inputSeq, "fasta"):
+			kmerseq += str(seq_record.seq)
+			break
+
+		flag = self.roundInput.elongation.base.flag
+
+		# 调用简化版并行过滤
+		hifi_output, ont_output, log_data = self.kmerfilter_simplified_parallel(kmerseq, flag)
+		self._ont_screen_result = ont_output
+
+		# Determine which output to use based on data_type
+		data_type = getattr(self.roundInput.elongation.base, 'data_type', 'hifi')
+
+		if data_type == 'ont':
+			selected_output = ont_output
+			output_type = 'ONT'
+		else:
+			selected_output = hifi_output
+			output_type = 'HiFi'
+
+		# Log for debugging
+		print(f"K-mer filtering completed for data_type={data_type}")
+		print(f"  HiFi output: {hifi_output}")
+		print(f"  ONT output: {ont_output}")
+		print(f"  Selected output ({output_type}): {selected_output}")
+
+		if not selected_output:
+			print(f"简化版并行kmer过滤失败: {output_type} output is None")
 			return None
+
+		print(f"简化版并行kmer过滤完成")
+		return selected_output
+
+
+	def _candidate_pool(self, path, platform):
+		from itertools import islice
+		count = 0
+		if path is not None:
+			with open(path) as stream:
+				count = sum(1 for _ in islice(SeqIO.parse(stream, 'fasta'), 3))
+		if count >= 3 or os.environ.get('DEGAP_NO_KMER_FALLBACK') == '1':
+			return path if count else None
+		reason = 'kmerFilterNoReads' if not count else 'fewer_than_3_candidates'
+		message = f'kmer_fallback_direct=true kmer_fallback_reason={reason} platform={platform} candidates={count}\n'
+		self._fallback_events = getattr(self, '_fallback_events', []) + [message]
+		for name in ('kmer_filtering.log', 'round.log'):
+			with open(os.path.join(self.roundInput.elongation.roundDir, name), 'a') as log:
+				log.write(message)
+		return self._get_reads_path(platform)
 
 	def minimap2(self):
 		# Import required modules
@@ -2143,8 +2133,12 @@ class FindExtensionReads(object):
 				print(f"Warning: Unable to delete existing file {alnname}: {e}")
 
 		# Check if k-mer filtering is enabled
-		kmer_filter_enabled = getattr(self.roundInput.elongation.base, 'kmer_filter', False)
+		from GapFillDefaults import enabled
+		policy = getattr(self.roundInput.elongation.base, 'kmer_filter', False)
+		kmer_filter_enabled = enabled(policy, file_prefix)
 
+		if data_type == 'mixed' and not kmer_filter_enabled and enabled(policy, 'ont'):
+			self.kmerfilter(self.roundInput.hifiInputSeq, self.kmer_size, self.kmer_num)
 		if kmer_filter_enabled:
 			# K-mer filtering is ENABLED - use single-process minimap2
 			print("=" * 80)
@@ -2167,17 +2161,8 @@ class FindExtensionReads(object):
 			# Use instance variables kmer_size and kmer_num
 			filtered_reads = self.kmerfilter(kmer_input_seq, kmer_size=self.kmer_size, kmer_num=self.kmer_num)
 
-			# 检查k-mer过滤结果
-			if filtered_reads and os.path.exists(filtered_reads) and os.path.getsize(filtered_reads) > 0:
-				reads_to_use = os.path.abspath(filtered_reads)
-				print(f"Using filtered reads file: {reads_to_use}, kmer_size={self.kmer_size}, kmer_num={self.kmer_num}")
-				# Use single-process minimap2 for filtered reads
-				return self._single_process_minimap2(reads_to_use, alnname, alnname1)
-			else:
-				# K-mer 粗筛没有结果，直接结束，不继续执行无意义的 minimap2
-				print(f"K-mer filtering returned no results (all partitions empty)")
-				print(f"This indicates no reads contain the seed k-mers, ending extension for this gap")
-				return None
+			reads_to_use = self._candidate_pool(filtered_reads, file_prefix)
+			return self._single_process_minimap2(reads_to_use, alnname, alnname1) if reads_to_use else None
 
 		else:
 			# K-mer filtering is DISABLED - check if we should use parallel minimap2
@@ -2247,11 +2232,12 @@ class FindExtensionReads(object):
 			# 首先尝试从 reads_info 获取 working 文件路径（如果有）
 			if hasattr(self.roundInput.elongation.base, 'reads_info'):
 				reads_info = self.roundInput.elongation.base.reads_info
-				if isinstance(reads_info, dict) and 'working_hifi' in reads_info:
+				if isinstance(reads_info, dict) and reads_info.get('working_hifi'):
 					working_hifi_path = reads_info['working_hifi']
-					if working_hifi_path and os.path.exists(working_hifi_path):
-						print(f"Using working HiFi file from reads_info: {working_hifi_path}")
-						return os.path.abspath(working_hifi_path)
+					if not os.path.isfile(working_hifi_path):
+						raise FileNotFoundError(f"Configured working HiFi reads file not found: {working_hifi_path}")
+					print(f"Using working HiFi file from reads_info: {working_hifi_path}")
+					return os.path.abspath(working_hifi_path)
 			
 			# 查找 HiFi processed 文件（后缀可能是 .fa 或 .fasta）
 			if os.path.exists(processed_reads_dir):
@@ -2302,11 +2288,12 @@ class FindExtensionReads(object):
 			# 首先尝试从 reads_info 获取 working 文件路径（如果有）
 			if hasattr(self.roundInput.elongation.base, 'reads_info'):
 				reads_info = self.roundInput.elongation.base.reads_info
-				if isinstance(reads_info, dict) and 'working_ont' in reads_info:
+				if isinstance(reads_info, dict) and reads_info.get('working_ont'):
 					working_ont_path = reads_info['working_ont']
-					if working_ont_path and os.path.exists(working_ont_path):
-						print(f"Using working ONT file from reads_info: {working_ont_path}")
-						return os.path.abspath(working_ont_path)
+					if not os.path.isfile(working_ont_path):
+						raise FileNotFoundError(f"Configured working ONT reads file not found: {working_ont_path}")
+					print(f"Using working ONT file from reads_info: {working_ont_path}")
+					return os.path.abspath(working_ont_path)
 			
 			# 查找 ONT processed 文件
 			if os.path.exists(processed_reads_dir):
@@ -2359,7 +2346,7 @@ class FindExtensionReads(object):
 		else:
 			raise ValueError(f"Invalid file_prefix: {file_prefix}")
 
-	def _single_process_minimap2(self, reads_to_use, alnname, alnname1):
+	def _single_process_minimap2(self, reads_to_use, alnname, alnname1, *, platform=None):
 		"""
 		Single-process minimap2 alignment (original strategy)
 
@@ -2377,74 +2364,24 @@ class FindExtensionReads(object):
 		# Get data type
 		data_type = getattr(self.roundInput.elongation.base, 'data_type', 'hifi')
 
-		# In mixed mode, choose correct input sequence based on reads type
-		if data_type == 'mixed':
-			# Determine reads type by checking reads path
-			reads_basename = os.path.basename(reads_to_use)
-			if 'hifi' in reads_basename.lower():
-				# HiFi reads - use HiFi input sequence
-				input_seq = self.roundInput.hifiInputSeq
-				preset = 'map-hifi'
-				print(f"Mixed mode: Using HiFi input sequence for HiFi reads")
-			elif 'ont' in reads_basename.lower():
-				# ONT reads - use ONT input sequence
-				input_seq = self.roundInput.ontInputSeq
-				preset = 'map-ont'
-				print(f"Mixed mode: Using ONT input sequence for ONT reads")
-			else:
-				# Fallback: use primary inputSeq
-				input_seq = self.roundInput.inputSeq
-				preset = 'map-hifi'
-				print(f"Warning: Mixed mode but cannot determine reads type from filename, using default input sequence")
-		else:
-			# Single data type mode - use primary inputSeq
-			input_seq = self.roundInput.inputSeq
-			# Choose minimap2 preset by data type: ONT-only uses map-ont; HiFi uses map-hifi
-			preset = 'map-ont' if data_type == 'ont' else 'map-hifi'
+		platform = platform or ('ont' if data_type=='ont' else 'hifi')
+		preset = 'map-' + platform
+		input_seq = (getattr(self.roundInput, platform+'InputSeq') if data_type == 'mixed'
+		             else self.roundInput.inputSeq)
 
 		# Ensure inputSeq uses absolute path
 		input_seq_abs = os.path.abspath(input_seq)
 		print(f"minimap2 using absolute paths: input_seq={input_seq_abs}, reads={reads_to_use}")
 
-		commandline = f"minimap2 -t {self.roundInput.elongation.base.thread} -U {SEED_MINIMIZER_BOUNDS} --secondary=no -Y -ax {preset} {input_seq_abs} {reads_to_use} | samtools view -bS >{alnname}"
+		from shlex import quote
+		commandline = f"minimap2 -t {self.roundInput.elongation.base.thread} -U {SEED_MINIMIZER_BOUNDS} --secondary=no -Y -ax {preset} {quote(input_seq_abs)} {quote(reads_to_use)} | samtools view -bS >{quote(alnname)}"
 
 		if self.strict_tools:
 			output = mapped_bam(commandline, alnname, [input_seq_abs, reads_to_use])
 			return alnname, commandline, str(output)
 
-		# If file already exists and is valid, return directly
-		if os.path.exists(alnname)==True and os.path.getsize(alnname)!=0 and os.path.exists(alnname1)==True and os.path.getsize(alnname1)!=0:
-			return alnname,commandline,str(0)
-		else:
-			# Use os.system() like v1 - no timeout limit (matches v1 behavior)
-			print(f"Executing command: {commandline}")
-			start_time = time.time()
-
-			output = mapper_command(commandline, self.strict_tools)
-			minimaptag = 1
-
-			# Retry up to 3 times if failed (matches v1 behavior)
-			if output != 0:
-				while output != 0:
-					print(f"minimap2 command execution failed, return code: {output}")
-					print(f"Retry {minimaptag} of minimap2 command...")
-					output = mapper_command(commandline, self.strict_tools)
-					minimaptag += 1
-					if minimaptag >= 3:
-						print("minimap2 cannot do proper alignment!!!")
-						sys.exit(1)
-
-			# Check output file size (no indexing to match v1 behavior)
-			if os.path.exists(alnname):
-				file_size = os.path.getsize(alnname)
-				if file_size == 0:
-					print(f"Warning: minimap2 generated BAM file size is 0 bytes")
-				else:
-					print(f"minimap2 generated BAM file size: {file_size} bytes")
-
-			elapsed_time = time.time() - start_time
-			print(f"Single-process minimap2 completed in {elapsed_time:.2f} seconds")
-			return alnname, commandline, str(output)
+		output = mapper_command(commandline, strict=True)
+		return alnname, commandline, str(output)
 
 	def readlog(self):
 		logfilet=open(self.log,'r')

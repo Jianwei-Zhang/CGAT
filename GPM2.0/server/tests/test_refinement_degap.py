@@ -15,7 +15,7 @@ from workspace_layout import initialize_workspace
 from refinement_tools import load_lock, fingerprint
 
 
-@unittest.skipUnless(shutil.which("samtools") and shutil.which("seqkit"), "samtools and seqkit required for indexed sequence and read preparation boundary")
+@unittest.skipUnless(shutil.which("samtools"), "samtools required for indexed sequence boundary")
 class DegapRefinedPublicationTests(unittest.TestCase):
     def setUp(self):
         # These fixtures simulate the producer, not subprocess resource collection.
