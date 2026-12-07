@@ -429,6 +429,119 @@ t.close_session(c,0)"""
         self.assertEqual(env2["resource_profile"]["summary"]["wall_s"], 12)
         self.assertEqual(env2["resource_profile"]["cutoff"], "final")
 
+    def test_seal_and_chain_legacy_multi_shard_interrupted_runs(self):
+        import json
+
+        layout = initialize_workspace(self.root, job_outputs=True, project_delivery=True)
+        (self.root / ".runtime/metadata").mkdir(parents=True, exist_ok=True)
+        (self.root / ".runtime/metadata/prepare_options.tsv").write_text("key\tvalue\nthreads\t64\n", encoding="utf-8")
+        (self.root / ".runtime/run_all").mkdir(parents=True, exist_ok=True)
+        (self.root / ".runtime/run_all/plan.tsv").write_text("grt_step1\tcmd\tlog\n", encoding="utf-8")
+
+        tr1 = Trace("legacy_r1")
+        u1 = tr1.begin(0, "prepare")
+        tr1.end(4, u1)
+        tr1.begin(4, "step1")
+        tr1.sample(9, rss=10 << 30, cpu=9.0)
+        d1 = self.root / ".runtime/metrics/invocations" / tr1.inv
+        d1.mkdir(parents=True, exist_ok=True)
+        (d1 / "timeline.jsonl").write_bytes(tr1.raw())
+
+        tr2 = Trace("legacy_r2")
+        tr2.begin(0, "step1")
+        tr2.sample(6, rss=20 << 30, cpu=6.0)
+        d2 = self.root / ".runtime/metrics/invocations" / tr2.inv
+        d2.mkdir(parents=True, exist_ok=True)
+        (d2 / "timeline.jsonl").write_bytes(tr2.raw())
+
+        tr3 = Trace("legacy_r3")
+        tr3.begin(0, "step1")
+        tr3.sample(11, rss=30 << 30, cpu=11.0)
+        d3 = self.root / ".runtime/metrics/invocations" / tr3.inv
+        d3.mkdir(parents=True, exist_ok=True)
+        (d3 / "timeline.jsonl").write_bytes(tr3.raw())
+
+        s1 = t.seal_interrupted_shard(self.root, tr1.inv)
+        s2 = t.seal_interrupted_shard(self.root, tr2.inv, parent_inv=tr1.inv)
+        s3 = t.seal_interrupted_shard(self.root, tr3.inv, parent_inv=tr2.inv)
+        self.assertIsNone(s1["parent_inv"])
+        self.assertEqual(s2["parent_inv"], tr1.inv)
+        self.assertTrue(s2["legacy_parent_link"])
+        self.assertEqual(s3["parent_inv"], tr2.inv)
+        self.assertTrue(s3["legacy_parent_link"])
+
+        b4_begin = t._binding(self.root, "run_r4")
+        self.assertEqual(t._parent(self.root, "run_r4", "full", b4_begin), (tr3.lineage, tr3.inv))
+
+        # Run #4 finishes LGZ + refinement baseline publication
+        fp = layout.path("metadata/grt_final_path.json")
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text('{"schema":1}\n', encoding="utf-8")
+        fp_sha = t.sha(fp.read_bytes())
+        base_path = layout.path(".runtime/refinement/lgz_baseline.json")
+        base_path.parent.mkdir(parents=True, exist_ok=True)
+        base_path.write_text(
+            json.dumps({"state": "committed", "binding": {"final_path_sha256": fp_sha}}), encoding="utf-8"
+        )
+        man = layout.path("report/manifest.json")
+        man.parent.mkdir(parents=True, exist_ok=True)
+        man.write_text(json.dumps({"run_id": "run_r4"}), encoding="utf-8")
+        from refine_report import automatic_overview_digest
+
+        ov = layout.path("06_report/report.html")
+        ov.parent.mkdir(parents=True, exist_ok=True)
+        ov.write_text("<html><body>lgz-r4</body></html>", encoding="utf-8")
+        ov_dig = automatic_overview_digest(ov)
+        req4 = {"run_id": "run_r4", "selected": []}
+        (self.root / ".runtime/refinement/requests").mkdir(parents=True, exist_ok=True)
+        (self.root / ".runtime/refinement/requests/run_r4.json").write_bytes(t.encode(req4))
+        b4_batch = {"schema": "cgat.refinement-batch", "schema_version": 1, "batch_id": "b" * 32,
+                    "status": "not_requested", "gap_count": 0, "exit_code": 0, "tools": {}}
+        (self.root / ".runtime/refinement/batches").mkdir(parents=True, exist_ok=True)
+        bp4 = self.root / ".runtime/refinement/batches" / ("b" * 32 + ".json")
+        bp4.write_bytes(t.encode(b4_batch))
+        comp4 = {"schema": "cgat.refinement-invocation", "schema_version": 1, "run_id": "run_r4",
+                 "request_sha256": t.sha(t.encode(req4)), "batch_id": "b" * 32,
+                 "batch_sha256": t.sha(bp4.read_bytes()),
+                 "overview_files": {"06_report/report.html": ov_dig}, "exit_code": 0}
+        (self.root / ".runtime/refinement/completions").mkdir(parents=True, exist_ok=True)
+        (self.root / ".runtime/refinement/completions/run_r4.json").write_bytes(t.encode(comp4))
+        (self.root / "04_refinement/automatic").mkdir(parents=True, exist_ok=True)
+        (self.root / "04_refinement/automatic/index.json").write_text(
+            json.dumps({"schema": "cgat.refinement-jobs-index.v1",
+                        "completion": ".runtime/refinement/completions/run_r4.json"}), encoding="utf-8"
+        )
+        tr4 = Trace("run_r4", lineage=tr3.lineage, parent=tr3.inv)
+        tr4.rs[0]["payload"]["baseline_digest"] = None
+        u4 = tr4.begin(0, "step1")
+        tr4.sample(5, rss=40 << 30, cpu=5.0)
+        tr4.end(5, u4)
+        tr4.close(5, "success")
+        b4_end = t._binding(self.root, "run_r4")
+        tr4.seal(self.root, b4_end)
+        s4_path = self.root / ".runtime/metrics/invocations" / tr4.inv / "closed.json"
+        s4 = json.loads(s4_path.read_text())
+        s4["lgz_run"] = "run_r4"
+        s4_path.write_bytes(t.encode(s4))
+
+        env = t.consolidate(self.root, tr4.inv, publish=True)
+        self.assertEqual(env["resource_profile"]["cutoff"], "final")
+        self.assertEqual([r["inv"] for r in env["selection"]], [tr1.inv, tr2.inv, tr3.inv, tr4.inv])
+        self.assertEqual(env["resource_profile"]["summary"]["wall_s"], 31)
+        prof = t.detached_profile(layout, "run_r4")
+        self.assertIsNotNone(prof)
+        self.assertEqual(prof["summary"]["wall_s"], 31)
+        self.assertEqual(prof["summary"]["tree_peak_bytes"], 40 << 30)
+
+        # Stripping legacy_parent_link must fail detached_profile verification and stop legacy chain walk
+        s3_path = self.root / ".runtime/metrics/invocations" / tr3.inv / "closed.json"
+        s3_bad = json.loads(s3_path.read_text())
+        s3_bad.pop("legacy_parent_link", None)
+        s3_path.write_bytes(t.encode(s3_bad))
+        self.assertIsNone(t.detached_profile(layout, "run_r4"))
+        env_unlinked = t.consolidate(self.root, tr4.inv, publish=False)
+        self.assertEqual([r["inv"] for r in env_unlinked["selection"]], [tr3.inv, tr4.inv])
+
     def test_stuck_final_writer_is_never_joined_by_lock_owner(self):
         started = threading.Event()
         release = threading.Event()

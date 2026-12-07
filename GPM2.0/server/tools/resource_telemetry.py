@@ -1474,11 +1474,14 @@ def _shard_incomplete(records):
     return tail.get("kind") != "close" or tail.get("payload", {}).get("status") != "success"
 
 
-def seal_interrupted_shard(root, inv):
+def seal_interrupted_shard(root, inv, *, parent_inv=None):
     """Seal an interrupted shard whose collector died before writing closed.json.
 
     Never modifies timeline.jsonl; binds exact on-disk bytes, last_seq, workspace,
     prepare_digest, and current binding so a clean resume can chain onto it.
+    For legacy interrupted shards created before parent_inv chaining existed, an
+    explicit parent_inv may link a verified interrupted predecessor in the same
+    workspace via closed.json without mutating timeline.jsonl.
     """
     from workspace_layout import WorkspaceLayout
 
@@ -1517,22 +1520,47 @@ def seal_interrupted_shard(root, inv):
             }
         )
         req_threads = number(op.get("env", {}).get("requested_threads"), integer=True)
+        ws_id = list((root.stat().st_dev, root.stat().st_ino))
+        prep = _prepare_digest(root)
+        op_parent = op.get("parent_inv")
+        legacy_link = False
+        if parent_inv is not None:
+            if not isinstance(parent_inv, str) or str(uuid.UUID(parent_inv)) != parent_inv or parent_inv == inv:
+                raise ValueError("invalid interrupted parent_inv")
+            if op_parent is not None and op_parent != parent_inv:
+                raise ValueError("cannot override recorded parent_inv")
+            parent_seal = _json(_shard(home, parent_inv) / "closed.json")
+            if not parent_seal.get("interrupted_recovery") or not _same_workspace_id(parent_seal.get("workspace"), ws_id):
+                raise ValueError("legacy parent_inv must reference a sealed interrupted shard in this workspace")
+            pb = parent_seal.get("binding") or {}
+            if binding.get("baseline_digest"):
+                if pb.get("baseline_digest") != binding["baseline_digest"] or pb.get("completion_digest"):
+                    raise ValueError("legacy parent_inv baseline mismatch")
+            else:
+                if pb.get("baseline_digest") or pb.get("completion_digest") or not prep or parent_seal.get("prepare_digest") != prep:
+                    raise ValueError("legacy parent_inv prepare_digest mismatch")
+            effective_parent = parent_inv
+            legacy_link = op_parent is None
+        else:
+            effective_parent = op_parent
         seal = dict(
             last_seq=records[-1]["seq"],
             digest=checksum.hexdigest(),
             binding=binding,
-            prepare_digest=_prepare_digest(root),
+            prepare_digest=prep,
             delivery=None,
-            parent_inv=op.get("parent_inv"),
+            parent_inv=effective_parent,
             run_id=run,
             lgz_run=lgz_run,
             planned=planned,
             requested_threads=[req_threads] if req_threads else [],
             products=_product_receipts(root, run),
-            workspace=list((root.stat().st_dev, root.stat().st_ino)),
+            workspace=ws_id,
             lineage=op["lineage"],
             interrupted_recovery=True,
         )
+        if legacy_link:
+            seal["legacy_parent_link"] = True
         atomic(fd, "closed.json", encode(seal))
     consolidate(root, inv, publish=False)
     return seal
@@ -1550,6 +1578,9 @@ def consolidate(root, inv, *, publish=True):
     seen = set()
     bytes_left = 128 << 20
     lineage = None
+    expected_lineage = None
+    allow_legacy_lineage = False
+    ws_root = [root.stat().st_dev, root.stat().st_ino]
     while inv:
         if inv in seen or len(seen) > 128:
             raise ValueError("invalid invocation chain")
@@ -1587,16 +1618,39 @@ def consolidate(root, inv, *, publish=True):
             )
         if close["digest"] != checksum.hexdigest():
             raise ValueError("shard digest")
-        if records[0]["inv"] != inv or close["last_seq"] != seq or lineage not in (None, op["lineage"]):
+        if records[0]["inv"] != inv or close["last_seq"] != seq:
             raise ValueError("lineage mismatch")
+        if allow_legacy_lineage and not _same_workspace_id(close.get("workspace"), ws_root):
+            raise ValueError("lineage mismatch")
+        if expected_lineage is None:
+            expected_lineage = op["lineage"]
+        elif op["lineage"] != expected_lineage:
+            if not allow_legacy_lineage:
+                raise ValueError("lineage mismatch")
+            expected_lineage = op["lineage"]
+        if lineage is None:
+            lineage = op["lineage"]
         planned.update(choice(u, UNITS) for u in close.get("planned", []))
         grants.append(close.get("requested_threads", []))
         products.append(close.get("products", []))
-        lineage = op["lineage"]
         selected.append(dict(inv=inv, run_id=op["run_id"], last_seq=seq, **close["binding"]))
         seals.append(close)
         shards.append(records)
-        inv = op["parent_inv"]
+        next_inv = op["parent_inv"]
+        if (
+            next_inv is None
+            and close.get("interrupted_recovery")
+            and close.get("legacy_parent_link")
+            and close.get("parent_inv")
+            and _same_workspace_id(close.get("workspace"), ws_root)
+        ):
+            next_inv = close["parent_inv"]
+            allow_legacy_lineage = True
+            expected_lineage = None
+        else:
+            allow_legacy_lineage = False
+            expected_lineage = op["lineage"]
+        inv = next_inv
     shards.reverse()
     selected.reverse()
     seals.reverse()
@@ -2810,12 +2864,16 @@ def detached_profile(layout, run):
         or not all(binding[k] == last[k] for k in binding)
     ):
         return None
+    closed_list = [_json(_shard(home, row["inv"]) / "closed.json") for row in selection]
     previous = None
-    for row in selection:
-        closed = _json(_shard(home, row["inv"]) / "closed.json")
+    for idx, (row, closed) in enumerate(zip(selection, closed_list)):
+        legacy_ancestor = any(
+            c.get("interrupted_recovery") and c.get("legacy_parent_link")
+            for c in closed_list[idx + 1 :]
+        )
         if (
             not _same_workspace_id(closed["workspace"], seal["workspace"])
-            or closed["lineage"] != envelope["lineage"]
+            or (not legacy_ancestor and closed["lineage"] != envelope["lineage"])
             or closed.get("parent_inv") != previous
             or closed["last_seq"] != row["last_seq"]
             or closed["run_id"] != row["run_id"]
