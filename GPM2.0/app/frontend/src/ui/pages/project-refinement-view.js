@@ -73,7 +73,9 @@ const COPY = {
     resumePriorityAction: "恢复按优先级",
     modeLabels: { priority: "优先级", pin: "已锁定", none: "已撤销", legacy_locked: "旧版锁定" },
     scopeCountsSummary: "Gap {ga}/{gad} · Tel {ta}/{tad}",
-    tableColumns: ["来源 / 批次", "工具", "闭合或延伸 / 总数", "涉及 Chr", ""],
+    tableColumns: ["来源 / 批次", "类型", "工具", "完成度", "涉及 Chr", ""],
+    resultColumnHelp: "分子为通过校验的闭合 Gap 或延伸端粒数，分母为对应目标位点总数；下方显示当前项目已采纳的数量。",
+    familyLabels: { gap: "Gap", tel: "端粒", mixed: "Gap + 端粒" },
     importingAction: "正在导入精修结果...",
     workingAction: "正在更新精修状态...",
     dismissNotice: "关闭",
@@ -153,7 +155,9 @@ const COPY = {
     resumePriorityAction: "Resume priority",
     modeLabels: { priority: "Priority", pin: "Pinned", none: "Undone", legacy_locked: "Legacy locked" },
     scopeCountsSummary: "Gap {ga}/{gad} · Tel {ta}/{tad}",
-    tableColumns: ["Source / Batch", "Tool", "Closed or extended / Total", "Chr", ""],
+    tableColumns: ["Source / Batch", "Type", "Tool", "Resolved", "Chr", ""],
+    resultColumnHelp: "Numerator: verified closed gaps or extended telomeres; denominator: target loci count. The adopted count below reflects loci active in this project.",
+    familyLabels: { gap: "Gap", tel: "Tel", mixed: "Gap + Tel" },
     importingAction: "Importing refinement results...",
     workingAction: "Updating refinement state...",
     dismissNotice: "Dismiss",
@@ -1010,10 +1014,19 @@ function buildRefinementOverviewGroups({ auto, manual }, copy, context = {}) {
   const baselineTotalGaps = Math.max(0, Number(auto.baselineTotalGapCount || 0));
 
   const autoRows = [];
-  const reportedTools = new Set();
+  const reportedFamilyTools = new Set();
+  const markReported = (scopeKind, toolKey) => {
+    if (!toolKey) return;
+    if (scopeKind === "mixed") {
+      reportedFamilyTools.add(`gap:${toolKey}`);
+      reportedFamilyTools.add(`tel:${toolKey}`);
+    } else {
+      reportedFamilyTools.add(`${scopeKind || "gap"}:${toolKey}`);
+    }
+    reportedFamilyTools.add(`any:${toolKey}`);
+  };
   for (const effect of auto.effects) {
     const toolKey = normalizeString(effect.tool).toLowerCase();
-    reportedTools.add(toolKey);
     const filled = normalizeNonNegativeIntOrNull(effect.closed);
     const id = effect.version_id ?? effect.versionId;
     const version = /^[a-f0-9]{64}$/.test(id || "") ? { id, tool: effect.tool } : null;
@@ -1026,6 +1039,7 @@ function buildRefinementOverviewGroups({ auto, manual }, copy, context = {}) {
       ?? effect.projectAdoptedGaps,
     );
     const adoptionScope = resolveAutoEffectAdoptionScope(effect, context);
+    markReported(adoptionScope, toolKey);
     const explicitTotal = normalizeNonNegativeIntOrNull(effect.original_gaps ?? effect.originalGaps);
     const summedTotal = [effect.closed, effect.partial, effect.unfilled, effect.rejected]
       .every((v) => normalizeNonNegativeIntOrNull(v) !== null)
@@ -1044,6 +1058,7 @@ function buildRefinementOverviewGroups({ auto, manual }, copy, context = {}) {
           ? auto.chromosomes
           : []));
     autoRows.push({
+      family: adoptionScope === "tel" ? "tel" : adoptionScope === "mixed" ? "mixed" : "gap",
       tool: formatToolLabel(effect.tool, adoptionScope === "tel" ? "tel" : "gap") + (version && auto.effects.filter((e) => e.tool === effect.tool).length > 1 ? ` · ${id.slice(0, 8)}` : ""),
       version, adopted, adoptionScope,
       filled,
@@ -1052,12 +1067,15 @@ function buildRefinementOverviewGroups({ auto, manual }, copy, context = {}) {
     });
   }
   for (const toolKey of autoChrByTool.keys()) {
-    if (reportedTools.has(toolKey)) continue;
+    if (reportedFamilyTools.has(`any:${toolKey}`)) continue;
     // Older packages record edited segments, not verified closures.
     const filled = null;
     const total = baselineTotalGaps || null;
+    const inferredFamily = TEL_ONLY_AUTO_TOOLS.has(toolKey) ? "tel" : "gap";
+    markReported(inferredFamily, toolKey);
     autoRows.push({
-      tool: toolKey === "unknown" ? "—" : formatToolLabel(toolKey),
+      family: inferredFamily,
+      tool: toolKey === "unknown" ? "—" : formatToolLabel(toolKey, inferredFamily),
       filled,
       total,
       chromosomes: [...(autoChrByTool.get(toolKey) || [])],
@@ -1087,7 +1105,7 @@ function buildRefinementOverviewGroups({ auto, manual }, copy, context = {}) {
         if (!ordered.includes(t)) ordered.push(t);
       }
       for (const toolKey of ordered) {
-        if (reportedTools.has(toolKey)) continue;
+        if (reportedFamilyTools.has(`${family}:${toolKey}`)) continue;
         let total = 0;
         let filled = 0;
         let adopted = 0;
@@ -1118,6 +1136,7 @@ function buildRefinementOverviewGroups({ auto, manual }, copy, context = {}) {
           }
         }
         autoRows.push({
+          family,
           tool: formatScopeToolLabel(family, toolKey),
           version: null,
           adopted,
@@ -1132,7 +1151,11 @@ function buildRefinementOverviewGroups({ auto, manual }, copy, context = {}) {
     appendScopeTools("tel", MANUAL_REFINEMENT_TEL_TOOLS);
   }
 
+  const familyOrder = { gap: 0, tel: 1, mixed: 2 };
+  const sortRowsByFamily = (rows) => rows.sort((a, b) => (familyOrder[a.family] ?? 9) - (familyOrder[b.family] ?? 9));
+
   if (autoRows.length) {
+    sortRowsByFamily(autoRows);
     const genShort = normalizeString(autoScope?.activeGeneration).slice(0, 8);
     groups.push({
       key: "auto",
@@ -1179,6 +1202,7 @@ function buildRefinementOverviewGroups({ auto, manual }, copy, context = {}) {
     const manualRows = [];
     for (const stat of toolStats.values()) {
       manualRows.push({
+        family: stat.family,
         tool: formatToolLabel(stat.toolKey, stat.family) || "—",
         filled: batch.isLegacyOnly ? null : stat.filled,
         total: stat.total,
@@ -1189,12 +1213,14 @@ function buildRefinementOverviewGroups({ auto, manual }, copy, context = {}) {
     }
     if (!manualRows.length) {
       manualRows.push({
+        family: "gap",
         tool: "—",
         filled: null,
         total: null,
         chromosomes: [...batch.changedChromosomes],
       });
     }
+    sortRowsByFamily(manualRows);
     groups.push({
       key: batchKey,
       kind: "manual-imported",
@@ -1225,6 +1251,7 @@ function buildRefinementOverviewGroups({ auto, manual }, copy, context = {}) {
     const pendingRows = [];
     for (const stat of toolStats.values()) {
       pendingRows.push({
+        family: stat.family,
         tool: formatToolLabel(stat.toolKey, stat.family) || "—",
         filled: null,
         total: stat.total,
@@ -1233,12 +1260,14 @@ function buildRefinementOverviewGroups({ auto, manual }, copy, context = {}) {
     }
     if (!pendingRows.length) {
       pendingRows.push({
+        family: "gap",
         tool: "—",
         filled: null,
         total: batch.lociCount || null,
         chromosomes: [],
       });
     }
+    sortRowsByFamily(pendingRows);
     groups.push({
       key: batchKey,
       kind: "manual-pending",
@@ -1276,7 +1305,7 @@ function toolPreviewButton({ tool: label, version }, ui, copy) {
   return button;
 }
 
-function toolPreviewDetails(version, ui, copy, locale) {
+function toolPreviewDetails(version, ui, copy, locale, colSpan = 6) {
   if (!version || ui.previewId !== version.id || ui.previewTool !== version.tool) return "";
   const data = ui.previewData;
   const counts = new Intl.NumberFormat(locale === "en" ? "en-US" : "zh-CN");
@@ -1284,7 +1313,7 @@ function toolPreviewDetails(version, ui, copy, locale) {
   const details = ui.previewError ? `<span role="alert">${escapeHtml(ui.previewError)}</span>`
     : !data ? `<span role="status">${escapeHtml(copy.loadingVersion)}</span>`
     : `<p class="muted">${escapeHtml(copy.previewHint)} <code>${escapeHtml(version.id.slice(0, 12))}</code></p>${decisions ? `<p>${escapeHtml(decisions)}</p>` : ""}<table><thead><tr>${copy.recordHeaders.map((h) => `<th scope="col">${escapeHtml(h)}</th>`).join("")}</tr></thead><tbody>${data.chromosomes.map((c) => `<tr><th scope="row">${escapeHtml(c.chr)}</th>${[c.bp,c.segments,c.gapSegments].map((n) => `<td>${escapeHtml(counts.format(n))}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
-  return `<tr class="project-refinement-detail-row"><td colspan="5">${details}${renderBackboneComparison(data?.backbone, locale, escapeAttr)}</td></tr>`;
+  return `<tr class="project-refinement-detail-row"><td colspan="${colSpan}">${details}${renderBackboneComparison(data?.backbone, locale, escapeAttr)}</td></tr>`;
 }
 
 let previewRequest = 0;
@@ -1694,9 +1723,30 @@ export function renderProjectRefinementCard(state) {
     ? `<p class="muted project-refinement-copy-status" role="status">${escapeHtml(ui.copyFeedback)}</p>`
     : "";
 
+  const hasActionColumn = groups.some((group) => (
+    (group.kind === "manual-pending" && Boolean(group.command))
+    || (group.kind === "auto" && group.rows.some((row) => Boolean(row.version)))
+  ));
+  const colCount = hasActionColumn ? 6 : 5;
+  const visibleColumns = hasActionColumn ? copy.tableColumns : copy.tableColumns.slice(0, 5);
+
+  const renderFamilyBadge = (family) => {
+    const normalized = family === "tel" || family === "mixed" ? family : "gap";
+    const label = copy.familyLabels?.[normalized] || normalized;
+    return `<span class="project-refinement-kind-badge is-kind-${escapeAttr(normalized)}" data-refinement-kind="${escapeAttr(normalized)}">${escapeHtml(label)}</span>`;
+  };
+
+  const theadCells = visibleColumns.map((col, colIndex) => {
+    if (colIndex === 3 && copy.resultColumnHelp) {
+      return `<th scope="col"><span class="project-refinement-th-label"><span>${escapeHtml(col)}</span><span class="project-refinement-col-help" tabindex="0" role="img" aria-label="${escapeAttr(copy.resultColumnHelp)}" data-app-tooltip="${escapeAttr(copy.resultColumnHelp)}">?</span></span></th>`;
+    }
+    return `<th scope="col">${escapeHtml(col)}</th>`;
+  }).join("");
+
   const tbodyMarkup = groups.map((group, groupIndex) => {
     const rowSpan = group.rows.length;
-    const spanEndClass = groupIndex === groups.length - 1 ? " is-last-row-span" : "";
+    const isLastGroup = groupIndex === groups.length - 1;
+    const spanEndClass = isLastGroup ? " is-last-row-span" : "";
     const groupHeaderCell = `<td class="project-refinement-group-cell${spanEndClass}" rowspan="${rowSpan}">
       <div class="project-refinement-group-label">
         <span class="project-refinement-group-title">${escapeHtml(group.headerTitle)}</span>
@@ -1704,26 +1754,57 @@ export function renderProjectRefinementCard(state) {
         ${group.tag ? `<span class="project-refinement-badge ${group.kind === "manual-pending" ? "is-warn" : "is-neutral"}">${escapeHtml(group.tag)}</span>` : ""}
       </div>
     </td>`;
-    const actionCell = group.kind === "manual-pending" && group.command
-      ? `<td class="project-refinement-action-cell${spanEndClass}" rowspan="${rowSpan}">
-          <button
-            type="button"
-            class="button ghost project-refinement-locate"
-            data-project-refinement-copy="${escapeAttr(group.command)}"
-            data-app-tooltip="${escapeAttr(group.command)}"
-          >${escapeHtml(copy.copyCommand)}</button>
-        </td>`
-      : `<td class="project-refinement-action-cell${spanEndClass}" rowspan="${rowSpan}"></td>`;
+    const actionCell = hasActionColumn
+      ? (group.kind === "manual-pending" && group.command
+        ? `<td class="project-refinement-action-cell${spanEndClass}" rowspan="${rowSpan}">
+            <button
+              type="button"
+              class="button ghost project-refinement-locate"
+              data-project-refinement-copy="${escapeAttr(group.command)}"
+              data-app-tooltip="${escapeAttr(group.command)}"
+            >${escapeHtml(copy.copyCommand)}</button>
+          </td>`
+        : `<td class="project-refinement-action-cell${spanEndClass}" rowspan="${rowSpan}"></td>`)
+      : "";
 
-    const toolRowsHtml = group.rows.map((row, idx) => `<tr class="project-refinement-row${idx === 0 ? " is-group-start" : ""}">
+    // Compute contiguous family runs (e.g. Gap rows then Tel rows) within the same batch
+    // so mixed Gap + Tel batches visually group their type cell cleanly.
+    const familyRunSpans = new Map();
+    let runStart = 0;
+    while (runStart < group.rows.length) {
+      const fam = group.rows[runStart].family || "gap";
+      let runEnd = runStart + 1;
+      while (runEnd < group.rows.length && (group.rows[runEnd].family || "gap") === fam) {
+        runEnd += 1;
+      }
+      familyRunSpans.set(runStart, { family: fam, span: runEnd - runStart, endsAtBottom: runEnd === group.rows.length });
+      runStart = runEnd;
+    }
+
+    const toolRowsHtml = group.rows.map((row, idx) => {
+      const familyRun = familyRunSpans.get(idx);
+      const isFamilyStart = Boolean(familyRun) && idx > 0;
+      const familySpanEndClass = familyRun && isLastGroup && familyRun.endsAtBottom ? " is-last-row-span" : "";
+      const familyCell = familyRun
+        ? `<td class="project-refinement-kind-cell${familySpanEndClass}" rowspan="${familyRun.span}">${renderFamilyBadge(familyRun.family)}</td>`
+        : "";
+      const ratioContent = `<div class="project-refinement-ratio-stack">${renderRatioCell(row)}${row.adopted != null ? `<small class="project-refinement-adopted">${escapeHtml(formatProjectAdoptionLabel(row, copy))}</small>` : ""}</div>`;
+      const rowActionCell = hasActionColumn
+        ? (group.kind === "auto"
+          ? `<td class="project-refinement-action-cell">${toolPreviewButton(row, ui, copy)}</td>`
+          : (idx === 0 ? actionCell : ""))
+        : "";
+      return `<tr class="project-refinement-row${idx === 0 ? " is-group-start" : ""}${isFamilyStart ? " is-family-start" : ""}">
       ${idx === 0 ? groupHeaderCell : ""}
+      ${familyCell}
       <th scope="row" class="project-refinement-tool-cell">${escapeHtml(row.tool)}</th>
-      <td class="project-refinement-ratio-cell numeric">${renderRatioCell(row)}${row.adopted != null ? `<small>${escapeHtml(formatProjectAdoptionLabel(row, copy))}</small>` : ""}</td>
+      <td class="project-refinement-ratio-cell numeric">${ratioContent}</td>
       <td class="project-refinement-chr-cell">${renderChromosomesCell(row.chromosomes)}</td>
-      ${group.kind === "auto" ? `<td class="project-refinement-action-cell">${toolPreviewButton(row, ui, copy)}</td>` : (idx === 0 ? actionCell : "")}
-    </tr>`).join("");
+      ${rowActionCell}
+    </tr>`;
+    }).join("");
 
-    return `${toolRowsHtml}${group.rows.map((row) => toolPreviewDetails(row.version, ui, copy, state?.locale)).join("")}`;
+    return `${toolRowsHtml}${group.rows.map((row) => toolPreviewDetails(row.version, ui, copy, state?.locale, colCount)).join("")}`;
   }).join("");
 
   return `<section id="project-refinement" class="project-refinement project-collapsible-section" data-section-expanded="${expanded}" aria-labelledby="project-refinement-title" aria-busy="${inFlightForCurrentProject}">
@@ -1744,8 +1825,8 @@ export function renderProjectRefinementCard(state) {
       ${copyFeedbackMarkup}
       ${hydrationBanner}
       ${groups.length
-        ? `<div class="project-refinement-table-scroll" tabindex="0" role="region" aria-label="${escapeAttr(copy.sectionTitle)}"><table class="project-refinement-table" aria-labelledby="project-refinement-title">
-            <thead><tr>${copy.tableColumns.map((col) => `<th scope="col">${escapeHtml(col)}</th>`).join("")}</tr></thead>
+        ? `<div class="project-refinement-table-scroll" tabindex="0" role="region" aria-label="${escapeAttr(copy.sectionTitle)}"><table class="project-refinement-table${hasActionColumn ? " has-action-column" : ""}" aria-labelledby="project-refinement-title">
+            <thead><tr>${theadCells}</tr></thead>
             <tbody>${tbodyMarkup}</tbody>
           </table></div>`
         : (!hydrationBanner ? `<p class="muted project-refinement-note">${escapeHtml(copy.emptyNote)}</p>` : "")}

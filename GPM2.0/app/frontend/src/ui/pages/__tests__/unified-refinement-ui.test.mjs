@@ -178,6 +178,10 @@ test("unified Project -> Refinement card renders Gap + Tel tool scopes, Light hy
   assert.equal((html.match(/data-project-refinement-import/g) || []).length, 1);
   assert.match(html, /data-ref-hydration-banner/);
   assert.match(html, /<table class="project-refinement-table"/);
+  assert.doesNotMatch(html, /has-action-column/);
+  assert.match(html, /<span>Resolved<\/span><span class="project-refinement-col-help"[^>]*data-app-tooltip="[^"]+">\?<\/span>/);
+  assert.match(html, /<td class="project-refinement-kind-cell" rowspan="3"><span class="project-refinement-kind-badge is-kind-gap" data-refinement-kind="gap">Gap<\/span><\/td>/);
+  assert.match(html, /<tr class="project-refinement-row is-family-start">\s*<td class="project-refinement-kind-cell is-last-row-span" rowspan="2"><span class="project-refinement-kind-badge is-kind-tel" data-refinement-kind="tel">Tel<\/span><\/td>/);
   assert.match(html, /DEGAP GapFiller<\/th>/);
   assert.match(html, /TGS-GapCloser<\/th>/);
   assert.match(html, /quarTeT<\/th>/);
