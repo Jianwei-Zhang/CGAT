@@ -414,8 +414,10 @@ class MeasuredScreenGiantAdmission(unittest.TestCase):
                 self.assertGreaterEqual(p.prices(t)[1], 69 * G)
 
     def test_shared_host_and_lost_verified_room_restore_pilot(self):
-        for s in (sample(320, meter.ProcSample), sample()._replace(own=208 * G),
-                  sample()._replace(bound=70 * G), sample()._replace(host=60 * G)):
+        # Dynamic screen stays active down to >40% free (<=60% used) on verified
+        # job meters, and falls back to L/3 pilot once own <= 40% L or on shared host.
+        for s in (sample(320, meter.ProcSample), sample()._replace(own=128 * G),
+                  sample()._replace(bound=60 * G), sample()._replace(host=55 * G)):
             p = Policy(sample(), 32, GIANT, 32 * G)
             t = self.giant(0)
             self.train(p, t, 16 * G)
@@ -423,33 +425,74 @@ class MeasuredScreenGiantAdmission(unittest.TestCase):
             self.assertEqual(p.prices(t), ((s.limit + 2) // 3,) * 2)
             self.assertFalse(p.fits(t, [row(t), row(t)], 0))
 
+        # Between 40% and 65% free (e.g. 50% used on 160/320 GiB), dynamic screen
+        # remains active instead of collapsing to L/3 drain.
+        for cls in (meter.FastSample, meter.JobProcSample):
+            s = sample(160, cls)._replace(own=80 * G, bound=80 * G, host=200 * G)
+            p = Policy(sample(160, cls), 32, GIANT, 24 * G)
+            t = self.giant(0)
+            self.train(p, t, 12 * G)
+            p.sample = s
+            self.assertTrue(p.dynamic_screen(t))
+            self.assertEqual(p.prices(t), (18 * G, max(4 * t.base, 24 * G)))
+
         # A running generation cannot release its launch reservation just
         # because the meter stopped qualifying its cohort for new admissions.
         p = Policy(sample(320), 32, GIANT, 32 * G)
         self.train(p, t, 72 * G)
         t.screen_quote = p.prices(t)
-        p.sample = p.sample._replace(own=208 * G)
+        p.sample = p.sample._replace(own=128 * G)
         self.assertEqual(p.prices(self.giant(1)), ((320 * G + 2) // 3,) * 2)
         self.assertEqual(p.charge_row(t, 0, 0, False), (144 * G, 144 * G, 0))
 
-    def test_live_spike_freezes_against_launch_quote_even_after_repricing(self):
-        for relative in (True, False):
-            p = Policy(sample(320), 32, GIANT, 32 * G)
-            t = self.giant(10)
-            t.base = 10 * G
-            self.train(p, t, 16 * G)
-            t.screen_quote = p.prices(t)
-            self.assertEqual(t.screen_quote, (24 * G, 40 * G))
-            p.tick(p.sample._replace(at=2), [(t, 20 * G, 23 * G, 0)], True)
-            self.assertFalse(p.stats(t).frozen)
-            self.assertGreater(p.prices(t)[1], 40 * G)
-            rss, peak = (36 * G, 36 * G) if relative else (2 * G, 40 * G + 1)
-            p.tick(p.sample._replace(at=4, own=205 * G), [(t, rss, peak, 0)], True)
-            self.assertTrue(p.stats(t).frozen)
-            p.tick(sample(320)._replace(at=130), [], True)
-            self.assertEqual(p.width, 4)
-            self.assertEqual(p.prices(t), ((320 * G + 2) // 3,) * 2)
-            self.assertFalse(p.fits(t, [row(t), row(t)], 130))
+    def test_live_spike_recalibrates_mild_then_freezes_on_severe_or_repeat_or_pressure(self):
+        # 1) Mild first exceedance while ample verified room remains (>40% free)
+        #    recalibrates cohort danger upward without cutting width or L/3 freeze.
+        base_s = sample(320)._replace(own=205 * G, bound=205 * G)
+        p = Policy(base_s, 32, GIANT, 32 * G)
+        p.width = 8
+        t = self.giant(10)
+        t.base = 10 * G
+        self.train(p, t, 16 * G)
+        t.screen_quote = p.prices(t)
+        self.assertEqual(t.screen_quote, (24 * G, 40 * G))
+        # Staying inside reserved upper bound (36G <= 40G) is NOT a spike.
+        p.tick(base_s._replace(at=2), [(t, 36 * G, 36 * G, 0)], True)
+        self.assertFalse(p.stats(t).frozen)
+        self.assertEqual(p.stats(t).spikes, 0)
+        # Mild first exceedance (42G > 40G, <= 60G, <= L/4=80G) recalibrates without freezing.
+        p.tick(base_s._replace(at=4), [(t, 42 * G, 42 * G, 0)], True)
+        self.assertFalse(p.stats(t).frozen)
+        self.assertEqual(p.width, 8)
+        self.assertEqual(p.stats(t).spikes, 1)
+        self.assertGreaterEqual(p.prices(self.giant(11))[1], 84 * G)
+
+        # 2) A second distinct task exceeding its launch quote DOES freeze.
+        t2 = self.giant(12)
+        t2.base = 10 * G
+        t2.screen_quote = (24 * G, 40 * G)
+        p.tick(base_s._replace(at=6), [(t2, 42 * G, 42 * G, 0)], True)
+        self.assertTrue(p.stats(t2).frozen)
+        self.assertEqual(p.width, 4)
+
+        # 3) A single severe spike (> max(1.5*H, L/4)) freezes immediately,
+        #    and heavy screen unfreezes after 4 quiet completions & 120s quiet.
+        p2 = Policy(base_s, 32, GIANT, 32 * G)
+        p2.width = 8
+        s1 = self.giant(20)
+        s1.base = 10 * G
+        self.train(p2, s1, 16 * G)
+        s1.screen_quote = p2.prices(s1)
+        p2.tick(base_s._replace(at=4), [(s1, 2 * G, 81 * G, 0)], True)
+        self.assertTrue(p2.stats(s1).frozen)
+        self.assertEqual(p2.width, 4)
+        self.assertEqual(p2.prices(s1), (162 * G, 162 * G))
+        self.assertFalse(p2.fits(s1, [row(s1)], 4))
+        for k in range(4):
+            p2.stats(s1).observe(f"recover-{k}", s1.base, 16 * G)
+        p2.tick(base_s._replace(at=130), [(s1, 10 * G, 16 * G, 0)], True)
+        self.assertFalse(p2.stats(s1).frozen)
+        self.assertEqual(p2.stats(s1).spikes, 0)
 
     def controller(self):
         s = sample(160)._replace(own=145 * G, bound=145 * G, host=300 * G)
@@ -458,7 +501,7 @@ class MeasuredScreenGiantAdmission(unittest.TestCase):
         return Controller(legacy, Event(), "manual", (None, "", s.limit), s, 24 * G)
 
     def test_completion_only_exceedance_freezes_after_room_loss(self):
-        for size, final_peak in ((210_000_000, 40 * G), (311_000_000, 36 * G)):
+        for size, final_peak in ((210_000_000, 40 * G), (311_000_000, 48 * G)):
             with self.subTest(size=size):
                 ctrl = self.controller()
                 p = ctrl.policy
@@ -468,8 +511,9 @@ class MeasuredScreenGiantAdmission(unittest.TestCase):
                 ctrl._dispatch(0)
                 run, w, a = ctrl.legacy.pool.submit.call_args.args
                 self.assertEqual(a.admit_price, 24 * G)
-                self.assertEqual(final_peak > a.admit_upper, size == 210_000_000)
-                ctrl.sample = p.sample = ctrl.sample._replace(own=103 * G)
+                self.assertGreater(final_peak, a.admit_upper)
+                # Room loss (<=40% free = 64 GiB on 160 GiB) forces freeze & pressure_exit.
+                ctrl.sample = p.sample = ctrl.sample._replace(own=64 * G, bound=64 * G)
                 run(w, a)
                 self.assertTrue(p.stats(t).frozen)
                 self.assertTrue(ctrl.pressure_exit)
@@ -659,17 +703,75 @@ class ColdScreenReplay(unittest.TestCase):
                 ctrl._dispatch(0)
                 _, upper = t.screen_quote
                 self.assertLess(upper, p.sample.limit // 3)
-                spike = upper + 1
-                p.tick(p.sample._replace(at=2), [(t, G, spike, 0)], True)
+                # Mild 1st surprise recalibrates without cutting width; severe surprise freezes.
+                mild = upper + 1
+                p.tick(p.sample._replace(at=2), [(t, G, mild, 0)], True)
+                self.assertFalse(p.stats(t).frozen)
+                self.assertEqual(p.width, 8)
+                self.assertGreaterEqual(p.prices(other)[1], 2 * mild)
+                severe = max(upper + upper // 2, p.sample.limit // 4) + G
+                p.tick(p.sample._replace(at=3), [(t, G, severe, 0)], True)
                 self.assertTrue(p.stats(t).frozen)
                 self.assertEqual(p.width, 4)
-                self.assertGreaterEqual(p.prices(other)[0], max((p.sample.limit + 2) // 3, 2 * spike))
-                self.assertFalse(p.fits(other, [row(t)], 2))
+                self.assertGreaterEqual(p.prices(other)[0], max((p.sample.limit + 2) // 3, 2 * severe))
+                self.assertFalse(p.fits(other, [row(t)], 3))
                 for at, own in ((4, 56), (6, 32), (8, 32)):
                     p.tick(p.sample._replace(at=at, own=own * G), [row(t)], True)
                     self.assertTrue(p.braked)
                     self.assertFalse(p.fits(self.peer(t), [], at))
                 self.assertTrue(p.alarm)
+
+    def test_aged_heavy_blocked_by_running_heavy_keeps_ordinary_backfilling(self):
+        for cls in (meter.FastSample, meter.JobProcSample):
+            with self.subTest(meter=cls.__name__), patch("time.monotonic", return_value=0) as clock:
+                ctrl = self.controller(cls, capacity=8)
+                p = ctrl.policy
+                # Start 3 heavy tasks that fill heavy capacity (3*32G=96G; 4th=128G > 125G).
+                heavies = [self.submit(ctrl, f"h{i}", 168_000_000) for i in range(3)]
+                for i, h in enumerate(heavies):
+                    p.stats(h.task).observe(f"seed-{i}", h.task.base, 16 * G)
+                    for a in ctrl.active.values():
+                        a.rss = a.peak = a.private = 16 * G
+                    clock.return_value = i * 4
+                    own_g = 149 - len(ctrl.active) * 16
+                    ctrl.sample = p.sample = p.sample._replace(at=i * 4, own=own_g * G, bound=own_g * G)
+                    ctrl._dispatch(i * 4)
+                self.assertEqual(len(ctrl.active), 3)
+                # Queue an aged heavy waiter + a newer heavy + 12 short ordinary tasks.
+                aged_h = self.submit(ctrl, "aged-heavy", 168_000_000)
+                clock.return_value = 350
+                newer_h = self.submit(ctrl, "newer-heavy", 168_000_000, "other")
+                smalls = [self.submit(ctrl, f"small-{i}", 2_000_000, "other") for i in range(20)]
+                clock.return_value = 400
+                for a in ctrl.active.values():
+                    a.rss = a.peak = a.private = 16 * G
+                ctrl.sample = p.sample = p.sample._replace(at=400, own=101 * G, bound=101 * G)
+                p.tick(ctrl.sample, ctrl._rows(), True)
+                heavy_rows = [r for r in ctrl._rows() if r[0].size >= min(p.tail, GIANT)]
+                self.assertFalse(p.fits(aged_h.task, heavy_rows, 400))
+                # Repeatedly complete & refill ordinary work PAST p.capacity: ordinary
+                # work must NEVER deadlock while running heavy work still blocks aged_h,
+                # and newer_h must NOT jump ahead of aged_h.
+                completed_small = 0
+                for step in range(4):
+                    ctrl.sample = p.sample = p.sample._replace(at=400 + step * 2, own=101 * G, bound=101 * G)
+                    clock.return_value = 400 + step * 2
+                    ctrl._dispatch(clock.return_value)
+                    self.assertNotIn(newer_h.task.ticket, ctrl.active)
+                    active_small = [tk for tk, a in list(ctrl.active.items()) if a.task.key.startswith("small-")]
+                    self.assertGreater(len(active_small), 0)
+                    for tk in active_small:
+                        del ctrl.active[tk]
+                        completed_small += 1
+                self.assertGreaterEqual(completed_small, 10)
+                self.assertEqual(aged_h.aged_backfills, 0)
+                # Once one running heavy finishes, aged_h immediately launches ahead of newer_h.
+                del ctrl.active[heavies[0].task.ticket]
+                clock.return_value = 420
+                ctrl.sample = p.sample = p.sample._replace(at=420, own=117 * G, bound=117 * G)
+                ctrl._dispatch(420)
+                self.assertIn(aged_h.task.ticket, ctrl.active)
+                self.assertNotIn(newer_h.task.ticket, ctrl.active)
 
 
 class FastScan(unittest.TestCase):
@@ -1083,6 +1185,14 @@ class MultiSchedulerScopeTests(unittest.TestCase):
                     t = Task("cold", ("screen", "recipe", "q", size.bit_length()), size, 4 * G, 0)
                     self.assertEqual(p.prices(t)[1], 16 * G)
                     self.assertTrue(p.fits(t, [row(t)], s.at))
+                # Stays dynamic at 50% used (50% free > 40% screen floor), falls back at <=40% free.
+                p.sample = s._replace(own=128 * G, bound=128 * G)
+                t_mid = Task("mid", ("screen", "recipe", "q", GIANT.bit_length()), GIANT, 4 * G, 1)
+                self.assertTrue(p.dynamic_screen(t_mid))
+                self.assertEqual(p.prices(t_mid)[1], 16 * G)
+                p.sample = s._replace(own=102 * G, bound=102 * G)
+                self.assertFalse(p.dynamic_screen(t_mid))
+                self.assertEqual(p.prices(t_mid), ((s.limit + 2) // 3,) * 2)
 
     def test_unscoped_shared_cgroup_stays_conservative_proc_sample(self):
         proc = self._make_proc("0::/user.slice/user-1000.slice")

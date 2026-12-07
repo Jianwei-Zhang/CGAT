@@ -555,6 +555,7 @@ class Controller:
         a = mummer_attempt.Attempt(self, t)
         a.io_budget, a.hinted_path = w.io_budget, w.hinted_path
         if not a.io_budget:
+            t.spiked = False
             a.admit_price, a.admit_upper = self.policy.prices(t)
             if self.policy.screen_partition(t):
                 t.screen_quote = (a.admit_price, a.admit_upper)
@@ -602,19 +603,21 @@ class Controller:
         return chosen
 
     def _aged_priority(self, ready, rows, io, clock, pinned_ticket):
-        """Return the priority and the oldest eligible screen waiter being bypassed."""
+        """Return (priority, ordinary_waiter, heavy_waiter) for aged heavy partitions."""
         p = self.policy
-        waiting = quote = None
+        heavy_cutoff = min(p.tail, GIANT)
+        heavy_rows = None
+        waiting = heavy_waiter = quote = None
         for w in self.pending:
             t = w.task
-            if (w.io_budget or t.size < min(p.tail, GIANT) or clock - w.queued <= 300 or not ready(w)
+            if (w.io_budget or t.size < heavy_cutoff or clock - w.queued <= 300 or not ready(w)
                     or (pinned_ticket is not None and t.size >= GIANT and t.ticket > pinned_ticket)):
                 continue
             if not p.dynamic_screen(t):
                 # Preserve the conservative pilot's drain opportunity.
                 cutoff = GIANT if t.size >= GIANT else p.tail
                 if p.fits(t, [r for r in rows if r[0].size >= cutoff], clock):
-                    return w, waiting
+                    return w, waiting, heavy_waiter
                 continue
             if p.screen_wave_paused():
                 continue
@@ -623,14 +626,25 @@ class Controller:
             if quote is None:
                 quote = p.quote_wave(rows, io)
             if p.fits(t, rows, clock, quote=quote):
-                return w, waiting
-            if waiting is None and p.fits(t, [], clock):
-                # Allow one capacity-wave of actual backfills, not an unbounded
-                # stream of short workers crowding out a runnable solo partition.
-                if w.aged_backfills >= p.capacity:
-                    return w, None
-                waiting = w
-        return None, waiting
+                if heavy_waiter is not None:
+                    continue
+                return w, waiting, heavy_waiter
+            if p.fits(t, [], clock):
+                if heavy_rows is None:
+                    heavy_rows = [r for r in rows if r[0].size >= heavy_cutoff]
+                if p.fits(t, heavy_rows, clock):
+                    # Ordinary work is what is blocking this aged heavy partition:
+                    # allow one capacity-wave of backfills, then drain ordinary work.
+                    if waiting is None:
+                        if w.aged_backfills >= p.capacity:
+                            return w, None, None
+                        waiting = w
+                elif heavy_waiter is None:
+                    # Already-running heavy work blocks this aged partition even with
+                    # zero ordinary work: block newer heavy work from jumping ahead,
+                    # but keep backfilling fitting ordinary work into idle cores/RAM.
+                    heavy_waiter = w
+        return None, waiting, heavy_waiter
 
     def _dispatch(self, now, deadline=float("inf")):
         if self.stop.is_set() or self.loss or self.cancel.is_set() or now >= deadline:
@@ -678,7 +692,9 @@ class Controller:
                 fair = None  # keep the latch until its duplicate/retry has finished
             giants = [r for r in rows if r[0].size >= GIANT]
             pinned = fair and giants and not p.fits(fair.task, giants, clock)
-            aged, waiting = self._aged_priority(ready, rows, io, clock, fair.task.ticket if pinned else None)
+            aged, waiting, heavy_waiter = self._aged_priority(
+                ready, rows, io, clock, fair.task.ticket if pinned else None
+            )
             priority = heavy or aged or (fair if not pinned else None)
             if priority and priority.io_budget:
                 if readers >= 2 or not p.fits_io(priority.io_budget + io, rows, clock):
@@ -704,8 +720,14 @@ class Controller:
             packing = not priority and (giants or p.charges(io, rows)[0] >= (p.sample.limit-p.b0-p.reserve)//2)
             quote = p.quote_wave(rows, io) if packing else None
             chosen = slot = None
+            heavy_cutoff = min(p.tail, GIANT)
             for w in candidates:
-                if w.io_budget or not ready(w) or (pinned and w.task.size >= GIANT and w is not aged):
+                if (
+                    w.io_budget
+                    or not ready(w)
+                    or (pinned and w.task.size >= GIANT and w is not aged)
+                    or (heavy_waiter and not priority and w.task.size >= heavy_cutoff)
+                ):
                     continue
                 if packing and ordinary(w):
                     # Only change relative ordinary order. Rotate across distinct prices,
@@ -722,7 +744,9 @@ class Controller:
                     break
             if candidates is None:
                 chosen = next((w for w in self.pending if not ordinary(w) and not w.io_budget
-                               and ready(w) and not (pinned and w.task.size >= GIANT) and fits(w)), None)
+                               and ready(w) and not (pinned and w.task.size >= GIANT)
+                               and not (heavy_waiter and not priority and w.task.size >= heavy_cutoff)
+                               and fits(w)), None)
             if chosen is None:
                 if not self.active:
                     # A fast native can finish inside its launch sample. Waiting
@@ -784,10 +808,17 @@ class Controller:
             exceeded = not a.io_budget and (
                 a.measured > a.admit_upper or screen_spike(t.screen_quote, a.measured, a.measured)
             )
+            froze = False
+            if a.measured and not a.io_budget and exceeded:
+                if t.screen_quote is not None and self.policy.screen_partition(t):
+                    froze = self.policy.record_screen_exceedance(t, a.measured, t.screen_quote, now)
+                elif t.size < GIANT or t.screen_quote is not None:
+                    self.policy.freeze(t, now)
+                    froze = True
             self.pressure_exit = bool(
                 (self.pressure_exit and self.samples_since_exit < 2)
                 or self.relief is not None or self.victim is not None or self.policy.braked or self.policy.alarm
-                or retry or t.evictions or exceeded
+                or retry or t.evictions or froze or (exceeded and t.screen_quote is None)
             )
             self.last_exit = now
             self.samples_since_exit = 0
@@ -816,13 +847,12 @@ class Controller:
                 t.after = now + min(300, 30 * 2 ** (t.evictions - 1))
                 self._enqueue(w)
             elif a.measured and not a.io_budget:
-                if exceeded and (t.size < GIANT or t.screen_quote is not None):
-                    self.policy.freeze(t, now)
                 self.policy.stats(t).danger(t.base, a.measured)
                 if t.key not in self.published:
                     self.policy.stats(t).observe(t.key, t.base, a.measured)
                     self.published.add(t.key)
             t.screen_quote = None  # the next generation must qualify independently
+            t.spiked = False
             self.cpu_us += a.cpu_us
             if retry:
                 self.lost_us += a.cpu_us

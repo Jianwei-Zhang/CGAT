@@ -25,8 +25,8 @@ def p90(values):
 def screen_spike(quote, rss, peak):
     if quote is None:
         return False
-    p, h = quote
-    return max(peak, rss) > h or rss - p >= max(2 * G, p // 2)
+    _, h = quote
+    return max(peak, rss) > h
 
 
 @dataclass
@@ -38,6 +38,7 @@ class Cohort:
     fresh: int = 0
     quiet: float = 0
     typical: tuple = (0, 0)
+    spikes: int = 0
 
     def danger(self, base, peak):
         self.high = max(self.high, peak)
@@ -70,6 +71,7 @@ class Task:
     heavy: bool = False
     generation: int = 0
     screen_quote: tuple[int, int] | None = None  # heavy screen quote at native admission
+    spiked: bool = False
 
 
 class Policy:
@@ -101,6 +103,19 @@ class Policy:
         room = min(s.own, s.bound - self.reserve, s.host - min(16 * G, 15 * s.limit // 100))
         return room if room >= max(16 * G, s.limit // 4) else 0
 
+    def _screen_room(self):
+        """Verified spare room for dynamic gap-screen waves (down to 40% free, above 35% brake)."""
+        s = self.sample
+        if isinstance(s, ProcSample) and not isinstance(s, JobProcSample):
+            return 0
+        if s.limit < MIN_PROBE_LIMIT or s.own * 100 <= 40 * s.limit:
+            return 0
+        room = min(s.own, s.bound - self.reserve, s.host - min(16 * G, 15 * s.limit // 100))
+        return room if room >= max(16 * G, s.limit // 8) else 0
+
+    def _task_room(self, task):
+        return self._screen_room() if task.cohort[0] == "screen" else self._probe_room()
+
     def _tail(self, task):
         return self.tail <= task.size < GIANT
 
@@ -114,11 +129,11 @@ class Policy:
         return t.cohort[0] == "screen" and t.size >= min(GIANT, self.tail)
 
     def dynamic_screen(self, t):
-        return self.screen_partition(t) and not self.quote_stats(t).frozen and self._probe_room() > 0
+        return self.screen_partition(t) and not self.quote_stats(t).frozen and self._screen_room() > 0
 
     def screen_wave_paused(self):
         # Even a newly delivered reading may have started before the last launch.
-        return self.sample.at <= self.last_screen_launch or self.debt * 4 >= self._probe_room()
+        return self.sample.at <= self.last_screen_launch or self.debt * 4 >= self._screen_room()
 
     def stats(self, task):
         # The percentile cutoff can bisect a size band. Ordinary completions
@@ -142,7 +157,7 @@ class Policy:
         # A compatible high is a floor, not a quantile vote for another query.
         known = max(c.high, ceil(c.ratio * b))
         band = task.cohort[:2] + task.cohort[3:]
-        verified = self._probe_room()
+        verified = self._task_room(task)
         screen = self.screen_partition(task)
         if task.cohort[0] == "screen" and verified and not c.frozen and c.rows and (
                 screen or len(c.rows) >= PROBE_ROWS):
@@ -220,6 +235,22 @@ class Policy:
         c.fresh = 0
         c.quiet = self.quiet = now
 
+    def record_screen_exceedance(self, task, peak, quote, now):
+        """Recalibrate cohort danger immediately; freeze only under pressure, severe spike, or repeat."""
+        c = self.stats(task)
+        if peak:
+            c.danger(task.base, peak)
+            task.high = max(task.high, peak)
+        if not task.spiked:
+            task.spiked = True
+            c.spikes += 1
+        h = quote[1] if quote is not None else self.prices(task, downgrade=False)[1]
+        severe = peak > max(h + h // 2, self.sample.limit // 4)
+        if self.braked or self.alarm or self._screen_room() == 0 or severe or c.spikes >= 2:
+            self.freeze(task, now)
+            return True
+        return False
+
     def tick(self, sample, active, pending, *, saturated: bool | None = None):
         """active = (task, resident, native high, private bytes) coherent snapshot."""
         now, L, J, bound, host, events, _ = sample
@@ -289,24 +320,30 @@ class Policy:
             if t.size < GIANT and r - p >= max(2 * G, p // 2):
                 spikes[t.cohort] = spikes.get(t.cohort, 0) + 1
             # The launch quote survives mid-run repricing, loss of probe room,
-            # and peer peaks. One heavy screen surprise stops expansion.
+            # and peer peaks. Recalibrate mild first surprises while ample room
+            # remains; freeze on pressure, severe spikes, or repeat surprises.
             quote = t.screen_quote
             if quote is None and self.dynamic_screen(t):
                 quote = (p, h)
-            if screen_spike(quote, r, peak) or (peak > h and t.size < GIANT):
+            if screen_spike(quote, r, peak):
+                self.record_screen_exceedance(t, max(peak, r), quote, now)
+            elif peak > h and t.size < GIANT:
                 self.freeze(t, now)
             if peak:
                 c.danger(t.base, peak)
                 t.high = max(t.high, peak)
         for t, *_ in active:
             c = self.stats(t)
+            need_fresh = 4 if self.screen_partition(t) else 32
+            need_quiet = 120 if self.screen_partition(t) else 240
             if spikes.get(t.cohort, 0) >= 2:
                 self.freeze(t, now)
-            elif c.frozen and c.fresh >= 32 and now - max(c.quiet, self.quiet) >= 240:
+            elif c.frozen and c.fresh >= need_fresh and now - max(c.quiet, self.quiet) >= need_quiet:
                 c.frozen = False
+                c.spikes = 0
         if saturated is None:
             saturated = len(active) >= self.width
-        room = self._probe_room()
+        room = max(self._probe_room(), self._screen_room())
         spare = self.debt * 4 < room
         recovering = self.width < self.recover_to
         # Growth is a concurrency ceiling, never an admission. Keep post-cut
@@ -350,7 +387,7 @@ class Policy:
             if not warm:
                 cold = [a for a in peers if a.size < GIANT and len(self.quote_stats(a).rows) < 32
                         and not self._measured_tail(a)]
-                if t.size < self.tail and not cohort.frozen and self._probe_room():
+                if t.size < self.tail and not cohort.frozen and self._task_room(t):
                     probe = len(cohort.rows) < PROBE_ROWS
                     if probe and sum(len(self.quote_stats(a).rows) < PROBE_ROWS for a in cold) >= PROBE_WIDTH:
                         return False
@@ -384,7 +421,7 @@ class Policy:
         )
 
     def candidate_charges(self, t, rows, io):
-        blind = (t.size < min(self.tail, GIANT) and self._probe_room()
+        blind = (t.size < min(self.tail, GIANT) and self._task_room(t)
                  and not self.quote_stats(t).frozen and len(self.quote_stats(t).rows) < PROBE_ROWS)
         return self.charges(io, [*rows, (t, 0, 0, 0)], full_wave=blind)
 
@@ -432,7 +469,7 @@ class Policy:
         waves = [snap.components(io, rows, blind) for blind in (False, True)]
         def cost(t):
             cohort = snap.quote_stats(t)
-            blind = bool(t.size < min(snap.tail, GIANT) and snap._probe_room() and
+            blind = bool(t.size < min(snap.tail, GIANT) and snap._task_room(t) and
                          not cohort.frozen and len(cohort.rows) < PROBE_ROWS)
             total, residual, spikes = waves[blind]
             p, r, s = snap.charge_row(t, 0, 0, blind)
