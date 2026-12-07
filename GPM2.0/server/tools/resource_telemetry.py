@@ -1234,6 +1234,37 @@ def project(shards, cutoff, *, limit=480, budget=PROFILE_BYTES, planned=()):
         ]
         return fits()
 
+    # On multi-chromosome resumes, zero-second SKIP_VALID alignment/q0 checkpoint
+    # rows can consume >20 KiB of the strict JSON budget and wipe the timeline chart.
+    # Prune only redundant skipped/cache_reused alignment/q0 rows (and their empty
+    # wrapper rows in skip-only segments) when headroom for series rows is tight.
+    if rows and (not fits() or budget - len(encode(profile)) < 12000):
+        for unit in ("alignment", "q0"):
+            unit_rows = metrics.get(unit)
+            if not unit_rows or len(unit_rows) <= 1:
+                continue
+            has_real_seg = {
+                r["segment"]
+                for r in unit_rows
+                if not (r["status"] == "skipped" and r["execution"] == "cache_reused")
+                and not (r["execution"] == "unknown" and r["status"] == "success")
+            }
+            kept = [
+                r
+                for r in unit_rows
+                if not (r["status"] == "skipped" and r["execution"] == "cache_reused")
+                and not (
+                    r["execution"] == "unknown"
+                    and r["status"] == "success"
+                    and r["segment"] not in has_real_seg
+                    and (r.get("wall_s") or 0) <= 5
+                )
+            ]
+            if kept and len(kept) < len(unit_rows):
+                metrics[unit] = kept
+            elif not kept:
+                metrics[unit] = unit_rows[:1]
+
     if fits() and reduce_rows(rows, bands, limit, accept) is not None:
         return profile
     profile["flags"] = sorted(flags | {"budget_limited"})

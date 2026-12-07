@@ -427,6 +427,42 @@ class ProfileTests(unittest.TestCase):
             self.assertNotIn('data-rt-empty-timeline="1"', html)
             self.assertIn('viewBox="0 0 960 356"', html)
 
+    def test_multichr_resume_prunes_skipped_alignment_q0_rows_to_preserve_timeline(self):
+        tr1 = Trace("r1")
+        t_cur = 0
+        for idx in range(58):
+            unit = "alignment" if idx < 32 else "q0"
+            a = tr1.begin(t_cur, unit)
+            for k in range(6):
+                tr1.sample(t_cur + k * 5, (4000 + idx * 50) * t.MIB, (t_cur + k * 5) * 4)
+            t_cur += 30
+            tr1.end(t_cur, a, cpu=80)
+        for unit in ("step1", "step2", "step3", "lgz_finalize"):
+            a = tr1.begin(t_cur, unit)
+            tr1.sample(t_cur + 5, 16000 * t.MIB, (t_cur + 5) * 8)
+            t_cur += 20
+            tr1.end(t_cur, a, cpu=100)
+        tr1.close(t_cur, "failed")
+
+        tr2 = Trace("r2", lineage=tr1.lineage, parent=tr1.inv)
+        t2 = 0
+        for idx in range(58):
+            unit = "alignment" if idx < 32 else "q0"
+            a = tr2.begin(t2, unit)
+            tr2.end(t2, a, ex="cache_reused", status="skipped")
+            t2 += 0.01
+        d = tr2.begin(t2, "delivery")
+        tr2.sample(t2 + 5, 1000 * t.MIB, 10)
+        tr2.end(t2 + 10, d, cpu=5)
+        tr2.close(t2 + 10, "success")
+
+        p = t.project([tr1.rs, tr2.rs], "final")
+        self.assertNotIn("budget_limited", p["flags"])
+        self.assertGreater(len(p["series"]["rows"]), 50)
+        self.assertLess(len(t.encode(p)), 60000)
+        self.assertEqual(len(p["unit_metrics"]["alignment"]), 32)
+        self.assertEqual(len(p["unit_metrics"]["q0"]), 26)
+
     def test_cross_node_anonymous_dev_matches_same_inode(self):
         import os
 
