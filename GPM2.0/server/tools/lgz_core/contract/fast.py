@@ -1,0 +1,99 @@
+"""Publication check: inspect metadata, not genome sequences or alignments."""
+import hashlib
+import json
+from pathlib import Path
+from .schema import DEFAULT_SCHEMA_PATH, SHA256_RE
+from .tables import bundle_path, fail, read_json_file, read_jsonl, read_tsv
+
+
+def validate_contract_fast(root, schema_path=DEFAULT_SCHEMA_PATH, *, publication=False):
+    root = Path(root).resolve()
+    schema = json.loads(Path(schema_path).read_bytes())
+    specs = schema["tables"]
+    package = read_tsv(root, "metadata/package.tsv", specs["metadata/package.tsv"])[0]
+    version = package["schema_version"]
+    ext = schema["package_schema_extensions"].get(version, {})
+    entry = None
+    if version == "6":
+        protocol = json.loads(Path(schema_path).with_name("user_backbone_v6.json").read_bytes())
+        entry = read_json_file(root, protocol["entry"])
+        if entry.get("gap_policy") != protocol["gap_policy"] or entry.get("entry_mode") not in protocol["modes"]:
+            fail("INVALID_BACKBONE", "unsupported user backbone mode or gap policy")
+        ext = {"stage_transitions": protocol["modes"][entry["entry_mode"]]}
+        # The direct user-backbone profile need not contain repair-only registries.
+        specs = {k:v for k,v in specs.items() if Path(k).name in {
+            "package.tsv", "grt_recipe.tsv", "grt_stage_status.tsv", "grt_used_contigs.tsv", "grt_evidence_registry.tsv"}}
+    if (package["workflow"] != schema["workflow"] or package["recipe_locked"] != "true"
+            or version != schema["schema_version"] and not ext):
+        fail("UNSUPPORTED_SCHEMA", "unsupported publication contract")
+    transitions = ext.get("stage_transitions", schema["stage_transitions"])
+    tables = {}
+    for name, spec in specs.items():
+        spec = {**spec, **ext.get("tables", {}).get(name, {})}
+        if name == "metadata/grt_stage_status.tsv":
+            spec.update(min_rows=len(transitions), max_rows=len(transitions))
+        tables[Path(name).name] = read_tsv(root, ext.get("table_paths", {}).get(name, name), spec)
+    stages = tables["grt_stage_status.tsv"]
+    if ([[r["stage"], r["q_input_version"], r["q_output_version"]] for r in stages] != transitions
+            or any(r["status"] != "success" for r in stages)):
+        fail("INCOMPLETE_STAGE", "stage transitions incomplete or unsuccessful")
+    recipe = tables["grt_recipe.tsv"][0]
+    final = read_json_file(root, "metadata/grt_final_path.json")
+    if not isinstance(final, dict) or not isinstance(final.get("chromosomes"), list) or not final["chromosomes"]:
+        fail("INVALID_JSON", "missing Final Path chromosomes")
+    segments = {}
+    for chrom in final["chromosomes"]:
+        if not isinstance(chrom, dict) or not isinstance(chrom.get("segments"), list) or not chrom["segments"]:
+            fail("INVALID_JSON", "missing Final Path segments")
+        total = 0
+        for segment in chrom["segments"]:
+            sid = segment.get("segment_id")
+            if not sid or sid in segments or int(segment.get("length", 0)) < 1:
+                fail("INVALID_VALUE", "invalid Final Path segment")
+            segments[sid] = segment
+            total += int(segment["length"])
+        if total != chrom.get("q4_length"):
+            fail("FINAL_PATH_MISMATCH", "segment lengths differ from chromosome length")
+    events = read_jsonl(root, "metadata/grt_events.jsonl")
+    event_ids = {r["event_id"] for r in events}
+    evidence = {r["evidence_id"] for r in tables["grt_evidence_registry.tsv"]}
+    if len(evidence) != len(tables["grt_evidence_registry.tsv"]) or len(events) != len(event_ids):
+        fail("DUPLICATE_ID", "duplicate evidence or event ID")
+    for row in tables["grt_used_contigs.tsv"]:
+        for field, allowed in (("final_path_segment_ids_json", segments), ("accepted_event_ids_json", event_ids),
+                               ("pairwise_evidence_ids_json", evidence), ("ref_evidence_ids_json", evidence)):
+            values = json.loads(row[field])
+            if not isinstance(values, list) or any(not isinstance(v,str) or v not in allowed for v in values):
+                fail("BROKEN_REFERENCE", f"invalid source card {field}")
+    for row in stages:
+        raw = bundle_path(root, row["checkpoint_relpath"], "stage checkpoint").read_bytes()
+        if hashlib.sha256(raw).hexdigest() != row["checkpoint_sha256"]:
+            fail("CHECKSUM_MISMATCH", f"stage checkpoint: {row['stage']}")
+        cp = json.loads(raw)
+        if not isinstance(cp, dict) or cp.get("stage", row["stage"]) != row["stage"] or cp.get("status", "success" if version == "2" else None) != "success":
+            fail("INCOMPLETE_STAGE", row["stage"])
+    for rel in ext.get("required_files", []):
+        if rel.endswith(".json"):
+            read_json_file(root, rel)
+    if (bundle_path(root, recipe["q0_relpath"], "q0") != bundle_path(root, "grt/q/q0.fa", "q0")
+            or bundle_path(root, recipe["final_q_relpath"], "final assembly") != bundle_path(root, "grt/q/" + stages[-1]["q_output_version"] + ".fa", "final assembly")
+            or bundle_path(root, final.get("q4_relpath"), "Final Path assembly") != bundle_path(root, recipe["final_q_relpath"], "final assembly")):
+        fail("BROKEN_REFERENCE", "recipe or Final Path points at a different assembly")
+    for rel in (recipe["q0_relpath"], recipe["final_q_relpath"]):
+        with bundle_path(root, rel, rel).open("rb") as f:
+            if f.read(1) != b">":
+                fail("INVALID_FASTA", rel)
+    first, last = stages[0]["q_input_sha256"], stages[-1]["q_output_sha256"]
+    if not all(SHA256_RE.fullmatch(x) for x in (first, last)):
+        fail("INVALID_VALUE", "missing stage digest")
+    if entry is not None:
+        return dict(workflow=package["workflow"], schema_version=version, q0_sha256=first, q4_sha256=last,
+                    entry_mode=entry["entry_mode"], reference_mode=entry["reference_mode"])
+    counts = {k:len(tables[v]) for k,v in (("datasets", "datasets.tsv"), ("sources", "source_seq_locator.tsv"),
+              ("donor_sets", "grt_donor_sets.tsv"), ("evidence", "grt_evidence_registry.tsv"))}
+    if publication:
+        cards = tables["grt_used_contigs.tsv"]
+        counts.update(used_contigs=len(cards), supplemented_contigs=sum(r["placement_mode"] in
+                      {"grt_promoted", "cross_chr_grt_usage"} for r in cards))
+    return dict(counts, workflow=package["workflow"], schema_version=version, q0_sha256=first, q4_sha256=last,
+                events=len(events), segments=len(segments))

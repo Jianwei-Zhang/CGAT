@@ -9,6 +9,11 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+
+try:
+    from runtime_verification import strict_verify
+except ModuleNotFoundError:
+    from .runtime_verification import strict_verify
 from pathlib import Path
 import re
 import shutil
@@ -37,9 +42,13 @@ HOME = ".runtime/refinement/project-delivery"
 SCHEMA = "cgat.project-delivery-publication"
 
 
-def _identity(path):
+def _identity(path, record=None):
     if path.is_symlink() or path.exists() and not path.is_file():
         raise PublicationError(f"expected a regular project delivery file: {path}")
+    if not strict_verify() and record and path.exists():
+        st = path.stat()
+        if (st.st_size, st.st_mtime_ns) == (record.get("size_bytes"), record.get("mtime_ns")):
+            return record["sha256"]
     return sha256_file(path) if path.exists() else None
 
 
@@ -99,14 +108,14 @@ def _recover(home, dest, names):
                     target.unlink()
                 sync_directories(dest)
         for key, name in names.items():
-            if _identity(dest / name) != actual.get(key):
+            if _identity(dest / name, (prior or {}).get("files", {}).get(key)) != actual.get(key):
                 raise PublicationError(f"cannot close recovery with a changed project archive: {name}")
         journal.unlink()
         sync_directories(home)
         shutil.rmtree(backup)
         return prior
     for key, name in names.items():
-        if _identity(dest / name) != actual.get(key):
+        if _identity(dest / name, (prior or {}).get("files", {}).get(key)) != actual.get(key):
             raise PublicationError(f"unowned, missing or changed project delivery: {name}")
     return prior
 
@@ -219,9 +228,9 @@ def publish_pair(root, lock, stages, patch, patch_sha):
                     raise PublicationError("Full and Light do not represent the same project generation")
                 _stage_final_report(layout.root, staged, report, report_files)
                 archive = pending / names[mode]
-                create_archive(staged, archive, fmt, threads)
-                proof = _validate_delivery_archive(archive, members, fmt)
-                files[mode] = {"file": names[mode], "size_bytes": archive.stat().st_size, "sha256": proof.sha256}
+                sha = create_archive(staged, archive, fmt, threads)
+                proof = _validate_delivery_archive(archive, members, fmt, sha)
+                files[mode] = {"file": names[mode], "size_bytes": archive.stat().st_size, "sha256": proof.sha256, "mtime_ns": archive.stat().st_mtime_ns}
         if patch is not None:
             os.link(patch, pending / names["auto"])
             files["auto"] = {"file": names["auto"], "size_bytes": patch.stat().st_size, "sha256": patch_sha}
@@ -229,7 +238,7 @@ def publish_pair(root, lock, stages, patch, patch_sha):
             raise PublicationError("LGZ staging changed during project archive construction")
         for mode, row in files.items():
             file = pending / names[mode]
-            if _identity(file) != row["sha256"]:
+            if _identity(file, row) != row["sha256"]:
                 raise PublicationError("prepared project archive changed before publishing")
             with file.open("rb") as stream:
                 os.fsync(stream.fileno())
@@ -261,13 +270,13 @@ def publish_pair(root, lock, stages, patch, patch_sha):
             for mode in files:
                 target = dest / names[mode]
                 if mode in prev.get("files", {}):
-                    if _identity(target) != prev["files"][mode]["sha256"]:
+                    if _identity(target, prev["files"][mode]) != prev["files"][mode]["sha256"]:
                         raise PublicationError("project archive changed during replacement")
                     os.replace(pending / names[mode], target)
                 else:
                     os.link(pending / names[mode], target)
                 sync_directories(dest)
-            if any(_identity(dest / names[m]) != row["sha256"] for m, row in files.items()):
+            if any(_identity(dest / names[m], row) != row["sha256"] for m, row in files.items()):
                 raise PublicationError("project delivery did not verify before commit")
             durable_json(home / "committed.json", next_proof)
         except Exception:

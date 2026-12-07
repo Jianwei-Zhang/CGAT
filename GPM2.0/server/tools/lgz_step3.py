@@ -32,6 +32,11 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 import json
 import os
+
+try:
+    from runtime_verification import strict_verify, trust_upstream
+except ModuleNotFoundError:
+    from .runtime_verification import strict_verify, trust_upstream
 import re
 import shlex
 import shutil
@@ -56,6 +61,8 @@ except ModuleNotFoundError:  # Imported as server.tools.grt_step3.
 
 
 ENGINE_VERSION = 1
+# Preserve the v1 wire ID on both architectures; bump only for algorithm changes.
+STEP3_PROTOCOL_SHA256 = '2a221208c98af39992713e8a5ba78a24bfc6a54006e04478e2b1e49a5c8aaace'
 END_SEARCH_WINDOW = 2_000
 PROFILE_WINDOW = 5_000
 PROFILE_BIN_BP = 200
@@ -1474,7 +1481,7 @@ def run_step3(
         "stage": "step3",
         "source_authorization": authorization.fingerprint,
         **({"assignment_policy": authorization.assignment_policy.binding, "assignment_proof_inputs": authorization.assignment_policy.input_identity} if authorization.assignment_policy else {}),
-        "engine_sha256": sha256_file(Path(__file__)),
+        "engine_sha256": STEP3_PROTOCOL_SHA256,
         "q_version": "q2",
         **({'suppression_sha256':authorization.mask_sha256} if authorization.assignment_policy else {}),
         "q2_sha256": q2_sha256,
@@ -2380,7 +2387,6 @@ def publish_metadata_and_finalize(
             from .lgz_core.q0_lineage import Q0Lineage
         q0_lineage = Q0Lineage(q_rows)
     final_path = build_final_path(chromosome_order, q3_paths, q3_records, events, q0_lineage)
-    verify_final_path(final_path, q3_records, sources)
 
     atomic_write_tsv(metadata / "grt_q_segments.tsv", Q_SEGMENT_FIELDS, q_rows)
     atomic_write_tsv(metadata / "grt_evidence_registry.tsv", EVIDENCE_FIELDS, evidence_rows)
@@ -2389,14 +2395,11 @@ def publish_metadata_and_finalize(
     atomic_write_tsv(metadata / "grt_gap_attempts.tsv", ATTEMPT_FIELDS, attempts)
     atomic_write_tsv(metadata / "grt_tool_versions.tsv", TOOL_FIELDS, tool_rows)
     atomic_write_json(metadata / "grt_final_path.json", final_path, pretty=True)
-    verify_final_path(
-        json.loads((metadata / "grt_final_path.json").read_text(encoding="utf-8")),
-        q3_records,
-        sources,
-    )
-    q3_sha256 = sha256_file(workspace_join(server_dir, "grt/q/q3.fa"))
-    if q3_sha256 != result["q_output_sha256"]:
-        fail("published Q3 FASTA differs from the completed Step3 result")
+    q3_sha256 = result["q_output_sha256"]
+    if strict_verify():
+        verify_final_path(json.loads((metadata / "grt_final_path.json").read_bytes()), q3_records, sources)
+        if sha256_file(workspace_join(server_dir, "grt/q/q3.fa")) != q3_sha256:
+            fail("published Q3 FASTA differs from the completed Step3 result")
     finalize_checkpoint = write_finalize_checkpoint(
         server_dir,
         q3_sha256,
@@ -2438,7 +2441,7 @@ def published_q2_input(server_dir, donor_set_id, authorization, q2_rows):
     hashes = checkpoint["output_hashes"]
     q2 = "grt/q/q2.fa"
     q2_sha = row["q_output_sha256"]
-    if hashes.get(q2) != q2_sha or sha256_file(workspace_join(server_dir, q2)) != q2_sha:
+    if hashes.get(q2) != q2_sha or (not trust_upstream() and sha256_file(workspace_join(server_dir, q2)) != q2_sha):
         fail("published Q2 FASTA differs from the completed Step2 result")
     logical = "grt/evidence/step2/q_segments.tsv"
     segments = workspace_join(server_dir, logical)

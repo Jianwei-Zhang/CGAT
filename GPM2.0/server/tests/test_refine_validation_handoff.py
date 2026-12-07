@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch as verify_env
 from unittest import mock
 
 from refinement_bundle_fixture import FIXTURE
@@ -39,6 +40,7 @@ class EvidenceHandoffTests(unittest.TestCase):
         self.assertTrue(valid, reason)
         self.assertTrue(can_reuse_validation(self.channel, self.root, "owner"))
 
+    @verify_env.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_same_runner_can_skip_but_independent_or_changed_input_requires_real_validation(self):
         lock = WorkspaceLock(self.root, "owner")
         lock.acquire()
@@ -108,6 +110,7 @@ with patch("lgz_contract.validate_contract", wraps=validate_contract) as check, 
         with self.assertRaisesRegex(ContractError, "input:1029 has unsupported bases"):
             read_fasta(path, "input")
 
+    @verify_env.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_runner_not_a_child_ready_line_authorizes_publication(self):
         from refinement_config import save_request
         self.layout.path("metadata/prepare_options.tsv").write_text("key\tvalue\nthreads\t1\n")

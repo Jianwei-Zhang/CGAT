@@ -20,6 +20,7 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tarfile
 import tempfile
@@ -105,16 +106,103 @@ def delivery_path(root: Path, kind: str) -> Path:
     return root.parent / f"{root.name}{suffix}.{format_name}"
 
 
-def _write_tar_gz(output: Path, threads: int, populate) -> None:
+@contextlib.contextmanager
+def compressed_output(path):
+    """Hash while persisting compressor output. Drain concurrently with tar input."""
+    from concurrent.futures import ThreadPoolExecutor
+    read_fd, write_fd = os.pipe()
+    digest = hashlib.sha256()
+    def drain():
+        with os.fdopen(read_fd, "rb") as src, path.open("wb") as dst:
+            for chunk in iter(lambda: src.read(1024 * 1024), b""):
+                dst.write(chunk)
+                digest.update(chunk)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        done = pool.submit(drain)
+        try:
+            with os.fdopen(write_fd, "wb") as out:
+                yield out, digest
+        finally:
+            done.result()
+
+
+def _zip_frame(stream, size):
+    # EOCD may be followed by at most 65535 bytes of archive comment. Never
+    # load the central directory (or read member data) for a framing check.
+    if size < 22:
+        return False
+    stream.seek(-22, os.SEEK_END)
+    tail = stream.read()
+    if not (tail.startswith(b"PK\x05\x06") and tail[-2:] == bytes(2)):
+        stream.seek(max(0, size - 65557))
+        tail = stream.read()
+    end = len(tail)
+    while True:
+        pos = tail.rfind(b"PK\x05\x06", 0, end)
+        if pos < 0:
+            return False
+        if pos + 22 <= len(tail):
+            disk, cd_disk, local, count, length, offset, comment = struct.unpack_from("<4H2LH", tail, pos + 4)
+            if pos + 22 + comment == len(tail):
+                break
+        end = pos
+    boundary = size - len(tail) + pos
+    if boundary >= 20:
+        stream.seek(boundary - 20)
+        sig, loc_disk, loc, disks = struct.unpack("<4sLQL", stream.read(20))
+        if sig == b"PK\x06\x07":
+            if loc_disk or disks != 1 or loc + 56 > boundary - 20:
+                return False
+            stream.seek(loc)
+            sig, n, _, _, disk, cd_disk, local, count, length, offset = struct.unpack("<4sQ2H2L4Q", stream.read(56))
+            if sig != b"PK\x06\x06" or n < 44 or loc + 12 + n != boundary - 20:
+                return False
+            boundary = loc
+    if disk or cd_disk or local != count or not count or length < count * 46 or offset + length != boundary:
+        return False
+    stream.seek(offset)
+    return stream.read(4) == b"PK\x01\x02"
+
+
+def validate_frame(path, format_name, tar_bytes=None):
+    with path.open("rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if format_name == "zip":
+            valid = stream.read(4) == b"PK\x03\x04" and _zip_frame(stream, size)
+        elif format_name == "tar.gz":
+            valid = size >= 18 and stream.read(3) == b"\x1f\x8b\x08"
+            if valid:
+                stream.seek(-4, os.SEEK_END)
+                unpacked, = struct.unpack("<I", stream.read(4))
+                valid = unpacked % 512 == 0 if tar_bytes is None else unpacked == tar_bytes % (1 << 32)
+        else:
+            raise ValueError(f"unsupported archive format: {format_name}")
+    if not valid:
+        raise ValueError(f"invalid {format_name} delivery archive frame: {path}")
+
+
+class _CountWritten:
+    def __init__(self, pipe):
+        self.pipe = pipe
+        self.size = 0
+
+    def write(self, data):
+        written = self.pipe.write(data)
+        self.size += written
+        return written
+
+
+def _write_tar_gz(output: Path, threads: int, populate) -> str:
     pigz = shutil.which("pigz")
     if pigz is None:
         raise RuntimeError("pigz is required for tar.gz delivery; run server/install.sh or select --archive-format zip")
-    with output.open("wb") as handle, tempfile.TemporaryFile() as errors:
+    with compressed_output(output) as (handle, digest), tempfile.TemporaryFile() as errors:
         process = subprocess.Popen(
             [pigz, "-6", "-p", str(threads), "-c"], stdin=subprocess.PIPE, stdout=handle, stderr=errors,
         )
         try:
-            with tarfile.open(fileobj=process.stdin, mode="w|") as archive:
+            counted = _CountWritten(process.stdin)
+            with tarfile.open(fileobj=counted, mode="w|") as archive:
                 populate(archive)
             process.stdin.close()
             code = process.wait()
@@ -134,18 +222,30 @@ def _write_tar_gz(output: Path, threads: int, populate) -> None:
             with contextlib.suppress(BrokenPipeError):
                 process.stdin.close()
 
+    validate_frame(output, "tar.gz", counted.size)
+    return digest.hexdigest()
 
-def create_archive(staging: Path, output: Path, format_name: str, threads: int) -> None:
+
+def create_archive(staging: Path, output: Path, format_name: str, threads: int) -> str:
     output.parent.mkdir(parents=True, exist_ok=True)
-    if format_name == "tar.gz":
-        _write_tar_gz(output, threads, lambda archive: archive.add(staging, arcname=staging.name))
-    elif format_name == "zip":
-        subprocess.run(["zip", "-rq", str(output.resolve()), staging.name], cwd=staging.parent, check=True)
-    else:
-        raise ValueError(f"unsupported archive format: {format_name}")
+    # A failed compressor must not truncate an existing delivery or create a checkpoint.
+    with tempfile.TemporaryDirectory(prefix=".compress-", dir=output.parent) as private:
+        tmp = Path(private) / "archive"
+        if format_name == "tar.gz":
+            sha = _write_tar_gz(tmp, threads, lambda archive: archive.add(staging, arcname=staging.name))
+        elif format_name == "zip":
+            with compressed_output(tmp) as (handle, digest):
+                subprocess.run(["zip", "-rq", "-", staging.name], stdout=handle, cwd=staging.parent, check=True)
+            sha = digest.hexdigest()
+            validate_frame(tmp, "zip")
+        else:
+            raise ValueError(f"unsupported archive format: {format_name}")
+        os.replace(tmp, output)
+        return sha
 
 
-def attach_tar_report(source: Path, output: Path, root: Path, report_files: list[Path], threads: int) -> None:
+
+def attach_tar_report(source: Path, output: Path, root: Path, report_files: list[Path], threads: int) -> str:
     prefix = f"{root.name}/report/"
 
     def populate(destination):
@@ -164,7 +264,7 @@ def attach_tar_report(source: Path, output: Path, root: Path, report_files: list
         for path in report_files:
             destination.add(path, arcname=prefix + path.relative_to(workspace_join(root, "report")).as_posix())
 
-    _write_tar_gz(output, threads, populate)
+    return _write_tar_gz(output, threads, populate)
 
 
 class _DigestReader:

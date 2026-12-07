@@ -1009,6 +1009,7 @@ def _prepare(args: argparse.Namespace, workers) -> None:
     # Only paths/IDs are consumed below; release duplicate FASTA bases before fork.
     del locator_fasta_cache, reference_records
     input_identity = []
+    input_stamps = {}
     input_sha256: dict[Path, str] = {}
     for path in input_files:
         resolved_path = path.resolve()
@@ -1018,6 +1019,8 @@ def _prepare(args: argparse.Namespace, workers) -> None:
             digest = sha256_file(path)
             input_sha256[resolved_path] = digest
         input_identity.append({"path": label, "sha256": digest})
+        st = path.stat()
+        input_stamps[label] = [st.st_size, st.st_mtime_ns]
     certificate = json.loads(cert_path.read_text()) if cert_path is not None else None
     cuts, reviews = review(certificate, input_sha256[reference_fasta.resolve()],
         {row['dataset_name']:input_sha256[workspace_join(server_dir,row['fasta_relpath']).resolve()] for row in datasets},
@@ -1398,6 +1401,7 @@ def _prepare(args: argparse.Namespace, workers) -> None:
             "status": "success",
             "input_fingerprint": fingerprint,
             "fingerprint_payload": fingerprint_payload,
+            "input_stamps": input_stamps,
             "recipe_id": recipe_id,
             "donor_set_id": ordinary_set["donor_set_id"],
             "tel_donor_set_id": telomere_set["donor_set_id"],

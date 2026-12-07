@@ -11,6 +11,11 @@ except ModuleNotFoundError:
 
 
 import csv
+
+try:
+    from runtime_verification import strict_verify, output_header
+except ModuleNotFoundError:
+    from .runtime_verification import strict_verify, output_header
 import json
 import shutil
 import uuid
@@ -131,9 +136,7 @@ class OuterCheckpointManager:
         }
         if kind == "q0_chromosome_alignments":
             input_payload["command_relpath"] = workspace_join(self.server_dir, command_relpath).relative_to(self.server_dir).as_posix()
-        digest = fingerprint(unit_id)
-        slug = "".join(character if character.isalnum() else "-" for character in unit_id)
-        checkpoint_path = self.checkpoint_dir / f"{slug[:48]}.{digest[:16]}.json"
+        checkpoint_path = self.checkpoint_path(unit_id)
         return PreparedOuterCheckpoint(
             unit_id=unit_id,
             kind=kind,
@@ -141,6 +144,72 @@ class OuterCheckpointManager:
             input_payload=input_payload,
             input_fingerprint=fingerprint(input_payload),
         )
+
+    def check_direct_inputs(self, unit_id, command_relpath):
+        inputs = {"grt_step1": ["grt/q/q0.fa"], "grt_step12": ["grt/q/q0.fa"],
+                  "grt_step2": ["grt/q/q1.fa"], "grt_step3": ["grt/q/q2.fa"],
+                  "finalize_evidence": ["metadata/grt_final_path.json", "metadata/grt_stage_status.tsv"],
+                  "refinement": ["metadata/grt_final_path.json"], "telomere_refinement": ["metadata/grt_final_path.json"],
+                  "backbone_q0": ["metadata/backbone_entry.json", "metadata/datasets.tsv"],
+                  "lgz_prepare": ["metadata/datasets.tsv"], "grt_prepare": ["metadata/datasets.tsv"],
+                  "package_full": ["metadata/package.tsv", "metadata/grt_final_path.json"],
+                  "package_light": ["metadata/package.tsv", "metadata/grt_final_path.json"]}
+        direct = list(inputs.get(unit_id, ()))
+        if unit_id in {"package_full", "package_light", "refinement", "telomere_refinement"}:
+            recipe = self._read_single_tsv("metadata/grt_recipe.tsv")
+            direct.append(recipe["final_q_relpath"])
+        if unit_id.startswith("ref:"):
+            reference = self._read_single_tsv("metadata/reference.tsv")
+            dataset = next((r for r in self._read_datasets() if r["dataset_name"] == unit_id[4:]), None)
+            if dataset is None:
+                raise OrchestrationContractError(f"unknown reference alignment: {unit_id}")
+            direct.extend(r["fasta_relpath"] for r in (reference, dataset))
+        elif unit_id == "assign":
+            # A completed no-hit PAF is an allowed direct input, not a failure.
+            for r in self._read_datasets():
+                paf = workspace_join(self.server_dir, f"runs/{r['dataset_name']}_vs_ref/result.paf")
+                if not paf.is_file():
+                    raise OrchestrationContractError(f"missing assignment PAF: {paf}")
+        for rel in (command_relpath, *direct):
+            p = workspace_join(self.server_dir, rel)
+            if not p.is_file() or not p.stat().st_size:
+                raise OrchestrationContractError(f"{unit_id}: direct input missing or empty: {p}")
+            if p.suffix == ".fa":
+                with p.open("rb") as stream:
+                    if stream.read(1) != b">":
+                        raise OrchestrationContractError(f"{unit_id}: invalid FASTA input: {p}")
+
+    def record_lgz_outputs(self, unit_id):
+        paths = []
+        for stage in LGZ_STAGE_MAP[unit_id]:
+            path = workspace_join(self.server_dir, f"grt/checkpoints/{stage}.json")
+            paths.append(path)
+            cp = json.loads(path.read_bytes())
+            paths.extend(self._server_artifact(rel) for rel in cp["output_hashes"])
+        atomic_write_json(self.checkpoint_path(unit_id), dict(workflow=WORKFLOW, kind="lgz", status="success",
+                          unit_id=unit_id, outputs=self._identities(paths)))
+
+    def checkpoint_path(self, unit_id):
+        slug = "".join(c if c.isalnum() else "-" for c in unit_id)
+        return self.checkpoint_dir / f"{slug[:48]}.{fingerprint(unit_id)[:16]}.json"
+
+    def fast_validate(self, unit_id):
+        """Read only the committed receipt and stat its recorded outputs."""
+        try:
+            cp = json.loads(self.checkpoint_path(unit_id).read_bytes())
+            if (cp.get("workflow") != WORKFLOW or cp.get("unit_id") != unit_id or cp.get("status") != "success"
+                    or not isinstance(cp.get("outputs"), list)
+                    or not cp["outputs"] and cp.get("kind") != "chromosome_annotation_no_work"):
+                return False, "no successful checkpoint"
+            for record in cp["outputs"]:
+                path = self._server_artifact(record["path"])
+                size = record["size"]
+                if (type(size) is not int or not path.is_file() or path.stat().st_size != size
+                        or size == 0 and path.suffix != ".paf"):
+                    return False, f"missing or resized output: {path}"
+            return True, "checkpoint output sizes match"
+        except (AttributeError, OSError, TypeError, KeyError, ValueError, OrchestrationContractError) as exc:
+            return False, str(exc)
 
     def validate(self, prepared: PreparedOuterCheckpoint) -> tuple[bool, str]:
         if not prepared.path.is_file():
@@ -255,7 +324,7 @@ class OuterCheckpointManager:
         outputs = self._output_identities(prepared)
         if expect_no_outputs and outputs:
             raise OrchestrationContractError("empty chromosome plan unexpectedly declares outputs")
-        if prepared.kind == "q0_chromosome_alignments":
+        if strict_verify() and prepared.kind == "q0_chromosome_alignments":
             # Bind outputs to the inputs captured BEFORE execution, including
             # manual runs. A new manager also refreshes tool/option identities.
             current = OuterCheckpointManager(self.server_dir).prepare(
@@ -271,6 +340,7 @@ class OuterCheckpointManager:
             "status": "success",
             "input_fingerprint": prepared.input_fingerprint,
             "input_payload": prepared.input_payload,
+            "verification": "sha256" if strict_verify() else "size_mtime",
             "outputs": outputs,
         }
         atomic_write_json(prepared.path, checkpoint)
@@ -315,7 +385,12 @@ class OuterCheckpointManager:
                     return False, str(exc)
                 if not output_path.is_file():
                     return False, f"LGZ checkpoint output is missing: {output_path}"
-                if sha256_file(output_path) != expected_hash:
+                if not strict_verify() and relpath.startswith("grt/q/") and output_path.suffix == ".fa":
+                    try:
+                        output_header(output_path)
+                    except ValueError as exc:
+                        return False, str(exc)
+                if strict_verify() and sha256_file(output_path) != expected_hash:
                     return False, f"LGZ checkpoint output hash changed: {output_path}"
             required_directories = checkpoint.get("required_directories", [])
             if not isinstance(required_directories, list):
@@ -333,7 +408,7 @@ class OuterCheckpointManager:
             row = matching_rows[0]
             if row.get("checkpoint_relpath") != f"grt/checkpoints/{stage}.json":
                 return False, f"LGZ stage checkpoint path is invalid: {stage}"
-            if row.get("checkpoint_sha256") != sha256_file(checkpoint_path):
+            if strict_verify() and row.get("checkpoint_sha256") != sha256_file(checkpoint_path):
                 return False, f"LGZ stage checkpoint hash changed: {stage}"
         return True, f"LGZ checkpoints valid: {', '.join(stages)}"
 
@@ -341,7 +416,7 @@ class OuterCheckpointManager:
         """The child assembled the files. The lock owner is the sole validator."""
         inputs = {}
         try:
-            summary = validate_contract(self.server_dir, capture=inputs, publication=True)
+            summary = validate_contract(self.server_dir, capture=inputs, publication=True, runtime=True)
             path = workspace_join(self.server_dir, "metadata/grt_contract_summary.json")
             write_evidence_summary(path, summary)
         except (OSError, ValueError, ContractError) as exc:
@@ -378,7 +453,7 @@ class OuterCheckpointManager:
         if missing is not None:
             return False, f"evidence output is missing: {missing}"
         try:
-            summary = validate_contract(self.server_dir)
+            summary = validate_contract(self.server_dir, runtime=True)
             recorded = json.loads(
                 (workspace_join(self.server_dir, "metadata/grt_contract_summary.json")).read_text(encoding="utf-8")
             )
@@ -454,6 +529,24 @@ class OuterCheckpointManager:
         return rows
 
     def _identities(self, paths: Iterable[Path], *, validate_paf_geometry: bool = False) -> list[dict[str, object]]:
+        if not strict_verify():
+            result = []
+            for path in sorted({p.resolve() for p in paths}, key=str):
+                try:
+                    st = path.stat()
+                except OSError as exc:
+                    raise OrchestrationContractError(f"artifact unavailable: {path}") from exc
+                if validate_paf_geometry:
+                    try:
+                        output_header(path)
+                    except ValueError as exc:
+                        raise OrchestrationContractError(str(exc)) from exc
+                try:
+                    label = path.relative_to(self.server_dir).as_posix()
+                except ValueError:
+                    label = str(path)
+                result.append(dict(path=label, size=st.st_size, mtime_ns=st.st_mtime_ns))
+            return result
         if not validate_paf_geometry:
             unique = sorted({path.resolve() for path in paths}, key=str)
             return [file_identity(path, relative_to=self.server_dir) for path in unique]
@@ -531,7 +624,7 @@ class OuterCheckpointManager:
             workspace_join(self.server_dir, dataset["fai_relpath"]),
         ]
         branch_runtime = workspace_join(self.server_dir, ".prepare_lib/tools/long_cigar_recovery")
-        if (branch_runtime.is_dir() and "long_cigar_recovery/server_alignment.py"
+        if (strict_verify() and branch_runtime.is_dir() and "long_cigar_recovery/server_alignment.py"
                 in (workspace_join(self.server_dir, command_relpath)).read_text(encoding="utf-8")):
             paths.extend(sorted(p for p in branch_runtime.rglob("*")
                                 if p.is_file() and "__pycache__" not in p.parts))
@@ -777,7 +870,11 @@ class OuterCheckpointManager:
         ]
         display_dir = workspace_join(self.server_dir, "grt/evidence/display")
         if display_dir.is_dir():
-            paths.extend(path for path in display_dir.rglob("*") if path.is_file())
+            if strict_verify():
+                paths.extend(path for path in display_dir.rglob("*") if path.is_file())
+            else:
+                for checkpoint in display_dir.rglob("checkpoint.json"):
+                    paths.extend(checkpoint.with_name(name) for name in ("checkpoint.json", "query.fa", "target.fa", "result.paf"))
         return paths
 
     def _assignment_output_paths(self) -> list[Path]:

@@ -196,7 +196,7 @@ def timing_summary(layout, records):
             rss_mb = None
         row = dict(unit=unit, stage=stage, output_directory=directory, status=status,
                    execution=('failed' if status in ('failed', 'interrupted') else execution if execution in
-                              ('computed', 'cache_reused', 'frozen_original_lgz') else 'pending'),
+                              ('computed', 'cache_reused', 'frozen_original_lgz', 'not_run') else 'pending'),
                    elapsed_seconds=secs, peak_rss_mb=rss_mb, started_at=rt.get('started_at') or None,
                    ended_at=rt.get('ended_at') or None, exit_code=rt.get('exit_code') or None,
                    parallel_group=group, reason=(record.get('not_executed_reason') or

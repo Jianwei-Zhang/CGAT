@@ -81,6 +81,12 @@ def read_donor_fragments(
             fail(f"D0 fragment index does not exactly cover non-gap sequence: {record_name}")
     return rows
 
+try:
+    from runtime_verification import trust_upstream
+except ModuleNotFoundError:
+    from ..runtime_verification import trust_upstream
+
+
 def verify_donor_freeze(
     server_dir: Path,
     recipe: dict[str, str],
@@ -106,7 +112,7 @@ def verify_donor_freeze(
         fail("recipe ordinary donor_set_id does not resolve exactly once")
     donor_set = ordinary[0]
     donor_path = workspace_join(server_dir, donor_set["fasta_relpath"])
-    if sha256_file(donor_path) != donor_set["fasta_sha256"]:
+    if not donor_path.is_file() or (not trust_upstream() and sha256_file(donor_path) != donor_set["fasta_sha256"]):
         fail("frozen ordinary donor FASTA checksum mismatch")
     member_rows = [
         row
@@ -141,7 +147,7 @@ def verify_donor_freeze(
     ])
     if manifest_rows != member_rows:
         fail("frozen ordinary donor manifest differs from member registry")
-    if verify_fragments:
+    if verify_fragments and not trust_upstream():
         read_donor_fragments(
             server_dir,
             donor_set,
@@ -193,6 +199,8 @@ def published_repair_freeze(root, stage_row, recipe, q0_rows, sources, threads, 
     frozen = json.loads(payload)
     if frozen["schema"] not in FREEZE_SCHEMAS or frozen["selection"] != SELECTION:
         fail("unsupported LGZ repair donor freeze")
+    if trust_upstream():
+        return frozen
     # Immutable consumer inputs only. The per-version rows live in two mutable
     # registries: Q1/Q2 may already exist on resume, so bind only their Q0 rows.
     stage_inputs = ("metadata/grt_telomere_rules.tsv",) if telomere else ("metadata/grt_donor_fragments.tsv", "grt/q/q0.fa")

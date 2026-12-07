@@ -16,6 +16,11 @@ from pathlib import Path
 import re
 from typing import Iterable, Protocol
 
+try:
+    from runtime_verification import RuntimeIdentity
+except ModuleNotFoundError:
+    from .runtime_verification import RuntimeIdentity
+
 BLOCK = 1024 * 1024
 SCHEMA = "cgat.refined-final-path"
 VERSION = 1
@@ -54,6 +59,8 @@ class Edit:
 
 
 def identity(value) -> str:
+    if isinstance(value, RuntimeIdentity):
+        return value.inventory_digest
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
                                      ensure_ascii=True).encode()).hexdigest()
 

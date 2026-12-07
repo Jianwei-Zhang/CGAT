@@ -18,6 +18,11 @@ import gzip
 import hashlib
 import json
 import os
+
+try:
+    from runtime_verification import strict_verify
+except ModuleNotFoundError:
+    from .runtime_verification import strict_verify
 from pathlib import Path
 import re
 import shlex
@@ -527,6 +532,27 @@ def _create_spool_reservation(cache_root: Path, reserved_bytes: int) -> _SpoolRe
         raise
 
 
+class _SamEdges:
+    """Collect receipt counts in C-sized chunks; minimap2/samtools own SAM syntax."""
+    def __init__(self):
+        self.total_bytes = self.header_lines = self.lines = 0
+        self.prefix = self.last = b""
+
+    def feed(self, chunk):
+        if not chunk:
+            return
+        self.prefix = (self.prefix + chunk[:3])[:3]
+        self.lines += chunk.count(b"\n")
+        self.header_lines += chunk.count(b"\n@") + int(chunk.startswith(b"@") and self.last in (b"", b"\n"))
+        self.last = chunk[-1:]
+        self.total_bytes += len(chunk)
+
+    def finish(self):
+        if self.prefix not in (b"@HD", b"@SQ") or self.last != b"\n":
+            raise AlignmentCacheError("missing SAM header or truncated final line")
+        self.alignment_records = self.lines - self.header_lines
+
+
 class _SamStreamValidator:
     """Streaming structural validator for literal ordered SAM byte streams.
 
@@ -991,8 +1017,10 @@ class CachedSamResult:
     min_free_bytes: int | None = None
     max_cache_bytes: int | None = None
 
-    def open_stream(self) -> _AuthenticatedSamStream:
+    def open_stream(self):
         """Authenticate stored and logical SAM bytes upfront and return an immutable snapshot stream."""
+        if not strict_verify():
+            return gzip.open(self.sam_path, "rb") if self.compressed else self.sam_path.open("rb")
         resolved_root = self.cache_root
         if resolved_root is None and self.sam_path.parent != self.sam_path:
             candidate = self.sam_path.parent.parent
@@ -1042,10 +1070,9 @@ def _validate_receipt_dict(receipt: object) -> dict:
     if not isinstance(target_ends, list) or not all(isinstance(e, str) for e in target_ends):
         raise AlignmentCacheError("producer receipt has invalid target_ends")
     for digest_field in (
-        "ref_fasta_sha256",
+        *(("ref_fasta_sha256", "converted_fasta_sha256") if "input_stats" not in binding else ()),
         "ref_fai_sha256",
         "targets_bed_sha256",
-        "converted_fasta_sha256",
         "conversion_binding_sha256",
         "mapper_binary_sha256",
         "samtools_binary_sha256",
@@ -1053,6 +1080,12 @@ def _validate_receipt_dict(receipt: object) -> dict:
         if not _is_hex64(binding.get(digest_field)):
             raise AlignmentCacheError(f"producer receipt has invalid {digest_field}")
 
+    if "input_stats" in binding:
+        stamps = binding["input_stats"]
+        if (not isinstance(stamps, dict) or set(stamps) != {"ref_fasta", "converted_fasta"}
+                or any(not isinstance(v,list) or len(v) != 2 or not all(type(n) is int for n in v) or v[0] < 1
+                       for v in stamps.values())):
+            raise AlignmentCacheError("invalid input stats")
     binding_versions = binding.get("tool_versions")
     top_versions = receipt.get("tool_versions")
     for label, vers in (("binding.tool_versions", binding_versions), ("tool_versions", top_versions)):
@@ -1163,10 +1196,14 @@ class TelomereAlignmentCache:
         max_cache_bytes: int | None = None,
         pin_dir: Path | None = None,
     ) -> None:
-        self.cache_root = Path(cache_root)
+        # Resolve user-selected HPC mounts once; retain leaf protections for
+        # cache-owned records and locks, which must never overwrite other files.
+        self.cache_root = Path(cache_root) if strict_verify() else Path(cache_root).resolve()
         if self.cache_root.is_symlink():
             raise AlignmentCacheError(f"alignment cache root must not be a symlink: {self.cache_root}")
         self.pin_dir = Path(pin_dir) if pin_dir is not None else (self.cache_root / ".pins")
+        if not strict_verify():
+            self.pin_dir = self.pin_dir.resolve()
         if self.pin_dir.is_symlink():
             raise AlignmentCacheError(f"alignment cache pin dir must not be a symlink: {self.pin_dir}")
         self.compress = bool(compress)
@@ -1179,7 +1216,7 @@ class TelomereAlignmentCache:
         self._pinned_receipts: dict[str, str] = {}
 
     def _ensure_dir_safe(self, path: Path) -> None:
-        if path.is_symlink():
+        if strict_verify() and path.is_symlink():
             raise AlignmentCacheError(f"alignment cache directory must not be a symlink: {path}")
         if path.is_dir():
             return
@@ -1190,7 +1227,7 @@ class TelomereAlignmentCache:
                 raise AlignmentCacheError(f"alignment cache ancestor is a broken symlink: {cursor}")
             missing.append(cursor)
             cursor = cursor.parent
-        if cursor.is_symlink() or not cursor.is_dir():
+        if (strict_verify() and cursor.is_symlink()) or not cursor.is_dir():
             raise AlignmentCacheError(f"alignment cache parent is not a regular directory: {cursor}")
         for directory in reversed(missing):
             try:
@@ -1223,6 +1260,8 @@ class TelomereAlignmentCache:
         return self.pin_dir / f"{key}.json"
 
     def _read_persisted_pin(self, key: str) -> str | None:
+        if not strict_verify():
+            self.pin_dir = self.pin_dir.resolve()
         if self.pin_dir.is_symlink():
             raise AlignmentCacheError(f"alignment cache pin dir must not be a symlink: {self.pin_dir}")
         path = self._pin_path(key)
@@ -1436,6 +1475,21 @@ class TelomereAlignmentCache:
 
         artifact = receipt["artifact"]
         sam_name = artifact["filename"]
+        if not strict_verify():
+            path = entry_dir / sam_name
+            if not path.is_file() or path.stat().st_size != artifact["stored_bytes"]:
+                raise AlignmentCacheError("cached SAM missing or resized")
+            with (gzip.open(path, "rb") if artifact["compressed"] else path.open("rb")) as src:
+                if src.read(3) not in (b"@HD", b"@SQ"):
+                    raise AlignmentCacheError("invalid cached SAM header")
+                if not artifact["compressed"]:
+                    src.seek(-1, os.SEEK_END)
+                    if src.read(1) != b"\n":
+                        raise AlignmentCacheError("truncated SAM")
+            return CachedSamResult(expected_key, path, artifact["compressed"], artifact["uncompressed_sha256"],
+                                   artifact["stored_sha256"], receipt_path, receipt_sha, reused,
+                                   artifact["uncompressed_bytes"], artifact["stored_bytes"], self.cache_root,
+                                   self.min_free_bytes, self.max_cache_bytes)
         expected_entries = {"producer.json", sam_name, ".durable"}
         actual_entries = {p.name for p in entry_dir.iterdir()}
         if actual_entries != expected_entries:
@@ -1568,7 +1622,7 @@ class TelomereAlignmentCache:
 
         p_mm: subprocess.Popen[bytes] | None = None
         p_st: subprocess.Popen[bytes] | None = None
-        validator = _SamStreamValidator()
+        validator = _SamStreamValidator() if strict_verify() else _SamEdges()
         uncompressed_hasher = hashlib.sha256()
 
         try:
@@ -1761,6 +1815,8 @@ class TelomereAlignmentCache:
         """Return a verified CachedSamResult, running the producer once on cache miss."""
         if self.cache_root.is_symlink():
             raise AlignmentCacheError(f"alignment cache root must not be a symlink: {self.cache_root}")
+        if not strict_verify():
+            self.pin_dir = self.pin_dir.resolve()
         if self.pin_dir.is_symlink():
             raise AlignmentCacheError(f"alignment cache pin dir must not be a symlink: {self.pin_dir}")
         if platform not in SUPPORTED_PLATFORMS:
@@ -1806,13 +1862,21 @@ class TelomereAlignmentCache:
         identities: dict[str, tuple[Path, tuple[int, int, int, int, int, int]]] = {}
         digests: dict[str, str] = {}
         sizes: dict[str, int] = {}
+        data_stats = {}
         for label, path, allow_symlink in source_specs:
-            ident, sha, size = _fingerprint_source(path, label, allow_symlink=allow_symlink)
+            if not strict_verify() and label in {"ref_fasta", "converted_fasta"}:
+                st = path.stat()
+                data_stats[label] = [st.st_size, st.st_mtime_ns]
+                sizes[label] = st.st_size
+                continue
+            ident, sha, size = _fingerprint_source(path, label, allow_symlink=allow_symlink or not strict_verify())
             identities[label] = (path, ident)
             digests[label] = sha
             sizes[label] = size
 
         def verify_sources_unchanged(phase: str, *, verify_digests: bool = True) -> None:
+            if not strict_verify():
+                return
             for label, (path, expected_ident) in identities.items():
                 if path.is_symlink() or not path.is_file() or _file_identity(path) != expected_ident:
                     raise AlignmentCacheError(f"{label} changed during {phase}: {path}")
@@ -1846,10 +1910,10 @@ class TelomereAlignmentCache:
             "samtools_argv": samtools_argv,
             "threads": threads,
             "mapper_policy": dict(mapper_policy),
-            "ref_fasta_sha256": digests["ref_fasta"],
+            **({"input_stats": data_stats} if data_stats else {"ref_fasta_sha256": digests["ref_fasta"],
+                "converted_fasta_sha256": digests["converted_fasta"]}),
             "ref_fai_sha256": digests["ref_fai"],
             "targets_bed_sha256": digests["targets_bed"],
-            "converted_fasta_sha256": digests["converted_fasta"],
             "conversion_binding_sha256": fingerprint(conversion_binding),
             "mapper_binary_sha256": digests["mapper"],
             "samtools_binary_sha256": digests["samtools"],

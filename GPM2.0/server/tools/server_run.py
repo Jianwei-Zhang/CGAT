@@ -10,6 +10,11 @@ except ModuleNotFoundError:
 
 import json
 import os
+
+try:
+    from runtime_verification import strict_verify
+except ModuleNotFoundError:
+    from .runtime_verification import strict_verify
 import re
 import shlex
 import signal
@@ -18,7 +23,7 @@ import sys
 from pathlib import Path
 
 from job_final_catalog import record_early_failure
-from run_all_runner import RunnerError, WorkspaceLock, load_plan, new_run_id, run_locked_plan
+from run_all_runner import RunnerError, WorkspaceLock, breakpoint_tail, load_plan, new_run_id, run_locked_plan
 from run_orchestration import OrchestrationContractError, atomic_write_json
 from run_resources import RESOURCE_OPTIONS, update_resources
 from long_cigar_recovery.minimap_options import batch_size, seed_fraction
@@ -28,6 +33,7 @@ from telomere_config import OPTIONS as TEL_OPTIONS, save_run_requests, ensure_pl
 REFINEMENT_OPTIONS = GAP_OPTIONS | TEL_OPTIONS
 
 ALIASES = {
+    "--resume-from": "--from-stage",
     "-b": "--backbone",
     "-gt": "--gapfill-tools", "--gap-tools": "--gapfill-tools",
     "-tt": "--telomere-tools", "--tel-tools": "--telomere-tools",
@@ -41,7 +47,7 @@ ALIASES = {
     "--lgz-step1-mummer-scope": "--grt-step1-mummer-scope",
     "--lgz-step2-mummer-scope": "--grt-step2-mummer-scope",
 }
-SINGLE_OPTIONS = {*TEL_OPTIONS, "--backbone",
+SINGLE_OPTIONS = {"--from-stage", *TEL_OPTIONS, "--backbone",
     "--out", "--threads", "--score", "--archive-format", "--gapfill-tools",
     "--minimap-preset", "--minimap-batch", "--minimap-filter", "--cen", "--cen-min-len",
     "--cen-min-identity", "--reads", "--reads-type", "--reads-qc", "--grt-qc-memory-gb",
@@ -57,7 +63,7 @@ def parse_options(argv: list[str], cwd: Path) -> dict[str, list[list[str]]]:
     index = 0
     while index < len(argv):
         key = ALIASES.get(argv[index], argv[index])
-        count = 0 if key == "--skip-self" else 2 if key == "--tel" else 1
+        count = 0 if key in {"--skip-self", "--skip-upstream-checks", "--strict-verify"} else 2 if key == "--tel" else 1
         if key in TYPED_READ_OPTIONS:
             count = 0
             while index + count + 1 < len(argv) and not argv[index + count + 1].startswith("-"):
@@ -67,7 +73,7 @@ def parse_options(argv: list[str], cwd: Path) -> dict[str, list[list[str]]]:
         elif key in {"--ref", "--ds"}:
             if index + 2 < len(argv) and not argv[index + 2].startswith("-"):
                 count = 2
-        elif key not in SINGLE_OPTIONS and key not in {"--skip-self", "--tel"}:
+        elif key not in SINGLE_OPTIONS and key not in {"--skip-self", "--skip-upstream-checks", "--strict-verify", "--tel"}:
             raise RunnerError(f"Unknown argument: {key}")
         values = argv[index + 1:index + count + 1]
         if len(values) != count or any(value.startswith("--") for value in values):
@@ -111,13 +117,15 @@ def input_identities(options: dict) -> dict:
     return identities
 
 
-def check_resume_options(requested: dict, saved: dict, identities: dict) -> None:
+def check_resume_options(requested: dict, saved: dict, identities: dict, *, breakpoint=False) -> None:
     for key, value in requested.items():
         if key in {"--out", "--max-fill", *RESOURCE_OPTIONS, *REFINEMENT_OPTIONS}:
             continue
         prepared = saved.get(key)
         if value != prepared:
             raise RunnerError(f"{key} differs from the prepared workspace. Use a new -o directory for changed inputs/settings.")
+    if breakpoint:
+        return  # Paths/options still match; the original inputs are not prerequisites here.
     for path, identity in input_identities({k: v for k, v in requested.items() if k in LGZ_PATH_OPTIONS}).items():
         if identities.get(path) != identity:
             raise RunnerError(f"Input changed since preparation: {path}. Use a new -o directory.")
@@ -164,6 +172,12 @@ def update_fill_limit(root: Path, limit: str) -> None:
         temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")
         temporary.chmod(script.stat().st_mode)
         os.replace(temporary, script)
+        # An explicit science change is not a size-only resume. Invalidate the
+        # outer fast receipts; native units still choose their own lawful reuse.
+        from run_outer_checkpoints import OuterCheckpointManager
+        manager = OuterCheckpointManager(root)
+        for unit in ("grt_step12", "grt_step2", "grt_step3", "finalize_evidence"):
+            manager.checkpoint_path(unit).unlink(missing_ok=True)
         return
     raise RunnerError(f"Cannot locate Step2 command in {script}")
 
@@ -200,19 +214,40 @@ def prepare_workspace(script: Path, argv: list[str], root: Path) -> int:
 
 
 def execute(argv: list[str], server_source: Path) -> int:
+    # The in-process launcher is also used by integrations: do not leak CLI
+    # strict mode into their next independent run.
+    prior = os.environ.get("CGAT_STRICT_VERIFY")
+    try:
+        return _execute(argv, server_source)
+    finally:
+        if prior is None:
+            os.environ.pop("CGAT_STRICT_VERIFY", None)
+        else:
+            os.environ["CGAT_STRICT_VERIFY"] = prior
+
+
+def _execute(argv: list[str], server_source: Path) -> int:
     if "--help" in argv or "-h" in argv:
         result = subprocess.run(["bash", str(server_source / "prepare.sh"), "--help"], capture_output=True, text=True)
         print(result.stdout.replace("server/prepare.sh", "server/run.sh"))
         print("run.sh prepares once and automatically executes the full workflow.\n"
               "Resume: rerun the same command, or bash server/run.sh -o <workspace>.\n"
+              "Direct breakpoint: --from-stage <unit or alias> (also --resume-from); --skip-upstream-checks is the default.\n"
+              "Deep verification: --strict-verify or CGAT_STRICT_VERIFY=1.\n"
               "Resume with a new thread budget: bash server/run.sh -o <workspace> --threads 64\n"
               "Change only the Step2 refill limit: bash server/run.sh -o <workspace> --max-fill 2000000\n"
               "Append refinement: bash server/run.sh -o <workspace> --hifi reads.fq.gz [--ont ont.fq.gz]\n"
               "Select stages: --gap-tools / -gt and --tel-tools / -tt; both default to degap with reads; each takes all, none, or CSV")
         return result.returncode
     options = parse_options(argv, Path.cwd())
+    if options.pop("--strict-verify", None):
+        os.environ["CGAT_STRICT_VERIFY"] = "1"
+    options.pop("--skip-upstream-checks", None)
+    from_stage = options.pop("--from-stage", [[None]])[-1][0]
     root = Path(options.get("--out", [[str(Path.cwd() / "gpm_server")]])[-1][0])
     fresh = not root.exists() or not any(root.iterdir())
+    if fresh and from_stage:
+        raise RunnerError("--from-stage requires an already prepared workspace")
     if fresh:
         if "--backbone" in options:
             from backbone_entry import fresh as validate_entry
@@ -239,31 +274,42 @@ def execute(argv: list[str], server_source: Path) -> int:
             session = telemetry.open_session(root, run_id, "full", fresh=fresh, threads=options.get("--threads", [[None]])[-1][0])
         saved = json.loads(manifest_path.read_text()) if manifest_path.exists() else None
         ready = saved.get("prepared", False) if saved else (workspace_join(root, "run_all.sh")).is_file()
+        if from_stage and not ready:
+            raise RunnerError("--from-stage requires an already prepared workspace")
+        tail = breakpoint_tail(root, from_stage)
+        needs_requests = tail is None or bool({"refinement", "telomere_refinement"} & tail)
+        if not needs_requests and REFINEMENT_OPTIONS.intersection(options):
+            raise RunnerError("refinement options cannot change stages before the breakpoint")
+        if tail is not None and "--max-fill" in options and not {"grt_step2", "grt_step12"} & tail:
+            raise RunnerError("--max-fill cannot change Step2 before the breakpoint")
         if saved:
-            check_resume_options(options, saved["options"], saved["inputs"])
+            check_resume_options(options, saved["options"], saved["inputs"], breakpoint=bool(from_stage))
             if "--backbone" in saved["options"]:
                 from run_orchestration import sha256_file
-                for key in ("--backbone", "--ds", "--ref"):
+                for key in (("--backbone", "--ds", "--ref") if strict_verify() and not from_stage else ()):
                     for group in options.get(key, []):
                         if sha256_file(Path(group[-1])) != saved["science_sha256"][group[-1]]:
                             raise RunnerError(f"{key} content changed; use a new -o workspace")
                 if ready:
                     from backbone_entry import verify, entry
-                    verify(root)
-                    if entry(root)["entry_mode"] == "C" and "--max-fill" in options:
+                    if strict_verify() and not from_stage:
+                        verify(root)
+                    if "--max-fill" in options and entry(root)["entry_mode"] == "C":
                         raise RunnerError("--max-fill requires donor LGZ")
         elif ready and any(key not in {"--out", "--max-fill", *RESOURCE_OPTIONS, *REFINEMENT_OPTIONS} for key in options):
             raise RunnerError("Resume this existing workspace with run.sh -o <workspace>; its original launch settings were not recorded by run.sh.")
-        _, refinement_request = resolve_refinement(root, options, saved_reads=saved["options"] if saved else None)
-        refinement_preflight(refinement_request, runtime=False)
+        if tail is None:
+            _, refinement_request = resolve_refinement(root, options, saved_reads=saved["options"] if saved else None)
+            refinement_preflight(refinement_request, runtime=False)
         # Persist downstream settings before preparation/handoff so an interrupted
         # first launch can resume with only -o, without losing its supplied reads.
-        save_run_requests(root, options, run_id, fresh=fresh, saved_reads=saved["options"] if saved else None)
+        if needs_requests:
+            save_run_requests(root, options, run_id, fresh=fresh, saved_reads=saved["options"] if saved else None)
         from migrated_lgz import verified_baseline
-        frozen = verified_baseline(root) if ready else None
+        frozen = verified_baseline(root, fast=bool(from_stage) or not strict_verify()) if ready else None
         if frozen is not None and "--max-fill" in options:
             raise RunnerError("Migrated LGZ is frozen under its original engine; use a new workspace to change LGZ science.")
-        if ready and frozen is None and any(unit.unit_id.startswith("ref:") for unit in load_plan(root)):
+        if strict_verify() and not from_stage and ready and frozen is None and any(unit.unit_id.startswith("ref:") for unit in load_plan(root)):
             sys.path.insert(0, str(server_source / "tools/long_cigar_recovery"))
             from resume_reference import handoff
             from run_outer_checkpoints import OuterCheckpointManager
@@ -314,11 +360,13 @@ def execute(argv: list[str], server_source: Path) -> int:
             if saved:
                 saved["effective_max_fill"] = int(limit)
                 atomic_write_json(manifest_path, saved)
-        save_request(root, options, run_id, saved_reads=saved["options"] if saved else None)
-        ensure_plan(root)
-        ensure_tel_plan(root)
-        units = load_plan(root)
-        code = run_locked_plan(root, units, lock)
+        if needs_requests:
+            save_request(root, options, run_id, saved_reads=saved["options"] if saved else None)
+        if not from_stage or REFINEMENT_OPTIONS.intersection(options):
+            ensure_plan(root)
+            ensure_tel_plan(root)
+        units = load_plan(root, from_stage)
+        code = run_locked_plan(root, units, lock, from_stage=from_stage)
         return code
     finally:
         try:

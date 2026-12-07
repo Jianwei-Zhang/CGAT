@@ -390,7 +390,8 @@ def final_summary(root: Path, report_root: Path) -> dict:
                     q0 = facts.get("sequence_versions", {}).get("q0")
                     final["q0_construction"] = facts.get("q0_construction")
     else:
-        q0 = sequence_stats(root, workspace_join(root, "grt/q/q0.fa"))
+        q0 = (final.get("sequence_versions", {}).get("q0") if manifest.get("trusted_prefix") else
+              sequence_stats(root, workspace_join(root, "grt/q/q0.fa")))
     if (final.get("q0_construction") or {}).get("mode") == "unlocalized_primary_scaffolds":
         final["q0_mode"] = "unlocalized_primary_scaffolds"
     if q0:

@@ -3,7 +3,6 @@
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import time
@@ -188,37 +187,9 @@ def fast_job_sample(
             return unavailable("missing Donau scheduler allocation")
         if donau and source != "donau" and not declared:
             return unavailable("Donau job without verified allocation")
-        job_scope = None
-        if donau:
-            m = re.match(
-                rf"(/batch/container_{donau}_rg0_[A-Za-z0-9_]+)(?:/|$)", member
-            )
-            if not m:
-                return unavailable("memory membership does not match Donau job")
-            job_scope = Path(m[1])
-        elif env.get("SLURM_JOB_ID"):
-            m = re.search(rf"/job[_-]{re.escape(env['SLURM_JOB_ID'])}(?:/|$)", member)
-            if m:
-                job_scope = Path(member[: m.end()])
-        elif env.get("LSB_JOBID"):
-            jid = re.escape(env["LSB_JOBID"])
-            m = re.search(rf"/(?:lsf/[^/]+/)?job[._-]{jid}(?:\.[^/]+)?(?:/|$)", member)
-            if m:
-                job_scope = Path(member[: m.end()])
-        elif env.get("PBS_JOBID"):
-            full = re.escape(env["PBS_JOBID"])
-            num = re.escape(env["PBS_JOBID"].split(".", 1)[0])
-            m = re.search(
-                rf"(?:/pbs_jobs\.service/jobid/(?:{full}|{num})|/pbspro\.jobs/(?:{full}|{num})|/job[._-](?:{full}|{num}))(?:/|$)",
-                member,
-            )
-            if m:
-                job_scope = Path(member[: m.end()])
-        elif env.get("JOB_ID"):
-            jid = re.escape(env["JOB_ID"])
-            m = re.search(rf"(?:/sge/[^/]+/{jid}(?:\.[^/]+)?|/job[._-]{jid}(?:\.[^/]+)?)(?:/|$)", member)
-            if m:
-                job_scope = Path(member[: m.end()])
+        job_scope = scope.job_owner(member, env, donau)
+        if donau and job_scope is None:
+            return unavailable("memory membership does not match Donau job")
         rows = []
         stage = "memory hierarchy"
         mounts = list(scope.mount_scope(proc, v2, member)) if member else []

@@ -25,9 +25,12 @@ from server.tools.run_outer_checkpoints import OuterCheckpointManager
 
 def write_fasta(path, records):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8", newline="") as handle:
+    with path.open("wb") as handle, Path(str(path) + ".fai").open("w") as index:
         for name, sequence in records:
-            handle.write(f">{name}\n{sequence}\n")
+            handle.write(f">{name}\n".encode())
+            size = len(sequence)
+            index.write(f"{name}\t{size}\t{handle.tell()}\t{size}\t{size+1}\n")
+            handle.write(sequence.encode() + b"\n")
 
 
 def write_tsv(path, fields, rows):
@@ -159,14 +162,6 @@ class GrtPrepareInputsTests(unittest.TestCase):
         write_fasta(server / "data/reference/ref.fa", [("Chr01", "A" * 5000), ("Chr02", "C" * 5000)])
         write_fasta(server / "data/datasets/primary.fa", primary_records)
         write_fasta(server / "data/datasets/support.fa", support_records)
-        for relpath in (
-            "data/reference/ref.fa.fai",
-            "data/datasets/primary.fa.fai",
-            "data/datasets/support.fa.fai",
-        ):
-            path = server / relpath
-            path.write_text("fixture\n", encoding="utf-8")
-
         write_tsv(
             metadata / "package.tsv",
             [

@@ -9,12 +9,17 @@ except ModuleNotFoundError:
 
 
 from delivery_archive import (
-    archive_options, attach_tar_report, create_archive, validate_tar_archive,
+    archive_options, attach_tar_report, create_archive, validate_frame, validate_tar_archive,
 )
 
 import argparse
 import contextlib
 import os
+
+try:
+    from runtime_verification import strict_verify
+except ModuleNotFoundError:
+    from .runtime_verification import strict_verify
 import shutil
 import sys
 import uuid
@@ -57,7 +62,7 @@ def title(unit_id: str) -> str:
     return TITLES.get(unit_id, unit_id)
 
 
-def fresh_directory(root: Path) -> Path:
+def fresh_directory(root: Path, history=None) -> Path:
     report = workspace_join(root, "report")
     if report.exists():
         previous = read_json(report / "manifest.json", {})
@@ -65,6 +70,8 @@ def fresh_directory(root: Path) -> Path:
         archive = workspace_join(root, ".report_history", str(previous.get("run_id", "unknown")) + "-" + uuid.uuid4().hex[:8])
         archive.parent.mkdir(parents=True, exist_ok=True)
         report.rename(archive)
+        if history is not None:
+            history.append(archive)
     (report / "steps").mkdir(parents=True)
     shutil.copyfile(Path(__file__).with_name("render_server_report.py"), report / "render_report.py")
     return report
@@ -94,13 +101,23 @@ def record_lgz_result(root: Path, result: dict) -> None:
 
 
 class ReportSession:
-    def __init__(self, root: Path, units, run_id: str):
+    def __init__(self, root: Path, units, run_id: str, *, trust_prefix=False):
         self.layout = WorkspaceLayout.detect(root)
         self.root = root
-        self.report = fresh_directory(root)
+        history = []
+        self.report = fresh_directory(root, history)
+        self.previous_report = history[0] if history else None
+        self.trust_prefix = trust_prefix
         self.run_id = run_id
         saved = read_json(workspace_join(root, "metadata/report_inputs.json"))
-        current_inputs = inputs(root)
+        if trust_prefix:
+            previous = read_json(self.previous_report / "inputs.json", {}) if self.previous_report else {}
+            current_inputs = (saved or previous).get("facts", {}).copy()
+            if "entry_overview" not in current_inputs:
+                from server_report_collect import project_entry
+                current_inputs["entry_overview"] = project_entry(current_inputs, current_inputs.get("backbone_entry"))
+        else:
+            current_inputs = inputs(root)
         if saved is None:
             saved = {"schema_version": SCHEMA, "provenance": "reconstructed_at_run_start",
                      "notes": ["该工作目录没有准备阶段记录；原始命令和准备时间未知。"],
@@ -111,6 +128,8 @@ class ReportSession:
                 saved["preparation_snapshot"] = prepared_inputs
                 saved.setdefault("notes", []).append("工作目录的输入或参数与准备阶段快照不同；本报告统计已按运行开始时的实际文件重新计算。")
             saved["facts"] = current_inputs
+        if trust_prefix:
+            saved["input_observation"] = "prior_snapshot_not_rescanned"
         saved["preparation_id"] = saved.get("run_id")
         saved["run_id"] = run_id
         request = read_json(self.layout.path(f".runtime/refinement/requests/{run_id}.json"), {}) if self.layout.version == 2 else {}
@@ -124,6 +143,7 @@ class ReportSession:
                          "started_at": now(), "ended_at": None, "status": "running",
                          "workspace_name": root.name, "workspace_layout": layout_descriptor(self.layout), "steps": [], "errors": [],
                          "execution_resources": read_resources(root)}
+        self.manifest["trusted_prefix"] = trust_prefix
         self.records = {}
         self.output_tails = {}
         self.cached_stages_by_unit = {}
@@ -136,7 +156,8 @@ class ReportSession:
                 labels = {"backbone_q0":"初始骨架 / Input backbone", "backbone_baseline":"输入骨架交接 / Direct backbone handoff", "backbone_comparison":"骨架比较 / Backbone comparison"}
                 if unit.unit_id.startswith("q0_chr:"): record["title"] = "染色体展示比对 / Display alignments: " + unit.unit_id.split(":",1)[1]
                 elif unit.unit_id in labels: record["title"] = labels[unit.unit_id]
-            record["command_text"] = local_path(root, unit.command_relpath).read_text(encoding="utf-8")
+            if not trust_prefix:
+                record["command_text"] = local_path(root, unit.command_relpath).read_text(encoding="utf-8")
             self.records[unit.unit_id] = (filename, record)
             self.manifest["steps"].append(filename)
             write_json(self.report / filename, hide_paths(record,self.private_reads))
@@ -172,7 +193,19 @@ class ReportSession:
             record["execution"] = "cache_reused"
         if event == "SKIP_MIGRATED_LGZ":
             record["execution"] = "frozen_original_lgz"
-        if event in {"SUCCESS", "SKIP_VALID", "SKIP_MIGRATED_LGZ"}:
+        if event == "SKIP_BREAKPOINT":
+            record.update(execution="not_run", not_executed_reason="upstream_of_breakpoint")
+        if event == "SKIP_VALID" and self.trust_prefix:
+            # Never re-scan the input FASTA/PAF just for a cache-hit report.
+            prior = read_json(self.previous_report / filename, {}) if self.previous_report else {}
+            if prior.get("stage_id") == unit.unit_id and prior.get("status") == "success" and "facts" in prior:
+                record.update(facts=prior["facts"], facts_source_run_id=prior.get("facts_source_run_id", prior["run_id"]))
+                if unit.unit_id in {"grt_step3", "backbone_baseline"}:
+                    snapshot = read_json(self.previous_report / "final_snapshot.json", {})
+                    if snapshot.get("run_id") == prior["run_id"] and snapshot.get("schema_version") == SCHEMA:
+                        write_json(self.report / "final_snapshot.json", {**snapshot, "run_id": self.run_id,
+                                   "facts_source_run_id": snapshot.get("facts_source_run_id", prior["run_id"])})
+        elif event in {"SUCCESS", "SKIP_VALID", "SKIP_MIGRATED_LGZ"}:
             record["facts"] = project_report_facts(collect_unit(self.root, unit.unit_id, self.input_data))
             for path in (self.report / "steps").glob("grt-*.json"):
                 substage = read_json(path)
@@ -224,7 +257,7 @@ class ReportSession:
         if ledger is None:
             ledger = stages({}, timing, self.manifest["status"])
         extra["entry_overview"] = run_overview(self.input_data["entry_overview"], cfg,
-                                               extra.get("backbone_comparison"), ledger, self.layout)
+                                               extra.get("backbone_comparison"), ledger, None if self.trust_prefix else self.layout)
         return {**extra,"workspace_layout": layout_descriptor(self.layout),
                       "stage_timing_summary": timing,
                       "delivery_summary": {"boundary": "before_archive_commit", "workspace_paths": {
@@ -320,9 +353,12 @@ class _CheckedArchive:
         return {"file": path.name, "path": str(path), "size_bytes": self.stamp[2], "sha256": self.sha256}
 
 
-def _validate_delivery_archive(path: Path, required_members: set[str], format_name: str) -> _CheckedArchive:
+def _validate_delivery_archive(path: Path, required_members: set[str], format_name: str, compressor_sha=None) -> _CheckedArchive:
     stamp = _archive_stamp(path)
-    if format_name == "tar.gz":
+    if not strict_verify():
+        validate_frame(path, format_name)
+        sha = compressor_sha if compressor_sha is not None else digest(path)
+    elif format_name == "tar.gz":
         sha = validate_tar_archive(path, required_members)
     else:
         # ZIP validation seeks between members: its reads are not in file order.
@@ -371,8 +407,8 @@ def finalize_delivery_archives_from_staging(
                     f"threads={threads if format_name == 'tar.gz' else 1}",
                     flush=True,
                 )
-                create_archive(staging, temporary, format_name, threads)
-                proof = _validate_delivery_archive(temporary, required_members, format_name)
+                sha = create_archive(staging, temporary, format_name, threads)
+                proof = _validate_delivery_archive(temporary, required_members, format_name, sha)
             except Exception:
                 temporary.unlink(missing_ok=True)
                 raise
@@ -439,8 +475,9 @@ def embed_report_in_delivery_archives(root: Path, archives: list[Path]) -> list[
             try:
                 if archive_path.name.endswith(".tar.gz"):
                     _, threads = archive_options(root)
-                    attach_tar_report(archive_path, temporary, root, report_files, threads)
+                    compressor_sha = attach_tar_report(archive_path, temporary, root, report_files, threads)
                 else:
+                    compressor_sha = None  # ZIP seeks while appending; hash the final bytes once.
                     shutil.copyfile(archive_path, temporary)
                     with zipfile.ZipFile(temporary, "a", compression=zipfile.ZIP_DEFLATED) as archive:
                         if any(name.startswith(prefix) for name in archive.namelist()):
@@ -449,7 +486,7 @@ def embed_report_in_delivery_archives(root: Path, archives: list[Path]) -> list[
                             relative = path.relative_to(report).as_posix()
                             archive.write(path, prefix + relative)
                 proof = _validate_delivery_archive(temporary, required_members,
-                                                   "tar.gz" if archive_path.name.endswith(".tar.gz") else "zip")
+                                                   "tar.gz" if archive_path.name.endswith(".tar.gz") else "zip", compressor_sha)
             except Exception:
                 temporary.unlink(missing_ok=True)
                 raise

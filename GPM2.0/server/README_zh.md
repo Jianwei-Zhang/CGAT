@@ -303,6 +303,12 @@ LGZ 的多次失败分别保留在 `grt/failed/`，不会覆盖同一进程之�
 | `prepare.sh` | 兼容原有的仅准备命令 | 需要单独生成脚本时 |
 | `export_final_path_fasta.sh` | 根据 App 导出的 Final Path TSV 重建 FASTA | 流程后期按需使用，不是安装步骤 |
 
+已准备的工作区可用 `bash "$SERVER/run.sh" -o ./gpm_server --from-stage evidence` 直接从证据整理开始。
+`--resume-from` 与 `--from-stage` 等价；可用计划中的 unit ID，也可用 `prepare`/`q0`、`step1`、`step2`、
+`step3`、`gap`/`refine`、`tel`/`telomere` 或 `package`。之前的步骤记为 `SKIP_BREAKPOINT`，不代表重新运行或验证成功。
+普通续跑默认信任成功断点与记录的输出大小（可显式写 `--skip-upstream-checks`），不检测同大小的文件改写。
+没有可复用断点的步骤可能重新执行。需要深度核验时，请不指定断点，使用 `--strict-verify` 或 `CGAT_STRICT_VERIFY=1`。
+
 重复同一条 `run.sh` 命令，或执行 `bash "$SERVER/run.sh" -o ./gpm_server` 即可恢复；已通过校验的结果会复用。生成的 `run_all.sh` 仍可直接执行。旧作业停止后，可用 `bash "$SERVER/run.sh" -o ./gpm_server --threads 64` 调整线程预算，也可修改 `--lgz-qc-memory-gb`。省略资源参数或直接运行 `run_all.sh` 时沿用上次生效值；恢复前需申请相应调度资源，不会在线调整正在运行的作业。资源修改不改变分析设置，也不会仅因此使其他条件仍有效的已完成结果失效。
 
 使用 `asm10` 时，Q0 区域补充比对不再限制参考基因组大小。部分已定位的片段按窗口搜索；某个窗口找不到局部目标时，只将该窗口对原候选集合中尚需比较的目标做比对，其他窗口仍使用各自的局部目标。已有通过校验的完整整段结果优先复用。此调度本身不代表缩小证据范围，也不改变 minimap2 过滤参数。

@@ -1,7 +1,14 @@
 """Explicit installer and read-only runtime verifier for terminal refiners."""
 
+from copy import deepcopy
+from functools import lru_cache
 import json
 import os
+
+try:
+    from runtime_verification import strict_audit, strict_verify
+except ModuleNotFoundError:
+    from .runtime_verification import strict_audit, strict_verify
 import shutil
 import re
 import stat
@@ -69,8 +76,19 @@ def load_lock():
     return lock
 
 
+# Only these exact tool definitions differ solely by removed Python adapter pins.
+# Keep their original versioned install directory (also for subsequent upgrades).
+_LEGACY_LOCK = "241565640fb4353c4ad362356845242f36d218bba340d27572119c6c6aa673c5"
+_ADAPTER_FREE_LOCK = "bc66a649221608435974c4246cc6d2fb514d4d3954b7be5d8a509072c45a5566"
+
+
+def _runtime_home(prefix, tool, tag):
+    directory = _LEGACY_LOCK if tag == _ADAPTER_FREE_LOCK else tag
+    return safe_path(prefix, f"share/cgat/telomere/{tool}/{directory}")
+
+
 def runtime_path(prefix, tool, lock):
-    return safe_path(prefix, f"share/cgat/telomere/{tool}/{fingerprint(lock)}")
+    return _runtime_home(prefix, tool, fingerprint(lock))
 
 
 def artifact(pin, temp):
@@ -157,29 +175,85 @@ def _normalize_telomere_receipt(record):
     return {**record, "managed": normalized}
 
 
+def _stamp(path):
+    st = path.stat()
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+@lru_cache(maxsize=2)
+def _default_lock(stamp):
+    # Private to resolve; load_lock() still returns a fresh editable lock to callers.
+    lock = load_lock()
+    return lock, fingerprint(lock)
+
+
+def _effective_receipt(old, tag):
+    if old is not None and old.get("lock_sha256") == _LEGACY_LOCK and tag == _ADAPTER_FREE_LOCK:
+        saved = dict(old, lock_sha256=tag)
+        saved.pop("adapter_files", None)
+        return saved
+    return old
+
+
+def _flat_tables(node):
+    # JSON string-to-string inventories can be cloned with dict.copy instead
+    # of deepcopy dispatching on every path and digest. Discover them once.
+    if isinstance(node, dict):
+        if all(isinstance(v, str) for v in node.values()):
+            yield node
+            return
+        for value in node.values():
+            yield from _flat_tables(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _flat_tables(value)
+
+
+@lru_cache(maxsize=8)
+def _fast_receipt(path, stamp, tag):
+    saved = _normalize_telomere_receipt(_effective_receipt(json.loads(path.read_bytes()), tag))
+    return saved, tuple(_flat_tables(saved))
+
+
 def resolve(tool, *, install=False, prefix=None, lock=None):
     tool = canonical_tool(tool)
     if tool not in TOOLS:
         raise ToolError("unknown telomere tool")
-    lock = lock or load_lock()
+    lock, tag = _default_lock(_stamp(LOCK)) if lock is None else (lock, fingerprint(lock))
     prefix = Path(prefix or sys.prefix).resolve()
     arch = current_platform()
     if not (prefix / "conda-meta").is_dir():
         raise ToolError("activate managed cgat-server environment")
     definition = lock["tools"][tool]
-    home = runtime_path(prefix, tool, lock)
+    home = _runtime_home(prefix, tool, tag) if tool != "degap" else None
     receipt = safe_path(prefix, "conda-meta/cgat-telomere-" + tool + ".json")
     if not install and (not receipt.is_file() or receipt.is_symlink()):
         raise ToolError(f"missing or linked {tool} runtime receipt; run install.sh --telomere-tools {tool}")
-    if (
-        not shutil.which("minimap2")
-        or Path(shutil.which("minimap2")).resolve() != (prefix / "bin/minimap2").resolve()
-    ):
+    minimap = shutil.which("minimap2")
+    if minimap is None or Path(minimap).resolve() != (prefix / "bin/minimap2").resolve():
         raise ToolError("telomere refinement requires managed minimap2")
     if receipt.is_symlink():
         raise ToolError("linked telomere receipt")
+    if not install and not strict_verify():
+        saved, tables = _fast_receipt(receipt, _stamp(receipt), tag)
+        if saved.get("lock_sha256") != tag:
+            raise ToolError("telomere lock changed; run install.sh --telomere-tools " + tool)
+        if (saved.get("schema") != "cgat.telomere-runtime.v1" or saved.get("platform") != arch
+                or saved.get("tool") != tool or saved.get("revision") != definition["revision"]):
+            raise ToolError("incompatible telomere runtime receipt")
+        if tool == "degap":
+            validate_runtime(prefix, tool="degap")
+        else:
+            scripts = (["src/teloclip/cli.py"] if tool == "teloclip" else definition["entrypoints"])
+            if (not os.access(prefix / "bin/samtools", os.X_OK)
+                    or any(not safe_path(home / "source", rel).is_file() for rel in scripts)):
+                raise ToolError("missing telomere entrypoint or samtools")
+        # Never expose the cached object: callers still receive independent JSON.
+        return deepcopy(saved, {id(table): table.copy() for table in tables})
     old = json.loads(receipt.read_bytes()) if receipt.exists() else None
-    upgrade = old is not None and old.get("lock_sha256") != fingerprint(lock)
+    saved = _effective_receipt(old, tag)
+    migrate = saved is not old
+    upgrade = saved is not None and saved.get("lock_sha256") != tag
     if upgrade:
         if not install:
             raise ToolError("telomere lock changed; run install.sh --telomere-tools " + tool)
@@ -193,14 +267,12 @@ def resolve(tool, *, install=False, prefix=None, lock=None):
             raise ToolError("refusing to replace unknown telomere receipt")
         if (
             tool != "degap"
-            and inventory(safe_path(prefix, f"share/cgat/telomere/{tool}/{tag}")) != old["files"]
+            and inventory(_runtime_home(prefix, tool, tag)) != old["files"]
         ):
             raise ToolError("prior runtime changed; refusing to replace its receipt")
-    adapters = {n: digest(safe_path(Path(__file__).parent, n)) for n in definition["adapter_files"]}
-    if adapters != definition["adapter_files"]:
-        raise ToolError("telomere adapter differs from lock")
     if tool == "degap":
-        managed = validate_runtime(prefix, tool="degap")
+        with strict_audit():  # issue/compare detailed installer provenance, never on fast resolve
+            managed = validate_runtime(prefix, tool="degap")
         source = managed["tools"]["degap"]
         if (
             source["revision"] != definition["revision"]
@@ -247,12 +319,13 @@ def resolve(tool, *, install=False, prefix=None, lock=None):
         revision=definition["revision"],
         lock_sha256=fingerprint(lock),
         managed=managed,
-        adapter_files=adapters,
         files=files,
     )
     if receipt.is_symlink():
         raise ToolError("linked telomere receipt")
-    if install and (old is None or upgrade):
+    if old is not None and not upgrade and _normalize_telomere_receipt(saved) != _normalize_telomere_receipt(actual):
+        raise ToolError("missing or stale telomere receipt; run install.sh")
+    if install and (old is None or upgrade or migrate):
         if old is not None:
             backup = safe_path(prefix, f"share/cgat/telomere/{tool}/receipts/{fingerprint(old)}.json")
             if backup.exists() and (backup.is_symlink() or json.loads(backup.read_bytes()) != old):
@@ -262,9 +335,4 @@ def resolve(tool, *, install=False, prefix=None, lock=None):
         if (json.loads(receipt.read_bytes()) if receipt.exists() else None) != old:
             raise ToolError("telomere install raced against another writer")
         durable_json(receipt, actual)
-    if (
-        not receipt.is_file()
-        or _normalize_telomere_receipt(json.loads(receipt.read_text())) != _normalize_telomere_receipt(actual)
-    ):
-        raise ToolError("missing or stale telomere receipt; run install.sh")
     return actual

@@ -5,6 +5,11 @@ import gzip
 import hashlib
 import json
 import os
+
+try:
+    from runtime_verification import strict_verify
+except ModuleNotFoundError:
+    from .runtime_verification import strict_verify
 from pathlib import Path
 import shlex
 import shutil
@@ -58,8 +63,10 @@ def bind_reads(evidence, conversions):
         c["bindings"] = [found[r] for r in c["reads"]]
 
 
-def _source_signature(path: Path) -> tuple[tuple[int, int, int, int, int, int], str]:
+def _source_signature(path: Path) -> tuple:
     st = path.stat()
+    if not strict_verify():
+        return st.st_size, st.st_mtime_ns
     ident = (st.st_dev, st.st_ino, st.st_size, st.st_mode, st.st_mtime_ns, st.st_ctime_ns)
     return ident, sha256_file(path)
 
@@ -78,7 +85,7 @@ def _ensure_contained_regular_dir(root: Path, directory: Path) -> None:
     Fsyncs every newly created directory level up to its parent.
     """
     root_resolved = root.resolve()
-    if root.is_symlink() or not root_resolved.is_dir():
+    if strict_verify() and root.is_symlink() or not root_resolved.is_dir():
         raise AlignmentCacheError(f"workspace root is invalid or symlinked: {root}")
     try:
         rel = directory.relative_to(root)
@@ -94,7 +101,7 @@ def _ensure_contained_regular_dir(root: Path, directory: Path) -> None:
     to_create: list[Path] = []
     for part in rel.parts:
         cursor = cursor / part
-        if cursor.is_symlink():
+        if strict_verify() and cursor.is_symlink():
             raise AlignmentCacheError(f"refusing symlinked directory component inside workspace: {cursor}")
         if cursor.exists():
             if not cursor.is_dir():
@@ -129,7 +136,7 @@ def _write_exact_durable_bytes(dest: Path, payload: bytes, *, contained_root: Pa
         missing: list[Path] = []
         cursor = dest.parent
         while not cursor.exists():
-            if cursor.is_symlink():
+            if strict_verify() and cursor.is_symlink():
                 raise AlignmentCacheError(f"durable receipt ancestor is a broken symlink: {cursor}")
             missing.append(cursor)
             cursor = cursor.parent
@@ -312,12 +319,18 @@ def _run_consumer_pipeline(*, cached, sam, bam, filt_cmd, sort_cmd, cwd, log_pat
                     p_filt.stdout.close()
                     broken_pipe = False
                     try:
-                        for chunk in sam_stream:
+                        total = 0
+                        last = b""
+                        for chunk in iter(lambda: sam_stream.read(1024 * 1024), b""):
+                            total += len(chunk)
+                            last = chunk[-1:]
                             try:
                                 p_filt.stdin.write(chunk)
                             except BrokenPipeError:
                                 broken_pipe = True
                                 break
+                        if not broken_pipe and (total != cached.uncompressed_bytes or last != b"\n"):
+                            raise AlignmentCacheError("incomplete cached SAM stream")
                     finally:
                         try:
                             p_filt.stdin.close()
@@ -426,7 +439,7 @@ def execute(
     lock = load_lock()
     home = runtime_path(Path(sys.prefix), tool, lock)
     prepared = prepare_native_reads("degap", groups, shared_cache(layout), shared_degap=True)
-    shutil.copyfile(parent.path, job / "ref.fa")
+    shutil.copy2(parent.path, job / "ref.fa")  # Preserve source mtime across independent consumer jobs.
     motif = census["motif"]
     targets = census["targets"]
     policy = project_policy(layout.root)
@@ -487,7 +500,7 @@ def execute(
                 if parent_lineage is not None
                 else {
                     "parent_path": str(Path(parent.path).resolve()),
-                    "assembly_sha256": sha256_file(Path(parent.path)),
+                    "reference_fai_sha256": sha256_file(job / "ref.fa.fai"),
                 }
             )
         bams = {}

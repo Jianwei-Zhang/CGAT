@@ -73,7 +73,7 @@ def write_handoff(channel, root, run_id, inputs, summary_path):
         return
     files = {**inputs["files"], str(summary_path.relative_to(root)): signature(summary_path)}
     with channel.open("x", encoding="utf-8") as stream:
-        json.dump({"version": 1, "root": str(root), "run": run_id, "count": len(files),
+        json.dump({"version": 1, "fast": inputs.get("fast", False), "root": str(root), "run": run_id, "count": len(files),
                    "schema": inputs["schema"], "files": files}, stream, separators=(",", ":"))
 
 
@@ -83,7 +83,8 @@ def can_reuse_validation(channel, root, run_id):
         return False
     try:
         data = json.loads(Path(channel).read_text(encoding="utf-8"))
-        if (data["version"] != 1 or data["root"] != str(root) or data["run"] != run_id
+        if (data.get("fast") and os.environ.get("CGAT_STRICT_VERIFY") == "1"
+                or data["version"] != 1 or data["root"] != str(root) or data["run"] != run_id
                 or data["schema"] != signature(DEFAULT_SCHEMA_PATH)):
             return False
         files = data["files"]

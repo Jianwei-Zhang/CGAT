@@ -327,6 +327,14 @@ The installed minimap2 binary and CGAT's alignment defaults are unchanged.
 | `prepare.sh` | Compatibility entry for preparation only | When separate script generation is needed |
 | `export_final_path_fasta.sh` | Rebuild FASTA from a Final Path TSV exported by the App | Optional late-stage task, not installation |
 
+`--from-stage` (alias `--resume-from`) starts at a unit in the **saved plan**. For example,
+`bash "$SERVER/run.sh" -o ./gpm_server --from-stage evidence` skips earlier units without validating them.
+The log records `SKIP_BREAKPOINT`, not success, for skipped work. Other aliases are `prepare`/`q0`,
+`step1`, `step2`, `step3`, `gap`/`refine`, `tel`/`telomere`, and `package`. Use an unchanged workspace:
+ordinary fast resume trusts successful receipts and recorded sizes, so it cannot detect same-size edits.
+`--skip-upstream-checks` names this default explicitly. For a deep audit use `--strict-verify` or
+`CGAT_STRICT_VERIFY=1` without a breakpoint. A stage with no usable receipt may need to run again.
+
 Rerun the same `run.sh` command, or use `bash "$SERVER/run.sh" -o ./gpm_server` to resume with validated results reused. The generated `run_all.sh` remains directly executable. After stopping the previous job, change the thread budget with `bash "$SERVER/run.sh" -o ./gpm_server --threads 64`; `--lgz-qc-memory-gb` may also be adjusted. Omitted budgets retain their last values, including when using `run_all.sh` directly. Request matching scheduler resources first; this does not resize a live job. Resource changes do not alter analysis settings or invalidate otherwise valid completed work.
 
 With `asm10`, Q0 regional supplementary mapping applies regardless of reference size. A partially placed segment is searched in windows. If a window has no localized target, only that window searches the remaining original candidate targets; its siblings keep their localized searches. A verified complete native result is reused first. This routing does not by itself select a reduced evidence scope or change minimap2 filtering.

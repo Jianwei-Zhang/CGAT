@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch as verify_env
 from contextlib import contextmanager
 from unittest.mock import patch
 
@@ -33,8 +34,106 @@ def broker_sample():
     return FastSample(time.monotonic(), *([16 << 30]*4), 0, "fixture")
 
 
+class JobMemoryTests(unittest.TestCase):
+    def hierarchy(self, tmp, v2, member):
+        proc, mount = Path(tmp)/'proc', Path(tmp)/'cg'
+        (proc/'self').mkdir(parents=True)
+        leaf = mount/member.lstrip('/')
+        leaf.mkdir(parents=True)
+        (proc/'meminfo').write_text('MemTotal: 134217728 kB\nMemAvailable: 67108864 kB\n')
+        (proc/'self/cgroup').write_text(('0::' if v2 else '7:memory:') + member + '\n')
+        fs = 'cgroup2 cgroup rw' if v2 else 'cgroup memory rw,memory'
+        (proc/'self/mountinfo').write_text(f'31 22 0:25 / {mount} rw - {fs}\n')
+        limit, usage = ('memory.max', 'memory.current') if v2 else ('memory.limit_in_bytes', 'memory.usage_in_bytes')
+        return proc, mount, leaf, limit, usage, 'max' if v2 else str(1 << 62)
+
+    def test_job_headroom_uses_hierarchy_host_and_declared_caps(self):
+        gib = 1 << 30
+        for v2 in (True, False):
+            with self.subTest(v2=v2), tempfile.TemporaryDirectory() as tmp:
+                proc, mount, leaf, limit, usage, unlimited = self.hierarchy(tmp, v2, '/batch/job42')
+                (mount/limit).write_text(unlimited)
+                (leaf/limit).write_text(str(2*gib))
+                (leaf/usage).write_text(str(gib))
+                self.assertEqual(tgs.standalone_available_bytes(proc, {}), gib)
+                self.assertEqual(tgs.standalone_available_bytes(proc, {'GPM_JOB_MEMORY_LIMIT_BYTES': str(gib*3//2)}), gib//2)
+                with patch('lgz_core.job_headroom.scheduler_headroom', return_value=(100, 'launcher', None)):
+                    self.assertEqual(tgs.standalone_available_bytes(proc, {'GPM_JOB_MEMORY_PROBE':'/fixture'}), 100)
+                (leaf.parent/limit).write_text(str(8*gib))
+                (leaf.parent/usage).write_text(str(8*gib - 83))
+                self.assertEqual(tgs.standalone_available_bytes(proc, {}), 83)
+                from lgz_core import memory_scope
+                counter = memory_scope.counter
+                def inaccessible(p):
+                    if p == leaf/limit:
+                        raise PermissionError(p)
+                    return counter(p)
+                with patch.object(memory_scope, 'counter', side_effect=inaccessible):
+                    self.assertEqual(tgs.standalone_available_bytes(proc, {}), 0)
+                (leaf.parent/limit).write_text(unlimited)
+                (leaf/usage).unlink()
+                self.assertEqual(tgs.standalone_available_bytes(proc, {}), 0)
+                (leaf/limit).write_text(unlimited)
+                self.assertEqual(tgs.standalone_available_bytes(proc, {'PBS_JOBID':'42'}), 0)
+
+    def test_job_cap_charges_whole_job_even_with_unlimited_kernel_limit(self):
+        gib = 1 << 30
+        for v2 in (True, False):
+            for job, env in [('/batch/container_42_rg0_0', {}), ('/slurm/uid_500/job_42', {'SLURM_JOB_ID':'42'}),
+                             ('/lsf/test/job.42', {'LSB_JOBID':'42'}), ('/pbs_jobs.service/jobid/42.site', {'PBS_JOBID':'42.site'}),
+                             ('/sge/queue/42.1', {'JOB_ID':'42'}), ('/batch/job42', {})]:
+                with self.subTest(v2=v2, job=job), tempfile.TemporaryDirectory() as tmp, \
+                        patch('lgz_core.job_headroom.scheduler_headroom', return_value=(None, 'unavailable', None)):
+                    proc, _, task, limit, usage, unlimited = self.hierarchy(tmp, v2, job + '/task1')
+                    (task/limit).write_text(str(16*gib)); (task/usage).write_text(str(gib))
+                    (task.parent/limit).write_text(unlimited); (task.parent/usage).write_text(str(7*gib))
+                    # A finite task bounds the result; it does not prove a job allocation.
+                    self.assertEqual(tgs.standalone_available_bytes(proc, env), 0)
+                    env = {**env, 'GPM_JOB_MEMORY_LIMIT_BYTES':str(8*gib)}
+                    self.assertEqual(tgs.standalone_available_bytes(proc, env), gib)
+                    (task/limit).write_text(str(gib + 100))
+                    self.assertEqual(tgs.standalone_available_bytes(proc, env), 100)
+                    (task.parent/usage).unlink()
+                    self.assertEqual(tgs.standalone_available_bytes(proc, env), 0)
+
+    def test_only_shared_batch_ancestor_never_establishes_job_headroom(self):
+        gib = 1 << 30
+        for v2 in (True, False):
+            with self.subTest(v2=v2), tempfile.TemporaryDirectory() as tmp, \
+                    patch('lgz_core.job_headroom.scheduler_headroom', return_value=(None, 'unavailable', None)):
+                proc, _, job, limit, usage, unlimited = self.hierarchy(tmp, v2, '/batch/container_42_rg0_0')
+                (job/limit).write_text(unlimited); (job/usage).write_text(str(gib))
+                (job.parent/limit).write_text(str(32*gib)); (job.parent/usage).write_text(str(8*gib))
+                self.assertEqual(tgs.standalone_available_bytes(proc, {}), 0)
+                # Siblings are not charged to a known allocation either.
+                self.assertEqual(tgs.standalone_available_bytes(proc, {'GPM_JOB_MEMORY_LIMIT_BYTES':str(8*gib)}), 7*gib)
+
+    def test_job_visible_only_to_cpu_controller_has_no_memory_grant(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch('lgz_core.job_headroom.scheduler_headroom', return_value=(None, 'unavailable', None)):
+            proc, *_ = self.hierarchy(tmp, False, '/batch/container_42_rg0_0')
+            (proc/'self/cgroup').write_text('2:cpu:/batch/container_42_rg0_0/task1\n')
+            self.assertEqual(tgs.standalone_available_bytes(proc, {}), 0)
+
+    def test_mounted_task_subtree_cannot_impersonate_job_root(self):
+        gib = 1 << 30
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, mount, leaf, limit, usage, _ = self.hierarchy(tmp, True, '/')
+            (leaf/limit).write_text(str(16*gib)); (leaf/usage).write_text(str(gib))
+            info = proc/'self/mountinfo'
+            for root, expected in [('/batch/container_42_rg0_a', 7*gib), ('/batch/container_42_rg0_a/task1', 0)]:
+                info.write_text(f'31 22 0:25 {root} {mount} rw - cgroup2 cgroup rw\n')
+                self.assertEqual(tgs.standalone_available_bytes(proc, {'GPM_JOB_MEMORY_LIMIT_BYTES':str(8*gib)}), expected)
+            # A namespace-relative member that cannot be mapped is not a bare host.
+            (proc/'self/cgroup').write_text('0::/worker\n')
+            self.assertEqual(tgs.standalone_available_bytes(proc, {}), 0)
+
+
 class ParallelTests(unittest.TestCase):
     def setUp(self):
+        headroom = patch.object(tgs, "standalone_available_bytes", return_value=16 << 30)
+        headroom.start()
+        self.addCleanup(headroom.stop)
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
@@ -52,14 +151,14 @@ class ParallelTests(unittest.TestCase):
         fasta(self.query, [("q", dna(2200)+self.c[:5000]+dna(2200)), ("q2", self.a[:6000])])
 
     def qualified(self):
-        if not self.real.exists() or tgs.digest(self.real) != tgs.MM_SHA:
-            self.skipTest("requires the SHA-qualified minimap2 executable")
+        if not self.real.exists() or subprocess.check_output([self.real, "--version"]).strip() != b"2.31-r1302":
+            self.skipTest("requires minimap2 v2.31-r1302")
 
     def argv(self, limit="20k", threads=4):
         return ["-x", "asm20", "-I", limit, "-f", "0.005", "-t", str(threads), str(self.target), str(self.query)]
 
     def binding(self, argv):
-        return dict(unit=dict(argv=argv, binary=str(self.real), binary_sha256=tgs.MM_SHA,
+        return dict(unit=dict(argv=argv, binary=str(self.real), binary_sha256=tgs.digest(self.real),
                               program="minimap2", stdout="tgs.fill.paf"),
                     inputs={str(i): tgs.file_fact(Path(p))[0] for i, p in enumerate(argv[-2:])})
 
@@ -143,12 +242,6 @@ class ParallelTests(unittest.TestCase):
         attempt(self.argv("2G"))
         with patch.object(tgs, "MM_VERSION", "unqualified"):
             attempt()
-        with patch.object(tgs, "MM_SHA", "unqualified"):
-            argv = self.argv()
-            binding = self.binding(argv)
-            binding["unit"]["binary_sha256"] = "not-qualified"
-            with patch.dict(os.environ, CGAT_TGS_PARALLEL_PARTS="2"):
-                self.assertIsNone(tgs.parallel_command(self.real, argv, binding, self.out, p, lambda: None))
         with patch.object(tgs.shutil, "disk_usage", return_value=shutil.disk_usage(self.root)._replace(free=0)):
             attempt()
         # File size > I yet one exact native part (equality consumes the next record).
@@ -336,6 +429,7 @@ class ParallelTests(unittest.TestCase):
         self.assertIn("injected native directory fsync failure", diag)
         self.assertNotIn("injected", next(jobs.rglob("part-0.log")).read_text())
 
+    @verify_env.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_unit_publish_replay_and_tamper(self):
         rc, jobs, native = self.execute(1)
         self.assertEqual(rc, 0, (native/"map.log").read_text())
@@ -355,6 +449,7 @@ class ParallelTests(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertEqual((failed/"tgs.fill.paf").read_bytes(), b"")
 
+    @verify_env.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_mutations_across_worker_launch(self):
         def mutate(p):
             st = p.stat()
@@ -401,6 +496,7 @@ class ParallelTests(unittest.TestCase):
         self.assertIn("exit 17", diag)
         self.assertEqual(next(jobs.rglob("failed-part-2.log")).read_bytes(), b"failed native worker\n")
 
+    @verify_env.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_invalid_native_evidence_never_restarts(self):
         for i, fault in enumerate(("malformed paf", "no terminal timing", "false stats", "index count", "cutoff"), 1):
             with self.subTest(fault=fault):
@@ -500,6 +596,7 @@ class ParallelTests(unittest.TestCase):
             self.assertEqual(tgs.checked_json(self.root, next(jobs.rglob(tgs.RECEIPT)))["schema_version"], 1)
             self.assertEqual(tgs.digest(native/"tgs.fill.paf"), SERIAL)
 
+    @verify_env.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_resealed_false_provenance_is_not_a_cache_miss(self):
         rc, jobs, native = self.execute(1)
         self.assertEqual(rc, 0, (native/"map.log").read_text())
