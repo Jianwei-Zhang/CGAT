@@ -1439,7 +1439,7 @@ def _validate_contract(bundle_root, schema_path, publication):
     if current and q0_freeze:
         try:
             validate_repair_policy(
-                bundle_root, stage_rows, q0_freeze, tables, sources, reference_records, events, evidence
+                bundle_root, stage_rows, q0_freeze, tables, sources, reference_records, events, evidence, q_fasta_cache
             )
         except (OSError, ValueError, KeyError, TypeError, IndexError, SystemExit) as exc:
             fail("INVALID_REPAIR_AUTHORITY", f"invalid repair authority: {exc}")
@@ -1462,7 +1462,58 @@ def _validate_contract(bundle_root, schema_path, publication):
     }
 
 
-def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, evidence):
+def check_step1_lineage(chrom, before, after, edits):
+    """Check retained Q0 source identity even when different donors spell identical DNA."""
+    from ..stage_io import slice_path, slice_segment
+
+    length = sum(s['length'] for s in before)
+    expected = []
+    cursor = 0
+    for e in sorted(edits, key=lambda e: e['edit']['input_start']):
+        edit = e['edit']
+        start, end = edit['input_start'], edit['input_end']
+        if (start, end) != (e['q_before']['start'], e['q_before']['end']):
+            fail('INVALID_REPAIR_AUTHORITY', 'Step1 public input differs from edit')
+        expected.extend(slice_path(before, cursor, start - 1))
+        cursor = end
+        if src := e['source']:
+            expected.append(dict(segment_kind='source', dataset_name=src['dataset'], contig_name=src['contig'],
+                                 length=src['end'] - src['start'] + 1, source_start=src['start'],
+                                 source_end=src['end'], orientation=src['orientation'],
+                                 evidence_ids=e['evidence_ids'], new_donor=True))
+        elif edit['replacement_length']:
+            expected.append(dict(segment_kind='gap', length=edit['replacement_length'], evidence_ids=[]))
+    expected.extend(slice_path(before, cursor, length))
+    # Segment boundaries may differ (for example around an unresolved internal N-run).
+    j = offset = 0
+    for seg in expected:
+        used = 0
+        while used < seg['length']:
+            if j >= len(after):
+                fail('INVALID_REPAIR_AUTHORITY', 'Step1 lineage ends early')
+            other = after[j]
+            n = min(seg['length'] - used, other['length'] - offset)
+            left, right = slice_segment(seg, used, used + n), slice_segment(other, offset, offset + n)
+            keys = ('segment_kind',) if seg['segment_kind'] == 'gap' else (
+                'segment_kind', 'dataset_name', 'contig_name', 'source_start', 'source_end', 'orientation')
+            if left.get('new_donor'):
+                # An event also records rejected alternatives; only the accepted proof travels with the segment.
+                linked = bool(right['evidence_ids']) and set(right['evidence_ids']) <= set(left['evidence_ids'])
+            else:
+                linked = (left['evidence_ids'] == right['evidence_ids'] and
+                          left.get('source_card_key', '') == right.get('source_card_key', ''))
+            if not linked or any(left.get(k) != right.get(k) for k in keys):
+                fail('INVALID_REPAIR_AUTHORITY', f'Step1 source lineage differs on {chrom}')
+            used += n
+            offset += n
+            if offset == other['length']:
+                j += 1
+                offset = 0
+    if j != len(after) or offset:
+        fail('INVALID_REPAIR_AUTHORITY', 'Step1 lineage ends late')
+
+
+def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, evidence, q_records):
     """Replay new repair authority only when the producer declared it."""
     from ..donor_assignment_policy import AssignmentPolicy, LocusEvidence, SNAPSHOT, assess_donor, snapshot
     from ..structural_support import DOVETAIL, verify_dovetail, forward_slice, paf_fields
@@ -1516,7 +1567,41 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
     )
     locus = LocusEvidence(root, sources, prepare["inputs"])
     locus.reference = refs
-    mask = []
+    from ..stage_io import gap_objects, suppression_digest, STAGE0_BEFORE_MUMMER, stable_id
+    from ..stage_replay import Stage0Cuts, boundary_after_edits, replay_round_records
+
+    digests = {}
+    early = [e for e in events.values() if e['reason'] == DOVETAIL and e['stage'] == 'step1']
+    has_stage0 = cps['step1']['fingerprint_payload'].get('stage0_dovetail') == STAGE0_BEFORE_MUMMER
+    require(not early or has_stage0, 'undeclared Stage-0 precedence')
+    require(all(e['stage'] in ('step1', 'step2') for e in events.values() if e['reason'] == DOVETAIL),
+            'invalid guideless stage')
+    mask = [e['suppressed'] for e in early]
+    if early:
+        rows = tables['metadata/grt_q_segments.tsv']
+        _, frozen_paths, frozen_records = load_q_paths(root, 'q0', rows, sources, record_map=q_records.get('q0'))
+        _, q1_paths, q1_records = load_q_paths(root, 'q1', rows, sources, record_map=q_records.get('q1'))
+        stage1_events = [e for e in events.values() if e['stage'] == 'step1']
+        cuts = Stage0Cuts(early)
+        intermediate = dict(frozen_paths)
+        for chrom, intervals in cuts.by_chr.items():
+            path = frozen_paths[chrom]
+            gaps = {(g['start0'] + 1, g['end0']): g['object_id'] for g in gap_objects(chrom, 'q0', frozen_records[chrom])}
+            retained = []
+            cursor = 0
+            for a, b, _ in intervals:
+                require(any(e['object_id'] == gaps.get((a, a + 99)) and e['chr'] == chrom and
+                            e['q_before']['start'] == a for e in early), 'wrong frozen gap object')
+                retained.extend(slice_path(path, cursor, a - 1))
+                cursor = b
+            retained.extend(slice_path(path, cursor, len(frozen_records[chrom])))
+            intermediate[chrom] = retained
+        for chrom, sequence in frozen_records.items():
+            edits = [e for e in stage1_events if e['chr'] == chrom and e.get('edit')
+                     and e['status'] in ('accepted', 'superseded')]
+            replayed = replay_round_records({chrom: sequence}, edits, sources)
+            require(replayed[chrom] == q1_records[chrom], 'Step1 events do not replay from frozen Q0 to Q1')
+            check_step1_lineage(chrom, frozen_paths[chrom], q1_paths[chrom], edits)
     for stage in ("step1", "step2", "step3"):
         require(
             cps[stage]["fingerprint_payload"].get("assignment_policy") == policy.binding
@@ -1572,6 +1657,8 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
                     for r in sorted(rows, key=lambda r: int(r["q_start"]))
                     if r["chr"] == chrom and r["q_version"] == version
                 ]
+                if stage == "step1" and early:
+                    working = intermediate[chrom]
                 candidate = dict(row)
                 if stage == "step3":
                     record = evidence[row["minimap_evidence_id"]]
@@ -1652,7 +1739,7 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
                     ),
                     "donor edit differs from authorized source",
                 )
-                if stage == "step3":
+                if mask:
                     require(
                         not any(
                             (r["dataset"], r["contig"]) == (src["dataset"], src["contig"])
@@ -1660,26 +1747,29 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
                             and src["start"] - 1 < r["end"]
                             for r in mask
                         ),
-                        "terminal addition uses a discarded overlap",
+                        "addition uses a discarded overlap",
                     )
-        if stage != "step2":
+        if stage == 'step3' or (stage == 'step1' and not has_stage0):
             continue
-        mp = artifact(stage, "grt/evidence/step2/suppressed_overlap_intervals.json")
+        mp = artifact(stage, f"grt/evidence/{stage}/suppressed_overlap_intervals.json")
         declared = json.loads(mp.read_bytes())
-        require(
-            cps["step3"]["fingerprint_payload"].get("suppression_sha256") == sha256_file(mp),
-            "Step3 mask differs from Step2",
-        )
-        late = [e for e in events.values() if e["reason"] == DOVETAIL]
+        digests[stage] = sha256_file(mp)
+        stage_mask = []
+        late = [e for e in events.values() if e["reason"] == DOVETAIL and e['stage'] == stage]
+        q_from, q_to = ('q0', 'q1') if stage == 'step1' else ('q1', 'q2')
         if late:
             inputs, matrix = guideless_inputs(root, prepare)
-            _, paths, _ = load_q_paths(root, "q2", tables["metadata/grt_q_segments.tsv"], sources)
-            _, q1, _ = load_q_paths(root, "q1", tables["metadata/grt_q_segments.tsv"], sources)
+            if stage == 'step1':
+                paths, before_paths = {c: list(p) for c, p in intermediate.items()}, frozen_paths
+            else:
+                _, paths, _ = load_q_paths(root, q_to, tables["metadata/grt_q_segments.tsv"], sources)
+                _, before_paths, _ = load_q_paths(root, q_from, tables["metadata/grt_q_segments.tsv"], sources)
             selection = document(frozen["selection"])["construction"]
             pair_cache = {}
         for e in reversed(late):
             require(
-                e["stage"] == "step2"
+                e["status"] in ("accepted", "superseded")
+                and e["q_before"]["version"] == q_from and e["q_after"]["version"] == q_to
                 and e["action"] == "correct_boundary"
                 and e["source"] is None
                 and not any((e["usage_ids"], e["source_card_key"], e["final_path_segment_id"]))
@@ -1788,18 +1878,14 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
                 ],
                 "dovetail source slice changed",
             )
-            require(
-                e["q_after"]["start"]
-                == e["q_after"]["end"]
-                == start
-                + 1
-                - sum(
+            if stage == "step1":
+                seam = boundary_after_edits(e, stage1_events)
+            else:
+                seam = start + 1 - sum(
                     v["edit"]["input_end"] - v["edit"]["input_start"] + 1
-                    for v in late[late.index(e) + 1 :]
-                    if v["chr"] == chrom
-                ),
-                "wrong public Q2 boundary projection",
-            )
+                    for v in late[late.index(e) + 1:] if v["chr"] == chrom
+                )
+            require(e["q_after"]["start"] == e["q_after"]["end"] == seam, "wrong public boundary projection")
             actual = verify_dovetail(
                 l,
                 r,
@@ -1817,7 +1903,8 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
             )
             n = w["right_span"]
             require(
-                edit["input_start"] == start + 1
+                edit["input_coordinate_space"] == ("q0_1_based_closed" if stage == "step1" else "after_refills_1_based_closed")
+                and edit["input_start"] == start + 1
                 and edit["input_end"] == end == start + 100 + n
                 and edit["replacement_kind"] == "none"
                 and edit["operation"] == "replace_interval"
@@ -1863,15 +1950,34 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
                 "pre-edit path digest mismatch",
             )
             qa = e["q_before"]
-            pieces = slice_path(q1[chrom], qa["start"] - 1, qa["end"])
+            pieces = slice_path(before_paths[chrom], qa["start"] - 1, qa["end"])
             require(
                 len(pieces) == 2
                 and pieces[0]["segment_kind"] == "gap"
                 and pieces[0]["length"] == 100
                 and same(pieces[1], slice_segment(r, 0, n)),
-                "Q1 projection differs from deletion",
+                "input projection differs from deletion",
             )
             removed = dict(dataset=ds, contig=names[1], start=w["discarded"][0], end=w["discarded"][1])
             require(removed == e["suppressed"], "wrong suppressed prefix")
-            mask.append(dict(**removed, event_id=e["event_id"], witness_sha256=sha256_file(p)))
-        mask.reverse(); require(mask==declared,'suppression mask differs from verified deletions')
+            require(
+                ev["stage"] == stage and ev["q_version"] == q_from and ev["target_chr"] == chrom
+                and (int(ev["target_start"]), int(ev["target_end"])) == (qa["start"], qa["end"])
+                and ev["q_source_sha256"] == qa["sha256"] and (stage != "step1" or
+                    (qa["start"], qa["end"]) == (edit["input_start"], edit["input_end"])),
+                "witness registry projection differs",
+            )
+            digest = sha256_file(p)
+            require(p == file(f"grt/evidence/{stage}/dovetail/{e['object_id']}/witness.json")
+                    and e['evidence_ids'] == [stable_id(f'ev-{stage}-dovetail', digest)]
+                    and e['event_id'] == stable_id(f'{stage}-dovetail', [e['run_id'], e['object_id'], digest]),
+                    'dovetail witness identity differs')
+            stage_mask.append(dict(**removed, event_id=e["event_id"], witness_sha256=digest))
+        require(stage_mask[::-1] == declared, 'suppression mask differs from verified deletions')
+        if stage == 'step1':
+            require(cps['step2']['fingerprint_payload'].get('stage0_mask_sha256') == digests[stage],
+                    'Step2 mask differs from verified Stage-0 deletions')
+        else:
+            mask.extend(declared)
+    require(cps['step3']['fingerprint_payload'].get('suppression_sha256') == suppression_digest(digests),
+            'Step3 mask differs from verified suppression ledgers')

@@ -186,7 +186,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
-def generated_dovetail_package(parent, *, pair_evidence=True):
+def generated_dovetail_package(parent, *, pair_evidence=True, stage0=False, mixed=False, rival=False, overlap=4000, toggle=False, late_only=False):
     """A tiny producer-to-import fixture; aligners return injected rows only."""
     import json, os, subprocess, sys
     from pathlib import Path
@@ -197,15 +197,23 @@ def generated_dovetail_package(parent, *, pair_evidence=True):
     from server.tools.lgz_core.contract.validator import validate_contract
 
     parent = Path(parent)
-    f = EvidenceFixture({"chr1": 16000})
-    seq = dna(16000, 7781)
+    span = 6000 + overlap
+    placed = span + 6000
+    declined = not pair_evidence or rival or overlap > 350000
+    size = placed + 16000 if mixed else placed
+    f = EvidenceFixture({"chr1": size})
+    seq = dna(size, 7781)
     f.reference_sequences = {"chr1": seq}
-    a = f.source("left", seq[:10000], "assembly")
-    right = seq[6000:]
+    a = f.source("left", seq[:span], "assembly")
+    right = seq[6000:placed]
     right = right[:2000] + ("C" if right[2000] == "A" else "A") + right[2001:]
     b = f.source("right", reverse_complement(right), "assembly")
-    f.ref(a, (0, 10000), (0, 10000))
-    f.ref(b, (0, 10000), (6000, 16000), strand="-")
+    f.ref(a, (0, span), (0, span))
+    f.ref(b, (0, span), (6000, placed), strand="-")
+    if mixed:
+        tail = f.source("tail", seq[placed + 200:], "assembly")
+        f.ref(tail, (0, size - placed - 200), (placed + 200, size))
+        f.source("s_unplaced", seq[placed - 10000:placed + 10200], "assembly")
     root = complete_workspace(f, parent)
     (root / "metadata/reference_chr_locator.tsv").write_text(
         "reference_chr_name\tfasta_relpath\nchr1\tdata/reference/ref.fa\n"
@@ -216,26 +224,53 @@ def generated_dovetail_package(parent, *, pair_evidence=True):
     (root / "metadata/track_member_orders.tsv").write_text(
         "target_track\ttarget_chr\tmember_dataset\tmember_ctg\tmember_order\nassembly\tchr1\tassembly\tleft\t1\nassembly\tchr1\tassembly\tright\t2\n"
     )
+    if mixed:
+        with (root / "metadata/track_member_orders.tsv").open("a") as stream:
+            stream.write("assembly\tchr1\tassembly\ttail\t3\n")
     prepared = run_prepare(root)
     assert prepared.returncode == 0, prepared.stderr
     helper = GrtRepairStagesTests()
     tools = helper.make_tools(parent)
+    validation_mapper = tools["minimap2"].read_text()
+    show_coords = tools["show_coords"].read_text()
     tools["show_coords"].write_text('#!/bin/sh\n[ "$1" = --version ] && echo controlled\nexit 0\n')
-    tools["minimap2"].write_text("""#!/usr/bin/env python3
+    pair_rows = []
+    if pair_evidence:
+        for offset in (0, 1) if rival else (0,):
+            n = overlap - offset
+            pair_rows.append(f'left\t{span}\t{6000 + offset}\t{span}\t-\tright\t{span}\t6000\t{span - offset}'
+                             f'\t{n - 1}\t{n}\t0\tcg:Z:{n}M\n')
+    tools["minimap2"].write_text(f"""#!/usr/bin/env python3
 import sys
 from pathlib import Path
 if '--version' in sys.argv: print('minimap2 fixture');sys.exit(0)
 if '-d' in sys.argv: Path(sys.argv[sys.argv.index('-d')+1]).write_text('index')
-out=Path(sys.argv[sys.argv.index('-o')+1]);out.write_text('left\\t10000\\t6000\\t10000\\t-\\tright\\t10000\\t6000\\t10000\\t3999\\t4000\\t0\\tcg:Z:4000M\\n' if '--secondary=yes' in sys.argv else '')
+out=Path(sys.argv[sys.argv.index('-o')+1])
+ready = '--secondary=yes' in sys.argv and not ({late_only!r} and '.step1.' in str(out))
+out.write_text({''.join(pair_rows)!r} if ready else '')
 """)
-    if not pair_evidence:
-        mapper = tools["minimap2"]
-        mapper.write_text(
-            mapper.read_text().replace("if '--secondary=yes' in sys.argv else ''", "if False else ''")
-        )
+    if mixed:
+        # Keep the tiny bound-pair fixture, use the standard controlled patch flanks otherwise.
+        mapper = tools['minimap2']
+        normal = parent / 'validation_mapper.py'
+        normal.write_text(validation_mapper)
+        mapper.write_text(mapper.read_text().replace("if '-d' in sys.argv:",
+            f"if any('validation' in arg for arg in sys.argv[1:]): import os; os.execv(sys.executable, [sys.executable, {str(normal)!r}, *sys.argv[1:]])\nif '-d' in sys.argv:"))
+        # Two donors offer the residual fill. The local, higher-ranked right donor's
+        # 10001..10200 lies in its removed reverse prefix, unlike the unplaced donor.
+        anchor_lines = show_coords[show_coords.index("        print(f'1 10000"):show_coords.index("\nelse:\n    query_start")]
+        tools['show_coords'].write_text(show_coords.replace(anchor_lines, anchor_lines + "\n" +
+            "        ref_name = next(r['fasta_record_name'] for r in rows if r['contig_name'] == 'right')\n" +
+            "        ref_length = len(reference_records[ref_name])\n" + anchor_lines))
     env = dict(
         os.environ, FAKE_GRT_MINIMAP_LOG=str(parent / "map.log"), FAKE_GRT_MUMMER_LOG=str(parent / "mum.log")
     )
+    if stage0:
+        env.pop('GPM_LGZ_STAGE0_DOVETAIL', None)  # exercise the default
+    else:
+        env['GPM_LGZ_STAGE0_DOVETAIL'] = '0'
+    q0 = (root / 'grt/q/q0.fa').read_bytes()
+    freeze = (root / 'grt/checkpoints/donor_freeze.json').read_bytes()
     for script in ("lgz_step1.py", "lgz_step2.py", "lgz_step3.py", "lgz_evidence_package.py"):
         cmd = [sys.executable, str(TOOL.with_name(script)), "--server-dir", str(root), "--threads", "1"]
         for k, v in tools.items():
@@ -243,15 +278,46 @@ out=Path(sys.argv[sys.argv.index('-o')+1]);out.write_text('left\\t10000\\t6000\\
                 cmd.extend(["--" + k.replace("_", "-"), str(v)])
         run = subprocess.run(cmd, capture_output=True, text=True, env=env)
         assert run.returncode == 0, (script, run.stdout, run.stderr)
+        if script == 'lgz_step1.py':
+            called = (parent / 'mum.log').exists()
+            assert called == (mixed or not stage0 or declined or late_only), (called, run.stdout)
+            assert (root / 'grt/q/q0.fa').read_bytes() == q0
+            if toggle:
+                cp = root / 'grt/checkpoints/step1.json'
+                original = json.loads(cp.read_bytes())
+                starts = (parent / 'mum.log').read_bytes()
+                from unittest.mock import patch
+                from server.tools.run_outer_checkpoints import OuterCheckpointManager
+                manager = OuterCheckpointManager(root)
+                manager.record_lgz_outputs('grt_step1')
+                with patch.dict(os.environ, GPM_LGZ_STAGE0_DOVETAIL='1'):
+                    assert not manager.fast_validate('grt_step1')[0]
+                for value, cached in [('1', False), ('1', True), ('0', False), ('0', True)]:
+                    rerun = subprocess.run(cmd, capture_output=True, text=True,
+                                           env={**env, 'GPM_LGZ_STAGE0_DOVETAIL': value})
+                    assert rerun.returncode == 0, rerun.stderr
+                    assert ('LGZ step1 cache hit:' in rerun.stdout) == cached
+                    current = json.loads(cp.read_bytes())
+                    assert (current['input_fingerprint'] == original['input_fingerprint']) == (value == '0')
+                    assert ((root / 'grt/q/q1.fa').read_bytes() == q0) == (value == '0')
+                    assert (parent / 'mum.log').read_bytes() == starts
+                    assert (root / 'grt/checkpoints/donor_freeze.json').read_bytes() == freeze
+
     events = [json.loads(line) for line in (root / "metadata/grt_events.jsonl").read_text().splitlines()]
     accepted = [e for e in events if e["reason"] == "step2_guideless_dovetail_v1"]
-    if not pair_evidence:
+    if declined:
         assert not accepted and (root / "grt/q/q1.fa").read_bytes() == (root / "grt/q/q2.fa").read_bytes()
         assert json.loads((root / "grt/evidence/step2/suppressed_overlap_intervals.json").read_bytes()) == []
         validate_contract(root, publication=True)
         return root
     assert len(accepted) == 1 and accepted[0]["source"] is None, events
-    assert accepted[0]["suppressed"]["start"] == 6000 and accepted[0]["suppressed"]["end"] == 10000
+    assert accepted[0]["stage"] == ("step1" if stage0 and not late_only else "step2")
+    if mixed:
+        audit = json.loads((root / 'grt/evidence/step1/assignment_decisions.json').read_bytes())
+        assert any(c['source_contig'] == 'right' and c['reason'] == 'donor_reintroduces_trimmed_overlap'
+                   for c in audit), audit
+        assert any(e["stage"] == "step1" and e["source"] and e["status"] == "accepted" for e in events), events
+    assert accepted[0]["suppressed"]["start"] == 6000 and accepted[0]["suppressed"]["end"] == span
     assert "".join((root / "grt/q/q2.fa").read_text().splitlines()[1:]) == seq
     validate_contract(root, publication=True)
     return root
@@ -264,11 +330,73 @@ class GuidelessPublicationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as parent:
             generated_dovetail_package(parent, pair_evidence=False)
 
-    def test_reverse_guideless_package(self):
+    def test_reversible_coordinates_on_both_sides_of_multiple_cuts(self):
+        from server.tools.lgz_core.stage_replay import Stage0Cuts, boundary_after_edits
+        def cut(a, b):
+            return dict(chr='chr', q_before=dict(start=a, end=b), status='accepted', source=None,
+                        edit=dict(input_start=a, input_end=b, replacement_length=0))
+        first, last = cut(11, 20), cut(51, 65)
+        cuts = Stage0Cuts([last, first])
+        self.assertEqual([cuts.frozen('chr', p) for p in (10, 11, 40, 41)], [10, 21, 50, 66])
+        patch = dict(chr='chr', status='accepted', source=dict(start=1, end=4), edit=dict(input_start=30, input_end=31))
+        self.assertEqual(boundary_after_edits(last, [last, first, patch]), 43)
+        rows = [dict(chr='chr', input_start=a, input_end=b, outcome='candidate')
+                for a, b in ((1, 10), (10, 11), (40, 42), (41, 43))]
+        cuts.protect_seams(rows)
+        self.assertEqual([r['outcome'] for r in rows], ['candidate', 'rejected', 'rejected', 'candidate'])
+
+    def test_stage0_default_skips_all_screens(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as parent:
+            root = generated_dovetail_package(parent, stage0=True)
+            import json
+            header = json.loads(next((root / 'grt/evidence/step1/mummer').rglob('screen_windows.json')).read_bytes())
+            self.assertEqual(header['q0_deletions_1_based_closed'], [[10001, 14100]])
+            self.assertEqual(header['windows'], {})
+            self.assertEqual(header['partitions'], [])
+
+    def test_stage0_then_donor_patch_on_frozen_axis(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as parent:
+            root = generated_dovetail_package(parent, stage0=True, mixed=True, overlap=24000)
+            from server.tools.lgz_core.stage_io import (source_catalog, load_q_paths, read_tsv,
+                                                       load_published_suppression)
+            from server.tools.lgz_core.source_intervals import SourceAuthorization
+            sources = source_catalog(root)
+            member = next(m for m in read_tsv(root / 'metadata/grt_donor_members.tsv') if m['contig_name'] == 'right')
+            for stage, version, through in [('step2', 'q1', 'step1'), ('step3', 'q2', 'step2')]:
+                auth = SourceAuthorization.load(root, sources, stage=stage)
+                _, paths, _ = load_q_paths(root, version, read_tsv(root / 'metadata/grt_q_segments.tsv'), sources)
+                load_published_suppression(root, member['donor_set_id'], auth, through=through)
+                frame = auth.frame(paths, member['donor_set_id'], version)
+                candidate = dict(chr='chr1', input_start=1, input_end=1, source_dataset='assembly',
+                                 source_contig='right', member_id=member['member_id'], source_start=10001,
+                                 source_end=10200, orientation='+')
+                if stage == 'step3':
+                    candidate.update(terminal='5prime', target_end=1)
+                self.assertEqual(frame.try_accept(candidate), 'donor_reintroduces_trimmed_overlap')
+
+    def test_late_fallback_can_still_verify_an_untouched_join(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as parent:
+            generated_dovetail_package(parent, stage0=True, late_only=True)
+
+    def test_stage0_missing_proof_is_screened(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as parent:
+            generated_dovetail_package(parent, stage0=True, pair_evidence=False)
+
+    def test_stage0_rival_and_oversize_fall_back_to_screen(self):
+        import tempfile
+        for kwargs in ({'rival': True}, {'overlap': 350001}):
+            with self.subTest(kwargs=kwargs), tempfile.TemporaryDirectory() as parent:
+                generated_dovetail_package(parent, stage0=True, **kwargs)
+
+    def test_opt_out_and_mode_switch_reuse_existing_q0_and_raw_mummer(self):
         import tempfile
 
         with tempfile.TemporaryDirectory() as parent:
-            generated_dovetail_package(parent)
+            generated_dovetail_package(parent, toggle=True)
 
     def test_rehashed_suppression_mask_does_not_grant_addition_authority(self):
         import json, tempfile
@@ -302,28 +430,29 @@ class GuidelessPublicationTests(unittest.TestCase):
         from server.tools.lgz_core.common import sha256_file, read_tsv, write_tsv
         from server.tools.lgz_core.contract.validator import validate_contract, ContractError
 
-        with tempfile.TemporaryDirectory() as parent:
-            root = generated_dovetail_package(parent)
-            registry = root / "metadata/grt_evidence_registry.tsv"
-            rows = read_tsv(registry)
-            ev = next(e for e in rows if e["evidence_type"] == "step2_guideless_dovetail_v1")
-            rel = ev["raw_artifact_relpath"]
-            witness = root / rel
-            doc = json.loads(witness.read_bytes())
-            doc["counts"]["mismatches"] = 0
-            witness.write_text(json.dumps(doc))
-            h = sha256_file(witness)
-            ev["raw_artifact_sha256"] = h
-            ev["parameters_json"] = json.dumps({"witness_sha256": h})
-            write_tsv(registry, list(rows[0]), rows)
-            stages = root / "metadata/grt_stage_status.tsv"
-            rows = read_tsv(stages)
-            row = next(r for r in rows if r["stage"] == "step2")
-            cp = root / row["checkpoint_relpath"]
-            payload = json.loads(cp.read_bytes())
-            payload["output_hashes"][rel] = h
-            cp.write_text(json.dumps(payload))
-            row["checkpoint_sha256"] = sha256_file(cp)
-            write_tsv(stages, list(rows[0]), rows)
-            with self.assertRaisesRegex(ContractError, "dovetail sequence or locus proof mismatch"):
-                validate_contract(root,publication=True)
+        for stage in ("step1", "step2"):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as parent:
+                root = generated_dovetail_package(parent, stage0=stage == "step1")
+                registry = root / "metadata/grt_evidence_registry.tsv"
+                rows = read_tsv(registry)
+                ev = next(e for e in rows if e["evidence_type"] == "step2_guideless_dovetail_v1")
+                rel = ev["raw_artifact_relpath"]
+                witness = root / rel
+                doc = json.loads(witness.read_bytes())
+                doc["counts"]["mismatches"] = 0
+                witness.write_text(json.dumps(doc))
+                h = sha256_file(witness)
+                ev["raw_artifact_sha256"] = h
+                ev["parameters_json"] = json.dumps({"witness_sha256": h})
+                write_tsv(registry, list(rows[0]), rows)
+                stages = root / "metadata/grt_stage_status.tsv"
+                rows = read_tsv(stages)
+                row = next(r for r in rows if r["stage"] == stage)
+                cp = root / row["checkpoint_relpath"]
+                payload = json.loads(cp.read_bytes())
+                payload["output_hashes"][rel] = h
+                cp.write_text(json.dumps(payload))
+                row["checkpoint_sha256"] = sha256_file(cp)
+                write_tsv(stages, list(rows[0]), rows)
+                with self.assertRaisesRegex(ContractError, "dovetail sequence or locus proof mismatch"):
+                    validate_contract(root,publication=True)

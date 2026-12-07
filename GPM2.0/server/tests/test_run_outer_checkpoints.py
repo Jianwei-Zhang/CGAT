@@ -29,6 +29,21 @@ def write(path: Path, text: str) -> None:
 
 
 class OuterCheckpointTests(unittest.TestCase):
+    def test_step1_mode_change_invalidates_fast_resume_without_invalidating_prepare(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manager = OuterCheckpointManager(root)
+            for stage, unit, payload in [('step1', 'grt_step1', {'assignment_policy': {'policy': 'test'},
+                                                                   'stage0_dovetail': 'disabled'}),
+                                         ('donor_freeze', 'lgz_prepare', {})]:
+                write(root / f'grt/checkpoints/{stage}.json', json.dumps(dict(fingerprint_payload=payload, output_hashes={})))
+                manager.record_lgz_outputs(unit)
+            with mock.patch.dict(os.environ, GPM_LGZ_STAGE0_DOVETAIL='0'):
+                self.assertTrue(manager.fast_validate('grt_step1')[0])
+            with mock.patch.dict(os.environ, GPM_LGZ_STAGE0_DOVETAIL='1'):
+                self.assertFalse(manager.fast_validate('grt_step1')[0])
+                self.assertTrue(manager.fast_validate('lgz_prepare')[0])
+
     def test_precise_alignment_rejects_missing_or_inconsistent_cigar(self):
         with tempfile.TemporaryDirectory() as temporary:
             paf = Path(temporary) / "result.paf"

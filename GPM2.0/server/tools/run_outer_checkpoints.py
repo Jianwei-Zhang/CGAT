@@ -29,7 +29,7 @@ try:
     from lgz_contract import ContractError, validate_contract
     from lgz_core.contract.schema import DEFAULT_SCHEMA_PATH
     from lgz_core.contract.validation_pass import signature as validation_signature, write_handoff
-    from lgz_core.stage_io import atomic_write_json as write_evidence_summary
+    from lgz_core.stage_io import atomic_write_json as write_evidence_summary, stage0_mode
     from run_orchestration import (
         CHECKPOINT_SCHEMA_VERSION,
         EXECUTION_ENGINE_VERSION,
@@ -47,7 +47,7 @@ except ModuleNotFoundError:  # Imported as server.tools.run_outer_checkpoints.
     from .lgz_contract import ContractError, validate_contract
     from .lgz_core.contract.schema import DEFAULT_SCHEMA_PATH
     from .lgz_core.contract.validation_pass import signature as validation_signature, write_handoff
-    from .lgz_core.stage_io import atomic_write_json as write_evidence_summary
+    from .lgz_core.stage_io import atomic_write_json as write_evidence_summary, stage0_mode
     from .run_orchestration import (
         CHECKPOINT_SCHEMA_VERSION,
         EXECUTION_ENGINE_VERSION,
@@ -180,14 +180,18 @@ class OuterCheckpointManager:
                         raise OrchestrationContractError(f"{unit_id}: invalid FASTA input: {p}")
 
     def record_lgz_outputs(self, unit_id):
-        paths = []
+        paths, decision = [], {}
         for stage in LGZ_STAGE_MAP[unit_id]:
             path = workspace_join(self.server_dir, f"grt/checkpoints/{stage}.json")
             paths.append(path)
             cp = json.loads(path.read_bytes())
+            if stage == "step1":
+                payload = cp.get("fingerprint_payload", {})
+                decision["stage0_dovetail"] = (payload.get("stage0_dovetail", "legacy")
+                                               if payload.get("assignment_policy") else "not_applicable")
             paths.extend(self._server_artifact(rel) for rel in cp["output_hashes"])
         atomic_write_json(self.checkpoint_path(unit_id), dict(workflow=WORKFLOW, kind="lgz", status="success",
-                          unit_id=unit_id, outputs=self._identities(paths)))
+                          unit_id=unit_id, outputs=self._identities(paths), **decision))
 
     def checkpoint_path(self, unit_id):
         slug = "".join(c if c.isalnum() else "-" for c in unit_id)
@@ -201,6 +205,9 @@ class OuterCheckpointManager:
                     or not isinstance(cp.get("outputs"), list)
                     or not cp["outputs"] and cp.get("kind") != "chromosome_annotation_no_work"):
                 return False, "no successful checkpoint"
+            if "step1" in LGZ_STAGE_MAP.get(unit_id, ()) and cp.get("stage0_dovetail") not in (
+                    "not_applicable", stage0_mode()):
+                return False, "Step1 dovetail precedence differs or is not recorded"
             for record in cp["outputs"]:
                 path = self._server_artifact(record["path"])
                 size = record["size"]

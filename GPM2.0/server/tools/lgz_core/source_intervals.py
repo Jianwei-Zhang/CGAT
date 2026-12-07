@@ -161,7 +161,7 @@ class SourceAuthorization:
                 or interval.end > self.source_lengths[key]
                 or any(interval.intersection(i) for i in masks[key])
             ):
-                raise Q0EvidenceError("invalid Step2 suppressed overlap interval")
+                raise Q0EvidenceError("invalid suppressed overlap interval")
             masks[key].append(interval)
         self.suppressed_overlap_intervals = masks
 

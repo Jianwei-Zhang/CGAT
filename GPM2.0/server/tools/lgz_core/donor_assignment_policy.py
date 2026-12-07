@@ -153,7 +153,7 @@ class AssignmentPolicy:
         return decision.reason if decision.status == "rejected" else None
 
     def verify_cached_evidence(self, stage):
-        from .stage_io import workspace_join, sha256_file
+        from .stage_io import workspace_join, checkpoint_suppression
         from .repair_structural import bound_file, guideless_inputs, matrix_pairs
 
         root = self.locus.root
@@ -162,33 +162,12 @@ class AssignmentPolicy:
         for c in audit:
             if p := c.get("assignment_anchor_proof"):
                 used.update(s["segment"]["dataset_name"] for flank in p["flanks"] for s in flank)
-        pairs = {}
-        if stage == "step2":
-            for row in json.loads(
-                workspace_join(root, "grt/evidence/step2/suppressed_overlap_intervals.json").read_bytes()
-            ):
-                # The checkpoint already verified the witness files. Follow its
-                # applied event, never glob a stale or failed candidate directory.
-                pairs[row["witness_sha256"]] = None
-            if pairs:
-                requested = {}
-                for raw in workspace_join(root, "grt/evidence/step2/events.jsonl").read_text().splitlines():
-                    e = json.loads(raw)
-                    if e["reason"] != "step2_guideless_dovetail_v1":
-                        continue
-                    path = workspace_join(root, f"grt/evidence/step2/dovetail/{e['object_id']}/witness.json")
-                    h = sha256_file(path)
-                    if h not in pairs:
-                        raise Q0EvidenceError("cached mask lacks applied witness")
-                    w = json.loads(path.read_bytes())
-                    ds = w["source_dataset"]
-                    used.add(ds)
-                    pairs[h] = True
-                    requested.setdefault((e["chr"], ds), set()).add(
-                        frozenset((w["left"]["contig_name"], w["right"]["contig_name"]))
-                    )
-                if not all(pairs.values()):
-                    raise Q0EvidenceError("cached mask references unknown witness")
+        producers = ("step1",) if stage == "step1" else ("step1", "step2")
+        for producer in producers:
+            cp = json.loads(workspace_join(root, f"grt/checkpoints/{producer}.json").read_bytes())
+            _, _, requested = checkpoint_suppression(root, producer, cp)
+            if requested:
+                used.update(ds for chrom, ds in requested)
                 _, matrix = guideless_inputs(root, self.prepare)
                 matrix_pairs(root, matrix, requested)
         if used:

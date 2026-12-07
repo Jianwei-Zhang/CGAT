@@ -808,7 +808,9 @@ def run_step2(
 ) -> tuple[dict[str, object], bool]:
     stage = "step2"
     authorization = source_authorization or SourceAuthorization.load(server_dir, sources, stage="step2")
+    stage0_mask = None
     if authorization.assignment_policy:
+        stage0_mask = load_published_suppression(server_dir, donor_set["donor_set_id"], authorization, through="step1")
         authorization.assignment_policy.paths = input_paths
     authorization.validate_paths(input_paths)
     if refill_max_length < 1:
@@ -828,6 +830,7 @@ def run_step2(
         "engine_sha256": ENGINE_SHA256,
         "stage": stage,
         "source_authorization": authorization.fingerprint,
+        **({"stage0_mask_sha256": stage0_mask} if stage0_mask is not None else {}),
         **({"assignment_policy": authorization.assignment_policy.binding, "assignment_proof_inputs": authorization.assignment_policy.input_identity} if authorization.assignment_policy else {}),
         "q_version": "q1",
         "q_source_sha256": q_input_sha256,

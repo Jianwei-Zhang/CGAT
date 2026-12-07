@@ -159,6 +159,103 @@ def load_assignment_policy(root, frozen, stage, sources):
     return policy
 
 
+STAGE0_BEFORE_MUMMER = "before_mummer_v1"
+
+
+def stage0_mode():
+    value = os.environ.get("GPM_LGZ_STAGE0_DOVETAIL", "1")
+    if value not in ("0", "1"):
+        raise ValueError("GPM_LGZ_STAGE0_DOVETAIL must be 0 or 1")
+    return STAGE0_BEFORE_MUMMER if value == "1" else "disabled"
+
+
+def load_published_suppression(server_dir, donor_set_id, authorization, *, through):
+    """Follow checkpoint-bound ledgers, not arbitrary witness files in a workspace."""
+    from .stage_metadata import published_stage_row
+
+    combined, digests = [], {}
+    for stage in (("step1",) if through == "step1" else ("step1", "step2")):
+        row = published_stage_row(server_dir, stage, donor_set_id)
+        cp = json.loads(workspace_join(server_dir, row["checkpoint_relpath"]).read_bytes())
+        masks, digest, _ = checkpoint_suppression(server_dir, stage, cp)
+        combined.extend(masks)
+        if digest is not None:
+            digests[stage] = digest
+    authorization.load_suppression(combined)
+    # Keep the old fingerprint for legacy Step2-only packages.
+    return suppression_digest(digests)
+
+
+def checkpoint_suppression(server_dir, stage, cp):
+    """Authenticate the mask and recover the original evidence dependencies for cache verification."""
+    from .structural_support import DOVETAIL
+
+    if stage == "step1" and cp["fingerprint_payload"].get("stage0_dovetail") != STAGE0_BEFORE_MUMMER:
+        return [], None, {}  # legacy or explicitly disabled
+    hashes = cp["output_hashes"]
+    logical = f"grt/evidence/{stage}/suppressed_overlap_intervals.json"
+    path = workspace_join(server_dir, logical)
+    expected = hashes.get(logical, hashes.get(path.relative_to(server_dir).as_posix()))
+    if not path.is_file() or sha256_file(path) != expected:
+        fail("missing or altered repair suppressed overlap intervals")
+    masks = json.loads(path.read_bytes())
+    logname = f"grt/evidence/{stage}/events.jsonl"
+    log = workspace_join(server_dir, logname)
+    if sha256_file(log) != hashes.get(logname, hashes.get(log.relative_to(server_dir).as_posix())):
+        fail("repair event ledger differs from checkpoint")
+    derived = []
+    pairs = defaultdict(set)
+    for event in (json.loads(s) for s in log.read_text().splitlines() if s):
+        if event.get("reason") != DOVETAIL:
+            continue
+        name = f"grt/evidence/{stage}/dovetail/{event['object_id']}/witness.json"
+        witness = workspace_join(server_dir, name)
+        h = sha256_file(witness)
+        if (
+            h != hashes.get(name, hashes.get(witness.relative_to(server_dir).as_posix()))
+            or event["evidence_ids"] != [stable_id(f"ev-{stage}-dovetail", h)]
+            or event["stage"] != stage or event["action"] != "correct_boundary"
+            or event["status"] not in {"accepted", "superseded"}
+        ):
+            fail("repair suppressed overlap lacks applied witness")
+        w = json.loads(witness.read_bytes())
+        a, b = w["discarded"]
+        right = w["right"]
+        n = b - a
+        if (
+            (a, b)
+            != (
+                (right["source_start"] - 1, right["source_start"] - 1 + n)
+                if right["orientation"] == "+"
+                else (right["source_end"] - n, right["source_end"])
+            )
+            or not 2000 <= n <= 350000
+            or n != w["right_span"]
+            or event["edit"]["input_end"] - event["edit"]["input_start"] + 1 != 100 + n
+        ):
+            fail("suppression interval differs from removed source prefix")
+        pairs[event["chr"], right["dataset_name"]].add(frozenset((w["left"]["contig_name"], right["contig_name"])))
+        derived.append(
+            dict(
+                dataset=right["dataset_name"],
+                contig=right["contig_name"],
+                start=a,
+                end=b,
+                event_id=event["event_id"],
+                witness_sha256=h,
+            )
+        )
+    if masks != derived:
+        fail("repair suppression mask differs from applied events")
+    return masks, expected, pairs
+
+
+def suppression_digest(digests):
+    if not digests:
+        return None
+    return next(iter(digests.values())) if len(digests) == 1 else json_hash(digests)
+
+
 def assignment_map(server_dir: Path) -> dict[tuple[str, str], set[str]]:
     assignments: dict[tuple[str, str], set[str]] = defaultdict(set)
     for row in read_tsv(

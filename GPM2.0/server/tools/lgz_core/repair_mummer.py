@@ -234,9 +234,10 @@ def prepare_mummer_inputs(
 def mummer_screen_windows(
     chromosome: str,
     stage: str,
-    sequence: str,
+    sequence: str, gaps=None,
 ) -> tuple[list[tuple[str, str]], dict[str, dict[str, int]]]:
-    gaps = gap_objects(chromosome, "q0" if stage == "step1" else "q1", sequence)
+    if gaps is None:
+        gaps = gap_objects(chromosome, "q0" if stage == "step1" else "q1", sequence)
     windows = screen_geometry(stage, len(sequence), ((g["start0"], g["end0"]) for g in gaps))
     return [(name, sequence[w["start"]-1:w["end"]]) for name, w in windows.items()], windows
 
@@ -1269,8 +1270,9 @@ def wrapped_fasta_sha256(records):
     return digest.hexdigest()
 
 
-def projection_header(stage, chromosome, source_hash, sequence, windows, query_digest):
-    return {"schema_version": WINDOW_POLICY["projection"], "coordinate_system": "mummer_1_based_closed",
+def projection_header(stage, chromosome, source_hash, sequence, windows, query_digest, q0_cuts=None):
+    return {**({"q0_deletions_1_based_closed": q0_cuts} if q0_cuts else {}),
+            "schema_version": WINDOW_POLICY["projection"], "coordinate_system": "mummer_1_based_closed",
             "stage": stage, "chr": chromosome,
             "q_source_sha256": source_hash, "chromosome_length": len(sequence),
             "q_chromosome_sha256": sha256_ascii(sequence),
@@ -1409,7 +1411,7 @@ def cached_mummer_chromosome(
     mummer_scope: str = DEFAULT_MUMMER_SCOPE,
     execution: MummerExecution | None = None,
     parsed_rows: list[dict[str, object]] | None = None,
-    scope_receipt=None, *, resolve_fences=None, resolution_context=None,
+    scope_receipt=None, *, gaps=None, q0_cuts=None, resolve_fences=None, resolution_context=None,
 ) -> tuple[Path, bool, str]:
     if resolve_fences is not None and resolution_context is None:
         fail("source-fence resolver requires a fingerprinted authorization context")
@@ -1428,7 +1430,7 @@ def cached_mummer_chromosome(
     windows = {}
     records = []
     if requested == "gap-screen":
-        records, windows = mummer_screen_windows(chromosome, stage, q_sequence)
+        records, windows = mummer_screen_windows(chromosome, stage, q_sequence, gaps)
         if should_align and list(windows.values()) == [{"start": 1, "end": len(q_sequence)}]:
             mummer_scope, reason = "full", "windows_cover_chromosome"
     window_bp = sum(len(seq) for _, seq in records)
@@ -1436,7 +1438,7 @@ def cached_mummer_chromosome(
     queries = (records if should_align else []) if direct else [(chromosome, q_sequence)]
     query_sha256 = wrapped_fasta_sha256(queries)
     del records
-    header = projection_header(stage, chromosome, q_source_sha256, q_sequence, windows, query_sha256) if direct else None
+    header = projection_header(stage, chromosome, q_source_sha256, q_sequence, windows, query_sha256, q0_cuts) if direct else None
     active = target_partitions if should_align else []
     def decode(directory):
         if direct:
@@ -1474,6 +1476,7 @@ def cached_mummer_chromosome(
         "requested_scope": requested,
         "window_policy": WINDOW_POLICY if requested == "gap-screen" else None,
         "window_projection": header,
+        **({"q0_deletions_1_based_closed": q0_cuts} if q0_cuts else {}),
         "resolution_context": resolution_context if direct else None,
         "target_partitioning": {
             "large_record_min_bp": MUMMER_LARGE_TARGET_BP,
@@ -1680,7 +1683,7 @@ def collect_mummer(
     loaded_target_records: dict[str, str] | None = None,
     mummer_scope: str = DEFAULT_MUMMER_SCOPE,
     execution_profile: str = DEFAULT_EXECUTION_PROFILE,
-    resolve_fences=None, resolution_context=None,
+    resolve_fences=None, resolution_context=None, remaining_gaps=None, q0_cuts=None,
 ) -> tuple[list[dict[str, object]], dict[str, dict[str, str]], list[dict[str, object]]]:
     started = time.monotonic()
     if execution_profile not in EXECUTION_PROFILES:
@@ -1700,7 +1703,9 @@ def collect_mummer(
 
     def align(chromosome: str):
         chromosome_rows = [row for row in q_rows if row["chr"] == chromosome]
-        should_align = bool(donor_records) and has_n_run(records[chromosome])
+        gaps = remaining_gaps.get(chromosome, ()) if remaining_gaps is not None else None
+        deletions = q0_cuts.get(chromosome) if q0_cuts else None
+        should_align = bool(donor_records) and (bool(gaps) if gaps is not None else has_n_run(records[chromosome]))
         chromosome_scope = mummer_scope
         parsed = [] if optimized else None
         receipt = {}
@@ -1708,6 +1713,8 @@ def collect_mummer(
             server_dir, stage, chromosome, q_source_sha256, records[chromosome],
             chromosome_rows, active_set, members_by_record, donor_lengths, tools,
             threads, should_align, target_kind, chromosome_scope, execution, parsed, receipt,
+            **({"gaps": gaps} if gaps is not None else {}),
+            **({"q0_cuts": deletions} if deletions else {}),
             resolve_fences=resolve_fences, resolution_context=resolution_context,
         )
         print(f"LGZ {stage} MUMmer {chromosome}: {'cache hit' if cache_hit else 'computed'}")
@@ -1721,9 +1728,9 @@ def collect_mummer(
         if parsed is not None:
             chromosome_alignments = parsed
         elif mapped:
-            queries, windows = mummer_screen_windows(chromosome, stage, records[chromosome])
+            queries, windows = mummer_screen_windows(chromosome, stage, records[chromosome], gaps)
             h = projection_header(stage, chromosome, q_source_sha256, records[chromosome], windows,
-                                  wrapped_fasta_sha256(queries if should_align else []))
+                                  wrapped_fasta_sha256(queries if should_align else []), deletions)
             del queries
             chromosome_alignments = parse_projected_wrapper(destination, h, target_partitions if should_align else [],
                                                             members_by_record, donor_lengths, records[chromosome], tools)
