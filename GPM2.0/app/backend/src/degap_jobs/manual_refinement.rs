@@ -198,7 +198,7 @@ fn row_kind(row: &Value) -> &str {
     match (row["type"].as_str(), row["kind"].as_str()) {
         (Some(kind), _) => kind,
         (None, Some("gap")) => "gap",
-        (None, Some("source" | "patch")) => "ctg",
+        (None, Some("source" | "patch" | "correction" | "telomere")) => "ctg",
         _ => "",
     }
 }
@@ -1036,5 +1036,126 @@ mod tests {
             serde_json::from_value(json!({ "degap": { "max_extension_rounds": "forever" } }))
                 .expect("deserializes");
         assert!(validate_tool_parameters(&bad_limit).is_err());
+    }
+
+    #[test]
+    fn witness_and_canonicalize_accept_all_server_source_segment_kinds() {
+        let entry = json!({
+            "chr": "Chr01",
+            "segments": [
+                {
+                    "segment_id": "grt-segment-2af64bf57f4745deeaaf613a",
+                    "kind": "telomere",
+                    "length": 1500,
+                    "source_length": 5000,
+                    "orientation": "-",
+                    "source": {
+                        "dataset": "support",
+                        "contig": "tel_ctg",
+                        "start": 101,
+                        "end": 1600,
+                        "orientation": "-"
+                    }
+                },
+                {
+                    "segment_id": "final-gap-1",
+                    "kind": "gap",
+                    "length": 100
+                },
+                {
+                    "segment_id": "grt-segment-correction-1",
+                    "kind": "correction",
+                    "length": 400,
+                    "source_length": 1000,
+                    "orientation": "+",
+                    "source": {
+                        "dataset": "support",
+                        "contig": "corr_ctg",
+                        "start": 51,
+                        "end": 450,
+                        "orientation": "+"
+                    }
+                }
+            ]
+        });
+
+        let raw_rows = entry["segments"].as_array().unwrap();
+        let tel_witness = witness(&raw_rows[0]).expect("telomere segment should produce witness");
+        assert_eq!(tel_witness["kind"], "ctg");
+        assert_eq!(tel_witness["dataset"], "support");
+        assert_eq!(tel_witness["contig"], "tel_ctg");
+        assert_eq!(tel_witness["start"], 1600);
+        assert_eq!(tel_witness["end"], 101);
+
+        let corr_witness =
+            witness(&raw_rows[2]).expect("correction segment should produce witness");
+        assert_eq!(corr_witness["kind"], "ctg");
+        assert_eq!(corr_witness["start"], 51);
+        assert_eq!(corr_witness["end"], 450);
+
+        let gap_req = LocusRequest {
+            chr: "Chr01".into(),
+            kind: LocusKind::Gap,
+            segment_id: "final-gap-1".into(),
+            tools: vec!["degap".into()],
+            motif: None,
+            rule_id: None,
+        };
+        let located = locate(raw_rows, &gap_req)
+            .expect("gap flanked by telomere and correction segments should locate");
+        assert_eq!(located.len(), 3);
+
+        let tel_req = LocusRequest {
+            chr: "Chr01".into(),
+            kind: LocusKind::TelLeft,
+            segment_id: "grt-segment-2af64bf57f4745deeaaf613a".into(),
+            tools: vec!["degap".into()],
+            motif: None,
+            rule_id: None,
+        };
+        assert_eq!(
+            locate(raw_rows, &tel_req)
+                .expect("telomere endpoint should locate")
+                .len(),
+            1
+        );
+
+        let canonical = canonicalize_entry("Chr01", entry).expect("canonicalize succeeds");
+        assert_eq!(canonical["mode"], "segments");
+        assert_eq!(canonical["totalLength"], 2000);
+        let rows = canonical["segments"].as_array().unwrap();
+        assert_eq!(rows[0]["type"], "ctg");
+        assert_eq!(rows[0]["segmentId"], "grt-segment-2af64bf57f4745deeaaf613a");
+        assert_eq!(rows[0]["datasetName"], "support");
+        assert_eq!(rows[0]["ctgName"], "tel_ctg");
+        assert_eq!(rows[0]["start"], 1600);
+        assert_eq!(rows[0]["end"], 101);
+        assert_eq!(rows[0]["overallLen"], 5000);
+        assert_eq!(rows[1]["type"], "gap");
+        assert_eq!(rows[1]["gapSizeBp"], 100);
+        assert_eq!(rows[2]["type"], "ctg");
+        assert_eq!(rows[2]["start"], 51);
+        assert_eq!(rows[2]["end"], 450);
+    }
+
+    #[test]
+    fn witness_rejects_unknown_server_segment_kind() {
+        let unknown = json!({
+            "segment_id": "grt-segment-unknown",
+            "kind": "unsupported_kind",
+            "length": 100,
+            "source": {
+                "dataset": "support",
+                "contig": "ctg1",
+                "start": 1,
+                "end": 100,
+                "orientation": "+"
+            }
+        });
+        let err = witness(&unknown).expect_err("unknown segment kind must fail");
+        assert!(
+            err.to_string()
+                .contains("lacks a supported assembly source for manual refinement")
+        );
     }
 }

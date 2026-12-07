@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 
 import {
   __testCreateImporterStatusToastDismissCoordinator,
+  __testSyncImportProgressOverlay,
   bindImporterPage,
   mergeImportProgressStage,
   renderImporterPage,
@@ -3083,4 +3084,83 @@ test("library context menus retain the existing detail DOM, draft state and side
     assert.equal(list.scrollTop, 120);
     assert.match(h.host.innerHTML, /data-library-detail-placeholder/);
   } finally { h.restore(); }
+});
+
+test("import progress details expand cleanly and stay mounted during in-place stage updates", () => {
+  const detailsListeners = new Map();
+  const details = {
+    open: false,
+    addEventListener(type, fn) { detailsListeners.set(type, fn); },
+    toggle(open) {
+      this.open = open;
+      detailsListeners.get("toggle")?.({ currentTarget: this, target: this });
+    },
+  };
+  const overview = { innerHTML: "" };
+  const progressList = createScrollList({ scrollHeight: 900, clientHeight: 200, scrollTop: 0 });
+  progressList.innerHTML = "";
+  const overlay = {
+    querySelector(selector) {
+      if (selector === ".importer-import-progress-overview") return overview;
+      if (selector === "[data-import-progress-list='1']") return progressList;
+      if (selector === "details.importer-import-progress-log") return details;
+      return null;
+    },
+  };
+  let routeInnerHtmlReplaced = false;
+  const host = createHost({
+    ".importer-import-progress-overlay": overlay,
+    "[data-import-progress-list='1']": progressList,
+    "details.importer-import-progress-log": details,
+  });
+  Object.defineProperty(host, "innerHTML", {
+    get() { return ""; },
+    set() { routeInnerHtmlReplaced = true; },
+  });
+  host.closest = () => host;
+
+  const store = createStore({
+    activeRoute: "importer",
+    locale: "zh",
+    session: {},
+    importer: {
+      inFlight: true,
+      importRunId: "zip-live-1",
+      importCancelling: false,
+      importProgressDismissed: false,
+      importProgressAutoScroll: true,
+      importProgressScrollTop: 0,
+      progressDetailsOpen: false,
+      summary: "正在导入",
+      stages: [
+        "校验压缩包路径",
+        "解压文件：02_ZS11/runs/chr_A10/result_1.paf",
+      ],
+    },
+  });
+
+  bindImporterPage(host, store);
+  // Expanding <details> records state and syncs scroll immediately.
+  details.toggle(true);
+  assert.equal(store.getState().importer.progressDetailsOpen, true);
+  assert.equal(progressList.scrollTop, 700);
+
+  // Streaming a new extracted file patches overview and list in place without rebuilding the page DOM.
+  store.setState({
+    importer: {
+      ...store.getState().importer,
+      stages: [
+        ...store.getState().importer.stages,
+        "解压文件：02_ZS11/runs/chr_A10/result_2.paf",
+      ],
+    },
+  });
+  progressList.scrollHeight = 1100;
+  const patched = __testSyncImportProgressOverlay(host, store);
+  assert.equal(patched, true);
+  assert.equal(routeInnerHtmlReplaced, false);
+  assert.equal(details.open, true);
+  assert.match(overview.innerHTML, /result_2\.paf/);
+  assert.match(progressList.innerHTML, /result_2\.paf/);
+  assert.equal(progressList.scrollTop, 900);
 });

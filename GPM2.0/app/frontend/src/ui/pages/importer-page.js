@@ -215,8 +215,13 @@ export function bindImporterPage(host, store, { preserveWorkspaceDetail = false 
   const workspaceContextMenu = host.querySelector("[data-workspace-history-context-menu='1']");
   const importAddPackageMenuButtons = host.querySelectorAll("[data-workspace-import-add-package-path]");
 
-  host.querySelector("details.importer-import-progress-log")?.addEventListener("toggle", event => {
-    updateImporterState(store, { progressDetailsOpen: event.target.open });
+  const importProgressDetails = host.querySelector("details.importer-import-progress-log");
+  importProgressDetails?.addEventListener("toggle", event => {
+    const open = Boolean(event.currentTarget?.open ?? event.target?.open);
+    updateImporterState(store, { progressDetailsOpen: open });
+    if (open && importProgressList) {
+      syncImportProgressScroll(importProgressList, store.getState().importer || {});
+    }
   });
   bindImportProgressScroll(importProgressList, store);
   bindImporterStatusToastDismiss(host, store);
@@ -960,7 +965,9 @@ async function runImportZipFlow(host, store) {
         updateImporterState(store, {
           stages: mergeImportProgressStage(current.stages, stageText),
         });
-        rerender(host, store);
+        if (!syncImportProgressOverlay(host, store)) {
+          rerender(host, store);
+        }
       },
     });
     importOperationCompleted = true;
@@ -1038,7 +1045,9 @@ export async function runImportExtractedFlow(host, store) {
         updateImporterState(store, {
           stages: mergeImportProgressStage(current.stages, stageText),
         });
-        rerender(host, store);
+        if (!syncImportProgressOverlay(host, store)) {
+          rerender(host, store);
+        }
       },
     });
     importOperationCompleted = true;
@@ -1124,7 +1133,9 @@ async function runImportAddPackageFlow(host, store, workspaceRoot) {
         updateImporterState(store, {
           stages: [...current.stages, stageText],
         });
-        rerender(host, store);
+        if (!syncImportProgressOverlay(host, store)) {
+          rerender(host, store);
+        }
       },
     });
     importOperationCompleted = true;
@@ -1829,7 +1840,7 @@ function renderWorkspaceHistoryContextMenu(contextMenu, messages, state) {
   `;
 }
 
-function renderImportProgressOverlay(importer, messages) {
+function buildImportProgressContent(importer, messages) {
   const allStages = Array.isArray(importer.stages) ? importer.stages : [];
   const progressMeta = buildImportProgressMeta(allStages);
   const streamingEntries = isStreamingEntryStage(allStages[allStages.length - 1])
@@ -1853,7 +1864,7 @@ function renderImportProgressOverlay(importer, messages) {
     : `<svg viewBox="0 0 20 20" width="16" height="16" focusable="false" aria-hidden="true">
         <path d="M5 5l10 10M15 5L5 15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
       </svg>`;
-  const stageItems = recentStages.length
+  const stageItemsHtml = recentStages.length
     ? recentStages
         .map((stage, index) => {
           const absoluteIndex = recentOffset + index;
@@ -1882,6 +1893,20 @@ function renderImportProgressOverlay(importer, messages) {
             : messages.runtime.importProgressRunningStatus,
         )}
       </li>`;
+  const overviewHtml = `
+          <strong class="importer-import-progress-current-stage">${escapeHtml(currentStage)}</strong>
+          ${activePairwise ? renderPairwiseImportProgress(activePairwise, messages) : ""}
+          ${renderImportProgressMeter(progressMeta, messages, streamingEntries)}
+          <p id="import-progress-dialog-summary" class="importer-import-progress-summary" aria-live="polite">${escapeHtml(summary)}</p>
+          ${importer.importCancelError
+            ? `<p class="importer-import-progress-error" role="alert">${escapeHtml(String(importer.importCancelError))}</p>`
+            : ""}`;
+  return { overviewHtml, stageItemsHtml, cancelLabel, cancelIcon, isCancelling };
+}
+
+function renderImportProgressOverlay(importer, messages) {
+  const { overviewHtml, stageItemsHtml, cancelLabel, cancelIcon, isCancelling } =
+    buildImportProgressContent(importer, messages);
   return `
     <div class="modal-overlay import-progress-overlay importer-import-progress-overlay">
       <article
@@ -1901,21 +1926,44 @@ function renderImportProgressOverlay(importer, messages) {
         >
           ${cancelIcon}
         </button>`}
-        <section class="importer-import-progress-overview">
-          <strong class="importer-import-progress-current-stage">${escapeHtml(currentStage)}</strong>
-          ${activePairwise ? renderPairwiseImportProgress(activePairwise, messages) : ""}
-          ${renderImportProgressMeter(progressMeta, messages, streamingEntries)}
-          <p id="import-progress-dialog-summary" class="importer-import-progress-summary" aria-live="polite">${escapeHtml(summary)}</p>
-          ${importer.importCancelError
-            ? `<p class="importer-import-progress-error" role="alert">${escapeHtml(String(importer.importCancelError))}</p>`
-            : ""}
+        <section class="importer-import-progress-overview">${overviewHtml}
         </section>
         <details class="importer-import-progress-log" ${importer.progressDetailsOpen ? "open" : ""}><summary>${escapeHtml(messages.page.importProgressDetailsTitle)}</summary>
-          <ul class="status-list import-progress-list importer-import-progress-list" data-import-progress-list="1">${stageItems}</ul>
+          <ul class="status-list import-progress-list importer-import-progress-list" data-import-progress-list="1">${stageItemsHtml}</ul>
         </details>
       </article>
     </div>
   `;
+}
+
+// Keep <details>, <summary>, scroll state, and cancel button mounted while high-frequency
+// extraction/import stages stream in, so clicks on "Activity log" are never dropped mid-rerender.
+function syncImportProgressOverlay(host, store) {
+  const state = store.getState();
+  if (state.activeRoute !== "importer") {
+    syncSessionHeader(store);
+    return true;
+  }
+  const importer = state.importer || {};
+  if (!importer.inFlight || !importer.importRunId || importer.importProgressDismissed === true) {
+    return false;
+  }
+  const routeHost = host.closest?.("#route-host") || host;
+  const overlay = routeHost?.querySelector?.(".importer-import-progress-overlay");
+  const overview = overlay?.querySelector?.(".importer-import-progress-overview");
+  const list = overlay?.querySelector?.("[data-import-progress-list='1']");
+  if (!overlay || !overview || !list) {
+    return false;
+  }
+  const messages = getMessages(state, "importer");
+  const { overviewHtml, stageItemsHtml } = buildImportProgressContent(importer, messages);
+  overview.innerHTML = overviewHtml;
+  list.innerHTML = stageItemsHtml;
+  const details = overlay.querySelector?.("details.importer-import-progress-log");
+  if (details?.open || importer.progressDetailsOpen) {
+    syncImportProgressScroll(list, importer);
+  }
+  return true;
 }
 
 function renderImportProgressStatusIcon(status, label) {
@@ -2531,6 +2579,14 @@ function rerender(host, store, { preserveWorkspaceDetail = false } = {}) {
   if (!routeHost) {
     return;
   }
+  const liveProgressDetails = routeHost.querySelector("details.importer-import-progress-log");
+  if (
+    liveProgressDetails
+    && typeof liveProgressDetails.open === "boolean"
+    && Boolean(store.getState().importer?.progressDetailsOpen) !== liveProgressDetails.open
+  ) {
+    updateImporterState(store, { progressDetailsOpen: liveProgressDetails.open });
+  }
   const detail = preserveWorkspaceDetail ? routeHost.querySelector(".project-current") : null;
   const scrollTop = routeHost.querySelector(".project-recent-list")?.scrollTop || 0;
   if (detail) {
@@ -2582,4 +2638,8 @@ function syncSessionHeader(store) {
 
 export function __testCreateImporterStatusToastDismissCoordinator(options = {}) {
   return createImporterStatusToastDismissCoordinator(options);
+}
+
+export function __testSyncImportProgressOverlay(host, store) {
+  return syncImportProgressOverlay(host, store);
 }

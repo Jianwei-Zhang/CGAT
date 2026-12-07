@@ -65,9 +65,91 @@ export function renderAssemblyNavigation(state) {
   </div>`;
 }
 
-export function assemblyNavigationShouldStack({ width, routesWidth, toolsWidth, labelWidths = [], pickerMinWidths = [70, 160, 70] }) {
+const PICKER_MIN_CH = [7, 14, 7];
+const PICKER_FALLBACK_WIDTHS = [70, 160, 70];
+const PICKER_WEIGHTS = [1, 1.6, 0.8];
+
+export function assemblyNavigationShouldStack({ width, routesWidth, toolsWidth, labelWidths = [], pickerMinWidths = PICKER_FALLBACK_WIDTHS }) {
   // Minimum trigger widths come from the rendered font, not selected-name lengths.
   return width < routesWidth + toolsWidth + [...labelWidths, ...pickerMinWidths].reduce((sum, value) => sum + value, 0) + 66;
+}
+
+export function computeAssemblyPickerWidths({
+  availableWidth,
+  naturalWidths = [],
+  minWidths = PICKER_FALLBACK_WIDTHS,
+  weights = PICKER_WEIGHTS,
+}) {
+  const count = naturalWidths.length;
+  if (!count || !Number.isFinite(availableWidth) || availableWidth <= 0) {
+    return naturalWidths.map(() => null);
+  }
+  const totalNatural = naturalWidths.reduce((sum, value) => sum + value, 0);
+  // Leave all pickers uncapped whenever every full name fits comfortably.
+  if (totalNatural <= availableWidth) {
+    return naturalWidths.map(() => null);
+  }
+
+  // Water-filling: shorter pickers whose full name fits their weighted share
+  // remain uncapped and donate spare room to longer pickers before compressing.
+  const caps = Array(count).fill(null);
+  const remaining = new Set(naturalWidths.map((_, index) => index));
+  let budget = availableWidth;
+
+  while (remaining.size > 0) {
+    let weightSum = 0;
+    for (const index of remaining) weightSum += weights[index] || 1;
+    let settled = false;
+    for (const index of [...remaining]) {
+      const share = budget * ((weights[index] || 1) / weightSum);
+      if (naturalWidths[index] <= share) {
+        budget -= naturalWidths[index];
+        remaining.delete(index);
+        settled = true;
+      }
+    }
+    if (!settled) break;
+  }
+
+  if (remaining.size === 0) return caps;
+
+  const indices = [...remaining];
+  const floorFor = index => Math.min(naturalWidths[index], minWidths[index] || 0);
+  const floorSum = indices.reduce((sum, index) => sum + floorFor(index), 0);
+  if (floorSum >= budget) {
+    const denom = floorSum || indices.length;
+    for (const index of indices) {
+      const ratio = floorSum > 0 ? floorFor(index) / denom : 1 / denom;
+      caps[index] = Math.max(24, Math.floor(budget * ratio));
+    }
+    return caps;
+  }
+
+  let surplus = budget - floorSum;
+  const active = new Set(indices);
+  while (active.size > 0) {
+    let weightSum = 0;
+    for (const index of active) weightSum += weights[index] || 1;
+    let settled = false;
+    for (const index of [...active]) {
+      const floor = floorFor(index);
+      const share = floor + surplus * ((weights[index] || 1) / weightSum);
+      if (naturalWidths[index] <= share) {
+        surplus -= naturalWidths[index] - floor;
+        active.delete(index);
+        settled = true;
+      }
+    }
+    if (!settled) {
+      for (const index of active) {
+        const floor = floorFor(index);
+        const share = floor + surplus * ((weights[index] || 1) / weightSum);
+        caps[index] = Math.max(24, Math.floor(share));
+      }
+      break;
+    }
+  }
+  return caps;
 }
 
 const bindings = new WeakMap();
@@ -166,18 +248,66 @@ export function bindAssemblyNavigation(root, store, { flush, switchWorkspace, se
     const width = nav.clientWidth - (parseFloat(style?.paddingLeft) || 10) - (parseFloat(style?.paddingRight) || 10);
     const routesWidth = nav.querySelector(".route-nav")?.getBoundingClientRect().width || 0;
     const toolsWidth = nav.querySelector(".nav-session-controls")?.getBoundingClientRect().width || 0;
-    const labelWidths = [...navigation.querySelectorAll(".assembly-navigation-label")].map(label => label.scrollWidth);
-    const fallbackWidths = [70, 160, 70];
+    const labelWidths = [...navigation.querySelectorAll(".assembly-navigation-label")]
+      .map(label => Math.ceil(Math.max(label.scrollWidth || 0, label.getBoundingClientRect?.().width || 0)));
     const pickerMinWidths = [...navigation.querySelectorAll("[data-shell-select-toggle]")].map((button, index) => {
-      // Computed ch lengths are pixels; min(..., 100%) still retains its wrapper.
-      const minimum = view?.getComputedStyle?.(button)?.minWidth || "";
-      return parseFloat(minimum.replace(/^min\(\s*/, "")) || fallbackWidths[index];
+      const computed = view?.getComputedStyle?.(button);
+      const minimum = computed?.minWidth || "";
+      const explicitMin = parseFloat(minimum.replace(/^min\(\s*/, ""));
+      if (Number.isFinite(explicitMin) && explicitMin > 0) return explicitMin;
+      const fontSize = parseFloat(computed?.fontSize);
+      if (Number.isFinite(fontSize) && fontSize > 0) {
+        return Math.round(fontSize * 0.65 * (PICKER_MIN_CH[index] || 7)) + 30;
+      }
+      return PICKER_FALLBACK_WIDTHS[index] || 70;
     });
-    nav.classList.toggle("is-assembly-nav-stacked", assemblyNavigationShouldStack({ width, routesWidth, toolsWidth, labelWidths,
-      ...(pickerMinWidths.length === 3 ? { pickerMinWidths } : {}) }));
+    const resolvedMins = pickerMinWidths.length === 3 ? pickerMinWidths : PICKER_FALLBACK_WIDTHS;
+    const stacked = assemblyNavigationShouldStack({
+      width,
+      routesWidth,
+      toolsWidth,
+      labelWidths,
+      ...(pickerMinWidths.length === 3 ? { pickerMinWidths } : {}),
+    });
+    nav.classList.toggle("is-assembly-nav-stacked", stacked);
+
+    const selectWraps = [...navigation.querySelectorAll("[data-shell-select]")];
+    if (selectWraps.length !== 3) return;
+    const naturalWidths = selectWraps.map(wrap => {
+      const caption = wrap.querySelector?.("[data-shell-select-caption]");
+      const toggle = wrap.querySelector?.("[data-shell-select-toggle]");
+      const captionWidth = Math.ceil(Math.max(caption?.scrollWidth || 0, caption?.getBoundingClientRect?.().width || 0));
+      if (!captionWidth) return 0;
+      const measuredChrome = toggle?.offsetWidth > 0 && caption?.clientWidth > 0
+        ? toggle.offsetWidth - caption.clientWidth : 30;
+      const chrome = measuredChrome >= 20 && measuredChrome <= 60 ? measuredChrome : 30;
+      return captionWidth + chrome + 2;
+    });
+    if (naturalWidths.every(value => value > 0)) {
+      const labelSum = labelWidths.reduce((sum, value) => sum + value, 0);
+      const pillAvailable = stacked ? width : Math.max(0, width - routesWidth - toolsWidth - 24);
+      const pickerBudget = Math.max(0, pillAvailable - labelSum - 72);
+      const caps = computeAssemblyPickerWidths({
+        availableWidth: pickerBudget,
+        naturalWidths,
+        minWidths: resolvedMins,
+        weights: PICKER_WEIGHTS,
+      });
+      selectWraps.forEach((wrap, index) => {
+        if (caps[index] != null) wrap.style?.setProperty?.("--assembly-picker-cap", `${caps[index]}px`);
+        else wrap.style?.removeProperty?.("--assembly-picker-cap");
+      });
+    } else {
+      selectWraps.forEach(wrap => wrap.style?.removeProperty?.("--assembly-picker-cap"));
+    }
   };
   let observer;
-  if (view?.ResizeObserver && nav) { observer = new view.ResizeObserver(layout); observer.observe(nav); }
+  if (view?.ResizeObserver && nav) {
+    observer = new view.ResizeObserver(layout);
+    observer.observe(nav);
+    const routeNav = nav.querySelector?.(".route-nav");
+    if (routeNav) observer.observe(routeNav);
+  }
   on(view, "resize", layout);
   on(root.ownerDocument?.fonts, "loadingdone", layout);
   const dispose = () => { observer?.disconnect(); cleanups.splice(0).forEach(fn => fn()); bindings.delete(root); };

@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { ALL_PARTITIONS, buildAssemblyNavigationModel, renderAssemblyNavigation, assemblyNavigationShouldStack,
-  assemblyNavigationBusy, bindAssemblyNavigation, syncAssemblyNavigation } from "../assembly-navigation.js";
+  computeAssemblyPickerWidths, assemblyNavigationBusy, bindAssemblyNavigation, syncAssemblyNavigation } from "../assembly-navigation.js";
 import { saveProjectLibrary } from "../../../services/project-library.js";
 import { writeWorkspaceHistory } from "../../../services/workspace-history.js";
 
@@ -61,22 +61,144 @@ test("busy includes loading, persistence switch lock and existing import/init gu
   assert.equal(assemblyNavigationBusy(state()), false);
 });
 
-test("whole-group wrapping is independent of long names and preserves minimum useful widths", () => {
+test("whole-group wrapping is independent of long names and allows full-width names before compressing", () => {
   const widths = { width: 1500, routesWidth: 150, toolsWidth: 250, labelWidths: [50, 40, 25] };
   assert.equal(assemblyNavigationShouldStack(widths), false);
   assert.equal(assemblyNavigationShouldStack({ ...widths, width: 800 }), true);
   const css = readFileSync(new URL("../../../styles/shell.css", import.meta.url), "utf8");
+  assert.match(css, /\[data-shell-select-caption\] \{[^}]*flex: 1 1 auto;[^}]*min-width: 0;/);
   assert.match(css, /\.app-nav\.is-assembly-nav-stacked > \.assembly-navigation[^}]*grid-column: 1 \/ -1;[^}]*grid-row: 2/);
   assert.match(css, /\.assembly-navigation\[hidden\][^}]*display: none/);
   assert.match(css, /\.app-nav\.has-assembly-navigation > \.route-nav[^}]*justify-self: start/);
-  assert.match(css, /\.assembly-navigation \.shell-select-toggle[^}]*width: max-content;[^}]*min-width: min\(var\(--assembly-picker-min\), 100%\);[^}]*max-width: 100%/);
+  assert.match(css, /\.assembly-navigation \.shell-select \{[^}]*max-width: var\(--assembly-picker-cap, none\)/);
+  assert.match(css, /\.assembly-navigation \.shell-select-toggle[^}]*width: auto;[^}]*min-width: 0;[^}]*max-width: 100%/);
   assert.match(css, /\.assembly-navigation \{[^}]*max-width: 100%;[^}]*width: max-content;[^}]*justify-self: start/);
-  for (const [kind, minimum, maximum] of [["partition", 7, 18], ["project", 18, 34], ["chr", 7, 14]]) {
-    assert.ok(css.includes(`.assembly-navigation-${kind} { --assembly-picker-min: ${minimum}ch; --assembly-picker-max: ${maximum}ch; }`));
-  }
+  assert.doesNotMatch(css, /--assembly-picker-max:/);
   assert.doesNotMatch(css, /max-width: 940px|justify-self: center/);
   assert.equal(assemblyNavigationShouldStack({ ...widths, width: 1000, pickerMinWidths: [140, 320, 140] }), true);
   assert.equal(assemblyNavigationShouldStack({ ...widths, width: 1000 }), false);
+});
+
+test("computeAssemblyPickerWidths shows full names when space allows and compresses only overflowing pickers", () => {
+  // Plenty of space: every picker stays uncapped (null) so full names render without truncation.
+  assert.deepEqual(
+    computeAssemblyPickerWidths({ availableWidth: 800, naturalWidths: [130, 320, 90] }),
+    [null, null, null],
+  );
+
+  // Only Assembly is long: Project and Chr fit inside their weighted shares and stay completely uncapped.
+  const onlyLongAssembly = computeAssemblyPickerWidths({
+    availableWidth: 420,
+    naturalWidths: [110, 500, 65],
+    minWidths: [70, 140, 70],
+  });
+  assert.equal(onlyLongAssembly[0], null);
+  assert.equal(onlyLongAssembly[2], null);
+  assert.equal(onlyLongAssembly[1], 245);
+
+  // Two long names + short Chr: Chr stays uncapped while Project and Assembly share remaining room fairly.
+  const twoLong = computeAssemblyPickerWidths({
+    availableWidth: 420,
+    naturalWidths: [300, 450, 60],
+    minWidths: [70, 140, 70],
+  });
+  assert.equal(twoLong[2], null);
+  assert.ok(twoLong[0] >= 70 && twoLong[1] >= 140);
+  assert.ok(twoLong[1] > twoLong[0]);
+  assert.ok(twoLong[0] + twoLong[1] + 60 <= 420);
+
+  // All three very long: every picker compresses within availableWidth without collapsing below readable bounds.
+  const allLong = computeAssemblyPickerWidths({
+    availableWidth: 400,
+    naturalWidths: [350, 500, 300],
+    minWidths: [70, 140, 70],
+  });
+  assert.ok(allLong.every(cap => typeof cap === "number" && cap >= 70));
+  assert.ok(allLong[0] + allLong[1] + allLong[2] <= 400);
+
+  // Extremely tight budget below sum of floors: proportional shrink still fits budget and stays >= 24px.
+  const tight = computeAssemblyPickerWidths({
+    availableWidth: 180,
+    naturalWidths: [300, 400, 200],
+    minWidths: [70, 140, 70],
+  });
+  assert.ok(tight.every(cap => typeof cap === "number" && cap >= 24));
+  assert.ok(tight[0] + tight[1] + tight[2] <= 180);
+});
+
+test("layout clears picker caps when full names fit and applies caps only when space is tight", () => {
+  const classes = new Set(), events = new Map();
+  const makeWrap = (captionWidth, fontSize = "14px") => {
+    const props = new Map();
+    const caption = { scrollWidth: captionWidth, clientWidth: captionWidth };
+    const toggle = { fontSize, offsetWidth: captionWidth + 30 };
+    return {
+      props,
+      caption,
+      toggle,
+      style: {
+        setProperty(name, value) { props.set(name, value); },
+        removeProperty(name) { props.delete(name); },
+      },
+      querySelector: selector => selector === "[data-shell-select-caption]" ? caption : toggle,
+    };
+  };
+  const wraps = [makeWrap(90), makeWrap(360), makeWrap(45)];
+  const labelNodes = [45, 55, 25].map(scrollWidth => ({ scrollWidth }));
+  const navigation = {
+    dataset: {},
+    querySelector: () => null,
+    querySelectorAll: selector => {
+      if (selector === ".assembly-navigation-label") return labelNodes;
+      if (selector === "[data-shell-select-toggle]") return wraps.map(w => w.toggle);
+      if (selector === "[data-shell-select]") return wraps;
+      return [];
+    },
+  };
+  const nav = {
+    clientWidth: 1400,
+    getBoundingClientRect() {},
+    classList: { toggle(name, value) { value ? classes.add(name) : classes.delete(name); } },
+    querySelector: selector => ({ getBoundingClientRect: () => ({ width: selector === ".route-nav" ? 150 : 80 }) }),
+  };
+  const view = {
+    getComputedStyle: node => node === nav ? { paddingLeft: "10px", paddingRight: "10px" } : node,
+    addEventListener: (name, callback) => events.set(name, callback),
+    removeEventListener: name => events.delete(name),
+  };
+  const root = { ownerDocument: { defaultView: view }, querySelector: selector => selector === ".app-nav" ? nav : navigation };
+  const store = { getState: () => state() };
+  const dispose = bindAssemblyNavigation(root, store, {});
+  try {
+    // Wide desktop header: all three full names fit without any cap.
+    assert.equal(classes.has("is-assembly-nav-stacked"), false);
+    assert.deepEqual(wraps.map(w => w.props.get("--assembly-picker-cap")), [undefined, undefined, undefined]);
+
+    // Narrower single-row header: short Project and Chr stay uncapped, only long Assembly compresses.
+    nav.clientWidth = 920;
+    events.get("resize")();
+    assert.equal(classes.has("is-assembly-nav-stacked"), false);
+    assert.equal(wraps[0].props.get("--assembly-picker-cap"), undefined);
+    const singleRowAssemblyCap = parseInt(wraps[1].props.get("--assembly-picker-cap") || "0", 10);
+    assert.ok(singleRowAssemblyCap > 0 && singleRowAssemblyCap < 392);
+    assert.equal(wraps[2].props.get("--assembly-picker-cap"), undefined);
+
+    // Narrow enough to stack onto row 2: full window width is reclaimed so Assembly expands cleanly.
+    nav.clientWidth = 720;
+    events.get("resize")();
+    assert.equal(classes.has("is-assembly-nav-stacked"), true);
+    assert.equal(wraps[0].props.get("--assembly-picker-cap"), undefined);
+    const stackedAssemblyCap = parseInt(wraps[1].props.get("--assembly-picker-cap") || "0", 10);
+    assert.ok(stackedAssemblyCap > singleRowAssemblyCap);
+    assert.equal(wraps[2].props.get("--assembly-picker-cap"), undefined);
+
+    // Shorter Assembly name on stacked row 2 fits completely: all caps clear.
+    wraps[1].caption.scrollWidth = 220;
+    wraps[1].caption.clientWidth = 220;
+    wraps[1].toggle.offsetWidth = 250;
+    events.get("resize")();
+    assert.deepEqual(wraps.map(w => w.props.get("--assembly-picker-cap")), [undefined, undefined, undefined]);
+  } finally { dispose(); }
 });
 
 test("measured wrapping follows container width, translated labels and font-sized picker minima", () => {
