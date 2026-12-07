@@ -1,3 +1,4 @@
+import contextlib
 import csv
 import hashlib
 import json
@@ -418,7 +419,8 @@ class GrtPrepareInputsTests(unittest.TestCase):
             self.assertEqual([(g['start0'],g['end0']) for g in gap_objects('Chr01','q0',assembled['Chr01'])], [(650,800)])
             self.assertEqual([r['source']['contig'] for r in selection['occupied_intervals']], ['p_cover'])
 
-    def test_reads_default_skips_craq_and_full_mode_runs_it(self):
+    @contextlib.contextmanager
+    def reads_qc_fixture(self):
         with tempfile.TemporaryDirectory() as temporary_dir:
             root = Path(temporary_dir)
             from server.tests.test_q0_admission import EvidenceFixture, dna
@@ -506,6 +508,10 @@ printf 'craq-end:%s\\n' "$dataset" >> "$FAKE_QC_LOG"
                 executable.chmod(0o755)
             env = os.environ.copy()
             env["FAKE_QC_LOG"] = str(log)
+            yield server, reads, fake_bin, log, env
+
+    def test_reads_default_skips_craq_and_full_mode_runs_it(self):
+        with self.reads_qc_fixture() as (server, reads, fake_bin, log, env):
             _, thread_allocations, _ = reads_qc_thread_plan(10, 2)
             dataset_threads = dict(zip(("primary", "support"), thread_allocations))
             standard = self.run_tool(
@@ -679,7 +685,7 @@ printf 'craq-end:%s\\n' "$dataset" >> "$FAKE_QC_LOG"
             # Both read content and read identity belong to the preparation recipe.
             for new_path in (False, True):
                 if new_path:
-                    reads = reads.rename(root / "renamed.fastq")
+                    reads = reads.rename(reads.with_name("renamed.fastq"))
                 else:
                     reads.write_text("@r2\nTGCA\n+\n!!!!\n", encoding="utf-8")
                 before = log.read_text().splitlines()
@@ -688,6 +694,80 @@ printf 'craq-end:%s\\n' "$dataset" >> "$FAKE_QC_LOG"
                                         "--craq", fake_bin / "craq", env=env)
                 self.assertEqual(changed.returncode, 0, changed.stderr)
                 self.assertEqual(log.read_text().splitlines()[len(before)], "meryl")
+
+    def test_integrity_qc_migration_verifies_outputs_before_mutation(self):
+        with self.reads_qc_fixture() as (server, reads, tools, _, env):
+            def prepare():
+                return self.run_tool(server, "--reads", reads, "--reads-qc", "full", "--meryl", tools / "meryl",
+                                     "--merqury", tools / "merqury.sh", "--craq", tools / "craq", env=env)
+            result = prepare()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            cp = server / "grt/checkpoints/donor_freeze.json"
+            status = server / "metadata/grt_stage_status.tsv"
+            qc = server / "grt/qc/primary"
+            for required in (next(qc.rglob("*.qv")), next(qc.rglob("*.Report"))):
+                with self.subTest(required=required.name):
+                    # Even matching bytes do not turn a required output into a disposable link.
+                    external = reads.parent / required.name
+                    required.rename(external)
+                    required.symlink_to(external)
+                    receipts = (cp.read_bytes(), status.read_bytes())
+                    self.assertNotEqual(prepare().returncode, 0)
+                    self.assertTrue(required.is_symlink())
+                    self.assertEqual(receipts, (cp.read_bytes(), status.read_bytes()))
+                    required.unlink()
+                    external.rename(required)
+
+            link = qc / "craq_output/primary" / reads.name
+            link.symlink_to(reads)
+            checkpoint = json.loads(cp.read_bytes())
+            checkpoint["output_hashes"][link.relative_to(server).as_posix()] = sha256(reads)
+            cp.write_text(json.dumps(checkpoint))
+            rows = read_tsv(status)
+            rows[0]["checkpoint_sha256"] = sha256(cp)
+            write_tsv(status, list(rows[0]), rows)
+            receipts = (cp.read_bytes(), status.read_bytes())
+            # Right placement and identical bytes, but not the input bound by the recipe.
+            other = reads.parent / "other" / reads.name
+            other.parent.mkdir()
+            other.write_bytes(reads.read_bytes())
+            link.unlink()
+            link.symlink_to(other)
+            self.assertNotEqual(prepare().returncode, 0)
+            self.assertEqual(link.resolve(), other)
+            self.assertEqual(receipts, (cp.read_bytes(), status.read_bytes()))
+            link.unlink()
+            link.symlink_to(reads)
+            qv = next(qc.rglob("*.qv"))
+            original = qv.read_bytes()
+            qv.write_bytes(original + b"\n")
+            self.assertNotEqual(prepare().returncode, 0)
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(receipts, (cp.read_bytes(), status.read_bytes()))
+            self.assertEqual(qv.read_bytes(), original + b"\n")
+            qv.write_bytes(original)
+            # Failed last rename must restore the original receipt and the link.
+            import argparse
+            from server.tools import lgz_prepare_inputs as producer
+            args = argparse.Namespace(server_dir=server, threads=10, memory_gb=80, kmer_size=21,
+                                      reads=[reads], reads_qc="full", meryl=str(tools / "meryl"),
+                                      merqury=str(tools / "merqury.sh"), craq=str(tools / "craq"))
+            replace = os.replace
+            def fail_stage(source, dest):
+                if dest == status:
+                    raise OSError("injected stage install failure")
+                replace(source, dest)
+            with mock.patch.object(os, "replace", side_effect=fail_stage), mock.patch.dict(os.environ, env):
+                with self.assertRaisesRegex(OSError, "injected stage install failure"):
+                    producer.prepare(args)
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(receipts, (cp.read_bytes(), status.read_bytes()))
+            result = prepare()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Removed legacy external CRAQ input links", result.stdout)
+            self.assertFalse(link.is_symlink())
+            self.assertNotIn(link.relative_to(server).as_posix(), json.loads(cp.read_bytes())["output_hashes"])
+            self.assertEqual(read_tsv(status)[0]["checkpoint_sha256"], sha256(cp))
 
     def test_atomic_publish_restores_previous_outputs_when_metadata_install_fails(self):
         with tempfile.TemporaryDirectory() as temporary_dir:
