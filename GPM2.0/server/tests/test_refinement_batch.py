@@ -383,21 +383,44 @@ class RefinementBatchTests(unittest.TestCase):
                 self.assertEqual(out2["batch"]["tools"]["degap"]["status"], "published")
                 self.assertEqual(out2["batch"]["tools"]["degap"]["publication_transaction"], tx1)
 
-                # 3. Truncating a non-empty-digest delivery member (delivery.json) rejects reuse and enters build_delivery
-                from refinement_commit import targets as commit_targets
-                from workspace_layout import WorkspaceLayout
-                live_deliv_json = commit_targets(WorkspaceLayout.detect(root), "degap")["delivery"] / "delivery.json"
-                live_deliv_json.write_bytes(b"")
+                # 3. Serializer-only 3rd publish with private final/ still absent refreshes delivery cleanly
+                final_dna_before = batch.digest(root / "05_final/details/01_degap/assembly.fa")
                 batch3 = {
                     "batch_id": "c" * 32,
                     "status": "staged",
                     "exit_code": 0,
-                    "tools": {"degap": {"status": "staged", "run_id": result["run_id"], "report": reused_report}},
+                    "tools": {"degap": {"status": "staged", "run_id": result["run_id"], "report": dict(reused_report)}},
+                }
+                with (
+                    mock.patch.object(batch, "stage_refinement", side_effect=AssertionError("must not rerun science")),
+                    mock.patch.object(delivery_module, "GENERATOR_FILES", delivery_module.GENERATOR_FILES + ("refinement_batch.py",)),
+                ):
+                    out3 = batch.publish_batch(root, lock, {"batch": batch3, "staged_results": {"degap": dict(reused_result)}, "exit_code": 0})
+                self.assertEqual(out3["exit_code"], 0, out3)
+                self.assertEqual(out3["batch"]["tools"]["degap"]["status"], "published")
+                tx3 = out3["batch"]["tools"]["degap"]["publication_transaction"]
+                self.assertNotEqual(tx3, tx1)
+                pub3 = current_publication(root, "degap", verify=False)
+                self.assertTrue(pub3["areas"]["final"]["unchanged"])
+                self.assertFalse(pub3["areas"]["delivery"]["unchanged"])
+                self.assertEqual(batch.digest(root / "05_final/details/01_degap/assembly.fa"), final_dna_before)
+                self.assertFalse(private_final.exists(), "private final stage must remain absent on serializer refresh")
+
+                # 4. Truncating a non-empty-digest delivery member (delivery.json) rejects reuse and enters build_delivery
+                from refinement_commit import targets as commit_targets
+                from workspace_layout import WorkspaceLayout
+                live_deliv_json = commit_targets(WorkspaceLayout.detect(root), "degap")["delivery"] / "delivery.json"
+                live_deliv_json.write_bytes(b"")
+                batch4 = {
+                    "batch_id": "d" * 32,
+                    "status": "staged",
+                    "exit_code": 0,
+                    "tools": {"degap": {"status": "staged", "run_id": result["run_id"], "report": dict(reused_report)}},
                 }
                 with mock.patch.object(delivery_module, "build_delivery", side_effect=RuntimeError("rebuilt-after-truncation")) as spy_build:
-                    out3 = batch.publish_batch(root, lock, {"batch": batch3, "staged_results": {"degap": reused_result}, "exit_code": 0})
+                    out4 = batch.publish_batch(root, lock, {"batch": batch4, "staged_results": {"degap": dict(reused_result)}, "exit_code": 0})
                 self.assertEqual(spy_build.call_count, 1)
-                self.assertIn("rebuilt-after-truncation", out3["batch"]["tools"]["degap"]["error"])
+                self.assertIn("rebuilt-after-truncation", out4["batch"]["tools"]["degap"]["error"])
             finally:
                 lock.release()
 

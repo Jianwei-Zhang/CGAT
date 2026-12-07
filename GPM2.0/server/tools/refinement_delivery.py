@@ -53,7 +53,7 @@ def delivery_generation(root, result, report):
     except ModuleNotFoundError:
         from .refinement_source_evidence import load, verify_inputs, RECEIPT
     receipt = load(evidence["directory"])
-    verify_inputs(receipt["recipe"])
+    verify_inputs(receipt["recipe"], root)
     if (digest(safe_file(Path(evidence["directory"]), RECEIPT)) != evidence["receipt_sha256"]
             or receipt["recipe"]["provenance_sha256"] != digest(safe_file(final, "provenance.json"))):
         raise BundleError("source measurements do not bind this admitted refinement")
