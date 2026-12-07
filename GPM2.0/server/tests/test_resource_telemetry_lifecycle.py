@@ -308,6 +308,127 @@ t.close_session(c,0)"""
         c2_path.write_bytes(t.encode(c2_data))
         self.assertEqual(t._parent(self.root, "run3", "full", b3), (None, None))
 
+    def test_seal_and_chain_interrupted_mid_refinement_and_pre_lgz_runs(self):
+        import json
+
+        # Case 1: Pre-LGZ interrupted run (baseline_digest=None) sealed & chained,
+        # then Run #2 finishes LGZ + refinement and detached_profile verifies both segments.
+        layout = initialize_workspace(self.root, job_outputs=True, project_delivery=True)
+        (self.root / ".runtime/metadata").mkdir(parents=True, exist_ok=True)
+        (self.root / ".runtime/metadata/prepare_options.tsv").write_text("key\tvalue\nthreads\t32\n", encoding="utf-8")
+        (self.root / ".runtime/run_all").mkdir(parents=True, exist_ok=True)
+        (self.root / ".runtime/run_all/plan.tsv").write_text("grt_step1\tcmd\tlog\n", encoding="utf-8")
+        tr1 = Trace("run_pre_lgz")
+        u1 = tr1.begin(0, "step1")
+        tr1.sample(5, rss=20 << 30, cpu=5.0)
+        # Scheduler killed collector before close/closed.json
+        d1 = self.root / ".runtime/metrics/invocations" / tr1.inv
+        d1.mkdir(parents=True, exist_ok=True)
+        (d1 / "timeline.jsonl").write_bytes(tr1.raw())
+        seal1 = t.seal_interrupted_shard(self.root, tr1.inv)
+        self.assertTrue(seal1["interrupted_recovery"])
+        self.assertIsNotNone(seal1["prepare_digest"])
+        b2_begin = t._binding(self.root, "run_lgz_finish")
+        self.assertIsNone(b2_begin["baseline_digest"])
+        self.assertEqual(t._parent(self.root, "run_lgz_finish", "full", b2_begin), (tr1.lineage, tr1.inv))
+
+        # Run #2 chains onto Run #1 and finishes LGZ + refinement.
+        fp = layout.path("metadata/grt_final_path.json")
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text('{"schema":1}\n', encoding="utf-8")
+        fp_sha = t.sha(fp.read_bytes())
+        base_path = layout.path(".runtime/refinement/lgz_baseline.json")
+        base_path.parent.mkdir(parents=True, exist_ok=True)
+        base_path.write_text(
+            json.dumps({"state": "committed", "binding": {"final_path_sha256": fp_sha}}), encoding="utf-8"
+        )
+        from refine_report import automatic_overview_digest
+
+        man = layout.path("report/manifest.json")
+        man.parent.mkdir(parents=True, exist_ok=True)
+        man.write_text(json.dumps({"run_id": "run_lgz_finish"}), encoding="utf-8")
+        ov = layout.path("06_report/report.html")
+        ov.parent.mkdir(parents=True, exist_ok=True)
+        ov.write_text("<html><body>lgz-finish</body></html>", encoding="utf-8")
+        ov_dig = automatic_overview_digest(ov)
+        req2 = {"run_id": "run_lgz_finish", "selected": ["degap"]}
+        (self.root / ".runtime/refinement/requests").mkdir(parents=True, exist_ok=True)
+        (self.root / ".runtime/refinement/requests/run_lgz_finish.json").write_bytes(t.encode(req2))
+        b2_batch = {"schema": "cgat.refinement-batch", "schema_version": 1, "batch_id": "a" * 32,
+                    "status": "published", "gap_count": 1, "exit_code": 0, "tools": {"degap": {"status": "published"}}}
+        (self.root / ".runtime/refinement/batches").mkdir(parents=True, exist_ok=True)
+        bp2 = self.root / ".runtime/refinement/batches" / ("a" * 32 + ".json")
+        bp2.write_bytes(t.encode(b2_batch))
+        comp2 = {"schema": "cgat.refinement-invocation", "schema_version": 1, "run_id": "run_lgz_finish",
+                 "request_sha256": t.sha(t.encode(req2)), "batch_id": "a" * 32,
+                 "batch_sha256": t.sha(bp2.read_bytes()),
+                 "overview_files": {"06_report/report.html": ov_dig}, "exit_code": 0}
+        (self.root / ".runtime/refinement/completions").mkdir(parents=True, exist_ok=True)
+        (self.root / ".runtime/refinement/completions/run_lgz_finish.json").write_bytes(t.encode(comp2))
+        (self.root / "04_refinement/automatic").mkdir(parents=True, exist_ok=True)
+        (self.root / "04_refinement/automatic/index.json").write_text(
+            json.dumps({"schema": "cgat.refinement-jobs-index.v1",
+                        "completion": ".runtime/refinement/completions/run_lgz_finish.json"}), encoding="utf-8"
+        )
+
+        tr2 = Trace("run_lgz_finish", lineage=tr1.lineage, parent=tr1.inv)
+        tr2.rs[0]["payload"]["baseline_digest"] = None
+        u2 = tr2.begin(0, "gap.degap")
+        tr2.sample(10, rss=30 << 30, cpu=10.0)
+        tr2.end(10, u2)
+        tr2.close(10, "success")
+        b2_end = t._binding(self.root, "run_lgz_finish")
+        tr2.seal(self.root, b2_end)
+        # Update lgz_run on seal2 so detached_profile accepts it
+        s2_path = self.root / ".runtime/metrics/invocations" / tr2.inv / "closed.json"
+        s2 = json.loads(s2_path.read_text())
+        s2["lgz_run"] = "run_lgz_finish"
+        s2_path.write_bytes(t.encode(s2))
+        env = t.consolidate(self.root, tr2.inv, publish=True)
+        self.assertEqual(env["resource_profile"]["cutoff"], "final")
+        self.assertEqual(len(env["selection"]), 2)
+        self.assertEqual(env["resource_profile"]["summary"]["wall_s"], 15)
+        prof = t.detached_profile(layout, "run_lgz_finish")
+        self.assertIsNotNone(prof)
+        self.assertEqual(prof["summary"]["wall_s"], 15)
+
+        # Case 2: Post-LGZ mid-refinement interrupted run (baseline_digest!=None, completion_digest=None)
+        root2 = self.parent / "mid_refine_ws"
+        root2.mkdir()
+        layout2 = initialize_workspace(root2, job_outputs=True, project_delivery=True)
+        fp2 = layout2.path("metadata/grt_final_path.json")
+        fp2.parent.mkdir(parents=True, exist_ok=True)
+        fp2.write_text('{"schema":1}\n', encoding="utf-8")
+        fp2_sha = t.sha(fp2.read_bytes())
+        bp_base = layout2.path(".runtime/refinement/lgz_baseline.json")
+        bp_base.parent.mkdir(parents=True, exist_ok=True)
+        bp_base.write_text(json.dumps({"state": "committed", "binding": {"final_path_sha256": fp2_sha}}), encoding="utf-8")
+        (root2 / ".runtime/refinement/requests").mkdir(parents=True, exist_ok=True)
+        (root2 / ".runtime/refinement/requests/r1.json").write_bytes(t.encode({"run_id": "r1", "selected": ["degap", "tgsgapcloser"]}))
+        m1 = Trace("r1")
+        m1.rs[0]["payload"]["baseline_digest"] = None
+        mu = m1.begin(0, "gap.degap")
+        m1.end(4, mu)
+        mu2 = m1.begin(4, "gap.tgsgapcloser")
+        m1.sample(9, rss=50 << 30, cpu=9.0)
+        md1 = root2 / ".runtime/metrics/invocations" / m1.inv
+        md1.mkdir(parents=True, exist_ok=True)
+        (md1 / "timeline.jsonl").write_bytes(m1.raw())
+        t.seal_interrupted_shard(root2, m1.inv)
+        b_r2 = t._binding(root2, "r2")
+        self.assertIsNotNone(b_r2["baseline_digest"])
+        self.assertEqual(t._parent(root2, "r2", "full", b_r2), (m1.lineage, m1.inv))
+        m2 = Trace("r2", lineage=m1.lineage, parent=m1.inv)
+        m2.rs[0]["payload"]["baseline_digest"] = b_r2["baseline_digest"]
+        mu3 = m2.begin(0, "gap.quartet")
+        m2.end(3, mu3)
+        m2.close(3, "success")
+        m2.seal(root2, b_r2)
+        env2 = t.consolidate(root2, m2.inv, publish=True)
+        self.assertEqual(len(env2["selection"]), 2)
+        self.assertEqual(env2["resource_profile"]["summary"]["wall_s"], 12)
+        self.assertEqual(env2["resource_profile"]["cutoff"], "final")
+
     def test_stuck_final_writer_is_never_joined_by_lock_owner(self):
         started = threading.Event()
         release = threading.Event()
@@ -361,8 +482,8 @@ t.close_session(c,0)"""
         self.assertEqual(ENGINE_SHA256, golden_engine_sha)
         self.assertNotIn(TOOLS / "resource_telemetry.py", engine_source_files(TOOLS))
         for module, h in [
-            (refinement_native, "d7b80f94a6e7ac0903ca08cf461c0ae145e9f57ceca9098c248e5bb4d3f517ff"),
-            (refinement_degap, "44e4530451063fc49db20584136e609fe5a6779c36add87101c27e8808ea6101"),
+            (refinement_native, "c877ed85b5673376f253bd34850c6b4949d995620b38b22872bd04cf4110ffdc"),
+            (refinement_degap, "588a919c260f021666a09b789ea3b47f8716f8d517eff1f3438f07b1e7b7948d"),
         ]:
             self.assertEqual(
                 t.sha(t.encode({f: t.sha((TOOLS / f).read_bytes()) for f in module.ADAPTER_FILES})), h

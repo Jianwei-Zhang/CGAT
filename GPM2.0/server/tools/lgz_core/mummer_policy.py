@@ -22,6 +22,13 @@ def p90(values):
     return s[(9 * len(s) - 1) // 10]
 
 
+def screen_spike(quote, rss, peak):
+    if quote is None:
+        return False
+    p, h = quote
+    return peak > h or rss - p >= max(2 * G, p // 2)
+
+
 @dataclass
 class Cohort:
     rows: dict = field(default_factory=OrderedDict)
@@ -62,6 +69,7 @@ class Task:
     after: float = float("-inf")
     heavy: bool = False
     generation: int = 0
+    screen_quote: tuple[int, int] | None = None  # measured GIANT quote at native admission
 
 
 class Policy:
@@ -77,6 +85,7 @@ class Policy:
         self.cohorts = OrderedDict()
         self.epoch = self.quiet = sample.at
         self.last_tail = float("-inf")
+        self.last_screen_sample = None
         self.braked = self.alarm = False
         self.healthy = self.crossings = self.debt = 0
         self.alarm_quiet = None
@@ -98,6 +107,14 @@ class Policy:
     def _measured_tail(self, task):
         if not self._tail(task) or not self._probe_room():
             return False
+        c = self.quote_stats(task)
+        return not c.frozen and len(c.rows) >= TAIL_PROBE_ROWS
+
+    def _measured_screen_giant(self, task):
+        if task.size < GIANT or not task.cohort or task.cohort[0] != "screen" or not self._probe_room():
+            return False
+        # Only distinct native completions for this exact query digest and size
+        # band authorize concurrency. Sibling-query peaks can only raise prices.
         c = self.quote_stats(task)
         return not c.frozen and len(c.rows) >= TAIL_PROBE_ROWS
 
@@ -130,9 +147,15 @@ class Policy:
             prior = max((max(peer.high, ceil(peer.ratio * b)) for (k, _), peer in self.cohorts.items()
                          if k[:2] + k[3:] == band), default=0)
         if task.size >= GIANT:
-            floor = 4 * b if task.cohort and task.cohort[0] == "screen" else 16 * b
-            p = max((L + 2) // 3, floor, (5 * prior + 3) // 4, task.high)
-            return p, p
+            screen = task.cohort and task.cohort[0] == "screen"
+            pilot = max((L + 2) // 3, (4 if screen else 16) * b, (5 * prior + 3) // 4, task.high)
+            if screen and len(c.rows) >= TAIL_PROBE_ROWS and (c.frozen or self._probe_room()):
+                p = max(2 * b, (3 * known + 1) // 2, prior)
+                h = max(p, 2 * known, 4 * b, (115 * prior + 99) // 100, task.high)
+                if not c.frozen:
+                    return p, h
+                pilot = max(pilot, h)  # freezing must never lower the upper
+            return pilot, pilot
         if self._tail(task) and len(c.rows) >= TAIL_PROBE_ROWS:
             p = max(2 * b, (3 * known + 1) // 2, prior)
             h = max(p, 2 * known, 4 * G, (115 * prior + 99) // 100, task.high)
@@ -251,7 +274,12 @@ class Policy:
             c = self.stats(t)
             if t.size < GIANT and r - p >= max(2 * G, p // 2):
                 spikes[t.cohort] = spikes.get(t.cohort, 0) + 1
-            if peak > h and t.size < GIANT:
+            # The launch quote survives mid-run repricing, loss of probe room,
+            # and peer peaks. A single measured GIANT surprise stops expansion.
+            quote = t.screen_quote
+            if quote is None and self._measured_screen_giant(t):
+                quote = (p, h)
+            if screen_spike(quote, r, peak) or (peak > h and t.size < GIANT):
                 self.freeze(t, now)
             if peak:
                 c.danger(t.base, peak)
@@ -296,7 +324,12 @@ class Policy:
         probe = False
         if t.size >= GIANT:
             giants = [a for a in peers if a.size >= GIANT]
-            if len(giants) >= 2 or (len(cohort.rows) < 3 and any(a.cohort[2] == t.cohort[2] for a in giants)):
+            measured = self._measured_screen_giant(t)
+            if measured and giants and self.last_screen_sample == s.at:
+                return False  # wait for a fresh meter sample before expanding again
+            if len(giants) >= 2 and not (measured and all(self._measured_screen_giant(a) for a in giants)):
+                return False
+            if len(cohort.rows) < 3 and any(a.cohort[2] == t.cohort[2] for a in giants):
                 return False
         elif not self._measured_tail(t):
             if not warm:
@@ -346,7 +379,10 @@ class Policy:
         blind = (self.sample.limit >= MIN_PROBE_LIMIT and a.size < min(GIANT, self.tail)
                  and len(self.quote_stats(a).rows) < PROBE_ROWS)
         quantile = not isinstance(self.sample, AdmissionSample) or isinstance(self.sample, JobProcSample)
-        price = max(p if quantile and not (full_wave or blind or self._tail(a)) else h, peak, a.high)
+        use_p = quantile and not (full_wave or blind) and a.size < min(self.tail, GIANT)
+        price = max(p if use_p else h, peak, a.high)
+        if a.screen_quote is not None:
+            price = max(price, a.screen_quote[1])
         if a.heavy:
             price = max(price, h, (5 * a.high + 3) // 4)
         return price, max(0, price-private), max(0, h-price) if a.size < GIANT else 0

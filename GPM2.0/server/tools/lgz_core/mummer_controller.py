@@ -13,7 +13,7 @@ import stat
 import time
 
 from . import job_headroom, mummer_attempt, mummer_rss
-from .mummer_policy import G, GIANT, Policy, Task
+from .mummer_policy import G, GIANT, Policy, Task, screen_spike
 
 log = logging.getLogger(__name__)
 shadow_task = ContextVar("shadow_mummer_task", default=None)
@@ -555,6 +555,9 @@ class Controller:
         a.io_budget, a.hinted_path = w.io_budget, w.hinted_path
         if not a.io_budget:
             a.admit_price, a.admit_upper = self.policy.prices(t)
+            if self.policy._measured_screen_giant(t):
+                t.screen_quote = (a.admit_price, a.admit_upper)
+                self.policy.last_screen_sample = self.policy.sample.at
             if t.size >= self.policy.tail:
                 self.policy.last_tail = now
         self.active[t.ticket] = a
@@ -743,10 +746,13 @@ class Controller:
             # A healthy exit frees a slot, not extra measured headroom. Refill
             # against the same fresh sample and normal fit checks. A pressure
             # exit (including a successful evicted retry) needs fresh samples.
+            exceeded = not a.io_budget and (
+                a.measured > a.admit_upper or screen_spike(t.screen_quote, a.measured, a.measured)
+            )
             self.pressure_exit = bool(
                 (self.pressure_exit and self.samples_since_exit < 2)
                 or self.relief is not None or self.victim is not None or self.policy.braked or self.policy.alarm
-                or retry or t.evictions or (not a.io_budget and a.measured > a.admit_upper)
+                or retry or t.evictions or exceeded
             )
             self.last_exit = now
             self.samples_since_exit = 0
@@ -775,12 +781,13 @@ class Controller:
                 t.after = now + min(300, 30 * 2 ** (t.evictions - 1))
                 self._enqueue(w)
             elif a.measured and not a.io_budget:
-                if a.measured > a.admit_upper and t.size < (1 << 27):
+                if exceeded and (t.size < GIANT or t.screen_quote is not None):
                     self.policy.freeze(t, now)
                 self.policy.stats(t).danger(t.base, a.measured)
                 if t.key not in self.published:
                     self.policy.stats(t).observe(t.key, t.base, a.measured)
                     self.published.add(t.key)
+            t.screen_quote = None  # the next generation must qualify independently
             self.cpu_us += a.cpu_us
             if retry:
                 self.lost_us += a.cpu_us

@@ -1457,10 +1457,92 @@ def _shard(home, inv):
     return home / "invocations" / inv
 
 
+def _prepare_digest(root):
+    root = Path(root)
+    parts = {}
+    for rel in (".runtime/metadata/prepare_options.tsv", "metadata/prepare_options.tsv", ".runtime/run_all/plan.tsv"):
+        d = _digest(root / rel)
+        if d:
+            parts[rel] = d
+    return sha(encode(parts)) if parts else None
+
+
+def _shard_incomplete(records):
+    if not records:
+        return True
+    tail = records[-1]
+    return tail.get("kind") != "close" or tail.get("payload", {}).get("status") != "success"
+
+
+def seal_interrupted_shard(root, inv):
+    """Seal an interrupted shard whose collector died before writing closed.json.
+
+    Never modifies timeline.jsonl; binds exact on-disk bytes, last_seq, workspace,
+    prepare_digest, and current binding so a clean resume can chain onto it.
+    """
+    from workspace_layout import WorkspaceLayout
+
+    root = Path(root).resolve()
+    home = _metrics(root)
+    path = _shard(home, inv)
+    if (path / "closed.json").exists():
+        raise FileExistsError("shard already sealed")
+    checksum = hashlib.sha256()
+    with directory(path) as fd:
+        raw_fd = os.open("timeline.jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        with os.fdopen(raw_fd, "rb") as stream:
+            st = os.fstat(raw_fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > (128 << 20):
+                raise ValueError("invalid interrupted journal")
+            records = _read_records(stream, checksum, 128 << 20)
+        if not records or records[0].get("inv") != inv:
+            raise ValueError("invalid interrupted shard header")
+        op = records[0]["payload"]
+        run = op["run_id"]
+        _safe_run(run)
+        try:
+            binding = _binding(root, run)
+        except (ValueError, KeyError, OSError):
+            binding = dict.fromkeys(("baseline_digest", "request_digest", "completion_digest"))
+        layout = WorkspaceLayout.detect(root)
+        try:
+            lgz_run = _json(layout.path("report/manifest.json"))["run_id"]
+        except (OSError, ValueError, KeyError):
+            lgz_run = None
+        planned = sorted(
+            {
+                choice(r["payload"].get("unit"), UNITS)
+                for r in records
+                if r.get("kind") == "begin" and r.get("payload", {}).get("unit") in UNITS
+            }
+        )
+        req_threads = number(op.get("env", {}).get("requested_threads"), integer=True)
+        seal = dict(
+            last_seq=records[-1]["seq"],
+            digest=checksum.hexdigest(),
+            binding=binding,
+            prepare_digest=_prepare_digest(root),
+            delivery=None,
+            parent_inv=op.get("parent_inv"),
+            run_id=run,
+            lgz_run=lgz_run,
+            planned=planned,
+            requested_threads=[req_threads] if req_threads else [],
+            products=_product_receipts(root, run),
+            workspace=list((root.stat().st_dev, root.stat().st_ino)),
+            lineage=op["lineage"],
+            interrupted_recovery=True,
+        )
+        atomic(fd, "closed.json", encode(seal))
+    consolidate(root, inv, publish=False)
+    return seal
+
+
 def consolidate(root, inv, *, publish=True):
     """Rebuild exactly the linked selection, not all sessions in a directory."""
     home = _metrics(root)
     selected = []
+    seals = []
     shards = []
     products = []
     grants = []
@@ -1512,14 +1594,31 @@ def consolidate(root, inv, *, publish=True):
         products.append(close.get("products", []))
         lineage = op["lineage"]
         selected.append(dict(inv=inv, run_id=op["run_id"], last_seq=seq, **close["binding"]))
+        seals.append(close)
         shards.append(records)
         inv = op["parent_inv"]
     shards.reverse()
     selected.reverse()
-    for parent, child in zip(selected, shards[1:]):
+    seals.reverse()
+    cur_prepare = _prepare_digest(root)
+    for parent, parent_seal, parent_recs, child in zip(selected, seals, shards, shards[1:]):
         baseline = child[0]["payload"]["baseline_digest"]
-        if not baseline or baseline != parent["baseline_digest"] or not parent["completion_digest"]:
-            raise ValueError("unbound parent baseline")
+        parent_incomplete = _shard_incomplete(parent_recs)
+        if baseline:
+            if baseline != parent["baseline_digest"]:
+                raise ValueError("unbound parent baseline")
+            if not parent["completion_digest"] and not parent_incomplete:
+                raise ValueError("unbound parent baseline")
+        else:
+            parent_prep = parent_seal.get("prepare_digest")
+            if (
+                parent["baseline_digest"]
+                or parent["completion_digest"]
+                or not parent_incomplete
+                or not parent_prep
+                or parent_prep != cur_prepare
+            ):
+                raise ValueError("unbound parent baseline")
 
     def raw_lines():
         for rs in shards:
@@ -1711,11 +1810,15 @@ def _completion_matches_prior(layout, prior):
 
 
 def _parent_from_closed_shards(root, run, binding, layout):
+    from report_overview_data import current_completion
+
     home = _metrics(root)
     inv_root = home / "invocations"
     if not inv_root.is_dir() or inv_root.is_symlink():
         return None, None
     st = root.stat()
+    cur_comp = current_completion(layout)
+    cur_prep = _prepare_digest(root)
     best = None
     for entry_dir in sorted(inv_root.iterdir()):
         if entry_dir.is_symlink() or not entry_dir.is_dir():
@@ -1734,14 +1837,31 @@ def _parent_from_closed_shards(root, run, binding, layout):
             if not _same_workspace_id(seal.get("workspace"), [st.st_dev, st.st_ino]):
                 continue
             sb = seal.get("binding") or {}
-            if sb.get("baseline_digest") != binding["baseline_digest"] or not sb.get("completion_digest"):
-                continue
-            if not _completion_matches_prior(layout, prior):
-                continue
             b = _binding(root, prior)
             if b != sb:
                 continue
+            if binding["baseline_digest"]:
+                if sb.get("baseline_digest") != binding["baseline_digest"]:
+                    continue
+                if sb.get("completion_digest"):
+                    if not _completion_matches_prior(layout, prior):
+                        continue
+                else:
+                    if cur_comp is not None:
+                        continue
+            else:
+                if (
+                    sb.get("baseline_digest")
+                    or sb.get("completion_digest")
+                    or cur_comp is not None
+                    or not cur_prep
+                    or seal.get("prepare_digest") != cur_prep
+                ):
+                    continue
             env = consolidate(root, inv_id, publish=False)
+            if not sb.get("completion_digest"):
+                if env["resource_profile"]["cutoff"] != "interrupted":
+                    continue
             rank = (len(env["selection"]), int(seal.get("last_seq") or 0), inv_id)
             if best is None or rank > best[0]:
                 best = (rank, seal["lineage"], inv_id)
@@ -1751,29 +1871,28 @@ def _parent_from_closed_shards(root, run, binding, layout):
 
 
 def _parent(root, run, entry, binding):
-    if not binding["baseline_digest"]:
-        return None, None
     try:
         from workspace_layout import WorkspaceLayout
 
         layout = WorkspaceLayout.detect(root)
-        sr_path = _metrics(root) / "stage_resources.json"
-        if sr_path.is_file() and not sr_path.is_symlink():
-            prev = _json(sr_path)
-            last = prev["selection"][-1]
-            prior = last["run_id"]
-            if prior != run and _completion_matches_prior(layout, prior):
-                b = _binding(root, prior)
-                seal = _json(_shard(_metrics(root), last["inv"]) / "closed.json")
-                st = root.stat()
-                if (
-                    _same_workspace_id(seal.get("workspace"), [st.st_dev, st.st_ino])
-                    and seal.get("projection", {}).get("envelope_digest") == sha(encode(prev))
-                    and b["baseline_digest"] == binding["baseline_digest"]
-                    and b["completion_digest"]
-                    and all(last[k] == v for k, v in b.items())
-                ):
-                    return prev["lineage"], last["inv"]
+        if binding["baseline_digest"]:
+            sr_path = _metrics(root) / "stage_resources.json"
+            if sr_path.is_file() and not sr_path.is_symlink():
+                prev = _json(sr_path)
+                last = prev["selection"][-1]
+                prior = last["run_id"]
+                if prior != run and _completion_matches_prior(layout, prior):
+                    b = _binding(root, prior)
+                    seal = _json(_shard(_metrics(root), last["inv"]) / "closed.json")
+                    st = root.stat()
+                    if (
+                        _same_workspace_id(seal.get("workspace"), [st.st_dev, st.st_ino])
+                        and seal.get("projection", {}).get("envelope_digest") == sha(encode(prev))
+                        and b["baseline_digest"] == binding["baseline_digest"]
+                        and b["completion_digest"]
+                        and all(last[k] == v for k, v in b.items())
+                    ):
+                        return prev["lineage"], last["inv"]
         return _parent_from_closed_shards(root, run, binding, layout)
     except Exception:
         pass
@@ -2047,6 +2166,7 @@ def _collect(
                     last_seq=sequence - 1,
                     digest=digest.hexdigest(),
                     binding=binding,
+                    prepare_digest=_prepare_digest(root),
                     delivery=published,
                     parent_inv=parent,
                     run_id=run,
@@ -2704,7 +2824,14 @@ def detached_profile(layout, run):
             return None
         if row is not last:
             historical = _binding(root, row["run_id"], current=False)
-            if any(row[k] != v for k, v in historical.items()):
+            if row["baseline_digest"] is None and closed.get("prepare_digest"):
+                if (
+                    closed.get("prepare_digest") != _prepare_digest(root)
+                    or historical["request_digest"] != row["request_digest"]
+                    or historical["completion_digest"] != row["completion_digest"]
+                ):
+                    return None
+            elif any(row[k] != v for k, v in historical.items()):
                 return None
         previous = row["inv"]
     if envelope["generation"] != sha(encode([selection, envelope["raw_sha256"]])):

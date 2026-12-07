@@ -356,6 +356,173 @@ class MeasuredTailAdmission(unittest.TestCase):
         self.assertEqual(p.prices(screen_t)[0], (5 * 70 * G + 3) // 4)
 
 
+class MeasuredScreenGiantAdmission(unittest.TestCase):
+    def giant(self, i, query="A", kind="screen", size=210_000_000):
+        return Task(str(i), (kind, "recipe", query, size.bit_length()), size,
+                    MemoryGate.base(size, 400_000), i)
+
+    def train(self, p, t, peak):
+        for i in range(TAIL_PROBE_ROWS):
+            p.stats(t).observe(str(i), t.base, peak)
+
+    def test_verified_meter_prices_every_giant_at_upper_and_respects_budget(self):
+        for cls in (meter.FastSample, meter.AdmissionSample, meter.JobProcSample):
+            for limit, base, reserve, peak in ((160, 15, 24, 15), (160, 15, 24, 16),
+                                               (160, 15, 24, 18), (320, 32, 32, 20), (320, 32, 32, 25)):
+                with self.subTest(cls=cls, limit=limit, peak=peak):
+                    s = sample(limit, cls)._replace(own=(limit - base) * G, bound=(limit - base) * G)
+                    p = Policy(s, 32, GIANT, reserve * G)
+                    t = self.giant(0)
+                    self.train(p, t, peak * G)
+                    upper = 2 * peak * G
+                    self.assertEqual(p.prices(t), (3 * peak * G // 2, upper))
+                    margin = min(16 * G, s.limit // 12) if cls is meter.JobProcSample else 0
+                    count = (s.limit - p.b0 - p.reserve - margin) // upper
+                    self.assertEqual(p.width, 8)
+                    rows = [row(self.giant(i)) for i in range(count)]
+                    self.assertTrue(p.fits(t, rows[:-1], 0))
+                    self.assertFalse(p.fits(t, rows, 0))
+                    self.assertEqual(p.quote_wave(rows[:-1], 1)(t), (margin + count * upper + 1,) * 2)
+                    spare = s.limit - p.b0 - p.reserve - margin - count * upper
+                    self.assertTrue(p.fits(t, rows[:-1], 0, io_budget=spare))
+                    p.debt = 1
+                    self.assertFalse(p.fits(t, rows[:-1], 0, io_budget=spare))
+
+    def test_pilot_rounding_mixed_giants_and_query_local_votes(self):
+        t, peer, full = self.giant(10), self.giant(11, "B"), self.giant(12, kind="full")
+        s = sample(160)._replace(own=145 * G, bound=145 * G)
+        p = Policy(s, 32, GIANT, 24 * G)
+        pilot = (s.limit + 2) // 3
+        for i in range(3):
+            self.assertFalse(p.fits(t, [row(t)], 0))
+            p.stats(t).observe(str(i), t.base, 16 * G)
+        self.assertEqual(p.prices(t), (pilot,) * 2)
+        self.assertTrue(p.fits(t, [row(t)], 0))  # two pilots + margin = 120 GiB + 1 byte
+        self.assertFalse(p.fits(t, [row(t), row(t)], 0))
+        p.b0 += G
+        self.assertFalse(p.fits(t, [row(t)], 0))
+        self.train(p, t, 16 * G)
+        self.assertEqual(p.prices(peer), (pilot,) * 2)
+        self.assertFalse(p.fits(peer, [row(peer)], 0))
+        self.assertFalse(p._measured_screen_giant(full))
+        # Give ample budget so a mixed-wave failure can only come from the cap.
+        p.sample = sample(440)
+        for unmeasured in (peer, full):
+            self.assertFalse(p.fits(t, [row(t), row(unmeasured)], 0))
+            self.assertFalse(p.fits(unmeasured, [row(t), row(t)], 0))
+        p.stats(peer).danger(peer.base, 60 * G)
+        self.assertEqual(p.prices(t), (60 * G, 69 * G))  # sibling danger, not four votes
+        self.assertFalse(p._measured_screen_giant(peer))
+
+    def test_shared_host_and_lost_verified_room_restore_pilot(self):
+        for s in (sample(320, meter.ProcSample), sample()._replace(own=208 * G),
+                  sample()._replace(bound=70 * G), sample()._replace(host=60 * G)):
+            p = Policy(sample(), 32, GIANT, 32 * G)
+            t = self.giant(0)
+            self.train(p, t, 16 * G)
+            p.sample = s
+            self.assertEqual(p.prices(t), ((s.limit + 2) // 3,) * 2)
+            self.assertFalse(p.fits(t, [row(t), row(t)], 0))
+
+        # A running generation cannot release its launch reservation just
+        # because the meter stopped qualifying its cohort for new admissions.
+        p = Policy(sample(320), 32, GIANT, 32 * G)
+        self.train(p, t, 72 * G)
+        t.screen_quote = p.prices(t)
+        p.sample = p.sample._replace(own=208 * G)
+        self.assertEqual(p.prices(self.giant(1)), ((320 * G + 2) // 3,) * 2)
+        self.assertEqual(p.charge_row(t, 0, 0, False), (144 * G, 144 * G, 0))
+
+    def test_live_spike_freezes_against_launch_quote_even_after_repricing(self):
+        for relative in (True, False):
+            p = Policy(sample(320), 32, GIANT, 32 * G)
+            t = self.giant(10)
+            t.base = 10 * G
+            self.train(p, t, 16 * G)
+            t.screen_quote = p.prices(t)
+            self.assertEqual(t.screen_quote, (24 * G, 40 * G))
+            p.tick(p.sample._replace(at=2), [(t, 20 * G, 23 * G, 0)], True)
+            self.assertFalse(p.stats(t).frozen)
+            self.assertGreater(p.prices(t)[1], 40 * G)
+            rss, peak = (36 * G, 36 * G) if relative else (2 * G, 40 * G + 1)
+            p.tick(p.sample._replace(at=4, own=205 * G), [(t, rss, peak, 0)], True)
+            self.assertTrue(p.stats(t).frozen)
+            p.tick(sample(320)._replace(at=130), [], True)
+            self.assertEqual(p.width, 4)
+            self.assertEqual(p.prices(t), ((320 * G + 2) // 3,) * 2)
+            self.assertFalse(p.fits(t, [row(t), row(t)], 130))
+
+    def controller(self):
+        s = sample(160)._replace(own=145 * G, bound=145 * G, host=300 * G)
+        legacy = MagicMock(capacity=32, tail=32 << 20)
+        legacy.base.side_effect = MemoryGate.base
+        return Controller(legacy, Event(), "manual", (None, "", s.limit), s, 24 * G)
+
+    def test_completion_only_exceedance_freezes_after_room_loss(self):
+        for size, final_peak in ((210_000_000, 40 * G), (311_000_000, 36 * G)):
+            with self.subTest(size=size):
+                ctrl = self.controller()
+                p = ctrl.policy
+                t = self.giant(10, size=size)
+                self.train(p, t, 16 * G)
+                ctrl.submit_task(size, 400_000, ctrl.observe, (size, 400_000, final_peak), t.key, t.cohort)
+                ctrl._dispatch(0)
+                run, w, a = ctrl.legacy.pool.submit.call_args.args
+                self.assertEqual(a.admit_price, 24 * G)
+                self.assertEqual(final_peak > a.admit_upper, size == 210_000_000)
+                ctrl.sample = p.sample = ctrl.sample._replace(own=103 * G)
+                run(w, a)
+                self.assertTrue(p.stats(t).frozen)
+                self.assertTrue(ctrl.pressure_exit)
+                self.assertEqual(p.prices(t), (2 * final_peak,) * 2)
+
+    def test_controller_twenty_giants_ramp_on_fresh_samples_and_drain(self):
+        ctrl = self.controller()
+        p, initial = ctrl.policy, ctrl.sample
+        running = {}
+        futures = []
+        widest = peak_used = 0
+        with patch("time.monotonic", return_value=0) as clock:
+            for i in range(20):
+                size = 210_000_000 - i * 3_970_000  # all in the 128..256 MiB band
+                t = self.giant(i, size=size)
+                futures.append(ctrl.submit_task(size, 400_000, ctrl.observe, (size, 400_000, 16 * G),
+                                                t.key, t.cohort))
+            for at in range(0, 14000, 2):
+                clock.return_value = at
+                for ticket, (start, run, w, a) in list(running.items()):
+                    if at - start >= 480:
+                        run(w, a)
+                        del running[ticket]
+                    else:
+                        a.rss = a.peak = min(120, at - start) * 16 * G // 120
+                        a.private = a.rss * 7 // 8
+                used = 15 * G + sum(a.rss for a in ctrl.active.values())
+                peak_used = max(used, peak_used)
+                room = initial.limit - used
+                ctrl.sample = initial._replace(at=at, own=room, bound=room)
+                p.tick(ctrl.sample, ctrl._rows(), bool(ctrl.pending))
+                ctrl._dispatch(at)
+                launches = ctrl.legacy.pool.submit.call_args_list
+                if len(ctrl.published) >= TAIL_PROBE_ROWS:
+                    self.assertLessEqual(len(launches), 1)
+                for call in launches:
+                    run, w, a = call.args
+                    running[w.task.ticket] = at, run, w, a
+                ctrl.legacy.pool.submit.reset_mock()
+                if len(ctrl.published) < 3:
+                    self.assertLessEqual(len(running), 1)
+                if len(running) > 2:
+                    self.assertGreaterEqual(len(ctrl.published), TAIL_PROBE_ROWS)
+                widest = max(widest, len(running))
+                if not running and not ctrl.pending:
+                    break
+        self.assertEqual(len(ctrl.published), 20)
+        self.assertTrue(all(f.done() and f.exception() is None for f in futures))
+        self.assertEqual(widest, 3)
+        self.assertEqual(peak_used, (15 + 3 * 16) * G)
+
+
 class FastScan(unittest.TestCase):
     group = "/batch/container_12_rg0_e01"
     grant = (318 * G, "donau", 320 * G)
