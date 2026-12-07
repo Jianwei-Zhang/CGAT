@@ -327,7 +327,10 @@ def run_reference(args,*,runtime_root=None):
     runtime = validate_runtime(runtime_root)
     mapping_options = mo.workspace_options(workspace)
     args.assignment_coverage = screening.prepared_assignment_coverage(workspace)
-    mapping_options.update(screening.assignment_identity(screening.assignment_limits(args.assignment_coverage)))
+    # A pinned chr_assignment_policy=v2 workspace screens with the v2 consumer
+    # projection; v1/unpinned workspaces keep their exact identity.
+    args.assignment_policy = screening.prepared_assignment_policy(workspace)
+    mapping_options.update(screening.assignment_identity(screening.assignment_limits(args.assignment_coverage, args.assignment_policy)))
     # Fraction changes alter scientific policy. K only affects future executions.
     args.minimap_filter = mapping_options.get("minimap_filter")
     output = run_dir/args.result
@@ -363,9 +366,13 @@ def run_reference(args,*,runtime_root=None):
                 adaptive_ordinary=runtime.get("ordinary_output_admission") == oc.POLICY,
                 native_companion_binding=runtime.get("native_companion_binding"),
                 native_state_bundle=runtime_root/"native"/nst.build.host_platform(), **mapping_options)
+            if args.assignment_policy != "v1":
+                options.assignment_policy = args.assignment_policy
             result = pa.experiment(options,prepared_workspace=workspace,admit_output=False,resume_identity=resume_identity)
             if result.get("assignment_coverage", 0.60) != args.assignment_coverage:
                 raise wa.ExperimentError("candidate assignment threshold differs from the prepared project")
+            if result.get("chr_assignment_policy", "v1") != args.assignment_policy:
+                raise wa.ExperimentError("candidate chr assignment policy differs from the prepared project")
             report["candidate_receipt_sha256"] = wa.sha256(options.out/"proactive-candidate.json")
             source,digest = publication_source(result,attempt,runtime=runtime,runtime_root=runtime_root,
                 **({"ordinary_catalog": getattr(options, "_ordinary_catalog", None)} if result.get("ordinary_adaptive") is not None else {}))

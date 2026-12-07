@@ -45,7 +45,7 @@ def execute(root, catalog, index, tool, args, *, budget=None,
         raise ValueError("positive ordinary unit timeout required outside primary work")
     budget = automatic_budget() if budget is None else budget
     budget.checked(); catalog.require_unchanged()
-    limits = pilot.quality.assignment_limits(getattr(args, "assignment_coverage", .60))
+    limits = pilot.quality.assignment_limits(getattr(args, "assignment_coverage", .60), getattr(args, "assignment_policy", "v1"))
     def progress(message):
         if not readonly and getattr(args, "report_progress", False):
             print("CGAT automatic ordinary: " + message, file=sys.stderr, flush=True)
@@ -107,7 +107,8 @@ def execute(root, catalog, index, tool, args, *, budget=None,
             return {"status": "calibration_incomplete", "decision": decision, "output_published": False}
     if pr.read_json(calibration_root / pilot.STATE)["identity"]["plan"] != plan:
         raise wa.ExperimentError("calibration plan/budget differs from controller admission")
-    adopted = units.adopt_calibration(calibration_root, catalog, calibration_query, index, tool, assignment_coverage=limits.assignment_coverage)
+    adopted = units.adopt_calibration(calibration_root, catalog, calibration_query, index, tool, assignment_coverage=limits.assignment_coverage,
+                                     assignment_policy=pilot.quality.assignment_policy_of(limits))
     if adopted["decision"].get("input_binding") != [{"path": calibration_query["path"], "sha256": calibration_query["sha256"]},
             {"path": index["path"], "sha256": index["sha256"]}, {"path": tool["path"], "sha256": tool["sha256"]}]:
         raise wa.ExperimentError("calibration source binding changed")
@@ -209,7 +210,8 @@ def execute(root, catalog, index, tool, args, *, budget=None,
             state["completed_units"].append({"ordinal": unit["ordinal"], "default": True}); save(); continue
         review = units.review_plan(result["source"]["profile"], work["ordinary_records"],
             previously_reviewed=list(state["reviews"]), max_records=budget.review_records,
-            max_base_fraction=budget.review_fraction, assignment_coverage=limits.assignment_coverage)
+            max_base_fraction=budget.review_fraction, assignment_coverage=limits.assignment_coverage,
+            assignment_policy=pilot.quality.assignment_policy_of(limits))
         budget_stop = ("cumulative_review_count_or_bases_exceeded"
                        if review["action"] == "stop_filtered_continuation" else None)
         # Never add a native baseline block to filtered blocks for one query.

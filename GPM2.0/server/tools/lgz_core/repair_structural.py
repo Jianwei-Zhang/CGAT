@@ -513,6 +513,9 @@ def build_correction_candidates(
                 if key not in eligibility:
                     probe = dict(chr=chrom, source_dataset=key[1], source_contig=key[2])
                     rejected = assignment_policy.check(probe, "guide", preliminary=True)
+                    # donor_locus_policy_v2 returns a *deferred* decision for a
+                    # mixed/split-arm contig: this contig-level cache neither
+                    # allows nor rejects it; the final interval-level check does.
                     eligibility[key] = None if rejected else probe.get("assignment_decision", {}).get("tier", 0)
                 if eligibility[key] is not None:
                     legal_by_chr[chrom].append(row)

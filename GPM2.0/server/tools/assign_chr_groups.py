@@ -506,6 +506,35 @@ def write_generated_command_script(path, command_paths, chr_name):
 
 
 work_root = Path(os.environ["GPM_FAST_WORK_ROOT"])
+
+
+def pinned_assignment_policy(root):
+    """The workspace's frozen ``chr_assignment_policy`` (None for legacy/unpinned workspaces)."""
+    path = workspace_join(root, "metadata", "prepare_options.tsv")
+    if not path.is_file():
+        return None
+    values = [row.get("value") for row in read_tsv_rows(path) if row.get("key") == "chr_assignment_policy"]
+    if not values:
+        return None
+    if len(values) != 1 or values[0] not in ("v1", "v2"):
+        fail(f"invalid pinned chr_assignment_policy in {path}: {values}")
+    return values[0]
+
+
+def resolve_assignment_policy(argv, root):
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Materialize chromosome assignments.")
+    parser.add_argument("--policy", choices=("v1", "v2"), default=None,
+                        help="chr assignment policy (default: the workspace pin, else v1)")
+    cli = parser.parse_args(argv)
+    pinned = pinned_assignment_policy(root)
+    if cli.policy and pinned and cli.policy != pinned:
+        fail(f"--policy {cli.policy} conflicts with the pinned chr_assignment_policy={pinned}")
+    return cli.policy or pinned or "v1"
+
+
+assignment_policy = resolve_assignment_policy(sys.argv[1:], work_root)
 mapper_policy = project_policy(work_root)
 threads = os.environ["GPM_FAST_THREADS"]
 minimap_preset = os.environ["GPM_FAST_MINIMAP_PRESET"]
@@ -553,7 +582,7 @@ for row in datasets:
     }
 
 candidate_map = {}
-for dataset_name in dataset_order:
+for dataset_name in dataset_order if assignment_policy == "v1" else ():
     paf_path = runs_dir / f"{dataset_name}_vs_ref" / "result.paf"
     if not paf_path.exists():
         fail(f"missing ref alignment result: {paf_path}")
@@ -611,7 +640,7 @@ assignment_rows = []
 selected_by_chr_dataset = {
     chr_name: {} for chr_name in reference_chr_names
 }
-for dataset_name in dataset_order:
+for dataset_name in dataset_order if assignment_policy == "v1" else ():
     dataset_info = dataset_infos[dataset_name]
     ordered_records = dataset_info["ordered_records"]
     assert isinstance(ordered_records, list)
@@ -652,6 +681,40 @@ for dataset_name in dataset_order:
             )
             selected_by_chr_dataset.setdefault(chr_name, {}).setdefault(dataset_name, set()).add(seq_name)
 
+if assignment_policy == "v2":
+    # One arm-level locality profile per contig; the 9-column contract and the
+    # partition FASTAs both come from its group projection (Mount <= Group).
+    from lgz_core.reference_locality import build_reference_locality, receipt_scope
+
+    v2_pafs = {}
+    for dataset_name in dataset_order:
+        paf_path = runs_dir / f"{dataset_name}_vs_ref" / "result.paf"
+        if not paf_path.exists():
+            fail(f"missing ref alignment result: {paf_path}")
+        v2_pafs[dataset_name] = paf_path
+    reference_total = sum(len(sequence) for sequence in reference_by_name.values())
+    v2_order = [(dataset_name, seq_name) for dataset_name in dataset_order
+                for seq_name, _sequence in dataset_infos[dataset_name]["ordered_records"]]
+    try:
+        locality = build_reference_locality(
+            v2_pafs, {key: max(len(dataset_infos[key[0]]["records_by_name"][key[1]]), 1) for key in v2_order},
+            {name: len(sequence) for name, sequence in reference_records},
+            scopes={ds: receipt_scope(path.parent, reference_fasta, reference_total) for ds, path in v2_pafs.items()},
+        )
+    except ValueError as exc:
+        fail(f"chr_assignment_policy v2 cannot classify reference locality: {exc}")
+    assignment_rows = locality.group_rows(threshold, v2_order)
+    for row in assignment_rows:
+        selected_by_chr_dataset.setdefault(row["assigned_chr_name"], {}).setdefault(
+            row["dataset_name"], set()).add(row["seq_name"])
+    arm_fields = ["dataset_name", "seq_name", "locality_class", "arm_index", "target_chr", "strand",
+                  "q_start", "q_end", "support_bp", "role", "junctions_json"]
+    # Optional non-contract sidecar: old and Rust readers never open it.
+    with (metadata_dir / "chr_assignment_arms.tsv").open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
+        writer.writerow(arm_fields)
+        for row in locality.arm_rows(v2_order):
+            writer.writerow([row[field] for field in arm_fields])
 if skip_self:
     for chromosome, group in selected_by_chr_dataset.items():
         for dataset_name, members in group.items():

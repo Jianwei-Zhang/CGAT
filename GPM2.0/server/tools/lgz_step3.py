@@ -1481,6 +1481,7 @@ def run_step3(
         "stage": "step3",
         "source_authorization": authorization.fingerprint,
         **({"assignment_policy": authorization.assignment_policy.binding, "assignment_proof_inputs": authorization.assignment_policy.input_identity} if authorization.assignment_policy else {}),
+        **({"reference_locality": locality} if (locality := locality_identity(authorization.assignment_policy)) else {}),
         "engine_sha256": STEP3_PROTOCOL_SHA256,
         "q_version": "q2",
         **({'suppression_sha256':authorization.mask_sha256} if authorization.assignment_policy else {}),
@@ -1528,6 +1529,10 @@ def run_step3(
     candidates: list[dict[str, object]] = []
     evidence_rows: list[dict[str, object]] = []
     try:
+        if authorization.assignment_policy and authorization.assignment_policy.locality_active:
+            # Dtel/Step3 stays on the global telomere donor set; it re-persists
+            # the same frozen locality used for its interval-local authority.
+            (temporary / "reference_locality.json").write_bytes(authorization.assignment_policy.locality().payload)
         missing = []
         for chromosome in chromosome_order:
             for terminal in ("5prime", "3prime"):

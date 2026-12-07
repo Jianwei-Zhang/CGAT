@@ -420,7 +420,7 @@ def compose_completed(root, records, index, selections):
 
 
 def review_plan(profile, workload_records, *, previously_reviewed=(), max_records=32,
-                max_base_fraction=.05, assignment_coverage=.60):
+                max_base_fraction=.05, assignment_coverage=.60, assignment_policy="v1"):
     """Finite full-record review allowance over the ORIGINAL ordinary workload.
 
     This is a budget reservation plan, not a quality verdict or a runtime
@@ -437,7 +437,7 @@ def review_plan(profile, workload_records, *, previously_reviewed=(), max_record
         raise ValueError("review ledger must name unique original ordinary records")
     if any(q not in lengths or r["length"] != lengths[q] for q, r in profile.items()):
         raise wa.ExperimentError("review profile differs from original workload")
-    limits = pilot.quality.assignment_limits(assignment_coverage)
+    limits = pilot.quality.assignment_limits(assignment_coverage, assignment_policy)
     if not profile or not pilot.quality.assess_loss(profile, profile, limits)["passed"]:
         raise wa.ExperimentError("complete native assignment evidence required")
     screened_rows = []
@@ -476,7 +476,7 @@ def review_plan(profile, workload_records, *, previously_reviewed=(), max_record
             "native_baseline_compared": False, "whole_workload_quality_approved": False}
 
 
-def adopt_calibration(root, catalog, query, index, tool, *, assignment_coverage=.60):
+def adopt_calibration(root, catalog, query, index, tool, *, assignment_coverage=.60, assignment_policy="v1"):
     """Revalidate a completed calibration and KEEP its full default pilot data.
 
     The chosen filter applies to future records only. Both policies were already
@@ -487,7 +487,7 @@ def adopt_calibration(root, catalog, query, index, tool, *, assignment_coverage=
     catalog.require_unchanged()
     state = pr.read_json(Path(root) / pilot.STATE)
     identity = state["identity"]
-    limits = pilot.quality.assignment_limits(assignment_coverage)
+    limits = pilot.quality.assignment_limits(assignment_coverage, assignment_policy)
     if identity.get("assignment_coverage", .60) != limits.assignment_coverage:
         raise wa.ExperimentError("completed calibration assignment threshold differs from current project")
     records = catalog.ordinary_lengths()
@@ -497,7 +497,8 @@ def adopt_calibration(root, catalog, query, index, tool, *, assignment_coverage=
     selected = query["identity"]["records"]
     if any(r["name"] not in full or (r["length"], r["sha256"]) != (full[r["name"]].length, full[r["name"]].sha256) for r in selected):
         raise wa.ExperimentError("pilot record content is not from this workload")
-    args = argparse.Namespace(threads=identity["threads"], memory_gib=identity["memory_gib"], minimap_batch=identity["batch"], assignment_coverage=limits.assignment_coverage)
+    args = argparse.Namespace(threads=identity["threads"], memory_gib=identity["memory_gib"], minimap_batch=identity["batch"], assignment_coverage=limits.assignment_coverage,
+                              **({"assignment_policy": assignment_policy} if assignment_policy != "v1" else {}))
     decision = pilot.execute(root, plan, query, index, tool, args, readonly=True)
     names = [r["name"] for r in plan["pilot_records"]]
     if [r["name"] for r in selected] != names or decision["status"] != "complete":

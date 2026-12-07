@@ -23,8 +23,14 @@ class AssignmentProjectionTests(unittest.TestCase):
         source=Path(__file__).resolve().parents[2]/"server/tools/assign_chr_groups.py"
         tree=ast.parse(source.read_text())
         helpers=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in ("merged_interval_coverage","weighted_median_of_positions")]
+        def over_datasets(node):
+            # v1 loops iterate the datasets directly; a pinned v2 run skips them.
+            it = node.iter
+            if isinstance(it, ast.IfExp):
+                it = it.body
+            return isinstance(it, ast.Name) and it.id == "dataset_order"
         loops=[n for n in tree.body if isinstance(n,ast.For) and isinstance(n.target,ast.Name)
-               and n.target.id=="dataset_name" and isinstance(n.iter,ast.Name) and n.iter.id=="dataset_order"]
+               and n.target.id=="dataset_name" and over_datasets(n)]
         if len(helpers)!=2 or len(loops)<2:raise AssertionError("Server assignment structure changed; review projection")
         cls.code=compile(ast.Module(body=helpers+loops[:2],type_ignores=[]),str(source),"exec")
 
@@ -33,6 +39,7 @@ class AssignmentProjectionTests(unittest.TestCase):
             root=Path(d);run=root/"d_vs_ref";run.mkdir();path=run/"result.paf";path.write_text(text)
             records=[("q","A"*qlen)]
             env={"runs_dir":root,"dataset_order":["d"],"reference_chr_names":["a","b"],"threshold":60.0,
+                 "assignment_policy":"v1",
                  "dataset_infos":{"d":{"records_by_name":dict(records),"ordered_records":records}},
                  "candidate_map":{},"assignment_rows":[],"selected_by_chr_dataset":{"a":{},"b":{}},
                  "fail":lambda message: self.fail(message)}

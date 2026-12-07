@@ -16,8 +16,10 @@ from .source_intervals import SourceAuthorization, attach_authorizations
 from .structural_support import OverlapSupport, ReferenceSupport, POLICY as SOURCE_SUPPORT_POLICY
 from .refill_batch import RefillBatchAlignment
 from .stage_cache import materialize_chromosome_alignment, plan_chromosome_alignment
+from .donor_assignment_policy import LOCALITY_NAME
+from .stage_io import locality_identity
 from .repair_mummer import (
-    collect_mummer, mummer_evidence,
+    build_donor_scope, collect_mummer, mummer_evidence,
     lgz_mummer_parameters,
 )
 from .repair_runtime import (
@@ -834,6 +836,7 @@ def run_step2(
         **({"dovetail_competition": DOVETAIL_COMPETITION} if authorization.assignment_policy else {}),
         **({"stage0_mask_sha256": stage0_mask} if stage0_mask is not None else {}),
         **({"assignment_policy": authorization.assignment_policy.binding, "assignment_proof_inputs": authorization.assignment_policy.input_identity} if authorization.assignment_policy else {}),
+        **({"reference_locality": locality} if (locality := locality_identity(authorization.assignment_policy)) else {}),
         "q_version": "q1",
         "q_source_sha256": q_input_sha256,
         "q_segments_sha256": json_hash(input_q_rows),
@@ -927,6 +930,13 @@ def run_step2(
             needed = fence_resolution_partitions(structural, clipped)
             return needed
 
+        policy = authorization.assignment_policy
+        if policy is not None and policy.locality_active:
+            (temporary / LOCALITY_NAME).write_bytes(policy.locality().payload)
+        donor_scope = build_donor_scope(policy, donor_members, chromosome_order, input_paths)
+        if donor_scope is not None:
+            atomic_write_json(temporary / "donor_pools.json", {**donor_scope.identity(), "pools": {
+                chrom: sorted(pool) for chrom, pool in sorted(donor_scope.pools.items())}})
         alignments, mummer_identities, mummer_tasks = collect_mummer(
             server_dir,
             temporary,
@@ -944,6 +954,7 @@ def run_step2(
             resolution_context=fingerprint if authorization.fences else None,
             mummer_scope=mummer_scope,
             execution_profile=execution_profile,
+            donor_scope=donor_scope,
         )
         gaps = [gap for chromosome in chromosome_order for gap in gap_objects(chromosome, "q1", input_records[chromosome])]
         correction_candidates = build_structural_pool(gaps, alignments, members_by_record, repair_mode,

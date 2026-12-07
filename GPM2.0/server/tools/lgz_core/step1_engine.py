@@ -22,8 +22,10 @@ from .repair_common import *
 from .source_store import IndexedSourceCatalog, LazyDonorRecords
 from .source_intervals import SourceAuthorization, attach_authorizations
 from .structural_support import OverlapSupport, ReferenceSupport, POLICY as SOURCE_SUPPORT_POLICY
+from .donor_assignment_policy import LOCALITY_NAME
+from .stage_io import locality_identity
 from .repair_mummer import (
-    collect_mummer, mummer_evidence, resolver_execution,
+    build_donor_scope, collect_mummer, mummer_evidence, resolver_execution,
     lgz_mummer_parameters,
 )
 from .repair_runtime import (
@@ -714,6 +716,7 @@ def run_step1(
         "applied_candidate_backlink_version": STEP1_BACKLINK_VERSION,
         **({"dovetail_competition": DOVETAIL_COMPETITION} if precedence == STAGE0_BEFORE_MUMMER else {}),
         **({"stage0_dovetail": precedence, "assignment_policy": authorization.assignment_policy.binding, "assignment_proof_inputs": authorization.assignment_policy.input_identity} if authorization.assignment_policy else {}),
+        **({"reference_locality": locality} if (locality := locality_identity(authorization.assignment_policy)) else {}),
         "q_version": "q0",
         "q_source_sha256": q_input_sha256,
         "q_segments_sha256": json_hash(input_q_rows),
@@ -782,6 +785,8 @@ def run_step1(
         if authorization.assignment_policy:
             (temporary / "assignment_snapshot.json").write_bytes(authorization.assignment_policy.payload)
             authorization.load_suppression([])  # start from pristine Q0 even if the caller reused its context
+            if authorization.assignment_policy.locality_active:
+                (temporary / LOCALITY_NAME).write_bytes(authorization.assignment_policy.locality().payload)
 
         frozen_records = input_records
         original_gaps = [g for chrom in chromosome_order for g in gap_objects(chrom, "q0", input_records[chrom])]
@@ -835,6 +840,10 @@ def run_step1(
                 fence_resolution_partitions(patches, clipped, needed)
             return needed
 
+        donor_scope = build_donor_scope(authorization.assignment_policy, donor_members, chromosome_order, input_paths)
+        if donor_scope is not None:
+            atomic_write_json(temporary / "donor_pools.json", {**donor_scope.identity(), "pools": {
+                chrom: sorted(pool) for chrom, pool in sorted(donor_scope.pools.items())}})
         alignments, mummer_identities, mummer_tasks = collect_mummer(
             server_dir,
             temporary,
@@ -854,6 +863,7 @@ def run_step1(
             q0_cuts={c: [[a, b] for a, b, _ in intervals] for c, intervals in cuts.by_chr.items()},
             mummer_scope=mummer_scope,
             execution_profile=execution_profile,
+            donor_scope=donor_scope,
         )
         candidates, rejections = build_step1_candidates(gaps, alignments, members_by_record, donor_records,
                                                         use_index=execution_profile == "optimized")

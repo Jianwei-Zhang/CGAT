@@ -41,16 +41,91 @@ class Limits:
     maximum_anchor_spread_fraction: float = 0.20
 
 
-def assignment_limits(coverage=0.60):
+@dataclass(frozen=True)
+class LocalityLimits(Limits):
+    """Limits of a workspace pinned to ``chr_assignment_policy=v2`` (arm-level group projection)."""
+    assignment_policy: str = "v2"
+
+
+ASSIGNMENT_POLICIES = ("v1", "v2")
+
+
+def assignment_limits(coverage=0.60, policy="v1"):
     """Use the prepared downstream assignment threshold, not a fixed default."""
     if type(coverage) not in (int, float) or not math.isfinite(coverage) or not 0 <= coverage <= 1:
         raise ValueError("assignment coverage must be a finite fraction from 0 to 1")
-    return Limits(assignment_coverage=coverage)
+    if policy not in ASSIGNMENT_POLICIES:
+        raise ValueError("chr assignment policy must be v1 or v2")
+    # v1 keeps the historical Limits object (and every serialized limits dict).
+    return Limits(assignment_coverage=coverage) if policy == "v1" else LocalityLimits(assignment_coverage=coverage)
+
+
+def assignment_policy_of(limits):
+    return getattr(limits, "assignment_policy", "v1")
 
 
 def assignment_identity(limits):
     # Legacy completed default-60% work retains its exact scientific identity.
-    return {} if limits.assignment_coverage == 0.60 else {"assignment_coverage": limits.assignment_coverage}
+    identity = {} if limits.assignment_coverage == 0.60 else {"assignment_coverage": limits.assignment_coverage}
+    if assignment_policy_of(limits) == "v2":
+        identity["chr_assignment_policy"] = "v2"
+    return identity
+
+
+def prepared_assignment_policy(root):
+    """The workspace's pinned ``chr_assignment_policy`` (legacy/unpinned => v1)."""
+    path = workspace_path(root, "metadata", "prepare_options.tsv")
+    if not path.exists() and not path.is_symlink():
+        return "v1"
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024**2:
+        raise ValueError("invalid prepared assignment settings: prepare_options.tsv")
+    with path.open(newline="", encoding="utf-8") as stream:
+        values = [r.get("value") for r in csv.DictReader(stream, delimiter="\t") if r.get("key") == "chr_assignment_policy"]
+    if not values:
+        return "v1"
+    if len(values) != 1 or values[0] not in ASSIGNMENT_POLICIES:
+        raise ValueError("invalid pinned chr_assignment_policy; expected v1 or v2")
+    return values[0]
+
+
+def _locality_kernel():
+    """The Server's shared arm-level kernel (only needed by policy v2)."""
+    try:
+        from ..lgz_core import reference_locality  # imported as server.tools.long_cigar_recovery
+        return reference_locality
+    except (ImportError, ValueError):
+        pass
+    import sys
+    here = Path(__file__).resolve()
+    candidates = [here.parent.parent, here.parents[2] / "server" / "tools"]
+    tools = next((p for p in candidates if (p / "lgz_core" / "reference_locality.py").is_file()), None)
+    if tools is None:
+        raise ValueError("chr_assignment_policy v2 requires the Server lgz_core reference locality kernel")
+    if str(tools) not in sys.path:
+        sys.path.append(str(tools))
+    from lgz_core import reference_locality
+    return reference_locality
+
+
+def locality_assignments(path, records, *, multipart=False):
+    """Per-query v2 group evidence from the SAME kernel as ``assign_chr_groups --policy v2``."""
+    kernel = _locality_kernel()
+    lengths = record_lengths(records)
+    locality = kernel.build_reference_locality(
+        {"q": path}, {("q", name): n for name, n in lengths.items()}, None,
+        scopes={"q": kernel._scope("screening", "asm10", 50, 2 if multipart else 1, None)})
+    return {name: {t: {"covered": s["support_bp"], "orientation": s["orientation"], "anchor_start": s["anchor_start"],
+                       "eligible": s["eligible"], "mount": s["mount"]}
+                   for t, s in sorted(locality.profiles["q", name]["summary"].items())}
+            for name in lengths}
+
+
+def select_locality_assignments(evidence, length, coverage):
+    """v2 group rule, identical to ``reference_locality.group_targets`` (threshold in percent)."""
+    threshold = round(coverage * 100, 9)
+    return {t: {"orientation": s["orientation"], "anchor_start": s["anchor_start"], "covered": s["covered"]}
+            for t, s in evidence.items()
+            if s["mount"] or (s["eligible"] and (s["covered"] * 100.0) / max(length, 1) >= threshold)}
 
 
 def prepared_assignment_coverage(root):
@@ -167,12 +242,24 @@ def _profile_rows(path, lengths):
         yield f[0], f[5], f[4], start, end, block, anchor, qualified
 
 
-def coverage_profile(path, records):
+def coverage_profile(path, records, policy="v1"):
     """Exact full-source metrics, spilling large PAF audits to temporary disk.
 
     The 64-MiB threshold selects the storage strategy, not output admission.
     Finite pilot/review mapping budgets remain enforced by their own callers.
+    ``policy="v2"`` additionally attaches the arm-level group evidence that a
+    ``chr_assignment_policy=v2`` workspace's consumer projection reads.
     """
+    if policy not in ASSIGNMENT_POLICIES:
+        raise ValueError("chr assignment policy must be v1 or v2")
+    profile = _coverage_profile(path, records)
+    if policy == "v2":
+        for name, evidence in locality_assignments(path, records).items():
+            profile[name]["locality_assignments"] = evidence
+    return profile
+
+
+def _coverage_profile(path, records):
     lengths = record_lengths(records)
     if path.stat().st_size > IN_MEMORY_PROFILE_BYTES:
         return _coverage_profile_disk(path, lengths)
@@ -300,6 +387,11 @@ def weighted_anchor_span(values):
 
 def consumer_assignments(row, limits):
     """Projection of current assign_chr_groups.py, including multiple targets."""
+    if assignment_policy_of(limits) == "v2":
+        evidence = row.get("locality_assignments")
+        if not isinstance(evidence, dict):
+            raise ValueError("invalid downstream assignment evidence: chr_assignment_policy v2 requires locality evidence")
+        return select_locality_assignments(evidence, row["length"], limits.assignment_coverage)
     result = {}
     for target, candidate in row["assignment_candidates"].items():
         covered, weights = candidate["covered"], candidate["strand_weights"]
