@@ -61,7 +61,7 @@ def plan(rows, rules):
     return ends, targets, counts, top[0] if len(top) == 1 else None
 
 
-def _read_fai_window(stream, offset: int, length: int, linebases: int, linewidth: int, start: int, count: int) -> str:
+def _read_fai_window(stream, offset: int, length: int, linebases: int, linewidth: int, start: int, count: int, fasta_size: int) -> str:
     """Seek directly into an indexed FASTA and read `count` sequence bases starting at `start`."""
     if count <= 0 or start >= length:
         return ""
@@ -69,47 +69,71 @@ def _read_fai_window(stream, offset: int, length: int, linebases: int, linewidth
     byte_start = offset + (start // linebases) * linewidth + (start % linebases)
     end = start + count
     byte_end = offset + ((end - 1) // linebases) * linewidth + ((end - 1) % linebases) + 1
+    if byte_start < 0 or byte_end > fasta_size or byte_end < byte_start:
+        raise ValueError("FASTA index window out of bounds")
     stream.seek(byte_start)
     raw = stream.read(byte_end - byte_start)
-    return raw.decode("ascii").replace("\n", "").replace("\r", "")
+    if len(raw) != byte_end - byte_start:
+        raise ValueError("short read from indexed FASTA")
+    seq = raw.decode("ascii").replace("\n", "").replace("\r", "")
+    if len(seq) != count or ">" in seq or any(ch.isspace() for ch in seq):
+        raise ValueError("indexed FASTA window geometry mismatch")
+    return seq
+
+
+def _scan_ends_fai(fasta_path: Path, fai_path: Path, ends, rules, width: int):
+    fasta_size = fasta_path.stat().st_size
+    signals, seen = {}, set()
+    with fai_path.open("r", encoding="utf-8") as index, fasta_path.open("rb") as stream:
+        for row in index:
+            row = row.strip()
+            if not row:
+                continue
+            parts = row.split("\t")
+            if len(parts) < 5:
+                raise ValueError(f"Malformed FASTA index: {fai_path}")
+            chrom = parts[0]
+            if not chrom or chrom in seen:
+                raise ValueError(f"Duplicate or empty FASTA index chromosome: {chrom}")
+            length, offset, linebases, linewidth = map(int, parts[1:5])
+            if length <= 0 or offset < 0 or linebases <= 0:
+                raise ValueError(f"Invalid FASTA index geometry: {chrom}")
+            eol = linewidth - linebases
+            if eol not in (1, 2) and not (eol == 0 and length <= linebases):
+                raise ValueError(f"Invalid FASTA index line width: {chrom}")
+            last_byte = offset + ((length - 1) // linebases) * linewidth + ((length - 1) % linebases) + 1
+            if last_byte > fasta_size:
+                raise ValueError(f"Stale or truncated FASTA index: {chrom}")
+            seen.add(chrom)
+            left = _read_fai_window(stream, offset, length, linebases, linewidth, 0, width, fasta_size)
+            tail_start = max(0, length - width)
+            right = _read_fai_window(
+                stream, offset, length, linebases, linewidth, tail_start, length - tail_start, fasta_size
+            )
+            for term, chunk in [("5prime", left), ("3prime", right)]:
+                sig = q3.terminal_signal(chunk, term, rules)
+                signals[f"{chrom}.{SIDES[term]}"] = {
+                    k: sig[k] for k in ("present", "max_telomere_bp", "max_repeat_count", "matched_rule_ids")
+                }
+                signals[f"{chrom}.{SIDES[term]}"]["chromosome_bp"] = length
+    if signals.keys() != ends.keys():
+        raise ValueError("FASTA index chromosomes and Q3 census differ")
+    return signals
 
 
 def scan_ends(fasta, ends, rules):
-    """Keep only the Q3 windows (not two whole assemblies); use .fai seek when available."""
+    """Keep only the Q3 windows (not two whole assemblies); use validated .fai seek when available."""
     fasta_path = Path(fasta)
     fai_path = Path(str(fasta_path) + ".fai")
     width = q3.END_SEARCH_WINDOW
-    signals, seen = {}, set()
 
     if fai_path.is_file() and fai_path.stat().st_size > 0:
-        with fai_path.open("r", encoding="utf-8") as index, fasta_path.open("rb") as stream:
-            for row in index:
-                row = row.strip()
-                if not row:
-                    continue
-                parts = row.split("\t")
-                if len(parts) < 5:
-                    raise ValueError(f"Malformed FASTA index: {fai_path}")
-                chrom = parts[0]
-                length, offset, linebases, linewidth = map(int, parts[1:5])
-                if chrom in seen:
-                    raise ValueError(f"Duplicate FASTA chromosome: {chrom}")
-                if length <= 0:
-                    raise ValueError(f"Empty FASTA chromosome: {chrom}")
-                seen.add(chrom)
-                left = _read_fai_window(stream, offset, length, linebases, linewidth, 0, width)
-                tail_start = max(0, length - width)
-                right = _read_fai_window(stream, offset, length, linebases, linewidth, tail_start, length - tail_start)
-                for term, chunk in [("5prime", left), ("3prime", right)]:
-                    sig = q3.terminal_signal(chunk, term, rules)
-                    signals[f"{chrom}.{SIDES[term]}"] = {
-                        k: sig[k] for k in ("present", "max_telomere_bp", "max_repeat_count", "matched_rule_ids")
-                    }
-                    signals[f"{chrom}.{SIDES[term]}"]["chromosome_bp"] = length
-        if signals.keys() != ends.keys():
-            raise ValueError(f"{fasta}: FASTA chromosomes and Q3 census differ")
-        return signals
+        try:
+            return _scan_ends_fai(fasta_path, fai_path, ends, rules, width)
+        except (OSError, ValueError, UnicodeDecodeError):
+            pass
 
+    signals, seen = {}, set()
     chrom = None
 
     def finish():

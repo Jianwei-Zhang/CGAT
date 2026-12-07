@@ -141,3 +141,24 @@ class TelSeekerAssembledSupportTests(Case):
         _, _, ev_bad = collect_evidence(native_bad, parent_bad, ["chr.R"])
         self.assertEqual(ev_bad["chr.R"]["reads"], [])
         self.assertEqual(_assembled_telomere_reads(None, "0" * 64), [])
+
+    def test_swapped_connection_linker_file_raises_mismatch(self):
+        native, parent = self._build_native(
+            "swapped_linker",
+            conn_supporting=["read_a"],
+        )
+        round_linker = (
+            native
+            / "part2.chr.end.job"
+            / "chr.R"
+            / "extension"
+            / "attempts"
+            / "0"
+            / "2"
+            / "telomere"
+            / "connection_check"
+            / "round2.linker.fa"
+        )
+        round_linker.write_bytes(b">linker\n" + b"A" * 200 + b"\n")
+        with self.assertRaisesRegex(ValueError, "TelSeeker linker mismatch"):
+            collect_evidence(native, parent, ["chr.R"])

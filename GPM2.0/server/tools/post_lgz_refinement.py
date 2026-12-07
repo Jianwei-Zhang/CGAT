@@ -218,7 +218,8 @@ def validate_completion(root, run_id):
         request = load_request(root, run_id)
         receipt = json_file(layout.path(f".runtime/refinement/completions/{run_id}.json"))
         if (receipt.get("schema") != "cgat.refinement-invocation" or receipt.get("schema_version") != 1
-                or receipt.get("run_id") != run_id or receipt.get("exit_code") != 0):
+                or receipt.get("run_id") != run_id or receipt.get("exit_code") != 0
+                or receipt.get("request_sha256") != fingerprint(request)):
             return False, "refinement completion does not bind this successful invocation"
         batch_file = layout.path(f".runtime/refinement/batches/{receipt['batch_id']}.json")
         batch = json_file(batch_file)
@@ -230,10 +231,23 @@ def validate_completion(root, run_id):
         if not report_html.is_file() or report_html.stat().st_size <= 0:
             return False, "refinement overview report is missing or empty"
         check_aliases(batch.get("read_aliases", {}))
+        if batch["status"] == "no_remaining_gaps":
+            baseline_fasta = layout.path(
+                f"05_final/{layout.result_prefix}.lgz.fa"
+                if layout.result_prefix
+                else "05_final/00_lgz/assembly.fa"
+            )
+            if not _fasta_nonempty(baseline_fasta):
+                return False, "LGZ baseline output is missing or empty for no-gap completion"
         for tool, row in batch["tools"].items():
             if batch["status"] == "no_remaining_gaps" and row["status"] == "no_remaining_gaps" and batch.get("gap_count") == 0:
                 continue
-            if row["status"] != "published" or not _fasta_nonempty(_published_fasta(layout, tool)):
+            if row["status"] != "published":
+                return False, "refinement final/report/App delivery is not committed for this invocation"
+            pub = current_publication(root, tool, verify=False)
+            if (not pub or pub.get("run_id") != row.get("run_id")
+                    or pub.get("transaction") != row.get("publication_transaction")
+                    or not _fasta_nonempty(_published_fasta(layout, tool))):
                 return False, "refinement final/report/App delivery is not committed for this invocation"
         return True, "refinement batch and all requested publications are complete"
     except (OSError, ValueError, KeyError, TypeError) as error:

@@ -134,6 +134,8 @@ class _Attempt:
     guardian_fd: int | None = None
     last_beat: float = 0
     cancel_at: float = 0
+    prep_id: str | None = None
+    attempt_key: tuple | None = None
 
     def close(self):
         for fd in (self.pidfd, self.guardian_fd):
@@ -147,7 +149,7 @@ class _Attempt:
         return False
 
     def signal_registered(self):
-        if self.pid is None:
+        if self.pid is None or self.pid <= 1 or self.pid == os.getpgrp():
             return
         if self.pidfd is not None:
             try:
@@ -158,14 +160,35 @@ class _Attempt:
             except OSError as e:
                 if e.errno not in (errno.EINVAL, errno.ENOSYS):
                     raise
-        # Linux < 6.9 or no pidfd: signal the foreground process group directly
-        # instead of scanning all of /proc under the broker lock.
-        try:
-            os.killpg(self.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            return
-        except OSError:
-            pass
+        # Exceptional old-kernel (< 6.9) or no-pidfd fallback: verify registered
+        # leader identity (pgid/sid + start_ticks, and pidfd liveness if held)
+        # before issuing any numeric signal so a reused PGID is never killed.
+        if LINUX:
+            if self.pidfd is not None:
+                try:
+                    _signal_fd(self.pidfd, 0)
+                except ProcessLookupError:
+                    return
+                except OSError as e:
+                    if e.errno not in (errno.EINVAL, errno.ENOSYS):
+                        raise
+            row = _stat(self.pid)
+            if not row or row[2:4] != (self.pid, self.pid):
+                return
+            if self.ticks is not None and row[-1] != self.ticks:
+                return
+            if self.pidfd is not None:
+                try:
+                    _signal_fd(self.pidfd, signal.SIGKILL)
+                except ProcessLookupError:
+                    return
+                except OSError as e:
+                    if e.errno not in (errno.EINVAL, errno.ENOSYS):
+                        raise
+            # Re-verify leader identity immediately before signaling the group.
+            row2 = _stat(self.pid)
+            if not row2 or row2[2:4] != (self.pid, self.pid) or (self.ticks is not None and row2[-1] != self.ticks):
+                return
         try:
             os.killpg(self.pid, signal.SIGKILL)
         except ProcessLookupError:
@@ -618,11 +641,15 @@ class _Server:
                 if msg.get('op') == 'finished':
                     # Once accepted, the guardian waits for our durable reply
                     # instead of polling status. This is not a lease refund.
-                    lease = _label(msg.get('lease_id'))
                     _finish_fields(msg)
                     with self.owner._live_lock:
-                        a = self.owner._attempts.get(lease)
-                        if a and a.guarded and a.peer == peer and _gone(a.pid):
+                        lease = None
+                        if msg.get('lease_id') is not None:
+                            lease = _label(msg['lease_id'])
+                        elif msg.get('prep_id') is not None:
+                            lease = self.owner._prep_leases.get(_label(msg['prep_id']))
+                        a = self.owner._attempts.get(lease) if lease is not None else None
+                        if a and a.guarded and a.peer == peer and (a.pid is None or _gone(a.pid)):
                             self.finishing[sock] = lease
                 state[2] = (time.monotonic(), msg, peer, end)
         except (OSError, TypeError, ValueError, IndexError, RecursionError):
@@ -709,7 +736,9 @@ class ResourceBroker:
         self._selector_tick = time.monotonic()
         self._prep = None
         self._attempts = {}
+        self._prep_leases = {}
         self._ended = set()
+        self._ended_preps = set()
         self._draining = False
         self._journal_error = None
         self._stop = threading.Event()
@@ -762,7 +791,11 @@ class ResourceBroker:
         self._log('finished', lease_id=key, exit_status=status, observed_peak_bytes=peak)
         self.ledger.finished(key, status=status, observed_peak_bytes=peak)
         with self._live_lock:
-            self._attempts.pop(key).close()
+            attempt = self._attempts.pop(key)
+            if attempt.prep_id is not None:
+                self._prep_leases.pop(attempt.prep_id, None)
+                self._ended_preps.add(attempt.prep_id)
+            attempt.close()
         self._ended.add(key)
 
     def _monitor(self):
@@ -801,7 +834,7 @@ class ResourceBroker:
                     if a.cancelled and a.pid:
                         if not a.cancel_at:
                             a.cancel_at = now
-                        if _gone(a.pid) and not a.guarded:
+                        if _gone(a.pid) and (not a.guarded or lost):
                             if not self._journal_error:
                                 self._finish(key, 'cancelled')
                         elif not a.guarded or lost or stalled or now - a.cancel_at >= .4:
@@ -893,8 +926,13 @@ class ResourceBroker:
                 self._log('started', lease_id=key, pid=a.pid, start_ticks=a.ticks)
             with self._live_lock:
                 a.last_beat = time.monotonic()
+                a.attempt_key = req.key
                 self._attempts[key] = a
                 if a.guarded:
+                    prep_ticket = msg.get('prep_id')
+                    if isinstance(prep_ticket, str) and prep_ticket:
+                        a.prep_id = prep_ticket
+                        self._prep_leases[prep_ticket] = key
                     self._prep = None  # now fully charged; next preparation may proceed
             return dict(status='grant', expires_mono=deadline, **asdict(value))
         finally:
@@ -940,21 +978,56 @@ class ResourceBroker:
                     self._attempts[key].cancelled = True
                 self._log(op, scope=scope, count=len(keys))
                 return dict(status='ok', cancelled=len(keys))
-            key = _label(msg['lease_id'])
             if op == 'finished':
                 status, peak = _finish_fields(msg)
-                if key in self._ended:
-                    return {'status': 'ok'}
+                if msg.get('lease_id') is not None:
+                    key = _label(msg['lease_id'])
+                    if key in self._ended:
+                        return {'status': 'ok'}
+                    a = self._attempts[key]
+                    if a.peer != peer:
+                        raise ValueError('lease owner changed')
+                elif msg.get('prep_id') is not None:
+                    prep_id = _label(msg['prep_id'])
+                    if prep_id in self._ended_preps:
+                        return {'status': 'ok'}
+                    key = self._prep_leases.get(prep_id)
+                    if key is None:
+                        if self._prep and self._prep.ticket == prep_id:
+                            if peer != self._prep.owner.peer:
+                                raise ValueError('wrong preparer')
+                            self.ledger._withdraw(self._prep.request)
+                            self._prep = None
+                            self._ended_preps.add(prep_id)
+                            return {'status': 'ok'}
+                        raise KeyError(prep_id)
+                    a = self._attempts[key]
+                    if a.peer != peer:
+                        raise ValueError('lease owner changed')
+                    pid, ticks = self._identity(msg)
+                    if a.pid != pid or (ticks is not None and a.ticks is not None and ticks != a.ticks):
+                        raise ValueError('prepared lease identity mismatch')
+                    if a.attempt_key is not None:
+                        for idx, field in enumerate(('scope', 'attempt', 'stage')):
+                            if field in msg and msg[field] != a.attempt_key[idx]:
+                                raise ValueError('prepared lease request mismatch')
+                else:
+                    raise ValueError('missing lease_id or prep_id')
+                if a.pid is not None and not _gone(a.pid):
+                    return {'status': 'denied', 'reason': 'exit_unverified'}
+                self._finish(key, status, peak)
+                return {'status': 'ok'}
+            key = _label(msg['lease_id'])
             a = self._attempts[key]
             if a.peer != peer:
                 raise ValueError('lease owner changed')
             if op == 'started':
                 identity = self._identity(msg)
                 guarded = msg.get('guarded', False)
-                if type(guarded) is not bool or guarded != a.guarded:
-                    raise ValueError('supervision mode changed')
+                if type(guarded) is not bool:
+                    raise ValueError('invalid supervision mode')
                 if a.pid is None:
-                    self._bind(a, msg, False)
+                    self._bind(a, msg, guarded)
                     self.ledger.started(key, pid=a.pid, pgid=a.pid, start_ticks=a.ticks)
                     # Exposed grant: keep the pinned group even if this write fails.
                     try:
@@ -963,15 +1036,14 @@ class ResourceBroker:
                         a.cancelled = True
                         raise
                     a.cancelled |= time.monotonic() >= a.deadline
-                elif identity[0] != a.pid or (identity[1] is not None and identity[1] != a.ticks):
-                    raise ValueError('lease identity changed')
+                else:
+                    if guarded != a.guarded:
+                        raise ValueError('supervision mode changed')
+                    if identity[0] != a.pid or (identity[1] is not None and identity[1] != a.ticks):
+                        raise ValueError('lease identity changed')
                 if a.cancelled or self._draining:
                     a.cancelled = True
                     return {'status': 'denied', 'reason': 'cancelled'}
-            elif op == 'finished':
-                if a.pid is not None and not _gone(a.pid):
-                    return {'status': 'denied', 'reason': 'exit_unverified'}
-                self._finish(key, status, peak)
             else:
                 raise ValueError('unknown op')
             return {'status': 'ok'}

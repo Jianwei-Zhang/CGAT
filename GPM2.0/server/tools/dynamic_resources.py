@@ -290,9 +290,15 @@ class ResourceLedger:
             committed = sum(v.grant.peak_bytes for v in self._leases.values())
             # Gate pressure only on an actual kernel OOM/limit event increment
             # (never latch globally on transient page-cache `own` swings).
-            oom_increment = prev is not None and s.events > prev.events
+            # Hold the brake across identical cached observations; clear only on
+            # a fresh stable sample (newer timestamp without new events) or drain.
+            same_sample = (prev is not None and s.at == prev.at and s.events == prev.events and s.own == prev.own)
+            if same_sample:
+                self._pressure = bool(self._pressure and self._leases)
+            else:
+                oom_increment = prev is not None and s.events > prev.events
+                self._pressure = bool(oom_increment and self._leases)
             self._previous = s
-            self._pressure = bool(oom_increment and self._leases)
             self._source = source
             usable = max(0, min(room - committed, s.limit - committed) - margin)
             return (s.limit - margin, usable), ('pressure' if self._pressure else None)
@@ -379,6 +385,8 @@ class ResourceLedger:
             if observed_peak_bytes is not None:
                 _integer(observed_peak_bytes)
             self._leases.pop(lease_id, None)
+            if not self._leases:
+                self._pressure = False
 
     def cancel(self, scope):
         with self._lock:

@@ -450,9 +450,15 @@ def atomic(fd, name, data):
 
 
 def storage(workspace, scratch=None, *, proc=Path("/proc"), exclude=(), deadline=None, logical=False):
-    """Each result is one paired scan. Stay on the same filesystem via st_dev without fdinfo walks."""
+    """Each result is one paired scan. Stay on the same filesystem via st_dev and mountinfo roots."""
     deadline = time.monotonic() + 1.5 if deadline is None else deadline
     skip = {workspace / ".runtime/metrics", workspace / ".runtime/prepared", workspace / ".lib", *exclude}
+    mount_roots = set()
+    try:
+        for _, _, target, _, _, _ in mounts(proc):
+            mount_roots.add(target)
+    except (OSError, ValueError):
+        pass
     seen = set()
     entries = 0
     basis = "logical" if logical or not hasattr(os.stat_result, "st_blocks") else "allocated"
@@ -460,37 +466,44 @@ def storage(workspace, scratch=None, *, proc=Path("/proc"), exclude=(), deadline
     def scan(path):
         if path is None:
             return 0
-        root_dev = os.stat(path).st_dev
+        path = Path(path)
+        root_fd = os.open(path, DIR_FLAGS | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            root_dev = os.fstat(root_fd).st_dev
+            resolved_root = path.resolve()
 
-        def walk(fd, p, depth):
-            nonlocal entries
-            total = 0
-            if depth > 48:
-                raise ValueError("directory depth limit")
-            with os.scandir(fd) as files:
-                for item in files:
-                    entries += 1
-                    if entries > 200000 or time.monotonic() >= deadline:
-                        raise TimeoutError
-                    child = p / item.name
-                    if child in skip:
-                        continue
-                    st = item.stat(follow_symlinks=False)
-                    if st.st_dev != root_dev:
-                        continue
-                    if stat.S_ISDIR(st.st_mode):
-                        f = os.open(item.name, DIR_FLAGS | getattr(os, "O_NOFOLLOW", 0), dir_fd=fd)
-                        try:
-                            total += walk(f, child, depth + 1)
-                        finally:
-                            os.close(f)
-                    elif stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino) not in seen:
-                        seen.add((st.st_dev, st.st_ino))
-                        total += st.st_size if basis == "logical" else st.st_blocks * 512
-            return total
+            def walk(fd, p, depth):
+                nonlocal entries
+                total = 0
+                if depth > 48:
+                    raise ValueError("directory depth limit")
+                with os.scandir(fd) as files:
+                    for item in files:
+                        entries += 1
+                        if entries > 200000 or time.monotonic() >= deadline:
+                            raise TimeoutError
+                        child = p / item.name
+                        if child in skip or child in mount_roots:
+                            continue
+                        if resolved_root != path and (resolved_root / child.relative_to(path)) in mount_roots:
+                            continue
+                        st = item.stat(follow_symlinks=False)
+                        if st.st_dev != root_dev:
+                            continue
+                        if stat.S_ISDIR(st.st_mode):
+                            f = os.open(item.name, DIR_FLAGS | getattr(os, "O_NOFOLLOW", 0), dir_fd=fd)
+                            try:
+                                total += walk(f, child, depth + 1)
+                            finally:
+                                os.close(f)
+                        elif stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino) not in seen:
+                            seen.add((st.st_dev, st.st_ino))
+                            total += st.st_size if basis == "logical" else st.st_blocks * 512
+                return total
 
-        with directory(path) as fd:
-            return walk(fd, path, 0)
+            return walk(root_fd, path, 0)
+        finally:
+            os.close(root_fd)
 
     try:
         s = scan(scratch)
@@ -1334,7 +1347,7 @@ def journal(data):
 def _read_records(stream, digest, size_limit):
     total = 0
     records = []
-    seen = set()
+    seen = {}
     inv = None
     for line in iter(lambda: stream.readline(MAX_LINE + 1), b""):
         total += len(line)
@@ -1353,10 +1366,12 @@ def _read_records(stream, digest, size_limit):
         inv = r["inv"]
         seq = r["seq"]
         if seq in seen:
+            if seen[seq] != r:
+                raise ValueError("conflicting duplicate record")
             continue
         if records and (seq < records[-1]["seq"] or r["kind"] == "open" or records[-1]["kind"] == "close"):
             raise ValueError("journal order")
-        seen.add(seq)
+        seen[seq] = r
         records.append(r)
     if not records or records[0]["kind"] != "open":
         raise ValueError("no open record")
@@ -2815,16 +2830,51 @@ def validate_profile(profile):
 
 
 def detached_profile(layout, run):
-    """Load stage_resources.json in < 1 ms without re-hashing delivery archives or shard chains."""
+    """Load stage_resources.json in < 2 ms, bound to run & compact receipts (never hashes delivery .zip)."""
     try:
-        home = _metrics(layout.root)
+        _safe_run(run)
+        root = layout.root.resolve()
+        home = _metrics(root)
         envelope = _json(home / "stage_resources.json", 128 << 10)
         if not isinstance(envelope, dict) or envelope.get("schema") != SCHEMA:
             return None
-        profile = envelope.get("resource_profile")
-        if not isinstance(profile, dict) or profile.get("version") != 1:
+        selection = envelope.get("selection")
+        if not isinstance(selection, list) or not selection:
             return None
-        return profile
+        last = selection[-1]
+        if (
+            not isinstance(last, dict)
+            or not isinstance(last.get("inv"), str)
+            or not isinstance(last.get("run_id"), str)
+        ):
+            return None
+        seal = _json(_shard(home, last["inv"]) / "closed.json")
+        st = root.stat()
+        if not _same_workspace_id(seal.get("workspace"), [st.st_dev, st.st_ino]):
+            return None
+        proj = seal.get("projection")
+        if not isinstance(proj, dict) or proj.get("envelope_digest") != sha(encode(envelope)):
+            return None
+        raw_st = os.stat(home / "resource_timeline.jsonl", follow_symlinks=False)
+        if not _same_file_key(proj.get("raw_key"), _file_key(raw_st)):
+            return None
+        known_runs = {row.get("run_id") for row in selection if isinstance(row, dict)}
+        if seal.get("lgz_run"):
+            known_runs.add(seal["lgz_run"])
+        if run not in known_runs:
+            return None
+        cur_binding = _binding(root, last["run_id"], current=True)
+        if any(last.get(k) != v for k, v in cur_binding.items()):
+            return None
+        if run != last["run_id"] and any(
+            isinstance(row, dict) and row.get("run_id") == run for row in selection
+        ):
+            run_binding = _binding(root, run, current=False)
+            for row in selection:
+                if isinstance(row, dict) and row.get("run_id") == run:
+                    if any(row.get(k) != v for k, v in run_binding.items()):
+                        return None
+        return validate_profile(envelope.get("resource_profile"))
     except (OSError, ValueError, KeyError, TypeError):
         return None
 

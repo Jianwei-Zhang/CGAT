@@ -309,11 +309,15 @@ class ProfileTests(unittest.TestCase):
             receipt.write_bytes(before[1] + b" ")
             self.assertIsNone(optional_resource_profile(l, RUN, detached=True))
             receipt.write_bytes(before[1])
-            full = root / "07_delivery" / proof["files"]["full"]["file"]
-            data = full.read_bytes()
-            full.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+            # Tampered stage_resources.json envelope fails compact digest/shape verification,
+            # while detached_profile never re-hashes multi-GB delivery .zip archives.
+            sr_bytes = files[0].read_bytes()
+            tampered = json.loads(sr_bytes)
+            tampered["resource_profile"]["flags"].append("user@example")
+            files[0].write_bytes(json.dumps(tampered).encode())
             self.assertIsNone(optional_resource_profile(l, RUN, detached=True))
-            full.write_bytes(data)
+            files[0].write_bytes(sr_bytes)
+            self.assertIsNotNone(optional_resource_profile(l, RUN, detached=True))
             files[1].unlink()
             files[1].symlink_to(html)
             self.assertIsNone(optional_resource_profile(l, RUN, detached=True))

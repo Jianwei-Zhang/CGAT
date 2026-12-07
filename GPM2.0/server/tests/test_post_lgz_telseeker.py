@@ -106,3 +106,37 @@ class StandaloneTests(unittest.TestCase):
         self.assertEqual(files(source), files(core/'bin'))
         manifest=json.loads((core/'SOURCE.json').read_text())['files']
         self.assertEqual(files(source), {k[4:]:v for k,v in manifest.items() if k.startswith('bin/') and k.endswith('.py')})
+
+    def test_scan_ends_fai_valid_lf_crlf_and_malformed_fallback(self):
+        rules = telo.q3.load_locked_telomere_rules(self.root)
+        ends = {'chr1.L': ('chr1', '5prime'), 'chr1.R': ('chr1', '3prime')}
+        seq = 'CCCTAAA' * 6 + 'A' * 120 + 'TTTAGGG' * 6
+        linebases = 50
+        chunks = [seq[i:i + linebases] for i in range(0, len(seq), linebases)]
+
+        # 1. Valid multiline LF FASTA + exact .fai matches streaming identically
+        fa_lf = self.base / 'lf.fa'
+        header_lf = b'>chr1\n'
+        fa_lf.write_bytes(header_lf + b'\n'.join(c.encode() for c in chunks) + b'\n')
+        expected = telo.scan_ends(fa_lf, ends, rules)
+        self.assertTrue(expected['chr1.L']['present'])
+        self.assertTrue(expected['chr1.R']['present'])
+        fai_lf = Path(str(fa_lf) + '.fai')
+        fai_lf.write_text(f'chr1\t{len(seq)}\t{len(header_lf)}\t{linebases}\t{linebases + 1}\n')
+        self.assertEqual(telo.scan_ends(fa_lf, ends, rules), expected)
+
+        # 2. Valid multiline CRLF FASTA + exact .fai matches streaming identically
+        fa_crlf = self.base / 'crlf.fa'
+        header_crlf = b'>chr1\r\n'
+        fa_crlf.write_bytes(header_crlf + b'\r\n'.join(c.encode() for c in chunks) + b'\r\n')
+        fai_crlf = Path(str(fa_crlf) + '.fai')
+        fai_crlf.write_text(f'chr1\t{len(seq)}\t{len(header_crlf)}\t{linebases}\t{linebases + 2}\n')
+        self.assertEqual(telo.scan_ends(fa_crlf, ends, rules), expected)
+
+        # 3. Malformed .fai with offset=999999 falls back cleanly to streaming (never silent zeros)
+        fai_lf.write_text(f'chr1\t{len(seq)}\t999999\t{linebases}\t{linebases + 1}\n')
+        self.assertEqual(telo.scan_ends(fa_lf, ends, rules), expected)
+
+        # 4. Malformed .fai with linebases=0 falls back cleanly to streaming (never ZeroDivisionError)
+        fai_lf.write_text(f'chr1\t{len(seq)}\t{len(header_lf)}\t0\t1\n')
+        self.assertEqual(telo.scan_ends(fa_lf, ends, rules), expected)

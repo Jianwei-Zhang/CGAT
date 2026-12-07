@@ -145,6 +145,178 @@ class RefinementBatchTests(unittest.TestCase):
                 record.write_text(json.dumps(value))
                 self.assertIsNone(cache.find_completed(root, "tgsgapcloser", groups))
 
+    def test_degap_racon_stub_uses_stat_identity_without_keyerror_or_hashing(self):
+        import os
+        import refinement_degap as degap_mod
+        from refinement_recipes import make_invocation
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "workspace"
+            groups, genome, _ = fixture.workspace(root)
+            bindir = Path(directory) / "bin"
+            bindir.mkdir()
+            racon = bindir / "racon"
+            racon.write_text("#!/bin/sh\nexit 0\n")
+            racon.chmod(0o755)
+            out_dir = Path(directory) / "native_out"
+            out_dir.mkdir()
+            env_path = str(bindir) + os.pathsep + os.environ.get("PATH", "")
+            with mock.patch.dict(os.environ, {"PATH": env_path}):
+                inv = make_invocation("degap", genome, groups, out_dir, 4, project_root=root, jobs_dir=out_dir)
+                polisher = inv.recipe["bridge_polisher"]
+                self.assertEqual(Path(polisher["path"]).resolve(), racon.resolve())
+                self.assertNotIn("sha256", polisher)
+                self.assertEqual(polisher["size"], racon.stat().st_size)
+                self.assertEqual(polisher["mtime_ns"], racon.stat().st_mtime_ns)
+
+                # Verify refinement_degap consumes polisher without KeyError('sha256') and without hashing racon.
+                hashed_paths = []
+                real_digest = degap_mod.digest
+
+                def track_digest(path):
+                    hashed_paths.append(Path(path).resolve())
+                    return real_digest(path)
+
+                captured = {}
+
+                def fake_execute_native(root_arg, native_inv, recipe, paths, invocation, identities, verify_inputs, **kw):
+                    captured["recipe"] = recipe
+                    captured["identities"] = identities
+                    captured["input_hashes"] = kw["input_hashes"]
+                    raise RuntimeError("stop-after-binding")
+
+                runtime = {
+                    "lock_sha256": fingerprint(load_lock()),
+                    "tools": {},
+                    "dependencies": {},
+                }
+                with (
+                    mock.patch.object(degap_mod, "check_environment", return_value=None),
+                    mock.patch.object(degap_mod, "validate_runtime", return_value=runtime),
+                    mock.patch.object(degap_mod, "prepare_native_reads", return_value={"conversions": {}}),
+                    mock.patch.object(degap_mod, "unused_bridge_pool", return_value=None),
+                    mock.patch.object(degap_mod, "digest", side_effect=track_digest),
+                    mock.patch.object(degap_mod, "execute_native", side_effect=fake_execute_native),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "stop-after-binding"):
+                        degap_mod._stage_degap(root, groups, 4, run_id="a" * 32)
+                self.assertEqual(captured["recipe"]["bridge_polisher"], polisher)
+                self.assertIn(Path(polisher["path"]), captured["identities"])
+                self.assertNotIn(polisher["path"], captured["input_hashes"])
+                self.assertNotIn(racon.resolve(), hashed_paths)
+
+    def test_gap_validate_completion_and_report_only_republication(self):
+        import post_lgz_refinement as plr
+        from report_scenarios_fixture import workspace as scenario_workspace, RUN
+        from workspace_layout import WorkspaceLayout
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "job"
+            scenario_workspace(root, "success")
+            self.assertTrue(plr.validate_completion(root, RUN)[0])
+
+            # Deleting committed DEGAP publication pointer MUST fail validate_completion
+            pointer = root / ".runtime/refinement/publication/degap.json"
+            saved_pointer = pointer.read_bytes()
+            pointer.unlink()
+            self.assertFalse(plr.validate_completion(root, RUN)[0])
+            pointer.write_bytes(saved_pointer)
+            self.assertTrue(plr.validate_completion(root, RUN)[0])
+
+            # On a no-gap completion, missing LGZ baseline FASTA MUST fail validate_completion
+            layout = WorkspaceLayout.detect(root)
+            receipt = json.loads((root / ".runtime/refinement/completions" / f"{RUN}.json").read_text())
+            batch_path = root / ".runtime/refinement/batches" / f"{receipt['batch_id']}.json"
+            orig_batch = batch_path.read_bytes()
+            nogap = json.loads(orig_batch)
+            nogap["status"] = "no_remaining_gaps"
+            nogap["gap_count"] = 0
+            for row in nogap["tools"].values():
+                row["status"] = "no_remaining_gaps"
+            batch_path.write_text(json.dumps(nogap))
+            lgz_fa = layout.path(
+                f"05_final/{layout.result_prefix}.lgz.fa" if layout.result_prefix else "05_final/00_lgz/assembly.fa"
+            )
+            saved_lgz = lgz_fa.read_bytes()
+            lgz_fa.unlink()
+            self.assertFalse(plr.validate_completion(root, RUN)[0])
+            lgz_fa.write_bytes(saved_lgz)
+            self.assertTrue(plr.validate_completion(root, RUN)[0])
+            batch_path.write_bytes(orig_batch)
+
+            # In _publish_batch, report-only manifest change triggers republication instead of stale reuse
+            prev_pub = {
+                "run_id": "a" * 32,
+                "transaction": "b" * 32,
+                "areas": {"report": {"new": {"files": {"manifest.json": "1" * 64}}}},
+            }
+            pub_fa = layout.path(
+                f"05_final/{layout.result_prefix}.degap.fa" if layout.result_prefix else "05_final/01_degap/assembly.fa"
+            )
+            pub_fa.parent.mkdir(parents=True, exist_ok=True)
+            pub_fa.write_text(">chr1\nACGT\n")
+            base_batch = {
+                "batch_id": "c" * 32,
+                "status": "staged",
+                "exit_code": 0,
+                "tools": {"degap": {"status": "staged", "run_id": "a" * 32, "report": {"manifest_sha256": "1" * 64}}},
+            }
+            staged_res = {"degap": {"tool": "degap", "run_id": "a" * 32}}
+            lock = mock.MagicMock()
+            with (
+                mock.patch("refinement_commit.layout_and_lock", return_value=layout),
+                mock.patch("refinement_commit.current_publication", return_value=prev_pub),
+                mock.patch("refinement_commit.release_published_stages"),
+                mock.patch("refinement_delivery.build_delivery", return_value=str(root / "deliv")) as build_deliv,
+                mock.patch("refinement_commit.publish_result", return_value={"transaction": "d" * 32}) as pub_res,
+                mock.patch.object(batch, "render_overview", return_value={}),
+            ):
+                # Identical manifest reuses without rebuilding delivery
+                batch.publish_batch(root, lock, {"batch": json.loads(json.dumps(base_batch)), "staged_results": staged_res})
+                build_deliv.assert_not_called()
+                pub_res.assert_not_called()
+
+                # Report-only manifest change forces republication
+                changed = json.loads(json.dumps(base_batch))
+                changed["tools"]["degap"]["report"]["manifest_sha256"] = "2" * 64
+                out = batch.publish_batch(root, lock, {"batch": changed, "staged_results": staged_res})
+                build_deliv.assert_called_once()
+                pub_res.assert_called_once()
+                self.assertEqual(out["batch"]["tools"]["degap"]["publication_transaction"], "d" * 32)
+
+    def test_report_final_story_accepts_legacy_and_stat_token_baseline_seal(self):
+        from report_final_story import final_versions
+        from report_scenarios_fixture import workspace as scenario_workspace
+        from run_orchestration import sha256_file
+        from workspace_layout import WorkspaceLayout
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "job"
+            scenario_workspace(root, "success")
+            layout = WorkspaceLayout.detect(root)
+            original = str(layout.path("metadata/grt_final_path.json"))
+            legacy_sha = sha256_file(layout.path("metadata/grt_final_path.json"))
+            new_seal = batch.baseline_seal(root)
+
+            # 1. Legacy SHA-256 string seal -> returns LGZ baseline version
+            v_legacy = final_versions(
+                layout, {}, {"tools": []}, {"status": "no_remaining_gaps", "baseline_inputs": {original: legacy_sha}}, [], "ok"
+            )
+            self.assertEqual([v["tool"] for v in v_legacy], ["lgz"])
+
+            # 2. New stat-token dict seal -> returns LGZ baseline version without hashing assembly.fa
+            v_stat = final_versions(
+                layout, {}, {"tools": []}, {"status": "no_remaining_gaps", "baseline_inputs": new_seal}, [], "ok"
+            )
+            self.assertEqual([v["tool"] for v in v_stat], ["lgz"])
+
+            # 3. Tampered stat-token size -> returns empty list
+            bad_seal = {original: {"size": new_seal[original]["size"] + 1, "mtime_ns": new_seal[original]["mtime_ns"]}}
+            v_bad = final_versions(
+                layout, {}, {"tools": []}, {"status": "no_remaining_gaps", "baseline_inputs": bad_seal}, [], "ok"
+            )
+            self.assertEqual(v_bad, [])
+
 
 if __name__ == "__main__":
     unittest.main()

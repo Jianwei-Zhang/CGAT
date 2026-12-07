@@ -314,10 +314,11 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
     native_invocation = replace(native_invocation, recipe={**native_invocation.recipe,
                                 "read_assessment_consumer_sha256": recipe["adapter_sources"]["refinement_short_island.py"]})
     if 'bridge_polisher' in native_invocation.recipe:
-        polisher=native_invocation.recipe['bridge_polisher']
-        dependencies[polisher['path']]=polisher['sha256']
-        identities[Path(polisher['path'])]=stat_key(Path(polisher['path']))
-        recipe['bridge_polisher']=polisher
+        polisher = native_invocation.recipe['bridge_polisher']
+        if 'sha256' in polisher:
+            dependencies[polisher['path']] = polisher['sha256']
+        identities[Path(polisher['path'])] = stat_key(Path(polisher['path']))
+        recipe['bridge_polisher'] = polisher
     if "minimap_filter" in native_invocation.recipe:
         recipe["minimap_filter"] = native_invocation.recipe["minimap_filter"]
     atomic_json(paths["01_inputs"] / "recipe.json", recipe)

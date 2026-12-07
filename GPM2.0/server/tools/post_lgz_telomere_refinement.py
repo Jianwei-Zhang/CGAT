@@ -15,13 +15,13 @@ from run_all_runner import WorkspaceLock, new_run_id
 from run_orchestration import sha256_file
 from run_resources import execution_threads
 from workspace_layout import WorkspaceLayout
-from telomere_batch import run, validate_read_binding
+from telomere_batch import run, validate_read_binding, check_telomere_publication_presence
 from telomere_catalog import current, catalog_rows
 from telomere_config import HOME, save, load_record, canonical_tool
 
 
 def validate_completion(root, run_id):
-    """< 5 ms completion check: receipt + current batch + ordered read binding + non-empty outputs."""
+    """< 5 ms completion check: receipt + current batch + ordered read binding + declared outputs."""
     try:
         layout = WorkspaceLayout.detect(root)
         req = load_record(layout, run_id)
@@ -47,24 +47,10 @@ def validate_completion(root, run_id):
         ):
             raise ValueError("not current batch")
         validate_read_binding(layout, req, p)
-        schema = p.get("schema")
-        if schema not in ("cgat.telomere-batch.v1", "cgat.telomere-batch.v2"):
-            raise ValueError("unsupported telomere batch schema")
-        report_dir = layout.path(p["report"])
-        if not report_dir.is_dir():
-            raise ValueError("missing telomere report directory")
+        check_telomere_publication_presence(layout, p)
         overview = layout.path("06_report/report.html")
         if not overview.is_file() or overview.stat().st_size <= 0:
             raise ValueError("missing telomere overview")
-        for tool, r in p["tools"].items():
-            if r["status"] == "published":
-                k = "tel-" + p["parent"]["parent_id"] + "-" + tool
-                assembly = layout.path("05_final/details/telomere/" + k + "/assembly.fa")
-                if not assembly.is_file() or assembly.stat().st_size <= 0:
-                    raise ValueError("missing published telomere assembly: " + k)
-                with assembly.open("rb") as handle:
-                    if handle.read(1) != b">":
-                        raise ValueError("malformed published telomere assembly: " + k)
         return True, "verified telomere batch"
     except (OSError, ValueError, TypeError, KeyError) as e:
         return False, str(e)

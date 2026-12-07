@@ -176,6 +176,74 @@ def validate_read_binding(layout, request, proof):
         raise ValueError("ordered typed telomere reads differ from publication")
 
 
+def check_telomere_publication_presence(layout, state):
+    """O(1) presence/non-empty check for receipt-declared telomere deliverables (zero tree hashing)."""
+    schema = state.get("schema")
+    if schema not in ("cgat.telomere-batch.v1", "cgat.telomere-batch.v2"):
+        raise ValueError("unsupported telomere batch schema")
+    report_rel = state.get("report")
+    if not isinstance(report_rel, str) or not report_rel:
+        raise ValueError("missing telomere report directory")
+    report_dir = layout.path(report_rel)
+    if not report_dir.is_dir():
+        raise ValueError("missing telomere report directory")
+    report_files = (state.get("report_files") or {}).get("files") if isinstance(state.get("report_files"), dict) else None
+    if isinstance(report_files, dict) and report_files:
+        for rel in report_files:
+            f = report_dir / rel
+            if not f.is_file() or f.stat().st_size <= 0:
+                raise ValueError("missing telomere report file: " + rel)
+    elif not any(report_dir.iterdir()):
+        raise ValueError("empty telomere report directory")
+    base = state["parent"]["parent_id"]
+    published_tools = [
+        tool for tool, row in (state.get("tools") or {}).items()
+        if isinstance(row, dict) and row.get("status") == "published"
+    ]
+    if schema == "cgat.telomere-batch.v1":
+        if state.get("collection"):
+            collection = layout.path(state["collection"])
+            if not collection.is_file() or collection.stat().st_size <= 0:
+                raise ValueError("missing telomere v1 collection")
+    else:
+        immutable = state.get("immutable_variants")
+        expected_keys = {f"tel-{base}-{tool}" for tool in published_tools}
+        if not isinstance(immutable, dict) or set(immutable) != expected_keys:
+            raise ValueError("missing telomere immutable variants metadata")
+        for key in expected_keys:
+            imm = immutable.get(key)
+            if not isinstance(imm, dict) or not isinstance(imm.get("dir"), str) or not imm["dir"]:
+                raise ValueError("invalid telomere immutable variant entry: " + key)
+            imm_dir = layout.path(imm["dir"])
+            if not imm_dir.is_dir():
+                raise ValueError("missing telomere immutable variant directory: " + key)
+            inv_files = (imm.get("inventory") or {}).get("files") if isinstance(imm.get("inventory"), dict) else None
+            if isinstance(inv_files, dict) and inv_files:
+                for rel in inv_files:
+                    f = imm_dir / rel
+                    if not f.is_file() or f.stat().st_size <= 0:
+                        raise ValueError(f"missing telomere immutable artifact {key}/{rel}")
+            else:
+                prov = imm_dir / "provenance.json"
+                if not prov.is_file() or prov.stat().st_size <= 0:
+                    raise ValueError("missing telomere immutable provenance: " + key)
+            if imm.get("patch_sha256") is not None or imm.get("patch_rel") is not None:
+                patch_rel = imm.get("patch_rel")
+                if not isinstance(patch_rel, str) or not patch_rel:
+                    raise ValueError("invalid telomere patch path: " + key)
+                patch_file = layout.path(patch_rel)
+                if not patch_file.is_file() or patch_file.stat().st_size <= 0:
+                    raise ValueError("missing telomere patch file: " + key)
+    for tool in published_tools:
+        key = f"tel-{base}-{tool}"
+        assembly = layout.path("05_final/details/telomere/" + key + "/assembly.fa")
+        if not assembly.is_file() or assembly.stat().st_size <= 0:
+            raise ValueError("missing published telomere assembly: " + key)
+        with assembly.open("rb") as handle:
+            if handle.read(1) != b">":
+                raise ValueError("malformed published telomere assembly: " + key)
+
+
 def _can_reuse_published_batch(layout, request, lineage, seal, counts, state):
     """Fast O(1) reuse check: parent/policy/targets/ordered read stats + published files exist."""
     try:
@@ -194,18 +262,15 @@ def _can_reuse_published_batch(layout, request, lineage, seal, counts, state):
         if not isinstance(prior_seal, dict) or prior_seal != seal:
             return False
         validate_read_binding(layout, request, state)
-        report_dir = layout.path(state["report"])
-        if not report_dir.is_dir():
-            return False
+        check_telomere_publication_presence(layout, state)
         base = lineage["parent_id"]
         published_tools = [t for t in selected if expected_status == "published"]
         policy = project_policy(layout.root) if published_tools else None
         for tool in published_tools:
             key = f"tel-{base}-{tool}"
             details_dir = layout.path("05_final/details/telomere/" + key)
-            assembly = details_dir / "assembly.fa"
             prov_path = details_dir / "provenance.json"
-            if not assembly.is_file() or assembly.stat().st_size <= 0 or not prov_path.is_file():
+            if not prov_path.is_file():
                 return False
             prov = json.loads(prov_path.read_bytes())
             recipe = prov.get("recipe") or {}

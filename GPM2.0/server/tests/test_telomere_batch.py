@@ -167,3 +167,42 @@ class Batch(Case):
             patch("telomere_batch.resolve_tool_runtime", return_value=fake_runtime),
         ):
             self.assertFalse(_can_reuse_published_batch(self.layout, req2, lineage, mutated_seal, counts, proof))
+
+        # Missing declared deliverables fail BOTH reuse and validate_completion (O(1) presence checks).
+        import shutil
+        # 1. Missing immutable variant directory
+        imm_backup = self.dir / "imm_backup"
+        shutil.move(str(imm_dir), str(imm_backup))
+        with patch("telomere_batch.project_policy", return_value={"preset": "test"}):
+            self.assertFalse(_can_reuse_published_batch(self.layout, req2, lineage, full_seal, counts, proof))
+        self.assertFalse(validate_completion(self.layout.root, "run1")[0])
+        shutil.move(str(imm_backup), str(imm_dir))
+        self.assertTrue(validate_completion(self.layout.root, "run1")[0])
+
+        # 2. Missing declared report file
+        (report_dir / "summary.json").unlink()
+        with patch("telomere_batch.project_policy", return_value={"preset": "test"}):
+            self.assertFalse(_can_reuse_published_batch(self.layout, req2, lineage, full_seal, counts, proof))
+        self.assertFalse(validate_completion(self.layout.root, "run1")[0])
+        (report_dir / "summary.json").write_text("{}\n", encoding="utf-8")
+        self.assertTrue(validate_completion(self.layout.root, "run1")[0])
+
+        # 3. Declared patch_rel missing on disk
+        proof_with_patch = json.loads(json.dumps(proof))
+        proof_with_patch["immutable_variants"][key]["patch_rel"] = imm_rel + "/patches.fa"
+        proof_with_patch["immutable_variants"][key]["patch_sha256"] = "f" * 64
+        with patch("telomere_batch.project_policy", return_value={"preset": "test"}):
+            self.assertFalse(_can_reuse_published_batch(self.layout, req2, lineage, full_seal, counts, proof_with_patch))
+        durable_json(proof_path, proof_with_patch)
+        pointer_patch = {"batch": batch_id, "sha256": sha256_file(proof_path)}
+        durable_json(self.layout.path(f"{HOME}/current.json"), pointer_patch)
+        self.assertFalse(validate_completion(self.layout.root, "run1")[0])
+
+        # 4. Legacy v1 batch with missing declared collection file
+        proof_v1 = json.loads(json.dumps(proof))
+        proof_v1["schema"] = "cgat.telomere-batch.v1"
+        proof_v1["collection"] = "07_delivery/telomere_collection.zip"
+        durable_json(proof_path, proof_v1)
+        pointer_v1 = {"batch": batch_id, "sha256": sha256_file(proof_path)}
+        durable_json(self.layout.path(f"{HOME}/current.json"), pointer_v1)
+        self.assertFalse(validate_completion(self.layout.root, "run1")[0])

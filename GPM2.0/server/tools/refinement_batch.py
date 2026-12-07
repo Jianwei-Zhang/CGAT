@@ -785,13 +785,22 @@ def _publish_batch(root, lock, batch_result, deliveries):
         phase = telemetry.begin("delivery", "gap." + tool, batch=batch["batch_id"], tool_attempt=record.get("run_id")) if telemetry else None
         status, execution = "failed", "unknown"
         try:
-            previous = current_publication(layout.root, tool)
+            previous = current_publication(layout.root, tool, verify=False)
             pub_fasta = (
                 layout.path(f"05_final/{layout.result_prefix}.{tool}.fa")
                 if layout.result_prefix
                 else layout.path(f"05_final/{TOOL_DIRECTORIES[tool]}/assembly.fa")
             )
+            prev_manifest = (
+                ((previous or {}).get("areas") or {})
+                .get("report", {})
+                .get("new", {})
+                .get("files", {})
+                .get("manifest.json")
+            )
+            cur_manifest = (record.get("report") or {}).get("manifest_sha256")
             if (previous and previous.get("run_id") == result["run_id"]
+                    and prev_manifest is not None and prev_manifest == cur_manifest
                     and pub_fasta.is_file() and pub_fasta.stat().st_size > 0):
                 record.update(status="published", publication_transaction=previous["transaction"], phase="published")
                 if layout.project_delivery:

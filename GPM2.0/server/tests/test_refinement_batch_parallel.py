@@ -1050,3 +1050,27 @@ print(json.dumps([conv["fasta"],conv["cache_hit"]]))"""
             for child in children:
                 child.kill()
                 child.communicate()
+
+
+class WorkerLimitTests(unittest.TestCase):
+    def test_worker_limit_refuses_wrong_token_and_clamps_unreachable_fallback(self):
+        from refinement_recipes import worker_limit
+        from refinement_tools import ToolError
+        import resource_broker as rb
+        from test_dynamic_resources import ledger as make_ledger
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        book = make_ledger(cpu=16)
+        with rb.ResourceBroker(book, runtime_dir=root) as broker:
+            env = broker.env_overlay("bad-token-scope")
+            env["CGAT_RESOURCE_TOKEN"] = "wrong-token"
+            with patch.dict(os.environ, env, clear=False):
+                with self.assertRaises(ToolError):
+                    worker_limit("DEGAP", 16, None)
+
+        missing = str(root / "missing-broker.sock")
+        with patch.dict(os.environ, {"CGAT_RESOURCE_BROKER": missing, "CGAT_RESOURCE_TOKEN": "tok", "CGAT_RESOURCE_SCOPE": "s"}, clear=False):
+            self.assertEqual(worker_limit("DEGAP", 16, None), 4)
+            self.assertEqual(worker_limit("DEGAP", 16, 12), 4)
+            self.assertEqual(worker_limit("DEGAP", 16, 2), 2)
+            self.assertEqual(worker_limit("DEGAP", 2, None), 2)

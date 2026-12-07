@@ -1121,6 +1121,159 @@ time.sleep(25)'''
         with self.assertRaises(rb.BrokerUnavailableError):
             self.client.acquire(asdict(request()))
 
+    @unittest.skipUnless(rb.LINUX, 'requires Linux procfs and pidfd')
+    def test_lost_prepared_grant_reconciles_by_prep_id_and_dead_guardian_retires(self):
+        # Subtest A: guardian loses grant reply (no lease_id) and reconciles via finished(prep_id=...)
+        prep_id = self.client._prepare(asdict(request('lost-reply')))
+        guardian_code = """
+import json, socket, subprocess, sys
+from pathlib import Path
+sock_path, token, scope, prep_id = sys.argv[1:5]
+def rpc(payload):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.connect(sock_path)
+        s.sendall(json.dumps(payload).encode() + b'\\n')
+        with s.makefile('rb') as f:
+            return json.loads(f.readline())
+p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.05)'], start_new_session=True)
+ticks = Path(f'/proc/{p.pid}/stat').read_text().rsplit(') ', 1)[1].split()[19]
+grant = rpc({
+    'op': 'request', 'token': token, 'scope': scope, 'prep_id': prep_id,
+    'ready_group': {'pid': p.pid, 'pgid': p.pid, 'start_ticks': ticks},
+    'attempt': 'lost-reply', 'stage': 'assemble', 'min_cpu': 1, 'desired_cpu': 1,
+    'peak_bytes': 10, 'wait_seconds': 1,
+})
+assert grant['status'] == 'grant', grant
+p.wait()
+# Reconcile purely by prep_id + process identity (idempotent replay too)
+for _ in range(2):
+    fin = rpc({
+        'op': 'finished', 'token': token, 'scope': scope, 'prep_id': prep_id,
+        'attempt': 'lost-reply', 'stage': 'assemble', 'pid': p.pid, 'pgid': p.pid, 'start_ticks': ticks,
+        'exit_status': 'ok',
+    })
+    assert fin['status'] == 'ok', fin
+"""
+        subprocess.run(
+            [sys.executable, '-c', guardian_code, self.env[rb.ADDRESS], self.env[rb.TOKEN], self.env[rb.SCOPE], prep_id],
+            check=True, timeout=10,
+        )
+        self.assertEqual(self.book.snapshot()['active_leases'], 0)
+
+        # Subtest B: cancelled guarded attempt whose guardian is killed and whose group exits retires cleanly
+        prep_id2 = self.client._prepare(asdict(request('dead-guardian')))
+        ready_file = self.root / 'dead_guardian_ready'
+        guardian_die = """
+import json, socket, subprocess, sys, time
+from pathlib import Path
+sock_path, token, scope, prep_id, marker = sys.argv[1:6]
+def rpc(payload):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.connect(sock_path)
+        s.sendall(json.dumps(payload).encode() + b'\\n')
+        with s.makefile('rb') as f:
+            return json.loads(f.readline())
+p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.08)'], start_new_session=True)
+ticks = Path(f'/proc/{p.pid}/stat').read_text().rsplit(') ', 1)[1].split()[19]
+grant = rpc({
+    'op': 'request', 'token': token, 'scope': scope, 'prep_id': prep_id,
+    'ready_group': {'pid': p.pid, 'pgid': p.pid, 'start_ticks': ticks},
+    'attempt': 'dead-guardian', 'stage': 'assemble', 'min_cpu': 1, 'desired_cpu': 1,
+    'peak_bytes': 10, 'wait_seconds': 1,
+})
+assert grant['status'] == 'grant', grant
+Path(marker).write_text(str(p.pid))
+time.sleep(20)
+"""
+        g = subprocess.Popen([
+            sys.executable, '-c', guardian_die,
+            self.env[rb.ADDRESS], self.env[rb.TOKEN], self.env[rb.SCOPE], prep_id2, str(ready_file),
+        ])
+        try:
+            until(ready_file.exists)
+            self.assertEqual(self.book.snapshot()['active_leases'], 1)
+            self.client._call('cancel', scope='run')
+            g.kill()
+            g.wait(5)
+        finally:
+            if g.poll() is None:
+                g.kill()
+                g.wait(5)
+        until(lambda: self.book.snapshot()['active_leases'] == 0, timeout=5)
+        self.assertEqual(self.book.snapshot()['active_leases'], 0)
+
+    @unittest.skipUnless(rb.LINUX, 'requires Linux procfs and pidfd')
+    def test_ordinary_request_accepts_first_time_guarded_started_and_rejects_mode_flip(self):
+        grant = self.client.acquire(asdict(request('degap-guarded')))
+        key = grant['lease_id']
+        p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'], start_new_session=True)
+        try:
+            ticks = Path(f'/proc/{p.pid}/stat').read_text().rsplit(') ', 1)[1].split()[19]
+            # First-time guarded=True registration on an ordinary request succeeds (DEGAP ResourceLeaseClient wire shape)
+            r1 = self.client._call('started', lease_id=key, pid=p.pid, pgid=p.pid, start_ticks=ticks, guarded=True)
+            self.assertEqual(r1['status'], 'ok', r1)
+            # Replaying with same guarded=True is idempotent
+            r2 = self.client._call('started', lease_id=key, pid=p.pid, pgid=p.pid, start_ticks=ticks, guarded=True)
+            self.assertEqual(r2['status'], 'ok', r2)
+            # Flipping supervision mode after already bound is still rejected
+            with self.assertRaises(rb.BrokerUnavailableError):
+                self.client._call('started', lease_id=key, pid=p.pid, pgid=p.pid, start_ticks=ticks, guarded=False)
+        finally:
+            p.kill()
+            p.wait(3)
+        self.client.finished(key)
+        self.assertEqual(self.book.snapshot()['active_leases'], 0)
+
+    @unittest.skipUnless(rb.LINUX, 'requires Linux procfs')
+    def test_old_kernel_signal_fallback_never_kills_reused_pid_or_own_pgrp(self):
+        p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'], start_new_session=True)
+        try:
+            with patch('os.killpg') as mock_killpg:
+                # Mismatched start_ticks (simulated recycled PID occupant) -> ZERO killpg calls
+                reused = rb._Attempt('run', (os.getpid(), '0'), time.monotonic() + 10)
+                reused.pid = p.pid
+                reused.ticks = '999999999999'
+                reused.pidfd = None
+                reused.signal_registered()
+                # Broker's own PGID -> ZERO killpg calls
+                own = rb._Attempt('run', (os.getpid(), '0'), time.monotonic() + 10)
+                own.pid = os.getpgrp()
+                own.pidfd = None
+                own.signal_registered()
+                # PID <= 1 -> ZERO killpg calls
+                init = rb._Attempt('run', (os.getpid(), '0'), time.monotonic() + 10)
+                init.pid = 1
+                init.pidfd = None
+                init.signal_registered()
+                mock_killpg.assert_not_called()
+        finally:
+            p.kill()
+            p.wait(3)
+
+    def test_cached_oom_event_holds_brake_until_fresh_stable_sample_or_drain(self):
+        now = time.monotonic()
+        cached = [sample(at=now - 3.0, events=0)]
+        book = ledger(8, sampler=lambda: cached[0])
+        st1, lease1 = book.request(request('a1', peak=20))
+        self.assertEqual(st1, 'grant')
+        # OOM event arrives at now - 2.0
+        cached[0] = sample(at=now - 2.0, events=1)
+        st2, info2 = book.request(request('a2', peak=20))
+        self.assertEqual((st2, info2['reason']), ('queued', 'pressure'))
+        # Re-polling the IDENTICAL cached timestamped observation MUST hold the pressure brake
+        st3, info3 = book.request(request('a2', peak=20))
+        self.assertEqual((st3, info3['reason']), ('queued', 'pressure'))
+        # Fresh stable sample (newer timestamp, no new OOM events) clears the brake and grants
+        cached[0] = sample(at=now - 1.0, events=1)
+        st4, lease2 = book.request(request('a2', peak=20))
+        self.assertEqual(st4, 'grant')
+        # Ordinary page-cache 'own' dip (without OOM events) still grants immediately
+        cached[0] = sample(at=now, own=70, events=1)
+        st5, lease3 = book.request(request('a3', peak=20))
+        self.assertEqual(st5, 'grant')
+        for l in (lease1, lease2, lease3):
+            book.finished(l.lease_id)
+
 
 if __name__ == '__main__':
     unittest.main()

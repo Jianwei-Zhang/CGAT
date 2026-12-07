@@ -3,6 +3,7 @@
 import csv
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 from post_lgz_telseeker import invocation, native_output
@@ -109,6 +110,12 @@ def collect_evidence(native, parent, targets):
             for r in (conn.get("supporting_read_ids") or ())
             if str(r).strip() and str(r).strip() != "assembled_telomere"
         ]
+        if (read != "assembled_telomere" or supporting) and conn.get("linker_file"):
+            conn_linker = Path(conn["linker_file"])
+            if not conn_linker.is_file():
+                raise ValueError("TelSeeker linker mismatch")
+            if not os.path.samefile(linker_path, conn_linker) and linker_path.read_bytes() != conn_linker.read_bytes():
+                raise ValueError("TelSeeker linker mismatch")
         if read == "assembled_telomere" and not supporting and conn.get("method") == "assembled_telomere":
             linker_sha = sha256_file(linker_path)
             supporting = _assembled_telomere_reads(fam_payload, linker_sha)

@@ -123,21 +123,38 @@ def _count_baseline_gaps(baseline: Path, limit: int) -> int | None:
     return gaps
 
 
+class BrokerUnreachableError(ToolError):
+    """Raised only when a configured resource broker endpoint is missing or unconnectable."""
+
+
 def broker_control(env, op, **fields):
     # Only the attempt guardian owns a reservation; control calls never reserve twice.
-    if not os.path.isabs(env.get("CGAT_RESOURCE_BROKER", "")):
-        raise ToolError("incomplete resource broker environment")
+    address = env.get("CGAT_RESOURCE_BROKER", "")
+    if not os.path.isabs(address):
+        raise BrokerUnreachableError("incomplete resource broker environment")
     message = dict(op=op, scope=env.get("CGAT_RESOURCE_SCOPE", ""), **fields)
     if env.get("CGAT_RESOURCE_TOKEN"):
         message["token"] = env["CGAT_RESOURCE_TOKEN"]
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(1)
-        sock.connect(env["CGAT_RESOURCE_BROKER"])
-        sock.sendall(json.dumps(message).encode() + b"\n")
-        with sock.makefile("rb") as reply:
-            result = json.loads(reply.readline(16384))
+        try:
+            sock.connect(address)
+        except (FileNotFoundError, ConnectionRefusedError) as exc:
+            raise BrokerUnreachableError(str(exc)) from exc
+        try:
+            sock.sendall(json.dumps(message).encode() + b"\n")
+            with sock.makefile("rb") as reply:
+                raw = reply.readline(16384)
+            if not raw or not raw.endswith(b"\n"):
+                raise ToolError("malformed resource broker reply")
+            result = json.loads(raw)
+        except ToolError:
+            raise
+        except (OSError, ValueError, TypeError) as exc:
+            raise ToolError(f"resource broker protocol error during {op}: {exc}") from exc
     if not isinstance(result, dict) or result.get("status") not in (("grant", "queued") if op == "request" else ("ok",)):
-        raise ToolError("resource broker refused " + op)
+        reason = result.get("reason") if isinstance(result, dict) else None
+        raise ToolError(f"resource broker refused {op}" + (f": {reason}" if reason else ""))
     return result
 
 
@@ -150,11 +167,11 @@ def worker_limit(name, threads, requested=None):
     if "CGAT_RESOURCE_BROKER" in os.environ:
         try:
             broker_control(os.environ, "status")
-        except (ToolError, OSError, ValueError) as exc:
+        except BrokerUnreachableError as exc:
             if os.environ.get("CGAT_STRICT_VERIFY") == "1":
                 raise
             print(f"[REFINEMENT] resource broker unavailable ({exc}); falling back to safe local cap", file=sys.stderr)
-            return min(threads, 4) if requested is None else min(threads, requested)
+            return min(4, threads, 4 if requested is None else requested)
         raise ToolError("broker-configured native work requires an attempt lease")
     if os.environ.get("CGAT_REFINE_GRANTED_CPU"):
         granted = int(os.environ["CGAT_REFINE_GRANTED_CPU"])
