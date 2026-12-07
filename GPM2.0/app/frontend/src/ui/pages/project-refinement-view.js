@@ -1097,15 +1097,22 @@ function buildRefinementOverviewGroups({ auto, manual }, copy, context = {}) {
           const matching = (Array.isArray(locus.candidates) ? locus.candidates : [])
             .filter((cand) => normalizeString(cand?.tool).toLowerCase() === toolKey);
           if (!matching.length) continue;
-          total += 1;
           const succeeded = matching.some((cand) => (
             family === "gap" ? cand?.status === "closed" : cand?.status === "extended"
           ));
+          const isApplied = matching.some((cand) => cand?.applied === true);
+          // Server telomere candidate_rows emits rows for all chromosome ends, including
+          // ends that already have telomeres (proof.target === false). Exclude non-target
+          // ends from the denominator so counts reflect only missing-telomere targets.
+          if (family === "tel" && !succeeded && !isApplied && matching.every((cand) => cand?.proof?.target === false)) {
+            continue;
+          }
+          total += 1;
           if (succeeded) {
             filled += 1;
             if (locus.chr) chrSet.add(locus.chr);
           }
-          if (matching.some((cand) => cand?.applied === true)) {
+          if (isApplied) {
             adopted += 1;
             if (locus.chr) chrSet.add(locus.chr);
           }

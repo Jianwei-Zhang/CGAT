@@ -128,6 +128,19 @@ test("unified Project -> Refinement card renders Gap + Tel tool scopes, Light hy
         },
         loci: [
           {
+            slot: "tel:Chr01:L",
+            chr: "Chr01",
+            family: "tel",
+            ownerScope: "auto",
+            mode: "priority",
+            activeCandidateId: null,
+            activeTool: null,
+            candidates: [
+              { candidateId: "cid-l-degap", tool: "degap", status: "unchanged", hydrated: true, applied: false, proof: { target: false, decision: "unchanged", reason: "no_candidate" } },
+              { candidateId: "cid-l-tc", tool: "teloclip", status: "unchanged", hydrated: true, applied: false, proof: { target: false, decision: "unchanged", reason: "no_candidate" } },
+            ],
+          },
+          {
             slot: "tel:Chr01:R",
             chr: "Chr01",
             family: "tel",
@@ -136,8 +149,8 @@ test("unified Project -> Refinement card renders Gap + Tel tool scopes, Light hy
             activeCandidateId: "cid-degap",
             activeTool: "degap",
             candidates: [
-              { candidateId: "cid-degap", tool: "degap", status: "extended", hydrated: false, applied: true, proof: { accepted_delta_bp: 30, support_tier: "high" } },
-              { candidateId: "cid-tc", tool: "teloclip", status: "extended", hydrated: false, applied: false, proof: { accepted_delta_bp: 42, support_tier: "medium" } },
+              { candidateId: "cid-degap", tool: "degap", status: "extended", hydrated: false, applied: true, proof: { target: true, accepted_delta_bp: 30, support_tier: "high" } },
+              { candidateId: "cid-tc", tool: "teloclip", status: "extended", hydrated: false, applied: false, proof: { target: true, accepted_delta_bp: 42, support_tier: "medium" } },
             ],
           },
         ],

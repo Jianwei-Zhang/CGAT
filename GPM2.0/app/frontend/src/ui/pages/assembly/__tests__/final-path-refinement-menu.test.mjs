@@ -201,6 +201,45 @@ test("single-contig chromosome exposes separate left and right telomere version 
   assert.equal(items[1].children[0].disabled, false);
   assert.match(items[1].children[0].label, /Teloclip \(\+45 bp · 7x\)/);
   assert.ok(items[1].children.some((c) => /Auto-select/.test(c.label)));
+
+  // Non-target telomere ends (proof.target === false, already have telomeres) do not clutter Final Path menus.
+  const nonTargetState = {
+    ...state,
+    assembly: {
+      ...state.assembly,
+      refinementScopes: {
+        scopes: [{
+          scopeId: "auto",
+          kind: "auto",
+          masks: { "tel:degap": true },
+          loci: [{
+            slot: "tel:Chr02:L",
+            chr: "Chr02",
+            family: "tel",
+            mode: "priority",
+            activeCandidateId: null,
+            activeTool: null,
+            candidates: [
+              { candidateId: "cid-l-nt", tool: "degap", status: "unchanged", hydrated: true, applied: false, proof: { target: false } },
+            ],
+          }],
+        }],
+      },
+    },
+  };
+  assert.deepEqual(
+    buildFinalPathRefinementMenuItems({
+      host: {},
+      store: { getState: () => nonTargetState },
+      state: nonTargetState,
+      finalPathEntry: entry,
+      chrName: "Chr02",
+      segmentId: "ctg-only",
+      segmentType: "ctg",
+      actions: { applyFinalPathRefinementSelection: async () => {} },
+    }),
+    [],
+  );
 });
 
 test("manual refinement locus integrates into Final Path context menu in both Graph and Table views", async () => {

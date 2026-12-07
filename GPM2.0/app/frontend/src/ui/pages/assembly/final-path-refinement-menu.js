@@ -169,6 +169,9 @@ function collectUnifiedLoci(scopesPayload, { chrName, segment, segmentId, segmen
 
       // 2. Endpoint match for telomere slots (allows re-applying/switching an undone or active terminal locus).
       if (family === "tel" && segmentType === "ctg") {
+        const isNonTargetEnd = !normalizeString(locus.activeCandidateId)
+          && cands.every((c) => c?.proof?.target === false && !isCandidateFilled("tel", c?.status) && !c?.applied);
+        if (isNonTargetEnd) continue;
         const side = resolveTelSideFromSlot(slot);
         if ((side === "L" && index === 0) || (side === "R" && index === totalSegments - 1)) {
           // Only attach to an unrefined endpoint when this tel slot has no other applied segment on the endpoint
