@@ -204,6 +204,14 @@ def _label(s):
     return s
 
 
+def _finish_fields(msg):
+    status = _label(msg.get('exit_status', 'ok'))
+    peak = msg.get('observed_peak_bytes')
+    if peak is not None and (type(peak) is not int or peak < 0):
+        raise ValueError('invalid observed peak')
+    return status, peak
+
+
 def _wait_seconds(n):
     if type(n) not in (int, float) or not 0 <= n <= 60:
         raise ValueError('invalid wait_seconds')
@@ -511,6 +519,7 @@ class _Server:
         self.sel = selectors.DefaultSelector()
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.clients = {}
+        self.finishing = {}  # response socket -> guarded lease, protected by owner._live_lock
         self.lane = ThreadPoolExecutor(1, thread_name_prefix="resource-transitions")
         try:
             self.listener.bind(owner._address)
@@ -522,6 +531,8 @@ class _Server:
             raise
 
     def drop(self, sock):
+        with self.owner._live_lock:
+            self.finishing.pop(sock, None)
         self.clients.pop(sock, None)
         try:
             self.sel.unregister(sock)
@@ -623,6 +634,15 @@ class _Server:
             elif sum(v[2] is not None for v in self.clients.values()) >= MAX_CONNECTIONS-1:
                 self.send(sock, {'status': 'denied', 'reason': 'broker_busy'})
             else:
+                if msg.get('op') == 'finished':
+                    # Once accepted, the guardian waits for our durable reply
+                    # instead of polling status. This is not a lease refund.
+                    lease = _label(msg.get('lease_id'))
+                    _finish_fields(msg)
+                    with self.owner._live_lock:
+                        a = self.owner._attempts.get(lease)
+                        if a and a.guarded and a.peer == peer and _gone(a.pid):
+                            self.finishing[sock] = lease
                 state[2] = (time.monotonic(), msg, peer, end)
         except (OSError, TypeError, ValueError, IndexError, RecursionError):
             self.send(sock, {'status': 'denied', 'reason': 'invalid_request'})
@@ -779,10 +799,12 @@ class ResourceBroker:
             for key, a in list(self._attempts.items()):
                 try:
                     lost = a.peer_gone()
-                    stalled = (a.guarded and now - self._selector_tick < HEARTBEAT_SECONDS/2
-                               and now - max(a.last_beat, self._service_resumed) >= HEARTBEAT_SECONDS)
-                    if lost or stalled or (a.pid is None and now >= a.deadline):
-                        self._draining = a.cancelled = True
+                    with self._live_lock:
+                        stalled = (a.guarded and now - self._selector_tick < HEARTBEAT_SECONDS/2
+                                   and now - max(a.last_beat, self._service_resumed) >= HEARTBEAT_SECONDS
+                                   and key not in self._server.finishing.values())
+                        if lost or stalled or (a.pid is None and now >= a.deadline):
+                            self._draining = a.cancelled = True
                     if a.cancelled and a.pid:
                         if not a.cancel_at:
                             a.cancel_at = now
@@ -850,7 +872,8 @@ class ResourceBroker:
                 # Atomic private path: verify the *already waiting* direct child
                 # before charging. No native exec before delivery of this grant.
                 self._bind(a, msg['ready_group'], True)
-            status, value = self.ledger._admit(req, reading, prepare_only=preparing)
+            status, value = self.ledger._admit(req, reading, prepare_only=preparing,
+                                               fair_turn_held=a.guarded)
             if preparing and self._prep is not None and status in ('ready', 'queued'):
                 return {'status': 'queued', 'reason': 'preparation_slot', 'retry_after': .1}
             if status == 'ready':
@@ -916,10 +939,7 @@ class ResourceBroker:
                 return dict(status='ok', cancelled=len(keys))
             key = _label(msg['lease_id'])
             if op == 'finished':
-                status = _label(msg.get('exit_status', 'ok'))
-                peak = msg.get('observed_peak_bytes')
-                if peak is not None and (type(peak) is not int or peak < 0):
-                    raise ValueError('invalid observed peak')
+                status, peak = _finish_fields(msg)
                 if key in self._ended:
                     return {'status': 'ok'}
             a = self._attempts[key]

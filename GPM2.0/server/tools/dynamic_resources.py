@@ -322,7 +322,7 @@ class ResourceLedger:
                 reading = False  # invalid, distinct from unknown/None
             return self._admit(req, reading)
 
-    def _admit(self, req, reading, *, prepare_only=False):
+    def _admit(self, req, reading, *, prepare_only=False, fair_turn_held=False):
         with self._lock:
             now = time.monotonic()
             self._pending = {k: p for k, p in self._pending.items() if now - p.seen < PENDING_TTL}
@@ -356,7 +356,11 @@ class ResourceLedger:
                     if candidate is p:
                         reason = None if fits else ('memory_headroom' if r.peak_bytes > room else 'cpu')
                         break
-                    if fits or candidate.bypasses >= MAX_BYPASS or now - candidate.since >= AGE_BARRIER:
+                    # The sole preparation ticket already won this fair turn.
+                    # Recheck its own live fit above, not the selection order:
+                    # no other preparer can advance until this one is charged.
+                    if not fair_turn_held and (fits or candidate.bypasses >= MAX_BYPASS or
+                                               now - candidate.since >= AGE_BARRIER):
                         reason = 'fair_queue'
                         break
                     older.append(candidate)

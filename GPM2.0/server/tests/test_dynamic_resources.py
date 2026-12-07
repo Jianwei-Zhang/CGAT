@@ -718,6 +718,12 @@ class RoundTwoTests(unittest.TestCase):
                 c.finished(key)
 
     def test_slow_successful_journal_acks_do_not_kill_healthy_companion(self):
+        self._slow_terminal_replay(finish_in_backlog=False)
+
+    def test_guardian_finishes_inside_terminal_backlog_without_draining(self):
+        self._slow_terminal_replay(finish_in_backlog=True)
+
+    def _slow_terminal_replay(self, *, finish_in_backlog):
         # Five leases need not consume five real CPUs in this deterministic replay.
         with patch.object(os, 'sched_getaffinity', return_value=set(range(5))):
             book = ledger(cpu=5)
@@ -744,26 +750,114 @@ assert f.exists(); c.touch()"""
                                     req_dict=asdict(request('companion')))
             until(started.exists)
             write, committing = b._journal.write, threading.Event()
+            charged_before_ack = []
+
             def slow_success(line):
                 record = json.loads(line)
-                if record['op']=='finished' and record['lease_id'] in keys:
-                    committing.set(); time.sleep(.64)
+                if record['op'] == 'finished':
+                    charged_before_ack.append(book.snapshot()['active_leases'])
+                    if record['lease_id'] in keys:
+                        committing.set()
+                        time.sleep(.64)
                 write(line)
+            # Observe complete queued frames on the selector thread, not just
+            # client writes: the companion must wait behind all four commits.
+            handle = b._server.handle
+            received = set()
+            backlog, terminal = threading.Event(), threading.Event()
+
+            def observe(sock):
+                handle(sock)
+                state = b._server.clients.get(sock)
+                if state and state[2] and state[2][1]['op'] == 'finished':
+                    key = state[2][1]['lease_id']
+                    if key in keys:
+                        received.add(key)
+                        if len(received) == 4:
+                            backlog.set()
+                    else:
+                        terminal.set()
+
             try:
-                with patch.object(b._journal, 'write', side_effect=slow_success):
+                with patch.object(b._server, 'handle', observe), patch.object(b._journal, 'write', slow_success):
                     replies = [pool.submit(c.finished, key) for key in keys]
                     self.assertTrue(committing.wait(2))
                     # No prematurely freed lease or blocked status during fsync.
                     self.assertEqual(c._call('status',timeout=.4)['active_leases'], 5)
                     self.assertFalse(any(f.done() for f in replies))
+                    if finish_in_backlog:
+                        self.assertTrue(backlog.wait(2))
+                        finish.touch()
+                        self.assertTrue(terminal.wait(2))
+                        self.assertTrue(complete.exists())
+                        self.assertFalse(all(f.done() for f in replies))
                     for f in replies:
                         f.result(5)
+                    if finish_in_backlog:
+                        self.assertEqual(companion.result(3)[0], 0)
+                        self.assertEqual(charged_before_ack, [5, 4, 3, 2, 1])
             finally:
                 finish.touch()
             self.assertEqual(companion.result(3)[0], 0)
             self.assertTrue(complete.exists())
             state = c._call('status')
-            self.assertFalse(state['draining']); self.assertEqual(state['active_leases'],0)
+            self.assertFalse(state['draining'])
+            self.assertEqual(state['active_leases'], 0)
+            if finish_in_backlog:
+                self.assertEqual(c.run_supervised(['true'], req_dict=asdict(request('next')))[0], 0)
+
+    def test_sole_preparation_progresses_when_incumbent_finishes(self):
+        source = rb.OwnerSamples(sample(own=85))
+        journal = self.root/'handoff.jsonl'
+        with patch.object(os, 'sched_getaffinity', return_value={0, 1}):
+            book = ledger(cpu=2, sampler=source)
+        with rb.ResourceBroker(book, runtime_dir=self.root, journal_path=journal) as b, ThreadPoolExecutor(2) as pool:
+            c = rb.BrokerClient.from_env(b.env_overlay('run'))
+            key = c.acquire(asdict(request('incumbent', peak=70)))['lease_id']
+            selected, proceed = threading.Event(), threading.Event()
+            prepare = c._prepare
+
+            def gated_prepare(req):
+                ticket = prepare(req)
+                if req['attempt'] == 'younger':
+                    selected.set()
+                    if not proceed.wait(5):
+                        raise TimeoutError('incumbent did not finish')
+                else:
+                    # No second uncharged helper pair: the older caller may
+                    # spawn only after the younger group has been charged.
+                    records = map(json.loads, journal.read_text().splitlines())
+                    self.assertTrue(any(r['op'] == 'grant' and r['attempt'] == 'younger' for r in records))
+                return ticket
+
+            with patch.object(c, '_prepare', gated_prepare):
+                jobs = []
+                try:
+                    with subprocess.Popen(['sleep', '20'], start_new_session=True) as p:
+                        try:
+                            c.started(key, pid=p.pid, pgid=p.pid)
+                            jobs.append(pool.submit(c.run_supervised, ['true'], req_dict=asdict(request('older', 50))))
+                            until(lambda: c._call('status')['queued'] == 1)
+                            jobs.append(pool.submit(c.run_supervised, ['true'], req_dict=asdict(request('younger', 10))))
+                            self.assertTrue(selected.wait(3))
+                        finally:
+                            p.kill()
+                    c.finished(key)  # exited and reaped, before younger guardian registration
+                    source.publish(sample(own=85))
+                    state = c._call('status')
+                    self.assertEqual((state['queued'], state['active_leases'], state['granted_cpu']), (2, 0, 0))
+                    proceed.set()
+                    for job in jobs:
+                        rc, receipt = job.result(3)
+                        self.assertEqual((rc, receipt['cpu']), (0, 1))
+                        self.assertLessEqual(receipt['peak_bytes'], receipt['headroom_bytes'])
+                finally:
+                    proceed.set()
+                    if any(not job.done() for job in jobs):
+                        c._call('cancel', scope='run')  # failure cleanup only
+            state = c._call('status')
+            self.assertEqual((state['queued'], state['active_leases'], state['draining']), (0, 0, False))
+            self.assertIsNone(b._prep)
 
     def test_owner_death_during_probe_reaps_helpers_and_descendant(self):
         for method in ('fork', 'spawn'):
