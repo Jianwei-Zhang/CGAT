@@ -476,15 +476,50 @@ def run_parts(real, argv, binding, scratch, merged, workers, limit, runner, *, l
                 parts=rows, stdout_sha256=merged_sha.hexdigest())
 
 
-def standalone_available_bytes():
-    """Conservative available bytes inside this Linux allocation; unknown means serial."""
+def standalone_available_bytes(proc=Path("/proc"), env=None):
+    """Bound standalone workers by available host RAM and the visible job hierarchy."""
     try:
-        available = int(re.search(r"^MemAvailable:\s+(\d+) kB", Path("/proc/meminfo").read_text(), re.M)[1]) * 1024
-        cap = Path("/sys/fs/cgroup/memory.max")
-        if cap.is_file() and (limit := cap.read_text().strip()) != "max":
-            available = min(available, int(limit) - int(cap.with_name("memory.current").read_text()))
-        return available
-    except (OSError, ValueError, TypeError):
+        from lgz_core import memory_scope as scope, job_headroom
+    except ModuleNotFoundError:
+        from .lgz_core import memory_scope as scope, job_headroom
+    env = os.environ if env is None else env
+    batch = any(env.get(k) for k in ("CCS_JOB_ID", "SLURM_JOB_ID", "LSB_JOBID", "PBS_JOBID",
+                                     "JOB_ID", "GPM_JOB_MEMORY_PROBE"))
+    try:
+        host = int(re.search(r"^MemAvailable:\s+(\d+) kB", (proc / "meminfo").read_text(), re.M)[1]) << 10
+        bounds = [host]
+        cap, _ = scope.declared_cap(env, proc)
+        members = list(scope.memberships(proc / "self/cgroup"))
+        batch |= any(member.startswith("/batch/") for _, member in members)
+        metered = False
+        if env.get("GPM_JOB_MEMORY_PROBE") or env.get("CCS_JOB_ID") or job_headroom.resources._donau_job_id(proc):
+            scheduler_room, _, scheduler_cap = job_headroom.scheduler_headroom(include_limit=True)
+            if scheduler_cap is not None:
+                cap = scheduler_cap if cap is None else min(cap, scheduler_cap)
+            if scheduler_room is not None:
+                bounds.append(scheduler_room)
+                if cap is None:
+                    metered = True
+                elif scheduler_cap is not None:
+                    # A smaller CLI cap must also be charged for current job usage.
+                    bounds.append(max(0, cap - (scheduler_cap - scheduler_room)))
+                    metered = True
+        for v2, member in members:
+            for mount, leaf, root in scope.mount_scope(proc, v2, member):
+                for directory, _, used, left in scope.hierarchy(mount, leaf, v2, require_readable_limits=True):
+                    if used is None:
+                        return 0  # a limit without its charge is not measured headroom
+                    bounds.append(left)
+                    # A machine-wide mount-root limit alone is not a batch allocation.
+                    metered |= directory != mount or root != Path("/") or member == "/" or cap is not None
+                    if cap is not None:
+                        bounds.append(max(0, cap - used))
+        if (batch or cap is not None) and not metered:
+            return 0
+        if cap is not None:
+            bounds.append(cap)
+        return min(bounds)
+    except (OSError, ValueError, TypeError, KeyError, IndexError):
         return 0
 
 

@@ -54,6 +54,75 @@ class FastResumeTests(unittest.TestCase):
             self.assertEqual(subprocess.run(cmd, capture_output=True).returncode, 73)
             self.assertTrue((root / 'ran').exists())
 
+    def test_q0_aliases_use_actual_plan_and_exact_ids_win(self):
+        for target in ('backbone_q0', 'grt_prepare', 'lgz_prepare'):
+            for alias in ('q0', 'prepare'):
+                self.assertEqual(breakpoint_index(['before', target], alias), 1)
+                self.assertEqual(breakpoint_index([target, alias], alias), 1)
+                with self.assertRaisesRegex(ValueError, 'unknown breakpoint'):
+                    breakpoint_index(['before'], alias)
+
+    def test_backbone_q0_breakpoints_launch_only_selected_stage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = runner_fixture.RunAllRunnerTests().make_workspace(Path(tmp),
+                [('before', 'exit 97'), ('backbone_q0', 'mkdir -p grt/q; cp .runtime/backbone/targets.fa grt/q/q0.fa; echo freeze >> ran')])
+            from backbone_entry import materialize
+            fasta = Path(tmp)/'backbone.fa'
+            fasta.write_text('>chr1\nACGT\n')
+            materialize(root, fasta, None, '', [])
+            (root/'metadata/datasets.tsv').write_text('dataset_name\n')
+            for alias in ('q0', 'prepare'):
+                result = subprocess.run([sys.executable, str(runner_fixture.RUNNER), '--server-dir', str(root),
+                                         '--from-stage', alias], text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual([r['state'] for r in runner_fixture.read_status(root/'logs/status.tsv')],
+                                 ['skipped', 'success'])
+            self.assertEqual((root/'ran').read_text().splitlines(), ['freeze', 'freeze'])
+
+    def test_rejected_breakpoint_leaves_prior_status_byte_identical(self):
+        helper = runner_fixture.RunAllRunnerTests()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = helper.make_workspace(Path(temporary), [('before', 'true')])
+            self.assertEqual(helper.run_runner(root).returncode, 0)
+            status = root / 'logs/status.tsv'
+            before = status.read_bytes()
+            self.assertEqual(runner_fixture.read_status(status)[0]['state'], 'success')
+            (root / 'commands/step2.sh').write_text('touch ran')
+            with (root / '.run_all/plan.tsv').open('a') as plan:
+                plan.write('grt_step2\tcommands/step2.sh\tlogs/run_all.log\n')
+            rejected = subprocess.run([sys.executable, str(runner_fixture.RUNNER), '--server-dir', str(root),
+                                       '--from-stage', 'step2'], capture_output=True, text=True)
+            self.assertEqual(rejected.returncode, 2)
+            self.assertIn('q1.fa', rejected.stderr)
+            self.assertFalse((root / 'ran').exists())
+            self.assertEqual(status.read_bytes(), before)
+
+    def test_all_hit_resume_persists_success_for_empty_paf_without_dataset(self):
+        helper = outer_fixture.OuterCheckpointTests()
+        with tempfile.TemporaryDirectory() as temporary:
+            root, fake_bin = helper.make_server(Path(temporary))
+            paf = root / 'runs/ds_vs_ref/result.paf'
+            paf.write_bytes(b'')
+            plan = root / '.run_all/plan.tsv'
+            plan.parent.mkdir(exist_ok=True)
+            plan.write_text('unit_id\tcommand_relpath\tdetail_log_relpath\n'
+                            'ref:ds\truns/ds_vs_ref/command.sh\tlogs/run_all.log\n')
+            with patch.dict(os.environ, helper.path_environment(fake_bin)):
+                run = runner_fixture.RunAllRunnerTests().run_runner
+                first = run(root)
+                self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+                (root / 'data/datasets/ds.fa').unlink()
+                cached = run(root)
+                self.assertEqual(cached.returncode, 0, cached.stdout + cached.stderr)
+                self.assertIn('[SKIP_VALID]', cached.stdout)
+                row, = runner_fixture.read_status(root / 'logs/status.tsv')
+                self.assertEqual((row['state'], row['attempt'], row['exit_code']), ('success', '1', '0'))
+                manager = outer.OuterCheckpointManager(root)
+                paf.write_bytes(b'changed')
+                self.assertFalse(manager.fast_validate('ref:ds')[0])
+                paf.unlink()
+                self.assertFalse(manager.fast_validate('ref:ds')[0])
+
     def test_fast_receipt_stats_only_strict_checks_bytes(self):
         helper = outer_fixture.OuterCheckpointTests()
         with tempfile.TemporaryDirectory() as temporary:

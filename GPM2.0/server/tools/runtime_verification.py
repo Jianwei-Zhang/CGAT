@@ -6,6 +6,13 @@ from contextlib import contextmanager
 RUNTIME_PROTOCOL_VERSION = 1
 
 
+class RuntimeIdentity(dict):
+    """Compact installer projection, with the fingerprint of its detailed v1 receipt."""
+    def __init__(self, fields, inventory_digest):
+        super().__init__(fields)
+        self.inventory_digest = inventory_digest
+
+
 def strict_verify():
     return os.environ.get("CGAT_STRICT_VERIFY") == "1"
 

@@ -38,11 +38,6 @@
         "bin/DEGAP.py --mode telseeker"
       ],
       "wheel_dependencies": [],
-      "adapter_files": {
-        "telomere_telseeker.py": "993b07a2bd01c9e75b76d19c8da2fa16d8caed660345404478bf90ad78d6b977",
-        "telomere_recipes.py": "0c7e92f1a07be5f48c79841f0e7eebe5d68afc8ae29f15ab9d792e7149615f37",
-        "post_lgz_telseeker.py": "9eef921dc3764eba55b59765aa83ea518b56eeaa59aa99151b5eddca00524951"
-      },
       "upstream_patches": [],
       "license": {
         "basis": "No LICENSE file in the pinned upstream tree; preserve the existing bundled-source attribution, do not invent a license.",
@@ -86,10 +81,6 @@
         "mdurl",
         "pygments"
       ],
-      "adapter_files": {
-        "telomere_teloclip.py": "03144ecb8aff8e56cc274c05b3cbea06fa9a4912e52788da342e55ffd57a153b",
-        "telomere_recipes.py": "0c7e92f1a07be5f48c79841f0e7eebe5d68afc8ae29f15ab9d792e7149615f37"
-      },
       "upstream_patches": [],
       "license": {
         "basis": "Upstream LICENSE; preserve notices",
@@ -136,10 +127,6 @@
         "six",
         "tzdata"
       ],
-      "adapter_files": {
-        "telomere_telocomp.py": "93bdc0191c2968e462b3456781b3dbe3ed94d041660cc933436a2fe627c8c889",
-        "telomere_recipes.py": "0c7e92f1a07be5f48c79841f0e7eebe5d68afc8ae29f15ab9d792e7149615f37"
-      },
       "upstream_patches": [],
       "license": {
         "basis": "Upstream LICENSE; preserve notices",

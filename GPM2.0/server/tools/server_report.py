@@ -9,7 +9,7 @@ except ModuleNotFoundError:
 
 
 from delivery_archive import (
-    archive_options, attach_tar_report, create_archive, validate_tar_archive,
+    archive_options, attach_tar_report, create_archive, validate_frame, validate_tar_archive,
 )
 
 import argparse
@@ -340,7 +340,7 @@ def _archive_stamp(path):
 @dataclass(frozen=True)
 class _CheckedArchive:
     stamp: tuple
-    sha256: str | None
+    sha256: str
 
     def before_publish(self, path):
         if _archive_stamp(path) != self.stamp:
@@ -356,11 +356,8 @@ class _CheckedArchive:
 def _validate_delivery_archive(path: Path, required_members: set[str], format_name: str, compressor_sha=None) -> _CheckedArchive:
     stamp = _archive_stamp(path)
     if not strict_verify():
-        magic = b"\x1f\x8b" if format_name == "tar.gz" else b"PK\x03\x04"
-        with path.open("rb") as stream:
-            if stream.read(len(magic)) != magic:
-                raise ValueError(f"invalid {format_name} delivery archive: {path}")
-        sha = compressor_sha
+        validate_frame(path, format_name)
+        sha = compressor_sha if compressor_sha is not None else digest(path)
     elif format_name == "tar.gz":
         sha = validate_tar_archive(path, required_members)
     else:
@@ -478,8 +475,9 @@ def embed_report_in_delivery_archives(root: Path, archives: list[Path]) -> list[
             try:
                 if archive_path.name.endswith(".tar.gz"):
                     _, threads = archive_options(root)
-                    attach_tar_report(archive_path, temporary, root, report_files, threads)
+                    compressor_sha = attach_tar_report(archive_path, temporary, root, report_files, threads)
                 else:
+                    compressor_sha = None  # ZIP seeks while appending; hash the final bytes once.
                     shutil.copyfile(archive_path, temporary)
                     with zipfile.ZipFile(temporary, "a", compression=zipfile.ZIP_DEFLATED) as archive:
                         if any(name.startswith(prefix) for name in archive.namelist()):
@@ -488,7 +486,7 @@ def embed_report_in_delivery_archives(root: Path, archives: list[Path]) -> list[
                             relative = path.relative_to(report).as_posix()
                             archive.write(path, prefix + relative)
                 proof = _validate_delivery_archive(temporary, required_members,
-                                                   "tar.gz" if archive_path.name.endswith(".tar.gz") else "zip")
+                                                   "tar.gz" if archive_path.name.endswith(".tar.gz") else "zip", compressor_sha)
             except Exception:
                 temporary.unlink(missing_ok=True)
                 raise

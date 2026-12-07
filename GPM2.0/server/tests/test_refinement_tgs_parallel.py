@@ -34,6 +34,46 @@ def broker_sample():
     return FastSample(time.monotonic(), *([16 << 30]*4), 0, "fixture")
 
 
+class JobMemoryTests(unittest.TestCase):
+    def test_job_headroom_uses_hierarchy_host_and_declared_caps(self):
+        gib = 1 << 30
+        for v2 in (True, False):
+            with self.subTest(v2=v2), tempfile.TemporaryDirectory() as tmp:
+                proc, mount = Path(tmp)/'proc', Path(tmp)/'cg'
+                (proc/'self').mkdir(parents=True)
+                leaf = mount/'batch/job42'
+                leaf.mkdir(parents=True)
+                (proc/'meminfo').write_text('MemTotal: 134217728 kB\nMemAvailable: 67108864 kB\n')
+                (proc/'self/cgroup').write_text(('0::' if v2 else '7:memory:') + '/batch/job42\n')
+                fs = 'cgroup2 cgroup rw' if v2 else 'cgroup memory rw,memory'
+                (proc/'self/mountinfo').write_text(f'31 22 0:25 / {mount} rw - {fs}\n')
+                limit, usage = ('memory.max', 'memory.current') if v2 else ('memory.limit_in_bytes', 'memory.usage_in_bytes')
+                unlimited = 'max' if v2 else str(1 << 62)
+                (mount/limit).write_text(unlimited)
+                (leaf/limit).write_text(str(2*gib))
+                (leaf/usage).write_text(str(gib))
+                self.assertEqual(tgs.standalone_available_bytes(proc, {}), gib)
+                self.assertEqual(tgs.standalone_available_bytes(proc, {'GPM_JOB_MEMORY_LIMIT_BYTES': str(gib*3//2)}), gib//2)
+                with patch('lgz_core.job_headroom.scheduler_headroom', return_value=(100, 'launcher', None)):
+                    self.assertEqual(tgs.standalone_available_bytes(proc, {'GPM_JOB_MEMORY_PROBE':'/fixture'}), 100)
+                (leaf.parent/limit).write_text(str(8*gib))
+                (leaf.parent/usage).write_text(str(8*gib - 83))
+                self.assertEqual(tgs.standalone_available_bytes(proc, {}), 83)
+                from lgz_core import memory_scope
+                counter = memory_scope.counter
+                def inaccessible(p):
+                    if p == leaf/limit:
+                        raise PermissionError(p)
+                    return counter(p)
+                with patch.object(memory_scope, 'counter', side_effect=inaccessible):
+                    self.assertEqual(tgs.standalone_available_bytes(proc, {}), 0)
+                (leaf.parent/limit).write_text(unlimited)
+                (leaf/usage).unlink()
+                self.assertEqual(tgs.standalone_available_bytes(proc, {}), 0)
+                (leaf/limit).write_text(unlimited)
+                self.assertEqual(tgs.standalone_available_bytes(proc, {'PBS_JOBID':'42'}), 0)
+
+
 class ParallelTests(unittest.TestCase):
     def setUp(self):
         headroom = patch.object(tgs, "standalone_available_bytes", return_value=16 << 30)

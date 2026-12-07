@@ -131,7 +131,6 @@ def _unique_names(values: Iterable[str], label: str) -> tuple[str, ...]:
 
 
 STAGE_ALIASES = {
-    "prepare": LGZ_PREPARE_UNIT_ID, "q0": LGZ_PREPARE_UNIT_ID,
     "step1": LGZ_STEP1_UNIT_ID, "step2": LGZ_STEP2_UNIT_ID, "step3": LGZ_STEP3_UNIT_ID,
     "evidence": FINALIZE_EVIDENCE_UNIT_ID, "gap": "refinement", "refine": "refinement",
     "tel": "telomere_refinement", "telomere": "telomere_refinement", "package": PACKAGE_FULL_UNIT_ID,
@@ -141,9 +140,16 @@ STAGE_ALIASES = {
 def breakpoint_index(ids, requested):
     if requested is None:
         return None
-    unit = STAGE_ALIASES.get(requested, requested)
+    if requested in ids:
+        return ids.index(requested)
+    if requested in {"prepare", "q0"}:
+        candidates = (*LGZ_PREPARE_IDS, "backbone_q0")
+    elif requested in LGZ_PREPARE_IDS:
+        candidates = LGZ_PREPARE_IDS  # historical GRT/LGZ unit renaming
+    else:
+        candidates = (STAGE_ALIASES.get(requested, requested),)
     for i, name in enumerate(ids):
-        if name == unit or name in LGZ_PREPARE_IDS and unit in LGZ_PREPARE_IDS:
+        if name in candidates:
             return i
     raise OrchestrationContractError(f"unknown breakpoint {requested!r}; available units: {', '.join(ids)}")
 

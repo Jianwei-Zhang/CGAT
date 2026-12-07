@@ -150,6 +150,7 @@ class OuterCheckpointManager:
                   "grt_step2": ["grt/q/q1.fa"], "grt_step3": ["grt/q/q2.fa"],
                   "finalize_evidence": ["metadata/grt_final_path.json", "metadata/grt_stage_status.tsv"],
                   "refinement": ["metadata/grt_final_path.json"], "telomere_refinement": ["metadata/grt_final_path.json"],
+                  "backbone_q0": ["metadata/backbone_entry.json", "metadata/datasets.tsv"],
                   "lgz_prepare": ["metadata/datasets.tsv"], "grt_prepare": ["metadata/datasets.tsv"],
                   "package_full": ["metadata/package.tsv", "metadata/grt_final_path.json"],
                   "package_light": ["metadata/package.tsv", "metadata/grt_final_path.json"]}
@@ -202,7 +203,9 @@ class OuterCheckpointManager:
                 return False, "no successful checkpoint"
             for record in cp["outputs"]:
                 path = self._server_artifact(record["path"])
-                if not path.is_file() or path.stat().st_size != record["size"] or not record["size"]:
+                size = record["size"]
+                if (type(size) is not int or not path.is_file() or path.stat().st_size != size
+                        or size == 0 and path.suffix != ".paf"):
                     return False, f"missing or resized output: {path}"
             return True, "checkpoint output sizes match"
         except (AttributeError, OSError, TypeError, KeyError, ValueError, OrchestrationContractError) as exc:

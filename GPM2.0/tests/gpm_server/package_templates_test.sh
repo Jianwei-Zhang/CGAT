@@ -11,62 +11,21 @@ SERVER_DIR="${TMP_DIR}/gpm_server"
 mkdir -p "$FAKE_BIN" "${SERVER_DIR}/.prepare_lib/tools" "${SERVER_DIR}/data/datasets" "${SERVER_DIR}/metadata"
 
 cat > "${FAKE_BIN}/zip" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/env python3
+import os
+from pathlib import Path
+import sys
+import zipfile
 
-archive=""
-declare -a roots=()
-declare -a excludes=()
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    -r)
-      shift
-      ;;
-    -x)
-      excludes+=("$2")
-      shift 2
-      ;;
-    -*)
-      shift
-      ;;
-    *)
-      if [[ -z "$archive" ]]; then
-        archive="$1"
-      else
-        roots+=("$1")
-      fi
-      shift
-      ;;
-  esac
-done
+assert sys.argv[1:3] == ["-rq", "-"]
+if os.environ.get("FAKE_ZIP_FAIL") == "true":
+    sys.stdout.buffer.write(b"partial archive")
+    sys.exit(23)
+with zipfile.ZipFile(sys.stdout.buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+    for path in sorted(Path(sys.argv[3]).rglob("*")):
+        if path.is_file():
+            archive.write(path)
 
-[[ -n "$archive" ]]
-mkdir -p "$(dirname "$archive")"
-if [[ ! -e "$archive" ]]; then
-  : > "$archive"
-fi
-if [[ "${FAKE_ZIP_FAIL:-false}" == "true" ]]; then
-  printf 'partial archive\n' >> "$archive"
-  exit 23
-fi
-
-if [[ "${#roots[@]}" -gt 0 ]]; then
-  for root in "${roots[@]}"; do
-    while IFS= read -r path; do
-      skip=false
-      if [[ "${#excludes[@]}" -gt 0 ]]; then
-        for pattern in "${excludes[@]}"; do
-          if [[ "$path" == $pattern ]]; then
-            skip=true
-            break
-          fi
-        done
-      fi
-      "$skip" && continue
-      printf '%s\n' "--- $path" >> "$archive"
-    done < <(find "$root" -type f | LC_ALL=C sort)
-  done
-fi
 EOF
 chmod +x "${FAKE_BIN}/zip"
 
@@ -116,11 +75,12 @@ PATH="${FAKE_BIN}:$PATH" bash "${SERVER_DIR}/package_full_zip.sh" >/dev/null
 FULL_ARCHIVE="${TMP_DIR}/gpm_server.zip"
 LIGHT_ARCHIVE="${TMP_DIR}/gpm_server.light.zip"
 [[ -f "$FULL_ARCHIVE" ]]
-grep -Fx -- '--- gpm_server/data/datasets/example.fa' "$FULL_ARCHIVE" >/dev/null
+members() { python3 -c 'import sys,zipfile; print(*zipfile.ZipFile(sys.argv[1]).namelist(), sep="\n")' "$1"; }
+members "$FULL_ARCHIVE" | grep -Fx 'gpm_server/data/datasets/example.fa' >/dev/null
 
-printf '%s\n' '--- stale/removed.fa' >> "$FULL_ARCHIVE"
+python3 -c 'import sys,zipfile; zipfile.ZipFile(sys.argv[1], "a").writestr("stale/removed.fa", "stale")' "$FULL_ARCHIVE"
 PATH="${FAKE_BIN}:$PATH" bash "${SERVER_DIR}/package_full_zip.sh" >/dev/null
-if grep -Fx -- '--- stale/removed.fa' "$FULL_ARCHIVE" >/dev/null; then
+if members "$FULL_ARCHIVE" | grep -Fx 'stale/removed.fa' >/dev/null; then
   echo "full packager updated an old archive instead of replacing it" >&2
   exit 1
 fi
@@ -142,11 +102,11 @@ full_after_contract_failure="$(sha256sum "$FULL_ARCHIVE" | awk '{print $1}')"
 
 PATH="${FAKE_BIN}:$PATH" bash "${SERVER_DIR}/package_light_zip.sh" >/dev/null
 [[ -f "$LIGHT_ARCHIVE" ]]
-if grep -Fx -- '--- gpm_server/data/datasets/example.fa' "$LIGHT_ARCHIVE" >/dev/null; then
+if members "$LIGHT_ARCHIVE" | grep -Fx 'gpm_server/data/datasets/example.fa' >/dev/null; then
   echo "light archive contains a FASTA payload" >&2
   exit 1
 fi
-grep -Fx -- '--- gpm_server/data/datasets/example.fa.fai' "$LIGHT_ARCHIVE" >/dev/null
+members "$LIGHT_ARCHIVE" | grep -Fx 'gpm_server/data/datasets/example.fa.fai' >/dev/null
 
 light_before_failure="$(sha256sum "$LIGHT_ARCHIVE" | awk '{print $1}')"
 if PATH="${FAKE_BIN}:$PATH" FAKE_ZIP_FAIL=true bash "${SERVER_DIR}/package_light_zip.sh" >/dev/null 2>&1; then

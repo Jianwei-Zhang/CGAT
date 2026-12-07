@@ -14,6 +14,55 @@ from server.tools.refinement_recipes import ToolError as RecipeError, select_too
 
 
 class LockedToolTests(unittest.TestCase):
+    def test_fast_lookup_indexes_large_receipt_and_preserves_recipe_identity(self):
+        import os
+        import statistics
+        import time
+        from server.tools.refinement_path import identity
+        lock = tools.load_lock()
+        tool = 'tgsgapcloser'
+        row = {'name': tool, 'version': lock['tools'][tool]['version']}
+        deps = {k: {'name': k, 'version': 'fixture'} for k in tools.TOOL_DEPENDENCIES[tool]}
+        deps['python']['files_sha256'] = {f'lib/python/site-packages/dependency/module{i}.py': 'a'*64 for i in range(6000)}
+        detailed = dict(schema='cgat.refinement-runtime', schema_version=1, platform=tools.current_platform(),
+                        lock_sha256=tools.fingerprint(lock), tools={tool: row}, dependencies=deps)
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp); path = prefix/tools.RECEIPT; path.parent.mkdir()
+            (prefix/'bin').mkdir()
+            samtools, entry = (prefix/'bin'/cmd for cmd in ('samtools', tool))
+            for exe in (samtools, entry):
+                exe.touch(); exe.chmod(0o755)
+            path.write_text(json.dumps(detailed))
+            with mock.patch.dict(os.environ, PATH=str(prefix/'bin'), CGAT_STRICT_VERIFY='0'):
+                lookup = lambda: tools.validate_runtime(prefix, lock, tool)
+                expected = tools.fingerprint(detailed)
+                self.assertEqual(tools.fingerprint(lookup()), expected)  # legacy, no sidecar
+                self.assertEqual(identity(lookup()), expected)
+                with mock.patch.object(tools, '_runtime_index', side_effect=AssertionError('reindexed')):
+                    samples = []
+                    for _ in range(21):
+                        start = time.perf_counter_ns(); lookup(); samples.append(time.perf_counter_ns() - start)
+                ms = statistics.median(samples) / 1e6
+                print(f'6000-entry receipt: warm median {ms:.3f} ms (21 lookups)')
+                self.assertLess(ms, 2.)
+                # Installer projection works cold, without opening the detailed inventory.
+                with mock.patch.object(tools, 'install_source'), mock.patch.object(tools, 'collect_receipt', return_value=detailed):
+                    tools.install_runtime(prefix, lock)
+                with mock.patch.object(tools, '_runtime_index', side_effect=AssertionError('read detailed inventory')):
+                    self.assertNotIn('files_sha256', lookup()['dependencies']['python'])
+                    for exe in (samtools, entry):
+                        exe.chmod(0o644)
+                        with self.assertRaises(tools.ToolError):
+                            lookup()
+                        exe.chmod(0o755)
+                with mock.patch.dict(lock['tools'][tool], recipe='different-recipe'):
+                    with self.assertRaisesRegex(tools.ToolError, 'stale'):
+                        lookup()
+                row['version'] = 'wrong'
+                path.write_text(json.dumps(detailed))  # stale sidecar and in-process index cannot win
+                with self.assertRaisesRegex(tools.ToolError, 'stale'):
+                    lookup()
+
     def test_conda_content_and_archive_build_are_both_bound(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

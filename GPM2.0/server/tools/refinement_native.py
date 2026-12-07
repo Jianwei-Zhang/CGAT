@@ -118,7 +118,7 @@ def _stage(root, tool, groups, threads, run_id):
                 runtime_identities[path] = before
     if tool == "quartet" and "quartet" in runtime.get("tools", {}):
         source = source_location(Path(sys.prefix), lock["tools"]["quartet"])
-        for relative, expected in runtime["tools"]["quartet"]["files_sha256"].items():
+        for relative, expected in runtime["tools"]["quartet"].get("files_sha256", {}).items():
             path = source / "source" / relative
             before = stat_key(path)
             if digest(path) != expected or stat_key(path) != before:

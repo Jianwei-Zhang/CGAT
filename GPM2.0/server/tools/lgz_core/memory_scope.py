@@ -143,14 +143,17 @@ def counter(p):
     return int(v)
 
 
-def hierarchy(mount, leaf, v2, *, charge_swap=False):
+def hierarchy(mount, leaf, v2, *, charge_swap=False, require_readable_limits=False):
     """Return finite scopes, nearest first. Missing controller ≠ unlimited memory."""
     rows = []
     for p in (leaf, *leaf.parents):
         lim = p / ("memory.max" if v2 else "memory.limit_in_bytes")
         try:
             maximum = counter(lim)
-        except (PermissionError, FileNotFoundError):
+        except PermissionError:
+            if require_readable_limits:
+                raise
+        except FileNotFoundError:
             pass  # still inspect visible ancestors for tighter bounds
         else:
             if maximum == 0:

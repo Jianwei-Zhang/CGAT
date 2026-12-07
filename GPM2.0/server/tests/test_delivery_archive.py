@@ -105,6 +105,68 @@ class DeliveryArchiveTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'differs'):
                     proof.receipt(dest)
 
+    def test_invalid_compressor_frames_do_not_replace_previous_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            staging = root / 'sample'; staging.mkdir()
+            (staging / 'payload').write_text('sample')
+            output = root / 'delivery'
+            output.write_bytes(b'previous delivery')
+            for fmt, emitted in [('tar.gz', b'\x1f\x8b'), ('zip', b'PK\x03\x04'),
+                                 ('tar.gz', gzip.compress(b'wrong ISIZE')),
+                                 ('zip', b'PK\x03\x04' + b'PK\x05\x06' + bytes(18))]:
+                with self.subTest(fmt=fmt, length=len(emitted)):
+                    compressor = root / ('zip' if fmt == 'zip' else 'pigz')
+                    compressor.write_text(f'#!{sys.executable}\nimport sys\n' +
+                                          ('sys.stdin.buffer.read()\n' if fmt == 'tar.gz' else '') +
+                                          f'sys.stdout.buffer.write({emitted!r})\n')
+                    compressor.chmod(0o755)
+                    with patch.dict(os.environ, PATH=str(root)), self.assertRaisesRegex(ValueError, 'frame'):
+                        create_archive(staging, output, fmt, 1)
+                    self.assertEqual(output.read_bytes(), b'previous delivery')
+                    bad = root / 'bad'; bad.write_bytes(emitted)
+                    with self.assertRaisesRegex(ValueError, 'frame'):
+                        _validate_delivery_archive(bad, set(), fmt)
+
+    def test_tar_count_includes_padding_and_zip64_bounds_are_checked(self):
+        from delivery_archive import validate_frame
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            framed = root/'archive'
+            framed.write_bytes(gzip.compress(bytes(10240)))
+            validate_frame(framed, 'tar.gz', 10240 + (1 << 32))
+            with self.assertRaisesRegex(ValueError, 'frame'):
+                validate_frame(framed, 'tar.gz', 10240 - 512)
+            with patch.object(zipfile, 'ZIP64_LIMIT', 1), zipfile.ZipFile(framed, 'w') as z:
+                z.writestr('small', 'contents')
+                z.comment = b'with archive comment'
+            validate_frame(framed, 'zip')
+            damaged = bytearray(framed.read_bytes())
+            locator = damaged.index(b'PK\x06\x07')
+            damaged[locator+8:locator+16] = (2**63).to_bytes(8, 'little')
+            framed.write_bytes(damaged)
+            with self.assertRaisesRegex(ValueError, 'frame'):
+                validate_frame(framed, 'zip')
+
+    def test_legacy_attachment_preserves_compressed_file_sha(self):
+        import server_report
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'workspace'; root.mkdir()
+            (root / 'payload').write_bytes(b'example')
+            paths = []
+            for fmt in ('tar.gz', 'zip'):
+                path = root.parent / ('legacy.' + fmt)
+                create_archive(root, path, fmt, 1)
+                paths.append(path)
+            report = root / 'report'; report.mkdir()
+            for name in ('manifest.json', 'report.html', 'render_report.py'):
+                (report/name).write_text(name)
+            with patch.object(server_report, 'digest', wraps=server_report.digest) as read:
+                receipts = embed_report_in_delivery_archives(root, paths)
+            self.assertEqual(read.call_count, 1)  # ZIP only; tar already has the compressor digest
+            self.assertIn('legacy.zip', read.call_args.args[0].name)
+            self.assertEqual([r['sha256'] for r in receipts], [hashlib.sha256(p.read_bytes()).hexdigest() for p in paths])
+
     def test_single_pass_finalization_keeps_old_archives_on_second_build_failure(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

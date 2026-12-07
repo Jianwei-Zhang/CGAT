@@ -6,14 +6,16 @@ installs, substitutes another PATH tool, or accepts a different conda build.
 from __future__ import annotations
 
 import argparse
+from copy import deepcopy
+from functools import lru_cache
 import hashlib
 import json
 import os
 
 try:
-    from runtime_verification import strict_verify
+    from runtime_verification import RuntimeIdentity, strict_verify
 except ModuleNotFoundError:
-    from .runtime_verification import strict_verify
+    from .runtime_verification import RuntimeIdentity, strict_verify
 from pathlib import Path, PurePosixPath
 import platform
 import shutil
@@ -56,6 +58,8 @@ def digest(path):
 
 
 def fingerprint(value):
+    if isinstance(value, RuntimeIdentity):
+        return value.inventory_digest
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -253,42 +257,91 @@ def collect_receipt(prefix, lock, tool=None):
             "platform": architecture, "lock_sha256": fingerprint(lock), "tools": tools, "dependencies": dependencies}
 
 
+def _select(saved, tool):
+    if tool is None:
+        return saved
+    return {**saved, "tools": {tool: saved["tools"][tool]},
+            "dependencies": {k: saved["dependencies"][k] for k in TOOL_DEPENDENCIES[tool]}}
+
+
+def _normalized(saved):
+    return {**saved, **{group: {k: strip_source_backed_pyc(v) for k, v in saved[group].items()}
+                        for group in ("tools", "dependencies")}}
+
+
+def _receipt_stamp(st):
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _runtime_index(saved):
+    # Calculated at install, never by walking installed packages during resolution.
+    compact = {**saved, **{group: {k: {key: value for key, value in row.items() if key != "files_sha256"}
+                                    for k, row in saved[group].items()} for group in ("tools", "dependencies")}}
+    digests = {"all": fingerprint(saved)}
+    for name in saved["tools"]:
+        digests[name] = fingerprint(_select(saved, name))
+    return {"compact": compact, "digests": digests}
+
+
+@lru_cache(maxsize=8)
+def _read_index(path, stamp):
+    try:
+        index = json.loads(path.with_suffix(".index.json").read_bytes())
+        if index["stamp"] == list(stamp):
+            return index
+    except FileNotFoundError:
+        pass
+    # Older installations have only the detailed receipt. Build a read-only,
+    # process-local index once per revision; no install rights are required.
+    return _runtime_index(_normalized(json.loads(path.read_bytes())))
+
+
+def _check_entrypoint(prefix, lock, name, saved):
+    definition = lock["tools"][name]
+    commands = {"tgsgapcloser": "tgsgapcloser", "lrgapcloser": "LR_Gapcloser.sh"}
+    record = saved["tools"][name]
+    if name in commands:
+        pin = package_pin(definition, saved["platform"])
+        if pin is None or record.get("name") != pin["name"]:
+            raise ToolError(f"stale {name} package identity")
+        executable = prefix / "bin" / commands[name]
+    else:
+        executable = prefix / "bin/python"
+        script = (source_location(prefix, definition) / "quartet_runner.py" if name == "quartet" else
+                  Path(__file__).parent / "degap_core/bin/AutoGapfiller.py")
+        if record.get("revision") != definition["revision"] or not script.is_file() or not os.access(script, os.R_OK):
+            raise ToolError(f"missing {name} runtime: {script}")
+    if (record.get("version") != definition["version"]
+            or not executable.is_file() or not os.access(executable, os.X_OK)):
+        raise ToolError(f"missing or stale {name} runtime: {executable}")
+
+
 def validate_runtime(prefix=None, lock=None, tool=None):
     prefix = Path(prefix or sys.prefix).resolve()
     lock = lock or load_lock()
-    receipt_path = prefix / RECEIPT
-    if not receipt_path.is_file():
+    path = prefix / RECEIPT
+    if not path.is_file():
         raise ToolError("refinement runtime is not installed in the active environment; run install.sh and activate cgat-server")
-    saved = json.loads(receipt_path.read_text())
     if tool is not None and tool not in TOOLS:
         raise ToolError("unknown refinement tool")
-    actual = collect_receipt(prefix, lock, tool) if strict_verify() else None
-    if tool:
-        saved = {**saved, "tools": {tool: saved.get("tools", {}).get(tool)},
-                 "dependencies": {name: saved.get("dependencies", {}).get(name) for name in TOOL_DEPENDENCIES[tool]}}
-    if isinstance(saved, dict):
-        saved = dict(saved)
-        if isinstance(saved.get("tools"), dict):
-            saved["tools"] = {k: strip_source_backed_pyc(v) for k, v in saved["tools"].items()}
-        if isinstance(saved.get("dependencies"), dict):
-            saved["dependencies"] = {k: strip_source_backed_pyc(v) for k, v in saved["dependencies"].items()}
-    if actual is None:
-        if (saved.get("schema") != "cgat.refinement-runtime" or saved.get("lock_sha256") != fingerprint(lock)
-                or saved.get("platform") != current_platform()):
+    if strict_verify():
+        saved = _normalized(_select(json.loads(path.read_bytes()), tool))
+        actual = collect_receipt(prefix, lock, tool)
+        if saved != actual:
+            raise ToolError("refinement runtime receipt is stale or its content changed; rerun install.sh")
+    else:
+        index = _read_index(path, _receipt_stamp(path.stat()))
+        saved = _select(index["compact"], tool)
+        # The lock fingerprint binds the selected recipe, not just its version.
+        if (saved.get("schema") != "cgat.refinement-runtime" or saved.get("schema_version") != 1
+                or saved.get("lock_sha256") != fingerprint(lock) or saved.get("platform") != current_platform()):
             raise ToolError("stale refinement runtime receipt; rerun install.sh")
-        commands = {"tgsgapcloser": "tgsgapcloser", "lrgapcloser": "LR_Gapcloser.sh"}
         for name in ((tool,) if tool else TOOLS):
-            path = (prefix / "bin" / commands[name] if name in commands else
-                    source_location(prefix, lock["tools"][name]) / "quartet_runner.py" if name == "quartet" else
-                    Path(__file__).parent / "degap_core/bin/AutoGapfiller.py")
-            if not saved["tools"].get(name) or not path.is_file() or name in commands and not os.access(path, os.X_OK):
-                raise ToolError(f"missing {name} runtime: {path}")
-        actual = saved
-    if saved != actual:
-        raise ToolError("refinement runtime receipt is stale or its content changed; rerun install.sh")
-    expected_samtools = (prefix / "bin/samtools").resolve()
+            _check_entrypoint(prefix, lock, name, saved)
+        actual = RuntimeIdentity(deepcopy(saved), index["digests"][tool or "all"])
+    expected = (prefix / "bin/samtools").resolve()
     located = shutil.which("samtools")
-    if located is None or Path(located).resolve() != expected_samtools:
+    if not expected.is_file() or not os.access(expected, os.X_OK) or not located or Path(located).resolve() != expected:
         raise ToolError("FASTA indexing must use the managed samtools; activate cgat-server rather than substituting PATH tools")
     return actual
 
@@ -358,6 +411,12 @@ def install_runtime(prefix=None, lock=None, archive=None):
     install_source(prefix, lock["tools"]["quartet"], archive)
     receipt = collect_receipt(prefix, lock)
     target = prefix / RECEIPT
+    stamp = _write_receipt(target, receipt)
+    _write_receipt(target.with_suffix(".index.json"), {"stamp": stamp, **_runtime_index(receipt)})
+    return receipt
+
+
+def _write_receipt(target, receipt):
     fd, temporary = tempfile.mkstemp(prefix=".refinement-", dir=target.parent)
     try:
         with os.fdopen(fd, "w") as stream:
@@ -365,10 +424,10 @@ def install_runtime(prefix=None, lock=None, archive=None):
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, target)
+            os.replace(temporary, target)
+            return _receipt_stamp(os.fstat(stream.fileno()))
     finally:
         Path(temporary).unlink(missing_ok=True)
-    return receipt
 
 
 def main():

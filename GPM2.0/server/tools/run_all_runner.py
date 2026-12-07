@@ -764,6 +764,9 @@ class Runner:
         frozen_units = {row["unit_id"] for row in frozen["prefix"]} if frozen else set()
         if start is not None and self.units[start].unit_id in frozen_units:
             raise RunnerError("requested stage belongs to a frozen original-engine baseline; choose a downstream stage")
+        if start is not None:
+            target = self.units[start]
+            self.outer_checkpoints.check_direct_inputs(target.unit_id, target.command_relpath)
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         prior = load_prior_status(self.status_path)
         self.status_rows, abandoned = initial_status_rows(self.units, prior)
@@ -842,10 +845,9 @@ class Runner:
                         return 128 + self.received_signal
                     if start is not None and unit_index < start:
                         self._row(unit).update(state="skipped", ended_at=timestamp(), elapsed_seconds="0.000", exit_code="")
+                        atomic_write_status(self.status_path, self.status_rows)
                         self._event("SKIP_BREAKPOINT", unit, "elapsed=0.000s; not verified or executed")
                         continue
-                    if unit_index == start:
-                        self.outer_checkpoints.check_direct_inputs(unit.unit_id, unit.command_relpath)
                     if unit.unit_id in frozen_units:
                         row = self._row(unit)
                         row.update(state="success", ended_at=timestamp(), elapsed_seconds="0.000", exit_code="0")
@@ -857,6 +859,7 @@ class Runner:
                         valid, reason = self.outer_checkpoints.fast_validate(unit.unit_id)
                         if valid and prior.get(unit.unit_id, {}).get("state", "success") == "success":
                             self._row(unit).update(state="success", ended_at=timestamp(), elapsed_seconds="0.000", exit_code="0")
+                            atomic_write_status(self.status_path, self.status_rows)
                             self._event("SKIP_VALID", unit, f"elapsed=0.000s; {reason}")
                             continue
                         fast_prefix = False
