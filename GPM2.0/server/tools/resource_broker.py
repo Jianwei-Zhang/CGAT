@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 from contextlib import contextmanager, ExitStack
 from dataclasses import asdict, dataclass
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import hmac
 import json
@@ -21,7 +22,6 @@ import signal
 import socket
 import selectors
 import multiprocessing
-import pickle
 import stat
 import struct
 import subprocess
@@ -31,11 +31,11 @@ import threading
 import time
 
 if __package__:
-    from .dynamic_resources import ResourceRequest, START_TTL, _observation, _tier, Observation, job_headroom
+    from .dynamic_resources import ResourceRequest, START_TTL, _observation, _tier, Observation, job_headroom, discover_sample, _DiscoveryCache, SAMPLE_TTL
 else:
-    from dynamic_resources import ResourceRequest, START_TTL, _observation, _tier, Observation, job_headroom
+    from dynamic_resources import ResourceRequest, START_TTL, _observation, _tier, Observation, job_headroom, discover_sample, _DiscoveryCache, SAMPLE_TTL
 
-__all__ = ['ResourceBroker', 'BrokerClient', 'BrokerUnavailableError']
+__all__ = ['ResourceBroker', 'BrokerClient', 'BrokerUnavailableError', 'IsolatedSampler', 'OwnerSamples']
 
 ADDRESS = 'CGAT_RESOURCE_BROKER'
 TOKEN = 'CGAT_RESOURCE_TOKEN'
@@ -191,6 +191,13 @@ class _Attempt:
                 os.close(fd)
 
 
+@dataclass(frozen=True)
+class _Preparation:
+    ticket: str
+    request: ResourceRequest
+    owner: _Attempt
+
+
 def _label(s):
     if not isinstance(s, str) or not s.strip() or len(s) > 512:
         raise ValueError('invalid label')
@@ -239,49 +246,178 @@ _TIERS = {c.__name__: c for c in (job_headroom.FastSample, job_headroom.Admissio
                                   job_headroom.JobProcSample, job_headroom.ProcSample)}
 
 
-def _sample_main(conn, sampler, inherited_parent):
-    if inherited_parent is not None:
-        inherited_parent.close()  # a forked reader must still see owner EOF
-    os.setsid()
-    try:
-        with conn:
-            while conn.recv(1) == b's':
-                try:
-                    obs = _observation(sampler())
-                    value = None if obs.sample is None else {
-                        'tier': _tier(obs.sample), 'fields': tuple(obs.sample),
-                        'live': obs.accounted_live, 'allocation_room': obs.allocation_headroom_bytes}
-                    line = _encode({'value': value})
-                    if len(line) > MAX_LINE:
-                        raise ValueError('oversized sample')
-                except Exception:
-                    line = b'{"value":false}\n'
-                conn.sendall(line)
-    except (EOFError, BrokenPipeError, ConnectionResetError):
+@dataclass(frozen=True)
+class IsolatedSampler:
+    """Explicit opt-in: callback reads independently live external/shared data.
+
+    Process-local mutable state is not an accounting authority across this
+    boundary. Kernel discovery uses this path. Stateful owners use OwnerSamples.
+    """
+    callback: object
+    start_method: str = 'spawn'
+
+    def __call__(self):
+        return self.callback()
+
+
+class OwnerSamples:
+    """Publish a current observation in the owner; never detach its authority."""
+    deadline = 0
+
+    def __init__(self, initial=None):
+        self.publish(initial)
+
+    def publish(self, value):
+        obs = _observation(value)
+        self._current = Observation(obs.sample, None if obs.accounted_live is None else dict(obs.accounted_live),
+                                    obs.allocation_headroom_bytes)
+
+    def __call__(self):
+        return self._current
+
+    read = __call__
+
+    def close(self):
         pass
 
 
+def _close_except(keep):
+    for name in os.listdir('/proc/self/fd'):
+        fd = int(name)
+        if fd > 2 and fd not in keep:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _parent_signal(parent, sig):
+    if ctypes.CDLL(None).prctl(1, sig, 0, 0, 0) or os.getppid() != parent:
+        raise RuntimeError('helper lost its owner')
+
+
+def _kernel_scope():
+    # The owner's cgroup may change after broker startup. Never label a sample
+    # taken in the old namespace/hierarchy with the new allocation's budget.
+    return [Path('/proc/self/cgroup').read_text(),
+            *(os.stat('/proc/self/ns/' + ns).st_ino for ns in ('mnt', 'cgroup', 'pid'))]
+
+
+def _probe_once(out, sampler, context, parent):
+    os.setpgid(0, 0)
+    _parent_signal(parent, signal.SIGKILL)
+    _close_except({out.fileno()})
+    os.environ.clear()
+    os.environ.update(context['env'])
+    try:
+        if _kernel_scope() != context['scope']:
+            raise ValueError('owner and probe allocation differ')
+        obs = _observation(sampler())
+        if _kernel_scope() != context['scope']:
+            raise ValueError('probe allocation changed')
+        value = None if obs.sample is None else {
+            'tier': _tier(obs.sample), 'fields': tuple(obs.sample),
+            'live': obs.accounted_live, 'allocation_room': obs.allocation_headroom_bytes}
+        line = _encode({'value': value})
+        if len(line) > MAX_LINE:
+            raise ValueError('oversized sample')
+    except Exception:
+        line = b'{"value":false}\n'
+    out.sendall(line)
+
+
+def _sample_main(conn, sampler, parent, forked, timeout):
+    # This process watches; it NEVER runs a potentially blocking probe itself.
+    # Pin the probe leader until the final group signal, then reap adoptees.
+    if forked:
+        _close_except({conn.fileno()})
+    dead = False
+    def owner_lost(*_):
+        nonlocal dead
+        dead = True
+    signal.signal(signal.SIGTERM, owner_lost)
+    _parent_signal(parent, signal.SIGTERM)
+    if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0):
+        raise RuntimeError('probe watchdog requires subreaping')
+    os.setsid()
+    command = bytearray()
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    with conn:
+        while not dead and os.getppid() == parent:
+            if not select.select([conn], [], [], .05)[0]:
+                continue
+            chunk = conn.recv(MAX_LINE + 1 - len(command))
+            command.extend(chunk)
+            if not chunk or len(command) > MAX_LINE:
+                return
+            if not command.endswith(b'\n'):
+                continue
+            context = json.loads(command)
+            command.clear()
+            inp, out = socket.socketpair()
+            with inp, out:
+                watchdog = os.getpid()
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        _probe_once(out, sampler, context, watchdog)
+                    finally:
+                        os._exit(0)
+                out.close()
+                os.setpgid(pid, pid)
+                end = time.monotonic() + timeout
+                frame = bytearray()
+                try:
+                    while not dead and os.getppid() == parent and time.monotonic() < end:
+                        ready = select.select([conn, inp], [], [], .05)[0]
+                        if conn in ready:  # EOF or protocol violation during probe
+                            return
+                        if inp in ready:
+                            data = inp.recv(MAX_LINE + 1 - len(frame))
+                            if not data or len(frame) + len(data) > MAX_LINE:
+                                return
+                            frame.extend(data)
+                            if frame.endswith(b'\n'):
+                                break
+                    else:
+                        return
+                finally:
+                    os.killpg(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                    _drain_group(pid)
+                try:
+                    conn.sendall(frame)
+                except (ConnectionResetError, BrokenPipeError):
+                    return
+
+
+def _same_definition(value, cls):
+    other = type(value)
+    return (other is cls or (other.__name__ == cls.__name__ and
+            os.path.realpath(sys.modules[other.__module__].__file__) ==
+            os.path.realpath(sys.modules[cls.__module__].__file__)))
+
+
+def _broker_meter(sampler):
+    if _same_definition(sampler, OwnerSamples):
+        return sampler
+    if _same_definition(sampler, _DiscoveryCache) or sampler is discover_sample:
+        entry = getattr(sys.modules['__main__'], '__file__', '')
+        sampler = IsolatedSampler(discover_sample, 'fork' if entry.startswith('<') else 'spawn')
+    if not _same_definition(sampler, IsolatedSampler):
+        raise ValueError('broker requires OwnerSamples or an explicitly IsolatedSampler; refusing detached callback')
+    return _Meter(sampler)
+
+
 class _Meter:
-    """One isolated sampler; only complete, size-bounded data (not pickles)
-    crosses back into the owner. Control stays responsive to partial frames.
-    """
     def __init__(self, sampler):
-        # Spawn normally, including when the owner already has other threads.
-        # Local closures/interactive launchers can use fork only BEFORE threads.
-        main = getattr(sys.modules['__main__'], '__file__', '')
-        need_fork = not main or main.startswith('<')
-        try:
-            pickle.dumps(sampler)
-        except (pickle.PickleError, AttributeError, TypeError):
-            need_fork = True
-        except RuntimeError:
-            pass  # multiprocessing primitives serialize only during spawn
-        if need_fork and (not LINUX or len(os.listdir('/proc/self/task')) != 1):
-            raise ValueError('multithreaded broker requires a spawnable sampler and entrypoint')
-        ctx = multiprocessing.get_context('fork' if need_fork else 'spawn')
+        method = sampler.start_method
+        if method not in ('spawn', 'fork') or (method == 'fork' and len(os.listdir('/proc/self/task')) != 1):
+            raise ValueError('fork sampler requires a single-threaded owner')
+        ctx = multiprocessing.get_context(method)
         self.conn, child = socket.socketpair()
         self.conn.setblocking(False)
-        self.proc = ctx.Process(target=_sample_main, args=(child, sampler, self.conn if need_fork else None), daemon=True)
+        self.proc = ctx.Process(target=_sample_main, args=(child, sampler, os.getpid(), method == 'fork', PROBE_SECONDS), daemon=True)
         try:
             self.proc.start()
         except BaseException:
@@ -293,6 +429,8 @@ class _Meter:
         self.frame = bytearray()
         self.value = None
         self.failed = False
+        self.unconsumed = False
+        self.context = None
 
     def expire(self):
         if self.deadline and time.monotonic() >= self.deadline:
@@ -300,7 +438,7 @@ class _Meter:
             self.failed = True
             self.kill()
 
-    def read(self):
+    def read(self, *, collect_only=False):
         self.expire()
         if self.failed:
             return False
@@ -321,33 +459,41 @@ class _Meter:
                 if isinstance(value, dict):
                     value = Observation(_TIERS[value['tier']](*value['fields']), value['live'], value['allocation_room'])
                 self.value = value
+                self.unconsumed = True
                 self.refresh, self.deadline = now + .25, 0
-            if now >= self.refresh:
-                self.conn.sendall(b's')
+            if collect_only:
+                return _PENDING
+            context = {'env': dict(os.environ), 'scope': _kernel_scope()}
+            if self.context != context or (now >= self.refresh and not
+                    (self.unconsumed and now < self.refresh + SAMPLE_TTL - .25)):
+                frame = _encode(context)
+                if len(frame) > MAX_LINE:
+                    raise ValueError('oversized meter context')
+                self.conn.sendall(frame)
+                self.context = context
                 self.deadline = now + PROBE_SECONDS
                 return _PENDING
+            self.unconsumed = False
             return self.value
         except (OSError, ValueError, KeyError, TypeError):
             self.failed = True
             return False
 
     def kill(self):
-        # The child remains ours and unreaped, pinning the number until join.
-        if self.proc.exitcode is None:
-            try:
-                if os.getpgid(self.proc.pid) == self.proc.pid:
-                    os.killpg(self.proc.pid, signal.SIGKILL)
-                else:
-                    self.proc.kill()
-            except ProcessLookupError:
-                pass
+        # EOF/SIGTERM instruct the independent watchdog to drain its probe
+        # group. Killing the watchdog first would orphan an in-flight probe.
+        if self.proc.is_alive():
+            self.proc.terminate()
 
     def close(self):
         self.conn.close()
         self.kill()
-        self.proc.join(1)
+        end = time.monotonic()+2
+        while self.proc.is_alive() and time.monotonic() < end:
+            time.sleep(.01)
         if self.proc.is_alive():
-            raise BrokerUnavailableError('sampler did not exit')
+            raise BrokerUnavailableError('sampler watchdog did not exit')
+        self.proc.join()
         self.proc.close()
 
 
@@ -365,6 +511,7 @@ class _Server:
         self.sel = selectors.DefaultSelector()
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.clients = {}
+        self.lane = ThreadPoolExecutor(1, thread_name_prefix="resource-transitions")
         try:
             self.listener.bind(owner._address)
             self.listener.listen(MAX_CONNECTIONS)
@@ -376,10 +523,14 @@ class _Server:
 
     def drop(self, sock):
         self.clients.pop(sock, None)
-        self.sel.unregister(sock)
+        try:
+            self.sel.unregister(sock)
+        except KeyError:
+            pass  # complete frame: response-only socket
         sock.close()
 
     def close(self):
+        self.lane.shutdown(wait=True, cancel_futures=True)
         for sock in list(self.clients):
             self.drop(sock)
         self.sel.close()
@@ -387,7 +538,9 @@ class _Server:
 
     def serve(self):
         scan = 0
-        while not self.owner._stop.is_set():
+        active = monitor = None
+        last_service = time.monotonic()
+        while not self.owner._stop.is_set() or active is not None:
             for key, _ in self.sel.select(0.025):
                 sock = key.fileobj
                 if sock is self.listener:
@@ -397,27 +550,47 @@ class _Server:
                         except BlockingIOError:
                             break
                         if len(self.clients) >= MAX_CONNECTIONS:
-                            self.drop(next(iter(self.clients)))
+                            idle = next((s for s, state in self.clients.items() if state[2] is None), None)
+                            if idle is None:
+                                conn.close()
+                                continue
+                            self.drop(idle)
                         conn.setblocking(False)
                         self.clients[conn] = [time.monotonic() + FRAME_SECONDS, bytearray(), None]
                         self.sel.register(conn, selectors.EVENT_READ)
                 elif sock in self.clients:
                     self.handle(sock)
             now = time.monotonic()
+            if now - last_service > HEARTBEAT_SECONDS / 2:
+                self.owner._service_resumed = now  # server pause is not proof of peer failure
+            self.owner._selector_tick = last_service = now
+            if active and active[0].done():
+                future, sock, msg, peer, end = active
+                active = None
+                row = future.result()
+                if row['status'] == 'queued' and now < end:
+                    self.clients[sock][2] = (min(end, now+.05), msg, peer, end)
+                else:
+                    self.send(sock, row)
+            if self.owner._stop.is_set():
+                # Do not lose an already committed terminal reply just because
+                # the coordinator noticed zero leases before the next select.
+                continue
             due = []
             for sock, (deadline, _, pending) in list(self.clients.items()):
-                if pending and now >= pending[0]:
+                if pending is not None and pending[0] <= now:
                     due.append((sock, pending))
-                elif not pending and now >= deadline:
+                elif pending is None and now >= deadline:
                     self.drop(sock)
-            if now >= scan:
-                self.owner._monitor()
-                scan = now + 0.1
-            # Service ready control frames and timers between *each* admission,
-            # rather than letting a batch of journal writes starve heartbeats.
-            if due:
-                sock, pending = min(due, key=lambda item: item[1][0])
-                self.reply(sock, *pending[1:])
+            if now >= scan and (monitor is None or monitor.done()):
+                if monitor is not None:
+                    monitor.result()
+                monitor = self.lane.submit(self.owner._monitor)
+                scan = now + .1
+            if due and active is None:
+                sock, (_, msg, peer, end) = min(due, key=lambda item: item[1][0])
+                self.clients[sock][2] = (math.inf, msg, peer, end)
+                active = (self.lane.submit(self.dispatch, msg, peer), sock, msg, peer, end)
 
     def handle(self, sock):
         try:
@@ -442,30 +615,31 @@ class _Server:
                 self.send(sock, {'status': 'denied', 'reason': 'invalid_token'})
                 return
             end = time.monotonic() + _wait_seconds(msg.get('wait_seconds', 0))
-            if msg.get('op') == 'request':
-                state[2] = (time.monotonic(), msg, _peer(sock), end)
+            # One complete frame owns a response, including after SHUT_WR.
+            self.sel.unregister(sock)
+            peer = _peer(sock)
+            if msg.get('op') == 'status':
+                self.send(sock, self.dispatch(msg, peer))
+            elif sum(v[2] is not None for v in self.clients.values()) >= MAX_CONNECTIONS-1:
+                self.send(sock, {'status': 'denied', 'reason': 'broker_busy'})
             else:
-                self.reply(sock, msg, _peer(sock), end)
+                state[2] = (time.monotonic(), msg, peer, end)
         except (OSError, TypeError, ValueError, IndexError, RecursionError):
             self.send(sock, {'status': 'denied', 'reason': 'invalid_request'})
 
-    def reply(self, sock, msg, peer, end):
+    def dispatch(self, msg, peer):
         try:
-            row = self.owner._dispatch(msg, peer)
-            if row['status'] == 'queued' and time.monotonic() < end:
-                self.clients[sock][2] = (min(end, time.monotonic()+.1), msg, peer, end)
-                return
+            return self.owner._dispatch(msg, peer)
         except _JournalError:
-            row = {'status': 'denied', 'reason': 'journal_failure'}
+            return {'status': 'denied', 'reason': 'journal_failure'}
         except (KeyError, ValueError, TypeError, IndexError, OverflowError, OSError):
-            row = {'status': 'denied', 'reason': 'invalid_request'}
-        self.send(sock, row)
+            return {'status': 'denied', 'reason': 'invalid_request'}
 
     def send(self, sock, row):
         try:
             sock.sendall(_encode(row))
         except OSError:
-            if row['status'] == 'grant':
+            if row['status'] in ('grant', 'ready'):
                 self.owner._draining = True  # ambiguous delivery
         finally:
             self.drop(sock)
@@ -474,7 +648,9 @@ class _Server:
 # Keep even a slow local filesystem out of the owner's shutdown path. Only the
 # append fd crosses exec. A lost acknowledgement is a durability error, never
 # permission to reconstruct reservations from the diagnostic log.
-_JOURNAL = """import os,socket,sys
+_JOURNAL = """import ctypes,os,signal,socket,sys
+if sys.platform.startswith('linux') and (ctypes.CDLL(None).prctl(1,signal.SIGKILL,0,0,0) or os.getppid()!=int(sys.argv[3])):
+    sys.exit(1)
 with socket.socket(fileno=int(sys.argv[1])) as sock, sock.makefile('rb') as src:
     fd=int(sys.argv[2])
     for line in src:
@@ -499,7 +675,7 @@ class _Journal:
             self.sock, child = socket.socketpair()
             try:
                 with child:
-                    self.proc = subprocess.Popen([sys.executable, '-ISc', _JOURNAL, str(child.fileno()), str(fd)],
+                    self.proc = subprocess.Popen([sys.executable, '-ISc', _JOURNAL, str(child.fileno()), str(fd), str(os.getpid())],
                                                  pass_fds=(child.fileno(), fd))
                 self.sock.settimeout(0.8)
             except BaseException:
@@ -528,6 +704,10 @@ class ResourceBroker:
         self.runtime_dir = Path(runtime_dir).absolute()
         self.journal_path = journal_path
         self._lock = threading.RLock()
+        self._live_lock = threading.Lock()
+        self._service_resumed = 0
+        self._selector_tick = time.monotonic()
+        self._prep = None
         self._attempts = {}
         self._ended = set()
         self._draining = False
@@ -549,7 +729,8 @@ class ResourceBroker:
             self._journal = _Journal(Path(path).absolute())
             setup.callback(self._journal.close)
             self._capable = _can_supervise()
-            self._meter = _Meter(self.ledger.sampler) if self._capable else None
+            self._source_sampler = self.ledger.sampler
+            self._meter = _broker_meter(self._source_sampler) if self._capable else None
             if self._meter is not None:
                 setup.callback(self._meter.close)
             self._server = _Server(self)
@@ -580,18 +761,26 @@ class ResourceBroker:
     def _finish(self, key, status, peak=None):
         self._log('finished', lease_id=key, exit_status=status, observed_peak_bytes=peak)
         self.ledger.finished(key, status=status, observed_peak_bytes=peak)
-        self._attempts.pop(key).close()
+        with self._live_lock:
+            self._attempts.pop(key).close()
         self._ended.add(key)
 
     def _monitor(self):
         with self._lock:
             now = time.monotonic()
             if self._meter is not None and self._meter.deadline:
-                self._meter.read()  # collect completed probes even if a requester leaves
+                self._meter.read(collect_only=True)  # collect completed probes even if a requester leaves
+            if self._prep:
+                try:
+                    if self._prep.owner.peer_gone() or now >= self._prep.owner.deadline:
+                        self._draining = True  # ambiguous preparation is not a reusable slot
+                except (OSError, ValueError, IndexError):
+                    self._draining = True
             for key, a in list(self._attempts.items()):
                 try:
                     lost = a.peer_gone()
-                    stalled = a.guarded and now - a.last_beat >= HEARTBEAT_SECONDS
+                    stalled = (a.guarded and now - self._selector_tick < HEARTBEAT_SECONDS/2
+                               and now - max(a.last_beat, self._service_resumed) >= HEARTBEAT_SECONDS)
                     if lost or stalled or (a.pid is None and now >= a.deadline):
                         self._draining = a.cancelled = True
                     if a.cancelled and a.pid:
@@ -635,11 +824,21 @@ class ResourceBroker:
             fds.pop_all()
 
     def _request(self, msg, peer):
-        req = ResourceRequest(**{k: v for k, v in msg.items() if k not in ('op', 'wait_seconds', 'ready_group')})
+        req = ResourceRequest(**{k: v for k, v in msg.items() if k not in ('op', 'wait_seconds', 'ready_group', 'prep_id')})
         if self._draining:
             return {'status': 'denied', 'reason': 'draining'}
         if not self._capable:
-            return {'status': 'unsupported', 'reason': 'supervision_unavailable'}
+            return {'status': 'unsupported', 'reason': 'supervision_unavailable', 'detail': 'verified foreground containment is unavailable'}
+        if self.ledger.sampler is not self._source_sampler:
+            return {'status': 'denied', 'reason': 'sampling_authority_changed'}
+        preparing = msg['op'] == 'prepare'
+        if 'ready_group' in msg:
+            row = _stat(peer[0])
+            slot = self._prep
+            if (not slot or msg.get('prep_id') != slot.ticket or req != slot.request or
+                    not row or row[1] != slot.owner.peer[0] or row[-1] != peer[1] or slot.owner.peer_gone()):
+                raise ValueError('no matching preparation slot')
+            slot.owner.deadline = time.monotonic() + START_TTL
         reading = self._meter.read()
         if reading is _PENDING:
             return {'status': 'queued', 'reason': 'sampling', 'retry_after': .1}
@@ -651,7 +850,13 @@ class ResourceBroker:
                 # Atomic private path: verify the *already waiting* direct child
                 # before charging. No native exec before delivery of this grant.
                 self._bind(a, msg['ready_group'], True)
-            status, value = self.ledger._admit(req, reading)
+            status, value = self.ledger._admit(req, reading, prepare_only=preparing)
+            if preparing and self._prep is not None and status in ('ready', 'queued'):
+                return {'status': 'queued', 'reason': 'preparation_slot', 'retry_after': .1}
+            if status == 'ready':
+                ticket = secrets.token_hex(16)
+                self._prep = _Preparation(ticket, req, a)
+                return {'status': 'ready', 'prep_id': ticket}
             if status != 'grant':
                 return dict(status=status, **value)
             key = value.lease_id
@@ -660,7 +865,11 @@ class ResourceBroker:
             if a.guarded:
                 self.ledger.started(key, pid=a.pid, pgid=a.pid, start_ticks=a.ticks)
                 self._log('started', lease_id=key, pid=a.pid, start_ticks=a.ticks)
-            self._attempts[key] = a
+            with self._live_lock:
+                a.last_beat = time.monotonic()
+                self._attempts[key] = a
+                if a.guarded:
+                    self._prep = None  # now fully charged; next preparation may proceed
             return dict(status='grant', expires_mono=deadline, **asdict(value))
         finally:
             if key not in self._attempts:
@@ -670,12 +879,8 @@ class ResourceBroker:
 
     def _dispatch(self, msg, peer):
         op = msg['op']
-        with self._lock:
-            if self._stop.is_set():
-                return {'status': 'denied', 'reason': 'draining'}
-            if op == 'request':
-                return self._request(msg, peer)
-            if op == 'status':
+        if op == 'status':
+            with self._live_lock:
                 data = self.ledger.snapshot()
                 data['draining'] |= self._draining
                 data['supervision_available'] = self._capable
@@ -685,6 +890,18 @@ class ResourceBroker:
                         a.last_beat = time.monotonic()
                     data['cancelled'] = not a or a.cancelled
                 return dict(status='ok', **data)
+        with self._lock:
+            if self._stop.is_set():
+                return {'status': 'denied', 'reason': 'draining'}
+            if op in ('request', 'prepare'):
+                return self._request(msg, peer)
+            if op == 'release_prepare':
+                if self._prep and self._prep.ticket == msg['prep_id']:
+                    if peer != self._prep.owner.peer:
+                        raise ValueError('wrong preparer')
+                    self.ledger._withdraw(self._prep.request)
+                    self._prep = None
+                return {'status': 'ok'}
             if op == 'cancel':
                 scope = _label(msg['scope'])
                 disconnected = msg.get('disconnected', False)
@@ -746,25 +963,28 @@ class ResourceBroker:
             while time.monotonic() < end:
                 self._monitor()
                 with self._lock:
-                    if not any(a.pid and not (_gone(a.pid) and self._journal_error)
+                    if self._prep is None and not any(a.pid and not (_gone(a.pid) and self._journal_error)
                                for a in self._attempts.values()):
                         break
                 time.sleep(.025)
         finally:
             self._stop.set()
             self._thread.join()
+            self._server.lane.shutdown(wait=True, cancel_futures=True)
             try:
                 for a in self._attempts.values():
                     a.close()
                 unresolved = len(self._attempts)
                 try:
-                    self._log('shutdown', unresolved=unresolved)
+                    self._log('shutdown', unresolved=unresolved, preparation_pending=self._prep is not None)
                 except _JournalError:
                     pass
             finally:
                 self._cleanup.close()
-        if unresolved or self._journal_error:
+        if unresolved or self._journal_error or self._prep is not None:
             reason = f'{unresolved} leases without exit proof or terminal record'
+            if self._prep is not None:
+                reason += '; unresolved preparation'
             if self._journal_error:
                 reason += '; journal_failure'
             raise BrokerUnavailableError(reason) from exc[1]
@@ -789,11 +1009,23 @@ class BrokerClient:
                 sock.settimeout(timeout)
                 sock.connect(self.address)
                 sock.sendall(_encode(dict(fields, op=op, token=self._token)))
+                if getattr(self, '_pulse', None):
+                    # A local journal commit can be queued behind other valid
+                    # commits. Renew caller liveness, never the RPC deadline.
+                    end = time.monotonic() + timeout
+                    while not select.select([sock], [], [], .15)[0]:
+                        self._pulse()
+                        if time.monotonic() >= end:
+                            raise TimeoutError('broker acknowledgement timeout')
+                    sock.settimeout(max(.001, end - time.monotonic()))
                 with sock.makefile('rb') as reader:
                     row = _read(reader)
-            if row.get('status') not in (('grant', 'queued') if op == 'request' else ('ok',)):
+            expected = {'request': ('grant', 'queued'), 'prepare': ('ready', 'queued')}.get(op, ('ok',))
+            if row.get('status') not in expected:
                 raise BrokerUnavailableError(f"{op}: {row.get('reason', 'unexpected response')}")
             return row
+        except TimeoutError as e:
+            raise BrokerUnavailableError(f'{op}: broker timeout') from e
         except (OSError, ValueError, EOFError) as e:
             raise BrokerUnavailableError(f'{op}: broker unavailable') from e
 
@@ -812,7 +1044,7 @@ class BrokerClient:
             left = 12 if deadline is None else min(12, deadline - time.monotonic())
             if left <= 0:
                 raise BrokerUnavailableError('admission timeout')
-            result = self._call('request', timeout=left, **req)
+            result = self._call('request', timeout=left, wait_seconds=min(.8*left, PROBE_SECONDS), **req)
             if result['status'] == 'grant':
                 return result
             time.sleep(min(max(0.01, poll_interval), left))
@@ -841,16 +1073,35 @@ class BrokerClient:
         argv = [os.fsdecode(v) for v in argv]
         if not argv or not argv[0] or any('\x00' in v for v in argv):
             raise ValueError('invalid argv')
-        spec = _encode(dict(address=self.address, token=self._token, req=req,
-                            caller_pid=os.getpid(), argv=argv))
-        if not self._call('status').get('supervision_available'):
-            raise BrokerUnavailableError('supervision_unavailable')
-        parent, child = socket.socketpair()
+        if cwd is not None and not os.path.isdir(cwd):
+            raise FileNotFoundError(cwd)
+        return self._launch_guardian(argv, req, cwd, env, stdout, stderr)
+
+    def _prepare(self, req):
+        while True:
+            row = self._call('prepare', wait_seconds=1, **req)
+            if row['status'] == 'ready':
+                return row['prep_id']
+            time.sleep(.1)
+
+    def _launch_guardian(self, argv, req, cwd, env, stdout, stderr):
+        ticket = self._prepare(req)
+        try:
+            parent, child = socket.socketpair()
+        except BaseException:
+            self._call('release_prepare', prep_id=ticket)
+            raise
         with parent, child:
             parent.settimeout(HEARTBEAT_SECONDS + 1)
-            proc = subprocess.Popen([sys.executable, '-B', os.path.abspath(__file__), str(child.fileno())],
-                                    pass_fds=(child.fileno(),), cwd=cwd, env=env,
-                                    start_new_session=True, stdout=stdout, stderr=stderr)
+            try:
+                spec = _encode(dict(address=self.address, token=self._token, req=req, prep_id=ticket,
+                                    caller_pid=os.getpid(), argv=argv))
+                proc = subprocess.Popen([sys.executable, '-B', os.path.abspath(__file__), str(child.fileno())],
+                                        pass_fds=(child.fileno(),), cwd=cwd, env=env,
+                                        start_new_session=True, stdout=stdout, stderr=stderr)
+            except BaseException:
+                self._call('release_prepare', prep_id=ticket)  # no executable received the gate
+                raise
             child.close()
             try:
                 parent.sendall(spec)
@@ -872,6 +1123,14 @@ class BrokerClient:
                     proc.kill()
                     proc.wait(1)
                     raise BrokerUnavailableError('supervisor drain timed out') from e
+                finally:
+                    if sys.exc_info()[0] is not None and proc.poll() is not None:
+                        # Only withdraw a still-pending preparation after proving
+                        # the guardian exited. Never refund a dispatched grant.
+                        try:
+                            self._call('release_prepare', prep_id=ticket)
+                        except BrokerUnavailableError:
+                            pass  # original failure wins; stale slot is not reusable
 
 
 def _guardian_result(sock):
@@ -963,6 +1222,12 @@ def _run_guardian(control, spec):
         raise BrokerUnavailableError('subreaper unavailable')
     req = spec['req']
     client = BrokerClient(spec['address'], spec['token'], req['scope'])
+    def pulse():
+        try:
+            control.sendall(_encode({'heartbeat': True}))
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # finish the verified drain even if the caller has left
+    client._pulse = pulse
     key = None
     reader, writer = os.pipe()
     try:
@@ -982,7 +1247,7 @@ def _run_guardian(control, spec):
                 if select.select([control], [], [], 0)[0] or os.getppid() != spec['caller_pid']:
                     raise BrokerUnavailableError('caller disconnected before launch')
                 control.sendall(_encode({'heartbeat': True}))
-                grant = client._call('request', timeout=2, ready_group=group, **req)
+                grant = client._call('request', timeout=12, ready_group=group, prep_id=spec['prep_id'], **req)
                 if grant['status'] == 'grant':
                     key = grant['lease_id']
                     break

@@ -1,7 +1,7 @@
 """Node-local, pre-exec reservations. This module never spawns or signals a task."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass
 import math
 import os
 from pathlib import Path
@@ -131,6 +131,22 @@ def _tier(sample):
     raise ValueError('unsupported sample class')
 
 
+def _cap_probe(env, cap):
+    if not os.path.isabs(env.get('GPM_JOB_MEMORY_PROBE', '')):
+        raise ValueError('cannot meter explicit budget without cap-aware probe')
+    # The configured executable is the authority for this invocation's
+    # scope and effective cap. Never price a smaller CLI cap with a probe
+    # run against the parent's larger budget. Zero is a valid live bound.
+    try:
+        raw = subprocess.check_output([env['GPM_JOB_MEMORY_PROBE']], env=env,
+                                      stderr=subprocess.DEVNULL, timeout=4).strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        raise ValueError('configured memory probe unavailable') from e
+    if not raw.isdigit() or len(raw) > 20 or int(raw) > cap:
+        raise ValueError('probe room incompatible with effective budget')
+    return int(raw)
+
+
 def discover_sample(*, proc=Path('/proc'), memory_limit_gib=None):
     """Read-only adapter. A launcher probe returns additional bytes, not a cap.
 
@@ -151,23 +167,18 @@ def discover_sample(*, proc=Path('/proc'), memory_limit_gib=None):
         cap = memory_scope.positive(env[cap_var])
         if cap < GIB // 4:
             raise ValueError('invalid explicit budget')
-        if not os.path.isabs(env.get('GPM_JOB_MEMORY_PROBE', '')):
-            raise ValueError('cannot meter explicit budget without cap-aware probe')
-        # The configured executable is the authority for this invocation's
-        # scope and effective cap. Never price a smaller CLI cap with a probe
-        # run against the parent's larger budget. Zero is a valid live bound.
-        try:
-            raw = subprocess.check_output([env['GPM_JOB_MEMORY_PROBE']], env=env,
-                                          stderr=subprocess.DEVNULL, timeout=4).strip()
-        except (OSError, subprocess.SubprocessError) as e:
-            raise ValueError('configured memory probe unavailable') from e
-        if not raw.isdigit() or len(raw) > 20 or int(raw) > cap:
-            raise ValueError('probe room incompatible with effective budget')
-        room = int(raw)
+        room = _cap_probe(env, cap)
         return job_headroom.AdmissionSample(at, cap, room, room, room, 0, 'explicit_probe')
     declared, _ = memory_scope.declared_cap(env, proc)  # invalid cap is terminal
-    grant = job_headroom.scheduler_headroom(include_limit=True)
-    room, source, _ = grant
+    cap_probe = bool(declared is not None and env.get('GPM_JOB_MEMORY_PROBE'))
+    if cap_probe:
+        # Only a probe explicitly invoked against the effective allocation can
+        # price a declaration when kernel discovery cannot identify its owner.
+        room = _cap_probe(dict(env, GPM_JOB_MEMORY_LIMIT_BYTES=str(declared)), declared)
+        grant = (room, 'launcher', None)
+    else:
+        grant = job_headroom.scheduler_headroom(include_limit=True)
+    room, source, scheduler_limit = grant
     if 'GPM_JOB_MEMORY_PROBE' in env and env['GPM_JOB_MEMORY_PROBE']:
         if source != 'launcher' or room is None:
             raise ValueError('configured memory probe unavailable')
@@ -176,6 +187,17 @@ def discover_sample(*, proc=Path('/proc'), memory_limit_gib=None):
     local = (None, 'local', None) if source == 'launcher' else grant
     sample = job_headroom.fast_job_sample(local, proc=proc, env=env)
     if sample is not None:
+        if type(sample) is job_headroom.AdmissionSample and (declared is not None or scheduler_limit is not None):
+            if cap_probe:
+                covering_room = room
+            elif scheduler_limit is not None and room is not None and 0 <= room <= scheduler_limit:
+                # The verified scheduler reports both allocation and remainder
+                # for the job, not just this leaf. Price a tighter declaration
+                # against that job-wide charge, not against the leaf's usage.
+                covering_room = max(0, min(declared or scheduler_limit, scheduler_limit) - (scheduler_limit-room))
+            else:
+                raise ValueError('no job-wide live charge for declared cap')
+            sample = sample._replace(own=min(covering_room, sample.own), bound=min(covering_room, sample.bound))
         if type(sample) is job_headroom.JobProcSample:
             # Dedicated job RSS can price a job budget, not an unreadable
             # *shared ancestor*. Refuse ambiguous finite controller charges.
@@ -300,7 +322,7 @@ class ResourceLedger:
                 reading = False  # invalid, distinct from unknown/None
             return self._admit(req, reading)
 
-    def _admit(self, req, reading):
+    def _admit(self, req, reading, *, prepare_only=False):
         with self._lock:
             now = time.monotonic()
             self._pending = {k: p for k, p in self._pending.items() if now - p.seen < PENDING_TTL}
@@ -321,7 +343,7 @@ class ResourceLedger:
             if reason and (reason == 'invalid_meter' or (bounds is None and self.strict_cap)):
                 return 'denied', {'reason': 'draining', 'detail': reason}
             p = self._pending.setdefault(req.key, _Waiting(req, now, now))
-            if req != p.request:
+            if astuple(req) != astuple(p.request):
                 return 'denied', {'reason': 'changed_request'}
             p.seen = now
             cpu = self.total_cpu - sum(v.grant.cpu for v in self._leases.values())
@@ -340,6 +362,8 @@ class ResourceLedger:
                     older.append(candidate)
             if reason:
                 return 'queued', {'reason': reason, 'retry_after': 0.25}
+            if prepare_only:
+                return 'ready', {}  # pending, no CPU/RAM reservation or bypass consumed
             for candidate in older:
                 candidate.bypasses += 1
             self._epoch = max(self._epoch + 1, time.monotonic_ns())
@@ -373,9 +397,15 @@ class ResourceLedger:
             self._pending = {k: p for k, p in self._pending.items() if p.request.scope != scope}
             return [k for k, v in self._leases.items() if v.request.scope == scope]
 
+    def _withdraw(self, req):
+        with self._lock:
+            pending = self._pending.get(req.key)
+            if pending and astuple(pending.request) == astuple(req):
+                del self._pending[req.key]
+
     def snapshot(self):
         with self._lock:
             return dict(total_cpu=self.total_cpu, granted_cpu=sum(v.grant.cpu for v in self._leases.values()),
                         active_leases=len(self._leases), headroom_source=self._source,
                         sample_at_mono=None if self._previous is None else self._previous.at,
-                        draining=bool(self._reason), reason=self._reason, queued=len(self._pending))
+                        draining=self._reason not in (None, 'not_sampled'), meter_ready=self._previous is not None, reason=self._reason, queued=len(self._pending))
