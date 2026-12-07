@@ -21,7 +21,7 @@ from run_resources import execution_threads, update_resources
 from refinement_config import (resolve, save_request, load_request, preflight, json_file, validate_config, CONFIG)
 from refinement_tools import fingerprint
 from refinement_recipes import select_tools, select_reads
-from refinement_batch import execute_batch, publish_batch, check_seal, baseline_seal
+from refinement_batch import execute_batch, publish_batch, check_aliases, check_seal, baseline_seal
 from refinement_commit import current_publication, recover_publication, targets
 from refinement_delivery import validate_delivery
 from job_final_catalog import publish_catalog, validate_catalog
@@ -108,7 +108,7 @@ def run(root, lock, request, *, max_parallel_tools=None):
     print(f"[REFINE CHECK] LGZ baseline ready in {time.monotonic() - validated:.2f}s", flush=True)
     for tool in (TOOL_DIRECTORIES if layout.result_prefix else request["selected"]):
         pointer = layout.path(f".runtime/refinement/publication/{tool}.json")
-        if pointer.exists() and json_file(pointer).get("status") == "publishing":
+        if pointer.exists() and json_file(pointer).get("status") in ("publishing", "rolling_back"):
             recover_publication(root, lock, tool, validate_delivery)
     if layout.result_prefix and request["selected"]:
         # The LGZ genome is available even while optional native tools are running.
@@ -199,6 +199,7 @@ def validate_completion(root, run_id):
             validate_auto_patch(layout, receipt["auto_patch_sha256"])
         if not validate_baseline(root):
             return False, "explicit LGZ baseline publication changed or is incomplete"
+        check_aliases(batch.get("read_aliases", {}))
         check_seal(batch.get("baseline_inputs", {}))
         check_seal(batch.get("reads_inputs", {}))
         for tool, row in batch["tools"].items():

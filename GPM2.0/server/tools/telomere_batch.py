@@ -23,7 +23,7 @@ from telomere_anchor import (
     certify_parent_anchors,
     compute_coupled_end_matrix,
 )
-from telomere_config import HOME, canonical_tool
+from telomere_config import HOME, canonical_tool, load_record
 from telomere_baseline import resolve, census, scan
 from telomere_admission import admit
 from telomere_catalog import current, valid_key, catalog_rows
@@ -181,6 +181,41 @@ def _producer_receipts_match(layout, recipe):
     return True
 
 
+def validate_read_binding(layout, request, proof):
+    """Match the request to the ordered reads actually sealed by this publication."""
+    aliases = proof.get("read_aliases")
+    if aliases is not None:
+        check_aliases(aliases)
+    if not any(row["status"] == "published" for row in proof["tools"].values()):
+        return  # census skips did not consume or hash reads
+
+    def manifest(groups):
+        rows, requested = [], set()
+        for platform in ("hifi", "ont"):
+            for path in groups[platform]:
+                alias = str(Path(path).absolute())
+                requested.add(alias)
+                # Before alias maps existed, only direct canonical names can
+                # be authenticated by the old path->digest seal.
+                target = aliases[alias] if aliases is not None else alias
+                if str(Path(alias).resolve()) != target:
+                    raise ValueError("telomere read alias changed: " + alias)
+                rows.append(dict(technology=platform, path=target, sha256=proof["seal"][target]))
+        if aliases is not None and requested != set(aliases):
+            raise ValueError("telomere read aliases differ from publication")
+        return rows
+
+    if "read_manifest" in proof:
+        expected = proof["read_manifest"]
+    else:
+        original = load_record(layout, proof["run_id"])
+        if fingerprint(original) != proof["request_sha256"]:
+            raise ValueError("cannot authenticate original telomere reads request")
+        expected = manifest(original["groups"])
+    if manifest(request["groups"]) != expected:
+        raise ValueError("ordered typed telomere reads differ from publication")
+
+
 def _can_reuse_published_batch(layout, request, lineage, seal, counts, state):
     """Return True iff the current published telomere batch cryptographically matches this request."""
     try:
@@ -198,6 +233,7 @@ def _can_reuse_published_batch(layout, request, lineage, seal, counts, state):
         prior_seal = state.get("seal")
         if not isinstance(prior_seal, dict) or prior_seal != seal:
             return False
+        validate_read_binding(layout, request, state)
         check_seal(prior_seal)
         if inventory(layout.path(state["report"])) != state.get("report_files"):
             return False
@@ -306,7 +342,7 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
             groups, hashes, aliases, read_manifests = freeze_reads(groups, ["degap"])
             seal.update(hashes)
             check_aliases(aliases)
-        if state and state.get("read_aliases", aliases) == aliases and _can_reuse_published_batch(layout, request, lineage, seal, counts, state):
+        if state and _can_reuse_published_batch(layout, request, lineage, seal, counts, state):
             check_aliases(aliases)
             check_seal(seal)
             pointer = json.loads(layout.path(f"{HOME}/current.json").read_bytes())
@@ -687,6 +723,7 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
         tx.add("06_report/report.html", staged, identity(overview))
         proof = dict(
             schema="cgat.telomere-batch.v2", read_aliases=aliases,
+            read_manifest=read_manifests.get("degap", []),
             batch=batch,
             request_sha256=rid,
             run_id=run_id,

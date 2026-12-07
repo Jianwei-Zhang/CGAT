@@ -61,6 +61,13 @@ def fake_native(root, tool, groups, threads, *, run_id):
                           "Path(sys.argv[1]).write_text(str(os.getpid()));time.sleep(60)",
                           str(root / "detached")], start_new_session=True)
         until((root / "detached").exists)
+    if layer := spec.get("kill_layer"):
+        (root / "native-pid").write_text(str(os.getpid()))
+        target = os.getppid()
+        if layer == "owner":
+            target = int(Path(f"/proc/{target}/stat").read_text().rsplit(") ", 1)[1].split()[1])
+        os.kill(target, signal.SIGKILL)  # only that supervisor, never a process group
+        time.sleep(60)
     if "wait" in spec:
         until(lambda: (root / spec["wait"]).exists())
     if "tamper" in spec:
@@ -338,8 +345,20 @@ class ParallelTests(unittest.TestCase):
             result["provenance"]["execution"]["recipe"]["reads"] = [dict(technology="hifi", path=groups["hifi"][0],
                                                                          not_consumed=True)]
             return result
-        with patch.object(batch, "stage_refinement", side_effect=noop) as writer:
-            result = self.execute({}, tools="tgsgapcloser,quartet")
+        client = telemetry.open_session(self.root, "noop", "gap_standalone", threads=4, fresh=True)
+        try:
+            with patch.object(batch, "stage_refinement", side_effect=noop) as writer:
+                result = self.execute({}, tools="tgsgapcloser,quartet")
+        finally:
+            telemetry.close_session(client, 0)
+        path = self.root/".runtime/metrics/stage_resources.json"
+        until(path.exists)
+        profile = json.loads(path.read_bytes())["resource_profile"]
+        telemetry.validate_profile(profile)
+        row = profile["unit_metrics"]["gap.quartet"][0]
+        self.assertEqual((row["status"], row["execution"]), ("skipped", "not_run"))
+        self.assertIsNone(row["wall_s"])
+        self.assertTrue(profile["unit_metrics"]["other"])
         self.assertEqual(result["exit_code"], 0, result["batch"])
         self.assertFalse((self.root / "quartet.started").exists())
         self.assertEqual(writer.call_count, 1)
@@ -375,6 +394,16 @@ def run_stalled_fixture(root):
           patch.object(batch, "_worker_command", worker_command)):
         batch.execute_batch(root, {"hifi":[str(root/"hifi.fq")], "ont":[]}, 4, tools="degap,tgsgapcloser",
                             max_parallel_tools=2)
+
+
+def run_layer_loss_fixture(directory, layer):
+    root = Path(directory)
+    (root/"scenario").write_text(json.dumps(dict(degap=dict(descendant=True, kill_layer=layer))))
+    with (patch.object(batch, "sync_workspace"), patch.object(batch, "_worker_command", worker_command),
+          patch.object(batch, "render_overview", return_value={}), patch.object(batch, "build_failure_report", return_value={})):
+        result = batch.execute_batch(root, {"hifi": [str(root/"hifi.fq")], "ont": []}, 2, tools="degap")
+    error = result["batch"]["tools"]["degap"].get("error", "")
+    return result["exit_code"] if "exited -9" in error else 70
 
 
 class WireBroker:
@@ -450,6 +479,46 @@ class GuardianTests(unittest.TestCase):
                 finally:
                     if proc.poll() is None:
                         proc.terminate(); proc.wait(timeout=10)
+
+    def assert_layer_drained(self, layer, overlay):
+        command = [sys.executable, "-Bc", "import sys; from test_refinement_batch_parallel import run_layer_loss_fixture;"
+                   "sys.exit(run_layer_loss_fixture(*sys.argv[1:]))", str(self.root), layer]
+        files = [self.root/name for name in ("native-pid", "detached")]
+        for path in files:
+            path.unlink(missing_ok=True)
+        env = {**os.environ, "CGAT_REFINE_ATTEMPT_TIMEOUT": "20", **overlay}
+        try:
+            self.assertEqual(downstream.run_child_group(command, environment=env), 1)
+            for path in files:
+                self.assertFalse(Path("/proc", path.read_text()).exists(), path.name)
+        except BaseException:
+            for path in files:
+                if path.exists():
+                    try:
+                        os.kill(int(path.read_text()), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            raise
+
+    def test_guard_sigkill_drains_native_and_detached_child_before_wrapper_returns(self):
+        broker = WireBroker(self.folder)
+        self.addCleanup(broker.close)
+        for layer in ("guard", "owner"):
+            for configured in (False, True):
+                with self.subTest(layer=layer, broker=configured):
+                    self.assert_layer_drained(layer, broker.env() if configured else {})
+        self.assertIn("started", [op for op, _ in broker.ops])
+
+    def test_guard_loss_with_real_broker(self):
+        try:
+            from dynamic_resources import ResourceLedger
+            from resource_broker import ResourceBroker
+        except ImportError:
+            self.skipTest("sibling broker is not on this verification path")
+        book = ResourceLedger(2, sampler=fixture_meter(), reserve_bytes=0, cache_margin_bytes=0)
+        with ResourceBroker(book, runtime_dir=self.folder/"ledger") as broker:
+            self.assert_layer_drained("guard", {**broker.env_overlay("test"), "CGAT_REFINE_ATTEMPT_PEAK_BYTES": "10"})
+            until(lambda: book.snapshot()["active_leases"] == 0)
 
     def test_draining_denied_dead_socket_and_no_double_charge(self):
         broker = WireBroker(self.folder, "draining")
@@ -579,7 +648,7 @@ class PublicationBarrierTests(unittest.TestCase):
         import refinement_commit as commit
         import refinement_delivery as delivery
         from test_refinement_commit import RefinementCommitTests, fixture_delivery_validator
-        for when in ("delivery", "at_commit", "between_tools"):
+        for when in ("delivery", "at_commit", "between_tools", "interrupt_sibling"):
             with self.subTest(when=when), ExitStack() as stack:
                 h = RefinementCommitTests("test_commit_requires_all_three_areas_and_preserves_private_native_result")
                 h.setUp()
@@ -595,6 +664,8 @@ class PublicationBarrierTests(unittest.TestCase):
                 def drift():
                     sealed.write_text("changed")
                 def build(*_):
+                    if when == "interrupt_sibling" and tools["degap"]["status"] == "published":
+                        raise KeyboardInterrupt
                     if when == "delivery":
                         drift()
                     return h.delivery
@@ -614,12 +685,69 @@ class PublicationBarrierTests(unittest.TestCase):
                 stack.enter_context(patch.object(delivery, "build_delivery", side_effect=build))
                 stack.enter_context(patch.object(delivery, "delivery_generation", return_value={}))
                 stack.enter_context(patch.object(delivery, "validate_delivery", fixture_delivery_validator))
+                ends = stack.enter_context(patch.object(telemetry, "end"))
+                if when == "interrupt_sibling":
+                    with self.assertRaises(KeyboardInterrupt):
+                        batch.publish_batch(h.root, h.lock, run)
+                    self.assertEqual([c.args[1:] for c in ends.call_args_list],
+                                     [("success", "computed"), ("interrupted", "unknown")])
+                    self.assertNotEqual(commit.current_publication(h.root, "degap"), old)
+                    continue
                 with self.assertRaises(batch.InputChanged):
                     batch.publish_batch(h.root, h.lock, run)
+                self.assertEqual([c.args[1] for c in ends.call_args_list],
+                                 ["failed"] * (2 if when == "between_tools" else 1))
                 self.assertEqual(run["batch"]["status"], "invalidated")
                 self.assertFalse(run["staged_results"])
                 self.assertEqual(commit.current_publication(h.root, "degap"), old)
                 self.assertIsNone(commit.current_publication(h.root, "quartet"))
+
+    def test_undo_crash_at_every_durable_write_restores_previous_publication(self):
+        import refinement_commit as commit
+        from test_refinement_commit import RefinementCommitTests, ProcessStopped, fixture_delivery_validator
+        h = RefinementCommitTests()
+        h.setUp()
+        self.addCleanup(h.doCleanups)
+        old = h.publish()
+        # Change every area so all six destructive/restore renames are exercised.
+        (Path(h.result["staging"])/"extra").touch()
+        report = Path(h.report["directory"])
+        (report/"extra").touch()
+        manifest = json.loads((report/"manifest.json").read_bytes())
+        manifest["files"]["extra"] = batch.digest(report/"extra")
+        commit.durable_json(report/"manifest.json", manifest)
+        h.report["manifest_sha256"] = batch.digest(report/"manifest.json")
+        (h.delivery/"report.sha256").write_text(h.report["manifest_sha256"])
+        steps = ["rolling_back", *("rename" for _ in range(6)), "rolled_back", "committed"]
+        for boundary in range(len(steps)):
+            with self.subTest(after=boundary), ExitStack() as stack:
+                new = h.publish()
+                if boundary == 0:
+                    # Before intent is durable nothing has changed; retry undo.
+                    with patch.object(commit, "durable_json", side_effect=ProcessStopped), self.assertRaises(ProcessStopped):
+                        commit.undo_batch_publication(h.root, h.lock, new)
+                    self.assertEqual(commit.current_publication(h.root, "degap"), new)
+                writes = []
+                def interrupt(fn, kind):
+                    def wrapped(*args):
+                        fn(*args)
+                        writes.append(kind(*args))
+                        if len(writes) == boundary + 1:
+                            raise ProcessStopped()
+                    return wrapped
+                stack.enter_context(patch.object(commit, "rename_synced", interrupt(commit.rename_synced, lambda *_: "rename")))
+                stack.enter_context(patch.object(commit, "durable_json", interrupt(commit.durable_json,
+                    lambda path, row: row.get("status") or row["state"])))
+                with self.assertRaises(ProcessStopped):
+                    commit.undo_batch_publication(h.root, h.lock, new)
+                self.assertEqual(writes, steps[:boundary + 1])
+                stack.close()
+                if boundary < len(steps) - 1:
+                    with self.assertRaisesRegex(commit.PublicationError, "rollback is incomplete"):
+                        commit.current_publication(h.root, "degap")
+                for _ in range(2):
+                    commit.recover_publication(h.root, h.lock, "degap", fixture_delivery_validator)
+                    self.assertEqual(commit.current_publication(h.root, "degap"), old)
 
 
 class AccountingTests(unittest.TestCase):
@@ -695,20 +823,23 @@ class ContinuationTests(unittest.TestCase):
         before = {p:batch.digest(p) for p in root.rglob("*") if p.is_file()}
         proof = lgz_contract.validate_contract(root)
         reads = folder/"reads"; reads.write_text(">one\nACGT\n")
+        alias = folder/"selected-reads"; alias.symlink_to(reads)
         popen = subprocess.Popen
         def owner_launch(command, **kwargs):
-            if ("--attempt-guard" not in command and
+            if ("--attempt-owner" not in command and
                     (Path(command[0]).name, command[1]) not in {("samtools", "faidx"), ("zip", "-rq")}):
                 raise AssertionError(f"forbidden continuation subprocess: {command}")
             return popen(command, **kwargs)
         worker = [sys.executable, "-Bc", "import sys;sys.path.insert(0,sys.argv[1]);"
                   "from test_refinement_batch_parallel import frozen_worker;frozen_worker()", str(TESTS)]
         tools = ["tgsgapcloser", "lrgapcloser"]
+        from refinement_config import save_request
+        options = {"--gapfill-tools": [[",".join(tools)]]}
+        req = save_request(root, options, "parallel", saved_reads={"--hifi": [[str(alias)]]})
         with (patch.object(batch, "_worker_command", return_value=worker),
               patch.dict(os.environ, CGAT_REFINEMENT_SCRATCH=str(folder/"scratch")),
               patch.object(subprocess, "Popen", side_effect=owner_launch)):
-            code = downstream.run(root, lock, dict(run_id="parallel", selected=tools, tools=",".join(tools),
-                                  groups=dict(hifi=[str(reads)], ont=[])), max_parallel_tools=2)
+            code = downstream.run(root, lock, req, max_parallel_tools=2)
         state = json.loads(next(layout.path(".runtime/refinement/batches").glob("*.json")).read_bytes())
         self.assertEqual(code, 0, state["tools"])
         self.assertEqual({r["status"] for r in state["tools"].values()}, {"published"})
@@ -717,6 +848,24 @@ class ContinuationTests(unittest.TestCase):
         added = [str(p.relative_to(root)) for p in root.rglob("*") if p.is_file() and p not in before]
         self.assertFalse([p for p in added if not p.startswith(("04_refinement/", ".runtime/refinement/", "05_final/",
                                                                "06_report/", "07_delivery/", "08_refinement_jobs/"))])
+
+        # Exercise both the original and a reused production completion. Identical
+        # replacement bytes cannot hide a change of the requested alias target.
+        twin = folder/"twin"; twin.write_bytes(reads.read_bytes())
+        def check_alias(run):
+            ok, why = downstream.validate_completion(root, run)
+            self.assertTrue(ok, why)
+            alias.unlink(); alias.symlink_to(twin)
+            ok, why = downstream.validate_completion(root, run)
+            self.assertFalse(ok); self.assertIn("alias changed", why)
+            alias.unlink(); alias.symlink_to(reads)
+        check_alias("parallel")
+        prior = {tool: json.loads(Path(row["completion"]).read_bytes())["result"] for tool, row in state["tools"].items()}
+        reuse = save_request(root, options, "reuse")
+        with (patch.object(batch, "find_completed", side_effect=lambda _, tool, groups: prior[tool]),
+              patch.object(batch, "_worker_command", side_effect=AssertionError("unexpected native on reuse"))):
+            self.assertEqual(downstream.run(root, lock, reuse, max_parallel_tools=2), 0)
+        check_alias("reuse")
 
     @unittest.skipUnless(shutil.which("samtools"), "tiny samtools faidx fixture required")
     def test_frozen_lgz_proof_is_read_only_during_downstream_publication(self):
@@ -854,6 +1003,60 @@ class TelomereParallelTests(unittest.TestCase):
         self.enterContext(patch.object(tel, "census", side_effect=census))
         self.enterContext(patch.object(batch, "_worker_command", worker_command))
         return tel, layout, lock, req
+
+    def test_published_cache_binds_order_platform_and_live_alias(self):
+        from telomere_config import save, HOME
+        from post_lgz_telomere_refinement import validate_completion
+        tel, layout, lock, _ = self.fixture("teloclip")
+        a, b, alias = [layout.root.parent/name for name in ("A", "B", "link")]
+        a.write_text(">r\nAAA\n"); b.write_bytes(a.read_bytes()); alias.symlink_to(a)
+        opts = {"--telomere-tools": [["teloclip"]]}
+        policy = {"preset": "controlled"}
+        runtime = {"tool": "teloclip"}
+        def native(tool, layout, job, parent, counts, groups, threads):
+            return parent.path, "completed", {}, dict(mapper_policy=policy, target_ends=counts["targets"],
+                                                     runtime_sha256=batch.fingerprint(runtime))
+        with (patch.object(tel, "execute", side_effect=native) as worker,
+              patch.object(tel, "project_policy", return_value=policy),
+              patch.object(tel, "resolve_tool_runtime", return_value=runtime)):
+            for run, hifi, ont, calls in (("original", [alias,b], [], 1), ("identical", [alias,b], [], 1),
+                                          ("reorder", [b,alias], [], 2), ("retype", [alias], [b], 3)):
+                req = save(layout.root, opts, run, dict(hifi=list(map(str,hifi)), ont=list(map(str,ont))))
+                if run in ("reorder", "retype"):
+                    # Simulate the incorrect hit the old lookup would have issued:
+                    # the independent completion validator must reject it too.
+                    done_path = layout.path(f"{HOME}/completions/{run}.json")
+                    wrong = dict(json.loads(layout.path(f"{HOME}/current.json").read_bytes()),
+                                 request_sha256=batch.fingerprint(req), exit_code=0,
+                                 reused_from_run_id=tel.current(layout)["run_id"])
+                    tel.durable_json(done_path, wrong)
+                    ok, reason = validate_completion(layout.root, run)
+                    self.assertFalse(ok); self.assertIn("ordered typed", reason)
+                    done_path.unlink()
+                self.assertEqual(tel.run(layout, lock, req, 1), 0)
+                self.assertEqual(worker.call_count, calls)
+                proof = tel.current(layout)
+                self.assertEqual(proof["read_manifest"], [
+                    dict(technology=kind, path=str(path.resolve()), sha256=batch.digest(path))
+                    for kind, paths in (("hifi", hifi), ("ont", ont)) for path in paths])
+                if run == "original":
+                    legacy = dict(proof)
+                    del legacy["read_manifest"]
+                    tel.validate_read_binding(layout, req, legacy)
+                    with self.assertRaisesRegex(ValueError, "ordered typed"):
+                        tel.validate_read_binding(layout, dict(req, groups=dict(hifi=[str(b), str(alias)], ont=[])), legacy)
+                    with self.assertRaisesRegex(ValueError, "authenticate original"):
+                        tel.validate_read_binding(layout, req, dict(legacy, request_sha256="0" * 64))
+                done = json.loads(layout.path(f"{HOME}/completions/{run}.json").read_bytes())
+                self.assertEqual(done.get("reused_from_run_id"), "original" if run == "identical" else None)
+                ok, reason = validate_completion(layout.root, run)
+                self.assertTrue(ok, reason)
+                if run == "identical":
+                    alias.unlink(); alias.symlink_to(b)
+                    for prior in ("original", "identical"):
+                        ok, reason = validate_completion(layout.root, prior)
+                        self.assertFalse(ok); self.assertIn("alias", reason)
+                    alias.unlink(); alias.symlink_to(a)
 
     def test_cancel_and_resume_verified_native_without_early_publication(self):
         tel, layout, lock, req = self.fixture()

@@ -966,7 +966,8 @@ def project(shards, cutoff, *, limit=480, budget=PROFILE_BYTES, planned=()):
                     r["cpu_meter"] = "wait_endpoint"
                 elif span and abs(s[4] - span) < 1e-7:
                     cpu = s[3]
-                if a not in shared_attempts and (cpu is not None or s[4] > 0) and r["tree_peak_bytes"] is not None:
+                if (execution != "not_run" and a not in shared_attempts
+                        and (cpu is not None or s[4] > 0) and r["tree_peak_bytes"] is not None):
                     measured.add(unit)
                 r.update(
                     status=status,
@@ -987,13 +988,14 @@ def project(shards, cutoff, *, limit=480, budget=PROFILE_BYTES, planned=()):
                     r["flags"].append("scope_partial")
                     if p.get("wait_cpu_s") is None:
                         r.update(cpu_s=None, avg_cores=None)
-                if status == "not_requested":
+                if status == "not_requested" or (execution == "not_run" and unit in (*GAP, *TEL)):
                     r.update(
                         start_s=None,
                         end_s=None,
                         wall_s=None,
                         cpu_s=None,
                         avg_cores=None,
+                        peak_cores=None, tree_peak_bytes=None, single_max_rss_bytes=None,
                         quality="unavailable",
                     )
                 summary["single_max_rss_bytes"] = _peak(summary["single_max_rss_bytes"], rss)
@@ -2557,6 +2559,7 @@ def outcome(a, record, result=None, *, at_ns=None):
     status = record.get("status")
     failed = status in ("failed", "invalidated", "interrupted")
     skipped = status not in ("staged", "published") and not failed
+    not_run = skipped or (not reused and record.get("native_executed") is False)
     origin = record.get("native_origin") or record.get("reused_from")
     cache = "prior_hit" if reused else None
     try:
@@ -2578,11 +2581,11 @@ def outcome(a, record, result=None, *, at_ns=None):
         pass
     end(
         a,
-        "interrupted" if status == "interrupted" else "failed" if failed else "skipped" if skipped else "success",
+        "interrupted" if status == "interrupted" else "failed" if failed else "skipped" if not_run else "success",
         "cache_reused"
         if reused
         else "not_run"
-        if skipped
+        if not_run
         else "computed"
         if record.get("native_executed") or not failed
         else "unknown",

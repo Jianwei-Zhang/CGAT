@@ -7,7 +7,7 @@ commit successful branches even when another native tool fails.
 """
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import csv
 import ctypes
 import fcntl
@@ -218,10 +218,31 @@ def _drain_children():
         time.sleep(.01)
 
 
-def _attempt_guard(command):
-    # An exec'd process, never a fork of the lock owner or telemetry client.
+def _become_subreaper():
     if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0):  # PR_SET_CHILD_SUBREAPER
         raise ToolError("cannot supervise native descendants")
+
+
+def _attempt_owner(command):
+    # An isolated adoption domain per attempt: if the guard is killed, even
+    # setsid/double-forked native children are reparented here, not to PID 1.
+    # Both processes inherit the coordinator lifeline and outer barrier. The
+    # owner cannot release its token or report guard exit until adoption drains.
+    _become_subreaper()
+    try:
+        guard = subprocess.Popen([sys.executable, "-B", __file__, "--attempt-guard", *command],
+                                 close_fds=False)  # only FDs explicitly passed to this exec'd owner
+        code = guard.wait()
+    finally:
+        _drain_children()
+    if code < 0:
+        _cancel_scope(os.environ)
+        raise ToolError(f"attempt guard exited {code}")
+    return code
+
+
+def _attempt_guard(command):
+    _become_subreaper()
     if os.read(0, 1) != b"1":
         raise ToolError("attempt not admitted by coordinator")
     task = json.loads(Path("request.json").read_text())
@@ -330,7 +351,7 @@ def _attempt_guard(command):
 
 def supervise(root, tools, threads, width, prepare, finish, verify, *, family, batch, parent_variant=None,
               intervals=None):
-    """Only the parent folds results. A lifeline guard owns every native subtree."""
+    """Only the parent folds results. Two private subreapers contain each native subtree."""
     parent_id = telemetry.parent_attempt() if telemetry else None
     intervals = intervals if intervals is not None else {}
     live = {}
@@ -348,6 +369,14 @@ def supervise(root, tools, threads, width, prepare, finish, verify, *, family, b
             stopped = number
             if not critical:
                 check_stop()
+
+    def close_attempt(owner, cwd):
+        owner.stdin.close()  # revoke a surviving guard's lifeline
+        if owner.wait() < 0:
+            # Even without an enclosing workspace barrier, do not reclaim the
+            # attempt directory or reuse the lane while its guard is draining.
+            with (cwd / "drain.lock").open("rb") as barrier:
+                fcntl.flock(barrier, fcntl.LOCK_EX)
 
     starts = {}
     def bounds(tool, cwd=None):
@@ -431,21 +460,24 @@ def supervise(root, tools, threads, width, prepare, finish, verify, *, family, b
                                     stack.callback(sentinel.stdin.close)
                                 env["CGAT_REFINE_SIGNAL_FD"] = str(signal_fd)
                             # Shared token is inherited atomically with spawn. The lock owner
-                            # obtains EX only after every independent guard finishes its drain.
+                            # obtains EX only after both subreapers finish their drain.
                             with ExitStack() as launch:
                                 fds = () if signal_fd is None else (signal_fd,)
-                                if owner := env.get("CGAT_REFINE_DRAIN_DIR"):
-                                    token = launch.enter_context(open(Path(owner)/"guards", "rb"))
+                                attempt_lock = launch.enter_context((cwd / "drain.lock").open("xb"))
+                                fcntl.flock(attempt_lock, fcntl.LOCK_SH)
+                                fds += (attempt_lock.fileno(),)
+                                if directory := env.get("CGAT_REFINE_DRAIN_DIR"):
+                                    token = launch.enter_context(open(Path(directory)/"guards", "rb"))
                                     fcntl.flock(token, fcntl.LOCK_SH)
-                                    fds = (token.fileno(),)
+                                    fds += (token.fileno(),)
                                 check_stop()
-                                guard = subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()),
-                                                          "--attempt-guard", *_worker_command()], cwd=cwd, env=env,
+                                owner = subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()),
+                                                          "--attempt-owner", *_worker_command()], cwd=cwd, env=env,
                                                          stdin=subprocess.PIPE, start_new_session=True, pass_fds=fds)
-                                live[tool] = guard, cwd, env, lane
+                                live[tool] = owner, cwd, env, lane
                                 check_stop()
-                                guard.stdin.write(b"1")
-                                guard.stdin.flush()
+                                owner.stdin.write(b"1")
+                                owner.stdin.flush()
                             critical = False
                     except Exception as error:
                         critical = False
@@ -454,16 +486,16 @@ def supervise(root, tools, threads, width, prepare, finish, verify, *, family, b
                         if task is None:
                             complete(tool, cached, reused=cached is not None)
                     continue
-                for tool, (guard, cwd, env, _) in list(live.items()):
-                    if guard.poll() is None:
+                for tool, (owner, cwd, env, _) in list(live.items()):
+                    if owner.poll() is None:
                         continue
+                    close_attempt(owner, cwd)
                     bounds(tool, cwd)
-                    guard.stdin.close()
                     del live[tool]
                     try:
-                        if guard.returncode:
-                            raise ToolError((cwd/"error.txt").read_text() if (cwd/"error.txt").exists()
-                                            else f"attempt guard exited {guard.returncode}")
+                        if owner.returncode:
+                            raise ToolError((cwd/"error.txt").read_text() if owner.returncode > 0 and (cwd/"error.txt").exists()
+                                            else f"attempt owner exited {owner.returncode}")
                         result = json.loads((cwd/"result.json").read_text())["result"]
                     except Exception as error:
                         _cancel_scope(env)
@@ -478,10 +510,10 @@ def supervise(root, tools, threads, width, prepare, finish, verify, *, family, b
                     time.sleep(.02)
         finally:
             critical = True
-            for guard, _, _, _ in live.values():
-                guard.stdin.close()
-            for guard, _, _, _ in live.values():
-                guard.wait()
+            for owner, _, _, _ in live.values():
+                owner.stdin.close()
+            for owner, cwd, _, _ in live.values():
+                close_attempt(owner, cwd)
             for tool, (_, cwd, _, _) in live.items():
                 if tool not in intervals:
                     bounds(tool, cwd)
@@ -628,6 +660,12 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_paral
             record.update(status="failed", error=str(error))
         atomic_json(target, batch)
 
+    def stage(tool, attempt):
+        writer = (telemetry.phase("other", "gap.quartet.materialize", batch=batch_id, tool_attempt=attempt)
+                  if telemetry and tool == "quartet" and quartet_noop else nullcontext())
+        with writer, bounded_affinity(threads):
+            return stage_refinement(root, tool, groups, threads, run_id=attempt)
+
     try:
         if supervised:
             try:
@@ -649,6 +687,8 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_paral
             atomic_json(target, batch)
             phase = telemetry.begin("gap." + tool, batch=batch_id, tool_attempt=attempt) if telemetry and not supervised else None
             result = None
+            if tool == "quartet" and quartet_noop:
+                record["native_executed"] = False
             try:
                 try:
                     if supervised:
@@ -656,16 +696,14 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_paral
                         if error is not None:
                             raise error
                         if result is None:
-                            with bounded_affinity(threads):
-                                result = stage_refinement(root, tool, groups, threads, run_id=attempt)
+                            result = stage(tool, attempt)
                     else:
                         if tool == "degap":
                             sync_workspace(root)
                         result = lookup(tool)
                         reused = result is not None
                         if not reused:
-                            with bounded_affinity(threads):
-                                result = stage_refinement(root, tool, groups, threads, run_id=attempt)
+                            result = stage(tool, attempt)
                     if not reused and final.get("backbone_mode") == "user_supplied":
                         from backbone_refinement import admit
                         admit(root, result)
@@ -675,6 +713,8 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_paral
                     record.update(status="staged", run_id=result["run_id"], final_staging=result["staging"])
                     staged[tool] = result
                     execution = result.get("provenance", {}).get("execution", {})
+                    if "native_executed" in execution:
+                        record["native_executed"] = execution["native_executed"]
                     record.update(phase="source_evidence", native_status="staged", native_reused=execution.get("native_reused", False),
                                   native_origin=execution.get("native_origin"))
                     atomic_json(target, batch)
@@ -776,13 +816,20 @@ def _fold_telemetry(intervals, batch, results):
 
 
 def publish_batch(root, lock, batch_result):
+    deliveries = []
     try:
-        return _publish_batch(root, lock, batch_result)
+        return _publish_batch(root, lock, batch_result, deliveries)
     finally:
+        # An initially successful commit can still be undone by a sibling's
+        # seal check. Keep the original endpoint but report the terminal state.
+        for phase, at, status, execution in deliveries:
+            if batch_result["batch"]["status"] == "invalidated":
+                status, execution = "failed", "unknown"
+            telemetry.end(phase, status, execution, at_ns=at)
         _fold_telemetry(batch_result.pop("_native_intervals", {}), batch_result["batch"], batch_result["staged_results"])
 
 
-def _publish_batch(root, lock, batch_result):
+def _publish_batch(root, lock, batch_result, deliveries):
     """Publish every successful branch with the real full/light App validator.
 
     This does not hold/reacquire a second lock or rerun native tools. The caller
@@ -811,9 +858,9 @@ def _publish_batch(root, lock, batch_result):
             raise InputChanged(str(error)) from error
 
     def invalidate(error):
+        batch.update(status="invalidated", exit_code=1, invalidation_error=str(error))
         for receipt in reversed(committed):
             undo_batch_publication(root, lock, receipt)
-        batch.update(status="invalidated", exit_code=1, invalidation_error=str(error))
         for row in batch["tools"].values():
             if row["status"] in {"published", "staged"}:
                 row.update(status="invalidated", phase="invalidated")
@@ -827,6 +874,7 @@ def _publish_batch(root, lock, batch_result):
         if record["status"] not in {"staged", "published"}:
             continue
         phase = telemetry.begin("delivery", "gap." + tool, batch=batch["batch_id"], tool_attempt=record.get("run_id")) if telemetry else None
+        status, execution = "failed", "unknown"
         try:
             verify()
             previous = current_publication(layout.root, tool)
@@ -838,6 +886,7 @@ def _publish_batch(root, lock, batch_result):
                 record.update(status="published", publication_transaction=previous["transaction"], phase="published")
                 if layout.project_delivery:
                     releases.append((layout,tool,result,record,previous,None,batch))
+                status, execution = "success", "cache_reused"
                 continue
             record["phase"] = "app_delivery"
             delivery = build_delivery(layout.root, result, record["report"])
@@ -851,6 +900,10 @@ def _publish_batch(root, lock, batch_result):
             record.update(status="published", publication_transaction=receipt["transaction"], phase="published")
             if layout.project_delivery:
                 releases.append((layout,tool,result,record,receipt,Path(delivery),batch))
+            status, execution = "success", "computed"
+        except KeyboardInterrupt:
+            status = "interrupted"
+            raise
         except InputChanged as error:
             invalidate(error)
             raise
@@ -858,7 +911,7 @@ def _publish_batch(root, lock, batch_result):
             record.update(status="failed", error_type=type(error).__name__, error=str(error))
         finally:
             if telemetry:
-                telemetry.end(phase, "failed" if record["status"] == "failed" else "success")
+                deliveries.append((phase, time.monotonic_ns(), status, execution))
         atomic_json(layout.path(f".runtime/refinement/batches/{batch['batch_id']}.json"), batch)
     try:
         verify()
@@ -882,8 +935,10 @@ def _publish_batch(root, lock, batch_result):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--attempt-guard"]:
+    if sys.argv[1:2] in (["--attempt-guard"], ["--attempt-owner"]):
         try:
+            if sys.argv[1] == "--attempt-owner":
+                sys.exit(_attempt_owner(sys.argv[2:]))
             _attempt_guard(sys.argv[2:])
         except Exception as exc:
             Path("error.txt").write_text(str(exc))

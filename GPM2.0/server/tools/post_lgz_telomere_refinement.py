@@ -15,7 +15,7 @@ from run_all_runner import WorkspaceLock, new_run_id
 from run_orchestration import sha256_file
 from run_resources import execution_threads
 from workspace_layout import WorkspaceLayout
-from telomere_batch import run
+from telomere_batch import run, validate_read_binding
 from telomere_catalog import current, catalog_rows
 from telomere_config import HOME, save, load_record, canonical_tool
 
@@ -45,10 +45,7 @@ def validate_completion(root, run_id):
             or set(p["tools"]) not in (set(req["selected"]), {canonical_tool(t) for t in req["selected"]})
         ):
             raise ValueError("not current batch")
-        if isinstance(reused, str) and any(r.get("status") == "published" for r in p["tools"].values()):
-            requested_reads = {f for group in (req.get("groups") or {}).values() for f in group}
-            if not requested_reads.issubset(p.get("seal") or {}):
-                raise ValueError("reused telomere batch missing requested reads seal")
+        validate_read_binding(layout, req, p)
         schema = p.get("schema")
         if schema not in ("cgat.telomere-batch.v1", "cgat.telomere-batch.v2"):
             raise ValueError("unsupported telomere batch schema")

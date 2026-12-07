@@ -117,6 +117,8 @@ def current_publication(root, tool, *, verify=True):
         raise PublicationError("invalid tool publication pointer")
     if state.get("status") == "none":
         return None
+    if state.get("status") == "rolling_back":
+        raise PublicationError("tool publication rollback is incomplete; recover before reading")
     if state.get("status") != "committed":
         raise PublicationError("tool publication is incomplete; recover it before treating any result as final")
     journal_file = journal_path(layout, state.get("transaction"))
@@ -259,8 +261,9 @@ def _rollback(layout, journal):
             if target.exists() or not matches(backup, row["previous"]):
                 raise PublicationError("publication backup changed; refusing overwrite: " + area)
             rename_synced(backup, target)
-        if row["previous"] is None and target.exists():
-            raise PublicationError("unexpected data appeared during publication rollback")
+        restored = not target.exists() if row["previous"] is None else matches(target, row["previous"])
+        if not restored:
+            raise PublicationError("could not restore previous publication: " + area)
     journal["state"] = "rolled_back"
     _save(layout, journal)
     durable_json(pointer_path(layout, journal["tool"]), journal["previous_pointer"] or
@@ -270,12 +273,23 @@ def _rollback(layout, journal):
 def recover_publication(root, lock, tool, validate_delivery):
     layout = layout_and_lock(root, lock)
     state = read_json(pointer_path(layout, tool))
-    if state.get("schema") != SCHEMA or state.get("tool") != tool or state.get("status") != "publishing":
+    if state.get("schema") != SCHEMA or state.get("tool") != tool:
+        raise PublicationError("no interrupted publication to recover")
+    if state.get("status") in ("none", "committed"):
+        # Retrying recovery after the final pointer write is harmless.
+        current = current_publication(root, tool)
+        return {"status": state["status"], "transaction": current["transaction"] if current else None}
+    if state.get("status") not in ("publishing", "rolling_back"):
         raise PublicationError("no interrupted publication to recover")
     journal = read_json(journal_path(layout, state.get("transaction")))
     if (journal.get("schema") != SCHEMA or journal.get("schema_version") != 1 or journal.get("tool") != tool
             or journal.get("transaction") != state["transaction"] or set(journal.get("areas", {})) != set(AREAS)):
         raise PublicationError("invalid interrupted publication journal")
+    if state["status"] == "rolling_back":
+        if journal.get("state") not in ("committed", "rolled_back"):
+            raise PublicationError("invalid batch rollback journal")
+        _rollback(layout, journal)
+        return {"status": "rolled_back", "transaction": journal["transaction"]}
     if journal.get("state") == "committed":
         current = targets(layout, tool)
         if not all(matches(current[area], journal["areas"][area]["new"]) for area in AREAS):
@@ -308,9 +322,8 @@ def undo_batch_publication(root, lock, receipt):
     current = current_publication(root, tool)
     if not current or current['transaction'] != receipt['transaction']:
         raise PublicationError('publication changed before batch rollback')
-    current['state'] = 'rolling_back'
-    _save(layout, current)
-    durable_json(pointer_path(layout, tool), dict(schema=SCHEMA, tool=tool, status='publishing',
+    # Fence readers and recovery *before* touching any hash-bound journal or area.
+    durable_json(pointer_path(layout, tool), dict(schema=SCHEMA, tool=tool, status='rolling_back',
                                                  transaction=current['transaction']))
     _rollback(layout, current)
 
