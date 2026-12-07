@@ -2449,59 +2449,8 @@ def published_q2_input(server_dir, donor_set_id, authorization, q2_rows):
     if sha256_file(segments) != expected or read_tsv(segments, Q_SEGMENT_FIELDS) != q2_rows:
         fail("published Q2 segment registry differs from the completed Step2 result")
     if authorization.assignment_policy:
-        logical = "grt/evidence/step2/suppressed_overlap_intervals.json"
-        path = workspace_join(server_dir, logical)
-        expected = hashes.get(logical, hashes.get(path.relative_to(server_dir).as_posix()))
-        if not path.is_file() or sha256_file(path) != expected:
-            fail("missing or altered Step2 suppressed overlap intervals")
-        masks = json.loads(path.read_bytes())
-        logname = "grt/evidence/step2/events.jsonl"
-        log = workspace_join(server_dir, logname)
-        if sha256_file(log) != hashes.get(logname, hashes.get(log.relative_to(server_dir).as_posix())):
-            fail("Step2 event ledger differs from checkpoint")
-        derived = []
-        for event in (json.loads(s) for s in log.read_text().splitlines() if s):
-            if event.get("reason") != "step2_guideless_dovetail_v1":
-                continue
-            name = f"grt/evidence/step2/dovetail/{event['object_id']}/witness.json"
-            witness = workspace_join(server_dir, name)
-            h = sha256_file(witness)
-            if (
-                h != hashes.get(name, hashes.get(witness.relative_to(server_dir).as_posix()))
-                or event["evidence_ids"] != [stable_id("ev-step2-dovetail", h)]
-                or event["status"] not in {"accepted", "superseded"}
-            ):
-                fail("Step2 suppressed overlap lacks applied witness")
-            w = json.loads(witness.read_bytes())
-            a, b = w["discarded"]
-            right = w["right"]
-            n = b - a
-            if (
-                (a, b)
-                != (
-                    (right["source_start"] - 1, right["source_start"] - 1 + n)
-                    if right["orientation"] == "+"
-                    else (right["source_end"] - n, right["source_end"])
-                )
-                or not 2000 <= n <= 350000
-                or n != w["right_span"]
-                or event["edit"]["input_end"] - event["edit"]["input_start"] + 1 != 100 + n
-            ):
-                fail("suppression interval differs from removed source prefix")
-            derived.append(
-                dict(
-                    dataset=right["dataset_name"],
-                    contig=right["contig_name"],
-                    start=a,
-                    end=b,
-                    event_id=event["event_id"],
-                    witness_sha256=h,
-                )
-            )
-        if masks != derived:
-            fail("Step2 suppression mask differs from applied events")
-        authorization.load_suppression(masks)
-        authorization.mask_sha256 = expected
+        authorization.mask_sha256 = load_published_suppression(server_dir, donor_set_id, authorization,
+                                                             through="step2")
     return q2_sha
 
 

@@ -27,9 +27,12 @@ try:
     from alignment_tasks import load_task_plan
     from delivery_archive import validate_delivery_staging
     from lgz_contract import ContractError, validate_contract
+    from lgz_core.contract.step1_ledger import validate_step1_ledger, validate_step2_receipt
     from lgz_core.contract.schema import DEFAULT_SCHEMA_PATH
     from lgz_core.contract.validation_pass import signature as validation_signature, write_handoff
-    from lgz_core.stage_io import atomic_write_json as write_evidence_summary
+    from lgz_core.stage_io import (
+        atomic_write_json as write_evidence_summary, stage0_mode, DOVETAIL_COMPETITION, STEP1_BACKLINK_VERSION,
+    )
     from run_orchestration import (
         CHECKPOINT_SCHEMA_VERSION,
         EXECUTION_ENGINE_VERSION,
@@ -45,9 +48,12 @@ except ModuleNotFoundError:  # Imported as server.tools.run_outer_checkpoints.
     from .alignment_tasks import load_task_plan
     from .delivery_archive import validate_delivery_staging
     from .lgz_contract import ContractError, validate_contract
+    from .lgz_core.contract.step1_ledger import validate_step1_ledger, validate_step2_receipt
     from .lgz_core.contract.schema import DEFAULT_SCHEMA_PATH
     from .lgz_core.contract.validation_pass import signature as validation_signature, write_handoff
-    from .lgz_core.stage_io import atomic_write_json as write_evidence_summary
+    from .lgz_core.stage_io import (
+        atomic_write_json as write_evidence_summary, stage0_mode, DOVETAIL_COMPETITION, STEP1_BACKLINK_VERSION,
+    )
     from .run_orchestration import (
         CHECKPOINT_SCHEMA_VERSION,
         EXECUTION_ENGINE_VERSION,
@@ -198,33 +204,61 @@ class OuterCheckpointManager:
                     if stream.read(1) != b">":
                         raise OrchestrationContractError(f"{unit_id}: invalid FASTA input: {p}")
 
-    def record_lgz_outputs(self, unit_id):
-        paths = []
+    def _lgz_command_stamp(self, command_relpath):
+        path = self._server_artifact(command_relpath)
+        stat = path.stat()
+        return [command_relpath, stat.st_size, stat.st_mtime_ns, sha256_file(path, reuse=False)]
+
+    def record_lgz_outputs(self, unit_id, command_relpath=None):
+        paths, decision = [], {}
+        if command_relpath is not None:
+            decision["command_stamp"] = self._lgz_command_stamp(command_relpath)
         for stage in LGZ_STAGE_MAP[unit_id]:
             path = workspace_join(self.server_dir, f"grt/checkpoints/{stage}.json")
             paths.append(path)
             cp = json.loads(path.read_bytes())
+            if stage == "step1":
+                payload = cp.get("fingerprint_payload", {})
+                decision["applied_candidate_backlink_version"] = payload.get("applied_candidate_backlink_version")
+                decision["stage0_dovetail"] = (payload.get("stage0_dovetail", "legacy")
+                                               if payload.get("assignment_policy") else "not_applicable")
+            if stage in ('step1', 'step2'):
+                payload = cp.get("fingerprint_payload", {})
+                decision[stage + '_competition'] = (payload.get('dovetail_competition') if payload.get("assignment_policy") else "not_applicable")
             paths.extend(self._server_artifact(rel) for rel in cp["output_hashes"])
         atomic_write_json(self.checkpoint_path(unit_id), dict(workflow=WORKFLOW, kind="lgz", status="success",
-                          unit_id=unit_id, outputs=self._identities(paths)))
+                          unit_id=unit_id, outputs=self._identities(paths), **decision))
 
     def checkpoint_path(self, unit_id):
         slug = "".join(c if c.isalnum() else "-" for c in unit_id)
         return self.checkpoint_dir / f"{slug[:48]}.{fingerprint(unit_id)[:16]}.json"
 
-    def fast_validate(self, unit_id):
-        """Read only the committed receipt and stat its recorded outputs."""
+    def fast_validate(self, unit_id, command_relpath=None):
+        """Hash only the small LGZ command; stat the recorded outputs without reading them."""
         try:
             cp = json.loads(self.checkpoint_path(unit_id).read_bytes())
             if (cp.get("workflow") != WORKFLOW or cp.get("unit_id") != unit_id or cp.get("status") != "success"
                     or not isinstance(cp.get("outputs"), list)
                     or not cp["outputs"] and cp.get("kind") != "chromosome_annotation_no_work"):
                 return False, "no successful checkpoint"
+            if "step1" in LGZ_STAGE_MAP.get(unit_id, ()):
+                if cp.get("applied_candidate_backlink_version") != STEP1_BACKLINK_VERSION:
+                    return False, "Step1 applied-candidate ledger differs or is not recorded"
+                if cp.get("stage0_dovetail") not in ("not_applicable", stage0_mode()):
+                    return False, "Step1 dovetail precedence differs or is not recorded"
+            for stage in LGZ_STAGE_MAP.get(unit_id, ()):
+                if (stage == 'step2' or stage == 'step1' and cp.get('stage0_dovetail') not in ('disabled', 'not_applicable')):
+                    if stage + '_competition' not in cp or cp[stage + '_competition'] not in (DOVETAIL_COMPETITION, 'not_applicable'):
+                        return False, "dovetail competition policy differs or is not recorded"
+            if unit_id in LGZ_STAGE_MAP and command_relpath is not None:
+                if cp.get("command_stamp") != self._lgz_command_stamp(command_relpath):
+                    return False, "LGZ command changed or not recorded"
             for record in cp["outputs"]:
                 path = self._server_artifact(record["path"])
                 size = record["size"]
                 if (type(size) is not int or not path.is_file() or path.stat().st_size != size
-                        or size == 0 and path.suffix != ".paf"):
+                        or size == 0 and path.suffix not in {".paf", ".log", ".coords"}
+                        and not (cp.get("kind") == "lgz" and path.name in {"query.fa", "events.jsonl"})):
                     return False, f"missing or resized output: {path}"
             return True, "checkpoint output sizes match"
         except (AttributeError, OSError, TypeError, KeyError, ValueError, OrchestrationContractError) as exc:
@@ -431,8 +465,35 @@ class OuterCheckpointManager:
             row = matching_rows[0]
             if row.get("checkpoint_relpath") != f"grt/checkpoints/{stage}.json":
                 return False, f"LGZ stage checkpoint path is invalid: {stage}"
-            if strict_verify() and row.get("checkpoint_sha256") != sha256_file(checkpoint_path):
-                return False, f"LGZ stage checkpoint hash changed: {stage}"
+            repair_receipt = stage in ("step1", "step2")
+            if strict_verify() or repair_receipt:
+                if row.get("checkpoint_sha256") != sha256_file(checkpoint_path, reuse=not repair_receipt):
+                    return False, f"LGZ stage checkpoint hash changed: {stage}"
+            try:
+                if stage == "step1":
+                    validate_step1_ledger(self.server_dir, checkpoint)
+                if stage == "step2":
+                    validate_step2_receipt(self.server_dir, checkpoint)
+                if "source_authorization" in checkpoint.get("fingerprint_payload", {}):
+                    # Standalone downstream units inherit all earlier repair decisions.
+                    upstream = {"step2": ("step1",), "step3": ("step1", "step2")}
+                    for prior in upstream.get(stage, ()):
+                        if prior in stages:
+                            continue
+                        rel = f"grt/checkpoints/{prior}.json"
+                        previous = [r for r in status_rows if r["stage"] == prior]
+                        path = self._server_artifact(rel)
+                        if (len(previous) != 1 or previous[0].get("status") != "success" or
+                                previous[0].get("checkpoint_relpath") != rel or
+                                previous[0].get("checkpoint_sha256") != sha256_file(path, reuse=False)):
+                            return False, f"unbound upstream {prior} checkpoint"
+                        cp = json.loads(path.read_bytes())
+                        if prior == "step1":
+                            validate_step1_ledger(self.server_dir, cp, required=True)
+                        else:
+                            validate_step2_receipt(self.server_dir, cp)
+            except (OSError, ValueError, ContractError) as exc:
+                return False, str(exc)
         return True, f"LGZ checkpoints valid: {', '.join(stages)}"
 
     def publish_validated_evidence(self, channel: Path, run_id: str) -> tuple[bool, str]:

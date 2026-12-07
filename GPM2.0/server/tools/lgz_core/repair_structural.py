@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
+
 from .repair_common import *
 from .structural_support import OverlapSupport, self_context_lines, equivalent_sequence_context
 
@@ -1360,10 +1362,87 @@ def matrix_pairs(root, matrix, wanted):
     return pair_rows, routes
 
 
+def rival_pair_files(root, matrix, chrom, datasets):
+    """Follow only frozen matrix descriptors that involve a candidate endpoint dataset."""
+    desc = workspace_join(root, f'runs/chr_{chrom}/q0_alignment_inputs.json')
+    if desc not in matrix:
+        return
+    doc = json.loads(bound_file(desc, matrix).read_bytes())
+    if doc['version'] != 1 or doc['chromosome'] != chrom:
+        fail('invalid rival matrix descriptor')
+    for entry in doc['alignments']:
+        qds, tds = entry['query_dataset'], entry['target_dataset']
+        if qds in datasets or tds in datasets:
+            yield qds, tds, bound_file(workspace_join(root, entry['paf']), matrix)
+
+
+def rival_pair_index(root, matrix, endpoints):
+    from .structural_support import paf_fields
+    hits = defaultdict(list)
+    for chrom, keys in endpoints.items():
+        for qds, tds, path in rival_pair_files(root, matrix, chrom, {k[0] for k in keys}):
+            with path.open() as stream:
+                for line in stream:
+                    cols = line.split('\t', 6)
+                    if len(cols) < 6:
+                        continue
+                    q, t = (qds, cols[0]), (tds, cols[5])
+                    matched = keys.intersection((q, t))
+                    if q != t and matched:
+                        hit = (q, t, paf_fields(line))
+                        for source in matched:
+                            hits[chrom, source].append(hit)
+    return hits
+
+
+def rival_placements(root, selection, inputs, windows):
+    """Stream the frozen reference PAFs once; retain only hits in candidate loci."""
+    from .structural_support import paf_fields
+    hits = defaultdict(list)
+    if not windows:
+        return hits
+    for ds, evidence in selection['evidence'].items():
+        path = bound_file(workspace_join(root, evidence['artifact']), inputs)
+        with path.open() as stream:
+            for line in stream:
+                fields = line.split('\t', 9)
+                if len(fields) < 9 or fields[5] not in windows:
+                    continue
+                start, end = int(fields[7]), int(fields[8])
+                # Include a separate collinear row providing the required outer flank.
+                if any(start < b + 2000 and a - 2000 < end for a, b in windows[fields[5]]):
+                    hits[fields[5]].append(((ds, fields[0]), paf_fields(line)))
+    return hits
+
+
+def stage0_dovetails(root, temporary, run_id, q0_paths, gaps, sources, minimap, authorization):
+    """Make a private working path and reserve discarded bases before any donor decision."""
+    paths = dict(q0_paths)  # plan_dovetails replaces paths, never mutates their input segments
+    events, evidence = plan_dovetails(root, temporary, run_id, paths, q0_paths, gaps, set(), sources,
+                                      minimap, authorization, stage="step1")
+    masks = [dict(**e["suppressed"], event_id=e["event_id"], witness_sha256=r["raw_artifact_sha256"])
+             for e, r in zip(events, evidence, strict=True)]
+    atomic_write_json(temporary / "suppressed_overlap_intervals.json", masks)
+    authorization.load_suppression(masks)
+    authorization.assignment_policy.paths = paths
+    return paths, events, evidence
+
+
 def late_dovetails(
     root, temporary, run_id, paths, input_paths, gaps, excluded, sources, minimap, authorization
 ):
     """Plan and apply on the post-round2 paths; coordinates in each witness precede that cut."""
+    return plan_dovetails(root, temporary, run_id, paths, input_paths, gaps, excluded, sources,
+                          minimap, authorization, stage="step2")
+
+
+def plan_dovetails(root, temporary, run_id, paths, input_paths, gaps, excluded, sources,
+                   minimap, authorization, *, stage):
+    """Apply verified cuts right-to-left. Only the late adapter consults prior edits."""
+    q_from, q_to, space = {
+        "step1": ("q0", "q1", "q0_1_based_closed"),
+        "step2": ("q1", "q2", "after_refills_1_based_closed"),
+    }[stage]
     from .structural_support import DOVETAIL, paf_fields, verify_dovetail
 
     selection = json.loads(workspace_join(root, "metadata/grt_q0_selection.json").read_bytes())["construction"]
@@ -1399,7 +1478,8 @@ def late_dovetails(
         if not path:
             continue
         for a, j, b in zip(path["slices"], path["joins"], path["slices"][1:]):
-            if j["kind"] != "reference_unknown" or j["n_bp"] != 100 or a["source"] == b["source"]:
+            if (j["kind"] != "reference_unknown" or j["n_bp"] != 100 or a["source"] == b["source"]
+                    or a["source"]["dataset"] != b["source"]["dataset"]):
                 continue
 
             origins[chr_name, origin(a, True), origin(b, False)] = (a, b, j)
@@ -1407,24 +1487,25 @@ def late_dovetails(
     if not origins:
         return [], []
     # An edit which normalized an original gap back to N100 is not an untouched join.
-    events_file = workspace_join(root, "grt/evidence/step1/events.jsonl")
-    changes = defaultdict(list)
-    for event in (json.loads(line) for line in events_file.read_text().splitlines() if line):
-        if event["status"] in ("accepted", "superseded") and event.get("edit"):
-            changes[event["chr"]].append((event["q_before"]["start"] - 1, event["q_before"]["end"]))
-    for chrom, search in selection["searches"].items():
-        selected = search["path"]
-        pos = 0
-        if not selected or not changes[chrom]:
-            continue
-        for left, j, right in zip(selected["slices"], selected["joins"], selected["slices"][1:]):
-            pos += left["interval"]["end"] - left["interval"]["start"]
-            if j["kind"] == "reference_unknown" and any(
-                a < pos + j["n_bp"] and pos < b for a, b in changes[chrom]
-            ):
-                origins.pop((chrom, origin(left, True), origin(right, False)), None)
-            pos += j["n_bp"]
-    q1 = {}
+    if stage == "step2":
+        events_file = workspace_join(root, "grt/evidence/step1/events.jsonl")
+        changes = defaultdict(list)
+        for event in (json.loads(line) for line in events_file.read_text().splitlines() if line):
+            if event["status"] in ("accepted", "superseded") and event.get("edit"):
+                changes[event["chr"]].append((event["q_before"]["start"] - 1, event["q_before"]["end"]))
+        for chrom, search in selection["searches"].items():
+            selected = search["path"]
+            pos = 0
+            if not selected or not changes[chrom]:
+                continue
+            for left, j, right in zip(selected["slices"], selected["joins"], selected["slices"][1:]):
+                pos += left["interval"]["end"] - left["interval"]["start"]
+                if j["kind"] == "reference_unknown" and any(
+                    a < pos + j["n_bp"] and pos < b for a, b in changes[chrom]
+                ):
+                    origins.pop((chrom, origin(left, True), origin(right, False)), None)
+                pos += j["n_bp"]
+    input_joins = {}
     for chrom, path in input_paths.items():
         for _, pos, l, g, r in adjacencies(path):
             if l["segment_kind"] != r["segment_kind"] or l["segment_kind"] != "source" or g["length"] != 100:
@@ -1438,7 +1519,10 @@ def late_dovetails(
                 and gap["object_id"] not in excluded
                 and not g["evidence_ids"]
             ):
-                q1[key] = (pos, gap["object_id"])
+                input_joins[key] = (pos, gap["object_id"])
+    starts_by_chr = defaultdict(list)
+    for chrom, start in sorted(gaps_at):
+        starts_by_chr[chrom].append(start)
     plans = []
     counts = defaultdict(int)
     for chrom in paths:
@@ -1446,7 +1530,7 @@ def late_dovetails(
             if l["segment_kind"] != "source" or r["segment_kind"] != "source" or g["length"] != 100:
                 continue
             key = (chrom, edge(l, True), edge(r, False))
-            if key not in q1 or g.get("origin_object_ids") != [q1[key][1]]:
+            if key not in input_joins or (stage == "step2" and g.get("origin_object_ids") != [input_joins[key][1]]):
                 continue
             if counts[chrom] >= 64 or len(plans) >= 256:
                 continue
@@ -1479,6 +1563,17 @@ def late_dovetails(
     wanted_pairs = defaultdict(set)
     for chrom, i, key in plans:
         wanted_pairs[chrom, key[1][0]].add(frozenset((key[1][1], key[2][1])))
+    windows = defaultdict(set)
+    for chrom, _, (_, left, right) in plans:
+        for a in table[left[:2]]:
+            for b in table[right[:2]]:
+                if a['t'] == b['t'] == chrom and a['c'] < b['c'] < a['d'] < b['d'] and 1000 <= a['d']-b['c'] <= 351000:
+                    windows[chrom].add((b['c'], a['d']))
+    endpoints = defaultdict(set)
+    for chrom, _, (_, left, right) in plans:
+        endpoints[chrom].update((left[:2], right[:2]))
+    incident = rival_pair_index(root, matrix, endpoints)
+    rivals = rival_placements(root, selection, inputs, windows)
     pair_rows, routes = matrix_pairs(root, matrix, wanted_pairs)
     # Right to left keeps each pending gap index stable. Resolve final Q2 positions after all cuts.
     for chrom, i, key in reversed(plans):
@@ -1507,14 +1602,15 @@ def late_dovetails(
         base = pair_rows[chrom, ds, frozenset((q, t))]
         local = {name: table[ds, name] for name in (q, t)}
         # A restored self PAF can prove geometry, but unknown secondary limits cannot prove offset uniqueness.
-        oid = q1[key][1]
+        oid = input_joins[key][1]
         directory = temporary / "dovetail" / oid
         route = routes.get((chrom, ds, frozenset((q, t))))
 
         def verify(rows):
             return verify_dovetail(
                 l, r, pair_hits=rows, ref_hits=local, sources=sources, reference=refs, chromosome=chrom,
-                secondary_limit=authorization.assignment_policy.locus.secondary_limit(ds)
+                secondary_limit=authorization.assignment_policy.locus.secondary_limit(ds), rival_hits=rivals[chrom],
+                incident_hits=(*incident[chrom, (ds, q)], *incident[chrom, (ds, t)])
             )
 
         mapped = []
@@ -1536,7 +1632,13 @@ def late_dovetails(
             )
         n = proof["right_span"]
         start = sum(s["length"] for s in path[:i])
-        q1_start = q1[key][0]
+        frozen_start = input_joins[key][0]
+        if stage == "step1":
+            # Never absorb a second Q0 gap object inside the discarded prefix.
+            starts = starts_by_chr[chrom]
+            following = bisect_right(starts, frozen_start)
+            if following < len(starts) and starts[following] < frozen_start + 100 + n:
+                continue
         proposed = path[:i] + [slice_segment(r, n, r["length"])] + path[i + 2 :]
         if authorization.rejoins(proposed):
             continue
@@ -1561,13 +1663,13 @@ def late_dovetails(
         raw = directory / "witness.json"
         atomic_write_json(raw, proof)
         digest = sha256_file(raw)
-        eid = stable_id("ev-step2-dovetail", digest)
-        event_id = stable_id("step2-dovetail", [run_id, oid, digest])
+        eid = stable_id(f"ev-{stage}-dovetail", digest)
+        event_id = stable_id(f"{stage}-dovetail", [run_id, oid, digest])
         events.append(
             dict(
                 run_id=run_id,
                 event_id=event_id,
-                stage="step2",
+                stage=stage,
                 chr=chrom,
                 object_id=oid,
                 action="correct_boundary",
@@ -1578,11 +1680,11 @@ def late_dovetails(
                 final_path_segment_id="",
                 usage_ids=[],
                 evidence_ids=[eid],
-                q_before=dict(version="q1", start=q1_start + 1, end=q1_start + 100 + n),
-                q_after=dict(version="q2", start=start + 1, end=start + 1),
+                q_before=dict(version=q_from, start=frozen_start + 1, end=frozen_start + 100 + n),
+                q_after=dict(version=q_to, start=start + 1, end=start + 1),
                 edit=dict(
                     operation="replace_interval",
-                    input_coordinate_space="after_refills_1_based_closed",
+                    input_coordinate_space=space,
                     input_start=start + 1,
                     input_end=start + 100 + n,
                     replacement_length=0,
@@ -1595,18 +1697,18 @@ def late_dovetails(
         row = dict.fromkeys(EVIDENCE_FIELDS, "")
         row.update(
             evidence_id=eid,
-            stage="step2",
+            stage=stage,
             evidence_type=DOVETAIL,
             status="accepted",
-            q_version="q1",
+            q_version=q_from,
             target_chr=chrom,
-            target_start=q1_start + 1,
-            target_end=q1_start + 100 + n,
+            target_start=frozen_start + 1,
+            target_end=frozen_start + 100 + n,
             tool="lgz",
             tool_version="1",
             preset=DOVETAIL,
             parameters_json=canonical_json({"witness_sha256": digest}),
-            raw_artifact_relpath="grt/evidence/step2/" + raw.relative_to(temporary).as_posix(),
+            raw_artifact_relpath=f"grt/evidence/{stage}/" + raw.relative_to(temporary).as_posix(),
             raw_artifact_sha256=digest,
             coordinate_system="paf_0_based_half_open",
             projection_status="projected",
@@ -1620,4 +1722,4 @@ def late_dovetails(
         )
         e["q_after"]["start"] -= shift
         e["q_after"]["end"] -= shift
-    return events,evidence
+    return events, evidence

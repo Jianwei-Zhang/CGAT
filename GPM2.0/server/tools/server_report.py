@@ -168,6 +168,28 @@ class ReportSession:
     def save(self):
         write_json(self.report / "manifest.json", hide_paths(self.manifest,self.private_reads))
 
+    def _reuse_lgz_substages(self, unit_id, prior_run):
+        # A fast hit starts no LGZ child to republish these per-stage snapshots.
+        # Carry only the previous invocation's successful, checkpoint-bound facts.
+        for stage in {"grt_step1": ("step1",), "grt_step2": ("step2",),
+                      "grt_step12": ("step1", "step2"), "grt_step3": ("step3",)}.get(unit_id, ()):
+            rel = f"steps/grt-{stage}.json"
+            old = read_json(self.previous_report / rel, {})
+            if (old.get("schema_version"), old.get("run_id"), old.get("stage_id"), old.get("parent_unit"),
+                old.get("status")) != (SCHEMA, prior_run, stage, unit_id, "success"):
+                continue
+            result = old.get("facts", {}).get("result", {})
+            cp = read_json(self.layout.path(f"grt/checkpoints/{stage}.json"), {})
+            q_name = {"step1": "q1", "step2": "q2", "step3": "q3"}[stage]
+            q_path = f"grt/q/{q_name}.fa"
+            hashes = cp.get("output_hashes", {})
+            if (not result.get("input_fingerprint") or result["input_fingerprint"] != cp.get("input_fingerprint")
+                    or not result.get("q_output_sha256") or result["q_output_sha256"] !=
+                    hashes.get(self.layout.relative(q_path), hashes.get(q_path))):
+                continue
+            write_json(self.report / rel, {**old, "run_id": self.run_id, "execution": "cache_reused",
+                       "facts_source_run_id": old.get("facts_source_run_id", prior_run)})
+
     def event(self, event: str, unit, message: str, row: dict | None):
         if unit is None:
             if event == "SUCCESS":
@@ -200,6 +222,7 @@ class ReportSession:
             prior = read_json(self.previous_report / filename, {}) if self.previous_report else {}
             if prior.get("stage_id") == unit.unit_id and prior.get("status") == "success" and "facts" in prior:
                 record.update(facts=prior["facts"], facts_source_run_id=prior.get("facts_source_run_id", prior["run_id"]))
+                self._reuse_lgz_substages(unit.unit_id, prior["run_id"])
                 if unit.unit_id in {"grt_step3", "backbone_baseline"}:
                     snapshot = read_json(self.previous_report / "final_snapshot.json", {})
                     if snapshot.get("run_id") == prior["run_id"] and snapshot.get("schema_version") == SCHEMA:

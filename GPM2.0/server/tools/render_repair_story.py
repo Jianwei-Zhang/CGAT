@@ -367,6 +367,8 @@ def _coord(span):
 
 
 def _clip_anchor_source(h, vis_qa, vis_qb):
+    if h.get("source_span_scope") == "whole_alignment":
+        return tuple(h["source"])  # No donor breakpoint is recorded for a retained Q piece.
     qa, qb = h["q"]
     sa, sb = h["source"]
     qlen = max(1, qb - qa)
@@ -453,11 +455,13 @@ def _anchor_tip(h, top_label, bottom_label):
     side_tag = {"L": "L · ", "R": "R · ", "single": "Crossing · "}.get(h.get("side"), "")
     qa_bp, qb_bp = h["q"]
     sa_bp, sb_bp = h["source"]
-    parts = [
-        f'{side_tag}{top_label} {qa_bp+1:,}–{qb_bp:,} ({qb_bp-qa_bp:,} bp) ↔ {bottom_label} {sa_bp+1:,}–{sb_bp:,} ({sb_bp-sa_bp:,} bp, {h["strand"]})'
-    ]
+    q_label = f'{side_tag}{top_label} {qa_bp+1:,}–{qb_bp:,} ({qb_bp-qa_bp:,} bp)'
+    donor_label = f'{bottom_label} {sa_bp+1:,}–{sb_bp:,} ({sb_bp-sa_bp:,} bp, {h["strand"]})'
+    shared = h.get("source_span_scope") == "whole_alignment"
+    parts = ([q_label, f"shared whole-hit span: {donor_label}; per-piece donor endpoints unknown"]
+             if shared else [f"{q_label} ↔ {donor_label}"])
     if "identity" in h:
-        parts.append(f'id {h["identity"]:.2%}')
+        parts.append(("whole-hit id " if shared else "id ") + f'{h["identity"]:.2%}')
     if "aligned_length" in h:
         btxt = {"mummer_len2": "LEN2", "paf_block": "PAF block", "query_span": "q-span"}.get(h.get("aligned_length_basis"), "bp")
         parts.append(f'{h["aligned_length"]:,} bp ({btxt})')
@@ -576,6 +580,8 @@ def _evidence_scorecard(anchors, *, decision=None, detail=None, is_guide=False, 
                 f'<code>{_coord(sspan)}</code> ({sspan[1]-sspan[0]:,} bp)',
                 f'<code>{esc(a["strand"])}</code>',
             ]
+            if a.get("source_span_scope") == "whole_alignment":
+                cells[2] += " · " + bi("共享的完整比对区间", "shared whole-hit span")
             if has_ident:
                 cells.append(f'<b>{a["identity"]:.2%}</b>' if "identity" in a else "—")
             if has_alen:
@@ -711,6 +717,8 @@ def _zoom(e, *, top_label="q0", bottom_label="Donor", is_guide=False):
             return d_x0 + (dmax - xc if rev else xc - dmin) * dw / d_span
 
         for h, vqa, vqb, vsa, vsb in vis_anchors:
+            if h.get("source_span_scope") == "whole_alignment":
+                continue  # Keep both axis marks, but never invent a per-piece ribbon.
             x, y = (vsa, vsb) if h["strand"] == "+" else (vsb, vsa)
             rib_fill = _anchor_fill(h)
             rib_tip = _anchor_tip(h, top_label, bottom_label)
@@ -733,10 +741,18 @@ def _zoom(e, *, top_label="q0", bottom_label="Donor", is_guide=False):
             svg.append(f'<text x="{max(pad_l, d_x0 - 6):.1f}" y="140" text-anchor="end" font-size="10.5" fill="var(--text-muted)">{esc(l_coord)}</text>')
             svg.append(f'<text x="{min(pad_l + plot_w, d_x0 + dw + 6):.1f}" y="140" text-anchor="start" font-size="10.5" fill="var(--text-muted)">{esc(r_coord)}</text>')
         svg.append(f'<rect x="{d_x0:.4f}" y="108" width="{max(4.0, dw):.4f}" height="12" rx="3" fill="var(--border-default)"/>')
+        drawn_shared = set()
         for h, _, _, vsa, vsb in vis_anchors:
+            shared = h.get("source_span_scope") == "whole_alignment"
+            if shared:
+                span = (vsa, vsb, h["strand"], h.get("side"))
+                if span in drawn_shared or vsa >= dmax or vsb <= dmin:
+                    continue
+                drawn_shared.add(span)
             da, db = sorted((dx(vsa), dx(vsb)))
             afill = _anchor_fill(h) if is_guide else "var(--brand)"
-            atip = _anchor_tip(h, top_label, bottom_label)
+            atip = (f"{bottom_label} {_coord(h['source'])} · shared whole-hit span" if shared
+                    else _anchor_tip(h, top_label, bottom_label))
             svg.append(f'<rect x="{da:.4f}" y="108" width="{max(2.0, db-da):.4f}" height="12" rx="2" fill="{afill}" opacity=".72"><title>{esc(atip)}</title></rect>')
         slice_bp = vis_d_end - vis_d_start if is_guide and clamped_q else (donor["end"] - donor["start"])
         slice_tip = f'{bottom_label} {donor["start"]+1:,}–{donor["end"]:,} ({donor["end"]-donor["start"]:,} bp, {donor["strand"]})'
@@ -808,6 +824,9 @@ def _zoom(e, *, top_label="q0", bottom_label="Donor", is_guide=False):
         svg.append(f'<text x="{min(pad_l + plot_w - 40, max(pad_l + 40, mid)):.1f}" y="18" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--tone-warn-ink)">{b-a:,} bp</text>')
     svg.append("</svg>")
     key_items = []
+    if any(h.get("source_span_scope") == "whole_alignment" for h in anchors):
+        key_items.append('<span>' + bi("拆分的锚点共享完整比对区间；各片段的供体端点未知。",
+                                       "Split anchors share the whole-hit span; per-piece donor endpoints are unknown.") + '</span>')
     if anchors:
         if is_guide and guide_geom:
             key_items.append('<span class="legend-item"><i class="swatch" style="background:var(--brand);opacity:.82"></i>' + bi("左侧翼锚点 (L)", "Left anchor (L)") + '</span>')

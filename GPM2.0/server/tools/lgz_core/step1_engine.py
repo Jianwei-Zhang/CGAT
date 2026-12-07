@@ -23,7 +23,7 @@ from .source_store import IndexedSourceCatalog, LazyDonorRecords
 from .source_intervals import SourceAuthorization, attach_authorizations
 from .structural_support import OverlapSupport, ReferenceSupport, POLICY as SOURCE_SUPPORT_POLICY
 from .repair_mummer import (
-    collect_mummer, mummer_evidence,
+    collect_mummer, mummer_evidence, resolver_execution,
     lgz_mummer_parameters,
 )
 from .repair_runtime import (
@@ -31,7 +31,7 @@ from .repair_runtime import (
     publish_repair_metadata,
 )
 from .repair_structural import (
-    apply_corrections,
+    apply_corrections, stage0_dovetails,
     build_correction_candidates, build_structural_pool, fenced_edge_rows, fence_resolution_partitions,
     promote_direct_source_overlap_merges,
 )
@@ -139,6 +139,17 @@ def cached_validation_alignment(
     minimap: dict[str, str],
     threads: int,
 ) -> tuple[Path, bool, str]:
+    execution = resolver_execution.get()
+    args = (server_dir, chromosome, q_source_sha256, q_sequence, query_records, query_map, donor_set, minimap)
+    if execution is not None:
+        key = stable_id('resolver', [chromosome, q_source_sha256, list(query_map)])
+        return execution.validation(len(q_sequence), sum(len(seq) for _, seq in query_records), key,
+                                    _validation_alignment, (*args, 1, 1, execution))
+    return _validation_alignment(*args, threads, execution_threads(threads), None)
+
+
+def _validation_alignment(server_dir, chromosome, q_source_sha256, q_sequence, query_records,
+                          query_map, donor_set, minimap, threads, native_threads, execution):
     query_payload = fasta_bytes(query_records)
     target_payload = fasta_bytes([(chromosome, q_sequence)])
     parameters = {
@@ -205,7 +216,7 @@ def cached_validation_alignment(
             MINIMAP_PRESET,
             *mapping_flags(minimap),
             "-t",
-            str(execution_threads(threads)),
+            str(native_threads),
             "-c",
             "-r",
             "100",
@@ -216,13 +227,17 @@ def cached_validation_alignment(
             str(temporary / "target.fa"),
             str(temporary / "queries.fa"),
         ]
-        run_logged(
+        peak = run_logged(
             command,
             temporary,
             temporary / "command.txt",
             temporary / "stdout.log",
             temporary / "stderr.log",
+            **({"cancel_event": execution.cancel_event} if execution else {}),
         )
+        if execution and execution.gate and peak:
+            # The shared gate attributes the sample to the submitting resolver work class.
+            execution.gate.observe(len(q_sequence), sum(len(seq) for _, seq in query_records), peak)
         if not paf_path.is_file():
             fail(f"minimap2 did not create candidate-validation PAF for {chromosome}")
         parse_validation_paf(paf_path, query_map, chromosome, len(q_sequence))
@@ -689,13 +704,16 @@ def run_step1(
     q_input_sha256 = frozen_q0_digest or sha256_file(workspace_join(server_dir, "grt/q/q0.fa"))
     if execution_profile not in EXECUTION_PROFILES:
         fail(f"unsupported execution profile: {execution_profile}")
+    precedence = stage0_mode() if authorization.assignment_policy else None
     fingerprint_payload = {
         "workflow": WORKFLOW,
         "engine_version": ENGINE_VERSION,
         "engine_sha256": ENGINE_SHA256,
         "stage": stage,
         "source_authorization": authorization.fingerprint,
-        **({"assignment_policy": authorization.assignment_policy.binding, "assignment_proof_inputs": authorization.assignment_policy.input_identity} if authorization.assignment_policy else {}),
+        "applied_candidate_backlink_version": STEP1_BACKLINK_VERSION,
+        **({"dovetail_competition": DOVETAIL_COMPETITION} if precedence == STAGE0_BEFORE_MUMMER else {}),
+        **({"stage0_dovetail": precedence, "assignment_policy": authorization.assignment_policy.binding, "assignment_proof_inputs": authorization.assignment_policy.input_identity} if authorization.assignment_policy else {}),
         "q_version": "q0",
         "q_source_sha256": q_input_sha256,
         "q_segments_sha256": json_hash(input_q_rows),
@@ -763,17 +781,39 @@ def run_step1(
 
         if authorization.assignment_policy:
             (temporary / "assignment_snapshot.json").write_bytes(authorization.assignment_policy.payload)
+            authorization.load_suppression([])  # start from pristine Q0 even if the caller reused its context
+
+        frozen_records = input_records
+        original_gaps = [g for chrom in chromosome_order for g in gap_objects(chrom, "q0", input_records[chrom])]
+        early_events, early_evidence = [], []
+        if precedence == STAGE0_BEFORE_MUMMER:
+            input_paths, early_events, early_evidence = stage0_dovetails(
+                server_dir, temporary, run_id, input_paths, original_gaps, sources, minimap, authorization,
+            )
+        working_axis = "after_stage0_dovetail" if early_events else "q0"
+        cuts = Stage0Cuts(early_events)
+        if early_events:
+            input_records = dict(input_records)
+            for chrom in cuts.by_chr:
+                input_records[chrom] = path_sequence(input_paths[chrom], sources)
+            input_q_rows = ([r for r in input_q_rows if r["chr"] not in cuts.by_chr]
+                            + q_rows_for_paths("q0", list(cuts.by_chr), input_paths))
+        gaps = list(cuts.residual(original_gaps, {e["object_id"] for e in early_events}))
+        remaining = defaultdict(list)
+        for gap in gaps:
+            remaining[gap['chr']].append(gap)
 
         def resolve_fences(chromosome, rows):
             clipped = fenced_edge_rows(rows, authorization.fences)
             if not clipped:
                 return set()
-            gaps = gap_objects(chromosome, "q0", input_records[chromosome])
+            gaps = remaining[chromosome]
             structural = build_structural_pool(gaps, rows, members_by_record, repair_mode,
                 input_paths=input_paths, sources=sources, input_records=input_records,
                 use_index=execution_profile == 'optimized', overlap_support=overlap_support(), assignment_policy=authorization.assignment_policy)
             # The Step1 fixer can absorb complete neighbouring gaps. Do not
             # apply the Step2 single-gap gate to provisional removal guides.
+            cuts.protect_seams(structural)
             needed = fence_resolution_partitions(structural, clipped)
             # Use validated addition coordinates, not the untrimmed extraction interval.
             patches, rejected = build_step1_candidates(gaps, rows, members_by_record, donor_records,
@@ -791,6 +831,7 @@ def run_step1(
                 validate_step1_candidates(patches, paf, members_by_record, rejected)
                 reject_candidates_spanning_other_gaps(patches, gaps, rejected)
                 annotate_candidate_fragments(patches, donor_members, fragment_rows)
+                cuts.protect_seams(patches)
                 fence_resolution_partitions(patches, clipped, needed)
             return needed
 
@@ -809,10 +850,11 @@ def run_step1(
             threads,
             loaded_target_records=donor_records, resolve_fences=resolve_fences if authorization.fences else None,
             resolution_context=fingerprint if authorization.fences else None,
+            remaining_gaps=remaining if early_events else None,
+            q0_cuts={c: [[a, b] for a, b, _ in intervals] for c, intervals in cuts.by_chr.items()},
             mummer_scope=mummer_scope,
             execution_profile=execution_profile,
         )
-        gaps = [gap for chromosome in chromosome_order for gap in gap_objects(chromosome, "q0", input_records[chromosome])]
         candidates, rejections = build_step1_candidates(gaps, alignments, members_by_record, donor_records,
                                                         use_index=execution_profile == "optimized")
         if authorization.assignment_policy:
@@ -861,6 +903,7 @@ def run_step1(
                 "raw_sha256": sha256_file(destination / "result.paf"),
             }
         validate_step1_candidates(candidates, validation_rows, members_by_record, rejections)
+        cuts.protect_seams(candidates)
         reject_candidates_spanning_other_gaps(candidates, gaps, rejections)
         annotate_candidate_fragments(candidates, donor_members, fragment_rows)
         if authorization.assignment_policy:
@@ -869,7 +912,7 @@ def run_step1(
         arbitration_pool = {id(row) for row in candidates if row.get("outcome") == "candidate"}
         patch_candidates = arbitrate(
             candidates, consumed,
-            source_guard=authorization.frame(input_paths, donor_set["donor_set_id"], "q0"),
+            source_guard=authorization.frame(input_paths, donor_set["donor_set_id"], working_axis),
         )
         validated_patch_counts = {
             chromosome: sum(
@@ -917,14 +960,14 @@ def run_step1(
                         chromosome_gaps,
                         chromosome_alignments,
                         members_by_record,
-                        repair_mode=repair_mode,
+                        repair_mode=repair_mode, cuts=cuts,
                         use_index=execution_profile == "optimized",
                         input_paths=input_paths,
                         sources=sources,
                         input_records=input_records,
                         overlap_support=final_overlap_support,
                         assignment_policy=authorization.assignment_policy,
-                        source_guard=authorization.frame(input_paths, donor_set["donor_set_id"], "q0")
+                        source_guard=authorization.frame(input_paths, donor_set["donor_set_id"], working_axis)
                         if authorization.assignment_policy
                         else None,
                     )
@@ -963,7 +1006,7 @@ def run_step1(
                 row["outcome"] = "candidate"
         candidates = arbitrate(
             candidates, [],
-            source_guard=authorization.frame(input_paths, donor_set["donor_set_id"], "q0"),
+            source_guard=authorization.frame(input_paths, donor_set["donor_set_id"], working_axis),
         )
         for strategy_row in strategy_rows:
             strategy_row["accepted_patch_count"] = sum(
@@ -1152,6 +1195,26 @@ def run_step1(
         )
         events = [*patch_events, *structural_events]
         attempts = [*patch_attempts, *structural_attempts]
+        if early_events:
+            # All other edits were decided on the private path. Publish Q0 positions
+            # (and keep the raw working-axis evidence reproducible from the cuts).
+            cuts.project_step1(events, evidence_rows)
+            events = [*early_events, *events]
+            for e, r in zip(early_events, early_evidence, strict=True):
+                r['q_source_sha256'] = e['q_before']['sha256'] = q_input_sha256
+                seam = boundary_after_edits(e, events)
+                e['q_after'].update(start=seam, end=seam, sha256=q_output_sha256)
+                attempts.append(dict(attempt_id=stable_id('attempt', [run_id, stage, e['object_id']], 22),
+                                     chr=e['chr'], object_id=e['object_id'], stage=stage, status='accepted',
+                                     reason=e['reason'], candidate_count=1, accepted_event_id=e['event_id']))
+            evidence_rows.extend(early_evidence)
+            by_chrom = defaultdict(list)
+            for event in events:
+                by_chrom[event['chr']].append(event)
+            for chrom, sequence in frozen_records.items():
+                replayed = replay_round_records({chrom: sequence}, by_chrom[chrom], sources)
+                if replayed[chrom] != output_records[chrom]:
+                    fail(f'Step1 edits do not replay from frozen Q0 on {chrom}')
         candidate_by_event = {
             str(candidate.get("event_id")): candidate
             for candidate in direct_candidates
@@ -1180,7 +1243,16 @@ def run_step1(
         q_rows = q_rows_for_paths("q1", chromosome_order, output_paths)
         if any(event["q_after"]["sha256"] != q_output_sha256 for event in events):
             fail("internal step1 q output hash disagreement")
-        write_tsv(temporary / "candidates.tsv", CANDIDATE_FIELDS, candidate_table_rows(candidates))
+        fields = CANDIDATE_FIELDS
+        public_rows = candidate_table_rows(candidates)
+        if early_events:
+            # The existing columns remain on the working axis (raw replay). The
+            # additional columns expose the public Q0 endpoints without ambiguity.
+            coords = ('input_start', 'input_end', 'target_start', 'target_end')
+            fields = [*fields, *('q0_' + k for k in coords)]
+            public_rows = (dict(r, **{'q0_' + k: cuts.frozen(r['chr'], int(r[k])) for k in coords})
+                           for r in public_rows)
+        write_tsv(temporary / "candidates.tsv", fields, public_rows)
         write_tsv(temporary / "rejections.tsv", REJECTION_FIELDS, rejections)
         write_tsv(temporary / "q_segments.tsv", Q_SEGMENT_FIELDS, q_rows)
         if authorization.assignment_policy:
@@ -1352,7 +1424,7 @@ def build_step1_structural_fallback_candidates(
     alignments: list[dict[str, object]],
     members_by_record: dict[str, dict[str, str]],
     repair_mode: str = DEFAULT_REPAIR_MODE,
-    *, use_index: bool = False, input_paths=None, sources=None, input_records=None, overlap_support=None, assignment_policy=None, source_guard=None,
+    *, cuts=None, use_index: bool = False, input_paths=None, sources=None, input_records=None, overlap_support=None, assignment_policy=None, source_guard=None,
 ) -> list[dict[str, object]]:
     """Build the upstream PatchRepair fixer branch without inserting D0 bases."""
     candidates = build_structural_pool(gaps, alignments, members_by_record, repair_mode, use_index=use_index,
@@ -1370,6 +1442,8 @@ def build_step1_structural_fallback_candidates(
                 "final_path_segment_id": "",
             }
         )
+    if cuts:
+        cuts.protect_seams(candidates)
     return arbitrate_structural_candidates(candidates, gaps, source_guard=source_guard)
 
 
@@ -1585,6 +1659,7 @@ def build_step1_structural_events(
                     "dominated_side": accepted["dominated_side"],
                     "support_sequence_inserted": False,
                 }
+            accepted["event_id"] = event_id
             primary_events[object_id] = event
         classification = accepted or (related[0] if related else None)
         if classification is not None:

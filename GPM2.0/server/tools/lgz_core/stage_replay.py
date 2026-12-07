@@ -64,6 +64,78 @@ def source_assignment(
         placement_mode = "cross_chr_grt_usage"
     return original_assignment, placement_mode, f"{key[0]}:{key[1]}:{target_chr}:{placement_mode}"
 
+class Stage0Cuts:
+    """Disjoint deletions, with one-based frozen intervals and zero-based working seams."""
+
+    def __init__(self, events):
+        self.by_chr = defaultdict(list)
+        removed = defaultdict(int)
+        for e in sorted(events, key=lambda e: e['q_before']['start']):
+            chrom, before = e['chr'], e['q_before']
+            a, b = before['start'], before['end']
+            cuts = self.by_chr[chrom]
+            if cuts and a <= cuts[-1][1]:
+                fail('overlapping Stage-0 deletions')
+            cuts.append((a, b, a - 1 - removed[chrom]))
+            removed[chrom] += b - a + 1
+
+    def frozen(self, chrom, pos):
+        return pos + sum(b - a + 1 for a, b, seam in self.by_chr.get(chrom, ()) if seam < pos)
+
+    def frozen_pieces(self, chrom, start, end):
+        """Image of a working half-open span, excluding every deleted Q0 base."""
+        edges = [start, *(seam for _, _, seam in self.by_chr.get(chrom, ()) if start < seam < end), end]
+        return [[self.frozen(chrom, a + 1) - 1, self.frozen(chrom, b)] for a, b in zip(edges, edges[1:])]
+
+    def residual(self, gaps, closed):
+        for gap in gaps:
+            if gap['object_id'] in closed:
+                continue
+            start, end = gap['start0'], gap['end0']
+            cuts = self.by_chr.get(gap['chr'], ())
+            if any(a <= end and start < b for a, b, _ in cuts):
+                fail('Stage-0 cut overlaps another gap')
+            shift = sum(b - a + 1 for a, b, _ in cuts if b <= start)
+            yield dict(gap, start0=start - shift, end0=end - shift)
+
+    def project_step1(self, events, evidence_rows):
+        """Lift public coordinates; leave raw aligner artifacts on their authenticated working axis."""
+        for e in events:
+            for field in ('start', 'end'):
+                e['q_before'][field] = self.frozen(e['chr'], e['q_before'][field])
+                if edit := e.get('edit'):
+                    key = 'input_' + field
+                    edit[key] = self.frozen(e['chr'], edit[key])
+        for r in evidence_rows:
+            chrom = r['target_chr']
+            if chrom in self.by_chr:
+                params = json.loads(r['parameters_json'])
+                params['working_axis'] = 'after_stage0_dovetail'
+                r['parameters_json'] = canonical_json(params)
+                for field in ('target_start', 'target_end'):
+                    r[field] = self.frozen(chrom, int(r[field]))
+
+    def protect_seams(self, candidates):
+        for c in candidates:
+            if c['outcome'] == 'candidate' and any(
+                c['input_start'] <= seam < c['input_end'] for _, _, seam in self.by_chr.get(c['chr'], ())
+            ):
+                c.update(outcome='rejected', reason='edit_spans_stage0_dovetail')
+
+
+def boundary_after_edits(event, events):
+    """Map the first retained base at a deletion to its public output boundary."""
+    start = event['q_before']['start']
+    for other in events:
+        edit = other.get('edit')
+        if (other['chr'] == event['chr'] and edit and other['status'] in ('accepted', 'superseded')
+                and edit['input_end'] < event['q_before']['start']):
+            src = other['source']
+            n = src['end'] - src['start'] + 1 if src else edit['replacement_length']
+            start += n - (edit['input_end'] - edit['input_start'] + 1)
+    return start
+
+
 def replay_round_records(
     input_records: dict[str, str],
     events: list[dict[str, object]],
@@ -71,7 +143,7 @@ def replay_round_records(
 ) -> dict[str, str]:
     accepted: dict[str, list[dict[str, object]]] = defaultdict(list)
     for event in events:
-        if event["status"] in {"accepted", "superseded"}:
+        if event["status"] in {"accepted", "superseded"} and event.get("edit"):
             accepted[str(event["chr"])].append(event)
     output: dict[str, str] = {}
     for chromosome, sequence in input_records.items():
@@ -81,15 +153,23 @@ def replay_round_records(
             edit = event["edit"]
             start = int(edit["input_start"]) - 1
             end = int(edit["input_end"])
-            if start < cursor or end < start:
+            if start < cursor or end <= start or end > len(sequence):
                 fail(f"overlapping replay edits for {chromosome}")
             parts.append(sequence[cursor:start])
             source = event["source"]
-            source_sequence = sources[(source["dataset"], source["contig"])][
-                int(source["start"]) - 1 : int(source["end"])
-            ]
-            if source["orientation"] == "-":
-                source_sequence = reverse_complement(source_sequence)
+            if source is None:
+                kind = edit.get("replacement_kind")
+                n = edit.get("replacement_length")
+                if not (edit.get("operation") == "replace_interval" and isinstance(n, int) and
+                        ((kind == "none" and n == 0) or (kind == "gap" and n > 0))):
+                    fail("invalid null-source replacement: " + event["event_id"])
+                source_sequence = "N" * n
+            else:
+                source_sequence = sources[(source["dataset"], source["contig"])][
+                    int(source["start"]) - 1 : int(source["end"])
+                ]
+                if source["orientation"] == "-":
+                    source_sequence = reverse_complement(source_sequence)
             if sha256_bytes(source_sequence.encode("ascii")) != edit["replacement_sequence_sha256"]:
                 fail(f"event replacement hash mismatch during replay: {event['event_id']}")
             parts.append(source_sequence)

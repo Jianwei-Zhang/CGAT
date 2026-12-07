@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
+
 try:
     from long_cigar_recovery.ordinary_resource_grant import cgroup_envelopes
     from workspace_layout import workspace_join
@@ -141,6 +143,11 @@ class PreparedMummerInput:
                 fail(f"prepared partition changed while hashing: {self.path}")
 
 
+# Fence callbacks retain their two-argument interface. Only a coordinator in a
+# live collection has this handle; pool workers never recursively acquire it.
+resolver_execution = ContextVar("mummer_resolver_execution", default=None)
+
+
 @dataclass
 class MummerExecution:
     """One collection's immutable inputs and globally bounded worker pool."""
@@ -188,7 +195,18 @@ class MummerExecution:
                 probe = (kind, key, paths)
             return self.gate.submit_task(size, query_bp, fn, args, key,
                                          (kind, json_hash(recipe), query_digest, size.bit_length()), probe=probe)
-        return self.gate.submit(size, query_bp, fn, args)
+        return self.gate.submit(size, query_bp, fn, args, query_scope=query_digest)
+
+    def validation(self, target_bp, query_bp, identity, fn, args):
+        """One native CPU slot and a target/query-sized memory reservation, like a partition."""
+        if isinstance(self.gate, mummer_controller.Controller):
+            cohort = ("resolver", "minimap2", identity, target_bp.bit_length())
+            future = self.gate.submit_task(target_bp, query_bp, fn, args, identity, cohort)
+        elif self.gate:
+            future = self.gate.submit(target_bp, query_bp, fn, args, query_scope=identity, work_class="resolver")
+        else:
+            future = self.submit(fn, *args)
+        return future.result()
 
     def cache_lock(self, directory: Path):
         # Screen records intentionally omit chromosome names. Equal windows in
@@ -309,9 +327,10 @@ def prepare_mummer_inputs(
 def mummer_screen_windows(
     chromosome: str,
     stage: str,
-    sequence: str,
+    sequence: str, gaps=None,
 ) -> tuple[list[tuple[str, str]], dict[str, dict[str, int]]]:
-    gaps = gap_objects(chromosome, "q0" if stage == "step1" else "q1", sequence)
+    if gaps is None:
+        gaps = gap_objects(chromosome, "q0" if stage == "step1" else "q1", sequence)
     windows = screen_geometry(stage, len(sequence), ((g["start0"], g["end0"]) for g in gaps))
     return [(name, sequence[w["start"]-1:w["end"]]) for name, w in windows.items()], windows
 
@@ -417,6 +436,9 @@ def _job_reserve(room):
     return min(32 << 30, room * 30 // 100, max(8 << 30, room * 15 // 100))
 
 
+_legacy_worker = ContextVar("legacy_mummer_worker", default=None)
+
+
 @dataclass
 class WorkerCharge:
     size: int
@@ -424,7 +446,10 @@ class WorkerCharge:
     group: int | None = None
     rss: int = 0
     peak: int = 0
+    admitted_reserve: int = 0
     pilot_reserve: int = 0
+    query_scope: object = None
+    work_class: str = "nucmer"
 
 
 def _growth_debt(history, now, used, window, interval):
@@ -461,7 +486,9 @@ class MemoryGate:
         self.pool_history = []
         self.pressure = self.braked = False
         self.class_scale = {}
+        self.resolver_scale = {}  # minimap2 high-water ratios, never nucmer pilot votes
         self.tail_completions = {}
+        self.query_pilots = {}
         self.tail_admitted_at = None
         self._set_sample(room)
         now = time.monotonic()
@@ -483,7 +510,7 @@ class MemoryGate:
         # ordinary peers too, even if queued before the first giant arrives.
         self.surge_factor = self.GIANT_POOL_SURGE_FACTOR if ordered[-1] >= self.GIANT_TARGET_BP else 1
         if self.surge_factor > 1:
-            print(f"LGZ MUMmer giant-pool admission: all worker estimates >= {self.surge_factor}x base "
+            print(f"LGZ MUMmer giant-pool admission: unmeasured worker estimates >= {self.surge_factor}x base "
                   f"(max_target_bp={ordered[-1]})", flush=True)
         self.heavy = ordered[(3 * len(sizes) - 1) // 4]
         # Only *outliers* occupy scarce tail slots. A uniform wheat population
@@ -554,10 +581,20 @@ class MemoryGate:
 
     def _estimate(self, charge):
         band = charge.size.bit_length()
-        factor = max(self.class_scale.get(band, 1024), self.surge_factor * 1024)
+        if charge.work_class == "resolver":
+            # Resolver completions may raise their own floor, never retire a blind nucmer pilot.
+            factor = max(self.surge_factor * 1024, self.wave_scale, self.resolver_scale.get(band, 1024))
+            return max(charge.admitted_reserve, charge.pilot_reserve, self._pilot_reserve(charge),
+                       charge.peak, (charge.base * factor + 1023) // 1024)
+        scale = self.class_scale.get(band, 1024)
+        measured = self.tail_completions.get(band, 0) >= self.TAIL_PILOT_COMPLETIONS
+        # Do not lend a cheap chromosome's measurements to a blind query.
+        if charge.query_scope is not None:
+            measured = measured and self.query_pilots.get((band, charge.query_scope), 0) >= self.TAIL_PILOT_COMPLETIONS
+        factor = max(scale, (5 * scale + 3) // 4 if measured and self.surge_factor > 1 else self.surge_factor * 1024)
         if not self.calibrated:
             factor = max(factor, self.wave_scale)
-        return max(charge.pilot_reserve, self._pilot_reserve(charge), charge.peak,
+        return max(charge.admitted_reserve, charge.pilot_reserve, self._pilot_reserve(charge), charge.peak,
                    (charge.base * factor + 1023) // 1024)
 
     def _pilot_reserve(self, charge):
@@ -565,22 +602,32 @@ class MemoryGate:
         # Price only actual candidates, not an idle blanket reserve. Once
         # admitted, siblings finishing cheaply cannot refund its pilot credit.
         if (self.job_limit and charge.size >= self.tail and
-                self.tail_completions.get(charge.size.bit_length(), 0) < self.TAIL_PILOT_COMPLETIONS):
+                (charge.work_class == "resolver" or
+                 self.tail_completions.get(charge.size.bit_length(), 0) < self.TAIL_PILOT_COMPLETIONS)):
             return self.job_limit // 3
         return 0
 
-    def _learn(self, size, base, peak):
+    def _learn(self, size, base, peak, work_class):
         band = size.bit_length()
         factor = (1024 * peak + base - 1) // base
+        if work_class == "resolver":
+            self.resolver_scale[band] = max(self.resolver_scale.get(band, 1024), factor)
+            return
         self.class_scale[band] = max(self.class_scale.get(band, 1024), factor)
         self.observed_scale = max(self.observed_scale, factor)
 
     def observe(self, size, query, peak):
         if peak:
             with self.lock:
-                self._learn(size, self.base(size, query), peak)
+                worker = _legacy_worker.get()
+                work_class = worker.work_class if worker is not None else "nucmer"
+                self._learn(size, self.base(size, query), peak, work_class)
+                if work_class == "resolver":
+                    return
                 if size >= self.tail:
                     band = size.bit_length()
+                    key = (band, worker.query_scope if worker is not None else query)
+                    self.query_pilots[key] = self.query_pilots.get(key, 0) + 1
                     self.tail_completions[band] = self.tail_completions.get(band, 0) + 1
                 if size * 2 >= self.heavy:
                     self.observed_heavy += 1
@@ -601,7 +648,7 @@ class MemoryGate:
             charge.rss, peak = reading or (0, 0)  # unknown gets NO residual credit
             if peak > charge.peak:
                 charge.peak = peak
-                self._learn(charge.size, charge.base, peak)
+                self._learn(charge.size, charge.base, peak, charge.work_class)
         self.live_pool_rss = sum(c.rss for c in self.running.values())
         self.pool_debt = _growth_debt(self.pool_history, now, self.live_pool_rss,
                                       self.SURGE_WINDOW_SECONDS, self.WARMUP_SECONDS)
@@ -633,12 +680,16 @@ class MemoryGate:
                     self._set_sample(sample)
                     self._apply_native(readings, self.live_checked_at)
 
-    def submit(self, size, query, fn, args):
+    def submit(self, size, query, fn, args, *, query_scope=None, work_class="nucmer"):
+        if work_class not in {"nucmer", "resolver"}:
+            raise ValueError(f"unknown native work class: {work_class}")
         self._refresh_live()
         future = Future()
         with self.lock:
             if self.failure is None:
-                self.pending.append((WorkerCharge(size, self.base(size, query)), future, fn, args))
+                charge = WorkerCharge(size, self.base(size, query), query_scope=query_scope or query,
+                                      work_class=work_class)
+                self.pending.append((charge, future, fn, args))
                 self.dispatch()
             else:
                 future.set_exception(self.failure)
@@ -707,6 +758,10 @@ class MemoryGate:
             paused = self.running and self.braked
             for i, (charge, future, fn, args) in enumerate(() if paused else self.pending):
                 est = self._estimate(charge)
+                if charge.work_class == "resolver" and self.budget is not None and est > self.budget:
+                    if self.running:
+                        continue
+                    break  # An oversized resolver must not use the single blind MUMmer pilot.
                 # Ordinary partitions may already have opened every global slot.
                 # Above two tails, require measured peers in this band AND a
                 # fresh warmup sample since the last tail admission. No saved
@@ -744,6 +799,10 @@ class MemoryGate:
             self.pending.pop(i)
             if not future.set_running_or_notify_cancel():
                 continue
+            if charge.work_class == "resolver" and self.budget is not None and est > self.budget:
+                future.set_exception(RuntimeError("resolver reservation exceeds collection memory budget"))
+                continue
+            charge.admitted_reserve = est
             charge.pilot_reserve = self._pilot_reserve(charge)
             self.running[future] = charge
             self.started_at[future] = now
@@ -773,6 +832,7 @@ class MemoryGate:
             self._cancel_wake()
 
     def run(self, future, fn, args):
+        scope_token = _legacy_worker.set(self.running[future])
         token = active_group_observer.set(partial(self._register, future))
         try:
             result = fn(*args)
@@ -789,6 +849,7 @@ class MemoryGate:
             future.set_result(result)
         finally:
             active_group_observer.reset(token)
+            _legacy_worker.reset(scope_token)
             self._refresh_live()
             with self.lock:
                 self.running.pop(future, None)
@@ -805,8 +866,8 @@ def configured_gate(pool, capacity, sizes, sample, cancel, stack):
     if mode not in {"shadow", "adaptive"}: raise ValueError("invalid GPM_MUMMER_GATE_MODE")
     grant = (sample.own, sample.own_source, sample.limit)
     fast = mummer_controller.bounded_read(lambda: job_headroom.fast_job_sample(grant))
-    if fast is None and sample.own_source == 'scheduler_unavailable' and job_headroom.resources._donau_job_id(Path('/proc')):
-        # One bounded cold-start retry, never poll djob per partition.
+    if fast is None and job_headroom.retryable_meter(sample):
+        # One bounded cold-start retry, never poll the scheduler per partition.
         time.sleep(1)
         grant = job_headroom.scheduler_headroom(include_limit=True)
         fast = mummer_controller.bounded_read(lambda: job_headroom.fast_job_sample(grant))
@@ -1351,8 +1412,9 @@ def wrapped_fasta_sha256(records, out=None):
     return digest.hexdigest()
 
 
-def projection_header(stage, chromosome, source_hash, sequence, windows, query_digest):
-    return {"schema_version": WINDOW_POLICY["projection"], "coordinate_system": "mummer_1_based_closed",
+def projection_header(stage, chromosome, source_hash, sequence, windows, query_digest, q0_cuts=None):
+    return {**({"q0_deletions_1_based_closed": q0_cuts} if q0_cuts else {}),
+            "schema_version": WINDOW_POLICY["projection"], "coordinate_system": "mummer_1_based_closed",
             "stage": stage, "chr": chromosome,
             "q_source_sha256": source_hash, "chromosome_length": len(sequence),
             "q_chromosome_sha256": sha256_ascii(sequence),
@@ -1491,7 +1553,7 @@ def cached_mummer_chromosome(
     mummer_scope: str = DEFAULT_MUMMER_SCOPE,
     execution: MummerExecution | None = None,
     parsed_rows: list[dict[str, object]] | None = None,
-    scope_receipt=None, *, resolve_fences=None, resolution_context=None, partition_plan=None,
+    scope_receipt=None, *, gaps=None, q0_cuts=None, resolve_fences=None, resolution_context=None, partition_plan=None,
 ) -> tuple[Path, bool, str]:
     if resolve_fences is not None and resolution_context is None:
         fail("source-fence resolver requires a fingerprinted authorization context")
@@ -1512,7 +1574,7 @@ def cached_mummer_chromosome(
     windows = {}
     records = []
     if requested == "gap-screen":
-        records, windows = mummer_screen_windows(chromosome, stage, q_sequence)
+        records, windows = mummer_screen_windows(chromosome, stage, q_sequence, gaps)
         if should_align and list(windows.values()) == [{"start": 1, "end": len(q_sequence)}]:
             mummer_scope, reason = "full", "windows_cover_chromosome"
     window_bp = sum(len(seq) for _, seq in records)
@@ -1520,7 +1582,7 @@ def cached_mummer_chromosome(
     queries = (records if should_align else []) if direct else [(chromosome, q_sequence)]
     query_sha256 = wrapped_fasta_sha256(queries)
     del records
-    header = projection_header(stage, chromosome, q_source_sha256, q_sequence, windows, query_sha256) if direct else None
+    header = projection_header(stage, chromosome, q_source_sha256, q_sequence, windows, query_sha256, q0_cuts) if direct else None
     active = target_partitions if should_align else []
     def decode(directory):
         if direct:
@@ -1558,6 +1620,7 @@ def cached_mummer_chromosome(
         "requested_scope": requested,
         "window_policy": WINDOW_POLICY if requested == "gap-screen" else None,
         "window_projection": header,
+        **({"q0_deletions_1_based_closed": q0_cuts} if q0_cuts else {}),
         "resolution_context": resolution_context if direct else None,
         "target_partitioning": {
             "large_record_min_bp": MUMMER_LARGE_TARGET_BP,
@@ -1654,7 +1717,13 @@ def cached_mummer_chromosome(
                 (temporary / 'screen_windows.json').write_text(json.dumps({**header, 'full_query_sha256': full_digest, 'coords_sha256': combined,
                     'partitions': entries}, indent=2) + '\n')
             validated_rows = decode(temporary)
-            needed = resolve_fences(chromosome, validated_rows) if direct and resolve_fences else set()
+            needed = set()
+            if direct and resolve_fences:
+                token = resolver_execution.set(execution)
+                try:
+                    needed = resolve_fences(chromosome, validated_rows)
+                finally:
+                    resolver_execution.reset(token)
             if not needed:
                 break
             if not needed.keys() <= results.keys() - triggers.keys():
@@ -1764,7 +1833,7 @@ def collect_mummer(
     loaded_target_records: dict[str, str] | None = None,
     mummer_scope: str = DEFAULT_MUMMER_SCOPE,
     execution_profile: str = DEFAULT_EXECUTION_PROFILE,
-    resolve_fences=None, resolution_context=None,
+    resolve_fences=None, resolution_context=None, remaining_gaps=None, q0_cuts=None,
 ) -> tuple[list[dict[str, object]], dict[str, dict[str, str]], list[dict[str, object]]]:
     started = time.monotonic()
     if execution_profile not in EXECUTION_PROFILES:
@@ -1786,7 +1855,9 @@ def collect_mummer(
 
     def align(chromosome: str):
         chromosome_rows = [row for row in q_rows if row["chr"] == chromosome]
-        should_align = bool(donor_records) and has_n_run(records[chromosome])
+        gaps = remaining_gaps.get(chromosome, ()) if remaining_gaps is not None else None
+        deletions = q0_cuts.get(chromosome) if q0_cuts else None
+        should_align = bool(donor_records) and (bool(gaps) if gaps is not None else has_n_run(records[chromosome]))
         chromosome_scope = mummer_scope
         parsed = [] if optimized else None
         receipt = {}
@@ -1795,6 +1866,8 @@ def collect_mummer(
             chromosome_rows, active_set, members_by_record, donor_lengths, tools,
             threads, should_align, target_kind, chromosome_scope, execution, parsed, receipt,
             partition_plan=(target_partitions, target_manifest),
+            **({"gaps": gaps} if gaps is not None else {}),
+            **({"q0_cuts": deletions} if deletions else {}),
             resolve_fences=resolve_fences, resolution_context=resolution_context,
         )
         print(f"LGZ {stage} MUMmer {chromosome}: {'cache hit' if cache_hit else 'computed'}")
@@ -1808,9 +1881,9 @@ def collect_mummer(
         if parsed is not None:
             chromosome_alignments = parsed
         elif mapped:
-            queries, windows = mummer_screen_windows(chromosome, stage, records[chromosome])
+            queries, windows = mummer_screen_windows(chromosome, stage, records[chromosome], gaps)
             h = projection_header(stage, chromosome, q_source_sha256, records[chromosome], windows,
-                                  wrapped_fasta_sha256(queries if should_align else []))
+                                  wrapped_fasta_sha256(queries if should_align else []), deletions)
             del queries
             chromosome_alignments = parse_projected_wrapper(destination, h, target_partitions if should_align else [],
                                                             members_by_record, donor_lengths, records[chromosome], tools)
@@ -1866,7 +1939,7 @@ def collect_mummer(
             else:
                 coordinator_cap = min(capacity, max(1, (room or 0) * 7 // (10 * max(512 << 20, 4 * query_size))))
                 if mummer_scope == "gap-screen":
-                    coordinator_cap = min(2, coordinator_cap)
+                    coordinator_cap = min(4, coordinator_cap)
                 with ThreadPoolExecutor(max_workers=min(len(chromosome_order), coordinator_cap)) as coordinators:
                     remaining = iter(chromosome_order)
                     futures = {}

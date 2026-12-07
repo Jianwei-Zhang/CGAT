@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+from lgz_core.contract.step1_ledger import validate_step1_ledger, validate_step2_receipt
 from backbone_entry import PRIMARY, entry, origin, verify
 from lgz_core.common import read_tsv, stable_id
 from lgz_core.q0_lineage import Q0Lineage
@@ -133,6 +134,10 @@ def validate(root):
         != contract["modes"][cfg["entry_mode"]]
     ):
         raise ValueError("Unexpected backbone policy or stage transitions")
+    ev = [
+        json.loads(line)
+        for line in path("metadata/grt_events.jsonl").read_text().splitlines()
+    ]
     for r in status:
         ck = published_stage_row(root, r["stage"], r["donor_set_id"])
         for k in ("input", "output"):
@@ -141,13 +146,13 @@ def validate(root):
             ):
                 raise ValueError("Backbone checkpoint FASTA mismatch")
         data = json.loads(path(ck["checkpoint_relpath"]).read_bytes())
+        if not direct and r["stage"] == "step1":
+            validate_step1_ledger(root, data, ev, required=True)
+        if not direct and r["stage"] == "step2":
+            validate_step2_receipt(root, data, ev)
         for name, digest in data.get("output_hashes", {}).items():
             if sha256_file(path(name)) != digest:
                 raise ValueError("Backbone stage evidence changed: " + name)
-    ev = [
-        json.loads(line)
-        for line in path("metadata/grt_events.jsonl").read_text().splitlines()
-    ]
     final = json.loads(path("metadata/grt_final_path.json").read_bytes())
     verify_final_path(final, seqs, sources)
     if final != {

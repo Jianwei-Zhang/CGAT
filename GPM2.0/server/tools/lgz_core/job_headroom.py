@@ -109,6 +109,20 @@ def sample(envelopes, reason):
     )
 
 
+def retryable_meter(sample, *, proc=Path("/proc"), env=None):
+    """A local allocation signal warrants one retry, not an admission permit."""
+    env = os.environ if env is None else env
+    if sample.bound is not None or sample.limit is not None or scope.declared_cap(env, proc)[0] is not None:
+        return True
+    try:
+        # A scheduler-bound CPU cgroup is also a valid reason to retry when
+        # the memory controller has not mounted yet. It grants no usable bytes.
+        return bool(resources._donau_job_id(proc)) or any(
+            scope.job_owner(member, env) for _, member in scope.memberships(proc / "self/cgroup"))
+    except OSError:
+        return False
+
+
 def live_headroom(envelopes, reason):
     return sample(envelopes, reason).effective()
 

@@ -934,29 +934,68 @@ fn historical_source_free_edits_and_structural_guidance_do_not_require_source_se
 // This path exercises the importer on every OS without a shell or mapper.
 #[test]
 fn imports_guideless_step2_boundary_without_external_tools() {
+    import_portable_boundary("step2", "q1", "q2", "after_refills_1_based_closed");
+}
+
+#[test]
+fn imports_guideless_step1_boundary_without_external_tools() {
+    import_portable_boundary("step1", "q0", "q1", "q0_1_based_closed");
+}
+
+fn import_portable_boundary(stage: &str, before: &str, after: &str, axis: &str) {
     let temp = tempdir().unwrap();
     let root = temp.path();
     copy_tree(&fixture_root(), root);
-    let q1 = root.join("grt/q/q1.fa");
-    let original = sha256_file(&q1).unwrap();
-    fs::write(&q1, ">Chr01\nAAAANCCCCC\n").unwrap();
-    let new_hash = sha256_file(&q1).unwrap();
+    let input = root.join(format!("grt/q/{before}.fa"));
+    let old_input = sha256_file(&input).unwrap();
+    let output = root.join(format!("grt/q/{after}.fa"));
+    let old_output = sha256_file(&output).unwrap();
+    let seam = if stage == "step1" {
+        fs::write(&input, ">Chr01\nAANAAA\n").unwrap();
+        fs::write(&output, ">Chr01\nAAAA\n").unwrap();
+        let segments = root.join("metadata/grt_q_segments.tsv");
+        let rows = fs::read_to_string(&segments).unwrap().replace(
+            "source\t1\t4\tprimary\tprimary1\t1\t4", "source\t1\t2\tprimary\tprimary1\t1\t2");
+        fs::write(segments, rows + "q0\tChr01\tgap-test\tgap\t3\t3\t\t\t\t\t\t\t[]\n\
+            q0\tChr01\tright-test\tsource\t4\t6\tprimary\tprimary1\t2\t4\t+\tprimary:primary1:Chr01:normal\t[\"ev-ref-primary\"]\n").unwrap();
+        3
+    } else {
+        fs::write(&input, ">Chr01\nAAAANCCCCC\n").unwrap();
+        5
+    };
+    let output_hash = sha256_file(&output).unwrap();
+    let new_hash = sha256_file(&input).unwrap();
     let stages = root.join("metadata/grt_stage_status.tsv");
-    let rows = fs::read_to_string(&stages)
-        .unwrap()
-        .replace(&format!("q1\t{original}"), &format!("q1\t{new_hash}"));
+    let rows = fs::read_to_string(&stages).unwrap().replace(
+        &format!("{before}\t{old_input}"),
+        &format!("{before}\t{new_hash}"),
+    );
+    let rows = rows.replace(&format!("{after}\t{old_output}"), &format!("{after}\t{output_hash}"));
     fs::write(stages, rows).unwrap();
+    if before == "q0" {
+        for name in ["grt_evidence_registry.tsv", "grt_events.jsonl"] {
+            let path = root.join("metadata").join(name);
+            let rows = fs::read_to_string(&path)
+                .unwrap()
+                .replace(&old_input, &new_hash);
+            fs::write(path, rows).unwrap();
+        }
+    }
     let event = serde_json::json!({
         "event_id": "boundary-test", "object_id": "gap-test", "run_id": "run-test",
-        "stage": "step2", "chr": "Chr01", "action": "correct_boundary", "status": "accepted",
+        "stage": stage, "chr": "Chr01", "action": "correct_boundary", "status": "accepted",
         "reason": "step2_guideless_dovetail_v1", "source": null, "source_card_key": "",
         "final_path_segment_id": "", "evidence_ids": [], "usage_ids": [],
-        "q_before": {"version": "q1", "start": 5, "end": 6, "sha256": new_hash},
-        "q_after": {"version": "q2", "start": 5, "end": 5, "sha256": original},
+        "q_before": {"version": before, "start": seam, "end": seam + 1, "sha256": new_hash},
+        "q_after": {"version": after, "start": seam, "end": seam, "sha256": output_hash},
         "edit": {"operation": "replace_interval", "replacement_kind": "none", "replacement_length": 0,
-                 "input_coordinate_space": "after_refills_1_based_closed", "input_start": 5, "input_end": 6,
+                 "input_coordinate_space": axis, "input_start": seam, "input_end": seam + 1,
                  "replacement_sequence_sha256": sha256_bytes(b"")},
-        "suppressed": {"dataset": "support", "contig": "donor1", "start": 0, "end": 1}
+        "suppressed": if stage == "step1" {
+            serde_json::json!({"dataset": "primary", "contig": "primary1", "start": 1, "end": 2})
+        } else {
+            serde_json::json!({"dataset": "support", "contig": "donor1", "start": 0, "end": 1})
+        }
     });
     let mut events = fs::OpenOptions::new()
         .append(true)
@@ -964,7 +1003,7 @@ fn imports_guideless_step2_boundary_without_external_tools() {
         .unwrap();
     writeln!(events, "{event}").unwrap();
     drop(events);
-    assert_guideless_boundary_import(root);
+    assert_guideless_boundary_import(root, stage);
 }
 
 // The producer fixture executes POSIX scripts. Keep its independent end-to-end
@@ -972,12 +1011,23 @@ fn imports_guideless_step2_boundary_without_external_tools() {
 #[cfg(unix)]
 #[test]
 fn imports_generated_guideless_step2_boundary_without_a_donor_card() {
+    import_python_boundary("step2");
+}
+
+#[cfg(unix)]
+#[test]
+fn imports_generated_guideless_step1_boundary_without_a_donor_card() {
+    import_python_boundary("step1");
+}
+
+#[cfg(unix)]
+fn import_python_boundary(stage: &str) {
     let temp = tempdir().unwrap();
     let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let output = std::process::Command::new("python3")
         .arg("-c")
-        .arg("from server.tests.test_step2_structural_events import generated_dovetail_package as gen; import sys; gen(sys.argv[1])")
-        .arg(temp.path())
+        .arg("from server.tests.test_step2_structural_events import generated_dovetail_package as gen; import sys; gen(sys.argv[1], stage0=sys.argv[2] == 'step1')")
+        .arg(temp.path()).arg(stage)
         .current_dir(&project)
         .env("PYTHONPATH", std::env::join_paths([&project, &project.join("server/tools")]).unwrap())
         .output().unwrap();
@@ -986,16 +1036,16 @@ fn imports_generated_guideless_step2_boundary_without_a_donor_card() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_guideless_boundary_import(&temp.path().join("gpm_server"));
+    assert_guideless_boundary_import(&temp.path().join("gpm_server"), stage);
 }
 
-fn assert_guideless_boundary_import(root: &Path) {
+fn assert_guideless_boundary_import(root: &Path, stage: &str) {
     validate_grt_package(root).unwrap();
     let events = fs::read_to_string(root.join("metadata/grt_events.jsonl")).unwrap();
     let event = events
         .lines()
         .map(|s| serde_json::from_str::<Value>(s).unwrap())
-        .find(|e| e["reason"] == "step2_guideless_dovetail_v1")
+        .find(|e| e["reason"] == "step2_guideless_dovetail_v1" && e["stage"] == stage)
         .unwrap();
     let (outcome, _) = crate::importer::import_from_extracted_bundle(root).unwrap();
     let trace = load_grt_event_trace(

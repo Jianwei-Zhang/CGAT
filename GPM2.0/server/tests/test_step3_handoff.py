@@ -74,6 +74,7 @@ class Step3HandoffTests(unittest.TestCase):
                 self.assertEqual((root/"grt/q/q2.fa").read_bytes(), (root/"grt/q/q3.fa").read_bytes())
                 self.assertTrue((root/"grt/checkpoints/finalize.json").is_file())
 
+    @patch.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_finalize_reuses_loaded_sequences_but_reads_published_json_and_q3_digest(self):
         with tempfile.TemporaryDirectory() as directory:
             root, args = self.prepared(Path(directory), present=True)
@@ -91,8 +92,9 @@ class Step3HandoffTests(unittest.TestCase):
             q2, q3 = (root / f"grt/q/{version}.fa" for version in ("q2", "q3"))
             self.assertFalse(any(path == q2 for path, _ in reads))
             self.assertEqual((reads[q3, "r"], reads[q3, "rb"]), (1, 1))
-            self.assertEqual(reads[root / "metadata/grt_final_path.json", "r"], 1)
+            self.assertEqual(reads[root / "metadata/grt_final_path.json", "rb"], 2)  # parse + seal digest
 
+    @patch.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_finalize_does_not_seal_changed_path_or_changed_q3(self):
         for corrupt in ("path", "q3"):
             with self.subTest(corrupt=corrupt), tempfile.TemporaryDirectory() as directory:
@@ -123,6 +125,7 @@ class Step3HandoffTests(unittest.TestCase):
                          root/"grt/checkpoints/step2.json",
                          root/"metadata/grt_telomere_rules.tsv", root/"metadata/grt_q0_freeze.json",
                          root/"grt/evidence/step1/assignment_snapshot.json",
+                         root/"grt/evidence/step1/suppressed_overlap_intervals.json",
                          root/"grt/evidence/step2/suppressed_overlap_intervals.json"):
                 with self.subTest(path=path.name):
                     original = path.read_bytes()

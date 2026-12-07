@@ -251,112 +251,354 @@ class SelfContextTests(unittest.TestCase):
         self.assertEqual(self_context_lines(rows, paths, {"guide": member("assembly", "ctg", 1300)}), {("chr1", 1)})
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class GuidelessKernelTests(unittest.TestCase):
-    def test_integer_indels_and_offset_or_overhang_veto(self):
+    @staticmethod
+    def kernel(indel=0, sub=0, orientation="+", competitor=False, overhang=False, distinct=None, split=(), misjoin=None, spans=None, substitutions=(), selected_cigar=None, insertion=None):
         from server.tests.test_q0_admission import dna
         from server.tools.lgz_core.structural_support import verify_dovetail, paf_fields
         from server.tools.lgz_core.common import reverse_complement
 
-        def run(indel=0, sub=0, orientation="+", competitor=False, overhang=False):
-            ov = dna(25000 - indel, 42)
-            left = dna(3000, 45) + ov[:8000] + "G" * indel + ov[8000:]
-            after = dna(3200, 46)
-            right = "".join(("A" if b != "A" else "C") if i < sub else b for i, b in enumerate(ov)) + after
-            ref = left + after
-            sources = {
-                ("ds", "l"): left,
-                ("ds", "r"): right if orientation == "+" else reverse_complement(right),
-            }
+        ov = dna(25000 - indel, 42)
+        left = dna(3000, 45) + ov[:8000] + "G" * indel + ov[8000:]
+        after = dna(3200, 46)
+        right = "".join(("A" if b != "A" else "C") if i < sub else b for i, b in enumerate(ov)) + after
+        ref = left + after
+        sources = {
+            ("ds", "l"): left,
+            ("ds", "r"): right if orientation == "+" else reverse_complement(right),
+        }
 
-            def segment(q):
-                return dict(
-                    dataset_name="ds",
-                    contig_name=q,
-                    source_start=1,
-                    source_end=len(sources["ds", q]),
-                    length=len(sources["ds", q]),
-                    orientation="+" if q == "l" else orientation,
-                )
-
-            def hit(q, ql, a, b, st, t, tl, c, d, m, k, cg, mq=60):
-                return "\t".join(map(str, (q, ql, a, b, st, t, tl, c, d, m, k, mq, "cg:Z:" + cg)))
-
-            l, r = segment("l"), segment("r")
-            n = len(ov)
-            f = len(ref)
-            rl = len(right)
-            flip = orientation == "-"
-            # Reference forward includes the extra left allele; right has a deletion.
-            ops = f"8000M{indel}D{rl - 8000}M" if indel else f"{rl}M"
-            refs = {
-                "l": [
-                    paf_fields(
-                        hit(
-                            "l",
-                            len(left),
-                            0,
-                            len(left),
-                            "+",
-                            "chr",
-                            f,
-                            0,
-                            len(left),
-                            len(left),
-                            len(left),
-                            f"{len(left)}M",
-                        )
-                    )
-                ],
-                "r": [paf_fields(hit("r", rl, 0, rl, orientation, "chr", f, 3000, f, rl, rl + indel, ops))],
-            }
-            x, y = (rl - n, rl) if flip else (0, n)
-            ops = [(8000 - overhang, "M")] + ([(indel, "I")] if indel else []) + [(n - 8000, "M")]
-            if flip:
-                ops.reverse()
-            pair = hit(
-                "l",
-                len(left),
-                3000,
-                len(left) - overhang,
-                orientation,
-                "r",
-                rl,
-                x,
-                y - overhang,
-                n - sub - overhang,
-                n + indel - overhang,
-                "".join(f"{i}{op}" for i, op in ops),
-                0,
+        def segment(q):
+            return dict(
+                dataset_name="ds",
+                contig_name=q,
+                source_start=1,
+                source_end=len(sources["ds", q]),
+                length=len(sources["ds", q]),
+                orientation="+" if q == "l" else orientation,
             )
-            rows = [pair]
-            if competitor:
-                rows.append(
+
+        def hit(q, ql, a, b, st, t, tl, c, d, m, k, cg, mq=60):
+            return "\t".join(map(str, (q, ql, a, b, st, t, tl, c, d, m, k, mq, "cg:Z:" + cg)))
+
+        l, r = segment("l"), segment("r")
+        n = len(ov)
+        f = len(ref)
+        rl = len(right)
+        flip = orientation == "-"
+        # Reference forward includes the extra left allele; right has a deletion.
+        ops = f"8000M{indel}D{rl - 8000}M" if indel else f"{rl}M"
+        refs = {
+            "l": [
+                paf_fields(
                     hit(
                         "l",
                         len(left),
-                        3001,
-                        len(left),
-                        orientation,
-                        "r",
-                        rl,
-                        x + 1,
-                        y,
-                        n - 1,
-                        n - 1,
-                        f"{n - 1}M",
                         0,
+                        len(left),
+                        "+",
+                        "chr",
+                        f,
+                        0,
+                        len(left),
+                        len(left),
+                        len(left),
+                        f"{len(left)}M",
                     )
                 )
-            return verify_dovetail(
-                l, r, pair_hits=rows, ref_hits=refs, sources=sources, reference={"chr": ref}, chromosome="chr"
-            )
+            ],
+            "r": [paf_fields(hit("r", rl, 0, rl, orientation, "chr", f, 3000, f, rl-sub, rl + indel, selected_cigar or ops))],
+        }
+        x, y = (rl - n, rl) if flip else (0, n)
+        ops = [(8000 - overhang, "M")] + ([(indel, "I")] if indel else []) + [(n - 8000, "M")]
+        if flip:
+            ops.reverse()
+        pair = hit(
+            "l",
+            len(left),
+            3000,
+            len(left) - overhang,
+            orientation,
+            "r",
+            rl,
+            x,
+            y - overhang,
+            n - sub - overhang,
+            n + indel - overhang,
+            "".join(f"{i}{op}" for i, op in ops),
+            0,
+        )
+        rows = [pair]
+        if distinct:
+            sources['ds', 'other'] = sources['ds', 'r']
+            if distinct == 'pair':
+                rows.append(pair.replace('\tr\t', '\tother\t'))
+            if distinct == 'reference':
+                refs['other'] = [dict(refs['r'][0], q='other')]
 
+        if competitor:
+            rows.append(
+                hit(
+                    "l",
+                    len(left),
+                    3001,
+                    len(left),
+                    orientation,
+                    "r",
+                    rl,
+                    x + 1,
+                    y,
+                    n - 1,
+                    n - 1,
+                    f"{n - 1}M",
+                    0,
+                )
+            )
+        incident, rivals = [], []
+        if insertion is not None:
+            pos, variant = insertion
+            bases = list(ov + after)
+            for i in substitutions:
+                bases[i] = 'C' if bases[i] == 'A' else 'A'
+            # Choose a base different from its predecessor so the off-by-one
+            # control describes a different insertion column on the frozen donor.
+            bases.insert(pos, 'C' if bases[pos-1] == 'A' else 'A')
+            seq = ''.join(bases)
+            for name in ('other', 'other2'):
+                sources['ds', name] = reverse_complement(seq) if flip else seq
+            for start, end in spans:
+                stop = rl if 'ref' in split and end == n else end
+                name = 'other2' if start == pos and variant == 'owner' else 'other'
+                a, b = start + (start > pos), stop + (stop >= pos)
+                if start == pos and variant == 'offset':
+                    a, b = a-1, b-1
+                ops = [(min(stop, pos)-start, 'M'), (int(start <= pos <= stop), 'I'),
+                       (stop-max(start, pos), 'M')]
+                cigar = ''.join(f'{k}{op}' for k, op in ops if k > 0)
+                a, b = (len(seq)-b, len(seq)-a) if flip else (a, b)
+                target, length = ('l', len(left)) if 'pair' in split else ('chr', f)
+                row = paf_fields(hit(name, len(seq), a, b, orientation, target, length, 3000+start, 3000+stop,
+                                     stop-start-sum(start <= i < stop for i in substitutions), b-a, cigar))
+                if 'pair' in split:
+                    incident.append((('ds', name), ('ds', 'l'), row))
+                else:
+                    rivals.append((('ds', name), row))
+        elif split:
+            # Same frozen sequences and orientation as the right endpoint. Split the
+            # 25 kb overlap in half; the second reference piece also covers its flank.
+            variant = list(right)
+            for pos in substitutions:
+                variant[pos] = 'C' if variant[pos] == 'A' else 'A'
+            variant = ''.join(variant)
+            sources['ds', 'other'] = reverse_complement(variant) if flip else variant
+            if misjoin == 'weak_duplicate':
+                sources['ds', 'other'] = 'A' * rl
+            sources['ds', 'other2'] = sources['ds', 'r']
+            for start, end in spans or ((0, 12500), (12500, n)):
+                name = 'other2' if start and misjoin == 'source' else 'other'
+                shift = int(bool(start and misjoin == 'offset'))
+                def source_span(stop):
+                    a, b = start-shift, stop-shift
+                    return (rl-b, rl-a) if flip else (a, b)
+                if 'pair' in split:
+                    size = end-start
+                    row = paf_fields(hit('l', len(left), 3000+start, 3000+end, orientation,
+                                         name, rl, *source_span(end), size, size, f'{size}M'))
+                    incident.append((('ds', 'l'), ('ds', name), row))
+                if 'ref' in split:
+                    stop = rl if end == n else end
+                    size = stop-start
+                    row = paf_fields(hit(name, rl, *source_span(stop), orientation, 'chr', f,
+                                         3000+start, 3000+stop, size, size, f'{size}M'))
+                    rivals.append((('ds', name), row))
+            if misjoin in ('strand', 'discordant'):
+                for records in (incident, rivals):
+                    if records:
+                        row = records[-1][-1]
+                        if misjoin == 'strand':
+                            row['strand'] = '-' if row['strand'] == '+' else '+'
+                        else:
+                            n = row['d'] - row['c']
+                            row['ops'] = [(1, 'D'), (1, 'I'), (n-2, 'M'), (1, 'D'), (1, 'I')]
+            if misjoin in ('conflicting_claims', 'branching'):
+                for records in (incident, rivals):
+                    for *keys, row in records.copy():
+                        size = row['d'] - row['c']
+                        alternatives = ([[(size, '=')], [(size, 'X')]] if misjoin == 'conflicting_claims' else
+                                        [[(1, 'M'), (1, 'I'), (size-2, 'M'), (1, 'D')]])
+                        records.extend((*keys, dict(row, ops=ops)) for ops in alternatives)
+            if misjoin == 'weak_duplicate':
+                incident *= 2
+                rivals *= 2
+        return verify_dovetail(
+            l, r, pair_hits=rows, ref_hits=refs, sources=sources, reference={"chr": ref}, chromosome="chr",
+            incident_hits=incident, rival_hits=rivals if split else None
+        )
+
+    def test_integer_indels_and_offset_or_overhang_veto(self):
+        run = self.kernel
+        self.assertIsNone(run(distinct='pair'))
+        self.assertIsNone(run(distinct='reference'))
+        self.assertIsNotNone(run(distinct='no_hit'))
         self.assertIsNotNone(run(indel=50))
         self.assertIsNone(run(indel=51))
         self.assertIsNotNone(run(sub=125))
         self.assertIsNone(run(sub=126))
-        self.assertIsNotNone(run(orientation='-'));self.assertIsNone(run(overhang=True));self.assertIsNone(run(competitor=True))
+        self.assertIsNotNone(run(orientation='-'))
+        self.assertIsNone(run(overhang=True))
+        self.assertIsNone(run(competitor=True))
+
+    def test_split_collinear_rivals_veto_but_incompatible_halves_do_not(self):
+        for strand in ('+', '-'):
+            for split in (('pair',), ('ref',), ('pair','ref')):
+                with self.subTest(strand=strand, split=split):
+                    self.assertIsNone(self.kernel(orientation=strand, split=split))
+                    for misjoin in ('offset', 'source', 'weak_duplicate'):
+                        self.assertIsNotNone(self.kernel(orientation=strand, split=split, misjoin=misjoin))
+
+    def test_selected_reference_claims_include_the_entire_outer_flank(self):
+        from server.tools.lgz_core.q0_sources import Q0EvidenceError
+
+        for strand in ('+', '-'):
+            for route in ((), ('ref',)):
+                args = dict(orientation=strand, split=route, sub=1, substitutions=range(50, 25000, 50))
+                self.assertIsNotNone(self.kernel(selected_cigar='1X28199=', **args))
+                for cigar in ('1M28197=1X1M', '28200X'):
+                    with self.subTest(strand=strand, route=route, cigar=cigar), self.assertRaisesRegex(Q0EvidenceError, 'contradicts'):
+                        self.kernel(selected_cigar=cigar, **args)
+
+    def test_overlapping_rivals_share_only_agreeing_columns(self):
+        for strand in ('+', '-'):
+            for route in ('pair', 'ref'):
+                for redundant in (1, 1000):
+                    args = dict(orientation=strand, split=(route,), spans=((0, 12500+redundant), (12500, 25000)))
+                    with self.subTest(strand=strand, route=route, redundant=redundant):
+                        self.assertIsNone(self.kernel(**args))
+                        self.assertIsNotNone(self.kernel(**args, substitutions=range(0, 25000, 50)))
+                        for incompatible in ('source', 'strand', 'offset', 'discordant'):
+                            with self.subTest(incompatible=incompatible):
+                                self.assertIsNotNone(self.kernel(**args, misjoin=incompatible))
+
+    def test_shared_insertion_at_target_contact_requires_same_source_column(self):
+        for strand in ('+', '-'):
+            for route in ('pair', 'ref'):
+                for variant in ('shared', 'owner', 'offset'):
+                    with self.subTest(strand=strand, route=route, variant=variant):
+                        result = self.kernel(orientation=strand, split=(route,), spans=((0, 12500), (12500, 25000)),
+                                             insertion=(12500, variant))
+                        self.assertEqual(result is None, variant == 'shared')
+
+    def test_nested_starts_of_one_weak_gapped_rival_are_not_branches(self):
+        for strand in ('+', '-'):
+            for route in ('pair', 'ref'):
+                for extra in (0, 1):
+                    spans = [(i, min(i+250+extra, 25000)) for i in range(0, 25000, 250)]
+                    with self.subTest(strand=strand, route=route, overlap=extra):
+                        self.assertIsNotNone(self.kernel(orientation=strand, split=(route,), spans=spans,
+                                                         substitutions=range(0, 25000, 50), insertion=(12547, None)))
+
+    def test_overlapping_chain_preserves_gapped_transcript_once(self):
+        from server.tools.lgz_core.structural_support import _rival_chains
+        owner = ('ds', 'rival')
+        for strand in ('+', '-'):
+            def row(a, b, ops):
+                return owner, dict(q='rival', t='t', qn=100, tn=100, strand=strand,
+                                   a=a if strand=='+' else 100-b, b=b if strand=='+' else 100-a,
+                                   c=a, d=b, ops=ops)
+            shared = [(3, 'M'), (2, 'I'), (2, 'D'), (5, 'M')]
+            rows = [row(0,40, [(40,'M')]), row(35,75, [(33,'M'), *shared[1:]]),
+                    row(65,100, [*shared, (25,'M')])]
+            (_, chain), = _rival_chains(rows, 0, 100, {owner:'A'*100}, 'A'*100)
+            self.assertEqual((chain['a'], chain['b'], chain['c'], chain['d']), (0, 100, 0, 100))
+            self.assertEqual(chain['ops'], [(68,'M'), (2,'I'), (2,'D'), (30,'M')])
+
+    def test_weak_prefix_does_not_hide_a_strong_internal_rival(self):
+        for strand in ('+', '-'):
+            for route in ('pair', 'ref'):
+                for spans in (((0, 1000), (1000, 25000)), ((0, 1000), (1000, 13000), (13000, 25000)),
+                              ((0, 25000),)):
+                    with self.subTest(strand=strand, route=route, spans=spans):
+                        self.assertIsNone(self.kernel(orientation=strand, split=(route,), spans=spans,
+                                                      substitutions=range(0, 1000, 4)))
+
+    def test_whole_and_split_weak_rival_remains_noncompetitive(self):
+        whole, halves = ((0, 25000),), ((0, 12500), (12500, 25000))
+        for strand in ('+', '-'):
+            for route in ('pair', 'ref'):
+                for spans in (whole, halves, whole + halves):
+                    with self.subTest(strand=strand, route=route, spans=spans):
+                        self.assertIsNotNone(self.kernel(orientation=strand, split=(route,), spans=spans,
+                                                         substitutions=range(0, 25000, 50)))
+
+    def test_equivalent_cigar_spellings_collapse_to_one_transcript(self):
+        from server.tools.lgz_core.structural_support import _rival_chains, MAX_LOCUS_TRANSCRIPTS
+        from server.tools.lgz_core.q0_sources import Q0EvidenceError
+
+        owner = ('other', 'contig')
+        size = 2 * (MAX_LOCUS_TRANSCRIPTS + 1)  # long but unambiguous after normalization
+        rows = [(owner, dict(q='contig', t='left', qn=size, tn=size, strand='+',
+                             a=i, b=i+2, c=i, d=i+2, ops=ops))
+                for i in range(0, size, 2) for ops in ([(2, 'M')], [(1, '='), (1, 'X')])]
+        args = 0, size, {owner: 'AC' * (size // 2)}, 'A' * size
+        (_, rival), = _rival_chains(rows, *args)
+        self.assertEqual(rival['ops'], [(size, 'M')])
+        with self.assertRaisesRegex(Q0EvidenceError, 'contradicts'):
+            list(_rival_chains(rows + [(owner, dict(rows[0][1], ops=[(2, '=')]))], *args))
+
+    def test_contradictory_explicit_rival_claims_cannot_authorize_closure(self):
+        from server.tools.lgz_core.q0_sources import Q0EvidenceError
+
+        for strand in ('+', '-'):
+            for route in ('pair', 'ref'):
+                with self.subTest(strand=strand, route=route), self.assertRaisesRegex(Q0EvidenceError, 'contradicts'):
+                    self.kernel(orientation=strand, split=(route,), spans=[(0, 25000)],
+                                substitutions=range(0, 25000, 50), misjoin='conflicting_claims')
+
+    def test_branching_locus_is_bounded_and_conservatively_vetoes(self):
+        from time import perf_counter
+        from unittest.mock import patch
+        from server.tools.lgz_core import structural_support as support
+
+        owner = ('ds', 'rival')
+        rows = [(owner, dict(q='rival', t='left', qn=24000, tn=24000, strand='+',
+                             a=i, b=i+2000, c=i, d=i+2000, ops=ops))
+                for i in range(0, 24000, 2000)
+                for ops in ([(2000, 'M')], [(1, 'M'), (1, 'I'), (1998, 'M'), (1, 'D')])]
+        with patch.object(support, '_extend_rival_path', wraps=support._extend_rival_path) as expand:
+            start = perf_counter()
+            result = list(support._rival_chains(rows, 0, 24000, {owner: 'A'*24000}, 'C'*24000))
+            elapsed = perf_counter() - start
+        self.assertEqual(result, [(owner, None)])
+        self.assertLessEqual(expand.call_count, support.MAX_LOCUS_TRANSCRIPTS)
+        self.assertLess(elapsed, 0.05)
+        cuts = [*range(0, 24000, 2000), 25000]
+        for strand in ('+', '-'):
+            for route in ('pair', 'ref'):
+                with self.subTest(strand=strand, route=route):
+                    self.assertIsNone(self.kernel(orientation=strand, split=(route,), spans=list(zip(cuts, cuts[1:])),
+                                                  substitutions=range(0, 25000, 50), misjoin='branching'))
+
+    def test_alternative_transcripts_are_scored_on_their_own_columns(self):
+        from server.tools.lgz_core.common import reverse_complement
+        from server.tools.lgz_core.structural_support import competing_placement
+
+        # Every transcript has identical endpoints. Shifting the interior by a
+        # base in either direction produces a weak rival, not an unknown one.
+        reference = 'ACGT' * 3500
+        selected, rival = ('ds', 'selected'), ('ds', 'rival')
+        base = dict(q='selected', t='chr', qn=14000, tn=14000, a=0, b=14000, c=0, d=14000,
+                    strand='+', ops=[(14000, 'M')])
+        for strand in ('+', '-'):
+            sources = {selected: reference, rival: reference if strand == '+' else reverse_complement(reference)}
+            exact = dict(base, q='rival', strand=strand)
+            weak = [(rival, dict(exact, ops=[(2000, 'M'), (1, op), (9999, 'M'), (1, other), (2000, 'M')]))
+                    for op, other in [('I', 'D'), ('D', 'I')]]
+            for left in (True, False):
+                with self.subTest(strand=strand, left=left):
+                    args = sources, reference, 2000, 12000, left, {selected}
+                    self.assertFalse(competing_placement((selected, base), weak, *args))
+                    self.assertTrue(competing_placement((selected, base), weak + [(rival, exact)], *args))
+
+
+if __name__ == "__main__":
+    unittest.main()

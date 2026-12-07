@@ -202,6 +202,7 @@ above refer to their original matching runtime, not to a numbering migration.
 Newly prepared workflows enable the validated optimization route by default:
 
 - `--lgz-execution-profile optimized`: uses a shared CPU/memory-bounded `nucmer` pool, largest-target-first scheduling, verified partition FASTA reuse, exact anchor indexes, and coordinate-parse cache reuse while preserving deterministic output and tie-breaking order.
+- Verified guideless dovetails are closed before Step 1 MUMmer by default (`GPM_LGZ_STAGE0_DOVETAIL=1` or unset). Set `GPM_LGZ_STAGE0_DOVETAIL=0` before running Step 1 to retain the original gap queries and defer these cuts to Step 2. Switching modes changes the Step 1 decision checkpoint, not frozen Q0 or the raw MUMmer cache format.
 - `--lgz-step1-mummer-scope gap-screen` and `--lgz-step2-mummer-scope gap-screen` (both enabled by default): align local gap-flank windows directly and project coordinates back to whole-chromosome space, with boundary-clip guards and source-specific full-chromosome resolution for fenced donor contigs. Pass `full` to run unconditional whole-chromosome alignment for reference audits.
 - Optimized Step2 refill batches same-round flank queries and reuses content-verified `.mmi` indexes.
 

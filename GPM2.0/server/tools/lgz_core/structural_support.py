@@ -6,6 +6,8 @@ independent evidence or that identical repeats occupy the same reference locus.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+import heapq
+from itertools import groupby
 import math
 import re
 
@@ -360,6 +362,8 @@ def flank_columns(row, seq, reference, lo, hi):
     count = m = cols = 0
     if row["t"] not in reference or row["tn"] != len(reference[row["t"]]) or row["qn"] != len(seq):
         raise ValueError("reference evidence axes differ from original sequences")
+    if any(op in '=X' for _, op in row['ops']):
+        _rival_geometry(row['ops'], (r, q), row['strand'], seq, reference[row['t']])
     for size, op in row["ops"]:
         advance = size if row["strand"] == "+" else -size
         if op == "D":
@@ -456,18 +460,383 @@ def unique_projection(lines, segment, chr_name, outer, edges, sources, reference
     return None
 
 
-def verify_dovetail(left, right, *, pair_hits, ref_hits, sources, reference, chromosome, secondary_limit=0):
+def _can_span(start, end, lo, hi, outer_left):
+    if 10 * (min(hi, end) - max(lo, start)) < 9 * (hi-lo):
+        return False
+    return outer_left is None or (lo-start if outer_left else end-hi) >= 2000
+
+
+MAX_LOCUS_TRANSCRIPTS = 64
+
+
+def _rival_geometry(ops, start, strand, source, target):
+    """Check explicit assertions on frozen axes, then canonicalize paired runs."""
+    from .q0_sources import Q0EvidenceError
+
+    t, q = start[:2]
+    forward = strand == '+'
+    runs = []
+    for n, op in ops:
+        if op in '=X':
+            # Include the flank outside the score window. Chunk long placements
+            # rather than dropping assertions beyond the bounded incident replay.
+            for offset in range(0, n, 65536):
+                stop = min(offset + 65536, n)
+                x = (source[q+offset:q+stop] if forward else reverse_complement(source[q-stop:q-offset]))
+                y = target[t+offset:t+stop]
+                if (len(x) != stop-offset or len(y) != len(x) or re.search('[^ACGT]', x)
+                        or re.search('[^ACGT]', y)):
+                    raise Q0EvidenceError('cannot verify explicit PAF CIGAR against original sequences')
+                if (op == '=' and x != y) or (op == 'X' and any(a == b for a, b in zip(x, y))):
+                    raise Q0EvidenceError('PAF CIGAR contradicts original sequences')
+        if op != 'I':
+            t += n
+        if op != 'D':
+            q += n if forward else -n
+        op = 'M' if op in '=X' else op
+        if runs and runs[-1][1] == op:
+            runs[-1] = runs[-1][0] + n, op
+        else:
+            runs.append((n, op))
+    return tuple(runs)
+
+
+def _extend_rival_path(nodes, ids, path, ops):
+    if path is None or not ops:
+        return None  # a witnessed path with missing CIGAR
+    for n, op in ops:
+        if path and nodes[path][2] == op:
+            path, previous, _ = nodes[path]
+            n += previous
+        node = path, n, op
+        path = ids.setdefault(node, len(nodes))
+        if path == len(nodes):
+            nodes.append(node)
+    return path
+
+
+def _split_geometry(start, ops, vertex, direction):
+    """Split a canonical CIGAR at an exact vertex on both axes, including inside I/D."""
+    t, q = start
+    for index, (n, op) in enumerate(ops):
+        dt, dq = vertex[0] - t, direction * (vertex[1] - q)
+        k = max(dt, dq)
+        if 0 <= k <= n and dt == (0 if op == 'I' else k) and dq == (0 if op == 'D' else k):
+            prefix, suffix = ops[:index], ops[index+1:]
+            if k:
+                prefix += ((k, op),)
+            if k < n:
+                suffix = ((n-k, op),) + suffix
+            return prefix, suffix
+        t += 0 if op == 'I' else n
+        q += 0 if op == 'D' else direction*n
+    return None
+
+
+def _link_overlapping_rows(edges, strand, source, target, lo, hi, outer_left):
+    """Add only the unconsumed suffix of a compatible crossing alignment.
+
+    A private end vertex remembers *which row* supplied the overlap. Two
+    discordant rows ending at the same coordinates cannot borrow each other's
+    suffix. Exact-endpoint successors still use the ordinary shared vertex.
+    """
+    rows = sorted((start, end, ops) for start, outgoing in edges.items()
+                  for end, spellings in outgoing.items() for ops in spellings)
+    direction = 1 if strand == '+' else -1
+    if all(ops and all(op in 'M=X' for _, op in ops) for _, _, ops in rows):
+        # A diagonal fixes every paired column. Union its intervals in one sweep;
+        # even a dense pile of redundant weak hits must not spend a branch budget.
+        diagonals = defaultdict(list)
+        for start, end, ops in rows:
+            diagonals[start[1] - direction*start[0]].append((start, end, ops))
+        edges.clear()
+        for intervals in diagonals.values():
+            a = 0
+            while a < len(intervals):
+                start, end, _ = intervals[a]
+                b = a + 1
+                while b < len(intervals) and intervals[b][0][0] <= end[0]:
+                    end = max(end, intervals[b][1])
+                    b += 1
+                if _can_span(start[0], end[0], lo, hi, outer_left):
+                    for first, _, ops in intervals[a:b]:
+                        if any(op in '=X' for _, op in ops):
+                            _rival_geometry(ops, first, strand, source, target)
+                    edges[start][end] = {((end[0]-start[0], 'M'),)}
+                a = b
+        return True
+    ports, normalized, links = {}, {}, set()
+
+    def geometry(i):
+        if i not in normalized:
+            start, _, ops = rows[i]
+            normalized[i] = _rival_geometry(ops, start, strand, source, target)
+        return normalized[i]
+
+    def port(i):
+        return ports.setdefault(i, (*rows[i][1], i))
+
+    # Sweep by start; the heap enumerates proper crossings, not all pairs of
+    # nested/adjacent intervals. Only a target-connected component with enough
+    # reach is relevant. Bound dense crossing work in addition to the path cap.
+    a = 0
+    while a < len(rows):
+        b, reach = a+1, rows[a][1][0]
+        while b < len(rows) and rows[b][0][0] <= reach:
+            reach = max(reach, rows[b][1][0])
+            b += 1
+        if _can_span(rows[a][0][0], reach, lo, hi, outer_left):
+            active = []
+            budget = (b-a) + MAX_LOCUS_TRANSCRIPTS
+            for t, batch in groupby(range(a, b), key=lambda i: rows[i][0][0]):
+                batch = list(batch)
+                while active and active[0][0] < t:
+                    heapq.heappop(active)
+                for j in batch:
+                    start, end, _ = rows[j]
+                    crossed = []
+                    while active and active[0][0] < end[0]:
+                        budget -= 1
+                        if budget < 0:
+                            return False
+                        item = heapq.heappop(active)
+                        crossed.append(item)
+                        _, i = item
+                        first, seam, _ = rows[i]
+                        # At target contact only a shared query insertion can overlap.
+                        # Exact two-axis contacts already use the public endpoint.
+                        if seam[0] == t and direction*seam[1] <= direction*start[1]:
+                            continue
+                        if not (direction*first[1] <= direction*start[1] <= direction*seam[1] <= direction*end[1]):
+                            continue
+                        left, right = geometry(i), geometry(j)
+                        x = _split_geometry(first, left, start, direction) if left else None
+                        y = _split_geometry(start, right, seam, direction) if right else None
+                        if (left and x is None) or (right and y is None) or (x and y and x[1] != y[0]):
+                            continue
+                        # Absent transcripts remain unscorable, never proof of uniqueness.
+                        links.add((port(i), port(j), y[1] if y else ()))
+                    for item in crossed:
+                        heapq.heappush(active, item)
+                for j in batch:
+                    heapq.heappush(active, (rows[j][1][0], j))
+        a = b
+
+    for i, private in ports.items():
+        start, end, ops = rows[i]
+        spellings = edges[start][end]
+        spellings.remove(ops)
+        if not spellings:
+            del edges[start][end]
+        edges[start][private] = {geometry(i)}
+        if end in edges:
+            links.add((private, end, None))  # epsilon, not a missing transcript
+    for start, end, ops in links:
+        edges[start].setdefault(end, set()).add(ops)
+    return True
+
+
+def _rival_chains(records, lo, hi, sources, target, *, outer_left=None):
+    """Yield compatible collinear chains; (owner, None) vetoes an unresolved locus."""
+    branch_budget = MAX_LOCUS_TRANSCRIPTS
+    published = 0
+    groups = defaultdict(lambda: defaultdict(dict))
+    for owner, h in records:
+        group = owner, h["q"], h["t"], h["qn"], h["tn"], h["strand"]
+        qa, qb = (h["a"], h["b"]) if h["strand"] == "+" else (h["b"], h["a"])
+        groups[group][h["c"], qa].setdefault((h["d"], qb), set()).add(tuple(h["ops"]))
+
+    for (owner, q, t, qn, tn, strand), edges in groups.items():
+        # Intern run-length CIGAR prefixes. Whole rows, split rows and repeated
+        # edges describing the same path reach exactly the same state. Different
+        # transcripts remain scoreable alternatives, not an automatic veto.
+        nodes = [None]
+        ids = {}
+
+        # Do not expand off-locus branches. The bound follows real endpoint
+        # edges; a disconnected hit elsewhere on the chromosome adds no reach.
+        if not _link_overlapping_rows(edges, strand, sources[owner], target, lo, hi, outer_left):
+            yield owner, None
+            return
+        # Private endpoints precede public vertices at the same target coordinate.
+        ordered = sorted(edges.items(), key=lambda item: (item[0][0], len(item[0]) == 2, item[0]))
+        reach = {}
+        for start, outgoing in reversed(ordered):
+            reach[start] = max(reach.get(end, end[0]) for end in outgoing)
+        # Private-to-private links contain a verified crossing. The raw row
+        # ending there is a suffix of that path, whose internal spans are scored.
+        continued = {end for start, outgoing in ordered if len(start) == 3
+                     for end in outgoing if len(end) == 3}
+        paths = defaultdict(set)
+        live = 0
+        for start, outgoing in ordered:
+            incoming = paths.pop(start, set())
+            live -= len(incoming)
+            if len(start) == 3 and not incoming:
+                continue
+            for end, spellings in outgoing.items():
+                if not incoming and end in continued:
+                    continue
+                viable = [(first, path) for first, path in incoming or ((start, 0),)
+                          if _can_span(first[0], reach.get(end, end[0]), lo, hi, outer_left)]
+                if not viable:
+                    continue
+                # Linear input scanning (including equivalent spellings) does
+                # not spend the branch budget. Bound the cross-product before
+                # interning prefixes, across all owners at this locus.
+                geometries = set()
+                for ops in spellings:
+                    geometries.add(None if ops is None else _rival_geometry(ops, start, strand, sources[owner], target))
+                    if len(viable) * len(geometries) > max(1, branch_budget):
+                        yield owner, None
+                        return
+                work = len(viable) * len(geometries)
+                if work > 1:
+                    branch_budget -= work
+                for ops in geometries:
+                    for first, path in viable:
+                        state = first, path if ops is None else _extend_rival_path(nodes, ids, path, ops)
+                        if state not in paths[end]:
+                            if live == MAX_LOCUS_TRANSCRIPTS:
+                                yield owner, None
+                                return
+                            paths[end].add(state)
+                            live += 1
+        for end, alternatives in paths.items():
+            for first, path in alternatives:
+                if published == MAX_LOCUS_TRANSCRIPTS:
+                    yield owner, None
+                    return
+                published += 1
+                ops = []
+                while path:
+                    path, n, op = nodes[path]
+                    ops.append((n, op))
+                a, b = sorted((first[1], end[1]))
+                yield owner, dict(q=q, t=t, qn=qn, tn=tn, strand=strand, a=a, b=b,
+                                  c=first[0], d=end[0], ops=ops[::-1])
+
+
+def _rival_columns(row, source, target, lo, hi, incident):
+    """Yield (covered overlap bases, true matches) per scored CIGAR column."""
+    from .q0_sources import Q0EvidenceError
+
+    q = row["a"] if row["strand"] == "+" else row["b"]
+    pos = row["c"]
+    for n, op in row["ops"]:
+        # Reference identity is measured only inside the projection; in
+        # particular an insertion exactly on a flank boundary is outside it.
+        if op == "I":
+            if incident or lo < pos < hi:
+                for _ in range(n):
+                    yield 0, 0
+        else:
+            a, b = (pos, pos+n) if incident else (max(pos, lo), min(pos+n, hi))
+            if op == "D":
+                for i in range(a, b):
+                    yield int(incident and lo <= i < hi), 0
+            elif a < b:
+                seq = (source[q+a-pos:q+b-pos] if row["strand"] == "+" else
+                       reverse_complement(source[q-(b-pos):q-(a-pos)]))
+                for i, (x, y) in enumerate(zip(seq, target[a:b], strict=True), a):
+                    match = x == y and x in "ACGT"
+                    if op in "=X" and (x not in "ACGT" or y not in "ACGT" or ((op == "=") != match)):
+                        raise Q0EvidenceError("PAF CIGAR contradicts original sequences")
+                    yield int(lo <= i < hi), int(match)
+            pos += n
+        if op != "D":
+            q += n if row["strand"] == "+" else -n
+
+
+def _competitive_subchain(row, source, target, lo, hi, baseline, *, outer_left=None):
+    """Test all qualifying contiguous subwindows in one pass, not just PAF boundaries."""
+    incident = outer_left is None
+    m, cols = baseline
+    min_cover = (9 * (hi-lo) + 9) // 10
+    min_matches = (9*m + 9) // 10 if incident else 0
+    available = min(hi, row["d"]) - max(lo, row["c"])
+    if len(source) != row["qn"] or len(target) != row["tn"]:
+        raise ValueError("competing alignment differs from frozen source lengths")
+    if not row["ops"] or (incident and (
+        max(row["d"]-row["c"], row["b"]-row["a"]) > 400000 or
+        set(source[row["a"]:row["b"]]) - set("ACGT") or set(target[row["c"]:row["d"]]) - set("ACGT")
+    )):
+        return True  # geometry qualifies but bounded replay cannot rule it out
+
+    # The identity inequality is additive: a window qualifies iff its ending
+    # margin is >= its starting margin. Coverage and matches are monotone, so
+    # an earlier start with a lower margin dominates a later one. Only store
+    # new minima that still leave enough coverage; advance eligibility once.
+    starts = [(0, 0, 0)]
+    eligible = -1
+    covered = matches = margin = 0
+    reward, cost = 200*cols, 200*m - cols
+    for coverage, match in _rival_columns(row, source, target, lo, hi, incident):
+        covered += coverage
+        matches += match
+        margin += reward * match - cost
+        if outer_left is not True and covered <= available-min_cover and margin < starts[-1][2]:
+            starts.append((covered, matches, margin))
+        while eligible+1 < len(starts):
+            cov, count, _ = starts[eligible+1]
+            if covered-cov < min_cover or matches-count < min_matches:
+                break
+            eligible += 1
+        # A reference rival must retain its independent flank. Left-flank
+        # chains start at zero; right-flank chains must run through the end.
+        if outer_left is not False and eligible >= 0 and margin >= starts[eligible][2]:
+            return True
+    return eligible >= 0 and margin >= starts[eligible][2]
+
+
+def _incident_rivals(rows, endpoint, other_endpoint):
+    """Normalize both PAF directions to distinct-source query vs selected target."""
+    for qkey, tkey, h in rows:
+        if endpoint not in (qkey, tkey) or other_endpoint in (qkey, tkey) or qkey == tkey:
+            continue
+        if qkey == endpoint:
+            ops = h['ops'] if h['strand'] == '+' else reversed(h['ops'])
+            h = dict(h, q=h['t'], t=h['q'], qn=h['tn'], tn=h['qn'], a=h['c'], b=h['d'],
+                     c=h['a'], d=h['b'], ops=[(n, {'I':'D', 'D':'I'}.get(op, op)) for n, op in ops])
+            qkey = tkey
+        yield qkey, h
+
+
+def competing_placement(selected, placements, sources, reference, lo, hi, outer_left, excluded):
+    """A distinct frozen source can rival either endpoint even with a different name/strand."""
+    key, hit = selected
+    baseline = None
+    nearby = ((other, row) for other, row in placements if other not in excluded
+              and row['t'] == hit['t'] and row['c'] < hi + 2000 and lo - 2000 < row['d'])
+    for other, row in _rival_chains(nearby, lo, hi, sources, reference, outer_left=outer_left):
+        if row is None:
+            return True  # unresolved branching is not proof of uniqueness
+        if baseline is None:
+            matches = columns = 0
+            for _, match in _rival_columns(hit, sources[key], reference, lo, hi, incident=False):
+                matches += match
+                columns += 1
+            baseline = matches, columns
+        if _competitive_subchain(row, sources[other], reference, lo, hi, baseline, outer_left=outer_left):
+            return True
+    return False
+
+
+def verify_dovetail(left, right, *, pair_hits, ref_hits, sources, reference, chromosome, secondary_limit=0, rival_hits=None, incident_hits=()):
     """Pair hits use absolute forward source coordinates, irrespective of input windows."""
     if left["dataset_name"] != right["dataset_name"] or left["contig_name"] == right["contig_name"]:
         return None
     ln, rn = left["length"], right["length"]
     candidates = []
     competitors = []
+    sources_lr = [(seg['dataset_name'], seg['contig_name']) for seg in (left, right)]
+    distinct = list(incident_hits)
     for text in pair_hits:
         h = paf_fields(text)
         swap = h["q"] == right["contig_name"]
         first, second = (right, left) if swap else (left, right)
         if (h["q"], h["t"]) != (first["contig_name"], second["contig_name"]):
+            distinct.append(((left['dataset_name'], h['q']), (left['dataset_name'], h['t']), h))
             continue
         if (h["qn"], h["tn"]) != tuple(
             len(sources[s["dataset_name"], s["contig_name"]]) for s in (first, second)
@@ -511,6 +880,12 @@ def verify_dovetail(left, right, *, pair_hits, ref_hits, sources, reference, chr
         B = counts["columns"]
         if any(k != key and 10 * x >= 9 * m and 200 * x * B >= (200 * m - B) * y for k, x, y in competitors):
             return None
+        for index, endpoint in enumerate(sources_lr):
+            lo, hi = key[:2] if index == 0 else key[2:4]
+            nearby = _incident_rivals(distinct, endpoint, sources_lr[1-index])
+            for qkey, hit in _rival_chains(nearby, lo, hi, sources, sources[endpoint]):
+                if hit is None or _competitive_subchain(hit, sources[qkey], sources[endpoint], lo, hi, (m, B)):
+                    return None
         proofs = []
         for seg, outer, edges in (
             (left, (ln - nl - 2000, ln - nl), (ln - nl, ln - 1)),
@@ -528,6 +903,14 @@ def verify_dovetail(left, right, *, pair_hits, ref_hits, sources, reference, chr
         if all(
             abs(a - b) <= 1000 for a, b in zip(proofs[0]["projected"], proofs[1]["projected"])
         ):
+            selected_keys = [(seg['dataset_name'], seg['contig_name']) for seg in (left, right)]
+            placements = (rival_hits if rival_hits is not None else
+                          [((left['dataset_name'], name), h) for name, hits in ref_hits.items() for h in hits])
+            for key_id, hit, outer_left, proof in zip(selected_keys, (lh, rh), (True, False), proofs):
+                lo, last = sorted(proof['projected'])
+                if competing_placement((key_id, hit), placements, sources, reference[chromosome],
+                                       lo, last + 1, outer_left, selected_keys):
+                    return None
             return dict(
                 schema=DOVETAIL,
                 left_span=nl,

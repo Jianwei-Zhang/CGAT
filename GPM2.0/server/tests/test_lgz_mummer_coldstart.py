@@ -365,20 +365,24 @@ class MeasuredScreenGiantAdmission(unittest.TestCase):
         for i in range(TAIL_PROBE_ROWS):
             p.stats(t).observe(str(i), t.base, peak)
 
-    def test_verified_meter_prices_every_giant_at_upper_and_respects_budget(self):
+    def test_measured_screen_reserves_every_calibrated_upper(self):
         for cls in (meter.FastSample, meter.AdmissionSample, meter.JobProcSample):
-            for limit, base, reserve, peak in ((160, 15, 24, 15), (160, 15, 24, 16),
+            for limit, base, reserve, peak in ((160, 2, 24, 18), (160, 15, 24, 15), (160, 15, 24, 16),
                                                (160, 15, 24, 18), (320, 32, 32, 20), (320, 32, 32, 25)):
                 with self.subTest(cls=cls, limit=limit, peak=peak):
                     s = sample(limit, cls)._replace(own=(limit - base) * G, bound=(limit - base) * G)
                     p = Policy(s, 32, GIANT, reserve * G)
                     t = self.giant(0)
                     self.train(p, t, peak * G)
-                    upper = 2 * peak * G
-                    self.assertEqual(p.prices(t), (3 * peak * G // 2, upper))
+                    upper = max(4 * t.base, (135 * peak * G + 99) // 100)
+                    self.assertEqual(p.prices(t), (peak * G, upper))
                     margin = min(16 * G, s.limit // 12) if cls is meter.JobProcSample else 0
                     count = (s.limit - p.b0 - p.reserve - margin) // upper
+                    if (cls, limit, base, peak) == (meter.FastSample, 160, 2, 18):
+                        self.assertEqual(count, 5)
+                        self.assertLessEqual(5 * upper, 134 * G)
                     self.assertEqual(p.width, 8)
+                    p.width = p.capacity  # isolate the budget limit from the ramp limit
                     rows = [row(self.giant(i)) for i in range(count)]
                     self.assertTrue(p.fits(t, rows[:-1], 0))
                     self.assertFalse(p.fits(t, rows, 0))
@@ -387,6 +391,38 @@ class MeasuredScreenGiantAdmission(unittest.TestCase):
                     self.assertTrue(p.fits(t, rows[:-1], 0, io_budget=spare))
                     p.debt = 1
                     self.assertFalse(p.fits(t, rows[:-1], 0, io_budget=spare))
+
+    def test_five_delayed_giant_screens_cannot_overcommit_160_gib(self):
+        s = sample(160, meter.FastSample)._replace(own=158 * G, bound=158 * G)
+        p = Policy(s, 32, GIANT, 24 * G)
+        self.train(p, self.giant(0), 18 * G)
+        active = []
+        for i in range(1, 7):
+            now = 2*i
+            p.tick(s._replace(at=now), active, True)
+            t = self.giant(i)
+            if i == 6:
+                self.assertFalse(p.fits(t, active, now))
+                break
+            self.assertTrue(p.fits(t, active, now))
+            t.screen_quote = p.prices(t)
+            t.launch_upper = t.screen_quote[1]
+            p.last_screen_launch = now
+            active.append(row(t))
+        simultaneous = sum(t.launch_upper for t, *_ in active)
+        self.assertEqual(len(active), 5)
+        self.assertEqual(p.charges(0, active), (simultaneous, simultaneous))
+        self.assertLessEqual(simultaneous + p.b0 + p.reserve, s.limit)
+
+    def test_simultaneous_uppers_across_measured_cohorts(self):
+        p = Policy(sample(), 32, GIANT, 32 * G)
+        rows = []
+        for i, peak in enumerate([18, 24, 16, 22]):
+            t = self.giant(i, query=str(i))
+            self.train(p, t, peak * G)
+            rows.append((t, 3 * G, 0, 2 * G))
+        total = 16 * G + sum(p.prices(t)[1] for t, *_ in rows)
+        self.assertEqual(p.charges(0, rows), (total, total - 8 * G))
 
     def test_mixed_giants_keep_full_cap_and_peer_outliers_only_price_cold_or_frozen(self):
         t, peer, full = self.giant(10), self.giant(11, "B"), self.giant(12, kind="full")
@@ -434,7 +470,7 @@ class MeasuredScreenGiantAdmission(unittest.TestCase):
             self.train(p, t, 12 * G)
             p.sample = s
             self.assertTrue(p.dynamic_screen(t))
-            self.assertEqual(p.prices(t), (18 * G, max(4 * t.base, 24 * G)))
+            self.assertEqual(p.prices(t), (max(2 * t.base, 12 * G), max(4 * t.base, 24 * G)))
 
         # A running generation cannot release its launch reservation just
         # because the meter stopped qualifying its cohort for new admissions.
@@ -443,7 +479,8 @@ class MeasuredScreenGiantAdmission(unittest.TestCase):
         t.screen_quote = p.prices(t)
         p.sample = p.sample._replace(own=128 * G)
         self.assertEqual(p.prices(self.giant(1)), ((320 * G + 2) // 3,) * 2)
-        self.assertEqual(p.charge_row(t, 0, 0, False), (144 * G, 144 * G, 0))
+        h = max(t.screen_quote[1], p.prices(t)[1])
+        self.assertEqual(p.charge_row(t, 0, 0, False), (h, h, 0))
 
     def test_live_spike_recalibrates_mild_then_freezes_on_severe_or_repeat_or_pressure(self):
         # 1) Mild first exceedance while ample verified room remains (>40% free)
@@ -455,7 +492,7 @@ class MeasuredScreenGiantAdmission(unittest.TestCase):
         t.base = 10 * G
         self.train(p, t, 16 * G)
         t.screen_quote = p.prices(t)
-        self.assertEqual(t.screen_quote, (24 * G, 40 * G))
+        self.assertEqual(t.screen_quote, (20 * G, 40 * G))
         # Staying inside reserved upper bound (36G <= 40G) is NOT a spike.
         p.tick(base_s._replace(at=2), [(t, 36 * G, 36 * G, 0)], True)
         self.assertFalse(p.stats(t).frozen)
@@ -465,7 +502,7 @@ class MeasuredScreenGiantAdmission(unittest.TestCase):
         self.assertFalse(p.stats(t).frozen)
         self.assertEqual(p.width, 8)
         self.assertEqual(p.stats(t).spikes, 1)
-        self.assertGreaterEqual(p.prices(self.giant(11))[1], 84 * G)
+        self.assertGreaterEqual(p.prices(self.giant(11))[1], (135 * 42 * G + 99) // 100)
 
         # 2) A second distinct task exceeding its launch quote DOES freeze.
         t2 = self.giant(12)
@@ -500,6 +537,40 @@ class MeasuredScreenGiantAdmission(unittest.TestCase):
         legacy.base.side_effect = MemoryGate.base
         return Controller(legacy, Event(), "manual", (None, "", s.limit), s, 24 * G)
 
+    def test_snapshot_is_rate_limited_and_does_not_touch_fairness_or_lru(self):
+        ctrl = self.controller()
+        t = self.giant(0)
+        ctrl.submit_task(t.size, 400_000, lambda: None, (), t.key, t.cohort)
+        p = ctrl.policy
+        self.train(p, self.giant(1, 'other'), G)
+        p.braked = True
+        before = list(p.cohorts), p.epoch, list(ctrl.pending), ctrl.fair_ticket, p.last_screen_launch
+        snapshots = [ctrl._state_line(at, []) for at in (0, 1, 59, 60)]
+        self.assertEqual([s is not None for s in snapshots], [True, False, False, True])
+        self.assertIn('first_refusal=braked', snapshots[0])
+        self.assertEqual(before, (list(p.cohorts), p.epoch, list(ctrl.pending), ctrl.fair_ticket, p.last_screen_launch))
+
+    def test_blocked_or_broken_epoch_output_cannot_hold_admission(self):
+        ctrl = self.controller()
+        entered, release = Event(), Event()
+        def blocked(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            raise OSError('closed pipe')
+        with patch('builtins.print', side_effect=blocked), patch.object(meter, 'fast_job_sample',
+                side_effect=lambda *a, **kw: ctrl.sample._replace(at=time.monotonic())):
+            try:
+                ctrl._epoch()
+                self.assertTrue(entered.wait(2))
+                self.assertTrue(ctrl.lock.acquire(timeout=1))
+                ctrl.lock.release()
+                ctrl._epoch()  # watchdog still makes progress before the sink returns
+            finally:
+                release.set()
+            self.assertTrue(ctrl.state_sink.acquire(timeout=2))
+            ctrl.state_sink.release()
+            self.assertFalse(ctrl.failure)
+
     def test_completion_only_exceedance_freezes_after_room_loss(self):
         for size, final_peak in ((210_000_000, 40 * G), (311_000_000, 48 * G)):
             with self.subTest(size=size):
@@ -510,7 +581,7 @@ class MeasuredScreenGiantAdmission(unittest.TestCase):
                 ctrl.submit_task(size, 400_000, ctrl.observe, (size, 400_000, final_peak), t.key, t.cohort)
                 ctrl._dispatch(0)
                 run, w, a = ctrl.legacy.pool.submit.call_args.args
-                self.assertEqual(a.admit_price, 24 * G)
+                self.assertEqual(a.admit_price, max(2 * t.base, 16 * G))
                 self.assertGreater(final_peak, a.admit_upper)
                 # Room loss (<=40% free = 64 GiB on 160 GiB) forces freeze & pressure_exit.
                 ctrl.sample = p.sample = ctrl.sample._replace(own=64 * G, bound=64 * G)
@@ -1142,8 +1213,9 @@ class MultiSchedulerScopeTests(unittest.TestCase):
         (d / "cgroup").write_text(cgroup_line)
         return proc
 
-    def test_slurm_lsf_pbs_sge_job_scopes_enable_job_proc_sample_and_cold_probes(self):
+    def test_scheduler_scopes_use_identical_cold_and_measured_pricing(self):
         cases = [
+            ("donau", "0::/batch/container_555_rg0_a", {}),
             (
                 "slurm",
                 "0::/slurm/uid_1000/job_555/step_0",
@@ -1175,7 +1247,8 @@ class MultiSchedulerScopeTests(unittest.TestCase):
                 proc = self._make_proc(cg)
                 (proc / "meminfo").write_text(f"MemTotal: {512 * G // 1024} kB\n")
                 with patch.object(meter, "host_available", return_value=400 * G):
-                    s = meter.fast_job_sample((None, "scheduler_unavailable", None), proc=proc, env=env)
+                    grant = (200 * G, "donau", 256 * G) if label == "donau" else (None, "scheduler_unavailable", None)
+                    s = meter.fast_job_sample(grant, proc=proc, env=env)
                 self.assertIsInstance(s, meter.JobProcSample)
                 self.assertEqual(s.limit, 256 * G)
                 p = Policy(s, 32, GIANT, 32 * G)
@@ -1190,9 +1263,29 @@ class MultiSchedulerScopeTests(unittest.TestCase):
                 t_mid = Task("mid", ("screen", "recipe", "q", GIANT.bit_length()), GIANT, 4 * G, 1)
                 self.assertTrue(p.dynamic_screen(t_mid))
                 self.assertEqual(p.prices(t_mid)[1], 16 * G)
+                for i in range(TAIL_PROBE_ROWS):
+                    p.stats(t_mid).observe(str(i), t_mid.base, 15 * G)
+                # Every screen reserves its upper in addition to the scope margin.
+                self.assertEqual(p.charges(0, [row(t_mid)] * 3), (16 * G + 3 * (81 * G // 4),) * 2)
                 p.sample = s._replace(own=102 * G, bound=102 * G)
                 self.assertFalse(p.dynamic_screen(t_mid))
                 self.assertEqual(p.prices(t_mid), ((s.limit + 2) // 3,) * 2)
+
+    def test_retryable_cold_start_requires_allocation_evidence_not_a_scheduler_name(self):
+        blank = meter.Sample(None, 'unknown', None, None, 'scheduler_unavailable')
+        for cg, env, bound in [
+            ('0::/unit', {}, 24*G),  # finite cgroup v2 envelope
+            ('0::/slurm/job_45', {'SLURM_JOB_ID':'45', 'SLURM_MEM_PER_NODE':'24576'}, None),
+            ('1:memory:/lsf/job.77', {'LSB_JOBID':'77', 'LSB_DJOB_MEMLIMIT':'24576'}, None),
+            ('0::/unit', {'GPM_JOB_MEMORY_LIMIT_BYTES':str(24*G)}, None),
+            ('0::/batch/container_555_rg0_a', {}, None),
+            ('3:cpu:/batch/container_555_rg0_a', {}, None),
+        ]:
+            with self.subTest(cg=cg, env=env):
+                proc = self._make_proc(cg)
+                (proc/'meminfo').write_text(f'MemTotal: {64*G//1024} kB\n')
+                self.assertTrue(meter.retryable_meter(blank._replace(bound=bound), proc=proc, env=env))
+        self.assertFalse(meter.retryable_meter(blank, proc=self._make_proc('0::/user.slice'), env={}))
 
     def test_unscoped_shared_cgroup_stays_conservative_proc_sample(self):
         proc = self._make_proc("0::/user.slice/user-1000.slice")

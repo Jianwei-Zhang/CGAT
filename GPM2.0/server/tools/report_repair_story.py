@@ -1,8 +1,11 @@
 """Run-bound repair projections; never treat a donor interval itself as an alignment."""
 import csv
+import hashlib
 import json
 from math import isfinite
 
+from lgz_core.stage_replay import Stage0Cuts
+from lgz_core.structural_support import DOVETAIL
 from lgz_core.common import stable_id
 from lgz_core.stage_alignment import member_source_interval
 from report_inventory import SHA, obj, physical
@@ -144,6 +147,8 @@ def validate_anchor(r, q_size):
     ):
         raise ValueError("invalid repair evidence span")
     out = {"q": [qspan[0], qspan[1]], "source": [sspan[0], sspan[1]], "strand": r["strand"]}
+    if r.get("source_span_scope") == "whole_alignment":
+        out["source_span_scope"] = "whole_alignment"
     if r.get("side") in ("L", "R", "single"):
         out["side"] = r["side"]
     if r.get("method") in ("mummer", "minimap2"):
@@ -186,6 +191,36 @@ def validate_decision(raw):
     return out or None
 
 
+def step1_cut_map(layout, seals, fp):
+    if fp.get("stage0_dovetail") != "before_mummer_v1":
+        return Stage0Cuts([])
+    # Result arrays may be clipped in a report snapshot; use the sealed complete ledger.
+    logical = "grt/evidence/step1/events.jsonl"
+    rel = layout.relative(logical)
+    digest = hashlib.sha256()
+    events = []
+    with physical(layout.root, rel).open('rb') as stream:
+        for line in stream:
+            digest.update(line)
+            if line.strip():
+                event = json.loads(line)
+                if event['reason'] == DOVETAIL and event['status'] in ('accepted', 'superseded'):
+                    events.append(event)
+    if digest.hexdigest() != seals.get(rel, seals.get(logical)):
+        raise ValueError("unsealed Step1 cut ledger")
+    return Stage0Cuts(events)
+
+
+def project_anchor(cuts, chrom, anchor):
+    pieces = cuts.frozen_pieces(chrom, *anchor['q'])
+    if len(pieces) == 1:
+        return [dict(anchor, q=pieces[0])]
+    # show-coords has no edit transcript. Do not interpolate donor positions
+    # through a possible indel: the source and identity describe the whole hit.
+    return [dict(anchor, q=q, source_span_scope='whole_alignment', aligned_length=q[1]-q[0],
+                 aligned_length_basis='query_span') for q in pieces]
+
+
 def capture_step1_anchors(root, result):
     """Resolve selected donor-patch show-coords row numbers (backward-compatible donor-only map)."""
     edits = {r["event_id"]: r for r in result.get("events", []) if r.get("status") == "accepted" and r.get("source")}
@@ -203,6 +238,7 @@ def capture_step1_anchors(root, result):
     ):
         return {}
     seals = ck["output_hashes"]
+    cuts = step1_cut_map(layout, seals, fp)
     picks = {}
     keys = set()
     for r in sealed_rows(layout, "grt/evidence/step1/candidates.tsv", seals):
@@ -213,6 +249,8 @@ def capture_step1_anchors(root, result):
         src = e["source"]
         if (
             e["chr"] != r["chr"]
+            or (cuts.by_chr and tuple(cuts.frozen(r['chr'], int(r[k])) for k in ('input_start', 'input_end'))
+                != (e['q_before']['start'], e['q_before']['end']))
             or r["source_dataset"] != src["dataset"]
             or r["source_contig"] != src["contig"]
             or r["orientation"] != src["orientation"]
@@ -249,8 +287,8 @@ def capture_step1_anchors(root, result):
         found[key] = parse_mummer_alignment_row(r, members[key[1]])
     return {
         eid: [
-            {k: found[k_i][k] for k in ("q", "source", "strand")}
-            for k_i in pair
+            piece for key in pair for piece in project_anchor(cuts, key[0],
+                {k: found[key][k] for k in ("q", "source", "strand")})
         ]
         for eid, pair in picks.items()
         if all(k_i in found for k_i in pair)
@@ -274,6 +312,7 @@ def capture_step1_evidence(root, result):
     ):
         return {}
     seals = ck["output_hashes"]
+    cuts = step1_cut_map(layout, seals, fp)
     donor_id = label(result["donor_set_id"])
     frozen = obj(root, layout.relative("metadata/grt_q0_freeze.json"))["artifacts"]
     if frozen.get(f"grt/donors/{donor_id}.fa") != result["target_sha256"]:
@@ -335,7 +374,7 @@ def capture_step1_evidence(root, result):
             if (
                 e["chr"] != r["chr"]
                 or (e.get("object_id") and r.get("object_id") and e["object_id"] != r["object_id"])
-                or (in_s, in_e) != (e["q_before"]["start"], e["q_before"]["end"])
+                or (cuts.frozen(r["chr"], in_s), cuts.frozen(r["chr"], in_e)) != (e["q_before"]["start"], e["q_before"]["end"])
                 or (r["source_dataset"], r["source_contig"], ss, se, r["orientation"])
                 != (src["dataset"], src["contig"], src["start"], src["end"], src["orientation"])
                 or not r["left_line"].isdigit()
@@ -388,7 +427,7 @@ def capture_step1_evidence(root, result):
                 e["chr"] != r["chr"]
                 or e.get("object_id") != r.get("object_id")
                 or e.get("action") != r.get("action")
-                or (in_s, in_e) != (e["q_before"]["start"], e["q_before"]["end"])
+                or (cuts.frozen(r["chr"], in_s), cuts.frozen(r["chr"], in_e)) != (e["q_before"]["start"], e["q_before"]["end"])
             ):
                 continue
             ll, rl = (r.get("left_line") or "").strip(), (r.get("right_line") or "").strip()
@@ -447,7 +486,8 @@ def capture_step1_evidence(root, result):
         if (member["dataset_name"], member["contig_name"]) != (row["source_dataset"], row["source_contig"]):
             continue
         try:
-            anchors = [parse_mummer_alignment_row(found_rows[k], members[k[1]], side=side) for side, k in line_spec]
+            anchors = [piece for side, k in line_spec for piece in project_anchor(
+                cuts, k[0], parse_mummer_alignment_row(found_rows[k], members[k[1]], side=side))]
         except (KeyError, TypeError, ValueError):
             continue
         decision = {
