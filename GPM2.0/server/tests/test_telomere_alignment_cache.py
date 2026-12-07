@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import errno
+import fcntl
+import gc
 import gzip
 import hashlib
 import json
@@ -1909,6 +1911,187 @@ class TestTelomereAlignmentCache(Case):
         self.assertNotIn("..", Path(rel).parts)
         validated = validate_producer_receipt(fresh_layout.path(rel), cached.producer_receipt_sha256)
         self.assertEqual(validated["key"], cached.key)
+
+    def test_r4_1a_reservation_read_error_and_corrupt_metadata_fail_closed(self):
+        job, ref, fai, bed = self._prepare_job("r4_1a_job")
+        root = self.dir / "r4_1a_cache"
+        probe = self._call_cache(TelomereAlignmentCache(root), job, ref, fai, bed)
+        committed_one = (
+            sum(p.stat().st_size for p in probe.sam_path.parent.iterdir() if p.is_file())
+            + (root / ".pins" / f"{probe.key}.json").stat().st_size
+        )
+        cap_one_spool = committed_one + probe.uncompressed_bytes
+
+        c1 = TelomereAlignmentCache(root, max_cache_bytes=cap_one_spool)
+        r1 = self._call_cache(c1, job, ref, fai, bed)
+        c2 = TelomereAlignmentCache(root, max_cache_bytes=cap_one_spool)
+        r2 = self._call_cache(c2, job, ref, fai, bed)
+
+        with r1.open_stream() as _live_s1:
+            res_files = list((root / ".reservations").glob("*.json"))
+            self.assertEqual(len(res_files), 1)
+            live_res_path = res_files[0]
+
+            # Inject EIO when opening the existing live reservation for inspection:
+            # BOTH stream and producer admission MUST raise AlignmentCacheError (NOT CacheQuotaError, NOT succeed!).
+            orig_os_open = os.open
+
+            def fail_eio_on_res(path, flags, *args, **kwargs):
+                if Path(path) == live_res_path:
+                    raise OSError(errno.EIO, "injected reservation EIO")
+                return orig_os_open(path, flags, *args, **kwargs)
+
+            with patch("telomere_alignment_cache.os.open", side_effect=fail_eio_on_res):
+                with self.assertRaises(AlignmentCacheError) as s_ctx:
+                    r2.open_stream()
+                self.assertNotIsInstance(s_ctx.exception, CacheQuotaError)
+
+                with self.assertRaises(AlignmentCacheError) as p_ctx:
+                    self._call_cache(c2, job, ref, fai, bed, threads=2)
+                self.assertNotIsInstance(p_ctx.exception, CacheQuotaError)
+
+        # Also verify a live LOCKED reservation with corrupt JSON fails closed on both paths!
+        corrupt_res = root / ".reservations" / "corrupt-live.json"
+        corrupt_fd = os.open(corrupt_res, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(corrupt_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.write(corrupt_fd, b"{corrupt json")
+            with self.assertRaises(AlignmentCacheError) as sc_ctx:
+                r2.open_stream()
+            self.assertNotIsInstance(sc_ctx.exception, CacheQuotaError)
+            with self.assertRaises(AlignmentCacheError) as pc_ctx:
+                self._call_cache(c2, job, ref, fai, bed, threads=2)
+            self.assertNotIsInstance(pc_ctx.exception, CacheQuotaError)
+        finally:
+            corrupt_res.unlink(missing_ok=True)
+            fcntl.flock(corrupt_fd, fcntl.LOCK_UN)
+            os.close(corrupt_fd)
+
+    def test_r4_1b_min_free_bytes_protected_across_concurrent_admissions_without_max_cap(self):
+        job, ref, fai, bed = self._prepare_job("r4_1b_job")
+        root = self.dir / "r4_1b_cache"
+        # Populate cache once with default headroom.
+        base = self._call_cache(TelomereAlignmentCache(root), job, ref, fai, bed)
+        spool_bytes = base.uncompressed_bytes
+        self.assertGreater(spool_bytes, 1000)
+
+        floor = 20_000
+        # Room for 1 spool (floor + spool_bytes), strictly NOT room for 2 spools (floor + 2*spool_bytes)!
+        sim_free = floor + spool_bytes + (spool_bytes // 2)
+        self.assertLess(sim_free, floor + 2 * spool_bytes)
+        fake_usage = shutil._ntuple_diskusage(10**9, 10**9 - sim_free, sim_free)
+
+        c1 = TelomereAlignmentCache(root, min_free_bytes=floor, max_cache_bytes=None)
+        r1 = self._call_cache(c1, job, ref, fai, bed)
+        c2 = TelomereAlignmentCache(root, min_free_bytes=floor, max_cache_bytes=None)
+        r2 = self._call_cache(c2, job, ref, fai, bed)
+
+        orig_temp = tempfile.TemporaryFile
+        entered_temp = threading.Event()
+        release_temp = threading.Event()
+        temp_calls = [0]
+
+        def synchronized_temp(*args, **kwargs):
+            temp_calls[0] += 1
+            if temp_calls[0] == 1:
+                entered_temp.set()
+                release_temp.wait(timeout=5)
+            return orig_temp(*args, **kwargs)
+
+        def open_first():
+            with r1.open_stream() as s:
+                return s.read()
+
+        with (
+            patch("telomere_alignment_cache.shutil.disk_usage", return_value=fake_usage),
+            patch("telomere_alignment_cache.tempfile.TemporaryFile", side_effect=synchronized_temp),
+        ):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                fut1 = pool.submit(open_first)
+                self.assertTrue(entered_temp.wait(timeout=5))
+                try:
+                    # While caller 1 holds a pending (not-yet-written) spool reservation:
+                    # 1. Second concurrent stream MUST raise CacheQuotaError!
+                    with self.assertRaises(CacheQuotaError):
+                        r2.open_stream()
+                    # 2. Competing producer with floor = sim_free - spool_bytes + 100 MUST raise CacheQuotaError!
+                    c_prod = TelomereAlignmentCache(
+                        root, min_free_bytes=sim_free - spool_bytes + 100, max_cache_bytes=None
+                    )
+                    with self.assertRaises(CacheQuotaError):
+                        self._call_cache(c_prod, job, ref, fai, bed, threads=2)
+                finally:
+                    release_temp.set()
+                data1 = fut1.result()
+
+            # After caller 1 finishes and closes, caller 2 MUST succeed!
+            with r2.open_stream() as s2:
+                self.assertEqual(s2.read(), data1)
+
+    def test_r4_1c_stale_reservation_reclaimed_in_default_uncapped_mode(self):
+        job, ref, fai, bed = self._prepare_job("r4_1c_job")
+        root = self.dir / "r4_1c_cache"
+        res = self._call_cache(TelomereAlignmentCache(root), job, ref, fai, bed)
+
+        # Spawn a real child process that opens an uncapped stream and crashes via os._exit(0)
+        # without running Python cleanup, leaving an unlocked stale reservation file on disk.
+        crash_script = (
+            f"import os, sys\n"
+            f"sys.path.insert(0, {_TOOLS_DIR!r})\n"
+            f"from pathlib import Path\n"
+            f"from telomere_alignment_cache import CachedSamResult\n"
+            f"r = CachedSamResult(\n"
+            f"    key={res.key!r}, sam_path=Path({str(res.sam_path)!r}), compressed={res.compressed!r},\n"
+            f"    uncompressed_sha256={res.uncompressed_sha256!r}, stored_sha256={res.stored_sha256!r},\n"
+            f"    producer_receipt_path=Path({str(res.producer_receipt_path)!r}),\n"
+            f"    producer_receipt_sha256={res.producer_receipt_sha256!r}, reused=True,\n"
+            f"    uncompressed_bytes={res.uncompressed_bytes!r}, stored_bytes={res.stored_bytes!r},\n"
+            f"    cache_root=Path({str(root)!r}),\n"
+            f")\n"
+            f"s = r.open_stream()\n"
+            f"assert s.read(3) == b'@HD'\n"
+            f"os._exit(0)\n"
+        )
+        subprocess.run([sys.executable, "-c", crash_script], check=True)
+
+        res_dir = root / ".reservations"
+        stale_files = list(res_dir.glob("*.json"))
+        self.assertEqual(len(stale_files), 1)
+
+        # Normal uncapped (max_cache_bytes=None) reuse + read + explicit close MUST reclaim the stale file!
+        warm = self._call_cache(TelomereAlignmentCache(root), job, ref, fai, bed)
+        with warm.open_stream() as s:
+            self.assertTrue(s.read().startswith(b"@HD"))
+        self.assertEqual(list(res_dir.glob("*.json")), [])
+
+    def test_r4_lifecycle_discarded_stream_finalizer_reclaims_fd_and_capacity(self):
+        job, ref, fai, bed = self._prepare_job("r4_life_job")
+        root = self.dir / "r4_life_cache"
+        probe = self._call_cache(TelomereAlignmentCache(root), job, ref, fai, bed)
+        committed_one = (
+            sum(p.stat().st_size for p in probe.sam_path.parent.iterdir() if p.is_file())
+            + (root / ".pins" / f"{probe.key}.json").stat().st_size
+        )
+        cap_one_spool = committed_one + probe.uncompressed_bytes
+
+        capped = TelomereAlignmentCache(root, max_cache_bytes=cap_one_spool)
+        handle = self._call_cache(capped, job, ref, fai, bed)
+
+        gc.collect()
+        fds_before = len(os.listdir("/proc/self/fd"))
+
+        # Discard stream without calling .close() or using a context manager!
+        prefix = handle.open_stream().read(3)
+        self.assertEqual(prefix, b"@HD")
+        gc.collect()
+
+        fds_after = len(os.listdir("/proc/self/fd"))
+        self.assertEqual(fds_before, fds_after)
+        self.assertEqual(list((root / ".reservations").glob("*.json")), [])
+
+        # Subsequent capped open MUST succeed!
+        with handle.open_stream() as s:
+            self.assertTrue(s.read().startswith(b"@HD"))
 
 
 if __name__ == "__main__":

@@ -28,6 +28,7 @@ import sys
 import tempfile
 import threading
 import uuid
+import weakref
 from typing import BinaryIO, Iterator
 
 try:
@@ -337,45 +338,95 @@ def _quota_lock_for_root(cache_root: Path) -> Iterator[None]:
             os.close(fd)
 
 
+def _release_reservation_resources(path: Path, fd_holder: list[int]) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    fd = fd_holder[0]
+    if fd >= 0:
+        fd_holder[0] = -1
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _write_reservation_payload(fd: int, payload: bytes) -> None:
+    os.lseek(fd, 0, os.SEEK_SET)
+    view = memoryview(payload)
+    written = 0
+    while written < len(payload):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError(errno.ENOSPC, "short write on spool reservation")
+        written += n
+    os.ftruncate(fd, len(payload))
+
+
 class _SpoolReservation:
     """Cross-process flock-backed live spool reservation under cache_root/.reservations."""
 
-    def __init__(self, path: Path, fd: int, reserved_bytes: int) -> None:
+    def __init__(self, path: Path, fd: int, reserved_bytes: int, *, cache_root: Path | None = None) -> None:
         self.path = path
-        self._fd = fd
-        self.reserved_bytes = reserved_bytes
+        self.reserved_bytes = int(reserved_bytes)
+        self._cache_root = cache_root
+        self._fd_holder = [fd]
+        self._allocated = False
         self._released = False
+        self._finalizer = weakref.finalize(self, _release_reservation_resources, path, self._fd_holder)
+
+    def mark_allocated(self) -> None:
+        """Mark spool bytes as physically written on disk so disk_usage() is not double-counted."""
+        if self._released or self._allocated or self._fd_holder[0] < 0:
+            return
+        payload = (
+            json.dumps(
+                {"allocated": True, "pid": os.getpid(), "reserved_bytes": self.reserved_bytes},
+                sort_keys=True,
+            ).encode("utf-8")
+            + b"\n"
+        )
+        try:
+            if self._cache_root is not None:
+                with _quota_lock_for_root(self._cache_root):
+                    if not self._released and self._fd_holder[0] >= 0:
+                        _write_reservation_payload(self._fd_holder[0], payload)
+                        self._allocated = True
+            else:
+                _write_reservation_payload(self._fd_holder[0], payload)
+                self._allocated = True
+        except OSError as exc:
+            if _is_space_error(exc):
+                raise CacheQuotaError(f"out of disk space updating spool reservation: {exc}") from exc
+            raise AlignmentCacheError(f"failed updating spool reservation {self.path}: {exc}") from exc
 
     def release(self) -> None:
         if self._released:
             return
         self._released = True
-        try:
-            self.path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        if self._fd >= 0:
-            try:
-                fcntl.flock(self._fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            try:
-                os.close(self._fd)
-            except OSError:
-                pass
-            self._fd = -1
+        self._finalizer()
 
 
-def _live_spool_reserved_bytes(cache_root: Path) -> int:
-    """Sum reserved_bytes for all live flock-locked reservations; reclaim stale unlocked ones."""
+def _scan_spool_reservations(cache_root: Path) -> tuple[int, int]:
+    """Return (live_reserved_bytes, live_pending_physical_bytes) and reclaim stale unlocked reservations.
+
+    Ignores genuinely vanished records (ENOENT), but fails closed with AlignmentCacheError
+    on any non-ENOENT read/open/lock error or corrupt/invalid live reservation metadata.
+    """
     res_dir = cache_root / ".reservations"
     if res_dir.is_symlink():
         raise AlignmentCacheError(f"alignment cache reservations dir must not be a symlink: {res_dir}")
     if not res_dir.exists():
-        return 0
+        return 0, 0
     if not res_dir.is_dir():
         raise AlignmentCacheError(f"alignment cache reservations path is not a directory: {res_dir}")
-    total = 0
+    live_reserved = 0
+    live_pending_physical = 0
     for child in list(res_dir.iterdir()):
         if not child.name.endswith(".json"):
             continue
@@ -389,22 +440,36 @@ def _live_spool_reserved_bytes(cache_root: Path) -> int:
         except OSError as exc:
             if exc.errno == errno.ELOOP:
                 raise AlignmentCacheError(f"alignment cache reservation file must not be a symlink: {child}") from exc
-            continue
+            raise AlignmentCacheError(f"failed opening live spool reservation {child}: {exc}") from exc
         try:
             try:
                 fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                # Active holder holds LOCK_EX on this reservation; read its reserved_bytes.
-                with os.fdopen(probe_fd, "rb", closefd=True) as stream:
-                    probe_fd = -1
-                    raw = stream.read()
+                # Active holder holds LOCK_EX on this reservation; must read and validate strictly!
+                try:
+                    with os.fdopen(probe_fd, "rb", closefd=True) as stream:
+                        probe_fd = -1
+                        raw = stream.read()
+                except OSError as exc:
+                    raise AlignmentCacheError(f"failed reading live spool reservation {child}: {exc}") from exc
                 try:
                     doc = json.loads(raw.decode("utf-8"))
-                    nbytes = doc.get("reserved_bytes", 0)
-                    if type(nbytes) is int and nbytes > 0:
-                        total += nbytes
-                except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
-                    pass
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise AlignmentCacheError(f"corrupt live spool reservation JSON {child}: {exc}") from exc
+                if (
+                    not isinstance(doc, dict)
+                    or type(doc.get("reserved_bytes")) is not int
+                    or doc["reserved_bytes"] <= 0
+                    or type(doc.get("pid")) is not int
+                    or doc["pid"] <= 0
+                    or type(doc.get("allocated")) is not bool
+                ):
+                    raise AlignmentCacheError(f"invalid live spool reservation metadata in {child}")
+                live_reserved += doc["reserved_bytes"]
+                if not doc["allocated"]:
+                    live_pending_physical += doc["reserved_bytes"]
+            except OSError as exc:
+                raise AlignmentCacheError(f"failed probing lock on spool reservation {child}: {exc}") from exc
             else:
                 # Lock succeeded immediately -> no live holder (stale reservation from dead process).
                 try:
@@ -423,11 +488,11 @@ def _live_spool_reserved_bytes(cache_root: Path) -> int:
                     os.close(probe_fd)
                 except OSError:
                     pass
-    return total
+    return live_reserved, live_pending_physical
 
 
 def _create_spool_reservation(cache_root: Path, reserved_bytes: int) -> _SpoolReservation:
-    """Create and LOCK_EX a live reservation file (caller holds _quota_lock_for_root)."""
+    """Create and LOCK_EX a live reservation file with allocated=False (caller holds _quota_lock_for_root)."""
     res_dir = _ensure_cache_subdir(cache_root, ".reservations", "reservations dir")
     res_path = res_dir / f"{os.getpid()}-{uuid.uuid4().hex}.json"
     flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
@@ -439,15 +504,15 @@ def _create_spool_reservation(cache_root: Path, reserved_bytes: int) -> _SpoolRe
         raise AlignmentCacheError(f"failed creating spool reservation {res_path}: {exc}") from exc
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        payload = json.dumps({"pid": os.getpid(), "reserved_bytes": int(reserved_bytes)}, sort_keys=True).encode("utf-8") + b"\n"
-        view = memoryview(payload)
-        written = 0
-        while written < len(payload):
-            n = os.write(fd, view[written:])
-            if n <= 0:
-                raise OSError(errno.ENOSPC, "short write on spool reservation")
-            written += n
-        return _SpoolReservation(res_path, fd, int(reserved_bytes))
+        payload = (
+            json.dumps(
+                {"allocated": False, "pid": os.getpid(), "reserved_bytes": int(reserved_bytes)},
+                sort_keys=True,
+            ).encode("utf-8")
+            + b"\n"
+        )
+        _write_reservation_payload(fd, payload)
+        return _SpoolReservation(res_path, fd, int(reserved_bytes), cache_root=cache_root)
     except BaseException as exc:
         try:
             res_path.unlink(missing_ok=True)
@@ -701,6 +766,15 @@ class _HashingReader:
         return self._hasher.hexdigest()
 
 
+def _close_stream_resources(snapshot: BinaryIO, reservation: _SpoolReservation | None) -> None:
+    try:
+        snapshot.close()
+    except OSError:
+        pass
+    if reservation is not None:
+        reservation.release()
+
+
 class _AuthenticatedSamStream:
     """Binary stream backed by an unlinked, pre-authenticated SAM snapshot fd."""
 
@@ -708,6 +782,7 @@ class _AuthenticatedSamStream:
         self._snapshot = snapshot
         self._reservation = reservation
         self._closed = False
+        self._finalizer = weakref.finalize(self, _close_stream_resources, snapshot, reservation)
 
     def read(self, size: int = -1) -> bytes:
         return self._snapshot.read(size)
@@ -725,11 +800,7 @@ class _AuthenticatedSamStream:
     def close(self) -> None:
         if not self._closed:
             self._closed = True
-            try:
-                self._snapshot.close()
-            finally:
-                if self._reservation is not None:
-                    self._reservation.release()
+            self._finalizer()
 
     def __enter__(self) -> "_AuthenticatedSamStream":
         return self
@@ -785,17 +856,19 @@ def _materialize_authenticated_sam_snapshot(
 
         if cache_root is not None:
             with _quota_lock_for_root(cache_root):
+                live_reserved, live_pending_physical = _scan_spool_reservations(cache_root)
                 usage = shutil.disk_usage(spool_dir)
                 free_floor = min_free_bytes if min_free_bytes is not None else 0
-                if usage.free < needed_bytes + free_floor:
+                effective_free = usage.free - live_pending_physical
+                if effective_free < needed_bytes + free_floor:
                     raise CacheQuotaError(
                         f"insufficient free space for authenticated SAM spool: "
-                        f"free={usage.free} < needed={needed_bytes + free_floor}"
+                        f"effective_free={effective_free} (raw_free={usage.free}, pending={live_pending_physical}) "
+                        f"< needed={needed_bytes + free_floor}"
                     )
                 if max_cache_bytes is not None:
                     committed = _cache_committed_bytes(cache_root)
                     staging = _active_staging_bytes_for_root(cache_root)
-                    live_reserved = _live_spool_reserved_bytes(cache_root)
                     remaining = max_cache_bytes - (committed + staging + live_reserved)
                     if remaining <= 0 or needed_bytes > remaining:
                         raise CacheQuotaError(
@@ -871,6 +944,8 @@ def _materialize_authenticated_sam_snapshot(
             if _is_space_error(exc):
                 raise CacheQuotaError(f"out of disk space flushing authenticated SAM spool: {exc}") from exc
             raise
+        if reservation is not None:
+            reservation.mark_allocated()
         result_stream = _AuthenticatedSamStream(snapshot, reservation=reservation)
         snapshot = None
         reservation = None
@@ -1292,15 +1367,19 @@ class TelomereAlignmentCache:
 
     def _check_pre_produce_quota_unlocked(self, estimated_input_bytes: int) -> int | None:
         """Caller holds _quota_lock. Returns remaining byte cap for this entry (or None)."""
+        live_reserved, live_pending_physical = _scan_spool_reservations(self.cache_root)
         usage = shutil.disk_usage(self.cache_root)
         required = self._required_free_bytes(estimated_input_bytes)
-        if usage.free < required:
+        effective_free = usage.free - live_pending_physical
+        if effective_free < required:
             raise CacheQuotaError(
-                f"insufficient free space for telomere alignment cache: free={usage.free} < required={required}"
+                f"insufficient free space for telomere alignment cache: "
+                f"effective_free={effective_free} (raw_free={usage.free}, pending={live_pending_physical}) "
+                f"< required={required}"
             )
         if self.max_cache_bytes is None:
             return None
-        used = self._committed_bytes() + self._active_staging_bytes() + _live_spool_reserved_bytes(self.cache_root)
+        used = self._committed_bytes() + self._active_staging_bytes() + live_reserved
         remaining = self.max_cache_bytes - used
         if remaining <= 0:
             raise CacheQuotaError(
@@ -1871,14 +1950,18 @@ class TelomereAlignmentCache:
 
                 def _commit_under_quota_lock() -> None:
                     nonlocal renamed
+                    live_reserved, live_pending_physical = _scan_spool_reservations(self.cache_root)
                     usage = shutil.disk_usage(self.cache_root)
                     required = self._required_free_bytes(estimated_input_bytes)
-                    if usage.free < required:
+                    effective_free = usage.free - live_pending_physical
+                    if effective_free < required:
                         raise CacheQuotaError(
-                            f"insufficient free space before publishing cache entry: free={usage.free} < required={required}"
+                            f"insufficient free space before publishing cache entry: "
+                            f"effective_free={effective_free} (raw_free={usage.free}, pending={live_pending_physical}) "
+                            f"< required={required}"
                         )
                     if self.max_cache_bytes is not None:
-                        committed = self._committed_bytes() + _live_spool_reserved_bytes(self.cache_root)
+                        committed = self._committed_bytes() + live_reserved
                         if committed + entry_total_bytes > self.max_cache_bytes:
                             raise CacheQuotaError(
                                 f"committing cache entry ({entry_total_bytes} B) would exceed max_cache_bytes "
