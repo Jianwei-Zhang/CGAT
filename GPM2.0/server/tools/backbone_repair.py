@@ -15,7 +15,8 @@ from lgz_core.q0_lineage import Q0Lineage
 from lgz_core.q0_sources import Interval, SourceKey
 from lgz_core.source_intervals import SourceAuthorization
 from lgz_core.stage_io import assignment_map, load_q_paths, read_single, source_catalog
-from lgz_core.stage_metadata import verify_donor_freeze
+from lgz_core.stage_metadata import published_stage_row, verify_donor_freeze
+from lgz_core.contract.step1_ledger import validate_step1_ledger, validate_step2_receipt
 from lgz_step3 import (
     ATTEMPT_FIELDS,
     EVIDENCE_FIELDS,
@@ -77,6 +78,12 @@ def repair(root, stage, opts):
     sources = source_catalog(root)
     recipe = read_single(path("metadata/grt_recipe.tsv"))
     donor, members, _ = verify_donor_freeze(root, recipe)
+    if stage >= 2:
+        row = published_stage_row(root, "step1", recipe["donor_set_id"])
+        validate_step1_ledger(root, json.loads(path(row["checkpoint_relpath"]).read_bytes()), required=True)
+    if stage == 3:
+        row = published_stage_row(root, "step2", recipe["donor_set_id"])
+        validate_step2_receipt(root, json.loads(path(row["checkpoint_relpath"]).read_bytes()))
     all_members = read_tsv(path("metadata/grt_donor_members.tsv"))
     lengths = {SourceKey(*k): len(seq) for k, seq in sources.items()}
     auth = SourceAuthorization(

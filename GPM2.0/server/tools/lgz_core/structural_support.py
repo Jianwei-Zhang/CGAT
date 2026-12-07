@@ -589,7 +589,7 @@ def _link_overlapping_rows(edges, strand, source, target, lo, hi, outer_left):
             budget = (b-a) + MAX_LOCUS_TRANSCRIPTS
             for t, batch in groupby(range(a, b), key=lambda i: rows[i][0][0]):
                 batch = list(batch)
-                while active and active[0][0] <= t:
+                while active and active[0][0] < t:
                     heapq.heappop(active)
                 for j in batch:
                     start, end, _ = rows[j]
@@ -602,6 +602,10 @@ def _link_overlapping_rows(edges, strand, source, target, lo, hi, outer_left):
                         crossed.append(item)
                         _, i = item
                         first, seam, _ = rows[i]
+                        # At target contact only a shared query insertion can overlap.
+                        # Exact two-axis contacts already use the public endpoint.
+                        if seam[0] == t and direction*seam[1] <= direction*start[1]:
+                            continue
                         if not (direction*first[1] <= direction*start[1] <= direction*seam[1] <= direction*end[1]):
                             continue
                         left, right = geometry(i), geometry(j)
@@ -658,6 +662,10 @@ def _rival_chains(records, lo, hi, sources, target, *, outer_left=None):
         reach = {}
         for start, outgoing in reversed(ordered):
             reach[start] = max(reach.get(end, end[0]) for end in outgoing)
+        # Private-to-private links contain a verified crossing. The raw row
+        # ending there is a suffix of that path, whose internal spans are scored.
+        continued = {end for start, outgoing in ordered if len(start) == 3
+                     for end in outgoing if len(end) == 3}
         paths = defaultdict(set)
         live = 0
         for start, outgoing in ordered:
@@ -666,6 +674,8 @@ def _rival_chains(records, lo, hi, sources, target, *, outer_left=None):
             if len(start) == 3 and not incoming:
                 continue
             for end, spellings in outgoing.items():
+                if not incoming and end in continued:
+                    continue
                 viable = [(first, path) for first, path in incoming or ((start, 0),)
                           if _can_span(first[0], reach.get(end, end[0]), lo, hi, outer_left)]
                 if not viable:

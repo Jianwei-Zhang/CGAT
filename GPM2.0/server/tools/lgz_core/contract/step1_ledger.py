@@ -1,8 +1,9 @@
-"""Verify ordinary Step1 winners using only two sealed metadata files, never sequence data."""
+"""Verify inherited repair decisions from sealed metadata, never sequence data."""
 import csv
 import json
 
 from ..common import sha256_file, stable_id
+from ..stage_io import DOVETAIL_COMPETITION
 from ..structural_support import DOVETAIL
 from .tables import bundle_path, fail, workspace_join
 
@@ -17,22 +18,56 @@ def _emitter(event):
             and event["status"] in ("accepted", "superseded"))
 
 
+def _sealed(root, checkpoint, name):
+    stage = checkpoint["stage"]
+    rel = f"grt/evidence/{stage}/{name}"
+    path = bundle_path(root, rel, f"{stage} repair ledger")
+    hashes = checkpoint.get("output_hashes")
+    _require(isinstance(hashes, dict), f"missing {stage} output manifest")
+    _require(hashes.get(rel, hashes.get(path.relative_to(root).as_posix())) == sha256_file(path),
+             f"unbound {stage} ledger: {name}")
+    return path
+
+
+def _check_decision(checkpoint, event):
+    if (event.get("reason") == DOVETAIL and event["stage"] == checkpoint["stage"]
+            and event["status"] in ("accepted", "superseded")):
+        _require(checkpoint.get("fingerprint_payload", {}).get("dovetail_competition") == DOVETAIL_COMPETITION,
+                 f"obsolete dovetail competition; rerun {checkpoint['stage']}")
+
+
+def _check_archived_decisions(root, checkpoint, published):
+    payload = checkpoint.get("fingerprint_payload", {})
+    if payload.get("dovetail_competition") == DOVETAIL_COMPETITION:
+        return
+    for event in published or ():
+        _check_decision(checkpoint, event)
+    # Compact archival profiles predating structural competition retain public
+    # events but need not ship the original stage ledgers. A modern receipt or
+    # a direct consumer with a declared ledger may not use this exception.
+    stage = checkpoint['stage']
+    rel = f"grt/evidence/{stage}/events.jsonl"
+    if ("assignment_policy" in payload or "dovetail_competition" in payload
+            or published is None and rel in checkpoint.get("output_hashes", {})
+            or workspace_join(root, rel).is_file()):
+        with _sealed(root, checkpoint, "events.jsonl").open(encoding="utf-8") as stream:
+            for line in stream:
+                _check_decision(checkpoint, json.loads(line))
+
+
+def validate_step2_receipt(root, checkpoint, published=None):
+    _require(checkpoint.get("stage") == "step2" and checkpoint.get("status") == "success", "invalid Step2 checkpoint")
+    _check_archived_decisions(root, checkpoint, published)
+
+
 def checked_candidates(root, checkpoint, published=None):
     """Yield verified rows. Exhaust to check for missing winners; later edits may supersede them."""
-    def sealed(name):
-        rel = "grt/evidence/step1/" + name
-        path = bundle_path(root, rel, "Step1 applied-candidate ledger")
-        hashes = checkpoint.get("output_hashes")
-        _require(isinstance(hashes, dict), "missing Step1 output manifest")
-        _require(hashes.get(rel, hashes.get(path.relative_to(root).as_posix())) == sha256_file(path),
-                 "unbound Step1 ledger: " + name)
-        return path
-
     try:
         emitters, by_evidence, matched = {}, {}, set()
-        with sealed("events.jsonl").open(encoding="utf-8") as stream:
+        with _sealed(root, checkpoint, "events.jsonl").open(encoding="utf-8") as stream:
             for line in stream:
                 event = json.loads(line)
+                _check_decision(checkpoint, event)
                 if event["status"] != "accepted" or not _emitter(event):
                     continue
                 event_id = event["event_id"]
@@ -42,9 +77,14 @@ def checked_candidates(root, checkpoint, published=None):
                     _require(eid not in by_evidence, "nonunique emitting Step1 evidence")
                     by_evidence[eid] = event
         if published is not None:
-            _require(emitters == {e["event_id"]: (e["chr"], e["object_id"]) for e in published if _emitter(e)},
+            applied = {}
+            for event in published:
+                _check_decision(checkpoint, event)
+                if _emitter(event):
+                    applied[event["event_id"]] = (event["chr"], event["object_id"])
+            _require(emitters == applied,
                      "published Step1 edits differ from emitting Step1 events")
-        with sealed("candidates.tsv").open(encoding="utf-8", newline="") as stream:
+        with _sealed(root, checkpoint, "candidates.tsv").open(encoding="utf-8", newline="") as stream:
             rows = csv.DictReader(stream, delimiter="\t")
             header = rows.fieldnames or []
             _require(len(set(header)) == len(header) and
@@ -81,3 +121,5 @@ def validate_step1_ledger(root, checkpoint, published=None, *, required=False):
             or workspace_join(root, "grt/evidence/step1/candidates.tsv").is_file()):
         for _ in checked_candidates(root, checkpoint, published):
             pass
+    else:
+        _check_archived_decisions(root, checkpoint, published)

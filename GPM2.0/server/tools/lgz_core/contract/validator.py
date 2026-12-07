@@ -14,7 +14,7 @@ from .final_path import *
 from .schema import *
 from .tables import *
 from .validation_pass import ValidationPass, signature
-from .step1_ledger import checked_candidates, validate_step1_ledger
+from .step1_ledger import checked_candidates, validate_step1_ledger, validate_step2_receipt
 
 
 def validate_mummer_projection(bundle_root, row, evidence_parameters, mummer_maps, cached_validate_artifact):
@@ -1537,6 +1537,7 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
         for s in stages
         if s["stage"] in ("donor_freeze", "step1", "step2", "step3")
     }
+    validate_step2_receipt(root, cps["step2"], events.values())
     prepare = cps["donor_freeze"].get("fingerprint_payload", {})
     binding = prepare.get("assignment_policy")
     if binding is None and not cps["step1"].get("fingerprint_payload", {}).get("assignment_policy"):

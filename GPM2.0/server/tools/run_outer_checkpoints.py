@@ -27,7 +27,7 @@ try:
     from alignment_tasks import load_task_plan
     from delivery_archive import validate_delivery_staging
     from lgz_contract import ContractError, validate_contract
-    from lgz_core.contract.step1_ledger import validate_step1_ledger
+    from lgz_core.contract.step1_ledger import validate_step1_ledger, validate_step2_receipt
     from lgz_core.contract.schema import DEFAULT_SCHEMA_PATH
     from lgz_core.contract.validation_pass import signature as validation_signature, write_handoff
     from lgz_core.stage_io import (
@@ -48,7 +48,7 @@ except ModuleNotFoundError:  # Imported as server.tools.run_outer_checkpoints.
     from .alignment_tasks import load_task_plan
     from .delivery_archive import validate_delivery_staging
     from .lgz_contract import ContractError, validate_contract
-    from .lgz_core.contract.step1_ledger import validate_step1_ledger
+    from .lgz_core.contract.step1_ledger import validate_step1_ledger, validate_step2_receipt
     from .lgz_core.contract.schema import DEFAULT_SCHEMA_PATH
     from .lgz_core.contract.validation_pass import signature as validation_signature, write_handoff
     from .lgz_core.stage_io import (
@@ -442,24 +442,33 @@ class OuterCheckpointManager:
             row = matching_rows[0]
             if row.get("checkpoint_relpath") != f"grt/checkpoints/{stage}.json":
                 return False, f"LGZ stage checkpoint path is invalid: {stage}"
-            if strict_verify() or stage == "step1":
-                if row.get("checkpoint_sha256") != sha256_file(checkpoint_path, reuse=stage != "step1"):
+            repair_receipt = stage in ("step1", "step2")
+            if strict_verify() or repair_receipt:
+                if row.get("checkpoint_sha256") != sha256_file(checkpoint_path, reuse=not repair_receipt):
                     return False, f"LGZ stage checkpoint hash changed: {stage}"
             try:
                 if stage == "step1":
                     validate_step1_ledger(self.server_dir, checkpoint)
-                elif (stage in ("step2", "step3") and "step1" not in stages
-                      and "source_authorization" in checkpoint.get("fingerprint_payload", {})):
-                    # A terminal check of an already completed downstream unit
-                    # cannot inherit success from an unaudited historical Step1.
-                    rel = "grt/checkpoints/step1.json"
-                    previous = [r for r in status_rows if r["stage"] == "step1"]
-                    path = self._server_artifact(rel)
-                    if (len(previous) != 1 or previous[0].get("status") != "success" or
-                            previous[0].get("checkpoint_relpath") != rel or
-                            previous[0].get("checkpoint_sha256") != sha256_file(path, reuse=False)):
-                        return False, "unbound upstream Step1 checkpoint"
-                    validate_step1_ledger(self.server_dir, json.loads(path.read_bytes()), required=True)
+                if stage == "step2":
+                    validate_step2_receipt(self.server_dir, checkpoint)
+                if "source_authorization" in checkpoint.get("fingerprint_payload", {}):
+                    # Standalone downstream units inherit all earlier repair decisions.
+                    upstream = {"step2": ("step1",), "step3": ("step1", "step2")}
+                    for prior in upstream.get(stage, ()):
+                        if prior in stages:
+                            continue
+                        rel = f"grt/checkpoints/{prior}.json"
+                        previous = [r for r in status_rows if r["stage"] == prior]
+                        path = self._server_artifact(rel)
+                        if (len(previous) != 1 or previous[0].get("status") != "success" or
+                                previous[0].get("checkpoint_relpath") != rel or
+                                previous[0].get("checkpoint_sha256") != sha256_file(path, reuse=False)):
+                            return False, f"unbound upstream {prior} checkpoint"
+                        cp = json.loads(path.read_bytes())
+                        if prior == "step1":
+                            validate_step1_ledger(self.server_dir, cp, required=True)
+                        else:
+                            validate_step2_receipt(self.server_dir, cp)
             except (OSError, ValueError, ContractError) as exc:
                 return False, str(exc)
         return True, f"LGZ checkpoints valid: {', '.join(stages)}"

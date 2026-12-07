@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from backbone_test_support import job, load
+from backbone_test_support import SERVER, job, launch, load
 from lgz_core.common import read_tsv
 from user_backbone_proof import validate_freeze
 from workspace_layout import WorkspaceLayout
@@ -30,6 +30,46 @@ class Freeze(unittest.TestCase):
             path.write_bytes(path.read_bytes().replace(b"A", b"G", 1))
             with self.assertRaisesRegex(ValueError, "Frozen backbone artifact"):
                 validate_freeze(root)
+
+    def test_repair_consumers_require_the_step1_winner_backlink(self):
+        import json, random, subprocess, sys
+        from lgz_contract import ContractError, validate_contract
+        from lgz_core.common import sha256_file, write_tsv
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            rng = random.Random(42)
+            left, right, other, fill = ("".join(rng.choices("ACGT", k=n)) for n in (16000, 16000, 4000, 1800))
+            draft, donor, root = base / "draft.fa", base / "donor.fa", base / "job"
+            draft.write_text(f">chr1\n{left}{'N'*1600}{right}\n>chr2\n{other}\n")
+            donor.write_text(f">fill\n{left}{fill}{right}\n")
+            launch(root, "-b", draft, "--ds", "ordinary", donor, "--skip-self", "-t", 1,
+                   "--minimap-preset", "asm5", "-gt", "none", "-tt", "none")
+            self.assertEqual(validate_contract(root, publication=True, runtime=True)["entry_mode"], "B")
+            path = WorkspaceLayout.detect(root).path
+            rel = "grt/evidence/step1/candidates.tsv"
+            rows = read_tsv(path(rel))
+            winner, = [r for r in rows if r["outcome"] == "accepted"]
+            self.assertTrue(winner["event_id"])
+            winner["event_id"] = ""
+            write_tsv(path(rel), list(winner), rows)
+            status = path("metadata/grt_stage_status.tsv")
+            stages = read_tsv(status)
+            row = next(r for r in stages if r["stage"] == "step1")
+            cp = path(row["checkpoint_relpath"])
+            data = load(cp)
+            key, = [k for k in data["output_hashes"] if path(k) == path(rel)]
+            data["output_hashes"][key] = sha256_file(path(rel))
+            cp.write_text(json.dumps(data))
+            row["checkpoint_sha256"] = sha256_file(cp)
+            write_tsv(status, list(row), stages)
+            with self.assertRaisesRegex(ContractError, "accepted candidate differs from emitting Step1 event"):
+                validate_contract(root, publication=True, runtime=True)
+            for stage in ("2", "3"):
+                run = subprocess.run([sys.executable, SERVER / "tools/backbone_repair.py", "--stage", stage,
+                                      "--server-dir", root], capture_output=True, text=True)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn("accepted candidate differs from emitting Step1 event", run.stderr)
 
     def test_self_backbone_donor_mode(self):
         with tempfile.TemporaryDirectory() as tmp:

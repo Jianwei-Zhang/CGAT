@@ -345,6 +345,55 @@ out.write_text({''.join(pair_rows)!r} if ready else '')
 
 
 class GuidelessPublicationTests(unittest.TestCase):
+    def check_obsolete_decision_consumers(self, root, stage):
+        import subprocess, sys
+        from server.tests.test_q0_publication import TOOL
+        from server.tools.run_outer_checkpoints import OuterCheckpointManager
+
+        manager = OuterCheckpointManager(root)
+        for unit in ('grt_step12', 'grt_step2', 'grt_step3') + (('grt_step1',) if stage == 'step1' else ()):
+            valid, reason = manager.validate_lgz_unit(unit)
+            self.assertFalse(valid, unit)
+            self.assertIn(f'obsolete dovetail competition; rerun {stage}', reason)
+        summary = root / 'metadata/grt_contract_summary.json'
+        summary.unlink(missing_ok=True)
+        scripts = (('lgz_step2.py',) if stage == 'step1' else ()) + ('lgz_step3.py', 'lgz_evidence_package.py')
+        for script in scripts:
+            cmd = [sys.executable, str(TOOL.with_name(script)), '--server-dir', str(root), '--threads', '1']
+            for name in (('minimap2',) if script == 'lgz_evidence_package.py' else
+                         ('minimap2', 'nucmer', 'delta_filter', 'show_coords')):
+                cmd.extend(['--' + name.replace('_', '-'), str(root.parent / f'fake_{name}.py')])
+            run = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertNotEqual(run.returncode, 0, script)
+            self.assertIn(f'obsolete dovetail competition; rerun {stage}', run.stderr)
+        self.assertFalse(summary.exists())
+
+    def test_archived_competition_cannot_authorize_a_dovetail(self):
+        import json, tempfile
+        from server.tools.lgz_core.common import read_tsv, write_tsv, sha256_file
+        from server.tools.lgz_core.stage_io import json_hash
+
+        for stage in ('step1', 'step2'):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as parent:
+                root = generated_dovetail_package(parent, stage0=stage == 'step1')
+                status = root / 'metadata/grt_stage_status.tsv'
+                rows = read_tsv(status)
+                row = next(r for r in rows if r['stage'] == stage)
+                path = root / row['checkpoint_relpath']
+                cp = json.loads(path.read_bytes())
+                # Recreate the v4 receipt without requiring historical Git objects in CI.
+                cp['fingerprint_payload']['dovetail_competition'] = 'frozen_source_competition_v4'
+                cp['input_fingerprint'] = json_hash(cp['fingerprint_payload'])
+                result = root / cp['result_relpath']
+                data = json.loads(result.read_bytes())
+                data['input_fingerprint'] = cp['input_fingerprint']
+                result.write_text(json.dumps(data))
+                cp['output_hashes'][cp['result_relpath']] = sha256_file(result)
+                path.write_text(json.dumps(cp))
+                row['checkpoint_sha256'] = sha256_file(path)
+                write_tsv(status, list(row), rows)
+                self.check_obsolete_decision_consumers(root, stage)
+
     def test_missing_pair_evidence_keeps_the_original_gap(self):
         import tempfile
 

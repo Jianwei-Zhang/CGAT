@@ -2,7 +2,7 @@
 import hashlib
 import json
 from pathlib import Path
-from .step1_ledger import validate_step1_ledger
+from .step1_ledger import validate_step1_ledger, validate_step2_receipt
 from .schema import DEFAULT_SCHEMA_PATH, SHA256_RE
 from .tables import bundle_path, fail, read_json_file, read_jsonl, read_tsv
 
@@ -66,7 +66,8 @@ def validate_contract_fast(root, schema_path=DEFAULT_SCHEMA_PATH, *, publication
             values = json.loads(row[field])
             if not isinstance(values, list) or any(not isinstance(v,str) or v not in allowed for v in values):
                 fail("BROKEN_REFERENCE", f"invalid source card {field}")
-    repair_ledger_required = False
+    mode_b = entry is not None and entry["entry_mode"] == "B"
+    repair_ledger_required = mode_b
     for row in stages:
         raw = bundle_path(root, row["checkpoint_relpath"], "stage checkpoint").read_bytes()
         if hashlib.sha256(raw).hexdigest() != row["checkpoint_sha256"]:
@@ -76,7 +77,9 @@ def validate_contract_fast(root, schema_path=DEFAULT_SCHEMA_PATH, *, publication
             fail("INCOMPLETE_STAGE", row["stage"])
         if version == "4" and row["stage"] == "donor_freeze":
             repair_ledger_required = "assignment_policy" in cp.get("fingerprint_payload", {})
-        if version == "4" and row["stage"] == "step1":
+        if (version == "4" or mode_b) and row["stage"] == "step2":
+            validate_step2_receipt(root, cp, events)
+        if (version == "4" or mode_b) and row["stage"] == "step1":
             validate_step1_ledger(root, cp, events, required=repair_ledger_required)
     for rel in ext.get("required_files", []):
         if rel.endswith(".json"):

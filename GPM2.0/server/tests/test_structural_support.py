@@ -253,7 +253,7 @@ class SelfContextTests(unittest.TestCase):
 
 class GuidelessKernelTests(unittest.TestCase):
     @staticmethod
-    def kernel(indel=0, sub=0, orientation="+", competitor=False, overhang=False, distinct=None, split=(), misjoin=None, spans=None, substitutions=(), selected_cigar=None):
+    def kernel(indel=0, sub=0, orientation="+", competitor=False, overhang=False, distinct=None, split=(), misjoin=None, spans=None, substitutions=(), selected_cigar=None, insertion=None):
         from server.tests.test_q0_admission import dna
         from server.tools.lgz_core.structural_support import verify_dovetail, paf_fields
         from server.tools.lgz_core.common import reverse_complement
@@ -355,7 +355,35 @@ class GuidelessKernelTests(unittest.TestCase):
                 )
             )
         incident, rivals = [], []
-        if split:
+        if insertion is not None:
+            pos, variant = insertion
+            bases = list(ov + after)
+            for i in substitutions:
+                bases[i] = 'C' if bases[i] == 'A' else 'A'
+            # Choose a base different from its predecessor so the off-by-one
+            # control describes a different insertion column on the frozen donor.
+            bases.insert(pos, 'C' if bases[pos-1] == 'A' else 'A')
+            seq = ''.join(bases)
+            for name in ('other', 'other2'):
+                sources['ds', name] = reverse_complement(seq) if flip else seq
+            for start, end in spans:
+                stop = rl if 'ref' in split and end == n else end
+                name = 'other2' if start == pos and variant == 'owner' else 'other'
+                a, b = start + (start > pos), stop + (stop >= pos)
+                if start == pos and variant == 'offset':
+                    a, b = a-1, b-1
+                ops = [(min(stop, pos)-start, 'M'), (int(start <= pos <= stop), 'I'),
+                       (stop-max(start, pos), 'M')]
+                cigar = ''.join(f'{k}{op}' for k, op in ops if k > 0)
+                a, b = (len(seq)-b, len(seq)-a) if flip else (a, b)
+                target, length = ('l', len(left)) if 'pair' in split else ('chr', f)
+                row = paf_fields(hit(name, len(seq), a, b, orientation, target, length, 3000+start, 3000+stop,
+                                     stop-start-sum(start <= i < stop for i in substitutions), b-a, cigar))
+                if 'pair' in split:
+                    incident.append((('ds', name), ('ds', 'l'), row))
+                else:
+                    rivals.append((('ds', name), row))
+        elif split:
             # Same frozen sequences and orientation as the right endpoint. Split the
             # 25 kb overlap in half; the second reference piece also covers its flank.
             variant = list(right)
@@ -450,6 +478,24 @@ class GuidelessKernelTests(unittest.TestCase):
                         for incompatible in ('source', 'strand', 'offset', 'discordant'):
                             with self.subTest(incompatible=incompatible):
                                 self.assertIsNotNone(self.kernel(**args, misjoin=incompatible))
+
+    def test_shared_insertion_at_target_contact_requires_same_source_column(self):
+        for strand in ('+', '-'):
+            for route in ('pair', 'ref'):
+                for variant in ('shared', 'owner', 'offset'):
+                    with self.subTest(strand=strand, route=route, variant=variant):
+                        result = self.kernel(orientation=strand, split=(route,), spans=((0, 12500), (12500, 25000)),
+                                             insertion=(12500, variant))
+                        self.assertEqual(result is None, variant == 'shared')
+
+    def test_nested_starts_of_one_weak_gapped_rival_are_not_branches(self):
+        for strand in ('+', '-'):
+            for route in ('pair', 'ref'):
+                for extra in (0, 1):
+                    spans = [(i, min(i+250+extra, 25000)) for i in range(0, 25000, 250)]
+                    with self.subTest(strand=strand, route=route, overlap=extra):
+                        self.assertIsNotNone(self.kernel(orientation=strand, split=(route,), spans=spans,
+                                                         substitutions=range(0, 25000, 50), insertion=(12547, None)))
 
     def test_overlapping_chain_preserves_gapped_transcript_once(self):
         from server.tools.lgz_core.structural_support import _rival_chains

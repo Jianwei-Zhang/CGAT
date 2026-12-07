@@ -147,10 +147,12 @@ def load_assignment_policy(root, frozen, stage, sources):
             fail("missing or altered Step1 assignment snapshot")
     if stage != "step1":
         from .contract.errors import ContractError
-        from .contract.step1_ledger import validate_step1_ledger
+        from .contract.step1_ledger import validate_step1_ledger, validate_step2_receipt
         cp = checkpoint("step1")
         try:
             validate_step1_ledger(root, cp, required=True)
+            if stage == "step3":
+                validate_step2_receipt(root, checkpoint("step2"))
         except ContractError as exc:
             fail(str(exc))
         if (
@@ -166,7 +168,7 @@ def load_assignment_policy(root, frozen, stage, sources):
 
 
 STEP1_BACKLINK_VERSION = 2
-DOVETAIL_COMPETITION = "frozen_source_competition_v5"
+DOVETAIL_COMPETITION = "frozen_source_competition_v6"
 STAGE0_BEFORE_MUMMER = "before_mummer_v1"
 
 
