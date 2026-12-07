@@ -15,6 +15,8 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -103,7 +105,41 @@ def _read_regular_json(path: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def verify_step3_to_step4_ancestry(step4_baseline: Path, step3_baseline_sha256: str) -> tuple[bool, str]:
+def _minimap2_identity() -> dict:
+    mapper = shutil.which("minimap2")
+    if not mapper:
+        raise ToolError("minimap2 executable not found on PATH for read subtraction")
+    resolved = Path(mapper).resolve(strict=True)
+    try:
+        version = subprocess.check_output([str(resolved), "--version"], text=True).strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ToolError(f"failed to probe minimap2 version: {exc}") from exc
+    return {"version": version, "sha256": sha256_file(resolved)}
+
+
+def _fasta_chromosome_lengths(fasta_path: Path) -> dict[str, int]:
+    """Return exact {chrom: length} using validated .fai when available, else streaming scan."""
+    path = Path(fasta_path).resolve(strict=True)
+    fai = Path(str(path) + ".fai")
+    if fai.is_file() and not fai.is_symlink() and fai.stat().st_size > 0:
+        try:
+            read_store, _ = _load_degap_modules()
+            with read_store.FaiReadStore(path, fai_path=fai, directory=path.parent) as store:
+                return {key: row[3] for key, row in store._rows.items()}
+        except Exception:
+            pass
+    _, read_sub = _load_degap_modules()
+    lengths, _ = read_sub.targets(path)
+    return lengths
+
+
+def verify_step3_to_step4_ancestry(
+    step4_baseline: Path,
+    step3_baseline_sha256: str,
+    *,
+    step3_baseline: Path | None = None,
+    step3_depth_summary: dict | None = None,
+) -> tuple[bool, str]:
     """Verify Step4 baseline is identical to Step3 baseline or differs ONLY by gap-interior edits.
 
     Returns ``(True, reason)`` iff Step3's read-subtraction classification is provably safe
@@ -173,6 +209,8 @@ def verify_step3_to_step4_ancestry(step4_baseline: Path, step3_baseline_sha256: 
         edits_by_id[edit["edit_id"]] = edit
 
     seen_edits: set[str] = set()
+    expected_b4_lengths: dict[str, int] = {}
+    expected_b3_lengths: dict[str, int] = {}
     for chrom in chromosomes:
         if not isinstance(chrom, dict):
             return False, "malformed_chromosome"
@@ -182,6 +220,7 @@ def verify_step3_to_step4_ancestry(step4_baseline: Path, step3_baseline_sha256: 
         if (
             not isinstance(cname, str)
             or not cname
+            or cname in expected_b4_lengths
             or type(out_len) is not int
             or out_len <= 0
             or not isinstance(lifts, list)
@@ -212,6 +251,9 @@ def verify_step3_to_step4_ancestry(step4_baseline: Path, step3_baseline_sha256: 
             o_cur = oe
         if o_cur != out_len or b_cur <= 0:
             return False, "chromosome_length_lift_mismatch"
+
+        expected_b4_lengths[cname] = out_len
+        expected_b3_lengths[cname] = b_cur
 
         # Both chromosome ends MUST be strictly retained (untouched by Step3 edits).
         first, last = lifts[0], lifts[-1]
@@ -264,6 +306,29 @@ def verify_step3_to_step4_ancestry(step4_baseline: Path, step3_baseline_sha256: 
 
     if seen_edits != set(edits_by_id):
         return False, "unaccounted_step3_edits"
+
+    # Cross-check actual Step4 FASTA chromosome names & lengths against final_path.json.
+    try:
+        actual_b4_lengths = _fasta_chromosome_lengths(baseline)
+    except Exception:
+        return False, "step4_fasta_unreadable"
+    if actual_b4_lengths != expected_b4_lengths:
+        return False, "step4_chromosome_inventory_mismatch"
+
+    # Cross-check B3 chromosome names & exact lengths against B3 FASTA / receipt depth summary.
+    if step3_baseline is not None:
+        b3_path = Path(step3_baseline)
+        if b3_path.is_symlink() or not b3_path.is_file():
+            return False, "step3_baseline_missing"
+        try:
+            actual_b3_lengths = _fasta_chromosome_lengths(b3_path)
+        except Exception:
+            return False, "step3_baseline_unreadable"
+        if actual_b3_lengths != expected_b3_lengths:
+            return False, "step3_chromosome_inventory_mismatch"
+    if isinstance(step3_depth_summary, dict) and step3_depth_summary:
+        if set(step3_depth_summary) != set(expected_b3_lengths):
+            return False, "step3_depth_summary_chromosome_mismatch"
 
     return True, "gap_interior_only_edits"
 
@@ -393,6 +458,7 @@ def prepare_read_subtraction(
     baseline_sha = sha256_file(baseline_resolved)
     normalized_policy = dict(policy) if isinstance(policy, dict) else {}
     engine_sha = sha256_file(DEGAP_CORE_BIN / "ReadSubtraction.py")
+    mapper_identity = _minimap2_identity()
 
     key_binding = {
         "schema": CACHE_SCHEMA,
@@ -405,6 +471,7 @@ def prepare_read_subtraction(
         "policy": normalized_policy,
         "options": opts,
         "engine_sha256": engine_sha,
+        "minimap2": mapper_identity,
     }
     sub_key = fingerprint(key_binding)
     sub_root = parent_dir / "subtracted"
@@ -446,7 +513,7 @@ def prepare_read_subtraction(
             )
 
         # 2. Step3 -> Step4 safe reuse: scan sibling entries for the same conversion,
-        #    platform, mode, policy, and motif whose baseline is a verified ancestor.
+        #    platform, mode, policy, mapper, and motif whose baseline is a verified ancestor.
         if allow_step3_reuse and sub_root.is_dir():
             for cand in sorted(sub_root.iterdir()):
                 if cand.name.startswith(".") or cand == sub_dir or cand.is_symlink() or not cand.is_dir():
@@ -454,6 +521,7 @@ def prepare_read_subtraction(
                 binding_path = cand / "cache-binding.json"
                 receipt_path = cand / "read-subtraction.json"
                 saved_binding = _read_regular_json(binding_path)
+                cand_receipt_raw = _read_regular_json(receipt_path)
                 if saved_binding is not None:
                     b = saved_binding.get("binding") or {}
                     if (
@@ -465,11 +533,12 @@ def prepare_read_subtraction(
                         or b.get("policy") != normalized_policy
                         or b.get("options") != opts
                         or b.get("engine_sha256") != engine_sha
+                        or b.get("minimap2") != mapper_identity
                     ):
                         continue
                     cand_baseline_sha = b.get("baseline_sha256")
+                    cand_baseline_raw = b.get("baseline_path")
                 else:
-                    cand_receipt_raw = _read_regular_json(receipt_path)
                     if (
                         cand_receipt_raw is None
                         or cand_receipt_raw.get("platform") != platform
@@ -477,13 +546,32 @@ def prepare_read_subtraction(
                         or cand_receipt_raw.get("options") != opts
                     ):
                         continue
+                    mm = cand_receipt_raw.get("minimap2") or {}
+                    if mm.get("version") != mapper_identity["version"] or mm.get("sha256") != mapper_identity["sha256"]:
+                        continue
                     cand_baseline_sha = (cand_receipt_raw.get("baseline_fasta") or {}).get("sha256")
+                    cand_baseline_raw = (cand_receipt_raw.get("baseline_fasta") or {}).get("path")
                 if not isinstance(cand_baseline_sha, str) or len(cand_baseline_sha) != 64:
                     continue
-                ok, reason = verify_step3_to_step4_ancestry(baseline_resolved, cand_baseline_sha)
+                # N3: if the historical Step3 baseline moved/vanished/was replaced at its old path,
+                # skip this sibling cleanly and fall back to fresh classification against Step4's baseline.
+                cand_b3_path = Path(cand_baseline_raw) if isinstance(cand_baseline_raw, str) and cand_baseline_raw else None
+                if cand_b3_path is None or cand_b3_path.is_symlink() or not cand_b3_path.is_file():
+                    continue
+                try:
+                    if sha256_file(cand_b3_path) != cand_baseline_sha:
+                        continue
+                except OSError:
+                    continue
+                ok, reason = verify_step3_to_step4_ancestry(
+                    baseline_resolved,
+                    cand_baseline_sha,
+                    step3_baseline=cand_b3_path,
+                    step3_depth_summary=(cand_receipt_raw or {}).get("depth_summary"),
+                )
                 if not ok:
                     continue
-                # Candidate matches ancestry + policy + motif: now fail-closed verify integrity!
+                # Candidate matches ancestry + policy + motif + intact B3: fail-closed verify cache integrity!
                 _verify_dir_no_symlinks(cand)
                 if receipt_path.is_symlink() or not receipt_path.is_file():
                     raise ToolError(f"missing Step3 read-subtraction receipt: {receipt_path}")
@@ -493,7 +581,7 @@ def prepare_read_subtraction(
                         raise ValueError("Step3 read-subtraction options mismatch")
                     if (receipt.get("baseline_fasta") or {}).get("sha256") != cand_baseline_sha:
                         raise ValueError("Step3 read-subtraction baseline digest mismatch")
-                    read_sub.verify(receipt, platform=platform, parent=parent_fasta)
+                    read_sub.verify(receipt, platform=platform, parent=parent_fasta, baseline=cand_b3_path)
                 except Exception as exc:
                     raise ToolError(f"Step3 read-subtraction cache verification failed: {exc}") from exc
                 if saved_binding is not None and saved_binding.get("receipt_sha256") != sha256_file(receipt_path):

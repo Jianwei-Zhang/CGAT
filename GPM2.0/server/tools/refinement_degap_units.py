@@ -37,7 +37,7 @@ except ModuleNotFoundError:
 
 NO_FILL = "Job execution completed but did not produce expected results"
 LOGS = ("process.log", "run.stdout.log", "run.stderr.log")
-ENGINE_REVISION = "f53eb6c878b003ddba6158ea6c6caff2c027ae37"
+ENGINE_REVISION = "b6a7eb8bbd3abd6c62b353e1ad19c11287a8d73d"
 FAMILY = "family-result.json"
 FAMILY_NO_FILL = frozenset({"terminal", "round_limit", "length_limit", "exhausted"})
 FAMILY_FILES = {"connection-diagnostics.json", "family-components.fa", "family-report.html", "process.agp",
@@ -264,7 +264,7 @@ def input_binding(root, native, job, request=None):
         elif parts_flag in command or manifest_flag in command:
             raise PathError(f'DEGAP prepared {kind} parts/manifest without prepared FASTA')
     for link, target in aliases.items():
-        if not link.is_symlink() or link.resolve(strict=True) != target.resolve(strict=True):
+        if target.is_symlink() or not link.is_symlink() or link.resolve(strict=True) != target.resolve(strict=True):
             raise PathError('DEGAP shared reads alias differs from native launch')
         for member in sorted(target.iterdir()) if target.is_dir() else [target]:
             if member.is_symlink() or not member.is_file() or str(member) not in sealed:

@@ -31,7 +31,36 @@ from refinement_tools import ToolError, fingerprint, load_lock
 from run_orchestration import sha256_file
 from workspace_layout import initialize_workspace
 
-EXPECTED_REVISION = "f53eb6c878b003ddba6158ea6c6caff2c027ae37"
+EXPECTED_REVISION = "b6a7eb8bbd3abd6c62b353e1ad19c11287a8d73d"
+
+
+def _write_fake_seqkit(bin_dir: Path) -> Path:
+    """Tiny deterministic seqkit stats stub for small synthetic FASTA inputs."""
+    script = bin_dir / "seqkit"
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import pathlib, sys\n"
+        "args = sys.argv[1:]\n"
+        "if not args or args[0] != 'stats':\n"
+        "    sys.exit(2)\n"
+        "fa = pathlib.Path([a for a in args[1:] if not a.startswith('-')][0])\n"
+        "lens, cur = [], 0\n"
+        "seen = False\n"
+        "for line in fa.read_text().splitlines():\n"
+        "    if line.startswith('>'):\n"
+        "        if seen: lens.append(cur)\n"
+        "        seen = True; cur = 0\n"
+        "    elif line.strip():\n"
+        "        cur += len(line.strip())\n"
+        "if seen: lens.append(cur)\n"
+        "tot = sum(lens)\n"
+        "avg = tot / len(lens) if lens else 0\n"
+        "print('file\\tformat\\ttype\\tnum_seqs\\tsum_len\\tmin_len\\tavg_len\\tmax_len')\n"
+        "print(f'{fa}\\tFASTA\\tDNA\\t{len(lens)}\\t{tot}\\t{min(lens) if lens else 0}\\t{avg:.1f}\\t{max(lens) if lens else 0}')\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return script
 
 
 def _write_fake_minimap2(bin_dir: Path, counter_file: Path) -> Path:
@@ -280,6 +309,72 @@ class CapabilityDrivenPartsTests(unittest.TestCase):
         }
         _, _, facts_parts, _ = degap_units.input_binding(ws, native, job, req_with_parts)
         self.assertIn("shared/" + str(chunk), facts_parts)
+
+        # 5. N4: symlinked parts target directory in command MUST FAIL CLOSED
+        linked_parts = self.base / "linked_parts"
+        linked_parts.symlink_to(parts_dir)
+        (prep_dir / "hifi_reads_part").unlink()
+        (prep_dir / "hifi_reads_part").symlink_to(linked_parts)
+        req_symlinked_target = {
+            "command": [*req_no_parts["command"], "--prepared-hifi-parts", str(linked_parts)],
+            "session": {"native_binding": {"native_inputs": sealed}},
+        }
+        with self.assertRaisesRegex(PathError, "differs from native launch"):
+            degap_units.input_binding(ws, native, job, req_symlinked_target)
+
+    def test_n1_telseeker_reuses_shared_parts_when_kmer_parts_required(self):
+        ws = self.base / "ws_n1"
+        initialize_workspace(ws)
+        out = self.base / "tel_n1"
+        out.mkdir()
+        prep = recipes.prepare_native_reads("degap", self.groups, self.cache, shared_degap=True)
+        conv = prep["conversions"]["hifi"]
+        fasta = Path(conv["fasta"])
+        parts_dir = fasta.parent / "degap-parts-v1"
+        parts_dir.mkdir()
+        (parts_dir / "chunk-00000001.fa").write_bytes(fasta.read_bytes())
+        prepared_with_parts = {
+            "prepared": {"hifi": [str(self.raw)]},
+            "conversions": {"hifi": {**conv, "parts": str(parts_dir)}},
+        }
+        # Default kmer_mode=auto with small pool (<=40 GiB) -> NO --prepared-hifi-parts
+        cmd_auto_small, _, _ = telseeker.invocation(
+            ws, out, self.base / "genome.fa", "TTTAGGG", prepared_with_parts, 1, 8, 1, 1,
+            degap_parameters=presets.defaults(include_env=False),
+        )
+        self.assertNotIn("--prepared-hifi-parts", cmd_auto_small)
+        # kmer_mode=on -> passes shared --prepared-hifi-parts
+        cmd_on, _, _ = telseeker.invocation(
+            ws, out, self.base / "genome.fa", "TTTAGGG", prepared_with_parts, 1, 8, 1, 1,
+            degap_parameters={**presets.defaults(include_env=False), "kmer_mode": "on"},
+        )
+        self.assertEqual(cmd_on[cmd_on.index("--prepared-hifi-parts") + 1], str(parts_dir))
+        # kmer_mode=auto with pool > kmer_auto_max_gb (simulated via 0.0 GiB threshold) -> passes shared parts
+        cmd_auto_large, _, _ = telseeker.invocation(
+            ws, out, self.base / "genome.fa", "TTTAGGG", prepared_with_parts, 1, 8, 1, 1,
+            degap_parameters={**presets.defaults(include_env=False), "kmer_mode": "auto", "kmer_auto_max_gb": 0.0},
+        )
+        self.assertEqual(cmd_auto_large[cmd_auto_large.index("--prepared-hifi-parts") + 1], str(parts_dir))
+        # read_subtraction=auto -> NEVER passes parent parts even when pool > threshold
+        fake_sub = {
+            "hifi": {
+                "mode": "auto",
+                "output_fasta": str(fasta),
+                "receipt_path": str(fasta.parent / "read-subtraction.json"),
+                "receipt_sha256": "a" * 64,
+                "baseline_fasta": str(self.base / "genome.fa"),
+                "baseline_sha256": "b" * 64,
+                "motif": "TTTAGGG",
+                "reused_from_step3": False,
+            }
+        }
+        (self.base / "genome.fa").write_text(">chr1\nACGT\n")
+        cmd_sub_auto, _, _ = telseeker.invocation(
+            ws, out, self.base / "genome.fa", "TTTAGGG", prepared_with_parts, 1, 8, 1, 1,
+            degap_parameters={**presets.defaults(include_env=False), "kmer_mode": "on", "read_subtraction": "auto"},
+            read_subtraction=fake_sub,
+        )
+        self.assertNotIn("--prepared-hifi-parts", cmd_sub_auto)
 
 
 class SharedReadSubtractionAndReuseTests(unittest.TestCase):
@@ -573,6 +668,365 @@ class SharedReadSubtractionAndReuseTests(unittest.TestCase):
             self.assertFalse(step4_motif["reused_from_step3"])
             self.assertFalse(step4_motif["cache_hit"])
             self.assertEqual(self._call_count(), 3)
+
+    def test_n2_ancestry_rejects_added_removed_renamed_and_end_trimmed_chromosomes(self):
+        b4_seq = self.chr_seq[:150000] + ("ACGT" * 25) + self.chr_seq[150100:]
+        b3_sha = sha256_file(self.b3)
+        # Valid interior edit passes explicit B3 inventory check
+        b4_ok = self._write_step3_publication(self.base / "pub_n2_ok", b4_seq, 150000, 150100)
+        ok, reason = read_sub_mod.verify_step3_to_step4_ancestry(b4_ok, b3_sha, step3_baseline=self.b3)
+        self.assertTrue(ok, reason)
+
+        # Added extra chromosome in B4 FASTA (mismatching final_path) -> rejected
+        pub_added = self.base / "pub_n2_added"
+        b4_added = self._write_step3_publication(pub_added, b4_seq, 150000, 150100)
+        b4_added.write_text(f">chr1\n{b4_seq}\n>chr_extra\nACGTACGT\n")
+        prov_p = pub_added / "provenance.json"
+        prov = json.loads(prov_p.read_text())
+        prov["artifacts"]["assembly.fa"] = sha256_file(b4_added)
+        prov_p.write_text(json.dumps(prov))
+        ok_add, reason_add = read_sub_mod.verify_step3_to_step4_ancestry(b4_added, b3_sha, step3_baseline=self.b3)
+        self.assertFalse(ok_add)
+        self.assertEqual(reason_add, "step4_chromosome_inventory_mismatch")
+
+        # Renamed chromosome (chr1 -> chr1_renamed in final_path & B4) vs real B3 -> rejected
+        pub_ren = self.base / "pub_n2_ren"
+        b4_ren = self._write_step3_publication(pub_ren, b4_seq, 150000, 150100)
+        b4_ren.write_text(f">chr1_renamed\n{b4_seq}\n")
+        fp_p = pub_ren / "final_path.json"
+        fp = json.loads(fp_p.read_text())
+        fp["original_gaps"][0]["chromosome"] = "chr1_renamed"
+        fp["edits"][0]["chromosome"] = "chr1_renamed"
+        fp["chromosomes"][0]["chr"] = "chr1_renamed"
+        fp_p.write_text(json.dumps(fp))
+        prov_p = pub_ren / "provenance.json"
+        prov = json.loads(prov_p.read_text())
+        prov["artifacts"]["assembly.fa"] = sha256_file(b4_ren)
+        prov["artifacts"]["final_path.json"] = sha256_file(fp_p)
+        prov_p.write_text(json.dumps(prov))
+        ok_ren, reason_ren = read_sub_mod.verify_step3_to_step4_ancestry(b4_ren, b3_sha, step3_baseline=self.b3)
+        self.assertFalse(ok_ren)
+        self.assertEqual(reason_ren, "step3_chromosome_inventory_mismatch")
+
+        # End-trimmed chromosome (final_path claims shorter baseline_end than real B3) -> rejected
+        pub_trim = self.base / "pub_n2_trim"
+        b4_trim_seq = b4_seq[:-500]
+        b4_trim = self._write_step3_publication(pub_trim, b4_seq, 150000, 150100)
+        b4_trim.write_text(f">chr1\n{b4_trim_seq}\n")
+        fp_p = pub_trim / "final_path.json"
+        fp = json.loads(fp_p.read_text())
+        fp["chromosomes"][0]["coordinate_lift"][-1]["baseline_end"] -= 500
+        fp["chromosomes"][0]["coordinate_lift"][-1]["output_end"] = len(b4_trim_seq)
+        fp["chromosomes"][0]["length"] = len(b4_trim_seq)
+        fp_p.write_text(json.dumps(fp))
+        prov_p = pub_trim / "provenance.json"
+        prov = json.loads(prov_p.read_text())
+        prov["artifacts"]["assembly.fa"] = sha256_file(b4_trim)
+        prov["artifacts"]["final_path.json"] = sha256_file(fp_p)
+        prov_p.write_text(json.dumps(prov))
+        ok_trim, reason_trim = read_sub_mod.verify_step3_to_step4_ancestry(b4_trim, b3_sha, step3_baseline=self.b3)
+        self.assertFalse(ok_trim)
+        self.assertEqual(reason_trim, "step3_chromosome_inventory_mismatch")
+
+    def test_n3_step3_reuse_falls_back_gracefully_when_old_b3_moved(self):
+        with self._with_fake_path():
+            b3_ephemeral = self.base / "b3_movable.fa"
+            b3_ephemeral.write_bytes(self.b3.read_bytes())
+            s3 = read_sub_mod.prepare_read_subtraction(
+                self.conv, b3_ephemeral, "hifi", mode="auto", motif="TTTAGGG", allow_step3_reuse=False
+            )
+            self.assertEqual(self._call_count(), 1)
+            b4_seq = self.chr_seq[:150000] + ("ACGT" * 25) + self.chr_seq[150100:]
+            b4 = self._write_step3_publication(self.base / "pub_n3", b4_seq, 150000, 150100)
+            # Remove old B3 before Step4 runs -> Step4 must fall back cleanly instead of raising ToolError!
+            b3_ephemeral.unlink()
+            s4 = read_sub_mod.prepare_read_subtraction(
+                self.conv, b4, "hifi", mode="auto", motif="TTTAGGG", allow_step3_reuse=True
+            )
+            self.assertFalse(s4["reused_from_step3"])
+            self.assertFalse(s4["cache_hit"])
+            self.assertEqual(self._call_count(), 2)
+            self.assertEqual(s4["baseline_fasta"], str(b4.resolve()))
+            self.assertNotEqual(s4["sub_key"], s3["sub_key"])
+
+    def test_n6_minimap2_upgrade_keys_fresh_subtraction_cache(self):
+        with self._with_fake_path():
+            first = read_sub_mod.prepare_read_subtraction(
+                self.conv, self.b3, "hifi", mode="auto", motif="TTTAGGG"
+            )
+            self.assertFalse(first["cache_hit"])
+            self.assertEqual(self._call_count(), 1)
+            # Simulate minimap2 upgrade (different version string & binary digest)
+            mm = self.bin_dir / "minimap2"
+            mm.write_text(mm.read_text().replace("2.28-r1209", "2.29-r1300"), encoding="utf-8")
+            mm.chmod(0o755)
+            second = read_sub_mod.prepare_read_subtraction(
+                self.conv, self.b3, "hifi", mode="auto", motif="TTTAGGG"
+            )
+            self.assertFalse(second["cache_hit"])
+            self.assertNotEqual(second["sub_key"], first["sub_key"])
+            self.assertEqual(self._call_count(), 2)
+
+    def test_b1_auto_presubtracted_gapfill_preserves_parent_stats_polishing_and_attestation(self):
+        """End-to-end B1 check: pre-subtracted auto gapfill -> ReadsPreprocessor + JobManager + child DEGAP + input_binding."""
+        import subprocess
+        _write_fake_seqkit(self.bin_dir)
+        # Make interior read longer (150 bp) than retained reads (120 bp): within 1.5x median depth
+        # so depth guard passes, while full-parent MaxLength (150)/SeedLength (250) != subset (120/220)!
+        long_interior = "CGTACGATCGATCGATCGAT" * 7 + "GCTAGCTAGC"  # 150 bp
+        chr_b1 = self.chr_seq[:280000] + long_interior + self.chr_seq[280150:]
+        b3_b1 = self.base / "b3_b1.fa"
+        b3_b1.write_text(f">chr1\n{chr_b1}\n")
+        raw_b1 = self.base / "reads_b1.fa"
+        raw_b1.write_text(
+            f">interior_long\n{long_interior}\n"
+            f">gap_adj\n{self.gap_adj_seq}\n"
+            f">telo_hit\n{self.telo_seq}\n"
+            f">unmapped\n{self.unmapped_seq}\n"
+        )
+        conv_b1 = refinement_reads.prepare_fasta([str(raw_b1)], self.base / "conv_b1")
+        with self._with_fake_path():
+            sub_b1 = read_sub_mod.prepare_read_subtraction(
+                conv_b1, b3_b1, "hifi", mode="auto", motif="TTTAGGG"
+            )
+            self.assertEqual(sub_b1["counts"]["total"], 4)
+            self.assertEqual(sub_b1["counts"]["subtracted"], 1)
+            self.assertEqual(sub_b1["counts"]["output_reads"], 3)
+
+            ws = self.base / "ws_b1"
+            initialize_workspace(ws)
+            native = ws / "04_refinement/01_degap/03_native" / ("1" * 32)
+            native.mkdir(parents=True)
+            lock = load_lock()
+            rt = {"lock_sha256": fingerprint(lock)}
+            inv = recipes.make_invocation(
+                "degap",
+                b3_b1,
+                {"hifi": [str(raw_b1)], "ont": []},
+                native,
+                2,
+                runtime=rt,
+                lock=lock,
+                degap_parameters={**presets.defaults(include_env=False), "read_subtraction": "auto"},
+                shared_degap={"hifi": conv_b1},
+                read_subtraction={"hifi": sub_b1},
+            )
+            self.assertEqual(inv.command[inv.command.index("--read-subtraction") + 1], "off")
+            self.assertEqual(inv.command[inv.command.index("--prepared-hifi-fasta") + 1], sub_b1["output_fasta"])
+            self.assertEqual(inv.command[inv.command.index("--prepared-hifi-manifest") + 1], sub_b1["receipt_path"])
+
+            # 1. Run real vendored AutoGapfillerPart1.ReadsPreprocessor with CGAT's pre-subtracted flags
+            read_store, _ = read_sub_mod._load_degap_modules()
+            import AutoGapfillerPart1
+            import AutoGapfillerPart3
+            import DirectBridge
+
+            preproc = AutoGapfillerPart1.ReadsPreprocessor(native)
+            preproc_res = preproc.process(
+                [str(raw_b1)],
+                None,
+                prepared_hifi_fasta=sub_b1["output_fasta"],
+                prepared_hifi_manifest=sub_b1["receipt_path"],
+                routing={"read_subtraction": "off", "kmer_mode": "auto", "kmer_auto_max_gb": 40.0, "baseline": str(b3_b1)},
+            )
+            stat_path = native / "01.reads_preprocessor" / "HiFi.reads.stat"
+            parent_stats_before = stat_path.read_text()
+            self.assertEqual(preproc_res["hifi_stats"]["Number"], 4)
+            self.assertEqual(preproc_res["hifi_stats"]["MaxLength"], 150)
+
+            # 2. Run real vendored AutoGapfillerPart3.JobManager.setup_jobs() and capture polishing_pools passed to DirectBridge!
+            det_dir = native / "02.gap_detection"
+            gap_data = det_dir / "gapData"
+            gap_data.mkdir(parents=True)
+            (gap_data / "chr1.1.left.fasta").write_text(">left\n" + chr_b1[149500:150000] + "\n")
+            (gap_data / "chr1.1.right.fasta").write_text(">right\n" + chr_b1[150100:150600] + "\n")
+            (det_dir / "gap_detection_config.json").write_text(json.dumps({
+                "genome_file": str(b3_b1),
+                "gap_data_dir": str(gap_data),
+                "gaps_by_chromosome": {
+                    "chr1": {"count": 1, "gaps": [{"id": 1, "start": 150001, "end": 150100, "gap_len": 100, "left_len": 500, "right_len": 500}]}
+                },
+            }))
+            captured_bridge_kwargs = {}
+            def fake_batch_read_plan(job_dirs, prep_dir, edge, max_len, threads, out_dir, **kw):
+                captured_bridge_kwargs.update(kw)
+                for jd in job_dirs:
+                    jpath = Path(jd["job_dir"]) if isinstance(jd, dict) else Path(jd)
+                    (jpath / "read-bridge-plan.json").write_text(json.dumps({"candidates": []}))
+
+            jm = AutoGapfillerPart3.JobManager(
+                native,
+                {"hifi": [str(raw_b1)], "thread": 2, "read_subtraction": "off", "kmer_mode": "auto", "kmer_auto_max_gb": 40.0},
+            )
+            with mock.patch.object(DirectBridge, "batch_read_plan", side_effect=fake_batch_read_plan):
+                jm.setup_jobs()
+            jobs = json.loads((native / "03.gap_filling/job_manager_config.json").read_text())["jobs"]
+            self.assertEqual(len(jobs), 1)
+            # Verify B1 polishing_pools points to FULL PARENT while discovery pools points to SUBTRACTED residual!
+            self.assertEqual(captured_bridge_kwargs["pools"], [("hifi", Path(sub_b1["output_fasta"]).resolve())])
+            self.assertEqual(captured_bridge_kwargs["polishing_pools"], [("hifi", Path(conv_b1["fasta"]).resolve())])
+
+            # 3. Execute real child DEGAP.py on the generated job_dir (with GapFiller stubbed to record stats)
+            #    verifying child inherits full-parent stats_parent and NEVER overwrites symlinked HiFi.reads.stat!
+            job_dir = Path(jobs[0]["job_dir"])
+            child_stat = job_dir / "HiFi.reads.stat"
+            self.assertTrue(child_stat.is_symlink())
+            self.assertEqual(child_stat.resolve(), stat_path.resolve())
+            probe = self.base / "probe_child_degap.py"
+            probe_out = self.base / "probe_child_out.json"
+            probe.write_text(
+                "import json, runpy, sys, types\n"
+                f"sys.path.insert(0, {str(TOOLS / 'degap_core/bin')!r})\n"
+                "for _opt in ('pysam', 'selectRawReads', 'CtgLinker', 'TelSeeker', 'TelSeekerCtg'):\n"
+                "    _m = types.ModuleType(_opt)\n"
+                "    _m.__getattr__ = lambda _n: object\n"
+                "    sys.modules.setdefault(_opt, _m)\n"
+                "gf_mod = types.ModuleType('GapFiller')\n"
+                "class FakeGF:\n"
+                "    def __init__(self, parameter, kparameters, **kw):\n"
+                f"        open({str(probe_out)!r}, 'w').write(json.dumps({{'lenmax': parameter[16], 'seedlen': parameter[17], 'pool': parameter[3]}}))\n"
+                "        sys.exit(0)\n"
+                "gf_mod.GapFiller = FakeGF\n"
+                "sys.modules['GapFiller'] = gf_mod\n"
+                "import shlex, pathlib\n"
+                f"lines = [l.strip() for l in pathlib.Path({str(job_dir / 'run.sh')!r}).read_text().replace('\\\\\\n', ' ').splitlines() if l.strip() and not l.lstrip().startswith('#')]\n"
+                "argv = shlex.split(lines[0])[1:]\n"
+                "sys.argv = argv\n"
+                "runpy.run_path(argv[0], run_name='__main__')\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run([sys.executable, "-B", str(probe)], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
+            child_info = json.loads(probe_out.read_text())
+            self.assertEqual(child_info["lenmax"], 150)
+            self.assertEqual(Path(child_info["pool"]).resolve(), Path(sub_b1["output_fasta"]).resolve())
+            self.assertEqual(stat_path.read_text(), parent_stats_before)
+
+            # 4. Verify refinement_degap_units.input_binding() attests cleanly with sealed native_inputs!
+            sealed = {
+                str(Path(sub_b1["output_fasta"])): sha256_file(Path(sub_b1["output_fasta"])),
+                str(Path(sub_b1["output_fai"])): sha256_file(Path(sub_b1["output_fai"])),
+                str(Path(sub_b1["receipt_path"])): sha256_file(Path(sub_b1["receipt_path"])),
+            }
+            request = {
+                "command": list(inv.command),
+                "session": {"native_binding": {"native_inputs": sealed}},
+            }
+            _, _, facts, _ = degap_units.input_binding(ws, native, jobs[0], request)
+            self.assertIn("shared/" + sub_b1["output_fasta"], facts)
+            self.assertIn("shared/" + sub_b1["receipt_path"], facts)
+            self.assertIn("prepared/HiFi.reads.stat", facts)
+
+
+class OverrideAndManualPathTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.lock = load_lock()
+        self.runtime = {"lock_sha256": fingerprint(self.lock)}
+        self.genome = self.base / "local.fa"
+        self.genome.write_text(">locus\nACGT" + "N" * 20 + "CGTA\n")
+        self.reads = self.base / "hifi.fa"
+        self.reads.write_text(">r1\nACGTACGT\n")
+
+    def test_b2_explicit_kmer_filter_override_precedence(self):
+        merged_off = presets.merge_overrides(presets.defaults(include_env=False), {"kmer_filter": False})
+        self.assertEqual(merged_off["kmer_mode"], "off")
+        self.assertFalse(merged_off["kmer_filter"])
+        args_off = presets.degap_args(merged_off)
+        self.assertIn("--no-kmer-filter", args_off)
+        self.assertNotIn("--kmer-mode", args_off)
+
+        # Defensive guard: even raw dict merge with kmer_filter=False emits --no-kmer-filter
+        raw_args_off = presets.degap_args({**presets.defaults(include_env=False), "kmer_filter": False})
+        self.assertIn("--no-kmer-filter", raw_args_off)
+        self.assertNotIn("--kmer-mode", raw_args_off)
+
+        merged_on = presets.merge_overrides(presets.defaults(include_env=False), {"kmer_filter": True})
+        self.assertEqual(merged_on["kmer_mode"], "on")
+        self.assertTrue(merged_on["kmer_filter"])
+        args_on = presets.degap_args(merged_on)
+        self.assertEqual(args_on[args_on.index("--kmer-mode") + 1], "on")
+
+        # make_invocation with tool_parameters={"kmer_filter": False}
+        inv = recipes.make_invocation(
+            "degap",
+            self.genome,
+            {"hifi": [str(self.reads)], "ont": []},
+            self.base / "native_b2",
+            2,
+            runtime=self.runtime,
+            lock=self.lock,
+            tool_parameters={"kmer_filter": False},
+        )
+        self.assertIn("--no-kmer-filter", inv.command)
+        self.assertNotIn("--kmer-mode", inv.command)
+        self.assertEqual(inv.recipe["extension_parameters"]["kmer_mode"], "off")
+        self.assertFalse(inv.recipe["extension_parameters"]["kmer_filter"])
+
+    def test_b3_manual_telseeker_ctg_and_manual_gapfill_force_read_subtraction_off(self):
+        import refine_run
+
+        ws = self.base / "ws_manual"
+        layout = initialize_workspace(ws, job_outputs=True, project_delivery=True)
+        batch_dir = layout.path("04_refinement/manual/batch1")
+        seeds = batch_dir / "01_inputs" / "seeds"
+        seeds.mkdir(parents=True)
+        (seeds / "endpoint.fa").write_text(">endpoint\n" + "ACGT" * 50 + "\n")
+        (seeds / "local.fa").write_text(">locus\n" + "AAAA" + "N" * 20 + "CCCC\n")
+        prepared_tel = {"origin_fasta_sha256": "0" * 64, "sources": {}, "files": {"endpoint.fa": sha256_file(seeds / "endpoint.fa")}}
+        prepared_gap = {"origin_fasta_sha256": "0" * 64, "sources": {}, "files": {"local.fa": sha256_file(seeds / "local.fa")}}
+        groups = {"hifi": [str(self.reads)], "ont": []}
+        reads_binding = {"hifi": [{"path": str(self.reads), "sha256": sha256_file(self.reads)}], "ont": []}
+
+        captured_cmds = []
+
+        def fake_run_child(command, *, environment, cwd, output, rusage_out):
+            captured_cmds.append(list(command))
+            return 1  # stop right after recording command & invocation.json
+
+        with mock.patch.dict(os.environ, {"CGAT_DEGAP_READ_SUBTRACTION": "auto"}), \
+                mock.patch.object(refine_run, "run_child_group", side_effect=fake_run_child), \
+                mock.patch.object(refine_run, "verify_directory_links"):
+            # 1. Manual telseeker_ctg with global CGAT_DEGAP_READ_SUBTRACTION=auto + explicit kmer_filter=False
+            tel_locus = {"id": "tel-1", "kind": "tel_right", "motif": "TTTAGGG"}
+            tel_row, _ = refine_run.run_tool(
+                layout, batch_dir, tel_locus, "degap", seeds, prepared_tel, groups,
+                reads_binding, {}, 2, self.lock, self.runtime,
+                tool_override={"kmer_filter": False},
+            )
+            self.assertEqual(tel_row["status"], "failed")
+            tel_cmd = captured_cmds[-1]
+            self.assertEqual(tel_cmd[tel_cmd.index("--mode") + 1], "telseeker_ctg")
+            self.assertEqual(tel_cmd[tel_cmd.index("--read-subtraction") + 1], "off")
+            self.assertIn("--no-kmer-filter", tel_cmd)
+            self.assertNotIn("--kmer-mode", tel_cmd)
+
+            # 2. Manual local-window gap-fill with global CGAT_DEGAP_READ_SUBTRACTION=auto + explicit kmer_filter=False
+            gap_locus = {"id": "gap-1", "kind": "gap"}
+            with mock.patch.object(refine_run, "capture", side_effect=RuntimeError("stop-after-launch")):
+                with self.assertRaisesRegex(RuntimeError, "stop-after-launch"):
+                    refine_run.run_tool(
+                        layout, batch_dir, gap_locus, "degap", seeds, prepared_gap, groups,
+                        reads_binding, {}, 2, self.lock, self.runtime,
+                        tool_override={"kmer_filter": False},
+                    )
+            gap_cmd = captured_cmds[-1]
+            self.assertEqual(gap_cmd[gap_cmd.index("--read-subtraction") + 1], "off")
+            self.assertIn("--no-kmer-filter", gap_cmd)
+            self.assertNotIn("--kmer-mode", gap_cmd)
+
+            # Verify invocation.json for both attempts agrees with command
+            for locus_id in ("tel-1", "gap-1"):
+                inv_files = list((batch_dir / "02_jobs" / locus_id / "degap").glob("*/invocation.json"))
+                self.assertEqual(len(inv_files), 1)
+                inv_doc = json.loads(inv_files[0].read_text())
+                self.assertEqual(inv_doc["preset"]["read_subtraction"], "off")
+                self.assertEqual(inv_doc["preset"]["kmer_mode"], "off")
+                self.assertFalse(inv_doc["preset"]["kmer_filter"])
+                self.assertEqual(inv_doc["recipe"]["extension_parameters"]["read_subtraction"], "off")
+                self.assertEqual(inv_doc["recipe"]["extension_parameters"]["kmer_mode"], "off")
 
 
 class SinglePartIndexSizingTests(unittest.TestCase):

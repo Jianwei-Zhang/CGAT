@@ -747,8 +747,30 @@ prepared_dir = Path(out).absolute() / 'processed_reads'
 for kind in platforms:
     label = 'HiFi' if kind == 'hifi' else 'ONT'
     parent = parents[kind]
-    stats_parent = external.get(kind, {}).get('parent_fasta', parent)
     stat = Path(out)/(label+'.reads.stat')
+    stats_parent = external.get(kind, {}).get('parent_fasta', parent)
+    if kind not in external and stat.is_symlink():
+        # AutoGapfiller child gap workers link shared 01.reads_preprocessor/*.reads.stat
+        # without re-passing --prepared-*; inherit verified pre-subtracted parent_fasta
+        # from the sibling preprocessing_config.json so child workers never re-profile a subset.
+        parent_cfg_path = stat.resolve().parent / 'preprocessing_config.json'
+        if parent_cfg_path.is_file():
+            try:
+                import json as _json
+                _pcfg = _json.loads(parent_cfg_path.read_text())
+            except (OSError, ValueError):
+                _pcfg = {}
+            _pext = ((_pcfg.get('input_contract') or {}).get('external') or {}).get(kind) or {}
+            _pstats = (_pcfg.get('stats_sources') or {}).get(kind) or {}
+            _recorded_pool = _pcfg.get(kind + '_fasta') or _pext.get('path')
+            inherited = _pext.get('parent_fasta') or _pstats.get('path')
+            if (
+                inherited
+                and _recorded_pool
+                and Path(inherited).is_file()
+                and Path(parent).resolve() == Path(_recorded_pool).resolve()
+            ):
+                stats_parent = str(Path(inherited).resolve())
     stats_index_dir = (
         prepared_dir
         if Path(stats_parent).absolute().parent == prepared_dir and not prepared_dir.is_symlink()
@@ -757,6 +779,11 @@ for kind in platforms:
     expected_stats = fasta_stats(stats_parent, directory=stats_index_dir)
     loaded_stats = read_stats_file(stat) if stat.is_file() and stat.stat().st_size else None
     if not stats_match_parent(loaded_stats, expected_stats):
+        if stat.is_symlink():
+            raise ValueError(
+                f"Linked {label}.reads.stat mismatches parent library {stats_parent}; "
+                "refusing to overwrite shared preprocessor statistics"
+            )
         generate_stats_with_seqkit(stats_parent, stat)
         loaded_stats = read_stats_file(stat)
         if not stats_match_parent(loaded_stats, expected_stats):

@@ -100,6 +100,23 @@ def apply_env_overrides(values):
     return result
 
 
+def merge_overrides(base, override):
+    """Merge explicit caller/tool overrides over base DEGAP presets.
+
+    Explicit ``kmer_filter`` overrides without an accompanying ``kmer_mode``
+    take precedence over ``kmer_mode`` (deriving ``"on"`` / ``"off"``).
+    """
+    merged = dict(base)
+    if not override:
+        return merged
+    merged.update(override)
+    if 'kmer_filter' in override and 'kmer_mode' not in override:
+        merged['kmer_mode'] = 'on' if override['kmer_filter'] else 'off'
+    elif 'kmer_mode' in override and 'kmer_filter' not in override:
+        merged['kmer_filter'] = override['kmer_mode'] != 'off'
+    return merged
+
+
 def _merge(base, override):
     merged = {**base, **override}
     if 'kmer_filter' in override and 'kmer_mode' not in override and override['kmer_filter'] is False:
@@ -162,6 +179,8 @@ def sync_workspace(root):
 def needs_degap_parts(values, pool_path=None) -> bool:
     """Return True only when physical 100k-record shards are genuinely needed."""
     mode = values.get('kmer_mode')
+    if values.get('kmer_filter') is False and mode != 'on':
+        return False
     if mode == 'off' or (mode is None and values.get('kmer_filter') is False):
         return False
     if mode == 'auto':
@@ -180,7 +199,9 @@ def degap_args(values, *, read_subtraction_override: str | None = None):
     for name, flag in LIMITS.items():
         args.extend((flag, str(values[name])))
     mode = values.get('kmer_mode')
-    if mode in KMER_MODES:
+    if values.get('kmer_filter') is False and mode != 'on':
+        args.append('--no-kmer-filter')
+    elif mode in KMER_MODES:
         if mode == 'off':
             args.append('--no-kmer-filter')
         else:

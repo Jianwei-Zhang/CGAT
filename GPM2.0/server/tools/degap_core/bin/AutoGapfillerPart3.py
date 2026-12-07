@@ -105,12 +105,33 @@ class JobManager:
         if self.job_dirs and self._has_prepared_reads:
             from DirectBridge import batch_read_plan
             pool_options = {}
+            preproc_cfg = {}
+            preproc_cfg_path = self.preprocessing_dir / 'preprocessing_config.json'
+            if preproc_cfg_path.is_file():
+                try:
+                    preproc_cfg = json.loads(preproc_cfg_path.read_text())
+                except (OSError, ValueError):
+                    preproc_cfg = {}
+            ext_contract = (preproc_cfg.get('input_contract') or {}).get('external') or {}
             if self.degap_params.get('read_subtraction') == 'auto':
                 from ReadStore import working_fasta
                 parents = [(p,self.preprocessing_dir/'processed_reads'/(p+'_reads.fa')) for p in ('hifi','ont')]
                 parents = [(p,path) for p,path in parents if path.is_file()]
                 pool_options = dict(pools=[(p, working_fasta(self.preprocessing_dir,p)) for p,_ in parents],
                                     polishing_pools=parents)
+            elif any(isinstance(ext_contract.get(p), dict) and ext_contract[p].get('parent_fasta') for p in ('hifi', 'ont')):
+                # CGAT pre-subtracted external manifest: discovery runs on the linked residual
+                # pool while polishing retains the verified full parent FASTA.
+                active_pools, polish_pools = [], []
+                for p in ('hifi', 'ont'):
+                    linked = self.preprocessing_dir / 'processed_reads' / f'{p}_reads.fa'
+                    if not (linked.is_file() and linked.stat().st_size > 0):
+                        continue
+                    active_pools.append((p, linked.resolve()))
+                    parent_raw = (ext_contract.get(p) or {}).get('parent_fasta')
+                    polish_pools.append((p, Path(parent_raw).resolve() if parent_raw else linked.resolve()))
+                if active_pools:
+                    pool_options = dict(pools=active_pools, polishing_pools=polish_pools)
             batch_read_plan(
                 self.job_dirs, self.preprocessing_dir, self.degap_params.get('edge', 500),
                 self.degap_params.get('MaximumExtensionLength'), setup_threads, self.output_dir,

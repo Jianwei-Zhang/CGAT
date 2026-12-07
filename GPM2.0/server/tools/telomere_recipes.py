@@ -18,10 +18,10 @@ import subprocess
 import sys
 import uuid
 from project_minimap import project_policy, mapping_flags
-from refinement_presets import effective as effective_degap
+from refinement_presets import effective as effective_degap, needs_degap_parts
 from refinement_read_subtraction import prepare_read_subtraction_for_conversions
-from refinement_reads import shared_cache
-from refinement_recipes import prepare_native_reads
+from refinement_reads import prepare_degap_parts, shared_cache
+from refinement_recipes import _conversion_flight, prepare_native_reads
 from refinement_tools import fingerprint
 from run_orchestration import sha256_file
 from telomere_alignment_cache import (
@@ -488,6 +488,13 @@ def execute(
 
         degap_params = effective_degap(layout.root)
         sub_mode = degap_params.get("read_subtraction", "off")
+        if sub_mode != "auto" and prepared.get("conversions"):
+            cache_root = shared_cache(layout)
+            for kind, conversion in prepared["conversions"].items():
+                fasta_path = Path(conversion["fasta"])
+                if needs_degap_parts(degap_params, fasta_path):
+                    with _conversion_flight(cache_root, groups[kind]):
+                        conversion["parts"] = str(prepare_degap_parts(conversion))
         if sub_mode in ("shadow", "auto") and prepared.get("conversions"):
             read_subtraction = prepare_read_subtraction_for_conversions(
                 prepared["conversions"],

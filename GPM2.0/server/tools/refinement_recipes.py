@@ -23,11 +23,11 @@ import tempfile
 try:
     from project_minimap import project_policy
     from refinement_tools import TOOLS, ToolError, load_lock, source_location, validate_runtime, fingerprint
-    from refinement_presets import defaults as default_degap, degap_args, needs_degap_parts
+    from refinement_presets import defaults as default_degap, degap_args, merge_overrides, needs_degap_parts
 except ModuleNotFoundError:
     from .project_minimap import project_policy
     from .refinement_tools import TOOLS, ToolError, load_lock, source_location, validate_runtime, fingerprint
-    from .refinement_presets import defaults as default_degap, degap_args, needs_degap_parts
+    from .refinement_presets import defaults as default_degap, degap_args, merge_overrides, needs_degap_parts
 
 
 @dataclass(frozen=True)
@@ -221,7 +221,7 @@ def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir:
                     *, prefix: Path | None = None, runtime: dict | None = None, lock=None, jobs_dir: Path | None = None,
                     shared_degap=None, bridge_pool=None, project_root: Path | None = None, degap_parameters: dict | None = None,
                     tool_parameters: dict | None = None, include_degap_parts: bool | None = None,
-                    read_subtraction: dict | None = None) -> Invocation:
+                    read_subtraction: dict | None = None, read_subtraction_override: str | None = None) -> Invocation:
     if "CGAT_RESOURCE_BROKER" in os.environ:
         raise ToolError("native invocation requires the attempt lease owner")
     prefix = Path(prefix or sys.prefix).resolve()
@@ -286,9 +286,10 @@ def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir:
             native_safe_path(Path(bridge_pool['path']))
             command.extend(('--bridge-contigs', bridge_pool['path']))
             recipe['bridge_pool_sha256'] = bridge_pool['sha256']
-        effective_degap = dict(default_degap() if degap_parameters is None else degap_parameters)
-        if overrides:
-            effective_degap.update(overrides)
+        base_degap = dict(default_degap() if degap_parameters is None else degap_parameters)
+        effective_degap = merge_overrides(base_degap, overrides)
+        if read_subtraction_override is not None:
+            effective_degap["read_subtraction"] = read_subtraction_override
         recipe["extension_parameters"] = effective_degap
         if read_subtraction:
             recipe["read_subtraction"] = {
@@ -304,7 +305,7 @@ def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir:
             }
             command.extend(degap_args(effective_degap, read_subtraction_override="off"))
         else:
-            command.extend(degap_args(effective_degap))
+            command.extend(degap_args(effective_degap, read_subtraction_override=read_subtraction_override))
         if effective_degap.get("kmer_size") is not None:
             command.extend(("--kmer_size", str(effective_degap["kmer_size"])))
         if effective_degap.get("kmer_num") is not None:

@@ -21,17 +21,19 @@ import sys
 if __package__:
     from . import lgz_step3 as q3
     from .project_minimap import project_policy
-    from .refinement_presets import defaults, degap_args, effective as effective_degap
+    from .refinement_presets import defaults, degap_args, effective as effective_degap, needs_degap_parts
     from .refinement_read_subtraction import prepare_read_subtraction_for_conversions
-    from .refinement_recipes import native_safe_path, prepare_native_reads, worker_limit
+    from .refinement_reads import prepare_degap_parts
+    from .refinement_recipes import _conversion_flight, native_safe_path, prepare_native_reads, worker_limit
     from .refinement_tools import fingerprint
     from .workspace_layout import WorkspaceLayout
 else:
     import lgz_step3 as q3
     from project_minimap import project_policy
-    from refinement_presets import defaults, degap_args, effective as effective_degap
+    from refinement_presets import defaults, degap_args, effective as effective_degap, needs_degap_parts
     from refinement_read_subtraction import prepare_read_subtraction_for_conversions
-    from refinement_recipes import native_safe_path, prepare_native_reads, worker_limit
+    from refinement_reads import prepare_degap_parts
+    from refinement_recipes import _conversion_flight, native_safe_path, prepare_native_reads, worker_limit
     from refinement_tools import fingerprint
     from workspace_layout import WorkspaceLayout
 
@@ -243,13 +245,20 @@ def invocation(run, out, genome, motif, prepared, target_count, threads, work, r
         if sub:
             fasta = Path(sub['output_fasta'])
             manifest = Path(sub['receipt_path'])
+            parts_dir = conversion.get('parts') if sub['mode'] != 'auto' else None
         else:
             fasta = Path(conversion['fasta'])
             manifest = Path(conversion.get('manifest') or (fasta.parent / 'conversion.json'))
-        for path in (*raw, fasta, manifest):
+            parts_dir = conversion.get('parts')
+        want_parts = bool(parts_dir) and needs_degap_parts(params, fasta if fasta.is_file() else None)
+        items = [('fasta', fasta), ('manifest', manifest)]
+        if want_parts:
+            items.insert(1, ('parts', Path(parts_dir)))
+        for path in (*raw, *(p for _, p in items)):
             native_safe_path(Path(path))
-        command.extend(['--' + kind, *raw, f'--prepared-{kind}-fasta', str(fasta),
-                        f'--prepared-{kind}-manifest', str(manifest)])
+        command.extend(['--' + kind, *raw])
+        for key, path in items:
+            command.extend([f'--prepared-{kind}-{key}', str(path)])
     recipe = {**policy, 'workers': workers, 'threads_per_worker': per_worker, 'degap_presets': params}
     if read_subtraction:
         recipe['read_subtraction'] = {
@@ -315,6 +324,12 @@ def evaluate_locked(run, out, scratch, reads, *, threads=8, work=None, remove=1)
         prepared = prepare_native_reads('degap', reads, cache, shared_degap=True, include_degap_parts=False)
         params = effective_degap(run)
         sub_mode = params.get('read_subtraction', 'off')
+        if sub_mode != 'auto' and prepared.get('conversions'):
+            for kind, conversion in prepared['conversions'].items():
+                fasta_path = Path(conversion['fasta'])
+                if needs_degap_parts(params, fasta_path):
+                    with _conversion_flight(cache, prepared['prepared'][kind]):
+                        conversion['parts'] = str(prepare_degap_parts(conversion))
         read_subtraction = (
             prepare_read_subtraction_for_conversions(
                 prepared['conversions'],

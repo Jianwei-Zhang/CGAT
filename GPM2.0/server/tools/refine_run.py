@@ -20,7 +20,7 @@ from post_lgz_refinement import run_child_group
 from refinement_degap import verify_engine
 from refinement_native_checkpoint import capture, fasta_facts
 from refinement_path import PathError
-from refinement_presets import degap_args, effective as degap_preset
+from refinement_presets import degap_args, effective as degap_preset, merge_overrides
 from refinement_recipes import make_invocation, materialize_native_driver, prepare_native_reads, select_reads
 from refinement_tools import ToolError, fingerprint, load_lock, validate_runtime, verify_directory_links
 from run_resources import execution_threads, prepared_resources
@@ -195,7 +195,10 @@ def run_tool(layout, batch_dir, locus, tool, seeds, prepared, groups, reads_bind
     identities = {**safe_input_paths(layout, seeds, prepared), **read_ids}
     definition = lock["tools"][tool]
     override_params = dict(tool_override) if isinstance(tool_override, dict) else {}
-    profile = {**degap_preset(layout.root), **override_params} if tool == "degap" else None
+    profile = merge_overrides(degap_preset(layout.root), override_params) if tool == "degap" else None
+    if profile is not None:
+        # Manual refinement operates on a local locus/endpoint seed, never a whole-genome baseline.
+        profile["read_subtraction"] = "off"
     converted = prepare_native_reads(tool, groups, batch_dir / "01_inputs" / "reads_cache")
     prepared_reads = [path for paths in converted["prepared"].values() for path in paths]
     for value in prepared_reads:
@@ -204,13 +207,15 @@ def run_tool(layout, batch_dir, locus, tool, seeds, prepared, groups, reads_bind
     if locus["kind"] != "gap":
         # Reuse the same validated environment and read selection as DEGAP Gap.
         invocation = make_invocation(tool, seeds / "endpoint.fa", converted["prepared"], native, threads,
-                                     runtime=runtime, lock=lock, project_root=layout.root, jobs_dir=attempt, degap_parameters=profile)
+                                     runtime=runtime, lock=lock, project_root=layout.root, jobs_dir=attempt,
+                                     degap_parameters=profile, read_subtraction_override="off")
         entry = Path(__file__).with_name("degap_core") / "bin" / "DEGAP.py"
         if entry.is_symlink() or not entry.is_file():
             raise PathError("pinned TelSeeker entry point is missing")
         command = [invocation.command[0], "-B", str(entry), "--mode", "telseeker_ctg", "--ctg",
                    str(seeds / "endpoint.fa"), "L" if locus["kind"] == "tel_left" else "R",
-                   "--motif", locus["motif"], "--out", str(native), "--thread", str(threads), *degap_args(profile)]
+                   "--motif", locus["motif"], "--out", str(native), "--thread", str(threads),
+                   *degap_args(profile, read_subtraction_override="off")]
         if profile.get("kmer_size") is not None:
             command.extend(("--kmer_size", str(profile["kmer_size"])))
         if profile.get("kmer_num") is not None:
@@ -230,8 +235,9 @@ def run_tool(layout, batch_dir, locus, tool, seeds, prepared, groups, reads_bind
         cwd = attempt
     else:
         invocation = make_invocation(tool, seeds / "local.fa", converted["prepared"], native, threads,
-                                     runtime=runtime, lock=lock, project_root=layout.root, jobs_dir=attempt, degap_parameters=profile,
-                                     tool_parameters=override_params or None)
+                                     runtime=runtime, lock=lock, project_root=layout.root, jobs_dir=attempt,
+                                     degap_parameters=profile, tool_parameters=override_params or None,
+                                     read_subtraction_override=("off" if tool == "degap" else None))
         command, cwd = invocation.command, invocation.cwd
         driver = materialize_native_driver(invocation)
     cwd.mkdir(parents=True, exist_ok=True)
