@@ -1515,9 +1515,46 @@ def check_step1_lineage(chrom, before, after, edits):
         fail('INVALID_REPAIR_AUTHORITY', 'Step1 lineage ends late')
 
 
+def validate_reference_locality(root, cps, prepare, lengths, refs, frozen, artifact, require):
+    """A declared locality must be one bound, canonical snapshot shared by Step1-3.
+
+    Missing or tampered snapshots are integrity errors (never a silent v1
+    fallback). ``CGAT_STRICT_VERIFY=1`` recomputes it from the bound PAFs.
+    """
+    import os
+    from ..donor_assignment_policy import locality_snapshot
+    from ..reference_locality import LocalityError, ReferenceLocality, workspace_locality
+
+    payloads = {stage: artifact(stage, locality_snapshot(stage)).read_bytes() for stage in ("step1", "step2", "step3")}
+    require(len(set(payloads.values())) == 1, "stage reference locality snapshots differ")
+    try:
+        locality = ReferenceLocality.from_bytes(payloads["step1"])
+    except (ValueError, LocalityError):
+        require(False, "invalid reference locality snapshot")
+    require(list(locality.axes) == sorted(refs), "reference locality axes differ from the recipe")
+    require({key: c["length"] for key, c in locality.profiles.items()} == dict(lengths),
+            "reference locality sources differ from the frozen donor sources")
+    bound = {workspace_join(root, r["path"]): r["sha256"] for r in prepare["inputs"]}
+    for ds, info in locality.document["datasets"].items():
+        require(info.get("paf_sha256") == bound.get(workspace_join(root, f"runs/{ds}_vs_ref/result.paf")),
+                "reference locality is not bound to the prepared PAF: " + ds)
+    if os.environ.get("CGAT_STRICT_VERIFY") == "1":
+        cuts = {(r["source"]["dataset"], r["source"]["contig"]): [tuple(e) for e in r["forbidden_edges"]]
+                for r in frozen["sources"] if r.get("forbidden_edges")}
+        try:
+            recomputed = workspace_locality(root, lengths, sorted(refs), prepare["inputs"], cuts=cuts)
+        except Exception as exc:  # any drift in bound inputs is an integrity error
+            require(False, f"reference locality cannot be recomputed: {exc}")
+        require(recomputed.payload == locality.payload, "reference locality differs from its bound inputs")
+    return locality
+
+
 def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, evidence, q_records):
     """Replay new repair authority only when the producer declared it."""
-    from ..donor_assignment_policy import AssignmentPolicy, LocusEvidence, SNAPSHOT, assess_donor, snapshot
+    from ..donor_assignment_policy import (
+        AssignmentPolicy, LocusAssignmentPolicy, LocusEvidence, SNAPSHOT, SCOPE_POLICY, assess_donor, assess_donor_v2,
+        locality_snapshot, policy_class, snapshot,
+    )
     from ..structural_support import DOVETAIL, verify_dovetail, forward_slice, paf_fields
     from ..stage_io import load_q_paths, slice_path, slice_segment, q_rows_for_paths, json_hash
     from ..repair_structural import guideless_inputs, matrix_pairs, rival_placements, rival_pair_index
@@ -1560,7 +1597,16 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
         return p
 
     lengths = {(r["source"]["dataset"], r["source"]["contig"]): r["length"] for r in frozen["sources"]}
-    policy = AssignmentPolicy(snapshot(tables["metadata/chr_assignments.tsv"], lengths, refs))
+    cls = policy_class(binding)
+    pins = prepare.get("locality_policy") or {}
+    locality_active = cls is LocusAssignmentPolicy or pins.get("donor_scope_policy") == SCOPE_POLICY
+    locality = None
+    if locality_active:
+        locality = validate_reference_locality(root, cps, prepare, lengths, refs, frozen, artifact, require)
+    doc = snapshot(tables["metadata/chr_assignments.tsv"], lengths, refs)
+    policy = cls(doc, lambda: locality) if cls is LocusAssignmentPolicy else cls(doc)
+    if locality_active:
+        policy.locality_loader = lambda: locality
     require(
         binding is None or binding == {**policy.binding, "axes": sorted(refs)},
         "assignment snapshot differs from prepare",
@@ -1571,6 +1617,7 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
     )
     locus = LocusEvidence(root, sources, prepare["inputs"])
     locus.reference = refs
+    locus.receipt_v2 = cls is LocusAssignmentPolicy
     from ..stage_io import gap_objects, suppression_digest, STAGE0_BEFORE_MUMMER, stable_id
     from ..stage_replay import Stage0Cuts, boundary_after_edits, replay_round_records
 
@@ -1648,6 +1695,17 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
             == json_hash([prepare["inputs"], prepare.get("repair_matrix_manifest_sha256")]),
             "stage assignment authority differs",
         )
+        if locality_active:
+            declared_locality = cps[stage]["fingerprint_payload"].get("reference_locality") or {}
+            require(
+                declared_locality.get("donor_policy") == policy.name
+                and declared_locality.get("kernel") == locality.document["kernel"]
+                and declared_locality.get("donor_scope") in ("global", SCOPE_POLICY),
+                "stage reference locality identity differs",
+            )
+        else:
+            require("reference_locality" not in cps[stage]["fingerprint_payload"],
+                    "undeclared reference locality authority")
         audit = json.loads(artifact(stage, f"grt/evidence/{stage}/assignment_decisions.json").read_bytes())
         accepted = {}
         for row in audit:
@@ -1663,6 +1721,19 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
                 and all(c[k] == v for k, v in policy.binding.items()),
                 "assignment audit identity mismatch",
             )
+            local = None
+            if cls is LocusAssignmentPolicy:
+                local, interval, deferred = policy.locality_decision(row, role, chrom)
+                if c["status"] == "deferred":
+                    require(deferred and c["locality"] == dict(local.doc(), interval=None)
+                            and row["outcome"] != "accepted" and c["tier"] == 1 and c["reason"] == local.reason,
+                            "invalid deferred donor locality decision")
+                    continue
+                if deferred:
+                    local = locality.authorize_donor_interval(
+                        row["source_dataset"], row["source_contig"], interval[0], interval[1], chrom, role)
+                require(c.get("locality") == dict(local.doc(), interval=list(interval) if interval else None),
+                        "recorded donor locality decision differs from frozen locality")
             if row.get("assignment_anchor_proof"):
                 bound = row["assignment_anchor_proof"]
                 kind = bound["schema"]
@@ -1717,7 +1788,8 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
                     proof and candidate["assignment_anchor_proof"] == bound,
                     "invalid or relocated donor anchor proof",
                 )
-            decision = assess_donor(profile, target_chr=chrom, role=role, anchor_proof=proof)
+            decision = (assess_donor_v2(profile, local, target_chr=chrom, role=role, anchor_proof=proof)
+                        if local is not None else assess_donor(profile, target_chr=chrom, role=role, anchor_proof=proof))
             require(
                 decision.status == c["status"]
                 and decision.tier == c["tier"]

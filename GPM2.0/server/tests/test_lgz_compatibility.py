@@ -29,7 +29,9 @@ LGZ_CORE_ONLY = {
     "q0_breakpoints",
     "q0_dataset_backbone",
     "q0_pair_store",
+    "reference_locality",
     "reference_rows",
+    "source_store",
 }
 sys.path.insert(0, str(TOOLS))
 

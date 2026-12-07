@@ -61,12 +61,36 @@ replacements = {
     "export GPM_FAST_ALIGNMENT_ENGINE=": "minimap2",
     "export GPM_FAST_MINIMAP_PRESET=": shlex.quote(minimap_preset),
 }
+
+
+def pinned_chr_assignment_policy():
+    """The project's frozen chr_assignment_policy; an added dataset never changes it."""
+    path = metadata_dir / "prepare_options.tsv"
+    if not path.is_file():
+        return None
+    with path.open(newline="", encoding="utf-8") as handle:
+        values = [row.get("value") for row in csv.DictReader(handle, delimiter="\t")
+                  if row.get("key") == "chr_assignment_policy"]
+    if not values:
+        return None
+    if len(values) != 1 or values[0] not in ("v1", "v2"):
+        fail(f"invalid pinned chr_assignment_policy: {values}")
+    return values[0]
+
+
+assignment_policy = pinned_chr_assignment_policy()
 updated_lines = []
 for line in text.splitlines():
     for prefix, value in replacements.items():
         if line.startswith(prefix):
             line = prefix + value
             break
+    else:
+        # Re-assign every dataset with the pinned policy explicitly (legacy
+        # unpinned projects keep their script byte-for-byte).
+        if (assignment_policy is not None and "assign_chr_groups.py" in line and line.startswith("python3 ")
+                and "--policy" not in line):
+            line = f"{line} --policy {assignment_policy}"
     updated_lines.append(line)
 assign_script.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
 

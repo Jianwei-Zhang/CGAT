@@ -53,6 +53,7 @@ SINGLE_OPTIONS = {"--from-stage", *TEL_OPTIONS, "--backbone",
     "--cen-min-identity", "--reads", "--reads-type", "--reads-qc", "--grt-qc-memory-gb",
     "--grt-kmer-size", "--max-fill", "--self-m", "--self-n",
     "--grt-execution-profile", "--grt-step1-mummer-scope", "--grt-step2-mummer-scope",
+    "--chr-assignment-policy", "--donor-policy", "--donor-scope",
 }
 PATH_OPTIONS = {"--backbone", "--ref", "--ds", "--reads", "--cen"} | TYPED_READ_OPTIONS
 LGZ_PATH_OPTIONS = PATH_OPTIONS - TYPED_READ_OPTIONS
@@ -93,7 +94,10 @@ def parse_options(argv: list[str], cwd: Path) -> dict[str, list[list[str]]]:
                 raise RunnerError(str(exc)) from exc
         allowed = {"--reads-type": {"hifi", "ont"}, "--grt-execution-profile": {"baseline", "optimized"},
                    "--grt-step1-mummer-scope": {"full", "gap-screen"},
-                   "--grt-step2-mummer-scope": {"full", "gap-screen"}}
+                   "--grt-step2-mummer-scope": {"full", "gap-screen"},
+                   "--chr-assignment-policy": {"v1", "v2"},
+                   "--donor-policy": {"v1", "v2", "donor_assignment_policy_v1", "donor_locus_policy_v2"},
+                   "--donor-scope": {"pool", "global", "safe_donor_pool_v2"}}
         if key in allowed and values[0] not in allowed[key]:
             raise RunnerError(f"Invalid {key}: {values[0]}")
         if key in TYPED_READ_OPTIONS:

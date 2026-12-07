@@ -34,7 +34,7 @@ from typing import Callable, Iterable
 
 
 try:
-    from lgz_core.donor_assignment_policy import AssignmentPolicy, snapshot
+    from lgz_core.donor_assignment_policy import AssignmentPolicy, snapshot, locality_pins, prepare_binding
     from lgz_core.common import *
     from lgz_core.q0_freeze_workers import scheduling
     from lgz_core.q0_sources import Q0EvidenceError, SourceKey
@@ -42,7 +42,7 @@ try:
     from lgz_core.q0_publication import (PACKAGE_SCHEMA_VERSION, publication_identity, source_occupancy,
         LEGACY_FREEZE, review, source_profile, unoccupied, stage_selection, freeze_manifest, validate_prepared_q0)
 except ModuleNotFoundError:  # Imported as server.tools.grt_prepare_inputs.
-    from .lgz_core.donor_assignment_policy import AssignmentPolicy, snapshot
+    from .lgz_core.donor_assignment_policy import AssignmentPolicy, snapshot, locality_pins, prepare_binding
     from .lgz_core.common import *
     from .lgz_core.q0_freeze_workers import scheduling
     from .lgz_core.q0_sources import Q0EvidenceError, SourceKey
@@ -884,6 +884,7 @@ def _prepare(args: argparse.Namespace, workers) -> None:
         fail("reference.tsv must contain exactly one row")
     reference = reference_rows[0]
     options = read_key_values(metadata_dir / "prepare_options.tsv")
+    pins = locality_pins(options)
     assignments = read_tsv(
         metadata_dir / "chr_assignments.tsv",
         CHR_ASSIGNMENT_FIELDS,
@@ -999,6 +1000,10 @@ def _prepare(args: argparse.Namespace, workers) -> None:
         *[workspace_join(server_dir, relpath) for relpath in locator_fasta_cache],
         *paf_paths.values(),
         *[p.parent/"command.sh" for p in paf_paths.values() if (p.parent/"command.sh").is_file()],
+        # Locality-pinned recipes also bind the production wrapper receipt.
+        *([p.parent/"result.alignment.json" for p in paf_paths.values() if (p.parent/"result.alignment.json").is_file()]
+          if pins.get("donor_policy") == "donor_locus_policy_v2" or pins.get("donor_scope_policy") == "safe_donor_pool_v2"
+          else []),
         *[path.parent / "tool_version.txt" for path in paf_paths.values()],
         *reads,
     ]
@@ -1030,7 +1035,9 @@ def _prepare(args: argparse.Namespace, workers) -> None:
         "repair_matrix_manifest_sha256": sha256_file(metadata_dir / "grt_q0_evidence.json")
         if (metadata_dir / "grt_q0_evidence.json").is_file()
         else None,
-        "assignment_policy": {**assignment_policy.binding, "axes": sorted(reference_lengths)},
+        "assignment_policy": prepare_binding(assignment_policy, sorted(reference_lengths), pins),
+        # Absent for every legacy/unpinned recipe, so their payload is byte-identical.
+        **({"locality_policy": pins} if pins else {}),
         "breakpoint_certificate": certificate,
         "q0_strategy": "dataset_backbone",
         "workflow": WORKFLOW,

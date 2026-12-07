@@ -229,3 +229,15 @@ class ServerRunTests(unittest.TestCase):
             )
             self.assertEqual(parsed["--hifi"], [[str(alias_hifi)]])
             self.assertEqual(parsed["--ont"], [[str(alias_ont)]])
+
+    def test_locality_and_donor_policy_options_are_validated_and_forwarded(self):
+        for flag, valid, invalid in (
+            ("--chr-assignment-policy", ("v1", "v2"), ("v3", "auto")),
+            ("--donor-policy", ("v1", "v2", "donor_assignment_policy_v1", "donor_locus_policy_v2"), ("v3", "strict")),
+            ("--donor-scope", ("pool", "global", "safe_donor_pool_v2"), ("local", "per-chr")),
+        ):
+            for value in valid:
+                self.assertEqual(server_run.parse_options([flag, value], Path.cwd()), {flag: [[value]]})
+            for value in invalid:
+                with self.assertRaises(server_run.RunnerError):
+                    server_run.parse_options([flag, value], Path.cwd())

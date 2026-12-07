@@ -44,6 +44,9 @@ LGZ_QC_MEMORY_GB="80"
 LGZ_KMER_SIZE="21"
 LGZ_REFILL_MAX_LENGTH="1000000"
 LGZ_EXECUTION_PROFILE="optimized"
+CHR_ASSIGNMENT_POLICY="v2"
+DONOR_POLICY="donor_locus_policy_v2"
+DONOR_SCOPE_POLICY="safe_donor_pool_v2"
 LGZ_STEP1_MUMMER_SCOPE="gap-screen"
 LGZ_STEP2_MUMMER_SCOPE="gap-screen"
 
@@ -61,6 +64,9 @@ Usage:
     [--threads|-t <thread_budget>] \
     [--archive-format tar.gz|zip] \
     [--skip-self] \
+    [--chr-assignment-policy v1|v2] \
+    [--donor-policy v1|v2] \
+    [--donor-scope pool|global] \
     [--tel <motif> <min_repeat>] \
     [--cen <centromere_repeat_fasta>] \
     [--cen-min-len <min_supported_region_bp>] \
@@ -122,6 +128,8 @@ Behavior:
   - --reads, --reads-type and --reads-qc are legacy resume options, not accepted for new preparation
   - Generates staged chromosome-partitioned run commands
   - --skip-self is allowed only when no chr group requires same-dataset candidate alignments
+  - New workspaces pin --chr-assignment-policy v2, --donor-policy v2 (donor_locus_policy_v2) and
+    --donor-scope pool (safe_donor_pool_v2); pass v1/global to pin the historical behaviour
   - Accepts plain FASTA inputs such as .fa/.fasta/.fna
   - Accepts gzip-compressed FASTA inputs such as .fa.gz/.fasta.gz/.fna.gz
   - Normalizes reference/assembly FASTA under 01_inputs/; refinement reads remain separate typed inputs
@@ -458,6 +466,9 @@ write_prepare_options_metadata() {
     printf 'archive_format\t%s\n' "$ARCHIVE_FORMAT"
     printf 'skip_self\t%s\n' "$SKIP_SELF"
     printf 'self_alignment_scope\t%s\n' "$self_alignment_scope"
+    printf 'chr_assignment_policy\t%s\n' "$CHR_ASSIGNMENT_POLICY"
+    printf 'donor_policy\t%s\n' "$DONOR_POLICY"
+    printf 'donor_scope_policy\t%s\n' "$DONOR_SCOPE_POLICY"
     printf 'cross_alignment_scope\t%s\n' "$cross_alignment_scope"
     printf 'tel_enabled\t%s\n' "$tel_enabled"
     printf 'cen_enabled\t%s\n' "$cen_enabled"
@@ -799,6 +810,23 @@ while [[ $# -gt 0 ]]; do
     --archive-format)
       [[ $# -ge 2 ]] || die "--archive-format requires tar.gz or zip"
       case "$2" in tar.gz|zip) ARCHIVE_FORMAT="$2" ;; *) die "--archive-format requires tar.gz or zip" ;; esac
+      shift 2
+      ;;
+    --chr-assignment-policy)
+      [[ $# -ge 2 ]] || die "$1 requires v1 or v2"
+      case "$2" in v1|v2) CHR_ASSIGNMENT_POLICY="$2" ;; *) die "Invalid $1 '$2'. Use v1 or v2." ;; esac
+      shift 2
+      ;;
+    --donor-policy)
+      [[ $# -ge 2 ]] || die "$1 requires v1 or v2"
+      case "$2" in v1|donor_assignment_policy_v1) DONOR_POLICY="donor_assignment_policy_v1" ;;
+        v2|donor_locus_policy_v2) DONOR_POLICY="donor_locus_policy_v2" ;; *) die "Invalid $1 '$2'. Use v1 or v2." ;; esac
+      shift 2
+      ;;
+    --donor-scope)
+      [[ $# -ge 2 ]] || die "$1 requires pool or global"
+      case "$2" in pool|safe_donor_pool_v2) DONOR_SCOPE_POLICY="safe_donor_pool_v2" ;; global) DONOR_SCOPE_POLICY="global" ;;
+        *) die "Invalid $1 '$2'. Use pool or global." ;; esac
       shift 2
       ;;
     --skip-self)

@@ -65,7 +65,7 @@ def adapter_key(args, runtime):
             "query": {"path": str(args.query.resolve()), **wa.fingerprint(args.query.resolve())}, "tool": tool}
     if getattr(args, "minimap_filter", None) is not None:
         key["minimap_filter"] = args.minimap_filter
-    key.update(screening.assignment_identity(screening.assignment_limits(getattr(args, "assignment_coverage", .60))))
+    key.update(screening.assignment_identity(screening.assignment_limits(getattr(args, "assignment_coverage", .60), getattr(args, "assignment_policy", "v1"))))
     return key
 
 

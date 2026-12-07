@@ -102,7 +102,10 @@ def source_catalog(server_dir: Path):
 
 
 def load_assignment_policy(root, frozen, stage, sources):
-    from .donor_assignment_policy import AssignmentPolicy, LocusEvidence, SNAPSHOT, snapshot
+    from .donor_assignment_policy import (
+        AssignmentPolicy, LocusAssignmentPolicy, LocusEvidence, SNAPSHOT, SCOPE_POLICY, locality_snapshot,
+        policy_class, snapshot,
+    )
     from .stage_metadata import published_stage_row
 
     recipe = read_single(workspace_join(root, "metadata/grt_recipe.tsv"))
@@ -134,7 +137,19 @@ def load_assignment_policy(root, frozen, stage, sources):
         axes = {name for name, seq in read_fasta(workspace_join(root, ref))}
     else:
         axes = binding["axes"]
-    policy = AssignmentPolicy(snapshot(rows, lengths, axes))
+    cls = policy_class(binding)
+    pins = prepare.get("locality_policy") or {}
+    scoped = pins.get("donor_scope_policy") == SCOPE_POLICY
+    loader = None
+    if cls is LocusAssignmentPolicy or scoped:
+        loader = _locality_loader(root, stage, prepare, lengths, axes, frozen, checkpoint)
+    doc = snapshot(rows, lengths, axes)
+    policy = cls(doc, loader) if cls is LocusAssignmentPolicy else cls(doc)
+    policy.locality_loader = loader
+    if scoped:
+        from .repair_mummer import donor_scope_mode
+
+        policy.scope = None if donor_scope_mode() == "global" else SCOPE_POLICY
     if binding is not None and {**policy.binding, "axes": sorted(policy.axes)} != binding:
         fail("initial recipe chromosome assignments differ from prepare")
     path = workspace_join(root, SNAPSHOT)
@@ -165,7 +180,42 @@ def load_assignment_policy(root, frozen, stage, sources):
     policy.prepare = prepare
     policy.input_identity = json_hash([prepare["inputs"], prepare.get("repair_matrix_manifest_sha256")])
     policy.locus = LocusEvidence(root, sources, prepare["inputs"])
+    policy.locus.receipt_v2 = cls is LocusAssignmentPolicy
     return policy
+
+
+def _locality_loader(root, stage, prepare, lengths, axes, frozen, checkpoint):
+    """Step1 recomputes from hash-bound PAFs; later stages read Step1's bound snapshot."""
+    from .donor_assignment_policy import locality_snapshot
+
+    def load():
+        from .reference_locality import LocalityError, ReferenceLocality, workspace_locality
+
+        if stage == "step1":
+            cuts = {(r["source"]["dataset"], r["source"]["contig"]): [tuple(e) for e in r["forbidden_edges"]]
+                    for r in frozen["sources"] if r.get("forbidden_edges")}
+            return workspace_locality(root, lengths, list(axes), prepare["inputs"], cuts=cuts)
+        logical = locality_snapshot("step1")
+        path = workspace_join(root, logical)
+        cp = checkpoint("step1")
+        expected = cp["output_hashes"].get(path.relative_to(root).as_posix(), cp["output_hashes"].get(logical))
+        if not path.is_file() or expected is None or sha256_file(path) != expected:
+            fail("missing or altered Step1 reference locality snapshot")
+        try:
+            return ReferenceLocality.from_bytes(path.read_bytes())
+        except (ValueError, LocalityError) as exc:
+            fail(f"invalid Step1 reference locality snapshot: {exc}")
+
+    return load
+
+
+def locality_identity(policy):
+    """Fingerprint section for the locality/pool; absent (None) for every v1 workspace."""
+    if policy is None or not getattr(policy, "locality_active", False):
+        return None
+    from .reference_locality import KERNEL
+
+    return {"kernel": KERNEL, "donor_policy": policy.name, "donor_scope": policy.scope or "global"}
 
 
 STEP1_BACKLINK_VERSION = 2

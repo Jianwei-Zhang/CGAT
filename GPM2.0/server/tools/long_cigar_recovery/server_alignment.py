@@ -248,10 +248,12 @@ def alignment_policy_receipt(result, runtime, requested_options, policy, output_
     transition = (ott.verify_transition(result["execution_tool_transition"])
                   if result.get("execution_tool_transition") is not None else None)
     sources = []
+    stderr_paths = []
     if ordinary is not None:
         for selection in ordinary["composition"]["identity"]["selections"]:
             source = selection["source"]
             path = Path(source["directory"]) / "native-attempt.json"
+            stderr_paths.append(Path(source["directory"]) / "native.stderr")
             try:
                 native = pr.metadata.load(path, fields={"execution"}, expected_sha256=source["receipt_sha256"])
             except pr.metadata.MetadataError as exc:
@@ -270,18 +272,38 @@ def alignment_policy_receipt(result, runtime, requested_options, policy, output_
             rows = native.get("parts", []) if native.get("kind") == pa.opa.KIND else [{"native": native}]
             for row in rows:
                 leaf = row["native"]
+                if leaf.get("stderr"):
+                    stderr_paths.append(Path(leaf["stderr"]))
+                elif leaf.get("paf"):
+                    stderr_paths.append(Path(leaf["paf"]).parent / "native.stderr")
                 sources.append({"queries": result.get("plan", {}).get("native_queries", []),
                     "part_index": row.get("part_index"), "paf_sha256": leaf["paf_sha256"],
                     "options": options(leaf["execution"]["command"])})
     reviewed_names = {r["query"] for r in result.get("native_reviews", [])}
     for review in result.get("native_reviews", []):
         native = review["native"]
+        if native.get("stderr"):
+            stderr_paths.append(Path(native["stderr"]))
+        elif native.get("paf"):
+            stderr_paths.append(Path(native["paf"]).parent / "native.stderr")
         sources.append({"queries": [review["query"]], "paf_sha256": native["paf_sha256"],
                         "role": "long_query_native_review", "options": options(native["execution"]["command"])})
     window_sources = [{"query": row["query"], "part_index": row["part_index"],
         "paf_sha256": row["sha256"], "receipt_sha256": row["receipt_sha256"],
         "policy": {k: row["identity"][k] for k in ("core_bases", "context_bases", "mid_occ", "preset", "candidate_policy")}}
         for row in result.get("parts", []) if row.get("kind") == ap.POLICY and row["query"] not in reviewed_names]
+    part_count = result.get("index_part_count")
+    part_count = part_count if type(part_count) is int and part_count > 0 else 1
+    part_indices = {int(s["part_index"]) for s in (*sources, *window_sources) if s.get("part_index") is not None}
+    if part_indices:
+        part_count = max(part_count, len(part_indices), max(part_indices) + 1)
+    for sp in stderr_paths:
+        try:
+            if sp.is_file():
+                loads = len(re.findall(r"loaded/built the index for ([0-9]+) target sequence", sp.read_text(errors="replace")))
+                part_count = max(part_count, loads)
+        except OSError:
+            continue
     if transition is not None:
         for source in sources:
             if source.get("role") == "long_query_native_review":
@@ -290,7 +312,7 @@ def alignment_policy_receipt(result, runtime, requested_options, policy, output_
             source["tool_sha256"] = transition["execution"]["sha256"]
     fallback = (ordinary or {}).get("default_continuation")
     return {"schema": 1, "status": "complete", "scope": "initial_reference_asm10",
-        "output_sha256": output_sha256, "policy": policy,
+        "output_sha256": output_sha256, "policy": policy, "index_part_count": part_count,
         "chr_assignment_min_coverage_percent": requested_options.get("assignment_coverage", 0.60) * 100,
         "requested_options": {k: v for k, v in requested_options.items() if k in ("minimap_batch", "minimap_filter")}, "ordinary_selected_filter": (ordinary or {}).get("selected_filter"),
         "ordinary_default_continuation": ({k: fallback[k] for k in
@@ -329,7 +351,10 @@ def run_reference(args,*,runtime_root=None):
     runtime = validate_runtime(runtime_root)
     mapping_options = mo.workspace_options(workspace)
     args.assignment_coverage = screening.prepared_assignment_coverage(workspace)
-    mapping_options.update(screening.assignment_identity(screening.assignment_limits(args.assignment_coverage)))
+    # A pinned chr_assignment_policy=v2 workspace screens with the v2 consumer
+    # projection; v1/unpinned workspaces keep their exact identity.
+    args.assignment_policy = screening.prepared_assignment_policy(workspace)
+    mapping_options.update(screening.assignment_identity(screening.assignment_limits(args.assignment_coverage, args.assignment_policy)))
     # Fraction changes alter scientific policy. K only affects future executions.
     args.minimap_filter = mapping_options.get("minimap_filter")
     output = run_dir/args.result
@@ -365,9 +390,13 @@ def run_reference(args,*,runtime_root=None):
                 adaptive_ordinary=runtime.get("ordinary_output_admission") == oc.POLICY,
                 native_companion_binding=runtime.get("native_companion_binding"),
                 native_state_bundle=runtime_root/"native"/nst.build.host_platform(), **mapping_options)
+            if args.assignment_policy != "v1":
+                options.assignment_policy = args.assignment_policy
             result = pa.experiment(options,prepared_workspace=workspace,admit_output=False,resume_identity=resume_identity)
             if result.get("assignment_coverage", 0.60) != args.assignment_coverage:
                 raise wa.ExperimentError("candidate assignment threshold differs from the prepared project")
+            if result.get("chr_assignment_policy", "v1") != args.assignment_policy:
+                raise wa.ExperimentError("candidate chr assignment policy differs from the prepared project")
             report["candidate_receipt_sha256"] = wa.sha256(options.out/"proactive-candidate.json")
             source,digest = publication_source(result,attempt,runtime=runtime,runtime_root=runtime_root,
                 **({"ordinary_catalog": getattr(options, "_ordinary_catalog", None)} if result.get("ordinary_adaptive") is not None else {}))

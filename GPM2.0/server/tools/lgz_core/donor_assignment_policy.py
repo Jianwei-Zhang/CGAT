@@ -9,7 +9,44 @@ from .common import canonical_json
 from .q0_sources import Q0EvidenceError
 
 POLICY = "donor_assignment_policy_v1"
+LOCUS_POLICY = "donor_locus_policy_v2"
 SNAPSHOT = "grt/evidence/step1/assignment_snapshot.json"
+LOCALITY_NAME = "reference_locality.json"
+SCOPE_POLICY = "safe_donor_pool_v2"
+PROOF_REASONS = frozenset({"unplaced_terminal_anchor_not_unique", "ambiguous_assignment_without_two_flanks"})
+PROOF_REASONS_V2 = PROOF_REASONS | {"minority_arm_without_two_flanks", "unlocalized_interval_without_proof"}
+
+
+def locality_snapshot(stage):
+    return f"grt/evidence/{stage}/{LOCALITY_NAME}"
+
+
+PIN_VALUES = {
+    "donor_policy": (POLICY, LOCUS_POLICY),
+    "donor_scope_policy": ("global", SCOPE_POLICY),
+    "chr_assignment_policy": ("v1", "v2"),
+}
+
+
+def locality_pins(options):
+    """Frozen per-workspace pins from ``prepare_options.tsv`` (empty for legacy workspaces)."""
+    pins = {}
+    for key, allowed in PIN_VALUES.items():
+        if key in options:
+            if options[key] not in allowed:
+                raise Q0EvidenceError(f"invalid pinned {key}: {options[key]!r}")
+            pins[key] = options[key]
+    return pins
+
+
+def prepare_binding(policy, axes, pins):
+    """donor_freeze binding: unchanged v1 bytes unless the recipe pins donor_locus_policy_v2."""
+    binding = {**policy.binding, "axes": list(axes)}
+    if pins.get("donor_policy") == LOCUS_POLICY:
+        from .reference_locality import KERNEL
+
+        binding.update(policy=LOCUS_POLICY, locality_kernel=KERNEL)
+    return binding
 
 
 def snapshot(rows, lengths, axes):
@@ -110,7 +147,50 @@ def assess_donor(profile, *, target_chr, role, anchor_proof=None):
     )
 
 
+def _proven(anchor_proof, kind, target_chr, terminal):
+    return (
+        isinstance(anchor_proof, AnchorProof)
+        and anchor_proof.kind == kind
+        and anchor_proof.target == target_chr
+        and len(set(anchor_proof.evidence_ids)) >= (1 if terminal else 2)
+    )
+
+
+def assess_donor_v2(profile, locality, *, target_chr, role, anchor_proof=None):
+    """Interval-local authority first; unlocalized intervals use the strict v1/proof gate.
+
+    ``locality`` is the kernel's ``IntervalDecision`` (or its ``doc()``) for
+    the ACTUAL relied-on source interval.
+    """
+    if role not in {"guide", "addition", "terminal_addition"} or profile is None:
+        raise Q0EvidenceError("missing donor profile or invalid role")
+    status, reason, localized = (
+        (locality["status"], locality["reason"], locality["localized"]) if isinstance(locality, dict)
+        else (locality.status, locality.reason, locality.localized)
+    )
+    terminal = role == "terminal_addition"
+    if status == "rejected":
+        return Decision("rejected", 5, reason)
+    if status == "allowed":
+        return Decision("allowed", 0, reason)
+    if status == "needs_proof":
+        if not terminal and _proven(anchor_proof, "two_discriminating_target_flanks_v1", target_chr, False):
+            return Decision("allowed", 1, "two_discriminating_target_flanks_v1")
+        return Decision("rejected", 1, "ambiguous_assignment_single_terminal_anchor" if terminal else reason)
+    decision = assess_donor(profile, target_chr=target_chr, role=role, anchor_proof=anchor_proof)
+    if decision.reason == "grt_promoted" and localized:
+        # A localized contig (e.g. a 50/50 chimera without frozen rows) never
+        # receives a blind free pass outside its arms.
+        kind = "terminal_unique_anchor_v1" if terminal else "two_discriminating_target_flanks_v1"
+        if _proven(anchor_proof, kind, target_chr, terminal):
+            return Decision("allowed", 2, "unlocalized_interval_with_proof")
+        return Decision("rejected", 2, "unlocalized_interval_without_proof")
+    return decision
+
+
 class AssignmentPolicy:
+    name = POLICY
+
     def __init__(self, doc):
         self.locus = None
         self.paths = None
@@ -120,6 +200,25 @@ class AssignmentPolicy:
         self.binding = {"policy": POLICY, "snapshot_sha256": self.digest}
         self.axes = frozenset(doc["axes"])
         self.profiles = {(r["dataset"], r["contig"]): r for r in doc["sources"]}
+        # Optional reference locality (donor_locus_policy_v2 and/or the
+        # chromosome-scoped donor pool). None keeps every v1 byte unchanged.
+        self.locality_loader = None
+        self._locality = None
+        self.scope = None
+
+    @property
+    def locality_active(self):
+        return self.locality_loader is not None
+
+    def locality(self):
+        if self._locality is None:
+            if self.locality_loader is None:
+                raise Q0EvidenceError("reference locality is not active for this workspace")
+            self._locality = self.locality_loader()
+        return self._locality
+
+    def assigned_targets(self):
+        return {key: frozenset(t["target"] for t in profile["targets"]) for key, profile in self.profiles.items()}
 
     def check(self, candidate, role, *, preliminary=False, proof=None):
         target = candidate["chr"]
@@ -157,6 +256,16 @@ class AssignmentPolicy:
         from .repair_structural import bound_file, guideless_inputs, matrix_pairs, rival_pair_files
 
         root = self.locus.root
+        if self.locality_active:
+            from .reference_locality import LocalityError, ReferenceLocality
+
+            path = workspace_join(root, locality_snapshot(stage))
+            try:
+                frozen = ReferenceLocality.from_bytes(path.read_bytes())
+            except (OSError, ValueError, LocalityError) as exc:
+                raise Q0EvidenceError(f"missing or altered {stage} reference locality snapshot") from exc
+            if stage != "step1" and frozen.payload != workspace_join(root, locality_snapshot("step1")).read_bytes():
+                raise Q0EvidenceError(f"{stage} reference locality differs from Step1")
         audit = json.loads(workspace_join(root, f"grt/evidence/{stage}/assignment_decisions.json").read_bytes())
         used = set()
         for c in audit:
@@ -187,6 +296,75 @@ class AssignmentPolicy:
             reason = self.check(candidate, role, preliminary=preliminary)
             if reason and candidate.get("outcome") == "candidate":
                 candidate.update(outcome="rejected", reason=reason, eligible=False)
+
+
+class LocusAssignmentPolicy(AssignmentPolicy):
+    """``donor_locus_policy_v2``: interval-local authorization from ONE locality profile."""
+
+    name = LOCUS_POLICY
+
+    def __init__(self, doc, locality_loader):
+        from .reference_locality import KERNEL
+
+        super().__init__(doc)
+        self.binding = {"policy": LOCUS_POLICY, "snapshot_sha256": self.digest, "locality_kernel": KERNEL}
+        self.locality_loader = locality_loader
+
+    def locality_decision(self, candidate, role, target):
+        from .reference_locality import relied_interval
+
+        ds, q = candidate["source_dataset"], candidate["source_contig"]
+        locality = self.locality()
+        interval = relied_interval(candidate)
+        if interval is None:
+            gate = locality.contig_gate(ds, q, target)
+            if gate.status != "defer":
+                return gate, None, False
+            profile = locality.profiles.get((ds, q))
+            return gate, (0, profile["length"]) if profile else None, True
+        return locality.authorize_donor_interval(ds, q, interval[0], interval[1], target, role), interval, False
+
+    def check(self, candidate, role, *, preliminary=False, proof=None):
+        target = candidate["chr"]
+        if target not in self.axes:
+            return None
+        profile = self.profiles.get((candidate["source_dataset"], candidate["source_contig"]))
+        if role not in {"guide", "addition", "terminal_addition"} or profile is None:
+            raise Q0EvidenceError("missing donor profile or invalid role")
+        local, interval, deferred = self.locality_decision(candidate, role, target)
+        candidate.pop("assignment_anchor_proof", None)
+        if deferred and preliminary:
+            # Mixed/split-arm contig: a contig-level cache neither allows nor
+            # rejects; the final interval-level authorization decides.
+            candidate["assignment_decision"] = dict(
+                **self.binding, role=role, target=target, tier=1, status="deferred",
+                reason=local.reason, targets=profile["targets"], locality=dict(local.doc(), interval=None),
+            )
+            return None
+        if deferred:
+            ds, q = candidate["source_dataset"], candidate["source_contig"]
+            local = self.locality().authorize_donor_interval(ds, q, interval[0], interval[1], target, role)
+        decision = assess_donor_v2(profile, local, target_chr=target, role=role, anchor_proof=proof)
+        if not preliminary and self.locus and decision.reason in PROOF_REASONS_V2:
+            proof = self.locus.prove(candidate, role, self.paths)
+            decision = assess_donor_v2(profile, local, target_chr=target, role=role, anchor_proof=proof)
+        candidate["assignment_decision"] = dict(
+            **self.binding,
+            role=role,
+            target=target,
+            tier=decision.tier,
+            status=decision.status,
+            reason=decision.reason,
+            targets=profile["targets"],
+            locality=dict(local.doc(), interval=list(interval) if interval else None),
+        )
+        if preliminary and decision.reason in PROOF_REASONS_V2:
+            return None
+        return decision.reason if decision.status == "rejected" else None
+
+
+def policy_class(binding):
+    return LocusAssignmentPolicy if (binding or {}).get("policy") == LOCUS_POLICY else AssignmentPolicy
 
 
 def audit_rows(candidates):
@@ -248,6 +426,43 @@ class LocusEvidence:
         self.competition = {}
         self.offsets = {}
         self.rows = {}
+        # donor_locus_policy_v2 reads the exact receipt scope (wrapper aware,
+        # preset -N, multi-part index => 0). v1 keeps its historical parser.
+        self.receipt_v2 = False
+
+    def secondary_limit(self, ds):
+        if self.receipt_v2:
+            return self.receipt_scope(ds)["secondary_limit"]
+        return self._legacy_secondary_limit(ds)
+
+    def receipt_scope(self, ds):
+        from .stage_io import workspace_join, sha256_file
+        from .reference_locality import receipt_scope
+
+        key = ("v2", ds)
+        if key not in self.competition:
+            run_dir = workspace_join(self.root, f"runs/{ds}_vs_ref")
+            command = run_dir / "command.sh"
+            if command not in self.inputs or sha256_file(command) != self.inputs[command]:
+                # An unbound/changed receipt is not a search receipt.
+                self.competition[key] = dict(secondary_limit=0, multipart=False, index_part_count=1,
+                                             reason="command_unbound")
+                return self.competition[key]
+            receipt = run_dir / "result.alignment.json"
+            if receipt.exists() and (receipt not in self.inputs or sha256_file(receipt) != self.inputs[receipt]):
+                raise Q0EvidenceError("reference mapper receipt changed")
+            paf = run_dir / "result.paf"
+            self.competition[key] = receipt_scope(run_dir, self.refpath, self.reference_bases(),
+                                                  paf_sha256=self.inputs.get(paf))
+        return self.competition[key]
+
+    def reference_bases(self):
+        if self.reference is not None:
+            return sum(map(len, self.reference.values())) if isinstance(next(iter(self.reference.values()), ""), str) \
+                else sum(self.reference.values())
+        from .reference_locality import reference_length_total
+
+        return reference_length_total(self.refpath)
 
     def alignments(self, ds, q):
         from .stage_io import workspace_join, sha256_file
@@ -273,7 +488,7 @@ class LocusEvidence:
                 self.rows[ds, q] = rows
         return self.rows[ds, q]
 
-    def secondary_limit(self, ds):
+    def _legacy_secondary_limit(self, ds):
         # A lone primary row is not a search receipt. Accept only an explicit,
         # hash-bound whole-reference minimap invocation (no wrappers/unknown flags).
         import shlex

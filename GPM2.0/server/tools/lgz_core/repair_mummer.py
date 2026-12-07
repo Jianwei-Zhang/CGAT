@@ -78,6 +78,7 @@ def lgz_mummer_parameters(threads: int) -> dict[str, object]:
 
 def partition_mummer_targets(
     records: dict[str, str],
+    order_key=None,
 ) -> list[list[tuple[str, str]]]:
     """Mirror upstream LGZ's target partitions before alignment filtering.
 
@@ -86,6 +87,10 @@ def partition_mummer_targets(
     10 kb; notably, its effective command does not apply reference-best
     filtering.  Both the partition boundary and the retained repeat hits are
     therefore part of the observed repair semantics.
+
+    ``order_key`` (``safe_donor_pool_v2`` only) packs small records by their
+    primary locality chromosome before length, so chromosome-scoped
+    collection schedules far fewer packed blocks. ``None`` keeps v1 bytes.
     """
     large = [
         [(name, sequence)]
@@ -98,7 +103,7 @@ def partition_mummer_targets(
             for name, sequence in records.items()
             if len(sequence) < MUMMER_LARGE_TARGET_BP
         ),
-        key=lambda row: -len(row[1]),
+        key=(lambda row: -len(row[1])) if order_key is None else (lambda row: (order_key(row[0]), -len(row[1]))),
     )
     chunks: list[list[tuple[str, str]]] = []
     current: list[tuple[str, str]] = []
@@ -222,6 +227,109 @@ class MummerExecution:
         return sorted(indices, key=lambda i: (
             -sum(len(sequence) for _name, sequence in self.partitions[i - 1]), i))
 
+    def partition_size(self, index):
+        return self.gate.sizes[index - 1]
+
+
+class ScopedMummerExecution:
+    """A chromosome's view of the ONE shared execution over selected D0 partitions.
+
+    Local partition numbers (1..k) index this view; the shared pool, memory
+    gate and prepared inputs keep their global numbering, so raw MUMmer cache
+    keys (query SHA-256 + target partition SHA-256) are unchanged.
+    """
+
+    def __init__(self, base, selected):
+        self._base = base
+        self._global = {local: index for local, index in enumerate(selected, start=1)}
+        self.partitions = [base.partitions[index - 1] for index in selected]
+        self.manifest = mummer_partition_manifest(self.partitions)
+        self.inputs = {local: base.inputs[index] for local, index in self._global.items()}
+
+    def __getattr__(self, name):
+        return getattr(self._base, name)
+
+    def indices(self, selected=None):
+        indices = range(1, len(self.partitions) + 1) if selected is None else selected
+        return sorted(indices, key=lambda i: (
+            -sum(len(sequence) for _name, sequence in self.partitions[i - 1]), i))
+
+    def partition_size(self, index):
+        return self._base.partition_size(self._global[index])
+
+    def submit_part(self, index, query_bp, fn, *args, **kwargs):
+        return self._base.submit_part(self._global[index], query_bp, fn, *args, **kwargs)
+
+
+@dataclass(frozen=True)
+class DonorScope:
+    """``safe_donor_pool_v2``: per-chromosome D0 record pools over ONE global frozen D0."""
+
+    pools: dict  # chromosome -> frozenset(record names); absent chromosome => global D0
+    primary: dict  # record name -> primary locality chromosome rank (packing only)
+    packing_policy: str = "chr_sorted_small_v1"
+    policy: str = "safe_donor_pool_v2"
+
+    def order_key(self, name):
+        return self.primary.get(name, (1 << 30))
+
+    def digest(self, chromosome=None):
+        if chromosome is not None:
+            pool = self.pools.get(chromosome)
+            return json_hash(None if pool is None else sorted(pool))
+        return json_hash({chrom: sorted(pool) for chrom, pool in sorted(self.pools.items())})
+
+    def identity(self):
+        return {"policy": self.policy, "packing_policy": self.packing_policy, "donor_pool_digest": self.digest()}
+
+
+def scoped_partitions(partitions, pool):
+    """Global 1-based indices of partitions holding >= 1 pool member (input order)."""
+    if pool is None:
+        return list(range(1, len(partitions) + 1))
+    return [index for index, part in enumerate(partitions, start=1) if any(name in pool for name, _ in part)]
+
+
+def donor_scope_mode():
+    """``GPM_LGZ_DONOR_POOL_SCOPE=global`` opts a pinned v2 run out (paired comparison/ablation)."""
+    value = os.environ.get("GPM_LGZ_DONOR_POOL_SCOPE", "")
+    if value not in ("", "global", "safe_donor_pool_v2"):
+        fail("GPM_LGZ_DONOR_POOL_SCOPE must be 'global' or 'safe_donor_pool_v2'")
+    return value
+
+
+def build_donor_scope(policy, donor_members, chromosome_order, input_paths=None):
+    """SafeDonorPool(chr) over the ONE global frozen D0 (None => global D0, v1 bytes).
+
+    Only a workspace whose frozen recipe pins ``safe_donor_pool_v2`` is scoped;
+    the environment can opt such a run out, never opt a legacy run in.
+    """
+    from collections import defaultdict as _defaultdict
+
+    if policy is None or getattr(policy, "scope", None) != "safe_donor_pool_v2":
+        return None
+    locality = policy.locality()
+    assigned = policy.assigned_targets()
+    by_source = _defaultdict(list)
+    for member in donor_members:
+        by_source[member["dataset_name"], member["contig_name"]].append(member["fasta_record_name"])
+    rank = {chromosome: index for index, chromosome in enumerate(locality.axes)}
+    primary = {}
+    for key, names in by_source.items():
+        chromosome = locality.primary_chr(key)
+        for name in names:
+            primary[name] = rank.get(chromosome, len(rank))
+    pools = {}
+    for chromosome in chromosome_order:
+        if chromosome not in rank:
+            continue  # not a reference axis: keep the global D0 for this record
+        witnesses = {(segment["dataset_name"], segment["contig_name"])
+                     for segment in (input_paths or {}).get(chromosome, ())
+                     if segment.get("segment_kind") == "source"}
+        keys = locality.safe_donor_pool(chromosome, assigned=assigned, donor_policy=policy.name, witnesses=witnesses)
+        pools[chromosome] = frozenset(
+            name for key, names in by_source.items() if key in keys or key not in locality.profiles for name in names)
+    return DonorScope(pools, primary)
 
 
 def mummer_partition_manifest(partitions: list[list[tuple[str, str]]]) -> list[dict[str, object]]:
@@ -1216,7 +1324,7 @@ def cached_mummer_partition(
             "output_hashes": {name: sha256_file(work / name) for name in names},
         }
         if execution and execution.gate:
-            execution.gate.observe(execution.gate.sizes[index - 1], query_length, max((v or 0 for v in peaks.values()), default=0))
+            execution.gate.observe(execution.partition_size(index), query_length, max((v or 0 for v in peaks.values()), default=0))
         # Publish only a fully validated partition. A failed neighbour never
         # removes this checkpoint; partial work remains in the stage diagnostics.
         if prepared_input is not None:
@@ -1353,7 +1461,7 @@ def cached_mummer_screen_partition(
         rows = parse(coords)
         if execution and execution.gate:
             query_bp = sum(w['end'] - w['start'] + 1 for w in windows.values())
-            execution.gate.observe(execution.gate.sizes[index - 1], query_bp, max((v or 0 for v in peaks.values()), default=0))
+            execution.gate.observe(execution.partition_size(index), query_bp, max((v or 0 for v in peaks.values()), default=0))
         elapsed = time.monotonic() - started
         checkpoint = {
             "status": "success",
@@ -1554,6 +1662,7 @@ def cached_mummer_chromosome(
     execution: MummerExecution | None = None,
     parsed_rows: list[dict[str, object]] | None = None,
     scope_receipt=None, *, gaps=None, q0_cuts=None, resolve_fences=None, resolution_context=None, partition_plan=None,
+    scope_identity=None,
 ) -> tuple[Path, bool, str]:
     if resolve_fences is not None and resolution_context is None:
         fail("source-fence resolver requires a fingerprinted authorization context")
@@ -1628,6 +1737,8 @@ def cached_mummer_chromosome(
             "partitions": partition_manifest,
         },
         "should_align": should_align,
+        # safe_donor_pool_v2 only: v1 wrapper fingerprints stay byte-identical.
+        **({"donor_scope": scope_identity} if scope_identity is not None else {}),
     }
     fingerprint = json_hash(fingerprint_payload)
     chromosome_key = stable_id("chr", chromosome, 16)
@@ -1834,6 +1945,7 @@ def collect_mummer(
     mummer_scope: str = DEFAULT_MUMMER_SCOPE,
     execution_profile: str = DEFAULT_EXECUTION_PROFILE,
     resolve_fences=None, resolution_context=None, remaining_gaps=None, q0_cuts=None,
+    donor_scope: DonorScope | None = None,
 ) -> tuple[list[dict[str, object]], dict[str, dict[str, str]], list[dict[str, object]]]:
     started = time.monotonic()
     if execution_profile not in EXECUTION_PROFILES:
@@ -1847,7 +1959,8 @@ def collect_mummer(
     if set(members_by_record) != set(donor_records):
         fail(f"{target_kind} FASTA records differ from its alignment target manifest")
     donor_lengths = {name: len(sequence) for name, sequence in donor_records.items()}
-    target_partitions = partition_mummer_targets(donor_records)
+    target_partitions = partition_mummer_targets(
+        donor_records, order_key=donor_scope.order_key if donor_scope is not None else None)
     input_started = time.monotonic()
     target_manifest = mummer_partition_manifest(target_partitions)
     execution = None
@@ -1857,18 +1970,37 @@ def collect_mummer(
         chromosome_rows = [row for row in q_rows if row["chr"] == chromosome]
         gaps = remaining_gaps.get(chromosome, ()) if remaining_gaps is not None else None
         deletions = q0_cuts.get(chromosome) if q0_cuts else None
-        should_align = bool(donor_records) and (bool(gaps) if gaps is not None else has_n_run(records[chromosome]))
+        pool = donor_scope.pools.get(chromosome) if donor_scope is not None else None
+        if pool is None:
+            local_partitions, local_manifest, local_execution, scope_identity = (
+                target_partitions, target_manifest, execution, None)
+        else:
+            # Schedule only global D0 partitions holding a SafeDonorPool(chr)
+            # member, then keep only pool rows: results never depend on packing.
+            selected = scoped_partitions(target_partitions, pool)
+            local_partitions = [target_partitions[index - 1] for index in selected]
+            local_manifest = mummer_partition_manifest(local_partitions)
+            local_execution = ScopedMummerExecution(execution, selected) if execution is not None else None
+            scope_identity = {**donor_scope.identity(), "chr_pool_digest": donor_scope.digest(chromosome),
+                              "selected_global_partitions": selected}
+        fence_resolver = resolve_fences
+        if pool is not None and resolve_fences is not None:
+            # Source-fence resolution sees the same chromosome pool.
+            def fence_resolver(chrom, rows, _resolve=resolve_fences, _pool=pool):
+                return _resolve(chrom, [row for row in rows if row["ref_record"] in _pool])
+        should_align = bool(local_partitions) and (bool(gaps) if gaps is not None else has_n_run(records[chromosome]))
         chromosome_scope = mummer_scope
         parsed = [] if optimized else None
         receipt = {}
         cache_dir, cache_hit, chromosome_key = cached_mummer_chromosome(
             server_dir, stage, chromosome, q_source_sha256, records[chromosome],
             chromosome_rows, active_set, members_by_record, donor_lengths, tools,
-            threads, should_align, target_kind, chromosome_scope, execution, parsed, receipt,
-            partition_plan=(target_partitions, target_manifest),
+            threads, should_align, target_kind, chromosome_scope, local_execution, parsed, receipt,
+            partition_plan=(local_partitions, local_manifest),
             **({"gaps": gaps} if gaps is not None else {}),
             **({"q0_cuts": deletions} if deletions else {}),
-            resolve_fences=resolve_fences, resolution_context=resolution_context,
+            resolve_fences=fence_resolver, resolution_context=resolution_context,
+            **({"scope_identity": scope_identity} if scope_identity is not None else {}),
         )
         print(f"LGZ {stage} MUMmer {chromosome}: {'cache hit' if cache_hit else 'computed'}")
         destination = temporary / "mummer" / "by_chr" / chromosome_key
@@ -1885,11 +2017,13 @@ def collect_mummer(
             h = projection_header(stage, chromosome, q_source_sha256, records[chromosome], windows,
                                   wrapped_fasta_sha256(queries if should_align else []), deletions)
             del queries
-            chromosome_alignments = parse_projected_wrapper(destination, h, target_partitions if should_align else [],
+            chromosome_alignments = parse_projected_wrapper(destination, h, local_partitions if should_align else [],
                                                             members_by_record, donor_lengths, records[chromosome], tools)
         else:
             chromosome_alignments = parse_mummer_coords(destination / 'result.coords', stage, chromosome,
                                                        len(records[chromosome]), members_by_record, donor_lengths)
+        if pool is not None:
+            chromosome_alignments = [row for row in chromosome_alignments if row["ref_record"] in pool]
         print(f"LGZ {stage} {chromosome} artifact metrics: copy_seconds={copy_seconds:.3f} "
               f"post_copy_parse_seconds={time.monotonic() - parse_started:.3f} "
               f"parse_reused={parsed is not None}", flush=True)

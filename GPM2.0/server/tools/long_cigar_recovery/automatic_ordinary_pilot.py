@@ -208,7 +208,9 @@ def _verify_case(root, row, query, index, tool, records, fraction, options):
         raise wa.ExperimentError("positive completed native timing required")
     return {"directory": str(directory), "receipt_sha256": wa.sha256(directory / "native-attempt.json"),
             "path": str(path), "sha256": receipt["paf_sha256"], "wall_seconds": elapsed,
-            "profile": quality.coverage_profile(path, records)}
+            "profile": quality.coverage_profile(path, records, getattr(options, "assignment_policy", "v1"),
+                                                index_part_count=len(index["parts"]),
+                                                reference_bases=sum(t["length"] for t in targets.values()))}
 
 
 def execute(root, pilot_plan, query, index, tool, args, *, readonly=False, primary_baseline=False):
@@ -248,7 +250,7 @@ def execute(root, pilot_plan, query, index, tool, args, *, readonly=False, prima
             != [(r["name"], r["length"], r["sha256"]) for r in query["identity"]["records"]]):
         raise wa.ExperimentError("pilot complete-record content changed")
     batch = mo.batch_size(getattr(args, "minimap_batch", None) or "1G")
-    limits = quality.assignment_limits(getattr(args, "assignment_coverage", 0.60))
+    limits = quality.assignment_limits(getattr(args, "assignment_coverage", 0.60), getattr(args, "assignment_policy", "v1"))
     identity = {**quality.assignment_identity(limits), "policy": POLICY, "query_sha256": query["sha256"], "index_sha256": index["sha256"],
                 "tool_sha256": tool["sha256"], "threads": args.threads, "batch": batch,
                 "memory_gib": args.memory_gib, "budget": asdict(budget), "plan": pilot_plan,
