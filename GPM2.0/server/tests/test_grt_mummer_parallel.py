@@ -23,6 +23,16 @@ class MummerJobMemoryTests(unittest.TestCase):
         wake.start()
         self.addCleanup(wake.stop)
 
+    def test_oversized_resolver_cannot_borrow_solo_mummer_pilot(self):
+        from unittest.mock import Mock
+        pool = Mock()
+        gate = engine.MemoryGate(pool, 4, [100], 20 << 30)
+        gate.budget = 1
+        future = gate.submit(100, 100, lambda: None, (), strict_budget=True)
+        with self.assertRaisesRegex(RuntimeError, 'resolver reservation'):
+            future.result(timeout=1)
+        pool.submit.assert_not_called()
+
     def test_reservations_cold_start_repricing_and_small_backfill(self):
         from unittest.mock import Mock
         pool = Mock()
@@ -239,6 +249,27 @@ class MummerJobMemoryTests(unittest.TestCase):
         self.assertEqual(gate._estimate(gate.running[f]), 320*G//3)
         new = engine.WorkerCharge(128*M, gate.base(128*M, 0))
         self.assertEqual(gate._estimate(new), 5 * G)  # 1.25 times the measured base floor
+
+    def test_blind_generation_keeps_96g_after_global_pilot_retires(self):
+        from unittest.mock import Mock
+        G, size = 1 << 30, 128 << 20
+        sample = engine.job_headroom.Sample(300*G, 'scope', 400*G, 300*G, 'scope', 320*G)
+        gate = engine.MemoryGate(Mock(), 8, [1]*20 + [size]*4, sample)
+        self.addCleanup(gate._cancel_wake)
+        for _ in range(3):
+            gate.observe(size, 0, 2*G)
+        f = gate.submit(size, 0, lambda: None, (), query_scope='B')
+        charge = gate.running[f]
+        self.assertEqual(charge.pilot_reserve, 0)
+        self.assertEqual(gate._estimate(charge), 96*G)
+        token = engine._legacy_query_scope.set('B')
+        try:
+            for _ in range(3):
+                gate.observe(size, 0, 2*G)
+        finally:
+            engine._legacy_query_scope.reset(token)
+        self.assertEqual(gate._estimate(engine.WorkerCharge(size, 4*G, query_scope='B')), 5*G)
+        self.assertEqual(gate._estimate(charge), 96*G)
 
     def _tail_gate(self, measured, peak_gib):
         from unittest.mock import Mock
@@ -1124,6 +1155,58 @@ for a,b,c,d in pairs:
         collect('new', {c: gap_objects(c, 'q0', records[c]) for c in order})
         self.assertEqual({p.name for p in cache.iterdir()}, keys)
         self.assertEqual(calls, self.calls())
+
+    def test_four_fence_resolvers_share_native_memory_and_cpu(self):
+        from threading import Barrier, Lock
+        from server.tools.grt_core import step1_engine as step1
+        order = ['Chr04', 'Chr01', 'Chr03', 'Chr02']
+        records = {c: 'A' * (20000+i) + 'N'*100 + 'C'*1100000 for i, c in enumerate(order)}
+        barrier = Barrier(4)
+        admitted = Barrier(2)
+        lock = Lock()
+        active = high = calls = 0
+        gate = None
+        configure = engine.configured_gate
+        def setup(*args):
+            nonlocal gate
+            gate = configure(*args)
+            gate.budget = 1 << 30  # two 512 MiB validation reservations
+            return gate
+        def validate(chrom, alignments):
+            barrier.wait(timeout=15)  # four coordinators, not four independent native budgets
+            step1.cached_validation_alignment(self.server, chrom, 'frozen', records[chrom], [('test', 'A'*20)],
+                {}, self.donor_set, self.tools['nucmer'], 4)
+            return {}
+        def mapper(argv, *args, **kwargs):
+            nonlocal active, high, calls
+            threads = int(argv[argv.index('-t')+1])
+            with lock, gate.lock:
+                calls += 1
+                active += threads
+                high = max(high, active)
+                charges = [c for c in gate.running.values() if str(c.query_scope).startswith('resolver-')]
+                self.assertLessEqual(active, len(charges))
+                self.assertLessEqual(sum(gate._estimate(c) for c in gate.running.values()), gate.budget)
+            admitted.wait(timeout=10)
+            for path in args[1:4]:
+                path.touch()
+            Path(argv[argv.index('-o')+1]).touch()
+            with lock:
+                active -= threads
+        (self.server/'metadata').mkdir(exist_ok=True)
+        (self.server/'metadata/grt_donor_fragments.tsv').touch()
+        dest = self.server/'resolver'
+        dest.mkdir()
+        # The coordinator cap remains four while the native memory budget admits only two.
+        with patch.dict(os.environ, GPM_MUMMER_GATE_MODE='legacy'), patch.object(engine, 'configured_gate', setup), \
+             patch.object(step1, 'execution_threads', return_value=4), patch.object(step1, 'run_logged', mapper):
+            _, _, tasks = engine.collect_mummer(self.server, dest, 'resolver', 'step1', 'frozen', order, records, [],
+                self.donor_set, [dict(r, fasta_record_name=k) for k, r in self.members.items()], self.tools, 4,
+                target_kind='correction', execution_profile='optimized', mummer_scope='gap-screen',
+                resolve_fences=validate, resolution_context='test')
+        self.assertEqual(calls, 4)
+        self.assertEqual(high, 2)
+        self.assertEqual([r['chr'] for r in tasks], order)
 
     def test_shared_chromosomes_keep_order_and_do_not_multiply_worker_budget(self):
         # One target per chromosome: the former per-chromosome worker cap must

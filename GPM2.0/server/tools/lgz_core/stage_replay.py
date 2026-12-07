@@ -82,6 +82,11 @@ class Stage0Cuts:
     def frozen(self, chrom, pos):
         return pos + sum(b - a + 1 for a, b, seam in self.by_chr.get(chrom, ()) if seam < pos)
 
+    def frozen_pieces(self, chrom, start, end):
+        """Image of a working half-open span, excluding every deleted Q0 base."""
+        edges = [start, *(seam for _, _, seam in self.by_chr.get(chrom, ()) if start < seam < end), end]
+        return [[self.frozen(chrom, a + 1) - 1, self.frozen(chrom, b)] for a, b in zip(edges, edges[1:])]
+
     def residual(self, gaps, closed):
         for gap in gaps:
             if gap['object_id'] in closed:

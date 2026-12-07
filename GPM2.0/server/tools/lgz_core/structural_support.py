@@ -455,18 +455,70 @@ def unique_projection(lines, segment, chr_name, outer, edges, sources, reference
     return None
 
 
-def verify_dovetail(left, right, *, pair_hits, ref_hits, sources, reference, chromosome, secondary_limit=0):
+def _reference_score(hit, source, reference, lo, hi):
+    """Score aligned columns in a reference-axis window (not the whole PAF hull)."""
+    q = hit['a'] if hit['strand'] == '+' else hit['b']
+    pos = hit['c']
+    matches = paired = columns = 0
+    for n, op in hit['ops']:
+        if op == 'I':
+            columns += n if lo < pos < hi else 0
+        else:
+            a, b = max(lo, pos), min(hi, pos+n)
+            if b > a:
+                columns += b-a
+                if op != 'D':
+                    seq = (source[q+a-pos:q+b-pos] if hit['strand'] == '+' else
+                           reverse_complement(source[q-(b-pos):q-(a-pos)]))
+                    matches += sum(x == y and x in 'ACGT' for x, y in zip(seq, reference[a:b]))
+                    paired += b-a
+            pos += n
+        if op != 'D':
+            q += n if hit['strand'] == '+' else -n
+        if pos >= hi:
+            break
+    return paired, matches, columns
+
+
+def competing_placement(selected, placements, sources, reference, lo, hi, outer_left, excluded):
+    """A distinct frozen source can rival either endpoint even with a different name/strand."""
+    key, hit = selected
+    baseline = None
+    for other, row in placements:
+        if other in excluded or row['t'] != hit['t']:
+            continue
+        # A rival needs the overlap and independent continuation on this side.
+        if (min(hi, row['d']) - max(lo, row['c'])) * 10 < 9 * (hi-lo):
+            continue
+        if (lo-row['c'] if outer_left else row['d']-hi) < 2000:
+            continue
+        if not row['ops']:
+            return True  # a plausible but unscorable competing placement is not proof of uniqueness
+        if baseline is None:
+            _, m, cols = _reference_score(hit, sources[key], reference, lo, hi)
+            baseline = m, cols
+        m, cols = baseline
+        n, rm, rc = _reference_score(row, sources[other], reference, lo, hi)
+        if 10*n >= 9*(hi-lo) and rc and 200*rm*cols >= (200*m-cols)*rc:
+            return True
+    return False
+
+
+def verify_dovetail(left, right, *, pair_hits, ref_hits, sources, reference, chromosome, secondary_limit=0, rival_hits=None, incident_hits=()):
     """Pair hits use absolute forward source coordinates, irrespective of input windows."""
     if left["dataset_name"] != right["dataset_name"] or left["contig_name"] == right["contig_name"]:
         return None
     ln, rn = left["length"], right["length"]
     candidates = []
     competitors = []
+    sources_lr = [(seg['dataset_name'], seg['contig_name']) for seg in (left, right)]
+    distinct = list(incident_hits)
     for text in pair_hits:
         h = paf_fields(text)
         swap = h["q"] == right["contig_name"]
         first, second = (right, left) if swap else (left, right)
         if (h["q"], h["t"]) != (first["contig_name"], second["contig_name"]):
+            distinct.append(((left['dataset_name'], h['q']), (left['dataset_name'], h['t']), h))
             continue
         if (h["qn"], h["tn"]) != tuple(
             len(sources[s["dataset_name"], s["contig_name"]]) for s in (first, second)
@@ -510,6 +562,25 @@ def verify_dovetail(left, right, *, pair_hits, ref_hits, sources, reference, chr
         B = counts["columns"]
         if any(k != key and 10 * x >= 9 * m and 200 * x * B >= (200 * m - B) * y for k, x, y in competitors):
             return None
+        for qkey, tkey, h in distinct:
+            if (qkey in sources_lr) == (tkey in sources_lr):
+                continue
+            endpoint = qkey if qkey in sources_lr else tkey
+            lo, hi = key[:2] if endpoint == sources_lr[0] else key[2:4]
+            a, b = (h['a'], h['b']) if endpoint == qkey else (h['c'], h['d'])
+            if 10 * (min(hi, b) - max(lo, a)) < 9 * (hi-lo):
+                continue
+            qs, ts = sources[qkey], sources[tkey]
+            if len(qs) != h['qn'] or len(ts) != h['tn']:
+                raise ValueError('competing pair differs from frozen source lengths')
+            if max(b-a, h['d']-h['c'], h['b']-h['a']) > 400000 or not h['ops']:
+                return None  # bounded replay cannot exclude this rival
+            qs = qs[h['a']:h['b']]
+            score = pair_concordance(qs if h['strand'] == '+' else reverse_complement(qs),
+                                     ts[h['c']:h['d']], h['ops'])
+            if score is None or (10 * score['matches'] >= 9*m and
+                                 200 * score['matches'] * B >= (200*m-B) * score['columns']):
+                return None
         proofs = []
         for seg, outer, edges in (
             (left, (ln - nl - 2000, ln - nl), (ln - nl, ln - 1)),
@@ -527,6 +598,14 @@ def verify_dovetail(left, right, *, pair_hits, ref_hits, sources, reference, chr
         if all(
             abs(a - b) <= 1000 for a, b in zip(proofs[0]["projected"], proofs[1]["projected"])
         ):
+            selected_keys = [(seg['dataset_name'], seg['contig_name']) for seg in (left, right)]
+            placements = (rival_hits if rival_hits is not None else
+                          [((left['dataset_name'], name), h) for name, hits in ref_hits.items() for h in hits])
+            for key_id, hit, outer_left, proof in zip(selected_keys, (lh, rh), (True, False), proofs):
+                lo, last = sorted(proof['projected'])
+                if competing_placement((key_id, hit), placements, sources, reference[chromosome],
+                                       lo, last + 1, outer_left, selected_keys):
+                    return None
             return dict(
                 schema=DOVETAIL,
                 left_span=nl,

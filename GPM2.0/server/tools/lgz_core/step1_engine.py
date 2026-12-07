@@ -22,7 +22,7 @@ from .repair_common import *
 from .source_intervals import SourceAuthorization, attach_authorizations
 from .structural_support import OverlapSupport, ReferenceSupport, POLICY as SOURCE_SUPPORT_POLICY
 from .repair_mummer import (
-    collect_mummer, mummer_evidence,
+    collect_mummer, mummer_evidence, resolver_execution,
     lgz_mummer_parameters,
 )
 from .repair_runtime import (
@@ -138,6 +138,17 @@ def cached_validation_alignment(
     minimap: dict[str, str],
     threads: int,
 ) -> tuple[Path, bool, str]:
+    execution = resolver_execution.get()
+    args = (server_dir, chromosome, q_source_sha256, q_sequence, query_records, query_map, donor_set, minimap)
+    if execution is not None:
+        key = stable_id('resolver', [chromosome, q_source_sha256, list(query_map)])
+        return execution.validation(len(q_sequence), sum(len(seq) for _, seq in query_records), key,
+                                    _validation_alignment, (*args, 1, 1, execution))
+    return _validation_alignment(*args, threads, execution_threads(threads), None)
+
+
+def _validation_alignment(server_dir, chromosome, q_source_sha256, q_sequence, query_records,
+                          query_map, donor_set, minimap, threads, native_threads, execution):
     query_payload = fasta_bytes(query_records)
     target_payload = fasta_bytes([(chromosome, q_sequence)])
     parameters = {
@@ -204,7 +215,7 @@ def cached_validation_alignment(
             MINIMAP_PRESET,
             *mapping_flags(minimap),
             "-t",
-            str(execution_threads(threads)),
+            str(native_threads),
             "-c",
             "-r",
             "100",
@@ -215,13 +226,16 @@ def cached_validation_alignment(
             str(temporary / "target.fa"),
             str(temporary / "queries.fa"),
         ]
-        run_logged(
+        peak = run_logged(
             command,
             temporary,
             temporary / "command.txt",
             temporary / "stdout.log",
             temporary / "stderr.log",
+            **({"cancel_event": execution.cancel_event} if execution else {}),
         )
+        if execution and execution.gate and peak:
+            execution.gate.observe(len(q_sequence), sum(len(seq) for _, seq in query_records), peak)
         if not paf_path.is_file():
             fail(f"minimap2 did not create candidate-validation PAF for {chromosome}")
         parse_validation_paf(paf_path, query_map, chromosome, len(q_sequence))
@@ -695,6 +709,7 @@ def run_step1(
         "engine_sha256": ENGINE_SHA256,
         "stage": stage,
         "source_authorization": authorization.fingerprint,
+        **({"dovetail_competition": DOVETAIL_COMPETITION} if precedence == STAGE0_BEFORE_MUMMER else {}),
         **({"stage0_dovetail": precedence, "assignment_policy": authorization.assignment_policy.binding, "assignment_proof_inputs": authorization.assignment_policy.input_identity} if authorization.assignment_policy else {}),
         "q_version": "q0",
         "q_source_sha256": q_input_sha256,
@@ -1224,7 +1239,16 @@ def run_step1(
         q_rows = q_rows_for_paths("q1", chromosome_order, output_paths)
         if any(event["q_after"]["sha256"] != q_output_sha256 for event in events):
             fail("internal step1 q output hash disagreement")
-        write_tsv(temporary / "candidates.tsv", CANDIDATE_FIELDS, candidate_table_rows(candidates))
+        fields = CANDIDATE_FIELDS
+        public_rows = candidate_table_rows(candidates)
+        if early_events:
+            # The existing columns remain on the working axis (raw replay). The
+            # additional columns expose the public Q0 endpoints without ambiguity.
+            coords = ('input_start', 'input_end', 'target_start', 'target_end')
+            fields = [*fields, *('q0_' + k for k in coords)]
+            public_rows = (dict(r, **{'q0_' + k: cuts.frozen(r['chr'], int(r[k])) for k in coords})
+                           for r in public_rows)
+        write_tsv(temporary / "candidates.tsv", fields, public_rows)
         write_tsv(temporary / "rejections.tsv", REJECTION_FIELDS, rejections)
         write_tsv(temporary / "q_segments.tsv", Q_SEGMENT_FIELDS, q_rows)
         if authorization.assignment_policy:

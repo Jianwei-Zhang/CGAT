@@ -1,3 +1,4 @@
+import csv
 import json
 try:
     from workspace_layout import LayoutError, WorkspaceLayout
@@ -1518,7 +1519,7 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
     from ..donor_assignment_policy import AssignmentPolicy, LocusEvidence, SNAPSHOT, assess_donor, snapshot
     from ..structural_support import DOVETAIL, verify_dovetail, forward_slice, paf_fields
     from ..stage_io import load_q_paths, slice_path, slice_segment, q_rows_for_paths, json_hash
-    from ..repair_structural import guideless_inputs, matrix_pairs
+    from ..repair_structural import guideless_inputs, matrix_pairs, rival_placements, rival_pair_index
 
     def require(test, msg):
         if not test:
@@ -1577,12 +1578,34 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
     require(all(e['stage'] in ('step1', 'step2') for e in events.values() if e['reason'] == DOVETAIL),
             'invalid guideless stage')
     mask = [e['suppressed'] for e in early]
+    cuts = Stage0Cuts(early)
+    bound_ids = set()
+    with artifact('step1', 'grt/evidence/step1/candidates.tsv').open(encoding='utf-8', newline='') as handle:
+        for candidate in csv.DictReader(handle, delimiter='\t'):
+            chrom = candidate['chr']
+            locus_q0 = tuple(cuts.frozen(chrom, int(candidate[k])) for k in ('target_start', 'target_end'))
+            for field in ('input_start', 'input_end', 'target_start', 'target_end'):
+                if 'q0_' + field in candidate:
+                    require(int(candidate['q0_' + field]) == cuts.frozen(chrom, int(candidate[field])),
+                            'published candidate differs from projected Q0 locus')
+            for kind in ('mummer', 'validation'):
+                eid = stable_id('ev-step1-' + kind, candidate['candidate_id'], 22)
+                if eid not in evidence and kind == 'validation':
+                    continue
+                require(eid in evidence, 'missing ordinary Step1 evidence')
+                row = evidence[eid]
+                require(eid not in bound_ids and row['target_chr'] == chrom and row['q_version'] == 'q0'
+                        and (int(row['target_start']), int(row['target_end'])) == locus_q0,
+                        'ordinary Step1 evidence differs from projected candidate locus')
+                bound_ids.add(eid)
+    require(all(eid in bound_ids for eid, r in evidence.items() if r['stage'] in ('step1', 'candidate_validation')
+                and r['evidence_type'] != DOVETAIL and r['q_version'] == 'q0'),
+            'ordinary Step1 evidence has no bound candidate')
     if early:
         rows = tables['metadata/grt_q_segments.tsv']
         _, frozen_paths, frozen_records = load_q_paths(root, 'q0', rows, sources, record_map=q_records.get('q0'))
         _, q1_paths, q1_records = load_q_paths(root, 'q1', rows, sources, record_map=q_records.get('q1'))
         stage1_events = [e for e in events.values() if e['stage'] == 'step1']
-        cuts = Stage0Cuts(early)
         intermediate = dict(frozen_paths)
         for chrom, intervals in cuts.by_chr.items():
             path = frozen_paths[chrom]
@@ -1765,6 +1788,17 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
                 _, paths, _ = load_q_paths(root, q_to, tables["metadata/grt_q_segments.tsv"], sources)
                 _, before_paths, _ = load_q_paths(root, q_from, tables["metadata/grt_q_segments.tsv"], sources)
             selection = document(frozen["selection"])["construction"]
+            windows, endpoints = defaultdict(set), defaultdict(set)
+            for event in late:
+                ev = evidence[event['evidence_ids'][0]]
+                witness = json.loads(artifact(stage, ev['raw_artifact_relpath']).read_bytes())
+                for seg in (witness['left'], witness['right']):
+                    endpoints[event['chr']].add((seg['dataset_name'], seg['contig_name']))
+                for flank in witness['outer_flanks']:
+                    a, b = sorted(flank['projected'])
+                    windows[event['chr']].add((a, b + 1))
+            incident = rival_pair_index(root, matrix, endpoints)
+            rivals = rival_placements(root, selection, inputs, windows)
             pair_cache = {}
         for e in reversed(late):
             require(
@@ -1893,7 +1927,8 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
                 ref_hits={q: locus.alignments(ds, q) for q in names},
                 sources=sources,
                 reference=refs,
-                chromosome=chrom, secondary_limit=locus.secondary_limit(ds),
+                chromosome=chrom, secondary_limit=locus.secondary_limit(ds), rival_hits=rivals[chrom],
+                incident_hits=(*incident[chrom, (ds, names[0])], *incident[chrom, (ds, names[1])]),
             )
             require(
                 actual

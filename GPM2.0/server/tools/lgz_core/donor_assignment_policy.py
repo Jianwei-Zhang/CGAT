@@ -154,7 +154,7 @@ class AssignmentPolicy:
 
     def verify_cached_evidence(self, stage):
         from .stage_io import workspace_join, checkpoint_suppression
-        from .repair_structural import bound_file, guideless_inputs, matrix_pairs
+        from .repair_structural import bound_file, guideless_inputs, matrix_pairs, rival_pair_files
 
         root = self.locus.root
         audit = json.loads(workspace_join(root, f"grt/evidence/{stage}/assignment_decisions.json").read_bytes())
@@ -167,9 +167,12 @@ class AssignmentPolicy:
             cp = json.loads(workspace_join(root, f"grt/checkpoints/{producer}.json").read_bytes())
             _, _, requested = checkpoint_suppression(root, producer, cp)
             if requested:
-                used.update(ds for chrom, ds in requested)
+                selection = json.loads(workspace_join(root, "metadata/grt_q0_selection.json").read_bytes())["construction"]
+                used.update(selection['evidence'])  # uniqueness depends on the other frozen datasets too
                 _, matrix = guideless_inputs(root, self.prepare)
                 matrix_pairs(root, matrix, requested)
+                for chrom in {c for c, _ in requested}:
+                    list(rival_pair_files(root, matrix, chrom, {ds for c, ds in requested if c == chrom}))
         if used:
             bound_file(self.locus.refpath, self.locus.inputs)
             for ds in used:

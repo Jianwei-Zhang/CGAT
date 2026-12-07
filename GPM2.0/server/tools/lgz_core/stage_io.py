@@ -159,6 +159,7 @@ def load_assignment_policy(root, frozen, stage, sources):
     return policy
 
 
+DOVETAIL_COMPETITION = "frozen_source_competition_v1"
 STAGE0_BEFORE_MUMMER = "before_mummer_v1"
 
 

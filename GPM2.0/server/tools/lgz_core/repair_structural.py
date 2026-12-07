@@ -1362,6 +1362,58 @@ def matrix_pairs(root, matrix, wanted):
     return pair_rows, routes
 
 
+def rival_pair_files(root, matrix, chrom, datasets):
+    """Follow only frozen matrix descriptors that involve a candidate endpoint dataset."""
+    desc = workspace_join(root, f'runs/chr_{chrom}/q0_alignment_inputs.json')
+    if desc not in matrix:
+        return
+    doc = json.loads(bound_file(desc, matrix).read_bytes())
+    if doc['version'] != 1 or doc['chromosome'] != chrom:
+        fail('invalid rival matrix descriptor')
+    for entry in doc['alignments']:
+        qds, tds = entry['query_dataset'], entry['target_dataset']
+        if qds in datasets or tds in datasets:
+            yield qds, tds, bound_file(workspace_join(root, entry['paf']), matrix)
+
+
+def rival_pair_index(root, matrix, endpoints):
+    from .structural_support import paf_fields
+    hits = defaultdict(list)
+    for chrom, keys in endpoints.items():
+        for qds, tds, path in rival_pair_files(root, matrix, chrom, {k[0] for k in keys}):
+            with path.open() as stream:
+                for line in stream:
+                    cols = line.split('\t', 6)
+                    if len(cols) < 6:
+                        continue
+                    q, t = (qds, cols[0]), (tds, cols[5])
+                    matched = keys.intersection((q, t))
+                    if q != t and matched:
+                        hit = (q, t, paf_fields(line))
+                        for source in matched:
+                            hits[chrom, source].append(hit)
+    return hits
+
+
+def rival_placements(root, selection, inputs, windows):
+    """Stream the frozen reference PAFs once; retain only hits in candidate loci."""
+    from .structural_support import paf_fields
+    hits = defaultdict(list)
+    if not windows:
+        return hits
+    for ds, evidence in selection['evidence'].items():
+        path = bound_file(workspace_join(root, evidence['artifact']), inputs)
+        with path.open() as stream:
+            for line in stream:
+                fields = line.split('\t', 9)
+                if len(fields) < 9 or fields[5] not in windows:
+                    continue
+                start, end = int(fields[7]), int(fields[8])
+                if any(start < b and a < end for a, b in windows[fields[5]]):
+                    hits[fields[5]].append(((ds, fields[0]), paf_fields(line)))
+    return hits
+
+
 def stage0_dovetails(root, temporary, run_id, q0_paths, gaps, sources, minimap, authorization):
     """Make a private working path and reserve discarded bases before any donor decision."""
     paths = dict(q0_paths)  # plan_dovetails replaces paths, never mutates their input segments
@@ -1510,6 +1562,17 @@ def plan_dovetails(root, temporary, run_id, paths, input_paths, gaps, excluded, 
     wanted_pairs = defaultdict(set)
     for chrom, i, key in plans:
         wanted_pairs[chrom, key[1][0]].add(frozenset((key[1][1], key[2][1])))
+    windows = defaultdict(set)
+    for chrom, _, (_, left, right) in plans:
+        for a in table[left[:2]]:
+            for b in table[right[:2]]:
+                if a['t'] == b['t'] == chrom and a['c'] < b['c'] < a['d'] < b['d'] and 1000 <= a['d']-b['c'] <= 351000:
+                    windows[chrom].add((b['c'], a['d']))
+    endpoints = defaultdict(set)
+    for chrom, _, (_, left, right) in plans:
+        endpoints[chrom].update((left[:2], right[:2]))
+    incident = rival_pair_index(root, matrix, endpoints)
+    rivals = rival_placements(root, selection, inputs, windows)
     pair_rows, routes = matrix_pairs(root, matrix, wanted_pairs)
     # Right to left keeps each pending gap index stable. Resolve final Q2 positions after all cuts.
     for chrom, i, key in reversed(plans):
@@ -1545,7 +1608,8 @@ def plan_dovetails(root, temporary, run_id, paths, input_paths, gaps, excluded, 
         def verify(rows):
             return verify_dovetail(
                 l, r, pair_hits=rows, ref_hits=local, sources=sources, reference=refs, chromosome=chrom,
-                secondary_limit=authorization.assignment_policy.locus.secondary_limit(ds)
+                secondary_limit=authorization.assignment_policy.locus.secondary_limit(ds), rival_hits=rivals[chrom],
+                incident_hits=(*incident[chrom, (ds, q)], *incident[chrom, (ds, t)])
             )
 
         mapped = []

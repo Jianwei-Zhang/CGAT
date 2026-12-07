@@ -70,8 +70,8 @@ class Task:
     after: float = float("-inf")
     heavy: bool = False
     generation: int = 0
+    launch_upper: int = 0
     screen_quote: tuple[int, int] | None = None  # heavy screen quote at native admission
-    shared_at_launch: bool = False
     spiked: bool = False
 
 
@@ -186,6 +186,7 @@ class Policy:
                 return h, h
             if len(c.rows) >= PROBE_ROWS:
                 p = max(2 * b, known)
+                h = max((135 * p + 99) // 100, 4 * b if task.size >= GIANT else 0, 4 * G, task.high)
             return p, h
         if task.size >= GIANT:
             pilot = max((L + 2) // 3, (4 if screen else 16) * b,
@@ -440,7 +441,7 @@ class Policy:
                  and not self.quote_stats(t).frozen and len(self.quote_stats(t).rows) < PROBE_ROWS)
         return self.charges(io, [*rows, (t, 0, 0, 0)], full_wave=blind)
 
-    def charge_row(self, a, peak, private, full_wave):
+    def charge_row(self, a, peak, private, full_wave, *, hard=False):
         p, h = self.prices(a)
         # Do not discount active blind probes if verified room shrinks mid-wave.
         blind = (self.sample.limit >= MIN_PROBE_LIMIT and a.size < min(GIANT, self.tail)
@@ -448,32 +449,28 @@ class Policy:
         quantile = not isinstance(self.sample, AdmissionSample) or isinstance(self.sample, JobProcSample)
         use_p = quantile and not (full_wave or blind) and a.size < min(self.tail, GIANT)
         price = max(p if use_p else h, peak, a.high)
-        shared = (self.measured_screen(a) and not a.heavy and
-                  (a.screen_quote is None or a.shared_at_launch))
-        if shared:
-            price = max(p, peak, a.high)
-            if a.screen_quote is not None:
-                price = max(price, a.screen_quote[0])
-                h = max(h, a.screen_quote[1])
-        elif a.screen_quote is not None:
-            price = max(price, a.screen_quote[1])
+        # Measured screens can grow together between two meter samples. Reserve
+        # every upper, including the launch quote if later observations get cheaper.
+        if hard or a.cohort[0] == "screen":
+            price = max(price, h, a.launch_upper, a.screen_quote[1] if a.screen_quote else 0)
         if a.heavy:
             price = max(price, h, (5 * a.high + 3) // 4)
-        return price, max(0, price-private), max(0, h-price) if shared or a.size < GIANT else 0
+        return price, max(0, price-private), max(0, h-price) if a.size < GIANT else 0
 
-    def components(self, io, rows, full_wave):
+    def components(self, io, rows, full_wave, *, hard=False):
         margin = min(16 * G, self.sample.limit // 12) if isinstance(self.sample, JobProcSample) else 0
         total = residual = io + margin
         spikes = []
         for t, _, peak, private in rows:
-            price, remaining, spike = self.charge_row(t, peak, private, full_wave)
+            price, remaining, spike = self.charge_row(t, peak, private, full_wave, hard=hard)
             total += price
             residual += remaining
             spikes.append(spike)
         return total, residual, sorted(spikes, reverse=True)[:2]
 
     def charges(self, io_budget, active, *, full_wave=False):
-        total, residual, spikes = self.components(io_budget, active, full_wave)
+        hard = any(t.cohort[0] in ("screen", "resolver") for t, *_ in active)
+        total, residual, spikes = self.components(io_budget, active, full_wave, hard=hard)
         return total + sum(spikes), residual + sum(spikes)
 
     def quote_wave(self, rows, io):
@@ -488,13 +485,17 @@ class Policy:
             band = k[:2] + k[3:]
             high, ratio = snap._priors.get(band, (0, 0))
             snap._priors[band] = max(high, c.high), max(ratio, c.ratio)
-        waves = [snap.components(io, rows, blind) for blind in (False, True)]
+        hard_active = any(t.cohort[0] in ("screen", "resolver") for t, *_ in rows)
+        waves = {blind: snap.components(io, rows, blind) for blind in (False, True)} if not hard_active else {}
+        # A first screen also reserves every running full worker at its upper.
+        hard_wave = snap.components(io, rows, False, hard=True)
         def cost(t):
             cohort = snap.quote_stats(t)
             blind = bool(t.size < min(snap.tail, GIANT) and snap._task_room(t) and
                          not cohort.frozen and len(cohort.rows) < PROBE_ROWS)
-            total, residual, spikes = waves[blind]
-            p, r, s = snap.charge_row(t, 0, 0, blind)
+            hard = hard_active or t.cohort[0] in ("screen", "resolver")
+            total, residual, spikes = hard_wave if hard else waves[blind]
+            p, r, s = snap.charge_row(t, 0, 0, blind, hard=hard)
             surcharge = sum(sorted([*spikes, s], reverse=True)[:2])
             return total + p + surcharge, residual + r + surcharge
         return cost

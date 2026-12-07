@@ -186,7 +186,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
-def generated_dovetail_package(parent, *, pair_evidence=True, stage0=False, mixed=False, rival=False, overlap=4000, toggle=False, late_only=False):
+def generated_dovetail_package(parent, *, pair_evidence=True, stage0=False, mixed=False, rival=False, overlap=4000, toggle=False, late_only=False, distinct=False):
     """A tiny producer-to-import fixture; aligners return injected rows only."""
     import json, os, subprocess, sys
     from pathlib import Path
@@ -199,7 +199,7 @@ def generated_dovetail_package(parent, *, pair_evidence=True, stage0=False, mixe
     parent = Path(parent)
     span = 6000 + overlap
     placed = span + 6000
-    declined = not pair_evidence or rival or overlap > 350000
+    declined = distinct or not pair_evidence or rival or overlap > 350000
     size = placed + 16000 if mixed else placed
     f = EvidenceFixture({"chr1": size})
     seq = dna(size, 7781)
@@ -210,6 +210,10 @@ def generated_dovetail_package(parent, *, pair_evidence=True, stage0=False, mixe
     b = f.source("right", reverse_complement(right), "assembly")
     f.ref(a, (0, span), (0, span))
     f.ref(b, (0, span), (6000, placed), strand="-")
+    if distinct:
+        rival_key = f.source('right_other', reverse_complement(right), 'assembly')
+        f.ref(rival_key, (0, span), (6000, placed), strand='-')
+        f.pair(a, rival_key, (6000, span), (6000, span), strand='-')
     if mixed:
         tail = f.source("tail", seq[placed + 200:], "assembly")
         f.ref(tail, (0, size - placed - 200), (placed + 200, size))
@@ -376,6 +380,39 @@ class GuidelessPublicationTests(unittest.TestCase):
                     candidate.update(terminal='5prime', target_end=1)
                 self.assertEqual(frame.try_accept(candidate), 'donor_reintroduces_trimmed_overlap')
 
+    def test_report_projects_both_anchors_through_stage0_seam(self):
+        import json, tempfile
+        from report_repair_story import capture_step1_anchors, capture_step1_evidence
+        from server.tools.run_outer_checkpoints import OuterCheckpointManager
+        with tempfile.TemporaryDirectory() as parent:
+            root = generated_dovetail_package(parent, stage0=True, mixed=True, overlap=24000)
+            result = json.loads((root / 'grt/evidence/step1/result.json').read_bytes())
+            winner = next(e['event_id'] for e in result['events'] if e['status'] == 'accepted' and e['source'])
+            for anchors in (capture_step1_anchors(root, result)[winner],
+                            capture_step1_evidence(root, result)[winner]['anchors']):
+                self.assertEqual([a['q'] for a in anchors], [[26000, 30000], [54100, 60100], [60200, 70200]])
+            manager = OuterCheckpointManager(root)
+            manager.record_lgz_outputs('grt_step1')
+            valid, reason = manager.fast_validate('grt_step1')
+            self.assertTrue(valid, reason)
+
+    def test_strict_rejects_false_public_patch_locus(self):
+        import tempfile
+        from server.tools.lgz_core.common import read_tsv, write_tsv
+        from server.tools.lgz_core.contract.validator import validate_contract, ContractError
+        with tempfile.TemporaryDirectory() as parent:
+            root = generated_dovetail_package(parent, stage0=True, mixed=True, overlap=24000)
+            path = root / 'metadata/grt_evidence_registry.tsv'
+            rows = read_tsv(path)
+            for kind in ('mummer_gap_anchor_pair', 'patch_flank_revalidation'):
+                row, = [r for r in rows if r['evidence_type'] == kind and r['status'] == 'accepted']
+                self.assertEqual((row['target_start'], row['target_end']), ('60101', '60200'))
+                row.update(target_start='1', target_end='1')
+                write_tsv(path, list(row), rows)
+                with self.assertRaisesRegex(ContractError, 'projected candidate locus'):
+                    validate_contract(root, publication=True)
+                row.update(target_start='60101', target_end='60200')
+
     def test_late_fallback_can_still_verify_an_untouched_join(self):
         import tempfile
         with tempfile.TemporaryDirectory() as parent:
@@ -388,7 +425,7 @@ class GuidelessPublicationTests(unittest.TestCase):
 
     def test_stage0_rival_and_oversize_fall_back_to_screen(self):
         import tempfile
-        for kwargs in ({'rival': True}, {'overlap': 350001}):
+        for kwargs in ({'rival': True}, {'distinct': True}, {'overlap': 350001}):
             with self.subTest(kwargs=kwargs), tempfile.TemporaryDirectory() as parent:
                 generated_dovetail_package(parent, stage0=True, **kwargs)
 

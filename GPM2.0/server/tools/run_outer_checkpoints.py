@@ -29,7 +29,7 @@ try:
     from lgz_contract import ContractError, validate_contract
     from lgz_core.contract.schema import DEFAULT_SCHEMA_PATH
     from lgz_core.contract.validation_pass import signature as validation_signature, write_handoff
-    from lgz_core.stage_io import atomic_write_json as write_evidence_summary, stage0_mode
+    from lgz_core.stage_io import atomic_write_json as write_evidence_summary, stage0_mode, DOVETAIL_COMPETITION
     from run_orchestration import (
         CHECKPOINT_SCHEMA_VERSION,
         EXECUTION_ENGINE_VERSION,
@@ -47,7 +47,7 @@ except ModuleNotFoundError:  # Imported as server.tools.run_outer_checkpoints.
     from .lgz_contract import ContractError, validate_contract
     from .lgz_core.contract.schema import DEFAULT_SCHEMA_PATH
     from .lgz_core.contract.validation_pass import signature as validation_signature, write_handoff
-    from .lgz_core.stage_io import atomic_write_json as write_evidence_summary, stage0_mode
+    from .lgz_core.stage_io import atomic_write_json as write_evidence_summary, stage0_mode, DOVETAIL_COMPETITION
     from .run_orchestration import (
         CHECKPOINT_SCHEMA_VERSION,
         EXECUTION_ENGINE_VERSION,
@@ -189,6 +189,9 @@ class OuterCheckpointManager:
                 payload = cp.get("fingerprint_payload", {})
                 decision["stage0_dovetail"] = (payload.get("stage0_dovetail", "legacy")
                                                if payload.get("assignment_policy") else "not_applicable")
+            if stage in ('step1', 'step2'):
+                payload = cp.get("fingerprint_payload", {})
+                decision[stage + '_competition'] = (payload.get('dovetail_competition') if payload.get("assignment_policy") else "not_applicable")
             paths.extend(self._server_artifact(rel) for rel in cp["output_hashes"])
         atomic_write_json(self.checkpoint_path(unit_id), dict(workflow=WORKFLOW, kind="lgz", status="success",
                           unit_id=unit_id, outputs=self._identities(paths), **decision))
@@ -208,11 +211,16 @@ class OuterCheckpointManager:
             if "step1" in LGZ_STAGE_MAP.get(unit_id, ()) and cp.get("stage0_dovetail") not in (
                     "not_applicable", stage0_mode()):
                 return False, "Step1 dovetail precedence differs or is not recorded"
+            for stage in LGZ_STAGE_MAP.get(unit_id, ()):
+                if (stage == 'step2' or stage == 'step1' and cp.get('stage0_dovetail') not in ('disabled', 'not_applicable')):
+                    if stage + '_competition' not in cp or cp[stage + '_competition'] not in (DOVETAIL_COMPETITION, 'not_applicable'):
+                        return False, "dovetail competition policy differs or is not recorded"
             for record in cp["outputs"]:
                 path = self._server_artifact(record["path"])
                 size = record["size"]
                 if (type(size) is not int or not path.is_file() or path.stat().st_size != size
-                        or size == 0 and path.suffix != ".paf"):
+                        or size == 0 and path.suffix not in {".paf", ".log", ".coords"}
+                        and not (cp.get("kind") == "lgz" and path.name in {"query.fa", "events.jsonl"})):
                     return False, f"missing or resized output: {path}"
             return True, "checkpoint output sizes match"
         except (AttributeError, OSError, TypeError, KeyError, ValueError, OrchestrationContractError) as exc:

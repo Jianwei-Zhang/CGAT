@@ -117,6 +117,11 @@ class PreparedMummerInput:
 
 
 
+# Fence callbacks retain their two-argument interface. Only a coordinator in a
+# live collection has this handle; pool workers never recursively acquire it.
+resolver_execution = ContextVar("mummer_resolver_execution", default=None)
+
+
 @dataclass
 class MummerExecution:
     """One collection's immutable inputs and globally bounded worker pool."""
@@ -165,6 +170,17 @@ class MummerExecution:
             return self.gate.submit_task(size, query_bp, fn, args, key,
                                          (kind, json_hash(recipe), query_digest, size.bit_length()), probe=probe)
         return self.gate.submit(size, query_bp, fn, args, query_scope=query_digest)
+
+    def validation(self, target_bp, query_bp, identity, fn, args):
+        """One native CPU slot and a target/query-sized memory reservation, like a partition."""
+        if isinstance(self.gate, mummer_controller.Controller):
+            cohort = ("resolver", "minimap2", identity, target_bp.bit_length())
+            future = self.gate.submit_task(target_bp, query_bp, fn, args, identity, cohort)
+        elif self.gate:
+            future = self.gate.submit(target_bp, query_bp, fn, args, query_scope=identity, strict_budget=True)
+        else:
+            future = self.submit(fn, *args)
+        return future.result()
 
     def cache_lock(self, directory: Path):
         # Screen records intentionally omit chromosome names. Equal windows in
@@ -355,8 +371,10 @@ class WorkerCharge:
     group: int | None = None
     rss: int = 0
     peak: int = 0
+    admitted_reserve: int = 0
     pilot_reserve: int = 0
     query_scope: object = None
+    strict_budget: bool = False
 
 
 def _growth_debt(history, now, used, window, interval):
@@ -495,7 +513,7 @@ class MemoryGate:
         factor = max(scale, (5 * scale + 3) // 4 if measured and self.surge_factor > 1 else self.surge_factor * 1024)
         if not self.calibrated:
             factor = max(factor, self.wave_scale)
-        return max(charge.pilot_reserve, self._pilot_reserve(charge), charge.peak,
+        return max(charge.admitted_reserve, charge.pilot_reserve, self._pilot_reserve(charge), charge.peak,
                    (charge.base * factor + 1023) // 1024)
 
     def _pilot_reserve(self, charge):
@@ -573,12 +591,14 @@ class MemoryGate:
                     self._set_sample(sample)
                     self._apply_native(readings, self.live_checked_at)
 
-    def submit(self, size, query, fn, args, *, query_scope=None):
+    def submit(self, size, query, fn, args, *, query_scope=None, strict_budget=False):
         self._refresh_live()
         future = Future()
         with self.lock:
             if self.failure is None:
-                self.pending.append((WorkerCharge(size, self.base(size, query), query_scope=query_scope or query), future, fn, args))
+                charge = WorkerCharge(size, self.base(size, query), query_scope=query_scope or query,
+                                      strict_budget=strict_budget)
+                self.pending.append((charge, future, fn, args))
                 self.dispatch()
             else:
                 future.set_exception(self.failure)
@@ -647,6 +667,10 @@ class MemoryGate:
             paused = self.running and self.braked
             for i, (charge, future, fn, args) in enumerate(() if paused else self.pending):
                 est = self._estimate(charge)
+                if charge.strict_budget and self.budget is not None and est > self.budget:
+                    if self.running:
+                        continue
+                    break  # An oversized resolver must not use the single blind MUMmer pilot.
                 # Ordinary partitions may already have opened every global slot.
                 # Above two tails, require measured peers in this band AND a
                 # fresh warmup sample since the last tail admission. No saved
@@ -684,6 +708,10 @@ class MemoryGate:
             self.pending.pop(i)
             if not future.set_running_or_notify_cancel():
                 continue
+            if charge.strict_budget and self.budget is not None and est > self.budget:
+                future.set_exception(RuntimeError("resolver reservation exceeds collection memory budget"))
+                continue
+            charge.admitted_reserve = est
             charge.pilot_reserve = self._pilot_reserve(charge)
             self.running[future] = charge
             self.started_at[future] = now
@@ -747,8 +775,8 @@ def configured_gate(pool, capacity, sizes, sample, cancel, stack):
     if mode not in {"shadow", "adaptive"}: raise ValueError("invalid GPM_MUMMER_GATE_MODE")
     grant = (sample.own, sample.own_source, sample.limit)
     fast = mummer_controller.bounded_read(lambda: job_headroom.fast_job_sample(grant))
-    if fast is None and sample.own_source == 'scheduler_unavailable' and job_headroom.resources._donau_job_id(Path('/proc')):
-        # One bounded cold-start retry, never poll djob per partition.
+    if fast is None and job_headroom.retryable_meter(sample):
+        # One bounded cold-start retry, never poll the scheduler per partition.
         time.sleep(1)
         grant = job_headroom.scheduler_headroom(include_limit=True)
         fast = mummer_controller.bounded_read(lambda: job_headroom.fast_job_sample(grant))
@@ -1589,7 +1617,13 @@ def cached_mummer_chromosome(
                 (temporary / 'screen_windows.json').write_text(json.dumps({**header, 'full_query_sha256': full_digest, 'coords_sha256': combined,
                     'partitions': entries}, indent=2) + '\n')
             validated_rows = decode(temporary)
-            needed = resolve_fences(chromosome, validated_rows) if direct and resolve_fences else set()
+            needed = set()
+            if direct and resolve_fences:
+                token = resolver_execution.set(execution)
+                try:
+                    needed = resolve_fences(chromosome, validated_rows)
+                finally:
+                    resolver_execution.reset(token)
             if not needed:
                 break
             if not needed.keys() <= results.keys() - triggers.keys():

@@ -5,7 +5,6 @@ from concurrent.futures import Future, InvalidStateError
 from contextvars import ContextVar
 from dataclasses import dataclass
 from itertools import count
-import logging
 import os
 from threading import Event, Lock, Thread
 from queue import Empty, Full, Queue
@@ -15,7 +14,6 @@ import time
 from . import job_headroom, mummer_attempt, mummer_rss
 from .mummer_policy import G, GIANT, Policy, Task, screen_spike
 
-log = logging.getLogger(__name__)
 shadow_task = ContextVar("shadow_mummer_task", default=None)
 
 
@@ -122,6 +120,7 @@ class Controller:
         self.mode = mode
         self.policy = Policy(sample, legacy.capacity, legacy.tail, reserve) if sample else None
         self.grant = grant
+        self.state_sink = Lock()
         self.last_state_log = float("-inf")
         self.grant_at = time.monotonic()
         self.grant_busy = False
@@ -209,16 +208,11 @@ class Controller:
                         projected = self.policy.fits(
                             t, [(p, 0, p.high, 0) for p in self.shadow_active.values()], time.monotonic()
                         )
-                        print(
-                            f"LGZ MUMmer shadow: key={key} admit={projected} prices={self.policy.prices(t)}",
-                            flush=True,
-                        )
+                        line = f"LGZ MUMmer shadow: key={key} admit={projected} prices={self.policy.prices(t)}"
                     else:
-                        print(
-                            f"LGZ MUMmer shadow: key={key} recommendation=legacy reason=no-verified-sample",
-                            flush=True,
-                        )
+                        line = f"LGZ MUMmer shadow: key={key} recommendation=legacy reason=no-verified-sample"
                     self.shadow_active[t.ticket] = t
+                self._emit_state(line)
                 token = shadow_task.set(t)
                 try:
                     result = fn(*args)
@@ -231,7 +225,8 @@ class Controller:
                     with self.lock:
                         self.shadow_active.pop(t.ticket, None)
 
-            return self.legacy.submit(size, query, shadow, (), query_scope=cohort[2])
+            return self.legacy.submit(size, query, shadow, (), query_scope=cohort[2],
+                                      **({"strict_budget": True} if cohort[0] == "resolver" else {}))
         work = Work(t, fn, args, Future(), time.monotonic(), query, io_budget, probe)
         with self.lock:
             if self.failure or self.stop.is_set():
@@ -308,10 +303,7 @@ class Controller:
                 if grant_age <= 90 and self.transient_misses < 3:
                     return
                 self.loss = True
-                print(
-                    f"LGZ MUMmer: fast capability lost ({reason}); drain to legacy",
-                    flush=True,
-                )
+                self._emit_state(f"LGZ MUMmer: fast capability lost ({reason}); drain to legacy")
                 return
             if (
                 now - s.at > 4
@@ -325,10 +317,7 @@ class Controller:
                     else "meter_identity_changed"
                 )
                 self.loss = True
-                print(
-                    f"LGZ MUMmer: fast capability lost ({reason}); drain to legacy",
-                    flush=True,
-                )
+                self._emit_state(f"LGZ MUMmer: fast capability lost ({reason}); drain to legacy")
                 return
             self.transient_misses = 0
             previous_at = self.sample.at
@@ -347,41 +336,44 @@ class Controller:
             active = self._rows()
             self.policy.tick(s, active, bool(self.pending),
                              saturated=self.saturated_epoch or len(active) >= self.policy.width)
-            self._report_state(now, active)
+            line = self._state_line(now, active)
             self.saturated_epoch = False
             if s.at > max(self.last_exit, previous_at):
                 self.samples_since_exit += 1
-            if isinstance(s, job_headroom.AdmissionSample):
-                # RSS omits page cache/kernel charges, and a shared ancestor may
-                # include siblings. Use these for pacing, never to request a kill.
+            self._pressure_epoch(s, now)
+        if line is not None:
+            self._emit_state(line)
+
+    def _pressure_epoch(self, s, now):
+        if isinstance(s, job_headroom.AdmissionSample):
+            return  # no verified reclaim signal from an admission-only sample
+        if self.policy.alarm and s.own * 100 <= 12 * s.limit:
+            if self.critical_since is None:
+                self.critical_since = now
+            if now - self.critical_since >= 30:
+                raise RuntimeError(
+                    f"MUMmer sustained critical job pressure: limit={s.limit}, headroom={s.own}; not retrying"
+                )
+        else:
+            self.critical_since = None
+        if self.loss or self.victim or self.drain_only:
+            return
+        if self.relief is not None:
+            if self.samples_since_exit < 2 or now - self.release_at < 5:
                 return
-            if self.policy.alarm and s.own * 100 <= 12 * s.limit:
-                if self.critical_since is None:
-                    self.critical_since = now
-                if now - self.critical_since >= 30:
-                    raise RuntimeError(
-                        f"MUMmer sustained critical job pressure: limit={s.limit}, headroom={s.own}; not retrying"
-                    )
-            else:
-                self.critical_since = None
-            if self.loss or self.victim or self.drain_only:
-                return
-            if self.relief is not None:
-                if self.samples_since_exit < 2 or now - self.release_at < 5:
-                    return
-                if s.own > self.relief:
-                    self.relief = None
-                elif self.policy.alarm:
-                    self.drain_only = True
-                    log.warning("No verified reclaim; draining without further signals")
-                    return
-            if not self.policy.alarm or now - self.release_at < 5:
-                return
-            self.signals = [x for x in self.signals if now - x < 30]
-            if len(self.signals) >= 2:
+            if s.own > self.relief:
+                self.relief = None
+            elif self.policy.alarm:
                 self.drain_only = True
+                self._emit_state("No verified reclaim; draining without further signals")
                 return
-            self._request(s, now)
+        if not self.policy.alarm or now - self.release_at < 5:
+            return
+        self.signals = [x for x in self.signals if now - x < 30]
+        if len(self.signals) >= 2:
+            self.drain_only = True
+            return
+        self._request(s, now)
 
     def _request(self, s, now):
         if self.victim is not None:
@@ -414,13 +406,28 @@ class Controller:
         self.victim = victim
         self.relief = s.own
         self.signals.append(now)
-        print(
-            f"LGZ MUMmer memory eviction request: key={victim.task.key} generation={victim.task.generation} pgid={victim.group}",
-            flush=True,
-        )
+        self._emit_state(f"LGZ MUMmer memory eviction request: key={victim.task.key} "
+                         f"generation={victim.task.generation} pgid={victim.group}")
         return True
 
-    def _report_state(self, now, rows):
+    def _emit_state(self, line):
+        # One outstanding writer at most. A stalled pipe drops later snapshots;
+        # neither the watchdog nor close() waits for the logging destination.
+        if not self.state_sink.acquire(blocking=False):
+            return
+        def emit():
+            try:
+                print(line, flush=True)
+            except OSError:
+                pass
+            finally:
+                self.state_sink.release()
+        try:
+            Thread(target=emit, daemon=True).start()
+        except RuntimeError:
+            self.state_sink.release()
+
+    def _state_line(self, now, rows):
         if now - self.last_state_log < 60:
             return
         self.last_state_log = now
@@ -451,10 +458,10 @@ class Controller:
                 reason = p.refusal(w.task, rows, now, io) or "none"
         cap = p.sample.limit - p.b0 - p.reserve
         room = min(p.sample.bound - p.reserve, p.sample.host - min(16 * G, 15 * p.sample.limit // 100))
-        print(f"LGZ MUMmer adaptive state: width={p.width} cap={p.capacity} active={len(self.active)} "
+        return (f"LGZ MUMmer adaptive state: width={p.width} cap={p.capacity} active={len(self.active)} "
               f"pending={len(self.pending)} braked={p.braked} alarm={p.alarm} debt_gib={p.debt/G:.2f} "
               f"b0_gib={p.b0/G:.2f} static_gib={static/G:.2f}/{cap/G:.2f} residual_gib={residual/G:.2f}/{room/G:.2f} "
-              f"frozen={sum(c.frozen for c in p.cohorts.values())} first_refusal={reason}", flush=True)
+              f"frozen={sum(c.frozen for c in p.cohorts.values())} first_refusal={reason}")
 
     def _rows(self):
         return [(a.task, a.rss, a.peak, a.private) for a in self.active.values() if not a.io_budget]
@@ -512,7 +519,8 @@ class Controller:
             return
         # Legacy gate owns every admission after drain. The public future is not resubmitted.
         try:
-            f = self.legacy.submit(w.task.size, w.query, w.fn, w.args, query_scope=w.task.cohort[2])
+            f = self.legacy.submit(w.task.size, w.query, w.fn, w.args, query_scope=w.task.cohort[2],
+                                   **({"strict_budget": True} if w.task.cohort[0] == "resolver" else {}))
         except BaseException as exc:
             fail_pending(w, exc)
             return
@@ -595,9 +603,10 @@ class Controller:
         if not a.io_budget:
             t.spiked = False
             a.admit_price, a.admit_upper = self.policy.prices(t)
-            if self.policy.screen_partition(t):
-                t.shared_at_launch = self.policy.measured_screen(t)
+            t.launch_upper = a.admit_upper
+            if t.cohort[0] == "screen":
                 t.screen_quote = (a.admit_price, a.admit_upper)
+            if self.policy.screen_partition(t):
                 self.policy.last_screen_launch = now
             if t.size >= self.policy.tail:
                 self.policy.last_tail = now
@@ -890,6 +899,7 @@ class Controller:
                 if t.key not in self.published:
                     self.policy.stats(t).observe(t.key, t.base, a.measured)
                     self.published.add(t.key)
+            t.launch_upper = 0
             t.screen_quote = None  # the next generation must qualify independently
             t.spiked = False
             self.cpu_us += a.cpu_us

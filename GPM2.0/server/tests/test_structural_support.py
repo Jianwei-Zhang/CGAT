@@ -261,7 +261,7 @@ class GuidelessKernelTests(unittest.TestCase):
         from server.tools.lgz_core.structural_support import verify_dovetail, paf_fields
         from server.tools.lgz_core.common import reverse_complement
 
-        def run(indel=0, sub=0, orientation="+", competitor=False, overhang=False):
+        def run(indel=0, sub=0, orientation="+", competitor=False, overhang=False, distinct=None):
             ov = dna(25000 - indel, 42)
             left = dna(3000, 45) + ov[:8000] + "G" * indel + ov[8000:]
             after = dna(3200, 46)
@@ -333,6 +333,13 @@ class GuidelessKernelTests(unittest.TestCase):
                 0,
             )
             rows = [pair]
+            if distinct:
+                sources['ds', 'other'] = sources['ds', 'r']
+                if distinct == 'pair':
+                    rows.append(pair.replace('\tr\t', '\tother\t'))
+                if distinct == 'reference':
+                    refs['other'] = [dict(refs['r'][0], q='other')]
+
             if competitor:
                 rows.append(
                     hit(
@@ -355,6 +362,9 @@ class GuidelessKernelTests(unittest.TestCase):
                 l, r, pair_hits=rows, ref_hits=refs, sources=sources, reference={"chr": ref}, chromosome="chr"
             )
 
+        self.assertIsNone(run(distinct='pair'))
+        self.assertIsNone(run(distinct='reference'))
+        self.assertIsNotNone(run(distinct='no_hit'))
         self.assertIsNotNone(run(indel=50))
         self.assertIsNone(run(indel=51))
         self.assertIsNotNone(run(sub=125))

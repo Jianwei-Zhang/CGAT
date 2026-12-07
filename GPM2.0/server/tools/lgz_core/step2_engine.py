@@ -830,6 +830,7 @@ def run_step2(
         "engine_sha256": ENGINE_SHA256,
         "stage": stage,
         "source_authorization": authorization.fingerprint,
+        **({"dovetail_competition": DOVETAIL_COMPETITION} if authorization.assignment_policy else {}),
         **({"stage0_mask_sha256": stage0_mask} if stage0_mask is not None else {}),
         **({"assignment_policy": authorization.assignment_policy.binding, "assignment_proof_inputs": authorization.assignment_policy.input_identity} if authorization.assignment_policy else {}),
         "q_version": "q1",
