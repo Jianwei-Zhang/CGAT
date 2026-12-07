@@ -118,6 +118,25 @@ def supplied_version(layout, tool, receipt, files, final, *, quick, transaction,
     return dict(tool=tool, fasta=path, absolute=absolute, sha256=expected, edits=edits, tracks=tracks, geometry_note=geometry_note)
 
 
+def _seal_matches_final_path(layout, seal, original, expected_sha):
+    entry = seal.get(original)
+    if entry is None:
+        return False
+    if isinstance(entry, str):
+        return entry == expected_sha
+    if isinstance(entry, dict):
+        src = physical(layout.root, layout.relative('metadata/grt_final_path.json'))
+        if not src.is_file():
+            return False
+        st = src.stat()
+        return (
+            entry.get('size') == st.st_size
+            and entry.get('mtime_ns') == st.st_mtime_ns
+            and sha256_file(src) == expected_sha
+        )
+    return False
+
+
 def final_versions(layout, lgz, ref, batch, pickup, mode, verify_content=False, recover_gap_positions=False):
     gap_args = (lgz.get('gap_inventory', {}), recover_gap_positions)
     if mode in ('lgz_failed','manual_only') or (batch or {}).get('status')=='invalidated': return []
@@ -142,8 +161,9 @@ def final_versions(layout, lgz, ref, batch, pickup, mode, verify_content=False, 
         if (binding.get('assembly_sha256'),binding.get('final_path_sha256'))!=(f.get('assembly.fa'),f.get('final_path.json')): return []
         # Bind this baseline to the report's run or invocation instead of accepting a stale directory.
         seal=(batch or {}).get('baseline_inputs') or {}; original=str(layout.path('metadata/grt_final_path.json'))
-        if (original in seal and seal[original]!=f['final_path.json'] or lgz.get('final_fasta_sha256') not in (None,f['assembly.fa'])
-                or not (seal.get(original)==f['final_path.json'] or lgz.get('final_fasta_sha256')==f['assembly.fa'])): return []
+        seal_ok = _seal_matches_final_path(layout, seal, original, f['final_path.json'])
+        if (original in seal and not seal_ok or lgz.get('final_fasta_sha256') not in (None,f['assembly.fa'])
+                or not (seal_ok or lgz.get('final_fasta_sha256')==f['assembly.fa'])): return []
         final=checked_json(layout,folder,'final_path.json',f)
         return [supplied_version(layout,'lgz',r,f,final,quick=quick,transaction=f['final_path.json'],edits=None,verify_content=verify_content,gap_args=gap_args)]
     ck='grt/checkpoints/finalize.json'

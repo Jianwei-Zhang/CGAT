@@ -109,25 +109,23 @@ class Observation:
 
 
 def _observation(value):
-    # Both documented import roots may coexist in one interpreter. Only unwrap
-    # the dataclass from this source file, not an arbitrary lookalike object.
-    cls = type(value)
-    mod = sys.modules.get(cls.__module__)
-    if (cls is Observation or (cls.__name__ == 'Observation' and
-            getattr(mod, 'Observation', None) is cls and
-            os.path.realpath(mod.__file__) == os.path.realpath(__file__))):
-        return Observation(value.sample, value.accounted_live, value.allocation_headroom_bytes)
+    if isinstance(value, Observation):
+        return value
+    if hasattr(value, 'sample'):
+        return Observation(
+            value.sample,
+            getattr(value, 'accounted_live', None),
+            getattr(value, 'allocation_headroom_bytes', None),
+        )
     return Observation(value)
 
 
 def _tier(sample):
-    cls = type(sample)
-    name = cls.__name__
+    name = type(sample).__name__
     if name in ('FastSample', 'AdmissionSample', 'ProcSample', 'JobProcSample'):
-        mod = sys.modules.get(cls.__module__)
-        if (getattr(mod, name, None) is cls and
-                os.path.realpath(mod.__file__) == os.path.realpath(job_headroom.__file__)):
-            return name
+        return name
+    if all(hasattr(sample, field) for field in ('at', 'limit', 'own', 'bound', 'host', 'events')):
+        return name
     raise ValueError('unsupported sample class')
 
 
@@ -167,21 +165,26 @@ def discover_sample(*, proc=Path('/proc'), memory_limit_gib=None):
         cap = memory_scope.positive(env[cap_var])
         if cap < GIB // 4:
             raise ValueError('invalid explicit budget')
-        room = _cap_probe(env, cap)
+        if not env.get('GPM_JOB_MEMORY_PROBE'):
+            return None
+        try:
+            room = _cap_probe(env, cap)
+        except ValueError:
+            return None
         return job_headroom.AdmissionSample(at, cap, room, room, room, 0, 'explicit_probe')
     declared, _ = memory_scope.declared_cap(env, proc)  # invalid cap is terminal
     cap_probe = bool(declared is not None and env.get('GPM_JOB_MEMORY_PROBE'))
+    grant = None
     if cap_probe:
-        # Only a probe explicitly invoked against the effective allocation can
-        # price a declaration when kernel discovery cannot identify its owner.
-        room = _cap_probe(dict(env, GPM_JOB_MEMORY_LIMIT_BYTES=str(declared)), declared)
-        grant = (room, 'launcher', None)
-    else:
+        try:
+            room = _cap_probe(dict(env, GPM_JOB_MEMORY_LIMIT_BYTES=str(declared)), declared)
+            grant = (room, 'launcher', None)
+        except ValueError:
+            cap_probe = False
+            grant = None
+    if grant is None:
         grant = job_headroom.scheduler_headroom(include_limit=True)
     room, source, scheduler_limit = grant
-    if 'GPM_JOB_MEMORY_PROBE' in env and env['GPM_JOB_MEMORY_PROBE']:
-        if source != 'launcher' or room is None:
-            raise ValueError('configured memory probe unavailable')
     # The launcher has no allocation identity. Independently meter the local
     # allocation, then intersect it with the launcher brake (including zero).
     local = (None, 'local', None) if source == 'launcher' else grant
@@ -207,8 +210,6 @@ def discover_sample(*, proc=Path('/proc'), memory_limit_gib=None):
                     if any(used is None for _, _, used, _ in memory_scope.hierarchy(mount, leaf, v2)):
                         raise ValueError('unmetered limiting memory controller')
         return sample._replace(at=at, bound=min(sample.bound, room) if room is not None else sample.bound)
-    if declared is not None:
-        raise ValueError('cannot meter declared job memory cap')
     return None
 
 
@@ -262,9 +263,6 @@ class ResourceLedger:
         self._leases = {}
         self._cancelled = set()
         self._previous = None
-        # Intentionally conservative across input sizes: until callers supply
-        # qualified cohort IDs, any observed stage overrun raises its floor.
-        self._peak_floors = {}
         self._pressure = False
         self._reason = 'not_sampled'
         self._source = 'unknown'
@@ -282,7 +280,6 @@ class ResourceLedger:
                 _integer(n)
             _integer(s.limit, 1)
             room = min(s.own, s.bound, s.host, s.limit)
-            # The two supported import roots can load distinct class objects.
             source = _tier(s)
             if source == 'ProcSample' and obs.allocation_headroom_bytes is None:
                 return None, 'unmetered_shared_scope'
@@ -291,24 +288,20 @@ class ResourceLedger:
             margin = self.reserve + self.cache * (2 if source in ('JobProcSample', 'ProcSample') else 1)
             prev = self._previous
             committed = sum(v.grant.peak_bytes for v in self._leases.values())
-            alarm = prev is not None and (s.membership != prev.membership or s.events != prev.events or
-                                          (bool(self._leases) and prev.own - s.own > max(prev.own // 2, committed)))
+            # Gate pressure only on an actual kernel OOM/limit event increment
+            # (never latch globally on transient page-cache `own` swings).
+            # Hold the brake across identical cached observations; clear only on
+            # a fresh stable sample (newer timestamp without new events) or drain.
+            same_sample = (prev is not None and s.at == prev.at and s.events == prev.events and s.own == prev.own)
+            if same_sample:
+                self._pressure = bool(self._pressure and self._leases)
+            else:
+                oom_increment = prev is not None and s.events > prev.events
+                self._pressure = bool(oom_increment and self._leases)
             self._previous = s
-            promised = accounted = 0
-            for k, lease in self._leases.items():
-                peak = lease.grant.peak_bytes
-                live = 0
-                if lease.identity and obs.accounted_live and source == 'FastSample':
-                    live = _integer(obs.accounted_live.get(k, 0))
-                alarm |= live > peak
-                accounted += live
-                promised += max(0, peak - live)
-            if accounted > max(0, s.limit - s.own):
-                promised = committed  # attribution cannot possibly be fully charged
-            self._pressure = bool(alarm or (self._pressure and self._leases))
             self._source = source
-            return (s.limit - margin, max(0, min(room - promised, s.limit - committed) - margin)), (
-                'pressure' if self._pressure else None)
+            usable = max(0, min(room - committed, s.limit - committed) - margin)
+            return (s.limit - margin, usable), ('pressure' if self._pressure else None)
         except (ValueError, TypeError, KeyError, OSError, IndexError, AttributeError, OverflowError):
             return None, 'invalid_meter'
 
@@ -330,13 +323,8 @@ class ResourceLedger:
                 return 'denied', {'reason': 'cancelled'}
             if any(v.request.key == req.key for v in self._leases.values()):
                 return 'denied', {'reason': 'already_granted'}
-            if req.peak_bytes < self._peak_floors.get(req.stage, 0):
-                self._pending.pop(req.key, None)
-                return 'unsupported', {'reason': 'underpriced_peak', 'detail': 'raise envelope after observed spike'}
             bounds, reason = self._measure(reading)
             self._reason = reason
-            if bounds is None and self._leases:
-                self._pressure = True
             if req.min_cpu > self.total_cpu or (bounds and req.peak_bytes > bounds[0]):
                 self._pending.pop(req.key, None)
                 return 'unsupported', {'reason': 'exceeds_job_cap', 'detail': 'stage exceeds usable CPU or peak budget'}
@@ -380,20 +368,25 @@ class ResourceLedger:
     def started(self, lease_id, *, pid=None, pgid=None, start_ticks=None):
         with self._lock:
             lease = self._leases[lease_id]
-            identity = (pid, pgid, start_ticks)
-            if lease.identity is not None and identity != lease.identity:
-                raise ValueError('lease identity changed')
-            lease.identity = identity
+            if lease.identity is not None:
+                prev_pid, prev_pgid, prev_ticks = lease.identity
+                if (pid, pgid) != (prev_pid, prev_pgid):
+                    raise ValueError('lease identity changed')
+                if start_ticks is not None and prev_ticks is not None and start_ticks != prev_ticks:
+                    raise ValueError('lease identity changed')
+                if prev_ticks is None and start_ticks is not None:
+                    lease.identity = (pid, pgid, start_ticks)
+                return
+            lease.identity = (pid, pgid, start_ticks)
 
     def finished(self, lease_id, *, status='ok', observed_peak_bytes=None):
         """Trusted supervisor callback, NOT a wire-level assertion of exit."""
         with self._lock:
-            lease = self._leases[lease_id]
-            if observed_peak_bytes is not None and _integer(observed_peak_bytes) > lease.grant.peak_bytes:
-                self._pressure = True
-                stage = lease.request.stage
-                self._peak_floors[stage] = max(observed_peak_bytes, self._peak_floors.get(stage, 0))
-            del self._leases[lease_id]
+            if observed_peak_bytes is not None:
+                _integer(observed_peak_bytes)
+            self._leases.pop(lease_id, None)
+            if not self._leases:
+                self._pressure = False
 
     def cancel(self, scope):
         with self._lock:

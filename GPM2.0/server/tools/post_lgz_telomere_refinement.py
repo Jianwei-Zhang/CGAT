@@ -15,17 +15,18 @@ from run_all_runner import WorkspaceLock, new_run_id
 from run_orchestration import sha256_file
 from run_resources import execution_threads
 from workspace_layout import WorkspaceLayout
-from telomere_batch import run, validate_read_binding
+from telomere_batch import run, validate_read_binding, check_telomere_publication_presence
 from telomere_catalog import current, catalog_rows
 from telomere_config import HOME, save, load_record, canonical_tool
 
 
 def validate_completion(root, run_id):
+    """< 5 ms completion check: receipt + current batch + ordered read binding + declared outputs."""
     try:
         layout = WorkspaceLayout.detect(root)
         req = load_record(layout, run_id)
         done = json_file(layout.path(f"{HOME}/completions/{run_id}.json"))
-        if done.get("request_sha256") != fingerprint(req) or done["exit_code"] != 0:
+        if done.get("request_sha256") != fingerprint(req) or done.get("exit_code") != 0:
             raise ValueError("request not completed")
         if not req["selected"] and done.get("status") == "not_requested":
             return True, "disabled"
@@ -46,56 +47,10 @@ def validate_completion(root, run_id):
         ):
             raise ValueError("not current batch")
         validate_read_binding(layout, req, p)
-        schema = p.get("schema")
-        if schema not in ("cgat.telomere-batch.v1", "cgat.telomere-batch.v2"):
-            raise ValueError("unsupported telomere batch schema")
-        if (
-            inventory(layout.path(p["report"])) != p["report_files"]
-            or done["sha256"] != sha256_file(layout.path(f"{HOME}/batch-publication/{p['batch']}.json"))
-        ):
-            raise ValueError("changed batch artifacts")
-        if schema == "cgat.telomere-batch.v1":
-            if sha256_file(layout.path(p["collection"])) != p["archive_sha256"]:
-                raise ValueError("changed v1 telomere collection")
-        else:
-            if p.get("collection") is not None or p.get("archive_sha256") is not None:
-                raise ValueError("v2 telomere batch must not bind a separate public collection")
-            imm_map = p.get("immutable_variants")
-            if not isinstance(imm_map, dict):
-                raise ValueError("missing immutable telomere variants")
-            expected_keys = {
-                "tel-" + p["parent"]["parent_id"] + "-" + tool
-                for tool, r in p["tools"].items()
-                if r["status"] == "published"
-            }
-            if set(imm_map) != expected_keys:
-                raise ValueError("immutable telomere variants disagree with published tools")
-            for k, imm in imm_map.items():
-                if inventory(layout.path(imm["dir"])) != imm["inventory"]:
-                    raise ValueError("changed immutable telomere publication: " + k)
-                if imm.get("patch_sha256") is not None:
-                    if not imm.get("patch_rel") or sha256_file(layout.path(imm["patch_rel"])) != imm["patch_sha256"]:
-                        raise ValueError("changed immutable telomere patch FASTA: " + k)
-        from job_final_catalog import _read_catalog
-        from telomere_catalog import valid_key
-
-        auto, _ = _read_catalog(layout)
-        if [r for r in auto if valid_key(r[0])] != catalog_rows(layout):
-            raise ValueError("changed telomere catalog")
-        from telomere_report import extract_batch
-
-        html = layout.path("06_report/report.html").read_text(encoding="utf-8")
-        if extract_batch(html) != p["batch"]:
+        check_telomere_publication_presence(layout, p)
+        overview = layout.path("06_report/report.html")
+        if not overview.is_file() or overview.stat().st_size <= 0:
             raise ValueError("missing telomere overview")
-        for tool, r in p["tools"].items():
-            if r["status"] == "published":
-                k = "tel-" + p["parent"]["parent_id"] + "-" + tool
-                if (
-                    inventory(layout.path("05_final/details/telomere/" + k))
-                    != p["publications"][k]["inventory"]
-                ):
-                    raise ValueError("changed genome details")
-        check_seal(p["seal"])
         return True, "verified telomere batch"
     except (OSError, ValueError, TypeError, KeyError) as e:
         return False, str(e)

@@ -141,3 +141,75 @@ class TelSeekerAssembledSupportTests(Case):
         _, _, ev_bad = collect_evidence(native_bad, parent_bad, ["chr.R"])
         self.assertEqual(ev_bad["chr.R"]["reads"], [])
         self.assertEqual(_assembled_telomere_reads(None, "0" * 64), [])
+
+    def test_swapped_connection_linker_file_raises_mismatch(self):
+        native, parent = self._build_native(
+            "swapped_linker",
+            conn_supporting=["read_a"],
+        )
+        round_linker = (
+            native
+            / "part2.chr.end.job"
+            / "chr.R"
+            / "extension"
+            / "attempts"
+            / "0"
+            / "2"
+            / "telomere"
+            / "connection_check"
+            / "round2.linker.fa"
+        )
+        round_linker.write_bytes(b">linker\n" + b"A" * 200 + b"\n")
+        with self.assertRaisesRegex(ValueError, "TelSeeker linker mismatch"):
+            collect_evidence(native, parent, ["chr.R"])
+
+    def test_missing_connection_linker_file_withholds_unverified_supporting_reads(self):
+        native, parent = self._build_native(
+            "missing_linker_field",
+            conn_supporting=["read_A"],
+            round_used_reads=[],
+        )
+        fam_path = native / "part2.chr.end.job" / "chr.R" / "extension" / "telomere-result.json"
+        fam_payload = json.loads(fam_path.read_text())
+        fam_payload["result"]["connection_info"].pop("linker_file", None)
+        fam_path.write_text(json.dumps(fam_payload))
+        _, status, evidence = collect_evidence(native, parent, ["chr.R"])
+        self.assertEqual(status, "completed")
+        self.assertEqual(evidence["chr.R"]["reads"], [])
+
+    def test_direct_connection_without_linker_file_withholds_primary_read(self):
+        root = self.dir / "direct_no_linker"
+        native = root / "native"
+        end = native / "part2.chr.end.job" / "chr.R"
+        direct_dir = end / "direct.check"
+        part3 = native / "part3.integration.results"
+        for d in (direct_dir, part3):
+            d.mkdir(parents=True, exist_ok=True)
+        parent = self.genome("direct_no_linker_parent", BODY)
+        seed_seq = BODY[-200:]
+        linker_seq = seed_seq + TRACT
+        (end / "seed.fa").write_bytes(b">seed\n" + seed_seq + b"\n")
+        linker_fa = end / "linker.fa"
+        linker_fa.write_bytes(b">linker\n" + linker_seq + b"\n")
+        (part3 / "final.genome.fa").write_bytes(b">chr\n" + BODY + TRACT + b"\n")
+        (part3 / "check_part2_jobs.csv").write_text(
+            "Chr_end,Extended,Connected_read,Round_num,Connection_type,Support_tier\n"
+            "chr.R,yes,read_A,0,direct,NA\n"
+        )
+        # 1. Missing linker_file in direct connection -> read_A MUST NOT be credited
+        direct_receipt = _sign({
+            "schema": "telomere-check-v1",
+            "connection": {"success": True, "method": "direct", "read_id": "read_A"},
+            "files": {},
+        })
+        (direct_dir / "telomere-check.json").write_text(json.dumps(direct_receipt))
+        _, status, evidence = collect_evidence(native, parent, ["chr.R"])
+        self.assertEqual(status, "completed")
+        self.assertEqual(evidence["chr.R"]["reads"], [])
+
+        # 2. Matching linker_file present -> read_A IS credited
+        direct_receipt["connection"]["linker_file"] = str(linker_fa)
+        (direct_dir / "telomere-check.json").write_text(json.dumps(_sign({k: v for k, v in direct_receipt.items() if k != "payload_sha256"})))
+        _, status2, evidence2 = collect_evidence(native, parent, ["chr.R"])
+        self.assertEqual(status2, "completed")
+        self.assertEqual(evidence2["chr.R"]["reads"], ["read_A"])
