@@ -83,7 +83,7 @@ def final_result_lines(tool, paths, provenance, *, fasta=None, project_delivery=
             *([] if project_delivery else [f"[APP DELIVERY] {tool}: {paths['delivery']}"])]
 
 
-def run(root, lock, request):
+def run(root, lock, request, *, max_parallel_tools=None):
     from lgz_contract import validate_contract
     from lgz_core.contract.validation_pass import can_reuse_validation, refinement_channel
     root = Path(root).resolve()
@@ -118,7 +118,8 @@ def run(root, lock, request):
     cpu = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
     budget = min(budget, cpu)
     try:
-        batch_result = execute_batch(root, request["groups"], budget, tools=request["tools"])
+        batch_result = execute_batch(root, request["groups"], budget, tools=request["tools"],
+                                     max_parallel_tools=max_parallel_tools)
         batch_result = publish_batch(root, lock, batch_result)
     except (Exception, KeyboardInterrupt) as error:
         if layout.result_prefix:

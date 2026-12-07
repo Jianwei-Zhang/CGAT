@@ -859,6 +859,8 @@ def project(shards, cutoff, *, limit=480, budget=PROFILE_BYTES, planned=()):
             raw = [a for a in active if a not in nested and endings.get(a, {}).get("execution") != "not_run"]
             return [a for a in raw if active[a] != "other"] or raw
 
+        shared_attempts = set()
+
         def scope():
             units = {active[a] for a in leaves()} or {"other"}
             gs = {group(u) for u in units}
@@ -888,6 +890,9 @@ def project(shards, cutoff, *, limit=480, budget=PROFILE_BYTES, planned=()):
             g, u = scope()
             tool = tool_scope()
             if t > prev_t:
+                concurrent = leaves()
+                if len(concurrent) > 1:
+                    shared_attempts.update(concurrent)
                 shares = summary["stage_share_s"]
                 shares[g] = shares.get(g, 0) + t - prev_t
                 if (
@@ -961,7 +966,7 @@ def project(shards, cutoff, *, limit=480, budget=PROFILE_BYTES, planned=()):
                     r["cpu_meter"] = "wait_endpoint"
                 elif span and abs(s[4] - span) < 1e-7:
                     cpu = s[3]
-                if (cpu is not None or s[4] > 0) and r["tree_peak_bytes"] is not None:
+                if a not in shared_attempts and (cpu is not None or s[4] > 0) and r["tree_peak_bytes"] is not None:
                     measured.add(unit)
                 r.update(
                     status=status,
@@ -975,6 +980,13 @@ def project(shards, cutoff, *, limit=480, budget=PROFILE_BYTES, planned=()):
                     if cpu is not None and r["tree_peak_bytes"] is not None
                     else "partial",
                 )
+                if a in shared_attempts:
+                    # Allocation-wide samples cannot measure the peak of an individual
+                    # overlapping leaf. Only an independent wait endpoint can supply CPU.
+                    r.update(tree_peak_bytes=None, peak_cores=None, quality="partial")
+                    r["flags"].append("scope_partial")
+                    if p.get("wait_cpu_s") is None:
+                        r.update(cpu_s=None, avg_cores=None)
                 if status == "not_requested":
                     r.update(
                         start_s=None,
@@ -1102,6 +1114,9 @@ def project(shards, cutoff, *, limit=480, budget=PROFILE_BYTES, planned=()):
         for a, unit in active.items():
             expected.add(unit)
             attempts[a]["flags"].append("missing_boundary")
+            if a in shared_attempts:
+                attempts[a].update(tree_peak_bytes=None, peak_cores=None)
+                attempts[a]["flags"].append("scope_partial")
         summary["cpu_covered_s"] += seg_cov
         exact_window = not partial and abs(duration - seg_cov) < 1e-7 and len(cpu_basis) == 1
         if (
@@ -1179,6 +1194,11 @@ def project(shards, cutoff, *, limit=480, budget=PROFILE_BYTES, planned=()):
                     and abs(r["wall_s"] - sum(a["wall_s"] for a in current)) < 1e-7
                 ):
                     r["cpu_s"] = sum(a["cpu_s"] for a in current)
+            if any("scope_partial" in a["flags"] for a in attempts):
+                r.update(tree_peak_bytes=None, quality="partial")
+                r["flags"].append("scope_partial")
+                if any(a["cpu_s"] is None for a in attempts if a["execution"] not in ("not_run", "cache_reused")):
+                    r["cpu_s"] = None
             if sum(a["status"] not in ("not_requested", "skipped") for a in attempts) > 1:
                 r["flags"].append("retry")
                 flags.add("retry")
@@ -2462,17 +2482,22 @@ def close_session(client, code=None):
         _client = None
 
 
-def begin(unit, source=None, *, batch=None, tool_attempt=None, parent_variant=None):
+def parent_attempt():
+    return _client.parent_attempt if _client else None
+
+
+def begin(unit, source=None, *, batch=None, tool_attempt=None, parent_variant=None,
+          attempt_id=None, parent_id=None):
     if not _client:
         return None
     try:
         unit = canonical(unit)
-        a = str(uuid.uuid4())
+        a = attempt_id or str(uuid.uuid4())
         _client.send(
             "begin",
             dict(
                 attempt=a,
-                parent_attempt=_client.parent_attempt,
+                parent_attempt=parent_id if parent_id is not None else _client.parent_attempt,
                 unit_id=unit,
                 group=group(unit),
                 source_unit=source or unit,

@@ -6,12 +6,16 @@ an explicit logged stage; no extra external correction pipeline is introduced.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
+import fcntl
 import os
 import hashlib
+import json
 from pathlib import Path
 import re
 import shlex
+import socket
 import shutil
 import sys
 import tempfile
@@ -119,17 +123,50 @@ def _count_baseline_gaps(baseline: Path, limit: int) -> int | None:
     return gaps
 
 
+def broker_control(env, op):
+    # Status/cancel are wire operations; do not take a second, outer native lease.
+    if not env.get("CGAT_RESOURCE_TOKEN") or not env.get("CGAT_RESOURCE_SCOPE"):
+        raise ToolError("incomplete resource broker environment")
+    message = dict(op=op, token=env["CGAT_RESOURCE_TOKEN"], scope=env["CGAT_RESOURCE_SCOPE"])
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(1)
+        sock.connect(env["CGAT_RESOURCE_BROKER"])
+        sock.sendall(json.dumps(message).encode() + b"\n")
+        with sock.makefile("rb") as reply:
+            result = json.loads(reply.readline(16384))
+    if not isinstance(result, dict) or result.get("status") != "ok":
+        raise ToolError("resource broker refused " + op)
+    return result
+
+
+def worker_limit(name, threads, requested=None):
+    cap = os.environ.get('CGAT_' + name + '_MAX_WORKERS')
+    if cap is not None and (not cap.isascii() or not cap.isdecimal() or int(cap) < 1):
+        raise ToolError('invalid worker limit for ' + name)
+    if cap is not None:
+        requested = min(int(cap), requested) if requested is not None else int(cap)
+    if os.environ.get("CGAT_RESOURCE_BROKER"):
+        status = broker_control(os.environ, "status")
+        # A worker count is an upper bound, not a native memory lease. Downshift
+        # when the ledger signals pressure; never silently ignore a dead broker.
+        available = min(threads, status["total_cpu"])
+        if status["draining"]:
+            available = min(available, 4)
+        return min(available, requested) if requested is not None else available
+    return 4 if requested is None else requested
+
+
 def degap_worker_budget(
     baseline: Path,
     threads: int,
     *,
-    max_workers: int = 4,
+    max_workers: int | None = None,
     min_threads_per_worker: int = 8,
 ) -> tuple[int, int]:
     """Split DEGAP thread budget across parallel gap workers without oversubscribing."""
     if threads < min_threads_per_worker * 2:
         return 1, threads
-    cap = min(max_workers, threads // min_threads_per_worker)
+    cap = min(worker_limit("DEGAP", threads, max_workers), threads // min_threads_per_worker)
     if cap <= 1:
         return 1, threads
     gap_count = _count_baseline_gaps(baseline, cap)
@@ -321,6 +358,21 @@ def quartet_inputs(fasta, target_bytes=4 * 1024**3):
     return [str(p) for p in parts]
 
 
+@contextmanager
+def _conversion_flight(cache_root, paths):
+    # Keep the converter byte-identical: its own digest determines molecule IDs.
+    # All native callers enter here. The inode survives release so waiters cannot
+    # accidentally lock different files after an interrupted producer.
+    cache_root.mkdir(parents=True, exist_ok=True)
+    key = fingerprint([str(Path(p).resolve()) for p in paths])
+    fd = os.open(cache_root / (".flight-" + key), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def prepare_native_reads(tool: str, groups: dict, cache_root: Path, *, shared_degap=False) -> dict:
     try:
         from refinement_reads import prepare_fasta, prepare_degap_parts
@@ -332,10 +384,11 @@ def prepare_native_reads(tool: str, groups: dict, cache_root: Path, *, shared_de
     prepared, conversions = {"hifi": [], "ont": []}, {}
     for kind, paths in selection["selected"].items():
         if paths:
-            conversion = prepare_fasta(paths, cache_root)
+            with _conversion_flight(cache_root, paths):
+                conversion = prepare_fasta(paths, cache_root)
+                if tool == 'degap':
+                    conversion['parts'] = str(prepare_degap_parts(conversion))
             prepared[kind] = paths if tool == 'degap' else [conversion['fasta']]
-            if tool == 'degap':
-                conversion['parts'] = str(prepare_degap_parts(conversion))
             conversions[kind] = conversion
     return {"original_selection": selection, "prepared": prepared, "conversions": conversions}
 

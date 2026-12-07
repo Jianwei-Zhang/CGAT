@@ -10,7 +10,8 @@ import uuid
 from contextlib import ExitStack, nullcontext
 from job_final_catalog import _read_catalog, _manual_rows, _encode, _inspect_entry, OWNERS
 from refine_report import automatic_overview_digest
-from refinement_batch import check_seal
+from refinement_batch import check_seal, parallel_width, supervise
+from workspace_layout import WorkspaceLayout
 from refinement_commit import layout_and_lock, inventory
 from refinement_tools import fingerprint
 from run_orchestration import sha256_file
@@ -107,6 +108,27 @@ except ImportError:  # an older prepared runtime has no observer
     telemetry = None
 
 
+def native_worker(task):
+    """Open a private read-only parent view; return proposals, never publish."""
+    root, tool, threads = Path(task["root"]), task["tool"], task["threads"]
+    with Genome(task["parent"], Path.cwd()) as genome:
+        options = {}
+        if task.get("share_alignments"):
+            try:
+                from telomere_alignment_cache import TelomereAlignmentCache
+            except ImportError:
+                pass  # direct producer on runtimes without the alignment cache
+            else:
+                options.update(alignment_cache=TelomereAlignmentCache(root / ".runtime/telomere/alignment_cache"),
+                               parent_lineage=task["lineage"])
+        path, status, evidence, recipe = execute(tool, WorkspaceLayout.detect(root), Path(task["job"]),
+                                                genome, task["counts"], task["groups"], threads, **options)
+        for row in evidence.values():
+            if "extension" in row:
+                row["extension"] = row["extension"].decode("ascii")
+        return [str(path), status, evidence, recipe]
+
+
 def _matching_tool_runtime(tool, saved_sha):
     if not isinstance(saved_sha, str) or not saved_sha:
         return False
@@ -118,6 +140,25 @@ def _matching_tool_runtime(tool, saved_sha):
         if _normalize_telomere_receipt(old) == _normalize_telomere_receipt(actual):
             allowed.add(fingerprint(old))
     return saved_sha in allowed
+
+
+def _producer_receipts_match(layout, recipe):
+    if "shared_alignment_producers" not in recipe:
+        return True  # original v2 publication (direct SAM pipeline)
+    try:
+        from telomere_alignment_cache import validate_producer_receipt
+    except ImportError:
+        return False
+    producers = recipe["shared_alignment_producers"]
+    if not isinstance(producers, dict) or not producers:
+        return False
+    for platform, row in producers.items():
+        receipt = validate_producer_receipt(layout.path(row["producer_receipt_relpath"]),
+                                            row["producer_receipt_sha256"])
+        if (receipt["artifact"]["uncompressed_sha256"] != row["uncompressed_sha256"]
+                or receipt["binding"]["platform"] != platform):
+            return False
+    return True
 
 
 def _can_reuse_published_batch(layout, request, lineage, seal, counts, state):
@@ -160,6 +201,8 @@ def _can_reuse_published_batch(layout, request, lineage, seal, counts, state):
                 return False
             prov = json.loads((details_dir / "provenance.json").read_bytes())
             recipe = prov.get("recipe") or {}
+            if not _producer_receipts_match(layout, recipe):
+                return False
             if (
                 prov.get("attempt") != prior_tools[tool].get("attempt")
                 or prov.get("parent") != lineage
@@ -179,7 +222,7 @@ def _can_reuse_published_batch(layout, request, lineage, seal, counts, state):
         return False
 
 
-def run(layout, lock, request, threads, *, integrated=True):
+def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=None):
     layout_and_lock(layout.root, lock)
     recover(layout, lock)
     run_id = request["run_id"]
@@ -275,31 +318,79 @@ def run(layout, lock, request, threads, *, integrated=True):
                 flush=True,
             )
             return 0
-        for stored_tool in request["selected"]:
-            tool = canonical_tool(stored_tool)
+        ordered = [canonical_tool(t) for t in request["selected"]]
+        width = 1 if counts["skip"] else parallel_width(threads, len(ordered), max_parallel_tools)
+        outcomes = {}
+
+        def start(tool, attempt):
+            tools[tool] = dict(status="running", attempt=attempt, native_executed=False)
+            durable_json(progress, dict(batch=batch, status="running", request_sha256=rid, parent=lineage, tools=tools))
+
+        def job_path(tool, attempt):
+            return layout.path(f"04_refinement/automatic/telomere/{base}/{tool}/02_jobs/{attempt}")
+
+        def prepare(tool, attempt):
+            start(tool, attempt)
+            job = job_path(tool, attempt)
+            job.mkdir(parents=True, exist_ok=False)
+            return dict(root=str(layout.root), groups=request["groups"], counts=counts,
+                        parent=str(parent.path), job=str(job), lineage=lineage,
+                        share_alignments=tool != "degap" and {"teloclip", "telocomp"}.issubset(ordered)), None
+
+        def finish(tool, result, error, reused):
+            outcomes[tool] = result, error
+
+        def verify():
+            try:
+                check_seal(seal)
+            except (OSError, ValueError):
+                durable_json(progress, dict(batch=batch, status="invalidated", request_sha256=rid))
+                raise
+
+        if width > 1:
+            try:
+                supervise(temp, ordered, threads, width, prepare, finish, verify,
+                          family="tel", batch=batch, parent_variant=base)
+            except KeyboardInterrupt:
+                for tool, record in tools.items():
+                    if tool not in outcomes:
+                        record["status"] = "interrupted"
+                    else:
+                        _, error = outcomes[tool]
+                        record["status"] = "failed" if error else "native_completed"
+                durable_json(progress, dict(batch=batch, status="interrupted", request_sha256=rid, tools=tools))
+                raise
+        for tool in ordered:
             key = f"tel-{base}-{tool}"
-            attempt = uuid.uuid4().hex
+            if width == 1:
+                start(tool, uuid.uuid4().hex)
+            record = tools[tool]
+            attempt = record["attempt"]
             decisions = {}
             job = None
-            check_seal(seal)
-            record = tools[tool] = dict(status="running", attempt=attempt, native_executed=False)
-            durable_json(
-                progress, dict(batch=batch, status="running", request_sha256=rid, parent=lineage, tools=tools)
-            )
+            verify()
             unit = "tel.telseeker" if tool == "degap" else "tel." + tool
-            phase = telemetry.begin(unit, batch=batch, tool_attempt=attempt, parent_variant=base) if telemetry else None
+            phase = telemetry.begin(unit, batch=batch, tool_attempt=attempt, parent_variant=base) if telemetry and width == 1 else None
             try:
                 if counts["skip"]:
                     record.update(status=counts["skip"])
                     native_status = counts["skip"]
                 else:
-                    work = layout.path(f"04_refinement/automatic/telomere/{base}/{tool}")
-                    job = work / "02_jobs" / attempt
-                    job = layout.path(job.relative_to(layout.root).as_posix())
-                    job.mkdir(parents=True, exist_ok=False)
-                    proposal, native_status, evidence, recipe = execute(
-                        tool, layout, job, parent, counts, request["groups"], threads
-                    )
+                    job = job_path(tool, attempt)
+                    if width == 1:
+                        job.mkdir(parents=True, exist_ok=False)
+                        proposal, native_status, evidence, recipe = execute(
+                            tool, layout, job, parent, counts, request["groups"], threads
+                        )
+                    else:
+                        result, error = outcomes.pop(tool)
+                        if error:
+                            raise error
+                        proposal, native_status, evidence, recipe = result
+                        proposal = Path(proposal)
+                        for row in evidence.values():
+                            if "extension" in row:
+                                row["extension"] = row["extension"].encode("ascii")
                     record.update(native_executed=True, native_status=native_status)
                     if proposal == parent.path:
                         decisions, accepted = admit(parent, parent, evidence, counts["targets"], rules)
@@ -342,7 +433,7 @@ def run(layout, lock, request, threads, *, integrated=True):
                 native_status = "failed"
                 decisions = {}
             finally:
-                if telemetry:
+                if telemetry and width == 1:
                     telemetry.outcome(phase, record)
             all_rows.extend(end_rows(batch, lineage, tool, counts, native_status, decisions))
             old = catalog.get(key, [key, "", "", "", "", "", "", ""])
