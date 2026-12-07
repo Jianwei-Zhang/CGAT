@@ -1438,6 +1438,12 @@
   color: var(--theme-red-ink, #991b1b);
 }
 
+.project-refinement-notice.is-warn {
+  border-color: var(--theme-amber-line, #f59e0b);
+  background: var(--theme-amber-surface, #fffbeb);
+  color: var(--theme-amber-ink, #92400e);
+}
+
 .project-refinement-notice p {
   margin: 0;
   line-height: 1.5;

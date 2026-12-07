@@ -421,12 +421,18 @@ export async function loadAssemblyView(host, store, options, deps) {
     const primaryDatasetId = deps.normalizeSupportDatasetId(currentProject?.primaryDatasetId);
     const supportDatasetOptions = deps.getSupportDatasetOptions(state, currentProject);
     const projectArgs = { workspaceRoot: state.session.workspacePath, projectId: state.session.projectId };
-    const [projectAssemblyViewState, rawGrtProjectView, chromosomeResult] = await Promise.all([
+    const [projectAssemblyViewState, rawGrtProjectView, chromosomeResult, refinementScopesResult, manualRefinementResultsResult] = await Promise.all([
       Promise.resolve().then(() => deps.getProjectAssemblyViewState(projectArgs)),
       typeof deps.getGrtProjectView === "function"
         ? Promise.resolve().then(() => deps.getGrtProjectView(projectArgs))
         : state.assembly.grtProjectView || {},
       Promise.resolve().then(() => deps.listProjectChromosomes({ ...projectArgs, includeMarkerSources: true })),
+      typeof deps.listProjectRefinementScopes === "function"
+        ? Promise.resolve().then(() => deps.listProjectRefinementScopes(projectArgs)).catch(() => null)
+        : null,
+      typeof deps.listManualRefinementResults === "function"
+        ? Promise.resolve().then(() => deps.listManualRefinementResults(projectArgs)).catch(() => null)
+        : null,
     ]);
     if (!isCurrentRequest()) return;
     const grtProjectView = typeof deps.normalizeGrtProjectView === "function"
@@ -633,6 +639,12 @@ export async function loadAssemblyView(host, store, options, deps) {
         ...store.getState().assembly,
         loading: false,
         error: "",
+        ...(refinementScopesResult && typeof refinementScopesResult === "object"
+          ? { refinementScopes: refinementScopesResult }
+          : {}),
+        ...(Array.isArray(manualRefinementResultsResult)
+          ? { manualRefinementResults: manualRefinementResultsResult }
+          : {}),
         sourceEditingReloadRequired: false,
         referenceGenomeId: chromosomeResult.referenceGenomeId || 0,
         unplacedCtgCount: chromosomeResult.unplacedCtgCount || 0,

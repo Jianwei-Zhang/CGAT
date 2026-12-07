@@ -1454,7 +1454,7 @@ function renderFinalPathTable({
         : "";
       const rowTypeClass = isGap ? " is-gap" : `${roleClass}${refinementClass}`;
       return `
-        <div data-final-path-row-id="${escapeAttr(segmentId)}" data-final-path-segment-id="${escapeAttr(segmentId)}"${targetChrAttr} class="final-path-sort-row${rowTypeClass}">
+        <div data-final-path-row-id="${escapeAttr(segmentId)}" data-final-path-segment-id="${escapeAttr(segmentId)}" data-final-path-segment-type="${escapeAttr(segment.type)}"${targetChrAttr} class="final-path-sort-row${rowTypeClass}">
           <div class="final-path-row-index-cell">
             <span class="final-path-card-index">${index + 1}</span>
           </div>

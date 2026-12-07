@@ -1063,12 +1063,75 @@ function buildRefinementOverviewGroups({ auto, manual }, copy, context = {}) {
       chromosomes: [...(autoChrByTool.get(toolKey) || [])],
     });
   }
+
+  // Synthesize statistical rows from unified v2 auto refinement scopes for any
+  // declared tools not already represented in legacy autoRefinementEffects.
+  const scopeList = Array.isArray(context?.refinementScopes?.scopes)
+    ? context.refinementScopes.scopes
+    : [];
+  const autoScope = scopeList.find((scope) => scope?.kind === "auto" || scope?.scopeId === "auto") || null;
+  if (autoScope) {
+    const scopeLoci = Array.isArray(autoScope.loci) ? autoScope.loci : [];
+    const appendScopeTools = (family, order) => {
+      const declared = Array.isArray(autoScope.tools?.[family]) ? autoScope.tools[family] : [];
+      const toolSet = new Set(declared.map((item) => normalizeString(item?.tool).toLowerCase()).filter(Boolean));
+      for (const locus of scopeLoci) {
+        if (locus?.family !== family) continue;
+        for (const cand of Array.isArray(locus.candidates) ? locus.candidates : []) {
+          const toolKey = normalizeString(cand?.tool).toLowerCase();
+          if (toolKey) toolSet.add(toolKey);
+        }
+      }
+      const ordered = order.filter((t) => toolSet.has(t));
+      for (const t of toolSet) {
+        if (!ordered.includes(t)) ordered.push(t);
+      }
+      for (const toolKey of ordered) {
+        if (reportedTools.has(toolKey)) continue;
+        let total = 0;
+        let filled = 0;
+        let adopted = 0;
+        const chrSet = new Set();
+        for (const locus of scopeLoci) {
+          if (locus?.family !== family) continue;
+          const matching = (Array.isArray(locus.candidates) ? locus.candidates : [])
+            .filter((cand) => normalizeString(cand?.tool).toLowerCase() === toolKey);
+          if (!matching.length) continue;
+          total += 1;
+          const succeeded = matching.some((cand) => (
+            family === "gap" ? cand?.status === "closed" : cand?.status === "extended"
+          ));
+          if (succeeded) {
+            filled += 1;
+            if (locus.chr) chrSet.add(locus.chr);
+          }
+          if (matching.some((cand) => cand?.applied === true)) {
+            adopted += 1;
+            if (locus.chr) chrSet.add(locus.chr);
+          }
+        }
+        autoRows.push({
+          tool: formatScopeToolLabel(family, toolKey),
+          version: null,
+          adopted,
+          adoptionScope: family,
+          filled,
+          total,
+          chromosomes: [...chrSet],
+        });
+      }
+    };
+    appendScopeTools("gap", MANUAL_REFINEMENT_GAP_TOOLS);
+    appendScopeTools("tel", MANUAL_REFINEMENT_TEL_TOOLS);
+  }
+
   if (autoRows.length) {
+    const genShort = normalizeString(autoScope?.activeGeneration).slice(0, 8);
     groups.push({
       key: "auto",
       kind: "auto",
       headerTitle: copy.autoTitle,
-      batchShort: "",
+      batchShort: genShort ? `#${genShort}` : "",
       tag: "",
       rows: autoRows,
     });
@@ -1575,54 +1638,13 @@ function renderScopePreviewBanner(scope, ui, busy, copy) {
   </div>`;
 }
 
-function renderUnifiedRefinementScopes(refinementScopes, ui, busy, copy) {
-  const scopes = Array.isArray(refinementScopes?.scopes) ? refinementScopes.scopes : [];
-  if (!scopes.length) return "";
+function renderRefinementHydrationBanner(refinementScopes, copy) {
+  if (refinementScopes?.hydration?.patchBytesAvailable !== false) return "";
   const missingObjs = Array.isArray(refinementScopes?.hydration?.missingSequenceObjects)
     ? refinementScopes.hydration.missingSequenceObjects
     : [];
-  const hydrationBanner = refinementScopes?.hydration?.patchBytesAvailable === false
-    ? `<div class="project-refinement-notice is-warn" role="status" data-ref-hydration-banner>
-        <p>${escapeHtml(fmt(copy.hydrationMissingBanner, { n: missingObjs.length }))}</p>
-      </div>`
-    : "";
-  const expandedScopeId = normalizeString(ui.expandedScopeLociId);
-  const cards = scopes.map((scope) => {
-    const isAuto = scope.kind === "auto" || scope.scopeId === "auto";
-    const title = isAuto
-      ? copy.autoTitle
-      : `${copy.manualTitle} #${String(scope.scopeId || "").replace(/^manual:/, "").slice(0, 8)}`;
-    const genShort = String(scope.activeGeneration || "").slice(0, 8);
-    const counts = scope.counts || {};
-    const countsText = fmt(copy.scopeCountsSummary, {
-      ga: counts.gap?.applied ?? 0,
-      gad: counts.gap?.admitted ?? 0,
-      ta: counts.tel?.applied ?? 0,
-      tad: counts.tel?.admitted ?? 0,
-    });
-    const effectiveMasks = buildEffectiveScopeMasks(scope, ui);
-    const lociOpen = expandedScopeId === scope.scopeId;
-    const hasLoci = Array.isArray(scope.loci) && scope.loci.length > 0;
-    return `<div class="project-refinement-scope-card" data-ref-scope-card="${escapeAttr(scope.scopeId)}">
-      <div class="project-refinement-scope-head">
-        <strong>${escapeHtml(title)}</strong>
-        ${genShort ? `<code class="project-refinement-batch-id">${escapeHtml(genShort)}</code>` : ""}
-        <span class="muted">${escapeHtml(countsText)}</span>
-        ${hasLoci
-          ? `<button type="button" class="button ghost project-refinement-locate" data-ref-scope-toggle-loci="${escapeAttr(scope.scopeId)}" aria-expanded="${lociOpen ? "true" : "false"}">${escapeHtml(copy.lociToggleLabel)} ${lociOpen ? "▴" : "▾"}</button>`
-          : ""}
-      </div>
-      <div class="project-refinement-scope-tools">
-        ${renderScopeToolGroup(scope, "gap", MANUAL_REFINEMENT_GAP_TOOLS, copy.gapToolsLabel, effectiveMasks, busy, copy)}
-        ${renderScopeToolGroup(scope, "tel", MANUAL_REFINEMENT_TEL_TOOLS, copy.telToolsLabel, effectiveMasks, busy, copy)}
-      </div>
-      ${renderScopePreviewBanner(scope, ui, busy, copy)}
-      ${lociOpen ? renderScopeLociList(scope, busy, copy) : ""}
-    </div>`;
-  }).join("");
-  return `<div class="project-refinement-unified-scopes" data-ref-unified-scopes>
-    ${hydrationBanner}
-    ${cards}
+  return `<div class="project-refinement-notice is-warn" role="status" data-ref-hydration-banner>
+    <p>${escapeHtml(fmt(copy.hydrationMissingBanner, { n: missingObjs.length }))}</p>
   </div>`;
 }
 
@@ -1630,27 +1652,24 @@ export function renderProjectRefinementCard(state) {
   const copy = COPY[state?.locale === "en" ? "en" : "zh"];
   const model = buildProjectRefinementModel(state);
   const refinementScopes = resolveRefinementScopes(state);
-  const scopeCount = Array.isArray(refinementScopes?.scopes) ? refinementScopes.scopes.length : 0;
   const ui = readScopedRefinementUi(state);
   const inFlightForCurrentProject = Boolean(ui.inFlight);
   const busy = Boolean(state?.importer?.inFlight || state?.initializer?.autoPipelineRunning || inFlightForCurrentProject);
-  const expandedBatchKey = normalizeString(ui.expandedBatchKey);
 
   const groups = buildRefinementOverviewGroups(model, copy, {
     refinementScopes,
     packageSummary: state?.initializer?.packageSummary || null,
   });
   const rowCount = groups.reduce((sum, group) => sum + group.rows.length, 0);
-  const displayCount = rowCount || scopeCount;
-  const formattedRowCount = displayCount.toLocaleString(state?.locale === "en" ? "en-US" : "zh-CN");
+  const formattedRowCount = rowCount.toLocaleString(state?.locale === "en" ? "en-US" : "zh-CN");
   const importLabel = inFlightForCurrentProject ? (ui.busyLabel || copy.importingAction) : copy.importAction;
-  const defaultExpanded = displayCount > 0 && displayCount <= AUTO_COLLAPSE_REFINEMENT_THRESHOLD;
+  const defaultExpanded = rowCount > 0 && rowCount <= AUTO_COLLAPSE_REFINEMENT_THRESHOLD;
   const expanded = isOverviewSectionExpanded(state, "refinement", {
     defaultExpanded,
-    forceExpanded: Boolean(ui.error || ui.notice || ui.copyFeedback || expandedBatchKey || ui.previewId || ui.selectionScopeId || ui.expandedScopeLociId),
+    forceExpanded: Boolean(ui.error || ui.notice || ui.copyFeedback || ui.previewId),
   });
   const summary = !expanded ? summarizeRefinementGroups(groups, copy, state?.locale) : "";
-  const unifiedScopesMarkup = renderUnifiedRefinementScopes(refinementScopes, ui, busy, copy);
+  const hydrationBanner = renderRefinementHydrationBanner(refinementScopes, copy);
 
   const feedbackBanner = ui.error
     ? `<div class="project-refinement-notice is-error" role="alert" data-project-refinement-notice>
@@ -1670,9 +1689,7 @@ export function renderProjectRefinementCard(state) {
 
   const tbodyMarkup = groups.map((group, groupIndex) => {
     const rowSpan = group.rows.length;
-    const isExpanded = group.kind === "manual-imported" && expandedBatchKey === group.key;
-    const hasDetailRow = isExpanded && Boolean(group.batch?.loci?.length);
-    const spanEndClass = groupIndex === groups.length - 1 && !hasDetailRow ? " is-last-row-span" : "";
+    const spanEndClass = groupIndex === groups.length - 1 ? " is-last-row-span" : "";
     const groupHeaderCell = `<td class="project-refinement-group-cell${spanEndClass}" rowspan="${rowSpan}">
       <div class="project-refinement-group-label">
         <span class="project-refinement-group-title">${escapeHtml(group.headerTitle)}</span>
@@ -1680,25 +1697,16 @@ export function renderProjectRefinementCard(state) {
         ${group.tag ? `<span class="project-refinement-badge ${group.kind === "manual-pending" ? "is-warn" : "is-neutral"}">${escapeHtml(group.tag)}</span>` : ""}
       </div>
     </td>`;
-    const actionCell = group.kind === "manual-imported" && group.batch?.loci?.length
+    const actionCell = group.kind === "manual-pending" && group.command
       ? `<td class="project-refinement-action-cell${spanEndClass}" rowspan="${rowSpan}">
           <button
             type="button"
             class="button ghost project-refinement-locate"
-            data-project-refinement-toggle-batch="${escapeAttr(group.key)}"
-            aria-expanded="${isExpanded ? "true" : "false"}"
-          >${escapeHtml(copy.manageBatch)} ${isExpanded ? "▴" : "▾"}</button>
+            data-project-refinement-copy="${escapeAttr(group.command)}"
+            data-app-tooltip="${escapeAttr(group.command)}"
+          >${escapeHtml(copy.copyCommand)}</button>
         </td>`
-      : group.kind === "manual-pending" && group.command
-        ? `<td class="project-refinement-action-cell${spanEndClass}" rowspan="${rowSpan}">
-            <button
-              type="button"
-              class="button ghost project-refinement-locate"
-              data-project-refinement-copy="${escapeAttr(group.command)}"
-              data-app-tooltip="${escapeAttr(group.command)}"
-            >${escapeHtml(copy.copyCommand)}</button>
-          </td>`
-        : `<td class="project-refinement-action-cell${spanEndClass}" rowspan="${rowSpan}"></td>`;
+      : `<td class="project-refinement-action-cell${spanEndClass}" rowspan="${rowSpan}"></td>`;
 
     const toolRowsHtml = group.rows.map((row, idx) => `<tr class="project-refinement-row${idx === 0 ? " is-group-start" : ""}">
       ${idx === 0 ? groupHeaderCell : ""}
@@ -1708,17 +1716,7 @@ export function renderProjectRefinementCard(state) {
       ${group.kind === "auto" ? `<td class="project-refinement-action-cell">${toolPreviewButton(row, ui, copy)}</td>` : (idx === 0 ? actionCell : "")}
     </tr>`).join("");
 
-    const detailRowHtml = hasDetailRow
-      ? `<tr class="project-refinement-detail-row" data-project-refinement-batch-detail="${escapeAttr(group.key)}">
-          <td colspan="5">
-            <ul class="project-refinement-sublist">
-              ${group.batch.loci.map((locus) => renderImportedLocusRow(locus, copy, busy)).join("")}
-            </ul>
-          </td>
-        </tr>`
-      : "";
-
-    return `${toolRowsHtml}${detailRowHtml}${group.rows.map((row) => toolPreviewDetails(row.version, ui, copy, state?.locale)).join("")}`;
+    return `${toolRowsHtml}${group.rows.map((row) => toolPreviewDetails(row.version, ui, copy, state?.locale)).join("")}`;
   }).join("");
 
   return `<section id="project-refinement" class="project-refinement project-collapsible-section" data-section-expanded="${expanded}" aria-labelledby="project-refinement-title" aria-busy="${inFlightForCurrentProject}">
@@ -1737,13 +1735,13 @@ export function renderProjectRefinementCard(state) {
     <div id="project-refinement-body" class="project-section-body"${expanded ? "" : " hidden"}>
       ${feedbackBanner}
       ${copyFeedbackMarkup}
-      ${unifiedScopesMarkup}
+      ${hydrationBanner}
       ${groups.length
         ? `<div class="project-refinement-table-scroll" tabindex="0" role="region" aria-label="${escapeAttr(copy.sectionTitle)}"><table class="project-refinement-table" aria-labelledby="project-refinement-title">
             <thead><tr>${copy.tableColumns.map((col) => `<th scope="col">${escapeHtml(col)}</th>`).join("")}</tr></thead>
             <tbody>${tbodyMarkup}</tbody>
           </table></div>`
-        : (!unifiedScopesMarkup ? `<p class="muted project-refinement-note">${escapeHtml(copy.emptyNote)}</p>` : "")}
+        : (!hydrationBanner ? `<p class="muted project-refinement-note">${escapeHtml(copy.emptyNote)}</p>` : "")}
     </div>
   </section>`;
 }

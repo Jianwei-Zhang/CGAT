@@ -34,6 +34,7 @@ import {
   resolveManualRefinementTerminalSides,
 } from "./manual-refinement-state.js";
 import { getCurrentChrFinalPath } from "./final-path-state.js";
+import { buildFinalPathRefinementMenuItems } from "./final-path-refinement-menu.js";
 import { getAssemblyI18n, tAssembly } from "./i18n.js";
 
 const REQUIRED_ACTION_NAMES = [
@@ -402,7 +403,11 @@ export function resolveDeletedCtgContextTarget(target) {
 
 export function resolveFinalPathGraphSegmentContextTarget(target) {
   const graphCard = target?.closest?.(".final-path-card[data-final-path-view-mode='graph']");
-  if (!graphCard) {
+  const tableCard = !graphCard
+    && !target?.closest?.("input, select, textarea")
+    ? target?.closest?.(".final-path-card[data-final-path-view-mode='table']")
+    : null;
+  if (!graphCard && !tableCard) {
     return null;
   }
   const node = target?.closest?.("[data-final-path-segment-id][data-final-path-segment-type]");
@@ -860,6 +865,19 @@ export function buildAssemblyContextMenuItems({
     const effectiveChrName = targetChrName || finalPathEntry?.chrName || "";
     const manualLoci = state.assembly.degap?.manualRefinement?.loci || [];
     const isEn = state.locale === "en";
+    const refinementItems = buildFinalPathRefinementMenuItems({
+      host,
+      store,
+      state,
+      finalPathEntry,
+      chrName: effectiveChrName,
+      segmentId,
+      segmentType,
+      actions: contextMenuActions,
+    });
+    if (refinementItems.length) {
+      items.push(...refinementItems);
+    }
     items.push({
       label: i18n.contextMenu.finalPathDeleteSegment,
       run: async () => {

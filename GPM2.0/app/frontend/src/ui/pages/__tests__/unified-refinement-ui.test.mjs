@@ -160,14 +160,17 @@ test("unified Project -> Refinement card renders Gap + Tel tool scopes, Light hy
   });
 
   const html = renderProjectRefinementCard(store.getState());
-  // ONE unified Import Patch button; no separate Tel tab or second import button.
+  // ONE unified Import Patch button; Home renders statistical table + Light hydration banner only
+  // (per-locus selection and version switching live in Assembly -> Final Path right-click menu).
   assert.equal((html.match(/data-project-refinement-import/g) || []).length, 1);
   assert.match(html, /data-ref-hydration-banner/);
-  assert.match(html, /data-ref-tool-group="gap"[\s\S]*?DEGAP GapFiller/);
-  assert.match(html, /TGS-GapCloser/);
-  assert.match(html, /quarTeT/);
-  assert.match(html, /data-ref-tool-group="tel"[\s\S]*?DEGAP TelSeeker/);
-  assert.match(html, /Teloclip/);
+  assert.match(html, /<table class="project-refinement-table"/);
+  assert.match(html, /DEGAP GapFiller<\/th>/);
+  assert.match(html, /TGS-GapCloser<\/th>/);
+  assert.match(html, /quarTeT<\/th>/);
+  assert.match(html, /DEGAP TelSeeker<\/th>[\s\S]*?1 \/ 1[\s\S]*?1 telomeres adopted by project/);
+  assert.match(html, /Teloclip<\/th>[\s\S]*?1 \/ 1[\s\S]*?0 telomeres adopted by project/);
+  assert.doesNotMatch(html, /data-ref-scope-tool-checkbox|data-ref-scope-toggle-loci|data-ref-selection-preview/);
 
   // Preview -> Commit flow with stale-request guard: slow first preview must not clobber newer preview.
   let resolveSlow;

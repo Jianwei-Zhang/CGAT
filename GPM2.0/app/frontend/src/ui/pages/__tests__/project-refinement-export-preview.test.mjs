@@ -351,12 +351,8 @@ test("one refinement table compares both automatic tools alongside a manual batc
   assert.match(table[0], /手动精修[\s\S]*?#bbbbbb[\s\S]*?1 \/ 1[\s\S]*?<span class="project-refinement-chr-list">Chr01<\/span>/);
   assert.match(table[0], /项目采用过 0 个 Gap/);
   assert.match(table[0], /data-preview-version="d{64}"/);
-  state.initializer = { projectRefinementUi: { projectKey: "/col0::2", expandedBatchKey: `imported:${"b".repeat(64)}` } };
-  Object.assign(state.projectExport.manualRefinementResults[0].loci[0], {adoptionState: "active", adoptionRevision: 1, activeTool: "degap"});
-  state.projectExport.manualRefinementResults[0].loci[0].candidates[0].switchable = true;
-  const expanded = renderProjectRefinementCard(state);
-  assert.match(expanded, /data-project-refinement-undo/);
-  assert.doesNotMatch(expanded, /data-project-refinement-switch/);
+  // Home stays strictly statistical: per-locus version switching and undo live in Assembly -> Final Path.
+  assert.doesNotMatch(html, /data-project-refinement-toggle-batch|data-project-refinement-undo|data-project-refinement-switch/);
   assert.doesNotMatch(table[0], /data-app-tooltip="Chr01"/);
   assert.doesNotMatch(html, /部分填补|未填补|拒绝/);
   assert.match(html, /<h3 id="project-refinement-title"><button[^>]*data-overview-section-toggle="refinement"[^>]*>[\s\S]*?<span>精修<\/span><\/button><\/h3>\s*<span class="project-section-count"><span aria-hidden="true">·<\/span>4<\/span>/);

@@ -57,10 +57,16 @@ import {
   importAddCtgPackage,
   listChrViewCtgs,
   listDeletedCtgs,
+  listManualRefinementResults,
   listNewSequences,
   listPhasedChrTracks,
   listProjectChromosomes,
+  listProjectRefinementScopes,
   listReferenceTrackMembers,
+  previewRefinementSelection,
+  commitRefinementSelection,
+  switchManualRefinementLocus,
+  undoManualRefinementLocus,
   removePhasedChrTrackItem as removePhasedChrTrackItemApi,
   runCtgEditorAction,
   runMainViewBatchDelete,
@@ -1263,8 +1269,10 @@ const assemblyDataRuntimeDeps = {
   getProjectAssemblyViewState: (args) => loadProjectAssemblyViewStateImpl(args),
   getSupportDatasetOptions,
   listChrViewCtgs,
+  listManualRefinementResults,
   listPhasedChrTracks,
   listProjectChromosomes,
+  listProjectRefinementScopes,
   listReferenceTrackMembers,
   loadDatasetChrCtgs,
   loadDeletedCtgsForChr,
@@ -1404,6 +1412,131 @@ function openAssemblyTrackMembers(host, store, context) {
   });
 }
 
+async function applyFinalPathRefinementSelection(host, store, payload = {}) {
+  const initialState = store.getState();
+  const workspaceRoot = String(initialState?.session?.workspacePath || "").trim();
+  const projectId = Number(initialState?.session?.projectId || 0);
+  const isEn = initialState?.locale === "en";
+  if (!workspaceRoot || !Number.isSafeInteger(projectId) || projectId <= 0) {
+    return false;
+  }
+
+  return runSerializedProjectViewMutation(store, async () => {
+    try {
+      await flushAssemblyProjectState(host, store);
+      const before = store.getState();
+      if (
+        String(before?.session?.workspacePath || "").trim() !== workspaceRoot
+        || Number(before?.session?.projectId || 0) !== projectId
+      ) {
+        return false;
+      }
+
+      if (payload.kind === "unified") {
+        const override = {
+          slot: payload.slot,
+          action: payload.action,
+          ...(payload.candidateId ? { candidateId: payload.candidateId } : {}),
+        };
+        const request = {
+          scopeId: payload.scopeId,
+          masks: payload.masks && typeof payload.masks === "object" ? payload.masks : {},
+          overrides: [override],
+        };
+        const preview = await previewRefinementSelection({
+          workspaceRoot,
+          projectId,
+          request,
+          stateOrLocale: before?.locale,
+        });
+        if (!preview?.canCommit) {
+          const conflictMsg = (Array.isArray(preview?.conflicts) ? preview.conflicts : [])
+            .map((item) => String(item?.message || "").trim())
+            .find(Boolean);
+          setAssemblyActionFeedback(
+            host,
+            store,
+            conflictMsg || (isEn ? "Cannot apply refinement version on this locus." : "当前位点无法应用所选精修版本。"),
+            { isError: true },
+          );
+          return false;
+        }
+        await commitRefinementSelection({
+          workspaceRoot,
+          projectId,
+          request: {
+            previewToken: preview.previewToken,
+            expectedRevision: Number(preview.expectedRevision ?? 0),
+            scopeId: preview.scopeId || payload.scopeId,
+            masks: request.masks,
+            overrides: request.overrides,
+          },
+          stateOrLocale: before?.locale,
+        });
+      } else if (payload.kind === "manual") {
+        if (payload.action === "undo") {
+          await undoManualRefinementLocus({
+            workspaceRoot,
+            projectId,
+            locusId: payload.locusId,
+            expectedRevision: Number(payload.expectedRevision || 0),
+            stateOrLocale: before?.locale,
+          });
+        } else {
+          await switchManualRefinementLocus({
+            workspaceRoot,
+            projectId,
+            locusId: payload.locusId,
+            expectedRevision: Number(payload.expectedRevision || 0),
+            resultSha256: payload.resultSha256,
+            tool: payload.tool,
+            stateOrLocale: before?.locale,
+          });
+        }
+      } else {
+        return false;
+      }
+
+      await loadAssemblyView(host, store, { keepCurrentChr: true, keepCurrentCtg: true });
+      const after = store.getState();
+      if (
+        after.projectExport
+        && Number(after.projectExport.projectId || 0) === projectId
+        && String(after.projectExport.workspacePath || "").trim() === workspaceRoot
+      ) {
+        store.setState({
+          projectExport: {
+            ...after.projectExport,
+            ...(after.assembly?.refinementScopes ? { refinementScopes: after.assembly.refinementScopes } : {}),
+            ...(Array.isArray(after.assembly?.manualRefinementResults)
+              ? { manualRefinementResults: after.assembly.manualRefinementResults }
+              : {}),
+            ...(after.assembly?.grtProjectView ? { grtProjectView: after.assembly.grtProjectView } : {}),
+          },
+        });
+      }
+
+      const message = payload.action === "undo"
+        ? (isEn ? "Refinement undone." : "已撤销此位点精修。")
+        : payload.action === "resume_priority"
+          ? (isEn ? "Restored automatic priority selection." : "已恢复自动优先选择。")
+          : (isEn
+            ? `Switched refinement version to ${payload.toolLabel || payload.tool || "selected"}.`
+            : `已切换精修版本为 ${payload.toolLabel || payload.tool || "所选版本"}。`);
+      setAssemblyActionFeedback(host, store, message);
+      return true;
+    } catch (error) {
+      setAssemblyActionFeedback(
+        host,
+        store,
+        mapAssemblyError(error, store.getState()?.locale),
+        { isError: true },
+      );
+      return false;
+    }
+  });
+}
+
 const contextMenuRuntimeDeps = {
   openTrackMembers: openAssemblyTrackMembers,
   setSupportTrackCtgsHidden: setTrackMembersHidden,
@@ -1441,6 +1574,7 @@ const contextMenuRuntimeDeps = {
     requestDegapTelseekerJobImpl(host, store, payload, degapRuntimeDeps),
   registerManualRefinementLocus: (host, store, payload) =>
     registerManualRefinementLocusImpl(host, store, payload, manualRefinementRuntimeDeps),
+  applyFinalPathRefinementSelection,
   openManualRefinementPanel: (host, store) =>
     openManualRefinementPanelImpl(host, store, manualRefinementRuntimeDeps),
   addTrackContigToPhasedTrack,

@@ -230,6 +230,7 @@ export function buildAssemblyContextMenuActions(actionDeps, overrides = {}) {
     requestDegapGapJob: resolveAction("requestDegapGapJob"),
     requestDegapTelseekerJob: resolveAction("requestDegapTelseekerJob"),
     registerManualRefinementLocus: resolveAction("registerManualRefinementLocus"),
+    applyFinalPathRefinementSelection: resolveAction("applyFinalPathRefinementSelection"),
     openManualRefinementPanel: resolveAction("openManualRefinementPanel"),
     toggleSupportTrackCtgMirror: resolveAction("toggleSupportTrackCtgMirror"),
     togglePrimaryTrackCtgHidden: resolveAction("togglePrimaryTrackCtgHidden"),
