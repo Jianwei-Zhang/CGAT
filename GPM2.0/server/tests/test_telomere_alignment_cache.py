@@ -140,6 +140,8 @@ class TestTelomereAlignmentCache(Case):
         job.mkdir(parents=True, exist_ok=True)
         ref = job / "ref.fa"
         ref.write_bytes(self.ref_bytes if ref_bytes is None else ref_bytes)
+        # Consumer copies of the same parent preserve its timestamp.
+        os.utime(ref, ns=(123456789, 123456789))
         subprocess.run([str(self.samtools), "faidx", "ref.fa"], cwd=job, check=True)
         fai = job / "ref.fa.fai"
         bed = job / "targets.bed"
@@ -220,6 +222,22 @@ class TestTelomereAlignmentCache(Case):
             expected_receipt_sha256=expected_receipt_sha256,
         )
 
+    def test_fast_stream_uses_linked_scratch_without_spooling_or_directory_census(self):
+        physical = self.dir / "real-scratch"
+        physical.mkdir()
+        scratch = self.dir / "linked-scratch"
+        scratch.symlink_to(physical, target_is_directory=True)
+        cache = TelomereAlignmentCache(scratch)
+        job, ref, fai, bed = self._prepare_job("linked")
+        cold = self._call_cache(cache, job, ref, fai, bed)
+        (cold.sam_path.parent / ".nfs123").touch()
+        with patch("telomere_alignment_cache._materialize_authenticated_sam_snapshot", side_effect=AssertionError("spool")):
+            warm = self._call_cache(cache, job, ref, fai, bed)
+            self.assertTrue(warm.reused)
+            with warm.open_stream() as stream:
+                self.assertEqual(stream.read(), self._direct_sam(job))
+        self.assertFalse((physical / ".spool").exists())
+
     def test_bit_exact_sam_cold_warm_and_direct_plus_receipt_validation(self):
         for platform in ("hifi", "ont"):
             job_direct, _, _, _ = self._prepare_job(f"direct_job_{platform}")
@@ -272,6 +290,7 @@ class TestTelomereAlignmentCache(Case):
         validated_evicted = validate_producer_receipt(plain.producer_receipt_path, plain.producer_receipt_sha256)
         self.assertEqual(validated_evicted, validated_live)
 
+    @patch.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_finding1_partial_read_and_early_close_reject_tampered_plain_and_regzipped_sam(self):
         # 1. Plain SAM: mutating 1st byte MUST fail BEFORE exposing a single byte on read(1) or early break!
         cache_plain = TelomereAlignmentCache(self.dir / "cache_f1_plain", compress=False)
@@ -316,6 +335,7 @@ class TestTelomereAlignmentCache(Case):
         with self.assertRaises(AlignmentCacheError):
             self._call_cache(cache_gz, job_g, ref_g, fai_g, bed_g)
 
+    @patch.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_finding1_failed_consumer_leaves_no_partial_bam_or_bai(self):
         cache = TelomereAlignmentCache(self.dir / "cache_f1_consumer")
         job, ref, fai, bed = self._prepare_job("f1_consumer")
@@ -383,6 +403,7 @@ class TestTelomereAlignmentCache(Case):
         self.assertFalse(marker.exists())
         self.assertFalse((job / bam).exists())
 
+    @patch.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_finding2_relative_paths_resolve_against_job_cwd_and_bare_executable_via_env_path(self):
         # Create conflicting ref.fa in caller's process CWD vs job CWD!
         caller_dir = self.dir / "caller_cwd"
@@ -455,6 +476,7 @@ class TestTelomereAlignmentCache(Case):
         self.assertEqual(rec_a["binding"]["samtools_binary_sha256"], hashlib.sha256(st_a.read_bytes()).hexdigest())
         self.assertEqual(rec_b["binding"]["mapper_binary_sha256"], hashlib.sha256(mm_b.read_bytes()).hexdigest())
 
+    @patch.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_finding3_preserved_mtime_same_size_rewrite_rejected_for_ref_and_reads(self):
         cache_root = self.dir / "cache_f3"
         cache = TelomereAlignmentCache(cache_root)
@@ -720,6 +742,7 @@ class TestTelomereAlignmentCache(Case):
         with self.assertRaisesRegex(AlignmentCacheError, "durability|provenance pin"):
             self._call_cache(next_cache, job, ref, fai, bed)
 
+    @patch.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_finding6_malformed_newline_terminated_sam_rejected_and_genuine_no_hit_accepted(self):
         cache = TelomereAlignmentCache(self.dir / "cache_f6")
         job, ref, fai, bed = self._prepare_job("f6_job")
@@ -1557,6 +1580,7 @@ class TestTelomereAlignmentCache(Case):
         unpinned = self._call_cache(TelomereAlignmentCache(cold_root), job, ref, fai, bed)
         self.assertFalse(unpinned.reused)
 
+    @patch.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_item4_spool_cap_fd_cleanup_error_priority_and_spool_fallback(self):
         job, ref, fai, bed = self._prepare_job("item4_job")
 
@@ -1679,6 +1703,7 @@ class TestTelomereAlignmentCache(Case):
                         parent_lineage=self.lineage,
                     )
 
+    @patch.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_item5_utf8_pg_cl_parity_and_strict_hd_vn_and_duplicate_sq_tags(self):
         # 1. Real managed minimap2 | samtools with UTF-8 pathname in converted FASTA -> exact parity!
         utf8_dir = self.dir / "café_测试_reads"
@@ -1773,6 +1798,7 @@ class TestTelomereAlignmentCache(Case):
         # ZERO files or temporary files may have been written into outside_dir!
         self.assertEqual(list(outside_dir.iterdir()), [])
 
+    @patch.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_r3_finding1_live_spool_reservations_across_streams_producers_and_stale_cleanup(self):
         job, ref, fai, bed = self._prepare_job("r3_f1_job")
 
@@ -1912,6 +1938,7 @@ class TestTelomereAlignmentCache(Case):
         validated = validate_producer_receipt(fresh_layout.path(rel), cached.producer_receipt_sha256)
         self.assertEqual(validated["key"], cached.key)
 
+    @patch.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_r4_1a_reservation_read_error_and_corrupt_metadata_fail_closed(self):
         job, ref, fai, bed = self._prepare_job("r4_1a_job")
         root = self.dir / "r4_1a_cache"
@@ -1967,6 +1994,7 @@ class TestTelomereAlignmentCache(Case):
             fcntl.flock(corrupt_fd, fcntl.LOCK_UN)
             os.close(corrupt_fd)
 
+    @patch.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_r4_1b_min_free_bytes_protected_across_concurrent_admissions_without_max_cap(self):
         job, ref, fai, bed = self._prepare_job("r4_1b_job")
         root = self.dir / "r4_1b_cache"
@@ -2028,6 +2056,7 @@ class TestTelomereAlignmentCache(Case):
             with r2.open_stream() as s2:
                 self.assertEqual(s2.read(), data1)
 
+    @patch.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_r4_1c_stale_reservation_reclaimed_in_default_uncapped_mode(self):
         job, ref, fai, bed = self._prepare_job("r4_1c_job")
         root = self.dir / "r4_1c_cache"
@@ -2064,6 +2093,7 @@ class TestTelomereAlignmentCache(Case):
             self.assertTrue(s.read().startswith(b"@HD"))
         self.assertEqual(list(res_dir.glob("*.json")), [])
 
+    @patch.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_r4_lifecycle_discarded_stream_finalizer_reclaims_fd_and_capacity(self):
         job, ref, fai, bed = self._prepare_job("r4_life_job")
         root = self.dir / "r4_life_cache"

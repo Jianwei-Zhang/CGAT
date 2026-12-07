@@ -61,6 +61,7 @@ class LockedToolTests(unittest.TestCase):
             with self.assertRaisesRegex(tools.ToolError, "content changed"):
                 tools.package_receipt(root, "python", {"version":"3.11.14"}, "linux-64")
 
+    @mock.patch.dict("os.environ", CGAT_STRICT_VERIFY="1")
     def test_source_backed_pyc_regeneration_is_ignored_while_source_and_orphan_pyc_stay_bound(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

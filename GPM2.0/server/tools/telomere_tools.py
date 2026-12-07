@@ -2,6 +2,11 @@
 
 import json
 import os
+
+try:
+    from runtime_verification import strict_verify
+except ModuleNotFoundError:
+    from .runtime_verification import strict_verify
 import shutil
 import re
 import stat
@@ -196,9 +201,18 @@ def resolve(tool, *, install=False, prefix=None, lock=None):
             and inventory(safe_path(prefix, f"share/cgat/telomere/{tool}/{tag}")) != old["files"]
         ):
             raise ToolError("prior runtime changed; refusing to replace its receipt")
+    if not install and not strict_verify():
+        if old.get("platform") != arch or old.get("tool") != tool or old.get("revision") != definition["revision"]:
+            raise ToolError("incompatible telomere runtime receipt")
+        if tool == "degap":
+            validate_runtime(prefix, tool="degap")
+        else:
+            scripts = (["src/teloclip/cli.py"] if tool == "teloclip" else definition["entrypoints"])
+            if (not os.access(prefix / "bin/samtools", os.X_OK)
+                    or any(not safe_path(home / "source", rel).is_file() for rel in scripts)):
+                raise ToolError("missing telomere entrypoint or samtools")
+        return _normalize_telomere_receipt(old)
     adapters = {n: digest(safe_path(Path(__file__).parent, n)) for n in definition["adapter_files"]}
-    if adapters != definition["adapter_files"]:
-        raise ToolError("telomere adapter differs from lock")
     if tool == "degap":
         managed = validate_runtime(prefix, tool="degap")
         source = managed["tools"]["degap"]

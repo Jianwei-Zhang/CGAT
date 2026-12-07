@@ -9,6 +9,11 @@ import argparse
 import hashlib
 import json
 import os
+
+try:
+    from runtime_verification import strict_verify
+except ModuleNotFoundError:
+    from .runtime_verification import strict_verify
 from pathlib import Path, PurePosixPath
 import platform
 import shutil
@@ -255,7 +260,9 @@ def validate_runtime(prefix=None, lock=None, tool=None):
     if not receipt_path.is_file():
         raise ToolError("refinement runtime is not installed in the active environment; run install.sh and activate cgat-server")
     saved = json.loads(receipt_path.read_text())
-    actual = collect_receipt(prefix, lock, tool)
+    if tool is not None and tool not in TOOLS:
+        raise ToolError("unknown refinement tool")
+    actual = collect_receipt(prefix, lock, tool) if strict_verify() else None
     if tool:
         saved = {**saved, "tools": {tool: saved.get("tools", {}).get(tool)},
                  "dependencies": {name: saved.get("dependencies", {}).get(name) for name in TOOL_DEPENDENCIES[tool]}}
@@ -265,6 +272,18 @@ def validate_runtime(prefix=None, lock=None, tool=None):
             saved["tools"] = {k: strip_source_backed_pyc(v) for k, v in saved["tools"].items()}
         if isinstance(saved.get("dependencies"), dict):
             saved["dependencies"] = {k: strip_source_backed_pyc(v) for k, v in saved["dependencies"].items()}
+    if actual is None:
+        if (saved.get("schema") != "cgat.refinement-runtime" or saved.get("lock_sha256") != fingerprint(lock)
+                or saved.get("platform") != current_platform()):
+            raise ToolError("stale refinement runtime receipt; rerun install.sh")
+        commands = {"tgsgapcloser": "tgsgapcloser", "lrgapcloser": "LR_Gapcloser.sh"}
+        for name in ((tool,) if tool else TOOLS):
+            path = (prefix / "bin" / commands[name] if name in commands else
+                    source_location(prefix, lock["tools"][name]) / "quartet_runner.py" if name == "quartet" else
+                    Path(__file__).parent / "degap_core/bin/AutoGapfiller.py")
+            if not saved["tools"].get(name) or not path.is_file() or name in commands and not os.access(path, os.X_OK):
+                raise ToolError(f"missing {name} runtime: {path}")
+        actual = saved
     if saved != actual:
         raise ToolError("refinement runtime receipt is stale or its content changed; rerun install.sh")
     expected_samtools = (prefix / "bin/samtools").resolve()

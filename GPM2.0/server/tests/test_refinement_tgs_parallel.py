@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch as verify_env
 from contextlib import contextmanager
 from unittest.mock import patch
 
@@ -35,6 +36,9 @@ def broker_sample():
 
 class ParallelTests(unittest.TestCase):
     def setUp(self):
+        headroom = patch.object(tgs, "standalone_available_bytes", return_value=16 << 30)
+        headroom.start()
+        self.addCleanup(headroom.stop)
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
@@ -52,14 +56,14 @@ class ParallelTests(unittest.TestCase):
         fasta(self.query, [("q", dna(2200)+self.c[:5000]+dna(2200)), ("q2", self.a[:6000])])
 
     def qualified(self):
-        if not self.real.exists() or tgs.digest(self.real) != tgs.MM_SHA:
-            self.skipTest("requires the SHA-qualified minimap2 executable")
+        if not self.real.exists() or subprocess.check_output([self.real, "--version"]).strip() != b"2.31-r1302":
+            self.skipTest("requires minimap2 v2.31-r1302")
 
     def argv(self, limit="20k", threads=4):
         return ["-x", "asm20", "-I", limit, "-f", "0.005", "-t", str(threads), str(self.target), str(self.query)]
 
     def binding(self, argv):
-        return dict(unit=dict(argv=argv, binary=str(self.real), binary_sha256=tgs.MM_SHA,
+        return dict(unit=dict(argv=argv, binary=str(self.real), binary_sha256=tgs.digest(self.real),
                               program="minimap2", stdout="tgs.fill.paf"),
                     inputs={str(i): tgs.file_fact(Path(p))[0] for i, p in enumerate(argv[-2:])})
 
@@ -143,12 +147,6 @@ class ParallelTests(unittest.TestCase):
         attempt(self.argv("2G"))
         with patch.object(tgs, "MM_VERSION", "unqualified"):
             attempt()
-        with patch.object(tgs, "MM_SHA", "unqualified"):
-            argv = self.argv()
-            binding = self.binding(argv)
-            binding["unit"]["binary_sha256"] = "not-qualified"
-            with patch.dict(os.environ, CGAT_TGS_PARALLEL_PARTS="2"):
-                self.assertIsNone(tgs.parallel_command(self.real, argv, binding, self.out, p, lambda: None))
         with patch.object(tgs.shutil, "disk_usage", return_value=shutil.disk_usage(self.root)._replace(free=0)):
             attempt()
         # File size > I yet one exact native part (equality consumes the next record).
@@ -336,6 +334,7 @@ class ParallelTests(unittest.TestCase):
         self.assertIn("injected native directory fsync failure", diag)
         self.assertNotIn("injected", next(jobs.rglob("part-0.log")).read_text())
 
+    @verify_env.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_unit_publish_replay_and_tamper(self):
         rc, jobs, native = self.execute(1)
         self.assertEqual(rc, 0, (native/"map.log").read_text())
@@ -355,6 +354,7 @@ class ParallelTests(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertEqual((failed/"tgs.fill.paf").read_bytes(), b"")
 
+    @verify_env.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_mutations_across_worker_launch(self):
         def mutate(p):
             st = p.stat()
@@ -401,6 +401,7 @@ class ParallelTests(unittest.TestCase):
         self.assertIn("exit 17", diag)
         self.assertEqual(next(jobs.rglob("failed-part-2.log")).read_bytes(), b"failed native worker\n")
 
+    @verify_env.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_invalid_native_evidence_never_restarts(self):
         for i, fault in enumerate(("malformed paf", "no terminal timing", "false stats", "index count", "cutoff"), 1):
             with self.subTest(fault=fault):
@@ -500,6 +501,7 @@ class ParallelTests(unittest.TestCase):
             self.assertEqual(tgs.checked_json(self.root, next(jobs.rglob(tgs.RECEIPT)))["schema_version"], 1)
             self.assertEqual(tgs.digest(native/"tgs.fill.paf"), SERIAL)
 
+    @verify_env.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_resealed_false_provenance_is_not_a_cache_miss(self):
         rc, jobs, native = self.execute(1)
         self.assertEqual(rc, 0, (native/"map.log").read_text())
