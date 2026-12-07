@@ -419,7 +419,9 @@ def experiment(args, *, prepared_workspace=None, admit_output=True, resume_ident
                     if approximate and any(r.get("kind") == ap.POLICY for r in report["parts"] if r["query"] == name):
                         sources = [(r["path"], r["sha256"]) for r in merger.sources if r["queries"] == [name]]
                         screened = ap.screen_group(directory, name, queries[name]["length"], sources, assignment_coverage=assignment_limits.assignment_coverage,
-                            assignment_policy=oc.pilot.quality.assignment_policy_of(assignment_limits))
+                            assignment_policy=oc.pilot.quality.assignment_policy_of(assignment_limits),
+                            index_part_count=len(index["parts"]),
+                            reference_bases=sum(r["length"] for p in index["parts"] for r in p["records"]))
                         report["projection_screening"].append(screened)
                         wa.write_json(root / "proactive-candidate.json", report)
                         if not screened["approved"]:

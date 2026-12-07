@@ -258,6 +258,155 @@ for name, length in records(reference):
         self.assertFalse(self.events.exists())  # every scheduled raw partition was a cache hit
         self.assertEqual({p.name for p in raw.iterdir()}, before)
 
+    def test_prewarm_v2_shares_100_percent_packed_partition_hashes_and_hits_in_step1(self):
+        import argparse
+        import sys
+        tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import lgz_mummer_prewarm as prewarm
+        from server.tests.locality_fixture import paf
+        from server.tools.lgz_core.common import sha256_file, write_tsv
+        from server.tools.lgz_core.donor_assignment_policy import LOCUS_POLICY, SCOPE_POLICY, snapshot
+        from server.tools.lgz_core.q0_publication import FREEZE, FREEZE_SCHEMAS
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            ws = base / "ws"
+            for sub in ("data/reference", "runs/ds_vs_ref", "metadata", "grt/q", "grt/donors",
+                        "grt/checkpoints", "grt/evidence/donor_freeze"):
+                (ws / sub).mkdir(parents=True, exist_ok=True)
+            chrs = [f"chr{c}" for c in range(4)]
+            ref = ws / "data/reference/ref.fa"
+            ref.write_text("".join(f">{c}\n{'A' * 1000}\n" for c in chrs))
+            write_tsv(ws / "metadata/reference.tsv", ["reference_name", "fasta_relpath"],
+                      [{"reference_name": "ref", "fasta_relpath": "data/reference/ref.fa"}])
+            # 40 small contigs across 4 chromosomes (interleaved lengths so v1 vs v2 packing diverge completely).
+            rng = random.Random(19)
+            records, members_rows, paf_lines, assign_rows, frozen_sources = {}, [], [], [], []
+            for idx in range(40):
+                c = idx % 4
+                chrom = f"chr{c}"
+                length = 600_000 + rng.randrange(0, 350_000)
+                seq = "ACGT" * (length // 4)
+                length = len(seq)
+                ctg = f"ctg_{idx:02d}"
+                rec = f"d0-{idx:02d}"
+                records[rec] = seq
+                members_rows.append({
+                    "donor_set_id": "d0-v2", "member_id": f"m_{idx:02d}", "dataset_name": "ds",
+                    "contig_name": ctg, "source_start": "1", "source_end": str(length),
+                    "orientation": "+", "fasta_record_name": rec,
+                    "sequence_sha256": hashlib.sha256(seq.encode()).hexdigest(),
+                })
+                paf_lines.append(paf(ctg, length, 0, length, "+", chrom, 0, length, tl=1000))
+                assign_rows.append({
+                    "dataset_name": "ds", "seq_name": ctg, "seq_length_bp": str(length),
+                    "assigned_chr_name": chrom, "source_orientation": "+",
+                    "orientation_source": "ref_alignment", "support_bp": str(length),
+                    "support_percent": "100.000", "anchor_start": "1",
+                })
+                frozen_sources.append({"source": {"dataset": "ds", "contig": ctg}, "length": length})
+            # Write D0 and Q0 (each chr has a small N-gap).
+            d0 = ws / "grt/donors/d0.fa"
+            d0.write_text("".join(f">{k}\n{v}\n" for k, v in records.items()))
+            q0 = ws / "grt/q/q0.fa"
+            q0_seqs = {c: "C" * 25_000 + "N" * 100 + "C" * 25_000 for c in chrs}
+            q0.write_text("".join(f">{c}\n{s}\n" for c, s in q0_seqs.items()))
+            paf_path = ws / "runs/ds_vs_ref/result.paf"
+            paf_path.write_text("".join(paf_lines))
+            cmd_path = ws / "runs/ds_vs_ref/command.sh"
+            cmd_path.write_text(f"cd {paf_path.parent}\nminimap2 -c -x asm10 ../../data/reference/ref.fa ds.fa > result.paf\n")
+            write_tsv(ws / "metadata/chr_assignments.tsv", engine.CHR_ASSIGNMENT_FIELDS, assign_rows)
+            write_tsv(ws / "metadata/grt_recipe.tsv", ["recipe_id", "donor_set_id"],
+                      [{"recipe_id": "r1", "donor_set_id": "d0-v2"}])
+            write_tsv(ws / "grt/donors/d0.manifest.tsv", engine.DONOR_MEMBER_FIELDS, members_rows)
+            write_tsv(ws / "metadata/grt_donor_sets.tsv",
+                      ["donor_set_id", "donor_kind", "manifest_relpath", "fasta_relpath", "fasta_sha256", "member_count"],
+                      [{"donor_set_id": "d0-v2", "donor_kind": "ordinary",
+                        "manifest_relpath": "grt/donors/d0.manifest.tsv",
+                        "fasta_relpath": "grt/donors/d0.fa",
+                        "fasta_sha256": sha256_file(d0), "member_count": str(len(records))}])
+            write_tsv(ws / "metadata/grt_donor_members.tsv", engine.DONOR_MEMBER_FIELDS, members_rows)
+            write_tsv(ws / "metadata/grt_stage_status.tsv",
+                      ["stage", "q_input_version", "q_input_sha256", "q_output_version",
+                       "q_output_sha256", "donor_set_id", "status", "checkpoint_relpath", "checkpoint_sha256"],
+                      [{"stage": "donor_freeze", "q_input_version": "q0", "q_input_sha256": sha256_file(q0),
+                        "q_output_version": "q0", "q_output_sha256": sha256_file(q0),
+                        "donor_set_id": "d0-v2", "status": "success",
+                        "checkpoint_relpath": "grt/checkpoints/donor_freeze.json", "checkpoint_sha256": ""}])
+            frozen_doc = {
+                "schema": sorted(FREEZE_SCHEMAS)[-1],
+                "artifacts": {
+                    "metadata/grt_recipe.tsv": sha256_file(ws / "metadata/grt_recipe.tsv"),
+                    "metadata/grt_donor_sets.tsv": sha256_file(ws / "metadata/grt_donor_sets.tsv"),
+                    "metadata/grt_donor_members.tsv": sha256_file(ws / "metadata/grt_donor_members.tsv"),
+                    "grt/q/q0.fa": sha256_file(q0),
+                    "grt/donors/d0.fa": sha256_file(d0),
+                },
+                "sources": frozen_sources,
+            }
+            (ws / FREEZE).write_text(json.dumps(frozen_doc))
+            doc = snapshot(assign_rows, {(r["dataset_name"], r["contig_name"]): int(r["source_end"]) for r in members_rows}, chrs)
+            freeze_cp = {
+                "stage": "donor_freeze", "status": "success", "recipe_id": "r1", "donor_set_id": "d0-v2",
+                "output_hashes": {FREEZE: sha256_file(ws / FREEZE)},
+                "fingerprint_payload": {
+                    "assignment_policy": {"policy": LOCUS_POLICY, "snapshot_sha256": hashlib.sha256(
+                        json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()).hexdigest(), "axes": chrs},
+                    "locality_policy": {"donor_policy": LOCUS_POLICY, "donor_scope_policy": SCOPE_POLICY},
+                    "inputs": [
+                        {"path": "runs/ds_vs_ref/result.paf", "sha256": sha256_file(paf_path)},
+                        {"path": "runs/ds_vs_ref/command.sh", "sha256": sha256_file(cmd_path)},
+                    ],
+                },
+            }
+            (ws / "grt/checkpoints/donor_freeze.json").write_text(json.dumps(freeze_cp))
+            # Update donor_freeze checkpoint hash in stage status table.
+            status_rows = engine.read_tsv(ws / "metadata/grt_stage_status.tsv")
+            status_rows[0]["checkpoint_sha256"] = sha256_file(ws / "grt/checkpoints/donor_freeze.json")
+            write_tsv(ws / "metadata/grt_stage_status.tsv", list(status_rows[0].keys()), status_rows)
+            # 1) Compare v2 prewarm packing vs step1 build_donor_scope packing: 100% shared hashes!
+            scope = prewarm.prewarm_donor_scope(ws, members_rows, chrs)
+            self.assertIsNotNone(scope)
+            v1_parts = engine.partition_mummer_targets(records)
+            v2_parts = engine.partition_mummer_targets(records, order_key=scope.order_key)
+            self.assertNotEqual([[n for n, _ in p] for p in v1_parts], [[n for n, _ in p] for p in v2_parts])
+            # 2) Run prewarm into external raw cache, then verify Step1 collect_mummer gets 100% raw cache hits!
+            cache_out = base / "ext_cache/raw_mummer/v1"
+            args = argparse.Namespace(
+                workspace=ws, cache_out=cache_out, work_dir=base / "work", threads=2, memory_limit_gib=None,
+                shard="1/1", chromosomes=None, extra_raw_cache=[], extra_screen_cache=[], import_from=[],
+                plan_only=False, verify_only=False, scope="full",
+                nucmer=self.tools["nucmer"]["resolved"],
+                delta_filter=self.tools["delta-filter"]["resolved"],
+                show_coords=self.tools["show-coords"]["resolved"],
+            )
+            with patch.dict(os.environ, {"GPM_MUMMER_GATE_MODE": "legacy"}):
+                summary = prewarm.run(args)
+            self.assertEqual(summary["donor_scope"], SCOPE_POLICY)
+            # Every chr only schedules its own chr-sorted partitions (strictly fewer than 4 * len(v2_parts)).
+            self.assertLess(summary["scheduled_pairs"], len(chrs) * len(v2_parts))
+            self.assertEqual(summary["published"], summary["scheduled_pairs"])
+            # Now run collect_mummer using the prewarmed cache as extra_raw: ZERO nucmer executions!
+            self.events.unlink(missing_ok=True)
+            dest = base / "step1_out"
+            dest.mkdir()
+            donor_set = {"donor_set_id": "d0-v2", "fasta_relpath": "grt/donors/d0.fa", "fasta_sha256": sha256_file(d0)}
+            real_tools = {k: engine.executable_identity(self.tools[k]["resolved"])
+                          for k in ("nucmer", "delta-filter", "show-coords")}
+            with patch.dict(os.environ, {"GPM_LGZ_EXTRA_RAW_MUMMER_CACHE": str(cache_out)}):
+                engine.collect_mummer(
+                    ws, dest, "step1_out", "step1", "qsource", chrs, q0_seqs, [],
+                    donor_set, members_rows, real_tools, 2, loaded_target_records=dict(records),
+                    target_kind="correction", mummer_scope="full", execution_profile="baseline",
+                    donor_scope=scope,
+                )
+            self.assertFalse(self.events.exists(), "Step1 should hit 100% of v2 prewarmed raw partitions")
+            # 3) Opt-out via GPM_LGZ_DONOR_POOL_SCOPE=global reverts prewarm to None (v1 global).
+            with patch.dict(os.environ, {"GPM_LGZ_DONOR_POOL_SCOPE": "global"}):
+                self.assertIsNone(prewarm.prewarm_donor_scope(ws, members_rows, chrs))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -50,15 +50,19 @@ class LocalityPipelineTests(unittest.TestCase):
         return json.loads((root / f"grt/checkpoints/{stage}.json").read_bytes())
 
     def validate(self, root):
+        from server.tools.lgz_contract import validate_contract as facade_validate
         from server.tools.lgz_core.contract.validator import validate_contract
 
         for strict in ("0", "1"):
             with patch.dict(os.environ, {"CGAT_STRICT_VERIFY": strict}):
                 validate_contract(root, publication=True)
+                facade_validate(root, publication=True, runtime=True)
 
     def test_pinned_v2_pipeline_publishes_and_detects_snapshot_tamper(self):
+        from server.tools.lgz_contract import validate_contract as facade_validate
         from server.tools.lgz_core.contract.errors import ContractError
         from server.tools.lgz_core.contract.validator import validate_contract
+        from server.tools.run_outer_checkpoints import OuterCheckpointManager
 
         with tempfile.TemporaryDirectory() as directory:
             v1 = self.run_all(self.workspace(Path(directory) / "v1"))
@@ -86,17 +90,117 @@ class LocalityPipelineTests(unittest.TestCase):
             self.assertTrue(audit)
             self.assertTrue(all("locality" in row["assignment_decision"] for row in audit))
             self.validate(root)
-            # A missing or altered v2 snapshot is an integrity error, never a silent v1 fallback.
+            # A missing or altered v2 snapshot is an integrity error under BOTH
+            # CGAT_STRICT_VERIFY=0 (fast facade) and =1 (strict audit).
             path = root / "grt/evidence/step2/reference_locality.json"
             original = path.read_bytes()
             path.write_bytes(original.replace(b'"unaligned"', b'"unique_single_arm"', 1))
-            with self.assertRaises(ContractError):
-                validate_contract(root, publication=True)
+            for strict in ("0", "1"):
+                with patch.dict(os.environ, {"CGAT_STRICT_VERIFY": strict}):
+                    with self.assertRaises(ContractError):
+                        facade_validate(root, publication=True, runtime=True)
+                    with self.assertRaises(ContractError):
+                        validate_contract(root, publication=True)
             path.unlink()
-            with self.assertRaises(ContractError):
-                validate_contract(root, publication=True)
+            for strict in ("0", "1"):
+                with patch.dict(os.environ, {"CGAT_STRICT_VERIFY": strict}):
+                    with self.assertRaises(ContractError):
+                        facade_validate(root, publication=True, runtime=True)
+                    with self.assertRaises(ContractError):
+                        validate_contract(root, publication=True)
             path.write_bytes(original)
-            validate_contract(root, publication=True)
+            self.validate(root)
+            # Outer checkpoints: toggling GPM_LGZ_DONOR_POOL_SCOPE=global must
+            # invalidate both fast_validate and validate_lgz_unit.
+            (root / "run_lgz_step1.sh").write_text("#!/usr/bin/env bash\n# step1\n")
+            mgr = OuterCheckpointManager(root)
+            mgr.record_lgz_outputs("grt_step1", "run_lgz_step1.sh")
+            self.assertTrue(mgr.fast_validate("grt_step1", "run_lgz_step1.sh")[0])
+            self.assertTrue(mgr.validate_lgz_unit("grt_step1")[0])
+            with patch.dict(os.environ, {"GPM_LGZ_DONOR_POOL_SCOPE": "global"}):
+                ok_fast, msg_fast = mgr.fast_validate("grt_step1", "run_lgz_step1.sh")
+                ok_unit, msg_unit = mgr.validate_lgz_unit("grt_step1")
+                self.assertFalse(ok_fast, msg_fast)
+                self.assertFalse(ok_unit, msg_unit)
+            # Deleting step1 reference_locality.json must also fail validate_lgz_unit.
+            step1_snap = root / "grt/evidence/step1/reference_locality.json"
+            step1_bytes = step1_snap.read_bytes()
+            step1_snap.unlink()
+            self.assertFalse(mgr.validate_lgz_unit("grt_step1")[0])
+            step1_snap.write_bytes(step1_bytes)
+            self.assertTrue(mgr.validate_lgz_unit("grt_step1")[0])
+
+    def test_layout_v2_end_to_end_pipeline_and_assignment_inputs(self):
+        from server.tools.lgz_contract import validate_contract as facade_validate
+        from server.tools.lgz_core.contract.errors import ContractError
+        from server.tools.run_outer_checkpoints import OuterCheckpointManager
+        from server.tools.workspace_layout import WorkspaceLayout, initialize_workspace, workspace_join
+
+        with tempfile.TemporaryDirectory() as directory:
+            src, *_ = structural.overlap_workspace(Path(directory) / "v1_seed", tail_bp=1_050_000)
+            (src / "metadata/reference_chr_locator.tsv").write_text(
+                "reference_chr_name\tfasta_relpath\nchr1\tdata/reference/ref.fa\n")
+            (src / "metadata/source_seq_n_regions.tsv").write_text("dataset_name\tseq_name\tstart_bp\tend_bp\tlength_bp\n")
+            (src / "metadata/track_member_orders.tsv").write_text(
+                "target_track\ttarget_chr\tmember_dataset\tmember_ctg\tmember_order\n"
+                "backbone\tchr1\tbackbone\tleft\t1\nbackbone\tchr1\tbackbone\tright\t2\n")
+            options = src / "metadata/prepare_options.tsv"
+            options.write_text(options.read_text() + "".join(f"{k}\t{v}\n" for k, v in PINS.items()))
+            # Migrate the seed workspace into Layout-v2 (00_metadata, 03_lgz, etc.).
+            v2_root = Path(directory) / "v2_layout"
+            initialize_workspace(v2_root, prepared_runtime=".lib", job_outputs=True, project_delivery=True)
+            layout = WorkspaceLayout.detect(v2_root)
+            self.assertEqual(layout.version, 2)
+            for item in src.rglob("*"):
+                if item.is_file():
+                    dest = workspace_join(v2_root, item.relative_to(src).as_posix())
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(item, dest)
+            prepared = run_prepare(v2_root)
+            self.assertEqual(prepared.returncode, 0, prepared.stderr)
+            for script in ("lgz_step1.py", "lgz_step2.py", "lgz_step3.py", "lgz_evidence_package.py"):
+                cmd = [sys.executable, str(PROJECT / "server/tools" / script), "--server-dir", str(v2_root), "--threads", "1"]
+                if script != "lgz_evidence_package.py":
+                    for name, executable in self.tools.items():
+                        cmd.extend(["--" + name, executable])
+                proc = subprocess.run(cmd, capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, f"{script}: {proc.stdout}\n{proc.stderr}")
+            # Verify Layout-v2 physical path under 03_lgz/05_evidence/step1/reference_locality.json
+            phys = workspace_join(v2_root, "grt/evidence/step1/reference_locality.json")
+            self.assertTrue(phys.is_file())
+            self.assertIn("03_lgz", phys.relative_to(v2_root).parts)
+            self.validate(v2_root)
+            # Tampering on Layout-v2 must fail fast_validate / facade under STRICT=0 & =1.
+            phys2 = workspace_join(v2_root, "grt/evidence/step2/reference_locality.json")
+            orig = phys2.read_bytes()
+            phys2.unlink()
+            for strict in ("0", "1"):
+                with patch.dict(os.environ, {"CGAT_STRICT_VERIFY": strict}):
+                    with self.assertRaises(ContractError):
+                        facade_validate(v2_root, publication=True, runtime=True)
+            phys2.write_bytes(orig)
+            self.validate(v2_root)
+            # _assignment_inputs binds command.sh, result.alignment.json, and reference_locality.py.
+            assign_sh = workspace_join(v2_root, "assign_chr_groups.sh")
+            assign_sh.parent.mkdir(parents=True, exist_ok=True)
+            assign_sh.write_text("#!/usr/bin/env bash\n")
+            for rel in (".prepare_lib/tools/track_member_order.py", ".prepare_lib/tools/lgz_core/reference_locality.py",
+                        "data/reference/ref.fa.fai", "runs/backbone_vs_ref/result.alignment.json",
+                        "runs/guide_vs_ref/command.sh", "runs/guide_vs_ref/result.alignment.json"):
+                p = workspace_join(v2_root, rel)
+                p.parent.mkdir(parents=True, exist_ok=True)
+                if not p.exists():
+                    p.write_text("{}\n" if rel.endswith(".json") else "fixture\n")
+            for ds in ("backbone", "guide"):
+                p = workspace_join(v2_root, f"data/datasets/{ds}.fa.fai")
+                p.parent.mkdir(parents=True, exist_ok=True)
+                if not p.exists():
+                    p.write_text("x\t10\t0\t10\t11\n")
+            mgr = OuterCheckpointManager(v2_root)
+            inputs = {row["path"] for row in mgr._assignment_inputs("assign_chr_groups.sh")["inputs"]}
+            self.assertTrue(any(p.endswith("reference_locality.py") for p in inputs), inputs)
+            self.assertTrue(any(p.endswith("guide_vs_ref/command.sh") for p in inputs), inputs)
+            self.assertTrue(any(p.endswith("guide_vs_ref/result.alignment.json") for p in inputs), inputs)
 
     def test_global_scope_opt_out_and_stage0_disabled_compatibility(self):
         with tempfile.TemporaryDirectory() as directory:

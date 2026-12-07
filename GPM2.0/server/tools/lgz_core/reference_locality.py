@@ -94,8 +94,38 @@ def _size(value):
     return int(m[1]) * {"": 1, "k": 1000, "m": 1000_000, "g": 1000_000_000}[m[2].lower()]
 
 
-def _scope(kind, preset, best_n, parts, batch, reason=""):
-    multipart = parts > 1
+def _size_parts(reference_bases, index_batch=DEFAULT_INDEX_BATCH):
+    if not reference_bases or not index_batch or reference_bases < index_batch:
+        return 1
+    return max(2, reference_bases // index_batch + 1)
+
+
+def _stderr_index_loads(run_dir, max_depth=6):
+    loads = 0
+    stack = [(Path(run_dir), 0)]
+    while stack:
+        cur, depth = stack.pop()
+        try:
+            entries = sorted(cur.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.is_symlink():
+                continue
+            if entry.is_file() and entry.name == "native.stderr":
+                try:
+                    loads = max(loads, len(_INDEX_LOAD.findall(entry.read_text(errors="replace"))))
+                except OSError:
+                    continue
+            elif entry.is_dir() and depth < max_depth:
+                stack.append((entry, depth + 1))
+    return loads
+
+
+def _scope(kind, preset, best_n, parts, batch, reason="", *, multipart=None):
+    # Fail closed unless single-part whole-reference scope is positively verified.
+    if multipart is None:
+        multipart = parts > 1 or bool(reason)
     limit = 0 if (multipart or not best_n) else best_n
     return dict(kind=kind, preset=preset, best_n=best_n, index_part_count=parts,
                 query_batch=batch, multipart=multipart, secondary_limit=limit, reason=reason)
@@ -105,6 +135,7 @@ def _direct_scope(args, reference_bases, ref_ok):
     """Parse one direct ``minimap2 -c`` invocation (legacy prepare)."""
     flags, positional = args[1:], []
     preset, best_n, index_batch, batch = None, None, DEFAULT_INDEX_BATCH, None
+    floor = _size_parts(reference_bases)
     while flags:
         flag = flags.pop(0)
         if flag in (">", "2>", "|"):
@@ -113,68 +144,63 @@ def _direct_scope(args, reference_bases, ref_ok):
             value = flags.pop(0)
             if flag == "-N":
                 if not value.isdecimal():
-                    return _scope("direct_minimap2", preset, 0, 1, batch, "invalid_best_n")
+                    return _scope("direct_minimap2", preset, 0, floor, batch, "invalid_best_n")
                 best_n = int(value)
             elif flag == "-x":
                 preset = value
             elif flag == "-I":
                 index_batch = _size(value)
                 if index_batch is None:
-                    return _scope("direct_minimap2", preset, 0, 1, batch, "invalid_index_batch")
+                    return _scope("direct_minimap2", preset, 0, floor, batch, "invalid_index_batch")
             elif flag == "-K":
                 # Query minibatch size; it never splits the target index.
                 batch = value
         elif flag in ("-c", "--secondary=yes"):
             pass
         elif flag in ("--secondary=no", "-P", "-X"):
-            return _scope("direct_minimap2", preset, 0, 1, batch, "secondary_search_disabled")
+            return _scope("direct_minimap2", preset, 0, floor, batch, "secondary_search_disabled")
         elif flag.startswith("-"):
-            return _scope("direct_minimap2", preset, 0, 1, batch, "unknown_flag:" + flag)
+            return _scope("direct_minimap2", preset, 0, floor, batch, "unknown_flag:" + flag)
         else:
             positional.append(flag)
+    parts = _size_parts(reference_bases, index_batch)
     if preset not in PRESET_BEST_N:
-        return _scope("direct_minimap2", preset, 0, 1, batch, "unsupported_preset")
+        return _scope("direct_minimap2", preset, 0, parts, batch, "unsupported_preset")
     if len(positional) != 2 or not ref_ok(positional[0]):
-        return _scope("direct_minimap2", preset, 0, 1, batch, "not_whole_reference")
-    parts = max(1, -(-reference_bases // index_batch)) if reference_bases else 1
+        return _scope("direct_minimap2", preset, 0, parts, batch, "not_whole_reference")
     return _scope("direct_minimap2", preset, PRESET_BEST_N[preset] if best_n is None else best_n, parts, batch)
 
 
 def _wrapper_scope(run_dir, reference_bases, receipt):
+    parts = max(_size_parts(reference_bases), _stderr_index_loads(run_dir))
     if not isinstance(receipt, dict) or receipt.get("status") != "complete" or receipt.get("scope") != "initial_reference_asm10":
-        return _scope("server_alignment", "asm10", 0, 1, None, "receipt_missing_or_incomplete")
+        return _scope("server_alignment", "asm10", 0, parts, None, "receipt_missing_or_incomplete")
     preset = "asm10"
     batches = set()
-    parts = 1
     explicit = receipt.get("index_part_count")
     if type(explicit) is int and explicit > 0:
-        parts = explicit
-    native_parts = set()
+        parts = max(parts, explicit)
+    part_indices = set()
     best_n = PRESET_BEST_N[preset]
-    for source in receipt.get("native_sources") or []:
+    native_sources = receipt.get("native_sources") or []
+    window_sources = receipt.get("window_sources") or []
+    for source in native_sources:
         options = source.get("options") or {}
         if options.get("preset") not in (None, preset):
-            return _scope("server_alignment", options.get("preset"), 0, 1, None, "preset_mismatch")
+            return _scope("server_alignment", options.get("preset"), 0, parts, None, "preset_mismatch")
         if options.get("query_batch") is not None:
             batches.add(str(options["query_batch"]))
         if source.get("part_index") is not None:
-            native_parts.add(int(source["part_index"]))
-    if native_parts:
-        parts = max(parts, len(native_parts), max(native_parts) + 1)
-    loads = 0
-    for pattern in ("native.stderr", "*/native.stderr", "*/*/native.stderr"):
-        for path in sorted(Path(run_dir).glob(pattern)):
-            try:
-                loads = max(loads, len(_INDEX_LOAD.findall(path.read_text(errors="replace"))))
-            except OSError:
-                continue
-    parts = max(parts, loads)
-    # minimap2 splits every ~8 Gb of target unless told otherwise. The
-    # receipt never lowers this conservative size-derived floor.
-    if reference_bases:
-        parts = max(parts, -(-reference_bases // DEFAULT_INDEX_BATCH))
+            part_indices.add(int(source["part_index"]))
+    for source in window_sources:
+        if source.get("part_index") is not None:
+            part_indices.add(int(source["part_index"]))
+    if part_indices:
+        parts = max(parts, len(part_indices), max(part_indices) + 1)
     requested = (receipt.get("requested_options") or {}).get("minimap_batch")
     batch = requested if requested is not None else (sorted(batches)[0] if batches else None)
+    if not native_sources and not window_sources and not (type(explicit) is int and explicit > 0):
+        return _scope("server_alignment", preset, 0, parts, batch, "receipt_missing_sources")
     return _scope("server_alignment", preset, best_n, parts, batch)
 
 
@@ -184,13 +210,14 @@ def receipt_scope(run_dir, reference_path, reference_bases, *, paf_sha256=None):
     Understands both the legacy direct ``minimap2`` ``command.sh`` and the
     production ``exec python3 .../long_cigar_recovery/server_alignment.py``
     wrapper. ``-K`` (query minibatch) is NOT index splitting; a multi-part
-    target index (``index_part_count > 1``) has no globally meaningful MAPQ
-    and therefore yields ``secondary_limit == 0``.
+    target index (``index_part_count > 1``) or any missing/unverified receipt
+    fails closed (``multipart=True``, ``secondary_limit == 0``).
     """
     run_dir = Path(run_dir)
+    floor = _size_parts(reference_bases)
     command = run_dir / "command.sh"
     if not command.is_file():
-        return _scope("missing", None, 0, 1, None, "command_missing")
+        return _scope("missing", None, 0, floor, None, "command_missing")
     reference_path = Path(reference_path)
 
     def ref_ok(value):
@@ -213,16 +240,16 @@ def receipt_scope(run_dir, reference_path, reference_bases, *, paf_sha256=None):
         if head.startswith("python") and len(args) > 1 and args[1].endswith("long_cigar_recovery/server_alignment.py"):
             target = args[args.index("--target") + 1] if "--target" in args[:-1] else None
             if target is None or not ref_ok(target):
-                return _scope("server_alignment", "asm10", 0, 1, None, "not_whole_reference")
+                return _scope("server_alignment", "asm10", 0, floor, None, "not_whole_reference")
             path = run_dir / "result.alignment.json"
             try:
                 receipt = json.loads(path.read_bytes())
             except (OSError, ValueError):
                 receipt = None
             if paf_sha256 is not None and isinstance(receipt, dict) and receipt.get("output_sha256") != paf_sha256:
-                return _scope("server_alignment", "asm10", 0, 1, None, "receipt_output_mismatch")
+                return _scope("server_alignment", "asm10", 0, max(floor, _stderr_index_loads(run_dir)), None, "receipt_output_mismatch")
             return _wrapper_scope(run_dir, reference_bases, receipt)
-    return _scope("unknown", None, 0, 1, None, "no_mapper_invocation")
+    return _scope("unknown", None, 0, floor, None, "no_mapper_invocation")
 
 
 # --------------------------------------------------------------------------
@@ -684,6 +711,12 @@ def classify_contig(dataset, contig, length, rows, *, multipart=False, cuts=()):
             cls = "ref_absent_partial"
         else:
             cls = "unique_single_arm"
+    if cls == "split_arm_inter_chr" and primary is not None and 2 * primary.support <= length:
+        # Exact 50/50 or sub-majority inter-chr chimera: treat all arms
+        # symmetrically (no proof-free pass for the lexicographically first chr).
+        for a in survivors:
+            if a.role != "co_mapping":
+                a.role = "minor"
     localized = cls not in NON_LOCALIZED
     if not localized:
         for a in survivors:
@@ -940,7 +973,8 @@ def build_reference_locality(pafs, lengths, axes, *, scopes=None, cuts=None, paf
                     if row[ST] not in ("+", "-") or not 0 <= row[QS] < row[QE] <= ql:
                         continue
                     rows[q].append(row)
-        scope = scopes.get(ds) or _scope("unspecified", None, 0, 1, None, "no_receipt")
+        default_parts = _size_parts(sum(axis_lengths.values())) if axis_lengths else 1
+        scope = scopes.get(ds) or _scope("unspecified", None, 0, default_parts, None, "no_receipt")
         datasets[ds] = dict(scope=scope, **({"paf_sha256": paf_digests[ds]} if paf_digests and ds in paf_digests else {}))
         for q in sorted(expected):
             profiles[ds, q] = classify_contig(ds, q, expected[q], rows.pop(q, ()), multipart=bool(scope["multipart"]),

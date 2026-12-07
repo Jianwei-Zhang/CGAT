@@ -276,6 +276,18 @@ class AuthorizationTests(unittest.TestCase):
         self.assertEqual(self.loc.contig_gate("ds", "partial", "chr1").status, "defer")
         self.assertEqual(self.loc.contig_gate("ds", "unplaced", "chr1").status, "fallback")
 
+    def test_50_50_chimera_is_symmetric_across_both_arms(self):
+        # Exact 50/50 chimera must NOT grant a proof-free pass to the
+        # lexicographically first chromosome (chr1 vs chr2 symmetric).
+        for chrom, lo, hi in (("chr1", 100_000, 200_000), ("chr2", 1_100_000, 1_200_000)):
+            for role in ("addition", "guide"):
+                d = self.auth("c5050", lo, hi, chrom, role)
+                self.assertEqual((d.status, d.reason), ("needs_proof", "minority_arm_without_two_flanks"), (chrom, role))
+            dt = self.auth("c5050", lo, hi, chrom, "terminal_addition")
+            self.assertEqual((dt.status, dt.reason), ("rejected", "ambiguous_assignment_single_terminal_anchor"), chrom)
+        self.assertEqual(self.auth("c5050", 100_000, 200_000, "chr3", "guide").reason, "donor_in_foreign_arm")
+        self.assertEqual(self.auth("c5050", 1_100_000, 1_200_000, "chr3", "guide").reason, "donor_in_foreign_arm")
+
     def test_relied_interval_uses_used_and_extract_hull(self):
         self.assertEqual(rl.relied_interval({"source_start": 10, "source_end": 20}), (9, 20))
         self.assertEqual(rl.relied_interval({"used_source_start": 10, "used_source_end": 20,
@@ -339,11 +351,71 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(self.scope(self.WRAPPER, parts)["index_part_count"], 2)
 
     def test_wrapper_receipt_must_be_complete_and_bound(self):
-        self.assertEqual(self.scope(self.WRAPPER, None)["secondary_limit"], 0)
-        self.assertEqual(self.scope(self.WRAPPER, self.receipt(status="running"))["secondary_limit"], 0)
-        self.assertEqual(self.scope(self.WRAPPER, self.receipt(), paf_sha256="other")["reason"], "receipt_output_mismatch")
+        missing = self.scope(self.WRAPPER, None)
+        self.assertEqual((missing["multipart"], missing["secondary_limit"]), (True, 0))
+        running = self.scope(self.WRAPPER, self.receipt(status="running"))
+        self.assertEqual((running["multipart"], running["secondary_limit"]), (True, 0))
+        mismatch = self.scope(self.WRAPPER, self.receipt(), paf_sha256="other")
+        self.assertEqual((mismatch["reason"], mismatch["multipart"], mismatch["secondary_limit"]),
+                         ("receipt_output_mismatch", True, 0))
         other = self.WRAPPER.replace("--target {ref}", "--target /elsewhere.fa")
-        self.assertEqual(self.scope(other, self.receipt())["secondary_limit"], 0)
+        other_scope = self.scope(other, self.receipt())
+        self.assertEqual((other_scope["multipart"], other_scope["secondary_limit"]), (True, 0))
+
+    def test_missing_receipt_on_wheat_fails_closed_and_blocks_shadowed_contig(self):
+        # 14.5 Gb wheat with missing result.alignment.json must fail closed
+        # (multipart=True, index_part_count >= 2) and abstain on chr1A/chr1B shadow.
+        scope = self.scope(self.WRAPPER, None, bases=14_500_000_000)
+        self.assertTrue(scope["multipart"])
+        self.assertGreaterEqual(scope["index_part_count"], 2)
+        self.assertEqual(scope["secondary_limit"], 0)
+        with tempfile.TemporaryDirectory() as d:
+            path = write_paf(Path(d) / "wheat.paf", CASES["shadow"][1])
+            loc = rl.build_reference_locality({"ds": path}, {("ds", "shadow"): M}, AXES, scopes={"ds": scope})
+            self.assertEqual(loc.profiles["ds", "shadow"]["cls"], "short_or_repeat_abstain")
+            self.assertEqual(loc.authorize_donor_interval("ds", "shadow", 0, 100_000, "chr1A", "addition").status,
+                             "fallback")
+
+    def test_window_sources_part_index_deep_stderr_and_server_alignment_receipt(self):
+        win = self.receipt(window_sources=[{"part_index": 0}, {"part_index": 1}])
+        win_scope = self.scope(self.WRAPPER, win)
+        self.assertEqual((win_scope["index_part_count"], win_scope["multipart"], win_scope["secondary_limit"]),
+                         (2, True, 0))
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            run = root / "runs" / "ds_vs_ref"
+            ref = root / "data/reference/ref.fa"
+            run_dir, ref = self.run_dir(root, self.WRAPPER.format(run=run, ref=ref), self.receipt())
+            deep = run_dir / "attempt/selective/ordinary/part0"
+            deep.mkdir(parents=True)
+            (deep / "native.stderr").write_text(
+                "[M::main::1.0] loaded/built the index for 11 target sequence(s)\n"
+                "[M::main::9.0] loaded/built the index for 10 target sequence(s)\n"
+            )
+            deep_scope = rl.receipt_scope(run_dir, ref, 1000, paf_sha256="abc")
+            self.assertEqual((deep_scope["index_part_count"], deep_scope["multipart"], deep_scope["secondary_limit"]),
+                             (2, True, 0))
+            # Verify server_alignment.alignment_policy_receipt emits index_part_count.
+            import sys
+            lcr = str(Path(__file__).resolve().parents[1] / "tools/long_cigar_recovery")
+            if lcr not in sys.path:
+                sys.path.insert(0, lcr)
+            import server_alignment as sa
+            fake_result = {
+                "native": {"paf": str(deep / "native.paf"), "paf_sha256": "p", "execution": {"command": ["minimap2", "-x", "asm10"]}},
+                "parts": [], "native_reviews": [], "plan": {"native_queries": [], "long_queries": []},
+            }
+            fake_runtime = {"files_sha256": {"a.py": "0" * 64}}
+            emitted = sa.alignment_policy_receipt(fake_result, fake_runtime, {}, "native", "abc")
+            self.assertEqual(emitted["index_part_count"], 2)
+            fake_win = {
+                "native": {"paf": str(run_dir / "nope.paf"), "paf_sha256": "p", "execution": {"command": ["minimap2", "-x", "asm10"]}},
+                "parts": [{"kind": sa.ap.POLICY, "query": "q", "part_index": 1, "sha256": "x", "receipt_sha256": "y",
+                           "identity": {"core_bases": 1, "context_bases": 1, "mid_occ": 1, "preset": "asm10", "candidate_policy": "c"}}],
+                "native_reviews": [], "plan": {"native_queries": [], "long_queries": []},
+            }
+            emitted_win = sa.alignment_policy_receipt(fake_win, fake_runtime, {}, "approx", "abc")
+            self.assertEqual(emitted_win["index_part_count"], 2)
 
     def test_legacy_direct_minimap2(self):
         base = "cd {run}\nminimap2 -c -x asm10 {extra}../../data/reference/ref.fa ds.fa > result.paf\n"

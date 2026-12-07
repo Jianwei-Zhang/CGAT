@@ -259,6 +259,62 @@ def inputs(ws):
     return path("grt/q/q0.fa"), path(donor["fasta_relpath"]), rows
 
 
+def prewarm_donor_scope(ws, rows, chromosomes):
+    """Build Step1's exact SafeDonorPool(chr) scope when pinned (None => v1 global)."""
+    from lgz_core.donor_assignment_policy import (
+        LocusAssignmentPolicy, SCOPE_POLICY, locality_snapshot, policy_class, snapshot,
+    )
+    from lgz_core.reference_locality import ReferenceLocality, reference_lengths, workspace_locality
+
+    freeze_cp = workspace_join(ws, "grt/checkpoints/donor_freeze.json")
+    if not freeze_cp.is_file():
+        return None
+    receipt = json.loads(freeze_cp.read_bytes())
+    prepare = receipt.get("fingerprint_payload") or {}
+    pins = prepare.get("locality_policy") or {}
+    if pins.get("donor_scope_policy") != SCOPE_POLICY or engine.donor_scope_mode() == "global":
+        return None
+    frozen = json.loads(workspace_join(ws, FREEZE).read_bytes())
+    lengths = {(r["source"]["dataset"], r["source"]["contig"]): r["length"] for r in frozen["sources"]}
+    binding = prepare.get("assignment_policy")
+    if binding is None:
+        ref = engine.read_single(workspace_join(ws, "metadata/reference.tsv"))["fasta_relpath"]
+        axes = list(reference_lengths(workspace_join(ws, ref)))
+    else:
+        axes = list(binding["axes"])
+    assign_rows = engine.read_tsv(workspace_join(ws, "metadata/chr_assignments.tsv"), engine.CHR_ASSIGNMENT_FIELDS)
+
+    def load_locality():
+        step1_cp_path = workspace_join(ws, "grt/checkpoints/step1.json")
+        logical = locality_snapshot("step1")
+        snap_path = workspace_join(ws, logical)
+        if step1_cp_path.is_file() and snap_path.is_file():
+            cp = json.loads(step1_cp_path.read_bytes())
+            hashes = cp.get("output_hashes") or {}
+            expected = hashes.get(snap_path.relative_to(ws).as_posix(), hashes.get(logical))
+            if expected and engine.sha256_file(snap_path) == expected:
+                return ReferenceLocality.from_bytes(snap_path.read_bytes())
+        cuts = {
+            (r["source"]["dataset"], r["source"]["contig"]): [tuple(e) for e in r["forbidden_edges"]]
+            for r in frozen["sources"]
+            if r.get("forbidden_edges")
+        }
+        return workspace_locality(ws, lengths, axes, prepare["inputs"], cuts=cuts)
+
+    cls = policy_class(binding)
+    doc = snapshot(assign_rows, lengths, axes)
+    policy = cls(doc, load_locality) if cls is LocusAssignmentPolicy else cls(doc)
+    policy.locality_loader = load_locality
+    policy.scope = SCOPE_POLICY
+    q0_paths = {}
+    q_seg_path = workspace_join(ws, "metadata/grt_q_segments.tsv")
+    if q_seg_path.is_file():
+        for seg in engine.read_tsv(q_seg_path, engine.Q_SEGMENT_FIELDS):
+            if seg.get("q_version") == "q0" and seg.get("segment_kind") == "source":
+                q0_paths.setdefault(seg["chr"], []).append(seg)
+    return engine.build_donor_scope(policy, rows, list(chromosomes), q0_paths)
+
+
 def compact_screen(*args):
     path, reused, elapsed, _rows, race = engine.cached_mummer_screen_partition(*args)
     return path, reused, elapsed, race
@@ -313,8 +369,21 @@ def run(a):
     if members.keys() != di.keys() or len(members) != len(rows):
         raise ValueError("D0 member inventory differs")
     lengths = {k: v.bp for k, v in di.items()}
-    parts = engine.partition_mummer_targets({k: range(lengths[k]) for k in members})
+    donor_scope = prewarm_donor_scope(ws, rows, qi.keys())
+    parts = engine.partition_mummer_targets(
+        {k: range(lengths[k]) for k in members},
+        order_key=donor_scope.order_key if donor_scope is not None else None,
+    )
     selected = assign(qi, i, n, a.chromosomes.split(",") if a.chromosomes else None)
+    chr_parts = {
+        chrom: (
+            engine.scoped_partitions(parts, donor_scope.pools.get(chrom))
+            if donor_scope is not None
+            else list(range(1, len(parts) + 1))
+        )
+        for chrom in selected
+    }
+    needed_parts = sorted({j for indices in chr_parts.values() for j in indices})
     tools = {
         k: engine.executable_identity(getattr(a, k.replace("-", "_")))
         for k in ("nucmer", "delta-filter", "show-coords")
@@ -328,10 +397,13 @@ def run(a):
         published=0,
         gate=None,
     )
+    if donor_scope is not None:
+        summary["donor_scope"] = donor_scope.policy
+        summary["scheduled_pairs"] = sum(len(indices) for indices in chr_parts.values())
     if screen:
         summary.update(scope="gap-screen", planned_screen=0, planned_full=0, native_starts=0, publication_races=0)
     execute = not (a.plan_only or a.verify_only or imports)
-    if not selected or not parts:
+    if not selected or not needed_parts:
         return summary
     with ExitStack() as stack:
         prepared = {}
@@ -349,7 +421,8 @@ def run(a):
                 else:
                     stack.callback(os.environ.pop, var, None)
                 os.environ[var] = str(scratch)
-        for j, part in enumerate(parts, 1):
+        for j in needed_parts:
+            part = parts[j - 1]
             names = [k for k, _ in part]
             emit_target = partial(emit, d, di, names)
             shared = workspace_join(ws, "grt/cache/step12/inputs/v1")
@@ -367,7 +440,7 @@ def run(a):
                 a.threads,
                 engine.execution_threads(a.threads),
                 len(os.sched_getaffinity(0)),
-                len(parts),
+                len(needed_parts),
             )
             cancel = Event()
             pool = stack.enter_context(ThreadPoolExecutor(width))
@@ -390,15 +463,18 @@ def run(a):
             )
             summary["gate"] = getattr(gate, "mode", "legacy")
         for chrom in selected:
+            indices = chr_parts[chrom]
+            if not indices:
+                continue
             if screen:
                 rec = qi[chrom]
                 windows = engine.screen_geometry("step1", rec.bp, gap_runs(q, rec))
                 if list(windows.values()) == [{"start": 1, "end": rec.bp}]:
-                    summary["planned_full"] += len(parts)
+                    summary["planned_full"] += len(indices)
                     continue  # owner uses the real full Q; never manufacture a screen key
                 emit_query = partial(emit_windows, q, rec, windows)
                 query_bp = sum(w["end"]-w["start"]+1 for w in windows.values())
-                summary["planned_screen"] += len(parts)
+                summary["planned_screen"] += len(indices)
                 parse = partial(engine.parse_mummer_screen_coords, windows=windows,
                                 members_by_record=members, donor_lengths=lengths)
             else:
@@ -412,7 +488,7 @@ def run(a):
             else:
                 qsha = emit_query()
             pending = []
-            for j in prepared:
+            for j in indices:
                 if execute:
                     args = (
                         ws,

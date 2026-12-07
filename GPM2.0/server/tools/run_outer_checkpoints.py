@@ -17,6 +17,7 @@ try:
 except ModuleNotFoundError:
     from .runtime_verification import strict_verify, output_header, stat_identity
 import json
+import os
 import shutil
 import uuid
 from dataclasses import dataclass
@@ -30,6 +31,8 @@ try:
     from lgz_core.contract.step1_ledger import validate_step1_ledger, validate_step2_receipt
     from lgz_core.contract.schema import DEFAULT_SCHEMA_PATH
     from lgz_core.contract.validation_pass import signature as validation_signature, write_handoff
+    from lgz_core.donor_assignment_policy import LOCUS_POLICY, SCOPE_POLICY, locality_snapshot
+    from lgz_core.reference_locality import KERNEL as LOCALITY_KERNEL
     from lgz_core.stage_io import (
         atomic_write_json as write_evidence_summary, stage0_mode, DOVETAIL_COMPETITION, STEP1_BACKLINK_VERSION,
     )
@@ -51,6 +54,8 @@ except ModuleNotFoundError:  # Imported as server.tools.run_outer_checkpoints.
     from .lgz_core.contract.step1_ledger import validate_step1_ledger, validate_step2_receipt
     from .lgz_core.contract.schema import DEFAULT_SCHEMA_PATH
     from .lgz_core.contract.validation_pass import signature as validation_signature, write_handoff
+    from .lgz_core.donor_assignment_policy import LOCUS_POLICY, SCOPE_POLICY, locality_snapshot
+    from .lgz_core.reference_locality import KERNEL as LOCALITY_KERNEL
     from .lgz_core.stage_io import (
         atomic_write_json as write_evidence_summary, stage0_mode, DOVETAIL_COMPETITION, STEP1_BACKLINK_VERSION,
     )
@@ -209,6 +214,30 @@ class OuterCheckpointManager:
         stat = path.stat()
         return [command_relpath, stat.st_size, stat.st_mtime_ns, sha256_file(path, reuse=False)]
 
+    def _expected_donor_scope(self) -> tuple[bool, str]:
+        override = os.environ.get("GPM_LGZ_DONOR_POOL_SCOPE", "")
+        if override not in ("", "global", SCOPE_POLICY):
+            raise ValueError("GPM_LGZ_DONOR_POOL_SCOPE must be 'global' or 'safe_donor_pool_v2'")
+        binding, pins = {}, {}
+        freeze = workspace_join(self.server_dir, "grt/checkpoints/donor_freeze.json")
+        if freeze.is_file():
+            payload = json.loads(freeze.read_bytes()).get("fingerprint_payload") or {}
+            binding = payload.get("assignment_policy") or {}
+            pins = payload.get("locality_policy") or {}
+        if not pins and not binding:
+            opts_path = workspace_join(self.server_dir, "metadata/prepare_options.tsv")
+            if opts_path.is_file():
+                options = self._read_options()
+                if "donor_scope_policy" in options:
+                    pins["donor_scope_policy"] = options["donor_scope_policy"]
+                if "donor_policy" in options:
+                    binding["policy"] = options["donor_policy"]
+        if pins.get("donor_scope_policy") == SCOPE_POLICY:
+            return True, ("global" if override == "global" else SCOPE_POLICY)
+        if binding.get("policy") == LOCUS_POLICY:
+            return True, "global"
+        return False, "not_applicable"
+
     def record_lgz_outputs(self, unit_id, command_relpath=None):
         paths, decision = [], {}
         if command_relpath is not None:
@@ -225,6 +254,9 @@ class OuterCheckpointManager:
             if stage in ('step1', 'step2'):
                 payload = cp.get("fingerprint_payload", {})
                 decision[stage + '_competition'] = (payload.get('dovetail_competition') if payload.get("assignment_policy") else "not_applicable")
+            if stage in ("step1", "step2", "step3"):
+                rl_info = cp.get("fingerprint_payload", {}).get("reference_locality")
+                decision[stage + "_donor_scope"] = rl_info.get("donor_scope") if isinstance(rl_info, dict) else "not_applicable"
             paths.extend(self._server_artifact(rel) for rel in cp["output_hashes"])
         atomic_write_json(self.checkpoint_path(unit_id), dict(workflow=WORKFLOW, kind="lgz", status="success",
                           unit_id=unit_id, outputs=self._identities(paths), **decision))
@@ -250,6 +282,14 @@ class OuterCheckpointManager:
                 if (stage == 'step2' or stage == 'step1' and cp.get('stage0_dovetail') not in ('disabled', 'not_applicable')):
                     if stage + '_competition' not in cp or cp[stage + '_competition'] not in (DOVETAIL_COMPETITION, 'not_applicable'):
                         return False, "dovetail competition policy differs or is not recorded"
+                if stage in ("step1", "step2", "step3"):
+                    locality_active, expected_scope = self._expected_donor_scope()
+                    recorded_scope = cp.get(stage + "_donor_scope")
+                    if locality_active:
+                        if recorded_scope != expected_scope:
+                            return False, f"{stage} donor scope differs or is not recorded"
+                    elif recorded_scope not in (None, "not_applicable"):
+                        return False, f"{stage} donor scope differs from workspace policy"
             if unit_id in LGZ_STAGE_MAP and command_relpath is not None:
                 if cp.get("command_stamp") != self._lgz_command_stamp(command_relpath):
                     return False, "LGZ command changed or not recorded"
@@ -474,6 +514,25 @@ class OuterCheckpointManager:
                     validate_step1_ledger(self.server_dir, checkpoint)
                 if stage == "step2":
                     validate_step2_receipt(self.server_dir, checkpoint)
+                if stage in ("step1", "step2", "step3"):
+                    locality_active, expected_scope = self._expected_donor_scope()
+                    rl_info = checkpoint.get("fingerprint_payload", {}).get("reference_locality")
+                    if locality_active or rl_info is not None:
+                        if (
+                            not isinstance(rl_info, dict)
+                            or rl_info.get("kernel") != LOCALITY_KERNEL
+                            or rl_info.get("donor_scope") != expected_scope
+                        ):
+                            return False, f"LGZ {stage} reference locality identity or donor scope differs"
+                        logical = locality_snapshot(stage)
+                        loc_path = self._server_artifact(logical)
+                        expected_loc = output_hashes.get(loc_path.relative_to(self.server_dir).as_posix(), output_hashes.get(logical))
+                        if not loc_path.is_file() or expected_loc is None or sha256_file(loc_path, reuse=False) != expected_loc:
+                            return False, f"missing or altered {stage} reference locality snapshot"
+                        if stage in ("step2", "step3"):
+                            step1_loc = self._server_artifact(locality_snapshot("step1"))
+                            if not step1_loc.is_file() or step1_loc.read_bytes() != loc_path.read_bytes():
+                                return False, f"{stage} reference locality snapshot differs from step1"
                 if "source_authorization" in checkpoint.get("fingerprint_payload", {}):
                     # Standalone downstream units inherit all earlier repair decisions.
                     upstream = {"step2": ("step1",), "step3": ("step1", "step2")}
@@ -748,8 +807,13 @@ class OuterCheckpointManager:
                     workspace_join(self.server_dir, f"runs/{dataset['dataset_name']}_vs_ref/tool_version.txt"),
                 ]
             )
+            for receipt_name in ("command.sh", "result.alignment.json"):
+                receipt = workspace_join(self.server_dir, f"runs/{dataset['dataset_name']}_vs_ref/{receipt_name}")
+                if receipt.is_file():
+                    paths.append(receipt)
         for optional in [
             workspace_join(self.server_dir, ".prepare_lib/tools/assign_chr_groups.py"),
+            workspace_join(self.server_dir, ".prepare_lib/tools/lgz_core/reference_locality.py"),
             workspace_join(self.server_dir, ".prepare_lib/tools/alignment_tasks.py"),
             workspace_join(self.server_dir, ".prepare_lib/tools/self_alignment_batches.py"),
             workspace_join(self.server_dir, "tel/rules.tsv"),
@@ -765,20 +829,23 @@ class OuterCheckpointManager:
         centromere_dir = workspace_join(self.server_dir, "data/centromere")
         if centromere_dir.is_dir():
             paths.extend(path for path in centromere_dir.rglob("*") if path.is_file())
+        parameters = self._selected_options(
+            [
+                "chr_assignment_min_coverage_percent",
+                "alignment_engine",
+                "threads",
+                "minimap_preset",
+                "skip_self",
+                "tel_enabled",
+                "cen_enabled",
+                "cen_min_len",
+                "cen_min_identity",
+            ]
+        )
+        if "chr_assignment_policy" in self._read_options():
+            parameters["chr_assignment_policy"] = self._read_options()["chr_assignment_policy"]
         return {
-            "parameters": self._selected_options(
-                [
-                    "chr_assignment_min_coverage_percent",
-                    "alignment_engine",
-                    "threads",
-                    "minimap_preset",
-                    "skip_self",
-                    "tel_enabled",
-                    "cen_enabled",
-                    "cen_min_len",
-                    "cen_min_identity",
-                ]
-            ),
+            "parameters": parameters,
             "tools": [self._tool_identity("python3")],
             "inputs": self._identities(paths),
         }

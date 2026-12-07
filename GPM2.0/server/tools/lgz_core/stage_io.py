@@ -198,7 +198,7 @@ def _locality_loader(root, stage, prepare, lengths, axes, frozen, checkpoint):
         logical = locality_snapshot("step1")
         path = workspace_join(root, logical)
         cp = checkpoint("step1")
-        expected = cp["output_hashes"].get(logical)
+        expected = cp["output_hashes"].get(path.relative_to(root).as_posix(), cp["output_hashes"].get(logical))
         if not path.is_file() or expected is None or sha256_file(path) != expected:
             fail("missing or altered Step1 reference locality snapshot")
         try:

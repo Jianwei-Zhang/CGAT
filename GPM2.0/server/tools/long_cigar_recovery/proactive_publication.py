@@ -291,7 +291,11 @@ def admit(report, root, *, bundle, ordinary_catalog=None):
                     "whole-query screening lost its all-part sources")
             length = next(r["length"] for r in records if r["name"] == row["query"])
             assignment_policy = report.get("chr_assignment_policy", "v1")
-            profile = screening.coverage_profile(source, [{"name": row["query"], "length": length}], assignment_policy)
+            profile = screening.coverage_profile(
+                source, [{"name": row["query"], "length": length}], assignment_policy,
+                index_part_count=len(parts),
+                reference_bases=sum(r["length"] for p in parts for r in p.get("records", ())),
+            )
             current = screening.screen_candidate_projection(profile, screening.assignment_limits(report.get("assignment_coverage", 0.60), assignment_policy))
             require(profile == row["profile"] and current == row["screening"] and row["approved"] is True
                     and all(r["action"] == "no_obvious_assignment_risk" for r in current["queries"]),

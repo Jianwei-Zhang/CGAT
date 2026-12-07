@@ -7,6 +7,52 @@ from .schema import DEFAULT_SCHEMA_PATH, SHA256_RE
 from .tables import bundle_path, fail, read_json_file, read_jsonl, read_tsv
 
 
+def _validate_locality_fast(root, stage_cps):
+    prepare_cp = stage_cps.get("donor_freeze")
+    if not isinstance(prepare_cp, dict):
+        return
+    prepare = prepare_cp.get("fingerprint_payload") or {}
+    binding = prepare.get("assignment_policy") or {}
+    pins = prepare.get("locality_policy") or {}
+    from ..donor_assignment_policy import LOCUS_POLICY, POLICY, SCOPE_POLICY, locality_snapshot
+    from ..reference_locality import KERNEL, LocalityError, ReferenceLocality
+
+    locality_active = binding.get("policy") == LOCUS_POLICY or pins.get("donor_scope_policy") == SCOPE_POLICY
+    if not locality_active:
+        return
+    expected_policy = LOCUS_POLICY if binding.get("policy") == LOCUS_POLICY else POLICY
+    allowed_scopes = ("global", SCOPE_POLICY) if pins.get("donor_scope_policy") == SCOPE_POLICY else ("global",)
+    payloads = {}
+    for stage in ("step1", "step2", "step3"):
+        cp = stage_cps.get(stage)
+        if not isinstance(cp, dict):
+            continue
+        identity = (cp.get("fingerprint_payload") or {}).get("reference_locality")
+        if (
+            not isinstance(identity, dict)
+            or identity.get("kernel") != KERNEL
+            or identity.get("donor_policy") != expected_policy
+            or identity.get("donor_scope") not in allowed_scopes
+        ):
+            fail("INVALID_REPAIR_AUTHORITY", f"missing or invalid reference locality identity: {stage}")
+        logical = locality_snapshot(stage)
+        path = bundle_path(root, logical, f"{stage} reference locality")
+        data = path.read_bytes()
+        hashes = cp.get("output_hashes") or {}
+        expected = hashes.get(path.relative_to(root).as_posix(), hashes.get(logical))
+        if expected != hashlib.sha256(data).hexdigest():
+            fail("INVALID_REPAIR_AUTHORITY", f"unbound or altered reference locality: {stage}")
+        payloads[stage] = data
+    if not payloads:
+        fail("INVALID_REPAIR_AUTHORITY", "missing stage reference locality snapshots")
+    if len(set(payloads.values())) != 1:
+        fail("INVALID_REPAIR_AUTHORITY", "stage reference locality snapshots differ")
+    try:
+        ReferenceLocality.from_bytes(next(iter(payloads.values())))
+    except (ValueError, LocalityError):
+        fail("INVALID_REPAIR_AUTHORITY", "invalid reference locality snapshot")
+
+
 def validate_contract_fast(root, schema_path=DEFAULT_SCHEMA_PATH, *, publication=False):
     root = Path(root).resolve()
     schema = json.loads(Path(schema_path).read_bytes())
@@ -68,6 +114,7 @@ def validate_contract_fast(root, schema_path=DEFAULT_SCHEMA_PATH, *, publication
                 fail("BROKEN_REFERENCE", f"invalid source card {field}")
     mode_b = entry is not None and entry["entry_mode"] == "B"
     repair_ledger_required = mode_b
+    stage_cps = {}
     for row in stages:
         raw = bundle_path(root, row["checkpoint_relpath"], "stage checkpoint").read_bytes()
         if hashlib.sha256(raw).hexdigest() != row["checkpoint_sha256"]:
@@ -75,12 +122,15 @@ def validate_contract_fast(root, schema_path=DEFAULT_SCHEMA_PATH, *, publication
         cp = json.loads(raw)
         if not isinstance(cp, dict) or cp.get("stage", row["stage"]) != row["stage"] or cp.get("status", "success" if version == "2" else None) != "success":
             fail("INCOMPLETE_STAGE", row["stage"])
+        stage_cps[row["stage"]] = cp
         if version == "4" and row["stage"] == "donor_freeze":
             repair_ledger_required = "assignment_policy" in cp.get("fingerprint_payload", {})
         if (version == "4" or mode_b) and row["stage"] == "step2":
             validate_step2_receipt(root, cp, events)
         if (version == "4" or mode_b) and row["stage"] == "step1":
             validate_step1_ledger(root, cp, events, required=repair_ledger_required)
+    if version == "4" or mode_b:
+        _validate_locality_fast(root, stage_cps)
     for rel in ext.get("required_files", []):
         if rel.endswith(".json"):
             read_json_file(root, rel)

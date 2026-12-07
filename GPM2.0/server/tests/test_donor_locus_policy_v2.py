@@ -20,6 +20,8 @@ CONTIGS = {
                paf("mh", M, 50_000, 700_000, "+", "Chr10", 0, 650_000, mq=0, tp="S", de=0.02)]),
     "chimera": (2 * M, [paf("chimera", 2 * M, 0, M, "+", "chr1", 0, M),
                         paf("chimera", 2 * M, M, 2 * M, "+", "chr2", 5 * M, 6 * M)]),
+    "chimera70": (2 * M, [paf("chimera70", 2 * M, 0, 1_400_000, "+", "chr1", 0, 1_400_000),
+                          paf("chimera70", 2 * M, 1_400_000, 2 * M, "+", "chr2", 5 * M, 5_600_000)]),
     "partial": (M, [paf("partial", M, 0, 300_000, "+", "chr1", 0, 300_000)]),
     "tie": (M, [paf("tie", M, 0, M, "+", "chr1", 0, M, de=0.001),
                 paf("tie", M, 0, M, "+", "chr2", 0, M, de=0.004)]),
@@ -83,17 +85,23 @@ class LocusPolicyTests(unittest.TestCase):
             locality_pins({"donor_policy": "v3"})
 
     def test_clean_arm_allowed_crossing_rejected_touching_allowed(self):
-        reason, d = self.check(self.v2, candidate("chimera", "chr1", 100_001, 200_000))
+        # 70/30 chimera: majority arm (chr1) allowed up to junction; 1 bp across rejected.
+        reason, d = self.check(self.v2, candidate("chimera70", "chr1", 100_001, 200_000))
         self.assertIsNone(reason)
         self.assertEqual((d["status"], d["reason"], d["locality"]["interval"]), ("allowed", "arm_local_target", [100_000, 200_000]))
-        self.assertIsNone(self.check(self.v2, candidate("chimera", "chr1", 900_001, M))[0])  # touching the junction
-        reason, d = self.check(self.v2, candidate("chimera", "chr1", 900_001, M + 1))  # one base across
+        self.assertIsNone(self.check(self.v2, candidate("chimera70", "chr1", 1_300_001, 1_400_000))[0])  # touching the junction
+        reason, d = self.check(self.v2, candidate("chimera70", "chr1", 1_300_001, 1_400_001))  # one base across
         self.assertEqual(reason, "donor_crosses_suspected_junction")
         self.assertEqual(d["tier"], 5)
         # Used + extracted anchor hull is what is relied on.
-        reason, _ = self.check(self.v2, candidate("chimera", "chr1", 800_001, 900_000,
-                                                  extract_source_start=800_001, extract_source_end=M + 5_000))
+        reason, _ = self.check(self.v2, candidate("chimera70", "chr1", 1_200_001, 1_300_000,
+                                                  extract_source_start=1_200_001, extract_source_end=1_405_000))
         self.assertEqual(reason, "donor_crosses_suspected_junction")
+        # Exact 50/50 chimera treats chr1 and chr2 symmetrically (both require two-flank proof).
+        self.assertEqual(self.check(self.v2, candidate("chimera", "chr1", 100_001, 200_000))[0],
+                         "minority_arm_without_two_flanks")
+        self.assertEqual(self.check(self.v2, candidate("chimera", "chr2", 1_100_001, 1_200_000))[0],
+                         "minority_arm_without_two_flanks")
 
     def test_foreign_arm_guides_rejected_mh63_cross_chromosome(self):
         for action in ("delete", "replace"):

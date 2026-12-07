@@ -107,13 +107,38 @@ def _locality_kernel():
     return reference_locality
 
 
-def locality_assignments(path, records, *, multipart=False):
+def _infer_paf_reference_bases(path):
+    seen = {}
+    with Path(path).open("rb") as stream:
+        for raw in stream:
+            if not raw.strip() or raw.startswith(b"#"):
+                continue
+            fields = raw.split(b"\t", 8)
+            if len(fields) >= 7:
+                target = fields[5]
+                if target not in seen:
+                    try:
+                        seen[target] = int(fields[6])
+                    except ValueError:
+                        continue
+    return sum(seen.values())
+
+
+def locality_assignments(path, records, *, multipart=None, reference_bases=None, index_part_count=None):
     """Per-query v2 group evidence from the SAME kernel as ``assign_chr_groups --policy v2``."""
     kernel = _locality_kernel()
+    if multipart is None:
+        if index_part_count is not None and int(index_part_count) > 1:
+            multipart = True
+        elif reference_bases is not None and reference_bases >= kernel.DEFAULT_INDEX_BATCH:
+            multipart = True
+        else:
+            multipart = _infer_paf_reference_bases(path) >= kernel.DEFAULT_INDEX_BATCH
     lengths = record_lengths(records)
+    parts = max(2, int(index_part_count or 2)) if multipart else 1
     locality = kernel.build_reference_locality(
         {"q": path}, {("q", name): n for name, n in lengths.items()}, None,
-        scopes={"q": kernel._scope("screening", "asm10", 50, 2 if multipart else 1, None)})
+        scopes={"q": kernel._scope("screening", "asm10", 50, parts, None)})
     return {name: {t: {"covered": s["support_bp"], "orientation": s["orientation"], "anchor_start": s["anchor_start"],
                        "eligible": s["eligible"], "mount": s["mount"]}
                    for t, s in sorted(locality.profiles["q", name]["summary"].items())}
@@ -242,7 +267,7 @@ def _profile_rows(path, lengths):
         yield f[0], f[5], f[4], start, end, block, anchor, qualified
 
 
-def coverage_profile(path, records, policy="v1"):
+def coverage_profile(path, records, policy="v1", *, multipart=None, reference_bases=None, index_part_count=None):
     """Exact full-source metrics, spilling large PAF audits to temporary disk.
 
     The 64-MiB threshold selects the storage strategy, not output admission.
@@ -254,7 +279,9 @@ def coverage_profile(path, records, policy="v1"):
         raise ValueError("chr assignment policy must be v1 or v2")
     profile = _coverage_profile(path, records)
     if policy == "v2":
-        for name, evidence in locality_assignments(path, records).items():
+        for name, evidence in locality_assignments(
+            path, records, multipart=multipart, reference_bases=reference_bases, index_part_count=index_part_count
+        ).items():
             profile[name]["locality_assignments"] = evidence
     return profile
 

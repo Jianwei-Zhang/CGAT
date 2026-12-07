@@ -248,10 +248,12 @@ def alignment_policy_receipt(result, runtime, requested_options, policy, output_
     transition = (ott.verify_transition(result["execution_tool_transition"])
                   if result.get("execution_tool_transition") is not None else None)
     sources = []
+    stderr_paths = []
     if ordinary is not None:
         for selection in ordinary["composition"]["identity"]["selections"]:
             source = selection["source"]
             path = Path(source["directory"]) / "native-attempt.json"
+            stderr_paths.append(Path(source["directory"]) / "native.stderr")
             try:
                 native = pr.metadata.load(path, fields={"execution"}, expected_sha256=source["receipt_sha256"])
             except pr.metadata.MetadataError as exc:
@@ -270,18 +272,38 @@ def alignment_policy_receipt(result, runtime, requested_options, policy, output_
             rows = native.get("parts", []) if native.get("kind") == pa.opa.KIND else [{"native": native}]
             for row in rows:
                 leaf = row["native"]
+                if leaf.get("stderr"):
+                    stderr_paths.append(Path(leaf["stderr"]))
+                elif leaf.get("paf"):
+                    stderr_paths.append(Path(leaf["paf"]).parent / "native.stderr")
                 sources.append({"queries": result.get("plan", {}).get("native_queries", []),
                     "part_index": row.get("part_index"), "paf_sha256": leaf["paf_sha256"],
                     "options": options(leaf["execution"]["command"])})
     reviewed_names = {r["query"] for r in result.get("native_reviews", [])}
     for review in result.get("native_reviews", []):
         native = review["native"]
+        if native.get("stderr"):
+            stderr_paths.append(Path(native["stderr"]))
+        elif native.get("paf"):
+            stderr_paths.append(Path(native["paf"]).parent / "native.stderr")
         sources.append({"queries": [review["query"]], "paf_sha256": native["paf_sha256"],
                         "role": "long_query_native_review", "options": options(native["execution"]["command"])})
     window_sources = [{"query": row["query"], "part_index": row["part_index"],
         "paf_sha256": row["sha256"], "receipt_sha256": row["receipt_sha256"],
         "policy": {k: row["identity"][k] for k in ("core_bases", "context_bases", "mid_occ", "preset", "candidate_policy")}}
         for row in result.get("parts", []) if row.get("kind") == ap.POLICY and row["query"] not in reviewed_names]
+    part_count = result.get("index_part_count")
+    part_count = part_count if type(part_count) is int and part_count > 0 else 1
+    part_indices = {int(s["part_index"]) for s in (*sources, *window_sources) if s.get("part_index") is not None}
+    if part_indices:
+        part_count = max(part_count, len(part_indices), max(part_indices) + 1)
+    for sp in stderr_paths:
+        try:
+            if sp.is_file():
+                loads = len(re.findall(r"loaded/built the index for ([0-9]+) target sequence", sp.read_text(errors="replace")))
+                part_count = max(part_count, loads)
+        except OSError:
+            continue
     if transition is not None:
         for source in sources:
             if source.get("role") == "long_query_native_review":
@@ -290,7 +312,7 @@ def alignment_policy_receipt(result, runtime, requested_options, policy, output_
             source["tool_sha256"] = transition["execution"]["sha256"]
     fallback = (ordinary or {}).get("default_continuation")
     return {"schema": 1, "status": "complete", "scope": "initial_reference_asm10",
-        "output_sha256": output_sha256, "policy": policy,
+        "output_sha256": output_sha256, "policy": policy, "index_part_count": part_count,
         "chr_assignment_min_coverage_percent": requested_options.get("assignment_coverage", 0.60) * 100,
         "requested_options": {k: v for k, v in requested_options.items() if k in ("minimap_batch", "minimap_filter")}, "ordinary_selected_filter": (ordinary or {}).get("selected_filter"),
         "ordinary_default_continuation": ({k: fallback[k] for k in

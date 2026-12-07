@@ -169,6 +169,32 @@ class ChrAssignmentPolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             screening.consumer_assignments({"length": 10, "assignment_candidates": {}}, limits)
 
+    def test_adaptive_screening_v2_derives_multipart_for_two_part_wheat(self):
+        # Shadowed partial contig (40% of contig => not mounted by place_contig):
+        # chr1A MAPQ=60 vs identical chr1B MAPQ=0. Single-part assigns chr1A at 30%;
+        # 2-part wheat (via reference_bases, index_part_count, or observed PAF target
+        # lengths >= 8 Gb) derives multipart=True and abstains identically to assign_chr_groups.
+        paf_single = self.base / "shadow_single.paf"
+        paf_single.write_text("".join([
+            paf("sh", 200 * K, 0, 80 * K, "+", "chr1A", 0, 80 * K, tl=1_000_000, de=0.001),
+            paf("sh", 200 * K, 0, 80 * K, "+", "chr1B", 0, 80 * K, tl=1_000_000, mq=0, de=0.001),
+        ]))
+        records = [{"name": "sh", "length": 200 * K}]
+        limits = screening.assignment_limits(0.30, "v2")
+        single_prof = screening.coverage_profile(paf_single, records, "v2")
+        self.assertEqual(sorted(screening.consumer_assignments(single_prof["sh"], limits)), ["chr1A"])
+        by_bases = screening.coverage_profile(paf_single, records, "v2", reference_bases=14_500_000_000)
+        self.assertEqual(screening.consumer_assignments(by_bases["sh"], limits), {})
+        by_parts = screening.coverage_profile(paf_single, records, "v2", index_part_count=2)
+        self.assertEqual(screening.consumer_assignments(by_parts["sh"], limits), {})
+        paf_wheat = self.base / "shadow_wheat.paf"
+        paf_wheat.write_text("".join([
+            paf("sh", 200 * K, 0, 80 * K, "+", "chr1A", 0, 80 * K, tl=4_500_000_000, de=0.001),
+            paf("sh", 200 * K, 0, 80 * K, "+", "chr1B", 0, 80 * K, tl=4_500_000_000, mq=0, de=0.001),
+        ]))
+        by_paf = screening.coverage_profile(paf_wheat, records, "v2")
+        self.assertEqual(screening.consumer_assignments(by_paf["sh"], limits), {})
+
     def test_pinned_policy_is_honored_and_conflicts_fail(self):
         pinned, _ = self.assign("pinned-v2", pin="v2")
         explicit, _ = self.assign("explicit-v2", "--policy", "v2")

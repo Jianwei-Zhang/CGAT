@@ -208,7 +208,9 @@ def _verify_case(root, row, query, index, tool, records, fraction, options):
         raise wa.ExperimentError("positive completed native timing required")
     return {"directory": str(directory), "receipt_sha256": wa.sha256(directory / "native-attempt.json"),
             "path": str(path), "sha256": receipt["paf_sha256"], "wall_seconds": elapsed,
-            "profile": quality.coverage_profile(path, records, getattr(options, "assignment_policy", "v1"))}
+            "profile": quality.coverage_profile(path, records, getattr(options, "assignment_policy", "v1"),
+                                                index_part_count=len(index["parts"]),
+                                                reference_bases=sum(t["length"] for t in targets.values()))}
 
 
 def execute(root, pilot_plan, query, index, tool, args, *, readonly=False, primary_baseline=False):
