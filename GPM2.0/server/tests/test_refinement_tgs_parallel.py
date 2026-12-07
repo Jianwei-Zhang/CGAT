@@ -1,4 +1,5 @@
 """Raw PAF qualification, not a genome-scale performance benchmark."""
+import errno
 import hashlib
 import json
 import os
@@ -236,7 +237,104 @@ class ParallelTests(unittest.TestCase):
         self.assertFalse(list(jobs.rglob(tgs.RECEIPT)))
         self.assertFalse(list(native.glob(".tgs-streams-*")))
         self.assertFalse(list(jobs.rglob("parts-*")))
+        for attempt in jobs.glob("native_units/incomplete-*"):
+            for path in attempt.iterdir():
+                self.assertTrue(path.is_file() and not path.is_symlink())
+                self.assertRegex(path.name, r"^(?:attempt\.json|(?:failed-)?part-[0-9]+\.log)$")
         return jobs, (native/"map.log").read_text()
+
+    def test_replaced_worker_output_inode(self):
+        fasta(self.target, [("a", self.a[:6001]), ("b", self.b[:6001])])
+        fasta(self.query, [("x", self.a[:3000]), ("yy", self.b[:3000])])
+        args = self.argv("6k")
+        serial, _ = self.native(args)
+        self.assertEqual([len(line) for line in serial.splitlines(keepends=True)], [95, 96])
+        for i, stream in enumerate(("stdout", "stderr"), 1):
+            def swap(cmd, req, out, err):
+                rc = subprocess.run(cmd, stdout=out, stderr=err).returncode
+                if req["attempt"].endswith(":0"):
+                    p = Path((out if stream == "stdout" else err).name)
+                    # The first real 95-byte native PAF is still open. Previously
+                    # an empty replacement was certified, leaving only 96/191.
+                    self.assertEqual(Path(out.name).stat().st_size, 95)
+                    p.rename(p.with_suffix(".real"))
+                    p.write_bytes(b"" if stream == "stdout" else p.with_suffix(".real").read_bytes())
+                return rc
+            jobs, diag = self.failed(i, args=args, runner=swap)
+            self.assertIn("bound file changed", diag)
+            self.assertIn(b"[M::main] Real time:", next(jobs.rglob("failed-part-0.log")).read_bytes())
+
+    def test_receipt_inode_and_bytes_through_install(self):
+        for i, fault in enumerate(("before", "after", "new inode"), 1):
+            owner_check, rename = tgs.TgsUnits.live_owner, os.rename
+            def corrupt_pending(store):
+                owner_check(store)
+                for p in store.directory.glob("incomplete-*/pending.json"):
+                    p.write_bytes(b"{")
+            def corrupt_installed(src, dst):
+                rename(src, dst)
+                if Path(src).name.startswith("incomplete-"):
+                    receipt = Path(dst)/tgs.RECEIPT
+                    if fault == "after":
+                        receipt.write_bytes(b"{")
+                    else:
+                        raw = receipt.read_bytes(); receipt.unlink(); receipt.write_bytes(raw)
+            def hooks():
+                if fault == "before":
+                    tgs.TgsUnits.live_owner = corrupt_pending
+                else:
+                    os.rename = corrupt_installed
+            _, diag = self.failed(i, hooks=hooks)
+            self.assertRegex(diag, "receipt bytes changed|artifacts changed|bound file changed")
+
+    def test_partial_archive_copy_cleaned_after_enospc(self):
+        link, copy = os.link, tgs.copy_private
+        def cross_device(src, dst):
+            if Path(dst).name == "stdout.paf":
+                raise OSError(errno.EXDEV, "injected cross-device archive")
+            link(src, dst)
+        def short_copy(src, dst):
+            if dst.name == "stdout.paf":
+                with src.open("rb") as f:
+                    dst.write_bytes(f.read(8))
+                self.assertEqual(dst.stat().st_size, 8)
+                raise OSError(errno.ENOSPC, "injected partial archive ENOSPC")
+            copy(src, dst)
+        def hooks():
+            os.link = cross_device
+            tgs.copy_private = short_copy
+        jobs, diag = self.failed(1, hooks=hooks)
+        self.assertIn("partial archive ENOSPC", diag)
+        attempt, = jobs.glob("native_units/incomplete-*")
+        self.assertEqual({p.name for p in attempt.iterdir()}, {"attempt.json", "part-0.log", "part-1.log"})
+
+    def test_finished_owner_requires_its_finished_inventory(self):
+        rc, jobs, native = self.execute(1)
+        self.assertEqual(rc, 0, (native/"map.log").read_text())
+        store = tgs.TgsUnits(tgs.checked_json(self.root, jobs/tgs.REQUEST))
+        owner = tgs.checked_json(self.root, jobs/tgs.OWNER)
+        tgs.seal(jobs/tgs.OWNER, dict(owner, status="finished", returncode=0))
+        self.failed(2)  # cannot use the initial running inventory
+        store.write_summary(0)
+        rc, replay, native = self.execute(3)
+        self.assertEqual(rc, 0, (native/"map.log").read_text())
+        receipt, = jobs.rglob(tgs.RECEIPT)
+        self.assertEqual(tgs.checked_json(self.root, next(replay.rglob(tgs.RECEIPT)))["origin"]["receipt_sha256"],
+                         tgs.digest(receipt))
+        (jobs/tgs.SUMMARY).unlink()
+        self.failed(4)  # even an unchanged completed receipt needs the anchor
+        v = tgs.checked_json(self.root, receipt); v["execution"]["seconds"] += 1; tgs.seal(receipt, v)
+        self.failed(5)  # deleting the inventory cannot bless resealed bytes
+
+    def test_rollback_rebinds_visible_error_log(self):
+        sync = tgs.sync_directories
+        def interrupt(*dirs):
+            if len(dirs) == 1 and (dirs[0]/"tgs.fill.paf").is_file() and (dirs[0]/"tgs.fill.paf").stat().st_size:
+                raise OSError(errno.EIO, "injected native directory fsync failure")
+            sync(*dirs)
+        jobs, diag = self.failed(1, hooks=lambda: setattr(tgs, "sync_directories", interrupt))
+        self.assertIn("injected native directory fsync failure", diag)
+        self.assertNotIn("injected", next(jobs.rglob("part-0.log")).read_text())
 
     def test_unit_publish_replay_and_tamper(self):
         rc, jobs, native = self.execute(1)
@@ -418,7 +516,10 @@ class ParallelTests(unittest.TestCase):
     def test_independent_summary_anchor(self):
         rc, jobs, native = self.execute(1)
         self.assertEqual(rc, 0, (native/"map.log").read_text())
-        store = tgs.TgsUnits(tgs.checked_json(self.root, jobs/tgs.REQUEST)); store.write_summary(0)
+        store = tgs.TgsUnits(tgs.checked_json(self.root, jobs/tgs.REQUEST))
+        owner = tgs.checked_json(self.root, jobs/tgs.OWNER)
+        tgs.seal(jobs/tgs.OWNER, dict(owner, status="finished", returncode=0))
+        store.write_summary(0)
         receipt = next(jobs.rglob(tgs.RECEIPT)); v = tgs.checked_json(self.root, receipt)
         v["execution"]["seconds"] += 1; tgs.seal(receipt,v)
         self.failed(2)
