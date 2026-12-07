@@ -359,9 +359,14 @@ def run(a):
                         raise ValueError("corrupt prepared target")
                 else:
                     path = scratch / (h + ".fa")
-                    with path.open("xb") as f:
-                        if emit(d, di, names, f) != h:
-                            raise ValueError("target changed")
+                    with tempfile.NamedTemporaryFile(dir=scratch, delete=False) as f:
+                        temporary = Path(f.name)
+                        actual = emit(d, di, names, f)
+                    # Scratch is private and owned by the enclosing ExitStack;
+                    # only a fully verified target can acquire the digest name.
+                    if actual != h:
+                        raise ValueError("target changed")
+                    os.replace(temporary, path)
                     engine.write_tsv(
                         path.with_suffix(".manifest.tsv"),
                         engine.DONOR_MEMBER_FIELDS,

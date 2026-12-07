@@ -216,6 +216,33 @@ class Q0SchedulingTests(unittest.TestCase):
             self.assertEqual(result.returncode, 17)
             self.assertFalse((server / ".run_all/checkpoints").exists())
 
+    def test_declared_q0_alias_and_target_are_bound_through_commit(self):
+        for attack in ("retarget", "replace", "identical_replacement"):
+            with self.subTest(attack=attack), tempfile.TemporaryDirectory() as directory:
+                _, server, environment = self.make_pipeline(Path(directory))
+                run = server / "runs/chr_Chr1"
+                declared = run / "datasets/ds.fa"
+                original = server / "original.fa"
+                declared.rename(original)
+                declared.symlink_to(original)
+                st = original.stat()
+                other = server / "replacement.fa"
+                data = original.read_bytes()
+                other.write_bytes(data if attack == "identical_replacement" else data.replace(b"A", b"T"))
+                os.utime(other, ns=(st.st_atime_ns, st.st_mtime_ns))
+                (run / "ds_vs_self/result.paf").write_text(PAF)
+                with mock.patch.dict(os.environ, environment):
+                    manager = OuterCheckpointManager(server)
+                    prepared = manager.prepare("q0_chr:Chr1", "runs/chr_Chr1/q0_command.sh")
+                    if attack == "retarget":
+                        declared.unlink(); declared.symlink_to(other)
+                        self.assertEqual(original.stat().st_ino, st.st_ino)
+                    else:
+                        other.replace(original)
+                    with self.assertRaisesRegex(OrchestrationContractError, "inputs changed during execution"):
+                        manager.commit(prepared)
+                    self.assertFalse(prepared.path.exists())
+
     def test_input_changes_during_execution_never_receive_a_success_receipt(self):
         for manual in (False, True):
             with self.subTest(manual=manual), tempfile.TemporaryDirectory() as directory:

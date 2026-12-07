@@ -899,6 +899,20 @@ else:
             self.tools, 2, target_kind="correction", mummer_scope="gap-screen",
         )
 
+    def test_baseline_reuses_partition_view_without_reopening_donor_fasta(self):
+        donors = engine.indexed_targets(self.server, self.donor_set)
+        dest = self.server / "baseline"
+        dest.mkdir()
+        members = [dict(row, fasta_record_name=name) for name, row in self.members.items()]
+        with patch.object(engine, "indexed_targets", side_effect=AssertionError("reopened donor FASTA")), \
+                patch.object(engine, "read_fasta_allow_empty", side_effect=AssertionError("eager FASTA")), \
+                patch.object(engine, "mummer_partition_manifest", wraps=engine.mummer_partition_manifest) as manifest:
+            engine.collect_mummer(self.server, dest, "evidence", "step1", "source", ["gapless", "gapped"],
+                                  {"gapless": self.query, "gapped": self.query + "N"*100}, [], self.donor_set,
+                                  members, self.tools, 1, loaded_target_records=donors, target_kind="correction",
+                                  mummer_scope="full", execution_profile="baseline")
+        manifest.assert_called_once()
+
     def test_unchanged_q1_still_uses_exact_step2_window_key(self):
         self.query = 'C'*600_000 + 'N'*100 + 'C'*600_000
         self.run_alignment(stage='step1')
@@ -1117,9 +1131,10 @@ while not Path({str(self.root)!r}, 'started-' + other).exists():
         )
         path.write_text(source)
         self.tools["nucmer"] = self.identity(path)
-        with patch.object(engine, "read_fasta_allow_empty", wraps=engine.read_fasta_allow_empty) as reads:
+        with patch.object(engine, "indexed_targets", wraps=engine.indexed_targets) as load, \
+                patch.object(engine, "read_fasta_allow_empty", side_effect=AssertionError("eager FASTA")):
             rows, identities, tasks = self.collect_alignment("optimized")
-        self.assertEqual(reads.call_count, 1)
+        load.assert_called_once_with(self.server, self.donor_set)
         self.assertEqual([row["chr"] for row in rows], ["Chr01", "Chr02"])
         self.assertEqual([row["chr"] for row in tasks], ["Chr01", "Chr02"])
         active = peak = 0

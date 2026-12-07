@@ -13,9 +13,9 @@ except ModuleNotFoundError:
 import csv
 
 try:
-    from runtime_verification import strict_verify, output_header
+    from runtime_verification import strict_verify, output_header, stat_identity
 except ModuleNotFoundError:
-    from .runtime_verification import strict_verify, output_header
+    from .runtime_verification import strict_verify, output_header, stat_identity
 import json
 import shutil
 import uuid
@@ -73,12 +73,29 @@ LGZ_STAGE_MAP = {
 
 
 @dataclass(frozen=True)
+class DeclaredInput:
+    path: Path
+    link_stat: tuple
+    realpath: Path
+    target_stat: tuple
+
+    @classmethod
+    def capture(cls, path):
+        try:
+            return cls(path, stat_identity(path.lstat()), path.resolve(strict=True), stat_identity(path.stat()))
+        except (OSError, RuntimeError) as exc:
+            raise OrchestrationContractError(f"q0 alignment inputs changed during execution: {path}") from exc
+
+
+@dataclass(frozen=True)
 class PreparedOuterCheckpoint:
     unit_id: str
     kind: str
     path: Path
     input_payload: dict[str, object]
     input_fingerprint: str
+    # Transient prepare-to-commit seals. Do not change published fingerprints.
+    declared_inputs: tuple[DeclaredInput, ...] = ()
 
 
 class OuterCheckpointManager:
@@ -91,6 +108,7 @@ class OuterCheckpointManager:
     def prepare(
         self, unit_id: str, command_relpath: str
     ) -> PreparedOuterCheckpoint | None:
+        seals = []
         if unit_id.startswith("ref:"):
             kind = "reference_alignment"
             inputs = self._reference_inputs(unit_id.removeprefix("ref:"), command_relpath)
@@ -99,7 +117,7 @@ class OuterCheckpointManager:
             inputs = self._assignment_inputs(command_relpath)
         elif unit_id.startswith("q0_chr:") and unit_id.count(":") == 1:
             kind = "q0_chromosome_alignments"
-            inputs = self._chromosome_inputs(unit_id.split(":", 1)[1], command_relpath, alignment_only=True)
+            inputs = self._chromosome_inputs(unit_id.split(":", 1)[1], command_relpath, alignment_only=True, seals=seals)
         elif unit_id.startswith("chr:") and unit_id.count(":") == 1:
             chromosome = unit_id.removeprefix("chr:")
             run_dir = workspace_join(self.server_dir, f"runs/chr_{chromosome}")
@@ -143,6 +161,7 @@ class OuterCheckpointManager:
             path=checkpoint_path,
             input_payload=input_payload,
             input_fingerprint=fingerprint(input_payload),
+            declared_inputs=tuple(seals),
         )
 
     def check_direct_inputs(self, unit_id, command_relpath):
@@ -324,18 +343,16 @@ class OuterCheckpointManager:
         outputs = self._output_identities(prepared)
         if expect_no_outputs and outputs:
             raise OrchestrationContractError("empty chromosome plan unexpectedly declares outputs")
-        if not strict_verify() and prepared.kind == "q0_chromosome_alignments":
-            # Re-stat the original inputs before publishing a fast receipt. No
-            # second tool probe, directory walk, or chromosome-sized hash.
-            before = prepared.input_payload["inputs"]
-            if self._identities(self.server_dir / row["path"] for row in before) != before:
-                raise OrchestrationContractError("q0 alignment inputs changed during execution")
         if strict_verify() and prepared.kind == "q0_chromosome_alignments":
             # Bind outputs to the inputs captured BEFORE execution, including
             # manual runs. A new manager also refreshes tool/option identities.
             current = OuterCheckpointManager(self.server_dir).prepare(
                 prepared.unit_id, str(prepared.input_payload["command_relpath"]))
             if current is None or current.input_fingerprint != prepared.input_fingerprint:
+                raise OrchestrationContractError("q0 alignment inputs changed during execution")
+        if prepared.kind == "q0_chromosome_alignments":
+            if not prepared.declared_inputs or any(DeclaredInput.capture(seal.path) != seal
+                                                   for seal in prepared.declared_inputs):
                 raise OrchestrationContractError("q0 alignment inputs changed during execution")
         checkpoint = {
             "workflow": WORKFLOW,
@@ -733,7 +750,7 @@ class OuterCheckpointManager:
         return operations
 
     def _chromosome_inputs(self, chromosome: str, command_relpath: str,
-                           *, alignment_only: bool = False) -> dict[str, object]:
+                           *, alignment_only: bool = False, seals=None) -> dict[str, object]:
         run_dir = workspace_join(self.server_dir, f"runs/chr_{chromosome}")
         split = (run_dir / "q0_command.sh").is_file()
         paths = [
@@ -795,6 +812,10 @@ class OuterCheckpointManager:
                           or (child / "restore_self_paf.py").is_file() for child in operations)
         if uses_python:
             tools.append(self._tool_identity("python3"))
+        if seals is not None:
+            # Capture each declared name BEFORE _identities resolves/deduplicates
+            # targets. Two aliases of one FASTA must each remain unchanged.
+            seals.extend(DeclaredInput.capture(path) for path in sorted(set(paths)))
         return {
             "parameters": self._selected_options([
                 "alignment_engine", "threads", "minimap_preset", "skip_self",

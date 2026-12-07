@@ -16,6 +16,7 @@ except ModuleNotFoundError:  # Imported through server.tools.
     from ..run_resources import execution_threads
 
 from .repair_common import *
+from .source_store import IndexedSourceCatalog
 from . import raw_cache, job_headroom, mummer_rss, mummer_attempt, mummer_controller
 from contextlib import ExitStack, contextmanager
 from .mummer import active_group_observer, decode_mummer_line, iter_mummer_coords, parse_mummer_window_coords
@@ -191,6 +192,17 @@ def mummer_partition_manifest(partitions: list[list[tuple[str, str]]]) -> list[d
 
 
 
+def verify_partition_bytes(path, expected):
+    if sha256_file(path) != expected:
+        fail(f"MUMmer target bytes differ from partition digest: {path}")
+
+
+def indexed_targets(server_dir, target_set):
+    path = workspace_join(server_dir, target_set["fasta_relpath"])
+    store = IndexedSourceCatalog([("target", path, None)] if path.stat().st_size else [])
+    return {name: store[key, name] for key, name in store}
+
+
 def prepare_mummer_inputs(
     server_dir: Path, partitions: list[list[tuple[str, str]]],
     members_by_record: dict[str, dict[str, str]] | None = None,
@@ -212,6 +224,7 @@ def prepare_mummer_inputs(
             try:
                 with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as handle:
                     write_fasta_records(handle, partition)
+                verify_partition_bytes(temporary, digest)
                 os.replace(temporary, path)
             finally:
                 temporary.unlink(missing_ok=True)
@@ -1036,6 +1049,7 @@ def cached_mummer_partition(
         target_path = prepared_input.path if prepared_input is not None else work / "target.fa"
         if prepared_input is None:
             write_fasta(target_path, partition)
+            verify_partition_bytes(target_path, payload["target_sha256"])
         if target_kind == "ordinary_donor" and prepared_input is None:
             write_tsv(target_path.with_suffix(".manifest.tsv"), DONOR_MEMBER_FIELDS,
                       [members_by_record[name] for name, _sequence in partition])
@@ -1140,6 +1154,7 @@ def cached_mummer_screen_partition(
         target_path = prepared_input.path if prepared_input is not None else work / "target.fa"
         if prepared_input is None:
             write_fasta(target_path, partition)
+            verify_partition_bytes(target_path, payload["target_sha256"])
         delta = work / "result.delta"
         filtered = work / "filtered.delta"
         coords = work / "result.coords"
@@ -1402,7 +1417,7 @@ def cached_mummer_chromosome(
     mummer_scope: str = DEFAULT_MUMMER_SCOPE,
     execution: MummerExecution | None = None,
     parsed_rows: list[dict[str, object]] | None = None,
-    scope_receipt=None, *, resolve_fences=None, resolution_context=None,
+    scope_receipt=None, *, resolve_fences=None, resolution_context=None, partition_plan=None,
 ) -> tuple[Path, bool, str]:
     if resolve_fences is not None and resolution_context is None:
         fail("source-fence resolver requires a fingerprinted authorization context")
@@ -1411,11 +1426,13 @@ def cached_mummer_chromosome(
     if mummer_scope == "gap-screen" and stage not in {"step1", "step2"}:
         fail("gap-screen MUMmer scope is only supported for Step1/Step2")
     parameters = lgz_mummer_parameters(threads)
-    target_records = execution.records if execution is not None else dict(
-        read_fasta_allow_empty(workspace_join(server_dir, donor_set["fasta_relpath"]))
-    )
-    target_partitions = execution.partitions if execution is not None else partition_mummer_targets(target_records)
-    partition_manifest = execution.manifest if execution is not None else mummer_partition_manifest(target_partitions)
+    if partition_plan is not None:
+        target_partitions, partition_manifest = partition_plan
+    elif execution is not None:
+        target_partitions, partition_manifest = execution.partitions, execution.manifest
+    else:
+        target_partitions = partition_mummer_targets(indexed_targets(server_dir, donor_set))
+        partition_manifest = mummer_partition_manifest(target_partitions)
     requested = mummer_scope
     reason = "requested" if should_align else "no_alignment_required"
     windows = {}
@@ -1683,13 +1700,15 @@ def collect_mummer(
     active_members = donor_members if target_members is None else target_members
     members_by_record = {row["fasta_record_name"]: row for row in active_members}
     donor_records = (loaded_target_records if loaded_target_records is not None else
-                     dict(read_fasta_allow_empty(workspace_join(server_dir, active_set["fasta_relpath"]))))
+                     indexed_targets(server_dir, active_set))
     if set(members_by_record) != set(donor_records):
         fail(f"{target_kind} FASTA records differ from its alignment target manifest")
     donor_lengths = {name: len(sequence) for name, sequence in donor_records.items()}
     target_partitions = partition_mummer_targets(donor_records)
+    input_started = time.monotonic()
+    target_manifest = mummer_partition_manifest(target_partitions)
     execution = None
-    input_seconds = 0.0
+    input_seconds = time.monotonic() - input_started
 
     def align(chromosome: str):
         chromosome_rows = [row for row in q_rows if row["chr"] == chromosome]
@@ -1701,6 +1720,7 @@ def collect_mummer(
             server_dir, stage, chromosome, q_source_sha256, records[chromosome],
             chromosome_rows, active_set, members_by_record, donor_lengths, tools,
             threads, should_align, target_kind, chromosome_scope, execution, parsed, receipt,
+            partition_plan=(target_partitions, target_manifest),
             resolve_fences=resolve_fences, resolution_context=resolution_context,
         )
         print(f"LGZ {stage} MUMmer {chromosome}: {'cache hit' if cache_hit else 'computed'}")
@@ -1744,12 +1764,10 @@ def collect_mummer(
 
     collected = {}
     if optimized and target_partitions and chromosome_order:
-        input_started = time.monotonic()
         inputs = prepare_mummer_inputs(
             server_dir, target_partitions,
             members_by_record if target_kind == "ordinary_donor" else None,
         )
-        manifest = mummer_partition_manifest(target_partitions)
         input_seconds = time.monotonic() - input_started
         sizes = [sum(len(seq) for _name, seq in part) for part in target_partitions]
         query_size = max(len(records[chromosome]) for chromosome in chromosome_order)
@@ -1765,7 +1783,7 @@ def collect_mummer(
         # screen and full-query jobs together cannot exceed the global budget.
         with ThreadPoolExecutor(max_workers=capacity) as pool, ExitStack() as stack:
             gate = configured_gate(pool, capacity, sizes, sample, cancel_event, stack)
-            execution = MummerExecution(donor_records, target_partitions, manifest,
+            execution = MummerExecution(donor_records, target_partitions, target_manifest,
                                         inputs, pool, workers, cancel_event, gate=gate)
             if stage == 'step1' and mummer_scope == 'full' and len(target_partitions) > 1:
                 reserve = max(512 * 1024**2, 32 * max(sizes) + 4 * query_size)

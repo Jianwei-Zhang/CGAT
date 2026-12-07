@@ -142,6 +142,132 @@ class SourceStoreTests(unittest.TestCase):
         index.write_text("two\t3\t5\t3\t4\none\t3\t14\t3\t4\n")
         self.assertEqual(self.store(p)["a", "two"], "CCC")
 
+    def test_forged_interior_geometry_is_not_random_access_authority(self):
+        p = self.root / "a.fa"
+        p.write_bytes(b">x\nAAAA\nC\nGTACTGC\nTTTT\n")
+        Path(str(p) + ".fai").write_text("x\t16\t3\t4\t5\n")
+        expected = read_fasta(p)[0][1]
+        cat = self.store(p)
+        self.assertEqual(
+            cat.sha256(("a", "x")), hashlib.sha256(expected.encode()).hexdigest()
+        )
+        seq = cat["a", "x"]
+        for i, base in enumerate(expected):
+            self.assertEqual(seq[i : i + 1], base, i)
+        self.assertEqual(seq[6:7], "T")
+
+    def test_standalone_cr_fails_closed_in_header_and_sequence(self):
+        p = self.root / "a.fa"
+        for data in (b">x\rACGT\r>y\rRY\r", b">x\nAC\rGT\n"):
+            p.write_bytes(data)
+            with self.assertRaisesRegex(SystemExit, "standalone CR"):
+                self.store(p)
+        # A real CRLF that straddles the read limit is not a standalone CR.
+        p.write_bytes(b">x\n" + b"A" * (CHUNK - 1) + b"\r\nC\n")
+        self.assertEqual(self.store(p)["a", "x"][-2:], "AC")
+
+    def test_cached_and_streaming_reads_reject_restored_mtime_and_relink(self):
+        p = self.root / "a.fa"
+        for change in ("overwrite", "symlink_to_moved_inode"):
+            p.write_bytes(b">x\nACGT\n")
+            seq = self.store(p)["a", "x"]
+            self.assertEqual(seq[:], "ACGT")
+            stamp = p.stat()
+            if change == "overwrite":
+                p.write_bytes(b">x\nTTTT\n")
+                os.utime(p, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            else:
+                moved = p.with_suffix(".moved")
+                p.rename(moved)
+                p.symlink_to(moved)
+            self.assertEqual(p.stat().st_ino, stamp.st_ino)
+            self.assertEqual(p.stat().st_mtime_ns, stamp.st_mtime_ns)
+            for read in (lambda: seq[:], lambda: list(seq.iter_chunks(2))):
+                with self.assertRaisesRegex(SystemExit, "source FASTA changed"):
+                    read()
+
+    def test_strict_stream_verifies_digest_bound_at_indexing(self):
+        p = self.root / "a.fa"
+        p.write_bytes(b">x\nacgt\n")
+        with patch.dict(os.environ, CGAT_STRICT_VERIFY="1"):
+            for indexed in (False, True):
+                if indexed:
+                    Path(str(p) + ".fai").write_text("x\t4\t3\t4\t5\n")
+                seq = self.store(p)["a", "x"]
+                with patch("os.pread", side_effect=lambda fd, n, off: b"T" * n):
+                    for strand in ("+", "-"):
+                        with self.assertRaisesRegex(SystemExit, "digest changed"):
+                            list(seq.iter_chunks(2, strand=strand))
+                # A good verification pass cannot vouch for DIFFERENT bytes
+                # returned by the reverse emission pass on a stale mount.
+                with patch("os.pread", side_effect=[b"acgt", b"tttt"]):
+                    with self.assertRaisesRegex(SystemExit, "digest changed"):
+                        list(seq.iter_chunks(2, strand="-"))
+
+    def test_partition_edit_between_digest_and_write_is_not_published(self):
+        from server.tools.lgz_core import repair_mummer as engine
+
+        p = self.root / "a.fa"
+        p.write_bytes(b">x\nACGT\n")
+        partitions = [[("donor", self.store(p)["a", "x"])]]
+        original = engine.wrapped_fasta_sha256
+
+        def digest_then_edit(partition):
+            key = original(partition)
+            st = p.stat()
+            p.write_bytes(b">x\nTTTT\n")
+            os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+            return key
+
+        with patch.object(engine, "wrapped_fasta_sha256", side_effect=digest_then_edit):
+            with self.assertRaisesRegex(SystemExit, "source FASTA changed"):
+                engine.prepare_mummer_inputs(self.root, partitions)
+        cache = self.root / "grt/cache/step12/inputs/v1"
+        self.assertEqual(list(cache.iterdir()), [])
+        # Independently fault the serializer: the file check must stand even
+        # without a lazy source stat check. Neither key nor temp can survive.
+        with patch.object(
+            engine, "write_fasta_records", side_effect=lambda h, _: h.write(">bad\n")
+        ):
+            with self.assertRaisesRegex(SystemExit, "partition digest"):
+                # Leave pass 1 unmodified: wrapped_fasta_sha256 also uses this writer.
+                with patch.object(
+                    engine,
+                    "wrapped_fasta_sha256",
+                    return_value=hashlib.sha256(b">donor\nACGT\n").hexdigest(),
+                ):
+                    engine.prepare_mummer_inputs(self.root, [[("donor", "ACGT")]])
+        self.assertEqual(list(cache.iterdir()), [])
+
+    def test_overlap_probe_reads_only_oriented_endpoints(self):
+        from server.tools.lgz_core.structural_support import OverlapSupport
+
+        p = self.root / "a.fa"
+        p.write_bytes(b">x\n" + b"A" * 100000 + b"\n>y\n" + b"T" * 100000 + b"\n")
+        for strand in ("+", "-"):
+            sources = self.store(p)
+            seg = dict(
+                dataset_name="a",
+                orientation=strand,
+                source_start=1,
+                source_end=100000,
+                segment_kind="source",
+                length=100000,
+            )
+            with patch("os.pread", wraps=os.pread) as pread:
+                proof = OverlapSupport(sources).prove(
+                    dict(seg, contig_name="x"), dict(seg, contig_name="y"), 100, {}
+                )
+            self.assertEqual(proof["reason"], "low_complexity_overlap_or_flank")
+            # x starts at byte 3, y at 100007. The overlap itself is only
+            # requested from the right segment, as in the original proof.
+            self.assertEqual(
+                [(c.args[1], c.args[2]) for c in pread.call_args_list],
+                [(100, 99803), (200, 100007)]
+                if strand == "+"
+                else [(100, 103), (200, 199807)],
+            )
+
     def test_irregular_missing_index_empty_records_and_short_last_line(self):
         p = self.root / "a.fa"
         p.write_bytes(b">empty\n>a\n aca \n\ncc\nGGG\nAA\n>b\r\nca")

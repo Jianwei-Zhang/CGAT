@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
 import operator
 import os
 from bisect import bisect_right
@@ -17,8 +19,14 @@ from .common import fail, reverse_complement, read_fasta, sha256_interval
 CHUNK = 1 << 20
 
 
-def _identity(stat):
-    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+try:
+    from runtime_verification import stat_identity, strict_verify
+except ModuleNotFoundError:
+    from ..runtime_verification import stat_identity, strict_verify
+
+
+def _stamp(path):
+    return stat_identity(path.lstat()), stat_identity(path.stat())
 
 
 @dataclass(frozen=True)
@@ -29,21 +37,33 @@ class FaiRecord:
     linebases: int
     linewidth: int
     file_stat: tuple
+    digest: bytes | None
     # Only needed for non-faidx-compatible (irregularly wrapped) inputs.
     runs: tuple = ()
 
     def check(self):
         try:
-            if _identity(self.fasta_path.stat()) == self.file_stat:
+            if _stamp(self.fasta_path) == self.file_stat:
                 return
         except OSError:
             pass
         fail(f"source FASTA changed: {self.fasta_path}")
 
 
+def _readline(handle, path):
+    line = handle.readline(CHUNK)
+    # Keep a CRLF split by the size bound together. Reject a standalone CR,
+    # including one in a header, rather than silently swallowing records.
+    if line.endswith(b"\r") and handle.peek(1)[:1] == b"\n":
+        line += handle.read(1)
+    if line.count(b"\r") > int(line.endswith(b"\r\n")):
+        fail(f"unsupported standalone CR in FASTA: {path}")
+    return line
+
+
 def _scan(path, handle, stat):
     """Bound even readline on unwrapped chromosome records. Coalesce regular lines."""
-    name, length, runs = None, 0, []
+    name, length, runs, digest = None, 0, [], None
 
     def record():
         _, offset, bases, width = runs[0] if runs else (0, handle.tell(), 0, 0)
@@ -54,12 +74,13 @@ def _scan(path, handle, stat):
             bases,
             width,
             stat,
+            digest.digest() if digest is not None else None,
             tuple(runs) if len(runs) > 1 else (),
         )
 
     while True:
         start = handle.tell()
-        line = handle.readline(CHUNK)
+        line = _readline(handle, path)
         if not line:
             break
         if line.lstrip().startswith(b">"):
@@ -69,20 +90,42 @@ def _scan(path, handle, stat):
             if not header:
                 fail(f"empty FASTA ID: {path}")
             name, length, runs = header[0].decode(), 0, []
-            while len(line) == CHUNK and not line.endswith(b"\n"):
-                line = handle.readline(CHUNK)
+            if len(line) == CHUNK and not line.endswith(b"\n"):
+                if not line.lstrip()[1:].lstrip()[len(header[0]) :]:
+                    fail(f"oversized FASTA ID: {path}")
+                # Ignore the rest of the description, not the rest of the file.
+                while len(line) == CHUNK and not line.endswith(b"\n"):
+                    line = _readline(handle, path)
+            digest = hashlib.sha256() if strict_verify() else None
             continue
         # Strip outer whitespace just as the eager FASTA reader does. Track
         # the first and last non-whitespace bytes without retaining the line.
-        first = last = None
+        first = last = pending = None
         while line:
-            if line.strip():
+            bases = line.lstrip() if first is None else line
+            content = bases.rstrip()
+            if digest is not None:
+                # Whitespace at a block edge may turn out to be internal. A
+                # speculative hash state avoids buffering an unbounded suffix.
+                if content:
+                    digest = pending if pending is not None else digest
+                    pending = None
+                    digest.update(content.upper())
+                if (
+                    len(bases) != len(content)
+                    and len(line) == CHUNK
+                    and not line.endswith(b"\n")
+                ):
+                    if pending is None:
+                        pending = digest.copy()
+                    pending.update(bases[len(content) :])
+            if content:
                 if first is None:
                     first = handle.tell() - len(line.lstrip())
                 last = handle.tell() - len(line) + len(line.rstrip())
             if len(line) < CHUNK or line.endswith(b"\n"):
                 break
-            line = handle.readline(CHUNK)
+            line = _readline(handle, path)
         if first is None:
             continue
         if name is None:
@@ -101,12 +144,48 @@ def _scan(path, handle, stat):
     yield record()
 
 
+def _uniform_record(handle, length, bases, width, digest):
+    # Authenticate EVERY physical separator, not just total DNA and file size.
+    # Match many complete lines at once on the common wrapped FASTA path.
+    full, tail = divmod(length - 1, bases)
+    separator = {1: b"\n", 2: b"\r\n"}.get(width - bases)
+    if full and separator is None:
+        return False
+
+    def letters(n):
+        while n:
+            block = handle.read(min(CHUNK, n))
+            if not block.isalpha():
+                return False
+            if digest is not None:
+                digest.update(block.upper())
+            n -= len(block)
+        return True
+
+    if full and width <= CHUNK:
+        pattern = re.compile(rb"(?:[a-zA-Z]{%d}%s)+" % (bases, separator))
+        while full:
+            lines = min(full, 4096, CHUNK // width)
+            block = handle.read(lines * width)
+            if len(block) != lines * width or not pattern.fullmatch(block):
+                return False
+            if digest is not None:
+                digest.update(block.translate(None, b"\r\n").upper())
+            full -= lines
+    else:
+        for _ in range(full):
+            if not letters(bases) or handle.read(len(separator)) != separator:
+                return False
+    return letters(tail + 1)
+
+
 def _index(path, fai):
+    stamp = _stamp(path)
     with path.open("rb") as handle:
-        stat = _identity(os.fstat(handle.fileno()))
+        opened = os.fstat(handle.fileno())
+        if stat_identity(opened) != stamp[1]:
+            fail(f"source FASTA changed on open: {path}")
         if fai.is_file():
-            # The sidecar is an accelerator, not authority. Bind its names,
-            # offsets and extents to actual FASTA record boundaries in order.
             records = []
             with fai.open(encoding="utf-8") as index:
                 for line in index:
@@ -118,41 +197,45 @@ def _index(path, fai):
                         length, offset, b, w = map(int, fields[1:])
                     except ValueError:
                         break
-                    header = handle.readline(CHUNK)
+                    header = _readline(handle, path)
+                    digest = hashlib.sha256() if strict_verify() else None
                     if (
                         not header.startswith(b">")
+                        or not header.endswith(b"\n")
                         or header[1:].split()[:1] != [name.encode()]
                         or handle.tell() != offset
-                        or length <= 0
-                        or not 0 < b <= length
+                        or not 0 < b <= length <= opened.st_size
                         or not 0 <= w - b <= 2
+                        or not _uniform_record(handle, length, b, w, digest)
                     ):
                         break
-                    if b < length:
-                        handle.seek(offset + b)
-                        sep = handle.read(w - b)
-                        if sep not in (b"\n", b"\r\n"):
-                            break
-                    last = length - 1
-                    end = offset + last // b * w + last % b + 1
-                    if end > stat[2]:
+                    if handle.tell() < opened.st_size and handle.readline(3) not in (
+                        b"\n",
+                        b"\r\n",
+                    ):
                         break
-                    handle.seek(end)
-                    if end < stat[2] and handle.readline(3) not in (b"\n", b"\r\n"):
-                        break
-                    records.append((name, FaiRecord(path, length, offset, b, w, stat)))
+                    records.append(
+                        (
+                            name,
+                            FaiRecord(
+                                path,
+                                length,
+                                offset,
+                                b,
+                                w,
+                                stamp,
+                                digest.digest() if digest is not None else None,
+                            ),
+                        )
+                    )
                 else:
-                    if (
-                        records
-                        and handle.tell() == stat[2]
-                        and fai.stat().st_mtime_ns >= stat[3]
-                    ):
+                    if records and handle.tell() == opened.st_size:
                         records[0][1].check()
                         yield from records
                         return
             handle.seek(0)
-        yield from _scan(path, handle, stat)
-        if _identity(path.stat()) != stat:
+        yield from _scan(path, handle, stamp)
+        if _stamp(path) != stamp:
             fail(f"source FASTA changed while indexing: {path}")
 
 
@@ -189,8 +272,9 @@ class _Reader:
                     self.files.popitem(last=False)
             handle = self.files[path]  # strong reference pins fd across eviction
             self.files.move_to_end(path)
-        if _identity(os.fstat(handle.fd)) != record.file_stat:
+        if stat_identity(os.fstat(handle.fd)) != record.file_stat[1]:
             fail(f"source FASTA changed on open: {path}")
+        whole = start == 0 and end == record.length
         chunks = []
         runs = record.runs or ((0, record.offset, record.linebases, record.linewidth),)
         i = bisect_right(runs, (start + 1,)) - 1
@@ -207,6 +291,13 @@ class _Reader:
             start, i = stop, i + 1
         record.check()
         text = "".join(chunks)
+        if (
+            cache
+            and whole
+            and record.digest is not None
+            and bytes.fromhex(sha256_interval(text, 0, end)) != record.digest
+        ):
+            fail(f"source FASTA digest changed: {path}")
         if cache and 0 < len(text) <= self.budget:
             with self.lock:
                 if not self.closed and key not in self.cache:
@@ -256,7 +347,11 @@ class LazySequence:
         if start >= end:
             self._reader.read(self.record, start, start, cache=False)
             return
+        full_digest = self.record.digest if start == 0 and end == len(self) else None
         if strand == "-":
+            if full_digest is not None:
+                yield from self._verified_reverse(chunk_bytes, full_digest)
+                return
             for i in range(end, start, -chunk_bytes):
                 yield reverse_complement(
                     self._reader.read(
@@ -264,10 +359,38 @@ class LazySequence:
                     )
                 )
             return
+        digest = hashlib.sha256() if full_digest is not None else None
         for i in range(start, end, chunk_bytes):
-            yield self._reader.read(
+            block = self._reader.read(
                 self.record, i, min(i + chunk_bytes, end), cache=False
             )
+            if digest is not None:
+                digest.update(block.encode("ascii"))
+            yield block
+        if digest is not None and digest.digest() != full_digest:
+            fail(f"source FASTA digest changed: {self.record.fasta_path}")
+
+    def _verified_reverse(self, chunk_bytes, expected):
+        # Authenticate forward-ordered DNA, then verify the exact blocks used
+        # for reverse output, not just an earlier read. At most one transient
+        # 32-byte seal per MiB, even if the caller requests one-base chunks.
+        width = max(1, (CHUNK + chunk_bytes - 1) // chunk_bytes) * chunk_bytes
+        ends = range(len(self) % width or width, len(self) + 1, width)
+        digest, seals = hashlib.sha256(), []
+        for end in ends:
+            block = self._reader.read(
+                self.record, max(0, end - width), end, cache=False
+            ).encode("ascii")
+            digest.update(block)
+            seals.append(hashlib.sha256(block).digest())
+        if digest.digest() != expected:
+            fail(f"source FASTA digest changed: {self.record.fasta_path}")
+        for end, seal in zip(reversed(ends), reversed(seals)):
+            text = self._reader.read(self.record, max(0, end - width), end, cache=False)
+            if hashlib.sha256(text.encode("ascii")).digest() != seal:
+                fail(f"source FASTA digest changed: {self.record.fasta_path}")
+            for j in range(len(text), 0, -chunk_bytes):
+                yield reverse_complement(text[max(0, j - chunk_bytes) : j])
 
     def write_fasta_record(self, handle, record_name, width=80):
         if width <= 0:

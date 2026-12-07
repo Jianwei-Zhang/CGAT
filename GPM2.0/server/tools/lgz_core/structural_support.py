@@ -13,7 +13,6 @@ from .common import reverse_complement, sha256_bytes
 from .q0_sources import Interval, SourceKey
 from .source_intervals import source_spans
 from .reference_rows import ReferenceRows
-from .stage_io import path_sequence
 
 POLICY = {
     "version": "source_structural_support_v1", "flank_bp": 100,
@@ -170,13 +169,14 @@ class OverlapSupport:
         def reject(reason):
             proof["reason"] = reason
             return proof
-        left_seq = path_sequence([left], self.sources)
-        right_seq = path_sequence([right], self.sources)
         flank = POLICY["flank_bp"]
-        if len(left_seq) < overlap + flank or len(right_seq) < overlap + flank:
+        left_len = int(left["source_end"]) - int(left["source_start"]) + 1
+        right_len = int(right["source_end"]) - int(right["source_start"]) + 1
+        if min(left_len, right_len) < overlap + flank:
             return reject("missing_outer_flanks")
-        common = right_seq[:overlap]
-        before, after = left_seq[-overlap-flank:-overlap], right_seq[overlap:overlap+flank]
+        before = source_bases(left, self.sources, left_len-overlap-flank, left_len-overlap)
+        prefix = source_bases(right, self.sources, 0, overlap+flank)
+        common, after = prefix[:overlap], prefix[overlap:]
         if not all(_complex(sequence) for sequence in (common, before, after)):
             return reject("low_complexity_overlap_or_flank")
         expected = defaultdict(set)

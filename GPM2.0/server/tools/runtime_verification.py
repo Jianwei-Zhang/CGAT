@@ -16,6 +16,10 @@ class RuntimeIdentity(dict):
         self.inventory_digest = inventory_digest
 
 
+def stat_identity(st):
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
 def strict_verify():
     return os.environ.get("CGAT_STRICT_VERIFY") == "1"
 
