@@ -20,6 +20,7 @@ try:
     from workspace_layout import WorkspaceLayout, TOOL_DIRECTORIES, relative_path
     from workspace_migration import durable_json, sync_directories
     from post_lgz_degap import digest, stat_key, atomic_json
+    from runtime_verification import fast_digest, strict_verify
     from refinement_tools import fingerprint
     from refinement_path import PathError
     from refinement_native_trace import TraceError
@@ -29,6 +30,7 @@ except ModuleNotFoundError:
     from .workspace_layout import WorkspaceLayout, TOOL_DIRECTORIES, relative_path
     from .workspace_migration import durable_json, sync_directories
     from .post_lgz_degap import digest, stat_key, atomic_json
+    from .runtime_verification import fast_digest, strict_verify
     from .refinement_tools import fingerprint
     from .refinement_path import PathError
     from .refinement_native_trace import TraceError
@@ -486,7 +488,7 @@ def find_completed(root, tool, native_binding, current_inputs):
                 before = stat_key(path)
                 actual = current_inputs.get(name)
                 if actual is None:
-                    actual = digest(path)
+                    actual = digest(path) if strict_verify() else fast_digest(path)
                 if actual != sha or stat_key(path) != before:
                     raise PathError("native completion input changed")
                 identities[path] = before

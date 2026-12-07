@@ -20,6 +20,7 @@ try:
     from refinement_reads import shared_cache
     from workspace_layout import automatic_dir, WorkspaceLayout, workspace_join
     from post_lgz_degap import IndexedFasta, check_environment, digest, stat_key, atomic_json, read_groups
+    from runtime_verification import fast_digest
     from refinement_path import identity, source_blocks, PathError
     from refinement_sources import FastaCatalog, unused_bridge_pool
     from refinement_admission import degap_proposal, degap_family_proposal, exclude_conflicts, preserve_joint_sources
@@ -35,6 +36,7 @@ except ModuleNotFoundError:
     from .refinement_reads import shared_cache
     from .workspace_layout import automatic_dir, WorkspaceLayout, workspace_join
     from .post_lgz_degap import IndexedFasta, check_environment, digest, stat_key, atomic_json, read_groups
+    from .runtime_verification import fast_digest
     from .refinement_path import identity, source_blocks, PathError
     from .refinement_sources import FastaCatalog, unused_bridge_pool
     from .refinement_admission import degap_proposal, degap_family_proposal, exclude_conflicts, preserve_joint_sources
@@ -280,7 +282,7 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
                                        "reason": "no_remaining_gaps"})
                 continue
             before = stat_key(path)
-            sha256 = digest(path)
+            sha256 = fast_digest(path)
             if stat_key(path) != before:
                 raise PathError("reads changed while fingerprinting")
             identities[path] = before
@@ -304,7 +306,7 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
         parts = Path(conversion['parts'])
         for path in [*(parent/name for name in conversion['outputs']), parent/'conversion.json', *parts.iterdir()]:
             identities[path] = stat_key(path)
-            dependencies[str(path)] = digest(path)
+            dependencies[str(path)] = fast_digest(path)
     recipe['shared_reads'] = {k:v for k,v in dependencies.items() if not pool or k != pool['path']}
     dependencies.update({str(workspace_join(root, name)): sha for name, sha in recipe["island_lineage"].items()})
     native_invocation = make_invocation("degap", baseline_fasta, groups, paths["03_native"], threads,

@@ -1,9 +1,12 @@
 """Cost policy for trusted, atomically published workspace artifacts."""
+import hashlib
 import os
 from contextlib import contextmanager
+from pathlib import Path
 
 
 RUNTIME_PROTOCOL_VERSION = 1
+FAST_STAT_MIN_BYTES = 1024 * 1024  # 1 MiB
 
 
 class RuntimeIdentity(dict):
@@ -15,6 +18,19 @@ class RuntimeIdentity(dict):
 
 def strict_verify():
     return os.environ.get("CGAT_STRICT_VERIFY") == "1"
+
+
+def fast_digest(path) -> str:
+    """Exact byte SHA-256 for small files or CGAT_STRICT_VERIFY=1; stat-sealed digest for >=1 MiB."""
+    p = Path(path)
+    st = p.stat()
+    if strict_verify() or st.st_size < FAST_STAT_MIN_BYTES:
+        try:
+            from run_orchestration import sha256_file
+        except ModuleNotFoundError:
+            from .run_orchestration import sha256_file
+        return sha256_file(p)
+    return hashlib.sha256(f"stat-v1:{st.st_size}:{st.st_mtime_ns}".encode()).hexdigest()
 
 
 @contextmanager

@@ -18,12 +18,14 @@ try:
     from workspace_layout import automatic_dir, WorkspaceLayout, TOOL_DIRECTORIES
     from workspace_migration import durable_json, sync_directories
     from post_lgz_degap import digest, stat_key, atomic_json
+    from runtime_verification import fast_digest
     from refinement_tools import fingerprint
     from refinement_path import PathError
 except ModuleNotFoundError:
     from .workspace_layout import automatic_dir, WorkspaceLayout, TOOL_DIRECTORIES
     from .workspace_migration import durable_json, sync_directories
     from .post_lgz_degap import digest, stat_key, atomic_json
+    from .runtime_verification import fast_digest
     from .refinement_tools import fingerprint
     from .refinement_path import PathError
 
@@ -65,10 +67,10 @@ def seal(path, value):
     durable_json(path, {**value, "payload_sha256": fingerprint(value)})
 
 
-def file_fact(path):
+def file_fact(path, *, fast=False):
     path = Path(path)
     before = stat_key(path)
-    sha = digest(path)
+    sha = fast_digest(path) if fast else digest(path)
     if before != stat_key(path):
         raise PathError("native unit input changed while hashing")
     return {"sha256": sha, "bytes": before[2]}, before
@@ -149,7 +151,7 @@ class UnitStore:
     def run(self, unit, inputs, execute, restore, validate):
         facts, identities = {}, {}
         for role, path in inputs.items():
-            facts[role], identities[role] = file_fact(path)
+            facts[role], identities[role] = file_fact(path, fast=True)
         binding = {"session": self.session, "unit": unit, "inputs": facts}
         key = fingerprint(binding)
         if any(row["key"] == key for row in self.units):

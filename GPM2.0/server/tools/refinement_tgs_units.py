@@ -2,7 +2,7 @@
 
 The original shell loops, candidate selection and integration still execute.
 Only sealed command streams are replayed; native done tags are never restored.
-CGAT_TGS_PARALLEL_PARTS is off by default (1 = serial; auto = two workers).
+CGAT_TGS_PARALLEL_PARTS defaults to auto (4 workers for t>=16, 2 for t<16; 0/1/off/false = serial).
 Only the version-qualified asm20 / -f 0.005 PAF recipe is split; notably not
 ava-ont, SAM, split-prefix, compressed/FASTQ targets or prebuilt indexes.
 Standalone concurrency is bounded by available memory; brokered runs use leases.
@@ -30,7 +30,7 @@ import uuid
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
-    from runtime_verification import strict_verify, paf_edges
+    from runtime_verification import strict_verify, paf_edges, fast_digest
     from workspace_layout import automatic_dir, native_request_root
     from refinement_native_units import owned, file_fact, seal, checked_json, helper_hashes, RECEIPT, REQUEST, SUMMARY, SCHEMA, validate_paf
     from refinement_tools import fingerprint
@@ -38,7 +38,7 @@ try:
     from refinement_path import PathError
     from workspace_migration import sync_directories
 except ModuleNotFoundError:
-    from .runtime_verification import strict_verify, paf_edges
+    from .runtime_verification import strict_verify, paf_edges, fast_digest
     from .workspace_layout import automatic_dir, native_request_root
     from .refinement_native_units import owned, file_fact, seal, checked_json, helper_hashes, RECEIPT, REQUEST, SUMMARY, SCHEMA, validate_paf
     from .refinement_tools import fingerprint
@@ -154,11 +154,81 @@ def index_limit(argv):
     return None
 
 
+def _fasta_parts_from_fai(path, limit, expected):
+    """Exact minimap2 v2.31 target-part boundaries from a sibling single-line .fai."""
+    fai = Path(str(path) + ".fai")
+    if strict_verify() or fai.is_symlink() or not fai.is_file():
+        return None
+    st = path.stat()
+    if expected != {"sha256": fast_digest(path), "bytes": st.st_size} or st.st_size <= 0:
+        return None
+    parts = []
+    start = bases = records = mini = prev_end = 0
+    cap = min(limit, INDEX_MINI_BATCH)
+    tag_prefix = f"stat-part-v1:{st.st_size}:{st.st_mtime_ns}:"
+    with fai.open("rb") as index:
+        for raw in index:
+            fields = raw.rstrip(b"\n").split(b"\t")
+            if len(fields) != 5:
+                return None
+            name_b = fields[0]
+            try:
+                length = int(fields[1])
+                seq_offset = int(fields[2])
+                linebases = int(fields[3])
+                linewidth = int(fields[4])
+            except ValueError:
+                return None
+            if not (0 < length < 2**31) or linebases != length or linewidth != length + 1:
+                return None
+            if seq_offset < prev_end + len(name_b) + 2:
+                return None
+            rec_end = seq_offset + length + 1
+            if rec_end > st.st_size:
+                if seq_offset + length == st.st_size:
+                    rec_end = st.st_size
+                else:
+                    return None
+            records += 1
+            mini += length
+            bases += length
+            prev_end = rec_end
+            if mini >= cap:
+                mini = 0
+                if bases > limit:
+                    part_bytes = prev_end - start
+                    parts.append(dict(
+                        offset=start, bytes=part_bytes, bases=bases, records=records,
+                        target_sha256=hashlib.sha256(f"{tag_prefix}{start}:{part_bytes}".encode()).hexdigest(),
+                    ))
+                    start, bases, records = prev_end, 0, 0
+    if prev_end != st.st_size:
+        return None
+    if records:
+        part_bytes = prev_end - start
+        parts.append(dict(
+            offset=start, bytes=part_bytes, bases=bases, records=records,
+            target_sha256=hashlib.sha256(f"{tag_prefix}{start}:{part_bytes}".encode()).hexdigest(),
+        ))
+    if not parts:
+        return None
+    with path.open("rb") as src:
+        for part in parts:
+            src.seek(part["offset"])
+            hdr = src.readline(CHUNK)
+            if not hdr.endswith(b"\n") or hdr.endswith(b"\r\n") or not re.fullmatch(rb">[!-~][ -~]*\n", hdr):
+                return None
+    return parts
+
+
 def fasta_parts(path, limit, expected):
     """Index raw byte spans, not rewritten records. v2.31 index.c + bseq.c:
     finish mini-batch at >=, then (only there) finish index at strictly >.
     Reject FASTQ/gzip/MMI, unusual text and oversized headers rather than guess.
     """
+    fast = _fasta_parts_from_fai(path, limit, expected)
+    if fast is not None:
+        return fast
     parts, total_hash, part_hash = [], hashlib.sha256(), hashlib.sha256()
     start = offset = bases = records = mini = record_len = 0
     cap = min(limit, INDEX_MINI_BATCH)
@@ -195,7 +265,8 @@ def fasta_parts(path, limit, expected):
             part_hash.update(line)
             total_hash.update(line)
             offset += len(line)
-    if expected != {"sha256": total_hash.hexdigest(), "bytes": offset}:
+    valid_shas = {total_hash.hexdigest()} if strict_verify() else {total_hash.hexdigest(), fast_digest(path)}
+    if expected.get("bytes") != offset or expected.get("sha256") not in valid_shas:
         raise PathError("TGS parallel input differs from its sealed snapshot")
     return parts
 
@@ -305,10 +376,22 @@ def path_links(path):
 def scratch_budget(parent, size):
     """Separate filesystem reservation; never depend on a finished CPU lease.
 
-    posix_fallocate charges the actual filesystem/quota before any shard is
-    staged. Keep this conservative additional reserve through worker drain,
-    private merge and evidence publication. ENOSPC after admission is fatal.
+    Under CGAT_STRICT_VERIFY=1, posix_fallocate reserves the full size upfront.
+    In normal mode, check disk_usage and probe writability without triggering
+    multi-GB glibc zero-fill emulation on parallel/network filesystems (GPFS/Lustre/NFS).
     """
+    if not strict_verify():
+        if shutil.disk_usage(parent).free < size:
+            raise SerialOnly
+        with tempfile.TemporaryFile(dir=parent) as reserve:
+            try:
+                os.posix_fallocate(reserve.fileno(), 0, min(max(1, size), 4096))
+            except OSError as exc:
+                if exc.errno in (errno.ENOSPC, errno.EDQUOT, errno.EOPNOTSUPP):
+                    raise SerialOnly from exc
+                raise
+            yield
+        return
     with tempfile.TemporaryFile(dir=parent) as reserve:
         try:
             os.posix_fallocate(reserve.fileno(), 0, size)
@@ -383,13 +466,13 @@ def run_parts(real, argv, binding, scratch, merged, workers, limit, runner, *, l
     cpus = int(option(argv, "-t"))
     if runner is None:
         cpus = min(cpus, len(os.sched_getaffinity(0)))
-        per_worker = (2 << 30) + 24 * max(p["bases"] for p in parts) + 12 * inputs["1"]["bytes"]
+        per_worker = (2 << 30) + 24 * max(p["bases"] for p in parts) + 6 * inputs["1"]["bytes"]
         workers = min(workers, max(0, standalone_available_bytes() - (1 << 30)) // per_worker)
         if workers < 1:
             raise SerialOnly
     threads = max(1, min(4, cpus // workers))
     qbytes = inputs["1"]["bytes"]
-    paf_budget = max(CHUNK, 4*qbytes)
+    paf_budget = max(CHUNK, min(4*qbytes, 512 << 20))
     scratch_bytes = qbytes + workers*(max(p["bytes"] for p in parts) + paf_budget)
     merge_bytes = len(parts)*paf_budget
     with ExitStack() as stack:
@@ -412,7 +495,7 @@ def run_parts(real, argv, binding, scratch, merged, workers, limit, runner, *, l
                             rc = subprocess.run(cmd, stdout=out, stderr=err).returncode
                         else:
                             req = dict(attempt=scratch.name + f":{i}", stage="tgs.minimap2.part", min_cpu=threads,
-                                       desired_cpu=threads, peak_bytes=(2 << 30) + 24*part["bases"] + 12*qbytes,
+                                       desired_cpu=threads, peak_bytes=(2 << 30) + 24*part["bases"] + 6*qbytes,
                                        scratch_bytes=0, io_class="cpu_mem", retry_class="non_evictable")
                             rc = runner(cmd, req, out, err)
                         if rc:
@@ -493,8 +576,9 @@ def standalone_available_bytes(proc=Path("/proc"), env=None):
         donau = job_headroom.resources._donau_job_id(proc)
         batch |= donau is not None or any(Path(member).is_relative_to("/batch") for _, member in members)
         metered = False
+        scheduler_room, scheduler_source, scheduler_cap = None, "unavailable", None
         if env.get("GPM_JOB_MEMORY_PROBE") or env.get("CCS_JOB_ID") or donau:
-            scheduler_room, _, scheduler_cap = job_headroom.scheduler_headroom(include_limit=True)
+            scheduler_room, scheduler_source, scheduler_cap = job_headroom.scheduler_headroom(include_limit=True)
             if scheduler_cap is not None:
                 cap = scheduler_cap if cap is None else min(cap, scheduler_cap)
             if scheduler_room is not None:
@@ -517,16 +601,31 @@ def standalone_available_bytes(proc=Path("/proc"), env=None):
                 batch |= visible_job is not None or physical.is_relative_to("/batch")
                 owner = (mount / visible_job.relative_to(root)
                          if visible_job is not None and visible_job.is_relative_to(root) else None)
-                rows = scope.hierarchy(mount, leaf, v2, owner=owner if cap is not None else None,
-                                       require_readable_limits=True)
+                try:
+                    rows = scope.hierarchy(mount, leaf, v2, owner=owner if cap is not None else None,
+                                           require_readable_limits=True)
+                except (FileNotFoundError, PermissionError):
+                    if scheduler_cap is not None:
+                        continue
+                    return 0
                 for directory, maximum, used, left in rows:
                     if used is None:
+                        if scheduler_cap is not None:
+                            continue
                         return 0
                     bounds.append(left)  # every visible hard limit can restrict admission
                     if directory == owner:
                         if cap is not None:
                             bounds.append(max(0, cap - used))
                         metered |= cap is not None or maximum < scope.UNLIMITED
+        if not metered and (scheduler_cap is not None or (cap is not None and not mapped)):
+            sample = job_headroom.fast_job_sample(
+                (scheduler_room, scheduler_source, scheduler_cap), proc=proc, env=env
+            )
+            if type(sample) is job_headroom.FastSample or isinstance(sample, job_headroom.JobProcSample):
+                bounds.append(sample.bound)
+                bounds.append(sample.host)
+                metered = True
         if (batch or cap is not None or not mapped) and not metered:
             return 0
         if cap is not None:
@@ -627,7 +726,7 @@ class TgsUnits:
             if list(identity) != saved["identity"]:
                 raise PathError("TGS live outer input snapshot changed")
             return path,{"sha256":saved["sha256"],"bytes":identity[2]},identity
-        fact,identity = file_fact(path)
+        fact,identity = file_fact(path, fast=True)
         return path,fact,identity
 
     def find(self, key, binding, plain):
@@ -731,7 +830,7 @@ class TgsUnits:
         check_inputs()
         if not plain and kind == "minimap2":
             for i, path in enumerate(argv[-count:]):
-                if file_fact(path)[0] != facts[str(i)]:
+                if file_fact(path, fast=True)[0] != facts[str(i)]:
                     raise PathError("TGS serial alias differs from sealed input")
         if cached is None:
             process = subprocess.run([str(real),*argv])

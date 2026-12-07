@@ -128,6 +128,42 @@ class JobMemoryTests(unittest.TestCase):
             (proc/'self/cgroup').write_text('0::/worker\n')
             self.assertEqual(tgs.standalone_available_bytes(proc, {}), 0)
 
+    def test_job_proc_sample_fallback_for_scheduler_without_cgroup_memory(self):
+        gib = 1 << 30
+        from lgz_core.job_headroom import JobProcSample, ProcSample
+        # 1) Verified scheduler allocation whose telemetry has memReal=0 (room=None, cap=160GiB)
+        #    and unreadable memory cgroup -> falls back to JobProcSample.
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, mount, leaf, limit, usage, unlimited = self.hierarchy(tmp, False, '/batch/container_42_rg0_0')
+            (mount/limit).write_text(unlimited)
+            (leaf/limit).write_text(unlimited)
+            sample = JobProcSample(time.monotonic(), 160*gib, 140*gib, 140*gib, 200*gib, 0, '/batch/container_42_rg0_0')
+            with patch('lgz_core.job_headroom.scheduler_headroom', return_value=(None, 'donau', 160*gib)), \
+                 patch('lgz_core.job_headroom.fast_job_sample', return_value=sample), \
+                 patch('lgz_core.q0_regional_execution._donau_job_id', return_value='42'):
+                self.assertEqual(tgs.standalone_available_bytes(proc, {'CCS_JOB_ID': '42'}), 64*gib)
+                # Host MemAvailable in fixture is 64 GiB; verify bound is capped by both sample and host.
+            (proc/'meminfo').write_text('MemTotal: 268435456 kB\nMemAvailable: 209715200 kB\n')
+            with patch('lgz_core.job_headroom.scheduler_headroom', return_value=(None, 'donau', 160*gib)), \
+                 patch('lgz_core.job_headroom.fast_job_sample', return_value=sample), \
+                 patch('lgz_core.q0_regional_execution._donau_job_id', return_value='42'):
+                self.assertEqual(tgs.standalone_available_bytes(proc, {'CCS_JOB_ID': '42'}), 140*gib)
+        # 2) Scheduler/explicit cap on a host without mounted memory cgroup (not mapped):
+        #    JobProcSample is accepted; unisolated ProcSample is rejected.
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp)/'proc'
+            (proc/'self').mkdir(parents=True)
+            (proc/'meminfo').write_text('MemTotal: 268435456 kB\nMemAvailable: 209715200 kB\n')
+            (proc/'self/cgroup').write_text('0::/slurm/uid_500/job_42\n')
+            (proc/'self/mountinfo').write_text('')
+            job_sample = JobProcSample(time.monotonic(), 64*gib, 50*gib, 50*gib, 200*gib, 0, '/slurm/uid_500/job_42')
+            bare_sample = ProcSample(time.monotonic(), 64*gib, 50*gib, 50*gib, 200*gib, 0, '/slurm/uid_500/job_42')
+            env = {'SLURM_JOB_ID': '42', 'SLURM_MEM_PER_NODE': '65536'}
+            with patch('lgz_core.job_headroom.fast_job_sample', return_value=job_sample):
+                self.assertEqual(tgs.standalone_available_bytes(proc, env), 50*gib)
+            with patch('lgz_core.job_headroom.fast_job_sample', return_value=bare_sample):
+                self.assertEqual(tgs.standalone_available_bytes(proc, env), 0)
+
 
 class ParallelTests(unittest.TestCase):
     def setUp(self):
@@ -266,6 +302,46 @@ class ParallelTests(unittest.TestCase):
         # Lengths 3+3 reach equality. 2+2 must finish the NEXT mini-batch,
         # not split after the first 2 when the outer counter first exceeds 6.
         self.assertEqual([(r["bases"], r["records"]) for r in parts], [(10, 4), (3, 1)])
+
+    def test_fai_accelerated_fasta_parts_parity_and_strict_bypass(self):
+        records = [(f"r{i}", "A" * n) for i, n in enumerate((3, 3, 2, 2, 3))]
+        fasta(self.target, records)
+        # Build matching single-line .fai identical to refinement_reads.py
+        fai = Path(str(self.target) + ".fai")
+        lines, offset = [], 0
+        for name, seq in records:
+            header = f">{name}\n"
+            offset += len(header)
+            lines.append(f"{name}\t{len(seq)}\t{offset}\t{len(seq)}\t{len(seq) + 1}\n")
+            offset += len(seq) + 1
+        fai.write_text("".join(lines))
+        fact = tgs.file_fact(self.target, fast=True)[0]
+        with patch.object(tgs, "INDEX_MINI_BATCH", 3):
+            fast_parts = tgs.fasta_parts(self.target, 6, fact)
+            with verify_env.dict(os.environ, CGAT_STRICT_VERIFY="1"):
+                strict_parts = tgs.fasta_parts(self.target, 6, tgs.file_fact(self.target)[0])
+        self.assertEqual(
+            [(r["offset"], r["bytes"], r["bases"], r["records"]) for r in fast_parts],
+            [(r["offset"], r["bytes"], r["bases"], r["records"]) for r in strict_parts],
+        )
+        # Verify >=1 MiB reads use fast_digest + .fai without invoking sha256_file
+        big = self.root / "big_reads.fa"
+        big_fai = Path(str(big) + ".fai")
+        seq = "ACGT" * 70000  # 280 KB per record * 5 = 1.4 MB
+        off = 0
+        with big.open("w") as out, big_fai.open("w") as idx:
+            for i in range(5):
+                hdr = f">read_{i}\n"
+                out.write(hdr)
+                off += len(hdr)
+                out.write(seq + "\n")
+                idx.write(f"read_{i}\t{len(seq)}\t{off}\t{len(seq)}\t{len(seq) + 1}\n")
+                off += len(seq) + 1
+        with patch("run_orchestration.sha256_file", side_effect=AssertionError("unexpected full SHA-256 on >=1 MiB reads")):
+            big_fact = tgs.file_fact(big, fast=True)[0]
+            with patch.object(tgs, "INDEX_MINI_BATCH", 280000):
+                big_parts = tgs.fasta_parts(big, 500000, big_fact)
+        self.assertEqual([p["records"] for p in big_parts], [2, 2, 1])
 
     def test_broker_supervised_native_parts(self):
         self.qualified()

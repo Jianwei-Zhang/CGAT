@@ -18,6 +18,7 @@ import tempfile
 try:
     from workspace_layout import WorkspaceLayout, TOOL_DIRECTORIES, workspace_join, relative_path
     from run_orchestration import sha256_file as digest
+    from runtime_verification import fast_digest, strict_verify
     from refinement_tools import fingerprint
     from refinement_reports import safe_file, read_bound
     from refinement_path import write_assembly, segment_blocks, inspect_baseline
@@ -28,6 +29,7 @@ try:
 except ModuleNotFoundError:
     from .workspace_layout import WorkspaceLayout, TOOL_DIRECTORIES, workspace_join, relative_path
     from .run_orchestration import sha256_file as digest
+    from .runtime_verification import fast_digest, strict_verify
     from .refinement_tools import fingerprint
     from .refinement_reports import safe_file, read_bound
     from .refinement_path import write_assembly, segment_blocks, inspect_baseline
@@ -165,8 +167,11 @@ def _load_catalog(root, result, private):
         if digest(safe_file(root, relative)) != sha:
             raise BundleError("native refinement evidence changed before delivery")
     for row in provenance["execution"].get("recipe", {}).get("reads", []):
-        if not row.get("not_consumed") and digest(Path(row["path"])) != row["sha256"]:
-            raise BundleError("consumed refinement reads changed before delivery")
+        if not row.get("not_consumed"):
+            read_path = Path(row["path"])
+            matched = (digest(read_path) == row["sha256"]) if strict_verify() else (fast_digest(read_path) == row["sha256"] or digest(read_path) == row["sha256"])
+            if not matched:
+                raise BundleError("consumed refinement reads changed before delivery")
     _, rows = read_table(final_dir / "sources.tsv")
     catalog = FastaCatalog(root, private / "source-indexes")
     for row in rows:

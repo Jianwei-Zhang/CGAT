@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 
 try:
     from refinement_reads import shared_cache
+    from runtime_verification import fast_digest
     from workspace_layout import automatic_dir, WorkspaceLayout, TOOL_DIRECTORIES, workspace_join
     from post_lgz_degap import IndexedFasta, atomic_json, digest, stat_key
     from refinement_tools import load_lock, validate_runtime, fingerprint, source_location, ToolError, verify_directory_links
@@ -31,6 +32,7 @@ try:
     from refinement_native_checkpoint import execute as execute_native, quartet_empty_outcome
 except ModuleNotFoundError:
     from .refinement_reads import shared_cache
+    from .runtime_verification import fast_digest
     from .workspace_layout import automatic_dir, WorkspaceLayout, TOOL_DIRECTORIES, workspace_join
     from .post_lgz_degap import IndexedFasta, atomic_json, digest, stat_key
     from .refinement_tools import load_lock, validate_runtime, fingerprint, source_location, ToolError, verify_directory_links
@@ -163,7 +165,7 @@ def _stage(root, tool, groups, threads, run_id):
                 reads_manifest.append({"technology": technology, "path": str(path), "not_consumed": True, "reason": skip})
                 continue
             before = stat_key(path)
-            sha = digest(path)
+            sha = fast_digest(path)
             if stat_key(path) != before:
                 raise PathError("reads changed while fingerprinting")
             identities[path] = before
@@ -221,7 +223,7 @@ def _stage(root, tool, groups, threads, run_id):
             parent = Path(conversion["fasta"]).parent
             for relative in (*conversion["outputs"], "conversion.json"):
                 file = parent / relative
-                input_hashes[str(file)] = digest(file)
+                input_hashes[str(file)] = fast_digest(file)
         files = [path for values in prepared["prepared"].values() for path in values]
         quartet_sources = {}
         if tool == 'quartet':
@@ -230,7 +232,7 @@ def _stage(root, tool, groups, threads, run_id):
                     quartet_sources[file] = conversion['fasta']
                     if file != conversion['fasta']:
                         identities[Path(file)] = stat_key(Path(file))
-                        input_hashes[file] = digest(Path(file))
+                        input_hashes[file] = fast_digest(Path(file))
         completion = execute_native(root, invocation, recipe, paths, invocation_record, identities, verify_inputs,
                                     chromosomes=set(original_to_native.values()), parameters=lock["tools"][tool]["parameters"],
                                     input_hashes=input_hashes, prepared_files=files, driver_factory=materialize_native_driver)

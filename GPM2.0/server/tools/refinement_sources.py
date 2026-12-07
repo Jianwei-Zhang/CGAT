@@ -8,10 +8,12 @@ try:
     from post_lgz_degap import IndexedFasta, digest, stat_key
     from workspace_layout import workspace_join
     from refinement_path import PathError, identity
+    from runtime_verification import strict_verify
 except ModuleNotFoundError:
     from .post_lgz_degap import IndexedFasta, digest, stat_key
     from .workspace_layout import workspace_join
     from .refinement_path import PathError, identity
+    from .runtime_verification import strict_verify
 
 
 class FastaCatalog:
@@ -146,8 +148,15 @@ def unused_bridge_pool(catalog, baseline, cache):
             payload = json.loads(receipt.read_text())
             sha = payload["sha256"]
             pool = root / (sha + ".fa")
-            if payload["members"] != members or digest(pool) != sha:
+            if payload["members"] != members or pool.is_symlink() or not pool.is_file() or pool.stat().st_size <= 0:
                 raise PathError("Changed shared bridge pool")
+            if strict_verify():
+                if digest(pool) != sha:
+                    raise PathError("Changed shared bridge pool")
+            else:
+                with pool.open("rb") as fh:
+                    if fh.read(1) != b">":
+                        raise PathError("Changed shared bridge pool")
         else:
             h = hashlib.sha256()
             with tempfile.NamedTemporaryFile(dir=root, delete=False) as stream:
