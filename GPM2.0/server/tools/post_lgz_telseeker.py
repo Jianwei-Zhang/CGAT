@@ -172,6 +172,7 @@ def evaluate_locked(run, out, scratch, reads, *, threads=8, work=None, remove=1)
     elif not motif:
         status = 'ambiguous_motif' if counts else 'no_canonical_hits'
     else:
+        worker_limit("TELSEEKER", threads, work)  # fail before conversion if no owned grant
         before = after = scan_ends(genome, ends, rules)
         for path in (run, genome, ENGINE, scratch, out):
             native_safe_path(path)

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import csv
+import fcntl
+import tempfile
 import json
 import os
 from pathlib import Path
@@ -119,7 +121,7 @@ def run(root, lock, request, *, max_parallel_tools=None):
     budget = min(budget, cpu)
     try:
         batch_result = execute_batch(root, request["groups"], budget, tools=request["tools"],
-                                     max_parallel_tools=max_parallel_tools)
+                                     max_parallel_tools=max_parallel_tools, defer_outcomes=True)
         batch_result = publish_batch(root, lock, batch_result)
     except (Exception, KeyboardInterrupt) as error:
         if layout.result_prefix:
@@ -217,6 +219,18 @@ def run_child_group(command, *, environment, cwd=None, output=None, rusage_out=N
     SIGTERM reaches native grandchildren too; a stubborn tool is killed before
     the caller may release the workspace lock.
     """
+    with tempfile.TemporaryDirectory(prefix="cgat-drain-") as directory:
+        token = Path(directory, "guards")
+        token.touch(mode=0o600)
+        with token.open("rb") as barrier:
+            try:
+                return _run_group(command, {**environment, "CGAT_REFINE_DRAIN_DIR": directory}, cwd, output, rusage_out)
+            finally:
+                Path(directory, "stop").touch()
+                fcntl.flock(barrier, fcntl.LOCK_EX)
+
+
+def _run_group(command, environment, cwd, output, rusage_out):
     child = None
     received = None
     deadline = None
@@ -226,6 +240,7 @@ def run_child_group(command, *, environment, cwd=None, output=None, rusage_out=N
         nonlocal received, deadline
         if received is None:
             received = number
+            Path(environment["CGAT_REFINE_DRAIN_DIR"], "stop").touch()
             deadline = time.monotonic() + 5
         if child is not None:
             try:

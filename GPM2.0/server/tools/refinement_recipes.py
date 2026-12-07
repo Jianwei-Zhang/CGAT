@@ -123,18 +123,19 @@ def _count_baseline_gaps(baseline: Path, limit: int) -> int | None:
     return gaps
 
 
-def broker_control(env, op):
-    # Status/cancel are wire operations; do not take a second, outer native lease.
-    if not env.get("CGAT_RESOURCE_TOKEN") or not env.get("CGAT_RESOURCE_SCOPE"):
+def broker_control(env, op, **fields):
+    # Only the attempt guardian owns a reservation; control calls never reserve twice.
+    if (not os.path.isabs(env.get("CGAT_RESOURCE_BROKER", "")) or not env.get("CGAT_RESOURCE_TOKEN")
+            or not env.get("CGAT_RESOURCE_SCOPE")):
         raise ToolError("incomplete resource broker environment")
-    message = dict(op=op, token=env["CGAT_RESOURCE_TOKEN"], scope=env["CGAT_RESOURCE_SCOPE"])
+    message = dict(op=op, token=env["CGAT_RESOURCE_TOKEN"], scope=env["CGAT_RESOURCE_SCOPE"], **fields)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(1)
         sock.connect(env["CGAT_RESOURCE_BROKER"])
         sock.sendall(json.dumps(message).encode() + b"\n")
         with sock.makefile("rb") as reply:
             result = json.loads(reply.readline(16384))
-    if not isinstance(result, dict) or result.get("status") != "ok":
+    if not isinstance(result, dict) or result.get("status") not in (("grant", "queued") if op == "request" else ("ok",)):
         raise ToolError("resource broker refused " + op)
     return result
 
@@ -145,14 +146,14 @@ def worker_limit(name, threads, requested=None):
         raise ToolError('invalid worker limit for ' + name)
     if cap is not None:
         requested = min(int(cap), requested) if requested is not None else int(cap)
-    if os.environ.get("CGAT_RESOURCE_BROKER"):
-        status = broker_control(os.environ, "status")
-        # A worker count is an upper bound, not a native memory lease. Downshift
-        # when the ledger signals pressure; never silently ignore a dead broker.
-        available = min(threads, status["total_cpu"])
-        if status["draining"]:
-            available = min(available, 4)
-        return min(available, requested) if requested is not None else available
+    if "CGAT_RESOURCE_BROKER" in os.environ:
+        broker_control(os.environ, "status")
+        raise ToolError("broker-configured native work requires an attempt lease")
+    if os.environ.get("CGAT_REFINE_GRANTED_CPU"):
+        granted = int(os.environ["CGAT_REFINE_GRANTED_CPU"])
+        if not 0 < threads <= granted:
+            raise ToolError("requested threads exceed attempt lease")
+        return min(threads, requested) if requested is not None else threads
     return 4 if requested is None else requested
 
 
@@ -164,9 +165,10 @@ def degap_worker_budget(
     min_threads_per_worker: int = 8,
 ) -> tuple[int, int]:
     """Split DEGAP thread budget across parallel gap workers without oversubscribing."""
+    limit = worker_limit("DEGAP", threads, max_workers)
     if threads < min_threads_per_worker * 2:
         return 1, threads
-    cap = min(worker_limit("DEGAP", threads, max_workers), threads // min_threads_per_worker)
+    cap = min(limit, threads // min_threads_per_worker)
     if cap <= 1:
         return 1, threads
     gap_count = _count_baseline_gaps(baseline, cap)
@@ -179,6 +181,8 @@ def degap_worker_budget(
 def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir: Path, threads: int,
                     *, prefix: Path | None = None, runtime: dict | None = None, lock=None, jobs_dir: Path | None = None,
                     shared_degap=None, bridge_pool=None, project_root: Path | None = None, degap_parameters: dict | None = None, tool_parameters: dict | None = None) -> Invocation:
+    if "CGAT_RESOURCE_BROKER" in os.environ:
+        raise ToolError("native invocation requires the attempt lease owner")
     prefix = Path(prefix or sys.prefix).resolve()
     lock = lock or load_lock()
     runtime = runtime or validate_runtime(prefix, lock, tool=tool)
@@ -378,6 +382,8 @@ def prepare_native_reads(tool: str, groups: dict, cache_root: Path, *, shared_de
         from refinement_reads import prepare_fasta, prepare_degap_parts
     except ModuleNotFoundError:
         from .refinement_reads import prepare_fasta, prepare_degap_parts
+    if "CGAT_RESOURCE_BROKER" in os.environ:
+        raise ToolError("read conversion requires the attempt lease owner")
     selection = select_reads(tool, groups)
     if tool == "degap" and not shared_degap:
         return {"original_selection": selection, "prepared": selection["selected"], "conversions": {}}

@@ -7,8 +7,12 @@ commit successful branches even when another native tool fails.
 """
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import csv
+import ctypes
+import fcntl
+import math
+import select
 import hashlib
 import io
 import json
@@ -23,8 +27,9 @@ import sys
 import uuid
 
 try:
+    from workspace_migration import durable_json as atomic_json
     from workspace_layout import automatic_dir, WorkspaceLayout, TOOL_DIRECTORIES, workspace_join
-    from post_lgz_degap import atomic_json, digest
+    from post_lgz_degap import digest
     from refinement_tools import ToolError, fingerprint
     from refinement_recipes import select_tools, select_reads, broker_control
     from refinement_native import stage_refinement
@@ -36,8 +41,9 @@ try:
     from refinement_source_marks import annotation_inputs
     from degap_manual_catalog import content_digest
 except ModuleNotFoundError:
+    from .workspace_migration import durable_json as atomic_json
     from .workspace_layout import automatic_dir, WorkspaceLayout, TOOL_DIRECTORIES, workspace_join
-    from .post_lgz_degap import atomic_json, digest
+    from .post_lgz_degap import digest
     from .refinement_tools import ToolError, fingerprint
     from .refinement_recipes import select_tools, select_reads, broker_control
     from .refinement_native import stage_refinement
@@ -91,21 +97,36 @@ def check_seal(seal):
             raise ToolError(f"shared refinement input changed: {path}")
 
 
-def read_bindings(recipe):
-    rows = recipe.get("reads", [])
-    if not isinstance(rows, list):
-        raise ToolError("refinement recipe has an invalid reads binding")
-    result = {}
-    for row in rows:
-        if row.get("not_consumed"):
-            continue
-        path, sha = row.get("path"), row.get("sha256")
-        if not isinstance(path, str) or not Path(path).is_absolute() or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
-            raise ToolError("refinement recipe lacks a content-bound reads identity")
-        if path in result and result[path] != sha:
-            raise ToolError("refinement recipe has contradictory reads identities")
-        result[path] = sha
-    return result
+def freeze_reads(groups, selected):
+    aliases = {str(Path(p).absolute()): str(Path(p).resolve()) for paths in groups.values() for p in paths}
+    frozen = {kind: [aliases[str(Path(p).absolute())] for p in groups[kind]] for kind in ("hifi", "ont")}
+    hashes, manifests = {}, {}
+    for tool in selected:
+        rows = []
+        for kind, paths in select_reads(tool, frozen)["selected"].items():
+            for path in paths:
+                if path not in hashes:
+                    hashes[path] = content_digest(Path(path))
+                rows.append(dict(technology=kind, path=path, sha256=hashes[path]))
+        manifests[tool] = rows
+    return frozen, hashes, aliases, manifests
+
+
+def check_aliases(aliases):
+    for alias, target in aliases.items():
+        if str(Path(alias).resolve()) != target:
+            raise InputChanged(f"requested reads alias changed: {alias}")
+
+
+def attest_reads(expected, recipe, *, skipped=False):
+    rows = recipe.get("reads") if isinstance(recipe, dict) else None
+    if not isinstance(rows, list) or len(rows) != len(expected):
+        raise InputChanged("consumed reads inventory differs from frozen request")
+    for actual, want in zip(rows, expected):
+        if (not isinstance(actual, dict) or any(actual.get(k) != want[k] for k in ("technology", "path"))
+                or (not skipped and actual.get("not_consumed"))
+                or (not actual.get("not_consumed") and actual.get("sha256") != want["sha256"])):
+            raise InputChanged("ordered reads binding differs from frozen request")
 
 
 def parallel_width(threads, count, explicit):
@@ -127,10 +148,12 @@ def _cancel_scope(env):
 
 
 def _broker_overlay(stack, threads):
-    if os.environ.get("CGAT_RESOURCE_BROKER"):
-        if not os.environ.get("CGAT_RESOURCE_TOKEN"):
+    if "CGAT_RESOURCE_BROKER" in os.environ:
+        if not os.path.isabs(os.environ["CGAT_RESOURCE_BROKER"]) or not os.environ.get("CGAT_RESOURCE_TOKEN"):
             raise ToolError("configured resource broker lacks capability")
         return lambda scope: {"CGAT_RESOURCE_SCOPE": scope}
+    if not os.environ.get("CGAT_REFINE_ATTEMPT_PEAK_BYTES"):
+        return lambda scope: {}  # no qualified whole-tool memory envelope
     try:
         from dynamic_resources import ResourceLedger
         from resource_broker import ResourceBroker
@@ -139,6 +162,21 @@ def _broker_overlay(stack, threads):
     directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="cgat-broker-"))
     broker = stack.enter_context(ResourceBroker(ResourceLedger(threads), runtime_dir=Path(directory)))
     return broker.env_overlay
+
+
+@contextmanager
+def bounded_affinity(threads):
+    """Serial callers keep native settings; pipeline helpers inherit the same CPU cap."""
+    original = os.sched_getaffinity(0)
+    allowed = set(sorted(original)[:threads])
+    if allowed == original:
+        yield
+    else:
+        os.sched_setaffinity(0, allowed)
+        try:
+            yield
+        finally:
+            os.sched_setaffinity(0, original)
 
 
 def _worker_command():
@@ -155,58 +193,201 @@ def _worker(task):
     raise ToolError("unknown native worker family")
 
 
-def _kill_group(child, sig):
+def _timeout(name, default):
+    seconds = float(os.environ.get(name, default))
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ToolError(f"invalid {name}")
+    return seconds
+
+
+def _drain_children():
+    # Private Linux subreaper. Killing and reaping *direct* children repeatedly
+    # captures double forks and detached sessions too. Unreaped PIDs cannot recycle.
+    while True:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if pid:
+            continue
+        for pid in Path(f"/proc/self/task/{os.getpid()}/children").read_text().split():
+            try:
+                os.kill(int(pid), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        time.sleep(.01)
+
+
+def _attempt_guard(command):
+    # An exec'd process, never a fork of the lock owner or telemetry client.
+    if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0):  # PR_SET_CHILD_SUBREAPER
+        raise ToolError("cannot supervise native descendants")
+    if os.read(0, 1) != b"1":
+        raise ToolError("attempt not admitted by coordinator")
+    task = json.loads(Path("request.json").read_text())
+    env = dict(os.environ)
+    owner = env.get("CGAT_REFINE_DRAIN_DIR")
+    stop = Path(owner, "stop") if owner else None
+    deadline = (time.monotonic() + _timeout("CGAT_REFINE_ATTEMPT_TIMEOUT", 0)
+                if "CGAT_REFINE_ATTEMPT_TIMEOUT" in env else math.inf)
+    lifelines = [0]
+    if "CGAT_REFINE_SIGNAL_FD" in env:
+        lifelines.append(int(env["CGAT_REFINE_SIGNAL_FD"]))
+    def check():
+        if select.select(lifelines, [], [], 0)[0] or (stop and stop.exists()):
+            raise ToolError("attempt cancelled by coordinator")
+        if time.monotonic() >= deadline:
+            raise TimeoutError("native attempt deadline expired")
+    broker = bool(env.get("CGAT_RESOURCE_BROKER"))
+    lease = None
+    ok = False
     try:
-        os.killpg(child.pid, sig)
-    except ProcessLookupError:
-        pass
+        check()
+        cpu = len(task["cpus"])
+        os.sched_setaffinity(0, task["cpus"])
+        native_env = dict(env)
+        native_env.pop("CGAT_REFINE_SIGNAL_FD", None)
+        native_env.pop("CGAT_REFINE_DRAIN_DIR", None)
+        if broker:
+            # Opaque attempt owns ONE fixed grant; descendants inherit affinity,
+            # not the broker capability. Inner TGS/DEGAP leases must not nest.
+            peak = int(env.get("CGAT_REFINE_ATTEMPT_PEAK_BYTES", "0"))
+            if peak <= 0:
+                raise ToolError("configured broker requires CGAT_REFINE_ATTEMPT_PEAK_BYTES")
+            until = time.monotonic() + _timeout("CGAT_REFINE_ADMISSION_TIMEOUT", 30)
+            while True:
+                check()
+                grant = broker_control(env, "request", attempt=task["attempt"], stage="native", min_cpu=cpu,
+                                       desired_cpu=cpu, peak_bytes=peak, wait_seconds=0)
+                if grant["status"] == "grant":
+                    lease = grant["lease_id"]
+                    if grant["cpu"] != cpu:
+                        raise ToolError("broker grant does not cover native attempt")
+                    break
+                if time.monotonic() >= until:
+                    raise TimeoutError("resource admission deadline expired")
+                time.sleep(.1)
+            for key in ("CGAT_RESOURCE_BROKER", "CGAT_RESOURCE_SCOPE", "CGAT_RESOURCE_TOKEN"):
+                native_env.pop(key, None)
+            native_env["CGAT_REFINE_GRANTED_CPU"] = str(cpu)
+        # Pin the group before exec: even a lost 'started' acknowledgement
+        # cannot leave an unregistered native command running.
+        gate = "import os,sys;go=os.read(0,1);os.dup2(os.open(os.devnull,0),0);" \
+               "os.execv(sys.argv[1],sys.argv[1:]) if go==b'1' else sys.exit(125)"
+        child = subprocess.Popen([sys.executable, "-c", gate, *command], stdin=subprocess.PIPE,
+                                 env=native_env, start_new_session=True)
+        with child.stdin:
+            if broker:
+                ticks = Path(f"/proc/{child.pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
+                broker_control(env, "started", lease_id=lease, pid=child.pid, pgid=child.pid, start_ticks=ticks)
+                status = broker_control(env, "status", lease_id=lease)
+                if status.get("draining", True) or status.get("cancelled", True):
+                    raise ToolError("broker draining before native launch")
+            check()
+            Path("native.begin").write_text(str(time.monotonic_ns()))
+            child.stdin.write(b"1")
+        while True:
+            check()
+            if broker:
+                status = broker_control(env, "status", lease_id=lease)
+                if status.get("cancelled", True) or status.get("draining", True):
+                    raise ToolError("native lease revoked")
+            if child.poll() is not None:
+                break
+            time.sleep(.05)
+        if child.returncode:
+            raise ToolError(f"native worker exited with status {child.returncode}")
+        reply = json.loads(Path("result.json").read_text())
+        if "error" in reply:
+            raise ToolError(reply["error"])
+        result = reply["result"]
+        if task["family"] == "gap":
+            expected = WorkspaceLayout.detect(Path(task["root"])).path(
+                f".runtime/refinement/{TOOL_DIRECTORIES[task['tool']]}/{task['attempt']}/final")
+            if ((result["tool"], result["run_id"]) != (task["tool"], task["attempt"])
+                    or Path(result["staging"]) != expected or not expected.is_dir()):
+                raise ToolError("worker result belongs to another attempt")
+        if task["family"] == "tel":
+            if not (isinstance(result, list) and len(result) == 4 and isinstance(result[2], dict)
+                    and isinstance(result[3], dict)):
+                raise ToolError("invalid telomere worker result")
+            proposal = Path(result[0])
+            if (not proposal.is_file() or proposal.is_symlink() or
+                    proposal != Path(task["parent"]) and not proposal.resolve().is_relative_to(task["job"])):
+                raise ToolError("telomere result belongs to another attempt")
+        ok = True
+    finally:
+        ended = time.monotonic_ns()
+        try:
+            if broker and not ok:
+                _cancel_scope(env)
+        finally:
+            _drain_children()
+        if lease:
+            broker_control(env, "finished", lease_id=lease, exit_status="ok" if ok else "failed")
+        Path("native.end").write_text(str(ended))
 
 
-def supervise(root, tools, threads, width, prepare, finish, verify, *, family, batch, parent_variant=None):
-    """Prepare in the lock owner. Exec only misses; reap before releasing workspace ownership.
-
-    prepare returns (worker request, None) or (None, cached result). finish observes
-    actual completion order; the caller folds its saved outcomes in request order.
-    """
+def supervise(root, tools, threads, width, prepare, finish, verify, *, family, batch, parent_variant=None,
+              intervals=None):
+    """Only the parent folds results. A lifeline guard owns every native subtree."""
     parent_id = telemetry.parent_attempt() if telemetry else None
-    pending = iter(tools)
+    intervals = intervals if intervals is not None else {}
     live = {}
+    critical = False
     stopped = None
+
+    def check_stop():
+        if stopped:
+            from post_lgz_refinement import Terminated
+            raise Terminated(stopped)
 
     def stop(number, _frame):
         nonlocal stopped
-        stopped = number
+        if not stopped:
+            stopped = number
+            if not critical:
+                check_stop()
 
-    def complete(tool, phase, result=None, error=None, reused=False):
-        try:
-            verify()  # includes failures, before recording a recoverable native success
-        except (OSError, ValueError):
-            if telemetry:
-                telemetry.end(phase, "failed")
-            raise
-        if telemetry:
-            execution = (result or {}).get("provenance", {}).get("execution", {}) if family == "gap" else {}
-            telemetry.outcome(phase, dict(status="failed" if error else "staged",
-                                          native_reused=execution.get("native_reused", False),
-                                          native_origin=execution.get("native_origin"),
-                                          reused_from=result["run_id"] if reused else None),
-                              result if family == "gap" else None)
+    starts = {}
+    def bounds(tool, cwd=None):
+        unit, attempt, start = starts[tool]
+        end = time.monotonic_ns()
+        if cwd:
+            for file in ("native.begin", "native.end"):
+                if (cwd/file).exists():
+                    stamp = int((cwd/file).read_text())
+                    if not start <= stamp <= end:
+                        raise ValueError("invalid native interval")
+                    if file == "native.begin":
+                        start = stamp
+                    else:
+                        end = stamp
+        phase = (telemetry.begin(unit, batch=batch, tool_attempt=attempt, parent_variant=parent_variant,
+                                 attempt_id=attempt, parent_id=parent_id, at_ns=start) if telemetry else None)
+        intervals[tool] = [phase, end]
+
+    def complete(tool, result=None, error=None, reused=False):
+        if tool not in intervals:
+            bounds(tool)
+        verify()
         finish(tool, result, error, reused)
 
+    cpus = sorted(os.sched_getaffinity(0))[:threads]
+    width = min(width, len(cpus))
+    slots = len(cpus) // width
+    pending = iter(tools)
     with ExitStack() as stack:
         for sig in (signal.SIGINT, signal.SIGTERM):
             stack.callback(signal.signal, sig, signal.signal(sig, stop))
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="attempts-", dir=root)))
+        signal_fd = None
         overlay = None
         exhausted = False
         try:
-            while True:
-                if stopped:
-                    from post_lgz_refinement import Terminated
-                    raise Terminated(stopped)
-                if not live and exhausted:
-                    break
-                if len(live) < width and not exhausted:
+            while live or not exhausted:
+                check_stop()
+                if not exhausted and len(live) < width:
                     tool = next(pending, None)
                     if tool is None:
                         exhausted = True
@@ -214,85 +395,106 @@ def supervise(root, tools, threads, width, prepare, finish, verify, *, family, b
                     verify()
                     attempt = uuid.uuid4().hex
                     unit = family + "." + ("telseeker" if family == "tel" and tool == "degap" else tool)
-                    phase = (telemetry.begin(unit, batch=batch, tool_attempt=attempt, parent_variant=parent_variant,
-                                             attempt_id=attempt, parent_id=parent_id) if telemetry else None)
+                    starts[tool] = unit, attempt, time.monotonic_ns()
                     try:
                         task, cached = prepare(tool, attempt)
                         if task is not None:
-                            if stopped:
-                                from post_lgz_refinement import Terminated
-                                raise Terminated(stopped)
+                            verify()
                             if overlay is None:
                                 overlay = _broker_overlay(stack, threads)
+                            lane = next(i for i in range(width) if all(row[3] != i for row in live.values()))
                             cwd = tmp / attempt
                             cwd.mkdir(mode=0o700)
                             env = {**os.environ, **overlay(unit + ":" + attempt), "TMPDIR": str(cwd)}
                             env.pop("CGAT_TELEMETRY_CHANNEL", None)
-                            slots = threads // width
-                            if env.get("CGAT_RESOURCE_BROKER"):
-                                status = broker_control(env, "status")
-                                # The status pressure flag may include an as-yet unsampled
-                                # ledger. Native requests, not this liveness check, admit work.
-                                if status["total_cpu"] < width:
-                                    raise ToolError("resource broker cannot admit requested parallel width")
-                                slots = min(slots, status["total_cpu"] // width)
-                            task.update(tool=tool, attempt=attempt, threads=slots, family=family)
+                            task.update(tool=tool, attempt=attempt, threads=max(1, slots-task.get("helpers", 0)),
+                                        cpus=cpus[lane*slots:(lane+1)*slots], family=family)
                             (cwd / "request.json").write_text(json.dumps(task))
-                            child = subprocess.Popen(_worker_command(), cwd=cwd, env=env, start_new_session=True)
-                            live[tool] = child, phase, cwd, env
-                    except KeyboardInterrupt:
-                        if telemetry:
-                            telemetry.end(phase, "interrupted")
-                        raise
+                            check_stop()
+                            critical = True
+                            if (not env.get("CGAT_REFINE_DRAIN_DIR") and
+                                    os.environ.get("GPM_REPORT_UNIT_ID") in ("refinement", "telomere_refinement")):
+                                # The run-all owner signals its command group, and waits on
+                                # its stdout pipe. Guards retain stdout through drain but
+                                # survive group escalation. This in-group sentinel closes
+                                # the second lifeline even if the coordinator is stuck in C.
+                                if signal_fd is None:
+                                    signal_fd, writer = os.pipe()
+                                    stack.callback(os.close, signal_fd)
+                                    try:
+                                        sentinel = subprocess.Popen([sys.executable, "-c", "import os;os.read(0,1)"],
+                                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                            pass_fds=(writer,))
+                                    finally:
+                                        os.close(writer)
+                                    stack.callback(sentinel.wait)
+                                    stack.callback(sentinel.stdin.close)
+                                env["CGAT_REFINE_SIGNAL_FD"] = str(signal_fd)
+                            # Shared token is inherited atomically with spawn. The lock owner
+                            # obtains EX only after every independent guard finishes its drain.
+                            with ExitStack() as launch:
+                                fds = () if signal_fd is None else (signal_fd,)
+                                if owner := env.get("CGAT_REFINE_DRAIN_DIR"):
+                                    token = launch.enter_context(open(Path(owner)/"guards", "rb"))
+                                    fcntl.flock(token, fcntl.LOCK_SH)
+                                    fds = (token.fileno(),)
+                                check_stop()
+                                guard = subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()),
+                                                          "--attempt-guard", *_worker_command()], cwd=cwd, env=env,
+                                                         stdin=subprocess.PIPE, start_new_session=True, pass_fds=fds)
+                                live[tool] = guard, cwd, env, lane
+                                check_stop()
+                                guard.stdin.write(b"1")
+                                guard.stdin.flush()
+                            critical = False
                     except Exception as error:
-                        complete(tool, phase, error=error)
+                        critical = False
+                        complete(tool, error=error)
                     else:
                         if task is None:
-                            complete(tool, phase, cached, reused=True)
+                            complete(tool, cached, reused=cached is not None)
                     continue
-                for tool, (child, phase, cwd, env) in list(live.items()):
-                    # Keep the leader waitable until after signalling its descendants;
-                    # reaping it first allows the numeric PGID to be recycled.
-                    if os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+                for tool, (guard, cwd, env, _) in list(live.items()):
+                    if guard.poll() is None:
                         continue
-                    _kill_group(child, signal.SIGKILL)
-                    code = child.wait()
+                    bounds(tool, cwd)
+                    guard.stdin.close()
                     del live[tool]
                     try:
-                        if code:
-                            _cancel_scope(env)
-                            raise ToolError(f"{tool} worker exited with status {code}")
-                        reply = json.loads((cwd / "result.json").read_text())
-                        if "error" in reply:
-                            raise ToolError(reply["error"])
-                        result = reply["result"]
-                        if family == "gap" and (result["tool"] != tool or result["run_id"] != cwd.name):
-                            raise ToolError("worker result belongs to another attempt")
+                        if guard.returncode:
+                            raise ToolError((cwd/"error.txt").read_text() if (cwd/"error.txt").exists()
+                                            else f"attempt guard exited {guard.returncode}")
+                        result = json.loads((cwd/"result.json").read_text())["result"]
                     except Exception as error:
-                        complete(tool, phase, error=error)
+                        _cancel_scope(env)
+                        complete(tool, error=error)
                     else:
-                        complete(tool, phase, result)
+                        try:
+                            complete(tool, result)
+                        except BaseException:
+                            _cancel_scope(env)
+                            raise
                 if live:
-                    time.sleep(0.02)
+                    time.sleep(.02)
         finally:
-            for child, _, _, _ in live.values():
-                _kill_group(child, signal.SIGTERM)
-            for _, _, _, env in live.values():
-                _cancel_scope(env)
-            if live:
-                time.sleep(0.1)
-            for child, phase, _, _ in live.values():
-                _kill_group(child, signal.SIGKILL)
-                child.wait()
-                if telemetry:
-                    telemetry.end(phase, "interrupted")
+            critical = True
+            for guard, _, _, _ in live.values():
+                guard.stdin.close()
+            for guard, _, _, _ in live.values():
+                guard.wait()
+            for tool, (_, cwd, _, _) in live.items():
+                if tool not in intervals:
+                    bounds(tool, cwd)
+            for tool in starts.keys() - intervals.keys():
+                bounds(tool)
+    check_stop()
 
 
 class InputChanged(ToolError):
     pass
 
 
-def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_parallel_tools=None):
+def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_parallel_tools=None, defer_outcomes=False):
     root = Path(root).resolve()
     if WorkspaceLayout.detect(root).version != 2:
         raise ToolError("refinement batch requires explicit migration to the numbered workspace")
@@ -338,9 +540,16 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_paral
         return {'batch': batch, 'staged_results': {}, 'exit_code': 0}
     width = parallel_width(threads, len(selected), max_parallel_tools)
     sealed = baseline_seal(root)
-    shared_reads, staged = {}, {}
+    groups, shared_reads, aliases, manifests = freeze_reads(groups, selected)
+    supervised = width > 1 or "CGAT_RESOURCE_BROKER" in os.environ or "CGAT_REFINE_ATTEMPT_TIMEOUT" in os.environ
+    staged, intervals = {}, {}
+    quartet_noop = False
+    if "quartet" in selected:
+        from refinement_recipes import _count_baseline_gaps
+        quartet_noop = _count_baseline_gaps(layout.path(final['q4_relpath']), 1) == 0
     batch = {"schema": "cgat.refinement-batch", "schema_version": 1, "batch_id": batch_id,
-             "status": "running", "baseline_inputs": sealed, "threads": threads,
+             "status": "running", "baseline_inputs": sealed, "threads": threads, "reads_inputs": shared_reads,
+             "read_aliases": aliases, "read_manifests": manifests,
              "tools": {tool: {"status": "pending"} for tool in selected}, "exit_code": None}
     atomic_json(target, batch)
     invalidated = False
@@ -348,73 +557,115 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_paral
 
     def verify():
         try:
+            check_aliases(aliases)
             check_seal(sealed)
             check_seal(shared_reads)
         except (ValueError, OSError) as error:
             raise InputChanged(str(error)) from error
 
+    def lookup(tool):
+        candidate = find_completed(root, tool, groups)
+        if candidate is None:
+            return None
+        # find_completed already revalidates runtime, recipe, source and artifact
+        # bytes. If resuming a privately acknowledged completion also verify its
+        # durable acknowledgement; it is not a substitute for normal admission.
+        binding = fingerprint([sealed, aliases, manifests[tool]])
+        for previous in target.parent.glob("*.json"):
+            if previous == target or not re.fullmatch(r"[0-9a-f]{32}", previous.stem):
+                continue
+            prior = json.loads(previous.read_bytes())
+            old = prior.get("tools", {}).get(tool, {})
+            if (prior.get("status") not in ("interrupted", "running") or old.get("status") != "native_completed"
+                    or old.get("run_id") != candidate["run_id"]):
+                continue
+            path = layout.path(f".runtime/refinement/batches/{previous.stem}/{tool}.native.json")
+            if digest(path) != old["completion_sha256"]:
+                raise ToolError("interrupted gap completion receipt changed")
+            saved = json.loads(path.read_bytes())
+            if saved["input_sha256"] == binding and (saved["origin"] != candidate["run_id"]
+                    or saved["result_sha256"] != fingerprint(saved["result"])
+                    or saved["provenance_sha256"] != digest(Path(candidate["staging"])/"provenance.json")):
+                raise ToolError("interrupted gap result changed")
+        return candidate
+
     def prepare(tool, attempt):
-        batch["tools"][tool].update(status="running", run_id=attempt, phase="native")
+        batch["tools"][tool].update(status="running", request_attempt=attempt, run_id=attempt, phase="native")
         atomic_json(target, batch)
         if tool == "degap":
             sync_workspace(root)
-        cached = find_completed(root, tool, groups)
-        return (None, cached) if cached is not None else (dict(root=str(root), groups=groups), None)
+        cached = lookup(tool)
+        if cached is not None:
+            return None, cached
+        if tool == "quartet" and quartet_noop:
+            # The unchanged-result writer still produces its normal receipt. Defer
+            # it to the canonical fold; no native worker/lease for this operation.
+            return None, None
+        return dict(root=str(root), groups=groups, expected_reads=manifests[tool]), None
 
     def finish(tool, result, error, reused):
         record = batch["tools"][tool]
         outcomes[tool] = result, error, reused
-        # Persist completed private staging even if a sibling is subsequently cancelled.
+        origin = result["run_id"] if result else record["request_attempt"]
+        recipe_file = automatic_dir(root, tool)/"01_inputs"/origin/"recipe.json"
+        if result or recipe_file.exists():
+            recipe = result["provenance"]["execution"]["recipe"] if result else json.loads(recipe_file.read_bytes())
+            attest_reads(manifests[tool], recipe, skipped=(tool == "quartet" and quartet_noop))
         if result is not None:
-            record.update(status="staged", final_staging=result["staging"])
+            provenance = Path(result["staging"])/"provenance.json"
+            if provenance.is_symlink() or json.loads(provenance.read_bytes()) != result["provenance"]:
+                raise InputChanged("private staged provenance does not bind native completion")
+            receipt = dict(phase="native_completed", request_attempt=record["request_attempt"], origin=origin,
+                           provenance_sha256=digest(provenance), result_sha256=fingerprint(result),
+                           result=result, input_sha256=fingerprint([sealed, aliases, manifests[tool]]))
+            path = target.parent/batch_id/(tool+".native.json")
+            atomic_json(path, receipt)
+            record.update(status="native_completed", phase="awaiting_admission", run_id=origin,
+                          final_staging=result["staging"], completion=str(path), completion_sha256=digest(path))
             if reused:
-                record["reused_from"] = result["run_id"]
+                record["reused_from"] = origin
         if error is not None:
             record.update(status="failed", error=str(error))
         atomic_json(target, batch)
 
     try:
-        if width > 1:
+        if supervised:
             try:
-                # Include a failed worker which dies before writing its recipe.
-                for tool in selected:
-                    for paths in select_reads(tool, groups)["selected"].values():
-                        for path in paths:
-                            name = str(Path(path).resolve(strict=True))
-                            if name not in shared_reads:
-                                shared_reads[name] = content_digest(Path(name))
                 supervise(target.parent, selected, threads, width, prepare, finish, verify,
-                          family="gap", batch=batch_id)
+                          family="gap", batch=batch_id, intervals=intervals)
             except (InputChanged, OSError) as error:
                 invalidated = True
                 batch["invalidation_error"] = str(error)
         for tool in (() if invalidated else selected):
             record = batch["tools"][tool]
             try:
-                check_seal(sealed)
-                check_seal(shared_reads)
+                verify()
             except (OSError, ValueError) as error:
                 invalidated = True
                 record.update(status="invalidated", error=str(error))
                 break
-            attempt = record.get("run_id") or uuid.uuid4().hex
-            record.update(status="running", run_id=attempt, phase="native")
+            attempt = record.get("request_attempt") or uuid.uuid4().hex
+            record.update(status="running", run_id=record.get("run_id", attempt), phase="native")
             atomic_json(target, batch)
-            phase = telemetry.begin("gap." + tool, batch=batch_id, tool_attempt=attempt) if telemetry and width == 1 else None
+            phase = telemetry.begin("gap." + tool, batch=batch_id, tool_attempt=attempt) if telemetry and not supervised else None
             result = None
             try:
                 try:
-                    if width > 1:
+                    if supervised:
                         result, error, reused = outcomes[tool]
                         if error is not None:
                             raise error
+                        if result is None:
+                            with bounded_affinity(threads):
+                                result = stage_refinement(root, tool, groups, threads, run_id=attempt)
                     else:
                         if tool == "degap":
                             sync_workspace(root)
-                        result = find_completed(root, tool, groups)
+                        result = lookup(tool)
                         reused = result is not None
                         if not reused:
-                            result = stage_refinement(root, tool, groups, threads, run_id=attempt)
+                            with bounded_affinity(threads):
+                                result = stage_refinement(root, tool, groups, threads, run_id=attempt)
                     if not reused and final.get("backbone_mode") == "user_supplied":
                         from backbone_refinement import admit
                         admit(root, result)
@@ -457,18 +708,20 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_paral
                         recipe = result["provenance"]["execution"]["recipe"]
                     else:
                         recipe = json.loads(recipe_path.read_text()) if recipe_path.is_file() else {"reads": []}
-                    for path, sha in read_bindings(recipe).items():
-                        if path in shared_reads and shared_reads[path] != sha:
-                            raise ToolError("tools consumed different bytes for the same selected reads input")
-                        shared_reads[path] = sha
-                    check_seal(sealed)
-                    check_seal(shared_reads)
+                    # Legacy in-memory staging callers may not provide a producer
+                    # receipt. Persistent native recipes always bind the full list.
+                    execution = result["provenance"]["execution"] if result else {}
+                    if (supervised or recipe_path.is_file() or recipe.get("reads") or execution.get("native_executed")
+                            or execution.get("native_reused")):
+                        if result is not None or recipe_path.exists():
+                            attest_reads(manifests[tool], recipe, skipped=(tool == "quartet" and quartet_noop))
+                    verify()
                 except (OSError, ValueError, KeyError) as error:
                     invalidated = True
                     record.update(status="invalidated", error=str(error))
                     break
             finally:
-                if telemetry and width == 1:
+                if telemetry and not supervised:
                     if sys.exc_info()[0]:
                         telemetry.end(phase, "interrupted" if isinstance(sys.exc_info()[1], KeyboardInterrupt) else "failed")
                     else:
@@ -476,7 +729,7 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_paral
             atomic_json(target, batch)
         if invalidated:
             for record in batch["tools"].values():
-                if record["status"] in {"pending", "running", "staged"}:
+                if record["status"] in {"pending", "running", "staged", "native_completed"}:
                     record["status"] = "invalidated"
             staged.clear()
             batch.update(status="invalidated", exit_code=1)
@@ -493,7 +746,11 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_paral
                 batch["status"] = "report_failed"
             batch["exit_code"] = 1
         atomic_json(target, batch)
-        return {"batch": batch, "staged_results": staged, "exit_code": batch["exit_code"]}
+        answer = {"batch": batch, "staged_results": staged, "exit_code": batch["exit_code"]}
+        if defer_outcomes and intervals:
+            answer["_native_intervals"] = intervals.copy()
+            intervals.clear()
+        return answer
     except BaseException as error:
         for record in batch["tools"].values():
             if record["status"] == "running":
@@ -503,19 +760,39 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_paral
         batch.update(status="interrupted", exit_code=128 + getattr(error, "signal_number", 2))
         atomic_json(target, batch)
         raise
+    finally:
+        _fold_telemetry(intervals, batch, staged)
+
+
+def _fold_telemetry(intervals, batch, results):
+    if telemetry:
+        for tool, (phase, at) in intervals.items():
+            record = dict(batch["tools"][tool])
+            if batch["status"] == "invalidated":
+                record["status"] = "invalidated"
+            elif batch["status"] == "interrupted" and record["status"] != "failed":
+                record["status"] = "interrupted"
+            telemetry.outcome(phase, record, results.get(tool), at_ns=at)
 
 
 def publish_batch(root, lock, batch_result):
+    try:
+        return _publish_batch(root, lock, batch_result)
+    finally:
+        _fold_telemetry(batch_result.pop("_native_intervals", {}), batch_result["batch"], batch_result["staged_results"])
+
+
+def _publish_batch(root, lock, batch_result):
     """Publish every successful branch with the real full/light App validator.
 
     This does not hold/reacquire a second lock or rerun native tools. The caller
     owns the existing outer lock for execution, archive creation and publication.
     """
     try:
-        from refinement_commit import layout_and_lock, publish_result, current_publication, release_published_stages
+        from refinement_commit import layout_and_lock, publish_result, current_publication, release_published_stages, undo_batch_publication
         from refinement_delivery import build_delivery, validate_delivery, delivery_generation
     except ModuleNotFoundError:
-        from .refinement_commit import layout_and_lock, publish_result, current_publication, release_published_stages
+        from .refinement_commit import layout_and_lock, publish_result, current_publication, release_published_stages, undo_batch_publication
         from .refinement_delivery import build_delivery, validate_delivery, delivery_generation
     layout = layout_and_lock(root, lock)
     batch = batch_result["batch"]
@@ -524,46 +801,72 @@ def publish_batch(root, lock, batch_result):
     results = batch_result["staged_results"]
     if batch["status"] == "invalidated":
         raise ToolError("shared-input-invalidated refinement results cannot be published")
-    try:
-        check_seal(batch.get("baseline_inputs", {}))
-        check_seal(batch.get("reads_inputs", {}))
-    except (OSError, ValueError) as error:
+    committed, releases = [], []
+    def verify():
+        try:
+            check_aliases(batch.get("read_aliases", {}))
+            check_seal(batch.get("baseline_inputs", {}))
+            check_seal(batch.get("reads_inputs", {}))
+        except (OSError, ValueError) as error:
+            raise InputChanged(str(error)) from error
+
+    def invalidate(error):
+        for receipt in reversed(committed):
+            undo_batch_publication(root, lock, receipt)
         batch.update(status="invalidated", exit_code=1, invalidation_error=str(error))
         for row in batch["tools"].values():
-            if row["status"] == "staged":
-                row["status"] = "invalidated"
+            if row["status"] in {"published", "staged"}:
+                row.update(status="invalidated", phase="invalidated")
+                row.pop("publication_transaction", None)
         results.clear()
         batch_result["exit_code"] = 1
         atomic_json(layout.path(f".runtime/refinement/batches/{batch['batch_id']}.json"), batch)
-        raise
+
     for tool, result in results.items():
         record = batch["tools"][tool]
         if record["status"] not in {"staged", "published"}:
             continue
         phase = telemetry.begin("delivery", "gap." + tool, batch=batch["batch_id"], tool_attempt=record.get("run_id")) if telemetry else None
         try:
+            verify()
             previous = current_publication(layout.root, tool)
             if (previous and previous["run_id"] == result["run_id"]
                     and previous["areas"]["report"]["new"]["files"].get("manifest.json") == record["report"]["manifest_sha256"]
                     and previous["delivery_validation"].get("generation_sha256") == fingerprint(
                         delivery_generation(layout.root, result, record["report"]))):
+                verify()
                 record.update(status="published", publication_transaction=previous["transaction"], phase="published")
                 if layout.project_delivery:
-                    release_published_stages(layout,tool,result,record,previous,None,batch)
+                    releases.append((layout,tool,result,record,previous,None,batch))
                 continue
             record["phase"] = "app_delivery"
             delivery = build_delivery(layout.root, result, record["report"])
+            verify()
             record["phase"] = "publication"
-            receipt = publish_result(layout.root, lock, result, record["report"], delivery, validate_delivery)
+            receipt = publish_result(layout.root, lock, result, record["report"], delivery, validate_delivery,
+                                     validate_seal=verify, recovery_seal={
+                                         "aliases": batch.get("read_aliases", {}), "reads": batch.get("reads_inputs", {}),
+                                         "baseline": batch.get("baseline_inputs", {})})
+            committed.append(receipt)
             record.update(status="published", publication_transaction=receipt["transaction"], phase="published")
             if layout.project_delivery:
-                release_published_stages(layout,tool,result,record,receipt,Path(delivery),batch)
+                releases.append((layout,tool,result,record,receipt,Path(delivery),batch))
+        except InputChanged as error:
+            invalidate(error)
+            raise
         except Exception as error:
             record.update(status="failed", error_type=type(error).__name__, error=str(error))
         finally:
             if telemetry:
                 telemetry.end(phase, "failed" if record["status"] == "failed" else "success")
         atomic_json(layout.path(f".runtime/refinement/batches/{batch['batch_id']}.json"), batch)
+    try:
+        verify()
+    except InputChanged as error:
+        invalidate(error)
+        raise
+    for release in releases:
+        release_published_stages(*release)
     failed = any(row["status"] != "published" for row in batch["tools"].values())
     success = any(row["status"] == "published" for row in batch["tools"].values())
     batch.update(status="partial_failure" if failed and success else "failed" if failed else "published", exit_code=int(failed))
@@ -579,6 +882,13 @@ def publish_batch(root, lock, batch_result):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--attempt-guard"]:
+        try:
+            _attempt_guard(sys.argv[2:])
+        except Exception as exc:
+            Path("error.txt").write_text(str(exc))
+            sys.exit(1)
+        sys.exit(0)
     try:
         value = {"result": _worker(json.loads(Path("request.json").read_text()))}
     except Exception as exc:

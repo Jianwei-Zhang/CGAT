@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socketserver
+import threading
 import signal
 import subprocess
 import sys
@@ -33,8 +35,14 @@ def until(predicate):
 
 
 def staged(root, tool, run_id):
-    return dict(tool=tool, run_id=run_id, staging=str(root / ".runtime" / tool / run_id / "final"),
-                provenance={"execution": {"recipe": {"reads": []}}})
+    raw = root / "hifi.fq"
+    reads = [dict(technology="hifi", path=str(raw.resolve()), sha256=hashlib.sha256(raw.read_bytes()).hexdigest())]
+    result = dict(tool=tool, run_id=run_id, staging=str(root / ".runtime/refinement" / batch.TOOL_DIRECTORIES[tool] / run_id / "final"),
+                provenance={"execution": {"recipe": {"reads": reads}}})
+    directory = Path(result["staging"])
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory/"provenance.json").write_text(json.dumps(result["provenance"]))
+    return result
 
 
 def fake_native(root, tool, groups, threads, *, run_id):
@@ -44,7 +52,15 @@ def fake_native(root, tool, groups, threads, *, run_id):
     if os.environ.get("CGAT_RESOURCE_BROKER"):
         assert os.environ["CGAT_RESOURCE_SCOPE"] == "gap." + tool + ":" + run_id
         assert os.environ["CGAT_RESOURCE_TOKEN"]
+    if os.environ.get("CGAT_REFINE_GRANTED_CPU"):
+        assert not os.environ.get("CGAT_RESOURCE_BROKER") and not os.environ.get("CGAT_RESOURCE_TOKEN")
+        assert len(os.sched_getaffinity(0)) == int(os.environ["CGAT_REFINE_GRANTED_CPU"])
     (root / (tool + ".started")).write_text(str(threads))
+    if spec.get("descendant"):
+        subprocess.Popen([sys.executable, "-c", "import sys,time,os;from pathlib import Path;"
+                          "Path(sys.argv[1]).write_text(str(os.getpid()));time.sleep(60)",
+                          str(root / "detached")], start_new_session=True)
+        until((root / "detached").exists)
     if "wait" in spec:
         until(lambda: (root / spec["wait"]).exists())
     if "tamper" in spec:
@@ -52,20 +68,28 @@ def fake_native(root, tool, groups, threads, *, run_id):
             f.write("N\n")
     if spec.get("cancel"):
         journal = next((root / ".runtime/refinement/batches").glob("*.json"))
-        until(lambda: json.loads(journal.read_text())["tools"]["degap"]["status"] == "staged")
+        until(lambda: json.loads(journal.read_text())["tools"]["degap"]["status"] == "native_completed")
         stubborn = subprocess.Popen([sys.executable, "-c", "import signal,time,sys;from pathlib import Path;"
                                      "signal.signal(signal.SIGTERM,signal.SIG_IGN);"
                                      "Path(sys.argv[1]).touch();time.sleep(20)", str(root / "ready")])
         (root / "grandchild").write_text(str(stubborn.pid))
         until((root / "ready").exists)
-        os.kill(os.getppid(), signal.SIGTERM)
+        os.kill(int(os.environ["CGAT_TEST_OWNER"]), signal.SIGTERM)
         time.sleep(20)
     if spec.get("crash"):
         os._exit(37)
+    if spec.get("bad_recipe"):
+        recipe = batch.automatic_dir(root, tool)/"01_inputs"/run_id/"recipe.json"
+        recipe.parent.mkdir(parents=True)
+        recipe.write_text(json.dumps(dict(reads=[dict(technology="hifi", path=groups["hifi"][0], sha256="a"*64)])))
+        raise ValueError("controlled failure with divergent recipe")
     if spec.get("fail"):
         raise ValueError("controlled tool failure")
     result = staged(root, tool, run_id)
-    Path(result["staging"]).mkdir(parents=True)
+    result["provenance"]["execution"]["recipe"]["reads"] = [
+        dict(technology=k, path=p, sha256=hashlib.sha256(Path(p).read_bytes()).hexdigest())
+        for k, paths in groups.items() for p in paths]
+    (Path(result["staging"])/"provenance.json").write_text(json.dumps(result["provenance"]))
     (root / (tool + ".finished")).touch()
     return result
 
@@ -75,10 +99,31 @@ def fake_tel_native(tool, layout, job, parent, counts, groups, threads):
     assert not layout.path(".runtime/telomere/current.json").exists()
     (job / "native-started").touch()
     (layout.root / (tool + ".started")).touch()
-    until((layout.root / (("degap" if tool == "teloclip" else "teloclip") + ".started")).exists)
-    if tool == "degap":
-        raise RuntimeError("controlled telomere failure")
-    return parent.path, "completed", {}, {"threads": threads, "recipe": "fixture"}
+    scenario = layout.root/"tel-scenario"
+    mode = scenario.read_text() if scenario.exists() else "partial"
+    if mode == "partial":
+        until((layout.root / (("degap" if tool == "teloclip" else "teloclip") + ".started")).exists)
+        if tool == "degap":
+            raise RuntimeError("controlled telomere failure")
+    if mode == "cancel" and tool == "degap":
+        def saved():
+            return any(json.loads(p.read_bytes()).get("tools", {}).get("teloclip", {}).get("status") == "native_completed"
+                       for p in layout.path(".runtime/telomere/batches").glob("*.json"))
+        until(saved)
+        os.kill(int(os.environ["CGAT_TEST_OWNER"]), signal.SIGTERM)
+        time.sleep(15)
+    if mode == "resume" and tool == "teloclip":
+        raise AssertionError("sealed teloclip result must be reused")
+    if mode == "pipeline":
+        # Four concurrently runnable child stages, not a single fake -t value.
+        procs = [subprocess.Popen([sys.executable, "-Bc", "import os,sys,time,json;from pathlib import Path;"
+                                  "Path(sys.argv[1]).write_text(json.dumps([time.monotonic_ns(),"
+                                  "sorted(os.sched_getaffinity(0))]));time.sleep(.15)", str(job/f"stage-{i}")])
+                 for i in range(4)]
+        assert all(p.wait() == 0 for p in procs)
+        (job/"pipeline-end").write_text(str(time.monotonic_ns()))
+    return parent.path, "completed", {}, {"threads": threads, "recipe": "fixture", "runtime_sha256": "f"*64}
+
 
 
 def worker_command():
@@ -92,9 +137,11 @@ def worker_command():
 
 class ParallelTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, CGAT_TEST_OWNER=str(os.getpid())))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "job"
         self.groups, self.genome, _ = workspace(self.root)
         self.enterContext(patch.object(batch, "_worker_command", worker_command))
+        self.enterContext(patch.object(batch, "find_completed", return_value=None))
         for func in ("sync_workspace", "build_source_evidence", "build_failure_report", "render_overview"):
             self.enterContext(patch.object(batch, func, return_value={}))
         self.reports = []
@@ -180,6 +227,123 @@ class ParallelTests(unittest.TestCase):
         self.assertFalse(result["staged_results"])
         self.assertFalse((self.root / "05_final").exists())
 
+    def test_two_target_alias_switch_never_expands_manifest(self):
+        original = Path(self.groups["hifi"][0])
+        other = self.root / "different.fq"
+        other.write_text("@two\nTTTT\n+\nIIII\n")
+        alias = self.root / "alias"
+        alias.symlink_to(original)
+        self.groups["hifi"] = [str(alias)]
+        def lookup(root, tool, groups):
+            self.assertEqual(groups["hifi"], [str(original)])
+            if tool == "tgsgapcloser":
+                until((root / "degap.started").exists)
+                alias.unlink()
+                alias.symlink_to(other)
+        with patch.object(batch, "find_completed", side_effect=lookup):
+            result = self.execute({"degap": {"wait": "never"}})
+        self.assertEqual(result["batch"]["status"], "invalidated")
+        self.assertEqual(list(result["batch"]["reads_inputs"]), [str(original)])
+        self.assertFalse(result["staged_results"])
+
+    def test_wrong_platform_or_missing_consumed_binding_invalidates_cache_hit(self):
+        for missing in (True, False):
+            cached = staged(self.root, "degap", "a" * 32)
+            rows = cached["provenance"]["execution"]["recipe"]["reads"]
+            if missing:
+                rows.clear()
+            else:
+                rows[0]["technology"] = "ont"
+            with patch.object(batch, "find_completed", return_value=cached):
+                self.assertEqual(self.execute({})["batch"]["status"], "invalidated")
+
+    def test_failed_recipe_must_match_original_ordered_reads(self):
+        result = self.execute({"tgsgapcloser": {"bad_recipe": True}})
+        self.assertEqual(result["batch"]["status"], "invalidated")
+        self.assertFalse(result["staged_results"])
+
+    def test_interrupted_cache_hit_identifies_verified_origin(self):
+        cached = staged(self.root, "degap", "a" * 32)
+        with patch.object(batch, "find_completed", side_effect=lambda r,t,g: cached if t == "degap" else None):
+            with self.assertRaises(downstream.Terminated):
+                self.execute({"tgsgapcloser": {"cancel": True}})
+        receipt = json.loads(next((self.root/".runtime/refinement/batches").glob("*.json")).read_bytes())
+        hit = receipt["tools"]["degap"]
+        self.assertNotEqual(hit["request_attempt"], hit["run_id"])
+        self.assertEqual((hit["run_id"], hit["reused_from"], hit["status"]), ("a"*32, "a"*32, "native_completed"))
+        self.assertEqual(receipt["reads_inputs"][str(self.root/"hifi.fq")], batch.digest(self.root/"hifi.fq"))
+        self.assertEqual(batch.digest(Path(hit["completion"])), hit["completion_sha256"])
+        self.assertEqual(json.loads(Path(hit["completion"]).read_bytes())["result"], cached)
+
+        with patch.object(batch, "find_completed", side_effect=lambda r,t,g: cached if t == "degap" else None):
+            self.assertEqual(self.execute({})["exit_code"], 0)
+            Path(hit["completion"]).write_text("{}")
+            failed = self.execute({})["batch"]["tools"]["degap"]
+            self.assertEqual(failed["status"], "failed")
+            self.assertIn("completion receipt changed", failed["error"])
+
+    def test_late_parent_failure_real_telemetry(self):
+        def measure(_root, result, _threads):
+            if result["tool"] == "degap":
+                time.sleep(.25)
+                raise ValueError("controlled failure after native exit")
+        client = telemetry.open_session(self.root, "parallel", "gap_standalone", threads=4, fresh=True)
+        self.assertIsNotNone(client)
+        try:
+            with patch.object(batch, "build_source_evidence", side_effect=measure):
+                result = self.execute({})
+        finally:
+            telemetry.close_session(client, 1)
+        self.assertEqual(result["batch"]["status"], "partial_failure")
+        path = self.root/".runtime/metrics/stage_resources.json"
+        until(path.exists)
+        profile = json.loads(path.read_bytes())["resource_profile"]
+        telemetry.validate_profile(profile)
+        rows = profile["unit_metrics"]
+        self.assertEqual(rows["gap.degap"][0]["status"], "failed")
+        self.assertEqual(rows["gap.tgsgapcloser"][0]["status"], "success")
+        self.assertGreater(profile["summary"]["wall_s"] - rows["gap.degap"][0]["wall_s"], .24)
+
+    def test_real_profile_does_not_mark_invalidated_or_cached_as_computed_success(self):
+        for run in ("reuse", "drift"):
+            with self.subTest(run=run), ExitStack() as stack:
+                client = telemetry.open_session(self.root, run, "gap_standalone", threads=4, fresh=True)
+                self.assertIsNotNone(client)
+                if run == "reuse":
+                    cache = staged(self.root, "tgsgapcloser", "c"*32)
+                    stack.enter_context(patch.object(batch, "find_completed", side_effect=lambda r,t,g:
+                                                     cache if t == "tgsgapcloser" else None))
+                try:
+                    result = self.execute({} if run == "reuse" else {"degap": {"tamper": str(self.genome)}})
+                finally:
+                    telemetry.close_session(client, result["exit_code"] if "result" in locals() else 1)
+                shard = self.root/".runtime/metrics/invocations"/client.inv
+                # closed.json precedes consolidation. Wait for this invocation's
+                # final atomic write before reusing or removing the workspace.
+                published = self.root/".runtime/metrics/stage_resources.json"
+                until(lambda: published.exists() and json.loads(published.read_bytes())["selection"][-1]["inv"] == client.inv)
+                records = telemetry.journal((shard/"timeline.jsonl").read_bytes())
+                profile = telemetry.project([records], "final")
+                telemetry.validate_profile(profile)
+                if run == "reuse":
+                    self.assertEqual(profile["unit_metrics"]["gap.tgsgapcloser"][0]["execution"], "cache_reused")
+                else:
+                    self.assertEqual(result["batch"]["status"], "invalidated")
+                    self.assertEqual(profile["unit_metrics"]["gap.degap"][0]["status"], "failed")
+
+    def test_short_quartet_no_native_admission(self):
+        self.genome.write_text(">chr1\nAAANNAAA\n")
+        def noop(root, tool, groups, threads, *, run_id):
+            result = staged(root, tool, run_id)
+            result["provenance"]["execution"]["recipe"]["reads"] = [dict(technology="hifi", path=groups["hifi"][0],
+                                                                         not_consumed=True)]
+            return result
+        with patch.object(batch, "stage_refinement", side_effect=noop) as writer:
+            result = self.execute({}, tools="tgsgapcloser,quartet")
+        self.assertEqual(result["exit_code"], 0, result["batch"])
+        self.assertFalse((self.root / "quartet.started").exists())
+        self.assertEqual(writer.call_count, 1)
+
     def test_worker_caps_and_serial_default(self):
         self.genome.write_text(">chr\n" + ("A" + "N" * 100) * 16 + "A\n")
         with patch.dict(os.environ, {}, clear=True):
@@ -190,12 +354,272 @@ class ParallelTests(unittest.TestCase):
                 self.assertEqual(worker_limit("TELSEEKER", 64), 6)
                 self.assertEqual(worker_limit("TELSEEKER", 64, 2), 2)
             with patch.dict(os.environ, CGAT_RESOURCE_BROKER="/fixture/not-live"):
-                with patch("refinement_recipes.broker_control", return_value=dict(total_cpu=64, draining=False)):
-                    self.assertEqual(degap_worker_budget(self.genome, 64), (8, 8))
-                with patch("refinement_recipes.broker_control", return_value=dict(total_cpu=64, draining=True)):
-                    self.assertEqual(degap_worker_budget(self.genome, 64), (4, 16))
                 with self.assertRaisesRegex(ValueError, "incomplete resource broker environment"):
-                    worker_limit("TELSEEKER", 64)
+                    degap_worker_budget(self.genome, 8)
+                with patch("refinement_recipes.broker_control", return_value=dict(total_cpu=2, draining=True)):
+                    with self.assertRaisesRegex(ValueError, "requires an attempt lease"):
+                        degap_worker_budget(self.genome, 64)
+
+
+def run_stalled_fixture(root):
+    # Stall inside a parent cache lookup with signals blocked, as in a native
+    # read/hash. The enclosing lock owner must not depend on its finally block.
+    root = Path(root)
+    def lookup(_root, tool, groups):
+        if tool == "tgsgapcloser":
+            until((root/"detached").exists)
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
+            (root/"stalled").touch()
+            time.sleep(30)
+    with (patch.object(batch, "find_completed", side_effect=lookup), patch.object(batch, "sync_workspace"),
+          patch.object(batch, "_worker_command", worker_command)):
+        batch.execute_batch(root, {"hifi":[str(root/"hifi.fq")], "ont":[]}, 4, tools="degap,tgsgapcloser",
+                            max_parallel_tools=2)
+
+
+class WireBroker:
+    """Controlled wire peer for denial/disconnect/protocol-path tests, not a resource meter."""
+    def __init__(self, directory, mode="grant"):
+        self.mode, self.ops = mode, []
+        owner = self
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                req = json.loads(self.rfile.readline())
+                op = req["op"]
+                owner.ops.append((op, req["scope"]))
+                if op == "request":
+                    reply = dict(status="grant", cpu=req["desired_cpu"], lease_id="test-lease")
+                    if owner.mode == "refused":
+                        reply = dict(status="denied")
+                elif op == "status":
+                    reply = dict(status="ok", draining=owner.mode == "draining", cancelled=False)
+                else:
+                    reply = dict(status="ok")
+                self.wfile.write(json.dumps(reply).encode()+b"\n")
+        self.path = str(directory/"broker.sock")
+        self.server = socketserver.UnixStreamServer(self.path, Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval":.02})
+        self.thread.start()
+
+    def env(self):
+        return dict(CGAT_RESOURCE_BROKER=self.path, CGAT_RESOURCE_TOKEN="fixture", CGAT_RESOURCE_SCOPE="outer",
+                    CGAT_REFINE_ATTEMPT_PEAK_BYTES="10", CGAT_REFINE_ADMISSION_TIMEOUT="1")
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+
+
+class GuardianTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = self.folder/"job"
+        self.groups, _, _ = workspace(self.root)
+        self.enterContext(patch.object(batch, "sync_workspace"))
+        self.enterContext(patch.object(batch, "render_overview", return_value={}))
+        self.enterContext(patch.object(batch, "build_failure_report", return_value={}))
+        self.enterContext(patch.object(batch, "_worker_command", worker_command))
+
+    def execute(self, spec=None):
+        (self.root/"scenario").write_text(json.dumps(dict(degap=spec or {})))
+        return batch.execute_batch(self.root, self.groups, 2, tools="degap", max_parallel_tools=1)
+
+    def test_wrapper_drains_before_return_even_if_coordinator_cannot_handle_signal(self):
+        broker = WireBroker(self.folder)
+        self.addCleanup(broker.close)
+        env = dict(os.environ, **broker.env())
+        (self.root/"scenario").write_text(json.dumps(dict(degap=dict(descendant=True, wait="never"))))
+        worker = [sys.executable, "-Bc", "from test_refinement_batch_parallel import run_stalled_fixture;"
+                  "import sys;run_stalled_fixture(sys.argv[1])", str(self.root)]
+        env["PYTHONPATH"] = str(TESTS) + os.pathsep + env.get("PYTHONPATH", "")
+        wrapper = "import sys,os,json;from post_lgz_refinement import run_child_group;" \
+                  "sys.exit(run_child_group(json.loads(sys.argv[1]),environment=dict(os.environ)))"
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(sig=sig):
+                for name in ("detached", "stalled"):
+                    (self.root/name).unlink(missing_ok=True)
+                proc = subprocess.Popen([sys.executable, "-Bc", wrapper, json.dumps(worker)], env=env)
+                try:
+                    until((self.root/"stalled").exists)
+                    leaf = int((self.root/"detached").read_text())
+                    proc.send_signal(sig)
+                    self.assertEqual(proc.wait(timeout=9), 128+sig)
+                    self.assertFalse(Path(f"/proc/{leaf}").exists())
+                    self.assertIn("cancel", [op for op, _ in broker.ops])
+                finally:
+                    if proc.poll() is None:
+                        proc.terminate(); proc.wait(timeout=10)
+
+    def test_draining_denied_dead_socket_and_no_double_charge(self):
+        broker = WireBroker(self.folder, "draining")
+        self.enterContext(patch.dict(os.environ, broker.env()))
+        try:
+            for mode in ("draining", "refused"):
+                broker.mode = mode
+                self.assertEqual(self.execute()["exit_code"], 1)
+                self.assertFalse((self.root/"degap.started").exists())
+            broker.mode = "grant"
+            self.assertEqual(self.execute(dict(fail=True))["exit_code"], 1)
+            self.assertTrue((self.root/"degap.started").is_file())
+            self.assertIn("cancel", [op for op, _ in broker.ops])
+        finally:
+            broker.close()
+        with self.assertRaises(OSError):
+            degap_worker_budget(self.root/"unused", 8)
+
+    def test_broker_loss_and_attempt_timeout_reap_detached_native(self):
+        for timeout in (False, True):
+            with self.subTest(timeout=timeout), ExitStack() as stack:
+                (self.root/"detached").unlink(missing_ok=True)
+                broker = WireBroker(self.folder)
+                stack.callback(Path(broker.path).unlink, missing_ok=True)
+                stack.enter_context(patch.dict(os.environ, broker.env()))
+                if timeout:
+                    stack.enter_context(patch.dict(os.environ, CGAT_REFINE_ATTEMPT_TIMEOUT="1.5"))
+                    stack.callback(broker.close)
+                else:
+                    def disconnect():
+                        until((self.root/"detached").exists)
+                        broker.close()
+                    thread = threading.Thread(target=disconnect)
+                    thread.start()
+                    stack.callback(thread.join, 10)
+                result = self.execute(dict(descendant=True, wait="never"))
+                self.assertEqual(result["exit_code"], 1)
+                self.assertFalse(Path("/proc", (self.root/"detached").read_text()).exists())
+                self.assertIn("started", [op for op, _ in broker.ops])
+
+    def test_protocol_failures_each_cancel_scope(self):
+        broker = WireBroker(self.folder)
+        self.addCleanup(broker.close)
+        self.enterContext(patch.dict(os.environ, broker.env()))
+        for script in ("import os;os._exit(7)", "pass", "open('result.json','w').write('invalid')",
+                       "import json;json.dump({'error':'fixture'},open('result.json','w'))",
+                       "import json;json.dump({'result':{'tool':'degap','run_id':'wrong'}},open('result.json','w'))"):
+            broker.ops.clear()
+            with patch.object(batch, "_worker_command", return_value=[sys.executable, "-Bc", script]):
+                self.assertEqual(self.execute()["exit_code"], 1)
+            self.assertIn("cancel", [op for op, _ in broker.ops])
+            self.assertIn("finished", [op for op, _ in broker.ops])
+
+    def test_real_broker_process_death_during_native_group(self):
+        try:
+            import resource_broker
+        except ImportError:
+            self.skipTest("sibling broker is not on this verification path")
+        code = """import json,sys,time
+from pathlib import Path
+from dynamic_resources import ResourceLedger
+from resource_broker import ResourceBroker
+from test_refinement_batch_parallel import fixture_meter
+with ResourceBroker(ResourceLedger(2,sampler=fixture_meter(),reserve_bytes=0,cache_margin_bytes=0),runtime_dir=Path(sys.argv[1])) as b:
+ print(json.dumps(b.env_overlay('fixture')),flush=True)
+ time.sleep(30)
+"""
+        proc = subprocess.Popen([sys.executable, "-Bc", code, str(self.folder/"real")], stdout=subprocess.PIPE, text=True)
+        try:
+            env = json.loads(proc.stdout.readline())
+            def kill_broker():
+                until((self.root/"detached").exists)
+                proc.kill()
+            killer = threading.Thread(target=kill_broker)
+            killer.start()
+            with patch.dict(os.environ, **env, CGAT_REFINE_ATTEMPT_PEAK_BYTES="10"):
+                result = self.execute(dict(descendant=True, wait="never"))
+            killer.join(timeout=10)
+            self.assertEqual(result["exit_code"], 1)
+            self.assertEqual(proc.wait(timeout=2), -signal.SIGKILL)
+            self.assertFalse(Path("/proc", (self.root/"detached").read_text()).exists())
+        finally:
+            proc.kill(); proc.wait(); proc.stdout.close()
+
+    def test_real_sibling_occupied_and_draining_ledger(self):
+        try:
+            from dynamic_resources import ResourceLedger, ResourceRequest
+            from resource_broker import ResourceBroker
+        except ImportError:
+            self.skipTest("sibling broker is not on this verification path")
+        book = ResourceLedger(2, sampler=fixture_meter(), reserve_bytes=0, cache_margin_bytes=0)
+        with ResourceBroker(book, runtime_dir=self.folder/"ledger") as broker:
+            env = broker.env_overlay("test")
+            with patch.dict(os.environ, **env, CGAT_REFINE_ADMISSION_TIMEOUT=".4", CGAT_REFINE_ATTEMPT_PEAK_BYTES="10"):
+                status, held = book.request(ResourceRequest("busy", "other", "test", 2, 2, 10))
+                self.assertEqual(status, "grant")
+                try:
+                    self.assertEqual(self.execute()["exit_code"], 1)
+                    self.assertFalse((self.root/"degap.started").exists())
+                finally:
+                    book.finished(held.lease_id)
+                with patch.object(broker, "_draining", True):
+                    self.assertEqual(self.execute()["exit_code"], 1)
+                    self.assertFalse((self.root/"degap.started").exists())
+                # Now a real grant is available; native fails intentionally AFTER exec.
+                result = self.execute(dict(fail=True))
+                self.assertTrue((self.root/"degap.started").exists(), result["batch"])
+                self.assertEqual(book.snapshot()["active_leases"], 0)
+
+
+def fixture_meter():
+    # Newer brokers explicitly bind owner-authored observations. Older siblings
+    # accept the same synthetic observation via a callable sampler.
+    import resource_broker
+    if hasattr(resource_broker, "OwnerSamples"):
+        return resource_broker.OwnerSamples(fixture_headroom())
+    return fixture_headroom
+
+
+def fixture_headroom():
+    from dynamic_resources import job_headroom
+    return job_headroom.FastSample(time.monotonic(), 100, 90, 88, 86, 0, "/fixture")
+
+
+class PublicationBarrierTests(unittest.TestCase):
+    def test_delivery_last_reversible_write_and_between_commits_restore_prior(self):
+        import refinement_commit as commit
+        import refinement_delivery as delivery
+        from test_refinement_commit import RefinementCommitTests, fixture_delivery_validator
+        for when in ("delivery", "at_commit", "between_tools"):
+            with self.subTest(when=when), ExitStack() as stack:
+                h = RefinementCommitTests("test_commit_requires_all_three_areas_and_preserves_private_native_result")
+                h.setUp()
+                stack.callback(h.doCleanups)
+                old = h.publish()
+                (h.delivery/"new-attachment").write_text("new batch, not the old publication")
+                sealed = h.root/"seal.fixture"
+                sealed.write_text("original")
+                tools = {name: dict(status="staged", run_id=h.result["run_id"], report=h.report)
+                         for name in ("degap", "quartet")}
+                run = dict(batch=dict(status="staged", batch_id="a"*32, baseline_inputs={str(sealed):batch.digest(sealed)},
+                                      tools=tools), staged_results={name:h.result for name in tools})
+                def drift():
+                    sealed.write_text("changed")
+                def build(*_):
+                    if when == "delivery":
+                        drift()
+                    return h.delivery
+                save = commit._save
+                def saved(layout, journal):
+                    save(layout, journal)
+                    if when == "at_commit" and journal["state"] == "committed":
+                        drift()
+                publish = commit.publish_result
+                def published(*args, **kwargs):
+                    result = publish(*args, **kwargs)
+                    if when == "between_tools":
+                        drift()
+                    return result
+                stack.enter_context(patch.object(commit, "_save", side_effect=saved))
+                stack.enter_context(patch.object(commit, "publish_result", side_effect=published))
+                stack.enter_context(patch.object(delivery, "build_delivery", side_effect=build))
+                stack.enter_context(patch.object(delivery, "delivery_generation", return_value={}))
+                stack.enter_context(patch.object(delivery, "validate_delivery", fixture_delivery_validator))
+                with self.assertRaises(batch.InputChanged):
+                    batch.publish_batch(h.root, h.lock, run)
+                self.assertEqual(run["batch"]["status"], "invalidated")
+                self.assertFalse(run["staged_results"])
+                self.assertEqual(commit.current_publication(h.root, "degap"), old)
+                self.assertIsNone(commit.current_publication(h.root, "quartet"))
 
 
 class AccountingTests(unittest.TestCase):
@@ -227,7 +651,73 @@ class AccountingTests(unittest.TestCase):
                 self.assertIn("scope_partial", measured["flags"])
 
 
+def frozen_worker():
+    """Real native staging/publication contracts, with only native computation substituted."""
+    import runpy
+    import refinement_native as native
+    from refinement_recipes import Invocation
+    popen = subprocess.Popen
+    def launch(command, **kwargs):
+        if (Path(command[0]).name, command[1]) != ("samtools", "faidx"):
+            raise AssertionError(f"forbidden scientific execution: {command}")
+        return popen(command, **kwargs)
+    def native_result(root, invocation, recipe, paths, record, identities, verify, **kwargs):
+        verify()
+        log = paths["02_jobs"]/"native.log"
+        log.write_text("Controlled no-candidate outcome; native engine not executed.\n")
+        rendezvous = root.parent / invocation.tool
+        rendezvous.touch()
+        until(lambda: all((root.parent/t).exists() for t in ("tgsgapcloser", "lrgapcloser")))
+        return dict(reused=False, execution=dict(returncode=0),
+                    result=dict(outcome="no_candidates", artifacts={str(log.relative_to(root)): batch.digest(log)}))
+    with (patch.object(subprocess, "Popen", side_effect=launch), patch.object(native, "validate_runtime", return_value={}),
+          patch.object(native, "make_invocation", side_effect=lambda tool, baseline, reads, cwd, threads, **kw:
+                       Invocation(tool, ("fixture-only",), cwd, {}, (), dict(name="fixture", threads=threads))),
+          patch.object(native, "execute_native", side_effect=native_result)):
+        runpy.run_path(str(TOOLS/"refinement_batch.py"), run_name="__main__")
+
+
 class ContinuationTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("samtools"), "tiny indexing fixture required")
+    def test_parallel_frozen_continuation_only_downstream_native_boundaries(self):
+        from refinement_bundle_fixture import FIXTURE
+        from run_all_runner import WorkspaceLock
+        from workspace_layout import initialize_workspace
+        import lgz_contract
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        layout = initialize_workspace(folder/"frozen")
+        root = layout.root
+        for rel, text in json.loads(FIXTURE.read_bytes())["files"].items():
+            path = layout.path(rel); path.parent.mkdir(parents=True, exist_ok=True); path.write_text(text)
+        layout.path("metadata/prepare_options.tsv").write_text("key\tvalue\nthreads\t2\n")
+        lock = WorkspaceLock(root, "parallel-fixture"); lock.acquire(); self.addCleanup(lock.release)
+        downstream.publish_baseline(root, lock)
+        before = {p:batch.digest(p) for p in root.rglob("*") if p.is_file()}
+        proof = lgz_contract.validate_contract(root)
+        reads = folder/"reads"; reads.write_text(">one\nACGT\n")
+        popen = subprocess.Popen
+        def owner_launch(command, **kwargs):
+            if ("--attempt-guard" not in command and
+                    (Path(command[0]).name, command[1]) not in {("samtools", "faidx"), ("zip", "-rq")}):
+                raise AssertionError(f"forbidden continuation subprocess: {command}")
+            return popen(command, **kwargs)
+        worker = [sys.executable, "-Bc", "import sys;sys.path.insert(0,sys.argv[1]);"
+                  "from test_refinement_batch_parallel import frozen_worker;frozen_worker()", str(TESTS)]
+        tools = ["tgsgapcloser", "lrgapcloser"]
+        with (patch.object(batch, "_worker_command", return_value=worker),
+              patch.dict(os.environ, CGAT_REFINEMENT_SCRATCH=str(folder/"scratch")),
+              patch.object(subprocess, "Popen", side_effect=owner_launch)):
+            code = downstream.run(root, lock, dict(run_id="parallel", selected=tools, tools=",".join(tools),
+                                  groups=dict(hifi=[str(reads)], ont=[])), max_parallel_tools=2)
+        state = json.loads(next(layout.path(".runtime/refinement/batches").glob("*.json")).read_bytes())
+        self.assertEqual(code, 0, state["tools"])
+        self.assertEqual({r["status"] for r in state["tools"].values()}, {"published"})
+        self.assertEqual(lgz_contract.validate_contract(root), proof)
+        self.assertEqual({p:batch.digest(p) for p in before}, before)
+        added = [str(p.relative_to(root)) for p in root.rglob("*") if p.is_file() and p not in before]
+        self.assertFalse([p for p in added if not p.startswith(("04_refinement/", ".runtime/refinement/", "05_final/",
+                                                               "06_report/", "07_delivery/", "08_refinement_jobs/"))])
+
     @unittest.skipUnless(shutil.which("samtools"), "tiny samtools faidx fixture required")
     def test_frozen_lgz_proof_is_read_only_during_downstream_publication(self):
         import lgz_contract
@@ -315,13 +805,17 @@ class TelomereParallelTests(unittest.TestCase):
             return json.loads(p.read_text())
 
         with patch.dict(sys.modules, telomere_alignment_cache=SimpleNamespace(validate_producer_receipt=validate)):
-            self.assertTrue(tel._producer_receipts_match(layout, recipe))
+            for marker in ({"shared_alignment_producer": row}, {"shared_alignment_producers": [row]}, recipe):
+                self.assertTrue(tel._producer_receipts_match(layout, marker))
+            self.assertFalse(tel._producer_receipts_match(layout, dict(recipe, shared_alignment_producer=None)))
+            broken = dict(row, producer_receipt_relpath="missing")
+            self.assertFalse(tel._producer_receipts_match(layout, dict(shared_alignment_producer=broken)))
             row["uncompressed_sha256"] = "0" * 64
             self.assertFalse(tel._producer_receipts_match(layout, recipe))
         with patch.dict(sys.modules, telomere_alignment_cache=None):
             self.assertFalse(tel._producer_receipts_match(layout, recipe))
 
-    def test_partial_publication_one_parent_transaction(self):
+    def fixture(self, selected="degap,teloclip"):
         import telomere_batch as tel
         from telomere_baseline import scan
         from telomere_config import save
@@ -348,7 +842,7 @@ class TelomereParallelTests(unittest.TestCase):
                        path_sha256="2" * 64, provenance_sha256="3" * 64, considered={}, parent_metrics={})
         reads = folder / "reads.fa"
         reads.write_text(">one\nACGT\n")
-        req = save(layout.root, {"--telomere-tools": [["degap,teloclip"]]}, "tel-parallel",
+        req = save(layout.root, {"--telomere-tools": [[selected]]}, "tel-parallel",
                    {"hifi": [str(reads)], "ont": []})
 
         def census(layout, q3, parent):
@@ -356,9 +850,55 @@ class TelomereParallelTests(unittest.TestCase):
             return RULES, dict(motif="TTAGGG", targets=["chr.R"], q3=before, before=before, discordant=[],
                                q3_status={k: "unresolved" for k in before}, skip=None, counts={"TTAGGG": 1})
 
-        with (patch.object(tel, "resolve", return_value=(parent, lineage, {str(genome): sha})),
-              patch.object(tel, "census", side_effect=census), patch.object(batch, "_worker_command", worker_command)):
-            code = tel.run(layout, lock, req, 4, max_parallel_tools=2)
+        self.enterContext(patch.object(tel, "resolve", return_value=(parent, lineage, {str(genome): sha})))
+        self.enterContext(patch.object(tel, "census", side_effect=census))
+        self.enterContext(patch.object(batch, "_worker_command", worker_command))
+        return tel, layout, lock, req
+
+    def test_cancel_and_resume_verified_native_without_early_publication(self):
+        tel, layout, lock, req = self.fixture()
+        mode = layout.root/"tel-scenario"
+        mode.write_text("cancel")
+        with patch.dict(os.environ, CGAT_TEST_OWNER=str(os.getpid())):
+            with self.assertRaises(downstream.Terminated):
+                tel.run(layout, lock, req, 8, max_parallel_tools=2)
+        self.assertIsNone(tel.current(layout))
+        journal = json.loads(next(layout.path(".runtime/telomere/batches").glob("*.json")).read_bytes())
+        old = journal["tools"]["teloclip"]
+        self.assertEqual((journal["status"], old["status"]), ("interrupted", "native_completed"))
+        mode.write_text("resume")
+        with patch.object(tel, "_matching_tool_runtime", return_value=True):
+            self.assertEqual(tel.run(layout, lock, dict(req,run_id="resume"), 8, max_parallel_tools=2), 0)
+        hit = tel.current(layout)["tools"]["teloclip"]
+        self.assertEqual(hit["reused_from"], old["attempt"])
+        self.assertNotEqual(hit["request_attempt"], hit["attempt"])
+        self.assertFalse(hit["native_executed"])
+
+    def test_two_cpu_pipeline_minima_serialize_and_bound_descendants(self):
+        tel, layout, lock, req = self.fixture("teloclip,telocomp")
+        (layout.root/"tel-scenario").write_text("pipeline")
+        self.assertEqual(tel.run(layout, lock, req, 2, max_parallel_tools=2), 0)
+        last = 0
+        for tool in ("teloclip", "telocomp"):
+            job, = layout.path(f"04_refinement/automatic/telomere/lgz/{tool}/02_jobs").iterdir()
+            for file in job.glob("stage-*"):
+                ns, cpus = json.loads(file.read_bytes())
+                self.assertGreaterEqual(ns, last)
+                self.assertLessEqual(len(cpus), 2)
+            self.assertEqual(len(list(job.glob("stage-*"))),4)
+            last = int((job/"pipeline-end").read_text())
+
+    def test_partial_publication_one_parent_transaction(self):
+        tel, layout, lock, req = self.fixture()
+        client = telemetry.open_session(layout.root, "tel-parallel", "tel_standalone", threads=8, fresh=True)
+        try:
+            code = tel.run(layout, lock, req, 8, max_parallel_tools=2)
+        finally:
+            telemetry.close_session(client, 1)
+        path = layout.path(".runtime/metrics/stage_resources.json")
+        until(path.exists)
+        row = json.loads(path.read_bytes())["resource_profile"]["unit_metrics"]["tel.telseeker"][0]
+        self.assertEqual((row["status"], row["execution"]), ("failed", "computed"))
         self.assertEqual(code, 1)
         state = tel.current(layout)
         self.assertEqual(state["tools"]["degap"]["status"], "failed")

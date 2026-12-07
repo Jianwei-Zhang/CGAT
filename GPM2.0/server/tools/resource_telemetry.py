@@ -2329,9 +2329,9 @@ class Client:
         self.pending = {}
         self.wait = {}
 
-    def send(self, k, p):
+    def send(self, k, p, *, at_ns=None):
         try:
-            msg = encode([self.secret, k, time.monotonic_ns(), p])
+            msg = encode([self.secret, k, time.monotonic_ns() if at_ns is None else at_ns, p])
             if len(msg) > MAX_LINE:
                 raise ValueError("message too large")
             self.sock.send(msg)
@@ -2487,7 +2487,7 @@ def parent_attempt():
 
 
 def begin(unit, source=None, *, batch=None, tool_attempt=None, parent_variant=None,
-          attempt_id=None, parent_id=None):
+          attempt_id=None, parent_id=None, at_ns=None):
     if not _client:
         return None
     try:
@@ -2505,6 +2505,7 @@ def begin(unit, source=None, *, batch=None, tool_attempt=None, parent_variant=No
                 tool_attempt=tool_attempt,
                 parent_variant=parent_variant,
             ),
+            **({"at_ns": at_ns} if at_ns is not None else {}),
         )
         if batch:
             _client.batches.add(batch)
@@ -2531,7 +2532,7 @@ def phase(unit, source=None, **fields):
         end(a, "interrupted" if isinstance(exc, KeyboardInterrupt) else "failed" if exc else state["status"])
 
 
-def end(a, status="success", execution="unknown", *, origin=None, cache=None, rss=None, cpu=None):
+def end(a, status="success", execution="unknown", *, origin=None, cache=None, rss=None, cpu=None, at_ns=None):
     if a and _client:
         _client.receive()
         _client.send(
@@ -2545,15 +2546,16 @@ def end(a, status="success", execution="unknown", *, origin=None, cache=None, rs
                 single_max_rss_bytes=rss,
                 wait_cpu_s=cpu,
             ),
+            **({"at_ns": at_ns} if at_ns is not None else {}),
         )
 
 
-def outcome(a, record, result=None):
+def outcome(a, record, result=None, *, at_ns=None):
     if not _client or not a:
         return
     reused = record.get("reused_from") or record.get("native_reused")
     status = record.get("status")
-    failed = status in ("failed", "invalidated")
+    failed = status in ("failed", "invalidated", "interrupted")
     skipped = status not in ("staged", "published") and not failed
     origin = record.get("native_origin") or record.get("reused_from")
     cache = "prior_hit" if reused else None
@@ -2576,7 +2578,7 @@ def outcome(a, record, result=None):
         pass
     end(
         a,
-        "failed" if failed else "skipped" if skipped else "success",
+        "interrupted" if status == "interrupted" else "failed" if failed else "skipped" if skipped else "success",
         "cache_reused"
         if reused
         else "not_run"
@@ -2585,7 +2587,7 @@ def outcome(a, record, result=None):
         if record.get("native_executed") or not failed
         else "unknown",
         origin=origin if isinstance(origin, str) else None,
-        cache=cache,
+        cache=cache, at_ns=at_ns,
     )
 
 
