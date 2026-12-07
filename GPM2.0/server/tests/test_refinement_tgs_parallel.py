@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import contextmanager
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"tools"))
@@ -24,6 +25,11 @@ NAIVE = "15e1b16228facc657910c324e58e14db75088f8483b362898f1ac74a425341bb"
 
 def fasta(path, records):
     path.write_text("".join(f">{name}\n{seq}\n" for name, seq in records))
+
+
+def broker_sample():
+    from lgz_core.job_headroom import FastSample
+    return FastSample(time.monotonic(), *([16 << 30]*4), 0, "fixture")
 
 
 class ParallelTests(unittest.TestCase):
@@ -134,9 +140,6 @@ class ParallelTests(unittest.TestCase):
         attempt(["--split-prefix", "foo", *self.argv()])
         attempt(["-c", *self.argv()])
         attempt(self.argv("2G"))
-        attempt(CGAT_RESOURCE_BROKER="/does-not-exist")
-        with patch.object(tgs, "native_cutoff", side_effect=tgs.SerialOnly):
-            attempt()
         with patch.object(tgs, "MM_VERSION", "unqualified"):
             attempt()
         with patch.object(tgs, "MM_SHA", "unqualified"):
@@ -146,13 +149,6 @@ class ParallelTests(unittest.TestCase):
             with patch.dict(os.environ, CGAT_TGS_PARALLEL_PARTS="2"):
                 self.assertIsNone(tgs.parallel_command(self.real, argv, binding, self.out, p, lambda: None))
         with patch.object(tgs.shutil, "disk_usage", return_value=shutil.disk_usage(self.root)._replace(free=0)):
-            attempt()
-        # Denial after first part has produced valid PAF still cannot leak it.
-        def late_denial(cmd, req, out, err):
-            if cmd[cmd.index("-f")+1] != "0.005":
-                raise tgs.SerialOnly
-            return subprocess.run(cmd, stdout=out, stderr=err).returncode
-        with patch.object(tgs, "broker_runner", return_value=late_denial):
             attempt()
         # File size > I yet one exact native part (equality consumes the next record).
         fasta(self.target, [("a", self.a[:6000]), ("b", self.b[:5])])
@@ -184,11 +180,8 @@ class ParallelTests(unittest.TestCase):
             from resource_broker import ResourceBroker
         except ImportError:
             self.skipTest("requires the shared broker branch")
-        from lgz_core.job_headroom import FastSample
-        def sample():
-            return FastSample(time.monotonic(), *([16 << 30]*4), 0, "fixture")
         journal = self.root/"journal"
-        ledger = ResourceLedger(4, sampler=sample)
+        ledger = ResourceLedger(4, sampler=broker_sample)
         with ResourceBroker(ledger, runtime_dir=self.root/"broker", journal_path=journal) as broker:
             with patch.dict(os.environ, broker.env_overlay("gap.tgsgapcloser:fixture")):
                 self.trial(self.argv(), SERIAL, run=tgs.broker_runner())
@@ -197,28 +190,56 @@ class ParallelTests(unittest.TestCase):
         for op in ("grant", "started", "finished"):
             self.assertEqual(ops.count(op), 2)
 
-    def test_unit_publish_replay_and_tamper(self):
+    def execute(self, i, *, args=None, inputs=None, runner=None, env=None, hooks=None):
+        """Enter the real wrapper with native redirections. Fork keeps test
+        monkeypatches private and lets us inspect the exact post-exit files."""
         self.qualified()
-        def execute(i):
-            rid = str(i)*32
-            base = tgs.automatic_dir(self.root, "tgsgapcloser")
-            jobs, native = base/"02_jobs"/rid, base/"03_native"/rid
-            jobs.mkdir(parents=True); native.mkdir(parents=True)
-            helpers = tgs.helper_hashes("tgsgapcloser")
-            req = dict(schema="cgat.native-refinement-launch", run_id=rid, tool="tgsgapcloser", root=str(self.root),
-                       jobs=str(jobs), cwd=str(native), helpers=helpers, input_snapshots={},
-                       session=dict(threads=4, helpers=helpers, native_binding={}),
-                       command=["bash", str(self.real.parent/"tgsgapcloser"), "--ne", "--output", str(native/"tgs")])
-            tgs.seal(jobs/tgs.REQUEST, req)
-            tgs.TgsUnits(req, create=True)
-            tgs.seal(jobs/tgs.OWNER, dict(status="running", run_id=rid, request_sha256=tgs.digest(jobs/tgs.REQUEST),
-                                         pid=os.getpid(), start=tgs.process_identity(os.getpid())))
+        rid = f"{i:032x}"
+        base = tgs.automatic_dir(self.root, "tgsgapcloser")
+        jobs, native = base/"02_jobs"/rid, base/"03_native"/rid
+        jobs.mkdir(parents=True); native.mkdir(parents=True)
+        argv = list(args or self.argv())
+        if inputs:
+            argv[-2:] = list(map(str, inputs(native)))
+        helpers = tgs.helper_hashes("tgsgapcloser")
+        req = dict(schema="cgat.native-refinement-launch", run_id=rid, tool="tgsgapcloser", root=str(self.root),
+                   jobs=str(jobs), cwd=str(native), helpers=helpers, input_snapshots={},
+                   session=dict(threads=4, helpers=helpers, native_binding={}),
+                   command=["bash", str(self.real.parent/"tgsgapcloser"), "--ne", "--output", str(native/"tgs")])
+        tgs.seal(jobs/tgs.REQUEST, req)
+        store = tgs.TgsUnits(req, create=True)
+        tgs.seal(jobs/tgs.OWNER, dict(status="running", run_id=rid, request_sha256=tgs.digest(jobs/tgs.REQUEST),
+                                     pid=os.getpid(), start=tgs.process_identity(os.getpid())))
+        pid = os.fork()
+        if not pid:
             with (native/"tgs.fill.paf").open("wb") as out, (native/"map.log").open("wb") as log:
-                proc = subprocess.run([sys.executable, "-IB", tgs.__file__, "--request", jobs/tgs.REQUEST,
-                                       "--program", "minimap2", "--", *self.argv()], cwd=native,
-                                      env=dict(os.environ, CGAT_TGS_PARALLEL_PARTS="2"), stdout=out, stderr=log)
-            return proc.returncode, jobs, native
-        rc, jobs, native = execute(1)
+                os.dup2(out.fileno(), 1); os.dup2(log.fileno(), 2)
+                os.chdir(native)
+                os.environ.update(CGAT_TGS_PARALLEL_PARTS="2")
+                os.environ.update(env or {})
+                if runner:
+                    tgs.broker_runner = lambda: runner
+                try:
+                    if hooks:
+                        hooks()
+                    code = store.run("minimap2", argv)
+                except BaseException as exc:
+                    os.write(2, f"{type(exc).__name__}: {exc}\n".encode())
+                    code = 2
+                os._exit(code)
+        return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), jobs, native
+
+    def failed(self, i, **kw):
+        rc, jobs, native = self.execute(i, **kw)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual((native/"tgs.fill.paf").read_bytes(), b"")
+        self.assertFalse(list(jobs.rglob(tgs.RECEIPT)))
+        self.assertFalse(list(native.glob(".tgs-streams-*")))
+        self.assertFalse(list(jobs.rglob("parts-*")))
+        return jobs, (native/"map.log").read_text()
+
+    def test_unit_publish_replay_and_tamper(self):
+        rc, jobs, native = self.execute(1)
         self.assertEqual(rc, 0, (native/"map.log").read_text())
         self.assertEqual(tgs.digest(native/"tgs.fill.paf"), SERIAL)
         receipt, = jobs.glob("native_units/*/"+tgs.RECEIPT)
@@ -226,15 +247,181 @@ class ParallelTests(unittest.TestCase):
         self.assertEqual(producer["schema_version"], 2)
         self.assertEqual(set(producer["artifacts"]), {"parallel.json", "stdout.paf", "stderr.log", "part-0.log", "part-1.log"})
         self.assertFalse(list(native.glob(".tgs-merge-*")))
-        rc, jobs2, native2 = execute(2)
+        rc, jobs2, native2 = self.execute(2)
         self.assertEqual(rc, 0, (native2/"map.log").read_text())
         copy = tgs.checked_json(self.root, jobs2/"native_units"/producer["key"]/tgs.RECEIPT)
         self.assertEqual(copy["origin"]["receipt_sha256"], tgs.digest(receipt))
         self.assertEqual(tgs.digest(native2/"tgs.fill.paf"), SERIAL)
         (receipt.parent/"part-1.log").write_text("altered sealed diagnostic")
-        rc, _, failed = execute(3)
+        rc, _, failed = self.execute(3)
         self.assertNotEqual(rc, 0)
         self.assertEqual((failed/"tgs.fill.paf").read_bytes(), b"")
+
+    def test_mutations_across_worker_launch(self):
+        def mutate(p):
+            st = p.stat()
+            p.chmod(0o600)
+            p.write_bytes(re.sub(rb"(?m)^[ACGT]+$", lambda m: b"N"*len(m[0]), p.read_bytes()))
+            os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+        for i, what in enumerate(("shard", "query", "original_query"), 10):
+            with self.subTest(what=what):
+                def worker(cmd, req, out, err):
+                    if req["attempt"].endswith(":0"):
+                        mutate({"shard": Path(cmd[-2]), "query": Path(cmd[-1]), "original_query": self.query}[what])
+                    return subprocess.run(cmd, stdout=out, stderr=err).returncode
+                _, diag = self.failed(i, runner=worker)
+                self.assertRegex(diag, "input changed|source changed|live inputs")
+
+    def test_configured_broker_failure_is_not_a_serial_license(self):
+        env = dict(CGAT_RESOURCE_BROKER=str(self.root/"bad-socket"), CGAT_RESOURCE_SCOPE="fixture", CGAT_RESOURCE_TOKEN="fixture")
+        _, diag = self.failed(1, env=env)
+        self.assertIn("broker", diag.lower())
+        try:
+            from resource_broker import BrokerUnavailableError
+        except ModuleNotFoundError:
+            class BrokerUnavailableError(RuntimeError): pass
+        def worker(cmd, req, out, err):
+            if req["attempt"].endswith(":0"):
+                return subprocess.run(cmd, stdout=out, stderr=err).returncode
+            raise BrokerUnavailableError("injected supervision loss")
+        _, diag = self.failed(2, runner=worker)
+        self.assertIn("injected supervision loss", diag)
+
+    def test_mixed_tail_failures_are_both_observed(self):
+        barrier = threading.Barrier(2, timeout=5)
+        def worker(cmd, req, out, err):
+            i = int(req["attempt"].rsplit(":",1)[1])
+            if i in (1,2):
+                barrier.wait()
+                if i == 1:
+                    raise RuntimeError("lost supervisor")
+                err.write(b"failed native worker\n")
+                return 17
+            return subprocess.run(cmd, stdout=out, stderr=err).returncode
+        jobs, diag = self.failed(1, args=self.argv("6k"), runner=worker)
+        self.assertIn("lost supervisor", diag)
+        self.assertIn("exit 17", diag)
+        self.assertEqual(next(jobs.rglob("failed-part-2.log")).read_bytes(), b"failed native worker\n")
+
+    def test_invalid_native_evidence_never_restarts(self):
+        for i, fault in enumerate(("malformed paf", "no terminal timing", "false stats", "index count", "cutoff"), 1):
+            with self.subTest(fault=fault):
+                def worker(cmd, req, out, err):
+                    r = subprocess.run(cmd, capture_output=True, check=True)
+                    raw = r.stderr
+                    if fault == "no terminal timing":
+                        raw = raw.split(b"\n[M::main] Real time:")[0]
+                    elif fault == "false stats":
+                        raw = re.sub(rb"(?m)^\[M::mm_idx_stat::.*; total length:", b"[M::mm_idx_stat::garbage] fabricated; total length:", raw)
+                        raw += b"[M::mm_mapopt_update::0.001*1.00] mid_occ = 999 broken\n"
+                    elif fault == "index count":
+                        raw = raw.replace(b"index for 2 target", b"index for 1 target")
+                    elif fault == "cutoff" and req["attempt"].endswith(":1"):
+                        raw = raw.replace(b"mid_occ = 50", b"mid_occ = 51")
+                    err.write(raw); out.write(r.stdout + (b"invalid row\n" if fault == "malformed paf" else b""))
+                    return 0
+                jobs, diag = self.failed(i, runner=worker)
+                self.assertTrue(list(jobs.rglob("failed-part-*.log")), diag)
+
+    def test_nonzero_exit_precedes_bad_grant(self):
+        try:
+            from resource_broker import BrokerClient
+        except ImportError:
+            self.skipTest("requires the shared broker client")
+        def fail(client, cmd, *, req_dict, stdout, stderr):
+            stderr.write(b"native exit 17 with a bad grant\n")
+            return 17, {"cpu": 0}
+        env = dict(CGAT_RESOURCE_BROKER=str(self.root/"fixture"), CGAT_RESOURCE_SCOPE="fixture", CGAT_RESOURCE_TOKEN="fixture")
+        _, diag = self.failed(1, env=env, hooks=lambda: setattr(BrokerClient, "run_supervised", fail))
+        self.assertIn("exit 17", diag)
+
+    def test_scratch_reservations_span_staging_to_publication(self):
+        active = []
+        reserve, stage, replace = tgs.scratch_budget, tgs.staged_input, os.replace
+        @contextmanager
+        def tracked(parent, size):
+            with reserve(parent, size):
+                active.append(size)
+                try:
+                    yield
+                finally:
+                    active.pop()
+        def staged(*args):
+            self.assertEqual(len(active), 2)
+            return stage(*args)
+        def publish(src, dst):
+            if Path(dst).name == "tgs.fill.paf":
+                self.assertEqual(len(active), 2)
+            return replace(src, dst)
+        def hooks():
+            tgs.scratch_budget, tgs.staged_input, os.replace = tracked, staged, publish
+        rc, _, native = self.execute(1, hooks=hooks)
+        self.assertEqual(rc, 0, (native/"map.log").read_text())
+
+    def test_zero_minimizers_and_unbounded_opt_in(self):
+        fasta(self.target, [("empty", "N"*6500), ("hit", self.a[:6500])]); fasta(self.query, [("q", self.a[:3000])])
+        args = self.argv("6k")
+        serial, occ = self.native(args)
+        self.assertEqual(occ, [500, 500]); self.assertTrue(serial)
+        rc, jobs, native = self.execute(1, args=args, env={"CGAT_TGS_PARALLEL_PARTS":"9"*5000})
+        self.assertEqual(rc, 0, (native/"map.log").read_text())
+        self.assertEqual((native/"tgs.fill.paf").read_bytes(), serial)
+        self.assertEqual(tgs.checked_json(self.root, next(jobs.rglob(tgs.MANIFEST)))["mid_occ"], 500)
+
+    def test_publication_boundary_and_partial_replay(self):
+        seal = tgs.seal
+        def sabotage(path, value):
+            seal(path, value)
+            if path.name == tgs.MANIFEST:
+                (path.parent/"part-0.log").write_bytes(b"altered after manifest closure\n")
+        self.failed(1, hooks=lambda: setattr(tgs, "seal", sabotage))
+        rc, producer, native = self.execute(2)
+        self.assertEqual(rc, 0, (native/"map.log").read_text())
+        original = tgs.shutil.copyfileobj
+        def interrupt(src, dst, length=0):
+            if Path(src.name).name == "stdout.paf":
+                dst.write(src.read(8)); raise OSError("forced interruption after 8 bytes")
+            return original(src, dst, length)
+        _, diag = self.failed(3, hooks=lambda: setattr(tgs.shutil, "copyfileobj", interrupt))
+        self.assertIn("after 8 bytes", diag)
+        self.assertEqual(tgs.digest(next(producer.rglob("stdout.paf"))), SERIAL)
+
+    def test_symlinks_stay_on_serial_path(self):
+        for i, what in enumerate(("target", "query", "parent"), 1):
+            def aliases(native):
+                (native/"data").mkdir()
+                t, q = native/"data/t", native/"data/q"
+                shutil.copyfile(self.target, t); shutil.copyfile(self.query, q)
+                if what == "parent":
+                    (native/"alias").symlink_to(native/"data", target_is_directory=True)
+                    return native/"alias/t", q
+                (native/"alias").symlink_to(t if what == "target" else q)
+                return (native/"alias", q) if what == "target" else (t, native/"alias")
+            rc, jobs, native = self.execute(i, inputs=aliases)
+            self.assertEqual(rc, 0, (native/"map.log").read_text())
+            self.assertEqual(tgs.checked_json(self.root, next(jobs.rglob(tgs.RECEIPT)))["schema_version"], 1)
+            self.assertEqual(tgs.digest(native/"tgs.fill.paf"), SERIAL)
+
+    def test_resealed_false_provenance_is_not_a_cache_miss(self):
+        rc, jobs, native = self.execute(1)
+        self.assertEqual(rc, 0, (native/"map.log").read_text())
+        receipt = next(jobs.rglob(tgs.RECEIPT)); manifest = receipt.parent/tgs.MANIFEST
+        v, m = tgs.checked_json(self.root, receipt), tgs.checked_json(self.root, manifest)
+        m["parts"][0]["target_sha256"] = "0"*64
+        tgs.seal(manifest, m); v["artifacts"][tgs.MANIFEST] = tgs.digest(manifest); tgs.seal(receipt,v)
+        _, diag = self.failed(2)
+        self.assertIn("live inputs", diag)
+        v["execution"]["computed"] = False; tgs.seal(receipt,v)
+        _, diag = self.failed(3)
+        self.assertIn("sealed parallel producer", diag)
+
+    def test_independent_summary_anchor(self):
+        rc, jobs, native = self.execute(1)
+        self.assertEqual(rc, 0, (native/"map.log").read_text())
+        store = tgs.TgsUnits(tgs.checked_json(self.root, jobs/tgs.REQUEST)); store.write_summary(0)
+        receipt = next(jobs.rglob(tgs.RECEIPT)); v = tgs.checked_json(self.root, receipt)
+        v["execution"]["seconds"] += 1; tgs.seal(receipt,v)
+        self.failed(2)
 
 
 if __name__ == "__main__":
