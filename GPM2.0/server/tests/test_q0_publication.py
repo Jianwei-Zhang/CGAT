@@ -144,6 +144,24 @@ class Q0PublicationTests(unittest.TestCase):
         roles = {r["contig_name"]: r for r in read_tsv(root / "metadata/grt_contig_roles.tsv")}
         self.assertEqual(roles["a"]["donor_eligible"], "true")
 
+    def test_uncertified_freeze_survives_new_builder_identity(self):
+        fixture, _ = bridge_fixture()
+        root = complete_workspace(fixture, self.directory)
+        self.assertEqual(run_prepare(root).returncode, 0)
+        before = {
+            name: (root / name).read_bytes()
+            for name in (FREEZE, SELECTION, "grt/checkpoints/donor_freeze.json")
+        }
+        args = argparse.Namespace(server_dir=root, threads=1)
+        with (
+            mock.patch.object(producer, "publication_identity", return_value="new-science"),
+            mock.patch.object(
+                producer, "build_backbone", side_effect=AssertionError("must not replay on published root")
+            ),
+        ):
+            producer.prepare(args)
+        self.assertEqual(before, {name: (root / name).read_bytes() for name in before})
+
     def test_reordering_dataset_metadata_preserves_q0_source_choices(self):
         fixture, truth = bridge_fixture()
         root = complete_workspace(fixture, self.directory)
@@ -161,9 +179,9 @@ class Q0PublicationTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(dict(read_fasta(root / "grt/q/q0.fa")), {"chr1": truth[2600:]})
         self.assertEqual((root / "metadata/grt_q_segments.tsv").read_bytes(), before)
-        self.assertEqual(read_tsv(root / "metadata/grt_recipe.tsv")[0]["primary_dataset"], "c")
-        self.assertFalse(stale.exists())
-        self.assertFalse(stale_metadata.exists())
+        self.assertEqual(read_tsv(root / "metadata/grt_recipe.tsv")[0]["primary_dataset"], "a")
+        self.assertTrue(stale.exists())
+        self.assertTrue(stale_metadata.exists())
 
     def test_original_n_gap_provenance_and_occupancy_are_frozen(self):
         fixture = EvidenceFixture()
@@ -248,7 +266,10 @@ class Q0PublicationTests(unittest.TestCase):
         root = complete_workspace(fixture, self.directory)
         self.assertEqual(run_prepare(root).returncode, 0)
         before = {name: (root / name).read_bytes() for name in (FREEZE, SELECTION, "grt/q/q0.fa")}
-        args = argparse.Namespace(server_dir=root, reads=[], reads_qc="standard", meryl="meryl", merqury="merqury.sh",
+        cold = self.directory / "fresh"
+        cold.mkdir()
+        staging = complete_workspace(fixture, cold)
+        args = argparse.Namespace(server_dir=staging, reads=[], reads_qc="standard", meryl="meryl", merqury="merqury.sh",
                                   craq="craq", threads=2, memory_gb=80, kmer_size=21)
         real = producer.stage_selection
         def corrupt(*args, **kwargs):
@@ -259,6 +280,7 @@ class Q0PublicationTests(unittest.TestCase):
         with mock.patch.object(producer, "stage_selection", side_effect=corrupt), contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(SystemExit, "cannot be reconstructed"):
                 producer.prepare(args)
+        self.assertFalse((staging / FREEZE).exists())
         self.assertEqual({name: (root / name).read_bytes() for name in before}, before)
 
     def test_direct_repair_context_preserves_q0_selection_evidence(self):

@@ -379,6 +379,7 @@ def validate_step1_candidates(
 def arbitrate_structural_candidates(
     candidates: list[dict[str, object]],
     gaps: list[dict[str, object]],
+    *, source_guard=None,
 ) -> list[dict[str, object]]:
     """Choose deterministic fixer edits in chromosome/gap order.
 
@@ -429,6 +430,7 @@ def arbitrate_structural_candidates(
         eligible = sorted(
             (row for row in rows if row.get("outcome") == "candidate"),
             key=lambda row: (
+                row.get("assignment_decision", {}).get("tier", 0),
                 -reference_overlap_score(row),
                 -float(row["identity"]),
                 -int(row["aligned_length"]),
@@ -454,23 +456,24 @@ def arbitrate_structural_candidates(
                 row["outcome"] = "rejected"
                 row["reason"] = f"structural_edit_partially_overlaps_gap:{partial['object_id']}"
         eligible = [row for row in eligible if row.get("outcome") == "candidate"]
-        selected = next(
-            (
-                row
-                for row in eligible
-                if not any(
-                    intervals_overlap(
-                        int(row["input_start"]),
-                        int(row["input_end"]),
-                        int(occupied["input_start"]),
-                        int(occupied["input_end"]),
-                    )
-                    for occupied in accepted_by_chr[chromosome]
-                )
-            ),
-            None,
-        )
+        selected = None
         for row in eligible:
+            if any(
+                intervals_overlap(
+                    int(row["input_start"]), int(row["input_end"]), int(o["input_start"]), int(o["input_end"])
+                )
+                for o in accepted_by_chr[chromosome]
+            ):
+                continue
+            if source_guard is not None:
+                row["interval_edit_kind"] = "remove"
+                rejection = source_guard.try_accept(row)
+                if rejection:
+                    row.update(outcome="rejected", reason=rejection)
+                    continue
+            selected=row;break
+        for row in eligible:
+            if row.get("outcome") != "candidate": continue
             if row is selected:
                 row["outcome"] = "accepted"
                 row["reason"] = "accepted_by_structural_gap_order"
@@ -674,7 +677,9 @@ def run_step1(
     frozen_q0_digest=None,
 ) -> tuple[dict[str, object], bool]:
     stage = "step1"
-    authorization = source_authorization or SourceAuthorization.load(server_dir, sources)
+    authorization = source_authorization or SourceAuthorization.load(server_dir, sources, stage="step1")
+    if authorization.assignment_policy:
+        authorization.assignment_policy.paths = input_paths
     authorization.validate_paths(input_paths)
     if repair_mode not in REPAIR_MODES:
         fail(f"unsupported Step1 repair mode: {repair_mode}")
@@ -689,6 +694,7 @@ def run_step1(
         "engine_sha256": ENGINE_SHA256,
         "stage": stage,
         "source_authorization": authorization.fingerprint,
+        **({"assignment_policy": authorization.assignment_policy.binding, "assignment_proof_inputs": authorization.assignment_policy.input_identity} if authorization.assignment_policy else {}),
         "q_version": "q0",
         "q_source_sha256": q_input_sha256,
         "q_segments_sha256": json_hash(input_q_rows),
@@ -726,6 +732,8 @@ def run_step1(
     fingerprint = json_hash(fingerprint_payload)
     cached = checkpoint_result(server_dir, stage, fingerprint)
     if cached is not None:
+        if authorization.assignment_policy:
+            authorization.assignment_policy.verify_cached_evidence("step1")
         print(f"LGZ step1 cache hit: {fingerprint}")
         return cached, True
     invalidate_step12_from(server_dir, stage)
@@ -751,6 +759,9 @@ def run_step1(
             return OverlapSupport(sources, ReferenceSupport(authorization.reference_placements,
                                   authority=authorization.fingerprint, fences=authorization.fences))
 
+        if authorization.assignment_policy:
+            (temporary / "assignment_snapshot.json").write_bytes(authorization.assignment_policy.payload)
+
         def resolve_fences(chromosome, rows):
             clipped = fenced_edge_rows(rows, authorization.fences)
             if not clipped:
@@ -758,13 +769,15 @@ def run_step1(
             gaps = gap_objects(chromosome, "q0", input_records[chromosome])
             structural = build_structural_pool(gaps, rows, members_by_record, repair_mode,
                 input_paths=input_paths, sources=sources, input_records=input_records,
-                use_index=execution_profile == 'optimized', overlap_support=overlap_support())
+                use_index=execution_profile == 'optimized', overlap_support=overlap_support(), assignment_policy=authorization.assignment_policy)
             # The Step1 fixer can absorb complete neighbouring gaps. Do not
             # apply the Step2 single-gap gate to provisional removal guides.
             needed = fence_resolution_partitions(structural, clipped)
             # Use validated addition coordinates, not the untrimmed extraction interval.
             patches, rejected = build_step1_candidates(gaps, rows, members_by_record, donor_records,
                                                        use_index=execution_profile == 'optimized')
+            if authorization.assignment_policy:
+                authorization.assignment_policy.annotate(patches, 'addition', preliminary=True)
             if any(c['outcome'] == 'candidate' and (c['left_line'] in clipped or c['right_line'] in clipped)
                    for c in patches):
                 queries, mapping = build_validation_queries(patches, donor_records)
@@ -800,10 +813,8 @@ def run_step1(
         gaps = [gap for chromosome in chromosome_order for gap in gap_objects(chromosome, "q0", input_records[chromosome])]
         candidates, rejections = build_step1_candidates(gaps, alignments, members_by_record, donor_records,
                                                         use_index=execution_profile == "optimized")
-        patch_candidate_counts = {
-            chromosome: sum(1 for row in candidates if str(row["chr"]) == chromosome)
-            for chromosome in chromosome_order
-        }
+        if authorization.assignment_policy:
+            authorization.assignment_policy.annotate(candidates, 'addition', preliminary=True)
         validation_identities: dict[str, dict[str, str]] = {}
         validation_rows: list[dict[str, object]] = []
         for chromosome in chromosome_order:
@@ -850,6 +861,9 @@ def run_step1(
         validate_step1_candidates(candidates, validation_rows, members_by_record, rejections)
         reject_candidates_spanning_other_gaps(candidates, gaps, rejections)
         annotate_candidate_fragments(candidates, donor_members, fragment_rows)
+        if authorization.assignment_policy:
+            authorization.assignment_policy.annotate(candidates, "addition")
+        patch_candidate_counts = {chrom:sum(row['chr']==chrom and row.get('assignment_decision',{}).get('status')!='rejected' for row in candidates) for chrom in chromosome_order}
         arbitration_pool = {id(row) for row in candidates if row.get("outcome") == "candidate"}
         patch_candidates = arbitrate(
             candidates, consumed,
@@ -903,8 +917,14 @@ def run_step1(
                         members_by_record,
                         repair_mode=repair_mode,
                         use_index=execution_profile == "optimized",
-                        input_paths=input_paths, sources=sources, input_records=input_records,
+                        input_paths=input_paths,
+                        sources=sources,
+                        input_records=input_records,
                         overlap_support=final_overlap_support,
+                        assignment_policy=authorization.assignment_policy,
+                        source_guard=authorization.frame(input_paths, donor_set["donor_set_id"], "q0")
+                        if authorization.assignment_policy
+                        else None,
                     )
                 )
             accepted_count = sum(
@@ -1161,6 +1181,10 @@ def run_step1(
         write_tsv(temporary / "candidates.tsv", CANDIDATE_FIELDS, candidate_table_rows(candidates))
         write_tsv(temporary / "rejections.tsv", REJECTION_FIELDS, rejections)
         write_tsv(temporary / "q_segments.tsv", Q_SEGMENT_FIELDS, q_rows)
+        if authorization.assignment_policy:
+            from .donor_assignment_policy import audit_rows
+
+            atomic_write_json(temporary/'assignment_decisions.json', audit_rows(candidates))
         attach_authorizations(evidence_rows, candidates)
         write_tsv(temporary / "evidence.tsv", EVIDENCE_FIELDS, evidence_rows)
         write_tsv(temporary / "usage.tsv", USAGE_FIELDS, usage_rows)
@@ -1326,11 +1350,11 @@ def build_step1_structural_fallback_candidates(
     alignments: list[dict[str, object]],
     members_by_record: dict[str, dict[str, str]],
     repair_mode: str = DEFAULT_REPAIR_MODE,
-    *, use_index: bool = False, input_paths=None, sources=None, input_records=None, overlap_support=None,
+    *, use_index: bool = False, input_paths=None, sources=None, input_records=None, overlap_support=None, assignment_policy=None, source_guard=None,
 ) -> list[dict[str, object]]:
     """Build the upstream PatchRepair fixer branch without inserting D0 bases."""
     candidates = build_structural_pool(gaps, alignments, members_by_record, repair_mode, use_index=use_index,
-        input_paths=input_paths, sources=sources, input_records=input_records, overlap_support=overlap_support)
+        input_paths=input_paths, sources=sources, input_records=input_records, overlap_support=overlap_support, assignment_policy=assignment_policy)
     for candidate in candidates:
         candidate.update(
             {
@@ -1344,7 +1368,7 @@ def build_step1_structural_fallback_candidates(
                 "final_path_segment_id": "",
             }
         )
-    return arbitrate_structural_candidates(candidates, gaps)
+    return arbitrate_structural_candidates(candidates, gaps, source_guard=source_guard)
 
 
 

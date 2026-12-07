@@ -220,6 +220,7 @@ def dataset_paths(
     for t in refs:
         parts, raw, oriented = [], [], []
         spill = penalty = 0
+        shadow = []
         previous_end = -1
         for start, end, q, st in sorted(placed[t], key=lambda row: (row[0], -row[1], row[2])):
             if end <= previous_end:
@@ -257,7 +258,9 @@ def dataset_paths(
             trusted = [h for h in queries[q] if _trusted_hit(*h[6:])]
             off = covered_bp(h[:2] for h in trusted) - covered_bp(h[:2] for h in trusted if h[3] == t)
             spill += off
-            if off >= 1_000_000 and 20 * off >= q[2] - q[1]:
+            if off >= 250_000 and 20 * off >= q[2] - q[1]:
+                shadow.append((q, off))
+            if off >= 1_000_000:
                 penalty += off
             for hit in queries[q]:
                 if hit[3] == t:
@@ -269,7 +272,7 @@ def dataset_paths(
             if informative
             else 0
         )
-        result[t] = PathScore(ds, tuple(parts), covered_bp(raw), covered_bp(oriented), n_gaps, spill, penalty)
+        result[t] = PathScore(ds, tuple(parts), covered_bp(raw), covered_bp(oriented), n_gaps, spill, penalty, tuple(shadow))
     return result
 
 

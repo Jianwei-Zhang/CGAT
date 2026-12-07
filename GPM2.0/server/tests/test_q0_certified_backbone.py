@@ -110,16 +110,17 @@ class PolicyTests(unittest.TestCase):
         self.assertIsNone(clip_hit((0, 10, "+", "ref", 10, 20, 60, False), 4, 6, b"4=2I1X2D3="))
 
     def test_guard_measures_true_coverage_against_the_same_pool(self):
-        def choose(coverage, gaps):
+        def choose(coverage, gaps, residual=0):
             a = PathScore("a", ("x",), 10000, 10000, 0, 4000, 4000)
-            b = PathScore("b", ("y",), coverage, coverage, gaps)
+            b = PathScore("b", ("y",), coverage, coverage, gaps, residual, residual)
             win, diag = guarded_select([a, b], 10000)
             return win.ds, diag["reverted"]
 
         self.assertEqual(choose(9500, 0), ("b", None))
         self.assertEqual(choose(9499, 0), ("a", "coverage_loss_gt_5pp"))
         self.assertEqual(choose(9900, 1), ("b", None))
-        self.assertEqual(choose(9899, 1), ("a", "coverage_loss_gt_1pp_and_more_gaps"))
+        self.assertEqual(choose(9899, 1), ("b", None))
+        self.assertEqual(choose(9899, 1, residual=1), ("a", "coverage_loss_gt_1pp_and_more_gaps"))
 
     def test_live_fences_on_guides_edits_and_adjacent_arms(self):
         a = authorization()
@@ -207,7 +208,7 @@ class ComponentScoringTests(unittest.TestCase):
             paf = Path(directory) / "ref.paf"
             for length, spill, expected in [
                 (20_000_000, 1_000_000, 1_000_000),
-                (20_000_001, 1_000_000, 0),
+                (20_000_001, 1_000_000, 1_000_000),
                 (10_000_000, 999_999, 0),
             ]:
                 locs = [
@@ -224,6 +225,24 @@ class ComponentScoringTests(unittest.TestCase):
                 key = ("d", "q")
                 p = dataset_paths("d", paf, {"A": length, "B": length}, {key}, {key: range(length)})["A"]
                 self.assertEqual((p.spill, p.penalty), (spill, expected))
+                self.assertEqual(bool(p.shadow), spill >= 250_000 and 20 * spill >= length)
+
+    def test_distributed_subthreshold_spill_is_never_charged_to_path(self):
+        from server.tools.lgz_core.q0_backbone_prepare import dataset_paths
+
+        with tempfile.TemporaryDirectory() as directory:
+            paf = Path(directory) / "result.paf"
+            lines = []
+            seq = {}
+            for i, name in enumerate(("p", "q")):
+                seq["d", name] = range(2000000)
+                for t, a, b, pos in [("A", 0, 1400000, 1400000 * i), ("B", 1400000, 2000000, 0)]:
+                    lines.append(
+                        f"{name}\t2000000\t{a}\t{b}\t+\t{t}\t3000000\t{pos}\t{pos + b - a}\t{b - a}\t{b - a}\t60"
+                    )
+            paf.write_text("\n".join(lines) + "\n")
+            path = dataset_paths("d", paf, {"A": 3000000, "B": 3000000}, set(seq), seq)["A"]
+            self.assertEqual((path.spill,path.penalty,len(path.shadow)),(1200000,0,2))
 
     def test_corrupt_offset_and_duplicate_global_occupancy_fail_validation(self):
         from server.tools.lgz_core.q0_backbone_prepare import Backbone

@@ -100,6 +100,65 @@ def source_catalog(server_dir: Path) -> dict[tuple[str, str], str]:
     return sources
 
 
+def load_assignment_policy(root, frozen, stage, sources):
+    from .donor_assignment_policy import AssignmentPolicy, LocusEvidence, SNAPSHOT, snapshot
+    from .stage_metadata import published_stage_row
+
+    recipe = read_single(workspace_join(root, "metadata/grt_recipe.tsv"))
+
+    def checkpoint(name):
+        row = published_stage_row(root, name, recipe["donor_set_id"])
+        return json.loads(workspace_join(root, row["checkpoint_relpath"]).read_bytes())
+
+    prepare = checkpoint("donor_freeze")["fingerprint_payload"]
+    binding = prepare.get("assignment_policy")
+    lengths = {(r["source"]["dataset"], r["source"]["contig"]): r["length"] for r in frozen["sources"]}
+    rows = read_tsv(workspace_join(root, "metadata/chr_assignments.tsv"), CHR_ASSIGNMENT_FIELDS)
+    if binding is None:
+        # Historical prepare bound the raw TSV rather than a scoped digest.
+        # Later dataset additions may append unrelated rows, never rewrite the
+        # original assignment input. Missing provenance is not an empty profile.
+        raw = workspace_join(root, "metadata/chr_assignments.tsv")
+        expected = next(
+            (r["sha256"] for r in prepare["inputs"] if workspace_join(root, r["path"]) == raw), None
+        )
+        initial = {ds.encode() for ds, q in lengths}
+        with raw.open("rb") as stream:
+            scoped = stream.readline() + b"".join(
+                line for line in stream if line.partition(b"\t")[0] in initial
+            )
+        if sha256_bytes(scoped) != expected:
+            fail("original prepare assignment input cannot be verified")
+        ref = read_single(workspace_join(root, "metadata/reference.tsv"))["fasta_relpath"]
+        axes = {name for name, seq in read_fasta(workspace_join(root, ref))}
+    else:
+        axes = binding["axes"]
+    policy = AssignmentPolicy(snapshot(rows, lengths, axes))
+    if binding is not None and {**policy.binding, "axes": sorted(policy.axes)} != binding:
+        fail("initial recipe chromosome assignments differ from prepare")
+    path = workspace_join(root, SNAPSHOT)
+    if (
+        stage != "step1"
+        or path.exists()
+        or workspace_join(root, "grt/checkpoints/step1.json").is_file()
+        and binding is not None
+    ):
+        if not path.is_file() or path.read_bytes() != policy.payload:
+            fail("missing or altered Step1 assignment snapshot")
+    if stage != "step1":
+        cp = checkpoint("step1")
+        if (
+            cp["fingerprint_payload"].get("assignment_policy") != policy.binding
+            or cp["output_hashes"].get(path.relative_to(root).as_posix(), cp["output_hashes"].get(SNAPSHOT))
+            != policy.digest
+        ):
+            fail("Step1 assignment authority differs from prepare")
+    policy.prepare = prepare
+    policy.input_identity = json_hash([prepare["inputs"], prepare.get("repair_matrix_manifest_sha256")])
+    policy.locus = LocusEvidence(root, sources, prepare["inputs"])
+    return policy
+
+
 def assignment_map(server_dir: Path) -> dict[tuple[str, str], set[str]]:
     assignments: dict[tuple[str, str], set[str]] = defaultdict(set)
     for row in read_tsv(

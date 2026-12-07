@@ -184,3 +184,146 @@ class Step1StructuralEventsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def generated_dovetail_package(parent, *, pair_evidence=True):
+    """A tiny producer-to-import fixture; aligners return injected rows only."""
+    import json, os, subprocess, sys
+    from pathlib import Path
+    from server.tests.test_q0_admission import EvidenceFixture, dna
+    from server.tests.test_q0_publication import complete_workspace, run_prepare, TOOL
+    from server.tests.test_grt_repair_stages import GrtRepairStagesTests
+    from server.tools.lgz_core.common import reverse_complement
+    from server.tools.lgz_core.contract.validator import validate_contract
+
+    parent = Path(parent)
+    f = EvidenceFixture({"chr1": 16000})
+    seq = dna(16000, 7781)
+    f.reference_sequences = {"chr1": seq}
+    a = f.source("left", seq[:10000], "assembly")
+    right = seq[6000:]
+    right = right[:2000] + ("C" if right[2000] == "A" else "A") + right[2001:]
+    b = f.source("right", reverse_complement(right), "assembly")
+    f.ref(a, (0, 10000), (0, 10000))
+    f.ref(b, (0, 10000), (6000, 16000), strand="-")
+    root = complete_workspace(f, parent)
+    (root / "metadata/reference_chr_locator.tsv").write_text(
+        "reference_chr_name\tfasta_relpath\nchr1\tdata/reference/ref.fa\n"
+    )
+    (root / "metadata/source_seq_n_regions.tsv").write_text(
+        "dataset_name\tseq_name\tstart_bp\tend_bp\tlength_bp\n"
+    )
+    (root / "metadata/track_member_orders.tsv").write_text(
+        "target_track\ttarget_chr\tmember_dataset\tmember_ctg\tmember_order\nassembly\tchr1\tassembly\tleft\t1\nassembly\tchr1\tassembly\tright\t2\n"
+    )
+    prepared = run_prepare(root)
+    assert prepared.returncode == 0, prepared.stderr
+    helper = GrtRepairStagesTests()
+    tools = helper.make_tools(parent)
+    tools["show_coords"].write_text('#!/bin/sh\n[ "$1" = --version ] && echo controlled\nexit 0\n')
+    tools["minimap2"].write_text("""#!/usr/bin/env python3
+import sys
+from pathlib import Path
+if '--version' in sys.argv: print('minimap2 fixture');sys.exit(0)
+if '-d' in sys.argv: Path(sys.argv[sys.argv.index('-d')+1]).write_text('index')
+out=Path(sys.argv[sys.argv.index('-o')+1]);out.write_text('left\\t10000\\t6000\\t10000\\t-\\tright\\t10000\\t6000\\t10000\\t3999\\t4000\\t0\\tcg:Z:4000M\\n' if '--secondary=yes' in sys.argv else '')
+""")
+    if not pair_evidence:
+        mapper = tools["minimap2"]
+        mapper.write_text(
+            mapper.read_text().replace("if '--secondary=yes' in sys.argv else ''", "if False else ''")
+        )
+    env = dict(
+        os.environ, FAKE_GRT_MINIMAP_LOG=str(parent / "map.log"), FAKE_GRT_MUMMER_LOG=str(parent / "mum.log")
+    )
+    for script in ("lgz_step1.py", "lgz_step2.py", "lgz_step3.py", "lgz_evidence_package.py"):
+        cmd = [sys.executable, str(TOOL.with_name(script)), "--server-dir", str(root), "--threads", "1"]
+        for k, v in tools.items():
+            if script != "lgz_evidence_package.py" or k == "minimap2":
+                cmd.extend(["--" + k.replace("_", "-"), str(v)])
+        run = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        assert run.returncode == 0, (script, run.stdout, run.stderr)
+    events = [json.loads(line) for line in (root / "metadata/grt_events.jsonl").read_text().splitlines()]
+    accepted = [e for e in events if e["reason"] == "step2_guideless_dovetail_v1"]
+    if not pair_evidence:
+        assert not accepted and (root / "grt/q/q1.fa").read_bytes() == (root / "grt/q/q2.fa").read_bytes()
+        assert json.loads((root / "grt/evidence/step2/suppressed_overlap_intervals.json").read_bytes()) == []
+        validate_contract(root, publication=True)
+        return root
+    assert len(accepted) == 1 and accepted[0]["source"] is None, events
+    assert accepted[0]["suppressed"]["start"] == 6000 and accepted[0]["suppressed"]["end"] == 10000
+    assert "".join((root / "grt/q/q2.fa").read_text().splitlines()[1:]) == seq
+    validate_contract(root, publication=True)
+    return root
+
+
+class GuidelessPublicationTests(unittest.TestCase):
+    def test_missing_pair_evidence_keeps_the_original_gap(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as parent:
+            generated_dovetail_package(parent, pair_evidence=False)
+
+    def test_reverse_guideless_package(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as parent:
+            generated_dovetail_package(parent)
+
+    def test_rehashed_suppression_mask_does_not_grant_addition_authority(self):
+        import json, tempfile
+        from server.tools.lgz_core.common import sha256_file, read_tsv, write_tsv
+        from server.tools.lgz_core.contract.validator import validate_contract, ContractError
+
+        with tempfile.TemporaryDirectory() as parent:
+            root = generated_dovetail_package(parent)
+            rel = "grt/evidence/step2/suppressed_overlap_intervals.json"
+            mask = root / rel
+            mask.write_text("[]\n")
+            registry = root / "metadata/grt_stage_status.tsv"
+            rows = read_tsv(registry)
+            for row in rows:
+                if row["stage"] not in ("step2", "step3"):
+                    continue
+                cp = root / row["checkpoint_relpath"]
+                payload = json.loads(cp.read_bytes())
+                if row["stage"] == "step2":
+                    payload["output_hashes"][rel] = sha256_file(mask)
+                else:
+                    payload["fingerprint_payload"]["suppression_sha256"] = sha256_file(mask)
+                cp.write_text(json.dumps(payload))
+                row["checkpoint_sha256"] = sha256_file(cp)
+            write_tsv(registry, list(rows[0]), rows)
+            with self.assertRaisesRegex(ContractError, "mask differs"):
+                validate_contract(root, publication=True)
+
+    def test_rehashed_witness_cannot_change_concordance(self):
+        import json, tempfile
+        from server.tools.lgz_core.common import sha256_file, read_tsv, write_tsv
+        from server.tools.lgz_core.contract.validator import validate_contract, ContractError
+
+        with tempfile.TemporaryDirectory() as parent:
+            root = generated_dovetail_package(parent)
+            registry = root / "metadata/grt_evidence_registry.tsv"
+            rows = read_tsv(registry)
+            ev = next(e for e in rows if e["evidence_type"] == "step2_guideless_dovetail_v1")
+            rel = ev["raw_artifact_relpath"]
+            witness = root / rel
+            doc = json.loads(witness.read_bytes())
+            doc["counts"]["mismatches"] = 0
+            witness.write_text(json.dumps(doc))
+            h = sha256_file(witness)
+            ev["raw_artifact_sha256"] = h
+            ev["parameters_json"] = json.dumps({"witness_sha256": h})
+            write_tsv(registry, list(rows[0]), rows)
+            stages = root / "metadata/grt_stage_status.tsv"
+            rows = read_tsv(stages)
+            row = next(r for r in rows if r["stage"] == "step2")
+            cp = root / row["checkpoint_relpath"]
+            payload = json.loads(cp.read_bytes())
+            payload["output_hashes"][rel] = h
+            cp.write_text(json.dumps(payload))
+            row["checkpoint_sha256"] = sha256_file(cp)
+            write_tsv(stages, list(rows[0]), rows)
+            with self.assertRaisesRegex(ContractError, "dovetail sequence or locus proof mismatch"):
+                validate_contract(root,publication=True)

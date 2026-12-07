@@ -80,6 +80,8 @@ def source_spans(paths):
 
 class SourceAuthorization:
     def __init__(self, source_lengths, members, informative, *, fingerprint, chromosomes=None, reference_placements=(), q0_intervals=None, fences=None):
+        self.assignment_policy = None
+        self.suppressed_overlap_intervals = {}
         self.fences = fences or {}
         self.q0_intervals = q0_intervals or {}
         self.reference_placements = reference_placements
@@ -90,7 +92,7 @@ class SourceAuthorization:
         self.chromosomes = frozenset(chromosomes) if chromosomes is not None else None
 
     @classmethod
-    def load(cls, root: Path, sources, *, frozen=None):
+    def load(cls, root: Path, sources, *, frozen=None, stage=None):
         package = read_tsv(workspace_join(root, "metadata/package.tsv"))[0]
         members = read_tsv(workspace_join(root, "metadata/grt_donor_members.tsv"))
         source_lengths = {SourceKey(*key): len(sequence) for key, sequence in sources.items()}
@@ -141,8 +143,27 @@ class SourceAuthorization:
             fingerprint = stable_id(POLICY_VERSION, [members, [(asdict(k), [asdict(i) for i in v]) for k, v in sorted(informative.items())]])
         else:
             raise Q0EvidenceError("unsupported source interval authorization package")
-        return cls(source_lengths, member_map, informative, fingerprint=fingerprint, chromosomes=chromosomes,
+        authority = cls(source_lengths, member_map, informative, fingerprint=fingerprint, chromosomes=chromosomes,
                    reference_placements=reference_placements, q0_intervals=q0_intervals, fences=fences)
+
+        if stage and frozen:
+            from .stage_io import load_assignment_policy
+            authority.assignment_policy = load_assignment_policy(root,frozen,stage,sources)
+        return authority
+
+    def load_suppression(self, rows):
+        masks = defaultdict(list)
+        for row in rows:
+            key = SourceKey(row["dataset"], row["contig"])
+            interval = Interval(row["start"], row["end"])
+            if (
+                key not in self.source_lengths
+                or interval.end > self.source_lengths[key]
+                or any(interval.intersection(i) for i in masks[key])
+            ):
+                raise Q0EvidenceError("invalid Step2 suppressed overlap interval")
+            masks[key].append(interval)
+        self.suppressed_overlap_intervals = masks
 
     def validate_paths(self, paths):
         spans, lengths = source_spans(paths)
@@ -192,6 +213,8 @@ class SourceAuthorization:
                 for chromosome in lengths}
 
     def frame(self, paths, donor_set_id, working_version):
+        if self.assignment_policy:
+            self.assignment_policy.paths = paths
         return EditFrame(self, paths, donor_set_id, working_version)
 
 
@@ -237,6 +260,13 @@ class EditFrame:
         removing_only = candidate.get("interval_edit_kind") == "remove"
         if candidate.get("source_consumable") is False and not removing_only:
             raise Q0EvidenceError("source-free edit must declare its actual removal semantics")
+        policy = self.authorization.assignment_policy
+        if policy and not (removing_only and candidate.get("structural_target") == "reference"):
+            role = "guide" if removing_only else "terminal_addition" if "terminal" in candidate else "addition"
+            reason = policy.check(candidate, role)
+            decision["assignment_decision"] = candidate.get("assignment_decision")
+            if reason:
+                return reject(reason)
         edges = self.authorization.fences.get(source, ())
         if edges:
             context = candidate.get('anchor_source_interval') or (
@@ -253,6 +283,11 @@ class EditFrame:
             end = candidate["used_source_end"] if "used_source_end" in candidate else candidate["source_end"]
             addition = Interval(int(start) - 1, int(end))
             decision.update(source=asdict(source), added_source_interval=asdict(addition))
+            if any(
+                addition.intersection(i)
+                for i in self.authorization.suppressed_overlap_intervals.get(source, ())
+            ):
+                return reject("donor_reintroduces_trimmed_overlap")
             if crosses(addition.start,addition.end,edges):
                 return reject('donor_crosses_forbidden_junction')
             if not member[1].contains(addition) or subtract_intervals(addition, self.authorization.informative[source]):
@@ -312,9 +347,10 @@ class EditFrame:
 
 def attach_authorizations(evidence_rows, candidates):
     by_evidence = {}
+    assignments = {}
     for candidate in candidates:
         decision = candidate.get("source_interval_authorization")
-        if decision is None:
+        if decision is None and "assignment_decision" not in candidate:
             continue
         identifiers = [*candidate.get("evidence_ids", []),
                        *(candidate.get(field, "") for field in
@@ -324,8 +360,13 @@ def attach_authorizations(evidence_rows, candidates):
             if key in by_evidence and by_evidence[key] != decision:
                 raise Q0EvidenceError("an evidence identifier has conflicting interval authorizations")
             by_evidence[key] = decision
+            if candidate.get("assignment_decision"):
+                assignments[key] = candidate["assignment_decision"]
     for row in evidence_rows:
         if str(row["evidence_id"]) in by_evidence:
             parameters = json.loads(str(row["parameters_json"]))
-            parameters["source_interval_authorization"] = by_evidence[str(row["evidence_id"])]
+            if str(row["evidence_id"]) in assignments:
+                parameters["assignment_decision"] = assignments[str(row["evidence_id"])]
+            if by_evidence[str(row["evidence_id"])] is not None:
+                parameters["source_interval_authorization"] = by_evidence[str(row["evidence_id"])]
             row["parameters_json"] = canonical_json(parameters)

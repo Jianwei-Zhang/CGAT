@@ -64,6 +64,14 @@ class SourceIntervalTests(unittest.TestCase):
                     row = candidate(chromosome=chromosome, orientation=orientation)
                     self.assertEqual(self.frame(paths).try_accept(row), "donor_interval_still_present_in_live_path")
 
+    def test_discarded_prefix_vetoes_addition_but_not_anchor(self):
+        self.auth.load_suppression([dict(dataset=A.dataset, contig=A.contig, start=100, end=200)])
+        bad = candidate(start=199, end=210, anchor_source_interval=(150, 250))
+        self.assertEqual(self.frame().try_accept(bad), "donor_reintroduces_trimmed_overlap")
+        self.assertIsNone(
+            self.frame().try_accept(candidate(start=200, end=210, anchor_source_interval=(150, 250)))
+        )
+
     def test_unused_portion_and_distinct_dataset_same_name_are_independent(self):
         self.assertIsNone(self.frame().try_accept(candidate(start=100, end=200)))
         self.assertIsNone(self.frame({"chr1": [segment(), gap()]}).try_accept(candidate(source=B)))

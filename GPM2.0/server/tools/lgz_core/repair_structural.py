@@ -480,7 +480,7 @@ def build_correction_candidates(
     use_index: bool = False,
     input_paths=None,
     sources=None,
-    input_records=None, defer_window_cuts=False,
+    input_records=None, defer_window_cuts=False, assignment_policy=None,
 ) -> list[dict[str, object]]:
     """Build Server-native Type1--Type6 CorrectRefill candidates.
 
@@ -496,6 +496,28 @@ def build_correction_candidates(
     for alignment in alignments:
         by_chr[str(alignment["chr"])].append(alignment)
     coordinate_indexes = {chromosome: AlignmentCoordinateIndex(rows) for chromosome, rows in by_chr.items()} if use_index else {}
+    legal_by_chr = by_chr
+    legal_indexes = coordinate_indexes
+    forbidden = set()
+    row_tiers = {}
+    tier_indexes = {}
+    if assignment_policy and structural_target == "ordinary_donor":
+        legal_by_chr = defaultdict(list)
+        eligibility = {}
+        for chrom, rows in by_chr.items():
+            for row in rows:
+                member = members_by_record[row["ref_record"]]
+                key = chrom, member["dataset_name"], member["contig_name"]
+                if key not in eligibility:
+                    probe = dict(chr=chrom, source_dataset=key[1], source_contig=key[2])
+                    rejected = assignment_policy.check(probe, "guide", preliminary=True)
+                    eligibility[key] = None if rejected else probe.get("assignment_decision", {}).get("tier", 0)
+                if eligibility[key] is not None:
+                    legal_by_chr[chrom].append(row)
+                    row_tiers[id(row)] = eligibility[key]
+                else:
+                    forbidden.add(id(row))
+        legal_indexes={chrom:AlignmentCoordinateIndex(rows) for chrom,rows in legal_by_chr.items()} if use_index else {}
     candidates: list[dict[str, object]] = []
     for gap in gaps:
         chromosome = str(gap["chr"])
@@ -519,10 +541,33 @@ def build_correction_candidates(
             source_start, source_end = member_source_interval(member, int(row["ref_min"]), int(row["ref_max"]))
             return equivalent_sequence_context(row, None, member, source_start, source_end,
                                                input_records, sources, context_cache)
-        if not crossing or all(clipped_window_anchor(row) or context_only(row) for row in crossing):
-            # Neither a self hit nor its renamed sequence-equivalent copy may
-            # hide the two anchors of a genuinely different bridge.
-            prototypes.extend(_step2_anchor_pairs(gap_pos, chromosome_alignments, coordinate_index))
+
+        if not crossing or all(
+            id(row) in forbidden or clipped_window_anchor(row) or context_only(row) for row in crossing
+        ):
+            # Neither an ineligible guide nor self-context may hide an eligible bridge.
+            prototypes.extend(
+                _step2_anchor_pairs(gap_pos, legal_by_chr.get(chromosome, []), legal_indexes.get(chromosome))
+            )
+            if forbidden:
+                prototypes.extend(
+                    (l, r)
+                    for l, r in _step2_anchor_pairs(gap_pos, chromosome_alignments, coordinate_index)
+                    if id(l) in forbidden or id(r) in forbidden
+                )
+        if row_tiers and crossing:
+            # A lower-tier crossing cannot hide higher-tier paired flanks.
+            crossing_tier = min((row_tiers[id(row)] for row in crossing if id(row) in row_tiers), default=0)
+            for tier in range(crossing_tier):
+                cache_key = chromosome, tier
+                if cache_key not in tier_indexes:
+                    subset = [row for row in legal_by_chr[chromosome] if row_tiers[id(row)] == tier]
+                    tier_indexes[cache_key] = (
+                        subset,
+                        AlignmentCoordinateIndex(subset) if use_index and subset else None,
+                    )
+                subset, index = tier_indexes[cache_key]
+                prototypes.extend(_step2_anchor_pairs(gap_pos,subset,index))
         for left, right in prototypes:
             features = _step2_alignment_features(gap_pos, left, right)
             error_type, subtype, feature_names, confidence_score = _step2_classify_features(features)
@@ -664,13 +709,27 @@ def build_correction_candidates(
 
 
 def build_structural_pool(gaps, rows, members, repair_mode, *, use_index, input_paths, sources,
-                          input_records, overlap_support):
+                          input_records, overlap_support, assignment_policy=None):
     """Same pre-arbitration pool for deciding Rule C and for the final edit."""
     promote = input_paths is not None and sources is not None
-    pool = build_correction_candidates(gaps, rows, members, repair_mode, use_index=use_index,
-        input_paths=input_paths, sources=sources, input_records=input_records, defer_window_cuts=promote)
+    pool = build_correction_candidates(
+        gaps,
+        rows,
+        members,
+        repair_mode,
+        use_index=use_index,
+        input_paths=input_paths,
+        sources=sources,
+        input_records=input_records,
+        defer_window_cuts=promote,
+        assignment_policy=assignment_policy,
+    )
+    if assignment_policy:
+        assignment_policy.annotate(pool, 'guide')
     if promote:
         promote_direct_source_overlap_merges(gaps, pool, input_paths, sources, support=overlap_support)
+    if assignment_policy:
+        assignment_policy.annotate(pool, "guide")
     return pool
 
 
@@ -1193,3 +1252,372 @@ def fence_resolution_partitions(candidates, clipped, needed=None):
                 'provisional_lines': [int(c[k]) for k in ('left_line', 'right_line') if c.get(k)],
             })
     return needed
+
+
+def guideless_inputs(root, freeze_cp):
+    """Digests are from the prepare receipt, not calculated as new authority on resume."""
+    manifest = workspace_join(root, "metadata/grt_q0_evidence.json")
+    matrix = {}
+    if digest := freeze_cp.get("repair_matrix_manifest_sha256"):
+        if sha256_file(manifest) != digest:
+            fail("bound chromosome alignment manifest changed")
+        matrix = {
+            workspace_join(root, r["path"]): r["sha256"] for r in json.loads(manifest.read_bytes())["inputs"]
+        }
+    inputs = {workspace_join(root, r["path"]): r["sha256"] for r in freeze_cp["inputs"]}
+    return inputs, matrix
+
+
+def bound_file(path, inventory):
+    if path not in inventory or sha256_file(path) != inventory[path]:
+        fail(f"missing or changed repair evidence: {path.name}")
+    return path
+
+
+def bounded_pair_records(directory, minimap, left, right, sources, predicted):
+    from .structural_support import forward_slice, paf_fields
+
+    directory.mkdir(parents=True)
+    ends = []
+    for label, seg in [("left", left), ("right", right)]:
+        length = seg["length"]
+        w = min(length, 400000, predicted + 100000)
+        a, b = (length - w, length) if label == "left" else (0, w)
+        lo, hi = forward_slice(seg, a, b)
+        sequence = sources[seg["dataset_name"], seg["contig_name"]]
+        write_fasta(directory / f"{label}.fa", [(label, sequence[lo:hi])])
+        ends.append((lo, w, len(sequence)))
+    flags = ["-x", "asm5", "-c", "--secondary=yes", "-N", "32", "-p", "0.5", "-t", "1"]
+    paf = directory / "result.paf"
+    subprocess.run(
+        [minimap["resolved"], *flags, "-o", str(paf), str(directory / "right.fa"), str(directory / "left.fa")],
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    rows = []
+    for line in paf.read_text().splitlines():
+        h = paf_fields(line)
+        if (h["q"], h["t"], h["qn"], h["tn"]) != ("left", "right", ends[0][1], ends[1][1]):
+            fail("bounded overlap PAF does not match named windows")
+        f = line.split("\t")
+        for i, seg, (offset, w, n) in zip((0, 5), (left, right), ends):
+            f[i : i + 4] = [
+                seg["contig_name"],
+                str(n),
+                str(offset + int(f[i + 2])),
+                str(offset + int(f[i + 3])),
+            ]
+        rows.append("\t".join(f))
+    return rows, dict(
+        kind="bounded", flags=flags, windows=ends, mapper=command_identity(minimap), paf_sha256=sha256_file(paf)
+    )
+
+
+def matrix_pairs(root, matrix, wanted):
+    routes = {}
+    pair_rows = defaultdict(list)
+    for chrom, ds in sorted(wanted):
+        desc = workspace_join(root, f"runs/chr_{chrom}/q0_alignment_inputs.json")
+        if desc not in matrix:
+            continue
+        doc = json.loads(bound_file(desc, matrix).read_bytes())
+        if doc["chromosome"] != chrom or doc["version"] != 1:
+            fail("wrong chromosome pair descriptor")
+        for entry in doc["alignments"]:
+            if (entry["kind"], entry["query_dataset"], entry["target_dataset"]) != ("self", ds, ds):
+                continue
+            p = workspace_join(root, entry["paf"])
+            if p != workspace_join(root, f"runs/chr_{chrom}/{ds}_vs_self/result.paf"):
+                fail("misdirected self alignment")
+            manifest = p.parent / "self_batch_manifest.json"
+            trusted = None
+            if manifest in matrix:
+                batch = json.loads(bound_file(manifest, matrix).read_bytes())
+                # This pinned batch runner uses -X (keep all chains) and restores
+                # both axes. An unknown or primary-only producer needs the bounded search.
+                runner = Path(__file__).resolve().parents[1] / "self_alignment_batches.py"
+                if batch.get("version") == 1 and batch.get("identities", {}).get("batch_runner") == sha256_file(
+                    runner
+                ):
+                    trusted = dict(
+                        kind="bound_self",
+                        manifest_sha256=matrix[manifest],
+                        paf_sha256=matrix[p],
+                        descriptor_sha256=matrix[desc],
+                        mapper_sha256=batch["identities"]["tool"],
+                    )
+            pairs = wanted[chrom, ds]
+            for pair in pairs:
+                routes[chrom, ds, pair] = trusted
+            with bound_file(p, matrix).open() as f:
+                for line in f:
+                    fields = line.split("\t", 6)
+                    if len(fields) < 6:
+                        continue
+                    pair = frozenset((fields[0], fields[5]))
+                    if pair in pairs:
+                        pair_rows[chrom, ds, pair].append(line.rstrip())
+    return pair_rows, routes
+
+
+def late_dovetails(
+    root, temporary, run_id, paths, input_paths, gaps, excluded, sources, minimap, authorization
+):
+    """Plan and apply on the post-round2 paths; coordinates in each witness precede that cut."""
+    from .structural_support import DOVETAIL, paf_fields, verify_dovetail
+
+    selection = json.loads(workspace_join(root, "metadata/grt_q0_selection.json").read_bytes())["construction"]
+    origins = {}
+
+    def adjacencies(path):
+        pos = 0
+        for i, seg in enumerate(path):
+            if seg["segment_kind"] == "gap" and i and i + 1 < len(path):
+                yield i, pos, path[i - 1], seg, path[i + 1]
+            pos += seg["length"]
+
+    def edge(seg, left):
+        hi = (seg["orientation"] == "+") == left
+        return (
+            seg["dataset_name"],
+            seg["contig_name"],
+            seg["orientation"],
+            int(seg["source_end"] if hi else seg["source_start"]),
+        )
+
+    def origin(s, left):
+        hi = (s["orientation"] == "+") == left
+        return (
+            s["source"]["dataset"],
+            s["source"]["contig"],
+            s["orientation"],
+            s["interval"]["end"] if hi else s["interval"]["start"] + 1,
+        )
+
+    for chr_name, search in selection["searches"].items():
+        path = search["path"]
+        if not path:
+            continue
+        for a, j, b in zip(path["slices"], path["joins"], path["slices"][1:]):
+            if j["kind"] != "reference_unknown" or j["n_bp"] != 100 or a["source"] == b["source"]:
+                continue
+
+            origins[chr_name, origin(a, True), origin(b, False)] = (a, b, j)
+    gaps_at = {(g["chr"], g["start0"]): g for g in gaps}
+    if not origins:
+        return [], []
+    # An edit which normalized an original gap back to N100 is not an untouched join.
+    events_file = workspace_join(root, "grt/evidence/step1/events.jsonl")
+    changes = defaultdict(list)
+    for event in (json.loads(line) for line in events_file.read_text().splitlines() if line):
+        if event["status"] in ("accepted", "superseded") and event.get("edit"):
+            changes[event["chr"]].append((event["q_before"]["start"] - 1, event["q_before"]["end"]))
+    for chrom, search in selection["searches"].items():
+        selected = search["path"]
+        pos = 0
+        if not selected or not changes[chrom]:
+            continue
+        for left, j, right in zip(selected["slices"], selected["joins"], selected["slices"][1:]):
+            pos += left["interval"]["end"] - left["interval"]["start"]
+            if j["kind"] == "reference_unknown" and any(
+                a < pos + j["n_bp"] and pos < b for a, b in changes[chrom]
+            ):
+                origins.pop((chrom, origin(left, True), origin(right, False)), None)
+            pos += j["n_bp"]
+    q1 = {}
+    for chrom, path in input_paths.items():
+        for _, pos, l, g, r in adjacencies(path):
+            if l["segment_kind"] != r["segment_kind"] or l["segment_kind"] != "source" or g["length"] != 100:
+                continue
+            key = (chrom, edge(l, True), edge(r, False))
+            gap = gaps_at.get((chrom, pos))
+            if (
+                key in origins
+                and gap
+                and gap["end0"] == pos + 100
+                and gap["object_id"] not in excluded
+                and not g["evidence_ids"]
+            ):
+                q1[key] = (pos, gap["object_id"])
+    plans = []
+    counts = defaultdict(int)
+    for chrom in paths:
+        for i, pos, l, g, r in adjacencies(paths[chrom]):
+            if l["segment_kind"] != "source" or r["segment_kind"] != "source" or g["length"] != 100:
+                continue
+            key = (chrom, edge(l, True), edge(r, False))
+            if key not in q1 or g.get("origin_object_ids") != [q1[key][1]]:
+                continue
+            if counts[chrom] >= 64 or len(plans) >= 256:
+                continue
+            counts[chrom] += 1
+            plans.append((chrom, i, key))
+    if not plans:
+        return [], []
+    receipt = json.loads(workspace_join(root, "grt/checkpoints/donor_freeze.json").read_bytes())[
+        "fingerprint_payload"
+    ]
+    inputs, matrix = guideless_inputs(root, receipt)
+    reference_path = workspace_join(
+        root, read_single(workspace_join(root, "metadata/reference.tsv"))["fasta_relpath"]
+    )
+    refs = None
+    wanted = defaultdict(set)
+    table = defaultdict(list)
+    evidence = []
+    events = []
+    for chrom, i, key in plans:
+        for ds, q, _, _ in key[1:]:
+            wanted[ds].add(q)
+    for ds, names in wanted.items():
+        p = workspace_join(root, selection["evidence"][ds]["artifact"])
+        with bound_file(p, inputs).open() as f:
+            for line in f:
+                name = line.partition("\t")[0]
+                if name in names:
+                    table[ds, name].append(paf_fields(line))
+    wanted_pairs = defaultdict(set)
+    for chrom, i, key in plans:
+        wanted_pairs[chrom, key[1][0]].add(frozenset((key[1][1], key[2][1])))
+    pair_rows, routes = matrix_pairs(root, matrix, wanted_pairs)
+    # Right to left keeps each pending gap index stable. Resolve final Q2 positions after all cuts.
+    for chrom, i, key in reversed(plans):
+        path = paths[chrom]
+        l, g, r = path[i - 1 : i + 2]
+        ds = l["dataset_name"]
+        q = l["contig_name"]
+        t = r["contig_name"]
+
+        def primary(seg):
+            return [
+                h
+                for h in table[ds, seg["contig_name"]]
+                if h["t"] == chrom and h["strand"] == seg["orientation"] and 30 <= h["mq"] <= 254
+            ]
+
+        left_primary, right_primary = primary(l), primary(r)
+        overlaps = [
+            a["d"] - b["c"] for a in left_primary for b in right_primary if a["c"] < b["c"] < a["d"] < b["d"]
+        ]
+        if not overlaps or max(overlaps) < 1000 or min(overlaps) > 351000:
+            continue
+        if refs is None:
+            refs = dict(read_fasta(bound_file(reference_path, inputs)))
+            authorization.assignment_policy.locus.reference = refs
+        base = pair_rows[chrom, ds, frozenset((q, t))]
+        local = {name: table[ds, name] for name in (q, t)}
+        # A restored self PAF can prove geometry, but unknown secondary limits cannot prove offset uniqueness.
+        oid = q1[key][1]
+        directory = temporary / "dovetail" / oid
+        route = routes.get((chrom, ds, frozenset((q, t))))
+
+        def verify(rows):
+            return verify_dovetail(
+                l, r, pair_hits=rows, ref_hits=local, sources=sources, reference=refs, chromosome=chrom,
+                secondary_limit=authorization.assignment_policy.locus.secondary_limit(ds)
+            )
+
+        mapped = []
+        proof = verify(base) if route and base else None
+        if proof:
+            directory.mkdir(parents=True)
+        else:
+            mapped, route = bounded_pair_records(directory, minimap, l, r, sources, max(overlaps))
+            if not mapped or len(mapped) >= 32:
+                continue
+            proof = verify([*base, *mapped])
+        if not proof:
+            continue
+        for seg in (l, r):
+            k = (ds, seg["contig_name"])
+            domain = (seg["source_start"] - 1, seg["source_end"])
+            proof.setdefault("source_slices", []).append(
+                dict(source=k, domain=domain, sha256=sha256_ascii(sources[k][domain[0] : domain[1]]))
+            )
+        n = proof["right_span"]
+        start = sum(s["length"] for s in path[:i])
+        q1_start = q1[key][0]
+        proposed = path[:i] + [slice_segment(r, n, r["length"])] + path[i + 2 :]
+        if authorization.rejoins(proposed):
+            continue
+        before = json_hash(q_rows_for_paths("late", [chrom], {chrom: path}))
+        paths[chrom] = proposed
+        proof.update(
+            chr=chrom,
+            origin=origins[key],
+            left=l,
+            right=r,
+            gap=g,
+            source_dataset=ds,
+            source_contig=t,
+            pre_edit_path_sha256=before,
+            route=route,
+            working_cut=[start, start + 100 + n],
+            object_id=oid,
+            reference_sha256=inputs[reference_path],
+            full_reference_paf_sha256=inputs[workspace_join(root, selection["evidence"][ds]["artifact"])],
+            pair_records=[*base, *mapped],
+        )
+        raw = directory / "witness.json"
+        atomic_write_json(raw, proof)
+        digest = sha256_file(raw)
+        eid = stable_id("ev-step2-dovetail", digest)
+        event_id = stable_id("step2-dovetail", [run_id, oid, digest])
+        events.append(
+            dict(
+                run_id=run_id,
+                event_id=event_id,
+                stage="step2",
+                chr=chrom,
+                object_id=oid,
+                action="correct_boundary",
+                status="accepted",
+                reason=DOVETAIL,
+                source=None,
+                source_card_key="",
+                final_path_segment_id="",
+                usage_ids=[],
+                evidence_ids=[eid],
+                q_before=dict(version="q1", start=q1_start + 1, end=q1_start + 100 + n),
+                q_after=dict(version="q2", start=start + 1, end=start + 1),
+                edit=dict(
+                    operation="replace_interval",
+                    input_coordinate_space="after_refills_1_based_closed",
+                    input_start=start + 1,
+                    input_end=start + 100 + n,
+                    replacement_length=0,
+                    replacement_kind="none",
+                    replacement_sequence_sha256=sha256_bytes(b""),
+                ),
+                suppressed=dict(dataset=ds, contig=t, start=proof["discarded"][0], end=proof["discarded"][1]),
+            )
+        )
+        row = dict.fromkeys(EVIDENCE_FIELDS, "")
+        row.update(
+            evidence_id=eid,
+            stage="step2",
+            evidence_type=DOVETAIL,
+            status="accepted",
+            q_version="q1",
+            target_chr=chrom,
+            target_start=q1_start + 1,
+            target_end=q1_start + 100 + n,
+            tool="lgz",
+            tool_version="1",
+            preset=DOVETAIL,
+            parameters_json=canonical_json({"witness_sha256": digest}),
+            raw_artifact_relpath="grt/evidence/step2/" + raw.relative_to(temporary).as_posix(),
+            raw_artifact_sha256=digest,
+            coordinate_system="paf_0_based_half_open",
+            projection_status="projected",
+        )
+        evidence.append(row)
+    for j, e in enumerate(events):
+        shift = sum(
+            v["edit"]["input_end"] - v["edit"]["input_start"] + 1
+            for v in events[j + 1 :]
+            if v["chr"] == e["chr"]
+        )
+        e["q_after"]["start"] -= shift
+        e["q_after"]["end"] -= shift
+    return events,evidence

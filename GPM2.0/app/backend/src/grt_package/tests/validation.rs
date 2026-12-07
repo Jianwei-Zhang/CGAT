@@ -929,3 +929,37 @@ fn historical_source_free_edits_and_structural_guidance_do_not_require_source_se
         }
     }
 }
+
+#[test]
+fn imports_generated_guideless_step2_boundary_without_a_donor_card() {
+    let temp = tempdir().unwrap();
+    let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let output = std::process::Command::new("python3")
+        .arg("-c")
+        .arg("from server.tests.test_step2_structural_events import generated_dovetail_package as gen; import sys; gen(sys.argv[1])")
+        .arg(temp.path())
+        .current_dir(&project)
+        .env("PYTHONPATH", std::env::join_paths([&project, &project.join("server/tools")]).unwrap())
+        .output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let root = temp.path().join("gpm_server");
+    validate_grt_package(&root).unwrap();
+    let events = fs::read_to_string(root.join("metadata/grt_events.jsonl")).unwrap();
+    let event = events
+        .lines()
+        .map(|s| serde_json::from_str::<Value>(s).unwrap())
+        .find(|e| e["reason"] == "step2_guideless_dovetail_v1")
+        .unwrap();
+    let (outcome, _) = crate::importer::import_from_extracted_bundle(&root).unwrap();
+    let trace = load_grt_event_trace(
+        &outcome.project_db_path,
+        event["event_id"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert!(trace.source_card.is_none() && trace.final_path_segment.is_none());
+    assert!(trace.donor_usage.is_empty());
+}

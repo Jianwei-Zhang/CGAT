@@ -59,7 +59,7 @@ class GrtStep1Tests(unittest.TestCase):
             any(row["reason"] == "source_interval_reuse_orientation_conflict" for row in conflicted)
         )
 
-    def make_server(self, root: Path) -> Path:
+    def make_server(self, root: Path, *, prepare=True) -> Path:
         helper = prepare_fixture.GrtPrepareInputsTests(
             "test_no_reads_builds_traceable_q0_and_frozen_global_donors"
         )
@@ -167,6 +167,8 @@ class GrtStep1Tests(unittest.TestCase):
             "",
             encoding="utf-8",
         )
+        if not prepare:
+            return server
         from server.tests.q0_test_support import seed_q0_evidence
         seed_q0_evidence(server)
         completed = subprocess.run(

@@ -121,7 +121,9 @@ class Step3HandoffTests(unittest.TestCase):
             dtel = next(r for r in read_tsv(root/"metadata/grt_donor_sets.tsv") if r["donor_kind"] == "telomere")
             for path in (root/"grt/q/q2.fa", root/"grt/evidence/step2/q_segments.tsv", root/dtel["fasta_relpath"],
                          root/"grt/checkpoints/step2.json",
-                         root/"metadata/grt_telomere_rules.tsv", root/"metadata/grt_q0_freeze.json"):
+                         root/"metadata/grt_telomere_rules.tsv", root/"metadata/grt_q0_freeze.json",
+                         root/"grt/evidence/step1/assignment_snapshot.json",
+                         root/"grt/evidence/step2/suppressed_overlap_intervals.json"):
                 with self.subTest(path=path.name):
                     original = path.read_bytes()
                     path.write_bytes(original + b"\n")

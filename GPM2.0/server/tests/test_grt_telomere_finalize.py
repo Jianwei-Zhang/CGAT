@@ -30,7 +30,7 @@ class GrtTelomereFinalizeTests(unittest.TestCase):
         helper = step12_fixture.GrtRepairStagesTests(
             "test_fixed_d0_step1_step2_interval_usage_replay_and_resume"
         )
-        server = helper.make_server(root)
+        server = helper.make_server(root, prepare=False)
         support_path = server / "data/datasets/support.fa"
         support_records = read_fasta(support_path)
         support_records.extend(
@@ -322,9 +322,9 @@ print(
                 ],
             )
             q3 = dict(read_fasta(server / "grt/q/q3.fa"))
-            self.assertEqual(len(q3["Chr01"]), len(q2["Chr01"]) + 10_000)
+            self.assertEqual(len(q3["Chr01"]), len(q2["Chr01"]) + 5_000)
             self.assertTrue(q3["Chr01"].startswith("TTTAGGG" * 100))
-            self.assertTrue(q3["Chr01"].endswith("CCCTAAA" * 100))
+            self.assertTrue(q3["Chr01"].endswith(q2["Chr01"][-700:]))
 
             events = [
                 json.loads(line)
@@ -336,11 +336,11 @@ print(
             tel_events = [row for row in events if row["stage"] == "step3"]
             accepted = [row for row in tel_events if row["status"] == "accepted"]
             unresolved = [row for row in tel_events if row["status"] == "unresolved"]
-            self.assertEqual(len(accepted), 2)
-            self.assertEqual(len(unresolved), 2)
+            self.assertEqual(len(accepted), 1)
+            self.assertEqual(len(unresolved), 3)
             self.assertEqual(
                 {row["source"]["original_assignment"] for row in accepted},
-                {"assigned", "unplaced"},
+                {"assigned"},
             )
             self.assertTrue(all(row["final_path_segment_id"] for row in accepted))
             from report_final_story import final_versions
@@ -367,11 +367,14 @@ print(
             self.assertEqual(hit["q2"], [0, 15000])
             self.assertTrue(hit["selected"])
             self.assertFalse(hit["failed"])
-            self.assertEqual(right["q3_signals"],[[len(q3["Chr01"])-700,len(q3["Chr01"])]])
+            self.assertEqual(right["q3_signals"], [])
+            self.assertEqual(right["state"], "unresolved")
+            ledger = json.loads((server / "grt/evidence/step3/assignment_decisions.json").read_bytes())
+            self.assertTrue(any(c["reason"] == "unplaced_terminal_anchor_not_unique" for c in ledger))
             self.assertEqual(by_chr["Chr02"]["5prime"]["state"],"unresolved")
             preview=terminal_card({"inputs":{"assemblies":[]},"terminal_scene":data})
             self.assertEqual(preview.count('<button class="tel-end"'),4)
-            self.assertEqual(preview.count('>TEL</button>'),2)
+            self.assertEqual(preview.count('>TEL</button>'),1)
             self.assertEqual(preview.count('<polygon'),2)
             superseded_patch = next(
                 row
@@ -392,10 +395,10 @@ print(
                 server / "grt/evidence/step3/terminal_status.tsv"
             )
             self.assertEqual(
-                sum(row["final_status"] == "recovered" for row in terminal_rows), 2
+                sum(row["final_status"] == "recovered" for row in terminal_rows), 1
             )
             self.assertEqual(
-                sum(row["final_status"] == "unresolved" for row in terminal_rows), 2
+                sum(row["final_status"] == "unresolved" for row in terminal_rows), 3
             )
             final_path = json.loads(
                 (server / "metadata/grt_final_path.json").read_text(encoding="utf-8")
@@ -406,7 +409,7 @@ print(
                 for segment in chromosome["segments"]
                 if segment["kind"] == "telomere"
             ]
-            self.assertEqual(len(tel_segments), 2)
+            self.assertEqual(len(tel_segments), 1)
             sources = {
                 (row["dataset_name"], name): sequence
                 for row in prepare_fixture.read_tsv(server / "metadata/datasets.tsv")
@@ -456,6 +459,32 @@ print(
             broken["chromosomes"][0]["q4_length"] += 1
             with self.assertRaisesRegex(SystemExit, "does not exactly reconstruct"):
                 verify_final_path(broken, q3, sources)
+
+    def test_ambiguous_and_sole_wrong_axis_terminal_donors_are_vetoed_early(self):
+        for variant, reason in [
+            ("signed", "ambiguous_assignment_single_terminal_anchor"),
+            ("cross_chr", "assigned_elsewhere_high_support"),
+        ]:
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                server = self.make_server(root, assignment_variant=variant)
+                tools = self.make_tools(root)
+                env = dict(
+                    os.environ,
+                    FAKE_TEL_MUMMER_LOG=str(root / "mummer.log"),
+                    FAKE_TEL_MINIMAP_LOG=str(root / "minimap.log"),
+                )
+                result = self.run_finalize(server, tools, env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                rows = json.loads((server / "grt/evidence/step3/assignment_decisions.json").read_bytes())
+                denied = [
+                    c
+                    for c in rows
+                    if c["source_contig"] == "s_tel_assigned" and c["chr"] == "Chr01" and c["reason"] == reason
+                ]
+                self.assertTrue(denied)
+                self.assertTrue(all(not c.get("minimap_evidence_id") for c in denied))
+                self.assertEqual((server / "grt/q/q2.fa").read_bytes(), (server / "grt/q/q3.fa").read_bytes())
 
     def test_interrupted_step3_recovers_to_fresh_run_checksums(self):
         with tempfile.TemporaryDirectory() as temporary_dir:

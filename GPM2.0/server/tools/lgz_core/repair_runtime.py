@@ -171,6 +171,9 @@ def execution_context(args: argparse.Namespace, *, load_q0: bool = True) -> dict
         server_dir, stage_row, recipe, q0_rows, sources, execution_threads(getattr(args, "threads", 1))
     )
     authorization = SourceAuthorization.load(server_dir, sources, frozen=frozen_q0)
+    from .stage_io import load_assignment_policy
+
+    authorization.assignment_policy = load_assignment_policy(server_dir, frozen_q0, "step1" if load_q0 else "step2", sources)
     assignments = assignment_map(server_dir)
     q0_context = {}
     if load_q0:

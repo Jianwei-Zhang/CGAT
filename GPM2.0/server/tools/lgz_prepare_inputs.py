@@ -33,6 +33,7 @@ from typing import Callable, Iterable
 
 
 try:
+    from lgz_core.donor_assignment_policy import AssignmentPolicy, snapshot
     from lgz_core.common import *
     from lgz_core.q0_freeze_workers import scheduling
     from lgz_core.q0_sources import Q0EvidenceError, SourceKey
@@ -40,6 +41,7 @@ try:
     from lgz_core.q0_publication import (PACKAGE_SCHEMA_VERSION, publication_identity, source_occupancy,
         FREEZE_SCHEMAS, LEGACY_FREEZE, review, source_profile, unoccupied, stage_selection, freeze_manifest, validate_prepared_q0)
 except ModuleNotFoundError:  # Imported as server.tools.grt_prepare_inputs.
+    from .lgz_core.donor_assignment_policy import AssignmentPolicy, snapshot
     from .lgz_core.common import *
     from .lgz_core.q0_freeze_workers import scheduling
     from .lgz_core.q0_sources import Q0EvidenceError, SourceKey
@@ -676,10 +678,11 @@ def _prepare(args: argparse.Namespace, workers) -> None:
         existing = selection.get('certificate')
         if cert_path is not None and existing != json.loads(cert_path.read_text()):
             fail('changing a frozen Q0 certificate requires a new workspace')
-        if stamp['schema'] == LEGACY_FREEZE or existing is not None:
-            validate_prepared_q0(server_dir, workers=workers)
-            print('Preserved validated frozen Q0; no selector replay')
-            return
+        validate_prepared_q0(server_dir, workers=workers)
+        print(
+            "Published Q0 and donor artifacts are current; preserved validated freeze without selector replay"
+        )
+        return
     package_rows = read_tsv(
         metadata_dir / "package.tsv",
         [
@@ -831,6 +834,7 @@ def _prepare(args: argparse.Namespace, workers) -> None:
         *[workspace_join(server_dir, row["fasta_relpath"]) for row in datasets],
         *[workspace_join(server_dir, relpath) for relpath in locator_fasta_cache],
         *paf_paths.values(),
+        *[p.parent/"command.sh" for p in paf_paths.values() if (p.parent/"command.sh").is_file()],
         *[path.parent / "tool_version.txt" for path in paf_paths.values()],
         *reads,
     ]
@@ -854,9 +858,14 @@ def _prepare(args: argparse.Namespace, workers) -> None:
     cuts, reviews = review(certificate, input_sha256[reference_fasta.resolve()],
         {row['dataset_name']:input_sha256[workspace_join(server_dir,row['fasta_relpath']).resolve()] for row in datasets},
         {ds:input_sha256[p.resolve()] for ds,p in paf_paths.items()}, {k:len(v) for k,v in sequences.items()}, reference_lengths)
+    assignment_policy = AssignmentPolicy(snapshot(assignments, {k: len(v) for k,v in sequences.items()}, reference_lengths))
     fingerprint_payload = {
-        'breakpoint_certificate': certificate,
-        'q0_strategy': 'dataset_backbone',
+        "repair_matrix_manifest_sha256": sha256_file(metadata_dir / "grt_q0_evidence.json")
+        if (metadata_dir / "grt_q0_evidence.json").is_file()
+        else None,
+        "assignment_policy": {**assignment_policy.binding, "axes": sorted(reference_lengths)},
+        "breakpoint_certificate": certificate,
+        "q0_strategy": "dataset_backbone",
         "workflow": WORKFLOW,
         "builder_version": 5,
         "q0_publication_identity": publication_identity(),

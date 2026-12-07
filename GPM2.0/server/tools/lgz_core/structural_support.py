@@ -239,3 +239,302 @@ class OverlapSupport:
                      guide_sequence_sha256=sha256_bytes(guide[left_pos:right_pos+flank].encode("ascii")),
                      overlap_sequence_sha256=sha256_bytes(common.encode("ascii")))
         return proof
+
+
+DOVETAIL = "step2_guideless_dovetail_v1"
+
+
+def cigar_ops(text):
+    """Strict consumption; adjacent identical operations are one run."""
+    from .q0_sources import Q0EvidenceError
+
+    ops = []
+    pos = 0
+    for m in re.finditer(r"([1-9][0-9]*)([M=XID])", text):
+        if m.start() != pos:
+            raise Q0EvidenceError("unsupported CIGAR in dovetail evidence")
+        n, op = int(m[1]), m[2]
+        if ops and ops[-1][1] == op:
+            n += ops.pop()[0]
+        ops.append((n, op))
+        pos = m.end()
+    if not ops or pos != len(text):
+        raise Q0EvidenceError("incomplete CIGAR in dovetail evidence")
+    return ops
+
+
+def paf_fields(line):
+    from .q0_sources import Q0EvidenceError
+
+    f = line.rstrip().split("\t")
+    q, qn, a, b, strand, t, tn, c, d, m, k, mq = f[:12]
+    qn, a, b, tn, c, d, m, k, mq = map(int, (qn, a, b, tn, c, d, m, k, mq))
+    if not (
+        0 <= a < b <= qn and 0 <= c < d <= tn and strand in {"+", "-"} and 0 <= m <= k and k and 0 <= mq <= 255
+    ):
+        raise Q0EvidenceError("invalid PAF coordinates")
+    cg = next((v[5:] for v in f[12:] if v.startswith("cg:Z:")), None)
+    ops = cigar_ops(cg) if cg else []
+    if ops and (sum(n for n, op in ops if op != "D") != b - a or sum(n for n, op in ops if op != "I") != d - c):
+        raise Q0EvidenceError("PAF CIGAR consumption differs from endpoints")
+    return dict(
+        q=q,
+        qn=qn,
+        a=a,
+        b=b,
+        strand=strand,
+        t=t,
+        tn=tn,
+        c=c,
+        d=d,
+        m=m,
+        k=k,
+        mq=mq,
+        ops=ops,
+        secondary="tp:A:S" in f[12:],
+        window=any(v.startswith("zw:Z:gpm_window_") for v in f[12:]),
+    )
+
+
+def project_edge(row, base):
+    """Project a base, not an interpolated hull coordinate or deletion boundary."""
+    q = row["a"] if row["strand"] == "+" else row["b"] - 1
+    step = 1 if row["strand"] == "+" else -1
+    r = row["c"]
+    for n, op in row["ops"]:
+        if op in "M=X" and 0 <= (base - q) * step < n:
+            return r + (base - q) * step
+        if op != "D":
+            q += step * n
+        if op != "I":
+            r += n
+    return None
+
+
+def forward_slice(segment, a, b):
+    return (
+        (int(segment["source_start"]) - 1 + a, int(segment["source_start"]) - 1 + b)
+        if segment["orientation"] == "+"
+        else (int(segment["source_end"]) - b, int(segment["source_end"]) - a)
+    )
+
+
+def source_bases(segment, sources, a, b):
+    lo, hi = forward_slice(segment, a, b)
+    seq = sources[segment["dataset_name"], segment["contig_name"]][lo:hi]
+    return seq if segment["orientation"] == "+" else reverse_complement(seq)
+
+
+def pair_concordance(q, t, ops):
+    """Return true base counts; the PAF match count is not an admission test."""
+    from .q0_sources import Q0EvidenceError
+
+    if not ops or set(q + t) - set("ACGT") or ops[0][1] in "ID" or ops[-1][1] in "ID":
+        return None
+    a = b = m = x = i = d = longest = 0
+    for n, op in ops:
+        if op in "M=X":
+            matches = sum(l == r for l, r in zip(q[a : a + n], t[b : b + n]))
+            if (op == "=" and matches != n) or (op == "X" and matches):
+                raise Q0EvidenceError("PAF CIGAR contradicts original sequences")
+            m += matches
+            x += n - matches
+        elif op == "I":
+            i += n
+            longest = max(longest, n)
+        else:
+            d += n
+            longest = max(longest, n)
+        a += n if op != "D" else 0
+        b += n if op != "I" else 0
+    if (a, b) != (len(q), len(t)):
+        raise Q0EvidenceError("overlap consumes different source spans")
+    return dict(matches=m, mismatches=x, inserted=i, deleted=d, columns=m + x + i + d, max_indel=longest)
+
+
+def flank_columns(row, seq, reference, lo, hi):
+    """Paired bp, true matches and column count on this particular flank."""
+    q = row["a"] if row["strand"] == "+" else row["b"]
+    r = row["c"]
+    count = m = cols = 0
+    if row["t"] not in reference or row["tn"] != len(reference[row["t"]]) or row["qn"] != len(seq):
+        raise ValueError("reference evidence axes differ from original sequences")
+    for size, op in row["ops"]:
+        advance = size if row["strand"] == "+" else -size
+        if op == "D":
+            if lo < q < hi:
+                cols += size
+        else:
+            a, b = max(lo, min(q, q + advance)), min(hi, max(q, q + advance))
+            if a < b:
+                cols += b - a
+                if op != "I":
+                    target = r + (a - q if advance > 0 else q - b)
+                    part = seq[a:b] if advance > 0 else reverse_complement(seq[a:b])
+                    count += b - a
+                    m += sum(
+                        u == v and u in "ACGT"
+                        for u, v in zip(part, reference[row["t"]][target : target + b - a])
+                    )
+            q += advance
+        if op != "I":
+            r += size
+    return count, m, cols
+
+
+def unique_projection(lines, segment, chr_name, outer, edges, sources, reference, secondary_limit=0):
+    """Require direct flank placement and disjoint unique 31-mers in the full reference.
+
+    The independent word witnesses prevent a primary-only reference PAF from
+    being mistaken for a competition-capable search. All reported rivals count.
+    """
+    lo, hi = forward_slice(segment, *outer)
+    flank = source_bases(segment, sources, *outer)
+    if len(flank) < 2000 or set(flank) - set("ACGT"):
+        return None
+    bases = [forward_slice(segment, e, e + 1)[0] for e in edges]
+    original = sources[segment["dataset_name"], segment["contig_name"]]
+    candidates = []
+    for j, row in enumerate(lines):
+        if (
+            row["window"]
+            or row["secondary"]
+            or row["t"] != chr_name
+            or row["strand"] != segment["orientation"]
+            or not 30 <= row["mq"] <= 254
+        ):
+            continue
+        points = [project_edge(row, base) for base in bases]
+        start, end = [project_edge(row, p) for p in (lo, hi - 1)]
+        if None in (*points, start, end) or abs(start - end) + 1 != hi - lo:
+            continue
+        paired, m, cols = flank_columns(row, original, reference, lo, hi)
+        if paired == hi - lo:
+            candidates.append((j, row, points, m, cols))
+    from fractions import Fraction
+    for j, row, points, m, cols in sorted(candidates,key=lambda c:Fraction(c[3],c[4]),reverse=True):
+        for other in lines:
+            if other == row or 10*(min(other["b"], hi) - max(other["a"], lo)) < 9 * (hi - lo):
+                continue
+            if other["ops"]:
+                paired, other_m, other_cols = flank_columns(other, original, reference, lo, hi)
+                if 10 * paired < 9 * (hi - lo) or 200 * other_m * cols < (200 * m - cols) * other_cols:
+                    continue
+            if (other["t"], other["strand"]) == (row["t"], row["strand"]) and all(
+                project_edge(other, b) == project_edge(row, b) for b in (lo, hi - 1)
+            ):
+                continue
+            return None
+        if secondary_limit and sum(h["secondary"] for h in lines if h["a"]<hi and lo<h["b"]) < secondary_limit:
+            return dict(row=j,projected=points,secondary_limit=secondary_limit)
+        words = []
+        # Check representative disjoint seeds only; insufficient witnesses abstain.
+        for offset in range(0, len(flank) - 30, max(31, len(flank) // 8)):
+            word = flank[offset : offset + 31]
+            rev = reverse_complement(word)
+            bp = forward_slice(segment, outer[0] + offset, outer[0] + offset + 31)
+            ends = [project_edge(row, p) for p in (bp[0], bp[1] - 1)]
+            if (
+                None in ends
+                or max(ends) - min(ends) != 30
+                or reference[chr_name][min(ends) : max(ends) + 1] != word
+            ):
+                continue
+            count = 0
+            for ref in reference.values():
+                for needle in {word, rev}:
+                    pos = ref.find(needle)
+                    if pos >= 0:
+                        count += 1 + (ref.find(needle, pos + 1) >= 0)
+                if count > 1:
+                    break
+            if count == 1:
+                words.append([offset, word, min(ends)])
+            if len(words) == 2:
+                return dict(row=j, projected=points, unique_words=words)
+    return None
+
+
+def verify_dovetail(left, right, *, pair_hits, ref_hits, sources, reference, chromosome, secondary_limit=0):
+    """Pair hits use absolute forward source coordinates, irrespective of input windows."""
+    if left["dataset_name"] != right["dataset_name"] or left["contig_name"] == right["contig_name"]:
+        return None
+    ln, rn = left["length"], right["length"]
+    candidates = []
+    competitors = []
+    for text in pair_hits:
+        h = paf_fields(text)
+        swap = h["q"] == right["contig_name"]
+        first, second = (right, left) if swap else (left, right)
+        if (h["q"], h["t"]) != (first["contig_name"], second["contig_name"]):
+            continue
+        if (h["qn"], h["tn"]) != tuple(
+            len(sources[s["dataset_name"], s["contig_name"]]) for s in (first, second)
+        ):
+            raise ValueError("pair PAF lengths differ from frozen source")
+        l, r = ((h["c"], h["d"]), (h["a"], h["b"])) if swap else ((h["a"], h["b"]), (h["c"], h["d"]))
+        key = (*l, *r, h["strand"])
+        # The pair score is not a uniqueness oracle either. Replay non-flush
+        # rivals on their own axes; an undecidable rival gets an upper bound.
+        rival = None
+        if max(h["b"] - h["a"], h["d"] - h["c"]) <= 400000:
+            qs = sources[first["dataset_name"], first["contig_name"]][h["a"] : h["b"]]
+            ts = sources[second["dataset_name"], second["contig_name"]][h["c"] : h["d"]]
+            rival = pair_concordance(qs if h["strand"] == "+" else reverse_complement(qs), ts, h["ops"])
+        upper = min(h["b"] - h["a"], h["d"] - h["c"])
+        competitors.append((key, rival["matches"], rival["columns"]) if rival else (key, upper, upper))
+        nl, nr = l[1] - l[0], r[1] - r[0]
+        if (
+            not 2000 <= min(nl, nr)
+            or max(nl, nr) > 350000
+            or ln - nl < 2000
+            or rn - nr < 2000
+            or (left["orientation"] == right["orientation"]) != (h["strand"] == "+")
+            or forward_slice(left, ln - nl, ln) != l
+            or forward_slice(right, 0, nr) != r
+        ):
+            continue
+        ops = [(n, {"I": "D", "D": "I"}.get(op, op) if swap else op) for n, op in h["ops"]]
+        if second["orientation"] == "-":
+            ops.reverse()
+        counts = pair_concordance(
+            source_bases(left, sources, ln - nl, ln), source_bases(right, sources, 0, nr), ops
+        )
+        if counts and (
+            1000 * counts["matches"] >= 995 * counts["columns"]
+            and 1000 * (counts["inserted"] + counts["deleted"]) <= 2 * counts["columns"]
+            and counts["max_indel"] <= 50
+        ):
+            candidates.append((counts["matches"], key, nl, nr, counts, text))
+    for m, key, nl, nr, counts, text in sorted(candidates, key=lambda z: (-z[0], z[1])):
+        B = counts["columns"]
+        if any(k != key and 10 * x >= 9 * m and 200 * x * B >= (200 * m - B) * y for k, x, y in competitors):
+            return None
+        proofs = []
+        for seg, outer, edges in (
+            (left, (ln - nl - 2000, ln - nl), (ln - nl, ln - 1)),
+            (right, (nr, nr + 2000), (0, nr - 1)),
+        ):
+            p = unique_projection(
+                ref_hits[seg["contig_name"]], seg, chromosome, outer, edges, sources, reference, secondary_limit
+            )
+            if p is None:
+                break
+            proofs.append(p)
+        if len(proofs) != 2: continue
+        lh,rh=(ref_hits[seg['contig_name']][p['row']] for seg,p in zip((left,right),proofs))
+        if not lh['c']<rh['c']<lh['d']<rh['d']: continue
+        if all(
+            abs(a - b) <= 1000 for a, b in zip(proofs[0]["projected"], proofs[1]["projected"])
+        ):
+            return dict(
+                schema=DOVETAIL,
+                left_span=nl,
+                right_span=nr,
+                discarded=list(key[2:4]),
+                pair_record=text,
+                counts=counts,
+                outer_flanks=proofs,
+                competitors=competitors,
+            )
+    return None

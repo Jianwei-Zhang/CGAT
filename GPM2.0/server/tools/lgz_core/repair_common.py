@@ -256,17 +256,18 @@ def arbitrate(
     *,
     source_guard=None,
 ) -> list[dict[str, object]]:
+    policy = getattr(getattr(source_guard, "authorization", None), "assignment_policy", None)
+    if policy:
+        for row in candidates:
+            role = "guide" if row.get("interval_edit_kind") == "remove" else "addition"
+            policy.annotate([row], role)
     valid = [row for row in candidates if row.get("outcome") == "candidate"]
-    ordered = sorted(
-        valid,
-        key=lambda row: (
+
+    def rank(row):
+        return (
             -int(bool(row.get("validation_passed", False))),
             -reference_overlap_score(row),
-            (
-                int(row["input_end"]) - int(row["input_start"]) + 1
-                if row.get("direct_patch_anchor_pair")
-                else 0
-            ),
+            (int(row["input_end"]) - int(row["input_start"]) + 1 if row.get("direct_patch_anchor_pair") else 0),
             -float(row["identity"]),
             -int(row["aligned_length"]),
             -int(row.get("mapq", 0)),
@@ -277,8 +278,29 @@ def arbitrate(
             str(row["chr"]),
             int(row["input_start"]),
             str(row["candidate_id"]),
-        ),
-    )
+        )
+
+    ordered = sorted(valid, key=rank)
+    if policy:
+        # Advance only the affected object's queue after a collision. The
+        # competing heads retain the original cross-object conflict priority.
+        from heapq import heapify, heappop, heappush
+
+        queues = defaultdict(list)
+        for row in ordered:
+            queues[row["object_id"]].append(row)
+        for queue in queues.values():
+            queue.sort(key=lambda r: r.get("assignment_decision", {}).get("tier", 0))
+        def ranked_heads():
+            heads = [(rank(queue[0]), key, 0) for key, queue in queues.items()]
+            heapify(heads)
+            while heads:
+                _, key, index = heappop(heads)
+                queue = queues[key]
+                yield queue[index]
+                if index+1 < len(queue):
+                    heappush(heads,(rank(queue[index+1]),key,index+1))
+        ordered = ranked_heads()
     # Historical usage is audit data, not the current occupancy ledger.
     occupied_sources = [dict(row) for row in consumed] if source_guard is None else []
     occupied_targets: list[dict[str, object]] = []

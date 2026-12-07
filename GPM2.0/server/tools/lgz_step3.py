@@ -951,6 +951,7 @@ def validate_candidate_alignment(
             "used_record_end": used_oriented_end,
             "used_source_start": source_start,
             "used_source_end": source_end,
+            "terminal_alignment": best.get("raw_line"),
             "minimap_identity": float(best["identity"]),
             "minimap_overlap": int(best["overlap"]),
             "minimap_mapq": int(best["mapq"]),
@@ -994,7 +995,7 @@ def arbitrate_terminal_candidates(
     accepted_by_chr: dict[str, dict[str, dict[str, object]]] = defaultdict(dict)
     for chromosome in chromosome_order:
         for terminal in ("5prime", "3prime"):
-            rows = sorted(grouped.get((chromosome, terminal), []), key=candidate_rank_key)
+            rows = sorted(grouped.get((chromosome, terminal), []), key=lambda c: (c.get("assignment_decision", {}).get("tier", 0), candidate_rank_key(c)))
             for rank, candidate in enumerate(rows, start=1):
                 candidate["rank"] = rank
             accepted: dict[str, object] | None = None
@@ -1464,14 +1465,18 @@ def run_step3(
     q2_sha256: str,
 ) -> tuple[dict[str, object], bool]:
     authorization = source_authorization
+    if authorization.assignment_policy:
+        authorization.assignment_policy.paths = input_paths
     authorization.validate_paths(input_paths)
     fingerprint_payload = {
         "workflow": WORKFLOW,
         "engine_version": ENGINE_VERSION,
         "stage": "step3",
         "source_authorization": authorization.fingerprint,
+        **({"assignment_policy": authorization.assignment_policy.binding, "assignment_proof_inputs": authorization.assignment_policy.input_identity} if authorization.assignment_policy else {}),
         "engine_sha256": sha256_file(Path(__file__)),
         "q_version": "q2",
+        **({'suppression_sha256':authorization.mask_sha256} if authorization.assignment_policy else {}),
         "q2_sha256": q2_sha256,
         "q_segments_sha256": json_hash(q2_rows),
         "tel_donor_set_id": donor_set["donor_set_id"],
@@ -1499,6 +1504,8 @@ def run_step3(
     fingerprint = json_hash(fingerprint_payload)
     cached = checkpoint_result(server_dir, "step3", fingerprint)
     if cached is not None:
+        if authorization.assignment_policy:
+            authorization.assignment_policy.verify_cached_evidence("step3")
         print(f"LGZ step3 cache hit: {fingerprint}")
         return cached, True
     invalidate_step3(server_dir)
@@ -1604,6 +1611,8 @@ def run_step3(
                 candidate["mummer_evidence_id"] = stable_id(
                     "ev-step3-mummer", candidate["candidate_id"], 22
                 )
+            if authorization.assignment_policy:
+                authorization.assignment_policy.annotate(terminal_candidates, "terminal_addition", preliminary=True)
             candidates.extend(terminal_candidates)
 
         for candidate, cache_dir, cache_hit, paf_rows, candidate_key in terminal_candidate_alignments(
@@ -1642,6 +1651,8 @@ def run_step3(
                 len(input_records[str(candidate["chr"])]),
             )
 
+        if authorization.assignment_policy:
+            authorization.assignment_policy.annotate(candidates, "terminal_addition")
         arbitrate_terminal_candidates(
             chromosome_order, candidates,
             source_guard=authorization.frame(input_paths, donor_set["donor_set_id"], "q2"),
@@ -1847,6 +1858,12 @@ def run_step3(
             ],
         )
         write_tsv(temporary / "q_segments.tsv", Q_SEGMENT_FIELDS, q_rows)
+        if authorization.assignment_policy:
+            try:
+                from lgz_core.donor_assignment_policy import audit_rows
+            except ModuleNotFoundError:
+                from .lgz_core.donor_assignment_policy import audit_rows
+            atomic_write_json(temporary/'assignment_decisions.json', audit_rows(candidates))
         attach_authorizations(evidence_rows, candidates)
         write_tsv(temporary / "evidence.tsv", EVIDENCE_FIELDS, evidence_rows)
         write_tsv(temporary / "usage.tsv", USAGE_FIELDS, usage_rows)
@@ -2412,6 +2429,12 @@ def published_q2_input(server_dir, donor_set_id, authorization, q2_rows):
     if (checkpoint["stage"] != "step2" or checkpoint["status"] != "success" or
             checkpoint["fingerprint_payload"]["source_authorization"] != authorization.fingerprint):
         fail("Step2 is not complete for this frozen source authorization")
+    if (
+        authorization.assignment_policy
+        and checkpoint["fingerprint_payload"].get("assignment_policy")
+        != authorization.assignment_policy.binding
+    ):
+        fail("Step2 assignment authority differs from prepare")
     hashes = checkpoint["output_hashes"]
     q2 = "grt/q/q2.fa"
     q2_sha = row["q_output_sha256"]
@@ -2422,6 +2445,60 @@ def published_q2_input(server_dir, donor_set_id, authorization, q2_rows):
     expected = hashes.get(logical, hashes.get(segments.relative_to(server_dir).as_posix()))
     if sha256_file(segments) != expected or read_tsv(segments, Q_SEGMENT_FIELDS) != q2_rows:
         fail("published Q2 segment registry differs from the completed Step2 result")
+    if authorization.assignment_policy:
+        logical = "grt/evidence/step2/suppressed_overlap_intervals.json"
+        path = workspace_join(server_dir, logical)
+        expected = hashes.get(logical, hashes.get(path.relative_to(server_dir).as_posix()))
+        if not path.is_file() or sha256_file(path) != expected:
+            fail("missing or altered Step2 suppressed overlap intervals")
+        masks = json.loads(path.read_bytes())
+        logname = "grt/evidence/step2/events.jsonl"
+        log = workspace_join(server_dir, logname)
+        if sha256_file(log) != hashes.get(logname, hashes.get(log.relative_to(server_dir).as_posix())):
+            fail("Step2 event ledger differs from checkpoint")
+        derived = []
+        for event in (json.loads(s) for s in log.read_text().splitlines() if s):
+            if event.get("reason") != "step2_guideless_dovetail_v1":
+                continue
+            name = f"grt/evidence/step2/dovetail/{event['object_id']}/witness.json"
+            witness = workspace_join(server_dir, name)
+            h = sha256_file(witness)
+            if (
+                h != hashes.get(name, hashes.get(witness.relative_to(server_dir).as_posix()))
+                or event["evidence_ids"] != [stable_id("ev-step2-dovetail", h)]
+                or event["status"] not in {"accepted", "superseded"}
+            ):
+                fail("Step2 suppressed overlap lacks applied witness")
+            w = json.loads(witness.read_bytes())
+            a, b = w["discarded"]
+            right = w["right"]
+            n = b - a
+            if (
+                (a, b)
+                != (
+                    (right["source_start"] - 1, right["source_start"] - 1 + n)
+                    if right["orientation"] == "+"
+                    else (right["source_end"] - n, right["source_end"])
+                )
+                or not 2000 <= n <= 350000
+                or n != w["right_span"]
+                or event["edit"]["input_end"] - event["edit"]["input_start"] + 1 != 100 + n
+            ):
+                fail("suppression interval differs from removed source prefix")
+            derived.append(
+                dict(
+                    dataset=right["dataset_name"],
+                    contig=right["contig_name"],
+                    start=a,
+                    end=b,
+                    event_id=event["event_id"],
+                    witness_sha256=h,
+                )
+            )
+        if masks != derived:
+            fail("Step2 suppression mask differs from applied events")
+        authorization.load_suppression(masks)
+        authorization.mask_sha256 = expected
     return q2_sha
 
 
@@ -2455,6 +2532,7 @@ def execute(args: argparse.Namespace) -> None:
         [r for r in q_rows if r["q_version"] == "q0"], sources, execution_threads(args.threads), telomere=True,
     )
     authorization = SourceAuthorization.load(server_dir, sources, frozen=frozen)
+    authorization.assignment_policy = load_assignment_policy(server_dir, frozen, "step3", sources)
     donor_set, donor_members = load_telomere_donors(server_dir, recipe)
     assignments = assignment_map(server_dir)
     q2_rows = [r for r in q_rows if r["q_version"] == "q2"]

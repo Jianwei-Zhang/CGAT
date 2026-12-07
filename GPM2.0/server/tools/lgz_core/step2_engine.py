@@ -24,7 +24,7 @@ from .repair_runtime import (
     publish_repair_metadata,
 )
 from .repair_structural import (
-    apply_corrections,
+    apply_corrections, late_dovetails,
     build_correction_candidates, build_structural_pool, fenced_edge_rows, fence_resolution_partitions,
     correction_usage_rows,
     promote_direct_source_overlap_merges,
@@ -166,6 +166,7 @@ def run_refill_alignment(
     minimap: dict[str, str],
     threads: int,
     *,
+    assignment_policy=None,
     loaded_donor_records: dict[str, str] | None = None,
     rejection_table: RejectionTable | None = None,
     round_name: str = "round1",
@@ -273,6 +274,7 @@ def run_refill_alignment(
         candidate.update(
             {
                 "action": "refill",
+                "refill_round": round_name,
                 "input_start": int(candidate["target_start"]) - int(candidate["trim_left"]),
                 "input_end": int(candidate["target_end"]) + int(candidate["trim_right"]),
                 "left_line": candidate["left_paf_line"],
@@ -284,6 +286,8 @@ def run_refill_alignment(
                 "final_path_segment_id": "",
             }
         )
+    if assignment_policy:
+        assignment_policy.annotate(candidates,"addition",preliminary=True)
     return gaps, candidates, artifact_identities, rejections
 
 
@@ -803,7 +807,9 @@ def run_step2(
     source_authorization=None,
 ) -> tuple[dict[str, object], bool]:
     stage = "step2"
-    authorization = source_authorization or SourceAuthorization.load(server_dir, sources)
+    authorization = source_authorization or SourceAuthorization.load(server_dir, sources, stage="step2")
+    if authorization.assignment_policy:
+        authorization.assignment_policy.paths = input_paths
     authorization.validate_paths(input_paths)
     if refill_max_length < 1:
         fail("max-fill must be a positive integer")
@@ -820,6 +826,7 @@ def run_step2(
         "engine_sha256": ENGINE_SHA256,
         "stage": stage,
         "source_authorization": authorization.fingerprint,
+        **({"assignment_policy": authorization.assignment_policy.binding, "assignment_proof_inputs": authorization.assignment_policy.input_identity} if authorization.assignment_policy else {}),
         "q_version": "q1",
         "q_source_sha256": q_input_sha256,
         "q_segments_sha256": json_hash(input_q_rows),
@@ -874,6 +881,8 @@ def run_step2(
     fingerprint = json_hash(fingerprint_payload)
     cached = checkpoint_result(server_dir, stage, fingerprint)
     if cached is not None:
+        if authorization.assignment_policy:
+            authorization.assignment_policy.verify_cached_evidence("step2")
         print(f"LGZ step2 cache hit: {fingerprint}")
         return cached, True
     invalidate_step12_from(server_dir, stage)
@@ -904,7 +913,7 @@ def run_step2(
             gaps = gap_objects(chromosome, "q1", input_records[chromosome])
             structural = build_structural_pool(gaps, rows, members_by_record, repair_mode,
                 input_paths=input_paths, sources=sources, input_records=input_records,
-                use_index=execution_profile == 'optimized', overlap_support=overlap_support())
+                use_index=execution_profile == 'optimized', overlap_support=overlap_support(), assignment_policy=authorization.assignment_policy)
             reject_candidates_spanning_other_gaps(structural, gaps)
             annotate_candidate_fragments(structural, donor_members, fragment_rows)
             needed = fence_resolution_partitions(structural, clipped)
@@ -931,7 +940,7 @@ def run_step2(
         gaps = [gap for chromosome in chromosome_order for gap in gap_objects(chromosome, "q1", input_records[chromosome])]
         correction_candidates = build_structural_pool(gaps, alignments, members_by_record, repair_mode,
             use_index=execution_profile == 'optimized', input_paths=input_paths, sources=sources,
-            input_records=input_records, overlap_support=overlap_support())
+            input_records=input_records, overlap_support=overlap_support(), assignment_policy=authorization.assignment_policy)
         reject_candidates_spanning_other_gaps(correction_candidates, gaps)
         annotate_candidate_fragments(
             correction_candidates, donor_members, fragment_rows
@@ -1025,7 +1034,7 @@ def run_step2(
             donor_members,
             minimap,
             threads,
-            round_name="round1",
+            round_name="round1", assignment_policy=authorization.assignment_policy,
             loaded_donor_records=donor_records,
             rejection_table=rejection_table,
             max_fill_length=refill_max_length,
@@ -1139,7 +1148,7 @@ def run_step2(
             donor_members,
             minimap,
             threads,
-            round_name="round2",
+            round_name="round2", assignment_policy=authorization.assignment_policy,
             loaded_donor_records=donor_records,
             rejection_table=rejection_table,
             max_fill_length=refill_max_length,
@@ -1232,6 +1241,27 @@ def run_step2(
         refill_by_origin_round2 = finalize_refill_origins(
             round2_events, round2_gaps
         )
+        late_events, late_evidence = [], []
+        if authorization.assignment_policy:
+            excluded = {str(c["object_id"]) for c in correction_candidates if c["outcome"] == "accepted"}
+            for gs, cs in ((corrected_gaps, refill_candidates), (round2_gaps, round2_candidates)):
+                accepted = {str(c["object_id"]) for c in cs if c["outcome"] == "accepted"}
+                excluded.update(str(g["origin"]["object_id"]) for g in gs if str(g["object_id"]) in accepted)
+            late_events, late_evidence = late_dovetails(
+                server_dir,
+                temporary,
+                run_id,
+                output_paths,
+                input_paths,
+                gaps,
+                excluded,
+                sources,
+                minimap,
+                authorization,
+            )
+            for chrom in {e["chr"] for e in late_events}:
+                output_records[chrom] = path_sequence(output_paths[chrom], sources)
+            authorization.validate_paths(output_paths)
         write_fasta(
             q_output_temporary,
             [(chromosome, output_records[chromosome]) for chromosome in chromosome_order],
@@ -1320,15 +1350,45 @@ def run_step2(
             q_output_sha256,
             output_paths,
         )
-        if replay_step2(
+        replayed = replay_step2(
             input_records,
             correction_events,
             refill_events,
             sources,
             filter_events,
             round2_events,
-        ) != output_records:
+        )
+        suppressed = []
+        for event, evidence in zip(late_events, late_evidence, strict=True):
+            edit = event["edit"]
+            chrom = event["chr"]
+            before = replayed[chrom]
+            a, b = edit["input_start"] - 1, edit["input_end"]
+            removed = event["suppressed"]
+            seq = sources[removed["dataset"], removed["contig"]][removed["start"] : removed["end"]]
+            witness = json.loads((temporary / "dovetail" / event["object_id"] / "witness.json").read_bytes())
+            if witness["right"]["orientation"] == "-":
+                seq = reverse_complement(seq)
+            if before[a:b] != "N" * 100 + seq:
+                fail("late dovetail deletion does not replay on the post-refill sequence")
+            replayed[chrom] = before[:a] + before[b:]
+            event["q_before"]["sha256"] = q_input_sha256
+            event["q_after"]["sha256"] = q_output_sha256
+            evidence["q_source_sha256"] = q_input_sha256
+            suppressed.append(
+                dict(**removed, event_id=event["event_id"], witness_sha256=evidence["raw_artifact_sha256"])
+            )
+        if replayed != output_records:
             fail("Step2 accepted events do not deterministically reconstruct q2")
+        if authorization.assignment_policy:
+            atomic_write_json(temporary / "suppressed_overlap_intervals.json", suppressed)
+        events.extend(late_events)
+        evidence_rows.extend(late_evidence)
+        if late_events:
+            resolved = {e["object_id"]: e for e in late_events}
+            for attempt in attempts:
+                if attempt["object_id"] in resolved and attempt["status"] == "unresolved":
+                    attempt.update(status='accepted',accepted_event_id=resolved[attempt['object_id']]['event_id'],reason='step2_guideless_dovetail_v1')
         q_rows = q_rows_for_paths("q2", chromosome_order, output_paths)
         classification_rows = [
             {
@@ -1373,6 +1433,10 @@ def run_step2(
             candidate_table_rows(round2_candidates),
         )
         write_tsv(temporary / "q_segments.tsv", Q_SEGMENT_FIELDS, q_rows)
+        if authorization.assignment_policy:
+            from .donor_assignment_policy import audit_rows
+
+            atomic_write_json(temporary/'assignment_decisions.json', audit_rows([*correction_candidates, *refill_candidates, *round2_candidates]))
         attach_authorizations(evidence_rows, [*correction_candidates, *refill_candidates, *round2_candidates])
         write_tsv(temporary / "evidence.tsv", EVIDENCE_FIELDS, evidence_rows)
         write_tsv(temporary / "usage.tsv", USAGE_FIELDS, usage_rows)

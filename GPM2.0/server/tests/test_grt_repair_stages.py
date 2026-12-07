@@ -1591,10 +1591,10 @@ Path(prefix + '.delta').write_text(
         self.assertEqual(replacement["evidence_ids"], [])
         self.assertEqual(prototypes[0]["candidate"]["evidence_ids"], ["evidence-1"])
 
-    def make_server(self, root: Path) -> Path:
+    def make_server(self, root: Path, *, prepare=True) -> Path:
         server = step1_fixture.GrtStep1Tests(
             "test_prepared_q0_has_no_legacy_identity_versions"
-        ).make_server(root)
+        ).make_server(root, prepare=False)
         support_path = server / "data/datasets/support.fa"
         from server.tests.test_q0_admission import dna
         prepare_fixture.write_fasta(
@@ -1605,6 +1605,8 @@ Path(prefix + '.delta').write_text(
                 ("s_tel_short", "TTTAGGG" * 80),
             ],
         )
+        if not prepare:
+            return server
         from server.tests.q0_test_support import seed_q0_evidence
         seed_q0_evidence(server)
         completed = subprocess.run(

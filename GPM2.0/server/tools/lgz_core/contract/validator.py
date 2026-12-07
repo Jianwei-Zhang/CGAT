@@ -1436,6 +1436,14 @@ def _validate_contract(bundle_root, schema_path, publication):
             f"stage {stage} checkpoint",
         )
 
+    if current and q0_freeze:
+        try:
+            validate_repair_policy(
+                bundle_root, stage_rows, q0_freeze, tables, sources, reference_records, events, evidence
+            )
+        except (OSError, ValueError, KeyError, TypeError, IndexError, SystemExit) as exc:
+            fail("INVALID_REPAIR_AUTHORITY", f"invalid repair authority: {exc}")
+
     counts = ({"used_contigs": len(used_contigs),
                "supplemented_contigs": sum(row["placement_mode"] in {"grt_promoted", "cross_chr_grt_usage"}
                                            for row in used_contigs.values())} if publication else {})
@@ -1452,3 +1460,418 @@ def _validate_contract(bundle_root, schema_path, publication):
         "q0_sha256": cached_sha256_file(q0_path),
         "q4_sha256": cached_sha256_file(q4_path),
     }
+
+
+def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, evidence):
+    """Replay new repair authority only when the producer declared it."""
+    from ..donor_assignment_policy import AssignmentPolicy, LocusEvidence, SNAPSHOT, assess_donor, snapshot
+    from ..structural_support import DOVETAIL, verify_dovetail, forward_slice, paf_fields
+    from ..stage_io import load_q_paths, slice_path, slice_segment, q_rows_for_paths, json_hash
+    from ..repair_structural import guideless_inputs, matrix_pairs
+
+    def require(test, msg):
+        if not test:
+            fail("INVALID_REPAIR_AUTHORITY", msg)
+
+    def file(path):
+        return bundle_path(root, path, "repair authority")
+
+    def document(path):
+        return json.loads(file(path).read_bytes())
+
+    cps = {
+        s["stage"]: document(s["checkpoint_relpath"])
+        for s in stages
+        if s["stage"] in ("donor_freeze", "step1", "step2", "step3")
+    }
+    prepare = cps["donor_freeze"].get("fingerprint_payload", {})
+    binding = prepare.get("assignment_policy")
+    if binding is None and not cps["step1"].get("fingerprint_payload", {}).get("assignment_policy"):
+        require(
+            not workspace_join(root, SNAPSHOT).exists()
+            and not any(e.get("reason") == DOVETAIL for e in events.values()),
+            "undeclared repair policy",
+        )
+        return
+
+    def artifact(stage, name):
+        p = file(name)
+        h = sha256_file(p)
+        hashes = cps[stage]["output_hashes"]
+        require(
+            hashes.get(name, hashes.get(p.relative_to(root).as_posix())) == h,
+            "unbound repair artifact: " + name,
+        )
+        return p
+
+    lengths = {(r["source"]["dataset"], r["source"]["contig"]): r["length"] for r in frozen["sources"]}
+    policy = AssignmentPolicy(snapshot(tables["metadata/chr_assignments.tsv"], lengths, refs))
+    require(
+        binding is None or binding == {**policy.binding, "axes": sorted(refs)},
+        "assignment snapshot differs from prepare",
+    )
+    require(
+        artifact("step1", SNAPSHOT).read_bytes() == policy.payload,
+        "assignment snapshot differs from original recipe",
+    )
+    locus = LocusEvidence(root, sources, prepare["inputs"])
+    locus.reference = refs
+    mask = []
+    for stage in ("step1", "step2", "step3"):
+        require(
+            cps[stage]["fingerprint_payload"].get("assignment_policy") == policy.binding
+            and cps[stage]["fingerprint_payload"].get("assignment_proof_inputs")
+            == json_hash([prepare["inputs"], prepare.get("repair_matrix_manifest_sha256")]),
+            "stage assignment authority differs",
+        )
+        audit = json.loads(artifact(stage, f"grt/evidence/{stage}/assignment_decisions.json").read_bytes())
+        accepted = {}
+        for row in audit:
+            c = row["assignment_decision"]
+            role = c["role"]
+            key = (row["source_dataset"], row["source_contig"])
+            chrom = row["chr"]
+            profile = policy.profiles[key]
+            proof = None
+            require(
+                chrom == c["target"]
+                and c["targets"] == profile["targets"]
+                and all(c[k] == v for k, v in policy.binding.items()),
+                "assignment audit identity mismatch",
+            )
+            if row.get("assignment_anchor_proof"):
+                bound = row["assignment_anchor_proof"]
+                kind = bound["schema"]
+                flanks = bound["flanks"]
+                require(
+                    len(flanks) == (1 if role == "terminal_addition" else 2), "missing discriminating flank"
+                )
+                version = {"step1": "q0", "step2": "q1", "step3": "q2"}[stage]
+                rows = tables["metadata/grt_q_segments.tsv"]
+                erows = [evidence[eid] for eid in row.get("evidence_ids", []) if eid in evidence]
+                if stage == "step2" and role == "addition":
+                    projections = [json.loads(e["parameters_json"]) for e in erows]
+                    params = next((p for p in projections if "flank_projection_relpath" in p), None)
+                    require(params, "missing actual refill input path")
+                    p = artifact(stage, params["flank_projection_relpath"])
+                    require(sha256_file(p) == params["flank_projection_sha256"], "flank input path changed")
+                    rows = json.loads(p.read_bytes())["working_q_rows"]
+                    version = rows[0]["q_version"]
+                working = [
+                    dict(
+                        segment_kind=r["segment_kind"],
+                        length=int(r["q_end"]) - int(r["q_start"]) + 1,
+                        dataset_name=r["dataset_name"],
+                        contig_name=r["contig_name"],
+                        source_start=int(r["source_start"]) if r["source_start"] else None,
+                        source_end=int(r["source_end"]) if r["source_end"] else None,
+                        orientation=r["orientation"],
+                        source_card_key=r["source_card_key"],
+                        evidence_ids=json.loads(r["evidence_ids_json"]),
+                    )
+                    for r in sorted(rows, key=lambda r: int(r["q_start"]))
+                    if r["chr"] == chrom and r["q_version"] == version
+                ]
+                candidate = dict(row)
+                if stage == "step3":
+                    record = evidence[row["minimap_evidence_id"]]
+                    raw = file(record["raw_artifact_relpath"]).read_text().splitlines()[row["minimap_line"] - 1]
+                    require(
+                        raw == bound["alignment"] and paf_fields(raw)["q"] == row["candidate_id"],
+                        "terminal proof cites a different alignment",
+                    )
+                    require(
+                        (int(record["target_start"]), int(record["target_end"]))
+                        == (row["target_start"], row["target_end"]),
+                        "terminal anchor projected on a different end",
+                    )
+                    candidate["terminal_alignment"] = raw
+                proof = locus.prove(candidate, role, {chrom: working})
+                require(
+                    proof and candidate["assignment_anchor_proof"] == bound,
+                    "invalid or relocated donor anchor proof",
+                )
+            decision = assess_donor(profile, target_chr=chrom, role=role, anchor_proof=proof)
+            require(
+                decision.status == c["status"]
+                and decision.tier == c["tier"]
+                and decision.reason == c["reason"],
+                "invalid recorded donor policy decision",
+            )
+            if row["outcome"] != "accepted":
+                continue
+            require(decision.status == "allowed", "ineligible accepted donor")
+            ids = [
+                *row.get("evidence_ids", []),
+                *(row.get(k) for k in ("evidence_id", "mummer_evidence_id", "minimap_evidence_id")),
+            ]
+            for eid in filter(None, ids):
+                accepted[eid] = row
+            if row.get("event_id"):
+                accepted[row["event_id"]] = row
+        for e in events.values():
+            if (
+                e["stage"] != stage
+                or e["status"] not in ("accepted", "superseded")
+                or e["chr"] not in policy.axes
+            ):
+                continue
+            src = e["source"]
+            role = ("terminal_addition" if stage == "step3" else "addition") if src else "guide"
+            if not src and (e["action"] == "filter_component" or e["reason"] == DOVETAIL):
+                continue
+            # Some historical-style guidance events cite actual candidates rather than having a donor source.
+            rows = [accepted[k] for k in [e["event_id"], *e["evidence_ids"]] if k in accepted]
+            if parent_id := e.get("retained_from_event_id"):
+                parent = events[parent_id].get("source")
+                require(
+                    parent
+                    and src
+                    and (parent["dataset"], parent["contig"], parent["orientation"])
+                    == (src["dataset"], src["contig"], src["orientation"])
+                    and parent["start"] <= src["start"] <= src["end"] <= parent["end"],
+                    "retained segment is not part of authorized parent",
+                )
+                continue
+            require(
+                any(r["assignment_decision"]["role"] == role for r in rows),
+                "accepted repair event lacks a policy decision: " + e["event_id"],
+            )
+            if src:
+                require(
+                    any(
+                        (
+                            r["chr"],
+                            r["source_dataset"],
+                            r["source_contig"],
+                            r.get("used_source_start", r.get("source_start")),
+                            r.get("used_source_end", r.get("source_end")),
+                        )
+                        == (e["chr"], src["dataset"], src["contig"], src["start"], src["end"])
+                        for r in rows
+                    ),
+                    "donor edit differs from authorized source",
+                )
+                if stage == "step3":
+                    require(
+                        not any(
+                            (r["dataset"], r["contig"]) == (src["dataset"], src["contig"])
+                            and r["start"] < src["end"]
+                            and src["start"] - 1 < r["end"]
+                            for r in mask
+                        ),
+                        "terminal addition uses a discarded overlap",
+                    )
+        if stage != "step2":
+            continue
+        mp = artifact(stage, "grt/evidence/step2/suppressed_overlap_intervals.json")
+        declared = json.loads(mp.read_bytes())
+        require(
+            cps["step3"]["fingerprint_payload"].get("suppression_sha256") == sha256_file(mp),
+            "Step3 mask differs from Step2",
+        )
+        late = [e for e in events.values() if e["reason"] == DOVETAIL]
+        if late:
+            inputs, matrix = guideless_inputs(root, prepare)
+            _, paths, _ = load_q_paths(root, "q2", tables["metadata/grt_q_segments.tsv"], sources)
+            _, q1, _ = load_q_paths(root, "q1", tables["metadata/grt_q_segments.tsv"], sources)
+            selection = document(frozen["selection"])["construction"]
+            pair_cache = {}
+        for e in reversed(late):
+            require(
+                e["stage"] == "step2"
+                and e["action"] == "correct_boundary"
+                and e["source"] is None
+                and not any((e["usage_ids"], e["source_card_key"], e["final_path_segment_id"]))
+                and len(e["evidence_ids"]) == 1,
+                "invalid guideless event",
+            )
+            ev = evidence[e["evidence_ids"][0]]
+            p = artifact(stage, ev["raw_artifact_relpath"])
+            w = json.loads(p.read_bytes())
+            chrom = e["chr"]
+            ds = w["source_dataset"]
+            l, r = w["left"], w["right"]
+            names = l["contig_name"], r["contig_name"]
+            edit = e["edit"]
+            start, end = w["working_cut"]
+            require(
+                w["schema"] == ev["evidence_type"] == DOVETAIL
+                and w["chr"] == chrom
+                and w["object_id"] == e["object_id"]
+                and ds == l["dataset_name"] == r["dataset_name"]
+                and names[0] != names[1]
+                and names[1] == w["source_contig"],
+                "dovetail axes differ",
+            )
+            orig = selection["searches"][chrom]["path"]
+            a, b, j = w["origin"]
+            require(
+                any((a, b, j) == triple for triple in zip(orig["slices"], orig["slices"][1:], orig["joins"]))
+                and j["kind"] == "reference_unknown"
+                and j["n_bp"] == 100,
+                "not an original reference gap",
+            )
+            for selected, seg, tail in ((a, l, True), (b, r, False)):
+                require(
+                    (selected["source"]["dataset"], selected["source"]["contig"], selected["orientation"])
+                    == (seg["dataset_name"], seg["contig_name"], seg["orientation"]),
+                    "guideless source differs from selected placement",
+                )
+                side = "end" if tail == (seg["orientation"] == "+") else "start"
+                require(
+                    selected["interval"][side] == seg["source_" + side] - (side == "start"),
+                    "guideless edge differs from selected component",
+                )
+            route = w["route"]
+            pair_key = chrom, ds, frozenset(names)
+            if pair_key not in pair_cache:
+                pr, routes = matrix_pairs(root, matrix, {(chrom, ds): {pair_key[-1]}})
+                pair_cache[pair_key] = pr[pair_key], routes.get(pair_key)
+            base, self_route = pair_cache[pair_key]
+            pair = list(base)
+            if route.get("kind") == "bound_self":
+                require(route == self_route and base, "incomplete self-pair provenance")
+                bounded = []
+            else:
+                raw = artifact(stage, str(Path(ev["raw_artifact_relpath"]).with_name("result.paf")))
+                require(
+                    route.get("kind")=="bounded" and route["mapper"]==cps[stage]["fingerprint_payload"]["tools"]["minimap2"] and sha256_file(raw) == route["paf_sha256"]
+                    and route["flags"]
+                    == ["-x", "asm5", "-c", "--secondary=yes", "-N", "32", "-p", "0.5", "-t", "1"],
+                    "bounded mapper artifact changed",
+                )
+                bounded = raw.read_text().splitlines()
+                require(0 < len(bounded) < 32, "incomplete bounded pair evidence")
+            for line in bounded:
+                fields = line.split("\t")
+                h = paf_fields(line)
+                require((h["q"], h["t"]) == ("left", "right"), "bounded pair axes differ")
+                for idx, (offset, size, length), seg, tail in zip(
+                    (0, 5), route["windows"], (l, r), (True, False)
+                ):
+                    require(
+                        length == len(sources[ds, seg["contig_name"]])
+                        and 0 < size <= min(seg["length"], 400000)
+                        and forward_slice(
+                            seg, seg["length"] - size if tail else 0, seg["length"] if tail else size
+                        )
+                        == (offset, offset + size)
+                        and int(fields[idx + 1]) == size,
+                        "invalid bounded coordinates",
+                    )
+                    fields[idx : idx + 4] = [
+                        seg["contig_name"],
+                        str(length),
+                        str(offset + int(fields[idx + 2])),
+                        str(offset + int(fields[idx + 3])),
+                    ]
+                pair.append("\t".join(fields))
+            require(
+                w["reference_sha256"] == inputs[locus.refpath]
+                and w["full_reference_paf_sha256"] == inputs[file(selection["evidence"][ds]["artifact"])],
+                "dovetail reference identity differs",
+            )
+            require(
+                w["source_slices"]
+                == [
+                    dict(
+                        source=[ds, s["contig_name"]],
+                        domain=[s["source_start"] - 1, s["source_end"]],
+                        sha256=sha256_bytes(
+                            sources[ds, s["contig_name"]][s["source_start"] - 1 : s["source_end"]].encode(
+                                "ascii"
+                            )
+                        ),
+                    )
+                    for s in (l, r)
+                ],
+                "dovetail source slice changed",
+            )
+            require(
+                e["q_after"]["start"]
+                == e["q_after"]["end"]
+                == start
+                + 1
+                - sum(
+                    v["edit"]["input_end"] - v["edit"]["input_start"] + 1
+                    for v in late[late.index(e) + 1 :]
+                    if v["chr"] == chrom
+                ),
+                "wrong public Q2 boundary projection",
+            )
+            actual = verify_dovetail(
+                l,
+                r,
+                pair_hits=pair,
+                ref_hits={q: locus.alignments(ds, q) for q in names},
+                sources=sources,
+                reference=refs,
+                chromosome=chrom, secondary_limit=locus.secondary_limit(ds),
+            )
+            require(
+                actual
+                and json_hash(actual) == json_hash({k: w[k] for k in actual})
+                and w["pair_records"] == pair,
+                "dovetail sequence or locus proof mismatch",
+            )
+            n = w["right_span"]
+            require(
+                edit["input_start"] == start + 1
+                and edit["input_end"] == end == start + 100 + n
+                and edit["replacement_kind"] == "none"
+                and edit["operation"] == "replace_interval"
+                and edit["replacement_length"] == 0
+                and edit["replacement_sequence_sha256"] == sha256_bytes(b""),
+                "incorrect dovetail deletion",
+            )
+            path = paths[chrom]
+            cur = 0
+            i = None
+            for idx, s in enumerate(path):
+                cur += s["length"]
+                if cur == start:
+                    i = idx
+                    break
+            require(i is not None and i + 1 < len(path), "missing retained seam")
+
+            def same(a, b):
+                return all(
+                    a.get(k) == b.get(k)
+                    for k in (
+                        "segment_kind",
+                        "dataset_name",
+                        "contig_name",
+                        "length",
+                        "source_start",
+                        "source_end",
+                        "orientation",
+                        "source_card_key",
+                        "evidence_ids",
+                    )
+                )
+
+            require(
+                same(path[i], l) and same(path[i + 1], slice_segment(r, n, r["length"])),
+                "dovetail retained source mismatch",
+            )
+            path[i + 1 : i + 2] = [w["gap"], r]
+            require(
+                w["gap"]["segment_kind"] == "gap"
+                and w["gap"]["length"] == 100
+                and json_hash(q_rows_for_paths("late", [chrom], {chrom: path})) == w["pre_edit_path_sha256"],
+                "pre-edit path digest mismatch",
+            )
+            qa = e["q_before"]
+            pieces = slice_path(q1[chrom], qa["start"] - 1, qa["end"])
+            require(
+                len(pieces) == 2
+                and pieces[0]["segment_kind"] == "gap"
+                and pieces[0]["length"] == 100
+                and same(pieces[1], slice_segment(r, 0, n)),
+                "Q1 projection differs from deletion",
+            )
+            removed = dict(dataset=ds, contig=names[1], start=w["discarded"][0], end=w["discarded"][1])
+            require(removed == e["suppressed"], "wrong suppressed prefix")
+            mask.append(dict(**removed, event_id=e["event_id"], witness_sha256=sha256_file(p)))
+        mask.reverse(); require(mask==declared,'suppression mask differs from verified deletions')

@@ -16,6 +16,7 @@ TOOLS = PROJECT / "server/tools"
 # LGZ-only helpers/modules added after the GRT->LGZ rename never had old names.
 LGZ_ONLY = {"lgz_mummer_prewarm.py", "lgz_compat.py", "lgz_display_schedule.py", "lgz_final.py"}
 LGZ_CORE_ONLY = {
+    "donor_assignment_policy",
     "flank_pairs",
     "memory_scope",
     "raw_cache",
