@@ -49,9 +49,38 @@ class Step1HandoffTests(unittest.TestCase):
             self.assertEqual(data['q0_records'], published)
 
     def test_step2_context_skips_q0_path_reconstruction_and_retains_frozen_occupancy(self):
+        import json
+        from server.tools.lgz_core.common import sha256_file, write_tsv
+        from server.tools.lgz_core.donor_assignment_policy import SNAPSHOT
+        from server.tools.lgz_core.stage_schema import STAGE_FIELDS
+
         with tempfile.TemporaryDirectory() as tmp:
             root, _ = self.prepared(Path(tmp))
             expected = self.context(root)['source_authorization']
+            policy = expected.assignment_policy
+            snap_path = root / SNAPSHOT
+            snap_path.parent.mkdir(parents=True, exist_ok=True)
+            snap_path.write_bytes(policy.payload)
+            cp_path = root / 'grt/checkpoints/step1.json'
+            cp_path.parent.mkdir(parents=True, exist_ok=True)
+            cp_path.write_text(json.dumps({
+                'fingerprint_payload': {'assignment_policy': policy.binding},
+                'output_hashes': {SNAPSHOT: policy.digest},
+            }), encoding='utf-8')
+            recipe = read_tsv(root / 'metadata/grt_recipe.tsv')[0]
+            stage_rows = read_tsv(root / 'metadata/grt_stage_status.tsv', STAGE_FIELDS)
+            stage_rows.append({
+                'stage': 'step1',
+                'q_input_version': 'Q0',
+                'q_input_sha256': '0' * 64,
+                'q_output_version': 'Q1',
+                'q_output_sha256': '0' * 64,
+                'donor_set_id': recipe['donor_set_id'],
+                'status': 'success',
+                'checkpoint_relpath': 'grt/checkpoints/step1.json',
+                'checkpoint_sha256': sha256_file(cp_path),
+            })
+            write_tsv(root / 'metadata/grt_stage_status.tsv', STAGE_FIELDS, stage_rows)
             with (mock.patch.object(context, 'load_q_paths', side_effect=AssertionError('Q0 reconstruction')),
                   mock.patch('server.tools.lgz_core.q0_publication.validate_prepared_q0', side_effect=AssertionError('Q0 replay'))):
                 data = self.context(root, load_q0=False)

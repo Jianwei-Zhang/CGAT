@@ -591,7 +591,7 @@ t.close_session(c,0)"""
         golden_engine_sha = json.loads(
             Path(__file__).with_name("backbone_mode_a_golden.json").read_bytes()
         )["ENGINE_SHA256"]
-        self.assertEqual(len(engine_source_files(TOOLS)), 168)
+        self.assertEqual(len(engine_source_files(TOOLS)), 169)
         self.assertEqual(ENGINE_SHA256, golden_engine_sha)
         self.assertNotIn(TOOLS / "resource_telemetry.py", engine_source_files(TOOLS))
         for module, h in [
