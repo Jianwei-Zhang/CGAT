@@ -1,10 +1,13 @@
 """Select one committed parent; never select by mtime, name, or extension gain."""
 
+import os
 import re
+import time
 from collections import Counter
 from pathlib import Path
 from lgz_final import validate_baseline
 from lgz_contract import validate_contract
+from lgz_core.contract.validation_pass import CHANNEL_ENV, can_reuse_validation
 from refinement_config import json_file, load_request
 from refinement_commit import current_publication, targets
 from refinement_batch import baseline_seal, check_seal
@@ -53,8 +56,26 @@ def choose(selector, batch, metrics):
     raise ValueError("blocked_parent: no current gap publication")
 
 
-def resolve(layout, request, integrated):
-    validate_contract(layout.root)
+def resolve(layout, request, integrated, *, lock=None):
+    started = time.monotonic()
+    channel = os.environ.get(CHANNEL_ENV)
+    reused = bool(
+        integrated
+        and channel
+        and os.environ.get("GPM_REPORT_UNIT_ID") == "telomere_refinement"
+        and os.environ.get("GPM_REPORT_RUN_ID") == request.get("run_id")
+        and lock is not None
+        and type(lock).__name__ == "ParentLock"
+        and getattr(lock, "acquired", False)
+        and can_reuse_validation(Path(channel), layout.root, request["run_id"])
+    )
+    if not reused:
+        validate_contract(layout.root)
+    print(
+        f"[TELOMERE CHECK] LGZ evidence: {'same-run reuse' if reused else 'full validation'} "
+        f"in {time.monotonic() - started:.2f}s",
+        flush=True,
+    )
     if not validate_baseline(layout.root):
         raise ValueError("invalid LGZ baseline publication")
     lgz = layout.path("05_final/00_lgz")

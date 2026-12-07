@@ -30,13 +30,25 @@ def validate_completion(root, run_id):
         if not req["selected"] and done.get("status") == "not_requested":
             return True, "disabled"
         p = current(layout)
+        reused = done.get("reused_from_run_id")
+        owner_ok = bool(
+            p
+            and (
+                p["run_id"] == run_id
+                or (isinstance(reused, str) and reused == p["run_id"] and p.get("exit_code") == 0)
+            )
+        )
         if (
             not p
             or p["batch"] != done["batch"]
-            or p["run_id"] != run_id
+            or not owner_ok
             or set(p["tools"]) not in (set(req["selected"]), {canonical_tool(t) for t in req["selected"]})
         ):
             raise ValueError("not current batch")
+        if isinstance(reused, str) and any(r.get("status") == "published" for r in p["tools"].values()):
+            requested_reads = {f for group in (req.get("groups") or {}).values() for f in group}
+            if not requested_reads.issubset(p.get("seal") or {}):
+                raise ValueError("reused telomere batch missing requested reads seal")
         schema = p.get("schema")
         if schema not in ("cgat.telomere-batch.v1", "cgat.telomere-batch.v2"):
             raise ValueError("unsupported telomere batch schema")

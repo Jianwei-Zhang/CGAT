@@ -1642,35 +1642,108 @@ def _receipt_pair(root, rows):
     )
 
 
+def _zero_gap_batch(root, run_id):
+    runtime = root / ".runtime/refinement"
+    proof = _json(runtime / "completions" / (run_id + ".json"))
+    bid = proof.get("batch_id")
+    if proof.get("run_id") != run_id or not isinstance(bid, str) or not re.fullmatch("[a-f0-9]{32}", bid):
+        return None
+    batch_path = runtime / "batches" / (bid + ".json")
+    if _digest(batch_path) != proof.get("batch_sha256"):
+        return None
+    batch = _json(batch_path)
+    if (
+        batch.get("status") == "no_remaining_gaps"
+        and batch.get("gap_count") == 0
+        and batch.get("exit_code") == 0
+    ):
+        return batch
+    return None
+
+
+def _completion_matches_prior(layout, prior):
+    from report_overview_data import current_completion
+
+    cur = current_completion(layout, prior)
+    if cur == f".runtime/refinement/completions/{prior}.json":
+        return True
+    if not cur:
+        return False
+    cur_run = Path(cur).stem
+    b_prior = _zero_gap_batch(layout.root, prior)
+    b_cur = _zero_gap_batch(layout.root, cur_run)
+    return bool(
+        b_prior is not None
+        and b_cur is not None
+        and b_prior.get("baseline_inputs") == b_cur.get("baseline_inputs")
+    )
+
+
+def _parent_from_closed_shards(root, run, binding, layout):
+    home = _metrics(root)
+    inv_root = home / "invocations"
+    if not inv_root.is_dir() or inv_root.is_symlink():
+        return None, None
+    st = root.stat()
+    best = None
+    for entry_dir in sorted(inv_root.iterdir()):
+        if entry_dir.is_symlink() or not entry_dir.is_dir():
+            continue
+        inv_id = entry_dir.name
+        try:
+            if str(uuid.UUID(inv_id)) != inv_id:
+                continue
+            close_path = entry_dir / "closed.json"
+            if close_path.is_symlink() or not close_path.is_file():
+                continue
+            seal = _json(close_path)
+            prior = seal.get("run_id")
+            if not prior or prior == run:
+                continue
+            if not _same_workspace_id(seal.get("workspace"), [st.st_dev, st.st_ino]):
+                continue
+            sb = seal.get("binding") or {}
+            if sb.get("baseline_digest") != binding["baseline_digest"] or not sb.get("completion_digest"):
+                continue
+            if not _completion_matches_prior(layout, prior):
+                continue
+            b = _binding(root, prior)
+            if b != sb:
+                continue
+            env = consolidate(root, inv_id, publish=False)
+            rank = (len(env["selection"]), int(seal.get("last_seq") or 0), inv_id)
+            if best is None or rank > best[0]:
+                best = (rank, seal["lineage"], inv_id)
+        except Exception:
+            continue
+    return (best[1], best[2]) if best is not None else (None, None)
+
+
 def _parent(root, run, entry, binding):
     if not binding["baseline_digest"]:
         return None, None
     try:
-        from report_overview_data import current_completion
         from workspace_layout import WorkspaceLayout
 
-        prev = _json(_metrics(root) / "stage_resources.json")
-        last = prev["selection"][-1]
-        prior = last["run_id"]
-        if (
-            prior == run
-            or current_completion(WorkspaceLayout.detect(root), prior)
-            != f".runtime/refinement/completions/{prior}.json"
-        ):
-            return None, None
-        b = _binding(root, prior)
-        seal = _json(_shard(_metrics(root), last["inv"]) / "closed.json")
-        st = root.stat()
-        if not _same_workspace_id(seal.get("workspace"), [st.st_dev, st.st_ino]) or seal.get(
-            "projection", {}
-        ).get("envelope_digest") != sha(encode(prev)):
-            return None, None
-        if (
-            b["baseline_digest"] == binding["baseline_digest"]
-            and b["completion_digest"]
-            and all(last[k] == v for k, v in b.items())
-        ):
-            return prev["lineage"], last["inv"]
+        layout = WorkspaceLayout.detect(root)
+        sr_path = _metrics(root) / "stage_resources.json"
+        if sr_path.is_file() and not sr_path.is_symlink():
+            prev = _json(sr_path)
+            last = prev["selection"][-1]
+            prior = last["run_id"]
+            if prior != run and _completion_matches_prior(layout, prior):
+                b = _binding(root, prior)
+                seal = _json(_shard(_metrics(root), last["inv"]) / "closed.json")
+                st = root.stat()
+                if (
+                    _same_workspace_id(seal.get("workspace"), [st.st_dev, st.st_ino])
+                    and seal.get("projection", {}).get("envelope_digest") == sha(encode(prev))
+                    and b["baseline_digest"] == binding["baseline_digest"]
+                    and b["completion_digest"]
+                    and all(last[k] == v for k, v in b.items())
+                ):
+                    return prev["lineage"], last["inv"]
+        return _parent_from_closed_shards(root, run, binding, layout)
     except Exception:
         pass
     return None, None

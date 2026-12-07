@@ -226,6 +226,88 @@ t.close_session(c,0)"""
             t.consolidate(self.root, tr.inv, publish=False)["resource_profile"]["cutoff"], "interrupted"
         )
 
+    def test_parent_recovers_sealed_closed_shard_without_stage_resources_and_zero_gap_retry(self):
+        import json
+        from refine_report import automatic_overview_digest
+
+        layout = initialize_workspace(self.root, job_outputs=True, project_delivery=True)
+        fp = layout.path("metadata/grt_final_path.json")
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text('{"schema":1}\n', encoding="utf-8")
+        fp_sha = t.sha(fp.read_bytes())
+        base_path = layout.path(".runtime/refinement/lgz_baseline.json")
+        base_path.parent.mkdir(parents=True, exist_ok=True)
+        base_path.write_text(
+            json.dumps({"state": "committed", "binding": {"final_path_sha256": fp_sha}}), encoding="utf-8"
+        )
+        overview = layout.path("06_report/report.html")
+        overview.parent.mkdir(parents=True, exist_ok=True)
+        overview.write_text("<html><body>zero-gap-r2</body></html>", encoding="utf-8")
+        ov_dig = automatic_overview_digest(overview)
+
+        def write_zero_gap_run(run_id, batch_id, ov_sha):
+            req = {"run_id": run_id, "selected": ["degap"]}
+            req_p = layout.path(f".runtime/refinement/requests/{run_id}.json")
+            req_p.parent.mkdir(parents=True, exist_ok=True)
+            req_p.write_bytes(t.encode(req))
+            batch = {
+                "schema": "cgat.refinement-batch",
+                "schema_version": 1,
+                "batch_id": batch_id,
+                "status": "no_remaining_gaps",
+                "gap_count": 0,
+                "exit_code": 0,
+                "baseline_inputs": {"q3": fp_sha},
+                "tools": {"degap": {"status": "no_remaining_gaps"}},
+            }
+            bp = layout.path(f".runtime/refinement/batches/{batch_id}.json")
+            bp.parent.mkdir(parents=True, exist_ok=True)
+            bp.write_bytes(t.encode(batch))
+            comp = {
+                "schema": "cgat.refinement-invocation",
+                "schema_version": 1,
+                "run_id": run_id,
+                "request_sha256": t.sha(t.encode(req)),
+                "batch_id": batch_id,
+                "batch_sha256": t.sha(bp.read_bytes()),
+                "overview_files": {"06_report/report.html": ov_sha},
+                "exit_code": 0,
+            }
+            cp = layout.path(f".runtime/refinement/completions/{run_id}.json")
+            cp.parent.mkdir(parents=True, exist_ok=True)
+            cp.write_bytes(t.encode(comp))
+
+        write_zero_gap_run("run1", "1" * 32, "0" * 64)
+        write_zero_gap_run("run2", "2" * 32, ov_dig)
+        idx = layout.path("04_refinement/automatic/index.json")
+        idx.parent.mkdir(parents=True, exist_ok=True)
+        idx.write_text(
+            json.dumps({"schema": "cgat.refinement-jobs-index.v1", "completion": ".runtime/refinement/completions/run2.json"}),
+            encoding="utf-8",
+        )
+        b1 = t._binding(self.root, "run1")
+        tr1 = Trace("run1")
+        tr1.rs[0]["payload"]["baseline_digest"] = b1["baseline_digest"]
+        u = tr1.begin(0, "step1")
+        tr1.end(5, u)
+        tr1.close(5, "failed")
+        tr1.seal(self.root, b1)
+        # No stage_resources.json exists (scheduler killed collector mid-consolidate).
+        self.assertFalse((self.root / ".runtime/metrics/stage_resources.json").exists())
+        b3 = t._binding(self.root, "run3")
+        self.assertEqual(t._parent(self.root, "run3", "full", b3), (tr1.lineage, tr1.inv))
+        # A real non-zero-gap batch on run2 must NOT chain back to run1.
+        b2_path = layout.path(f".runtime/refinement/batches/{'2' * 32}.json")
+        b2_data = json.loads(b2_path.read_text())
+        b2_data["status"] = "published"
+        b2_data["gap_count"] = 2
+        b2_path.write_bytes(t.encode(b2_data))
+        c2_path = layout.path(".runtime/refinement/completions/run2.json")
+        c2_data = json.loads(c2_path.read_text())
+        c2_data["batch_sha256"] = t.sha(b2_path.read_bytes())
+        c2_path.write_bytes(t.encode(c2_data))
+        self.assertEqual(t._parent(self.root, "run3", "full", b3), (None, None))
+
     def test_stuck_final_writer_is_never_joined_by_lock_owner(self):
         started = threading.Event()
         release = threading.Event()
@@ -287,7 +369,7 @@ t.close_session(c,0)"""
             )
         for f, h in [
             ("alignment_tasks.py", "cf21ac20dbadeab8fb8893c4b5b83bd43f4b63b9aa60ed6cde0b2c268d8d954e"),
-            ("run_outer_checkpoints.py", "c0d1122c3342c1646b10a698fe38c5118b31c54e0fead4ab8045ab2b5e094364"),
+            ("run_outer_checkpoints.py", "f3055a19dd6baf6a6ffa2f818f93b54eb0c7dc635507dbfe5e9c97814d7c00ee"),
             ("refinement_reads.py", "0731540806c1bd3126bb26a7839d9ac1d1e13ae15e6a14f0ce196e5b2e45bec8"),
         ]:
             self.assertEqual(t.sha((TOOLS / f).read_bytes()), h)

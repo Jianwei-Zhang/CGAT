@@ -186,3 +186,84 @@ with patch("lgz_contract.validate_contract", wraps=validate_contract) as check, 
             path.symlink_to(self.root.parent / "outside")
         with ValidationPass(self.root).checking(), self.assertRaisesRegex(ContractError, "escapes bundle root"):
             tables.bundle_path(self.root, relative, "changed")
+
+    def test_workspace_schema_copy_reuses_handoff_and_finalize_checkpoint_skips_resume(self):
+        from lgz_core.contract.schema import DEFAULT_SCHEMA_PATH
+        from lgz_core.contract.validation_pass import signature as val_sig
+        from refinement_config import save_request
+
+        ws_schema = self.layout.path(".prepare_lib/contracts/grt_precomputed_v2.json")
+        ws_schema.parent.mkdir(parents=True, exist_ok=True)
+        ws_schema.write_bytes(DEFAULT_SCHEMA_PATH.read_bytes())
+        # Distinct inode with identical bytes: runner binds handoff to workspace schema copy.
+        valid, reason = self.manager.publish_validated_evidence(self.channel, "owner")
+        self.assertTrue(valid, reason)
+        handoff = json.loads(self.channel.read_text())
+        self.assertEqual(handoff["schema"], val_sig(ws_schema))
+        # Tampered workspace schema must never be substituted into the handoff.
+        ws_schema.write_bytes(DEFAULT_SCHEMA_PATH.read_bytes() + b"\n")
+        other = self.channel.with_name("tampered-handoff.json")
+        valid, reason = self.manager.publish_validated_evidence(other, "owner")
+        self.assertTrue(valid, reason)
+        self.assertEqual(json.loads(other.read_text())["schema"], val_sig(DEFAULT_SCHEMA_PATH))
+        ws_schema.write_bytes(DEFAULT_SCHEMA_PATH.read_bytes())
+
+        # finalize_evidence commits an outer checkpoint and hits SKIP_VALID on unchanged resume.
+        self.layout.path("metadata/prepare_options.tsv").write_text("key\tvalue\nthreads\t1\n")
+        script = self.layout.path("finalize_lgz_evidence.sh")
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text(f'#!/bin/bash\nset -eu\necho "{READY}"\n')
+        unit = PlanUnit("finalize_evidence", script.relative_to(self.root).as_posix(), ".runtime/logs/run_all.log")
+        for run_id, expected_calls in (("r1", 1), ("r2", 0)):
+            save_request(self.root, {}, run_id)
+            lock = WorkspaceLock(self.root, run_id)
+            lock.acquire()
+            try:
+                runner = Runner(self.root, [unit], run_id, color="never")
+                runner.contract_channel = self.channel.with_name(f"ch-{run_id}.json")
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), mock.patch(
+                    "run_outer_checkpoints.validate_contract", wraps=validate_contract
+                ) as check:
+                    self.assertEqual(runner.run(), 0)
+                    self.assertEqual(check.call_count, expected_calls)
+            finally:
+                lock.release()
+
+    def test_telomere_baseline_reuses_same_run_handoff_only_with_parent_lock(self):
+        lock = WorkspaceLock(self.root, "owner")
+        lock.acquire()
+        self.addCleanup(lock.release)
+        self.publish()
+        child = '''
+import sys
+from pathlib import Path
+from unittest.mock import patch
+from post_lgz_refinement import ParentLock
+from telomere_baseline import resolve
+from workspace_layout import WorkspaceLayout
+root = Path(sys.argv[1])
+lock = ParentLock(root, "owner") if sys.argv[2] == "managed" else object()
+integrated = sys.argv[2] == "managed"
+with patch("telomere_baseline.validate_contract", side_effect=AssertionError("unexpected full check") if sys.argv[3] == "0" else None) as check, \\
+     patch("telomere_baseline.validate_baseline", side_effect=StopIteration):
+    try:
+        resolve(WorkspaceLayout.detect(root), {"run_id": "owner", "baseline": "lgz"}, integrated, lock=lock)
+    except StopIteration:
+        pass
+    assert check.call_count == int(sys.argv[3]), check.call_count
+'''
+        env = {
+            **os.environ,
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "tools"),
+            CHANNEL_ENV: str(self.channel),
+            "GPM_REPORT_RUN_ID": "owner",
+            "GPM_REPORT_UNIT_ID": "telomere_refinement",
+        }
+        for kind, expected in (("managed", "0"), ("standalone", "1")):
+            res = subprocess.run(
+                [sys.executable, "-B", "-c", child, str(self.root), kind, expected],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)

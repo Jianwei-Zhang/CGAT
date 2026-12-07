@@ -27,7 +27,9 @@ from telomere_catalog import current, valid_key, catalog_rows
 from telomere_commit import Transaction, identity, recover
 from telomere_path import Genome, write_assembly
 from telomere_recipes import execute
-from telomere_report import end_rows, table, write, overlay
+from project_minimap import project_policy
+from telomere_report import end_rows, table, write, overlay, extract_batch
+from telomere_tools import resolve as resolve_tool_runtime, _normalize_telomere_receipt
 from refinement_policy import canonical_utf8_json
 
 
@@ -105,6 +107,78 @@ except ImportError:  # an older prepared runtime has no observer
     telemetry = None
 
 
+def _matching_tool_runtime(tool, saved_sha):
+    if not isinstance(saved_sha, str) or not saved_sha:
+        return False
+    actual = resolve_tool_runtime(tool)
+    allowed = {fingerprint(actual), fingerprint(_normalize_telomere_receipt(actual))}
+    receipt = Path(sys.prefix).resolve() / f"conda-meta/cgat-telomere-{tool}.json"
+    if receipt.is_file() and not receipt.is_symlink():
+        old = json.loads(receipt.read_bytes())
+        if _normalize_telomere_receipt(old) == _normalize_telomere_receipt(actual):
+            allowed.add(fingerprint(old))
+    return saved_sha in allowed
+
+
+def _can_reuse_published_batch(layout, request, lineage, seal, counts, state):
+    """Return True iff the current published telomere batch cryptographically matches this request."""
+    try:
+        if not state or state.get("schema") != "cgat.telomere-batch.v2" or state.get("exit_code") != 0:
+            return False
+        if state.get("parent") != lineage:
+            return False
+        selected = [canonical_tool(t) for t in request["selected"]]
+        prior_tools = state.get("tools")
+        if not isinstance(prior_tools, dict) or set(prior_tools) != set(selected):
+            return False
+        expected_status = counts["skip"] or "published"
+        if any((prior_tools.get(t) or {}).get("status") != expected_status for t in selected):
+            return False
+        prior_seal = state.get("seal")
+        if not isinstance(prior_seal, dict) or prior_seal != seal:
+            return False
+        check_seal(prior_seal)
+        if inventory(layout.path(state["report"])) != state.get("report_files"):
+            return False
+        base = lineage["parent_id"]
+        published_tools = [t for t in selected if expected_status == "published"]
+        imm_map = state.get("immutable_variants")
+        expected_keys = {f"tel-{base}-{t}" for t in published_tools}
+        if not isinstance(imm_map, dict) or set(imm_map) != expected_keys:
+            return False
+        policy = project_policy(layout.root) if published_tools else None
+        for tool in published_tools:
+            key = f"tel-{base}-{tool}"
+            imm = imm_map[key]
+            if inventory(layout.path(imm["dir"])) != imm["inventory"]:
+                return False
+            if imm.get("patch_sha256") is not None:
+                if not imm.get("patch_rel") or sha256_file(layout.path(imm["patch_rel"])) != imm["patch_sha256"]:
+                    return False
+            details_dir = layout.path("05_final/details/telomere/" + key)
+            if inventory(details_dir) != state["publications"][key]["inventory"]:
+                return False
+            prov = json.loads((details_dir / "provenance.json").read_bytes())
+            recipe = prov.get("recipe") or {}
+            if (
+                prov.get("attempt") != prior_tools[tool].get("attempt")
+                or prov.get("parent") != lineage
+                or recipe.get("mapper_policy") != policy
+                or recipe.get("target_ends") != counts["targets"]
+                or not _matching_tool_runtime(tool, recipe.get("runtime_sha256"))
+            ):
+                return False
+        auto, _ = _read_catalog(layout)
+        if [r for r in auto if valid_key(r[0])] != catalog_rows(layout):
+            return False
+        html = layout.path("06_report/report.html").read_text(encoding="utf-8")
+        if extract_batch(html) != state["batch"]:
+            return False
+        return True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def run(layout, lock, request, threads, *, integrated=True):
     layout_and_lock(layout.root, lock)
     recover(layout, lock)
@@ -127,7 +201,7 @@ def run(layout, lock, request, threads, *, integrated=True):
     batch = uuid.uuid4().hex
     progress = layout.path(f"{HOME}/batches/{batch}.json")
     try:
-        parent_dir, lineage, seal = resolve(layout, request, integrated)
+        parent_dir, lineage, seal = resolve(layout, request, integrated, lock=lock)
     except (OSError, ValueError, KeyError) as e:
         if telemetry:
             for tool in selected:
@@ -166,6 +240,41 @@ def run(layout, lock, request, threads, *, integrated=True):
             for group in request["groups"].values():
                 for f in group:
                     seal[f] = sha256_file(Path(f))
+        if state and _can_reuse_published_batch(layout, request, lineage, seal, counts, state):
+            pointer = json.loads(layout.path(f"{HOME}/current.json").read_bytes())
+            for stored_tool in request["selected"]:
+                tool = canonical_tool(stored_tool)
+                prior_row = state["tools"][tool]
+                if telemetry:
+                    unit = "tel.telseeker" if tool == "degap" else "tel." + tool
+                    prior_attempt = prior_row.get("attempt")
+                    phase = telemetry.begin(
+                        unit, batch=state["batch"], tool_attempt=prior_attempt, parent_variant=base
+                    )
+                    telemetry.outcome(
+                        phase,
+                        dict(
+                            status=prior_row["status"],
+                            reused_from=prior_attempt if prior_row["status"] == "published" else None,
+                            native_executed=False,
+                        ),
+                    )
+            durable_json(
+                done,
+                dict(
+                    schema="cgat.telomere-completion.v1",
+                    request_sha256=rid,
+                    batch=pointer["batch"],
+                    sha256=pointer["sha256"],
+                    reused_from_run_id=state["run_id"],
+                    exit_code=0,
+                ),
+            )
+            print(
+                f"[TELOMERE CACHE_HIT] {base} batch={state['batch']} reused_from={state['run_id']}",
+                flush=True,
+            )
+            return 0
         for stored_tool in request["selected"]:
             tool = canonical_tool(stored_tool)
             key = f"tel-{base}-{tool}"

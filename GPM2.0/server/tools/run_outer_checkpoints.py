@@ -22,7 +22,8 @@ try:
     from alignment_tasks import load_task_plan
     from delivery_archive import validate_delivery_staging
     from lgz_contract import ContractError, validate_contract
-    from lgz_core.contract.validation_pass import write_handoff
+    from lgz_core.contract.schema import DEFAULT_SCHEMA_PATH
+    from lgz_core.contract.validation_pass import signature as validation_signature, write_handoff
     from lgz_core.stage_io import atomic_write_json as write_evidence_summary
     from run_orchestration import (
         CHECKPOINT_SCHEMA_VERSION,
@@ -39,7 +40,8 @@ except ModuleNotFoundError:  # Imported as server.tools.run_outer_checkpoints.
     from .alignment_tasks import load_task_plan
     from .delivery_archive import validate_delivery_staging
     from .lgz_contract import ContractError, validate_contract
-    from .lgz_core.contract.validation_pass import write_handoff
+    from .lgz_core.contract.schema import DEFAULT_SCHEMA_PATH
+    from .lgz_core.contract.validation_pass import signature as validation_signature, write_handoff
     from .lgz_core.stage_io import atomic_write_json as write_evidence_summary
     from .run_orchestration import (
         CHECKPOINT_SCHEMA_VERSION,
@@ -111,6 +113,11 @@ class OuterCheckpointManager:
             else:
                 kind = "chromosome_local"
                 inputs = self._chromosome_inputs(chromosome, command_relpath)
+        elif unit_id == "finalize_evidence":
+            inputs = self._finalize_evidence_inputs(command_relpath)
+            if inputs is None:
+                return None
+            kind = "finalize_evidence"
         else:
             return None
         input_payload = {
@@ -340,7 +347,21 @@ class OuterCheckpointManager:
         except (OSError, ValueError, ContractError) as exc:
             return False, f"evidence contract validation failed: {exc}"
         try:
-            write_handoff(channel, self.server_dir, run_id, inputs, path)
+            # Workspace child scripts execute under .lib/tools whose contract schema
+            # copy has a distinct path/inode from the external server runtime copy.
+            # When the two schema files are byte-identical, bind the handoff to the
+            # workspace copy so same-run refinement/telomere reuse actually triggers.
+            handoff_inputs = inputs
+            if handoff_inputs:
+                ws_schema = workspace_join(self.server_dir, ".prepare_lib/contracts/grt_precomputed_v2.json")
+                if (
+                    ws_schema.is_file()
+                    and not ws_schema.is_symlink()
+                    and ws_schema.resolve() != DEFAULT_SCHEMA_PATH.resolve()
+                    and sha256_file(ws_schema) == sha256_file(DEFAULT_SCHEMA_PATH)
+                ):
+                    handoff_inputs = {**handoff_inputs, "schema": validation_signature(ws_schema)}
+            write_handoff(channel, self.server_dir, run_id, handoff_inputs, path)
         except OSError as exc:
             # The complete check and its public summary succeeded. No worker
             # needs this optional private optimization to operate correctly.
@@ -703,9 +724,61 @@ class OuterCheckpointManager:
             paths = self._chromosome_output_paths(chromosome)
         elif prepared.kind == "chromosome_annotation_no_work":
             return []
+        elif prepared.kind == "finalize_evidence":
+            paths = self._finalize_evidence_output_paths()
         else:
             raise OrchestrationContractError(f"unsupported checkpoint kind: {prepared.kind}")
         return self._identities(paths, validate_paf_geometry=True)
+
+    def _finalize_evidence_inputs(self, command_relpath: str) -> dict[str, object] | None:
+        required_relpaths = [
+            command_relpath,
+            "metadata/package.tsv",
+            "metadata/datasets.tsv",
+            "metadata/reference.tsv",
+            "metadata/chr_assignments.tsv",
+            "metadata/source_seq_locator.tsv",
+            "metadata/grt_events.jsonl",
+            "metadata/grt_final_path.json",
+            "metadata/grt_q_segments.tsv",
+            "metadata/grt_stage_status.tsv",
+        ]
+        paths: list[Path] = []
+        for relpath in required_relpaths:
+            path = workspace_join(self.server_dir, relpath)
+            if not path.is_file():
+                return None
+            paths.append(path)
+        for optional_relpath in [
+            ".prepare_lib/tools/lgz_evidence_package.py",
+            "metadata/prepare_options.tsv",
+            "grt/checkpoints/step3.json",
+            "grt/checkpoints/finalize.json",
+            "metadata/grt_q0_freeze.json",
+            "metadata/backbone_entry.json",
+        ]:
+            optional = workspace_join(self.server_dir, optional_relpath)
+            if optional.is_file():
+                paths.append(optional)
+        return {
+            "schema_sha256": sha256_file(DEFAULT_SCHEMA_PATH),
+            "inputs": self._identities(paths),
+        }
+
+    def _finalize_evidence_output_paths(self) -> list[Path]:
+        paths = [
+            workspace_join(self.server_dir, relpath)
+            for relpath in (
+                "metadata/grt_contract_summary.json",
+                "metadata/grt_used_contigs.tsv",
+                "metadata/grt_evidence_registry.tsv",
+                "metadata/grt_tool_versions.tsv",
+            )
+        ]
+        display_dir = workspace_join(self.server_dir, "grt/evidence/display")
+        if display_dir.is_dir():
+            paths.extend(path for path in display_dir.rglob("*") if path.is_file())
+        return paths
 
     def _assignment_output_paths(self) -> list[Path]:
         paths = [

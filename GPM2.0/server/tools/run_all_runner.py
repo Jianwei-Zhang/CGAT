@@ -944,8 +944,11 @@ class Runner:
                                               child_threads), child_threads, exclusive=True),
                              "GPM_APP_PROJECTION_PAIR": self._app_pair_channel(unit_index),
                              DEFER_ENV: "1" if self.contract_channel and unit.unit_id == "finalize_evidence" else "",
-                             CHANNEL_ENV: str(self.contract_channel) if (self.contract_channel and unit.unit_id == "refinement"
-                                 and unit_index > 0 and self.units[unit_index - 1].unit_id == "finalize_evidence") else "",
+                             CHANNEL_ENV: str(self.contract_channel) if (
+                                 self.contract_channel
+                                 and self.contract_channel.is_file()
+                                 and unit.unit_id in ("refinement", "telomere_refinement")
+                             ) else "",
                              **(telemetry.channel() if telemetry and unit.unit_id in ("refinement", "telomere_refinement") else {}),
                              "GPM_REPORT_UNIT_ID": unit.unit_id,
                              **({"GPM_TASK_THREADS": str(child_threads)} if threads != "unknown" else {})},
