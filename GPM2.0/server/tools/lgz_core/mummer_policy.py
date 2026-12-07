@@ -71,6 +71,7 @@ class Task:
     heavy: bool = False
     generation: int = 0
     screen_quote: tuple[int, int] | None = None  # heavy screen quote at native admission
+    shared_at_launch: bool = False
     spiked: bool = False
 
 
@@ -131,6 +132,9 @@ class Policy:
     def dynamic_screen(self, t):
         return self.screen_partition(t) and not self.quote_stats(t).frozen and self._screen_room() > 0
 
+    def measured_screen(self, task):
+        return self.dynamic_screen(task) and len(self.quote_stats(task).rows) >= PROBE_ROWS
+
     def screen_wave_paused(self):
         # Even a newly delivered reading may have started before the last launch.
         return self.sample.at <= self.last_screen_launch or self.debt * 4 >= self._screen_room()
@@ -169,7 +173,7 @@ class Policy:
             prior = max((max(peer.high, ceil(peer.ratio * b)) for (k, _), peer in self.cohorts.items()
                          if k[:2] + k[3:] == band), default=0)
         if screen and (c.frozen or verified):
-            # Charge the whole upper to EVERY worker, including the cold wave.
+            # Retain the conservative upper for blind waves and spike detection.
             # A live native high raises known immediately; only a local completion
             # can replace the compatible sibling prior with query-local evidence.
             cold = not c.rows
@@ -180,6 +184,8 @@ class Policy:
                 h = max(h, (L + 2) // 3, (5 * prior + 3) // 4,
                         (4 if task.size >= GIANT else 8) * b)
                 return h, h
+            if len(c.rows) >= PROBE_ROWS:
+                p = max(2 * b, known)
             return p, h
         if task.size >= GIANT:
             pilot = max((L + 2) // 3, (4 if screen else 16) * b,
@@ -366,23 +372,30 @@ class Policy:
             self.epoch = now
 
     def fits(self, t, active, now, io_budget=0, *, quote=None):
+        return self.refusal(t, active, now, io_budget, quote=quote) is None
+
+    def refusal(self, t, active, now, io_budget=0, *, quote=None):
         s = self.sample
-        if now - s.at > 4 or self.braked or self.alarm or len(active) >= self.width:
-            return False
+        if now - s.at > 4:
+            return "stale_sample"
+        if self.braked or self.alarm:
+            return "alarm" if self.alarm else "braked"
+        if len(active) >= self.width:
+            return "width"
         cohort = self.quote_stats(t)
         peers = [a for a, *_ in active]
         warm = len(cohort.rows) >= 32
         probe = False
         dynamic = self.dynamic_screen(t)
         if dynamic and self.screen_wave_paused():
-            return False
+            return 'screen_wave'
         if self.screen_partition(t) and cohort.frozen and any(a.cohort == t.cohort for a in peers):
-            return False
+            return 'frozen_peer'
         if t.size >= GIANT:
             giants = [a for a in peers if a.size >= GIANT]
             if not dynamic or not all(self.dynamic_screen(a) for a in giants):
                 if len(giants) >= 2 or (len(cohort.rows) < 3 and any(a.cohort[2] == t.cohort[2] for a in giants)):
-                    return False
+                    return 'giant_pilot'
         elif not dynamic and not self._measured_tail(t):
             if not warm:
                 cold = [a for a in peers if a.size < GIANT and len(self.quote_stats(a).rows) < 32
@@ -390,21 +403,20 @@ class Policy:
                 if t.size < self.tail and not cohort.frozen and self._task_room(t):
                     probe = len(cohort.rows) < PROBE_ROWS
                     if probe and sum(len(self.quote_stats(a).rows) < PROBE_ROWS for a in cold) >= PROBE_WIDTH:
-                        return False
+                        return 'probe_width'
                 elif len(cold) >= 2 or any(a.cohort == t.cohort for a in cold):
-                    return False
+                    return 'cold_peer'
             if self._tail(t):
                 # Measured peers spend their upper in fits_io, not a pilot slot.
                 risky = [a for a in peers if a.size >= self.tail and not self._measured_tail(a)]
                 if (not warm or cohort.frozen) and (
                     len(risky) >= 2 or any(a.cohort == t.cohort for a in risky)
                 ):
-                    return False
+                    return 'tail_pilot'
                 if warm and now - self.last_tail < 30:
-                    return False
-        if quote is not None:
-            return self.within_budget(*quote(t))
-        return self.fits_io(io_budget, [*active, (t, 0, 0, 0)], now, full_wave=probe)
+                    return 'tail_pacing'
+        static, residual = quote(t) if quote else self.charges(io_budget, [*active, (t, 0, 0, 0)], full_wave=probe)
+        return self.budget_refusal(static, residual)
 
     def fits_io(self, io_budget, active, now, *, full_wave=False):
         s = self.sample
@@ -413,12 +425,15 @@ class Policy:
         return self.within_budget(*self.charges(io_budget, active, full_wave=full_wave))
 
     def within_budget(self, static, residual):
+        return self.budget_refusal(static, residual) is None
+
+    def budget_refusal(self, static, residual):
         s = self.sample
-        L = s.limit
-        floor = min(16 * G, 15 * L // 100)
-        return static <= L - self.b0 - self.reserve and residual + self.debt <= min(
-            s.bound - self.reserve, s.host - floor
-        )
+        if static > s.limit - self.b0 - self.reserve:
+            return "static_budget"
+        if residual + self.debt > min(s.bound - self.reserve, s.host - min(16 * G, 15 * s.limit // 100)):
+            return "residual_budget"
+        return None
 
     def candidate_charges(self, t, rows, io):
         blind = (t.size < min(self.tail, GIANT) and self._task_room(t)
@@ -433,11 +448,18 @@ class Policy:
         quantile = not isinstance(self.sample, AdmissionSample) or isinstance(self.sample, JobProcSample)
         use_p = quantile and not (full_wave or blind) and a.size < min(self.tail, GIANT)
         price = max(p if use_p else h, peak, a.high)
-        if a.screen_quote is not None:
+        shared = (self.measured_screen(a) and not a.heavy and
+                  (a.screen_quote is None or a.shared_at_launch))
+        if shared:
+            price = max(p, peak, a.high)
+            if a.screen_quote is not None:
+                price = max(price, a.screen_quote[0])
+                h = max(h, a.screen_quote[1])
+        elif a.screen_quote is not None:
             price = max(price, a.screen_quote[1])
         if a.heavy:
             price = max(price, h, (5 * a.high + 3) // 4)
-        return price, max(0, price-private), max(0, h-price) if a.size < GIANT else 0
+        return price, max(0, price-private), max(0, h-price) if shared or a.size < GIANT else 0
 
     def components(self, io, rows, full_wave):
         margin = min(16 * G, self.sample.limit // 12) if isinstance(self.sample, JobProcSample) else 0

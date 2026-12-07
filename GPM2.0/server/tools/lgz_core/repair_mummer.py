@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
+
 try:
     from long_cigar_recovery.ordinary_resource_grant import cgroup_envelopes
     from workspace_layout import workspace_join
@@ -162,7 +164,7 @@ class MummerExecution:
                 probe = (kind, key, paths)
             return self.gate.submit_task(size, query_bp, fn, args, key,
                                          (kind, json_hash(recipe), query_digest, size.bit_length()), probe=probe)
-        return self.gate.submit(size, query_bp, fn, args)
+        return self.gate.submit(size, query_bp, fn, args, query_scope=query_digest)
 
     def cache_lock(self, directory: Path):
         # Screen records intentionally omit chromosome names. Equal windows in
@@ -343,6 +345,9 @@ def _job_reserve(room):
     return min(32 << 30, room * 30 // 100, max(8 << 30, room * 15 // 100))
 
 
+_legacy_query_scope = ContextVar("legacy_mummer_query_scope", default=None)
+
+
 @dataclass
 class WorkerCharge:
     size: int
@@ -351,6 +356,7 @@ class WorkerCharge:
     rss: int = 0
     peak: int = 0
     pilot_reserve: int = 0
+    query_scope: object = None
 
 
 def _growth_debt(history, now, used, window, interval):
@@ -388,6 +394,7 @@ class MemoryGate:
         self.pressure = self.braked = False
         self.class_scale = {}
         self.tail_completions = {}
+        self.query_pilots = {}
         self.tail_admitted_at = None
         self._set_sample(room)
         now = time.monotonic()
@@ -409,7 +416,7 @@ class MemoryGate:
         # ordinary peers too, even if queued before the first giant arrives.
         self.surge_factor = self.GIANT_POOL_SURGE_FACTOR if ordered[-1] >= self.GIANT_TARGET_BP else 1
         if self.surge_factor > 1:
-            print(f"LGZ MUMmer giant-pool admission: all worker estimates >= {self.surge_factor}x base "
+            print(f"LGZ MUMmer giant-pool admission: unmeasured worker estimates >= {self.surge_factor}x base "
                   f"(max_target_bp={ordered[-1]})", flush=True)
         self.heavy = ordered[(3 * len(sizes) - 1) // 4]
         # Only *outliers* occupy scarce tail slots. A uniform wheat population
@@ -480,7 +487,12 @@ class MemoryGate:
 
     def _estimate(self, charge):
         band = charge.size.bit_length()
-        factor = max(self.class_scale.get(band, 1024), self.surge_factor * 1024)
+        scale = self.class_scale.get(band, 1024)
+        measured = self.tail_completions.get(band, 0) >= self.TAIL_PILOT_COMPLETIONS
+        # Do not lend a cheap chromosome's measurements to a blind query.
+        if charge.query_scope is not None:
+            measured = measured and self.query_pilots.get((band, charge.query_scope), 0) >= self.TAIL_PILOT_COMPLETIONS
+        factor = max(scale, (5 * scale + 3) // 4 if measured and self.surge_factor > 1 else self.surge_factor * 1024)
         if not self.calibrated:
             factor = max(factor, self.wave_scale)
         return max(charge.pilot_reserve, self._pilot_reserve(charge), charge.peak,
@@ -507,6 +519,8 @@ class MemoryGate:
                 self._learn(size, self.base(size, query), peak)
                 if size >= self.tail:
                     band = size.bit_length()
+                    key = (band, _legacy_query_scope.get() or query)
+                    self.query_pilots[key] = self.query_pilots.get(key, 0) + 1
                     self.tail_completions[band] = self.tail_completions.get(band, 0) + 1
                 if size * 2 >= self.heavy:
                     self.observed_heavy += 1
@@ -559,12 +573,12 @@ class MemoryGate:
                     self._set_sample(sample)
                     self._apply_native(readings, self.live_checked_at)
 
-    def submit(self, size, query, fn, args):
+    def submit(self, size, query, fn, args, *, query_scope=None):
         self._refresh_live()
         future = Future()
         with self.lock:
             if self.failure is None:
-                self.pending.append((WorkerCharge(size, self.base(size, query)), future, fn, args))
+                self.pending.append((WorkerCharge(size, self.base(size, query), query_scope=query_scope or query), future, fn, args))
                 self.dispatch()
             else:
                 future.set_exception(self.failure)
@@ -699,6 +713,7 @@ class MemoryGate:
             self._cancel_wake()
 
     def run(self, future, fn, args):
+        scope_token = _legacy_query_scope.set(self.running[future].query_scope)
         token = active_group_observer.set(partial(self._register, future))
         try:
             result = fn(*args)
@@ -715,6 +730,7 @@ class MemoryGate:
             future.set_result(result)
         finally:
             active_group_observer.reset(token)
+            _legacy_query_scope.reset(scope_token)
             self._refresh_live()
             with self.lock:
                 self.running.pop(future, None)
@@ -1788,7 +1804,7 @@ def collect_mummer(
             else:
                 coordinator_cap = min(capacity, max(1, (room or 0) * 7 // (10 * max(512 << 20, 4 * query_size))))
                 if mummer_scope == "gap-screen":
-                    coordinator_cap = min(2, coordinator_cap)
+                    coordinator_cap = min(4, coordinator_cap)
                 with ThreadPoolExecutor(max_workers=min(len(chromosome_order), coordinator_cap)) as coordinators:
                     remaining = iter(chromosome_order)
                     futures = {}

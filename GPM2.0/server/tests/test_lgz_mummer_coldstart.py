@@ -365,7 +365,7 @@ class MeasuredScreenGiantAdmission(unittest.TestCase):
         for i in range(TAIL_PROBE_ROWS):
             p.stats(t).observe(str(i), t.base, peak)
 
-    def test_verified_meter_prices_every_giant_at_upper_and_respects_budget(self):
+    def test_measured_screen_shares_only_two_surges_and_respects_budget(self):
         for cls in (meter.FastSample, meter.AdmissionSample, meter.JobProcSample):
             for limit, base, reserve, peak in ((160, 15, 24, 15), (160, 15, 24, 16),
                                                (160, 15, 24, 18), (320, 32, 32, 20), (320, 32, 32, 25)):
@@ -375,18 +375,30 @@ class MeasuredScreenGiantAdmission(unittest.TestCase):
                     t = self.giant(0)
                     self.train(p, t, peak * G)
                     upper = 2 * peak * G
-                    self.assertEqual(p.prices(t), (3 * peak * G // 2, upper))
+                    self.assertEqual(p.prices(t), (peak * G, upper))
                     margin = min(16 * G, s.limit // 12) if cls is meter.JobProcSample else 0
-                    count = (s.limit - p.b0 - p.reserve - margin) // upper
+                    surge = 2 * (upper - peak * G)
+                    count = (s.limit - p.b0 - p.reserve - margin - surge) // (peak * G)
                     self.assertEqual(p.width, 8)
+                    p.width = p.capacity  # isolate the budget limit from the ramp limit
                     rows = [row(self.giant(i)) for i in range(count)]
                     self.assertTrue(p.fits(t, rows[:-1], 0))
                     self.assertFalse(p.fits(t, rows, 0))
-                    self.assertEqual(p.quote_wave(rows[:-1], 1)(t), (margin + count * upper + 1,) * 2)
-                    spare = s.limit - p.b0 - p.reserve - margin - count * upper
+                    self.assertEqual(p.quote_wave(rows[:-1], 1)(t), (margin + count * peak * G + surge + 1,) * 2)
+                    spare = s.limit - p.b0 - p.reserve - margin - count * peak * G - surge
                     self.assertTrue(p.fits(t, rows[:-1], 0, io_budget=spare))
                     p.debt = 1
                     self.assertFalse(p.fits(t, rows[:-1], 0, io_budget=spare))
+
+    def test_two_largest_surges_across_measured_cohorts(self):
+        p = Policy(sample(), 32, GIANT, 32 * G)
+        rows = []
+        for i, peak in enumerate([18, 24, 16, 22]):
+            t = self.giant(i, query=str(i))
+            self.train(p, t, peak * G)
+            rows.append((t, 3 * G, 0, 2 * G))
+        total = (16 + 18 + 24 + 16 + 22 + 24 + 22) * G
+        self.assertEqual(p.charges(0, rows), (total, total - 8 * G))
 
     def test_mixed_giants_keep_full_cap_and_peer_outliers_only_price_cold_or_frozen(self):
         t, peer, full = self.giant(10), self.giant(11, "B"), self.giant(12, kind="full")
@@ -434,7 +446,7 @@ class MeasuredScreenGiantAdmission(unittest.TestCase):
             self.train(p, t, 12 * G)
             p.sample = s
             self.assertTrue(p.dynamic_screen(t))
-            self.assertEqual(p.prices(t), (18 * G, max(4 * t.base, 24 * G)))
+            self.assertEqual(p.prices(t), (max(2 * t.base, 12 * G), max(4 * t.base, 24 * G)))
 
         # A running generation cannot release its launch reservation just
         # because the meter stopped qualifying its cohort for new admissions.
@@ -455,7 +467,7 @@ class MeasuredScreenGiantAdmission(unittest.TestCase):
         t.base = 10 * G
         self.train(p, t, 16 * G)
         t.screen_quote = p.prices(t)
-        self.assertEqual(t.screen_quote, (24 * G, 40 * G))
+        self.assertEqual(t.screen_quote, (20 * G, 40 * G))
         # Staying inside reserved upper bound (36G <= 40G) is NOT a spike.
         p.tick(base_s._replace(at=2), [(t, 36 * G, 36 * G, 0)], True)
         self.assertFalse(p.stats(t).frozen)
@@ -500,6 +512,21 @@ class MeasuredScreenGiantAdmission(unittest.TestCase):
         legacy.base.side_effect = MemoryGate.base
         return Controller(legacy, Event(), "manual", (None, "", s.limit), s, 24 * G)
 
+    def test_snapshot_is_rate_limited_and_does_not_touch_fairness_or_lru(self):
+        ctrl = self.controller()
+        t = self.giant(0)
+        ctrl.submit_task(t.size, 400_000, lambda: None, (), t.key, t.cohort)
+        p = ctrl.policy
+        self.train(p, self.giant(1, 'other'), G)
+        p.braked = True
+        before = list(p.cohorts), p.epoch, list(ctrl.pending), ctrl.fair_ticket, p.last_screen_launch
+        with patch('builtins.print') as emit:
+            for at in (0, 1, 59, 60):
+                ctrl._report_state(at, [])
+        self.assertEqual(emit.call_count, 2)
+        self.assertIn('first_refusal=braked', emit.call_args_list[0].args[0])
+        self.assertEqual(before, (list(p.cohorts), p.epoch, list(ctrl.pending), ctrl.fair_ticket, p.last_screen_launch))
+
     def test_completion_only_exceedance_freezes_after_room_loss(self):
         for size, final_peak in ((210_000_000, 40 * G), (311_000_000, 48 * G)):
             with self.subTest(size=size):
@@ -510,7 +537,7 @@ class MeasuredScreenGiantAdmission(unittest.TestCase):
                 ctrl.submit_task(size, 400_000, ctrl.observe, (size, 400_000, final_peak), t.key, t.cohort)
                 ctrl._dispatch(0)
                 run, w, a = ctrl.legacy.pool.submit.call_args.args
-                self.assertEqual(a.admit_price, 24 * G)
+                self.assertEqual(a.admit_price, max(2 * t.base, 16 * G))
                 self.assertGreater(final_peak, a.admit_upper)
                 # Room loss (<=40% free = 64 GiB on 160 GiB) forces freeze & pressure_exit.
                 ctrl.sample = p.sample = ctrl.sample._replace(own=64 * G, bound=64 * G)
@@ -1142,8 +1169,9 @@ class MultiSchedulerScopeTests(unittest.TestCase):
         (d / "cgroup").write_text(cgroup_line)
         return proc
 
-    def test_slurm_lsf_pbs_sge_job_scopes_enable_job_proc_sample_and_cold_probes(self):
+    def test_scheduler_scopes_use_identical_cold_and_measured_pricing(self):
         cases = [
+            ("donau", "0::/batch/container_555_rg0_a", {}),
             (
                 "slurm",
                 "0::/slurm/uid_1000/job_555/step_0",
@@ -1175,7 +1203,8 @@ class MultiSchedulerScopeTests(unittest.TestCase):
                 proc = self._make_proc(cg)
                 (proc / "meminfo").write_text(f"MemTotal: {512 * G // 1024} kB\n")
                 with patch.object(meter, "host_available", return_value=400 * G):
-                    s = meter.fast_job_sample((None, "scheduler_unavailable", None), proc=proc, env=env)
+                    grant = (200 * G, "donau", 256 * G) if label == "donau" else (None, "scheduler_unavailable", None)
+                    s = meter.fast_job_sample(grant, proc=proc, env=env)
                 self.assertIsInstance(s, meter.JobProcSample)
                 self.assertEqual(s.limit, 256 * G)
                 p = Policy(s, 32, GIANT, 32 * G)
@@ -1190,6 +1219,10 @@ class MultiSchedulerScopeTests(unittest.TestCase):
                 t_mid = Task("mid", ("screen", "recipe", "q", GIANT.bit_length()), GIANT, 4 * G, 1)
                 self.assertTrue(p.dynamic_screen(t_mid))
                 self.assertEqual(p.prices(t_mid)[1], 16 * G)
+                for i in range(TAIL_PROBE_ROWS):
+                    p.stats(t_mid).observe(str(i), t_mid.base, 15 * G)
+                # Three measured screens, two 15 GiB surges, plus the job-scope margin.
+                self.assertEqual(p.charges(0, [row(t_mid)] * 3), (91 * G, 91 * G))
                 p.sample = s._replace(own=102 * G, bound=102 * G)
                 self.assertFalse(p.dynamic_screen(t_mid))
                 self.assertEqual(p.prices(t_mid), ((s.limit + 2) // 3,) * 2)

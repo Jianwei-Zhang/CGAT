@@ -122,6 +122,7 @@ class Controller:
         self.mode = mode
         self.policy = Policy(sample, legacy.capacity, legacy.tail, reserve) if sample else None
         self.grant = grant
+        self.last_state_log = float("-inf")
         self.grant_at = time.monotonic()
         self.grant_busy = False
         self.pending = []
@@ -230,7 +231,7 @@ class Controller:
                     with self.lock:
                         self.shadow_active.pop(t.ticket, None)
 
-            return self.legacy.submit(size, query, shadow, ())
+            return self.legacy.submit(size, query, shadow, (), query_scope=cohort[2])
         work = Work(t, fn, args, Future(), time.monotonic(), query, io_budget, probe)
         with self.lock:
             if self.failure or self.stop.is_set():
@@ -346,6 +347,7 @@ class Controller:
             active = self._rows()
             self.policy.tick(s, active, bool(self.pending),
                              saturated=self.saturated_epoch or len(active) >= self.policy.width)
+            self._report_state(now, active)
             self.saturated_epoch = False
             if s.at > max(self.last_exit, previous_at):
                 self.samples_since_exit += 1
@@ -418,6 +420,42 @@ class Controller:
         )
         return True
 
+    def _report_state(self, now, rows):
+        if now - self.last_state_log < 60:
+            return
+        self.last_state_log = now
+        p = self.policy
+        io = sum(a.io_budget for a in self.active.values())
+        static, residual = p.charges(io, rows)
+        reason = "no_pending"
+        if self.pending:
+            w = self.pending[0]
+            if self.drain_only or self.victim:
+                reason = "draining"
+            elif p.braked or p.alarm:
+                reason = "alarm" if p.alarm else "braked"
+            elif self.pressure_exit and (p.sample.at < self.last_exit or self.samples_since_exit < 2):
+                reason = "post_pressure_sample"
+            elif any(a.task.heavy for a in self.active.values()):
+                reason = "protected_retry"
+            elif len(self.active) >= p.capacity:
+                reason = "capacity"
+            elif any(a.task.key == w.task.key for a in self.active.values()):
+                reason = "duplicate"
+            elif w.task.after > now:
+                reason = "retry_delay"
+            elif w.io_budget:
+                reason = "io_reader_limit" if len(self.active) - len(rows) >= 2 else (
+                    p.budget_refusal(static + w.io_budget, residual + w.io_budget) or "none")
+            else:
+                reason = p.refusal(w.task, rows, now, io) or "none"
+        cap = p.sample.limit - p.b0 - p.reserve
+        room = min(p.sample.bound - p.reserve, p.sample.host - min(16 * G, 15 * p.sample.limit // 100))
+        print(f"LGZ MUMmer adaptive state: width={p.width} cap={p.capacity} active={len(self.active)} "
+              f"pending={len(self.pending)} braked={p.braked} alarm={p.alarm} debt_gib={p.debt/G:.2f} "
+              f"b0_gib={p.b0/G:.2f} static_gib={static/G:.2f}/{cap/G:.2f} residual_gib={residual/G:.2f}/{room/G:.2f} "
+              f"frozen={sum(c.frozen for c in p.cohorts.values())} first_refusal={reason}", flush=True)
+
     def _rows(self):
         return [(a.task, a.rss, a.peak, a.private) for a in self.active.values() if not a.io_budget]
 
@@ -474,7 +512,7 @@ class Controller:
             return
         # Legacy gate owns every admission after drain. The public future is not resubmitted.
         try:
-            f = self.legacy.submit(w.task.size, w.query, w.fn, w.args)
+            f = self.legacy.submit(w.task.size, w.query, w.fn, w.args, query_scope=w.task.cohort[2])
         except BaseException as exc:
             fail_pending(w, exc)
             return
@@ -558,6 +596,7 @@ class Controller:
             t.spiked = False
             a.admit_price, a.admit_upper = self.policy.prices(t)
             if self.policy.screen_partition(t):
+                t.shared_at_launch = self.policy.measured_screen(t)
                 t.screen_quote = (a.admit_price, a.admit_upper)
                 self.policy.last_screen_launch = now
             if t.size >= self.policy.tail:

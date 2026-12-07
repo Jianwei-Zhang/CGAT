@@ -238,7 +238,7 @@ class MummerJobMemoryTests(unittest.TestCase):
             gate.observe(128*M, 0, 2*G)
         self.assertEqual(gate._estimate(gate.running[f]), 320*G//3)
         new = engine.WorkerCharge(128*M, gate.base(128*M, 0))
-        self.assertEqual(gate._estimate(new), gate.GIANT_POOL_SURGE_FACTOR * 4*G)
+        self.assertEqual(gate._estimate(new), 5 * G)  # 1.25 times the measured base floor
 
     def _tail_gate(self, measured, peak_gib):
         from unittest.mock import Mock
@@ -1093,6 +1093,37 @@ for a,b,c,d in pairs:
             self.tools, threads, target_kind="correction", mummer_scope=scope,
             execution_profile=profile,
         )
+
+    def test_four_gap_screen_coordinators_preserve_publication_order_and_raw_keys(self):
+        import shutil
+        from threading import Barrier
+        from server.tools.lgz_core.stage_io import gap_objects
+        order = ["Chr04", "Chr01", "Chr03", "Chr02"]
+        records = {c: "A" * (20000 + i) + "N" * 100 + "C" * 1100000 for i, c in enumerate(order)}
+        barrier = Barrier(4)
+        run = engine.cached_mummer_chromosome
+        def rendezvous(*args, **kwargs):
+            barrier.wait(timeout=10)
+            return run(*args, **kwargs)
+        def collect(label, residual=None):
+            dest = self.server / label
+            dest.mkdir()
+            return engine.collect_mummer(self.server, dest, label, "step1", "frozen", order, records, [],
+                self.donor_set, [dict(r, fasta_record_name=k) for k, r in self.members.items()], self.tools, 4,
+                target_kind="correction", execution_profile="optimized", mummer_scope="gap-screen",
+                remaining_gaps=residual)[2]
+        with patch.object(engine, 'cached_mummer_chromosome', side_effect=rendezvous):
+            tasks = collect('old')
+        self.assertEqual([r['chr'] for r in tasks], order)
+        cache = self.server / 'grt/cache/step12/raw_mummer_screen/v1'
+        keys = {p.name for p in cache.iterdir()}
+        calls = self.calls()
+        self.assertTrue(keys and calls)
+        # Force a fresh wrapper calculation for the same queries, leaving only raw numerical results.
+        shutil.rmtree(self.server / 'grt/cache/step12/step1/mummer')
+        collect('new', {c: gap_objects(c, 'q0', records[c]) for c in order})
+        self.assertEqual({p.name for p in cache.iterdir()}, keys)
+        self.assertEqual(calls, self.calls())
 
     def test_shared_chromosomes_keep_order_and_do_not_multiply_worker_budget(self):
         # One target per chromosome: the former per-chromosome worker cap must
