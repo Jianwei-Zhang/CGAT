@@ -244,11 +244,20 @@ class RefinementBatchTests(unittest.TestCase):
             self.assertTrue(plr.validate_completion(root, RUN)[0])
             batch_path.write_bytes(orig_batch)
 
-            # In _publish_batch, report-only manifest change triggers republication instead of stale reuse
+            # Deleting live published report manifest.json MUST fail validate_completion
+            live_manifest = layout.path("06_report/02_refinement/01_degap/manifest.json")
+            saved_manifest = live_manifest.read_bytes()
+            live_manifest.unlink()
+            self.assertFalse(plr.validate_completion(root, RUN)[0])
+            live_manifest.write_bytes(saved_manifest)
+            self.assertTrue(plr.validate_completion(root, RUN)[0])
+
+            # In _publish_batch, report-only manifest change OR missing live manifest triggers republication
+            live_manifest_sha = batch.digest(live_manifest)
             prev_pub = {
                 "run_id": "a" * 32,
                 "transaction": "b" * 32,
-                "areas": {"report": {"new": {"files": {"manifest.json": "1" * 64}}}},
+                "areas": {"report": {"new": {"files": {"manifest.json": live_manifest_sha}}}},
             }
             pub_fa = layout.path(
                 f"05_final/{layout.result_prefix}.degap.fa" if layout.result_prefix else "05_final/01_degap/assembly.fa"
@@ -259,7 +268,7 @@ class RefinementBatchTests(unittest.TestCase):
                 "batch_id": "c" * 32,
                 "status": "staged",
                 "exit_code": 0,
-                "tools": {"degap": {"status": "staged", "run_id": "a" * 32, "report": {"manifest_sha256": "1" * 64}}},
+                "tools": {"degap": {"status": "staged", "run_id": "a" * 32, "report": {"manifest_sha256": live_manifest_sha}}},
             }
             staged_res = {"degap": {"tool": "degap", "run_id": "a" * 32}}
             lock = mock.MagicMock()
@@ -271,17 +280,24 @@ class RefinementBatchTests(unittest.TestCase):
                 mock.patch("refinement_commit.publish_result", return_value={"transaction": "d" * 32}) as pub_res,
                 mock.patch.object(batch, "render_overview", return_value={}),
             ):
-                # Identical manifest reuses without rebuilding delivery
+                # Identical live manifest reuses without rebuilding delivery
                 batch.publish_batch(root, lock, {"batch": json.loads(json.dumps(base_batch)), "staged_results": staged_res})
                 build_deliv.assert_not_called()
                 pub_res.assert_not_called()
+
+                # Missing live published manifest forces republication even for unchanged candidate
+                live_manifest.unlink()
+                batch.publish_batch(root, lock, {"batch": json.loads(json.dumps(base_batch)), "staged_results": staged_res})
+                self.assertEqual(build_deliv.call_count, 1)
+                self.assertEqual(pub_res.call_count, 1)
+                live_manifest.write_bytes(saved_manifest)
 
                 # Report-only manifest change forces republication
                 changed = json.loads(json.dumps(base_batch))
                 changed["tools"]["degap"]["report"]["manifest_sha256"] = "2" * 64
                 out = batch.publish_batch(root, lock, {"batch": changed, "staged_results": staged_res})
-                build_deliv.assert_called_once()
-                pub_res.assert_called_once()
+                self.assertEqual(build_deliv.call_count, 2)
+                self.assertEqual(pub_res.call_count, 2)
                 self.assertEqual(out["batch"]["tools"]["degap"]["publication_transaction"], "d" * 32)
 
     def test_report_final_story_accepts_legacy_and_stat_token_baseline_seal(self):

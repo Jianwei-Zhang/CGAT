@@ -179,7 +179,16 @@ class Batch(Case):
         shutil.move(str(imm_backup), str(imm_dir))
         self.assertTrue(validate_completion(self.layout.root, "run1")[0])
 
-        # 2. Missing declared report file
+        # 2. Missing user-facing catalog FASTA (leaving details/.../assembly.fa intact)
+        saved_direct = fasta_path.read_bytes()
+        fasta_path.unlink()
+        with patch("telomere_batch.project_policy", return_value={"preset": "test"}):
+            self.assertFalse(_can_reuse_published_batch(self.layout, req2, lineage, full_seal, counts, proof))
+        self.assertFalse(validate_completion(self.layout.root, "run1")[0])
+        fasta_path.write_bytes(saved_direct)
+        self.assertTrue(validate_completion(self.layout.root, "run1")[0])
+
+        # 3. Missing declared report file
         (report_dir / "summary.json").unlink()
         with patch("telomere_batch.project_policy", return_value={"preset": "test"}):
             self.assertFalse(_can_reuse_published_batch(self.layout, req2, lineage, full_seal, counts, proof))

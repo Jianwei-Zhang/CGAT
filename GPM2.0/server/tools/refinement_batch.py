@@ -786,10 +786,11 @@ def _publish_batch(root, lock, batch_result, deliveries):
         status, execution = "failed", "unknown"
         try:
             previous = current_publication(layout.root, tool, verify=False)
+            code = TOOL_DIRECTORIES[tool]
             pub_fasta = (
                 layout.path(f"05_final/{layout.result_prefix}.{tool}.fa")
                 if layout.result_prefix
-                else layout.path(f"05_final/{TOOL_DIRECTORIES[tool]}/assembly.fa")
+                else layout.path(f"05_final/{code}/assembly.fa")
             )
             prev_manifest = (
                 ((previous or {}).get("areas") or {})
@@ -799,8 +800,31 @@ def _publish_batch(root, lock, batch_result, deliveries):
                 .get("manifest.json")
             )
             cur_manifest = (record.get("report") or {}).get("manifest_sha256")
+            live_manifest = layout.path(f"06_report/02_refinement/{code}/manifest.json")
+            live_delivery_dir = layout.path(f"07_delivery/{code}")
+            delivery_files = (
+                ((previous or {}).get("areas") or {})
+                .get("delivery", {})
+                .get("new", {})
+                .get("files")
+            )
+            live_delivery_ok = (
+                isinstance(delivery_files, dict)
+                and bool(delivery_files)
+                and all(
+                    (live_delivery_dir / rel).is_file() and (live_delivery_dir / rel).stat().st_size > 0
+                    for rel in delivery_files
+                )
+            ) if delivery_files is not None else True
+            gen_ok = True
+            if previous and result.get("source_evidence") and (record.get("report") or {}).get("directory"):
+                expected_gen = fingerprint(delivery_generation(layout.root, result, record["report"]))
+                gen_ok = (previous.get("delivery_validation") or {}).get("generation_sha256") == expected_gen
             if (previous and previous.get("run_id") == result["run_id"]
                     and prev_manifest is not None and prev_manifest == cur_manifest
+                    and gen_ok
+                    and live_manifest.is_file() and digest(live_manifest) == cur_manifest
+                    and live_delivery_ok
                     and pub_fasta.is_file() and pub_fasta.stat().st_size > 0):
                 record.update(status="published", publication_transaction=previous["transaction"], phase="published")
                 if layout.project_delivery:

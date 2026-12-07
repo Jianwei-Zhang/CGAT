@@ -249,6 +249,16 @@ def validate_completion(root, run_id):
                     or pub.get("transaction") != row.get("publication_transaction")
                     or not _fasta_nonempty(_published_fasta(layout, tool))):
                 return False, "refinement final/report/App delivery is not committed for this invocation"
+            live_manifest = layout.path(f"06_report/02_refinement/{TOOL_DIRECTORIES[tool]}/manifest.json")
+            expected_manifest = (
+                ((pub.get("areas") or {}).get("report") or {})
+                .get("new", {})
+                .get("files", {})
+                .get("manifest.json")
+            )
+            if (not live_manifest.is_file() or live_manifest.stat().st_size <= 0
+                    or (expected_manifest is not None and sha256_file(live_manifest) != expected_manifest)):
+                return False, "refinement published report manifest is missing or changed"
         return True, "refinement batch and all requested publications are complete"
     except (OSError, ValueError, KeyError, TypeError) as error:
         return False, str(error)

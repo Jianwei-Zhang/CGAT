@@ -234,6 +234,7 @@ def check_telomere_publication_presence(layout, state):
                 patch_file = layout.path(patch_rel)
                 if not patch_file.is_file() or patch_file.stat().st_size <= 0:
                     raise ValueError("missing telomere patch file: " + key)
+    catalog = state.get("catalog") if isinstance(state.get("catalog"), dict) else {}
     for tool in published_tools:
         key = f"tel-{base}-{tool}"
         assembly = layout.path("05_final/details/telomere/" + key + "/assembly.fa")
@@ -242,6 +243,19 @@ def check_telomere_publication_presence(layout, state):
         with assembly.open("rb") as handle:
             if handle.read(1) != b">":
                 raise ValueError("malformed published telomere assembly: " + key)
+        cat_row = catalog.get(key)
+        direct_name = (
+            cat_row[5]
+            if isinstance(cat_row, list) and len(cat_row) >= 6 and isinstance(cat_row[5], str) and cat_row[5]
+            else (f"{layout.result_prefix}.{key}.fa" if layout.result_prefix else None)
+        )
+        if direct_name:
+            direct = layout.path("05_final/" + direct_name)
+            if not direct.is_file() or direct.stat().st_size <= 0:
+                raise ValueError("missing catalog telomere assembly: " + direct_name)
+            with direct.open("rb") as handle:
+                if handle.read(1) != b">":
+                    raise ValueError("malformed catalog telomere assembly: " + direct_name)
 
 
 def _can_reuse_published_batch(layout, request, lineage, seal, counts, state):

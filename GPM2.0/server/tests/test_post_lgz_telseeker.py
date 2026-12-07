@@ -140,3 +140,29 @@ class StandaloneTests(unittest.TestCase):
         # 4. Malformed .fai with linebases=0 falls back cleanly to streaming (never ZeroDivisionError)
         fai_lf.write_text(f'chr1\t{len(seq)}\t{len(header_lf)}\t0\t1\n')
         self.assertEqual(telo.scan_ends(fa_lf, ends, rules), expected)
+
+        # 5. Stale in-bounds .fai with reordered equal-length chromosomes AND tied mtime_ns
+        # falls back cleanly to streaming instead of assigning telomere to the wrong chromosome
+        ends2 = {
+            'chr1.L': ('chr1', '5prime'), 'chr1.R': ('chr1', '3prime'),
+            'chr2.L': ('chr2', '5prime'), 'chr2.R': ('chr2', '3prime'),
+        }
+        seq1 = 'CCCTAAA' * 20  # 140 bp telomere tract
+        seq2 = 'A' * 140       # 140 bp non-telomere
+        rec1 = b'>chr1\n' + seq1[:70].encode() + b'\n' + seq1[70:].encode() + b'\n'
+        rec2 = b'>chr2\n' + seq2[:70].encode() + b'\n' + seq2[70:].encode() + b'\n'
+        fa_swap = self.base / 'swap.fa'
+        fai_swap = Path(str(fa_swap) + '.fai')
+        # Index built for [chr1, chr2] order
+        fa_swap.write_bytes(rec1 + rec2)
+        fai_swap.write_text(f'chr1\t140\t6\t70\t71\nchr2\t140\t{len(rec1) + 6}\t70\t71\n')
+        # Rewrite FASTA in [chr2, chr1] order WITHOUT rebuilding .fai, and tie mtime_ns
+        fa_swap.write_bytes(rec2 + rec1)
+        st_fa = fa_swap.stat()
+        os.utime(fai_swap, ns=(st_fa.st_atime_ns, st_fa.st_mtime_ns))
+        got_indexed = telo.scan_ends(fa_swap, ends2, rules)
+        fai_swap.unlink()
+        got_stream = telo.scan_ends(fa_swap, ends2, rules)
+        self.assertEqual(got_indexed, got_stream)
+        self.assertEqual(got_indexed['chr1.L']['max_telomere_bp'], 140)
+        self.assertEqual(got_indexed['chr2.L']['max_telomere_bp'], 0)

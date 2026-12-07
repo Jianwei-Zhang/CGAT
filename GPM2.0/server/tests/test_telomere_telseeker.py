@@ -162,3 +162,17 @@ class TelSeekerAssembledSupportTests(Case):
         round_linker.write_bytes(b">linker\n" + b"A" * 200 + b"\n")
         with self.assertRaisesRegex(ValueError, "TelSeeker linker mismatch"):
             collect_evidence(native, parent, ["chr.R"])
+
+    def test_missing_connection_linker_file_withholds_unverified_supporting_reads(self):
+        native, parent = self._build_native(
+            "missing_linker_field",
+            conn_supporting=["read_A"],
+            round_used_reads=[],
+        )
+        fam_path = native / "part2.chr.end.job" / "chr.R" / "extension" / "telomere-result.json"
+        fam_payload = json.loads(fam_path.read_text())
+        fam_payload["result"]["connection_info"].pop("linker_file", None)
+        fam_path.write_text(json.dumps(fam_payload))
+        _, status, evidence = collect_evidence(native, parent, ["chr.R"])
+        self.assertEqual(status, "completed")
+        self.assertEqual(evidence["chr.R"]["reads"], [])

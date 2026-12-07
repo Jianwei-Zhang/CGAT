@@ -110,12 +110,18 @@ def collect_evidence(native, parent, targets):
             for r in (conn.get("supporting_read_ids") or ())
             if str(r).strip() and str(r).strip() != "assembled_telomere"
         ]
-        if (read != "assembled_telomere" or supporting) and conn.get("linker_file"):
-            conn_linker = Path(conn["linker_file"])
+        raw_linker = conn.get("linker_file")
+        linker_verified = False
+        if isinstance(raw_linker, str) and raw_linker.strip():
+            conn_linker = Path(raw_linker.strip())
             if not conn_linker.is_file():
                 raise ValueError("TelSeeker linker mismatch")
             if not os.path.samefile(linker_path, conn_linker) and linker_path.read_bytes() != conn_linker.read_bytes():
                 raise ValueError("TelSeeker linker mismatch")
+            linker_verified = True
+        if not linker_verified:
+            # Connection-provided read IDs cannot be verified without a matching linker_file.
+            supporting = []
         if read == "assembled_telomere" and not supporting and conn.get("method") == "assembled_telomere":
             linker_sha = sha256_file(linker_path)
             supporting = _assembled_telomere_reads(fam_payload, linker_sha)

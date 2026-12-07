@@ -81,8 +81,42 @@ def _read_fai_window(stream, offset: int, length: int, linebases: int, linewidth
     return seq
 
 
+def _verify_fai_record_bounds(stream, chrom: str, offset: int, last_byte: int, fasta_size: int) -> None:
+    """Bind a .fai row's offset/end to the actual FASTA header and record terminator (< 0.1 ms)."""
+    if offset < 2:
+        raise ValueError(f"Invalid FASTA header offset: {chrom}")
+    hdr_start = max(0, offset - 4096)
+    stream.seek(hdr_start)
+    prefix = stream.read(offset - hdr_start)
+    if len(prefix) != offset - hdr_start or not prefix.endswith(b"\n"):
+        raise ValueError(f"FASTA header boundary mismatch: {chrom}")
+    body = prefix[:-1]
+    if hdr_start > 0 and b"\n" not in body:
+        raise ValueError(f"FASTA header exceeds fast verification window: {chrom}")
+    header_line = body.rsplit(b"\n", 1)[-1].rstrip(b"\r")
+    if not header_line.startswith(b">"):
+        raise ValueError(f"Missing FASTA header before offset: {chrom}")
+    fields = header_line[1:].split()
+    if not fields or fields[0].decode("utf-8") != chrom:
+        raise ValueError(f"Stale FASTA index header mismatch: {chrom}")
+    stream.seek(last_byte)
+    tail = stream.read(3)
+    if tail.startswith(b"\r\n"):
+        after = tail[2:]
+    elif tail.startswith(b"\n"):
+        after = tail[1:]
+    else:
+        after = tail
+    if after and not after.startswith(b">"):
+        raise ValueError(f"Stale FASTA index end boundary mismatch: {chrom}")
+
+
 def _scan_ends_fai(fasta_path: Path, fai_path: Path, ends, rules, width: int):
-    fasta_size = fasta_path.stat().st_size
+    fasta_st = fasta_path.stat()
+    fai_st = fai_path.stat()
+    if fai_st.st_mtime_ns < fasta_st.st_mtime_ns:
+        raise ValueError("FASTA index is older than FASTA")
+    fasta_size = fasta_st.st_size
     signals, seen = {}, set()
     with fai_path.open("r", encoding="utf-8") as index, fasta_path.open("rb") as stream:
         for row in index:
@@ -104,6 +138,7 @@ def _scan_ends_fai(fasta_path: Path, fai_path: Path, ends, rules, width: int):
             last_byte = offset + ((length - 1) // linebases) * linewidth + ((length - 1) % linebases) + 1
             if last_byte > fasta_size:
                 raise ValueError(f"Stale or truncated FASTA index: {chrom}")
+            _verify_fai_record_bounds(stream, chrom, offset, last_byte, fasta_size)
             seen.add(chrom)
             left = _read_fai_window(stream, offset, length, linebases, linewidth, 0, width, fasta_size)
             tail_start = max(0, length - width)

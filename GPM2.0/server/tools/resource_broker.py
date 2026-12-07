@@ -156,39 +156,69 @@ class _Attempt:
                 _signal_fd(self.pidfd, signal.SIGKILL, 1 << 2)  # PIDFD_SIGNAL_PROCESS_GROUP (Linux 6.9+)
                 return
             except ProcessLookupError:
-                return
+                if not LINUX or _gone(self.pid):
+                    return
             except OSError as e:
                 if e.errno not in (errno.EINVAL, errno.ENOSYS):
                     raise
-        # Exceptional old-kernel (< 6.9) or no-pidfd fallback: verify registered
-        # leader identity (pgid/sid + start_ticks, and pidfd liveness if held)
-        # before issuing any numeric signal so a reused PGID is never killed.
+        # Exceptional old-kernel (< 6.9), reaped-leader, or no-pidfd fallback:
+        # never blindly signal a numeric PGID. Signal the pinned leader via pidfd
+        # (if alive), then signal each surviving session/group member whose
+        # pgrp == sid == self.pid and starttime >= registered leader start_ticks,
+        # pinned via pidfd_open + re-verified stat before SIGKILL.
         if LINUX:
-            if self.pidfd is not None:
-                try:
-                    _signal_fd(self.pidfd, 0)
-                except ProcessLookupError:
+            leader_row = _stat(self.pid)
+            if leader_row is not None:
+                if leader_row[2:4] != (self.pid, self.pid):
                     return
+                if self.ticks is not None and leader_row[-1] != self.ticks:
+                    return
+                if self.pidfd is not None:
+                    try:
+                        _signal_fd(self.pidfd, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    except OSError as e:
+                        if e.errno not in (errno.EINVAL, errno.ENOSYS):
+                            raise
+            leader_ticks = int(self.ticks) if self.ticks is not None else None
+            my_pid = os.getpid()
+            for entry in os.listdir('/proc'):
+                if not entry.isdigit():
+                    continue
+                mpid = int(entry)
+                if mpid <= 1 or mpid == my_pid:
+                    continue
+                mrow = _stat(mpid)
+                if not mrow or mrow[2:4] != (self.pid, self.pid):
+                    continue
+                if mpid == self.pid:
+                    if self.ticks is not None and mrow[-1] != self.ticks:
+                        continue
+                elif leader_ticks is not None and int(mrow[-1]) < leader_ticks:
+                    continue
+                mfd = None
+                try:
+                    mfd = _pidfd_open(mpid)
+                except ProcessLookupError:
+                    continue
                 except OSError as e:
                     if e.errno not in (errno.EINVAL, errno.ENOSYS):
-                        raise
-            row = _stat(self.pid)
-            if not row or row[2:4] != (self.pid, self.pid):
-                return
-            if self.ticks is not None and row[-1] != self.ticks:
-                return
-            if self.pidfd is not None:
+                        continue
                 try:
-                    _signal_fd(self.pidfd, signal.SIGKILL)
+                    mrow2 = _stat(mpid)
+                    if not mrow2 or mrow2[2:4] != (self.pid, self.pid) or mrow2[-1] != mrow[-1]:
+                        continue
+                    if mfd is not None:
+                        _signal_fd(mfd, signal.SIGKILL)
+                    else:
+                        os.kill(mpid, signal.SIGKILL)
                 except ProcessLookupError:
-                    return
-                except OSError as e:
-                    if e.errno not in (errno.EINVAL, errno.ENOSYS):
-                        raise
-            # Re-verify leader identity immediately before signaling the group.
-            row2 = _stat(self.pid)
-            if not row2 or row2[2:4] != (self.pid, self.pid) or (self.ticks is not None and row2[-1] != self.ticks):
-                return
+                    pass
+                finally:
+                    if mfd is not None:
+                        os.close(mfd)
+            return
         try:
             os.killpg(self.pid, signal.SIGKILL)
         except ProcessLookupError:

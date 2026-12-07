@@ -1228,27 +1228,72 @@ time.sleep(20)
     def test_old_kernel_signal_fallback_never_kills_reused_pid_or_own_pgrp(self):
         p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'], start_new_session=True)
         try:
-            with patch('os.killpg') as mock_killpg:
-                # Mismatched start_ticks (simulated recycled PID occupant) -> ZERO killpg calls
+            with patch('os.killpg') as mock_killpg, patch.object(rb, '_signal_fd') as mock_sigfd, patch('os.kill') as mock_kill:
+                # Mismatched start_ticks (simulated recycled PID occupant) -> ZERO signals
                 reused = rb._Attempt('run', (os.getpid(), '0'), time.monotonic() + 10)
                 reused.pid = p.pid
                 reused.ticks = '999999999999'
                 reused.pidfd = None
                 reused.signal_registered()
-                # Broker's own PGID -> ZERO killpg calls
+                # Broker's own PGID -> ZERO signals
                 own = rb._Attempt('run', (os.getpid(), '0'), time.monotonic() + 10)
                 own.pid = os.getpgrp()
                 own.pidfd = None
                 own.signal_registered()
-                # PID <= 1 -> ZERO killpg calls
+                # PID <= 1 -> ZERO signals
                 init = rb._Attempt('run', (os.getpid(), '0'), time.monotonic() + 10)
                 init.pid = 1
                 init.pidfd = None
                 init.signal_registered()
                 mock_killpg.assert_not_called()
+                mock_sigfd.assert_not_called()
+                mock_kill.assert_not_called()
         finally:
             p.kill()
             p.wait(3)
+
+    @unittest.skipUnless(rb.LINUX, 'requires Linux procfs and pidfd')
+    def test_old_kernel_cancel_reaped_leader_terminates_surviving_helper(self):
+        helper_file = self.root / 'helper_pid'
+        script = (
+            'import os, subprocess, sys\n'
+            'h = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])\n'
+            'open(sys.argv[1], "w").write(str(h.pid))\n'
+        )
+        grant = self.client.acquire(asdict(request('reaped-leader')))
+        key = grant['lease_id']
+        leader = subprocess.Popen([sys.executable, '-c', script, str(helper_file)], start_new_session=True)
+        helper_pid = None
+        try:
+            ticks = Path(f'/proc/{leader.pid}/stat').read_text().rsplit(') ', 1)[1].split()[19]
+            self.client.started(key, pid=leader.pid, pgid=leader.pid, start_ticks=ticks)
+            until(lambda: helper_file.exists() and helper_file.read_text().strip().isdigit())
+            helper_pid = int(helper_file.read_text().strip())
+            # Wait for leader to exit and be reaped while helper stays alive in the same PGID/SID
+            leader.wait(5)
+            self.assertIsNone(rb._stat(leader.pid))
+            self.assertFalse(rb._gone(leader.pid))
+            # Simulate Linux < 6.9 returning EINVAL ONLY for PIDFD_SIGNAL_PROCESS_GROUP (flags != 0)
+            real_signal_fd = rb._signal_fd
+            def old_kernel_signal_fd(fd, sig, flags=0):
+                if flags:
+                    raise OSError(errno.EINVAL, 'unsupported pidfd group flag')
+                return real_signal_fd(fd, sig, 0)
+            with patch.object(rb, '_signal_fd', side_effect=old_kernel_signal_fd):
+                self.client._call('cancel', scope='run')
+                until(lambda: rb._gone(leader.pid), timeout=5)
+                until(lambda: self.book.snapshot()['active_leases'] == 0, timeout=5)
+            self.assertTrue(rb._gone(leader.pid))
+            self.assertEqual(self.book.snapshot()['active_leases'], 0)
+        finally:
+            if helper_pid is not None:
+                try:
+                    os.kill(helper_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            if leader.poll() is None:
+                leader.kill()
+                leader.wait(3)
 
     def test_cached_oom_event_holds_brake_until_fresh_stable_sample_or_drain(self):
         now = time.monotonic()
