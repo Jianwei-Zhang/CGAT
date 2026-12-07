@@ -148,7 +148,7 @@ def collect_evidence(native, parent, targets):
 
 def execute(root, job, parent, motif, targets, prepared, threads):
     (job / "target_ends.txt").write_text("".join(t + "\n" for t in targets))
-    cmd, env, _ = invocation(root, job, job / "ref.fa", motif, prepared, len(targets), threads, 4, 3)
+    cmd, env, _ = invocation(root, job, job / "ref.fa", motif, prepared, len(targets), threads, None, 3)
     (job / "argv.json").write_text(json.dumps(cmd))
     with (job / "native.log").open("xb") as log:
         subprocess.run(cmd, env=env, cwd=job, stdout=log, stderr=subprocess.STDOUT, check=True)

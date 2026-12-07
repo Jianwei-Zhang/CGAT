@@ -859,6 +859,8 @@ def project(shards, cutoff, *, limit=480, budget=PROFILE_BYTES, planned=()):
             raw = [a for a in active if a not in nested and endings.get(a, {}).get("execution") != "not_run"]
             return [a for a in raw if active[a] != "other"] or raw
 
+        shared_attempts = set()
+
         def scope():
             units = {active[a] for a in leaves()} or {"other"}
             gs = {group(u) for u in units}
@@ -888,6 +890,9 @@ def project(shards, cutoff, *, limit=480, budget=PROFILE_BYTES, planned=()):
             g, u = scope()
             tool = tool_scope()
             if t > prev_t:
+                concurrent = leaves()
+                if len(concurrent) > 1:
+                    shared_attempts.update(concurrent)
                 shares = summary["stage_share_s"]
                 shares[g] = shares.get(g, 0) + t - prev_t
                 if (
@@ -961,7 +966,8 @@ def project(shards, cutoff, *, limit=480, budget=PROFILE_BYTES, planned=()):
                     r["cpu_meter"] = "wait_endpoint"
                 elif span and abs(s[4] - span) < 1e-7:
                     cpu = s[3]
-                if (cpu is not None or s[4] > 0) and r["tree_peak_bytes"] is not None:
+                if (execution != "not_run" and a not in shared_attempts
+                        and (cpu is not None or s[4] > 0) and r["tree_peak_bytes"] is not None):
                     measured.add(unit)
                 r.update(
                     status=status,
@@ -975,13 +981,21 @@ def project(shards, cutoff, *, limit=480, budget=PROFILE_BYTES, planned=()):
                     if cpu is not None and r["tree_peak_bytes"] is not None
                     else "partial",
                 )
-                if status == "not_requested":
+                if a in shared_attempts:
+                    # Allocation-wide samples cannot measure the peak of an individual
+                    # overlapping leaf. Only an independent wait endpoint can supply CPU.
+                    r.update(tree_peak_bytes=None, peak_cores=None, quality="partial")
+                    r["flags"].append("scope_partial")
+                    if p.get("wait_cpu_s") is None:
+                        r.update(cpu_s=None, avg_cores=None)
+                if status == "not_requested" or (execution == "not_run" and unit in (*GAP, *TEL)):
                     r.update(
                         start_s=None,
                         end_s=None,
                         wall_s=None,
                         cpu_s=None,
                         avg_cores=None,
+                        peak_cores=None, tree_peak_bytes=None, single_max_rss_bytes=None,
                         quality="unavailable",
                     )
                 summary["single_max_rss_bytes"] = _peak(summary["single_max_rss_bytes"], rss)
@@ -1102,6 +1116,9 @@ def project(shards, cutoff, *, limit=480, budget=PROFILE_BYTES, planned=()):
         for a, unit in active.items():
             expected.add(unit)
             attempts[a]["flags"].append("missing_boundary")
+            if a in shared_attempts:
+                attempts[a].update(tree_peak_bytes=None, peak_cores=None)
+                attempts[a]["flags"].append("scope_partial")
         summary["cpu_covered_s"] += seg_cov
         exact_window = not partial and abs(duration - seg_cov) < 1e-7 and len(cpu_basis) == 1
         if (
@@ -1179,6 +1196,11 @@ def project(shards, cutoff, *, limit=480, budget=PROFILE_BYTES, planned=()):
                     and abs(r["wall_s"] - sum(a["wall_s"] for a in current)) < 1e-7
                 ):
                     r["cpu_s"] = sum(a["cpu_s"] for a in current)
+            if any("scope_partial" in a["flags"] for a in attempts):
+                r.update(tree_peak_bytes=None, quality="partial")
+                r["flags"].append("scope_partial")
+                if any(a["cpu_s"] is None for a in attempts if a["execution"] not in ("not_run", "cache_reused")):
+                    r["cpu_s"] = None
             if sum(a["status"] not in ("not_requested", "skipped") for a in attempts) > 1:
                 r["flags"].append("retry")
                 flags.add("retry")
@@ -2309,9 +2331,9 @@ class Client:
         self.pending = {}
         self.wait = {}
 
-    def send(self, k, p):
+    def send(self, k, p, *, at_ns=None):
         try:
-            msg = encode([self.secret, k, time.monotonic_ns(), p])
+            msg = encode([self.secret, k, time.monotonic_ns() if at_ns is None else at_ns, p])
             if len(msg) > MAX_LINE:
                 raise ValueError("message too large")
             self.sock.send(msg)
@@ -2462,17 +2484,22 @@ def close_session(client, code=None):
         _client = None
 
 
-def begin(unit, source=None, *, batch=None, tool_attempt=None, parent_variant=None):
+def parent_attempt():
+    return _client.parent_attempt if _client else None
+
+
+def begin(unit, source=None, *, batch=None, tool_attempt=None, parent_variant=None,
+          attempt_id=None, parent_id=None, at_ns=None):
     if not _client:
         return None
     try:
         unit = canonical(unit)
-        a = str(uuid.uuid4())
+        a = attempt_id or str(uuid.uuid4())
         _client.send(
             "begin",
             dict(
                 attempt=a,
-                parent_attempt=_client.parent_attempt,
+                parent_attempt=parent_id if parent_id is not None else _client.parent_attempt,
                 unit_id=unit,
                 group=group(unit),
                 source_unit=source or unit,
@@ -2480,6 +2507,7 @@ def begin(unit, source=None, *, batch=None, tool_attempt=None, parent_variant=No
                 tool_attempt=tool_attempt,
                 parent_variant=parent_variant,
             ),
+            **({"at_ns": at_ns} if at_ns is not None else {}),
         )
         if batch:
             _client.batches.add(batch)
@@ -2506,7 +2534,7 @@ def phase(unit, source=None, **fields):
         end(a, "interrupted" if isinstance(exc, KeyboardInterrupt) else "failed" if exc else state["status"])
 
 
-def end(a, status="success", execution="unknown", *, origin=None, cache=None, rss=None, cpu=None):
+def end(a, status="success", execution="unknown", *, origin=None, cache=None, rss=None, cpu=None, at_ns=None):
     if a and _client:
         _client.receive()
         _client.send(
@@ -2520,16 +2548,18 @@ def end(a, status="success", execution="unknown", *, origin=None, cache=None, rs
                 single_max_rss_bytes=rss,
                 wait_cpu_s=cpu,
             ),
+            **({"at_ns": at_ns} if at_ns is not None else {}),
         )
 
 
-def outcome(a, record, result=None):
+def outcome(a, record, result=None, *, at_ns=None):
     if not _client or not a:
         return
     reused = record.get("reused_from") or record.get("native_reused")
     status = record.get("status")
-    failed = status in ("failed", "invalidated")
+    failed = status in ("failed", "invalidated", "interrupted")
     skipped = status not in ("staged", "published") and not failed
+    not_run = skipped or (not reused and record.get("native_executed") is False)
     origin = record.get("native_origin") or record.get("reused_from")
     cache = "prior_hit" if reused else None
     try:
@@ -2551,16 +2581,16 @@ def outcome(a, record, result=None):
         pass
     end(
         a,
-        "failed" if failed else "skipped" if skipped else "success",
+        "interrupted" if status == "interrupted" else "failed" if failed else "skipped" if not_run else "success",
         "cache_reused"
         if reused
         else "not_run"
-        if skipped
+        if not_run
         else "computed"
         if record.get("native_executed") or not failed
         else "unknown",
         origin=origin if isinstance(origin, str) else None,
-        cache=cache,
+        cache=cache, at_ns=at_ns,
     )
 
 

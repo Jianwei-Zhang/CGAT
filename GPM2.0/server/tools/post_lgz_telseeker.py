@@ -22,14 +22,14 @@ if __package__:
     from . import lgz_step3 as q3
     from .project_minimap import project_policy
     from .refinement_presets import defaults, degap_args
-    from .refinement_recipes import native_safe_path, prepare_native_reads
+    from .refinement_recipes import native_safe_path, prepare_native_reads, worker_limit
     from .refinement_tools import fingerprint
     from .workspace_layout import WorkspaceLayout
 else:
     import lgz_step3 as q3
     from project_minimap import project_policy
     from refinement_presets import defaults, degap_args
-    from refinement_recipes import native_safe_path, prepare_native_reads
+    from refinement_recipes import native_safe_path, prepare_native_reads, worker_limit
     from refinement_tools import fingerprint
     from workspace_layout import WorkspaceLayout
 
@@ -100,6 +100,7 @@ def scan_ends(fasta, ends, rules):
 
 
 def invocation(run, out, genome, motif, prepared, target_count, threads, work, remove):
+    work = worker_limit("TELSEEKER", threads, work)
     if min(target_count, threads, work) < 1 or remove not in (1, 2, 3):
         raise ValueError('Invalid TelSeeker resource/retention budget')
     workers = min(target_count, work, max(1, threads // 8))
@@ -154,7 +155,7 @@ def native_output(native, targets):
     return None, 'no_connections'
 
 
-def evaluate_locked(run, out, scratch, reads, *, threads=8, work=4, remove=1):
+def evaluate_locked(run, out, scratch, reads, *, threads=8, work=None, remove=1):
     run, out, scratch = (Path(p).resolve() for p in (run, out, scratch))
     if (out.is_relative_to(run) or scratch.is_relative_to(run) or out.is_relative_to(scratch)
             or scratch.is_relative_to(out)):
@@ -171,6 +172,7 @@ def evaluate_locked(run, out, scratch, reads, *, threads=8, work=4, remove=1):
     elif not motif:
         status = 'ambiguous_motif' if counts else 'no_canonical_hits'
     else:
+        worker_limit("TELSEEKER", threads, work)  # fail before conversion if no owned grant
         before = after = scan_ends(genome, ends, rules)
         for path in (run, genome, ENGINE, scratch, out):
             native_safe_path(path)
@@ -211,7 +213,7 @@ def main():
     for kind in ('hifi', 'ont'):
         parser.add_argument('--' + kind, nargs='+', default=[])
     parser.add_argument('--threads', type=int, default=8, help='Total CPU budget, not threads per end')
-    parser.add_argument('--work', type=int, default=4, help='Maximum concurrent ends')
+    parser.add_argument('--work', type=int, help='Maximum concurrent ends')
     parser.add_argument('--remove', type=int, choices=(1, 2, 3), default=1)
     args = parser.parse_args()
     root = args.run_dir.resolve(strict=True)

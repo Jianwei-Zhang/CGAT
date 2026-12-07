@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import csv
+import fcntl
+import tempfile
 import json
 import os
 from pathlib import Path
@@ -19,7 +21,7 @@ from run_resources import execution_threads, update_resources
 from refinement_config import (resolve, save_request, load_request, preflight, json_file, validate_config, CONFIG)
 from refinement_tools import fingerprint
 from refinement_recipes import select_tools, select_reads
-from refinement_batch import execute_batch, publish_batch, check_seal, baseline_seal
+from refinement_batch import execute_batch, publish_batch, check_aliases, check_seal, baseline_seal
 from refinement_commit import current_publication, recover_publication, targets
 from refinement_delivery import validate_delivery
 from job_final_catalog import publish_catalog, validate_catalog
@@ -83,7 +85,7 @@ def final_result_lines(tool, paths, provenance, *, fasta=None, project_delivery=
             *([] if project_delivery else [f"[APP DELIVERY] {tool}: {paths['delivery']}"])]
 
 
-def run(root, lock, request):
+def run(root, lock, request, *, max_parallel_tools=None):
     from lgz_contract import validate_contract
     from lgz_core.contract.validation_pass import can_reuse_validation, refinement_channel
     root = Path(root).resolve()
@@ -106,7 +108,7 @@ def run(root, lock, request):
     print(f"[REFINE CHECK] LGZ baseline ready in {time.monotonic() - validated:.2f}s", flush=True)
     for tool in (TOOL_DIRECTORIES if layout.result_prefix else request["selected"]):
         pointer = layout.path(f".runtime/refinement/publication/{tool}.json")
-        if pointer.exists() and json_file(pointer).get("status") == "publishing":
+        if pointer.exists() and json_file(pointer).get("status") in ("publishing", "rolling_back"):
             recover_publication(root, lock, tool, validate_delivery)
     if layout.result_prefix and request["selected"]:
         # The LGZ genome is available even while optional native tools are running.
@@ -118,7 +120,8 @@ def run(root, lock, request):
     cpu = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
     budget = min(budget, cpu)
     try:
-        batch_result = execute_batch(root, request["groups"], budget, tools=request["tools"])
+        batch_result = execute_batch(root, request["groups"], budget, tools=request["tools"],
+                                     max_parallel_tools=max_parallel_tools, defer_outcomes=True)
         batch_result = publish_batch(root, lock, batch_result)
     except (Exception, KeyboardInterrupt) as error:
         if layout.result_prefix:
@@ -196,6 +199,7 @@ def validate_completion(root, run_id):
             validate_auto_patch(layout, receipt["auto_patch_sha256"])
         if not validate_baseline(root):
             return False, "explicit LGZ baseline publication changed or is incomplete"
+        check_aliases(batch.get("read_aliases", {}))
         check_seal(batch.get("baseline_inputs", {}))
         check_seal(batch.get("reads_inputs", {}))
         for tool, row in batch["tools"].items():
@@ -216,6 +220,18 @@ def run_child_group(command, *, environment, cwd=None, output=None, rusage_out=N
     SIGTERM reaches native grandchildren too; a stubborn tool is killed before
     the caller may release the workspace lock.
     """
+    with tempfile.TemporaryDirectory(prefix="cgat-drain-") as directory:
+        token = Path(directory, "guards")
+        token.touch(mode=0o600)
+        with token.open("rb") as barrier:
+            try:
+                return _run_group(command, {**environment, "CGAT_REFINE_DRAIN_DIR": directory}, cwd, output, rusage_out)
+            finally:
+                Path(directory, "stop").touch()
+                fcntl.flock(barrier, fcntl.LOCK_EX)
+
+
+def _run_group(command, environment, cwd, output, rusage_out):
     child = None
     received = None
     deadline = None
@@ -225,6 +241,7 @@ def run_child_group(command, *, environment, cwd=None, output=None, rusage_out=N
         nonlocal received, deadline
         if received is None:
             received = number
+            Path(environment["CGAT_REFINE_DRAIN_DIR"], "stop").touch()
             deadline = time.monotonic() + 5
         if child is not None:
             try:
@@ -336,7 +353,7 @@ def main():
     if args.keep_native_intermediates:
         os.environ['CGAT_KEEP_NATIVE_INTERMEDIATES'] = '1'
     root = args.server_dir.resolve()
-    supplied = {"--" + kind: [[str(Path(path).resolve())] for path in getattr(args, kind)]
+    supplied = {"--" + kind: [[path] for path in getattr(args, kind)]
                 for kind in ("hifi", "ont") if getattr(args, kind) is not None}
     if args.gapfill_tools is not None:
         supplied["--gapfill-tools"] = [[args.gapfill_tools]]
