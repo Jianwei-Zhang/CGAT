@@ -72,6 +72,106 @@ def run_prepare(root, *, threads=1):
                           capture_output=True, text=True)
 
 
+class PublishedIntegrityTests(unittest.TestCase):
+    def workspace(self, directory, kind):
+        from server.tests.test_q0_certified_backbone import build_fixture
+        from server.tests.test_q0_frozen_contract import FIXTURE, materialize
+        from server.tests.test_numbered_workspace_pipeline import numbered_copy
+        if kind == "legacy":
+            materialize(json.loads(FIXTURE.read_bytes()), directory)
+            return producer.WorkspaceLayout.detect(directory)
+        if kind == "certified":
+            root, _, _ = build_fixture(directory)
+            return producer.WorkspaceLayout.detect(root)
+        fixture, _ = bridge_fixture()
+        layout = numbered_copy(complete_workspace(fixture, directory), directory / "numbered")
+        result = run_prepare(layout.root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        cp = layout.path("grt/checkpoints/donor_freeze.json")
+        checkpoint = json.loads(cp.read_bytes())
+        previous = checkpoint["fingerprint_payload"]
+        previous["q0_publication_identity"] = "historical-producer"
+        previous.pop("assignment_policy")
+        previous.pop("repair_matrix_manifest_sha256")
+        checkpoint["input_fingerprint"] = producer.sha256_bytes(producer.canonical_json(previous).encode())
+        cp.write_text(json.dumps(checkpoint))
+        status = layout.path("metadata/grt_stage_status.tsv")
+        rows = read_tsv(status)
+        rows[0]["checkpoint_sha256"] = sha256_file(cp)
+        write_tsv(status, list(rows[0]), rows)
+        return layout
+
+    def snapshot(self, root):
+        return {p.relative_to(root): (p.stat().st_mtime_ns, sha256_file(p))
+                for p in root.rglob("*") if p.is_file()}
+
+    def assert_refused(self, layout, **options):
+        before = self.snapshot(layout.root)
+        result = run_prepare(layout.root, **options)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.snapshot(layout.root), before)
+
+    def test_integrity_missing_freeze_is_not_a_cold_start(self):
+        for kind in ("historical", "certified"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                layout = self.workspace(Path(tmp), kind)
+                downstream = layout.path("grt/q/q2.fa")
+                downstream.parent.mkdir(exist_ok=True, parents=True)
+                downstream.write_text(">chr1\nACGT\n")
+                layout.path(FREEZE).unlink()
+                self.assert_refused(layout)
+
+    def test_integrity_preservation_requires_bound_donor_checkpoint(self):
+        for kind in ("legacy", "certified"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                layout = self.workspace(Path(tmp), kind)
+                before = self.snapshot(layout.root)
+                result = run_prepare(layout.root)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.snapshot(layout.root), before)
+                manifest = layout.path(FREEZE)
+                original = manifest.read_bytes()
+                manifest.write_bytes(original + b"\n")
+                self.assert_refused(layout)
+                manifest.write_bytes(original)
+                cp = layout.path("grt/checkpoints/donor_freeze.json")
+                cp.write_bytes(cp.read_bytes() + b"\n")
+                self.assert_refused(layout)
+                cp.unlink()
+                self.assert_refused(layout)
+
+    def test_integrity_damaged_historical_output_on_both_hit_and_miss(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            layout = self.workspace(Path(tmp), "historical")
+            manifest = layout.path(FREEZE)
+            original = manifest.read_bytes()
+            manifest.write_bytes(original + b"\n")
+            for threads in (1, 2):
+                with self.subTest(threads=threads):
+                    self.assert_refused(layout, threads=threads)
+            manifest.write_bytes(original)
+            result = run_prepare(layout.root, threads=2)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Prepared LGZ q0/D0/Dtel", result.stdout)
+
+    def test_integrity_certificate_identity_distinguishes_json_boolean(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            layout = self.workspace(Path(tmp), "certified")
+            path = Path(tmp) / "reviewed.json"
+            cert = json.loads(path.read_bytes())
+            path.write_text(json.dumps(cert, sort_keys=True, indent=2))
+            cmd = [sys.executable, str(TOOL), "--server-dir", str(layout.root), "--q0-breakpoints", str(path)]
+            before = self.snapshot(layout.root)
+            positive = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(positive.returncode, 0, positive.stderr)
+            self.assertEqual(self.snapshot(layout.root), before)
+            self.assertIs(cert["junctions"][0]["assay"]["powered"], True)
+            cert["junctions"][0]["assay"]["powered"] = 1
+            path.write_text(json.dumps(cert))
+            self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
+            self.assertEqual(self.snapshot(layout.root), before)
+
+
 class Q0PublicationTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -152,7 +252,7 @@ class Q0PublicationTests(unittest.TestCase):
             name: (root / name).read_bytes()
             for name in (FREEZE, SELECTION, "grt/checkpoints/donor_freeze.json")
         }
-        args = argparse.Namespace(server_dir=root, threads=1)
+        args = argparse.Namespace(server_dir=root, reads=[], reads_qc="standard", threads=1, memory_gb=80, kmer_size=21)
         with (
             mock.patch.object(producer, "publication_identity", return_value="new-science"),
             mock.patch.object(
@@ -161,6 +261,36 @@ class Q0PublicationTests(unittest.TestCase):
         ):
             producer.prepare(args)
         self.assertEqual(before, {name: (root / name).read_bytes() for name in before})
+
+    def test_pre_assignment_v3_cache_does_not_acquire_new_authority(self):
+        fixture, _ = bridge_fixture()
+        root = complete_workspace(fixture, self.directory)
+        self.assertEqual(run_prepare(root).returncode, 0)
+        path = root / "grt/checkpoints/donor_freeze.json"
+        checkpoint = json.loads(path.read_bytes())
+        # Represent the narrower inventory of a pre-1B v3 producer.
+        payload = checkpoint["fingerprint_payload"]
+        payload.pop("assignment_policy")
+        payload.pop("repair_matrix_manifest_sha256")
+        payload["q0_publication_identity"] = "previous-builder"
+        checkpoint["input_fingerprint"] = producer.sha256_bytes(producer.canonical_json(payload).encode())
+        path.write_text(json.dumps(checkpoint))
+        status = root / "metadata/grt_stage_status.tsv"
+        rows = read_tsv(status)
+        rows[0]["checkpoint_sha256"] = sha256_file(path)
+        write_tsv(status, list(rows[0]), rows)
+        (root / "runs/a_vs_ref/command.sh").write_text("# not bound by the historical producer\n")
+        tracked = [root / FREEZE, root / SELECTION, path]
+        before = [(p.stat().st_mtime_ns, sha256_file(p)) for p in tracked]
+        result = run_prepare(root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("LGZ prepare inputs are current:", result.stdout)
+        self.assertEqual(before, [(p.stat().st_mtime_ns, sha256_file(p)) for p in tracked])
+        # An unbound replacement checkpoint is not a cache miss to rebuild.
+        path.write_bytes(path.read_bytes() + b"\n")
+        result = run_prepare(root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid published donor freeze checkpoint", result.stderr)
 
     def test_reordering_dataset_metadata_preserves_q0_source_choices(self):
         fixture, truth = bridge_fixture()
@@ -174,7 +304,7 @@ class Q0PublicationTests(unittest.TestCase):
         stale_metadata.write_text("{}\n")
         rows = read_tsv(root / "metadata/datasets.tsv")
         write_tsv(root / "metadata/datasets.tsv", SCHEMA["tables"]["metadata/datasets.tsv"]["header"], list(reversed(rows)))
-        seed_q0_evidence(root)
+        # Only reorder the catalog; do not publish a different Step 19 receipt.
         completed = run_prepare(root)
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(dict(read_fasta(root / "grt/q/q0.fa")), {"chr1": truth[2600:]})

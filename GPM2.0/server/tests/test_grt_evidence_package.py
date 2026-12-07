@@ -279,8 +279,9 @@ with open(output, 'w', encoding='utf-8', newline='') as handle:
             by_contig = {row["contig_name"]: row for row in cards}
             self.assertEqual(by_contig["s_tel_assigned"]["placement_mode"], "normal")
             self.assertEqual(by_contig["s_tel_assigned"]["ref_alignment_status"], "hit")
-            self.assertEqual(by_contig["s_tel_unplaced"]["placement_mode"], "grt_promoted")
-            self.assertEqual(by_contig["s_tel_unplaced"]["ref_alignment_status"], "no_hit")
+            self.assertEqual(by_contig["s_unplaced"]["placement_mode"], "grt_promoted")
+            self.assertEqual(by_contig["s_unplaced"]["ref_alignment_status"], "no_hit")
+            self.assertNotIn("s_tel_unplaced", by_contig)  # No unique terminal anchor.
             self.assertNotIn("s_tel_short", by_contig)
 
             evidence = prepare_fixture.read_tsv(
@@ -293,6 +294,7 @@ with open(output, 'w', encoding='utf-8', newline='') as handle:
                     by_contig["s_tel_assigned"]["pairwise_evidence_ids_json"]
                 )
             ]
+            self.assertTrue(assigned_pairwise)
             self.assertTrue(
                 all(
                     json.loads(row["parameters_json"])["provenance"]
@@ -303,9 +305,10 @@ with open(output, 'w', encoding='utf-8', newline='') as handle:
             promoted_pairwise = [
                 evidence_by_id[evidence_id]
                 for evidence_id in json.loads(
-                    by_contig["s_tel_unplaced"]["pairwise_evidence_ids_json"]
+                    by_contig["s_unplaced"]["pairwise_evidence_ids_json"]
                 )
             ]
+            self.assertTrue(promoted_pairwise)
             self.assertTrue(
                 all(
                     json.loads(row["parameters_json"])["provenance"]
@@ -328,7 +331,7 @@ with open(output, 'w', encoding='utf-8', newline='') as handle:
             cards_path = server / "metadata/grt_used_contigs.tsv"
             broken_cards = prepare_fixture.read_tsv(cards_path)
             next(
-                row for row in broken_cards if row["contig_name"] == "s_tel_unplaced"
+                row for row in broken_cards if row["contig_name"] == "s_unplaced"
             )["pairwise_evidence_ids_json"] = '["missing-display-evidence"]'
             prepare_fixture.write_tsv(cards_path, list(broken_cards[0]), broken_cards)
             with self.assertRaises(ContractError) as raised:
@@ -338,7 +341,7 @@ with open(output, 'w', encoding='utf-8', newline='') as handle:
     def test_normal_used_card_reuses_signed_target_assignment_anchor(self):
         with tempfile.TemporaryDirectory() as temporary_dir:
             root = Path(temporary_dir)
-            server = self.make_finalized_server(root, assignment_variant="signed")
+            server = self.make_finalized_server(root, assignment_variant="signed_weak_secondary")
             self.write_existing_main_view_results(server)
             minimap = self.make_minimap(root)
             env = os.environ.copy()
@@ -360,7 +363,7 @@ with open(output, 'w', encoding='utf-8', newline='') as handle:
             self.assertEqual(card["ref_alignment_status"], "multi_hit")
             validate_contract(server, SCHEMA)
 
-    def test_cross_chr_source_is_linked_without_moving_original_card(self):
+    def test_vetoed_cross_chr_source_has_no_usage_card_and_keeps_original_assignment(self):
         with tempfile.TemporaryDirectory() as temporary_dir:
             root = Path(temporary_dir)
             server = self.make_finalized_server(root, assignment_variant="cross_chr")
@@ -372,17 +375,11 @@ with open(output, 'w', encoding='utf-8', newline='') as handle:
 
             completed = self.run_tool(server, minimap, env)
             self.assertEqual(completed.returncode, 0, completed.stderr)
-            card = next(
-                row
-                for row in prepare_fixture.read_tsv(
-                    server / "metadata/grt_used_contigs.tsv"
-                )
-                if row["contig_name"] == "s_tel_assigned"
-            )
-            self.assertEqual(card["original_assignment"], "cross_chr")
-            self.assertEqual(card["placement_mode"], "cross_chr_grt_usage")
-            self.assertEqual(card["target_chr"], "Chr01")
-            self.assertEqual(card["ref_alignment_status"], "weak_hit")
+            cards = prepare_fixture.read_tsv(server / "metadata/grt_used_contigs.tsv")
+            self.assertFalse(any(row["contig_name"] == "s_tel_assigned" for row in cards))
+            decisions = json.loads((server / "grt/evidence/step3/assignment_decisions.json").read_bytes())
+            self.assertTrue(any(row["source_contig"] == "s_tel_assigned" and row["chr"] == "Chr01"
+                                and row["reason"] == "assigned_elsewhere_high_support" for row in decisions))
             original = next(
                 row
                 for row in prepare_fixture.read_tsv(assignments_path)

@@ -18,6 +18,7 @@ except ModuleNotFoundError:  # Imported through server.tools.
 import argparse
 import csv
 import hashlib
+import io
 import json
 import os
 import sys
@@ -39,7 +40,7 @@ try:
     from lgz_core.q0_sources import Q0EvidenceError, SourceKey
     from lgz_core.q0_backbone_prepare import build_backbone
     from lgz_core.q0_publication import (PACKAGE_SCHEMA_VERSION, publication_identity, source_occupancy,
-        FREEZE_SCHEMAS, LEGACY_FREEZE, review, source_profile, unoccupied, stage_selection, freeze_manifest, validate_prepared_q0)
+        LEGACY_FREEZE, review, source_profile, unoccupied, stage_selection, freeze_manifest, validate_prepared_q0)
 except ModuleNotFoundError:  # Imported as server.tools.grt_prepare_inputs.
     from .lgz_core.donor_assignment_policy import AssignmentPolicy, snapshot
     from .lgz_core.common import *
@@ -47,7 +48,7 @@ except ModuleNotFoundError:  # Imported as server.tools.grt_prepare_inputs.
     from .lgz_core.q0_sources import Q0EvidenceError, SourceKey
     from .lgz_core.q0_backbone_prepare import build_backbone
     from .lgz_core.q0_publication import (PACKAGE_SCHEMA_VERSION, publication_identity, source_occupancy,
-        FREEZE_SCHEMAS, LEGACY_FREEZE, review, source_profile, unoccupied, stage_selection, freeze_manifest, validate_prepared_q0)
+        LEGACY_FREEZE, review, source_profile, unoccupied, stage_selection, freeze_manifest, validate_prepared_q0)
 
 
 # Q0 evidence and this producer consume some of the same files. Share a digest
@@ -113,54 +114,153 @@ LGZ_STAGE_STATUS_FIELDS = [
 ]
 
 
-def remove_external_qc_symlinks(qc_root: Path, workspace_root: Path) -> list[Path]:
-    """Remove tool-created links that point outside the staged or published workspace."""
-    if not qc_root.is_dir():
-        return []
-    allowed_root = workspace_root.resolve()
-    removed: list[Path] = []
-    for path in sorted(qc_root.rglob("*"), key=lambda value: value.as_posix()):
-        if not path.is_symlink():
-            continue
+DONOR_CHECKPOINT = "grt/checkpoints/donor_freeze.json"
+STAGE_STATUS = "metadata/grt_stage_status.tsv"
+FREEZE_MANIFEST = "metadata/grt_q0_freeze.json"
+SELECTION_MANIFEST = "metadata/grt_q0_selection.json"
+
+
+def published_stage_rows(layout):
+    """None means provably unprepared; a partial publication is not a cache miss."""
+    status = layout.path(STAGE_STATUS)
+    markers = [layout.path(name) for name in (FREEZE_MANIFEST, SELECTION_MANIFEST, DONOR_CHECKPOINT,
+                                              "metadata/grt_recipe.tsv", "grt/q/q0.fa")]
+    if any(p.is_symlink() for p in [status, *markers]):
+        fail("symlink in published Q0 receipts")
+    rows = read_tsv(status, LGZ_STAGE_STATUS_FIELDS) if status.exists() else []
+    donors = [r for r in rows if r["stage"] == "donor_freeze"]
+    if not any(p.exists() for p in markers) and not donors and not any(r["status"] == "success" for r in rows):
+        return None
+    if not all(p.is_file() for p in markers) or len(donors) != 1:
+        fail("incomplete published Q0: expected freeze, selection, donor checkpoint and stage receipt")
+    return rows
+
+
+def bound_donor_checkpoint(layout, rows, stamp):
+    path = layout.path(DONOR_CHECKPOINT)
+    row = next(r for r in rows if r["stage"] == "donor_freeze")
+    if row["checkpoint_relpath"] != DONOR_CHECKPOINT or row["checkpoint_sha256"] != sha256_file(path):
+        fail("invalid published donor freeze checkpoint binding")
+    cp = json.loads(path.read_bytes())
+    recipe, = read_tsv(layout.path("metadata/grt_recipe.tsv"))
+    q0_digest = stamp["artifacts"]["grt/q/q0.fa"]
+    if (cp["workflow"] != WORKFLOW or cp["stage"] != "donor_freeze" or cp["status"] != "success"
+            or row["status"] != "success" or row["q_input_version"] != "q0" or row["q_output_version"] != "q0"
+            or not row["q_input_sha256"] == row["q_output_sha256"] == cp["q0_sha256"] == q0_digest
+            or not row["donor_set_id"] == cp["donor_set_id"] == recipe["donor_set_id"]
+            or cp["tel_donor_set_id"] != recipe["tel_donor_set_id"] or cp["recipe_id"] != recipe["recipe_id"]
+            or sha256_bytes(canonical_json(cp["fingerprint_payload"]).encode()) != cp["input_fingerprint"]):
+        fail("invalid published donor freeze checkpoint")
+    return cp
+
+
+def legacy_craq_links(layout, stamp, payload, outputs):
+    """Recognize only inventoried, hash-bound CRAQ input links; never follow output links."""
+    qc = layout.path("grt/qc")
+    if qc.is_symlink():
+        fail("unexpected published QC directory symlink")
+    links = [p for p in qc.rglob("*") if p.is_symlink()]
+    if not links:
+        return set()
+    datasets = stamp["source_fastas"]
+    inputs = payload["inputs"]
+    # Older recipes record reads after the mapper version files, followed
+    # only by the optional assembly report and telomere rules (in that order).
+    versions = {layout.path(f"runs/{ds}_vs_ref/tool_version.txt") for ds in datasets}
+    last = max((i for i, r in enumerate(inputs) if layout.root / r["path"] in versions), default=-1)
+    if last < 0 or payload["reads_qc_mode"] != "full" or payload["reads_qc_enabled"] is not True:
+        fail("published QC links are not bound to a full reads-QC recipe")
+    tail = inputs[last + 1:]
+    for optional in (layout.path("tel/rules.tsv"), layout.root / "assembly_report.txt"):
+        if tail and layout.root / tail[-1]["path"] == optional:
+            tail = tail[:-1]
+    reads = {layout.root / r["path"]: r["sha256"] for r in tail}
+    input_hashes = {layout.root / r["path"]: r["sha256"] for r in inputs}
+    for p in links:
+        parts = p.relative_to(qc).parts
+        if (len(parts) != 4 or parts[0] not in datasets or parts[1:3] != ("craq_output", parts[0])
+                or p not in outputs or p.suffix in {".qv", ".Report"}):
+            fail(f"unexpected published QC symlink: {p}")
+        target = p.resolve(strict=True)
+        genome = layout.path(datasets[parts[0]])
+        digest = input_hashes.get(genome) if target == genome.resolve() else reads.get(target)
+        if p.name != target.name or digest != outputs[p] or sha256_file(target) != digest:
+            fail(f"published CRAQ link does not match its original input: {p}")
+    return set(links)
+
+
+def verified_donor_outputs(layout, cp, stamp, *, allow_qc_repair, legacy_delivery):
+    """Check the prior inventory before comparing recipes or changing any bytes."""
+    outputs = {layout.path(k): v for k, v in cp["output_hashes"].items()}
+    required = {layout.path(k): v for k, v in stamp["artifacts"].items()}
+    freeze = layout.path(FREEZE_MANIFEST)
+    required[freeze] = sha256_file(freeze)
+    if len(outputs) != len(cp["output_hashes"]) or not required.items() <= outputs.items():
+        fail("published donor checkpoint differs from the frozen output inventory")
+    links = legacy_craq_links(layout, stamp, cp["fingerprint_payload"], outputs)
+    qc = layout.path("grt/qc")
+    stale_qc = set()
+    # Portable v2 deliveries omit producer-only matrix caches. All artifacts
+    # actually used by the old selector are checked by validate_prepared_q0.
+    legacy_cache = layout.path("grt/evidence/q0_prepare")
+
+    def check(path, ok):
+        if path.is_symlink():
+            fail(f"unexpected symlink in donor freeze outputs: {path}")
+        if ok:
+            return
+        if (legacy_delivery and not path.exists()
+                and (path.is_relative_to(legacy_cache) or path == layout.path("metadata/grt_q0_evidence.json"))):
+            return
+        if allow_qc_repair and not links and path.is_relative_to(qc):
+            stale_qc.add(path)
+            return
+        fail(f"published donor freeze output missing or changed: {path}")
+
+    for rel in cp["required_directories"]:
+        path = layout.path(rel)
+        check(path, path.is_dir())
+    for path, expected in outputs.items():
+        if path not in links:
+            check(path, not path.is_symlink() and path.is_file() and sha256_file(path) == expected)
+    return links, stale_qc
+
+
+def migrate_legacy_qc_symlinks(layout, checkpoint, rows, links):
+    """Install the verified receipt pair; restore both receipts and links on error."""
+    if not links:
+        return
+    cp = layout.path(DONOR_CHECKPOINT)
+    status = layout.path(STAGE_STATUS)
+    updated = dict(checkpoint, output_hashes={k: v for k, v in checkpoint["output_hashes"].items()
+                                               if layout.path(k) not in links})
+    with tempfile.TemporaryDirectory(prefix=".qc-migration-", dir=layout.root) as tmp:
+        tmp = Path(tmp)
+        staged_cp, staged_status = tmp / "checkpoint", tmp / "status"
+        staged_cp.write_text(json.dumps(updated, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        write_tsv(staged_status, LGZ_STAGE_STATUS_FIELDS,
+                  [dict(r, checkpoint_sha256=sha256_file(staged_cp)) if r["stage"] == "donor_freeze" else r for r in rows])
+        if (read_tsv(status, LGZ_STAGE_STATUS_FIELDS) != rows or sha256_file(cp) !=
+                next(r["checkpoint_sha256"] for r in rows if r["stage"] == "donor_freeze")):
+            fail("donor freeze receipts changed during QC link verification")
+        undo = []
         try:
-            path.resolve().relative_to(allowed_root)
-        except (OSError, RuntimeError, ValueError):
-            path.unlink()
-            removed.append(path)
-    return removed
-
-
-def migrate_legacy_qc_symlinks(
-    server_dir: Path, checkpoint_path: Path, checkpoint: dict[str, object]
-) -> dict[str, object]:
-    """Repair donor-freeze checkpoints that recorded CRAQ input symlinks as outputs."""
-    removed = remove_external_qc_symlinks(workspace_join(server_dir, "grt/qc"), server_dir)
-    if not removed:
-        return checkpoint
-    output_hashes = checkpoint.get("output_hashes")
-    if not isinstance(output_hashes, dict):
-        return checkpoint
-    checkpoint["output_hashes"] = {
-        relpath: digest
-        for relpath, digest in output_hashes.items()
-        if (workspace_join(server_dir, relpath)) not in removed
-    }
-    checkpoint_path.write_text(
-        json.dumps(checkpoint, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-        newline="",
-    )
-    status_path = workspace_join(server_dir, "metadata/grt_stage_status.tsv")
-    stage_rows = read_tsv(status_path, LGZ_STAGE_STATUS_FIELDS)
-    for row in stage_rows:
-        if row["stage"] == "donor_freeze":
-            row["checkpoint_sha256"] = sha256_file(checkpoint_path)
-    write_tsv(status_path, LGZ_STAGE_STATUS_FIELDS, stage_rows)
-    print(
-        "Removed legacy external CRAQ input links from the LGZ checkpoint: "
-        + ", ".join(path.relative_to(server_dir).as_posix() for path in removed)
-    )
-    return checkpoint
+            # The stage receipt is the commit point. Until its last rename,
+            # readers see the old tree or a checkpoint/stage mismatch, never a hit.
+            os.link(cp, tmp / "checkpoint.old")
+            os.replace(staged_cp, cp)
+            undo.append((tmp / "checkpoint.old", cp))
+            for i, link in enumerate(sorted(links)):
+                saved = tmp / f"link-{i}"
+                os.replace(link, saved)
+                undo.append((saved, link))
+            os.replace(staged_status, status)
+        except BaseException:
+            for saved, path in reversed(undo):
+                os.replace(saved, path)
+            raise
+    print("Removed legacy external CRAQ input links from the LGZ checkpoint: "
+          + ", ".join(str(p.relative_to(layout.root)) for p in links))
 
 
 def reads_qc_thread_plan(threads: int, dataset_count: int) -> tuple[int, list[int], int]:
@@ -302,6 +402,7 @@ def run_reads_qc(
     kmer_size: int,
     run_craq: bool,
     input_sha256: dict[Path, str],
+    skip_cache: set[str],
 ) -> tuple[dict[tuple[str, str], float], dict[tuple[str, str], float]]:
     qc_root = stage_grt / "qc"
     qc_root.mkdir(parents=True, exist_ok=True)
@@ -332,7 +433,7 @@ def run_reads_qc(
             canonical_json(cache_payload).encode("utf-8")
         )
         cache_fingerprint_by_name[dataset_name] = cache_fingerprint
-        cached = reuse_dataset_qc_cache(
+        cached = None if dataset_name in skip_cache else reuse_dataset_qc_cache(
             workspace_join(server_dir, "grt/qc", dataset_name),
             qc_root / dataset_name,
             cache_fingerprint,
@@ -436,7 +537,13 @@ def run_reads_qc(
                 dataset_root / "craq",
                 thread_env,
             )
-            remove_external_qc_symlinks(craq_root, stage_grt)
+            # CRAQ can leave input links in its per-dataset working directory.
+            for target in (dataset_fasta, *reads):
+                link = craq_root / dataset_name / target.name
+                if link.is_symlink() and link.resolve() == target and link.suffix not in {".qv", ".Report"}:
+                    link.unlink()
+            if any(p.is_symlink() and not p.resolve().is_relative_to(stage_grt) for p in craq_root.rglob("*")):
+                fail("unexpected external symlink in staged CRAQ outputs")
 
         parsed_qv, parsed_craq, qv_path, report_path = dataset_qc_scores(
             dataset_root, dataset_name, contig_names, run_craq
@@ -655,6 +762,26 @@ def commit_prepared_outputs(stage_grt: Path, stage_metadata: Path, server_dir: P
         raise
 
 
+def published_recipe_matches(previous, requested, mapper_commands, reordered_catalog):
+    """Match the request against the producer that froze it, not today's selector."""
+    # Compare everything except implementation identity. Resource options from
+    # the command line still belong to the prepare recipe; runtime grants don't.
+    implementation = {"q0_publication_identity", "builder_version"}
+    previous = {k: v for k, v in previous.items() if k not in implementation}
+    current = {k: v for k, v in requested.items() if k not in implementation}
+    # Pre-assignment-policy producers did not bind command.sh or the repair
+    # matrix. Never grant these new authorities retroactively to their freeze.
+    if "assignment_policy" not in previous:
+        current.pop("assignment_policy")
+        current.pop("repair_matrix_manifest_sha256")
+        current["inputs"] = [item for item in current["inputs"] if item["path"] not in mapper_commands]
+    if previous == current or not reordered_catalog:
+        return previous == current
+    path, digest = reordered_catalog
+    current["inputs"] = [dict(item, sha256=digest) if item["path"] == path else item for item in current["inputs"]]
+    return previous == current
+
+
 def prepare(args: argparse.Namespace) -> None:
     with scheduling(execution_threads(args.threads)) as workers:
         _prepare(args, workers)
@@ -669,20 +796,40 @@ def _prepare(args: argparse.Namespace, workers) -> None:
     # Preparing an already published historical workspace must not reinterpret
     # the old selection under the installed selector. Validate the immutable run.
     cert_path = getattr(args, 'q0_breakpoints', None)
-    old_freeze = metadata_dir / 'grt_q0_freeze.json'
-    if old_freeze.is_file():
-        stamp = json.loads(old_freeze.read_text())
-        if stamp.get('schema') not in FREEZE_SCHEMAS:
-            fail('unknown Q0 freeze; refusing to replace it')
-        selection = json.loads((metadata_dir/'grt_q0_selection.json').read_text())['construction']
-        existing = selection.get('certificate')
-        if cert_path is not None and existing != json.loads(cert_path.read_text()):
-            fail('changing a frozen Q0 certificate requires a new workspace')
-        validate_prepared_q0(server_dir, workers=workers)
-        print(
-            "Published Q0 and donor artifacts are current; preserved validated freeze without selector replay"
-        )
-        return
+    layout = WorkspaceLayout.detect(server_dir)
+    stage_rows = published_stage_rows(layout)
+    published = stage_rows is not None
+    skip_cache = set()
+    if published:
+        stamp = validate_prepared_q0(server_dir, workers=workers)
+        selection = json.loads(layout.path(SELECTION_MANIFEST).read_bytes())["construction"]
+        existing = selection.get("certificate")
+        # validate_prepared_q0 reviewed the stored document against the frozen
+        # evidence. Exact JSON value identity transfers that check to the request
+        # (object order is immaterial, but JSON true is not the number 1).
+        if cert_path is not None:
+            supplied = json.loads(cert_path.read_bytes())
+            if (not isinstance(supplied, dict) or stamp["schema"] == LEGACY_FREEZE
+                    or canonical_json(supplied) != canonical_json(existing)):
+                fail("changing a frozen Q0 certificate requires a new workspace")
+        checkpoint = bound_donor_checkpoint(layout, stage_rows, stamp)
+        previous = checkpoint["fingerprint_payload"]
+        locked = stamp["schema"] == LEGACY_FREEZE or existing is not None
+        allow_qc_repair = (not locked and previous["reads_qc_enabled"] is True
+                           and stamp["publication_identity"] == previous["q0_publication_identity"] == publication_identity())
+        legacy_delivery = stamp["schema"] == LEGACY_FREEZE and any(
+            r["stage"] == "finalize" and r["status"] == "success" for r in stage_rows)
+        links, stale_qc = verified_donor_outputs(layout, checkpoint, stamp, allow_qc_repair=allow_qc_repair,
+                                                legacy_delivery=legacy_delivery)
+        if locked:
+            print('Preserved validated frozen Q0; no selector replay')
+            return
+        # A changed recipe may rebuild, but must not copy old links or a
+        # damaged per-dataset cache into the replacement publication.
+        for ds in stamp["source_fastas"]:
+            ds_root = layout.path(f"grt/qc/{ds}")
+            if any(p.is_relative_to(ds_root) or ds_root.is_relative_to(p) for p in links | stale_qc):
+                skip_cache.add(ds)
     package_rows = read_tsv(
         metadata_dir / "package.tsv",
         [
@@ -750,6 +897,23 @@ def _prepare(args: argparse.Namespace, workers) -> None:
         ["dataset_name", "seq_name", "fasta_relpath"],
     )
 
+    # Catalog presentation order may change after publication. Only treat the
+    # reordered table as identical if its original serialized digest matches.
+    reordered_catalog = None
+    if published:
+        recipe = read_tsv(metadata_dir / "grt_recipe.tsv")[0]
+        order = [recipe["primary_dataset"], *json.loads(recipe["support_datasets_json"])]
+        by_name = {row["dataset_name"]: row for row in datasets}
+        if len(datasets) != len(order) or set(by_name) != set(order):
+            fail("changing the frozen Q0 dataset set requires a new workspace")
+        if list(by_name) != order:
+            datasets = [by_name[name] for name in order]
+            buf = io.StringIO()
+            writer = csv.DictWriter(buf, fieldnames=list(datasets[0]), delimiter="\t", lineterminator="\n")
+            writer.writeheader()
+            writer.writerows(datasets)
+            reordered_catalog = ((metadata_dir / "datasets.tsv").relative_to(server_dir).as_posix(),
+                                 sha256_bytes(buf.getvalue().encode("utf-8")))
     dataset_order = [row["dataset_name"] for row in datasets]
     primary_dataset = dataset_order[0]
     support_datasets = dataset_order[1:]
@@ -882,49 +1046,12 @@ def _prepare(args: argparse.Namespace, workers) -> None:
         "q_gap_length": Q_GAP_LENGTH,
     }
     fingerprint = sha256_bytes(canonical_json(fingerprint_payload).encode("utf-8"))
-    checkpoint_path = workspace_join(server_dir, "grt", "checkpoints", "donor_freeze.json")
-    if checkpoint_path.is_file():
-        try:
-            checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-            if (
-                checkpoint.get("workflow") == WORKFLOW
-                and checkpoint.get("stage") == "donor_freeze"
-                and checkpoint.get("status") == "success"
-                and checkpoint.get("input_fingerprint") == fingerprint
-            ):
-                checkpoint = migrate_legacy_qc_symlinks(
-                    server_dir, checkpoint_path, checkpoint
-                )
-            output_hashes = checkpoint.get("output_hashes", {})
-            required_directories = checkpoint.get("required_directories", [])
-            stage_rows = read_tsv(
-                metadata_dir / "grt_stage_status.tsv",
-                LGZ_STAGE_STATUS_FIELDS,
-            )
-            stage_checkpoint_matches = (
-                len(stage_rows) >= 1
-                and stage_rows[0]["stage"] == "donor_freeze"
-                and stage_rows[0]["q_input_version"] == "q0"
-                and stage_rows[0]["q_input_sha256"] == checkpoint.get("q0_sha256")
-                and stage_rows[0]["q_output_version"] == "q0"
-                and stage_rows[0]["q_output_sha256"] == checkpoint.get("q0_sha256")
-                and stage_rows[0]["donor_set_id"] == checkpoint.get("donor_set_id")
-                and stage_rows[0]["status"] == "success"
-                and stage_rows[0]["checkpoint_relpath"] == "grt/checkpoints/donor_freeze.json"
-                and stage_rows[0]["checkpoint_sha256"] == sha256_file(checkpoint_path)
-            )
-            if checkpoint.get("input_fingerprint") == fingerprint and output_hashes and stage_checkpoint_matches and all(
-                isinstance(relpath, str) and (workspace_join(server_dir, relpath)).is_dir()
-                for relpath in required_directories
-            ) and all(
-                (workspace_join(server_dir, relpath)).is_file()
-                and sha256_file(workspace_join(server_dir, relpath)) == expected_hash
-                for relpath, expected_hash in output_hashes.items()
-            ):
-                print(f"LGZ prepare inputs are current: {checkpoint_path}")
-                return
-        except (OSError, ValueError, TypeError, SystemExit):
-            pass
+    if published and not stale_qc:
+        commands = {p.with_name("command.sh").relative_to(server_dir).as_posix() for p in paf_paths.values()}
+        if published_recipe_matches(previous, fingerprint_payload, commands, reordered_catalog):
+            migrate_legacy_qc_symlinks(layout, checkpoint, stage_rows, links)
+            print(f"LGZ prepare inputs are current: {layout.path(DONOR_CHECKPOINT)}")
+            return
 
     stage_root = Path(tempfile.mkdtemp(prefix=".lgz_prepare.", dir=server_dir.parent))
     try:
@@ -948,6 +1075,7 @@ def _prepare(args: argparse.Namespace, workers) -> None:
                 args.kmer_size,
                 reads_qc_full,
                 input_sha256,
+                skip_cache,
             )
 
         telomere_rules = build_telomere_rules(server_dir)
