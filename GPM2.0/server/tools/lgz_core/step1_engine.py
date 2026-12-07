@@ -710,6 +710,7 @@ def run_step1(
         "engine_sha256": ENGINE_SHA256,
         "stage": stage,
         "source_authorization": authorization.fingerprint,
+        "applied_candidate_backlink_version": STEP1_BACKLINK_VERSION,
         **({"dovetail_competition": DOVETAIL_COMPETITION} if precedence == STAGE0_BEFORE_MUMMER else {}),
         **({"stage0_dovetail": precedence, "assignment_policy": authorization.assignment_policy.binding, "assignment_proof_inputs": authorization.assignment_policy.input_identity} if authorization.assignment_policy else {}),
         "q_version": "q0",

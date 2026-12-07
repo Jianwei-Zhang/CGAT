@@ -16,6 +16,7 @@ from unittest import mock
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+from server.tools.lgz_core.stage_io import STEP1_BACKLINK_VERSION
 from server.tools.run_outer_checkpoints import OuterCheckpointManager
 from server.tools.run_orchestration import OrchestrationContractError, validate_paf
 
@@ -34,7 +35,8 @@ class OuterCheckpointTests(unittest.TestCase):
             root = Path(tmp)
             manager = OuterCheckpointManager(root)
             for stage, unit, payload in [('step1', 'grt_step1', {'assignment_policy': {'policy': 'test'},
-                                                                   'stage0_dovetail': 'disabled'}),
+                                                                   'stage0_dovetail': 'disabled',
+                                                                   'applied_candidate_backlink_version': STEP1_BACKLINK_VERSION}),
                                          ('donor_freeze', 'lgz_prepare', {})]:
                 write(root / f'grt/checkpoints/{stage}.json', json.dumps(dict(fingerprint_payload=payload, output_hashes={})))
                 manager.record_lgz_outputs(unit)
@@ -43,6 +45,21 @@ class OuterCheckpointTests(unittest.TestCase):
             with mock.patch.dict(os.environ, GPM_LGZ_STAGE0_DOVETAIL='1'):
                 self.assertFalse(manager.fast_validate('grt_step1')[0])
                 self.assertTrue(manager.fast_validate('lgz_prepare')[0])
+
+    def test_backlink_version_is_required_on_the_outer_combined_step12_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manager = OuterCheckpointManager(root)
+            for stage in ('step1', 'step2'):
+                payload = {'applied_candidate_backlink_version': STEP1_BACKLINK_VERSION} if stage == 'step1' else {}
+                write(root / f'grt/checkpoints/{stage}.json', json.dumps(dict(fingerprint_payload=payload, output_hashes={})))
+            manager.record_lgz_outputs('grt_step12')
+            self.assertTrue(manager.fast_validate('grt_step12')[0])
+            path = manager.checkpoint_path('grt_step12')
+            receipt = json.loads(path.read_bytes())
+            del receipt['applied_candidate_backlink_version']  # actual pre-upgrade outer format
+            write(path, json.dumps(receipt))
+            self.assertFalse(manager.fast_validate('grt_step12')[0])
 
     def test_precise_alignment_rejects_missing_or_inconsistent_cigar(self):
         with tempfile.TemporaryDirectory() as temporary:

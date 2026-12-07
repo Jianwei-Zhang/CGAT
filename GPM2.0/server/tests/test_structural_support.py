@@ -383,6 +383,13 @@ class GuidelessKernelTests(unittest.TestCase):
                     row = paf_fields(hit(name, rl, *source_span(stop), orientation, 'chr', f,
                                          3000+start, 3000+stop, size, size, f'{size}M'))
                     rivals.append((('ds', name), row))
+            if misjoin in ('conflicting_claims', 'branching'):
+                for records in (incident, rivals):
+                    for *keys, row in records.copy():
+                        size = row['d'] - row['c']
+                        alternatives = ([[(size, '=')], [(size, 'X')]] if misjoin == 'conflicting_claims' else
+                                        [[(1, 'M'), (1, 'I'), (size-2, 'M'), (1, 'D')]])
+                        records.extend((*keys, dict(row, ops=ops)) for ops in alternatives)
             if misjoin == 'weak_duplicate':
                 incident *= 2
                 rivals *= 2
@@ -431,18 +438,52 @@ class GuidelessKernelTests(unittest.TestCase):
                                                          substitutions=range(0, 25000, 50)))
 
     def test_equivalent_cigar_spellings_collapse_to_one_transcript(self):
-        from server.tools.lgz_core.structural_support import _rival_chains
+        from server.tools.lgz_core.structural_support import _rival_chains, MAX_LOCUS_TRANSCRIPTS
         from server.tools.lgz_core.q0_sources import Q0EvidenceError
 
         owner = ('other', 'contig')
-        rows = [(owner, dict(q='contig', t='left', qn=48, tn=48, strand='+',
+        size = 2 * (MAX_LOCUS_TRANSCRIPTS + 1)  # long but unambiguous after normalization
+        rows = [(owner, dict(q='contig', t='left', qn=size, tn=size, strand='+',
                              a=i, b=i+2, c=i, d=i+2, ops=ops))
-                for i in range(0, 48, 2) for ops in ([(2, 'M')], [(1, '='), (1, 'X')])]
-        args = 0, 48, {owner: 'AC' * 24}, 'A' * 48
+                for i in range(0, size, 2) for ops in ([(2, 'M')], [(1, '='), (1, 'X')])]
+        args = 0, size, {owner: 'AC' * (size // 2)}, 'A' * size
         (_, rival), = _rival_chains(rows, *args)
-        self.assertEqual(rival['ops'], [(48, 'M')])  # not 2**24 equivalent paths
+        self.assertEqual(rival['ops'], [(size, 'M')])
         with self.assertRaisesRegex(Q0EvidenceError, 'contradicts'):
             list(_rival_chains(rows + [(owner, dict(rows[0][1], ops=[(2, '=')]))], *args))
+
+    def test_contradictory_explicit_rival_claims_cannot_authorize_closure(self):
+        from server.tools.lgz_core.q0_sources import Q0EvidenceError
+
+        for strand in ('+', '-'):
+            for route in ('pair', 'ref'):
+                with self.subTest(strand=strand, route=route), self.assertRaisesRegex(Q0EvidenceError, 'contradicts'):
+                    self.kernel(orientation=strand, split=(route,), spans=[(0, 25000)],
+                                substitutions=range(0, 25000, 50), misjoin='conflicting_claims')
+
+    def test_branching_locus_is_bounded_and_conservatively_vetoes(self):
+        from time import perf_counter
+        from unittest.mock import patch
+        from server.tools.lgz_core import structural_support as support
+
+        owner = ('ds', 'rival')
+        rows = [(owner, dict(q='rival', t='left', qn=24000, tn=24000, strand='+',
+                             a=i, b=i+2000, c=i, d=i+2000, ops=ops))
+                for i in range(0, 24000, 2000)
+                for ops in ([(2000, 'M')], [(1, 'M'), (1, 'I'), (1998, 'M'), (1, 'D')])]
+        with patch.object(support, '_extend_rival_path', wraps=support._extend_rival_path) as expand:
+            start = perf_counter()
+            result = list(support._rival_chains(rows, 0, 24000, {owner: 'A'*24000}, 'C'*24000))
+            elapsed = perf_counter() - start
+        self.assertEqual(result, [(owner, None)])
+        self.assertLessEqual(expand.call_count, support.MAX_LOCUS_TRANSCRIPTS)
+        self.assertLess(elapsed, 0.05)
+        cuts = [*range(0, 24000, 2000), 25000]
+        for strand in ('+', '-'):
+            for route in ('pair', 'ref'):
+                with self.subTest(strand=strand, route=route):
+                    self.assertIsNone(self.kernel(orientation=strand, split=(route,), spans=list(zip(cuts, cuts[1:])),
+                                                  substitutions=range(0, 25000, 50), misjoin='branching'))
 
     def test_alternative_transcripts_are_scored_on_their_own_columns(self):
         from server.tools.lgz_core.common import reverse_complement

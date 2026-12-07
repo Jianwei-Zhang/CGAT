@@ -159,7 +159,8 @@ def load_assignment_policy(root, frozen, stage, sources):
     return policy
 
 
-DOVETAIL_COMPETITION = "frozen_source_competition_v3"
+STEP1_BACKLINK_VERSION = 2
+DOVETAIL_COMPETITION = "frozen_source_competition_v4"
 STAGE0_BEFORE_MUMMER = "before_mummer_v1"
 
 

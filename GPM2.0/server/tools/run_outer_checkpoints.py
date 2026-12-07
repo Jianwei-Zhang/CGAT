@@ -29,7 +29,9 @@ try:
     from lgz_contract import ContractError, validate_contract
     from lgz_core.contract.schema import DEFAULT_SCHEMA_PATH
     from lgz_core.contract.validation_pass import signature as validation_signature, write_handoff
-    from lgz_core.stage_io import atomic_write_json as write_evidence_summary, stage0_mode, DOVETAIL_COMPETITION
+    from lgz_core.stage_io import (
+        atomic_write_json as write_evidence_summary, stage0_mode, DOVETAIL_COMPETITION, STEP1_BACKLINK_VERSION,
+    )
     from run_orchestration import (
         CHECKPOINT_SCHEMA_VERSION,
         EXECUTION_ENGINE_VERSION,
@@ -47,7 +49,9 @@ except ModuleNotFoundError:  # Imported as server.tools.run_outer_checkpoints.
     from .lgz_contract import ContractError, validate_contract
     from .lgz_core.contract.schema import DEFAULT_SCHEMA_PATH
     from .lgz_core.contract.validation_pass import signature as validation_signature, write_handoff
-    from .lgz_core.stage_io import atomic_write_json as write_evidence_summary, stage0_mode, DOVETAIL_COMPETITION
+    from .lgz_core.stage_io import (
+        atomic_write_json as write_evidence_summary, stage0_mode, DOVETAIL_COMPETITION, STEP1_BACKLINK_VERSION,
+    )
     from .run_orchestration import (
         CHECKPOINT_SCHEMA_VERSION,
         EXECUTION_ENGINE_VERSION,
@@ -194,6 +198,7 @@ class OuterCheckpointManager:
             cp = json.loads(path.read_bytes())
             if stage == "step1":
                 payload = cp.get("fingerprint_payload", {})
+                decision["applied_candidate_backlink_version"] = payload.get("applied_candidate_backlink_version")
                 decision["stage0_dovetail"] = (payload.get("stage0_dovetail", "legacy")
                                                if payload.get("assignment_policy") else "not_applicable")
             if stage in ('step1', 'step2'):
@@ -215,9 +220,11 @@ class OuterCheckpointManager:
                     or not isinstance(cp.get("outputs"), list)
                     or not cp["outputs"] and cp.get("kind") != "chromosome_annotation_no_work"):
                 return False, "no successful checkpoint"
-            if "step1" in LGZ_STAGE_MAP.get(unit_id, ()) and cp.get("stage0_dovetail") not in (
-                    "not_applicable", stage0_mode()):
-                return False, "Step1 dovetail precedence differs or is not recorded"
+            if "step1" in LGZ_STAGE_MAP.get(unit_id, ()):
+                if cp.get("applied_candidate_backlink_version") != STEP1_BACKLINK_VERSION:
+                    return False, "Step1 applied-candidate ledger differs or is not recorded"
+                if cp.get("stage0_dovetail") not in ("not_applicable", stage0_mode()):
+                    return False, "Step1 dovetail precedence differs or is not recorded"
             for stage in LGZ_STAGE_MAP.get(unit_id, ()):
                 if (stage == 'step2' or stage == 'step1' and cp.get('stage0_dovetail') not in ('disabled', 'not_applicable')):
                     if stage + '_competition' not in cp or cp[stage + '_competition'] not in (DOVETAIL_COMPETITION, 'not_applicable'):

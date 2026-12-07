@@ -461,13 +461,64 @@ def _can_span(start, end, lo, hi, outer_left):
     return outer_left is None or (lo-start if outer_left else end-hi) >= 2000
 
 
+MAX_LOCUS_TRANSCRIPTS = 64
+
+
+def _rival_geometry(ops, start, strand, source, target):
+    """Check explicit assertions on frozen axes, then canonicalize paired runs."""
+    from .q0_sources import Q0EvidenceError
+
+    t, q = start
+    forward = strand == '+'
+    runs = []
+    for n, op in ops:
+        if op in '=X':
+            # Include the flank outside the score window. Chunk long placements
+            # rather than dropping assertions beyond the bounded incident replay.
+            for offset in range(0, n, 65536):
+                stop = min(offset + 65536, n)
+                x = (source[q+offset:q+stop] if forward else reverse_complement(source[q-stop:q-offset]))
+                y = target[t+offset:t+stop]
+                if (len(x) != stop-offset or len(y) != len(x) or re.search('[^ACGT]', x)
+                        or re.search('[^ACGT]', y)):
+                    raise Q0EvidenceError('cannot verify explicit PAF CIGAR against original sequences')
+                if (op == '=' and x != y) or (op == 'X' and any(a == b for a, b in zip(x, y))):
+                    raise Q0EvidenceError('PAF CIGAR contradicts original sequences')
+        if op != 'I':
+            t += n
+        if op != 'D':
+            q += n if forward else -n
+        op = 'M' if op in '=X' else op
+        if runs and runs[-1][1] == op:
+            runs[-1] = runs[-1][0] + n, op
+        else:
+            runs.append((n, op))
+    return tuple(runs)
+
+
+def _extend_rival_path(nodes, ids, path, ops):
+    if path is None or not ops:
+        return None  # a witnessed path with missing CIGAR
+    for n, op in ops:
+        if path and nodes[path][2] == op:
+            path, previous, _ = nodes[path]
+            n += previous
+        node = path, n, op
+        path = ids.setdefault(node, len(nodes))
+        if path == len(nodes):
+            nodes.append(node)
+    return path
+
+
 def _rival_chains(records, lo, hi, sources, target, *, outer_left=None):
-    """Maximal witnessed transcripts, joined only at exact endpoints on both axes."""
-    groups = defaultdict(lambda: defaultdict(set))
+    """Yield exact-endpoint chains; (owner, None) means ambiguity vetoes this locus."""
+    branch_budget = MAX_LOCUS_TRANSCRIPTS
+    published = 0
+    groups = defaultdict(lambda: defaultdict(dict))
     for owner, h in records:
         group = owner, h["q"], h["t"], h["qn"], h["tn"], h["strand"]
         qa, qb = (h["a"], h["b"]) if h["strand"] == "+" else (h["b"], h["a"])
-        groups[group][h["c"], qa].add(((h["d"], qb), tuple(h["ops"])))
+        groups[group][h["c"], qa].setdefault((h["d"], qb), set()).add(tuple(h["ops"]))
 
     for (owner, q, t, qn, tn, strand), edges in groups.items():
         # Intern run-length CIGAR prefixes. Whole rows, split rows and repeated
@@ -476,47 +527,49 @@ def _rival_chains(records, lo, hi, sources, target, *, outer_left=None):
         nodes = [None]
         ids = {}
 
-        def extend(path, ops):
-            if path is None or not ops:
-                return None  # a witnessed path with missing CIGAR
-            for n, op in ops:
-                if path and nodes[path][2] == op:
-                    path, previous, _ = nodes[path]
-                    n += previous
-                node = path, n, op
-                path = ids.setdefault(node, len(nodes))
-                if path == len(nodes):
-                    nodes.append(node)
-            return path
-
         # Do not expand off-locus branches. The bound follows real endpoint
         # edges; a disconnected hit elsewhere on the chromosome adds no reach.
         ordered = sorted(edges.items())
         reach = {}
         for start, outgoing in reversed(ordered):
-            reach[start] = max(reach.get(end, end[0]) for end, _ in outgoing)
+            reach[start] = max(reach.get(end, end[0]) for end in outgoing)
         paths = defaultdict(set)
+        live = 0
         for start, outgoing in ordered:
-            incoming = paths.pop(start, {(start, 0)})
-            for end, ops in outgoing:
-                viable = [(first, path) for first, path in incoming
+            incoming = paths.pop(start, set())
+            live -= len(incoming)
+            for end, spellings in outgoing.items():
+                viable = [(first, path) for first, path in incoming or ((start, 0),)
                           if _can_span(first[0], reach.get(end, end[0]), lo, hi, outer_left)]
                 if not viable:
                     continue
-                if any(op in "=X" for _, op in ops):
-                    # =/X and M describe the same pairing geometry. Before
-                    # folding them, check explicit assertions once per incident
-                    # edge, not once per combination of equivalent transcripts.
-                    a, b = sorted((start[1], end[1]))
-                    if outer_left is None and max(b-a, end[0]-start[0]) <= 400000:
-                        edge = dict(a=a, b=b, c=start[0], strand=strand, ops=ops)
-                        for _ in _rival_columns(edge, sources[owner], target, lo, hi, incident=True):
-                            pass
-                    ops = tuple((n, "M" if op in "=X" else op) for n, op in ops)
-                for first, path in viable:
-                    paths[end].add((first, extend(path, ops)))
+                # Linear input scanning (including equivalent spellings) does
+                # not spend the branch budget. Bound the cross-product before
+                # interning prefixes, across all owners at this locus.
+                geometries = set()
+                for ops in spellings:
+                    geometries.add(_rival_geometry(ops, start, strand, sources[owner], target))
+                    if len(viable) * len(geometries) > max(1, branch_budget):
+                        yield owner, None
+                        return
+                work = len(viable) * len(geometries)
+                if work > 1:
+                    branch_budget -= work
+                for ops in geometries:
+                    for first, path in viable:
+                        state = first, _extend_rival_path(nodes, ids, path, ops)
+                        if state not in paths[end]:
+                            if live == MAX_LOCUS_TRANSCRIPTS:
+                                yield owner, None
+                                return
+                            paths[end].add(state)
+                            live += 1
         for end, alternatives in paths.items():
             for first, path in alternatives:
+                if published == MAX_LOCUS_TRANSCRIPTS:
+                    yield owner, None
+                    return
+                published += 1
                 ops = []
                 while path:
                     path, n, op = nodes[path]
@@ -549,7 +602,7 @@ def _rival_columns(row, source, target, lo, hi, incident):
                        reverse_complement(source[q-(b-pos):q-(a-pos)]))
                 for i, (x, y) in enumerate(zip(seq, target[a:b], strict=True), a):
                     match = x == y and x in "ACGT"
-                    if incident and op in "=X" and x in "ACGT" and y in "ACGT" and ((op == "=") != match):
+                    if op in "=X" and (x not in "ACGT" or y not in "ACGT" or ((op == "=") != match)):
                         raise Q0EvidenceError("PAF CIGAR contradicts original sequences")
                     yield int(lo <= i < hi), int(match)
             pos += n
@@ -618,6 +671,8 @@ def competing_placement(selected, placements, sources, reference, lo, hi, outer_
     nearby = ((other, row) for other, row in placements if other not in excluded
               and row['t'] == hit['t'] and row['c'] < hi + 2000 and lo - 2000 < row['d'])
     for other, row in _rival_chains(nearby, lo, hi, sources, reference, outer_left=outer_left):
+        if row is None:
+            return True  # unresolved branching is not proof of uniqueness
         if baseline is None:
             matches = columns = 0
             for _, match in _rival_columns(hit, sources[key], reference, lo, hi, incident=False):
@@ -691,7 +746,7 @@ def verify_dovetail(left, right, *, pair_hits, ref_hits, sources, reference, chr
             lo, hi = key[:2] if index == 0 else key[2:4]
             nearby = _incident_rivals(distinct, endpoint, sources_lr[1-index])
             for qkey, hit in _rival_chains(nearby, lo, hi, sources, sources[endpoint]):
-                if _competitive_subchain(hit, sources[qkey], sources[endpoint], lo, hi, (m, B)):
+                if hit is None or _competitive_subchain(hit, sources[qkey], sources[endpoint], lo, hi, (m, B)):
                     return None
         proofs = []
         for seg, outer, edges in (
