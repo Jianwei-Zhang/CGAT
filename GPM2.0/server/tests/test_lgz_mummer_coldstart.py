@@ -338,7 +338,7 @@ class MeasuredTailAdmission(unittest.TestCase):
     def test_screen_giant_donor_fits_160gib_while_full_keeps_16x_floor(self):
         # A 311 Mb maize donor under direct gap-window screening has base ~9.3 GiB.
         # Full-chromosome GIANT still keeps 16*base (148.3 GiB), whereas screen
-        # uses 4*base (37.1 GiB) with the L/3 floor and scales up if a peak spikes.
+        # reserves the full cold upper of 4*base (37.1 GiB) with verified room.
         s = sample(160, meter.JobProcSample)._replace(
             own=148 * G, bound=148 * G, host=300 * G
         )
@@ -347,13 +347,13 @@ class MeasuredTailAdmission(unittest.TestCase):
         base = 32 * maize_bp + 4 * 6_300_000
         screen_t = Task("s1", ("screen", "t", "chr1", "b"), maize_bp, base, 1)
         full_t = Task("f1", ("full", "t", "chr1", "b"), maize_bp, base, 2)
-        self.assertEqual(p.prices(screen_t), ((160 * G + 2) // 3,) * 2)
+        self.assertEqual(p.prices(screen_t), (3 * base, 4 * base))
         self.assertTrue(p.fits(screen_t, [], 0))
         self.assertEqual(p.prices(full_t), (16 * base, 16 * base))
         self.assertFalse(p.fits(full_t, [], 0))
         # Observed high peak on a screen GIANT still raises price immediately.
         p.stats(screen_t).observe("s1", base, 70 * G)
-        self.assertEqual(p.prices(screen_t)[0], (5 * 70 * G + 3) // 4)
+        self.assertEqual(p.prices(screen_t), (105 * G, 140 * G))
 
 
 class MeasuredScreenGiantAdmission(unittest.TestCase):
@@ -388,31 +388,30 @@ class MeasuredScreenGiantAdmission(unittest.TestCase):
                     p.debt = 1
                     self.assertFalse(p.fits(t, rows[:-1], 0, io_budget=spare))
 
-    def test_pilot_rounding_mixed_giants_and_query_local_votes(self):
+    def test_mixed_giants_keep_full_cap_and_peer_outliers_only_price_cold_or_frozen(self):
         t, peer, full = self.giant(10), self.giant(11, "B"), self.giant(12, kind="full")
-        s = sample(160)._replace(own=145 * G, bound=145 * G)
-        p = Policy(s, 32, GIANT, 24 * G)
-        pilot = (s.limit + 2) // 3
-        for i in range(3):
-            self.assertFalse(p.fits(t, [row(t)], 0))
-            p.stats(t).observe(str(i), t.base, 16 * G)
-        self.assertEqual(p.prices(t), (pilot,) * 2)
-        self.assertTrue(p.fits(t, [row(t)], 0))  # two pilots + margin = 120 GiB + 1 byte
-        self.assertFalse(p.fits(t, [row(t), row(t)], 0))
-        p.b0 += G
-        self.assertFalse(p.fits(t, [row(t)], 0))
-        self.train(p, t, 16 * G)
-        self.assertEqual(p.prices(peer), (pilot,) * 2)
-        self.assertFalse(p.fits(peer, [row(peer)], 0))
-        self.assertFalse(p._measured_screen_giant(full))
-        # Give ample budget so a mixed-wave failure can only come from the cap.
-        p.sample = sample(440)
-        for unmeasured in (peer, full):
-            self.assertFalse(p.fits(t, [row(t), row(unmeasured)], 0))
-            self.assertFalse(p.fits(unmeasured, [row(t), row(t)], 0))
-        p.stats(peer).danger(peer.base, 60 * G)
-        self.assertEqual(p.prices(t), (60 * G, 69 * G))  # sibling danger, not four votes
-        self.assertFalse(p._measured_screen_giant(peer))
+        p = Policy(sample(440), 32, GIANT, 32 * G)
+        self.assertTrue(p.fits(t, [row(t), row(peer)], 0))
+        self.assertFalse(p.fits(t, [row(t), row(full)], 0))
+        self.assertFalse(p.fits(full, [row(t), row(t)], 0))
+        for size in (t.size, 32 << 20, 10 << 20):
+            with self.subTest(size=size):
+                p.tail = 32 << 20
+                t, peer = self.giant(10, size=size), self.giant(11, "B", size=size)
+                p.stats(peer).danger(peer.base, 60 * G)
+                self.assertGreaterEqual(p.prices(t)[1], 69 * G)
+                active = self.giant(12, size=size)
+                if p.screen_partition(active):
+                    active.screen_quote = p.prices(active)
+                for n in range(32):
+                    p.stats(t).observe(str(n), t.base, 16 * G)
+                    if n >= (3 if size < p.tail else 0):
+                        self.assertLess(p.prices(t)[1], 60 * G)
+                        self.assertEqual(p.quote_wave([], 0)(t), p.candidate_charges(t, [], 0))
+                if active.screen_quote:
+                    self.assertGreaterEqual(p.charge_row(active, 0, 0, False)[0], 69 * G)
+                p.freeze(t, 1)
+                self.assertGreaterEqual(p.prices(t)[1], 69 * G)
 
     def test_shared_host_and_lost_verified_room_restore_pilot(self):
         for s in (sample(320, meter.ProcSample), sample()._replace(own=208 * G),
@@ -481,7 +480,7 @@ class MeasuredScreenGiantAdmission(unittest.TestCase):
         p, initial = ctrl.policy, ctrl.sample
         running = {}
         futures = []
-        widest = peak_used = 0
+        peak_used = cold_widest = 0
         with patch("time.monotonic", return_value=0) as clock:
             for i in range(20):
                 size = 210_000_000 - i * 3_970_000  # all in the 128..256 MiB band
@@ -504,23 +503,173 @@ class MeasuredScreenGiantAdmission(unittest.TestCase):
                 p.tick(ctrl.sample, ctrl._rows(), bool(ctrl.pending))
                 ctrl._dispatch(at)
                 launches = ctrl.legacy.pool.submit.call_args_list
-                if len(ctrl.published) >= TAIL_PROBE_ROWS:
-                    self.assertLessEqual(len(launches), 1)
+                self.assertLessEqual(len(launches), 1)
                 for call in launches:
                     run, w, a = call.args
                     running[w.task.ticket] = at, run, w, a
                 ctrl.legacy.pool.submit.reset_mock()
-                if len(ctrl.published) < 3:
-                    self.assertLessEqual(len(running), 1)
-                if len(running) > 2:
-                    self.assertGreaterEqual(len(ctrl.published), TAIL_PROBE_ROWS)
-                widest = max(widest, len(running))
+                if not ctrl.published:
+                    cold_widest = max(cold_widest, len(running))
                 if not running and not ctrl.pending:
                     break
         self.assertEqual(len(ctrl.published), 20)
         self.assertTrue(all(f.done() and f.exception() is None for f in futures))
-        self.assertEqual(widest, 3)
-        self.assertEqual(peak_used, (15 + 3 * 16) * G)
+        self.assertGreaterEqual(cold_widest, 3)
+        self.assertLessEqual(peak_used, initial.limit - p.reserve)
+        self.assertGreaterEqual(peak_used, (15 + 3 * 16) * G)
+
+
+class ColdScreenReplay(unittest.TestCase):
+    def controller(self, meter_type, capacity=32):
+        s = sample(160, meter_type)._replace(own=149 * G, bound=149 * G)
+        legacy = MagicMock(capacity=capacity, tail=14_500_000)
+        legacy.base.side_effect = MemoryGate.base
+        return Controller(legacy, Event(), "manual", (None, "", s.limit), s, 24 * G)
+
+    def submit(self, ctrl, key, size, query="q"):
+        ctrl.submit_task(size, 400_000, lambda: None, (), key,
+                         ("screen", "recipe", query, size.bit_length()))
+        return ctrl.pending[-1]
+
+    def test_160_gib_mixed_wave_before_any_completion(self):
+        for cls in (meter.FastSample, meter.JobProcSample):
+            with self.subTest(meter=cls.__name__), patch("time.monotonic", return_value=0) as clock:
+                ctrl = self.controller(cls)
+                p = ctrl.policy
+                rss = dict(large=16, medium=12, tail=10, a=6, b=7, c=9)
+                for key, size in (("large", 209_000_000), ("medium", 168_000_000), ("tail", 131_000_000)):
+                    t = self.submit(ctrl, key, size).task
+                    self.assertLessEqual(p.prices(t)[1], 25 * G)
+                ctrl._dispatch(0)
+                ctrl._dispatch(0)  # waking up again is not an RSS observation
+                self.assertEqual(len(ctrl.active), 1)
+                # Slowly ramp each long native worker; no completion or invented
+                # peak credit. The ordinary wave joins after all three are resident.
+                starts = {"large": 0}
+                for at in range(2, 606, 2):
+                    clock.return_value = at
+                    for a in ctrl.active.values():
+                        start = starts.setdefault(a.task.key, at - 2)
+                        a.rss = a.peak = min(180, at - start) * rss[a.task.key] * G // 180
+                        a.private = 3 * a.rss // 4
+                    used = 11 * G + sum(a.rss for a in ctrl.active.values())
+                    room = p.sample.limit - used
+                    ctrl.sample = p.sample._replace(at=at, own=room, bound=room)
+                    p.tick(ctrl.sample, ctrl._rows(), bool(ctrl.pending))
+                    if at == 400:
+                        self.assertEqual(used, 49 * G)
+                        for key, size in (("a", 10_000_000), ("b", 12_000_000), ("c", 14_000_000)):
+                            self.submit(ctrl, key, size)
+                    before = len(ctrl.active)
+                    ctrl._dispatch(at)
+                    if at < 400:
+                        self.assertLessEqual(len(ctrl.active) - before, 1)
+                self.assertEqual(len(ctrl.active), 6)
+                self.assertEqual((used, room), (71 * G, 89 * G))
+                self.assertFalse(ctrl.published)
+
+    def test_aged_empty_pool_waits_for_post_launch_sample_and_growth_debt(self):
+        with patch("time.monotonic", return_value=0) as clock:
+            ctrl = self.controller(meter.JobProcSample)
+            p = ctrl.policy
+            first = self.submit(ctrl, "first", 168_000_000)
+            aged = self.submit(ctrl, "aged", 131_000_000)
+            clock.return_value = 302
+            ctrl.sample = p.sample = p.sample._replace(at=301)
+            ctrl._dispatch(302)
+            self.assertIn(first.task.ticket, ctrl.active)
+            run, w, a = ctrl.legacy.pool.submit.call_args.args
+            run(w, a)
+            for stamp, debt in ((301.5, 0), (303, 40 * G), (304, 0)):
+                clock.return_value = max(302, stamp)
+                ctrl.sample = p.sample = p.sample._replace(at=stamp)
+                p.debt = debt
+                self.assertTrue(p.within_budget(*p.candidate_charges(aged.task, [], 0)))
+                ctrl._dispatch(clock.return_value)
+                self.assertEqual(aged.task.ticket in ctrl.active, stamp == 304)
+
+    def test_aged_screen_backfills_then_gets_first_fit_or_bounded_drain(self):
+        for drain in (False, True):
+            with self.subTest(drain=drain), patch("time.monotonic", return_value=0) as clock:
+                ctrl = self.controller(meter.JobProcSample, capacity=5)
+                p = ctrl.policy
+                g = self.submit(ctrl, "large", 209_000_000)
+                for key in ("a", "b"):
+                    w = self.submit(ctrl, key, 12_000_000)
+                    for i in range(32):
+                        p.stats(w.task).observe(str(i), w.task.base, 8 * G)
+                ctrl._dispatch(0)
+                aged = self.submit(ctrl, "old-tail", 131_000_000)
+                sibling = self.peer(aged.task)
+                p.stats(sibling).danger(sibling.base, 52 * G)
+                clock.return_value = 3302  # long natives still running, ~110 GiB free
+                for a in ctrl.active.values():
+                    a.rss = a.peak = a.private = (16 if a.task is g.task else 9) * G
+                ctrl.sample = p.sample._replace(at=3302, own=115 * G, bound=115 * G)
+                p.tick(ctrl.sample, ctrl._rows(), True)
+                self.assertTrue(p.fits(aged.task, [r for r in ctrl._rows() if r[0].size >= p.tail], 3302))
+                self.assertFalse(p.fits(aged.task, ctrl._rows(), 3302))
+                for i in range(10):
+                    self.submit(ctrl, f"small-{i}", 2_000_000, "other")
+                ctrl._dispatch(3302)
+                self.assertEqual(len(ctrl.active), 5)
+                if drain:
+                    # Repeatedly completing backfills cannot postpone the tail forever.
+                    for _ in range(5):
+                        for ticket, a in list(ctrl.active.items()):
+                            if a.task.key.startswith("small-"):
+                                del ctrl.active[ticket]
+                        ctrl._dispatch(3302)
+                    self.assertEqual((aged.aged_backfills, len(ctrl.active)), (5, 3))
+                del ctrl.active[g.task.ticket]
+                ctrl._dispatch(3302)
+                self.assertIn(aged.task.ticket, ctrl.active)
+
+    def test_shared_host_aged_screen_keeps_drain_priority(self):
+        with patch("time.monotonic", return_value=0) as clock:
+            ctrl = self.controller(meter.ProcSample)
+            p = ctrl.policy
+            p.width = 4  # an already warmed pool
+            for key in ("a", "b"):
+                w = self.submit(ctrl, key, 12_000_000)
+                for i in range(32):
+                    p.stats(w.task).observe(str(i), w.task.base, 30 * G)
+            ctrl._dispatch(0)
+            aged = self.submit(ctrl, "large", 209_000_000)
+            clock.return_value = 302
+            small = self.submit(ctrl, "small", 2_000_000)
+            ctrl.sample = p.sample = p.sample._replace(at=302)
+            self.assertTrue(p.fits(small.task, ctrl._rows(), 302))
+            self.assertFalse(p.fits(aged.task, ctrl._rows(), 302))
+            ctrl._dispatch(302)
+            self.assertEqual(len(ctrl.active), 2)
+            self.assertEqual(aged.aged_backfills, 0)
+
+    @staticmethod
+    def peer(t):
+        return Task("peer", ("screen", "recipe", "peer", t.size.bit_length()), t.size, t.base, -1)
+
+    def test_cold_heavy_spike_and_global_brakes(self):
+        for size in (15_000_000, 131_000_000, 209_000_000):
+            with self.subTest(size=size), patch("time.monotonic", return_value=0):
+                ctrl = self.controller(meter.JobProcSample)
+                p = ctrl.policy
+                t = self.submit(ctrl, "first", size).task
+                other = self.submit(ctrl, "second", size).task
+                ctrl._dispatch(0)
+                _, upper = t.screen_quote
+                self.assertLess(upper, p.sample.limit // 3)
+                spike = upper + 1
+                p.tick(p.sample._replace(at=2), [(t, G, spike, 0)], True)
+                self.assertTrue(p.stats(t).frozen)
+                self.assertEqual(p.width, 4)
+                self.assertGreaterEqual(p.prices(other)[0], max((p.sample.limit + 2) // 3, 2 * spike))
+                self.assertFalse(p.fits(other, [row(t)], 2))
+                for at, own in ((4, 56), (6, 32), (8, 32)):
+                    p.tick(p.sample._replace(at=at, own=own * G), [row(t)], True)
+                    self.assertTrue(p.braked)
+                    self.assertFalse(p.fits(self.peer(t), [], at))
+                self.assertTrue(p.alarm)
 
 
 class FastScan(unittest.TestCase):
@@ -899,6 +1048,11 @@ class MultiSchedulerScopeTests(unittest.TestCase):
                 {"SLURM_JOB_ID": "555", "SLURM_MEM_PER_NODE": str(256 * 1024)},
             ),
             (
+                "explicit-cap",
+                "0::/slurm/uid_1000/job_555/step_0",
+                {"SLURM_JOB_ID": "555", "GPM_JOB_MEMORY_LIMIT_BYTES": str(256 * G)},
+            ),
+            (
                 "lsf",
                 "1:memory:/lsf/cluster/job.777.1234.1",
                 {"LSB_JOBID": "777", "LSB_DJOB_MEMLIMIT": str(256 * 1024), "LSF_UNIT_FOR_LIMITS": "MB"},
@@ -917,12 +1071,18 @@ class MultiSchedulerScopeTests(unittest.TestCase):
         for label, cg, env in cases:
             with self.subTest(scheduler=label):
                 proc = self._make_proc(cg)
+                (proc / "meminfo").write_text(f"MemTotal: {512 * G // 1024} kB\n")
                 with patch.object(meter, "host_available", return_value=400 * G):
                     s = meter.fast_job_sample((None, "scheduler_unavailable", None), proc=proc, env=env)
                 self.assertIsInstance(s, meter.JobProcSample)
                 self.assertEqual(s.limit, 256 * G)
                 p = Policy(s, 32, GIANT, 32 * G)
                 self.assertEqual(p.width, 8)
+                for size in (GIANT, GIANT - 1):
+                    p.tail = GIANT // 2
+                    t = Task("cold", ("screen", "recipe", "q", size.bit_length()), size, 4 * G, 0)
+                    self.assertEqual(p.prices(t)[1], 16 * G)
+                    self.assertTrue(p.fits(t, [row(t)], s.at))
 
     def test_unscoped_shared_cgroup_stays_conservative_proc_sample(self):
         proc = self._make_proc("0::/user.slice/user-1000.slice")
@@ -932,6 +1092,11 @@ class MultiSchedulerScopeTests(unittest.TestCase):
         self.assertIs(type(s), meter.ProcSample)
         p = Policy(s, 32, GIANT, 32 * G)
         self.assertEqual(p.width, 2)
+        for size in (GIANT, GIANT - 1):
+            p.tail = GIANT // 2
+            t = Task("cold", ("screen", "recipe", "q", size.bit_length()), size, 4 * G, 0)
+            self.assertEqual(p.prices(t), ((s.limit + 2) // 3,) * 2)
+            self.assertFalse(p.fits(t, [row(t)], s.at))
 
     def test_rmtree_best_effort_survives_transient_enotempty(self):
         import errno

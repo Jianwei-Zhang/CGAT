@@ -26,7 +26,7 @@ def screen_spike(quote, rss, peak):
     if quote is None:
         return False
     p, h = quote
-    return peak > h or rss - p >= max(2 * G, p // 2)
+    return max(peak, rss) > h or rss - p >= max(2 * G, p // 2)
 
 
 @dataclass
@@ -69,7 +69,7 @@ class Task:
     after: float = float("-inf")
     heavy: bool = False
     generation: int = 0
-    screen_quote: tuple[int, int] | None = None  # measured GIANT quote at native admission
+    screen_quote: tuple[int, int] | None = None  # heavy screen quote at native admission
 
 
 class Policy:
@@ -85,7 +85,7 @@ class Policy:
         self.cohorts = OrderedDict()
         self.epoch = self.quiet = sample.at
         self.last_tail = float("-inf")
-        self.last_screen_sample = None
+        self.last_screen_launch = float("-inf")
         self.braked = self.alarm = False
         self.healthy = self.crossings = self.debt = 0
         self.alarm_quiet = None
@@ -110,13 +110,15 @@ class Policy:
         c = self.quote_stats(task)
         return not c.frozen and len(c.rows) >= TAIL_PROBE_ROWS
 
-    def _measured_screen_giant(self, task):
-        if task.size < GIANT or not task.cohort or task.cohort[0] != "screen" or not self._probe_room():
-            return False
-        # Only distinct native completions for this exact query digest and size
-        # band authorize concurrency. Sibling-query peaks can only raise prices.
-        c = self.quote_stats(task)
-        return not c.frozen and len(c.rows) >= TAIL_PROBE_ROWS
+    def screen_partition(self, t):
+        return t.cohort[0] == "screen" and t.size >= min(GIANT, self.tail)
+
+    def dynamic_screen(self, t):
+        return self.screen_partition(t) and not self.quote_stats(t).frozen and self._probe_room() > 0
+
+    def screen_wave_paused(self):
+        # Even a newly delivered reading may have started before the last launch.
+        return self.sample.at <= self.last_screen_launch or self.debt * 4 >= self._probe_room()
 
     def stats(self, task):
         # The percentile cutoff can bisect a size band. Ordinary completions
@@ -140,32 +142,44 @@ class Policy:
         # A compatible high is a floor, not a quantile vote for another query.
         known = max(c.high, ceil(c.ratio * b))
         band = task.cohort[:2] + task.cohort[3:]
-        if hasattr(self, "_priors"):
+        verified = self._probe_room()
+        screen = self.screen_partition(task)
+        if task.cohort[0] == "screen" and verified and not c.frozen and c.rows and (
+                screen or len(c.rows) >= PROBE_ROWS):
+            prior = known
+        elif hasattr(self, "_priors"):
             peak, ratio = self._priors.get(band, (0, 0))
             prior = max(peak, ceil(ratio * b))
         else:
             prior = max((max(peer.high, ceil(peer.ratio * b)) for (k, _), peer in self.cohorts.items()
                          if k[:2] + k[3:] == band), default=0)
+        if screen and (c.frozen or verified):
+            # Charge the whole upper to EVERY worker, including the cold wave.
+            # A live native high raises known immediately; only a local completion
+            # can replace the compatible sibling prior with query-local evidence.
+            cold = not c.rows
+            p = max((3 if cold else 2) * b, 2 * G, (3 * known + 1) // 2, prior)
+            h = max(p, 4 * b if cold or task.size >= GIANT else 0, 4 * G, 2 * known,
+                    (115 * prior + 99) // 100, task.high)
+            if c.frozen:
+                h = max(h, (L + 2) // 3, (5 * prior + 3) // 4,
+                        (4 if task.size >= GIANT else 8) * b)
+                return h, h
+            return p, h
         if task.size >= GIANT:
-            screen = task.cohort and task.cohort[0] == "screen"
-            pilot = max((L + 2) // 3, (4 if screen else 16) * b, (5 * prior + 3) // 4, task.high)
-            if screen and len(c.rows) >= TAIL_PROBE_ROWS and (c.frozen or self._probe_room()):
-                p = max(2 * b, (3 * known + 1) // 2, prior)
-                h = max(p, 2 * known, 4 * b, (115 * prior + 99) // 100, task.high)
-                if not c.frozen:
-                    return p, h
-                pilot = max(pilot, h)  # freezing must never lower the upper
+            pilot = max((L + 2) // 3, (4 if screen else 16) * b,
+                        (5 * prior + 3) // 4, task.high)
             return pilot, pilot
         if self._tail(task) and len(c.rows) >= TAIL_PROBE_ROWS:
             p = max(2 * b, (3 * known + 1) // 2, prior)
             h = max(p, 2 * known, 4 * G, (115 * prior + 99) // 100, task.high)
-            if c.frozen or not self._probe_room():
+            if c.frozen or not verified:
                 h = max(h, 8 * b, (L + 2) // 3)
                 if downgrade:
                     p = h
             return p, h
         warm = len(c.rows) >= 32
-        if not warm and task.size < self.tail and self._probe_room():
+        if not warm and task.size < self.tail and verified:
             # base is already max(512 MiB, 32 * target_bp + 4 * query_bp),
             # not the input file size. Keep the old 8*base upper for blind probes.
             if len(c.rows) < PROBE_ROWS:
@@ -275,9 +289,9 @@ class Policy:
             if t.size < GIANT and r - p >= max(2 * G, p // 2):
                 spikes[t.cohort] = spikes.get(t.cohort, 0) + 1
             # The launch quote survives mid-run repricing, loss of probe room,
-            # and peer peaks. A single measured GIANT surprise stops expansion.
+            # and peer peaks. One heavy screen surprise stops expansion.
             quote = t.screen_quote
-            if quote is None and self._measured_screen_giant(t):
+            if quote is None and self.dynamic_screen(t):
                 quote = (p, h)
             if screen_spike(quote, r, peak) or (peak > h and t.size < GIANT):
                 self.freeze(t, now)
@@ -322,16 +336,17 @@ class Policy:
         peers = [a for a, *_ in active]
         warm = len(cohort.rows) >= 32
         probe = False
+        dynamic = self.dynamic_screen(t)
+        if dynamic and self.screen_wave_paused():
+            return False
+        if self.screen_partition(t) and cohort.frozen and any(a.cohort == t.cohort for a in peers):
+            return False
         if t.size >= GIANT:
             giants = [a for a in peers if a.size >= GIANT]
-            measured = self._measured_screen_giant(t)
-            if measured and giants and self.last_screen_sample == s.at:
-                return False  # wait for a fresh meter sample before expanding again
-            if len(giants) >= 2 and not (measured and all(self._measured_screen_giant(a) for a in giants)):
-                return False
-            if len(cohort.rows) < 3 and any(a.cohort[2] == t.cohort[2] for a in giants):
-                return False
-        elif not self._measured_tail(t):
+            if not dynamic or not all(self.dynamic_screen(a) for a in giants):
+                if len(giants) >= 2 or (len(cohort.rows) < 3 and any(a.cohort[2] == t.cohort[2] for a in giants)):
+                    return False
+        elif not dynamic and not self._measured_tail(t):
             if not warm:
                 cold = [a for a in peers if a.size < GIANT and len(self.quote_stats(a).rows) < 32
                         and not self._measured_tail(a)]

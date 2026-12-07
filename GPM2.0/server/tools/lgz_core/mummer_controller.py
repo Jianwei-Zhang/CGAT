@@ -34,6 +34,7 @@ class Work:
     hinted_path: object = None
     bypassed_at: float | None = None
     bypasses: int = 0
+    aged_backfills: int = 0
 
 
 class ProbeService:
@@ -555,9 +556,9 @@ class Controller:
         a.io_budget, a.hinted_path = w.io_budget, w.hinted_path
         if not a.io_budget:
             a.admit_price, a.admit_upper = self.policy.prices(t)
-            if self.policy._measured_screen_giant(t):
+            if self.policy.screen_partition(t):
                 t.screen_quote = (a.admit_price, a.admit_upper)
-                self.policy.last_screen_sample = self.policy.sample.at
+                self.policy.last_screen_launch = now
             if t.size >= self.policy.tail:
                 self.policy.last_tail = now
         self.active[t.ticket] = a
@@ -599,6 +600,37 @@ class Controller:
             if time.monotonic() - scan >= .010:
                 break
         return chosen
+
+    def _aged_priority(self, ready, rows, io, clock, pinned_ticket):
+        """Return the priority and the oldest eligible screen waiter being bypassed."""
+        p = self.policy
+        waiting = quote = None
+        for w in self.pending:
+            t = w.task
+            if (w.io_budget or t.size < min(p.tail, GIANT) or clock - w.queued <= 300 or not ready(w)
+                    or (pinned_ticket is not None and t.size >= GIANT and t.ticket > pinned_ticket)):
+                continue
+            if not p.dynamic_screen(t):
+                # Preserve the conservative pilot's drain opportunity.
+                cutoff = GIANT if t.size >= GIANT else p.tail
+                if p.fits(t, [r for r in rows if r[0].size >= cutoff], clock):
+                    return w, waiting
+                continue
+            if p.screen_wave_paused():
+                continue
+            # Compare against the actual native AND reader load. Price the active
+            # prefix once for this scan; dispatch still rechecks the winner live.
+            if quote is None:
+                quote = p.quote_wave(rows, io)
+            if p.fits(t, rows, clock, quote=quote):
+                return w, waiting
+            if waiting is None and p.fits(t, [], clock):
+                # Allow one capacity-wave of actual backfills, not an unbounded
+                # stream of short workers crowding out a runnable solo partition.
+                if w.aged_backfills >= p.capacity:
+                    return w, None
+                waiting = w
+        return None, waiting
 
     def _dispatch(self, now, deadline=float("inf")):
         if self.stop.is_set() or self.loss or self.cancel.is_set() or now >= deadline:
@@ -646,11 +678,7 @@ class Controller:
                 fair = None  # keep the latch until its duplicate/retry has finished
             giants = [r for r in rows if r[0].size >= GIANT]
             pinned = fair and giants and not p.fits(fair.task, giants, clock)
-            aged = next((w for w in self.pending if not w.io_budget and ready(w)
-                         and w.task.size >= min(p.tail, GIANT) and clock - w.queued > 300
-                         and not (pinned and w.task.size >= GIANT and w.task.ticket > fair.task.ticket)
-                         and p.fits(w.task, [r for r in rows if r[0].size >=
-                                             (GIANT if w.task.size >= GIANT else p.tail)], clock)), None)
+            aged, waiting = self._aged_priority(ready, rows, io, clock, fair.task.ticket if pinned else None)
             priority = heavy or aged or (fair if not pinned else None)
             if priority and priority.io_budget:
                 if readers >= 2 or not p.fits_io(priority.io_budget + io, rows, clock):
@@ -667,7 +695,8 @@ class Controller:
                 if reader:
                     if not p.fits_io(reader.io_budget + io, rows, now + time.monotonic() - started):
                         return
-                    self._start(reader, clock)
+                    if self._start(reader, clock) and waiting:
+                        waiting.aged_backfills += 1
                     continue
                 candidates = self.pending
             if len(rows) >= p.width or ((p.braked or p.alarm) and self.active):
@@ -696,7 +725,10 @@ class Controller:
                                and ready(w) and not (pinned and w.task.size >= GIANT) and fits(w)), None)
             if chosen is None:
                 if not self.active:
-                    overdue = next((w for w in self.pending if ready(w) and clock - max(w.queued,w.task.after)>300), None)
+                    # A fast native can finish inside its launch sample. Waiting
+                    # one meter tick is not evidence that the task cannot fit solo.
+                    overdue = next((w for w in self.pending if ready(w) and clock - max(w.queued, w.task.after) > 300
+                                    and not (p.dynamic_screen(w.task) and p.screen_wave_paused())), None)
                     if overdue:
                         raise RuntimeError(f"MUMmer no fit: key={overdue.task.key} limit={self.sample.limit} headroom={self.sample.bound}")
                 return
@@ -708,7 +740,10 @@ class Controller:
                 # tail/GIANT. Tickets, wait times and the per-price FIFOs do not move.
                 first, picked = self.pending.index(slot), self.pending.index(chosen)
                 self.pending[first], self.pending[picked] = chosen, slot
-            if self._start(chosen, clock) and ordinary(chosen):
+            launched = self._start(chosen, clock)
+            if launched and waiting and waiting is not chosen:
+                waiting.aged_backfills += 1
+            if launched and ordinary(chosen):
                 # Snapshot readiness at the actual admission, including non-fitting older
                 # work. Charge every bypass, in bounded slices, before another packing pass.
                 older = [w for w in self.pending if w.task.ticket < chosen.task.ticket and ready(w) and ordinary(w)]
