@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import uuid
@@ -104,7 +105,18 @@ def _ensure_contained_regular_dir(root: Path, directory: Path) -> None:
             to_create.append(cursor)
 
     for new_dir in to_create:
-        new_dir.mkdir(mode=0o700, exist_ok=False)
+        try:
+            new_dir.mkdir(mode=0o700, exist_ok=False)
+        except FileExistsError:
+            pass
+        try:
+            info = new_dir.lstat()
+        except OSError as exc:
+            raise AlignmentCacheError(f"workspace directory unreadable after creation: {new_dir}: {exc}") from exc
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise AlignmentCacheError(f"refusing symlinked or non-directory component inside workspace: {new_dir}")
+        if not new_dir.resolve().is_relative_to(root_resolved):
+            raise AlignmentCacheError(f"directory component escapes workspace root: {new_dir}")
         sync_directories(new_dir.parent)
 
 
@@ -124,7 +136,16 @@ def _write_exact_durable_bytes(dest: Path, payload: bytes, *, contained_root: Pa
         if cursor.is_symlink() or not cursor.is_dir():
             raise AlignmentCacheError(f"durable receipt parent is not a regular directory: {cursor}")
         for new_dir in reversed(missing):
-            new_dir.mkdir(mode=0o700, exist_ok=False)
+            try:
+                new_dir.mkdir(mode=0o700, exist_ok=False)
+            except FileExistsError:
+                pass
+            try:
+                info = new_dir.lstat()
+            except OSError as exc:
+                raise AlignmentCacheError(f"durable receipt directory unreadable: {new_dir}: {exc}") from exc
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                raise AlignmentCacheError(f"durable receipt directory is symlinked or not a directory: {new_dir}")
             sync_directories(new_dir.parent)
 
     if dest.is_symlink():

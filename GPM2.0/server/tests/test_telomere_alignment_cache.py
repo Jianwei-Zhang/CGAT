@@ -37,10 +37,12 @@ from telomere_fixture import Case, RULES
 from telomere_path import Genome
 from telomere_recipes import (
     _cleanup_consumer_partials,
+    _persist_durable_producer_receipt,
     _run_consumer_pipeline,
     execute as execute_tel_recipe,
     verify_committed_bam_pair,
 )
+from workspace_layout import initialize_workspace
 
 
 def _make_dna(seed: int, length: int) -> str:
@@ -588,13 +590,13 @@ class TestTelomereAlignmentCache(Case):
     def test_finding5_strict_quota_first_entry_concurrent_keys_enospc_edquot_and_post_rename_sync(self):
         job, ref, fai, bed = self._prepare_job("f5_job")
 
-        # Measure actual entry size (SAM + receipt + pin) first.
+        # Measure actual entry size (SAM + receipt + .durable + pin) first.
         probe_cache = TelomereAlignmentCache(self.dir / "f5_probe")
         probe = self._call_cache(probe_cache, job, ref, fai, bed)
         sam_size = probe.sam_path.stat().st_size
-        receipt_size = probe.producer_receipt_path.stat().st_size
+        entry_dir_size = sum(p.stat().st_size for p in probe.sam_path.parent.iterdir() if p.is_file())
         pin_size = (self.dir / "f5_probe" / ".pins" / f"{probe.key}.json").stat().st_size
-        full_entry_size = sam_size + receipt_size + pin_size
+        full_entry_size = entry_dir_size + pin_size
 
         # 1. First-entry oversize: max_cache_bytes=1 MUST reject the very first entry and leave nothing published!
         cap1_root = self.dir / "f5_cap1"
@@ -713,7 +715,7 @@ class TestTelomereAlignmentCache(Case):
 
         # Next caller with a brand-new TelomereAlignmentCache instance MUST fail closed!
         next_cache = TelomereAlignmentCache(sync_root)
-        with self.assertRaisesRegex(AlignmentCacheError, "durability pin"):
+        with self.assertRaisesRegex(AlignmentCacheError, "durability|provenance pin"):
             self._call_cache(next_cache, job, ref, fai, bed)
 
     def test_finding6_malformed_newline_terminated_sam_rejected_and_genuine_no_hit_accepted(self):
@@ -1560,8 +1562,7 @@ class TestTelomereAlignmentCache(Case):
         probe_cache = TelomereAlignmentCache(self.dir / "item4_probe")
         probe = self._call_cache(probe_cache, job, ref, fai, bed)
         entry_total = (
-            probe.sam_path.stat().st_size
-            + probe.producer_receipt_path.stat().st_size
+            sum(p.stat().st_size for p in probe.sam_path.parent.iterdir() if p.is_file())
             + (self.dir / "item4_probe" / ".pins" / f"{probe.key}.json").stat().st_size
         )
         tight_spool_cap = entry_total + 128
@@ -1769,6 +1770,145 @@ class TestTelomereAlignmentCache(Case):
 
         # ZERO files or temporary files may have been written into outside_dir!
         self.assertEqual(list(outside_dir.iterdir()), [])
+
+    def test_r3_finding1_live_spool_reservations_across_streams_producers_and_stale_cleanup(self):
+        job, ref, fai, bed = self._prepare_job("r3_f1_job")
+
+        # Measure exact committed bytes for one entry and its uncompressed spool bytes.
+        probe_root = self.dir / "r3_f1_probe"
+        probe = self._call_cache(TelomereAlignmentCache(probe_root), job, ref, fai, bed)
+        committed_one = (
+            sum(p.stat().st_size for p in probe.sam_path.parent.iterdir() if p.is_file())
+            + (probe_root / ".pins" / f"{probe.key}.json").stat().st_size
+        )
+        spool_bytes = probe.uncompressed_bytes
+
+        # (a) Two concurrent open streams across fresh cache instances exceeding max_cache_bytes:
+        #     cap fits committed_one + EXACTLY ONE live spool!
+        cap_one_spool = committed_one + spool_bytes
+        root_a = self.dir / "r3_f1_streams"
+        c1 = TelomereAlignmentCache(root_a, max_cache_bytes=cap_one_spool)
+        r1 = self._call_cache(c1, job, ref, fai, bed)
+        c2 = TelomereAlignmentCache(root_a, max_cache_bytes=cap_one_spool)
+        r2 = self._call_cache(c2, job, ref, fai, bed)
+        self.assertTrue(r2.reused)
+
+        s1 = r1.open_stream()
+        try:
+            # While s1 is live, a second stream via a fresh instance MUST be rejected!
+            with self.assertRaises(CacheQuotaError):
+                r2.open_stream()
+            data1 = s1.read()
+        finally:
+            s1.close()
+
+        # Once s1 closes and releases its reservation, r2.open_stream() MUST succeed!
+        with r2.open_stream() as s2:
+            self.assertEqual(s2.read(), data1)
+
+        # (b) One open stream + concurrent second-key producer exceeding max_cache_bytes:
+        #     cap fits (entry1 + spool1) AND fits (entry1 + entry2), but NOT (entry1 + spool1 + entry2)!
+        cap_two_entries = committed_one + spool_bytes + 512
+        self.assertGreaterEqual(cap_two_entries, committed_one * 2 + 256)
+        self.assertGreater(committed_one * 2 + spool_bytes, cap_two_entries)
+        root_b = self.dir / "r3_f1_producer"
+        cb1 = TelomereAlignmentCache(root_b, max_cache_bytes=cap_two_entries)
+        rb1 = self._call_cache(cb1, job, ref, fai, bed, threads=1)
+        sb1 = rb1.open_stream()
+        try:
+            cb2 = TelomereAlignmentCache(root_b, max_cache_bytes=cap_two_entries)
+            with self.assertRaises(CacheQuotaError):
+                self._call_cache(cb2, job, ref, fai, bed, threads=2)
+        finally:
+            sb1.close()
+
+        # After closing sb1, producing the second key MUST succeed!
+        rb2 = self._call_cache(TelomereAlignmentCache(root_b, max_cache_bytes=cap_two_entries), job, ref, fai, bed, threads=2)
+        self.assertFalse(rb2.reused)
+
+        # (c) Stale unlocked reservation file from a dead process is reclaimed cleanly!
+        stale_res = root_a / ".reservations" / "999999-stale.json"
+        stale_res.parent.mkdir(parents=True, exist_ok=True)
+        stale_res.write_text(json.dumps({"pid": 999999, "reserved_bytes": 999_999_999}) + "\n", encoding="utf-8")
+        with r1.open_stream() as s_reclaimed:
+            self.assertEqual(s_reclaimed.read(), data1)
+        self.assertFalse(stale_res.exists())
+
+    def test_r3_finding2_eviction_and_refill_durability_fence_with_surviving_pin(self):
+        job, ref, fai, bed = self._prepare_job("r3_f2_job")
+        root = self.dir / "r3_f2_evict_refill"
+        c1 = TelomereAlignmentCache(root)
+
+        # 1. Initial fill succeeds -> entry_dir + .durable + .pins/<key>.json exist.
+        first = self._call_cache(c1, job, ref, fai, bed)
+        self.assertFalse(first.reused)
+        entry_dir = root / first.key
+        pin_file = root / ".pins" / f"{first.key}.json"
+        self.assertTrue((entry_dir / ".durable").is_file())
+        self.assertTrue(pin_file.is_file())
+
+        # 2. Evict ONLY entry_dir, leaving historical .pins/<key>.json intact!
+        for p in entry_dir.iterdir():
+            p.chmod(0o600)
+        shutil.rmtree(entry_dir)
+        self.assertFalse(entry_dir.exists())
+        self.assertTrue(pin_file.is_file())
+
+        # 3. Refill with injected post-rename sync_directories(root) failure!
+        orig_sync = __import__("telomere_alignment_cache").sync_directories
+
+        def fail_refill_root_sync(*paths):
+            if entry_dir.exists():
+                raise OSError(errno.EIO, "fsync failed after refill rename")
+            return orig_sync(*paths)
+
+        with patch("telomere_alignment_cache.sync_directories", side_effect=fail_refill_root_sync):
+            with self.assertRaises(AlignmentCacheError) as ctx:
+                self._call_cache(TelomereAlignmentCache(root), job, ref, fai, bed)
+            self.assertNotIsInstance(ctx.exception, CacheQuotaError)
+
+        # entry_dir became visible, pin_file is STILL preserved, but .durable was NOT written!
+        self.assertTrue(entry_dir.is_dir())
+        self.assertTrue(pin_file.is_file())
+        self.assertFalse((entry_dir / ".durable").exists())
+
+        # 4. Fresh TelomereAlignmentCache instance MUST fail closed (NOT return reused=True)!
+        with self.assertRaisesRegex(AlignmentCacheError, "durability marker"):
+            self._call_cache(TelomereAlignmentCache(root), job, ref, fai, bed)
+
+    def test_r3_finding3_concurrent_first_use_durable_receipt_persistence(self):
+        job, ref, fai, bed = self._prepare_job("r3_f3_job")
+        ext_cache = TelomereAlignmentCache(self.dir / "r3_f3_ext_cache")
+        cached = self._call_cache(ext_cache, job, ref, fai, bed)
+
+        fresh_layout = initialize_workspace(self.dir / "r3_f3_fresh_ws", job_outputs=True, project_delivery=True)
+        # Ensure .runtime/telomere/producer_receipts does NOT exist yet before the 8-way race!
+        self.assertFalse(fresh_layout.path(".runtime/telomere/producer_receipts").exists())
+
+        ext_jobs = []
+        for i in range(8):
+            d = self.dir / f"r3_f3_ext_attempt_{i}"
+            d.mkdir()
+            ext_jobs.append(d)
+
+        barrier = threading.Barrier(len(ext_jobs))
+
+        def persist_worker(attempt_dir: Path) -> str:
+            barrier.wait()
+            return _persist_durable_producer_receipt(fresh_layout, attempt_dir, "hifi", cached)
+
+        with ThreadPoolExecutor(max_workers=len(ext_jobs)) as pool:
+            futures = [pool.submit(persist_worker, d) for d in ext_jobs]
+            relpaths = [f.result() for f in futures]
+
+        self.assertEqual(len(relpaths), 8)
+        self.assertEqual(len(set(relpaths)), 1)
+        rel = relpaths[0]
+        self.assertTrue(rel.startswith(".runtime/telomere/producer_receipts/"))
+        self.assertFalse(rel.startswith("/"))
+        self.assertNotIn("..", Path(rel).parts)
+        validated = validate_producer_receipt(fresh_layout.path(rel), cached.producer_receipt_sha256)
+        self.assertEqual(validated["key"], cached.key)
 
 
 if __name__ == "__main__":
