@@ -2,10 +2,17 @@
 
 The original shell loops, candidate selection and integration still execute.
 Only sealed command streams are replayed; native done tags are never restored.
+CGAT_TGS_PARALLEL_PARTS is off by default (1 = serial; auto = two workers).
+Only the SHA-qualified asm20 / -f 0.005 PAF recipe is split; notably not
+ava-ont, SAM, split-prefix, compressed/FASTQ targets or prebuilt indexes.
+Large runs need the resource broker; standalone trials are capped at 64 MiB.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import errno
 import os
+import tempfile
 import hashlib
 from pathlib import Path
 import re
@@ -114,6 +121,280 @@ def stream_file(kind, name):
     return "stderr.log" if name == "stderr" else "stdout.paf" if kind == "minimap2" else "stdout.fasta"
 
 
+# Qualified with the raw-PAF fixtures in test_refinement_tgs_parallel.py.
+# Do not infer qualification from a version string (including on other architectures).
+MM_VERSION = "2.31-r1302"
+MM_SHA = "b6c81294dc0b68b2f54f8e2f6f3ad6be71a40bccc47a6e244ecebc73bae9501d"
+MANIFEST = "parallel.json"
+CHUNK = 1024 * 1024
+INDEX_MINI_BATCH = 50_000_000
+
+
+class SerialOnly(Exception):
+    """Private parallel trial was not admitted; no native stream has been published."""
+
+
+def index_limit(argv):
+    """Only the qualified asm20 PAF recipe, with one plain target and one query."""
+    if len(argv) != 10 or any(not p or p.startswith("-") or "\n" in p or "\r" in p for p in argv[-2:]):
+        return None
+    flags = dict(zip(argv[:-2:2], argv[1:-2:2]))
+    if (flags.keys() != {"-x", "-f", "-I", "-t"} or flags["-x"] != "asm20"
+            or flags["-f"] != "0.005" or not re.fullmatch(r"[1-9][0-9]{0,3}", flags["-t"])):
+        return None
+    m = re.fullmatch(r"([1-9][0-9]{0,9})([kKmMgG]?)", flags["-I"])
+    if m:
+        n = int(m[1]) * {"": 1, "k": 1000, "m": 10**6, "g": 10**9}[m[2].lower()]
+        if n <= 2_000_000_000:
+            return n
+    return None
+
+
+def fasta_parts(path, limit, expected):
+    """Index raw byte spans, not rewritten records. v2.31 index.c + bseq.c:
+    finish mini-batch at >=, then (only there) finish index at strictly >.
+    Reject FASTQ/gzip/MMI, unusual text and oversized headers rather than guess.
+    """
+    parts, total_hash, part_hash = [], hashlib.sha256(), hashlib.sha256()
+    start = offset = bases = records = mini = record_len = 0
+    cap = min(limit, INDEX_MINI_BATCH)
+    at_line_start = True
+    with path.open("rb") as src:
+        while True:
+            line = src.readline(CHUNK)
+            if not line or (at_line_start and line.startswith(b">")):
+                if records:
+                    if not 0 < record_len < 2**31:
+                        raise SerialOnly
+                    mini += record_len
+                    bases += record_len
+                    if mini >= cap or not line:
+                        mini = 0
+                        if bases > limit or not line:
+                            parts.append(dict(offset=start, bytes=offset-start, bases=bases, records=records,
+                                              target_sha256=part_hash.hexdigest()))
+                            start, bases, records, part_hash = offset, 0, 0, hashlib.sha256()
+                if not line:
+                    break
+                if not line.endswith(b"\n") or not re.fullmatch(rb">[!-~][ -~]*\r?\n", line):
+                    raise SerialOnly
+                records += 1
+                record_len = 0
+            else:
+                seq = line.removesuffix(b"\n").removesuffix(b"\r")
+                if not records or ((seq or at_line_start) and not re.fullmatch(rb"[ACGTRYSWKMBDHVNacgtryswkmbdhvn]+", seq)):
+                    raise SerialOnly
+                record_len += len(seq)
+            at_line_start = line.endswith(b"\n")
+            if line.endswith(b"\r"):
+                raise SerialOnly
+            part_hash.update(line)
+            total_hash.update(line)
+            offset += len(line)
+    if expected != {"sha256": total_hash.hexdigest(), "bytes": offset}:
+        raise PathError("TGS parallel input differs from its sealed snapshot")
+    return parts
+
+
+def transfer(src, dst, size):
+    h = hashlib.sha256()
+    while size:
+        block = src.read(min(CHUNK, size))
+        if not block:
+            raise PathError("TGS truncated parallel stream")
+        if dst is not None:
+            dst.write(block)
+        h.update(block)
+        size -= len(block)
+    return h.hexdigest()
+
+
+def part_command(logical, target, threads, cutoff):
+    cmd = list(logical)
+    cmd[-2] = str(target)
+    cmd[cmd.index("-t") + 1] = str(threads)
+    # main.c: integer -f N sets mid_occ=(int)(N+.499); a comma would
+    # also set max_occ. asm20 leaves max_occ=0 and q_occ_frac=.01.
+    # options.c only computes/clamps (50..500) when mid_occ <= 0.
+    if cutoff is not None:
+        cmd[cmd.index("-f") + 1] = str(cutoff)
+    return cmd
+
+
+def native_cutoff(log, part, cmd):
+    raw = log.read_bytes()
+    def values(pattern):
+        return [int(n) for n in re.findall(pattern, raw, re.M)]
+    occ = values(rb"^\[M::mm_mapopt_update::[^\]\n]+\] mid_occ = (\d+)$")
+    if (len(occ) != 1 or not 50 <= occ[0] <= 500
+            or values(rb"^\[M::mm_idx_stat\] kmer size: 19; skip: 10; is_hpc: 0; #seq: (\d+)$") != [part["records"]]
+            or values(rb"^\[M::mm_idx_stat::[^\]\n]+\] [^\n]*; total length: (\d+)$") != [part["bases"]]
+            or raw.splitlines().count(b"[M::main] CMD: " + b" ".join(map(os.fsencode, cmd))) != 1
+            or b"[M::main] Version: 2.31-r1302\n" not in raw):
+        raise SerialOnly
+    return occ[0]
+
+
+def broker_runner():
+    if "CGAT_RESOURCE_BROKER" not in os.environ:
+        return None
+    try:
+        from resource_broker import BrokerClient, BrokerUnavailableError
+    except ImportError as exc:
+        raise SerialOnly from exc
+    try:
+        client = BrokerClient.from_env()
+        if client is None or not os.environ.get("CGAT_RESOURCE_SCOPE"):
+            raise SerialOnly
+    except BrokerUnavailableError as exc:
+        raise SerialOnly from exc
+
+    def run(cmd, req, out, err):
+        try:
+            rc, grant = client.run_supervised(cmd, req_dict=req, stdout=out, stderr=err)
+        except BrokerUnavailableError as exc:
+            raise SerialOnly from exc
+        if grant["cpu"] != req["desired_cpu"]:
+            raise SerialOnly
+        return rc
+    return run
+
+
+def run_parts(real, argv, binding, scratch, merged, workers, limit, runner):
+    logical = [str(real), *argv]
+    inputs = binding["inputs"]
+    target, query = map(Path, argv[-2:])
+    parts = fasta_parts(target, limit, inputs["0"])
+    if len(parts) < 2 or not fasta_parts(query, 2**63, inputs["1"]):
+        raise SerialOnly
+    workers = min(workers, len(parts)-1)  # first part must finish before the tail
+    cpus = int(option(argv, "-t"))
+    if runner is None:
+        cpus = min(cpus, len(os.sched_getaffinity(0)))
+    threads = max(1, min(4, cpus // workers))
+    qbytes = inputs["1"]["bytes"]
+    # Disk estimates (not a quota guarantee): active FASTAs and PAFs,
+    # merge and potential cross-device archive copy. Recheck actual PAF sizes.
+    scratch_each = max(p["bytes"] for p in parts) + max(CHUNK, 4*qbytes)
+    reserve = workers*scratch_each + 2*max(CHUNK, 4*qbytes)
+    if min(shutil.disk_usage(p).free for p in (scratch, merged.parent)) < reserve:
+        raise SerialOnly
+
+    def run(i, cutoff):
+        part = parts[i]
+        shard = scratch / f"part-{i}.fa"
+        paf, log = scratch / f"part-{i}.paf", scratch / f"part-{i}.log"
+        with target.open("rb") as src, shard.open("xb") as dst:
+            src.seek(part["offset"])
+            if transfer(src, dst, part["bytes"]) != part["target_sha256"]:
+                raise PathError("TGS target changed during sharding")
+        cmd = part_command(logical, shard, threads, cutoff)
+        with paf.open("xb") as out, log.open("xb") as err:
+            if runner is None:
+                rc = subprocess.run(cmd, stdout=out, stderr=err).returncode
+            else:
+                req = dict(attempt=scratch.name + f":{i}", stage="tgs.minimap2.part", min_cpu=threads,
+                           desired_cpu=threads, peak_bytes=(2 << 30) + 24*part["bases"] + 12*qbytes,
+                           scratch_bytes=scratch_each, io_class="cpu_mem", retry_class="non_evictable")
+                rc = runner(cmd, req, out, err)
+            os.fsync(err.fileno())
+        if rc:
+            # Keep the failing native diagnostic with the unsealed attempt,
+            # never publish or silently rerun a killed/failed native worker.
+            failure_log = scratch.parent/f"failed-part-{i}.log"
+            log.rename(failure_log)
+            raise PathError(f"TGS minimap2 part {i} failed (exit {rc}); see {failure_log}")
+        occ = native_cutoff(log, part, cmd)
+        if cutoff is not None and cutoff != occ:
+            raise SerialOnly
+        shard.unlink()
+        return dict(part, ordinal=i, argv=cmd, mid_occ=occ, returncode=rc, stderr_sha256=digest(log),
+                    paf_bytes=paf.stat().st_size, paf_sha256=digest(paf))
+
+    first = run(0, None)
+    rows = []
+    with merged.open("wb") as out, ThreadPoolExecutor(max_workers=workers) as pool:
+        # Bound both queued work and disk-backed results. Even an unusually
+        # slow early part cannot leave N completed PAFs waiting for merge.
+        pending = {}
+        for i in range(len(parts)):
+            row = first if i == 0 else pending.pop(i).result()
+            if min(shutil.disk_usage(p).free for p in (scratch, merged.parent)) < out.tell() + 2*row["paf_bytes"]:
+                raise SerialOnly
+            paf = scratch / f"part-{i}.paf"
+            with paf.open("rb") as src:
+                if transfer(src, out, row["paf_bytes"]) != row["paf_sha256"] or src.read(1):
+                    raise PathError("TGS parallel PAF changed during merge")
+            paf.unlink()
+            rows.append(row)
+            for j in range(i+1, min(len(parts), i+1+workers)):
+                if j not in pending:
+                    pending[j] = pool.submit(run, j, first["mid_occ"])
+        out.flush()
+        os.fsync(out.fileno())
+    return dict(schema="cgat.tgs.parallel-parts", schema_version=2, binding_sha256=fingerprint(binding),
+                logical_argv=logical, version=MM_VERSION, binary_sha256=MM_SHA, mid_occ=first["mid_occ"],
+                parts=rows, stdout_sha256=digest(merged))
+
+
+def parallel_command(real, argv, binding, directory, output, check_inputs):
+    mode = os.environ.get("CGAT_TGS_PARALLEL_PARTS", "")
+    unit = binding["unit"]
+    if (unit["program"] != "minimap2" or unit["stdout"] not in {"tgs.fill.paf", "tgs.sub.paf"}
+            or unit["binary_sha256"] != MM_SHA or not (mode == "auto" or re.fullmatch(r"[1-9][0-9]{0,2}", mode))):
+        return None
+    limit = index_limit(argv)
+    if limit is None or binding["inputs"]["0"]["bytes"] <= limit:
+        return None
+    workers = min(8, int(option(argv, "-t")), 2 if mode == "auto" else int(mode))
+    if workers < 2:
+        return None
+    if "CGAT_RESOURCE_BROKER" not in os.environ:
+        # Without a shared memory ledger, admit bounded standalone trials only.
+        if sum(f["bytes"] for f in binding["inputs"].values()) > 64 << 20:
+            return None
+        workers = min(workers, 2, len(os.sched_getaffinity(0)))
+        if workers < 2:
+            return None
+    version = subprocess.run([real, "--version"], capture_output=True)
+    if version.returncode or version.stdout.strip() != MM_VERSION.encode():
+        return None
+    with tempfile.TemporaryDirectory(prefix="parts-", dir=directory) as d, \
+            tempfile.NamedTemporaryFile(prefix=".tgs-merge-", dir=output.parent, delete=False) as tmp:
+        scratch, merged = Path(d), Path(tmp.name)
+        try:
+            try:
+                manifest = run_parts(real, argv, binding, scratch, merged, workers, limit, broker_runner())
+                try:
+                    stream_result("minimap2", merged)
+                except (PathError, UnicodeError) as exc:
+                    raise SerialOnly from exc
+            except (SerialOnly, OSError) as exc:
+                if isinstance(exc, OSError) and exc.errno not in (errno.ENOSPC, errno.EDQUOT):
+                    raise
+                check_inputs()
+                for i, path in enumerate(argv[-2:]):
+                    if file_fact(Path(path))[0] != binding["inputs"][str(i)]:
+                        raise PathError("TGS serial fallback input differs from sealed snapshot") from exc
+                return None
+            check_inputs()
+            for row in manifest["parts"]:
+                log = f"part-{row['ordinal']}.log"
+                (scratch/log).rename(directory/log)
+            seal(directory/MANIFEST, manifest)
+            # Native stdout was opened by the pinned shell. Publish by rename on
+            # its filesystem and rebind fd 1 so subsequent fsync sees that inode.
+            os.fchmod(tmp.fileno(), stat.S_IMODE(os.fstat(1).st_mode))
+            os.replace(merged, output)
+            tmp.seek(0, os.SEEK_END)
+            os.dup2(tmp.fileno(), 1)
+            sync_directories(output.parent)
+            os.write(2, b"CGAT parallel minimap2: native stderr is sealed in per-part logs (parallel.json).\n")
+            return manifest
+        finally:
+            merged.unlink(missing_ok=True)
+
+
 def process_identity(pid):
     fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")",1)[1].split()
     if fields[0] == "Z":
@@ -170,19 +451,29 @@ class TgsUnits:
         return path,fact,identity
 
     def find(self, key, binding):
-        for receipt in sorted(self.jobs.parent.glob("*/native_units/"+key+"/"+RECEIPT)):
+        for bundle in sorted(self.jobs.parent.glob("*/native_units/"+key)):
+            receipt = bundle/RECEIPT
+            value = {}
             try:
                 owner = receipt.parents[2].name
                 if owner == self.run_id or not re.fullmatch(r"[0-9a-f]{32}",owner):
                     continue
                 value = checked_json(self.root,receipt)
-                if (value.get("schema") != SCHEMA or value.get("schema_version") != 1 or value.get("status") != "completed"
+                if (value.get("schema") != SCHEMA or value.get("schema_version") not in (1, 2) or value.get("status") != "completed"
                         or value.get("tool") != "tgsgapcloser" or value.get("run_id") != owner or value.get("key") != key
-                        or value.get("binding") != binding or value.get("origin") is not None or value.get("execution",{}).get("computed") is not True):
+                        or value.get("binding") != binding):
+                    if value.get("schema_version") == 2 or (bundle/MANIFEST).exists():
+                        raise PathError("TGS parallel producer identity changed")
+                    continue
+                if value.get("origin") is not None or value.get("execution",{}).get("computed") is not True:
                     continue
                 validate_bundle(self.root,receipt,value)
                 return receipt,value
             except (OSError,ValueError,KeyError,TypeError,AttributeError):
+                # v1 optional cache-miss policy is unchanged. A damaged parallel
+                # producer is not permission to regenerate under the same key.
+                if value.get("schema_version") == 2 or (receipt.parent/MANIFEST).exists() or any(receipt.parent.glob("part-*.log")):
+                    raise PathError("TGS sealed parallel producer failed verification")
                 continue
         return None
 
@@ -211,10 +502,11 @@ class TgsUnits:
         count = 2 if kind == "minimap2" else 3
         if len(argv) < count:
             raise PathError("TGS command lacks its native input files")
-        facts,identities = {},{}
+        facts,identities,aliases = {},{},{}
         for number,value in enumerate(argv[-count:]):
             path,fact,identity = self.input_fact(value)
             facts[str(number)],identities[path] = fact,identity
+            aliases[Path(value)] = path
         program_fact,program_identity = file_fact(real)
         identities[real] = program_identity
         normalized = []
@@ -230,13 +522,30 @@ class TgsUnits:
         temporary = self.directory/("incomplete-"+key+"-"+uuid.uuid4().hex); temporary.mkdir()
         seal(temporary/"attempt.json",{"binding":binding,"event":"native_command_started"})
         cached,origin,started = self.find(key,binding),None,time.monotonic()
+        def check_inputs():
+            self.live_owner()
+            if (any(stat_key(path) != identity for path,identity in identities.items())
+                    or any(alias.resolve() != path for alias, path in aliases.items())):
+                raise PathError("TGS native command consumed a changing input")
+
+        extras = {}
         if cached is None:
-            process = subprocess.run([str(real),*argv])
-            if process.returncode:
+            plan = parallel_command(real, argv, binding, temporary, streams["stdout"], check_inputs)
+            if plan is not None:
+                extras = {MANIFEST: digest(temporary/MANIFEST), **{
+                    f"part-{r['ordinal']}.log": r["stderr_sha256"] for r in plan["parts"]}}
+            else:
+                process = subprocess.run([str(real),*argv])
+            if plan is None and process.returncode:
                 seal(temporary/"failure.json",{"returncode":process.returncode,"command":[str(real),*argv]})
                 return process.returncode
         else:
             receipt,producer = cached
+            if producer["schema_version"] == 2:
+                for name, sha in producer["artifacts"].items():
+                    if name not in ("stdout.paf", "stderr.log"):
+                        shutil.copyfile(receipt.parent/name, temporary/name)
+                        extras[name] = sha
             shutil.copyfile(receipt,temporary/"producer.json")
             if checked_json(self.root,temporary/"producer.json") != producer:
                 raise PathError("TGS unit producer changed while restoring")
@@ -245,11 +554,9 @@ class TgsUnits:
                     shutil.copyfileobj(source,destination)
             origin = {"run_id":producer["run_id"],"receipt":receipt.relative_to(self.root).as_posix(),
                       "receipt_sha256":digest(temporary/"producer.json")}
-        self.live_owner()
-        if any(stat_key(path) != identity for path,identity in identities.items()):
-            raise PathError("TGS native command consumed a changing input")
+        check_inputs()
         result = persisted_stream_result(kind, streams["stdout"])
-        artifacts = {}
+        artifacts = dict(extras)
         for name in ("stdout", "stderr"):
             fact,before = file_fact(streams[name])
             if cached is not None and fact["sha256"] != producer["artifacts"][stream_file(kind,name)]:
@@ -263,7 +570,7 @@ class TgsUnits:
             artifacts[stream_file(kind,name)] = fact["sha256"]
         if origin:
             artifacts["producer.json"] = origin["receipt_sha256"]
-        value = {"schema":SCHEMA,"schema_version":1,"status":"completed","tool":"tgsgapcloser","run_id":self.run_id,
+        value = {"schema":SCHEMA,"schema_version":2 if extras else 1,"status":"completed","tool":"tgsgapcloser","run_id":self.run_id,
                  "key":key,"binding":binding,"origin":origin,"artifacts":artifacts,"result":result,
                  "execution":{"computed":origin is None,"returncode":0,"seconds":time.monotonic()-started}}
         validate_bundle(self.root,temporary/RECEIPT,value,receipt_required=False)
@@ -299,9 +606,69 @@ def stream_result(kind, path):
     return {"outcome":"corrected_fasta","records":records}
 
 
+def validate_parallel(root, directory, value):
+    """Offline closure: re-slice the combined stream (including zero-byte parts).
+
+    Shard FASTAs are disposable; their ordered spans/digests and the exact
+    producer argv remain bound to the original input snapshot and binary.
+    """
+    m = checked_json(root, directory/MANIFEST)
+    binding, unit = value["binding"], value["binding"]["unit"]
+    logical = m["logical_argv"]
+    rows = m["parts"]
+    producer_id = (value["origin"] or value)["run_id"]
+    # Offline replay may be under a relocated root. The producer paths in
+    # actual argv stay literal; validate normalized roles by their owned suffix.
+    normalized = list(logical[1:])
+    for i, arg in enumerate(unit["argv"]):
+        for role, subdir in (("@native/", "03_native"), ("@inputs/", "01_inputs")):
+            if arg.startswith(role) and i < len(normalized):
+                suffix = f"/{subdir}/{producer_id}/" + arg[len(role):]
+                if normalized[i].endswith(suffix):
+                    normalized[i] = arg
+    limit = index_limit(logical[1:])
+    if (m["schema"] != "cgat.tgs.parallel-parts" or m["schema_version"] != 2
+            or not limit or normalized != unit["argv"] or logical[0] != unit["binary"]
+            or unit["program"] != "minimap2" or unit["stdout"] not in ("tgs.fill.paf", "tgs.sub.paf")
+            or m["binding_sha256"] != fingerprint(binding) or not isinstance(rows, list) or len(rows) < 2
+            or m["version"] != MM_VERSION or m["binary_sha256"] != MM_SHA or unit["binary_sha256"] != MM_SHA
+            or m["stdout_sha256"] != value["artifacts"]["stdout.paf"]):
+        raise PathError("TGS parallel manifest does not identify the logical command")
+    artifacts = {MANIFEST}
+    offset = 0
+    with owned(root, directory/"stdout.paf").open("rb") as paf:
+        for i, row in enumerate(rows):
+            log = f"part-{i}.log"
+            artifacts.add(log)
+            cmd = row["argv"]
+            t = int(option(cmd, "-t"))
+            shard = Path(cmd[-2])
+            if (row["ordinal"] != i or row["returncode"] != 0 or row["offset"] != offset
+                    or not 0 < row["records"] <= row["bases"] < row["bytes"] or row["paf_bytes"] < 0
+                    or (i < len(rows)-1 and row["bases"] <= limit)
+                    or not re.fullmatch(r"[a-f0-9]{64}", row["target_sha256"])
+                    or shard.name != f"part-{i}.fa" or not 1 <= t <= min(4, int(option(logical, "-t")))
+                    or cmd != part_command(logical, shard, t, m["mid_occ"] if i else None)
+                    or row["mid_occ"] != m["mid_occ"] or row["stderr_sha256"] != value["artifacts"][log]
+                    or transfer(paf, None, row["paf_bytes"]) != row["paf_sha256"]):
+                raise PathError("TGS parallel part evidence does not reproduce the command stream")
+            try:
+                occ = native_cutoff(owned(root, directory/log), row, cmd)
+            except SerialOnly as exc:
+                raise PathError("TGS sealed native part diagnostic changed") from exc
+            if occ != m["mid_occ"]:
+                raise PathError("TGS sealed native cutoff changed")
+            offset += row["bytes"]
+        if paf.read(1) or offset != binding["inputs"]["0"]["bytes"]:
+            raise PathError("TGS parallel part inventory is incomplete")
+    return artifacts
+
+
 def validate_bundle(root, receipt, value, *, receipt_required=True):
     kind = value["binding"]["unit"]["program"]
     expected = {stream_file(kind,name) for name in ("stdout","stderr")} | ({"producer.json"} if value["origin"] else set())
+    if value["schema_version"] == 2:
+        expected |= validate_parallel(root, receipt.parent, value)
     if set(value["artifacts"]) != expected or value["execution"].get("returncode") != 0:
         raise PathError("TGS command output inventory/exit proof is incomplete")
     files = []
@@ -318,7 +685,7 @@ def validate_bundle(root, receipt, value, *, receipt_required=True):
         expected_origin = automatic_dir(root, 'tgsgapcloser') / "02_jobs"/origin["run_id"]/"native_units"/value["key"]/RECEIPT
         if (not re.fullmatch(r"[0-9a-f]{32}",origin["run_id"]) or origin["receipt"] != expected_origin.relative_to(root).as_posix()
                 or origin["receipt_sha256"] != value["artifacts"]["producer.json"]
-                or producer.get("schema") != SCHEMA or producer.get("schema_version") != 1 or producer.get("status") != "completed"
+                or producer.get("schema") != SCHEMA or producer.get("schema_version") != value["schema_version"] or producer.get("status") != "completed"
                 or producer.get("tool") != "tgsgapcloser" or producer.get("run_id") != origin["run_id"]
                 or producer.get("key") != value["key"] or producer.get("binding") != value["binding"]
                 or producer.get("result") != value["result"] or producer.get("origin") is not None
@@ -361,7 +728,7 @@ def capture_units(root, run_id, code, *, required=False):
         seen.append(key)
         receipt = owned(root,jobs/"native_units"/key/RECEIPT)
         value = checked_json(root,receipt)
-        if (value.get("schema") != SCHEMA or value.get("schema_version") != 1 or value.get("status") != "completed"
+        if (value.get("schema") != SCHEMA or value.get("schema_version") not in (1, 2) or value.get("status") != "completed"
                 or value.get("tool") != "tgsgapcloser" or value.get("run_id") != run_id or value.get("key") != key
                 or row["receipt"] != receipt.relative_to(root).as_posix() or row["receipt_sha256"] != digest(receipt)
                 or fingerprint(value["binding"]) != key or value["binding"]["session"] != request["session"]
