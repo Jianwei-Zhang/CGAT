@@ -2,10 +2,13 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import asdict, replace
+from functools import partial
+import errno
 import json
 import multiprocessing
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
@@ -43,7 +46,7 @@ class PolicyTests(unittest.TestCase):
                            (meter.JobProcSample, 2), (meter.ProcSample, 2)]:
             for bound in ('own', 'bound', 'host'):
                 with self.subTest(cls=cls, bound=bound):
-                    book = ledger(sampler=lambda: sample(cls, **{bound: 50}), reserve=2, cache=5)
+                    book = ledger(sampler=lambda: dr.Observation(sample(cls, **{bound: 50}), allocation_headroom_bytes=80), reserve=2, cache=5)
                     _, grant = book.request(request())
                     self.assertEqual(grant.headroom_bytes, 50 - 2 - extra * 5)
                     self.assertEqual(grant.source, cls.__name__)
@@ -64,10 +67,10 @@ class PolicyTests(unittest.TestCase):
 
     def test_promised_growth_never_assumed_from_job_rss(self):
         for cls in (meter.FastSample, meter.JobProcSample, meter.AdmissionSample, meter.ProcSample):
-            book = ledger(sampler=lambda: sample(cls))
+            book = ledger(sampler=lambda: dr.Observation(sample(cls), allocation_headroom_bytes=80))
             _, g = book.request(request(peak=40))
             book.started(g.lease_id, pid=7)
-            book.sampler = lambda: dr.Observation(sample(cls, own=60), {g.lease_id: 22})
+            book.sampler = lambda: dr.Observation(sample(cls, own=60), {g.lease_id: 22}, allocation_headroom_bytes=80)
             _, h = book.request(request('b'))
             self.assertEqual(h.headroom_bytes, 42 if cls == meter.FastSample else 20)
 
@@ -123,6 +126,13 @@ class PolicyTests(unittest.TestCase):
         _, next_g = book.request(replace(request(cpu=2), scope='next'))
         self.assertGreater(next_g.epoch, g.epoch)
         self.assertEqual(next_g.cpu, 2)
+
+    def test_observation_interoperates_across_both_import_roots(self):
+        import dynamic_resources as flat
+        for reader, producer in ((dr, flat), (flat, dr)):
+            obs = producer.Observation(producer.job_headroom.ProcSample(*sample()), allocation_headroom_bytes=80)
+            book = reader.ResourceLedger(1, sampler=lambda: obs, reserve_bytes=0, cache_margin_bytes=0)
+            self.assertEqual(book.request(request())[0], 'grant')
 
     def test_observed_overrun_cannot_repeat_underpriced_burst(self):
         book = ledger()
@@ -204,6 +214,28 @@ class DiscoveryTests(unittest.TestCase):
             self.assertIs(type(s), cls)
             self.assertEqual(s.own, G - os.sysconf('SC_PAGE_SIZE'))
 
+    def test_unmetered_shared_sibling_never_authorizes_burst(self):
+        leaf = self.mount('/shared')
+        (leaf / 'memory.current').unlink()
+        pages = os.sysconf('SC_PAGE_SIZE')
+        for pid, rss in ((os.getpid(), 1), (os.getpid()+1000, 7*G//pages)):
+            d = self.proc / str(pid)
+            d.mkdir()
+            (d / 'stat').write_text(f'{pid} (sibling) S 1 ' + '0 '*17 + '42 0')
+            (d / 'statm').write_text(f'{rss} {rss}')
+            (d / 'cgroup').write_text('0::/shared')
+        reading = dr.discover_sample(proc=self.proc)
+        self.assertIs(type(reading), meter.ProcSample)
+        self.assertGreater(reading.own, 7*G)  # tree missed the visible sibling
+        book = ledger(sampler=lambda: reading)
+        self.assertEqual(book.request(request(peak=2*G))[1]['reason'], 'unmetered_shared_scope')
+        self.assertEqual(book.snapshot()['active_leases'], 0)
+        # A separate allocation-wide live measurement really can bind it;
+        # a tree-derived limit or a fixed extra margin cannot.
+        book.sampler = lambda: dr.Observation(reading, allocation_headroom_bytes=G)
+        self.assertEqual(book.request(request(peak=2*G))[1]['reason'], 'memory_headroom')
+        self.assertEqual(book.request(request('small', peak=G//2))[0], 'grant')
+
     def test_probe_intersection_cli_cap_and_invalid_declarations(self):
         self.mount('/shared')
         probe = self.root / 'probe'
@@ -232,10 +264,26 @@ class DiscoveryTests(unittest.TestCase):
         with patch.object(sys, 'platform', 'darwin'), patch.dict(os.environ, GPM_JOB_MEMORY_LIMIT_BYTES=str(G)):
             with self.assertRaisesRegex(ValueError, "cannot meter"):
                 dr.discover_sample()
-            with patch.dict(os.environ, GPM_JOB_MEMORY_PROBE='/site/probe'), patch.object(
-                    meter, 'scheduler_headroom', return_value=(G//2,'launcher',None)):
-                s = dr.discover_sample()
-                self.assertEqual((s.limit, s.bound, type(s)), (G, G//2, meter.AdmissionSample))
+            probe = self.root / 'probe'
+            probe.write_text('#!/bin/sh\necho $((GPM_JOB_MEMORY_LIMIT_BYTES - 536870912))\n')
+            probe.chmod(0o700)
+            with patch.dict(os.environ, GPM_JOB_MEMORY_PROBE=str(probe)):
+                for inherited, cli in ((G, None), (None, 1), (8*G, 1), (G//2, None)):
+                    os.environ.pop('GPM_JOB_MEMORY_LIMIT_BYTES', None)
+                    if inherited:
+                        os.environ['GPM_JOB_MEMORY_LIMIT_BYTES'] = str(inherited)
+                    before = os.environ.copy()
+                    s = dr.discover_sample(memory_limit_gib=cli)
+                    cap = cli*G if cli else inherited
+                    self.assertEqual((s.limit, s.bound, type(s)), (cap, cap-G//2, meter.AdmissionSample))
+                    self.assertEqual(dict(os.environ), before)
+                probe.write_text('#!/bin/sh\necho 999999999999\n')
+                with self.assertRaisesRegex(ValueError, 'incompatible'):
+                    dr.discover_sample()
+                probe.unlink()
+                with self.assertRaises(ValueError):
+                    dr.discover_sample()
+
 
 
 def _worker(env, output):
@@ -274,6 +322,12 @@ def _broker_process(conn, root):
         conn.recv()
 
 
+def slow_sample(entered):
+    entered.set()
+    time.sleep(60)
+    return sample()
+
+
 class FailureBoundaryTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -306,22 +360,20 @@ class FailureBoundaryTests(unittest.TestCase):
                 p.join(3)
 
     def test_shutdown_not_blocked_by_a_stalled_probe(self):
-        entered, resume = threading.Event(), threading.Event()
-        def slow_sample():
-            entered.set()
-            resume.wait(6)
-            return sample()
-        book = ledger(sampler=slow_sample)
+        ctx = multiprocessing.get_context('spawn')
+        entered = ctx.Event()
+        book = ledger(sampler=partial(slow_sample, entered))
         with ThreadPoolExecutor(1) as pool:
-            try:
-                with rb.ResourceBroker(book, runtime_dir=self.root) as broker:
-                    client = rb.BrokerClient.from_env(broker.env_overlay('run'))
-                    future = pool.submit(client.acquire, asdict(request()))
-                    self.assertTrue(entered.wait(2))
-                    start = time.monotonic()
-                self.assertLess(time.monotonic() - start, 2)
-            finally:
-                resume.set()
+            with rb.ResourceBroker(book, runtime_dir=self.root) as broker:
+                client = rb.BrokerClient.from_env(broker.env_overlay('run'))
+                future = pool.submit(client.acquire, asdict(request()))
+                self.assertTrue(entered.wait(3))
+                sampler_pid = broker._meter.proc.pid
+                self.assertEqual(client._call('status')['active_leases'], 0)
+                start = time.monotonic()
+            self.assertLess(time.monotonic() - start, 2)
+            self.assertIsNone(rb._stat(sampler_pid))
+            self.assertFalse(broker._thread.is_alive())
             with self.assertRaises(rb.BrokerUnavailableError):
                 future.result(3)
             self.assertEqual(book.snapshot()['active_leases'], 0)
@@ -358,6 +410,168 @@ class FailureBoundaryTests(unittest.TestCase):
             self.assertEqual(book.snapshot()['active_leases'], 0)
 
 
+class ReviewBoundaryTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_unsupported_platform_or_missing_pidfd_denied_before_any_grant(self):
+        for platform in (patch.object(rb, 'LINUX', False),
+                         patch.object(rb, '_pidfd_open', side_effect=OSError(errno.ENOSYS, 'unsupported'))):
+            with platform, rb.ResourceBroker(ledger(), runtime_dir=self.root) as broker:
+                c = rb.BrokerClient.from_env(broker.env_overlay('run'))
+                with self.assertRaisesRegex(rb.BrokerUnavailableError, 'supervision_unavailable'):
+                    c.acquire(asdict(request()))
+                with patch.object(subprocess, 'Popen') as proc, self.assertRaisesRegex(rb.BrokerUnavailableError, 'supervision_unavailable'):
+                    c.run_supervised(['never-launched'], req_dict=asdict(request()))
+                proc.assert_not_called()
+                self.assertEqual(c._call('status')['active_leases'], 0)
+
+    def test_liveness_and_shutdown_escalate_for_stopped_guardian(self):
+        # Exercise both watchdog paths; ordinary long work with heartbeats is
+        # not timed out. The stopped guardian must wake and reap its orphan.
+        for during_shutdown in (False, True):
+            with self.subTest(shutdown=during_shutdown), ThreadPoolExecutor(1) as pool:
+                with patch.object(rb, 'HEARTBEAT_SECONDS', .7), rb.ResourceBroker(ledger(), runtime_dir=self.root) as broker:
+                    client = rb.BrokerClient.from_env(broker.env_overlay('run'))
+                    dest = self.root / str(during_shutdown)
+                    future = pool.submit(_tree, client, dest)
+                    until(lambda: dest.exists() and len(dest.read_text().split()) == 2)
+                    orphan, leader = map(int, dest.read_text().split())
+                    with broker._lock:
+                        attempt, = broker._attempts.values()
+                        rb._signal_fd(attempt.guardian_fd, signal.SIGSTOP)
+                    if not during_shutdown:
+                        with self.assertRaises(rb.BrokerUnavailableError):
+                            future.result(4)
+                with self.assertRaises(rb.BrokerUnavailableError):
+                    future.result(1)
+                self.assertTrue(rb._gone(leader))
+                self.assertIsNone(rb._stat(orphan))
+
+    def test_unresolved_shutdown_preserves_body_exception(self):
+        with self.assertRaisesRegex(rb.BrokerUnavailableError, '1 leases') as err:
+            with rb.ResourceBroker(ledger(), runtime_dir=self.root) as broker:
+                rb.BrokerClient.from_env(broker.env_overlay('run')).acquire(asdict(request()))
+                raise RuntimeError('body failure')
+        self.assertEqual(str(err.exception.__cause__), 'body failure')
+
+    def test_heartbeats_renew_liveness_not_command_wall_timeout(self):
+        with patch.object(rb, 'HEARTBEAT_SECONDS', .55), rb.ResourceBroker(ledger(), runtime_dir=self.root) as broker:
+            c = rb.BrokerClient.from_env(broker.env_overlay('run'))
+            rc, _ = c.run_supervised([sys.executable, '-c', 'import time; time.sleep(1.8)'],
+                                     req_dict=asdict(request()))
+            self.assertEqual(rc, 0)
+            self.assertFalse(c._call('status')['draining'])
+
+    def test_frame_deadline_bounded_workers_and_cleanup(self):
+        with ExitStack() as peers, patch.object(rb, 'MAX_CONNECTIONS', 3), patch.object(rb, 'FRAME_SECONDS', .35):
+            with rb.ResourceBroker(ledger(), runtime_dir=self.root) as broker:
+                c = rb.BrokerClient.from_env(broker.env_overlay('run'))
+                def connect():
+                    sock = peers.enter_context(socket.socket(socket.AF_UNIX))
+                    sock.settimeout(1)
+                    sock.connect(c.address)
+                    return sock
+                slow = connect()
+                slow.sendall(b'{')
+                time.sleep(.22)
+                slow.sendall(b' ')
+                # Timeout is measured from accept, not from latest byte.
+                time.sleep(.19)
+                self.assertEqual(slow.recv(1), b'')
+                idle = [connect() for _ in range(3)]
+                self.assertEqual(c._call('status')['active_leases'], 0)
+                self.assertLessEqual(len(broker._server.clients), 3)
+                self.assertTrue(broker._thread.is_alive())
+            self.assertFalse(broker._thread.is_alive())
+            self.assertEqual(broker._server.clients, {})
+            for sock in idle:
+                self.assertEqual(sock.recv(1), b'')
+
+    def test_stalled_probe_times_out_without_operator_or_shutdown(self):
+        entered = multiprocessing.get_context('spawn').Event()
+        book = ledger(sampler=partial(slow_sample, entered))
+        with patch.object(rb, 'PROBE_SECONDS', .65), rb.ResourceBroker(book, runtime_dir=self.root) as broker:
+            client = rb.BrokerClient.from_env(broker.env_overlay('run'))
+            with self.assertRaisesRegex(rb.BrokerUnavailableError, 'draining'):
+                client.acquire(asdict(request()), timeout_seconds=3, poll_interval=.05)
+            self.assertTrue(entered.is_set())
+            self.assertEqual(book.snapshot()['active_leases'], 0)
+            self.assertTrue(client._call('status')['draining'])
+            until(lambda: not broker._meter.proc.is_alive())
+
+    def test_journal_stall_is_bounded_and_cleanup_unconditional(self):
+        with self.assertRaisesRegex(rb.BrokerUnavailableError, 'journal_failure'):
+            with rb.ResourceBroker(ledger(), runtime_dir=self.root) as broker:
+                broker._journal.proc.send_signal(signal.SIGSTOP)
+                client = rb.BrokerClient.from_env(broker.env_overlay('run'))
+                start = time.monotonic()
+                with self.assertRaisesRegex(rb.BrokerUnavailableError, 'journal_failure'):
+                    client.acquire(asdict(request()), timeout_seconds=4)
+                self.assertEqual(client._call('status')['active_leases'], 0)
+        self.assertLess(time.monotonic()-start, 4)
+        self.assertFalse(Path(broker._address).exists())
+        self.assertIsNotNone(broker._journal.proc.returncode)
+
+    def test_private_parents_and_existing_journal(self):
+        linked = self.root / 'link'
+        linked.symlink_to(self.root)
+        public = self.root / 'public'
+        public.mkdir(mode=0o755)
+        journal = self.root / 'log'
+        journal.touch(mode=0o644)
+        fifo = self.root / 'fifo'
+        os.mkfifo(fifo, 0o600)
+        alias = self.root / 'alias'
+        alias.symlink_to(journal)
+        for directory, path in ((linked/'nested', None), (public, None), (self.root, journal),
+                                (self.root, fifo), (self.root, alias)):
+            with self.subTest(path=path), self.assertRaises((ValueError, OSError)):
+                with rb.ResourceBroker(ledger(), runtime_dir=directory, journal_path=path):
+                    self.fail('unsafe directory or journal accepted')
+        self.assertFalse((self.root / 'nested').exists())
+        self.assertEqual(journal.read_bytes(), b'')
+
+    def test_journal_enospc_at_each_transition(self):
+        for transition in ('grant', 'started', 'finished', 'shutdown'):
+            with self.subTest(transition=transition):
+                book = ledger()
+                broker = rb.ResourceBroker(book, runtime_dir=self.root)
+                original = broker._record
+                def write(op, **fields):
+                    if op == transition:
+                        raise OSError(errno.ENOSPC, 'journal full')
+                    original(op, **fields)
+                with patch.object(broker, '_record', side_effect=write), self.assertRaisesRegex(rb.BrokerUnavailableError, 'journal_failure'):
+                    with broker:
+                        c = rb.BrokerClient.from_env(broker.env_overlay('run'))
+                        if transition == 'grant':
+                            with self.assertRaisesRegex(rb.BrokerUnavailableError, 'journal_failure'):
+                                c.acquire(asdict(request()))
+                        elif transition != 'shutdown':
+                            key = c.acquire(asdict(request()))['lease_id']
+                            with subprocess.Popen([sys.executable,'-c','import time; time.sleep(10)'], start_new_session=True) as p:
+                                try:
+                                    if transition == 'started':
+                                        with self.assertRaisesRegex(rb.BrokerUnavailableError, 'journal_failure'):
+                                            c.started(key, pid=p.pid, pgid=p.pid)
+                                    else:
+                                        c.started(key, pid=p.pid, pgid=p.pid)
+                                finally:
+                                    p.kill()
+                            if transition == 'finished':
+                                with self.assertRaisesRegex(rb.BrokerUnavailableError, 'journal_failure'):
+                                    c.finished(key)
+                        if transition != 'shutdown':
+                            self.assertTrue(c._call('status')['draining'])
+                            with self.assertRaisesRegex(rb.BrokerUnavailableError, 'draining'):
+                                c.acquire(asdict(request('after_failure')))
+                self.assertEqual(book.snapshot()['active_leases'], int(transition in ('started','finished')))
+                self.assertEqual(broker._journal.sock.fileno(), -1)
+                self.assertFalse(Path(broker._address).parent.exists())
+                self.assertFalse(broker._thread.is_alive())
+
+
 class BrokerTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -384,6 +598,92 @@ class BrokerTests(unittest.TestCase):
             bad.run_supervised(['not-launched'], req_dict=asdict(request()))
         popen.assert_not_called()
         self.assertEqual(self.client._call('status')['active_leases'], 0)
+
+    def test_original_request_validated_before_fixed_cpu_or_spawn(self):
+        req = asdict(request())
+        for patch_req in ({'min_cpu': 2}, {'desired_cpu': True}, {'min_cpu': True},
+                          {'desired_cpu': 0}, {'min_cpu': 1.0}, {'min_cpu': None}):
+            fields = dict(req, **patch_req)
+            if fields['min_cpu'] is None:
+                del fields['min_cpu']
+            with self.subTest(fields=fields), patch.object(subprocess, 'Popen') as proc:
+                with self.assertRaises((ValueError, TypeError)):
+                    self.client.acquire(fields)
+                with self.assertRaises((ValueError, TypeError)):
+                    self.client.run_supervised(['unused'], req_dict=fields)
+                with self.assertRaisesRegex(rb.BrokerUnavailableError, 'invalid_request'):
+                    self.client._call('request', **fields)
+                proc.assert_not_called()
+        self.assertEqual(self.journal.read_bytes(), b'')
+
+    def test_provable_prelaunch_failures_and_large_internal_argv(self):
+        req = asdict(request())
+        for argv, opts in ((['unused'], {'cwd': self.root/'absent'}), (['bad\0arg'], {}),
+                           ([], {}), (['unused'], {'env': {'illegal=key': 'v'}})):
+            with self.assertRaises((OSError, ValueError)):
+                self.client.run_supervised(argv, req_dict=req, **opts)
+            self.assertEqual(self.client._call('status')['active_leases'], 0)
+        self.assertEqual(self.journal.read_bytes(), b'')
+        arg = 'x' * (rb.MAX_LINE+100)
+        rc, _ = self.client.run_supervised([sys.executable, '-c',
+            'import sys; sys.exit(len(sys.argv[1]) != 65636)', arg], req_dict=req)
+        self.assertEqual(rc, 0)
+
+    def test_started_replay_is_idempotent_and_validation_precedes_mutation(self):
+        for bad in (True, '0'):
+            with self.assertRaisesRegex(rb.BrokerUnavailableError, 'invalid_request'):
+                self.client._call('request', wait_seconds=bad, **asdict(request()))
+        key = self.client.acquire(asdict(request()))['lease_id']
+        with subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'], start_new_session=True) as p:
+            try:
+                original = dict(lease_id=key, pid=p.pid, pgid=p.pid, start_ticks=rb._stat(p.pid)[-1])
+                for op, fields in [('cancel', {'scope': []}), ('cancel', {'scope':'run','disconnected':1}),
+                                   ('started', dict(original, pgid=float(p.pid))),
+                                   ('started', dict(original, guarded=1)),
+                                   ('finished', dict(lease_id=key, exit_status={}))]:
+                    with self.assertRaisesRegex(rb.BrokerUnavailableError, 'invalid_request'):
+                        self.client._call(op, **fields)
+                self.client._call('started', **original)
+                with self.broker._lock:
+                    self.broker._attempts[key].deadline = time.monotonic() - 1
+                self.client._call('started', **original)
+                for changed in (dict(original, guarded=True), dict(original, start_ticks='0')):
+                    with self.assertRaises(rb.BrokerUnavailableError):
+                        self.client._call('started', **changed)
+                self.assertFalse(self.client._call('status', lease_id=key)['cancelled'])
+                self.client._call('cancel', scope='run')
+                with self.assertRaisesRegex(rb.BrokerUnavailableError, 'cancelled'):
+                    self.client._call('started', **original)
+            finally:
+                p.kill()
+        self.client.finished(key)
+        ops = [json.loads(line)['op'] for line in self.journal.read_bytes().splitlines()]
+        self.assertEqual(ops, ['grant', 'started', 'cancel', 'finished'])
+
+    def test_documented_raw_client_no_cgat_imports(self):
+        script = """import json,os,socket,sys,subprocess
+from pathlib import Path
+def rpc(op, **fields):
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(os.environ['CGAT_RESOURCE_BROKER'])
+        fields.update(op=op,token=os.environ['CGAT_RESOURCE_TOKEN'])
+        s.sendall(json.dumps(fields).encode()+b'\\n')
+        return json.loads(s.makefile('rb').readline())
+g=rpc('request',scope='run',attempt='raw',stage='tiny',min_cpu=1,desired_cpu=1,peak_bytes=1,wait_seconds=2)
+assert g['status']=='grant',g
+with subprocess.Popen([sys.executable,'-c','input()'], stdin=subprocess.PIPE,start_new_session=True) as p:
+    ticks=Path(f'/proc/{p.pid}/stat').read_text().rsplit(')',1)[1].split()[19]
+    assert rpc('started',lease_id=g['lease_id'],pid=p.pid,pgid=p.pid,start_ticks=ticks)['status']=='ok'
+    p.communicate(b'\\n',timeout=2)
+assert rpc('finished',lease_id=g['lease_id'],exit_status='ok')['status']=='ok'
+assert rpc('status')['active_leases']==0"""
+        subprocess.run([sys.executable, '-ISc', script], env=dict(os.environ, **self.env), check=True, timeout=6)
+
+    def test_foreground_helper_completes_after_leader_exit(self):
+        dest = self.root / 'helper'
+        script = "import os,sys,time; pid=os.fork(); pid and os._exit(0); time.sleep(.25); open(sys.argv[1],'w').write('done')"
+        rc, _ = self.client.run_supervised([sys.executable, '-c', script, dest], req_dict=asdict(request()))
+        self.assertEqual((rc, dest.read_text()), (0, 'done'))
 
     def test_supervised_fork_and_spawn(self):
         for method in ('spawn', 'fork'):
@@ -456,7 +756,7 @@ time.sleep(25)'''
                                            pass_fds=(child.fileno(),)) as guardian:
             child.close()
             owner.sendall(rb._encode(dict(address=self.env[rb.ADDRESS], token=self.env[rb.TOKEN],
-                                          caller_pid=os.getpid(), grant=self.client.acquire(asdict(request())),
+                                          caller_pid=os.getpid(),
                                           req=asdict(request()), argv=[sys.executable, '-c', script, str(path)])))
             until(lambda: path.exists() and len(path.read_text().split()) == 2)
             orphan, group = map(int, path.read_text().split())

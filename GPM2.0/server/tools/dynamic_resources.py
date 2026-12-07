@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import sys
+import subprocess
 import threading
 import time
 from uuid import uuid4
@@ -101,6 +102,33 @@ class Observation:
     """
     sample: job_headroom.FastSample
     accounted_live: dict[str, int] | None = None
+    # An independent live byte measurement covering ALL spenders under the
+    # limiting allocation, bound to this sample's scope, cap and timestamp by
+    # the sampler. A tree-RSS estimate or an "exclusive" flag is not proof.
+    allocation_headroom_bytes: int | None = None
+
+
+def _observation(value):
+    # Both documented import roots may coexist in one interpreter. Only unwrap
+    # the dataclass from this source file, not an arbitrary lookalike object.
+    cls = type(value)
+    mod = sys.modules.get(cls.__module__)
+    if (cls is Observation or (cls.__name__ == 'Observation' and
+            getattr(mod, 'Observation', None) is cls and
+            os.path.realpath(mod.__file__) == os.path.realpath(__file__))):
+        return Observation(value.sample, value.accounted_live, value.allocation_headroom_bytes)
+    return Observation(value)
+
+
+def _tier(sample):
+    cls = type(sample)
+    name = cls.__name__
+    if name in ('FastSample', 'AdmissionSample', 'ProcSample', 'JobProcSample'):
+        mod = sys.modules.get(cls.__module__)
+        if (getattr(mod, name, None) is cls and
+                os.path.realpath(mod.__file__) == os.path.realpath(job_headroom.__file__)):
+            return name
+    raise ValueError('unsupported sample class')
 
 
 def discover_sample(*, proc=Path('/proc'), memory_limit_gib=None):
@@ -113,6 +141,8 @@ def discover_sample(*, proc=Path('/proc'), memory_limit_gib=None):
     env = os.environ.copy()
     cap_var = 'GPM_JOB_MEMORY_LIMIT_BYTES'
     if memory_limit_gib is not None:
+        if type(memory_limit_gib) not in (int, float) or not 0 < memory_limit_gib < (1 << 33):
+            raise ValueError('invalid explicit GiB budget')
         cap = int(memory_limit_gib * GIB)
         env[cap_var] = str(min(cap, memory_scope.positive(env.get(cap_var, str(cap)))))
     if sys.platform == 'darwin':
@@ -123,10 +153,18 @@ def discover_sample(*, proc=Path('/proc'), memory_limit_gib=None):
             raise ValueError('invalid explicit budget')
         if not os.path.isabs(env.get('GPM_JOB_MEMORY_PROBE', '')):
             raise ValueError('cannot meter explicit budget without cap-aware probe')
-        room, source, _ = job_headroom.scheduler_headroom(include_limit=True)
-        if source == 'launcher' and room is not None:
-            return job_headroom.AdmissionSample(at, cap, room, min(room, cap), room, 0, 'explicit_probe')
-        raise ValueError('configured memory probe unavailable')
+        # The configured executable is the authority for this invocation's
+        # scope and effective cap. Never price a smaller CLI cap with a probe
+        # run against the parent's larger budget. Zero is a valid live bound.
+        try:
+            raw = subprocess.check_output([env['GPM_JOB_MEMORY_PROBE']], env=env,
+                                          stderr=subprocess.DEVNULL, timeout=4).strip()
+        except (OSError, subprocess.SubprocessError) as e:
+            raise ValueError('configured memory probe unavailable') from e
+        if not raw.isdigit() or len(raw) > 20 or int(raw) > cap:
+            raise ValueError('probe room incompatible with effective budget')
+        room = int(raw)
+        return job_headroom.AdmissionSample(at, cap, room, room, room, 0, 'explicit_probe')
     declared, _ = memory_scope.declared_cap(env, proc)  # invalid cap is terminal
     grant = job_headroom.scheduler_headroom(include_limit=True)
     room, source, _ = grant
@@ -138,6 +176,14 @@ def discover_sample(*, proc=Path('/proc'), memory_limit_gib=None):
     local = (None, 'local', None) if source == 'launcher' else grant
     sample = job_headroom.fast_job_sample(local, proc=proc, env=env)
     if sample is not None:
+        if type(sample) is job_headroom.JobProcSample:
+            # Dedicated job RSS can price a job budget, not an unreadable
+            # *shared ancestor*. Refuse ambiguous finite controller charges.
+            members = list(memory_scope.memberships(proc / 'self/cgroup'))
+            for v2, member in members:
+                for mount, leaf, _ in memory_scope.mount_scope(proc, v2, member):
+                    if any(used is None for _, _, used, _ in memory_scope.hierarchy(mount, leaf, v2)):
+                        raise ValueError('unmetered limiting memory controller')
         return sample._replace(at=at, bound=min(sample.bound, room) if room is not None else sample.bound)
     if declared is not None:
         raise ValueError('cannot meter declared job memory cap')
@@ -194,6 +240,8 @@ class ResourceLedger:
         self._leases = {}
         self._cancelled = set()
         self._previous = None
+        # Intentionally conservative across input sizes: until callers supply
+        # qualified cohort IDs, any observed stage overrun raises its floor.
         self._peak_floors = {}
         self._pressure = False
         self._reason = 'not_sampled'
@@ -202,7 +250,7 @@ class ResourceLedger:
 
     def _measure(self, reading):
         try:
-            obs = reading if isinstance(reading, Observation) else Observation(reading)
+            obs = _observation(reading)
             s = obs.sample
             if s is None:
                 return None, 'unmetered'
@@ -213,9 +261,11 @@ class ResourceLedger:
             _integer(s.limit, 1)
             room = min(s.own, s.bound, s.host, s.limit)
             # The two supported import roots can load distinct class objects.
-            source = type(s).__name__
-            if source not in ('FastSample', 'JobProcSample', 'ProcSample', 'AdmissionSample'):
-                return None, 'unknown_sample'
+            source = _tier(s)
+            if source == 'ProcSample' and obs.allocation_headroom_bytes is None:
+                return None, 'unmetered_shared_scope'
+            if obs.allocation_headroom_bytes is not None:
+                room = min(room, _integer(obs.allocation_headroom_bytes))
             margin = self.reserve + self.cache * (2 if source in ('JobProcSample', 'ProcSample') else 1)
             prev = self._previous
             committed = sum(v.grant.peak_bytes for v in self._leases.values())
