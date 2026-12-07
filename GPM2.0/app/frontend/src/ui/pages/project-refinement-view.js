@@ -1826,6 +1826,14 @@ export function renderProjectRefinementCard(state) {
       ${hydrationBanner}
       ${groups.length
         ? `<div class="project-refinement-table-scroll" tabindex="0" role="region" aria-label="${escapeAttr(copy.sectionTitle)}"><table class="project-refinement-table${hasActionColumn ? " has-action-column" : ""}" aria-labelledby="project-refinement-title">
+            <colgroup>
+              <col class="project-refinement-col-source" />
+              <col class="project-refinement-col-kind" />
+              <col class="project-refinement-col-tool" />
+              <col class="project-refinement-col-result" />
+              <col class="project-refinement-col-chr" />
+              ${hasActionColumn ? '<col class="project-refinement-col-action" />' : ""}
+            </colgroup>
             <thead><tr>${theadCells}</tr></thead>
             <tbody>${tbodyMarkup}</tbody>
           </table></div>`
