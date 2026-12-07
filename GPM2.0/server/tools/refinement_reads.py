@@ -7,6 +7,7 @@ avoid cross-file collisions in native tools that use FASTA names as map keys.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import csv
 import gzip
 import hashlib
@@ -15,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import tempfile
 import subprocess
 
@@ -27,6 +29,11 @@ except ModuleNotFoundError:
 
 RECIPE = "cgat.reads-to-fasta.v2"
 _FAST_STAT_MIN_BYTES = 1024 * 1024  # 1 MiB
+_IO_BUFFER_BYTES = 4 * 1024 * 1024  # 4 MiB
+_BAD_SEQ_STR = re.compile(r"[^ACGTRYSWKMBDHVN]")
+_BAD_QUAL_STR = re.compile(r"[^\x21-\x7e]")
+_BAD_SEQ_BYTES = re.compile(rb"[^ACGTRYSWKMBDHVN]")
+_BAD_QUAL_BYTES = re.compile(rb"[^\x21-\x7e]")
 
 
 def _strict_verify() -> bool:
@@ -119,11 +126,141 @@ def open_reads(path):
     return gzip.open(path, "rt", encoding="utf-8", newline=None) if magic == b"\x1f\x8b" else path.open("r", encoding="utf-8", newline=None)
 
 
+@contextmanager
+def _open_reads_binary(path: Path):
+    with path.open("rb") as probe:
+        magic = probe.read(2)
+    if magic == b"\x1f\x8b":
+        decompressor = shutil.which("pigz") or shutil.which("gzip")
+        if decompressor:
+            proc = subprocess.Popen(
+                [decompressor, "-dc", str(path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=_IO_BUFFER_BYTES,
+            )
+            finished_cleanly = False
+            try:
+                assert proc.stdout is not None
+                yield proc.stdout
+                finished_cleanly = True
+            finally:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if not finished_cleanly and proc.poll() is None:
+                    proc.terminate()
+                stderr_data = proc.stderr.read() if proc.stderr is not None else b""
+                if proc.stderr is not None:
+                    proc.stderr.close()
+                rc = proc.wait()
+                if finished_cleanly and rc != 0:
+                    msg = stderr_data.decode("utf-8", errors="replace").strip()
+                    raise ToolError(f"failed to decompress gzip reads ({path}): {msg or f'exit {rc}'}")
+            return
+        with gzip.open(path, "rb") as stream:
+            yield io.BufferedReader(stream, buffer_size=_IO_BUFFER_BYTES)
+        return
+    with path.open("rb", buffering=_IO_BUFFER_BYTES) as stream:
+        yield stream
+
+
 def checked_sequence(lines):
     sequence = "".join(line.rstrip("\r\n") for line in lines).upper()
-    if not sequence or re.search(r"[^ACGTRYSWKMBDHVN]", sequence):
+    if not sequence or _BAD_SEQ_STR.search(sequence):
         raise ToolError("reads must contain nonempty IUPAC DNA sequences without whitespace")
     return sequence
+
+
+def _checked_sequence_bytes(seq_bytes: bytes) -> bytes:
+    seq = seq_bytes.upper()
+    if not seq or _BAD_SEQ_BYTES.search(seq):
+        raise ToolError("reads must contain nonempty IUPAC DNA sequences without whitespace")
+    return seq
+
+
+def _read_records_binary(stream):
+    readline = stream.readline
+    header = readline()
+    while header and not header.strip():
+        header = readline()
+    if header.startswith(b">"):
+        lines = []
+        while True:
+            line = readline()
+            if not line or line.startswith(b">"):
+                identifier = header[1:].strip().split()
+                if not identifier:
+                    raise ToolError("empty FASTA read identifier")
+                seq_raw = lines[0].rstrip(b"\r\n") if len(lines) == 1 else b"".join(l.rstrip(b"\r\n") for l in lines)
+                yield identifier[0].decode("utf-8"), _checked_sequence_bytes(seq_raw)
+                if not line:
+                    break
+                header, lines = line, []
+            elif line.strip():
+                lines.append(line)
+    elif header.startswith(b"@"):
+        while header:
+            if not header.startswith(b"@"):
+                raise ToolError("invalid FASTQ read header")
+            hdr_stripped = header[1:].strip()
+            if not hdr_stripped:
+                raise ToolError("invalid FASTQ read header")
+            ident_bytes = hdr_stripped.split(None, 1)[0]
+            seq_first = readline()
+            if not seq_first:
+                raise ToolError("FASTQ sequence is missing its + separator")
+            if seq_first.startswith(b"+"):
+                raise ToolError("reads must contain nonempty IUPAC DNA sequences without whitespace")
+            next_line = readline()
+            if not next_line:
+                raise ToolError("FASTQ sequence is missing its + separator")
+            if next_line.startswith(b"+"):
+                # Fast path: standard 4-line unwrapped FASTQ record.
+                if len(next_line) > 2:
+                    rep = next_line[1:].strip().split(None, 1)
+                    if rep and rep[0] != ident_bytes:
+                        raise ToolError("FASTQ + separator disagrees with its read header")
+                sequence = _checked_sequence_bytes(seq_first.rstrip(b"\r\n"))
+            else:
+                lines = [seq_first, next_line]
+                while True:
+                    line = readline()
+                    if not line:
+                        raise ToolError("FASTQ sequence is missing its + separator")
+                    if line.startswith(b"+"):
+                        if len(line) > 2:
+                            rep = line[1:].strip().split(None, 1)
+                            if rep and rep[0] != ident_bytes:
+                                raise ToolError("FASTQ + separator disagrees with its read header")
+                        break
+                    lines.append(line)
+                sequence = _checked_sequence_bytes(b"".join(l.rstrip(b"\r\n") for l in lines))
+            seq_len = len(sequence)
+            qual_line = readline()
+            if not qual_line:
+                raise ToolError("truncated FASTQ quality")
+            qual = qual_line.rstrip(b"\r\n")
+            if len(qual) == seq_len:
+                if _BAD_QUAL_BYTES.search(qual):
+                    raise ToolError("invalid FASTQ quality character")
+            else:
+                if _BAD_QUAL_BYTES.search(qual):
+                    raise ToolError("invalid FASTQ quality character")
+                quality_length = len(qual)
+                while quality_length < seq_len:
+                    qline = readline()
+                    if not qline:
+                        raise ToolError("truncated FASTQ quality")
+                    qchunk = qline.rstrip(b"\r\n")
+                    if _BAD_QUAL_BYTES.search(qchunk):
+                        raise ToolError("invalid FASTQ quality character")
+                    quality_length += len(qchunk)
+                if quality_length != seq_len:
+                    raise ToolError("FASTQ sequence and quality lengths differ")
+            yield ident_bytes.decode("utf-8"), sequence
+            header = readline()
+    else:
+        raise ToolError("reads file is empty or not FASTA/FASTQ")
 
 
 def read_records(stream):
@@ -167,7 +304,7 @@ def read_records(stream):
                 if not line:
                     raise ToolError("truncated FASTQ quality")
                 quality = line.rstrip("\r\n")
-                if any(ord(char) < 33 or ord(char) > 126 for char in quality):
+                if _BAD_QUAL_STR.search(quality):
                     raise ToolError("invalid FASTQ quality character")
                 quality_length += len(quality)
             if quality_length != len(sequence):
@@ -233,27 +370,36 @@ def prepare_fasta(inputs: list[str], destination_root: Path) -> dict:
     with tempfile.TemporaryDirectory(prefix=".reads-", dir=destination_root) as temporary:
         temporary = Path(temporary)
         reads_count, bases = 0, 0
-        with (temporary / fasta_name).open("x", encoding="ascii", newline="\n") as output, (temporary / index_name).open("x", encoding="ascii", newline="\n") as index:
-            with (temporary / "read_ids.tsv.gz").open("xb") as raw_mapping:
+        with (temporary / fasta_name).open("xb", buffering=_IO_BUFFER_BYTES) as output, (temporary / index_name).open("xb", buffering=_IO_BUFFER_BYTES) as index:
+            with (temporary / "read_ids.tsv.gz").open("xb", buffering=_IO_BUFFER_BYTES) as raw_mapping:
                 # Fixed gzip header makes the derived mapping content deterministic.
                 with gzip.GzipFile(filename="", mode="wb", fileobj=raw_mapping, mtime=0, compresslevel=1) as compressed:
-                    with io.TextIOWrapper(compressed, encoding="utf-8", newline="") as mapping:
+                    with io.TextIOWrapper(io.BufferedWriter(compressed, buffer_size=1 << 20), encoding="utf-8", newline="") as mapping:
                         writer = csv.writer(mapping, delimiter="\t", lineterminator="\n")
                         writer.writerow(("converted_id", "input_index", "record_index", "original_id"))
+                        key_prefix = key[:16]
+                        offset = 0
                         for input_index, path in enumerate(paths, 1):
                             count = 0
-                            with open_reads(path) as stream:
-                                for count, (original_id, sequence) in enumerate(read_records(stream), 1):
-                                    record_id = f"cgat_{key[:16]}_{input_index}_{count}"
-                                    output.write(f">{record_id}\n")
-                                    offset = output.tell()
-                                    output.write(sequence + "\n")
-                                    index.write(f"{record_id}\t{len(sequence)}\t{offset}\t{len(sequence)}\t{len(sequence)+1}\n")
+                            with _open_reads_binary(path) as stream:
+                                for count, (original_id, sequence) in enumerate(_read_records_binary(stream), 1):
+                                    record_id = f"cgat_{key_prefix}_{input_index}_{count}"
+                                    rid_bytes = record_id.encode("ascii")
+                                    seq_len = len(sequence)
+                                    hdr_bytes = b">" + rid_bytes + b"\n"
+                                    output.write(hdr_bytes)
+                                    offset += len(hdr_bytes)
+                                    output.write(sequence)
+                                    output.write(b"\n")
+                                    index.write(f"{record_id}\t{seq_len}\t{offset}\t{seq_len}\t{seq_len + 1}\n".encode("ascii"))
+                                    offset += seq_len + 1
                                     writer.writerow((record_id, input_index, count, original_id))
                                     reads_count += 1
-                                    bases += len(sequence)
+                                    bases += seq_len
                             if count == 0:
                                 raise ToolError(f"reads file has no records: {path}")
+            if output.tell() != offset:
+                raise ToolError("internal FASTA offset accounting mismatch")
         if any(file_identity(path) != expected for path, expected in identities.items()):
             raise ToolError("reads changed during conversion")
         receipt = {"schema": "cgat.refinement-reads", "schema_version": 1, "binding": binding,

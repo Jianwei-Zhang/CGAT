@@ -82,6 +82,47 @@ class RefinementReadsTests(unittest.TestCase):
             with self.assertRaises(ToolError):
                 list(read_records(io.StringIO(text)))
 
+    def test_binary_fast_path_rejects_bad_quality_empty_seq_and_corrupt_gzip_and_writes_exact_fai(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # Valid mixed gzipped FASTQ (4-line + wrapped) and plain FASTA: verify exact .fai offsets.
+            fq = root / "mix.fq.gz"
+            with gzip.open(fq, "wb") as stream:
+                stream.write(b"@r1 desc\nacgtN\n+\n!~III\n@r2\nAA\nTT\n+r2\nII\nII\n")
+            fa = root / "extra.fa"
+            fa.write_text(">r3\nGGcc\n", encoding="utf-8")
+            res = prepare_fasta([str(fq), str(fa)], root / "cache")
+            fasta_path = Path(res["fasta"])
+            fai_lines = Path(str(fasta_path) + ".fai").read_text(encoding="ascii").splitlines()
+            self.assertEqual(len(fai_lines), 3)
+            raw_bytes = fasta_path.read_bytes()
+            expected_seqs = [b"ACGTN", b"AATT", b"GGCC"]
+            for line, exp in zip(fai_lines, expected_seqs):
+                name, length, offset, linebases, linewidth = line.split("\t")
+                self.assertEqual(int(length), len(exp))
+                self.assertEqual(int(linebases), len(exp))
+                self.assertEqual(int(linewidth), len(exp) + 1)
+                self.assertEqual(raw_bytes[int(offset) : int(offset) + int(length)], exp)
+
+            # Invalid ASCII quality (<33 or >126) rejected.
+            for bad_q in (b"II\x1f", b"II\x7f"):
+                bad = root / f"badq_{bad_q[-1]}.fq"
+                bad.write_bytes(b"@r\nACG\n+\n" + bad_q + b"\n")
+                with self.assertRaisesRegex(ToolError, "quality"):
+                    prepare_fasta([str(bad)], root / f"c_badq_{bad_q[-1]}")
+
+            # Empty sequence before '+' rejected.
+            empty_seq = root / "empty_seq.fq"
+            empty_seq.write_bytes(b"@r\n+\n\n")
+            with self.assertRaisesRegex(ToolError, "IUPAC"):
+                prepare_fasta([str(empty_seq)], root / "c_empty_seq")
+
+            # Corrupted gzip rejected cleanly.
+            corrupt = root / "corrupt.fq.gz"
+            corrupt.write_bytes(b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xffcorrupt_payload")
+            with self.assertRaises(ToolError):
+                prepare_fasta([str(corrupt)], root / "c_corrupt")
+
 
 if __name__ == "__main__":
     unittest.main()
