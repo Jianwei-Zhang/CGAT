@@ -37,7 +37,7 @@
     "bin/OutputRetention.py": "442040bdcc9502bd0f2c8b76cfddf21dd2e1c0a1af5466e5ca813545c9b843af",
     "bin/PreparedReads.py": "ea03d36b7e9ce4862390568c6003d162a5e45346c7104d0f559065927b2e6ec8",
     "bin/ReadStore.py": "635d6097ca1a7e0e9b2957e2de985332fa65afc080fdacc3e3a4a4bda6b569f9",
-    "bin/ReadSubtraction.py": "675fdf0ab140976da3985746f56edd11274e51127a7374df22fd772b705a8f7c",
+    "bin/ReadSubtraction.py": "0a49daaa74e549befce825823002716cde9f6774e06b4bb42759501352e6a43d",
     "bin/ReportStyle.py": "ab056c074f5907becbfae605eed21822627d5328d18cbd83727b35bfb4d2a377",
     "bin/ResourceLeaseClient.py": "17d27c2fde79ee7a1f897d2a1b9a32418586a1a3b409f1e34220c0c8cb9c5bf7",
     "bin/TandemTail.py": "f8a5aaf6e8273728ca1e72e3c0786575a12c732d73a53b3883f0ce285124a030",
@@ -58,6 +58,6 @@
     "environment.yml": "8bdc2cf1c077ba273a81912b92f9e8fc03f53d4d93b2b49896db99521350c7a8"
   },
   "repository": "https://github.com/Jianwei-Zhang/DEGAP",
-  "revision": "b6a7eb8bbd3abd6c62b353e1ad19c11287a8d73d",
+  "revision": "6a97e472ddcace44b1bd25114ce69fc998e34a68",
   "schema": "gpm.degap.runtime.v1"
 }

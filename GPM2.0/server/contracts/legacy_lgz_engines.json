@@ -2,7 +2,7 @@
   "current_degap_core": {
     "files_sha256": {
       "tools/degap_core/README.md": "bfabf07965924d999391e795f3eade9d62762c309d15ce91ea04b3b9efef8a23",
-      "tools/degap_core/SOURCE.json": "6cdf5deb1a0982877c6937cd423173d9b78d1cd89372c7753ff67d729097e31f",
+      "tools/degap_core/SOURCE.json": "35273fd67c405721bb079084777ccc06bbc51ad636f023874f555026d7ffda7d",
       "tools/degap_core/bin/AutoGapfiller.py": "45b6cab92fdf9fd5d5709defd6d842770f979c1b97ce2ad475954ff3b5e31190",
       "tools/degap_core/bin/AutoGapfillerPart1.py": "234752dcfda926be75e8602d03209219a39349e2c332ceb1f60db1023f72ad5d",
       "tools/degap_core/bin/AutoGapfillerPart2.py": "ff3842ca76adeb6b174f0112b305dbc673905b726ed56eda18957eabf90bee7c",
@@ -59,7 +59,7 @@
       "tools/degap_core/bin/selectRawReads.py": "da128f52a5cedd287bb96abc8ffb9acd046141929c1a31915bcd1c3fce635398",
       "tools/degap_core/environment.yml": "8bdc2cf1c077ba273a81912b92f9e8fc03f53d4d93b2b49896db99521350c7a8"
     },
-    "revision": "b6a7eb8bbd3abd6c62b353e1ad19c11287a8d73d"
+    "revision": "6a97e472ddcace44b1bd25114ce69fc998e34a68"
   },
   "engines": [
     {

@@ -3,7 +3,9 @@
 from array import array
 from bisect import bisect_left
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from functools import lru_cache
 import gzip
 import json
 import math
@@ -13,6 +15,7 @@ import re
 import shutil
 from statistics import median
 import subprocess
+import sys
 import tempfile
 
 from FamilyTools import content_hash
@@ -301,32 +304,145 @@ def _eval_primary_code(r, n, ctx, limits):
     return _PRIM_OK
 
 
-def _has_telomere_motif(seq, limits):
-    if not limits["motif"]:
-        return False
+@lru_cache(maxsize=32)
+def _telomere_motif_spec(motif, tel_mm):
     from TelSeekerPart1 import (
         _strand_patterns,
-        _exact_units,
         _one_mismatch_units,
         classify_read_by_terminal_telomere,
     )
 
-    motif = limits["motif"].upper()
-    if classify_read_by_terminal_telomere(seq, motif, limits["tel_n"], limits["tel_r"], limits["tel_mm"])[
+    upper_motif = motif.upper()
+    width = len(upper_motif)
+    strands = tuple(tuple(sorted(pats)) for pats in _strand_patterns(upper_motif))
+    matchers = tuple(_one_mismatch_units(pats, width) for pats in strands) if tel_mm else None
+    return upper_motif, width, strands, matchers, classify_read_by_terminal_telomere
+
+
+def _has_telomere_motif(seq, limits):
+    motif = limits["motif"]
+    if not motif:
+        return False
+    upper_motif, width, strands, matchers, classify_terminal = _telomere_motif_spec(
+        motif, limits["tel_mm"]
+    )
+    if classify_terminal(seq, upper_motif, limits["tel_n"], limits["tel_r"], limits["tel_mm"])[
         "passed"
     ]:
         return True
     # An interstitial tract may contain either orientation or imperfect units.
     # Retain even a pair of units separated by one damaged unit.
     upper = seq.upper()
-    matcher = _one_mismatch_units if limits["tel_mm"] else _exact_units
-    for patterns in _strand_patterns(motif):
-        previous = -len(seq) - len(motif) - 1
-        for hit in matcher(patterns, len(motif)).finditer(upper):
-            if hit.start() - previous <= len(motif):
+    if matchers is None:
+        # Exact mathematical equivalent to leftmost non-overlapping _exact_units().finditer(upper)
+        # using C str.find() across fixed-width cyclic rotations.
+        for pats in strands:
+            hits = []
+            for p in pats:
+                pos = upper.find(p)
+                while pos != -1:
+                    hits.append(pos)
+                    pos = upper.find(p, pos + 1)
+            if len(hits) < 2:
+                continue
+            hits.sort()
+            cur_end = 0
+            previous = -len(upper) - width - 1
+            for pos in hits:
+                if pos < cur_end:
+                    continue
+                if pos - previous <= width:
+                    return True
+                previous = pos + width
+                cur_end = pos + width
+        return False
+    for matcher in matchers:
+        previous = -len(upper) - width - 1
+        for hit in matcher.finditer(upper):
+            if hit.start() - previous <= width:
                 return True
             previous = hit.end()
     return False
+
+
+_PARALLEL_MOTIF_MIN_BYTES = 32 << 20
+
+
+def _telomere_motif_chunk_worker(args):
+    parent_str, start_byte, end_byte, start_ord, paf_ok_slice, limits = args
+    flagged = []
+    seen = 0
+    for local_i, (_, _, seq) in enumerate(iter_fasta_range(Path(parent_str), start_byte, end_byte)):
+        if local_i >= len(paf_ok_slice):
+            raise ValueError("FASTA chunk exceeded expected record count during motif scan")
+        if paf_ok_slice[local_i] and _has_telomere_motif(seq, limits):
+            flagged.append(start_ord + local_i)
+        seen = local_i + 1
+    if seen != len(paf_ok_slice):
+        raise ValueError("FASTA chunk record count mismatch during motif scan")
+    return flagged
+
+
+def _run_motif_scan_worker_stdio():
+    header = sys.stdin.buffer.readline()
+    if not header:
+        raise ValueError("Empty motif scan worker payload")
+    cfg = json.loads(header.decode("utf-8"))
+    mask = sys.stdin.buffer.read()
+    flagged = _telomere_motif_chunk_worker(
+        (cfg["parent"], cfg["start_byte"], cfg["end_byte"], cfg["start_ord"], mask, cfg["limits"])
+    )
+    sys.stdout.write(json.dumps(flagged))
+    sys.stdout.flush()
+
+
+def _dispatch_motif_chunk(args):
+    parent_str, start_byte, end_byte, start_ord, slice_bytes, limits = args
+    header = json.dumps(
+        {
+            "parent": parent_str,
+            "start_byte": start_byte,
+            "end_byte": end_byte,
+            "start_ord": start_ord,
+            "limits": limits,
+        },
+        separators=(",", ":"),
+    ).encode("utf-8") + b"\n"
+    proc = subprocess.run(
+        [sys.executable, "-B", str(Path(__file__).resolve()), "--motif-scan-worker"],
+        input=header + slice_bytes,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=True,
+    )
+    return json.loads(proc.stdout.decode("utf-8"))
+
+
+def _scan_telomere_motifs_parallel(parent, store, paf_ok_mask, limits, threads):
+    workers = min(max(1, int(threads)), 16)
+    count = len(store._rows)
+    if workers <= 1 or count == 0:
+        return None
+    step = max(1, (count + workers - 1) // workers)
+    chunks = []
+    start_byte = 0
+    start_ord = 0
+    for i, row in enumerate(store._rows.values()):
+        if i % step == 0:
+            start_byte = row[0]
+            start_ord = i
+        if (i + 1) % step == 0 or i + 1 == count:
+            end_byte = row[2]
+            slice_bytes = bytes(paf_ok_mask[start_ord : i + 1])
+            if any(slice_bytes):
+                chunks.append((str(parent), start_byte, end_byte, start_ord, slice_bytes, limits))
+    if not chunks:
+        return set()
+    flagged = set()
+    with ThreadPoolExecutor(max_workers=min(workers, len(chunks))) as pool:
+        for part in pool.map(_dispatch_motif_chunk, chunks):
+            flagged.update(part)
+    return flagged
 
 
 class PAFAccumulator:
@@ -384,8 +500,7 @@ class PAFAccumulator:
             elif s_s1 > self._max_sec_s1[idx]:
                 self._max_sec_s1[idx] = s_s1
 
-    def verdict(self, key_or_idx, seq):
-        idx = self._ordinal[key_or_idx] if isinstance(key_or_idx, str) else key_or_idx
+    def paf_verdict_idx(self, idx):
         flags = self._flags[idx]
         if not (flags & _FLAG_SEEN):
             return False, "unmapped"
@@ -409,6 +524,16 @@ class PAFAccumulator:
             return False, "chain_competition"
         if pf != _PRIM_OK:
             return False, _PRIM_REASONS[pf]
+        return True, "interior"
+
+    def paf_ok_mask(self):
+        return bytearray(1 if self.paf_verdict_idx(i)[0] else 0 for i in range(len(self._lengths)))
+
+    def verdict(self, key_or_idx, seq):
+        idx = self._ordinal[key_or_idx] if isinstance(key_or_idx, str) else key_or_idx
+        ok, reason = self.paf_verdict_idx(idx)
+        if not ok:
+            return False, reason
         if _has_telomere_motif(seq, self._limits):
             return False, "telomere_motif"
         return True, "interior"
@@ -655,19 +780,31 @@ def run(
         with ExitStack() as stack:
             store = stack.enter_context(FaiReadStore(parent, directory=tmp))
             accumulator = None
+            tel_motif_ordinals = None
             if single_part_ok:
                 read_lengths = {key: row[3] for key, row in store._rows.items()}
                 accumulator = PAFAccumulator(read_lengths, ctx, lim)
                 for rec in paf(alignments):
                     accumulator.add(rec)
-            dest = stack.enter_context(output.open("w")) if mode == "auto" else None
-            audit_stream = stack.enter_context(audit.open("wb"))
+                if lim["motif"] and int(threads) > 1 and parent.stat().st_size >= _PARALLEL_MOTIF_MIN_BYTES:
+                    tel_motif_ordinals = _scan_telomere_motifs_parallel(
+                        parent, store, accumulator.paf_ok_mask(), lim, int(threads)
+                    )
+            dest = stack.enter_context(output.open("w", buffering=4 << 20)) if mode == "auto" else None
+            audit_stream = stack.enter_context(audit.open("wb", buffering=1 << 20))
             ids = stack.enter_context(gzip.GzipFile(filename="", fileobj=audit_stream, mode="wb", mtime=0))
-            for key, desc, seq in iter_fasta_range(parent, 0, parent.stat().st_size):
+            for idx, (key, desc, seq) in enumerate(iter_fasta_range(parent, 0, parent.stat().st_size)):
                 if len(seq) != store.record_length(key):
                     raise ValueError("Parent index length mismatch: " + key)
                 if single_part_ok:
-                    yes, why = accumulator.verdict(key, seq)
+                    if tel_motif_ordinals is not None:
+                        if accumulator._ordinal.get(key) != idx:
+                            raise ValueError("Parent index order mismatch: " + key)
+                        yes, why = accumulator.paf_verdict_idx(idx)
+                        if yes and idx in tel_motif_ordinals:
+                            yes, why = False, "telomere_motif"
+                    else:
+                        yes, why = accumulator.verdict(key, seq)
                 else:
                     yes, why = False, fail_closed_reason
                 total += 1
@@ -795,3 +932,10 @@ def verify_parts(pool, parts):
     marker = Path(parts) / "subtraction-parts.json"
     if not marker.is_file() or json.loads(marker.read_text()) != parts_binding(pool, parts):
         raise ValueError("Changed or unbound subtracted FASTA parts: " + str(parts))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 2 and sys.argv[1] == "--motif-scan-worker":
+        _run_motif_scan_worker_stdio()
+        sys.exit(0)
+    raise SystemExit("Usage: ReadSubtraction.py --motif-scan-worker")
