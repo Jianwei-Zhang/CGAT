@@ -817,7 +817,9 @@ def run_step2(
         fail(f"unsupported Step2 repair mode: {repair_mode}")
     if mummer_scope not in MUMMER_SCOPES:
         fail(f"unsupported MUMmer scope: {mummer_scope}")
-    q_input_sha256 = sha256_file(workspace_join(server_dir, "grt/q/q1.fa"))
+    from .stage_metadata import trust_upstream, published_stage_row
+    q_input_sha256 = (published_stage_row(server_dir, "step1", donor_set["donor_set_id"])["q_output_sha256"]
+                      if trust_upstream() else sha256_file(workspace_join(server_dir, "grt/q/q1.fa")))
     if execution_profile not in EXECUTION_PROFILES:
         fail(f"unsupported execution profile: {execution_profile}")
     fingerprint_payload = {

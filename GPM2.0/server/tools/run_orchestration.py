@@ -28,6 +28,7 @@ RUN_STATES = (
     "failed",
     "interrupted",
     "stale",
+    "skipped",
 )
 
 LOG_EVENTS = (
@@ -37,6 +38,7 @@ LOG_EVENTS = (
     "TASK_START",
     "TASK_END",
     "SKIP_VALID",
+    "SKIP_BREAKPOINT",
     "CACHE_HIT",
     "RESUME",
     "SUCCESS",
@@ -126,6 +128,24 @@ def _unique_names(values: Iterable[str], label: str) -> tuple[str, ...]:
         seen.add(validated)
         result.append(validated)
     return tuple(result)
+
+
+STAGE_ALIASES = {
+    "prepare": LGZ_PREPARE_UNIT_ID, "q0": LGZ_PREPARE_UNIT_ID,
+    "step1": LGZ_STEP1_UNIT_ID, "step2": LGZ_STEP2_UNIT_ID, "step3": LGZ_STEP3_UNIT_ID,
+    "evidence": FINALIZE_EVIDENCE_UNIT_ID, "gap": "refinement", "refine": "refinement",
+    "tel": "telomere_refinement", "telomere": "telomere_refinement", "package": PACKAGE_FULL_UNIT_ID,
+}
+
+
+def breakpoint_index(ids, requested):
+    if requested is None:
+        return None
+    unit = STAGE_ALIASES.get(requested, requested)
+    for i, name in enumerate(ids):
+        if name == unit or name in LGZ_PREPARE_IDS and unit in LGZ_PREPARE_IDS:
+            return i
+    raise OrchestrationContractError(f"unknown breakpoint {requested!r}; available units: {', '.join(ids)}")
 
 
 def build_unit_plan(

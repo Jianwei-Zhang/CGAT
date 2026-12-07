@@ -481,7 +481,14 @@ def build(source_root: Path, staging_root: Path, include_fasta: bool, *, include
         # One authority per build, before any staging is touched. The delivery CLI
         # also validates legacy v2; internal v2 projections keep their old contract.
         from lgz_contract import validate_contract
-        validate_contract(source_root)
+        from lgz_core.contract.validation_pass import CHANNEL_ENV, can_reuse_validation
+        package_unit = os.environ.get("GPM_REPORT_UNIT_ID") in {"package_full", "package_light"}
+        if not (package_unit and can_reuse_validation(os.environ.get(CHANNEL_ENV), source_root,
+                                                      os.environ.get("GPM_REPORT_RUN_ID"))):
+            if package_unit:
+                validate_contract(source_root, runtime=True)
+            else:
+                validate_contract(source_root)
     if staging_root.exists():
         shutil.rmtree(staging_root)
     staging_root.mkdir(parents=True)

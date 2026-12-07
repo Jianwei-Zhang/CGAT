@@ -108,6 +108,13 @@ def write_atomic(path: Path, data: bytes, mode: int = 0o644) -> None:
 
 
 def engine_hash(tools: Path) -> str:
+    # Read the installed protocol, not the updater process's imported module.
+    marker = tools / "lgz_compat.py"
+    if marker.is_file():
+        import re
+        m = re.search(r'^ENGINE_PROTOCOL_SHA256 = "([a-f0-9]{64})"$', marker.read_text(), re.M)
+        if m:
+            return m[1]
     try:
         from lgz_compat import engine_source_files
     except ModuleNotFoundError:

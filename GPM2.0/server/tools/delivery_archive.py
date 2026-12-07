@@ -105,11 +105,31 @@ def delivery_path(root: Path, kind: str) -> Path:
     return root.parent / f"{root.name}{suffix}.{format_name}"
 
 
-def _write_tar_gz(output: Path, threads: int, populate) -> None:
+@contextlib.contextmanager
+def compressed_output(path):
+    """Hash while persisting compressor output. Drain concurrently with tar input."""
+    from concurrent.futures import ThreadPoolExecutor
+    read_fd, write_fd = os.pipe()
+    digest = hashlib.sha256()
+    def drain():
+        with os.fdopen(read_fd, "rb") as src, path.open("wb") as dst:
+            for chunk in iter(lambda: src.read(1024 * 1024), b""):
+                dst.write(chunk)
+                digest.update(chunk)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        done = pool.submit(drain)
+        try:
+            with os.fdopen(write_fd, "wb") as out:
+                yield out, digest
+        finally:
+            done.result()
+
+
+def _write_tar_gz(output: Path, threads: int, populate) -> str:
     pigz = shutil.which("pigz")
     if pigz is None:
         raise RuntimeError("pigz is required for tar.gz delivery; run server/install.sh or select --archive-format zip")
-    with output.open("wb") as handle, tempfile.TemporaryFile() as errors:
+    with compressed_output(output) as (handle, digest), tempfile.TemporaryFile() as errors:
         process = subprocess.Popen(
             [pigz, "-6", "-p", str(threads), "-c"], stdin=subprocess.PIPE, stdout=handle, stderr=errors,
         )
@@ -134,15 +154,29 @@ def _write_tar_gz(output: Path, threads: int, populate) -> None:
             with contextlib.suppress(BrokenPipeError):
                 process.stdin.close()
 
+    return digest.hexdigest()
 
-def create_archive(staging: Path, output: Path, format_name: str, threads: int) -> None:
+def create_archive(staging: Path, output: Path, format_name: str, threads: int) -> str:
     output.parent.mkdir(parents=True, exist_ok=True)
-    if format_name == "tar.gz":
-        _write_tar_gz(output, threads, lambda archive: archive.add(staging, arcname=staging.name))
-    elif format_name == "zip":
-        subprocess.run(["zip", "-rq", str(output.resolve()), staging.name], cwd=staging.parent, check=True)
-    else:
-        raise ValueError(f"unsupported archive format: {format_name}")
+    # A failed compressor must not truncate an existing delivery or create a checkpoint.
+    with tempfile.TemporaryDirectory(prefix=".compress-", dir=output.parent) as private:
+        tmp = Path(private) / "archive"
+        if format_name == "tar.gz":
+            sha = _write_tar_gz(tmp, threads, lambda archive: archive.add(staging, arcname=staging.name))
+            magic = b"\x1f\x8b"
+        elif format_name == "zip":
+            with compressed_output(tmp) as (handle, digest):
+                subprocess.run(["zip", "-rq", "-", staging.name], stdout=handle, cwd=staging.parent, check=True)
+            sha = digest.hexdigest()
+            magic = b"PK\x03\x04"
+        else:
+            raise ValueError(f"unsupported archive format: {format_name}")
+        with tmp.open("rb") as stream:
+            if stream.read(len(magic)) != magic:
+                raise ValueError(f"compressor did not produce a {format_name} archive")
+        os.replace(tmp, output)
+        return sha
+
 
 
 def attach_tar_report(source: Path, output: Path, root: Path, report_files: list[Path], threads: int) -> None:

@@ -23,9 +23,16 @@ except ModuleNotFoundError:
 import argparse
 import json
 import os
+import re
+
+try:
+    from runtime_verification import strict_verify, paf_edges
+except ModuleNotFoundError:
+    from .runtime_verification import strict_verify, paf_edges
 import shlex
 import shutil
 import subprocess
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 
@@ -42,6 +49,21 @@ except ModuleNotFoundError:  # Imported as server.tools.grt_evidence_package.
     from .lgz_core import *
     from .lgz_core.common import *
 
+
+from functools import lru_cache
+from contextvars import ContextVar
+
+_prepared_hashes = ContextVar("prepared_hashes", default={})
+
+@lru_cache(maxsize=8192)
+def _digest_at(path, size, mtime, inode):
+    return sha256_file(path)
+
+def artifact_digest(path):
+    st = path.stat()
+    path = path.resolve()
+    return (_prepared_hashes.get().get((path, st.st_size, st.st_mtime_ns))
+            or _digest_at(path, st.st_size, st.st_mtime_ns, st.st_ino))
 
 ENGINE_VERSION = 3
 DISPLAY_PRESET = "asm5"
@@ -68,6 +90,10 @@ DATASET_FIELDS = [
     "fai_relpath",
     "self_alignment_available",
 ]
+
+
+def source_length(sequence_or_length):
+    return sequence_or_length if isinstance(sequence_or_length, int) else len(sequence_or_length)
 
 
 def json_list(values: list[str]) -> str:
@@ -229,8 +255,8 @@ def accepted_source_cards(
     return cards
 
 
-def parse_source_paf(path: Path, contig: str, source_length: int) -> list[dict[str, object]]:
-    hits: list[dict[str, object]] = []
+def index_source_paf(path: Path, wanted):
+    hits = defaultdict(list)
     if not path.is_file():
         fail(f"source-vs-reference PAF is missing: {path}")
     with path.open(encoding="utf-8") as handle:
@@ -241,8 +267,10 @@ def parse_source_paf(path: Path, contig: str, source_length: int) -> list[dict[s
             fields = line.split("\t")
             if len(fields) < 12:
                 fail(f"invalid PAF row at {path}:{line_number}")
-            if fields[0] != contig:
+            contig = fields[0]
+            if contig not in wanted:
                 continue
+            source_length = wanted[contig]
             try:
                 qlen, qstart, qend = map(int, fields[1:4])
                 tlen, tstart, tend = map(int, fields[6:9])
@@ -263,7 +291,7 @@ def parse_source_paf(path: Path, contig: str, source_length: int) -> list[dict[s
                 if strand == "+"
                 else tstart + 1 - source_length + qend
             )
-            hits.append(
+            hits[contig].append(
                 {
                     "target": fields[5],
                     "target_start": tstart + 1,
@@ -279,6 +307,7 @@ def parse_source_paf(path: Path, contig: str, source_length: int) -> list[dict[s
     return hits
 
 
+@lru_cache(maxsize=256)
 def alignment_profile(server_dir: Path, dataset_name: str) -> tuple[str, str, str]:
     options = {
         row["key"]: row["value"]
@@ -296,12 +325,14 @@ def build_ref_evidence(
     source_sequence: str,
     dataset_row: dict[str, str],
     reference_row: dict[str, str],
+    hits=None,
 ) -> tuple[dict[str, object], str, int]:
     dataset = str(card["dataset_name"])
     contig = str(card["contig_name"])
     target_chr = str(card["target_chr"])
     paf_path = workspace_join(server_dir, f"runs/{dataset}_vs_ref/result.paf")
-    hits = parse_source_paf(paf_path, contig, len(source_sequence))
+    if hits is None:
+        hits = index_source_paf(paf_path, {contig:source_length(source_sequence)})[contig]
     target_hits = [hit for hit in hits if hit["target"] == target_chr]
     hit_chromosomes = sorted({str(hit["target"]) for hit in hits})
     if target_hits:
@@ -358,7 +389,7 @@ def build_ref_evidence(
     }
     evidence_id = stable_id(
         "grt-ref-profile",
-        [card["source_card_key"], sha256_file(paf_path), parameters],
+        [card["source_card_key"], artifact_digest(paf_path), parameters],
         24,
     )
     row = {
@@ -369,14 +400,14 @@ def build_ref_evidence(
         "q_version": "",
         "q_source_sha256": "",
         "query_artifact_relpath": dataset_row["fasta_relpath"],
-        "query_sha256": sha256_file(dataset_path),
+        "query_sha256": artifact_digest(dataset_path),
         "donor_set_id": "",
         "target_artifact_relpath": reference_row["fasta_relpath"],
-        "target_sha256": sha256_file(reference_path),
+        "target_sha256": artifact_digest(reference_path),
         "source_dataset": dataset,
         "source_contig": contig,
         "source_start": 1,
-        "source_end": len(source_sequence),
+        "source_end": source_length(source_sequence),
         "orientation": card["orientation"],
         "target_chr": evidence_target_chr,
         "target_start": target_start,
@@ -386,7 +417,7 @@ def build_ref_evidence(
         "preset": preset,
         "parameters_json": canonical_json(parameters),
         "raw_artifact_relpath": relative(server_dir, paf_path),
-        "raw_artifact_sha256": sha256_file(paf_path),
+        "raw_artifact_sha256": artifact_digest(paf_path),
         "coordinate_system": "paf_0_based_half_open",
         "projection_status": "projected",
     }
@@ -439,7 +470,7 @@ def existing_display_evidence(
         }
         evidence_id = stable_id(
             "grt-display-existing",
-            [card["source_card_key"], relative(server_dir, paf_path), sha256_file(paf_path)],
+            [card["source_card_key"], relative(server_dir, paf_path), artifact_digest(paf_path)],
             24,
         )
         results.append(
@@ -451,14 +482,14 @@ def existing_display_evidence(
                 "q_version": "",
                 "q_source_sha256": "",
                 "query_artifact_relpath": relative(server_dir, right_fasta),
-                "query_sha256": sha256_file(right_fasta),
+                "query_sha256": artifact_digest(right_fasta),
                 "donor_set_id": "",
                 "target_artifact_relpath": relative(server_dir, left_fasta),
-                "target_sha256": sha256_file(left_fasta),
+                "target_sha256": artifact_digest(left_fasta),
                 "source_dataset": source_dataset,
                 "source_contig": card["contig_name"],
                 "source_start": 1,
-                "source_end": len(source_sequence),
+                "source_end": source_length(source_sequence),
                 "orientation": card["orientation"],
                 "target_chr": chr_name,
                 "target_start": "",
@@ -468,7 +499,7 @@ def existing_display_evidence(
                 "preset": preset,
                 "parameters_json": canonical_json(parameters),
                 "raw_artifact_relpath": relative(server_dir, paf_path),
-                "raw_artifact_sha256": sha256_file(paf_path),
+                "raw_artifact_sha256": artifact_digest(paf_path),
                 "coordinate_system": "paf_0_based_half_open",
                 "projection_status": "native",
             }
@@ -509,8 +540,8 @@ def run_display_minimap(
         "display-pairwise",
         {
             "engine_version": ENGINE_VERSION,
-            "query_sha256": sha256_file(query_path),
-            "target_sha256": sha256_file(target_path),
+            "query_sha256": artifact_digest(query_path),
+            "target_sha256": artifact_digest(target_path),
             "tool_sha256": executable["sha256"],
             "command": command[1:],
         },
@@ -522,34 +553,41 @@ def run_display_minimap(
             checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
             cached = (
                 checkpoint.get("fingerprint") == fingerprint
-                and checkpoint.get("result_sha256") == sha256_file(result_path)
+                and checkpoint.get("result_sha256") == artifact_digest(result_path)
             )
         except json.JSONDecodeError:
             cached = False
     if not cached:
         # Preserve the prepared command in the historical cache identity.
         command[command.index("-t") + 1] = str(execution_threads(threads) if mapper_threads is None else mapper_threads)
-        (run_dir / "command.txt").write_text(shlex.join(command) + "\n", encoding="utf-8", newline="")
-        with (run_dir / "stdout.log").open("w", encoding="utf-8") as stdout_handle, (
-            run_dir / "stderr.log"
-        ).open("w", encoding="utf-8") as stderr_handle:
-            completed = subprocess.run(
-                command,
-                check=False,
-                cwd=run_dir,
-                stdout=stdout_handle,
-                stderr=stderr_handle,
-                text=True,
-            )
-        if completed.returncode != 0 or not result_path.is_file():
-            fail(f"display minimap2 failed ({completed.returncode}): {run_dir}")
+        # A killed mapper cannot replace a previously committed PAF or turn
+        # a partial new stream into an apparent zero-exit cache hit.
+        with tempfile.TemporaryDirectory(prefix=".mapping-", dir=run_dir) as temporary:
+            staged = Path(temporary) / "result.paf"
+            command[command.index("-o") + 1] = str(staged)
+            (run_dir / "command.txt").write_text(shlex.join(command) + "\n", encoding="utf-8", newline="")
+            with (run_dir / "stdout.log").open("w", encoding="utf-8") as stdout_handle, (
+                run_dir / "stderr.log"
+            ).open("w", encoding="utf-8") as stderr_handle:
+                completed = subprocess.run(
+                    command,
+                    check=False,
+                    cwd=run_dir,
+                    stdout=stdout_handle,
+                    stderr=stderr_handle,
+                    text=True,
+                )
+            if completed.returncode != 0 or not staged.is_file():
+                fail(f"display minimap2 failed ({completed.returncode}): {run_dir}")
+            paf_edges(staged, allow_empty=True)
+            os.replace(staged, result_path)
         atomic_write_json(
             checkpoint_path,
             {
                 "workflow": WORKFLOW,
                 "engine_version": ENGINE_VERSION,
                 "fingerprint": fingerprint,
-                "result_sha256": sha256_file(result_path),
+                "result_sha256": artifact_digest(result_path),
             },
         )
     return query_path, target_path, result_path
@@ -598,7 +636,7 @@ def supplemental_pair(server_dir, minimap, threads, card, source_sequence, targe
     }
     evidence_id = stable_id(
         "grt-display-supplement",
-        [card["source_card_key"], target_dataset, sha256_file(paf_path)],
+        [card["source_card_key"], target_dataset, artifact_digest(paf_path)],
         24,
     )
     return {
@@ -609,14 +647,14 @@ def supplemental_pair(server_dir, minimap, threads, card, source_sequence, targe
         "q_version": "",
         "q_source_sha256": "",
         "query_artifact_relpath": relative(server_dir, query_path),
-        "query_sha256": sha256_file(query_path),
+        "query_sha256": artifact_digest(query_path),
         "donor_set_id": "",
         "target_artifact_relpath": relative(server_dir, target_path),
-        "target_sha256": sha256_file(target_path),
+        "target_sha256": artifact_digest(target_path),
         "source_dataset": card["dataset_name"],
         "source_contig": card["contig_name"],
         "source_start": 1,
-        "source_end": len(source_sequence),
+        "source_end": source_length(source_sequence),
         "orientation": card["orientation"],
         "target_chr": card["target_chr"],
         "target_start": "",
@@ -626,10 +664,34 @@ def supplemental_pair(server_dir, minimap, threads, card, source_sequence, targe
         "preset": DISPLAY_PRESET,
         "parameters_json": canonical_json(parameters),
         "raw_artifact_relpath": relative(server_dir, paf_path),
-        "raw_artifact_sha256": sha256_file(paf_path),
+        "raw_artifact_sha256": artifact_digest(paf_path),
         "coordinate_system": "paf_0_based_half_open",
         "projection_status": "native",
     }
+
+
+def indexed_sources(root, datasets, wanted):
+    """Read only supplemental contigs; FAI offsets count bytes including wrapped line endings."""
+    result = {}
+    for row in datasets:
+        ds = row["dataset_name"]
+        with workspace_join(root, row["fai_relpath"]).open() as index, workspace_join(root, row["fasta_relpath"]).open("rb") as fa:
+            for line in index:
+                name, length, offset, bases, width, *_ = line.rstrip().split("\t")
+                if (ds, name) not in wanted:
+                    continue
+                length, offset, bases, width = map(int, (length, offset, bases, width))
+                if length <= 0 or bases <= 0 or width < bases or offset < 0:
+                    fail(f"invalid FAI for {ds}:{name}")
+                fa.seek(offset)
+                raw = fa.read(length + (length - 1) // bases * (width - bases))
+                sequence = raw.translate(None, b"\r\n").decode("ascii").upper()
+                if len(sequence) != length or ">" in sequence:
+                    fail(f"inconsistent indexed sequence for {ds}:{name}")
+                result[ds, name] = sequence
+    if result.keys() != wanted:
+        fail("missing supplemental source in FASTA index")
+    return result
 
 
 def visible_members(
@@ -670,6 +732,29 @@ def cleanup_stale_display_dirs(server_dir: Path, cards: list[dict[str, object]])
 
 
 def execute(args: argparse.Namespace) -> None:
+    root = args.server_dir.resolve()
+    receipt = workspace_join(root, "grt/checkpoints/donor_freeze.json")
+    known = {}
+    if not strict_verify() and receipt.is_file():
+        cp = json.loads(receipt.read_bytes())
+        stamps = cp.get("input_stamps", {})
+        if cp.get("status") == "success" and stamps:
+            for r in cp["fingerprint_payload"]["inputs"]:
+                name = r["path"]
+                stamp, digest = stamps.get(name), r.get("sha256")
+                if (isinstance(stamp, list) and len(stamp) == 2 and all(type(n) is int for n in stamp)
+                        and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)):
+                    known[((root / name).resolve(), *stamp)] = digest
+    token = _prepared_hashes.set(known)
+    try:
+        _execute(args)
+    finally:
+        _prepared_hashes.reset(token)
+        _digest_at.cache_clear()
+        alignment_profile.cache_clear()
+
+
+def _execute(args: argparse.Namespace) -> None:
     server_dir = args.server_dir.resolve()
     package = read_single(workspace_join(server_dir, "metadata/package.tsv"))
     if (
@@ -682,13 +767,6 @@ def execute(args: argparse.Namespace) -> None:
 
     defer_validation = (os.environ.get(DEFER_ENV) == "1" and os.environ.get("GPM_REPORT_UNIT_ID") == "finalize_evidence"
             and os.environ.get("GPM_REPORT_RUN_ID"))
-    if not defer_validation and package["schema_version"] in {"3", "4"}:
-        try:
-            from lgz_core.q0_publication import validate_prepared_q0
-        except ModuleNotFoundError:
-            from .lgz_core.q0_publication import validate_prepared_q0
-        validate_prepared_q0(server_dir)
-
     dataset_rows = read_tsv(workspace_join(server_dir, "metadata/datasets.tsv"), DATASET_FIELDS)
     datasets = {row["dataset_name"]: row for row in dataset_rows}
     reference = read_single(
@@ -718,7 +796,6 @@ def execute(args: argparse.Namespace) -> None:
             )
         assignments[source_key].add(chromosome)
         assignment_baselines[baseline_key] = (row["source_orientation"], anchor_start)
-    sources = source_catalog(server_dir)
     events = read_events(workspace_join(server_dir, "metadata/grt_events.jsonl"))
     final_path = json.loads(
         (workspace_join(server_dir, "metadata/grt_final_path.json")).read_text(encoding="utf-8")
@@ -734,7 +811,21 @@ def execute(args: argparse.Namespace) -> None:
         events, assignments, final_segment_anchors(final_path), assignment_baselines,
         final_path=final_path, q0_lineage=q0_lineage,
     )
-    visible = visible_members(cards, assignment_rows, sources)
+    needs_supplement = any(card["placement_mode"] != "normal" for card in cards)
+    try:
+        from lgz_app_package import validate_source_locators
+    except ModuleNotFoundError:
+        from .lgz_app_package import validate_source_locators
+    lengths = validate_source_locators(server_dir)
+    sources, visible = {}, {}
+    if needs_supplement:
+        supplement = [c for c in cards if c["placement_mode"] != "normal"]
+        targets = {c["target_chr"] for c in supplement}
+        members = [r for r in assignment_rows if r["assigned_chr_name"] in targets]
+        required = {(r["dataset_name"], r["seq_name"]) for r in members}
+        required.update((c["dataset_name"], c["contig_name"]) for c in supplement)
+        sources = indexed_sources(server_dir, dataset_rows, required)
+        visible = visible_members(supplement, members, sources)
     cleanup_stale_display_dirs(server_dir, cards)
 
     evidence_rows = [
@@ -742,22 +833,25 @@ def execute(args: argparse.Namespace) -> None:
         for row in read_tsv(workspace_join(server_dir, "metadata/grt_evidence_registry.tsv"), EVIDENCE_FIELDS)
         if row["evidence_type"] not in {"grt_usage_ref_profile", "grt_usage_display_pairwise"}
     ]
-    needs_supplement = any(
-        card["placement_mode"] in {"grt_promoted", "cross_chr_grt_usage"}
-        for card in cards
-    )
     minimap = {**executable_identity(args.minimap2), **project_policy(server_dir)} if needs_supplement else None
     supplements = supplemental_rows_by_card(server_dir, cards, sources, dataset_rows, visible, minimap, args.threads)
+    wanted = defaultdict(dict)
+    for card in cards:
+        d, c = card["dataset_name"], card["contig_name"]
+        wanted[d][c] = lengths[d, c]
+    indexed = {d:index_source_paf(workspace_join(server_dir, f"runs/{d}_vs_ref/result.paf"), lengths)
+               for d, lengths in wanted.items()}
     output_cards: list[dict[str, object]] = []
     for card in cards:
         source_key = (str(card["dataset_name"]), str(card["contig_name"]))
-        source_sequence = sources[source_key]
+        source_sequence = lengths[source_key]
         ref_row, ref_status, evidence_anchor = build_ref_evidence(
             server_dir,
             card,
             source_sequence,
             datasets[source_key[0]],
             reference,
+            indexed[source_key[0]][source_key[1]],
         )
         evidence_rows.append(ref_row)
         if card["placement_mode"] == "normal":
@@ -832,11 +926,11 @@ def execute(args: argparse.Namespace) -> None:
     atomic_write_tsv(metadata / "grt_tool_versions.tsv", TOOL_FIELDS, tool_rows)
     # The caller still validates everything before reporting success. Standalone
     # calls (including add_dataset) validate and publish their own summary.
-    if defer_validation and package["schema_version"] != "6":
+    if defer_validation:
         print(READY, flush=True)
         return
     try:
-        summary = validate_contract(server_dir, publication=True)
+        summary = validate_contract(server_dir, publication=True, runtime=True)
     except ContractError as exc:
         fail(str(exc))
     atomic_write_json(metadata / "grt_contract_summary.json", summary)
@@ -848,7 +942,10 @@ def main() -> None:
     parser.add_argument("--server-dir", required=True, type=Path)
     parser.add_argument("--minimap2", default="minimap2")
     parser.add_argument("--threads", type=int, default=10)
+    parser.add_argument("--strict-verify", action="store_true")
     args = parser.parse_args()
+    if args.strict_verify:
+        os.environ["CGAT_STRICT_VERIFY"] = "1"
     if args.threads < 1:
         fail("threads must be a positive integer")
     execute(args)

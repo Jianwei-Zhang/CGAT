@@ -38,11 +38,12 @@ def _stamp(path):
     return stamp
 
 
-def verified_baseline(root):
+def verified_baseline(root, *, fast=False):
     """Fail closed if a certified baseline exists but no longer proves closure.
 
     A process-local stat fence avoids rehashing the same multi-GB baseline at
-    launch, reference handoff and dispatch. A new process always checks bytes.
+    launch, reference handoff and dispatch. Fast resume verifies the migration
+    receipt/plan binding only; the migration audit still checks the full closure.
     """
     root = Path(root).resolve()
     layout = WorkspaceLayout.detect(root)
@@ -75,6 +76,8 @@ def verified_baseline(root):
         finalizer = [i for i, row in enumerate(rows) if row["unit_id"] == "finalize_evidence"]
         if len(finalizer) != 1 or rows[:finalizer[0] + 1] != proof["prefix"] or rows != proof["execution_plan"]:
             raise LayoutError("certified original-engine scientific execution plan changed")
+        if fast:
+            return proof  # Original engine prefix remains frozen, never recomputed.
         files = []
         for row in proof["scientific_files"]:
             path = layout.path(relative_path(row["destination"]))

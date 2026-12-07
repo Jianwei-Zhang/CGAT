@@ -11,6 +11,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch as verify_env
 import zipfile
 from unittest.mock import patch
 
@@ -78,6 +79,7 @@ class DeliveryArchiveTests(unittest.TestCase):
             with self.assertRaises(gzip.BadGzipFile):
                 validate_tar_archive(output, {'gpm_server/payload'})
 
+    @verify_env.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_tar_integrity_and_receipt_share_one_read_and_refuse_a_replaced_archive(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

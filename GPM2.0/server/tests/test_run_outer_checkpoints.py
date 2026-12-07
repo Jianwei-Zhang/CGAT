@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch as verify_env
 from pathlib import Path
 from unittest import mock
 
@@ -187,6 +188,7 @@ class OuterCheckpointTests(unittest.TestCase):
                 if numbered:
                     self.assertFalse((server / "runs").exists())
 
+    @verify_env.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_reference_checkpoint_reuses_valid_empty_paf_and_rejects_corruption(self):
         with tempfile.TemporaryDirectory() as temporary:
             server, fake_bin = self.make_server(Path(temporary))
@@ -248,6 +250,7 @@ class OuterCheckpointTests(unittest.TestCase):
                     self.assertNotEqual(prepared.input_fingerprint, changed.input_fingerprint)
                     self.assertFalse(changed_manager.validate(changed)[0])
 
+    @verify_env.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_assignment_and_chromosome_output_manifests_are_hash_validated(self):
         with tempfile.TemporaryDirectory() as temporary:
             server, fake_bin = self.make_server(Path(temporary))
@@ -325,6 +328,7 @@ class OuterCheckpointTests(unittest.TestCase):
             write(output, "changed\n")
             self.assertFalse(manager.validate(active)[0])
 
+    @verify_env.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_grt_stage_mapping_requires_checkpoint_status_and_output_hashes(self):
         with tempfile.TemporaryDirectory() as temporary:
             server, _fake_bin = self.make_server(Path(temporary))

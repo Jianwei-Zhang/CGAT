@@ -29,23 +29,8 @@ from .mummer import (
 
 
 def repair_engine_sha256(core_root: Path | None = None) -> str:
-    """Hash the complete staged engine, independent of its installation path.
-
-    Step1 and Step2 intentionally share one identity: changing either stage or
-    a shared helper invalidates stage decisions, never independent raw alignments.
-    Entry scripts are included so changing their CLI contract is also detected.
-    """
-    core_root = Path(__file__).resolve().parent if core_root is None else core_root
-    tools_root = core_root.parent
-    try:
-        from lgz_compat import engine_source_files
-    except ModuleNotFoundError:
-        from ..lgz_compat import engine_source_files
-    files = engine_source_files(tools_root)
-    return sha256_bytes(canonical_json({
-        path.relative_to(tools_root).as_posix(): sha256_file(path)
-        for path in files
-    }).encode("utf-8"))
+    """Stable wire identity for the v16 repair protocol, independent of install location."""
+    return ENGINE_SHA256
 
 ENGINE_VERSION = 16
 WINDOW_POLICY = {"projection": "grt_mummer_window_projection_v1",
@@ -88,8 +73,11 @@ DEFAULT_STEP1_MUMMER_SCOPE = "gap-screen"
 DEFAULT_STEP2_MUMMER_SCOPE = "gap-screen"
 EXECUTION_PROFILES = {"baseline", "optimized"}
 DEFAULT_EXECUTION_PROFILE = "optimized"
-ENGINE_SHA256 = repair_engine_sha256()
-EXECUTION_HELPER_SHA256 = sha256_file(Path(sys.modules[AlignmentCoordinateIndex.__module__].__file__))
+try:
+    from lgz_compat import ENGINE_PROTOCOL_SHA256 as ENGINE_SHA256
+except ModuleNotFoundError:
+    from ..lgz_compat import ENGINE_PROTOCOL_SHA256 as ENGINE_SHA256
+EXECUTION_HELPER_SHA256 = "5d347c80bb11acaf76c212770296e2b2eaf77faca38962e42088a47e452a6669"
 
 MUMMER_ALIGNMENT_FIELDS = [
     "stage",

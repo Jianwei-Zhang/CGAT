@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest.mock import patch as verify_env
 from pathlib import Path
 
 
@@ -125,6 +126,7 @@ class RunAllRunnerTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("legacy-wrapper-ran", result.stdout)
 
+    @verify_env.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_parallel_chromosomes_share_budget_keep_reports_and_resume(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -426,8 +428,9 @@ Path('result.paf').write_text('query\\t10\\t0\\t10\\t+\\ttarget\\t12\\t1\\t11\\t
             repeat = self.run_runner(server)
             self.assertEqual(repeat.returncode, 0, repeat.stderr)
             repeat_log = (server / "logs/run_all.log").read_text(encoding="utf-8")
-            self.assertIn("[RESUME] [run_all] rechecking the prepared execution plan", repeat_log)
+            self.assertIn("[RESUME] [run_all] resuming the prepared execution plan", repeat_log)
 
+    @verify_env.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_outer_checkpoint_skips_valid_ref_and_reruns_corrupt_output(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -731,6 +734,7 @@ write_status(stages)
             self.assertIn("detail=logs/run_all.log", log)
             self.assertIn("rerun='bash", log)
 
+    @verify_env.dict(os.environ, CGAT_STRICT_VERIFY="1")
     def test_grt_cache_hit_requires_valid_authoritative_checkpoints(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

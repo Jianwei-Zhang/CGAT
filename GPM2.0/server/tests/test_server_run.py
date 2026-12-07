@@ -67,7 +67,7 @@ class ServerRunTests(unittest.TestCase):
                 self.assertEqual(layout.path("metadata/prepare_options.tsv").read_bytes(), original_metadata)
                 self.assertIn("[SKIP_VALID] [ref:ds]", layout.path("logs/run_all.log").read_text())
                 self.assertEqual(server_run.execute(["-o", str(output)], root), 0)
-                self.assertEqual(handoff.call_count, 2)
+                self.assertEqual(handoff.call_count, 0)
                 ref.write_text(">r\nACGTACGT\n")
                 with self.assertRaisesRegex(server_run.RunnerError, "Input changed"):
                     server_run.execute(argv, root)

@@ -82,7 +82,8 @@ def validate_runtime(root):
                 ("unvalidated_branch_runtime","closed_pending_final_acceptance"),
                 ("source_checked_recovery_runtime",pub.POLICY))
             or value.get("scope")!="initial_reference_asm10_only"
-            or value.get("files_sha256")!=runtime_files(root)):
+            or (value["runtime_protocol_version"] != 1 if "runtime_protocol_version" in value
+                else value.get("files_sha256") != runtime_files(root))):
         raise wa.ExperimentError("branch runtime source/contract mismatch")
     binding = None
     platform, digest = value.get("native_companion_platform"), value.get("native_companion_sha256")
@@ -100,7 +101,8 @@ def validate_runtime(root):
             not isinstance(digest, str) or not HASH.fullmatch(digest)
             or platform not in ("linux-x86_64", "linux-aarch64")):
         raise wa.ExperimentError("branch runtime native companion binding mismatch")
-    return {"path":str(path),"sha256":hashlib.sha256(raw).hexdigest(),"files_sha256":value["files_sha256"],
+    return {"path":str(path),"sha256":hashlib.sha256(raw).hexdigest(),"files_sha256":value.get("files_sha256", {}),
+            "runtime_protocol_version":value.get("runtime_protocol_version"),
             "recovered_output_admission":value["recovered_output_admission"],
             "approximate_output_admission":value.get("approximate_output_admission"),
             "ordinary_output_admission":value.get("ordinary_output_admission"),
@@ -301,7 +303,7 @@ def alignment_policy_receipt(result, runtime, requested_options, policy, output_
                                            for role in ("origin", "execution")}} if transition is not None else {}),
         "input_sha256": {name: result[name]["sha256"] for name in ("query", "reference", "tool")
                          if result.get(name, {}).get("sha256")},
-        "runtime_source_profile": hashlib.sha256(json.dumps(runtime["files_sha256"], sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+        "runtime_source_profile": hashlib.sha256(json.dumps(runtime.get("runtime_protocol_version") or runtime["files_sha256"], sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
         "scientific_accuracy_proven": False}
 
 

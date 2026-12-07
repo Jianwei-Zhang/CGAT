@@ -17,6 +17,11 @@ import csv
 import errno
 import json
 import os
+
+try:
+    from runtime_verification import strict_verify
+except ModuleNotFoundError:
+    from .runtime_verification import strict_verify
 import shutil
 import signal
 import socket
@@ -37,7 +42,7 @@ from minimap2_diagnostics import (CIGAR_ASSERTION_CODE, CIGAR_ASSERTION_HINT,
                                   changed_log_hint, cigar_assertion_hint, log_identity, runtime_snapshot)
 from run_outer_checkpoints import OuterCheckpointManager, PreparedOuterCheckpoint
 from lgz_core.contract.validation_pass import CHANNEL_ENV, DEFER_ENV, READY
-from run_orchestration import LGZ_PREPARE_IDS, LGZ_PREPARE_UNIT_ID, OrchestrationContractError, atomic_write_json
+from run_orchestration import breakpoint_index, LGZ_PREPARE_IDS, LGZ_PREPARE_UNIT_ID, OrchestrationContractError, atomic_write_json
 from server_report import ReportSession, finalize_delivery_archives_from_staging
 from alignment_tasks import (AdaptiveDispatcher, AlignmentPlan, AlignmentTask, dispatch_environment,
                              load_task_plan, run_tasks)
@@ -123,7 +128,7 @@ def validate_relative_path(value: str, label: str) -> str:
     return path.as_posix()
 
 
-def load_plan(server_dir: Path) -> list[PlanUnit]:
+def load_plan(server_dir: Path, from_stage=None) -> list[PlanUnit]:
     layout = WorkspaceLayout.detect(server_dir)
     plan_path = layout.path(".run_all/plan.tsv")
     if not plan_path.is_file():
@@ -141,6 +146,7 @@ def load_plan(server_dir: Path) -> list[PlanUnit]:
     if not rows:
         raise RunnerError("execution plan contains no units")
 
+    breakpoint_index([r.get("unit_id", "") for r in rows], from_stage)
     units: list[PlanUnit] = []
     seen: set[str] = set()
     for row in rows:
@@ -160,11 +166,17 @@ def load_plan(server_dir: Path) -> list[PlanUnit]:
         )
         command_relpath = layout.relative(command_relpath)
         detail_relpath = layout.relative(detail_relpath)
-        command_path = layout.path(command_relpath)
-        if not command_path.is_file():
-            raise RunnerError(f"command script for {unit_id} is missing: {command_path}")
+        if from_stage is None and not layout.path(command_relpath).is_file():
+            raise RunnerError(f"command script for {unit_id} is missing: {command_relpath}")
         units.append(PlanUnit(unit_id, command_relpath, detail_relpath))
     return units
+
+
+def breakpoint_tail(root, requested):
+    if requested is None:
+        return None
+    ids = [u.unit_id for u in load_plan(root, requested)]
+    return set(ids[breakpoint_index(ids, requested):])
 
 
 try:
@@ -393,7 +405,9 @@ class Runner:
         self.child_cache_markers: set[str] = set()
         self.report: ReportSession | None = None
         self.minimap2_failure_hints: dict[str, str] = {}
+        self.from_stage = None
         self.child_environment = resource_environment(server_dir)
+        self.child_environment["GPM_SKIP_UPSTREAM_CHECKS"] = "0" if strict_verify() else "1"
         self.refinement_exit_code = 0
         self.refinement_child = None
         self.refinement_stop_timer = None
@@ -514,7 +528,7 @@ class Runner:
             checkpoint = self.outer_checkpoints.prepare(unit.unit_id, unit.command_relpath)
             assert checkpoint is not None
             inputs_checked = time.monotonic()
-            valid, reason = self.outer_checkpoints.validate(checkpoint)
+            valid, reason = (self.outer_checkpoints.validate(checkpoint) if self.from_stage is None else (False, "explicit breakpoint"))
             check_times = _checkpoint_timing(check_started, inputs_checked)
             if valid:
                 row.update(state="success", ended_at=timestamp(), elapsed_seconds="0.000", exit_code="0")
@@ -656,7 +670,10 @@ class Runner:
             from post_lgz_degap import validate_result
             return validate_result(self.server_dir)
         if unit_id in LGZ_CACHE_MARKERS:
-            return self.outer_checkpoints.validate_lgz_unit(unit_id)
+            valid, reason = self.outer_checkpoints.validate_lgz_unit(unit_id)
+            if valid and not strict_verify():
+                self.outer_checkpoints.record_lgz_outputs(unit_id)
+            return valid, reason
         if unit_id == "finalize_evidence":
             if self.contract_channel is not None and READY in self.child_cache_markers:
                 return self.outer_checkpoints.publish_validated_evidence(self.contract_channel, self.run_id)
@@ -707,13 +724,13 @@ class Runner:
                 "  1. Full package (FASTA + report):",
                 f"     {full['path']}",
                 f"     Size: {self._format_size(int(full['size_bytes']))}",
-                f"     SHA-256: {full['sha256']}",
+                f"     SHA-256: {full['sha256'] or 'not computed'}",
                 "     Use: complete App import and FASTA export.",
                 "",
                 "  2. Light package (report included, FASTA omitted):",
                 f"     {light['path']}",
                 f"     Size: {self._format_size(int(light['size_bytes']))}",
-                f"     SHA-256: {light['sha256']}",
+                f"     SHA-256: {light['sha256'] or 'not computed'}",
                 "     Use: App import and browsing; FASTA export is unavailable.",
                 "",
                 ("Local LGZ process report:" if has_refinement else "Local report:"),
@@ -742,14 +759,18 @@ class Runner:
 
     def run(self) -> int:
         from migrated_lgz import verified_baseline
-        frozen = verified_baseline(self.server_dir)
+        start = breakpoint_index([u.unit_id for u in self.units], self.from_stage)
+        frozen = verified_baseline(self.server_dir, fast=start is not None or not strict_verify())
         frozen_units = {row["unit_id"] for row in frozen["prefix"]} if frozen else set()
+        if start is not None and self.units[start].unit_id in frozen_units:
+            raise RunnerError("requested stage belongs to a frozen original-engine baseline; choose a downstream stage")
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         prior = load_prior_status(self.status_path)
         self.status_rows, abandoned = initial_status_rows(self.units, prior)
         atomic_write_status(self.status_path, self.status_rows)
         mode = "resume" if prior or self.log_path.exists() else "fresh"
-        self.report = ReportSession(self.server_dir, self.units, self.run_id)
+        self.report = ReportSession(self.server_dir, self.units, self.run_id,
+                                    trust_prefix=start is not None or mode == "resume" and not strict_verify())
         threads = "unknown"
         options = {}
         completed = False
@@ -783,7 +804,7 @@ class Runner:
             if resources["effective"]:
                 self._event("RESOURCES", None, json.dumps(resources, sort_keys=True))
             if mode == "resume":
-                self._event("RESUME", None, "rechecking the prepared execution plan")
+                self._event("RESUME", None, "resuming the prepared execution plan")
             for unit_id in abandoned:
                 unit = next(item for item in self.units if item.unit_id == unit_id)
                 self._event("INTERRUPTED", unit, "recovered abandoned running state")
@@ -795,7 +816,7 @@ class Runner:
             for signal_number in previous_handlers:
                 signal.signal(signal_number, self._handle_signal)
             try:
-                if frozen is None and (options.get("alignment_engine") == "minimap2" or options.get("grt_minimap2")):
+                if start is None and mode == "fresh" and frozen is None and (options.get("alignment_engine") == "minimap2" or options.get("grt_minimap2")):
                     snapshot_path = workspace_join(self.server_dir, ".run_all/diagnostics", self.run_id, "minimap2_runtime.json")
                     try:
                         snapshot = runtime_snapshot(self.server_dir, options)
@@ -808,6 +829,7 @@ class Runner:
                     except (OSError, ValueError) as exc:
                         self._event("PREFLIGHT", None, f"minimap2 evidence unavailable: {exc}; parameters unchanged")
                 handled: set[str] = set()
+                fast_prefix = start is None and not strict_verify()
                 for unit_index, unit in enumerate(self.units):
                     if unit.unit_id in handled:
                         continue
@@ -818,6 +840,12 @@ class Runner:
                             f"received signal {self.received_signal} between units",
                         )
                         return 128 + self.received_signal
+                    if start is not None and unit_index < start:
+                        self._row(unit).update(state="skipped", ended_at=timestamp(), elapsed_seconds="0.000", exit_code="")
+                        self._event("SKIP_BREAKPOINT", unit, "elapsed=0.000s; not verified or executed")
+                        continue
+                    if unit_index == start:
+                        self.outer_checkpoints.check_direct_inputs(unit.unit_id, unit.command_relpath)
                     if unit.unit_id in frozen_units:
                         row = self._row(unit)
                         row.update(state="success", ended_at=timestamp(), elapsed_seconds="0.000", exit_code="0")
@@ -825,6 +853,13 @@ class Runner:
                         self._event("SKIP_MIGRATED_LGZ", unit,
                                     "elapsed=0.000s validated original-engine frozen LGZ; no new-engine checkpoint created")
                         continue
+                    if fast_prefix:
+                        valid, reason = self.outer_checkpoints.fast_validate(unit.unit_id)
+                        if valid and prior.get(unit.unit_id, {}).get("state", "success") == "success":
+                            self._row(unit).update(state="success", ended_at=timestamp(), elapsed_seconds="0.000", exit_code="0")
+                            self._event("SKIP_VALID", unit, f"elapsed=0.000s; {reason}")
+                            continue
+                        fast_prefix = False
                     kind = unit.unit_id.split(":", 1)[0]
                     first_plan = (load_task_plan(self.server_dir, unit.unit_id, unit.command_relpath)
                                   if kind in {"ref", "q0_chr", "chr"} else None)
@@ -833,6 +868,8 @@ class Runner:
                         plans = {unit.unit_id: first_plan}
                         # Admit only the current reference dataset; other stages share the pool.
                         for candidate in (() if kind == "ref" else self.units[unit_index + 1:]):
+                            if self.from_stage is not None:
+                                break
                             if candidate.unit_id.split(":", 1)[0] != kind:
                                 break
                             candidate_plan = load_task_plan(self.server_dir, candidate.unit_id, candidate.command_relpath)
@@ -879,7 +916,7 @@ class Runner:
 
                     if prepared is not None:
                         inputs_checked = time.monotonic()
-                        valid, reason = self.outer_checkpoints.validate(prepared)
+                        valid, reason = (self.outer_checkpoints.validate(prepared) if start is None else (False, "explicit breakpoint"))
                         check_times = _checkpoint_timing(check_started, inputs_checked)
                         if valid:
                             row.update(
@@ -947,9 +984,9 @@ class Runner:
                              CHANNEL_ENV: str(self.contract_channel) if (
                                  self.contract_channel
                                  and self.contract_channel.is_file()
-                                 and unit.unit_id in ("refinement", "telomere_refinement")
+                                 and unit.unit_id in ("refinement", "telomere_refinement", "package_full", "package_light")
                              ) else "",
-                             **(telemetry.channel() if telemetry and unit.unit_id in ("refinement", "telomere_refinement") else {}),
+                             **(telemetry.channel() if telemetry and unit.unit_id in ("refinement", "telomere_refinement", "package_full", "package_light") else {}),
                              "GPM_REPORT_UNIT_ID": unit.unit_id,
                              **({"GPM_TASK_THREADS": str(child_threads)} if threads != "unknown" else {})},
                     )
@@ -1114,13 +1151,14 @@ class Runner:
                 self.log_handle = None
 
 
-def run_locked_plan(server_dir, units, lock, *, log_style="compact", color="auto"):
+def run_locked_plan(server_dir, units, lock, *, log_style="compact", color="auto", from_stage=None):
     """Both CLI entrypoints delegate the same live lock, never reacquire or reconstruct it."""
     if (lock is None or not lock.acquired or lock.for_migration or lock.server_dir.resolve() != Path(server_dir).resolve()
             or lock.owner.get("pid") != os.getpid() or lock._existing_owner() != lock.owner):
         raise RunnerError("running the prepared plan requires its held workspace lock")
     from job_final_catalog import record_early_failure
     runner = Runner(server_dir, units, lock.run_id, log_style=log_style, color=color)
+    runner.from_stage = from_stage
     runner.workspace_lock = lock
     # A checked LGZ handoff is private to this invocation and never survives releasing the lock.
     with tempfile.TemporaryDirectory(prefix="cgat-lgz-check-") as private:
@@ -1135,6 +1173,9 @@ def new_run_id() -> str:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run the prepared GPM2.0 Server workflow")
+    parser.add_argument("--from-stage", "--resume-from")
+    parser.add_argument("--strict-verify", action="store_true")
+    parser.add_argument("--skip-upstream-checks", action="store_true", help="use fast resume (default)")
     parser.add_argument("--server-dir", required=True, type=Path)
     parser.add_argument("--log-style", choices=("compact", "detailed"), default="compact")
     parser.add_argument("--color", choices=("auto", "always", "never"), default="auto")
@@ -1148,6 +1189,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    if args.strict_verify:
+        os.environ["CGAT_STRICT_VERIFY"] = "1"
     server_dir = args.server_dir.resolve()
     if not server_dir.is_dir():
         print(f"ERROR: Server workspace is missing: {server_dir}", file=sys.stderr)
@@ -1168,8 +1211,13 @@ def main() -> int:
                     for kind in ("hifi", "ont") if getattr(args, kind) is not None}
         if args.gapfill_tools is not None:
             supplied["--gapfill-tools"] = [[args.gapfill_tools]]
-        _, request = resolve(server_dir, supplied)
-        preflight(request, runtime=False)
+        tail = breakpoint_tail(server_dir, args.from_stage)
+        needs_requests = tail is None or bool({"refinement", "telomere_refinement"} & tail)
+        if not needs_requests and (supplied or args.telomere_tools is not None):
+            raise RunnerError("refinement options cannot change stages before the breakpoint")
+        if tail is None:
+            _, request = resolve(server_dir, supplied)
+            preflight(request, runtime=False)
         if args.threads is not None:
             if args.threads < 1:
                 raise RunnerError("--threads must be positive")
@@ -1178,20 +1226,22 @@ def main() -> int:
         from telomere_config import save_run_requests, ensure_plan as ensure_tel_plan
         if args.telomere_tools is not None:
             supplied["--telomere-tools"] = [[args.telomere_tools]]
-        save_run_requests(server_dir, supplied, run_id)
-        ensure_plan(server_dir)
-        ensure_tel_plan(server_dir)
-        units = load_plan(server_dir)
+        if needs_requests:
+            save_run_requests(server_dir, supplied, run_id)
+        if not args.from_stage or supplied:
+            ensure_plan(server_dir)
+            ensure_tel_plan(server_dir)
+        units = load_plan(server_dir, args.from_stage)
         runtime = workspace_join(server_dir, ".prepare_lib/tools/long_cigar_recovery")
         from migrated_lgz import verified_baseline
-        if runtime.is_dir() and verified_baseline(server_dir) is None and any(unit.unit_id.startswith("ref:") for unit in units):
+        if strict_verify() and not args.from_stage and runtime.is_dir() and verified_baseline(server_dir) is None and any(unit.unit_id.startswith("ref:") for unit in units):
             # run.sh uses its own locked handoff; direct run_all.sh reaches this
             # entry instead. Do not perform the handoff twice in Runner.run().
             sys.path.insert(0, str(runtime))
             from resume_reference import handoff
             report = handoff(server_dir, workspace_join(server_dir, ".prepare_lib"), run_id, units, OuterCheckpointManager(server_dir))
             print("[REFERENCE HANDOFF] " + json.dumps(report, ensure_ascii=True), flush=True)
-        code = run_locked_plan(server_dir, units, lock, log_style=args.log_style, color=args.color)
+        code = run_locked_plan(server_dir, units, lock, log_style=args.log_style, color=args.color, from_stage=args.from_stage)
         return code
     except (OSError, ValueError, RunnerError, OrchestrationContractError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

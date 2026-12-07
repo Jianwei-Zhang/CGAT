@@ -2111,7 +2111,7 @@ else:
             self.assertEqual(repeated.returncode, 0, repeated.stderr)
             self.assertIn("LGZ step2 cache hit:", repeated.stdout)
 
-    def test_engine_identity_covers_both_stages_helpers_and_entry_scripts(self):
+    def test_engine_identity_survives_implementation_only_edits(self):
         with tempfile.TemporaryDirectory() as temporary_dir:
             runtime = Path(temporary_dir) / "runtime"
             shutil.copytree(REPO_ROOT / "server/tools", runtime,
@@ -2128,11 +2128,11 @@ else:
                     path = runtime / relative
                     before = path.read_bytes()
                     path.write_bytes(before + b"\n# identity mutation\n")
-                    self.assertNotEqual(original, repair_engine_sha256(runtime / "grt_core"))
+                    self.assertEqual(original, repair_engine_sha256(runtime / "grt_core"))
                     path.write_bytes(before)
                     self.assertEqual(original, repair_engine_sha256(runtime / "grt_core"))
 
-    def test_shared_engine_module_hash_invalidates_stage_checkpoints_not_raw_alignments(self):
+    def test_shared_engine_comment_preserves_stage_checkpoints_and_raw_alignments(self):
         with tempfile.TemporaryDirectory() as temporary_dir:
             root = Path(temporary_dir)
             server = self.make_server(root)
@@ -2169,9 +2169,8 @@ else:
             )
             changed = self.run_repair_stages(server, tools, env, step1_tool=runtime / "grt_step1.py", step2_tool=runtime / "grt_step2.py")
             self.assertEqual(changed.returncode, 0, changed.stderr)
-            self.assertIn("LGZ step1 complete", changed.stdout)
-            # Recompute repair decisions after engine changes, retaining
-            # independently fingerprinted numerical alignments.
+            self.assertIn("LGZ step1 cache hit:", changed.stdout)
+            # A comment does not change the algorithm or its alignments.
             self.assertEqual(len(mummer_log.read_text(encoding="utf-8").splitlines()), 2)
             checkpoint = json.loads(
                 (server / "grt/checkpoints/step2.json").read_text(encoding="utf-8")

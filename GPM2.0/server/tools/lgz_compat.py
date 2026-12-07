@@ -6,6 +6,10 @@ from pathlib import Path
 import sys
 
 
+# A producer changes this explicit wire identity only when repair decisions change.
+ENGINE_PROTOCOL_SHA256 = "59b3cdf48bdd0a1b7cd616e73cee0c9eaae4c0afe2418eb9e91ad03bb9205f83"
+
+
 def forward_module(name: str, package: str | None, namespace: dict) -> None:
     """Forward old modules without duplicating globals, exceptions or patch targets.
 
