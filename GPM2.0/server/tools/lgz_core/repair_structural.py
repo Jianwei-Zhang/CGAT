@@ -1230,7 +1230,41 @@ def apply_corrections(
                 "q1_end": int(gap["end0"]),
                 "correction_candidate_id": "",
             }
-    return output_paths, output_records, prototypes, gap_origin_by_output
+    # Coalesce adjacent gap segments that now touch (end0 == next start0) after
+    # structural edits removed all intervening non-N bases, so gap_objects() on
+    # the merged N-run maps cleanly back to its combined q1 gap origins.
+    coalesced_origins: dict[tuple[str, int, int], dict[str, object]] = {}
+    for chromosome in chromosome_order:
+        chr_items = sorted(
+            ((k[1], k[2], v) for k, v in gap_origin_by_output.items() if k[0] == chromosome),
+            key=lambda item: (item[0], item[1]),
+        )
+        for start0, end0, origin in chr_items:
+            prev_key = next(
+                (k for k in reversed(coalesced_origins) if k[0] == chromosome),
+                None,
+            )
+            if prev_key is not None and prev_key[2] == start0:
+                prev = coalesced_origins.pop(prev_key)
+                merged_ids = list(dict.fromkeys([
+                    str(prev["object_id"]),
+                    *map(str, prev.get("coalesced_object_ids", [])),
+                    str(origin["object_id"]),
+                    *map(str, origin.get("coalesced_object_ids", [])),
+                ]))
+                coalesced_origins[(chromosome, prev_key[1], end0)] = {
+                    "object_id": merged_ids[0],
+                    "q1_start": min(int(prev["q1_start"]), int(origin["q1_start"])),
+                    "q1_end": max(int(prev["q1_end"]), int(origin["q1_end"])),
+                    "correction_candidate_id": (
+                        str(prev.get("correction_candidate_id", ""))
+                        or str(origin.get("correction_candidate_id", ""))
+                    ),
+                    "coalesced_object_ids": merged_ids[1:],
+                }
+            else:
+                coalesced_origins[(chromosome, start0, end0)] = origin
+    return output_paths, output_records, prototypes, coalesced_origins
 
 
 def fenced_edge_rows(rows, fences):
