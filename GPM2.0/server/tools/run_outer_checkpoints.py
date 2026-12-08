@@ -227,7 +227,11 @@ class OuterCheckpointManager:
         if not pins and not binding:
             opts_path = workspace_join(self.server_dir, "metadata/prepare_options.tsv")
             if opts_path.is_file():
-                options = self._read_options()
+                try:
+                    with opts_path.open(newline="", encoding="utf-8") as handle:
+                        options = {row.get("key", ""): row.get("value", "") for row in csv.DictReader(handle, delimiter="\t")}
+                except (OSError, UnicodeError, csv.Error):
+                    options = {}
                 if "donor_scope_policy" in options:
                     pins["donor_scope_policy"] = options["donor_scope_policy"]
                 if "donor_policy" in options:

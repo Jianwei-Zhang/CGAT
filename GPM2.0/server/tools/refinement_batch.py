@@ -77,10 +77,19 @@ def baseline_seal(root):
     final_path = workspace_join(root, "metadata/grt_final_path.json")
     payload = json.loads(final_path.read_bytes())
     q4_path = workspace_join(root, payload["q4_relpath"])
-    return {
+    sealed = {
         str(final_path): _stat_token(final_path, nonempty=True),
         str(q4_path): _stat_token(q4_path, nonempty=True),
     }
+    ref_tsv = workspace_join(root, "metadata/reference.tsv")
+    if ref_tsv.is_file():
+        with ref_tsv.open(newline="", encoding="utf-8") as handle:
+            rows = list(csv.DictReader(handle, delimiter="\t"))
+        if len(rows) == 1 and rows[0].get("fasta_relpath"):
+            ref_path = workspace_join(root, rows[0]["fasta_relpath"])
+            if ref_path.is_file():
+                sealed[str(ref_path)] = _stat_token(ref_path, nonempty=True)
+    return sealed
 
 
 def check_seal(seal):
@@ -96,6 +105,9 @@ def check_seal(seal):
             raise ToolError(f"shared refinement input changed: {path}")
         if isinstance(expected, dict):
             if st.st_size != expected.get("size") or st.st_mtime_ns != expected.get("mtime_ns"):
+                raise ToolError(f"shared refinement input changed: {path}")
+        elif isinstance(expected, str):
+            if digest(p) != expected:
                 raise ToolError(f"shared refinement input changed: {path}")
         elif st.st_size <= 0:
             raise ToolError(f"shared refinement input changed: {path}")

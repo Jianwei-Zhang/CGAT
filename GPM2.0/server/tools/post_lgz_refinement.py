@@ -227,10 +227,20 @@ def validate_completion(root, run_id):
                 or batch.get("batch_id") != receipt["batch_id"] or batch["exit_code"] != 0
                 or set(batch["tools"]) != set(request["selected"])):
             return False, "refinement batch is incomplete"
-        report_html = layout.path("06_report/report.html")
-        if not report_html.is_file() or report_html.stat().st_size <= 0:
-            return False, "refinement overview report is missing or empty"
+        overview_paths = set(overview_members(layout, batch))
+        if (set(receipt.get("overview_files", {})) != overview_paths
+                or any(layout.path(name).is_symlink() or
+                       (automatic_overview_digest if name == "06_report/report.html" else sha256_file)(layout.path(name)) != digest
+                       for name, digest in receipt["overview_files"].items())):
+            return False, "refinement overview/comparison report changed or is incomplete"
+        if layout.result_prefix:
+            validate_catalog(layout, receipt.get("final_catalog_sha256"))
+            validate_auto_patch(layout, receipt["auto_patch_sha256"])
+        if not validate_baseline(root):
+            return False, "explicit LGZ baseline publication changed or is incomplete"
         check_aliases(batch.get("read_aliases", {}))
+        check_seal(batch.get("baseline_inputs", {}))
+        check_seal(batch.get("reads_inputs", {}))
         if batch["status"] == "no_remaining_gaps":
             baseline_fasta = layout.path(
                 f"05_final/{layout.result_prefix}.lgz.fa"
@@ -367,15 +377,13 @@ def compact_after_delivery(root, run_id, lock):
     if not completion.is_file() or os.environ.get('CGAT_KEEP_NATIVE_INTERMEDIATES') == '1':
         return
     receipt = json_file(completion)
-    if receipt.get('exit_code') != 0 or receipt.get('run_id') != run_id:
+    if receipt.get('exit_code') != 0:
         return
+    ok, reason = validate_completion(root, run_id)
+    if not ok:
+        raise ValueError('Cannot compact unverified refinement publication: ' + reason)
     batch = json_file(layout.path(f".runtime/refinement/batches/{receipt['batch_id']}.json"))
-    if batch.get('exit_code') != 0:
-        raise ValueError('Cannot compact unverified refinement publication: batch exit_code != 0')
     tools = [tool for tool, row in batch['tools'].items() if row['status'] == 'published']
-    for tool in tools:
-        if not _fasta_nonempty(_published_fasta(layout, tool)):
-            raise ValueError(f'Cannot compact unverified refinement publication: missing output for {tool}')
     if tools:
         from compact_refinement import compact
         result = compact(root, tools, held_lock=lock, after_delivery=True)

@@ -79,7 +79,8 @@ def expected_files(server, canonical, bundle):
     base_tools = {p.relative_to(server).as_posix(): wa.sha256(p)
                   for p in sorted((server / "tools").rglob("*.py"))
                   if "__pycache__" not in p.parts and "long_cigar_recovery" not in p.relative_to(server).parts}
-    base = {"schema": 1, "source_profiles": [{"revision": "installed_server_tools",
+    base = {"schema": 1, "runtime_protocol_version": 1,
+            "source_profiles": [{"revision": "installed_server_tools",
             "base_tools_files_sha256": base_tools, "reference_launch_checkpoint_recipe_equal": True}],
             "base_prepare_sha256": wa.sha256(server / "prepare.sh"),
             "source_revision": {"worktree_source_bound_by_file_hashes": True}}

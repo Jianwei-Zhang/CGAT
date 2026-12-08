@@ -528,8 +528,10 @@ def execute(
         from telomere_teloclip import TeloclipProjection
 
         index_size_arg = single_part_index_size_arg(sum(n for _, n, _ in parent.records.values()))
-        sam = str(Path(sys.prefix) / "bin/samtools")
-        mapper = str(Path(sys.prefix) / "bin/minimap2")
+        prefix_sam = Path(sys.prefix) / "bin/samtools"
+        prefix_mapper = Path(sys.prefix) / "bin/minimap2"
+        sam = str(prefix_sam) if prefix_sam.is_file() else (shutil.which("samtools") or str(prefix_sam))
+        mapper = str(prefix_mapper) if prefix_mapper.is_file() else (shutil.which("minimap2") or str(prefix_mapper))
         run(sam, "faidx", "ref.fa")
         with (job / "targets.bed").open("x") as out:
             for k in targets:

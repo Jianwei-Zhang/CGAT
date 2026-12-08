@@ -45,7 +45,7 @@ class Step1HandoffTests(unittest.TestCase):
                 data = self.context(root)
             counts = Counter(call.args[0] for call in parses.call_args_list)
             for row in read_tsv(root/'metadata/datasets.tsv'):
-                self.assertEqual(counts[root/row['fasta_relpath']], 1)
+                self.assertEqual(counts[root/row['fasta_relpath']], 0)
             self.assertEqual(data['q0_records'], published)
 
     def test_step2_context_skips_q0_path_reconstruction_and_retains_frozen_occupancy(self):
@@ -61,11 +61,23 @@ class Step1HandoffTests(unittest.TestCase):
             snap_path = root / SNAPSHOT
             snap_path.parent.mkdir(parents=True, exist_ok=True)
             snap_path.write_bytes(policy.payload)
+            ev_dir = root / 'grt/evidence/step1'
+            ev_dir.mkdir(parents=True, exist_ok=True)
+            events_path = ev_dir / 'events.jsonl'
+            events_path.write_text('', encoding='utf-8')
+            cands_path = ev_dir / 'candidates.tsv'
+            cands_path.write_text('candidate_id\toutcome\tevent_id\tchr\tobject_id\n', encoding='utf-8')
             cp_path = root / 'grt/checkpoints/step1.json'
             cp_path.parent.mkdir(parents=True, exist_ok=True)
             cp_path.write_text(json.dumps({
+                'stage': 'step1',
+                'status': 'success',
                 'fingerprint_payload': {'assignment_policy': policy.binding},
-                'output_hashes': {SNAPSHOT: policy.digest},
+                'output_hashes': {
+                    SNAPSHOT: policy.digest,
+                    'grt/evidence/step1/events.jsonl': sha256_file(events_path),
+                    'grt/evidence/step1/candidates.tsv': sha256_file(cands_path),
+                },
             }), encoding='utf-8')
             recipe = read_tsv(root / 'metadata/grt_recipe.tsv')[0]
             stage_rows = read_tsv(root / 'metadata/grt_stage_status.tsv', STAGE_FIELDS)

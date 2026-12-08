@@ -955,7 +955,9 @@ fn import_portable_boundary(stage: &str, before: &str, after: &str, axis: &str) 
         fs::write(&output, ">Chr01\nAAAA\n").unwrap();
         let segments = root.join("metadata/grt_q_segments.tsv");
         let rows = fs::read_to_string(&segments).unwrap().replace(
-            "source\t1\t4\tprimary\tprimary1\t1\t4", "source\t1\t2\tprimary\tprimary1\t1\t2");
+            "source\t1\t4\tprimary\tprimary1\t1\t4",
+            "source\t1\t2\tprimary\tprimary1\t1\t2",
+        );
         fs::write(segments, rows + "q0\tChr01\tgap-test\tgap\t3\t3\t\t\t\t\t\t\t[]\n\
             q0\tChr01\tright-test\tsource\t4\t6\tprimary\tprimary1\t2\t4\t+\tprimary:primary1:Chr01:normal\t[\"ev-ref-primary\"]\n").unwrap();
         3
@@ -970,7 +972,10 @@ fn import_portable_boundary(stage: &str, before: &str, after: &str, axis: &str) 
         &format!("{before}\t{old_input}"),
         &format!("{before}\t{new_hash}"),
     );
-    let rows = rows.replace(&format!("{after}\t{old_output}"), &format!("{after}\t{output_hash}"));
+    let rows = rows.replace(
+        &format!("{after}\t{old_output}"),
+        &format!("{after}\t{output_hash}"),
+    );
     fs::write(stages, rows).unwrap();
     if before == "q0" {
         for name in ["grt_evidence_registry.tsv", "grt_events.jsonl"] {

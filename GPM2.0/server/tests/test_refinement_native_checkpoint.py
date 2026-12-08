@@ -53,7 +53,7 @@ class NativeCheckpointTests(unittest.TestCase):
 
     def degap_producer(self, calls, *, failed_child=False):
         def run(command, **kwargs):
-            if Path(command[0]).name in ("samtools", "seqkit"):
+            if Path(command[0]).name in ("samtools", "seqkit", "minimap2"):
                 return self.real_run(command, **kwargs)
             calls.append(command)
             output = Path(command[command.index("--output") + 1])

@@ -496,7 +496,12 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
                                         native_input_sha256=input_sha, request_sha256=rid))
 
         def verify():
-            pass
+            try:
+                check_aliases(aliases)
+                check_seal(seal)
+            except (OSError, ValueError):
+                durable_json(progress, dict(batch=batch, status="invalidated", request_sha256=rid))
+                raise
 
         if not counts["skip"] and "degap" in ordered and any(t in ordered for t in ("teloclip", "telocomp")):
             try:
@@ -619,6 +624,11 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
             all_rows.extend(end_rows(batch, lineage, tool, counts, native_status, decisions))
             old = catalog.get(key, [key, "", "", "", "", "", "", ""])
             catalog[key] = [key, attempt, record["status"], *old[3:]]
+        try:
+            check_seal(seal)
+        except (OSError, ValueError):
+            durable_json(progress, dict(batch=batch, status="invalidated", request_sha256=rid))
+            raise
         code = int(any(r["status"] == "failed" for r in tools.values()))
         report = temp / "report"
         native_dirs = {}

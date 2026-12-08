@@ -356,6 +356,7 @@ class Lifecycle(unittest.TestCase):
         for offset, expected_epoch in [(30,30),(32,32)]:
             at = start + offset
             with patch.object(controller.time,'monotonic',return_value=at), \
+                    patch.object(controller,'bounded_read',side_effect=lambda read: read()), \
                     patch.object(meter,'fast_job_sample',return_value=sample(at)):
                 g.grant_at = at
                 g._epoch()

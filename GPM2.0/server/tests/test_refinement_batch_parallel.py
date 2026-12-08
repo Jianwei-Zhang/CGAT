@@ -402,7 +402,7 @@ class GuardianTests(unittest.TestCase):
         (self.root/"scenario").write_text(json.dumps(dict(degap=dict(descendant=True, wait="never"))))
         worker = [sys.executable, "-Bc", "from test_refinement_batch_parallel import run_stalled_fixture;"
                   "import sys;run_stalled_fixture(sys.argv[1])", str(self.root)]
-        env["PYTHONPATH"] = str(TESTS) + os.pathsep + env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = os.pathsep.join([str(TESTS), str(TOOLS), env.get("PYTHONPATH", "")])
         wrapper = "import sys,os,json;from post_lgz_refinement import run_child_group;" \
                   "sys.exit(run_child_group(json.loads(sys.argv[1]),environment=dict(os.environ)))"
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -428,6 +428,7 @@ class GuardianTests(unittest.TestCase):
         for path in files:
             path.unlink(missing_ok=True)
         env = {**os.environ, "CGAT_REFINE_ATTEMPT_TIMEOUT": "20", **overlay}
+        env["PYTHONPATH"] = os.pathsep.join([str(TESTS), str(TOOLS), env.get("PYTHONPATH", "")])
         try:
             self.assertEqual(downstream.run_child_group(command, environment=env), 1)
             for path in files:
@@ -527,7 +528,8 @@ with ResourceBroker(ResourceLedger(2,sampler=fixture_meter(),reserve_bytes=0,cac
  print(json.dumps(b.env_overlay('fixture')),flush=True)
  time.sleep(30)
 """
-        proc = subprocess.Popen([sys.executable, "-Bc", code, str(self.folder/"real")], stdout=subprocess.PIPE, text=True)
+        broker_env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(TESTS), str(TOOLS), os.environ.get("PYTHONPATH", "")])}
+        proc = subprocess.Popen([sys.executable, "-Bc", code, str(self.folder/"real")], stdout=subprocess.PIPE, text=True, env=broker_env)
         try:
             env = json.loads(proc.stdout.readline())
             def kill_broker():
@@ -1041,8 +1043,9 @@ root=Path(sys.argv[1]); tool=sys.argv[2]; (root/tool).touch()
 while not (root/"go").exists(): time.sleep(.01)
 conv=prepare_native_reads(tool, {"hifi":[str(root/"raw.fa")], "ont":[]}, root/"cache")["conversions"]["hifi"]
 print(json.dumps([conv["fasta"],conv["cache_hit"]]))"""
+        child_env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(TESTS), str(TOOLS), os.environ.get("PYTHONPATH", "")])}
         children = [subprocess.Popen([sys.executable, "-Bc", script, str(root), t], stdout=subprocess.PIPE,
-                                     text=True) for t in ("quartet", "tgsgapcloser")]
+                                     text=True, env=child_env) for t in ("quartet", "tgsgapcloser")]
         try:
             until(lambda: all((root / t).exists() for t in ("quartet", "tgsgapcloser")))
             (root / "go").touch()
