@@ -1089,7 +1089,8 @@ fn unified_refinement_cross_stack_server_to_app_e2e() -> Result<()> {
         assert!(exported[&chr].len() > degap_suffix.len());
     }
 
-    // 2. Mode A Tel-only Light -> fails FASTA export closed -> hydrate via auto.patch.zip -> succeeds!
+    // 2. Mode A Tel-only Light -> pre-hydrated refinement bytes, still fails FASTA export closed
+    //    (raw de novo FASTAs absent), and importing auto.patch.zip on top is cleanly idempotent!
     {
         let info = &summary["mode_a_tel_only"];
         let light_zip = PathBuf::from(info["light_zip"].as_str().unwrap());
@@ -1101,14 +1102,15 @@ fn unified_refinement_cross_stack_server_to_app_e2e() -> Result<()> {
         let pid = initialize_grt_project(db, "e2e-tel-only-light")?.project_id;
 
         let scopes = list_project_refinement_scopes(&ws_light, pid)?;
-        assert_eq!(scopes["hydration"]["patchBytesAvailable"], false);
-        assert!(
-            !scopes["hydration"]["missingSequenceObjects"]
+        assert_eq!(scopes["hydration"]["patchBytesAvailable"], true);
+        assert_eq!(
+            scopes["hydration"]["missingSequenceObjects"]
                 .as_array()
                 .unwrap()
-                .is_empty()
+                .len(),
+            0
         );
-        // Sequence-bearing FASTA export MUST fail closed on unhydrated Light project!
+        // Sequence-bearing FASTA export MUST still fail closed on Light because raw de novo FASTAs are absent!
         let tel_locus_pre = scopes["scopes"][0]["loci"]
             .as_array()
             .unwrap()
@@ -1157,9 +1159,11 @@ fn unified_refinement_cross_stack_server_to_app_e2e() -> Result<()> {
             "Light package must refuse sequence-bearing FASTA export"
         );
 
-        // Hydrate via matching unified v2 auto patch ZIP!
+        // Importing the matching unified v2 auto patch ZIP on an already-hydrated Light package is idempotent.
         let hyd = import_auto_patch_if_recognized(&ws_light, pid, &auto_patch)?.unwrap();
         assert_eq!(hyd["schemaVersion"], 2);
+        assert_eq!(hyd["duplicate"], true);
+        assert_eq!(hyd["sequenceObjectsAdded"], 0);
         let scopes_after = list_project_refinement_scopes(&ws_light, pid)?;
         assert_eq!(scopes_after["hydration"]["patchBytesAvailable"], true);
         let tel_locus = scopes_after["scopes"][0]["loci"]
@@ -1170,6 +1174,794 @@ fn unified_refinement_cross_stack_server_to_app_e2e() -> Result<()> {
             .context("missing tel R locus after hydration")?;
         assert_eq!(tel_locus["activeTool"], "teloclip");
         assert!(!tc_suffix.is_empty());
+    }
+    Ok(())
+}
+
+struct ProjectDeliveryV2Fixture {
+    chr: String,
+    degap_fa_sha: String,
+    tc_fa_sha: String,
+    degap_l_seq: String,
+    degap_r_seq: String,
+    teloclip_r_seq: String,
+    auto_patch_zip: PathBuf,
+}
+
+fn materialize_frozen_app_bundle(fixture_name: &str, target: &Path) -> Result<()> {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/grt_contract_v3")
+        .join(fixture_name);
+    let data: Value = serde_json::from_slice(&fs::read(fixture)?)?;
+    for (name, content) in data["files"].as_object().unwrap() {
+        let path = target.join(name);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, content.as_str().unwrap())?;
+    }
+    Ok(())
+}
+
+/// Attach a v2 `project_versions/` payload (and matching `.auto.patch.zip`) onto an extracted
+/// `frozen_app_no_fasta` or `frozen_app_full` bundle, with caller-controlled `omitted_sequences`.
+fn attach_v2_project_delivery_payload(
+    bundle_root: &Path,
+    full: bool,
+    omitted_override: Option<Vec<String>>,
+    omit_sequence_files_from_objects: bool,
+    auto_patch_zip: &Path,
+) -> Result<ProjectDeliveryV2Fixture> {
+    let app_path = bundle_root.join("metadata/grt_app_manifest.json");
+    let mut app: Value = serde_json::from_slice(&fs::read(&app_path)?)?;
+    let fp_path = bundle_root.join("metadata/grt_final_path.json");
+    let app_fp_bytes = fs::read(&fp_path)?;
+    let app_fp_sha = sha256_bytes(&app_fp_bytes);
+    let app_fp: Value = serde_json::from_slice(&app_fp_bytes)?;
+    let q4_sha = app["q4_artifact_sha256"].as_str().unwrap().to_owned();
+
+    let mut server_fp = app_fp.clone();
+    server_fp["workflow"] = json!("gpm_grt_precomputed_v2");
+    server_fp["schema_version"] = json!("1");
+    server_fp["q4_relpath"] = json!("grt/q/q4.fa");
+    let server_fp_bytes = canonical_utf8_json(&server_fp, false)?;
+    let server_fp_sha = sha256_bytes(&server_fp_bytes);
+
+    let chr_entry = &app_fp["chromosomes"][0];
+    let chr = chr_entry["chr"].as_str().unwrap().to_owned();
+    let chr_len = chr_entry["q4_length"].as_i64().unwrap();
+    let seg = &chr_entry["segments"][0];
+    let src = &seg["source"];
+    let ori = src["orientation"].as_str().unwrap().to_owned();
+    let start1 = src["start"].as_i64().unwrap();
+    let end1 = src["end"].as_i64().unwrap();
+    let (l_cut, r_cut) = if ori == "-" {
+        (end1, start1 - 1)
+    } else {
+        (start1 - 1, end1)
+    };
+    let ds = src["dataset"].as_str().unwrap().to_owned();
+    let ctg = src["contig"].as_str().unwrap().to_owned();
+
+    let anchor_cert = json!({
+        "schema": "cgat.telomere-anchor-certificate.v1",
+        "parent_fasta_sha256": q4_sha,
+        "chromosomes": [
+            {
+                "chrom": chr,
+                "length": chr_len,
+                "ends": {
+                    "L": {
+                        "parent_cut": 0,
+                        "attachable": true,
+                        "boundary_segment": {
+                            "segment_id": seg["segment_id"],
+                            "source": {
+                                "dataset": ds,
+                                "contig": ctg,
+                                "orientation": ori,
+                                "source_cut": l_cut,
+                            }
+                        }
+                    },
+                    "R": {
+                        "parent_cut": chr_len,
+                        "attachable": true,
+                        "boundary_segment": {
+                            "segment_id": seg["segment_id"],
+                            "source": {
+                                "dataset": ds,
+                                "contig": ctg,
+                                "orientation": ori,
+                                "source_cut": r_cut,
+                            }
+                        }
+                    }
+                }
+            }
+        ]
+    });
+    let cert_bytes = canonical_utf8_json(&anchor_cert, false)?;
+    let cert_sha = sha256_bytes(&cert_bytes);
+
+    let degap_l_seq = "CCCTAACCCTAACCCTAA".to_owned();
+    let degap_r_seq = "TTAGGGTTAGGGTTAGGG".to_owned();
+    let teloclip_r_seq = "TTAGGGTTAGGGTTAGGGTTAGGG".to_owned();
+    let degap_fa = format!(">{chr}__L__degap\n{degap_l_seq}\n>{chr}__R__degap\n{degap_r_seq}\n");
+    let degap_fa_sha = sha256_bytes(degap_fa.as_bytes());
+    let tc_fa = format!(">{chr}__R__teloclip\n{teloclip_r_seq}\n");
+    let tc_fa_sha = sha256_bytes(tc_fa.as_bytes());
+    let rule_sha = sha256_bytes(b"rule-v1");
+
+    let degap_vobj = json!({
+        "schema": "cgat.telomere-auto-version.v1",
+        "tool": "degap",
+        "original_key": "degap-auto",
+        "batch": "b1",
+        "attempt": "a1",
+        "rule_set_sha256": rule_sha,
+        "additions": [
+            {
+                "chrom": chr,
+                "side": "L",
+                "operation": "prepend_tel",
+                "record_id": format!("{chr}__L__degap"),
+                "length": degap_l_seq.len(),
+                "dna_sha256": sha256_bytes(degap_l_seq.as_bytes()),
+                "fasta_object_sha256": degap_fa_sha,
+            },
+            {
+                "chrom": chr,
+                "side": "R",
+                "operation": "append_tel",
+                "record_id": format!("{chr}__R__degap"),
+                "length": degap_r_seq.len(),
+                "dna_sha256": sha256_bytes(degap_r_seq.as_bytes()),
+                "fasta_object_sha256": degap_fa_sha,
+            }
+        ]
+    });
+    let degap_vobj_bytes = canonical_utf8_json(&degap_vobj, false)?;
+    let degap_vobj_sha = sha256_bytes(&degap_vobj_bytes);
+
+    let degap_rows = json!({
+        "schema": "cgat.telomere-candidate-rows.v1",
+        "tool": "degap",
+        "original_key": "degap-auto",
+        "batch": "b1",
+        "attempt": "a1",
+        "rule_set_sha256": rule_sha,
+        "rows": [
+            {
+                "chrom": chr,
+                "side": "L",
+                "eligible": true,
+                "decision": "accepted",
+                "accepted_delta_bp": degap_l_seq.len(),
+                "support_tier": "high",
+                "addition": degap_vobj["additions"][0],
+            },
+            {
+                "chrom": chr,
+                "side": "R",
+                "eligible": true,
+                "decision": "accepted",
+                "accepted_delta_bp": degap_r_seq.len(),
+                "support_tier": "high",
+                "addition": degap_vobj["additions"][1],
+            }
+        ]
+    });
+    let degap_rows_bytes = canonical_utf8_json(&degap_rows, false)?;
+    let degap_rows_sha = sha256_bytes(&degap_rows_bytes);
+
+    let tc_vobj = json!({
+        "schema": "cgat.telomere-auto-version.v1",
+        "tool": "teloclip",
+        "original_key": "teloclip-auto",
+        "batch": "b1",
+        "attempt": "a1",
+        "rule_set_sha256": rule_sha,
+        "additions": [
+            {
+                "chrom": chr,
+                "side": "R",
+                "operation": "append_tel",
+                "record_id": format!("{chr}__R__teloclip"),
+                "length": teloclip_r_seq.len(),
+                "dna_sha256": sha256_bytes(teloclip_r_seq.as_bytes()),
+                "fasta_object_sha256": tc_fa_sha,
+            }
+        ]
+    });
+    let tc_vobj_bytes = canonical_utf8_json(&tc_vobj, false)?;
+    let tc_vobj_sha = sha256_bytes(&tc_vobj_bytes);
+
+    let tc_rows = json!({
+        "schema": "cgat.telomere-candidate-rows.v1",
+        "tool": "teloclip",
+        "original_key": "teloclip-auto",
+        "batch": "b1",
+        "attempt": "a1",
+        "rule_set_sha256": rule_sha,
+        "rows": [
+            {
+                "chrom": chr,
+                "side": "R",
+                "eligible": true,
+                "decision": "accepted",
+                "accepted_delta_bp": teloclip_r_seq.len(),
+                "support_tier": "medium",
+                "addition": tc_vobj["additions"][0],
+            }
+        ]
+    });
+    let tc_rows_bytes = canonical_utf8_json(&tc_rows, false)?;
+    let tc_rows_sha = sha256_bytes(&tc_rows_bytes);
+
+    let degap_ver_sha = sha256_bytes(b"tel-ver-degap-light-test");
+    let tc_ver_sha = sha256_bytes(b"tel-ver-teloclip-light-test");
+    let descriptor = json!({
+        "schema": "cgat.refinement-generation.v2",
+        "policy_id": DEFAULT_POLICY_ID,
+        "baseline": {
+            "final_path_sha256": server_fp_sha,
+            "final_path_file_sha256": server_fp_sha,
+            "assembly_sha256": q4_sha,
+        },
+        "baseline_app_path": app_fp_sha,
+        "origin": {
+            "mode": "A",
+            "backbone_mode": "reference_guided",
+            "reference_mode": "reference",
+        },
+        "gap_variants": {},
+        "tel_versions": {
+            degap_ver_sha.clone(): {
+                "family": "tel",
+                "tool": "degap",
+                "original_key": "degap-auto",
+                "batch": "b1",
+                "attempt": "a1",
+                "rule_set_sha256": rule_sha,
+                "status": "extended",
+                "accepted_edits": 2,
+                "version_object": degap_vobj_sha,
+                "anchor_certificate": cert_sha,
+                "candidate_rows": degap_rows_sha,
+                "accepted_sequence_objects": [degap_fa_sha],
+            },
+            tc_ver_sha.clone(): {
+                "family": "tel",
+                "tool": "teloclip",
+                "original_key": "teloclip-auto",
+                "batch": "b1",
+                "attempt": "a1",
+                "rule_set_sha256": rule_sha,
+                "status": "extended",
+                "accepted_edits": 1,
+                "version_object": tc_vobj_sha,
+                "anchor_certificate": cert_sha,
+                "candidate_rows": tc_rows_sha,
+                "accepted_sequence_objects": [tc_fa_sha],
+            }
+        },
+        "active_versions": {
+            "tel:degap": {"family": "tel", "tool": "degap", "version_id": degap_ver_sha},
+            "tel:teloclip": {"family": "tel", "tool": "teloclip", "version_id": tc_ver_sha},
+        },
+        "attempts": {
+            "gap": {"batch_id": null, "status": null, "tools": {}},
+            "tel": {"batch_id": "b1", "parent_id": "lgz", "parent_tx": server_fp_sha, "status": "published", "tools": {}}
+        }
+    });
+    let gen_sha = generation_id(&descriptor)?;
+
+    // Build matching standalone .auto.patch.zip (always contains all metadata + sequences).
+    let patch_outer = json!({
+        "schema": "cgat.project-auto-refinement-patch",
+        "schema_version": 2,
+        "generation": gen_sha,
+        "descriptor": descriptor,
+    });
+    let patch_outer_bytes = canonical_utf8_json(&patch_outer, false)?;
+    let mut patch_entries: Vec<(String, Vec<u8>)> = vec![
+        ("auto_refinement.json".into(), patch_outer_bytes),
+        (format!("objects/{app_fp_sha}"), app_fp_bytes.clone()),
+        (format!("objects/{server_fp_sha}"), server_fp_bytes.clone()),
+        (format!("objects/{cert_sha}"), cert_bytes.clone()),
+        (format!("objects/{degap_vobj_sha}"), degap_vobj_bytes.clone()),
+        (format!("objects/{degap_rows_sha}"), degap_rows_bytes.clone()),
+        (format!("objects/{degap_fa_sha}"), degap_fa.as_bytes().to_vec()),
+        (format!("objects/{tc_vobj_sha}"), tc_vobj_bytes.clone()),
+        (format!("objects/{tc_rows_sha}"), tc_rows_bytes.clone()),
+        (format!("objects/{tc_fa_sha}"), tc_fa.as_bytes().to_vec()),
+    ];
+    patch_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let patch_refs: Vec<(&str, &[u8])> = patch_entries
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    write_zip_entries(auto_patch_zip, &patch_refs)?;
+
+    // Populate project_versions/objects and project_versions/index.json.
+    let pv_objects = bundle_root.join("project_versions/objects");
+    fs::create_dir_all(&pv_objects)?;
+    let mut objects_map = BTreeMap::<String, String>::new();
+    objects_map.insert(app_fp_sha.clone(), "metadata/grt_final_path.json".into());
+    let mut embedded_blobs: Vec<(&str, &[u8])> = vec![
+        (&server_fp_sha, &server_fp_bytes),
+        (&cert_sha, &cert_bytes),
+        (&degap_vobj_sha, &degap_vobj_bytes),
+        (&degap_rows_sha, &degap_rows_bytes),
+        (&tc_vobj_sha, &tc_vobj_bytes),
+        (&tc_rows_sha, &tc_rows_bytes),
+    ];
+    if !omit_sequence_files_from_objects {
+        embedded_blobs.push((&degap_fa_sha, degap_fa.as_bytes()));
+        embedded_blobs.push((&tc_fa_sha, tc_fa.as_bytes()));
+    }
+    for (sha, bytes) in embedded_blobs {
+        fs::write(pv_objects.join(sha), bytes)?;
+        objects_map.insert(sha.to_owned(), format!("project_versions/objects/{sha}"));
+    }
+
+    let omitted_sequences = omitted_override.unwrap_or_default();
+    let mut index_doc = json!({
+        "schema": "cgat.project-delivery",
+        "schema_version": 2,
+        "mode": if full { "full" } else { "light" },
+        "generation": gen_sha,
+        "descriptor": descriptor,
+        "objects": objects_map,
+        "omitted_sequences": omitted_sequences,
+    });
+    // Ensure canonical ordering
+    let mut index_bytes = canonical_utf8_json(&index_doc, false)?;
+    index_bytes.push(b'\n');
+    let index_sha = sha256_bytes(&index_bytes);
+    fs::write(bundle_root.join("project_versions/index.json"), &index_bytes)?;
+    let _ = &mut index_doc;
+
+    app["workflow"] = json!("gpm_grt_app_project_v2");
+    app["project_delivery"] = json!({
+        "index": "project_versions/index.json",
+        "sha256": index_sha,
+        "generation": gen_sha,
+        "schema_version": 2,
+    });
+    fs::write(&app_path, serde_json::to_vec_pretty(&app)?)?;
+
+    Ok(ProjectDeliveryV2Fixture {
+        chr,
+        degap_fa_sha,
+        tc_fa_sha,
+        degap_l_seq,
+        degap_r_seq,
+        teloclip_r_seq,
+        auto_patch_zip: auto_patch_zip.to_owned(),
+    })
+}
+
+#[test]
+fn light_v2_embedded_refinement_sequences_hydrate_on_import_and_keep_fasta_export_gated() -> Result<()> {
+    let temp = tempdir()?;
+    let bundle = temp.path().join("light_embedded");
+    materialize_frozen_app_bundle("frozen_app_no_fasta.json", &bundle)?;
+    let patch_zip = temp.path().join("job.auto.patch.zip");
+    let fx = attach_v2_project_delivery_payload(&bundle, false, Some(vec![]), false, &patch_zip)?;
+
+    let (imp, _) = crate::importer::import_from_extracted_bundle(&bundle)?;
+    let db = &imp.project_db_path;
+    let project_id = initialize_grt_project(db, "light-embedded")?.project_id;
+
+    // 1. Refinement scopes report 0 missing bytes and all candidates hydrated without .auto.patch.zip.
+    let scopes = list_project_refinement_scopes(&bundle, project_id)?;
+    assert_eq!(scopes["hydration"]["patchBytesAvailable"], true);
+    assert_eq!(
+        scopes["hydration"]["missingSequenceObjects"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    let auto = &scopes["scopes"][0];
+    assert_eq!(auto["counts"]["tel"]["applied"], 2);
+    for locus in auto["loci"].as_array().unwrap() {
+        for cand in locus["candidates"].as_array().unwrap() {
+            assert_eq!(cand["hydrated"], true);
+        }
+    }
+
+    // 2. Package summary reports light package with needsSequenceHydration == false.
+    let init_opts = crate::project_initializer::list_initializer_options(db)?;
+    assert_eq!(init_opts.package_summary["packageKind"], "light");
+    assert_eq!(
+        init_opts.package_summary["refinement"]["needsSequenceHydration"],
+        false
+    );
+    assert_eq!(
+        init_opts.package_summary["refinement"]["missingSequenceCount"],
+        0
+    );
+
+    // 3. Embedded refinement sequence bytes are readable directly for the project.
+    let conn = crate::db::open_workspace_db(db)?;
+    let degap_recs = load_auto_records_for_project(&conn, project_id, &fx.degap_fa_sha)?;
+    assert_eq!(
+        degap_recs.get(&format!("{}__L__degap", fx.chr)).map(String::as_str),
+        Some(fx.degap_l_seq.as_str())
+    );
+    assert_eq!(
+        degap_recs.get(&format!("{}__R__degap", fx.chr)).map(String::as_str),
+        Some(fx.degap_r_seq.as_str())
+    );
+    let tc_recs = load_auto_records_for_project(&conn, project_id, &fx.tc_fa_sha)?;
+    assert_eq!(
+        tc_recs.get(&format!("{}__R__teloclip", fx.chr)).map(String::as_str),
+        Some(fx.teloclip_r_seq.as_str())
+    );
+
+    // 4. Switching tools works seamlessly without importing .auto.patch.zip.
+    let mut masks = BTreeMap::new();
+    masks.insert("tel:degap".into(), false);
+    masks.insert("tel:teloclip".into(), true);
+    let prev = preview_refinement_selection(
+        &bundle,
+        project_id,
+        &SelectionPreviewRequest {
+            scope_id: "auto".into(),
+            generation: None,
+            masks: masks.clone(),
+            overrides: vec![],
+        },
+    )?;
+    assert!(prev.can_commit);
+    assert!(prev.missing_bytes.is_empty());
+    assert_eq!(prev.switched.len(), 1);
+    assert_eq!(prev.switched[0].to_tool.as_deref(), Some("teloclip"));
+    commit_refinement_selection(
+        &bundle,
+        project_id,
+        &SelectionCommitRequest {
+            preview_token: prev.preview_token,
+            expected_revision: prev.expected_revision,
+            scope_id: "auto".into(),
+            generation: None,
+            masks,
+            overrides: vec![],
+        },
+    )?;
+
+    // 5. FASTA export MUST still fail closed because raw de novo contigs are absent in Light.
+    let saved: BTreeMap<String, Value> = serde_json::from_str(&conn.query_row::<String, _, _>(
+        "SELECT final_path_by_chr_json FROM project_assembly_view_state WHERE project_id = ?1",
+        [project_id],
+        |r| r.get(0),
+    )?)?;
+    let segs: Vec<FinalPathExportSegment> = saved[&fx.chr]["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| FinalPathExportSegment::Source {
+            dataset_name: row["datasetName"].as_str().unwrap().into(),
+            contig_name: row["ctgName"].as_str().unwrap().into(),
+            start: row["start"].as_i64().unwrap(),
+            end: row["end"].as_i64().unwrap(),
+        })
+        .collect();
+    let blocked = export_project_final_path_fasta(
+        db,
+        project_id,
+        &ExportProjectFinalPathFastaParams {
+            output_path: temp.path().join("blocked_light_embedded.fa"),
+            records: vec![FinalPathFastaRecord {
+                chr_name: fx.chr.clone(),
+                final_path_segments: segs,
+            }],
+        },
+    );
+    assert!(
+        blocked.is_err(),
+        "Light package must still refuse FASTA export when raw source FASTAs are absent"
+    );
+
+    // 6. Importing matching .auto.patch.zip on top of an already-hydrated Light package is cleanly idempotent.
+    let hyd = import_auto_patch_if_recognized(&bundle, project_id, &fx.auto_patch_zip)?
+        .context("expected v2 auto patch to be recognized")?;
+    assert_eq!(hyd["schemaVersion"], 2);
+    assert_eq!(hyd["duplicate"], true);
+    assert_eq!(hyd["applied"], 0);
+    assert_eq!(hyd["sequenceObjectsAdded"], 0);
+    Ok(())
+}
+
+#[test]
+fn light_v2_legacy_omitted_sequences_remain_backward_compatible_and_hydrate_via_auto_patch() -> Result<()> {
+    let temp = tempdir()?;
+    let bundle = temp.path().join("light_legacy");
+    materialize_frozen_app_bundle("frozen_app_no_fasta.json", &bundle)?;
+    let patch_zip = temp.path().join("job.auto.patch.zip");
+
+    // Precompute the two declared sequence hashes via a dry run first, or construct them cleanly.
+    let probe = temp.path().join("probe");
+    materialize_frozen_app_bundle("frozen_app_no_fasta.json", &probe)?;
+    let probe_fx = attach_v2_project_delivery_payload(
+        &probe,
+        false,
+        Some(vec![]),
+        false,
+        &temp.path().join("probe.patch.zip"),
+    )?;
+    let mut legacy_omitted = vec![probe_fx.degap_fa_sha.clone(), probe_fx.tc_fa_sha.clone()];
+    legacy_omitted.sort();
+
+    let fx = attach_v2_project_delivery_payload(
+        &bundle,
+        false,
+        Some(legacy_omitted),
+        true,
+        &patch_zip,
+    )?;
+
+    let (imp, _) = crate::importer::import_from_extracted_bundle(&bundle)?;
+    let db = &imp.project_db_path;
+    let project_id = initialize_grt_project(db, "light-legacy")?.project_id;
+
+    // 1. Before .auto.patch.zip, legacy Light reports missing sequence objects and fails sequence reads closed.
+    let scopes_before = list_project_refinement_scopes(&bundle, project_id)?;
+    assert_eq!(scopes_before["hydration"]["patchBytesAvailable"], false);
+    assert_eq!(
+        scopes_before["hydration"]["missingSequenceObjects"],
+        json!([fx.degap_fa_sha])
+    );
+    let init_before = crate::project_initializer::list_initializer_options(db)?;
+    assert_eq!(
+        init_before.package_summary["refinement"]["needsSequenceHydration"],
+        true
+    );
+    assert_eq!(
+        init_before.package_summary["refinement"]["missingSequenceCount"],
+        1
+    );
+    {
+        let conn = crate::db::open_workspace_db(db)?;
+        assert!(load_auto_records_for_project(&conn, project_id, &fx.degap_fa_sha).is_err());
+    }
+
+    // 2. Hydrating via .auto.patch.zip populates both sequence objects cleanly.
+    let hyd = import_auto_patch_if_recognized(&bundle, project_id, &fx.auto_patch_zip)?
+        .context("expected v2 auto patch to be recognized")?;
+    assert_eq!(hyd["schemaVersion"], 2);
+    assert_eq!(hyd["duplicate"], false);
+    assert_eq!(hyd["sequenceObjectsAdded"], 2);
+    assert_eq!(hyd["applied"], 0);
+
+    let scopes_after = list_project_refinement_scopes(&bundle, project_id)?;
+    assert_eq!(scopes_after["hydration"]["patchBytesAvailable"], true);
+    assert_eq!(
+        scopes_after["hydration"]["missingSequenceObjects"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    let init_after = crate::project_initializer::list_initializer_options(db)?;
+    assert_eq!(
+        init_after.package_summary["refinement"]["needsSequenceHydration"],
+        false
+    );
+    {
+        let conn = crate::db::open_workspace_db(db)?;
+        let degap_recs = load_auto_records_for_project(&conn, project_id, &fx.degap_fa_sha)?;
+        assert_eq!(
+            degap_recs.get(&format!("{}__R__degap", fx.chr)).map(String::as_str),
+            Some(fx.degap_r_seq.as_str())
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn project_delivery_omitted_sequences_validation_rejects_partial_duplicate_and_full_omissions() -> Result<()> {
+    let temp = tempdir()?;
+    let probe = temp.path().join("probe");
+    materialize_frozen_app_bundle("frozen_app_no_fasta.json", &probe)?;
+    let probe_fx = attach_v2_project_delivery_payload(
+        &probe,
+        false,
+        Some(vec![]),
+        false,
+        &temp.path().join("probe.patch.zip"),
+    )?;
+    let mut all_seqs = vec![probe_fx.degap_fa_sha.clone(), probe_fx.tc_fa_sha.clone()];
+    all_seqs.sort();
+
+    // 1. v2 Light with partial omitted_sequences (1 of 2) MUST be rejected.
+    {
+        let bundle = temp.path().join("v2_light_partial");
+        materialize_frozen_app_bundle("frozen_app_no_fasta.json", &bundle)?;
+        attach_v2_project_delivery_payload(
+            &bundle,
+            false,
+            Some(vec![probe_fx.degap_fa_sha.clone()]),
+            true,
+            &temp.path().join("p1.zip"),
+        )?;
+        let err = validate_grt_delivery_package_with_progress_and_cancel(
+            &bundle,
+            &mut |_, _| {},
+            &mut || false,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unexpected omitted project v2 sequences"),
+            "{err:#}"
+        );
+    }
+
+    // 2. v2 Light with duplicate omitted_sequences MUST be rejected.
+    {
+        let bundle = temp.path().join("v2_light_dup");
+        materialize_frozen_app_bundle("frozen_app_no_fasta.json", &bundle)?;
+        attach_v2_project_delivery_payload(
+            &bundle,
+            false,
+            Some(vec![
+                probe_fx.degap_fa_sha.clone(),
+                probe_fx.tc_fa_sha.clone(),
+                probe_fx.tc_fa_sha.clone(),
+            ]),
+            true,
+            &temp.path().join("p2.zip"),
+        )?;
+        let err = validate_grt_delivery_package_with_progress_and_cancel(
+            &bundle,
+            &mut |_, _| {},
+            &mut || false,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unexpected omitted project v2 sequences"),
+            "{err:#}"
+        );
+    }
+
+    // 3. v2 Light with unknown hash in omitted_sequences MUST be rejected.
+    {
+        let bundle = temp.path().join("v2_light_unknown");
+        materialize_frozen_app_bundle("frozen_app_no_fasta.json", &bundle)?;
+        attach_v2_project_delivery_payload(
+            &bundle,
+            false,
+            Some(vec![sha256_bytes(b"unknown-seq")]),
+            true,
+            &temp.path().join("p3.zip"),
+        )?;
+        let err = validate_grt_delivery_package_with_progress_and_cancel(
+            &bundle,
+            &mut |_, _| {},
+            &mut || false,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unexpected omitted project v2 sequences"),
+            "{err:#}"
+        );
+    }
+
+    // 4. v2 Light declaring omitted_sequences: [] while missing sequence files MUST be rejected.
+    {
+        let bundle = temp.path().join("v2_light_missing_embedded");
+        materialize_frozen_app_bundle("frozen_app_no_fasta.json", &bundle)?;
+        attach_v2_project_delivery_payload(
+            &bundle,
+            false,
+            Some(vec![]),
+            true,
+            &temp.path().join("p4.zip"),
+        )?;
+        let err = validate_grt_delivery_package_with_progress_and_cancel(
+            &bundle,
+            &mut |_, _| {},
+            &mut || false,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("missing automatic patch object"),
+            "{err:#}"
+        );
+    }
+
+    // 5. v2 Full with non-empty omitted_sequences MUST still be rejected.
+    {
+        let bundle = temp.path().join("v2_full_omitted");
+        materialize_frozen_app_bundle("frozen_app_full.json", &bundle)?;
+        attach_v2_project_delivery_payload(
+            &bundle,
+            true,
+            Some(all_seqs.clone()),
+            true,
+            &temp.path().join("p5.zip"),
+        )?;
+        let err = validate_grt_delivery_package_with_progress_and_cancel(
+            &bundle,
+            &mut |_, _| {},
+            &mut || false,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unexpected omitted project v2 sequences"),
+            "{err:#}"
+        );
+    }
+
+    // 6. v1 Light partial omission and v1 Full non-empty omission MUST also be rejected.
+    for (label, full, omitted) in [
+        ("v1_light_partial", false, vec![all_seqs[0].clone()]),
+        ("v1_light_dup", false, vec![all_seqs[0].clone(), all_seqs[1].clone(), all_seqs[1].clone()]),
+        ("v1_full_omitted", true, all_seqs.clone()),
+    ] {
+        let bundle = temp.path().join(label);
+        materialize_frozen_app_bundle(
+            if full {
+                "frozen_app_full.json"
+            } else {
+                "frozen_app_no_fasta.json"
+            },
+            &bundle,
+        )?;
+        let app_path = bundle.join("metadata/grt_app_manifest.json");
+        let mut app: Value = serde_json::from_slice(&fs::read(&app_path)?)?;
+        let app_fp_sha = sha256_file(&bundle.join("metadata/grt_final_path.json"))?;
+        let q4_sha = app["q4_artifact_sha256"].as_str().unwrap().to_owned();
+        let baseline = json!({
+            "final_path_sha256": app_fp_sha,
+            "assembly_sha256": q4_sha,
+        });
+        let variants = json!({
+            "degap": {
+                "run_id": "r1",
+                "light_manifest": sha256_bytes(b"lm1"),
+                "accepted_sequence_objects": all_seqs,
+            }
+        });
+        let key = json!({
+            "schema": "cgat.project-delivery",
+            "schema_version": 1,
+            "baseline": baseline,
+            "variants": variants,
+        });
+        let gen_sha = sha256_bytes(&serde_json::to_vec(&key)?);
+        let index = json!({
+            "schema": "cgat.project-delivery",
+            "schema_version": 1,
+            "mode": if full { "full" } else { "light" },
+            "baseline": baseline,
+            "generation": gen_sha,
+            "baseline_app_path": app_fp_sha,
+            "variants": variants,
+            "objects": {},
+            "omitted_sequences": omitted,
+        });
+        let index_bytes = serde_json::to_vec(&index)?;
+        fs::create_dir_all(bundle.join("project_versions/objects"))?;
+        fs::write(bundle.join("project_versions/index.json"), &index_bytes)?;
+        app["workflow"] = json!("gpm_grt_app_project_v1");
+        app["project_delivery"] = json!({
+            "index": "project_versions/index.json",
+            "sha256": sha256_bytes(&index_bytes),
+            "generation": gen_sha,
+        });
+        fs::write(&app_path, serde_json::to_vec_pretty(&app)?)?;
+        let err = validate_grt_delivery_package_with_progress_and_cancel(
+            &bundle,
+            &mut |_, _| {},
+            &mut || false,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unexpected omitted project sequences"),
+            "{label}: {err:#}"
+        );
     }
     Ok(())
 }

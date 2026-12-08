@@ -281,15 +281,19 @@ fn validate_project_versions_v1<C: FnMut() -> bool>(
         bail!("project generation, mode or LGZ identity mismatch");
     }
     let omitted: HashSet<String> = m.omitted_sequences.iter().cloned().collect();
-    let declared: HashSet<String> = if full {
-        HashSet::new()
+    let declared: HashSet<String> = m
+        .variants
+        .values()
+        .flat_map(|v| v.accepted_sequence_objects.iter().cloned())
+        .collect();
+    // Full packages must supply all refinement sequence objects inline.
+    // Light packages accept both self-contained (omitted == ∅) and legacy (omitted == declared).
+    let omitted_valid = if full {
+        omitted.is_empty()
     } else {
-        m.variants
-            .values()
-            .flat_map(|v| v.accepted_sequence_objects.iter().cloned())
-            .collect()
+        omitted.is_empty() || omitted == declared
     };
-    if omitted != declared || omitted.len() != m.omitted_sequences.len() {
+    if !omitted_valid || omitted.len() != m.omitted_sequences.len() {
         bail!("unexpected omitted project sequences");
     }
     let (scratch, supplied) = stage_objects(root, &m.objects, &omitted, cancel)?;
@@ -440,12 +444,14 @@ fn validate_project_versions_v2<C: FnMut() -> bool>(
         }
     }
     let omitted: HashSet<String> = m.omitted_sequences.iter().cloned().collect();
-    let expected_omitted: HashSet<String> = if full {
-        HashSet::new()
+    // Full packages must supply all refinement sequence objects inline.
+    // Light packages accept both self-contained (omitted == ∅) and legacy (omitted == declared_seqs).
+    let omitted_valid = if full {
+        omitted.is_empty()
     } else {
-        declared_seqs.clone()
+        omitted.is_empty() || omitted == declared_seqs
     };
-    if omitted != expected_omitted || omitted.len() != m.omitted_sequences.len() {
+    if !omitted_valid || omitted.len() != m.omitted_sequences.len() {
         bail!("unexpected omitted project v2 sequences");
     }
 

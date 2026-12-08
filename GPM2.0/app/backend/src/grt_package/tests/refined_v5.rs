@@ -1369,19 +1369,16 @@ fn project_full_and_light_import_both_automatic_versions_without_a_picker() -> R
                 .unwrap();
         assert_eq!(
             again["duplicate"],
-            mode == "full",
-            "first patch hydrates missing Light objects"
+            true,
+            "both Full and Light now embed automatic refinement sequence objects"
         );
         assert_eq!(again["applied"], 0);
+        assert_eq!(again["sequenceObjectsAdded"], 0);
         let repeat =
             import_auto_patch_if_recognized(&root, p, &dir.path().join("tgsgapcloser.zip"))?
                 .unwrap();
         assert_eq!(repeat["duplicate"], true);
-        if mode == "full" {
-            assert_eq!(count()?, before);
-        } else {
-            assert!(count()? > before, "Light did not omit accepted FASTAs");
-        }
+        assert_eq!(count()?, before);
         // Templates are immutable: a second project inherits the archive, not edits made to its sibling.
         let second = initialize_grt_project(db, "new sibling")?.project_id;
         assert_eq!(

@@ -153,6 +153,8 @@ def project_payload(staging, mode, baseline, patch=None, *, patch_sha=None, refe
                     raise PublicationError("automatic versions do not match the project LGZ payload")
                 candidates = {index["baseline_app_path"]: FINAL_PATH}
                 variants = index["variants"]
+                # Light packages still omit raw assembly/reference FASTAs, but embed the small
+                # automatic refinement sequence objects so App imports are self-contained.
                 withheld = set()
                 checked_names = {}
                 for variant in variants.values():
@@ -163,8 +165,6 @@ def project_payload(staging, mode, baseline, patch=None, *, patch_sha=None, refe
                                 checked_names[name] = sha256_file(safe_file(staging, name))
                             if checked_names[name] == sha:
                                 candidates[sha] = name
-                    if mode == "light":
-                        withheld.update(variant["accepted_sequence_objects"])
                 locators = _copy_archive_objects(archive, staging, output, withheld, candidates, None)
                 manifest = {
                     "schema": SCHEMA,
@@ -213,7 +213,9 @@ def project_payload(staging, mode, baseline, patch=None, *, patch_sha=None, refe
                         all_sequences.add(_checked_hash(seq_sha))
                 if required_meta.intersection(all_sequences):
                     raise PublicationError("role collision between sequence and metadata objects in project delivery")
-                withheld = set(all_sequences) if mode == "light" else set()
+                # Light packages still omit raw assembly/reference FASTAs, but embed the small
+                # automatic refinement sequence objects so App imports are self-contained.
+                withheld = set()
                 locators = _copy_archive_objects(
                     archive, staging, output, withheld, candidates, required_meta | all_sequences
                 )
