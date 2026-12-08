@@ -269,12 +269,16 @@ export function bindFinalPathAppendDrag(host, store, deps) {
     const ghost = gesture.ghost;
     if (ghost.ownerDocument !== targetDoc) targetDoc.body.appendChild(ghost);
     ghost.style.display = "";
-    const ghostWidth = Number(ghost.offsetWidth || 0);
-    const ghostHeight = Number(ghost.offsetHeight || 0);
-    const leftOffset = gesture.barOnly ? 10 : 16;
-    const topOffset = gesture.barOnly ? -Math.round(ghostHeight / 2) : 16;
-    ghost.style.left = `${Math.max(0, Math.min(point.x + leftOffset, peer.innerWidth - ghostWidth - 8))}px`;
-    ghost.style.top = `${Math.max(0, Math.min(point.y + topOffset, peer.innerHeight - ghostHeight - 8))}px`;
+    if (gesture.barOnly && gesture.dragMetrics) {
+      const { grabOffsetX, grabOffsetY } = gesture.dragMetrics;
+      ghost.style.left = `${Math.round(point.x - grabOffsetX)}px`;
+      ghost.style.top = `${Math.round(point.y - grabOffsetY)}px`;
+    } else {
+      const ghostWidth = Number(ghost.offsetWidth || 0);
+      const ghostHeight = Number(ghost.offsetHeight || 0);
+      ghost.style.left = `${Math.max(0, Math.min(point.x + 16, peer.innerWidth - ghostWidth - 8))}px`;
+      ghost.style.top = `${Math.max(0, Math.min(point.y + 16, peer.innerHeight - ghostHeight - 8))}px`;
+    }
 
     const surfaceChanged = target?.surface !== gesture.target?.surface;
     const laneChanged = target?.lane !== gesture.target?.lane;
@@ -379,11 +383,15 @@ export function bindFinalPathAppendDrag(host, store, deps) {
     gesture.moved = true;
     const ghost = doc.createElement("div");
     ghost.className = "final-path-append-ghost"; ghost.setAttribute("role", "status");
-    const copy = createFinalPathDragCopy(doc, gesture.originalTarget);
+    const copy = createFinalPathDragCopy(doc, gesture.originalTarget, {
+      clientX: gesture.startX,
+      clientY: gesture.startY,
+    });
     if (copy) {
       ghost.classList.add("is-bar-only");
       ghost.appendChild(copy);
       gesture.barOnly = true;
+      gesture.dragMetrics = copy.__dragMetrics || null;
     }
     doc.body.appendChild(ghost); gesture.ghost = ghost;
     frame = win.requestAnimationFrame(scrollFrame);

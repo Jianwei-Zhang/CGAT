@@ -532,8 +532,8 @@ test("Main/Local/Final Path drag ghost renders purely as a floating CTG bar with
   };
   const attrs = { "data-track-contig-id": "9", "data-track-role": "primary", "data-track-ref-orient": "+" };
   const barRect = {
-    getBBox: () => ({ x: 10, y: 20, width: 120, height: 14 }),
-    getBoundingClientRect: () => ({ width: 120, height: 14 }),
+    getBBox: () => ({ x: 10, y: 20, width: 640, height: 14 }),
+    getBoundingClientRect: () => ({ left: 40, top: 93, width: 640, height: 14 }),
   };
   const clonedBar = createElementStub("g");
   const source = {
@@ -565,7 +565,14 @@ test("Main/Local/Final Path drag ghost renders purely as a floating CTG bar with
   const ghost = bodyChildren[0];
   assert.equal(ghost.classList.contains("is-bar-only"), true);
   assert.equal(ghost.children.length, 1);
-  assert.equal(ghost.children[0].tagName, "SVG");
+  const svg = ghost.children[0];
+  assert.equal(svg.tagName, "SVG");
+  assert.equal(svg.getAttribute("width"), "640");
+  assert.equal(svg.getAttribute("height"), "14");
+  assert.equal(svg.getAttribute("preserveAspectRatio"), "xMinYMid meet");
+  assert.equal(svg.getAttribute("viewBox"), "10 20 640 14");
+  // Grabbed at clientX=200 on bar left=40 -> grabOffsetX=160 -> left stays aligned at 40
+  assert.equal(ghost.style.left, "40px");
   assert.equal(ghost.textContent, "");
   win.listeners.get("pointerup")({
     target: source, pointerId: 1, button: 0, clientX: 200, clientY: 160,

@@ -31,7 +31,7 @@ export function isPointerOutsideFinalPathCard(rect, clientX, clientY) {
   return x < Number(rect.left) || x > Number(rect.right) || y < Number(rect.top) || y > Number(rect.bottom);
 }
 
-function createGraphFloatingBarGhost(doc, segmentNode, segmentLabel) {
+function createGraphFloatingBarGhost(doc, segmentNode, segmentLabel, grabPoint = {}) {
   if (typeof doc?.createElement !== "function") {
     return null;
   }
@@ -39,13 +39,19 @@ function createGraphFloatingBarGhost(doc, segmentNode, segmentLabel) {
   ghost.className = "final-path-append-ghost is-bar-only";
   ghost.setAttribute?.("role", "status");
   ghost.setAttribute?.("data-final-path-graph-drag-ghost", "1");
-  const copy = createFinalPathDragCopy(doc, segmentNode);
+  const copy = createFinalPathDragCopy(doc, segmentNode, grabPoint);
   if (copy) {
     ghost.appendChild?.(copy);
+    ghost.__dragMetrics = copy.__dragMetrics || null;
   } else {
     ghost.classList?.add?.("is-bar-fallback");
     ghost.textContent = segmentLabel || "";
   }
+  const deleteDot = doc.createElement("span");
+  deleteDot.className = "final-path-floating-delete-dot";
+  deleteDot.setAttribute?.("aria-hidden", "true");
+  deleteDot.textContent = "×";
+  ghost.appendChild?.(deleteDot);
   if (ghost.style) {
     ghost.style.position = "fixed";
     ghost.style.pointerEvents = "none";
@@ -56,6 +62,12 @@ function createGraphFloatingBarGhost(doc, segmentNode, segmentLabel) {
 
 function positionGraphFloatingBarGhost(ghost, win, clientX, clientY) {
   if (!ghost?.style) {
+    return;
+  }
+  const metrics = ghost.__dragMetrics;
+  if (metrics && Number.isFinite(metrics.grabOffsetX) && Number.isFinite(metrics.grabOffsetY)) {
+    ghost.style.left = `${Math.round(Number(clientX || 0) - metrics.grabOffsetX)}px`;
+    ghost.style.top = `${Math.round(Number(clientY || 0) - metrics.grabOffsetY)}px`;
     return;
   }
   const width = Number(ghost.offsetWidth || 120);
@@ -394,7 +406,10 @@ export function bindFinalPathGraphDrag(host, store, deps = {}) {
           const latestLayout = collectGraphLayoutContext(resolveDragGraphRoot());
           const latestNode = latestLayout.nodesById.get(sourceSegmentId);
           applyDragTransform(latestNode, 0);
-          floatingGhost = createGraphFloatingBarGhost(doc, latestNode || segmentNode, segmentLabel);
+          floatingGhost = createGraphFloatingBarGhost(doc, latestNode || segmentNode, segmentLabel, {
+            clientX: startClientX,
+            clientY: startClientY,
+          });
           if (floatingGhost) {
             doc?.body?.appendChild?.(floatingGhost);
           }

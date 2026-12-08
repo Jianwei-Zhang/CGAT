@@ -75,9 +75,9 @@ function computePreviewChrRange(entrySegments, targetIndex) {
   return { chrStart: null, chrEnd: null };
 }
 
-// Copy the actual visible source bar, cropping the SVG to the selected fragment.
-// The original node is never detached, transformed or faded.
-export function createFinalPathDragCopy(doc, target) {
+// Copy the actual visible source bar at true 1:1 aspect ratio so inline text is
+// never compressed. The original node is never detached, transformed or faded.
+export function createFinalPathDragCopy(doc, target, options = {}) {
   const fragment = target?.closest?.("[data-main-fragment-start], [data-subview-fragment-key]");
   const bar = target?.closest?.(
     "[data-track-contig-id][data-track-role], [data-subview-track-pair-contig-id], [data-final-path-segment-id][data-final-path-slot-left]",
@@ -98,6 +98,9 @@ export function createFinalPathDragCopy(doc, target) {
   for (const outsideLabel of copy.querySelectorAll?.(".track-ctg-label.is-outside, .final-path-gap-label") || []) {
     outsideLabel.remove?.();
   }
+  for (const stickyLabel of copy.querySelectorAll?.(".track-ctg-label.is-sticky-hidden") || []) {
+    stickyLabel.classList?.remove?.("is-sticky-hidden");
+  }
   const sourceSvg = bar.closest?.("svg");
   const svgClasses = ["final-path-append-source-copy"];
   if (sourceSvg?.classList?.contains?.("assembly-final-path-svg")) {
@@ -110,14 +113,39 @@ export function createFinalPathDragCopy(doc, target) {
   const clientRect = region.getBoundingClientRect?.();
   const rawWidth = clientRect && clientRect.width > 0 ? clientRect.width : box.width;
   const rawHeight = clientRect && clientRect.height > 0 ? clientRect.height : box.height;
-  const width = Math.max(48, Math.min(280, Math.round(rawWidth)));
-  const height = Math.max(14, Math.min(28, Math.round(rawHeight)));
+  // Preserve true 1:1 uniform scale from the rendered bar height so inline contig
+  // labels, telomere caps, and corners never squash horizontally.
+  const height = Math.max(14, Math.min(36, Math.round(rawHeight)));
+  const uniformScale = height / box.height;
+  const fullWidth = Math.max(24, Math.round(box.width * uniformScale));
+  const viewportWidth = Number(doc?.defaultView?.innerWidth || globalThis.window?.innerWidth || 1440);
+  const maxWidth = Math.max(240, viewportWidth - 48);
+  const cropped = fullWidth > maxWidth;
+  const width = cropped ? maxWidth : fullWidth;
+  const grabFrac = clientRect && clientRect.width > 0 && Number.isFinite(Number(options?.clientX))
+    ? Math.max(0, Math.min(1, (Number(options.clientX) - clientRect.left) / clientRect.width))
+    : 0.5;
+  let viewBoxX = box.x;
+  let viewBoxWidth = box.width;
+  let grabOffsetX = Math.max(8, Math.min(width - 8, Math.round(grabFrac * width)));
+  if (cropped) {
+    viewBoxWidth = width / uniformScale;
+    const pointerBoxX = box.x + grabFrac * box.width;
+    viewBoxX = Math.max(box.x, Math.min(box.x + box.width - viewBoxWidth, pointerBoxX - viewBoxWidth / 2));
+    grabOffsetX = Math.max(8, Math.min(width - 8, Math.round((pointerBoxX - viewBoxX) * uniformScale)));
+    svgClasses.push("is-cropped");
+  }
+  const grabOffsetY = clientRect && clientRect.height > 0 && Number.isFinite(Number(options?.clientY))
+    ? Math.max(2, Math.min(height - 2, Math.round(((Number(options.clientY) - clientRect.top) / clientRect.height) * height)))
+    : Math.round(height / 2);
+
   svg.setAttribute("class", svgClasses.join(" "));
-  svg.setAttribute("viewBox", `${box.x} ${box.y} ${box.width} ${box.height}`);
+  svg.setAttribute("viewBox", `${viewBoxX} ${box.y} ${viewBoxWidth} ${box.height}`);
   svg.setAttribute("width", String(width));
   svg.setAttribute("height", String(height));
-  svg.setAttribute("preserveAspectRatio", "none");
+  svg.setAttribute("preserveAspectRatio", "xMinYMid meet");
   svg.setAttribute("aria-hidden", "true");
+  svg.__dragMetrics = { width, height, grabOffsetX, grabOffsetY, cropped };
   svg.appendChild(copy);
   return svg;
 }
