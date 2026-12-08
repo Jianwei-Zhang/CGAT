@@ -215,8 +215,26 @@ export function bindFinalPathAppendDrag(host, store, deps) {
     gesture.tablePlaceholder = placeholder;
     return true;
   }
+  function isOwnOverlayNode(node) {
+    if (!node || !gesture) return false;
+    return Boolean(
+      (gesture.ghost && (node === gesture.ghost || gesture.ghost.contains?.(node)))
+      || (gesture.preview && (node === gesture.preview || gesture.preview.contains?.(node))),
+    );
+  }
+  function hitNodeAt(point) {
+    const targetDoc = point?.document;
+    if (!targetDoc?.elementFromPoint) return null;
+    const node = targetDoc.elementFromPoint(point.x, point.y);
+    if (!isOwnOverlayNode(node)) return node;
+    if (typeof targetDoc.elementsFromPoint === "function") {
+      const stack = targetDoc.elementsFromPoint(point.x, point.y) || [];
+      return stack.find((el) => !isOwnOverlayNode(el)) || null;
+    }
+    return null;
+  }
   function targetAt(point) {
-    const node = point?.document?.elementFromPoint(point.x, point.y);
+    const node = hitNodeAt(point);
     const snapshot = gesture?.tableRowSnapshot;
     const rawFinal = resolveFinalPathDropTarget(node, point);
     if (rawFinal) {
@@ -367,12 +385,18 @@ export function bindFinalPathAppendDrag(host, store, deps) {
     if (rect && scroller) {
       const delta = point.y > rect.bottom - 48 ? 16 : point.y < rect.top + 48 ? -16 : 0;
       if (delta) {
-        scroller.scrollTop += delta;
-        if (gesture.tableSnapshotSurface) {
-          clearTablePlaceholder();
-          gesture.tableRowSnapshot = captureTableRowRects(gesture.tableSnapshotSurface);
+        const prevScrollTop = Number(scroller.scrollTop || 0);
+        scroller.scrollTop = prevScrollTop + delta;
+        if (Number(scroller.scrollTop || 0) !== prevScrollTop) {
+          if (gesture.tableSnapshotSurface) {
+            clearTablePlaceholder();
+            gesture.tableRowSnapshot = captureTableRowRects(gesture.tableSnapshotSurface);
+            if (gesture.target?.mode === "table") {
+              gesture.target = { ...gesture.target, insertIndex: null };
+            }
+          }
+          position();
         }
-        position();
       }
     }
     frame = win.requestAnimationFrame(scrollFrame);

@@ -277,6 +277,10 @@
   pointer-events: none;
 }
 
+.final-path-drop-placeholder-row * {
+  pointer-events: none !important;
+}
+
 .final-path-card-index.is-drop-preview {
   background: var(--accent, #3b82f6);
   color: #ffffff;
@@ -444,6 +448,10 @@
   box-shadow: 0 12px 28px rgba(15, 23, 42, 0.22);
   opacity: 0.96;
   cursor: grabbing;
+}
+
+.final-path-sort-card.is-drag-ghost * {
+  pointer-events: none !important;
 }
 
 .final-path-sort-card.is-drag-ghost.is-drag-delete {

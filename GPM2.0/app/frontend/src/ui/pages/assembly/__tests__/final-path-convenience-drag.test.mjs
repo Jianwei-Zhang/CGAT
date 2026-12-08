@@ -1,10 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import { bindFinalPathGraphDrag, isPointerOutsideFinalPathCard } from "../final-path-graph-drag-runtime.js";
 import { bindFinalPathCardDrag } from "../final-path-card-drag-runtime.js";
 import { bindFinalPathAppendDrag, resolveFinalPathDropTarget } from "../final-path-append-drag-runtime.js";
-import { createFinalPathTableDropPlaceholder } from "../final-path-append-preview.js";
+import { createFinalPathDragCopy, createFinalPathTableDropPlaceholder } from "../final-path-append-preview.js";
 import { resolveSubviewContigDropTarget } from "../contig-drop-target.js";
 import {
   addSubviewCompositionMembers,
@@ -579,4 +580,203 @@ test("Main/Local/Final Path drag ghost renders purely as a floating CTG bar with
     preventDefault() {}, stopImmediatePropagation() {},
   });
   assert.equal(bodyChildren.length, 0);
+});
+
+test("Local View drag copy disables pointer-events on cloned rects and ghost CSS blocks descendant hit-testing", () => {
+  const doc = {
+    defaultView: { innerWidth: 1440 },
+    createElementNS: (_ns, tag) => createElementStub(tag),
+  };
+  const clonedRect = createElementStub("rect");
+  clonedRect.setAttribute("pointer-events", "all");
+  const clonedBar = createElementStub("g");
+  clonedBar.appendChild(clonedRect);
+  clonedBar.querySelectorAll = (sel) => (sel === "[pointer-events]" ? [clonedRect] : []);
+  const liveRect = {
+    getBBox: () => ({ x: 0, y: 10, width: 320, height: 14 }),
+    getBoundingClientRect: () => ({ left: 20, top: 80, width: 320, height: 14 }),
+  };
+  const localBar = {
+    cloneNode: () => clonedBar,
+    querySelector: () => liveRect,
+    closest: (sel) => (sel.includes("data-subview-track-pair-contig-id") ? localBar : null),
+  };
+
+  const copySvg = createFinalPathDragCopy(doc, localBar, { clientX: 120, clientY: 87 });
+  assert.ok(copySvg);
+  assert.equal(copySvg.getAttribute("pointer-events"), "none");
+  assert.equal(clonedBar.getAttribute("pointer-events"), "none");
+  assert.equal(clonedRect.getAttribute("pointer-events"), "none");
+
+  const subviewCss = readFileSync(new URL("../../../../styles/subview.css", import.meta.url), "utf8");
+  assert.match(subviewCss, /\.final-path-append-ghost\s*\*\s*\{\s*pointer-events:\s*none\s*!important;/);
+  const finalPathCss = readFileSync(new URL("../../../../styles/final-path.css", import.meta.url), "utf8");
+  assert.match(finalPathCss, /\.final-path-drop-placeholder-row\s*\*\s*\{\s*pointer-events:\s*none\s*!important;/);
+});
+
+test("Local View to Final Path drop skips own ghost overlay hits and does not flicker when bottom scroll is clamped", () => {
+  const rafQueue = [];
+  const win = {
+    innerWidth: 1200,
+    innerHeight: 800,
+    listeners: new Map(),
+    addEventListener(type, fn) { this.listeners.set(type, fn); },
+    removeEventListener(type) { this.listeners.delete(type); },
+    requestAnimationFrame(fn) { rafQueue.push(fn); return rafQueue.length; },
+    cancelAnimationFrame() {},
+  };
+  const listeners = new Map();
+  const bodyChildren = [];
+  const listChildren = [];
+  const row1 = {
+    dataset: { finalPathRowId: "seg-1" },
+    getBoundingClientRect: () => ({ top: 720, bottom: 750 }),
+  };
+  const row2 = {
+    dataset: { finalPathRowId: "seg-2" },
+    getBoundingClientRect: () => ({ top: 755, bottom: 785 }),
+  };
+  listChildren.push(row1, row2);
+  let clampedScrollTop = 500;
+  const stagePanel = {
+    get scrollTop() { return clampedScrollTop; },
+    set scrollTop(value) { clampedScrollTop = Math.min(500, Math.max(0, Number(value) || 0)); },
+    getBoundingClientRect: () => ({ top: 0, bottom: 800 }),
+  };
+  const card = { dataset: { finalPathViewMode: "table", finalPathTargetChrName: "Chr01" } };
+  const tableList = {
+    classList: createClassList(),
+    matches: (sel) => sel.includes("data-final-path-card-list"),
+    closest: (sel) => {
+      if (sel === ".final-path-card") return card;
+      if (sel.includes("data-final-path-target-chr-name")) return card;
+      if (sel === ".stage-panel") return stagePanel;
+      return null;
+    },
+    querySelectorAll: (sel) => (sel.includes("data-final-path-row-id") ? [row1, row2] : []),
+    querySelector: () => null,
+    insertBefore: (node, ref) => {
+      node.parentNode = { children: listChildren };
+      const idx = listChildren.indexOf(ref);
+      if (idx >= 0) listChildren.splice(idx, 0, node);
+      else listChildren.push(node);
+      return node;
+    },
+    appendChild: (node) => {
+      node.parentNode = { children: listChildren };
+      listChildren.push(node);
+      return node;
+    },
+    getBoundingClientRect: () => ({ left: 100, top: 720, width: 800, height: 70 }),
+  };
+  const finalTargetNode = { closest: () => tableList };
+  const doc = {
+    defaultView: win,
+    // Simulate a hostile WebView returning the ghost itself on elementFromPoint.
+    elementFromPoint: () => bodyChildren[0] || finalTargetNode,
+    elementsFromPoint: () => [...bodyChildren, finalTargetNode],
+    body: {
+      appendChild: (n) => {
+        n.parentNode = { children: bodyChildren };
+        n.contains = (child) => child === n || (n.children || []).includes(child);
+        bodyChildren.push(n);
+        return n;
+      },
+    },
+    createElement: (tag) => { const el = createElementStub(tag); el.ownerDocument = doc; return el; },
+    createElementNS: (_ns, tag) => { const el = createElementStub(tag); el.ownerDocument = doc; return el; },
+  };
+  const owner = {
+    ownerDocument: doc,
+    isConnected: true,
+    dataset: { localViewWindow: "local-1" },
+    closest: (sel) => (sel === "[data-local-view-window]" ? owner : null),
+    addEventListener: (type, fn) => listeners.set(type, fn),
+    removeEventListener: (type) => listeners.delete(type),
+    setPointerCapture() {},
+    releasePointerCapture() {},
+  };
+  const localAttrs = {
+    "data-subview-track-pair-role": "primary",
+    "data-subview-track-pair-contig-id": "9",
+    "data-subview-track-slot": "top",
+    "data-subview-track-ref-orient": "+",
+    "data-subview-track-pair-dataset-id": "1",
+  };
+  const localBar = {
+    isConnected: true,
+    getAttribute: (name) => localAttrs[name] ?? null,
+    cloneNode: () => createElementStub("g"),
+    querySelector: () => ({
+      getBBox: () => ({ x: 0, y: 0, width: 200, height: 14 }),
+      getBoundingClientRect: () => ({ left: 100, top: 100, width: 200, height: 14 }),
+    }),
+    closest: (sel) => {
+      if (sel === "[data-local-view-window]") return owner;
+      if (sel.includes("data-subview-fragment") && !sel.includes("data-subview-track-pair-contig-id")) return null;
+      if (sel.includes("data-subview-track-pair")) return localBar;
+      return null;
+    },
+  };
+  const state = {
+    activeRoute: "assembly",
+    session: { workspacePath: "/ws", projectId: 1 },
+    initializer: { datasets: [{ datasetId: 1, name: "ds1" }], existingProjects: [{ projectId: 1, primaryDatasetId: 1 }] },
+    assembly: {
+      activeTab: "assembly",
+      selectedChrName: "Chr01",
+      chrCtgs: [{ assemblyCtgId: 9, datasetId: 1, name: "Ctg9", originId: "orig9", totalLength: 5000, orient: "+" }],
+      supportChrCtgs: [],
+      supportMirroredCtgs: [],
+      finalPathByChr: {
+        Chr01: {
+          mode: "segments",
+          chrName: "Chr01",
+          segments: [
+            { segmentId: "seg-1", type: "ctg", assemblyCtgId: 1, datasetName: "ds1", ctgName: "Ctg1", overallLen: 1000, start: 1, end: 1000 },
+            { segmentId: "seg-2", type: "ctg", assemblyCtgId: 2, datasetName: "ds1", ctgName: "Ctg2", overallLen: 1000, start: 1, end: 1000 },
+          ],
+        },
+      },
+    },
+  };
+  const appends = [];
+  let previewCalls = 0;
+  bindFinalPathAppendDrag(owner, { getState: () => state }, {
+    labels: () => ({ drag: "drag", drop: "drop {path}", newItemBadge: "新增" }),
+    append: (_r, _s, ctx, opts) => appends.push({ ctx, opts }),
+    preview: (d, st, ctx, target, lbls) => {
+      previewCalls += 1;
+      return createFinalPathTableDropPlaceholder(d, st, ctx, target, lbls);
+    },
+  });
+
+  listeners.get("pointerdown")({
+    target: localBar, pointerId: 1, button: 0, clientX: 200, clientY: 107,
+    preventDefault() {}, stopImmediatePropagation() {},
+  });
+  // Drag into the bottom 48px zone (y=775 > 800-48) between row1 and row2 or after row2 (y=775 > 770 -> insertIndex 2)
+  win.listeners.get("pointermove")({
+    target: localBar, pointerId: 1, button: 0, clientX: 220, clientY: 775,
+    preventDefault() {}, stopImmediatePropagation() {},
+  });
+  assert.equal(listChildren.length, 3);
+  assert.equal(previewCalls, 1);
+
+  // Pump scrollFrame while already clamped at bottom -> placeholder must stay mounted with zero flicker
+  const frameCallback = rafQueue.shift();
+  assert.equal(typeof frameCallback, "function");
+  frameCallback();
+  assert.equal(listChildren.length, 3);
+  assert.equal(previewCalls, 1);
+
+  // Release -> drop must succeed even though elementFromPoint returns the ghost
+  win.listeners.get("pointerup")({
+    target: localBar, pointerId: 1, button: 0, clientX: 220, clientY: 775,
+    preventDefault() {}, stopImmediatePropagation() {},
+  });
+  assert.equal(appends.length, 1);
+  assert.equal(appends[0].ctx.assemblyCtgId, 9);
+  assert.deepEqual(appends[0].opts, { targetChrName: "Chr01", insertIndex: 2 });
+  assert.equal(listChildren.length, 2);
 });

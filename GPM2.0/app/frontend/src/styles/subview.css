@@ -1199,6 +1199,7 @@
   max-width: min(420px, calc(100vw - 16px)); padding: 8px 12px; border-radius: 6px;
   background: var(--surface-elevated); color: var(--text-primary); border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-md); font-size: var(--font-small); }
+.final-path-append-ghost * { pointer-events: none !important; }
 .final-path-append-ghost.is-valid { border-color: var(--accent); }
 .final-path-append-ghost.is-bar-only { padding: 0; border: 0; border-radius: 4px;
   max-width: none; background: transparent; box-shadow: none; line-height: 0;

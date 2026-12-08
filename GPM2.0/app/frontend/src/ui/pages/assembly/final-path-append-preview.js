@@ -12,6 +12,13 @@ function stripIds(root) {
   for (const node of root.querySelectorAll?.("[id]") || []) node.removeAttribute("id");
 }
 
+function disablePointerEvents(root) {
+  root?.setAttribute?.("pointer-events", "none");
+  for (const node of root?.querySelectorAll?.("[pointer-events]") || []) {
+    node.setAttribute?.("pointer-events", "none");
+  }
+}
+
 function escapeHtmlText(value) {
   return String(value ?? "")
     .replaceAll("&", "&amp;")
@@ -94,6 +101,7 @@ export function createFinalPathDragCopy(doc, target, options = {}) {
   const svg = doc.createElementNS(SVG, "svg");
   const copy = bar.cloneNode(true);
   stripIds(copy); copy.removeAttribute?.("transform");
+  disablePointerEvents(copy);
   copy.classList?.remove?.("is-drag-delete-source");
   for (const outsideLabel of copy.querySelectorAll?.(".track-ctg-label.is-outside, .final-path-gap-label") || []) {
     outsideLabel.remove?.();
@@ -144,6 +152,7 @@ export function createFinalPathDragCopy(doc, target, options = {}) {
   svg.setAttribute("width", String(width));
   svg.setAttribute("height", String(height));
   svg.setAttribute("preserveAspectRatio", "xMinYMid meet");
+  svg.setAttribute("pointer-events", "none");
   svg.setAttribute("aria-hidden", "true");
   svg.__dragMetrics = { width, height, grabOffsetX, grabOffsetY, cropped };
   svg.appendChild(copy);
