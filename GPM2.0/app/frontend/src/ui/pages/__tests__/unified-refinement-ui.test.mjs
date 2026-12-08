@@ -241,3 +241,129 @@ test("unified Project -> Refinement card renders Gap + Tel tool scopes, Light hy
   assert.equal(committedReq.previewToken, "tok-new");
   assert.equal(committedReq.expectedRevision, 3);
 });
+
+test("commit refinement refresh merges untouched GRT baseline chromosomes beneath single-chromosome saved finalPathByChr", async () => {
+  const scopesPayload = {
+    revision: 3,
+    scopes: [{
+      scopeId: "auto",
+      label: "Auto",
+      gapTools: [],
+      telTools: [{ tool: "teloclip", selected: true, hydrated: true }],
+      counts: { gapTotal: 0, telTotal: 1, adopted: 1, conflict: 0, unhydrated: 0 },
+    }],
+  };
+  let state = {
+    locale: "zh",
+    session: { workspacePath: "/ws", projectId: 7 },
+    initializer: {
+      projectRefinementUi: {
+        projectKey: "/ws::7",
+        selectionPreview: {
+          scopeId: "auto",
+          previewToken: "tok-c07",
+          expectedRevision: 3,
+          canCommit: true,
+          changedChromosomes: ["C07"],
+          gained: [],
+          lost: [],
+          switched: [],
+          protected: [],
+          conflicts: [],
+          missingBytes: [],
+        },
+      },
+    },
+    assembly: { finalPathByChr: {} },
+    projectPreview: { loaded: true },
+    projectExport: { projectId: 7, workspacePath: "/ws", refinementScopes: scopesPayload },
+  };
+  const store = {
+    getState: () => state,
+    setState: (patch) => { state = { ...state, ...patch }; },
+  };
+
+  const ok = await runCommitRefinementSelection({}, store, { scopeId: "auto" }, () => {}, {
+    flushAssemblyProjectState: async () => {},
+    commitRefinementSelection: async () => ({
+      revision: 4,
+      changedChromosomes: ["C07"],
+      gained: 1,
+      lost: 0,
+      switched: 0,
+      idempotent: false,
+      missingBytes: [],
+    }),
+    getProjectAssemblyViewState: async () => ({
+      finalPathByChr: {
+        A01: { mode: "segments", chrName: "A01", segments: [] },
+        C07: {
+          mode: "segments",
+          chrName: "C07",
+          segments: [{
+            segmentId: "c07-refined",
+            type: "ctg",
+            assemblyCtgId: 88,
+            datasetName: "DS1",
+            ctgName: "tig_c07_ext",
+            originId: "tig_c07_ext",
+            overallLen: 6000,
+            start: 1,
+            end: 6000,
+          }],
+        },
+      },
+    }),
+    getGrtProjectView: async () => ({
+      final_path_by_chr: {
+        A01: {
+          chr: "A01",
+          q4_length: 3000,
+          q4_sha256: "sha-a01",
+          segments: [{
+            segment_id: "a01-base",
+            kind: "source",
+            length: 3000,
+            source_length: 3000,
+            source: { dataset: "DS1", contig: "tig_a01", start: 1, end: 3000, orientation: "+" },
+          }],
+        },
+        A02: {
+          chr: "A02",
+          q4_length: 4000,
+          q4_sha256: "sha-a02",
+          segments: [{
+            segment_id: "a02-base",
+            kind: "source",
+            length: 4000,
+            source_length: 4000,
+            source: { dataset: "DS2", contig: "tig_a02", start: 1, end: 4000, orientation: "+" },
+          }],
+        },
+        C07: {
+          chr: "C07",
+          q4_length: 5000,
+          q4_sha256: "sha-c07",
+          segments: [{
+            segment_id: "c07-base",
+            kind: "source",
+            length: 5000,
+            source_length: 5000,
+            source: { dataset: "DS1", contig: "tig_c07", start: 1, end: 5000, orientation: "+" },
+          }],
+        },
+      },
+    }),
+    listManualRefinementResults: async () => [],
+    listProjectRefinementScopes: async () => ({ ...scopesPayload, revision: 4 }),
+    reloadProjectOverviewData: async () => {},
+  });
+
+  assert.equal(ok, true);
+  for (const map of [state.assembly.finalPathByChr, state.projectExport.finalPathByChr]) {
+    assert.deepEqual(Object.keys(map).sort(), ["A01", "A02", "C07"]);
+    assert.deepEqual(map.A01.segments, []);
+    assert.equal(map.A02.segments[0].segmentId, "a02-base");
+    assert.equal(map.C07.segments[0].segmentId, "c07-refined");
+  }
+});

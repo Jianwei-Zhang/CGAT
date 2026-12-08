@@ -267,7 +267,12 @@ function mergeFinalPathByChr(...sources) {
 
 function getProjectExportFinalPathByChr(state) {
   const exportState = getScopedProjectExportState(state);
+  const baselineSource =
+    Object.keys(exportState.grtProjectView?.baselineFinalPathByChr || {}).length
+      ? exportState.grtProjectView.baselineFinalPathByChr
+      : state?.assembly?.grtProjectView?.baselineFinalPathByChr;
   const merged = mergeFinalPathByChr(
+    normalizeFinalPathByChr(baselineSource),
     exportState.finalPathByChr,
     state?.assembly?.finalPathByChr,
   );
@@ -1836,8 +1841,10 @@ async function loadProjectExportData(host, store, deps = {}, attempt = 0) {
       ? normalizePhasedTrackMap(sources.phasedChrTracksByChr) : {};
     if (!isCurrent()) return false;
     if (mutationStamp !== projectDataMutationStamp(store.getState())) return retryMutation();
+    const baselineFinalPathByChr = normalizeFinalPathByChr(grtProjectView.baselineFinalPathByChr);
     const mergedFinalPathByChr = canonicalizeFinalPathOverallLengths(
       mergeFinalPathByChr(
+        baselineFinalPathByChr,
         viewState.finalPathByChr,
         store.getState().assembly?.finalPathByChr,
       ),

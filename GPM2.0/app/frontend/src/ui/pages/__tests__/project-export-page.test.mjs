@@ -2487,3 +2487,120 @@ test("Light user-backbone Overview separates axes and uses intake order even for
   assert.match(html,/data-project-export-action="agp"/); assert.doesNotMatch(html,/data-project-export-action="fasta"|\.components\.fa/);
   assert.deepEqual(__test.getFinalPathPreviewEntries(state).map(row=>row.chrName),order);
 });
+
+test("loadProjectExportData merges untouched GRT baseline chromosomes beneath partial saved finalPathByChr and preserves explicit empty edits", async () => {
+  let state = {
+    locale: "zh",
+    activeRoute: "project",
+    session: { workspacePath: "/tmp/ws", projectId: 7, projectName: "p1" },
+    initializer: {
+      datasets: [
+        { datasetId: 11, name: "DS1", label: "DS1" },
+        { datasetId: 22, name: "DS2", label: "DS2" },
+      ],
+      existingProjects: [{ projectId: 7, name: "p1", primaryDatasetId: 11, supportDatasetIds: [22] }],
+    },
+    assembly: {
+      selectedChrName: "",
+      finalPathByChr: {},
+      grtProjectView: {},
+      hiddenPrimaryCtgIds: [],
+      hiddenPrimaryCtgIdsByChr: {},
+    },
+    projectExport: {
+      loading: false,
+      loaded: false,
+      error: "",
+      projectId: 7,
+      workspacePath: "/tmp/ws",
+      chromosomes: [],
+      finalPathByChr: {},
+      grtProjectView: {},
+    },
+  };
+  const store = {
+    getState: () => state,
+    setState: (next) => { state = next; },
+  };
+  const host = {
+    innerHTML: "",
+    addEventListener() {},
+    querySelectorAll() { return []; },
+  };
+
+  const loaded = await __test.loadProjectExportData(host, store, {
+    getProjectOverviewSources: async () => overviewSources({
+      items: [{ chrName: "A01" }, { chrName: "A02" }, { chrName: "C07" }],
+      unplacedCtgCount: 0,
+      unplacedBp: 0,
+    }),
+    getProjectAssemblyViewState: async () => ({
+      finalPathByChr: {
+        A01: { mode: "segments", chrName: "A01", segments: [] },
+        C07: {
+          mode: "segments",
+          chrName: "C07",
+          segments: [{
+            segmentId: "c07-refined",
+            type: "ctg",
+            assemblyCtgId: 88,
+            datasetName: "DS1",
+            ctgName: "tig_c07_ext",
+            originId: "tig_c07_ext",
+            overallLen: 6000,
+            start: 1,
+            end: 6000,
+          }],
+        },
+      },
+      hiddenPrimaryCtgIds: [],
+      hiddenPrimaryCtgIdsByChr: {},
+    }),
+    getGrtProjectView: async () => ({
+      final_path_by_chr: {
+        A01: {
+          chr: "A01",
+          q4_length: 3000,
+          q4_sha256: "sha-a01",
+          segments: [{
+            segment_id: "a01-base",
+            kind: "source",
+            length: 3000,
+            source_length: 3000,
+            source: { dataset: "DS1", contig: "tig_a01", start: 1, end: 3000, orientation: "+" },
+          }],
+        },
+        A02: {
+          chr: "A02",
+          q4_length: 4000,
+          q4_sha256: "sha-a02",
+          segments: [{
+            segment_id: "a02-base",
+            kind: "source",
+            length: 4000,
+            source_length: 4000,
+            source: { dataset: "DS2", contig: "tig_a02", start: 1, end: 4000, orientation: "+" },
+          }],
+        },
+        C07: {
+          chr: "C07",
+          q4_length: 5000,
+          q4_sha256: "sha-c07",
+          segments: [{
+            segment_id: "c07-base",
+            kind: "source",
+            length: 5000,
+            source_length: 5000,
+            source: { dataset: "DS1", contig: "tig_c07", start: 1, end: 5000, orientation: "+" },
+          }],
+        },
+      },
+    }),
+  });
+
+  assert.equal(loaded, true);
+  assert.deepEqual(Object.keys(state.projectExport.finalPathByChr).sort(), ["A01", "A02", "C07"]);
+  assert.deepEqual(state.projectExport.finalPathByChr.A01.segments, []);
+  assert.equal(state.projectExport.finalPathByChr.A02.segments[0].segmentId, "a02-base");
+  assert.equal(state.projectExport.finalPathByChr.C07.segments[0].segmentId, "c07-refined");
+});

@@ -471,9 +471,10 @@ export async function loadAssemblyView(host, store, options, deps) {
     const baselineFinalPathByChr = normalizeFinalPathByChrImpl(
       grtProjectView.baselineFinalPathByChr,
     );
-    const persistedFinalPathByChr = Object.keys(savedFinalPathByChr).length
-      ? savedFinalPathByChr
-      : baselineFinalPathByChr;
+    const persistedFinalPathByChr = {
+      ...baselineFinalPathByChr,
+      ...savedFinalPathByChr,
+    };
     const canonicalFinalPathByChr = canonicalizeFinalPathOverallLengths(
       persistedFinalPathByChr,
       baselineFinalPathByChr,

@@ -23,6 +23,7 @@ import {
 } from "./assembly/manual-refinement-state.js";
 import { describeFinalPathRefinement } from "./assembly/final-path-presentation.js";
 import {
+  canonicalizeFinalPathOverallLengths,
   isFinalPathCtgSegment,
   isFinalPathGapSegment,
   normalizeFinalPathByChr,
@@ -288,7 +289,9 @@ function resolveDegapProjectState(state) {
 
 function resolveFinalPathByChr(state) {
   const scoped = resolveScopedProjectExport(state);
+  const baseline = normalizeFinalPathByChr(resolveGrtProjectView(state)?.baselineFinalPathByChr || {});
   return {
+    ...baseline,
     ...(scoped?.finalPathByChr || {}),
     ...(state?.assembly?.finalPathByChr || {}),
   };
@@ -664,8 +667,18 @@ async function reloadAuthoritativeProjectStateAfterRefinement(host, store, { wor
   if (!isSameProjectSession(store.getState(), { workspaceRoot, projectId })) {
     return false;
   }
-  const authoritativeFinalPathByChr = normalizeFinalPathByChr(viewState?.finalPathByChr || {});
   const authoritativeGrtView = normalizeGrtProjectView(rawGrtView);
+  const baselineFinalPathByChr = normalizeFinalPathByChr(
+    authoritativeGrtView?.baselineFinalPathByChr || {},
+  );
+  const savedFinalPathByChr = normalizeFinalPathByChr(viewState?.finalPathByChr || {});
+  const authoritativeFinalPathByChr = canonicalizeFinalPathOverallLengths(
+    {
+      ...baselineFinalPathByChr,
+      ...savedFinalPathByChr,
+    },
+    baselineFinalPathByChr,
+  );
   const currentState = store.getState();
   // Replace in-memory assembly Final Path with authoritative DB state and clear
   // active chromosome view so stale drafts can never overwrite DB on reload.

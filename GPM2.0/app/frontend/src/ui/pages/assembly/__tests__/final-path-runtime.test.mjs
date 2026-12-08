@@ -15,6 +15,7 @@ import {
   updateFinalPathRow,
 } from "../final-path-runtime.js";
 import { resolveGrtResultContext } from "../grt-result-state.js";
+import { normalizeGrtProjectView } from "../grt-state.js";
 
 function createStore(assemblyOverrides = {}) {
   let state = {
@@ -1802,4 +1803,232 @@ test("a delayed append persistence response cannot overwrite a newly opened proj
   store.setState({ session: { projectId: 8, workspacePath: "/other" }, assembly: { selectedChrName: "Chr01", finalPathByChr: {} } });
   const before = structuredClone(store.getState()); resolve({}); await pending;
   assert.deepEqual(store.getState(), before);
+});
+
+test("restoreFinalPathFromGrtBaseline restores a 5-dataset schema-2 serverBaseline chromosome even when Main View displays 2 unrelated datasets", async () => {
+  const rawGrtView = {
+    recipe: { schema_version: "4", final_path_schema_version: "2" },
+    final_path_by_chr: {
+      A01: {
+        chr: "A01",
+        grt_display_available: true,
+        q4_length: 5000,
+        q4_sha256: "a01-q4-sha",
+        segments: [
+          {
+            segment_id: "seg-ds1",
+            kind: "source",
+            length: 1000,
+            source_length: 1500,
+            assembly_ctg_id: 101,
+            assembly_source_start: 1,
+            assembly_source_end: 1500,
+            source: { dataset: "DS1_hifiasm", contig: "ptg001", start: 1, end: 1000, orientation: "+" },
+          },
+          {
+            segment_id: "seg-ds2",
+            kind: "source",
+            length: 1000,
+            source_length: 1600,
+            assembly_ctg_id: 202,
+            assembly_source_start: 1,
+            assembly_source_end: 1600,
+            source: { dataset: "DS2_canu", contig: "tig002", start: 101, end: 1100, orientation: "-" },
+          },
+          {
+            segment_id: "seg-ds3",
+            kind: "source",
+            length: 1000,
+            source_length: 1700,
+            assembly_ctg_id: 303,
+            assembly_source_start: 1,
+            assembly_source_end: 1700,
+            source: { dataset: "DS3_verkko", contig: "utig003", start: 1, end: 1000, orientation: "+" },
+          },
+          {
+            segment_id: "seg-ds4",
+            kind: "source",
+            length: 1000,
+            source_length: 1800,
+            assembly_ctg_id: 404,
+            assembly_source_start: 1,
+            assembly_source_end: 1800,
+            source: { dataset: "DS4_nextdenovo", contig: "ctg004", start: 201, end: 1200, orientation: "+" },
+          },
+          {
+            segment_id: "seg-ds5",
+            kind: "source",
+            length: 1000,
+            source_length: 1900,
+            assembly_ctg_id: 505,
+            assembly_source_start: 1,
+            assembly_source_end: 1900,
+            source: { dataset: "DS5_flye", contig: "contig005", start: 1, end: 1000, orientation: "-" },
+          },
+        ],
+      },
+    },
+  };
+  const grtProjectView = normalizeGrtProjectView(rawGrtView);
+  const store = createStore({
+    selectedChrName: "A01",
+    // Main View only shows 2 unrelated datasets/contigs (hifiasm/Ctg9 and flye/Ctg30).
+    finalPathByChr: {
+      A01: { mode: "segments", chrName: "A01", segments: [] },
+      C07: { mode: "segments", chrName: "C07", segments: [{ segmentId: "c07-gap", type: "gap", gapSizeBp: 100 }] },
+    },
+    grtProjectView,
+    grtResultDisplayByChr: { A01: { main: false, subview: false } },
+  });
+  const persisted = [];
+
+  const result = await restoreFinalPathFromGrtBaseline(
+    {},
+    store,
+    { targetChrName: "A01" },
+    createDeps({
+      async persistProjectAssemblyViewState(payload) {
+        persisted.push(payload);
+        return payload;
+      },
+    }),
+  );
+
+  assert.ok(result, "multi-dataset serverBaseline restore must succeed");
+  assert.equal(store.getState().assembly.actionError, "");
+  assert.equal(result.segments.length, 5);
+  assert.deepEqual(
+    result.segments.map((segment) => [segment.datasetName, segment.originId, segment.start, segment.end, segment.serverBaseline]),
+    [
+      ["DS1_hifiasm", "ptg001", 1, 1000, true],
+      ["DS2_canu", "tig002", 1100, 101, true],
+      ["DS3_verkko", "utig003", 1, 1000, true],
+      ["DS4_nextdenovo", "ctg004", 201, 1200, true],
+      ["DS5_flye", "contig005", 1000, 1, true],
+    ],
+  );
+  // Persisted serverBaseline rows preserve the schema-2 contract (display assemblyCtgId stays in grtProjectView).
+  assert.ok(result.segments.every((segment) => segment.assemblyCtgId === null));
+  assert.deepEqual(
+    grtProjectView.baselineFinalPathByChr.A01.segments.map((segment) => segment.assemblyCtgId),
+    [101, 202, 303, 404, 505],
+  );
+  assert.equal(persisted.length, 1);
+  assert.deepEqual(store.getState().assembly.finalPathByChr.C07.segments, [
+    { segmentId: "c07-gap", type: "gap", gapSizeBp: 100 },
+  ]);
+  assert.equal(resolveGrtResultContext(store.getState().assembly).available, true);
+});
+
+test("restoreFinalPathFromGrtBaseline preserves positive assemblyCtgId on non-serverBaseline multi-dataset baselines and still rejects unresolvable non-serverBaseline segments", async () => {
+  const multiDatasetNonServerBaseline = {
+    mode: "segments",
+    chrName: "A01",
+    segments: [
+      {
+        segmentId: "seg-1",
+        type: "ctg",
+        assemblyCtgId: 101,
+        datasetName: "DS3_verkko",
+        ctgName: "utig003",
+        originId: "utig003",
+        overallLen: 1500,
+        start: 1,
+        end: 1000,
+        source: { dataset: "DS3_verkko", contig: "utig003", start: 1, end: 1000, orientation: "+" },
+      },
+      {
+        segmentId: "seg-2",
+        type: "ctg",
+        assemblyCtgId: 404,
+        datasetName: "DS4_nextdenovo",
+        ctgName: "ctg004",
+        originId: "ctg004",
+        overallLen: 1800,
+        start: 1,
+        end: 1200,
+        source: { dataset: "DS4_nextdenovo", contig: "ctg004", start: 1, end: 1200, orientation: "+" },
+      },
+    ],
+  };
+  const okStore = createStore({
+    selectedChrName: "A01",
+    finalPathByChr: { A01: { mode: "segments", chrName: "A01", segments: [] } },
+    grtProjectView: {
+      recipe: { finalPathSchemaVersion: "2" },
+      baselineFinalPathByChr: { A01: multiDatasetNonServerBaseline },
+    },
+  });
+
+  const restored = await restoreFinalPathFromGrtBaseline({}, okStore, { targetChrName: "A01" }, createDeps());
+  assert.ok(restored);
+  assert.deepEqual(restored.segments.map((segment) => segment.assemblyCtgId), [101, 404]);
+
+  // A serverBaseline chromosome with unmapped source / refinement_patch segments also restores cleanly.
+  const refinedPatchBaseline = normalizeGrtProjectView({
+    recipe: { schema_version: "7", final_path_schema_version: "2" },
+    final_path_by_chr: {
+      A01: {
+        chr: "A01",
+        grt_display_available: false,
+        q4_length: 1500,
+        q4_sha256: "patch-sha",
+        segments: [
+          {
+            segment_id: "seg-unmapped",
+            kind: "source",
+            length: 1000,
+            source_length: 1000,
+            source: { dataset: "DS5_flye", contig: "contig_missing_from_main", start: 1, end: 1000, orientation: "+" },
+          },
+          {
+            segment_id: "seg-patch",
+            kind: "patch",
+            source_kind: "refinement_patch",
+            refinement_patch_sha256: "a".repeat(64),
+            length: 500,
+            source_length: 500,
+            source: { dataset: "refinement", contig: "patch_1", start: 1, end: 500, orientation: "+" },
+          },
+        ],
+      },
+    },
+  });
+  const patchStore = createStore({
+    selectedChrName: "A01",
+    finalPathByChr: { A01: { mode: "segments", chrName: "A01", segments: [] } },
+    grtProjectView: refinedPatchBaseline,
+  });
+  const restoredPatch = await restoreFinalPathFromGrtBaseline({}, patchStore, { targetChrName: "A01" }, createDeps());
+  assert.ok(restoredPatch);
+  assert.equal(restoredPatch.segments.length, 2);
+  assert.equal(restoredPatch.segments[1].sourceKind, "refinement_patch");
+
+  // Non-serverBaseline entry with missing assemblyCtgId and absent from Main View still fails cleanly.
+  const missingStore = createStore({
+    selectedChrName: "A01",
+    finalPathByChr: { A01: { mode: "segments", chrName: "A01", segments: [] } },
+    grtProjectView: {
+      recipe: { finalPathSchemaVersion: "1" },
+      baselineFinalPathByChr: {
+        A01: {
+          mode: "segments",
+          chrName: "A01",
+          segments: [{
+            segmentId: "seg-missing",
+            type: "ctg",
+            datasetName: "DS_OTHER",
+            ctgName: "missing_tig",
+            originId: "missing_tig",
+            overallLen: 1000,
+            start: 1,
+            end: 1000,
+          }],
+        },
+      },
+    },
+  });
+  const failed = await restoreFinalPathFromGrtBaseline({}, missingStore, { targetChrName: "A01" }, createDeps());
+  assert.equal(failed, null);
+  assert.match(missingStore.getState().assembly.actionError, /不在当前主视图中/);
 });

@@ -8,6 +8,7 @@ import {
   areFinalPathEntriesSemanticallyEqual,
   isFinalPathCtgSegment,
   isFinalPathGapSegment,
+  isFinalPathRefinementPatchSegment,
   isFinalPathRefSegment,
   normalizeFinalPathByChr,
   normalizeFinalPathViewMode,
@@ -519,8 +520,63 @@ function normalizeBaselineSourceContig(segment) {
     .toLowerCase();
 }
 
-function resolveBaselineAssemblyCtgId(state, currentEntry, segment) {
-  const directId = normalizePositiveInteger(segment?.assemblyCtgId);
+function findRawBaselineEntry(baselineFinalPathByChr, chrName) {
+  if (!baselineFinalPathByChr || typeof baselineFinalPathByChr !== "object" || Array.isArray(baselineFinalPathByChr)) {
+    return null;
+  }
+  if (baselineFinalPathByChr[chrName]) {
+    return baselineFinalPathByChr[chrName];
+  }
+  return Object.values(baselineFinalPathByChr).find(
+    (entry) => normalizeString(entry?.chrName || entry?.chr) === chrName,
+  ) || null;
+}
+
+function findRawBaselineSegment(rawBaselineEntry, segment, index) {
+  const rawSegments = Array.isArray(rawBaselineEntry?.segments) ? rawBaselineEntry.segments : [];
+  const targetSegmentId = normalizeString(segment?.segmentId);
+  if (targetSegmentId) {
+    const byId = rawSegments.find(
+      (candidate) => normalizeString(candidate?.segmentId || candidate?.segment_id) === targetSegmentId,
+    );
+    if (byId) {
+      return byId;
+    }
+  }
+  const sourceDataset = normalizeString(segment?.source?.dataset || segment?.datasetName).toLowerCase();
+  const sourceContig = normalizeBaselineSourceContig(segment);
+  const indexed = rawSegments[index];
+  if (indexed && isFinalPathCtgSegment(indexed)) {
+    const indexedDataset = normalizeString(indexed?.source?.dataset || indexed?.datasetName).toLowerCase();
+    if (indexedDataset === sourceDataset && normalizeBaselineSourceContig(indexed) === sourceContig) {
+      return indexed;
+    }
+  }
+  return rawSegments.find((candidate) => {
+    if (!isFinalPathCtgSegment(candidate)) {
+      return false;
+    }
+    const candidateDataset = normalizeString(candidate?.source?.dataset || candidate?.datasetName).toLowerCase();
+    return candidateDataset === sourceDataset && normalizeBaselineSourceContig(candidate) === sourceContig;
+  }) || null;
+}
+
+function hasValidServerBaselineLocator(segment) {
+  if (segment?.serverBaseline !== true) {
+    return false;
+  }
+  if (isFinalPathRefinementPatchSegment(segment)) {
+    return Boolean(normalizeString(segment?.refinementPatchSha256));
+  }
+  return Boolean(
+    normalizeString(segment?.source?.dataset)
+    && normalizeString(segment?.source?.contig),
+  );
+}
+
+function resolveBaselineAssemblyCtgId(state, currentEntry, segment, rawBaselineSegment = null) {
+  const directId = normalizePositiveInteger(segment?.assemblyCtgId)
+    || normalizePositiveInteger(rawBaselineSegment?.assemblyCtgId ?? rawBaselineSegment?.assembly_ctg_id);
   if (directId) {
     return directId;
   }
@@ -559,15 +615,21 @@ function resolveBaselineAssemblyCtgId(state, currentEntry, segment) {
   return null;
 }
 
-function materializeGrtBaselineEntry(state, currentEntry, baselineEntry, chrName) {
+function materializeGrtBaselineEntry(state, currentEntry, baselineEntry, chrName, rawBaselineEntry = null) {
   const baselineSegments = Array.isArray(baselineEntry?.segments) ? baselineEntry.segments : [];
-  const segments = baselineSegments.map((segment) => {
+  const segments = baselineSegments.map((segment, index) => {
     if (!isFinalPathCtgSegment(segment)) {
       return segment;
     }
-    const assemblyCtgId = resolveBaselineAssemblyCtgId(state, currentEntry, segment);
+    const rawBaselineSegment = findRawBaselineSegment(rawBaselineEntry, segment, index);
+    const assemblyCtgId = resolveBaselineAssemblyCtgId(
+      state,
+      currentEntry,
+      segment,
+      rawBaselineSegment,
+    );
     if (!assemblyCtgId) {
-      return null;
+      return hasValidServerBaselineLocator(segment) ? segment : null;
     }
     return {
       ...segment,
@@ -596,9 +658,9 @@ export async function restoreFinalPathFromGrtBaseline(host, store, payload = {},
     return null;
   }
   const { state, chrName, finalPathByChr, currentEntry } = context;
-  const baselineEntry = normalizeFinalPathByChr(
-    state.assembly?.grtProjectView?.baselineFinalPathByChr,
-  )[chrName];
+  const rawBaselineFinalPathByChr = state.assembly?.grtProjectView?.baselineFinalPathByChr;
+  const rawBaselineEntry = findRawBaselineEntry(rawBaselineFinalPathByChr, chrName);
+  const baselineEntry = normalizeFinalPathByChr(rawBaselineFinalPathByChr)[chrName];
   if (!baselineEntry) {
     setRuntimeError(
       host,
@@ -619,7 +681,13 @@ export async function restoreFinalPathFromGrtBaseline(host, store, payload = {},
   if (!confirmed) {
     return null;
   }
-  const restoredEntry = materializeGrtBaselineEntry(state, currentEntry, baselineEntry, chrName);
+  const restoredEntry = materializeGrtBaselineEntry(
+    state,
+    currentEntry,
+    baselineEntry,
+    chrName,
+    rawBaselineEntry,
+  );
   if (!restoredEntry) {
     setRuntimeError(
       host,

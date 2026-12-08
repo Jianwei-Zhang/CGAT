@@ -1,4 +1,8 @@
 import {
+  canonicalizeFinalPathOverallLengths,
+  normalizeFinalPathByChr,
+} from "./final-path-state.js";
+import {
   filterPrimaryTrackSelectionCtgIds,
   normalizeSupportDatasetId,
 } from "./selection-state.js";
@@ -86,6 +90,24 @@ export function createBatchDeleteRefreshController({
     const selectedCtgWasDeleted = deletedIdSet.has(
       Number(latestState.assembly?.selectedCtgId || 0),
     );
+    const baselineFinalPathByChr = normalizeFinalPathByChr(
+      latestState.assembly?.grtProjectView?.baselineFinalPathByChr,
+    );
+    const rawPersistedFinalPathByChr =
+      persistedViewState?.finalPathByChr
+      && typeof persistedViewState.finalPathByChr === "object"
+      && !Array.isArray(persistedViewState.finalPathByChr)
+        ? persistedViewState.finalPathByChr
+        : {};
+    const nextFinalPathByChr = Object.keys(baselineFinalPathByChr).length
+      ? canonicalizeFinalPathOverallLengths(
+          {
+            ...baselineFinalPathByChr,
+            ...normalizeFinalPathByChr(rawPersistedFinalPathByChr),
+          },
+          baselineFinalPathByChr,
+        )
+      : rawPersistedFinalPathByChr;
     const nextAssemblyBase = {
       ...latestState.assembly,
       chromosomes: updateChromosomeSummariesAfterLocalDelete(
@@ -95,7 +117,7 @@ export function createBatchDeleteRefreshController({
       ),
       chrCtgs: nextChrCtgs,
       deletedCtgs,
-      finalPathByChr: persistedViewState.finalPathByChr,
+      finalPathByChr: nextFinalPathByChr,
       degapProjectState: persistedViewState.degapProjectState,
       selectedDeletedCtgRecordIds: [],
       trackSelectedCtgIds: [],

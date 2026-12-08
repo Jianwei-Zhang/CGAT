@@ -204,3 +204,80 @@ test("local batch delete refresh ignores a response after project identity chang
   assert.deepEqual(state.assembly.chrCtgs, [{ assemblyCtgId: 80, totalLength: 500 }]);
   assert.equal(rerenderCount, 0);
 });
+
+test("local batch delete refresh merges untouched baseline chromosomes beneath partial persisted finalPathByChr", async () => {
+  const mkBaseline = (chrName, contig, len) => ({
+    mode: "segments",
+    chrName,
+    serverBaseline: true,
+    segments: [{
+      segmentId: `${chrName}-base`,
+      type: "ctg",
+      assemblyCtgId: null,
+      datasetName: "DS1",
+      ctgName: contig,
+      originId: contig,
+      overallLen: len,
+      start: 1,
+      end: len,
+      source: { dataset: "DS1", contig, start: 1, end: len, orientation: "+" },
+      serverBaseline: true,
+    }],
+  });
+  let state = {
+    session: { workspacePath: "/tmp/workspace", projectId: 7 },
+    assembly: {
+      selectedChrName: "C07",
+      chromosomes: [{ chrName: "A01" }, { chrName: "A02" }, { chrName: "C07" }],
+      chrCtgs: [{ assemblyCtgId: 2, totalLength: 100 }],
+      grtProjectView: {
+        baselineFinalPathByChr: {
+          A01: mkBaseline("A01", "tig_a01", 3000),
+          A02: mkBaseline("A02", "tig_a02", 4000),
+          C07: mkBaseline("C07", "tig_c07", 5000),
+        },
+      },
+      subview: {},
+    },
+  };
+  const store = {
+    getState: () => state,
+    setState: (next) => { state = { ...state, ...next }; },
+  };
+  const { refreshAfterBatchDelete } = createBatchDeleteRefreshController({
+    getCurrentProject: () => ({ primaryDatasetId: 11 }),
+    loadDeletedCtgsForChr: async () => [],
+    loadProjectAssemblyViewState: async () => ({
+      finalPathByChr: {
+        A01: { mode: "segments", chrName: "A01", segments: [] },
+        C07: {
+          mode: "segments",
+          chrName: "C07",
+          segments: [{
+            segmentId: "C07-saved",
+            type: "ctg",
+            assemblyCtgId: 50,
+            datasetName: "DS1",
+            ctgName: "tig_c07_saved",
+            originId: "tig_c07_saved",
+            overallLen: 5200,
+            start: 1,
+            end: 5200,
+          }],
+        },
+      },
+      degapProjectState: {},
+      trackDragOffsets: [],
+    }),
+    buildClearedSubviewState: () => ({}),
+    rerenderAssemblyMainTab() {},
+    rerenderSubviewPanel() {},
+  });
+
+  await refreshAfterBatchDelete({ closest: () => null }, store, { deletedAssemblyCtgIds: [2] });
+
+  assert.deepEqual(Object.keys(state.assembly.finalPathByChr).sort(), ["A01", "A02", "C07"]);
+  assert.deepEqual(state.assembly.finalPathByChr.A01.segments, []);
+  assert.equal(state.assembly.finalPathByChr.A02.segments[0].segmentId, "A02-base");
+  assert.equal(state.assembly.finalPathByChr.C07.segments[0].segmentId, "C07-saved");
+});

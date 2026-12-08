@@ -2744,3 +2744,86 @@ test("top/bottom track dataset selections and filter lengths stay sticky across 
     { track: "deleted", chrName: "Chr01", datasetId: 33 },
   ]);
 });
+
+test("loadAssemblyView merges per-chromosome baseline underneath partial savedFinalPathByChr and preserves explicit empty edits", async () => {
+  const mkBaseline = (chrName, contig, len) => ({
+    mode: "segments",
+    chrName,
+    serverBaseline: true,
+    segments: [{
+      segmentId: `${chrName}-base`,
+      type: "ctg",
+      assemblyCtgId: null,
+      datasetName: "DS1",
+      ctgName: contig,
+      originId: contig,
+      overallLen: len,
+      start: 1,
+      end: len,
+      source: { dataset: "DS1", contig, start: 1, end: len, orientation: "+" },
+      serverBaseline: true,
+    }],
+  });
+  const savedC07 = {
+    mode: "segments",
+    chrName: "C07",
+    segments: [{
+      segmentId: "C07-refined",
+      type: "ctg",
+      assemblyCtgId: 77,
+      datasetName: "DS1",
+      ctgName: "tig_c07_refined",
+      originId: "tig_c07_refined",
+      overallLen: 5500,
+      start: 1,
+      end: 5500,
+    }],
+    updatedAt: "10",
+  };
+  const baselineByChr = {
+    A01: mkBaseline("A01", "tig_a01", 3000),
+    A02: mkBaseline("A02", "tig_a02", 4000),
+    C07: mkBaseline("C07", "tig_c07_base", 5000),
+  };
+
+  // Case 1: Only C07 is persisted (e.g. after single-chromosome refinement); A01 and A02 inherit baseline.
+  const partialHarness = createInitialLoadHarness({
+    listProjectChromosomes: async () => ({
+      items: [{ chrName: "A01" }, { chrName: "A02" }, { chrName: "C07" }],
+    }),
+    getProjectAssemblyViewState: async () => ({
+      finalPathByChr: { C07: savedC07 },
+    }),
+    getGrtProjectView: async () => ({
+      baselineFinalPathByChr: baselineByChr,
+    }),
+  });
+  await partialHarness.load();
+  const partialPaths = partialHarness.store.getState().assembly.finalPathByChr;
+  assert.deepEqual(Object.keys(partialPaths).sort(), ["A01", "A02", "C07"]);
+  assert.equal(partialPaths.A01.segments[0].segmentId, "A01-base");
+  assert.equal(partialPaths.A02.segments[0].segmentId, "A02-base");
+  assert.equal(partialPaths.C07.segments[0].segmentId, "C07-refined");
+
+  // Case 2: Explicit user clear on A01 ({ mode: "segments", chrName: "A01", segments: [] }) must win over baseline.
+  const clearedHarness = createInitialLoadHarness({
+    listProjectChromosomes: async () => ({
+      items: [{ chrName: "A01" }, { chrName: "A02" }, { chrName: "C07" }],
+    }),
+    getProjectAssemblyViewState: async () => ({
+      finalPathByChr: {
+        A01: { mode: "segments", chrName: "A01", segments: [], updatedAt: "11" },
+        C07: savedC07,
+      },
+    }),
+    getGrtProjectView: async () => ({
+      baselineFinalPathByChr: baselineByChr,
+    }),
+  });
+  await clearedHarness.load();
+  const clearedPaths = clearedHarness.store.getState().assembly.finalPathByChr;
+  assert.deepEqual(Object.keys(clearedPaths).sort(), ["A01", "A02", "C07"]);
+  assert.deepEqual(clearedPaths.A01.segments, []);
+  assert.equal(clearedPaths.A02.segments[0].segmentId, "A02-base");
+  assert.equal(clearedPaths.C07.segments[0].segmentId, "C07-refined");
+});
