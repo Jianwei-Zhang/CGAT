@@ -3587,14 +3587,13 @@ def scan_libraries(
 def batch_plan(jobs, pool, edge, budget, threads, directory, *, baseline=None, parallel=True):
     from ExtensionFamilies import atomic_json
 
-    wings = {
-        j["job_name"]: windows(
-            Path(j["job_dir"]) / "seqleft.fasta",
-            Path(j["job_dir"]) / "seqright.fasta",
-            edge,
-        )
-        for j in jobs
-    }
+    wings = {}
+    for j in jobs:
+        left_p = Path(j["job_dir"]) / "seqleft.fasta"
+        right_p = Path(j["job_dir"]) / "seqright.fasta"
+        if not (left_p.is_file() and right_p.is_file()):
+            continue
+        wings[j["job_name"]] = windows(left_p, right_p, edge)
     alternatives={}
     scan_kwargs = {"baseline": baseline, "alternatives": alternatives}
     if not parallel:
@@ -3605,6 +3604,8 @@ def batch_plan(jobs, pool, edge, budget, threads, directory, *, baseline=None, p
     winners = external_winners(found)
     for j in jobs:
         g = j["job_name"]
+        if g not in wings:
+            continue
         atomic_json(
             Path(j["job_dir"]) / "bridge-input.json",
             dict(
@@ -4046,14 +4047,13 @@ def batch_read_plan(
     polish_meta = {} if polish == pools else {p:dict(binding=_pool_binding(path), source=str(path)) for p,path in polish}
     if not pools:
         return
-    all_wings = {
-        j["job_name"]: windows(
-            Path(j["job_dir"]) / "seqleft.fasta",
-            Path(j["job_dir"]) / "seqright.fasta",
-            edge,
-        )
-        for j in jobs
-    }
+    all_wings = {}
+    for j in jobs:
+        left_p = Path(j["job_dir"]) / "seqleft.fasta"
+        right_p = Path(j["job_dir"]) / "seqright.fasta"
+        if not (left_p.is_file() and right_p.is_file()):
+            continue
+        all_wings[j["job_name"]] = windows(left_p, right_p, edge)
     target_wings = {g: w for g, w in all_wings.items() if g not in set(skip_gaps)}
     found = defaultdict(list)
     alternatives={}
@@ -4095,6 +4095,8 @@ def batch_read_plan(
             _verify_pool(path, polish_meta[p]['binding'])
     for j in jobs:
         g = j["job_name"]
+        if g not in all_wings:
+            continue
         atomic_json(
             Path(j["job_dir"]) / "read-bridge-plan.json",
             dict(

@@ -277,6 +277,8 @@ print(
         }
 
     def run_finalize(self, server: Path, tools, env):
+        run_env = dict(env)
+        run_env.setdefault("GPM_LGZ_SCREEN_ALIGNER", "nucmer")
         return subprocess.run(
             [
                 sys.executable,
@@ -297,7 +299,7 @@ print(
             check=False,
             capture_output=True,
             text=True,
-            env=env,
+            env=run_env,
         )
 
     def test_assigned_and_unplaced_recovery_unresolved_and_exact_resume(self):

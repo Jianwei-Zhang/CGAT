@@ -327,11 +327,15 @@ class GapDetector:
             print(f"\n  Chromosome {chrom}:")
             print(f"    Original gaps: {len(gaps)}")
             
-            # Step 1: 过滤小 gaps（< 20 bp）
-            filtered = [gap for gap in gaps if gap['gap_len'] >= 20]
+            # Step 1: 过滤小 gaps（< 20 bp）及无双侧侧翼序列的染色体末端 N-run（left_len == 0 或 right_len == 0）
+            filtered = [
+                gap
+                for gap in gaps
+                if gap['gap_len'] >= 20 and gap['left_len'] > 0 and gap['right_len'] > 0
+            ]
             filtered_count = len(gaps) - len(filtered)
             total_filtered += filtered_count
-            print(f"    Filtered out (< 20 bp): {filtered_count}")
+            print(f"    Filtered out (< 20 bp or terminal N-run): {filtered_count}")
             
             # Step 2: 合并相邻 gaps
             merged = []
