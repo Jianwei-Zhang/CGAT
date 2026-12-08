@@ -123,6 +123,8 @@ function defaultPipelineDraft() {
     threads: "",
     extraArgs: "",
     profileId: "",
+    inputStagingMode: "reference",
+    confirmMove: false,
     preview: null,
     scriptOverride: "",
   };
@@ -168,7 +170,7 @@ export function renderHpcJobsPage(state) {
           <div class="hpc-env-meta">
             ${env ? `
               <span class="hpc-pill hpc-pill-info">${escapeHtml(env.hostname)} · ${escapeHtml(env.arch)} · ${env.cpuCount} CPUs</span>
-              <span class="hpc-pill hpc-pill-ok">${isEn ? "Scheduler:" : "调度器："} ${escapeHtml(env.defaultScheduler.toUpperCase())}</span>
+              <span class="hpc-pill hpc-pill-ok">${isEn ? "Scheduler:" : "调度器："} ${escapeHtml(String(env.defaultScheduler || "local").toUpperCase())}</span>
               ${env.isClusterEnvironment
                 ? `<span class="hpc-pill hpc-pill-warn">${isEn ? "Login-node guard ON" : "登录节点重计算保护已启用"}</span>`
                 : `<span class="hpc-pill">${isEn ? "Workstation Mode" : "单机工作站模式"}</span>`}
@@ -233,7 +235,9 @@ function renderRawPipelineTab(hpc, isEn) {
           </div>
         `).join("")
         : `<span class="hpc-muted">${isEn ? "None selected" : "尚未选择文件"}</span>`}
-      <div>
+      <div class="hpc-input-row">
+        <input type="text" data-hpc-pipe-manual="${field}" placeholder="${isEn ? "Paste cluster path (~/... or /path/...) and click Add" : "直接粘贴集群路径（支持 ~/... 或绝对路径）"}" />
+        <button type="button" class="button ghost" data-hpc-pipe-add-manual="${field}">${isEn ? "Add Path" : "添加路径"}</button>
         <button type="button" class="button ghost" data-hpc-pipe-add="${field}">+ ${escapeHtml(addLabel)}</button>
       </div>
     </div>
@@ -312,6 +316,27 @@ function renderRawPipelineTab(hpc, isEn) {
               <button type="button" class="button ghost" data-hpc-pipe-pick="cenFasta">${isEn ? "Select File" : "选文件"}</button>
             </div>
           </div>
+
+          <div class="hpc-field is-full">
+            <label>${isEn ? "Raw Data Staging Mode (for files under your cluster account)" : "原始数据接入方式（针对集群账号下的原始数据）"}</label>
+            <select data-hpc-pipe-input="inputStagingMode">
+              <option value="reference" ${(draft.inputStagingMode || "reference") === "reference" ? "selected" : ""}>${isEn ? "Direct path reference (zero copy, recommended)" : "直接添加/引用原路径（零拷贝，推荐）"}</option>
+              <option value="symlink" ${draft.inputStagingMode === "symlink" ? "selected" : ""}>${isEn ? "Symlink into workspace (ln -s -> 00_raw_inputs/)" : "软链接到工作区 (ln -s → 00_raw_inputs/，零额外占用)"}</option>
+              <option value="copy" ${draft.inputStagingMode === "copy" ? "selected" : ""}>${isEn ? "Copy into workspace on compute node (cp -> 00_raw_inputs/)" : "复制到工作区 (cp → 00_raw_inputs/，计算节点执行)"}</option>
+              <option value="move" ${draft.inputStagingMode === "move" ? "selected" : ""}>${isEn ? "Move into workspace on compute node (mv -> 00_raw_inputs/)" : "移动到工作区 (mv → 00_raw_inputs/，将移走原路径文件)"}</option>
+            </select>
+          </div>
+
+          ${draft.inputStagingMode === "move" ? `
+            <div class="hpc-field is-full">
+              <label class="hpc-pill hpc-pill-warn">
+                <input type="checkbox" data-hpc-pipe-confirm-move ${draft.confirmMove ? "checked" : ""} />
+                ${isEn
+                  ? "I confirm moving (mv) the original cluster files into 00_raw_inputs/ (recorded in staging_manifest.tsv)"
+                  : "我已确认：作业启动时会把上述原始文件移动 (mv) 至工作区 00_raw_inputs/（并写入 staging_manifest.tsv 溯源）"}
+              </label>
+            </div>
+          ` : ""}
 
           <div class="hpc-field is-full">
             <label>${isEn ? "Gap-Filling Tools (--gapfill-tools)" : "自动补洞工具 (--gapfill-tools)"}</label>
@@ -468,6 +493,18 @@ function renderEnvironmentTab(hpc, isEn) {
         <div class="hpc-field">
           <label>${isEn ? "Server Root Path" : "当前绑定的 CGAT Server 路径"}</label>
           <code>${escapeHtml(m?.serverRoot || (isEn ? "(Not configured — start gpm-web with --server-root)" : "（未配置，启动 gpm-web 时请传 --server-root /path/to/GPM2.0/server）"))}</code>
+        </div>
+
+        <div class="hpc-field">
+          <label>${isEn ? "One-Line Install / Upgrade (139 Mirror -> GitHub -> Offline Release Archive)" : "一行命令安装 / 升级 gpm-web（优先 139 镜像源 → GitHub Releases → 离线 Release 包）"}</label>
+          <pre class="hpc-log-pre"># 1) 优先 139 镜像源，失败自动回退 GitHub Releases：
+curl -fsSL https://riceome.hzau.edu.cn/cgat/downloads/install-gpm-web.sh | bash
+
+# 2) 指定仅走 GitHub 源：
+curl -fsSL https://raw.githubusercontent.com/Jianwei-Zhang/CGAT/master/GPM2.0/scripts/install-gpm-web.sh | bash -s -- --source github
+
+# 3) 从 Release 手动下载压缩包后离线安装：
+bash install-gpm-web.sh --archive /path/to/GPM_Web_2.0.24_linux-${escapeHtml(hpc.environment?.arch || "x86_64")}.tar.gz</pre>
         </div>
       </section>
     </div>
@@ -834,6 +871,8 @@ function buildPipelinePayload(draft) {
     threads: draft.threads ? Number(draft.threads) : null,
     extraArgs: draft.extraArgs || "",
     profileId: draft.profileId || "",
+    inputStagingMode: draft.inputStagingMode || "reference",
+    confirmMove: Boolean(draft.confirmMove),
     scriptOverride: draft.scriptOverride ? draft.scriptOverride : null,
   };
 }
@@ -944,6 +983,18 @@ export function bindHpcJobsPage(host, store) {
       return;
     }
 
+    const pipeAddManualBtn = event.target.closest("[data-hpc-pipe-add-manual]");
+    if (pipeAddManualBtn) {
+      const field = pipeAddManualBtn.dataset.hpcPipeAddManual;
+      const input = root.querySelector(`[data-hpc-pipe-manual="${field}"]`);
+      const raw = String(input?.value || "").trim();
+      if (raw) {
+        const list = Array.from(new Set([...(draft[field] || []), raw]));
+        patchPipelineDraft(store, { [field]: list, preview: null, scriptOverride: "" });
+      }
+      return;
+    }
+
     const pipeAddBtn = event.target.closest("[data-hpc-pipe-add]");
     if (pipeAddBtn) {
       const field = pipeAddBtn.dataset.hpcPipeAdd;
@@ -981,6 +1032,15 @@ export function bindHpcJobsPage(host, store) {
     }
 
     if (event.target.closest("[data-hpc-pipe-submit]")) {
+      if (draft.inputStagingMode === "move") {
+        const confirmed = await requestAppConfirm(
+          isEn
+            ? "You selected MOVE (mv) mode. Original cluster files will be moved into 00_raw_inputs/. Continue?"
+            : "你选择了移动 (mv) 原始数据模式，作业执行时会把集群上的原始文件移入工作区 00_raw_inputs/。确定提交吗？",
+          { locale: state.locale },
+        );
+        if (!confirmed) return;
+      }
       try {
         const res = await submitRawPipeline(buildPipelinePayload(draft));
         const job = res.job;
@@ -1105,6 +1165,10 @@ export function bindHpcJobsPage(host, store) {
     const target = event.target;
     if (target.matches("[data-hpc-env-manager]")) {
       patchHpcState(store, { envManagerChoice: target.value });
+      return;
+    }
+    if (target.matches("[data-hpc-pipe-confirm-move]")) {
+      patchPipelineDraft(store, { confirmMove: target.checked, preview: null, scriptOverride: "" });
       return;
     }
     if (target.matches("[data-hpc-pipe-gaptool]")) {

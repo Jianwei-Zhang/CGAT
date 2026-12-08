@@ -46,12 +46,21 @@ pub struct RawPipelineRequest {
     pub extra_args: String,
     #[serde(default)]
     pub profile_id: String,
+    /// "reference" (default, direct path) | "symlink" (ln -s) | "copy" (cp) | "move" (mv)
+    #[serde(default = "default_staging_mode")]
+    pub input_staging_mode: String,
+    #[serde(default)]
+    pub confirm_move: bool,
     #[serde(default)]
     pub script_override: Option<String>,
 }
 
 fn default_entry_mode() -> String {
     "denovo".to_string()
+}
+
+fn default_staging_mode() -> String {
+    "reference".to_string()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -107,6 +116,86 @@ pub fn build_pipeline_spec(
     let ont = clean_path_list(&req.ont_reads);
     validate_reads_uniqueness(&hifi, &ont)?;
 
+    let staging_mode = req.input_staging_mode.trim().to_ascii_lowercase();
+    let staging_mode = if staging_mode.is_empty() {
+        "reference".to_string()
+    } else {
+        staging_mode
+    };
+    if !matches!(
+        staging_mode.as_str(),
+        "reference" | "symlink" | "copy" | "move"
+    ) {
+        bail!(
+            "不支持的原始数据接入方式: {staging_mode}（仅支持 reference / symlink / copy / move）"
+        );
+    }
+    if staging_mode == "move" && !req.confirm_move {
+        bail!("MOVE_CONFIRM_REQUIRED: 选择移动 (mv) 会直接移走集群账号下的原始数据文件，请勾选二次确认后提交。");
+    }
+
+    let mut stage_commands = Vec::<String>::new();
+    let stage_root = out_dir.join("00_raw_inputs");
+    let mut stage_one = |subdir: &str, idx: usize, src: &str| -> String {
+        if staging_mode == "reference" {
+            return src.to_string();
+        }
+        let src_path = Path::new(src);
+        let base_name = src_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("input.dat");
+        let dst_name = if idx == 0 {
+            base_name.to_string()
+        } else {
+            format!("{:02}_{}", idx + 1, base_name)
+        };
+        let dst_dir = stage_root.join(subdir);
+        let dst_path = dst_dir.join(&dst_name);
+        let src_q = shell_quote(src);
+        let dst_dir_q = shell_quote(&dst_dir.to_string_lossy());
+        let dst_q = shell_quote(&dst_path.to_string_lossy());
+        let manifest_q = shell_quote(&stage_root.join("staging_manifest.tsv").to_string_lossy());
+        stage_commands.push(format!("mkdir -p {dst_dir_q}"));
+        match staging_mode.as_str() {
+            "symlink" => {
+                stage_commands.push(format!("ln -sfn {src_q} {dst_q}"));
+            }
+            "copy" => {
+                stage_commands.push(format!(
+                    "if [ ! -e {dst_q} ]; then cp -L {src_q} {dst_q}; fi"
+                ));
+            }
+            "move" => {
+                stage_commands.push(format!(
+                    "if [ -e {src_q} ] && [ ! -e {dst_q} ]; then mv -n {src_q} {dst_q}; elif [ ! -e {dst_q} ]; then echo \"ERROR: missing source {src}\" >&2; exit 1; fi"
+                ));
+            }
+            _ => {}
+        }
+        stage_commands.push(format!(
+            "printf '%s\\t%s\\t%s\\n' {} {} {} >> {manifest_q}",
+            shell_quote(&staging_mode),
+            src_q,
+            dst_q
+        ));
+        dst_path.to_string_lossy().into_owned()
+    };
+
+    let mut staged_assemblies = Vec::with_capacity(assemblies.len());
+    for (i, p) in assemblies.iter().enumerate() {
+        staged_assemblies.push(stage_one("assemblies", i, p));
+    }
+    let mut staged_hifi = Vec::with_capacity(hifi.len());
+    for (i, p) in hifi.iter().enumerate() {
+        staged_hifi.push(stage_one("hifi", i, p));
+    }
+    let mut staged_ont = Vec::with_capacity(ont.len());
+    for (i, p) in ont.iter().enumerate() {
+        staged_ont.push(stage_one("ont", i, p));
+    }
+
     let mut args = Vec::<String>::new();
     let (kind, entrypoint) = if mode == "resume" {
         let run_all = out_dir.join("run_all.sh");
@@ -125,11 +214,13 @@ pub fn build_pipeline_spec(
         if assemblies.is_empty() && hifi.is_empty() && ont.is_empty() {
             bail!("骨架精修模式必须至少提供供体组装 (--ds) 或 HiFi/ONT 原始测序读段");
         }
+        let bb_src = expand_tilde(backbone).to_string_lossy().into_owned();
+        let bb_use = stage_one("backbone", 0, &bb_src);
         args.push("--backbone".into());
-        args.push(expand_tilde(backbone).to_string_lossy().into_owned());
-        if !assemblies.is_empty() {
+        args.push(bb_use);
+        if !staged_assemblies.is_empty() {
             args.push("--ds".into());
-            args.extend(assemblies.iter().cloned());
+            args.extend(staged_assemblies.iter().cloned());
         }
         args.push("--out".into());
         args.push(out_dir.to_string_lossy().into_owned());
@@ -143,27 +234,37 @@ pub fn build_pipeline_spec(
         if assemblies.is_empty() {
             bail!("De novo 模式必须至少提供一个组装 FASTA (--ds)");
         }
+        let ref_src = expand_tilde(ref_fa).to_string_lossy().into_owned();
+        let ref_use = stage_one("ref", 0, &ref_src);
         args.push("--ref".into());
-        args.push(expand_tilde(ref_fa).to_string_lossy().into_owned());
+        args.push(ref_use);
         args.push("--ds".into());
-        args.extend(assemblies.iter().cloned());
+        args.extend(staged_assemblies.iter().cloned());
         args.push("--out".into());
         args.push(out_dir.to_string_lossy().into_owned());
         (JobKind::ServerPipeline, run_sh.clone())
     };
 
-    if !hifi.is_empty() {
+    if !staged_hifi.is_empty() {
         args.push("--hifi".into());
-        args.extend(hifi.iter().cloned());
+        args.extend(staged_hifi.iter().cloned());
     }
-    if !ont.is_empty() {
+    if !staged_ont.is_empty() {
         args.push("--ont".into());
-        args.extend(ont.iter().cloned());
+        args.extend(staged_ont.iter().cloned());
     }
 
     if !req.cen_fasta.trim().is_empty() {
+        let cen_src = expand_tilde(req.cen_fasta.trim()).to_string_lossy().into_owned();
+        let cen_use = stage_one("cen", 0, &cen_src);
         args.push("--cen".into());
-        args.push(expand_tilde(req.cen_fasta.trim()).to_string_lossy().into_owned());
+        args.push(cen_use);
+    }
+
+    if staging_mode == "move" {
+        warnings.push("注意：当前选择了移动 (mv) 模式，作业开始时会将原始数据移动到工作区 00_raw_inputs/ 目录并写入 staging_manifest.tsv。".into());
+    } else if staging_mode == "copy" {
+        warnings.push("当前选择了复制 (cp) 模式，将在计算节点执行复制，不会阻塞登录节点。".into());
     }
 
     let gap_tools: Vec<String> = req
@@ -229,11 +330,15 @@ pub fn build_pipeline_spec(
         format!("原始数据全流程: {label_name}")
     };
 
-    let body_commands = format!(
-        "mkdir -p {}\n{}",
-        shell_quote(&out_dir.to_string_lossy()),
-        command_line
-    );
+    let mut body_lines = vec![format!("mkdir -p {}", shell_quote(&out_dir.to_string_lossy()))];
+    if !stage_commands.is_empty() {
+        body_lines.push(format!(
+            "# Stage raw inputs into 00_raw_inputs/ using mode={staging_mode}"
+        ));
+        body_lines.extend(stage_commands);
+    }
+    body_lines.push(command_line.clone());
+    let body_commands = body_lines.join("\n");
 
     let spec = JobSpec {
         id: id.clone(),
@@ -257,6 +362,7 @@ pub fn build_pipeline_spec(
             "gapTools": gap_tools,
             "telomereTools": tel_tools,
             "threads": threads,
+            "inputStagingMode": staging_mode,
         }),
     };
 
@@ -393,6 +499,8 @@ mod tests {
             threads: Some(32),
             extra_args: String::new(),
             profile_id: String::new(),
+            input_staging_mode: "reference".into(),
+            confirm_move: false,
             script_override: None,
         };
 
@@ -405,6 +513,27 @@ mod tests {
         assert!(preview.command_line.contains("--telomere-tools 'all'"));
         assert!(preview.command_line.contains("--threads '32'"));
         assert!(preview.script_content.contains("mamba activate 'cgat-server'"));
+
+        // Symlink mode stages inputs into 00_raw_inputs/ without duplicating disk
+        let mut sym_req = req.clone();
+        sym_req.input_staging_mode = "symlink".into();
+        let sym_preview = preview_pipeline(&sym_req, Some(&srv), dir.path(), &jobs).unwrap();
+        assert!(sym_preview.script_content.contains("ln -sfn '/data/ref.fa'"));
+        assert!(sym_preview.command_line.contains("00_raw_inputs/ref/ref.fa"));
+
+        // Copy mode uses cp -L inside compute job
+        let mut cp_req = req.clone();
+        cp_req.input_staging_mode = "copy".into();
+        let cp_preview = preview_pipeline(&cp_req, Some(&srv), dir.path(), &jobs).unwrap();
+        assert!(cp_preview.script_content.contains("cp -L '/data/hifiasm.fa'"));
+
+        // Move mode requires explicit confirm_move=true
+        let mut mv_req = req.clone();
+        mv_req.input_staging_mode = "move".into();
+        assert!(preview_pipeline(&mv_req, Some(&srv), dir.path(), &jobs).is_err());
+        mv_req.confirm_move = true;
+        let mv_preview = preview_pipeline(&mv_req, Some(&srv), dir.path(), &jobs).unwrap();
+        assert!(mv_preview.script_content.contains("mv -n '/data/hifi.fq.gz'"));
 
         // Same file in both HiFi and ONT must be rejected
         let mut dup_req = req.clone();

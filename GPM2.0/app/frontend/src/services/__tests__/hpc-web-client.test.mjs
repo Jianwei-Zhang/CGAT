@@ -130,6 +130,7 @@ test("hpc-jobs-page renders raw-data pipeline wizard and environment/VCS manager
         ontReads: [],
         gapTools: ["degap", "quartet"],
         telomereTools: "all",
+        inputStagingMode: "symlink",
       },
       jobs: [],
     },
@@ -137,12 +138,15 @@ test("hpc-jobs-page renders raw-data pipeline wizard and environment/VCS manager
   assert.match(pipeHtml, /参考基因组 FASTA/);
   assert.match(pipeHtml, /\/data\/asm1\.fa/);
   assert.match(pipeHtml, /\/data\/hifi\.fq\.gz/);
+  assert.match(pipeHtml, /软链接到工作区/);
+  assert.match(pipeHtml, /移动到工作区/);
 
   const envHtml = renderHpcJobsPage({
     locale: "zh",
     hpcJobs: {
       loaded: true,
       activeTab: "environment",
+      environment: { arch: "aarch64" },
       managedEnv: {
         envName: "cgat-server",
         installed: true,
@@ -160,4 +164,6 @@ test("hpc-jobs-page renders raw-data pipeline wizard and environment/VCS manager
   assert.match(envHtml, /mamba activate/);
   assert.match(envHtml, /git pull --ff-only/);
   assert.match(envHtml, /install\.sh --check/);
+  assert.match(envHtml, /riceome\.hzau\.edu\.cn\/cgat\/downloads\/install-gpm-web\.sh/);
+  assert.match(envHtml, /GPM_Web_2\.0\.24_linux-aarch64\.tar\.gz/);
 });
