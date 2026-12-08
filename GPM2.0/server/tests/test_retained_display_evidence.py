@@ -229,6 +229,91 @@ class RetainedDisplayEvidenceTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     build_display_evidence(*args)
 
+    def test_structural_correction_empty_right_line_projects_spanning_anchor(self):
+        from server.tools.lgz_display_evidence import _mummer_alignments_for_event
+
+        event = {
+            "event_id": "event-corr-1",
+            "stage": "step1",
+            "action": "replace",
+            "evidence_ids": ["ev-corr-1"],
+            "q_before": {"version": "q0", "start": 1, "end": 100},
+        }
+        candidate = {
+            "candidate_id": "step2-correction-1",
+            "outcome": "accepted",
+            "member_id": "m1",
+            "source_dataset": "DS4",
+            "source_contig": "ctg1",
+            "chr": "Chr09",
+            "left_line": "441",
+            "right_line": "",
+        }
+        members = {"m1": {"member_id": "m1", "dataset_name": "DS4", "contig_name": "ctg1", "source_start": "1", "source_end": "500", "orientation": "+"}}
+        alignments = {
+            "step1": {
+                ("Chr09", 441): {
+                    "member_id": "m1",
+                    "orientation": "+",
+                    "ref_start": "10",
+                    "ref_end": "90",
+                    "query_start": "10",
+                    "query_end": "90",
+                    "identity": "0.95",
+                }
+            }
+        }
+        q_rows = {
+            ("q0", "Chr09"): [
+                {
+                    "q_start": "1",
+                    "q_end": "100",
+                    "segment_kind": "source",
+                    "source_dataset": "DS1",
+                    "source_contig": "qctg",
+                    "source_start": "1",
+                    "source_end": "100",
+                    "orientation": "+",
+                }
+            ]
+        }
+        registry = {
+            "ev-corr-1": {
+                "evidence_id": "ev-corr-1",
+                "evidence_type": "mummer_structural_correction",
+                "source_dataset": "DS4",
+                "source_contig": "ctg1",
+                "preset": "maxmatch",
+                "q_version": "q0",
+            }
+        }
+        rows = _mummer_alignments_for_event(
+            final_event=event,
+            supporting_event=event,
+            final_segment_id="seg-1",
+            candidates_by_stage={"step1": {"event-corr-1": candidate}},
+            alignments_by_stage=alignments,
+            q_rows=q_rows,
+            members=members,
+            registry=registry,
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["role"], "spanning_anchor")
+
+        # Non-correction gap anchor pairs must still reject an empty right_line.
+        registry["ev-corr-1"]["evidence_type"] = "mummer_gap_anchor_pair"
+        with self.assertRaisesRegex(ValueError, "MUMmer right_line"):
+            _mummer_alignments_for_event(
+                final_event=event,
+                supporting_event=event,
+                final_segment_id="seg-1",
+                candidates_by_stage={"step1": {"event-corr-1": candidate}},
+                alignments_by_stage=alignments,
+                q_rows=q_rows,
+                members=members,
+                registry=registry,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

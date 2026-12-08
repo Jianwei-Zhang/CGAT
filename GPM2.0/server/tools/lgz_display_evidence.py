@@ -288,12 +288,17 @@ def _mummer_alignments_for_event(
     preset = str(profile.get("preset", ""))
     q_version = str(profile.get("q_version", "")) or str(supporting_event["q_before"]["version"])
     chromosome = str(candidate.get("chr", ""))
-    line_roles = [
-        (_positive_int(candidate.get("left_line"), "MUMmer left_line"), "left_anchor"),
-        (_positive_int(candidate.get("right_line"), "MUMmer right_line"), "right_anchor"),
-    ]
-    if line_roles[0][0] == line_roles[1][0]:
-        line_roles = [(line_roles[0][0], "spanning_anchor")]
+    left_line = _positive_int(candidate.get("left_line"), "MUMmer left_line")
+    right_raw = str(candidate.get("right_line") or "").strip()
+    if not right_raw and str(profile.get("evidence_type", "")) == "mummer_structural_correction":
+        line_roles = [(left_line, "spanning_anchor")]
+    else:
+        right_line = _positive_int(candidate.get("right_line"), "MUMmer right_line")
+        line_roles = (
+            [(left_line, "spanning_anchor")]
+            if left_line == right_line
+            else [(left_line, "left_anchor"), (right_line, "right_anchor")]
+        )
     results = []
     for line_number, role in line_roles:
         row = alignments_by_stage.get(stage, {}).get((chromosome, line_number))
