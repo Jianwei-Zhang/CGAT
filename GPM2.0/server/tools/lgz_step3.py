@@ -63,17 +63,41 @@ from itertools import groupby
 from pathlib import Path
 
 try:
-    from lgz_core.repair_mummer import mummer_partition_workers
+    from lgz_core.repair_mummer import (
+        _mm2_screen_min_bp,
+        minimap2_screen_parameters,
+        mummer_partition_workers,
+        paf_to_mummer_coords,
+        screen_aligner_for_partition,
+    )
     from lgz_core import *
     from lgz_core.common import *
     from lgz_core.source_intervals import SourceAuthorization, attach_authorizations
-    from lgz_core.mummer import command_identity, mummer_parameters, parse_mummer_coords, run_logged
+    from lgz_core.mummer import (
+        command_identity,
+        mummer_parameters,
+        parse_mummer_coords,
+        run_logged,
+        write_skipped_command_logs,
+    )
 except ModuleNotFoundError:  # Imported as server.tools.grt_step3.
-    from .lgz_core.repair_mummer import mummer_partition_workers
+    from .lgz_core.repair_mummer import (
+        _mm2_screen_min_bp,
+        minimap2_screen_parameters,
+        mummer_partition_workers,
+        paf_to_mummer_coords,
+        screen_aligner_for_partition,
+    )
     from .lgz_core import *
     from .lgz_core.common import *
     from .lgz_core.source_intervals import SourceAuthorization, attach_authorizations
-    from .lgz_core.mummer import command_identity, mummer_parameters, parse_mummer_coords, run_logged
+    from .lgz_core.mummer import (
+        command_identity,
+        mummer_parameters,
+        parse_mummer_coords,
+        run_logged,
+        write_skipped_command_logs,
+    )
 
 
 ENGINE_VERSION = 1
@@ -399,6 +423,309 @@ def terminal_searches(missing, search, donor_lengths, threads):
           f"nucmer_threads=1 thread_budget={execution_threads(threads)} index_budget_bp={index_bp}", flush=True)
     with ThreadPoolExecutor(workers) if workers > 1 else nullcontext() as pool:
         yield from zip(missing, pool.map(search, missing) if pool else map(search, missing))
+
+
+TERMINAL_MM2_SCREEN_OUTPUTS = (
+    "query.fa",
+    "result.paf",
+    "result.coords",
+    "minimap2.command.txt",
+    "minimap2.stdout.log",
+    "minimap2.stderr.log",
+    "nucmer.command.txt",
+    "nucmer.stdout.log",
+    "nucmer.stderr.log",
+    "delta_filter.command.txt",
+    "delta_filter.stdout.log",
+    "delta_filter.stderr.log",
+    "show_coords.command.txt",
+    "show_coords.stdout.log",
+    "show_coords.stderr.log",
+)
+
+
+def terminal_screen_searches(
+    server_dir: Path,
+    missing: list[dict[str, object]],
+    input_records: dict[str, str],
+    q2_sha256: str,
+    donor_set: dict[str, str],
+    donor_members: list[dict[str, str]],
+    members_by_record: dict[str, dict[str, str]],
+    donor_lengths: dict[str, int],
+    tools: dict[str, dict[str, str]],
+    minimap: dict[str, str],
+    threads: int,
+):
+    """Run one batched minimap2 terminal screen for all uncached missing ends."""
+    if not missing:
+        return
+    mm2_parameters = minimap2_screen_parameters()
+    mm2_params = mm2_parameters["minimap2"]
+    effective_threads = execution_threads(threads)
+    plans = []
+    results: dict[str, tuple[Path, bool, dict[str, object]]] = {}
+    to_map = []
+    for row in missing:
+        chromosome = str(row["chr"])
+        terminal = str(row["terminal"])
+        chromosome_sequence = input_records[chromosome]
+        if terminal == "5prime":
+            query_offset = 0
+            query_sequence = chromosome_sequence[:ALIGNMENT_QUERY_WINDOW]
+        else:
+            query_offset = max(0, len(chromosome_sequence) - ALIGNMENT_QUERY_WINDOW)
+            query_sequence = chromosome_sequence[query_offset:]
+        query_name = f"{chromosome}__{terminal}"
+        query_payload = fasta_bytes([(query_name, query_sequence)])
+        chrom_digest = sha256()
+        for start in range(0, len(chromosome_sequence), 1 << 20):
+            chrom_digest.update(chromosome_sequence[start : start + (1 << 20)].encode("ascii"))
+        fingerprint_payload = {
+            "workflow": WORKFLOW,
+            "engine_version": ENGINE_VERSION,
+            "stage": "step3",
+            "chr": chromosome,
+            "terminal": terminal,
+            "q2_sha256": q2_sha256,
+            "q2_chromosome_sha256": chrom_digest.hexdigest(),
+            "query_offset0": query_offset,
+            "query_sha256": sha256_bytes(query_payload),
+            "donor_set_id": donor_set["donor_set_id"],
+            "donor_target_sha256": donor_set["fasta_sha256"],
+            "screen_aligner": "minimap2",
+            "screen_version": 2,
+            "tools": {"minimap2": command_identity(minimap)},
+            "parameters": mm2_parameters,
+            "should_align": True,
+        }
+        fingerprint = json_hash(fingerprint_payload)
+        terminal_key = stable_id("terminal", [chromosome, terminal], 16)
+        cache_parent = workspace_join(server_dir, f"grt/cache/telomere/mummer/{terminal_key}")
+        cache_dir = cache_parent / fingerprint
+        checkpoint_path = cache_dir / "cache.json"
+        identity = {
+            "terminal_key": terminal_key,
+            "query_name": query_name,
+            "query_offset0": query_offset,
+            "query_length": len(query_sequence),
+        }
+        plan = {
+            "row": row,
+            "chr": chromosome,
+            "terminal": terminal,
+            "query_name": query_name,
+            "query_sequence": query_sequence,
+            "query_payload": query_payload,
+            "fingerprint": fingerprint,
+            "fingerprint_payload": fingerprint_payload,
+            "terminal_key": terminal_key,
+            "cache_dir": cache_dir,
+            "identity": identity,
+        }
+        plans.append(plan)
+        if checkpoint_path.is_file():
+            try:
+                checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+                hashes = checkpoint.get("output_hashes", {})
+                stamps = checkpoint.get("output_stamps") or {}
+                if (
+                    checkpoint.get("status") == "success"
+                    and checkpoint.get("input_fingerprint") == fingerprint
+                    and set(hashes) == set(TERMINAL_MM2_SCREEN_OUTPUTS)
+                    and all(
+                        verify_sealed_file(
+                            cache_dir / name,
+                            expected,
+                            stamp=stamps.get(name),
+                            check_header=True,
+                            hasher=sha256_file,
+                        )
+                        for name, expected in hashes.items()
+                    )
+                ):
+                    parse_mummer_coords(
+                        cache_dir / "result.coords",
+                        "step3",
+                        query_name,
+                        len(query_sequence),
+                        members_by_record,
+                        donor_lengths,
+                    )
+                    results[query_name] = (cache_dir, True, identity)
+                    continue
+            except (OSError, TypeError, ValueError, json.JSONDecodeError, SystemExit):
+                pass
+        to_map.append(plan)
+
+    cached_n = len(results)
+    print(
+        f"LGZ Step3 terminal minimap2 screen: cached={cached_n} to_map={len(to_map)} "
+        f"threads={effective_threads} donor_bp={sum(donor_lengths.values())}",
+        flush=True,
+    )
+    if to_map:
+        cache_root = workspace_join(server_dir, "grt/cache/telomere/mummer")
+        cache_root.mkdir(parents=True, exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix=".step3-mm2-screen-", dir=cache_root))
+        try:
+            shards: dict[str, Path] = {}
+            with (scratch / "query.fa").open("wb") as queries:
+                for plan in to_map:
+                    qname = str(plan["query_name"])
+                    leaf = scratch / str(plan["terminal_key"])
+                    leaf.mkdir()
+                    payload = plan["query_payload"]
+                    (leaf / "query.fa").write_bytes(payload)
+                    queries.write(payload)
+                    shards[qname] = leaf / "result.paf"
+                    shards[qname].touch()
+            donor_path = workspace_join(server_dir, donor_set["fasta_relpath"])
+            raw_paf = scratch / "result.paf"
+            mm2_cmd = [
+                minimap["resolved"],
+                "-x", str(mm2_params["preset"]),
+                *(["-c"] if mm2_params.get("base_alignment") else []),
+                *(["-g", str(mm2_params["max_chain_gap"])] if mm2_params.get("max_chain_gap") else []),
+                *(["-r", str(mm2_params["bandwidth"])] if mm2_params.get("bandwidth") else []),
+                "-U", str(mm2_params["occ_bounds"]),
+                "-f", str(mm2_params["repeat_fraction"]),
+                "--secondary=yes" if mm2_params["secondary"] else "--secondary=no",
+                "-N", str(mm2_params["max_secondary"]),
+                "-p", str(mm2_params["sec_to_pri_ratio"]),
+                "-t", str(effective_threads),
+                str(donor_path),
+                str(scratch / "query.fa"),
+            ]
+            run_logged(
+                mm2_cmd,
+                scratch,
+                scratch / "minimap2.command.txt",
+                scratch / "minimap2.stdout.log",
+                scratch / "minimap2.stderr.log",
+                raw_paf,
+            )
+            if not raw_paf.is_file():
+                fail("minimap2 did not create step3 terminal screen PAF")
+            with raw_paf.open("rb") as mapped:
+                for qname_bytes, lines in groupby(
+                    (line for line in mapped if line.strip()),
+                    key=lambda line: line.partition(b"\t")[0],
+                ):
+                    qname = qname_bytes.decode("utf-8")
+                    if qname not in shards:
+                        fail(f"unexpected query in step3 terminal screen PAF: {qname}")
+                    with shards[qname].open("ab") as out:
+                        out.writelines(lines)
+            record_order = {r["fasta_record_name"]: i for i, r in enumerate(donor_members)}
+            batch_queries = [str(plan["query_name"]) for plan in to_map]
+            for plan in to_map:
+                qname = str(plan["query_name"])
+                chromosome = str(plan["chr"])
+                terminal = str(plan["terminal"])
+                leaf = shards[qname].parent
+                paf_path = shards[qname]
+                coords_path = leaf / "result.coords"
+                with paf_path.open(encoding="utf-8") as paf_handle:
+                    paf_rows = sum(1 for raw in paf_handle if raw.strip())
+                coords_rows = paf_to_mummer_coords(
+                    paf_path,
+                    coords_path,
+                    donor_path,
+                    leaf / "query.fa",
+                    min_alignment=MUMMER_MIN_ALIGNMENT,
+                    record_order=record_order,
+                )
+                if not coords_path.is_file():
+                    fail(
+                        f"minimap2 screen conversion did not create coordinates for "
+                        f"{chromosome}:{terminal}"
+                    )
+                for log_name in MINIMAP_LOGS:
+                    shutil.copyfile(scratch / log_name, leaf / log_name)
+                (leaf / "nucmer.command.txt").write_text(
+                    f"skipped: screen_aligner=minimap2_v2\nminimap2: {shlex.join(mm2_cmd)}\n",
+                    encoding="utf-8",
+                    newline="",
+                )
+                (leaf / "nucmer.stdout.log").write_text(
+                    f"minimap2_screen_v2: paf_rows={paf_rows}, coords_rows={coords_rows}\n",
+                    encoding="utf-8",
+                    newline="",
+                )
+                shutil.copyfile(leaf / "minimap2.stderr.log", leaf / "nucmer.stderr.log")
+                write_skipped_command_logs(
+                    [
+                        tools.get("delta-filter", {}).get("resolved", "delta-filter"),
+                        "-r",
+                        "-l",
+                        str(MUMMER_MIN_ALIGNMENT),
+                        str(leaf / "result.delta"),
+                    ],
+                    leaf / "delta_filter.command.txt",
+                    leaf / "delta_filter.stdout.log",
+                    leaf / "delta_filter.stderr.log",
+                    "screen_aligner=minimap2_v2",
+                )
+                write_skipped_command_logs(
+                    [
+                        tools.get("show-coords", {}).get("resolved", "show-coords"),
+                        "-r",
+                        "-l",
+                        str(leaf / "result.filtered.delta"),
+                    ],
+                    leaf / "show_coords.command.txt",
+                    leaf / "show_coords.stdout.log",
+                    leaf / "show_coords.stderr.log",
+                    "screen_aligner=minimap2_v2",
+                )
+                parse_mummer_coords(
+                    coords_path,
+                    "step3",
+                    qname,
+                    len(str(plan["query_sequence"])),
+                    members_by_record,
+                    donor_lengths,
+                )
+                checkpoint = {
+                    "workflow": WORKFLOW,
+                    "engine_version": ENGINE_VERSION,
+                    "stage": "step3",
+                    "chr": chromosome,
+                    "terminal": terminal,
+                    "status": "success",
+                    "screen_aligner": "minimap2",
+                    "input_fingerprint": plan["fingerprint"],
+                    "fingerprint_payload": plan["fingerprint_payload"],
+                    "mapping_batch": {"queries": batch_queries, "threads": effective_threads},
+                    "output_hashes": {
+                        name: sha256_file(leaf / name) for name in TERMINAL_MM2_SCREEN_OUTPUTS
+                    },
+                }
+                (leaf / "cache.json").write_text(
+                    json.dumps(checkpoint, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                    newline="",
+                )
+                cache_dir = plan["cache_dir"]
+                cache_dir.parent.mkdir(parents=True, exist_ok=True)
+                if cache_dir.exists():
+                    shutil.rmtree(cache_dir)
+                os.replace(leaf, cache_dir)
+                results[qname] = (cache_dir, False, plan["identity"])
+        except BaseException:
+            if scratch.exists():
+                failed_root = workspace_join(server_dir, "grt/failed")
+                failed_root.mkdir(parents=True, exist_ok=True)
+                failed_dir = failed_root / scratch.name.lstrip(".")
+                if failed_dir.exists():
+                    shutil.rmtree(failed_dir)
+                os.replace(scratch, failed_dir)
+            raise
+        shutil.rmtree(scratch)
+
+    for plan in plans:
+        yield plan["row"], results[str(plan["query_name"])]
 
 
 def cached_terminal_mummer(
@@ -1515,6 +1842,10 @@ def run_step3(
     if authorization.assignment_policy:
         authorization.assignment_policy.paths = input_paths
     authorization.validate_paths(input_paths)
+    members_by_record = {row["fasta_record_name"]: row for row in donor_members}
+    donor_records = {r["fasta_record_name"]: sources[r["dataset_name"], r["contig_name"]] for r in donor_members}
+    donor_lengths = {name: len(sequence) for name, sequence in donor_records.items()}
+    screen_aligner = screen_aligner_for_partition(sum(donor_lengths.values()), minimap)
     fingerprint_payload = {
         "workflow": WORKFLOW,
         "engine_version": ENGINE_VERSION,
@@ -1548,6 +1879,16 @@ def run_step3(
                 "min_mapq": MINIMAP_MIN_MAPQ,
             },
         },
+        **(
+            {
+                "screen_aligner_v2": {
+                    "aligner": "minimap2",
+                    "min_bp": _mm2_screen_min_bp(),
+                }
+            }
+            if screen_aligner == "minimap2"
+            else {}
+        ),
     }
     fingerprint = json_hash(fingerprint_payload)
     cached = checkpoint_result(server_dir, "step3", fingerprint)
@@ -1562,9 +1903,6 @@ def run_step3(
     artifact_dir.parent.mkdir(parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(prefix=".step3.", dir=artifact_dir.parent))
     q3_temporary = workspace_join(server_dir, f"grt/q/.q3.fa.tmp.{os.getpid()}")
-    members_by_record = {row["fasta_record_name"]: row for row in donor_members}
-    donor_records = {r["fasta_record_name"]: sources[r["dataset_name"], r["contig_name"]] for r in donor_members}
-    donor_lengths = {name: len(sequence) for name, sequence in donor_records.items()}
     terminal_rows: list[dict[str, object]] = []
     candidates: list[dict[str, object]] = []
     evidence_rows: list[dict[str, object]] = []
@@ -1609,10 +1947,27 @@ def run_step3(
                                           input_records[chromosome], donor_set, members_by_record,
                                           donor_lengths, tools, threads)
 
-        for row, (cache_dir, cache_hit, identity) in terminal_searches(missing, search, donor_lengths, threads):
+        if screen_aligner == "minimap2":
+            terminal_iter = terminal_screen_searches(
+                server_dir,
+                missing,
+                input_records,
+                q2_sha256,
+                donor_set,
+                donor_members,
+                members_by_record,
+                donor_lengths,
+                tools,
+                minimap,
+                threads,
+            )
+        else:
+            terminal_iter = terminal_searches(missing, search, donor_lengths, threads)
+
+        for row, (cache_dir, cache_hit, identity) in terminal_iter:
             chromosome, terminal, object_id = row["chr"], row["terminal"], row["object_id"]
             print(
-                f"LGZ Step3 MUMmer {chromosome}:{terminal}: "
+                f"LGZ Step3 {'minimap2 screen' if screen_aligner == 'minimap2' else 'MUMmer'} {chromosome}:{terminal}: "
                 f"{'cache hit' if cache_hit else 'computed'}"
             )
             destination = temporary / "mummer" / "by_terminal" / str(identity["terminal_key"])
@@ -1628,9 +1983,26 @@ def run_step3(
                 "ev-step3-task", [chromosome, terminal, fingerprint], 22
             )
             row["task_evidence_id"] = task_evidence_id
-            command = shlex.split((cache_dir / "nucmer.command.txt").read_text())
-            # A reused leaf may have been created by the older multi-thread command.
-            row["nucmer_threads"] = int(command[command.index("-t") + 1])
+            nucmer_command_text = (cache_dir / "nucmer.command.txt").read_text(encoding="utf-8")
+            if nucmer_command_text.startswith("skipped:"):
+                row["screen_aligner"] = "minimap2"
+                row["nucmer_threads"] = None
+                mm2_command_path = cache_dir / "minimap2.command.txt"
+                if mm2_command_path.is_file():
+                    mm2_tokens = shlex.split(mm2_command_path.read_text(encoding="utf-8"))
+                    row["screen_threads"] = (
+                        int(mm2_tokens[mm2_tokens.index("-t") + 1])
+                        if "-t" in mm2_tokens
+                        else execution_threads(threads)
+                    )
+                else:
+                    row["screen_threads"] = execution_threads(threads)
+            else:
+                row["screen_aligner"] = "nucmer"
+                command = shlex.split(nucmer_command_text)
+                # A reused leaf may have been created by the older multi-thread command.
+                row["nucmer_threads"] = int(command[command.index("-t") + 1])
+                row["screen_threads"] = row["nucmer_threads"]
             alignments = parse_mummer_coords(
                 destination / "result.coords",
                 "step3",
@@ -1649,7 +2021,9 @@ def run_step3(
             row["mummer_coords_sha256"] = sha256_file(destination / "result.coords")
             row["query_offset0"] = int(identity["query_offset0"])
             for candidate in terminal_candidates:
+                candidate["screen_aligner"] = row["screen_aligner"]
                 candidate["nucmer_threads"] = row["nucmer_threads"]
+                candidate["screen_threads"] = row["screen_threads"]
                 candidate["mummer_query_relpath"] = query_relpath
                 candidate["mummer_query_sha256"] = row["mummer_query_sha256"]
                 candidate["mummer_coords_relpath"] = coords_relpath
@@ -1740,6 +2114,26 @@ def run_step3(
             for row in candidates
             if row["outcome"] == "accepted"
         }
+        def screen_provenance(item: dict[str, object]) -> tuple[str, str, str, dict[str, object]]:
+            if item.get("screen_aligner") == "minimap2":
+                mm2_params = minimap2_screen_parameters()
+                mm2_params["minimap2"]["threads"] = int(item["screen_threads"])
+                return (
+                    "minimap2",
+                    minimap["version"],
+                    "minimap2-asm5-screen-v2",
+                    {"screen_aligner": "minimap2", "screen_version": 2, **mm2_params},
+                )
+            return (
+                "nucmer/delta-filter/show-coords",
+                " | ".join(
+                    tools[name]["version"]
+                    for name in ("nucmer", "delta-filter", "show-coords")
+                ),
+                "nucmer-maxmatch-c1000-l100;delta-filter-r-l10000;show-coords-r-l",
+                mummer_parameters(item["nucmer_threads"]),
+            )
+
         for row in terminal_rows:
             if "task_evidence_id" not in row:
                 continue  # No MUMmer search was performed for this end.
@@ -1747,6 +2141,7 @@ def run_step3(
                 status = "accepted"
             else:
                 status = "rejected"
+            screen_tool, screen_version, screen_preset, screen_params = screen_provenance(row)
             evidence_rows.append(
                 common_evidence_row(
                     evidence_id=str(row["task_evidence_id"]),
@@ -1761,14 +2156,11 @@ def run_step3(
                     target_chr=str(row["chr"]),
                     target_start=row["q2_start"],
                     target_end=row["q2_end"],
-                    tool="nucmer/delta-filter/show-coords",
-                    tool_version=" | ".join(
-                        tools[name]["version"]
-                        for name in ("nucmer", "delta-filter", "show-coords")
-                    ),
-                    preset="nucmer-maxmatch-c1000-l100;delta-filter-r-l10000;show-coords-r-l",
+                    tool=screen_tool,
+                    tool_version=screen_version,
+                    preset=screen_preset,
                     parameters={
-                        **mummer_parameters(row["nucmer_threads"]),
+                        **screen_params,
                         "terminal": row["terminal"],
                         "query_offset0": row["query_offset0"],
                     },
@@ -1778,6 +2170,7 @@ def run_step3(
                 )
             )
         for candidate in candidates:
+            screen_tool, screen_version, screen_preset, screen_params = screen_provenance(candidate)
             evidence_rows.append(
                 common_evidence_row(
                     evidence_id=str(candidate["mummer_evidence_id"]),
@@ -1797,14 +2190,11 @@ def run_step3(
                     target_chr=str(candidate["chr"]),
                     target_start=candidate["mummer_target_start"],
                     target_end=candidate["mummer_target_end"],
-                    tool="nucmer/delta-filter/show-coords",
-                    tool_version=" | ".join(
-                        tools[name]["version"]
-                        for name in ("nucmer", "delta-filter", "show-coords")
-                    ),
-                    preset="nucmer-maxmatch-c1000-l100;delta-filter-r-l10000;show-coords-r-l",
+                    tool=screen_tool,
+                    tool_version=screen_version,
+                    preset=screen_preset,
                     parameters={
-                        **mummer_parameters(candidate["nucmer_threads"]),
+                        **screen_params,
                         "candidate_min_identity": CANDIDATE_MIN_IDENTITY,
                         "candidate_min_alignment": CANDIDATE_MIN_ALIGNMENT,
                         "mummer_line": candidate["mummer_line"],
