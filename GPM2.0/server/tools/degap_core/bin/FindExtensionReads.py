@@ -5,7 +5,7 @@ import sys
 import re
 import getopt
 import subprocess
-from FamilyTools import mapper_command, rg_extract_script, rg_count_script, mapped_mapper_bam as mapped_bam, run_parallel, batched_rough_inputs, DetachedRoughReplay, RoughScanError
+from FamilyTools import mapper_command, rg_extract_script, rg_count_script, mapped_mapper_bam as mapped_bam, run_parallel, batched_rough_inputs, DetachedRoughReplay, RoughScanError, drop_file_cache
 from ResourceLeaseClient import BrokerUnavailableError
 from ReadStore import ReadStoreIntegrityError
 import pysam
@@ -43,6 +43,104 @@ TOP_READ_COMMAND = (
 # Bound target minimizer frequency on single-seed alignments so satellite/HOR
 # repeats cannot escalate mid_occ to 500–18,000+ and stall minimap2 chaining/DP.
 SEED_MINIMIZER_BOUNDS = "40,50"
+_EDGE_PREFILTER_DEFAULT_MIN_BYTES = 128 * 1024 * 1024
+_EDGE_PREFILTER_DISABLED_VALUES = {"0", "false", "off", "no"}
+_EDGE_PREFILTER_MIN_ALEN = 300
+_EDGE_PREFILTER_CUSHION_BP = 2000
+
+
+def _single_fasta_seq_len(fasta_path):
+	"""Return sequence length if fasta_path has strictly 1 FASTA record with len > 0, else None."""
+	try:
+		record_count = 0
+		seq_len = 0
+		with open(fasta_path, "rb") as handle:
+			for raw in handle:
+				line = raw.strip()
+				if not line:
+					continue
+				if line.startswith(b">"):
+					record_count += 1
+					if record_count > 1:
+						return None
+				else:
+					if record_count == 0:
+						return None
+					seq_len += len(line)
+		return seq_len if record_count == 1 and seq_len > 0 else None
+	except OSError:
+		return None
+
+
+def _extract_candidate_reads_stream(reads_path, cand_ids, out_fa):
+	"""Stream FASTA/FASTQ (plain or .gz) once and write records matching cand_ids as FASTA."""
+	import gzip
+
+	if not cand_ids:
+		with open(out_fa, "w"):
+			pass
+		return 0
+	remaining = set(cand_ids)
+	written = 0
+	with open(reads_path, "rb") as probe:
+		magic = probe.read(2)
+	is_gz = magic == b"\x1f\x8b"
+	opener = gzip.open if is_gz else open
+	with opener(reads_path, "rt") as src, open(out_fa, "w") as dst:
+		first_line = ""
+		for line in src:
+			if line.strip():
+				first_line = line
+				break
+		if not first_line:
+			return 0
+		if first_line.startswith(">"):
+			hdr = first_line[1:].strip()
+			rid = hdr.split(None, 1)[0] if hdr else ""
+			keep = rid in remaining
+			if keep:
+				remaining.remove(rid)
+				dst.write(f">{rid}\n")
+				written += 1
+			for line in src:
+				if line.startswith(">"):
+					if not remaining:
+						break
+					hdr = line[1:].strip()
+					rid = hdr.split(None, 1)[0] if hdr else ""
+					keep = rid in remaining
+					if keep:
+						remaining.remove(rid)
+						dst.write(f">{rid}\n")
+						written += 1
+				elif keep:
+					seq_part = line.strip()
+					if seq_part:
+						dst.write(seq_part + "\n")
+		elif first_line.startswith("@"):
+			hdr_line = first_line
+			while hdr_line:
+				seq_line = src.readline()
+				_plus_line = src.readline()
+				_qual_line = src.readline()
+				if not seq_line:
+					break
+				hdr = hdr_line[1:].strip()
+				rid = hdr.split(None, 1)[0] if hdr else ""
+				if rid in remaining:
+					remaining.remove(rid)
+					dst.write(f">{rid}\n{seq_line.strip()}\n")
+					written += 1
+					if not remaining:
+						break
+				hdr_line = src.readline()
+				while hdr_line and not hdr_line.strip():
+					hdr_line = src.readline()
+		else:
+			raise ValueError(f"Unsupported reads format for edge prefilter: {reads_path}")
+	if not is_gz:
+		drop_file_cache(reads_path)
+	return written
 
 
 def is_low_complexity_kmer(kmer):
@@ -2459,9 +2557,193 @@ class FindExtensionReads(object):
 		else:
 			raise ValueError(f"Invalid file_prefix: {file_prefix}")
 
+	def _should_use_edge_prefilter(self, input_seq_abs, reads_to_use):
+		"""Return (flag, edge_pad, min_alen) if two-pass PAF edge pre-filter should run, else None."""
+		env_flag = os.environ.get("DEGAP_EDGE_PREFILTER", "1").strip().lower()
+		if env_flag in _EDGE_PREFILTER_DISABLED_VALUES:
+			return None
+		try:
+			min_bytes = max(
+				0,
+				int(os.environ.get("DEGAP_EDGE_PREFILTER_MIN_BYTES", str(_EDGE_PREFILTER_DEFAULT_MIN_BYTES))),
+			)
+		except ValueError:
+			min_bytes = _EDGE_PREFILTER_DEFAULT_MIN_BYTES
+		try:
+			reads_size = os.path.getsize(reads_to_use)
+		except OSError:
+			return None
+		if reads_size < min_bytes:
+			return None
+		base = self.roundInput.elongation.base
+		flag = getattr(base, "flag", None)
+		if flag not in ("left", "right"):
+			return None
+		if _single_fasta_seq_len(input_seq_abs) is None:
+			return None
+		try:
+			raw_edge = getattr(base, "edge", 500)
+			max_edge = max(500, int(raw_edge or 500))
+		except (TypeError, ValueError):
+			max_edge = 500
+		edge_pad = max_edge + _EDGE_PREFILTER_CUSHION_BP
+		return flag, edge_pad, _EDGE_PREFILTER_MIN_ALEN
+
+	def _prefilter_edge_candidate_ids(
+		self,
+		input_seq_abs,
+		reads_to_use,
+		preset,
+		threads,
+		flag,
+		edge_pad,
+		min_alen,
+		tmp_dir,
+		alnname,
+	):
+		"""Pass 1: streaming PAF minimap2 (no -a/-c, no PAF file) to collect conservative edge-reaching read IDs."""
+		from shlex import quote
+		import threading
+		from ResourceLeaseClient import BrokerClient, cli_threads, round_threads, request
+
+		try:
+			eff_threads = round_threads(cli_threads(threads))
+		except Exception:
+			eff_threads = max(1, int(threads) if str(threads).isdigit() else 1)
+
+		client = BrokerClient.from_env()
+		if client is not None:
+			cand_ids_path = os.path.join(tmp_dir, "edge_cand_ids.txt")
+			awk_prog = (
+				'NF>=11 && ($11+0)>=min_alen && '
+				'((flag=="left" && ($9+0)>=($7+0)-pad) || (flag=="right" && ($8+0)<=pad)) '
+				'{ if (!seen[$1]++) print $1 }'
+			)
+
+			def bound(cpu):
+				cmd = (
+					f"minimap2 -t {cpu} -U {SEED_MINIMIZER_BOUNDS} --secondary=no -x {preset} "
+					f"{quote(input_seq_abs)} {quote(reads_to_use)} | "
+					f"awk -F '\\t' -v flag={quote(flag)} -v pad={edge_pad} -v min_alen={min_alen} "
+					f"{quote(awk_prog)} > {quote(cand_ids_path)}"
+				)
+				return ["bash", "-o", "pipefail", "-c", cmd]
+
+			peak = (2 << 30) + 8 * os.stat(input_seq_abs).st_size
+			code, _ = client.run_supervised(
+				bound,
+				req_dict=request("minimap2", f"{alnname}:prefilter", eff_threads, peak),
+			)
+			if code:
+				raise subprocess.CalledProcessError(code, f"minimap2 edge prefilter ({preset})")
+			cand_ids = set()
+			with open(cand_ids_path, "r") as handle:
+				for line in handle:
+					rid = line.strip()
+					if rid:
+						cand_ids.add(rid)
+			return cand_ids
+
+		pass1_cmd = [
+			"minimap2",
+			"-t",
+			str(eff_threads),
+			"-U",
+			SEED_MINIMIZER_BOUNDS,
+			"--secondary=no",
+			"-x",
+			preset,
+			input_seq_abs,
+			reads_to_use,
+		]
+		proc = subprocess.Popen(
+			pass1_cmd,
+			stdout=subprocess.PIPE,
+			stderr=subprocess.PIPE,
+			text=True,
+		)
+		stderr_chunks = []
+
+		def _drain_stderr():
+			if proc.stderr is None:
+				return
+			kept = 0
+			for chunk in iter(lambda: proc.stderr.read(4096), ""):
+				if kept < 65536:
+					stderr_chunks.append(chunk)
+					kept += len(chunk)
+
+		stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+		stderr_thread.start()
+		cand_ids = set()
+		try:
+			if proc.stdout is not None:
+				for line in proc.stdout:
+					parts = line.rstrip("\r\n").split("\t")
+					if len(parts) < 11:
+						continue
+					try:
+						tlen = int(parts[6])
+						tstart = int(parts[7])
+						tend = int(parts[8])
+						alen = int(parts[10])
+					except ValueError:
+						continue
+					if alen < min_alen:
+						continue
+					if (flag == "left" and tend >= tlen - edge_pad) or (
+						flag == "right" and tstart <= edge_pad
+					):
+						cand_ids.add(parts[0])
+		except BaseException:
+			proc.terminate()
+			raise
+		finally:
+			if proc.stdout is not None:
+				proc.stdout.close()
+			returncode = proc.wait()
+			stderr_thread.join(timeout=5)
+			if proc.stderr is not None:
+				proc.stderr.close()
+		if returncode != 0:
+			raise subprocess.CalledProcessError(
+				returncode,
+				pass1_cmd,
+				stderr="".join(stderr_chunks),
+			)
+		return cand_ids
+
+	def _extract_edge_candidates(self, reads_to_use, cand_ids, out_fa, platform):
+		"""Extract candidate reads into out_fa via FaiReadStore O(1) seek when possible, else single stream."""
+		from ReadStore import FaiReadStore
+
+		if not cand_ids:
+			with open(out_fa, "w"):
+				pass
+			return 0
+
+		base = self.roundInput.elongation.base
+		if platform == "ont" and getattr(base, "ont_readsDict", None) is not None:
+			store = base.ont_readsDict
+		else:
+			store = getattr(base, "readsDict", None)
+		store_path = getattr(store, "path", None)
+		if (
+			isinstance(store, FaiReadStore)
+			and store_path is not None
+			and os.path.realpath(str(store_path)) == os.path.realpath(reads_to_use)
+		):
+			with open(out_fa, "w") as dst:
+				for rid in sorted(cand_ids):
+					rec = store[rid]
+					dst.write(f">{rid}\n{str(rec.seq)}\n")
+			return len(cand_ids)
+
+		return _extract_candidate_reads_stream(reads_to_use, cand_ids, out_fa)
+
 	def _single_process_minimap2(self, reads_to_use, alnname, alnname1, *, platform=None):
 		"""
-		Single-process minimap2 alignment (original strategy)
+		Single-process minimap2 alignment (with two-pass PAF edge pre-filter for large read pools).
 
 		Args:
 			reads_to_use: Path to reads file
@@ -2472,7 +2754,8 @@ class FindExtensionReads(object):
 			Tuple of (alnname, commandline, returncode)
 		"""
 		import os
-		import time
+		import tempfile
+		from pathlib import Path
 
 		# Get data type
 		data_type = getattr(self.roundInput.elongation.base, 'data_type', 'hifi')
@@ -2496,6 +2779,52 @@ class FindExtensionReads(object):
 			f"minimap2 -t {threads} -U {SEED_MINIMIZER_BOUNDS} --secondary=no --sam-hit-only -Y -ax {preset} "
 			f"{quote(input_seq_abs)} {quote(reads_to_use)} | samtools view -F 4 -@ {sam_threads} -bS >{quote(alnname)}"
 		)
+
+		prefilter = self._should_use_edge_prefilter(input_seq_abs, reads_to_use)
+		if prefilter is not None:
+			flag, edge_pad, min_alen = prefilter
+			canonical_command = (
+				f"edge_prefilter(flag={flag},pad={edge_pad},min_alen={min_alen}) | {commandline}"
+			)
+			aln_parent = Path(alnname).parent
+
+			def _produce_prefiltered_bam(target_bam):
+				aln_parent.mkdir(parents=True, exist_ok=True)
+				with tempfile.TemporaryDirectory(dir=aln_parent, prefix=".edge-prefilter-") as tmp_dir:
+					cand_ids = self._prefilter_edge_candidate_ids(
+						input_seq_abs,
+						reads_to_use,
+						preset,
+						threads,
+						flag,
+						edge_pad,
+						min_alen,
+						tmp_dir,
+						alnname,
+					)
+					subset_fa = os.path.join(tmp_dir, "edge_candidates.fa")
+					extracted = self._extract_edge_candidates(reads_to_use, cand_ids, subset_fa, platform)
+					print(
+						f"[edge_prefilter] flag={flag} pad={edge_pad} min_alen={min_alen} "
+						f"candidates={len(cand_ids)} extracted={extracted}"
+					)
+					pass2_cmd = (
+						f"minimap2 -t {threads} -U {SEED_MINIMIZER_BOUNDS} --secondary=no --sam-hit-only -Y -ax {preset} "
+						f"{quote(input_seq_abs)} {quote(subset_fa)} | samtools view -F 4 -@ {sam_threads} -bS >{quote(str(target_bam))}"
+					)
+					mapper_command(pass2_cmd, strict=True)
+
+			if self.strict_tools:
+				output = mapped_bam(
+					canonical_command,
+					alnname,
+					[input_seq_abs, reads_to_use],
+					producer=_produce_prefiltered_bam,
+				)
+				return alnname, canonical_command, str(output)
+
+			_produce_prefiltered_bam(Path(alnname))
+			return alnname, canonical_command, "0"
 
 		if self.strict_tools:
 			output = mapped_bam(commandline, alnname, [input_seq_abs, reads_to_use])

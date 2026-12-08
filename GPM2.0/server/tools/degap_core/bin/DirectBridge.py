@@ -2834,8 +2834,15 @@ def scan(
         # Pass 2: exact base-level CIGAR (--eqx) on candidate subset.
         # For ONT, run both map-ont and asm20 so divergent satellite chaining in map-ont
         # never suppresses a high-identity (>=95%) HOR-specific haplotype anchor.
+        # Bound asm20 chaining gap (-g 2000) and DP bandwidth (-r 500,2000) so repeat-rich
+        # wings cannot trigger asm20's default 100 kb banded DP.
         presets_pass2 = [preset, "asm20"] if platform == "ont" else [preset]
-        p2_extra = ("--secondary=no", "-c", "--eqx")
+        p2_extra_base = ("--secondary=no", "-c", "--eqx")
+        p2_extra_asm20 = ("--secondary=no", "-c", "--eqx", "-g", "2000", "-r", "500,2000")
+
+        def p2_extra_for(p2_name):
+            return p2_extra_asm20 if p2_name == "asm20" else p2_extra_base
+
         subset = tmp_dir / "dual.fa"
         dual_bytes = sum(len(name) + len(seq) + 3 for name, (seq, _off) in dual_records.items())
         p2_wave_est = len(presets_pass2) * 2 * max(1024 * 1024, int(dual_bytes * 0.35))
@@ -2856,7 +2863,7 @@ def scan(
             if parallel and base_single_part_ok and thread_budget >= QUERY_CHUNK_MIN_THREADS and len(dual_records) >= 2:
                 total_dual_bases = sum(len(seq) for seq, _ in dual_records.values())
                 if total_dual_bases >= QUERY_CHUNK_MIN_BASES and all(
-                    _is_single_part(p2, p2_extra, side) for p2 in presets_pass2 for side in ("L", "R")
+                    _is_single_part(p2, p2_extra_for(p2), side) for p2 in presets_pass2 for side in ("L", "R")
                 ):
                     base_jobs = len(presets_pass2) * 2
                     max_p2_chunks = min(QUERY_CHUNK_MAX_CHUNKS, max(2, thread_budget // max(2, base_jobs // 2)))
@@ -2875,6 +2882,7 @@ def scan(
 
             p2_jobs = []
             for p2 in presets_pass2:
+                p2_extra = p2_extra_for(p2)
                 for side in ("L", "R"):
                     if pass2_chunks is not None:
                         p2_chunk_pafs[(p2, side)] = []
@@ -3054,7 +3062,7 @@ def scan(
                     hor_sub,
                     hor_paf,
                     "asm20",
-                    ("--secondary=no", "-c", "--eqx"),
+                    p2_extra_for("asm20"),
                 )
             )
         hor_res = None

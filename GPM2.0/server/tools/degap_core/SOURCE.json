@@ -11,7 +11,7 @@
     "bin/CtgLinkerCheck.py": "d23d03b917a34c8239e233ceffe6edcfb63329df334306b59208acd9397eccfa",
     "bin/CtgLinkerVisualizer.py": "b2acee0739bbf830f3384f854824f62f9e3164f3d7ffad2ce3baba4291812477",
     "bin/DEGAP.py": "4315b52f988e277b25f7ac9054e837a6bd878e290a7391d7f917fec78044e650",
-    "bin/DirectBridge.py": "89bc72d35bde83c256bcd4dc27abd3ccbad2179917aac20f7b967db613a8dcc8",
+    "bin/DirectBridge.py": "8a26f8b456dd6fd62320d5ad7ee5bba0d708e1fba930fafdab1ab40e381b9613",
     "bin/ExtensionConsensus.py": "2cee8c726695a451efdb782f7f93d08333be552dd0848a2b0009ee18605818e9",
     "bin/ExtensionFamilies.py": "064520ebe3f95bd1444ad9b461d206df54139ac18fce311504c14dc14e960f09",
     "bin/ExternalReads.py": "d259bce96f0c433602daaf3e5e3f639486ba4bb1f87152d05b0e347a23831500",
@@ -23,9 +23,9 @@
     "bin/FamilyResult.py": "b0f4eed18261b96603070b030321a80e7ca8d8dcc9bbd23ca159dba4a745cde6",
     "bin/FamilyRound.py": "61795d9ddeeee21030128492a6f34bafc8ed871a289b9550d44895afc425ee02",
     "bin/FamilyTelomere.py": "b0f993439b27a7e28fe293ef1e173c8920007abe0cfdc21a51e4540959e8ce17",
-    "bin/FamilyTools.py": "a5afd7af0f2929e52da8150d7e7ca95140576673f5cf25cfb52341ed488da4b5",
+    "bin/FamilyTools.py": "19805f0ca1c23758648cecc44f51a4cc13186319325cdb1a2fcc872ad7f54ab6",
     "bin/FindExtensionContigs.py": "a3dd693abba6b2bf2a35bac9beb6052d9d50cea2e89fa731f0e6483b8ce07dcf",
-    "bin/FindExtensionReads.py": "dee883109d42db5e0001349f1497d58f214f5f86a04c4e1c76e5b9ddfae39ae8",
+    "bin/FindExtensionReads.py": "c108caa4ca6c496daf0e743bcf727cf7e58ccdaee9d32f0c8e5436508de0f49c",
     "bin/GapFillDefaults.py": "7131078315efbfe2a79eb83f9f74851b9433d5660ad26fb8c5d4b1d019fb66a8",
     "bin/GapFiller.py": "dea3166b71b627557a3a20ed5284ebeff25eb90bb8b71bba562c26eb55cc2a48",
     "bin/GapFillerClass.py": "24a0dc3b6c9ad966b744ada31f14346ab3d1e2b948544bad89995af21587bbf6",
@@ -58,6 +58,6 @@
     "environment.yml": "8bdc2cf1c077ba273a81912b92f9e8fc03f53d4d93b2b49896db99521350c7a8"
   },
   "repository": "https://github.com/Jianwei-Zhang/DEGAP",
-  "revision": "0de2035cf284852b3d01ac6cc2c63b9b905dc580",
+  "revision": "8c5785686e1354f1f2f09b108fc59062efeb6abe",
   "schema": "gpm.degap.runtime.v1"
 }

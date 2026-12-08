@@ -474,6 +474,25 @@ class Lifecycle(unittest.TestCase):
             self.assertFalse(f.running())
             self.assertFalse(g.victim)
 
+    def test_transient_alarm_cooldown_waits_before_no_fit(self):
+        now = time.monotonic()
+        g = self.gate()
+        g.policy.sample = g.sample = sample(now)
+        g.samples_since_exit = 2
+        g.policy.alarm = True
+        t = task(size=200 * (1 << 20))
+        f = g.submit_task(t.size, 10000, lambda: 0, (), t.key, ("mm2_screen", 0, 0, "chr1"), base=2 * G)
+        g.pending[0].queued = now - 301
+        # Within the 60s cooldown grace window, active==0 during alarm must NOT raise no-fit.
+        g._dispatch(now)
+        self.assertIsNotNone(g.idle_since)
+        g.policy.sample = g.sample = sample(now + 45)
+        g._dispatch(now + 45)
+        self.assertFalse(f.running())
+        # Once alarm stays stuck beyond 60s with active==0, fail closed cleanly.
+        g.policy.sample = g.sample = sample(now + 62)
+        self.assertRaisesRegex(RuntimeError, "no fit: key", g._dispatch, now + 62)
+
     def test_real_subreaper_term_resistant_descendant(self):
         g = self.gate()
         a = life.Attempt(g, task())

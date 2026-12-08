@@ -152,6 +152,7 @@ class Controller:
         self.samples_since_exit = 0
         self.shadow_active = {}
         self.critical_since = None
+        self.idle_since = None
         self.cpu_us = self.lost_us = 0
         self.published = set()
         self.thread = (
@@ -861,13 +862,23 @@ class Controller:
                                and fits(w)), None)
             if chosen is None:
                 if not self.active:
+                    if p.alarm or p.braked:
+                        if self.idle_since is None:
+                            self.idle_since = clock
+                        if clock - self.idle_since <= 60:
+                            return
+                    else:
+                        self.idle_since = None
                     # A fast native can finish inside its launch sample. Waiting
                     # one meter tick is not evidence that the task cannot fit solo.
                     overdue = next((w for w in self.pending if ready(w) and clock - max(w.queued, w.task.after) > 300
                                     and not (p.dynamic_screen(w.task) and p.screen_wave_paused())), None)
                     if overdue:
                         raise RuntimeError(f"MUMmer no fit: key={overdue.task.key} limit={self.sample.limit} headroom={self.sample.bound}")
+                else:
+                    self.idle_since = None
                 return
+            self.idle_since = None
             clock = now + (time.monotonic() - started)
             if clock >= deadline or not p.fits(chosen.task, self._rows(), clock, io):
                 return

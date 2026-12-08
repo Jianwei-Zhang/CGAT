@@ -293,8 +293,8 @@ def _read_hash(path):
     return digest.hexdigest()
 
 
-def mapped_mapper_bam(command, bam_path, inputs):
-    return mapped_bam(command, bam_path, inputs, mapper=True)
+def mapped_mapper_bam(command, bam_path, inputs, *, producer=None):
+    return mapped_bam(command, bam_path, inputs, mapper=True, producer=producer)
 
 
 def _mapped_input_stamp(path):
@@ -408,7 +408,7 @@ def _stage_bam_command(command, bam, pending):
     return staged
 
 
-def mapped_bam(command, bam_path, inputs, *, mapper=False):
+def mapped_bam(command, bam_path, inputs, *, mapper=False, producer=None):
     """A completed minimap2/samtools pipeline survives later reads-filter faults."""
     import pysam
     from ExtensionFamilies import atomic_json, read_json
@@ -436,9 +436,12 @@ def mapped_bam(command, bam_path, inputs, *, mapper=False):
             raise ValueError(f"Completed mapping changed: {bam}") from exc
         return 0
     pending = bam.with_name(f".{bam.name}.{uuid.uuid4().hex}.pending")
-    run_cmd = _stage_bam_command(command, bam, pending)
+    run_cmd = None if producer is not None else _stage_bam_command(command, bam, pending)
     try:
-        (mapper_command if mapper else shell_command)(run_cmd, strict=True)
+        if producer is not None:
+            producer(pending)
+        else:
+            (mapper_command if mapper else shell_command)(run_cmd, strict=True)
         with pysam.AlignmentFile(str(pending), "rb") as alignment:
             alignment.check_truncation()
         os.replace(pending, bam)
