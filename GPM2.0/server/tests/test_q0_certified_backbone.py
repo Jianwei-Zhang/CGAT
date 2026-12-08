@@ -244,6 +244,49 @@ class ComponentScoringTests(unittest.TestCase):
             path = dataset_paths("d", paf, {"A": 3000000, "B": 3000000}, set(seq), seq)["A"]
             self.assertEqual((path.spill,path.penalty,len(path.shadow)),(1200000,0,2))
 
+    def test_dispersed_satellite_repeats_are_not_penalized_while_collinear_chimera_is(self):
+        from server.tools.lgz_core.q0_backbone_prepare import dataset_paths
+
+        with tempfile.TemporaryDirectory() as directory:
+            paf = Path(directory) / "sat.paf"
+            qlen = 160_000_000
+            refs = {"A": 150_000_000, **{f"F{i}": 150_000_000 for i in range(6)}}
+            # Contig q_sat: 145 Mb high-identity on A + 15 Mb of 25 kb windowed MAPQ=255
+            # satellite hits (~90% identity) dispersed across F0..F5.
+            rows = [
+                f"q_sat\t{qlen}\t15000000\t{qlen}\t+\tA\t150000000\t0\t145000000\t144850000\t145000000\t255\tzw:Z:gpm_window_00000001"
+            ]
+            for idx in range(200):
+                qs = idx * 50_000
+                qe = qs + 25_000
+                ft = f"F{idx % 6}"
+                ts = (idx // 6) * 60_000
+                rows.append(
+                    f"q_sat\t{qlen}\t{qs}\t{qe}\t+\t{ft}\t150000000\t{ts}\t{ts + 25000}\t22500\t25000\t255\tzw:Z:gpm_window_00000002"
+                )
+            # Also add a few 100 kb high-identity dispersed shards (<250 kb per chr): still not a chimera.
+            for i in range(6):
+                qs = 10_000_000 + i * 200_000
+                rows.append(
+                    f"q_sat\t{qlen}\t{qs}\t{qs + 150000}\t+\tF{i}\t150000000\t1000000\t1150000\t149500\t150000\t255\tzw:Z:gpm_window_00000003"
+                )
+            paf.write_text("\n".join(rows) + "\n")
+            key = ("d", "q_sat")
+            path = dataset_paths("d", paf, refs, {key}, {key: range(qlen)})["A"]
+            self.assertEqual((path.spill, path.penalty, path.shadow), (0, 0, ()))
+
+            # Contig q_chim: real 14.5 Mb collinear fusion with F0 (high identity, even across 2 inverted arms).
+            chim_rows = [
+                f"q_chim\t{qlen}\t15000000\t{qlen}\t+\tA\t150000000\t0\t145000000\t144850000\t145000000\t60",
+                f"q_chim\t{qlen}\t0\t3500000\t+\tF0\t150000000\t1000000\t4500000\t3490000\t3500000\t60",
+                f"q_chim\t{qlen}\t3500000\t14500000\t-\tF0\t150000000\t5000000\t16000000\t10970000\t11000000\t60",
+            ]
+            paf.write_text("\n".join(chim_rows) + "\n")
+            ckey = ("d", "q_chim")
+            cpath = dataset_paths("d", paf, refs, {ckey}, {ckey: range(qlen)})["A"]
+            self.assertEqual((cpath.spill, cpath.penalty), (14_500_000, 14_500_000))
+            self.assertEqual(len(cpath.shadow), 1)
+
     def test_corrupt_offset_and_duplicate_global_occupancy_fail_validation(self):
         from server.tools.lgz_core.q0_backbone_prepare import Backbone
         from server.tools.lgz_core.q0_publication import source_occupancy

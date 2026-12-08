@@ -12,6 +12,8 @@ from .q0_sources import Interval, Q0EvidenceError, SourceKey, split_source
 
 
 MERGE_DIST = 100_000
+FOREIGN_BLOCK_MIN_BP = 250_000
+FOREIGN_ID_DROP_MAX = 0.04
 
 
 def covered_bp(intervals):
@@ -20,6 +22,37 @@ def covered_bp(intervals):
 
 def _trusted_hit(mq, is_window=False):
     return (10 <= mq < 255) or (mq == 255 and is_window)
+
+
+def _foreign_spill_bp(trusted, target):
+    """Measure off-target query bases backed by collinear foreign-chromosome blocks.
+
+    Windowed alignments (MAPQ=255) and tandem/pericentromeric satellite repeats
+    can produce hundreds of short, lower-identity hits dispersed across many
+    chromosomes. Require foreign hits to remain near this contig's own on-target
+    alignment identity and form per-(chromosome, strand) collinear blocks of at
+    least FOREIGN_BLOCK_MIN_BP before counting query bases outside target.
+    """
+    on_target = [h for h in trusted if h[3] == target]
+    on_q_cov = covered_bp(h[:2] for h in on_target)
+    on_bl = sum(h[9] for h in on_target if len(h) >= 10)
+    on_id = (sum(h[8] for h in on_target if len(h) >= 10) / on_bl) if on_bl > 0 else 1.0
+    min_id = max(0.0, on_id - FOREIGN_ID_DROP_MAX)
+    by_foreign = defaultdict(list)
+    for h in trusted:
+        if h[3] == target:
+            continue
+        if len(h) >= 10 and h[9] > 0 and (h[8] / h[9]) < min_id:
+            continue
+        by_foreign[(h[3], h[2])].append((h[0], h[1], h[4], h[5]))
+    qualifying = []
+    for (_, strand), spans in by_foreign.items():
+        for block in merge_collinear_blocks(spans, strand):
+            if block[6] >= FOREIGN_BLOCK_MIN_BP:
+                qualifying.extend(block[4])
+    if not qualifying:
+        return 0
+    return covered_bp([h[:2] for h in on_target] + qualifying) - on_q_cov
 
 
 def _can_merge_blocks(left, right, strand):
@@ -176,7 +209,8 @@ def dataset_paths(
             if int(ql) != length or int(tl) != refs[t]:
                 raise Q0EvidenceError(f"PAF length differs from FASTA: {ds}:{q} vs {t}")
             hit = qs, qe, st, t, int(ts), int(te), int(mq), b"\tzw:Z:gpm_window_" in raw_line
-            trusted = _trusted_hit(*hit[6:])
+            hit_stats = (int(nm), int(al))
+            trusted = _trusted_hit(hit[6], hit[7])
             if q in split and trusted:
                 seen_edges.update(((q, t, st, "left", qe), (q, t, st, "right", qs)))
             cigar = None
@@ -187,7 +221,7 @@ def dataset_paths(
                 if clipped is None:
                     continue
                 key = (q, arm.start, arm.end)
-                queries[key].append(clipped)
+                queries[key].append(clipped + hit_stats)
                 if row_index is not None and trusted:
                     indexed[key, t, st].append((qs, qe, pos))
     for review in reviews:
@@ -255,8 +289,8 @@ def dataset_paths(
                 continue
             previous_end = end
             parts.append((q, st))
-            trusted = [h for h in queries[q] if _trusted_hit(*h[6:])]
-            off = covered_bp(h[:2] for h in trusted) - covered_bp(h[:2] for h in trusted if h[3] == t)
+            trusted = [h for h in queries[q] if _trusted_hit(h[6], h[7])]
+            off = _foreign_spill_bp(trusted, t)
             spill += off
             if off >= 250_000 and 20 * off >= q[2] - q[1]:
                 shadow.append((q, off))
