@@ -110,9 +110,9 @@ textarea { background: var(--surface-panel); color: var(--text-primary); }
   --ctg-ref-fill: #384352;
   --ctg-ref-stroke: #8292a6;
   --ctg-ref-text: #e2e8f0;
-  --final-path-selection-stroke: #facc15;
-  --final-path-selection-fill: rgba(250, 204, 21, 0.24);
-  --preview-selection-fill: rgba(250, 204, 21, 0.12);
+  --final-path-selection-stroke: #fde047;
+  --final-path-selection-fill: rgba(250, 204, 21, 0.30);
+  --preview-selection-fill: rgba(250, 204, 21, 0.14);
   --alignment-legend-neutral-low: rgba(62, 72, 86, 0.62);
   --alignment-legend-neutral-high: rgba(126, 138, 152, 0.62);
   --alignment-legend-primary-low: rgba(45, 68, 96, 0.62);
@@ -191,11 +191,12 @@ textarea { background: var(--surface-panel); color: var(--text-primary); }
   fill: #3c2f5c;
 }
 
-/* Muted precomputed overlays, with readable labels on dark canvases. */
+/* Prominent precomputed overlays, with readable labels on dark canvases. */
 :root[data-theme="dark"] {
-  --grt-result-mask: rgba(23, 33, 46, 0.25);
-  --grt-result-fill: rgba(130, 157, 139, 0.30);
-  --grt-result-stroke: #829c8a;
+  --grt-result-mask: rgba(15, 23, 42, 0.46);
+  --grt-result-fill: rgba(52, 211, 153, 0.40);
+  --grt-result-stroke: #34d399;
+  --grt-result-gap-stroke: #2dd4bf;
   --grt-mummer-fill: rgba(154, 143, 170, 0.16);
   --grt-mummer-stroke: rgba(162, 150, 180, 0.55);
   --grt-minimap-fill: rgba(130, 161, 157, 0.16);

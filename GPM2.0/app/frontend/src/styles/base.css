@@ -50,9 +50,14 @@
   --ctg-ref-stroke: #8e8e8e;
   --ctg-ref-text: #4f4f4f;
   /* Read-only Final Path/source correlation, separate from editing selections. */
-  --final-path-selection-stroke: #c2410c;
-  --final-path-selection-fill: rgba(234, 88, 12, 0.22);
-  --preview-selection-fill: rgba(234, 88, 12, 0.10);
+  --final-path-selection-stroke: #ea580c;
+  --final-path-selection-fill: rgba(249, 115, 22, 0.28);
+  --preview-selection-fill: rgba(249, 115, 22, 0.14);
+  /* Precomputed path (GRT / LGZ) overlay tokens in light mode. */
+  --grt-result-mask: rgba(248, 250, 252, 0.44);
+  --grt-result-fill: rgba(16, 185, 129, 0.44);
+  --grt-result-stroke: #047857;
+  --grt-result-gap-stroke: #0f766e;
   /* Identity legend endpoints mirror the neutral light-gray band paint scale at 80% and 100%. */
   --alignment-legend-neutral-low: rgba(236, 237, 239, 0.62);
   --alignment-legend-neutral-high: rgba(182, 188, 194, 0.62);

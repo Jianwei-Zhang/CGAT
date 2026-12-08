@@ -323,10 +323,10 @@ function renderTrackColorsGroup(copy, trackColors) {
         <text x="18" y="48.5" font-size="9.5" font-weight="600" fill="var(--ctg-primary-text)">primary_ctg1</text>
         <rect x="206" y="38" width="152" height="15" rx="2.5" fill="var(--ctg-companion-fill)" stroke="var(--ctg-companion-stroke)" stroke-width="1"/>
         <text x="212" y="48.5" font-size="9.5" font-weight="600" fill="var(--ctg-companion-text)">aux_ctg2</text>
-        <rect x="12" y="38" width="176" height="15" rx="2.5" fill="var(--final-path-selection-fill)" stroke="var(--final-path-selection-stroke)" stroke-width="1.5"/>
-        <rect x="366" y="38" width="46" height="15" rx="2.5" fill="var(--grt-result-fill, rgba(108, 143, 120, 0.38))" stroke="var(--grt-result-stroke, #718d79)" stroke-width="1"/>
+        <rect x="12" y="38" width="176" height="15" rx="2.5" fill="var(--final-path-selection-fill)" stroke="var(--final-path-selection-stroke)" stroke-width="2"/>
+        <rect x="366" y="38" width="46" height="15" rx="2.5" fill="var(--grt-result-fill, rgba(16, 185, 129, 0.44))" stroke="var(--grt-result-stroke, #047857)" stroke-width="2"/>
         <text x="374" y="48.5" font-size="8.5" font-weight="600" fill="var(--text-primary)">GRT</text>
-        <rect x="12" y="60" width="176" height="10" rx="2" fill="var(--ctg-primary-fill)" stroke="var(--final-path-selection-stroke)" stroke-width="1.4"/>
+        <rect x="12" y="60" width="176" height="10" rx="2" fill="var(--ctg-primary-fill)" stroke="var(--final-path-selection-stroke)" stroke-width="2"/>
         <rect x="194" y="60" width="164" height="10" rx="2" fill="var(--ctg-companion-fill)" stroke="var(--ctg-companion-stroke)" stroke-width="1"/>
         <rect x="364" y="60" width="48" height="10" rx="2" fill="var(--ctg-ref-fill)" stroke="var(--ctg-ref-stroke)" stroke-width="1"/>
       </svg>

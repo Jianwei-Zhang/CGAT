@@ -394,23 +394,27 @@
 }
 
 .grt-result-mask {
-  fill: var(--grt-result-mask, rgba(224, 229, 225, 0.28));
+  fill: var(--grt-result-mask, rgba(248, 250, 252, 0.44));
 }
 
 .grt-result-interval {
-  fill: var(--grt-result-fill, rgba(108, 143, 120, 0.38));
-  stroke: var(--grt-result-stroke, #718d79);
-  stroke-width: 1;
+  fill: var(--grt-result-fill, rgba(16, 185, 129, 0.44));
+  stroke: var(--grt-result-stroke, #047857);
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
 }
 
 .grt-result-junction {
   fill: none;
-  stroke: var(--grt-result-stroke, #718d79);
-  stroke-width: 2.5;
+  stroke: var(--grt-result-stroke, #047857);
+  stroke-width: 3;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
 }
 
 .grt-result-junction.is-gap {
-  stroke: var(--theme-strong-line, #747c76);
+  stroke: var(--grt-result-gap-stroke, #0f766e);
+  stroke-width: 2.5;
   stroke-dasharray: 7 5;
 }
 
@@ -2267,18 +2271,20 @@
 /* Read-only adopted-source correlation (hover or pinned), never editing selection. */
 [data-final-path-selected="1"] > .track-ctg {
   stroke: var(--final-path-selection-stroke);
-  stroke-width: 1;
+  stroke-width: 2.5;
   vector-effect: non-scaling-stroke;
 }
 .final-path-sort-row[data-final-path-selected="1"],
 .final-path-sort-row[data-final-path-correlated="1"] {
-  outline: 1px solid var(--final-path-selection-stroke);
-  outline-offset: -1px;
+  outline: 2px solid var(--final-path-selection-stroke);
+  outline-offset: -2px;
+  background: var(--final-path-selection-fill);
+  border-radius: var(--card-radius);
 }
 .final-path-source-highlight {
-  fill: none;
+  fill: var(--final-path-selection-fill);
   stroke: var(--final-path-selection-stroke);
-  stroke-width: 1;
+  stroke-width: 2.5;
   vector-effect: non-scaling-stroke;
   pointer-events: none;
 }
@@ -2307,7 +2313,7 @@
 /* Ctrl/Command blank-drag correlation; outside SVG/export and editing state. */
 .final-path-selection-box {
   position: fixed; z-index: 9999; pointer-events: none; box-sizing: border-box;
-  border: 1px solid var(--final-path-selection-stroke);
+  border: 2px solid var(--final-path-selection-stroke);
   background: var(--final-path-selection-fill);
 }
 [data-final-path-box-selecting="1"], [data-final-path-box-selecting="1"] * { cursor: crosshair !important; }

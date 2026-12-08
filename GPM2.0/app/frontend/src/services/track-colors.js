@@ -17,15 +17,15 @@ export const DEFAULT_TRACK_BASE_COLORS = Object.freeze({
   primary: "#d2dfef",
   companion: "#e7dec4",
   ref: "#cfcfcf",
-  selection: "#c2410c",
-  grt: "#6c8f78",
+  selection: "#ea580c",
+  grt: "#10b981",
 });
 
 export const TRACK_COLOR_PRESETS = Object.freeze([
   Object.freeze({
     id: "default",
     colors: DEFAULT_TRACK_COLOR_OVERRIDES,
-    swatches: Object.freeze(["#d2dfef", "#e7dec4", "#cfcfcf", "#c2410c", "#6c8f78"]),
+    swatches: Object.freeze(["#d2dfef", "#e7dec4", "#cfcfcf", "#ea580c", "#10b981"]),
   }),
   Object.freeze({
     id: "okabe",
@@ -271,16 +271,16 @@ export function deriveSelectionColors(hex, { dark = false } = {}) {
   if (!dark) {
     return {
       stroke: normalized,
-      fill: `rgba(${rgb.join(", ")}, 0.22)`,
-      previewFill: `rgba(${rgb.join(", ")}, 0.10)`,
+      fill: `rgba(${rgb.join(", ")}, 0.28)`,
+      previewFill: `rgba(${rgb.join(", ")}, 0.14)`,
     };
   }
   const [h, s, l] = rgbToHsl(...rgb);
-  const darkRgb = l < 0.54 ? hslToRgb(h, clamp(s, 0.45, 0.92), 0.64) : rgb;
+  const darkRgb = l < 0.54 ? hslToRgb(h, clamp(s, 0.55, 0.96), 0.68) : rgb;
   return {
     stroke: rgbToHex(...darkRgb),
-    fill: `rgba(${darkRgb.join(", ")}, 0.24)`,
-    previewFill: `rgba(${darkRgb.join(", ")}, 0.12)`,
+    fill: `rgba(${darkRgb.join(", ")}, 0.30)`,
+    previewFill: `rgba(${darkRgb.join(", ")}, 0.14)`,
   };
 }
 
@@ -290,18 +290,18 @@ export function deriveGrtResultColors(hex, { dark = false } = {}) {
   const rgb = hexToRgb(normalized);
   const [h, s, l] = rgbToHsl(...rgb);
   if (!dark) {
-    const stroke = rgbToHex(...hslToRgb(h, clamp(s, 0.16, 0.75), clamp(l - 0.10, 0.26, 0.52)));
+    const stroke = rgbToHex(...hslToRgb(h, clamp(s, 0.35, 0.88), clamp(l - 0.14, 0.22, 0.44)));
     return {
-      mask: `rgba(${rgb.join(", ")}, 0.14)`,
-      fill: `rgba(${rgb.join(", ")}, 0.36)`,
+      mask: "rgba(248, 250, 252, 0.44)",
+      fill: `rgba(${rgb.join(", ")}, 0.44)`,
       stroke,
     };
   }
-  const darkRgb = hslToRgb(h, clamp(s, 0.22, 0.68), clamp(l, 0.46, 0.62));
+  const darkRgb = hslToRgb(h, clamp(s, 0.38, 0.82), clamp(l, 0.50, 0.66));
   return {
-    mask: `rgba(${darkRgb.join(", ")}, 0.16)`,
-    fill: `rgba(${darkRgb.join(", ")}, 0.30)`,
-    stroke: rgbToHex(...hslToRgb(h, clamp(s, 0.25, 0.72), clamp(l + 0.10, 0.54, 0.70))),
+    mask: "rgba(15, 23, 42, 0.46)",
+    fill: `rgba(${darkRgb.join(", ")}, 0.40)`,
+    stroke: rgbToHex(...hslToRgb(h, clamp(s, 0.45, 0.88), clamp(l + 0.12, 0.58, 0.74))),
   };
 }
 
