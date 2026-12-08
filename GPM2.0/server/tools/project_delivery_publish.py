@@ -11,9 +11,25 @@ import json
 import os
 
 try:
-    from runtime_verification import strict_verify
+    from runtime_verification import (
+        FAST_STAT_MIN_BYTES,
+        load_donor_freeze_seal,
+        load_stage_checkpoint_seal,
+        output_header,
+        resolve_sealed_sha256,
+        stat_stamp_matches,
+        strict_verify,
+    )
 except ModuleNotFoundError:
-    from .runtime_verification import strict_verify
+    from .runtime_verification import (
+        FAST_STAT_MIN_BYTES,
+        load_donor_freeze_seal,
+        load_stage_checkpoint_seal,
+        output_header,
+        resolve_sealed_sha256,
+        stat_stamp_matches,
+        strict_verify,
+    )
 from pathlib import Path
 import re
 import shutil
@@ -141,6 +157,64 @@ def _record_tel_projection(layout, tel_batch, key, files):
     )
 
 
+def _stage_tree_stats(directory: Path) -> dict[str, tuple[int, int]]:
+    stats: dict[str, tuple[int, int]] = {}
+    for path in sorted(Path(directory).rglob("*")):
+        if path.is_symlink():
+            raise PublicationError("publication tree cannot contain symlinks")
+        if path.is_file():
+            st = path.stat()
+            stats[path.relative_to(directory).as_posix()] = (st.st_size, st.st_mtime_ns)
+    return stats
+
+
+def _sealed_stage_inventory(layout, stage: Path, freeze_seal, finalize_seal, baseline_sha: str) -> dict[str, str]:
+    """Compute exact {rel: sha256} map while reusing verified upstream seals for >=1 MiB copies."""
+    if strict_verify():
+        return inventory(stage)["files"]
+    precomputed: dict[str, str] = {}
+    root = layout.root
+    for path in sorted(Path(stage).rglob("*")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        st = path.stat()
+        if st.st_size < FAST_STAT_MIN_BYTES:
+            continue
+        rel = path.relative_to(stage).as_posix()
+        # Check whether the staged file matches a sealed workspace source (by copy2 mtime_ns + size).
+        src = layout.path(rel)
+        if not src.is_file():
+            continue
+        src_resolved = src.resolve()
+        expected_sha = None
+        expected_stamp = None
+        if finalize_seal is not None and src_resolved in finalize_seal["output_hashes"]:
+            expected_sha = finalize_seal["output_hashes"][src_resolved]
+            expected_stamp = finalize_seal["output_stamps"].get(src_resolved)
+        elif freeze_seal is not None:
+            if src_resolved in freeze_seal["input_hashes"]:
+                expected_sha = freeze_seal["input_hashes"][src_resolved]
+                expected_stamp = freeze_seal["input_stamps"].get(src_resolved)
+            elif src_resolved in freeze_seal["output_hashes"]:
+                expected_sha = freeze_seal["output_hashes"][src_resolved]
+                expected_stamp = freeze_seal["output_stamps"].get(src_resolved)
+        if expected_sha is None and rel in ("grt/q/q3.fa", "grt/q/q4.fa"):
+            expected_sha = baseline_sha
+        if expected_sha is None:
+            continue
+        src_st = src.stat()
+        if src_st.st_size != st.st_size:
+            continue
+        if expected_stamp is not None and not stat_stamp_matches(src, expected_stamp):
+            continue
+        try:
+            output_header(path)
+        except (OSError, ValueError):
+            continue
+        precomputed[rel] = expected_sha
+    return inventory(stage, precomputed=precomputed)["files"]
+
+
 def publish_pair(root, lock, stages, patch, patch_sha):
     layout = layout_and_lock(root, lock)
     if not layout.project_delivery:
@@ -196,7 +270,13 @@ def publish_pair(root, lock, stages, patch, patch_sha):
 
     # Report timestamps do not make a new scientific generation. Baseline input/metadata
     # drift, however, cannot be silently adopted under the old immutable version.
-    inputs = {mode: fingerprint(inventory(stage)["files"]) for mode, stage in stages.items()}
+    freeze_seal = load_donor_freeze_seal(layout.root, hasher=sha256_file) if not strict_verify() else None
+    finalize_seal = load_stage_checkpoint_seal(layout.root, "finalize", hasher=sha256_file) if not strict_verify() else None
+    stage_stats_before = {mode: _stage_tree_stats(stage) for mode, stage in stages.items()} if not strict_verify() else None
+    inputs = {
+        mode: fingerprint(_sealed_stage_inventory(layout, stage, freeze_seal, finalize_seal, baseline["assembly_sha256"]))
+        for mode, stage in stages.items()
+    }
     if prev and prev["inputs"] != inputs:
         raise PublicationError("LGZ delivery payload changed since this job was published")
     if prev and prev["generation"] == key:
@@ -207,7 +287,9 @@ def publish_pair(root, lock, stages, patch, patch_sha):
 
     from server_source_identity import read_rows
     reference_sources = {
-        row["reference_chr_name"]: sha256_file(layout.path(row["fasta_relpath"]))
+        row["reference_chr_name"]: resolve_sealed_sha256(
+            layout.path(row["fasta_relpath"]), seal=freeze_seal, hasher=sha256_file
+        )
         for row in read_rows(layout.path("metadata/reference_chr_locator.tsv"))
     }
     report, report_files, required = _final_report_files(layout.root)
@@ -234,7 +316,10 @@ def publish_pair(root, lock, stages, patch, patch_sha):
         if patch is not None:
             os.link(patch, pending / names["auto"])
             files["auto"] = {"file": names["auto"], "size_bytes": patch.stat().st_size, "sha256": patch_sha}
-        if {m: fingerprint(inventory(s)["files"]) for m, s in stages.items()} != inputs:
+        if strict_verify():
+            if {m: fingerprint(inventory(s)["files"]) for m, s in stages.items()} != inputs:
+                raise PublicationError("LGZ staging changed during project archive construction")
+        elif {m: _stage_tree_stats(s) for m, s in stages.items()} != stage_stats_before:
             raise PublicationError("LGZ staging changed during project archive construction")
         for mode, row in files.items():
             file = pending / names[mode]

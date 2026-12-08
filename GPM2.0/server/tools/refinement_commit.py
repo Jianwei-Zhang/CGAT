@@ -18,10 +18,12 @@ try:
     from workspace_layout import WorkspaceLayout, TOOL_DIRECTORIES
     from workspace_migration import durable_json, ensure_directory, rename_synced, sync_directories
     from run_orchestration import sha256_file as digest
+    from runtime_verification import strict_verify, verify_sealed_file
 except ModuleNotFoundError:
     from .workspace_layout import WorkspaceLayout, TOOL_DIRECTORIES
     from .workspace_migration import durable_json, ensure_directory, rename_synced, sync_directories
     from .run_orchestration import sha256_file as digest
+    from .runtime_verification import strict_verify, verify_sealed_file
 
 SCHEMA = "cgat.refinement-commit"
 AREAS = ("final", "report", "delivery")
@@ -41,10 +43,11 @@ def layout_and_lock(root, lock):
     return layout
 
 
-def inventory(directory):
+def inventory(directory, *, precomputed=None):
     directory = Path(directory)
     if directory.is_symlink() or not directory.is_dir():
         raise PublicationError("publication tree is missing or symlinked: " + str(directory))
+    known = precomputed or {}
     files, directories = {}, []
     for path in sorted(directory.rglob("*")):
         if path.is_symlink():
@@ -53,7 +56,7 @@ def inventory(directory):
         if path.is_dir():
             directories.append(relative)
         elif path.is_file():
-            files[relative] = digest(path)
+            files[relative] = known[relative] if relative in known else digest(path)
         else:
             raise PublicationError("publication tree contains a non-regular entry")
     return {"files": files, "directories": directories}
@@ -70,9 +73,44 @@ def sync_tree(directory):
     sync_directories(*directories)
 
 
-def matches(directory, expected):
+def matches(directory, expected, *, fast: bool = False, stamps=None):
     try:
-        return inventory(directory) == expected
+        if not fast or strict_verify():
+            return inventory(directory) == expected
+        directory = Path(directory)
+        if directory.is_symlink() or not directory.is_dir() or not isinstance(expected, dict):
+            return False
+        exp_files = expected.get("files")
+        exp_dirs = expected.get("directories")
+        if not isinstance(exp_files, dict) or not isinstance(exp_dirs, list):
+            return False
+        actual_files = {}
+        actual_dirs = []
+        for path in sorted(directory.rglob("*")):
+            if path.is_symlink():
+                return False
+            rel = path.relative_to(directory).as_posix()
+            if path.is_dir():
+                actual_dirs.append(rel)
+            elif path.is_file():
+                actual_files[rel] = path
+            else:
+                return False
+        if actual_dirs != exp_dirs or set(actual_files) != set(exp_files):
+            return False
+        stamp_map = stamps or {}
+        for rel, path in actual_files.items():
+            if not verify_sealed_file(
+                path,
+                exp_files[rel],
+                stamp=stamp_map.get(rel),
+                strict=False,
+                check_header=True,
+                allow_symlink=False,
+                hasher=digest,
+            ):
+                return False
+        return True
     except (OSError, ValueError):
         return False
 
@@ -130,8 +168,11 @@ def current_publication(root, tool, *, verify=True):
             or set(journal.get("areas", {})) != set(AREAS)):
         raise PublicationError("unsupported or incomplete publication receipt")
     if verify:
+        fast = not strict_verify()
+        fstat = journal.get("fasta_stat")
         for name, target in targets(layout, tool).items():
-            if not matches(target, journal["areas"][name]["new"]):
+            stamps = {"assembly.fa": fstat} if (name == "final" and fstat) else None
+            if not matches(target, journal["areas"][name]["new"], fast=fast, stamps=stamps):
                 raise PublicationError("published " + name + " changed or is incomplete")
     return journal
 

@@ -17,6 +17,11 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Iterable
 
+try:
+    from runtime_verification import FAST_STAT_MIN_BYTES, strict_verify
+except ModuleNotFoundError:
+    from ..runtime_verification import FAST_STAT_MIN_BYTES, strict_verify
+
 from .common import *
 from .stage_schema import *
 from .source_store import open_sources
@@ -341,6 +346,7 @@ def load_q_paths(
     q_rows: list[dict[str, str]],
     sources: dict[tuple[str, str], str],
     *, record_map: dict[str, str] | None = None,
+    verify_sequences: bool | None = None,
 ) -> tuple[list[str], dict[str, list[dict[str, object]]], dict[str, str]]:
     if record_map is None:
         record_map = dict(read_fasta(workspace_join(server_dir, f"grt/q/{q_version}.fa")))
@@ -351,6 +357,12 @@ def load_q_paths(
             grouped[row["chr"]].append(row)
     if set(grouped) != set(record_map):
         fail(f"q segment mapping does not cover every {q_version} record")
+    total_bp = sum(len(seq) for seq in record_map.values())
+    check_bases = (
+        bool(verify_sequences)
+        if verify_sequences is not None
+        else (strict_verify() or total_bp < FAST_STAT_MIN_BYTES)
+    )
     paths: dict[str, list[dict[str, object]]] = {}
     for chromosome in record_order:
         expected_start = 1
@@ -374,9 +386,25 @@ def load_q_paths(
                 "source_card_key": row["source_card_key"],
                 "evidence_ids": evidence_ids,
             }
-            expected = record_map[chromosome][start - 1 : end]
-            if sequence_from_segment(segment, sources) != expected:
-                fail(f"q segment {row['segment_id']} does not reconstruct {q_version}:{chromosome}")
+            if segment["segment_kind"] == "source":
+                key = (str(segment["dataset_name"]), str(segment["contig_name"]))
+                src_start = segment["source_start"]
+                src_end = segment["source_end"]
+                if (
+                    key not in sources
+                    or src_start is None
+                    or src_end is None
+                    or not (1 <= src_start <= src_end <= len(sources[key]))
+                    or (src_end - src_start + 1) != segment["length"]
+                    or segment["orientation"] not in {"+", "-"}
+                ):
+                    fail(f"q segment {row['segment_id']} exceeds or mismatches source {q_version}:{chromosome}")
+            elif segment["segment_kind"] != "gap":
+                fail(f"unsupported q segment kind for {row['segment_id']}")
+            if check_bases:
+                expected = record_map[chromosome][start - 1 : end]
+                if sequence_from_segment(segment, sources) != expected:
+                    fail(f"q segment {row['segment_id']} does not reconstruct {q_version}:{chromosome}")
             segments.append(segment)
             expected_start = end + 1
         if expected_start != len(record_map[chromosome]) + 1:

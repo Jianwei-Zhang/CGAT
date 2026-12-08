@@ -14,6 +14,13 @@ try:
     from refinement_publication import verify_baseline, write_table
     from refinement_commit import inventory, matches, layout_and_lock, sync_tree
     from post_lgz_degap import IndexedFasta, digest
+    from runtime_verification import (
+        FAST_STAT_MIN_BYTES,
+        load_stage_checkpoint_seal,
+        resolve_sealed_sha256,
+        strict_verify,
+        verify_sealed_file,
+    )
     from workspace_migration import durable_json, rename_synced, ensure_directory
 except ModuleNotFoundError:
     from .workspace_layout import WorkspaceLayout
@@ -21,6 +28,13 @@ except ModuleNotFoundError:
     from .refinement_publication import verify_baseline, write_table
     from .refinement_commit import inventory, matches, layout_and_lock, sync_tree
     from .post_lgz_degap import IndexedFasta, digest
+    from .runtime_verification import (
+        FAST_STAT_MIN_BYTES,
+        load_stage_checkpoint_seal,
+        resolve_sealed_sha256,
+        strict_verify,
+        verify_sealed_file,
+    )
     from .workspace_migration import durable_json, rename_synced, ensure_directory
 
 
@@ -53,12 +67,22 @@ def publish_baseline(root, lock):
         old = None
     if old and not target.exists():
         raise ValueError("committed LGZ baseline publication is missing; refusing to claim it complete")
-    if target.exists() and (not old or not matches(target, old["files"])):
+    if target.exists() and (
+        not old
+        or not matches(
+            target,
+            old["files"],
+            fast=not strict_verify(),
+            stamps={"assembly.fa": old.get("fasta_stat")} if old.get("fasta_stat") else None,
+        )
+    ):
         raise ValueError("refusing to overwrite an unowned or modified LGZ baseline")
     final_file = layout.path("metadata/grt_final_path.json")
     baseline = json.loads(final_file.read_text())
     fasta = layout.path(baseline["q4_relpath"])
-    binding = {"final_path_sha256": digest(final_file), "assembly_sha256": digest(fasta)}
+    finalize_seal = load_stage_checkpoint_seal(root, "finalize", hasher=digest)
+    fasta_sha = resolve_sealed_sha256(fasta, seal=finalize_seal, hasher=digest)
+    binding = {"final_path_sha256": digest(final_file), "assembly_sha256": fasta_sha}
     if old and old.get("binding") == binding:
         return old
     home = layout.path(".runtime/refinement/lgz_baselines/" + uuid.uuid4().hex)
@@ -70,6 +94,7 @@ def publish_baseline(root, lock):
         gaps = verify_baseline(baseline, catalog, indexed)
         prepared = home / "final"
         prepared.mkdir()
+        before_st = fasta.stat()
         shutil.copyfile(fasta, prepared / "assembly.fa")
         shutil.copyfile(final_file, prepared / "final_path.json")
         write_table(prepared / "sources.tsv", ["dataset", "contig", "length", "fasta_path", "path_scope", "origin", "fasta_sha256"], catalog.manifest_rows(baseline))
@@ -77,13 +102,23 @@ def publish_baseline(root, lock):
         durable_json(prepared / "provenance.json", {"schema": "cgat.lgz-baseline", "schema_version": 1,
                      "tool": "lgz", "status": "lgz_only_baseline", "refinement_applied": False, "binding": binding})
         catalog.verify_unchanged()
-        if digest(fasta) != binding["assembly_sha256"] or digest(final_file) != binding["final_path_sha256"]:
-            raise ValueError("LGZ baseline changed during final staging")
+        after_st = fasta.stat()
+        if strict_verify() or after_st.st_size < FAST_STAT_MIN_BYTES:
+            if digest(fasta) != binding["assembly_sha256"] or digest(final_file) != binding["final_path_sha256"]:
+                raise ValueError("LGZ baseline changed during final staging")
+        else:
+            if (
+                (after_st.st_size, after_st.st_mtime_ns) != (before_st.st_size, before_st.st_mtime_ns)
+                or (prepared / "assembly.fa").stat().st_size != after_st.st_size
+                or digest(final_file) != binding["final_path_sha256"]
+            ):
+                raise ValueError("LGZ baseline changed during final staging")
     sync_tree(prepared)
     st=(prepared/"assembly.fa").stat()
+    precomputed = {"assembly.fa": binding["assembly_sha256"]} if (not strict_verify() and st.st_size >= FAST_STAT_MIN_BYTES) else None
     record = {"fasta_stat":[st.st_size,st.st_mtime_ns], "schema": "cgat.lgz-baseline-publication", "state": "publishing", "binding": binding,
               "server_final_directory": str(layout.path("05_final")),
-              "files": inventory(prepared), "prepared": prepared.relative_to(root).as_posix(),
+              "files": inventory(prepared, precomputed=precomputed), "prepared": prepared.relative_to(root).as_posix(),
               "backup": (home / "previous").relative_to(root).as_posix(), "previous": old}
     ensure_directory(target.parent)
     durable_json(pointer, record)
@@ -102,10 +137,25 @@ def validate_baseline(root):
         if pointer.is_symlink():
             return False
         receipt = json.loads(pointer.read_text())
+        if receipt.get("schema") != "cgat.lgz-baseline-publication" or receipt.get("state") != "committed":
+            return False
         baseline_file = layout.path("metadata/grt_final_path.json")
         baseline = json.loads(baseline_file.read_text())
-        return (receipt.get("schema") == "cgat.lgz-baseline-publication" and receipt.get("state") == "committed"
-                and receipt["binding"] == {"final_path_sha256": digest(baseline_file), "assembly_sha256": digest(layout.path(baseline["q4_relpath"]))}
-                and matches(layout.path("05_final/00_lgz"), receipt["files"]))
+        if receipt["binding"].get("final_path_sha256") != digest(baseline_file):
+            return False
+        q4_path = layout.path(baseline["q4_relpath"])
+        expected_assembly_sha = receipt["binding"].get("assembly_sha256")
+        if strict_verify():
+            if digest(q4_path) != expected_assembly_sha:
+                return False
+            return matches(layout.path("05_final/00_lgz"), receipt["files"])
+        finalize_seal = load_stage_checkpoint_seal(layout.root, "finalize", hasher=digest)
+        q4_stamp = finalize_seal["output_stamps"].get(q4_path.resolve()) if finalize_seal is not None else None
+        if not verify_sealed_file(
+            q4_path, expected_assembly_sha, stamp=q4_stamp, check_header=True, hasher=digest
+        ):
+            return False
+        stamps = {"assembly.fa": receipt.get("fasta_stat")} if receipt.get("fasta_stat") else None
+        return matches(layout.path("05_final/00_lgz"), receipt["files"], fast=True, stamps=stamps)
     except (OSError, ValueError, KeyError, TypeError):
         return False

@@ -6,6 +6,7 @@ from refinement_tools import TOOLS as GAP
 from telomere_config import TOOLS, HOME
 from refinement_config import json_file
 from run_orchestration import sha256_file
+from runtime_verification import verify_sealed_file
 
 
 def valid_key(key):
@@ -57,10 +58,13 @@ def catalog_rows(layout):
                 )
                 if tx != parent["parent_tx"]:
                     v[3] = "historical_parent_changed"
+            direct_path = layout.path("05_final/" + v[5])
             if (
-                layout.path("05_final/" + v[5]).is_symlink()
+                direct_path.is_symlink()
                 or v[5] != layout.result_prefix + "." + k + ".fa"
-                or sha256_file(layout.path("05_final/" + v[5])) != v[6]
+                or not verify_sealed_file(
+                    direct_path, v[6], check_header=True, allow_symlink=False, hasher=sha256_file
+                )
             ):
                 raise ValueError("changed direct telomere FASTA")
         rows.append(v)

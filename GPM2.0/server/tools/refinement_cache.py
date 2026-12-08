@@ -19,6 +19,12 @@ try:
     from refinement_degap import ADAPTER_FILES as DEGAP_FILES
     from refinement_presets import effective as effective_degap
     from refinement_native import ADAPTER_FILES as NATIVE_FILES
+    from runtime_verification import (
+        fast_digest,
+        load_donor_freeze_seal,
+        load_stage_checkpoint_seal,
+        verify_sealed_file,
+    )
 except ModuleNotFoundError:
     from .workspace_layout import automatic_dir, TOOL_DIRECTORIES, WorkspaceLayout, workspace_join
     from .post_lgz_degap import digest
@@ -27,6 +33,21 @@ except ModuleNotFoundError:
     from .refinement_degap import ADAPTER_FILES as DEGAP_FILES
     from .refinement_presets import effective as effective_degap
     from .refinement_native import ADAPTER_FILES as NATIVE_FILES
+    from .runtime_verification import (
+        fast_digest,
+        load_donor_freeze_seal,
+        load_stage_checkpoint_seal,
+        verify_sealed_file,
+    )
+
+# Pre-Phase-3 hashes for adapter files whose scientific decisions did not change
+# (e.g. fast stat-seal reuse in refinement_read_subtraction.py), preserving
+# refinement cache hits on already-completed live workspaces.
+_COMPAT_ADAPTER_SHAS = {
+    "refinement_read_subtraction.py": frozenset({
+        "5b84e851073f9130b54517ddab31a5317946af7227b0e62bab591326065b948d",
+    }),
+}
 
 
 def checked_artifact(root, relative, expected):
@@ -35,7 +56,7 @@ def checked_artifact(root, relative, expected):
     path = root / relative
     if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
         return False
-    return digest(path) == expected
+    return verify_sealed_file(path, expected)
 
 
 def validate_candidate(root, tool, groups, directory, runtime, lock):
@@ -72,12 +93,26 @@ def validate_candidate(root, tool, groups, directory, runtime, lock):
         if set(recipe.get("adapter_sources", {})) != set(names):
             return None
         for name in names:
-            if digest(Path(__file__).parent / name) != recipe["adapter_sources"][name]:
+            recorded = recipe["adapter_sources"][name]
+            current = digest(Path(__file__).parent / name)
+            if current != recorded and recorded not in _COMPAT_ADAPTER_SHAS.get(name, ()):
                 return None
         baseline_path = workspace_join(root, "metadata/grt_final_path.json")
         baseline = json.loads(baseline_path.read_text())
+        q4_path = workspace_join(root, baseline["q4_relpath"])
+        q4_stamp = None
+        fin_seal = load_stage_checkpoint_seal(root, "finalize")
+        if fin_seal is not None:
+            q4_stamp = fin_seal.get("output_stamps", {}).get(baseline["q4_relpath"])
+        if q4_stamp is None:
+            try:
+                base_rec = json.loads((root / ".runtime/refinement/lgz_baseline.json").read_text())
+                if base_rec.get("fasta_sha256") == recipe.get("baseline_sha256"):
+                    q4_stamp = base_rec.get("fasta_stat")
+            except (OSError, ValueError):
+                pass
         if (digest(baseline_path) != recipe.get("baseline_final_path_sha256")
-                or digest(workspace_join(root, baseline["q4_relpath"])) != recipe.get("baseline_sha256")):
+                or not verify_sealed_file(q4_path, recipe.get("baseline_sha256"), stamp=q4_stamp)):
             return None
         if baseline.get("backbone_mode") == "user_supplied":
             from backbone_refinement import binding
@@ -91,8 +126,14 @@ def validate_candidate(root, tool, groups, directory, runtime, lock):
             if row.get("not_consumed"):
                 if execution.get("native_executed") is not False or not Path(row["path"]).is_file():
                     return None
-            elif digest(Path(row["path"])) != row.get("sha256"):
-                return None
+            else:
+                expected_read = row.get("sha256")
+                read_path = Path(row["path"])
+                if isinstance(expected_read, str) and expected_read.startswith("stat:"):
+                    if fast_digest(read_path) != expected_read:
+                        return None
+                elif not verify_sealed_file(read_path, expected_read):
+                    return None
         required = {"assembly.fa", "final_path.json", "sources.tsv", "remaining_gaps.tsv"}
         if set(provenance.get("artifacts", {})) != required:
             return None
@@ -107,14 +148,21 @@ def validate_candidate(root, tool, groups, directory, runtime, lock):
         if not recipe.get("baseline_source_files"):
             return None
         sources += recipe["baseline_source_files"]
+        donor_stamps = {}
+        donor_seal = load_donor_freeze_seal(root)
+        if donor_seal is not None:
+            donor_stamps.update(donor_seal.get("input_stamps") or {})
+            donor_stamps.update(donor_seal.get("output_stamps") or {})
         for source in sources:
             if source["path_scope"] == "workspace":
                 path = workspace_join(root, source["fasta_path"])
+                stamp = donor_stamps.get(source["fasta_path"])
             elif source["path_scope"] == "external" and Path(source["fasta_path"]).is_absolute():
                 path = Path(source["fasta_path"])
+                stamp = None
             else:
                 return None
-            if digest(path) != source["fasta_sha256"]:
+            if not verify_sealed_file(path, source["fasta_sha256"], stamp=stamp):
                 return None
         final = json.loads((directory / "final_path.json").read_text())
         if (final.get("schema") != "cgat.refined-final-path" or final.get("schema_version") != 1 or final.get("tool") != tool

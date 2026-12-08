@@ -40,9 +40,21 @@ from .stage_alignment import *
 from .stage_replay import *
 
 try:
-    from runtime_verification import trust_upstream
+    from runtime_verification import (
+        read_stage_stamps,
+        stat_stamp_matches,
+        trust_upstream,
+        verify_sealed_file,
+        write_stage_stamps,
+    )
 except ModuleNotFoundError:
-    from ..runtime_verification import trust_upstream
+    from ..runtime_verification import (
+        read_stage_stamps,
+        stat_stamp_matches,
+        trust_upstream,
+        verify_sealed_file,
+        write_stage_stamps,
+    )
 
 
 def fasta_bytes(records: Iterable[tuple[str, str]]) -> bytes:
@@ -70,9 +82,19 @@ def checkpoint_result(
         output_hashes = checkpoint.get("output_hashes")
         if not isinstance(output_hashes, dict) or not output_hashes:
             return None
+        output_stamps = checkpoint.get("output_stamps") or read_stage_stamps(
+            server_dir, stage, checkpoint_path, hasher=sha256_file
+        )
         for relpath, expected_hash in output_hashes.items():
             path = workspace_join(server_dir, relpath)
-            if not path.is_file() or (not trust_upstream() and sha256_file(path) != expected_hash):
+            stamp = output_stamps.get(relpath)
+            if not path.is_file():
+                return None
+            if trust_upstream():
+                if stamp is not None and not stat_stamp_matches(path, stamp):
+                    if sha256_file(path) != expected_hash:
+                        return None
+            elif not verify_sealed_file(path, expected_hash, stamp=stamp, check_header=True, hasher=sha256_file):
                 return None
         result_path = workspace_join(server_dir, str(checkpoint["result_relpath"]))
         result = json.loads(result_path.read_text(encoding="utf-8"))
@@ -114,9 +136,20 @@ def completed_stage_result(server_dir: Path, stage: str, *, consumed_outputs=Non
             for rel in (logical_result, *consumed_outputs):
                 physical = workspace_join(server_dir, rel).relative_to(server_dir).as_posix()
                 required.append((rel, output_hashes.get(rel, output_hashes.get(physical))))
+        output_stamps = checkpoint.get("output_stamps") or read_stage_stamps(
+            server_dir, stage, checkpoint_path, hasher=sha256_file
+        )
         for relpath, expected_hash in required:
             path = workspace_join(server_dir, str(relpath))
-            if not expected_hash or not path.is_file() or (not trust_upstream() and sha256_file(path) != expected_hash):
+            physical = path.relative_to(server_dir).as_posix() if path.is_relative_to(server_dir) else str(relpath)
+            stamp = output_stamps.get(str(relpath), output_stamps.get(physical))
+            if not expected_hash or not path.is_file():
+                fail(f"{stage} checkpoint output is missing or changed: {relpath}")
+            if trust_upstream():
+                if stamp is not None and not stat_stamp_matches(path, stamp):
+                    if sha256_file(path) != expected_hash:
+                        fail(f"{stage} checkpoint output is missing or changed: {relpath}")
+            elif not verify_sealed_file(path, expected_hash, stamp=stamp, check_header=True, hasher=sha256_file):
                 fail(f"{stage} checkpoint output is missing or changed: {relpath}")
         result = json.loads(result_path.read_text(encoding="utf-8"))
         if not isinstance(result, dict):
@@ -142,6 +175,7 @@ def invalidate_step12_from(server_dir: Path, stage: str) -> None:
     start = order.index(stage)
     for invalid_stage in order[start:]:
         (workspace_join(server_dir, f"grt/checkpoints/{invalid_stage}.json")).unlink(missing_ok=True)
+        (workspace_join(server_dir, f"grt/checkpoints/{invalid_stage}.stamps.json")).unlink(missing_ok=True)
         (workspace_join(server_dir, f"grt/q/{outputs[invalid_stage]}.fa")).unlink(missing_ok=True)
         artifact = workspace_join(server_dir, f"grt/evidence/{invalid_stage}")
         if artifact.is_dir():
@@ -152,6 +186,7 @@ def invalidate_step12_from(server_dir: Path, stage: str) -> None:
 def invalidate_step3(server_dir: Path) -> None:
     for stage in ("step3", "finalize"):
         (workspace_join(server_dir, f"grt/checkpoints/{stage}.json")).unlink(missing_ok=True)
+        (workspace_join(server_dir, f"grt/checkpoints/{stage}.stamps.json")).unlink(missing_ok=True)
     (workspace_join(server_dir, "grt/q/q3.fa")).unlink(missing_ok=True)
     (workspace_join(server_dir, "metadata/grt_final_path.json")).unlink(missing_ok=True)
     artifact = workspace_join(server_dir, "grt/evidence/step3")
@@ -165,9 +200,17 @@ def write_checkpoint(
     fingerprint_payload: dict[str, object],
     result_relpath: str,
     output_relpaths: list[str],
+    *,
+    precomputed_hashes: dict[str, str] | None = None,
 ) -> Path:
     checkpoint_path = workspace_join(server_dir, f"grt/checkpoints/{stage}.json")
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    known = precomputed_hashes or {}
+    output_hashes: dict[str, str] = {}
+    sorted_relpaths = sorted(output_relpaths)
+    for relpath in sorted_relpaths:
+        path = workspace_join(server_dir, relpath)
+        output_hashes[relpath] = known[relpath] if relpath in known else sha256_file(path)
     checkpoint = {
         "workflow": WORKFLOW,
         "engine_version": ENGINE_VERSION,
@@ -176,9 +219,7 @@ def write_checkpoint(
         "input_fingerprint": fingerprint,
         "fingerprint_payload": fingerprint_payload,
         "result_relpath": result_relpath,
-        "output_hashes": {
-            relpath: sha256_file(workspace_join(server_dir, relpath)) for relpath in sorted(output_relpaths)
-        },
+        "output_hashes": output_hashes,
     }
     temporary = checkpoint_path.with_name(f".{checkpoint_path.name}.tmp.{os.getpid()}")
     temporary.write_text(
@@ -187,6 +228,7 @@ def write_checkpoint(
         newline="",
     )
     os.replace(temporary, checkpoint_path)
+    write_stage_stamps(server_dir, stage, checkpoint_path, sorted_relpaths, hasher=sha256_file)
     return checkpoint_path
 
 def run_minimap(
@@ -261,13 +303,19 @@ def plan_chromosome_alignment(server_dir, stage, chromosome, q_input_sha256, q_c
         try:
             checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
             output_hashes = checkpoint.get("output_hashes", {})
+            output_stamps = checkpoint.get("output_stamps") or {}
             if (
                 checkpoint.get("input_fingerprint") == fingerprint
                 and checkpoint.get("status") == "success"
                 and output_hashes
                 and all(
-                    (cache_dir / name).is_file()
-                    and sha256_file(cache_dir / name) == expected_hash
+                    verify_sealed_file(
+                        cache_dir / name,
+                        expected_hash,
+                        stamp=output_stamps.get(name),
+                        check_header=True,
+                        hasher=sha256_file,
+                    )
                     for name, expected_hash in output_hashes.items()
                 )
             ):

@@ -81,9 +81,34 @@ def read_donor_fragments(
     return rows
 
 try:
-    from runtime_verification import trust_upstream
+    from runtime_verification import (
+        FAST_STAT_MIN_BYTES,
+        stat_stamp_matches,
+        strict_verify,
+        trust_upstream,
+        verify_sealed_file,
+    )
 except ModuleNotFoundError:
-    from ..runtime_verification import trust_upstream
+    from ..runtime_verification import (
+        FAST_STAT_MIN_BYTES,
+        stat_stamp_matches,
+        strict_verify,
+        trust_upstream,
+        verify_sealed_file,
+    )
+
+
+def _donor_checkpoint_stamps(server_dir: Path) -> tuple[dict, dict]:
+    cp_path = workspace_join(server_dir, "grt/checkpoints/donor_freeze.json")
+    if not cp_path.is_file():
+        return {}, {}
+    try:
+        cp = json.loads(cp_path.read_bytes())
+    except (OSError, ValueError):
+        return {}, {}
+    if not isinstance(cp, dict):
+        return {}, {}
+    return cp.get("input_stamps") or {}, cp.get("output_stamps") or {}
 
 
 def verify_donor_freeze(
@@ -111,8 +136,21 @@ def verify_donor_freeze(
         fail("recipe ordinary donor_set_id does not resolve exactly once")
     donor_set = ordinary[0]
     donor_path = workspace_join(server_dir, donor_set["fasta_relpath"])
-    if not donor_path.is_file() or (not trust_upstream() and sha256_file(donor_path) != donor_set["fasta_sha256"]):
+    _, output_stamps = _donor_checkpoint_stamps(server_dir)
+    donor_stamp = output_stamps.get(donor_set["fasta_relpath"])
+    if not donor_path.is_file():
         fail("frozen ordinary donor FASTA checksum mismatch")
+    if not trust_upstream() and not verify_sealed_file(
+        donor_path,
+        donor_set["fasta_sha256"],
+        stamp=donor_stamp,
+        check_header=True,
+        hasher=sha256_file,
+    ):
+        fail("frozen ordinary donor FASTA checksum mismatch")
+    if trust_upstream() and donor_stamp is not None and not stat_stamp_matches(donor_path, donor_stamp):
+        if sha256_file(donor_path) != donor_set["fasta_sha256"]:
+            fail("frozen ordinary donor FASTA checksum mismatch")
     member_rows = [
         row
         for row in read_tsv(
@@ -146,8 +184,9 @@ def verify_donor_freeze(
     ])
     if manifest_rows != member_rows:
         fail("frozen ordinary donor manifest differs from member registry")
-    if verify_fragments and not trust_upstream():
-        files = [("D0", donor_path, None)] if donor_path.stat().st_size else []
+    donor_size = donor_path.stat().st_size
+    if verify_fragments and (strict_verify() or (not trust_upstream() and donor_size < FAST_STAT_MIN_BYTES)):
+        files = [("D0", donor_path, None)] if donor_size else []
         with IndexedSourceCatalog(files) as frozen:
             read_donor_fragments(server_dir, donor_set, member_rows, {name: frozen[ds, name] for ds, name in frozen})
     return donor_set, member_rows, published_stage_row(server_dir, "donor_freeze", recipe["donor_set_id"])
@@ -190,7 +229,26 @@ def published_repair_freeze(root, stage_row, recipe, q0_rows, sources, threads, 
     frozen = json.loads(payload)
     if frozen["schema"] not in FREEZE_SCHEMAS or frozen["selection"] != SELECTION:
         fail("unsupported LGZ repair donor freeze")
+    input_stamps = checkpoint.get("input_stamps") or {}
+    output_stamps = checkpoint.get("output_stamps") or {}
+    resolved_in_stamps = {
+        workspace_join(root, rel).resolve(): stamp
+        for rel, stamp in input_stamps.items()
+        if isinstance(rel, str)
+    }
     if trust_upstream():
+        resolved_in_hashes = {
+            workspace_join(root, r["path"]).resolve(): r["sha256"]
+            for r in (checkpoint.get("fingerprint_payload") or {}).get("inputs", ())
+            if isinstance(r, dict) and isinstance(r.get("path"), str) and isinstance(r.get("sha256"), str)
+        }
+        for rel in frozen["source_fastas"].values():
+            p = workspace_join(root, rel)
+            stamp = resolved_in_stamps.get(p.resolve())
+            if stamp is not None and not stat_stamp_matches(p, stamp):
+                expected_sha = resolved_in_hashes.get(p.resolve())
+                if expected_sha is None or sha256_file(p) != expected_sha:
+                    fail(f"LGZ repair frozen source changed: {rel}")
         for row in frozen["sources"]:
             key = row["source"]["dataset"], row["source"]["contig"]
             if key not in sources or len(sources[key]) != row["length"]:
@@ -203,7 +261,14 @@ def published_repair_freeze(root, stage_row, recipe, q0_rows, sources, threads, 
     stage_inputs = ("metadata/grt_telomere_rules.tsv",) if telomere else ("metadata/grt_donor_fragments.tsv", "grt/q/q0.fa")
     for name in (SELECTION, "metadata/grt_recipe.tsv", "metadata/grt_donor_sets.tsv",
                  "metadata/grt_donor_members.tsv", *stage_inputs):
-        if sha256_file(workspace_join(root, name)) != frozen["artifacts"][name]:
+        target = workspace_join(root, name)
+        if not verify_sealed_file(
+            target,
+            frozen["artifacts"][name],
+            stamp=output_stamps.get(name),
+            check_header=True,
+            hasher=sha256_file,
+        ):
             fail(f"LGZ repair frozen input changed: {name}")
     evidence = [r for r in read_tsv(workspace_join(root, "metadata/grt_evidence_registry.tsv"), EVIDENCE_FIELDS)
                 if r["stage"] == "q0_construction"]
@@ -217,7 +282,32 @@ def published_repair_freeze(root, stage_row, recipe, q0_rows, sources, threads, 
             or {(r["source"]["dataset"], r["source"]["contig"]) for r in frozen["sources"]}
                 != {key for key in sources if key[0] in domains}):
         fail("LGZ repair original source inventory differs from frozen recipe")
-    _verify_repair_sources(sources, frozen["sources"], threads)
+    if strict_verify():
+        _verify_repair_sources(sources, frozen["sources"], threads)
+    else:
+        small_datasets = set()
+        resolved_in_hashes = {
+            workspace_join(root, r["path"]).resolve(): r["sha256"]
+            for r in (checkpoint.get("fingerprint_payload") or {}).get("inputs", ())
+            if isinstance(r, dict) and isinstance(r.get("path"), str) and isinstance(r.get("sha256"), str)
+        }
+        for ds, path in frozen_paths.items():
+            stamp = resolved_in_stamps.get(path.resolve())
+            if stamp is not None and not stat_stamp_matches(path, stamp):
+                expected_sha = resolved_in_hashes.get(path.resolve())
+                if expected_sha is None or sha256_file(path) != expected_sha:
+                    fail(f"LGZ repair original source changed: {ds}")
+            if not path.is_file() or path.stat().st_size < FAST_STAT_MIN_BYTES:
+                small_datasets.add(ds)
+        for row in frozen["sources"]:
+            key = row["source"]["dataset"], row["source"]["contig"]
+            if key not in sources or len(sources[key]) != row["length"]:
+                fail(f"LGZ repair original source differs from frozen sequence: {key}")
+            if isinstance(sources, IndexedSourceCatalog):
+                sources[key].record.check()
+        if small_datasets:
+            small_rows = [r for r in frozen["sources"] if r["source"]["dataset"] in small_datasets]
+            _verify_repair_sources(sources, small_rows, threads)
     return frozen
 
 

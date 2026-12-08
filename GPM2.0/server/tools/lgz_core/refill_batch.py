@@ -55,20 +55,47 @@ def cache_lock(path: Path):
 
 def valid_cache(directory: Path, key: str, names: tuple[str, ...]) -> bool:
     try:
+        from runtime_verification import fast_digest, strict_verify, verify_sealed_file
+    except ModuleNotFoundError:
+        from ..runtime_verification import fast_digest, strict_verify, verify_sealed_file
+    try:
         marker = json.loads((directory / "cache.json").read_text())
         hashes = marker.get("output_hashes", {})
-        return (marker.get("status") == "success"
-                and marker.get("input_fingerprint") == key
-                and all(name in hashes and (directory / name).is_file()
-                        and sha256_file(directory / name) == hashes[name] for name in names))
+        stamps = marker.get("output_stamps") or {}
+        if marker.get("status") != "success" or marker.get("input_fingerprint") != key:
+            return False
+        for name in names:
+            if name not in hashes:
+                return False
+            path = directory / name
+            if not path.is_file():
+                return False
+            expected = hashes[name]
+            stamp = stamps.get(name)
+            if not strict_verify() and stamp is None and fast_digest(path) == expected:
+                continue
+            if not verify_sealed_file(path, expected, stamp=stamp, check_header=True, hasher=sha256_file):
+                return False
+        return True
     except (OSError, ValueError, TypeError):
         return False
 
 
 def publish(directory: Path, destination: Path, payload: dict, names: tuple[str, ...]):
+    try:
+        from runtime_verification import fast_digest, file_stat_stamp
+    except ModuleNotFoundError:
+        from ..runtime_verification import fast_digest, file_stat_stamp
+    output_hashes = {}
+    output_stamps = {}
+    for name in names:
+        path = directory / name
+        output_hashes[name] = fast_digest(path) if name == "target.mmi" else sha256_file(path)
+        output_stamps[name] = file_stat_stamp(path)
     marker = {"status": "success", "input_fingerprint": json_hash(payload),
               "fingerprint_payload": payload,
-              "output_hashes": {name: sha256_file(directory / name) for name in names}}
+              "output_hashes": output_hashes,
+              "output_stamps": output_stamps}
     (directory / "cache.json").write_text(json.dumps(marker, indent=2, sort_keys=True) + "\n")
     if destination.exists():
         shutil.rmtree(destination)
@@ -123,7 +150,19 @@ class RefillBatchAlignment:
                 try:
                     (temporary / "flanks.fa").write_bytes(query_payload)
                     target = workspace_join(self.server_dir, self.donor_set["fasta_relpath"])
-                    if sha256_file(target) != self.donor_set["fasta_sha256"]:
+                    try:
+                        from runtime_verification import load_donor_freeze_seal, verify_sealed_file
+                    except ModuleNotFoundError:
+                        from ..runtime_verification import load_donor_freeze_seal, verify_sealed_file
+                    seal = load_donor_freeze_seal(self.server_dir, hasher=sha256_file)
+                    target_stamp = seal["output_stamps"].get(target.resolve()) if seal is not None else None
+                    if not verify_sealed_file(
+                        target,
+                        self.donor_set["fasta_sha256"],
+                        stamp=target_stamp,
+                        check_header=True,
+                        hasher=sha256_file,
+                    ):
                         fail("refill target FASTA changed since donor validation")
                     index_payload = {"schema_version": 1,
                                      "target_sha256": payload["target_sha256"], "tool": tool,

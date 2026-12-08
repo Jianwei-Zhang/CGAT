@@ -1273,8 +1273,20 @@ def guideless_inputs(root, freeze_cp):
     return inputs, matrix
 
 
-def bound_file(path, inventory):
-    if path not in inventory or sha256_file(path) != inventory[path]:
+_COMPAT_BATCH_RUNNER_SHAS = frozenset({
+    "915a56b2e307a2ed6c9bb1c2ac116b9dcaa7f15823ae3f79e746242581e7bc71",
+})
+
+
+def bound_file(path, inventory, *, stamps=None):
+    try:
+        from runtime_verification import verify_sealed_file
+    except ModuleNotFoundError:
+        from ..runtime_verification import verify_sealed_file
+    stamp = stamps.get(path.resolve()) if stamps else None
+    if path not in inventory or not verify_sealed_file(
+        path, inventory[path], stamp=stamp, check_header=True, hasher=sha256_file
+    ):
         fail(f"missing or changed repair evidence: {path.name}")
     return path
 
@@ -1341,9 +1353,8 @@ def matrix_pairs(root, matrix, wanted):
                 # This pinned batch runner uses -X (keep all chains) and restores
                 # both axes. An unknown or primary-only producer needs the bounded search.
                 runner = Path(__file__).resolve().parents[1] / "self_alignment_batches.py"
-                if batch.get("version") == 1 and batch.get("identities", {}).get("batch_runner") == sha256_file(
-                    runner
-                ):
+                allowed_runners = {sha256_file(runner), *_COMPAT_BATCH_RUNNER_SHAS}
+                if batch.get("version") == 1 and batch.get("identities", {}).get("batch_runner") in allowed_runners:
                     trusted = dict(
                         kind="bound_self",
                         manifest_sha256=matrix[manifest],

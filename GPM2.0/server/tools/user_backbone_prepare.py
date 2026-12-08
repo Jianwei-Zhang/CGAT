@@ -19,7 +19,9 @@ from lgz_core.common import (
     sha256_bytes,
     stable_id,
     write_fasta,
+    write_fasta_and_sha256,
 )
+from runtime_verification import file_stat_stamp, verify_sealed_file
 from lgz_core.donor_assignment_policy import (
     AssignmentPolicy,
     locality_pins,
@@ -119,11 +121,13 @@ def prepare(root):
         return rel
 
     assembly_seal = json.loads(path(".runtime/backbone/assemblies.json").read_bytes())
+    known_hashes: dict[str, str] = {}
     for name, digest in assembly_seal.items():
-        if sha256_file(path(name)) != digest:
+        if not verify_sealed_file(path(name), digest, check_header=True, hasher=sha256_file):
             raise ValueError(
                 "Prepared assembly or index changed before Q0 freeze: " + name
             )
+        known_hashes[name] = digest
     datasets = read_tsv(path("metadata/datasets.tsv"))
     if [r["dataset_name"] for r in datasets] != [PRIMARY, *cfg["donor_datasets"]]:
         raise ValueError("Backbone dataset inventory mismatch")
@@ -138,8 +142,8 @@ def prepare(root):
     rows = expected_rows(cfg["records"], seqs, assignment_map(root))
     targets = [(name, seqs[PRIMARY, name]) for name in cfg["target_order"]]
     q0 = "grt/q/q0.fa"
-    write_fasta(path(q0), targets)
-    qsha = sha256_file(path(q0))
+    qsha = write_fasta_and_sha256(path(q0), targets)
+    known_hashes[q0] = qsha
     artifacts = [
         q0,
         ENTRY,
@@ -255,13 +259,14 @@ def prepare(root):
             )
         fa = "grt/donors/" + sid + ".fa"
         mf = "grt/donors/" + sid + ".manifest.tsv"
-        write_fasta(
+        fa_sha = write_fasta_and_sha256(
             path(fa),
             [
                 (r["fasta_record_name"], seqs[r["dataset_name"], r["contig_name"]])
                 for r in part
             ],
         )
+        known_hashes[fa] = fa_sha
         members.extend(part)
         atomic_write_tsv(
             path(mf), table_specs["metadata/grt_donor_members.tsv"]["header"], part
@@ -272,7 +277,7 @@ def prepare(root):
                 donor_kind=kind,
                 manifest_relpath=mf,
                 fasta_relpath=fa,
-                fasta_sha256=sha256_file(path(fa)),
+                fasta_sha256=fa_sha,
                 member_count=len(part),
             )
         )
@@ -298,7 +303,7 @@ def prepare(root):
     )
     artifacts.append(table("recipe", [recipe]))
     table("q_segments", rows)
-    query_sha = sha256_file(path(datasets[0]["fasta_relpath"]))
+    query_sha = known_hashes.get(datasets[0]["fasta_relpath"]) or sha256_file(path(datasets[0]["fasta_relpath"]))
     selection_sha = sha256_file(path(SELECT))
     evidence = []
     for r in rows:
@@ -347,7 +352,12 @@ def prepare(root):
             "backbone_input.py",
         )
     }
-    freeze_artifacts = {name: sha256_file(path(name)) for name in sorted(set(artifacts))}
+    sorted_artifacts = sorted(set(artifacts))
+    freeze_artifacts = {
+        name: known_hashes[name] if name in known_hashes else sha256_file(path(name))
+        for name in sorted_artifacts
+    }
+    output_stamps = {name: file_stat_stamp(path(name)) for name in sorted_artifacts}
     freeze = dict(
         producer_sha256=generators,
         schema="lgz_q0_user_freeze_v1",
@@ -360,6 +370,7 @@ def prepare(root):
         recipe_id=recipe["recipe_id"],
         freeze_sha256=stable_id("freeze", freeze, 64),
         q0_sha256=qsha,
+        output_stamps=output_stamps,
     )
     if cfg["entry_mode"] == "B" and cfg["donor_datasets"]:
         options_path = path("metadata/prepare_options.tsv")
@@ -374,8 +385,9 @@ def prepare(root):
         axes = sorted(cfg["target_order"])
         policy = AssignmentPolicy(snapshot(assignments, lengths, axes))
         input_identity = []
+        input_stamps = {}
         seen_inputs = set()
-        for rel in sorted(set(artifacts)):
+        for rel in sorted_artifacts:
             file_path = path(rel)
             if not file_path.is_file():
                 continue
@@ -384,6 +396,8 @@ def prepare(root):
                 continue
             seen_inputs.add(label)
             input_identity.append({"path": label, "sha256": freeze_artifacts[rel]})
+            input_stamps[label] = output_stamps[rel]
+        donor_freeze_cp["input_stamps"] = input_stamps
         donor_freeze_cp["fingerprint_payload"] = {
             "assignment_policy": prepare_binding(policy, axes, pins),
             **({"locality_policy": pins} if pins else {}),

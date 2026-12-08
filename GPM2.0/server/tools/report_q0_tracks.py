@@ -10,6 +10,7 @@ import json
 
 from report_inventory import SHA, physical
 from run_orchestration import file_signature, sha256_file
+from runtime_verification import load_donor_freeze_seal, verify_sealed_file
 from lgz_core.q0_publication import SELECTION, SELECTION_SCHEMA
 
 
@@ -217,6 +218,8 @@ def project_backbone(layout, envelope, refs, sizes=None):
     }
     paf_paths = {}
     paf_signatures = {}
+    freeze_seal = load_donor_freeze_seal(layout.root, hasher=sha256_file)
+    in_stamps = freeze_seal["input_stamps"] if freeze_seal is not None else {}
     for ds in sorted(used_datasets):
         entry = evidence.get(ds)
         rel = entry.get("artifact") if isinstance(entry, dict) else None
@@ -230,7 +233,13 @@ def project_backbone(layout, envelope, refs, sizes=None):
         if expected_hash is not None:
             if not SHA.fullmatch(expected_hash):
                 raise ValueError("invalid q0 alignment hash")
-            if sha256_file(paf) != expected_hash:
+            if not verify_sealed_file(
+                paf,
+                expected_hash,
+                stamp=in_stamps.get(paf.resolve()),
+                check_header=True,
+                hasher=sha256_file,
+            ):
                 raise ValueError("q0 alignment artifact no longer belongs to this report")
         paf_paths[ds] = paf
         paf_signatures[ds] = before

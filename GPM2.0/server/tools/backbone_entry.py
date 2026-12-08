@@ -9,6 +9,7 @@ from pathlib import Path
 from backbone_gap_policy import POLICY
 from backbone_input import scan
 from run_orchestration import atomic_write_json, fingerprint, sha256_file
+from runtime_verification import file_stat_stamp, verify_sealed_file
 from workspace_layout import workspace_join
 
 PRIMARY = "cgat_backbone"
@@ -109,11 +110,13 @@ def materialize(root, source, reference, label, donors):
             f.replace(home / f.name)
         atomic_write_json(workspace_join(root, ENTRY), public)
         hashes = {p.name: sha256_file(p) for p in home.iterdir() if p.is_file()}
+        file_stats = {p.name: file_stat_stamp(p) for p in home.iterdir() if p.is_file()}
         atomic_write_json(
             home / "input.json",
             dict(
                 external_input_sha256=sha256_file(reference) if reference else None,
                 files=hashes,
+                file_stats=file_stats,
                 entry_sha256=sha256_file(workspace_join(root, ENTRY)),
             ),
         )
@@ -165,8 +168,12 @@ def verify(root):
         return
     home = workspace_join(root, PRIVATE)
     saved = json.loads((home / "input.json").read_bytes())
+    stats = saved.get("file_stats") or {}
     if sha256_file(workspace_join(root, ENTRY)) != saved["entry_sha256"] or any(
-        Path(name).name != name or sha256_file(home / name) != digest
+        Path(name).name != name
+        or not verify_sealed_file(
+            home / name, digest, stamp=stats.get(name), check_header=True, hasher=sha256_file
+        )
         for name, digest in saved["files"].items()
     ):
         raise ValueError("Frozen backbone intake changed; use a new -o workspace")

@@ -34,9 +34,25 @@ import json
 import os
 
 try:
-    from runtime_verification import strict_verify, trust_upstream
+    from runtime_verification import (
+        load_donor_freeze_seal,
+        read_stage_stamps,
+        stat_stamp_matches,
+        strict_verify,
+        trust_upstream,
+        verify_sealed_file,
+        write_stage_stamps,
+    )
 except ModuleNotFoundError:
-    from .runtime_verification import strict_verify, trust_upstream
+    from .runtime_verification import (
+        load_donor_freeze_seal,
+        read_stage_stamps,
+        stat_stamp_matches,
+        strict_verify,
+        trust_upstream,
+        verify_sealed_file,
+        write_stage_stamps,
+    )
 import re
 import shlex
 import shutil
@@ -339,7 +355,15 @@ def load_telomere_donors(
         fail("recipe does not identify exactly one frozen telomere donor set")
     donor_set = matching[0]
     donor_path = workspace_join(server_dir, donor_set["fasta_relpath"])
-    if sha256_file(donor_path) != donor_set["fasta_sha256"]:
+    seal = load_donor_freeze_seal(server_dir, hasher=sha256_file)
+    donor_stamp = seal["output_stamps"].get(donor_path.resolve()) if seal is not None else None
+    if not verify_sealed_file(
+        donor_path,
+        donor_set["fasta_sha256"],
+        stamp=donor_stamp,
+        check_header=True,
+        hasher=sha256_file,
+    ):
         fail("frozen Dtel FASTA checksum changed")
     all_members = read_tsv(workspace_join(server_dir, "metadata/grt_donor_members.tsv"), DONOR_MEMBER_FIELDS)
     members = [row for row in all_members if row["donor_set_id"] == donor_set["donor_set_id"]]
@@ -443,13 +467,19 @@ def cached_terminal_mummer(
         try:
             checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
             hashes = checkpoint.get("output_hashes", {})
+            stamps = checkpoint.get("output_stamps") or {}
             if (
                 checkpoint.get("status") == "success"
                 and checkpoint.get("input_fingerprint") == fingerprint
                 and set(hashes) == set(output_names)
                 and all(
-                    (cache_dir / name).is_file()
-                    and sha256_file(cache_dir / name) == expected
+                    verify_sealed_file(
+                        cache_dir / name,
+                        expected,
+                        stamp=stamps.get(name),
+                        check_header=True,
+                        hasher=sha256_file,
+                    )
                     for name, expected in hashes.items()
                 )
             ):
@@ -794,9 +824,19 @@ def candidate_cache_rows(directory, candidate, target):
     try:
         checkpoint = json.loads((directory / "cache.json").read_bytes())
         hashes = checkpoint["output_hashes"]
+        stamps = checkpoint.get("output_stamps") or {}
         if (checkpoint["status"] == "success" and checkpoint["input_fingerprint"] == directory.name
                 and set(hashes) == set(CANDIDATE_FILES)
-                and all(sha256_file(directory / name) == hashes[name] for name in CANDIDATE_FILES)):
+                and all(
+                    verify_sealed_file(
+                        directory / name,
+                        hashes[name],
+                        stamp=stamps.get(name),
+                        check_header=True,
+                        hasher=sha256_file,
+                    )
+                    for name in CANDIDATE_FILES
+                )):
             return parse_candidate_paf(directory / "result.paf", candidate, *target)
     except (OSError, KeyError, ValueError, TypeError, SystemExit):
         pass
@@ -1678,11 +1718,10 @@ def run_step3(
             sources,
         )
         authorization.validate_paths(output_paths)
-        write_fasta(
+        q3_sha256 = write_fasta_and_sha256(
             q3_temporary,
             [(chromosome, output_records[chromosome]) for chromosome in chromosome_order],
         )
-        q3_sha256 = sha256_file(q3_temporary)
         events, usage_rows, attempts = build_events_usage_attempts(
             run_id,
             chromosome_order,
@@ -1922,6 +1961,7 @@ def run_step3(
             fingerprint_payload,
             f"{artifact_relpath}/result.json",
             output_relpaths,
+            precomputed_hashes={"grt/q/q3.fa": q3_sha256},
         )
         print(
             "LGZ step3 complete: "
@@ -2281,6 +2321,9 @@ def write_finalize_checkpoint(
     path = workspace_join(server_dir, "grt/checkpoints/finalize.json")
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_json(path, checkpoint, pretty=True)
+    write_stage_stamps(
+        server_dir, "finalize", path, ["grt/q/q3.fa", "metadata/grt_final_path.json"], hasher=sha256_file
+    )
     return path
 
 
@@ -2444,9 +2487,20 @@ def published_q2_input(server_dir, donor_set_id, authorization, q2_rows):
     ):
         fail("Step2 assignment authority differs from prepare")
     hashes = checkpoint["output_hashes"]
+    stamps = checkpoint.get("output_stamps") or read_stage_stamps(
+        server_dir, "step2", checkpoint_sha256=row["checkpoint_sha256"], hasher=sha256_file
+    )
     q2 = "grt/q/q2.fa"
     q2_sha = row["q_output_sha256"]
-    if hashes.get(q2) != q2_sha or (not trust_upstream() and sha256_file(workspace_join(server_dir, q2)) != q2_sha):
+    q2_path = workspace_join(server_dir, q2)
+    q2_stamp = stamps.get(q2)
+    if hashes.get(q2) != q2_sha or not q2_path.is_file():
+        fail("published Q2 FASTA differs from the completed Step2 result")
+    if trust_upstream():
+        if q2_stamp is not None and not stat_stamp_matches(q2_path, q2_stamp):
+            if sha256_file(q2_path) != q2_sha:
+                fail("published Q2 FASTA differs from the completed Step2 result")
+    elif not verify_sealed_file(q2_path, q2_sha, stamp=q2_stamp, check_header=True, hasher=sha256_file):
         fail("published Q2 FASTA differs from the completed Step2 result")
     logical = "grt/evidence/step2/q_segments.tsv"
     segments = workspace_join(server_dir, logical)

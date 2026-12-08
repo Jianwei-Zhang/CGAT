@@ -11,12 +11,19 @@ from lgz_core.stage_io import assignment_map, load_q_paths, source_catalog
 from lgz_core.stage_metadata import published_stage_row, verify_donor_freeze
 from lgz_step3 import build_final_path, load_locked_telomere_rules, verify_final_path
 from run_orchestration import sha256_file
+from runtime_verification import strict_verify, verify_sealed_file
 from user_backbone_prepare import FREEZE, expected_rows
 from workspace_layout import workspace_join
 
+_COMPAT_PRODUCER_SHAS = {
+    "user_backbone_prepare.py": frozenset({"3cd6d8d0a654aceece18876d95bbc458bc18f1bfb52ad889851013ef1f7b272a"}),
+    "user_backbone_proof.py": frozenset({"5725941122b227c0d537d20d5721be506b7c94694c5bf75780bc1236f6c35972"}),
+}
 
-def validate_freeze(root):
+
+def validate_freeze(root, *, strict=None):
     verify(root)
+    is_strict = strict_verify() if strict is None else bool(strict)
     path = lambda n: workspace_join(root, n)
     cfg = entry(root)
     proof = json.loads(path(FREEZE).read_bytes())
@@ -33,12 +40,22 @@ def validate_freeze(root):
         "backbone_gap_policy.py",
         "backbone_input.py",
     )
-    if proof["producer_sha256"] != {
-        n: sha256_file(Path(__file__).with_name(n)) for n in names
-    }:
+    recorded = proof.get("producer_sha256")
+    if not isinstance(recorded, dict) or set(recorded) != set(names) or any(
+        recorded[n] not in ({sha256_file(Path(__file__).with_name(n))} | _COMPAT_PRODUCER_SHAS.get(n, frozenset()))
+        for n in names
+    ):
         raise ValueError("User backbone producer changed since freeze")
+    output_stamps = ck.get("output_stamps") or {}
     for name, digest in proof["artifacts"].items():
-        if sha256_file(path(name)) != digest:
+        if not verify_sealed_file(
+            path(name),
+            digest,
+            stamp=output_stamps.get(name),
+            strict=is_strict,
+            check_header=True,
+            hasher=sha256_file,
+        ):
             raise ValueError("Frozen backbone artifact changed: " + name)
     sources = source_catalog(root)
     rows = [
@@ -49,7 +66,7 @@ def validate_freeze(root):
     expected = expected_rows(cfg["records"], sources, assignment_map(root))
     if expected != rows:
         raise ValueError("Backbone Q0 source mapping changed")
-    order, _, _ = load_q_paths(root, "q0", rows, sources)
+    order, _, _ = load_q_paths(root, "q0", rows, sources, verify_sequences=(True if is_strict else None))
     evidence = [
         r
         for r in read_tsv(path("metadata/grt_evidence_registry.tsv"))
@@ -64,7 +81,7 @@ def validate_freeze(root):
         for r in read_tsv(path("metadata/grt_donor_members.tsv"))
     ):
         raise ValueError("Unauthorized backbone donor")
-    verify_donor_freeze(root, recipe)
+    verify_donor_freeze(root, recipe, verify_fragments=is_strict)
     return proof
 
 
@@ -110,14 +127,14 @@ def validate(root):
     from lgz_step3 import TERMINAL_FIELDS
 
     path = lambda n: workspace_join(root, n)
-    proof = validate_freeze(root)
+    proof = validate_freeze(root, strict=True)
     cfg = entry(root)
     direct = cfg["entry_mode"] == "C"
     rows = read_tsv(path("metadata/grt_q_segments.tsv"))
     sources = source_catalog(root)
-    _, _, q0 = load_q_paths(root, "q0", rows, sources)
+    _, _, q0 = load_q_paths(root, "q0", rows, sources, verify_sequences=True)
     for version in ["q3"] if direct else ["q1", "q2", "q3"]:
-        order, paths, seqs = load_q_paths(root, version, rows, sources)
+        order, paths, seqs = load_q_paths(root, version, rows, sources, verify_sequences=True)
         check_structure(order, paths, cfg, q0)
     status = read_tsv(path("metadata/grt_stage_status.tsv"))
     contract = json.loads(
@@ -175,8 +192,10 @@ def validate(root):
         if term != measured or ev or seqs != q0:
             raise ValueError("Direct handoff is not the measured input backbone")
     from backbone_comparison import validate_index
+    from runtime_verification import strict_audit
 
-    validate_index(root)
+    with strict_audit():
+        validate_index(root)
     cards = read_tsv(path("metadata/grt_used_contigs.tsv"))
     reg = read_tsv(path("metadata/grt_evidence_registry.tsv"))
     for r in reg:

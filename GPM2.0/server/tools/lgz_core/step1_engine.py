@@ -191,14 +191,25 @@ def _validation_alignment(server_dir, chromosome, q_source_sha256, q_sequence, q
     output_names = ["queries.fa", "target.fa", "result.paf", "command.txt", "stdout.log", "stderr.log"]
     if checkpoint_path.is_file():
         try:
+            from runtime_verification import verify_sealed_file
+        except ModuleNotFoundError:
+            from ..runtime_verification import verify_sealed_file
+        try:
             checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
             hashes = checkpoint.get("output_hashes", {})
+            stamps = checkpoint.get("output_stamps") or {}
             if (
                 checkpoint.get("status") == "success"
                 and checkpoint.get("input_fingerprint") == fingerprint
                 and set(hashes) == set(output_names)
                 and all(
-                    (cache_dir / name).is_file() and sha256_file(cache_dir / name) == expected
+                    verify_sealed_file(
+                        cache_dir / name,
+                        expected,
+                        stamp=stamps.get(name),
+                        check_header=True,
+                        hasher=sha256_file,
+                    )
                     for name, expected in hashes.items()
                 )
             ):
@@ -1184,14 +1195,13 @@ def run_step1(
             sources,
         )
         authorization.validate_paths(output_paths)
-        write_fasta(
+        q_output_sha256 = write_fasta_and_sha256(
             q_output_temporary,
             [
                 (chromosome, output_records[chromosome])
                 for chromosome in chromosome_order
             ],
         )
-        q_output_sha256 = sha256_file(q_output_temporary)
         for event in patch_events:
             event["q_after"]["sha256"] = q_output_sha256
         structural_events, structural_attempts = build_step1_structural_events(
@@ -1330,6 +1340,7 @@ def run_step1(
             fingerprint_payload,
             f"{artifact_relpath}/result.json",
             output_relpaths,
+            precomputed_hashes={"grt/q/q1.fa": q_output_sha256},
         )
         print(
             f"LGZ step1 complete: gaps={len(gaps)}, candidates={len(candidates)}, "
@@ -1755,6 +1766,6 @@ def execute_step1(args: argparse.Namespace) -> dict[str, object]:
     print(
         f"LGZ Step1 complete: run={context['run_id']}, "
         f"donor_set={donor_set['donor_set_id']}, "
-        f"q1_sha256={sha256_file(workspace_join(context['server_dir'], 'grt/q/q1.fa'))}"
+        f"q1_sha256={step1['q_output_sha256']}"
     )
     return step1

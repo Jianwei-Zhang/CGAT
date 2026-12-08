@@ -8,8 +8,15 @@ import re
 import shlex
 import shutil
 import subprocess
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Iterable
+
+try:
+    from runtime_verification import strict_verify
+except ModuleNotFoundError:
+    from ..runtime_verification import strict_verify
 
 WORKFLOW = "gpm_grt_precomputed_v2"
 
@@ -239,12 +246,44 @@ def has_n_run(sequence: str, min_length: int = Q_GAP_LENGTH, chunk_size: int = 1
     """Return True if sequence contains any 'N' run of length >= min_length without long GIL stalls."""
     return next(iter_n_runs(sequence, min_length, chunk_size), None) is not None
 
+_LGZ_SHA256_CACHE_LIMIT = 4096
+_LGZ_SHA256_CACHE: OrderedDict[tuple, str] = OrderedDict()
+_LGZ_SHA256_CACHE_LOCK = threading.RLock()
+_EXEC_ID_CACHE: dict[tuple, dict[str, str]] = {}
+_EXEC_ID_CACHE_LOCK = threading.RLock()
+
+
+def _lgz_stat_key(path: Path) -> tuple | None:
+    try:
+        resolved = Path(path).resolve(strict=True)
+        st = resolved.stat()
+    except OSError:
+        return None
+    return (str(resolved), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
 def sha256_file(path: Path) -> str:
+    p = Path(path)
+    use_cache = not strict_verify()
+    key = _lgz_stat_key(p) if use_cache else None
+    if key is not None:
+        with _LGZ_SHA256_CACHE_LOCK:
+            cached = _LGZ_SHA256_CACHE.get(key)
+            if cached is not None:
+                _LGZ_SHA256_CACHE.move_to_end(key)
+                return cached
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
+    with p.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
-    return digest.hexdigest()
+    result = digest.hexdigest()
+    if key is not None and _lgz_stat_key(p) == key:
+        with _LGZ_SHA256_CACHE_LOCK:
+            _LGZ_SHA256_CACHE[key] = result
+            _LGZ_SHA256_CACHE.move_to_end(key)
+            while len(_LGZ_SHA256_CACHE) > _LGZ_SHA256_CACHE_LIMIT:
+                _LGZ_SHA256_CACHE.popitem(last=False)
+    return result
 
 def stable_id(prefix: str, value: object, length: int = 24) -> str:
     return f"{prefix}-{sha256_bytes(canonical_json(value).encode('utf-8'))[:length]}"
@@ -381,6 +420,38 @@ def write_fasta(path: Path, records: Iterable[tuple[str, str]]) -> None:
     with path.open("w", encoding="utf-8", newline="") as handle:
         write_fasta_records(handle, records)
 
+
+def write_fasta_and_sha256(path: Path, records: Iterable[tuple[str, str]]) -> str:
+    """Write wrapped FASTA records while computing the exact SHA-256 in a single pass."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256()
+
+    class _HashingWriter:
+        __slots__ = ("_handle", "_digest")
+
+        def __init__(self, handle, hasher):
+            self._handle = handle
+            self._digest = hasher
+
+        def write(self, text: str) -> int:
+            raw = text.encode("utf-8")
+            self._digest.update(raw)
+            self._handle.write(raw)
+            return len(text)
+
+    with path.open("wb") as raw_handle:
+        write_fasta_records(_HashingWriter(raw_handle, digest), records)
+    result = digest.hexdigest()
+    if not strict_verify():
+        key = _lgz_stat_key(path)
+        if key is not None:
+            with _LGZ_SHA256_CACHE_LOCK:
+                _LGZ_SHA256_CACHE[key] = result
+                _LGZ_SHA256_CACHE.move_to_end(key)
+                while len(_LGZ_SHA256_CACHE) > _LGZ_SHA256_CACHE_LIMIT:
+                    _LGZ_SHA256_CACHE.popitem(last=False)
+    return result
+
 def write_tsv(path: Path, fields: list[str], rows: Iterable[dict[str, object]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8", newline="") as handle:
@@ -418,22 +489,39 @@ def executable_identity(command: str) -> dict[str, str]:
     resolved = shutil.which(command) if "/" not in command else str(Path(command).resolve())
     if not resolved or not Path(resolved).is_file() or not os.access(resolved, os.X_OK):
         fail(f"required executable is unavailable: {command}")
+    resolved_path = Path(resolved).resolve()
+    stat_key = None
+    if not strict_verify():
+        try:
+            st = resolved_path.stat()
+            stat_key = (command, str(resolved_path), st.st_size, st.st_mtime_ns)
+        except OSError:
+            stat_key = None
+    if stat_key is not None:
+        with _EXEC_ID_CACHE_LOCK:
+            cached = _EXEC_ID_CACHE.get(stat_key)
+            if cached is not None:
+                return dict(cached)
     version = "unknown"
     try:
         completed = subprocess.run(
-            [resolved, "--version"], check=False, capture_output=True, text=True, timeout=10
+            [str(resolved_path), "--version"], check=False, capture_output=True, text=True, timeout=10
         )
         text = (completed.stdout or completed.stderr).strip()
         if completed.returncode == 0 and text:
             version = text.splitlines()[0][:200]
     except (OSError, subprocess.TimeoutExpired):
         pass
-    return {
+    identity = {
         "command": command,
-        "resolved": str(Path(resolved).resolve()),
-        "sha256": sha256_file(Path(resolved)),
+        "resolved": str(resolved_path),
+        "sha256": sha256_file(resolved_path),
         "version": version,
     }
+    if stat_key is not None:
+        with _EXEC_ID_CACHE_LOCK:
+            _EXEC_ID_CACHE[stat_key] = identity
+    return dict(identity)
 
 def run_command(
     command: list[str],

@@ -16,6 +16,7 @@ import tempfile
 
 from refinement_commit import PublicationError, current_publication, layout_and_lock, read_json
 from run_orchestration import sha256_file
+from runtime_verification import verify_sealed_file
 from workspace_layout import TOOL_DIRECTORIES, WorkspaceLayout
 from workspace_migration import durable_json, ensure_directory, sync_directories
 
@@ -100,7 +101,13 @@ def publish_catalog(root, lock, attempt, attempts, *, baseline_status='published
         row = [tool, attempt, status, '', '', '', '', '']
         if files is not None:
             source, provenance = _regular(home / 'assembly.fa'), _regular(home / 'provenance.json')
-            if sha256_file(source) != files['assembly.fa'] or sha256_file(provenance) != files['provenance.json']:
+            fstat = proof.get('fasta_stat') if isinstance(proof, dict) else None
+            if (
+                not verify_sealed_file(
+                    source, files['assembly.fa'], stamp=fstat, check_header=True, allow_symlink=False, hasher=sha256_file
+                )
+                or sha256_file(provenance) != files['provenance.json']
+            ):
                 raise PublicationError(f'{tool} direct result does not match its publication receipt')
             prov = read_json(provenance)
             if prov['tool'] != tool:
@@ -187,7 +194,9 @@ def validate_catalog(layout, expected):
         raise PublicationError('job result catalog changed after publication')
     for version,_,_,_,_,file,sha,_ in automatic:
         if not file: continue
-        if file!=f'{layout.result_prefix}.{version}.fa' or sha256_file(_regular(layout.path('05_final/'+file)))!=sha:
+        if file!=f'{layout.result_prefix}.{version}.fa' or not verify_sealed_file(
+            _regular(layout.path('05_final/'+file)), sha, check_header=True, allow_symlink=False, hasher=sha256_file
+        ):
             raise PublicationError('invalid or changed direct genome: '+file)
 
 

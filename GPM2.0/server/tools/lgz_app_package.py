@@ -416,8 +416,12 @@ def write_manifest(staging_root: Path, package_mode: str, include_fasta: bool, f
 OPTIONAL_METADATA = ("reference_segments.tsv", "annotation_library_snapshot.json", "degap_gapfill.json")
 
 
-def delivered_alignment_policy(sidecar: Path, staged_paf: Path) -> dict:
+def delivered_alignment_policy(sidecar: Path, staged_paf: Path, *, source_paf: Path | None = None, input_stamps=None) -> dict:
     """Keep optional execution policy, bound to the bytes actually delivered."""
+    try:
+        from runtime_verification import verify_sealed_file
+    except ModuleNotFoundError:
+        from .runtime_verification import verify_sealed_file
     limit = 64 * 1024 * 1024
     if sidecar.is_symlink() or not sidecar.is_file() or sidecar.stat().st_size > limit:
         raise ValueError("invalid/oversized alignment policy receipt")
@@ -426,8 +430,17 @@ def delivered_alignment_policy(sidecar: Path, staged_paf: Path) -> dict:
     value = json.loads(raw)
     if (not isinstance(value, dict) or value.get("schema") != 1 or value.get("status") != "complete"
             or value.get("scope") != "initial_reference_asm10"
-            or not isinstance(value.get("policy"), str) or not value["policy"]
-            or value.get("output_sha256") != sha256_file(staged_paf)):
+            or not isinstance(value.get("policy"), str) or not value["policy"]):
+        raise ValueError("alignment policy does not bind the delivered complete PAF")
+    expected_sha = value.get("output_sha256")
+    stamp = input_stamps.get(source_paf.resolve()) if (input_stamps and source_paf is not None) else None
+    if source_paf is not None and stamp is not None:
+        if (
+            not verify_sealed_file(source_paf, expected_sha, stamp=stamp, check_header=True, hasher=sha256_file)
+            or staged_paf.stat().st_size != source_paf.stat().st_size
+        ):
+            raise ValueError("alignment policy does not bind the delivered complete PAF")
+    elif not verify_sealed_file(staged_paf, expected_sha, check_header=True, hasher=sha256_file):
         raise ValueError("alignment policy does not bind the delivered complete PAF")
     return value
 
@@ -536,6 +549,20 @@ def build(source_root: Path, staging_root: Path, include_fasta: bool, *, include
         copy_tree_filtered(source_root, staging_root, "data", include_fasta)
     # Keep compact output-bound policy, not private commands/logs/tool caches.
     # Legacy runs without a policy companion remain readable, not certified.
+    try:
+        from runtime_verification import (
+            load_donor_freeze_seal,
+            load_stage_checkpoint_seal,
+            resolve_sealed_sha256,
+        )
+    except ModuleNotFoundError:
+        from .runtime_verification import (
+            load_donor_freeze_seal,
+            load_stage_checkpoint_seal,
+            resolve_sealed_sha256,
+        )
+    freeze_seal = load_donor_freeze_seal(source_root, hasher=sha256_file)
+    in_stamps = freeze_seal["input_stamps"] if freeze_seal is not None else {}
     alignment_policies = []
     for result in sorted((workspace_join(source_root, "runs")).rglob("result.paf")):
         relpath = Path("runs") / result.relative_to(workspace_join(source_root, "runs"))
@@ -544,8 +571,10 @@ def build(source_root: Path, staging_root: Path, include_fasta: bool, *, include
         shutil.copy2(result, target)
         sidecar = result.with_suffix(".alignment.json")
         if sidecar.exists() or sidecar.is_symlink():
-            alignment_policies.append({"result_paf": relpath.as_posix(),
-                                       "policy": delivered_alignment_policy(sidecar, target)})
+            alignment_policies.append({
+                "result_paf": relpath.as_posix(),
+                "policy": delivered_alignment_policy(sidecar, target, source_paf=result, input_stamps=in_stamps),
+            })
     if alignment_policies:
         (workspace_join(staging_root, "metadata/alignment_provenance.json")).write_text(json.dumps(
             {"schema": 1, "scope": "recorded_initial_reference_alignments_only", "alignments": alignment_policies},
@@ -561,7 +590,8 @@ def build(source_root: Path, staging_root: Path, include_fasta: bool, *, include
         copy_file(source_root, staging_root, final_relpath)
         if (workspace_join(source_root, final_relpath + ".fai")).is_file():
             copy_file(source_root, staging_root, final_relpath + ".fai")
-    q4_hash = sha256_file(q4_source)
+    finalize_seal = load_stage_checkpoint_seal(source_root, "finalize", hasher=sha256_file)
+    q4_hash = resolve_sealed_sha256(q4_source, seal=finalize_seal, hasher=sha256_file)
     project_locator_paths(staging_root)
     from server_source_identity import original_bindings, write_map
     write_map(staging_root, original_bindings(source_root, source_lengths) if server_sources is None else server_sources)

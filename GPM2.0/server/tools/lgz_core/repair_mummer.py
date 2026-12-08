@@ -20,9 +20,9 @@ except ModuleNotFoundError:  # Imported through server.tools.
 from .repair_common import *
 from .common import sha256_file as uncached_sha256_file
 try:
-    from runtime_verification import stat_identity, strict_verify
+    from runtime_verification import file_stat_stamp, stat_identity, strict_verify, verify_sealed_file
 except ModuleNotFoundError:
-    from ..runtime_verification import stat_identity, strict_verify
+    from ..runtime_verification import file_stat_stamp, stat_identity, strict_verify, verify_sealed_file
 from .source_store import IndexedSourceCatalog
 from . import raw_cache, job_headroom, mummer_rss, mummer_attempt, mummer_controller
 from contextlib import ExitStack, contextmanager
@@ -1097,13 +1097,22 @@ def valid_mummer_cache(directory: Path, fingerprint: str, names: list[str]) -> b
         if not isinstance(checkpoint, dict):
             return False
         hashes = checkpoint.get("output_hashes", {})
+        stamps = checkpoint.get("output_stamps") or {}
         return (
             isinstance(hashes, dict)
             and checkpoint.get("status") == "success"
             and checkpoint.get("input_fingerprint") == fingerprint
             and set(hashes) == set(names)
-            and all((directory / name).is_file() and sha256_file(directory / name) == expected
-                    for name, expected in hashes.items())
+            and all(
+                verify_sealed_file(
+                    directory / name,
+                    expected,
+                    stamp=stamps.get(name),
+                    check_header=True,
+                    hasher=sha256_file,
+                )
+                for name, expected in hashes.items()
+            )
         )
     except (OSError, TypeError, ValueError):
         return False
@@ -1751,12 +1760,18 @@ def cached_mummer_chromosome(
     def load_winner():
         checkpoint = json.loads(checkpoint_path.read_text())
         hashes = checkpoint.get("output_hashes", {})
+        stamps = checkpoint.get("output_stamps") or {}
         expected = set(output_names)
         if direct and (cache_dir / 'full_query.fa').exists():
             expected.add('full_query.fa')
         if (checkpoint.get("status") != "success" or checkpoint.get("input_fingerprint") != fingerprint or
                 json_hash(checkpoint.get('fingerprint_payload')) != fingerprint or set(hashes) != expected or
-                any(sha256_file(cache_dir / n) != h for n,h in hashes.items())):
+                any(
+                    not verify_sealed_file(
+                        cache_dir / n, h, stamp=stamps.get(n), check_header=True, hasher=sha256_file
+                    )
+                    for n, h in hashes.items()
+                )):
             fail(f"invalid MUMmer wrapper checkpoint: {cache_dir}")
         validated_rows = decode(cache_dir)
         if parsed_rows is not None:
@@ -1848,8 +1863,7 @@ def cached_mummer_chromosome(
                                    for row in validated_rows if row['partition'] == i and row['line_number'] in lines]}
 
             if not full_digest:
-                write_fasta(temporary / 'full_query.fa', [(chromosome, q_sequence)])
-                full_digest = sha256_file(temporary / 'full_query.fa')
+                full_digest = write_fasta_and_sha256(temporary / 'full_query.fa', [(chromosome, q_sequence)])
                 output_names.append('full_query.fa')
             del validated_rows
             batch(needed, 'full', full_digest, len(q_sequence))

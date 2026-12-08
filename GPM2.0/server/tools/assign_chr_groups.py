@@ -47,12 +47,12 @@ def fail(message):
     raise SystemExit(1)
 
 
-def sha256_file(path):
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+try:
+    from runtime_verification import fast_digest
+    from run_orchestration import sha256_file
+except ModuleNotFoundError:
+    from .runtime_verification import fast_digest
+    from .run_orchestration import sha256_file
 
 
 def json_identity(value):
@@ -328,8 +328,8 @@ def write_self_batch_scripts(
         fail("minimap2 is unavailable while preparing self-alignment batches")
     identities = {
         "tool": sha256_file(minimap2.resolve()),
-        "target": sha256_file(target_fasta),
-        "query": sha256_file(query_fasta),
+        "target": fast_digest(target_fasta),
+        "query": fast_digest(query_fasta),
         "name_map": sha256_file(name_map),
         "restore": sha256_file(restore_script),
         "batch_runner": sha256_file(batch_runner),
@@ -370,7 +370,7 @@ def write_self_batch_scripts(
             for name, sequence in group:
                 handle.write(f">{name}\n{sequence}\n")
         entries = [{"name": name, "length": len(sequence)} for name, sequence in group]
-        query_hash = sha256_file(batch_query)
+        query_hash = fast_digest(batch_query)
         key = json_identity(
             {
                 "tool": identities["tool"],

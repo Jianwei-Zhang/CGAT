@@ -246,13 +246,24 @@ def inputs(ws):
     frozen = json.loads(seal.read_bytes())
     if frozen["schema"] not in FREEZE_SCHEMAS:
         raise ValueError("unsupported donor freeze")
+    try:
+        from runtime_verification import verify_sealed_file
+    except ModuleNotFoundError:
+        from .runtime_verification import verify_sealed_file
+    output_stamps = receipt.get("output_stamps") or {}
     for n in (
         "metadata/grt_recipe.tsv",
         "metadata/grt_donor_sets.tsv",
         "metadata/grt_donor_members.tsv",
         "grt/q/q0.fa",
     ):
-        if engine.sha256_file(path(n)) != frozen["artifacts"][n]:
+        if not verify_sealed_file(
+            path(n),
+            frozen["artifacts"][n],
+            stamp=output_stamps.get(n),
+            check_header=True,
+            hasher=engine.sha256_file,
+        ):
             raise ValueError(f"frozen input changed: {n}")
     if frozen["artifacts"][donor["fasta_relpath"]] != donor["fasta_sha256"]:
         raise ValueError("D0 seal mismatch")

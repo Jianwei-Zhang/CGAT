@@ -7,9 +7,23 @@ import json
 import os
 
 try:
-    from runtime_verification import strict_verify
+    from runtime_verification import (
+        FAST_STAT_MIN_BYTES,
+        fast_digest,
+        file_stat_stamp,
+        stat_stamp_matches,
+        strict_verify,
+        verify_sealed_file,
+    )
 except ModuleNotFoundError:
-    from .runtime_verification import strict_verify
+    from .runtime_verification import (
+        FAST_STAT_MIN_BYTES,
+        fast_digest,
+        file_stat_stamp,
+        stat_stamp_matches,
+        strict_verify,
+        verify_sealed_file,
+    )
 from pathlib import Path
 import shlex
 import shutil
@@ -249,10 +263,25 @@ def verify_committed_bam_pair(cwd: Path, bam: str) -> dict:
         raise AlignmentCacheError(f"committed BAM missing or symlinked: {bam_path}")
     if bai_path.is_symlink() or not bai_path.is_file():
         raise AlignmentCacheError(f"committed BAI missing or symlinked: {bai_path}")
-    if sha256_file(bam_path) != marker.get("bam_sha256"):
-        raise AlignmentCacheError(f"committed BAM digest mismatch: {bam_path}")
-    if sha256_file(bai_path) != marker.get("bai_sha256"):
-        raise AlignmentCacheError(f"committed BAI digest mismatch: {bai_path}")
+    for label, p, sha_key, stat_key in (
+        ("BAM", bam_path, "bam_sha256", "bam_stat"),
+        ("BAI", bai_path, "bai_sha256", "bai_stat"),
+    ):
+        expected = marker.get(sha_key)
+        stamp = marker.get(stat_key)
+        size = p.stat().st_size
+        if strict_verify() or size < FAST_STAT_MIN_BYTES:
+            if sha256_file(p) != expected:
+                raise AlignmentCacheError(f"committed {label} digest mismatch: {p}")
+        elif stamp is not None:
+            if not stat_stamp_matches(p, stamp, allow_symlink=False) or (
+                not verify_sealed_file(p, expected, stamp=stamp, strict=False, check_header=True, allow_symlink=False, hasher=sha256_file)
+            ):
+                raise AlignmentCacheError(f"committed {label} stat mismatch: {p}")
+        else:
+            # Legacy pre-stamp .ready marker on existing workspaces: verify framing + non-empty.
+            if not verify_sealed_file(p, expected, strict=False, check_header=True, allow_symlink=False, hasher=sha256_file):
+                raise AlignmentCacheError(f"committed {label} digest mismatch: {p}")
     return marker
 
 
@@ -390,8 +419,8 @@ def _run_consumer_pipeline(*, cached, sam, bam, filt_cmd, sort_cmd, cwd, log_pat
             if not staged_bam.is_file() or not staged_bai.is_file():
                 raise RuntimeError("staged BAM or BAI missing after consumer pipeline")
 
-            bam_sha = sha256_file(staged_bam)
-            bai_sha = sha256_file(staged_bai)
+            bam_sha = fast_digest(staged_bam)
+            bai_sha = fast_digest(staged_bai)
             _fsync_file(staged_bam)
             _fsync_file(staged_bai)
             sync_directories(stage_dir)
@@ -409,8 +438,10 @@ def _run_consumer_pipeline(*, cached, sam, bam, filt_cmd, sort_cmd, cwd, log_pat
                     "schema": BAM_READY_SCHEMA,
                     "bam": bam,
                     "bam_sha256": bam_sha,
+                    "bam_stat": file_stat_stamp(final_bam),
                     "bai": bam + ".bai",
                     "bai_sha256": bai_sha,
+                    "bai_stat": file_stat_stamp(final_bai),
                 },
             )
             committed_ready = True

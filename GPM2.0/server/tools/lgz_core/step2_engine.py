@@ -761,15 +761,23 @@ def finalize_step2_public_coordinates(
 def reference_alignment_target(
     server_dir: Path,
 ) -> tuple[dict[str, str], list[dict[str, str]], dict[str, int]]:
+    from .reference_locality import reference_lengths
+    try:
+        from runtime_verification import load_donor_freeze_seal, resolve_sealed_sha256
+    except ModuleNotFoundError:
+        from ..runtime_verification import load_donor_freeze_seal, resolve_sealed_sha256
+
     reference = read_single(
         workspace_join(server_dir, "metadata/reference.tsv"),
         ["reference_name", "species_name", "assembly_label", "fasta_relpath", "fai_relpath"],
     )
-    records = read_fasta(workspace_join(server_dir, reference["fasta_relpath"]))
+    ref_path = workspace_join(server_dir, reference["fasta_relpath"])
+    lengths = reference_lengths(ref_path)
+    seal = load_donor_freeze_seal(server_dir, hasher=sha256_file)
     target = {
         "donor_set_id": f"reference:{reference['reference_name']}",
         "fasta_relpath": reference["fasta_relpath"],
-        "fasta_sha256": sha256_file(workspace_join(server_dir, reference["fasta_relpath"])),
+        "fasta_sha256": resolve_sealed_sha256(ref_path, seal=seal, hasher=sha256_file),
     }
     members = [
         {
@@ -777,13 +785,13 @@ def reference_alignment_target(
             "dataset_name": "__reference__",
             "contig_name": name,
             "source_start": "1",
-            "source_end": str(len(sequence)),
+            "source_end": str(length),
             "orientation": "+",
             "fasta_record_name": name,
         }
-        for name, sequence in records
+        for name, length in lengths.items()
     ]
-    return target, members, {name: len(sequence) for name, sequence in records}
+    return target, members, lengths
 
 
 
@@ -822,9 +830,17 @@ def run_step2(
         fail(f"unsupported Step2 repair mode: {repair_mode}")
     if mummer_scope not in MUMMER_SCOPES:
         fail(f"unsupported MUMmer scope: {mummer_scope}")
-    from .stage_metadata import trust_upstream, published_stage_row
-    q_input_sha256 = (published_stage_row(server_dir, "step1", donor_set["donor_set_id"])["q_output_sha256"]
-                      if trust_upstream() else sha256_file(workspace_join(server_dir, "grt/q/q1.fa")))
+    from .stage_metadata import published_stage_row, trust_upstream
+    try:
+        from runtime_verification import load_stage_checkpoint_seal, resolve_sealed_sha256
+    except ModuleNotFoundError:
+        from ..runtime_verification import load_stage_checkpoint_seal, resolve_sealed_sha256
+    q1_path = workspace_join(server_dir, "grt/q/q1.fa")
+    if trust_upstream():
+        q_input_sha256 = published_stage_row(server_dir, "step1", donor_set["donor_set_id"])["q_output_sha256"]
+    else:
+        step1_seal = load_stage_checkpoint_seal(server_dir, "step1", hasher=sha256_file)
+        q_input_sha256 = resolve_sealed_sha256(q1_path, seal=step1_seal, hasher=sha256_file)
     if execution_profile not in EXECUTION_PROFILES:
         fail(f"unsupported execution profile: {execution_profile}")
     fingerprint_payload = {
@@ -1281,11 +1297,10 @@ def run_step2(
             for chrom in {e["chr"] for e in late_events}:
                 output_records[chrom] = path_sequence(output_paths[chrom], sources)
             authorization.validate_paths(output_paths)
-        write_fasta(
+        q_output_sha256 = write_fasta_and_sha256(
             q_output_temporary,
             [(chromosome, output_records[chromosome]) for chromosome in chromosome_order],
         )
-        q_output_sha256 = sha256_file(q_output_temporary)
         refill_by_origin = dict(refill_by_origin_round1)
         for object_id, event in refill_by_origin_round2.items():
             if (
@@ -1527,6 +1542,7 @@ def run_step2(
             fingerprint_payload,
             f"{artifact_relpath}/result.json",
             output_relpaths,
+            precomputed_hashes={"grt/q/q2.fa": q_output_sha256},
         )
         print(
             f"LGZ step2 complete: gaps={len(gaps)}, corrections="
@@ -2027,6 +2043,6 @@ def execute_step2(args: argparse.Namespace) -> dict[str, object]:
         fail("Step1/Step2 donor FASTA hash drifted from frozen D0")
     print(
         f"LGZ Step2 complete: run={context['run_id']}, donor_set={donor_set['donor_set_id']}, "
-        f"q2_sha256={sha256_file(workspace_join(server_dir, 'grt/q/q2.fa'))}"
+        f"q2_sha256={step2['q_output_sha256']}"
     )
     return step2

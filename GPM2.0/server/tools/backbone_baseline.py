@@ -23,6 +23,14 @@ from lgz_step3 import (
     verify_final_path,
 )
 from run_orchestration import sha256_file
+from runtime_verification import (
+    load_donor_freeze_seal,
+    read_stage_stamps,
+    resolve_sealed_sha256,
+    strict_verify,
+    verify_sealed_file,
+    write_stage_stamps,
+)
 from workspace_layout import workspace_join
 
 
@@ -59,7 +67,8 @@ def direct(root):
     sources = source_catalog(root)
     order, paths, records = load_q_paths(root, "q0", q0, sources)
     final = build_final_path(order, paths, records, [], Q0Lineage(q0))
-    verify_final_path(final, records, sources)
+    if strict_verify():
+        verify_final_path(final, records, sources)
     final.update(origin(root))
     q3 = path("grt/q/q3.fa")
     stages = read_tsv(path("metadata/grt_stage_status.tsv"))
@@ -68,10 +77,14 @@ def direct(root):
 
         for stage in ("backbone_baseline", "finalize"):
             ck = published_stage_row(root, stage, "")
-            for name, sha in json.loads(path(ck["checkpoint_relpath"]).read_bytes())[
-                "output_hashes"
-            ].items():
-                if sha256_file(path(name)) != sha:
+            ck_data = json.loads(path(ck["checkpoint_relpath"]).read_bytes())
+            stamps = ck_data.get("output_stamps") or read_stage_stamps(
+                root, stage, checkpoint_sha256=ck["checkpoint_sha256"], hasher=sha256_file
+            )
+            for name, sha in ck_data["output_hashes"].items():
+                if not verify_sealed_file(
+                    path(name), sha, stamp=stamps.get(name), check_header=True, hasher=sha256_file
+                ):
                     raise ValueError("Committed direct handoff was modified: " + name)
         existing = [
             r
@@ -108,7 +121,15 @@ def direct(root):
         for r in read_tsv(path("metadata/grt_stage_status.tsv"))
         if r["stage"] == "donor_freeze"
     ]
-    digest = sha256_file(q3)
+    freeze_seal = load_donor_freeze_seal(root, hasher=sha256_file)
+    digest = resolve_sealed_sha256(path("grt/q/q0.fa"), seal=freeze_seal, hasher=sha256_file)
+    if strict_verify():
+        digest = sha256_file(q3)
+    output_hashes = {
+        term: sha256_file(path(term)),
+        "metadata/grt_final_path.json": sha256_file(path("metadata/grt_final_path.json")),
+        "grt/q/q3.fa": digest,
+    }
     for stage, before in [("backbone_baseline", "q0"), ("finalize", "q3")]:
         ck = f"grt/checkpoints/{stage}.json"
         atomic_write_json(
@@ -116,11 +137,11 @@ def direct(root):
             dict(
                 stage=stage,
                 status="success",
-                output_hashes={
-                    name: sha256_file(path(name))
-                    for name in (term, "metadata/grt_final_path.json", "grt/q/q3.fa")
-                },
+                output_hashes=output_hashes,
             ),
+        )
+        write_stage_stamps(
+            root, stage, path(ck), list(output_hashes), hasher=sha256_file
         )
         rows.append(
             dict(

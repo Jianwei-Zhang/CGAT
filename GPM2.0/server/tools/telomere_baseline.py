@@ -14,6 +14,11 @@ from refinement_batch import baseline_seal, check_seal
 from refinement_path import identity
 from refinement_tools import TOOLS as GAP
 from run_orchestration import sha256_file
+from runtime_verification import (
+    FAST_STAT_MIN_BYTES,
+    resolve_sealed_sha256,
+    strict_verify,
+)
 from lgz_step3 import load_locked_telomere_rules, read_tsv, END_SEARCH_WINDOW as W
 from post_lgz_telseeker import plan
 from telomere_admission import score, absolute_signal
@@ -70,9 +75,9 @@ def resolve(layout, request, integrated, *, lock=None):
         and can_reuse_validation(Path(channel), layout.root, request["run_id"])
     )
     if not reused:
-        validate_contract(layout.root)
+        validate_contract(layout.root, runtime=True)
     print(
-        f"[TELOMERE CHECK] LGZ evidence: {'same-run reuse' if reused else 'full validation'} "
+        f"[TELOMERE CHECK] LGZ evidence: {'same-run reuse' if reused else 'runtime validation'} "
         f"in {time.monotonic() - started:.2f}s",
         flush=True,
     )
@@ -80,6 +85,14 @@ def resolve(layout, request, integrated, *, lock=None):
         raise ValueError("invalid LGZ baseline publication")
     lgz = layout.path("05_final/00_lgz")
     q3 = lgz / "assembly.fa"
+    lgz_ptr = json_file(layout.path(".runtime/refinement/lgz_baseline.json"))
+    q3_sha = resolve_sealed_sha256(
+        q3,
+        expected_sha=(lgz_ptr.get("binding") or {}).get("assembly_sha256"),
+        stamp=lgz_ptr.get("fasta_stat"),
+        allow_symlink=False,
+        hasher=sha256_file,
+    )
     path = json_file(lgz / "final_path.json")
     run = request["run_id"]
     selector = request["baseline"]
@@ -111,7 +124,7 @@ def resolve(layout, request, integrated, *, lock=None):
             prov = json_file(directory / "provenance.json")
             final = json_file(directory / "final_path.json")
             ancestry = final["baseline"]
-            if ancestry != {"final_path_sha256": identity(path), "assembly_sha256": sha256_file(q3)}:
+            if ancestry != {"final_path_sha256": identity(path), "assembly_sha256": q3_sha}:
                 raise ValueError("stale ranked gap parent")
             values = dict(closed=prov["counts"]["closed"], accepted_edits=prov["accepted_edit_count"])
             if any(type(v) != int or v < 0 for v in values.values()):
@@ -132,6 +145,8 @@ def resolve(layout, request, integrated, *, lock=None):
             )
     name = choose(selector, batch, metrics)
     directory = lgz
+    parent_assembly_sha = q3_sha
+    parent_fasta_stat = lgz_ptr.get("fasta_stat")
     tx = sha256_file(lgz / "final_path.json")
     sealed = baseline_seal(layout.root)
     for candidate, m in metrics.items():
@@ -151,18 +166,31 @@ def resolve(layout, request, integrated, *, lock=None):
         directory = targets(layout, name)["final"]
         tx = pub["transaction"]
         fp = json_file(directory / "final_path.json")
-        if fp["baseline"] != {"final_path_sha256": identity(path), "assembly_sha256": sha256_file(q3)}:
+        if fp["baseline"] != {"final_path_sha256": identity(path), "assembly_sha256": q3_sha}:
             raise ValueError("gap parent belongs to another LGZ assembly")
         pointer = layout.path(f".runtime/refinement/publication/{name}.json")
         sealed[str(pointer)] = sha256_file(pointer)
+        parent_fasta_stat = pub.get("fasta_stat")
+        parent_assembly_sha = resolve_sealed_sha256(
+            directory / "assembly.fa",
+            expected_sha=pub["areas"]["final"]["new"]["files"].get("assembly.fa"),
+            stamp=parent_fasta_stat,
+            allow_symlink=False,
+            hasher=sha256_file,
+        )
     for f in [
-        q3,
         layout.path(".runtime/refinement/lgz_baseline.json"),
         layout.path("grt/evidence/step3/terminal_status.tsv"),
         layout.path("metadata/grt_telomere_rules.tsv"),
-        *(directory / n for n in ("assembly.fa", "final_path.json", "provenance.json", "sources.tsv")),
+        *(directory / n for n in ("final_path.json", "provenance.json", "sources.tsv")),
     ]:
         sealed[str(f)] = sha256_file(f)
+    for fa, expected_sha in ((q3, q3_sha), (directory / "assembly.fa", parent_assembly_sha)):
+        st = fa.stat()
+        if not strict_verify() and st.st_size >= FAST_STAT_MIN_BYTES:
+            sealed[str(fa)] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+        else:
+            sealed[str(fa)] = expected_sha
     return (
         directory,
         dict(
@@ -170,10 +198,10 @@ def resolve(layout, request, integrated, *, lock=None):
             parent_tx=tx,
             parent_metrics=metrics,
             considered={t: r["status"] for t, r in (batch or {}).get("tools", {}).items()},
-            assembly_sha256=sealed[str(directory / "assembly.fa")],
+            assembly_sha256=parent_assembly_sha,
             path_sha256=sealed[str(directory / "final_path.json")],
             provenance_sha256=sealed[str(directory / "provenance.json")],
-            lgz_sha256=sealed[str(q3)],
+            lgz_sha256=q3_sha,
         ),
         sealed,
     )

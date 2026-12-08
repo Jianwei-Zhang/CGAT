@@ -31,6 +31,7 @@ try:
     from post_lgz_degap import IndexedFasta
     from annotation_library import verify_snapshot
     from lgz_core.q0_alignments import read_paf
+    from runtime_verification import verify_sealed_file
     import tel_scan
     import cen_scan
 except ModuleNotFoundError:
@@ -45,6 +46,7 @@ except ModuleNotFoundError:
     from .post_lgz_degap import IndexedFasta
     from .annotation_library import verify_snapshot
     from .lgz_core.q0_alignments import read_paf
+    from .runtime_verification import verify_sealed_file
     from . import tel_scan, cen_scan
 
 SCHEMA = "cgat.refinement-source-evidence"
@@ -53,6 +55,17 @@ PROJECTION = "metadata/refinement/source_evidence.json"
 GENERATORS = ("refinement_source_evidence.py", "refinement_source_marks.py", "refinement_source_payload.py",
               "tel_scan.py", "cen_scan.py", "annotation_library.py", "workspace_layout.py", "refinement_sources.py",
               "refinement_path.py", "post_lgz_degap.py", "lgz_core/q0_alignments.py", "lgz_core/q0_sources.py", "lgz_core/common.py")
+
+# Pre-Phase-3 hashes for generator files whose measurement logic did not change,
+# keeping existing source_evidence receipts on live workspaces verifiable.
+_COMPAT_GENERATOR_SHAS = {
+    "lgz_core/common.py": frozenset({
+        "889831f7cb4580b5a2a0f7a241251782378b1d32fcded29e65a963bc09c99c5d",
+    }),
+    "refinement_source_evidence.py": frozenset({
+        "04d4c9ab9aca5098f6959bae400367ccfb6b77f77d7dc2af9eeaba0bee40d383",
+    }),
+}
 
 
 
@@ -136,9 +149,13 @@ def measurement_input(row, recipe, layout=None):
     """Only a reclaimed, run-owned final stage can be substituted by its proven publication."""
     path = Path(row["path"])
     if path.exists() or path.is_symlink() or layout is None or not layout.project_delivery:
-        if binding(path) != row:
+        abs_path = path.absolute()
+        resolved = abs_path.resolve(strict=True)
+        if (str(abs_path) != row.get("path") or str(resolved) != row.get("resolved")
+                or not verify_sealed_file(resolved, row.get("sha256"))
+                or abs_path.resolve(strict=True) != resolved):
             raise ValueError("source evidence input changed: " + str(path))
-        return path.resolve(strict=True)
+        return resolved
     tool, run = recipe["tool"], recipe["run_id"]
     if tool not in TOOL_DIRECTORIES or not re.fullmatch("[a-f0-9]{32}", run):
         raise ValueError("invalid measurement producer identity")
@@ -176,8 +193,14 @@ def verify_inputs(recipe, root=None):
         found = shutil.which(name)
         if found is None or str(Path(found).resolve()) != row["resolved"] or binding(found)["sha256"] != row["sha256"]:
             raise ValueError("source evidence executable changed: " + name)
-    if generator_hashes() != recipe["generators"]:
+    current_gens = generator_hashes()
+    recorded_gens = recipe.get("generators")
+    if not isinstance(recorded_gens, dict) or set(recorded_gens) != set(current_gens):
         raise ValueError("source evidence helper changed during measurement")
+    for name, cur_sha in current_gens.items():
+        rec_sha = recorded_gens[name]
+        if cur_sha != rec_sha and rec_sha not in _COMPAT_GENERATOR_SHAS.get(name, ()):
+            raise ValueError("source evidence helper changed during measurement")
 
 
 def generator_hashes():

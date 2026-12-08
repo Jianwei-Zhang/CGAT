@@ -429,6 +429,18 @@ class LocusEvidence:
         # donor_locus_policy_v2 reads the exact receipt scope (wrapper aware,
         # preset -N, multi-part index => 0). v1 keeps its historical parser.
         self.receipt_v2 = False
+        self._input_stamps = None
+
+    def _stamp_for(self, path):
+        if self._input_stamps is None:
+            try:
+                from runtime_verification import load_donor_freeze_seal
+            except ModuleNotFoundError:
+                from ..runtime_verification import load_donor_freeze_seal
+            from .stage_io import sha256_file
+            seal = load_donor_freeze_seal(self.root, hasher=sha256_file)
+            self._input_stamps = seal["input_stamps"] if seal is not None else {}
+        return self._input_stamps.get(path.resolve())
 
     def secondary_limit(self, ds):
         if self.receipt_v2:
@@ -467,10 +479,16 @@ class LocusEvidence:
     def alignments(self, ds, q):
         from .stage_io import workspace_join, sha256_file
         from .structural_support import paf_fields
+        try:
+            from runtime_verification import verify_sealed_file
+        except ModuleNotFoundError:
+            from ..runtime_verification import verify_sealed_file
 
         path = workspace_join(self.root, f"runs/{ds}_vs_ref/result.paf")
         if ds not in self.offsets:
-            if self.inputs.get(path) != sha256_file(path):
+            if not verify_sealed_file(
+                path, self.inputs.get(path), stamp=self._stamp_for(path), check_header=True, hasher=sha256_file
+            ):
                 raise Q0EvidenceError("full reference PAF changed")
             index = {}
             with path.open("rb") as f:
@@ -575,7 +593,17 @@ class LocusEvidence:
             if not rows:
                 return None
             if self.reference is None:
-                if self.inputs.get(self.refpath) != sha256_file(self.refpath):
+                try:
+                    from runtime_verification import verify_sealed_file
+                except ModuleNotFoundError:
+                    from ..runtime_verification import verify_sealed_file
+                if not verify_sealed_file(
+                    self.refpath,
+                    self.inputs.get(self.refpath),
+                    stamp=self._stamp_for(self.refpath),
+                    check_header=True,
+                    hasher=sha256_file,
+                ):
                     raise Q0EvidenceError("full reference changed")
                 self.reference = dict(read_fasta(self.refpath))
             limit = self.secondary_limit(seg["dataset_name"])

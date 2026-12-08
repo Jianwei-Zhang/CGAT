@@ -1012,15 +1012,23 @@ def workspace_locality(root, lengths, axes, inputs, *, cuts=None):
     """Recompute the locality from hash-bound prepare inputs (never from unbound files)."""
     from .q0_sources import Q0EvidenceError
     from .stage_io import read_single, sha256_file, workspace_join
+    try:
+        from runtime_verification import load_donor_freeze_seal, verify_sealed_file
+    except ModuleNotFoundError:
+        from ..runtime_verification import load_donor_freeze_seal, verify_sealed_file
 
     bound = {workspace_join(root, row["path"]): row["sha256"] for row in inputs}
+    seal = load_donor_freeze_seal(root, hasher=sha256_file)
+    stamps = seal["input_stamps"] if seal is not None else {}
     refpath = workspace_join(root, read_single(workspace_join(root, "metadata/reference.tsv"))["fasta_relpath"])
     total = reference_length_total(refpath)
     pafs, digests, scopes = {}, {}, {}
     for ds in sorted({ds for ds, _ in lengths}):
         paf = workspace_join(root, f"runs/{ds}_vs_ref/result.paf")
         digest = bound.get(paf)
-        if digest is None or sha256_file(paf) != digest:
+        if digest is None or not verify_sealed_file(
+            paf, digest, stamp=stamps.get(paf.resolve()), check_header=True, hasher=sha256_file
+        ):
             raise Q0EvidenceError(f"reference locality input PAF is unbound or changed: {ds}")
         for name in ("command.sh", "result.alignment.json"):
             path = paf.with_name(name)

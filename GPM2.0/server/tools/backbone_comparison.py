@@ -9,6 +9,12 @@ from pathlib import Path
 from backbone_entry import PRIVATE, entry, verify
 from backbone_input import scan
 from run_orchestration import atomic_write_json, fingerprint, sha256_file
+from runtime_verification import (
+    file_stat_stamp,
+    load_stage_checkpoint_seal,
+    resolve_sealed_sha256,
+    verify_sealed_file,
+)
 from workspace_layout import workspace_join
 
 INDEX = "metadata/backbone_comparison.json"
@@ -84,14 +90,19 @@ def measure(root, query=None, version="baseline", *, output=None, threads=1):
     targets = scan(target, comparison=True)
     lengths = lambda records: {r["id"]: r["length"] for r in records}
     receipt = home / "comparison_receipt.json"
-    if (
-        query is None
-        and receipt.is_file()
-        and json.loads(receipt.read_bytes())["assembly_sha256"]
-        == sha256_file(workspace_join(root, "grt/q/q3.fa"))
-    ):
-        validate_index(root)
-        return json.loads(workspace_join(root, INDEX).read_bytes())
+    q3_path = workspace_join(root, "grt/q/q3.fa")
+    finalize_seal = load_stage_checkpoint_seal(root, "finalize", hasher=sha256_file)
+    if query is None and receipt.is_file():
+        saved_receipt = json.loads(receipt.read_bytes())
+        if verify_sealed_file(
+            q3_path,
+            saved_receipt.get("assembly_sha256"),
+            stamp=saved_receipt.get("assembly_stat"),
+            check_header=True,
+            hasher=sha256_file,
+        ):
+            validate_index(root)
+            return json.loads(workspace_join(root, INDEX).read_bytes())
     views = []
     for name, fa in (
         [
@@ -140,7 +151,9 @@ def measure(root, query=None, version="baseline", *, output=None, threads=1):
                 geometry = overview(path, lengths(records), lengths(targets))
                 digest = sha256_file(path)
                 raw = work / (digest + ".paf")
-                if raw.exists() and sha256_file(raw) != digest:
+                if raw.exists() and not verify_sealed_file(
+                    raw, digest, check_header=True, hasher=sha256_file
+                ):
                     raise ValueError("Changed comparison evidence")
                 if not raw.exists():
                     os.link(path, raw)
@@ -159,11 +172,13 @@ def measure(root, query=None, version="baseline", *, output=None, threads=1):
     dest = output or workspace_join(root, INDEX)
     atomic_write_json(dest, result)
     if output is None:
+        q3_sha = resolve_sealed_sha256(q3_path, seal=finalize_seal, hasher=sha256_file)
         atomic_write_json(
             home / "comparison_receipt.json",
             {
                 "index_sha256": sha256_file(dest),
-                "assembly_sha256": sha256_file(workspace_join(root, "grt/q/q3.fa")),
+                "assembly_sha256": q3_sha,
+                "assembly_stat": file_stat_stamp(q3_path),
             },
         )
     return result
@@ -174,20 +189,27 @@ def validate_index(root):
     home = workspace_join(root, PRIVATE)
     receipt = json.loads((home / "comparison_receipt.json").read_bytes())
     result = json.loads(index.read_bytes())
-    if receipt != {
-        "index_sha256": sha256_file(index),
-        "assembly_sha256": sha256_file(workspace_join(root, "grt/q/q3.fa")),
-    }:
+    q3_path = workspace_join(root, "grt/q/q3.fa")
+    if (
+        receipt.get("index_sha256") != sha256_file(index)
+        or not verify_sealed_file(
+            q3_path,
+            receipt.get("assembly_sha256"),
+            stamp=receipt.get("assembly_stat"),
+            check_header=True,
+            hasher=sha256_file,
+        )
+    ):
         raise ValueError("Backbone comparison receipt changed")
     if result["reference_mode"] != entry(root)["reference_mode"]:
         raise ValueError("Comparison axis mismatch")
     for v in result["views"]:
         if v.get("alignment_artifact_sha256"):
             digest = v["alignment_artifact_sha256"]
-            if (
-                sha256_file(
-                    workspace_join(root, "runs/backbone_comparison/" + digest + ".paf")
-                )
-                != digest
+            if not verify_sealed_file(
+                workspace_join(root, "runs/backbone_comparison/" + digest + ".paf"),
+                digest,
+                check_header=True,
+                hasher=sha256_file,
             ):
                 raise ValueError("Raw comparison evidence changed")

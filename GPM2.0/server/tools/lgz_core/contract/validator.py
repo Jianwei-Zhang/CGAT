@@ -164,7 +164,7 @@ def _validate_contract(bundle_root, schema_path, publication):
         from ..q0_publication import validate_prepared_q0
         from ..q0_sources import Q0EvidenceError
         try:
-            q0_freeze = validate_prepared_q0(bundle_root)
+            q0_freeze = validate_prepared_q0(bundle_root, verify_mode="strict")
         except (Q0EvidenceError, KeyError, TypeError, ValueError, OSError, SystemExit) as exc:
             fail("INVALID_Q0_SELECTION", f"invalid evidence-guided q0 freeze: {exc}")
     if package["final_path_schema_version"] != schema["final_path_schema_version"]:
@@ -1667,7 +1667,9 @@ def validate_repair_policy(root, stages, frozen, tables, sources, refs, events, 
             'ordinary Step1 evidence has no bound candidate')
     if early:
         rows = tables['metadata/grt_q_segments.tsv']
-        _, frozen_paths, frozen_records = load_q_paths(root, 'q0', rows, sources, record_map=q_records.get('q0'))
+        _, frozen_paths, frozen_records = load_q_paths(
+            root, 'q0', rows, sources, record_map=q_records.get('q0'), verify_sequences=True
+        )
         _, q1_paths, q1_records = load_q_paths(root, 'q1', rows, sources, record_map=q_records.get('q1'))
         stage1_events = [e for e in events.values() if e['stage'] == 'step1']
         intermediate = dict(frozen_paths)

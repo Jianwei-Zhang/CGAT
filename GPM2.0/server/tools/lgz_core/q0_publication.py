@@ -18,6 +18,25 @@ import hashlib
 import json
 from pathlib import Path
 
+try:
+    from runtime_verification import (
+        FAST_STAT_MIN_BYTES,
+        load_donor_freeze_seal,
+        output_header,
+        strict_audit,
+        strict_verify,
+        verify_sealed_file,
+    )
+except ModuleNotFoundError:
+    from ..runtime_verification import (
+        FAST_STAT_MIN_BYTES,
+        load_donor_freeze_seal,
+        output_header,
+        strict_audit,
+        strict_verify,
+        verify_sealed_file,
+    )
+
 from .common import (CHR_ASSIGNMENT_FIELDS, DONOR_MEMBER_FIELDS, EVIDENCE_FIELDS, Q_SEGMENT_FIELDS, canonical_json, read_tsv,
                      reverse_complement, sha256_bytes, sha256_file, stable_id, write_tsv)
 from .q0_backbone_prepare import Backbone
@@ -233,8 +252,122 @@ def freeze_manifest(stage_root, construction, sequences, datasets, donor_sets, m
     return payload
 
 
-def validate_prepared_q0(root: Path, *, source_root: Path | None = None, expected: Backbone | None = None, workers=None, log=lambda _: None):
+def _try_fast_validate_published_q0(root: Path, frozen: dict, resolve, load) -> bool:
+    """Authenticate a sealed published Q0 freeze via stage receipt + (size, mtime_ns) stamps.
+
+    Returns True only when the published donor_freeze checkpoint, freeze/selection
+    JSONs, metadata tables, and all large-file stat/framing checks pass. Any missing
+    seal, hash mismatch, or stat mismatch returns False so the caller escalates to
+    full strict verification (and raises exact Q0EvidenceError diagnostics).
+    """
+    try:
+        seal = load_donor_freeze_seal(root, hasher=sha256_file)
+        if seal is None:
+            return False
+        cp = seal["checkpoint"]
+        freeze_path = resolve(FREEZE)
+        sel_path = resolve(SELECTION)
+        if (
+            seal["output_hashes"].get(freeze_path.resolve()) != sha256_file(freeze_path)
+            or frozen.get("selection") != SELECTION
+            or seal["output_hashes"].get(sel_path.resolve()) != frozen.get("selection_sha256")
+            or sha256_file(sel_path) != frozen.get("selection_sha256")
+        ):
+            return False
+        artifacts = frozen.get("artifacts")
+        if not isinstance(artifacts, dict) or cp.get("q0_sha256") != artifacts.get("grt/q/q0.fa"):
+            return False
+        donor_sets = read_tsv(resolve("metadata/grt_donor_sets.tsv"))
+        required_artifacts = {
+            SELECTION, "grt/q/q0.fa", "metadata/grt_recipe.tsv", "metadata/grt_contig_roles.tsv",
+            "metadata/grt_donor_sets.tsv", "metadata/grt_donor_members.tsv", "metadata/grt_donor_fragments.tsv",
+            "metadata/grt_contig_quality.tsv", "metadata/grt_telomere_rules.tsv",
+        }
+        required_artifacts.update(row[field] for row in donor_sets for field in ("fasta_relpath", "manifest_relpath"))
+        if set(artifacts) != required_artifacts:
+            return False
+        recipe = read_tsv(resolve("metadata/grt_recipe.tsv"))[0]
+        initial_datasets = {recipe["primary_dataset"], *json.loads(recipe["support_datasets_json"])}
+        expected_fastas = {
+            row["dataset_name"]: row["fasta_relpath"]
+            for row in read_tsv(resolve("metadata/datasets.tsv"))
+            if row["dataset_name"] in initial_datasets
+        }
+        frozen_fastas = frozen.get("source_fastas")
+        if (
+            not isinstance(frozen_fastas, dict)
+            or set(expected_fastas) != initial_datasets
+            or set(frozen_fastas) != initial_datasets
+            or {name: workspace_join(root, rel) for name, rel in frozen_fastas.items()}
+            != {name: workspace_join(root, rel) for name, rel in expected_fastas.items()}
+        ):
+            return False
+        envelope = load(SELECTION)
+        if envelope.get("schema") != SELECTION_SCHEMA:
+            return False
+        decisions = envelope["construction"]
+        current = frozen["schema"] == FREEZE_SCHEMA
+        if current != (decisions["schema"] == CONSTRUCTION):
+            return False
+        if current and decisions["selector_identity"] != SELECTOR:
+            return False
+        raw_evidence = {record.get("artifact") or record.get("catalog") for record in decisions["evidence"].values()}
+        raw_evidence.discard(None)
+        if set(envelope["artifact_hashes"]) != raw_evidence:
+            return False
+        for relative, digest in artifacts.items():
+            p = resolve(relative)
+            stamp = seal["output_stamps"].get(p.resolve())
+            if not verify_sealed_file(p, digest, stamp=stamp, strict=False, check_header=True, hasher=sha256_file):
+                return False
+        for relative, digest in envelope["artifact_hashes"].items():
+            p = resolve(relative)
+            stamp = seal["input_stamps"].get(p.resolve())
+            if not verify_sealed_file(p, digest, stamp=stamp, strict=False, check_header=True, hasher=sha256_file):
+                return False
+        for relative in frozen_fastas.values():
+            p = resolve(relative)
+            resolved_p = p.resolve()
+            expected_src_sha = seal["input_hashes"].get(resolved_p)
+            stamp = seal["input_stamps"].get(resolved_p)
+            if expected_src_sha is not None:
+                if not verify_sealed_file(p, expected_src_sha, stamp=stamp, strict=False, check_header=True, hasher=sha256_file):
+                    return False
+            elif not p.is_file() or p.stat().st_size <= 0:
+                return False
+        ref_rows = read_tsv(resolve("metadata/reference.tsv"))
+        if len(ref_rows) == 1:
+            ref_path = resolve(ref_rows[0]["fasta_relpath"])
+            ref_resolved = ref_path.resolve()
+            ref_sha = seal["input_hashes"].get(ref_resolved)
+            ref_stamp = seal["input_stamps"].get(ref_resolved)
+            if ref_sha is not None and not verify_sealed_file(
+                ref_path, ref_sha, stamp=ref_stamp, strict=False, check_header=True, hasher=sha256_file
+            ):
+                return False
+        return True
+    except (Q0EvidenceError, KeyError, TypeError, ValueError, OSError, SystemExit):
+        return False
+
+
+def validate_prepared_q0(
+    root: Path,
+    *,
+    source_root: Path | None = None,
+    expected: Backbone | None = None,
+    workers=None,
+    log=lambda _: None,
+    verify_mode: str = "fast",
+):
     """Check a serialized freeze and reconstruct q0. This is not q4 delivery validation."""
+    if verify_mode not in {"fast", "strict"}:
+        raise Q0EvidenceError(f"unsupported verify_mode: {verify_mode!r}")
+    if verify_mode == "strict" and not strict_verify():
+        with strict_audit():
+            return validate_prepared_q0(
+                root, source_root=source_root, expected=expected, workers=workers, log=log, verify_mode="strict"
+            )
+    effective_strict = (verify_mode == "strict") or strict_verify()
     root = root.resolve()
     source_root = (source_root or root).resolve()
     staged_outputs = {FREEZE, "metadata/grt_donor_sets.tsv"}
@@ -257,12 +390,9 @@ def validate_prepared_q0(root: Path, *, source_root: Path | None = None, expecte
     frozen = load(FREEZE)
     if frozen.get("schema") not in FREEZE_SCHEMAS or frozen.get("package_schema_version") != package[0]["schema_version"]:
         raise Q0EvidenceError("unsupported q0 donor freeze schema")
-    try:
-        from runtime_verification import trust_upstream
-    except ModuleNotFoundError:
-        from ..runtime_verification import trust_upstream
-    if trust_upstream() and expected is None and source_root == root:
-        return frozen
+    if not effective_strict and expected is None and source_root == root:
+        if _try_fast_validate_published_q0(root, frozen, resolve, load):
+            return frozen
     donor_sets = read_tsv(resolve("metadata/grt_donor_sets.tsv"))
     required_artifacts = {SELECTION, "grt/q/q0.fa", "metadata/grt_recipe.tsv", "metadata/grt_contig_roles.tsv",
                           "metadata/grt_donor_sets.tsv", "metadata/grt_donor_members.tsv", "metadata/grt_donor_fragments.tsv",
@@ -285,8 +415,21 @@ def validate_prepared_q0(root: Path, *, source_root: Path | None = None, expecte
             or {name: workspace_join(source_root, relative) for name, relative in frozen_fastas.items()}
             != {name: workspace_join(source_root, relative) for name, relative in expected_fastas.items()}):
         raise Q0EvidenceError("q0 source FASTA inventory differs from locked recipe datasets")
+    # Fast pre-publication mode for large genomes (>=1 MiB source FASTAs): verifies all
+    # metadata/occupancy/interval/fence/manifest invariants and FASTA/PAF framing without
+    # re-hashing multi-GB inputs or streaming 100+ GB of base-by-byte reconstructions.
+    fast_staged = (
+        not effective_strict
+        and expected is not None
+        and any(
+            resolve(rel).is_file() and resolve(rel).stat().st_size >= FAST_STAT_MIN_BYTES
+            for rel in frozen_fastas.values()
+        )
+    )
     for relative, digest in frozen["artifacts"].items():
-        if sha256_file(resolve(relative)) != digest:
+        if not verify_sealed_file(
+            resolve(relative), digest, strict=(not fast_staged), check_header=True, hasher=sha256_file
+        ):
             raise Q0EvidenceError(f"q0 frozen artifact changed: {relative}")
     envelope = load(SELECTION)
     if envelope.get("schema") != SELECTION_SCHEMA or frozen["selection"] != SELECTION or sha256_file(resolve(SELECTION)) != frozen["selection_sha256"]:
@@ -305,7 +448,9 @@ def validate_prepared_q0(root: Path, *, source_root: Path | None = None, expecte
     if set(envelope["artifact_hashes"]) != raw_evidence:
         raise Q0EvidenceError("incomplete q0 raw evidence inventory")
     for relative, digest in envelope["artifact_hashes"].items():
-        if sha256_file(resolve(relative)) != digest:
+        if not verify_sealed_file(
+            resolve(relative), digest, strict=(not fast_staged), check_header=True, hasher=sha256_file
+        ):
             raise Q0EvidenceError(f"q0 raw alignment evidence changed: {relative}")
     sources = open_sources((dataset, resolve(relative), None) for dataset, relative in frozen["source_fastas"].items())
     if len(frozen["sources"]) != len(sources) or {(r["source"]["dataset"], r["source"]["contig"]) for r in frozen["sources"]} != set(sources):
@@ -323,6 +468,105 @@ def validate_prepared_q0(root: Path, *, source_root: Path | None = None, expecte
                 raise Q0EvidenceError("primary scaffold is not the complete original source record")
     actual_occupied = defaultdict(list)
     by_source, informative = {}, {}
+    if fast_staged:
+        for row in frozen["sources"]:
+            source = SourceKey(**row["source"])
+            key = (source.dataset, source.contig)
+            if row["length"] != len(sources[key]):
+                raise Q0EvidenceError("q0 frozen source changed")
+            informative[key] = tuple(Interval(**i) for i in row["informative_intervals"])
+            by_source[source] = row
+        cuts = cut_map(decisions) if current else {}
+        if current:
+            validate_arm_index(decisions, cuts, {k: len(v) for k, v in sources.items()}, resolve)
+            for key, row in by_source.items():
+                require(row["forbidden_edges"] == [list(z) for z in cuts.get((key.dataset, key.contig), ())], "freeze fences changed")
+        assignments = read_tsv(resolve("metadata/chr_assignments.tsv"), CHR_ASSIGNMENT_FIELDS)
+        rows = [row for row in read_tsv(resolve("metadata/grt_q_segments.tsv"), Q_SEGMENT_FIELDS) if row["q_version"] == "q0"]
+        if rows != q0_rows(decisions, assignments) or row_hash(rows, Q_SEGMENT_FIELDS) != frozen["q0_rows_sha256"]:
+            raise Q0EvidenceError("q0 source mapping differs from selected paths")
+        q0_file = resolve("grt/q/q0.fa")
+        try:
+            output_header(q0_file)
+        except (OSError, ValueError) as exc:
+            raise Q0EvidenceError(f"invalid staged q0 FASTA: {exc}") from exc
+        for row in rows:
+            length = int(row["q_end"]) - int(row["q_start"]) + 1
+            if row["segment_kind"] == "gap":
+                continue
+            source = SourceKey(row["dataset_name"], row["contig_name"])
+            interval = Interval(int(row["source_start"]) - 1, int(row["source_end"]))
+            if interval.end > len(sources[(source.dataset, source.contig)]) or interval.length != length:
+                raise Q0EvidenceError("q0 source mapping exceeds original FASTA")
+            if any(interval.intersection(other) for other in actual_occupied[source]):
+                raise Q0EvidenceError("q0 repeats an occupied source interval")
+            actual_occupied[source].append(interval)
+        for search in [*decisions["searches"].values(), *(r for r in (fallback or {}).get("records", ()) if "path" in r)]:
+            if search["path"] is None:
+                continue
+            for join in search["path"]["joins"]:
+                if join["kind"] == "input_assembly_gap":
+                    source, interval = SourceKey(**join["gap_source"]), Interval(**join["gap_interval"])
+                    if (
+                        interval.end > len(sources[(source.dataset, source.contig)])
+                        or interval.length != join["n_bp"]
+                        or any(interval.intersection(i) for i in actual_occupied[source])
+                    ):
+                        raise Q0EvidenceError("invalid or repeated original q0 N interval")
+                    actual_occupied[source].append(interval)
+        if current:
+            published = source_occupancy(Backbone({}, decisions))
+            require(published == {k: merged_intervals(v) for k, v in actual_occupied.items()}, "selection occupancy differs from paths")
+            for key, intervals in actual_occupied.items():
+                require(not any(crosses(i.start, i.end, cuts.get((key.dataset, key.contig), ())) for i in intervals), "occupied forbidden junction")
+        available = unoccupied(informative, actual_occupied, cuts)
+        for source, row in by_source.items():
+            if (
+                row["occupied"] != [asdict(i) for i in merged_intervals(actual_occupied[source])]
+                or row["available"] != [asdict(i) for i in available[(source.dataset, source.contig)]]
+            ):
+                raise Q0EvidenceError("q0 donor availability differs from actual source occupancy")
+        member_map = {(row["donor_set_id"], row["member_id"]): row for row in read_tsv(resolve("metadata/grt_donor_members.tsv"), DONOR_MEMBER_FIELDS)}
+        if len(frozen["members"]) != len(member_map):
+            raise Q0EvidenceError("q0 donor availability member inventory is incomplete")
+        donor_sets = read_tsv(resolve("metadata/grt_donor_sets.tsv"), ["donor_set_id", "donor_kind", "manifest_relpath", "fasta_relpath", "fasta_sha256", "member_count"])
+        if len({row["donor_set_id"] for row in donor_sets}) != len(donor_sets):
+            raise Q0EvidenceError("duplicate frozen donor set")
+        for donor_set in donor_sets:
+            set_id = donor_set["donor_set_id"]
+            rows_for_set = [row for (candidate_set, _), row in member_map.items() if candidate_set == set_id]
+            if len(rows_for_set) != int(donor_set["member_count"]):
+                raise Q0EvidenceError("frozen donor member count differs from its set")
+            if read_tsv(resolve(donor_set["manifest_relpath"]), DONOR_MEMBER_FIELDS) != rows_for_set:
+                raise Q0EvidenceError("frozen donor manifest differs from member registry")
+            fasta = resolve(donor_set["fasta_relpath"])
+            if rows_for_set:
+                try:
+                    output_header(fasta)
+                except (OSError, ValueError) as exc:
+                    raise Q0EvidenceError(f"invalid frozen donor FASTA: {exc}") from exc
+        seen = set()
+        for row in frozen["members"]:
+            key = (row["donor_set_id"], row["member_id"])
+            member = member_map.get(key)
+            source = SourceKey(**row["source"])
+            if key in seen or member is None or (member["dataset_name"], member["contig_name"]) != (source.dataset, source.contig):
+                raise Q0EvidenceError("invalid q0 donor availability member")
+            seen.add(key)
+            if (
+                member["source_start"] != "1"
+                or member["source_end"] != str(len(sources[(source.dataset, source.contig)]))
+                or member["orientation"] != "+"
+                or member["sequence_sha256"] != by_source[source]["sequence_sha256"]
+            ):
+                raise Q0EvidenceError("donor context differs from complete original source")
+            if row["available_member_intervals"] != [asdict(i) for i in available[(source.dataset, source.contig)]]:
+                raise Q0EvidenceError("q0 donor member authorization differs from source availability")
+        q0_evidence = [row for row in read_tsv(resolve("metadata/grt_evidence_registry.tsv"), EVIDENCE_FIELDS) if row["stage"] == "q0_construction"]
+        if row_hash(q0_evidence, EVIDENCE_FIELDS) != frozen["q0_evidence_sha256"]:
+            raise Q0EvidenceError("q0 selection evidence registry changed")
+        return frozen
+
     def inspect_source(key):
         return source_profile(key, sources[key])
     keys = [(row["source"]["dataset"], row["source"]["contig"]) for row in frozen["sources"]]
@@ -415,12 +659,6 @@ def validate_prepared_q0(root: Path, *, source_root: Path | None = None, expecte
     member_map = {(row["donor_set_id"], row["member_id"]): row for row in read_tsv(resolve("metadata/grt_donor_members.tsv"), DONOR_MEMBER_FIELDS)}
     if len(frozen["members"]) != len(member_map):
         raise Q0EvidenceError("q0 donor availability member inventory is incomplete")
-    try:
-        from runtime_verification import trust_upstream
-    except ModuleNotFoundError:
-        from ..runtime_verification import trust_upstream
-    if trust_upstream() and expected is None and source_root == root:
-        return frozen
     donor_sets = read_tsv(resolve("metadata/grt_donor_sets.tsv"), ["donor_set_id", "donor_kind", "manifest_relpath", "fasta_relpath", "fasta_sha256", "member_count"])
     donor_records = {}
     if len({row["donor_set_id"] for row in donor_sets}) != len(donor_sets):

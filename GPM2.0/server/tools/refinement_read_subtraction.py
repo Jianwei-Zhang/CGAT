@@ -25,14 +25,26 @@ try:
     from refinement_recipes import _conversion_flight
     from refinement_tools import ToolError, fingerprint
     from run_orchestration import sha256_file
-    from runtime_verification import strict_verify
+    from runtime_verification import (
+        FAST_STAT_MIN_BYTES,
+        output_header,
+        read_stage_stamps,
+        stat_stamp_matches,
+        strict_verify,
+    )
     from workspace_layout import WorkspaceLayout
 except ModuleNotFoundError:
     from . import refinement_presets as _refinement_presets
     from .refinement_recipes import _conversion_flight
     from .refinement_tools import ToolError, fingerprint
     from .run_orchestration import sha256_file
-    from .runtime_verification import strict_verify
+    from .runtime_verification import (
+        FAST_STAT_MIN_BYTES,
+        output_header,
+        read_stage_stamps,
+        stat_stamp_matches,
+        strict_verify,
+    )
     from .workspace_layout import WorkspaceLayout
 
 READ_SUBTRACTION_MODES = getattr(_refinement_presets, "READ_SUBTRACTION_MODES", ("off", "shadow", "auto"))
@@ -265,6 +277,59 @@ def audit_inserted_sequence_paralogs(
     return (len(paralogs) == 0), paralogs
 
 
+def _resolve_baseline_sha256(baseline_path: Path) -> str:
+    """Reuse sealed 64-hex assembly SHA-256 for >=1 MiB baselines when receipts + framing match."""
+    p = Path(baseline_path)
+    if strict_verify():
+        return sha256_file(p)
+    try:
+        st = p.stat()
+    except OSError:
+        return sha256_file(p)
+    if st.st_size < FAST_STAT_MIN_BYTES:
+        return sha256_file(p)
+    try:
+        output_header(p)
+    except (OSError, ValueError):
+        return sha256_file(p)
+
+    # 1. Committed LGZ or refinement final publication directory (sibling provenance.json).
+    prov = _read_regular_json(p.parent / "provenance.json")
+    if isinstance(prov, dict):
+        if prov.get("schema") == "cgat.refinement-publication" and prov.get("schema_version") == 1:
+            cand = (prov.get("artifacts") or {}).get("assembly.fa")
+            if isinstance(cand, str) and len(cand) == 64:
+                return cand
+        elif prov.get("schema") == "cgat.lgz-baseline" and prov.get("schema_version") == 1:
+            cand = (prov.get("binding") or {}).get("assembly_sha256")
+            if isinstance(cand, str) and len(cand) == 64:
+                for ancestor in p.parents[:4]:
+                    ptr = _read_regular_json(ancestor / ".runtime/refinement/lgz_baseline.json")
+                    if isinstance(ptr, dict) and ptr.get("schema") == "cgat.lgz-baseline-publication":
+                        fstat = ptr.get("fasta_stat")
+                        if fstat is not None and not stat_stamp_matches(p, fstat):
+                            return sha256_file(p)
+                        break
+                return cand
+
+    # 2. Published LGZ q3.fa backed by finalize.json checkpoint.
+    if p.name == "q3.fa":
+        for ancestor in p.parents[:4]:
+            for rel in ("grt/checkpoints/finalize.json", "02_lgz/checkpoints/finalize.json"):
+                cp_file = ancestor / rel
+                cp = _read_regular_json(cp_file)
+                if isinstance(cp, dict) and cp.get("status") == "success":
+                    cand = (cp.get("output_hashes") or {}).get("grt/q/q3.fa")
+                    if isinstance(cand, str) and len(cand) == 64:
+                        stamp = (cp.get("output_stamps") or {}).get("grt/q/q3.fa") or read_stage_stamps(
+                            ancestor, "finalize", cp_file, hasher=sha256_file
+                        ).get("grt/q/q3.fa")
+                        if stamp is not None and not stat_stamp_matches(p, stamp):
+                            return sha256_file(p)
+                        return cand
+    return sha256_file(p)
+
+
 def verify_step3_to_step4_ancestry(
     step4_baseline: Path,
     step3_baseline_sha256: str,
@@ -284,7 +349,7 @@ def verify_step3_to_step4_ancestry(
     baseline = Path(step4_baseline).resolve(strict=True)
     if baseline.is_symlink() or not baseline.is_file():
         return False, "invalid_step4_baseline"
-    step4_sha = sha256_file(baseline)
+    step4_sha = _resolve_baseline_sha256(baseline)
     if step4_sha == step3_baseline_sha256:
         return True, "identical_baseline"
 
@@ -627,7 +692,7 @@ def prepare_read_subtraction(
 
     conversion_key = parent_dir.name
     conversion_sha = sha256_file(conversion_json)
-    baseline_sha = sha256_file(baseline_resolved)
+    baseline_sha = _resolve_baseline_sha256(baseline_resolved)
     engine_sha = sha256_file(DEGAP_CORE_BIN / "ReadSubtraction.py")
     mapper_identity = _minimap2_identity()
     is_strict = strict_verify()
@@ -738,7 +803,7 @@ def prepare_read_subtraction(
                 if cand_b3_path is None or cand_b3_path.is_symlink() or not cand_b3_path.is_file():
                     continue
                 try:
-                    if sha256_file(cand_b3_path) != cand_baseline_sha:
+                    if _resolve_baseline_sha256(cand_b3_path) != cand_baseline_sha:
                         continue
                 except OSError:
                     continue
@@ -975,7 +1040,7 @@ def find_verified_terminal_safe_pool(
         )
         conversion_key = parent_dir.name
         conversion_sha = sha256_file(conversion_json)
-        baseline_sha = sha256_file(baseline_resolved)
+        baseline_sha = _resolve_baseline_sha256(baseline_resolved)
         engine_sha = sha256_file(DEGAP_CORE_BIN / "ReadSubtraction.py")
         mapper_identity = _minimap2_identity()
         is_strict = strict_verify()
@@ -1027,7 +1092,7 @@ def find_verified_terminal_safe_pool(
             if cand_b_path.is_symlink() or not cand_b_path.is_file():
                 continue
             try:
-                if sha256_file(cand_b_path) != cand_b_sha:
+                if _resolve_baseline_sha256(cand_b_path) != cand_b_sha:
                     continue
             except OSError:
                 continue

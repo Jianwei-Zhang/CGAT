@@ -5,8 +5,24 @@ from __future__ import annotations
 
 try:
     from project_minimap import mapping_flags
+    from runtime_verification import (
+        FAST_STAT_MIN_BYTES,
+        fast_digest,
+        file_stat_stamp,
+        stat_stamp_matches,
+        strict_verify,
+        verify_sealed_file,
+    )
 except ModuleNotFoundError:
     from .project_minimap import mapping_flags
+    from .runtime_verification import (
+        FAST_STAT_MIN_BYTES,
+        fast_digest,
+        file_stat_stamp,
+        stat_stamp_matches,
+        strict_verify,
+        verify_sealed_file,
+    )
 
 import argparse
 import contextlib
@@ -56,13 +72,32 @@ def exclusive_lock(path: Path):
         yield
 
 
+def _matches_digest(path: Path, expected: str, *, stamp=None) -> bool:
+    if not path.is_file():
+        return False
+    size = path.stat().st_size
+    if strict_verify() or size < FAST_STAT_MIN_BYTES:
+        return sha256(path) == expected
+    if stamp is not None:
+        return stat_stamp_matches(path, stamp) and verify_sealed_file(
+            path, expected, stamp=stamp, strict=False, check_header=True, hasher=sha256
+        )
+    if fast_digest(path) == expected:
+        return True
+    return verify_sealed_file(path, expected, strict=False, check_header=True, hasher=sha256)
+
+
 def valid_outputs(directory: Path, key: str, names: tuple[str, ...]) -> bool:
     try:
         record = json.loads((directory / "complete.json").read_text(encoding="utf-8"))
+        stamps = record.get("output_stamps") or {}
         return (
             record["key"] == key
             and set(record["outputs"]) == set(names)
-            and all(sha256(directory / name) == record["outputs"][name] for name in names)
+            and all(
+                _matches_digest(directory / name, record["outputs"][name], stamp=stamps.get(name))
+                for name in names
+            )
         )
     except (OSError, ValueError, KeyError, TypeError):
         return False
@@ -71,7 +106,11 @@ def valid_outputs(directory: Path, key: str, names: tuple[str, ...]) -> bool:
 def publish(directory: Path, key: str, names: tuple[str, ...]) -> None:
     atomic_json(
         directory / "complete.json",
-        {"key": key, "outputs": {name: sha256(directory / name) for name in names}},
+        {
+            "key": key,
+            "outputs": {name: fast_digest(directory / name) for name in names},
+            "output_stamps": {name: file_stat_stamp(directory / name) for name in names},
+        },
     )
 
 
@@ -123,7 +162,7 @@ def validate_raw(path: Path, queries: dict[str, int], targets: dict[str, int]) -
 
 def require_identity(manifest: dict, key: str, path: Path) -> None:
     expected = manifest["identities"][key]
-    if sha256(path) != expected:
+    if not _matches_digest(path, expected):
         raise ValueError(f"self-alignment input changed: {path}")
 
 
@@ -175,7 +214,7 @@ def merge_if_complete(manifest_path: Path, manifest: dict) -> bool:
             if (
                 merged["manifest_sha256"] == sha256(manifest_path)
                 and output.is_file()
-                and merged["result_sha256"] == sha256(output)
+                and _matches_digest(output, merged["result_sha256"], stamp=merged.get("result_stamp"))
             ):
                 return True
         except (OSError, ValueError, KeyError, TypeError):
@@ -202,7 +241,8 @@ def merge_if_complete(manifest_path: Path, manifest: dict) -> bool:
             marker,
             {
                 "manifest_sha256": sha256(manifest_path),
-                "result_sha256": sha256(output),
+                "result_sha256": fast_digest(output),
+                "result_stamp": file_stat_stamp(output),
                 "batches": len(sources),
             },
         )
@@ -238,7 +278,7 @@ def run_batch(manifest_path: Path, batch_index: int) -> None:
     directory = Path(batch["directory"])
     query = Path(batch["query"])
     directory.mkdir(parents=True, exist_ok=True)
-    if sha256(query) != batch["query_sha256"]:
+    if not _matches_digest(query, batch["query_sha256"]):
         raise ValueError(f"self-alignment query batch changed: {query}")
     query_lengths = fasta_lengths(query)
     if list(query_lengths) != [entry["name"] for entry in batch["entries"]]:
