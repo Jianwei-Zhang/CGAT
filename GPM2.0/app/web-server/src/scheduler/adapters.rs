@@ -28,7 +28,14 @@ struct SentinelPayload {
 }
 
 pub fn render_job_script(spec: &JobSpec, profile: &SchedulerProfile) -> RenderedJobFiles {
-    let script_path = spec.script_dir.join("run_job.sh");
+    let ext = match profile.kind {
+        SchedulerKind::Donau => "dsub",
+        SchedulerKind::Lsf => "lsf",
+        SchedulerKind::Slurm => "sbatch",
+        SchedulerKind::Pbs | SchedulerKind::Sge => "pbs",
+        SchedulerKind::Local | SchedulerKind::Custom => "sh",
+    };
+    let script_path = spec.script_dir.join(format!("run_job.{ext}"));
     let stdout_path = spec.script_dir.join("stdout.log");
     let stderr_path = spec.script_dir.join("stderr.log");
     let sentinel_path = spec.script_dir.join("status.sentinel.json");
@@ -42,11 +49,15 @@ pub fn render_job_script(spec: &JobSpec, profile: &SchedulerProfile) -> Rendered
             if !profile.queue.trim().is_empty() {
                 lines.push(format!("#DSUB -q {} -aa", profile.queue.trim()));
             }
-            lines.push(format!(
-                "#DSUB -R cpu={};mem={}",
-                profile.cpus.max(1),
-                profile.memory_gb.max(1) * 1024
-            ));
+            if profile.memory_gb > 0 {
+                lines.push(format!(
+                    "#DSUB -R cpu={};mem={}",
+                    profile.cpus.max(1),
+                    profile.memory_gb * 1024
+                ));
+            } else {
+                lines.push(format!("#DSUB -R cpu={}", profile.cpus.max(1)));
+            }
             if !profile.walltime.trim().is_empty() {
                 lines.push(format!("#DSUB -T {}", profile.walltime.trim()));
             }
@@ -62,7 +73,9 @@ pub fn render_job_script(spec: &JobSpec, profile: &SchedulerProfile) -> Rendered
                 lines.push(format!("#SBATCH --account={}", profile.account.trim()));
             }
             lines.push(format!("#SBATCH --cpus-per-task={}", profile.cpus.max(1)));
-            lines.push(format!("#SBATCH --mem={}G", profile.memory_gb.max(1)));
+            if profile.memory_gb > 0 {
+                lines.push(format!("#SBATCH --mem={}G", profile.memory_gb));
+            }
             if !profile.walltime.trim().is_empty() {
                 lines.push(format!("#SBATCH --time={}", profile.walltime.trim()));
             }
@@ -78,10 +91,14 @@ pub fn render_job_script(spec: &JobSpec, profile: &SchedulerProfile) -> Rendered
                 lines.push(format!("#BSUB -P {}", profile.account.trim()));
             }
             lines.push(format!("#BSUB -n {}", profile.cpus.max(1)));
-            lines.push(format!(
-                "#BSUB -R \"span[hosts=1] rusage[mem={}]\"",
-                profile.memory_gb.max(1) * 1024
-            ));
+            if profile.memory_gb > 0 {
+                lines.push(format!(
+                    "#BSUB -R \"span[hosts=1] rusage[mem={}]\"",
+                    profile.memory_gb * 1024
+                ));
+            } else {
+                lines.push("#BSUB -R \"span[hosts=1]\"".to_string());
+            }
             if !profile.walltime.trim().is_empty() {
                 let lsf_wall = walltime_to_lsf(&profile.walltime);
                 lines.push(format!("#BSUB -W {lsf_wall}"));

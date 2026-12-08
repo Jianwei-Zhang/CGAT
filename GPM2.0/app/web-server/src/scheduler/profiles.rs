@@ -83,7 +83,6 @@ impl ProfileStore {
             profile.custom = Some(CustomSchedulerConfig::default());
         }
         profile.cpus = profile.cpus.max(1);
-        profile.memory_gb = profile.memory_gb.max(1);
 
         let mut guard = self.profiles.lock().expect("profile store mutex poisoned");
         if profile.is_default {
@@ -162,12 +161,16 @@ fn seed_default_profiles(env: &EnvironmentCapabilities) -> Vec<SchedulerProfile>
         } else {
             16
         },
-        memory_gb: if default_kind == SchedulerKind::Local {
-            16
-        } else {
-            64
+        memory_gb: match default_kind {
+            SchedulerKind::Lsf => 0,
+            SchedulerKind::Local => 16,
+            _ => 64,
         },
-        walltime: "24:00:00".into(),
+        walltime: if default_kind == SchedulerKind::Lsf {
+            String::new()
+        } else {
+            "24:00:00".into()
+        },
         account: String::new(),
         arch_hint: env.arch.clone(),
         conda_env: "cgat-server".into(),
