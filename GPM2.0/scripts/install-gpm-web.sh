@@ -233,14 +233,18 @@ install_from_archive() {
     payload_root="$(cd "$(dirname "$found_bin")/.." && pwd)"
   fi
 
-  mkdir -p "$(dirname "$PREFIX")"
-  if [[ -d "$PREFIX" ]]; then
-    local backup="${PREFIX}.bak.$(date +%Y%m%d%H%M%S)"
-    log "Backing up existing installation to ${backup}"
-    mv "$PREFIX" "$backup"
+  mkdir -p "$PREFIX/bin/linux-${ARCH}"
+  cp -f "$payload_root/bin/gpm-web" "$PREFIX/bin/linux-${ARCH}/gpm-web"
+  chmod +x "$PREFIX/bin/linux-${ARCH}/gpm-web"
+  if [[ -d "$payload_root/server" ]]; then
+    rm -rf "$PREFIX/server"
+    cp -a "$payload_root/server" "$PREFIX/server"
   fi
-  mv "$payload_root" "$PREFIX"
-  chmod +x "$PREFIX/bin/gpm-web"
+  if [[ -d "$payload_root/frontend/dist" ]]; then
+    rm -rf "$PREFIX/frontend"
+    mkdir -p "$PREFIX/frontend"
+    cp -a "$payload_root/frontend/dist" "$PREFIX/frontend/dist"
+  fi
 }
 
 install_from_source() {
@@ -276,9 +280,9 @@ install_from_source() {
   local built_bin="$repo_dir/app/web-server/target/release/gpm-web"
   [[ -f "$built_bin" ]] || die "Expected release binary missing: $built_bin"
 
-  mkdir -p "$PREFIX/bin"
-  cp -f "$built_bin" "$PREFIX/bin/gpm-web"
-  chmod +x "$PREFIX/bin/gpm-web"
+  mkdir -p "$PREFIX/bin/linux-${ARCH}"
+  cp -f "$built_bin" "$PREFIX/bin/linux-${ARCH}/gpm-web"
+  chmod +x "$PREFIX/bin/linux-${ARCH}/gpm-web"
 
   if [[ -d "$repo_dir/server" ]]; then
     rm -rf "$PREFIX/server"
@@ -297,6 +301,20 @@ write_launcher() {
 #!/usr/bin/env bash
 set -euo pipefail
 INSTALL_ROOT="${PREFIX}"
+case "\$(uname -m)" in
+  x86_64|amd64) RUN_ARCH="x86_64" ;;
+  aarch64|arm64) RUN_ARCH="aarch64" ;;
+  *) echo "ERROR: unsupported arch \$(uname -m)" >&2; exit 1 ;;
+esac
+BIN_PATH="\$INSTALL_ROOT/bin/linux-\${RUN_ARCH}/gpm-web"
+if [[ ! -x "\$BIN_PATH" && -x "\$INSTALL_ROOT/bin/gpm-web" ]]; then
+  BIN_PATH="\$INSTALL_ROOT/bin/gpm-web"
+fi
+if [[ ! -x "\$BIN_PATH" ]]; then
+  echo "ERROR: gpm-web binary for linux-\${RUN_ARCH} is not installed at \$BIN_PATH." >&2
+  echo "Hint: run install-gpm-web.sh on a linux-\${RUN_ARCH} node to add this architecture into \$INSTALL_ROOT." >&2
+  exit 1
+fi
 EXTRA_ARGS=()
 if [[ -d "\$INSTALL_ROOT/server" ]]; then
   EXTRA_ARGS+=(--server-root "\$INSTALL_ROOT/server")
@@ -304,7 +322,7 @@ fi
 if [[ -d "\$INSTALL_ROOT/frontend/dist" ]]; then
   EXTRA_ARGS+=(--static-dir "\$INSTALL_ROOT/frontend/dist")
 fi
-exec "\$INSTALL_ROOT/bin/gpm-web" "\${EXTRA_ARGS[@]}" "\$@"
+exec "\$BIN_PATH" "\${EXTRA_ARGS[@]}" "\$@"
 EOF
   chmod +x "$BIN_DIR/gpm-web"
 }
