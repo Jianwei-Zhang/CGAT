@@ -327,8 +327,14 @@ class Controller:
                     continue
                 if not r:
                     a.rss = a.private = 0
-                    if now - getattr(a, "seen_at", a.started) > 4 and a.phase == "building":
-                        self.loss = True
+                    miss_age = now - getattr(a, "seen_at", a.started)
+                    if miss_age > 15 and a.phase == "building":
+                        if not self.loss:
+                            self.loss = True
+                            self._emit_state(
+                                f"LGZ MUMmer: fast capability lost (child_meter_missing key={a.task.key} "
+                                f"pgid={g} age={miss_age:.1f}s); drain to legacy"
+                            )
                     continue
                 a.seen_at = now
                 a.rss, peak, a.private = r
