@@ -1448,7 +1448,10 @@ def plan_dovetails(root, temporary, run_id, paths, input_paths, gaps, excluded, 
     }[stage]
     from .structural_support import DOVETAIL, paf_fields, verify_dovetail
 
-    selection = json.loads(workspace_join(root, "metadata/grt_q0_selection.json").read_bytes())["construction"]
+    selection_doc = json.loads(workspace_join(root, "metadata/grt_q0_selection.json").read_bytes())
+    selection = selection_doc.get("construction")
+    if not selection:
+        return [], []
     origins = {}
 
     def adjacencies(path):

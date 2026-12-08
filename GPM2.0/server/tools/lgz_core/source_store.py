@@ -472,6 +472,31 @@ class LazySequence:
     def endswith(self, suffix, start=0, end=None):
         return self._edge(suffix, start, end, True)
 
+    def count(self, sub, start=0, end=None):
+        lo, hi, _ = slice(start, end).indices(len(self))
+        if start is not None and start > len(self):
+            return 0
+        if not sub:
+            return max(0, hi - lo) + 1
+        if hi - lo < len(sub):
+            return 0
+        if len(sub) == 1:
+            return sum(block.count(sub) for block in self.iter_chunks(start=lo, end=hi))
+        total = 0
+        carry = ""
+        step = len(sub)
+        for block in self.iter_chunks(start=lo, end=hi):
+            text = carry + block
+            pos = 0
+            while True:
+                hit = text.find(sub, pos)
+                if hit < 0:
+                    break
+                total += 1
+                pos = hit + step
+            carry = text[max(pos, len(text) - (step - 1)) :]
+        return total
+
 
 class IndexedSourceCatalog(Mapping):
     def __init__(self, datasets):

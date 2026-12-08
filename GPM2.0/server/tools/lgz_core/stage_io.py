@@ -82,12 +82,12 @@ def source_catalog(server_dir: Path):
             "self_alignment_available",
         ],
     )
-    # Schema-6 user-backbone producers have their own byte-sealed code and
-    # depend on the Python string/regex API. Do not change their freeze.
+    # Use lazy indexed FASTA access across Mode A, Mode B, and Mode C
+    # (honoring CGAT_EAGER_SOURCE_CATALOG=1 as an explicit fallback).
     sources = open_sources(
         ((d["dataset_name"], workspace_join(server_dir, d["fasta_relpath"]),
           workspace_join(server_dir, d["fai_relpath"]) if d["fai_relpath"] else None) for d in datasets),
-        eager=workspace_join(server_dir, "metadata/backbone_entry.json").is_file(),
+        eager=False,
     )
     locator_keys = {
         (row["dataset_name"], row["seq_name"])

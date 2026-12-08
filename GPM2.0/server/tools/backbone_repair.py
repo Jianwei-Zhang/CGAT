@@ -14,7 +14,7 @@ from lgz_core.common import executable_identity, read_tsv, stable_id
 from lgz_core.q0_lineage import Q0Lineage
 from lgz_core.q0_sources import Interval, SourceKey
 from lgz_core.source_intervals import SourceAuthorization
-from lgz_core.stage_io import assignment_map, load_q_paths, read_single, source_catalog
+from lgz_core.stage_io import assignment_map, load_assignment_policy, load_q_paths, read_single, source_catalog
 from lgz_core.stage_metadata import published_stage_row, verify_donor_freeze
 from lgz_core.contract.step1_ledger import validate_step1_ledger, validate_step2_receipt
 from lgz_step3 import (
@@ -86,6 +86,17 @@ def repair(root, stage, opts):
         validate_step2_receipt(root, json.loads(path(row["checkpoint_relpath"]).read_bytes()))
     all_members = read_tsv(path("metadata/grt_donor_members.tsv"))
     lengths = {SourceKey(*k): len(seq) for k, seq in sources.items()}
+    freeze_row = published_stage_row(root, "donor_freeze", recipe["donor_set_id"])
+    freeze_cp = json.loads(path(freeze_row["checkpoint_relpath"]).read_bytes())
+    policy = None
+    if freeze_cp.get("fingerprint_payload", {}).get("assignment_policy") is not None:
+        frozen_compat = {
+            "sources": [
+                {"source": {"dataset": ds, "contig": c}, "length": len(seq)}
+                for (ds, c), seq in sources.items()
+            ]
+        }
+        policy = load_assignment_policy(root, frozen_compat, f"step{stage}", sources)
     auth = SourceAuthorization(
         lengths,
         {
@@ -108,6 +119,7 @@ def repair(root, stage, opts):
             k: [Interval(0, n)] for k, n in lengths.items() if k.dataset == PRIMARY
         },
     )
+    auth.assignment_policy = policy
     assign = assignment_map(root)
     tools = {
         name: executable_identity(name)

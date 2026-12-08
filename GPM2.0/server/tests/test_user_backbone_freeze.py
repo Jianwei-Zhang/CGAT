@@ -83,3 +83,34 @@ class Freeze(unittest.TestCase):
                 [r["stage"] for r in read_tsv(l.path("metadata/grt_stage_status.tsv"))],
                 ["donor_freeze", "step1", "step2", "step3", "finalize"],
             )
+
+    def test_mode_b_wires_safe_donor_pool_stage0_guard_and_lazy_source_store(self):
+        from lgz_core.donor_assignment_policy import LOCALITY_NAME
+        from lgz_core.repair_structural import plan_dovetails
+        from lgz_core.source_store import IndexedSourceCatalog, LazySequence
+        from lgz_core.stage_io import source_catalog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = job(Path(tmp), mode="B", external=True)
+            l = WorkspaceLayout.detect(root)
+            freeze_cp = load(l.path("grt/checkpoints/donor_freeze.json"))
+            fp_payload = freeze_cp.get("fingerprint_payload") or {}
+            self.assertIn("assignment_policy", fp_payload)
+            self.assertIn("locality_policy", fp_payload)
+            self.assertIn("inputs", fp_payload)
+            self.assertEqual(load(l.path("grt/evidence/step1/suppressed_overlap_intervals.json")), [])
+            for stage in ("step1", "step2"):
+                self.assertTrue(l.path(f"grt/evidence/{stage}/{LOCALITY_NAME}").is_file())
+                pools = load(l.path(f"grt/evidence/{stage}/donor_pools.json"))
+                self.assertIn("pools", pools)
+                self.assertEqual(set(pools["pools"]), {"z2", "A1"})
+            sources = source_catalog(root)
+            try:
+                self.assertIsInstance(sources, IndexedSourceCatalog)
+                self.assertTrue(all(isinstance(seq, LazySequence) for seq in sources.values()))
+                self.assertEqual(
+                    plan_dovetails(root, None, "test-run", {}, {}, [], set(), sources, {}, None, stage="step1"),
+                    ([], []),
+                )
+            finally:
+                sources.close()

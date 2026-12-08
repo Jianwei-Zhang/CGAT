@@ -6,6 +6,7 @@ from pathlib import Path
 from backbone_entry import ENTRY, PRIMARY, entry, verify
 from backbone_gap_policy import spans
 from lgz_core.common import (
+    CHR_ASSIGNMENT_FIELDS,
     EVIDENCE_FIELDS,
     MIN_DONOR_LENGTH,
     MIN_TELOMERE_BP,
@@ -13,9 +14,17 @@ from lgz_core.common import (
     canonical_json,
     donor_fragment_rows,
     read_tsv,
+    sequence_chunks,
+    sha256_ascii,
     sha256_bytes,
     stable_id,
     write_fasta,
+)
+from lgz_core.donor_assignment_policy import (
+    AssignmentPolicy,
+    locality_pins,
+    prepare_binding,
+    snapshot,
 )
 from lgz_core.stage_io import (
     assignment_map,
@@ -30,6 +39,18 @@ from workspace_layout import workspace_join
 
 FREEZE = "metadata/grt_q0_freeze.json"
 SELECT = "metadata/grt_q0_selection.json"
+_IUPAC_BASES = frozenset("ACGTRYSWKMBDHVN")
+
+
+def _sequence_stats(sequence):
+    """Stream base validity and N count without materializing huge chromosomes."""
+    n_count = 0
+    valid_alphabet = True
+    for block in sequence_chunks(sequence, 0, len(sequence)):
+        n_count += block.count("N")
+        if valid_alphabet and not set(block) <= _IUPAC_BASES:
+            valid_alphabet = False
+    return (len(sequence) > n_count and valid_alphabet), n_count
 
 
 def expected_rows(records, seqs, assigned):
@@ -37,7 +58,7 @@ def expected_rows(records, seqs, assigned):
     for r in records:
         chrom = r["id"]
         sequence = seqs[PRIMARY, chrom]
-        if (len(sequence), sha256_bytes(sequence.encode())) != (
+        if (len(sequence), sha256_ascii(sequence)) != (
             r["length"],
             r["sha256"],
         ):
@@ -138,10 +159,14 @@ def prepare(root):
         r["fasta_relpath"] for r in read_tsv(path("metadata/reference.tsv"))
     )
     for ds in datasets:
-        artifacts.extend(
-            "runs/" + ds["dataset_name"] + "_vs_ref/" + name
-            for name in ("result.paf", "tool_version.txt")
-        )
+        for name in ("result.paf", "tool_version.txt"):
+            artifacts.append("runs/" + ds["dataset_name"] + "_vs_ref/" + name)
+        for name in ("command.sh", "result.alignment.json"):
+            rel = "runs/" + ds["dataset_name"] + "_vs_ref/" + name
+            if path(rel).is_file():
+                artifacts.append(rel)
+    if path("metadata/prepare_options.tsv").is_file():
+        artifacts.append("metadata/prepare_options.tsv")
     atomic_write_json(
         path(SELECT),
         dict(
@@ -168,7 +193,7 @@ def prepare(root):
     roles, quality, sets, members, fragments = [], [], [], [], []
     for (ds, c), seq in seqs.items():
         target = ds == PRIMARY
-        valid = bool(seq.strip("N")) and not set(seq) - set("ACGTRYSWKMBDHVN")
+        valid, n_count = _sequence_stats(seq)
         donor = not target and valid and len(seq) >= MIN_DONOR_LENGTH
         tel = not target and valid and has_telomere_signal(seq, rules)
         roles.append(
@@ -196,7 +221,7 @@ def prepare(root):
                 dataset_name=ds,
                 contig_name=c,
                 length_bp=len(seq),
-                n_fraction=seq.count("N") / len(seq),
+                n_fraction=n_count / len(seq),
                 qv="",
                 craq="",
                 reads_qc_pass="true",
@@ -210,7 +235,7 @@ def prepare(root):
         selected = sorted(
             (r["dataset_name"], r["contig_name"]) for r in roles if r[flag] == "true"
         )
-        ids = [(ds, c, sha256_bytes(seqs[ds, c].encode())) for ds, c in selected]
+        ids = [(ds, c, sha256_ascii(seqs[ds, c])) for ds, c in selected]
         sid = stable_id("d0" if kind == "ordinary" else "dtel", [kind, ids])
         part = []
         for ds, c, sha in ids:
@@ -322,23 +347,51 @@ def prepare(root):
             "backbone_input.py",
         )
     }
+    freeze_artifacts = {name: sha256_file(path(name)) for name in sorted(set(artifacts))}
     freeze = dict(
         producer_sha256=generators,
         schema="lgz_q0_user_freeze_v1",
-        artifacts={name: sha256_file(path(name)) for name in sorted(set(artifacts))},
+        artifacts=freeze_artifacts,
         evidence_sha256=stable_id("evidence", evidence, 64),
     )
-    ck = "grt/checkpoints/donor_freeze.json"
-    atomic_write_json(
-        path(ck),
-        dict(
-            stage="donor_freeze",
-            status="success",
-            recipe_id=recipe["recipe_id"],
-            freeze_sha256=stable_id("freeze", freeze, 64),
-            q0_sha256=qsha,
-        ),
+    donor_freeze_cp = dict(
+        stage="donor_freeze",
+        status="success",
+        recipe_id=recipe["recipe_id"],
+        freeze_sha256=stable_id("freeze", freeze, 64),
+        q0_sha256=qsha,
     )
+    if cfg["entry_mode"] == "B" and cfg["donor_datasets"]:
+        options_path = path("metadata/prepare_options.tsv")
+        options = (
+            {r["key"]: r["value"] for r in read_tsv(options_path, ["key", "value"])}
+            if options_path.is_file()
+            else {}
+        )
+        pins = locality_pins(options)
+        assignments = read_tsv(path("metadata/chr_assignments.tsv"), CHR_ASSIGNMENT_FIELDS)
+        lengths = {k: len(v) for k, v in seqs.items()}
+        axes = sorted(cfg["target_order"])
+        policy = AssignmentPolicy(snapshot(assignments, lengths, axes))
+        input_identity = []
+        seen_inputs = set()
+        for rel in sorted(set(artifacts)):
+            file_path = path(rel)
+            if not file_path.is_file():
+                continue
+            label = file_path.relative_to(root).as_posix() if file_path.is_relative_to(root) else rel
+            if label in seen_inputs:
+                continue
+            seen_inputs.add(label)
+            input_identity.append({"path": label, "sha256": freeze_artifacts[rel]})
+        donor_freeze_cp["fingerprint_payload"] = {
+            "assignment_policy": prepare_binding(policy, axes, pins),
+            **({"locality_policy": pins} if pins else {}),
+            "inputs": input_identity,
+            "repair_matrix_manifest_sha256": None,
+        }
+    ck = "grt/checkpoints/donor_freeze.json"
+    atomic_write_json(path(ck), donor_freeze_cp)
     table(
         "stage_status",
         [
