@@ -2,15 +2,19 @@ import {
   cancelHpcJob,
   deleteSchedulerProfile,
   detectSchedulers,
+  fetchManagedEnvStatus,
   inspectServerWorkspace,
   linkServerWorkspace,
   listHpcJobs,
   listSchedulerProfiles,
   pollHpcJobs,
+  previewRawPipeline,
   readHpcJobLog,
   redetectSchedulers,
+  runManagedEnvAction,
   runSchedulerDryRun,
   saveSchedulerProfile,
+  submitRawPipeline,
 } from "../../services/hpc-web-client.js";
 import { importExtractedBundle, importZipBundle } from "../../services/workflow-api.js";
 import { openProjectWorkspace } from "../../services/project-session.js";
@@ -25,6 +29,13 @@ const SCHEDULER_KINDS = [
   { value: "sge", label: "Sun/Univa Grid Engine (qsub/qstat)" },
   { value: "local", label: "本机进程 (Local)" },
   { value: "custom", label: "自定义调度器 (Custom)" },
+];
+
+const GAP_TOOL_OPTIONS = [
+  { value: "degap", label: "DEGAP 2.0" },
+  { value: "tgsgapcloser", label: "TGS-GapCloser" },
+  { value: "quartet", label: "quarTeT" },
+  { value: "lrgapcloser", label: "LR_Gapcloser" },
 ];
 
 function escapeHtml(value) {
@@ -51,8 +62,11 @@ function stateBadge(state, isEn) {
 function kindLabel(kind, isEn) {
   const map = {
     dry_run_probe: isEn ? "Dry-Run Probe" : "连通性探针",
-    server_pipeline: isEn ? "Server Pipeline" : "原始数据全流程",
-    server_resume: isEn ? "Server Resume" : "工作区续跑",
+    env_check: isEn ? "Env Check" : "环境体检",
+    env_install: isEn ? "Env Install" : "环境安装/修复",
+    server_update: isEn ? "Version Update" : "版本更新",
+    server_pipeline: isEn ? "Raw Data Pipeline" : "原始数据全流程",
+    server_resume: isEn ? "Workspace Resume" : "工作区续跑",
     manual_refinement: isEn ? "Manual Refinement" : "手动精修",
     workspace_import: isEn ? "Workspace Import" : "计算节点建库",
   };
@@ -93,15 +107,40 @@ function createEmptyProfile(defaultKind = "donau") {
   };
 }
 
+function defaultPipelineDraft() {
+  return {
+    projectName: "",
+    entryMode: "denovo",
+    referenceFasta: "",
+    backboneFasta: "",
+    assemblies: [],
+    hifiReads: [],
+    ontReads: [],
+    cenFasta: "",
+    outputDir: "",
+    gapTools: ["degap"],
+    telomereTools: "all",
+    threads: "",
+    extraArgs: "",
+    profileId: "",
+    preview: null,
+    scriptOverride: "",
+  };
+}
+
 function getHpcState(state) {
   return state.hpcJobs || {
     loaded: false,
     loading: false,
     error: "",
+    activeTab: "jobs", // "jobs" | "pipeline" | "environment"
     environment: null,
+    managedEnv: null,
+    envManagerChoice: "auto",
     profilesPath: "",
     profiles: [],
     editingProfile: null,
+    pipelineDraft: defaultPipelineDraft(),
     jobs: [],
     statusFilter: "all",
     selectedJobId: "",
@@ -116,6 +155,326 @@ export function renderHpcJobsPage(state) {
   const isEn = state.locale === "en";
   const hpc = getHpcState(state);
   const env = hpc.environment;
+  const managed = hpc.managedEnv;
+  const activeTab = hpc.activeTab || "jobs";
+  const jobs = hpc.jobs || [];
+  const activeCount = jobs.filter((j) => !["succeeded", "failed", "cancelled"].includes(j.state)).length;
+
+  return `
+    <div class="hpc-jobs-page" data-hpc-jobs-root>
+      <section class="hpc-env-banner">
+        <div>
+          <h2 class="hpc-env-title">${isEn ? "HPC Pipeline, Environment & Job Execution Center" : "HPC 全流程、环境管理与作业执行面板"}</h2>
+          <div class="hpc-env-meta">
+            ${env ? `
+              <span class="hpc-pill hpc-pill-info">${escapeHtml(env.hostname)} · ${escapeHtml(env.arch)} · ${env.cpuCount} CPUs</span>
+              <span class="hpc-pill hpc-pill-ok">${isEn ? "Scheduler:" : "调度器："} ${escapeHtml(env.defaultScheduler.toUpperCase())}</span>
+              ${env.isClusterEnvironment
+                ? `<span class="hpc-pill hpc-pill-warn">${isEn ? "Login-node guard ON" : "登录节点重计算保护已启用"}</span>`
+                : `<span class="hpc-pill">${isEn ? "Workstation Mode" : "单机工作站模式"}</span>`}
+            ` : `<span class="hpc-pill">${isEn ? "Detecting HPC environment..." : "正在探测当前集群调度环境..."}</span>`}
+            ${managed ? (
+              managed.installed
+                ? `<span class="hpc-pill hpc-pill-ok" title="${escapeHtml(managed.activationCommand || "")}">${isEn ? "Env Ready:" : "环境已就绪："} ${escapeHtml(managed.envName)} (${escapeHtml(managed.preferredManager || "PATH")})</span>`
+                : `<span class="hpc-pill hpc-pill-warn">${isEn ? "cgat-server env not found" : "未检测到 cgat-server 环境（可点此一键安装）"}</span>`
+            ) : ""}
+            ${managed?.gitStatus?.isGitRepo ? `<span class="hpc-pill">git: ${escapeHtml(managed.gitStatus.branch || "HEAD")}@${escapeHtml(managed.gitStatus.commitShort || "")}</span>` : ""}
+          </div>
+        </div>
+        <div class="hpc-profile-actions">
+          <button type="button" class="button primary" data-hpc-tab="pipeline">+ ${isEn ? "New from Raw Data" : "从原始数据新建项目"}</button>
+          <button type="button" class="button ghost" data-hpc-direct-open ${hpc.directOpenBusy ? "disabled" : ""}>
+            ${hpc.directOpenBusy
+              ? (isEn ? "Opening..." : "正在直开工作区...")
+              : (isEn ? "Direct Open Server Workspace" : "直开已有工作区（免下 Full 包）")}
+          </button>
+          <button type="button" class="button ghost" data-hpc-redetect>${isEn ? "Re-detect All" : "重新探测环境与调度器"}</button>
+          <button type="button" class="button ghost" data-hpc-poll>${isEn ? "Refresh Jobs" : "刷新作业"}</button>
+        </div>
+      </section>
+
+      <div class="hpc-subnav">
+        <button type="button" class="button ${activeTab === "pipeline" ? "primary" : "ghost"}" data-hpc-tab="pipeline">
+          ${isEn ? "1. Start from Raw Data (De novo / Ref / Reads)" : "1. 从原始数据开始（De novo + Ref + Reads）"}
+        </button>
+        <button type="button" class="button ${activeTab === "jobs" ? "primary" : "ghost"}" data-hpc-tab="jobs">
+          ${isEn ? `2. Job Queue & Schedulers (${activeCount} active)` : `2. 作业队列与调度器配置（${activeCount} 活跃）`}
+        </button>
+        <button type="button" class="button ${activeTab === "environment" ? "primary" : "ghost"}" data-hpc-tab="environment">
+          ${isEn ? "3. Environment Install & Version Updates" : "3. 环境安装与版本更新"}
+        </button>
+      </div>
+
+      ${hpc.directOpenMessage ? `<div class="hpc-direct-open-bar">${escapeHtml(hpc.directOpenMessage)}</div>` : ""}
+      ${hpc.error ? `<div class="spp-error">${escapeHtml(hpc.error)}</div>` : ""}
+
+      ${activeTab === "pipeline"
+        ? renderRawPipelineTab(hpc, isEn)
+        : activeTab === "environment"
+          ? renderEnvironmentTab(hpc, isEn)
+          : renderJobsAndSchedulersTab(hpc, isEn)}
+    </div>
+  `;
+}
+
+function renderRawPipelineTab(hpc, isEn) {
+  const draft = hpc.pipelineDraft || defaultPipelineDraft();
+  const profiles = hpc.profiles || [];
+  const mode = draft.entryMode || "denovo";
+  const selectedProfileId = draft.profileId || profiles.find((p) => p.isDefault)?.id || profiles[0]?.id || "";
+
+  const renderPathList = (field, items, addLabel) => `
+    <div class="hpc-path-list">
+      ${items.length
+        ? items.map((p, idx) => `
+          <div class="hpc-path-chip">
+            <span title="${escapeHtml(p)}">${escapeHtml(p)}</span>
+            <button type="button" class="button ghost" data-hpc-pipe-remove="${field}" data-hpc-idx="${idx}">&times;</button>
+          </div>
+        `).join("")
+        : `<span class="hpc-muted">${isEn ? "None selected" : "尚未选择文件"}</span>`}
+      <div>
+        <button type="button" class="button ghost" data-hpc-pipe-add="${field}">+ ${escapeHtml(addLabel)}</button>
+      </div>
+    </div>
+  `;
+
+  return `
+    <div class="hpc-grid">
+      <section class="hpc-card">
+        <div class="hpc-card-header">
+          <h3>${isEn ? "Raw Data Project Setup" : "从原始数据创建并提交分析项目"}</h3>
+          <div class="hpc-tabs">
+            ${[
+              ["denovo", isEn ? "De novo + Ref" : "De novo 组装 + 参考"],
+              ["backbone", isEn ? "Backbone Refine" : "已有骨架精修"],
+              ["resume", isEn ? "Resume Workspace" : "已有工作区续跑"],
+            ].map(([val, lbl]) => `
+              <button type="button" class="button ${mode === val ? "primary" : "ghost"}" data-hpc-pipe-mode="${val}">${lbl}</button>
+            `).join("")}
+          </div>
+        </div>
+
+        <div class="hpc-form-grid">
+          <div class="hpc-field">
+            <label>${isEn ? "Project Name" : "项目名称"}</label>
+            <input data-hpc-pipe-input="projectName" value="${escapeHtml(draft.projectName)}" placeholder="e.g. wheat_cs_v2" />
+          </div>
+          <div class="hpc-field">
+            <label>${isEn ? "Output Server Workspace (--out)" : "输出工作区目录 (--out，可留空自动生成)"}</label>
+            <div class="hpc-input-row">
+              <input data-hpc-pipe-input="outputDir" value="${escapeHtml(draft.outputDir)}" placeholder="/work/cgat_projects/..." />
+              <button type="button" class="button ghost" data-hpc-pipe-pick="outputDir">${isEn ? "Browse" : "浏览"}</button>
+            </div>
+          </div>
+
+          ${mode === "denovo" ? `
+            <div class="hpc-field is-full">
+              <label>${isEn ? "Reference Genome FASTA (--ref)" : "参考基因组 FASTA (--ref) *"}</label>
+              <div class="hpc-input-row">
+                <input data-hpc-pipe-input="referenceFasta" value="${escapeHtml(draft.referenceFasta)}" placeholder="/data/reference.fa" />
+                <button type="button" class="button ghost" data-hpc-pipe-pick="referenceFasta">${isEn ? "Select File" : "选服务器文件"}</button>
+              </div>
+            </div>
+          ` : ""}
+
+          ${mode === "backbone" ? `
+            <div class="hpc-field is-full">
+              <label>${isEn ? "Initial Backbone FASTA (--backbone)" : "初始染色体骨架 FASTA (--backbone) *"}</label>
+              <div class="hpc-input-row">
+                <input data-hpc-pipe-input="backboneFasta" value="${escapeHtml(draft.backboneFasta)}" placeholder="/data/chromosomes.fa" />
+                <button type="button" class="button ghost" data-hpc-pipe-pick="backboneFasta">${isEn ? "Select File" : "选服务器文件"}</button>
+              </div>
+            </div>
+          ` : ""}
+
+          ${mode !== "resume" ? `
+            <div class="hpc-field is-full">
+              <label>${mode === "denovo" ? (isEn ? "De novo Assemblies (--ds, multi-select)" : "De novo 组装 FASTA (--ds，可添加多套组装) *") : (isEn ? "Optional Donor Assemblies (--ds)" : "可选供体组装 FASTA (--ds)")}</label>
+              ${renderPathList("assemblies", draft.assemblies || [], isEn ? "Add Assembly FASTA" : "添加组装 FASTA")}
+            </div>
+          ` : ""}
+
+          <div class="hpc-field is-full">
+            <label>${isEn ? "HiFi Reads (--hifi, optional)" : "HiFi 原始测序读段 (--hifi，可多选)"}</label>
+            ${renderPathList("hifiReads", draft.hifiReads || [], isEn ? "Add HiFi Reads" : "添加 HiFi 读段")}
+          </div>
+
+          <div class="hpc-field is-full">
+            <label>${isEn ? "ONT Reads (--ont, optional)" : "ONT 原始测序读段 (--ont，可多选)"}</label>
+            ${renderPathList("ontReads", draft.ontReads || [], isEn ? "Add ONT Reads" : "添加 ONT 读段")}
+          </div>
+
+          <div class="hpc-field is-full">
+            <label>${isEn ? "Centromere Reference (--cen, optional)" : "着丝粒序列参考 (--cen，可选)"}</label>
+            <div class="hpc-input-row">
+              <input data-hpc-pipe-input="cenFasta" value="${escapeHtml(draft.cenFasta)}" placeholder="/data/centromere.fa" />
+              <button type="button" class="button ghost" data-hpc-pipe-pick="cenFasta">${isEn ? "Select File" : "选文件"}</button>
+            </div>
+          </div>
+
+          <div class="hpc-field is-full">
+            <label>${isEn ? "Gap-Filling Tools (--gapfill-tools)" : "自动补洞工具 (--gapfill-tools)"}</label>
+            <div class="hpc-checkbox-row">
+              ${GAP_TOOL_OPTIONS.map((t) => `
+                <label class="hpc-check-chip">
+                  <input type="checkbox" data-hpc-pipe-gaptool="${t.value}" ${(draft.gapTools || []).includes(t.value) ? "checked" : ""} />
+                  ${escapeHtml(t.label)}
+                </label>
+              `).join("")}
+            </div>
+          </div>
+
+          <div class="hpc-field">
+            <label>${isEn ? "Telomere Tools (--telomere-tools)" : "端粒工具 (--telomere-tools)"}</label>
+            <select data-hpc-pipe-input="telomereTools">
+              <option value="all" ${draft.telomereTools === "all" ? "selected" : ""}>all（全部锁定工具）</option>
+              <option value="none" ${draft.telomereTools === "none" ? "selected" : ""}>none（关闭端粒精修）</option>
+              <option value="" ${draft.telomereTools === "" ? "selected" : ""}>默认（沿用工作区/Server 默认）</option>
+            </select>
+          </div>
+
+          <div class="hpc-field">
+            <label>${isEn ? "Scheduler Profile" : "执行调度器配置 (Profile)"}</label>
+            <select data-hpc-pipe-input="profileId">
+              ${profiles.map((p) => `<option value="${escapeHtml(p.id)}" ${selectedProfileId === p.id ? "selected" : ""}>${escapeHtml(p.name)} (${escapeHtml(p.kind.toUpperCase())}, ${p.cpus}C/${p.memoryGb}G)</option>`).join("")}
+            </select>
+          </div>
+
+          <div class="hpc-field">
+            <label>${isEn ? "Threads override (blank = profile CPUs)" : "线程数（留空默认同 Profile CPU）"}</label>
+            <input type="number" min="1" max="512" data-hpc-pipe-input="threads" value="${escapeHtml(draft.threads)}" placeholder="auto" />
+          </div>
+
+          <div class="hpc-field">
+            <label>${isEn ? "Extra CLI Flags (optional)" : "附加命令行参数（可选）"}</label>
+            <input data-hpc-pipe-input="extraArgs" value="${escapeHtml(draft.extraArgs)}" placeholder="e.g. --minimap-preset asm20" />
+          </div>
+        </div>
+
+        <div class="hpc-profile-actions">
+          <button type="button" class="button ghost" data-hpc-pipe-preview>${isEn ? "Preview Script" : "生成并预览调度脚本"}</button>
+          <button type="button" class="button primary" data-hpc-pipe-submit>${isEn ? "Submit Pipeline Job" : "提交计算任务至作业面板"}</button>
+        </div>
+      </section>
+
+      <section class="hpc-card">
+        <div class="hpc-card-header">
+          <h3>${isEn ? "Generated Script & Pre-flight Activation Preview" : "脚本预览（含环境前置激活与调度指令头，提交前可微调）"}</h3>
+        </div>
+        ${draft.preview ? `
+          ${(draft.preview.warnings || []).map((w) => `<div class="hpc-pill hpc-pill-warn">${escapeHtml(w)}</div>`).join("")}
+          <div class="hpc-field">
+            <label>${isEn ? "Target Server Workspace" : "目标工作区目录"}</label>
+            <code>${escapeHtml(draft.preview.outputDir)}</code>
+          </div>
+          <div class="hpc-field">
+            <label>${isEn ? "Editable Submission Script (optional override)" : "将提交的完整作业脚本（可直接微调）"}</label>
+            <textarea class="hpc-script-editor" rows="20" data-hpc-pipe-script>${escapeHtml(draft.scriptOverride || draft.preview.scriptContent)}</textarea>
+          </div>
+        ` : `<div class="spp-empty">${isEn ? "Fill inputs on the left and click 'Preview Script' to inspect the exact scheduler script & environment activation hook before submission." : "在左侧选择 De novo 组装、参考基因组和 Reads，点击「生成并预览调度脚本」即可检查完整的调度头、环境自动激活钩子和 run.sh 参数。"}</div>`}
+      </section>
+    </div>
+  `;
+}
+
+function renderEnvironmentTab(hpc, isEn) {
+  const m = hpc.managedEnv;
+  const managerChoice = hpc.envManagerChoice || "auto";
+
+  return `
+    <div class="hpc-grid">
+      <section class="hpc-card">
+        <div class="hpc-card-header">
+          <h3>${isEn ? "Managed Environment & Version Control" : "运行环境与版本控制探测"}</h3>
+          <button type="button" class="button ghost" data-hpc-refresh-env>${isEn ? "Re-probe" : "重新检测"}</button>
+        </div>
+
+        ${m ? `
+          <div class="hpc-env-meta">
+            <span class="hpc-pill ${m.installed ? "hpc-pill-ok" : "hpc-pill-warn"}">
+              ${m.installed ? (isEn ? "cgat-server Installed" : "cgat-server 已安装") : (isEn ? "cgat-server Missing" : "未检测到 cgat-server")}
+            </span>
+            ${m.preferredManager ? `<span class="hpc-pill hpc-pill-info">${isEn ? "Preferred Manager:" : "优先管理器："} ${escapeHtml(m.preferredManager)}</span>` : ""}
+            ${m.serverVersion ? `<span class="hpc-pill">Server v${escapeHtml(m.serverVersion)}</span>` : ""}
+          </div>
+
+          <div class="hpc-field">
+            <label>${isEn ? "Pre-flight Activation Command (auto-injected into jobs)" : "前置自动激活命令（打开面板自动解析，提交作业时自动注入）"}</label>
+            <pre class="hpc-log-pre">${escapeHtml(m.activationCommand || (isEn ? "(Not resolved yet — install cgat-server below)" : "（尚未解析到可用环境，请点击下方一键安装 cgat-server）"))}</pre>
+          </div>
+
+          <div class="hpc-field">
+            <label>${isEn ? "Detected Environment Managers (conda / mamba / micromamba / module)" : "检测到的环境/包管理器"}</label>
+            <div class="hpc-tool-list">
+              ${(m.envManagers || []).length
+                ? m.envManagers.map((t) => `<span class="hpc-pill hpc-pill-info" title="${escapeHtml(t.path)}">${escapeHtml(t.name)}${t.version ? ` · ${escapeHtml(t.version)}` : ""}</span>`).join("")
+                : `<span class="hpc-muted">${isEn ? "None detected (install.sh can bootstrap micromamba automatically)" : "未检测到本地管理器（install.sh 可自动引导 micromamba）"}</span>`}
+            </div>
+          </div>
+
+          <div class="hpc-field">
+            <label>${isEn ? "Detected Version Control & Runtime Tools (git / gh / python3)" : "检测到的版本控制与基础工具"}</label>
+            <div class="hpc-tool-list">
+              ${(m.vcsTools || []).map((t) => `<span class="hpc-pill" title="${escapeHtml(t.path)}">${escapeHtml(t.name)}${t.version ? ` · ${escapeHtml(t.version)}` : ""}</span>`).join("")}
+              ${(m.containerTools || []).map((t) => `<span class="hpc-pill" title="${escapeHtml(t.path)}">${escapeHtml(t.name)}</span>`).join("")}
+            </div>
+          </div>
+
+          ${m.gitStatus?.isGitRepo ? `
+            <div class="hpc-field">
+              <label>${isEn ? "Git Repository Status" : "当前 Server Git 仓库状态"}</label>
+              <div class="hpc-env-meta">
+                <span class="hpc-pill">${isEn ? "Branch:" : "分支："} ${escapeHtml(m.gitStatus.branch || "HEAD")}</span>
+                <span class="hpc-pill">Commit: ${escapeHtml(m.gitStatus.commitShort || "")}</span>
+                <span class="hpc-pill ${m.gitStatus.dirty ? "hpc-pill-warn" : "hpc-pill-ok"}">${m.gitStatus.dirty ? (isEn ? "Uncommitted changes" : "有未提交修改") : (isEn ? "Clean" : "工作区干净")}</span>
+              </div>
+            </div>
+          ` : ""}
+        ` : `<div class="spp-empty">${isEn ? "Loading environment diagnostics..." : "正在探测环境与版本控制工具..."}</div>`}
+      </section>
+
+      <section class="hpc-card">
+        <div class="hpc-card-header">
+          <h3>${isEn ? "One-Click Install, Check & Version Update" : "一键安装、体检与随时更新版本"}</h3>
+        </div>
+        <p class="hpc-muted">
+          ${isEn
+            ? "All actions run as tracked jobs with real-time logs. Installs and updates are automatically blocked while production analysis/refinement jobs are active."
+            : "所有安装/体检/更新操作均纳入作业执行面板实时展示日志；当存在运行中的分析或精修作业时，会自动拦截更新以保护正在运行的任务。"}
+        </p>
+
+        <div class="hpc-field">
+          <label>${isEn ? "Package Manager Selection" : "指定包管理器（用于 install.sh）"}</label>
+          <select data-hpc-env-manager>
+            <option value="auto" ${managerChoice === "auto" ? "selected" : ""}>auto（按 mamba → micromamba → conda 自动优先）</option>
+            <option value="mamba" ${managerChoice === "mamba" ? "selected" : ""}>mamba</option>
+            <option value="micromamba" ${managerChoice === "micromamba" ? "selected" : ""}>micromamba</option>
+            <option value="conda" ${managerChoice === "conda" ? "selected" : ""}>conda</option>
+          </select>
+        </div>
+
+        <div class="hpc-profile-actions">
+          <button type="button" class="button ghost" data-hpc-env-action="check">${isEn ? "Run Health Check (install.sh --check)" : "环境体检 (install.sh --check)"}</button>
+          <button type="button" class="button primary" data-hpc-env-action="install">${isEn ? "Install / Repair cgat-server (install.sh)" : "一键安装 / 修复环境 (install.sh)"}</button>
+          <button type="button" class="button ghost" data-hpc-env-action="update">${isEn ? "Update Server Release (update.sh)" : "更新 Server 发行版 (update.sh)"}</button>
+          ${m?.gitStatus?.isGitRepo ? `
+            <button type="button" class="button ghost" data-hpc-env-action="git_pull" ${m.gitStatus.dirty ? "disabled" : ""}>
+              ${isEn ? "Git Fast-Forward Update (git pull)" : "Git 同步最新版本 (git pull --ff-only)"}
+            </button>
+          ` : ""}
+        </div>
+
+        <div class="hpc-field">
+          <label>${isEn ? "Server Root Path" : "当前绑定的 CGAT Server 路径"}</label>
+          <code>${escapeHtml(m?.serverRoot || (isEn ? "(Not configured — start gpm-web with --server-root)" : "（未配置，启动 gpm-web 时请传 --server-root /path/to/GPM2.0/server）"))}</code>
+        </div>
+      </section>
+    </div>
+  `;
+}
+
+function renderJobsAndSchedulersTab(hpc, isEn) {
   const profiles = hpc.profiles || [];
   const editing = hpc.editingProfile;
   const jobs = hpc.jobs || [];
@@ -129,111 +488,81 @@ export function renderHpcJobsPage(state) {
   const activeCount = jobs.filter((j) => !["succeeded", "failed", "cancelled"].includes(j.state)).length;
 
   return `
-    <div class="hpc-jobs-page" data-hpc-jobs-root>
-      <section class="hpc-env-banner">
-        <div>
-          <h2 class="hpc-env-title">${isEn ? "HPC Job Execution & Scheduler Center" : "作业执行面板与调度器管理"}</h2>
-          <div class="hpc-env-meta">
-            ${env ? `
-              <span class="hpc-pill hpc-pill-info">${escapeHtml(env.hostname)} · ${escapeHtml(env.arch)} · ${env.cpuCount} CPUs</span>
-              <span class="hpc-pill hpc-pill-ok">${isEn ? "Detected:" : "自动识别："} ${escapeHtml(env.defaultScheduler.toUpperCase())}</span>
-              ${env.isClusterEnvironment
-                ? `<span class="hpc-pill hpc-pill-warn">${isEn ? "Login-node guard ON" : "登录节点重计算保护已启用"}</span>`
-                : `<span class="hpc-pill">${isEn ? "Workstation / Local Mode" : "单机工作站模式"}</span>`}
-              ${(env.detectedSchedulers || []).map((s) => `<span class="hpc-pill" title="${escapeHtml(s.submitBin || "")}">${escapeHtml(s.kind.toUpperCase())}${s.queues?.length ? ` (${s.queues.length} queues)` : ""}</span>`).join("")}
-            ` : `<span class="hpc-pill">${isEn ? "Detecting HPC environment..." : "正在探测当前集群调度环境..."}</span>`}
-          </div>
+    <div class="hpc-grid">
+      <section class="hpc-card">
+        <div class="hpc-card-header">
+          <h3>${isEn ? "Scheduler Profiles (Auto + Custom)" : "调度器配置（自动识别 + 自定义）"}</h3>
+          <button type="button" class="button primary" data-hpc-new-profile>+ ${isEn ? "New Profile" : "新建配置"}</button>
         </div>
-        <div class="hpc-profile-actions">
-          <button type="button" class="button primary" data-hpc-direct-open ${hpc.directOpenBusy ? "disabled" : ""}>
-            ${hpc.directOpenBusy
-              ? (isEn ? "Opening Server Workspace..." : "正在直开服务器工作区...")
-              : (isEn ? "Direct Open Server Workspace" : "直开服务器工作区（免下 Full 包）")}
-          </button>
-          <button type="button" class="button ghost" data-hpc-redetect>${isEn ? "Re-detect Scheduler" : "重新探测调度器"}</button>
-          <button type="button" class="button ghost" data-hpc-poll>${isEn ? "Refresh Jobs" : "刷新作业状态"}</button>
-        </div>
-      </section>
-
-      ${hpc.directOpenMessage ? `<div class="hpc-direct-open-bar">${escapeHtml(hpc.directOpenMessage)}</div>` : ""}
-      ${hpc.error ? `<div class="spp-error">${escapeHtml(hpc.error)}</div>` : ""}
-
-      <div class="hpc-grid">
-        <section class="hpc-card">
-          <div class="hpc-card-header">
-            <h3>${isEn ? "Scheduler Profiles (Auto + Custom)" : "调度器配置（自动识别 + 自定义）"}</h3>
-            <button type="button" class="button primary" data-hpc-new-profile>+ ${isEn ? "New Profile" : "新建配置"}</button>
-          </div>
-          <div class="hpc-profile-list">
-            ${profiles.map((p) => `
-              <div class="hpc-profile-item ${editing?.id === p.id ? "is-selected" : ""}">
-                <div class="hpc-profile-top">
-                  <strong>${escapeHtml(p.name)}</strong>
-                  <div>
-                    ${p.isDefault ? `<span class="hpc-pill hpc-pill-ok">${isEn ? "Default" : "默认"}</span>` : ""}
-                    <span class="hpc-pill">${escapeHtml(p.kind.toUpperCase())}</span>
-                  </div>
-                </div>
-                <div class="hpc-env-meta">
-                  <span>${p.cpus} CPU / ${p.memoryGb} GB</span>
-                  ${p.queue ? `<span>${isEn ? "Queue" : "队列"}: ${escapeHtml(p.queue)}</span>` : ""}
-                  ${p.walltime ? `<span>${escapeHtml(p.walltime)}</span>` : ""}
-                  ${p.condaEnv ? `<span>conda: ${escapeHtml(p.condaEnv)}</span>` : ""}
-                </div>
-                <div class="hpc-profile-actions">
-                  <button type="button" class="button ghost" data-hpc-dry-run="${escapeHtml(p.id)}">${isEn ? "Dry-Run Probe" : "连通性探针测试"}</button>
-                  <button type="button" class="button ghost" data-hpc-edit-profile="${escapeHtml(p.id)}">${isEn ? "Customize" : "编辑/自定义"}</button>
-                  <button type="button" class="button ghost" data-hpc-delete-profile="${escapeHtml(p.id)}">${isEn ? "Delete" : "删除"}</button>
+        <div class="hpc-profile-list">
+          ${profiles.map((p) => `
+            <div class="hpc-profile-item ${editing?.id === p.id ? "is-selected" : ""}">
+              <div class="hpc-profile-top">
+                <strong>${escapeHtml(p.name)}</strong>
+                <div>
+                  ${p.isDefault ? `<span class="hpc-pill hpc-pill-ok">${isEn ? "Default" : "默认"}</span>` : ""}
+                  <span class="hpc-pill">${escapeHtml(p.kind.toUpperCase())}</span>
                 </div>
               </div>
+              <div class="hpc-env-meta">
+                <span>${p.cpus} CPU / ${p.memoryGb} GB</span>
+                ${p.queue ? `<span>${isEn ? "Queue" : "队列"}: ${escapeHtml(p.queue)}</span>` : ""}
+                ${p.walltime ? `<span>${escapeHtml(p.walltime)}</span>` : ""}
+                ${p.condaEnv ? `<span>env: ${escapeHtml(p.condaEnv)}</span>` : ""}
+              </div>
+              <div class="hpc-profile-actions">
+                <button type="button" class="button ghost" data-hpc-dry-run="${escapeHtml(p.id)}">${isEn ? "Dry-Run Probe" : "连通性探针测试"}</button>
+                <button type="button" class="button ghost" data-hpc-edit-profile="${escapeHtml(p.id)}">${isEn ? "Customize" : "编辑/自定义"}</button>
+                <button type="button" class="button ghost" data-hpc-delete-profile="${escapeHtml(p.id)}">${isEn ? "Delete" : "删除"}</button>
+              </div>
+            </div>
+          `).join("")}
+        </div>
+
+        ${editing ? renderProfileEditor(editing, isEn) : ""}
+      </section>
+
+      <section class="hpc-card">
+        <div class="hpc-card-header">
+          <h3>${isEn ? `Execution Queue (${activeCount} active / ${jobs.length} total)` : `作业执行队列（${activeCount} 活跃 / 共 ${jobs.length} 条）`}</h3>
+          <div class="hpc-tabs">
+            ${[
+              ["all", isEn ? "All" : "全部"],
+              ["active", isEn ? "Active" : "运行/排队"],
+              ["succeeded", isEn ? "Succeeded" : "已完成"],
+              ["failed", isEn ? "Failed" : "失败/取消"],
+            ].map(([val, lbl]) => `
+              <button type="button" class="button ${hpc.statusFilter === val ? "primary" : "ghost"}" data-hpc-filter="${val}">${lbl}</button>
             `).join("")}
           </div>
+        </div>
 
-          ${editing ? renderProfileEditor(editing, isEn) : ""}
-        </section>
-
-        <section class="hpc-card">
-          <div class="hpc-card-header">
-            <h3>${isEn ? `Execution Queue (${activeCount} active / ${jobs.length} total)` : `作业执行队列（${activeCount} 活跃 / 共 ${jobs.length} 条）`}</h3>
-            <div class="hpc-tabs">
-              ${[
-                ["all", isEn ? "All" : "全部"],
-                ["active", isEn ? "Active" : "运行/排队"],
-                ["succeeded", isEn ? "Succeeded" : "已完成"],
-                ["failed", isEn ? "Failed" : "失败/取消"],
-              ].map(([val, lbl]) => `
-                <button type="button" class="button ${hpc.statusFilter === val ? "primary" : "ghost"}" data-hpc-filter="${val}">${lbl}</button>
-              `).join("")}
-            </div>
+        <div class="hpc-jobs-split">
+          <div class="hpc-job-list">
+            ${filteredJobs.length
+              ? filteredJobs.map((job) => `
+                <button type="button" class="hpc-job-row ${selectedJob?.id === job.id ? "is-selected" : ""}" data-hpc-select-job="${escapeHtml(job.id)}">
+                  <div class="hpc-profile-top">
+                    <strong>${escapeHtml(job.title)}</strong>
+                    ${stateBadge(job.state, isEn)}
+                  </div>
+                  <div class="hpc-env-meta">
+                    <span>${escapeHtml(kindLabel(job.kind, isEn))}</span>
+                    <span>${escapeHtml(job.schedulerKind.toUpperCase())}${job.externalJobId ? ` #${escapeHtml(job.externalJobId)}` : ""}</span>
+                  </div>
+                  <div class="hpc-env-meta">
+                    <span>${escapeHtml(job.stageSummary || job.rawStatus || "")}</span>
+                  </div>
+                </button>
+              `).join("")
+              : `<div class="spp-empty">${isEn ? "No jobs yet. Start a Raw Data Pipeline, check your environment, or run a Dry-Run Probe." : "暂无作业记录。可在顶部「从原始数据开始」建项目，或先运行环境体检/连通性探针。"}</div>`}
           </div>
 
-          <div class="hpc-jobs-split">
-            <div class="hpc-job-list">
-              ${filteredJobs.length
-                ? filteredJobs.map((job) => `
-                  <button type="button" class="hpc-job-row ${selectedJob?.id === job.id ? "is-selected" : ""}" data-hpc-select-job="${escapeHtml(job.id)}">
-                    <div class="hpc-profile-top">
-                      <strong>${escapeHtml(job.title)}</strong>
-                      ${stateBadge(job.state, isEn)}
-                    </div>
-                    <div class="hpc-env-meta">
-                      <span>${escapeHtml(kindLabel(job.kind, isEn))}</span>
-                      <span>${escapeHtml(job.schedulerKind.toUpperCase())}${job.externalJobId ? ` #${escapeHtml(job.externalJobId)}` : ""}</span>
-                    </div>
-                    <div class="hpc-env-meta">
-                      <span>${escapeHtml(job.stageSummary || job.rawStatus || "")}</span>
-                    </div>
-                  </button>
-                `).join("")
-                : `<div class="spp-empty">${isEn ? "No jobs yet. Run a Dry-Run Probe to verify your cluster scheduler." : "暂无作业记录。可先点击左侧「连通性探针测试」验证当前调度器配置。"}</div>`}
-            </div>
-
-            <div class="hpc-job-detail">
-              ${selectedJob ? renderJobDetail(selectedJob, hpc, isEn) : `<div class="spp-empty">${isEn ? "Select a job to inspect script and logs." : "点击左侧作业查看提交脚本与实时日志。"}</div>`}
-            </div>
+          <div class="hpc-job-detail">
+            ${selectedJob ? renderJobDetail(selectedJob, hpc, isEn) : `<div class="spp-empty">${isEn ? "Select a job to inspect script and logs." : "点击左侧作业查看提交脚本与实时日志。"}</div>`}
           </div>
-        </section>
-      </div>
+        </div>
+      </section>
     </div>
   `;
 }
@@ -274,7 +603,7 @@ function renderProfileEditor(p, isEn) {
         <input name="account" value="${escapeHtml(p.account || "")}" placeholder="optional" />
       </div>
       <div class="hpc-field">
-        <label>${isEn ? "Conda Environment" : "Conda 环境名"}</label>
+        <label>${isEn ? "Managed Env Name" : "前置激活环境名 (mamba/conda)"}</label>
         <input name="condaEnv" value="${escapeHtml(p.condaEnv || "")}" placeholder="cgat-server" />
       </div>
       <div class="hpc-field">
@@ -324,6 +653,7 @@ function renderProfileEditor(p, isEn) {
 
 function renderJobDetail(job, hpc, isEn) {
   const isTerminal = ["succeeded", "failed", "cancelled"].includes(job.state);
+  const canOpenWorkspace = Boolean(job.serverWorkspaceRoot) && job.state === "succeeded";
   const logText = hpc.logChunk?.jobId === job.id && hpc.logChunk?.stream === hpc.logStream
     ? (hpc.logChunk.content || (isEn ? "(empty log)" : "（日志为空）"))
     : (isEn ? "Loading log..." : "正在读取日志...");
@@ -340,9 +670,11 @@ function renderJobDetail(job, hpc, isEn) {
       </div>
       <div class="hpc-profile-actions">
         ${stateBadge(job.state, isEn)}
+        ${canOpenWorkspace ? `<button type="button" class="button primary" data-hpc-open-job-ws="${escapeHtml(job.serverWorkspaceRoot)}">${isEn ? "Open as GPM Project" : "直接打开为 GPM 项目"}</button>` : ""}
         ${!isTerminal ? `<button type="button" class="button ghost" data-hpc-cancel-job="${escapeHtml(job.id)}">${isEn ? "Cancel Job" : "取消作业"}</button>` : ""}
       </div>
     </div>
+    ${job.serverWorkspaceRoot ? `<div class="hpc-env-meta"><span>${isEn ? "Workspace:" : "工作区："} <code>${escapeHtml(job.serverWorkspaceRoot)}</code></span></div>` : ""}
     ${job.errorMessage ? `<div class="spp-error">${escapeHtml(job.errorMessage)}</div>` : ""}
     <div class="hpc-tabs">
       ${[
@@ -363,13 +695,20 @@ function patchHpcState(store, patch) {
   store.setState({ hpcJobs: { ...prev, ...patch } });
 }
 
+function patchPipelineDraft(store, patch) {
+  const prev = getHpcState(store.getState());
+  const draft = { ...(prev.pipelineDraft || defaultPipelineDraft()), ...patch };
+  store.setState({ hpcJobs: { ...prev, pipelineDraft: draft } });
+}
+
 export async function refreshHpcJobsState(store, { poll = false } = {}) {
   patchHpcState(store, { loading: true, error: "" });
   try {
-    const [detectRes, profilesRes, jobsRes] = await Promise.all([
+    const [detectRes, profilesRes, jobsRes, managedEnv] = await Promise.all([
       detectSchedulers(),
       listSchedulerProfiles(),
       poll ? pollHpcJobs() : listHpcJobs(100),
+      fetchManagedEnvStatus().catch(() => null),
     ]);
     const jobs = jobsRes.items || [];
     const current = getHpcState(store.getState());
@@ -380,6 +719,7 @@ export async function refreshHpcJobsState(store, { poll = false } = {}) {
       loaded: true,
       loading: false,
       environment: detectRes.environment || null,
+      managedEnv,
       profilesPath: profilesRes.profilesPath || detectRes.profilesPath || "",
       profiles: profilesRes.items || [],
       jobs,
@@ -405,16 +745,9 @@ async function loadSelectedJobLog(store, jobId, stream = "stdout") {
   }
 }
 
-async function handleDirectOpenServerWorkspace(store) {
+async function openServerWorkspacePath(store, chosen) {
   const state = store.getState();
   const isEn = state.locale === "en";
-  const chosen = await requestServerPathPicker({
-    mode: "workspace",
-    title: isEn ? "Select Server Workspace or Bundle" : "选择 180 / 服务器上的工作区或交付目录",
-    locale: state.locale,
-  });
-  if (!chosen) return;
-
   patchHpcState(store, {
     directOpenBusy: true,
     directOpenMessage: isEn ? `Inspecting ${chosen}...` : `正在检查 ${chosen}...`,
@@ -473,6 +806,38 @@ async function handleDirectOpenServerWorkspace(store) {
   }
 }
 
+async function handleDirectOpenServerWorkspace(store) {
+  const state = store.getState();
+  const isEn = state.locale === "en";
+  const chosen = await requestServerPathPicker({
+    mode: "workspace",
+    title: isEn ? "Select Server Workspace or Bundle" : "选择 180 / 服务器上的工作区或交付目录",
+    locale: state.locale,
+  });
+  if (!chosen) return;
+  await openServerWorkspacePath(store, chosen);
+}
+
+function buildPipelinePayload(draft) {
+  return {
+    projectName: draft.projectName || "",
+    entryMode: draft.entryMode || "denovo",
+    referenceFasta: draft.referenceFasta || "",
+    backboneFasta: draft.backboneFasta || "",
+    assemblies: draft.assemblies || [],
+    hifiReads: draft.hifiReads || [],
+    ontReads: draft.ontReads || [],
+    cenFasta: draft.cenFasta || "",
+    outputDir: draft.outputDir || "",
+    gapTools: draft.gapTools || [],
+    telomereTools: draft.telomereTools || "",
+    threads: draft.threads ? Number(draft.threads) : null,
+    extraArgs: draft.extraArgs || "",
+    profileId: draft.profileId || "",
+    scriptOverride: draft.scriptOverride ? draft.scriptOverride : null,
+  };
+}
+
 export function bindHpcJobsPage(host, store) {
   const root = host.querySelector("[data-hpc-jobs-root]");
   if (!root) return;
@@ -485,17 +850,33 @@ export function bindHpcJobsPage(host, store) {
   root.addEventListener("click", async (event) => {
     const state = store.getState();
     const current = getHpcState(state);
+    const draft = current.pipelineDraft || defaultPipelineDraft();
     const isEn = state.locale === "en";
+
+    const tabBtn = event.target.closest("[data-hpc-tab]");
+    if (tabBtn) {
+      patchHpcState(store, { activeTab: tabBtn.dataset.hpcTab, error: "" });
+      return;
+    }
 
     if (event.target.closest("[data-hpc-direct-open]")) {
       void handleDirectOpenServerWorkspace(store);
       return;
     }
 
-    if (event.target.closest("[data-hpc-redetect]")) {
+    const openJobWsBtn = event.target.closest("[data-hpc-open-job-ws]");
+    if (openJobWsBtn) {
+      void openServerWorkspacePath(store, openJobWsBtn.dataset.hpcOpenJobWs);
+      return;
+    }
+
+    if (event.target.closest("[data-hpc-redetect]") || event.target.closest("[data-hpc-refresh-env]")) {
       try {
-        const res = await redetectSchedulers();
-        patchHpcState(store, { environment: res.environment, error: "" });
+        const [res, managedEnv] = await Promise.all([
+          redetectSchedulers(),
+          fetchManagedEnvStatus().catch(() => null),
+        ]);
+        patchHpcState(store, { environment: res.environment, managedEnv, error: "" });
       } catch (err) {
         patchHpcState(store, { error: err?.message || String(err) });
       }
@@ -507,6 +888,117 @@ export function bindHpcJobsPage(host, store) {
       return;
     }
 
+    // Environment actions (check / install / update / git_pull)
+    const envActionBtn = event.target.closest("[data-hpc-env-action]");
+    if (envActionBtn) {
+      const action = envActionBtn.dataset.hpcEnvAction;
+      if (action !== "check") {
+        const ok = await requestAppConfirm(
+          isEn
+            ? `Run '${action}' on the managed CGAT Server environment now?`
+            : `确定现在执行环境维护操作「${action}」吗？（将作为受管作业执行并实时展示日志）`,
+          { locale: state.locale },
+        );
+        if (!ok) return;
+      }
+      try {
+        const res = await runManagedEnvAction({
+          action,
+          manager: current.envManagerChoice || "auto",
+          runOnLocal: true,
+        });
+        const job = res.job;
+        const nextJobs = [job, ...(current.jobs || []).filter((j) => j.id !== job.id)];
+        patchHpcState(store, {
+          activeTab: "jobs",
+          jobs: nextJobs,
+          selectedJobId: job.id,
+          error: "",
+        });
+        void loadSelectedJobLog(store, job.id, "stdout");
+      } catch (err) {
+        patchHpcState(store, { error: err?.message || String(err) });
+      }
+      return;
+    }
+
+    // Raw Data Pipeline wizard controls
+    const pipeModeBtn = event.target.closest("[data-hpc-pipe-mode]");
+    if (pipeModeBtn) {
+      patchPipelineDraft(store, { entryMode: pipeModeBtn.dataset.hpcPipeMode, preview: null, scriptOverride: "" });
+      return;
+    }
+
+    const pipePickBtn = event.target.closest("[data-hpc-pipe-pick]");
+    if (pipePickBtn) {
+      const field = pipePickBtn.dataset.hpcPipePick;
+      const isDir = field === "outputDir";
+      const chosen = await requestServerPathPicker({
+        mode: isDir ? "directory" : "file",
+        extensions: isDir ? [] : ["fa", "fasta", "fna", "gz"],
+        locale: state.locale,
+      });
+      if (chosen) {
+        patchPipelineDraft(store, { [field]: chosen, preview: null, scriptOverride: "" });
+      }
+      return;
+    }
+
+    const pipeAddBtn = event.target.closest("[data-hpc-pipe-add]");
+    if (pipeAddBtn) {
+      const field = pipeAddBtn.dataset.hpcPipeAdd;
+      const isReads = field === "hifiReads" || field === "ontReads";
+      const chosen = await requestServerPathPicker({
+        mode: "file",
+        extensions: isReads ? ["fq", "fastq", "fa", "fasta", "gz"] : ["fa", "fasta", "fna", "gz"],
+        locale: state.locale,
+      });
+      if (chosen) {
+        const list = Array.from(new Set([...(draft[field] || []), chosen]));
+        patchPipelineDraft(store, { [field]: list, preview: null, scriptOverride: "" });
+      }
+      return;
+    }
+
+    const pipeRemoveBtn = event.target.closest("[data-hpc-pipe-remove]");
+    if (pipeRemoveBtn) {
+      const field = pipeRemoveBtn.dataset.hpcPipeRemove;
+      const idx = Number(pipeRemoveBtn.dataset.hpcIdx);
+      const list = (draft[field] || []).filter((_, i) => i !== idx);
+      patchPipelineDraft(store, { [field]: list, preview: null, scriptOverride: "" });
+      return;
+    }
+
+    if (event.target.closest("[data-hpc-pipe-preview]")) {
+      try {
+        const preview = await previewRawPipeline(buildPipelinePayload(draft));
+        patchHpcState(store, { error: "" });
+        patchPipelineDraft(store, { preview, scriptOverride: preview.scriptContent });
+      } catch (err) {
+        patchHpcState(store, { error: err?.message || String(err) });
+      }
+      return;
+    }
+
+    if (event.target.closest("[data-hpc-pipe-submit]")) {
+      try {
+        const res = await submitRawPipeline(buildPipelinePayload(draft));
+        const job = res.job;
+        const nextJobs = [job, ...(current.jobs || []).filter((j) => j.id !== job.id)];
+        patchHpcState(store, {
+          activeTab: "jobs",
+          jobs: nextJobs,
+          selectedJobId: job.id,
+          error: "",
+        });
+        void loadSelectedJobLog(store, job.id, "stdout");
+      } catch (err) {
+        patchHpcState(store, { error: err?.message || String(err) });
+      }
+      return;
+    }
+
+    // Scheduler profiles & job list actions
     if (event.target.closest("[data-hpc-new-profile]")) {
       const defKind = current.environment?.defaultScheduler || "donau";
       patchHpcState(store, { editingProfile: createEmptyProfile(defKind) });
@@ -608,18 +1100,44 @@ export function bindHpcJobsPage(host, store) {
     }
   });
 
-  const kindSelect = root.querySelector("[data-hpc-kind-select]");
-  kindSelect?.addEventListener("change", () => {
-    const current = getHpcState(store.getState());
-    if (!current.editingProfile) return;
-    const nextKind = kindSelect.value;
-    patchHpcState(store, {
-      editingProfile: {
-        ...current.editingProfile,
-        kind: nextKind,
-        custom: nextKind === "custom" ? (current.editingProfile.custom || defaultCustomConfig()) : null,
-      },
-    });
+  // Live form state sync without losing cursor on text fields
+  root.addEventListener("change", (event) => {
+    const target = event.target;
+    if (target.matches("[data-hpc-env-manager]")) {
+      patchHpcState(store, { envManagerChoice: target.value });
+      return;
+    }
+    if (target.matches("[data-hpc-pipe-gaptool]")) {
+      const current = getHpcState(store.getState());
+      const draft = current.pipelineDraft || defaultPipelineDraft();
+      const val = target.dataset.hpcPipeGaptool;
+      const next = target.checked
+        ? Array.from(new Set([...(draft.gapTools || []), val]))
+        : (draft.gapTools || []).filter((x) => x !== val);
+      patchPipelineDraft(store, { gapTools: next, preview: null, scriptOverride: "" });
+      return;
+    }
+    if (target.matches("[data-hpc-pipe-input]")) {
+      const key = target.dataset.hpcPipeInput;
+      patchPipelineDraft(store, { [key]: target.value });
+      return;
+    }
+    if (target.matches("[data-hpc-pipe-script]")) {
+      patchPipelineDraft(store, { scriptOverride: target.value });
+      return;
+    }
+    if (target.matches("[data-hpc-kind-select]")) {
+      const current = getHpcState(store.getState());
+      if (!current.editingProfile) return;
+      const nextKind = target.value;
+      patchHpcState(store, {
+        editingProfile: {
+          ...current.editingProfile,
+          kind: nextKind,
+          custom: nextKind === "custom" ? (current.editingProfile.custom || defaultCustomConfig()) : null,
+        },
+      });
+    }
   });
 
   const form = root.querySelector("[data-hpc-profile-form]");

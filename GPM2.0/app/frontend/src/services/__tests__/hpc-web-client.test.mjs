@@ -113,3 +113,51 @@ test("hpc-jobs-page renders detected scheduler, custom profile editor, and job l
   assert.match(html, /customSubmitCmd/);
   assert.match(html, /scheduler_profile_ok=true/);
 });
+
+test("hpc-jobs-page renders raw-data pipeline wizard and environment/VCS manager tabs", () => {
+  const pipeHtml = renderHpcJobsPage({
+    locale: "zh",
+    hpcJobs: {
+      loaded: true,
+      activeTab: "pipeline",
+      profiles: [{ id: "p1", name: "180-x86", kind: "donau", cpus: 32, memoryGb: 128, isDefault: true }],
+      pipelineDraft: {
+        projectName: "wheat_cs",
+        entryMode: "denovo",
+        referenceFasta: "/data/ref.fa",
+        assemblies: ["/data/asm1.fa"],
+        hifiReads: ["/data/hifi.fq.gz"],
+        ontReads: [],
+        gapTools: ["degap", "quartet"],
+        telomereTools: "all",
+      },
+      jobs: [],
+    },
+  });
+  assert.match(pipeHtml, /参考基因组 FASTA/);
+  assert.match(pipeHtml, /\/data\/asm1\.fa/);
+  assert.match(pipeHtml, /\/data\/hifi\.fq\.gz/);
+
+  const envHtml = renderHpcJobsPage({
+    locale: "zh",
+    hpcJobs: {
+      loaded: true,
+      activeTab: "environment",
+      managedEnv: {
+        envName: "cgat-server",
+        installed: true,
+        preferredManager: "mamba",
+        activationCommand: "eval \"$(mamba shell hook --shell bash)\" && mamba activate 'cgat-server'",
+        serverRoot: "/work/GPM2.0/server",
+        envManagers: [{ name: "mamba", path: "/opt/mamba/bin/mamba", version: "mamba 1.5" }],
+        vcsTools: [{ name: "git", path: "/usr/bin/git", version: "git version 2.43" }],
+        gitStatus: { isGitRepo: true, branch: "feat/gpm-hpc-web", commitShort: "b9e9d472", dirty: false },
+      },
+      jobs: [],
+    },
+  });
+  assert.match(envHtml, /cgat-server 已安装/);
+  assert.match(envHtml, /mamba activate/);
+  assert.match(envHtml, /git pull --ff-only/);
+  assert.match(envHtml, /install\.sh --check/);
+});

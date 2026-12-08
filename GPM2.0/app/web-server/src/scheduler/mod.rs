@@ -179,6 +179,9 @@ fn default_walltime() -> String {
 #[serde(rename_all = "snake_case")]
 pub enum JobKind {
     DryRunProbe,
+    EnvCheck,
+    EnvInstall,
+    ServerUpdate,
     ServerPipeline,
     ServerResume,
     ManualRefinement,
@@ -189,6 +192,9 @@ impl JobKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::DryRunProbe => "dry_run_probe",
+            Self::EnvCheck => "env_check",
+            Self::EnvInstall => "env_install",
+            Self::ServerUpdate => "server_update",
             Self::ServerPipeline => "server_pipeline",
             Self::ServerResume => "server_resume",
             Self::ManualRefinement => "manual_refinement",
@@ -199,6 +205,9 @@ impl JobKind {
     pub fn from_str(s: &str) -> Self {
         match s {
             "dry_run_probe" => Self::DryRunProbe,
+            "env_check" => Self::EnvCheck,
+            "env_install" => Self::EnvInstall,
+            "server_update" => Self::ServerUpdate,
             "server_pipeline" => Self::ServerPipeline,
             "server_resume" => Self::ServerResume,
             "manual_refinement" => Self::ManualRefinement,
@@ -208,7 +217,10 @@ impl JobKind {
     }
 
     pub fn is_heavy_compute(&self) -> bool {
-        !matches!(self, Self::DryRunProbe)
+        !matches!(
+            self,
+            Self::DryRunProbe | Self::EnvCheck | Self::EnvInstall | Self::ServerUpdate
+        )
     }
 }
 

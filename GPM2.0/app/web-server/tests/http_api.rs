@@ -147,4 +147,21 @@ async fn enforces_token_auth_and_exposes_hpc_web_endpoints() {
     assert_eq!(fs_resp.status(), StatusCode::OK);
     let fs_json = read_json(fs_resp).await;
     assert!(fs_json["currentPath"].is_string());
+
+    // 6. Managed environment & VCS probe endpoint works
+    let env_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/env/status")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(env_resp.status(), StatusCode::OK);
+    let env_json = read_json(env_resp).await;
+    assert_eq!(env_json["envName"], "cgat-server");
+    assert!(env_json["vcsTools"].is_array());
 }

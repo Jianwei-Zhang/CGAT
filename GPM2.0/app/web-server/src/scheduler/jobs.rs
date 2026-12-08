@@ -90,6 +90,10 @@ impl JobManager {
         &self.profiles
     }
 
+    pub fn jobs_root(&self) -> &Path {
+        &self.jobs_root
+    }
+
     pub fn preview_script(
         &self,
         spec: &JobSpec,

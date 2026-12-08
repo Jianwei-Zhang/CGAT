@@ -211,3 +211,28 @@ export function getLinkedServerWorkspaces(workspaceRoot = "") {
   const qs = workspaceRoot ? `?workspaceRoot=${encodeURIComponent(workspaceRoot)}` : "";
   return requestJson(`/api/links${qs}`, { method: "GET" });
 }
+
+export function fetchManagedEnvStatus() {
+  return requestJson("/api/env/status", { method: "GET" });
+}
+
+export function runManagedEnvAction(payload) {
+  return requestJson("/api/env/action", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function previewRawPipeline(payload) {
+  return requestJson("/api/pipeline/preview", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function submitRawPipeline(payload) {
+  return requestJson("/api/pipeline/submit", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}

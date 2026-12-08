@@ -20,7 +20,9 @@ use tokio::sync::broadcast;
 use tower_http::services::ServeDir;
 
 use crate::auth::{AuthManager, auth_middleware, login_handler};
+use crate::environment::{EnvActionRequest, probe_managed_environment, submit_environment_action};
 use crate::fs_browse::{FsListRequest, inspect_server_workspace, list_directory};
+use crate::pipeline::{RawPipelineRequest, preview_pipeline, submit_pipeline};
 use crate::rpc::{AppHandle, WorkspaceWriteLocks, execute_rpc};
 use crate::scheduler::SchedulerProfile;
 use crate::scheduler::jobs::JobManager;
@@ -106,6 +108,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/jobs/{id}", get(jobs_get_handler))
         .route("/api/jobs/{id}/logs", get(jobs_logs_handler))
         .route("/api/jobs/{id}/cancel", post(jobs_cancel_handler))
+        .route("/api/env/status", get(env_status_handler))
+        .route("/api/env/action", post(env_action_handler))
+        .route("/api/pipeline/preview", post(pipeline_preview_handler))
+        .route("/api/pipeline/submit", post(pipeline_submit_handler))
         .route(
             "/api/links",
             get(links_get_handler).post(links_upsert_handler),
@@ -149,6 +155,8 @@ async fn capabilities_handler(State(state): State<AppState>) -> Json<Value> {
             "schedulerAutoDetect": true,
             "schedulerCustom": true,
             "directServerWorkspaceOpen": true,
+            "environmentManager": true,
+            "rawDataPipelineWizard": true,
         }
     }))
 }
@@ -346,6 +354,55 @@ async fn jobs_cancel_handler(
     match tokio::task::spawn_blocking(move || jobs.cancel_job(&id)).await {
         Ok(Ok(job)) => (StatusCode::OK, Json(json!({ "job": job }))).into_response(),
         Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, "JOB_CANCEL_ERROR", format!("{err:#}")),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
+    }
+}
+
+async fn env_status_handler(State(state): State<AppState>) -> Response {
+    let srv = state.server_root.clone();
+    match tokio::task::spawn_blocking(move || probe_managed_environment(srv.as_deref(), "cgat-server")).await {
+        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "ENV_PROBE_ERROR", err.to_string()),
+    }
+}
+
+async fn env_action_handler(
+    State(state): State<AppState>,
+    Json(req): Json<EnvActionRequest>,
+) -> Response {
+    let jobs = Arc::clone(&state.jobs);
+    let srv = state.server_root.clone();
+    match tokio::task::spawn_blocking(move || submit_environment_action(&jobs, srv.as_deref(), &req)).await {
+        Ok(Ok(job)) => (StatusCode::OK, Json(json!({ "job": job }))).into_response(),
+        Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, "ENV_ACTION_ERROR", format!("{err:#}")),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
+    }
+}
+
+async fn pipeline_preview_handler(
+    State(state): State<AppState>,
+    Json(req): Json<RawPipelineRequest>,
+) -> Response {
+    let jobs = Arc::clone(&state.jobs);
+    let srv = state.server_root.clone();
+    let ws = state.workspace_root.clone();
+    match tokio::task::spawn_blocking(move || preview_pipeline(&req, srv.as_deref(), &ws, &jobs)).await {
+        Ok(Ok(preview)) => (StatusCode::OK, Json(preview)).into_response(),
+        Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, "PIPELINE_PREVIEW_ERROR", format!("{err:#}")),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
+    }
+}
+
+async fn pipeline_submit_handler(
+    State(state): State<AppState>,
+    Json(req): Json<RawPipelineRequest>,
+) -> Response {
+    let jobs = Arc::clone(&state.jobs);
+    let srv = state.server_root.clone();
+    let ws = state.workspace_root.clone();
+    match tokio::task::spawn_blocking(move || submit_pipeline(&req, srv.as_deref(), &ws, &jobs)).await {
+        Ok(Ok(job)) => (StatusCode::OK, Json(json!({ "job": job }))).into_response(),
+        Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, "PIPELINE_SUBMIT_ERROR", format!("{err:#}")),
         Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
     }
 }

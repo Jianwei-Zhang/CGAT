@@ -291,6 +291,80 @@
   background: var(--theme-blue-surface, #eff6ff);
 }
 
+.hpc-subnav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.hpc-input-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.hpc-input-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.hpc-path-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle, #e2e8f0);
+  background: var(--surface-subtle, #f8fafc);
+}
+
+.hpc-path-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--surface-card, #fff);
+  border: 1px solid var(--border-subtle, #e2e8f0);
+  font-family: ui-monospace, monospace;
+  font-size: 11.5px;
+  word-break: break-all;
+}
+
+.hpc-checkbox-row,
+.hpc-tool-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.hpc-check-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-default, #cbd5e1);
+  background: var(--surface-subtle, #f8fafc);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.hpc-muted {
+  font-size: 12px;
+  color: var(--text-muted, #64748b);
+  margin: 0;
+}
+
+.hpc-script-editor {
+  width: 100%;
+  box-sizing: border-box;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
 /* Server Path Picker Dialog */
 .server-path-dialog {
   width: min(860px, 94vw);

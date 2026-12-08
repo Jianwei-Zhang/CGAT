@@ -160,10 +160,24 @@ pub fn render_job_script(spec: &JobSpec, profile: &SchedulerProfile) -> Rendered
 
     if !profile.conda_env.trim().is_empty() {
         let env_name = profile.conda_env.trim();
-        lines.push("# Activate configured conda environment if conda is available".to_string());
-        lines.push("if command -v conda >/dev/null 2>&1; then".to_string());
+        let quoted = shell_quote(env_name);
+        lines.push("# Pre-flight environment activation (auto-detect mamba / micromamba / conda)".to_string());
+        lines.push("if command -v mamba >/dev/null 2>&1; then".to_string());
+        lines.push("  eval \"$(mamba shell hook --shell bash)\"".to_string());
+        lines.push(format!("  mamba activate {quoted} || conda activate {quoted} || true"));
+        lines.push("elif command -v micromamba >/dev/null 2>&1; then".to_string());
+        lines.push("  eval \"$(micromamba shell hook -s bash)\"".to_string());
+        lines.push(format!("  micromamba activate {quoted} || true"));
+        lines.push("elif command -v conda >/dev/null 2>&1; then".to_string());
         lines.push("  eval \"$(conda shell.bash hook)\"".to_string());
-        lines.push(format!("  conda activate {}", shell_quote(env_name)));
+        lines.push(format!("  conda activate {quoted} || true"));
+        lines.push("else".to_string());
+        lines.push(format!("  for _gpm_env_dir in \"$HOME/.local/share/micromamba/envs/{env_name}\" \"$HOME/miniforge3/envs/{env_name}\" \"$HOME/mambaforge/envs/{env_name}\" \"$HOME/miniconda3/envs/{env_name}\"; do"));
+        lines.push("    if [ -d \"$_gpm_env_dir/bin\" ]; then".to_string());
+        lines.push("      export PATH=\"$_gpm_env_dir/bin:$PATH\"".to_string());
+        lines.push("      break".to_string());
+        lines.push("    fi".to_string());
+        lines.push("  done".to_string());
         lines.push("fi".to_string());
     }
 
