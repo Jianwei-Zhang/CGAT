@@ -253,7 +253,13 @@ class AssignmentPolicy:
 
     def verify_cached_evidence(self, stage):
         from .stage_io import workspace_join, checkpoint_suppression
-        from .repair_structural import bound_file, guideless_inputs, matrix_pairs, rival_pair_files
+        from .repair_structural import (
+            _guideless_inputs_and_sizes,
+            _load_repair_stamps,
+            bound_file,
+            matrix_pairs,
+            rival_pair_files,
+        )
 
         root = self.locus.root
         if self.locality_active:
@@ -271,6 +277,10 @@ class AssignmentPolicy:
         for c in audit:
             if p := c.get("assignment_anchor_proof"):
                 used.update(s["segment"]["dataset_name"] for flank in p["flanks"] for s in flank)
+        verified = set()
+        stamps = None
+        matrix = None
+        matrix_sizes = None
         producers = ("step1",) if stage == "step1" else ("step1", "step2")
         for producer in producers:
             cp = json.loads(workspace_join(root, f"grt/checkpoints/{producer}.json").read_bytes())
@@ -278,18 +288,30 @@ class AssignmentPolicy:
             if requested:
                 selection = json.loads(workspace_join(root, "metadata/grt_q0_selection.json").read_bytes())["construction"]
                 used.update(selection['evidence'])  # uniqueness depends on the other frozen datasets too
-                _, matrix = guideless_inputs(root, self.prepare)
-                matrix_pairs(root, matrix, requested)
+                if matrix is None:
+                    _, matrix, matrix_sizes = _guideless_inputs_and_sizes(root, self.prepare)
+                    stamps = _load_repair_stamps(root, matrix=matrix, base_stamps=self.locus._stamps())
+                matrix_pairs(
+                    root, matrix, requested,
+                    stamps=stamps, verified=verified, sizes=matrix_sizes, verify_only=True,
+                )
                 for chrom in {c for c, _ in requested}:
-                    list(rival_pair_files(root, matrix, chrom, {ds for c, ds in requested if c == chrom}))
+                    list(
+                        rival_pair_files(
+                            root, matrix, chrom, {ds for c, ds in requested if c == chrom},
+                            stamps=stamps, verified=verified, sizes=matrix_sizes,
+                        )
+                    )
         if used:
-            bound_file(self.locus.refpath, self.locus.inputs)
+            if stamps is None:
+                stamps = dict(self.locus._stamps())
+            bound_file(self.locus.refpath, self.locus.inputs, stamps=stamps, verified=verified)
             for ds in used:
                 path = workspace_join(root, f"runs/{ds}_vs_ref/result.paf")
-                bound_file(path, self.locus.inputs)
+                bound_file(path, self.locus.inputs, stamps=stamps, verified=verified)
                 command = path.with_name("command.sh")
                 if command in self.locus.inputs:
-                    bound_file(command, self.locus.inputs)
+                    bound_file(command, self.locus.inputs, stamps=stamps, verified=verified)
 
     def annotate(self, candidates, role, *, preliminary=False):
         for candidate in candidates:
@@ -419,8 +441,12 @@ class LocusEvidence:
         self.sources = sources
         self.root = root
         self.inputs = {workspace_join(root, r["path"]): r["sha256"] for r in inputs}
-        self.refpath = workspace_join(
-            root, read_single(workspace_join(root, "metadata/reference.tsv"))["fasta_relpath"]
+        ref_row = read_single(workspace_join(root, "metadata/reference.tsv"))
+        self.refpath = workspace_join(root, ref_row["fasta_relpath"])
+        self.reffaipath = (
+            workspace_join(root, ref_row["fai_relpath"])
+            if ref_row.get("fai_relpath")
+            else self.refpath.with_name(self.refpath.name + ".fai")
         )
         self.reference = None
         self.competition = {}
@@ -431,7 +457,7 @@ class LocusEvidence:
         self.receipt_v2 = False
         self._input_stamps = None
 
-    def _stamp_for(self, path):
+    def _stamps(self):
         if self._input_stamps is None:
             try:
                 from runtime_verification import load_donor_freeze_seal
@@ -440,7 +466,10 @@ class LocusEvidence:
             from .stage_io import sha256_file
             seal = load_donor_freeze_seal(self.root, hasher=sha256_file)
             self._input_stamps = seal["input_stamps"] if seal is not None else {}
-        return self._input_stamps.get(path.resolve())
+        return self._input_stamps
+
+    def _stamp_for(self, path):
+        return self._stamps().get(path.resolve())
 
     def secondary_limit(self, ds):
         if self.receipt_v2:
@@ -470,8 +499,10 @@ class LocusEvidence:
 
     def reference_bases(self):
         if self.reference is not None:
-            return sum(map(len, self.reference.values())) if isinstance(next(iter(self.reference.values()), ""), str) \
-                else sum(self.reference.values())
+            first = next(iter(self.reference.values()), None)
+            if first is None:
+                return 0
+            return sum(self.reference.values()) if isinstance(first, int) else sum(map(len, self.reference.values()))
         from .reference_locality import reference_length_total
 
         return reference_length_total(self.refpath)
@@ -605,7 +636,8 @@ class LocusEvidence:
                     hasher=sha256_file,
                 ):
                     raise Q0EvidenceError("full reference changed")
-                self.reference = dict(read_fasta(self.refpath))
+                from .repair_structural import _open_reference_fasta
+                self.reference = _open_reference_fasta(self.refpath, fai_path=getattr(self, "reffaipath", None))
             limit = self.secondary_limit(seg["dataset_name"])
             if not limit:
                 return None

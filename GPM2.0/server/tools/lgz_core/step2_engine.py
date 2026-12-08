@@ -9,6 +9,11 @@ try:
 except ModuleNotFoundError:
     from ..workspace_layout import workspace_join
 
+try:
+    from run_resources import execution_threads
+except ModuleNotFoundError:
+    from ..run_resources import execution_threads
+
 
 from .repair_common import *
 from .source_store import IndexedSourceCatalog, LazyDonorRecords
@@ -1293,6 +1298,7 @@ def run_step2(
                 sources,
                 minimap,
                 authorization,
+                threads=execution_threads(threads),
             )
             for chrom in {e["chr"] for e in late_events}:
                 output_records[chrom] = path_sequence(output_paths[chrom], sources)

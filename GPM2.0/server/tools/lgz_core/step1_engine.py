@@ -805,6 +805,7 @@ def run_step1(
         if precedence == STAGE0_BEFORE_MUMMER:
             input_paths, early_events, early_evidence = stage0_dovetails(
                 server_dir, temporary, run_id, input_paths, original_gaps, sources, minimap, authorization,
+                threads=execution_threads(threads),
             )
         working_axis = "after_stage0_dovetail" if early_events else "q0"
         cuts = Stage0Cuts(early_events)

@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 from bisect import bisect_right
+from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
+import operator
+from threading import Lock
+from weakref import finalize
 
 from .repair_common import *
 from .structural_support import OverlapSupport, self_context_lines, equivalent_sequence_context
@@ -1259,17 +1264,26 @@ def fence_resolution_partitions(candidates, clipped, needed=None):
     return needed
 
 
-def guideless_inputs(root, freeze_cp):
-    """Digests are from the prepare receipt, not calculated as new authority on resume."""
+def _guideless_inputs_and_sizes(root, freeze_cp):
+    """Digests and optional recorded sizes from the prepare receipt, never new authority."""
     manifest = workspace_join(root, "metadata/grt_q0_evidence.json")
     matrix = {}
+    sizes = {}
     if digest := freeze_cp.get("repair_matrix_manifest_sha256"):
         if sha256_file(manifest) != digest:
             fail("bound chromosome alignment manifest changed")
-        matrix = {
-            workspace_join(root, r["path"]): r["sha256"] for r in json.loads(manifest.read_bytes())["inputs"]
-        }
+        for r in json.loads(manifest.read_bytes())["inputs"]:
+            p = workspace_join(root, r["path"])
+            matrix[p] = r["sha256"]
+            if type(r.get("size")) is int and r["size"] >= 0:
+                sizes[p.resolve()] = r["size"]
     inputs = {workspace_join(root, r["path"]): r["sha256"] for r in freeze_cp["inputs"]}
+    return inputs, matrix, sizes
+
+
+def guideless_inputs(root, freeze_cp):
+    """Digests are from the prepare receipt, not calculated as new authority on resume."""
+    inputs, matrix, _ = _guideless_inputs_and_sizes(root, freeze_cp)
     return inputs, matrix
 
 
@@ -1278,17 +1292,563 @@ _COMPAT_BATCH_RUNNER_SHAS = frozenset({
 })
 
 
-def bound_file(path, inventory, *, stamps=None):
+def _load_repair_stamps(root, matrix=None, *, base_stamps=None):
+    """Load verified (size, mtime_ns) stamps from authenticated donor_freeze and bound q0_chr checkpoints."""
+    try:
+        from runtime_verification import is_valid_stat_stamp, load_donor_freeze_seal
+    except ModuleNotFoundError:
+        from ..runtime_verification import is_valid_stat_stamp, load_donor_freeze_seal
+    root_resolved = Path(root).resolve()
+    stamps = {}
+    if base_stamps is not None:
+        stamps.update(base_stamps)
+    else:
+        seal = load_donor_freeze_seal(root, hasher=sha256_file)
+        if seal is not None:
+            stamps.update(seal.get("input_stamps") or {})
+            for resolved, stamp in (seal.get("output_stamps") or {}).items():
+                stamps.setdefault(resolved, stamp)
+    if matrix:
+        cp_dir = workspace_join(root, ".runtime/run_all/checkpoints").resolve()
+        matrix_resolved = {p.resolve() for p in matrix}
+        for cp_path, expected_sha in matrix.items():
+            try:
+                cp_resolved = cp_path.resolve()
+            except OSError:
+                continue
+            if cp_resolved.parent != cp_dir or cp_resolved.suffix != ".json":
+                continue
+            if not cp_path.is_file() or cp_path.is_symlink():
+                continue
+            try:
+                if sha256_file(cp_path) != expected_sha:
+                    continue
+                cp = json.loads(cp_path.read_bytes())
+            except (OSError, UnicodeError, ValueError):
+                continue
+            if (
+                not isinstance(cp, dict)
+                or cp.get("status") != "success"
+                or cp.get("kind") != "q0_chromosome_alignments"
+            ):
+                continue
+            for rec in cp.get("outputs") or ():
+                if not isinstance(rec, dict):
+                    continue
+                rel = rec.get("path")
+                stamp = [rec.get("size"), rec.get("mtime_ns")]
+                if not isinstance(rel, str) or not is_valid_stat_stamp(stamp):
+                    continue
+                try:
+                    target = workspace_join(root, rel).resolve()
+                except (OSError, ValueError):
+                    continue
+                if target.is_relative_to(root_resolved) and target in matrix_resolved:
+                    stamps.setdefault(target, stamp)
+    return stamps
+
+
+def _dovetail_workers(threads=None, *, cap=16):
+    if threads is None:
+        try:
+            from run_resources import execution_threads
+        except ModuleNotFoundError:
+            from ..run_resources import execution_threads
+        available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+        budget = execution_threads(available)
+    else:
+        budget = int(threads)
+    return max(1, min(budget, cap))
+
+
+def bound_file(path, inventory, *, stamps=None, verified=None, sizes=None):
     try:
         from runtime_verification import verify_sealed_file
     except ModuleNotFoundError:
         from ..runtime_verification import verify_sealed_file
-    stamp = stamps.get(path.resolve()) if stamps else None
-    if path not in inventory or not verify_sealed_file(
-        path, inventory[path], stamp=stamp, check_header=True, hasher=sha256_file
+    if path not in inventory:
+        fail(f"missing or changed repair evidence: {path.name}")
+    expected = inventory[path]
+    resolved = path.resolve()
+    cache_key = (resolved, expected)
+    if verified is not None and cache_key in verified:
+        return path
+    stamp = None
+    if stamps:
+        stamp = stamps.get(resolved)
+        if stamp is None:
+            stamp = stamps.get(path)
+    if stamp is None and sizes:
+        expected_size = sizes.get(resolved)
+        if expected_size is None:
+            expected_size = sizes.get(path)
+        if type(expected_size) is int:
+            try:
+                if path.stat().st_size != expected_size:
+                    stamp = [expected_size, -1]
+            except OSError:
+                fail(f"missing or changed repair evidence: {path.name}")
+    if not verify_sealed_file(
+        path, expected, stamp=stamp, check_header=True, hasher=sha256_file
     ):
         fail(f"missing or changed repair evidence: {path.name}")
+    if verified is not None:
+        verified.add(cache_key)
     return path
+
+
+def _verify_bound_files(paths, inventory, *, stamps=None, verified=None, sizes=None, workers=1):
+    """Verify unique paths in deterministic order, parallelizing only under strict hashing."""
+    try:
+        from runtime_verification import strict_verify
+    except ModuleNotFoundError:
+        from ..runtime_verification import strict_verify
+    unique = []
+    seen = set()
+    for p in paths:
+        if p not in inventory:
+            fail(f"missing or changed repair evidence: {p.name}")
+        key = (p.resolve(), inventory[p])
+        if key in seen or (verified is not None and key in verified):
+            continue
+        seen.add(key)
+        unique.append((p, key))
+    if not unique:
+        return
+    if workers > 1 and len(unique) > 1 and strict_verify():
+        with ThreadPoolExecutor(max_workers=min(len(unique), workers)) as pool:
+            list(
+                pool.map(
+                    lambda item: bound_file(
+                        item[0], inventory, stamps=stamps, verified=None, sizes=sizes
+                    ),
+                    unique,
+                )
+            )
+        if verified is not None:
+            for _, key in unique:
+                verified.add(key)
+    else:
+        for p, _ in unique:
+            bound_file(p, inventory, stamps=stamps, verified=verified, sizes=sizes)
+
+
+def _pread_exact(fd: int, size: int, offset: int) -> bytes:
+    if size <= 0:
+        return b""
+    chunks = []
+    remaining = size
+    pos = offset
+    while remaining > 0:
+        chunk = os.pread(fd, min(remaining, 1 << 24), pos)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        got = len(chunk)
+        remaining -= got
+        pos += got
+    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+
+
+class _FdHolder:
+    __slots__ = ("path", "fd", "__weakref__")
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.fd = os.open(path, os.O_RDONLY)
+        finalize(self, os.close, self.fd)
+
+
+class _LazyReferenceSeq:
+    """Read-only FAI-backed chromosome view with str-compatible slicing and find()."""
+
+    __slots__ = ("_fd_holder", "length", "offset", "linebases", "linewidth", "_full", "_lock")
+
+    def __init__(self, fd_holder: _FdHolder, length: int, offset: int, linebases: int, linewidth: int):
+        self._fd_holder = fd_holder
+        self.length = length
+        self.offset = offset
+        self.linebases = linebases
+        self.linewidth = linewidth
+        self._full: str | None = None
+        self._lock = Lock()
+
+    def __len__(self) -> int:
+        return self.length
+
+    def _read_slice(self, start: int, end: int) -> str:
+        if start >= end:
+            return ""
+        lo, hi = start, end - 1
+        a = self.offset + (lo // self.linebases) * self.linewidth + (lo % self.linebases)
+        z = self.offset + (hi // self.linebases) * self.linewidth + (hi % self.linebases) + 1
+        raw = _pread_exact(self._fd_holder.fd, z - a, a)
+        data = raw.translate(None, b"\r\n")
+        if len(data) != end - start or b">" in data or b" " in data or b"\t" in data:
+            fail(f"invalid reference FASTA line geometry: {self._fd_holder.path}")
+        try:
+            return data.decode("ascii").upper()
+        except UnicodeDecodeError:
+            fail(f"invalid reference FASTA encoding: {self._fd_holder.path}")
+
+    def _materialize(self) -> str:
+        full = self._full
+        if full is None:
+            with self._lock:
+                full = self._full
+                if full is None:
+                    full = self._read_slice(0, self.length)
+                    self._full = full
+        return full
+
+    def __getitem__(self, index):
+        full = self._full
+        if full is not None:
+            return full[index]
+        if not isinstance(index, slice):
+            i = operator.index(index)
+            if i < 0:
+                i += self.length
+            if not 0 <= i < self.length:
+                raise IndexError("reference index out of range")
+            return self._read_slice(i, i + 1)
+        start, end, step = index.indices(self.length)
+        if step == 1:
+            return self._read_slice(start, end)
+        if step == -1:
+            if start <= end:
+                return ""
+            return self._read_slice(end + 1, start + 1)[::-1]
+        return self._materialize()[index]
+
+    def find(self, sub: str, start: int = 0, end: int | None = None) -> int:
+        return self._materialize().find(sub, start, self.length if end is None else end)
+
+    def __contains__(self, sub: str) -> bool:
+        return self.find(sub) >= 0
+
+    def __str__(self) -> str:
+        return self._materialize()
+
+    def __eq__(self, other) -> bool:
+        if isinstance(other, str):
+            return len(other) == self.length and self._materialize() == other
+        if isinstance(other, _LazyReferenceSeq):
+            return self.length == other.length and self._materialize() == other._materialize()
+        return NotImplemented
+
+
+class _LazyReferenceFasta(Mapping):
+    def __init__(self, records: dict[str, _LazyReferenceSeq]):
+        self._records = records
+
+    def __getitem__(self, key: str) -> _LazyReferenceSeq:
+        return self._records[key]
+
+    def __iter__(self):
+        return iter(self._records)
+
+    def __len__(self) -> int:
+        return len(self._records)
+
+
+def _open_reference_fasta(path: Path, fai_path: Path | None = None, *, min_bytes: int | None = None):
+    """Open large FAI-indexed reference lazily; fall back to eager dict(read_fasta) on any anomaly."""
+    if min_bytes is None:
+        try:
+            from runtime_verification import FAST_STAT_MIN_BYTES
+        except ModuleNotFoundError:
+            from ..runtime_verification import FAST_STAT_MIN_BYTES
+        min_bytes = FAST_STAT_MIN_BYTES
+    path = Path(path)
+    try:
+        file_size = path.stat().st_size
+    except OSError:
+        return dict(read_fasta(path))
+    if file_size < min_bytes:
+        return dict(read_fasta(path))
+    fai = Path(fai_path) if (fai_path is not None and Path(fai_path).is_file()) else path.with_name(path.name + ".fai")
+    if not fai.is_file():
+        return dict(read_fasta(path))
+    parsed = []
+    seen = set()
+    try:
+        with fai.open(encoding="utf-8") as handle:
+            for line in handle:
+                stripped = line.rstrip("\r\n")
+                if not stripped:
+                    continue
+                fields = stripped.split("\t")
+                if len(fields) != 5:
+                    return dict(read_fasta(path))
+                name = fields[0]
+                if not name or name in seen:
+                    return dict(read_fasta(path))
+                seen.add(name)
+                length, offset, linebases, linewidth = map(int, fields[1:])
+                if length <= 0 or offset <= 0 or not (0 < linebases <= linewidth <= linebases + 2):
+                    return dict(read_fasta(path))
+                full_lines, rem = divmod(length, linebases)
+                data_bytes = full_lines * linewidth + rem if rem else (full_lines - 1) * linewidth + linebases
+                end_offset = offset + data_bytes
+                if end_offset > file_size:
+                    return dict(read_fasta(path))
+                parsed.append((name, length, offset, linebases, linewidth, end_offset))
+    except (OSError, UnicodeError, ValueError):
+        return dict(read_fasta(path))
+    if not parsed:
+        return dict(read_fasta(path))
+    fd_holder = _FdHolder(path)
+    expected_header_start = 0
+    for idx, (name, length, offset, linebases, linewidth, end_offset) in enumerate(parsed):
+        header_len = offset - expected_header_start
+        if header_len <= 2 or header_len > 65536:
+            return dict(read_fasta(path))
+        header = _pread_exact(fd_holder.fd, header_len, expected_header_start)
+        if (
+            len(header) != header_len
+            or not header.startswith(b">")
+            or not header.endswith(b"\n")
+            or b"\n" in header[:-1]
+            or header[1:].split()[:1] != [name.encode("utf-8")]
+        ):
+            return dict(read_fasta(path))
+        if idx + 1 < len(parsed):
+            tail = _pread_exact(fd_holder.fd, min(2, file_size - end_offset), end_offset)
+            if tail.startswith(b"\r\n"):
+                expected_header_start = end_offset + 2
+            elif tail.startswith(b"\n"):
+                expected_header_start = end_offset + 1
+            else:
+                return dict(read_fasta(path))
+        else:
+            rem_bytes = file_size - end_offset
+            if rem_bytes > 2:
+                return dict(read_fasta(path))
+            tail = _pread_exact(fd_holder.fd, rem_bytes, end_offset)
+            if tail not in (b"", b"\n", b"\r\n"):
+                return dict(read_fasta(path))
+    return _LazyReferenceFasta(
+        {
+            name: _LazyReferenceSeq(fd_holder, length, offset, linebases, linewidth)
+            for name, length, offset, linebases, linewidth, _ in parsed
+        }
+    )
+
+
+def _scan_ref_table_paf(path, names):
+    from .structural_support import paf_fields
+
+    wanted_bytes = {name.encode("utf-8"): name for name in names}
+    rows = defaultdict(list)
+    if not wanted_bytes:
+        return rows
+    with path.open("rb") as f:
+        for raw in f:
+            t0 = raw.find(b"\t")
+            qbytes = raw if t0 < 0 else raw[:t0]
+            name = wanted_bytes.get(qbytes)
+            if name is not None:
+                rows[name].append(paf_fields(raw.decode("utf-8")))
+    return rows
+
+
+def _scan_rival_placements_paf(ds, path, windows_bytes):
+    from .structural_support import paf_fields
+
+    hits = defaultdict(list)
+    with path.open("rb") as stream:
+        for raw in stream:
+            t0 = raw.find(b"\t")
+            if t0 < 0:
+                continue
+            t1 = raw.find(b"\t", t0 + 1)
+            if t1 < 0:
+                continue
+            t2 = raw.find(b"\t", t1 + 1)
+            if t2 < 0:
+                continue
+            t3 = raw.find(b"\t", t2 + 1)
+            if t3 < 0:
+                continue
+            t4 = raw.find(b"\t", t3 + 1)
+            if t4 < 0:
+                continue
+            t5 = raw.find(b"\t", t4 + 1)
+            if t5 < 0:
+                continue
+            win = windows_bytes.get(raw[t4 + 1 : t5])
+            if win is None:
+                continue
+            t6 = raw.find(b"\t", t5 + 1)
+            if t6 < 0:
+                continue
+            t7 = raw.find(b"\t", t6 + 1)
+            if t7 < 0:
+                continue
+            t8 = raw.find(b"\t", t7 + 1)
+            start = int(raw[t6 + 1 : t7])
+            end = int(raw[t7 + 1 : t8] if t8 >= 0 else raw[t7 + 1 :])
+            chrom, intervals = win
+            if any(start < hi and lo < end for lo, hi in intervals):
+                qname = raw[:t0].decode("utf-8")
+                hits[chrom].append(((ds, qname), paf_fields(raw.decode("utf-8"))))
+    return hits
+
+
+def _scan_one_matrix_paf(path, qds, tds, rival_keys, self_pairs):
+    paf_fields = None
+    if rival_keys:
+        from .structural_support import paf_fields as _paf_fields
+
+        paf_fields = _paf_fields
+        q_rival = {contig.encode("utf-8"): contig for ds, contig in rival_keys if ds == qds}
+        t_rival = {contig.encode("utf-8"): contig for ds, contig in rival_keys if ds == tds}
+    else:
+        q_rival = {}
+        t_rival = {}
+    if self_pairs:
+        self_pair_map = {}
+        self_names = {}
+        for pair in self_pairs:
+            encoded = frozenset(name.encode("utf-8") for name in pair)
+            self_pair_map[encoded] = pair
+            for name in pair:
+                self_names[name.encode("utf-8")] = name
+    else:
+        self_pair_map = {}
+        self_names = {}
+    need_t_only = bool(t_rival)
+    q_any = set(q_rival) | set(self_names)
+    local_hits = []
+    local_pairs = defaultdict(list)
+    if not q_any and not need_t_only:
+        return local_hits, local_pairs
+    with path.open("rb") as stream:
+        for raw in stream:
+            t0 = raw.find(b"\t")
+            if t0 < 0:
+                continue
+            qb = raw[:t0]
+            if not need_t_only and qb not in q_any:
+                continue
+            t1 = raw.find(b"\t", t0 + 1)
+            if t1 < 0:
+                continue
+            t2 = raw.find(b"\t", t1 + 1)
+            if t2 < 0:
+                continue
+            t3 = raw.find(b"\t", t2 + 1)
+            if t3 < 0:
+                continue
+            t4 = raw.find(b"\t", t3 + 1)
+            if t4 < 0:
+                continue
+            t5 = raw.find(b"\t", t4 + 1)
+            tb = raw[t4 + 1 : t5] if t5 >= 0 else raw[t4 + 1 :]
+            pair_obj = None
+            if self_pair_map and qb in self_names and tb in self_names:
+                pair_obj = self_pair_map.get(frozenset((qb, tb)))
+            q_r = q_rival.get(qb) if q_rival else None
+            t_r = t_rival.get(tb) if t_rival else None
+            if pair_obj is None and q_r is None and t_r is None:
+                continue
+            line = raw.decode("utf-8")
+            if pair_obj is not None:
+                local_pairs[pair_obj].append(line.rstrip())
+            if q_r is not None or t_r is not None:
+                q_name = q_r if q_r is not None else qb.decode("utf-8")
+                t_name = t_r if t_r is not None else tb.decode("utf-8")
+                q_key, t_key = (qds, q_name), (tds, t_name)
+                if q_key != t_key:
+                    matched = rival_keys.intersection((q_key, t_key))
+                    if matched:
+                        local_hits.append((matched, (q_key, t_key, paf_fields(line))))
+    return local_hits, local_pairs
+
+
+def _trusted_self_route(root, matrix, desc, p, *, stamps=None, verified=None, sizes=None, allowed_runners_cache=None):
+    manifest = p.parent / "self_batch_manifest.json"
+    if manifest not in matrix:
+        return None
+    batch = json.loads(bound_file(manifest, matrix, stamps=stamps, verified=verified, sizes=sizes).read_bytes())
+    # This pinned batch runner uses -X (keep all chains) and restores
+    # both axes. An unknown or primary-only producer needs the bounded search.
+    if allowed_runners_cache is not None and "runners" in allowed_runners_cache:
+        allowed_runners = allowed_runners_cache["runners"]
+    else:
+        runner = Path(__file__).resolve().parents[1] / "self_alignment_batches.py"
+        allowed_runners = {sha256_file(runner), *_COMPAT_BATCH_RUNNER_SHAS}
+        if allowed_runners_cache is not None:
+            allowed_runners_cache["runners"] = allowed_runners
+    if batch.get("version") == 1 and batch.get("identities", {}).get("batch_runner") in allowed_runners:
+        if p not in matrix:
+            fail(f"missing or changed repair evidence: {p.name}")
+        return dict(
+            kind="bound_self",
+            manifest_sha256=matrix[manifest],
+            paf_sha256=matrix[p],
+            descriptor_sha256=matrix[desc],
+            mapper_sha256=batch["identities"]["tool"],
+        )
+    return None
+
+
+def _scan_matrix_evidence(root, matrix, endpoints, wanted_pairs, *, stamps=None, verified=None, sizes=None, threads=None):
+    """Single-pass parallel scan of frozen matrix PAFs serving both incident rivals and self pairs."""
+    workers = _dovetail_workers(threads)
+    routes = {}
+    pair_rows = defaultdict(list)
+    incident = defaultdict(list)
+    allowed_runners_cache = {}
+    tasks = []
+    chrom_order = list(dict.fromkeys([*endpoints, *(chrom for chrom, _ in sorted(wanted_pairs))]))
+    for chrom in chrom_order:
+        desc = workspace_join(root, f"runs/chr_{chrom}/q0_alignment_inputs.json")
+        if desc not in matrix:
+            continue
+        doc = json.loads(bound_file(desc, matrix, stamps=stamps, verified=verified, sizes=sizes).read_bytes())
+        if doc["chromosome"] != chrom or doc["version"] != 1:
+            fail("wrong chromosome pair descriptor")
+        ep_keys = endpoints.get(chrom)
+        ep_datasets = {k[0] for k in ep_keys} if ep_keys else set()
+        for entry in doc["alignments"]:
+            qds, tds = entry["query_dataset"], entry["target_dataset"]
+            want_rival = bool(ep_keys) and (qds in ep_datasets or tds in ep_datasets)
+            want_self = entry["kind"] == "self" and qds == tds and (chrom, qds) in wanted_pairs
+            if not want_rival and not want_self:
+                continue
+            p = workspace_join(root, entry["paf"])
+            if want_self:
+                if p != workspace_join(root, f"runs/chr_{chrom}/{qds}_vs_self/result.paf"):
+                    fail("misdirected self alignment")
+                trusted = _trusted_self_route(
+                    root, matrix, desc, p,
+                    stamps=stamps, verified=verified, sizes=sizes,
+                    allowed_runners_cache=allowed_runners_cache,
+                )
+                for pair in wanted_pairs[chrom, qds]:
+                    routes[chrom, qds, pair] = trusted
+            tasks.append((chrom, qds, tds, p, ep_keys if want_rival else None, wanted_pairs[chrom, qds] if want_self else None))
+    if not tasks:
+        return incident, pair_rows, routes
+    _verify_bound_files(
+        [t[3] for t in tasks], matrix, stamps=stamps, verified=verified, sizes=sizes, workers=workers
+    )
+    if len(tasks) > 1 and workers > 1:
+        with ThreadPoolExecutor(max_workers=min(len(tasks), workers)) as pool:
+            results = list(
+                pool.map(lambda t: _scan_one_matrix_paf(t[3], t[1], t[2], t[4], t[5]), tasks)
+            )
+    else:
+        results = [_scan_one_matrix_paf(t[3], t[1], t[2], t[4], t[5]) for t in tasks]
+    for (chrom, qds, _tds, _p, _ep_keys, _self_pairs), (local_hits, local_pairs) in zip(tasks, results, strict=True):
+        for matched, hit in local_hits:
+            for source in matched:
+                incident[chrom, source].append(hit)
+        for pair, rows in local_pairs.items():
+            pair_rows[chrom, qds, pair].extend(rows)
+    return incident, pair_rows, routes
 
 
 def bounded_pair_records(directory, minimap, left, right, sources, predicted):
@@ -1330,14 +1890,17 @@ def bounded_pair_records(directory, minimap, left, right, sources, predicted):
     )
 
 
-def matrix_pairs(root, matrix, wanted):
+def matrix_pairs(root, matrix, wanted, *, stamps=None, verified=None, sizes=None, threads=None, verify_only=False):
+    workers = _dovetail_workers(threads) if threads is not None else 1
     routes = {}
     pair_rows = defaultdict(list)
+    allowed_runners_cache = {}
+    tasks = []
     for chrom, ds in sorted(wanted):
         desc = workspace_join(root, f"runs/chr_{chrom}/q0_alignment_inputs.json")
         if desc not in matrix:
             continue
-        doc = json.loads(bound_file(desc, matrix).read_bytes())
+        doc = json.loads(bound_file(desc, matrix, stamps=stamps, verified=verified, sizes=sizes).read_bytes())
         if doc["chromosome"] != chrom or doc["version"] != 1:
             fail("wrong chromosome pair descriptor")
         for entry in doc["alignments"]:
@@ -1346,94 +1909,111 @@ def matrix_pairs(root, matrix, wanted):
             p = workspace_join(root, entry["paf"])
             if p != workspace_join(root, f"runs/chr_{chrom}/{ds}_vs_self/result.paf"):
                 fail("misdirected self alignment")
-            manifest = p.parent / "self_batch_manifest.json"
-            trusted = None
-            if manifest in matrix:
-                batch = json.loads(bound_file(manifest, matrix).read_bytes())
-                # This pinned batch runner uses -X (keep all chains) and restores
-                # both axes. An unknown or primary-only producer needs the bounded search.
-                runner = Path(__file__).resolve().parents[1] / "self_alignment_batches.py"
-                allowed_runners = {sha256_file(runner), *_COMPAT_BATCH_RUNNER_SHAS}
-                if batch.get("version") == 1 and batch.get("identities", {}).get("batch_runner") in allowed_runners:
-                    trusted = dict(
-                        kind="bound_self",
-                        manifest_sha256=matrix[manifest],
-                        paf_sha256=matrix[p],
-                        descriptor_sha256=matrix[desc],
-                        mapper_sha256=batch["identities"]["tool"],
-                    )
+            trusted = _trusted_self_route(
+                root, matrix, desc, p,
+                stamps=stamps, verified=verified, sizes=sizes,
+                allowed_runners_cache=allowed_runners_cache,
+            )
             pairs = wanted[chrom, ds]
             for pair in pairs:
                 routes[chrom, ds, pair] = trusted
-            with bound_file(p, matrix).open() as f:
-                for line in f:
-                    fields = line.split("\t", 6)
-                    if len(fields) < 6:
-                        continue
-                    pair = frozenset((fields[0], fields[5]))
-                    if pair in pairs:
-                        pair_rows[chrom, ds, pair].append(line.rstrip())
+            tasks.append((chrom, ds, p, pairs))
+    if not tasks:
+        return pair_rows, routes
+    _verify_bound_files(
+        [t[2] for t in tasks], matrix, stamps=stamps, verified=verified, sizes=sizes, workers=workers
+    )
+    if verify_only:
+        return pair_rows, routes
+    if len(tasks) > 1 and workers > 1:
+        with ThreadPoolExecutor(max_workers=min(len(tasks), workers)) as pool:
+            results = list(
+                pool.map(lambda t: _scan_one_matrix_paf(t[2], t[1], t[1], None, t[3]), tasks)
+            )
+    else:
+        results = [_scan_one_matrix_paf(t[2], t[1], t[1], None, t[3]) for t in tasks]
+    for (chrom, ds, _p, _pairs), (_, local_pairs) in zip(tasks, results, strict=True):
+        for pair, rows in local_pairs.items():
+            pair_rows[chrom, ds, pair].extend(rows)
     return pair_rows, routes
 
 
-def rival_pair_files(root, matrix, chrom, datasets):
+def rival_pair_files(root, matrix, chrom, datasets, *, stamps=None, verified=None, sizes=None):
     """Follow only frozen matrix descriptors that involve a candidate endpoint dataset."""
     desc = workspace_join(root, f'runs/chr_{chrom}/q0_alignment_inputs.json')
     if desc not in matrix:
         return
-    doc = json.loads(bound_file(desc, matrix).read_bytes())
+    doc = json.loads(bound_file(desc, matrix, stamps=stamps, verified=verified, sizes=sizes).read_bytes())
     if doc['version'] != 1 or doc['chromosome'] != chrom:
         fail('invalid rival matrix descriptor')
     for entry in doc['alignments']:
         qds, tds = entry['query_dataset'], entry['target_dataset']
         if qds in datasets or tds in datasets:
-            yield qds, tds, bound_file(workspace_join(root, entry['paf']), matrix)
+            yield qds, tds, bound_file(
+                workspace_join(root, entry['paf']), matrix, stamps=stamps, verified=verified, sizes=sizes
+            )
 
 
-def rival_pair_index(root, matrix, endpoints):
-    from .structural_support import paf_fields
+def rival_pair_index(root, matrix, endpoints, *, stamps=None, verified=None, sizes=None, threads=None):
+    workers = _dovetail_workers(threads) if threads is not None else 1
     hits = defaultdict(list)
+    tasks = []
     for chrom, keys in endpoints.items():
-        for qds, tds, path in rival_pair_files(root, matrix, chrom, {k[0] for k in keys}):
-            with path.open() as stream:
-                for line in stream:
-                    cols = line.split('\t', 6)
-                    if len(cols) < 6:
-                        continue
-                    q, t = (qds, cols[0]), (tds, cols[5])
-                    matched = keys.intersection((q, t))
-                    if q != t and matched:
-                        hit = (q, t, paf_fields(line))
-                        for source in matched:
-                            hits[chrom, source].append(hit)
+        for qds, tds, path in rival_pair_files(
+            root, matrix, chrom, {k[0] for k in keys}, stamps=stamps, verified=verified, sizes=sizes
+        ):
+            tasks.append((chrom, qds, tds, path, keys))
+    if not tasks:
+        return hits
+    if len(tasks) > 1 and workers > 1:
+        with ThreadPoolExecutor(max_workers=min(len(tasks), workers)) as pool:
+            results = list(
+                pool.map(lambda t: _scan_one_matrix_paf(t[3], t[1], t[2], t[4], None), tasks)
+            )
+    else:
+        results = [_scan_one_matrix_paf(t[3], t[1], t[2], t[4], None) for t in tasks]
+    for (chrom, _qds, _tds, _path, _keys), (local_hits, _) in zip(tasks, results, strict=True):
+        for matched, hit in local_hits:
+            for source in matched:
+                hits[chrom, source].append(hit)
     return hits
 
 
-def rival_placements(root, selection, inputs, windows):
+def rival_placements(root, selection, inputs, windows, *, stamps=None, verified=None, threads=None):
     """Stream the frozen reference PAFs once; retain only hits in candidate loci."""
-    from .structural_support import paf_fields
     hits = defaultdict(list)
     if not windows:
         return hits
-    for ds, evidence in selection['evidence'].items():
-        path = bound_file(workspace_join(root, evidence['artifact']), inputs)
-        with path.open() as stream:
-            for line in stream:
-                fields = line.split('\t', 9)
-                if len(fields) < 9 or fields[5] not in windows:
-                    continue
-                start, end = int(fields[7]), int(fields[8])
-                # Include a separate collinear row providing the required outer flank.
-                if any(start < b + 2000 and a - 2000 < end for a, b in windows[fields[5]]):
-                    hits[fields[5]].append(((ds, fields[0]), paf_fields(line)))
+    workers = _dovetail_workers(threads) if threads is not None else 1
+    windows_bytes = {
+        chrom.encode("utf-8"): (chrom, tuple((a - 2000, b + 2000) for a, b in bounds))
+        for chrom, bounds in windows.items()
+    }
+    tasks = [
+        (ds, workspace_join(root, evidence["artifact"]))
+        for ds, evidence in selection["evidence"].items()
+    ]
+    _verify_bound_files(
+        [path for _, path in tasks], inputs, stamps=stamps, verified=verified, workers=workers
+    )
+    if len(tasks) > 1 and workers > 1:
+        with ThreadPoolExecutor(max_workers=min(len(tasks), workers)) as pool:
+            results = list(
+                pool.map(lambda item: _scan_rival_placements_paf(item[0], item[1], windows_bytes), tasks)
+            )
+    else:
+        results = [_scan_rival_placements_paf(ds, path, windows_bytes) for ds, path in tasks]
+    for local_hits in results:
+        for chrom, rows in local_hits.items():
+            hits[chrom].extend(rows)
     return hits
 
 
-def stage0_dovetails(root, temporary, run_id, q0_paths, gaps, sources, minimap, authorization):
+def stage0_dovetails(root, temporary, run_id, q0_paths, gaps, sources, minimap, authorization, *, threads=None):
     """Make a private working path and reserve discarded bases before any donor decision."""
     paths = dict(q0_paths)  # plan_dovetails replaces paths, never mutates their input segments
     events, evidence = plan_dovetails(root, temporary, run_id, paths, q0_paths, gaps, set(), sources,
-                                      minimap, authorization, stage="step1")
+                                      minimap, authorization, stage="step1", threads=threads)
     masks = [dict(**e["suppressed"], event_id=e["event_id"], witness_sha256=r["raw_artifact_sha256"])
              for e, r in zip(events, evidence, strict=True)]
     atomic_write_json(temporary / "suppressed_overlap_intervals.json", masks)
@@ -1443,21 +2023,21 @@ def stage0_dovetails(root, temporary, run_id, q0_paths, gaps, sources, minimap, 
 
 
 def late_dovetails(
-    root, temporary, run_id, paths, input_paths, gaps, excluded, sources, minimap, authorization
+    root, temporary, run_id, paths, input_paths, gaps, excluded, sources, minimap, authorization, *, threads=None
 ):
     """Plan and apply on the post-round2 paths; coordinates in each witness precede that cut."""
     return plan_dovetails(root, temporary, run_id, paths, input_paths, gaps, excluded, sources,
-                          minimap, authorization, stage="step2")
+                          minimap, authorization, stage="step2", threads=threads)
 
 
 def plan_dovetails(root, temporary, run_id, paths, input_paths, gaps, excluded, sources,
-                   minimap, authorization, *, stage):
+                   minimap, authorization, *, stage, threads=None):
     """Apply verified cuts right-to-left. Only the late adapter consults prior edits."""
     q_from, q_to, space = {
         "step1": ("q0", "q1", "q0_1_based_closed"),
         "step2": ("q1", "q2", "after_refills_1_based_closed"),
     }[stage]
-    from .structural_support import DOVETAIL, paf_fields, verify_dovetail
+    from .structural_support import DOVETAIL, verify_dovetail
 
     selection_doc = json.loads(workspace_join(root, "metadata/grt_q0_selection.json").read_bytes())
     selection = selection_doc.get("construction")
@@ -1558,11 +2138,17 @@ def plan_dovetails(root, temporary, run_id, paths, input_paths, gaps, excluded, 
     receipt = json.loads(workspace_join(root, "grt/checkpoints/donor_freeze.json").read_bytes())[
         "fingerprint_payload"
     ]
-    inputs, matrix = guideless_inputs(root, receipt)
-    reference_path = workspace_join(
-        root, read_single(workspace_join(root, "metadata/reference.tsv"))["fasta_relpath"]
+    inputs, matrix, matrix_sizes = _guideless_inputs_and_sizes(root, receipt)
+    stamps = _load_repair_stamps(root, matrix=matrix)
+    verified = set()
+    workers = _dovetail_workers(threads)
+    ref_row = read_single(workspace_join(root, "metadata/reference.tsv"))
+    reference_path = workspace_join(root, ref_row["fasta_relpath"])
+    reference_fai_path = (
+        workspace_join(root, ref_row["fai_relpath"])
+        if ref_row.get("fai_relpath")
+        else reference_path.with_name(reference_path.name + ".fai")
     )
-    refs = None
     wanted = defaultdict(set)
     table = defaultdict(list)
     evidence = []
@@ -1570,75 +2156,151 @@ def plan_dovetails(root, temporary, run_id, paths, input_paths, gaps, excluded, 
     for chrom, i, key in plans:
         for ds, q, _, _ in key[1:]:
             wanted[ds].add(q)
-    for ds, names in wanted.items():
-        p = workspace_join(root, selection["evidence"][ds]["artifact"])
-        with bound_file(p, inputs).open() as f:
-            for line in f:
-                name = line.partition("\t")[0]
-                if name in names:
-                    table[ds, name].append(paf_fields(line))
-    wanted_pairs = defaultdict(set)
+    table_tasks = [
+        (ds, workspace_join(root, selection["evidence"][ds]["artifact"]), names)
+        for ds, names in wanted.items()
+    ]
+    _verify_bound_files(
+        [path for _, path, _ in table_tasks],
+        inputs,
+        stamps=stamps,
+        verified=verified,
+        workers=workers,
+    )
+    if len(table_tasks) > 1 and workers > 1:
+        with ThreadPoolExecutor(max_workers=min(len(table_tasks), workers)) as pool:
+            table_results = list(
+                pool.map(lambda item: _scan_ref_table_paf(item[1], item[2]), table_tasks)
+            )
+    else:
+        table_results = [_scan_ref_table_paf(path, names) for _, path, names in table_tasks]
+    for (ds, _, _), rows_by_name in zip(table_tasks, table_results, strict=True):
+        for name, rows in rows_by_name.items():
+            table[ds, name].extend(rows)
+
+    def _primary_hits(chrom, ds, seg):
+        return [
+            h
+            for h in table[ds, seg["contig_name"]]
+            if h["t"] == chrom and h["strand"] == seg["orientation"] and 30 <= h["mq"] <= 254
+        ]
+
+    active_plans = []
     for chrom, i, key in plans:
-        wanted_pairs[chrom, key[1][0]].add(frozenset((key[1][1], key[2][1])))
-    windows = defaultdict(set)
-    for chrom, _, (_, left, right) in plans:
-        for a in table[left[:2]]:
-            for b in table[right[:2]]:
-                if a['t'] == b['t'] == chrom and a['c'] < b['c'] < a['d'] < b['d'] and 1000 <= a['d']-b['c'] <= 351000:
-                    windows[chrom].add((b['c'], a['d']))
-    endpoints = defaultdict(set)
-    for chrom, _, (_, left, right) in plans:
-        endpoints[chrom].update((left[:2], right[:2]))
-    incident = rival_pair_index(root, matrix, endpoints)
-    rivals = rival_placements(root, selection, inputs, windows)
-    pair_rows, routes = matrix_pairs(root, matrix, wanted_pairs)
-    # Right to left keeps each pending gap index stable. Resolve final Q2 positions after all cuts.
-    for chrom, i, key in reversed(plans):
         path = paths[chrom]
-        l, g, r = path[i - 1 : i + 2]
+        l, _g, r = path[i - 1 : i + 2]
         ds = l["dataset_name"]
-        q = l["contig_name"]
-        t = r["contig_name"]
-
-        def primary(seg):
-            return [
-                h
-                for h in table[ds, seg["contig_name"]]
-                if h["t"] == chrom and h["strand"] == seg["orientation"] and 30 <= h["mq"] <= 254
-            ]
-
-        left_primary, right_primary = primary(l), primary(r)
+        left_primary = _primary_hits(chrom, ds, l)
+        right_primary = _primary_hits(chrom, ds, r)
         overlaps = [
             a["d"] - b["c"] for a in left_primary for b in right_primary if a["c"] < b["c"] < a["d"] < b["d"]
         ]
         if not overlaps or max(overlaps) < 1000 or min(overlaps) > 351000:
             continue
-        if refs is None:
-            refs = dict(read_fasta(bound_file(reference_path, inputs)))
-            authorization.assignment_policy.locus.reference = refs
+        active_plans.append((chrom, i, key, overlaps))
+    if not active_plans:
+        return [], []
+    wanted_pairs = defaultdict(set)
+    windows = defaultdict(set)
+    endpoints = defaultdict(set)
+    for chrom, _i, key, _overlaps in active_plans:
+        _, left, right = key
+        wanted_pairs[chrom, left[0]].add(frozenset((left[1], right[1])))
+        endpoints[chrom].update((left[:2], right[:2]))
+        for a in table[left[:2]]:
+            for b in table[right[:2]]:
+                if a['t'] == b['t'] == chrom and a['c'] < b['c'] < a['d'] < b['d'] and 1000 <= a['d']-b['c'] <= 351000:
+                    windows[chrom].add((b['c'], a['d']))
+    incident, pair_rows, routes = _scan_matrix_evidence(
+        root,
+        matrix,
+        endpoints,
+        wanted_pairs,
+        stamps=stamps,
+        verified=verified,
+        sizes=matrix_sizes,
+        threads=workers,
+    )
+    rivals = rival_placements(
+        root,
+        selection,
+        inputs,
+        windows,
+        stamps=stamps,
+        verified=verified,
+        threads=workers,
+    )
+    refs = _open_reference_fasta(
+        bound_file(reference_path, inputs, stamps=stamps, verified=verified),
+        fai_path=reference_fai_path,
+    )
+    authorization.assignment_policy.locus.reference = refs
+    ordered_active = list(reversed(active_plans))
+    base_proofs = {}
+    needed = []
+    for idx, (chrom, i, key, overlaps) in enumerate(ordered_active):
+        path = paths[chrom]
+        l, _g, r = path[i - 1 : i + 2]
+        ds = l["dataset_name"]
+        q = l["contig_name"]
+        t = r["contig_name"]
         base = pair_rows[chrom, ds, frozenset((q, t))]
         local = {name: table[ds, name] for name in (q, t)}
         # A restored self PAF can prove geometry, but unknown secondary limits cannot prove offset uniqueness.
+        route = routes.get((chrom, ds, frozenset((q, t))))
+        proof = (
+            verify_dovetail(
+                l, r, pair_hits=base, ref_hits=local, sources=sources, reference=refs, chromosome=chrom,
+                secondary_limit=authorization.assignment_policy.locus.secondary_limit(ds), rival_hits=rivals[chrom],
+                incident_hits=(*incident[chrom, (ds, q)], *incident[chrom, (ds, t)]),
+            )
+            if route and base
+            else None
+        )
+        if proof:
+            base_proofs[idx] = (proof, route)
+        else:
+            oid = input_joins[key][1]
+            needed.append((idx, temporary / "dovetail" / oid, l, r, max(overlaps)))
+    precomputed = {}
+    if len(needed) > 1 and workers > 1:
+        (temporary / "dovetail").mkdir(parents=True, exist_ok=True)
+        with ThreadPoolExecutor(max_workers=min(len(needed), workers)) as pool:
+            mapped_results = list(
+                pool.map(
+                    lambda item: bounded_pair_records(item[1], minimap, item[2], item[3], sources, item[4]),
+                    needed,
+                )
+            )
+        for item, res in zip(needed, mapped_results, strict=True):
+            precomputed[item[0]] = res
+    # Right to left keeps each pending gap index stable. Resolve final Q2 positions after all cuts.
+    for idx, (chrom, i, key, overlaps) in enumerate(ordered_active):
+        path = paths[chrom]
+        l, g, r = path[i - 1 : i + 2]
+        ds = l["dataset_name"]
+        q = l["contig_name"]
+        t = r["contig_name"]
+        base = pair_rows[chrom, ds, frozenset((q, t))]
+        local = {name: table[ds, name] for name in (q, t)}
         oid = input_joins[key][1]
         directory = temporary / "dovetail" / oid
-        route = routes.get((chrom, ds, frozenset((q, t))))
-
-        def verify(rows):
-            return verify_dovetail(
-                l, r, pair_hits=rows, ref_hits=local, sources=sources, reference=refs, chromosome=chrom,
-                secondary_limit=authorization.assignment_policy.locus.secondary_limit(ds), rival_hits=rivals[chrom],
-                incident_hits=(*incident[chrom, (ds, q)], *incident[chrom, (ds, t)])
-            )
-
         mapped = []
-        proof = verify(base) if route and base else None
-        if proof:
+        if idx in base_proofs:
+            proof, route = base_proofs[idx]
             directory.mkdir(parents=True)
         else:
-            mapped, route = bounded_pair_records(directory, minimap, l, r, sources, max(overlaps))
+            if idx in precomputed:
+                mapped, route = precomputed[idx]
+            else:
+                mapped, route = bounded_pair_records(directory, minimap, l, r, sources, max(overlaps))
             if not mapped or len(mapped) >= 32:
                 continue
-            proof = verify([*base, *mapped])
+            proof = verify_dovetail(
+                l, r, pair_hits=[*base, *mapped], ref_hits=local, sources=sources, reference=refs, chromosome=chrom,
+                secondary_limit=authorization.assignment_policy.locus.secondary_limit(ds), rival_hits=rivals[chrom],
+                incident_hits=(*incident[chrom, (ds, q)], *incident[chrom, (ds, t)]),
+            )
         if not proof:
             continue
         for seg in (l, r):
