@@ -4,6 +4,7 @@ import { renderImporterPage } from "../pages/importer-page.js";
 import { bindAssemblyPage, renderAssemblyPage, syncAssemblySubviewTools, syncAssemblyTransientInteractions } from "../pages/assembly-page.js";
 import { bindImporterPage } from "../pages/importer-page.js";
 import { bindProjectExportPage, renderProjectExportPage, releaseProjectOverviewPreview, releaseProjectPathOverview } from "../pages/project-export-page.js";
+import { bindHpcJobsPage, renderHpcJobsPage } from "../pages/hpc-jobs-page.js";
 import { getMessages, t } from "../i18n/index.js";
 import {
   buildAssemblyDomCacheKey,
@@ -15,6 +16,7 @@ const routeRenderers = {
   importer: renderImporterPage,
   workspace: renderImporterPage,
   assembly: renderAssemblyPage,
+  jobs: renderHpcJobsPage,
   projectExport: renderProjectExportPage,
 };
 
@@ -22,6 +24,7 @@ const routeBinders = {
   importer: bindImporterPage,
   workspace: bindImporterPage,
   assembly: bindAssemblyPage,
+  jobs: bindHpcJobsPage,
   projectExport: bindProjectExportPage,
 };
 

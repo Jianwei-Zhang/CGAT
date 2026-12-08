@@ -1,0 +1,435 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::{
+    Json, Router,
+    extract::{
+        Path as AxumPath, Query, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::{StatusCode, header},
+    middleware,
+    response::{Html, IntoResponse, Response},
+    routing::{delete, get, post},
+};
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::broadcast;
+use tower_http::services::ServeDir;
+
+use crate::auth::{AuthManager, auth_middleware, login_handler};
+use crate::fs_browse::{FsListRequest, inspect_server_workspace, list_directory};
+use crate::rpc::{AppHandle, WorkspaceWriteLocks, execute_rpc};
+use crate::scheduler::SchedulerProfile;
+use crate::scheduler::jobs::JobManager;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub auth: AuthManager,
+    pub jobs: Arc<JobManager>,
+    pub event_tx: broadcast::Sender<(String, Value)>,
+    pub write_locks: WorkspaceWriteLocks,
+    pub workspace_root: PathBuf,
+    pub server_root: Option<PathBuf>,
+    pub static_dir: Option<PathBuf>,
+    pub version: String,
+}
+
+impl axum::extract::FromRef<AppState> for AuthManager {
+    fn from_ref(state: &AppState) -> Self {
+        state.auth.clone()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectWorkspaceRequest {
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DryRunRequest {
+    profile_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JobListQuery {
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JobLogQuery {
+    stream: Option<String>,
+    max_bytes: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LinkWorkspaceRequest {
+    workspace_root: String,
+    server_workspace_root: String,
+    server_root: Option<String>,
+    source_kind: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LinkLookupQuery {
+    workspace_root: Option<String>,
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let auth = state.auth.clone();
+    let mut app = Router::new()
+        .route("/api/health", get(health_handler))
+        .route("/api/auth/login", get(login_handler))
+        .route("/api/runtime/capabilities", get(capabilities_handler))
+        .route("/api/rpc/{command}", post(rpc_handler))
+        .route("/api/events", get(ws_events_handler))
+        .route("/api/fs/list", post(fs_list_handler))
+        .route("/api/fs/inspect-workspace", post(fs_inspect_workspace_handler))
+        .route("/api/scheduler/detect", get(scheduler_detect_handler))
+        .route("/api/scheduler/redetect", post(scheduler_redetect_handler))
+        .route(
+            "/api/scheduler/profiles",
+            get(scheduler_list_profiles).post(scheduler_upsert_profile),
+        )
+        .route("/api/scheduler/profiles/{id}", delete(scheduler_delete_profile))
+        .route("/api/scheduler/dry-run", post(scheduler_dry_run_handler))
+        .route("/api/jobs", get(jobs_list_handler))
+        .route("/api/jobs/poll", post(jobs_poll_handler))
+        .route("/api/jobs/{id}", get(jobs_get_handler))
+        .route("/api/jobs/{id}/logs", get(jobs_logs_handler))
+        .route("/api/jobs/{id}/cancel", post(jobs_cancel_handler))
+        .route(
+            "/api/links",
+            get(links_get_handler).post(links_upsert_handler),
+        )
+        .route("/", get(index_handler))
+        .route("/index.html", get(index_handler));
+
+    if let Some(ref static_dir) = state.static_dir
+        && static_dir.is_dir()
+    {
+        app = app.fallback_service(ServeDir::new(static_dir));
+    }
+
+    app.layer(middleware::from_fn_with_state(auth, auth_middleware))
+        .with_state(state)
+}
+
+async fn health_handler() -> Json<Value> {
+    Json(json!({ "ok": true, "service": "gpm-web" }))
+}
+
+async fn capabilities_handler(State(state): State<AppState>) -> Json<Value> {
+    let env = state.jobs.environment();
+    let profiles = state.jobs.profiles().list();
+    let active_jobs = state
+        .jobs
+        .list_jobs(100)
+        .map(|list| list.iter().filter(|j| !j.state.is_terminal()).count())
+        .unwrap_or(0);
+    Json(json!({
+        "mode": "hpc-web",
+        "version": state.version,
+        "workspaceRoot": state.workspace_root.to_string_lossy(),
+        "serverRoot": state.server_root.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        "environment": env,
+        "profileCount": profiles.len(),
+        "activeJobCount": active_jobs,
+        "features": {
+            "serverFsBrowser": true,
+            "jobExecutionPanel": true,
+            "schedulerAutoDetect": true,
+            "schedulerCustom": true,
+            "directServerWorkspaceOpen": true,
+        }
+    }))
+}
+
+async fn rpc_handler(
+    State(state): State<AppState>,
+    AxumPath(command): AxumPath<String>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let args = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let handle = AppHandle::new(state.event_tx.clone());
+    match execute_rpc(&command, args, handle, &state.write_locks).await {
+        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "code": err.code,
+                "message": err.message,
+                "operation": if err.operation.is_empty() { command } else { err.operation },
+                "data": err.data,
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn ws_events_handler(
+    State(state): State<AppState>,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    let rx = state.event_tx.subscribe();
+    ws.on_upgrade(move |socket| handle_ws_client(socket, rx))
+}
+
+async fn handle_ws_client(socket: WebSocket, mut rx: broadcast::Receiver<(String, Value)>) {
+    let (mut sender, mut receiver) = socket.split();
+    let send_task = tokio::spawn(async move {
+        while let Ok((event, payload)) = rx.recv().await {
+            let msg = json!({ "event": event, "payload": payload }).to_string();
+            if sender.send(Message::Text(msg.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+    while let Some(Ok(msg)) = receiver.next().await {
+        if matches!(msg, Message::Close(_)) {
+            break;
+        }
+    }
+    send_task.abort();
+}
+
+async fn fs_list_handler(
+    State(state): State<AppState>,
+    Json(request): Json<FsListRequest>,
+) -> Response {
+    let ws = state.workspace_root.clone();
+    let srv = state.server_root.clone();
+    match tokio::task::spawn_blocking(move || list_directory(&request, &ws, srv.as_deref())).await {
+        Ok(Ok(result)) => (StatusCode::OK, Json(result)).into_response(),
+        Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, "FS_LIST_ERROR", format!("{err:#}")),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
+    }
+}
+
+async fn fs_inspect_workspace_handler(
+    Json(request): Json<InspectWorkspaceRequest>,
+) -> Response {
+    match tokio::task::spawn_blocking(move || inspect_server_workspace(Path::new(&request.path))).await {
+        Ok(Ok(result)) => (StatusCode::OK, Json(result)).into_response(),
+        Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, "FS_INSPECT_ERROR", format!("{err:#}")),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
+    }
+}
+
+async fn scheduler_detect_handler(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "environment": state.jobs.environment(),
+        "profilesPath": state.jobs.profiles().path().to_string_lossy(),
+    }))
+}
+
+async fn scheduler_redetect_handler(State(state): State<AppState>) -> Response {
+    let jobs = Arc::clone(&state.jobs);
+    let srv = state.server_root.clone();
+    match tokio::task::spawn_blocking(move || jobs.redetect_environment(srv.as_deref())).await {
+        Ok(env) => (StatusCode::OK, Json(json!({ "environment": env }))).into_response(),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
+    }
+}
+
+async fn scheduler_list_profiles(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "items": state.jobs.profiles().list(),
+        "profilesPath": state.jobs.profiles().path().to_string_lossy(),
+    }))
+}
+
+async fn scheduler_upsert_profile(
+    State(state): State<AppState>,
+    Json(profile): Json<SchedulerProfile>,
+) -> Response {
+    match state.jobs.profiles().upsert(profile) {
+        Ok(saved) => (StatusCode::OK, Json(json!({ "profile": saved, "items": state.jobs.profiles().list() }))).into_response(),
+        Err(err) => error_response(StatusCode::BAD_REQUEST, "PROFILE_INVALID", format!("{err:#}")),
+    }
+}
+
+async fn scheduler_delete_profile(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.jobs.profiles().delete(&id) {
+        Ok(deleted) => (StatusCode::OK, Json(json!({ "deleted": deleted, "items": state.jobs.profiles().list() }))).into_response(),
+        Err(err) => error_response(StatusCode::BAD_REQUEST, "PROFILE_DELETE_ERROR", format!("{err:#}")),
+    }
+}
+
+async fn scheduler_dry_run_handler(
+    State(state): State<AppState>,
+    body: Option<Json<DryRunRequest>>,
+) -> Response {
+    let profile_id = body.and_then(|Json(r)| r.profile_id);
+    let jobs = Arc::clone(&state.jobs);
+    match tokio::task::spawn_blocking(move || jobs.submit_dry_run_probe(profile_id.as_deref())).await {
+        Ok(Ok(record)) => (StatusCode::OK, Json(json!({ "job": record }))).into_response(),
+        Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, "DRY_RUN_ERROR", format!("{err:#}")),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
+    }
+}
+
+async fn jobs_list_handler(
+    State(state): State<AppState>,
+    Query(query): Query<JobListQuery>,
+) -> Response {
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let jobs = Arc::clone(&state.jobs);
+    match tokio::task::spawn_blocking(move || jobs.list_jobs(limit)).await {
+        Ok(Ok(items)) => (StatusCode::OK, Json(json!({ "items": items }))).into_response(),
+        Ok(Err(err)) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "JOB_LIST_ERROR", format!("{err:#}")),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
+    }
+}
+
+async fn jobs_poll_handler(State(state): State<AppState>) -> Response {
+    let jobs = Arc::clone(&state.jobs);
+    match tokio::task::spawn_blocking(move || {
+        let changed = jobs.poll_active_jobs_once()?;
+        let items = jobs.list_jobs(100)?;
+        Ok::<_, anyhow::Error>((changed, items))
+    })
+    .await
+    {
+        Ok(Ok((changed, items))) => {
+            (StatusCode::OK, Json(json!({ "changed": changed, "items": items }))).into_response()
+        }
+        Ok(Err(err)) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "JOB_POLL_ERROR", format!("{err:#}")),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
+    }
+}
+
+async fn jobs_get_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let jobs = Arc::clone(&state.jobs);
+    match tokio::task::spawn_blocking(move || jobs.get_job(&id)).await {
+        Ok(Ok(Some(job))) => (StatusCode::OK, Json(json!({ "job": job }))).into_response(),
+        Ok(Ok(None)) => error_response(StatusCode::NOT_FOUND, "JOB_NOT_FOUND", "作业不存在".into()),
+        Ok(Err(err)) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "JOB_GET_ERROR", format!("{err:#}")),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
+    }
+}
+
+async fn jobs_logs_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<JobLogQuery>,
+) -> Response {
+    let stream = query.stream.unwrap_or_else(|| "stdout".to_string());
+    let max_bytes = query.max_bytes.unwrap_or(65536);
+    let jobs = Arc::clone(&state.jobs);
+    match tokio::task::spawn_blocking(move || jobs.read_job_log(&id, &stream, max_bytes)).await {
+        Ok(Ok(chunk)) => (StatusCode::OK, Json(chunk)).into_response(),
+        Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, "JOB_LOG_ERROR", format!("{err:#}")),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
+    }
+}
+
+async fn jobs_cancel_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let jobs = Arc::clone(&state.jobs);
+    match tokio::task::spawn_blocking(move || jobs.cancel_job(&id)).await {
+        Ok(Ok(job)) => (StatusCode::OK, Json(json!({ "job": job }))).into_response(),
+        Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, "JOB_CANCEL_ERROR", format!("{err:#}")),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
+    }
+}
+
+async fn links_get_handler(
+    State(state): State<AppState>,
+    Query(query): Query<LinkLookupQuery>,
+) -> Response {
+    let jobs = Arc::clone(&state.jobs);
+    match tokio::task::spawn_blocking(move || {
+        if let Some(ws) = query.workspace_root.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Ok::<Value, anyhow::Error>(json!({ "link": jobs.get_linked_server_workspace(ws)? }))
+        } else {
+            Ok(json!({ "items": jobs.list_linked_server_workspaces()? }))
+        }
+    })
+    .await
+    {
+        Ok(Ok(val)) => (StatusCode::OK, Json(val)).into_response(),
+        Ok(Err(err)) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "LINK_READ_ERROR", format!("{err:#}")),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
+    }
+}
+
+async fn links_upsert_handler(
+    State(state): State<AppState>,
+    Json(req): Json<LinkWorkspaceRequest>,
+) -> Response {
+    let jobs = Arc::clone(&state.jobs);
+    let default_srv = state.server_root.as_ref().map(|p| p.to_string_lossy().into_owned());
+    match tokio::task::spawn_blocking(move || {
+        jobs.link_server_workspace(
+            req.workspace_root.trim(),
+            req.server_workspace_root.trim(),
+            req.server_root.as_deref().or(default_srv.as_deref()),
+            req.source_kind.as_deref().unwrap_or("extracted"),
+        )
+    })
+    .await
+    {
+        Ok(Ok(link)) => (StatusCode::OK, Json(json!({ "link": link }))).into_response(),
+        Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, "LINK_WRITE_ERROR", format!("{err:#}")),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
+    }
+}
+
+async fn index_handler(State(state): State<AppState>) -> Response {
+    let runtime_bootstrap = json!({
+        "mode": "hpc-web",
+        "version": state.version,
+        "workspaceRoot": state.workspace_root.to_string_lossy(),
+        "serverRoot": state.server_root.as_ref().map(|p| p.to_string_lossy().into_owned()),
+    });
+    let inject = format!(
+        "<script>window.__GPM_WEB_RUNTIME__ = {};</script>",
+        runtime_bootstrap
+    );
+
+    if let Some(ref static_dir) = state.static_dir {
+        let index_path = static_dir.join("index.html");
+        if let Ok(html) = fs::read_to_string(&index_path) {
+            let patched = if html.contains("</head>") {
+                html.replacen("</head>", &format!("{inject}\n</head>"), 1)
+            } else {
+                format!("{inject}\n{html}")
+            };
+            return (
+                StatusCode::OK,
+                [(header::CACHE_CONTROL, "no-store")],
+                Html(patched),
+            )
+                .into_response();
+        }
+    }
+
+    (
+        StatusCode::OK,
+        Html(format!(
+            "<!doctype html><html><head><meta charset='utf-8'><title>GPM 2.0 HPC Web</title>{inject}</head><body><h2>GPM 2.0 HPC Web Daemon 已运行</h2><p>未指定前端静态资源目录（--static-dir），请指向已构建的 frontend/dist 目录，或直接调用 /api/* 接口。</p></body></html>"
+        )),
+    )
+        .into_response()
+}
+
+fn error_response(status: StatusCode, code: &str, message: String) -> Response {
+    (status, Json(json!({ "code": code, "message": message }))).into_response()
+}

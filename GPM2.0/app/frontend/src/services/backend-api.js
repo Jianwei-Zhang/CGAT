@@ -1,8 +1,16 @@
 import { requestAppPrompt } from "../ui/shell/app-dialog.js";
+import { requestServerPathPicker } from "../ui/shell/server-path-picker.js";
 import { getLocale, t } from "../ui/i18n/index.js";
+import { hpcRpcInvoke, hpcSubscribeEvent, isHpcWebRuntime } from "./hpc-web-client.js";
+
+export { isHpcWebRuntime };
+
+export function isNativeDesktopTauri() {
+  return Boolean(window.__TAURI__?.core?.invoke);
+}
 
 export function isTauriRuntime() {
-  return Boolean(window.__TAURI__?.core?.invoke);
+  return isNativeDesktopTauri() || isHpcWebRuntime();
 }
 
 let pendingBackendCommands = 0;
@@ -26,7 +34,12 @@ export async function invokeCommand(command, args = {}, stateOrLocale = "zh") {
   }
   if (installing) installingUpdate = true;
   if (tracked) pendingBackendCommands++;
-  try { return await window.__TAURI__.core.invoke(command, args); }
+  try {
+    if (isNativeDesktopTauri()) {
+      return await window.__TAURI__.core.invoke(command, args);
+    }
+    return await hpcRpcInvoke(command, args);
+  }
   finally {
     if (tracked) pendingBackendCommands--;
     if (installing) installingUpdate = false;
@@ -34,16 +47,29 @@ export async function invokeCommand(command, args = {}, stateOrLocale = "zh") {
 }
 
 export async function listenBackendEvent(eventName, handler) {
-  const listen = window.__TAURI__?.event?.listen;
-  if (typeof listen !== "function") {
-    return () => {};
+  if (isNativeDesktopTauri()) {
+    const listen = window.__TAURI__?.event?.listen;
+    if (typeof listen !== "function") {
+      return () => {};
+    }
+    const unlisten = await listen(eventName, handler);
+    return typeof unlisten === "function" ? unlisten : () => {};
   }
-  const unlisten = await listen(eventName, handler);
-  return typeof unlisten === "function" ? unlisten : () => {};
+  if (isHpcWebRuntime()) {
+    return await hpcSubscribeEvent(eventName, handler);
+  }
+  return () => {};
 }
 
 export async function pickZipFilePath(stateOrLocale = "zh") {
-  if (!isTauriRuntime()) {
+  if (isHpcWebRuntime() && !isNativeDesktopTauri()) {
+    return await requestServerPathPicker({
+      mode: "file",
+      extensions: ["zip", "gz", "tgz"],
+      locale: getLocale(stateOrLocale),
+    });
+  }
+  if (!isNativeDesktopTauri()) {
     const fallback = await requestAppPrompt(t(stateOrLocale, "importer.runtime.promptZipPath"), "", { locale: getLocale(stateOrLocale) });
     return (fallback || "").trim();
   }
@@ -52,7 +78,13 @@ export async function pickZipFilePath(stateOrLocale = "zh") {
 }
 
 export async function pickDirectoryPath(stateOrLocale = "zh") {
-  if (!isTauriRuntime()) {
+  if (isHpcWebRuntime() && !isNativeDesktopTauri()) {
+    return await requestServerPathPicker({
+      mode: "directory",
+      locale: getLocale(stateOrLocale),
+    });
+  }
+  if (!isNativeDesktopTauri()) {
     if ("showDirectoryPicker" in window) {
       try {
         const handle = await window.showDirectoryPicker();
@@ -69,7 +101,14 @@ export async function pickDirectoryPath(stateOrLocale = "zh") {
 }
 
 export async function pickSaveFilePath({ defaultPath = "", filters = [] } = {}, stateOrLocale = "zh") {
-  if (!isTauriRuntime()) {
+  if (isHpcWebRuntime() && !isNativeDesktopTauri()) {
+    return await requestServerPathPicker({
+      mode: "save",
+      defaultFileName: String(defaultPath || "").trim(),
+      locale: getLocale(stateOrLocale),
+    });
+  }
+  if (!isNativeDesktopTauri()) {
     const fallback = await requestAppPrompt(getLocale(stateOrLocale) === "en" ? "Save path" : "保存路径", String(defaultPath || "").trim(), { locale: getLocale(stateOrLocale) });
     return (fallback || "").trim();
   }

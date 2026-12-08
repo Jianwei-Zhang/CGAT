@@ -8,7 +8,9 @@ import { retagAssemblyDomLocale } from "./ui/shell/assembly-session-cache.js";
 import { patchLocaleMarkup } from "./ui/i18n/presentation-patch.js";
 import { renderAssemblyPage, syncAssemblyTransientInteractions, disposeAssemblyTransientInteractions } from "./ui/pages/assembly-page.js";
 import { createAppUpdater, updateWorkBusy } from "./services/app-update.js";
-import { invokeCommand, listenBackendEvent, getPendingBackendCommands, pickDirectoryPath } from "./services/backend-api.js";
+import { invokeCommand, listenBackendEvent, getPendingBackendCommands, pickDirectoryPath, isHpcWebRuntime } from "./services/backend-api.js";
+import { fetchHpcCapabilities } from "./services/hpc-web-client.js";
+import { refreshHpcJobsState } from "./ui/pages/hpc-jobs-page.js";
 import { openUpdateDialog } from "./ui/shell/app-update-panel.js";
 import "./styles/app-update.css";
 import { bindShellSelects } from "./ui/shell/shell-select-runtime.js";
@@ -34,6 +36,7 @@ import "./styles/base.css";
 import "./styles/theme.css";
 import "./styles/layout.css";
 import "./styles/components.css";
+import "./styles/hpc-jobs.css";
 
 const LAST_WORKSPACE_KEY = "gpm_next:last_workspace";
 const LOCALE_STORAGE_KEY = "gpm_next:locale";
@@ -45,7 +48,28 @@ const store = createStore({
   locale: initialLocale,
   runtime: {
     ready: true,
-    mode: window.__TAURI__?.core?.invoke ? "Tauri Runtime" : "Browser Preview",
+    mode: window.__TAURI__?.core?.invoke
+      ? "Tauri Runtime"
+      : isHpcWebRuntime()
+        ? "HPC Web"
+        : "Browser Preview",
+  },
+  hpcCapabilities: null,
+  hpcJobs: {
+    loaded: false,
+    loading: false,
+    error: "",
+    environment: null,
+    profilesPath: "",
+    profiles: [],
+    editingProfile: null,
+    jobs: [],
+    statusFilter: "all",
+    selectedJobId: "",
+    logStream: "stdout",
+    logChunk: null,
+    directOpenBusy: false,
+    directOpenMessage: "",
   },
   session: {
     workspacePath: "",
@@ -349,6 +373,23 @@ bindAppTooltips(app);
 settingsController = bindSettings(app, store);
 bindGlobalSettingsShortcut(() => settingsController);
 void listenBackendEvent("gpm-open-settings", () => settingsController?.open?.()).catch(() => {});
+if (isHpcWebRuntime()) {
+  void fetchHpcCapabilities()
+    .then(caps => {
+      store.setState({ hpcCapabilities: caps });
+      void refreshHpcJobsState(store);
+    })
+    .catch(() => {});
+  void listenBackendEvent("gpm-hpc://job-update", ({ payload }) => {
+    if (!payload?.id) return;
+    const prev = store.getState().hpcJobs || { jobs: [] };
+    const exists = (prev.jobs || []).some(j => j.id === payload.id);
+    const nextJobs = exists
+      ? prev.jobs.map(j => (j.id === payload.id ? payload : j))
+      : [payload, ...(prev.jobs || [])];
+    store.setState({ hpcJobs: { ...prev, jobs: nextJobs } });
+  }).catch(() => {});
+}
 bindGlobalSessionSwitchers(app, store);
 registerRoutes(app, store, () => {
   renderCurrentRoute(app, store);
@@ -364,13 +405,17 @@ if (getAppSettings().restoreLastWorkspace !== false) {
 }
 
 let lastRoute = store.getState().activeRoute;
+let lastHpcJobs = store.getState().hpcJobs;
 let lastSessionWorkspacePath = normalizeWorkspacePath(store.getState().session.workspacePath);
 let lastSessionProjectName = store.getState().session.projectName;
 store.subscribe((nextState) => {
   if (nextState.activeRoute !== lastRoute) {
     lastRoute = nextState.activeRoute;
     renderCurrentRoute(app, store);
+  } else if (nextState.activeRoute === "jobs" && nextState.hpcJobs !== lastHpcJobs) {
+    renderCurrentRoute(app, store);
   }
+  lastHpcJobs = nextState.hpcJobs;
   const nextWorkspacePath = normalizeWorkspacePath(nextState.session.workspacePath);
   if (nextWorkspacePath && nextWorkspacePath !== lastSessionWorkspacePath) {
     appendWorkspaceHistory(nextWorkspacePath, nextState.session.projectName);
@@ -392,6 +437,14 @@ window.addEventListener("gpm-next:route-refresh", () => {
 
 function syncSessionHeader(state) {
   syncAssemblyNavigation(app, state);
+  const badge = document.querySelector("[data-hpc-job-badge]");
+  if (badge) {
+    const activeCount = (state.hpcJobs?.jobs || []).filter(
+      j => !["succeeded", "failed", "cancelled"].includes(j.state),
+    ).length;
+    badge.textContent = String(activeCount);
+    badge.hidden = activeCount === 0;
+  }
   document.querySelectorAll(".route-button").forEach(button => {
     const needsProject = ["projectPreview", "assembly", "projectExport"].includes(button.dataset.route);
     button.disabled = (needsProject && (!state.session.workspacePath || !state.session.projectId))

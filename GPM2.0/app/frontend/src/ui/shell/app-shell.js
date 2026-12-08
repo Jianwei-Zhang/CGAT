@@ -1,4 +1,5 @@
 import { renderAssemblyNavigation } from "./assembly-navigation.js";
+import { isHpcWebRuntime } from "../../services/hpc-web-client.js";
 import { getMessages } from "../i18n/index.js";
 import { getAppliedAppTheme, getAppSettings, resolveAppTheme, setAppSettings, subscribeAppTheme } from "../../services/app-settings.js";
 import { projectIcon } from "../pages/project-icons.js";
@@ -71,12 +72,16 @@ export function renderAppShell(state) {
   const dark = isDarkTheme(), themeLabel = themeToggleLabel(labels, dark);
   const settingsTooltip = labels.settingsShortcut.replace("{shortcut}", settingsShortcutLabel());
 
+  const showJobs = isHpcWebRuntime() || Boolean(state.hpcCapabilities);
+  const activeJobs = (state.hpcJobs?.jobs || []).filter(j => !["succeeded", "failed", "cancelled"].includes(j.state)).length;
+
   return `
     <div class="desktop-shell">
       <nav class="panel app-nav">
         <nav class="route-nav">
           <button class="route-button" data-route="importer">${labels.workspaceRoute}</button>
           <button class="route-button" data-route="assembly">${labels.assembly}</button>
+          ${showJobs ? `<button class="route-button" data-route="jobs">${labels.jobs}<span class="nav-job-badge" data-hpc-job-badge ${activeJobs ? "" : "hidden"}>${activeJobs}</span></button>` : ""}
         </nav>
         ${renderAssemblyNavigation(state)}
         <div class="nav-session-controls">
