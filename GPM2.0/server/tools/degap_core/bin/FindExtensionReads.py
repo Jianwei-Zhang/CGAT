@@ -322,6 +322,8 @@ class FindExtensionReads(object):
 
 			logfilet.writelines(getattr(self, '_fallback_events', ()))
 			logfilet.close()
+			# Drop transient in-memory Bio.SeqRecord caches so round state stays JSON-serializable.
+			self.__dict__.pop('_ont_seed_cache', None)
 
 	def processONTExtensionReads(self):
 		"""Process ONT extension reads for mixed mode with minimap2-samFilter-extensionFinder pipeline"""

@@ -22,7 +22,11 @@ NORMAL_READ_STOPS = {
 
 
 def _state(obj, excluded=()):
-    result = {key: value for key, value in vars(obj).items() if key not in excluded}
+    result = {
+        key: value
+        for key, value in vars(obj).items()
+        if key not in excluded and not (key.startswith("_") and key.endswith("_cache"))
+    }
     # No pickle/object resurrection: stage state must be plain diagnostic data.
     return json.loads(json.dumps(result, allow_nan=False))
 
@@ -181,7 +185,7 @@ class SingleRound:
             note = reads.note
             if note and note not in NORMAL_READ_STOPS:
                 raise RuntimeError(f"Read selection failed, not a normal family stop: {note}")
-            return _state(reads, ("roundInput",))
+            return _state(reads, ("roundInput", "_ont_seed_cache"))
 
         reads_state = self._stage(directory, "reads", identity, find_reads)
         mixed = reads_state.get("mixed_mode_status")
