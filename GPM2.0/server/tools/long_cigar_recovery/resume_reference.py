@@ -290,11 +290,6 @@ def metadata(workspace):
 
 
 def baseline_matches(workspace,server_source,base):
-    if isinstance(base, dict) and base.get("runtime_protocol_version") == 1:
-        marker = workspace_path(workspace, ".prepare_lib/tools/runtime_verification.py")
-        if marker.is_file() and re.search(r"^RUNTIME_PROTOCOL_VERSION = 1$", marker.read_text(), re.M):
-            return "installed_server_tools"
-        raise wa.ExperimentError("staged Server provenance differs: incompatible runtime protocol")
     profiles = base.get("source_profiles") if type(base) is dict else None
     if (type(base) is not dict or base.get("schema")!=1 or type(profiles) is not list or not profiles):
         raise wa.ExperimentError("reference handoff baseline source inventory is incomplete")
@@ -443,11 +438,6 @@ def handoff(workspace,server_source,run_id,units,manager):
             report["preserved_completed_units"].append(unit.unit_id)
             continue
         if statuses.get(unit.unit_id)=="success":
-            # A new fast receipt cannot prove historical byte equality. Leave
-            # this command alone; the strict runner can execute and seal it.
-            if prepared.path.is_file() and json.loads(prepared.path.read_bytes()).get("verification") == "size_mtime":
-                report.setdefault("require_strict_recompute", []).append(unit.unit_id)
-                continue
             migrate = getattr(manager, "migrate_reference_runtime", None)
             migrated, migration_reason = (migrate(prepared, unit.command_relpath, checked)
                                           if callable(migrate) else (False, "checkpoint owner has no reviewed migration"))

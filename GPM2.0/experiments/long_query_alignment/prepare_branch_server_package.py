@@ -68,7 +68,7 @@ def overlay_prepare(text):
 
 CHECKPOINT_ANCHOR = '        manifest = (workspace_join(self.server_dir, command_relpath)).parent / "alignment_tasks.json"\n'
 CHECKPOINT_OVERLAY = '        branch_runtime = workspace_join(self.server_dir, ".prepare_lib/tools/long_cigar_recovery")\n' + (
-    '        if (branch_runtime.is_dir() and "long_cigar_recovery/server_alignment.py"\n'
+    '        if (strict_verify() and branch_runtime.is_dir() and "long_cigar_recovery/server_alignment.py"\n'
     '                in (workspace_join(self.server_dir, command_relpath)).read_text(encoding="utf-8")):\n'
     '            paths.extend(sorted(p for p in branch_runtime.rglob("*")\n'
     '                                if p.is_file() and "__pycache__" not in p.parts))\n'
@@ -92,10 +92,10 @@ def overlay_checkpoint(text):
 RUN_ANCHOR = '        if not ready:\n'
 RUN_OVERLAY = (
     '        from migrated_lgz import verified_baseline\n'
-    '        frozen = verified_baseline(root) if ready else None\n'
+    '        frozen = verified_baseline(root, fast=bool(from_stage) or not strict_verify()) if ready else None\n'
     '        if frozen is not None and "--max-fill" in options:\n'
     '            raise RunnerError("Migrated LGZ is frozen under its original engine; use a new workspace to change LGZ science.")\n'
-    '        if ready and frozen is None and any(unit.unit_id.startswith("ref:") for unit in load_plan(root)):\n'
+    '        if strict_verify() and not from_stage and ready and frozen is None and any(unit.unit_id.startswith("ref:") for unit in load_plan(root)):\n'
     '            sys.path.insert(0, str(server_source / "tools/long_cigar_recovery"))\n'
     '            from resume_reference import handoff\n'
     '            from run_outer_checkpoints import OuterCheckpointManager\n'

@@ -248,6 +248,8 @@ def _probe_tool_version(actual_binary: Path, args: list[str], env: dict[str, str
             cwd=cwd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
             check=False,
             env=env,
