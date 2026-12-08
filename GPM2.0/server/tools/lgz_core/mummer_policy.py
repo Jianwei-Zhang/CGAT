@@ -166,8 +166,14 @@ class Policy:
         band = task.cohort[:2] + task.cohort[3:]
         verified = self._task_room(task)
         screen = self.screen_partition(task)
-        if task.cohort[0] == "screen" and verified and not c.frozen and c.rows and (
-                screen or len(c.rows) >= PROBE_ROWS):
+        if (
+            task.cohort[0] == "screen"
+            and verified
+            and c.rows
+            and not self.braked
+            and not self.alarm
+            and (screen or len(c.rows) >= PROBE_ROWS)
+        ):
             prior = known
         elif hasattr(self, "_priors"):
             peak, ratio = self._priors.get(band, (0, 0))
@@ -179,6 +185,30 @@ class Policy:
             # Retain the conservative upper for blind waves and spike detection.
             # A live native high raises known immediately; only a local completion
             # can replace the compatible sibling prior with query-local evidence.
+            if len(c.rows) >= PROBE_ROWS:
+                p = max(2 * b, known)
+                if c.frozen:
+                    if verified and known and not self.braked and not self.alarm:
+                        h = max(
+                            (3 * p + 1) // 2,
+                            4 * b if task.size >= GIANT else 0,
+                            4 * G,
+                            (5 * prior + 3) // 4,
+                            task.high,
+                        )
+                    else:
+                        h = max(
+                            p,
+                            4 * G,
+                            2 * known,
+                            (5 * prior + 3) // 4,
+                            (L + 2) // 3,
+                            (4 if task.size >= GIANT else 8) * b,
+                            task.high,
+                        )
+                    return h, h
+                h = max((135 * p + 99) // 100, 4 * b if task.size >= GIANT else 0, 4 * G, task.high)
+                return p, h
             cold = not c.rows
             p = max((3 if cold else 2) * b, 2 * G, (3 * known + 1) // 2, prior)
             h = max(p, 4 * b if cold or task.size >= GIANT else 0, 4 * G, 2 * known,
@@ -188,9 +218,6 @@ class Policy:
                 if not verified or not known or self.braked or self.alarm:
                     h = max(h, (L + 2) // 3, (4 if task.size >= GIANT else 8) * b)
                 return h, h
-            if len(c.rows) >= PROBE_ROWS:
-                p = max(2 * b, known)
-                h = max((135 * p + 99) // 100, 4 * b if task.size >= GIANT else 0, 4 * G, task.high)
             return p, h
         if task.size >= GIANT:
             pilot = max((L + 2) // 3, (4 if screen else 16) * b,
