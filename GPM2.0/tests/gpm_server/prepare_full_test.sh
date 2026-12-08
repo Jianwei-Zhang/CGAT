@@ -1015,8 +1015,8 @@ test_assignment_helper_generates_chr_assignments_and_chr_local_runs() {
   local ds_b="${TMP_DIR}/ds-fast-assign-b.fa"
   local output_root="${TMP_DIR}/assign_gpm_server"
   write_multi_fasta "$ref" \
-    "Chr01" "AAAAAA" \
-    "Chr02" "CCCCCC"
+    "Chr01" "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" \
+    "Chr02" "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
   write_multi_fasta "$ds_a" "tig_multi" "AAAAAAAAAA"
   write_multi_fasta "$ds_b" \
     "tig_chr1" "CCNNCCCCCC" \
@@ -1026,6 +1026,7 @@ test_assignment_helper_generates_chr_assignments_and_chr_local_runs() {
     --ref ref_partitioned_assign "$ref" \
     --ds ds_a "$ds_a" \
     --ds ds_b "$ds_b" \
+    --chr-assignment-policy v1 \
     -o "$output_root" >/dev/null
 
   cat > "${output_root}/02_alignments/ds_a_vs_ref/result.paf" <<'EOF'
@@ -1056,8 +1057,8 @@ EOF
     cat "${output_root}/.runtime/metadata/source_seq_n_regions.tsv" >&2
     exit 1
   }
-  assert_text_fasta_contents "${output_root}/01_inputs/01_reference/chrs/Chr01.fa" $'>Chr01\nAAAAAA\n'
-  assert_text_fasta_contents "${output_root}/01_inputs/01_reference/chrs/Chr02.fa" $'>Chr02\nCCCCCC\n'
+  assert_text_fasta_contents "${output_root}/01_inputs/01_reference/chrs/Chr01.fa" $'>Chr01\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n'
+  assert_text_fasta_contents "${output_root}/01_inputs/01_reference/chrs/Chr02.fa" $'>Chr02\nCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC\n'
   assert_text_fasta_contents "${output_root}/01_inputs/04_derived/partitions/chr/Chr01/ds_a.fa" $'>tig_multi\nAAAAAAAAAA\n'
   assert_text_fasta_contents "${output_root}/01_inputs/04_derived/partitions/chr/Chr01/ds_b.fa" $'>tig_chr1\nCCNNCCCCCC\n'
   assert_text_fasta_contents "${output_root}/01_inputs/04_derived/partitions/chr/Chr02/ds_a.fa" $'>tig_multi\nAAAAAAAAAA\n'
@@ -1140,8 +1141,8 @@ test_skip_self_omits_chr_local_self_runs() {
   local ds_b="${TMP_DIR}/ds-fast-skip-b.fa"
   local output_root="${TMP_DIR}/skip_assign_gpm_server"
   write_multi_fasta "$ref" \
-    "Chr01" "AAAAAA" \
-    "Chr02" "CCCCCC"
+    "Chr01" "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" \
+    "Chr02" "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
   write_multi_fasta "$ds_a" "tig_multi" "AAAAAAAAAA"
   write_multi_fasta "$ds_b" "tig_chr1" "CCCCCCCCCC"
 
@@ -1243,7 +1244,10 @@ test_tel_options_generate_chr_local_tel_marks() {
   local ref="${TMP_DIR}/ref-tel.fa"
   local ds="${TMP_DIR}/ds-tel.fa"
   local output_root="${TMP_DIR}/tel_gpm_server"
-  write_multi_fasta "$ref" "Chr01" "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  python3 - <<'PY' > "$ref"
+print(">Chr01")
+print("A" * 1000)
+PY
   python3 - <<'PY' > "$ds"
 print(">tig_tel")
 print("AA" + "TTAGGG" * 20 + "CC" + "CCCTAA" * 20 + "GG")
@@ -1269,7 +1273,7 @@ PY
   }
 
   cat > "${output_root}/02_alignments/ds_a_vs_ref/result.paf" <<'EOF'
-tig_tel	248	0	200	+	Chr01	1000	1	201	200	200	60
+tig_tel	246	0	200	+	Chr01	1000	1	201	200	200	60
 EOF
 
   PATH="${FAKE_BIN}:$PATH" bash "${output_root}/.runtime/commands/assign_chr_groups.sh" >/dev/null
@@ -1327,7 +1331,7 @@ PYCEN
 )"
 
   cat > "${output_root}/02_alignments/ds_a_vs_ref/result.paf" <<'EOF'
-tig_cen	40	0	40	+	Chr01	1000	1	41	40	40	60
+tig_cen	40	0	40	+	Chr01	40	0	40	40	40	60
 EOF
 
   PATH="${FAKE_BIN}:$PATH" bash "${output_root}/.runtime/commands/assign_chr_groups.sh" >/dev/null

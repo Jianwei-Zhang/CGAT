@@ -115,19 +115,23 @@ while index < len(arguments):
     elif value == "-x":
         excludes.append(arguments[index + 1])
         index += 2
-    elif value.startswith("-"):
+    elif value != "-" and value.startswith("-"):
         index += 1
     elif output is None:
-        output = Path(value).resolve()
+        output = "-" if value == "-" else Path(value).resolve()
         index += 1
     else:
         roots.append(Path(value))
         index += 1
 if output is None:
     raise SystemExit(1)
-output.parent.mkdir(parents=True, exist_ok=True)
+if output == "-":
+    dest = sys.stdout.buffer
+else:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    dest = output
 listing = bytearray()
-with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_STORED) as archive:
+with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_STORED) as archive:
     for root in roots:
         if not root.exists():
             continue
