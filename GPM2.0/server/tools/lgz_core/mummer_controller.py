@@ -659,13 +659,17 @@ class Controller:
         for w in self.pending:
             t = w.task
             if (w.io_budget or t.size < heavy_cutoff or clock - w.queued <= 300 or not ready(w)
-                    or (pinned_ticket is not None and t.size >= GIANT and t.ticket > pinned_ticket)):
+                    or (pinned_ticket is not None and t.size >= heavy_cutoff and t.ticket > pinned_ticket)):
                 continue
             if not p.dynamic_screen(t):
-                # Preserve the conservative pilot's drain opportunity.
+                # Preserve the conservative pilot's drain opportunity only when draining
+                # unfrozen ordinary work can actually let this aged partition fit.
                 cutoff = GIANT if t.size >= GIANT else p.tail
-                if p.fits(t, [r for r in rows if r[0].size >= cutoff], clock):
+                blockers = [r for r in rows if r[0].size >= cutoff or p.quote_stats(r[0]).frozen]
+                if p.fits(t, blockers, clock):
                     return w, waiting, heavy_waiter
+                if heavy_waiter is None and p.fits(t, [], clock):
+                    heavy_waiter = w
                 continue
             if p.screen_wave_paused():
                 continue
@@ -679,7 +683,7 @@ class Controller:
                 return w, waiting, heavy_waiter
             if p.fits(t, [], clock):
                 if heavy_rows is None:
-                    heavy_rows = [r for r in rows if r[0].size >= heavy_cutoff]
+                    heavy_rows = [r for r in rows if r[0].size >= heavy_cutoff or p.quote_stats(r[0]).frozen]
                 if p.fits(t, heavy_rows, clock):
                     # Ordinary work is what is blocking this aged heavy partition:
                     # allow one capacity-wave of backfills, then drain ordinary work.
@@ -688,8 +692,8 @@ class Controller:
                             return w, None, None
                         waiting = w
                 elif heavy_waiter is None:
-                    # Already-running heavy work blocks this aged partition even with
-                    # zero ordinary work: block newer heavy work from jumping ahead,
+                    # Already-running heavy/frozen work blocks this aged partition even with
+                    # zero ordinary work: block newer heavy/frozen work from jumping ahead,
                     # but keep backfilling fitting ordinary work into idle cores/RAM.
                     heavy_waiter = w
         return None, waiting, heavy_waiter
@@ -738,8 +742,18 @@ class Controller:
                 self.fair_ticket = fair.task.ticket if fair else None
             if fair and not ready(fair):
                 fair = None  # keep the latch until its duplicate/retry has finished
+            heavy_cutoff = min(p.tail, GIANT)
             giants = [r for r in rows if r[0].size >= GIANT]
-            pinned = fair and giants and not p.fits(fair.task, giants, clock)
+            fair_blockers = (
+                [
+                    r for r in rows
+                    if r[0].size >= heavy_cutoff
+                    or p.quote_stats(r[0]).frozen
+                    or r[0].cohort == fair.task.cohort
+                ]
+                if fair else []
+            )
+            pinned = bool(fair and fair_blockers and not p.fits(fair.task, fair_blockers, clock))
             aged, waiting, heavy_waiter = self._aged_priority(
                 ready, rows, io, clock, fair.task.ticket if pinned else None
             )
@@ -768,19 +782,40 @@ class Controller:
             packing = not priority and (giants or p.charges(io, rows)[0] >= (p.sample.limit-p.b0-p.reserve)//2)
             quote = p.quote_wave(rows, io) if packing else None
             chosen = slot = None
-            heavy_cutoff = min(p.tail, GIANT)
+
+            def pinned_blocks(w):
+                if not pinned:
+                    return False
+                t = w.task
+                if t.size >= heavy_cutoff:
+                    return w is not aged
+                if t.ticket <= fair.task.ticket:
+                    return False
+                if t.cohort == fair.task.cohort:
+                    return True
+                return p.quote_stats(t).frozen and not p.fits(fair.task, [(t, 0, 0, 0)], clock)
+
+            def heavy_blocks(w):
+                return bool(
+                    heavy_waiter and not priority
+                    and (w.task.size >= heavy_cutoff or p.quote_stats(w.task).frozen)
+                )
+
+            def eligible_ordinary(w):
+                return ordinary(w) and not pinned_blocks(w) and not heavy_blocks(w)
+
             for w in candidates:
                 if (
                     w.io_budget
                     or not ready(w)
-                    or (pinned and w.task.size >= GIANT and w is not aged)
-                    or (heavy_waiter and not priority and w.task.size >= heavy_cutoff)
+                    or pinned_blocks(w)
+                    or heavy_blocks(w)
                 ):
                     continue
                 if packing and ordinary(w):
                     # Only change relative ordinary order. Rotate across distinct prices,
                     # not tickets: identical partitions must not monopolize the scan.
-                    chosen = self._pack(ready, ordinary, rows, clock, io, quote)
+                    chosen = self._pack(ready, eligible_ordinary, rows, clock, io, quote)
                     if chosen:
                         slot = w
                         break
@@ -792,8 +827,8 @@ class Controller:
                     break
             if candidates is None:
                 chosen = next((w for w in self.pending if not ordinary(w) and not w.io_budget
-                               and ready(w) and not (pinned and w.task.size >= GIANT)
-                               and not (heavy_waiter and not priority and w.task.size >= heavy_cutoff)
+                               and ready(w) and not pinned_blocks(w)
+                               and not heavy_blocks(w)
                                and fits(w)), None)
             if chosen is None:
                 if not self.active:

@@ -1195,6 +1195,170 @@ class ControllerStarvationAndGrantResilienceTests(unittest.TestCase):
             ctrl._refresh_grant()
         self.assertEqual(ctrl.grant, (None, "slurm", 440 * G))
 
+    def _dmel_frozen_controller(self, sample_cls, now):
+        limit = 160 * G
+        own = 126 * G  # ~34 GiB used by two active frozen repeat workers (126/160 = 78.75% free)
+        s = sample_cls(now, limit, own, own, 300 * G, 0, "/slurm/uid_1000/job_55/step_0")
+        legacy = MagicMock(capacity=32, tail=24_431_995)
+        legacy.base.side_effect = MemoryGate.base
+        legacy.pool = MagicMock()
+        cancel = threading.Event()
+        with patch.object(Controller, "_loop", return_value=None):
+            ctrl = Controller(legacy, cancel, "adaptive", (own, "slurm", limit), s, 24 * G)
+        ctrl.policy.b0 = 720 << 20
+        ctrl.policy.width = 4
+        ctrl.policy.recover_to = 28
+        return ctrl, s
+
+    def test_frozen_ordinary_blockers_pin_fair_and_allow_unfrozen_backfill_multi_scheduler(self):
+        from server.tools.lgz_core import mummer_attempt as life
+
+        for sample_cls in (meter.FastSample, meter.JobProcSample, meter.AdmissionSample):
+            with self.subTest(meter=sample_cls.__name__):
+                now = time.monotonic()
+                ctrl, s = self._dmel_frozen_controller(sample_cls, now)
+                p = ctrl.policy
+                # Two active frozen ordinary repeat bands (peak 21 GiB -> 42 GiB upper each, <32 rows).
+                a1 = Task("f-run-1", ("screen", "r", "CM113952.1", 23), 6_000_000, 512 << 20, 1000)
+                a2 = Task("f-run-2", ("screen", "r", "CM113952.1", 24), 10_000_000, 512 << 20, 1001)
+                for a_task in (a1, a2):
+                    c = p.stats(a_task)
+                    for k in range(5):
+                        c.observe(f"prior-{a_task.key}-{k}", a_task.base, 21 * G)
+                    c.frozen = True
+                    a_task.launch_upper = p.prices(a_task)[1]
+                    att = life.Attempt(ctrl, a_task)
+                    att.rss = att.peak = att.private = 16 * G
+                    ctrl.active[a_task.ticket] = att
+
+                # Bypassed frozen ordinary task (different frozen cohort from a1, same as a2) latched as fair.
+                ctrl.submit_task(10_000_000, 3_000_000, lambda: 0, (), "fair-frozen", a2.cohort)
+                fair_w = ctrl.pending[-1]
+                fair_w.bypassed_at = now - 350
+                # Newer same-cohort frozen task and newer tail must NOT jump ahead of fair.
+                ctrl.submit_task(10_000_000, 3_000_000, lambda: 0, (), "newer-same-cohort", a2.cohort)
+                ctrl.submit_task(30_000_000, 1_500_000, lambda: 0, (), "newer-tail",
+                                 ("full", "r", "JBMFZO8", (30_000_000).bit_length()))
+                # Cheap unfrozen ordinary tasks from other chromosomes must backfill immediately.
+                for i in range(12):
+                    ctrl.submit_task(2_000_000, 1_500_000, lambda i=i: i, (), f"cheap-{i}",
+                                     ("full", "r", "JBMFZO8", (2_000_000).bit_length()))
+
+                with ctrl.lock:
+                    ctrl._dispatch(now)
+                active_keys = {a.task.key for a in ctrl.active.values()}
+                self.assertEqual(len(ctrl.active), 4)
+                self.assertIn("cheap-0", active_keys)
+                self.assertIn("cheap-1", active_keys)
+                self.assertNotIn("fair-frozen", active_keys)
+                self.assertNotIn("newer-same-cohort", active_keys)
+                self.assertNotIn("newer-tail", active_keys)
+                self.assertTrue(ctrl.saturated_epoch)
+
+                # Width recovers upward once backfills saturate width=4.
+                later = now + 35
+                ctrl.sample = p.sample = s._replace(at=later)
+                p.tick(ctrl.sample, ctrl._rows(), True, saturated=ctrl.saturated_epoch)
+                self.assertGreater(p.width, 4)
+
+                # Once a2 finishes, only a1 (different cohort) remains -> fair_w unpins,
+                # stops admitting new cheap backfills, and launches immediately after backfills finish.
+                del ctrl.active[a2.ticket]
+                for tk in [k for k, a in list(ctrl.active.items()) if a.task.key.startswith("cheap-")]:
+                    del ctrl.active[tk]
+                ctrl.sample = p.sample = s._replace(at=later + 2, own=142 * G, bound=142 * G)
+                with ctrl.lock:
+                    ctrl._dispatch(later + 2)
+                active_keys = {a.task.key for a in ctrl.active.values()}
+                self.assertIn("fair-frozen", active_keys)
+                self.assertNotIn("newer-same-cohort", active_keys)
+                self.assertNotIn("newer-tail", active_keys)
+
+    def test_aged_non_dynamic_tail_blocked_by_frozen_ordinary_keeps_unfrozen_backfill(self):
+        from server.tools.lgz_core import mummer_attempt as life
+
+        for sample_cls in (meter.FastSample, meter.JobProcSample):
+            with self.subTest(meter=sample_cls.__name__):
+                now = time.monotonic()
+                ctrl, s = self._dmel_frozen_controller(sample_cls, now)
+                p = ctrl.policy
+                a1 = Task("f-run-1", ("screen", "r", "CM113952.1", 23), 6_000_000, 512 << 20, 1000)
+                a2 = Task("f-run-2", ("screen", "r", "CM113952.1", 24), 10_000_000, 512 << 20, 1001)
+                for a_task in (a1, a2):
+                    c = p.stats(a_task)
+                    for k in range(5):
+                        c.observe(f"prior-{a_task.key}-{k}", a_task.base, 21 * G)
+                    c.frozen = True
+                    a_task.launch_upper = p.prices(a_task)[1]
+                    att = life.Attempt(ctrl, a_task)
+                    att.rss = att.peak = att.private = 16 * G
+                    ctrl.active[a_task.ticket] = att
+
+                # Aged non-dynamic full tail blocked by the two running frozen ordinary tasks.
+                ctrl.submit_task(36_000_000, 1_500_000, lambda: 0, (), "aged-tail",
+                                 ("full", "r", "JBMFZO8", (36_000_000).bit_length()))
+                ctrl.pending[-1].queued = now - 350
+                # Newer frozen ordinary task and newer tail must NOT jump ahead of aged-tail.
+                ctrl.submit_task(10_000_000, 3_000_000, lambda: 0, (), "newer-frozen", a2.cohort)
+                ctrl.submit_task(30_000_000, 1_000_000, lambda: 0, (), "newer-tail",
+                                 ("full", "r", "JBMFZO9", (30_000_000).bit_length()))
+                # Cheap unfrozen ordinary tasks must backfill instead of idling 30 cores.
+                for i in range(8):
+                    ctrl.submit_task(2_000_000, 1_500_000, lambda i=i: i, (), f"cheap-{i}",
+                                     ("full", "r", "JBMFZO8", (2_000_000).bit_length()))
+
+                with ctrl.lock:
+                    ctrl._dispatch(now)
+                active_keys = {a.task.key for a in ctrl.active.values()}
+                self.assertEqual(len(ctrl.active), 4)
+                self.assertIn("cheap-0", active_keys)
+                self.assertIn("cheap-1", active_keys)
+                self.assertNotIn("aged-tail", active_keys)
+                self.assertNotIn("newer-frozen", active_keys)
+                self.assertNotIn("newer-tail", active_keys)
+
+                # Once a2 finishes, aged-tail now fits alongside a1 -> drains cheap backfills
+                # (refuses to admit new cheap tasks) and launches aged-tail once backfills exit.
+                del ctrl.active[a2.ticket]
+                ctrl.policy.width = 8
+                with ctrl.lock:
+                    ctrl._dispatch(now)
+                self.assertEqual(len(ctrl.active), 3)  # no new cheap-2 admitted while aged-tail drains
+                for tk in [k for k, a in list(ctrl.active.items()) if a.task.key.startswith("cheap-")]:
+                    del ctrl.active[tk]
+                with ctrl.lock:
+                    ctrl._dispatch(now)
+                active_keys = {a.task.key for a in ctrl.active.values()}
+                self.assertIn("aged-tail", active_keys)
+                self.assertNotIn("newer-frozen", active_keys)
+                self.assertNotIn("newer-tail", active_keys)
+
+    def test_unfrozen_ordinary_workers_still_drain_for_unpinned_fair_and_aged_tail(self):
+        from server.tools.lgz_core import mummer_attempt as life
+
+        now = time.monotonic()
+        ctrl, s = self._dmel_frozen_controller(meter.JobProcSample, now)
+        ctrl.policy.width = 8
+        # Active unfrozen ordinary workers occupying enough budget to block a pricey ordinary fair task.
+        for i in range(4):
+            t = Task(f"ord-{i}", ("full", "r", f"chr{i}", 22), 3_000_000, 4 * G, 500 + i)
+            ctrl.active[t.ticket] = life.Attempt(ctrl, t)
+        # Bypassed ordinary fair task (not blocked by any heavy/frozen/same-cohort task).
+        ctrl.submit_task(3_000_000, 3_000_000, lambda: 0, (), "fair-pricey",
+                         ("full", "r", "pricey", 22))
+        fair_t = ctrl.pending[-1].task
+        ctrl.pending[-1].bypassed_at = now - 350
+        for k in range(4):
+            ctrl.policy.stats(fair_t).observe(f"p-{k}", fair_t.base, 25 * G)
+        ctrl.submit_task(1_000_000, 1_000_000, lambda: 0, (), "cheap-new",
+                         ("full", "r", "cheap", 20))
+        with ctrl.lock:
+            ctrl._dispatch(now)
+        # Must drain unfrozen ordinary workers for fair-pricey rather than admitting cheap-new.
+        self.assertEqual(len(ctrl.active), 4)
+        self.assertTrue(any(w.task.key == "cheap-new" for w in ctrl.pending))
+
+
 
 class MultiSchedulerScopeTests(unittest.TestCase):
     def _make_proc(self, cgroup_line):
