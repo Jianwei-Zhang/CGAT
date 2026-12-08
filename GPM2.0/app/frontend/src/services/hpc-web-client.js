@@ -250,3 +250,14 @@ export function importManualRefinementFromJob(jobId) {
     body: "{}",
   });
 }
+
+export function fetchHpcJobProgress(jobId) {
+  return requestJson(`/api/jobs/${encodeURIComponent(jobId)}/progress`, {
+    method: "GET",
+  });
+}
+
+export function buildJobReportUrl(jobId, reportId = "") {
+  const base = `/api/jobs/${encodeURIComponent(jobId)}/report`;
+  return reportId ? `${base}?id=${encodeURIComponent(reportId)}` : base;
+}

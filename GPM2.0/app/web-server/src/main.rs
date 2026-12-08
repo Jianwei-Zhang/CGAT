@@ -30,9 +30,17 @@ struct Cli {
     #[arg(long, default_value_t = 0, env = "GPM_WEB_PORT")]
     port: u16,
 
-    /// Default GPM project workspace root directory
+    /// Unified CGAT home directory (default: ~/.cgat; stores configs, jobs DB, raw_data, workspaces)
+    #[arg(long, env = "CGAT_HOME")]
+    cgat_home: Option<String>,
+
+    /// Default GPM project workspace root directory (default: ~/.cgat/workspaces)
     #[arg(long, env = "GPM_WEB_WORKSPACE_ROOT")]
     workspace_root: Option<String>,
+
+    /// Default raw data library root directory (default: ~/.cgat/raw_data)
+    #[arg(long, env = "GPM_WEB_RAW_DATA_ROOT")]
+    raw_data_root: Option<String>,
 
     /// Path to installed GPM2.0/server directory (containing run.sh)
     #[arg(long, env = "GPM_WEB_SERVER_ROOT")]
@@ -42,7 +50,7 @@ struct Cli {
     #[arg(long, env = "GPM_WEB_STATIC_DIR")]
     static_dir: Option<String>,
 
-    /// Config & state directory (default: ~/.config/gpm-web)
+    /// Config & state directory (default: ~/.cgat)
     #[arg(long, env = "GPM_WEB_CONFIG_DIR")]
     config_dir: Option<String>,
 
@@ -64,27 +72,39 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     validate_bind_host(&cli.host, cli.allow_unsafe_bind)?;
 
-    let workspace_root = cli
-        .workspace_root
+    let cgat_home = cli
+        .cgat_home
         .as_deref()
         .map(expand_tilde)
         .unwrap_or_else(|| {
             std::env::var("HOME")
-                .map(|h| PathBuf::from(h).join("gpm_projects"))
-                .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+                .map(|h| PathBuf::from(h).join(".cgat"))
+                .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(".cgat"))
         });
+    std::fs::create_dir_all(&cgat_home)
+        .with_context(|| format!("failed to ensure CGAT home {}", cgat_home.display()))?;
+
+    let workspace_root = cli
+        .workspace_root
+        .as_deref()
+        .map(expand_tilde)
+        .unwrap_or_else(|| cgat_home.join("workspaces"));
     std::fs::create_dir_all(&workspace_root)
         .with_context(|| format!("failed to ensure workspace root {}", workspace_root.display()))?;
+
+    let raw_data_root = cli
+        .raw_data_root
+        .as_deref()
+        .map(expand_tilde)
+        .unwrap_or_else(|| cgat_home.join("raw_data"));
+    std::fs::create_dir_all(&raw_data_root)
+        .with_context(|| format!("failed to ensure raw data root {}", raw_data_root.display()))?;
 
     let config_dir = cli
         .config_dir
         .as_deref()
         .map(expand_tilde)
-        .unwrap_or_else(|| {
-            std::env::var("HOME")
-                .map(|h| PathBuf::from(h).join(".config").join("gpm-web"))
-                .unwrap_or_else(|_| workspace_root.join(".gpm-web"))
-        });
+        .unwrap_or_else(|| cgat_home.clone());
 
     let server_root = cli
         .server_root
@@ -114,7 +134,9 @@ async fn main() -> Result<()> {
         jobs,
         event_tx,
         write_locks: WorkspaceWriteLocks::default(),
+        cgat_home: cgat_home.clone(),
         workspace_root: workspace_root.clone(),
+        raw_data_root: raw_data_root.clone(),
         server_root: server_root.clone(),
         static_dir: static_dir.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -133,6 +155,8 @@ async fn main() -> Result<()> {
     eprintln!("================================================================");
     eprintln!(" Host / Arch : {} ({})", env_caps.hostname, env_caps.arch);
     eprintln!(" Scheduler   : {} (detected {} backend(s))", env_caps.default_scheduler.display_name(), env_caps.detected_schedulers.len());
+    eprintln!(" CGAT Home   : {}", cgat_home.display());
+    eprintln!(" Raw Data DB : {}", raw_data_root.display());
     eprintln!(" Workspace   : {}", workspace_root.display());
     if let Some(ref srv) = server_root {
         eprintln!(" Server Root : {}", srv.display());

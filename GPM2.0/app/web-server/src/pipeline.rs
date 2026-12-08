@@ -46,9 +46,14 @@ pub struct RawPipelineRequest {
     pub extra_args: String,
     #[serde(default)]
     pub profile_id: String,
-    /// "reference" (default, direct path) | "symlink" (ln -s) | "copy" (cp) | "move" (mv)
+    /// "symlink" (default: keep original path untouched, symlink into ~/.cgat/raw_data/<project>)
+    /// | "copy" (cp into raw_data) | "move" (mv into raw_data, requires confirm_move)
+    /// | "reference" (direct path without creating raw_data entry)
     #[serde(default = "default_staging_mode")]
     pub input_staging_mode: String,
+    /// Optional custom raw data library target dir (defaults to ~/.cgat/raw_data/<project>)
+    #[serde(default)]
+    pub raw_data_dir: String,
     #[serde(default)]
     pub confirm_move: bool,
     #[serde(default)]
@@ -60,7 +65,7 @@ fn default_entry_mode() -> String {
 }
 
 fn default_staging_mode() -> String {
-    "reference".to_string()
+    "symlink".to_string()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -78,6 +83,7 @@ pub fn build_pipeline_spec(
     req: &RawPipelineRequest,
     server_root: Option<&Path>,
     default_workspace_root: &Path,
+    default_raw_data_root: &Path,
     jobs: &JobManager,
     job_id: Option<String>,
 ) -> Result<(JobSpec, SchedulerProfile, String, Vec<String>)> {
@@ -118,7 +124,7 @@ pub fn build_pipeline_spec(
 
     let staging_mode = req.input_staging_mode.trim().to_ascii_lowercase();
     let staging_mode = if staging_mode.is_empty() {
-        "reference".to_string()
+        "symlink".to_string()
     } else {
         staging_mode
     };
@@ -127,15 +133,28 @@ pub fn build_pipeline_spec(
         "reference" | "symlink" | "copy" | "move"
     ) {
         bail!(
-            "不支持的原始数据接入方式: {staging_mode}（仅支持 reference / symlink / copy / move）"
+            "不支持的原始数据入库方式: {staging_mode}（仅支持 symlink / copy / move / reference）"
         );
     }
     if staging_mode == "move" && !req.confirm_move {
-        bail!("MOVE_CONFIRM_REQUIRED: 选择移动 (mv) 会直接移走集群账号下的原始数据文件，请勾选二次确认后提交。");
+        bail!("MOVE_CONFIRM_REQUIRED: 选择移动 (mv) 会将原始文件移入 ~/.cgat/raw_data，请勾选二次确认后提交。");
     }
 
+    let project_slug = if !project_name.is_empty() {
+        sanitize_dir_name(project_name)
+    } else {
+        out_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(sanitize_dir_name)
+            .unwrap_or_else(|| "cgat_run".to_string())
+    };
+    let stage_root = if !req.raw_data_dir.trim().is_empty() {
+        expand_tilde(req.raw_data_dir.trim())
+    } else {
+        default_raw_data_root.join(&project_slug)
+    };
     let mut stage_commands = Vec::<String>::new();
-    let stage_root = out_dir.join("00_raw_inputs");
     let mut stage_one = |subdir: &str, idx: usize, src: &str| -> String {
         if staging_mode == "reference" {
             return src.to_string();
@@ -262,9 +281,20 @@ pub fn build_pipeline_spec(
     }
 
     if staging_mode == "move" {
-        warnings.push("注意：当前选择了移动 (mv) 模式，作业开始时会将原始数据移动到工作区 00_raw_inputs/ 目录并写入 staging_manifest.tsv。".into());
+        warnings.push(format!(
+            "注意：当前选择了移动 (mv) 入库模式，作业开始时会将原始数据移动到 {} 并写入 staging_manifest.tsv。",
+            stage_root.display()
+        ));
     } else if staging_mode == "copy" {
-        warnings.push("当前选择了复制 (cp) 模式，将在计算节点执行复制，不会阻塞登录节点。".into());
+        warnings.push(format!(
+            "当前选择了复制 (cp) 入库模式，将在计算节点复制到 {}，不阻塞登录节点。",
+            stage_root.display()
+        ));
+    } else if staging_mode == "symlink" {
+        warnings.push(format!(
+            "当前使用软链接 (ln -s) 入库到 {}：原始路径完全不动、零额外磁盘占用。",
+            stage_root.display()
+        ));
     }
 
     let gap_tools: Vec<String> = req
@@ -333,7 +363,8 @@ pub fn build_pipeline_spec(
     let mut body_lines = vec![format!("mkdir -p {}", shell_quote(&out_dir.to_string_lossy()))];
     if !stage_commands.is_empty() {
         body_lines.push(format!(
-            "# Stage raw inputs into 00_raw_inputs/ using mode={staging_mode}"
+            "# Stage raw inputs into {} using mode={staging_mode}",
+            stage_root.display()
         ));
         body_lines.extend(stage_commands);
     }
@@ -363,6 +394,7 @@ pub fn build_pipeline_spec(
             "telomereTools": tel_tools,
             "threads": threads,
             "inputStagingMode": staging_mode,
+            "rawDataDir": stage_root.to_string_lossy(),
         }),
     };
 
@@ -373,12 +405,14 @@ pub fn preview_pipeline(
     req: &RawPipelineRequest,
     server_root: Option<&Path>,
     default_workspace_root: &Path,
+    default_raw_data_root: &Path,
     jobs: &JobManager,
 ) -> Result<PipelinePreviewResponse> {
     let (spec, profile, command_line, warnings) = build_pipeline_spec(
         req,
         server_root,
         default_workspace_root,
+        default_raw_data_root,
         jobs,
         Some("preview".into()),
     )?;
@@ -397,10 +431,17 @@ pub fn submit_pipeline(
     req: &RawPipelineRequest,
     server_root: Option<&Path>,
     default_workspace_root: &Path,
+    default_raw_data_root: &Path,
     jobs: &JobManager,
 ) -> Result<JobRecord> {
-    let (spec, profile, _command_line, _warnings) =
-        build_pipeline_spec(req, server_root, default_workspace_root, jobs, None)?;
+    let (spec, profile, _command_line, _warnings) = build_pipeline_spec(
+        req,
+        server_root,
+        default_workspace_root,
+        default_raw_data_root,
+        jobs,
+        None,
+    )?;
     fs::create_dir_all(&spec.script_dir)?;
     jobs.submit_job(spec, &profile, req.script_override.as_deref())
 }
@@ -500,11 +541,13 @@ mod tests {
             extra_args: String::new(),
             profile_id: String::new(),
             input_staging_mode: "reference".into(),
+            raw_data_dir: String::new(),
             confirm_move: false,
             script_override: None,
         };
 
-        let preview = preview_pipeline(&req, Some(&srv), dir.path(), &jobs).unwrap();
+        let raw_root = dir.path().join("raw_data");
+        let preview = preview_pipeline(&req, Some(&srv), dir.path(), &raw_root, &jobs).unwrap();
         assert!(preview.command_line.contains("--ref '/data/ref.fa'"));
         assert!(preview.command_line.contains("--ds '/data/hifiasm.fa' '/data/verkko.fa'"));
         assert!(preview.command_line.contains("--hifi '/data/hifi.fq.gz'"));
@@ -514,30 +557,30 @@ mod tests {
         assert!(preview.command_line.contains("--threads '32'"));
         assert!(preview.script_content.contains("mamba activate 'cgat-server'"));
 
-        // Symlink mode stages inputs into 00_raw_inputs/ without duplicating disk
+        // Symlink mode stages inputs into ~/.cgat/raw_data/<project>/ without touching originals
         let mut sym_req = req.clone();
         sym_req.input_staging_mode = "symlink".into();
-        let sym_preview = preview_pipeline(&sym_req, Some(&srv), dir.path(), &jobs).unwrap();
+        let sym_preview = preview_pipeline(&sym_req, Some(&srv), dir.path(), &raw_root, &jobs).unwrap();
         assert!(sym_preview.script_content.contains("ln -sfn '/data/ref.fa'"));
-        assert!(sym_preview.command_line.contains("00_raw_inputs/ref/ref.fa"));
+        assert!(sym_preview.command_line.contains("raw_data/wheat_test/ref/ref.fa"));
 
         // Copy mode uses cp -L inside compute job
         let mut cp_req = req.clone();
         cp_req.input_staging_mode = "copy".into();
-        let cp_preview = preview_pipeline(&cp_req, Some(&srv), dir.path(), &jobs).unwrap();
+        let cp_preview = preview_pipeline(&cp_req, Some(&srv), dir.path(), &raw_root, &jobs).unwrap();
         assert!(cp_preview.script_content.contains("cp -L '/data/hifiasm.fa'"));
 
         // Move mode requires explicit confirm_move=true
         let mut mv_req = req.clone();
         mv_req.input_staging_mode = "move".into();
-        assert!(preview_pipeline(&mv_req, Some(&srv), dir.path(), &jobs).is_err());
+        assert!(preview_pipeline(&mv_req, Some(&srv), dir.path(), &raw_root, &jobs).is_err());
         mv_req.confirm_move = true;
-        let mv_preview = preview_pipeline(&mv_req, Some(&srv), dir.path(), &jobs).unwrap();
+        let mv_preview = preview_pipeline(&mv_req, Some(&srv), dir.path(), &raw_root, &jobs).unwrap();
         assert!(mv_preview.script_content.contains("mv -n '/data/hifi.fq.gz'"));
 
         // Same file in both HiFi and ONT must be rejected
         let mut dup_req = req.clone();
         dup_req.ont_reads = vec!["/data/hifi.fq.gz".into()];
-        assert!(preview_pipeline(&dup_req, Some(&srv), dir.path(), &jobs).is_err());
+        assert!(preview_pipeline(&dup_req, Some(&srv), dir.path(), &raw_root, &jobs).is_err());
     }
 }

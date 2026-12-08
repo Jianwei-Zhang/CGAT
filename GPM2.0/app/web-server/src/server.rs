@@ -22,6 +22,7 @@ use tower_http::services::ServeDir;
 use crate::auth::{AuthManager, auth_middleware, login_handler};
 use crate::environment::{EnvActionRequest, probe_managed_environment, submit_environment_action};
 use crate::fs_browse::{FsListRequest, inspect_server_workspace, list_directory};
+use crate::job_reports::{inspect_job_progress, render_job_report_html};
 use crate::manual_refinement::{SubmitManualRefinementRequest, submit_manual_refinement_job};
 use crate::pipeline::{RawPipelineRequest, preview_pipeline, submit_pipeline};
 use crate::rpc::{AppHandle, WorkspaceWriteLocks, execute_rpc};
@@ -34,7 +35,9 @@ pub struct AppState {
     pub jobs: Arc<JobManager>,
     pub event_tx: broadcast::Sender<(String, Value)>,
     pub write_locks: WorkspaceWriteLocks,
+    pub cgat_home: PathBuf,
     pub workspace_root: PathBuf,
+    pub raw_data_root: PathBuf,
     pub server_root: Option<PathBuf>,
     pub static_dir: Option<PathBuf>,
     pub version: String,
@@ -69,6 +72,12 @@ struct JobListQuery {
 struct JobLogQuery {
     stream: Option<String>,
     max_bytes: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JobReportQuery {
+    id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -108,6 +117,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/jobs/poll", post(jobs_poll_handler))
         .route("/api/jobs/{id}", get(jobs_get_handler))
         .route("/api/jobs/{id}/logs", get(jobs_logs_handler))
+        .route("/api/jobs/{id}/progress", get(jobs_progress_handler))
+        .route("/api/jobs/{id}/report", get(jobs_report_handler))
         .route("/api/jobs/{id}/cancel", post(jobs_cancel_handler))
         .route("/api/env/status", get(env_status_handler))
         .route("/api/env/action", post(env_action_handler))
@@ -153,7 +164,9 @@ async fn capabilities_handler(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "mode": "hpc-web",
         "version": state.version,
+        "cgatHome": state.cgat_home.to_string_lossy(),
         "workspaceRoot": state.workspace_root.to_string_lossy(),
+        "rawDataRoot": state.raw_data_root.to_string_lossy(),
         "serverRoot": state.server_root.as_ref().map(|p| p.to_string_lossy().into_owned()),
         "environment": env,
         "profileCount": profiles.len(),
@@ -224,8 +237,9 @@ async fn fs_list_handler(
     Json(request): Json<FsListRequest>,
 ) -> Response {
     let ws = state.workspace_root.clone();
+    let raw = state.raw_data_root.clone();
     let srv = state.server_root.clone();
-    match tokio::task::spawn_blocking(move || list_directory(&request, &ws, srv.as_deref())).await {
+    match tokio::task::spawn_blocking(move || list_directory(&request, &ws, Some(&raw), srv.as_deref())).await {
         Ok(Ok(result)) => (StatusCode::OK, Json(result)).into_response(),
         Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, "FS_LIST_ERROR", format!("{err:#}")),
         Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
@@ -356,6 +370,51 @@ async fn jobs_logs_handler(
     }
 }
 
+async fn jobs_progress_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let jobs = Arc::clone(&state.jobs);
+    match tokio::task::spawn_blocking(move || {
+        let job = jobs
+            .get_job(&id)?
+            .ok_or_else(|| anyhow::anyhow!("作业不存在: {id}"))?;
+        Ok::<_, anyhow::Error>(inspect_job_progress(&job))
+    })
+    .await
+    {
+        Ok(Ok(snapshot)) => (StatusCode::OK, Json(snapshot)).into_response(),
+        Ok(Err(err)) => error_response(StatusCode::NOT_FOUND, "JOB_PROGRESS_ERROR", format!("{err:#}")),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
+    }
+}
+
+async fn jobs_report_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<JobReportQuery>,
+) -> Response {
+    let jobs = Arc::clone(&state.jobs);
+    let report_id = query.id;
+    match tokio::task::spawn_blocking(move || {
+        let job = jobs
+            .get_job(&id)?
+            .ok_or_else(|| anyhow::anyhow!("作业不存在: {id}"))?;
+        render_job_report_html(&job, report_id.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(html)) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            Html(html),
+        )
+            .into_response(),
+        Ok(Err(err)) => error_response(StatusCode::NOT_FOUND, "JOB_REPORT_ERROR", format!("{err:#}")),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
+    }
+}
+
 async fn jobs_cancel_handler(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -396,7 +455,8 @@ async fn pipeline_preview_handler(
     let jobs = Arc::clone(&state.jobs);
     let srv = state.server_root.clone();
     let ws = state.workspace_root.clone();
-    match tokio::task::spawn_blocking(move || preview_pipeline(&req, srv.as_deref(), &ws, &jobs)).await {
+    let raw = state.raw_data_root.clone();
+    match tokio::task::spawn_blocking(move || preview_pipeline(&req, srv.as_deref(), &ws, &raw, &jobs)).await {
         Ok(Ok(preview)) => (StatusCode::OK, Json(preview)).into_response(),
         Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, "PIPELINE_PREVIEW_ERROR", format!("{err:#}")),
         Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
@@ -410,7 +470,8 @@ async fn pipeline_submit_handler(
     let jobs = Arc::clone(&state.jobs);
     let srv = state.server_root.clone();
     let ws = state.workspace_root.clone();
-    match tokio::task::spawn_blocking(move || submit_pipeline(&req, srv.as_deref(), &ws, &jobs)).await {
+    let raw = state.raw_data_root.clone();
+    match tokio::task::spawn_blocking(move || submit_pipeline(&req, srv.as_deref(), &ws, &raw, &jobs)).await {
         Ok(Ok(job)) => (StatusCode::OK, Json(json!({ "job": job }))).into_response(),
         Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, "PIPELINE_SUBMIT_ERROR", format!("{err:#}")),
         Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
@@ -524,7 +585,9 @@ async fn index_handler(State(state): State<AppState>) -> Response {
     let runtime_bootstrap = json!({
         "mode": "hpc-web",
         "version": state.version,
+        "cgatHome": state.cgat_home.to_string_lossy(),
         "workspaceRoot": state.workspace_root.to_string_lossy(),
+        "rawDataRoot": state.raw_data_root.to_string_lossy(),
         "serverRoot": state.server_root.as_ref().map(|p| p.to_string_lossy().into_owned()),
     });
     let inject = format!(

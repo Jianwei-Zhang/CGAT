@@ -113,6 +113,9 @@ test("hpc-jobs-page renders detected scheduler, custom profile editor, and job l
   assert.match(html, /登录节点重计算保护已启用/);
   assert.match(html, /customSubmitCmd/);
   assert.match(html, /scheduler_profile_ok=true/);
+  assert.match(html, /data-hpc-open-progress="probe-1"/);
+  assert.match(html, /data-hpc-report-link/);
+  assert.match(html, /\/api\/jobs\/probe-1\/report/);
 });
 
 test("hpc-jobs-page renders raw-data pipeline wizard and environment/VCS manager tabs", () => {
@@ -139,8 +142,8 @@ test("hpc-jobs-page renders raw-data pipeline wizard and environment/VCS manager
   assert.match(pipeHtml, /参考基因组 FASTA/);
   assert.match(pipeHtml, /\/data\/asm1\.fa/);
   assert.match(pipeHtml, /\/data\/hifi\.fq\.gz/);
-  assert.match(pipeHtml, /软链接到工作区/);
-  assert.match(pipeHtml, /移动到工作区/);
+  assert.match(pipeHtml, /软链接 \(ln -s，原路径不动/);
+  assert.match(pipeHtml, /~\/\.cgat\/raw_data/);
 
   const envHtml = renderHpcJobsPage({
     locale: "zh",

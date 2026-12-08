@@ -365,6 +365,120 @@
   line-height: 1.45;
 }
 
+.hpc-mini-link {
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.hpc-progress-trigger {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle, #e2e8f0);
+  background: var(--surface-card, #fff);
+  cursor: pointer;
+}
+
+.hpc-progress-trigger:hover {
+  border-color: var(--accent, #2563eb);
+}
+
+.hpc-progress-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-secondary, #334155);
+}
+
+.hpc-progress-stage {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hpc-progress-pct {
+  color: var(--text-muted, #64748b);
+  white-space: nowrap;
+}
+
+.hpc-progress-track {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--surface-muted, #e2e8f0);
+  overflow: hidden;
+}
+
+.hpc-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
+  background: var(--action-primary-bg, #2563eb);
+}
+
+.hpc-progress-fill.is-ok {
+  background: #16a34a;
+}
+
+.hpc-progress-fill.is-err {
+  background: #dc2626;
+}
+
+.hpc-progress-fill.is-warn {
+  background: #d97706;
+}
+
+.hpc-progress-fill.is-indeterminate {
+  background-image: linear-gradient(
+    45deg,
+    rgba(255, 255, 255, 0.25) 25%,
+    transparent 25%,
+    transparent 50%,
+    rgba(255, 255, 255, 0.25) 50%,
+    rgba(255, 255, 255, 0.25) 75%,
+    transparent 75%,
+    transparent
+  );
+  background-size: 20px 20px;
+}
+
+.hpc-progress-dialog {
+  width: min(900px, 94vw);
+  max-width: 94vw;
+  padding: 0;
+  border-radius: 12px;
+  border: 1px solid var(--border-default, #cbd5e1);
+  background: var(--surface-panel, #fff);
+  color: var(--text-primary, #0f172a);
+}
+
+.hpc-progress-modal-body {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow: auto;
+  flex: 1;
+}
+
+.hpc-stage-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.hpc-stage-table th,
+.hpc-stage-table td {
+  text-align: left;
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--border-subtle, #e2e8f0);
+}
+
 /* Server Path Picker Dialog */
 .server-path-dialog {
   width: min(860px, 94vw);

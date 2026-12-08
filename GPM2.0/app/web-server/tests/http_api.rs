@@ -15,9 +15,11 @@ use gpm_next_web::server::{AppState, build_router};
 
 fn build_test_app() -> (axum::Router, tempfile::TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
-    let ws = dir.path().join("workspace");
-    let cfg = dir.path().join("config");
+    let ws = dir.path().join("workspaces");
+    let raw_data = dir.path().join("raw_data");
+    let cfg = dir.path().join("cgat_home");
     std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&raw_data).unwrap();
     std::fs::create_dir_all(&cfg).unwrap();
 
     let env = detect_environment(None);
@@ -32,7 +34,9 @@ fn build_test_app() -> (axum::Router, tempfile::TempDir, String) {
         jobs,
         event_tx,
         write_locks: WorkspaceWriteLocks::default(),
+        cgat_home: cfg,
         workspace_root: ws,
+        raw_data_root: raw_data,
         server_root: None,
         static_dir: None,
         version: "2.0.24-test".into(),

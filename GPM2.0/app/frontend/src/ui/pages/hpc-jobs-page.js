@@ -1,7 +1,9 @@
 import {
+  buildJobReportUrl,
   cancelHpcJob,
   deleteSchedulerProfile,
   detectSchedulers,
+  fetchHpcJobProgress,
   fetchManagedEnvStatus,
   importManualRefinementFromJob,
   inspectServerWorkspace,
@@ -124,11 +126,64 @@ function defaultPipelineDraft() {
     threads: "",
     extraArgs: "",
     profileId: "",
-    inputStagingMode: "reference",
+    inputStagingMode: "symlink",
+    rawDataDir: "",
     confirmMove: false,
     preview: null,
     scriptOverride: "",
   };
+}
+
+function estimateCompactProgress(job, progressSnapshot) {
+  if (progressSnapshot && progressSnapshot.jobId === job.id) {
+    return progressSnapshot;
+  }
+  const map = {
+    queued: { percent: 10, indeterminate: true, currentStage: job.stageSummary || "排队等待节点", completedSteps: 1, totalSteps: 4 },
+    running: { percent: 50, indeterminate: true, currentStage: job.stageSummary || "正在执行", completedSteps: 2, totalSteps: 4 },
+    succeeded: { percent: 100, indeterminate: false, currentStage: job.stageSummary || "执行完成", completedSteps: 4, totalSteps: 4 },
+    failed: { percent: 100, indeterminate: false, currentStage: job.stageSummary || "执行失败", completedSteps: 2, totalSteps: 4 },
+    cancelled: { percent: 100, indeterminate: false, currentStage: "已取消", completedSteps: 1, totalSteps: 4 },
+  };
+  return map[job.state] || { percent: 20, indeterminate: true, currentStage: job.stageSummary || job.state, completedSteps: 0, totalSteps: 4 };
+}
+
+function formatDuration(sec) {
+  if (typeof sec !== "number" || !Number.isFinite(sec)) return "-";
+  if (sec < 60) return `${Math.round(sec)}s`;
+  const m = Math.floor(sec / 60);
+  const s = Math.round(sec % 60);
+  if (m < 60) return `${m}m ${s}s`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m`;
+}
+
+function renderCompactProgressBar(job, snapshot, isEn) {
+  const p = estimateCompactProgress(job, snapshot);
+  const barTone = job.state === "succeeded"
+    ? "is-ok"
+    : job.state === "failed"
+      ? "is-err"
+      : job.state === "queued"
+        ? "is-warn"
+        : "is-running";
+  return `
+    <div
+      class="hpc-progress-trigger"
+      role="button"
+      tabindex="0"
+      data-hpc-open-progress="${escapeHtml(job.id)}"
+      title="${isEn ? "Click to open detailed progress & stages panel" : "点击进度条打开详细进度面板"}"
+    >
+      <div class="hpc-progress-meta">
+        <span class="hpc-progress-stage">${escapeHtml(p.currentStage)}</span>
+        <span class="hpc-progress-pct">${p.percent}% · ${p.completedSteps}/${p.totalSteps} ${isEn ? "· Details" : "· 点击看详情"}</span>
+      </div>
+      <div class="hpc-progress-track">
+        <div class="hpc-progress-fill ${barTone} ${p.indeterminate ? "is-indeterminate" : ""}" style="width:${Math.max(4, Math.min(100, p.percent))}%"></div>
+      </div>
+    </div>
+  `;
 }
 
 function getHpcState(state) {
@@ -182,6 +237,7 @@ export function renderHpcJobsPage(state) {
                 : `<span class="hpc-pill hpc-pill-warn">${isEn ? "cgat-server env not found" : "未检测到 cgat-server 环境（可点此一键安装）"}</span>`
             ) : ""}
             ${managed?.gitStatus?.isGitRepo ? `<span class="hpc-pill">git: ${escapeHtml(managed.gitStatus.branch || "HEAD")}@${escapeHtml(managed.gitStatus.commitShort || "")}</span>` : ""}
+            ${state.hpcCapabilities?.cgatHome ? `<span class="hpc-pill" title="${escapeHtml(state.hpcCapabilities.cgatHome)}">CGAT Home: ~/.cgat</span>` : ""}
           </div>
         </div>
         <div class="hpc-profile-actions">
@@ -318,14 +374,21 @@ function renderRawPipelineTab(hpc, isEn) {
             </div>
           </div>
 
-          <div class="hpc-field is-full">
-            <label>${isEn ? "Raw Data Staging Mode (for files under your cluster account)" : "原始数据接入方式（针对集群账号下的原始数据）"}</label>
+          <div class="hpc-field">
+            <label>${isEn ? "Raw Data Ingestion Mode (3 modes into ~/.cgat/raw_data/)" : "原始文件入库方式（默认入库至 ~/.cgat/raw_data/）"}</label>
             <select data-hpc-pipe-input="inputStagingMode">
-              <option value="reference" ${(draft.inputStagingMode || "reference") === "reference" ? "selected" : ""}>${isEn ? "Direct path reference (zero copy, recommended)" : "直接添加/引用原路径（零拷贝，推荐）"}</option>
-              <option value="symlink" ${draft.inputStagingMode === "symlink" ? "selected" : ""}>${isEn ? "Symlink into workspace (ln -s -> 00_raw_inputs/)" : "软链接到工作区 (ln -s → 00_raw_inputs/，零额外占用)"}</option>
-              <option value="copy" ${draft.inputStagingMode === "copy" ? "selected" : ""}>${isEn ? "Copy into workspace on compute node (cp -> 00_raw_inputs/)" : "复制到工作区 (cp → 00_raw_inputs/，计算节点执行)"}</option>
-              <option value="move" ${draft.inputStagingMode === "move" ? "selected" : ""}>${isEn ? "Move into workspace on compute node (mv -> 00_raw_inputs/)" : "移动到工作区 (mv → 00_raw_inputs/，将移走原路径文件)"}</option>
+              <option value="symlink" ${(draft.inputStagingMode || "symlink") === "symlink" ? "selected" : ""}>${isEn ? "Symlink (ln -s — original path untouched, zero copy)" : "软链接 (ln -s，原路径不动、零额外磁盘占用，推荐)"}</option>
+              <option value="copy" ${draft.inputStagingMode === "copy" ? "selected" : ""}>${isEn ? "Copy into ~/.cgat/raw_data/ (cp on compute node)" : "复制 (cp，计算节点拷贝至原始数据库留档)"}</option>
+              <option value="move" ${draft.inputStagingMode === "move" ? "selected" : ""}>${isEn ? "Move into ~/.cgat/raw_data/ (mv — relocates original files)" : "移动 (mv，移入原始数据库，需二次确认)"}</option>
             </select>
+          </div>
+
+          <div class="hpc-field">
+            <label>${isEn ? "Raw Data Library Dir (default ~/.cgat/raw_data/<project>)" : "原始数据库落库目录（默认 ~/.cgat/raw_data/<项目名>）"}</label>
+            <div class="hpc-input-row">
+              <input data-hpc-pipe-input="rawDataDir" value="${escapeHtml(draft.rawDataDir || "")}" placeholder="~/.cgat/raw_data/..." />
+              <button type="button" class="button ghost" data-hpc-pipe-pick="rawDataDir">${isEn ? "Browse" : "浏览"}</button>
+            </div>
           </div>
 
           ${draft.inputStagingMode === "move" ? `
@@ -333,8 +396,8 @@ function renderRawPipelineTab(hpc, isEn) {
               <label class="hpc-pill hpc-pill-warn">
                 <input type="checkbox" data-hpc-pipe-confirm-move ${draft.confirmMove ? "checked" : ""} />
                 ${isEn
-                  ? "I confirm moving (mv) the original cluster files into 00_raw_inputs/ (recorded in staging_manifest.tsv)"
-                  : "我已确认：作业启动时会把上述原始文件移动 (mv) 至工作区 00_raw_inputs/（并写入 staging_manifest.tsv 溯源）"}
+                  ? "I confirm moving (mv) the original cluster files into ~/.cgat/raw_data/ (recorded in staging_manifest.tsv)"
+                  : "我已确认：作业启动时会把上述原始文件移动 (mv) 至 ~/.cgat/raw_data/（并写入 staging_manifest.tsv 溯源）"}
               </label>
             </div>
           ` : ""}
@@ -579,7 +642,7 @@ function renderJobsAndSchedulersTab(hpc, isEn) {
           <div class="hpc-job-list">
             ${filteredJobs.length
               ? filteredJobs.map((job) => `
-                <button type="button" class="hpc-job-row ${selectedJob?.id === job.id ? "is-selected" : ""}" data-hpc-select-job="${escapeHtml(job.id)}">
+                <div class="hpc-job-row ${selectedJob?.id === job.id ? "is-selected" : ""}" data-hpc-select-job="${escapeHtml(job.id)}">
                   <div class="hpc-profile-top">
                     <strong>${escapeHtml(job.title)}</strong>
                     ${stateBadge(job.state, isEn)}
@@ -588,10 +651,13 @@ function renderJobsAndSchedulersTab(hpc, isEn) {
                     <span>${escapeHtml(kindLabel(job.kind, isEn))}</span>
                     <span>${escapeHtml(job.schedulerKind.toUpperCase())}${job.externalJobId ? ` #${escapeHtml(job.externalJobId)}` : ""}</span>
                   </div>
-                  <div class="hpc-env-meta">
-                    <span>${escapeHtml(job.stageSummary || job.rawStatus || "")}</span>
-                  </div>
-                </button>
+                  ${renderCompactProgressBar(job, hpc.progressByJobId?.[job.id], isEn)}
+                  ${job.state === "succeeded" ? `
+                    <div class="hpc-profile-actions">
+                      <a class="button ghost hpc-mini-link" href="${escapeHtml(buildJobReportUrl(job.id))}" target="_blank" rel="noopener" data-hpc-report-link>${isEn ? "Full Process Report" : "全过程报告"}</a>
+                    </div>
+                  ` : ""}
+                </div>
               `).join("")
               : `<div class="spp-empty">${isEn ? "No jobs yet. Start a Raw Data Pipeline, check your environment, or run a Dry-Run Probe." : "暂无作业记录。可在顶部「从原始数据开始」建项目，或先运行环境体检/连通性探针。"}</div>`}
           </div>
@@ -696,6 +762,12 @@ function renderJobDetail(job, hpc, isEn) {
   const canRetryManualImport = job.kind === "manual_refinement"
     && (job.state === "succeeded" || (job.state === "failed" && job.exitCode === 1))
     && autoImportStatus !== "imported";
+  const progress = hpc.progressByJobId?.[job.id] || null;
+  const reports = progress?.reports || [{
+    id: "default",
+    title: isEn ? "Full Process Report (HTML)" : "全过程报告 (HTML)",
+    url: buildJobReportUrl(job.id),
+  }];
   const logText = hpc.logChunk?.jobId === job.id && hpc.logChunk?.stream === hpc.logStream
     ? (hpc.logChunk.content || (isEn ? "(empty log)" : "（日志为空）"))
     : (isEn ? "Loading log..." : "正在读取日志...");
@@ -713,11 +785,18 @@ function renderJobDetail(job, hpc, isEn) {
       <div class="hpc-profile-actions">
         ${stateBadge(job.state, isEn)}
         ${autoImportStatus === "imported" ? `<span class="hpc-pill hpc-pill-ok">${isEn ? "Auto-Imported" : "已自动回流项目"}</span>` : ""}
+        ${isTerminal ? `<a class="button primary hpc-mini-link" href="${escapeHtml(reports[0].url)}" target="_blank" rel="noopener" data-hpc-report-link>${isEn ? "Full Process Report" : "查看全过程报告"}</a>` : ""}
         ${canRetryManualImport ? `<button type="button" class="button primary" data-hpc-import-mref-job="${escapeHtml(job.id)}">${isEn ? "Verify & Import Results" : "校验并回流结果"}</button>` : ""}
         ${canOpenWorkspace ? `<button type="button" class="button primary" data-hpc-open-job-ws="${escapeHtml(job.serverWorkspaceRoot)}">${isEn ? "Open as GPM Project" : "直接打开为 GPM 项目"}</button>` : ""}
         ${!isTerminal ? `<button type="button" class="button ghost" data-hpc-cancel-job="${escapeHtml(job.id)}">${isEn ? "Cancel Job" : "取消作业"}</button>` : ""}
       </div>
     </div>
+    ${renderCompactProgressBar(job, progress, isEn)}
+    ${reports.length > 1 ? `
+      <div class="hpc-tabs">
+        ${reports.map((r) => `<a class="button ghost hpc-mini-link" href="${escapeHtml(r.url)}" target="_blank" rel="noopener">${escapeHtml(r.title)}</a>`).join("")}
+      </div>
+    ` : ""}
     ${job.serverWorkspaceRoot ? `<div class="hpc-env-meta"><span>${isEn ? "Workspace:" : "工作区："} <code>${escapeHtml(job.serverWorkspaceRoot)}</code></span></div>` : ""}
     ${job.errorMessage ? `<div class="spp-error">${escapeHtml(job.errorMessage)}</div>` : ""}
     <div class="hpc-tabs">
@@ -770,11 +849,120 @@ export async function refreshHpcJobsState(store, { poll = false } = {}) {
       selectedJobId,
     });
     if (selectedJobId) {
-      await loadSelectedJobLog(store, selectedJobId, getHpcState(store.getState()).logStream || "stdout");
+      await Promise.all([
+        loadSelectedJobLog(store, selectedJobId, getHpcState(store.getState()).logStream || "stdout"),
+        loadJobProgress(store, selectedJobId),
+      ]);
     }
   } catch (err) {
     patchHpcState(store, { loading: false, error: err?.message || String(err) });
   }
+}
+
+async function loadJobProgress(store, jobId) {
+  try {
+    const snapshot = await fetchHpcJobProgress(jobId);
+    const prev = getHpcState(store.getState());
+    patchHpcState(store, {
+      progressByJobId: { ...(prev.progressByJobId || {}), [jobId]: snapshot },
+    });
+    return snapshot;
+  } catch {
+    return null;
+  }
+}
+
+async function openJobProgressModal(store, jobId) {
+  const doc = globalThis.document;
+  if (!doc?.body) return;
+  const state = store.getState();
+  const isEn = state.locale === "en";
+  const job = (getHpcState(state).jobs || []).find((j) => j.id === jobId);
+  if (!job) return;
+
+  const dialog = doc.createElement("dialog");
+  dialog.className = "app-dialog hpc-progress-dialog";
+  doc.body.append(dialog);
+
+  const renderModalContent = (snapshot) => {
+    const p = estimateCompactProgress(job, snapshot);
+    const steps = snapshot?.steps || [];
+    const lines = snapshot?.recentLines || [];
+    const reports = snapshot?.reports || [];
+    dialog.innerHTML = `
+      <div class="spp-shell">
+        <div class="spp-header">
+          <div>
+            <h3 class="spp-title">${escapeHtml(job.title)}</h3>
+            <p class="spp-subtitle">
+              ID: ${escapeHtml(job.id)} · ${escapeHtml(job.schedulerKind.toUpperCase())}${job.externalJobId ? ` #${escapeHtml(job.externalJobId)}` : ""} ·
+              ${isEn ? "Elapsed:" : "已耗时："} ${escapeHtml(formatDuration(snapshot?.elapsedSeconds))}
+            </p>
+          </div>
+          <div class="hpc-profile-actions">
+            <button type="button" class="button ghost" data-prog-refresh>${isEn ? "Refresh" : "刷新进度"}</button>
+            <button type="button" class="button ghost" data-prog-close>&times;</button>
+          </div>
+        </div>
+        <div class="hpc-progress-modal-body">
+          ${renderCompactProgressBar(job, snapshot, isEn)}
+          <div class="hpc-card">
+            <div class="hpc-card-header"><h3>${isEn ? `Stage Breakdown (${p.completedSteps}/${p.totalSteps})` : `阶段执行明细（${p.completedSteps}/${p.totalSteps}）`}</h3></div>
+            <table class="hpc-stage-table">
+              <thead>
+                <tr>
+                  <th>${isEn ? "Stage" : "阶段"}</th>
+                  <th>${isEn ? "Status" : "状态"}</th>
+                  <th>${isEn ? "Mode" : "执行方式"}</th>
+                  <th>${isEn ? "Duration" : "耗时"}</th>
+                  <th>${isEn ? "Detail" : "说明"}</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${steps.length ? steps.map((s) => `
+                  <tr>
+                    <td><strong>${escapeHtml(s.name)}</strong></td>
+                    <td><span class="hpc-pill ${s.status === "succeeded" || s.status === "cached" ? "hpc-pill-ok" : s.status === "running" ? "hpc-pill-info" : s.status === "failed" ? "hpc-pill-err" : ""}">${escapeHtml(s.status)}</span></td>
+                    <td>${escapeHtml(s.execution || "-")}</td>
+                    <td>${escapeHtml(formatDuration(s.durationSeconds))}</td>
+                    <td>${escapeHtml(s.detail || "-")}</td>
+                  </tr>
+                `).join("") : `<tr><td colspan="5">${isEn ? "Loading stages..." : "正在读取阶段信息..."}</td></tr>`}
+              </tbody>
+            </table>
+          </div>
+          <div class="hpc-card">
+            <div class="hpc-card-header"><h3>${isEn ? "Recent Progress Log" : "最新实时进度日志"}</h3></div>
+            <pre class="hpc-log-pre">${escapeHtml(lines.length ? lines.join("\n") : (isEn ? "(No progress lines yet)" : "（暂无进度日志输出）"))}</pre>
+          </div>
+        </div>
+        <div class="spp-footer">
+          <div class="hpc-tabs">
+            ${reports.map((r, i) => `<a class="button ${i === 0 ? "primary" : "ghost"} hpc-mini-link" href="${escapeHtml(r.url)}" target="_blank" rel="noopener">${escapeHtml(r.title)}</a>`).join("")}
+          </div>
+          <button type="button" class="button ghost" data-prog-close>${isEn ? "Close" : "关闭"}</button>
+        </div>
+      </div>
+    `;
+  };
+
+  renderModalContent(getHpcState(state).progressByJobId?.[jobId] || null);
+  dialog.addEventListener("click", async (e) => {
+    if (e.target.closest("[data-prog-close]")) {
+      if (dialog.open) dialog.close();
+      dialog.remove();
+      return;
+    }
+    if (e.target.closest("[data-prog-refresh]")) {
+      const fresh = await loadJobProgress(store, jobId);
+      renderModalContent(fresh);
+    }
+  });
+  dialog.addEventListener("cancel", () => dialog.remove());
+  if (typeof dialog.showModal === "function") dialog.showModal();
+  else dialog.setAttribute("open", "");
+  const fresh = await loadJobProgress(store, jobId);
+  if (dialog.isConnected) renderModalContent(fresh);
 }
 
 async function loadSelectedJobLog(store, jobId, stream = "stdout") {
@@ -878,7 +1066,8 @@ function buildPipelinePayload(draft) {
     threads: draft.threads ? Number(draft.threads) : null,
     extraArgs: draft.extraArgs || "",
     profileId: draft.profileId || "",
-    inputStagingMode: draft.inputStagingMode || "reference",
+    inputStagingMode: draft.inputStagingMode || "symlink",
+    rawDataDir: draft.rawDataDir || "",
     confirmMove: Boolean(draft.confirmMove),
     scriptOverride: draft.scriptOverride ? draft.scriptOverride : null,
   };
@@ -995,7 +1184,7 @@ export function bindHpcJobsPage(host, store) {
     const pipePickBtn = event.target.closest("[data-hpc-pipe-pick]");
     if (pipePickBtn) {
       const field = pipePickBtn.dataset.hpcPipePick;
-      const isDir = field === "outputDir";
+      const isDir = field === "outputDir" || field === "rawDataDir";
       const chosen = await requestServerPathPicker({
         mode: isDir ? "directory" : "file",
         extensions: isDir ? [] : ["fa", "fasta", "fna", "gz"],
@@ -1145,11 +1334,23 @@ export function bindHpcJobsPage(host, store) {
       return;
     }
 
+    if (event.target.closest("[data-hpc-report-link]")) {
+      return;
+    }
+
+    const openProgressBtn = event.target.closest("[data-hpc-open-progress]");
+    if (openProgressBtn) {
+      event.stopPropagation();
+      void openJobProgressModal(store, openProgressBtn.dataset.hpcOpenProgress);
+      return;
+    }
+
     const selectJobBtn = event.target.closest("[data-hpc-select-job]");
     if (selectJobBtn) {
       const jobId = selectJobBtn.dataset.hpcSelectJob;
       patchHpcState(store, { selectedJobId: jobId });
       void loadSelectedJobLog(store, jobId, current.logStream || "stdout");
+      void loadJobProgress(store, jobId);
       return;
     }
 

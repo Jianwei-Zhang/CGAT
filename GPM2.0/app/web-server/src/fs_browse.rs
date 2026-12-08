@@ -66,11 +66,22 @@ pub struct ServerWorkspaceInspection {
     pub summary: String,
 }
 
-pub fn default_bookmarks(workspace_root: Option<&Path>, server_root: Option<&Path>) -> Vec<FsBookmark> {
+pub fn default_bookmarks(
+    workspace_root: Option<&Path>,
+    raw_data_root: Option<&Path>,
+    server_root: Option<&Path>,
+) -> Vec<FsBookmark> {
     let mut bookmarks = Vec::new();
+    if let Some(raw) = raw_data_root {
+        bookmarks.push(FsBookmark {
+            label: "原始数据库 (~/.cgat/raw_data)".into(),
+            path: raw.to_string_lossy().into_owned(),
+            kind: "raw_data".into(),
+        });
+    }
     if let Some(ws) = workspace_root {
         bookmarks.push(FsBookmark {
-            label: "GPM 工作区根目录".into(),
+            label: "GPM 工作区 (~/.cgat/workspaces)".into(),
             path: ws.to_string_lossy().into_owned(),
             kind: "gpm_workspace".into(),
         });
@@ -107,6 +118,7 @@ pub fn default_bookmarks(workspace_root: Option<&Path>, server_root: Option<&Pat
 pub fn list_directory(
     request: &FsListRequest,
     default_root: &Path,
+    raw_data_root: Option<&Path>,
     server_root: Option<&Path>,
 ) -> Result<FsListResponse> {
     let target = request
@@ -212,7 +224,7 @@ pub fn list_directory(
         current_path: canonical.to_string_lossy().into_owned(),
         parent_path,
         entries,
-        bookmarks: default_bookmarks(Some(default_root), server_root),
+        bookmarks: default_bookmarks(Some(default_root), raw_data_root, server_root),
         current_workspace_hint,
     })
 }
@@ -432,6 +444,7 @@ mod tests {
                 filter: None,
             },
             dir.path(),
+            None,
             None,
         )
         .unwrap();

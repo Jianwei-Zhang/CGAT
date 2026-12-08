@@ -353,8 +353,8 @@ cat <<EOF
  GPM 2.0 Linux / HPC Web installed at: ${PREFIX}
  Launcher: ${BIN_DIR}/gpm-web
 ----------------------------------------------------------------
- Start on login node:
-   ${BIN_DIR}/gpm-web --workspace-root ~/gpm_projects
+ Start on login node (configs, jobs DB, raw_data & workspaces default to ~/.cgat/):
+   ${BIN_DIR}/gpm-web
 
  Add to PATH if needed:
    export PATH="${BIN_DIR}:\$PATH"
