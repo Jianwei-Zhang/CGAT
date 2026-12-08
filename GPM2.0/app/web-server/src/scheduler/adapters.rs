@@ -40,7 +40,7 @@ pub fn render_job_script(spec: &JobSpec, profile: &SchedulerProfile) -> Rendered
         SchedulerKind::Donau => {
             lines.push(format!("#DSUB -n {safe_name}"));
             if !profile.queue.trim().is_empty() {
-                lines.push(format!("#DSUB -q {}", profile.queue.trim()));
+                lines.push(format!("#DSUB -q {} -aa", profile.queue.trim()));
             }
             lines.push(format!(
                 "#DSUB -R cpu={};mem={}",
@@ -383,7 +383,17 @@ pub fn cancel_job(
 ) -> Result<()> {
     match kind {
         SchedulerKind::Donau => {
-            let bin = find_donau_binary("dctrl").ok_or_else(|| anyhow!("未找到 dctrl"))?;
+            if let Some(dkill) = find_donau_binary("dkill") {
+                let out = Command::new(&dkill)
+                    .arg(external_job_id)
+                    .output()
+                    .with_context(|| format!("failed to run {dkill}"))?;
+                if !out.status.success() {
+                    bail!("dkill 取消失败: {}", combined_output(&out));
+                }
+                return Ok(());
+            }
+            let bin = find_donau_binary("dctrl").ok_or_else(|| anyhow!("未找到 dkill / dctrl"))?;
             let out = Command::new(&bin)
                 .args(["-c", external_job_id])
                 .output()
@@ -454,10 +464,17 @@ fn query_donau_status(job_id: &str) -> JobStatusSample {
     let Some(bin) = find_donau_binary("djob") else {
         return unknown("djob unavailable");
     };
-    let Ok(out) = Command::new(&bin).args(["-ll", "-J", job_id]).output() else {
-        return unknown("djob exec failed");
-    };
-    parse_donau_status_output(&combined_output(&out))
+    // Active job query first, then completed (-D) fallback
+    if let Ok(out) = Command::new(&bin).args(["-l", job_id]).output() {
+        let parsed = parse_donau_status_output(&combined_output(&out));
+        if !matches!(parsed.state, JobState::Unknown) {
+            return parsed;
+        }
+    }
+    if let Ok(out) = Command::new(&bin).args(["-D", "-l", job_id]).output() {
+        return parse_donau_status_output(&combined_output(&out));
+    }
+    unknown("djob exec failed")
 }
 
 fn query_slurm_status(job_id: &str) -> JobStatusSample {
@@ -598,18 +615,18 @@ pub fn parse_custom_submit_id(output: &str, pattern: &str) -> Option<String> {
 }
 
 pub fn parse_donau_status_output(output: &str) -> JobStatusSample {
-    let re = Regex::new(r"(?i)(?:job\s+status|status)\s*[:=]\s*([A-Za-z_]+)").ok();
+    let re = Regex::new(r"(?i)(?:job\s+status|job_state|state|status)\s*[:=]\s*([A-Za-z_]+)").ok();
     let token = re
         .and_then(|r| r.captures(output))
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_ascii_uppercase())
         .unwrap_or_else(|| output.trim().to_ascii_uppercase());
     let state = match token.as_str() {
-        "PENDING" | "PEND" | "QUEUED" | "SUBMITTED" => JobState::Queued,
+        "PENDING" | "PEND" | "WAITING" | "QUEUED" | "SUBMITTED" => JobState::Queued,
         "RUNNING" | "RUN" | "STARTING" => JobState::Running,
         "SUCCEEDED" | "DONE" | "FINISHED" | "COMPLETED" => JobState::Succeeded,
         "FAILED" | "EXIT" | "ERROR" | "TIMEOUT" => JobState::Failed,
-        "CANCELLED" | "CANCELED" | "KILLED" => JobState::Cancelled,
+        "CANCELLED" | "CANCELED" | "KILLED" | "TERMINATED" => JobState::Cancelled,
         _ => JobState::Unknown,
     };
     JobStatusSample {
@@ -860,7 +877,7 @@ mod tests {
 
         let donau = render_job_script(&spec, &sample_profile(SchedulerKind::Donau));
         assert!(donau.script_content.contains("#DSUB -n gpm_test_job"));
-        assert!(donau.script_content.contains("#DSUB -q normal"));
+        assert!(donau.script_content.contains("#DSUB -q normal -aa"));
         assert!(donau.script_content.contains("#DSUB -R cpu=16;mem=65536"));
         assert!(donau.script_content.contains("#CUSTOM_DIRECTIVE foo"));
         assert!(donau.script_content.contains("conda activate 'cgat-server'"));

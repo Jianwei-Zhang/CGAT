@@ -413,11 +413,21 @@ pub fn find_donau_binary(name: &str) -> Option<String> {
 fn detect_donau() -> Option<DetectedScheduler> {
     let submit = find_donau_binary("dsub")?;
     let status = find_donau_binary("djob");
-    let cancel = find_donau_binary("dctrl");
-    let version = run_probe_line(&submit, &["-V"]);
-    let mut notes = vec!["兼容 CCS_CLI_HOME 与 /opt/batch/cli/bin 路径。".to_string()];
+    let cancel = find_donau_binary("dkill").or_else(|| find_donau_binary("dctrl"));
+    let version = find_donau_binary("dversion")
+        .and_then(|bin| run_probe_line(&bin, &[]))
+        .or_else(|| run_probe_line(&submit, &["-V"]));
+    let queues = find_donau_binary("dqueue")
+        .and_then(|bin| run_probe_lines(&bin, &[]))
+        .unwrap_or_default()
+        .into_iter()
+        .skip(1)
+        .filter_map(|line| line.split_whitespace().next().map(ToString::to_string))
+        .filter(|q| !q.is_empty() && q != "NAME")
+        .collect();
+    let mut notes = vec!["兼容 CCS_CLI_HOME 与 /opt/batch/cli/bin 路径；已启用 #DSUB -q <queue> -aa 与 dkill。".to_string()];
     if std::env::consts::ARCH == "aarch64" {
-        notes.push("当前登录节点为 ARM64，提交 x86_64/ARM 作业时请在 Profile 中核对对应队列。".into());
+        notes.push("当前登录节点为 ARM64，提交 ARM/x86 作业时请在 Profile 中选择对应队列（如 arm / x86）。".into());
     }
     Some(DetectedScheduler {
         kind: SchedulerKind::Donau,
@@ -426,7 +436,7 @@ fn detect_donau() -> Option<DetectedScheduler> {
         status_bin: status,
         cancel_bin: cancel,
         version,
-        queues: vec![],
+        queues,
         notes,
     })
 }
