@@ -1,6 +1,11 @@
 import { pickSaveFilePath } from "../../../services/backend-api.js";
 import { exportManualRefinement } from "../../../services/workflow-api.js";
 import {
+  getLinkedServerWorkspaces,
+  submitManualRefinementClusterJob,
+} from "../../../services/hpc-web-client.js";
+import { requestServerPathPicker } from "../../shell/server-path-picker.js";
+import {
   buildDegapProjectStateForPersistence,
   normalizeDegapRuntimeState,
 } from "./degap-state.js";
@@ -406,6 +411,103 @@ async function exportCurrentChrRefinementTasks(host, store, deps = {}, options =
   }
 }
 
+export async function submitCurrentChrRefinementToCluster(host, store, deps = {}, { chrName = "" } = {}) {
+  const initialState = store.getState();
+  const isEn = initialState.locale === "en";
+  const frozenWorkspaceRoot = normalizeString(initialState.session?.workspacePath);
+  const frozenProjectId = Number(initialState.session?.projectId);
+  const frozenChrName = normalizeString(chrName || initialState.assembly?.selectedChrName);
+  const frozenScope = "current-chr";
+  const frozenManual = getManualRefinementState(initialState);
+  const frozenLoci = selectManualRefinementLociByScope(frozenManual.loci, frozenScope, frozenChrName);
+
+  if (!frozenWorkspaceRoot || !Number.isFinite(frozenProjectId)) {
+    updateManualRefinementState(host, store, {
+      error: isEn ? "Open a project before submitting manual refinement." : "请先打开项目再提交手动精修。",
+      feedback: "",
+    }, deps);
+    return false;
+  }
+  const built = buildManualRefinementRequest({
+    manualState: frozenManual,
+    loci: frozenLoci,
+    isEn,
+    telomereMotifs: initialState.assembly?.grtView?.telomereMotifs || [],
+  });
+  if (!built.ok) {
+    updateManualRefinementState(host, store, { error: built.error, feedback: "" }, deps);
+    return false;
+  }
+
+  let serverWorkspaceRoot = "";
+  try {
+    const linkRes = await getLinkedServerWorkspaces(frozenWorkspaceRoot);
+    serverWorkspaceRoot = normalizeString(linkRes?.link?.serverWorkspaceRoot);
+  } catch {
+    serverWorkspaceRoot = "";
+  }
+  if (!serverWorkspaceRoot) {
+    serverWorkspaceRoot = await requestServerPathPicker({
+      mode: "workspace",
+      title: isEn
+        ? "Select the matching CGAT Server workspace on the cluster"
+        : "首次提交请指定当前项目对应的服务器 CGAT Server 工作区目录",
+      locale: initialState.locale,
+    });
+    if (!serverWorkspaceRoot) {
+      return false;
+    }
+  }
+
+  updateManualRefinementState(host, store, {
+    exporting: true,
+    error: "",
+    feedback: isEn
+      ? "Saving Final Path and submitting manual refinement job to HPC scheduler..."
+      : "正在保存当前 Final Path 并直接提交手动精修作业至集群调度器...",
+  }, deps);
+
+  try {
+    if (typeof deps.flushAssemblyProjectState === "function") {
+      await deps.flushAssemblyProjectState(host, store);
+    }
+    if (!isSameProjectSession(store, { workspaceRoot: frozenWorkspaceRoot, projectId: frozenProjectId })) {
+      return false;
+    }
+    const submitFn = deps.submitManualRefinementClusterJob || submitManualRefinementClusterJob;
+    const res = await submitFn({
+      workspaceRoot: frozenWorkspaceRoot,
+      projectId: frozenProjectId,
+      request: built.request,
+      serverWorkspaceRoot,
+    });
+    const job = res?.job;
+    if (job?.id) {
+      const prevHpc = store.getState()?.hpcJobs || { jobs: [] };
+      const nextJobs = [job, ...(prevHpc.jobs || []).filter((j) => j.id !== job.id)];
+      store.setState({ hpcJobs: { ...prevHpc, jobs: nextJobs } });
+    }
+    const jobLabel = job?.externalJobId ? `#${job.externalJobId}` : (job?.id || "");
+    updateManualRefinementState(host, store, {
+      exporting: false,
+      error: "",
+      feedback: isEn
+        ? `Submitted to Job Panel (${jobLabel}). Results will auto-verify and import upon completion.`
+        : `已提交至作业执行面板（${jobLabel}），计算完成后将自动 SHA-256 校验并回流结果！`,
+    }, deps);
+    return true;
+  } catch (error) {
+    if (isSameProjectSession(store, { workspaceRoot: frozenWorkspaceRoot, projectId: frozenProjectId })) {
+      updateManualRefinementState(host, store, {
+        exporting: false,
+        feedback: "",
+        error: String(error?.message || error || (isEn ? "Failed to submit manual refinement job." : "提交集群精修作业失败。")),
+      }, deps);
+    }
+    return false;
+  }
+}
+
 async function copyTextToClipboard(text) {
   if (globalThis.navigator?.clipboard?.writeText) {
     await globalThis.navigator.clipboard.writeText(text);
@@ -563,6 +665,13 @@ export function bindManualRefinementCard(host, store, deps = {}) {
           feedback: isEn ? "Copy manually" : "请手动复制命令",
         }, deps);
       });
+      return;
+    }
+
+    const submitClusterBtn = event.target?.closest?.('[data-manual-ref-submit-cluster="current-chr"]');
+    if (submitClusterBtn) {
+      const targetChr = normalizeString(submitClusterBtn.dataset?.manualRefChr);
+      void submitCurrentChrRefinementToCluster(host, store, deps, { chrName: targetChr });
       return;
     }
 

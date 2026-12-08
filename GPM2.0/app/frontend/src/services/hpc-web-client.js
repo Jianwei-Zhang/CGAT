@@ -236,3 +236,17 @@ export function submitRawPipeline(payload) {
     body: JSON.stringify(payload),
   });
 }
+
+export function submitManualRefinementClusterJob(payload) {
+  return requestJson("/api/manual-refinement/submit", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function importManualRefinementFromJob(jobId) {
+  return requestJson(`/api/manual-refinement/import-from-job/${encodeURIComponent(jobId)}`, {
+    method: "POST",
+    body: "{}",
+  });
+}

@@ -363,11 +363,80 @@ impl JobManager {
                     job.finished_at = Some(now);
                 }
                 self.update_job_status(&job)?;
+                if job.kind == JobKind::ManualRefinement
+                    && job
+                        .metadata
+                        .get("autoImportStatus")
+                        .and_then(Value::as_str)
+                        == Some("pending")
+                    && (matches!(next_state, JobState::Succeeded)
+                        || (matches!(next_state, JobState::Failed) && job.exit_code == Some(1)))
+                {
+                    self.finalize_manual_refinement_import(&mut job);
+                }
                 self.emit_job_update(&job);
                 changed += 1;
             }
         }
         Ok(changed)
+    }
+
+    pub fn import_manual_refinement_from_job(
+        &self,
+        job_id: &str,
+    ) -> Result<(JobRecord, crate::manual_refinement::ManualRefinementAutoImportOutcome)> {
+        let mut job = self
+            .get_job(job_id)?
+            .ok_or_else(|| anyhow!("作业不存在: {job_id}"))?;
+        let outcome = crate::manual_refinement::try_import_manual_refinement_job(&job)?;
+        let now = chrono::Utc::now().to_rfc3339();
+        if let Some(obj) = job.metadata.as_object_mut() {
+            obj.insert("autoImportStatus".into(), json!("imported"));
+            obj.insert("deliveryZipPath".into(), json!(outcome.delivery_zip_path));
+            obj.insert("importSummary".into(), outcome.imported.clone());
+            obj.insert("importedAt".into(), json!(now));
+        }
+        job.stage_summary = Some("精修完成并已自动校验回流至项目（可直接切换候选）".into());
+        job.updated_at = now;
+        self.update_job_status(&job)?;
+        self.emit_job_update(&job);
+        if let Ok(payload) = serde_json::to_value(&outcome) {
+            let _ = self
+                .event_tx
+                .send(("gpm-hpc://manual-refinement-imported".to_string(), payload));
+        }
+        Ok((job, outcome))
+    }
+
+    fn finalize_manual_refinement_import(&self, job: &mut JobRecord) {
+        match crate::manual_refinement::try_import_manual_refinement_job(job) {
+            Ok(outcome) => {
+                let now = chrono::Utc::now().to_rfc3339();
+                if let Some(obj) = job.metadata.as_object_mut() {
+                    obj.insert("autoImportStatus".into(), json!("imported"));
+                    obj.insert("deliveryZipPath".into(), json!(outcome.delivery_zip_path));
+                    obj.insert("importSummary".into(), outcome.imported.clone());
+                    obj.insert("importedAt".into(), json!(now));
+                }
+                job.stage_summary = Some("精修完成并已自动校验回流至项目（可直接切换候选）".into());
+                job.updated_at = now;
+                let _ = self.update_job_status(job);
+                if let Ok(payload) = serde_json::to_value(&outcome) {
+                    let _ = self
+                        .event_tx
+                        .send(("gpm-hpc://manual-refinement-imported".to_string(), payload));
+                }
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if let Some(obj) = job.metadata.as_object_mut() {
+                    obj.insert("autoImportStatus".into(), json!("import_failed"));
+                    obj.insert("autoImportError".into(), json!(msg));
+                }
+                job.stage_summary = Some(format!("精修完成，自动回流失败（可点重试）：{msg}"));
+                let _ = self.update_job_status(job);
+            }
+        }
     }
 
     pub fn spawn_background_poller(self: Arc<Self>) {
@@ -520,14 +589,15 @@ impl JobManager {
         conn.execute(
             "UPDATE hpc_jobs
              SET state = ?1, stage_summary = ?2, exit_code = ?3, raw_status = ?4,
-                 error_message = ?5, updated_at = ?6, finished_at = ?7
-             WHERE id = ?8",
+                 error_message = ?5, metadata_json = ?6, updated_at = ?7, finished_at = ?8
+             WHERE id = ?9",
             params![
                 record.state.as_str(),
                 record.stage_summary,
                 record.exit_code,
                 record.raw_status,
                 record.error_message,
+                serde_json::to_string(&record.metadata)?,
                 record.updated_at,
                 record.finished_at,
                 record.id,

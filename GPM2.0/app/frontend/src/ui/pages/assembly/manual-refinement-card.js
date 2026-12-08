@@ -1,3 +1,4 @@
+import { isHpcWebRuntime } from "../../../services/hpc-web-client.js";
 import {
   MANUAL_REFINEMENT_GAP_TOOLS,
   MANUAL_REFINEMENT_SETTINGS_TAB_LABELS,
@@ -842,9 +843,21 @@ export function renderManualRefinementCard(
               ${state.exporting ? "disabled" : ""}
             >${escapeHtml(copy.clearDraft)}</button>`
           : ""}
+        ${isHpcWebRuntime()
+          ? `<button
+              type="button"
+              class="button primary tiny manual-ref-submit-cluster"
+              data-manual-ref-submit-cluster="current-chr"
+              data-manual-ref-chr="${escapeAttr(normalizedChrName)}"
+              data-app-tooltip="${escapeAttr(locale === "en" ? "Submit directly to HPC scheduler & auto-import results (no export/upload needed)" : "直接提交至作业面板并自动校验回流（免导出/上传/下载）")}"
+              ${!currentChrLoci.length || state.exporting ? "disabled" : ""}
+            >${escapeHtml(state.exporting
+              ? (locale === "en" ? "Submitting..." : "提交中...")
+              : (locale === "en" ? `Run on HPC (${currentChrJobsCount})` : `直接提交精修 (${currentChrJobsCount})`))}</button>`
+          : ""}
         <button
           type="button"
-          class="button primary tiny manual-ref-export-primary"
+          class="button ${isHpcWebRuntime() ? "ghost" : "primary"} tiny manual-ref-export-primary"
           data-manual-ref-export="current-chr"
           data-manual-ref-chr="${escapeAttr(normalizedChrName)}"
           data-app-tooltip="${escapeAttr(exportBtnTitle)}"

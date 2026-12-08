@@ -3,6 +3,7 @@ import {
   deleteSchedulerProfile,
   detectSchedulers,
   fetchManagedEnvStatus,
+  importManualRefinementFromJob,
   inspectServerWorkspace,
   linkServerWorkspace,
   listHpcJobs,
@@ -690,7 +691,11 @@ function renderProfileEditor(p, isEn) {
 
 function renderJobDetail(job, hpc, isEn) {
   const isTerminal = ["succeeded", "failed", "cancelled"].includes(job.state);
-  const canOpenWorkspace = Boolean(job.serverWorkspaceRoot) && job.state === "succeeded";
+  const canOpenWorkspace = Boolean(job.serverWorkspaceRoot) && job.state === "succeeded" && job.kind !== "manual_refinement";
+  const autoImportStatus = job.metadata?.autoImportStatus || "";
+  const canRetryManualImport = job.kind === "manual_refinement"
+    && (job.state === "succeeded" || (job.state === "failed" && job.exitCode === 1))
+    && autoImportStatus !== "imported";
   const logText = hpc.logChunk?.jobId === job.id && hpc.logChunk?.stream === hpc.logStream
     ? (hpc.logChunk.content || (isEn ? "(empty log)" : "（日志为空）"))
     : (isEn ? "Loading log..." : "正在读取日志...");
@@ -707,6 +712,8 @@ function renderJobDetail(job, hpc, isEn) {
       </div>
       <div class="hpc-profile-actions">
         ${stateBadge(job.state, isEn)}
+        ${autoImportStatus === "imported" ? `<span class="hpc-pill hpc-pill-ok">${isEn ? "Auto-Imported" : "已自动回流项目"}</span>` : ""}
+        ${canRetryManualImport ? `<button type="button" class="button primary" data-hpc-import-mref-job="${escapeHtml(job.id)}">${isEn ? "Verify & Import Results" : "校验并回流结果"}</button>` : ""}
         ${canOpenWorkspace ? `<button type="button" class="button primary" data-hpc-open-job-ws="${escapeHtml(job.serverWorkspaceRoot)}">${isEn ? "Open as GPM Project" : "直接打开为 GPM 项目"}</button>` : ""}
         ${!isTerminal ? `<button type="button" class="button ghost" data-hpc-cancel-job="${escapeHtml(job.id)}">${isEn ? "Cancel Job" : "取消作业"}</button>` : ""}
       </div>
@@ -906,6 +913,23 @@ export function bindHpcJobsPage(host, store) {
     const openJobWsBtn = event.target.closest("[data-hpc-open-job-ws]");
     if (openJobWsBtn) {
       void openServerWorkspacePath(store, openJobWsBtn.dataset.hpcOpenJobWs);
+      return;
+    }
+
+    const importMrefBtn = event.target.closest("[data-hpc-import-mref-job]");
+    if (importMrefBtn) {
+      const jobId = importMrefBtn.dataset.hpcImportMrefJob;
+      try {
+        const res = await importManualRefinementFromJob(jobId);
+        const updated = res.job;
+        patchHpcState(store, {
+          jobs: (current.jobs || []).map((j) => (j.id === updated.id ? updated : j)),
+          error: "",
+        });
+        window.dispatchEvent(new Event("gpm-next:route-refresh"));
+      } catch (err) {
+        patchHpcState(store, { error: err?.message || String(err) });
+      }
       return;
     }
 

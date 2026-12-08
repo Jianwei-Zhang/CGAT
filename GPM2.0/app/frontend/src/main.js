@@ -393,6 +393,17 @@ if (isHpcWebRuntime()) {
       : [payload, ...(prev.jobs || [])];
     store.setState({ hpcJobs: { ...prev, jobs: nextJobs } });
   }).catch(() => {});
+  void listenBackendEvent("gpm-hpc://manual-refinement-imported", ({ payload }) => {
+    const state = store.getState();
+    const isEn = state.locale === "en";
+    window.dispatchEvent(new Event("gpm-next:route-refresh"));
+    void requestAppNotice(
+      isEn
+        ? `Manual refinement job ${payload?.jobId || ""} finished and was automatically verified & imported into the project.`
+        : `手动精修作业（${payload?.jobId || ""}）已完成并自动通过 SHA-256 校验回流到项目，可直接查看并切换候选结果！`,
+      { locale: state.locale },
+    );
+  }).catch(() => {});
 }
 bindGlobalSessionSwitchers(app, store);
 registerRoutes(app, store, () => {

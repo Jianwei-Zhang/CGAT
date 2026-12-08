@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import { isTauriRuntime, isHpcWebRuntime, isNativeDesktopTauri, invokeCommand } from "../backend-api.js";
 import { renderHpcJobsPage } from "../../ui/pages/hpc-jobs-page.js";
+import { renderManualRefinementCard } from "../../ui/pages/assembly/manual-refinement-card.js";
 
 test("backend-api routes RPC to gpm-web when window.__GPM_WEB_RUNTIME__ is active", async () => {
   const prevWindow = globalThis.window;
@@ -166,4 +167,38 @@ test("hpc-jobs-page renders raw-data pipeline wizard and environment/VCS manager
   assert.match(envHtml, /install\.sh --check/);
   assert.match(envHtml, /riceome\.hzau\.edu\.cn\/cgat\/downloads\/install-gpm-web\.sh/);
   assert.match(envHtml, /GPM_Web_2\.0\.24_linux-aarch64\.tar\.gz/);
+});
+
+test("manual-refinement-card renders direct HPC cluster submit button only in hpc-web mode", () => {
+  const prevWindow = globalThis.window;
+  const sampleArgs = {
+    locale: "zh",
+    chrName: "chr1A",
+    manualRefinement: {
+      panelOpen: true,
+      loci: [
+        {
+          locusKey: "chr1A::gap::g1",
+          chr: "chr1A",
+          kind: "gap",
+          segmentId: "g1",
+          label: "Gap 1",
+          tools: ["degap"],
+        },
+      ],
+    },
+  };
+  const helpers = { escapeAttr: (s) => String(s ?? ""), escapeHtml: (s) => String(s ?? "") };
+  try {
+    globalThis.window = { __GPM_WEB_RUNTIME__: { mode: "hpc-web", version: "2.0.24" } };
+    const webHtml = renderManualRefinementCard(sampleArgs, helpers);
+    assert.match(webHtml, /data-manual-ref-submit-cluster="current-chr"/);
+    assert.match(webHtml, /直接提交精修/);
+
+    globalThis.window = { __TAURI__: { core: { invoke: async () => ({}) } } };
+    const desktopHtml = renderManualRefinementCard(sampleArgs, helpers);
+    assert.doesNotMatch(desktopHtml, /data-manual-ref-submit-cluster/);
+  } finally {
+    globalThis.window = prevWindow;
+  }
 });

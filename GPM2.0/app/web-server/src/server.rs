@@ -22,6 +22,7 @@ use tower_http::services::ServeDir;
 use crate::auth::{AuthManager, auth_middleware, login_handler};
 use crate::environment::{EnvActionRequest, probe_managed_environment, submit_environment_action};
 use crate::fs_browse::{FsListRequest, inspect_server_workspace, list_directory};
+use crate::manual_refinement::{SubmitManualRefinementRequest, submit_manual_refinement_job};
 use crate::pipeline::{RawPipelineRequest, preview_pipeline, submit_pipeline};
 use crate::rpc::{AppHandle, WorkspaceWriteLocks, execute_rpc};
 use crate::scheduler::SchedulerProfile;
@@ -113,6 +114,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/pipeline/preview", post(pipeline_preview_handler))
         .route("/api/pipeline/submit", post(pipeline_submit_handler))
         .route(
+            "/api/manual-refinement/submit",
+            post(manual_refinement_submit_handler),
+        )
+        .route(
+            "/api/manual-refinement/import-from-job/{id}",
+            post(manual_refinement_import_handler),
+        )
+        .route(
             "/api/links",
             get(links_get_handler).post(links_upsert_handler),
         )
@@ -157,6 +166,7 @@ async fn capabilities_handler(State(state): State<AppState>) -> Json<Value> {
             "directServerWorkspaceOpen": true,
             "environmentManager": true,
             "rawDataPipelineWizard": true,
+            "manualRefinementClusterLoop": true,
         }
     }))
 }
@@ -404,6 +414,67 @@ async fn pipeline_submit_handler(
         Ok(Ok(job)) => (StatusCode::OK, Json(json!({ "job": job }))).into_response(),
         Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, "PIPELINE_SUBMIT_ERROR", format!("{err:#}")),
         Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
+    }
+}
+
+async fn manual_refinement_submit_handler(
+    State(state): State<AppState>,
+    Json(req): Json<SubmitManualRefinementRequest>,
+) -> Response {
+    match submit_manual_refinement_job(
+        req,
+        state.server_root.as_deref(),
+        &state.jobs,
+        &state.write_locks,
+    )
+    .await
+    {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(err) => {
+            let msg = format!("{err:#}");
+            let code = if msg.contains("SERVER_WORKSPACE_NOT_LINKED") {
+                "SERVER_WORKSPACE_NOT_LINKED"
+            } else {
+                "MANUAL_REFINEMENT_SUBMIT_ERROR"
+            };
+            error_response(StatusCode::BAD_REQUEST, code, msg)
+        }
+    }
+}
+
+async fn manual_refinement_import_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let jobs = Arc::clone(&state.jobs);
+    let write_locks = state.write_locks.clone();
+    let ws_key = jobs
+        .get_job(&id)
+        .ok()
+        .flatten()
+        .and_then(|j| j.project_workspace_root);
+    let _ws_guard = if let Some(ref key) = ws_key {
+        let mutex = write_locks.lock_for(key);
+        Some(mutex.lock_owned().await)
+    } else {
+        None
+    };
+    match tokio::task::spawn_blocking(move || jobs.import_manual_refinement_from_job(&id)).await {
+        Ok(Ok((job, outcome))) => (
+            StatusCode::OK,
+            Json(json!({ "job": job, "outcome": outcome })),
+        )
+            .into_response(),
+        Ok(Err(err)) => error_response(
+            StatusCode::BAD_REQUEST,
+            "MANUAL_REFINEMENT_IMPORT_ERROR",
+            format!("{err:#}"),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "RUNTIME_ERROR",
+            err.to_string(),
+        ),
     }
 }
 
