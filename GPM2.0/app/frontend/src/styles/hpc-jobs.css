@@ -812,3 +812,60 @@
 .hpc-step-job {
   padding-top: 4px;
 }
+
+/* Pre-flight environment mismatch / quick-install banner */
+.hpc-preflight-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-default, #cbd5e1);
+  background: var(--surface-card, #fff);
+}
+
+.hpc-preflight-banner.is-warn {
+  border-color: var(--theme-amber-line, #f59e0b);
+  background: var(--theme-amber-surface, #fffbeb);
+}
+
+.hpc-preflight-banner.is-info {
+  border-color: var(--theme-blue-line, #3b82f6);
+  background: var(--theme-blue-surface, #eff6ff);
+}
+
+.hpc-preflight-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1;
+  min-width: 240px;
+}
+
+.hpc-preflight-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.hpc-preflight-reasons {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--text-secondary, #334155);
+}
+
+.hpc-drift-box {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--theme-amber-line, #f59e0b);
+  background: var(--theme-amber-surface, #fffbeb);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}

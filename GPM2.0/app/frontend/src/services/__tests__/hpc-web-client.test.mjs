@@ -166,7 +166,7 @@ test("hpc-jobs-page renders raw-data pipeline wizard and environment/VCS manager
     },
   });
   assert.match(envHtml, /第一步：检查环境管理工具/);
-  assert.match(envHtml, /第二步：借助环境管理工具安装 cgat-server 运行环境/);
+  assert.match(envHtml, /第二步：借助环境管理工具安装 \/ 同步最新 cgat-server 运行环境/);
   assert.match(envHtml, /mamba activate/);
   assert.match(envHtml, /git pull --ff-only/);
   assert.match(envHtml, /install\.sh --check/);
@@ -252,6 +252,38 @@ test("hpc-jobs-page renders raw-data pipeline wizard and environment/VCS manager
   });
   assert.match(standaloneHtml, /独立 Linux 服务器模式/);
   assert.match(standaloneHtml, /\/home\/u\/\.cgat\/jobs\/m1\/run_job\.sh/);
+
+  // Outdated / mismatched environment triggers pre-flight update banner on ANY tab + Step 2 update button
+  const outdatedHtml = renderHpcJobsPage({
+    locale: "zh",
+    hpcJobs: {
+      loaded: true,
+      activeTab: "pipeline",
+      environment: { hostname: "mn02", arch: "x86_64", cpuCount: 32, isClusterEnvironment: true, defaultScheduler: "lsf" },
+      managedEnv: {
+        envName: "cgat-server",
+        hasCondaManager: true,
+        installed: true,
+        syncStatus: "outdated",
+        needsUpdate: true,
+        preferredManager: "micromamba",
+        envManagers: [{ name: "micromamba", path: "/home/u/bin/micromamba", version: "2.0.2" }],
+        drift: {
+          syncStatus: "outdated",
+          needsUpdate: true,
+          installedSpecSha256: "deadbeef11112222",
+          expectedSpecSha256: "a1b2c3d499998888",
+          missingCommands: ["hifiasm"],
+          reasons: ["已有环境依赖规格已过期（已装指纹 deadbeef ≠ 最新要求 a1b2c3d4），需要增量更新环境。"],
+        },
+      },
+      jobs: [],
+    },
+  });
+  assert.match(outdatedHtml, /data-hpc-preflight-env="needs_update"/);
+  assert.match(outdatedHtml, /data-hpc-env-action="update_env"/);
+  assert.match(outdatedHtml, /指纹 deadbeef → a1b2c3d4/);
+  assert.match(outdatedHtml, /hifiasm/);
 });
 
 test("manual-refinement-card renders direct HPC cluster submit button only in hpc-web mode", () => {

@@ -4,11 +4,50 @@ use std::process::Command;
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::scheduler::adapters::shell_quote;
 use crate::scheduler::jobs::JobManager;
 use crate::scheduler::{JobKind, JobRecord, JobSpec, SchedulerKind, SchedulerProfile, find_binary};
+
+const REQUIRED_ENV_COMMANDS: &[&str] = &[
+    "python",
+    "samtools",
+    "minimap2",
+    "nucmer",
+    "delta-filter",
+    "show-coords",
+    "meryl",
+    "merqury.sh",
+    "craq",
+    "zip",
+    "gzip",
+    "pigz",
+    "hifiasm",
+    "seqkit",
+    "parallel",
+    "rg",
+    "tgsgapcloser",
+    "LR_Gapcloser.sh",
+    "bwa",
+    "racon",
+    "perl",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvDriftReport {
+    pub sync_status: String, // "missing" | "up_to_date" | "outdated" | "incomplete" | "unmanaged"
+    pub needs_update: bool,
+    pub spec_file: Option<String>,
+    pub expected_spec_sha256: Option<String>,
+    pub installed_spec_sha256: Option<String>,
+    pub verified_at_utc: Option<String>,
+    pub owner_managed: bool,
+    pub missing_commands: Vec<String>,
+    pub reasons: Vec<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,6 +76,9 @@ pub struct ManagedEnvStatus {
     pub env_name: String,
     pub has_conda_manager: bool,
     pub installed: bool,
+    pub sync_status: String,
+    pub needs_update: bool,
+    pub drift: EnvDriftReport,
     pub env_prefix: Option<String>,
     pub preferred_manager: Option<String>,
     pub activation_command: Option<String>,
@@ -56,7 +98,7 @@ pub struct ManagedEnvStatus {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvActionRequest {
-    pub action: String, // "install_micromamba" | "check" | "install" | "update" | "git_pull"
+    pub action: String, // "install_micromamba" | "check" | "install" | "update_env" | "update" | "git_pull"
     #[serde(default)]
     pub manager: Option<String>, // "auto" | "mamba" | "micromamba" | "conda"
     #[serde(default)]
@@ -145,6 +187,7 @@ pub fn probe_managed_environment(
 
     let env_prefix = locate_managed_env_prefix(env_name, &env_managers, Some(&default_cgat_home));
     let installed = env_prefix.is_some();
+    let drift = inspect_env_drift(server_root, env_prefix.as_deref(), env_name);
     let activation_command = build_activation_command(
         env_name,
         preferred_manager.as_deref(),
@@ -168,6 +211,9 @@ pub fn probe_managed_environment(
         env_name: env_name.to_string(),
         has_conda_manager,
         installed,
+        sync_status: drift.sync_status.clone(),
+        needs_update: drift.needs_update,
+        drift,
         env_prefix,
         preferred_manager,
         activation_command,
@@ -183,6 +229,160 @@ pub fn probe_managed_environment(
         git_status,
         checked_at: chrono::Utc::now().to_rfc3339(),
     }
+}
+
+pub fn inspect_env_drift(
+    server_root: Option<&Path>,
+    env_prefix: Option<&str>,
+    env_name: &str,
+) -> EnvDriftReport {
+    let spec_path = server_root.and_then(resolve_expected_spec_file);
+    let expected_spec_sha256 = spec_path.as_deref().and_then(sha256_file_hex);
+    let spec_file = spec_path.map(|p| p.to_string_lossy().into_owned());
+
+    let Some(prefix_str) = env_prefix else {
+        return EnvDriftReport {
+            sync_status: "missing".into(),
+            needs_update: false,
+            spec_file,
+            expected_spec_sha256,
+            installed_spec_sha256: None,
+            verified_at_utc: None,
+            owner_managed: false,
+            missing_commands: vec![],
+            reasons: vec![format!("尚未检测到 {env_name} 运行环境。")],
+        };
+    };
+
+    let prefix = Path::new(prefix_str);
+    let meta_dir = prefix.join("conda-meta");
+    let owner_marker = meta_dir.join("cgat-server-owner.tsv");
+    let state_marker = meta_dir.join("cgat-server-state.tsv");
+
+    let owner_env = read_tsv_marker_value(&owner_marker, "environment_name");
+    let owner_schema = read_tsv_marker_value(&owner_marker, "schema_version");
+    let owner_managed = owner_schema.as_deref() == Some("1")
+        && owner_env.as_deref() == Some(env_name);
+
+    let installed_spec_sha256 = read_tsv_marker_value(&state_marker, "spec_sha256");
+    let verified_at_utc = read_tsv_marker_value(&state_marker, "verified_at_utc");
+
+    let bin_dir = prefix.join("bin");
+    let missing_commands: Vec<String> = REQUIRED_ENV_COMMANDS
+        .iter()
+        .filter(|cmd| !bin_dir.join(cmd).is_file())
+        .map(|s| (*s).to_string())
+        .collect();
+
+    if !owner_managed {
+        return EnvDriftReport {
+            sync_status: "unmanaged".into(),
+            needs_update: false,
+            spec_file,
+            expected_spec_sha256,
+            installed_spec_sha256,
+            verified_at_utc,
+            owner_managed: false,
+            missing_commands,
+            reasons: vec![format!(
+                "检测到同名环境 '{env_name}'（{prefix_str}），但缺少 CGAT 托管标记（cgat-server-owner.tsv）；为避免覆盖个人环境，不会自动改写。"
+            )],
+        };
+    }
+
+    let mut reasons = Vec::new();
+    let mut is_outdated = false;
+    let mut is_incomplete = false;
+
+    if !state_marker.is_file() || installed_spec_sha256.is_none() {
+        is_incomplete = true;
+        reasons.push("已有环境缺少完成校验标记（cgat-server-state.tsv），可能上次安装中断或未完成校验。".into());
+    } else if let (Some(expected), Some(installed)) =
+        (expected_spec_sha256.as_deref(), installed_spec_sha256.as_deref())
+        && expected != installed
+    {
+        is_outdated = true;
+        let short_old = &installed[..installed.len().min(8)];
+        let short_new = &expected[..expected.len().min(8)];
+        reasons.push(format!(
+            "已有环境依赖规格已过期（已装指纹 {short_old} ≠ 最新要求 {short_new}），需要增量更新环境。"
+        ));
+    }
+
+    if !missing_commands.is_empty() {
+        is_incomplete = true;
+        let preview = missing_commands
+            .iter()
+            .take(6)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let suffix = if missing_commands.len() > 6 {
+            format!(" 等共 {} 个", missing_commands.len())
+        } else {
+            String::new()
+        };
+        reasons.push(format!("环境中缺少必需工具：{preview}{suffix}。"));
+    }
+
+    let (sync_status, needs_update) = if is_outdated {
+        ("outdated".into(), true)
+    } else if is_incomplete {
+        ("incomplete".into(), true)
+    } else {
+        ("up_to_date".into(), false)
+    };
+
+    EnvDriftReport {
+        sync_status,
+        needs_update,
+        spec_file,
+        expected_spec_sha256,
+        installed_spec_sha256,
+        verified_at_utc,
+        owner_managed: true,
+        missing_commands,
+        reasons,
+    }
+}
+
+fn resolve_expected_spec_file(server_root: &Path) -> Option<std::path::PathBuf> {
+    let arch_spec = if matches!(std::env::consts::ARCH, "aarch64" | "arm64") {
+        server_root.join("cgat-server.linux-aarch64.conda-spec.txt")
+    } else {
+        server_root.join("cgat-server.conda-spec.txt")
+    };
+    if arch_spec.is_file() {
+        return Some(arch_spec);
+    }
+    let fallback = server_root.join("cgat-server.conda-spec.txt");
+    fallback.is_file().then_some(fallback)
+}
+
+fn sha256_file_hex(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let digest = Sha256::digest(&bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Some(out)
+}
+
+fn read_tsv_marker_value(path: &Path, wanted_key: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    for line in raw.lines() {
+        if let Some((k, v)) = line.split_once('\t')
+            && k.trim() == wanted_key
+        {
+            let val = v.trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
 }
 
 pub fn build_activation_command(
@@ -382,7 +582,7 @@ pub fn submit_environment_action(
     // Guard against mutating the runtime environment while production compute jobs are active.
     if matches!(
         req.action.as_str(),
-        "install_micromamba" | "install" | "update" | "git_pull"
+        "install_micromamba" | "install" | "update_env" | "update" | "git_pull"
     ) {
         let active_compute: Vec<_> = jobs
             .list_jobs(100)?
@@ -449,7 +649,7 @@ pub fn submit_environment_action(
                 srv.to_path_buf(),
             )
         }
-        "install" => {
+        "install" | "update_env" => {
             let srv = require_srv()?;
             let script = srv.join("install.sh");
             if !script.is_file() {
@@ -463,9 +663,14 @@ pub fn submit_environment_action(
                 .map(|t| format!(" --telomere-tools {}", shell_quote(t)))
                 .unwrap_or_default();
             let prelude = build_manager_path_prelude(cgat_home, Some(srv));
+            let title = if req.action == "update_env" {
+                "更新 cgat-server 运行环境至最新规格 (install.sh)".to_string()
+            } else {
+                "第二步：安装 cgat-server 运行环境 (install.sh)".to_string()
+            };
             (
                 JobKind::EnvInstall,
-                "第二步：安装 cgat-server 运行环境 (install.sh)".to_string(),
+                title,
                 format!(
                     "{prelude}\nbash {}{}{}",
                     shell_quote(&script.to_string_lossy()),
@@ -834,5 +1039,65 @@ mod tests {
         assert!(status.vcs_tools.iter().any(|t| t.name == "git"));
         assert!(status.micromamba_install_dir.ends_with(".cgat/bin"));
         assert!(status.micromamba_root_prefix.ends_with(".cgat/micromamba"));
+    }
+
+    #[test]
+    fn detects_env_spec_drift_and_missing_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let srv = dir.path().join("server");
+        let env_dir = dir.path().join("envs/cgat-server");
+        std::fs::create_dir_all(&srv).unwrap();
+        std::fs::create_dir_all(env_dir.join("conda-meta")).unwrap();
+        std::fs::create_dir_all(env_dir.join("bin")).unwrap();
+
+        let spec_name = if matches!(std::env::consts::ARCH, "aarch64" | "arm64") {
+            "cgat-server.linux-aarch64.conda-spec.txt"
+        } else {
+            "cgat-server.conda-spec.txt"
+        };
+        let spec_path = srv.join(spec_name);
+        std::fs::write(&spec_path, "python=3.11\nminimap2=2.28\n").unwrap();
+        let expected_sha = sha256_file_hex(&spec_path).unwrap();
+
+        // 1) Unmanaged (no owner marker)
+        let unmanaged = inspect_env_drift(Some(&srv), Some(env_dir.to_str().unwrap()), "cgat-server");
+        assert_eq!(unmanaged.sync_status, "unmanaged");
+        assert!(!unmanaged.needs_update);
+
+        // 2) Add owner marker + outdated spec hash + all required binaries
+        std::fs::write(
+            env_dir.join("conda-meta/cgat-server-owner.tsv"),
+            "key\tvalue\nschema_version\t1\nenvironment_name\tcgat-server\n",
+        )
+        .unwrap();
+        for cmd in REQUIRED_ENV_COMMANDS {
+            std::fs::write(env_dir.join("bin").join(cmd), "#!/bin/sh\n").unwrap();
+        }
+        std::fs::write(
+            env_dir.join("conda-meta/cgat-server-state.tsv"),
+            "key\tvalue\nspec_sha256\tdeadbeef00000000\nverified_at_utc\t2026-01-01T00:00:00Z\n",
+        )
+        .unwrap();
+        let outdated = inspect_env_drift(Some(&srv), Some(env_dir.to_str().unwrap()), "cgat-server");
+        assert_eq!(outdated.sync_status, "outdated");
+        assert!(outdated.needs_update);
+        assert!(outdated.missing_commands.is_empty());
+
+        // 3) Matching spec hash + all binaries -> up_to_date
+        std::fs::write(
+            env_dir.join("conda-meta/cgat-server-state.tsv"),
+            format!("key\tvalue\nspec_sha256\t{expected_sha}\nverified_at_utc\t2026-12-09T00:00:00Z\n"),
+        )
+        .unwrap();
+        let ok = inspect_env_drift(Some(&srv), Some(env_dir.to_str().unwrap()), "cgat-server");
+        assert_eq!(ok.sync_status, "up_to_date");
+        assert!(!ok.needs_update);
+
+        // 4) Remove a required binary -> incomplete & needs_update
+        std::fs::remove_file(env_dir.join("bin/hifiasm")).unwrap();
+        let incomplete = inspect_env_drift(Some(&srv), Some(env_dir.to_str().unwrap()), "cgat-server");
+        assert_eq!(incomplete.sync_status, "incomplete");
+        assert!(incomplete.needs_update);
+        assert_eq!(incomplete.missing_commands, vec!["hifiasm".to_string()]);
     }
 }

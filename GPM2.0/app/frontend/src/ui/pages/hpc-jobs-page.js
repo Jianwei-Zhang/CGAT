@@ -210,6 +210,101 @@ function getHpcState(state) {
   };
 }
 
+function renderPreFlightEnvBanner(hpc, isEn) {
+  const m = hpc.managedEnv;
+  if (!m) return "";
+  const jobs = hpc.jobs || [];
+  const latestEnvJob = jobs.find(
+    (j) =>
+      j.kind === "env_install"
+      && ["install_micromamba", "install", "update_env"].includes(j.metadata?.envAction),
+  ) || null;
+  const envJobRunning = Boolean(
+    latestEnvJob && !["succeeded", "failed", "cancelled"].includes(latestEnvJob.state),
+  );
+
+  const drift = m.drift || {};
+  const syncStatus = m.syncStatus || drift.syncStatus || (m.installed ? "up_to_date" : "missing");
+  const needsUpdate = Boolean(m.needsUpdate ?? drift.needsUpdate);
+  const reasons = drift.reasons || [];
+  const missingCmds = drift.missingCommands || [];
+  const hasCondaManager = typeof m.hasCondaManager === "boolean"
+    ? m.hasCondaManager
+    : (m.envManagers || []).some((t) => ["micromamba", "mamba", "conda"].includes(t.name));
+
+  if (needsUpdate) {
+    const shortOld = drift.installedSpecSha256 ? drift.installedSpecSha256.slice(0, 8) : (isEn ? "none" : "缺失");
+    const shortNew = drift.expectedSpecSha256 ? drift.expectedSpecSha256.slice(0, 8) : "";
+    return `
+      <section class="hpc-preflight-banner is-warn" data-hpc-preflight-env="needs_update">
+        <div class="hpc-preflight-body">
+          <div class="hpc-preflight-title">
+            <strong>${isEn ? "Environment Update Recommended (Spec / Tools Mismatch)" : "前置检测：已有 cgat-server 环境与最新要求不一致，建议更新"}</strong>
+            <span class="hpc-pill hpc-pill-warn">${syncStatus === "outdated" ? (isEn ? "Outdated Spec" : "依赖规格过期") : (isEn ? "Incomplete Tools" : "缺少核心工具")}</span>
+            ${shortNew ? `<span class="hpc-pill">${isEn ? `Spec ${shortOld} → ${shortNew}` : `指纹 ${shortOld} → ${shortNew}`}</span>` : ""}
+          </div>
+          <div class="hpc-preflight-reasons">
+            ${reasons.length
+              ? reasons.map((r) => `<span>• ${escapeHtml(r)}</span>`).join("")
+              : `<span>• ${isEn ? "Installed environment does not match the latest conda-spec." : "已安装环境与当前版本依赖规格不一致。"}</span>`}
+            ${missingCmds.length ? `<span>• ${isEn ? "Missing:" : "缺失命令："} <code>${escapeHtml(missingCmds.join(", "))}</code></span>` : ""}
+          </div>
+          ${envJobRunning && latestEnvJob ? renderCompactProgressBar(latestEnvJob, hpc.progressByJobId?.[latestEnvJob.id], isEn) : ""}
+        </div>
+        <div class="hpc-profile-actions">
+          <button type="button" class="button primary" data-hpc-env-action="update_env" ${envJobRunning ? "disabled" : ""}>
+            ${envJobRunning
+              ? (isEn ? "Updating Environment..." : "正在更新环境...")
+              : (isEn ? "One-Click Update Environment" : "一键更新环境至最新")}
+          </button>
+          <button type="button" class="button ghost" data-hpc-tab="environment">${isEn ? "Env Details" : "查看详情"}</button>
+        </div>
+      </section>
+    `;
+  }
+
+  if (syncStatus === "unmanaged") {
+    return `
+      <section class="hpc-preflight-banner is-warn" data-hpc-preflight-env="unmanaged">
+        <div class="hpc-preflight-body">
+          <div class="hpc-preflight-title">
+            <strong>${isEn ? "Existing 'cgat-server' environment is not CGAT-managed" : "前置检测：检测到同名 cgat-server 环境但非 CGAT 托管"}</strong>
+          </div>
+          <div class="hpc-preflight-reasons">
+            <span>${escapeHtml(reasons[0] || (isEn ? "Refusing to auto-overwrite unmanaged environment." : "为保护个人环境，不会自动改写非 CGAT 创建的环境。"))}</span>
+          </div>
+        </div>
+        <div class="hpc-profile-actions">
+          <button type="button" class="button ghost" data-hpc-tab="environment">${isEn ? "Env Details" : "查看详情"}</button>
+        </div>
+      </section>
+    `;
+  }
+
+  if (!m.installed) {
+    return `
+      <section class="hpc-preflight-banner is-info" data-hpc-preflight-env="missing">
+        <div class="hpc-preflight-body">
+          <div class="hpc-preflight-title">
+            <strong>${!hasCondaManager
+              ? (isEn ? "Pre-flight: Step 1 — Install micromamba first" : "前置检测：尚未检测到环境管理工具（micromamba / mamba / conda）")
+              : (isEn ? `Pre-flight: Step 2 — Install cgat-server via ${m.preferredManager || "micromamba"}` : `前置检测：已检测到 ${escapeHtml(m.preferredManager || "micromamba")}，尚未安装 cgat-server 运行环境`)}</strong>
+          </div>
+          ${envJobRunning && latestEnvJob ? renderCompactProgressBar(latestEnvJob, hpc.progressByJobId?.[latestEnvJob.id], isEn) : ""}
+        </div>
+        <div class="hpc-profile-actions">
+          ${!hasCondaManager
+            ? `<button type="button" class="button primary" data-hpc-env-action="install_micromamba" ${envJobRunning ? "disabled" : ""}>${envJobRunning ? (isEn ? "Installing micromamba..." : "正在安装 micromamba...") : (isEn ? "Step 1: Install micromamba" : "第一步：一键安装 micromamba")}</button>`
+            : `<button type="button" class="button primary" data-hpc-env-action="install" ${envJobRunning ? "disabled" : ""}>${envJobRunning ? (isEn ? "Installing cgat-server..." : "正在安装环境...") : (isEn ? "Step 2: Install cgat-server" : "第二步：一键安装 cgat-server 环境")}</button>`}
+          <button type="button" class="button ghost" data-hpc-tab="environment">${isEn ? "Open Env Wizard" : "打开安装向导"}</button>
+        </div>
+      </section>
+    `;
+  }
+
+  return "";
+}
+
 export function renderHpcJobsPage(state) {
   const isEn = state.locale === "en";
   const hpc = getHpcState(state);
@@ -233,9 +328,11 @@ export function renderHpcJobsPage(state) {
                 : `<span class="hpc-pill">${isEn ? "Workstation Mode" : "单机工作站模式"}</span>`}
             ` : `<span class="hpc-pill">${isEn ? "Detecting HPC environment..." : "正在探测当前集群调度环境..."}</span>`}
             ${managed ? (
-              managed.installed
-                ? `<span class="hpc-pill hpc-pill-ok" title="${escapeHtml(managed.activationCommand || "")}">${isEn ? "Env Ready:" : "环境已就绪："} ${escapeHtml(managed.envName)} (${escapeHtml(managed.preferredManager || "PATH")})</span>`
-                : `<span class="hpc-pill hpc-pill-warn">${isEn ? "cgat-server env not found" : "未检测到 cgat-server 环境（可点此一键安装）"}</span>`
+              managed.needsUpdate
+                ? `<span class="hpc-pill hpc-pill-warn">${isEn ? "Env Outdated — Update Available" : "环境版本不一致 · 可一键更新"}</span>`
+                : managed.installed
+                  ? `<span class="hpc-pill hpc-pill-ok" title="${escapeHtml(managed.activationCommand || "")}">${isEn ? "Env Up-to-Date:" : "环境已是最新："} ${escapeHtml(managed.envName)} (${escapeHtml(managed.preferredManager || "PATH")})</span>`
+                  : `<span class="hpc-pill hpc-pill-warn">${isEn ? "cgat-server env not found" : "未检测到 cgat-server 环境（可点此一键安装）"}</span>`
             ) : ""}
             ${managed?.gitStatus?.isGitRepo ? `<span class="hpc-pill">git: ${escapeHtml(managed.gitStatus.branch || "HEAD")}@${escapeHtml(managed.gitStatus.commitShort || "")}</span>` : ""}
             ${state.hpcCapabilities?.cgatHome ? `<span class="hpc-pill" title="${escapeHtml(state.hpcCapabilities.cgatHome)}">CGAT Home: ~/.cgat</span>` : ""}
@@ -252,6 +349,8 @@ export function renderHpcJobsPage(state) {
           <button type="button" class="button ghost" data-hpc-poll>${isEn ? "Refresh Jobs" : "刷新作业"}</button>
         </div>
       </section>
+
+      ${renderPreFlightEnvBanner(hpc, isEn)}
 
       <div class="hpc-subnav">
         <button type="button" class="button ${activeTab === "pipeline" ? "primary" : "ghost"}" data-hpc-tab="pipeline">
@@ -499,8 +598,13 @@ function renderEnvironmentTab(hpc, isEn) {
     (j) => j.kind === "env_install" && j.metadata?.envAction === "install_micromamba",
   ) || null;
   const latestEnvInstallJob = jobs.find(
-    (j) => j.kind === "env_install" && j.metadata?.envAction === "install",
+    (j) => j.kind === "env_install" && ["install", "update_env"].includes(j.metadata?.envAction),
   ) || null;
+  const drift = m?.drift || {};
+  const syncStatus = m?.syncStatus || drift.syncStatus || (envInstalled ? "up_to_date" : "missing");
+  const needsUpdate = Boolean(m?.needsUpdate ?? drift.needsUpdate);
+  const driftReasons = drift.reasons || [];
+  const missingCommands = drift.missingCommands || [];
   const latestEnvCheckJob = jobs.find(
     (j) => j.kind === "env_check",
   ) || null;
@@ -565,18 +669,22 @@ function renderEnvironmentTab(hpc, isEn) {
               ` : ""}
             </div>
 
-            <div class="hpc-step-card ${!hasCondaManager ? "is-locked" : (envInstalled ? "is-done" : "is-active")}" data-hpc-env-step="2">
+            <div class="hpc-step-card ${!hasCondaManager ? "is-locked" : (envInstalled && !needsUpdate ? "is-done" : "is-active")}" data-hpc-env-step="2">
               <div class="hpc-step-head">
                 <div class="hpc-step-title">
-                  <span class="hpc-step-badge ${envInstalled ? "is-done" : ""}">${envInstalled ? "✓" : "2"}</span>
-                  <strong>${isEn ? "Step 2: Install CGAT Runtime Environment (cgat-server)" : "第二步：借助环境管理工具安装 cgat-server 运行环境"}</strong>
+                  <span class="hpc-step-badge ${envInstalled && !needsUpdate ? "is-done" : ""}">${envInstalled && !needsUpdate ? "✓" : "2"}</span>
+                  <strong>${isEn ? "Step 2: Install / Sync CGAT Runtime Environment (cgat-server)" : "第二步：借助环境管理工具安装 / 同步最新 cgat-server 运行环境"}</strong>
                 </div>
-                <span class="hpc-pill ${!hasCondaManager ? "" : (envInstalled ? "hpc-pill-ok" : "hpc-pill-info")}">
+                <span class="hpc-pill ${!hasCondaManager ? "" : (needsUpdate ? "hpc-pill-warn" : (envInstalled ? "hpc-pill-ok" : "hpc-pill-info"))}">
                   ${!hasCondaManager
                     ? (isEn ? "Waiting for Step 1" : "等待第一步完成")
-                    : (envInstalled
-                      ? (isEn ? "Installed" : "已安装")
-                      : (envInstallRunning ? (isEn ? "Installing..." : "正在安装...") : (isEn ? "Ready to Install" : "可一键安装")))}
+                    : (envInstallRunning
+                      ? (isEn ? "Updating / Installing..." : "正在安装 / 更新...")
+                      : needsUpdate
+                        ? (syncStatus === "outdated" ? (isEn ? "Outdated · Update Needed" : "版本不一致 · 建议更新") : (isEn ? "Incomplete · Repair Needed" : "缺少工具 · 建议更新"))
+                        : envInstalled
+                          ? (isEn ? "Up-to-Date" : "已与最新规格一致")
+                          : (isEn ? "Ready to Install" : "可一键安装"))}
                 </span>
               </div>
 
@@ -587,6 +695,17 @@ function renderEnvironmentTab(hpc, isEn) {
                     : "请先点击上方第一步安装 micromamba，完成后此处将自动解锁并出现「一键安装 cgat-server 环境」按钮。"}
                 </p>
               ` : `
+                ${needsUpdate ? `
+                  <div class="hpc-drift-box">
+                    <div class="hpc-env-meta">
+                      ${drift.installedSpecSha256 ? `<span class="hpc-pill">已装指纹: ${escapeHtml(drift.installedSpecSha256.slice(0, 8))}</span>` : ""}
+                      ${drift.expectedSpecSha256 ? `<span class="hpc-pill hpc-pill-info">最新规格: ${escapeHtml(drift.expectedSpecSha256.slice(0, 8))}</span>` : ""}
+                      ${drift.verifiedAtUtc ? `<span class="hpc-pill">上次校验: ${escapeHtml(drift.verifiedAtUtc)}</span>` : ""}
+                    </div>
+                    ${driftReasons.map((r) => `<div class="hpc-muted">• ${escapeHtml(r)}</div>`).join("")}
+                    ${missingCommands.length ? `<div class="hpc-muted">• 缺失命令：<code>${escapeHtml(missingCommands.join(", "))}</code></div>` : ""}
+                  </div>
+                ` : ""}
                 ${condaManagers.length > 1 ? `
                   <div class="hpc-field">
                     <label>${isEn ? "Environment Manager to Use" : "使用的环境管理工具"}</label>
@@ -598,13 +717,21 @@ function renderEnvironmentTab(hpc, isEn) {
                 ` : ""}
 
                 <div class="hpc-profile-actions">
-                  <button type="button" class="button ${envInstalled ? "ghost" : "primary"}" data-hpc-env-action="install" ${envInstallRunning ? "disabled" : ""}>
-                    ${envInstallRunning
-                      ? (isEn ? "Installing cgat-server..." : "正在安装 cgat-server 环境...")
-                      : (envInstalled
-                        ? (isEn ? `Reinstall / Repair cgat-server (${activeManagerLabel})` : `修复 / 重装 cgat-server 环境（${activeManagerLabel}）`)
-                        : (isEn ? `Install cgat-server via ${activeManagerLabel}` : `使用 ${activeManagerLabel} 一键安装 cgat-server 环境`))}
-                  </button>
+                  ${needsUpdate ? `
+                    <button type="button" class="button primary" data-hpc-env-action="update_env" ${envInstallRunning ? "disabled" : ""}>
+                      ${envInstallRunning
+                        ? (isEn ? "Updating cgat-server..." : "正在增量更新 cgat-server 环境...")
+                        : (isEn ? `Update cgat-server to Latest (${activeManagerLabel})` : `一键增量更新 cgat-server 至最新（${activeManagerLabel}）`)}
+                    </button>
+                  ` : `
+                    <button type="button" class="button ${envInstalled ? "ghost" : "primary"}" data-hpc-env-action="install" ${envInstallRunning ? "disabled" : ""}>
+                      ${envInstallRunning
+                        ? (isEn ? "Installing cgat-server..." : "正在安装 cgat-server 环境...")
+                        : (envInstalled
+                          ? (isEn ? `Reinstall / Repair cgat-server (${activeManagerLabel})` : `修复 / 重装 cgat-server 环境（${activeManagerLabel}）`)
+                          : (isEn ? `Install cgat-server via ${activeManagerLabel}` : `使用 ${activeManagerLabel} 一键安装 cgat-server 环境`))}
+                    </button>
+                  `}
                   ${envInstalled ? `
                     <button type="button" class="button ghost" data-hpc-env-action="check">${isEn ? "Run Health Check (--check)" : "环境体检 (install.sh --check)"}</button>
                   ` : ""}
@@ -1297,9 +1424,9 @@ export function bindHpcJobsPage(host, store) {
         });
         const job = res.job;
         const nextJobs = [job, ...(current.jobs || []).filter((j) => j.id !== job.id)];
-        const stayOnEnvTab = action === "install_micromamba" || action === "install" || action === "check";
+        const stayOnCurrentTab = action === "install_micromamba" || action === "install" || action === "update_env" || action === "check";
         patchHpcState(store, {
-          activeTab: stayOnEnvTab ? "environment" : "jobs",
+          activeTab: stayOnCurrentTab ? (current.activeTab || "environment") : "jobs",
           jobs: nextJobs,
           selectedJobId: job.id,
           error: "",
