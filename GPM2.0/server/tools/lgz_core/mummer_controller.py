@@ -182,8 +182,9 @@ class Controller:
             if t:
                 t.high = peak
 
-    def submit_task(self, size, query, fn, args, key, cohort, io_budget=0, probe=()):
-        t = Task(key, cohort, size, self.legacy.base(size, query), next(self.tickets))
+    def submit_task(self, size, query, fn, args, key, cohort, io_budget=0, probe=(), *, base=None):
+        task_base = self.legacy.base(size, query) if base is None else base
+        t = Task(key, cohort, size, task_base, next(self.tickets))
         if self.mode == "shadow":
 
             def shadow():
@@ -225,8 +226,12 @@ class Controller:
                     with self.lock:
                         self.shadow_active.pop(t.ticket, None)
 
-            return self.legacy.submit(size, query, shadow, (), query_scope=cohort[2],
-                                      **({"work_class": "resolver"} if cohort[0] == "resolver" else {}))
+            work_class = cohort[0] if cohort[0] in {"resolver", "mm2_screen"} else "nucmer"
+            return self.legacy.submit(
+                size, query, shadow, (), query_scope=cohort[2],
+                **({"work_class": work_class} if work_class != "nucmer" else {}),
+                **({"base": base} if base is not None else {}),
+            )
         work = Work(t, fn, args, Future(), time.monotonic(), query, io_budget, probe)
         with self.lock:
             if self.failure or self.stop.is_set():
@@ -525,8 +530,12 @@ class Controller:
             return
         # Legacy gate owns every admission after drain. The public future is not resubmitted.
         try:
-            f = self.legacy.submit(w.task.size, w.query, w.fn, w.args, query_scope=w.task.cohort[2],
-                                   **({"work_class": "resolver"} if w.task.cohort[0] == "resolver" else {}))
+            work_class = w.task.cohort[0] if w.task.cohort[0] in {"resolver", "mm2_screen"} else "nucmer"
+            f = self.legacy.submit(
+                w.task.size, w.query, w.fn, w.args, query_scope=w.task.cohort[2],
+                **({"work_class": work_class} if work_class != "nucmer" else {}),
+                **({"base": w.task.base} if work_class == "mm2_screen" else {}),
+            )
         except BaseException as exc:
             fail_pending(w, exc)
             return
@@ -545,7 +554,11 @@ class Controller:
     def _enqueue(self, w):
         self.pending.append(w)
         self.by_ticket[w.task.ticket] = w
-        if self.policy and w.task.size < min(self.policy.tail, GIANT) and not w.task.evictions:
+        if (
+            self.policy
+            and (w.task.size < min(self.policy.tail, GIANT) or w.task.cohort[0] == "mm2_screen")
+            and not w.task.evictions
+        ):
             bucket = self.buckets.setdefault(self._bucket(w.task), OrderedDict())
             bucket[w.task.ticket] = w
             if w.task.generation:
@@ -614,7 +627,7 @@ class Controller:
                 t.screen_quote = (a.admit_price, a.admit_upper)
             if self.policy.screen_partition(t):
                 self.policy.last_screen_launch = now
-            if t.size >= self.policy.tail:
+            if t.size >= self.policy.tail and t.cohort[0] != "mm2_screen":
                 self.policy.last_tail = now
         self.active[t.ticket] = a
         if not a.io_budget and len(self._rows()) >= self.policy.width:
@@ -664,14 +677,17 @@ class Controller:
         waiting = heavy_waiter = quote = None
         for w in self.pending:
             t = w.task
-            if (w.io_budget or t.size < heavy_cutoff or clock - w.queued <= 300 or not ready(w)
+            if (w.io_budget or t.size < heavy_cutoff or t.cohort[0] == "mm2_screen" or clock - w.queued <= 300 or not ready(w)
                     or (pinned_ticket is not None and t.size >= heavy_cutoff and t.ticket > pinned_ticket)):
                 continue
             if not p.dynamic_screen(t):
                 # Preserve the conservative pilot's drain opportunity only when draining
                 # unfrozen ordinary work can actually let this aged partition fit.
                 cutoff = GIANT if t.size >= GIANT else p.tail
-                blockers = [r for r in rows if r[0].size >= cutoff or p.quote_stats(r[0]).frozen]
+                blockers = [
+                    r for r in rows
+                    if (r[0].size >= cutoff and r[0].cohort[0] != "mm2_screen") or p.quote_stats(r[0]).frozen
+                ]
                 if p.fits(t, blockers, clock):
                     return w, waiting, heavy_waiter
                 if heavy_waiter is None and p.fits(t, [], clock):
@@ -689,7 +705,10 @@ class Controller:
                 return w, waiting, heavy_waiter
             if p.fits(t, [], clock):
                 if heavy_rows is None:
-                    heavy_rows = [r for r in rows if r[0].size >= heavy_cutoff or p.quote_stats(r[0]).frozen]
+                    heavy_rows = [
+                        r for r in rows
+                        if (r[0].size >= heavy_cutoff and r[0].cohort[0] != "mm2_screen") or p.quote_stats(r[0]).frozen
+                    ]
                 if p.fits(t, heavy_rows, clock):
                     # Ordinary work is what is blocking this aged heavy partition:
                     # allow one capacity-wave of backfills, then drain ordinary work.
@@ -737,7 +756,11 @@ class Controller:
             def ready(w):
                 return w.task.key not in keys and w.task.after <= clock
             def ordinary(w):
-                return not w.io_budget and not w.task.evictions and w.task.size < min(GIANT, p.tail)
+                return (
+                    not w.io_budget
+                    and not w.task.evictions
+                    and (w.task.size < min(GIANT, p.tail) or w.task.cohort[0] == "mm2_screen")
+                )
             def fits(w):
                 return p.fits(w.task, rows, clock, io)
             heavy = next((w for w in self.pending if w.task.heavy), None)
@@ -749,11 +772,11 @@ class Controller:
             if fair and not ready(fair):
                 fair = None  # keep the latch until its duplicate/retry has finished
             heavy_cutoff = min(p.tail, GIANT)
-            giants = [r for r in rows if r[0].size >= GIANT]
+            giants = [r for r in rows if r[0].size >= GIANT and r[0].cohort[0] != "mm2_screen"]
             fair_blockers = (
                 [
                     r for r in rows
-                    if r[0].size >= heavy_cutoff
+                    if (r[0].size >= heavy_cutoff and r[0].cohort[0] != "mm2_screen")
                     or p.quote_stats(r[0]).frozen
                     or r[0].cohort == fair.task.cohort
                 ]
@@ -793,7 +816,7 @@ class Controller:
                 if not pinned:
                     return False
                 t = w.task
-                if t.size >= heavy_cutoff:
+                if t.size >= heavy_cutoff and t.cohort[0] != "mm2_screen":
                     return w is not aged
                 if t.ticket <= fair.task.ticket:
                     return False
@@ -804,7 +827,7 @@ class Controller:
             def heavy_blocks(w):
                 return bool(
                     heavy_waiter and not priority
-                    and (w.task.size >= heavy_cutoff or p.quote_stats(w.task).frozen)
+                    and ((w.task.size >= heavy_cutoff and w.task.cohort[0] != "mm2_screen") or p.quote_stats(w.task).frozen)
                 )
 
             def eligible_ordinary(w):
@@ -901,7 +924,7 @@ class Controller:
             if a.measured and not a.io_budget and exceeded:
                 if t.screen_quote is not None and self.policy.screen_partition(t):
                     froze = self.policy.record_screen_exceedance(t, a.measured, t.screen_quote, now)
-                elif t.size < GIANT or t.screen_quote is not None:
+                elif t.size < GIANT or t.cohort[0] == "mm2_screen" or t.screen_quote is not None:
                     self.policy.freeze(t, now)
                     froze = True
             self.pressure_exit = bool(

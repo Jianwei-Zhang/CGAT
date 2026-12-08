@@ -976,6 +976,7 @@ def run_step2(
             mummer_scope=mummer_scope,
             execution_profile=execution_profile,
             donor_scope=donor_scope,
+            minimap_tool=minimap,
         )
         gaps = [gap for chromosome in chromosome_order for gap in gap_objects(chromosome, "q1", input_records[chromosome])]
         correction_candidates = build_structural_pool(gaps, alignments, members_by_record, repair_mode,

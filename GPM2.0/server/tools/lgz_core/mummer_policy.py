@@ -115,11 +115,15 @@ class Policy:
         room = min(s.own, s.bound - self.reserve, s.host - min(16 * G, 15 * s.limit // 100))
         return room if room >= max(16 * G, s.limit // 8) else 0
 
+    @staticmethod
+    def _mm2_screen(task):
+        return task.cohort[0] == "mm2_screen"
+
     def _task_room(self, task):
-        return self._screen_room() if task.cohort[0] == "screen" else self._probe_room()
+        return self._screen_room() if task.cohort[0] in ("screen", "mm2_screen") else self._probe_room()
 
     def _tail(self, task):
-        return self.tail <= task.size < GIANT
+        return not self._mm2_screen(task) and self.tail <= task.size < GIANT
 
     def _measured_tail(self, task):
         if not self._tail(task) or not self._probe_room():
@@ -219,7 +223,7 @@ class Policy:
                     h = max(h, (L + 2) // 3, (4 if task.size >= GIANT else 8) * b)
                 return h, h
             return p, h
-        if task.size >= GIANT:
+        if task.size >= GIANT and not self._mm2_screen(task):
             pilot = max((L + 2) // 3, (4 if screen else 16) * b,
                         (5 * prior + 3) // 4, task.high)
             return pilot, pilot
@@ -234,7 +238,7 @@ class Policy:
                     p = h
             return p, h
         warm = len(c.rows) >= 32
-        if not warm and task.size < self.tail and verified:
+        if not warm and (task.size < self.tail or self._mm2_screen(task)) and verified:
             # base is already max(512 MiB, 32 * target_bp + 4 * query_bp),
             # not the input file size. Keep the old 8*base upper for blind probes;
             # a frozen cohort keeps a 2x danger upper even before PROBE_ROWS.
@@ -256,7 +260,7 @@ class Policy:
         )
         cold = max(8 * b, L // 5) if not warm or not known else 0
         h = max(p, (115 * max(prior, known) + 99) // 100, cold, task.high)
-        if task.size >= self.tail and not warm:
+        if task.size >= self.tail and not warm and not self._mm2_screen(task):
             p = h = max(h, (L + 2) // 3)
         if c.frozen and downgrade:
             p = h
@@ -359,7 +363,7 @@ class Policy:
         prices = [self.prices(t, downgrade=False) for t, *_ in active]
         for (t, r, peak, _), (p, h) in zip(active, prices):
             c = self.stats(t)
-            if t.size < GIANT and r - p >= max(2 * G, p // 2):
+            if (t.size < GIANT or self._mm2_screen(t)) and r - p >= max(2 * G, p // 2):
                 spikes[t.cohort] = spikes.get(t.cohort, 0) + 1
             # The launch quote survives mid-run repricing, loss of probe room,
             # and peer peaks. Recalibrate mild first surprises while ample room
@@ -369,7 +373,7 @@ class Policy:
                 quote = (p, h)
             if screen_spike(quote, r, peak):
                 self.record_screen_exceedance(t, max(peak, r), quote, now)
-            elif peak > h and t.size < GIANT:
+            elif peak > h and (t.size < GIANT or self._mm2_screen(t)):
                 self.freeze(t, now)
             if peak:
                 c.danger(t.base, peak)
@@ -416,7 +420,7 @@ class Policy:
             self.braked
             or self.alarm
             or self.debt > 0
-            or t.size >= self.tail
+            or (t.size >= self.tail and not self._mm2_screen(t))
             or not self.quote_stats(t).frozen
             or not self._task_room(t)
         ):
@@ -468,16 +472,16 @@ class Policy:
             return 'screen_wave'
         if self.screen_partition(t) and cohort.frozen and any(a.cohort == t.cohort for a in peers):
             return 'frozen_peer'
-        if t.size >= GIANT:
-            giants = [a for a in peers if a.size >= GIANT]
+        if t.size >= GIANT and not self._mm2_screen(t):
+            giants = [a for a in peers if a.size >= GIANT and not self._mm2_screen(a)]
             if not dynamic or not all(self.dynamic_screen(a) for a in giants):
                 if len(giants) >= 2 or (len(cohort.rows) < 3 and any(a.cohort[2] == t.cohort[2] for a in giants)):
                     return 'giant_pilot'
         elif not dynamic and not self._measured_tail(t):
             if not warm:
-                cold = [a for a in peers if a.size < GIANT and len(self.quote_stats(a).rows) < 32
+                cold = [a for a in peers if (a.size < GIANT or self._mm2_screen(a)) and len(self.quote_stats(a).rows) < 32
                         and not self._measured_tail(a)]
-                if t.size < self.tail and not cohort.frozen and self._task_room(t):
+                if (t.size < self.tail or self._mm2_screen(t)) and not cohort.frozen and self._task_room(t):
                     probe = len(cohort.rows) < PROBE_ROWS
                     if probe and sum(len(self.quote_stats(a).rows) < PROBE_ROWS for a in cold) >= PROBE_WIDTH:
                         return 'probe_width'
@@ -520,17 +524,18 @@ class Policy:
         return None
 
     def candidate_charges(self, t, rows, io):
-        blind = (t.size < min(self.tail, GIANT) and self._task_room(t)
+        blind = ((t.size < min(self.tail, GIANT) or self._mm2_screen(t)) and self._task_room(t)
                  and not self.quote_stats(t).frozen and len(self.quote_stats(t).rows) < PROBE_ROWS)
         return self.charges(io, [*rows, (t, 0, 0, 0)], full_wave=blind)
 
     def charge_row(self, a, peak, private, full_wave, *, hard=False):
         p, h = self.prices(a)
         # Do not discount active blind probes if verified room shrinks mid-wave.
-        blind = (self.sample.limit >= MIN_PROBE_LIMIT and a.size < min(GIANT, self.tail)
+        small_or_mm2 = a.size < min(GIANT, self.tail) or self._mm2_screen(a)
+        blind = (self.sample.limit >= MIN_PROBE_LIMIT and small_or_mm2
                  and len(self.quote_stats(a).rows) < PROBE_ROWS)
         quantile = not isinstance(self.sample, AdmissionSample) or isinstance(self.sample, JobProcSample)
-        use_p = quantile and not (full_wave or blind) and a.size < min(self.tail, GIANT)
+        use_p = quantile and not (full_wave or blind) and small_or_mm2
         price = max(p if use_p else h, peak, a.high)
         # Measured screens can grow together between two meter samples. Reserve
         # every upper, including the launch quote if later observations get cheaper.
@@ -538,7 +543,7 @@ class Policy:
             price = max(price, h, a.launch_upper, a.screen_quote[1] if a.screen_quote else 0)
         if a.heavy:
             price = max(price, h, (5 * a.high + 3) // 4)
-        return price, max(0, price-private), max(0, h-price) if a.size < GIANT else 0
+        return price, max(0, price-private), max(0, h-price) if (a.size < GIANT or self._mm2_screen(a)) else 0
 
     def components(self, io, rows, full_wave, *, hard=False):
         margin = min(16 * G, self.sample.limit // 12) if isinstance(self.sample, JobProcSample) else 0
@@ -574,7 +579,7 @@ class Policy:
         hard_wave = snap.components(io, rows, False, hard=True)
         def cost(t):
             cohort = snap.quote_stats(t)
-            blind = bool(t.size < min(snap.tail, GIANT) and snap._task_room(t) and
+            blind = bool((t.size < min(snap.tail, GIANT) or snap._mm2_screen(t)) and snap._task_room(t) and
                          not cohort.frozen and len(cohort.rows) < PROBE_ROWS)
             hard = hard_active or t.cohort[0] in ("screen", "resolver")
             total, residual, spikes = hard_wave if hard else waves[blind]

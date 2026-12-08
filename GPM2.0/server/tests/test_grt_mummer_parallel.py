@@ -1507,6 +1507,298 @@ while not Path({str(self.root)!r}, 'started-' + other).exists():
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
 
+    def test_paf_to_mummer_coords_strands_filtering_sorting_and_empty(self):
+        target = self.root / "mini-target.fa"
+        query = self.root / "mini-query.fa"
+        paf = self.root / "screen.paf"
+        coords = self.root / "screen.coords"
+        target.write_text(">donor-2\n" + "A" * 50_000 + "\n>donor-1\n" + "A" * 40_000 + "\n")
+        query.write_text(">screen_0001_10001_50000\n" + "C" * 40_000 + "\n")
+        # Unsorted PAF rows: reverse strand, forward strand, sub-threshold hit, invalid strand, zero-length span.
+        paf.write_text(
+            "\n".join(
+                [
+                    "screen_0001_10001_50000\t40000\t5000\t20000\t-\tdonor-1\t40000\t1000\t16000\t14850\t15000\t60\ttp:A:P",
+                    "screen_0001_10001_50000\t40000\t0\t9999\t+\tdonor-1\t40000\t0\t9999\t9999\t9999\t60",
+                    "screen_0001_10001_50000\t40000\t1000\t13000\t+\tdonor-2\t50000\t2000\t14000\t11940\t12000\t60",
+                    "screen_0001_10001_50000\t40000\t1000\t13000\t*\tdonor-2\t50000\t2000\t14000\t11940\t12000\t60",
+                    "screen_0001_10001_50000\t40000\t5000\t5000\t+\tdonor-2\t50000\t2000\t14000\t12000\t12000\t60",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        written = engine.paf_to_mummer_coords(
+            paf,
+            coords,
+            target,
+            query,
+            min_alignment=10_000,
+            record_order={"donor-2": 0, "donor-1": 1},
+        )
+        self.assertEqual(written, 2)
+        windows = {"screen_0001_10001_50000": {"start": 10_001, "end": 50_000}}
+        members = {
+            "donor-1": {"member_id": "m1", "dataset_name": "support", "contig_name": "donor-1"},
+            "donor-2": {"member_id": "m2", "dataset_name": "support", "contig_name": "donor-2"},
+        }
+        lengths = {"donor-1": 40_000, "donor-2": 50_000}
+        rows = engine.parse_mummer_window_coords(
+            coords, "step1", "Chr01", 100_000, members, lengths, windows
+        )
+        # record_order places donor-2 before donor-1 deterministically.
+        self.assertEqual([r["ref_record"] for r in rows], ["donor-2", "donor-1"])
+        # Forward strand (+): 0-based [2000, 14000) -> 1-based [2001, 14000]; query window offset +10000 -> [11001, 23000].
+        fwd = rows[0]
+        self.assertEqual(fwd["orientation"], "+")
+        self.assertEqual((fwd["ref_start"], fwd["ref_end"]), (2001, 14000))
+        self.assertEqual((fwd["query_start"], fwd["query_end"]), (11001, 23000))
+        self.assertAlmostEqual(fwd["identity"], 0.995, places=4)
+        # Reverse strand (-): query coordinates reversed so decode_mummer_line computes orientation == "-".
+        rev = rows[1]
+        self.assertEqual(rev["orientation"], "-")
+        self.assertEqual((rev["ref_start"], rev["ref_end"]), (1001, 16000))
+        self.assertEqual((rev["query_start"], rev["query_end"]), (30000, 15001))
+        self.assertEqual((rev["query_min"], rev["query_max"]), (15001, 30000))
+        self.assertAlmostEqual(rev["identity"], 0.99, places=4)
+        # Zero-hit PAF -> empty coords file (matching header_only_delta behavior).
+        empty_paf = self.root / "empty.paf"
+        empty_coords = self.root / "empty.coords"
+        empty_paf.write_text(
+            "screen_0001_10001_50000\t40000\t0\t5000\t+\tdonor-1\t40000\t0\t5000\t5000\t5000\t60\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(engine.paf_to_mummer_coords(empty_paf, empty_coords, target, query), 0)
+        self.assertEqual(empty_coords.read_bytes(), b"")
+        self.assertEqual(
+            engine.parse_mummer_window_coords(
+                empty_coords, "step1", "Chr01", 100_000, members, lengths, windows
+            ),
+            [],
+        )
+
+    def test_screen_aligner_for_partition_policy_and_env_validation(self):
+        mm2 = {"resolved": "/usr/bin/minimap2", "sha256": "0" * 64, "version": "2.28"}
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GPM_LGZ_SCREEN_ALIGNER", None)
+            os.environ.pop("GPM_LGZ_MM2_SCREEN_MIN_BP", None)
+            self.assertEqual(engine.MUMMER_FAST_SCREEN_MIN_BP, 8_000_000)
+            self.assertEqual(engine.screen_aligner_for_partition(7_999_999, mm2), "nucmer")
+            self.assertEqual(engine.screen_aligner_for_partition(8_000_000, mm2), "minimap2")
+            self.assertEqual(engine.screen_aligner_for_partition(20_000_000, None), "nucmer")
+        with patch.dict(os.environ, {"GPM_LGZ_SCREEN_ALIGNER": "auto", "GPM_LGZ_MM2_SCREEN_MIN_BP": "1000000"}):
+            self.assertEqual(engine.screen_aligner_for_partition(999_999, mm2), "nucmer")
+            self.assertEqual(engine.screen_aligner_for_partition(1_000_000, mm2), "minimap2")
+            self.assertEqual(engine.screen_aligner_for_partition(1_000_000, None), "nucmer")
+        with patch.dict(os.environ, {"GPM_LGZ_SCREEN_ALIGNER": "minimap2"}):
+            self.assertEqual(engine.screen_aligner_for_partition(100, mm2), "minimap2")
+            self.assertEqual(engine.screen_aligner_for_partition(100, None), "nucmer")
+        with patch.dict(os.environ, {"GPM_LGZ_SCREEN_ALIGNER": "nucmer"}):
+            self.assertEqual(engine.screen_aligner_for_partition(200_000_000, mm2), "nucmer")
+        with patch.dict(os.environ, {"GPM_LGZ_SCREEN_ALIGNER": "invalid_aligner"}):
+            with self.assertRaisesRegex(SystemExit, "GPM_LGZ_SCREEN_ALIGNER"):
+                engine.screen_aligner_for_partition(10_000_000, mm2)
+        for bad in ("-1", "abc"):
+            with patch.dict(os.environ, {"GPM_LGZ_MM2_SCREEN_MIN_BP": bad}):
+                with self.assertRaisesRegex(SystemExit, "GPM_LGZ_MM2_SCREEN_MIN_BP"):
+                    engine.screen_aligner_for_partition(10_000_000, mm2)
+
+    def test_minimap2_screen_v2_end_to_end_cache_logs_contract_and_escalation(self):
+        from server.tools.lgz_core.contract.validator import validate_mummer_projection
+
+        mm2_log = self.root / "mm2-calls.jsonl"
+        mock_mm2 = self.executable(
+            "mock-minimap2",
+            f"""import json, sys
+from pathlib import Path
+argv = sys.argv[1:]
+target, query = Path(argv[-2]), Path(argv[-1])
+def read_fa(p):
+    recs = []
+    name, chunks = None, []
+    for line in p.read_text().splitlines():
+        if line.startswith(">"):
+            if name is not None:
+                recs.append((name, len("".join(chunks))))
+            name, chunks = line[1:].split()[0], []
+        else:
+            chunks.append(line.strip())
+    if name is not None:
+        recs.append((name, len("".join(chunks))))
+    return recs
+t_recs = read_fa(target)
+q_recs = read_fa(query)
+with Path({str(mm2_log)!r}).open("a") as fh:
+    fh.write(json.dumps({{"argv": argv[:-2], "targets": [n for n, _ in t_recs]}}) + "\\n")
+print("mock minimap2 stderr banner", file=sys.stderr)
+qname, qlen = q_recs[0]
+for tname, tlen in t_recs:
+    if tname == "donor-1":
+        continue  # zero-hit partition
+    elif tname == "donor-2":
+        # One sub-threshold hit (filtered out) + one forward hit reaching window edge.
+        print(f"{{qname}}\\t{{qlen}}\\t0\\t5000\\t+\\t{{tname}}\\t{{tlen}}\\t0\\t5000\\t5000\\t5000\\t60")
+        print(f"{{qname}}\\t{{qlen}}\\t0\\t12000\\t+\\t{{tname}}\\t{{tlen}}\\t1000\\t13000\\t11940\\t12000\\t60")
+    else:
+        # Reverse-strand hit on donor-3.
+        print(f"{{qname}}\\t{{qlen}}\\t15000\\t27000\\t-\\t{{tname}}\\t{{tlen}}\\t2000\\t14000\\t11880\\t12000\\t60")
+""",
+        )
+        minimap_tool = self.identity(mock_mm2)
+        member_rows = [dict(row, fasta_record_name=name) for name, row in self.members.items()]
+        query = "C" * 30_000 + "N" * 100 + "C" * 1_100_000
+
+        # 1) Backward compatibility: small partitions (< 8 Mb) in default auto mode stay on nucmer v1
+        #    with byte-identical wrapper fingerprint whether minimap_tool is passed or omitted.
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GPM_LGZ_SCREEN_ALIGNER", None)
+            os.environ.pop("GPM_LGZ_MM2_SCREEN_MIN_BP", None)
+            dest_v1_a = self.server / "v1-no-mm2"
+            dest_v1_b = self.server / "v1-with-mm2"
+            dest_v1_a.mkdir()
+            dest_v1_b.mkdir()
+            _, _, tasks_a = engine.collect_mummer(
+                self.server, dest_v1_a, "v1-no-mm2", "step1", "qsrc",
+                ["Chr01"], {"Chr01": query}, [], self.donor_set, member_rows,
+                self.tools, 2, target_kind="correction", mummer_scope="gap-screen",
+                execution_profile="optimized",
+            )
+            _, _, tasks_b = engine.collect_mummer(
+                self.server, dest_v1_b, "v1-with-mm2", "step1", "qsrc",
+                ["Chr01"], {"Chr01": query}, [], self.donor_set, member_rows,
+                self.tools, 2, target_kind="correction", mummer_scope="gap-screen",
+                execution_profile="optimized", minimap_tool=minimap_tool,
+            )
+            self.assertEqual(tasks_a[0]["cache_key"], tasks_b[0]["cache_key"])
+            self.assertFalse(mm2_log.exists())
+            v1_wrapper_key = tasks_a[0]["cache_key"]
+            v1_raw_keys = {p.name for p in (self.server / "grt/cache/step12/raw_mummer_screen/v1").iterdir()}
+
+        # 2) Forced minimap2 screen v2 via GPM_LGZ_SCREEN_ALIGNER=minimap2.
+        with patch.dict(os.environ, {"GPM_LGZ_SCREEN_ALIGNER": "minimap2"}):
+            dest_opt = self.server / "mm2-opt"
+            dest_opt.mkdir()
+            rows_opt, ids_opt, tasks_opt = engine.collect_mummer(
+                self.server, dest_opt, "mm2-opt", "step1", "qsrc",
+                ["Chr01"], {"Chr01": query}, [], self.donor_set, member_rows,
+                self.tools, 2, target_kind="correction", mummer_scope="gap-screen",
+                execution_profile="optimized", minimap_tool=minimap_tool,
+            )
+            mm2_calls = [json.loads(line) for line in mm2_log.read_text().splitlines()]
+            self.assertEqual(len(mm2_calls), 3)
+            for call in mm2_calls:
+                self.assertEqual(
+                    call["argv"],
+                    ["-x", "asm5", "-U", "20,100", "-f", "0.005", "--secondary=yes", "-N", "20", "-p", "0.5", "-t", "1"],
+                )
+            # Wrapper fingerprint is distinct from nucmer v1 and carries screen_aligner_v2 metadata.
+            mm2_wrapper_key = tasks_opt[0]["cache_key"]
+            self.assertNotEqual(mm2_wrapper_key, v1_wrapper_key)
+            wrapper = next((dest_opt / "mummer/by_chr").iterdir())
+            wrapper_cp = json.loads((wrapper / "cache.json").read_text())
+            self.assertEqual(wrapper_cp["fingerprint_payload"]["screen_aligner_v2"]["aligner"], "minimap2")
+            self.assertEqual(wrapper_cp["fingerprint_payload"]["screen_aligner_v2"]["min_bp"], 0)
+            # Raw screen keys are disjoint from nucmer v1 and record screen_version=2.
+            all_raw_keys = {p.name for p in (self.server / "grt/cache/step12/raw_mummer_screen/v1").iterdir()}
+            mm2_raw_keys = all_raw_keys - v1_raw_keys
+            self.assertEqual(len(mm2_raw_keys), 3)
+            for key in mm2_raw_keys:
+                raw_dir = self.server / "grt/cache/step12/raw_mummer_screen/v1" / key
+                raw_cp = json.loads((raw_dir / "cache.json").read_text())
+                self.assertEqual(raw_cp["fingerprint_payload"]["screen_version"], 2)
+                self.assertEqual(raw_cp["fingerprint_payload"]["screen_aligner"], "minimap2")
+                self.assertIn("skipped: screen_aligner=minimap2_v2", (raw_dir / "nucmer.command.txt").read_text())
+                self.assertIn("minimap2:", (raw_dir / "nucmer.command.txt").read_text())
+                self.assertIn("mock minimap2 stderr banner", (raw_dir / "nucmer.stderr.log").read_text())
+                self.assertIn("minimap2_screen_v2: paf_rows=", (raw_dir / "nucmer.stdout.log").read_text())
+                self.assertIn("skipped: screen_aligner=minimap2_v2", (raw_dir / "delta_filter.command.txt").read_text())
+                self.assertIn("skipped: screen_aligner=minimap2_v2", (raw_dir / "show_coords.command.txt").read_text())
+            # Parsed rows: donor-1 has 0 rows, donor-2 has 1 '+' row, donor-3 has 1 '-' row.
+            self.assertEqual([(r["ref_record"], r["orientation"]) for r in rows_opt], [("donor-2", "+"), ("donor-3", "-")])
+            manifest = json.loads((wrapper / "screen_windows.json").read_text())
+            self.assertEqual([p["alignment_count"] for p in manifest["partitions"]], [0, 1, 1])
+            stats = engine.read_tsv(wrapper / "screen_partitions.tsv")
+            self.assertEqual(len(stats), 3)
+            self.assertEqual([int(s["coords_bytes"]) == 0 for s in stats], [True, False, False])
+            # Contract validate_mummer_projection passes on the generated evidence!
+            def validate_art(relpath, expected_sha, _label):
+                p = self.server / relpath
+                self.assertEqual(engine.sha256_file(p), expected_sha)
+                return p
+            for r in rows_opt:
+                ident, proj = engine.mummer_evidence(ids_opt["Chr01"], {"left_line": r["line_number"]})
+                ev_row = {
+                    "evidence_id": f"ev-{r['ref_record']}",
+                    "stage": "step1",
+                    "target_chr": "Chr01",
+                    "q_source_sha256": "qsrc",
+                    "raw_artifact_relpath": ident["coords_relpath"],
+                    "raw_artifact_sha256": ident["coords_sha256"],
+                    "query_artifact_relpath": ident["query_relpath"],
+                    "query_sha256": ident["query_sha256"],
+                }
+                validate_mummer_projection(self.server, ev_row, proj, {}, validate_art)
+
+            # Second run (wrapper cache hit) + baseline run after clearing wrapper (raw cache hit): 0 new minimap2 calls!
+            dest_hit = self.server / "mm2-hit"
+            dest_hit.mkdir()
+            rows_hit, _, _ = engine.collect_mummer(
+                self.server, dest_hit, "mm2-hit", "step1", "qsrc",
+                ["Chr01"], {"Chr01": query}, [], self.donor_set, member_rows,
+                self.tools, 2, target_kind="correction", mummer_scope="gap-screen",
+                execution_profile="optimized", minimap_tool=minimap_tool,
+            )
+            self.assertEqual(rows_hit, rows_opt)
+            shutil.rmtree(self.server / "grt/cache/step12/step1/mummer")
+            dest_base = self.server / "mm2-base"
+            dest_base.mkdir()
+            rows_base, _, _ = engine.collect_mummer(
+                self.server, dest_base, "mm2-base", "step1", "qsrc",
+                ["Chr01"], {"Chr01": query}, [], self.donor_set, member_rows,
+                self.tools, 2, target_kind="correction", mummer_scope="gap-screen",
+                execution_profile="baseline", minimap_tool=minimap_tool,
+            )
+            self.assertEqual(rows_base, rows_opt)
+            self.assertEqual(len(mm2_log.read_text().splitlines()), 3)
+
+            # 3) Fence escalation on partition 2 stays on nucmer full while trigger_key references mm2 screen v2!
+            nucmer_before = sum(r[1] == "start" for r in self.calls())
+            def escalate_part2(_chrom, rows):
+                row2 = next(
+                    (r for r in rows if r["partition"] == 2 and r["raw_query_kind"] == "gap_windows"),
+                    None,
+                )
+                return {2: [{"provisional_lines": [row2["line_number"]]}]} if row2 is not None else {}
+            dest_esc = self.server / "mm2-escalate"
+            dest_esc.mkdir()
+            rows_esc, ids_esc, tasks_esc = engine.collect_mummer(
+                self.server, dest_esc, "mm2-escalate", "step1", "qsrc",
+                ["Chr01"], {"Chr01": query}, [], self.donor_set, member_rows,
+                self.tools, 2, target_kind="correction", mummer_scope="gap-screen",
+                execution_profile="optimized", resolve_fences=escalate_part2,
+                resolution_context="mm2-esc", minimap_tool=minimap_tool,
+            )
+            self.assertEqual(tasks_esc[0]["escalated_partitions"], [2])
+            self.assertEqual(sum(r[1] == "start" for r in self.calls()), nucmer_before + 1)
+            self.assertEqual(len(mm2_log.read_text().splitlines()), 3)
+            esc_wrapper = next((dest_esc / "mummer/by_chr").iterdir())
+            esc_manifest = json.loads((esc_wrapper / "screen_windows.json").read_text())
+            self.assertEqual([p["kind"] for p in esc_manifest["partitions"]], ["gap_windows", "full", "gap_windows"])
+            self.assertIn(esc_manifest["partitions"][1]["trigger_key"], mm2_raw_keys)
+            for r in rows_esc:
+                ident, proj = engine.mummer_evidence(ids_esc["Chr01"], {"left_line": r["line_number"]})
+                ev_row = {
+                    "evidence_id": f"ev-esc-{r['ref_record']}",
+                    "stage": "step1",
+                    "target_chr": "Chr01",
+                    "q_source_sha256": "qsrc",
+                    "raw_artifact_relpath": ident["coords_relpath"],
+                    "raw_artifact_sha256": ident["coords_sha256"],
+                    "query_artifact_relpath": ident["query_relpath"],
+                    "query_sha256": ident["query_sha256"],
+                }
+                validate_mummer_projection(self.server, ev_row, proj, {}, validate_art)
+
 
 if __name__ == "__main__":
     unittest.main()

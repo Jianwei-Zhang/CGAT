@@ -876,6 +876,7 @@ def run_step1(
             mummer_scope=mummer_scope,
             execution_profile=execution_profile,
             donor_scope=donor_scope,
+            minimap_tool=minimap,
         )
         candidates, rejections = build_step1_candidates(gaps, alignments, members_by_record, donor_records,
                                                         use_index=execution_profile == "optimized")

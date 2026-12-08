@@ -42,6 +42,136 @@ MUMMER_LOG_NAMES = [
     for suffix in ("command.txt", "stdout.log", "stderr.log")
 ]
 
+MUMMER_FAST_SCREEN_MIN_BP = 8_000_000
+
+
+def _mm2_screen_min_bp() -> int:
+    raw = os.environ.get("GPM_LGZ_MM2_SCREEN_MIN_BP", "")
+    if raw == "":
+        return MUMMER_FAST_SCREEN_MIN_BP
+    try:
+        value = int(raw)
+    except ValueError:
+        fail("GPM_LGZ_MM2_SCREEN_MIN_BP must be a non-negative integer")
+    if value < 0:
+        fail("GPM_LGZ_MM2_SCREEN_MIN_BP must be a non-negative integer")
+    return value
+
+
+def screen_aligner_for_partition(partition_bp: int, minimap_tool: dict[str, str] | None) -> str:
+    mode = os.environ.get("GPM_LGZ_SCREEN_ALIGNER", "")
+    if mode not in ("", "auto", "minimap2", "nucmer"):
+        fail("GPM_LGZ_SCREEN_ALIGNER must be 'auto', 'minimap2', or 'nucmer'")
+    min_bp = _mm2_screen_min_bp()
+    if mode == "nucmer" or minimap_tool is None:
+        return "nucmer"
+    if mode == "minimap2" or partition_bp >= min_bp:
+        return "minimap2"
+    return "nucmer"
+
+
+def mm2_screen_base(target_bp: int, query_bp: int) -> int:
+    return max(512 << 20, 8 * target_bp + 2 * query_bp)
+
+
+def minimap2_screen_parameters() -> dict[str, object]:
+    return {
+        "minimap2": {
+            "preset": "asm5",
+            "occ_bounds": "20,100",
+            "repeat_fraction": "0.005",
+            "secondary": True,
+            "max_secondary": 20,
+            "sec_to_pri_ratio": 0.5,
+            "threads": 1,
+            "min_alignment": MUMMER_MIN_ALIGNMENT,
+        }
+    }
+
+
+def raw_minimap2_screen_recipe(
+    query_sha256: str,
+    target_sha256: str,
+    minimap_tool: dict[str, str],
+) -> dict[str, object]:
+    return {
+        "raw_alignment_version": 1,
+        "screen_version": 2,
+        "screen_aligner": "minimap2",
+        "query_sha256": query_sha256,
+        "target_sha256": target_sha256,
+        "tools": {"minimap2": command_identity(minimap_tool)},
+        "parameters": minimap2_screen_parameters(),
+    }
+
+
+def paf_to_mummer_coords(
+    paf_path: Path,
+    coords_path: Path,
+    target_path: Path,
+    query_path: Path,
+    *,
+    min_alignment: int = MUMMER_MIN_ALIGNMENT,
+    record_order: dict[str, int] | None = None,
+) -> int:
+    """Convert standard PAF rows to deterministic ``show-coords -r -l`` format."""
+    rows: list[tuple[tuple, str]] = []
+    with paf_path.open(encoding="utf-8") as handle:
+        for line_number, raw in enumerate(handle, start=1):
+            line = raw.rstrip("\r\n")
+            if not line:
+                continue
+            fields = line.split("\t")
+            if len(fields) < 12:
+                fail(f"invalid minimap2 screen PAF at {paf_path}:{line_number}")
+            qname = fields[0]
+            strand = fields[4]
+            tname = fields[5]
+            try:
+                qlen, qstart0, qend0 = map(int, fields[1:4])
+                tlen, tstart0, tend0 = map(int, fields[6:9])
+                nmatch, blen, _mapq = map(int, fields[9:12])
+            except ValueError:
+                fail(f"non-integer minimap2 screen PAF field at {paf_path}:{line_number}")
+            if blen < min_alignment or tend0 <= tstart0 or qend0 <= qstart0 or strand not in ("+", "-"):
+                continue
+            s1 = tstart0 + 1
+            e1 = tend0
+            l1 = tend0 - tstart0
+            if strand == "+":
+                s2 = qstart0 + 1
+                e2 = qend0
+            else:
+                s2 = qend0
+                e2 = qstart0 + 1
+            l2 = qend0 - qstart0
+            idy = min(100.0, max(0.0, 100.0 * nmatch / max(1, blen)))
+            lr = tlen
+            lq = qlen
+            order = record_order.get(tname, 0) if record_order else 0
+            sort_key = (order, tname, s1, e1, qname, min(s2, e2), max(s2, e2), strand)
+            formatted = (
+                f"{s1:8d} {e1:8d}  | {s2:8d} {e2:8d}  | {l1:8d} {l2:8d}  | "
+                f"{idy:7.2f}  | {lr:8d} {lq:8d}  | {tname}\t{qname}\n"
+            )
+            rows.append((sort_key, formatted))
+    if not rows:
+        coords_path.write_text("", encoding="utf-8", newline="")
+        return 0
+    rows.sort(key=lambda item: item[0])
+    target_header = os.path.abspath(os.fspath(target_path))
+    query_header = os.path.abspath(os.fspath(query_path))
+    with coords_path.open("w", encoding="utf-8", newline="") as out:
+        out.write(f"{target_header} {query_header}\n")
+        out.write("NUCMER\n\n")
+        out.write(
+            "    [S1]     [E1]  |     [S2]     [E2]  |  [LEN 1]  [LEN 2]  |  [% IDY]  |  [LEN R]  [LEN Q]  | [TAGS]\n"
+        )
+        out.write("=" * 104 + "\n")
+        for _key, formatted in rows:
+            out.write(formatted)
+    return len(rows)
+
 
 def _rmtree_best_effort(path: Path, retries: int = 3, delay: float = 0.05) -> None:
     """Clean a private scratch directory without letting transient NFS/Lustre ENOTEMPTY abort published work."""
@@ -184,22 +314,37 @@ class MummerExecution:
             return self.pool.submit(self.recovery.run, 'partition', fn, *args)
         return self.pool.submit(fn, *args)
 
-    def submit_part(self, index, query_bp, fn, *args, kind=None, query_digest=None, tools=None):
+    def submit_part(self, index, query_bp, fn, *args, kind=None, query_digest=None, tools=None, minimap_tool=None):
         if self.gate is None:
             return self.submit(fn, *args)
         size = self.gate.sizes[index - 1]
+        screen = kind == "screen"
+        aligner = screen_aligner_for_partition(size, minimap_tool) if screen else "nucmer"
+        mm2_screen = screen and aligner == "minimap2"
+        admit_size = min(size, mummer_controller.GIANT - 1) if mm2_screen else size
+        admit_base = mm2_screen_base(size, query_bp) if mm2_screen else None
         if isinstance(self.gate, mummer_controller.Controller):
-            recipe = {"tools": {n: command_identity(v) for n,v in tools.items()},
-                      "parameters": lgz_mummer_parameters(1)}
-            screen = kind == "screen"
+            if mm2_screen:
+                recipe = {"tools": {"minimap2": command_identity(minimap_tool)},
+                          "parameters": minimap2_screen_parameters()}
+                cohort_kind = "mm2_screen"
+            else:
+                recipe = {"tools": {n: command_identity(v) for n, v in tools.items()},
+                          "parameters": lgz_mummer_parameters(1)}
+                cohort_kind = kind
             _, key, directory, _ = raw_mummer_cache_identity(
-                args[0], [], query_digest, tools, self.inputs[index], screen=screen)
+                args[0], [], query_digest, tools, self.inputs[index],
+                screen=screen, screen_aligner=aligner, minimap_tool=minimap_tool)
             probe = ()
             if self.gate.mode == 'adaptive':
                 paths = tuple(location / "result.coords" for location in raw_locations(directory, self, screen))
-                probe = (kind, key, paths)
-            return self.gate.submit_task(size, query_bp, fn, args, key,
-                                         (kind, json_hash(recipe), query_digest, size.bit_length()), probe=probe)
+                probe = (cohort_kind, key, paths)
+            return self.gate.submit_task(admit_size, query_bp, fn, args, key,
+                                         (cohort_kind, json_hash(recipe), query_digest, size.bit_length()),
+                                         probe=probe, base=admit_base)
+        if mm2_screen:
+            return self.gate.submit(admit_size, query_bp, fn, args, query_scope=query_digest,
+                                    work_class="mm2_screen", base=admit_base)
         return self.gate.submit(size, query_bp, fn, args, query_scope=query_digest)
 
     def validation(self, target_bp, query_bp, identity, fn, args):
@@ -595,6 +740,7 @@ class MemoryGate:
         self.pressure = self.braked = False
         self.class_scale = {}
         self.resolver_scale = {}  # minimap2 high-water ratios, never nucmer pilot votes
+        self.mm2_scale = {}  # minimap2 screen high-water ratios, never nucmer pilot votes
         self.tail_completions = {}
         self.query_pilots = {}
         self.tail_admitted_at = None
@@ -689,6 +835,12 @@ class MemoryGate:
 
     def _estimate(self, charge):
         band = charge.size.bit_length()
+        if charge.work_class == "mm2_screen":
+            factor = max(self.mm2_scale.get(band, 1024), 1024)
+            if not self.calibrated:
+                factor = max(factor, self.wave_scale)
+            return max(charge.admitted_reserve, charge.peak,
+                       (charge.base * factor + 1023) // 1024)
         if charge.work_class == "resolver":
             # Resolver completions may raise their own floor, never retire a blind nucmer pilot.
             factor = max(self.surge_factor * 1024, self.wave_scale, self.resolver_scale.get(band, 1024))
@@ -709,6 +861,8 @@ class MemoryGate:
         # An unseen rare long target can grow long after cheap workers finish.
         # Price only actual candidates, not an idle blanket reserve. Once
         # admitted, siblings finishing cheaply cannot refund its pilot credit.
+        if charge.work_class == "mm2_screen":
+            return 0
         if (self.job_limit and charge.size >= self.tail and
                 (charge.work_class == "resolver" or
                  self.tail_completions.get(charge.size.bit_length(), 0) < self.TAIL_PILOT_COMPLETIONS)):
@@ -718,6 +872,9 @@ class MemoryGate:
     def _learn(self, size, base, peak, work_class):
         band = size.bit_length()
         factor = (1024 * peak + base - 1) // base
+        if work_class == "mm2_screen":
+            self.mm2_scale[band] = max(self.mm2_scale.get(band, 1024), factor)
+            return
         if work_class == "resolver":
             self.resolver_scale[band] = max(self.resolver_scale.get(band, 1024), factor)
             return
@@ -729,8 +886,10 @@ class MemoryGate:
             with self.lock:
                 worker = _legacy_worker.get()
                 work_class = worker.work_class if worker is not None else "nucmer"
-                self._learn(size, self.base(size, query), peak, work_class)
-                if work_class == "resolver":
+                learn_size = worker.size if worker is not None else size
+                learn_base = worker.base if worker is not None else self.base(size, query)
+                self._learn(learn_size, learn_base, peak, work_class)
+                if work_class in {"resolver", "mm2_screen"}:
                     return
                 if size >= self.tail:
                     band = size.bit_length()
@@ -788,15 +947,15 @@ class MemoryGate:
                     self._set_sample(sample)
                     self._apply_native(readings, self.live_checked_at)
 
-    def submit(self, size, query, fn, args, *, query_scope=None, work_class="nucmer"):
-        if work_class not in {"nucmer", "resolver"}:
+    def submit(self, size, query, fn, args, *, query_scope=None, work_class="nucmer", base=None):
+        if work_class not in {"nucmer", "resolver", "mm2_screen"}:
             raise ValueError(f"unknown native work class: {work_class}")
         self._refresh_live()
         future = Future()
         with self.lock:
             if self.failure is None:
-                charge = WorkerCharge(size, self.base(size, query), query_scope=query_scope or query,
-                                      work_class=work_class)
+                charge = WorkerCharge(size, self.base(size, query) if base is None else base,
+                                      query_scope=query_scope or query, work_class=work_class)
                 self.pending.append((charge, future, fn, args))
                 self.dispatch()
             else:
@@ -842,7 +1001,7 @@ class MemoryGate:
         width = self._wave_width(now)
         reserved = sum(self._estimate(c) for c in self.running.values())
         residual = sum(max(0, self._estimate(c) - c.rss) for c in self.running.values())
-        tail_count = sum(c.size >= self.tail for c in self.running.values())
+        tail_count = sum(c.work_class != "mm2_screen" and c.size >= self.tail for c in self.running.values())
         bound = self.sample.bound
         if self.running and self.sample.own is None and self.own_history and bound is not None:
             bound = min(bound, -self.own_history[-1][1])
@@ -874,7 +1033,7 @@ class MemoryGate:
                 # Above two tails, require measured peers in this band AND a
                 # fresh warmup sample since the last tail admission. No saved
                 # permits accumulate while the tail queue is empty or braked.
-                if charge.size >= self.tail and tail_count >= 2:
+                if charge.work_class != "mm2_screen" and charge.size >= self.tail and tail_count >= 2:
                     if (self.tail_completions.get(charge.size.bit_length(), 0) < self.TAIL_PILOT_COMPLETIONS or
                             self.live_checked_at < self.tail_admitted_at + self.WARMUP_SECONDS):
                         continue
@@ -916,7 +1075,7 @@ class MemoryGate:
             self.started_at[future] = now
             reserved += est
             residual += est
-            if charge.size >= self.tail:
+            if charge.work_class != "mm2_screen" and charge.size >= self.tail:
                 tail_count += 1
                 self.tail_admitted_at = now
                 if tail_count > 2:
@@ -1138,11 +1297,16 @@ def raw_mummer_cache_identity(
     query_sha256: str,
     tools: dict[str, dict[str, str]],
     prepared_input: PreparedMummerInput | None = None,
-    *, screen=False,
+    *, screen=False, screen_aligner: str = "nucmer", minimap_tool: dict[str, str] | None = None,
 ) -> tuple[dict[str, object], str, Path, list[str]]:
     """Numerical identity; a screen version never aliases a full-query key."""
     target_sha256 = prepared_input.sha256 if prepared_input is not None else wrapped_fasta_sha256(partition)
-    payload = raw_recipe(query_sha256, target_sha256, tools, screen=screen)
+    if screen and screen_aligner == "minimap2":
+        if minimap_tool is None:
+            fail("minimap2 screen aligner requires minimap_tool identity")
+        payload = raw_minimap2_screen_recipe(query_sha256, target_sha256, minimap_tool)
+    else:
+        payload = raw_recipe(query_sha256, target_sha256, tools, screen=screen)
     namespace = "raw_mummer_screen" if screen else "raw_mummer"
     fingerprint = json_hash(payload)
     cache_dir = workspace_join(server_dir, f"grt/cache/step12/{namespace}/v1", fingerprint)
@@ -1369,12 +1533,18 @@ def cached_mummer_screen_partition(
     prepared_input: PreparedMummerInput | None = None,
     execution: MummerExecution | None = None,
     *, count_for_chromosome_length=None,
+    minimap_tool: dict[str, str] | None = None,
 ) -> tuple[Path, bool, float, list[dict[str, object]] | int, bool]:
     """Publish or reuse the immutable window-domain numerical result."""
     started = time.monotonic()
     label = f"part-{index:04d}"
+    records = partition or (execution.partitions[index - 1] if execution else ())
+    partition_bp = sum(len(sequence) for _name, sequence in records)
+    aligner = screen_aligner_for_partition(partition_bp, minimap_tool)
     payload, fingerprint, primary, names = raw_mummer_cache_identity(
-        server_dir, partition, query_sha256, tools, prepared_input, screen=True)
+        server_dir, partition, query_sha256, tools, prepared_input,
+        screen=True, screen_aligner=aligner, minimap_tool=minimap_tool,
+    )
     locations = raw_locations(primary, execution, True)
     cache_dir = locations[0]
     members_by_record = partition_members(partition, index, execution, members_by_record)
@@ -1400,73 +1570,154 @@ def cached_mummer_screen_partition(
         if prepared_input is None:
             write_fasta(target_path, partition)
             verify_partition_bytes(target_path, payload["target_sha256"])
-        delta = work / "result.delta"
-        filtered = work / "filtered.delta"
         coords = work / "result.coords"
         parameters = payload["parameters"]
-        commands = [
-            (
-                "nucmer",
-                [
-                    tools["nucmer"]["resolved"],
-                    "--maxmatch",
-                    "-c",
-                    str(parameters["nucmer"]["min_cluster"]),
-                    "-l",
-                    str(parameters["nucmer"]["min_match"]),
-                    f"--batch={parameters['nucmer']['batch']}",
-                    "-t",
-                    "1",
-                    "-p",
-                    str(work / "result"),
-                    str(target_path),
-                    str(temporary / "query.fa"),
-                ],
-                None,
-            ),
-            (
-                "delta_filter",
-                [
-                    tools["delta-filter"]["resolved"],
-                    "-l",
-                    str(parameters["delta_filter"]["min_alignment"]),
-                    str(delta),
-                ],
-                filtered,
-            ),
-            (
-                "show_coords",
-                [tools["show-coords"]["resolved"], "-r", "-l", str(filtered)],
-                coords,
-            ),
-        ]
         print(f"LGZ {stage} screen {chromosome} {index}/{total}: START", flush=True)
         if prepared_input is not None:
             prepared_input.check_native_input()
         peaks = {}
-        header_only_delta = False
-        for tool_name, command, output in commands:
-            logs = [
-                work / f"{tool_name}.{suffix}"
-                for suffix in ("command.txt", "stdout.log", "stderr.log")
+        if aligner == "minimap2":
+            mm2_params = parameters["minimap2"]
+            paf_path = work / "result.paf"
+            query_path = temporary / "query.fa"
+            mm2_cmd = [
+                minimap_tool["resolved"],
+                "-x", str(mm2_params["preset"]),
+                "-U", str(mm2_params["occ_bounds"]),
+                "-f", str(mm2_params["repeat_fraction"]),
+                "--secondary=yes" if mm2_params["secondary"] else "--secondary=no",
+                "-N", str(mm2_params["max_secondary"]),
+                "-p", str(mm2_params["sec_to_pri_ratio"]),
+                "-t", str(mm2_params["threads"]),
+                str(target_path),
+                str(query_path),
             ]
-            if tool_name == "delta_filter":
-                if not delta.is_file() or delta.stat().st_size == 0:
-                    fail(
-                        f"nucmer did not create a non-empty screen delta for "
-                        f"{stage}:{chromosome}:{label}"
-                    )
-                header_only_delta = is_header_only_mummer_delta(delta)
-            if tool_name != "nucmer" and header_only_delta:
-                output.write_bytes(delta.read_bytes() if tool_name == "delta_filter" else b"")
-                write_skipped_command_logs(command, *logs, "nucmer screen produced no alignments")
-            else:
-                peaks[tool_name] = run_logged(command, work, *logs, output, cancel_event=cancel_event)
-        if not filtered.is_file() or not coords.is_file():
-            fail(
-                f"partitioned MUMmer screen did not create filtered coordinates for "
-                f"{stage}:{chromosome}:{label}"
+            peaks["minimap2"] = run_logged(
+                mm2_cmd,
+                work,
+                work / "minimap2.command.txt",
+                work / "minimap2.stdout.log",
+                work / "nucmer.stderr.log",
+                paf_path,
+                cancel_event=cancel_event,
             )
+            if not paf_path.is_file():
+                fail(
+                    f"minimap2 did not create screen PAF for "
+                    f"{stage}:{chromosome}:{label}"
+                )
+            with paf_path.open(encoding="utf-8") as paf_handle:
+                paf_rows = sum(1 for raw in paf_handle if raw.strip())
+            record_order = {name: pos for pos, (name, _sequence) in enumerate(records)}
+            coords_rows = paf_to_mummer_coords(
+                paf_path,
+                coords,
+                target_path,
+                query_path,
+                min_alignment=int(mm2_params["min_alignment"]),
+                record_order=record_order,
+            )
+            (work / "nucmer.command.txt").write_text(
+                f"skipped: screen_aligner=minimap2_v2\nminimap2: {shlex.join(mm2_cmd)}\n",
+                encoding="utf-8",
+                newline="",
+            )
+            (work / "nucmer.stdout.log").write_text(
+                f"minimap2_screen_v2: paf_rows={paf_rows}, coords_rows={coords_rows}\n",
+                encoding="utf-8",
+                newline="",
+            )
+            write_skipped_command_logs(
+                [
+                    tools.get("delta-filter", {}).get("resolved", "delta-filter"),
+                    "-l",
+                    str(mm2_params["min_alignment"]),
+                    str(work / "result.delta"),
+                ],
+                work / "delta_filter.command.txt",
+                work / "delta_filter.stdout.log",
+                work / "delta_filter.stderr.log",
+                "screen_aligner=minimap2_v2",
+            )
+            write_skipped_command_logs(
+                [
+                    tools.get("show-coords", {}).get("resolved", "show-coords"),
+                    "-r",
+                    "-l",
+                    str(work / "filtered.delta"),
+                ],
+                work / "show_coords.command.txt",
+                work / "show_coords.stdout.log",
+                work / "show_coords.stderr.log",
+                "screen_aligner=minimap2_v2",
+            )
+            if not coords.is_file():
+                fail(
+                    f"minimap2 screen conversion did not create coordinates for "
+                    f"{stage}:{chromosome}:{label}"
+                )
+        else:
+            delta = work / "result.delta"
+            filtered = work / "filtered.delta"
+            commands = [
+                (
+                    "nucmer",
+                    [
+                        tools["nucmer"]["resolved"],
+                        "--maxmatch",
+                        "-c",
+                        str(parameters["nucmer"]["min_cluster"]),
+                        "-l",
+                        str(parameters["nucmer"]["min_match"]),
+                        f"--batch={parameters['nucmer']['batch']}",
+                        "-t",
+                        "1",
+                        "-p",
+                        str(work / "result"),
+                        str(target_path),
+                        str(temporary / "query.fa"),
+                    ],
+                    None,
+                ),
+                (
+                    "delta_filter",
+                    [
+                        tools["delta-filter"]["resolved"],
+                        "-l",
+                        str(parameters["delta_filter"]["min_alignment"]),
+                        str(delta),
+                    ],
+                    filtered,
+                ),
+                (
+                    "show_coords",
+                    [tools["show-coords"]["resolved"], "-r", "-l", str(filtered)],
+                    coords,
+                ),
+            ]
+            header_only_delta = False
+            for tool_name, command, output in commands:
+                logs = [
+                    work / f"{tool_name}.{suffix}"
+                    for suffix in ("command.txt", "stdout.log", "stderr.log")
+                ]
+                if tool_name == "delta_filter":
+                    if not delta.is_file() or delta.stat().st_size == 0:
+                        fail(
+                            f"nucmer did not create a non-empty screen delta for "
+                            f"{stage}:{chromosome}:{label}"
+                        )
+                    header_only_delta = is_header_only_mummer_delta(delta)
+                if tool_name != "nucmer" and header_only_delta:
+                    output.write_bytes(delta.read_bytes() if tool_name == "delta_filter" else b"")
+                    write_skipped_command_logs(command, *logs, "nucmer screen produced no alignments")
+                else:
+                    peaks[tool_name] = run_logged(command, work, *logs, output, cancel_event=cancel_event)
+            if not filtered.is_file() or not coords.is_file():
+                fail(
+                    f"partitioned MUMmer screen did not create filtered coordinates for "
+                    f"{stage}:{chromosome}:{label}"
+                )
         rows = parse(coords)
         if execution and execution.gate:
             query_bp = sum(w['end'] - w['start'] + 1 for w in windows.values())
@@ -1540,7 +1791,10 @@ def projection_header(stage, chromosome, source_hash, sequence, windows, query_d
                          "guard_bp": STEP1_SCREEN_GUARD_BP if stage == "step1" else MUMMER_MIN_ALIGNMENT}}
 
 
-def parse_projected_wrapper(directory, header, partitions, members, lengths, sequence, tools, inputs=None):
+def parse_projected_wrapper(
+    directory, header, partitions, members, lengths, sequence, tools, inputs=None,
+    *, minimap_tool=None,
+):
     """Decode by physical partition extent, never by guessing the query tag."""
     manifest = json.loads((directory / "screen_windows.json").read_text())
     if (any(manifest.get(k) != v for k, v in header.items()) or
@@ -1567,7 +1821,13 @@ def parse_projected_wrapper(directory, header, partitions, members, lengths, seq
                     bool(entry['escalation_reason']) != (kind == 'full')):
                 fail("invalid MUMmer projection partition extent or kind")
             target_digest = inputs[i].sha256 if inputs else wrapped_fasta_sha256(partition)
-            screen_key = json_hash(raw_recipe(header['window_query_sha256'], target_digest, tools, screen=True))
+            partition_bp = sum(len(seq) for _name, seq in partition)
+            if screen_aligner_for_partition(partition_bp, minimap_tool) == "minimap2":
+                screen_key = json_hash(
+                    raw_minimap2_screen_recipe(header['window_query_sha256'], target_digest, minimap_tool)
+                )
+            else:
+                screen_key = json_hash(raw_recipe(header['window_query_sha256'], target_digest, tools, screen=True))
             if kind == 'full':
                 key = json_hash(raw_recipe(manifest['full_query_sha256'], target_digest, tools, screen=False))
                 proof = entry.get('trigger_evidence')
@@ -1671,7 +1931,7 @@ def cached_mummer_chromosome(
     execution: MummerExecution | None = None,
     parsed_rows: list[dict[str, object]] | None = None,
     scope_receipt=None, *, gaps=None, q0_cuts=None, resolve_fences=None, resolution_context=None, partition_plan=None,
-    scope_identity=None,
+    scope_identity=None, minimap_tool=None,
 ) -> tuple[Path, bool, str]:
     if resolve_fences is not None and resolution_context is None:
         fail("source-fence resolver requires a fingerprinted authorization context")
@@ -1702,10 +1962,19 @@ def cached_mummer_chromosome(
     del records
     header = projection_header(stage, chromosome, q_source_sha256, q_sequence, windows, query_sha256, q0_cuts) if direct else None
     active = target_partitions if should_align else []
+    mm2_screen_active = direct and any(
+        screen_aligner_for_partition(sum(len(seq) for _name, seq in part), minimap_tool) == "minimap2"
+        for part in active
+    )
+    mm2_screen_min_bp = (
+        (0 if os.environ.get("GPM_LGZ_SCREEN_ALIGNER", "") == "minimap2" else _mm2_screen_min_bp())
+        if mm2_screen_active
+        else None
+    )
     def decode(directory):
         if direct:
             return parse_projected_wrapper(directory, header, active, members_by_record, donor_lengths, q_sequence,
-                                           tools, execution.inputs if execution else None)
+                                           tools, execution.inputs if execution else None, minimap_tool=minimap_tool)
         return parse_mummer_coords(directory / 'result.coords', stage, chromosome, len(q_sequence), members_by_record, donor_lengths)
     def receipt(directory):
         if scope_receipt is not None:
@@ -1748,6 +2017,18 @@ def cached_mummer_chromosome(
         "should_align": should_align,
         # safe_donor_pool_v2 only: v1 wrapper fingerprints stay byte-identical.
         **({"donor_scope": scope_identity} if scope_identity is not None else {}),
+        **(
+            {
+                "screen_aligner_v2": {
+                    "aligner": "minimap2",
+                    "min_bp": mm2_screen_min_bp,
+                    "tool": command_identity(minimap_tool),
+                    "parameters": minimap2_screen_parameters(),
+                }
+            }
+            if mm2_screen_active
+            else {}
+        ),
     }
     fingerprint = json_hash(fingerprint_payload)
     chromosome_key = stable_id("chr", chromosome, 16)
@@ -1798,7 +2079,8 @@ def cached_mummer_chromosome(
                         execution.inputs[index] if execution else None, execution)
                 if kind == 'screen':
                     directory, hit, elapsed, count, race = cached_mummer_screen_partition(
-                        *args, windows, *tail, count_for_chromosome_length=len(q_sequence))
+                        *args, windows, *tail, count_for_chromosome_length=len(q_sequence),
+                        minimap_tool=minimap_tool)
                     return PartitionResult(directory, hit, elapsed, count, race)
                 directory, hit, elapsed = cached_mummer_partition(*args, len(q_sequence), target_kind, *tail,
                     query_filename='full_query.fa' if direct else 'query.fa')
@@ -1816,7 +2098,8 @@ def cached_mummer_chromosome(
                 try:
                     for i in execution.indices(indices) if execution else sorted(indices):
                         future = (execution.submit_part(i, query_bp, work, server_dir, i, kind=kind, query_digest=digest,
-                                                        tools=tools) if execution else pool.submit(work, server_dir, i))
+                                                        tools=tools, minimap_tool=minimap_tool)
+                                  if execution else pool.submit(work, server_dir, i))
                         futures[future] = i
                     for finished, future in enumerate(as_completed(futures), 1):
                         results[futures[future]] = future.result()
@@ -1960,6 +2243,7 @@ def collect_mummer(
     execution_profile: str = DEFAULT_EXECUTION_PROFILE,
     resolve_fences=None, resolution_context=None, remaining_gaps=None, q0_cuts=None,
     donor_scope: DonorScope | None = None,
+    minimap_tool: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, object]], dict[str, dict[str, str]], list[dict[str, object]]]:
     started = time.monotonic()
     if execution_profile not in EXECUTION_PROFILES:
@@ -2015,6 +2299,7 @@ def collect_mummer(
             **({"q0_cuts": deletions} if deletions else {}),
             resolve_fences=fence_resolver, resolution_context=resolution_context,
             **({"scope_identity": scope_identity} if scope_identity is not None else {}),
+            minimap_tool=minimap_tool,
         )
         print(f"LGZ {stage} MUMmer {chromosome}: {'cache hit' if cache_hit else 'computed'}")
         destination = temporary / "mummer" / "by_chr" / chromosome_key
@@ -2032,7 +2317,8 @@ def collect_mummer(
                                   wrapped_fasta_sha256(queries if should_align else []), deletions)
             del queries
             chromosome_alignments = parse_projected_wrapper(destination, h, local_partitions if should_align else [],
-                                                            members_by_record, donor_lengths, records[chromosome], tools)
+                                                            members_by_record, donor_lengths, records[chromosome], tools,
+                                                            minimap_tool=minimap_tool)
         else:
             chromosome_alignments = parse_mummer_coords(destination / 'result.coords', stage, chromosome,
                                                        len(records[chromosome]), members_by_record, donor_lengths)

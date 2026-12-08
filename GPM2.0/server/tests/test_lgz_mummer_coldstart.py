@@ -2345,4 +2345,158 @@ class FrozenScreenBudgetAndUnfreezeTests(unittest.TestCase):
         self.assertGreaterEqual(p_clean.prices(t_zero)[0], (limit + 2) // 3)
         self.assertEqual(p_clean.quote_wave([], 0)(t_zero), p_clean.candidate_charges(t_zero, [], 0))
 
+    def test_mm2_screen_210mb_high_concurrency_and_safety_boundaries(self):
+        from server.tools.lgz_core.repair_mummer import mm2_screen_base
+
+        target_bp = 210_000_000
+        query_bp = 2_000_000
+        base = mm2_screen_base(target_bp, query_bp)
+        self.assertEqual(base, 8 * target_bp + 2 * query_bp)
+        self.assertEqual(mm2_screen_base(12_000_000, query_bp), 512 << 20)
+        real_peak = int(1.71 * G)
+
+        for limit_gib, min_high_conc in ((100, 14), (160, 24)):
+            limit = limit_gib * G
+            own = int(limit_gib * 0.90) * G
+            reserve = min(32 * G, max(8 * G, 15 * limit // 100))
+            for sample_cls in (meter.FastSample, meter.AdmissionSample, meter.JobProcSample):
+                for task_size in (GIANT - 1, target_bp):
+                    with self.subTest(limit_gib=limit_gib, meter=sample_cls.__name__, size=task_size):
+                        s = sample_cls(0.0, limit, own, own, 300 * G, 0, "/slurm/uid_1000/job_mm2")
+                        p = Policy(s, 32, 32 << 20, reserve)
+                        cohort = ("mm2_screen", "mm2-recipe", "CM115057.1", target_bp.bit_length())
+
+                        def mk(idx):
+                            return Task(f"mm2-{idx}", cohort, task_size, base, idx)
+
+                        # Blind wave: NOT capped at 2 by giant_pilot or tail_pilot!
+                        blind_active = []
+                        for i in range(10):
+                            cand = mk(i)
+                            self.assertEqual(
+                                p.quote_wave(blind_active, 0)(cand),
+                                p.candidate_charges(cand, blind_active, 0),
+                            )
+                            reason = p.refusal(cand, blind_active, 0.0)
+                            if reason is not None:
+                                self.assertNotIn(reason, ("giant_pilot", "tail_pilot", "cold_peer"))
+                                break
+                            blind_active.append(row(cand))
+                        self.assertGreaterEqual(len(blind_active), 4)
+
+                        # After 4 measured completions (1.71 GiB real peak) and quiet ticks,
+                        # concurrency ramps smoothly into high concurrency (14..32).
+                        for i in range(4):
+                            p.stats(mk(i)).observe(f"done-{i}", base, real_peak)
+                        for at in range(2, 242, 2):
+                            p.tick(s._replace(at=float(at)), [], True, saturated=True)
+                        wave = []
+                        for i in range(4, 40):
+                            cand = mk(i)
+                            self.assertEqual(
+                                p.quote_wave(wave, 0)(cand),
+                                p.candidate_charges(cand, wave, 0),
+                            )
+                            if not p.fits(cand, wave, 240.0):
+                                break
+                            wave.append((cand, real_peak, real_peak, real_peak))
+                        self.assertGreaterEqual(len(wave), min_high_conc)
+
+                        # Safety boundaries: braked, alarm, debt, and static_budget still enforce limits.
+                        p.braked = True
+                        self.assertEqual(p.refusal(mk(99), [], 240.0), "braked")
+                        p.braked = False
+                        p.alarm = True
+                        self.assertEqual(p.refusal(mk(99), [], 240.0), "alarm")
+                        p.alarm = False
+                        p.debt = own
+                        self.assertEqual(p.refusal(mk(99), [], 240.0), "residual_budget")
+                        p.debt = 0
+
+                        # Exceedance above upper h still freezes the mm2_screen cohort.
+                        spike_task = mk(100)
+                        spike_peak = p.prices(spike_task)[1] + G
+                        p.tick(s._replace(at=242.0), [(spike_task, spike_peak, spike_peak, spike_peak)], True)
+                        self.assertTrue(p.stats(spike_task).frozen)
+
+        # Bare ProcSample (unverified): strictly conservative width=2, cold >= L//5, cold_peer refusal.
+        s_proc = meter.ProcSample(0.0, 160 * G, 144 * G, 144 * G, 300 * G, 0, "/user.slice")
+        p_proc = Policy(s_proc, 32, 32 << 20, 24 * G)
+        self.assertEqual(p_proc.width, 2)
+        t0 = Task("p0", ("mm2_screen", "mm2-recipe", "CM115057.1", target_bp.bit_length()), GIANT - 1, base, 0)
+        t1 = Task("p1", ("mm2_screen", "mm2-recipe", "CM115057.1", target_bp.bit_length()), GIANT - 1, base, 1)
+        self.assertGreaterEqual(p_proc.prices(t0)[1], 160 * G // 5)
+        self.assertIsNone(p_proc.refusal(t0, [], 0.0))
+        self.assertEqual(p_proc.refusal(t1, [row(t0)], 0.0), "cold_peer")
+
+    def test_mm2_screen_controller_and_legacy_gate_admission(self):
+        from server.tools.lgz_core.repair_mummer import MummerExecution, PreparedMummerInput, mm2_screen_base
+
+        target_bp = 210_000_000
+        query_bp = 2_000_000
+        mm2_tool = {"resolved": "/usr/bin/minimap2", "sha256": "a" * 64, "version": "2.28"}
+        tools = {
+            name: {"resolved": f"/usr/bin/{name}", "sha256": "b" * 64, "version": "4.0"}
+            for name in ("nucmer", "delta-filter", "show-coords")
+        }
+        sizes = [target_bp] * 8
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            legacy = MemoryGate(
+                pool, 16, sizes,
+                meter.Sample(140 * G, "donau", 300 * G, 140 * G, "donau", 160 * G),
+            )
+            # Legacy MemoryGate: mm2_screen uses lightweight base without giant surge_factor=24
+            # and does not pollute nucmer tail_completions.
+            self.assertEqual(legacy.surge_factor, MemoryGate.GIANT_POOL_SURGE_FACTOR)
+            mm2_base = mm2_screen_base(target_bp, query_bp)
+            mm2_charge = legacy.submit(
+                GIANT - 1, query_bp,
+                lambda: legacy.observe(target_bp, query_bp, int(1.5 * G)), (),
+                query_scope="q-mm2", work_class="mm2_screen", base=mm2_base,
+            )
+            mm2_charge.result(timeout=5)
+            self.assertEqual(legacy.tail_completions, {})
+            self.assertIn((GIANT - 1).bit_length(), legacy.mm2_scale)
+
+            # Adaptive Controller via MummerExecution.submit_part: dispatches >= 5 concurrent 210 Mb
+            # mm2_screen tasks on 160 GiB verified headroom without giant_pilot capping at 2.
+            now = time.monotonic()
+            s = sample(160, meter.JobProcSample)._replace(at=now, own=140 * G, bound=140 * G)
+            ctrl = Controller(legacy, Event(), "manual", None, s, 24 * G)
+            inputs = {
+                i: PreparedMummerInput(Path(f"/nonexistent/p{i}.fa"), f"{i:064x}")
+                for i in range(1, 9)
+            }
+            execution = MummerExecution(
+                {}, [[(f"d{i}", "A")] for i in range(1, 9)], [], inputs, pool, 16, Event(), gate=ctrl
+            )
+            started = Queue()
+            release = Event()
+
+            def hold(server_dir, idx):
+                started.put(idx)
+                release.wait(timeout=10)
+                return idx
+
+            with patch.dict(os.environ, {"GPM_LGZ_SCREEN_ALIGNER": "auto"}):
+                for i in range(1, 9):
+                    execution.submit_part(
+                        i, query_bp, hold, Path("/nonexistent/server"), i,
+                        kind="screen", query_digest="qsha", tools=tools, minimap_tool=mm2_tool,
+                    )
+            try:
+                with ctrl.lock:
+                    for w in ctrl.pending:
+                        self.assertEqual(w.task.cohort[0], "mm2_screen")
+                        self.assertEqual(w.task.size, GIANT - 1)
+                        self.assertEqual(w.task.base, mm2_base)
+                    ctrl._dispatch(now)
+                    dispatched = len(ctrl.active)
+                self.assertGreaterEqual(dispatched, 5)
+                for _ in range(dispatched):
+                    started.get(timeout=5)
+            finally:
+                release.set()
+                ctrl.close()
+
 
