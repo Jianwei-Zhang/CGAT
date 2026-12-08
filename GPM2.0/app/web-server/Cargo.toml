@@ -2,6 +2,7 @@
 name = "gpm_next_web"
 version = "2.0.24"
 edition = "2024"
+rust-version = "1.85"
 
 [[bin]]
 name = "gpm-web"
