@@ -5,7 +5,11 @@ from server.tools.lgz_core.repair_structural import (
     apply_corrections,
 )
 from server.tools.lgz_core.stage_io import gap_objects
-from server.tools.lgz_core.step2_engine import attach_gap_origins
+from server.tools.lgz_core.step2_engine import (
+    attach_gap_origins,
+    build_correction_events,
+    finalize_refill_origins,
+)
 
 
 class TouchingGapOriginsTests(unittest.TestCase):
@@ -212,6 +216,46 @@ class TouchingGapOriginsTests(unittest.TestCase):
         attach_gap_origins(corrected_gaps, origins)
         self.assertEqual(corrected_gaps[0]["origin"]["object_id"], g1["object_id"])
         self.assertEqual(corrected_gaps[0]["origin"]["coalesced_object_ids"], [g2["object_id"]])
+
+        # Simulate round1 refill closing the coalesced 200-bp gap (501..700):
+        # BOTH g1 and coalesced g2 must map to the accepted refill event as superseded
+        # without raising "cannot project a Step2 correction interval through an overlapping refill".
+        cand1.update({
+            "source_consumable": False,
+            "action": "replace",
+            "classification_reason": "test_replace",
+            "evidence_ids": ["ev1"],
+            "usage_ids": ["u1"],
+        })
+        cand2.update({
+            "source_consumable": False,
+            "action": "replace",
+            "classification_reason": "test_replace",
+            "evidence_ids": ["ev2"],
+            "usage_ids": ["u2"],
+        })
+        refill_events = [{
+            "event_id": "event-refill-coalesced",
+            "chr": "C08",
+            "object_id": corrected_gaps[0]["object_id"],
+            "status": "accepted",
+            "q_before": {"version": "q1", "start": 501, "end": 700, "sha256": "s1"},
+            "q_after": {"version": "q2", "start": 501, "end": 850, "sha256": "s2"},
+            "edit": {"input_start": 501, "input_end": 700},
+        }]
+        refill_by_origin = finalize_refill_origins(refill_events, corrected_gaps)
+        self.assertIn(g1["object_id"], refill_by_origin)
+        self.assertIn(g2["object_id"], refill_by_origin)
+        _, _, prototypes, _ = apply_corrections(
+            ["C08"], {"C08": path}, {"C08": q1_seq}, q1_gaps, [cand1, cand2], sources
+        )
+        events, _ = build_correction_events(
+            "run-1", "s1", "s2", q1_gaps, corrected_gaps, [cand1, cand2],
+            prototypes, refill_events, refill_by_origin, {},
+        )
+        self.assertEqual([e["status"] for e in events], ["superseded", "superseded"])
+        self.assertEqual(events[1]["q_after"]["start"], 501)
+        self.assertEqual(events[1]["q_after"]["end"], 850)
 
 
 if __name__ == "__main__":

@@ -318,6 +318,8 @@ def finalize_refill_origins(
         if "edit" in event:
             event["edit"]["input_coordinate_space"] = "step2_corrected_1_based_closed"
         by_origin_object[str(origin["object_id"])] = event
+        for coalesced_id in origin.get("coalesced_object_ids", []):
+            by_origin_object[str(coalesced_id)] = event
     return by_origin_object
 
 
@@ -373,9 +375,11 @@ def build_correction_events(
         if candidate["outcome"] == "accepted":
             accepted[str(candidate["object_id"])] = candidate
     prototype_by_object = {str(row["object_id"]): row for row in prototypes}
-    corrected_gap_by_origin = {
-        str(row["origin"]["object_id"]): row for row in corrected_gaps
-    }
+    corrected_gap_by_origin = {}
+    for row in corrected_gaps:
+        corrected_gap_by_origin[str(row["origin"]["object_id"])] = row
+        for coalesced_id in row["origin"].get("coalesced_object_ids", []):
+            corrected_gap_by_origin[str(coalesced_id)] = row
     events: list[dict[str, object]] = []
     attempts: list[dict[str, object]] = []
     for gap in gaps:
@@ -1287,7 +1291,10 @@ def run_step2(
             excluded = {str(c["object_id"]) for c in correction_candidates if c["outcome"] == "accepted"}
             for gs, cs in ((corrected_gaps, refill_candidates), (round2_gaps, round2_candidates)):
                 accepted = {str(c["object_id"]) for c in cs if c["outcome"] == "accepted"}
-                excluded.update(str(g["origin"]["object_id"]) for g in gs if str(g["object_id"]) in accepted)
+                for g in gs:
+                    if str(g["object_id"]) in accepted:
+                        excluded.add(str(g["origin"]["object_id"]))
+                        excluded.update(str(cid) for cid in g["origin"].get("coalesced_object_ids", []))
             late_events, late_evidence = late_dovetails(
                 server_dir,
                 temporary,
