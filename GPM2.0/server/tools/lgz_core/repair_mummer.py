@@ -42,7 +42,7 @@ MUMMER_LOG_NAMES = [
     for suffix in ("command.txt", "stdout.log", "stderr.log")
 ]
 
-MUMMER_FAST_SCREEN_MIN_BP = 8_000_000
+MUMMER_FAST_SCREEN_MIN_BP = 0
 
 
 def _mm2_screen_min_bp() -> int:
@@ -78,6 +78,9 @@ def minimap2_screen_parameters() -> dict[str, object]:
     return {
         "minimap2": {
             "preset": "asm5",
+            "base_alignment": True,
+            "max_chain_gap": 2000,
+            "bandwidth": "500,2000",
             "occ_bounds": "20,100",
             "repeat_fraction": "0.005",
             "secondary": True,
@@ -1583,6 +1586,9 @@ def cached_mummer_screen_partition(
             mm2_cmd = [
                 minimap_tool["resolved"],
                 "-x", str(mm2_params["preset"]),
+                *(["-c"] if mm2_params.get("base_alignment") else []),
+                *(["-g", str(mm2_params["max_chain_gap"])] if mm2_params.get("max_chain_gap") else []),
+                *(["-r", str(mm2_params["bandwidth"])] if mm2_params.get("bandwidth") else []),
                 "-U", str(mm2_params["occ_bounds"]),
                 "-f", str(mm2_params["repeat_fraction"]),
                 "--secondary=yes" if mm2_params["secondary"] else "--secondary=no",

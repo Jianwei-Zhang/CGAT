@@ -300,8 +300,24 @@ class RetainedDisplayEvidenceTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["role"], "spanning_anchor")
 
-        # Non-correction gap anchor pairs must still reject an empty right_line.
+        # Step 1 crossing-alignment replace candidates may carry mummer_gap_anchor_pair with empty right_line.
         registry["ev-corr-1"]["evidence_type"] = "mummer_gap_anchor_pair"
+        candidate["action"] = "replace"
+        rows_replace = _mummer_alignments_for_event(
+            final_event=event,
+            supporting_event=event,
+            final_segment_id="seg-1",
+            candidates_by_stage={"step1": {"event-corr-1": candidate}},
+            alignments_by_stage=alignments,
+            q_rows=q_rows,
+            members=members,
+            registry=registry,
+        )
+        self.assertEqual(len(rows_replace), 1)
+        self.assertEqual(rows_replace[0]["role"], "spanning_anchor")
+
+        # Non-correction gap anchor pairs (insert/patch) must still reject an empty right_line.
+        candidate["action"] = "insert"
         with self.assertRaisesRegex(ValueError, "MUMmer right_line"):
             _mummer_alignments_for_event(
                 final_event=event,

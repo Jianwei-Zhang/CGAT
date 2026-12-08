@@ -1582,8 +1582,8 @@ while not Path({str(self.root)!r}, 'started-' + other).exists():
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("GPM_LGZ_SCREEN_ALIGNER", None)
             os.environ.pop("GPM_LGZ_MM2_SCREEN_MIN_BP", None)
-            self.assertEqual(engine.MUMMER_FAST_SCREEN_MIN_BP, 8_000_000)
-            self.assertEqual(engine.screen_aligner_for_partition(7_999_999, mm2), "nucmer")
+            self.assertEqual(engine.MUMMER_FAST_SCREEN_MIN_BP, 0)
+            self.assertEqual(engine.screen_aligner_for_partition(100, mm2), "minimap2")
             self.assertEqual(engine.screen_aligner_for_partition(8_000_000, mm2), "minimap2")
             self.assertEqual(engine.screen_aligner_for_partition(20_000_000, None), "nucmer")
         with patch.dict(os.environ, {"GPM_LGZ_SCREEN_ALIGNER": "auto", "GPM_LGZ_MM2_SCREEN_MIN_BP": "1000000"}):
@@ -1648,10 +1648,9 @@ for tname, tlen in t_recs:
         member_rows = [dict(row, fasta_record_name=name) for name, row in self.members.items()]
         query = "C" * 30_000 + "N" * 100 + "C" * 1_100_000
 
-        # 1) Backward compatibility: small partitions (< 8 Mb) in default auto mode stay on nucmer v1
-        #    with byte-identical wrapper fingerprint whether minimap_tool is passed or omitted.
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("GPM_LGZ_SCREEN_ALIGNER", None)
+        # 1) Backward compatibility: explicit nucmer mode or omitted minimap_tool stays on nucmer v1
+        #    with byte-identical wrapper fingerprint.
+        with patch.dict(os.environ, {"GPM_LGZ_SCREEN_ALIGNER": "nucmer"}, clear=False):
             os.environ.pop("GPM_LGZ_MM2_SCREEN_MIN_BP", None)
             dest_v1_a = self.server / "v1-no-mm2"
             dest_v1_b = self.server / "v1-with-mm2"
@@ -1674,8 +1673,10 @@ for tname, tlen in t_recs:
             v1_wrapper_key = tasks_a[0]["cache_key"]
             v1_raw_keys = {p.name for p in (self.server / "grt/cache/step12/raw_mummer_screen/v1").iterdir()}
 
-        # 2) Forced minimap2 screen v2 via GPM_LGZ_SCREEN_ALIGNER=minimap2.
-        with patch.dict(os.environ, {"GPM_LGZ_SCREEN_ALIGNER": "minimap2"}):
+        # 2) Default global minimap2 screen v2 (min_bp=0) with base-level CIGAR (-c) and gap-split (-g 2000 -r 500,2000).
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GPM_LGZ_SCREEN_ALIGNER", None)
+            os.environ.pop("GPM_LGZ_MM2_SCREEN_MIN_BP", None)
             dest_opt = self.server / "mm2-opt"
             dest_opt.mkdir()
             rows_opt, ids_opt, tasks_opt = engine.collect_mummer(
@@ -1689,7 +1690,7 @@ for tname, tlen in t_recs:
             for call in mm2_calls:
                 self.assertEqual(
                     call["argv"],
-                    ["-x", "asm5", "-U", "20,100", "-f", "0.005", "--secondary=yes", "-N", "20", "-p", "0.5", "-t", "1"],
+                    ["-x", "asm5", "-c", "-g", "2000", "-r", "500,2000", "-U", "20,100", "-f", "0.005", "--secondary=yes", "-N", "20", "-p", "0.5", "-t", "1"],
                 )
             # Wrapper fingerprint is distinct from nucmer v1 and carries screen_aligner_v2 metadata.
             mm2_wrapper_key = tasks_opt[0]["cache_key"]

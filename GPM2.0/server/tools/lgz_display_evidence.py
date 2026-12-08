@@ -290,7 +290,10 @@ def _mummer_alignments_for_event(
     chromosome = str(candidate.get("chr", ""))
     left_line = _positive_int(candidate.get("left_line"), "MUMmer left_line")
     right_raw = str(candidate.get("right_line") or "").strip()
-    if not right_raw and str(profile.get("evidence_type", "")) == "mummer_structural_correction":
+    if not right_raw and (
+        str(profile.get("evidence_type", "")) == "mummer_structural_correction"
+        or str(candidate.get("action", "")) == "replace"
+    ):
         line_roles = [(left_line, "spanning_anchor")]
     else:
         right_line = _positive_int(candidate.get("right_line"), "MUMmer right_line")
