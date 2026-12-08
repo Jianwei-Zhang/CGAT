@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -7,7 +7,7 @@ use clap::Parser;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 
-use gpm_next_web::auth::{AuthManager, validate_bind_host};
+use gpm_next_web::auth::{AuthManager, is_loopback_host, validate_bind_policy};
 use gpm_next_web::fs_browse::expand_tilde;
 use gpm_next_web::rpc::WorkspaceWriteLocks;
 use gpm_next_web::scheduler::detect_environment;
@@ -17,14 +17,18 @@ use gpm_next_web::server::{AppState, build_router};
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "gpm-web",
+    name = "cgat",
     version,
-    about = "GPM 2.0 Linux / HPC Web Daemon (headless backend + browser UI + scheduler engine)"
+    about = "CGAT / GPM 2.0 Linux & HPC Web Daemon — run `cgat` and copy the printed URL into your browser"
 )]
 struct Cli {
-    /// Listen host (defaults to 127.0.0.1; non-loopback requires --allow-unsafe-bind)
-    #[arg(long, default_value = "127.0.0.1", env = "GPM_WEB_HOST")]
+    /// Listen host (defaults to 0.0.0.0 with mandatory random token auth; use --local for 127.0.0.1 only)
+    #[arg(long, default_value = "0.0.0.0", env = "GPM_WEB_HOST")]
     host: String,
+
+    /// Bind strictly to 127.0.0.1 (for SSH tunnel / local-only mode)
+    #[arg(long, default_value_t = false)]
+    local: bool,
 
     /// Listen port (0 picks a free port automatically)
     #[arg(long, default_value_t = 0, env = "GPM_WEB_PORT")]
@@ -62,15 +66,21 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     no_auth: bool,
 
-    /// Allow binding to a non-loopback address such as 0.0.0.0
-    #[arg(long, default_value_t = false)]
+    /// Retained for compatibility (non-loopback binding with random token auth is now enabled by default)
+    #[arg(long, default_value_t = false, hide = true)]
     allow_unsafe_bind: bool,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    validate_bind_host(&cli.host, cli.allow_unsafe_bind)?;
+    let effective_host = if cli.local {
+        "127.0.0.1".to_string()
+    } else {
+        cli.host.clone()
+    };
+    let _ = cli.allow_unsafe_bind;
+    validate_bind_policy(&effective_host, cli.no_auth)?;
 
     let cgat_home = cli
         .cgat_home
@@ -143,40 +153,48 @@ async fn main() -> Result<()> {
     };
 
     let router = build_router(state);
-    let bind_addr = format!("{}:{}", cli.host, cli.port);
+    let bind_addr = format!("{effective_host}:{}", cli.port);
     let listener = TcpListener::bind(&bind_addr)
         .await
         .with_context(|| format!("failed to bind {bind_addr}"))?;
     let local_addr: SocketAddr = listener.local_addr()?;
     let port = local_addr.port();
 
-    eprintln!("================================================================");
-    eprintln!(" Genome Puzzle Master 2.0 — Linux / HPC Web Daemon (v{})", env!("CARGO_PKG_VERSION"));
-    eprintln!("================================================================");
-    eprintln!(" Host / Arch : {} ({})", env_caps.hostname, env_caps.arch);
-    eprintln!(" Scheduler   : {} (detected {} backend(s))", env_caps.default_scheduler.display_name(), env_caps.detected_schedulers.len());
-    eprintln!(" CGAT Home   : {}", cgat_home.display());
-    eprintln!(" Raw Data DB : {}", raw_data_root.display());
-    eprintln!(" Workspace   : {}", workspace_root.display());
-    if let Some(ref srv) = server_root {
-        eprintln!(" Server Root : {}", srv.display());
-    }
-    if let Some(ref st) = static_dir {
-        eprintln!(" Frontend    : {}", st.display());
+    let token_suffix = if auth.is_disabled() {
+        String::new()
     } else {
-        eprintln!(" Frontend    : <none> (pass --static-dir /path/to/frontend/dist)");
-    }
-    eprintln!(" Listening   : http://{local_addr}");
+        format!("?token={}", auth.bootstrap_token())
+    };
+    let direct_ip = if is_loopback_host(&effective_host) {
+        None
+    } else if effective_host == "0.0.0.0" || effective_host == "::" {
+        detect_primary_ipv4()
+    } else {
+        Some(effective_host.clone())
+    };
+
+    eprintln!("================================================================");
+    eprintln!(" CGAT / GPM 2.0 Web 已启动 (v{})", env!("CARGO_PKG_VERSION"));
+    eprintln!(" 节点 / 架构 : {} ({})", env_caps.hostname, env_caps.arch);
+    eprintln!(" 调度器      : {}", env_caps.default_scheduler.display_name());
+    eprintln!(" 配置与数据  : {}", cgat_home.display());
     eprintln!("----------------------------------------------------------------");
-    eprintln!(" SSH Tunnel  : ssh -N -L {port}:127.0.0.1:{port} <your-hpc-alias>");
-    if auth.is_disabled() {
-        eprintln!(" Open URL    : http://127.0.0.1:{port}/  (auth disabled)");
+    if let Some(ref ip) = direct_ip {
+        eprintln!(" 直接复制下方链接到浏览器打开（已含随机访问令牌，他人无法访问）：");
+        eprintln!();
+        eprintln!("   >>  http://{ip}:{port}/{token_suffix}");
+        eprintln!();
+        eprintln!(" 本机 / VSCode 自动转发链接：");
+        eprintln!("       http://127.0.0.1:{port}/{token_suffix}");
+        eprintln!("----------------------------------------------------------------");
+        eprintln!(" （若在校外无法直连，可在本地另开终端执行：");
+        eprintln!("   ssh -N -L {port}:127.0.0.1:{port} <主机别名>  后打开上面的 127.0.0.1 链接）");
     } else {
-        eprintln!(
-            " Open URL    : http://127.0.0.1:{port}/?token={}",
-            auth.bootstrap_token()
-        );
+        eprintln!(" 仅本机监听模式 (--local)，本地终端执行转发后打开链接：");
+        eprintln!("   ssh -N -L {port}:127.0.0.1:{port} <主机别名>");
+        eprintln!("   >>  http://127.0.0.1:{port}/{token_suffix}");
     }
+    eprintln!(" 按 Ctrl+C 停止服务");
     eprintln!("================================================================");
 
     axum::serve(listener, router)
@@ -188,7 +206,24 @@ async fn main() -> Result<()> {
 
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
-    eprintln!("\ngpm-web shutting down...");
+    eprintln!("\ncgat web server shutting down...");
+}
+
+/// Ask the kernel routing table for the preferred outbound IPv4 address (no packets transmitted).
+fn detect_primary_ipv4() -> Option<String> {
+    for probe_target in ["211.69.141.1:80", "10.0.0.1:80", "8.8.8.8:80"] {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+            && sock.connect(probe_target).is_ok()
+            && let Ok(local) = sock.local_addr()
+            && let IpAddr::V4(v4) = local.ip()
+            && !v4.is_loopback()
+            && !v4.is_link_local()
+            && !v4.is_unspecified()
+        {
+            return Some(v4.to_string());
+        }
+    }
+    None
 }
 
 fn auto_locate_server_root() -> Option<PathBuf> {

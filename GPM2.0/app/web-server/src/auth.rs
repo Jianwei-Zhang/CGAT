@@ -116,21 +116,37 @@ impl AuthManager {
     }
 }
 
+pub fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    matches!(trimmed.parse::<IpAddr>(), Ok(ip) if ip.is_loopback())
+}
+
 pub fn validate_bind_host(host: &str, allow_unsafe_bind: bool) -> Result<()> {
-    if allow_unsafe_bind {
+    if allow_unsafe_bind || is_loopback_host(host) {
         return Ok(());
     }
     let trimmed = host.trim();
-    if trimmed.eq_ignore_ascii_case("localhost") {
+    bail!(
+        "Refusing to bind to non-loopback address '{trimmed}' without --allow-unsafe-bind. \
+         Bind to 127.0.0.1 and use SSH port forwarding (ssh -N -L <port>:127.0.0.1:<port> <host>)."
+    );
+}
+
+pub fn validate_bind_policy(host: &str, no_auth: bool) -> Result<()> {
+    if is_loopback_host(host) {
         return Ok(());
     }
-    match trimmed.parse::<IpAddr>() {
-        Ok(ip) if ip.is_loopback() => Ok(()),
-        _ => bail!(
-            "Refusing to bind to non-loopback address '{trimmed}' without --allow-unsafe-bind. \
-             Bind to 127.0.0.1 and use SSH port forwarding (ssh -N -L <port>:127.0.0.1:<port> <host>)."
-        ),
+    if no_auth {
+        bail!(
+            "Refusing to bind non-loopback address '{}' with --no-auth. \
+             Token authentication is mandatory for direct browser access.",
+            host.trim()
+        );
     }
+    Ok(())
 }
 
 pub async fn auth_middleware(
@@ -271,8 +287,8 @@ const TOKEN_LOGIN_HTML: &str = r#"<!doctype html>
 <body>
   <form class="card" method="get" action="/api/auth/login">
     <h1>Genome Puzzle Master 2.0 (HPC Web)</h1>
-    <p>请粘贴终端启动 <code>gpm-web</code> 时打印的访问令牌（Token），或直接打开终端提供的完整带 Token 链接。</p>
-    <input type="password" name="token" placeholder="粘贴 gpm-web Token..." required autofocus />
+    <p>请粘贴终端运行 <code>cgat</code> 时打印的访问令牌（Token），或直接打开终端提供的完整带 Token 链接。</p>
+    <input type="password" name="token" placeholder="粘贴访问令牌 Token..." required autofocus />
     <input type="hidden" name="next" value="/" />
     <button type="submit">验证并进入工作台</button>
   </form>
@@ -292,6 +308,14 @@ mod tests {
         assert!(validate_bind_host("0.0.0.0", false).is_err());
         assert!(validate_bind_host("192.168.1.10", false).is_err());
         assert!(validate_bind_host("0.0.0.0", true).is_ok());
+    }
+
+    #[test]
+    fn bind_policy_allows_token_protected_lan_and_blocks_no_auth_lan() {
+        assert!(validate_bind_policy("0.0.0.0", false).is_ok());
+        assert!(validate_bind_policy("10.160.128.3", false).is_ok());
+        assert!(validate_bind_policy("127.0.0.1", true).is_ok());
+        assert!(validate_bind_policy("0.0.0.0", true).is_err());
     }
 
     #[test]

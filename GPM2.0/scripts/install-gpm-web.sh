@@ -325,6 +325,16 @@ fi
 exec "\$BIN_PATH" "\${EXTRA_ARGS[@]}" "\$@"
 EOF
   chmod +x "$BIN_DIR/gpm-web"
+  ln -sf "$BIN_DIR/gpm-web" "$BIN_DIR/cgat"
+}
+
+ensure_path_in_bashrc() {
+  local rc_file="$HOME/.bashrc"
+  if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]] && [[ -w "$HOME" ]]; then
+    if [[ ! -f "$rc_file" ]] || ! grep -q "CGAT gpm-web PATH" "$rc_file" 2>/dev/null; then
+      printf '\nexport PATH="%s:$PATH" # CGAT gpm-web PATH\n' "$BIN_DIR" >> "$rc_file"
+    fi
+  fi
 }
 
 case "$SOURCE_MODE" in
@@ -359,6 +369,7 @@ case "$SOURCE_MODE" in
 esac
 
 write_launcher
+ensure_path_in_bashrc
 
 if [[ "$WITH_SERVER_ENV" == "true" && -f "$PREFIX/server/install.sh" ]]; then
   log "Installing/verifying cgat-server managed environment..."
@@ -369,12 +380,11 @@ log "Installation complete!"
 cat <<EOF
 ================================================================
  GPM 2.0 Linux / HPC Web installed at: ${PREFIX}
- Launcher: ${BIN_DIR}/gpm-web
+ Commands: ${BIN_DIR}/cgat  (alias: ${BIN_DIR}/gpm-web)
 ----------------------------------------------------------------
- Start on login node (configs, jobs DB, raw_data & workspaces default to ~/.cgat/):
-   ${BIN_DIR}/gpm-web
+ 直接运行（自动输出可复制到浏览器的访问链接）：
+   cgat
 
- Add to PATH if needed:
-   export PATH="${BIN_DIR}:\$PATH"
+ （若当前终端未生效，请先执行一次：source ~/.bashrc）
 ================================================================
 EOF
