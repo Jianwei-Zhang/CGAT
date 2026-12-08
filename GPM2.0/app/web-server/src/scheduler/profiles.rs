@@ -177,19 +177,17 @@ fn seed_default_profiles(env: &EnvironmentCapabilities) -> Vec<SchedulerProfile>
         is_default: true,
         queue: first_queue,
         cpus: if default_kind == SchedulerKind::Local {
-            env.cpu_count.clamp(1, 8) as u32
+            (env.cpu_count / 2).clamp(1, 32) as u32
         } else {
             16
         },
         memory_gb: match default_kind {
-            SchedulerKind::Lsf => 0,
-            SchedulerKind::Local => 16,
+            SchedulerKind::Lsf | SchedulerKind::Local | SchedulerKind::Manual => 0,
             _ => 64,
         },
-        walltime: if default_kind == SchedulerKind::Lsf {
-            String::new()
-        } else {
-            "24:00:00".into()
+        walltime: match default_kind {
+            SchedulerKind::Lsf | SchedulerKind::Local | SchedulerKind::Manual => String::new(),
+            _ => "24:00:00".into(),
         },
         account: String::new(),
         arch_hint: env.arch.clone(),
@@ -210,6 +208,24 @@ fn seed_default_profiles(env: &EnvironmentCapabilities) -> Vec<SchedulerProfile>
             cpus: 2,
             memory_gb: 4,
             walltime: "01:00:00".into(),
+            account: String::new(),
+            arch_hint: env.arch.clone(),
+            conda_env: "cgat-server".into(),
+            setup_commands: vec![],
+            extra_directives: vec![],
+            custom: None,
+            allow_local_on_cluster: false,
+        });
+    } else {
+        seeded.push(SchedulerProfile {
+            id: "manual-external".into(),
+            name: "仅生成脚本 · 外部调度器手动提交 (Manual)".into(),
+            kind: SchedulerKind::Manual,
+            is_default: false,
+            queue: String::new(),
+            cpus: 16,
+            memory_gb: 0,
+            walltime: String::new(),
             account: String::new(),
             arch_hint: env.arch.clone(),
             conda_env: "cgat-server".into(),

@@ -1,10 +1,11 @@
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, anyhow, bail};
 use regex::Regex;
 use serde::Deserialize;
+use uuid::Uuid;
 
 use super::{
     CustomSchedulerConfig, JobSpec, JobState, JobStatusSample, SchedulerKind, SchedulerProfile,
@@ -33,7 +34,7 @@ pub fn render_job_script(spec: &JobSpec, profile: &SchedulerProfile) -> Rendered
         SchedulerKind::Lsf => "lsf",
         SchedulerKind::Slurm => "sbatch",
         SchedulerKind::Pbs | SchedulerKind::Sge => "pbs",
-        SchedulerKind::Local | SchedulerKind::Custom => "sh",
+        SchedulerKind::Local | SchedulerKind::Manual | SchedulerKind::Custom => "sh",
     };
     let script_path = spec.script_dir.join(format!("run_job.{ext}"));
     let stdout_path = spec.script_dir.join("stdout.log");
@@ -142,7 +143,7 @@ pub fn render_job_script(spec: &JobSpec, profile: &SchedulerProfile) -> Rendered
             lines.push(format!("#$ -o {}", stdout_path.display()));
             lines.push(format!("#$ -e {}", stderr_path.display()));
         }
-        SchedulerKind::Local | SchedulerKind::Custom => {}
+        SchedulerKind::Local | SchedulerKind::Manual | SchedulerKind::Custom => {}
     }
 
     for directive in &profile.extra_directives {
@@ -154,6 +155,13 @@ pub fn render_job_script(spec: &JobSpec, profile: &SchedulerProfile) -> Rendered
 
     lines.push(String::new());
     lines.push("set -euo pipefail".to_string());
+    if profile.kind == SchedulerKind::Manual {
+        lines.push(format!(
+            "exec >>{} 2>>{}",
+            shell_quote(&stdout_path.to_string_lossy()),
+            shell_quote(&stderr_path.to_string_lossy())
+        ));
+    }
     lines.push(format!(
         "GPM_SENTINEL={}",
         shell_quote(&sentinel_path.to_string_lossy())
@@ -241,11 +249,7 @@ pub fn enforce_login_node_policy(
     Ok(())
 }
 
-pub fn submit_rendered_job(
-    rendered: &RenderedJobFiles,
-    profile: &SchedulerProfile,
-    working_dir: &Path,
-) -> Result<String> {
+pub fn write_rendered_script(rendered: &RenderedJobFiles) -> Result<()> {
     let script_path = Path::new(&rendered.script_path);
     if let Some(parent) = script_path.parent() {
         fs::create_dir_all(parent)
@@ -258,6 +262,49 @@ pub fn submit_rendered_job(
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(script_path, fs::Permissions::from_mode(0o755));
     }
+    Ok(())
+}
+
+/// Spawn a local script detached in its own session/process group (via setsid when available)
+/// so disconnecting SSH or restarting `cgat` never kills running jobs, and cancellation can
+/// cleanly terminate the entire process group.
+pub fn spawn_local_script(
+    script_path: &Path,
+    stdout_path: &Path,
+    stderr_path: &Path,
+    working_dir: &Path,
+) -> Result<String> {
+    if let Some(parent) = stdout_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let stdout_file = fs::File::create(stdout_path)?;
+    let stderr_file = fs::File::create(stderr_path)?;
+    let mut cmd = if let Some(setsid_bin) = find_binary("setsid") {
+        let mut c = Command::new(setsid_bin);
+        c.arg("bash").arg(script_path);
+        c
+    } else {
+        let mut c = Command::new("bash");
+        c.arg(script_path);
+        c
+    };
+    let child = cmd
+        .current_dir(working_dir)
+        .stdin(Stdio::null())
+        .stdout(stdout_file)
+        .stderr(stderr_file)
+        .spawn()
+        .context("failed to spawn detached local job process")?;
+    Ok(format!("local-pid-{}", child.id()))
+}
+
+pub fn submit_rendered_job(
+    rendered: &RenderedJobFiles,
+    profile: &SchedulerProfile,
+    working_dir: &Path,
+) -> Result<String> {
+    write_rendered_script(rendered)?;
+    let script_path = Path::new(&rendered.script_path);
 
     match profile.kind {
         SchedulerKind::Donau => {
@@ -320,23 +367,21 @@ pub fn submit_rendered_job(
             parse_pbs_sge_submit_id(&combined)
                 .ok_or_else(|| anyhow!("qsub 无法解析作业号: {combined}"))
         }
-        SchedulerKind::Local => {
-            let stdout_file = fs::File::create(&rendered.stdout_path)?;
-            let stderr_file = fs::File::create(&rendered.stderr_path)?;
-            let child = Command::new("bash")
-                .arg(script_path)
-                .current_dir(working_dir)
-                .stdout(stdout_file)
-                .stderr(stderr_file)
-                .spawn()
-                .context("failed to spawn local job process")?;
-            Ok(format!("local-pid-{}", child.id()))
-        }
+        SchedulerKind::Local => spawn_local_script(
+            script_path,
+            Path::new(&rendered.stdout_path),
+            Path::new(&rendered.stderr_path),
+            working_dir,
+        ),
+        SchedulerKind::Manual => Ok("manual-external".to_string()),
         SchedulerKind::Custom => {
             let cfg = profile
                 .custom
                 .as_ref()
                 .ok_or_else(|| anyhow!("Custom Profile 缺少 custom 命令配置"))?;
+            if cfg.submit_cmd.trim().is_empty() {
+                bail!("自定义调度器缺少提交命令 (submitCmd)");
+            }
             let cmd_str = expand_custom_template(
                 &cfg.submit_cmd,
                 profile,
@@ -354,8 +399,11 @@ pub fn submit_rendered_job(
             if !out.status.success() {
                 bail!("自定义调度器提交失败: {combined}");
             }
-            parse_custom_submit_id(&combined, &cfg.job_id_regex)
-                .ok_or_else(|| anyhow!("自定义调度器无法按正则提取作业号: {combined}"))
+            if cfg.job_id_regex.trim().is_empty() {
+                return Ok(format!("custom-sentinel-{}", &Uuid::new_v4().to_string()[..8]));
+            }
+            Ok(parse_custom_submit_id(&combined, &cfg.job_id_regex)
+                .unwrap_or_else(|| format!("custom-sentinel-{}", &Uuid::new_v4().to_string()[..8])))
         }
     }
 }
@@ -379,14 +427,11 @@ pub fn query_job_status(
         SchedulerKind::Slurm => query_slurm_status(external_job_id),
         SchedulerKind::Lsf => query_lsf_status(external_job_id),
         SchedulerKind::Pbs | SchedulerKind::Sge => query_pbs_sge_status(external_job_id),
-        SchedulerKind::Local => query_local_status(external_job_id),
+        SchedulerKind::Local => query_local_status(external_job_id, sentinel_path),
+        SchedulerKind::Manual => query_sentinel_only_status(sentinel_path),
         SchedulerKind::Custom => profile
-            .and_then(|p| p.custom.as_ref().map(|c| query_custom_status(external_job_id, p, c)))
-            .unwrap_or(JobStatusSample {
-                state: JobState::Unknown,
-                raw_status: Some("missing custom scheduler config".into()),
-                exit_code: None,
-            }),
+            .and_then(|p| p.custom.as_ref().map(|c| query_custom_status(external_job_id, p, c, sentinel_path)))
+            .unwrap_or_else(|| query_sentinel_only_status(sentinel_path)),
     };
 
     if matches!(queried.state, JobState::Unknown)
@@ -450,16 +495,24 @@ pub fn cancel_job(
         }
         SchedulerKind::Local => {
             if let Some(pid_str) = external_job_id.strip_prefix("local-pid-") {
+                // Kill entire detached process group first (-PGID), then fallback to PID.
+                let pgid = format!("-{pid_str}");
+                let _ = Command::new("kill").args(["-TERM", &pgid]).output();
                 let _ = Command::new("kill").args(["-TERM", pid_str]).output();
             }
             Ok(())
         }
+        SchedulerKind::Manual => Ok(()),
         SchedulerKind::Custom => {
-            let p = profile.ok_or_else(|| anyhow!("缺少 Profile 配置"))?;
-            let cfg = p
-                .custom
-                .as_ref()
-                .ok_or_else(|| anyhow!("缺少 custom 调度配置"))?;
+            let Some(p) = profile else {
+                return Ok(());
+            };
+            let Some(cfg) = p.custom.as_ref() else {
+                return Ok(());
+            };
+            if cfg.cancel_cmd.trim().is_empty() {
+                return Ok(());
+            }
             let cmd_str =
                 expand_custom_template(&cfg.cancel_cmd, p, None, Some(external_job_id), None, None);
             let out = Command::new("bash").args(["-lc", &cmd_str]).output()?;
@@ -547,32 +600,75 @@ fn query_pbs_sge_status(job_id: &str) -> JobStatusSample {
     parse_pbs_sge_status_output(&combined_output(&out))
 }
 
-fn query_local_status(job_id: &str) -> JobStatusSample {
+fn query_sentinel_only_status(sentinel_path: &Path) -> JobStatusSample {
+    if let Some(sentinel) = read_sentinel(sentinel_path) {
+        return sentinel;
+    }
+    JobStatusSample {
+        state: JobState::Queued,
+        raw_status: Some("awaiting-sentinel".into()),
+        exit_code: None,
+    }
+}
+
+fn query_local_status(job_id: &str, sentinel_path: &Path) -> JobStatusSample {
+    if job_id == "local-queued" {
+        return JobStatusSample {
+            state: JobState::Queued,
+            raw_status: Some("local-queue-waiting".into()),
+            exit_code: None,
+        };
+    }
     let Some(pid_str) = job_id.strip_prefix("local-pid-") else {
         return unknown("invalid local pid");
     };
-    let proc_path = Path::new("/proc").join(pid_str);
-    if proc_path.exists() {
-        JobStatusSample {
-            state: JobState::Running,
-            raw_status: Some(format!("pid:{pid_str}:alive")),
-            exit_code: None,
+    let proc_stat = Path::new("/proc").join(pid_str).join("stat");
+    if let Ok(stat_text) = fs::read_to_string(&proc_stat) {
+        // Parse process state after closing ')' of comm field; 'Z' means zombie (already exited)
+        let is_zombie = stat_text
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            == Some("Z");
+        if !is_zombie {
+            return JobStatusSample {
+                state: JobState::Running,
+                raw_status: Some(format!("pid:{pid_str}:alive")),
+                exit_code: None,
+            };
         }
-    } else {
-        unknown("local process exited")
     }
+    if let Some(sentinel) = read_sentinel(sentinel_path) {
+        if sentinel.state.is_terminal() {
+            return sentinel;
+        }
+        // Process disappeared without running EXIT trap (e.g., SIGKILL / OOM kill)
+        return JobStatusSample {
+            state: JobState::Failed,
+            raw_status: Some(format!("pid:{pid_str}:killed-no-exit-trap")),
+            exit_code: Some(137),
+        };
+    }
+    unknown("local process exited")
 }
 
 fn query_custom_status(
     job_id: &str,
     profile: &SchedulerProfile,
     cfg: &CustomSchedulerConfig,
+    sentinel_path: &Path,
 ) -> JobStatusSample {
+    if cfg.status_cmd.trim().is_empty() || job_id.starts_with("custom-sentinel-") {
+        return query_sentinel_only_status(sentinel_path);
+    }
     let cmd_str = expand_custom_template(&cfg.status_cmd, profile, None, Some(job_id), None, None);
     let Ok(out) = Command::new("bash").args(["-lc", &cmd_str]).output() else {
-        return unknown("custom status_cmd exec failed");
+        return query_sentinel_only_status(sentinel_path);
     };
-    parse_custom_status_output(&combined_output(&out), cfg)
+    let parsed = parse_custom_status_output(&combined_output(&out), cfg);
+    if matches!(parsed.state, JobState::Unknown) {
+        return query_sentinel_only_status(sentinel_path);
+    }
+    parsed
 }
 
 pub fn parse_donau_submit_id(output: &str) -> Option<String> {

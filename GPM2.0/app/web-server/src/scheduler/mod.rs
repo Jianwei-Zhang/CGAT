@@ -17,6 +17,7 @@ pub enum SchedulerKind {
     Pbs,
     Sge,
     Local,
+    Manual,
     Custom,
 }
 
@@ -29,6 +30,7 @@ impl SchedulerKind {
             Self::Pbs => "pbs",
             Self::Sge => "sge",
             Self::Local => "local",
+            Self::Manual => "manual",
             Self::Custom => "custom",
         }
     }
@@ -40,13 +42,14 @@ impl SchedulerKind {
             Self::Lsf => "IBM LSF (bsub/bjobs)",
             Self::Pbs => "PBS Pro / Torque (qsub/qstat)",
             Self::Sge => "Sun/Univa Grid Engine (qsub/qstat)",
-            Self::Local => "本机进程 (Local)",
+            Self::Local => "本机排队执行 (Local)",
+            Self::Manual => "仅生成脚本 · 外部提交追踪 (Manual)",
             Self::Custom => "自定义调度器 (Custom)",
         }
     }
 
     pub fn is_cluster(&self) -> bool {
-        !matches!(self, Self::Local)
+        !matches!(self, Self::Local | Self::Manual)
     }
 }
 
@@ -71,6 +74,8 @@ pub struct EnvironmentCapabilities {
     pub os: String,
     pub cpu_count: usize,
     pub is_cluster_environment: bool,
+    #[serde(default)]
+    pub suspected_login_node: bool,
     pub default_scheduler: SchedulerKind,
     pub detected_schedulers: Vec<DetectedScheduler>,
     pub server_root: Option<String>,
@@ -82,7 +87,9 @@ pub struct EnvironmentCapabilities {
 #[serde(rename_all = "camelCase")]
 pub struct CustomSchedulerConfig {
     pub submit_cmd: String,
+    #[serde(default)]
     pub status_cmd: String,
+    #[serde(default)]
     pub cancel_cmd: String,
     #[serde(default = "default_job_id_regex")]
     pub job_id_regex: String,
@@ -120,9 +127,9 @@ fn default_cancelled_pattern() -> String {
 impl Default for CustomSchedulerConfig {
     fn default() -> Self {
         Self {
-            submit_cmd: "bash -lc 'echo JOB_ID=local-custom-1 && bash {{script}}'".into(),
-            status_cmd: "bash -lc 'echo COMPLETED'".into(),
-            cancel_cmd: "bash -lc 'echo cancelled {{job_id}}'".into(),
+            submit_cmd: "my_submit {{script}}".into(),
+            status_cmd: String::new(),
+            cancel_cmd: String::new(),
             job_id_regex: default_job_id_regex(),
             queued_pattern: default_queued_pattern(),
             running_pattern: default_running_pattern(),
@@ -337,6 +344,7 @@ pub fn detect_environment(server_root: Option<&Path>) -> EnvironmentCapabilities
     }
 
     let is_cluster_environment = !detected.is_empty();
+    let suspected_login_node = is_suspected_login_node(&hostname, is_cluster_environment);
     let default_scheduler = detected
         .first()
         .map(|d| d.kind)
@@ -352,8 +360,13 @@ pub fn detect_environment(server_root: Option<&Path>) -> EnvironmentCapabilities
         queues: vec![],
         notes: if is_cluster_environment {
             vec!["检测到集群调度器：默认禁止在登录节点以 Local 模式运行重计算作业，仅允许探针测试或显式开启。".into()]
+        } else if suspected_login_node {
+            vec![
+                "未检测到常见集群调度器（Slurm/LSF/Donau/PBS/SGE），但当前节点疑似共享登录节点。".into(),
+                "若是个人/实验室独立服务器，可直接本机排队执行（支持断线后台续跑与自动串行排队）；若是未知调度器集群，请选「仅生成脚本 · 外部提交追踪」或填 1 行自定义提交命令。".into(),
+            ]
         } else {
-            vec!["单机/工作站环境：可直接本机受控进程运行。".into()]
+            vec!["独立 Linux 服务器 / 工作站模式：默认启用本机独立进程组（断线不中断）与内置重计算串行排队。".into()]
         },
     });
 
@@ -368,12 +381,27 @@ pub fn detect_environment(server_root: Option<&Path>) -> EnvironmentCapabilities
         os,
         cpu_count,
         is_cluster_environment,
+        suspected_login_node,
         default_scheduler,
         detected_schedulers: detected,
         server_root: server_root.map(|p| p.to_string_lossy().into_owned()),
         server_run_script,
         detected_at: chrono::Utc::now().to_rfc3339(),
     }
+}
+
+pub fn is_suspected_login_node(hostname: &str, is_cluster_environment: bool) -> bool {
+    if is_cluster_environment {
+        return true;
+    }
+    let lower = hostname.trim().to_ascii_lowercase();
+    let looks_like_login = [
+        "login", "ln0", "ln1", "ln2", "mn0", "mn1", "mn2", "cli-", "head", "master", "mu0",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix) || lower.contains(&format!("-{prefix}")));
+    let has_hpc_modules = std::env::var("LMOD_CMD").is_ok() || std::env::var("MODULESHOME").is_ok();
+    looks_like_login || has_hpc_modules
 }
 
 pub fn find_binary(name: &str) -> Option<String> {
@@ -520,7 +548,10 @@ fn detect_pbs_or_sge() -> Option<DetectedScheduler> {
 fn run_probe_line(bin: &str, args: &[&str]) -> Option<String> {
     run_probe_lines(bin, args)?
         .into_iter()
-        .find(|line| !line.trim().is_empty())
+        .find(|line| {
+            let t = line.trim();
+            !t.is_empty() && !t.chars().all(|c| matches!(c, '*' | '-' | '=' | ' '))
+        })
 }
 
 fn run_probe_lines(bin: &str, args: &[&str]) -> Option<Vec<String>> {

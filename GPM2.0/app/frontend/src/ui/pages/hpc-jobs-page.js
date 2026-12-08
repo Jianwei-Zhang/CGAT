@@ -30,8 +30,9 @@ const SCHEDULER_KINDS = [
   { value: "lsf", label: "IBM LSF (bsub/bjobs)" },
   { value: "pbs", label: "PBS Pro / Torque (qsub/qstat)" },
   { value: "sge", label: "Sun/Univa Grid Engine (qsub/qstat)" },
-  { value: "local", label: "本机进程 (Local)" },
-  { value: "custom", label: "自定义调度器 (Custom)" },
+  { value: "local", label: "本机排队执行 (Local · 独立服务器)" },
+  { value: "manual", label: "仅生成脚本 · 外部提交追踪 (Manual)" },
+  { value: "custom", label: "自定义调度器 (Custom · 只需 1 行提交命令)" },
 ];
 
 const GAP_TOOL_OPTIONS = [
@@ -78,9 +79,9 @@ function kindLabel(kind, isEn) {
 
 function defaultCustomConfig() {
   return {
-    submitCmd: "bash -lc 'echo JOB_ID=custom-1 && bash {{script}}'",
-    statusCmd: "bash -lc 'echo COMPLETED'",
-    cancelCmd: "bash -lc 'echo cancelled {{job_id}}'",
+    submitCmd: "my_submit {{script}}",
+    statusCmd: "",
+    cancelCmd: "",
     jobIdRegex: "([A-Za-z0-9_.-]+)",
     queuedPattern: "(?i)\\b(PEND|PENDING|QUEUED|PD|QW|Q|WAIT)\\b",
     runningPattern: "(?i)\\b(RUN|RUNNING|R|STARTED|EXECUTING)\\b",
@@ -264,6 +265,17 @@ export function renderHpcJobsPage(state) {
         </button>
       </div>
 
+      ${env && !env.isClusterEnvironment ? `
+        <div class="${env.suspectedLoginNode ? "hpc-pill hpc-pill-warn" : "hpc-direct-open-bar"}">
+          ${env.suspectedLoginNode
+            ? (isEn
+              ? "No built-in cluster scheduler detected, but this host resembles a shared login node. If this is your own standalone server, Local mode runs detached with a built-in serial queue; if it is an unknown-scheduler cluster, select 'Manual (Generate Script & Track)' or add a 1-line Custom submit command."
+              : "提示：未检测到常见集群调度器（Donau/Slurm/LSF/PBS/SGE），且当前主机疑似共享登录节点。若是个人/实验室独立服务器，可直接本机排队执行（断线不中断）；若是冷门调度器集群，请选「仅生成脚本 · 外部提交追踪」或在调度器配置中仅填 1 行提交命令。")
+            : (isEn
+              ? "Standalone Linux Server Mode: Local execution uses detached process groups (survives SSH disconnect) with a built-in serial queue for heavy jobs."
+              : "独立 Linux 服务器模式（无作业调度器）：默认本机后台独立进程组执行（关闭 SSH 不中断任务），并内置重计算任务串行排队以防内存溢出。")}
+        </div>
+      ` : ""}
       ${hpc.directOpenMessage ? `<div class="hpc-direct-open-bar">${escapeHtml(hpc.directOpenMessage)}</div>` : ""}
       ${hpc.error ? `<div class="spp-error">${escapeHtml(hpc.error)}</div>` : ""}
 
@@ -809,12 +821,12 @@ function renderProfileEditor(p, isEn) {
         <input type="number" min="1" max="512" name="cpus" value="${Number(p.cpus || 16)}" />
       </div>
       <div class="hpc-field">
-        <label>${isEn ? "Memory (GB)" : "内存 (GB)"}</label>
-        <input type="number" min="1" max="4096" name="memoryGb" value="${Number(p.memoryGb || 64)}" />
+        <label>${isEn ? "Memory (GB, 0 = auto/unrestricted)" : "内存 (GB，0 表示不限/自动)"}</label>
+        <input type="number" min="0" max="4096" name="memoryGb" value="${Number(p.memoryGb ?? 0)}" />
       </div>
       <div class="hpc-field">
-        <label>${isEn ? "Walltime" : "最大运行时间"}</label>
-        <input name="walltime" value="${escapeHtml(p.walltime || "24:00:00")}" placeholder="24:00:00" />
+        <label>${isEn ? "Walltime (optional)" : "最大运行时间（可留空）"}</label>
+        <input name="walltime" value="${escapeHtml(p.walltime ?? "")}" placeholder="24:00:00" />
       </div>
       <div class="hpc-field">
         <label>${isEn ? "Account / Project" : "计费组 / 项目号"}</label>
@@ -839,20 +851,20 @@ function renderProfileEditor(p, isEn) {
       ${p.kind === "custom" ? `
         <div class="hpc-custom-box">
           <div class="hpc-field is-full">
-            <label>${isEn ? "Custom Submit Command ({{script}}, {{queue}}, {{cpus}}, {{memory_gb}}, {{walltime}})" : "自定义提交命令（支持 {{script}} {{queue}} {{cpus}} {{memory_gb}}）"}</label>
-            <input name="customSubmitCmd" value="${escapeHtml(custom.submitCmd)}" required />
+            <label>${isEn ? "Custom Submit Command (required; supports {{script}}, {{queue}}, {{cpus}}, {{memory_gb}})" : "自定义提交命令（必填，如 jhsub {{script}}；留空下方各项将自动用哨兵追踪）"}</label>
+            <input name="customSubmitCmd" value="${escapeHtml(custom.submitCmd)}" placeholder="e.g. jhsub {{script}}" required />
           </div>
           <div class="hpc-field is-full">
-            <label>${isEn ? "Custom Status Command ({{job_id}})" : "自定义查询状态命令（支持 {{job_id}}）"}</label>
-            <input name="customStatusCmd" value="${escapeHtml(custom.statusCmd)}" required />
+            <label>${isEn ? "Custom Status Command (optional — leave empty to auto-track via sentinel)" : "自定义查询状态命令（选填 — 留空时自动通过脚本哨兵追踪运行与完成状态）"}</label>
+            <input name="customStatusCmd" value="${escapeHtml(custom.statusCmd || "")}" placeholder="${isEn ? "optional" : "选填，留空自动哨兵追踪"}" />
           </div>
           <div class="hpc-field is-full">
-            <label>${isEn ? "Custom Cancel Command ({{job_id}})" : "自定义取消命令（支持 {{job_id}}）"}</label>
-            <input name="customCancelCmd" value="${escapeHtml(custom.cancelCmd)}" required />
+            <label>${isEn ? "Custom Cancel Command (optional)" : "自定义取消命令（选填）"}</label>
+            <input name="customCancelCmd" value="${escapeHtml(custom.cancelCmd || "")}" placeholder="${isEn ? "optional" : "选填"}" />
           </div>
           <div class="hpc-field is-full">
-            <label>${isEn ? "Job ID Extraction Regex (group 1)" : "作业号提取正则（第 1 捕获组）"}</label>
-            <input name="customJobIdRegex" value="${escapeHtml(custom.jobIdRegex)}" />
+            <label>${isEn ? "Job ID Extraction Regex (optional)" : "作业号提取正则（选填）"}</label>
+            <input name="customJobIdRegex" value="${escapeHtml(custom.jobIdRegex || "")}" />
           </div>
         </div>
       ` : ""}
@@ -909,6 +921,16 @@ function renderJobDetail(job, hpc, isEn) {
     ${reports.length > 1 ? `
       <div class="hpc-tabs">
         ${reports.map((r) => `<a class="button ghost hpc-mini-link" href="${escapeHtml(r.url)}" target="_blank" rel="noopener">${escapeHtml(r.title)}</a>`).join("")}
+      </div>
+    ` : ""}
+    ${job.schedulerKind === "manual" && job.state === "queued" ? `
+      <div class="hpc-direct-open-bar">
+        <span>
+          ${isEn
+            ? "Script ready for external submission. Run it with your cluster's submit command — progress, logs & reports will track automatically:"
+            : "脚本已就绪，请用您集群的任意命令提交下方脚本（开始执行后，面板会自动追踪进度条、日志与全过程报告）："}
+          <code>${escapeHtml(job.scriptPath)}</code>
+        </span>
       </div>
     ` : ""}
     ${job.serverWorkspaceRoot ? `<div class="hpc-env-meta"><span>${isEn ? "Workspace:" : "工作区："} <code>${escapeHtml(job.serverWorkspaceRoot)}</code></span></div>` : ""}
@@ -1361,6 +1383,23 @@ export function bindHpcJobsPage(host, store) {
     }
 
     if (event.target.closest("[data-hpc-pipe-submit]")) {
+      const targetProfile = (current.profiles || []).find((p) => p.id === (draft.profileId || ""))
+        || (current.profiles || []).find((p) => p.isDefault)
+        || (current.profiles || [])[0];
+      if (
+        targetProfile?.kind === "local"
+        && current.environment
+        && !current.environment.isClusterEnvironment
+        && current.environment.suspectedLoginNode
+      ) {
+        const okLocal = await requestAppConfirm(
+          isEn
+            ? "No cluster scheduler was detected, and this host resembles a shared login node. Confirm running this heavy job locally (detached with serial queue)? If this is an unknown-scheduler cluster, cancel and switch to 'Manual (Generate Script & Track)'."
+            : "未检测到常见集群调度器，且当前主机疑似共享登录节点。确定在本机直接后台运行该重计算任务吗？（若为未知调度器集群，建议点取消并改选「仅生成脚本 · 外部提交追踪」）",
+          { locale: state.locale },
+        );
+        if (!okLocal) return;
+      }
       if (draft.inputStagingMode === "move") {
         const confirmed = await requestAppConfirm(
           isEn
@@ -1562,8 +1601,8 @@ export function bindHpcJobsPage(host, store) {
       isDefault: fd.get("isDefault") === "on",
       queue: String(fd.get("queue") || "").trim(),
       cpus: Number(fd.get("cpus") || 16),
-      memoryGb: Number(fd.get("memoryGb") || 64),
-      walltime: String(fd.get("walltime") || "24:00:00").trim(),
+      memoryGb: fd.get("memoryGb") === "" ? 0 : Number(fd.get("memoryGb") ?? 0),
+      walltime: String(fd.get("walltime") ?? "").trim(),
       account: String(fd.get("account") || "").trim(),
       archHint: String(fd.get("archHint") || "").trim(),
       condaEnv: String(fd.get("condaEnv") || "").trim(),
@@ -1575,7 +1614,7 @@ export function bindHpcJobsPage(host, store) {
             submitCmd: String(fd.get("customSubmitCmd") || "").trim(),
             statusCmd: String(fd.get("customStatusCmd") || "").trim(),
             cancelCmd: String(fd.get("customCancelCmd") || "").trim(),
-            jobIdRegex: String(fd.get("customJobIdRegex") || "([A-Za-z0-9_.-]+)").trim(),
+            jobIdRegex: String(fd.get("customJobIdRegex") || "").trim(),
           }
         : null,
       allowLocalOnCluster: false,

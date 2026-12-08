@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use super::adapters::{
     cancel_job as adapter_cancel_job, enforce_login_node_policy, query_job_status,
-    render_job_script, submit_rendered_job,
+    render_job_script, spawn_local_script, submit_rendered_job, write_rendered_script,
 };
 use super::profiles::ProfileStore;
 use super::{
@@ -158,25 +158,56 @@ impl JobManager {
         }
 
         let now = chrono::Utc::now().to_rfc3339();
-        let submit_result = submit_rendered_job(&rendered, profile, &spec.working_dir);
-        let (state, external_job_id, error_message, finished_at) = match submit_result {
-            Ok(ext_id) => (
-                if profile.kind == SchedulerKind::Local {
-                    JobState::Running
-                } else {
-                    JobState::Queued
-                },
-                Some(ext_id),
-                None,
-                None,
-            ),
-            Err(err) => (
-                JobState::Failed,
-                None,
-                Some(format!("{err:#}")),
-                Some(now.clone()),
-            ),
-        };
+        let should_queue_locally = profile.kind == SchedulerKind::Local
+            && spec.kind.is_heavy_compute()
+            && self.count_running_local_heavy_jobs()? >= local_max_concurrent();
+
+        let (state, external_job_id, error_message, finished_at, stage_summary) =
+            if should_queue_locally {
+                match write_rendered_script(&rendered) {
+                    Ok(()) => (
+                        JobState::Queued,
+                        Some("local-queued".to_string()),
+                        None,
+                        None,
+                        Some("本机排队中（等待前序重计算任务完成）".to_string()),
+                    ),
+                    Err(err) => (
+                        JobState::Failed,
+                        None,
+                        Some(format!("{err:#}")),
+                        Some(now.clone()),
+                        Some("写入脚本失败".to_string()),
+                    ),
+                }
+            } else {
+                let submit_result = submit_rendered_job(&rendered, profile, &spec.working_dir);
+                match submit_result {
+                    Ok(ext_id) => {
+                        let st = if profile.kind == SchedulerKind::Local {
+                            JobState::Running
+                        } else {
+                            JobState::Queued
+                        };
+                        let summary = match profile.kind {
+                            SchedulerKind::Local => "本机运行中（独立后台进程组，断线不中断）".into(),
+                            SchedulerKind::Manual => format!(
+                                "脚本已生成，请手动提交：{}（运行后自动追踪进度与报告）",
+                                rendered.script_path
+                            ),
+                            _ => "已提交，等待调度器分配节点".into(),
+                        };
+                        (st, Some(ext_id), None, None, Some(summary))
+                    }
+                    Err(err) => (
+                        JobState::Failed,
+                        None,
+                        Some(format!("{err:#}")),
+                        Some(now.clone()),
+                        Some("提交失败".into()),
+                    ),
+                }
+            };
 
         let record = JobRecord {
             id: spec.id,
@@ -194,12 +225,7 @@ impl JobManager {
             working_dir: spec.working_dir.to_string_lossy().into_owned(),
             project_workspace_root: spec.project_workspace_root,
             server_workspace_root: spec.server_workspace_root,
-            stage_summary: Some(match state {
-                JobState::Queued => "已提交，等待调度器分配节点".into(),
-                JobState::Running => "正在执行".into(),
-                JobState::Failed => "提交失败".into(),
-                _ => state.as_str().into(),
-            }),
+            stage_summary,
             exit_code: None,
             raw_status: None,
             error_message,
@@ -212,6 +238,73 @@ impl JobManager {
         self.insert_job(&record)?;
         self.emit_job_update(&record);
         Ok(record)
+    }
+
+    fn count_running_local_heavy_jobs(&self) -> Result<usize> {
+        let count = self
+            .list_jobs(200)?
+            .into_iter()
+            .filter(|j| {
+                j.scheduler_kind == SchedulerKind::Local
+                    && j.kind.is_heavy_compute()
+                    && j.state == JobState::Running
+            })
+            .count();
+        Ok(count)
+    }
+
+    pub fn dispatch_queued_local_jobs(&self) -> Result<usize> {
+        let limit = local_max_concurrent();
+        let mut running = self.count_running_local_heavy_jobs()?;
+        if running >= limit {
+            return Ok(0);
+        }
+        let mut queued: Vec<JobRecord> = self
+            .list_jobs(200)?
+            .into_iter()
+            .filter(|j| {
+                j.scheduler_kind == SchedulerKind::Local
+                    && j.state == JobState::Queued
+                    && j.external_job_id.as_deref() == Some("local-queued")
+            })
+            .collect();
+        // FIFO order: oldest created_at first
+        queued.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+
+        let mut started = 0usize;
+        for mut job in queued {
+            if running >= limit {
+                break;
+            }
+            let now = chrono::Utc::now().to_rfc3339();
+            match spawn_local_script(
+                Path::new(&job.script_path),
+                Path::new(&job.stdout_path),
+                Path::new(&job.stderr_path),
+                Path::new(&job.working_dir),
+            ) {
+                Ok(pid_id) => {
+                    job.state = JobState::Running;
+                    job.external_job_id = Some(pid_id);
+                    job.stage_summary = Some("本机运行中（队列已自动拉起）".into());
+                    job.updated_at = now;
+                    self.update_job_status(&job)?;
+                    self.emit_job_update(&job);
+                    running += 1;
+                    started += 1;
+                }
+                Err(err) => {
+                    job.state = JobState::Failed;
+                    job.error_message = Some(format!("{err:#}"));
+                    job.stage_summary = Some("本机队列拉起失败".into());
+                    job.updated_at = now.clone();
+                    job.finished_at = Some(now);
+                    self.update_job_status(&job)?;
+                    self.emit_job_update(&job);
+                }
+            }
+        }
+        Ok(started)
     }
 
     pub fn list_jobs(&self, limit: usize) -> Result<Vec<JobRecord>> {
@@ -271,6 +364,9 @@ impl JobManager {
         job.finished_at = Some(now);
         self.update_job_status(&job)?;
         self.emit_job_update(&job);
+        if job.scheduler_kind == SchedulerKind::Local {
+            let _ = self.dispatch_queued_local_jobs();
+        }
         Ok(job)
     }
 
@@ -378,6 +474,7 @@ impl JobManager {
                 changed += 1;
             }
         }
+        changed += self.dispatch_queued_local_jobs()?;
         Ok(changed)
     }
 
@@ -588,11 +685,12 @@ impl JobManager {
         let conn = open_jobs_db(&self.db_path)?;
         conn.execute(
             "UPDATE hpc_jobs
-             SET state = ?1, stage_summary = ?2, exit_code = ?3, raw_status = ?4,
-                 error_message = ?5, metadata_json = ?6, updated_at = ?7, finished_at = ?8
-             WHERE id = ?9",
+             SET state = ?1, external_job_id = ?2, stage_summary = ?3, exit_code = ?4, raw_status = ?5,
+                 error_message = ?6, metadata_json = ?7, updated_at = ?8, finished_at = ?9
+             WHERE id = ?10",
             params![
                 record.state.as_str(),
+                record.external_job_id,
                 record.stage_summary,
                 record.exit_code,
                 record.raw_status,
@@ -674,6 +772,7 @@ fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {
         "lsf" => SchedulerKind::Lsf,
         "pbs" => SchedulerKind::Pbs,
         "sge" => SchedulerKind::Sge,
+        "manual" => SchedulerKind::Manual,
         "custom" => SchedulerKind::Custom,
         _ => SchedulerKind::Local,
     };
@@ -704,10 +803,171 @@ fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {
     })
 }
 
+fn local_max_concurrent() -> usize {
+    std::env::var("CGAT_LOCAL_MAX_CONCURRENT")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scheduler::detect_environment;
+    use crate::scheduler::{CustomSchedulerConfig, detect_environment};
+
+    #[test]
+    fn local_heavy_jobs_queue_serially_and_promote_automatically() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = detect_environment(None);
+        env.is_cluster_environment = false;
+        env.default_scheduler = SchedulerKind::Local;
+        let profiles = ProfileStore::load_or_init(dir.path(), &env).unwrap();
+        let (tx, _rx) = broadcast::channel(32);
+        let manager = JobManager::open(dir.path(), profiles, env, tx).unwrap();
+        let local = manager.profiles().default_profile().unwrap();
+
+        let make_spec = |id: &str, body: &str| {
+            let sdir = manager.jobs_root().join(id);
+            fs::create_dir_all(&sdir).unwrap();
+            JobSpec {
+                id: id.into(),
+                kind: JobKind::ServerPipeline,
+                title: id.into(),
+                job_name: id.into(),
+                working_dir: sdir.clone(),
+                script_dir: sdir,
+                body_commands: body.into(),
+                project_workspace_root: None,
+                server_workspace_root: None,
+                metadata: json!({}),
+            }
+        };
+
+        let j1 = manager
+            .submit_job(make_spec("local-q1", "sleep 0.4 && echo job1-ok"), &local, None)
+            .unwrap();
+        let j2 = manager
+            .submit_job(make_spec("local-q2", "echo job2-ok"), &local, None)
+            .unwrap();
+        assert_eq!(j1.state, JobState::Running);
+        assert_eq!(j2.state, JobState::Queued);
+        assert_eq!(j2.external_job_id.as_deref(), Some("local-queued"));
+
+        for _ in 0..50 {
+            let _ = manager.poll_active_jobs_once();
+            let s1 = manager.get_job(&j1.id).unwrap().unwrap();
+            let s2 = manager.get_job(&j2.id).unwrap().unwrap();
+            if s1.state == JobState::Succeeded && s2.state == JobState::Succeeded {
+                let log2 = manager.read_job_log(&j2.id, "stdout", 4096).unwrap();
+                assert!(log2.content.contains("job2-ok"));
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("queued local jobs did not both finish in time");
+    }
+
+    #[test]
+    fn manual_external_script_tracks_sentinel_and_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = detect_environment(None);
+        let profiles = ProfileStore::load_or_init(dir.path(), &env).unwrap();
+        let (tx, _rx) = broadcast::channel(32);
+        let manager = JobManager::open(dir.path(), profiles, env, tx).unwrap();
+        let manual = SchedulerProfile {
+            id: "manual-1".into(),
+            name: "Manual External".into(),
+            kind: SchedulerKind::Manual,
+            is_default: false,
+            queue: String::new(),
+            cpus: 4,
+            memory_gb: 0,
+            walltime: String::new(),
+            account: String::new(),
+            arch_hint: String::new(),
+            conda_env: String::new(),
+            setup_commands: vec![],
+            extra_directives: vec![],
+            custom: None,
+            allow_local_on_cluster: false,
+        };
+        let sdir = manager.jobs_root().join("manual-job-1");
+        fs::create_dir_all(&sdir).unwrap();
+        let job = manager
+            .submit_job(
+                JobSpec {
+                    id: "manual-job-1".into(),
+                    kind: JobKind::ServerPipeline,
+                    title: "Manual Test".into(),
+                    job_name: "manual_test".into(),
+                    working_dir: sdir.clone(),
+                    script_dir: sdir,
+                    body_commands: "echo external-scheduler-ran".into(),
+                    project_workspace_root: None,
+                    server_workspace_root: None,
+                    metadata: json!({}),
+                },
+                &manual,
+                None,
+            )
+            .unwrap();
+        assert_eq!(job.state, JobState::Queued);
+        assert_eq!(job.external_job_id.as_deref(), Some("manual-external"));
+
+        // Simulate user running the generated script via any unknown external scheduler
+        let status = std::process::Command::new("bash")
+            .arg(&job.script_path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        manager.poll_active_jobs_once().unwrap();
+        let latest = manager.get_job(&job.id).unwrap().unwrap();
+        assert_eq!(latest.state, JobState::Succeeded);
+        let log = manager.read_job_log(&job.id, "stdout", 4096).unwrap();
+        assert!(log.content.contains("external-scheduler-ran"));
+    }
+
+    #[test]
+    fn one_line_custom_scheduler_works_without_status_or_cancel_cmd() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = detect_environment(None);
+        let profiles = ProfileStore::load_or_init(dir.path(), &env).unwrap();
+        let (tx, _rx) = broadcast::channel(32);
+        let manager = JobManager::open(dir.path(), profiles, env, tx).unwrap();
+        let custom = manager
+            .profiles()
+            .upsert(SchedulerProfile {
+                id: "custom-1line".into(),
+                name: "One-line Custom".into(),
+                kind: SchedulerKind::Custom,
+                is_default: false,
+                queue: String::new(),
+                cpus: 2,
+                memory_gb: 0,
+                walltime: String::new(),
+                account: String::new(),
+                arch_hint: String::new(),
+                conda_env: String::new(),
+                setup_commands: vec![],
+                extra_directives: vec![],
+                custom: Some(CustomSchedulerConfig {
+                    submit_cmd: "bash {{script}} > {{stdout}} 2> {{stderr}}".into(),
+                    status_cmd: String::new(),
+                    cancel_cmd: String::new(),
+                    job_id_regex: String::new(),
+                    ..CustomSchedulerConfig::default()
+                }),
+                allow_local_on_cluster: false,
+            })
+            .unwrap();
+
+        let job = manager.submit_dry_run_probe(Some(&custom.id)).unwrap();
+        manager.poll_active_jobs_once().unwrap();
+        let latest = manager.get_job(&job.id).unwrap().unwrap();
+        assert_eq!(latest.state, JobState::Succeeded);
+    }
 
     #[test]
     fn runs_local_dry_run_probe_and_links_workspaces() {

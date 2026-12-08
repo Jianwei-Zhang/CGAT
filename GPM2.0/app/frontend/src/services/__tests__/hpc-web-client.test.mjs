@@ -220,6 +220,38 @@ test("hpc-jobs-page renders raw-data pipeline wizard and environment/VCS manager
   assert.doesNotMatch(step2ReadyHtml, /data-hpc-env-action="install_micromamba"/);
   assert.match(step2ReadyHtml, /data-hpc-env-action="install"/);
   assert.match(step2ReadyHtml, /使用 micromamba 一键安装 cgat-server 环境/);
+
+  // Standalone Linux server (no scheduler) + Manual external tracking job box
+  const standaloneHtml = renderHpcJobsPage({
+    locale: "zh",
+    hpcJobs: {
+      loaded: true,
+      activeTab: "jobs",
+      environment: {
+        hostname: "lab-workstation",
+        arch: "x86_64",
+        cpuCount: 64,
+        isClusterEnvironment: false,
+        suspectedLoginNode: false,
+        defaultScheduler: "local",
+        detectedSchedulers: [{ kind: "local", label: "本机排队执行 (Local)" }],
+      },
+      profiles: [{ id: "auto-local", name: "自动识别默认 (本机排队执行)", kind: "local", isDefault: true, cpus: 32, memoryGb: 0 }],
+      jobs: [{
+        id: "m1",
+        kind: "server_pipeline",
+        title: "External Job",
+        state: "queued",
+        schedulerKind: "manual",
+        profileName: "仅生成脚本 · 外部提交追踪 (Manual)",
+        externalJobId: "manual-external",
+        scriptPath: "/home/u/.cgat/jobs/m1/run_job.sh",
+      }],
+      selectedJobId: "m1",
+    },
+  });
+  assert.match(standaloneHtml, /独立 Linux 服务器模式/);
+  assert.match(standaloneHtml, /\/home\/u\/\.cgat\/jobs\/m1\/run_job\.sh/);
 });
 
 test("manual-refinement-card renders direct HPC cluster submit button only in hpc-web mode", () => {
