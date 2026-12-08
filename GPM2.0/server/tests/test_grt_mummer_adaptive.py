@@ -853,3 +853,56 @@ class Controls(unittest.TestCase):
         ):
             self.assertRaisesRegex(RuntimeError, "sustained critical", g._epoch)
             kill.assert_not_called()
+
+    def test_frozen_six_cohort_tail_drain_scales_within_job_reserve(self):
+        s0 = meter.JobProcSample(0, 160 * G, 159 * G, 159 * G, 300 * G, 0, "/job")
+        p = Policy(s0, 32, 24_431_995, 24 * G)
+        p.b0 = int(0.69 * G)
+        p.width = 4
+        p.recover_to = 28
+        base = engine.MemoryGate.base(6_000_000, 1_500_000)
+        cohorts = [("screen", "r", f"sat-{i}", 23) for i in range(6)]
+        for c_key in cohorts:
+            seed = Task(f"seed-{c_key[2]}", c_key, 6_000_000, base, -1)
+            for k in range(5):
+                p.stats(seed).observe(f"{c_key[2]}-{k}", base, int(8.1 * G))
+            p.stats(seed).frozen = True
+
+        # 15 heavy repeat tasks across 6 frozen cohorts, each running 1200s at 8.6 GiB RSS.
+        pending = [
+            Task(f"t-{i}", cohorts[i % 6], 6_000_000, base, i)
+            for i in range(15)
+        ]
+        running = []
+        done = 0
+        max_active = 0
+        peak_used = 0
+        for at in range(0, 8000, 10):
+            for start, t in running[:]:
+                if at - start >= 1200:
+                    p.stats(t).observe(t.key, t.base, int(8.6 * G))
+                    running.remove((start, t))
+                    done += 1
+            if done == 15:
+                break
+            active = []
+            for start, t in running:
+                rss = min(60, at - start) * int(8.6 * G) // 60
+                active.append((t, rss, rss, rss))
+            used = p.b0 + sum(r for _, r, _, _ in active)
+            peak_used = max(peak_used, used)
+            own = s0.limit - used
+            p.tick(s0._replace(at=at, own=own, bound=own), active, bool(pending))
+            for t in list(pending):
+                if p.fits(t, active, at):
+                    t.launch_upper = p.prices(t)[1]
+                    active.append((t, 0, 0, 0))
+                    running.append((at, t))
+                    pending.remove(t)
+            active_cohorts = [t.cohort for _, t in running]
+            self.assertEqual(len(active_cohorts), len(set(active_cohorts)))
+            max_active = max(max_active, len(running))
+
+        self.assertEqual(done, 15)
+        self.assertGreaterEqual(max_active, 6)
+        self.assertLessEqual(peak_used, s0.limit - p.reserve)

@@ -1627,3 +1627,272 @@ class MultiSchedulerScopeTests(unittest.TestCase):
         # First poll timeout must reflect full POLL_SECONDS after slow_epoch(),
         # not collapse to 0.01s from pre-epoch `now`.
         self.assertGreater(wait_timeouts[0], 0.15)
+
+
+class ColdPeerScalingTests(unittest.TestCase):
+    def _dmel_controller(self, sample_cls, now, *, kind="screen", width=4, own_gib=142):
+        limit = 160 * G
+        own = int(own_gib * G)
+        s = sample_cls(now, limit, own, own, 300 * G, 0, "/slurm/uid_1000/job_88/step_0")
+        legacy = MagicMock(capacity=32, tail=24_431_995)
+        legacy.base.side_effect = MemoryGate.base
+        legacy.pool = MagicMock()
+        cancel = threading.Event()
+        with patch.object(Controller, "_loop", return_value=None):
+            ctrl = Controller(legacy, cancel, "adaptive", (own, "slurm", limit), s, 24 * G)
+        ctrl.policy.b0 = int(0.69 * G)
+        ctrl.policy.width = width
+        ctrl.policy.recover_to = 28
+        return ctrl, s
+
+    def _seed_frozen_cohort(self, p, cohort, base, peak, rows=5):
+        t = Task(f"seed-{cohort[2]}-{cohort[3]}", cohort, 6_000_000, base, -1)
+        c = p.stats(t)
+        for k in range(rows):
+            c.observe(f"prior-{cohort[2]}-{cohort[3]}-{k}", base, peak)
+        c.frozen = True
+        return c
+
+    def test_dmel_05_frozen_six_cohorts_scale_beyond_two_and_ramp_width_multi_scheduler(self):
+        from server.tools.lgz_core import mummer_attempt as life
+
+        # Exact 05_Dm_nT2T grt_step2 scenario: 160 GiB job, 32 cores, b0=0.69 GiB,
+        # reserve=24 GiB, 6 frozen ordinary cohorts (h≈16.18 GiB each), 2 active,
+        # 13 pending, static≈45.69/135.31 GiB, residual≈28.48/117.84 GiB, width=4.
+        peak = int(8.09 * G)
+        live_rss = int(8.60 * G)
+        for sample_cls in (meter.FastSample, meter.JobProcSample, meter.AdmissionSample):
+            for kind in ("screen", "full"):
+                with self.subTest(meter=sample_cls.__name__, kind=kind):
+                    now = 1000.0
+                    ctrl, s = self._dmel_controller(
+                        sample_cls, now, kind=kind, width=4, own_gib=141.84
+                    )
+                    p = ctrl.policy
+                    base = MemoryGate.base(6_000_000, 1_500_000)
+                    cohorts = [(kind, "r", f"repeat-{i}", 23) for i in range(6)]
+                    for cohort in cohorts:
+                        self._seed_frozen_cohort(p, cohort, base, peak, rows=5)
+                    self.assertEqual(sum(c.frozen for c in p.cohorts.values()), 6)
+
+                    # Two active frozen cohorts (repeat-0 and repeat-1).
+                    for idx in (0, 1):
+                        t = Task(f"run-{idx}", cohorts[idx], 6_000_000, base, 1000 + idx)
+                        t.launch_upper = p.prices(t)[1]
+                        att = life.Attempt(ctrl, t)
+                        att.rss = att.peak = att.private = live_rss
+                        ctrl.active[t.ticket] = att
+
+                    # Verify initial charges match the logged 05_Dm_nT2T envelope.
+                    static0, residual0 = p.charges(0, ctrl._rows())
+                    if sample_cls is meter.JobProcSample:
+                        self.assertAlmostEqual(static0 / G, 45.69, delta=0.1)
+                        self.assertAlmostEqual(residual0 / G, 28.48, delta=0.1)
+
+                    # Queue 13 pending tasks across all 6 frozen cohorts (including duplicates
+                    # of already-active cohorts first, plus distinct cohorts repeat-2..5).
+                    ctrl.submit_task(6_000_000, 1_500_000, lambda: 0, (), "dup-0", cohorts[0])
+                    ctrl.submit_task(6_000_000, 1_500_000, lambda: 0, (), "dup-1", cohorts[1])
+                    for idx in (2, 3, 4, 5):
+                        ctrl.submit_task(6_000_000, 1_500_000, lambda: 0, (), f"peer-{idx}-a", cohorts[idx])
+                    for idx in range(6):
+                        ctrl.submit_task(6_000_000, 1_500_000, lambda: 0, (), f"peer-{idx}-b", cohorts[idx])
+                    ctrl.submit_task(6_000_000, 1_500_000, lambda: 0, (), "extra-0", cohorts[0])
+                    self.assertEqual(len(ctrl.pending), 13)
+
+                    # Check quote_wave matches live refusal and is LRU-neutral.
+                    quote = p.quote_wave(ctrl._rows(), 0)
+                    before_lru = list(p.cohorts)
+                    for w in ctrl.pending:
+                        self.assertEqual(
+                            p.fits(w.task, ctrl._rows(), now, quote=quote),
+                            p.fits(w.task, ctrl._rows(), now),
+                        )
+                    self.assertEqual(list(p.cohorts), before_lru)
+
+                    # Record steady baseline tick at `now`, then dispatch at width=4:
+                    # scales active 2 -> 4 (distinct cohorts only).
+                    p.tick(s, ctrl._rows(), True)
+                    with ctrl.lock:
+                        ctrl._dispatch(now)
+                    active_cohorts = [a.task.cohort for a in ctrl.active.values()]
+                    self.assertEqual(len(ctrl.active), 4)
+                    self.assertEqual(len(set(active_cohorts)), 4)
+                    self.assertTrue(ctrl.saturated_epoch)
+
+                    # Ramp RSS of the 2 new workers: live growth creates debt > 0, which
+                    # pauses further cold-peer expansion while RSS is actively climbing.
+                    for a in ctrl.active.values():
+                        a.rss = a.peak = a.private = live_rss
+                    used4 = p.b0 + 4 * live_rss
+                    s_ramp = s._replace(at=now + 10, own=s.limit - used4, bound=s.limit - used4)
+                    ctrl.sample = s_ramp
+                    p.tick(s_ramp, ctrl._rows(), True, saturated=ctrl.saturated_epoch)
+                    self.assertGreater(p.debt, 0)
+                    p.width = 6  # even if width were 6, nonzero debt keeps cold_peer at 2
+                    with ctrl.lock:
+                        ctrl._dispatch(s_ramp.at)
+                    self.assertEqual(len(ctrl.active), 4)
+
+                    # Restore width=4 and let RSS plateau past the 120s debt window so
+                    # saturated width=4 ramps naturally 4 -> 6 and admits cohorts 4 & 5.
+                    p.width = 4
+                    s_quiet = s_ramp._replace(at=s_ramp.at + 125)
+                    ctrl.sample = s_quiet
+                    p.tick(s_quiet, ctrl._rows(), True, saturated=True)
+                    self.assertEqual(p.width, 6)
+                    self.assertEqual(p.debt, 0)
+                    with ctrl.lock:
+                        ctrl._dispatch(s_quiet.at)
+                    active_cohorts = [a.task.cohort for a in ctrl.active.values()]
+                    self.assertEqual(len(ctrl.active), 6)
+                    self.assertEqual(len(set(active_cohorts)), 6)
+                    # All remaining pending tasks are same-cohort duplicates and stay serialized.
+                    self.assertEqual(len(ctrl.pending), 9)
+                    for w in ctrl.pending:
+                        self.assertEqual(p.refusal(w.task, ctrl._rows(), s_quiet.at), "width")
+                    p.width = 8
+                    for w in ctrl.pending:
+                        self.assertEqual(p.refusal(w.task, ctrl._rows(), s_quiet.at), "cold_peer")
+
+                    # A 7th distinct frozen cohort on JobProcSample is refused by the spike cushion
+                    # (110.4 + 16.2 + 16.2 = 142.8 > 135.3 GiB), preserving a full 1x upper cushion.
+                    if sample_cls is meter.JobProcSample:
+                        c7 = (kind, "r", "repeat-7", 23)
+                        self._seed_frozen_cohort(p, c7, base, peak, rows=5)
+                        t7 = Task("peer-7", c7, 6_000_000, base, 9999)
+                        self.assertEqual(p.refusal(t7, ctrl._rows(), s_quiet.at), "cold_peer")
+
+    def test_same_cohort_frozen_serialization_under_probe_rows_2x_upper_and_probe_width_cap(self):
+        s = sample(320, meter.JobProcSample)
+        p = Policy(s, 64, 24_431_995, 32 * G)
+        p.width = 16
+        base = MemoryGate.base(6_000_000, 1_500_000)
+
+        # Frozen ordinary cohort with < PROBE_ROWS (1 observation) still reserves 2*known upper.
+        c_young = ("full", "r", "young-0", 23)
+        self._seed_frozen_cohort(p, c_young, base, 10 * G, rows=1)
+        t_y1 = Task("y1", c_young, 6_000_000, base, 1)
+        t_y2 = Task("y2", c_young, 6_000_000, base, 2)
+        self.assertEqual(p.prices(t_y1), (20 * G, 20 * G))
+        # Same-cohort second task is ALWAYS serialized even at active=1 on 320 GiB.
+        self.assertEqual(p.refusal(t_y2, [row(t_y1)], 0), "cold_peer")
+
+        # Distinct frozen cohorts scale up to PROBE_WIDTH (8), then refuse the 9th with cold_peer.
+        active = []
+        for i in range(9):
+            cohort = ("screen", "r", f"band-{i}", 23)
+            self._seed_frozen_cohort(p, cohort, base, 6 * G, rows=5)
+            cand = Task(f"f-{i}", cohort, 6_000_000, base, 10 + i)
+            if i < 8:
+                self.assertIsNone(p.refusal(cand, active, 0))
+                active.append(row(cand))
+            else:
+                self.assertEqual(p.refusal(cand, active, 0), "cold_peer")
+        self.assertEqual(len(active), 8)
+
+        # Unmeasured/frozen tail tasks (size >= tail) still strictly enforce pilot limit 2.
+        tail_a = Task("ta", ("full", "r", "chrA", 25), 25_000_000, MemoryGate.base(25_000_000, 1_500_000), 100)
+        tail_b = Task("tb", ("full", "r", "chrB", 25), 25_000_000, MemoryGate.base(25_000_000, 1_500_000), 101)
+        tail_c = Task("tc", ("full", "r", "chrC", 25), 25_000_000, MemoryGate.base(25_000_000, 1_500_000), 102)
+        self.assertIsNone(p.refusal(tail_b, [row(tail_a)], 0))
+        self.assertEqual(p.refusal(tail_c, [row(tail_a), row(tail_b)], 0), "cold_peer")
+
+    def test_tight_scopes_unverified_host_and_nonzero_debt_alarm_brake_stay_at_two(self):
+        base = MemoryGate.base(2_000_000, 500_000)
+
+        def three_frozen(p, kind="screen", peak=2 * G):
+            tasks = []
+            for i in range(3):
+                cohort = (kind, "r", f"tight-{i}", 21)
+                self._seed_frozen_cohort(p, cohort, base, peak, rows=5)
+                tasks.append(Task(f"t-{i}", cohort, 2_000_000, base, i))
+            return tasks
+
+        # 1) Tight 16/24/32 GiB scopes across Slurm/LSF/PBS/cgroup meters stay capped at 2.
+        tight_cases = [
+            ("cgroup-16g", meter.FastSample(0, 16 * G, 15 * G, 15 * G, 64 * G, 0, "/docker/cid"), 4 * G),
+            ("slurm-24g", meter.JobProcSample(0, 24 * G, 22 * G, 22 * G, 64 * G, 0, "/slurm/uid_1/job_1/step_0"), 6 * G),
+            ("lsf-32g", meter.JobProcSample(0, 32 * G, 30 * G, 30 * G, 64 * G, 0, "/lsf/cluster/job.1"), 6 * G),
+            ("pbs-32g", meter.AdmissionSample(0, 32 * G, 30 * G, 30 * G, 64 * G, 0, "/pbs_jobs.service/jobid/1.pbs"), 4 * G),
+            ("unscoped-proc-160g", meter.ProcSample(0, 160 * G, 150 * G, 150 * G, 300 * G, 0, "/user.slice"), 24 * G),
+            ("shared-host-tight", meter.FastSample(0, 160 * G, 150 * G, 150 * G, 44 * G, 0, "/slurm/job_2"), 24 * G),
+            ("ancestor-bound-tight", meter.FastSample(0, 160 * G, 150 * G, 48 * G, 300 * G, 0, "/slurm/job_3"), 24 * G),
+        ]
+        for label, s, reserve in tight_cases:
+            with self.subTest(case=label):
+                p = Policy(s, 32, 24_431_995, reserve)
+                p.width = 8  # even if width is wide, cold_peer must stay at 2
+                t0, t1, t2 = three_frozen(p)
+                self.assertIn(p.refusal(t2, [row(t0), row(t1)], 0), ("cold_peer", "static_budget", "residual_budget"))
+                if p.within_budget(*p.charges(0, [row(t0), row(t1), row(t2)])):
+                    self.assertEqual(p.refusal(t2, [row(t0), row(t1)], 0), "cold_peer")
+
+        # 2) On a roomy 160 GiB scope, 3rd cohort fits at debt=0, but ANY nonzero debt,
+        #    braked, alarm, or stale sample immediately refuses the 3rd cohort.
+        s160 = sample(160, meter.JobProcSample)._replace(own=142 * G, bound=142 * G)
+        p = Policy(s160, 32, 24_431_995, 24 * G)
+        p.width = 8
+        t0, t1, t2 = three_frozen(p, peak=8 * G)
+        self.assertIsNone(p.refusal(t2, [row(t0), row(t1)], 0))
+        for debt in (1, 4 * G):
+            p.debt = debt
+            self.assertEqual(p.refusal(t2, [row(t0), row(t1)], 0), "cold_peer")
+        p.debt = 0
+        p.braked = True
+        self.assertEqual(p.refusal(t2, [row(t0), row(t1)], 0), "braked")
+        p.braked = False
+        p.alarm = True
+        self.assertEqual(p.refusal(t2, [row(t0), row(t1)], 0), "alarm")
+        p.alarm = False
+        self.assertEqual(p.refusal(t2, [row(t0), row(t1)], 5), "stale_sample")
+
+    def test_sudden_rss_spike_in_frozen_cohort_triggers_brake_and_alarm_safely(self):
+        for sample_cls in (meter.FastSample, meter.JobProcSample):
+            with self.subTest(meter=sample_cls.__name__):
+                now = 2000.0
+                ctrl, s = self._dmel_controller(sample_cls, now, width=8, own_gib=150)
+                p = ctrl.policy
+                base = MemoryGate.base(6_000_000, 1_500_000)
+                tasks = []
+                for i in range(7):
+                    cohort = ("screen", "r", f"spike-{i}", 23)
+                    self._seed_frozen_cohort(p, cohort, base, 8 * G, rows=5)
+                    tasks.append(Task(f"s-{i}", cohort, 6_000_000, base, i))
+
+                # Admit 6 distinct frozen cohorts safely under verified headroom.
+                active = []
+                for t in tasks[:6]:
+                    self.assertIsNone(p.refusal(t, active, now))
+                    t.launch_upper = p.prices(t)[1]
+                    active.append((t, 8 * G, 8 * G, 8 * G))
+                p.tick(s._replace(at=now + 2, own=111 * G, bound=111 * G), active, True)
+
+                # Cohort 0 suddenly spikes from 8 GiB -> 45 GiB over 12s (used = 86 GiB,
+                # own = 74 GiB): danger immediately reprices cohort 0 >= 90 GiB and live
+                # debt collapses cross-cohort scaling back to 2 (refusing cohort 6).
+                spiked = [(tasks[0], 45 * G, 45 * G, 45 * G), *active[1:]]
+                p.tick(s._replace(at=now + 14, own=74 * G, bound=74 * G), spiked, True)
+                self.assertGreaterEqual(p.prices(tasks[0])[1], 90 * G)
+                self.assertGreater(p.debt, 0)
+                self.assertIsNotNone(p.refusal(tasks[6], spiked, now + 14))
+                self.assertLess(s.limit - 74 * G, s.limit - p.reserve)
+
+                # Continued gradual growth drops own to 55 GiB (<= 35% of 160 GiB) after
+                # slope settles: brake cuts width and halts all new admissions well before
+                # job limit without false alarm.
+                surge1 = [(tasks[0], 64 * G, 64 * G, 64 * G), *active[1:]]
+                p.tick(s._replace(at=now + 46, own=55 * G, bound=55 * G), surge1, True)
+                self.assertTrue(p.braked)
+                self.assertFalse(p.alarm)
+                self.assertEqual(p.width, 4)
+                self.assertEqual(p.refusal(tasks[6], surge1, now + 46), "braked")
+
+                # Severe surge drops own to 30 GiB (<= alarm_floor): alarm latches while
+                # 30 GiB still remains free inside the 160 GiB job limit.
+                surge2 = [(tasks[0], 89 * G, 89 * G, 89 * G), *active[1:]]
+                p.tick(s._replace(at=now + 48, own=30 * G, bound=30 * G), surge2, True)
+                p.tick(s._replace(at=now + 50, own=30 * G, bound=30 * G), surge2, True)
+                self.assertTrue(p.alarm)
+                self.assertEqual(p.refusal(tasks[6], surge2, now + 50), "alarm")
+

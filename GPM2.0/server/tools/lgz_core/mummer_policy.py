@@ -203,9 +203,11 @@ class Policy:
         warm = len(c.rows) >= 32
         if not warm and task.size < self.tail and verified:
             # base is already max(512 MiB, 32 * target_bp + 4 * query_bp),
-            # not the input file size. Keep the old 8*base upper for blind probes.
+            # not the input file size. Keep the old 8*base upper for blind probes;
+            # a frozen cohort keeps a 2x danger upper even before PROBE_ROWS.
             if len(c.rows) < PROBE_ROWS:
-                p, upper = max(4 * b, 2 * G, prior), max(8 * b, 4 * G)
+                p = max(4 * b, 2 * G, prior)
+                upper = max(8 * b, 4 * G, 2 * known if c.frozen else 0)
             else:
                 p = max(2 * b, (3 * known + 1) // 2, prior)
                 upper = max(2 * known, 2 * G)
@@ -372,6 +374,43 @@ class Policy:
                 self.recover_to = 0
             self.epoch = now
 
+    def _cold_peer_ceiling(self, t):
+        """Static cross-cohort ceiling for frozen ordinary peers under verified headroom."""
+        if (
+            self.braked
+            or self.alarm
+            or self.debt > 0
+            or t.size >= self.tail
+            or not self.quote_stats(t).frozen
+            or not self._task_room(t)
+        ):
+            return 2
+        cap = self.sample.limit - self.b0 - self.reserve
+        if cap <= 0:
+            return 2
+        return min(self.capacity, PROBE_WIDTH, max(2, cap // (16 * G)))
+
+    def _cold_peer_limit(self, t, cold, static, residual):
+        """Memory-bounded cross-cohort pilot ceiling with an unspent spike cushion."""
+        ceiling = self._cold_peer_ceiling(t)
+        if ceiling <= 2:
+            return 2
+        s = self.sample
+        cap = s.limit - self.b0 - self.reserve
+        room_limit = min(s.bound - self.reserve, s.host - min(16 * G, 15 * s.limit // 100))
+        if room_limit <= 0:
+            return 2
+        envelope = min(cap, room_limit + max(0, static - residual))
+        limit = min(ceiling, max(2, envelope // (16 * G)))
+        if limit <= 2:
+            return 2
+        h_cand = self.prices(t)[1]
+        h_worst = max((max(self.prices(a)[1], a.launch_upper) for a in cold), default=0)
+        cushion = max(h_cand, h_worst // 2)
+        if static + cushion > cap or residual + self.debt + cushion > room_limit:
+            return 2
+        return limit
+
     def fits(self, t, active, now, io_budget=0, *, quote=None):
         return self.refusal(t, active, now, io_budget, quote=quote) is None
 
@@ -387,6 +426,7 @@ class Policy:
         peers = [a for a, *_ in active]
         warm = len(cohort.rows) >= 32
         probe = False
+        cold_check = None
         dynamic = self.dynamic_screen(t)
         if dynamic and self.screen_wave_paused():
             return 'screen_wave'
@@ -405,8 +445,10 @@ class Policy:
                     probe = len(cohort.rows) < PROBE_ROWS
                     if probe and sum(len(self.quote_stats(a).rows) < PROBE_ROWS for a in cold) >= PROBE_WIDTH:
                         return 'probe_width'
-                elif len(cold) >= 2 or any(a.cohort == t.cohort for a in cold):
+                elif any(a.cohort == t.cohort for a in cold) or len(cold) >= self._cold_peer_ceiling(t):
                     return 'cold_peer'
+                elif len(cold) >= 2:
+                    cold_check = cold
             if self._tail(t):
                 # Measured peers spend their upper in fits_io, not a pilot slot.
                 risky = [a for a in peers if a.size >= self.tail and not self._measured_tail(a)]
@@ -417,7 +459,12 @@ class Policy:
                 if warm and now - self.last_tail < 30:
                     return 'tail_pacing'
         static, residual = quote(t) if quote else self.charges(io_budget, [*active, (t, 0, 0, 0)], full_wave=probe)
-        return self.budget_refusal(static, residual)
+        budget = self.budget_refusal(static, residual)
+        if budget is not None:
+            return budget
+        if cold_check is not None and len(cold_check) >= self._cold_peer_limit(t, cold_check, static, residual):
+            return 'cold_peer'
+        return None
 
     def fits_io(self, io_budget, active, now, *, full_wave=False):
         s = self.sample
