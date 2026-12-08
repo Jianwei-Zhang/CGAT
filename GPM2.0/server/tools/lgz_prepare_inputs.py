@@ -39,6 +39,7 @@ try:
     from lgz_core.q0_freeze_workers import scheduling
     from lgz_core.q0_sources import Q0EvidenceError, SourceKey
     from lgz_core.q0_backbone_prepare import build_backbone
+    from lgz_core.q0_chimera_assay import discover_hifi_reads, generate_q0_breakpoints_certificate
     from lgz_core.q0_publication import (PACKAGE_SCHEMA_VERSION, publication_identity, source_occupancy,
         LEGACY_FREEZE, review, source_profile, unoccupied, stage_selection, freeze_manifest, validate_prepared_q0)
 except ModuleNotFoundError:  # Imported as server.tools.grt_prepare_inputs.
@@ -47,6 +48,7 @@ except ModuleNotFoundError:  # Imported as server.tools.grt_prepare_inputs.
     from .lgz_core.q0_freeze_workers import scheduling
     from .lgz_core.q0_sources import Q0EvidenceError, SourceKey
     from .lgz_core.q0_backbone_prepare import build_backbone
+    from .lgz_core.q0_chimera_assay import discover_hifi_reads, generate_q0_breakpoints_certificate
     from .lgz_core.q0_publication import (PACKAGE_SCHEMA_VERSION, publication_identity, source_occupancy,
         LEGACY_FREEZE, review, source_profile, unoccupied, stage_selection, freeze_manifest, validate_prepared_q0)
 
@@ -796,6 +798,9 @@ def _prepare(args: argparse.Namespace, workers) -> None:
     # Preparing an already published historical workspace must not reinterpret
     # the old selection under the installed selector. Validate the immutable run.
     cert_path = getattr(args, 'q0_breakpoints', None)
+    no_auto_breakpoints = bool(getattr(args, 'no_auto_q0_breakpoints', False))
+    explicit_hifi = list(getattr(args, 'hifi', None) or ())
+    explicit_minimap2 = getattr(args, 'minimap2', None)
     layout = WorkspaceLayout.detect(server_dir)
     stage_rows = published_stage_rows(layout)
     published = stage_rows is not None
@@ -1026,10 +1031,72 @@ def _prepare(args: argparse.Namespace, workers) -> None:
         input_identity.append({"path": label, "sha256": digest})
         st = path.stat()
         input_stamps[label] = [st.st_size, st.st_mtime_ns]
-    certificate = json.loads(cert_path.read_text()) if cert_path is not None else None
-    cuts, reviews = review(certificate, input_sha256[reference_fasta.resolve()],
-        {row['dataset_name']:input_sha256[workspace_join(server_dir,row['fasta_relpath']).resolve()] for row in datasets},
-        {ds:input_sha256[p.resolve()] for ds,p in paf_paths.items()}, {k:len(v) for k,v in sequences.items()}, reference_lengths)
+    dataset_fasta_hashes = {
+        row["dataset_name"]: input_sha256[workspace_join(server_dir, row["fasta_relpath"]).resolve()]
+        for row in datasets
+    }
+    dataset_paf_hashes = {ds: input_sha256[p.resolve()] for ds, p in paf_paths.items()}
+    certificate = None
+    if cert_path is not None:
+        certificate = json.loads(cert_path.read_text())
+    elif not no_auto_breakpoints and not published:
+        hifi_reads: list[Path] = []
+        try:
+            hifi_reads = discover_hifi_reads(server_dir, explicit_hifi)
+        except Q0EvidenceError as exc:
+            print(f"LGZ prepare phase: auto HiFi chimera assay skipped: {exc}", flush=True)
+        if hifi_reads:
+            auto_work_dir = Path(tempfile.mkdtemp(prefix=".lgz_chimera_assay.", dir=server_dir.parent))
+            try:
+                generated_cert, assay_report = generate_q0_breakpoints_certificate(
+                    server_dir,
+                    hifi_reads,
+                    datasets=datasets,
+                    reference_fasta=reference_fasta,
+                    reference_lengths=reference_lengths,
+                    reference_sha256=input_sha256[reference_fasta.resolve()],
+                    fasta_paths={
+                        row["dataset_name"]: workspace_join(server_dir, row["fasta_relpath"]) for row in datasets
+                    },
+                    fai_paths={
+                        row["dataset_name"]: (
+                            workspace_join(server_dir, row["fai_relpath"]) if row.get("fai_relpath") else None
+                        )
+                        for row in datasets
+                    },
+                    fasta_hashes=dataset_fasta_hashes,
+                    paf_paths=paf_paths,
+                    paf_hashes=dataset_paf_hashes,
+                    sequences=sequences,
+                    library_hashes=input_sha256,
+                    preset="map-hifi",
+                    threads=execution_threads(args.threads),
+                    memory_gb=execution_qc_memory(args.memory_gb),
+                    work_dir=auto_work_dir,
+                    short_circuit_no_opposing=True,
+                    minimap2_bin=explicit_minimap2,
+                )
+            except (Q0EvidenceError, OSError, ValueError) as exc:
+                print(f"LGZ prepare phase: auto HiFi chimera assay skipped: {exc}", flush=True)
+            else:
+                if generated_cert is not None and generated_cert["junctions"]:
+                    certificate = generated_cert
+                    print(
+                        f"LGZ prepare phase: auto HiFi chimera assay: "
+                        f"proposed={assay_report['proposed_count']} "
+                        f"admitted_contigs={len(assay_report['admitted_contigs'])}",
+                        flush=True,
+                    )
+            finally:
+                shutil.rmtree(auto_work_dir, ignore_errors=True)
+    cuts, reviews = review(
+        certificate,
+        input_sha256[reference_fasta.resolve()],
+        dataset_fasta_hashes,
+        dataset_paf_hashes,
+        {k: len(v) for k, v in sequences.items()},
+        reference_lengths,
+    )
     assignment_policy = AssignmentPolicy(snapshot(assignments, {k: len(v) for k,v in sequences.items()}, reference_lengths))
     fingerprint_payload = {
         "repair_matrix_manifest_sha256": sha256_file(metadata_dir / "grt_q0_evidence.json")
@@ -1454,6 +1521,24 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server-dir", required=True, type=Path)
     parser.add_argument("--q0-breakpoints", type=Path, help="Reviewed hash-bound junction certificate JSON; fresh workspace only")
+    parser.add_argument(
+        "--no-auto-q0-breakpoints",
+        action="store_true",
+        help="Disable default automatic HiFi Q0 chimera assay on fresh workspaces",
+    )
+    parser.add_argument(
+        "--hifi",
+        nargs="+",
+        action="extend",
+        default=[],
+        type=Path,
+        help="HiFi read file(s) for automatic Q0 chimera assay on fresh workspaces (overrides .runtime/refinement/config.json)",
+    )
+    parser.add_argument(
+        "--minimap2",
+        default=None,
+        help="Optional minimap2 executable path for automatic Q0 chimera assay",
+    )
     parser.add_argument("--reads", action="append", default=[], type=Path)
     parser.add_argument(
         "--reads-qc",

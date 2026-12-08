@@ -27,6 +27,7 @@ LGZ_CORE_ONLY = {
     "mummer_rss",
     "q0_backbone_prepare",
     "q0_breakpoints",
+    "q0_chimera_assay",
     "q0_dataset_backbone",
     "q0_pair_store",
     "reference_locality",

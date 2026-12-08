@@ -1,0 +1,3058 @@
+"""Automatic certified Q0 cross-chromosome chimera discovery and read-verified assay.
+
+Implements a three-stage, conservative pipeline that emits hash-bound breakpoint
+certificates conforming to ``q0_breakpoints.SCHEMA`` (``lgz_q0_reviewed_breakpoints_v1``):
+
+1. **Stage 1 (PAF-only candidate discovery)**: Reuses ``merge_collinear_blocks()``
+   and ``_trusted_hit()`` from ``q0_backbone_prepare`` to locate contigs with
+   ``>= 2`` high-identity collinear chromosome arms (each ``>= min_arm_bp`` and
+   within ``FOREIGN_ID_DROP_MAX`` of the contig's primary arm identity) meeting
+   within the ``<= 10_000 bp`` bracket gate with exact ``seen_edges`` PAF
+   coordinates and valid ``cg:Z:`` support for clipping. Dispersed/lower-identity
+   satellite repeats and multi-mapping intervals are excluded.
+2. **Stage 2 (Multi-assembly opposing & shared-junction audit)**: Checks all
+   independent datasets (deduplicated by normalized assembler method so multiple
+   haplotypes from the same assembler are never double-counted) to (a) detect
+   ``shared_junction = True`` biological translocations and (b) collect opposing
+   assemblies where distinct contigs cover the left and right reference regions.
+3. **Stage 3 (Bounded single-pass streaming raw-read junction assay)**: Extracts
+   compact local flank windows around all proposed chimeric junctions and their
+   opposing alternative contigs into ONE compact target FASTA, enforces a
+   two-layer repeat/satellite circuit breaker (unique flanking shoulder k-mer
+   complexity + alignment hit-saturation cap), and streams each read file in a
+   **single sequential read pass** that simultaneously computes SHA-256 and feeds
+   decompression (``pigz -dc`` / ``gzip -dc`` / raw) into ``minimap2`` before
+   emitting a deterministic, hash-bound certificate validated by ``q0_breakpoints.review()``.
+"""
+
+from __future__ import annotations
+
+try:
+    from workspace_layout import workspace_join
+except ModuleNotFoundError:
+    from ..workspace_layout import workspace_join
+
+import argparse
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict, dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+import threading
+from typing import Mapping, Sequence
+import zlib
+
+from .common import canonical_json, read_tsv, sha256_bytes, sha256_file
+from .q0_backbone_prepare import (
+    FOREIGN_BLOCK_MIN_BP,
+    FOREIGN_ID_DROP_MAX,
+    _trusted_hit,
+    covered_bp,
+    merge_collinear_blocks,
+    secondary_refs,
+)
+from .q0_breakpoints import SCHEMA, arms, review
+from .q0_sources import Q0EvidenceError
+from .source_store import open_sources
+
+
+# ---------------------------------------------------------------------------
+# Configuration & data structures
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ChimeraConfig:
+    """Thresholds for Stage 1 discovery and Stage 2 opposing/shared audit."""
+
+    min_arm_bp: int = 1_000_000
+    min_subblock_bp: int = FOREIGN_BLOCK_MIN_BP
+    max_bracket_bp: int = 10_000
+    max_identity_drop: float = FOREIGN_ID_DROP_MAX
+    min_exclusive_fraction: float = 0.50
+    witness_ref_tol_bp: int = 250_000
+    min_witness_arm_bp: int = 50_000
+    shared_ref_tol_bp: int = 500_000
+    shared_q_gap_max_bp: int = 250_000
+    min_shared_arm_bp: int = 100_000
+
+
+@dataclass(frozen=True)
+class AssayConfig:
+    """Thresholds for Stage 3 bounded local raw-read junction assay & repeat circuit breaker."""
+
+    flank_bp: int = 35_000
+    min_anchor_bp: int = 1_000
+    min_span_anchor_bp: int = 500
+    control_offset_bp: int = 15_000
+    min_alt_advantage_bp: int = 500
+    hifi_min_identity: float = 0.95
+    hifi_min_span_identity: float = 0.90
+    ont_min_identity: float = 0.85
+    ont_min_span_identity: float = 0.80
+    max_clip_fraction: float = 0.15
+    max_span_clip_fraction: float = 0.25
+    edge_slack_bp: int = 500
+    breakpoint_clip_tol_bp: int = 1_000
+    min_controls_powered: int = 5
+    # High-copy repeat / satellite circuit breaker parameters
+    shoulder_bp: int = 10_000
+    complexity_k: int = 11
+    min_shoulder_complexity: float = 0.35
+    min_shoulder_valid_fraction: float = 0.50
+    max_cross_shoulder_overlap: float = 0.50
+    max_candidate_hits: int = 25_000
+    max_control_depth: int = 500
+    stream_chunk_bytes: int = 16 << 20
+    stream_queue_chunks: int = 4
+
+
+@dataclass(frozen=True)
+class PafHit:
+    qs: int
+    qe: int
+    strand: str
+    target: str
+    rs: int
+    re: int
+    mq: int
+    is_window: bool
+    nm: int
+    al: int
+    has_cigar: bool
+    cigar: str | None = None
+
+    @property
+    def identity(self) -> float:
+        return (self.nm / self.al) if self.al > 0 else 1.0
+
+
+@dataclass(frozen=True)
+class CollinearBlock:
+    target: str
+    strand: str
+    q_start: int
+    q_end: int
+    r_start: int
+    r_end: int
+    q_cov: int
+    r_cov: int
+    ref_at_q_start: int
+    ref_at_q_end: int
+    q_ivs: tuple[tuple[int, int], ...]
+    r_ivs: tuple[tuple[int, int], ...]
+
+
+@dataclass(frozen=True)
+class CandidateJunction:
+    dataset: str
+    contig: str
+    contig_length: int
+    left_target: str
+    left_strand: str
+    left_edge: int
+    left_ref_edge: int
+    left_arm_bp: int
+    right_target: str
+    right_strand: str
+    right_edge: int
+    right_ref_edge: int
+    right_arm_bp: int
+    primary_identity: float
+
+    @property
+    def bracket(self) -> tuple[int, int]:
+        return (min(self.left_edge, self.right_edge), max(self.left_edge, self.right_edge))
+
+    @property
+    def bracket_bp(self) -> int:
+        a, b = self.bracket
+        return b - a
+
+
+@dataclass(frozen=True)
+class SkippedCandidate:
+    dataset: str
+    contig: str
+    left_target: str
+    left_strand: str
+    left_edge: int
+    left_arm_bp: int
+    right_target: str
+    right_strand: str
+    right_edge: int
+    right_arm_bp: int
+    bracket_bp: int
+    reason: str
+
+
+@dataclass(frozen=True)
+class OpposingWitness:
+    dataset: str
+    method: str
+    left_contig: str
+    right_contig: str
+    left_q_pos: int
+    right_q_pos: int
+    left_contig_len: int
+    right_contig_len: int
+    left_span_margin_bp: int
+    right_span_margin_bp: int
+    left_dist_bp: int
+    right_dist_bp: int
+    left_arm_bp: int
+    right_arm_bp: int
+
+
+@dataclass(frozen=True)
+class OpposingAssessment:
+    candidate: CandidateJunction
+    candidate_method: str
+    shared_junction: bool
+    shared_datasets: tuple[str, ...]
+    opposing_witnesses: tuple[OpposingWitness, ...]
+
+    @property
+    def distinct_opposing_methods(self) -> tuple[str, ...]:
+        return tuple(sorted({w.method for w in self.opposing_witnesses}))
+
+    @property
+    def has_opposing_consensus(self) -> bool:
+        return (not self.shared_junction) and len(self.distinct_opposing_methods) >= 2
+
+
+@dataclass(frozen=True)
+class AssayMetrics:
+    libraries: tuple[str, ...]
+    evidence_sha256: str
+    powered: bool
+    credible_spans: int
+    left_controls: int
+    right_controls: int
+    left_alternative: int
+    right_alternative: int
+    alt_left_source: tuple[str, str, int] | None = None
+    alt_right_source: tuple[str, str, int] | None = None
+    repeat_breaker_reason: str | None = None
+    left_shoulder_complexity: float | None = None
+    right_shoulder_complexity: float | None = None
+    cross_shoulder_overlap: float | None = None
+    total_candidate_hits: int = 0
+
+    def to_certificate_dict(self) -> dict[str, object]:
+        return {
+            "libraries": list(self.libraries),
+            "evidence_sha256": self.evidence_sha256,
+            "powered": bool(self.powered),
+            "credible_spans": int(self.credible_spans),
+            "left_controls": int(self.left_controls),
+            "right_controls": int(self.right_controls),
+            "left_alternative": int(self.left_alternative),
+            "right_alternative": int(self.right_alternative),
+        }
+
+
+@dataclass(frozen=True)
+class TargetSpec:
+    candidate_index: int
+    junc_id: str
+    junc_len: int
+    local_a: int
+    local_b: int
+    alt_left_id: str | None
+    alt_left_len: int
+    local_alt_left: int
+    alt_left_source: tuple[str, str, int] | None
+    alt_right_id: str | None
+    alt_right_len: int
+    local_alt_right: int
+    alt_right_source: tuple[str, str, int] | None
+    left_shoulder_complexity: float = 1.0
+    right_shoulder_complexity: float = 1.0
+    cross_shoulder_overlap: float = 0.0
+    pre_breaker_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class ReadAlignment:
+    read_id: str
+    qlen: int
+    qs: int
+    qe: int
+    strand: str
+    target_id: str
+    tlen: int
+    ts: int
+    te: int
+    nm: int
+    al: int
+    mq: int
+    library_idx: int = 0
+
+    @property
+    def identity(self) -> float:
+        return (self.nm / self.al) if self.al > 0 else 0.0
+
+
+# ---------------------------------------------------------------------------
+# Workspace HiFi discovery & minimap2 resolution
+# ---------------------------------------------------------------------------
+
+
+def discover_hifi_reads(
+    server_dir: Path,
+    explicit_hifi: Sequence[Path] = (),
+) -> list[Path]:
+    """Return HiFi read files from ``explicit_hifi`` or ``.runtime/refinement/config.json``.
+
+    Strict policy: HiFi ONLY — never reads ``groups["ont"]``.
+    """
+    if explicit_hifi:
+        return [Path(p).resolve() for p in explicit_hifi]
+    config_path = Path(server_dir).resolve() / ".runtime" / "refinement" / "config.json"
+    if not config_path.is_file():
+        return []
+    try:
+        payload = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise Q0EvidenceError(f"invalid refinement config {config_path}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise Q0EvidenceError(f"invalid refinement config object: {config_path}")
+    groups = payload.get("groups")
+    if not isinstance(groups, dict):
+        return []
+    raw_hifi = groups.get("hifi")
+    if not isinstance(raw_hifi, list):
+        return []
+    resolved: list[Path] = []
+    root = Path(server_dir).resolve()
+    for item in raw_hifi:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        p = Path(item)
+        resolved.append(p.resolve() if p.is_absolute() else (root / p).resolve())
+    return resolved
+
+
+def _is_executable_file(path: Path) -> bool:
+    return path.is_file() and os.access(path, os.X_OK)
+
+
+def resolve_minimap2(
+    server_dir: Path,
+    explicit: str | None = None,
+    paf_paths: Mapping[str, Path] | None = None,
+) -> str | None:
+    """Resolve ``minimap2`` via explicit flag -> ``PATH`` -> ``runs/*_vs_ref/command.sh``."""
+    if explicit:
+        if "/" in explicit:
+            candidate = Path(explicit).resolve()
+            return str(candidate) if _is_executable_file(candidate) else None
+        return shutil.which(explicit)
+
+    on_path = shutil.which("minimap2")
+    if on_path:
+        return str(Path(on_path).resolve())
+
+    command_scripts: list[Path] = []
+    if paf_paths:
+        for paf in paf_paths.values():
+            script = Path(paf).parent / "command.sh"
+            if script.is_file():
+                command_scripts.append(script)
+    else:
+        runs_dir = workspace_join(Path(server_dir).resolve(), "runs")
+        if runs_dir.is_dir():
+            command_scripts.extend(sorted(runs_dir.glob("*_vs_ref/command.sh")))
+
+    for script in command_scripts:
+        try:
+            text = script.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            try:
+                tokens = shlex.split(line)
+            except ValueError:
+                tokens = line.split()
+            for idx, tok in enumerate(tokens):
+                # Direct executable path ending in /minimap2
+                if tok.endswith("/minimap2"):
+                    cand = Path(tok)
+                    if _is_executable_file(cand):
+                        return str(cand.resolve())
+                # Option pair --minimap2 <path>
+                if tok == "--minimap2" and idx + 1 < len(tokens):
+                    nxt = tokens[idx + 1]
+                    if "/" in nxt:
+                        cand = Path(nxt)
+                        if _is_executable_file(cand):
+                            return str(cand.resolve())
+                if tok.startswith("--minimap2="):
+                    val = tok.split("=", 1)[1]
+                    if "/" in val:
+                        cand = Path(val)
+                        if _is_executable_file(cand):
+                            return str(cand.resolve())
+                # Environment variable MINIMAP2=... or PATH=...
+                if tok.startswith("MINIMAP2="):
+                    val = tok.split("=", 1)[1]
+                    cand = Path(val)
+                    if _is_executable_file(cand):
+                        return str(cand.resolve())
+                if tok.startswith("PATH="):
+                    for entry in tok.split("=", 1)[1].split(":"):
+                        if not entry or entry.startswith("$"):
+                            continue
+                        cand = Path(entry) / "minimap2"
+                        if _is_executable_file(cand):
+                            return str(cand.resolve())
+    return None
+
+
+# ---------------------------------------------------------------------------
+# FAI & FASTA helpers (bounded random access; never stages whole genomes)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _FaiEntry:
+    name: str
+    length: int
+    offset: int
+    linebases: int
+    linewidth: int
+
+
+def read_fai(path: Path) -> dict[str, _FaiEntry]:
+    entries: dict[str, _FaiEntry] = {}
+    with path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            text = line.strip()
+            if not text:
+                continue
+            fields = text.split("\t")
+            if len(fields) < 5:
+                continue
+            name = fields[0]
+            entries[name] = _FaiEntry(
+                name=name,
+                length=int(fields[1]),
+                offset=int(fields[2]),
+                linebases=int(fields[3]),
+                linewidth=int(fields[4]),
+            )
+    return entries
+
+
+def read_fasta_lengths(fasta_path: Path, fai_path: Path | None = None) -> dict[str, int]:
+    candidate_fai = fai_path if fai_path and fai_path.is_file() else Path(f"{fasta_path}.fai")
+    if candidate_fai.is_file():
+        return {name: entry.length for name, entry in read_fai(candidate_fai).items()}
+    lengths: dict[str, int] = {}
+    name: str | None = None
+    total = 0
+    with fasta_path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            s = line.strip()
+            if not s:
+                continue
+            if s.startswith(">"):
+                if name is not None:
+                    lengths[name] = total
+                name = s[1:].split()[0]
+                total = 0
+            else:
+                total += len(s)
+    if name is not None:
+        lengths[name] = total
+    return lengths
+
+
+def extract_fasta_slice(
+    fasta_path: Path,
+    contig: str,
+    start: int,
+    end: int,
+    *,
+    fai_path: Path | None = None,
+    fai_cache: dict[Path, dict[str, _FaiEntry]] | None = None,
+) -> str:
+    """Read [start, end) from a single FASTA record using O(end-start) pread."""
+    if start >= end:
+        return ""
+    candidate_fai = fai_path if fai_path and fai_path.is_file() else Path(f"{fasta_path}.fai")
+    if candidate_fai.is_file():
+        entries = fai_cache.get(candidate_fai) if fai_cache is not None else None
+        if entries is None:
+            entries = read_fai(candidate_fai)
+            if fai_cache is not None:
+                fai_cache[candidate_fai] = entries
+        entry = entries.get(contig)
+        if entry is not None and 0 <= start < end <= entry.length and entry.linebases > 0:
+            a = entry.offset + (start // entry.linebases) * entry.linewidth + (start % entry.linebases)
+            last = end - 1
+            z = entry.offset + (last // entry.linebases) * entry.linewidth + (last % entry.linebases) + 1
+            fd = os.open(fasta_path, os.O_RDONLY)
+            try:
+                raw = os.pread(fd, z - a, a)
+            finally:
+                os.close(fd)
+            seq = raw.replace(b"\n", b"").replace(b"\r", b"").decode("ascii").upper()
+            if len(seq) == end - start:
+                return seq
+    with open_sources([("src", fasta_path, fai_path)]) as catalog:
+        return str(catalog["src", contig][start:end]).upper()
+
+
+def _slice_sequence(
+    ds: str,
+    contig: str,
+    start: int,
+    end: int,
+    *,
+    sequences: Mapping[tuple[str, str], object] | None,
+    fasta_paths: Mapping[str, Path],
+    fai_paths: Mapping[str, Path | None] | None = None,
+    fai_cache: dict[Path, dict[str, _FaiEntry]] | None = None,
+) -> str:
+    if sequences is not None and (ds, contig) in sequences:
+        return str(sequences[ds, contig][start:end]).upper()
+    fai = fai_paths.get(ds) if fai_paths else None
+    return extract_fasta_slice(fasta_paths[ds], contig, start, end, fai_path=fai, fai_cache=fai_cache)
+
+
+# ---------------------------------------------------------------------------
+# High-copy repeat / satellite shoulder complexity check
+# ---------------------------------------------------------------------------
+
+
+def _shoulder_kmer_profile(sequence: str, k: int = 11) -> tuple[float, float, set[str]]:
+    """Return ``(distinct_ratio, valid_fraction, distinct_kmers)`` for a flanking shoulder."""
+    n = len(sequence)
+    if n < k:
+        return 0.0, 0.0, set()
+    total_windows = n - k + 1
+    valid = 0
+    kmers: set[str] = set()
+    seq = sequence.upper()
+    for i in range(total_windows):
+        sub = seq[i : i + k]
+        if "N" in sub:
+            continue
+        valid += 1
+        kmers.add(sub)
+    valid_fraction = valid / total_windows if total_windows > 0 else 0.0
+    distinct_ratio = (len(kmers) / valid) if valid > 0 else 0.0
+    return distinct_ratio, valid_fraction, kmers
+
+
+def assess_flank_uniqueness(
+    junc_seq: str,
+    local_a: int,
+    local_b: int,
+    cfg: AssayConfig,
+) -> tuple[float, float, float, str | None]:
+    """Check whether both flanking shoulders outside ``[local_a, local_b]`` are unique DNA.
+
+    Returns ``(left_complexity, right_complexity, cross_overlap, breaker_reason)``.
+    Trips if either shoulder is too short, N-dominated, low-complexity tandem/satellite
+    sequence, or shares excessive k-mer overlap with the opposite shoulder.
+    """
+    k = cfg.complexity_k
+    left_len = min(cfg.shoulder_bp, local_a)
+    right_len = min(cfg.shoulder_bp, len(junc_seq) - local_b)
+    if left_len < max(k, cfg.min_anchor_bp) or right_len < max(k, cfg.min_anchor_bp):
+        return 0.0, 0.0, 0.0, "insufficient_flanking_shoulder"
+
+    left_seq = junc_seq[local_a - left_len : local_a]
+    right_seq = junc_seq[local_b : local_b + right_len]
+
+    l_comp, l_valid, l_kmers = _shoulder_kmer_profile(left_seq, k)
+    r_comp, r_valid, r_kmers = _shoulder_kmer_profile(right_seq, k)
+
+    if l_valid < cfg.min_shoulder_valid_fraction or r_valid < cfg.min_shoulder_valid_fraction:
+        return l_comp, r_comp, 0.0, "ambiguous_n_flanking_shoulder"
+
+    denom = min(len(l_kmers), len(r_kmers))
+    cross_overlap = (len(l_kmers & r_kmers) / denom) if denom > 0 else 1.0
+
+    if l_comp < cfg.min_shoulder_complexity or r_comp < cfg.min_shoulder_complexity:
+        return l_comp, r_comp, cross_overlap, "low_complexity_repeat_flank"
+
+    if cross_overlap >= cfg.max_cross_shoulder_overlap:
+        return l_comp, r_comp, cross_overlap, "homologous_repeat_shoulders"
+
+    return l_comp, r_comp, cross_overlap, None
+
+
+# ---------------------------------------------------------------------------
+# Assembler method inference (prevents haplotype double-counting)
+# ---------------------------------------------------------------------------
+
+_KNOWN_ASSEMBLERS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("hifiasm", re.compile(r"(?:hifiasm|(?:^|[._-])bp[._-](?:p|a|hap[12])[._-]ctg|(?:^|[._-])[pa][._-]ctg(?=$|[._-]))")),
+    ("verkko", re.compile(r"verkko")),
+    ("flye", re.compile(r"flye")),
+    ("nextdenovo", re.compile(r"nextdenovo")),
+    ("shasta", re.compile(r"shasta")),
+    ("canu", re.compile(r"(?:hi)?canu")),
+    ("lja", re.compile(r"(?:^|[._-])lja(?=$|[._-])")),
+    ("pecat", re.compile(r"pecat")),
+    ("wtdbg2", re.compile(r"(?:wtdbg2?|redbean)")),
+    ("necat", re.compile(r"necat")),
+    ("peregrine", re.compile(r"peregrine")),
+    ("raven", re.compile(r"(?:^|[._-])raven(?=$|[._-])")),
+    ("spades", re.compile(r"spades")),
+    ("masurca", re.compile(r"masurca")),
+    ("smartdenovo", re.compile(r"smartdenovo")),
+    ("mecat", re.compile(r"mecat")),
+    ("miniasm", re.compile(r"miniasm")),
+    ("falcon", re.compile(r"falcon")),
+    ("abyss", re.compile(r"abyss")),
+    ("soapdenovo", re.compile(r"soapdenovo")),
+)
+
+_HIFIASM_CONTIG_RE = re.compile(r"^(?:ptg|h[12]tg|utg)\d+[lc]$")
+_GENERIC_HAP_TOKENS = frozenset(
+    {
+        "hap",
+        "hap1",
+        "hap2",
+        "hap12",
+        "hap21",
+        "h1",
+        "h2",
+        "h12",
+        "mat",
+        "pat",
+        "maternal",
+        "paternal",
+        "pri",
+        "alt",
+        "primary",
+        "alternate",
+        "ctg",
+        "ctgs",
+        "contig",
+        "contigs",
+        "all",
+        "asm",
+        "assembly",
+        "hifi",
+        "ont",
+        "ul",
+        "clr",
+        "hybrid",
+        "output",
+        "prefix",
+    }
+)
+
+
+def infer_assembler_method(
+    dataset_name: str,
+    assembler: str = "",
+    contig_names: Sequence[str] = (),
+) -> str:
+    """Normalize an assembly dataset's method so same-assembler haplotypes collapse."""
+    raw_asm = (assembler or "").strip()
+    raw_ds = (dataset_name or "").strip()
+    candidates = []
+    if raw_asm and raw_asm.lower() not in {"unknown", "na", "none", "null", "-"}:
+        candidates.append(raw_asm.lower())
+    if raw_ds and raw_ds.lower() not in candidates:
+        candidates.append(raw_ds.lower())
+
+    for text in candidates:
+        for method, pattern in _KNOWN_ASSEMBLERS:
+            if pattern.search(text):
+                return method
+
+    if contig_names:
+        sample = list(contig_names[:200])
+        hifiasm_hits = sum(1 for name in sample if _HIFIASM_CONTIG_RE.match(name))
+        if sample and hifiasm_hits * 2 >= len(sample):
+            return "hifiasm"
+
+    base = candidates[0] if candidates else "unknown"
+    stripped = re.sub(r"^ds\d+[._-]+", "", base)
+    tokens = [tok for tok in re.split(r"[._\-\s/]+", stripped) if tok]
+    core = [tok for tok in tokens if tok not in _GENERIC_HAP_TOKENS]
+    if core:
+        return "_".join(core)
+    if tokens and all(tok in _GENERIC_HAP_TOKENS for tok in tokens):
+        return "haplotype_assembly"
+    return base or "unknown"
+
+
+# ---------------------------------------------------------------------------
+# PAF parsing, CIGAR projection, and Stage 1 candidate discovery
+# ---------------------------------------------------------------------------
+
+
+def _flip_strand(strand: str) -> str:
+    return "-" if strand == "+" else "+"
+
+
+def _project_ref_to_query(hit: PafHit, ref_pos: int) -> int:
+    """Project a reference coordinate onto query coordinates of a PAF hit."""
+    if ref_pos <= hit.rs:
+        return hit.qs if hit.strand == "+" else hit.qe
+    if ref_pos >= hit.re:
+        return hit.qe if hit.strand == "+" else hit.qs
+    if hit.cigar:
+        q_off = 0
+        r_cur = hit.rs
+        q_at: int | None = None
+        consumed = 0
+        for m in re.finditer(r"(\d+)([MIDN=X])", hit.cigar):
+            if m.start() != consumed:
+                q_at = None
+                break
+            consumed = m.end()
+            n = int(m.group(1))
+            op = m.group(2)
+            if op in ("M", "=", "X"):
+                if r_cur <= ref_pos <= r_cur + n:
+                    q_at = q_off + (ref_pos - r_cur)
+                    break
+                r_cur += n
+                q_off += n
+            elif op in ("D", "N"):
+                if r_cur <= ref_pos <= r_cur + n:
+                    q_at = q_off
+                    break
+                r_cur += n
+            elif op == "I":
+                q_off += n
+        if q_at is not None:
+            q_at = max(0, min(hit.qe - hit.qs, q_at))
+            return (hit.qs + q_at) if hit.strand == "+" else (hit.qe - q_at)
+    frac = (ref_pos - hit.rs) / max(1, hit.re - hit.rs)
+    q_at = int(round(frac * (hit.qe - hit.qs)))
+    q_at = max(0, min(hit.qe - hit.qs, q_at))
+    return (hit.qs + q_at) if hit.strand == "+" else (hit.qe - q_at)
+
+
+def parse_dataset_paf(
+    ds: str,
+    paf_path: Path,
+    primary_refs: Mapping[str, int],
+    contig_lengths: Mapping[str, int],
+    *,
+    keep_cigar: bool = False,
+) -> tuple[
+    dict[str, list[PafHit]],
+    dict[str, list[tuple[int, int, bool]]],
+]:
+    """Parse one dataset-vs-ref PAF into trusted hits and all primary-ref clip rows."""
+    trusted_by_contig: dict[str, list[PafHit]] = defaultdict(list)
+    all_primary_spans: dict[str, list[tuple[int, int, bool]]] = defaultdict(list)
+    with paf_path.open("rb") as stream:
+        for raw_line in stream:
+            if not raw_line.strip():
+                continue
+            parts = raw_line.split(None, 12)
+            if len(parts) < 12:
+                continue
+            q = parts[0].decode()
+            t = parts[5].decode()
+            if t not in primary_refs or q not in contig_lengths:
+                continue
+            ql = int(parts[1])
+            tl = int(parts[6])
+            if ql != contig_lengths[q] or tl != primary_refs[t]:
+                raise Q0EvidenceError(f"PAF length differs from FASTA: {ds}:{q} vs {t}")
+            qs = int(parts[2])
+            qe = int(parts[3])
+            strand = parts[4].decode()
+            rs = int(parts[7])
+            re_ = int(parts[8])
+            nm = int(parts[9])
+            al = int(parts[10])
+            mq = int(parts[11])
+            tags = parts[12] if len(parts) > 12 else b""
+            tag_tokens = tags.split() if tags else ()
+            is_window = any(tok.startswith(b"zw:Z:gpm_window_") for tok in tag_tokens)
+            cigar_token = next((tok for tok in tag_tokens if tok.startswith(b"cg:Z:")), None)
+            has_cigar = cigar_token is not None
+            all_primary_spans[q].append((qs, qe, has_cigar))
+            if not _trusted_hit(mq, is_window):
+                continue
+            cigar_str = (
+                cigar_token[5:].decode("ascii", errors="replace")
+                if (keep_cigar and cigar_token is not None)
+                else None
+            )
+            trusted_by_contig[q].append(
+                PafHit(
+                    qs=qs,
+                    qe=qe,
+                    strand=strand,
+                    target=t,
+                    rs=rs,
+                    re=re_,
+                    mq=mq,
+                    is_window=is_window,
+                    nm=nm,
+                    al=al,
+                    has_cigar=has_cigar,
+                    cigar=cigar_str,
+                )
+            )
+    return trusted_by_contig, all_primary_spans
+
+
+def _build_collinear_blocks(
+    hits: Sequence[PafHit],
+    *,
+    min_identity: float,
+    min_block_bp: int,
+) -> list[CollinearBlock]:
+    by_axis: dict[tuple[str, str], list[PafHit]] = defaultdict(list)
+    for h in hits:
+        if h.al > 0 and h.identity < min_identity:
+            continue
+        by_axis[(h.target, h.strand)].append(h)
+
+    result: list[CollinearBlock] = []
+    for (target, strand), group in sorted(by_axis.items()):
+        spans = [(h.qs, h.qe, h.rs, h.re) for h in group]
+        ref_for_qs: dict[int, list[int]] = defaultdict(list)
+        ref_for_qe: dict[int, list[int]] = defaultdict(list)
+        for h in group:
+            ref_for_qs[h.qs].append(h.rs if strand == "+" else h.re)
+            ref_for_qe[h.qe].append(h.re if strand == "+" else h.rs)
+
+        for raw in merge_collinear_blocks(spans, strand):
+            q_start, q_end, r_start, r_end, q_ivs, r_ivs, q_cov = raw
+            if q_cov < min_block_bp:
+                continue
+            r_cov = covered_bp(r_ivs)
+            qs_refs = [r for r in ref_for_qs.get(q_start, ()) if r_start <= r <= r_end]
+            qe_refs = [r for r in ref_for_qe.get(q_end, ()) if r_start <= r <= r_end]
+            ref_at_qs = (min(qs_refs) if strand == "+" else max(qs_refs)) if qs_refs else (r_start if strand == "+" else r_end)
+            ref_at_qe = (max(qe_refs) if strand == "+" else min(qe_refs)) if qe_refs else (r_end if strand == "+" else r_start)
+            result.append(
+                CollinearBlock(
+                    target=target,
+                    strand=strand,
+                    q_start=q_start,
+                    q_end=q_end,
+                    r_start=r_start,
+                    r_end=r_end,
+                    q_cov=q_cov,
+                    r_cov=r_cov,
+                    ref_at_q_start=ref_at_qs,
+                    ref_at_q_end=ref_at_qe,
+                    q_ivs=tuple(q_ivs),
+                    r_ivs=tuple(r_ivs),
+                )
+            )
+    return result
+
+
+def _primary_identity_for_contig(hits: Sequence[PafHit]) -> tuple[str | None, float]:
+    by_target: dict[str, list[PafHit]] = defaultdict(list)
+    for h in hits:
+        by_target[h.target].append(h)
+    if not by_target:
+        return None, 1.0
+    primary_target = max(
+        sorted(by_target),
+        key=lambda t: (covered_bp((h.qs, h.qe) for h in by_target[t]), t),
+    )
+    on_hits = by_target[primary_target]
+    on_al = sum(h.al for h in on_hits if h.al > 0)
+    on_id = (sum(h.nm for h in on_hits if h.al > 0) / on_al) if on_al > 0 else 1.0
+    return primary_target, on_id
+
+
+def _filter_nonredundant_blocks(
+    blocks: Sequence[CollinearBlock],
+    *,
+    min_exclusive_fraction: float,
+) -> list[CollinearBlock]:
+    """Drop multi-mapping or embedded blocks that lack unique query bases vs other chromosomes.
+
+    Evaluates exclusivity symmetrically against ALL blocks on other chromosomes so
+    identical multi-mappers across N chromosomes are ALL dropped rather than letting
+    one arbitrary tie-winner survive.
+    """
+    unique_blocks: list[CollinearBlock] = []
+    for cand in blocks:
+        other_chr_ivs = [
+            iv
+            for other in blocks
+            if other.target != cand.target
+            for iv in other.q_ivs
+        ]
+        if other_chr_ivs:
+            base = covered_bp(other_chr_ivs)
+            union = covered_bp(other_chr_ivs + list(cand.q_ivs))
+            exclusive = union - base
+            if exclusive < cand.q_cov * min_exclusive_fraction:
+                continue
+        unique_blocks.append(cand)
+
+    ranked = sorted(unique_blocks, key=lambda b: (-b.q_cov, -b.r_cov, b.q_start, b.target, b.strand))
+    kept: list[CollinearBlock] = []
+    for cand in ranked:
+        if any(other.q_start <= cand.q_start and cand.q_end <= other.q_end for other in kept):
+            continue
+        kept.append(cand)
+    kept.sort(key=lambda b: (b.q_start, b.q_end, b.target, b.strand))
+    return kept
+
+
+def _all_clipped_rows_have_cigar(
+    qlen: int,
+    cut_brackets: Sequence[tuple[int, int]],
+    all_rows: Sequence[tuple[int, int, bool]],
+) -> bool:
+    arm_ivs = arms(qlen, cut_brackets)
+    for qs, qe, has_cigar in all_rows:
+        if has_cigar:
+            continue
+        for arm in arm_ivs:
+            l, r = max(qs, arm.start), min(qe, arm.end)
+            if l < r and (l, r) != (qs, qe):
+                return False
+    return True
+
+
+def discover_chimera_candidates(
+    ds: str,
+    paf_path: Path,
+    primary_refs: Mapping[str, int],
+    contig_lengths: Mapping[str, int],
+    *,
+    config: ChimeraConfig | None = None,
+    parsed_paf: tuple[dict[str, list[PafHit]], dict[str, list[tuple[int, int, bool]]]] | None = None,
+) -> tuple[list[CandidateJunction], list[SkippedCandidate]]:
+    """Stage 1: Discover candidate cross-chromosome chimeric junctions from one PAF."""
+    cfg = config or ChimeraConfig()
+    min_subblock = min(cfg.min_arm_bp, cfg.min_subblock_bp)
+    trusted_by_contig, all_primary_spans = (
+        parsed_paf
+        if parsed_paf is not None
+        else parse_dataset_paf(ds, paf_path, primary_refs, contig_lengths, keep_cigar=False)
+    )
+
+    candidates: list[CandidateJunction] = []
+    skipped: list[SkippedCandidate] = []
+
+    for contig in sorted(trusted_by_contig):
+        hits = trusted_by_contig[contig]
+        qlen = contig_lengths[contig]
+        _, on_id = _primary_identity_for_contig(hits)
+        min_id = max(0.0, on_id - cfg.max_identity_drop)
+        blocks = _build_collinear_blocks(hits, min_identity=min_id, min_block_bp=min_subblock)
+        if len(blocks) < 2:
+            continue
+        nonredundant = _filter_nonredundant_blocks(
+            blocks,
+            min_exclusive_fraction=cfg.min_exclusive_fraction,
+        )
+        if len(nonredundant) < 2:
+            continue
+
+        chr_segments: list[list[CollinearBlock]] = []
+        for blk in nonredundant:
+            if chr_segments and chr_segments[-1][-1].target == blk.target:
+                chr_segments[-1].append(blk)
+            else:
+                chr_segments.append([blk])
+
+        major_arms: list[tuple[str, int, list[CollinearBlock]]] = []
+        for seg in chr_segments:
+            arm_cov = covered_bp(iv for b in seg for iv in b.q_ivs)
+            if arm_cov >= cfg.min_arm_bp:
+                major_arms.append((seg[0].target, arm_cov, seg))
+
+        if len(major_arms) < 2:
+            continue
+
+        contig_cands: list[CandidateJunction] = []
+        for (lt, lcov, lseg), (rt, rcov, rseg) in zip(major_arms, major_arms[1:]):
+            if lt == rt:
+                continue
+            left_blk = lseg[-1]
+            right_blk = rseg[0]
+            left_edge = left_blk.q_end
+            right_edge = right_blk.q_start
+            a, b = sorted((left_edge, right_edge))
+            bracket_bp = b - a
+            if not (0 < a <= b < qlen):
+                skipped.append(
+                    SkippedCandidate(
+                        dataset=ds,
+                        contig=contig,
+                        left_target=lt,
+                        left_strand=left_blk.strand,
+                        left_edge=left_edge,
+                        left_arm_bp=lcov,
+                        right_target=rt,
+                        right_strand=right_blk.strand,
+                        right_edge=right_edge,
+                        right_arm_bp=rcov,
+                        bracket_bp=bracket_bp,
+                        reason="boundary_outside_source",
+                    )
+                )
+                continue
+            if bracket_bp > cfg.max_bracket_bp:
+                skipped.append(
+                    SkippedCandidate(
+                        dataset=ds,
+                        contig=contig,
+                        left_target=lt,
+                        left_strand=left_blk.strand,
+                        left_edge=left_edge,
+                        left_arm_bp=lcov,
+                        right_target=rt,
+                        right_strand=right_blk.strand,
+                        right_edge=right_edge,
+                        right_arm_bp=rcov,
+                        bracket_bp=bracket_bp,
+                        reason="bracket_exceeds_limit",
+                    )
+                )
+                continue
+            if contig_cands and a <= contig_cands[-1].bracket[1]:
+                skipped.append(
+                    SkippedCandidate(
+                        dataset=ds,
+                        contig=contig,
+                        left_target=lt,
+                        left_strand=left_blk.strand,
+                        left_edge=left_edge,
+                        left_arm_bp=lcov,
+                        right_target=rt,
+                        right_strand=right_blk.strand,
+                        right_edge=right_edge,
+                        right_arm_bp=rcov,
+                        bracket_bp=bracket_bp,
+                        reason="overlapping_adjacent_bracket",
+                    )
+                )
+                continue
+            cand = CandidateJunction(
+                dataset=ds,
+                contig=contig,
+                contig_length=qlen,
+                left_target=lt,
+                left_strand=left_blk.strand,
+                left_edge=left_edge,
+                left_ref_edge=left_blk.ref_at_q_end,
+                left_arm_bp=lcov,
+                right_target=rt,
+                right_strand=right_blk.strand,
+                right_edge=right_edge,
+                right_ref_edge=right_blk.ref_at_q_start,
+                right_arm_bp=rcov,
+                primary_identity=on_id,
+            )
+            contig_cands.append(cand)
+
+        if not contig_cands:
+            continue
+        brackets = [c.bracket for c in contig_cands]
+        if not _all_clipped_rows_have_cigar(qlen, brackets, all_primary_spans.get(contig, ())):
+            for c in contig_cands:
+                skipped.append(
+                    SkippedCandidate(
+                        dataset=c.dataset,
+                        contig=c.contig,
+                        left_target=c.left_target,
+                        left_strand=c.left_strand,
+                        left_edge=c.left_edge,
+                        left_arm_bp=c.left_arm_bp,
+                        right_target=c.right_target,
+                        right_strand=c.right_strand,
+                        right_edge=c.right_edge,
+                        right_arm_bp=c.right_arm_bp,
+                        bracket_bp=c.bracket_bp,
+                        reason="missing_cigar_for_clip",
+                    )
+                )
+            continue
+        candidates.extend(contig_cands)
+
+    return candidates, skipped
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: Independent Multi-Assembly Opposing Evidence & Translocation Veto
+# ---------------------------------------------------------------------------
+
+
+def _dataset_shares_junction(
+    candidate: CandidateJunction,
+    other_hits_by_contig: Mapping[str, list[PafHit]],
+    cfg: ChimeraConfig,
+) -> bool:
+    """Return True if ANY contig in another dataset shares this cross-chromosome fusion."""
+    min_shared = min(cfg.min_shared_arm_bp, max(1, candidate.left_arm_bp // 2), max(1, candidate.right_arm_bp // 2))
+    target_set = {candidate.left_target, candidate.right_target}
+    for _contig, hits in other_hits_by_contig.items():
+        if not any(h.target == candidate.left_target for h in hits) or not any(
+            h.target == candidate.right_target for h in hits
+        ):
+            continue
+        _, on_id = _primary_identity_for_contig(hits)
+        min_id = max(0.0, on_id - cfg.max_identity_drop)
+        rel_hits = [h for h in hits if h.target in target_set]
+        blocks = _build_collinear_blocks(rel_hits, min_identity=min_id, min_block_bp=min_shared)
+        if len(blocks) < 2:
+            continue
+        left_blocks = [b for b in blocks if b.target == candidate.left_target]
+        right_blocks = [b for b in blocks if b.target == candidate.right_target]
+        for lb in left_blocks:
+            for rb in right_blocks:
+                if (
+                    lb.strand == candidate.left_strand
+                    and rb.strand == candidate.right_strand
+                    and abs(rb.q_start - lb.q_end) <= cfg.shared_q_gap_max_bp
+                    and abs(lb.ref_at_q_end - candidate.left_ref_edge) <= cfg.shared_ref_tol_bp
+                    and abs(rb.ref_at_q_start - candidate.right_ref_edge) <= cfg.shared_ref_tol_bp
+                ):
+                    return True
+                if (
+                    rb.strand == _flip_strand(candidate.right_strand)
+                    and lb.strand == _flip_strand(candidate.left_strand)
+                    and abs(lb.q_start - rb.q_end) <= cfg.shared_q_gap_max_bp
+                    and abs(rb.ref_at_q_end - candidate.right_ref_edge) <= cfg.shared_ref_tol_bp
+                    and abs(lb.ref_at_q_start - candidate.left_ref_edge) <= cfg.shared_ref_tol_bp
+                ):
+                    return True
+    return False
+
+
+def _best_opposing_contig_for_arm(
+    target: str,
+    ref_edge: int,
+    other_target: str,
+    other_ref_edge: int,
+    other_hits_by_contig: Mapping[str, list[PafHit]],
+    other_lengths: Mapping[str, int],
+    cfg: ChimeraConfig,
+    flank_cap: int = 50_000,
+) -> tuple[str, int, int, int, int, int] | None:
+    """Find best contig in an opposing dataset covering ``target`` near ``ref_edge``."""
+    best_choice: tuple[tuple, tuple[str, int, int, int, int, int]] | None = None
+    for contig in sorted(other_hits_by_contig):
+        hits = other_hits_by_contig[contig]
+        target_hits = [h for h in hits if h.target == target]
+        if not target_hits:
+            continue
+        _, on_id = _primary_identity_for_contig(hits)
+        min_id = max(0.0, on_id - cfg.max_identity_drop)
+        good_target_hits = [h for h in target_hits if h.al == 0 or h.identity >= min_id]
+        if not good_target_hits:
+            continue
+
+        blocks = _build_collinear_blocks(
+            good_target_hits,
+            min_identity=min_id,
+            min_block_bp=cfg.min_witness_arm_bp,
+        )
+        if not blocks:
+            continue
+
+        other_chr_hits = [h for h in hits if h.target == other_target and (h.al == 0 or h.identity >= min_id)]
+        if other_chr_hits:
+            other_blocks = _build_collinear_blocks(
+                other_chr_hits,
+                min_identity=min_id,
+                min_block_bp=cfg.min_witness_arm_bp,
+            )
+            if any(
+                b.r_start - cfg.shared_ref_tol_bp <= other_ref_edge <= b.r_end + cfg.shared_ref_tol_bp
+                for b in other_blocks
+            ):
+                continue
+
+        best_blk: CollinearBlock | None = None
+        best_blk_key: tuple | None = None
+        for blk in blocks:
+            if blk.r_start <= ref_edge <= blk.r_end:
+                dist = 0
+                span_margin = min(ref_edge - blk.r_start, blk.r_end - ref_edge)
+            else:
+                dist = min(abs(ref_edge - blk.r_start), abs(ref_edge - blk.r_end))
+                span_margin = 0
+            if dist > cfg.witness_ref_tol_bp:
+                continue
+            key = (
+                1 if span_margin > 0 else 0,
+                min(span_margin, flank_cap),
+                -dist,
+                blk.q_cov,
+            )
+            if best_blk_key is None or key > best_blk_key:
+                best_blk_key = key
+                best_blk = blk
+
+        if best_blk is None:
+            continue
+
+        axis_hits = [h for h in good_target_hits if h.strand == best_blk.strand]
+        covering = [h for h in axis_hits if h.rs <= ref_edge <= h.re]
+        if covering:
+            anchor_hit = max(covering, key=lambda h: (min(ref_edge - h.rs, h.re - ref_edge), h.qe - h.qs))
+            q_pos = _project_ref_to_query(anchor_hit, ref_edge)
+            dist = 0
+            span_margin = min(ref_edge - best_blk.r_start, best_blk.r_end - ref_edge)
+        else:
+            anchor_hit = min(
+                axis_hits,
+                key=lambda h: (min(abs(ref_edge - h.rs), abs(ref_edge - h.re)), -(h.qe - h.qs)),
+            )
+            q_pos = _project_ref_to_query(anchor_hit, ref_edge)
+            dist = min(abs(ref_edge - best_blk.r_start), abs(ref_edge - best_blk.r_end))
+            span_margin = 0 if dist > 0 else min(ref_edge - best_blk.r_start, best_blk.r_end - ref_edge)
+
+        ctg_len = other_lengths[contig]
+        q_pos = max(0, min(ctg_len, q_pos))
+        rank_key = (
+            1 if span_margin > 0 else 0,
+            min(span_margin, flank_cap),
+            -dist,
+            best_blk.q_cov,
+            ctg_len,
+            contig,
+        )
+        payload = (contig, q_pos, ctg_len, span_margin, dist, best_blk.q_cov)
+        if best_choice is None or rank_key > best_choice[0]:
+            best_choice = (rank_key, payload)
+
+    return best_choice[1] if best_choice is not None else None
+
+
+def assess_opposing_assemblies(
+    candidate: CandidateJunction,
+    *,
+    dataset_methods: Mapping[str, str],
+    dataset_hits: Mapping[str, Mapping[str, list[PafHit]]],
+    dataset_lengths: Mapping[str, Mapping[str, int]],
+    fasta_hashes: Mapping[str, str] | None = None,
+    config: ChimeraConfig | None = None,
+    flank_cap: int = 50_000,
+) -> OpposingAssessment:
+    """Stage 2: Check independent datasets for shared translocations vs opposing contigs."""
+    cfg = config or ChimeraConfig()
+    cand_ds = candidate.dataset
+    cand_method = dataset_methods[cand_ds]
+    cand_hash = fasta_hashes.get(cand_ds) if fasta_hashes else None
+
+    shared_datasets: list[str] = []
+    witnesses_by_method: dict[str, tuple[tuple, OpposingWitness]] = {}
+
+    for other_ds in sorted(dataset_hits):
+        if other_ds == cand_ds:
+            continue
+        other_hash = fasta_hashes.get(other_ds) if fasta_hashes else None
+        if cand_hash is not None and other_hash is not None and other_hash == cand_hash:
+            continue
+        other_method = dataset_methods[other_ds]
+        if other_method == cand_method:
+            continue
+
+        other_hits = dataset_hits[other_ds]
+        if _dataset_shares_junction(candidate, other_hits, cfg):
+            shared_datasets.append(other_ds)
+            continue
+
+        left_hit = _best_opposing_contig_for_arm(
+            candidate.left_target,
+            candidate.left_ref_edge,
+            candidate.right_target,
+            candidate.right_ref_edge,
+            other_hits,
+            dataset_lengths[other_ds],
+            cfg,
+            flank_cap=flank_cap,
+        )
+        right_hit = _best_opposing_contig_for_arm(
+            candidate.right_target,
+            candidate.right_ref_edge,
+            candidate.left_target,
+            candidate.left_ref_edge,
+            other_hits,
+            dataset_lengths[other_ds],
+            cfg,
+            flank_cap=flank_cap,
+        )
+        if left_hit is None or right_hit is None:
+            continue
+        l_ctg, l_qpos, l_len, l_margin, l_dist, l_bp = left_hit
+        r_ctg, r_qpos, r_len, r_margin, r_dist, r_bp = right_hit
+        if l_ctg == r_ctg:
+            shared_datasets.append(other_ds)
+            continue
+
+        witness = OpposingWitness(
+            dataset=other_ds,
+            method=other_method,
+            left_contig=l_ctg,
+            right_contig=r_ctg,
+            left_q_pos=l_qpos,
+            right_q_pos=r_qpos,
+            left_contig_len=l_len,
+            right_contig_len=r_len,
+            left_span_margin_bp=l_margin,
+            right_span_margin_bp=r_margin,
+            left_dist_bp=l_dist,
+            right_dist_bp=r_dist,
+            left_arm_bp=l_bp,
+            right_arm_bp=r_bp,
+        )
+        score_key = (
+            min(min(l_margin, flank_cap), min(r_margin, flank_cap)),
+            min(l_margin, flank_cap) + min(r_margin, flank_cap),
+            -(l_dist + r_dist),
+            l_bp + r_bp,
+            other_ds,
+        )
+        prior = witnesses_by_method.get(other_method)
+        if prior is None or score_key > prior[0]:
+            witnesses_by_method[other_method] = (score_key, witness)
+
+    ordered_witnesses = tuple(
+        witness
+        for _, witness in sorted(
+            witnesses_by_method.values(),
+            key=lambda pair: (pair[1].dataset, pair[1].method),
+        )
+    )
+    return OpposingAssessment(
+        candidate=candidate,
+        candidate_method=cand_method,
+        shared_junction=bool(shared_datasets),
+        shared_datasets=tuple(sorted(set(shared_datasets))),
+        opposing_witnesses=ordered_witnesses,
+    )
+
+
+def select_proposed_parent_assessments(
+    assessments: Sequence[OpposingAssessment],
+) -> list[OpposingAssessment]:
+    """Select all candidate switches on parent contigs with >= 1 opposing-consensus switch.
+
+    Returns ``[]`` when zero candidates pass Stage 1+2 opposing consensus, enabling a
+    zero-overhead short-circuit before touching any raw HiFi read files.
+    When a parent contig IS proposed, ALL candidate switches on that parent are kept
+    so ``q0_breakpoints.review()`` preserves strict parent-atomicity.
+    """
+    proposed_parents = {
+        (a.candidate.dataset, a.candidate.contig)
+        for a in assessments
+        if a.has_opposing_consensus
+    }
+    if not proposed_parents:
+        return []
+    return [
+        a
+        for a in assessments
+        if (a.candidate.dataset, a.candidate.contig) in proposed_parents
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Stage 3: Bounded Single-Pass Streaming Raw-Read Junction Assay
+# ---------------------------------------------------------------------------
+
+
+def _select_best_alt_witness(
+    witnesses: Sequence[OpposingWitness],
+    side: str,
+    flank_bp: int,
+) -> OpposingWitness | None:
+    if not witnesses:
+        return None
+    if side == "left":
+        return max(
+            witnesses,
+            key=lambda w: (
+                1 if w.left_span_margin_bp > 0 else 0,
+                min(w.left_span_margin_bp, flank_bp),
+                min(w.left_q_pos, w.left_contig_len - w.left_q_pos, flank_bp),
+                -w.left_dist_bp,
+                w.left_arm_bp,
+                w.dataset,
+            ),
+        )
+    return max(
+        witnesses,
+        key=lambda w: (
+            1 if w.right_span_margin_bp > 0 else 0,
+            min(w.right_span_margin_bp, flank_bp),
+            min(w.right_q_pos, w.right_contig_len - w.right_q_pos, flank_bp),
+            -w.right_dist_bp,
+            w.right_arm_bp,
+            w.dataset,
+        ),
+    )
+
+
+def build_local_assay_targets(
+    assessments: Sequence[OpposingAssessment],
+    target_fasta: Path,
+    *,
+    fasta_paths: Mapping[str, Path],
+    fai_paths: Mapping[str, Path | None] | None = None,
+    sequences: Mapping[tuple[str, str], object] | None = None,
+    assay_config: AssayConfig | None = None,
+) -> list[TargetSpec]:
+    """Extract compact junction and opposing-arm flank windows into one local target FASTA.
+
+    Applies Layer 1 of the repeat circuit breaker: candidates whose flanking shoulders
+    lack unique sequence complexity are NOT written into ``target_fasta`` (preventing
+    minimap2 satellite stalls) and are marked with ``pre_breaker_reason``.
+    """
+    cfg = assay_config or AssayConfig()
+    flank = cfg.flank_bp
+    fai_cache: dict[Path, dict[str, _FaiEntry]] = {}
+    specs: list[TargetSpec] = []
+    target_fasta.parent.mkdir(parents=True, exist_ok=True)
+
+    with target_fasta.open("w", encoding="utf-8", newline="") as out:
+        for idx, assessment in enumerate(assessments):
+            cand = assessment.candidate
+            a, b = cand.bracket
+            j_start = max(0, a - flank)
+            j_end = min(cand.contig_length, b + flank)
+            j_seq = _slice_sequence(
+                cand.dataset,
+                cand.contig,
+                j_start,
+                j_end,
+                sequences=sequences,
+                fasta_paths=fasta_paths,
+                fai_paths=fai_paths,
+                fai_cache=fai_cache,
+            )
+            local_a = a - j_start
+            local_b = b - j_start
+            junc_id = f"cand{idx}__junc"
+
+            l_comp, r_comp, x_ovl, pre_reason = assess_flank_uniqueness(j_seq, local_a, local_b, cfg)
+            if pre_reason is not None:
+                specs.append(
+                    TargetSpec(
+                        candidate_index=idx,
+                        junc_id=junc_id,
+                        junc_len=len(j_seq),
+                        local_a=local_a,
+                        local_b=local_b,
+                        alt_left_id=None,
+                        alt_left_len=0,
+                        local_alt_left=0,
+                        alt_left_source=None,
+                        alt_right_id=None,
+                        alt_right_len=0,
+                        local_alt_right=0,
+                        alt_right_source=None,
+                        left_shoulder_complexity=l_comp,
+                        right_shoulder_complexity=r_comp,
+                        cross_shoulder_overlap=x_ovl,
+                        pre_breaker_reason=pre_reason,
+                    )
+                )
+                continue
+
+            out.write(f">{junc_id}\n")
+            for pos in range(0, len(j_seq), 80):
+                out.write(j_seq[pos : pos + 80] + "\n")
+
+            alt_left_id: str | None = None
+            alt_left_len = 0
+            local_alt_left = 0
+            alt_left_source: tuple[str, str, int] | None = None
+            best_left = _select_best_alt_witness(assessment.opposing_witnesses, "left", flank)
+            if best_left is not None:
+                al_start = max(0, best_left.left_q_pos - flank)
+                al_end = min(best_left.left_contig_len, best_left.left_q_pos + flank)
+                al_seq = _slice_sequence(
+                    best_left.dataset,
+                    best_left.left_contig,
+                    al_start,
+                    al_end,
+                    sequences=sequences,
+                    fasta_paths=fasta_paths,
+                    fai_paths=fai_paths,
+                    fai_cache=fai_cache,
+                )
+                if al_seq:
+                    alt_left_id = f"cand{idx}__altL"
+                    alt_left_len = len(al_seq)
+                    local_alt_left = best_left.left_q_pos - al_start
+                    alt_left_source = (best_left.dataset, best_left.left_contig, best_left.left_q_pos)
+                    out.write(f">{alt_left_id}\n")
+                    for pos in range(0, len(al_seq), 80):
+                        out.write(al_seq[pos : pos + 80] + "\n")
+
+            alt_right_id: str | None = None
+            alt_right_len = 0
+            local_alt_right = 0
+            alt_right_source: tuple[str, str, int] | None = None
+            best_right = _select_best_alt_witness(assessment.opposing_witnesses, "right", flank)
+            if best_right is not None:
+                ar_start = max(0, best_right.right_q_pos - flank)
+                ar_end = min(best_right.right_contig_len, best_right.right_q_pos + flank)
+                ar_seq = _slice_sequence(
+                    best_right.dataset,
+                    best_right.right_contig,
+                    ar_start,
+                    ar_end,
+                    sequences=sequences,
+                    fasta_paths=fasta_paths,
+                    fai_paths=fai_paths,
+                    fai_cache=fai_cache,
+                )
+                if ar_seq:
+                    alt_right_id = f"cand{idx}__altR"
+                    alt_right_len = len(ar_seq)
+                    local_alt_right = best_right.right_q_pos - ar_start
+                    alt_right_source = (best_right.dataset, best_right.right_contig, best_right.right_q_pos)
+                    out.write(f">{alt_right_id}\n")
+                    for pos in range(0, len(ar_seq), 80):
+                        out.write(ar_seq[pos : pos + 80] + "\n")
+
+            specs.append(
+                TargetSpec(
+                    candidate_index=idx,
+                    junc_id=junc_id,
+                    junc_len=len(j_seq),
+                    local_a=local_a,
+                    local_b=local_b,
+                    alt_left_id=alt_left_id,
+                    alt_left_len=alt_left_len,
+                    local_alt_left=local_alt_left,
+                    alt_left_source=alt_left_source,
+                    alt_right_id=alt_right_id,
+                    alt_right_len=alt_right_len,
+                    local_alt_right=local_alt_right,
+                    alt_right_source=alt_right_source,
+                    left_shoulder_complexity=l_comp,
+                    right_shoulder_complexity=r_comp,
+                    cross_shoulder_overlap=x_ovl,
+                    pre_breaker_reason=None,
+                )
+            )
+    return specs
+
+
+def infer_read_preset(read_path: Path, requested: str = "auto") -> str:
+    if requested in {"map-hifi", "map-ont"}:
+        return requested
+    lowered = read_path.name.lower()
+    if re.search(r"(?:^|[._\-])(?:ont|nanopore|ul)(?=$|[._\-])", lowered):
+        return "map-ont"
+    return "map-hifi"
+
+
+def _unexplained_clips(aln: ReadAlignment, edge_slack_bp: int) -> tuple[int, int]:
+    """Return unexplained (target_left_clip, target_right_clip) in read bases."""
+    if aln.strand == "+":
+        left_clip = aln.qs if aln.ts > edge_slack_bp else 0
+        right_clip = (aln.qlen - aln.qe) if (aln.tlen - aln.te) > edge_slack_bp else 0
+    else:
+        left_clip = (aln.qlen - aln.qe) if aln.ts > edge_slack_bp else 0
+        right_clip = aln.qs if (aln.tlen - aln.te) > edge_slack_bp else 0
+    return left_clip, right_clip
+
+
+def _clip_ok(aln: ReadAlignment, max_clip_fraction: float, edge_slack_bp: int) -> bool:
+    lclip, rclip = _unexplained_clips(aln, edge_slack_bp)
+    budget = max(edge_slack_bp, int(round(max_clip_fraction * aln.qlen)))
+    return (lclip + rclip) <= budget
+
+
+def _is_locus_relevant_hit(
+    aln: ReadAlignment,
+    spec: TargetSpec | None,
+    *,
+    min_al: int,
+    min_identity: float,
+    cfg: AssayConfig,
+) -> bool:
+    """Filter out short/low-identity interspersed TE fragments embedded inside off-locus reads."""
+    if aln.al < min_al or aln.identity < min_identity:
+        return False
+    if _clip_ok(aln, cfg.max_span_clip_fraction, cfg.edge_slack_bp):
+        return True
+    if spec is None:
+        return False
+    # Allow one-sided clipping ONLY when the clipped end terminates at a candidate breakpoint!
+    lclip, rclip = _unexplained_clips(aln, cfg.edge_slack_bp)
+    budget = max(cfg.edge_slack_bp, int(round(cfg.max_span_clip_fraction * aln.qlen)))
+    tol = cfg.breakpoint_clip_tol_bp
+    if aln.target_id == spec.junc_id:
+        near_left_end = (spec.local_a - tol) <= aln.ts <= (spec.local_b + tol)
+        near_right_end = (spec.local_a - tol) <= aln.te <= (spec.local_b + tol)
+        if (lclip <= budget and near_right_end) or (rclip <= budget and near_left_end):
+            return True
+    elif spec.alt_left_id and aln.target_id == spec.alt_left_id:
+        near_alt = abs(aln.ts - spec.local_alt_left) <= tol or abs(aln.te - spec.local_alt_left) <= tol
+        if near_alt and min(lclip, rclip) <= budget:
+            return True
+    elif spec.alt_right_id and aln.target_id == spec.alt_right_id:
+        near_alt = abs(aln.ts - spec.local_alt_right) <= tol or abs(aln.te - spec.local_alt_right) <= tol
+        if near_alt and min(lclip, rclip) <= budget:
+            return True
+    return False
+
+
+def parse_assay_paf(
+    paf_path: Path,
+    valid_targets: set[str],
+    *,
+    library_idx: int = 0,
+    max_hits_per_candidate: int | None = None,
+    specs_by_target: Mapping[str, TargetSpec] | None = None,
+    min_al: int = 0,
+    min_identity: float = 0.0,
+    assay_config: AssayConfig | None = None,
+) -> tuple[list[ReadAlignment], dict[int, int]]:
+    """Parse PAF rows while filtering off-locus TE fragments and bounding per-candidate memory."""
+    cfg = assay_config or AssayConfig()
+    rows: list[ReadAlignment] = []
+    counts_by_cand: dict[int, int] = defaultdict(int)
+    with paf_path.open("r", encoding="utf-8") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            parts = line.split("\t", 12)
+            if len(parts) < 12:
+                continue
+            target_id = parts[5]
+            if target_id not in valid_targets:
+                continue
+            aln = ReadAlignment(
+                read_id=parts[0],
+                qlen=int(parts[1]),
+                qs=int(parts[2]),
+                qe=int(parts[3]),
+                strand=parts[4],
+                target_id=target_id,
+                tlen=int(parts[6]),
+                ts=int(parts[7]),
+                te=int(parts[8]),
+                nm=int(parts[9]),
+                al=int(parts[10]),
+                mq=int(parts[11]),
+                library_idx=library_idx,
+            )
+            if min_al > 0 or min_identity > 0.0:
+                spec = specs_by_target.get(target_id) if specs_by_target else None
+                if not _is_locus_relevant_hit(aln, spec, min_al=min_al, min_identity=min_identity, cfg=cfg):
+                    continue
+            cand_prefix = target_id.split("__", 1)[0]
+            cand_idx = int(cand_prefix[4:]) if cand_prefix.startswith("cand") and cand_prefix[4:].isdigit() else -1
+            counts_by_cand[cand_idx] += 1
+            if max_hits_per_candidate is not None and counts_by_cand[cand_idx] > max_hits_per_candidate:
+                continue
+            rows.append(aln)
+    return rows, dict(counts_by_cand)
+
+
+def score_junction_alignments(
+    spec: TargetSpec,
+    alignments: Sequence[ReadAlignment],
+    *,
+    library_hashes: Sequence[str],
+    library_presets: Sequence[str],
+    assay_config: AssayConfig | None = None,
+    total_hits_override: int | None = None,
+) -> AssayMetrics:
+    """Deterministically score read alignments for one candidate junction."""
+    cfg = assay_config or AssayConfig()
+
+    if spec.pre_breaker_reason is not None:
+        evidence_payload = {
+            "spec": asdict(spec),
+            "libraries": list(library_hashes),
+            "presets": list(library_presets),
+            "repeat_breaker_reason": spec.pre_breaker_reason,
+            "counts": {
+                "credible_spans": 0,
+                "left_controls": 0,
+                "right_controls": 0,
+                "left_alternative": 0,
+                "right_alternative": 0,
+                "powered": False,
+            },
+        }
+        return AssayMetrics(
+            libraries=tuple(library_hashes),
+            evidence_sha256=sha256_bytes(canonical_json(evidence_payload).encode("utf-8")),
+            powered=False,
+            credible_spans=0,
+            left_controls=0,
+            right_controls=0,
+            left_alternative=0,
+            right_alternative=0,
+            alt_left_source=spec.alt_left_source,
+            alt_right_source=spec.alt_right_source,
+            repeat_breaker_reason=spec.pre_breaker_reason,
+            left_shoulder_complexity=spec.left_shoulder_complexity,
+            right_shoulder_complexity=spec.right_shoulder_complexity,
+            cross_shoulder_overlap=spec.cross_shoulder_overlap,
+            total_candidate_hits=0,
+        )
+
+    anchor = cfg.min_anchor_bp
+    span_anchor = min(anchor, cfg.min_span_anchor_bp)
+    bracket_bp = spec.local_b - spec.local_a
+    min_capable_len = bracket_bp + 2 * anchor
+
+    ctrl_L: int | None = None
+    if spec.local_a >= 2 * anchor:
+        ctrl_L = max(
+            anchor,
+            min(spec.local_a - anchor, spec.local_a - min(cfg.control_offset_bp, spec.local_a // 2)),
+        )
+    ctrl_R: int | None = None
+    right_space = spec.junc_len - spec.local_b
+    if right_space >= 2 * anchor:
+        ctrl_R = spec.local_b + max(
+            anchor,
+            min(right_space - anchor, min(cfg.control_offset_bp, right_space // 2)),
+        )
+
+    altL_spans = bool(
+        spec.alt_left_id
+        and spec.local_alt_left >= anchor
+        and (spec.alt_left_len - spec.local_alt_left) >= anchor
+    )
+    altR_spans = bool(
+        spec.alt_right_id
+        and spec.local_alt_right >= anchor
+        and (spec.alt_right_len - spec.local_alt_right) >= anchor
+    )
+
+    by_read: dict[tuple[int, str], list[ReadAlignment]] = defaultdict(list)
+    relevant_targets = {spec.junc_id}
+    if spec.alt_left_id:
+        relevant_targets.add(spec.alt_left_id)
+    if spec.alt_right_id:
+        relevant_targets.add(spec.alt_right_id)
+
+    relevant_count = 0
+    for aln in alignments:
+        if aln.target_id in relevant_targets:
+            relevant_count += 1
+            by_read[(aln.library_idx, aln.read_id)].append(aln)
+
+    total_hits = total_hits_override if total_hits_override is not None else relevant_count
+    breaker_reason: str | None = None
+    if total_hits > cfg.max_candidate_hits:
+        breaker_reason = "excessive_hit_saturation"
+
+    credible_spans = 0
+    left_controls = 0
+    right_controls = 0
+    left_alternative = 0
+    right_alternative = 0
+    evidence_rows: list[tuple] = []
+
+    for (lib_idx, read_id), group in sorted(by_read.items()):
+        preset = library_presets[lib_idx] if lib_idx < len(library_presets) else "map-hifi"
+        min_id = cfg.ont_min_identity if preset == "map-ont" else cfg.hifi_min_identity
+        min_span_id = cfg.ont_min_span_identity if preset == "map-ont" else cfg.hifi_min_span_identity
+
+        junc_hits = [h for h in group if h.target_id == spec.junc_id]
+        altL_hits = [h for h in group if spec.alt_left_id and h.target_id == spec.alt_left_id]
+        altR_hits = [h for h in group if spec.alt_right_id and h.target_id == spec.alt_right_id]
+
+        best_junc_nm = max((h.nm for h in junc_hits if h.identity >= min_span_id), default=0)
+        best_altL_nm = max((h.nm for h in altL_hits if h.identity >= min_span_id), default=0)
+        best_altR_nm = max((h.nm for h in altR_hits if h.identity >= min_span_id), default=0)
+        best_alt_nm = max(best_altL_nm, best_altR_nm)
+
+        is_span = False
+        for h in junc_hits:
+            if (
+                h.identity >= min_span_id
+                and h.ts <= spec.local_a - span_anchor
+                and h.te >= spec.local_b + span_anchor
+                and _clip_ok(h, cfg.max_span_clip_fraction, cfg.edge_slack_bp)
+                and h.nm >= best_alt_nm - cfg.min_alt_advantage_bp
+            ):
+                is_span = True
+                break
+        if is_span:
+            credible_spans += 1
+
+        qlen = group[0].qlen
+        clip_budget = max(cfg.edge_slack_bp, int(round(cfg.max_clip_fraction * qlen)))
+        if ctrl_L is not None and qlen >= min_capable_len:
+            for h in junc_hits:
+                if (
+                    h.identity >= min_id
+                    and h.ts <= ctrl_L - anchor
+                    and h.te >= ctrl_L + anchor
+                    and h.te <= spec.local_b + cfg.breakpoint_clip_tol_bp
+                ):
+                    lclip, rclip = _unexplained_clips(h, cfg.edge_slack_bp)
+                    near_break = (spec.local_a - cfg.breakpoint_clip_tol_bp) <= h.te <= (
+                        spec.local_b + cfg.breakpoint_clip_tol_bp
+                    )
+                    if lclip <= clip_budget and (near_break or rclip <= clip_budget):
+                        left_controls += 1
+                        break
+
+        if ctrl_R is not None and qlen >= min_capable_len:
+            for h in junc_hits:
+                if (
+                    h.identity >= min_id
+                    and h.ts <= ctrl_R - anchor
+                    and h.te >= ctrl_R + anchor
+                    and h.ts >= spec.local_a - cfg.breakpoint_clip_tol_bp
+                ):
+                    lclip, rclip = _unexplained_clips(h, cfg.edge_slack_bp)
+                    near_break = (spec.local_a - cfg.breakpoint_clip_tol_bp) <= h.ts <= (
+                        spec.local_b + cfg.breakpoint_clip_tol_bp
+                    )
+                    if rclip <= clip_budget and (near_break or lclip <= clip_budget):
+                        right_controls += 1
+                        break
+
+        if not is_span:
+            shift = bracket_bp + 2 * cfg.breakpoint_clip_tol_bp
+            if altL_spans:
+                for h in altL_hits:
+                    if (
+                        h.identity >= min_id
+                        and _clip_ok(h, cfg.max_clip_fraction, cfg.edge_slack_bp)
+                        and h.nm >= best_junc_nm + cfg.min_alt_advantage_bp
+                    ):
+                        direct_span = (
+                            h.ts <= spec.local_alt_left - anchor
+                            and h.te >= spec.local_alt_left + anchor
+                        )
+                        shifted_span = (
+                            best_junc_nm >= anchor
+                            and h.ts < spec.local_alt_left + shift
+                            and h.te > spec.local_alt_left - shift
+                            and (h.te - h.ts) >= 2 * anchor
+                        )
+                        if direct_span or shifted_span:
+                            left_alternative += 1
+                            break
+            elif spec.alt_left_id is not None:
+                for h in junc_hits:
+                    if (
+                        h.identity >= min_id
+                        and h.ts <= spec.local_a - anchor
+                        and (spec.local_a - cfg.breakpoint_clip_tol_bp) <= h.te <= (spec.local_b + cfg.breakpoint_clip_tol_bp)
+                    ):
+                        lclip, rclip = _unexplained_clips(h, cfg.edge_slack_bp)
+                        if lclip <= clip_budget and rclip >= anchor:
+                            left_alternative += 1
+                            break
+
+            if altR_spans:
+                for h in altR_hits:
+                    if (
+                        h.identity >= min_id
+                        and _clip_ok(h, cfg.max_clip_fraction, cfg.edge_slack_bp)
+                        and h.nm >= best_junc_nm + cfg.min_alt_advantage_bp
+                    ):
+                        direct_span = (
+                            h.ts <= spec.local_alt_right - anchor
+                            and h.te >= spec.local_alt_right + anchor
+                        )
+                        shifted_span = (
+                            best_junc_nm >= anchor
+                            and h.ts < spec.local_alt_right + shift
+                            and h.te > spec.local_alt_right - shift
+                            and (h.te - h.ts) >= 2 * anchor
+                        )
+                        if direct_span or shifted_span:
+                            right_alternative += 1
+                            break
+            elif spec.alt_right_id is not None:
+                for h in junc_hits:
+                    if (
+                        h.identity >= min_id
+                        and h.te >= spec.local_b + anchor
+                        and (spec.local_a - cfg.breakpoint_clip_tol_bp) <= h.ts <= (spec.local_b + cfg.breakpoint_clip_tol_bp)
+                    ):
+                        lclip, rclip = _unexplained_clips(h, cfg.edge_slack_bp)
+                        if rclip <= clip_budget and lclip >= anchor:
+                            right_alternative += 1
+                            break
+
+        if breaker_reason is None:
+            for h in sorted(
+                group,
+                key=lambda x: (x.target_id, x.ts, x.te, x.qs, x.qe, x.strand, x.nm, x.al, x.mq),
+            ):
+                evidence_rows.append(
+                    (
+                        lib_idx,
+                        read_id,
+                        h.target_id,
+                        h.qlen,
+                        h.qs,
+                        h.qe,
+                        h.strand,
+                        h.tlen,
+                        h.ts,
+                        h.te,
+                        h.nm,
+                        h.al,
+                        h.mq,
+                    )
+                )
+
+    if breaker_reason is None and max(left_controls, right_controls) > cfg.max_control_depth:
+        breaker_reason = "excessive_control_depth"
+
+    powered = (
+        breaker_reason is None
+        and ctrl_L is not None
+        and ctrl_R is not None
+        and min(left_controls, right_controls) >= cfg.min_controls_powered
+    )
+    evidence_payload = {
+        "spec": asdict(spec),
+        "libraries": list(library_hashes),
+        "presets": list(library_presets),
+        "repeat_breaker_reason": breaker_reason,
+        "total_candidate_hits": total_hits,
+        "counts": {
+            "credible_spans": credible_spans,
+            "left_controls": left_controls,
+            "right_controls": right_controls,
+            "left_alternative": left_alternative,
+            "right_alternative": right_alternative,
+            "powered": powered,
+        },
+        "alignments": evidence_rows if breaker_reason is None else [],
+    }
+    evidence_sha256 = sha256_bytes(canonical_json(evidence_payload).encode("utf-8"))
+    return AssayMetrics(
+        libraries=tuple(library_hashes),
+        evidence_sha256=evidence_sha256,
+        powered=powered,
+        credible_spans=credible_spans,
+        left_controls=left_controls,
+        right_controls=right_controls,
+        left_alternative=left_alternative,
+        right_alternative=right_alternative,
+        alt_left_source=spec.alt_left_source,
+        alt_right_source=spec.alt_right_source,
+        repeat_breaker_reason=breaker_reason,
+        left_shoulder_complexity=spec.left_shoulder_complexity,
+        right_shoulder_complexity=spec.right_shoulder_complexity,
+        cross_shoulder_overlap=spec.cross_shoulder_overlap,
+        total_candidate_hits=total_hits,
+    )
+
+
+def _tail_text(path: Path, max_bytes: int = 1024) -> str:
+    try:
+        data = path.read_bytes()
+        return data[-max_bytes:].decode("utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def is_bgzf_header(header: bytes) -> bool:
+    """Return True iff ``header`` starts with an RFC 1952 BGZF gzip member (FEXTRA + 'BC')."""
+    if len(header) < 18:
+        return False
+    if header[0:2] != b"\x1f\x8b" or header[2] != 8:
+        return False
+    flags = header[3]
+    if not (flags & 0x04):
+        return False
+    xlen = int.from_bytes(header[10:12], "little")
+    end = min(len(header), 12 + xlen)
+    pos = 12
+    while pos + 4 <= end:
+        si1, si2 = header[pos], header[pos + 1]
+        slen = int.from_bytes(header[pos + 2 : pos + 4], "little")
+        if si1 == 66 and si2 == 67 and slen == 2 and pos + 4 + slen <= end:
+            return True
+        pos += 4 + slen
+    return False
+
+
+def choose_minimap2_batch_size(memory_gb: float | None) -> str:
+    """Scale minimap2 ``-K`` safely by per-worker memory budget (capped at 2G)."""
+    if memory_gb is None or memory_gb < 16:
+        return "500M"
+    if memory_gb < 48:
+        return "1G"
+    return "2G"
+
+
+def plan_decompressor_and_threads(
+    read_path: Path,
+    first_chunk: bytes,
+    threads: int,
+    *,
+    samtools_bin: str = "samtools",
+) -> tuple[str, list[str] | None, bool, int]:
+    """Select the fastest available decompressor and split threads without oversubscription.
+
+    Returns ``(mode_name, stage_cmd, uses_file_path, mm2_threads)``.
+    """
+    total = max(1, int(threads))
+    decomp_threads = max(1, min(max(2, total // 3), 16))
+    if total > 1:
+        decomp_threads = min(decomp_threads, total - 1)
+    else:
+        decomp_threads = 1
+
+    suffix = read_path.suffix.lower()
+    if suffix in {".bam", ".cram"}:
+        samtools = shutil.which(samtools_bin) if "/" not in samtools_bin else samtools_bin
+        if not samtools or not _is_executable_file(Path(samtools)):
+            raise Q0EvidenceError(f"samtools executable not found for BAM/CRAM input: {samtools_bin}")
+        mm2_threads = max(1, total - decomp_threads)
+        return (
+            "samtools",
+            [samtools, "fasta", "-@", str(decomp_threads), "-"],
+            False,
+            mm2_threads,
+        )
+
+    if is_bgzf_header(first_chunk):
+        bgzip = shutil.which("bgzip")
+        if bgzip:
+            mm2_threads = max(1, total - decomp_threads)
+            return (
+                "bgzip",
+                [bgzip, "-dc", "-@", str(decomp_threads), str(read_path)],
+                True,
+                mm2_threads,
+            )
+        rapidgzip = shutil.which("rapidgzip")
+        if rapidgzip:
+            mm2_threads = max(1, total - decomp_threads)
+            return (
+                "rapidgzip",
+                [rapidgzip, "-d", "-c", "-P", str(decomp_threads), str(read_path)],
+                True,
+                mm2_threads,
+            )
+        igzip = shutil.which("igzip")
+        if igzip:
+            return ("igzip", [igzip, "-dc"], False, max(1, total - 1))
+        pigz = shutil.which("pigz")
+        if pigz:
+            return ("pigz", [pigz, "-dc"], False, max(1, total - 1))
+        gzip_bin = shutil.which("gzip")
+        if gzip_bin:
+            return ("gzip", [gzip_bin, "-dc"], False, max(1, total - 1))
+        return ("zlib", None, False, max(1, total - 1))
+
+    if first_chunk[:2] == b"\x1f\x8b":
+        rapidgzip = shutil.which("rapidgzip")
+        if rapidgzip:
+            mm2_threads = max(1, total - decomp_threads)
+            return (
+                "rapidgzip",
+                [rapidgzip, "-d", "-c", "-P", str(decomp_threads), str(read_path)],
+                True,
+                mm2_threads,
+            )
+        igzip = shutil.which("igzip")
+        if igzip:
+            return ("igzip", [igzip, "-dc"], False, max(1, total - 1))
+        pigz = shutil.which("pigz")
+        if pigz:
+            return ("pigz", [pigz, "-dc"], False, max(1, total - 1))
+        gzip_bin = shutil.which("gzip")
+        if gzip_bin:
+            return ("gzip", [gzip_bin, "-dc"], False, max(1, total - 1))
+        return ("zlib", None, False, max(1, total - 1))
+
+    return ("raw", None, False, total)
+
+
+def _put_with_abort(
+    target_queue: queue.Queue[bytes | None],
+    item: bytes,
+    abort_event: threading.Event,
+) -> bool:
+    while not abort_event.is_set():
+        try:
+            target_queue.put(item, timeout=0.05)
+            return True
+        except queue.Full:
+            continue
+    return False
+
+
+def _send_sentinel(
+    target_queue: queue.Queue[bytes | None],
+    abort_event: threading.Event,
+) -> None:
+    """Enqueue EOF sentinel without EVER dropping data chunks during normal backpressure."""
+    while True:
+        try:
+            target_queue.put(None, timeout=0.05)
+            return
+        except queue.Full:
+            if abort_event.is_set():
+                try:
+                    target_queue.get_nowait()
+                except queue.Empty:
+                    pass
+
+
+def stream_hash_and_align_library(
+    read_path: Path,
+    target_fasta: Path,
+    out_paf: Path,
+    *,
+    preset: str,
+    threads: int,
+    memory_gb: float | None = None,
+    minimap2_bin: str = "minimap2",
+    samtools_bin: str = "samtools",
+    chunk_bytes: int = 16 << 20,
+    queue_chunks: int = 4,
+    min_chain_score: int = 400,
+    min_dp_score: int = 600,
+) -> str:
+    """Stream ``read_path`` with decoupled async SHA-256 + multi-core decompression into minimap2.
+
+    Uses ``-c`` for exact base-level identity (``nm / al``), ``-m`` / ``-s`` to reject
+    short dispersed SINE/LINE repeat seeds before DP alignment, and memory-aware ``-K``
+    batch sizing.
+    Auto-selects the fastest available decompressor (``bgzip -@`` for BGZF,
+    ``rapidgzip -P`` / ``igzip`` / ``pigz`` / ``gzip`` / Python ``zlib`` for gzip,
+    ``samtools fasta -@`` for BAM/CRAM, or direct streaming for uncompressed FASTA/FASTQ).
+    Returns the lowercase hex SHA-256 digest of ``read_path``.
+    """
+    mm2 = shutil.which(minimap2_bin) if "/" not in minimap2_bin else minimap2_bin
+    if not mm2 or not _is_executable_file(Path(mm2)):
+        raise Q0EvidenceError(f"minimap2 executable not found: {minimap2_bin}")
+
+    mm2_err_path = out_paf.with_suffix(".mm2.stderr.log")
+    stage_err_path = out_paf.with_suffix(".stage.stderr.log")
+    batch_size = choose_minimap2_batch_size(memory_gb)
+
+    with read_path.open("rb") as probe:
+        first_chunk = probe.read(chunk_bytes)
+        if not first_chunk:
+            raise Q0EvidenceError(f"read library is empty: {read_path}")
+
+    mode_name, stage_cmd, uses_file_path, mm2_threads = plan_decompressor_and_threads(
+        read_path,
+        first_chunk,
+        threads,
+        samtools_bin=samtools_bin,
+    )
+    use_python_zlib = mode_name == "zlib"
+
+    mm2_cmd = [
+        mm2,
+        "-x",
+        preset,
+        "-c",
+        "-m",
+        str(max(40, min_chain_score)),
+        "-s",
+        str(max(40, min_dp_score)),
+        "-K",
+        batch_size,
+        "-t",
+        str(mm2_threads),
+        "--secondary=yes",
+        "-N",
+        "5",
+        "-p",
+        "0.5",
+        str(target_fasta),
+        "-",
+    ]
+
+    if uses_file_path:
+        assert stage_cmd is not None
+        hash_errors: list[BaseException] = []
+        hash_result: list[str] = []
+
+        def _file_hash_worker() -> None:
+            h = hashlib.sha256()
+            try:
+                with read_path.open("rb") as hsrc:
+                    while True:
+                        block = hsrc.read(chunk_bytes)
+                        if not block:
+                            break
+                        h.update(block)
+                hash_result.append(h.hexdigest())
+            except BaseException as exc:
+                hash_errors.append(exc)
+
+        hash_thread = threading.Thread(target=_file_hash_worker, name="chimera-sha256", daemon=True)
+        stage_proc: subprocess.Popen[bytes] | None = None
+        mm2_proc: subprocess.Popen[bytes] | None = None
+        with out_paf.open("wb") as paf_out, mm2_err_path.open("wb") as mm2_err, stage_err_path.open("wb") as stage_err:
+            try:
+                hash_thread.start()
+                stage_proc = subprocess.Popen(
+                    stage_cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=stage_err,
+                )
+                mm2_proc = subprocess.Popen(
+                    mm2_cmd,
+                    stdin=stage_proc.stdout,
+                    stdout=paf_out,
+                    stderr=mm2_err,
+                )
+                assert stage_proc.stdout is not None
+                stage_proc.stdout.close()
+                mm2_rc = mm2_proc.wait()
+                stage_rc = stage_proc.wait()
+            except BaseException:
+                for proc in (stage_proc, mm2_proc):
+                    if proc is not None and proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                raise
+            finally:
+                if hash_thread.is_alive():
+                    hash_thread.join()
+
+        if hash_errors:
+            raise hash_errors[0]
+        if stage_rc != 0:
+            raise Q0EvidenceError(
+                f"read streaming stage ({mode_name}) failed ({stage_rc}) for {read_path.name}: {_tail_text(stage_err_path)}"
+            )
+        if mm2_rc != 0:
+            raise Q0EvidenceError(
+                f"minimap2 assay failed ({mm2_rc}) for {read_path.name}: {_tail_text(mm2_err_path)}"
+            )
+        if not hash_result:
+            raise Q0EvidenceError(f"failed to compute SHA-256 for {read_path}")
+        return hash_result[0]
+
+    q_depth = max(2, int(queue_chunks))
+    hash_q: queue.Queue[bytes | None] = queue.Queue(maxsize=q_depth)
+    pipe_q: queue.Queue[bytes | None] = queue.Queue(maxsize=q_depth)
+    abort_event = threading.Event()
+    hash_errors = []
+    pipe_errors: list[BaseException] = []
+    hash_result = []
+
+    with read_path.open("rb") as src, out_paf.open("wb") as paf_out, mm2_err_path.open("wb") as mm2_err, stage_err_path.open("wb") as stage_err:
+        stage_proc = None
+        mm2_proc = None
+        try:
+            if stage_cmd is not None:
+                stage_proc = subprocess.Popen(
+                    stage_cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=stage_err,
+                )
+                mm2_proc = subprocess.Popen(
+                    mm2_cmd,
+                    stdin=stage_proc.stdout,
+                    stdout=paf_out,
+                    stderr=mm2_err,
+                )
+                assert stage_proc.stdout is not None
+                stage_proc.stdout.close()
+                sink = stage_proc.stdin
+            else:
+                mm2_proc = subprocess.Popen(
+                    mm2_cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=paf_out,
+                    stderr=mm2_err,
+                )
+                sink = mm2_proc.stdin
+
+            assert sink is not None
+
+            def _hash_worker() -> None:
+                h = hashlib.sha256()
+                try:
+                    while True:
+                        item = hash_q.get()
+                        if item is None:
+                            break
+                        h.update(item)
+                    hash_result.append(h.hexdigest())
+                except BaseException as exc:
+                    hash_errors.append(exc)
+                    abort_event.set()
+
+            def _pipe_worker() -> None:
+                broken = False
+                decomp = zlib.decompressobj(16 + zlib.MAX_WBITS) if use_python_zlib else None
+                try:
+                    while True:
+                        item = pipe_q.get()
+                        if item is None:
+                            break
+                        if broken:
+                            continue
+                        try:
+                            if decomp is not None:
+                                out_bytes = decomp.decompress(item)
+                                if out_bytes:
+                                    sink.write(out_bytes)
+                            else:
+                                sink.write(item)
+                        except BrokenPipeError:
+                            broken = True
+                    if decomp is not None and not broken:
+                        try:
+                            tail = decomp.flush()
+                            if tail:
+                                sink.write(tail)
+                        except BrokenPipeError:
+                            broken = True
+                except BaseException as exc:
+                    pipe_errors.append(exc)
+                    abort_event.set()
+                finally:
+                    try:
+                        sink.close()
+                    except OSError:
+                        pass
+
+            hash_thread = threading.Thread(target=_hash_worker, name="chimera-sha256", daemon=True)
+            pipe_thread = threading.Thread(target=_pipe_worker, name="chimera-pipe", daemon=True)
+            hash_thread.start()
+            pipe_thread.start()
+
+            try:
+                while not abort_event.is_set():
+                    chunk = src.read(chunk_bytes)
+                    if not chunk:
+                        break
+                    if not _put_with_abort(hash_q, chunk, abort_event):
+                        break
+                    if not _put_with_abort(pipe_q, chunk, abort_event):
+                        break
+            except BaseException:
+                abort_event.set()
+                raise
+            finally:
+                _send_sentinel(hash_q, abort_event)
+                _send_sentinel(pipe_q, abort_event)
+                hash_thread.join()
+                pipe_thread.join()
+
+            mm2_rc = mm2_proc.wait()
+            stage_rc = stage_proc.wait() if stage_proc is not None else 0
+        except BaseException:
+            for proc in (stage_proc, mm2_proc):
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            raise
+
+    if hash_errors:
+        raise hash_errors[0]
+    if pipe_errors:
+        raise pipe_errors[0]
+    if stage_rc != 0:
+        raise Q0EvidenceError(
+            f"read streaming stage ({mode_name}) failed ({stage_rc}) for {read_path.name}: {_tail_text(stage_err_path)}"
+        )
+    if mm2_rc != 0:
+        raise Q0EvidenceError(
+            f"minimap2 assay failed ({mm2_rc}) for {read_path.name}: {_tail_text(mm2_err_path)}"
+        )
+    if not hash_result:
+        raise Q0EvidenceError(f"failed to compute SHA-256 for {read_path}")
+    return hash_result[0]
+
+
+def run_local_read_assay(
+    assessments: Sequence[OpposingAssessment],
+    read_libraries: Sequence[Path],
+    *,
+    fasta_paths: Mapping[str, Path],
+    fai_paths: Mapping[str, Path | None] | None = None,
+    sequences: Mapping[tuple[str, str], object] | None = None,
+    library_hashes: Mapping[Path, str] | None = None,
+    preset: str = "auto",
+    threads: int = 4,
+    memory_gb: float | None = None,
+    work_dir: Path | None = None,
+    assay_config: AssayConfig | None = None,
+    minimap2_bin: str = "minimap2",
+    samtools_bin: str = "samtools",
+) -> list[AssayMetrics]:
+    """Stage 3: Run concurrent single-pass streaming local minimap2 read assay for all candidates."""
+    if not assessments:
+        return []
+    if not read_libraries:
+        raise Q0EvidenceError("local read assay requires at least one read library")
+
+    cfg = assay_config or AssayConfig()
+    resolved_libs = [Path(p).resolve() for p in read_libraries]
+    for path in resolved_libs:
+        if not path.is_file() or not os.access(path, os.R_OK):
+            raise Q0EvidenceError(f"read library is unavailable: {path}")
+
+    lib_presets = [infer_read_preset(path, preset) for path in resolved_libs]
+
+    created_temp: Path | None = None
+    if work_dir is None:
+        created_temp = Path(tempfile.mkdtemp(prefix="cgat_chimera_assay_"))
+        run_dir = created_temp
+    else:
+        run_dir = Path(work_dir)
+        run_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        target_fasta = run_dir / "local_chimera_targets.fa"
+        specs = build_local_assay_targets(
+            assessments,
+            target_fasta,
+            fasta_paths=fasta_paths,
+            fai_paths=fai_paths,
+            sequences=sequences,
+            assay_config=cfg,
+        )
+
+        active_specs = [s for s in specs if s.pre_breaker_reason is None]
+        valid_targets: set[str] = set()
+        specs_by_target: dict[str, TargetSpec] = {}
+        for spec in active_specs:
+            valid_targets.add(spec.junc_id)
+            specs_by_target[spec.junc_id] = spec
+            if spec.alt_left_id:
+                valid_targets.add(spec.alt_left_id)
+                specs_by_target[spec.alt_left_id] = spec
+            if spec.alt_right_id:
+                valid_targets.add(spec.alt_right_id)
+                specs_by_target[spec.alt_right_id] = spec
+
+        all_alignments: list[ReadAlignment] = []
+        total_hits_by_cand: dict[int, int] = defaultdict(int)
+        lib_hashes: list[str] = []
+        min_span_len = 2 * min(cfg.min_anchor_bp, cfg.min_span_anchor_bp)
+
+        if active_specs:
+            total_threads = max(1, int(threads))
+            workers = (
+                min(len(resolved_libs), max(1, total_threads // 2))
+                if len(resolved_libs) > 1 and total_threads >= 2
+                else 1
+            )
+            base_t, extra_t = divmod(total_threads, workers)
+            slot_threads = [base_t + (1 if s < extra_t else 0) for s in range(workers)]
+            per_worker_mem_gb = (
+                max(1.0, float(memory_gb) / workers) if memory_gb is not None else None
+            )
+
+            def _assay_one(
+                idx: int,
+                lib_path: Path,
+                lib_preset: str,
+                lib_threads: int,
+            ) -> tuple[str, list[ReadAlignment], dict[int, int]]:
+                out_paf = run_dir / f"assay_lib_{idx}.paf"
+                is_ont = lib_preset == "map-ont"
+                min_chain = max(40, min(200 if is_ont else 400, int((0.2 if is_ont else 0.4) * min_span_len)))
+                min_dp = max(40, min(400 if is_ont else 600, int((0.4 if is_ont else 0.6) * min_span_len)))
+                streamed_digest = stream_hash_and_align_library(
+                    lib_path,
+                    target_fasta,
+                    out_paf,
+                    preset=lib_preset,
+                    threads=lib_threads,
+                    memory_gb=per_worker_mem_gb,
+                    minimap2_bin=minimap2_bin,
+                    samtools_bin=samtools_bin,
+                    chunk_bytes=cfg.stream_chunk_bytes,
+                    queue_chunks=cfg.stream_queue_chunks,
+                    min_chain_score=min_chain,
+                    min_dp_score=min_dp,
+                )
+                expected = library_hashes.get(lib_path) if library_hashes else None
+                if expected is not None and expected != streamed_digest:
+                    raise Q0EvidenceError(f"read library changed during streaming assay: {lib_path}")
+                lib_alns, lib_counts = parse_assay_paf(
+                    out_paf,
+                    valid_targets,
+                    library_idx=idx,
+                    max_hits_per_candidate=cfg.max_candidate_hits,
+                    specs_by_target=specs_by_target,
+                    min_al=min_span_len,
+                    min_identity=cfg.ont_min_span_identity if is_ont else cfg.hifi_min_span_identity,
+                    assay_config=cfg,
+                )
+                return streamed_digest, lib_alns, lib_counts
+
+            ordered_results: list[tuple[str, list[ReadAlignment], dict[int, int]] | None] = [
+                None
+            ] * len(resolved_libs)
+
+            if workers == 1:
+                for idx, (lib_path, lib_preset) in enumerate(zip(resolved_libs, lib_presets)):
+                    ordered_results[idx] = _assay_one(idx, lib_path, lib_preset, total_threads)
+            else:
+                pool = ThreadPoolExecutor(max_workers=workers)
+                futures = {}
+                try:
+                    for idx, (lib_path, lib_preset) in enumerate(zip(resolved_libs, lib_presets)):
+                        lib_t = slot_threads[idx % workers]
+                        futures[pool.submit(_assay_one, idx, lib_path, lib_preset, lib_t)] = idx
+                    for future in as_completed(futures):
+                        idx = futures[future]
+                        ordered_results[idx] = future.result()
+                except BaseException:
+                    for future in futures:
+                        future.cancel()
+                    raise
+                finally:
+                    pool.shutdown(wait=True, cancel_futures=True)
+
+            for entry in ordered_results:
+                assert entry is not None
+                streamed_digest, lib_alns, lib_counts = entry
+                lib_hashes.append(streamed_digest)
+                all_alignments.extend(lib_alns)
+                for cand_idx, count in lib_counts.items():
+                    total_hits_by_cand[cand_idx] += count
+        else:
+            for lib_path in resolved_libs:
+                digest = library_hashes.get(lib_path) if library_hashes else None
+                if digest is None:
+                    digest = sha256_file(lib_path)
+                lib_hashes.append(digest)
+
+        return [
+            score_junction_alignments(
+                spec,
+                all_alignments,
+                library_hashes=lib_hashes,
+                library_presets=lib_presets,
+                assay_config=cfg,
+                total_hits_override=total_hits_by_cand.get(spec.candidate_index, 0),
+            )
+            for spec in specs
+        ]
+    finally:
+        if created_temp is not None:
+            shutil.rmtree(created_temp, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Certificate emission & end-to-end workspace orchestration
+# ---------------------------------------------------------------------------
+
+
+def build_breakpoint_certificate(
+    assessments: Sequence[OpposingAssessment],
+    assays: Sequence[AssayMetrics],
+    *,
+    reference_sha256: str,
+    fasta_hashes: Mapping[str, str],
+    paf_hashes: Mapping[str, str],
+    only_admitted: bool = False,
+) -> dict[str, object]:
+    """Emit a deterministic, hash-bound ``lgz_q0_reviewed_breakpoints_v1`` certificate."""
+    if len(assessments) != len(assays):
+        raise ValueError("assessments and assays length mismatch")
+
+    junctions: list[dict[str, object]] = []
+    for assessment, metrics in zip(assessments, assays):
+        cand = assessment.candidate
+        item = {
+            "dataset": cand.dataset,
+            "contig": cand.contig,
+            "source_fasta_sha256": fasta_hashes[cand.dataset],
+            "paf_sha256": paf_hashes[cand.dataset],
+            "left": {
+                "target": cand.left_target,
+                "strand": cand.left_strand,
+                "edge": int(cand.left_edge),
+            },
+            "right": {
+                "target": cand.right_target,
+                "strand": cand.right_strand,
+                "edge": int(cand.right_edge),
+            },
+            "shared_junction": bool(assessment.shared_junction),
+            "opposing_assemblies": [
+                {
+                    "dataset": w.dataset,
+                    "method": w.method,
+                    "fasta_sha256": fasta_hashes[w.dataset],
+                    "left_contig": w.left_contig,
+                    "right_contig": w.right_contig,
+                }
+                for w in assessment.opposing_witnesses
+            ],
+            "assay": metrics.to_certificate_dict(),
+        }
+        if only_admitted:
+            admit = (
+                not item["shared_junction"]
+                and metrics.credible_spans == 0
+                and metrics.powered
+                and min(metrics.left_controls, metrics.right_controls) >= 5
+                and min(metrics.left_alternative, metrics.right_alternative) >= 3
+                and len({w.method for w in assessment.opposing_witnesses}) >= 2
+                and cand.bracket_bp <= 10_000
+            )
+            if not admit:
+                continue
+        junctions.append(item)
+
+    junctions.sort(
+        key=lambda j: (
+            str(j["dataset"]),
+            str(j["contig"]),
+            min(int(j["left"]["edge"]), int(j["right"]["edge"])),
+            max(int(j["left"]["edge"]), int(j["right"]["edge"])),
+        )
+    )
+    return {
+        "schema": SCHEMA,
+        "reference_sha256": reference_sha256,
+        "junctions": junctions,
+    }
+
+
+def _load_workspace_inputs(
+    server_dir: Path,
+) -> tuple[
+    list[dict[str, str]],
+    Path,
+    dict[str, int],
+    dict[str, Path],
+    dict[str, Path | None],
+    dict[str, Path],
+    dict[str, dict[str, int]],
+]:
+    server_dir = server_dir.resolve()
+    metadata_dir = workspace_join(server_dir, "metadata")
+    datasets = read_tsv(metadata_dir / "datasets.tsv")
+    ref_rows = read_tsv(metadata_dir / "reference.tsv")
+    if len(ref_rows) != 1:
+        raise Q0EvidenceError("reference.tsv must contain exactly one row")
+    ref_row = ref_rows[0]
+    reference_fasta = workspace_join(server_dir, ref_row["fasta_relpath"])
+    ref_fai = workspace_join(server_dir, ref_row["fai_relpath"]) if ref_row.get("fai_relpath") else None
+    reference_lengths = read_fasta_lengths(reference_fasta, ref_fai)
+
+    fasta_paths: dict[str, Path] = {}
+    fai_paths: dict[str, Path | None] = {}
+    paf_paths: dict[str, Path] = {}
+    dataset_lengths: dict[str, dict[str, int]] = {}
+    for row in datasets:
+        ds = row["dataset_name"]
+        fasta = workspace_join(server_dir, row["fasta_relpath"])
+        fai = workspace_join(server_dir, row["fai_relpath"]) if row.get("fai_relpath") else None
+        paf = workspace_join(server_dir, "runs", f"{ds}_vs_ref", "result.paf")
+        if not paf.is_file():
+            raise Q0EvidenceError(f"dataset-vs-ref PAF is missing: {paf}")
+        fasta_paths[ds] = fasta
+        fai_paths[ds] = fai
+        paf_paths[ds] = paf
+        dataset_lengths[ds] = read_fasta_lengths(fasta, fai)
+    return datasets, reference_fasta, reference_lengths, fasta_paths, fai_paths, paf_paths, dataset_lengths
+
+
+def analyze_workspace_pafs(
+    server_dir: Path,
+    *,
+    datasets: Sequence[Mapping[str, str]] | None = None,
+    reference_lengths: Mapping[str, int] | None = None,
+    paf_paths: Mapping[str, Path] | None = None,
+    dataset_lengths: Mapping[str, Mapping[str, int]] | None = None,
+    fasta_hashes: Mapping[str, str] | None = None,
+    config: ChimeraConfig | None = None,
+    flank_cap: int = 50_000,
+    keep_cigar: bool = True,
+) -> dict[str, object]:
+    """Run pure-PAF Stage 1 + Stage 2 analysis across all datasets in a workspace."""
+    cfg = config or ChimeraConfig()
+    server_dir = server_dir.resolve()
+    if datasets is None or reference_lengths is None or paf_paths is None or dataset_lengths is None:
+        ds_rows, _ref_fa, ref_lens, _fa_paths, _fai_paths, pafs, ds_lens = _load_workspace_inputs(server_dir)
+    else:
+        ds_rows = list(datasets)
+        ref_lens = dict(reference_lengths)
+        pafs = dict(paf_paths)
+        ds_lens = {ds: dict(lens) for ds, lens in dataset_lengths.items()}
+
+    excluded = secondary_refs(server_dir, ref_lens)
+    primary_refs = {t: n for t, n in ref_lens.items() if t not in excluded}
+
+    parsed_by_ds: dict[str, tuple[dict[str, list[PafHit]], dict[str, list[tuple[int, int, bool]]]]] = {}
+    dataset_hits: dict[str, dict[str, list[PafHit]]] = {}
+    dataset_methods: dict[str, str] = {}
+
+    for row in ds_rows:
+        ds = row["dataset_name"]
+        parsed = parse_dataset_paf(
+            ds,
+            pafs[ds],
+            primary_refs,
+            ds_lens[ds],
+            keep_cigar=keep_cigar,
+        )
+        parsed_by_ds[ds] = parsed
+        dataset_hits[ds] = parsed[0]
+        dataset_methods[ds] = infer_assembler_method(
+            ds,
+            row.get("assembler", ""),
+            list(ds_lens[ds].keys()),
+        )
+
+    all_candidates: list[CandidateJunction] = []
+    all_skipped: list[SkippedCandidate] = []
+    for row in ds_rows:
+        ds = row["dataset_name"]
+        cands, skips = discover_chimera_candidates(
+            ds,
+            pafs[ds],
+            primary_refs,
+            ds_lens[ds],
+            config=cfg,
+            parsed_paf=parsed_by_ds[ds],
+        )
+        all_candidates.extend(cands)
+        all_skipped.extend(skips)
+
+    assessments = [
+        assess_opposing_assemblies(
+            cand,
+            dataset_methods=dataset_methods,
+            dataset_hits=dataset_hits,
+            dataset_lengths=ds_lens,
+            fasta_hashes=fasta_hashes,
+            config=cfg,
+            flank_cap=flank_cap,
+        )
+        for cand in all_candidates
+    ]
+
+    return {
+        "primary_references": primary_refs,
+        "excluded_references": sorted(excluded),
+        "dataset_methods": dataset_methods,
+        "candidates": all_candidates,
+        "skipped": all_skipped,
+        "assessments": assessments,
+    }
+
+
+def generate_q0_breakpoints_certificate(
+    server_dir: Path,
+    read_libraries: Sequence[Path],
+    *,
+    datasets: Sequence[Mapping[str, str]] | None = None,
+    reference_fasta: Path | None = None,
+    reference_lengths: Mapping[str, int] | None = None,
+    reference_sha256: str | None = None,
+    fasta_paths: Mapping[str, Path] | None = None,
+    fai_paths: Mapping[str, Path | None] | None = None,
+    fasta_hashes: Mapping[str, str] | None = None,
+    paf_paths: Mapping[str, Path] | None = None,
+    paf_hashes: Mapping[str, str] | None = None,
+    sequences: Mapping[tuple[str, str], object] | None = None,
+    library_hashes: Mapping[Path, str] | None = None,
+    preset: str = "auto",
+    threads: int = 4,
+    memory_gb: float | None = None,
+    work_dir: Path | None = None,
+    chimera_config: ChimeraConfig | None = None,
+    assay_config: AssayConfig | None = None,
+    only_admitted: bool = False,
+    short_circuit_no_opposing: bool = False,
+    minimap2_bin: str | None = None,
+    samtools_bin: str = "samtools",
+) -> tuple[dict[str, object] | None, dict[str, object]]:
+    """Run Stages 1-3 end-to-end and return ``(certificate_doc_or_None, report_dict)``.
+
+    When ``short_circuit_no_opposing=True`` (used by default auto-enable mode in
+    ``lgz_prepare_inputs``), zero opposing-consensus candidates returns
+    ``(None, report)`` immediately WITHOUT opening, hashing, or aligning any read file.
+    """
+    server_dir = server_dir.resolve()
+    if (
+        datasets is None
+        or reference_fasta is None
+        or reference_lengths is None
+        or fasta_paths is None
+        or paf_paths is None
+    ):
+        ds_rows, ref_fa, ref_lens, fa_paths, fai_map, pafs, ds_lens = _load_workspace_inputs(server_dir)
+    else:
+        ds_rows = list(datasets)
+        ref_fa = Path(reference_fasta)
+        ref_lens = dict(reference_lengths)
+        fa_paths = dict(fasta_paths)
+        fai_map = dict(fai_paths) if fai_paths is not None else {ds: None for ds in fa_paths}
+        pafs = dict(paf_paths)
+        if sequences is not None:
+            ds_lens = defaultdict(dict)
+            for (ds, ctg), seq in sequences.items():
+                ds_lens[ds][ctg] = len(seq)
+        else:
+            ds_lens = {ds: read_fasta_lengths(fa_paths[ds], fai_map.get(ds)) for ds in fa_paths}
+
+    acfg = assay_config or AssayConfig()
+    stage12 = analyze_workspace_pafs(
+        server_dir,
+        datasets=ds_rows,
+        reference_lengths=ref_lens,
+        paf_paths=pafs,
+        dataset_lengths=ds_lens,
+        fasta_hashes=fasta_hashes,
+        config=chimera_config,
+        flank_cap=acfg.flank_bp,
+        keep_cigar=True,
+    )
+    all_assessments: list[OpposingAssessment] = stage12["assessments"]
+    selected = select_proposed_parent_assessments(all_assessments) if short_circuit_no_opposing else all_assessments
+
+    if short_circuit_no_opposing and not selected:
+        report = {
+            "schema": "cgat.q0_chimera_assay_report.v1",
+            "server_dir": str(server_dir),
+            "dataset_methods": stage12["dataset_methods"],
+            "candidate_count": len(all_assessments),
+            "proposed_count": 0,
+            "short_circuited": True,
+            "skipped_count": len(stage12["skipped"]),
+            "admitted_contigs": {},
+            "skipped": [asdict(s) for s in stage12["skipped"]],
+            "assessments": [],
+            "review_diagnostics": [],
+        }
+        return None, report
+
+    ref_hash = reference_sha256 or sha256_file(ref_fa)
+    fa_hashes = (
+        dict(fasta_hashes)
+        if fasta_hashes is not None
+        else {ds: sha256_file(path) for ds, path in fa_paths.items()}
+    )
+    p_hashes = (
+        dict(paf_hashes)
+        if paf_hashes is not None
+        else {ds: sha256_file(path) for ds, path in pafs.items()}
+    )
+
+    resolved_mm2 = resolve_minimap2(server_dir, explicit=minimap2_bin, paf_paths=pafs)
+    if selected and not resolved_mm2:
+        raise Q0EvidenceError("minimap2 executable not found")
+
+    assays = (
+        run_local_read_assay(
+            selected,
+            read_libraries,
+            fasta_paths=fa_paths,
+            fai_paths=fai_map,
+            sequences=sequences,
+            library_hashes=library_hashes,
+            preset=preset,
+            threads=threads,
+            memory_gb=memory_gb,
+            work_dir=work_dir,
+            assay_config=acfg,
+            minimap2_bin=resolved_mm2 or "minimap2",
+            samtools_bin=samtools_bin,
+        )
+        if selected
+        else []
+    )
+    cert = build_breakpoint_certificate(
+        selected,
+        assays,
+        reference_sha256=ref_hash,
+        fasta_hashes=fa_hashes,
+        paf_hashes=p_hashes,
+        only_admitted=only_admitted,
+    )
+
+    flat_lengths = {(ds, ctg): length for ds, ctg_map in ds_lens.items() for ctg, length in ctg_map.items()}
+    cuts, review_diags = review(
+        cert,
+        ref_hash,
+        fa_hashes,
+        p_hashes,
+        flat_lengths,
+        set(ref_lens),
+    )
+
+    report = {
+        "schema": "cgat.q0_chimera_assay_report.v1",
+        "server_dir": str(server_dir),
+        "dataset_methods": stage12["dataset_methods"],
+        "candidate_count": len(all_assessments),
+        "proposed_count": len(selected),
+        "short_circuited": False,
+        "skipped_count": len(stage12["skipped"]),
+        "admitted_contigs": {f"{ds}:{ctg}": [list(pair) for pair in pairs] for (ds, ctg), pairs in sorted(cuts.items())},
+        "skipped": [asdict(s) for s in stage12["skipped"]],
+        "assessments": [
+            {
+                "candidate": asdict(a.candidate),
+                "candidate_method": a.candidate_method,
+                "shared_junction": a.shared_junction,
+                "shared_datasets": list(a.shared_datasets),
+                "distinct_opposing_methods": list(a.distinct_opposing_methods),
+                "opposing_witnesses": [asdict(w) for w in a.opposing_witnesses],
+                "assay": asdict(m),
+            }
+            for a, m in zip(selected, assays)
+        ],
+        "review_diagnostics": review_diags,
+    }
+    return cert, report
+
+
+# ---------------------------------------------------------------------------
+# Standalone CLI
+# ---------------------------------------------------------------------------
+
+
+def _serialize_dry_run_report(server_dir: Path, stage12: dict[str, object]) -> dict[str, object]:
+    assessments: list[OpposingAssessment] = stage12["assessments"]
+    skipped: list[SkippedCandidate] = stage12["skipped"]
+    return {
+        "schema": "cgat.q0_chimera_dry_run.v1",
+        "server_dir": str(server_dir.resolve()),
+        "dataset_methods": stage12["dataset_methods"],
+        "primary_reference_count": len(stage12["primary_references"]),
+        "excluded_references": stage12["excluded_references"],
+        "candidate_count": len(assessments),
+        "opposing_consensus_count": sum(1 for a in assessments if a.has_opposing_consensus),
+        "skipped_count": len(skipped),
+        "candidates": [
+            {
+                "candidate": asdict(a.candidate),
+                "bracket": list(a.candidate.bracket),
+                "bracket_bp": a.candidate.bracket_bp,
+                "candidate_method": a.candidate_method,
+                "shared_junction": a.shared_junction,
+                "shared_datasets": list(a.shared_datasets),
+                "distinct_opposing_methods": list(a.distinct_opposing_methods),
+                "has_opposing_consensus": a.has_opposing_consensus,
+                "opposing_witnesses": [asdict(w) for w in a.opposing_witnesses],
+            }
+            for a in assessments
+        ],
+        "skipped": [asdict(s) for s in skipped],
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Automatic Q0 cross-chromosome chimera discovery and read-verified breakpoint certificate generator"
+    )
+    parser.add_argument("--server-dir", required=True, type=Path, help="CGAT server workspace directory")
+    parser.add_argument(
+        "--reads",
+        action="append",
+        default=[],
+        type=Path,
+        help="Raw long-read library (FASTA/FASTQ[.gz]/BAM) for Stage 3 local read assay",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run pure-PAF Stage 1+2 candidate discovery and opposing-assembly audit only (no read alignment)",
+    )
+    parser.add_argument(
+        "--preset",
+        choices=("auto", "map-hifi", "map-ont"),
+        default="auto",
+        help="minimap2 preset for Stage 3 local read assay (default: auto)",
+    )
+    parser.add_argument("--minimap2", default=None, help="Explicit path to minimap2 executable")
+    parser.add_argument("--threads", type=int, default=4, help="Threads for local minimap2 alignment")
+    parser.add_argument("--memory-gb", type=float, default=None, help="Memory budget in GiB for minimap2 -K batch scaling")
+    parser.add_argument("--work-dir", type=Path, help="Working directory for temporary Stage 3 target/PAF files")
+    parser.add_argument("--out", type=Path, help="Output JSON path for reviewed certificate (or dry-run report)")
+    parser.add_argument("--report-out", type=Path, help="Optional JSON path for detailed diagnostic report")
+    parser.add_argument(
+        "--only-admitted",
+        action="store_true",
+        help="Emit only junctions passing all 4 acceptance gates into the certificate JSON",
+    )
+    parser.add_argument("--min-arm-bp", type=int, default=ChimeraConfig.min_arm_bp)
+    parser.add_argument("--max-bracket-bp", type=int, default=ChimeraConfig.max_bracket_bp)
+    parser.add_argument("--flank-bp", type=int, default=AssayConfig.flank_bp)
+    args = parser.parse_args(argv)
+
+    chimera_cfg = ChimeraConfig(min_arm_bp=args.min_arm_bp, max_bracket_bp=args.max_bracket_bp)
+    assay_cfg = AssayConfig(flank_bp=args.flank_bp)
+
+    if args.dry_run or not args.reads:
+        stage12 = analyze_workspace_pafs(
+            args.server_dir,
+            config=chimera_cfg,
+            flank_cap=assay_cfg.flank_bp,
+            keep_cigar=True,
+        )
+        payload = _serialize_dry_run_report(args.server_dir, stage12)
+        text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(text, encoding="utf-8", newline="")
+        if args.report_out:
+            args.report_out.parent.mkdir(parents=True, exist_ok=True)
+            args.report_out.write_text(text, encoding="utf-8", newline="")
+        if not args.out:
+            print(text, end="")
+        return 0
+
+    cert, report = generate_q0_breakpoints_certificate(
+        args.server_dir,
+        args.reads,
+        preset=args.preset,
+        threads=args.threads,
+        memory_gb=args.memory_gb,
+        work_dir=args.work_dir,
+        chimera_config=chimera_cfg,
+        assay_config=assay_cfg,
+        only_admitted=args.only_admitted,
+        minimap2_bin=args.minimap2,
+    )
+    cert_text = json.dumps(cert, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(cert_text, encoding="utf-8", newline="")
+    else:
+        print(cert_text, end="")
+    if args.report_out:
+        args.report_out.parent.mkdir(parents=True, exist_ok=True)
+        args.report_out.write_text(
+            json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+            newline="",
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
