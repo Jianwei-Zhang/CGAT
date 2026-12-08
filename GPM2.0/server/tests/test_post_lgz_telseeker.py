@@ -69,7 +69,9 @@ class StandaloneTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Missing extended genome'):
                 telo.native_output(self.out/'native', ['chr.R'])
             (part3/'final.genome.fa').write_text(self.genome.read_text()+'tttaggg'*5+'\n')
-        with patch.object(telo, 'prepare_native_reads', return_value=prepared) as prep, patch.object(telo.subprocess, 'run', native):
+        with patch.object(telo, 'prepare_native_reads', return_value=prepared) as prep, \
+                patch.object(telo, 'prepare_read_subtraction_for_conversions', return_value={}), \
+                patch.object(telo.subprocess, 'run', native):
             result = telo.evaluate_locked(self.root, self.out, self.cache, self.groups, threads=16)
         self.assertTrue(prep.call_args.kwargs['shared_degap'])
         self.assertFalse(prep.call_args.kwargs.get('include_degap_parts', False))

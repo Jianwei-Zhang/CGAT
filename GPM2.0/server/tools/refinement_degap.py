@@ -300,10 +300,11 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
               "adapter_sources": {name: digest(tools_root / name) for name in ADAPTER_FILES}}
     recipe["island_lineage"] = bind_lineage(root, identities) if gaps else {}
     shared = prepare_native_reads('degap', groups, shared_cache(layout), shared_degap=True, include_degap_parts=False)['conversions'] if gaps else {}
-    sub_mode = parameters.get("read_subtraction", "off")
+    sub_mode = parameters.get("read_subtraction", "auto")
     read_subtraction = {}
     if gaps and shared and sub_mode in ("shadow", "auto"):
         motif = resolve_workspace_telomere_motif(root)
+        baseline_bp = sum(int(c.get("length", 0)) for c in baseline.get("chromosomes", ())) or None
         read_subtraction = prepare_read_subtraction_for_conversions(
             shared,
             baseline_fasta,
@@ -313,10 +314,14 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
             motif=motif,
             edge=parameters.get("edge", 500),
             allow_step3_reuse=False,
+            target_count=len(gaps),
+            baseline_bp=baseline_bp,
         )
-    if gaps and shared and sub_mode != "auto":
+    if gaps and shared:
         cache_root = shared_cache(layout)
         for kind, conversion in shared.items():
+            if kind in read_subtraction and read_subtraction[kind].get("mode") == "auto":
+                continue
             fasta_path = Path(conversion['fasta'])
             if needs_degap_parts(parameters, fasta_path):
                 with _conversion_flight(cache_root, groups[kind]):
@@ -365,7 +370,8 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
     native_invocation = make_invocation("degap", baseline_fasta, groups, paths["03_native"], threads,
                                         runtime=runtime, lock=lock, project_root=root, jobs_dir=paths["02_jobs"],
                                         degap_parameters=parameters, shared_degap=shared, bridge_pool=pool,
-                                        read_subtraction=read_subtraction or None)
+                                        read_subtraction=read_subtraction or None,
+                                        read_subtraction_override=("off" if gaps and shared else None))
     # This reader validates native terminal receipts as well as downstream edits.
     # Reuse a native completion only under the same reader and lineage bindings.
     native_invocation = replace(native_invocation, recipe={**native_invocation.recipe,

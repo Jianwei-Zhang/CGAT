@@ -231,7 +231,7 @@ def invocation(run, out, genome, motif, prepared, target_count, threads, work, r
     command = [sys.executable, '-B', str(ENGINE), '--mode', 'telseeker', '--genome', str(genome),
                '--motif', motif, '--target_ends', str(out / 'target_ends.txt'), '-o', str(out / 'native'),
                '--work', str(workers), '-t', str(per_worker), '--remove', str(remove),
-               *degap_args(params, read_subtraction_override=('off' if read_subtraction else None))]
+               *degap_args(params, read_subtraction_override=('off' if read_subtraction is not None else None))]
     if read_subtraction:
         baselines = {str(Path(info['baseline_fasta']).resolve()) for info in read_subtraction.values()}
         if len(baselines) != 1:
@@ -323,13 +323,8 @@ def evaluate_locked(run, out, scratch, reads, *, threads=8, work=None, remove=1)
         cache = scratch / ('cgat-refinement-' + fingerprint(str(run))[:24]) / 'converted'
         prepared = prepare_native_reads('degap', reads, cache, shared_degap=True, include_degap_parts=False)
         params = effective_degap(run)
-        sub_mode = params.get('read_subtraction', 'off')
-        if sub_mode != 'auto' and prepared.get('conversions'):
-            for kind, conversion in prepared['conversions'].items():
-                fasta_path = Path(conversion['fasta'])
-                if needs_degap_parts(params, fasta_path):
-                    with _conversion_flight(cache, prepared['prepared'][kind]):
-                        conversion['parts'] = str(prepare_degap_parts(conversion))
+        sub_mode = params.get('read_subtraction', 'auto')
+        baseline_bp = (sum(s['chromosome_bp'] for s in before.values()) // 2) if before else None
         read_subtraction = (
             prepare_read_subtraction_for_conversions(
                 prepared['conversions'],
@@ -339,10 +334,20 @@ def evaluate_locked(run, out, scratch, reads, *, threads=8, work=None, remove=1)
                 policy=project_policy(run),
                 motif=motif,
                 allow_step3_reuse=True,
+                target_count=len(targets),
+                baseline_bp=baseline_bp,
             )
             if sub_mode in ('shadow', 'auto') and prepared['conversions']
-            else None
+            else {}
         )
+        if prepared.get('conversions'):
+            for kind, conversion in prepared['conversions'].items():
+                if kind in read_subtraction and read_subtraction[kind].get('mode') == 'auto':
+                    continue
+                fasta_path = Path(conversion['fasta'])
+                if needs_degap_parts(params, fasta_path):
+                    with _conversion_flight(cache, prepared['prepared'][kind]):
+                        conversion['parts'] = str(prepare_degap_parts(conversion))
         (out / 'target_ends.txt').write_text(''.join(end + '\n' for end in targets))
         cmd, env, recipe = invocation(
             run, out, genome, motif, prepared, len(targets), threads, work, remove,

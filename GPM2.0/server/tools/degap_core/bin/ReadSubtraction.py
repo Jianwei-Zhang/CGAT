@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from functools import lru_cache
 import gzip
+import hashlib
 import json
 import math
 import os
@@ -14,16 +15,25 @@ from pathlib import Path
 import re
 import shutil
 from statistics import median
+import struct
 import subprocess
 import sys
 import tempfile
 
 from FamilyTools import content_hash
-from ReadStore import FaiReadStore, iter_fasta_range
+from ReadStore import FaiReadStore, _header as _store_header, _strip_eol as _store_strip_eol, identity as _store_identity, iter_fasta_range
 
 SCHEMA = "degap.read-subtraction.v1"
 BIN = 10_000
+TERMINAL_SAFE_DIST = 200_000
 EXPECTED_TAG_TYPES = {"tp": "A", "s1": "i", "s2": "i", "dv": "f", "cm": "i", "rl": "i"}
+_EXPECTED_TAG_TYPES_B = {b"tp": b"A", b"s1": b"i", b"s2": b"i", b"dv": b"f", b"cm": b"i", b"rl": b"i"}
+_VALID_TAG_TYPES_B = frozenset((b"i", b"f", b"A", b"Z", b"H", b"B"))
+_N_RUN_RE = re.compile(rb"[Nn]+")
+_WS_RE = re.compile(rb"\s")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_FILTER_NUM_RE = re.compile(r"^(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$")
+_FAST_VERIFY_FULL_HASH_MAX_BYTES = 64 << 20
 _MAX_SAFE_S1 = (1 << 62) - 1
 _PRIM_OK = 0
 _PRIM_CLIPPED = 1
@@ -50,6 +60,8 @@ _FLAG_BAD_COORD = 2
 _FLAG_SPLIT_OR_AMBIG = 4
 _FLAG_BAD_TAG = 8
 _FLAG_SEC_BAD_S1 = 16
+_FLAG_TERM_HIT = 32
+_FLAG_LOW_MAPQ_OR_CHAIN = 64
 
 
 def targets(path):
@@ -68,14 +80,15 @@ def targets(path):
                 lengths[name], gaps[name] = 0, []
             else:
                 seq = block.rstrip(b"\r\n")
-                if name is None or re.search(rb"\s", seq):
+                if name is None or _WS_RE.search(seq):
                     raise ValueError("Invalid baseline FASTA")
-                pos = lengths[name]
-                for match in re.finditer(b"[Nn]+", seq):
-                    lo, hi = pos + match.start(), pos + match.end()
-                    if gaps[name] and gaps[name][-1][1] == lo:
-                        lo = gaps[name].pop()[0]
-                    gaps[name].append((lo, hi))
+                if b"N" in seq or b"n" in seq:
+                    pos = lengths[name]
+                    for match in _N_RUN_RE.finditer(seq):
+                        lo, hi = pos + match.start(), pos + match.end()
+                        if gaps[name] and gaps[name][-1][1] == lo:
+                            lo = gaps[name].pop()[0]
+                        gaps[name].append((lo, hi))
                 lengths[name] += len(seq)
             beginning = block.endswith(b"\n")
     if not lengths:
@@ -177,6 +190,102 @@ def paf(path):
             )
 
 
+def _iter_paf_fast(path):
+    """Bytes-level PAF stream avoiding per-record dict and unused-tag allocations."""
+    t_cache = {}
+    with open(path, "rb", buffering=4 << 20) as stream:
+        for line in stream:
+            if not line or line.isspace():
+                continue
+            f = line.rstrip(b"\r\n").split(b"\t")
+            if len(f) < 12:
+                raise ValueError("Truncated PAF line")
+            q = f[0].decode("utf-8")
+            ql = int(f[1])
+            qs = int(f[2])
+            qe = int(f[3])
+            strand = f[4]
+            tb = f[5]
+            t = t_cache.get(tb)
+            if t is None:
+                t = tb.decode("utf-8")
+                t_cache[tb] = t
+            tl = int(f[6])
+            ts = int(f[7])
+            te = int(f[8])
+            mq = int(f[11])
+            seen = set()
+            tag_invalid = False
+            has_sa = False
+            tp = None
+            tp_valid = True
+            s1 = None
+            s2 = None
+            has_dv = False
+            dv = None
+            dv_valid = True
+            for tag in f[12:]:
+                p1 = tag.find(b":")
+                p2 = tag.find(b":", p1 + 1) if p1 > 0 else -1
+                if p1 <= 0 or p2 <= p1 + 1:
+                    tag_invalid = True
+                    continue
+                k = tag[:p1]
+                if k in seen:
+                    raise ValueError("Duplicate PAF tag: " + k.decode("utf-8", errors="replace"))
+                seen.add(k)
+                typ = tag[p1 + 1 : p2]
+                v = tag[p2 + 1 :]
+                if typ not in _VALID_TAG_TYPES_B:
+                    tag_invalid = True
+                    continue
+                if k == b"SA":
+                    has_sa = True
+                exp = _EXPECTED_TAG_TYPES_B.get(k)
+                if exp is not None and typ != exp:
+                    tag_invalid = True
+                    if k == b"tp":
+                        tp_valid = False
+                    elif k == b"dv":
+                        has_dv = True
+                        dv_valid = False
+                    continue
+                if typ == b"i":
+                    try:
+                        iv = int(v)
+                    except ValueError:
+                        tag_invalid = True
+                        continue
+                    if k == b"s1":
+                        s1 = iv
+                    elif k == b"s2":
+                        s2 = iv
+                    elif (k == b"cm" or k == b"rl") and iv < 0:
+                        tag_invalid = True
+                elif typ == b"f":
+                    try:
+                        fv = float(v)
+                    except ValueError:
+                        tag_invalid = True
+                        if k == b"dv":
+                            has_dv = True
+                            dv_valid = False
+                        continue
+                    if k == b"dv":
+                        has_dv = True
+                        dv = fv
+                elif typ == b"A":
+                    if len(v) != 1:
+                        tag_invalid = True
+                        if k == b"tp":
+                            tp_valid = False
+                    elif k == b"tp":
+                        tp = v
+            if not tp_valid or tp not in (b"P", b"S"):
+                tp = None
+            yield q, ql, qs, qe, strand, t, tl, ts, te, mq, tp, s1, s2, has_dv, dv, dv_valid, has_sa, tag_invalid
+
+
 def _valid(r, lengths):
     return (
         lengths.get(r["t"]) == r["tl"]
@@ -184,6 +293,16 @@ def _valid(r, lengths):
         and 0 <= r["qs"] < r["qe"] <= r["ql"]
         and r["strand"] in ("+", "-")
         and 0 <= r["mq"] <= 255
+    )
+
+
+def _valid_fast(ql, qs, qe, strand, t, tl, ts, te, mq, lengths):
+    return (
+        lengths.get(t) == tl
+        and 0 <= ts < te <= tl
+        and 0 <= qs < qe <= ql
+        and (strand == b"+" or strand == b"-")
+        and 0 <= mq <= 255
     )
 
 
@@ -206,16 +325,17 @@ def context(baseline, alignments, *, baseline_targets=None):
     lengths, gaps = baseline_targets if baseline_targets is not None else targets(baseline)
     bins = {t: [0] * ((n + BIN - 1) // BIN) for t, n in lengths.items()}
     dvs = Counter()
-    for r in paf(alignments):
-        if not _valid(r, lengths):
-            raise ValueError("Invalid alignment coordinates/target: " + r["q"])
-        if _record_tp(r) != "P":
+    for q, ql, qs, qe, strand, t, tl, ts, te, mq, tp, _s1, _s2, has_dv, dv, dv_valid, _sa, _bad in _iter_paf_fast(
+        alignments
+    ):
+        if not _valid_fast(ql, qs, qe, strand, t, tl, ts, te, mq, lengths):
+            raise ValueError("Invalid alignment coordinates/target: " + q)
+        if tp != b"P":
             continue
-        t, lo, hi = r["t"], r["ts"], r["te"]
-        for i in range(lo // BIN, (hi - 1) // BIN + 1):
-            bins[t][i] += min(hi, (i + 1) * BIN) - max(lo, i * BIN)
-        dv = r["tags"].get("dv")
-        if _tag_type_ok(r, "dv") and _is_finite_number(dv) and 0 <= dv <= 1:
+        t_bins = bins[t]
+        for i in range(ts // BIN, (te - 1) // BIN + 1):
+            t_bins[i] += min(te, (i + 1) * BIN) - max(ts, i * BIN)
+        if has_dv and dv_valid and _is_finite_number(dv) and 0 <= dv <= 1:
             dvs[dv] += 1
     for t, depths in bins.items():
         for i, n in enumerate(depths):
@@ -246,9 +366,44 @@ def context(baseline, alignments, *, baseline_targets=None):
     )
 
 
-def thresholds(platform, ctx, seed_len, edge, min_gap_dist, motif, tel_n=100, tel_r=0.6, tel_mm=0):
+def _normalize_minimap_filter(value):
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("Invalid minimap_filter value")
+    s = str(value).strip()
+    if not s or not _FILTER_NUM_RE.fullmatch(s):
+        raise ValueError("Invalid minimap_filter value: " + repr(value))
+    parsed = float(s)
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise ValueError("minimap_filter must be positive: " + repr(value))
+    return s
+
+
+def _normalize_mid_occ_bounds(platform, minimap_filter_norm, min_mid_occ, max_mid_occ):
+    if min_mid_occ is None and max_mid_occ is None:
+        if platform == "ont" and minimap_filter_norm is not None:
+            return (50, 500)
+        return None
+    lo = 50 if min_mid_occ is None else min_mid_occ
+    hi = 500 if max_mid_occ is None else max_mid_occ
+    if not (_is_exact_int(lo) and _is_exact_int(hi)) or lo < 1 or hi < lo:
+        raise ValueError("mid_occ bounds must be positive integers with min <= max")
+    return (lo, hi)
+
+
+def _normalize_score_ratio(score_ratio):
+    if score_ratio is None:
+        return None
+    if not _is_finite_number(score_ratio) or not (0.0 < float(score_ratio) < 1.0):
+        raise ValueError("score_ratio must be strictly between 0 and 1")
+    return float(score_ratio)
+
+
+def thresholds(platform, ctx, seed_len, edge, min_gap_dist, motif, tel_n=100, tel_r=0.6, tel_mm=0, score_ratio=None):
     hifi = platform == "hifi"
     floor = 100000 if hifi else 300000
+    ratio = 0.80 if score_ratio is None else _normalize_score_ratio(score_ratio)
     return dict(
         coverage=0.99 if hifi else 0.97,
         clip=200 if hifi else 1000,
@@ -262,13 +417,42 @@ def thresholds(platform, ctx, seed_len, edge, min_gap_dist, motif, tel_n=100, te
         tel_r=tel_r,
         tel_mm=tel_mm,
         mapq=60,
-        score_ratio=0.80,
+        score_ratio=ratio,
         max_secondaries=5,
         depth_bin=BIN,
         depth_low=0.5,
         depth_high=1.5,
         short_scaffold=200000,
     )
+
+
+def _eval_primary_code_fast(qs, qe, t, tl, lo, hi, mq, s1, s2, has_dv, dv, dv_valid, n, ctx, limits):
+    aligned = qe - qs
+    if aligned / n < limits["coverage"] or max(qs, n - qe) > limits["clip"]:
+        return _PRIM_CLIPPED
+    if abs(aligned - (hi - lo)) > limits["indel"]:
+        return _PRIM_INDEL
+    if not limits["mapq"] <= mq < 255:
+        return _PRIM_MAPQ
+    if (
+        not (_is_exact_int(s1) and _is_exact_int(s2))
+        or s1 <= 0
+        or s1 > _MAX_SAFE_S1
+        or not 0 <= s2 <= limits["score_ratio"] * s1
+    ):
+        return _PRIM_CHAIN
+    if not (has_dv and dv_valid and _is_finite_number(dv) and 0 <= dv <= limits["divergence"]):
+        return _PRIM_DIVERGENCE
+    dist = max(limits["min_distance"], limits["seed_len"] + limits["edge"] + 50000 + n)
+    if min(lo, tl - hi) < dist:
+        return _PRIM_CHR_END
+    gaps = ctx["gaps"][t]
+    i = bisect_left(gaps, (hi + dist,))
+    if i and gaps[i - 1][1] > lo - dist:
+        return _PRIM_GAP
+    if any(ctx["protected"][t][lo // BIN : (hi - 1) // BIN + 1]):
+        return _PRIM_DEPTH
+    return _PRIM_OK
 
 
 def _eval_primary_code(r, n, ctx, limits):
@@ -368,6 +552,30 @@ def _has_telomere_motif(seq, limits):
 _PARALLEL_MOTIF_MIN_BYTES = 32 << 20
 
 
+def _extract_seq_bytes(seq_raw, length, bases, width):
+    """Return unwrapped ASCII sequence bytes (fast zero-split path for single-line LF FASTA)."""
+    if (
+        bases == length
+        and width == length + 1
+        and length > 0
+        and len(seq_raw) == length + 1
+        and seq_raw[-1:] == b"\n"
+        and b"\r" not in seq_raw
+        and b">" not in seq_raw
+        and b" " not in seq_raw
+        and b"\t" not in seq_raw
+    ):
+        return seq_raw[:-1], seq_raw
+    chunks = []
+    for line in seq_raw.splitlines(True):
+        raw = _store_strip_eol(line)
+        chunks.append(b"".join(raw.split()))
+    seq_bytes = b"".join(chunks)
+    if len(seq_bytes) != length or b">" in seq_bytes:
+        raise ValueError("Invalid FASTA sequence length or content during read subtraction")
+    return seq_bytes, seq_bytes + b"\n"
+
+
 def _telomere_motif_chunk_worker(args):
     parent_str, start_byte, end_byte, start_ord, paf_ok_slice, limits = args
     flagged = []
@@ -383,34 +591,60 @@ def _telomere_motif_chunk_worker(args):
     return flagged
 
 
+def _telomere_motif_spans_worker(parent_str, spans_bytes, limits):
+    """Read ONLY paf_ok sequence spans via os.pread with before/after file identity fence."""
+    path = Path(parent_str)
+    if len(spans_bytes) % 40 != 0:
+        raise ValueError("Malformed motif scan span payload")
+    link_before = _store_identity(os.lstat(path))
+    flagged = []
+    with open(path, "rb") as handle:
+        fd = handle.fileno()
+        fd_before = _store_identity(os.fstat(fd))
+        if _store_identity(os.stat(path)) != fd_before:
+            raise ValueError("FASTA changed before motif scan")
+        for ord_idx, seq_off, end_off, length, bases in struct.iter_unpack("<QQQQq", spans_bytes):
+            raw = os.pread(fd, end_off - seq_off, seq_off)
+            if len(raw) != end_off - seq_off:
+                raise ValueError("Truncated FASTA read during motif scan")
+            width = (length + 1) if bases == length and length > 0 and raw[-1:] == b"\n" else -1
+            seq_bytes, _ = _extract_seq_bytes(raw, length, bases, width)
+            if _has_telomere_motif(seq_bytes.decode("ascii"), limits):
+                flagged.append(ord_idx)
+        if (
+            _store_identity(os.lstat(path)) != link_before
+            or _store_identity(os.stat(path)) != fd_before
+            or _store_identity(os.fstat(fd)) != fd_before
+        ):
+            raise ValueError("FASTA changed during motif scan")
+    return flagged
+
+
 def _run_motif_scan_worker_stdio():
     header = sys.stdin.buffer.readline()
     if not header:
         raise ValueError("Empty motif scan worker payload")
     cfg = json.loads(header.decode("utf-8"))
-    mask = sys.stdin.buffer.read()
-    flagged = _telomere_motif_chunk_worker(
-        (cfg["parent"], cfg["start_byte"], cfg["end_byte"], cfg["start_ord"], mask, cfg["limits"])
-    )
+    payload = sys.stdin.buffer.read()
+    if cfg.get("mode") == "spans":
+        flagged = _telomere_motif_spans_worker(cfg["parent"], payload, cfg["limits"])
+    else:
+        flagged = _telomere_motif_chunk_worker(
+            (cfg["parent"], cfg["start_byte"], cfg["end_byte"], cfg["start_ord"], payload, cfg["limits"])
+        )
     sys.stdout.write(json.dumps(flagged))
     sys.stdout.flush()
 
 
-def _dispatch_motif_chunk(args):
-    parent_str, start_byte, end_byte, start_ord, slice_bytes, limits = args
+def _dispatch_motif_spans(args):
+    parent_str, spans_bytes, limits = args
     header = json.dumps(
-        {
-            "parent": parent_str,
-            "start_byte": start_byte,
-            "end_byte": end_byte,
-            "start_ord": start_ord,
-            "limits": limits,
-        },
+        {"mode": "spans", "parent": parent_str, "limits": limits},
         separators=(",", ":"),
     ).encode("utf-8") + b"\n"
     proc = subprocess.run(
         [sys.executable, "-B", str(Path(__file__).resolve()), "--motif-scan-worker"],
-        input=header + slice_bytes,
+        input=header + spans_bytes,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         check=True,
@@ -423,24 +657,26 @@ def _scan_telomere_motifs_parallel(parent, store, paf_ok_mask, limits, threads):
     count = len(store._rows)
     if workers <= 1 or count == 0:
         return None
-    step = max(1, (count + workers - 1) // workers)
-    chunks = []
-    start_byte = 0
-    start_ord = 0
+    spans = []
     for i, row in enumerate(store._rows.values()):
-        if i % step == 0:
-            start_byte = row[0]
-            start_ord = i
-        if (i + 1) % step == 0 or i + 1 == count:
-            end_byte = row[2]
-            slice_bytes = bytes(paf_ok_mask[start_ord : i + 1])
-            if any(slice_bytes):
-                chunks.append((str(parent), start_byte, end_byte, start_ord, slice_bytes, limits))
-    if not chunks:
+        if paf_ok_mask[i]:
+            spans.append((i, row[1], row[2], row[3], row[4]))
+    if not spans:
         return set()
+    step = max(1, (len(spans) + workers - 1) // workers)
+    chunks = []
+    pack = struct.Struct("<QQQQq").pack
+    for offset in range(0, len(spans), step):
+        part = spans[offset : offset + step]
+        buf = bytearray(len(part) * 40)
+        pos = 0
+        for item in part:
+            buf[pos : pos + 40] = pack(*item)
+            pos += 40
+        chunks.append((str(parent), bytes(buf), limits))
     flagged = set()
     with ThreadPoolExecutor(max_workers=min(workers, len(chunks))) as pool:
-        for part in pool.map(_dispatch_motif_chunk, chunks):
+        for part in pool.map(_dispatch_motif_spans, chunks):
             flagged.update(part)
     return flagged
 
@@ -470,6 +706,8 @@ class PAFAccumulator:
         if r["ql"] != n or not _valid(r, self._ctx["lengths"]):
             self._flags[idx] |= _FLAG_BAD_COORD
             return
+        if r["ts"] < TERMINAL_SAFE_DIST or (r["tl"] - r["te"]) < TERMINAL_SAFE_DIST:
+            self._flags[idx] |= _FLAG_TERM_HIT
         if "SA" in r["tags"]:
             self._flags[idx] |= _FLAG_SPLIT_OR_AMBIG
         tp = _record_tp(r)
@@ -482,6 +720,15 @@ class PAFAccumulator:
                 self._prim_count[idx] = 1
                 self._prim_fail[idx] = _eval_primary_code(r, n, self._ctx, self._limits)
                 s1 = r["tags"].get("s1")
+                s2 = r["tags"].get("s2")
+                if (
+                    not (self._limits["mapq"] <= r["mq"] < 255)
+                    or not (_is_exact_int(s1) and _is_exact_int(s2))
+                    or s1 <= 0
+                    or s1 > _MAX_SAFE_S1
+                    or not 0 <= s2 <= self._limits["score_ratio"] * s1
+                ):
+                    self._flags[idx] |= _FLAG_LOW_MAPQ_OR_CHAIN
                 if _is_exact_int(s1) and 0 < s1 <= _MAX_SAFE_S1:
                     self._prim_s1[idx] = s1
             else:
@@ -499,6 +746,74 @@ class PAFAccumulator:
                 self._flags[idx] |= _FLAG_SEC_BAD_S1
             elif s_s1 > self._max_sec_s1[idx]:
                 self._max_sec_s1[idx] = s_s1
+
+    def add_fast(self, q, ql, qs, qe, strand, t, tl, ts, te, mq, tp, s1, s2, has_dv, dv, dv_valid, has_sa, tag_invalid):
+        idx = self._ordinal.get(q)
+        if idx is None:
+            raise ValueError("PAF query missing from parent library: " + q)
+        self._flags[idx] |= _FLAG_SEEN
+        n = self._lengths[idx]
+        if ql != n or not _valid_fast(ql, qs, qe, strand, t, tl, ts, te, mq, self._ctx["lengths"]):
+            self._flags[idx] |= _FLAG_BAD_COORD
+            return
+        if ts < TERMINAL_SAFE_DIST or (tl - te) < TERMINAL_SAFE_DIST:
+            self._flags[idx] |= _FLAG_TERM_HIT
+        if has_sa:
+            self._flags[idx] |= _FLAG_SPLIT_OR_AMBIG
+        if tp is None:
+            self._flags[idx] |= _FLAG_SPLIT_OR_AMBIG
+        if tag_invalid:
+            self._flags[idx] |= _FLAG_BAD_TAG
+        if tp == b"P":
+            if self._prim_count[idx] == 0:
+                self._prim_count[idx] = 1
+                self._prim_fail[idx] = _eval_primary_code_fast(
+                    qs, qe, t, tl, ts, te, mq, s1, s2, has_dv, dv, dv_valid, n, self._ctx, self._limits
+                )
+                if (
+                    not (self._limits["mapq"] <= mq < 255)
+                    or not (_is_exact_int(s1) and _is_exact_int(s2))
+                    or s1 <= 0
+                    or s1 > _MAX_SAFE_S1
+                    or not 0 <= s2 <= self._limits["score_ratio"] * s1
+                ):
+                    self._flags[idx] |= _FLAG_LOW_MAPQ_OR_CHAIN
+                if _is_exact_int(s1) and 0 < s1 <= _MAX_SAFE_S1:
+                    self._prim_s1[idx] = s1
+            else:
+                self._prim_count[idx] = 2
+                self._flags[idx] |= _FLAG_SPLIT_OR_AMBIG
+        elif tp == b"S":
+            if self._sec_count[idx] <= self._limits["max_secondaries"]:
+                self._sec_count[idx] += 1
+            if self._sec_count[idx] > self._limits["max_secondaries"]:
+                self._flags[idx] |= _FLAG_SPLIT_OR_AMBIG
+            if has_dv and (not dv_valid or not _is_finite_number(dv)):
+                self._flags[idx] |= _FLAG_BAD_TAG
+            if not _is_exact_int(s1) or not 0 <= s1 <= _MAX_SAFE_S1:
+                self._flags[idx] |= _FLAG_SEC_BAD_S1
+            elif s1 > self._max_sec_s1[idx]:
+                self._max_sec_s1[idx] = s1
+
+    def is_terminal_safe_idx(self, idx):
+        """Return True iff read must be kept for lossless terminal alignment (teloclip/telocomp)."""
+        flags = self._flags[idx]
+        if flags & (
+            _FLAG_TERM_HIT
+            | _FLAG_BAD_COORD
+            | _FLAG_SPLIT_OR_AMBIG
+            | _FLAG_BAD_TAG
+            | _FLAG_SEC_BAD_S1
+            | _FLAG_LOW_MAPQ_OR_CHAIN
+        ):
+            return True
+        if not (flags & _FLAG_SEEN):
+            return True
+        if self._prim_count[idx] != 1 or self._sec_count[idx] > self._limits["max_secondaries"]:
+            return True
+        if self._sec_count[idx] > 0 and self._max_sec_s1[idx] >= self._limits["score_ratio"] * self._prim_s1[idx]:
+            return True
+        return False
 
     def paf_verdict_idx(self, idx):
         flags = self._flags[idx]
@@ -661,26 +976,55 @@ def artifact(path, final=None):
     )
 
 
-def verify(receipt, *, platform, output=None, baseline=None, parent=None):
+def _artifact_matches(info, *, strict=True, verified_sha256=None):
+    expected_core = {"path": info["path"], "size": info["size"], "sha256": info["sha256"]}
+    path = Path(info["path"])
+    if not path.is_file() or path.is_symlink():
+        return False
+    st = path.stat()
+    if st.st_size != info["size"]:
+        return False
+    if not strict:
+        if verified_sha256 is not None and _HEX64_RE.fullmatch(str(verified_sha256)):
+            return str(verified_sha256) == info["sha256"]
+        if st.st_size > _FAST_VERIFY_FULL_HASH_MAX_BYTES:
+            return True
+    return artifact(path) == expected_core
+
+
+def verify(
+    receipt,
+    *,
+    platform,
+    output=None,
+    baseline=None,
+    parent=None,
+    strict=True,
+    verified_parent_sha256=None,
+    verified_baseline_sha256=None,
+):
     if (
         receipt["schema"] != SCHEMA
         or receipt["platform"] != platform
         or receipt["mode"] not in ("shadow", "auto")
     ):
         raise ValueError("Invalid subtraction receipt")
-    for key, expected in [
-        ("baseline_fasta", baseline),
-        ("parent_fasta", parent),
-        ("output_fasta", output),
-        ("output_fai", None),
-        ("subtracted_ids", None),
-    ]:
+    checks = [
+        ("baseline_fasta", baseline, strict, verified_baseline_sha256),
+        ("parent_fasta", parent, strict, verified_parent_sha256),
+        ("output_fasta", output, strict, verified_parent_sha256 if receipt["mode"] == "shadow" else None),
+        ("output_fai", None, True, None),
+        ("subtracted_ids", None, True, None),
+    ]
+    if receipt.get("terminal_safe") is not None:
+        checks.append(("terminal_safe", None, True, None))
+    for key, expected, item_strict, item_sha in checks:
         info = receipt[key]
         if key == "output_fai" and info is None and receipt["mode"] == "shadow":
             continue
         if expected and Path(info["path"]).resolve() != Path(expected).resolve():
             raise ValueError("Mismatched subtraction binding: " + key)
-        if artifact(info["path"]) != info:
+        if not _artifact_matches(info, strict=item_strict, verified_sha256=item_sha):
             raise ValueError("Changed subtraction artifact: " + key)
     path = Path(receipt["output_fasta"]["path"])
     if receipt["mode"] == "auto" and (
@@ -707,6 +1051,13 @@ def run(
     tel_n=100,
     tel_r=0.6,
     tel_mm=0,
+    minimap_filter=None,
+    min_mid_occ=None,
+    max_mid_occ=None,
+    score_ratio=None,
+    parent_sha256=None,
+    baseline_sha256=None,
+    strict=True,
 ):
     if mode == "off":
         return parent
@@ -716,6 +1067,9 @@ def run(
         raise ValueError("Subtraction requires a whole-genome baseline and known platform/mode")
     if motif and not re.fullmatch("[ACGT]+", motif.upper()):
         raise ValueError("Invalid subtraction motif")
+    minimap_filter_norm = _normalize_minimap_filter(minimap_filter)
+    mid_occ_bounds = _normalize_mid_occ_bounds(platform, minimap_filter_norm, min_mid_occ, max_mid_occ)
+    score_ratio_norm = _normalize_score_ratio(score_ratio)
     directory = Path(directory).resolve()
     parent, baseline = Path(parent).resolve(strict=True), Path(baseline).resolve(strict=True)
     opts = dict(
@@ -727,17 +1081,50 @@ def run(
         tel_r=tel_r,
         tel_mm=tel_mm,
     )
+    if minimap_filter_norm is not None:
+        opts["minimap_filter"] = minimap_filter_norm
+    if mid_occ_bounds is not None:
+        opts["mid_occ_bounds"] = [mid_occ_bounds[0], mid_occ_bounds[1]]
+    if score_ratio_norm is not None:
+        opts["score_ratio"] = score_ratio_norm
     if directory.exists():
         receipt = json.loads((directory / "read-subtraction.json").read_text())
         if receipt["mode"] != mode or receipt["options"] != opts:
             raise ValueError("Subtraction settings changed; use a fresh output")
-        return verify(receipt, platform=platform, parent=parent, baseline=baseline)
+        return verify(
+            receipt,
+            platform=platform,
+            parent=parent,
+            baseline=baseline,
+            strict=bool(strict),
+            verified_parent_sha256=parent_sha256,
+            verified_baseline_sha256=baseline_sha256,
+        )
     directory.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=directory.parent) as work:
         tmp = Path(work)
         publish = tmp / "publish"
         publish.mkdir()
-        parent_info, baseline_info = artifact(parent), artifact(baseline)
+        parent_link_before = _store_identity(os.lstat(parent))
+        parent_stat_before = _store_identity(os.stat(parent))
+        baseline_link_before = _store_identity(os.lstat(baseline))
+        baseline_stat_before = _store_identity(os.stat(baseline))
+        if (
+            not strict
+            and parent_sha256 is not None
+            and _HEX64_RE.fullmatch(str(parent_sha256))
+        ):
+            parent_info = dict(path=str(parent), size=parent_stat_before[2], sha256=str(parent_sha256))
+        else:
+            parent_info = artifact(parent)
+        if (
+            not strict
+            and baseline_sha256 is not None
+            and _HEX64_RE.fullmatch(str(baseline_sha256))
+        ):
+            baseline_info = dict(path=str(baseline), size=baseline_stat_before[2], sha256=str(baseline_sha256))
+        else:
+            baseline_info = artifact(baseline)
         mapper = shutil.which("minimap2")
         if not mapper:
             raise FileNotFoundError("minimap2")
@@ -751,11 +1138,12 @@ def run(
             "5",
             "-I",
             str(max(8, math.ceil(baseline.stat().st_size / 1e9) + 1)) + "G",
-            "-t",
-            str(threads),
-            str(baseline),
-            str(parent),
         ]
+        if minimap_filter_norm is not None:
+            argv.extend(["-f", minimap_filter_norm])
+        if mid_occ_bounds is not None:
+            argv.extend(["-U", f"{mid_occ_bounds[0]},{mid_occ_bounds[1]}"])
+        argv.extend(["-t", str(threads), str(baseline), str(parent)])
         alignments = tmp / "whole.paf"
         baseline_lengths, baseline_gaps = targets(baseline)
         with alignments.open("wb") as out, (tmp / "mapper.log").open("w+b") as log:
@@ -772,59 +1160,145 @@ def run(
             if single_part_ok
             else dict(summary={}, dv_summary={"count": 0}, ont_dv=0.025)
         )
-        lim = thresholds(platform, ctx, seed_len, edge, min_gap_dist, motif, tel_n, tel_r, tel_mm)
+        lim = thresholds(
+            platform,
+            ctx,
+            seed_len,
+            edge,
+            min_gap_dist,
+            motif,
+            tel_n,
+            tel_r,
+            tel_mm,
+            score_ratio=score_ratio_norm,
+        )
         reasons = Counter()
-        total = total_bp = sub = sub_bp = 0
+        total = total_bp = sub = sub_bp = term_safe = term_safe_bp = 0
         output = publish / ("filtered_" + platform + ".fa")
+        output_fai = publish / ("filtered_" + platform + ".fa.fai")
         audit = publish / "subtracted_ids.txt.gz"
+        term_audit = publish / "terminal_safe_ids.txt.gz"
+        out_hasher = hashlib.sha256()
+        fai_hasher = hashlib.sha256()
+        out_offset = 0
+        fai_bytes_written = 0
+        inline_fai_uniform = True
         with ExitStack() as stack:
             store = stack.enter_context(FaiReadStore(parent, directory=tmp))
             accumulator = None
             tel_motif_ordinals = None
             if single_part_ok:
-                read_lengths = {key: row[3] for key, row in store._rows.items()}
+                read_lengths = dict(store.iter_record_lengths())
                 accumulator = PAFAccumulator(read_lengths, ctx, lim)
-                for rec in paf(alignments):
-                    accumulator.add(rec)
+                for row_fields in _iter_paf_fast(alignments):
+                    accumulator.add_fast(*row_fields)
                 if lim["motif"] and int(threads) > 1 and parent.stat().st_size >= _PARALLEL_MOTIF_MIN_BYTES:
                     tel_motif_ordinals = _scan_telomere_motifs_parallel(
                         parent, store, accumulator.paf_ok_mask(), lim, int(threads)
                     )
-            dest = stack.enter_context(output.open("w", buffering=4 << 20)) if mode == "auto" else None
+            dest = stack.enter_context(output.open("wb", buffering=4 << 20)) if mode == "auto" else None
+            fai_dest = stack.enter_context(output_fai.open("wb", buffering=1 << 20)) if mode == "auto" else None
             audit_stream = stack.enter_context(audit.open("wb", buffering=1 << 20))
             ids = stack.enter_context(gzip.GzipFile(filename="", fileobj=audit_stream, mode="wb", mtime=0))
-            for idx, (key, desc, seq) in enumerate(iter_fasta_range(parent, 0, parent.stat().st_size)):
-                if len(seq) != store.record_length(key):
-                    raise ValueError("Parent index length mismatch: " + key)
+            term_stream = stack.enter_context(term_audit.open("wb", buffering=1 << 20))
+            term_ids = stack.enter_context(gzip.GzipFile(filename="", fileobj=term_stream, mode="wb", mtime=0))
+            need_serial_motif = bool(single_part_ok and lim["motif"] and tel_motif_ordinals is None)
+            need_parent_read = (mode == "auto") or need_serial_motif
+            store._check()
+            parent_reader = (
+                stack.enter_context(parent.open("rb", buffering=4 << 20)) if need_parent_read else None
+            )
+            parent_fd = parent_reader.fileno() if parent_reader is not None else -1
+            if parent_reader is not None and _store_identity(os.fstat(parent_fd)) != parent_stat_before:
+                raise ValueError("Inputs changed before subtraction write pass")
+            for idx, (key, (start, seq_off, end, length, bases, width)) in enumerate(store._rows.items()):
                 if single_part_ok:
-                    if tel_motif_ordinals is not None:
-                        if accumulator._ordinal.get(key) != idx:
-                            raise ValueError("Parent index order mismatch: " + key)
-                        yes, why = accumulator.paf_verdict_idx(idx)
-                        if yes and idx in tel_motif_ordinals:
-                            yes, why = False, "telomere_motif"
-                    else:
-                        yes, why = accumulator.verdict(key, seq)
+                    ok_paf, why = accumulator.paf_verdict_idx(idx)
+                    is_term = accumulator.is_terminal_safe_idx(idx)
                 else:
-                    yes, why = False, fail_closed_reason
+                    ok_paf, why = False, fail_closed_reason
+                    is_term = True
+                raw = None
+                seq_bytes = None
+                seq_line = None
+                if ok_paf and tel_motif_ordinals is not None:
+                    if idx in tel_motif_ordinals:
+                        yes, why = False, "telomere_motif"
+                    else:
+                        yes = True
+                elif ok_paf and need_serial_motif:
+                    raw = os.pread(parent_fd, end - start, start)
+                    if len(raw) != end - start:
+                        raise ValueError("Truncated FASTA record during subtraction: " + key)
+                    actual_key, _ = _store_header(raw[: seq_off - start])
+                    if actual_key != key:
+                        raise ValueError("Parent index header mismatch: " + key)
+                    seq_bytes, seq_line = _extract_seq_bytes(raw[seq_off - start :], length, bases, width)
+                    if _has_telomere_motif(seq_bytes.decode("ascii"), lim):
+                        yes, why = False, "telomere_motif"
+                    else:
+                        yes = True
+                else:
+                    yes = ok_paf
                 total += 1
-                total_bp += len(seq)
+                total_bp += length
+                key_line = (key + "\n").encode("utf-8")
+                if is_term:
+                    term_safe += 1
+                    term_safe_bp += length
+                    term_ids.write(key_line)
                 if yes:
                     sub += 1
-                    sub_bp += len(seq)
-                    ids.write((key + "\n").encode())
+                    sub_bp += length
+                    ids.write(key_line)
                 else:
                     reasons[why] += 1
-                    if dest:
-                        dest.write(">" + desc + "\n" + seq + "\n")
-            if total != len(store):
+                    if dest is not None:
+                        if raw is None:
+                            raw = os.pread(parent_fd, end - start, start)
+                            if len(raw) != end - start:
+                                raise ValueError("Truncated FASTA record during subtraction: " + key)
+                        hdr_raw = raw[: seq_off - start]
+                        actual_key, desc = _store_header(hdr_raw)
+                        if actual_key != key:
+                            raise ValueError("Parent index header mismatch: " + key)
+                        if seq_line is None:
+                            _, seq_line = _extract_seq_bytes(raw[seq_off - start :], length, bases, width)
+                        hdr_line = (">" + desc + "\n").encode("utf-8")
+                        dest.write(hdr_line)
+                        dest.write(seq_line)
+                        out_hasher.update(hdr_line)
+                        out_hasher.update(seq_line)
+                        seq_start_out = out_offset + len(hdr_line)
+                        out_offset = seq_start_out + len(seq_line)
+                        if length > 0:
+                            fai_line = f"{key}\t{length}\t{seq_start_out}\t{length}\t{length + 1}\n".encode("utf-8")
+                            fai_dest.write(fai_line)
+                            fai_hasher.update(fai_line)
+                            fai_bytes_written += len(fai_line)
+                        else:
+                            inline_fai_uniform = False
+            store._check()
+            if total != len(store._rows):
                 raise ValueError("Inconsistent parent library size during subtraction")
         if mode == "auto":
-            with FaiReadStore(output, directory=publish):
-                pass
-            out_info = artifact(output, directory / output.name)
-            fai = Path(str(output) + ".fai")
-            fai_info = artifact(fai, directory / fai.name)
+            if not inline_fai_uniform:
+                output_fai.unlink(missing_ok=True)
+                with FaiReadStore(output, directory=publish):
+                    pass
+                out_info = artifact(output, directory / output.name)
+                fai_info = artifact(output_fai, directory / output_fai.name)
+            else:
+                out_info = dict(
+                    path=str((directory / output.name).resolve()),
+                    size=out_offset,
+                    sha256=out_hasher.hexdigest(),
+                )
+                fai_info = dict(
+                    path=str((directory / output_fai.name).resolve()),
+                    size=fai_bytes_written,
+                    sha256=fai_hasher.hexdigest(),
+                )
         else:
             out_info = parent_info
             fai = Path(str(parent) + ".fai")
@@ -835,9 +1309,17 @@ def run(
                 fai_info = artifact(publish / fai.name, directory / fai.name)
             else:
                 fai_info = None  # Irregular wrapping cannot be encoded by a standard FAI.
-        if artifact(parent) != parent_info or artifact(baseline) != baseline_info:
+        if (
+            _store_identity(os.lstat(parent)) != parent_link_before
+            or _store_identity(os.stat(parent)) != parent_stat_before
+            or _store_identity(os.lstat(baseline)) != baseline_link_before
+            or _store_identity(os.stat(baseline)) != baseline_stat_before
+        ):
+            raise ValueError("Inputs changed during subtraction")
+        if strict and (artifact(parent) != parent_info or artifact(baseline) != baseline_info):
             raise ValueError("Inputs changed during subtraction")
         retained_bp = total_bp - sub_bp
+        term_art = artifact(term_audit, directory / term_audit.name)
         receipt = dict(
             schema=SCHEMA,
             mode=mode,
@@ -865,12 +1347,21 @@ def run(
             output_fasta=out_info,
             output_fai=fai_info,
             subtracted_ids=artifact(audit, directory / audit.name),
+            terminal_safe=dict(
+                **term_art,
+                distance_bp=TERMINAL_SAFE_DIST,
+                reads=term_safe,
+                bp=term_safe_bp,
+                bp_fraction=term_safe_bp / total_bp if total_bp else 1,
+            ),
         )
         (publish / "read-subtraction.json").write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n")
         os.rename(publish, directory)
         print(
             f"Read subtraction ({mode}, {platform}): {sub}/{total} classified interior; "
-            f"{receipt['counts']['output_reads']} reads in effective pool. Receipt: {directory}/read-subtraction.json"
+            f"{receipt['counts']['output_reads']} reads in effective pool; "
+            f"terminal_safe={term_safe}/{total} ({receipt['terminal_safe']['bp_fraction']:.1%} bp). "
+            f"Receipt: {directory}/read-subtraction.json"
         )
         return out_info["path"]
 

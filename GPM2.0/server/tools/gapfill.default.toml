@@ -21,6 +21,3 @@ kmer_filter = true
 # "on" forces k-mer screening (with automatic direct fallback on <3 hits), "off" disables k-mer screening.
 kmer_mode = "auto"
 kmer_auto_max_gb = 40.0
-
-# Whole-genome interior read subtraction: "off" (default), "shadow" (audit only), or "auto" (subtract interior reads).
-read_subtraction = "off"

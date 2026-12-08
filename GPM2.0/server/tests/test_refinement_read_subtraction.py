@@ -31,7 +31,7 @@ from refinement_tools import ToolError, fingerprint, load_lock
 from run_orchestration import sha256_file
 from workspace_layout import initialize_workspace
 
-EXPECTED_REVISION = "fb2ef5074d54f0942ab0ba0d00b3e7d1f4a82157"
+EXPECTED_REVISION = "9d504656f1e48fe9e8df0018b69b8b885a175231"
 
 
 def _write_fake_seqkit(bin_dir: Path) -> Path:
@@ -1036,6 +1036,216 @@ class SinglePartIndexSizingTests(unittest.TestCase):
         self.assertEqual(align_cache.single_part_index_size_arg(7_999_999_999), "8G")
         self.assertEqual(align_cache.single_part_index_size_arg(8_000_000_000), "9G")
         self.assertEqual(align_cache.single_part_index_size_arg(15_000_000_000), "16G")
+
+
+class P0AndP1OptimizationTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+
+    def test_p0_3_platform_aware_mode_resolution_branches(self):
+        conv_hifi = {"fasta": str(self.base / "hifi.fa"), "bases": 2_000_000}
+        conv_ont = {"fasta": str(self.base / "ont.fa"), "bases": 4_000_000}
+        # 1. HiFi-only -> auto
+        self.assertEqual(
+            read_sub_mod.resolve_platform_subtraction_modes({"hifi": conv_hifi}, mode="auto", baseline_bp=100_000),
+            {"hifi": "auto"},
+        )
+        # 2. Mixed with adequate HiFi (20x >= 15x) -> HiFi auto, ONT off
+        self.assertEqual(
+            read_sub_mod.resolve_platform_subtraction_modes(
+                {"hifi": conv_hifi, "ont": conv_ont}, mode="auto", baseline_bp=100_000
+            ),
+            {"hifi": "auto", "ont": "off"},
+        )
+        # 3. Mixed with shallow HiFi (10x < 15x) -> HiFi auto, ONT auto fallback
+        self.assertEqual(
+            read_sub_mod.resolve_platform_subtraction_modes(
+                {"hifi": conv_hifi, "ont": conv_ont}, mode="auto", baseline_bp=200_000
+            ),
+            {"hifi": "auto", "ont": "auto"},
+        )
+        # 4. ONT-only target gating: 1 target -> off, >=2 targets -> auto
+        self.assertEqual(
+            read_sub_mod.resolve_platform_subtraction_modes({"ont": conv_ont}, mode="auto", target_count=1),
+            {"ont": "off"},
+        )
+        self.assertEqual(
+            read_sub_mod.resolve_platform_subtraction_modes({"ont": conv_ont}, mode="auto", target_count=2),
+            {"ont": "auto"},
+        )
+        # 5. Internal env overrides take precedence
+        with mock.patch.dict(
+            os.environ,
+            {
+                "CGAT_DEGAP_READ_SUBTRACTION_ONT": "auto",
+                "CGAT_DEGAP_READ_SUBTRACTION_ONT_MIN_TARGETS": "1",
+            },
+        ):
+            self.assertEqual(
+                read_sub_mod.resolve_platform_subtraction_modes(
+                    {"hifi": conv_hifi, "ont": conv_ont}, mode="auto", baseline_bp=100_000
+                ),
+                {"hifi": "auto", "ont": "auto"},
+            )
+        with mock.patch.dict(os.environ, {"CGAT_DEGAP_READ_SUBTRACTION_ONT_MIN_TARGETS": "1"}):
+            self.assertEqual(
+                read_sub_mod.resolve_platform_subtraction_modes({"ont": conv_ont}, mode="auto", target_count=1),
+                {"ont": "auto"},
+            )
+
+    def test_p0_1_minimap_filter_passthrough_and_p1_2_paralog_and_50kb_guards(self):
+        import random
+
+        rng = random.Random(202612)
+        chr_seq = "".join(rng.choices("ACGT", k=150_000)) + ("N" * 100) + "".join(rng.choices("ACGT", k=149_900))
+        b3 = self.base / "b3.fa"
+        b3.write_text(f">chr1\n{chr_seq}\n")
+        reads_fa = self.base / "ont.fa"
+        reads_fa.write_text(
+            f">interior\n{chr_seq[120000:122000]}\n"
+            f">near_end\n{chr_seq[1000:3000]}\n"
+        )
+        conv = refinement_reads.prepare_fasta([str(reads_fa)], self.base / "conv")
+        bin_dir = self.base / "bin"
+        bin_dir.mkdir()
+        counter = self.base / "mm.count"
+        _write_fake_minimap2(bin_dir, counter)
+        with mock.patch.dict(os.environ, {"PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", "")}):
+            entry = read_sub_mod.prepare_read_subtraction(
+                conv, b3, "ont", mode="auto", policy={"minimap_filter": "0.005"}
+            )
+            receipt = json.loads(Path(entry["receipt_path"]).read_text())
+            argv = receipt["minimap2"]["argv"]
+            self.assertEqual(argv[argv.index("-f") + 1], "0.005")
+            self.assertEqual(argv[argv.index("-U") + 1], "50,500")
+            self.assertEqual(entry["minimap_filter"], "0.005")
+            self.assertIsNotNone(entry["terminal_safe"])
+
+        # P1-2: Edit within 50kb of left end must be rejected
+        b3_sha = sha256_file(b3)
+        def write_pub(name, b4_seq, edit_start, edit_end):
+            pub = self.base / name
+            pub.mkdir(parents=True, exist_ok=True)
+            b4 = pub / "assembly.fa"
+            b4.write_text(f">chr1\n{b4_seq}\n")
+            b4_len = len(b4_seq)
+            rep_len = b4_len - (edit_start + (len(chr_seq) - edit_end))
+            lifts = [
+                {"kind": "retained", "baseline_start": 0, "baseline_end": edit_start, "output_start": 0, "output_end": edit_start},
+                {"kind": "replacement", "edit_id": "e1", "baseline_start": edit_start, "baseline_end": edit_end, "output_start": edit_start, "output_end": edit_start + rep_len},
+                {"kind": "retained", "baseline_start": edit_end, "baseline_end": len(chr_seq), "output_start": edit_start + rep_len, "output_end": b4_len},
+            ]
+            fp = {
+                "schema": "cgat.refined-final-path",
+                "schema_version": 1,
+                "tool": "degap",
+                "baseline": {"final_path_sha256": "0" * 64, "assembly_sha256": b3_sha},
+                "original_gaps": [{"gap_id": "g1", "chromosome": "chr1", "start": edit_start, "end": edit_end}],
+                "edits": [{"edit_id": "e1", "chromosome": "chr1", "start": edit_start, "end": edit_end, "gap_ids": ["g1"]}],
+                "chromosomes": [{"chr": "chr1", "length": b4_len, "sha256": hashlib.sha256(b4_seq.encode()).hexdigest(), "coordinate_lift": lifts}],
+            }
+            fp_p = pub / "final_path.json"
+            fp_p.write_text(json.dumps(fp, sort_keys=True))
+            prov = {
+                "schema": "cgat.refinement-publication",
+                "schema_version": 1,
+                "tool": "degap",
+                "baseline": fp["baseline"],
+                "artifacts": {"assembly.fa": sha256_file(b4), "final_path.json": sha256_file(fp_p)},
+            }
+            (pub / "provenance.json").write_text(json.dumps(prov, sort_keys=True))
+            return b4
+
+        b4_near = write_pub("pub_near50k", chr_seq[:20000] + ("ACGT" * 25) + chr_seq[20100:], 20000, 20100)
+        ok_near, reason_near = read_sub_mod.verify_step3_to_step4_ancestry(b4_near, b3_sha, step3_baseline=b3)
+        self.assertFalse(ok_near)
+        self.assertEqual(reason_near, "left_end_within_50kb_modified")
+
+        # P1-2: Inserting a 1,000 bp paralogous copy of chr_seq[80000:81000] must trigger paralog detection (real minimap2)
+        if shutil.which("minimap2"):
+            paralog_ins = chr_seq[80000:81000]
+            b4_par = write_pub("pub_paralog", chr_seq[:150000] + paralog_ins + chr_seq[150100:], 150000, 150100)
+            ok_par, reason_par = read_sub_mod.verify_step3_to_step4_ancestry(b4_par, b3_sha, step3_baseline=b3)
+            self.assertFalse(ok_par)
+            self.assertEqual(reason_par, "inserted_sequence_paralog_detected")
+
+            novel_ins = "".join(rng.choices("ACGT", k=1000))
+            b4_nov = write_pub("pub_novel", chr_seq[:150000] + novel_ins + chr_seq[150100:], 150000, 150100)
+            ok_nov, reason_nov = read_sub_mod.verify_step3_to_step4_ancestry(b4_nov, b3_sha, step3_baseline=b3)
+            self.assertTrue(ok_nov, reason_nov)
+
+    @unittest.skipUnless(shutil.which("minimap2") and shutil.which("samtools"), "requires minimap2 and samtools")
+    def test_p1_1_terminal_safe_v2_cache_matches_v1_full_library_exactly(self):
+        import random
+        import subprocess
+
+        rng = random.Random(202699)
+        chr_seq = "".join(rng.choices("ACGT", k=800_000))
+        ref_fa = self.base / "ref.fa"
+        ref_fa.write_text(f">chr1\n{chr_seq}\n")
+        subprocess.run(["samtools", "faidx", str(ref_fa)], check=True)
+        bed = self.base / "targets.bed"
+        bed.write_text("chr1\t0\t50000\nchr1\t750000\t800000\n")
+
+        raw_reads = self.base / "reads.fa"
+        raw_reads.write_text(
+            f">term_left\n{'TTTAGGG' * 40}{chr_seq[0:5000]}\n"
+            f">term_right\n{chr_seq[795000:800000]}{'CCCTAAA' * 40}\n"
+            f">deep_interior\n{chr_seq[400000:406000]}\n"
+        )
+        conv = refinement_reads.prepare_fasta([str(raw_reads)], self.base / "conv_v2")
+        policy = {"minimap_filter": "0.005"}
+        sub_entry = read_sub_mod.prepare_read_subtraction(conv, ref_fa, "ont", mode="auto", policy=policy)
+        self.assertEqual(sub_entry["counts"]["subtracted"], 1)  # deep_interior subtracted
+
+        # Policy mismatch MUST fail closed (return None -> fallback to v1 full library)
+        self.assertIsNone(
+            read_sub_mod.find_verified_terminal_safe_pool(conv, ref_fa, "ont", policy={"minimap_filter": "0.001"})
+        )
+        spec = read_sub_mod.find_verified_terminal_safe_pool(conv, ref_fa, "ont", policy=policy)
+        self.assertIsNotNone(spec)
+        self.assertEqual(spec["pool_kind"], "terminal_safe")
+        self.assertEqual(spec["reads"], 2)  # deep_interior excluded, both terminal reads retained
+
+        cache = align_cache.TelomereAlignmentCache(self.base / "tel_cache")
+        lineage = {"parent_path": str(ref_fa), "reference_fai_sha256": sha256_file(self.base / "ref.fa.fai")}
+        common = dict(
+            ref_fasta=ref_fa,
+            ref_fai=self.base / "ref.fa.fai",
+            targets_bed=bed,
+            converted_fasta=Path(conv["fasta"]),
+            conversion_binding=conv["binding"],
+            platform="ont",
+            mapper=Path(shutil.which("minimap2")),
+            samtools=Path(shutil.which("samtools")),
+            mapper_policy=policy,
+            threads=2,
+            parent_lineage=lineage,
+            target_ends=["chr1.L", "chr1.R"],
+            cwd=self.base,
+            log_path=self.base / "cache.log",
+        )
+        res_v1 = cache.get_or_produce(**common)
+        res_v2 = cache.get_or_produce(**common, subset_spec=spec)
+        self.assertNotEqual(res_v1.key, res_v2.key)
+        r1 = json.loads(res_v1.producer_receipt_path.read_text(encoding="utf-8"))
+        r2 = json.loads(res_v2.producer_receipt_path.read_text(encoding="utf-8"))
+        self.assertEqual(r1["binding"]["schema"], align_cache.KEY_SCHEMA)
+        self.assertEqual(r2["binding"]["schema"], align_cache.KEY_SCHEMA_V2)
+        align_cache.validate_producer_receipt(res_v2.producer_receipt_path, res_v2.producer_receipt_sha256)
+
+        def sam_records(res):
+            with res.open_stream() as st:
+                return [
+                    line.decode("utf-8").split("\t")[:10]
+                    for line in st
+                    if not line.startswith(b"@")
+                ]
+
+        self.assertEqual(sam_records(res_v2), sam_records(res_v1))
+        self.assertEqual(len(sam_records(res_v2)), 2)
 
 
 if __name__ == "__main__":

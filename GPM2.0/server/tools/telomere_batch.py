@@ -498,6 +498,33 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
         def verify():
             pass
 
+        if not counts["skip"] and "degap" in ordered and any(t in ordered for t in ("teloclip", "telocomp")):
+            try:
+                from refinement_read_subtraction import prepare_read_subtraction_for_conversions
+                from refinement_reads import shared_cache
+                from refinement_recipes import prepare_native_reads
+
+                degap_params = effective_degap(layout.root)
+                sub_mode = degap_params.get("read_subtraction", "auto")
+                if sub_mode in ("shadow", "auto"):
+                    pre_reads = prepare_native_reads(
+                        "degap", groups, shared_cache(layout), shared_degap=True, include_degap_parts=False
+                    )
+                    if pre_reads.get("conversions"):
+                        prepare_read_subtraction_for_conversions(
+                            pre_reads["conversions"],
+                            Path(parent.path),
+                            mode=sub_mode,
+                            threads=threads,
+                            policy=project_policy(layout.root),
+                            motif=counts.get("motif"),
+                            allow_step3_reuse=True,
+                            target_count=len(counts.get("targets") or ()),
+                            baseline_bp=sum(n for _, n, _ in parent.records.values()) or None,
+                        )
+            except Exception as exc:
+                print(f"[TELOMERE] ReadSubtraction prewarm skipped ({exc}); tools will proceed normally.", flush=True)
+
         if supervised:
             try:
                 supervise(temp, ordered, threads, width, prepare, finish, verify,

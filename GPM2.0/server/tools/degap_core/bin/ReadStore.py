@@ -379,6 +379,12 @@ class FaiReadStore(Mapping):
         self._check()
         return self._rows[key][3]
 
+    def iter_record_lengths(self):
+        """Yield (key, length) after a single integrity check (avoids O(N) stat calls)."""
+        self._check()
+        for key, row in self._rows.items():
+            yield key, row[3]
+
     def __len__(self):
         self._check()
         return len(self._rows)

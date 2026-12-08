@@ -21,18 +21,39 @@ import sys
 import tempfile
 
 try:
+    from refinement_presets import (
+        DEFAULT_READ_SUBTRACTION_ONT_MIN_TARGETS,
+        ENV_READ_SUBTRACTION_HIFI,
+        ENV_READ_SUBTRACTION_ONT,
+        ENV_READ_SUBTRACTION_ONT_MIN_TARGETS,
+        READ_SUBTRACTION_MODES,
+    )
     from refinement_recipes import _conversion_flight
     from refinement_tools import ToolError, fingerprint
     from run_orchestration import sha256_file
+    from runtime_verification import strict_verify
     from workspace_layout import WorkspaceLayout
 except ModuleNotFoundError:
+    from .refinement_presets import (
+        DEFAULT_READ_SUBTRACTION_ONT_MIN_TARGETS,
+        ENV_READ_SUBTRACTION_HIFI,
+        ENV_READ_SUBTRACTION_ONT,
+        ENV_READ_SUBTRACTION_ONT_MIN_TARGETS,
+        READ_SUBTRACTION_MODES,
+    )
     from .refinement_recipes import _conversion_flight
     from .refinement_tools import ToolError, fingerprint
     from .run_orchestration import sha256_file
+    from .runtime_verification import strict_verify
     from .workspace_layout import WorkspaceLayout
 
 CACHE_SCHEMA = "cgat.read-subtraction-cache.v1"
 DEGAP_CORE_BIN = Path(__file__).resolve().parent / "degap_core" / "bin"
+DEFAULT_MIXED_MIN_HIFI_DEPTH = 15.0
+DEFAULT_PARALOG_MIN_ALN_BP = 500
+DEFAULT_PARALOG_MIN_IDENTITY = 0.85
+DEFAULT_END_UNTOUCHED_BP = 50_000
+DEFAULT_MAX_TOTAL_EDIT_FRAC = 0.005
 
 
 def _load_degap_modules():
@@ -133,12 +154,125 @@ def _fasta_chromosome_lengths(fasta_path: Path) -> dict[str, int]:
     return lengths
 
 
+def _extract_fasta_slices(fasta_path: Path, slices_by_chr: dict[str, list[tuple[str, int, int]]]) -> list[tuple[str, str]]:
+    """Extract requested (label, start, end) slices from a FASTA without loading untouched chromosomes."""
+    if not slices_by_chr:
+        return []
+    out: list[tuple[str, str]] = []
+    wanted = set(slices_by_chr)
+    cur_name: str | None = None
+    cur_chunks: list[str] = []
+
+    def flush() -> None:
+        if cur_name is None or cur_name not in wanted:
+            return
+        seq = "".join(cur_chunks)
+        for label, lo, hi in slices_by_chr[cur_name]:
+            out.append((label, seq[lo:hi]))
+
+    with Path(fasta_path).open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if line.startswith(">"):
+                flush()
+                cur_name = line[1:].split()[0]
+                cur_chunks = []
+            elif cur_name in wanted:
+                cur_chunks.append(line.strip())
+    flush()
+    return out
+
+
+def audit_inserted_sequence_paralogs(
+    step3_baseline: Path,
+    step4_baseline: Path,
+    final_path: dict,
+    *,
+    threads: int = 8,
+    min_aln_bp: int = DEFAULT_PARALOG_MIN_ALN_BP,
+    min_identity: float = DEFAULT_PARALOG_MIN_IDENTITY,
+    margin_bp: int = 100_000,
+) -> tuple[bool, list[tuple[str, int, int]]]:
+    """Audit Step3->Step4 inserted sequences against B3 for internal paralogous copies (< 2s)."""
+    slices_by_chr: dict[str, list[tuple[str, int, int]]] = {}
+    for chrom in final_path.get("chromosomes") or ():
+        cname = chrom.get("chr")
+        if not isinstance(cname, str) or not cname:
+            continue
+        for lift in chrom.get("coordinate_lift") or ():
+            if lift.get("kind") != "replacement":
+                continue
+            os_, oe = lift.get("output_start"), lift.get("output_end")
+            if type(os_) is int and type(oe) is int and (oe - os_) >= min_aln_bp:
+                eid = str(lift.get("edit_id") or f"{cname}:{os_}-{oe}")
+                slices_by_chr.setdefault(cname, []).append((eid, os_, oe))
+    if not slices_by_chr:
+        return True, []
+
+    mapper = shutil.which("minimap2")
+    if not mapper:
+        return False, [("missing_minimap2", 0, 0)]
+
+    inserted = _extract_fasta_slices(step4_baseline, slices_by_chr)
+    if not inserted:
+        return True, []
+
+    paralogs: list[tuple[str, int, int]] = []
+    with tempfile.TemporaryDirectory() as work:
+        ins_fa = Path(work) / "inserted.fa"
+        with ins_fa.open("w", encoding="utf-8") as handle:
+            for label, seq in inserted:
+                if len(seq) >= min_aln_bp:
+                    handle.write(f">{label}\n{seq}\n")
+        if ins_fa.stat().st_size == 0:
+            return True, []
+        cmd = [
+            mapper,
+            "-x",
+            "asm20",
+            "--secondary=yes",
+            "-N",
+            "50",
+            "-t",
+            str(max(1, min(int(threads), 8))),
+            str(step3_baseline),
+            str(ins_fa),
+        ]
+        try:
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+        except OSError:
+            return False, [("minimap2_exec_error", 0, 0)]
+        if proc.returncode != 0:
+            return False, [("minimap2_nonzero_exit", proc.returncode, 0)]
+        for raw in proc.stdout.splitlines():
+            if not raw.strip():
+                continue
+            cols = raw.split("\t")
+            if len(cols) < 12:
+                continue
+            try:
+                tname = cols[5]
+                tlen = int(cols[6])
+                ts = int(cols[7])
+                te = int(cols[8])
+                matches = int(cols[9])
+                block_len = int(cols[10])
+            except ValueError:
+                continue
+            if block_len >= min_aln_bp and (matches / block_len) >= min_identity:
+                paralogs.append((tname, max(0, ts - margin_bp), min(tlen, te + margin_bp)))
+    return (len(paralogs) == 0), paralogs
+
+
 def verify_step3_to_step4_ancestry(
     step4_baseline: Path,
     step3_baseline_sha256: str,
     *,
     step3_baseline: Path | None = None,
     step3_depth_summary: dict | None = None,
+    min_untouched_end_bp: int = DEFAULT_END_UNTOUCHED_BP,
+    max_total_edit_frac: float = DEFAULT_MAX_TOTAL_EDIT_FRAC,
+    audit_paralogs: bool = True,
+    threads: int = 8,
 ) -> tuple[bool, str]:
     """Verify Step4 baseline is identical to Step3 baseline or differs ONLY by gap-interior edits.
 
@@ -211,6 +345,7 @@ def verify_step3_to_step4_ancestry(
     seen_edits: set[str] = set()
     expected_b4_lengths: dict[str, int] = {}
     expected_b3_lengths: dict[str, int] = {}
+    total_edit_bp = 0
     for chrom in chromosomes:
         if not isinstance(chrom, dict):
             return False, "malformed_chromosome"
@@ -271,6 +406,11 @@ def verify_step3_to_step4_ancestry(
             or last["baseline_end"] <= last["baseline_start"]
         ):
             return False, "right_chromosome_end_modified"
+        if min_untouched_end_bp > 0 and b_cur > 2 * min_untouched_end_bp:
+            if first["baseline_end"] < min_untouched_end_bp:
+                return False, "left_end_within_50kb_modified"
+            if (b_cur - last["baseline_start"]) < min_untouched_end_bp:
+                return False, "right_end_within_50kb_modified"
 
         for lift in lifts:
             if lift["kind"] != "replacement":
@@ -288,6 +428,7 @@ def verify_step3_to_step4_ancestry(
                 return False, "replacement_lift_edit_mismatch"
             if edit["start"] <= 0 or edit["end"] >= b_cur:
                 return False, "edit_touches_chromosome_end"
+            total_edit_bp += max(edit["end"] - edit["start"], lift["output_end"] - lift["output_start"])
             gids = edit.get("gap_ids")
             if not isinstance(gids, list) or not gids:
                 return False, "edit_missing_gap_ids"
@@ -329,6 +470,20 @@ def verify_step3_to_step4_ancestry(
     if isinstance(step3_depth_summary, dict) and step3_depth_summary:
         if set(step3_depth_summary) != set(expected_b3_lengths):
             return False, "step3_depth_summary_chromosome_mismatch"
+
+    total_b3_bp = sum(expected_b3_lengths.values())
+    if max_total_edit_frac > 0 and total_b3_bp >= 200_000 and total_edit_bp > max_total_edit_frac * total_b3_bp:
+        return False, "step3_edit_fraction_exceeded"
+
+    if audit_paralogs and step3_baseline is not None:
+        paralog_ok, _ = audit_inserted_sequence_paralogs(
+            Path(step3_baseline),
+            baseline,
+            final_path,
+            threads=threads,
+        )
+        if not paralog_ok:
+            return False, "inserted_sequence_paralog_detected"
 
     return True, "gap_interior_only_edits"
 
@@ -374,6 +529,8 @@ def _entry_from_receipt(
         "baseline_fasta": receipt["baseline_fasta"]["path"],
         "baseline_sha256": receipt["baseline_fasta"]["sha256"],
         "subtracted_ids": receipt["subtracted_ids"]["path"],
+        "terminal_safe": receipt.get("terminal_safe"),
+        "minimap_filter": receipt.get("options", {}).get("minimap_filter"),
         "motif": receipt.get("options", {}).get("motif"),
         "counts": receipt.get("counts", {}),
         "fail_closed_reason": receipt.get("fail_closed_reason"),
@@ -397,6 +554,7 @@ def verify_subtraction_entry(entry: dict, *, platform: str, parent_fasta: Path) 
             output=entry["output_fasta"],
             baseline=entry["baseline_fasta"],
             parent=parent_fasta,
+            strict=strict_verify(),
         )
     except Exception as exc:
         raise ToolError(f"read-subtraction receipt verification failed: {exc}") from exc
@@ -443,6 +601,14 @@ def prepare_read_subtraction(
     motif_norm = _normalize_motif(motif)
     parent_stats = read_store.fasta_stats(parent_fasta, directory=parent_dir)
     seed_len = int(parent_stats["SeedLength"])
+    normalized_policy = dict(policy) if isinstance(policy, dict) else {}
+    raw_filter = normalized_policy.get("minimap_filter")
+    minimap_filter_norm = (
+        read_sub._normalize_minimap_filter(raw_filter)
+        if raw_filter is not None and str(raw_filter).strip()
+        else None
+    )
+    mid_occ_bounds = read_sub._normalize_mid_occ_bounds(platform, minimap_filter_norm, None, None)
     opts = {
         "seed_len": seed_len,
         "edge": int(edge),
@@ -452,13 +618,17 @@ def prepare_read_subtraction(
         "tel_r": float(tel_r),
         "tel_mm": int(tel_mm),
     }
+    if minimap_filter_norm is not None:
+        opts["minimap_filter"] = minimap_filter_norm
+    if mid_occ_bounds is not None:
+        opts["mid_occ_bounds"] = [mid_occ_bounds[0], mid_occ_bounds[1]]
 
     conversion_key = parent_dir.name
     conversion_sha = sha256_file(conversion_json)
     baseline_sha = sha256_file(baseline_resolved)
-    normalized_policy = dict(policy) if isinstance(policy, dict) else {}
     engine_sha = sha256_file(DEGAP_CORE_BIN / "ReadSubtraction.py")
     mapper_identity = _minimap2_identity()
+    is_strict = strict_verify()
 
     key_binding = {
         "schema": CACHE_SCHEMA,
@@ -492,7 +662,14 @@ def prepare_read_subtraction(
                 receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
                 if receipt.get("mode") != mode or receipt.get("options") != opts:
                     raise ValueError("cached read-subtraction receipt options mismatch")
-                read_sub.verify(receipt, platform=platform, parent=parent_fasta, baseline=baseline_resolved)
+                read_sub.verify(
+                    receipt,
+                    platform=platform,
+                    parent=parent_fasta,
+                    baseline=baseline_resolved,
+                    strict=is_strict,
+                    verified_baseline_sha256=baseline_sha,
+                )
             except Exception as exc:
                 raise ToolError(f"existing read-subtraction cache is corrupted or tampered: {exc}") from exc
             if binding_path.exists() or binding_path.is_symlink():
@@ -568,6 +745,7 @@ def prepare_read_subtraction(
                     cand_baseline_sha,
                     step3_baseline=cand_b3_path,
                     step3_depth_summary=(cand_receipt_raw or {}).get("depth_summary"),
+                    threads=threads,
                 )
                 if not ok:
                     continue
@@ -581,7 +759,14 @@ def prepare_read_subtraction(
                         raise ValueError("Step3 read-subtraction options mismatch")
                     if (receipt.get("baseline_fasta") or {}).get("sha256") != cand_baseline_sha:
                         raise ValueError("Step3 read-subtraction baseline digest mismatch")
-                    read_sub.verify(receipt, platform=platform, parent=parent_fasta, baseline=cand_b3_path)
+                    read_sub.verify(
+                        receipt,
+                        platform=platform,
+                        parent=parent_fasta,
+                        baseline=cand_b3_path,
+                        strict=is_strict,
+                        verified_baseline_sha256=cand_baseline_sha,
+                    )
                 except Exception as exc:
                     raise ToolError(f"Step3 read-subtraction cache verification failed: {exc}") from exc
                 if saved_binding is not None and saved_binding.get("receipt_sha256") != sha256_file(receipt_path):
@@ -612,10 +797,20 @@ def prepare_read_subtraction(
             tel_n=tel_n,
             tel_r=tel_r,
             tel_mm=tel_mm,
+            minimap_filter=minimap_filter_norm,
+            baseline_sha256=baseline_sha,
+            strict=is_strict,
         )
         receipt_path = sub_dir / "read-subtraction.json"
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-        read_sub.verify(receipt, platform=platform, parent=parent_fasta, baseline=baseline_resolved)
+        read_sub.verify(
+            receipt,
+            platform=platform,
+            parent=parent_fasta,
+            baseline=baseline_resolved,
+            strict=is_strict,
+            verified_baseline_sha256=baseline_sha,
+        )
         binding_payload = {
             "schema": CACHE_SCHEMA,
             "binding": key_binding,
@@ -644,11 +839,253 @@ def prepare_read_subtraction(
         )
 
 
+def _read_internal_mode_env(name: str) -> str | None:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return None
+    val = raw.strip().lower()
+    if val not in READ_SUBTRACTION_MODES:
+        raise ToolError(f"{name}: must be one of {', '.join(READ_SUBTRACTION_MODES)}")
+    return val
+
+
+def _read_internal_min_targets_env() -> int:
+    raw = os.environ.get(ENV_READ_SUBTRACTION_ONT_MIN_TARGETS)
+    if raw is None or not raw.strip():
+        return DEFAULT_READ_SUBTRACTION_ONT_MIN_TARGETS
+    try:
+        parsed = int(raw.strip())
+    except ValueError as exc:
+        raise ToolError(f"{ENV_READ_SUBTRACTION_ONT_MIN_TARGETS}: invalid integer") from exc
+    if parsed < 0:
+        raise ToolError(f"{ENV_READ_SUBTRACTION_ONT_MIN_TARGETS}: must be nonnegative")
+    return parsed
+
+
+def _conversion_total_bp(conversion: dict) -> int | None:
+    raw = conversion.get("bases")
+    if isinstance(raw, int) and raw > 0:
+        return raw
+    try:
+        read_store, _ = _load_degap_modules()
+        fasta = Path(conversion["fasta"])
+        stats = read_store.fasta_stats(fasta, directory=fasta.parent)
+        tot = int(stats.get("TolalLenth") or 0)
+        return tot if tot > 0 else None
+    except Exception:
+        return None
+
+
+def resolve_platform_subtraction_modes(
+    conversions: dict,
+    *,
+    mode: str = "auto",
+    target_count: int | None = None,
+    baseline_bp: int | None = None,
+    hifi_override: str | None = None,
+    ont_override: str | None = None,
+    ont_min_targets: int | None = None,
+    min_hifi_depth: float = DEFAULT_MIXED_MIN_HIFI_DEPTH,
+) -> dict[str, str]:
+    """Internal platform-aware ReadSubtraction scheduler.
+
+    - ``hifi``-only: runs ``auto`` by default.
+    - ``mixed`` (HiFi + ONT): runs ``HiFi=auto`` and ``ONT=off`` by default unless
+      ``hifi_depth < 15x`` (shallow HiFi safety fallback) or explicitly overridden internally.
+    - ``ont``-only: runs ``ONT=auto`` when ``target_count`` is unknown or ``>= ont_min_targets``
+      (default 2), skipping single-target runs whose ONT mapping overhead outweighs benefit.
+    """
+    if mode not in READ_SUBTRACTION_MODES:
+        raise ToolError(f"unsupported read_subtraction mode: {mode!r}")
+    hifi_ov = hifi_override if hifi_override is not None else _read_internal_mode_env(ENV_READ_SUBTRACTION_HIFI)
+    ont_ov = ont_override if ont_override is not None else _read_internal_mode_env(ENV_READ_SUBTRACTION_ONT)
+    for label, val in (("hifi", hifi_ov), ("ont", ont_ov)):
+        if val is not None and val not in READ_SUBTRACTION_MODES:
+            raise ToolError(f"unsupported read_subtraction_{label} override: {val!r}")
+    min_targets = _read_internal_min_targets_env() if ont_min_targets is None else int(ont_min_targets)
+    if min_targets < 0:
+        raise ToolError("ont_min_targets must be nonnegative")
+
+    platforms = [k for k in conversions if k in ("hifi", "ont")]
+    if not platforms:
+        return {}
+    has_hifi = "hifi" in platforms
+    resolved: dict[str, str] = {}
+    for kind in platforms:
+        ov = hifi_ov if kind == "hifi" else ont_ov
+        if ov is not None:
+            resolved[kind] = ov
+        elif mode != "auto":
+            resolved[kind] = mode
+        elif kind == "hifi":
+            resolved[kind] = "auto"
+        elif has_hifi:
+            # Mixed mode: HiFi handles primary extension; skip ONT full-library subtraction
+            # unless HiFi depth is shallow (< 15x).
+            hifi_bp = _conversion_total_bp(conversions["hifi"])
+            if baseline_bp and baseline_bp > 0 and hifi_bp is not None and (hifi_bp / baseline_bp) < min_hifi_depth:
+                resolved[kind] = "auto"
+            else:
+                resolved[kind] = "off"
+        else:
+            # ONT-only mode: gate by target count to avoid full-library overhead on 1-target jobs.
+            if target_count is not None and int(target_count) < min_targets:
+                resolved[kind] = "off"
+            else:
+                resolved[kind] = "auto"
+    return resolved
+
+
+def find_verified_terminal_safe_pool(
+    conversion: dict,
+    baseline: Path,
+    platform: str,
+    *,
+    policy: dict | None = None,
+    allow_step3_reuse: bool = True,
+    threads: int = 8,
+) -> dict | None:
+    """Read-only lookup for a verified ReadSubtraction terminal_safe IDs subset matching ``policy``.
+
+    Returns a verified dict suitable for ``TelomereAlignmentCache.get_or_produce(..., subset_spec=...)``,
+    or ``None`` (automatically falling back to full-library v1 cache) on any mismatch or missing entry.
+    """
+    if platform not in ("hifi", "ont"):
+        return None
+    try:
+        read_store, read_sub = _load_degap_modules()
+        parent_fasta = Path(conversion["fasta"]).resolve(strict=True)
+        parent_dir = parent_fasta.parent
+        conversion_json = parent_dir / "conversion.json"
+        parent_fai = Path(str(parent_fasta) + ".fai")
+        baseline_resolved = Path(baseline).resolve(strict=True)
+        if (
+            conversion_json.is_symlink()
+            or not conversion_json.is_file()
+            or parent_fai.is_symlink()
+            or not parent_fai.is_file()
+            or baseline_resolved.is_symlink()
+            or not baseline_resolved.is_file()
+        ):
+            return None
+        sub_root = parent_dir / "subtracted"
+        if sub_root.is_symlink() or not sub_root.is_dir():
+            return None
+        normalized_policy = dict(policy) if isinstance(policy, dict) else {}
+        raw_filter = normalized_policy.get("minimap_filter")
+        want_filter = (
+            read_sub._normalize_minimap_filter(raw_filter)
+            if raw_filter is not None and str(raw_filter).strip()
+            else None
+        )
+        conversion_key = parent_dir.name
+        conversion_sha = sha256_file(conversion_json)
+        baseline_sha = sha256_file(baseline_resolved)
+        engine_sha = sha256_file(DEGAP_CORE_BIN / "ReadSubtraction.py")
+        mapper_identity = _minimap2_identity()
+        is_strict = strict_verify()
+    except Exception:
+        return None
+
+    # Prefer exact baseline match over Step3->Step4 ancestry match.
+    exact_match = None
+    ancestry_match = None
+    for cand in sorted(sub_root.iterdir()):
+        if cand.name.startswith(".") or cand.is_symlink() or not cand.is_dir():
+            continue
+        binding_path = cand / "cache-binding.json"
+        receipt_path = cand / "read-subtraction.json"
+        saved_binding = _read_regular_json(binding_path)
+        receipt = _read_regular_json(receipt_path)
+        if saved_binding is None or receipt is None:
+            continue
+        b = saved_binding.get("binding") or {}
+        if (
+            b.get("schema") != CACHE_SCHEMA
+            or b.get("conversion_key") != conversion_key
+            or b.get("conversion_sha256") != conversion_sha
+            or b.get("platform") != platform
+            or b.get("policy") != normalized_policy
+            or b.get("engine_sha256") != engine_sha
+            or b.get("minimap2") != mapper_identity
+        ):
+            continue
+        if receipt.get("index_parts") != 1 or receipt.get("fail_closed_reason") is not None:
+            continue
+        if receipt.get("options", {}).get("minimap_filter") != want_filter:
+            continue
+        ts_info = receipt.get("terminal_safe")
+        if not isinstance(ts_info, dict) or not ts_info.get("path") or not ts_info.get("sha256"):
+            continue
+        ts_path = Path(ts_info["path"])
+        if ts_path.is_symlink() or not ts_path.is_file():
+            continue
+        cand_b_sha = b.get("baseline_sha256")
+        cand_b_raw = b.get("baseline_path")
+        if not isinstance(cand_b_sha, str) or len(cand_b_sha) != 64:
+            continue
+        is_exact = cand_b_sha == baseline_sha
+        if not is_exact:
+            if not allow_step3_reuse or not isinstance(cand_b_raw, str) or not cand_b_raw:
+                continue
+            cand_b_path = Path(cand_b_raw)
+            if cand_b_path.is_symlink() or not cand_b_path.is_file():
+                continue
+            try:
+                if sha256_file(cand_b_path) != cand_b_sha:
+                    continue
+            except OSError:
+                continue
+            ok_anc, _ = verify_step3_to_step4_ancestry(
+                baseline_resolved,
+                cand_b_sha,
+                step3_baseline=cand_b_path,
+                step3_depth_summary=receipt.get("depth_summary"),
+                min_untouched_end_bp=DEFAULT_END_UNTOUCHED_BP,
+                audit_paralogs=True,
+                threads=threads,
+            )
+            if not ok_anc:
+                continue
+        try:
+            _verify_dir_no_symlinks(cand)
+            receipt_sha = sha256_file(receipt_path)
+            if saved_binding.get("receipt_sha256") != receipt_sha:
+                continue
+            read_sub.verify(
+                receipt,
+                platform=platform,
+                parent=parent_fasta,
+                baseline=baseline_resolved if is_exact else Path(cand_b_raw),
+                strict=is_strict,
+                verified_baseline_sha256=cand_b_sha,
+            )
+            spec = {
+                "pool_kind": "terminal_safe",
+                "ids_gz_path": ts_path,
+                "ids_gz_sha256": str(ts_info["sha256"]),
+                "parent_fai_path": parent_fai,
+                "parent_fai_sha256": sha256_file(parent_fai),
+                "read_subtraction_receipt_sha256": receipt_sha,
+                "read_subtraction_policy": dict(normalized_policy),
+                "reads": int(ts_info.get("reads") or 0),
+                "bp": int(ts_info.get("bp") or 0),
+            }
+        except Exception:
+            continue
+        if is_exact:
+            exact_match = spec
+            break
+        if ancestry_match is None:
+            ancestry_match = spec
+    return exact_match or ancestry_match
+
+
 def prepare_read_subtraction_for_conversions(
     conversions: dict,
     baseline: Path,
     *,
-    mode: str = "off",
+    mode: str = "auto",
     threads: int = 1,
     policy: dict | None = None,
     motif: str | None = None,
@@ -659,20 +1096,42 @@ def prepare_read_subtraction_for_conversions(
     tel_r: float = 0.6,
     tel_mm: int = 0,
     allow_step3_reuse: bool = False,
+    target_count: int | None = None,
+    baseline_bp: int | None = None,
+    hifi_override: str | None = None,
+    ont_override: str | None = None,
+    ont_min_targets: int | None = None,
 ) -> dict[str, dict]:
-    """Run or reuse cached ReadSubtraction for every platform in ``conversions``."""
-    if mode == "off" or not conversions:
+    """Run or reuse cached ReadSubtraction for platforms selected by internal scheduling."""
+    if not conversions:
         return {}
+    if baseline_bp is None and "hifi" in conversions and "ont" in conversions:
+        try:
+            baseline_bp = sum(_fasta_chromosome_lengths(baseline).values())
+        except Exception:
+            baseline_bp = None
+    platform_modes = resolve_platform_subtraction_modes(
+        conversions,
+        mode=mode,
+        target_count=target_count,
+        baseline_bp=baseline_bp,
+        hifi_override=hifi_override,
+        ont_override=ont_override,
+        ont_min_targets=ont_min_targets,
+    )
     results: dict[str, dict] = {}
     for kind, conversion in conversions.items():
         if kind not in ("hifi", "ont"):
+            continue
+        kind_mode = platform_modes.get(kind, "off")
+        if kind_mode == "off":
             continue
         min_gap_dist = min_gap_dist_hifi if kind == "hifi" else min_gap_dist_ont
         entry = prepare_read_subtraction(
             conversion,
             baseline,
             kind,
-            mode=mode,
+            mode=kind_mode,
             threads=threads,
             policy=policy,
             motif=motif,

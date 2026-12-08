@@ -55,7 +55,7 @@ class DegapRefinedPublicationTests(unittest.TestCase):
         real_run = subprocess.run
         commands = []
         def native(command, **kwargs):
-            if command[0] in ("samtools", "seqkit"):
+            if Path(str(command[0])).name in ("samtools", "seqkit", "minimap2"):
                 return real_run(command, **kwargs)
             commands.append(command)
             output = Path(command[command.index("--output") + 1])
@@ -117,7 +117,7 @@ class DegapRefinedPublicationTests(unittest.TestCase):
     def test_zero_exit_with_missing_native_assembly_is_incomplete(self):
         real_run = subprocess.run
         def native(command, **kwargs):
-            if command[0] in ("samtools", "seqkit"):
+            if Path(str(command[0])).name in ("samtools", "seqkit", "minimap2"):
                 return real_run(command, **kwargs)
             output = Path(command[command.index("--output") + 1])
             report = output / "03.gap_filling/gap_filling_results.json"
@@ -157,7 +157,7 @@ class DegapRefinedPublicationTests(unittest.TestCase):
     def test_failed_native_never_stages_a_successful_lgz_copy(self):
         real_run = subprocess.run
         def native(command, **kwargs):
-            return real_run(command, **kwargs) if command[0] in ("samtools", "seqkit") else subprocess.CompletedProcess(command, 9)
+            return real_run(command, **kwargs) if Path(str(command[0])).name in ("samtools", "seqkit", "minimap2") else subprocess.CompletedProcess(command, 9)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "workspace"
             groups, _, _ = self.make_workspace(root)

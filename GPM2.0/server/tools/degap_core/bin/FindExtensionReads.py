@@ -364,6 +364,19 @@ class FindExtensionReads(object):
 			elif os.path.exists(ont_kmer_reads_file_flag) and os.path.getsize(ont_kmer_reads_file_flag) > 0:
 				ont_reads_to_use = ont_kmer_reads_file_flag
 				print(f"Using ONT k-mer filtered reads (flag): {ont_reads_to_use}")
+			else:
+				kmer_input_seq = (
+					self.roundInput.hifiInputSeq
+					if hasattr(self.roundInput, 'hifiInputSeq') and self.roundInput.hifiInputSeq
+					else self.roundInput.inputSeq
+				)
+				print(f"Lazily running ONT k-mer filtering on HiFi fallback using: {kmer_input_seq}")
+				ont_reads_to_use = self.kmerfilter(
+					kmer_input_seq,
+					kmer_size=self.kmer_size,
+					kmer_num=self.kmer_num,
+					platforms=('ont',),
+				)
 			ont_reads_to_use = self._candidate_pool(ont_reads_to_use, 'ont')
 			if ont_reads_to_use is None:
 				self.ont_extensionReadsNum = 0
@@ -1921,7 +1934,7 @@ class FindExtensionReads(object):
 		
 		return output_file, read_count, top1_count, len(low_freq_kmers), len(high_freq_kmers)
 
-	def kmerfilter_simplified_parallel(self, kmerseq, flag):
+	def kmerfilter_simplified_parallel(self, kmerseq, flag, platforms=None):
 		"""
 		简化版并行kmer过滤：HiFi 和 ONT 分别独立执行完整的过滤流程
 		
@@ -2060,8 +2073,9 @@ class FindExtensionReads(object):
 		from GapFillDefaults import enabled
 		base = self.roundInput.elongation.base
 		policy = getattr(base, 'kmer_filter', True)
+		allowed = set(platforms) if platforms is not None else {'hifi', 'ont'}
 		for platform, parts in [('hifi', hifi_parts), ('ont', ont_parts)]:
-			if base.data_type not in (platform, 'mixed') or not enabled(policy, platform):
+			if platform not in allowed or base.data_type not in (platform, 'mixed') or not enabled(policy, platform):
 				parts.clear()
 			elif not parts:
 				raise FileNotFoundError('Missing k-mer parts for ' + platform)
@@ -2122,7 +2136,7 @@ class FindExtensionReads(object):
 		
 		return hifi_output, ont_output, log_data
 	
-	def kmerfilter(self, inputSeq, kmer_size, kmer_num):
+	def kmerfilter(self, inputSeq, kmer_size, kmer_num, platforms=None):
 		"""
 		使用简化版并行kmer过滤
 
@@ -2130,13 +2144,14 @@ class FindExtensionReads(object):
 			inputSeq: Input sequence file
 			kmer_size: Size of k-mer
 			kmer_num: Number of k-mers needed
+			platforms: Optional iterable of platforms to filter (e.g. ('hifi',) or ('ont',))
 
 		Returns:
 			Filtered reads file path
 		"""
 		from Bio import SeqIO
 
-		print(f"执行简化版并行kmer过滤流程，参数: kmer_size={kmer_size}, kmer_num={kmer_num}")
+		print(f"执行简化版并行kmer过滤流程，参数: kmer_size={kmer_size}, kmer_num={kmer_num}, platforms={platforms}")
 
 		# 提取序列
 		kmerseq = ""
@@ -2147,13 +2162,19 @@ class FindExtensionReads(object):
 		flag = self.roundInput.elongation.base.flag
 
 		# 调用简化版并行过滤
-		hifi_output, ont_output, log_data = self.kmerfilter_simplified_parallel(kmerseq, flag)
-		self._ont_screen_result = ont_output
+		hifi_output, ont_output, log_data = self.kmerfilter_simplified_parallel(kmerseq, flag, platforms=platforms)
+		if platforms is None or 'ont' in platforms:
+			self._ont_screen_result = ont_output
 
-		# Determine which output to use based on data_type
+		# Determine which output to use based on requested platforms / data_type
 		data_type = getattr(self.roundInput.elongation.base, 'data_type', 'hifi')
-
-		if data_type == 'ont':
+		if platforms is not None and tuple(platforms) == ('ont',):
+			selected_output = ont_output
+			output_type = 'ONT'
+		elif platforms is not None and tuple(platforms) == ('hifi',):
+			selected_output = hifi_output
+			output_type = 'HiFi'
+		elif data_type == 'ont':
 			selected_output = ont_output
 			output_type = 'ONT'
 		else:
@@ -2223,8 +2244,6 @@ class FindExtensionReads(object):
 		policy = getattr(self.roundInput.elongation.base, 'kmer_filter', False)
 		kmer_filter_enabled = enabled(policy, file_prefix)
 
-		if data_type == 'mixed' and not kmer_filter_enabled and enabled(policy, 'ont'):
-			self.kmerfilter(self.roundInput.hifiInputSeq, self.kmer_size, self.kmer_num)
 		if kmer_filter_enabled:
 			# K-mer filtering is ENABLED - use single-process minimap2
 			print("=" * 80)
@@ -2244,8 +2263,14 @@ class FindExtensionReads(object):
 			else:
 				kmer_input_seq = self.roundInput.inputSeq
 			
-			# Use instance variables kmer_size and kmer_num
-			filtered_reads = self.kmerfilter(kmer_input_seq, kmer_size=self.kmer_size, kmer_num=self.kmer_num)
+			# Use instance variables kmer_size and kmer_num; filter only the active platform
+			# (in mixed mode, ONT k-mer screening runs lazily in processONTExtensionReads only on HiFi fallback).
+			filtered_reads = self.kmerfilter(
+				kmer_input_seq,
+				kmer_size=self.kmer_size,
+				kmer_num=self.kmer_num,
+				platforms=(file_prefix,),
+			)
 
 			reads_to_use = self._candidate_pool(filtered_reads, file_prefix)
 			return self._single_process_minimap2(reads_to_use, alnname, alnname1) if reads_to_use else None

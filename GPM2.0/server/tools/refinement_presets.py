@@ -18,10 +18,16 @@ TEMPLATE = Path(__file__).with_name('gapfill.default.toml')
 LIMITS = {'max_extension_rounds': '--MaximumExtensionRound', 'max_extension_bp': '--MaximumExtensionLength'}
 KMER_MODES = ('auto', 'on', 'off')
 READ_SUBTRACTION_MODES = ('off', 'shadow', 'auto')
-ALL_KEYS = set(LIMITS) | {'kmer_filter', 'kmer_mode', 'kmer_auto_max_gb', 'read_subtraction'}
+DEFAULT_READ_SUBTRACTION = 'auto'
+DEFAULT_READ_SUBTRACTION_ONT_MIN_TARGETS = 2
+PUBLIC_KEYS = set(LIMITS) | {'kmer_filter', 'kmer_mode', 'kmer_auto_max_gb'}
+ALL_KEYS = PUBLIC_KEYS | {'read_subtraction'}
 ENV_KMER_MODE = 'CGAT_DEGAP_KMER_MODE'
 ENV_KMER_AUTO_MAX_GB = 'CGAT_DEGAP_KMER_AUTO_MAX_GB'
 ENV_READ_SUBTRACTION = 'CGAT_DEGAP_READ_SUBTRACTION'
+ENV_READ_SUBTRACTION_HIFI = 'CGAT_DEGAP_READ_SUBTRACTION_HIFI'
+ENV_READ_SUBTRACTION_ONT = 'CGAT_DEGAP_READ_SUBTRACTION_ONT'
+ENV_READ_SUBTRACTION_ONT_MIN_TARGETS = 'CGAT_DEGAP_READ_SUBTRACTION_ONT_MIN_TARGETS'
 
 
 def regular_bytes(path):
@@ -63,9 +69,10 @@ def parse(data, path):
             elif name == 'kmer_auto_max_gb':
                 parsed[name] = _validate_nonnegative_gb(value, name)
             elif name == 'read_subtraction':
+                # Algorithm-internal only: validate legacy gapfill.toml entries so corrupt files
+                # still fail closed, but do not allow user config files to override internal scheduling.
                 if not isinstance(value, str) or value not in READ_SUBTRACTION_MODES:
                     raise ValueError(f'{name} must be one of {", ".join(READ_SUBTRACTION_MODES)}')
-                parsed[name] = value
             elif value != 'unlimited' and (type(value) is not int or value < 1):
                 raise ValueError(f'{name} must be a positive integer or "unlimited"')
             else:
@@ -128,8 +135,9 @@ def _merge(base, override):
 
 def defaults(*, include_env: bool = True):
     values = parse(TEMPLATE.read_bytes(), TEMPLATE)
-    if set(values) != ALL_KEYS:
+    if set(values) != PUBLIC_KEYS:
         raise ValueError(f'{TEMPLATE}: missing a packaged DEGAP default')
+    values['read_subtraction'] = DEFAULT_READ_SUBTRACTION
     return apply_env_overrides(values) if include_env else values
 
 

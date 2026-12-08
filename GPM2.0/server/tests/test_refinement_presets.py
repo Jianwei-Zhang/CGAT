@@ -26,7 +26,7 @@ class RefinementPresetTests(unittest.TestCase):
                 'kmer_filter': True,
                 'kmer_mode': 'auto',
                 'kmer_auto_max_gb': 40.0,
-                'read_subtraction': 'off',
+                'read_subtraction': 'auto',
             },
         )
         self.assertEqual(degap.command[degap.command.index('--kmer-mode') + 1], 'auto')
@@ -60,7 +60,7 @@ class RefinementPresetTests(unittest.TestCase):
                 'kmer_filter': False,
                 'kmer_mode': 'off',
                 'kmer_auto_max_gb': 40.0,
-                'read_subtraction': 'off',
+                'read_subtraction': 'auto',
             }
             self.assertEqual(presets.sync_workspace(root), expected)
             self.assertEqual(presets.effective(root), expected)
@@ -82,3 +82,16 @@ class RefinementPresetTests(unittest.TestCase):
             link.symlink_to(Path(tmp)/'missing')
             with self.assertRaisesRegex(ValueError, 'regular'):
                 presets.regular_bytes(link)
+
+    def test_read_subtraction_is_internal_default_auto_not_exposed_in_template(self):
+        template_text = presets.TEMPLATE.read_text(encoding='utf-8')
+        self.assertNotIn('read_subtraction', template_text)
+        self.assertEqual(presets.defaults(include_env=False)['read_subtraction'], 'auto')
+        # Legacy workspace gapfill.toml entries with read_subtraction="off" are accepted without
+        # crashing and ignored so internal algorithm scheduling retains default "auto".
+        legacy = b'[degap]\nmax_extension_rounds = 12\nread_subtraction = "off"\n'
+        parsed = presets.parse(legacy, Path('gapfill.toml'))
+        self.assertEqual(parsed, {'max_extension_rounds': 12})
+        self.assertNotIn('read_subtraction', parsed)
+        with self.assertRaisesRegex(ValueError, 'read_subtraction'):
+            presets.parse(b'[degap]\nread_subtraction = "bogus"\n', Path('gapfill.toml'))

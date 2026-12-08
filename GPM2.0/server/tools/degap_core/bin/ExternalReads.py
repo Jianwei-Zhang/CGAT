@@ -142,7 +142,8 @@ def validate(kind, raw, fasta, parts, output, manifest=None, *, baseline=None):
         if receipt.get('schema') == SCHEMA:
             if not baseline:
                 raise ValueError('A whole-genome baseline is required to verify a subtraction receipt')
-            verify(receipt, platform=kind, output=fasta, baseline=baseline)
+            strict = os.environ.get('CGAT_STRICT_VERIFY') == '1'
+            verify(receipt, platform=kind, output=fasta, baseline=baseline, strict=strict)
             parent = Path(receipt['parent_fasta']['path'])
             info = {'path':str(fasta), 'parent_fasta':str(parent), 'manifest_sha256':content_hash(manifest)}
             if (parent.parent/'conversion.json').is_file():

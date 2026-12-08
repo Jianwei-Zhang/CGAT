@@ -19,7 +19,10 @@ import sys
 import uuid
 from project_minimap import project_policy, mapping_flags
 from refinement_presets import effective as effective_degap, needs_degap_parts
-from refinement_read_subtraction import prepare_read_subtraction_for_conversions
+from refinement_read_subtraction import (
+    find_verified_terminal_safe_pool,
+    prepare_read_subtraction_for_conversions,
+)
 from refinement_reads import prepare_degap_parts, shared_cache
 from refinement_recipes import _conversion_flight, prepare_native_reads
 from refinement_tools import fingerprint
@@ -487,14 +490,8 @@ def execute(
         from telomere_telseeker import execute as seek
 
         degap_params = effective_degap(layout.root)
-        sub_mode = degap_params.get("read_subtraction", "off")
-        if sub_mode != "auto" and prepared.get("conversions"):
-            cache_root = shared_cache(layout)
-            for kind, conversion in prepared["conversions"].items():
-                fasta_path = Path(conversion["fasta"])
-                if needs_degap_parts(degap_params, fasta_path):
-                    with _conversion_flight(cache_root, groups[kind]):
-                        conversion["parts"] = str(prepare_degap_parts(conversion))
+        sub_mode = degap_params.get("read_subtraction", "auto")
+        baseline_bp = sum(n for _, n, _ in parent.records.values()) or None
         if sub_mode in ("shadow", "auto") and prepared.get("conversions"):
             read_subtraction = prepare_read_subtraction_for_conversions(
                 prepared["conversions"],
@@ -504,7 +501,18 @@ def execute(
                 policy=policy,
                 motif=motif,
                 allow_step3_reuse=True,
+                target_count=len(targets),
+                baseline_bp=baseline_bp,
             )
+        if prepared.get("conversions"):
+            cache_root = shared_cache(layout)
+            for kind, conversion in prepared["conversions"].items():
+                if kind in read_subtraction and read_subtraction[kind].get("mode") == "auto":
+                    continue
+                fasta_path = Path(conversion["fasta"])
+                if needs_degap_parts(degap_params, fasta_path):
+                    with _conversion_flight(cache_root, groups[kind]):
+                        conversion["parts"] = str(prepare_degap_parts(conversion))
         proposal, status, evidence = seek(
             layout.root,
             job,
@@ -514,7 +522,7 @@ def execute(
             prepared,
             threads,
             degap_parameters=degap_params,
-            read_subtraction=read_subtraction or None,
+            read_subtraction=read_subtraction,
         )
     else:
         from telomere_teloclip import TeloclipProjection
@@ -559,6 +567,14 @@ def execute(
             if active_cache is not None and tool in {"teloclip", "telocomp"}:
                 mapper_resolved = Path(mapper).resolve()
                 sam_resolved = Path(sam).resolve()
+                subset_spec = find_verified_terminal_safe_pool(
+                    conv,
+                    Path(parent.path),
+                    kind,
+                    policy=policy,
+                    allow_step3_reuse=True,
+                    threads=max(1, threads - 3),
+                )
                 pre_sigs = {
                     "ref_fasta": _source_signature(job / "ref.fa"),
                     "ref_fai": _source_signature(job / "ref.fa.fai"),
@@ -584,6 +600,7 @@ def execute(
                         cwd=job,
                         log_path=log,
                         env=proc_env,
+                        subset_spec=subset_spec,
                     )
                     # Authenticate and spool BEFORE spawning children so pre-child spool
                     # quota/space pressure uses the same source+binary-revalidated fallback.

@@ -51,6 +51,7 @@ except ModuleNotFoundError:
     from .workspace_migration import durable_json, sync_directories
 
 KEY_SCHEMA = "cgat.telomere-alignment-cache-key.v1"
+KEY_SCHEMA_V2 = "cgat.telomere-alignment-cache-key.v2"
 RECEIPT_SCHEMA = "cgat.telomere-alignment-producer.v1"
 PIN_SCHEMA = "cgat.telomere-alignment-pin.v1"
 DURABLE_SCHEMA = "cgat.telomere-alignment-durable.v1"
@@ -1066,6 +1067,67 @@ class CachedSamResult:
         )
 
 
+def _stream_subset_fasta(parent_fasta: Path, parent_fai: Path, ids_gz_path: Path, dst_pipe: BinaryIO) -> int:
+    """Stream raw FASTA records for IDs in ``ids_gz_path`` from ``parent_fasta``+``.fai`` into ``dst_pipe``."""
+    with gzip.open(ids_gz_path, "rb") as gz:
+        wanted = {line.strip() for line in gz if line.strip()}
+    if not wanted:
+        return 0
+    before = _file_identity(parent_fasta)
+    emitted = 0
+    with parent_fasta.open("rb") as fasta_fh, parent_fai.open("rb") as fai_fh:
+        fd = fasta_fh.fileno()
+        file_size = os.fstat(fd).st_size
+        if file_size != before[2]:
+            raise AlignmentCacheError(f"parent_fasta changed before subset stream: {parent_fasta}")
+        rec_start = 0
+        for row in fai_fh:
+            row = row.rstrip(b"\r\n")
+            if not row:
+                continue
+            parts = row.split(b"\t")
+            if len(parts) < 5:
+                raise AlignmentCacheError(f"malformed .fai row during subset stream: {parent_fai}")
+            name = parts[0]
+            length = int(parts[1])
+            seq_off = int(parts[2])
+            bases = int(parts[3])
+            width = int(parts[4])
+            eol = width - bases
+            if length == 0:
+                rec_end = seq_off
+            else:
+                if bases <= 0 or eol < 0 or eol > 2:
+                    raise AlignmentCacheError(f"invalid .fai line geometry during subset stream: {parent_fai}")
+                lines, tail = divmod(length - 1, bases)
+                body_end = seq_off + lines * width + tail + 1
+                if body_end > file_size:
+                    raise AlignmentCacheError(f"truncated parent_fasta during subset stream: {parent_fasta}")
+                rec_end = file_size if body_end == file_size else body_end + eol
+                if rec_end > file_size:
+                    raise AlignmentCacheError(f"invalid .fai record end during subset stream: {parent_fai}")
+            if name in wanted:
+                span = rec_end - rec_start
+                raw = os.pread(fd, span, rec_start)
+                if len(raw) != span or not raw.startswith(b">"):
+                    raise AlignmentCacheError(f"corrupt FASTA header during subset stream: {parent_fasta}")
+                hdr_id = raw[1 : seq_off - rec_start].split(None, 1)[0]
+                if hdr_id != name:
+                    raise AlignmentCacheError(f"FASTA header mismatch during subset stream: {parent_fasta}")
+                dst_pipe.write(raw)
+                if not raw.endswith(b"\n"):
+                    dst_pipe.write(b"\n")
+                emitted += 1
+            rec_start = rec_end
+    if emitted != len(wanted):
+        raise AlignmentCacheError(
+            f"subset stream emitted {emitted} records, expected {len(wanted)} from {ids_gz_path}"
+        )
+    if _file_identity(parent_fasta) != before:
+        raise AlignmentCacheError(f"parent_fasta changed during subset stream: {parent_fasta}")
+    return emitted
+
+
 def _validate_receipt_dict(receipt: object) -> dict:
     if not isinstance(receipt, dict):
         raise AlignmentCacheError("producer receipt must be a JSON object")
@@ -1078,8 +1140,21 @@ def _validate_receipt_dict(receipt: object) -> dict:
     binding = receipt.get("binding")
     if not _is_hex64(key) or not isinstance(binding, dict):
         raise AlignmentCacheError("producer receipt missing valid key or binding")
-    if binding.get("schema") != KEY_SCHEMA:
+    if binding.get("schema") not in (KEY_SCHEMA, KEY_SCHEMA_V2):
         raise AlignmentCacheError("unsupported producer receipt key binding schema")
+    if binding.get("schema") == KEY_SCHEMA_V2:
+        sp = binding.get("subset_pool")
+        if (
+            not isinstance(sp, dict)
+            or sp.get("pool_kind") not in ("terminal_safe", "filtered")
+            or not _is_hex64(sp.get("ids_gz_sha256"))
+            or not _is_hex64(sp.get("parent_fai_sha256"))
+            or not _is_hex64(sp.get("read_subtraction_receipt_sha256"))
+            or not isinstance(sp.get("read_subtraction_policy"), dict)
+        ):
+            raise AlignmentCacheError("producer receipt v2 has invalid subset_pool binding")
+    elif "subset_pool" in binding:
+        raise AlignmentCacheError("producer receipt v1 must not contain subset_pool")
     if binding.get("platform") not in SUPPORTED_PLATFORMS:
         raise AlignmentCacheError("producer receipt has unsupported platform")
     for argv_field in ("minimap2_argv", "samtools_argv"):
@@ -1637,6 +1712,7 @@ class TelomereAlignmentCache:
         max_entry_bytes: int | None,
         publication_id: str,
         has_prior_pin: bool = False,
+        subset_stream: tuple[Path, Path, Path] | None = None,
     ) -> tuple[int, str]:
         sam_name = "alignment.sam.gz" if self.compress else "alignment.sam"
         sam_stage = stage_dir / sam_name
@@ -1649,6 +1725,8 @@ class TelomereAlignmentCache:
 
         p_mm: subprocess.Popen[bytes] | None = None
         p_st: subprocess.Popen[bytes] | None = None
+        writer_thread: threading.Thread | None = None
+        writer_error: list[BaseException] = []
         validator = _SamStreamValidator() if strict_verify() else _SamEdges()
         uncompressed_hasher = hashlib.sha256()
 
@@ -1658,11 +1736,30 @@ class TelomereAlignmentCache:
                     minimap2_argv,
                     executable=str(actual_mapper),
                     cwd=cwd,
+                    stdin=subprocess.PIPE if subset_stream is not None else None,
                     stdout=subprocess.PIPE,
                     stderr=mm_err,
                     env=proc_env,
                 )
                 assert p_mm.stdout is not None
+                if subset_stream is not None:
+                    assert p_mm.stdin is not None
+                    s_fasta, s_fai, s_ids = subset_stream
+                    mm_stdin = p_mm.stdin
+
+                    def _feed_subset() -> None:
+                        try:
+                            _stream_subset_fasta(s_fasta, s_fai, s_ids, mm_stdin)
+                        except BaseException as exc:
+                            writer_error.append(exc)
+                        finally:
+                            try:
+                                mm_stdin.close()
+                            except OSError:
+                                pass
+
+                    writer_thread = threading.Thread(target=_feed_subset, daemon=True)
+                    writer_thread.start()
                 p_st = subprocess.Popen(
                     samtools_argv,
                     executable=str(actual_samtools),
@@ -1715,9 +1812,13 @@ class TelomereAlignmentCache:
                     os.fsync(raw_out.fileno())
 
                 p_st.stdout.close()
+                if writer_thread is not None:
+                    writer_thread.join()
                 rc_st = p_st.wait()
                 rc_mm = p_mm.wait()
 
+            if writer_error:
+                raise AlignmentCacheError(f"subset FASTA stream failed: {writer_error[0]}") from writer_error[0]
             # Check child exit codes BEFORE finally runs so secondary log-copy errors
             # can NEVER mask a nonzero minimap2/samtools exit code!
             if rc_mm != 0:
@@ -1838,6 +1939,7 @@ class TelomereAlignmentCache:
         log_path: Path,
         env: dict[str, str] | None = None,
         expected_receipt_sha256: str | None = None,
+        subset_spec: dict | None = None,
     ) -> CachedSamResult:
         """Return a verified CachedSamResult, running the producer once on cache miss."""
         if self.cache_root.is_symlink():
@@ -1917,6 +2019,41 @@ class TelomereAlignmentCache:
 
         policy_flags = mapping_flags(mapper_policy)
         index_size_arg = single_part_index_size_arg(_fai_total_bp(actual_fai, sizes["ref_fasta"]))
+        subset_binding = None
+        subset_stream = None
+        reads_operand = reads_arg
+        if subset_spec is not None:
+            if not isinstance(subset_spec, dict) or subset_spec.get("pool_kind") != "terminal_safe":
+                raise AlignmentCacheError("unsupported subset_spec for telomere alignment cache")
+            ids_gz_path = Path(subset_spec["ids_gz_path"])
+            parent_fai_path = Path(subset_spec["parent_fai_path"])
+            if ids_gz_path.is_symlink() or not ids_gz_path.is_file():
+                raise AlignmentCacheError(f"invalid subset ids_gz_path: {ids_gz_path}")
+            if parent_fai_path.is_symlink() or not parent_fai_path.is_file():
+                raise AlignmentCacheError(f"invalid subset parent_fai_path: {parent_fai_path}")
+            ids_ident, ids_sha, _ = _fingerprint_source(ids_gz_path, "subset_ids_gz", allow_symlink=False)
+            pfai_ident, pfai_sha, _ = _fingerprint_source(parent_fai_path, "subset_parent_fai", allow_symlink=False)
+            if subset_spec.get("ids_gz_sha256") and ids_sha != subset_spec["ids_gz_sha256"]:
+                raise AlignmentCacheError("subset_ids_gz SHA-256 mismatch")
+            if subset_spec.get("parent_fai_sha256") and pfai_sha != subset_spec["parent_fai_sha256"]:
+                raise AlignmentCacheError("subset_parent_fai SHA-256 mismatch")
+            rs_receipt_sha = subset_spec.get("read_subtraction_receipt_sha256")
+            rs_policy = subset_spec.get("read_subtraction_policy")
+            if not _is_hex64(rs_receipt_sha) or not isinstance(rs_policy, dict):
+                raise AlignmentCacheError("subset_spec missing valid read_subtraction provenance")
+            identities["subset_ids_gz"] = (ids_gz_path, ids_ident)
+            digests["subset_ids_gz"] = ids_sha
+            identities["subset_parent_fai"] = (parent_fai_path, pfai_ident)
+            digests["subset_parent_fai"] = pfai_sha
+            subset_binding = {
+                "pool_kind": "terminal_safe",
+                "ids_gz_sha256": ids_sha,
+                "parent_fai_sha256": pfai_sha,
+                "read_subtraction_receipt_sha256": rs_receipt_sha,
+                "read_subtraction_policy": dict(rs_policy),
+            }
+            subset_stream = (actual_reads, parent_fai_path, ids_gz_path)
+            reads_operand = "-"
         minimap2_argv = [
             mapper_arg,
             "-ax",
@@ -1927,12 +2064,12 @@ class TelomereAlignmentCache:
             "-t",
             str(threads),
             ref_arg,
-            reads_arg,
+            reads_operand,
         ]
         samtools_argv = [samtools_arg, "view", "-h", "-L", bed_arg, "-"]
 
         binding = {
-            "schema": KEY_SCHEMA,
+            "schema": KEY_SCHEMA_V2 if subset_binding is not None else KEY_SCHEMA,
             "platform": platform,
             "minimap2_argv": minimap2_argv,
             "samtools_argv": samtools_argv,
@@ -1948,6 +2085,7 @@ class TelomereAlignmentCache:
             "tool_versions": tool_versions,
             "parent_lineage": dict(parent_lineage),
             "target_ends": list(target_ends),
+            **({"subset_pool": subset_binding} if subset_binding is not None else {}),
         }
         key = fingerprint(binding)
         entry_dir = self.cache_root / key
@@ -2024,6 +2162,7 @@ class TelomereAlignmentCache:
                     max_entry_bytes=max_entry_bytes,
                     publication_id=publication_id,
                     has_prior_pin=prior_pin is not None,
+                    subset_stream=subset_stream,
                 )
                 verify_sources_unchanged("alignment production", verify_digests=True)
 
