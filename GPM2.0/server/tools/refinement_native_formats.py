@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 import copy
+import os
 from pathlib import Path
 import re
 
@@ -115,6 +116,146 @@ class ReadLookup:
         if len(sequence) != b - a or re.search(br"[^ACGTRYSWKMBDHVN]", sequence):
             raise TraceError("converted read sequence/index mismatch")
         return sequence
+
+
+TGS_WINDOW_FLANK_BP = 500_000
+ENV_TGS_WINDOW_FLANK_BP = "CGAT_TGS_WINDOW_FLANK_BP"
+
+
+def tgs_window_flank_bp() -> int:
+    """Flank width (bp) on each side of every gap for localized TGS-GapCloser windows."""
+    raw = os.environ.get(ENV_TGS_WINDOW_FLANK_BP)
+    if raw is None or not raw.strip():
+        return TGS_WINDOW_FLANK_BP
+    text = raw.strip()
+    if not text.isascii() or not text.isdecimal():
+        raise TraceError(f"{ENV_TGS_WINDOW_FLANK_BP} must be a non-negative integer")
+    return int(text)
+
+
+def plan_tgs_windows(baseline, gaps, *, flank_bp: int | None = None) -> dict | None:
+    """Plan merged +/-flank_bp windows around gaps when they strictly shrink the TGS input.
+
+    Returns None when windowing is disabled (flank_bp == 0), there are no gaps, or
+    merged windows cover 100% of baseline bases (transparent whole-chromosome fallback).
+    """
+    flank = tgs_window_flank_bp() if flank_bp is None else int(flank_bp)
+    if flank < 0:
+        raise TraceError("TGS window flank width must be non-negative")
+    if flank == 0 or not gaps:
+        return None
+    by_chr = defaultdict(list)
+    for gap in gaps:
+        if gap.chromosome not in baseline.records:
+            raise TraceError(f"gap chromosome absent from baseline: {gap.chromosome}")
+        chr_len = baseline.records[gap.chromosome][0]
+        if not 0 <= gap.start < gap.end <= chr_len:
+            raise TraceError(f"gap coordinates exceed baseline: {gap.chromosome}:{gap.start}-{gap.end}")
+        by_chr[gap.chromosome].append(gap)
+    raw_windows = []
+    skipped_chromosomes = []
+    total_baseline_bp = 0
+    for chrom, row in baseline.records.items():
+        chr_len = row[0]
+        total_baseline_bp += chr_len
+        chr_gaps = by_chr.get(chrom)
+        if not chr_gaps:
+            skipped_chromosomes.append(chrom)
+            continue
+        merged = []
+        for gap in sorted(chr_gaps, key=lambda g: (g.start, g.end)):
+            lo = max(0, gap.start - flank)
+            hi = min(chr_len, gap.end + flank)
+            if merged and lo <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+            else:
+                merged.append((lo, hi))
+        for lo, hi in merged:
+            raw_windows.append((chrom, lo, hi))
+    total_window_bp = sum(hi - lo for _, lo, hi in raw_windows)
+    if not raw_windows or total_window_bp >= total_baseline_bp:
+        return None
+    windows = [
+        {
+            "native_name": f"cgat_tgs_w{idx:06d}",
+            "chromosome": chrom,
+            "start": lo,
+            "end": hi,
+            "length": hi - lo,
+        }
+        for idx, (chrom, lo, hi) in enumerate(raw_windows, 1)
+    ]
+    return {
+        "schema": "cgat.tgs-gap-windows",
+        "schema_version": 1,
+        "flank_bp": flank,
+        "total_baseline_bp": total_baseline_bp,
+        "total_window_bp": total_window_bp,
+        "skipped_chromosomes": skipped_chromosomes,
+        "windows": windows,
+    }
+
+
+def project_tgs_window_traces(window_plan: dict, window_traces: dict, baseline, window_result_index):
+    """Project verified window-local TGS traces back onto full original chromosome coordinates."""
+    windows = window_plan.get("windows")
+    if not isinstance(windows, list) or not windows:
+        raise TraceError("empty TGS window plan")
+    expected_names = {w["native_name"] for w in windows}
+    if set(window_traces) != expected_names or set(window_result_index.records) != expected_names:
+        raise TraceError("TGS window traces do not match the planned windows")
+    by_chr = defaultdict(list)
+    for w in windows:
+        by_chr[w["chromosome"]].append(w)
+    traces = {}
+    composite_spans = {}
+    for chrom, row in baseline.records.items():
+        chr_len = row[0]
+        chr_windows = by_chr.get(chrom, [])
+        if not chr_windows:
+            traces[chrom] = [retained(0, chr_len)]
+            composite_spans[chrom] = [("baseline", chrom, 0, chr_len, 0, chr_len)]
+            continue
+        projected = []
+        spans = []
+        cursor = 0
+        out_cursor = 0
+        for w in chr_windows:
+            wname, wstart, wend = w["native_name"], w["start"], w["end"]
+            if not cursor <= wstart < wend <= chr_len or wend - wstart != w["length"]:
+                raise TraceError(f"invalid or overlapping TGS window on {chrom}: {wname}")
+            if wstart > cursor:
+                seg_len = wstart - cursor
+                projected.append(retained(cursor, wstart))
+                spans.append(("baseline", chrom, cursor, wstart, out_cursor, out_cursor + seg_len))
+                out_cursor += seg_len
+            w_trace = window_traces[wname]
+            w_res_len = window_result_index.records[wname][0]
+            if sum(piece["length"] for piece in w_trace) != w_res_len:
+                raise TraceError(f"TGS window trace length mismatch: {wname}")
+            for piece in w_trace:
+                shifted = copy.deepcopy(piece)
+                if shifted["kind"] == "baseline":
+                    if not (0 <= shifted["start"] and shifted["start"] + shifted["length"] <= w["length"]):
+                        raise TraceError(f"TGS window baseline piece exceeds window bounds: {wname}")
+                    shifted["start"] += wstart
+                shifted["evidence"] = {
+                    **(shifted.get("evidence") or {}),
+                    "tgs_window": wname,
+                    "tgs_window_offset": wstart,
+                }
+                projected.append(shifted)
+            spans.append(("window", wname, 0, w_res_len, out_cursor, out_cursor + w_res_len))
+            out_cursor += w_res_len
+            cursor = wend
+        if cursor < chr_len:
+            seg_len = chr_len - cursor
+            projected.append(retained(cursor, chr_len))
+            spans.append(("baseline", chrom, cursor, chr_len, out_cursor, out_cursor + seg_len))
+            out_cursor += seg_len
+        traces[chrom] = projected
+        composite_spans[chrom] = spans
+    return traces, composite_spans
 
 
 def tgs_rows(path, store=None):

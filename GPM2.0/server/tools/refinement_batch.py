@@ -540,6 +540,65 @@ class InputChanged(ToolError):
     pass
 
 
+def _prewarm_read_subtraction(root: Path, layout: WorkspaceLayout, final: dict, selected, groups: dict, threads: int) -> None:
+    """Pre-warm shared ReadSubtraction once at full batch threads before parallel tools spawn."""
+    if "CGAT_RESOURCE_BROKER" in os.environ:
+        return
+    sub_tools = [t for t in selected if t in ("degap", "tgsgapcloser")]
+    if not sub_tools:
+        return
+    chroms = final.get("chromosomes") or ()
+    if not any(int(c.get("q4_length", c.get("length", 0))) > 200_000 for c in chroms if isinstance(c, dict)):
+        return
+    try:
+        from project_minimap import project_policy
+        from refinement_presets import effective as effective_degap
+        from refinement_read_subtraction import (
+            ENV_READ_SUBTRACTION_ONT_MIN_TARGETS,
+            prepare_read_subtraction_for_conversions,
+            resolve_workspace_telomere_motif,
+        )
+        from refinement_reads import shared_cache
+        from refinement_recipes import _count_baseline_gaps, prepare_native_reads
+
+        degap_params = effective_degap(root)
+        sub_mode = degap_params.get("read_subtraction", "auto")
+        if sub_mode not in ("shadow", "auto"):
+            return
+        prep_tool = "degap" if "degap" in sub_tools else "tgsgapcloser"
+        baseline_fasta = layout.path(final["q4_relpath"])
+        with bounded_affinity(threads):
+            pre_reads = prepare_native_reads(
+                prep_tool,
+                groups,
+                shared_cache(layout),
+                shared_degap=(prep_tool == "degap"),
+                include_degap_parts=False,
+            )
+            conversions = pre_reads.get("conversions") or {}
+            if not conversions:
+                return
+            target_count = 1
+            raw_min = (os.environ.get(ENV_READ_SUBTRACTION_ONT_MIN_TARGETS) or "").strip()
+            if "ont" in conversions and raw_min.isdigit() and int(raw_min) > 1:
+                target_count = _count_baseline_gaps(baseline_fasta, int(raw_min)) or 1
+            baseline_bp = sum(int(c.get("q4_length", c.get("length", 0))) for c in chroms if isinstance(c, dict)) or None
+            prepare_read_subtraction_for_conversions(
+                conversions,
+                baseline_fasta,
+                mode=sub_mode,
+                threads=threads,
+                policy=project_policy(root),
+                motif=resolve_workspace_telomere_motif(root),
+                edge=degap_params.get("edge", 500),
+                allow_step3_reuse=False,
+                target_count=target_count,
+                baseline_bp=baseline_bp,
+            )
+    except Exception as exc:
+        print(f"[REFINEMENT] ReadSubtraction prewarm skipped ({exc}); tools will proceed normally.", flush=True)
+
+
 def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_parallel_tools=None, defer_outcomes=False):
     root = Path(root).resolve()
     if WorkspaceLayout.detect(root).version != 2:
@@ -646,6 +705,8 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_paral
 
     try:
         if supervised:
+            if width > 1:
+                _prewarm_read_subtraction(root, layout, final, selected, groups, threads)
             supervise(target.parent, selected, threads, width, prepare, finish, verify,
                       family="gap", batch=batch_id, intervals=intervals)
         for tool in selected:

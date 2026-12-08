@@ -378,6 +378,18 @@ def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir:
             effective_all = dict(definition.get("parameters", {}))
             effective_all[mode] = parameters
             recipe["parameters"] = effective_all
+            if read_subtraction:
+                recipe["read_subtraction"] = {
+                    kind: {
+                        "mode": info["mode"],
+                        "receipt_sha256": info["receipt_sha256"],
+                        "output_fasta": info["output_fasta"],
+                        "baseline_sha256": info["baseline_sha256"],
+                        "motif": info.get("motif"),
+                        "reused_from_step3": bool(info.get("reused_from_step3")),
+                    }
+                    for kind, info in sorted(read_subtraction.items())
+                }
             command = [bash, str(prefix / "bin/tgsgapcloser"), "--scaff", str(baseline), "--reads", paths[0],
                        "--output", str(native_dir / "tgs"), "--thread", str(threads),
                        "--tgstype", parameters["tgstype"], "--minmap_arg", " " + parameters["minimap"]]

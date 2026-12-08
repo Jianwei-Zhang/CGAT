@@ -2,7 +2,8 @@
 
 The original shell loops, candidate selection and integration still execute.
 Only sealed command streams are replayed; native done tags are never restored.
-CGAT_TGS_PARALLEL_PARTS defaults to auto (4 workers for t>=16, 2 for t<16; 0/1/off/false = serial).
+CGAT_TGS_PARALLEL_PARTS defaults to auto (part-0 uses full CPU budget;
+part-1..N scales up to 8 workers within CPU and memory headroom; 0/1/off/false = serial).
 Only the version-qualified asm20 / -f 0.005 PAF recipe is split; notably not
 ava-ont, SAM, split-prefix, compressed/FASTQ targets or prebuilt indexes.
 Standalone concurrency is bounded by available memory; brokered runs use leases.
@@ -340,12 +341,61 @@ def broker_runner():
     if client is None or not os.environ.get("CGAT_RESOURCE_SCOPE"):
         raise PathError("incomplete TGS resource broker configuration")
 
+    def budget():
+        try:
+            status = client._call("status", timeout=2)
+        except Exception:
+            return None
+        total = status.get("total_cpu")
+        granted = status.get("granted_cpu", 0)
+        if type(total) is int and total >= 1 and type(granted) is int and granted >= 0:
+            return total, max(0, total - granted)
+        return None
+
     def run(cmd, req, out, err):
         rc, grant = client.run_supervised(cmd, req_dict=req, stdout=out, stderr=err)
         if rc == 0 and grant["cpu"] != req["desired_cpu"]:
             raise PathError("TGS broker grant differs from the worker command")
         return rc
+
+    run.broker_budget = budget
     return run
+
+
+def auto_workers(t_budget: int) -> int:
+    """Scheduler-agnostic auto concurrency target for part-1..N."""
+    return max(2, min(8, t_budget // 2)) if t_budget >= 8 else 2
+
+
+def part_schedule(
+    cpus: int,
+    num_parts: int,
+    requested_workers: int,
+    *,
+    available_bytes: int | None = None,
+    per_worker_bytes: int | None = None,
+    free_cpu: int | None = None,
+) -> tuple[int, int, int]:
+    """Compute (workers, part0_threads, part_threads) without oversubscribing CPU or RAM.
+
+    part-0 runs serially before part-1..N to calibrate minimap2's target-only mid_occ,
+    so it receives up to the full CPU budget (or live free broker CPU when siblings
+    are active) rather than a single-worker fraction.
+    """
+    cpus = max(1, int(cpus))
+    workers = min(int(requested_workers), int(num_parts) - 1, cpus)
+    if available_bytes is not None and per_worker_bytes is not None:
+        workers = min(workers, max(0, int(available_bytes) - (1 << 30)) // int(per_worker_bytes))
+    if workers < 1:
+        raise SerialOnly
+    part_threads = max(1, cpus // workers)
+    if free_cpu is None:
+        part0_threads = cpus
+    else:
+        avail = max(0, int(free_cpu))
+        part0_threads = min(cpus, max(part_threads, avail)) if avail > 0 else part_threads
+        part0_threads = max(1, part0_threads)
+    return workers, part0_threads, part_threads
 
 
 def file_stamp(st):
@@ -476,15 +526,24 @@ def run_parts(real, argv, binding, scratch, merged, workers, limit, runner, *, l
         query_fasta = src.read(1) == b">"
     if len(parts) < 2 or not query_fasta or (strict_verify() and not fasta_parts(query, 2**63, inputs["1"])):
         raise SerialOnly
-    workers = min(workers, len(parts)-1)
     cpus = int(option(argv, "-t"))
     if runner is None:
         cpus = min(cpus, len(os.sched_getaffinity(0)))
         per_worker = (2 << 30) + 24 * max(p["bases"] for p in parts) + 6 * inputs["1"]["bytes"]
-        workers = min(workers, max(0, standalone_available_bytes() - (1 << 30)) // per_worker)
-        if workers < 1:
-            raise SerialOnly
-    threads = max(1, min(4, cpus // workers))
+        workers, part0_threads, part_threads = part_schedule(
+            cpus, len(parts), workers,
+            available_bytes=standalone_available_bytes(), per_worker_bytes=per_worker,
+        )
+    else:
+        budget_fn = getattr(runner, "broker_budget", None)
+        budget = budget_fn() if callable(budget_fn) else None
+        free_cpu = None
+        if budget is not None:
+            broker_total, free_cpu = budget
+            cpus = min(cpus, broker_total)
+        workers, part0_threads, part_threads = part_schedule(
+            cpus, len(parts), workers, free_cpu=free_cpu,
+        )
     qbytes = inputs["1"]["bytes"]
     paf_budget = max(CHUNK, min(4*qbytes, 512 << 20))
     scratch_bytes = qbytes + workers*(max(p["bytes"] for p in parts) + paf_budget)
@@ -500,17 +559,18 @@ def run_parts(real, argv, binding, scratch, merged, workers, limit, runner, *, l
              if strict_verify() else query.resolve())
         def run(i, cutoff):
             part = parts[i]
+            part_t = part0_threads if i == 0 else part_threads
             paf, log = scratch/f"part-{i}.paf", scratch/f"part-{i}.log"
             with staged_input(target, scratch/f"part-{i}.fa", part["offset"], part["bytes"], part["target_sha256"]) as shard:
-                cmd = part_command(logical, shard, threads, cutoff)
+                cmd = part_command(logical, shard, part_t, cutoff)
                 cmd[-1] = str(q)
                 with paf.open("x+b") as out, log.open("x+b") as err:
                     try:
                         if runner is None:
                             rc = subprocess.run(cmd, stdout=out, stderr=err).returncode
                         else:
-                            req = dict(attempt=scratch.name + f":{i}", stage="tgs.minimap2.part", min_cpu=threads,
-                                       desired_cpu=threads, peak_bytes=(2 << 30) + 24*part["bases"] + 6*qbytes,
+                            req = dict(attempt=scratch.name + f":{i}", stage="tgs.minimap2.part", min_cpu=part_t,
+                                       desired_cpu=part_t, peak_bytes=(2 << 30) + 24*part["bases"] + 6*qbytes,
                                        scratch_bytes=0, io_class="cpu_mem", retry_class="non_evictable")
                             rc = runner(cmd, req, out, err)
                         if rc:
@@ -652,8 +712,10 @@ def standalone_available_bytes(proc=Path("/proc"), env=None):
 
 def parallel_command(real, argv, binding, directory, merged, check_inputs, lifetime=None, *, lease_dirs=None):
     raw_mode = os.environ.get("CGAT_TGS_PARALLEL_PARTS")
-    if raw_mode is None or raw_mode == "":
+    if raw_mode is None or raw_mode.strip() == "":
         raw_mode = "auto"
+    else:
+        raw_mode = raw_mode.strip().lower()
     mode = raw_mode.lstrip("0") if raw_mode.isascii() and raw_mode.isdecimal() else raw_mode
     unit = binding["unit"]
     if (unit["program"] != "minimap2" or unit["stdout"] not in {"tgs.fill.paf", "tgs.sub.paf"}
@@ -663,7 +725,7 @@ def parallel_command(real, argv, binding, directory, merged, check_inputs, lifet
     if limit is None or binding["inputs"]["0"]["bytes"] <= limit or any(path_links(p) for p in argv[-2:]):
         return None
     t_budget = int(option(argv, "-t"))
-    requested = (4 if t_budget >= 16 else 2) if mode == "auto" else int(mode[:2])  # already capped at 8 for any two-digit prefix
+    requested = auto_workers(t_budget) if mode == "auto" else int(mode[:2])  # already capped at 8 for any two-digit prefix
     workers = min(8, t_budget, requested)
     if workers < 2:
         return None
@@ -892,7 +954,7 @@ class TgsUnits:
 
 
     def try_v2(self, real, argv, binding, key, cached, streams, bundle, started, check_inputs):
-        raw_mode = os.environ.get("CGAT_TGS_PARALLEL_PARTS")
+        raw_mode = (os.environ.get("CGAT_TGS_PARALLEL_PARTS") or "").strip().lower()
         parallel_disabled = raw_mode in ("0", "1", "off", "false")
         if cached is None and (parallel_disabled or not index_limit(argv)):
             return False
@@ -1151,7 +1213,7 @@ def validate_parallel(root, directory, value):
                     or not 0 < row["records"] <= row["bases"] < row["bytes"] or row["paf_bytes"] < 0
                     or (i < len(rows)-1 and row["bases"] <= limit)
                     or not re.fullmatch(r"[a-f0-9]{64}", row["target_sha256"])
-                    or not 1 <= t <= min(4, int(option(logical, "-t")))
+                    or not 1 <= t <= int(option(logical, "-t"))
                     or cmd != worker_cmd
                     or row["mid_occ"] != m["mid_occ"] or row["stderr_sha256"] != value["artifacts"][log]
                     or strict_verify() and transfer(paf, None, row["paf_bytes"]) != row["paf_sha256"]):

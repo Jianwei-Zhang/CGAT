@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 from pathlib import Path
 import re
 
@@ -40,12 +41,24 @@ except ModuleNotFoundError:
         verify_sealed_file,
     )
 
-# Pre-Phase-3 hashes for adapter files whose scientific decisions did not change
-# (e.g. fast stat-seal reuse in refinement_read_subtraction.py), preserving
-# refinement cache hits on already-completed live workspaces.
+# Pre-Phase-3 and pre-TGS-speedup hashes for adapter files whose already-completed
+# publications remain scientifically valid, preserving refinement cache hits on live
+# workspaces (e.g. completed DEGAP/quarTeT/LR/TGS runs on 180).
 _COMPAT_ADAPTER_SHAS = {
     "refinement_read_subtraction.py": frozenset({
         "5b84e851073f9130b54517ddab31a5317946af7227b0e62bab591326065b948d",
+    }),
+    "refinement_tgs_units.py": frozenset({
+        "21e611b504c175c3a5b5bacd88033a800359d0d444a2df97a3366bcb6ed6eebc",
+    }),
+    "refinement_recipes.py": frozenset({
+        "dc2af1392814d1dd881c3863bb1d9e44514efcb9a97f88d6e0598369cb4ccaef",
+    }),
+    "refinement_native.py": frozenset({
+        "5eb25680e26e610e43029fbdb69423fc5fd940e6acfe339a24497ce878200bd1",
+    }),
+    "refinement_native_formats.py": frozenset({
+        "4e8acf285832e21a2b571e1b50377d98207722ba0376bc857d6f6afc2f4feb61",
     }),
 }
 
@@ -89,6 +102,24 @@ def validate_candidate(root, tool, groups, directory, runtime, lock):
             return None
         if tool == "degap" and recipe.get("extension_parameters") != effective_degap(root):
             return None
+        if tool == "tgsgapcloser":
+            raw_flank = os.environ.get("CGAT_TGS_WINDOW_FLANK_BP")
+            if raw_flank is not None and raw_flank.strip():
+                want_flank = int(raw_flank.strip())
+                rec_win = recipe.get("tgs_windows")
+                if want_flank == 0 and rec_win is not None:
+                    return None
+                if want_flank > 0 and isinstance(rec_win, dict) and rec_win.get("flank_bp") != want_flank:
+                    return None
+            raw_sub = os.environ.get("CGAT_DEGAP_READ_SUBTRACTION")
+            if raw_sub is not None and raw_sub.strip():
+                want_sub = raw_sub.strip().lower()
+                rec_sub = recipe.get("read_subtraction")
+                if want_sub == "off" and rec_sub:
+                    return None
+                if want_sub in ("shadow", "auto") and isinstance(rec_sub, dict):
+                    if any(row.get("mode") != want_sub for row in rec_sub.values() if isinstance(row, dict)):
+                        return None
         names = DEGAP_FILES if tool == "degap" else NATIVE_FILES
         if set(recipe.get("adapter_sources", {})) != set(names):
             return None

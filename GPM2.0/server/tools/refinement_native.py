@@ -6,6 +6,8 @@ builds a genuinely refined sourced Final Path. No scheduler jobs are submitted.
 """
 from __future__ import annotations
 
+from bisect import bisect_right
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -17,7 +19,10 @@ import time
 from datetime import datetime, timezone
 
 try:
+    from project_minimap import project_policy
     from refinement_reads import shared_cache
+    from refinement_presets import effective as effective_degap
+    from refinement_read_subtraction import prepare_read_subtraction_for_conversions, resolve_workspace_telomere_motif
     from runtime_verification import fast_digest
     from workspace_layout import automatic_dir, WorkspaceLayout, TOOL_DIRECTORIES, workspace_join
     from post_lgz_degap import IndexedFasta, atomic_json, digest, stat_key
@@ -25,13 +30,24 @@ try:
     from refinement_recipes import Invocation, make_invocation, prepare_native_reads, select_reads, materialize_native_driver
     from refinement_sources import FastaCatalog
     from refinement_publication import verify_baseline, prepare_publication
-    from refinement_path import PathError
+    from refinement_path import BLOCK, PathError
     from refinement_degap import materialize_patches, stage_degap
     from refinement_native_trace import retained, verify_trace, normalized_edits, CLOSED_GAP_POLICY, closed_gap_edits, filter_unanchored_lr_edits, TraceError
-    from refinement_native_formats import CandidateStore, parse_tgs, parse_quartet, parse_lr_rows, apply_lr_round
+    from refinement_native_formats import (
+        CandidateStore,
+        parse_tgs,
+        parse_quartet,
+        parse_lr_rows,
+        apply_lr_round,
+        plan_tgs_windows,
+        project_tgs_window_traces,
+    )
     from refinement_native_checkpoint import execute as execute_native, quartet_empty_outcome
 except ModuleNotFoundError:
+    from .project_minimap import project_policy
     from .refinement_reads import shared_cache
+    from .refinement_presets import effective as effective_degap
+    from .refinement_read_subtraction import prepare_read_subtraction_for_conversions, resolve_workspace_telomere_motif
     from .runtime_verification import fast_digest
     from .workspace_layout import automatic_dir, WorkspaceLayout, TOOL_DIRECTORIES, workspace_join
     from .post_lgz_degap import IndexedFasta, atomic_json, digest, stat_key
@@ -39,11 +55,22 @@ except ModuleNotFoundError:
     from .refinement_recipes import Invocation, make_invocation, prepare_native_reads, select_reads, materialize_native_driver
     from .refinement_sources import FastaCatalog
     from .refinement_publication import verify_baseline, prepare_publication
-    from .refinement_path import PathError
+    from .refinement_path import BLOCK, PathError
     from .refinement_degap import materialize_patches, stage_degap
     from .refinement_native_trace import retained, verify_trace, normalized_edits, CLOSED_GAP_POLICY, closed_gap_edits, filter_unanchored_lr_edits, TraceError
-    from .refinement_native_formats import CandidateStore, parse_tgs, parse_quartet, parse_lr_rows, apply_lr_round
+    from .refinement_native_formats import (
+        CandidateStore,
+        parse_tgs,
+        parse_quartet,
+        parse_lr_rows,
+        apply_lr_round,
+        plan_tgs_windows,
+        project_tgs_window_traces,
+    )
     from .refinement_native_checkpoint import execute as execute_native, quartet_empty_outcome
+
+
+TGS_READ_SUBTRACTION_MIN_CHR_BP = 200_000
 
 
 ADAPTER_FILES = ("refinement_native.py", "refinement_native_formats.py", "refinement_native_trace.py",
@@ -63,6 +90,171 @@ class NamedGenome:
 
     def blocks(self, name, start, end):
         yield from self.index.blocks(self.names[name], start, end)
+
+
+class WindowedResultGenome:
+    """Composite full-chromosome genome backed by baseline spans and verified TGS window outputs."""
+    def __init__(self, baseline, window_index, composite_spans):
+        if set(baseline.records) != set(composite_spans):
+            raise TraceError("windowed TGS result does not cover every baseline chromosome")
+        self.baseline = baseline
+        self.window_index = window_index
+        self.spans = composite_spans
+        self.records = {}
+        self._ends = {}
+        for chrom, spans in composite_spans.items():
+            if not spans:
+                raise TraceError(f"empty composite spans for chromosome {chrom}")
+            cursor = 0
+            ends = []
+            for kind, src_name, src_start, src_end, out_start, out_end in spans:
+                if kind not in ("baseline", "window") or out_start != cursor or out_end <= out_start or (out_end - out_start) != (src_end - src_start):
+                    raise TraceError(f"noncontiguous composite span on {chrom}")
+                cursor = out_end
+                ends.append(out_end)
+            self.records[chrom] = (cursor,)
+            self._ends[chrom] = ends
+
+    def fetch(self, name, start, end):
+        length = self.records[name][0]
+        if not 0 <= start <= end <= length or end - start > BLOCK:
+            raise TraceError("invalid or unbounded windowed genome slice")
+        if start == end:
+            return b""
+        spans = self.spans[name]
+        idx = bisect_right(self._ends[name], start)
+        chunks = []
+        while idx < len(spans):
+            kind, src_name, src_start, _, out_start, out_end = spans[idx]
+            if out_start >= end:
+                break
+            a, b = max(start, out_start), min(end, out_end)
+            if a < b:
+                offset = a - out_start
+                count = b - a
+                if kind == "baseline":
+                    chunks.append(self.baseline.fetch(src_name, src_start + offset, src_start + offset + count))
+                else:
+                    chunks.append(self.window_index.fetch(src_name, src_start + offset, src_start + offset + count))
+            idx += 1
+        data = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+        if len(data) != end - start:
+            raise TraceError(f"windowed genome slice length mismatch on {name}:{start}-{end}")
+        return data
+
+    def blocks(self, name, start, end):
+        for offset in range(start, end, BLOCK):
+            yield self.fetch(name, offset, min(end, offset + BLOCK))
+
+    def locate_window(self, name, begin, end):
+        length = self.records[name][0]
+        if not 0 <= begin < end <= length:
+            raise TraceError(f"windowed edit exceeds composite chromosome {name}")
+        spans = self.spans[name]
+        idx = bisect_right(self._ends[name], begin)
+        if idx >= len(spans):
+            raise TraceError(f"windowed edit has no backing span on {name}")
+        kind, src_name, src_start, _, out_start, out_end = spans[idx]
+        if kind != "window" or not (out_start <= begin < end <= out_end):
+            raise TraceError(f"windowed TGS edit crosses window boundary on {name}:{begin}-{end}")
+        return src_name, src_start + (begin - out_start), src_start + (end - out_start)
+
+
+def write_tgs_window_baseline(baseline, window_plan, input_directory):
+    path = input_directory / "baseline.fa"
+    with path.open("xb") as stream:
+        for window in window_plan["windows"]:
+            stream.write(b">" + window["native_name"].encode("ascii") + b"\n")
+            for block in baseline.blocks(window["chromosome"], window["start"], window["end"]):
+                stream.write(block.upper())
+            stream.write(b"\n")
+    return path
+
+
+def rebind_windowed_edits(edits, result_genome: WindowedResultGenome, native_dataset: str) -> list:
+    rebound = []
+    for edit in edits:
+        if edit.replacement is None:
+            rebound.append(edit)
+            continue
+        begin, end = edit.replacement["start"] - 1, edit.replacement["end"]
+        wname, local_start, local_end = result_genome.locate_window(edit.chromosome, begin, end)
+        for comp_block, win_block in zip(
+            result_genome.blocks(edit.chromosome, begin, end),
+            result_genome.window_index.blocks(wname, local_start, local_end),
+        ):
+            if comp_block.upper() != win_block.upper():
+                raise TraceError(f"windowed TGS edit sequence disagrees with native window {wname}")
+        replacement = {
+            "dataset": native_dataset,
+            "contig": wname,
+            "start": local_start + 1,
+            "end": local_end,
+            "orientation": "+",
+        }
+        evidence = {
+            **edit.evidence,
+            "tgs_window": wname,
+            "tgs_window_native_interval": [local_start, local_end],
+        }
+        rebound.append(replace(edit, replacement=replacement, evidence=evidence))
+    return rebound
+
+
+def _windowed_native_summary(baseline_payload: dict, window_plan: dict, result_genome: WindowedResultGenome,
+                             window_native_assembly: dict) -> dict:
+    for window in window_plan["windows"]:
+        wname = window["native_name"]
+        sealed = window_native_assembly.get(wname)
+        if not isinstance(sealed, dict) or sealed.get("length") != result_genome.window_index.records[wname][0]:
+            raise TraceError(f"windowed TGS native assembly summary mismatch for {wname}")
+    baseline_by_chr = {row["chr"]: row for row in baseline_payload["chromosomes"]}
+    skipped = set(window_plan.get("skipped_chromosomes") or ())
+    summary = {}
+    for chrom, (length, *_) in result_genome.records.items():
+        if chrom in skipped:
+            row = baseline_by_chr[chrom]
+            if row["q4_length"] != length:
+                raise TraceError(f"skipped chromosome length mismatch: {chrom}")
+            summary[chrom] = {"length": length, "sha256": row["q4_sha256"], "n_bases": 0}
+            continue
+        sha, n = hashlib.sha256(), 0
+        for block in result_genome.blocks(chrom, 0, length):
+            block = block.upper()
+            sha.update(block)
+            n += block.count(b"N")
+        summary[chrom] = {"length": length, "sha256": sha.hexdigest(), "n_bases": n}
+    return summary
+
+
+def _prepare_tgs_read_subtraction(root, baseline, baseline_path, prepared, selection, gaps, threads):
+    conversions = prepared.get("conversions") or {}
+    if not conversions:
+        return {}
+    degap_params = effective_degap(root)
+    sub_mode = degap_params.get("read_subtraction", "auto")
+    if sub_mode not in ("shadow", "auto"):
+        return {}
+    mode_key = selection["mode"]
+    conv = conversions.get(mode_key)
+    has_existing_sub = conv is not None and (Path(conv["fasta"]).parent / "subtracted").is_dir()
+    has_subtractable_chr = any(row[0] > TGS_READ_SUBTRACTION_MIN_CHR_BP for row in baseline.records.values())
+    if not (has_subtractable_chr or has_existing_sub):
+        return {}
+    motif = resolve_workspace_telomere_motif(root)
+    baseline_bp = sum(row[0] for row in baseline.records.values()) or None
+    return prepare_read_subtraction_for_conversions(
+        conversions,
+        baseline_path,
+        mode=sub_mode,
+        threads=threads,
+        policy=project_policy(root),
+        motif=motif,
+        edge=degap_params.get("edge", 500),
+        allow_step3_reuse=False,
+        target_count=len(gaps),
+        baseline_bp=baseline_bp,
+    )
 
 
 def native_baseline(tool, baseline, input_directory):
@@ -176,7 +368,39 @@ def _stage(root, tool, groups, threads, run_id):
         parent = Path(conversion["fasta"]).parent
         for relative in (*conversion["outputs"], "conversion.json"):
             identities[parent / relative] = stat_key(parent / relative)
-    actual_input, original_to_native = (baseline.path, {name: name for name in baseline.records}) if skip else native_baseline(tool, baseline, paths["01_inputs"])
+    read_subtraction = {}
+    effective_prepared = {kind: list(paths) for kind, paths in prepared["prepared"].items()}
+    if tool == "tgsgapcloser" and not skip:
+        read_subtraction = _prepare_tgs_read_subtraction(root, baseline, baseline_path, prepared, selection, gaps, threads)
+        for kind, sub in read_subtraction.items():
+            receipt_path = Path(sub["receipt_path"])
+            identities[receipt_path] = stat_key(receipt_path)
+            for extra_key in ("output_fasta", "output_fai", "subtracted_ids"):
+                raw_extra = sub.get(extra_key)
+                if raw_extra:
+                    extra_path = Path(raw_extra)
+                    if extra_path.is_file():
+                        identities[extra_path] = stat_key(extra_path)
+            out_fa = Path(sub["output_fasta"])
+            if out_fa.is_file() and out_fa.stat().st_size > 0:
+                effective_prepared[kind] = [str(out_fa)]
+    window_plan = None
+    windows_file = None
+    if skip:
+        actual_input, original_to_native = baseline.path, {name: name for name in baseline.records}
+    elif tool == "tgsgapcloser":
+        window_plan = plan_tgs_windows(baseline, gaps)
+        if window_plan is not None:
+            actual_input = write_tgs_window_baseline(baseline, window_plan, paths["01_inputs"])
+            original_to_native = {name: name for name in baseline.records}
+            atomic_json(paths["01_inputs"] / "chromosome_names.json", {"original_to_native": original_to_native})
+            windows_file = paths["01_inputs"] / "tgs_windows.json"
+            atomic_json(windows_file, window_plan)
+            identities[windows_file] = stat_key(windows_file)
+        else:
+            actual_input, original_to_native = native_baseline(tool, baseline, paths["01_inputs"])
+    else:
+        actual_input, original_to_native = native_baseline(tool, baseline, paths["01_inputs"])
     identities[actual_input] = stat_key(actual_input)
     native_to_original = {value: key for key, value in original_to_native.items()}
     # LR writes split fragments in its cwd; isolate that cwd per attempt too.
@@ -188,13 +412,28 @@ def _stage(root, tool, groups, threads, run_id):
                                  "revision": definition["revision"], "runtime_sha256": fingerprint(runtime),
                                  "parameters": definition["parameters"], "threads": threads})
     else:
-        invocation = make_invocation(tool, actual_input, prepared["prepared"], native_directory, threads, runtime=runtime, lock=lock, project_root=root, jobs_dir=paths["02_jobs"])
+        invocation = make_invocation(tool, actual_input, effective_prepared, native_directory, threads, runtime=runtime, lock=lock, project_root=root, jobs_dir=paths["02_jobs"], read_subtraction=read_subtraction or None)
     recipe = {**invocation.recipe, "original_selection": prepared["original_selection"], "reads": reads_manifest,
               "conversions": {kind: {key: value for key, value in conversion.items() if key != "cache_hit"}
                               for kind, conversion in prepared["conversions"].items()},
               "baseline_source_files": catalog.baseline_bindings(), "baseline_sha256": digest(baseline_path), "baseline_final_path_sha256": digest(final_path_file),
               "native_input_sha256": digest(actual_input), "chromosome_names": original_to_native,
               "adapter_sources": adapter_hashes}
+    if read_subtraction:
+        recipe["read_subtraction"] = {
+            kind: {
+                "mode": sub["mode"],
+                "receipt_path": sub["receipt_path"],
+                "receipt_sha256": sub["receipt_sha256"],
+                "output_fasta": sub["output_fasta"],
+                "baseline_sha256": sub["baseline_sha256"],
+                "motif": sub["motif"],
+                "reused_from_step3": sub["reused_from_step3"],
+            }
+            for kind, sub in sorted(read_subtraction.items())
+        }
+    if window_plan is not None:
+        recipe["tgs_windows"] = window_plan
     atomic_json(paths["01_inputs"] / "recipe.json", recipe)
     invocation_record = {"tool": tool, "run_id": run_id, "command": list(invocation.command), "cwd": str(invocation.cwd),
                          "threads": threads, "recipe_sha256": fingerprint(recipe), "status": "running",
@@ -219,12 +458,23 @@ def _stage(root, tool, groups, threads, run_id):
         names_file = paths["01_inputs"] / "chromosome_names.json"
         input_hashes[str(names_file)] = digest(names_file)
         identities[names_file] = stat_key(names_file)
+        if windows_file is not None:
+            input_hashes[str(windows_file)] = digest(windows_file)
         for conversion in prepared["conversions"].values():
             parent = Path(conversion["fasta"]).parent
             for relative in (*conversion["outputs"], "conversion.json"):
                 file = parent / relative
                 input_hashes[str(file)] = fast_digest(file)
-        files = [path for values in prepared["prepared"].values() for path in values]
+        for sub in read_subtraction.values():
+            receipt_path = Path(sub["receipt_path"])
+            input_hashes[str(receipt_path)] = digest(receipt_path)
+            for extra_key in ("output_fasta", "output_fai", "subtracted_ids"):
+                raw_extra = sub.get(extra_key)
+                if raw_extra:
+                    extra_path = Path(raw_extra)
+                    if extra_path.is_file():
+                        input_hashes[str(extra_path)] = fast_digest(extra_path)
+        files = [path for values in effective_prepared.values() for path in values]
         quartet_sources = {}
         if tool == 'quartet':
             for kind, conversion in prepared['conversions'].items():
@@ -233,8 +483,10 @@ def _stage(root, tool, groups, threads, run_id):
                     if file != conversion['fasta']:
                         identities[Path(file)] = stat_key(Path(file))
                         input_hashes[file] = fast_digest(Path(file))
+        native_chromosomes = ({w["native_name"] for w in window_plan["windows"]} if window_plan is not None
+                              else set(original_to_native.values()))
         completion = execute_native(root, invocation, recipe, paths, invocation_record, identities, verify_inputs,
-                                    chromosomes=set(original_to_native.values()), parameters=lock["tools"][tool]["parameters"],
+                                    chromosomes=native_chromosomes, parameters=lock["tools"][tool]["parameters"],
                                     input_hashes=input_hashes, prepared_files=files, driver_factory=materialize_native_driver)
         native_directory = paths["03_native"] / "output" if tool == "lrgapcloser" else paths["03_native"]
         native_artifacts.update(completion["result"]["artifacts"])
@@ -270,6 +522,26 @@ def _stage(root, tool, groups, threads, run_id):
                     for name in traces:
                         verify_trace(traces[name], name, baseline, catalog, native)
                     previous, result_file, result_genome = native, path, native
+            elif tool == "tgsgapcloser" and window_plan is not None:
+                result_file = native_directory / invocation.required_outputs[0]
+                window_baseline = IndexedFasta(actual_input, catalog.index_directory / "window-baseline.fa")
+                window_names = {w["native_name"]: w["native_name"] for w in window_plan["windows"]}
+                window_result_index = IndexedFasta(result_file, catalog.index_directory / "native-result.fa")
+                window_result_genome = NamedGenome(window_result_index, window_names)
+                store = CandidateStore(paths["04_accepted"] / "native-candidates.fa", catalog, f"native_{tool}_{run_id}", tool)
+                try:
+                    window_traces, window_original_traces = parse_tgs(native_directory, window_baseline, window_names, store)
+                    store.finish()
+                finally:
+                    store.close()
+                for wname in window_original_traces:
+                    verify_trace(window_original_traces[wname], wname, window_baseline, catalog, window_baseline)
+                for wname in window_traces:
+                    verify_trace(window_traces[wname], wname, window_baseline, catalog, window_result_genome)
+                traces, composite_spans = project_tgs_window_traces(window_plan, window_traces, baseline, window_result_index)
+                result_genome = WindowedResultGenome(baseline, window_result_index, composite_spans)
+                for name in traces:
+                    verify_trace(traces[name], name, baseline, catalog, result_genome)
             else:
                 result_file = native_directory / invocation.required_outputs[0]
                 result_genome = NamedGenome(IndexedFasta(result_file, catalog.index_directory / "native-result.fa"), original_to_native)
@@ -291,12 +563,22 @@ def _stage(root, tool, groups, threads, run_id):
     edits, rejected, withheld, native_summary = [], [], [], {}
     if result_genome is not None:
         dataset = f"native_result_{tool}_{run_id}"
-        for original, native_name in original_to_native.items():
-            catalog.register(dataset, native_name, result_file, origin="native:" + tool)
-        native_summary = {original: completion["result"]["native_assembly"][native_name]
-                          for original, native_name in original_to_native.items()}
-        edits, rejected = normalized_edits(tool, traces, baseline, result_genome, gaps, native_dataset=dataset,
-                                          native_names=original_to_native, job=native_directory.relative_to(root).as_posix())
+        if window_plan is not None:
+            for window in window_plan["windows"]:
+                catalog.register(dataset, window["native_name"], result_file, origin="native:" + tool)
+            native_summary = _windowed_native_summary(
+                baseline_payload, window_plan, result_genome, completion["result"]["native_assembly"]
+            )
+            edits, rejected = normalized_edits(tool, traces, baseline, result_genome, gaps, native_dataset=dataset,
+                                              native_names=original_to_native, job=native_directory.relative_to(root).as_posix())
+            edits = rebind_windowed_edits(edits, result_genome, dataset)
+        else:
+            for original, native_name in original_to_native.items():
+                catalog.register(dataset, native_name, result_file, origin="native:" + tool)
+            native_summary = {original: completion["result"]["native_assembly"][native_name]
+                              for original, native_name in original_to_native.items()}
+            edits, rejected = normalized_edits(tool, traces, baseline, result_genome, gaps, native_dataset=dataset,
+                                              native_names=original_to_native, job=native_directory.relative_to(root).as_posix())
         edits, withheld = closed_gap_edits(edits, gaps, catalog, tool=tool)
         edits, unanchored = filter_unanchored_lr_edits(edits, tool=tool)
         rejected.extend(unanchored)
