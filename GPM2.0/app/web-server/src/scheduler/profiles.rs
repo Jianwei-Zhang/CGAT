@@ -142,12 +142,32 @@ fn save_profiles_file(path: &Path, profiles: &[SchedulerProfile]) -> Result<()> 
 fn seed_default_profiles(env: &EnvironmentCapabilities) -> Vec<SchedulerProfile> {
     let mut seeded = Vec::new();
     let default_kind = env.default_scheduler;
-    let first_queue = env
+    let detected_queues: Vec<String> = env
         .detected_schedulers
         .iter()
         .find(|d| d.kind == default_kind)
-        .and_then(|d| d.queues.first())
-        .cloned()
+        .map(|d| d.queues.clone())
+        .unwrap_or_default();
+    let preferred_candidates: &[&str] = match default_kind {
+        SchedulerKind::Lsf => &["normal", "short", "smp", "high"],
+        SchedulerKind::Donau => {
+            if env.arch == "aarch64" {
+                &["arm", "default", "x86"]
+            } else {
+                &["x86", "default", "arm"]
+            }
+        }
+        _ => &["normal", "default", "batch", "main"],
+    };
+    let first_queue = preferred_candidates
+        .iter()
+        .find_map(|cand| {
+            detected_queues
+                .iter()
+                .find(|q| q.eq_ignore_ascii_case(cand))
+                .cloned()
+        })
+        .or_else(|| detected_queues.first().cloned())
         .unwrap_or_default();
 
     seeded.push(SchedulerProfile {
