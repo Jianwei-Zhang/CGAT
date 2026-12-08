@@ -10,6 +10,10 @@ const SEGMENT = "[data-final-path-segment-id]";
 const OVERLAY = "[data-final-path-selection-overlay]";
 const SURFACE = "[data-final-path-graph-viewport], [data-final-path-card-list], .assembly-final-path-svg-wrap";
 const SOURCE_SURFACE = ".assembly-track-scroll";
+function findSourceBlankSurface(target) {
+  if (!target?.closest || target.closest(SURFACE)) return null;
+  return target.closest(SOURCE_SURFACE);
+}
 const EDITABLE = 'input, select, textarea, [contenteditable]:not([contenteditable="false"])';
 const CONTROL = `${EDITABLE}, button, a[href], summary`;
 const DRAG_DISTANCE_PX = 4;
@@ -385,7 +389,7 @@ export function bindFinalPathSelection(host, store) {
       if (event.button !== 0 || event.defaultPrevented || event.target?.closest?.(CONTROL)) return;
       const state = store.getState();
       const source = !node && event.target?.closest?.(SOURCE);
-      const sourceBlank = !node && !source && event.target?.closest?.(SOURCE_SURFACE);
+      const sourceBlank = !node && !source && findSourceBlankSurface(event.target);
       if (source || sourceBlank) {
         // Ctrl/Cmd belongs to entering Local comparisons or existing edit-box
         // selection. Never intercept those gestures or convert them to pins.
@@ -417,7 +421,7 @@ export function bindFinalPathSelection(host, store) {
       clearBox(owner);
       const pointer = owner.pointer; owner.pointer = null;
       if (!pointer && (event.ctrlKey || event.metaKey) && !event.altKey && !event.defaultPrevented
-        && !event.target?.closest?.(`${SOURCE}, ${CONTROL}`) && event.target?.closest?.(SOURCE_SURFACE)) {
+        && !event.target?.closest?.(`${SOURCE}, ${CONTROL}`) && findSourceBlankSurface(event.target)) {
         // The existing box owner commits on pointerup (including unchanged
         // sets). Its following click may re-enable a deliberately dismissed set.
         owner.dismissedEditing = null;
@@ -431,7 +435,7 @@ export function bindFinalPathSelection(host, store) {
         if (event.ctrlKey || event.metaKey || event.altKey) return;
         const source = event.target?.closest?.(SOURCE);
         if (pointer.sourceBlank) {
-          if (!source && event.target?.closest?.(SOURCE_SURFACE)) clearAll();
+          if (!source && findSourceBlankSurface(event.target)) clearAll();
           return;
         }
         if (source !== pointer.source) return;

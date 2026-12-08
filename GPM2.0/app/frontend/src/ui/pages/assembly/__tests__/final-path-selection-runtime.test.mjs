@@ -49,7 +49,10 @@ function fixture() {
   doc.defaultView.removeEventListener = (type, fn) => windowEvents.set(type, (windowEvents.get(type) || []).filter(item => item !== fn));
   doc.body = new Element(doc);
   const host = new Element(doc, { id: "route-host" }); doc.body.append(host);
-  const plot = new Element(doc, { "data-final-path-graph-viewport": "" }); host.append(plot);
+  const plot = new Element(doc, {
+    class: "assembly-track-scroll assembly-final-path-svg-wrap",
+    "data-final-path-graph-viewport": "",
+  }); host.append(plot);
   const list = new Element(doc, { "data-final-path-card-list": "" }); host.append(list);
   const graph = new Element(doc, { "data-final-path-segment-id": "seg1" }); plot.append(graph);
   const row = new Element(doc, { "data-final-path-segment-id": "seg1" }); list.append(row);
@@ -728,6 +731,21 @@ test("segment/control-origin drags and another pointer cannot acquire or finish 
   assert.equal(f.boxes().length, 1); assert.equal(f.second.graph.getAttribute("data-final-path-selected"), null);
   f.fire("pointerup", f.plot, { clientX: 250, clientY: 80 });
   assert.equal(f.second.graph.getAttribute("data-final-path-selected"), "1");
+});
+
+test("Ctrl blank-drag box selection works on Final Path SVG inside .assembly-track-scroll[data-final-path-graph-viewport]", () => {
+  const f = boxFixture();
+  const svg = new Element(f.host.ownerDocument, { class: "assembly-track-svg assembly-final-path-svg" });
+  svg.tag = "svg";
+  f.plot.append(svg);
+  f.fire("pointerdown", svg, { ctrlKey: true, clientX: 10, clientY: 20 });
+  f.fire("pointermove", svg, { clientX: 250, clientY: 80 });
+  assert.equal(f.boxes().length, 1);
+  f.fire("pointerup", svg, { clientX: 250, clientY: 80 });
+  f.fire("click", svg, { clientX: 250, clientY: 80 });
+  assert.equal(f.graph.getAttribute("data-final-path-selected"), "1");
+  assert.equal(f.second.graph.getAttribute("data-final-path-selected"), "1");
+  assert.equal(f.boxes().length, 0);
 });
 
 test("All-mode boxes distinguish equal segment IDs by path and never widen adopted source intervals", () => {
