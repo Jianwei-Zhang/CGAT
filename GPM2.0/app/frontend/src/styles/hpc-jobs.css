@@ -643,6 +643,25 @@
   border-bottom: 1px solid var(--border-subtle, #f1f5f9);
   cursor: pointer;
   font-size: 12.5px;
+  user-select: none;
+}
+
+.spp-enter-btn {
+  border: 1px solid var(--border-default, #cbd5e1);
+  background: var(--surface-card, #fff);
+  color: var(--text-secondary, #334155);
+  border-radius: 5px;
+  padding: 2px 8px;
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.spp-enter-btn:hover {
+  border-color: var(--theme-blue-line, #3b82f6);
+  color: var(--theme-blue-ink, #1e40af);
+  background: var(--theme-blue-surface, #eff6ff);
 }
 
 .spp-row:hover {

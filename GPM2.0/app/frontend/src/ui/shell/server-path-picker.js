@@ -122,6 +122,9 @@ export function requestServerPathPicker(options = {}) {
     if (mode === "directory" || mode === "workspace") {
       return selectedPath || currentPath;
     }
+    // In file mode, only allow confirming an actual file (not a highlighted directory).
+    const found = currentEntries.find((entry) => entry.path === selectedPath);
+    if (found?.isDir) return "";
     return selectedPath;
   }
 
@@ -129,6 +132,12 @@ export function requestServerPathPicker(options = {}) {
     const chosen = effectiveSelection();
     selectedEl.textContent = chosen || (isEn ? "Nothing selected" : "尚未选择");
     confirmBtn.disabled = !chosen;
+  }
+
+  function syncSelectedRowClasses() {
+    for (const el of listEl.querySelectorAll("[data-spp-row]")) {
+      el.classList.toggle("is-selected", el.dataset.sppRow === selectedPath);
+    }
   }
 
   function renderEntries() {
@@ -143,10 +152,13 @@ export function requestServerPathPicker(options = {}) {
         const badges = (entry.badges || [])
           .map((b) => `<span class="spp-badge spp-badge-${escapeHtml(entry.kind)}">${escapeHtml(b)}</span>`)
           .join("");
+        const rightMeta = entry.isDir
+          ? `<button type="button" class="spp-enter-btn" data-spp-enter="${escapeHtml(entry.path)}">${isEn ? "Open" : "进入"} →</button>`
+          : `<span class="spp-row-size">${escapeHtml(formatSize(entry.sizeBytes))}</span>`;
         return `
           <div class="spp-row ${isSelected ? "is-selected" : ""}" data-spp-row="${escapeHtml(entry.path)}" data-spp-isdir="${entry.isDir ? "1" : "0"}">
             <span class="spp-row-name">${icon} <span>${escapeHtml(entry.name)}</span> ${badges}</span>
-            <span class="spp-row-size">${entry.isDir ? "" : escapeHtml(formatSize(entry.sizeBytes))}</span>
+            ${rightMeta}
           </div>
         `;
       })
@@ -251,6 +263,12 @@ export function requestServerPathPicker(options = {}) {
         finish(sug.dataset.sppSuggested);
         return;
       }
+      const enterBtn = e.target.closest("[data-spp-enter]");
+      if (enterBtn) {
+        e.stopPropagation();
+        void loadDir(enterBtn.dataset.sppEnter);
+        return;
+      }
       const row = e.target.closest("[data-spp-row]");
       if (row) {
         const rowPath = row.dataset.sppRow;
@@ -261,7 +279,8 @@ export function requestServerPathPicker(options = {}) {
         } else {
           selectedPath = rowPath;
         }
-        renderEntries();
+        // Toggle class in-place instead of rebuilding innerHTML so native dblclick fires reliably.
+        syncSelectedRowClasses();
         updateFooter();
       }
     });
@@ -269,12 +288,17 @@ export function requestServerPathPicker(options = {}) {
     dialog.addEventListener("dblclick", (e) => {
       const row = e.target.closest("[data-spp-row]");
       if (!row) return;
+      e.preventDefault();
       const rowPath = row.dataset.sppRow;
       const isDir = row.dataset.sppIsdir === "1";
       if (isDir) {
         void loadDir(rowPath);
       } else if (mode === "file") {
         finish(rowPath);
+      } else if (mode === "save" && saveNameInput) {
+        const parts = rowPath.split("/");
+        saveNameInput.value = parts[parts.length - 1] || "";
+        finish(effectiveSelection());
       }
     });
 
