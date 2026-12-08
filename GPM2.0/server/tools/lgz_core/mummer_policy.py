@@ -39,6 +39,7 @@ class Cohort:
     quiet: float = 0
     typical: tuple = (0, 0)
     spikes: int = 0
+    screen_part: bool = False
 
     def danger(self, base, peak):
         self.high = max(self.high, peak)
@@ -148,7 +149,9 @@ class Policy:
                 self.cohorts.popitem(last=False)
             self.cohorts[key] = Cohort()
         self.cohorts.move_to_end(key)
-        return self.cohorts[key]
+        c = self.cohorts[key]
+        c.screen_part = self.screen_partition(task)
+        return c
 
     def quote_stats(self, task):
         # No insertion or LRU promotion for speculative work.
@@ -181,8 +184,9 @@ class Policy:
             h = max(p, 4 * b if cold or task.size >= GIANT else 0, 4 * G, 2 * known,
                     (115 * prior + 99) // 100, task.high)
             if c.frozen:
-                h = max(h, (L + 2) // 3, (5 * prior + 3) // 4,
-                        (4 if task.size >= GIANT else 8) * b)
+                h = max(h, (5 * prior + 3) // 4, 4 * b)
+                if not verified or not known or self.braked or self.alarm:
+                    h = max(h, (L + 2) // 3, (4 if task.size >= GIANT else 8) * b)
                 return h, h
             if len(c.rows) >= PROBE_ROWS:
                 p = max(2 * b, known)
@@ -196,7 +200,9 @@ class Policy:
             p = max(2 * b, (3 * known + 1) // 2, prior)
             h = max(p, 2 * known, 4 * G, (115 * prior + 99) // 100, task.high)
             if c.frozen or not verified:
-                h = max(h, 8 * b, (L + 2) // 3)
+                h = max(h, 8 * b)
+                if not verified or not known or self.braked or self.alarm:
+                    h = max(h, (L + 2) // 3)
                 if downgrade:
                     p = h
             return p, h
@@ -342,14 +348,17 @@ class Policy:
                 c.danger(t.base, peak)
                 t.high = max(t.high, peak)
         for t, *_ in active:
-            c = self.stats(t)
-            need_fresh = 4 if self.screen_partition(t) else 32
-            need_quiet = 120 if self.screen_partition(t) else 240
             if spikes.get(t.cohort, 0) >= 2:
                 self.freeze(t, now)
-            elif c.frozen and c.fresh >= need_fresh and now - max(c.quiet, self.quiet) >= need_quiet:
-                c.frozen = False
-                c.spikes = 0
+        if not self.braked and not self.alarm:
+            for c in self.cohorts.values():
+                if not c.frozen:
+                    continue
+                need_fresh = 4 if c.screen_part else 32
+                need_quiet = 120 if c.screen_part else 240
+                if c.fresh >= need_fresh and now - max(c.quiet, self.quiet) >= need_quiet:
+                    c.frozen = False
+                    c.spikes = 0
         if saturated is None:
             saturated = len(active) >= self.width
         room = max(self._probe_room(), self._screen_room())

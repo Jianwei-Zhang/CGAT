@@ -1896,3 +1896,278 @@ class ColdPeerScalingTests(unittest.TestCase):
                 self.assertTrue(p.alarm)
                 self.assertEqual(p.refusal(tasks[6], surge2, now + 50), "alarm")
 
+
+class FrozenScreenBudgetAndUnfreezeTests(unittest.TestCase):
+    def test_mhaesc_07_frozen_screen_admits_unrelated_cohorts_and_blocks_frozen_peer_multi_scheduler(self):
+        # Exact 07_mhaESC live envelope: L=160 GiB, b0=5.52 GiB, reserve=24 GiB,
+        # static_cap=130.48 GiB, width=6, cap=32, 2 active frozen screen tasks at
+        # ~20.13 GiB private RSS each (40.26 GiB total), debt=0.33 GiB, room=90.07 GiB.
+        limit = 160 * G
+        b0 = int(5.52 * G)
+        reserve = 24 * G
+        own = int(114.07 * G)  # bound - reserve = 90.07 GiB free headroom
+        rss_each = int(20.13 * G)
+        debt = int(0.33 * G)
+        for sample_cls in (meter.FastSample, meter.AdmissionSample, meter.JobProcSample):
+            for size, base, observed_rows in (
+                (120 << 20, int(7.25 * G), 5),  # < GIANT with large base (old 8*b=58 GiB cliff!)
+                (120 << 20, int(7.25 * G), 0),  # < GIANT, live peak only (0 completions yet)
+                (160 << 20, 5 * G, 5),          # >= GIANT, measured
+                (160 << 20, 5 * G, 0),          # >= GIANT, live peak only
+            ):
+                with self.subTest(meter=sample_cls.__name__, size=size, rows=observed_rows):
+                    s = sample_cls(1000.0, limit, own, own, 300 * G, 0, "/slurm/uid_1000/job_7/step_0")
+                    p = Policy(s, 32, 32 << 20, reserve)
+                    p.b0 = b0
+                    p.width = 6
+                    p.debt = debt
+                    cohort_cm = ("screen", "r", "CM115057.1", size.bit_length())
+                    t16 = Task("CM115057.1-16", cohort_cm, size, base, 16)
+                    t17 = Task("CM115057.1-17", cohort_cm, size, base, 17)
+                    c = p.stats(t16)
+                    if observed_rows:
+                        for k in range(observed_rows):
+                            c.observe(f"done-{k}", base, rss_each)
+                    else:
+                        c.danger(base, rss_each)
+                    p.freeze(t16, 900.0)
+                    t16.launch_upper = t17.launch_upper = 4 * base
+
+                    # Each frozen observed task bills 2*known (~40.26 GiB), NOT L/3 (53.33) or 8*b (58).
+                    expected_h = max(2 * rss_each, 4 * base)
+                    self.assertEqual(p.prices(t16), (expected_h, expected_h))
+                    self.assertLess(expected_h, (limit + 2) // 3)
+
+                    active = [
+                        (t16, rss_each, rss_each, rss_each),
+                        (t17, rss_each, rss_each, rss_each),
+                    ]
+                    static, residual = p.charges(0, active)
+                    cap = limit - b0 - reserve
+                    self.assertLess(static, cap - 30 * G)
+                    self.assertLess(residual + debt, own - reserve - 30 * G)
+
+                    # Unrelated pending ordinary & screen cohorts fit (never static_budget deadlock).
+                    unrelated_ord = Task(
+                        "chr2-ord", ("full", "r", "CM115058.1", 23), 6_000_000, 1 * G, 100
+                    )
+                    unrelated_scr = Task(
+                        "chr2-scr", ("screen", "r", "CM115058.1", 26), 60 << 20, 2 * G, 101
+                    )
+                    self.assertIsNone(p.refusal(unrelated_ord, active, 1000.0))
+                    self.assertIsNone(p.refusal(unrelated_scr, active, 1000.0))
+
+                    # Quote snapshot matches live candidate charges and is LRU-neutral.
+                    before_lru = list(p.cohorts)
+                    quote = p.quote_wave(active, 0)
+                    for cand in (unrelated_ord, unrelated_scr):
+                        self.assertEqual(quote(cand), p.candidate_charges(cand, active, 0))
+                    self.assertEqual(list(p.cohorts), before_lru)
+
+                    # A 3rd task in the SAME frozen cohort is strictly blocked by frozen_peer.
+                    same_cohort = Task("CM115057.1-18", cohort_cm, size, base, 18)
+                    self.assertEqual(p.refusal(same_cohort, active, 1000.0), "frozen_peer")
+
+    def test_wheat_08_320_gib_frozen_screen_avoids_l_over_3_starvation_multi_scheduler(self):
+        # 08_wheat_JM19 envelope: L=320 GiB, reserve=32 GiB; 2 active frozen screen tasks
+        # with observed ~20 GiB peaks must NOT consume 2*(L/3)=213.3 GiB of static budget.
+        limit = 320 * G
+        b0 = int(31.6 * G)
+        reserve = 32 * G
+        own = 248 * G
+        for sample_cls in (meter.FastSample, meter.AdmissionSample, meter.JobProcSample):
+            for size in (120 << 20, 180 << 20):
+                with self.subTest(meter=sample_cls.__name__, size=size):
+                    s = sample_cls(500.0, limit, own, own, 400 * G, 0, "/pbs_jobs.service/jobid/8.pbs")
+                    p = Policy(s, 32, 64 << 20, reserve)
+                    p.b0 = b0
+                    p.width = 8
+                    base = 6 * G
+                    cohort = ("screen", "r", "chr1A", size.bit_length())
+                    t1 = Task("w1", cohort, size, base, 1)
+                    t2 = Task("w2", cohort, size, base, 2)
+                    c = p.stats(t1)
+                    for k in range(4):
+                        c.observe(f"k-{k}", base, 20 * G)
+                    p.freeze(t1, 400.0)
+                    self.assertEqual(p.prices(t1), (40 * G, 40 * G))
+                    self.assertLess(p.prices(t1)[1], (limit + 2) // 3)
+
+                    active = [(t1, 20 * G, 20 * G, 20 * G), (t2, 20 * G, 20 * G, 20 * G)]
+                    static, _ = p.charges(0, active)
+                    self.assertLessEqual(static, 96 * G)  # 2*40G + <=16G margin, far below 213.3G!
+
+                    other = Task("chr2B", ("screen", "r", "chr2B", 27), 80 << 20, 4 * G, 3)
+                    self.assertIsNone(p.refusal(other, active, 500.0))
+                    same = Task("w3", cohort, size, base, 4)
+                    self.assertEqual(p.refusal(same, active, 500.0), "frozen_peer")
+
+    def test_blind_unverified_pressure_and_huge_peak_frozen_screens_remain_strictly_gated(self):
+        limit = 160 * G
+        reserve = 24 * G
+        l_third = (limit + 2) // 3
+
+        # 1) Bare ProcSample (unverified scope) keeps (L+2)//3 and 8*b floor even with observations.
+        s_proc = meter.ProcSample(0.0, limit, 140 * G, 140 * G, 300 * G, 0, "/user.slice")
+        p_proc = Policy(s_proc, 32, 32 << 20, reserve)
+        t_proc = Task("p1", ("screen", "r", "chr1", 27), 120 << 20, 4 * G, 1)
+        for k in range(5):
+            p_proc.stats(t_proc).observe(f"p-{k}", t_proc.base, 15 * G)
+        p_proc.freeze(t_proc, 0.0)
+        self.assertGreaterEqual(p_proc.prices(t_proc)[0], l_third)
+
+        # 2) Verified scope but lost headroom (own <= 40% L) or braked or alarm keeps (L+2)//3.
+        s_ok = meter.JobProcSample(0.0, limit, 130 * G, 130 * G, 300 * G, 0, "/lsf/cluster/job.1")
+        p = Policy(s_ok, 32, 32 << 20, reserve)
+        t = Task("s1", ("screen", "r", "chr1", 27), 120 << 20, 4 * G, 1)
+        for k in range(5):
+            p.stats(t).observe(f"s-{k}", t.base, 15 * G)
+        p.freeze(t, 0.0)
+        self.assertEqual(p.prices(t), (30 * G, 30 * G))
+
+        p.sample = s_ok._replace(own=64 * G, bound=64 * G)  # 40% free -> _screen_room() == 0
+        self.assertGreaterEqual(p.prices(t)[0], l_third)
+        p.sample = s_ok
+
+        p.braked = True
+        self.assertGreaterEqual(p.prices(t)[0], l_third)
+        self.assertEqual(p.refusal(t, [], 0.0), "braked")
+        p.braked = False
+
+        p.alarm = True
+        self.assertGreaterEqual(p.prices(t)[0], l_third)
+        self.assertEqual(p.refusal(t, [], 0.0), "alarm")
+        p.alarm = False
+
+        # 3) Blind frozen screen (known == 0) and blind GIANT without observations keep (L+2)//3.
+        t_blind = Task("b1", ("screen", "r", "blind", 28), 160 << 20, 5 * G, 2)
+        p.freeze(t_blind, 0.0)
+        self.assertGreaterEqual(p.prices(t_blind)[0], l_third)
+        t_full_giant = Task("fg1", ("full", "r", "blind", 28), 160 << 20, 5 * G, 3)
+        self.assertGreaterEqual(p.prices(t_full_giant)[0], max(l_third, 16 * t_full_giant.base))
+
+        # 4) Genuinely huge observed peak (55 GiB on 160 GiB) reserves 2*known = 110 GiB and blocks.
+        t_huge = Task("h1", ("screen", "r", "huge", 28), 160 << 20, 5 * G, 4)
+        p.stats(t_huge).danger(t_huge.base, 55 * G)
+        p.freeze(t_huge, 0.0)
+        self.assertEqual(p.prices(t_huge), (110 * G, 110 * G))
+        other = Task("o1", ("screen", "r", "other", 27), 80 << 20, 4 * G, 5)
+        self.assertEqual(
+            p.refusal(other, [(t_huge, 55 * G, 55 * G, 55 * G)], 0.0),
+            "static_budget",
+        )
+
+        # 5) Freezing NEVER lowers the upper price across verified or unverified meters,
+        #    even when 8*b > L//3 on a tight 64 GiB scope.
+        for cls in (meter.FastSample, meter.AdmissionSample, meter.JobProcSample, meter.ProcSample):
+            for lim, res in ((64 * G, 8 * G), (160 * G, 24 * G)):
+                s_m = cls(0.0, lim, lim - 4 * G, lim - 4 * G, 300 * G, 0, "/slurm/uid_1/job_9")
+                for kind, size, base in (
+                    ("screen", 120 << 20, int(3.5 * G)),
+                    ("screen", 160 << 20, 5 * G),
+                    ("full", 64 << 20, 2 * G),
+                    ("full", 6 << 20, 1 * G),
+                ):
+                    with self.subTest(meter=cls.__name__, limit=lim, kind=kind, size=size):
+                        pm = Policy(s_m, 32, 32 << 20, res)
+                        tm = Task("m", (kind, "r", "q", size.bit_length()), size, base, 1)
+                        for k in range(5):
+                            pm.stats(tm).observe(f"m-{k}", base, 6 * G)
+                        _, h_before = pm.prices(tm)
+                        pm.freeze(tm, 0.0)
+                        _, h_after = pm.prices(tm)
+                        self.assertGreaterEqual(h_after, h_before)
+
+    def test_measured_frozen_full_tail_avoids_l_over_3_when_verified_and_keeps_tail_pilot(self):
+        limit = 320 * G
+        reserve = 32 * G
+        l_third = (limit + 2) // 3
+        for sample_cls in (meter.FastSample, meter.AdmissionSample, meter.JobProcSample):
+            with self.subTest(meter=sample_cls.__name__):
+                s = sample_cls(0.0, limit, 280 * G, 280 * G, 400 * G, 0, "/slurm/uid_1/job_10")
+                p = Policy(s, 32, 32 << 20, reserve)
+                t1 = Task("ft1", ("full", "r", "chr1", 26), 60 << 20, 2 * G, 1)
+                t2 = Task("ft2", ("full", "r", "chr1", 26), 60 << 20, 2 * G, 2)
+                for k in range(TAIL_PROBE_ROWS):
+                    p.stats(t1).observe(f"t-{k}", t1.base, 15 * G)
+                p.freeze(t1, 0.0)
+                # Verified + measured frozen tail bills 2*known (30 GiB), not L/3 (106.7 GiB).
+                self.assertEqual(p.prices(t1), (30 * G, 30 * G))
+                self.assertLess(p.prices(t1)[1], l_third)
+                # Same-cohort tail is still serialized by tail_pilot (or cold_peer).
+                self.assertIn(p.refusal(t2, [row(t1)], 0.0), ("tail_pilot", "cold_peer"))
+                # Losing verified room (<= 65% free for full) immediately restores L/3.
+                p.sample = s._replace(own=200 * G, bound=200 * G)
+                self.assertGreaterEqual(p.prices(t1)[0], l_third)
+
+        # Bare ProcSample also keeps L/3 on measured frozen tail.
+        s_proc = meter.ProcSample(0.0, limit, 280 * G, 280 * G, 400 * G, 0, "/user.slice")
+        p_proc = Policy(s_proc, 32, 32 << 20, reserve)
+        tp = Task("ftp", ("full", "r", "chr1", 26), 60 << 20, 2 * G, 1)
+        for k in range(TAIL_PROBE_ROWS):
+            p_proc.stats(tp).observe(f"p-{k}", tp.base, 15 * G)
+        p_proc.freeze(tp, 0.0)
+        self.assertGreaterEqual(p_proc.prices(tp)[0], l_third)
+
+    def test_idle_frozen_cohorts_unfreeze_after_fresh_and_quiet_without_active_tasks(self):
+        s = sample(160, meter.JobProcSample)._replace(own=140 * G, bound=140 * G)
+        p = Policy(s, 32, 32 << 20, 24 * G)
+
+        t_scr = Task("scr-0", ("screen", "r", "CM115057.1", 27), 120 << 20, 4 * G, 1)
+        t_ord = Task("ord-0", ("full", "r", "CM115058.1", 23), 6_000_000, 1 * G, 2)
+        p.freeze(t_scr, 10.0)
+        p.freeze(t_ord, 10.0)
+        c_scr = p.stats(t_scr)
+        c_ord = p.stats(t_ord)
+        self.assertTrue(c_scr.frozen and c_ord.frozen)
+
+        # 4 completions finish on both cohorts, then BOTH cohorts become completely idle.
+        for k in range(4):
+            c_scr.observe(f"s-{k}", t_scr.base, 18 * G)
+            c_ord.observe(f"o-{k}", t_ord.base, 4 * G)
+
+        # Before need_quiet (120s): idle screen cohort remains frozen.
+        p.tick(s._replace(at=120.0), [], True)
+        self.assertTrue(c_scr.frozen)
+        self.assertTrue(c_ord.frozen)
+
+        # While braked (gradual pressure, no alarm): idle screen cohort must NOT unfreeze past need_quiet.
+        p.tick(s._replace(at=135.0, own=55 * G, bound=55 * G), [], True)
+        self.assertTrue(p.braked)
+        self.assertFalse(p.alarm)
+        self.assertTrue(c_scr.frozen)
+        # Recover brake (2 healthy samples > 45% L -> at=137, 139); self.quiet was updated at 135.
+        p.tick(s._replace(at=137.0, own=140 * G, bound=140 * G), [], True)
+        p.tick(s._replace(at=139.0, own=140 * G, bound=140 * G), [], True)
+        self.assertFalse(p.braked)
+        self.assertTrue(c_scr.frozen)
+
+        # While alarm is latched (even past 120s quiet), idle screen cohort must NOT unfreeze.
+        p.alarm = True
+        p.tick(s._replace(at=255.0, own=140 * G, bound=140 * G), [], True)
+        self.assertTrue(c_scr.frozen)
+        # Clear alarm (30s alarm_quiet at 285) and brake (2 healthy samples at 287, 289);
+        # last pressure tick was at 255 -> 255 + 120 = 375 unfreezes idle screen cohort!
+        p.tick(s._replace(at=285.0, own=140 * G, bound=140 * G), [], True)
+        self.assertFalse(p.alarm)
+        p.tick(s._replace(at=287.0, own=140 * G, bound=140 * G), [], True)
+        p.tick(s._replace(at=289.0, own=140 * G, bound=140 * G), [], True)
+        self.assertFalse(p.braked)
+        self.assertTrue(c_scr.frozen)
+
+        # 120s after quiet (255 + 120 = 375): idle screen cohort unfreezes with active=[]!
+        p.tick(s._replace(at=375.0, own=140 * G, bound=140 * G), [], True)
+        self.assertFalse(c_scr.frozen)
+        self.assertEqual(c_scr.spikes, 0)
+        # Ordinary cohort still needs 32 fresh completions and 240s quiet.
+        self.assertTrue(c_ord.frozen)
+
+        for k in range(4, 32):
+            c_ord.observe(f"o-{k}", t_ord.base, 4 * G)
+        p.tick(s._replace(at=494.0, own=140 * G, bound=140 * G), [], True)
+        self.assertTrue(c_ord.frozen)  # 494 - 255 = 239 < 240
+        p.tick(s._replace(at=495.0, own=140 * G, bound=140 * G), [], True)
+        self.assertFalse(c_ord.frozen)
+        self.assertEqual(c_ord.spikes, 0)
+
+
