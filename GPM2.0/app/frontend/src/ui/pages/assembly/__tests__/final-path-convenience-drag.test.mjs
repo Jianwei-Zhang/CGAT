@@ -144,16 +144,22 @@ test("bindFinalPathGraphDrag removes a segment when dragged outside the Final Pa
       rerender: () => {},
     });
 
-    // 1. Drag seg-1 outside card (above top edge) and release -> deletes seg-1
+    // 1. Lift seg-1 vertically inside card -> spawns pure floating bar while original stays unmoved
     hostListeners.get("pointerdown")({
       button: 0, ctrlKey: false, metaKey: false, clientX: 160, clientY: 480,
       preventDefault() {}, target: { closest: () => seg1 },
     });
+    win.listeners.get("pointermove")({ clientX: 160, clientY: 460 });
+    assert.equal(bodyChildren.length, 1);
+    assert.equal(bodyChildren[0].getAttribute("data-final-path-graph-drag-ghost"), "1");
+    assert.match(bodyChildren[0].className, /is-bar-only/);
+    assert.equal(cardNode.classList.contains("is-drag-delete-outside"), false);
+
+    // Move seg-1 outside card (above top edge) and release -> marks delete and deletes seg-1
     win.listeners.get("pointermove")({ clientX: 160, clientY: 320 });
     assert.equal(cardNode.classList.contains("is-drag-delete-outside"), true);
     assert.equal(seg1.classList.contains("is-drag-delete-source"), true);
-    assert.equal(bodyChildren.length, 1);
-    assert.equal(bodyChildren[0].className, "final-path-drag-delete-ghost");
+    assert.equal(bodyChildren[0].classList.contains("is-drag-delete"), true);
     await win.listeners.get("pointerup")();
     assert.deepEqual(removed, [{ segmentId: "seg-1", targetChrName: "Chr01" }]);
     assert.equal(moved.length, 0);
@@ -501,4 +507,69 @@ test("Table Mode drop mounts an in-place live preview row with projected contig 
   assert.deepEqual(appends, [{ targetChrName: "Chr01", insertIndex: 1 }]);
   assert.equal(listChildren.length, 2);
   assert.equal(tableList.classList.contains("is-final-path-table-drop-active"), false);
+});
+
+test("Main/Local/Final Path drag ghost renders purely as a floating CTG bar without a bulky card caption", () => {
+  const win = createWindowStub();
+  const listeners = new Map();
+  const bodyChildren = [];
+  const doc = {
+    defaultView: win,
+    elementFromPoint: () => null,
+    body: { appendChild: (n) => { n.parentNode = { children: bodyChildren }; bodyChildren.push(n); return n; } },
+    createElement: (tag) => { const el = createElementStub(tag); el.ownerDocument = doc; return el; },
+    createElementNS: (_ns, tag) => { const el = createElementStub(tag); el.ownerDocument = doc; return el; },
+  };
+  const root = {
+    ownerDocument: doc,
+    isConnected: true,
+    dataset: {},
+    closest: () => null,
+    addEventListener: (type, fn) => listeners.set(type, fn),
+    removeEventListener: (type) => listeners.delete(type),
+    setPointerCapture() {},
+    releasePointerCapture() {},
+  };
+  const attrs = { "data-track-contig-id": "9", "data-track-role": "primary", "data-track-ref-orient": "+" };
+  const barRect = {
+    getBBox: () => ({ x: 10, y: 20, width: 120, height: 14 }),
+    getBoundingClientRect: () => ({ width: 120, height: 14 }),
+  };
+  const clonedBar = createElementStub("g");
+  const source = {
+    isConnected: true,
+    getAttribute: (name) => attrs[name] ?? null,
+    cloneNode: () => clonedBar,
+    querySelector: () => barRect,
+    closest: (sel) => (sel.includes("data-track-contig-id") ? source : null),
+  };
+  const state = {
+    activeRoute: "assembly",
+    session: { workspacePath: "/ws", projectId: 1 },
+    assembly: { activeTab: "assembly", selectedChrName: "Chr01", chrCtgs: [] },
+  };
+  bindFinalPathAppendDrag(root, { getState: () => state }, {
+    labels: () => ({ drag: "drag", drop: "drop {path}" }),
+    append: () => {},
+  });
+
+  listeners.get("pointerdown")({
+    target: source, pointerId: 1, button: 0, clientX: 200, clientY: 100,
+    preventDefault() {}, stopImmediatePropagation() {},
+  });
+  win.listeners.get("pointermove")({
+    target: source, pointerId: 1, button: 0, clientX: 200, clientY: 160,
+    preventDefault() {}, stopImmediatePropagation() {},
+  });
+  assert.equal(bodyChildren.length, 1);
+  const ghost = bodyChildren[0];
+  assert.equal(ghost.classList.contains("is-bar-only"), true);
+  assert.equal(ghost.children.length, 1);
+  assert.equal(ghost.children[0].tagName, "SVG");
+  assert.equal(ghost.textContent, "");
+  win.listeners.get("pointerup")({
+    target: source, pointerId: 1, button: 0, clientX: 200, clientY: 160,
+    preventDefault() {}, stopImmediatePropagation() {},
+  });
+  assert.equal(bodyChildren.length, 0);
 });

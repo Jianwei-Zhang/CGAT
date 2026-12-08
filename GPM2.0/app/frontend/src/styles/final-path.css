@@ -485,40 +485,6 @@
   opacity: 0.25;
 }
 
-.final-path-drag-delete-ghost {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  max-width: min(360px, calc(100vw - 16px));
-  padding: 6px 10px;
-  border: 1.5px solid var(--theme-red-line, #dc2626);
-  border-radius: 6px;
-  background: var(--theme-red-surface, #fef2f2);
-  color: var(--theme-red-ink, #991b1b);
-  box-shadow: 0 8px 20px rgba(185, 28, 28, 0.22);
-  font-size: var(--font-small);
-  line-height: 1.35;
-  pointer-events: none;
-}
-
-.final-path-drag-delete-ghost-name {
-  max-width: 180px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-weight: 700;
-}
-
-.final-path-drag-delete-ghost-hint {
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: var(--theme-red-ink, #b91c1c);
-  color: #ffffff;
-  font-size: var(--font-caption);
-  font-weight: 700;
-  white-space: nowrap;
-}
-
 .final-path-card-cell {
   min-width: 0;
 }

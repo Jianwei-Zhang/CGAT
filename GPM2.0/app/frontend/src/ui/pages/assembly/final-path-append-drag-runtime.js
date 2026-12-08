@@ -269,8 +269,12 @@ export function bindFinalPathAppendDrag(host, store, deps) {
     const ghost = gesture.ghost;
     if (ghost.ownerDocument !== targetDoc) targetDoc.body.appendChild(ghost);
     ghost.style.display = "";
-    ghost.style.left = `${Math.max(0, Math.min(point.x + 16, peer.innerWidth - ghost.offsetWidth - 8))}px`;
-    ghost.style.top = `${Math.max(0, Math.min(point.y + 16, peer.innerHeight - ghost.offsetHeight - 8))}px`;
+    const ghostWidth = Number(ghost.offsetWidth || 0);
+    const ghostHeight = Number(ghost.offsetHeight || 0);
+    const leftOffset = gesture.barOnly ? 10 : 16;
+    const topOffset = gesture.barOnly ? -Math.round(ghostHeight / 2) : 16;
+    ghost.style.left = `${Math.max(0, Math.min(point.x + leftOffset, peer.innerWidth - ghostWidth - 8))}px`;
+    ghost.style.top = `${Math.max(0, Math.min(point.y + topOffset, peer.innerHeight - ghostHeight - 8))}px`;
 
     const surfaceChanged = target?.surface !== gesture.target?.surface;
     const laneChanged = target?.lane !== gesture.target?.lane;
@@ -341,7 +345,11 @@ export function bindFinalPathAppendDrag(host, store, deps) {
     }
     ghost.classList.toggle("is-valid", Boolean(gesture.target));
     const labels = runtime.deps.labels(store.getState());
-    (gesture.caption || ghost).textContent = formatDropCaption(labels, gesture.target, Boolean(gesture.owner));
+    const captionText = formatDropCaption(labels, gesture.target, Boolean(gesture.owner));
+    ghost.setAttribute("aria-label", captionText);
+    if (!gesture.barOnly) {
+      ghost.textContent = captionText;
+    }
   }
   function scrollFrame() {
     frame = null;
@@ -373,9 +381,9 @@ export function bindFinalPathAppendDrag(host, store, deps) {
     ghost.className = "final-path-append-ghost"; ghost.setAttribute("role", "status");
     const copy = createFinalPathDragCopy(doc, gesture.originalTarget);
     if (copy) {
+      ghost.classList.add("is-bar-only");
       ghost.appendChild(copy);
-      const caption = doc.createElement("div"); caption.className = "final-path-append-caption";
-      ghost.appendChild(caption); gesture.caption = caption;
+      gesture.barOnly = true;
     }
     doc.body.appendChild(ghost); gesture.ghost = ghost;
     frame = win.requestAnimationFrame(scrollFrame);

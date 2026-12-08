@@ -1200,6 +1200,23 @@
   background: var(--surface-elevated); color: var(--text-primary); border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-md); font-size: var(--font-small); }
 .final-path-append-ghost.is-valid { border-color: var(--accent); }
+.final-path-append-ghost.is-bar-only { padding: 0; border: 0; border-radius: 4px;
+  background: transparent; box-shadow: none; line-height: 0;
+  filter: drop-shadow(0 5px 12px rgba(15, 23, 42, 0.28)); }
+.final-path-append-ghost.is-bar-only.is-valid {
+  filter: drop-shadow(0 0 2px var(--accent)) drop-shadow(0 5px 12px rgba(15, 23, 42, 0.28)); }
+.final-path-append-ghost.is-bar-only.is-drag-delete {
+  filter: drop-shadow(0 0 2.5px var(--theme-red-line, #dc2626)) drop-shadow(0 6px 14px rgba(185, 28, 28, 0.34)); }
+.final-path-append-ghost.is-bar-only.is-drag-delete .track-ctg,
+.final-path-append-ghost.is-bar-only.is-drag-delete .final-path-gap-marker {
+  stroke: var(--theme-red-line, #dc2626); stroke-width: 1.8; }
+.final-path-append-ghost.is-bar-only.is-bar-fallback {
+  padding: 2px 8px; line-height: 1.3; font-size: var(--font-caption); font-weight: 700;
+  border: 1px solid var(--ctg-primary-stroke, #6d85a1); background: var(--ctg-primary-fill, #9db4ce);
+  color: var(--text-primary, #1e293b); }
+.final-path-append-ghost.is-bar-only.is-bar-fallback.is-drag-delete {
+  border-color: var(--theme-red-line, #dc2626); background: var(--theme-red-surface, #fef2f2);
+  color: var(--theme-red-ink, #991b1b); }
 .is-final-path-append-target { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 .contig-drop-lane-preview { position: fixed; z-index: 9999; pointer-events: none;
@@ -1214,7 +1231,7 @@
 .contig-drop-lane-cursor::before { top: -3px; }
 .contig-drop-lane-cursor::after { bottom: -3px; }
 
-.final-path-append-source-copy { display: block; overflow: hidden; opacity: .8; }
+.final-path-append-source-copy { display: block; overflow: hidden; opacity: .92; }
 .final-path-append-caption { margin-top: 5px; }
 .final-path-append-preview { position: fixed; z-index: 9998; overflow: hidden; pointer-events: none;
   box-sizing: border-box; background: var(--surface-panel); border: 2px solid var(--accent);

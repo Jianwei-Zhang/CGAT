@@ -78,22 +78,46 @@ function computePreviewChrRange(entrySegments, targetIndex) {
 // Copy the actual visible source bar, cropping the SVG to the selected fragment.
 // The original node is never detached, transformed or faded.
 export function createFinalPathDragCopy(doc, target) {
-  const fragment = target.closest?.("[data-main-fragment-start], [data-subview-fragment-key]");
-  const bar = target.closest?.("[data-track-contig-id][data-track-role], [data-subview-track-pair-contig-id]");
-  const region = fragment || bar;
-  if (!region?.getBBox || !bar?.cloneNode || !doc.createElementNS) return null;
+  const fragment = target?.closest?.("[data-main-fragment-start], [data-subview-fragment-key]");
+  const bar = target?.closest?.(
+    "[data-track-contig-id][data-track-role], [data-subview-track-pair-contig-id], [data-final-path-segment-id][data-final-path-slot-left]",
+  );
+  if (!bar?.cloneNode || !doc?.createElementNS) return null;
+  const barRectNode = !fragment
+    ? bar.querySelector?.("rect.track-ctg, rect.final-path-gap-marker, rect") || null
+    : null;
+  const region = fragment || barRectNode || bar;
+  if (!region?.getBBox) return null;
   let box;
   try { box = region.getBBox(); } catch { return null; }
   if (!(box.width > 0 && box.height > 0)) return null;
   const svg = doc.createElementNS(SVG, "svg");
   const copy = bar.cloneNode(true);
-  stripIds(copy); copy.removeAttribute("transform");
+  stripIds(copy); copy.removeAttribute?.("transform");
+  copy.classList?.remove?.("is-drag-delete-source");
+  for (const outsideLabel of copy.querySelectorAll?.(".track-ctg-label.is-outside, .final-path-gap-label") || []) {
+    outsideLabel.remove?.();
+  }
+  const sourceSvg = bar.closest?.("svg");
+  const svgClasses = ["final-path-append-source-copy"];
+  if (sourceSvg?.classList?.contains?.("assembly-final-path-svg")) {
+    svgClasses.push("assembly-final-path-svg");
+  } else if (sourceSvg?.classList?.contains?.("subview-track-svg")) {
+    svgClasses.push("subview-track-svg");
+  } else if (sourceSvg?.classList?.contains?.("assembly-track-svg")) {
+    svgClasses.push("assembly-track-svg");
+  }
+  const clientRect = region.getBoundingClientRect?.();
+  const rawWidth = clientRect && clientRect.width > 0 ? clientRect.width : box.width;
+  const rawHeight = clientRect && clientRect.height > 0 ? clientRect.height : box.height;
+  const width = Math.max(48, Math.min(280, Math.round(rawWidth)));
+  const height = Math.max(14, Math.min(28, Math.round(rawHeight)));
+  svg.setAttribute("class", svgClasses.join(" "));
   svg.setAttribute("viewBox", `${box.x} ${box.y} ${box.width} ${box.height}`);
-  svg.setAttribute("width", String(Math.max(100, Math.min(360, box.width))));
-  svg.setAttribute("height", String(Math.max(18, Math.min(42, box.height))));
+  svg.setAttribute("width", String(width));
+  svg.setAttribute("height", String(height));
   svg.setAttribute("preserveAspectRatio", "none");
   svg.setAttribute("aria-hidden", "true");
-  svg.classList.add("final-path-append-source-copy");
   svg.appendChild(copy);
   return svg;
 }
