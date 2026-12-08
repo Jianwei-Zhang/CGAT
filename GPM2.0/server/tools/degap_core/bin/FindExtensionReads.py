@@ -865,6 +865,17 @@ class FindExtensionReads(object):
 			'passed': 0
 		}
 
+		data_type = 'ont' if file_prefix == 'ont' else 'hifi'
+		seed_sequence = self._resolve_seed_sequence(data_type)
+		seed_len = len(seed_sequence.seq)
+		flag = self.roundInput.elongation.base.flag
+		used_reads_set = set(self.usedReads)
+		reads_seen = set()
+		store_rows = getattr(readsDict, "_rows", None)
+		store_check = getattr(readsDict, "_check", None)
+		if callable(store_check):
+			store_check()
+
 		# ===== Core modification: restore 1.0's direct memory access method =====
 		for r in inputAlnFile:
 			total_reads += 1
@@ -877,23 +888,66 @@ class FindExtensionReads(object):
 			# 3. 不需要任何ID转换
 			original_queryID = queryID
 
-			# 使用动态选择的readsDict进行查找
-			try:
-				query = readsDict[original_queryID]
-			except KeyError:
-				if getattr(self, "strict_tools", False):
-					raise
-				filter_stats['keyError'] += 1
-				if total_reads <= 10:  # Only print first 10 errors
-					print(f"[extensionFinder] Warning: Cannot find ID {original_queryID} in {file_prefix} readsDict")
-				continue
+			query = None
+			used_fast = False
+			if isinstance(store_rows, dict):
+				row = store_rows.get(original_queryID)
+				if row is None:
+					if getattr(self, "strict_tools", False):
+						raise KeyError(original_queryID)
+					filter_stats['keyError'] += 1
+					if total_reads <= 10:  # Only print first 10 errors
+						print(f"[extensionFinder] Warning: Cannot find ID {original_queryID} in {file_prefix} readsDict")
+					continue
+				expected_qlen = row[3]
+				ct = r.cigartuples
+				if (
+					expected_qlen > 0
+					and ct
+					and ct[0][0] != 5
+					and ct[-1][0] != 5
+					and r.query_length == expected_qlen
+				):
+					qs = r.query_alignment_start
+					qe = r.query_alignment_end
+					rs = r.reference_start
+					re_pos = r.reference_end
+					if qs < 0:
+						print('wrong query start', qs)
+					if qe > expected_qlen:
+						print('wrong query end', qe, expected_qlen)
+					if flag == 'left':
+						queryDistance = qs
+						refDistance = seed_len - re_pos
+						extensionLength = expected_qlen - qe
+					else:
+						queryDistance = expected_qlen - qe
+						refDistance = rs
+						extensionLength = qs
+					if qs < 0 or expected_qlen < qe or qe < 0 or rs < 0 or re_pos < 0:
+						query = readsDict[original_queryID]
+						queryDistance, refDistance, extensionLength, _ = self.calculateBoundDistance(
+							original_queryID, query, r, data_type, seed_sequence=seed_sequence
+						)
+					else:
+						used_fast = True
 
-			# Calculate boundary distance (maintain 1.0 logic)
-			# 根据file_prefix确定数据类型
-			data_type = 'ont' if file_prefix == 'ont' else 'hifi'
-			queryDistance, refDistance, extensionLength, extensionReadsSeq = self.calculateBoundDistance(
-				original_queryID, query, r, data_type
-			)
+			if not used_fast:
+				# 使用动态选择的readsDict进行查找
+				try:
+					query = readsDict[original_queryID]
+				except KeyError:
+					if getattr(self, "strict_tools", False):
+						raise
+					filter_stats['keyError'] += 1
+					if total_reads <= 10:  # Only print first 10 errors
+						print(f"[extensionFinder] Warning: Cannot find ID {original_queryID} in {file_prefix} readsDict")
+					continue
+
+				# Calculate boundary distance (maintain 1.0 logic)
+				queryDistance, refDistance, extensionLength, _ = self.calculateBoundDistance(
+					original_queryID, query, r, data_type, seed_sequence=seed_sequence
+				)
 
 			# Debug: print first 5 reads' details
 			if total_reads <= 5:
@@ -902,15 +956,18 @@ class FindExtensionReads(object):
 				print(f"[extensionFinder]   extensionLength>={self.readsExtensionLength}? {extensionLength >= self.readsExtensionLength}")
 				print(f"[extensionFinder]   queryDistance<={edge_value}? {queryDistance <= edge_value}")
 				print(f"[extensionFinder]   refDistance<={edge_value}? {refDistance <= edge_value}")
-				print(f"[extensionFinder]   not in usedReads? {original_queryID not in self.usedReads}")
+				print(f"[extensionFinder]   not in usedReads? {original_queryID not in used_reads_set}")
 
 			# Condition judgment (maintain 1.0 logic)
 			if self.readsExtensionLength <= extensionLength:
 				if queryDistance <= edge_value and refDistance <= edge_value:
-					if original_queryID not in self.usedReads:
-						if original_queryID not in readslist:
+					if original_queryID not in used_reads_set:
+						if original_queryID not in reads_seen:
+							if query is None:
+								query = readsDict[original_queryID]
 							l = '>' + original_queryID + "\n" + str(query.seq) + "\n"
 							outputSeqFile.writelines(l)
+							reads_seen.add(original_queryID)
 							readslist.append(original_queryID)
 							filter_stats['passed'] += 1
 						else:
@@ -926,6 +983,9 @@ class FindExtensionReads(object):
 			else:
 				filter_stats['extensionTooShort'] += 1
 		# ===== End of modification =====
+
+		if callable(store_check):
+			store_check()
 
 		outputSeqFile.close()
 		inputAlnFile.close()
@@ -949,24 +1009,36 @@ class FindExtensionReads(object):
 		gc.collect()
 
 		return readslist
-	def calculateBoundDistance(self,queryID,query,r,data_type='hifi'):
+	def _resolve_seed_sequence(self, data_type='hifi'):
+		if data_type == 'ont' and hasattr(self.roundInput, 'ontInputSeq'):
+			ont_seed_file = self.roundInput.ontInputSeq
+			cache = getattr(self, '_ont_seed_cache', None)
+			try:
+				st = os.stat(ont_seed_file)
+				stamp = (ont_seed_file, st.st_size, st.st_mtime_ns)
+			except OSError:
+				stamp = None
+			if stamp is not None and cache is not None and cache[0] == stamp:
+				return cache[1]
+			ont_seed_sequence = None
+			for gseq in SeqIO.parse(ont_seed_file, 'fasta'):
+				ont_seed_sequence = gseq
+				break
+			resolved = ont_seed_sequence if ont_seed_sequence else self.roundInput.inputSeedSequence
+			if stamp is not None:
+				self._ont_seed_cache = (stamp, resolved)
+			return resolved
+		return self.roundInput.inputSeedSequence
+
+	def calculateBoundDistance(self,queryID,query,r,data_type='hifi',seed_sequence=None):
 		if r.is_reverse:
 			queryseq=query.seq.reverse_complement()
 		else:
 			queryseq=query.seq
 
 		# 根据数据类型选择合适的种子序列
-		if data_type == 'ont' and hasattr(self.roundInput, 'ontInputSeq'):
-			# 为ONT reads使用ONT种子序列
-			ont_seed_file = self.roundInput.ontInputSeq
-			ont_seed_sequence = None
-			for gseq in SeqIO.parse(ont_seed_file, 'fasta'):
-				ont_seed_sequence = gseq
-				break
-			seed_sequence = ont_seed_sequence if ont_seed_sequence else self.roundInput.inputSeedSequence
-		else:
-			# 默认使用HiFi种子序列
-			seed_sequence = self.roundInput.inputSeedSequence
+		if seed_sequence is None:
+			seed_sequence = self._resolve_seed_sequence(data_type)
 
 		qs,qe,rs,re=self.findAlnPosition(queryseq,seed_sequence,r)
 		if self.roundInput.elongation.base.flag=='left':
@@ -1095,6 +1167,7 @@ class FindExtensionReads(object):
 		outputBamFile=AlignmentFile(outputAln,"wb", template=samFile)
 
 		readslist=[]
+		reads_seen=set()
 		print (f"{file_prefix} samFilter processing: {inputAln}")
 		# Use provided parameters or fall back to instance variables
 		sMQ = mapping_quality if mapping_quality is not None else self.selectMappingQuality
@@ -1103,14 +1176,27 @@ class FindExtensionReads(object):
 
 		for r in samFile:
 			if r.is_unmapped==False and r.mapping_quality>=sMQ:
-				for i in r.tags:
-					if i[0]=='NM':
-						NM=i[1]
-				AlignmentLength=len(r.query_alignment_sequence)
+				get_tag = getattr(r, "get_tag", None)
+				if callable(get_tag):
+					try:
+						NM = get_tag("NM")
+					except KeyError:
+						pass
+				else:
+					for i in r.tags:
+						if i[0]=='NM':
+							NM=i[1]
+				AlignmentLength = (
+					r.query_alignment_length
+					if getattr(r, "query_length", 0) > 0 and hasattr(r, "query_alignment_length")
+					else len(r.query_alignment_sequence)
+				)
 				if  AlignmentLength>=sAlignmentLength and float(NM)/AlignmentLength<=sNMAlignmentLengthr:
 					outputBamFile.write(r)
-					if r.query_name not in readslist:
-						readslist.append(r.query_name)
+					qname = r.query_name
+					if qname not in reads_seen:
+						reads_seen.add(qname)
+						readslist.append(qname)
 		samFile.close()
 		outputBamFile.close()
 		print(f"{file_prefix} samFilter completed: found {len(readslist)} reads")
@@ -2374,7 +2460,15 @@ class FindExtensionReads(object):
 		print(f"minimap2 using absolute paths: input_seq={input_seq_abs}, reads={reads_to_use}")
 
 		from shlex import quote
-		commandline = f"minimap2 -t {self.roundInput.elongation.base.thread} -U {SEED_MINIMIZER_BOUNDS} --secondary=no -Y -ax {preset} {quote(input_seq_abs)} {quote(reads_to_use)} | samtools view -bS >{quote(alnname)}"
+		threads = self.roundInput.elongation.base.thread
+		try:
+			sam_threads = max(1, min(int(threads), 4))
+		except (TypeError, ValueError):
+			sam_threads = 1
+		commandline = (
+			f"minimap2 -t {threads} -U {SEED_MINIMIZER_BOUNDS} --secondary=no --sam-hit-only -Y -ax {preset} "
+			f"{quote(input_seq_abs)} {quote(reads_to_use)} | samtools view -F 4 -@ {sam_threads} -bS >{quote(alnname)}"
+		)
 
 		if self.strict_tools:
 			output = mapped_bam(commandline, alnname, [input_seq_abs, reads_to_use])

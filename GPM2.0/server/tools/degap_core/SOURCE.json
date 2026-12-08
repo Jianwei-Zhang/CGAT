@@ -25,7 +25,7 @@
     "bin/FamilyTelomere.py": "b0f993439b27a7e28fe293ef1e173c8920007abe0cfdc21a51e4540959e8ce17",
     "bin/FamilyTools.py": "04b87e150b933860eedaec9d20aa5f60d0e228357f38063f20c8f25bc9062b33",
     "bin/FindExtensionContigs.py": "a3dd693abba6b2bf2a35bac9beb6052d9d50cea2e89fa731f0e6483b8ce07dcf",
-    "bin/FindExtensionReads.py": "9ec7f7e1c770ca6064f733c05de2bd966af4ab0ddd74a9db5342611828026478",
+    "bin/FindExtensionReads.py": "86c46c6a2f9dbc62a7d305c271103153422601c546ecdb22e107e8fd74fb5c69",
     "bin/GapFillDefaults.py": "0f0ddde47782b46defbb60073abfc60fed6a6732af80deb32de04adeab7deab8",
     "bin/GapFiller.py": "dea3166b71b627557a3a20ed5284ebeff25eb90bb8b71bba562c26eb55cc2a48",
     "bin/GapFillerClass.py": "24a0dc3b6c9ad966b744ada31f14346ab3d1e2b948544bad89995af21587bbf6",
@@ -58,6 +58,6 @@
     "environment.yml": "8bdc2cf1c077ba273a81912b92f9e8fc03f53d4d93b2b49896db99521350c7a8"
   },
   "repository": "https://github.com/Jianwei-Zhang/DEGAP",
-  "revision": "6a97e472ddcace44b1bd25114ce69fc998e34a68",
+  "revision": "fb2ef5074d54f0942ab0ba0d00b3e7d1f4a82157",
   "schema": "gpm.degap.runtime.v1"
 }
