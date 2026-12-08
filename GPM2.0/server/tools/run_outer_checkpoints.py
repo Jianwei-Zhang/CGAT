@@ -13,9 +13,9 @@ except ModuleNotFoundError:
 import csv
 
 try:
-    from runtime_verification import strict_verify, output_header, stat_identity
+    from runtime_verification import FAST_STAT_MIN_BYTES, strict_verify, output_header, stat_identity
 except ModuleNotFoundError:
-    from .runtime_verification import strict_verify, output_header, stat_identity
+    from .runtime_verification import FAST_STAT_MIN_BYTES, strict_verify, output_header, stat_identity
 import json
 import os
 import shutil
@@ -693,7 +693,10 @@ class OuterCheckpointManager:
                     label = path.relative_to(self.server_dir).as_posix()
                 except ValueError:
                     label = str(path)
-                result.append(dict(path=label, size=st.st_size, mtime_ns=st.st_mtime_ns))
+                if st.st_size < FAST_STAT_MIN_BYTES:
+                    result.append(dict(path=label, size=st.st_size, sha256=sha256_file(path, reuse=not fresh)))
+                else:
+                    result.append(dict(path=label, size=st.st_size, mtime_ns=st.st_mtime_ns))
             return result
         if not validate_paf_geometry:
             unique = sorted({path.resolve() for path in paths}, key=str)
