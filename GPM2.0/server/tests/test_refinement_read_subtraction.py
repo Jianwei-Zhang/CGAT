@@ -1052,46 +1052,49 @@ class P0AndP1OptimizationTests(unittest.TestCase):
             read_sub_mod.resolve_platform_subtraction_modes({"hifi": conv_hifi}, mode="auto", baseline_bp=100_000),
             {"hifi": "auto"},
         )
-        # 2. Mixed with adequate HiFi (20x >= 15x) -> HiFi auto, ONT off
+        # 2. Mixed (any HiFi depth) -> global auto for BOTH HiFi and ONT
         self.assertEqual(
             read_sub_mod.resolve_platform_subtraction_modes(
-                {"hifi": conv_hifi, "ont": conv_ont}, mode="auto", baseline_bp=100_000
-            ),
-            {"hifi": "auto", "ont": "off"},
-        )
-        # 3. Mixed with shallow HiFi (10x < 15x) -> HiFi auto, ONT auto fallback
-        self.assertEqual(
-            read_sub_mod.resolve_platform_subtraction_modes(
-                {"hifi": conv_hifi, "ont": conv_ont}, mode="auto", baseline_bp=200_000
+                {"hifi": conv_hifi, "ont": conv_ont}, mode="auto", baseline_bp=100_000, target_count=1
             ),
             {"hifi": "auto", "ont": "auto"},
         )
-        # 4. ONT-only target gating: 1 target -> off, >=2 targets -> auto
+        # 3. ONT-only -> global auto for any non-empty target set (>=1), off only on 0 targets
         self.assertEqual(
             read_sub_mod.resolve_platform_subtraction_modes({"ont": conv_ont}, mode="auto", target_count=1),
-            {"ont": "off"},
-        )
-        self.assertEqual(
-            read_sub_mod.resolve_platform_subtraction_modes({"ont": conv_ont}, mode="auto", target_count=2),
             {"ont": "auto"},
         )
-        # 5. Internal env overrides take precedence
+        self.assertEqual(
+            read_sub_mod.resolve_platform_subtraction_modes({"ont": conv_ont}, mode="auto", target_count=0),
+            {"ont": "off"},
+        )
+        # 4. Explicit mode="off" disables both platforms
+        self.assertEqual(
+            read_sub_mod.resolve_platform_subtraction_modes(
+                {"hifi": conv_hifi, "ont": conv_ont}, mode="off", baseline_bp=100_000
+            ),
+            {"hifi": "off", "ont": "off"},
+        )
+        # 5. Internal env overrides still take precedence
         with mock.patch.dict(
             os.environ,
             {
-                "CGAT_DEGAP_READ_SUBTRACTION_ONT": "auto",
-                "CGAT_DEGAP_READ_SUBTRACTION_ONT_MIN_TARGETS": "1",
+                "CGAT_DEGAP_READ_SUBTRACTION_ONT": "off",
             },
         ):
             self.assertEqual(
                 read_sub_mod.resolve_platform_subtraction_modes(
                     {"hifi": conv_hifi, "ont": conv_ont}, mode="auto", baseline_bp=100_000
                 ),
-                {"hifi": "auto", "ont": "auto"},
+                {"hifi": "auto", "ont": "off"},
             )
-        with mock.patch.dict(os.environ, {"CGAT_DEGAP_READ_SUBTRACTION_ONT_MIN_TARGETS": "1"}):
+        with mock.patch.dict(os.environ, {"CGAT_DEGAP_READ_SUBTRACTION_ONT_MIN_TARGETS": "2"}):
             self.assertEqual(
                 read_sub_mod.resolve_platform_subtraction_modes({"ont": conv_ont}, mode="auto", target_count=1),
+                {"ont": "off"},
+            )
+            self.assertEqual(
+                read_sub_mod.resolve_platform_subtraction_modes({"ont": conv_ont}, mode="auto", target_count=2),
                 {"ont": "auto"},
             )
 

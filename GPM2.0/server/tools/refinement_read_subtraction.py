@@ -889,11 +889,14 @@ def resolve_platform_subtraction_modes(
 ) -> dict[str, str]:
     """Internal platform-aware ReadSubtraction scheduler.
 
-    - ``hifi``-only: runs ``auto`` by default.
-    - ``mixed`` (HiFi + ONT): runs ``HiFi=auto`` and ``ONT=off`` by default unless
-      ``hifi_depth < 15x`` (shallow HiFi safety fallback) or explicitly overridden internally.
-    - ``ont``-only: runs ``ONT=auto`` when ``target_count`` is unknown or ``>= ont_min_targets``
-      (default 2), skipping single-target runs whose ONT mapping overhead outweighs benefit.
+    Global ``auto`` default:
+    - Both ``hifi`` and ``ont`` (across ``hifi``-only, ``ont``-only, and ``mixed``)
+      run ``auto`` ReadSubtraction by default so DEGAP gap/telomere extension and
+      ``teloclip``/``telocomp`` ``v2`` ``terminal_safe`` caching all reuse one
+      subtracted pool per platform.
+    - Internal env overrides (``CGAT_DEGAP_READ_SUBTRACTION_{HIFI,ONT}``,
+      ``CGAT_DEGAP_READ_SUBTRACTION_ONT_MIN_TARGETS``) remain supported for
+      targeted diagnostics/gating.
     """
     if mode not in READ_SUBTRACTION_MODES:
         raise ToolError(f"unsupported read_subtraction mode: {mode!r}")
@@ -909,7 +912,6 @@ def resolve_platform_subtraction_modes(
     platforms = [k for k in conversions if k in ("hifi", "ont")]
     if not platforms:
         return {}
-    has_hifi = "hifi" in platforms
     resolved: dict[str, str] = {}
     for kind in platforms:
         ov = hifi_ov if kind == "hifi" else ont_ov
@@ -919,16 +921,7 @@ def resolve_platform_subtraction_modes(
             resolved[kind] = mode
         elif kind == "hifi":
             resolved[kind] = "auto"
-        elif has_hifi:
-            # Mixed mode: HiFi handles primary extension; skip ONT full-library subtraction
-            # unless HiFi depth is shallow (< 15x).
-            hifi_bp = _conversion_total_bp(conversions["hifi"])
-            if baseline_bp and baseline_bp > 0 and hifi_bp is not None and (hifi_bp / baseline_bp) < min_hifi_depth:
-                resolved[kind] = "auto"
-            else:
-                resolved[kind] = "off"
         else:
-            # ONT-only mode: gate by target count to avoid full-library overhead on 1-target jobs.
             if target_count is not None and int(target_count) < min_targets:
                 resolved[kind] = "off"
             else:
