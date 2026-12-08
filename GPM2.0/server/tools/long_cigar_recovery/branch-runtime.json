@@ -37,7 +37,7 @@
     "minimap_options.py": "6c270b7116d8c67a0907016a6e7f687f06a162c906d58db96c94698550cbb6e0",
     "minimap_index_context.py": "ee888f3645288042abb2e16bb4cb1743368bbb81b34aa4cae49405e70c52b5c7",
     "seam_witness.py": "09e80e89a6662f185ec8a042e8fbb9ae4e24bc611b56d3be8d3c99a14429b249",
-    "resume_reference.py": "bac8d45038734011fdc067c7dce342941e2af0dfcdff658bb7706bf98a0947b8",
+    "resume_reference.py": "eee6e8442cab3a6229560373c85a0616d045b75c1c6b11ee45eba9d651863bc6",
     "native_chain_state.c": "c21e66248334e7012ecf123e6795db82a220ee2b16bf1a1137f9cdbe831dad82",
     "MINIMAP2_LICENSE.txt": "439f990fe612f03792ab99de0298d6feace539d8162830c5063c56520760f364"
   },
@@ -52,7 +52,7 @@
       "manifest_sha256": "e439368c7ed88fbbdeec92911a8752c574ae2db48a0564ecaa103a27c26738ed"
     }
   },
-  "handoff_base_sha256": "c4f369cf8201ca0b0bb4f010fa05cde723d3afd7b6b31c2227da84461ebfe1a9",
+  "handoff_base_sha256": "b65b6cfa1f168ef36fb8d9dc741f1f7d29d1514eae8228d712931530046b3726",
   "production_ready": false,
   "customer_configuration_required": false,
   "approximate_output_admission": "bounded_native_window_projection_v1",

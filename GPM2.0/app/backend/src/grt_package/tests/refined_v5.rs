@@ -1368,8 +1368,7 @@ fn project_full_and_light_import_both_automatic_versions_without_a_picker() -> R
             import_auto_patch_if_recognized(&root, p, &dir.path().join("tgsgapcloser.zip"))?
                 .unwrap();
         assert_eq!(
-            again["duplicate"],
-            true,
+            again["duplicate"], true,
             "both Full and Light now embed automatic refinement sequence objects"
         );
         assert_eq!(again["applied"], 0);

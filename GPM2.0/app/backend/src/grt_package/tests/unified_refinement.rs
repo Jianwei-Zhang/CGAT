@@ -1468,9 +1468,18 @@ fn attach_v2_project_delivery_payload(
         (format!("objects/{app_fp_sha}"), app_fp_bytes.clone()),
         (format!("objects/{server_fp_sha}"), server_fp_bytes.clone()),
         (format!("objects/{cert_sha}"), cert_bytes.clone()),
-        (format!("objects/{degap_vobj_sha}"), degap_vobj_bytes.clone()),
-        (format!("objects/{degap_rows_sha}"), degap_rows_bytes.clone()),
-        (format!("objects/{degap_fa_sha}"), degap_fa.as_bytes().to_vec()),
+        (
+            format!("objects/{degap_vobj_sha}"),
+            degap_vobj_bytes.clone(),
+        ),
+        (
+            format!("objects/{degap_rows_sha}"),
+            degap_rows_bytes.clone(),
+        ),
+        (
+            format!("objects/{degap_fa_sha}"),
+            degap_fa.as_bytes().to_vec(),
+        ),
         (format!("objects/{tc_vobj_sha}"), tc_vobj_bytes.clone()),
         (format!("objects/{tc_rows_sha}"), tc_rows_bytes.clone()),
         (format!("objects/{tc_fa_sha}"), tc_fa.as_bytes().to_vec()),
@@ -1518,7 +1527,10 @@ fn attach_v2_project_delivery_payload(
     let mut index_bytes = canonical_utf8_json(&index_doc, false)?;
     index_bytes.push(b'\n');
     let index_sha = sha256_bytes(&index_bytes);
-    fs::write(bundle_root.join("project_versions/index.json"), &index_bytes)?;
+    fs::write(
+        bundle_root.join("project_versions/index.json"),
+        &index_bytes,
+    )?;
     let _ = &mut index_doc;
 
     app["workflow"] = json!("gpm_grt_app_project_v2");
@@ -1542,7 +1554,8 @@ fn attach_v2_project_delivery_payload(
 }
 
 #[test]
-fn light_v2_embedded_refinement_sequences_hydrate_on_import_and_keep_fasta_export_gated() -> Result<()> {
+fn light_v2_embedded_refinement_sequences_hydrate_on_import_and_keep_fasta_export_gated()
+-> Result<()> {
     let temp = tempdir()?;
     let bundle = temp.path().join("light_embedded");
     materialize_frozen_app_bundle("frozen_app_no_fasta.json", &bundle)?;
@@ -1587,16 +1600,22 @@ fn light_v2_embedded_refinement_sequences_hydrate_on_import_and_keep_fasta_expor
     let conn = crate::db::open_workspace_db(db)?;
     let degap_recs = load_auto_records_for_project(&conn, project_id, &fx.degap_fa_sha)?;
     assert_eq!(
-        degap_recs.get(&format!("{}__L__degap", fx.chr)).map(String::as_str),
+        degap_recs
+            .get(&format!("{}__L__degap", fx.chr))
+            .map(String::as_str),
         Some(fx.degap_l_seq.as_str())
     );
     assert_eq!(
-        degap_recs.get(&format!("{}__R__degap", fx.chr)).map(String::as_str),
+        degap_recs
+            .get(&format!("{}__R__degap", fx.chr))
+            .map(String::as_str),
         Some(fx.degap_r_seq.as_str())
     );
     let tc_recs = load_auto_records_for_project(&conn, project_id, &fx.tc_fa_sha)?;
     assert_eq!(
-        tc_recs.get(&format!("{}__R__teloclip", fx.chr)).map(String::as_str),
+        tc_recs
+            .get(&format!("{}__R__teloclip", fx.chr))
+            .map(String::as_str),
         Some(fx.teloclip_r_seq.as_str())
     );
 
@@ -1675,7 +1694,8 @@ fn light_v2_embedded_refinement_sequences_hydrate_on_import_and_keep_fasta_expor
 }
 
 #[test]
-fn light_v2_legacy_omitted_sequences_remain_backward_compatible_and_hydrate_via_auto_patch() -> Result<()> {
+fn light_v2_legacy_omitted_sequences_remain_backward_compatible_and_hydrate_via_auto_patch()
+-> Result<()> {
     let temp = tempdir()?;
     let bundle = temp.path().join("light_legacy");
     materialize_frozen_app_bundle("frozen_app_no_fasta.json", &bundle)?;
@@ -1694,13 +1714,8 @@ fn light_v2_legacy_omitted_sequences_remain_backward_compatible_and_hydrate_via_
     let mut legacy_omitted = vec![probe_fx.degap_fa_sha.clone(), probe_fx.tc_fa_sha.clone()];
     legacy_omitted.sort();
 
-    let fx = attach_v2_project_delivery_payload(
-        &bundle,
-        false,
-        Some(legacy_omitted),
-        true,
-        &patch_zip,
-    )?;
+    let fx =
+        attach_v2_project_delivery_payload(&bundle, false, Some(legacy_omitted), true, &patch_zip)?;
 
     let (imp, _) = crate::importer::import_from_extracted_bundle(&bundle)?;
     let db = &imp.project_db_path;
@@ -1753,7 +1768,9 @@ fn light_v2_legacy_omitted_sequences_remain_backward_compatible_and_hydrate_via_
         let conn = crate::db::open_workspace_db(db)?;
         let degap_recs = load_auto_records_for_project(&conn, project_id, &fx.degap_fa_sha)?;
         assert_eq!(
-            degap_recs.get(&format!("{}__R__degap", fx.chr)).map(String::as_str),
+            degap_recs
+                .get(&format!("{}__R__degap", fx.chr))
+                .map(String::as_str),
             Some(fx.degap_r_seq.as_str())
         );
     }
@@ -1761,7 +1778,8 @@ fn light_v2_legacy_omitted_sequences_remain_backward_compatible_and_hydrate_via_
 }
 
 #[test]
-fn project_delivery_omitted_sequences_validation_rejects_partial_duplicate_and_full_omissions() -> Result<()> {
+fn project_delivery_omitted_sequences_validation_rejects_partial_duplicate_and_full_omissions()
+-> Result<()> {
     let temp = tempdir()?;
     let probe = temp.path().join("probe");
     materialize_frozen_app_bundle("frozen_app_no_fasta.json", &probe)?;
@@ -1897,7 +1915,15 @@ fn project_delivery_omitted_sequences_validation_rejects_partial_duplicate_and_f
     // 6. v1 Light partial omission and v1 Full non-empty omission MUST also be rejected.
     for (label, full, omitted) in [
         ("v1_light_partial", false, vec![all_seqs[0].clone()]),
-        ("v1_light_dup", false, vec![all_seqs[0].clone(), all_seqs[1].clone(), all_seqs[1].clone()]),
+        (
+            "v1_light_dup",
+            false,
+            vec![
+                all_seqs[0].clone(),
+                all_seqs[1].clone(),
+                all_seqs[1].clone(),
+            ],
+        ),
         ("v1_full_omitted", true, all_seqs.clone()),
     ] {
         let bundle = temp.path().join(label);

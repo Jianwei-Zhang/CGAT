@@ -16,7 +16,11 @@ from typing import Iterable
 try:
     from runtime_verification import strict_verify
 except ModuleNotFoundError:
-    from ..runtime_verification import strict_verify
+    try:
+        from ..runtime_verification import strict_verify
+    except (ImportError, ModuleNotFoundError):
+        def strict_verify() -> bool:
+            return os.environ.get("CGAT_STRICT_VERIFY") == "1"
 
 WORKFLOW = "gpm_grt_precomputed_v2"
 

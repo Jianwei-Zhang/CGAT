@@ -445,7 +445,8 @@ def handoff(workspace,server_source,run_id,units,manager):
         if statuses.get(unit.unit_id)=="success":
             # A new fast receipt cannot prove historical byte equality. Leave
             # this command alone; the strict runner can execute and seal it.
-            if prepared.path.is_file() and json.loads(prepared.path.read_bytes()).get("verification") == "size_mtime":
+            prepared_path = getattr(prepared, "path", None)
+            if prepared_path is not None and prepared_path.is_file() and json.loads(prepared_path.read_bytes()).get("verification") == "size_mtime":
                 report.setdefault("require_strict_recompute", []).append(unit.unit_id)
                 continue
             migrate = getattr(manager, "migrate_reference_runtime", None)
