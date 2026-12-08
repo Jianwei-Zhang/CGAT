@@ -964,7 +964,7 @@ class TestTelomereAlignmentCache(Case):
         (clip_home / "overlay").mkdir(parents=True, exist_ok=True)
         (clip_home / "source/src/teloclip/__init__.py").write_text("", encoding="utf-8")
         (clip_home / "source/src/teloclip/cli.py").write_text(
-            "import re, subprocess, sys\n"
+            "import re, shutil, subprocess, sys\n"
             "from pathlib import Path\n"
             "CIGAR_RE = re.compile(r'(\\d+)([MIDNSHP=X])')\n"
             "def _rc(s):\n"
@@ -1024,7 +1024,9 @@ class TestTelomereAlignmentCache(Case):
             "                cur_s.append(l.strip())\n"
             "        if cur_h is not None: contigs.append((cur_h, ''.join(cur_s)))\n"
             "        lengths = {h[1:].split()[0]: len(s) for h, s in contigs}\n"
-            "        sam_txt = subprocess.check_output([str(Path(sys.prefix) / 'bin/samtools'), 'view', bam], text=True)\n"
+            "        prefix_sam = Path(sys.prefix) / 'bin/samtools'\n"
+            "        sam_bin = str(prefix_sam) if prefix_sam.is_file() else (shutil.which('samtools') or str(prefix_sam))\n"
+            "        sam_txt = subprocess.check_output([sam_bin, 'view', bam], text=True)\n"
             "        best = {}\n"
             "        overhang_rows = []\n"
             "        for line in sam_txt.splitlines():\n"
