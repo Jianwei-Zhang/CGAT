@@ -3827,6 +3827,33 @@ def polish(seed, group, local, threads, work, rejected=()):
         )
 
 
+def _resolve_read_ids_map(prepared, platform):
+    """Locate read_ids.tsv.gz for a prepared or read-subtracted platform FASTA."""
+    import json
+
+    resolved_parent = (prepared / (platform + "_reads.fa")).resolve().parent
+    current = resolved_parent
+    seen = set()
+    for _ in range(4):
+        mapping = current / "read_ids.tsv.gz"
+        if mapping.is_file():
+            return mapping
+        seen.add(current)
+        receipt_path = current / "read-subtraction.json"
+        if not receipt_path.is_file():
+            break
+        parent_fasta = (
+            json.loads(receipt_path.read_text()).get("parent_fasta") or {}
+        ).get("path")
+        if not parent_fasta:
+            break
+        next_dir = Path(parent_fasta).resolve().parent
+        if next_dir in seen:
+            break
+        current = next_dir
+    return resolved_parent / "read_ids.tsv.gz"
+
+
 def original_molecules(rows, base):
     """Resolve selected normalized IDs only; two captures of a molecule are one vote."""
     import csv
@@ -3846,8 +3873,7 @@ def original_molecules(rows, base):
         prefix = prefixes.get(platform)
         if not prefix or not wanted:
             continue
-        parent = (prepared / (platform + "_reads.fa")).resolve().parent
-        mapping = parent / "read_ids.tsv.gz"
+        mapping = _resolve_read_ids_map(prepared, platform)
         with gzip.open(mapping, "rt") as stream:
             for entry in csv.DictReader(stream, delimiter="\t"):
                 key = entry["converted_id"]

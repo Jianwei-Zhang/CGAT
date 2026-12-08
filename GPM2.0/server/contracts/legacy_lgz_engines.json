@@ -2,7 +2,7 @@
   "current_degap_core": {
     "files_sha256": {
       "tools/degap_core/README.md": "bfabf07965924d999391e795f3eade9d62762c309d15ce91ea04b3b9efef8a23",
-      "tools/degap_core/SOURCE.json": "d726f0b7ec38fad827779ee3c1962807aeb40f34e57853f20edddef3195f0099",
+      "tools/degap_core/SOURCE.json": "8f3b1c6e3917b8821b97987c0f5e5987d2521d4ea6b31513876ea31e889cea6f",
       "tools/degap_core/bin/AutoGapfiller.py": "45b6cab92fdf9fd5d5709defd6d842770f979c1b97ce2ad475954ff3b5e31190",
       "tools/degap_core/bin/AutoGapfillerPart1.py": "234752dcfda926be75e8602d03209219a39349e2c332ceb1f60db1023f72ad5d",
       "tools/degap_core/bin/AutoGapfillerPart2.py": "ff3842ca76adeb6b174f0112b305dbc673905b726ed56eda18957eabf90bee7c",
@@ -13,7 +13,7 @@
       "tools/degap_core/bin/CtgLinkerCheck.py": "d23d03b917a34c8239e233ceffe6edcfb63329df334306b59208acd9397eccfa",
       "tools/degap_core/bin/CtgLinkerVisualizer.py": "b2acee0739bbf830f3384f854824f62f9e3164f3d7ffad2ce3baba4291812477",
       "tools/degap_core/bin/DEGAP.py": "2a151a5b6d0ca8667f97b9d3a8883d9b7c81ca3e1fb5f0b390ad0f294f25cf4d",
-      "tools/degap_core/bin/DirectBridge.py": "d8ffa18d94767785f84ac26f743b689b14c672d0dbff8aaa8a3242a73d5896a1",
+      "tools/degap_core/bin/DirectBridge.py": "89bc72d35bde83c256bcd4dc27abd3ccbad2179917aac20f7b967db613a8dcc8",
       "tools/degap_core/bin/ExtensionConsensus.py": "2cee8c726695a451efdb782f7f93d08333be552dd0848a2b0009ee18605818e9",
       "tools/degap_core/bin/ExtensionFamilies.py": "064520ebe3f95bd1444ad9b461d206df54139ac18fce311504c14dc14e960f09",
       "tools/degap_core/bin/ExternalReads.py": "d259bce96f0c433602daaf3e5e3f639486ba4bb1f87152d05b0e347a23831500",
@@ -25,7 +25,7 @@
       "tools/degap_core/bin/FamilyResult.py": "b0f4eed18261b96603070b030321a80e7ca8d8dcc9bbd23ca159dba4a745cde6",
       "tools/degap_core/bin/FamilyRound.py": "a6ca52ba60ecf78f4fa88e948852aae3501721fbac0398e4a0a7dd021a818e7d",
       "tools/degap_core/bin/FamilyTelomere.py": "b0f993439b27a7e28fe293ef1e173c8920007abe0cfdc21a51e4540959e8ce17",
-      "tools/degap_core/bin/FamilyTools.py": "04b87e150b933860eedaec9d20aa5f60d0e228357f38063f20c8f25bc9062b33",
+      "tools/degap_core/bin/FamilyTools.py": "a5afd7af0f2929e52da8150d7e7ca95140576673f5cf25cfb52341ed488da4b5",
       "tools/degap_core/bin/FindExtensionContigs.py": "a3dd693abba6b2bf2a35bac9beb6052d9d50cea2e89fa731f0e6483b8ce07dcf",
       "tools/degap_core/bin/FindExtensionReads.py": "8539c9ffd6570340401dcc1d2cc43cde535af2bb4713a4dff53563fbb7c3a717",
       "tools/degap_core/bin/GapFillDefaults.py": "0f0ddde47782b46defbb60073abfc60fed6a6732af80deb32de04adeab7deab8",
@@ -59,7 +59,7 @@
       "tools/degap_core/bin/selectRawReads.py": "da128f52a5cedd287bb96abc8ffb9acd046141929c1a31915bcd1c3fce635398",
       "tools/degap_core/environment.yml": "8bdc2cf1c077ba273a81912b92f9e8fc03f53d4d93b2b49896db99521350c7a8"
     },
-    "revision": "9d504656f1e48fe9e8df0018b69b8b885a175231"
+    "revision": "4319f845503b3051ecad111654972aa74b5aa5c0"
   },
   "engines": [
     {

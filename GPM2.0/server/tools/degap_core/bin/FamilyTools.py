@@ -1,4 +1,5 @@
 """Checked legacy-tool execution for the extension-family adapters only."""
+import errno
 import os
 import gzip
 import hashlib
@@ -638,9 +639,15 @@ def _collect_waves(queue):
                 pointer = queue/'open'
                 if pointer.exists() and pointer.read_text() == wave.name:
                     pointer.unlink()
-                shutil.rmtree(wave)
-        except TimeoutError:
+            # Release our own *.pin FDs before rmtree so NFS/shared filesystems
+            # do not silly-rename open lock files and fail rmdir with ENOTEMPTY.
+            shutil.rmtree(wave)
+        except (TimeoutError, FileNotFoundError):
             continue
+        except OSError as err:
+            if err.errno in (errno.ENOTEMPTY, errno.EBUSY, errno.ENOENT):
+                continue
+            raise
 
 
 def _pid_epoch(pid):
