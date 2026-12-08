@@ -704,6 +704,7 @@ export function createSubviewCompositionController({
       projectCurrentSubviewToComposition(latest, host),
       selectedCandidates,
       lane,
+      Number.isFinite(Number(options?.dropXbp)) ? { dropXbp: Number(options.dropXbp) } : {},
     );
     if (!result.addedCount && !result.movedCount) return false;
     if (explicitTarget && !options.targetWindowId) store.setState({ assembly: latest.assembly });

@@ -24,6 +24,7 @@ import {
   resolveFinalPathTotalLengthBp,
 } from "./final-path-state.js";
 import { buildFinalPathLogModel, canUseFinalPathLog } from "./final-path-log-state.js";
+import { formatFinalPathHistoryActionLabel } from "./final-path-history-state.js";
 
 function normalizeViewMode(viewMode, hasLog = false) {
   const normalized = normalizeFinalPathViewMode(viewMode);
@@ -493,12 +494,58 @@ function renderTrackNumberInput({
   `;
 }
 
+function renderFinalPathHistoryControls({ escapeAttr, history = null, i18n = {}, targetChrNames = [] }) {
+  const historyLabels = i18n?.finalPathHistory || {};
+  const canUndo = history?.canUndo === true;
+  const canRedo = history?.canRedo === true;
+  const canReset = history?.canReset === true;
+  const controlsAria = historyLabels.controlsAria || "Final Path operation history";
+  const undoLabel = canUndo
+    ? formatFinalPathHistoryActionLabel(
+      historyLabels.undoAction || "Roll back previous operation: {action}",
+      history?.undoOperation,
+      i18n,
+    )
+    : (historyLabels.undoUnavailable || "No Final Path operation to roll back");
+  const redoLabel = canRedo
+    ? formatFinalPathHistoryActionLabel(
+      historyLabels.redoAction || "Undo the latest rollback: restore the state after {action}",
+      history?.redoOperation,
+      i18n,
+    )
+    : (historyLabels.redoUnavailable || "No rollback to undo");
+  const resetLabel = canReset
+    ? (historyLabels.resetAction || "Reset the current Final Path to its initial state")
+    : (historyLabels.resetUnavailable || "Current Final Path is already at its initial state");
+  const normalizedTargetChrNames = (Array.isArray(targetChrNames) ? targetChrNames : [])
+    .map((name) => normalizeString(name))
+    .filter(Boolean);
+  const targetChrNamesAttr = normalizedTargetChrNames.length
+    ? ` data-final-path-history-chr-names="${escapeAttr(normalizedTargetChrNames.join(","))}"`
+    : "";
+  return `
+    <div class="final-path-history-controls" data-final-path-history-controls="true"${targetChrNamesAttr} role="group" aria-label="${escapeAttr(controlsAria)}">
+      <button type="button" class="final-path-history-button" data-final-path-history-action="undo" aria-label="${escapeAttr(undoLabel)}" data-app-tooltip="${escapeAttr(undoLabel)}" ${canUndo ? "" : "disabled"}>
+        <svg viewBox="0 0 20 20" fill="none" aria-hidden="true" focusable="false"><path d="M7.7 5.2 3 10l4.7 4.8"></path><path d="M3.4 10h7.6a5.6 5.6 0 0 1 5.6 5.6"></path></svg>
+      </button>
+      <button type="button" class="final-path-history-button" data-final-path-history-action="redo" aria-label="${escapeAttr(redoLabel)}" data-app-tooltip="${escapeAttr(redoLabel)}" ${canRedo ? "" : "disabled"}>
+        <svg viewBox="0 0 20 20" fill="none" aria-hidden="true" focusable="false"><path d="m12.3 5.2 4.7 4.8-4.7 4.8"></path><path d="M16.6 10H9a5.6 5.6 0 0 0-5.6 5.6"></path></svg>
+      </button>
+      <span class="final-path-history-separator" aria-hidden="true"></span>
+      <button type="button" class="final-path-history-button is-reset" data-final-path-history-action="reset" aria-label="${escapeAttr(resetLabel)}" data-app-tooltip="${escapeAttr(resetLabel)}" ${canReset ? "" : "disabled"}>
+        <svg viewBox="0 0 20 20" fill="none" aria-hidden="true" focusable="false"><path d="M3.5 10a6.5 6.5 0 1 0 1.9-4.6L3.5 7.3"></path><path d="M3.5 3.5v3.8h3.8"></path></svg>
+      </button>
+    </div>
+  `;
+}
+
 function renderFinalPathHeadControls({
   escapeAttr,
   escapeHtml,
   ariaLabel,
   labels,
   trackControls,
+  historyControls = "",
   exportMenu = "",
   restoreAction = "",
   extraComboFieldAttr = "",
@@ -510,6 +557,7 @@ function renderFinalPathHeadControls({
       <div class="assembly-track-inline-controls final-path-track-inline-controls" role="group" aria-label="${escapeAttr(ariaLabel)}">
         ${renderViewTickControl(trackControls, { trackControls: { minTickUnitKb: labels.minTickUnitLabel } }, "finalPathTrackView", true)}
       </div>
+      ${historyControls}
       ${restoreAction}
       ${exportMenu}
     </div>
@@ -1689,6 +1737,7 @@ export function renderFinalPathCard(
     phasedFinalPathOptions = [],
     finalPathEntries = [],
     grtBaselineRestore = null,
+    finalPathHistory = null,
     controlledTooltips = false,
   },
   deps = {},
@@ -1800,6 +1849,12 @@ export function renderFinalPathCard(
         ${restoreGrtBaselineDisabled ? "disabled" : ""}
       >${escapeHtml(labels.finalPathRestoreGrtBaseline || "↺ Precomputed path")}</button>`
     : "";
+  const historyControls = renderFinalPathHistoryControls({
+    escapeAttr,
+    history: finalPathHistory,
+    i18n,
+    targetChrNames: displayEntries.length ? displayEntries.map((entry) => entry.chrName) : [singleEntry.chrName],
+  });
   const headControls = normalizedViewMode === "graph"
     ? renderFinalPathHeadControls({
       escapeAttr,
@@ -1807,10 +1862,11 @@ export function renderFinalPathCard(
       ariaLabel: `${title} controls`,
       labels: trackControlLabels,
       trackControls,
+      historyControls,
       restoreAction,
       exportMenu,
     })
-    : `<div class="final-path-card-head-controls is-table-mode">${restoreAction}${exportMenu}</div>`;
+    : `<div class="final-path-card-head-controls is-table-mode">${historyControls}${restoreAction}${exportMenu}</div>`;
 
   const renderSingleBody = (entry, { allMode = false } = {}) => {
     const entryLogModel = entry.finalPathLogModel || buildFinalPathLogModel({

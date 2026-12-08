@@ -103,8 +103,13 @@ export function createSubviewFragmentController(deps) {
   const flipLocalFragment = (host, store, context) => edit(host, store, wholeMemberContext(context), "flip-contig", (composition, member) => ({
     changed: true, composition: { ...composition, members: composition.members.map((entry) => entry === member ? { ...entry, flipped: !entry.flipped } : entry) },
   }));
-  const moveLocalFragmentToOtherLane = (host, store, context) => edit(host, store, wholeMemberContext(context), "move-members",
-    (composition, member) => moveSubviewCompositionMembers(composition, [member.entityKey], member.lane === "top" ? "bottom" : "top"));
+  const moveLocalFragmentToOtherLane = (host, store, context, options = {}) => edit(host, store, wholeMemberContext(context), "move-members",
+    (composition, member) => moveSubviewCompositionMembers(
+      composition,
+      [member.entityKey],
+      member.lane === "top" ? "bottom" : "top",
+      Number.isFinite(Number(options?.dropXbp)) ? { dropXbp: Number(options.dropXbp) } : {},
+    ));
   const mergeLocalFragment = (host, store, context, side) => edit(host, store, context, "merge-fragments",
     (composition, member) => mergeLocalMember(composition, member.entityKey, side));
   async function openSelectedContigSplit(host, store, context, { synchronize, side, mode, expectedKey, expectedCut }) {

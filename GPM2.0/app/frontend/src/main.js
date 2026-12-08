@@ -223,6 +223,7 @@ const store = createStore({
     subviewTrackDragOffsets: [],
     subviewAnchorStateByKey: {},
     subviewHistoryByKey: {},
+    finalPathHistoryByChr: {},
     mainViewHistory: {
       projectId: 0,
       referenceChrId: 0,

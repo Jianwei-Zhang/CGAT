@@ -111,6 +111,7 @@ export function buildEmptyAssemblyViewState(stateOrLocale) {
     subviewTrackDragOffsets: [],
     subviewAnchorStateByKey: {},
     subviewHistoryByKey: {},
+    finalPathHistoryByChr: {},
     trackScrollState: {
       viewportKey: "",
       scrollLeft: 0,

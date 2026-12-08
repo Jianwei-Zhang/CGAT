@@ -6,6 +6,7 @@ import { hasDeferredReferenceHits } from "../../../services/workflow/reference-e
 import { hydrateAssemblyCtgDetail, restoreAssemblyLocalEvidence } from "./assembly-ready-stages.js";
 import { beginAssemblyViewRequest, currentAssemblyViewRequest } from "./assembly-view-request.js";
 import { reconcileLocalSubviewWithMain } from "./subview-fragment-reconcile.js";
+import { loadPersistedFinalPathHistory } from "./final-path-history-state.js";
 function normalizeFinalPathViewMode(value) {
   return normalizeFinalPathViewModeState(value);
 }
@@ -719,6 +720,10 @@ export async function loadAssemblyView(host, store, options, deps) {
         subviewTrackDragOffsets: filteredSubviewTrackDragOffsets,
         subviewAnchorStateByKey: persistedSubviewAnchorStateByKey,
         subviewHistoryByKey: persistedSubviewHistoryByKey,
+        finalPathHistoryByChr: loadPersistedFinalPathHistory(
+          state.session?.workspacePath,
+          state.session?.projectId,
+        ),
         subviewCompositionCandidates: [],
         subviewCompositionCandidatesLoaded: false,
         trackScrollState: persistedTrackScrollState,

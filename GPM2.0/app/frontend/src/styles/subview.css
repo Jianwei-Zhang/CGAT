@@ -1205,6 +1205,14 @@
 .contig-drop-lane-preview { position: fixed; z-index: 9999; pointer-events: none;
   border: 2px dashed var(--accent); background: color-mix(in srgb, var(--accent) 9%, transparent);
   border-radius: 3px; box-sizing: border-box; }
+.contig-drop-lane-cursor { position: absolute; top: 3px; bottom: 3px; width: 2px; margin-left: -1px;
+  background: var(--accent); border-radius: 999px; pointer-events: none;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent); }
+.contig-drop-lane-cursor::before,
+.contig-drop-lane-cursor::after { content: ""; position: absolute; left: 50%; width: 8px; height: 8px;
+  margin-left: -4px; border-radius: 999px; background: var(--accent); }
+.contig-drop-lane-cursor::before { top: -3px; }
+.contig-drop-lane-cursor::after { bottom: -3px; }
 
 .final-path-append-source-copy { display: block; overflow: hidden; opacity: .8; }
 .final-path-append-caption { margin-top: 5px; }

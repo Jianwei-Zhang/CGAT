@@ -203,14 +203,53 @@ export function applySubviewComposition(subview, composition, patch = {}) {
   };
 }
 
+function resolveMemberVisualSpan(member) {
+  const left = member.xBp + (member.displayOffsetBp || 0);
+  const width = member.lengthBp * (member.displayScale || 1);
+  return { left, right: left + width, mid: left + width / 2 };
+}
+
 function resolveLaneRight(members, lane, gapBp) {
   const laneMembers = members.filter((member) => member.lane === lane);
   if (!laneMembers.length) return 0;
-  return Math.max(...laneMembers.map((member) => member.xBp + (member.displayOffsetBp || 0)
-    + member.lengthBp * (member.displayScale || 1))) + gapBp;
+  return Math.max(...laneMembers.map((member) => resolveMemberVisualSpan(member).right)) + gapBp;
 }
 
-export function addSubviewCompositionMembers(composition, candidates, lane) {
+function placeLaneMemberAtDropXbp(members, targetLane, memberLengthBp, dropXbp, gapBp, excludeEntityKey = "") {
+  const laneItems = members
+    .map((member, index) => ({ member, index, ...resolveMemberVisualSpan(member) }))
+    .filter((entry) => entry.member.lane === targetLane && entry.member.entityKey !== excludeEntityKey)
+    .sort((a, b) => a.left - b.left || a.member.order - b.member.order);
+  const proposedLeft = Math.round(dropXbp - memberLengthBp / 2);
+  const proposedRight = proposedLeft + memberLengthBp;
+  if (!laneItems.length) {
+    return { xBp: proposedLeft, shiftedIndices: [] };
+  }
+  const hasOverlap = laneItems.some((item) => proposedLeft < item.right && proposedRight > item.left);
+  if (!hasOverlap) {
+    return { xBp: proposedLeft, shiftedIndices: [] };
+  }
+  let insertSlot = laneItems.findIndex((item) => dropXbp < item.mid);
+  if (insertSlot < 0) {
+    insertSlot = laneItems.length;
+  }
+  if (insertSlot === laneItems.length) {
+    const last = laneItems[laneItems.length - 1];
+    return { xBp: Math.round(last.right + gapBp), shiftedIndices: [] };
+  }
+  const nextItem = laneItems[insertSlot];
+  const placedXbp = insertSlot === 0
+    ? Math.round(nextItem.left)
+    : Math.round(laneItems[insertSlot - 1].right + gapBp);
+  const requiredNextLeft = placedXbp + memberLengthBp + gapBp;
+  const shiftBp = requiredNextLeft > nextItem.left ? Math.round(requiredNextLeft - nextItem.left) : 0;
+  const shiftedIndices = shiftBp > 0
+    ? laneItems.slice(insertSlot).map((item) => ({ index: item.index, shiftBp }))
+    : [];
+  return { xBp: placedXbp, shiftedIndices };
+}
+
+export function addSubviewCompositionMembers(composition, candidates, lane, options = {}) {
   const normalized = normalizeSubviewComposition(composition);
   const targetLane = normalizeSubviewCompositionLane(lane);
   const members = normalized.members.map((member) => ({ ...member }));
@@ -218,6 +257,8 @@ export function addSubviewCompositionMembers(composition, candidates, lane) {
   members.forEach((member, index) => {
     if (!member.localFragment) memberIndexByKey.set(buildSubviewCompositionEntityKey(member), index);
   });
+  const hasDropXbp = Number.isFinite(Number(options?.dropXbp));
+  let dropCursorXbp = hasDropXbp ? Number(options.dropXbp) : null;
   let nextX = resolveLaneRight(members, targetLane, normalized.layoutGapBp);
   let nextOrder = members.reduce((maximum, member) => Math.max(maximum, member.order), -1) + 1;
   let addedCount = 0;
@@ -231,7 +272,24 @@ export function addSubviewCompositionMembers(composition, candidates, lane) {
         existingKeys.push(existing.entityKey);
         return;
       }
-      members[existingIndex] = { ...existing, lane: targetLane, order: nextOrder };
+      if (hasDropXbp) {
+        const placement = placeLaneMemberAtDropXbp(
+          members,
+          targetLane,
+          existing.lengthBp,
+          dropCursorXbp,
+          normalized.layoutGapBp,
+          existing.entityKey,
+        );
+        placement.shiftedIndices.forEach(({ index, shiftBp }) => {
+          members[index] = { ...members[index], xBp: members[index].xBp + shiftBp };
+        });
+        const { displayOffsetBp: _off, displayScale: _scale, ...cleanExisting } = existing;
+        members[existingIndex] = { ...cleanExisting, lane: targetLane, xBp: placement.xBp, order: nextOrder };
+        dropCursorXbp = placement.xBp + existing.lengthBp + normalized.layoutGapBp;
+      } else {
+        members[existingIndex] = { ...existing, lane: targetLane, order: nextOrder };
+      }
       nextOrder += 1;
       movedCount += 1;
       return;
@@ -246,16 +304,32 @@ export function addSubviewCompositionMembers(composition, candidates, lane) {
       while (members.some((member) => member.entityKey === `${candidate.entityKey}:instance:${instance}`)) instance += 1;
       entityKey = `${candidate.entityKey}:instance:${instance}`;
     }
+    let placedXbp = nextX;
+    if (hasDropXbp) {
+      const placement = placeLaneMemberAtDropXbp(
+        members,
+        targetLane,
+        candidate.lengthBp,
+        dropCursorXbp,
+        normalized.layoutGapBp,
+      );
+      placement.shiftedIndices.forEach(({ index, shiftBp }) => {
+        members[index] = { ...members[index], xBp: members[index].xBp + shiftBp };
+      });
+      placedXbp = placement.xBp;
+      dropCursorXbp = placedXbp + candidate.lengthBp + normalized.layoutGapBp;
+    } else {
+      nextX += candidate.lengthBp + normalized.layoutGapBp;
+    }
     const member = {
       ...candidate,
       entityKey,
       lane: targetLane,
-      xBp: nextX,
+      xBp: placedXbp,
       order: nextOrder,
     };
     members.push(member);
     memberIndexByKey.set(candidate.entityKey, members.length - 1);
-    nextX += member.lengthBp + normalized.layoutGapBp;
     nextOrder += 1;
     addedCount += 1;
   });
@@ -280,20 +354,40 @@ export function removeSubviewCompositionMembers(composition, entityKeys) {
   };
 }
 
-export function moveSubviewCompositionMembers(composition, entityKeys, lane) {
+export function moveSubviewCompositionMembers(composition, entityKeys, lane, options = {}) {
   const normalized = normalizeSubviewComposition(composition);
   const targetLane = normalizeSubviewCompositionLane(lane);
   const moveKeys = new Set((Array.isArray(entityKeys) ? entityKeys : [entityKeys])
     .map((key) => String(key || "").trim()).filter(Boolean));
+  const hasDropXbp = Number.isFinite(Number(options?.dropXbp));
+  let dropCursorXbp = hasDropXbp ? Number(options.dropXbp) : null;
   let nextOrder = normalized.members.reduce((maximum, member) => Math.max(maximum, member.order), -1) + 1;
   let movedCount = 0;
-  const members = normalized.members.map((member) => {
-    if (!moveKeys.has(member.entityKey) || member.lane === targetLane) return member;
+  const members = normalized.members.map((member) => ({ ...member }));
+  for (let i = 0; i < members.length; i += 1) {
+    const member = members[i];
+    if (!moveKeys.has(member.entityKey) || member.lane === targetLane) continue;
     movedCount += 1;
-    const moved = { ...member, lane: targetLane, order: nextOrder };
+    if (hasDropXbp) {
+      const placement = placeLaneMemberAtDropXbp(
+        members,
+        targetLane,
+        member.lengthBp,
+        dropCursorXbp,
+        normalized.layoutGapBp,
+        member.entityKey,
+      );
+      placement.shiftedIndices.forEach(({ index, shiftBp }) => {
+        members[index] = { ...members[index], xBp: members[index].xBp + shiftBp };
+      });
+      const { displayOffsetBp: _off, displayScale: _scale, ...cleanMember } = member;
+      members[i] = { ...cleanMember, lane: targetLane, xBp: placement.xBp, order: nextOrder };
+      dropCursorXbp = placement.xBp + member.lengthBp + normalized.layoutGapBp;
+    } else {
+      members[i] = { ...member, lane: targetLane, order: nextOrder };
+    }
     nextOrder += 1;
-    return moved;
-  });
+  }
   return {
     composition: { ...normalized, members },
     changed: movedCount > 0,

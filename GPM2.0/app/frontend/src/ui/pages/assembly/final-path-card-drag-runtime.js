@@ -1,3 +1,6 @@
+import { getAssemblyI18n } from "./i18n.js";
+import { isPointerOutsideFinalPathCard } from "./final-path-graph-drag-runtime.js";
+
 const FINAL_PATH_CARD_DRAG_BOUND = Symbol("finalPathCardDragBound");
 const DRAG_START_DISTANCE_PX = 4;
 
@@ -19,9 +22,41 @@ function assertFinalPathCardDragDeps(deps) {
 function clearRowMarkers(rows) {
   rows.forEach((rowNode) => {
     rowNode.classList?.remove("is-dragging");
+    rowNode.classList?.remove("is-drag-delete-pending");
     rowNode.classList?.remove("is-drop-before");
     rowNode.classList?.remove("is-drop-after");
   });
+}
+
+function setGhostDeleteBadge(ghostNode, doc, visible, hintText) {
+  if (!ghostNode) {
+    return;
+  }
+  ghostNode.classList?.toggle?.("is-drag-delete", visible);
+  if (typeof ghostNode.classList?.toggle !== "function") {
+    if (visible) {
+      ghostNode.classList?.add?.("is-drag-delete");
+    } else {
+      ghostNode.classList?.remove?.("is-drag-delete");
+    }
+  }
+  const existingBadge = ghostNode.querySelector?.("[data-final-path-drag-delete-badge]") || null;
+  if (!visible) {
+    existingBadge?.remove?.();
+    return;
+  }
+  if (existingBadge) {
+    existingBadge.textContent = hintText;
+    return;
+  }
+  if (typeof doc?.createElement !== "function" || typeof ghostNode.appendChild !== "function") {
+    return;
+  }
+  const badge = doc.createElement("div");
+  badge.className = "final-path-drag-delete-badge";
+  badge.setAttribute?.("data-final-path-drag-delete-badge", "true");
+  badge.textContent = hintText;
+  ghostNode.appendChild(badge);
 }
 
 function updateGhostPosition(ghostNode, pointerOffset, clientX, clientY) {
@@ -231,9 +266,14 @@ export function bindFinalPathCardDrag(host, store, deps) {
     if (!sourceSegmentId || !sourceRowNode || !sourceCardNode || !listNode) {
       return;
     }
+    const cardContainerNode = listNode.closest?.(".final-path-card")
+      || sourceRowNode.closest?.(".final-path-card")
+      || null;
+    const canDragOutDelete = typeof deps.removeFinalPathRow === "function";
 
     event.preventDefault();
     const windowObject = getWindowObject();
+    const doc = sourceRowNode.ownerDocument || getDocumentObject();
     const startClientX = Number(event.clientX || 0);
     const startClientY = Number(event.clientY || 0);
     const rows = Array.from(listNode.querySelectorAll?.("[data-final-path-row-id]") || []);
@@ -244,18 +284,46 @@ export function bindFinalPathCardDrag(host, store, deps) {
     };
     let ghostNode = null;
     let dragging = false;
+    let outsideCard = false;
     let targetSegmentId = "";
     let placement = "before";
 
+    const detachListeners = () => {
+      windowObject?.removeEventListener?.("pointermove", onPointerMove, true);
+      windowObject?.removeEventListener?.("pointerup", onPointerUp, true);
+      windowObject?.removeEventListener?.("pointercancel", onCancel, true);
+      windowObject?.removeEventListener?.("keydown", onKeyDown, true);
+    };
+
     const cleanup = () => {
       clearRowMarkers(rows);
+      cardContainerNode?.classList?.remove("is-drag-delete-outside");
+      setGhostDeleteBadge(ghostNode, doc, false, "");
       ghostNode?.remove?.();
       ghostNode = null;
     };
 
+    const onCancel = () => {
+      detachListeners();
+      dragging = false;
+      outsideCard = false;
+      targetSegmentId = "";
+      cleanup();
+    };
+
+    const onKeyDown = (keyEvent) => {
+      if (keyEvent?.key === "Escape") {
+        keyEvent.preventDefault?.();
+        keyEvent.stopImmediatePropagation?.();
+        onCancel();
+      }
+    };
+
     const onPointerMove = (moveEvent) => {
-      const deltaX = Number(moveEvent.clientX || 0) - startClientX;
-      const deltaY = Number(moveEvent.clientY || 0) - startClientY;
+      const currentClientX = Number(moveEvent.clientX || 0);
+      const currentClientY = Number(moveEvent.clientY || 0);
+      const deltaX = currentClientX - startClientX;
+      const deltaY = currentClientY - startClientY;
       if (!dragging && Math.hypot(deltaX, deltaY) < DRAG_START_DISTANCE_PX) {
         return;
       }
@@ -266,13 +334,28 @@ export function bindFinalPathCardDrag(host, store, deps) {
         if (sourceRect) {
           ghostNode = createDragGhost(sourceCardNode, sourceRect);
           if (ghostNode) {
-            getDocumentObject()?.body?.appendChild?.(ghostNode);
+            doc?.body?.appendChild?.(ghostNode);
           }
         }
       }
-      const currentClientX = Number(moveEvent.clientX || 0);
-      const currentClientY = Number(moveEvent.clientY || 0);
       updateGhostPosition(ghostNode, pointerOffset, currentClientX, currentClientY);
+      const nextOutside = canDragOutDelete
+        && isPointerOutsideFinalPathCard(cardContainerNode?.getBoundingClientRect?.(), currentClientX, currentClientY);
+      outsideCard = nextOutside;
+      if (outsideCard) {
+        clearRowMarkers(rows);
+        sourceRowNode.classList?.add("is-dragging");
+        sourceRowNode.classList?.add("is-drag-delete-pending");
+        cardContainerNode?.classList?.add("is-drag-delete-outside");
+        targetSegmentId = "";
+        placement = "before";
+        const hintText = getAssemblyI18n(store.getState())?.finalPathDrag?.dragOutRemove
+          || "Release to remove from Final Path";
+        setGhostDeleteBadge(ghostNode, doc, true, hintText);
+        return;
+      }
+      cardContainerNode?.classList?.remove("is-drag-delete-outside");
+      setGhostDeleteBadge(ghostNode, doc, false, "");
       const draggedTop = currentClientY - pointerOffset.y;
       const draggedBottom = draggedTop + Number(sourceRect?.height || 0);
       const target = resolveNearestDropTarget(rows, sourceRowNode, draggedTop, draggedBottom);
@@ -289,9 +372,15 @@ export function bindFinalPathCardDrag(host, store, deps) {
     };
 
     const onPointerUp = () => {
-      windowObject?.removeEventListener?.("pointermove", onPointerMove, true);
-      windowObject?.removeEventListener?.("pointerup", onPointerUp, true);
+      detachListeners();
       try {
+        if (dragging && outsideCard && canDragOutDelete) {
+          void deps.removeFinalPathRow(host, store, {
+            segmentId: sourceSegmentId,
+            ...(targetChrName ? { targetChrName } : {}),
+          });
+          return;
+        }
         if (!dragging || !targetSegmentId || targetSegmentId === sourceSegmentId) {
           return;
         }
@@ -308,6 +397,8 @@ export function bindFinalPathCardDrag(host, store, deps) {
 
     windowObject?.addEventListener?.("pointermove", onPointerMove, true);
     windowObject?.addEventListener?.("pointerup", onPointerUp, true);
+    windowObject?.addEventListener?.("pointercancel", onCancel, true);
+    windowObject?.addEventListener?.("keydown", onKeyDown, true);
   });
 
   host[FINAL_PATH_CARD_DRAG_BOUND] = true;

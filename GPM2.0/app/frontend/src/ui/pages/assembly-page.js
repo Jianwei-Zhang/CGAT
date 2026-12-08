@@ -219,6 +219,7 @@ import {
   moveFinalPathRow as moveFinalPathRowImpl,
   removeFinalPathRow as removeFinalPathRowImpl,
   restoreFinalPathFromGrtBaseline as restoreFinalPathFromGrtBaselineImpl,
+  runFinalPathHistoryAction as runFinalPathHistoryActionImpl,
   updateFinalPathRow as updateFinalPathRowImpl,
 } from "./assembly/final-path-runtime.js";
 import {
@@ -898,16 +899,25 @@ export function bindAssemblyPage(host, store, options = {}) {
       const rootStore = sourceStore.localViewRootStore || sourceStore;
       if (rootStore.getState().assembly?.subviewWorkspace?.generation !== workspaceGeneration
         || !target.window.isConnected || target.window.hidden || target.window.inert) return false;
+      const dropPlacement = Number.isFinite(Number(target?.dropXbp))
+        ? { dropXbp: Number(target.dropXbp) }
+        : {};
       if (sourceWindowId) {
         if (sourceWindowId !== target.id || localContext?.slot === target.lane) return false;
-        return subviewFragmentController.moveLocalFragmentToOtherLane(target.window, sourceStore, localContext);
+        return subviewFragmentController.moveLocalFragmentToOtherLane(
+          target.window,
+          sourceStore,
+          localContext,
+          dropPlacement,
+        );
       }
       return addContextCtgToComposition(target.window, rootStore, context, target.lane, {
         targetWindowId: target.id, workspaceGeneration, targetHost: target.window, draggedOnly: true,
+        ...dropPlacement,
       });
     },
-    preview: (doc, state, context, target) => createFinalPathAppendPreview(doc, state, context, target,
-      projected => renderAssemblyFinalPathCardImpl(projected, renderTracksDeps)),
+    preview: (doc, state, context, target, labels) => createFinalPathAppendPreview(doc, state, context, target,
+      projected => renderAssemblyFinalPathCardImpl(projected, renderTracksDeps), labels),
     onError: (host, store, error) => setAssemblyActionFeedback(host, store, {
       actionError: mapAssemblyError({ error, stateOrLocale: store.getState() }).userMessage,
     }),
@@ -1132,6 +1142,7 @@ function createAssemblyPageBindingDeps(options = {}) {
     handleSubviewSwapTrackOrder,
     runMainViewHistoryControlAction: (host, store, action) =>
       runMainViewHistoryControlActionImpl(host, store, action, mainViewHistoryRuntimeDeps),
+    runFinalPathHistoryAction,
     handleSubviewTrackSelectionRemoval,
     handleTrackSubviewCandidateSelection,
     handleTrackSubviewTrackSelection,
@@ -1938,6 +1949,15 @@ async function removeFinalPathRow(host, store, payload) {
 
 async function moveFinalPathRow(host, store, payload) {
   return moveFinalPathRowImpl(host, store, payload, createFinalPathMutationRuntimeDeps());
+}
+
+async function runFinalPathHistoryAction(host, store, payload = {}) {
+  const sourceChrName = store.getState().assembly?.selectedChrName;
+  return runSerializedProjectViewMutation(store, async (isCurrent) => {
+    if (!isCurrent() || store.isLocalViewAlive?.() === false
+      || store.getState().assembly?.selectedChrName !== sourceChrName) return null;
+    return runFinalPathHistoryActionImpl(host, store, payload, createFinalPathMutationRuntimeDeps());
+  });
 }
 
 function bindSubviewBandTooltips(host) {

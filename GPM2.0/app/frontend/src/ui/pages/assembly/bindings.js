@@ -426,6 +426,7 @@ export function bindAssemblyPage(host, store, deps, options = {}) {
     handleSubviewHistoryRollback,
     handleSubviewSwapTrackOrder,
     runMainViewHistoryControlAction = async () => false,
+    runFinalPathHistoryAction = async () => null,
     handleSubviewTrackSelectionRemoval,
     handleTrackSubviewCandidateSelection,
     handleTrackSubviewTrackSelection,
@@ -566,6 +567,7 @@ export function bindAssemblyPage(host, store, deps, options = {}) {
   const finalPathCellInputs = queryHostAll("[data-final-path-cell][data-final-path-segment-id]");
   const finalPathEmptyCellInputs = queryHostAll("[data-final-path-empty-cell]");
   const finalPathRestoreGrtBaselineButtons = queryHostAll("[data-final-path-restore-grt-baseline]");
+  const finalPathHistoryActionButtons = queryHostAll("[data-final-path-history-action]");
   const grtResultToggles = queryHostAll("[data-grt-result-toggle]");
   const grtResultLayerToggles = queryHostAll("[data-grt-result-layer]");
   const subviewPairwiseCancelButtons = queryHostAll("[data-subview-pairwise-cancel='1']");
@@ -578,6 +580,25 @@ export function bindAssemblyPage(host, store, deps, options = {}) {
       }
       await restoreFinalPathFromGrtBaseline(host, store, {
         targetChrName: button.dataset.finalPathRestoreGrtBaseline,
+      });
+    });
+  });
+  finalPathHistoryActionButtons.forEach((button) => {
+    button.addEventListener("click", async (event) => {
+      event.preventDefault();
+      if (button.disabled) {
+        return;
+      }
+      const action = String(button.dataset.finalPathHistoryAction || "").trim();
+      const rawChrNames = String(
+        button.closest?.("[data-final-path-history-chr-names]")?.dataset?.finalPathHistoryChrNames || "",
+      ).trim();
+      const chrNames = rawChrNames
+        ? rawChrNames.split(",").map((item) => item.trim()).filter(Boolean)
+        : [];
+      await runFinalPathHistoryAction(host, store, {
+        action,
+        ...(chrNames.length ? { chrNames } : {}),
       });
     });
   });
@@ -1160,9 +1181,11 @@ export function bindAssemblyPage(host, store, deps, options = {}) {
   });
   bindFinalPathCardDrag(host, store, {
     moveFinalPathRow,
+    removeFinalPathRow,
   });
   (deps.bindFinalPathGraphDrag || bindFinalPathGraphDrag)(host, store, {
     moveFinalPathRow,
+    removeFinalPathRow,
     rerender: rerenderFinalPathCard,
   });
   bindFinalPathTooltips(host);

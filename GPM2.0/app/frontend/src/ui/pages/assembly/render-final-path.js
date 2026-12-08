@@ -16,6 +16,7 @@ import {
   resolveFinalPathSelectionKey,
 } from "./final-path-state.js";
 import { buildFinalPathLogModel } from "./final-path-log-state.js";
+import { resolveFinalPathHistoryStatus } from "./final-path-history-state.js";
 import { getFinalPathGraphPreviewState } from "./final-path-graph-drag-runtime.js";
 
 const DEFAULT_TRACK_VIEWPORT_PX = 1200;
@@ -257,6 +258,9 @@ export function renderAssemblyFinalPathCard(state, deps = {}) {
       current: areFinalPathEntriesSemanticallyEqual(currentFinalPath, grtBaselineEntry),
     }
     : { available: false };
+  const finalPathHistory = resolveFinalPathHistoryStatus(assembly, {
+    chrNames: finalPathEntriesWithLog.map((entry) => entry.chrName),
+  });
   return renderFinalPathCard(
     {
       projectName: String(session.projectName || session.projectId || "project"),
@@ -300,6 +304,7 @@ export function renderAssemblyFinalPathCard(state, deps = {}) {
       phasedFinalPathOptions,
       finalPathEntries: finalPathEntriesWithLog,
       grtBaselineRestore,
+      finalPathHistory,
       controlledTooltips: true,
     },
     {

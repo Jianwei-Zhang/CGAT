@@ -1,8 +1,85 @@
 import { resolveCurrentFinalPathChrName } from "./final-path-state.js";
 import { assemblyPageSession } from "./page-session.js";
+import { getAssemblyI18n } from "./i18n.js";
 
 const FINAL_PATH_GRAPH_DRAG_BOUND = Symbol("finalPathGraphDragBound");
 const GRAPH_DRAG_START_DISTANCE_PX = 4;
+
+function getDocumentObject() {
+  return globalThis.document;
+}
+
+export function isPointerOutsideFinalPathCard(rect, clientX, clientY) {
+  if (
+    !rect
+    || !Number.isFinite(Number(rect.left))
+    || !Number.isFinite(Number(rect.right))
+    || !Number.isFinite(Number(rect.top))
+    || !Number.isFinite(Number(rect.bottom))
+    || !(Number(rect.right) > Number(rect.left))
+    || !(Number(rect.bottom) > Number(rect.top))
+  ) {
+    return false;
+  }
+  const x = Number(clientX);
+  const y = Number(clientY);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) {
+    return false;
+  }
+  return x < Number(rect.left) || x > Number(rect.right) || y < Number(rect.top) || y > Number(rect.bottom);
+}
+
+function createGraphDeleteGhost(doc, segmentLabel, hintText) {
+  if (typeof doc?.createElement !== "function") {
+    return null;
+  }
+  const ghost = doc.createElement("div");
+  ghost.className = "final-path-drag-delete-ghost";
+  ghost.setAttribute?.("role", "status");
+  if (segmentLabel) {
+    const title = doc.createElement("span");
+    title.className = "final-path-drag-delete-ghost-name";
+    title.textContent = segmentLabel;
+    ghost.appendChild?.(title);
+  }
+  const badge = doc.createElement("span");
+  badge.className = "final-path-drag-delete-ghost-hint";
+  badge.textContent = hintText;
+  ghost.appendChild?.(badge);
+  if (ghost.style) {
+    ghost.style.position = "fixed";
+    ghost.style.pointerEvents = "none";
+    ghost.style.zIndex = "10000";
+  }
+  return ghost;
+}
+
+function positionGraphDeleteGhost(ghost, win, clientX, clientY) {
+  if (!ghost?.style) {
+    return;
+  }
+  const maxLeft = Math.max(8, Number(win?.innerWidth || 1280) - Number(ghost.offsetWidth || 220) - 8);
+  const maxTop = Math.max(8, Number(win?.innerHeight || 800) - Number(ghost.offsetHeight || 40) - 8);
+  const left = Math.max(8, Math.min(Number(clientX || 0) + 14, maxLeft));
+  const top = Math.max(8, Math.min(Number(clientY || 0) + 14, maxTop));
+  ghost.style.left = `${Math.round(left)}px`;
+  ghost.style.top = `${Math.round(top)}px`;
+}
+
+function resolveGraphSegmentDisplayLabel(segmentNode, fallbackId) {
+  const textLabel = String(segmentNode?.querySelector?.("text")?.textContent || "").trim();
+  if (textLabel) {
+    return textLabel;
+  }
+  if (String(segmentNode?.dataset?.finalPathSegmentType || "").trim() === "gap") {
+    return "GAP";
+  }
+  const aria = String(segmentNode?.getAttribute?.("aria-label") || "").trim();
+  if (aria) {
+    return aria.split("|")[0].trim();
+  }
+  return fallbackId;
+}
 
 function normalizeSegmentId(value) {
   return String(value || "").trim();
@@ -209,6 +286,7 @@ export function bindFinalPathGraphDrag(host, store, deps = {}) {
     }
     const targetChrName = resolveSegmentTargetChrName(segmentNode);
     const resolveDragGraphRoot = () => resolveCurrentGraphRoot(host, targetChrName);
+    const cardNode = segmentNode.closest?.(".final-path-card") || host?.querySelector?.(".final-path-card") || null;
     const initialLayout = collectGraphLayoutContext(resolveDragGraphRoot());
     const sourceRect = initialLayout.slotRects[sourceSegmentId];
     if (!initialLayout.scrollWrapNode || !sourceRect) {
@@ -216,30 +294,102 @@ export function bindFinalPathGraphDrag(host, store, deps = {}) {
     }
     event.preventDefault();
     const windowObject = getWindowObject();
+    const doc = segmentNode.ownerDocument || getDocumentObject();
     const startClientX = Number(event.clientX || 0);
     const startClientY = Number(event.clientY || 0);
     const pointerOffsetWithinSegment = buildPointerLocalX(initialLayout.scrollWrapNode, startClientX) - sourceRect.left;
+    const segmentLabel = resolveGraphSegmentDisplayLabel(segmentNode, sourceSegmentId);
+    const canDragOutDelete = typeof deps.removeFinalPathRow === "function";
     let dragging = false;
+    let outsideCard = false;
+    let deleteGhost = null;
     let previewSegmentIds = [...initialLayout.segmentIds];
 
+    const removeDeleteVisuals = () => {
+      cardNode?.classList?.remove("is-drag-delete-outside");
+      deleteGhost?.remove?.();
+      deleteGhost = null;
+      const latestLayout = collectGraphLayoutContext(resolveDragGraphRoot());
+      latestLayout.nodesById.get(sourceSegmentId)?.classList?.remove("is-drag-delete-source");
+    };
+
+    const detachListeners = () => {
+      windowObject?.removeEventListener?.("pointermove", onPointerMove, true);
+      windowObject?.removeEventListener?.("pointerup", onPointerUp, true);
+      windowObject?.removeEventListener?.("pointercancel", onCancel, true);
+      windowObject?.removeEventListener?.("keydown", onKeyDown, true);
+    };
+
     const cleanup = () => {
+      removeDeleteVisuals();
       clearFinalPathGraphPreviewState();
       deps.rerender(host, store);
     };
 
+    const onCancel = () => {
+      detachListeners();
+      if (!dragging) {
+        removeDeleteVisuals();
+        return;
+      }
+      dragging = false;
+      outsideCard = false;
+      cleanup();
+    };
+
+    const onKeyDown = (keyEvent) => {
+      if (keyEvent?.key === "Escape") {
+        keyEvent.preventDefault?.();
+        keyEvent.stopImmediatePropagation?.();
+        onCancel();
+      }
+    };
+
     const onPointerMove = (moveEvent) => {
-      const deltaX = Number(moveEvent.clientX || 0) - startClientX;
-      const deltaY = Number(moveEvent.clientY || 0) - startClientY;
+      const moveClientX = Number(moveEvent.clientX || 0);
+      const moveClientY = Number(moveEvent.clientY || 0);
+      const deltaX = moveClientX - startClientX;
+      const deltaY = moveClientY - startClientY;
       if (!dragging && Math.hypot(deltaX, deltaY) < GRAPH_DRAG_START_DISTANCE_PX) {
         return;
       }
       dragging = true;
+      const liveCardNode = host?.querySelector?.(".final-path-card") || cardNode;
+      const nextOutside = canDragOutDelete
+        && isPointerOutsideFinalPathCard(liveCardNode?.getBoundingClientRect?.(), moveClientX, moveClientY);
+      if (nextOutside) {
+        if (!outsideCard) {
+          outsideCard = true;
+          if (previewSegmentIds.join("\u0000") !== initialLayout.segmentIds.join("\u0000")) {
+            previewSegmentIds = [...initialLayout.segmentIds];
+            clearFinalPathGraphPreviewState();
+            deps.rerender(host, store);
+          }
+          const latestLayout = collectGraphLayoutContext(resolveDragGraphRoot());
+          const latestNode = latestLayout.nodesById.get(sourceSegmentId);
+          applyDragTransform(latestNode, 0);
+          latestNode?.classList?.add("is-drag-delete-source");
+          liveCardNode?.classList?.add("is-drag-delete-outside");
+          const hintText = getAssemblyI18n(store.getState())?.finalPathDrag?.dragOutRemove
+            || "Release to remove from Final Path";
+          deleteGhost = createGraphDeleteGhost(doc, segmentLabel, hintText);
+          if (deleteGhost) {
+            doc?.body?.appendChild?.(deleteGhost);
+          }
+        }
+        positionGraphDeleteGhost(deleteGhost, windowObject, moveClientX, moveClientY);
+        return;
+      }
+      if (outsideCard) {
+        outsideCard = false;
+        removeDeleteVisuals();
+      }
       const currentLayout = collectGraphLayoutContext(resolveDragGraphRoot());
       const currentSourceRect = currentLayout.slotRects[sourceSegmentId];
       if (!currentLayout.scrollWrapNode || !currentSourceRect) {
         return;
       }
-      const pointerLocalX = buildPointerLocalX(currentLayout.scrollWrapNode, Number(moveEvent.clientX || 0));
+      const pointerLocalX = buildPointerLocalX(currentLayout.scrollWrapNode, moveClientX);
       const dragLeft = pointerLocalX - pointerOffsetWithinSegment;
       const dragRight = dragLeft + (currentSourceRect.right - currentSourceRect.left);
       const swapResult = applyGraphDragPreviewMove({
@@ -267,12 +417,20 @@ export function bindFinalPathGraphDrag(host, store, deps = {}) {
     };
 
     const onPointerUp = async () => {
-      windowObject?.removeEventListener?.("pointermove", onPointerMove, true);
-      windowObject?.removeEventListener?.("pointerup", onPointerUp, true);
+      detachListeners();
       // A click has no preview to clean up. Rebuilding here erased selection,
       // focus and hover state even though no drag had actually started.
       if (!dragging) return;
       try {
+        if (outsideCard && canDragOutDelete) {
+          removeDeleteVisuals();
+          clearFinalPathGraphPreviewState();
+          await deps.removeFinalPathRow(host, store, {
+            segmentId: sourceSegmentId,
+            ...(targetChrName ? { targetChrName } : {}),
+          });
+          return;
+        }
         const payload = resolveGraphDragCommitMove({
           originalSegmentIds: initialLayout.segmentIds,
           previewSegmentIds,
@@ -295,6 +453,8 @@ export function bindFinalPathGraphDrag(host, store, deps = {}) {
 
     windowObject?.addEventListener?.("pointermove", onPointerMove, true);
     windowObject?.addEventListener?.("pointerup", onPointerUp, true);
+    windowObject?.addEventListener?.("pointercancel", onCancel, true);
+    windowObject?.addEventListener?.("keydown", onKeyDown, true);
   });
   host[FINAL_PATH_GRAPH_DRAG_BOUND] = true;
 }

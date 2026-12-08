@@ -14,6 +14,14 @@ import {
   resolveCurrentFinalPathChrName,
   resolveFinalPathSegmentDisplayName,
 } from "./final-path-state.js";
+import {
+  commitFinalPathHistoryOperation,
+  normalizeFinalPathHistoryByChr,
+  resetFinalPathHistory,
+  restoreFinalPathHistoryRollback,
+  rollbackFinalPathHistory,
+  savePersistedFinalPathHistory,
+} from "./final-path-history-state.js";
 import { getAssemblyI18n, tAssembly } from "./i18n.js";
 import {
   buildFinalPathTrackViewportKey,
@@ -403,9 +411,36 @@ async function persistCurrentFinalPathByChr(host, store, nextFinalPathByChr, dep
       };
     }
   });
+  let nextFinalPathHistoryByChr = normalizeFinalPathHistoryByChr(latest.assembly?.finalPathHistoryByChr);
+  if (statusPatch?.nextFinalPathHistoryByChr) {
+    nextFinalPathHistoryByChr = normalizeFinalPathHistoryByChr(statusPatch.nextFinalPathHistoryByChr);
+    savePersistedFinalPathHistory(
+      latest.session?.workspacePath,
+      latest.session?.projectId,
+      nextFinalPathHistoryByChr,
+    );
+  } else if (statusPatch?.historyRecord?.chrName && statusPatch?.historyRecord?.operation) {
+    const recordChrName = statusPatch.historyRecord.chrName;
+    const committed = commitFinalPathHistoryOperation(nextFinalPathHistoryByChr, {
+      chrName: recordChrName,
+      beforeEntry: statusPatch.historyRecord.beforeEntry,
+      afterEntry: normalizedPersistedFinalPathByChr[recordChrName]
+        || nextFinalPathByChr[recordChrName],
+      operation: statusPatch.historyRecord.operation,
+    });
+    if (committed.changed) {
+      nextFinalPathHistoryByChr = committed.historyByChr;
+      savePersistedFinalPathHistory(
+        latest.session?.workspacePath,
+        latest.session?.projectId,
+        nextFinalPathHistoryByChr,
+      );
+    }
+  }
   const nextAssembly = {
     ...store.getState().assembly,
     finalPathByChr: normalizedPersistedFinalPathByChr,
+    finalPathHistoryByChr: nextFinalPathHistoryByChr,
     grtResultDisplayByChr: nextGrtResultDisplayByChr,
     actionStatus: normalizeString(statusPatch.actionStatus),
     actionError: normalizeString(statusPatch.actionError),
@@ -455,12 +490,22 @@ async function persistCurrentEntrySegments(host, store, context, nextSegments, d
     ...finalPathByChr,
     [chrName]: nextEntry,
   };
+  const nextStatusPatch = statusPatch?.historyOperation
+    ? {
+        ...statusPatch,
+        historyRecord: {
+          chrName,
+          beforeEntry: currentEntry,
+          operation: statusPatch.historyOperation,
+        },
+      }
+    : statusPatch;
   const normalizedPersistedFinalPathByChr = await persistCurrentFinalPathByChr(
     host,
     store,
     nextFinalPathByChr,
     deps,
-    statusPatch,
+    nextStatusPatch,
   );
   return normalizedPersistedFinalPathByChr[chrName] || null;
 }
@@ -596,6 +641,11 @@ export async function restoreFinalPathFromGrtBaseline(host, store, payload = {},
       {
         actionStatus: tAssembly(state, "runtime.finalPathGrtBaselineRestored", { chrName }),
         actionError: "",
+        historyRecord: {
+          chrName,
+          beforeEntry: currentEntry,
+          operation: { kind: "restore-baseline" },
+        },
       },
     );
     return persisted?.[chrName] || null;
@@ -737,28 +787,52 @@ export function buildFinalPathAppendPreview(state, ctgContext, options = {}) {
     if (!segment) return null;
     nextSegments.push(segment);
   }
-  return { context, nextSegments, entry: updateEntryBySegments(currentEntry, chrName,
-    [...currentEntry.segments, ...nextSegments], state.assembly?.hiddenPrimaryCtgIds || []) };
+  const rawInsertIndex = options?.insertIndex;
+  const insertIndex = Number.isInteger(rawInsertIndex)
+    && rawInsertIndex >= 0
+    && rawInsertIndex <= currentEntry.segments.length
+    ? rawInsertIndex
+    : currentEntry.segments.length;
+  const combinedSegments = [...currentEntry.segments];
+  combinedSegments.splice(insertIndex, 0, ...nextSegments);
+  return {
+    context,
+    nextSegments,
+    insertIndex,
+    entry: updateEntryBySegments(
+      currentEntry,
+      chrName,
+      combinedSegments,
+      state.assembly?.hiddenPrimaryCtgIds || [],
+    ),
+  };
 }
 
 export async function appendTrackContigToFinalPath(host, store, ctgContext, deps = {}, options = {}) {
   const preview = buildFinalPathAppendPreview(store.getState(), ctgContext, options);
   if (!preview) return null;
-  const { context, nextSegments } = preview;
+  const { context, nextSegments, insertIndex, entry } = preview;
   const { state, chrName, currentEntry } = context;
   const nextSegment = nextSegments[0];
+  const displayName = resolveFinalPathSegmentDisplayName(nextSegment);
+  const isInsert = insertIndex < currentEntry.segments.length;
   return persistCurrentEntrySegments(
     host,
     store,
     context,
-    [...currentEntry.segments, ...nextSegments],
+    entry.segments,
     deps,
     {
       actionStatus: tAssembly(state, "runtime.appendToPathDone", {
         chrName,
-        ctgName: resolveFinalPathSegmentDisplayName(nextSegment),
+        ctgName: displayName,
       }),
       actionError: "",
+      historyOperation: {
+        kind: isInsert ? "insert-ctg" : "append-ctg",
+        target: displayName,
+        count: nextSegments.length,
+      },
     },
   );
 }
@@ -790,6 +864,7 @@ export async function appendFinalPathRow(host, store, payload = {}, deps = {}) {
     {
       actionStatus: "",
       actionError: "",
+      historyOperation: { kind: "append-gap" },
     },
   );
 }
@@ -823,6 +898,10 @@ export async function createEmptyFinalPathRow(host, store, payload, deps = {}) {
     {
       actionStatus: "",
       actionError: "",
+      historyOperation: {
+        kind: isFinalPathGapSegment(updateResult.segment) ? "append-gap" : "append-ctg",
+        target: resolveFinalPathSegmentDisplayName(updateResult.segment),
+      },
     },
   );
 }
@@ -968,6 +1047,10 @@ export async function updateFinalPathRow(host, store, payload, deps = {}) {
     {
       actionStatus: "",
       actionError: "",
+      historyOperation: {
+        kind: "update-segment",
+        target: resolveFinalPathSegmentDisplayName(updateResult.segment),
+      },
     },
   );
 }
@@ -982,6 +1065,9 @@ export async function removeFinalPathRow(host, store, payload, deps = {}) {
   if (!segmentId) {
     return null;
   }
+  const removedSegment = currentEntry.segments.find(
+    (segment) => normalizeString(segment?.segmentId) === segmentId,
+  );
   const nextSegments = currentEntry.segments.filter(
     (segment) => normalizeString(segment?.segmentId) !== segmentId,
   );
@@ -997,6 +1083,10 @@ export async function removeFinalPathRow(host, store, payload, deps = {}) {
     {
       actionStatus: "",
       actionError: "",
+      historyOperation: {
+        kind: "remove-segment",
+        target: resolveFinalPathSegmentDisplayName(removedSegment),
+      },
     },
   );
 }
@@ -1033,6 +1123,10 @@ export async function moveFinalPathRow(host, store, payload, deps = {}) {
     {
       actionStatus: "",
       actionError: "",
+      historyOperation: {
+        kind: "move-segment",
+        target: resolveFinalPathSegmentDisplayName(moved),
+      },
     },
   );
 }
@@ -1070,6 +1164,7 @@ export async function addFinalPathGapRelativeToSegment(host, store, payload, dep
     {
       actionStatus: "",
       actionError: "",
+      historyOperation: { kind: "insert-gap" },
     },
   );
 }
@@ -1099,25 +1194,26 @@ export async function addFinalPathContigRelativeToSegment(host, store, payload, 
     return null;
   }
   const candidate = resolved.candidate;
+  const createdSegment = buildFinalPathCtgSegment({
+    segmentId: resolveNextSegmentId(currentEntry.segments),
+    sourceKind: candidate.sourceKind || "assembly_ctg",
+    assemblyCtgId: candidate.assemblyCtgId,
+    referenceChrId: candidate.referenceChrId,
+    referenceChrName: candidate.referenceChrName,
+    memberStartBp: candidate.memberStartBp,
+    memberEndBp: candidate.memberEndBp,
+    datasetName: candidate.datasetName,
+    ctgName: candidate.ctgName,
+    originId: candidate.originId,
+    overallLen: candidate.overallLen,
+    start: 1,
+    end: candidate.overallLen,
+  });
   const nextSegments = [...currentEntry.segments];
   nextSegments.splice(
     placement === "before" ? sourceIndex : sourceIndex + 1,
     0,
-    buildFinalPathCtgSegment({
-      segmentId: resolveNextSegmentId(currentEntry.segments),
-      sourceKind: candidate.sourceKind || "assembly_ctg",
-      assemblyCtgId: candidate.assemblyCtgId,
-      referenceChrId: candidate.referenceChrId,
-      referenceChrName: candidate.referenceChrName,
-      memberStartBp: candidate.memberStartBp,
-      memberEndBp: candidate.memberEndBp,
-      datasetName: candidate.datasetName,
-      ctgName: candidate.ctgName,
-      originId: candidate.originId,
-      overallLen: candidate.overallLen,
-      start: 1,
-      end: candidate.overallLen,
-    }),
+    createdSegment,
   );
   return persistCurrentEntrySegments(
     host,
@@ -1128,6 +1224,10 @@ export async function addFinalPathContigRelativeToSegment(host, store, payload, 
     {
       actionStatus: "",
       actionError: "",
+      historyOperation: {
+        kind: "insert-ctg",
+        target: resolveFinalPathSegmentDisplayName(createdSegment),
+      },
     },
   );
 }
@@ -1165,6 +1265,61 @@ export async function flipFinalPathSegment(host, store, payload, deps = {}) {
     {
       actionStatus: "",
       actionError: "",
+      historyOperation: {
+        kind: "flip-segment",
+        target: resolveFinalPathSegmentDisplayName(sourceSegment),
+      },
     },
   );
+}
+
+export async function runFinalPathHistoryAction(host, store, payload = {}, deps = {}) {
+  const state = store.getState();
+  if (!state?.session?.workspacePath || !state?.session?.projectId) {
+    return null;
+  }
+  const action = normalizeString(payload?.action).toLowerCase();
+  if (!["undo", "redo", "reset"].includes(action)) {
+    return null;
+  }
+  const chrNames = Array.isArray(payload?.chrNames) && payload.chrNames.length
+    ? payload.chrNames.map(normalizeString).filter(Boolean)
+    : [normalizeString(payload?.targetChrName) || resolveCurrentFinalPathChrName(state?.assembly)].filter(Boolean);
+  if (!chrNames.length) {
+    return null;
+  }
+  const currentByChr = normalizeFinalPathByChr(state.assembly?.finalPathByChr);
+  const currentHistory = normalizeFinalPathHistoryByChr(state.assembly?.finalPathHistoryByChr);
+
+  if (action === "reset") {
+    const result = resetFinalPathHistory(currentHistory, { chrNames, currentByChr });
+    if (!result.changed) {
+      return null;
+    }
+    const nextFinalPathByChr = {
+      ...currentByChr,
+      ...result.restoredEntriesByChr,
+    };
+    return persistCurrentFinalPathByChr(host, store, nextFinalPathByChr, deps, {
+      actionStatus: "",
+      actionError: "",
+      nextFinalPathHistoryByChr: result.historyByChr,
+    });
+  }
+
+  const moved = action === "redo"
+    ? restoreFinalPathHistoryRollback(currentHistory, { chrNames, currentByChr })
+    : rollbackFinalPathHistory(currentHistory, { chrNames, currentByChr });
+  if (!moved.changed || !moved.targetChrName || !moved.nextEntry) {
+    return null;
+  }
+  const nextFinalPathByChr = {
+    ...currentByChr,
+    [moved.targetChrName]: moved.nextEntry,
+  };
+  return persistCurrentFinalPathByChr(host, store, nextFinalPathByChr, deps, {
+    actionStatus: "",
+    actionError: "",
+    nextFinalPathHistoryByChr: moved.historyByChr,
+  });
 }
