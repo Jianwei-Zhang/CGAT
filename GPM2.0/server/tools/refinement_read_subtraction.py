@@ -21,31 +21,33 @@ import sys
 import tempfile
 
 try:
-    from refinement_presets import (
-        DEFAULT_READ_SUBTRACTION_ONT_MIN_TARGETS,
-        ENV_READ_SUBTRACTION_HIFI,
-        ENV_READ_SUBTRACTION_ONT,
-        ENV_READ_SUBTRACTION_ONT_MIN_TARGETS,
-        READ_SUBTRACTION_MODES,
-    )
+    import refinement_presets as _refinement_presets
     from refinement_recipes import _conversion_flight
     from refinement_tools import ToolError, fingerprint
     from run_orchestration import sha256_file
     from runtime_verification import strict_verify
     from workspace_layout import WorkspaceLayout
 except ModuleNotFoundError:
-    from .refinement_presets import (
-        DEFAULT_READ_SUBTRACTION_ONT_MIN_TARGETS,
-        ENV_READ_SUBTRACTION_HIFI,
-        ENV_READ_SUBTRACTION_ONT,
-        ENV_READ_SUBTRACTION_ONT_MIN_TARGETS,
-        READ_SUBTRACTION_MODES,
-    )
+    from . import refinement_presets as _refinement_presets
     from .refinement_recipes import _conversion_flight
     from .refinement_tools import ToolError, fingerprint
     from .run_orchestration import sha256_file
     from .runtime_verification import strict_verify
     from .workspace_layout import WorkspaceLayout
+
+READ_SUBTRACTION_MODES = getattr(_refinement_presets, "READ_SUBTRACTION_MODES", ("off", "shadow", "auto"))
+DEFAULT_READ_SUBTRACTION_ONT_MIN_TARGETS = getattr(
+    _refinement_presets, "DEFAULT_READ_SUBTRACTION_ONT_MIN_TARGETS", 1
+)
+ENV_READ_SUBTRACTION_HIFI = getattr(
+    _refinement_presets, "ENV_READ_SUBTRACTION_HIFI", "CGAT_DEGAP_READ_SUBTRACTION_HIFI"
+)
+ENV_READ_SUBTRACTION_ONT = getattr(
+    _refinement_presets, "ENV_READ_SUBTRACTION_ONT", "CGAT_DEGAP_READ_SUBTRACTION_ONT"
+)
+ENV_READ_SUBTRACTION_ONT_MIN_TARGETS = getattr(
+    _refinement_presets, "ENV_READ_SUBTRACTION_ONT_MIN_TARGETS", "CGAT_DEGAP_READ_SUBTRACTION_ONT_MIN_TARGETS"
+)
 
 CACHE_SCHEMA = "cgat.read-subtraction-cache.v1"
 DEGAP_CORE_BIN = Path(__file__).resolve().parent / "degap_core" / "bin"
