@@ -1,7 +1,7 @@
 """Experimental whole-library routing; shadow never changes the evidence pool."""
 
 from array import array
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -44,6 +44,7 @@ _PRIM_DIVERGENCE = 5
 _PRIM_CHR_END = 6
 _PRIM_GAP = 7
 _PRIM_DEPTH = 8
+_PRIM_TARGET_FLANK = 9
 _PRIM_REASONS = (
     "interior",
     "clipped",
@@ -54,7 +55,12 @@ _PRIM_REASONS = (
     "chromosome_end",
     "gap",
     "depth",
+    "target_flank",
 )
+FLANK_WINDOW_BP = 20_000
+MAX_FLANK_HITS = 64
+MAX_FLANK_MAP_HITS = 32
+_RC_TABLE = bytes.maketrans(b"ACGTNacgtn", b"TGCANtgcan")
 _FLAG_SEEN = 1
 _FLAG_BAD_COORD = 2
 _FLAG_SPLIT_OR_AMBIG = 4
@@ -94,6 +100,282 @@ def targets(path):
     if not lengths:
         raise ValueError("Empty baseline")
     return lengths, gaps
+
+
+def _rc_bytes(seq):
+    return seq.translate(_RC_TABLE)[::-1]
+
+
+def _read_flank_window(path, side, window_bp=FLANK_WINDOW_BP):
+    """Stream only the gap-facing terminal window of a single-record flank FASTA."""
+    if side not in ("left", "right"):
+        raise ValueError("Invalid flank side: " + repr(side))
+    if not _is_exact_int(window_bp) or window_bp <= 0:
+        raise ValueError("window_bp must be a positive integer")
+    headers = 0
+    buf = bytearray()
+    total_len = 0
+    beginning = True
+    with open(path, "rb") as stream:
+        while block := stream.readline(1 << 20):
+            if beginning and block.startswith(b">"):
+                headers += 1
+                if headers > 1:
+                    raise ValueError("Expected single-record flank FASTA: " + str(path))
+            else:
+                seq = block.rstrip(b"\r\n")
+                if not seq:
+                    beginning = block.endswith(b"\n")
+                    continue
+                if headers != 1 or _WS_RE.search(seq):
+                    raise ValueError("Invalid flank FASTA: " + str(path))
+                total_len += len(seq)
+                if side == "right":
+                    if len(buf) < window_bp:
+                        need = window_bp - len(buf)
+                        buf.extend(seq[:need].upper())
+                else:
+                    up = seq.upper()
+                    if len(up) >= window_bp:
+                        buf = bytearray(up[-window_bp:])
+                    else:
+                        buf.extend(up)
+                        if len(buf) > window_bp:
+                            del buf[: len(buf) - window_bp]
+            beginning = block.endswith(b"\n")
+    if headers != 1 or total_len == 0:
+        raise ValueError("Empty or invalid flank FASTA: " + str(path))
+    raw = bytes(buf)
+    if side == "left":
+        trimmed = raw.rstrip(b"N")
+        return trimmed, len(raw) - len(trimmed)
+    trimmed = raw.lstrip(b"N")
+    return trimmed, len(raw) - len(trimmed)
+
+
+def _exact_flank_hits(baseline, flank_windows, baseline_lengths):
+    """Streaming O(1)-memory exact C-level bytes.find() scan for gap-facing flank windows."""
+    queries = []
+    for side, (seq, pad_n) in flank_windows.items():
+        if not seq:
+            continue
+        queries.append((side, "+", seq, pad_n))
+        queries.append((side, "-", _rc_bytes(seq), pad_n))
+    hits = {side: set() for side in flank_windows}
+    if not queries:
+        return hits
+    max_qlen = max(len(q) for _, _, q, _ in queries)
+    overlap = max(0, max_qlen - 1)
+    chunk_bytes = max(4 << 20, max_qlen * 4)
+
+    def scan_chunk(chrom, buf, chrom_pos, tail_len):
+        tl = baseline_lengths[chrom]
+        data = bytes(buf)
+        for side, strand, q, pad_n in queries:
+            if len(hits[side]) >= MAX_FLANK_HITS:
+                continue
+            qlen = len(q)
+            pos = data.find(q, max(0, tail_len - qlen + 1))
+            while pos != -1:
+                h_start = chrom_pos + pos
+                h_end = h_start + qlen
+                if (side == "left" and strand == "+") or (side == "right" and strand == "-"):
+                    lo, hi = h_end, min(tl, h_end + pad_n)
+                else:
+                    lo, hi = max(0, h_start - pad_n), h_start
+                hits[side].add((chrom, lo, hi))
+                if len(hits[side]) >= MAX_FLANK_HITS:
+                    break
+                pos = data.find(q, pos + 1)
+
+    name = None
+    buf = bytearray()
+    chrom_pos = 0
+    tail_len = 0
+    beginning = True
+    with open(baseline, "rb") as stream:
+        while block := stream.readline(1 << 20):
+            if beginning and block.startswith(b">"):
+                if name is not None and buf:
+                    scan_chunk(name, buf, chrom_pos, tail_len)
+                name = block[1:].split()[0].decode()
+                buf = bytearray()
+                chrom_pos = 0
+                tail_len = 0
+            else:
+                seq = block.rstrip(b"\r\n")
+                if name is None or _WS_RE.search(seq):
+                    raise ValueError("Invalid baseline FASTA")
+                if seq:
+                    buf.extend(seq.upper())
+                    if len(buf) >= chunk_bytes:
+                        scan_chunk(name, buf, chrom_pos, tail_len)
+                        keep = min(len(buf), overlap)
+                        chrom_pos += len(buf) - keep
+                        buf = bytearray(buf[-keep:]) if keep else bytearray()
+                        tail_len = keep
+            beginning = block.endswith(b"\n")
+    if name is not None and buf:
+        scan_chunk(name, buf, chrom_pos, tail_len)
+    return hits
+
+
+def _map_flank_hits(baseline, unmatched_windows, baseline_lengths, *, threads=1, mapper=None):
+    """Lightweight minimap2 fallback for flanks edited/diverged relative to baseline."""
+    hits = {side: set() for side in unmatched_windows}
+    active = {side: pair for side, pair in unmatched_windows.items() if pair[0]}
+    if not active:
+        return hits
+    exe = mapper or shutil.which("minimap2")
+    if not exe:
+        return hits
+    queries_by_name = {f"flank_{side}": (side, seq, pad_n) for side, (seq, pad_n) in active.items()}
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        qfa = tmp_dir / "flanks.fa"
+        with qfa.open("wb") as out:
+            for qname, (_, seq, _) in queries_by_name.items():
+                out.write(b">" + qname.encode("ascii") + b"\n" + seq + b"\n")
+        paf_file = tmp_dir / "flanks.paf"
+        argv = [
+            exe,
+            "-x",
+            "asm20",
+            "--secondary=yes",
+            "-N",
+            "20",
+            "-I",
+            str(max(8, math.ceil(Path(baseline).stat().st_size / 1e9) + 1)) + "G",
+            "-t",
+            str(max(1, int(threads))),
+            str(baseline),
+            str(qfa),
+        ]
+        with paf_file.open("wb") as out, (tmp_dir / "flanks.log").open("wb") as err:
+            subprocess.run(argv, stdout=out, stderr=err, check=True)
+        by_side = {side: [] for side in active}
+        for r in paf(paf_file):
+            spec = queries_by_name.get(r["q"])
+            if spec is None:
+                continue
+            side, seq, pad_n = spec
+            if r["ql"] != len(seq) or not _valid(r, baseline_lengths):
+                continue
+            aligned_q = r["qe"] - r["qs"]
+            if aligned_q < min(500, max(1, r["ql"] // 2)):
+                continue
+            s1 = r["tags"].get("s1")
+            score = s1 if (_is_exact_int(s1) and s1 > 0) else aligned_q
+            by_side[side].append((score, _record_tp(r) == "P", r, pad_n))
+        for side, items in by_side.items():
+            if not items:
+                continue
+            best = max(score for score, _, _, _ in items)
+            kept = [
+                (score, r, pad_n)
+                for score, is_prim, r, pad_n in items
+                if is_prim or score >= 0.80 * best
+            ]
+            kept.sort(key=lambda item: (-item[0], item[1]["t"], item[1]["ts"], item[1]["te"], item[1]["strand"]))
+            for _, r, pad_n in kept[:MAX_FLANK_MAP_HITS]:
+                t = r["t"]
+                tl = baseline_lengths[t]
+                if side == "left":
+                    unaligned = (r["ql"] - r["qe"]) + pad_n
+                    if r["strand"] == "+":
+                        lo, hi = r["te"], min(tl, r["te"] + unaligned)
+                    else:
+                        lo, hi = max(0, r["ts"] - unaligned), r["ts"]
+                else:
+                    unaligned = r["qs"] + pad_n
+                    if r["strand"] == "+":
+                        lo, hi = max(0, r["ts"] - unaligned), r["ts"]
+                    else:
+                        lo, hi = r["te"], min(tl, r["te"] + unaligned)
+                hits[side].add((t, lo, hi))
+    return hits
+
+
+def canonicalize_extra_protected(extra, baseline_lengths, baseline_gaps):
+    """Canonicalize extra protected intervals and drop any already covered by native N-gaps or contig ends.
+
+    If every target-flank boundary already coincides with a native N-gap or contig end, this
+    collapses to {}, preserving exact cache-key parity with standard whole-genome ReadSubtraction.
+    """
+    if not extra:
+        return {}
+    if not isinstance(extra, dict):
+        raise ValueError("extra_protected_intervals must be a mapping of target -> [[lo, hi], ...]")
+    canonical = {}
+    for chrom in sorted(extra):
+        if chrom not in baseline_lengths:
+            raise ValueError("Extra protected target missing from baseline: " + str(chrom))
+        tl = baseline_lengths[chrom]
+        raw_intervals = extra[chrom]
+        if not raw_intervals:
+            continue
+        cleaned = []
+        for item in raw_intervals:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise ValueError("Invalid extra protected interval: " + repr(item))
+            lo, hi = item
+            if not (_is_exact_int(lo) and _is_exact_int(hi)) or not (0 <= lo <= hi <= tl):
+                raise ValueError(f"Out-of-range extra protected interval on {chrom}: {item!r}")
+            cleaned.append((lo, hi))
+        cleaned.sort()
+        merged = []
+        for lo, hi in cleaned:
+            if merged and lo <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+            else:
+                merged.append((lo, hi))
+        native_gaps = baseline_gaps.get(chrom, ())
+        kept = []
+        for lo, hi in merged:
+            if (lo == 0 and hi == 0) or (lo == tl and hi == tl):
+                continue
+            if native_gaps:
+                idx = bisect_right(native_gaps, (lo, tl + 1))
+                if idx and native_gaps[idx - 1][0] <= lo and hi <= native_gaps[idx - 1][1]:
+                    continue
+            kept.append([lo, hi])
+        if kept:
+            canonical[chrom] = kept
+    return canonical
+
+
+def locate_protected_flanks(
+    baseline,
+    protected_flanks,
+    *,
+    baseline_targets=None,
+    threads=1,
+    mapper=None,
+    window_bp=FLANK_WINDOW_BP,
+):
+    """Locate gap-facing ends of seqleft/seqright on baseline and return canonical extra protected intervals."""
+    if not protected_flanks:
+        return {}
+    items = list(protected_flanks.items()) if isinstance(protected_flanks, dict) else list(protected_flanks)
+    flank_windows = {}
+    for side, flank_path in items:
+        if not flank_path:
+            continue
+        flank_windows[side] = _read_flank_window(flank_path, side, window_bp=window_bp)
+    if not flank_windows:
+        return {}
+    lengths, gaps = baseline_targets if baseline_targets is not None else targets(baseline)
+    hits = _exact_flank_hits(baseline, flank_windows, lengths)
+    unmatched = {side: flank_windows[side] for side in flank_windows if not hits.get(side)}
+    if unmatched:
+        mapped = _map_flank_hits(baseline, unmatched, lengths, threads=threads, mapper=mapper)
+        for side, side_hits in mapped.items():
+            hits[side].update(side_hits)
+    raw_by_chrom = {}
+    for side_hits in hits.values():
+        for chrom, lo, hi in side_hits:
+            raw_by_chrom.setdefault(chrom, []).append((lo, hi))
+    return canonicalize_extra_protected(raw_by_chrom, lengths, gaps)
 
 
 def _is_exact_int(value):
@@ -321,7 +603,7 @@ def _weighted_median(histogram):
     return 0.0
 
 
-def context(baseline, alignments, *, baseline_targets=None):
+def context(baseline, alignments, *, baseline_targets=None, extra_protected=None):
     lengths, gaps = baseline_targets if baseline_targets is not None else targets(baseline)
     bins = {t: [0] * ((n + BIN - 1) // BIN) for t, n in lengths.items()}
     dvs = Counter()
@@ -356,7 +638,7 @@ def context(baseline, alignments, *, baseline_targets=None):
         deviations[abs(value - m)] += weight
     mad = _weighted_median(deviations)
     n = sum(dvs.values())
-    return dict(
+    ctx = dict(
         lengths=lengths,
         gaps=gaps,
         protected=protected,
@@ -364,6 +646,11 @@ def context(baseline, alignments, *, baseline_targets=None):
         ont_dv=min(0.04, max(0.015, m + 2 * mad)) if n >= 100 else 0.025,
         dv_summary=dict(count=n, median=m, mad=mad),
     )
+    if extra_protected:
+        canonical = canonicalize_extra_protected(extra_protected, lengths, gaps)
+        if canonical:
+            ctx["extra_protected"] = {t: [(lo, hi) for lo, hi in ivs] for t, ivs in canonical.items()}
+    return ctx
 
 
 def _normalize_minimap_filter(value):
@@ -450,6 +737,13 @@ def _eval_primary_code_fast(qs, qe, t, tl, lo, hi, mq, s1, s2, has_dv, dv, dv_va
     i = bisect_left(gaps, (hi + dist,))
     if i and gaps[i - 1][1] > lo - dist:
         return _PRIM_GAP
+    extra = ctx.get("extra_protected")
+    if extra:
+        flanks = extra.get(t)
+        if flanks:
+            j = bisect_left(flanks, (hi + dist,))
+            if j and flanks[j - 1][1] > lo - dist:
+                return _PRIM_TARGET_FLANK
     if any(ctx["protected"][t][lo // BIN : (hi - 1) // BIN + 1]):
         return _PRIM_DEPTH
     return _PRIM_OK
@@ -483,6 +777,13 @@ def _eval_primary_code(r, n, ctx, limits):
     i = bisect_left(gaps, (hi + dist,))
     if i and gaps[i - 1][1] > lo - dist:
         return _PRIM_GAP
+    extra = ctx.get("extra_protected")
+    if extra:
+        flanks = extra.get(t)
+        if flanks:
+            j = bisect_left(flanks, (hi + dist,))
+            if j and flanks[j - 1][1] > lo - dist:
+                return _PRIM_TARGET_FLANK
     if any(ctx["protected"][t][lo // BIN : (hi - 1) // BIN + 1]):
         return _PRIM_DEPTH
     return _PRIM_OK
@@ -1058,6 +1359,8 @@ def run(
     parent_sha256=None,
     baseline_sha256=None,
     strict=True,
+    protected_flanks=None,
+    extra_protected_intervals=None,
 ):
     if mode == "off":
         return parent
@@ -1087,6 +1390,26 @@ def run(
         opts["mid_occ_bounds"] = [mid_occ_bounds[0], mid_occ_bounds[1]]
     if score_ratio_norm is not None:
         opts["score_ratio"] = score_ratio_norm
+    baseline_targets = None
+    baseline_targets_stat = None
+    extra_canonical = {}
+    if protected_flanks or extra_protected_intervals:
+        baseline_targets_stat = _store_identity(os.stat(baseline))
+        baseline_targets = targets(baseline)
+        combined = {}
+        if protected_flanks:
+            for chrom, ivs in locate_protected_flanks(
+                baseline, protected_flanks, baseline_targets=baseline_targets, threads=threads
+            ).items():
+                combined.setdefault(chrom, []).extend(ivs)
+        if extra_protected_intervals:
+            if not isinstance(extra_protected_intervals, dict):
+                raise ValueError("extra_protected_intervals must be a mapping of target -> [[lo, hi], ...]")
+            for chrom, ivs in extra_protected_intervals.items():
+                combined.setdefault(chrom, []).extend(ivs)
+        extra_canonical = canonicalize_extra_protected(combined, *baseline_targets)
+        if extra_canonical:
+            opts["extra_protected_intervals"] = extra_canonical
     if directory.exists():
         receipt = json.loads((directory / "read-subtraction.json").read_text())
         if receipt["mode"] != mode or receipt["options"] != opts:
@@ -1109,6 +1432,8 @@ def run(
         parent_stat_before = _store_identity(os.stat(parent))
         baseline_link_before = _store_identity(os.lstat(baseline))
         baseline_stat_before = _store_identity(os.stat(baseline))
+        if baseline_targets_stat is not None and baseline_stat_before != baseline_targets_stat:
+            raise ValueError("Inputs changed during subtraction")
         if (
             not strict
             and parent_sha256 is not None
@@ -1145,7 +1470,9 @@ def run(
             argv.extend(["-U", f"{mid_occ_bounds[0]},{mid_occ_bounds[1]}"])
         argv.extend(["-t", str(threads), str(baseline), str(parent)])
         alignments = tmp / "whole.paf"
-        baseline_lengths, baseline_gaps = targets(baseline)
+        baseline_lengths, baseline_gaps = (
+            baseline_targets if baseline_targets is not None else targets(baseline)
+        )
         with alignments.open("wb") as out, (tmp / "mapper.log").open("w+b") as log:
             subprocess.run(argv, stdout=out, stderr=log, check=True)
             log.seek(0)
@@ -1156,7 +1483,12 @@ def run(
         # Per-part or unverified-inventory alignments have no global uniqueness
         # evidence. Do not parse them as a depth profile or authorize subtraction.
         ctx = (
-            context(baseline, alignments, baseline_targets=(baseline_lengths, baseline_gaps))
+            context(
+                baseline,
+                alignments,
+                baseline_targets=(baseline_lengths, baseline_gaps),
+                extra_protected=extra_canonical or None,
+            )
             if single_part_ok
             else dict(summary={}, dv_summary={"count": 0}, ont_dv=0.025)
         )
@@ -1402,6 +1734,8 @@ def route(options, parent, platform, root, seed_len):
         tel_n=options.get("tel_n", 100),
         tel_r=options.get("tel_r", 0.6),
         tel_mm=options.get("tel_mm", 0),
+        protected_flanks=options.get("protected_flanks"),
+        extra_protected_intervals=options.get("extra_protected_intervals"),
     )
     parts = Path(root) / (platform + "_reads_part")
     if mode == "auto" and parts.is_dir() and any(parts.glob("*.fa*")):

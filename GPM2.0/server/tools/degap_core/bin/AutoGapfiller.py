@@ -57,6 +57,7 @@ class AutoGapfiller:
         
         # 存储各步骤结果
         self.results = {}
+        self.effective_read_subtraction = None
         
         # 验证输入文件
         self._validate_inputs()
@@ -69,8 +70,8 @@ class AutoGapfiller:
         
         # 验证基因组文件
         genome_file = Path(self.args.genome)
-        if not genome_file.exists():
-            raise FileNotFoundError(f"Genome file not found: {genome_file}")
+        if not genome_file.is_file() or genome_file.stat().st_size == 0:
+            raise FileNotFoundError(f"Genome file not found or empty: {genome_file}")
         print(f"  ✓ Genome file: {genome_file}")
         
         # 验证 HiFi reads（支持多文件）
@@ -162,6 +163,7 @@ class AutoGapfiller:
         )
         import ExternalReads
         result = preprocessor.process(self.args.hifi, self.args.ont, routing=dict(vars(self.args), baseline=str(Path(self.args.genome).resolve())), **ExternalReads.options(self.args))
+        self.effective_read_subtraction = result.get('read_subtraction')
         
         step_end = datetime.now()
         step_duration = step_end - step_start
@@ -375,6 +377,9 @@ class AutoGapfiller:
                       MaximumExtensionRound=self.args.MaximumExtensionRound,
                       kmer_filter=self.args.kmer_filter)
         params.update({key: vars(self.args)[key] for key in ROUTING_KEYS if key in vars(self.args)})
+        effective_read_sub = getattr(self, 'effective_read_subtraction', None)
+        if 'read_subtraction' not in params and effective_read_sub is not None:
+            params['read_subtraction'] = effective_read_sub
         if self.args.kmer_size is not None:
             params['kmer_size'] = self.args.kmer_size
         if self.args.kmer_num is not None:
@@ -401,6 +406,8 @@ class AutoGapfiller:
                 'thread': self.args.thread,
                 'kmer_filter': self.args.kmer_filter,
                 **{k:vars(self.args)[k] for k in ROUTING_KEYS if k in vars(self.args)},
+                **({'read_subtraction': getattr(self, 'effective_read_subtraction', None)}
+                   if 'read_subtraction' not in vars(self.args) and getattr(self, 'effective_read_subtraction', None) is not None else {}),
                 'kmer_size': self.args.kmer_size,
                 'kmer_num': self.args.kmer_num,
                 'MaximumExtensionLength': self.args.MaximumExtensionLength,
@@ -510,6 +517,8 @@ class AutoGapfiller:
                 'thread': self.args.thread,
                 'kmer_filter': self.args.kmer_filter,
                 **{k:vars(self.args)[k] for k in ROUTING_KEYS if k in vars(self.args)},
+                **({'read_subtraction': getattr(self, 'effective_read_subtraction', None)}
+                   if 'read_subtraction' not in vars(self.args) and getattr(self, 'effective_read_subtraction', None) is not None else {}),
                 'setup_only': True
             },
             'results': self.results

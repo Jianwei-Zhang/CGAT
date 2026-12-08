@@ -66,10 +66,15 @@ class ReadsPreprocessor:
         Returns:
             dict: 包含处理结果的字典
         """
-        routing = routing or {}
-        if routing.get('read_subtraction', 'off') != 'off' and any(v is not None for v in (self.filterDepthHifi,self.filterDepthOnt)):
+        from GapFillDefaults import ROUTING_KEYS, resolve_read_subtraction, use_kmers
+        from ReadSubtraction import route
+        routing = dict(routing or {})
+        explicit_read_sub = routing.get('read_subtraction')
+        has_depth_filter = any(v is not None for v in (self.filterDepthHifi, self.filterDepthOnt))
+        if explicit_read_sub not in (None, 'off') and has_depth_filter:
             raise ValueError('Use either whole-genome subtraction or legacy depth filtering, not both')
         external = {}
+        has_pre_subtracted = False
         for kind, raw, fasta, parts, depth in (
                 ('hifi', hifi_reads, prepared_hifi_fasta, prepared_hifi_parts, self.filterDepthHifi),
                 ('ont', ont_reads, prepared_ont_fasta, prepared_ont_parts, self.filterDepthOnt)):
@@ -78,11 +83,22 @@ class ReadsPreprocessor:
             info = ExternalReads.validate(kind, raw, fasta, parts, self.main_output_dir,
                                           prepared_hifi_manifest if kind == "hifi" else prepared_ont_manifest, baseline=routing.get("baseline"))
             if info:
-                if info.get('parent_fasta') and info['path'] != info['parent_fasta'] and routing.get('read_subtraction','off') != 'off':
-                    raise ValueError('Use --read-subtraction off to consume a pre-subtracted library')
+                if info.get('parent_fasta') and info['path'] != info['parent_fasta']:
+                    has_pre_subtracted = True
+                    if explicit_read_sub not in (None, 'off'):
+                        raise ValueError('Use --read-subtraction off to consume a pre-subtracted library')
                 external[kind] = info
-                if routing.get("read_subtraction") == "auto":
-                    info.pop("parts", None)
+        effective_read_sub = resolve_read_subtraction(
+            bool(routing.get('baseline')),
+            explicit=explicit_read_sub,
+            has_depth_filter=has_depth_filter,
+            has_pre_subtracted=has_pre_subtracted,
+        )
+        if effective_read_sub != 'off' or explicit_read_sub is not None:
+            routing['read_subtraction'] = effective_read_sub
+        if routing.get('read_subtraction') == 'auto':
+            for info in external.values():
+                info.pop('parts', None)
         hifi_reads = hifi_reads or prepared_hifi_fasta
         ont_reads = ont_reads or prepared_ont_fasta
         if not hifi_reads and not ont_reads:
@@ -93,8 +109,6 @@ class ReadsPreprocessor:
         input_contract = {"reads": reads_contract(hifi_reads, ont_reads),
                           "depth_hifi": self.filterDepthHifi, "depth_ont": self.filterDepthOnt}
         config = read_json(config_file) if config_file.exists() else None
-        from GapFillDefaults import ROUTING_KEYS, use_kmers
-        from ReadSubtraction import route
         if routing.get('read_subtraction', 'off') != 'off' or routing.get('kmer_mode') or routing.get('kmer_filter') is False:
             input_contract['routing'] = {key: routing[key] for key in (*ROUTING_KEYS,'edge','baseline','kmer_filter') if key in routing}
         if external:
@@ -171,6 +185,7 @@ class ReadsPreprocessor:
                 'ont_stats': config.get('ont_stats', {}),
                 'output_dir': str(self.output_dir),
                 'processed_dir': str(self.processed_dir),
+                'read_subtraction': effective_read_sub,
                 'skipped': True
             }
 
@@ -222,7 +237,8 @@ class ReadsPreprocessor:
             'stats_sources': self.stats_sources,
             'seed_length': self._get_unified_seed_length(),
             'hifi_reads_part': str(self.output_dir / 'hifi_reads_part') if (self.output_dir/'hifi_reads_part').is_dir() else None,
-            'ont_reads_part': str(self.output_dir / 'ont_reads_part') if (self.output_dir/'ont_reads_part').is_dir() else None
+            'ont_reads_part': str(self.output_dir / 'ont_reads_part') if (self.output_dir/'ont_reads_part').is_dir() else None,
+            'read_subtraction': effective_read_sub,
         }
 
         print(f"\n{'='*60}")
@@ -587,7 +603,7 @@ Supported formats: .fa, .fasta, .fq, .fastq (with optional .gz compression)
     ExternalReads.add_options(parser)
     from GapFillDefaults import add_options
     add_options(parser, parser, gapfill=True)
-    parser.add_argument("--genome", dest="baseline", help="Whole-genome baseline for subtraction")
+    parser.add_argument("--genome", "-g", dest="baseline", help="Whole-genome FASTA baseline")
 
     args = parser.parse_args()
 

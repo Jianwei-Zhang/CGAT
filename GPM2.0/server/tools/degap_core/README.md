@@ -42,9 +42,9 @@ For manual setup without Micromamba, see [HOWTO.md — Installation](HOWTO.md#in
 
 | Mode | Command Entry | Purpose | Key Inputs |
 | --- | --- | --- | --- |
-| **GapFiller** | `python bin/DEGAP.py --mode gapfiller` | Fill one gap between known left and right flanks using bidirectional extension families | `--seqleft`, `--seqright`, `--hifi`/`--ont`, `-o/--out` |
-| **CtgLinker** | `python bin/DEGAP.py --mode ctglinker` | Link contigs and close gaps from contig edges using primary plus forward/reverse candidate families | `--ctgseq`, `--hifi`/`--ont`, `-o/--out` |
-| **TelSeeker** | `python bin/DEGAP.py --mode telseeker` | Single-ended extension of specified chromosome ends (`<chr>.L` / `<chr>.R`) toward telomeric reads | `--genome`, `-m/--motif`, `-e/--target_ends`, `--hifi`/`--ont`, `-o/--out` |
+| **GapFiller** | `python bin/DEGAP.py --mode gapfiller` | Fill one gap between known left and right flanks using bidirectional extension families | `--seqleft`, `--seqright`, `--hifi`/`--ont`, `-o/--out` (optional `-g/--genome`) |
+| **CtgLinker** | `python bin/DEGAP.py --mode ctglinker` | Link contigs and close gaps from contig edges using primary plus forward/reverse candidate families | `--ctgseq`, `--hifi`/`--ont`, `-o/--out` (optional `-g/--genome`) |
+| **TelSeeker** | `python bin/DEGAP.py --mode telseeker` | Single-ended extension of specified chromosome ends (`<chr>.L` / `<chr>.R`) toward telomeric reads | `-g/--genome`, `-m/--motif`, `-e/--target_ends`, `--hifi`/`--ont`, `-o/--out` |
 | **TelSeeker Ctg** | `python bin/DEGAP.py --mode telseeker_ctg` | Single-ended extension of one or more single-record contig endpoints (`L` or `R`) with shared read/telomere caching | `--ctg <fasta> <L\|R>`, `-m/--motif`, `--hifi`/`--ont`, `-o/--out` |
 | **AutoGapfiller** | `python bin/AutoGapfiller.py` | Detect genome N gaps and run one bidirectional gap-filling job per gap | `--genome`, `--hifi`/`--ont`, `-o/--output` (optional `--setup_only`) |
 
@@ -54,7 +54,7 @@ Optional chromosome-end review plots and 2 kb end FASTAs can be prepared before 
 
 Candidate-read k-mer pre-filtering is **enabled by default across all modes** (`GapFiller`, `AutoGapfiller`, `CtgLinker`, `TelSeeker`, and `TelSeeker Ctg`) and can be disabled with `--no-kmer-filter`. In `GapFiller` and `AutoGapfiller`, left and right extensions share a default cap of 10 total extension attempts (including normal failed attempts) and a 500,000 bp cumulative extension budget per gap; a final completed attempt may exceed this length budget, and the budget is not an input gap size cutoff. Both limits can be customized via `--MaximumExtensionRound` and `--MaximumExtensionLength`, each of which accepts `unlimited` to remove its limit.
 
-For a single gap or a whole genome, optionally pass `--bridge-contigs donors.fa` (and `--tandem-baseline genome.fa` for single-gap runs; `AutoGapfiller` supplies `--genome` automatically). DEGAP first checks direct collinear flank overlaps and unused contigs for exact dual-flank bridges before entering bidirectional read extension; if terminal 1–500 bp tandem/microsatellite tails block extension, dynamic backoff retreats up to 20 kb into ≥3 kb non-tandem core sequence while keeping original flanks untouched unless explicitly verified. When both families stop without an extension contig, selected reads can still bridge the gap (`DirectBridge`: one strong molecule requires ≥3 kb/MAPQ 30 per flank; multiple independent molecules require ≥2 kb/MAPQ 20). The family manifest (`family-result.json`) records source/strand/cuts, confidence, support, alternatives, and sealed `diagnostic_only` `tandem_replacement` plans (auditable via `python bin/evaluate_tandem_plan.py --isolated-evaluation`); `--remove 1` retains this evidence. Closure does not certify the biological copy number of a repeat.
+For a single gap or a whole genome, optionally pass `--bridge-contigs donors.fa` (and `-g/--genome genome.fa` in single-gap `gapfiller` runs to accelerate and improve gap filling while also supplying the whole-genome tandem baseline; `AutoGapfiller` supplies `--genome` automatically). DEGAP first checks direct collinear flank overlaps and unused contigs for exact dual-flank bridges before entering bidirectional read extension; if terminal 1–500 bp tandem/microsatellite tails block extension, dynamic backoff retreats up to 20 kb into ≥3 kb non-tandem core sequence while keeping original flanks untouched unless explicitly verified. When both families stop without an extension contig, selected reads can still bridge the gap (`DirectBridge`: one strong molecule requires ≥3 kb/MAPQ 30 per flank; multiple independent molecules require ≥2 kb/MAPQ 20). The family manifest (`family-result.json`) records source/strand/cuts, confidence, support, alternatives, and sealed `diagnostic_only` `tandem_replacement` plans (auditable via `python bin/evaluate_tandem_plan.py --isolated-evaluation`); `--remove 1` retains this evidence. Closure does not certify the biological copy number of a repeat.
 
 Fill one gap between left and right flanking sequences (`gapfiller`):
 
@@ -62,12 +62,15 @@ Fill one gap between left and right flanking sequences (`gapfiller`):
 python bin/DEGAP.py --mode gapfiller \
     --seqleft ./left_flank.fa \
     --seqright ./right_flank.fa \
+    -g ./genome.fa \
     --hifi ./hifi_reads.fq.gz \
     --ont ./ont_reads.fq.gz \
     --out ./gap_out \
     --MaximumExtensionRound 25 \
     -t 20
 ```
+
+(`-g/--genome` is optional in `gapfiller` mode; supplying the complete draft genome FASTA accelerates and improves gap filling.)
 
 When the job finishes:
 

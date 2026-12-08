@@ -62,7 +62,24 @@ class JobManager:
         self.gap_data_dir = Path(self.gap_config['gap_data_dir'])
 
         # DEGAP.py 参数
-        self.degap_params = degap_params or {}
+        self.degap_params = dict(degap_params or {})
+        preproc_cfg_path = self.preprocessing_dir / 'preprocessing_config.json'
+        if preproc_cfg_path.is_file():
+            try:
+                preproc_routing = (
+                    (json.loads(preproc_cfg_path.read_text()).get('input_contract') or {}).get('routing') or {}
+                )
+            except (OSError, ValueError):
+                preproc_routing = {}
+            if 'read_subtraction' not in self.degap_params:
+                self.degap_params['read_subtraction'] = preproc_routing.get('read_subtraction', 'off')
+            for key in (
+                'read_subtraction_motif',
+                'read_subtraction_min_gap_dist_hifi',
+                'read_subtraction_min_gap_dist_ont',
+            ):
+                if key not in self.degap_params and key in preproc_routing:
+                    self.degap_params[key] = preproc_routing[key]
 
         # DEGAP.py 脚本路径（假设在同一目录）
         self.degap_script = Path(__file__).parent / "DEGAP.py"

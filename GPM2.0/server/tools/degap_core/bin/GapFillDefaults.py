@@ -63,10 +63,11 @@ def add_options(limits, filtering, *, gapfill=None):
     switches = filtering.add_mutually_exclusive_group()
     add_kmer_mode(filtering, switches)
     filtering.add_argument('--read-subtraction', choices=('off', 'shadow', 'auto'), default=argparse.SUPPRESS,
-                          help='Experimental interior-read routing; default off. Shadow only records decisions.')
-    filtering.add_argument('--read-subtraction-motif', default=argparse.SUPPRESS)
+                          help=argparse.SUPPRESS)
+    filtering.add_argument('--read-subtraction-motif', default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     for kind in ('hifi', 'ont'):
-        filtering.add_argument('--read-subtraction-min-gap-dist-' + kind, type=int, default=argparse.SUPPRESS)
+        filtering.add_argument('--read-subtraction-min-gap-dist-' + kind, type=int, default=argparse.SUPPRESS,
+                              help=argparse.SUPPRESS)
     switches.add_argument('--kmer_filter', action='store_true', default=argparse.SUPPRESS,
                           help='Filter candidate reads by k-mers (on by default in all modes)')
     switches.add_argument('--no-kmer-filter', dest='kmer_filter', action='store_false', default=argparse.SUPPRESS,
@@ -83,6 +84,16 @@ def defaults(gapfill):
 def resolve_defaults(args, *, gapfill):
     for key, value in defaults(gapfill).items():
         vars(args).setdefault(key, value)
+
+
+def resolve_read_subtraction(has_genome, *, explicit=None, has_depth_filter=False, has_pre_subtracted=False):
+    """Enable whole-genome ReadSubtraction by default whenever a genome baseline is supplied,
+    unless explicitly overridden, combined with legacy depth filtering, or consuming pre-subtracted reads."""
+    if explicit is not None:
+        return explicit
+    if has_genome and not has_depth_filter and not has_pre_subtracted:
+        return 'auto'
+    return 'off'
 
 
 def format_options(params):

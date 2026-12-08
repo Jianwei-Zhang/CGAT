@@ -22,7 +22,7 @@ import subprocess
 import GapfillerVisualizer
 from GapfillerVisualizer import GapfillerLogParser, HTMLReportGenerator
 import glob
-from GapFillDefaults import add_options, resolve_defaults
+from GapFillDefaults import add_options, resolve_defaults, resolve_read_subtraction
 def generate_stats_with_seqkit(input_file, output_file):
 	try:
 		# 直接调用 seqkit（不检查是否安装，不做本地检测）
@@ -145,9 +145,6 @@ def usage():
 	print ("\nK-mer Filtering Options:")
 	print ("--kmer_filter / --no-kmer-filter        On by default in all modes; use --no-kmer-filter to disable")
 	print ("--kmer-mode auto|on|off --kmer-auto-max-gb N  auto: direct mapping below or at N GiB per library (40 by default)")
-	print ("--read-subtraction off|shadow|auto       Experimental whole-genome routing; default off, shadow audits only")
-	print ("                                 Use --genome or --tandem-baseline with the complete draft.")
-	print ("                                 If extension fails with this option, try --no-kmer-filter")
 	print ("--kmer_size | -ks num            K-mer size for filtering reads (default: 41, only used when --kmer_filter is enabled)")
 	print ("--kmer_num | -kn num             Number of k-mers to use for filtering (default: 20, only used when --kmer_filter is enabled)")
 	print ("\nMode Options:")
@@ -159,10 +156,11 @@ def usage():
 	print ("\ngapfiller mode:")
 	print ("\t--seqleft sequence_file      Sequence before GAP (FASTA format)")
 	print ("\t--seqright sequence_file     Sequence after GAP (FASTA format)")
+	print ("\t-g | --genome genome.fasta   Optional complete genome FASTA to accelerate and improve gap filling")
 	print ("\t--flag left|right            Deprecated compatibility option; ignored (bidirectional extension)")
 
 	print ("\ntelseeker mode:")
-	print ("\t--genome genome.fasta         Genome file with all chromosomes (FASTA)")
+	print ("\t-g | --genome genome.fasta    Genome file with all chromosomes (FASTA)")
 	print ("\t-m | --motif ATCG...          Telomere motif (uppercase A/T/C/G); required in telseeker mode, no default")
 	print ("\t--target_ends|-e END [END ...] Target chromosome ends to extend, e.g. Chr01.L Chr01.R, or one text file")
 	print ("\t-tn | --tel-n num             Motif-length units checked at each read end for tel_reads (default: 100)")
@@ -181,6 +179,7 @@ def usage():
 
 	print ("\nctglinker mode:")
 	print ("\t--ctgseq contig_file         Contig set (FASTA format)")
+	print ("\t-g | --genome genome.fasta   Optional complete genome FASTA to accelerate contig linking")
 	print ("\n-h | --help                      Show this help message")
 
 
@@ -216,8 +215,8 @@ def getoptions():
 	parser.add_argument('--resume', type=int, help='Resume from specified round')
 	parser.add_argument('--resume_auto', action='store_true', help='Automatically resume from last interrupted round')
 
-	# telseeker mode specific parameters
-	parser.add_argument('--genome', type=str, help='Genome FASTA file with all chromosomes')
+	# Whole-genome / telseeker parameters
+	parser.add_argument('-g', '--genome', type=str, help='Complete genome FASTA (required for telseeker; optional in gapfiller/ctglinker)')
 	parser.add_argument('--chr', type=str, help='[Deprecated] Single chromosome FASTA (use --genome instead)')
 	parser.add_argument('-m', '--motif', type=str, help='Telomere motif (uppercase A/T/C/G); required in telseeker modes')
 	parser.add_argument('--target_ends', '-e', nargs='+',
@@ -287,24 +286,46 @@ def getoptions():
 		print("Mode must be specified (gapfiller or ctglinker or telseeker or telseeker_ctg)")
 		sys.exit()
 
-	if getattr(args,'read_subtraction','off') != 'off' and any(v is not None for v in (args.filterDepthHifi,args.filterDepthOnt)):
+	if args.genome and (not os.path.isfile(args.genome) or os.path.getsize(args.genome) == 0):
+		parser.error(f"--genome file doesn't exist or is empty: {args.genome}")
+
+	if args.mode == "gapfiller" and args.genome and args.tandem_baseline is None:
+		args.tandem_baseline = args.genome
+
+	explicit_read_sub = vars(args).get('read_subtraction')
+	has_depth_filter = any(v is not None for v in (args.filterDepthHifi, args.filterDepthOnt))
+	if explicit_read_sub not in (None, 'off') and has_depth_filter:
 		parser.error('Use either whole-genome subtraction or legacy depth filtering, not both')
 	external = {}
+	has_pre_subtracted = False
+	baseline_arg = args.tandem_baseline or args.genome or (args.chr if args.mode == 'telseeker' else None) or args.ctgseq
 	for kind in ('hifi', 'ont'):
 		fasta = getattr(args, f'prepared_{kind}_fasta')
 		if fasta and getattr(args, 'filterDepth' + ('Hifi' if kind == 'hifi' else 'Ont')) is not None:
 			parser.error('Depth filtering cannot be combined with prepared ' + kind + ' input')
 		info = ExternalReads.validate(kind, getattr(args, kind), fasta, getattr(args, f'prepared_{kind}_parts'),
 		                              Path(args.out or '.'), getattr(args, f'prepared_{kind}_manifest'),
-		                              baseline=args.tandem_baseline or args.genome or args.ctgseq)
+		                              baseline=baseline_arg)
 		if info:
-			if info.get('parent_fasta') and info['path'] != info['parent_fasta'] and getattr(args,'read_subtraction','off') != 'off':
-				parser.error('Use --read-subtraction off to consume a pre-subtracted library; never profile a subset')
+			if info.get('parent_fasta') and info['path'] != info['parent_fasta']:
+				has_pre_subtracted = True
+				if explicit_read_sub not in (None, 'off'):
+					parser.error('Use --read-subtraction off to consume a pre-subtracted library; never profile a subset')
 			external[kind] = info
-			if getattr(args, 'read_subtraction', 'off') == 'auto':
-				info.pop('parts', None)  # parent shards cannot serve a residual pool
 			if not getattr(args, kind):
 				setattr(args, kind, [info['path']])
+	has_genome = bool(args.genome or (args.mode == 'telseeker' and args.chr))
+	resolved_read_sub = resolve_read_subtraction(
+		has_genome,
+		explicit=explicit_read_sub,
+		has_depth_filter=has_depth_filter,
+		has_pre_subtracted=has_pre_subtracted,
+	)
+	if resolved_read_sub != 'off' or explicit_read_sub is not None:
+		args.read_subtraction = resolved_read_sub
+	if getattr(args, 'read_subtraction', 'off') == 'auto':
+		for info in external.values():
+			info.pop('parts', None)  # parent shards cannot serve a residual pool
 
 	# Determine mode based on parameter combination
 	# args.hifi and args.ont are now lists (nargs='+') or None
@@ -739,7 +760,14 @@ from ReadStore import fasta_stats, open_store, read_stats_file, stats_match_pare
 from ReadSubtraction import route
 from AutoGapfillerPart1 import ReadsPreprocessor
 
-routing['baseline'] = routing.get('tandem_baseline') or routing.get('genome') or routing.get('ctgseq')
+routing['baseline'] = (
+    routing.get('tandem_baseline')
+    or routing.get('genome')
+    or (routing.get('chr') if parameter[0] == 'telseeker' else None)
+    or routing.get('ctgseq')
+)
+if parameter[0] == 'gapfiller' and not (Path(out) / 'read-subtraction').is_symlink():
+    routing['protected_flanks'] = {'left': parameter[5], 'right': parameter[6]}
 platforms = ('hifi', 'ont') if data_type == 'mixed' else (data_type,)
 parents = {'hifi': final_hifi_fa, 'ont': final_ont_fa or final_hifi_fa}
 stats, policy, handles, paths, effective = {}, {}, {}, {}, {}
