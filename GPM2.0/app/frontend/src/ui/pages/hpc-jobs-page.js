@@ -470,41 +470,178 @@ function renderRawPipelineTab(hpc, isEn) {
 function renderEnvironmentTab(hpc, isEn) {
   const m = hpc.managedEnv;
   const managerChoice = hpc.envManagerChoice || "auto";
+  const jobs = hpc.jobs || [];
+
+  const condaManagers = (m?.envManagers || []).filter((t) =>
+    ["micromamba", "mamba", "conda"].includes(t.name),
+  );
+  const hasCondaManager = typeof m?.hasCondaManager === "boolean"
+    ? m.hasCondaManager
+    : condaManagers.length > 0;
+  const envInstalled = Boolean(m?.installed);
+  const activeManagerLabel = managerChoice !== "auto"
+    ? managerChoice
+    : (m?.preferredManager || condaManagers[0]?.name || "micromamba");
+
+  const latestMicromambaJob = jobs.find(
+    (j) => j.kind === "env_install" && j.metadata?.envAction === "install_micromamba",
+  ) || null;
+  const latestEnvInstallJob = jobs.find(
+    (j) => j.kind === "env_install" && j.metadata?.envAction === "install",
+  ) || null;
+  const latestEnvCheckJob = jobs.find(
+    (j) => j.kind === "env_check",
+  ) || null;
+  const micromambaRunning = Boolean(
+    latestMicromambaJob && !["succeeded", "failed", "cancelled"].includes(latestMicromambaJob.state),
+  );
+  const envInstallRunning = Boolean(
+    latestEnvInstallJob && !["succeeded", "failed", "cancelled"].includes(latestEnvInstallJob.state),
+  );
 
   return `
     <div class="hpc-grid">
       <section class="hpc-card">
         <div class="hpc-card-header">
-          <h3>${isEn ? "Managed Environment & Version Control" : "运行环境与版本控制探测"}</h3>
-          <button type="button" class="button ghost" data-hpc-refresh-env>${isEn ? "Re-probe" : "重新检测"}</button>
+          <h3>${isEn ? "Two-Step Environment Setup" : "两步式环境安装引导（面板内直接点选完成）"}</h3>
+          <button type="button" class="button ghost" data-hpc-refresh-env>${isEn ? "Re-check" : "重新检测"}</button>
         </div>
 
         ${m ? `
-          <div class="hpc-env-meta">
-            <span class="hpc-pill ${m.installed ? "hpc-pill-ok" : "hpc-pill-warn"}">
-              ${m.installed ? (isEn ? "cgat-server Installed" : "cgat-server 已安装") : (isEn ? "cgat-server Missing" : "未检测到 cgat-server")}
-            </span>
-            ${m.preferredManager ? `<span class="hpc-pill hpc-pill-info">${isEn ? "Preferred Manager:" : "优先管理器："} ${escapeHtml(m.preferredManager)}</span>` : ""}
-            ${m.serverVersion ? `<span class="hpc-pill">Server v${escapeHtml(m.serverVersion)}</span>` : ""}
-          </div>
+          <div class="hpc-step-list">
+            <div class="hpc-step-card ${hasCondaManager ? "is-done" : "is-active"}" data-hpc-env-step="1">
+              <div class="hpc-step-head">
+                <div class="hpc-step-title">
+                  <span class="hpc-step-badge ${hasCondaManager ? "is-done" : ""}">${hasCondaManager ? "✓" : "1"}</span>
+                  <strong>${isEn ? "Step 1: Environment Manager (micromamba / mamba / conda)" : "第一步：检查环境管理工具（micromamba / mamba / conda）"}</strong>
+                </div>
+                <span class="hpc-pill ${hasCondaManager ? "hpc-pill-ok" : "hpc-pill-warn"}">
+                  ${hasCondaManager
+                    ? (isEn ? "Ready" : "已就绪")
+                    : (micromambaRunning ? (isEn ? "Installing..." : "正在安装...") : (isEn ? "Not Found" : "未检测到"))}
+                </span>
+              </div>
 
-          <div class="hpc-field">
-            <label>${isEn ? "Pre-flight Activation Command (auto-injected into jobs)" : "前置自动激活命令（打开面板自动解析，提交作业时自动注入）"}</label>
-            <pre class="hpc-log-pre">${escapeHtml(m.activationCommand || (isEn ? "(Not resolved yet — install cgat-server below)" : "（尚未解析到可用环境，请点击下方一键安装 cgat-server）"))}</pre>
-          </div>
+              ${hasCondaManager ? `
+                <div class="hpc-tool-list">
+                  ${condaManagers.map((t) => `<span class="hpc-pill hpc-pill-info" title="${escapeHtml(t.path)}">${escapeHtml(t.name)}${t.version ? ` · ${escapeHtml(t.version)}` : ""}</span>`).join("")}
+                </div>
+                <p class="hpc-muted">
+                  ${isEn
+                    ? `Detected ${escapeHtml(m.preferredManager || condaManagers[0]?.name || "")}. You can proceed directly to Step 2 below.`
+                    : `已检测到可用管理工具（优先：${escapeHtml(m.preferredManager || condaManagers[0]?.name || "")}），可直接进入第二步安装环境。`}
+                </p>
+              ` : `
+                <p class="hpc-muted">
+                  ${isEn
+                    ? `No micromamba / mamba / conda found on this account. Click once to download & install standalone micromamba into ${escapeHtml(m.micromambaInstallDir || "~/.cgat/bin")} (supports x86_64 & aarch64 automatically).`
+                    : `当前集群账号下未检测到 micromamba / mamba / conda。点击下方按钮将自动识别架构并下载安装独立版 micromamba 到 <code>${escapeHtml(m.micromambaInstallDir || "~/.cgat/bin")}</code>，完成后自动解锁第二步。`}
+                </p>
+                <div class="hpc-profile-actions">
+                  <button type="button" class="button primary" data-hpc-env-action="install_micromamba" ${micromambaRunning ? "disabled" : ""}>
+                    ${micromambaRunning
+                      ? (isEn ? "Downloading & Installing micromamba..." : "正在下载并安装 micromamba...")
+                      : (isEn ? "One-Click Install micromamba" : "一键下载并安装 micromamba")}
+                  </button>
+                </div>
+              `}
 
-          <div class="hpc-field">
-            <label>${isEn ? "Detected Environment Managers (conda / mamba / micromamba / module)" : "检测到的环境/包管理器"}</label>
-            <div class="hpc-tool-list">
-              ${(m.envManagers || []).length
-                ? m.envManagers.map((t) => `<span class="hpc-pill hpc-pill-info" title="${escapeHtml(t.path)}">${escapeHtml(t.name)}${t.version ? ` · ${escapeHtml(t.version)}` : ""}</span>`).join("")
-                : `<span class="hpc-muted">${isEn ? "None detected (install.sh can bootstrap micromamba automatically)" : "未检测到本地管理器（install.sh 可自动引导 micromamba）"}</span>`}
+              ${latestMicromambaJob ? `
+                <div class="hpc-step-job">
+                  ${renderCompactProgressBar(latestMicromambaJob, hpc.progressByJobId?.[latestMicromambaJob.id], isEn)}
+                </div>
+              ` : ""}
+            </div>
+
+            <div class="hpc-step-card ${!hasCondaManager ? "is-locked" : (envInstalled ? "is-done" : "is-active")}" data-hpc-env-step="2">
+              <div class="hpc-step-head">
+                <div class="hpc-step-title">
+                  <span class="hpc-step-badge ${envInstalled ? "is-done" : ""}">${envInstalled ? "✓" : "2"}</span>
+                  <strong>${isEn ? "Step 2: Install CGAT Runtime Environment (cgat-server)" : "第二步：借助环境管理工具安装 cgat-server 运行环境"}</strong>
+                </div>
+                <span class="hpc-pill ${!hasCondaManager ? "" : (envInstalled ? "hpc-pill-ok" : "hpc-pill-info")}">
+                  ${!hasCondaManager
+                    ? (isEn ? "Waiting for Step 1" : "等待第一步完成")
+                    : (envInstalled
+                      ? (isEn ? "Installed" : "已安装")
+                      : (envInstallRunning ? (isEn ? "Installing..." : "正在安装...") : (isEn ? "Ready to Install" : "可一键安装")))}
+                </span>
+              </div>
+
+              ${!hasCondaManager ? `
+                <p class="hpc-muted">
+                  ${isEn
+                    ? "Complete Step 1 (install micromamba) first. Once finished, this step will unlock automatically."
+                    : "请先点击上方第一步安装 micromamba，完成后此处将自动解锁并出现「一键安装 cgat-server 环境」按钮。"}
+                </p>
+              ` : `
+                ${condaManagers.length > 1 ? `
+                  <div class="hpc-field">
+                    <label>${isEn ? "Environment Manager to Use" : "使用的环境管理工具"}</label>
+                    <select data-hpc-env-manager>
+                      <option value="auto" ${managerChoice === "auto" ? "selected" : ""}>auto（自动优先 ${escapeHtml(m.preferredManager || "micromamba")}）</option>
+                      ${condaManagers.map((t) => `<option value="${escapeHtml(t.name)}" ${managerChoice === t.name ? "selected" : ""}>${escapeHtml(t.name)}${t.version ? ` (${escapeHtml(t.version)})` : ""}</option>`).join("")}
+                    </select>
+                  </div>
+                ` : ""}
+
+                <div class="hpc-profile-actions">
+                  <button type="button" class="button ${envInstalled ? "ghost" : "primary"}" data-hpc-env-action="install" ${envInstallRunning ? "disabled" : ""}>
+                    ${envInstallRunning
+                      ? (isEn ? "Installing cgat-server..." : "正在安装 cgat-server 环境...")
+                      : (envInstalled
+                        ? (isEn ? `Reinstall / Repair cgat-server (${activeManagerLabel})` : `修复 / 重装 cgat-server 环境（${activeManagerLabel}）`)
+                        : (isEn ? `Install cgat-server via ${activeManagerLabel}` : `使用 ${activeManagerLabel} 一键安装 cgat-server 环境`))}
+                  </button>
+                  ${envInstalled ? `
+                    <button type="button" class="button ghost" data-hpc-env-action="check">${isEn ? "Run Health Check (--check)" : "环境体检 (install.sh --check)"}</button>
+                  ` : ""}
+                </div>
+
+                ${envInstalled && m.envPrefix ? `
+                  <div class="hpc-env-meta">
+                    <span>${isEn ? "Env Path:" : "环境目录："} <code>${escapeHtml(m.envPrefix)}</code></span>
+                  </div>
+                ` : ""}
+
+                <div class="hpc-field">
+                  <label>${isEn ? "Pre-flight Activation Command (auto-injected into jobs)" : "前置自动激活命令（提交作业时自动注入，无需手工 activate）"}</label>
+                  <pre class="hpc-log-pre">${escapeHtml(m.activationCommand || (isEn ? "(Will be resolved automatically after installation)" : "（安装完成后自动生成激活命令）"))}</pre>
+                </div>
+
+                ${latestEnvInstallJob ? `
+                  <div class="hpc-step-job">
+                    ${renderCompactProgressBar(latestEnvInstallJob, hpc.progressByJobId?.[latestEnvInstallJob.id], isEn)}
+                  </div>
+                ` : ""}
+                ${latestEnvCheckJob && latestEnvCheckJob.id !== latestEnvInstallJob?.id ? `
+                  <div class="hpc-step-job">
+                    ${renderCompactProgressBar(latestEnvCheckJob, hpc.progressByJobId?.[latestEnvCheckJob.id], isEn)}
+                  </div>
+                ` : ""}
+              `}
             </div>
           </div>
+        ` : `<div class="spp-empty">${isEn ? "Checking micromamba / mamba / conda and cgat-server environment..." : "正在检测 micromamba / mamba / conda 及 cgat-server 环境..."}</div>`}
+      </section>
 
+      <section class="hpc-card">
+        <div class="hpc-card-header">
+          <h3>${isEn ? "Version Control & Updates" : "版本控制工具探测与随时更新"}</h3>
+          ${m?.serverVersion ? `<span class="hpc-pill">Server v${escapeHtml(m.serverVersion)}</span>` : ""}
+        </div>
+
+        <p class="hpc-muted">
+          ${isEn
+            ? "All installs & updates run as tracked jobs with live progress and logs, and are automatically blocked while analysis or refinement jobs are active."
+            : "所有安装、体检和更新操作均带实时进度与日志；当存在运行中的分析或精修作业时，会自动阻止更新以保护正在执行的任务。"}
+        </p>
+
+        ${m ? `
           <div class="hpc-field">
-            <label>${isEn ? "Detected Version Control & Runtime Tools (git / gh / python3)" : "检测到的版本控制与基础工具"}</label>
+            <label>${isEn ? "Detected Version Control, Module & Container Tools" : "检测到的版本控制 / Module / 容器工具"}</label>
             <div class="hpc-tool-list">
+              ${(m.envManagers || []).filter((t) => !["micromamba", "mamba", "conda"].includes(t.name)).map((t) => `<span class="hpc-pill hpc-pill-info" title="${escapeHtml(t.path)}">${escapeHtml(t.name)}${t.version ? ` · ${escapeHtml(t.version)}` : ""}</span>`).join("")}
               ${(m.vcsTools || []).map((t) => `<span class="hpc-pill" title="${escapeHtml(t.path)}">${escapeHtml(t.name)}${t.version ? ` · ${escapeHtml(t.version)}` : ""}</span>`).join("")}
               ${(m.containerTools || []).map((t) => `<span class="hpc-pill" title="${escapeHtml(t.path)}">${escapeHtml(t.name)}</span>`).join("")}
             </div>
@@ -520,32 +657,9 @@ function renderEnvironmentTab(hpc, isEn) {
               </div>
             </div>
           ` : ""}
-        ` : `<div class="spp-empty">${isEn ? "Loading environment diagnostics..." : "正在探测环境与版本控制工具..."}</div>`}
-      </section>
-
-      <section class="hpc-card">
-        <div class="hpc-card-header">
-          <h3>${isEn ? "One-Click Install, Check & Version Update" : "一键安装、体检与随时更新版本"}</h3>
-        </div>
-        <p class="hpc-muted">
-          ${isEn
-            ? "All actions run as tracked jobs with real-time logs. Installs and updates are automatically blocked while production analysis/refinement jobs are active."
-            : "所有安装/体检/更新操作均纳入作业执行面板实时展示日志；当存在运行中的分析或精修作业时，会自动拦截更新以保护正在运行的任务。"}
-        </p>
-
-        <div class="hpc-field">
-          <label>${isEn ? "Package Manager Selection" : "指定包管理器（用于 install.sh）"}</label>
-          <select data-hpc-env-manager>
-            <option value="auto" ${managerChoice === "auto" ? "selected" : ""}>auto（按 mamba → micromamba → conda 自动优先）</option>
-            <option value="mamba" ${managerChoice === "mamba" ? "selected" : ""}>mamba</option>
-            <option value="micromamba" ${managerChoice === "micromamba" ? "selected" : ""}>micromamba</option>
-            <option value="conda" ${managerChoice === "conda" ? "selected" : ""}>conda</option>
-          </select>
-        </div>
+        ` : ""}
 
         <div class="hpc-profile-actions">
-          <button type="button" class="button ghost" data-hpc-env-action="check">${isEn ? "Run Health Check (install.sh --check)" : "环境体检 (install.sh --check)"}</button>
-          <button type="button" class="button primary" data-hpc-env-action="install">${isEn ? "Install / Repair cgat-server (install.sh)" : "一键安装 / 修复环境 (install.sh)"}</button>
           <button type="button" class="button ghost" data-hpc-env-action="update">${isEn ? "Update Server Release (update.sh)" : "更新 Server 发行版 (update.sh)"}</button>
           ${m?.gitStatus?.isGitRepo ? `
             <button type="button" class="button ghost" data-hpc-env-action="git_pull" ${m.gitStatus.dirty ? "disabled" : ""}>
@@ -1140,15 +1254,15 @@ export function bindHpcJobsPage(host, store) {
       return;
     }
 
-    // Environment actions (check / install / update / git_pull)
+    // Environment actions (install_micromamba / check / install / update / git_pull)
     const envActionBtn = event.target.closest("[data-hpc-env-action]");
     if (envActionBtn) {
       const action = envActionBtn.dataset.hpcEnvAction;
-      if (action !== "check") {
+      if (action === "update" || action === "git_pull") {
         const ok = await requestAppConfirm(
           isEn
             ? `Run '${action}' on the managed CGAT Server environment now?`
-            : `确定现在执行环境维护操作「${action}」吗？（将作为受管作业执行并实时展示日志）`,
+            : `确定现在执行版本更新操作「${action}」吗？（将作为受管作业执行并实时展示日志）`,
           { locale: state.locale },
         );
         if (!ok) return;
@@ -1161,13 +1275,15 @@ export function bindHpcJobsPage(host, store) {
         });
         const job = res.job;
         const nextJobs = [job, ...(current.jobs || []).filter((j) => j.id !== job.id)];
+        const stayOnEnvTab = action === "install_micromamba" || action === "install" || action === "check";
         patchHpcState(store, {
-          activeTab: "jobs",
+          activeTab: stayOnEnvTab ? "environment" : "jobs",
           jobs: nextJobs,
           selectedJobId: job.id,
           error: "",
         });
         void loadSelectedJobLog(store, job.id, "stdout");
+        void loadJobProgress(store, job.id);
       } catch (err) {
         patchHpcState(store, { error: err?.message || String(err) });
       }

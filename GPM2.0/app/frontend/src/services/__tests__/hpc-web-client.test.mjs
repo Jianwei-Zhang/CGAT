@@ -153,6 +153,7 @@ test("hpc-jobs-page renders raw-data pipeline wizard and environment/VCS manager
       environment: { arch: "aarch64" },
       managedEnv: {
         envName: "cgat-server",
+        hasCondaManager: true,
         installed: true,
         preferredManager: "mamba",
         activationCommand: "eval \"$(mamba shell hook --shell bash)\" && mamba activate 'cgat-server'",
@@ -164,12 +165,61 @@ test("hpc-jobs-page renders raw-data pipeline wizard and environment/VCS manager
       jobs: [],
     },
   });
-  assert.match(envHtml, /cgat-server 已安装/);
+  assert.match(envHtml, /第一步：检查环境管理工具/);
+  assert.match(envHtml, /第二步：借助环境管理工具安装 cgat-server 运行环境/);
   assert.match(envHtml, /mamba activate/);
   assert.match(envHtml, /git pull --ff-only/);
   assert.match(envHtml, /install\.sh --check/);
   assert.match(envHtml, /riceome\.hzau\.edu\.cn\/cgat\/downloads\/install-gpm-web\.sh/);
   assert.match(envHtml, /GPM_Web_2\.0\.24_linux-aarch64\.tar\.gz/);
+
+  // Step 1 missing: no micromamba/mamba/conda -> shows install micromamba button, Step 2 gated
+  const noMgrHtml = renderHpcJobsPage({
+    locale: "zh",
+    hpcJobs: {
+      loaded: true,
+      activeTab: "environment",
+      environment: { arch: "x86_64" },
+      managedEnv: {
+        envName: "cgat-server",
+        hasCondaManager: false,
+        installed: false,
+        preferredManager: null,
+        micromambaInstallDir: "/home/u/.cgat/bin",
+        envManagers: [{ name: "module (EnvModules)", path: "/usr/share/Modules" }],
+        vcsTools: [],
+        gitStatus: { isGitRepo: false },
+      },
+      jobs: [],
+    },
+  });
+  assert.match(noMgrHtml, /data-hpc-env-action="install_micromamba"/);
+  assert.match(noMgrHtml, /一键下载并安装 micromamba/);
+  assert.match(noMgrHtml, /等待第一步完成/);
+  assert.doesNotMatch(noMgrHtml, /data-hpc-env-action="install"/);
+
+  // Step 1 ready (micromamba installed), Step 2 not yet installed -> unlocks Step 2 button
+  const step2ReadyHtml = renderHpcJobsPage({
+    locale: "zh",
+    hpcJobs: {
+      loaded: true,
+      activeTab: "environment",
+      environment: { arch: "x86_64" },
+      managedEnv: {
+        envName: "cgat-server",
+        hasCondaManager: true,
+        installed: false,
+        preferredManager: "micromamba",
+        envManagers: [{ name: "micromamba", path: "/home/u/.cgat/bin/micromamba", version: "2.0.2" }],
+        vcsTools: [],
+        gitStatus: { isGitRepo: false },
+      },
+      jobs: [],
+    },
+  });
+  assert.doesNotMatch(step2ReadyHtml, /data-hpc-env-action="install_micromamba"/);
+  assert.match(step2ReadyHtml, /data-hpc-env-action="install"/);
+  assert.match(step2ReadyHtml, /使用 micromamba 一键安装 cgat-server 环境/);
 });
 
 test("manual-refinement-card renders direct HPC cluster submit button only in hpc-web mode", () => {

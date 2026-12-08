@@ -35,10 +35,13 @@ pub struct GitRepoStatus {
 #[serde(rename_all = "camelCase")]
 pub struct ManagedEnvStatus {
     pub env_name: String,
+    pub has_conda_manager: bool,
     pub installed: bool,
     pub env_prefix: Option<String>,
     pub preferred_manager: Option<String>,
     pub activation_command: Option<String>,
+    pub micromamba_install_dir: String,
+    pub micromamba_root_prefix: String,
     pub install_script: Option<String>,
     pub update_script: Option<String>,
     pub server_root: Option<String>,
@@ -53,7 +56,7 @@ pub struct ManagedEnvStatus {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvActionRequest {
-    pub action: String, // "check" | "install" | "update" | "git_pull"
+    pub action: String, // "install_micromamba" | "check" | "install" | "update" | "git_pull"
     #[serde(default)]
     pub manager: Option<String>, // "auto" | "mamba" | "micromamba" | "conda"
     #[serde(default)]
@@ -64,14 +67,26 @@ pub struct EnvActionRequest {
     pub run_on_local: Option<bool>,
 }
 
-pub fn probe_managed_environment(server_root: Option<&Path>, env_name: &str) -> ManagedEnvStatus {
+pub fn probe_managed_environment(
+    server_root: Option<&Path>,
+    cgat_home: Option<&Path>,
+    env_name: &str,
+) -> ManagedEnvStatus {
+    let default_cgat_home = cgat_home.map(Path::to_path_buf).unwrap_or_else(|| {
+        std::env::var("HOME")
+            .map(|h| Path::new(&h).join(".cgat"))
+            .unwrap_or_else(|_| Path::new(".cgat").to_path_buf())
+    });
+    let micromamba_install_dir = default_cgat_home.join("bin");
+    let micromamba_root_prefix = default_cgat_home.join("micromamba");
+
     let mut env_managers = Vec::new();
     for (name, ver_args) in [
-        ("mamba", &["--version"][..]),
         ("micromamba", &["--version"][..]),
+        ("mamba", &["--version"][..]),
         ("conda", &["--version"][..]),
     ] {
-        if let Some(path) = find_env_manager_binary(name) {
+        if let Some(path) = find_env_manager_binary(name, Some(&default_cgat_home)) {
             env_managers.push(DetectedTool {
                 name: name.to_string(),
                 category: "env_manager".to_string(),
@@ -118,18 +133,24 @@ pub fn probe_managed_environment(server_root: Option<&Path>, env_name: &str) -> 
         }
     }
 
-    let preferred_manager = env_managers
+    let preferred_manager = ["mamba", "micromamba", "conda"]
         .iter()
-        .find(|t| matches!(t.name.as_str(), "mamba" | "micromamba" | "conda"))
-        .map(|t| t.name.clone());
+        .find_map(|wanted| {
+            env_managers
+                .iter()
+                .find(|t| t.name == *wanted)
+                .map(|t| t.name.clone())
+        });
+    let has_conda_manager = preferred_manager.is_some();
 
-    let env_prefix = locate_managed_env_prefix(env_name, &env_managers);
+    let env_prefix = locate_managed_env_prefix(env_name, &env_managers, Some(&default_cgat_home));
     let installed = env_prefix.is_some();
     let activation_command = build_activation_command(
         env_name,
         preferred_manager.as_deref(),
         env_prefix.as_deref(),
         &env_managers,
+        Some(&micromamba_root_prefix),
     );
 
     let install_script = server_root
@@ -145,10 +166,13 @@ pub fn probe_managed_environment(server_root: Option<&Path>, env_name: &str) -> 
 
     ManagedEnvStatus {
         env_name: env_name.to_string(),
+        has_conda_manager,
         installed,
         env_prefix,
         preferred_manager,
         activation_command,
+        micromamba_install_dir: micromamba_install_dir.to_string_lossy().into_owned(),
+        micromamba_root_prefix: micromamba_root_prefix.to_string_lossy().into_owned(),
         install_script,
         update_script,
         server_root: server_root.map(|p| p.to_string_lossy().into_owned()),
@@ -166,6 +190,7 @@ pub fn build_activation_command(
     preferred_manager: Option<&str>,
     env_prefix: Option<&str>,
     managers: &[DetectedTool],
+    micromamba_root_prefix: Option<&Path>,
 ) -> Option<String> {
     let trimmed = env_name.trim();
     if trimmed.is_empty() {
@@ -183,8 +208,12 @@ pub fn build_activation_command(
         match tool.name.as_str() {
             "micromamba" => {
                 let target = env_prefix.unwrap_or(trimmed);
+                let root_export = micromamba_root_prefix
+                    .filter(|p| p.is_dir())
+                    .map(|p| format!("export MAMBA_ROOT_PREFIX={} && ", shell_quote(&p.to_string_lossy())))
+                    .unwrap_or_default();
                 return Some(format!(
-                    "eval \"$({} shell hook -s bash)\" && micromamba activate {}",
+                    "{root_export}eval \"$({} shell hook -s bash)\" && micromamba activate {}",
                     shell_quote(&tool.path),
                     shell_quote(target)
                 ));
@@ -218,17 +247,143 @@ pub fn build_activation_command(
     None
 }
 
+pub fn build_micromamba_install_script(cgat_home: &Path) -> String {
+    let install_dir = cgat_home.join("bin");
+    let root_prefix = cgat_home.join("micromamba");
+    let install_dir_q = shell_quote(&install_dir.to_string_lossy());
+    let root_prefix_q = shell_quote(&root_prefix.to_string_lossy());
+    format!(
+        r#"set -euo pipefail
+INSTALL_DIR={install_dir_q}
+ROOT_PREFIX={root_prefix_q}
+BIN_PATH="${{INSTALL_DIR}}/micromamba"
+ARCH="$(uname -m)"
+case "$ARCH" in
+  x86_64|amd64) PLATFORM="linux-64" ;;
+  aarch64|arm64) PLATFORM="linux-aarch64" ;;
+  ppc64le) PLATFORM="linux-ppc64le" ;;
+  *) echo "ERROR: 不支持的 CPU 架构: $ARCH" >&2; exit 1 ;;
+esac
+
+echo "[1/4] 检测到架构 ${{ARCH}} (${{PLATFORM}})，准备下载 micromamba..."
+mkdir -p "$INSTALL_DIR" "$ROOT_PREFIX"
+TMP_DIR="$(mktemp -d "${{ROOT_PREFIX}}/.micromamba-dl.XXXXXX")"
+trap 'rm -rf "$TMP_DIR"' EXIT
+ARCHIVE="${{TMP_DIR}}/micromamba.tar.bz2"
+
+download_one() {{
+  local url="$1"
+  echo "  -> 尝试下载: $url"
+  if command -v curl >/dev/null 2>&1; then
+    curl --fail --location --connect-timeout 15 --max-time 180 --silent --show-error "$url" --output "$ARCHIVE"
+  elif command -v wget >/dev/null 2>&1; then
+    wget --timeout=20 --tries=2 -q -O "$ARCHIVE" "$url"
+  else
+    echo "ERROR: 系统缺少 curl 或 wget，无法下载 micromamba。" >&2
+    return 1
+  fi
+}}
+
+URLS=()
+if [[ -n "${{CGAT_MICROMAMBA_URL:-}}" ]]; then
+  URLS+=("${{CGAT_MICROMAMBA_URL}}")
+fi
+URLS+=(
+  "https://riceome.hzau.edu.cn/cgat/downloads/micromamba/micromamba-${{PLATFORM}}.tar.bz2"
+  "https://micro.mamba.pm/api/micromamba/${{PLATFORM}}/latest"
+  "https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-${{PLATFORM}}.tar.bz2"
+)
+
+DOWNLOADED=0
+for u in "${{URLS[@]}}"; do
+  rm -f "$ARCHIVE"
+  if download_one "$u"; then
+    if tar -tjf "$ARCHIVE" bin/micromamba >/dev/null 2>&1; then
+      DOWNLOADED=1
+      echo "[2/4] 下载成功: $u"
+      break
+    else
+      echo "  -> 校验归档失败（非有效 tar.bz2），切换下一个下载源..."
+    fi
+  else
+    echo "  -> 下载失败，自动尝试下一个源..."
+  fi
+done
+
+if [[ "$DOWNLOADED" -ne 1 ]]; then
+  echo "ERROR: 所有 micromamba 下载源均不可达。请检查集群网络或设置 CGAT_MICROMAMBA_URL 环境变量。" >&2
+  exit 1
+fi
+
+echo "[3/4] 解压安装到 ${{BIN_PATH}} ..."
+tar -xjf "$ARCHIVE" -C "$TMP_DIR" bin/micromamba
+install -m 0755 "${{TMP_DIR}}/bin/micromamba" "$BIN_PATH"
+
+export PATH="${{INSTALL_DIR}}:$PATH"
+export MAMBA_ROOT_PREFIX="$ROOT_PREFIX"
+VER="$("$BIN_PATH" --version)"
+echo "[4/4] micromamba 安装完成: v${{VER}} (${{BIN_PATH}})"
+echo "      默认环境根目录: ${{ROOT_PREFIX}}"
+echo "      现在可直接点击第二步「安装 cgat-server 环境」。"
+"#
+    )
+}
+
+fn build_manager_path_prelude(cgat_home: &Path, server_root: Option<&Path>) -> String {
+    let status = probe_managed_environment(server_root, Some(cgat_home), "cgat-server");
+    let mut dirs: Vec<String> = Vec::new();
+    let mut push_unique = |dir: String| {
+        if !dir.is_empty() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    push_unique(cgat_home.join("bin").to_string_lossy().into_owned());
+    for tool in &status.env_managers {
+        if matches!(tool.name.as_str(), "mamba" | "micromamba" | "conda")
+            && let Some(parent) = Path::new(&tool.path).parent()
+        {
+            push_unique(parent.to_string_lossy().into_owned());
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        push_unique(format!("{home}/.local/bin"));
+        push_unique(format!("{home}/bin"));
+    }
+
+    let mut lines = Vec::new();
+    if !dirs.is_empty() {
+        let joined = dirs.join(":");
+        lines.push(format!("export PATH={}:$PATH", shell_quote(&joined)));
+    }
+    let root_prefix = cgat_home.join("micromamba");
+    if root_prefix.is_dir() || cgat_home.join("bin/micromamba").is_file() {
+        lines.push(format!(
+            "export MAMBA_ROOT_PREFIX=\"${{MAMBA_ROOT_PREFIX:-{}}}\"",
+            root_prefix.to_string_lossy()
+        ));
+        lines.push(format!(
+            "export CGAT_SERVER_MICROMAMBA_INSTALL_DIR={}",
+            shell_quote(&cgat_home.join("bin").to_string_lossy())
+        ));
+        lines.push(format!(
+            "export CGAT_SERVER_MICROMAMBA_ROOT_PREFIX={}",
+            shell_quote(&root_prefix.to_string_lossy())
+        ));
+    }
+    lines.join("\n")
+}
+
 pub fn submit_environment_action(
     jobs: &JobManager,
     server_root: Option<&Path>,
+    cgat_home: &Path,
     req: &EnvActionRequest,
 ) -> Result<JobRecord> {
-    let srv = server_root.ok_or_else(|| {
-        anyhow!("未配置 CGAT Server 根目录（请启动 gpm-web 时传 --server-root /path/to/GPM2.0/server）")
-    })?;
-
     // Guard against mutating the runtime environment while production compute jobs are active.
-    if matches!(req.action.as_str(), "install" | "update" | "git_pull") {
+    if matches!(
+        req.action.as_str(),
+        "install_micromamba" | "install" | "update" | "git_pull"
+    ) {
         let active_compute: Vec<_> = jobs
             .list_jobs(100)?
             .into_iter()
@@ -263,23 +418,39 @@ pub fn submit_environment_action(
         .transpose()?
         .unwrap_or_default();
 
-    let (kind, title, body_commands) = match req.action.as_str() {
+    let require_srv = || -> Result<&Path> {
+        server_root.ok_or_else(|| {
+            anyhow!("未配置 CGAT Server 根目录（请启动 gpm-web 时传 --server-root /path/to/GPM2.0/server）")
+        })
+    };
+
+    let (kind, title, body_commands, working_dir) = match req.action.as_str() {
+        "install_micromamba" => (
+            JobKind::EnvInstall,
+            "第一步：安装环境管理工具 (micromamba)".to_string(),
+            build_micromamba_install_script(cgat_home),
+            cgat_home.to_path_buf(),
+        ),
         "check" => {
+            let srv = require_srv()?;
             let script = srv.join("install.sh");
             if !script.is_file() {
                 bail!("未找到 {}", script.display());
             }
+            let prelude = build_manager_path_prelude(cgat_home, Some(srv));
             (
                 JobKind::EnvCheck,
                 "cgat-server 环境健康检查 (install.sh --check)".to_string(),
                 format!(
-                    "bash {} --check{}",
+                    "{prelude}\nbash {} --check{}",
                     shell_quote(&script.to_string_lossy()),
                     manager_arg
                 ),
+                srv.to_path_buf(),
             )
         }
         "install" => {
+            let srv = require_srv()?;
             let script = srv.join("install.sh");
             if !script.is_file() {
                 bail!("未找到 {}", script.display());
@@ -291,18 +462,21 @@ pub fn submit_environment_action(
                 .filter(|t| !t.is_empty())
                 .map(|t| format!(" --telomere-tools {}", shell_quote(t)))
                 .unwrap_or_default();
+            let prelude = build_manager_path_prelude(cgat_home, Some(srv));
             (
                 JobKind::EnvInstall,
-                "安装 / 修复 cgat-server 运行环境 (install.sh)".to_string(),
+                "第二步：安装 cgat-server 运行环境 (install.sh)".to_string(),
                 format!(
-                    "bash {}{}{}",
+                    "{prelude}\nbash {}{}{}",
                     shell_quote(&script.to_string_lossy()),
                     manager_arg,
                     tel_arg
                 ),
+                srv.to_path_buf(),
             )
         }
         "update" => {
+            let srv = require_srv()?;
             let script = srv.join("update.sh");
             if !script.is_file() {
                 bail!("未找到 {}", script.display());
@@ -311,9 +485,11 @@ pub fn submit_environment_action(
                 JobKind::ServerUpdate,
                 "检查并更新 CGAT Server 版本 (update.sh)".to_string(),
                 format!("bash {}", shell_quote(&script.to_string_lossy())),
+                srv.to_path_buf(),
             )
         }
         "git_pull" => {
+            let srv = require_srv()?;
             let git_status = probe_git_status(Some(srv));
             if !git_status.is_git_repo {
                 bail!("当前 Server 目录不在 Git 仓库中，无法执行 git pull（请使用 update.sh）");
@@ -334,6 +510,7 @@ pub fn submit_environment_action(
                     "cd {} && git fetch --tags --prune && git pull --ff-only && git rev-parse --short HEAD",
                     shell_quote(&repo_root)
                 ),
+                srv.to_path_buf(),
             )
         }
         other => bail!("不支持的环境维护动作: {other}"),
@@ -373,12 +550,13 @@ pub fn submit_environment_action(
     let script_dir = jobs.jobs_root().join(&id);
     std::fs::create_dir_all(&script_dir)?;
 
+    std::fs::create_dir_all(&working_dir)?;
     let spec = JobSpec {
         id: id.clone(),
         kind,
         title,
         job_name: format!("gpm_{id}"),
-        working_dir: srv.to_path_buf(),
+        working_dir,
         script_dir,
         body_commands,
         project_workspace_root: None,
@@ -386,20 +564,29 @@ pub fn submit_environment_action(
         metadata: json!({
             "envAction": req.action,
             "manager": req.manager,
-            "serverRoot": srv.to_string_lossy(),
+            "serverRoot": server_root.map(|p| p.to_string_lossy().into_owned()),
         }),
     };
 
     jobs.submit_job(spec, &profile, None)
 }
 
-fn find_env_manager_binary(name: &str) -> Option<String> {
+fn find_env_manager_binary(name: &str, cgat_home: Option<&Path>) -> Option<String> {
+    if name == "micromamba"
+        && let Some(cgat) = cgat_home
+    {
+        let managed = cgat.join("bin").join("micromamba");
+        if managed.is_file() {
+            return Some(managed.to_string_lossy().into_owned());
+        }
+    }
     if let Some(found) = find_binary(name) {
         return Some(found);
     }
     let home = std::env::var("HOME").ok()?;
     let candidates = match name {
         "micromamba" => vec![
+            format!("{home}/.cgat/bin/micromamba"),
             format!("{home}/.local/bin/micromamba"),
             format!("{home}/bin/micromamba"),
             format!("{home}/micromamba/bin/micromamba"),
@@ -445,7 +632,11 @@ fn detect_module_system() -> Option<DetectedTool> {
     None
 }
 
-fn locate_managed_env_prefix(env_name: &str, managers: &[DetectedTool]) -> Option<String> {
+fn locate_managed_env_prefix(
+    env_name: &str,
+    managers: &[DetectedTool],
+    cgat_home: Option<&Path>,
+) -> Option<String> {
     if let Ok(active_prefix) = std::env::var("CONDA_PREFIX")
         && Path::new(&active_prefix)
             .file_name()
@@ -456,8 +647,24 @@ fn locate_managed_env_prefix(env_name: &str, managers: &[DetectedTool]) -> Optio
         return Some(active_prefix);
     }
 
+    if let Some(cgat) = cgat_home {
+        let managed_env = cgat.join("micromamba").join("envs").join(env_name);
+        if managed_env.join("bin").is_dir() {
+            return Some(managed_env.to_string_lossy().into_owned());
+        }
+    }
+
+    if let Ok(mamba_root) = std::env::var("MAMBA_ROOT_PREFIX") {
+        let cand = Path::new(&mamba_root).join("envs").join(env_name);
+        if cand.join("bin").is_dir() {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+    }
+
     if let Ok(home) = std::env::var("HOME") {
         let common = [
+            format!("{home}/.cgat/micromamba/envs/{env_name}"),
+            format!("{home}/.local/share/cgat-server/micromamba/envs/{env_name}"),
             format!("{home}/.local/share/micromamba/envs/{env_name}"),
             format!("{home}/micromamba/envs/{env_name}"),
             format!("{home}/miniforge3/envs/{env_name}"),
@@ -583,7 +790,7 @@ mod tests {
             path: "/opt/mamba/bin/mamba".into(),
             version: None,
         }];
-        let cmd = build_activation_command("cgat-server", Some("mamba"), None, &mamba).unwrap();
+        let cmd = build_activation_command("cgat-server", Some("mamba"), None, &mamba, None).unwrap();
         assert!(cmd.contains("mamba activate 'cgat-server'"));
 
         let micro = vec![DetectedTool {
@@ -597,9 +804,19 @@ mod tests {
             Some("micromamba"),
             Some("/envs/cgat-server"),
             &micro,
+            None,
         )
         .unwrap();
         assert!(cmd2.contains("micromamba activate '/envs/cgat-server'"));
+    }
+
+    #[test]
+    fn builds_micromamba_bootstrap_script_under_cgat_home() {
+        let script = build_micromamba_install_script(Path::new("/home/u/.cgat"));
+        assert!(script.contains("/home/u/.cgat/bin"));
+        assert!(script.contains("/home/u/.cgat/micromamba"));
+        assert!(script.contains("riceome.hzau.edu.cn/cgat/downloads/micromamba"));
+        assert!(script.contains("micro.mamba.pm/api/micromamba"));
     }
 
     #[test]
@@ -610,10 +827,12 @@ mod tests {
             .parent()
             .unwrap()
             .join("server");
-        let status = probe_managed_environment(Some(&repo_server), "cgat-server");
+        let status = probe_managed_environment(Some(&repo_server), None, "cgat-server");
         assert!(status.install_script.is_some());
         assert!(status.update_script.is_some());
         assert!(status.git_status.is_git_repo);
         assert!(status.vcs_tools.iter().any(|t| t.name == "git"));
+        assert!(status.micromamba_install_dir.ends_with(".cgat/bin"));
+        assert!(status.micromamba_root_prefix.ends_with(".cgat/micromamba"));
     }
 }

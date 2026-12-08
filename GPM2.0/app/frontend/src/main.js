@@ -9,7 +9,7 @@ import { patchLocaleMarkup } from "./ui/i18n/presentation-patch.js";
 import { renderAssemblyPage, syncAssemblyTransientInteractions, disposeAssemblyTransientInteractions } from "./ui/pages/assembly-page.js";
 import { createAppUpdater, updateWorkBusy } from "./services/app-update.js";
 import { invokeCommand, listenBackendEvent, getPendingBackendCommands, pickDirectoryPath, isHpcWebRuntime } from "./services/backend-api.js";
-import { fetchHpcCapabilities } from "./services/hpc-web-client.js";
+import { fetchHpcCapabilities, fetchManagedEnvStatus } from "./services/hpc-web-client.js";
 import { refreshHpcJobsState } from "./ui/pages/hpc-jobs-page.js";
 import { openUpdateDialog } from "./ui/shell/app-update-panel.js";
 import "./styles/app-update.css";
@@ -387,11 +387,23 @@ if (isHpcWebRuntime()) {
   void listenBackendEvent("gpm-hpc://job-update", ({ payload }) => {
     if (!payload?.id) return;
     const prev = store.getState().hpcJobs || { jobs: [] };
-    const exists = (prev.jobs || []).some(j => j.id === payload.id);
+    const prevJob = (prev.jobs || []).find(j => j.id === payload.id);
+    const exists = Boolean(prevJob);
     const nextJobs = exists
       ? prev.jobs.map(j => (j.id === payload.id ? payload : j))
       : [payload, ...(prev.jobs || [])];
     store.setState({ hpcJobs: { ...prev, jobs: nextJobs } });
+    const isEnvJob = ["env_install", "env_check", "server_update"].includes(payload.kind);
+    const becameTerminal = ["succeeded", "failed", "cancelled"].includes(payload.state)
+      && prevJob?.state !== payload.state;
+    if (isEnvJob && becameTerminal) {
+      void fetchManagedEnvStatus()
+        .then(managedEnv => {
+          const cur = store.getState().hpcJobs || {};
+          store.setState({ hpcJobs: { ...cur, managedEnv } });
+        })
+        .catch(() => {});
+    }
   }).catch(() => {});
   void listenBackendEvent("gpm-hpc://manual-refinement-imported", ({ payload }) => {
     const state = store.getState();

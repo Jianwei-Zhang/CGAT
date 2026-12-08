@@ -179,6 +179,10 @@ pub fn render_job_script(spec: &JobSpec, profile: &SchedulerProfile) -> Rendered
         let env_name = profile.conda_env.trim();
         let quoted = shell_quote(env_name);
         lines.push("# Pre-flight environment activation (auto-detect mamba / micromamba / conda)".to_string());
+        lines.push("export PATH=\"$HOME/.cgat/bin:$HOME/.local/bin:$HOME/bin:$PATH\"".to_string());
+        lines.push("if [ -d \"$HOME/.cgat/micromamba\" ] && [ -z \"${MAMBA_ROOT_PREFIX:-}\" ]; then".to_string());
+        lines.push("  export MAMBA_ROOT_PREFIX=\"$HOME/.cgat/micromamba\"".to_string());
+        lines.push("fi".to_string());
         lines.push("if command -v mamba >/dev/null 2>&1; then".to_string());
         lines.push("  eval \"$(mamba shell hook --shell bash)\"".to_string());
         lines.push(format!("  mamba activate {quoted} || conda activate {quoted} || true"));
@@ -189,7 +193,7 @@ pub fn render_job_script(spec: &JobSpec, profile: &SchedulerProfile) -> Rendered
         lines.push("  eval \"$(conda shell.bash hook)\"".to_string());
         lines.push(format!("  conda activate {quoted} || true"));
         lines.push("else".to_string());
-        lines.push(format!("  for _gpm_env_dir in \"$HOME/.local/share/micromamba/envs/{env_name}\" \"$HOME/miniforge3/envs/{env_name}\" \"$HOME/mambaforge/envs/{env_name}\" \"$HOME/miniconda3/envs/{env_name}\"; do"));
+        lines.push(format!("  for _gpm_env_dir in \"$HOME/.cgat/micromamba/envs/{env_name}\" \"$HOME/.local/share/cgat-server/micromamba/envs/{env_name}\" \"$HOME/.local/share/micromamba/envs/{env_name}\" \"$HOME/miniforge3/envs/{env_name}\" \"$HOME/mambaforge/envs/{env_name}\" \"$HOME/miniconda3/envs/{env_name}\"; do"));
         lines.push("    if [ -d \"$_gpm_env_dir/bin\" ]; then".to_string());
         lines.push("      export PATH=\"$_gpm_env_dir/bin:$PATH\"".to_string());
         lines.push("      break".to_string());

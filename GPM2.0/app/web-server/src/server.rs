@@ -429,7 +429,12 @@ async fn jobs_cancel_handler(
 
 async fn env_status_handler(State(state): State<AppState>) -> Response {
     let srv = state.server_root.clone();
-    match tokio::task::spawn_blocking(move || probe_managed_environment(srv.as_deref(), "cgat-server")).await {
+    let cgat_home = state.cgat_home.clone();
+    match tokio::task::spawn_blocking(move || {
+        probe_managed_environment(srv.as_deref(), Some(&cgat_home), "cgat-server")
+    })
+    .await
+    {
         Ok(status) => (StatusCode::OK, Json(status)).into_response(),
         Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "ENV_PROBE_ERROR", err.to_string()),
     }
@@ -441,7 +446,12 @@ async fn env_action_handler(
 ) -> Response {
     let jobs = Arc::clone(&state.jobs);
     let srv = state.server_root.clone();
-    match tokio::task::spawn_blocking(move || submit_environment_action(&jobs, srv.as_deref(), &req)).await {
+    let cgat_home = state.cgat_home.clone();
+    match tokio::task::spawn_blocking(move || {
+        submit_environment_action(&jobs, srv.as_deref(), &cgat_home, &req)
+    })
+    .await
+    {
         Ok(Ok(job)) => (StatusCode::OK, Json(json!({ "job": job }))).into_response(),
         Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, "ENV_ACTION_ERROR", format!("{err:#}")),
         Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
