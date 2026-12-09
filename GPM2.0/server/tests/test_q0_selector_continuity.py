@@ -1,4 +1,4 @@
-"""Regression tests for Q0 backbone continuity selection under GAP_SCALE = 150."""
+"""Regression tests for Q0 backbone continuity selection under GAP_SCALE = 100 (1%/gap)."""
 import unittest
 
 from server.tools.lgz_core.q0_breakpoints import SELECTOR
@@ -11,7 +11,7 @@ def _components(count: int, prefix: str = "c") -> tuple[str, ...]:
 
 class Q0SelectorContinuityTests(unittest.TestCase):
     def test_constants_and_app_selector_contract(self):
-        self.assertEqual(GAP_SCALE, 150)
+        self.assertEqual(GAP_SCALE, 100)
         # Keep v3 to preserve GPM2.0/app/backend/src/grt_package/q0_provenance.rs compatibility.
         self.assertEqual(SELECTOR, "cgat-coverage-backbone-v3")
 
@@ -60,7 +60,7 @@ class Q0SelectorContinuityTests(unittest.TestCase):
             self.assertIsNone(diag["reverted"])
 
     def test_genuinely_more_complete_multi_contig_assembly_still_wins(self):
-        # 10 extra gaps buying +15% coverage (+1.5%/gap > 1/150 ≈ 0.67%/gap) must still win.
+        # 10 extra gaps buying +15% coverage (+1.5%/gap > 1%/gap) must still win.
         ref_len = 100_000_000
         incomplete = PathScore("incomplete", _components(1, "inc_"), 80_000_000, 80_000_000)
         complete = PathScore("complete", _components(11, "cmp_"), 95_000_000, 95_000_000)
@@ -72,14 +72,14 @@ class Q0SelectorContinuityTests(unittest.TestCase):
             self.assertIs(win, complete)
             self.assertIsNone(diag["reverted"])
 
-    def test_exact_gap_scale_150_boundary_for_component_and_internal_gaps(self):
-        # For ref_len = 150_000 and +3 gaps, threshold is 3 * 150_000 / 150 = 3_000 bp (2.0% > 1% band).
-        ref_len = 150_000
-        simple = PathScore("simple", ("a",), 140_000, 140_000)
-        at_limit_components = PathScore("limit_comp", _components(4, "b_"), 143_000, 143_000)
-        above_limit_components = PathScore("above_comp", _components(4, "c_"), 143_001, 143_001)
-        at_limit_internal = PathScore("limit_int", ("d",), 143_000, 143_000, internal_gaps=3)
-        above_limit_internal = PathScore("above_int", ("e",), 143_001, 143_001, internal_gaps=3)
+    def test_exact_gap_scale_100_boundary_for_component_and_internal_gaps(self):
+        # For ref_len = 100_000 and +3 gaps, threshold is 3 * 100_000 / 100 = 3_000 bp (3.0% > 1% band).
+        ref_len = 100_000
+        simple = PathScore("simple", ("a",), 90_000, 90_000)
+        at_limit_components = PathScore("limit_comp", _components(4, "b_"), 93_000, 93_000)
+        above_limit_components = PathScore("above_comp", _components(4, "c_"), 93_001, 93_001)
+        at_limit_internal = PathScore("limit_int", ("d",), 93_000, 93_000, internal_gaps=3)
+        above_limit_internal = PathScore("above_int", ("e",), 93_001, 93_001, internal_gaps=3)
 
         for tied_or_below in (at_limit_components, at_limit_internal):
             self.assertIs(select([simple, tied_or_below], ref_len), simple)
@@ -88,38 +88,38 @@ class Q0SelectorContinuityTests(unittest.TestCase):
             self.assertIs(select([simple, strictly_above], ref_len), strictly_above)
             self.assertIs(select([strictly_above, simple], ref_len), strictly_above)
 
-    def test_guarded_select_clean_gain_and_reversion_guards_under_gap_scale_150(self):
+    def test_guarded_select_clean_gain_and_reversion_guards_under_gap_scale_100(self):
         ref_len = 100_000
         # Penalized 0-gap baseline: 100% raw oriented, 4% chimera penalty -> 96% effective.
         penalized = PathScore("penalized", ("p",), 100_000, 100_000, 0, 4_000, 4_000)
 
         # Clean replacement with 98% raw oriented (2pp loss, net_gain = 4000 - 2000 = 2000 = 2%):
-        # - 2 extra gaps: 150 * 2000 = 300_000 > 100_000 * 2 = 200_000 -> clean_gain=True -> accepted.
+        # - 1 extra gap: 100 * 2000 = 200_000 > 100_000 * 1 = 100_000 -> clean_gain=True -> accepted.
+        clean_1gap = PathScore("clean_1gap", _components(2, "c1_"), 98_000, 98_000)
+        win, diag = guarded_select([penalized, clean_1gap], ref_len)
+        self.assertIs(win, clean_1gap)
+        self.assertEqual((diag["unpenalized"], diag["penalized"], diag["reverted"]), ("penalized", "clean_1gap", None))
+
+        # - 2 extra gaps: 100 * 2000 = 200_000 <= 100_000 * 2 = 200_000 -> under GAP_SCALE=100,
+        #   penalized already disqualifies clean_2gaps inside select(adjusted), so penalized stays selected.
         clean_2gaps = PathScore("clean_2gaps", _components(3, "c2_"), 98_000, 98_000)
         win, diag = guarded_select([penalized, clean_2gaps], ref_len)
-        self.assertIs(win, clean_2gaps)
-        self.assertEqual((diag["unpenalized"], diag["penalized"], diag["reverted"]), ("penalized", "clean_2gaps", None))
-
-        # - 3 extra gaps: 150 * 2000 = 300_000 <= 100_000 * 3 = 300_000 -> under GAP_SCALE=150,
-        #   penalized already disqualifies clean_3gaps inside select(adjusted), so penalized stays selected.
-        clean_3gaps = PathScore("clean_3gaps", _components(4, "c3_"), 98_000, 98_000)
-        win, diag = guarded_select([penalized, clean_3gaps], ref_len)
         self.assertIs(win, penalized)
         self.assertEqual((diag["unpenalized"], diag["penalized"], diag["reverted"]), ("penalized", "penalized", None))
 
-        # - 3 extra gaps with +1 bp more net_gain (2001 bp): 150 * 2001 = 300_150 > 300_000 ->
-        #   clean_3gaps_plus1 survives select(adjusted) and satisfies clean_gain -> accepted.
-        clean_3gaps_plus1 = PathScore("clean_3gaps_plus1", _components(4, "c3p_"), 98_001, 98_001)
-        win, diag = guarded_select([penalized, clean_3gaps_plus1], ref_len)
-        self.assertIs(win, clean_3gaps_plus1)
+        # - 2 extra gaps with +1 bp more net_gain (2001 bp): 100 * 2001 = 200_100 > 200_000 ->
+        #   clean_2gaps_plus1 survives select(adjusted) and satisfies clean_gain -> accepted.
+        clean_2gaps_plus1 = PathScore("clean_2gaps_plus1", _components(3, "c2p_"), 98_001, 98_001)
+        win, diag = guarded_select([penalized, clean_2gaps_plus1], ref_len)
+        self.assertIs(win, clean_2gaps_plus1)
         self.assertEqual(
             (diag["unpenalized"], diag["penalized"], diag["reverted"]),
-            ("penalized", "clean_3gaps_plus1", None),
+            ("penalized", "clean_2gaps_plus1", None),
         )
 
-        # Residual penalty on replacement disables clean_gain even when net_gain/gap > 1/150.
-        impure_2gaps = PathScore("impure_2gaps", _components(3, "imp_"), 98_000, 98_000, 0, 1, 1)
-        win, diag = guarded_select([penalized, impure_2gaps], ref_len)
+        # Residual penalty on replacement disables clean_gain even when net_gain/gap > 1%.
+        impure_1gap = PathScore("impure_1gap", _components(2, "imp_"), 98_000, 98_000, 0, 1, 1)
+        win, diag = guarded_select([penalized, impure_1gap], ref_len)
         self.assertIs(win, penalized)
         self.assertEqual(diag["reverted"], "coverage_loss_gt_1pp_and_more_gaps")
 
