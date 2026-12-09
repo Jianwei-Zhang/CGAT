@@ -47,6 +47,16 @@ QUERY_CHUNK_MIN_BASES = 2_000_000
 QUERY_CHUNK_MAX_READ_POOL_BYTES = 512 * 1024 * 1024
 QUERY_CHUNK_READ_MIN_MEAN_BP = 50_000
 QUERY_CHUNK_MAX_CHUNKS = 8
+# Per-(gap, side) deterministic Top-N cap on single-sided near-gap overhang reads.
+MAX_ONE_SIDE_STRONG_PER_WING = 128
+# Per-gap Pass-1 wing-hitting polishing hint cap (collected at zero extra minimap2 cost).
+MAX_POLISH_CANDIDATES_PER_GAP = 120
+# Minimum recruited polishing reads before falling back from candidate-first to full residual pool.
+MIN_POLISH_RECRUIT_READS = 30
+# Pool binding: full SHA-256 up to 16 MiB (<20 ms); sampled head+mid+tail+stat above 16 MiB (<5 ms).
+_POOL_FULL_SHA_MAX_BYTES = 16 * 1024 * 1024
+_POOL_SAMPLE_CHUNK_BYTES = 64 * 1024
+_FASTA_SCAN_CHUNK_BYTES = 8 * 1024 * 1024
 SCRATCH_SAFETY_MARGIN_BYTES = 64 * 1024 * 1024
 _BROKER_MAX_LINE = 65536
 _LINUX = sys.platform.startswith("linux")
@@ -1255,10 +1265,10 @@ _SCRATCH_BUDGET = _ScratchBudget()
 
 
 def _estimate_library_peak_scratch_bytes(platform, pool_path, wings):
-    """Conservative worst-case peak working set (wings + screen PAFs / dual.fa + Pass-2 PAFs + Pass-2B) for one library."""
+    """Conservative worst-case peak working set (wings + screen PAF + dual.fa + Pass-2 PAFs + Pass-2B) for one library."""
     pool_bytes = _stat_file_bytes(pool_path)
-    wing_bytes = sum(len(l) + len(r) + 32 for l, r in wings.values())
-    p1_est = 2 * max(1024 * 1024, int(pool_bytes * 0.15))
+    wing_bytes = 2 * sum(len(l) + len(r) + 32 for l, r in wings.values())
+    p1_est = max(1024 * 1024, int(pool_bytes * 0.15))
     n_p2 = 4 if platform == "ont" else 2
     p2_est = n_p2 * max(1024 * 1024, int(pool_bytes * 0.35))
     hor_est = 2 * max(1024 * 1024, int(pool_bytes * 0.35)) + pool_bytes + wing_bytes
@@ -1692,7 +1702,9 @@ def _run_minimap2_wave(
             return own_res if return_reservation else None
 
         if is_chunked:
-            cap = budget if budget < 8 else max(4, min(16, budget // 2))
+            # Give each chunked minimap2 worker >=4 threads when budget >= 8
+            # instead of starving many concurrent workers at -t 2.
+            cap = budget if budget < 8 else max(2, min(8, budget // 4))
             max_workers = min(len(jobs), cap)
         else:
             max_workers = min(len(jobs), budget)
@@ -2291,6 +2303,305 @@ def located_fasta(path):
             yield name, b"".join(pieces).decode().upper(), offset
 
 
+def _find_header_offset_before(stream, seq_offset):
+    """Find the exact byte offset of the '>' header line immediately preceding seq_offset."""
+    if seq_offset <= 0:
+        return None
+    back = min(seq_offset, 4096)
+    while True:
+        start = seq_offset - back
+        stream.seek(start)
+        buf = stream.read(back)
+        if not buf or buf[-1:] != b"\n":
+            return None
+        prev_nl = buf.rfind(b"\n", 0, len(buf) - 1)
+        if prev_nl != -1:
+            return start + prev_nl + 1
+        if start == 0:
+            return 0
+        if back >= seq_offset:
+            return None
+        back = min(seq_offset, back * 2)
+
+
+def _extract_fasta_records_via_fai(path, wanted_ids, check_duplicate_ids):
+    """O(1)-seek extraction via a fresh validated .fai index, preserving exact file order.
+
+    Returns dict[name -> (seq_upper, header_offset)] or None to fall back to streaming scan.
+    Raises ValueError on duplicate IDs in check_duplicate_ids.
+    """
+    src = Path(path)
+    fai = Path(str(src) + ".fai")
+    try:
+        if not fai.is_file():
+            return None
+        src_st = src.stat()
+        fai_st = fai.stat()
+        if fai_st.st_size == 0 or fai_st.st_mtime_ns < src_st.st_mtime_ns:
+            return None
+        wanted_bytes = {w.encode("utf-8") for w in wanted_ids}
+        dup_bytes = {w.encode("utf-8") for w in check_duplicate_ids}
+        matches = []
+        seen_wanted = set()
+        last_parts = None
+        with fai.open("rb") as f_fai:
+            for raw_line in f_fai:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                parts = line.split(b"\t")
+                if len(parts) < 5 or not parts[0]:
+                    return None
+                last_parts = parts
+                raw_name = parts[0]
+                if raw_name in wanted_bytes:
+                    name_str = raw_name.decode("utf-8")
+                    if raw_name in seen_wanted:
+                        if raw_name in dup_bytes:
+                            raise ValueError("Duplicate bridge molecule ID: " + name_str)
+                        continue
+                    seq_len = int(parts[1])
+                    seq_off = int(parts[2])
+                    line_bases = int(parts[3])
+                    line_bytes = int(parts[4])
+                    if seq_len < 0 or seq_off <= 0 or line_bases <= 0 or line_bytes < line_bases:
+                        return None
+                    seen_wanted.add(raw_name)
+                    matches.append((name_str, seq_len, seq_off, line_bases, line_bytes))
+        if last_parts is None or len(seen_wanted) != len(wanted_bytes):
+            return None
+        # Verify the .fai reaches the end of the FASTA so a truncated .fai cannot hide trailing duplicates.
+        last_len = int(last_parts[1])
+        last_off = int(last_parts[2])
+        last_lb = int(last_parts[3])
+        last_lby = int(last_parts[4])
+        if last_len < 0 or last_off <= 0 or last_lb <= 0 or last_lby < last_lb or last_off > src_st.st_size:
+            return None
+        full_lines, rem = divmod(last_len, last_lb)
+        nl_pad = last_lby - last_lb
+        end_off = last_off + full_lines * last_lby + (rem + nl_pad if rem else 0)
+        if abs(src_st.st_size - end_off) > nl_pad + 4:
+            return None
+
+        results = {}
+        with src.open("rb") as f_src:
+            for name_str, seq_len, seq_off, _lb, _lby in matches:
+                hdr_off = _find_header_offset_before(f_src, seq_off)
+                if hdr_off is None:
+                    return None
+                f_src.seek(hdr_off)
+                header = f_src.readline()
+                if not header.startswith(b">"):
+                    return None
+                hdr_parts = header[1:].split()
+                if not hdr_parts or hdr_parts[0].decode("utf-8") != name_str:
+                    return None
+                if f_src.tell() != seq_off:
+                    return None
+                seq = b"".join(l.strip() for l in _record_lines(f_src)).decode("utf-8").upper()
+                if len(seq) != seq_len:
+                    return None
+                results[name_str] = (seq, hdr_off)
+        return results
+    except ValueError as exc:
+        if str(exc).startswith("Duplicate bridge molecule ID:"):
+            raise
+        return None
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+_FASTA_WS_TABLE = b" \t\r\n"
+
+
+def _scan_fasta_wanted_binary(path, wanted_ids, check_duplicate_ids):
+    """Chunked binary FASTA scanner that skips decoding 99.9% non-matching records.
+
+    Uses C-speed bytes.find(b'\\n>') over 8 MiB chunks, exits early when duplicate checking
+    is unnecessary, and evicts OS page cache windows on multi-GB files.
+    """
+    wanted_bytes = {w.encode("utf-8") for w in wanted_ids}
+    dup_set = set(check_duplicate_ids)
+    need_full_scan = bool(dup_set)
+    results = {}
+
+    fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    sequential = getattr(os, "POSIX_FADV_SEQUENTIAL", None)
+
+    def _finalize(rec_name, rec_off, rec_chunks):
+        if rec_name in results:
+            if rec_name in dup_set:
+                raise ValueError("Duplicate bridge molecule ID: " + rec_name)
+            return
+        seq = b"".join(rec_chunks).translate(None, _FASTA_WS_TABLE).decode("utf-8").upper()
+        results[rec_name] = (seq, rec_off)
+
+    with open(path, "rb") as stream:
+        fd = stream.fileno()
+        try:
+            file_size = os.fstat(fd).st_size
+        except OSError:
+            file_size = 0
+        use_fadvise = fadvise is not None and dontneed is not None and file_size >= 32 * 1024 * 1024
+        if use_fadvise and sequential is not None:
+            try:
+                fadvise(fd, 0, 0, sequential)
+            except OSError:
+                pass
+        evicted_to = 0
+
+        buf = b""
+        buf_file_off = 0
+        pos = 0
+        first_record = True
+        in_wanted = False
+        cur_name = None
+        cur_off = 0
+        cur_chunks = []
+
+        while True:
+            chunk = stream.read(_FASTA_SCAN_CHUNK_BYTES)
+            eof = not chunk
+            if pos:
+                buf = buf[pos:] + chunk if chunk else buf[pos:]
+                buf_file_off += pos
+                pos = 0
+            elif chunk:
+                buf = buf + chunk
+
+            if use_fadvise and buf_file_off - evicted_to >= 64 * 1024 * 1024:
+                try:
+                    fadvise(fd, evicted_to, buf_file_off - evicted_to, dontneed)
+                except OSError:
+                    pass
+                evicted_to = buf_file_off
+
+            if not buf:
+                if eof:
+                    if in_wanted:
+                        _finalize(cur_name, cur_off, cur_chunks)
+                    break
+                continue
+
+            if first_record:
+                if not buf.startswith(b">"):
+                    raise ValueError("Invalid bridge FASTA header")
+                nl = buf.find(b"\n", 0)
+                if nl == -1 and not eof:
+                    continue
+                hdr = buf[1 : nl if nl != -1 else len(buf)]
+                parts = hdr.split()
+                raw_id = parts[0] if parts else b""
+                first_record = False
+                cur_off = buf_file_off
+                if raw_id in wanted_bytes:
+                    in_wanted = True
+                    cur_name = raw_id.decode("utf-8")
+                    cur_chunks = []
+                else:
+                    in_wanted = False
+                pos = (nl + 1) if nl != -1 else len(buf)
+
+            while True:
+                if pos < len(buf) and buf[pos : pos + 1] == b">":
+                    next_hdr = pos
+                else:
+                    idx = buf.find(b"\n>", pos)
+                    if idx != -1:
+                        next_hdr = idx + 1
+                    else:
+                        if eof:
+                            if in_wanted:
+                                cur_chunks.append(buf[pos:])
+                                _finalize(cur_name, cur_off, cur_chunks)
+                                in_wanted = False
+                                cur_chunks = []
+                            pos = len(buf)
+                            break
+                        safe_end = len(buf) - 1
+                        if safe_end > pos:
+                            if in_wanted:
+                                cur_chunks.append(buf[pos:safe_end])
+                            pos = safe_end
+                        break
+
+                if in_wanted:
+                    cur_chunks.append(buf[pos:next_hdr])
+                    _finalize(cur_name, cur_off, cur_chunks)
+                    in_wanted = False
+                    cur_chunks = []
+                    if not need_full_scan and len(results) == len(wanted_bytes):
+                        return results
+
+                nl = buf.find(b"\n", next_hdr)
+                if nl == -1 and not eof:
+                    pos = next_hdr
+                    break
+                hdr = buf[next_hdr + 1 : nl if nl != -1 else len(buf)]
+                parts = hdr.split()
+                raw_id = parts[0] if parts else b""
+                cur_off = buf_file_off + next_hdr
+                if raw_id in wanted_bytes:
+                    in_wanted = True
+                    cur_name = raw_id.decode("utf-8")
+                    cur_chunks = []
+                else:
+                    in_wanted = False
+                pos = (nl + 1) if nl != -1 else len(buf)
+
+            if eof:
+                break
+
+        if use_fadvise and file_size > evicted_to:
+            try:
+                fadvise(fd, evicted_to, file_size - evicted_to, dontneed)
+            except OSError:
+                pass
+    return results
+
+
+def _extract_fasta_records(path, wanted_ids, *, check_duplicate_ids=frozenset()):
+    """Extract wanted FASTA records with exact header byte offsets in file order.
+
+    Prefers O(1) .fai random seeks when a fresh validated index exists; otherwise uses
+    the fast chunked binary '\\n>' scanner.
+    """
+    if not wanted_ids:
+        return {}
+    via_fai = _extract_fasta_records_via_fai(path, wanted_ids, check_duplicate_ids)
+    if via_fai is not None:
+        return via_fai
+    return _scan_fasta_wanted_binary(path, wanted_ids, check_duplicate_ids)
+
+
+def _prune_top_k_dict(bucket, cap):
+    """Prune dict[key -> score_tuple] in-place to exact deterministic Top-cap (highest score, smallest key)."""
+    if cap <= 0:
+        bucket.clear()
+        return
+    if len(bucket) <= cap:
+        return
+    top = heapq.nsmallest(
+        cap,
+        bucket.items(),
+        key=lambda kv: (tuple(-v for v in kv[1]), kv[0]),
+    )
+    bucket.clear()
+    bucket.update(top)
+
+
+def _record_top_k(bucket, key, score, cap):
+    """Record best score for key in bounded O(cap) memory while preserving exact global Top-cap."""
+    if cap <= 0:
+        return
+    prev = bucket.get(key)
+    if prev is None or score > prev:
+        bucket[key] = score
+        if len(bucket) >= max(16, cap * 4):
+            _prune_top_k_dict(bucket, cap)
+
+
 def rc(seq):
     return seq.translate(str.maketrans("ACGTRYSWKMBDHVN", "TGCAYRSWMKVHDBN"))[::-1]
 
@@ -2626,8 +2937,9 @@ def scan(
     paf_out=None,
     _defer_repeat_tail_filter=False,
     _cancel=None,
+    _polish_candidates=None,
 ):
-    """Side-independent two-pass mapping + HOR-faithful & negative-gap overlap resolution."""
+    """Combined-LR Pass-1 screen + side-independent Pass-2 mapping + HOR & negative-gap resolution."""
     found = defaultdict(list)
     pending = defaultdict(dict)
     if not wings:
@@ -2638,14 +2950,18 @@ def scan(
     thread_budget = max(1, int(threads))
     with TemporaryDirectory(dir=work) as tmp:
         tmp_dir = Path(tmp)
-        targets = {"L": tmp_dir / "wings_L.fa", "R": tmp_dir / "wings_R.fa"}
+        targets = {
+            "L": tmp_dir / "wings_L.fa",
+            "R": tmp_dir / "wings_R.fa",
+            "LR": tmp_dir / "wings_LR.fa",
+        }
         names = {}
         for i, (gap, pair) in enumerate(sorted(wings.items())):
             for side, seq in zip("LR", pair):
                 key = f"w{i}{side}"
                 names[key] = (gap, side, seq)
-        side_target_bases = {"L": 0, "R": 0}
-        side_target_counts = {"L": 0, "R": 0}
+        side_target_bases = {"L": 0, "R": 0, "LR": 0}
+        side_target_counts = {"L": 0, "R": 0, "LR": 0}
         for side in ("L", "R"):
             with targets[side].open("w") as out:
                 for key, (gap, s, seq) in names.items():
@@ -2653,7 +2969,12 @@ def scan(
                         out.write(f">{key}\n{seq}\n")
                         side_target_bases[side] += len(seq)
                         side_target_counts[side] += 1
-        base_single_part_ok = max(side_target_bases.values()) <= SINGLE_PART_TARGET_MAX_BASES
+        with targets["LR"].open("w") as out:
+            for key, (_gap, _s, seq) in names.items():
+                out.write(f">{key}\n{seq}\n")
+        side_target_bases["LR"] = side_target_bases["L"] + side_target_bases["R"]
+        side_target_counts["LR"] = side_target_counts["L"] + side_target_counts["R"]
+        base_single_part_ok = side_target_bases["LR"] <= SINGLE_PART_TARGET_MAX_BASES
         exe_key = str(Path(shutil.which("minimap2") or "").resolve()) if shutil.which("minimap2") else ""
         qualified_single_part = {}
 
@@ -2675,21 +2996,20 @@ def scan(
                 )
             return qualified_single_part[key]
 
-        # Pass 1: map L and R wing sets independently so overlapping/paralogous flanks
-        # of the SAME gap never compete against each other and zero out MAPQ.
-        p1_extra = ("--secondary=no",)
+        # Pass 1: single combined wings_LR.fa pass so each multi-100 GB read pool is scanned ONCE.
+        # Retain up to 5 secondary chains (-p 0.2) so reads spanning paralogous or negative-gap
+        # overlapping L/R wings of the SAME gap emit both w{i}L and w{i}R hits; Pass 2 then
+        # evaluates wings_L.fa and wings_R.fa independently for exact original L/R MAPQ semantics.
+        p1_extra = ("--secondary=yes", "-N", "5", "-p", "0.2")
         pass1_chunks = None
         if parallel and base_single_part_ok and thread_budget >= QUERY_CHUNK_MIN_THREADS:
             pool_bytes = _stat_file_bytes(pool)
             p1_eligible = pool_bytes >= QUERY_CHUNK_MIN_BASES and (
                 platform == "external" or pool_bytes <= QUERY_CHUNK_MAX_READ_POOL_BYTES
             )
-            if (
-                p1_eligible
-                and _is_single_part(preset, p1_extra, "L")
-                and _is_single_part(preset, p1_extra, "R")
-            ):
-                max_p1_chunks = min(QUERY_CHUNK_MAX_CHUNKS, max(2, thread_budget // 2))
+            if p1_eligible and _is_single_part(preset, p1_extra, "LR"):
+                p1_div = 4 if thread_budget >= 8 else 2
+                max_p1_chunks = min(QUERY_CHUNK_MAX_CHUNKS, max(2, thread_budget // p1_div))
                 if platform == "external":
                     pass1_chunks = _plan_whole_record_chunks_from_fasta(
                         pool,
@@ -2697,7 +3017,7 @@ def scan(
                         min_bases=QUERY_CHUNK_MIN_BASES,
                         tmp_dir=tmp_dir,
                         prefix="p1q",
-                        n_outputs=2,
+                        n_outputs=1,
                         has_cigar=False,
                     )
                 else:
@@ -2709,44 +3029,48 @@ def scan(
                         prefix="p1q",
                         max_file_bytes=QUERY_CHUNK_MAX_READ_POOL_BYTES,
                         min_mean_bp=QUERY_CHUNK_READ_MIN_MEAN_BP,
-                        n_outputs=2,
+                        n_outputs=1,
                         has_cigar=False,
                     )
 
         p1_jobs = []
-        p1_chunk_pafs = {"L": [], "R": []}
-        for side in ("L", "R"):
-            if pass1_chunks is not None:
-                for ci, cpath in enumerate(pass1_chunks["chunk_paths"]):
-                    cpaf = tmp_dir / f"screen_{side}_c{ci}.paf"
-                    p1_chunk_pafs[side].append(cpaf)
-                    p1_jobs.append(
-                        (
-                            f"directbridge.{platform}.pass1.{side}.c{ci}",
-                            targets[side],
-                            cpath,
-                            cpaf,
-                            preset,
-                            p1_extra,
-                        )
-                    )
-            else:
-                screen_paf = tmp_dir / f"screen_{side}.paf"
+        p1_chunk_pafs = []
+        screen_lr_paf = tmp_dir / "screen_LR.paf"
+        if pass1_chunks is not None:
+            for ci, cpath in enumerate(pass1_chunks["chunk_paths"]):
+                cpaf = tmp_dir / f"screen_LR_c{ci}.paf"
+                p1_chunk_pafs.append(cpaf)
                 p1_jobs.append(
                     (
-                        f"directbridge.{platform}.pass1.{side}",
-                        targets[side],
-                        pool,
-                        screen_paf,
+                        f"directbridge.{platform}.pass1.LR.c{ci}",
+                        targets["LR"],
+                        cpath,
+                        cpaf,
                         preset,
                         p1_extra,
                     )
                 )
+        else:
+            p1_jobs.append(
+                (
+                    f"directbridge.{platform}.pass1.LR",
+                    targets["LR"],
+                    pool,
+                    screen_lr_paf,
+                    preset,
+                    p1_extra,
+                )
+            )
 
         p1_chunk_res = pass1_chunks["scratch_token"] if pass1_chunks is not None else None
         p1_wave_res = None
         side_seen = defaultdict(lambda: defaultdict(dict))
-        one_side_strong = set()
+        best_span_by_side = defaultdict(lambda: {"L": {}, "R": {}})
+        one_side_cap = max(0, int(MAX_ONE_SIDE_STRONG_PER_WING))
+        one_side_by_wing = defaultdict(dict)
+        collect_polish = _polish_candidates is not None and platform != "external"
+        polish_cap = max(0, int(MAX_POLISH_CANDIDATES_PER_GAP))
+        polish_hints_by_gap = defaultdict(dict) if collect_polish else None
         try:
             p1_wave_res = _run_minimap2_wave(
                 p1_jobs,
@@ -2758,52 +3082,66 @@ def scan(
                 return_reservation=True,
             )
             if pass1_chunks is not None:
-                for side in ("L", "R"):
-                    _merge_chunk_pafs(
-                        p1_chunk_pafs[side],
-                        tmp_dir / f"screen_{side}.paf",
-                        pass1_chunks["name_to_ordinal"],
-                    )
+                _merge_chunk_pafs(
+                    p1_chunk_pafs,
+                    screen_lr_paf,
+                    pass1_chunks["name_to_ordinal"],
+                )
 
-            # Reduce Pass 1 in exact original L then R order.
-            for side in ("L", "R"):
-                screen_paf = tmp_dir / f"screen_{side}.paf"
-                if paf_out is not None:
-                    paf_out[screen_paf.name] = screen_paf.read_bytes()
-                with screen_paf.open() as stream:
-                    for line in stream:
-                        f = line.rstrip().split("\t")
-                        qlen, qs, qe = int(f[1]), int(f[2]), int(f[3])
-                        strand = f[4]
-                        tlen, ts, te = int(f[6]), int(f[7]), int(f[8])
-                        mq = int(f[11])
-                        span = min(qe - qs, te - ts)
-                        if 10 <= mq < 255 and span >= 1800:
-                            gap, _, _ = names[f[5]]
-                            prev_mq = side_seen[f[0]][(gap, strand)].get(side, 0)
-                            if mq > prev_mq:
-                                side_seen[f[0]][(gap, strand)][side] = mq
-                        if (
-                            platform != "external"
-                            and 45 <= mq < 255
-                            and span >= 4500
-                            and qlen >= 12000
-                        ):
-                            near_gap = (tlen - te <= edge) if side == "L" else (ts <= edge)
-                            overhang = (
-                                (qlen - qe if strand == "+" else qs)
-                                if side == "L"
-                                else (qs if strand == "+" else qlen - qe)
+            demux_paf = {"L": [], "R": []} if paf_out is not None else None
+            if paf_out is not None:
+                paf_out[screen_lr_paf.name] = screen_lr_paf.read_bytes()
+            with screen_lr_paf.open() as stream:
+                for line in stream:
+                    f = line.rstrip().split("\t")
+                    qname = f[0]
+                    qlen, qs, qe = int(f[1]), int(f[2]), int(f[3])
+                    strand = f[4]
+                    tname = f[5]
+                    tlen, ts, te = int(f[6]), int(f[7]), int(f[8])
+                    mq = int(f[11])
+                    span = min(qe - qs, te - ts)
+                    gap, side, _ = names[tname]
+                    if demux_paf is not None:
+                        demux_paf[side].append(line.encode("utf-8"))
+                    if 0 <= mq < 255 and span >= 1800:
+                        prev = side_seen[qname][(gap, strand)].get(side)
+                        if prev is None or (mq, span) > prev:
+                            side_seen[qname][(gap, strand)][side] = (mq, span)
+                        prev_sp = best_span_by_side[qname][side].get(gap, 0)
+                        if span > prev_sp:
+                            best_span_by_side[qname][side][gap] = span
+                    if (
+                        platform != "external"
+                        and one_side_cap > 0
+                        and 45 <= mq < 255
+                        and span >= 4500
+                        and qlen >= 12000
+                    ):
+                        near_gap = (tlen - te <= edge) if side == "L" else (ts <= edge)
+                        overhang = (
+                            (qlen - qe if strand == "+" else qs)
+                            if side == "L"
+                            else (qs if strand == "+" else qlen - qe)
+                        )
+                        if near_gap and overhang >= 4500:
+                            _record_top_k(
+                                one_side_by_wing[(gap, side)],
+                                qname,
+                                (mq, overhang, span, qlen),
+                                one_side_cap,
                             )
-                            if near_gap and overhang >= 4500:
-                                one_side_strong.add(f[0])
+                    if collect_polish and polish_cap > 0 and 20 <= mq < 255 and span >= 500:
+                        _record_top_k(polish_hints_by_gap[gap], qname, (span, mq), polish_cap)
+            if demux_paf is not None:
+                paf_out["screen_L.paf"] = b"".join(demux_paf["L"])
+                paf_out["screen_R.paf"] = b"".join(demux_paf["R"])
         finally:
-            for side in ("L", "R"):
-                for p in (tmp_dir / f"screen_{side}.paf", *p1_chunk_pafs[side]):
-                    try:
-                        p.unlink()
-                    except OSError:
-                        pass
+            for p in (screen_lr_paf, *p1_chunk_pafs):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
             if pass1_chunks is not None:
                 for p in pass1_chunks["chunk_paths"]:
                     try:
@@ -2813,23 +3151,66 @@ def scan(
             _SCRATCH_BUDGET.release(p1_wave_res)
             _SCRATCH_BUDGET.release(p1_chunk_res)
 
-        dual_ids = {
-            q
-            for q, gap_sides in side_seen.items()
-            if any(len(sides) == 2 and max(sides.values()) >= 20 for sides in gap_sides.values())
-        } | one_side_strong
-        if not dual_ids:
+        dual_side_hits = set()
+        for q, gap_sides in side_seen.items():
+            q_best = best_span_by_side[q]
+            l_spans = q_best["L"]
+            r_spans = q_best["R"]
+            for (gap, _strand), sides in gap_sides.items():
+                if len(sides) != 2:
+                    continue
+                mq_l, sp_l = sides["L"]
+                mq_r, sp_r = sides["R"]
+                if min(mq_l, mq_r) >= 10 and max(mq_l, mq_r) >= 20:
+                    dual_side_hits.add(q)
+                    break
+                # Paralogous/overlapping L & R wings of the same gap can lower Pass-1 MAPQ
+                # under combined wings_LR.fa; accept when `gap` is uniquely dominant on both
+                # sides so Pass-2 evaluates independent wings_L.fa / wings_R.fa MAPQ.
+                l_dom = sp_l == max(l_spans.values()) and not any(
+                    g2 != gap and sp2 >= int(sp_l * 0.85) for g2, sp2 in l_spans.items()
+                )
+                r_dom = sp_r == max(r_spans.values()) and not any(
+                    g2 != gap and sp2 >= int(sp_r * 0.85) for g2, sp2 in r_spans.items()
+                )
+                if l_dom and r_dom:
+                    dual_side_hits.add(q)
+                    break
+        side_seen.clear()
+        best_span_by_side.clear()
+
+        one_side_strong = set()
+        for bucket in one_side_by_wing.values():
+            _prune_top_k_dict(bucket, one_side_cap)
+            one_side_strong.update(bucket)
+        one_side_by_wing.clear()
+
+        dual_ids = dual_side_hits | one_side_strong
+        polish_hint_ids = set()
+        if polish_hints_by_gap is not None:
+            for bucket in polish_hints_by_gap.values():
+                _prune_top_k_dict(bucket, polish_cap)
+                polish_hint_ids.update(bucket)
+            polish_hints_by_gap.clear()
+
+        extract_ids = dual_ids | polish_hint_ids
+        if not extract_ids:
             return found
 
-        # Stream pool once: cache candidate records with exact original byte offsets
-        # BEFORE writing dual.fa so we can reserve dual.fa + Pass-2 working set atomically together.
-        # Only track duplicates among candidate hits (O(|dual_ids|) RAM).
-        dual_records = {}
-        for name, seq, offset in located_fasta(pool):
-            if name in dual_ids:
-                if name in dual_records:
-                    raise ValueError("Duplicate bridge molecule ID: " + name)
-                dual_records[name] = (seq, offset)
+        # Fast extraction: O(1) .fai seeks when a fresh validated index exists, else chunked
+        # binary '\n>' scan skipping decode/copy of 99.9% non-matching records.
+        extracted_records = _extract_fasta_records(
+            pool, extract_ids, check_duplicate_ids=dual_ids
+        )
+        if _polish_candidates is not None and platform != "external":
+            _polish_candidates.update(extracted_records)
+        if not dual_ids:
+            return found
+        dual_records = {
+            name: extracted_records[name]
+            for name in extracted_records
+            if name in dual_ids
+        }
 
         # Pass 2: exact base-level CIGAR (--eqx) on candidate subset.
         # For ONT, run both map-ont and asm20 so divergent satellite chaining in map-ont
@@ -2866,7 +3247,7 @@ def scan(
                     _is_single_part(p2, p2_extra_for(p2), side) for p2 in presets_pass2 for side in ("L", "R")
                 ):
                     base_jobs = len(presets_pass2) * 2
-                    max_p2_chunks = min(QUERY_CHUNK_MAX_CHUNKS, max(2, thread_budget // max(2, base_jobs // 2)))
+                    max_p2_chunks = min(QUERY_CHUNK_MAX_CHUNKS, max(2, thread_budget // max(2, base_jobs)))
                     pass2_chunks = _plan_whole_record_chunks_from_records(
                         dual_records,
                         max_chunks=max_p2_chunks,
@@ -3468,6 +3849,40 @@ def _record_lines(stream):
         yield line
 
 
+def _weighted_library_threads(pools, total_threads):
+    """Partition total_threads across libraries proportionally to file size, summing to total_threads."""
+    n = len(pools)
+    if n <= 1 or total_threads <= n:
+        shares = _split_threads(total_threads, n)
+        if n == 2 and pools[0][0] == "hifi" and pools[1][0] == "ont":
+            shares = sorted(shares)
+        return shares
+    try:
+        sizes = [max(1, _stat_file_bytes(p)) for _, p in pools]
+    except OSError:
+        shares = _split_threads(total_threads, n)
+        if n == 2 and pools[0][0] == "hifi" and pools[1][0] == "ont":
+            shares = sorted(shares)
+        return shares
+    if max(sizes) * 10 <= min(sizes) * 11:
+        shares = _split_threads(total_threads, n)
+        if n == 2 and pools[0][0] == "hifi" and pools[1][0] == "ont":
+            shares = sorted(shares)
+        return shares
+    total_sz = sum(sizes)
+    floor_each = max(1, total_threads // (n * 2))
+    shares = [max(floor_each, int(round(total_threads * (sz / total_sz)))) for sz in sizes]
+    while sum(shares) > total_threads:
+        idx = max(range(n), key=lambda i: (shares[i], -i))
+        if shares[idx] <= 1:
+            break
+        shares[idx] -= 1
+    while sum(shares) < total_threads:
+        idx = max(range(n), key=lambda i: (sizes[i] / max(1, shares[i]), i))
+        shares[idx] += 1
+    return shares
+
+
 def scan_libraries(
     pools,
     wings,
@@ -3479,6 +3894,7 @@ def scan_libraries(
     baseline=None,
     alternatives=None,
     parallel=True,
+    _polish_candidates=None,
 ):
     """Scan ordered read libraries (e.g., HiFi and ONT), concurrently when budget allows.
 
@@ -3492,17 +3908,23 @@ def scan_libraries(
     defer_filter = bool(baseline)
     can_defer = _accepts_kwarg(scan, "_defer_repeat_tail_filter")
     can_cancel = _accepts_kwarg(scan, "_cancel")
+    can_polish = _polish_candidates is not None and _accepts_kwarg(scan, "_polish_candidates")
     if len(pools) == 1 or not parallel or total_threads <= 1 or (defer_filter and not can_defer):
         for platform, pool in pools:
             kwargs = {"baseline": baseline, "alternatives": alternatives}
             if not parallel:
                 kwargs["parallel"] = False
+            if can_polish:
+                lib_pol = {}
+                kwargs["_polish_candidates"] = lib_pol
             res = scan(pool, wings, platform, edge, budget, total_threads, work, **kwargs)
+            if can_polish and lib_pol:
+                _polish_candidates.setdefault(platform, {}).update(lib_pol)
             for g, rows in res.items():
                 found[g].extend(rows)
         return found
 
-    # Estimate combined worst-case scratch working set (wings + screen PAFs / dual.fa + Pass-2 PAFs)
+    # Estimate combined worst-case scratch working set (wings + screen PAF + dual.fa + Pass-2 PAFs)
     # across all libraries sharing `work`. If free space cannot fit all libraries simultaneously,
     # run them sequentially (each releasing all its temporary files before the next starts) so
     # concurrent dual.fa + Pass-2 working sets can never trigger ENOSPC when each library fits alone.
@@ -3517,6 +3939,10 @@ def scan_libraries(
 
     if not fits_concurrent_scratch:
         for platform, pool in pools:
+            kwargs = {"baseline": baseline, "alternatives": alternatives}
+            if can_polish:
+                lib_pol = {}
+                kwargs["_polish_candidates"] = lib_pol
             res = scan(
                 pool,
                 wings,
@@ -3525,18 +3951,18 @@ def scan_libraries(
                 budget,
                 total_threads,
                 work,
-                baseline=baseline,
-                alternatives=alternatives,
+                **kwargs,
             )
+            if can_polish and lib_pol:
+                _polish_candidates.setdefault(platform, {}).update(lib_pol)
             for g, rows in res.items():
                 found[g].extend(rows)
         return found
 
-    shares = _split_threads(total_threads, len(pools))
-    if len(pools) == 2 and pools[0][0] == "hifi" and pools[1][0] == "ont":
-        shares = sorted(shares)
+    shares = _weighted_library_threads(pools, total_threads)
     per_lib_results = [None] * len(pools)
     per_lib_alts = [({} if alternatives is not None else None) for _ in pools]
+    per_lib_polish = [({} if can_polish else None) for _ in pools]
     lib_cancel = _CancelToken()
 
     def run_one(idx):
@@ -3548,6 +3974,8 @@ def scan_libraries(
             kwargs["_defer_repeat_tail_filter"] = True
         if can_cancel:
             kwargs["_cancel"] = lib_cancel
+        if can_polish:
+            kwargs["_polish_candidates"] = per_lib_polish[idx]
         return scan(pool, wings, platform, edge, budget, shares[idx], work, **kwargs)
 
     with ThreadPoolExecutor(max_workers=len(pools)) as executor:
@@ -3573,7 +4001,10 @@ def scan_libraries(
     # proof set it would have observed in serial execution.
     acc_alts = None if alternatives is None else alternatives
     for i in range(len(pools)):
+        platform, _pool = pools[i]
         res = per_lib_results[i] or {}
+        if can_polish and per_lib_polish[i]:
+            _polish_candidates.setdefault(platform, {}).update(per_lib_polish[i])
         if acc_alts is not None and per_lib_alts[i]:
             for g, plans in per_lib_alts[i].items():
                 acc_alts.setdefault(g, []).extend(plans)
@@ -3924,12 +4355,76 @@ def _seek_record(pool_path, offset, expected_id, expected_sha=None):
     return seq
 
 
-def _recruit_polishing_pointers(pools, drafts, exclude_ids_by_gap, threads, work, *, parallel=True):
-    """Recruit up to 60 unique MAPQ>=20 polishing read pointers per gap in one batched pass."""
+def _is_verified_read_subtracted_pool(path):
+    """True when `path` resides alongside a read-subtraction.json receipt."""
+    try:
+        return (Path(path).resolve().parent / "read-subtraction.json").is_file()
+    except OSError:
+        return False
+
+
+def _select_polish_hits_from_paf(paf, names, exclude_ids_by_gap, allowed_gaps, already_ids_by_gap, existing_counts):
+    """Parse one polish-recruitment PAF and choose up to remaining slots (<=60) per allowed gap."""
+    by_read = defaultdict(list)
+    with paf.open() as stream:
+        for line in stream:
+            f = line.rstrip().split("\t")
+            mq = int(f[11])
+            if 20 <= mq < 255:
+                g, _blen = names[f[5]]
+                by_read[f[0]].append((g, int(f[10]), mq))
+    wanted_by_gap = defaultdict(list)
+    for rid, hits in by_read.items():
+        gaps_hit = {g for g, _, _ in hits}
+        if len(gaps_hit) == 1:
+            g, span, mq = max(hits, key=lambda x: (x[1], x[2]))
+            if g not in allowed_gaps:
+                continue
+            if rid in exclude_ids_by_gap.get(g, set()) or rid in already_ids_by_gap.get(g, set()):
+                continue
+            wanted_by_gap[g].append((span, mq, rid))
+    wanted_ids = set()
+    chosen_per_gap = {}
+    for g, items in wanted_by_gap.items():
+        slots = max(0, 60 - existing_counts.get(g, 0))
+        if slots <= 0:
+            continue
+        top = [rid for _, _, rid in sorted(items, reverse=True)[:slots]]
+        if top:
+            chosen_per_gap[g] = set(top)
+            wanted_ids.update(top)
+    return wanted_ids, chosen_per_gap
+
+
+def _recruit_polishing_pointers(
+    pools,
+    drafts,
+    exclude_ids_by_gap,
+    threads,
+    work,
+    *,
+    parallel=True,
+    candidate_pools=None,
+    working_pools=None,
+):
+    """Recruit up to 60 unique MAPQ>=20 polishing read pointers per gap.
+
+    Fast two-stage recruitment:
+    1) Candidate-first: map the already-extracted compact Pass-1 candidate records against
+       drafts.fa (<5 s, zero full-pool scan, reusing known byte offsets directly).
+    2) Residual fallback: only for gaps still below MIN_POLISH_RECRUIT_READS (30), map the
+       active residual pool (`working_pools` when provided, else `pools`) and extract only
+       the chosen offsets via O(1) .fai seek / fast binary scanner. Never re-scans an
+       unsubtracted 200+ GB parent FASTA when `working_pools` is a verified read-subtracted
+       residual pool.
+    """
     result = defaultdict(list)
     active = {g: seq for g, seq in drafts.items() if seq and _top_kmer_fraction(seq) < REPEAT_TOP_KMER_FRAC}
     if not active or not pools:
         return result
+    from_working = working_pools is not None and working_pools != pools
+    recruited_ids = defaultdict(set)  # gap -> set of (platform, rid)
+
     with TemporaryDirectory(dir=work) as tmp:
         tmp_dir = Path(tmp)
         ref = tmp_dir / "drafts.fa"
@@ -3939,60 +4434,135 @@ def _recruit_polishing_pointers(pools, drafts, exclude_ids_by_gap, threads, work
                 key = f"b{i}"
                 names[key] = (g, len(seq))
                 out.write(f">{key}\n{seq}\n")
-        paf_by_idx = []
-        wave_jobs = []
-        for idx, (platform, pool) in enumerate(pools):
-            preset = "map-hifi" if platform == "hifi" else "map-ont"
-            paf = tmp_dir / f"polish_{idx}_{platform}.paf"
-            paf_by_idx.append((platform, pool, paf))
-            wave_jobs.append(
-                (
-                    f"directbridge.polish_recruit.{platform}",
-                    ref,
-                    pool,
-                    paf,
-                    preset,
-                    ("--secondary=no",),
+
+        # Stage 1: Fast candidate-first recruitment using Pass-1 extracted records in RAM.
+        if candidate_pools:
+            ordered_platforms = [p for p, _ in (working_pools if working_pools is not None else pools)]
+            cand_jobs = []
+            cand_entries = []
+            for idx, platform in enumerate(ordered_platforms):
+                records = candidate_pools.get(platform)
+                if not records:
+                    continue
+                cand_fa = tmp_dir / f"polish_cand_{idx}_{platform}.fa"
+                with cand_fa.open("w") as out:
+                    for rid, (seq, _off) in records.items():
+                        out.write(f">{rid}\n{seq}\n")
+                paf = tmp_dir / f"polish_cand_{idx}_{platform}.paf"
+                preset = "map-hifi" if platform == "hifi" else "map-ont"
+                cand_entries.append((platform, records, paf))
+                cand_jobs.append(
+                    (
+                        f"directbridge.polish_cand.{platform}",
+                        ref,
+                        cand_fa,
+                        paf,
+                        preset,
+                        ("--secondary=no",),
+                    )
                 )
-            )
-        _run_minimap2_wave(wave_jobs, threads, parallel=parallel)
-        for platform, pool, paf in paf_by_idx:
-            by_read = defaultdict(list)
-            with paf.open() as stream:
-                for line in stream:
-                    f = line.rstrip().split("\t")
-                    mq = int(f[11])
-                    if 20 <= mq < 255:
-                        g, blen = names[f[5]]
-                        by_read[f[0]].append((g, int(f[10]), mq))
-            wanted_by_gap = defaultdict(list)
-            for rid, hits in by_read.items():
-                gaps_hit = {g for g, _, _ in hits}
-                if len(gaps_hit) == 1:
-                    g, span, mq = max(hits, key=lambda x: (x[1], x[2]))
-                    if rid not in exclude_ids_by_gap.get(g, set()):
-                        wanted_by_gap[g].append((span, mq, rid))
-            wanted_ids = set()
-            chosen_per_gap = {}
-            for g, items in wanted_by_gap.items():
-                top = [rid for _, _, rid in sorted(items, reverse=True)[:60]]
-                chosen_per_gap[g] = set(top)
-                wanted_ids.update(top)
-            if not wanted_ids:
-                continue
-            offsets = {}
-            for rid, seq, off in located_fasta(pool):
-                if rid in wanted_ids:
-                    offsets[rid] = (off, sha(seq))
-                    if len(offsets) == len(wanted_ids):
-                        break
-            for g, rset in chosen_per_gap.items():
-                for rid in sorted(rset):
-                    if rid in offsets and len(result[g]) < 60:
-                        off, digest = offsets[rid]
-                        result[g].append(
-                            dict(platform=platform, id=rid, record_offset=off, sha256=digest)
-                        )
+            if cand_jobs:
+                _run_minimap2_wave(cand_jobs, threads, parallel=parallel)
+                for platform, records, paf in cand_entries:
+                    already_plat = {
+                        g: {r for p0, r in rset if p0 == platform}
+                        for g, rset in recruited_ids.items()
+                    }
+                    existing_counts = {g: len(rows) for g, rows in result.items()}
+                    wanted_ids, chosen_per_gap = _select_polish_hits_from_paf(
+                        paf,
+                        names,
+                        exclude_ids_by_gap,
+                        active,
+                        already_plat,
+                        existing_counts,
+                    )
+                    if not wanted_ids:
+                        continue
+                    for g, rset in chosen_per_gap.items():
+                        for rid in sorted(rset):
+                            if rid in records and len(result[g]) < 60:
+                                seq, off = records[rid]
+                                entry = dict(
+                                    platform=platform,
+                                    id=rid,
+                                    record_offset=off,
+                                    sha256=sha(seq),
+                                )
+                                if from_working:
+                                    entry["pool"] = "working"
+                                result[g].append(entry)
+                                recruited_ids[g].add((platform, rid))
+
+        # Stage 2: Fallback ONLY for gaps still below MIN_POLISH_RECRUIT_READS.
+        min_needed = max(0, int(MIN_POLISH_RECRUIT_READS))
+        needy_gaps = {g for g in active if len(result[g]) < min_needed}
+        if not needy_gaps:
+            return result
+
+        # Prefer the read-subtracted residual working_pools (retains 100% of gap/unmapped reads)
+        # instead of scanning a 200+ GB raw parent_fasta.
+        stage2_pools = working_pools if working_pools is not None else pools
+        stage2_from_working = from_working and stage2_pools is working_pools
+
+        def _scan_pool_wave(scan_pools, target_gaps, tag_working, tag_prefix):
+            paf_by_idx = []
+            wave_jobs = []
+            for idx, (platform, pool) in enumerate(scan_pools):
+                preset = "map-hifi" if platform == "hifi" else "map-ont"
+                paf = tmp_dir / f"{tag_prefix}_{idx}_{platform}.paf"
+                paf_by_idx.append((platform, pool, paf))
+                wave_jobs.append(
+                    (
+                        f"directbridge.{tag_prefix}.{platform}",
+                        ref,
+                        pool,
+                        paf,
+                        preset,
+                        ("--secondary=no",),
+                    )
+                )
+            _run_minimap2_wave(wave_jobs, threads, parallel=parallel)
+            for platform, pool, paf in paf_by_idx:
+                already_plat = {
+                    g: {r for p0, r in rset if p0 == platform}
+                    for g, rset in recruited_ids.items()
+                }
+                existing_counts = {g: len(rows) for g, rows in result.items()}
+                wanted_ids, chosen_per_gap = _select_polish_hits_from_paf(
+                    paf,
+                    names,
+                    exclude_ids_by_gap,
+                    target_gaps,
+                    already_plat,
+                    existing_counts,
+                )
+                if not wanted_ids:
+                    continue
+                extracted = _extract_fasta_records(pool, wanted_ids, check_duplicate_ids=frozenset())
+                for g, rset in chosen_per_gap.items():
+                    for rid in sorted(rset):
+                        if rid in extracted and len(result[g]) < 60:
+                            seq, off = extracted[rid]
+                            entry = dict(
+                                platform=platform,
+                                id=rid,
+                                record_offset=off,
+                                sha256=sha(seq),
+                            )
+                            if tag_working:
+                                entry["pool"] = "working"
+                            result[g].append(entry)
+                            recruited_ids[g].add((platform, rid))
+
+        _scan_pool_wave(stage2_pools, needy_gaps, stage2_from_working, "polish_recruit")
+
+        # Only if working_pools is NOT a verified read-subtracted residual pool AND a gap still
+        # has 0 polishing reads, fall back to `pools` (e.g., synthetic caller passing distinct pools).
+        if stage2_from_working:
+            still_empty = {g for g in needy_gaps if not result[g]}
+            if still_empty and not all(_is_verified_read_subtracted_pool(p) for _, p in stage2_pools):
+                _scan_pool_wave(pools, still_empty, False, "polish_parent")
     return result
 
 
@@ -4003,19 +4573,51 @@ def _resolve_read_pool(base, directory, platform):
     return (Path(directory) / "processed_reads" / f"{platform}_reads.fa").resolve()
 
 
-def _pool_binding(path):
+def _sampled_pool_sha256(path, size, mtime_ns):
+    """Fast (<5 ms) head + middle + tail sampled SHA-256 fingerprint for >16 MiB pools."""
+    chunk = _POOL_SAMPLE_CHUNK_BYTES
+    h = hashlib.sha256()
+    h.update(f"sampled-v1:{size}:{mtime_ns}:".encode("ascii"))
+    with open(path, "rb") as f:
+        head = f.read(chunk)
+        h.update(head)
+        mid = max(0, (size - chunk) // 2)
+        f.seek(mid)
+        h.update(f.read(chunk))
+        tail = max(0, size - chunk)
+        f.seek(tail)
+        h.update(f.read(chunk))
+    return h.hexdigest()
+
+
+def _pool_binding(path, *, force_full=False):
     from FamilyTools import content_hash
     path = Path(path).resolve(strict=True)
-    meta = {'size':path.stat().st_size, 'sha256':content_hash(path)}
-    receipts = {name:content_hash(path.parent/name) for name in
-                ('read-subtraction.json', 'conversion.json', 'manifest.json') if (path.parent/name).is_file()}
+    st = path.stat()
+    use_full = (
+        force_full
+        or st.st_size <= _POOL_FULL_SHA_MAX_BYTES
+        or os.environ.get("CGAT_STRICT_VERIFY") == "1"
+    )
+    if use_full:
+        meta = {'size': st.st_size, 'sha256': content_hash(path)}
+    else:
+        meta = {
+            'size': st.st_size,
+            'sha256': _sampled_pool_sha256(path, st.st_size, st.st_mtime_ns),
+            'binding_mode': 'sampled-v1',
+            'mtime_ns': st.st_mtime_ns,
+        }
+    receipts = {name: content_hash(path.parent / name) for name in
+                ('read-subtraction.json', 'conversion.json', 'manifest.json') if (path.parent / name).is_file()}
     if receipts:
         meta['receipt_sha256'] = receipts
     return meta
 
 
 def _verify_pool(path, meta):
-    if _pool_binding(path) != meta:
+    force_full = isinstance(meta, dict) and meta.get('binding_mode') != 'sampled-v1'
+    if _pool_binding(path, force_full=force_full) != meta:
         raise ValueError('Changed prepared read pool; regenerate bridge plan: ' + str(path))
 
 
@@ -4057,6 +4659,7 @@ def batch_read_plan(
     target_wings = {g: w for g, w in all_wings.items() if g not in set(skip_gaps)}
     found = defaultdict(list)
     alternatives={}
+    polish_candidates = {}
     if target_wings:
         found = scan_libraries(
             pools,
@@ -4068,6 +4671,7 @@ def batch_read_plan(
             baseline=baseline,
             alternatives=alternatives,
             parallel=parallel,
+            _polish_candidates=polish_candidates,
         )
 
     # Nominate draft bridges to recruit library-wide polishing reads in one batched pass.
@@ -4084,9 +4688,15 @@ def batch_read_plan(
         if choice and choice[0]["length"] > 0:
             drafts[g] = choice[0]["seq"]
     recruit_kwargs = {} if parallel else {"parallel": False}
+    if drafts and _accepts_kwarg(_recruit_polishing_pointers, "candidate_pools"):
+        if polish_candidates:
+            recruit_kwargs["candidate_pools"] = polish_candidates
+        if polish != pools:
+            recruit_kwargs["working_pools"] = pools
     polish_ptrs = _recruit_polishing_pointers(
         polish, drafts, exclude_ids, threads, directory, **recruit_kwargs
     )
+    polish_candidates.clear()
     locus_cache = _batch_locus_census(jobs, found, all_wings, dict(pools), baseline)
     for p,path in pools:
         _verify_pool(path, pool_meta[p])
@@ -4328,13 +4938,14 @@ def _certify_locus(base, wings, group, local, cache):
         raise ValueError("Invalid gap locus")
     if not Path(path).is_file() or Path(path).stat().st_size == 0:
         raise ValueError("Missing or empty baseline genome for locus proof")
-    digest = fast_file_fingerprint(path)
+    stat_digest = fast_file_fingerprint(path)
+    proof_digest = content_hash(path)
     expected_base = getattr(base, 'locus_baseline_sha256', None)
-    if expected_base is not None and expected_base != digest and expected_base != content_hash(path):
+    if expected_base is not None and expected_base != stat_digest and expected_base != proof_digest:
         raise ValueError("Baseline changed since search preparation")
     nominations = [m for row in group if (m := _nominate_molecule(row, local[row['platform'], row['id']], wings, span))]
     words = _probe_words(nominations)
-    if cache is not None and cache['baseline_sha256'] != digest:
+    if cache is not None and cache['baseline_sha256'] not in (stat_digest, proof_digest):
         raise ValueError('Changed read bridge locus census')
     cached = cache['locations'] if cache is not None else {}
     locations = {w: cached[w] for w in words & cached.keys()}
@@ -4351,7 +4962,7 @@ def _certify_locus(base, wings, group, local, cache):
                 break
         else:
             certified.append(m)
-    return dict(policy='outer-probes-v1', baseline_sha256=digest, chromosome=chrom,
+    return dict(policy='outer-probes-v1', baseline_sha256=proof_digest, chromosome=chrom,
                 gap_span0=list(span), molecules=certified)
 
 
@@ -4459,7 +5070,7 @@ def read_bridge(search, base, wings):
                 polish_paths[p] = path
         for ptr in rplan.get("polishing_reads", []):
             p = ptr["platform"]
-            ppath = polish_paths[p]
+            ppath = pool_paths[p] if ptr.get("pool") == "working" else polish_paths[p]
             pseq = _seek_record(ppath, ptr["record_offset"], ptr["id"], ptr["sha256"])
             if (p, ptr["id"]) in local and local[p, ptr["id"]] not in (pseq, rc(pseq)):
                 raise ValueError("Conflicting molecule sequences: " + ptr["id"])

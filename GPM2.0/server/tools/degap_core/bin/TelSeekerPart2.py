@@ -189,12 +189,29 @@ def read_fasta(fasta_file: Path) -> Dict[str, str]:
     return sequences
 
 
+def detect_workspace_read_type(work_dir: Optional[Path], fallback_dir: Optional[Path] = None) -> Optional[str]:
+    """Infer telomere read pool platform ('hifi', 'ont', or 'mixed') from workspace stat files."""
+    for directory in (work_dir, fallback_dir):
+        if directory is None:
+            continue
+        base = Path(directory)
+        has_ont = (base / "ONT.reads.stat").exists()
+        has_hifi = (base / "HiFi.reads.stat").exists()
+        if has_ont and has_hifi:
+            return "mixed"
+        if has_ont:
+            return "ont"
+        if has_hifi:
+            return "hifi"
+    return None
+
+
 class ConnectionChecker:
     """
-    Handles sequence connection checking using MUMmer alignment.
+    Handles sequence connection checking using minimap2 (default) or MUMmer alignment.
     
     This class provides methods for:
-    - Running MUMmer alignment between sequences
+    - Running minimap2 (or legacy MUMmer) alignment between sequences
     - Checking if sequences can connect based on alignment criteria
     - Creating linked sequences from successful connections
     
@@ -203,7 +220,9 @@ class ConnectionChecker:
     - Extension validation (extended sequence vs terminal sequence)
     """
     
-    def __init__(self, edge: int = 500, min_alignment_length: int = 10000, min_identity: float = 80.0, *, strict_tools=False, cache_directory=None):
+    def __init__(self, edge: int = 500, min_alignment_length: int = 10000, min_identity: float = 80.0, *,
+                 strict_tools=False, cache_directory=None, aligner=None, read_type=None, preset=None,
+                 threads: int = 1):
         """
         Initialize connection checker.
         
@@ -211,22 +230,40 @@ class ConnectionChecker:
             edge: Edge tolerance for boundary checking (bp)
             min_alignment_length: Minimum alignment length required (bp)
             min_identity: Minimum alignment identity required (%)
+            strict_tools: Enforce cached, receipt-verified tool stages
+            cache_directory: Optional cache directory for strict tool stages
+            aligner: Optional aligner backend ('minimap2' or 'nucmer'; defaults to DEGAP_TEL_ALIGNER or 'minimap2')
+            read_type: Optional sequence type ('hifi', 'ont', 'mixed', 'contig') for minimap2 preset selection
+            preset: Optional explicit minimap2 preset (overrides read_type mapping)
+            threads: Threads for standalone minimap2 execution (default: 1)
         """
+        from TelomereTargets import resolve_tel_aligner, select_minimap2_preset
         self.strict_tools = strict_tools
         self.cache_directory = Path(cache_directory) if cache_directory is not None else None
         self.edge = edge
         self.min_alignment_length = min_alignment_length
         self.min_identity = min_identity
+        self.aligner_name = resolve_tel_aligner(aligner)
+        self.read_type = read_type
+        self.preset = select_minimap2_preset(read_type=read_type, preset=preset) if self.aligner_name == "minimap2" else None
+        self.threads = max(1, int(threads))
     
     def _checked_alignment(self, reference, query, prefix):
         from ExtensionFamilies import fingerprint
         from FamilyOverlap import MummerOverlap
         from FamilyTools import content_hash
+        from TelomereTargets import Minimap2TelomereAligner, paf_to_coords
+        reference, query, prefix = Path(reference), Path(query), Path(prefix)
         if not reference.is_file() or not query.is_file():
             raise FileNotFoundError(f"Missing telomere alignment input: {reference}, {query}")
         cache = self.cache_directory or prefix.parent
         if not hasattr(self, "_family_aligner"):
-            self._family_aligner = MummerOverlap(cache, self.edge)
+            if self.aligner_name == "minimap2":
+                self._family_aligner = Minimap2TelomereAligner(
+                    cache, self.edge, preset=self.preset, read_type=self.read_type, threads=1
+                )
+            else:
+                self._family_aligner = MummerOverlap(cache, self.edge)
         aligner = self._family_aligner
         key = fingerprint([content_hash(reference), content_hash(query), aligner.contract])
         directory = cache / key
@@ -241,10 +278,36 @@ class ConnectionChecker:
             elif content_hash(target) != content_hash(source):
                 raise ValueError(f"Changed cached telomere input: {target}")
         ref, qry = directory / "reference.fa", directory / "query.fa"
+        coords = directory / "alignment.coords"
+        if self.aligner_name == "minimap2":
+            paf = directory / "alignment.paf"
+            secondary_num = getattr(aligner, "secondary_num", 5)
+            max_occ = getattr(aligner, "max_occ", 100)
+            sec_opts = ["--secondary=no"] if secondary_num == 0 else ["-N", str(secondary_num)]
+            mm2_cmd = [
+                aligner.tools["minimap2"],
+                "-x", self.preset,
+                "-c",
+                "-v", "1",
+                "-f", str(max_occ),
+                *sec_opts,
+                "-t", "1",
+                str(ref),
+                str(qry),
+            ]
+            aligner._stage(directory, "minimap2", mm2_cmd, [ref, qry], paf)
+            aligner._stage(
+                directory,
+                "coords",
+                ["paf-to-coords", str(paf)],
+                [paf],
+                coords,
+                transform=lambda dest: paf_to_coords(paf, dest),
+            )
+            return coords
         output = directory / "alignment"
         delta = directory / "alignment.delta"
         filtered = directory / "alignment.filtered.delta"
-        coords = directory / "alignment.coords"
         aligner._stage(directory, "nucmer", [aligner.tools["nucmer"], "-c", "90", "-l", "40",
                        "-p", str(output), str(ref), str(qry)], [ref, qry], delta, generated=delta)
         aligner._stage(directory, "delta-filter", [aligner.tools["delta-filter"], "-m", str(delta)],
@@ -253,10 +316,10 @@ class ConnectionChecker:
                        [filtered], coords)
         return coords
 
-    def run_mummer_alignment(self, seq1_file: Path, seq2_file: Path, 
-                            output_prefix: Path) -> Optional[Path]:
+    def run_alignment(self, seq1_file: Path, seq2_file: Path,
+                      output_prefix: Path) -> Optional[Path]:
         """
-        Run MUMmer alignment between two sequences.
+        Run minimap2 (default) or legacy MUMmer alignment between two sequence files.
         
         Args:
             seq1_file: Path to first sequence file (reference/seed)
@@ -264,11 +327,12 @@ class ConnectionChecker:
             output_prefix: Output prefix for alignment files
             
         Returns:
-            Path to coords file if successful, None otherwise
+            Path to 13-column coords file if successful, None otherwise
         """
         if self.strict_tools:
             return self._checked_alignment(seq1_file, seq2_file, output_prefix)
 
+        seq1_file, seq2_file, output_prefix = Path(seq1_file), Path(seq2_file), Path(output_prefix)
         # Check input files
         if not seq1_file.exists():
             logger.error(f"Sequence file 1 not found: {seq1_file}")
@@ -277,7 +341,37 @@ class ConnectionChecker:
         if not seq2_file.exists():
             logger.error(f"Sequence file 2 not found: {seq2_file}")
             return None
-        
+
+        if self.aligner_name == "minimap2":
+            from TelomereTargets import paf_to_coords
+            try:
+                paf_file = Path(str(output_prefix) + '.paf')
+                mm2_cmd = [
+                    'minimap2',
+                    '-x', self.preset,
+                    '-c',
+                    '-v', '1',
+                    '-f', '100',
+                    '-N', '5',
+                    '-t', str(self.threads),
+                    str(seq1_file),
+                    str(seq2_file),
+                ]
+                with open(paf_file, 'w') as f:
+                    result = subprocess.run(mm2_cmd, stdout=f, stderr=subprocess.PIPE, text=True)
+                if result.returncode != 0:
+                    logger.warning(f"minimap2 failed: {result.stderr}")
+                    return None
+                coords_file = Path(str(output_prefix) + '.paf.coords')
+                paf_to_coords(paf_file, coords_file)
+                return coords_file
+            except FileNotFoundError as e:
+                logger.error(f"minimap2 not found: {e}. Please ensure minimap2 is installed and in PATH.")
+                return None
+            except Exception as e:
+                logger.error(f"Error during minimap2 alignment: {e}")
+                return None
+
         try:
             # Step 1: Run nucmer
             nucmer_cmd = [
@@ -325,6 +419,11 @@ class ConnectionChecker:
         except Exception as e:
             logger.error(f"Error during MUMmer alignment: {e}")
             return None
+
+    def run_mummer_alignment(self, seq1_file: Path, seq2_file: Path, 
+                            output_prefix: Path) -> Optional[Path]:
+        """Backward-compatible wrapper delegating to run_alignment()."""
+        return self.run_alignment(seq1_file, seq2_file, output_prefix)
     
     def check_connection(self, ref_file: Path, qry_file: Path, output_dir: Path,
                         end_type: str, alignment_prefix: str = "alignment") -> Optional[Dict]:
@@ -1101,12 +1200,6 @@ class TelomereExtender:
         self.telo_reads_file = work_path / 'telo.reads.fa'
         self.seed_file = work_path / 'seed.fa'
 
-        # Initialize checker
-        self.extension_checker = TelomereExtensionChecker(
-            edge=edge, min_alignment_length=10000, min_identity=80.0, threads=threads, motif=motif,
-            cache_directory=self.work_path / "telomere-alignments",
-            shared_directory=self.work_path.parent / ".telomere-target-cache")
-
         # Prepare base object for GapFillerClass
         self.base = prepare_base_object(
             chr_end=chr_end,
@@ -1121,6 +1214,13 @@ class TelomereExtender:
             original_ont=original_ont,
             kmer_filter=kmer_filter
         )
+
+        # Initialize checker with detected read platform (hifi -> map-hifi, ont/mixed -> map-ont)
+        self.extension_checker = TelomereExtensionChecker(
+            edge=edge, min_alignment_length=10000, min_identity=80.0, threads=threads, motif=motif,
+            cache_directory=self.work_path / "telomere-alignments",
+            shared_directory=self.work_path.parent / ".telomere-target-cache",
+            read_type=getattr(self.base, "data_type", None))
     
     def refresh_round_threads(self):
         # SingleRound takes a fresh copy of this base for each new round.
@@ -1304,7 +1404,8 @@ class TelomereExtensionChecker:
     """
     
     def __init__(self, edge=500, min_alignment_length=10000, min_identity=80.0,
-                 *, cache_directory=None, shared_directory=None, threads=1, motif=None):
+                 *, cache_directory=None, shared_directory=None, threads=1, motif=None,
+                 aligner=None, read_type=None, preset=None):
         self.motif=motif
         self.edge = edge
         self.min_alignment_length = min_alignment_length
@@ -1312,6 +1413,9 @@ class TelomereExtensionChecker:
         self.cache_directory = Path(cache_directory) if cache_directory is not None else None
         self.shared_directory = Path(shared_directory) if shared_directory is not None else None
         self.threads = threads
+        self.aligner = aligner
+        self.read_type = read_type
+        self.preset = preset
         self.targets = None
         self.last_diagnostics = {}
 
@@ -1329,11 +1433,13 @@ class TelomereExtensionChecker:
         if self.targets is None:
             work=Path(self.cache_directory).parent if self.cache_directory else check_dir.parent
             genome=work/'source.genome.fa'
+            detected_read_type = self.read_type or detect_workspace_read_type(work, work.parent.parent)
             self.targets = TelomereTargets(telo_reads_file, shared, cache, edge=self.edge, motif=self.motif,
                 genome=genome if genome.is_file() else None, chromosome=work.name.rsplit('.',1)[0],
                 minimum_length=self.min_alignment_length, minimum_identity=self.min_identity,
                 threads=_stage_grant[2] if _stage_grant else self.threads,
-                available_threads=(lambda: _current_threads(self.threads)) if _stage_grant else None)
+                available_threads=(lambda: _current_threads(self.threads)) if _stage_grant else None,
+                aligner=self.aligner, read_type=detected_read_type, preset=self.preset)
         if Path(telo_reads_file).resolve() != self.targets.index.pool:
             raise ValueError("Telomere checker target pool changed; use a new checker")
         if getattr(self.targets, 'isolated_tandem', False):

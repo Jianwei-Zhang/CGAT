@@ -29,8 +29,19 @@ from itertools import groupby
 
 from Bio import SeqIO
 from ExtensionFamilies import atomic_json, fingerprint, read_json
-from FamilyTools import content_hash
+from FamilyTools import content_hash, fast_file_fingerprint
 from FamilyOverlap import MummerOverlap
+
+TEL_ALIGNER_ENV = "DEGAP_TEL_ALIGNER"
+_READ_TYPE_PRESETS = {
+    "hifi": "map-hifi",
+    "ont": "map-ont",
+    "mixed": "map-ont",
+    "contig": "asm5",
+    "asm": "asm5",
+    "assembly": "asm5",
+    "seed": "asm5",
+}
 
 POLICY = {"version": "telomere-targets-v2-certified-window", "k": 21, "stride": 20,
           "anchor_span": 500, "anchor_seeds": 3, "min_support": 2,
@@ -498,6 +509,184 @@ def _support(leader, other, *, distal=None):
             "junction_bases_tested":n,"minimum_identity":POLICY["support_identity"]}
 
 
+def resolve_tel_aligner(aligner=None):
+    raw = os.environ.get(TEL_ALIGNER_ENV, "minimap2") if aligner is None else aligner
+    name = str(raw).strip().lower()
+    if not name:
+        return "minimap2"
+    if name not in ("minimap2", "nucmer"):
+        raise ValueError(f"Unsupported telomere aligner: {raw!r}; expected 'minimap2' or 'nucmer'")
+    return name
+
+
+def select_minimap2_preset(read_type=None, preset=None):
+    if preset is not None:
+        cleaned = str(preset).strip()
+        if not cleaned:
+            raise ValueError("minimap2 preset must be a non-empty string")
+        return cleaned
+    if read_type is None:
+        return "map-ont"
+    normalized = str(read_type).strip().lower()
+    if not normalized:
+        return "map-ont"
+    if normalized not in _READ_TYPE_PRESETS:
+        raise ValueError(f"Unsupported telomere read_type: {read_type!r}")
+    return _READ_TYPE_PRESETS[normalized]
+
+
+@lru_cache(maxsize=8)
+def minimap2_version(executable, executable_hash):
+    result = subprocess.run([executable, "--version"], stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, check=False, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"Failed to query minimap2 version ({executable}): {result.stdout.strip()}")
+    return result.stdout.strip().splitlines()[0].strip()
+
+
+def paf_to_coords(source, dest, *, offset=0, window_len=None, full_ref_len=None):
+    """Convert PAF alignments to 13-column show-coords -TrHcl coordinates with window lifting."""
+    source, dest = Path(source), Path(dest)
+    if offset < 0:
+        raise ValueError(f"Invalid PAF coordinate offset: {offset}")
+    lines = []
+    with source.open("r", encoding="utf-8") as inp:
+        for line_number, raw in enumerate(inp, 1):
+            text = raw.strip()
+            if not text:
+                continue
+            fields = text.split("\t")
+            if len(fields) < 12:
+                raise ValueError(f"Malformed PAF line at {source}:{line_number}")
+            try:
+                qname = fields[0]
+                qlen, qstart, qend = int(fields[1]), int(fields[2]), int(fields[3])
+                strand = fields[4]
+                tname = fields[5]
+                tlen, tstart, tend = int(fields[6]), int(fields[7]), int(fields[8])
+                nmatch, blen = int(fields[9]), int(fields[10])
+            except ValueError as error:
+                raise ValueError(f"Invalid PAF numeric fields at {source}:{line_number}") from error
+            if strand not in ("+", "-"):
+                raise ValueError(f"Invalid PAF strand {strand!r} at {source}:{line_number}")
+            if window_len is not None and tlen != window_len:
+                raise ValueError(f"Invalid window PAF target length: {tlen} != {window_len}")
+            ref_len = tlen if full_ref_len is None else full_ref_len
+            if offset + tlen > ref_len:
+                raise ValueError(f"Out-of-range PAF window: {offset}+{tlen} > {ref_len}")
+            if not (0 <= qstart < qend <= qlen and 0 <= tstart < tend <= tlen and blen > 0 and 0 <= nmatch <= blen):
+                raise ValueError(f"Inconsistent PAF block coordinates at {source}:{line_number}")
+            s1 = tstart + 1 + offset
+            e1 = tend + offset
+            if strand == "+":
+                s2, e2 = qstart + 1, qend
+            else:
+                s2, e2 = qend, qstart + 1
+            len1 = tend - tstart
+            len2 = qend - qstart
+            identity = min(100.0, max(0.0, 100.0 * nmatch / blen))
+            cov1 = 100.0 * len1 / ref_len
+            cov2 = 100.0 * len2 / qlen
+            lines.append(
+                f"{s1}\t{e1}\t{s2}\t{e2}\t{len1}\t{len2}\t{identity:.2f}\t"
+                f"{ref_len}\t{qlen}\t{cov1:.2f}\t{cov2:.2f}\t{tname}\t{qname}\n"
+            )
+    dest.write_text("".join(lines), encoding="utf-8")
+
+
+class Minimap2TelomereAligner:
+    """Receipt-verified minimap2 alignment adapter for telomere target searches."""
+
+    def __init__(self, directory, edge, *, preset="map-ont", read_type=None, threads=1,
+                 secondary_num=5, max_occ=100, tools=None):
+        if type(edge) is not int or edge < 0:
+            raise ValueError("edge must be a nonnegative integer")
+        if type(threads) is not int or threads < 1:
+            raise ValueError("minimap2 threads must be positive")
+        if type(secondary_num) is not int or secondary_num < 0:
+            raise ValueError("secondary_num must be a nonnegative integer")
+        if type(max_occ) is not int or max_occ < 1:
+            raise ValueError("max_occ must be a positive integer")
+        self.backend = "minimap2"
+        self.directory = Path(directory)
+        self.edge = edge
+        self.preset = select_minimap2_preset(read_type=read_type, preset=preset)
+        self.read_type = read_type
+        self.threads = threads
+        self.secondary_num = secondary_num
+        self.max_occ = max_occ
+        executable = (tools or {}).get("minimap2") or shutil.which("minimap2")
+        if not executable:
+            raise FileNotFoundError("Required telomere alignment tool is unavailable: minimap2")
+        resolved = str(Path(executable).resolve())
+        digest = content_hash(resolved)
+        version = minimap2_version(resolved, digest)
+        self.tools = {"minimap2": resolved}
+        self.contract = {
+            "adapter": "telomere-minimap2-v1",
+            "aligner": "minimap2",
+            "preset": self.preset,
+            "read_type": self.read_type,
+            "secondary_num": self.secondary_num,
+            "max_occ": self.max_occ,
+            "edge": edge,
+            "tools": {
+                "minimap2": {
+                    "path": resolved,
+                    "sha256": digest,
+                    "version": version,
+                }
+            },
+        }
+
+    def _stage(self, directory, name, command, inputs, output, *, generated=None, transform=None):
+        receipt_file = directory / (name + ".json")
+        input_stats = [[str(p), fast_file_fingerprint(p)] for p in inputs]
+        if receipt_file.exists():
+            receipt = read_json(receipt_file)
+            if (
+                receipt.get("contract") != self.contract
+                or receipt.get("command") != command
+                or receipt.get("input_stats") != input_stats
+                or not output.is_file()
+                or receipt.get("output_size") != output.stat().st_size
+                or receipt.get("output_stamp") != fast_file_fingerprint(output)
+            ):
+                raise ValueError(f"Invalid completed overlap stage: {receipt_file}")
+            return
+        temporary = output.with_name(output.name + ".pending")
+        try:
+            if transform is not None:
+                transform(temporary)
+                os.replace(temporary, output)
+            else:
+                with (directory / (name + ".stderr.log")).open("wb") as errors:
+                    if generated is not None:
+                        subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=errors)
+                        os.replace(generated, output)
+                    else:
+                        with temporary.open("wb") as stream:
+                            subprocess.run(command, check=True, stdout=stream, stderr=errors)
+                        os.replace(temporary, output)
+        finally:
+            if temporary.exists():
+                try:
+                    temporary.unlink()
+                except OSError:
+                    pass
+        identity = fingerprint({"contract": self.contract, "name": name,
+                                "command": command, "inputs": {str(p): content_hash(p) for p in inputs}})
+        atomic_json(receipt_file, {
+            "contract": self.contract,
+            "command": command,
+            "input_stats": input_stats,
+            "output_size": output.stat().st_size,
+            "output_stamp": fast_file_fingerprint(output),
+            "identity": identity,
+            "sha256": content_hash(output),
+        })
+
+
 @lru_cache(maxsize=8)
 def nucmer_thread_options(executable, executable_hash):
     # MUMmer 4 defaults to the host core count. Endpoint-level parallelism and
@@ -509,7 +698,9 @@ def nucmer_thread_options(executable, executable_hash):
 
 class TelomereTargets:
     def __init__(self, pool, shared_directory, cache_directory, *, edge=500,
-                 minimum_length=10000, minimum_identity=80.0, threads=1, available_threads=None, motif=None, genome=None, chromosome=None, isolated_tandem=False):
+                 minimum_length=10000, minimum_identity=80.0, threads=1, available_threads=None,
+                 motif=None, genome=None, chromosome=None, isolated_tandem=False,
+                 aligner=None, read_type=None, preset=None):
         self.isolated_tandem = bool(isolated_tandem)
         self.genome=Path(genome).resolve() if genome else None
         self.chromosome=chromosome
@@ -527,14 +718,42 @@ class TelomereTargets:
         self.index = TargetIndex(pool, shared_directory)
         self.edge, self.minimum_length, self.minimum_identity = edge, minimum_length, minimum_identity
         self.directory = Path(cache_directory).resolve()
-        self.aligner = MummerOverlap(self.directory, edge)
-        self.thread_options = nucmer_thread_options(self.aligner.tools["nucmer"],
-                            self.aligner.contract["tools"]["nucmer"]["sha256"])
-        self.extension_limit = _known_extension_limit(self.aligner.tools['nucmer'],
-                                      self.aligner.contract['tools']['nucmer']['sha256'])
-        self.contract = {"tandem_code":content_hash(Path(__file__).with_name("TandemTail.py")), "isolated_tandem":self.isolated_tandem, "policy": POLICY, "edge": edge, "minimum_length": minimum_length,
-                         "minimum_identity": minimum_identity, "index": self.index.identity,
-                         "motif": motif, "genome":content_hash(self.genome) if self.genome else None, "chromosome":chromosome, "evidence_code":content_hash(TelomereEvidence.__file__), "code_sha256": content_hash(__file__), "tools": self.aligner.contract["tools"]}
+        self.aligner_name = resolve_tel_aligner(aligner)
+        self.read_type = read_type
+        if self.aligner_name == "minimap2":
+            self.preset = select_minimap2_preset(read_type=read_type, preset=preset)
+            self.aligner = Minimap2TelomereAligner(
+                self.directory, edge, preset=self.preset, read_type=read_type, threads=1
+            )
+            self.thread_options = ["-t", "1"]
+            self.extension_limit = 10000
+        else:
+            self.preset = None
+            self.aligner = MummerOverlap(self.directory, edge)
+            self.thread_options = nucmer_thread_options(self.aligner.tools["nucmer"],
+                                self.aligner.contract["tools"]["nucmer"]["sha256"])
+            self.extension_limit = _known_extension_limit(self.aligner.tools['nucmer'],
+                                          self.aligner.contract['tools']['nucmer']['sha256'])
+        self.contract = {
+            "tandem_code": content_hash(Path(__file__).with_name("TandemTail.py")),
+            "isolated_tandem": self.isolated_tandem,
+            "policy": POLICY,
+            "edge": edge,
+            "minimum_length": minimum_length,
+            "minimum_identity": minimum_identity,
+            "index": self.index.identity,
+            "motif": motif,
+            "genome": content_hash(self.genome) if self.genome else None,
+            "chromosome": chromosome,
+            "evidence_code": content_hash(TelomereEvidence.__file__),
+            "code_sha256": content_hash(__file__),
+            "aligner": self.aligner_name,
+            "preset": self.preset,
+            "read_type": self.read_type,
+            "secondary_num": getattr(self.aligner, "secondary_num", None),
+            "max_occ": getattr(self.aligner, "max_occ", None),
+            "tools": self.aligner.contract["tools"],
+        }
         self.aligner.contract = self.contract
 
     def close(self):
@@ -815,7 +1034,18 @@ class TelomereTargets:
                   "no_eligible_alignment" if numbers else "no_sampled_nonrepeat_anchor")
         best_support = (attempted[-1] if winner else max(attempted,
                         key=lambda row:len(row["supporting_read_ids"]),default=None))
-        diagnostics = {"schema":"telomere-target-search-v2","strategy":("v4-full-context-locus-verified" if self.motif else "certified-terminal-grid-ordered-batched-mummer"),
+        strategy = (
+            "v4-full-context-locus-verified"
+            if self.motif
+            else (
+                "certified-terminal-grid-ordered-batched-minimap2"
+                if self.aligner_name == "minimap2"
+                else "certified-terminal-grid-ordered-batched-mummer"
+            )
+        )
+        diagnostics = {"schema":"telomere-target-search-v2","strategy":strategy,
+            "aligner":self.aligner_name,"aligner_preset":self.preset,"read_type":self.read_type,
+            "aligner_tools":self.aligner.contract["tools"],
             "policy":POLICY,"end_type":end_type,"pool_sha256":self.index.source_hash,"index_identity":self.index.identity,
             "pool_records":self.index.manifest["raw_records"],"indexed_records":self.index.manifest["indexed_records"],
             "distinct_read_ids":self.index.manifest["distinct_read_ids"],"query_bases":len(reference),
@@ -1017,7 +1247,7 @@ def _admit_alignment(aligner, thread_options, directory, native_ref, pool, query
         receipt = read_json(path)
         identity = fingerprint(dict(contract=aligner.contract, name=name, command=command,
                                     inputs={str(p):content_hash(p) for p in inputs}))
-        if receipt.get('identity') != identity or receipt.get('sha256') != content_hash(output):
+        if not output.is_file() or receipt.get('identity') != identity or receipt.get('sha256') != content_hash(output):
             raise ValueError(f'Invalid completed overlap stage: {path}')
     try:
         _align_stages(aligner, thread_options, directory, native_ref, pool, query,
@@ -1042,9 +1272,57 @@ def _admit_alignment(aligner, thread_options, directory, native_ref, pool, query
             raise subprocess.CalledProcessError(code, cmd[:3])
 
 
+def _is_minimap2_aligner(aligner):
+    if getattr(aligner, "backend", None) == "minimap2":
+        return True
+    tools = getattr(aligner, "tools", {}) or {}
+    return "minimap2" in tools and "nucmer" not in tools
+
+
 def _align_stages(aligner, thread_options, directory, native_ref, pool, query, offset, window_len, ref_len, stage=None):
     validate_only = stage is not None
     stage = stage or aligner._stage
+    if _is_minimap2_aligner(aligner):
+        paf = directory / "alignment.paf"
+        coords = directory / "alignment.coords"
+        preset = getattr(aligner, "preset", None) or aligner.contract.get("preset") or "map-ont"
+        secondary_num = getattr(aligner, "secondary_num", None)
+        if secondary_num is None:
+            secondary_num = aligner.contract.get("secondary_num", 5)
+        max_occ = getattr(aligner, "max_occ", None)
+        if max_occ is None:
+            max_occ = aligner.contract.get("max_occ", 100)
+        sec_opts = ["--secondary=no"] if secondary_num == 0 else ["-N", str(secondary_num)]
+        mm2_cmd = [
+            aligner.tools["minimap2"],
+            "-x", preset,
+            "-c",
+            "-v", "1",
+            "-f", str(max_occ),
+            *sec_opts,
+            *thread_options,
+            str(native_ref),
+            str(pool),
+        ]
+        stage(directory, "minimap2", mm2_cmd, [native_ref, pool], paf)
+        coords_cmd = [
+            "paf-to-coords",
+            f"--offset={offset}",
+            f"--window-len={window_len}",
+            f"--ref-len={ref_len}",
+            str(paf),
+        ]
+        stage(
+            directory,
+            "coords",
+            coords_cmd,
+            [paf],
+            coords,
+            transform=lambda dest: paf_to_coords(
+                paf, dest, offset=offset, window_len=window_len, full_ref_len=ref_len
+            ),
+        )
+        return
     out = directory / "alignment"
     delta = directory / "alignment.delta"
     filtered = directory / "alignment.filtered.delta"
@@ -1087,6 +1365,13 @@ def _align_stages(aligner, thread_options, directory, native_ref, pool, query, o
 if __name__ == '__main__' and sys.argv[1:2] == ['align-batch']:
     tools, contract, options, directory, ref, pool, query, offset, length, ref_len = json.loads(sys.argv[2])
     # _stage only needs the exact original tool contract for receipt validation.
-    aligner = MummerOverlap.__new__(MummerOverlap)
+    if "minimap2" in tools and "nucmer" not in tools:
+        aligner = Minimap2TelomereAligner.__new__(Minimap2TelomereAligner)
+        aligner.backend = "minimap2"
+        aligner.preset = contract.get("preset") or "map-ont"
+        aligner.secondary_num = contract.get("secondary_num", 5)
+        aligner.max_occ = contract.get("max_occ", 100)
+    else:
+        aligner = MummerOverlap.__new__(MummerOverlap)
     aligner.tools, aligner.contract = tools, contract
     _align_stages(aligner, options, Path(directory), Path(ref), Path(pool), Path(query), offset, length, ref_len)

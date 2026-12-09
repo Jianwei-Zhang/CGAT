@@ -221,15 +221,31 @@ def run_telomere(extender, *, extend=None):
     base.out = str(Path(extender.work_path).resolve())
     base.terminalSeq = None
     base.allow_terminal_backoff = "tandem_only"
+    from TelomereTargets import minimap2_version, resolve_tel_aligner, select_minimap2_preset
+    checker = getattr(extender, "extension_checker", None)
+    tel_aligner = resolve_tel_aligner(getattr(checker, "aligner", None))
     tools = {}
-    for name in ("nucmer", "delta-filter", "show-coords"):
-        path = shutil.which(name)
-        tools[name] = {"path": path, "sha256": content_hash(path) if path else None}
+    if tel_aligner == "minimap2":
+        path = shutil.which("minimap2")
+        digest = content_hash(path) if path else None
+        tools["minimap2"] = {
+            "path": path,
+            "sha256": digest,
+            "version": minimap2_version(path, digest) if path else None,
+        }
+        read_type = getattr(checker, "read_type", None) or getattr(base, "data_type", None)
+        tel_preset = select_minimap2_preset(read_type=read_type, preset=getattr(checker, "preset", None))
+    else:
+        for name in ("nucmer", "delta-filter", "show-coords"):
+            path = shutil.which(name)
+            tools[name] = {"path": path, "sha256": content_hash(path) if path else None}
+        tel_preset = None
     motif = getattr(extender, "motif", None)
     terminal_min_bp = int(getattr(extender, "terminal_telomere_min_bp", ASSEMBLED_TELOMERE_MIN_BP))
-    context = prepare_context(base, {"objective": "telomere", "tools": tools})
+    context = prepare_context(base, {"objective": "telomere", "tel_aligner": tel_aligner, "tel_preset": tel_preset, "tools": tools})
     context.update({
         "driver": "family-telomere-v3-tandem", "end_type": extender.end_type,
+        "tel_aligner": tel_aligner, "tel_preset": tel_preset,
         "telomeric_reads": {"path": str(Path(extender.telo_reads_file).resolve()),
                             "sha256": content_hash(extender.telo_reads_file)},
         "telomere_code": {name: content_hash(Path(__file__).parent / name)
