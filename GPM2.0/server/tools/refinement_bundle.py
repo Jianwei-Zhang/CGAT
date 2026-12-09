@@ -18,9 +18,16 @@ import tempfile
 try:
     from workspace_layout import WorkspaceLayout, TOOL_DIRECTORIES, workspace_join, relative_path
     from run_orchestration import sha256_file as digest
-    from runtime_verification import fast_digest, strict_verify
+    from runtime_verification import (
+        fast_digest,
+        load_donor_freeze_seal,
+        load_stage_checkpoint_seal,
+        stat_stamp_matches,
+        strict_verify,
+        verify_sealed_file,
+    )
     from refinement_tools import fingerprint
-    from refinement_reports import safe_file, read_bound
+    from refinement_reports import safe_file, read_bound, stat_key
     from refinement_path import write_assembly, segment_blocks, inspect_baseline
     from refinement_sources import FastaCatalog
     from refinement_source_payload import write_source_fasta
@@ -29,9 +36,16 @@ try:
 except ModuleNotFoundError:
     from .workspace_layout import WorkspaceLayout, TOOL_DIRECTORIES, workspace_join, relative_path
     from .run_orchestration import sha256_file as digest
-    from .runtime_verification import fast_digest, strict_verify
+    from .runtime_verification import (
+        fast_digest,
+        load_donor_freeze_seal,
+        load_stage_checkpoint_seal,
+        stat_stamp_matches,
+        strict_verify,
+        verify_sealed_file,
+    )
     from .refinement_tools import fingerprint
-    from .refinement_reports import safe_file, read_bound
+    from .refinement_reports import safe_file, read_bound, stat_key
     from .refinement_path import write_assembly, segment_blocks, inspect_baseline
     from .refinement_sources import FastaCatalog
     from .refinement_source_payload import write_source_fasta
@@ -45,6 +59,77 @@ MANIFEST = "metadata/refinement/manifest.json"
 SERVER_PATH = "metadata/refinement/final_path.json"
 SCHEMA = "cgat.refinement-app-delivery"
 STRIP_SEGMENT = ("evidence_ids", "evidenceIds", "eventId", "source_card_key", "sourceCardKey")
+FAST_VERIFY_MIN_BYTES = 16 * 1024 * 1024
+_SEQUENCE_SUFFIXES = frozenset({".fa", ".fasta", ".fna", ".fq", ".fastq"})
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _expected_assembly_fasta_bytes(server: dict) -> int:
+    """Exact byte length written by write_assembly() (60-bp wrapped FASTA)."""
+    total = 0
+    for chromosome in server["chromosomes"]:
+        length = chromosome["length"]
+        total += 1 + len(chromosome["chr"].encode("utf-8")) + 1 + length + (length + 59) // 60
+    return total
+
+
+def _copy_and_sha256(source: Path, output: Path, chunk_size: int = 1024 * 1024) -> str:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    hasher = hashlib.sha256()
+    with source.open("rb") as src, output.open("wb") as dst:
+        while chunk := src.read(chunk_size):
+            hasher.update(chunk)
+            dst.write(chunk)
+    return hasher.hexdigest()
+
+
+def _collect_copied_known_hashes(root: Path, layout: WorkspaceLayout, target: Path, catalog: FastaCatalog, known_hashes: dict[str, str]) -> None:
+    """Reuse already-verified SHA-256 digests for unmodified files copied into target."""
+    freeze_seal = load_donor_freeze_seal(root, hasher=digest)
+    data_dir = target / "data"
+    if data_dir.is_dir():
+        for dest in data_dir.rglob("*"):
+            if not dest.is_file() or dest.is_symlink():
+                continue
+            if dest.suffix.lower() not in _SEQUENCE_SUFFIXES:
+                continue
+            rel = dest.relative_to(target).as_posix()
+            if rel in known_hashes or rel.startswith("data/refinement/"):
+                continue
+            src = layout.path(rel)
+            if not src.is_file() or src.is_symlink():
+                continue
+            resolved = src.resolve()
+            dest_size = dest.stat().st_size
+            info = catalog.files.get(resolved)
+            if info is not None and stat_key(resolved) == info["identity"] and dest_size == resolved.stat().st_size:
+                known_hashes[rel] = info["sha256"]
+            elif freeze_seal is not None:
+                sealed_sha = freeze_seal["output_hashes"].get(resolved) or freeze_seal["input_hashes"].get(resolved)
+                sealed_stamp = freeze_seal["output_stamps"].get(resolved) or freeze_seal["input_stamps"].get(resolved)
+                if (
+                    sealed_sha
+                    and sealed_stamp
+                    and _SHA256_RE.fullmatch(sealed_sha)
+                    and stat_stamp_matches(resolved, sealed_stamp, allow_symlink=False)
+                    and dest_size == resolved.stat().st_size
+                ):
+                    known_hashes[rel] = sealed_sha
+    align_prov = target / "metadata/alignment_provenance.json"
+    if align_prov.is_file() and not align_prov.is_symlink():
+        try:
+            doc = json.loads(align_prov.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            doc = {}
+        for entry in doc.get("alignments", ()):
+            rel = entry.get("result_paf")
+            sha = entry.get("policy", {}).get("output_sha256")
+            if not isinstance(rel, str) or not isinstance(sha, str) or not _SHA256_RE.fullmatch(sha) or rel in known_hashes:
+                continue
+            dest = target / rel
+            src = layout.path(rel)
+            if dest.is_file() and not dest.is_symlink() and src.is_file() and dest.stat().st_size == src.stat().st_size:
+                known_hashes[rel] = sha
 
 
 class BundleError(ValueError):
@@ -152,40 +237,88 @@ def _load_catalog(root, result, private):
             or digest(final_dir / "provenance.json") != marker.get("provenance_sha256")
             or provenance.get("execution", {}).get("status") != "success"):
         raise BundleError("refinement bundle requires a completed content-bound attempt")
+    strict = strict_verify()
     for name, expected in provenance["artifacts"].items():
-        if digest(safe_file(final_dir, name)) != expected:
+        artifact_path = safe_file(final_dir, name)
+        if strict or artifact_path.stat().st_size < FAST_VERIFY_MIN_BYTES:
+            matched = digest(artifact_path) == expected
+        else:
+            matched = verify_sealed_file(
+                artifact_path,
+                expected,
+                min_bytes=FAST_VERIFY_MIN_BYTES,
+                check_header=True,
+                allow_symlink=False,
+                hasher=digest,
+            )
+        if not matched:
             raise BundleError("admitted refinement artifact changed: " + name)
     final = json.loads((final_dir / "final_path.json").read_text())
     if (final.get("schema") != "cgat.refined-final-path" or final.get("schema_version") != 1
             or final.get("tool") != tool or final.get("baseline") != provenance.get("baseline")):
         raise BundleError("unsupported admitted refinement path")
+    if not strict and "assembly.fa" in provenance["artifacts"]:
+        admitted_fasta = safe_file(final_dir, "assembly.fa")
+        if admitted_fasta.stat().st_size != _expected_assembly_fasta_bytes(final):
+            raise BundleError("admitted refinement artifact changed: assembly.fa")
     baseline_path = layout.path("metadata/grt_final_path.json")
     baseline = json.loads(baseline_path.read_text())
-    if fingerprint(baseline) != final["baseline"]["final_path_sha256"] or digest(layout.path(baseline["q4_relpath"])) != final["baseline"]["assembly_sha256"]:
+    baseline_fasta = layout.path(baseline["q4_relpath"])
+    if strict or baseline_fasta.stat().st_size < FAST_VERIFY_MIN_BYTES:
+        baseline_matched = digest(baseline_fasta) == final["baseline"]["assembly_sha256"]
+    else:
+        finalize_seal = load_stage_checkpoint_seal(root, "finalize", hasher=digest)
+        stamp = (
+            (finalize_seal["output_stamps"].get(baseline_fasta.resolve()) or finalize_seal["input_stamps"].get(baseline_fasta.resolve()))
+            if finalize_seal is not None
+            else None
+        )
+        baseline_matched = verify_sealed_file(
+            baseline_fasta,
+            final["baseline"]["assembly_sha256"],
+            stamp=stamp,
+            min_bytes=FAST_VERIFY_MIN_BYTES,
+            check_header=True,
+            allow_symlink=False,
+            hasher=digest,
+        )
+    if fingerprint(baseline) != final["baseline"]["final_path_sha256"] or not baseline_matched:
         raise BundleError("current LGZ baseline differs from the admitted refinement")
     for relative, sha in provenance["execution"].get("artifacts", {}).items():
-        if digest(safe_file(root, relative)) != sha:
+        ev_path = safe_file(root, relative)
+        if strict or ev_path.stat().st_size < FAST_VERIFY_MIN_BYTES:
+            matched = digest(ev_path) == sha
+        else:
+            matched = verify_sealed_file(
+                ev_path,
+                sha,
+                min_bytes=FAST_VERIFY_MIN_BYTES,
+                check_header=True,
+                allow_symlink=False,
+                hasher=digest,
+            )
+        if not matched:
             raise BundleError("native refinement evidence changed before delivery")
     for row in provenance["execution"].get("recipe", {}).get("reads", []):
         if not row.get("not_consumed"):
             read_path = Path(row["path"])
-            matched = (digest(read_path) == row["sha256"]) if strict_verify() else (fast_digest(read_path) == row["sha256"] or digest(read_path) == row["sha256"])
+            matched = (digest(read_path) == row["sha256"]) if strict else (fast_digest(read_path) == row["sha256"] or digest(read_path) == row["sha256"])
             if not matched:
                 raise BundleError("consumed refinement reads changed before delivery")
     _, rows = read_table(final_dir / "sources.tsv")
     catalog = FastaCatalog(root, private / "source-indexes")
     for row in rows:
         path = layout.path(row["fasta_path"]) if row["path_scope"] == "workspace" else Path(row["fasta_path"])
-        if digest(path) != row["fasta_sha256"]:
-            raise BundleError("refinement source changed before delivery")
         catalog.register(row["dataset"], row["contig"], path, origin=row["origin"])
+        if catalog.files[path.resolve()]["sha256"] != row["fasta_sha256"]:
+            raise BundleError("refinement source changed before delivery")
         row["length"] = int(row["length"])
         if catalog.length(row["dataset"], row["contig"]) != row["length"]:
             raise BundleError("refinement source length changed")
     return final_dir, provenance, final, rows, catalog
 
 
-def build_full(root, result, report, target):
+def build_full(root, result, report, target, *, file_stats=None):
     """Create a genuine full App payload; callers later derive its light view."""
     root, target = Path(root).resolve(), Path(target).absolute()
     layout = WorkspaceLayout.detect(root)
@@ -196,6 +329,7 @@ def build_full(root, result, report, target):
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".bundle-indexes-", dir=target.parent) as private:
         final_dir, provenance, server, sources, catalog = _load_catalog(root, result, Path(private))
+        artifact_identities = {name: stat_key(safe_file(final_dir, name)) for name in provenance["artifacts"]}
         # Exhaustive LGZ validation happens in this repository-owned builder.
         from server_source_identity import write_map
         original_sources = [{"dataset": dataset, "contig": contig, "length": catalog.length(dataset, contig),
@@ -304,16 +438,36 @@ def build_full(root, result, report, target):
         write_json(metadata / "grt_final_path.json", projected)
         output = target / FINAL_FASTA
         output.parent.mkdir(parents=True, exist_ok=True)
-        write_assembly(server, catalog, output)
-        if digest(output) != provenance["artifacts"]["assembly.fa"]:
-            raise BundleError("delivery reconstruction differs from the admitted refined FASTA")
+        strict = strict_verify()
+        admitted_fasta = final_dir / "assembly.fa"
+        if (
+            not strict
+            and not server.get("edits")
+            and admitted_fasta.is_file()
+            and not admitted_fasta.is_symlink()
+            and stat_key(admitted_fasta) == artifact_identities["assembly.fa"]
+        ):
+            shutil.copyfile(admitted_fasta, output)
+            if stat_key(admitted_fasta) != artifact_identities["assembly.fa"] or output.stat().st_size != admitted_fasta.stat().st_size:
+                raise BundleError("admitted result changed during delivery construction")
+            if output.stat().st_size < FAST_VERIFY_MIN_BYTES:
+                output_sha = digest(output)
+                if output_sha != provenance["artifacts"]["assembly.fa"]:
+                    raise BundleError("delivery reconstruction differs from the admitted refined FASTA")
+            else:
+                output_sha = provenance["artifacts"]["assembly.fa"]
+        else:
+            write_assembly(server, catalog, output)
+            output_sha = digest(output)
+            if output_sha != provenance["artifacts"]["assembly.fa"]:
+                raise BundleError("delivery reconstruction differs from the admitted refined FASTA")
         # The legacy projected final genome is not the current result and does
         # not need to be carried a second time into a refined package.
         old_relative = baseline_view["q4_relpath"]
         for suffix in ("", ".fai"):
             (target / (old_relative + suffix)).unlink(missing_ok=True)
         lengths = {row["chr"]: row["length"] for row in server["chromosomes"]}
-        lgz_app_package.write_manifest(target, "full", True, projected, digest(output), lengths, schema_version=version)
+        lgz_app_package.write_manifest(target, "full", True, projected, output_sha, lengths, schema_version=version)
         report_directory = Path(report["directory"])
         if digest(safe_file(report_directory, "manifest.json")) != report["manifest_sha256"]:
             raise BundleError("portable refinement report changed before delivery")
@@ -327,25 +481,54 @@ def build_full(root, result, report, target):
         # boundary, after every source read and projection has completed.
         catalog.verify_unchanged()
         for name, expected in provenance["artifacts"].items():
-            if digest(final_dir / name) != expected:
-                raise BundleError("admitted result changed during delivery construction")
+            artifact_path = final_dir / name
+            if strict or stat_key(artifact_path) != artifact_identities[name]:
+                if digest(artifact_path) != expected:
+                    raise BundleError("admitted result changed during delivery construction")
+        provenance_sha = digest(final_dir / "provenance.json")
+        source_evidence_sha = digest(target / "metadata/refinement/source_evidence.json") if measured else None
         manifest = {"schema": SCHEMA, "schema_version": 1, "tool": result["tool"], "run_id": result["run_id"],
                     "package_version": version, "final_path_version": PATH_VERSION, "package_mode": "full",
                     "server_final_path_sha256": provenance["artifacts"]["final_path.json"],
-                    "provenance_sha256": digest(final_dir / "provenance.json"), "baseline": server["baseline"],
+                    "provenance_sha256": provenance_sha, "baseline": server["baseline"],
                     "sources": [{k: v for k, v in row.items() if k not in {"fasta_path", "path_scope"}} for row in sources],
                     "display_evidence": evidence, "patch_placements": context,
                     "annotation_policy": measured["recipe"]["annotation_policy"] if measured else "unchanged source coordinates retained; new patches not yet scanned",
-                    "source_evidence": {"file": "metadata/refinement/source_evidence.json", "sha256": digest(target / "metadata/refinement/source_evidence.json")} if measured else None,
+                    "source_evidence": {"file": "metadata/refinement/source_evidence.json", "sha256": source_evidence_sha} if measured else None,
                     "biological_accuracy_validated": False}
         shutil.copyfile(final_dir / "provenance.json", target / "metadata/refinement/provenance.json")
-        seal_manifest(target, manifest)
+        known_hashes = {
+            FINAL_FASTA: output_sha,
+            SERVER_PATH: provenance["artifacts"]["final_path.json"],
+            "metadata/refinement/provenance.json": provenance_sha,
+        }
+        if source_evidence_sha is not None:
+            known_hashes["metadata/refinement/source_evidence.json"] = source_evidence_sha
+        if not strict:
+            _collect_copied_known_hashes(root, layout, target, catalog, known_hashes)
+        seal_manifest(target, manifest, known_hashes=known_hashes)
+        if file_stats is not None:
+            file_stats.clear()
+            for rel, sha in manifest["files"].items():
+                file_stats[rel] = (sha, stat_key(target / rel))
         return manifest
 
 
-def seal_manifest(root, manifest):
-    manifest["files"] = {path.relative_to(root).as_posix(): digest(path) for path in sorted(root.rglob("*"))
-                         if path.is_file() and path.relative_to(root).as_posix() != MANIFEST}
+def seal_manifest(root, manifest, *, known_hashes=None):
+    reuse = known_hashes if (known_hashes and not strict_verify()) else {}
+    files = {}
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(root).as_posix()
+        if rel == MANIFEST:
+            continue
+        known = reuse.get(rel)
+        if isinstance(known, str) and _SHA256_RE.fullmatch(known):
+            files[rel] = known
+        else:
+            files[rel] = digest(path)
+    manifest["files"] = files
     write_json(root / MANIFEST, manifest)
 
 
@@ -357,21 +540,23 @@ def build_light(full, target):
     if manifest.get("schema") != SCHEMA or manifest.get("package_mode") != "full":
         raise BundleError("light derivation requires a sealed full refinement payload")
     target.mkdir(parents=True)
+    copied_hashes = {}
     for name, sha in manifest["files"].items():
         source = safe_file(full, name)
-        if digest(source) != sha:
-            raise BundleError("full refinement payload changed before light derivation")
-        if source.suffix.lower() in {".fa", ".fasta", ".fna", ".fq", ".fastq"}:
+        if source.suffix.lower() in _SEQUENCE_SUFFIXES:
             continue
         output = target / name
-        output.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, output)
+        if _copy_and_sha256(source, output) != sha:
+            raise BundleError("full refinement payload changed before light derivation")
+        copied_hashes[name] = sha
     fields, rows = read_table(target / "metadata/package.tsv")
     rows[0]["package_mode"] = "no_fasta"
     write_table(target / "metadata/package.tsv", fields, rows)
+    copied_hashes.pop("metadata/package.tsv", None)
     app = json.loads((target / "metadata/grt_app_manifest.json").read_text())
     app.update(package_kind="no_fasta", fasta_available=False)
     write_json(target / "metadata/grt_app_manifest.json", app)
+    copied_hashes.pop("metadata/grt_app_manifest.json", None)
     manifest["package_mode"] = "light"
-    seal_manifest(target, manifest)
+    seal_manifest(target, manifest, known_hashes=copied_hashes)
     return manifest
