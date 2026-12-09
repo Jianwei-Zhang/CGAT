@@ -3,7 +3,8 @@ from bisect import bisect_right
 import csv
 import re
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from statistics import median
 
 from .common import Q_GAP_LENGTH, reverse_complement, stable_id, merged_intervals
 from .q0_dataset_backbone import PathScore, guarded_select
@@ -14,7 +15,26 @@ from .q0_sources import Interval, Q0EvidenceError, SourceKey, split_source
 
 MERGE_DIST = 100_000
 FOREIGN_BLOCK_MIN_BP = 250_000
+FOREIGN_PENALTY_MIN_BP = 1_000_000
 FOREIGN_ID_DROP_MAX = 0.04
+REDUNDANT_TAIL_MAX_CONTIG_BP = 500_000
+REDUNDANT_TAIL_MIN_NEW_REF_BP = 50_000
+SECONDARY_REF_TOKENS = frozenset(
+    {
+        'un', 'chrun', 'unplaced', 'alt',
+        'mt', 'chrm', 'chrmt', 'mtdna', 'mitochondrion', 'mitochondrial',
+        'pt', 'pltd', 'chrc', 'cpdna', 'chloroplast', 'plastid',
+    }
+)
+SECONDARY_REPORT_ROLES = frozenset(
+    {'unplaced-scaffold', 'alt-scaffold', 'non-nuclear', 'mitochondrion', 'chloroplast', 'plastid'}
+)
+SECONDARY_REPORT_LOCATIONS = frozenset(
+    {'mitochondrion', 'mitochondrial', 'chloroplast', 'plastid', 'non-nuclear'}
+)
+SIZE_OUTLIER_MIN_REFS = 4
+SIZE_OUTLIER_MIN_MEDIAN_BP = 5_000_000
+SIZE_OUTLIER_MAX_LEN_BP = 100_000
 
 
 def covered_bp(intervals):
@@ -48,8 +68,71 @@ def _spans_covered_by(spans, merged_cov):
     return any_nonempty
 
 
+def _uncovered_bp(spans, merged_cov):
+    """Return total bp in half-open ``spans`` not covered by sorted disjoint ``merged_cov``."""
+    cand_merged = _merge_half_open(spans)
+    if not cand_merged:
+        return 0
+    if not merged_cov:
+        return sum(e - s for s, e in cand_merged)
+    starts = [iv[0] for iv in merged_cov]
+    n_cov = len(merged_cov)
+    uncovered = 0
+    for s, e in cand_merged:
+        cur = s
+        idx = max(0, bisect_right(starts, s) - 1)
+        while idx < n_cov:
+            ms, me = merged_cov[idx]
+            if ms >= e:
+                break
+            if me > cur:
+                if ms > cur:
+                    uncovered += ms - cur
+                cur = me
+                if cur >= e:
+                    break
+            idx += 1
+        if cur < e:
+            uncovered += e - cur
+    return uncovered
+
+
 def _trusted_hit(mq, is_window=False):
     return (10 <= mq < 255) or (mq == 255 and is_window)
+
+
+def _foreign_spill_qualifying(trusted, target):
+    """Collect on-target query intervals and qualifying collinear foreign blocks per foreign chromosome."""
+    on_target = [h for h in trusted if h[3] == target]
+    on_q_ivs = [h[:2] for h in on_target]
+    on_q_cov = covered_bp(on_q_ivs)
+    on_bl = sum(h[9] for h in on_target if len(h) >= 10)
+    on_id = (sum(h[8] for h in on_target if len(h) >= 10) / on_bl) if on_bl > 0 else 1.0
+    min_id = max(0.0, on_id - FOREIGN_ID_DROP_MAX)
+    by_foreign = defaultdict(list)
+    for h in trusted:
+        if h[3] == target:
+            continue
+        if len(h) >= 10 and h[9] > 0 and (h[8] / h[9]) < min_id:
+            continue
+        by_foreign[(h[3], h[2])].append((h[0], h[1], h[4], h[5]))
+    qualifying_by_chr = defaultdict(list)
+    for (foreign_chr, strand), spans in by_foreign.items():
+        for block in merge_collinear_blocks(spans, strand):
+            if block[6] >= FOREIGN_BLOCK_MIN_BP:
+                qualifying_by_chr[foreign_chr].extend(block[4])
+    return on_q_ivs, on_q_cov, dict(qualifying_by_chr)
+
+
+def _foreign_spill_by_target(trusted, target):
+    """Return per-foreign-chromosome qualifying off-target query bases ``{foreign_chr: bp}``."""
+    on_q_ivs, on_q_cov, qualifying_by_chr = _foreign_spill_qualifying(trusted, target)
+    per_chr = {}
+    for foreign_chr, q_ivs in qualifying_by_chr.items():
+        bp = covered_bp(on_q_ivs + q_ivs) - on_q_cov
+        if bp > 0:
+            per_chr[foreign_chr] = bp
+    return per_chr
 
 
 def _foreign_spill_bp(trusted, target):
@@ -61,26 +144,11 @@ def _foreign_spill_bp(trusted, target):
     alignment identity and form per-(chromosome, strand) collinear blocks of at
     least FOREIGN_BLOCK_MIN_BP before counting query bases outside target.
     """
-    on_target = [h for h in trusted if h[3] == target]
-    on_q_cov = covered_bp(h[:2] for h in on_target)
-    on_bl = sum(h[9] for h in on_target if len(h) >= 10)
-    on_id = (sum(h[8] for h in on_target if len(h) >= 10) / on_bl) if on_bl > 0 else 1.0
-    min_id = max(0.0, on_id - FOREIGN_ID_DROP_MAX)
-    by_foreign = defaultdict(list)
-    for h in trusted:
-        if h[3] == target:
-            continue
-        if len(h) >= 10 and h[9] > 0 and (h[8] / h[9]) < min_id:
-            continue
-        by_foreign[(h[3], h[2])].append((h[0], h[1], h[4], h[5]))
-    qualifying = []
-    for (_, strand), spans in by_foreign.items():
-        for block in merge_collinear_blocks(spans, strand):
-            if block[6] >= FOREIGN_BLOCK_MIN_BP:
-                qualifying.extend(block[4])
-    if not qualifying:
+    on_q_ivs, on_q_cov, qualifying_by_chr = _foreign_spill_qualifying(trusted, target)
+    if not qualifying_by_chr:
         return 0
-    return covered_bp([h[:2] for h in on_target] + qualifying) - on_q_cov
+    qualifying = [iv for ivs in qualifying_by_chr.values() for iv in ivs]
+    return covered_bp(on_q_ivs + qualifying) - on_q_cov
 
 
 def _can_merge_blocks(left, right, strand):
@@ -152,37 +220,86 @@ def merge_collinear_blocks(spans, strand):
 
 
 def place_contig(hits, length):
-    """Choose a locus by supported query bases and bound placement to the primary collinear block."""
+    """Choose a locus by supported query bases and bound placement to the primary collinear block.
+
+    Evaluates chromosome assignment across both strands combined so single-chromosome
+    contigs spanning large cultivar inversions are retained, then selects the dominant
+    strand on the winning chromosome (abstaining on exact strand ties).
+    """
     groups = defaultdict(list)
+    by_target = defaultdict(list)
     for hit in hits:
         qs, qe, strand, target, start, end, mq = hit[:7]
         is_window = bool(hit[7]) if len(hit) > 7 else False
         if _trusted_hit(mq, is_window):
-            groups[target, strand].append((qs, qe, start, end))
+            span = (qs, qe, start, end)
+            groups[target, strand].append(span)
+            by_target[target].append(span)
     if not groups:
         return None
-    scores = {key: covered_bp((qs, qe) for qs, qe, _, _ in spans) for key, spans in groups.items()}
-    best = max(scores.values())
-    winners = [key for key, score in scores.items() if score == best]
-    if len(winners) != 1 or 2 * best <= length:
+    target_scores = {
+        target: covered_bp((qs, qe) for qs, qe, _, _ in spans)
+        for target, spans in by_target.items()
+    }
+    best_target = max(target_scores.values())
+    target_winners = [target for target, score in target_scores.items() if score == best_target]
+    if len(target_winners) != 1 or 2 * best_target <= length:
         return None
-    target, strand = winners[0]
+    target = target_winners[0]
+    strand_scores = {
+        strand: covered_bp((qs, qe) for qs, qe, _, _ in spans)
+        for (tgt, strand), spans in groups.items()
+        if tgt == target
+    }
+    best_strand = max(strand_scores.values())
+    strand_winners = [strand for strand, score in strand_scores.items() if score == best_strand]
+    if len(strand_winners) != 1:
+        return None
+    strand = strand_winners[0]
     blocks = merge_collinear_blocks(groups[target, strand], strand)
     primary = max(blocks, key=lambda block: (block[6], covered_bp(block[5]), -block[2], block[3]))
     return target, strand, primary[2], primary[3]
 
 
 def secondary_refs(root, refs):
-    roles = {}
+    report_excluded = {}
     report = root / 'assembly_report.txt'
     if report.is_file():
         with report.open() as stream:
             for row in csv.reader((s for s in stream if s.strip() and not s.startswith('#')), delimiter='\t'):
+                role = row[1].strip().lower() if len(row) > 1 else ''
+                loc_type = row[3].strip().lower() if len(row) > 3 else ''
+                asm_unit = row[7].strip().lower() if len(row) > 7 else ''
+                is_secondary = (
+                    role in SECONDARY_REPORT_ROLES
+                    or loc_type in SECONDARY_REPORT_LOCATIONS
+                    or asm_unit == 'non-nuclear'
+                )
                 for i in (0, 4, 6, 9):
-                    if row[i] != 'na':
-                        roles[row[i]] = row[1]
-    return {r for r in refs if (roles[r] in ('unplaced-scaffold', 'alt-scaffold') if r in roles else
-            bool(set(re.split(r'[_.:-]+', r.lower())) & {'un', 'chrun', 'unplaced', 'alt'}))}
+                    if i < len(row) and row[i] != 'na':
+                        report_excluded[row[i]] = is_secondary
+    excluded = {
+        r
+        for r in refs
+        if (
+            report_excluded[r]
+            if r in report_excluded
+            else bool(set(re.split(r'[_.:-]+', r.lower())) & SECONDARY_REF_TOKENS)
+        )
+    }
+    if isinstance(refs, dict):
+        remaining = [r for r in refs if r not in excluded]
+        large_lengths = [int(refs[r]) for r in remaining if int(refs[r]) >= SIZE_OUTLIER_MAX_LEN_BP]
+        if len(large_lengths) >= SIZE_OUTLIER_MIN_REFS:
+            med = median(large_lengths)
+            if med >= SIZE_OUTLIER_MIN_MEDIAN_BP:
+                for r in remaining:
+                    if r in report_excluded:
+                        continue
+                    length = int(refs[r])
+                    if length < SIZE_OUTLIER_MAX_LEN_BP and length * 200 < med:
+                        excluded.add(r)
+    return excluded
 
 
 def host_intervals(host, candidate, strand, sequence):
@@ -216,7 +333,17 @@ SOURCE_GAP = re.compile(r'N{%d,}' % Q_GAP_LENGTH)
 
 
 def dataset_paths(
-    ds, paf, refs, eligible, sequences, internal=None, row_index=None, informative=None, cuts=None, reviews=()
+    ds,
+    paf,
+    refs,
+    eligible,
+    sequences,
+    internal=None,
+    row_index=None,
+    informative=None,
+    cuts=None,
+    reviews=(),
+    spill_details=None,
 ):
     queries = defaultdict(list)
     indexed = defaultdict(list)
@@ -329,6 +456,15 @@ def dataset_paths(
             cand_spans = [h[4:6] for h in cand_hits]
             if parts and _spans_covered_by(cand_spans, oriented_merged):
                 continue
+            if parts and cand_spans and (q[2] - q[1]) < REDUNDANT_TAIL_MAX_CONTIG_BP:
+                cand_ref_bp = covered_bp(cand_spans)
+                new_ref_bp = _uncovered_bp(cand_spans, oriented_merged)
+                if (
+                    cand_ref_bp > 0
+                    and new_ref_bp < REDUNDANT_TAIL_MIN_NEW_REF_BP
+                    and new_ref_bp * 5 < cand_ref_bp
+                ):
+                    continue
             previous_end = end
             parts.append((q, st))
             if cand_hits:
@@ -337,12 +473,25 @@ def dataset_paths(
                     if (b_start, b_end) == (start, end) or covered_bp(blk[5]) * 2 >= max(1, b_end - b_start):
                         mounted_blocks.append((b_start, b_end, q, st))
             trusted = [h for h in queries[q] if _trusted_hit(h[6], h[7])]
-            off = _foreign_spill_bp(trusted, t)
+            on_q_ivs, on_q_cov, qualifying_by_chr = _foreign_spill_qualifying(trusted, t)
+            off = (
+                covered_bp(on_q_ivs + [iv for ivs in qualifying_by_chr.values() for iv in ivs]) - on_q_cov
+                if qualifying_by_chr
+                else 0
+            )
             spill += off
             if off >= 250_000 and 20 * off >= q[2] - q[1]:
                 shadow.append((q, off))
-            if off >= 1_000_000:
+            if off >= FOREIGN_PENALTY_MIN_BP:
                 penalty += off
+            if spill_details is not None and qualifying_by_chr:
+                per_chr = {
+                    f_chr: bp
+                    for f_chr, ivs in qualifying_by_chr.items()
+                    if (bp := covered_bp(on_q_ivs + ivs) - on_q_cov) > 0
+                }
+                if per_chr:
+                    spill_details.setdefault(t, []).append((on_q_ivs, on_q_cov, qualifying_by_chr, per_chr))
             for hit in queries[q]:
                 if hit[3] == t:
                     raw.append(hit[4:6])
@@ -357,6 +506,58 @@ def dataset_paths(
         )
         result[t] = PathScore(ds, tuple(parts), covered_bp(raw), covered_bp(oriented), n_gaps, spill, penalty, tuple(shadow))
     return result
+
+
+def _apply_shared_spill_immunity(pools, spill_details, primary):
+    """Exempt multi-assembly confirmed foreign-chromosome spills from path penalties.
+
+    When >= 2 distinct datasets independently exhibit a >= FOREIGN_PENALTY_MIN_BP
+    collinear spill from chromosome ``t`` to the same ``foreign_chr`` with sizes
+    consistent within 2x, treat that translocation/NOR as a real biological difference
+    and exempt it from ``penalty`` while preserving transparent ``spill`` reporting.
+    """
+    if len(pools) < 2:
+        return
+    for t in primary:
+        ds_chr_bp = {}
+        for pool in pools:
+            ds = pool[t].ds
+            totals = defaultdict(int)
+            for _, _, _, per_chr in spill_details[ds].get(t, ()):
+                for f_chr, bp in per_chr.items():
+                    if bp >= FOREIGN_PENALTY_MIN_BP:
+                        totals[f_chr] += bp
+            ds_chr_bp[ds] = totals
+        for pool in pools:
+            ds = pool[t].ds
+            entries = spill_details[ds].get(t)
+            if not entries:
+                continue
+            exempt = set()
+            for f_chr, a in ds_chr_bp[ds].items():
+                if a < FOREIGN_PENALTY_MIN_BP:
+                    continue
+                for other_ds, other_totals in ds_chr_bp.items():
+                    if other_ds == ds:
+                        continue
+                    b = other_totals.get(f_chr, 0)
+                    if b >= FOREIGN_PENALTY_MIN_BP and min(a, b) * 2 >= max(a, b):
+                        exempt.add(f_chr)
+                        break
+            if not exempt:
+                continue
+            new_penalty = 0
+            for on_q_ivs, on_q_cov, qualifying_by_chr, _ in entries:
+                remaining_ivs = [
+                    iv for f_chr, ivs in qualifying_by_chr.items() if f_chr not in exempt for iv in ivs
+                ]
+                rem_off = (
+                    covered_bp(on_q_ivs + remaining_ivs) - on_q_cov if remaining_ivs else 0
+                )
+                if rem_off >= FOREIGN_PENALTY_MIN_BP:
+                    new_penalty += rem_off
+            if new_penalty != pool[t].penalty:
+                pool[t] = replace(pool[t], penalty=new_penalty)
 
 
 @dataclass
@@ -378,12 +579,24 @@ def build_backbone(
     primary = {t: n for t, n in refs.items() if t not in excluded}
     internal = []
     indices = {ds: {} for ds in pafs}
+    spill_details = {ds: {} for ds in pafs}
     pools = [
         dataset_paths(
-            ds, paf, primary, eligible, sequences, internal, indices[ds], informative, cuts, reviews
+            ds,
+            paf,
+            primary,
+            eligible,
+            sequences,
+            internal,
+            indices[ds],
+            informative,
+            cuts,
+            reviews,
+            spill_details=spill_details[ds],
         )
         for ds, paf in pafs.items()
     ]
+    _apply_shared_spill_immunity(pools, spill_details, primary)
     records, searches, occupied = {}, {}, []
     decisions = dict(
         schema=CONSTRUCTION,
