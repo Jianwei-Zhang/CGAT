@@ -75,11 +75,11 @@ function getProjState(state) {
       searchQuery: "",
       addModalOpen: false,
       addModalTab: "new",
+      addGroupInlineOpen: false,
+      addGroupInlineName: "",
       addDraft: {
         name: "",
         groupId: "",
-        mode: "A",
-        inputStagingMode: "symlink",
         existingPath: "",
       },
       preview: null,
@@ -244,11 +244,13 @@ function renderSidebarTree(projState, isEn) {
 
   return `
     <section class="project-recents hpc-home-sidebar">
-      <div class="project-entry-actions hpc-home-entry">
-        <button type="button" class="button project-primary" data-hpc-open-add-modal>
-          ${projectIcon("plus")}<span class="project-entry-label">${isEn ? "Add Project" : "添加项目"}</span>
-        </button>
-      </div>
+      ${projects.length > 0 ? `
+        <div class="project-entry-actions hpc-home-entry">
+          <button type="button" class="button project-primary" data-hpc-open-add-modal>
+            ${projectIcon("plus")}<span class="project-entry-label">${isEn ? "Add Project" : "添加项目"}</span>
+          </button>
+        </div>
+      ` : ""}
       <div class="project-library-panel">
         <header class="project-recents-header">
           <h4>
@@ -569,6 +571,7 @@ function renderAddProjectModal(projState, isEn) {
   const tab = projState.addModalTab || "new";
   const d = projState.addDraft || {};
   const groups = projState.groups || [];
+  const inlineGroupOpen = Boolean(projState.addGroupInlineOpen);
   return `
     <div class="modal-overlay" data-hpc-modal-backdrop>
       <form class="modal-dialog hpc-add-modal" data-hpc-add-form autocomplete="off">
@@ -578,53 +581,41 @@ function renderAddProjectModal(projState, isEn) {
         </header>
         <div class="hpc-seg-group hpc-seg-full">
           <button type="button" class="hpc-seg-btn ${tab === "new" ? "is-active" : ""}" data-hpc-add-tab="new">${isEn ? "New Project" : "新建项目"}</button>
-          <button type="button" class="hpc-seg-btn ${tab === "existing" ? "is-active" : ""}" data-hpc-add-tab="existing">${isEn ? "Existing / cgat-out" : "已有项目 / cgat-out"}</button>
+          <button type="button" class="hpc-seg-btn ${tab === "existing" ? "is-active" : ""}" data-hpc-add-tab="existing">${isEn ? "Existing Project" : "已有项目"}</button>
         </div>
 
         ${tab === "existing" ? `
           <div class="hpc-field">
-            <label>${isEn ? "Project / cgat-out / Archive Path" : "路径（cgat-out 目录 / GPM 工作区 / 交付压缩包）"}</label>
+            <label>${isEn ? "Path" : "路径"}</label>
             <div class="hpc-input-row">
-              <input type="text" data-hpc-add-input="existingPath" value="${escapeHtml(d.existingPath || "")}" placeholder="/path/to/cgat-out" required />
-              <button type="button" class="button ghost" data-hpc-add-pick-existing>${isEn ? "Folder" : "选目录"}</button>
-              <button type="button" class="button ghost" data-hpc-add-pick-archive>${isEn ? "Archive" : "选包"}</button>
+              <input type="text" data-hpc-add-input="existingPath" value="${escapeHtml(d.existingPath || "")}" placeholder="${isEn ? "/path/to/project" : "选择或输入目录路径"}" required />
+              <button type="button" class="button ghost" data-hpc-add-pick-existing>${isEn ? "Browse" : "选目录"}</button>
             </div>
           </div>
         ` : ""}
 
         <div class="hpc-field">
           <label>${isEn ? "Project Name" : "项目名称"}</label>
-          <input type="text" data-hpc-add-input="name" value="${escapeHtml(d.name || "")}" placeholder="${tab === "existing" ? (isEn ? "Auto from path" : "留空自动取目录名") : (isEn ? "e.g. Rice_ZS97" : "例如：Rice_ZS97")}" ${tab === "new" ? "required" : ""} />
+          <input type="text" data-hpc-add-input="name" value="${escapeHtml(d.name || "")}" placeholder="${tab === "existing" ? (isEn ? "Auto-filled after selecting path" : "留空将在选择路径后自动填入") : (isEn ? "e.g. Rice_ZS97" : "例如：Rice_ZS97")}" ${tab === "new" ? "required" : ""} />
         </div>
 
         <div class="hpc-field">
           <label>${isEn ? "Group" : "分库"}</label>
-          <select data-hpc-add-input="groupId">
-            <option value="" ${!d.groupId ? "selected" : ""}>${isEn ? "Unassigned" : "未分组"}</option>
-            ${groups.map((g) => `<option value="${escapeHtml(g.id)}" ${d.groupId === g.id ? "selected" : ""}>${escapeHtml(g.name)}</option>`).join("")}
-          </select>
-        </div>
-
-        ${tab === "new" ? `
-          <div class="hpc-grid-2">
-            <div class="hpc-field">
-              <label>${isEn ? "Mode" : "分析模式"}</label>
-              <select data-hpc-add-input="mode">
-                <option value="A" ${(d.mode || "A") === "A" ? "selected" : ""}>模式 A（参考 + De novo）</option>
-                <option value="B" ${d.mode === "B" ? "selected" : ""}>模式 B（骨架 + De novo）</option>
-                <option value="C" ${d.mode === "C" ? "selected" : ""}>模式 C（骨架 + Reads）</option>
-              </select>
-            </div>
-            <div class="hpc-field">
-              <label>${isEn ? "Data Ingestion" : "入库方式"}</label>
-              <select data-hpc-add-input="inputStagingMode">
-                <option value="symlink" ${(d.inputStagingMode || "symlink") === "symlink" ? "selected" : ""}>软链接 (ln -s)</option>
-                <option value="copy" ${d.inputStagingMode === "copy" ? "selected" : ""}>复制 (cp)</option>
-                <option value="move" ${d.inputStagingMode === "move" ? "selected" : ""}>移动 (mv)</option>
-              </select>
-            </div>
+          <div class="hpc-input-row">
+            <select data-hpc-add-input="groupId">
+              <option value="" ${!d.groupId ? "selected" : ""}>${isEn ? "Unassigned" : "未分组"}</option>
+              ${groups.map((g) => `<option value="${escapeHtml(g.id)}" ${d.groupId === g.id ? "selected" : ""}>${escapeHtml(g.name)}</option>`).join("")}
+            </select>
+            <button type="button" class="button ghost" data-hpc-add-group-toggle>+ ${isEn ? "New Group" : "新建分库"}</button>
           </div>
-        ` : ""}
+          ${inlineGroupOpen ? `
+            <div class="hpc-input-row" style="margin-top:6px;">
+              <input type="text" data-hpc-add-group-name value="${escapeHtml(projState.addGroupInlineName || "")}" placeholder="${isEn ? "Enter new group name…" : "输入新分库名称…"}" />
+              <button type="button" class="button primary" data-hpc-add-group-save>${isEn ? "Add" : "确定"}</button>
+              <button type="button" class="button ghost" data-hpc-add-group-cancel>${isEn ? "Cancel" : "取消"}</button>
+            </div>
+          ` : ""}
+        </div>
 
         <footer class="project-dialog-actions">
           <button type="button" class="button ghost" data-hpc-close-add-modal>${isEn ? "Cancel" : "取消"}</button>
@@ -652,8 +643,8 @@ export function renderHpcProjectsPage(state) {
             : `
               <section class="project-empty project-no-selection">
                 <span class="project-empty-symbol">${projectIcon("folder")}</span>
-                <h4>${isEn ? "No project selected" : "尚未选择项目"}</h4>
-                <p class="muted">${isEn ? "Add a new project or link an existing cgat-out workspace." : "点击左上角「添加项目」新建项目，或加入已有 cgat-out 目录。"}</p>
+                <h4>${isEn ? "No project selected" : "尚未添加项目"}</h4>
+                <p class="muted">${isEn ? "Create a new project or add an existing project directory." : "新建项目，或添加服务器上已有的项目目录。"}</p>
                 <button type="button" class="button project-primary" data-hpc-open-add-modal>${projectIcon("plus")}<span>${isEn ? "Add Project" : "添加项目"}</span></button>
               </section>
             `}
@@ -766,50 +757,94 @@ export function bindHpcProjectsPage(host, store) {
       return;
     }
 
+    const readLiveAddDraft = () => {
+      const cur = { ...(ps.addDraft || {}) };
+      root.querySelectorAll("[data-hpc-add-input]").forEach((el) => {
+        const key = el.dataset.hpcAddInput;
+        if (key) cur[key] = el.value;
+      });
+      return cur;
+    };
+
     if (event.target.closest("[data-hpc-open-add-modal]")) {
       patchProjState(store, {
         addModalOpen: true,
         addModalTab: "new",
-        addDraft: { name: "", groupId: "", mode: "A", inputStagingMode: "symlink", existingPath: "" },
+        addGroupInlineOpen: false,
+        addGroupInlineName: "",
+        addDraft: { name: "", groupId: "", existingPath: "" },
         error: "",
       });
       return;
     }
 
     if (event.target.closest("[data-hpc-close-add-modal]") || event.target.matches("[data-hpc-modal-backdrop]")) {
-      patchProjState(store, { addModalOpen: false });
+      patchProjState(store, { addModalOpen: false, addGroupInlineOpen: false, addGroupInlineName: "" });
       return;
     }
 
     const addTab = event.target.closest("[data-hpc-add-tab]");
     if (addTab) {
-      patchProjState(store, { addModalTab: addTab.dataset.hpcAddTab });
+      patchProjState(store, { addModalTab: addTab.dataset.hpcAddTab, addDraft: readLiveAddDraft() });
+      return;
+    }
+
+    if (event.target.closest("[data-hpc-add-group-toggle]")) {
+      patchProjState(store, {
+        addDraft: readLiveAddDraft(),
+        addGroupInlineOpen: !ps.addGroupInlineOpen,
+        addGroupInlineName: "",
+      });
+      return;
+    }
+
+    if (event.target.closest("[data-hpc-add-group-cancel]")) {
+      patchProjState(store, {
+        addDraft: readLiveAddDraft(),
+        addGroupInlineOpen: false,
+        addGroupInlineName: "",
+      });
+      return;
+    }
+
+    if (event.target.closest("[data-hpc-add-group-save]")) {
+      const nameInput = root.querySelector("[data-hpc-add-group-name]");
+      const newGroupName = String(nameInput?.value ?? ps.addGroupInlineName ?? "").trim();
+      if (!newGroupName) return;
+      const draft = readLiveAddDraft();
+      try {
+        const res = await saveHpcProjectGroup({ name: newGroupName, parentId: "" });
+        const createdGroup = res?.group;
+        const nextGroups = createdGroup
+          ? [...(ps.groups || []).filter((g) => g.id !== createdGroup.id), createdGroup]
+          : (ps.groups || []);
+        patchProjState(store, {
+          groups: nextGroups,
+          addDraft: { ...draft, groupId: createdGroup?.id || draft.groupId || "" },
+          addGroupInlineOpen: false,
+          addGroupInlineName: "",
+          error: "",
+        });
+      } catch (err) {
+        patchProjState(store, { error: err?.message || String(err) });
+      }
       return;
     }
 
     if (event.target.closest("[data-hpc-add-pick-existing]")) {
+      const draft = readLiveAddDraft();
       const chosen = await requestServerPathPicker({ mode: "workspace", locale: state.locale });
       if (chosen) {
         const parts = chosen.split("/").filter(Boolean);
         let base = parts[parts.length - 1] || "";
         if (base.toLowerCase() === "cgat-out" && parts.length >= 2) base = parts[parts.length - 2];
+        const existingName = String(draft.name || "").trim();
         patchProjState(store, {
-          addDraft: { ...(ps.addDraft || {}), existingPath: chosen, name: ps.addDraft?.name || base },
-        });
-      }
-      return;
-    }
-
-    if (event.target.closest("[data-hpc-add-pick-archive]")) {
-      const chosen = await requestServerPathPicker({
-        mode: "file",
-        extensions: ["zip", "gz", "tgz"],
-        locale: state.locale,
-      });
-      if (chosen) {
-        const base = fileBasename(chosen).replace(/\.(tar\.gz|tgz|zip)$/i, "");
-        patchProjState(store, {
-          addDraft: { ...(ps.addDraft || {}), existingPath: chosen, name: ps.addDraft?.name || base },
+          addDraft: {
+            ...draft,
+            existingPath: chosen,
+            name: existingName ? draft.name : base,
+          },
         });
       }
       return;
@@ -1040,6 +1075,11 @@ export function bindHpcProjectsPage(host, store) {
   root.addEventListener("keydown", async (event) => {
     if (event.key !== "Enter") return;
     const input = event.target;
+    if (input?.matches?.("[data-hpc-add-group-name]")) {
+      event.preventDefault();
+      root.querySelector("[data-hpc-add-group-save]")?.click();
+      return;
+    }
     if (!input?.matches?.("[data-hpc-proj-add-input]")) return;
     event.preventDefault();
     const project = getCurrentProject();
@@ -1064,6 +1104,11 @@ export function bindHpcProjectsPage(host, store) {
       });
       return;
     }
+    if (target.matches("[data-hpc-add-group-name]")) {
+      const ps = getProjState(store.getState());
+      ps.addGroupInlineName = target.value;
+      return;
+    }
     if (target.matches("[data-hpc-add-input]")) {
       const ps = getProjState(store.getState());
       if (!ps.addDraft) ps.addDraft = {};
@@ -1077,7 +1122,23 @@ export function bindHpcProjectsPage(host, store) {
     if (target.matches("[data-hpc-add-input]")) {
       const ps = getProjState(store.getState());
       if (!ps.addDraft) ps.addDraft = {};
-      ps.addDraft[target.dataset.hpcAddInput] = target.value;
+      const key = target.dataset.hpcAddInput;
+      ps.addDraft[key] = target.value;
+      // If user manually pasted an existing path while project name is still empty, auto-fill name without overwriting typed text.
+      if (key === "existingPath") {
+        const nameEl = root.querySelector('[data-hpc-add-input="name"]');
+        const curName = String(nameEl?.value ?? ps.addDraft.name ?? "").trim();
+        const trimmedPath = String(target.value || "").trim();
+        if (!curName && trimmedPath) {
+          const parts = trimmedPath.split("/").filter(Boolean);
+          let base = parts[parts.length - 1] || "";
+          if (base.toLowerCase() === "cgat-out" && parts.length >= 2) base = parts[parts.length - 2];
+          if (base) {
+            ps.addDraft.name = base;
+            if (nameEl) nameEl.value = base;
+          }
+        }
+      }
       return;
     }
     if (!project) return;

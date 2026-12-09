@@ -345,6 +345,27 @@ test("hpc-projects-page renders unified Add Project, plant/animal groups, Mode A
   assert.match(html, /data-hpc-jc-tel="degap"/);
   assert.match(html, /终止并重新提交/);
   assert.match(html, /发现新版本 CGAT 2\.0\.25/);
+
+  // Empty library shows only ONE Add Project button (in the right pane, not sidebar)
+  // and simplified Add Project modal omits Mode/Staging, has inline New Group, and clean Existing tab.
+  const emptyModalHtml = renderHpcProjectsPage({
+    locale: "zh",
+    hpcProjects: {
+      loaded: true,
+      groups: [{ id: "plant", name: "植物组", parentId: "" }],
+      projects: [],
+      addModalOpen: true,
+      addModalTab: "existing",
+      addDraft: { name: "", groupId: "", existingPath: "" },
+    },
+  });
+  assert.equal((emptyModalHtml.match(/data-hpc-open-add-modal/g) || []).length, 1);
+  assert.match(emptyModalHtml, /data-hpc-add-group-toggle/);
+  assert.match(emptyModalHtml, /data-hpc-add-pick-existing/);
+  assert.doesNotMatch(emptyModalHtml, /data-hpc-add-pick-archive/);
+  assert.doesNotMatch(emptyModalHtml, /\/ cgat-out/);
+  assert.doesNotMatch(emptyModalHtml, /分析模式/);
+  assert.doesNotMatch(emptyModalHtml, /入库方式/);
 });
 
 test("hpc-preflight-gate spins while checking, requires spec alignment, and shows single action button", () => {

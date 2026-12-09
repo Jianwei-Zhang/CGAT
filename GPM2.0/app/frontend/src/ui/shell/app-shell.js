@@ -76,7 +76,7 @@ export function renderAppShell(state) {
   const activeJobs = (state.hpcJobs?.jobs || []).filter(j => !["succeeded", "failed", "cancelled"].includes(j.state)).length;
   const hasSelfUpdate = Boolean(state.hpcSelfUpdate?.hasUpdate);
   const projectNavLabel = isHpcWebRuntime()
-    ? (locale === "en" ? "Projects" : "项目库")
+    ? (locale === "en" ? "Home" : "首页")
     : labels.workspaceRoute;
 
   return `
