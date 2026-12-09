@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Result, anyhow, bail};
@@ -555,11 +555,21 @@ fn build_manager_path_prelude(cgat_home: &Path, server_root: Option<&Path>) -> S
         let joined = dirs.join(":");
         lines.push(format!("export PATH={}:$PATH", shell_quote(&joined)));
     }
-    let root_prefix = cgat_home.join("micromamba");
-    if root_prefix.is_dir() || cgat_home.join("bin/micromamba").is_file() {
+    let mut effective_root_prefix = cgat_home.join("micromamba");
+    if let Some(ref prefix) = status.env_prefix
+        && status.drift.owner_managed
+    {
+        let p = Path::new(prefix);
+        if p.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()) == Some("envs")
+            && let Some(root) = p.parent().and_then(|d| d.parent())
+        {
+            effective_root_prefix = root.to_path_buf();
+        }
+    }
+    if effective_root_prefix.is_dir() || cgat_home.join("bin/micromamba").is_file() {
         lines.push(format!(
-            "export MAMBA_ROOT_PREFIX=\"${{MAMBA_ROOT_PREFIX:-{}}}\"",
-            root_prefix.to_string_lossy()
+            "export MAMBA_ROOT_PREFIX={}",
+            shell_quote(&effective_root_prefix.to_string_lossy())
         ));
         lines.push(format!(
             "export CGAT_SERVER_MICROMAMBA_INSTALL_DIR={}",
@@ -567,7 +577,7 @@ fn build_manager_path_prelude(cgat_home: &Path, server_root: Option<&Path>) -> S
         ));
         lines.push(format!(
             "export CGAT_SERVER_MICROMAMBA_ROOT_PREFIX={}",
-            shell_quote(&root_prefix.to_string_lossy())
+            shell_quote(&effective_root_prefix.to_string_lossy())
         ));
     }
     lines.join("\n")
@@ -837,55 +847,159 @@ fn detect_module_system() -> Option<DetectedTool> {
     None
 }
 
+fn has_cgat_owner_marker(prefix: &Path, env_name: &str) -> bool {
+    let owner_marker = prefix.join("conda-meta").join("cgat-server-owner.tsv");
+    read_tsv_marker_value(&owner_marker, "schema_version").as_deref() == Some("1")
+        && read_tsv_marker_value(&owner_marker, "environment_name").as_deref() == Some(env_name)
+}
+
+fn score_env_candidate(prefix: &Path, env_name: &str, cgat_home: Option<&Path>) -> Option<i32> {
+    if !prefix.join("bin").is_dir() {
+        return None;
+    }
+    let mut score = 1;
+    if has_cgat_owner_marker(prefix, env_name) {
+        score += 100;
+    }
+    let state_marker = prefix.join("conda-meta").join("cgat-server-state.tsv");
+    if read_tsv_marker_value(&state_marker, "spec_sha256").is_some() {
+        score += 50;
+    }
+    if let Some(cgat) = cgat_home
+        && prefix.starts_with(cgat.join("micromamba").join("envs"))
+    {
+        score += 20;
+    }
+    let bin_dir = prefix.join("bin");
+    if REQUIRED_ENV_COMMANDS
+        .iter()
+        .all(|cmd| bin_dir.join(cmd).is_file())
+    {
+        score += 10;
+    }
+    Some(score)
+}
+
+fn parse_env_list_candidates(text: &str, env_name: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with("Name ")
+            || trimmed.starts_with('─')
+            || trimmed.starts_with("---")
+        {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.is_empty() {
+            continue;
+        }
+        let Some(last) = cols.last().copied() else {
+            continue;
+        };
+        if !last.starts_with('/') {
+            continue;
+        }
+        let p = PathBuf::from(last);
+        let named_match = cols.len() >= 2 && cols[0] == env_name;
+        let basename_match = p.file_name().and_then(|n| n.to_str()) == Some(env_name);
+        if named_match || basename_match || has_cgat_owner_marker(&p, env_name) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn collect_environments_txt_candidates(env_txt_path: &Path, env_name: &str) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(env_txt_path) else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let p = PathBuf::from(trimmed);
+        let basename_match = p.file_name().and_then(|n| n.to_str()) == Some(env_name);
+        if basename_match || has_cgat_owner_marker(&p, env_name) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn pick_best_env_candidate(
+    candidates: Vec<PathBuf>,
+    env_name: &str,
+    cgat_home: Option<&Path>,
+) -> Option<String> {
+    let mut seen = Vec::new();
+    let mut best: Option<(i32, PathBuf)> = None;
+    for cand in candidates {
+        let canonical = std::fs::canonicalize(&cand).unwrap_or(cand);
+        if seen.iter().any(|s| s == &canonical) {
+            continue;
+        }
+        seen.push(canonical.clone());
+        if let Some(score) = score_env_candidate(&canonical, env_name, cgat_home)
+            && best.as_ref().is_none_or(|(best_score, _)| score > *best_score)
+        {
+            best = Some((score, canonical));
+        }
+    }
+    best.map(|(_, p)| p.to_string_lossy().into_owned())
+}
+
 fn locate_managed_env_prefix(
     env_name: &str,
     managers: &[DetectedTool],
     cgat_home: Option<&Path>,
 ) -> Option<String> {
-    if let Ok(active_prefix) = std::env::var("CONDA_PREFIX")
-        && Path::new(&active_prefix)
-            .file_name()
-            .and_then(|n| n.to_str())
-            == Some(env_name)
-        && Path::new(&active_prefix).is_dir()
-    {
-        return Some(active_prefix);
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Ok(active_prefix) = std::env::var("CONDA_PREFIX") {
+        let p = PathBuf::from(&active_prefix);
+        if p.file_name().and_then(|n| n.to_str()) == Some(env_name)
+            || has_cgat_owner_marker(&p, env_name)
+        {
+            candidates.push(p);
+        }
     }
 
     if let Some(cgat) = cgat_home {
-        let managed_env = cgat.join("micromamba").join("envs").join(env_name);
-        if managed_env.join("bin").is_dir() {
-            return Some(managed_env.to_string_lossy().into_owned());
-        }
+        candidates.push(cgat.join("micromamba").join("envs").join(env_name));
     }
 
     if let Ok(mamba_root) = std::env::var("MAMBA_ROOT_PREFIX") {
-        let cand = Path::new(&mamba_root).join("envs").join(env_name);
-        if cand.join("bin").is_dir() {
-            return Some(cand.to_string_lossy().into_owned());
-        }
+        candidates.push(Path::new(&mamba_root).join("envs").join(env_name));
     }
 
     if let Ok(home) = std::env::var("HOME") {
-        let common = [
+        for cand in [
             format!("{home}/.cgat/micromamba/envs/{env_name}"),
             format!("{home}/.local/share/cgat-server/micromamba/envs/{env_name}"),
             format!("{home}/.local/share/micromamba/envs/{env_name}"),
+            format!("{home}/.local/share/mamba/envs/{env_name}"),
             format!("{home}/micromamba/envs/{env_name}"),
             format!("{home}/miniforge3/envs/{env_name}"),
             format!("{home}/mambaforge/envs/{env_name}"),
             format!("{home}/miniconda3/envs/{env_name}"),
             format!("{home}/anaconda3/envs/{env_name}"),
             format!("{home}/.conda/envs/{env_name}"),
-        ];
-        for cand in common {
-            if Path::new(&cand).join("bin").is_dir() {
-                return Some(cand);
-            }
+        ] {
+            candidates.push(PathBuf::from(cand));
         }
+        // Standard conda/mamba/micromamba global environment registry (~/.conda/environments.txt)
+        candidates.extend(collect_environments_txt_candidates(
+            &PathBuf::from(format!("{home}/.conda/environments.txt")),
+            env_name,
+        ));
     }
 
-    // Query detected conda/mamba/micromamba env list as fallback
+    // Query detected conda/mamba/micromamba env list as fallback (including external single-column prefixes)
     for mgr in managers {
         let args: &[&str] = match mgr.name.as_str() {
             "conda" | "mamba" | "micromamba" => &["env", "list"],
@@ -894,23 +1008,14 @@ fn locate_managed_env_prefix(
         if let Ok(out) = Command::new(&mgr.path).args(args).output()
             && out.status.success()
         {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') {
-                    continue;
-                }
-                let cols: Vec<&str> = trimmed.split_whitespace().collect();
-                if cols.len() >= 2 && cols[0] == env_name {
-                    let prefix = cols.last().copied().unwrap_or("");
-                    if Path::new(prefix).is_dir() {
-                        return Some(prefix.to_string());
-                    }
-                }
-            }
+            candidates.extend(parse_env_list_candidates(
+                &String::from_utf8_lossy(&out.stdout),
+                env_name,
+            ));
         }
     }
-    None
+
+    pick_best_env_candidate(candidates, env_name, cgat_home)
 }
 
 fn probe_git_status(server_root: Option<&Path>) -> GitRepoStatus {
@@ -985,7 +1090,6 @@ fn probe_version_line(bin: &str, args: &[&str]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     #[test]
     fn builds_activation_command_for_mamba_micromamba_and_conda() {
@@ -1099,5 +1203,48 @@ mod tests {
         assert_eq!(incomplete.sync_status, "incomplete");
         assert!(incomplete.needs_update);
         assert_eq!(incomplete.missing_commands, vec!["hifiasm".to_string()]);
+    }
+
+    #[test]
+    fn discovers_env_from_environments_txt_and_single_column_micromamba_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let unmanaged = dir.path().join("other/envs/cgat-server");
+        let managed = dir.path().join("custom/mamba/envs/cgat-server");
+        std::fs::create_dir_all(unmanaged.join("bin")).unwrap();
+        std::fs::create_dir_all(managed.join("bin")).unwrap();
+        std::fs::create_dir_all(managed.join("conda-meta")).unwrap();
+        std::fs::write(
+            managed.join("conda-meta/cgat-server-owner.tsv"),
+            "key\tvalue\nschema_version\t1\nenvironment_name\tcgat-server\n",
+        )
+        .unwrap();
+        std::fs::write(
+            managed.join("conda-meta/cgat-server-state.tsv"),
+            "key\tvalue\nspec_sha256\tabcdef123456\n",
+        )
+        .unwrap();
+
+        let env_txt = dir.path().join("environments.txt");
+        std::fs::write(
+            &env_txt,
+            format!("{}\n{}\n", unmanaged.display(), managed.display()),
+        )
+        .unwrap();
+
+        let from_txt = collect_environments_txt_candidates(&env_txt, "cgat-server");
+        assert_eq!(from_txt.len(), 2);
+        let best = pick_best_env_candidate(from_txt, "cgat-server", None).unwrap();
+        assert_eq!(PathBuf::from(best), std::fs::canonicalize(&managed).unwrap());
+
+        // Single-column micromamba env list output (blank Name column for external prefixes)
+        let list_out = format!(
+            "  Name  Active  Path\n────────────────────\n  base  *       /tmp/mamba\n                {}\n                {}\n",
+            unmanaged.display(),
+            managed.display()
+        );
+        let from_list = parse_env_list_candidates(&list_out, "cgat-server");
+        assert_eq!(from_list.len(), 2);
+        let best2 = pick_best_env_candidate(from_list, "cgat-server", None).unwrap();
+        assert_eq!(PathBuf::from(best2), std::fs::canonicalize(&managed).unwrap());
     }
 }
