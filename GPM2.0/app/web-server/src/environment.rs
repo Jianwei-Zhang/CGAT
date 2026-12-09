@@ -826,7 +826,16 @@ pub fn submit_environment_action(
             } else {
                 "第二步：安装 cgat-server 运行环境 (install.sh)".to_string()
             };
-            let body = build_env_install_script(&prelude, srv, &script, &manager_arg, &tel_arg);
+            let body = if req.action == "update_env" {
+                format!(
+                    "{prelude}\necho \"正在执行增量环境更新（仅更新变更依赖，不重下整包）...\"\nbash {}{}{}",
+                    shell_quote(&script.to_string_lossy()),
+                    manager_arg,
+                    tel_arg
+                )
+            } else {
+                build_env_install_script(&prelude, srv, &script, &manager_arg, &tel_arg)
+            };
             (
                 JobKind::EnvInstall,
                 title,
