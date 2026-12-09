@@ -392,7 +392,8 @@ export function mountHpcPreflightGate(store) {
   const waitForJob = async (jobId, runToken) => {
     while (runToken === activeRunToken) {
       await pollHpcJobs().catch(() => null);
-      const job = await getHpcJob(jobId).catch(() => null);
+      const res = await getHpcJob(jobId).catch(() => null);
+      const job = res?.job || res;
       const logs = await readCombinedLogs(jobId);
       if (logs) state.logText = logs;
       render();
