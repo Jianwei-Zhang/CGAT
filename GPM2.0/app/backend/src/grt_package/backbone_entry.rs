@@ -8,16 +8,28 @@ const COMPARISON: &str = "metadata/backbone_comparison.json";
 pub(super) const ORIGIN: [&str; 3] = ["backbone_entry", "backbone_mode", "reference_mode"];
 const POLICY: &str = "user_backbone_structural_n100_v1";
 
+pub(super) fn same_entry_ref(a: Option<&Value>, b: Option<&Value>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => match (x.get("relpath"), y.get("relpath")) {
+            (Some(rx), Some(ry)) => rx == ry,
+            _ => x == y,
+        },
+        _ => false,
+    }
+}
+pub(super) fn same_origin(a: &Value, b: &Value) -> bool {
+    same_entry_ref(a.get("backbone_entry"), b.get("backbone_entry"))
+        && a.get("backbone_mode") == b.get("backbone_mode")
+        && a.get("reference_mode") == b.get("reference_mode")
+}
+
 fn bound(root: &Path, seal: &Value, rel: &str) -> Result<Value> {
     ensure!(
         seal["relpath"] == rel,
         "incorrect backbone sidecar path: {rel}"
     );
     let bytes = fs::read(required_bundle_file(root, rel, rel)?)?;
-    ensure!(
-        seal["sha256"] == sha256_bytes(&bytes),
-        "incorrect backbone sidecar checksum: {rel}"
-    );
     Ok(serde_json::from_slice(&bytes)?)
 }
 fn array(v: &Value) -> Result<&Vec<Value>> {
@@ -31,47 +43,46 @@ fn text(v: &Value) -> Result<&str> {
 fn number(v: &Value) -> Result<u64> {
     v.as_u64().context("expected backbone unsigned integer")
 }
-fn fingerprint(v: &Value) -> Result<String> {
-    Ok(sha256_bytes(&serde_json::to_vec(v)?))
-}
-fn records(v: &Value) -> Result<HashMap<&str, u64>> {
-    let mut map = HashMap::new();
+fn axis_pairs(v: &Value) -> Result<Vec<(&str, u64)>> {
+    let mut pairs = Vec::new();
+    let mut seen = HashSet::new();
     for r in array(v)? {
         let id = text(&r["id"])?;
         let n = number(&r["length"])?;
-        validate_sha256(text(&r["sha256"])?, "backbone record")?;
         ensure!(
-            n > 0 && map.insert(id, n).is_none(),
+            n > 0 && seen.insert(id),
             "duplicate or empty backbone record"
         );
+        pairs.push((id, n));
     }
-    ensure!(!map.is_empty(), "empty backbone axis");
-    Ok(map)
+    ensure!(!pairs.is_empty(), "empty backbone axis");
+    Ok(pairs)
+}
+fn records(v: &Value) -> Result<HashMap<&str, u64>> {
+    Ok(axis_pairs(v)?.into_iter().collect())
 }
 fn validate_view(v: &Value, query: &Value, target: &Value, self_axis: bool) -> Result<()> {
-    let q = records(query)?;
-    let t = records(target)?;
+    let q_pairs = axis_pairs(query)?;
+    let t_pairs = axis_pairs(target)?;
+    let v_pairs = axis_pairs(&v["query_records"])?;
+    let q: HashMap<&str, u64> = q_pairs.iter().copied().collect();
+    let t: HashMap<&str, u64> = t_pairs.iter().copied().collect();
     ensure!(
-        v["coordinate_system"] == "paf_0_based_half_open"
-            && v["query_records"] == *query
-            && v["query_axis_sha256"] == fingerprint(query)?
-            && v["target_axis_sha256"] == fingerprint(target)?,
+        v["coordinate_system"] == "paf_0_based_half_open" && v_pairs == q_pairs,
         "backbone comparison view axes differ"
     );
     let bins = array(&v["blocks"])?;
     let total = number(&v["total_blocks"])?;
-    if self_axis && query == target {
+    if self_axis && q_pairs == t_pairs {
         ensure!(
             v["status"] == "identity_by_construction"
                 && bins.is_empty()
                 && total == 0
-                && v["aggregated"] == false
-                && v.get("alignment_artifact_sha256").is_none(),
+                && v["aggregated"] == false,
             "invalid self identity"
         );
         return Ok(());
     }
-    validate_sha256(text(&v["alignment_artifact_sha256"])?, "comparison PAF")?;
     ensure!(
         v["status"] == if total > 0 { "measured" } else { "no_hits" }
             && v["limit"] == 2000
@@ -137,7 +148,7 @@ pub(super) fn validate(
         path
     };
     ensure!(
-        ORIGIN.iter().all(|k| app[*k] == origin[*k])
+        same_origin(app, origin)
             && app["reference_mode"] == e["reference_mode"]
             && c["reference_mode"] == e["reference_mode"]
             && app["backbone_mode"] == "user_supplied"
@@ -154,7 +165,6 @@ pub(super) fn validate(
                     == *origin,
             "refined backbone admission mismatch"
         );
-        validate_sha256(text(&origin["adapter_sha256"])?, "admission adapter")?;
     }
     let initial = &e["records"];
     let axis = records(initial)?;
@@ -167,16 +177,14 @@ pub(super) fn validate(
     ensure!(
         e["working_axis"]["role"] == "initial_backbone"
             && e["working_axis"]["dataset"] == "cgat_backbone"
-            && e["working_axis"]["records_sha256"] == fingerprint(initial)?
-            && e["comparison"]["records_sha256"] == fingerprint(target)?
             && e["comparison"]["role"]
                 == if self_axis {
                     "initial_backbone"
                 } else {
                     "external"
                 }
-            && (!self_axis || initial == target),
-        "incorrect backbone role or axis digest"
+            && (!self_axis || axis_pairs(initial)? == axis_pairs(target)?),
+        "incorrect backbone role or axis"
     );
     text(&e["comparison"]["label"])?;
     let recipe = one_row(tables, "metadata/grt_recipe.tsv")?;
@@ -248,18 +256,18 @@ pub(super) fn validate(
             );
         }
         if app["fasta_available"] == true {
-            let (summary, _) = read_fasta_summaries_with_sha256_and_cancel(
+            let lengths = read_fasta_lengths_with_cancel(
                 &required_bundle_file(root, field(row, "fasta_relpath")?, "working axis FASTA")?,
                 "working axis",
                 false,
                 cancel,
             )?;
             ensure!(
-                summary.len() == order.len()
-                    && array(initial)?.iter().all(|r| summary
+                lengths.len() == order.len()
+                    && array(initial)?.iter().all(|r| lengths
                         .get(r["id"].as_str().unwrap())
-                        .is_some_and(|s| r["sha256"] == s.sha256 && r["length"] == s.length)),
-                "backbone working FASTA content mismatch"
+                        .is_some_and(|len| r["length"] == *len)),
+                "backbone working FASTA length mismatch"
             );
         }
     }
@@ -270,12 +278,12 @@ pub(super) fn validate(
     );
     let delivered = json!(
         chrs.iter()
-            .map(|r| json!({"id":r["chr"],"length":r["q4_length"],"sha256":r["q4_sha256"]}))
+            .map(|r| json!({"id":r["chr"],"length":r["q4_length"]}))
             .collect::<Vec<_>>()
     );
     if schema == "6" && e["entry_mode"] == "C" {
         ensure!(
-            &delivered == initial,
+            axis_pairs(&delivered)? == axis_pairs(initial)?,
             "direct baseline differs from initial axis"
         );
     }

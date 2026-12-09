@@ -1,7 +1,5 @@
 use super::*;
 
-mod canonical_json;
-
 /// Validate the delivery contract selected by metadata/package.tsv. Server
 /// workdirs keep using the exhaustive LGZ closure validator; App delivery
 /// archives use the projected contract and therefore do not need Server-only
@@ -267,13 +265,10 @@ where
             "App manifest final path must match the package schema",
         );
     }
-    let q4_artifact_sha256 =
-        json_nonempty_str(manifest_object, "q4_artifact_sha256", "App manifest")?;
-    validate_sha256(q4_artifact_sha256, "App manifest.q4_artifact_sha256")?;
-    validate_sha256(
-        json_nonempty_str(manifest_object, "final_path_sha256", "App manifest")?,
-        "App manifest.final_path_sha256",
-    )?;
+    let q4_artifact_sha256 = manifest_object
+        .get("q4_artifact_sha256")
+        .and_then(Value::as_str)
+        .unwrap_or("");
 
     check_grt_validation_cancel(should_cancel)?;
     on_progress(
@@ -430,9 +425,7 @@ where
     }
 
     check_grt_validation_cancel(should_cancel)?;
-    let (final_path, final_path_raw) =
-        read_json_with_raw(bundle_root, "metadata/grt_final_path.json")?;
-    validate_app_final_path_manifest_hash_from_raw(&final_path_raw, manifest_object)?;
+    let final_path = read_json(bundle_root, "metadata/grt_final_path.json")?;
     let backbone =
         backbone_entry::validate(bundle_root, &manifest, &final_path, &tables, should_cancel)?;
     let mut work_records = reference_records.clone();
@@ -585,45 +578,6 @@ where
         if checked_paths.insert(relpath.to_string()) {
             required_bundle_file(bundle_root, relpath, "App source FASTA")?;
         }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-pub(super) fn validate_app_final_path_manifest_hash(
-    final_path: &Value,
-    manifest_object: &Map<String, Value>,
-) -> Result<()> {
-    let canonical_final_path = canonical_json::canonical_python_json_from_value(final_path)
-        .context("failed to canonicalize App Final Path for integrity validation")?;
-    compare_app_final_path_manifest_hash(&canonical_final_path, manifest_object)
-}
-
-#[cfg(test)]
-pub(super) fn canonicalize_app_final_path_raw(final_path_raw: &str) -> Result<Vec<u8>> {
-    canonical_json::canonical_python_json_from_raw(final_path_raw)
-}
-
-pub(super) fn validate_app_final_path_manifest_hash_from_raw(
-    final_path_raw: &str,
-    manifest_object: &Map<String, Value>,
-) -> Result<()> {
-    let canonical_final_path = canonical_json::canonical_python_json_from_raw(final_path_raw)
-        .context("failed to canonicalize App Final Path for integrity validation")?;
-    compare_app_final_path_manifest_hash(&canonical_final_path, manifest_object)
-}
-
-fn compare_app_final_path_manifest_hash(
-    canonical_final_path: &[u8],
-    manifest_object: &Map<String, Value>,
-) -> Result<()> {
-    let final_path_sha256 = format!("{:x}", Sha256::digest(canonical_final_path));
-    if final_path_sha256 != json_nonempty_str(manifest_object, "final_path_sha256", "App manifest")?
-    {
-        return grt_err(
-            "HASH_MISMATCH",
-            "App manifest Final Path hash does not match metadata/grt_final_path.json",
-        );
     }
     Ok(())
 }

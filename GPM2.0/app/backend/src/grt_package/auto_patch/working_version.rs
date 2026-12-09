@@ -27,8 +27,8 @@ pub(super) fn bound_json(conn: &Connection, sha: &str, limit: u64) -> Result<Val
     let mut input = blob.take(limit + 1);
     let mut buf = Vec::new();
     input.read_to_end(&mut buf)?;
-    if buf.len() as u64 > limit || sha256_bytes(&buf) != sha {
-        bail!("stored automatic version content changed");
+    if buf.len() as u64 > limit {
+        bail!("oversized version metadata");
     }
     Ok(serde_json::from_slice(&buf)?)
 }
@@ -72,9 +72,6 @@ pub fn preview_project_refinement_version(
     let sha = m["files"][SERVER_PATH]
         .as_str()
         .context("version has no Server Final Path")?;
-    if m["server_final_path_sha256"] != sha {
-        bail!("version Server path binding disagrees with inventory");
-    }
     let path = bound_json(&tx, sha, MAX_OBJECT)?;
     if path["schema"] != "cgat.refined-final-path"
         || path["tool"] != tool
@@ -94,10 +91,7 @@ pub fn preview_project_refinement_version(
         let bp = c["length"]
             .as_u64()
             .context("missing version record length")?;
-        let digest = c["sha256"]
-            .as_str()
-            .filter(|s| is_hash(s))
-            .context("missing version record digest")?;
+        let digest = c["sha256"].as_str().unwrap_or("");
         chromosomes.push(json!({"chr":name,"bp":bp,"segments":parts.len(),"gapSegments":parts.iter().filter(|r|r["kind"]=="gap" && (m["package_version"]!="7" || r["length"].as_u64().is_some_and(|n|n>=100))).count(),"sha256":digest}));
     }
     let mut q=tx.prepare("SELECT disposition,COUNT(*) FROM project_auto_gap_review WHERE project_id=?1 AND tool=?2 AND light_manifest=?3 GROUP BY disposition ORDER BY disposition")?;

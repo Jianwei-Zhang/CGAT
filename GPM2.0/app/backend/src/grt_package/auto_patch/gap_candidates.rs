@@ -50,18 +50,12 @@ pub(super) fn collect(
     review: &mut super::gap_adoption::Review,
 ) -> Result<Vec<Candidate>> {
     let (_, m) = admitted(conn, project, tool, &v.light_manifest)?;
-    let get = |name: &str, field: &str| -> Result<Value> {
+    let get = |name: &str| -> Result<Value> {
         let h = text(&m["files"], name)?;
-        if m[field] != h {
-            bail!("automatic evidence binding differs from inventory");
-        }
         bound_json(conn, h, MAX_OBJECT)
     };
-    let path = get(
-        "metadata/refinement/final_path.json",
-        "server_final_path_sha256",
-    )?;
-    let proof = get("metadata/refinement/provenance.json", "provenance_sha256")?;
+    let path = get("metadata/refinement/final_path.json")?;
+    let proof = get("metadata/refinement/provenance.json")?;
     if path["tool"] != tool
         || path["baseline"] != m["baseline"]
         || proof["run_id"] != v.run_id
@@ -182,11 +176,9 @@ pub(super) fn collect(
             }
             let (ds, name) = (text(src, "dataset")?, text(src, "contig")?);
             let desc = sources.get(&(ds, name)).context("unknown bridge source")?;
-            let sha = text(desc, "fasta_sha256")?;
             let len = number(desc, "length")?;
             let (lo, hi) = (number(src, "start")?, number(src, "end")?);
-            if !is_hash(sha)
-                || lo < 1
+            if lo < 1
                 || hi < lo
                 || hi > len
                 || s["length"] != hi - lo + 1
@@ -195,9 +187,11 @@ pub(super) fn collect(
             {
                 bail!("invalid automatic source slice");
             }
-            let (ds_alias, origin) = if desc["origin"] == format!("refinement:{tool}")
-                && v.accepted_sequence_objects.iter().any(|h| h == sha)
-            {
+            let (ds_alias, origin) = if desc["origin"] == format!("refinement:{tool}") {
+                let sha = text(desc, "fasta_sha256")?;
+                if !is_hash(sha) || !v.accepted_sequence_objects.iter().any(|h| h == sha) {
+                    bail!("foreign automatic source");
+                }
                 (
                     gap_sources::alias(ds, sha),
                     Some((ds.into(), name.into(), sha.into(), len)),

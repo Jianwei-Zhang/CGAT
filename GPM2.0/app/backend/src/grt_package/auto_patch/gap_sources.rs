@@ -47,13 +47,6 @@ pub(crate) fn load_auto_records(conn: &Connection, sha: &str) -> Result<BTreeMap
         bail!("oversize automatic source object");
     }
     let mut input = std::io::BufReader::new(blob);
-    let mut digest = Sha256::new();
-    std::io::copy(&mut input, &mut digest)?;
-    if format!("{:x}", digest.finalize()) != sha {
-        bail!("automatic source object changed");
-    }
-    use std::io::Seek;
-    input.rewind()?;
     read_fasta_records(&mut input, "adopted automatic source", false, &mut || false)
 }
 

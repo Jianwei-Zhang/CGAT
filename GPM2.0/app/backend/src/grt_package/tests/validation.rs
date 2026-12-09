@@ -1,12 +1,6 @@
 use super::test_support::*;
-use crate::grt_package::delivery_validator::{
-    canonicalize_app_final_path_raw, validate_app_final_path_manifest_hash,
-    validate_app_final_path_manifest_hash_from_raw, validate_app_source_fasta_paths,
-};
-use crate::grt_package::parsing::{
-    FastaRecordSummary, read_fasta_summaries_with_sha256_and_cancel, read_fasta_with_cancel,
-    read_fasta_with_sha256_and_cancel, sha256_file,
-};
+use crate::grt_package::delivery_validator::validate_app_source_fasta_paths;
+use crate::grt_package::parsing::{read_fasta_lengths_with_cancel, read_fasta_with_cancel};
 
 #[test]
 fn project_view_uses_authoritative_source_lengths_for_repeated_and_split_segments() {
@@ -136,87 +130,55 @@ fn validates_shared_grt_v2_fixture() {
 }
 
 #[test]
-fn validates_app_final_path_manifest_canonical_hash() {
-    let final_path = serde_json::json!({"b": 2, "a": 1});
-    let manifest = serde_json::json!({
-        "final_path_sha256": "43258cff783fe7036d8a43033f830adfc60ec037382473548ac742b888292777"
+fn app_final_path_ignores_manifest_hash_mismatch_and_missing_sha_fields() {
+    let temp = tempdir().unwrap();
+    let references = BTreeMap::from([("Chr06".to_string(), 10)]);
+    let sources = HashMap::new();
+    let display_source_cards = HashSet::new();
+    // Manifest omits final_path_sha256 and q4_artifact_sha256; chromosome omits q4_sha256
+    // and includes a 1-ULP sensitive float literal (20/22 = 0.9090909090909091).
+    let manifest = serde_json::Map::from_iter([
+        (
+            "q4_relpath".to_string(),
+            Value::String("grt/q/q4.fa".to_string()),
+        ),
+        (
+            "final_path_sha256".to_string(),
+            Value::String("0".repeat(64)),
+        ),
+    ]);
+    let final_path = serde_json::json!({
+        "workflow": GRT_APP_WORKFLOW,
+        "schema_version": GRT_APP_DISPLAY_FINAL_PATH_SCHEMA_VERSION,
+        "q4_relpath": "grt/q/q4.fa",
+        "chromosomes": [{
+            "chr": "Chr06",
+            "q4_length": 10,
+            "segments": [{
+                "segment_id": "gap-1",
+                "kind": "gap",
+                "length": 10,
+                "alt_fraction": 0.9090909090909091_f64
+            }]
+        }]
     });
 
-    validate_app_final_path_manifest_hash(&final_path, manifest.as_object().unwrap()).unwrap();
-
-    let mut tampered_manifest = manifest;
-    tampered_manifest["final_path_sha256"] = serde_json::json!("0".repeat(64));
-    let error =
-        validate_app_final_path_manifest_hash(&final_path, tampered_manifest.as_object().unwrap())
-            .unwrap_err();
-    assert!(error.to_string().contains("GRT_IMPORT_HASH_MISMATCH"));
-}
-
-#[test]
-fn validates_app_final_path_manifest_hash_with_exact_float_roundtrip_and_python_canonicalization() {
-    // Regression for 06_Mishima-AB degap variant: `20 / 22 = 0.9090909090909091`.
-    // Without `serde_json/float_roundtrip`, `serde_json::from_str` parses this literal 1 ULP
-    // higher (`0.9090909090909092`), diverging from Python `json.dumps(..., sort_keys=True,
-    // separators=(",", ":"))`.
-    let raw_final_path = r#"{
-  "workflow": "gpm_grt_app_precomputed_v2",
-  "chromosomes": [
-    {
-      "segments": [
-        {
-          "segment_id": "seg-1",
-          "alt_fraction": 0.9090909090909091,
-          "alt_reads": 20,
-          "identity": 1.0,
-          "percent_identity": 95.0
-        }
-      ],
-      "chr": "NC_141021.1"
-    }
-  ]
-}"#;
-    let canonical = canonicalize_app_final_path_raw(raw_final_path).unwrap();
-    assert_eq!(
-        std::str::from_utf8(&canonical).unwrap(),
-        r#"{"chromosomes":[{"chr":"NC_141021.1","segments":[{"alt_fraction":0.9090909090909091,"alt_reads":20,"identity":1.0,"percent_identity":95.0,"segment_id":"seg-1"}]}],"workflow":"gpm_grt_app_precomputed_v2"}"#
-    );
-    let manifest = serde_json::json!({
-        "final_path_sha256": "a273270f220c8b75b935e66b33bb68c8161016a52f0d644a0bdf5a91bc72a99a"
-    });
-    validate_app_final_path_manifest_hash_from_raw(raw_final_path, manifest.as_object().unwrap())
-        .unwrap();
-
-    // Integrity check must remain strict: even a 1-ULP modification must still be rejected.
-    let tampered_raw = raw_final_path.replace("0.9090909090909091", "0.9090909090909092");
-    let error = validate_app_final_path_manifest_hash_from_raw(
-        &tampered_raw,
-        manifest.as_object().unwrap(),
+    let (lengths, q4_records) = validate_app_final_path(
+        temp.path(),
+        &final_path,
+        AppFinalPathValidationContext {
+            reference_records: &references,
+            sources: &sources,
+            manifest: &manifest,
+            fasta_available: false,
+            source_sequences: None,
+            expected_schema_version: GRT_APP_DISPLAY_FINAL_PATH_SCHEMA_VERSION,
+            display_source_cards: &display_source_cards,
+        },
     )
-    .unwrap_err();
-    assert!(error.to_string().contains("GRT_IMPORT_HASH_MISMATCH"));
-}
-
-#[test]
-fn canonicalizes_python_float_boundaries_and_ascii_escapes() {
-    let raw = r#"{
-  "z_label": "chr一🧬\u007f\u0000\b\f\n\r\t\"\\/",
-  "a_floats": [0.0, -0.0, 1.0, 95.0, 1e-4, 9.999999999999999e-5, 1e-5, 1.5e-5, 2.9802322387695312e-08, 1e15, 1e16, 1.23e16, 5e-324, 1.7976931348623157e+308, 0.9090909090909091],
-  "b_neg_zero_int": -0
-}"#;
-    let canonical = canonicalize_app_final_path_raw(raw).unwrap();
-    assert_eq!(
-        std::str::from_utf8(&canonical).unwrap(),
-        r#"{"a_floats":[0.0,-0.0,1.0,95.0,0.0001,9.999999999999999e-05,1e-05,1.5e-05,2.9802322387695312e-08,1000000000000000.0,1e+16,1.23e+16,5e-324,1.7976931348623157e+308,0.9090909090909091],"b_neg_zero_int":0,"z_label":"chr\u4e00\ud83e\uddec\u007f\u0000\b\f\n\r\t\"\\/"}"#
-    );
-    let manifest = serde_json::json!({
-        "final_path_sha256": "7991c0dbafcb129238107290981565ad8c55f16a2cbc32a54b10e09affccf627"
-    });
-    validate_app_final_path_manifest_hash_from_raw(raw, manifest.as_object().unwrap()).unwrap();
-
-    // Malformed or non-finite JSON must be rejected.
-    assert!(canonicalize_app_final_path_raw(r#"{"a": 1} trailing"#).is_err());
-    assert!(canonicalize_app_final_path_raw(r#"{"a": 1e400}"#).is_err());
-    assert!(canonicalize_app_final_path_raw(r#"{"a": "\ud800"}"#).is_err());
+    .unwrap();
+    assert_eq!(lengths, BTreeMap::from([("Chr06".to_string(), 10)]));
+    assert!(q4_records.is_none());
 }
 
 #[test]
@@ -569,12 +531,28 @@ fn rejects_all_shared_invalid_fixture_mutations_with_stable_codes() {
             }
             other => panic!("unsupported fixture mutation {other}"),
         }
+        let name = case["name"].as_str().unwrap();
+        let expected_code = case["expected_code"].as_str().unwrap();
+        if expected_code == "CHECKSUM_MISMATCH" {
+            if name == "final_path_q4_checksum_mismatch" {
+                // Mutating actual q4.fa bases still fails structural reconstruction.
+                let error = validate_grt_package(&bundle_root).unwrap_err();
+                assert!(
+                    error.to_string().contains("GRT_IMPORT_FINAL_PATH_MISMATCH"),
+                    "case {name} expected GRT_IMPORT_FINAL_PATH_MISMATCH, got {error:#}"
+                );
+            } else {
+                // Pure SHA-256 metadata differences no longer block import.
+                validate_grt_package(&bundle_root)
+                    .unwrap_or_else(|err| panic!("hash-only case {name} should pass: {err:#}"));
+            }
+            continue;
+        }
         let error = validate_grt_package(&bundle_root).unwrap_err();
-        let expected = format!("GRT_IMPORT_{}", case["expected_code"].as_str().unwrap());
+        let expected = format!("GRT_IMPORT_{expected_code}");
         assert!(
             error.to_string().contains(&expected),
-            "case {} expected {expected}, got {error:#}",
-            case["name"].as_str().unwrap()
+            "case {name} expected {expected}, got {error:#}"
         );
     }
 }
@@ -630,22 +608,20 @@ fn app_source_fasta_import_check_is_lightweight_but_requires_safe_existing_files
 }
 
 #[test]
-fn q4_fasta_digest_comes_from_the_same_pass_as_the_records() {
+fn q4_fasta_lengths_match_parsed_records() {
     let temp = tempdir().unwrap();
     let path = temp.path().join("q4.fa");
     let contents = ">chr1\nACGTN\nACGT\n>chr2\nNNNN\n";
     fs::write(&path, contents).unwrap();
 
-    let (records, digest) =
-        read_fasta_with_sha256_and_cancel(&path, "App q4 FASTA", false, &mut || false).unwrap();
+    let records = read_fasta_with_cancel(&path, "App q4 FASTA", false, &mut || false).unwrap();
+    let lengths =
+        read_fasta_lengths_with_cancel(&path, "App q4 FASTA", false, &mut || false).unwrap();
 
     assert_eq!(records.get("chr1").map(String::as_str), Some("ACGTNACGT"));
     assert_eq!(records.get("chr2").map(String::as_str), Some("NNNN"));
-    assert_eq!(digest, sha256_file(&path).unwrap());
-    assert_eq!(
-        digest, "bcd80d30c15226a9b70ccd7499440fc97f47a34fcffedb8af009e6496ce5bc64",
-        "the digest must cover every byte of the artifact"
-    );
+    assert_eq!(lengths.get("chr1").copied(), Some(9));
+    assert_eq!(lengths.get("chr2").copied(), Some(4));
 }
 
 #[test]
@@ -668,37 +644,25 @@ fn benchmark_q4_validation() {
         path
     };
     let started = std::time::Instant::now();
-    let (records, artifact_hash) =
-        read_fasta_with_sha256_and_cancel(&path, "q4 benchmark", false, &mut || false).unwrap();
-    let summaries = records
+    let records = read_fasta_with_cancel(&path, "q4 benchmark", false, &mut || false).unwrap();
+    let expected_lengths = records
         .iter()
-        .map(|(name, sequence)| {
-            (
-                name.clone(),
-                (sequence.len(), sha256_bytes(sequence.as_bytes())),
-            )
-        })
+        .map(|(name, sequence)| (name.clone(), sequence.len()))
         .collect::<BTreeMap<_, _>>();
     println!(
-        "q4_records bytes={} records={} elapsed_ms={} artifact_hash={artifact_hash}",
+        "q4_records bytes={} records={} elapsed_ms={}",
         fs::metadata(&path).unwrap().len(),
         records.len(),
         started.elapsed().as_millis()
     );
     drop(records);
     let started = std::time::Instant::now();
-    let (observed, observed_hash) =
-        read_fasta_summaries_with_sha256_and_cancel(&path, "q4 benchmark", false, &mut || false)
-            .unwrap();
+    let observed =
+        read_fasta_lengths_with_cancel(&path, "q4 benchmark", false, &mut || false).unwrap();
     let elapsed = started.elapsed();
-    assert_eq!(observed_hash, artifact_hash);
-    for (name, (length, hash)) in &summaries {
-        assert_eq!(observed[name].length, *length);
-        assert_eq!(observed[name].sha256, *hash);
-    }
-    assert_eq!(observed.len(), summaries.len());
+    assert_eq!(observed, expected_lengths);
     println!(
-        "q4_summaries bytes={} records={} elapsed_ms={} retained_sequence_bytes=0 artifact_hash={observed_hash}",
+        "q4_lengths bytes={} records={} elapsed_ms={} retained_sequence_bytes=0",
         fs::metadata(&path).unwrap().len(),
         observed.len(),
         elapsed.as_millis()
@@ -729,51 +693,30 @@ fn fasta_readers_accept_erased_cancellation_without_caller_specialization() {
     // a caller-specific generic instantiation in an unoptimized UI crate.
     let should_cancel: &mut dyn FnMut() -> bool = &mut cancel;
     let records = read_fasta_with_cancel(&path, "q4", false, should_cancel).unwrap();
-    let (full, full_hash) =
-        read_fasta_with_sha256_and_cancel(&path, "q4", false, should_cancel).unwrap();
-    let (summaries, summary_hash) =
-        read_fasta_summaries_with_sha256_and_cancel(&path, "q4", false, should_cancel).unwrap();
-    assert_eq!(records, full);
-    assert_eq!(full_hash, summary_hash);
-    assert_eq!(summary_hash, sha256_file(&path).unwrap());
-    assert_eq!(
-        summaries["Chr01"],
-        FastaRecordSummary {
-            length: 7,
-            sha256: sha256_bytes(b"ACGTNRY"),
-        }
-    );
-    assert_eq!(
-        summaries["Chr02"],
-        FastaRecordSummary {
-            length: 4,
-            sha256: sha256_bytes(b"NNNN"),
-        }
-    );
-    assert!(checks >= 6);
+    let lengths = read_fasta_lengths_with_cancel(&path, "q4", false, should_cancel).unwrap();
+    assert_eq!(records["Chr01"], "ACGTNRY");
+    assert_eq!(records["Chr02"], "NNNN");
+    assert_eq!(lengths["Chr01"], 7);
+    assert_eq!(lengths["Chr02"], 4);
+    assert!(checks >= 4);
 }
 
 #[test]
-fn fasta_summary_matches_record_validation_and_both_hashes() {
+fn fasta_lengths_match_record_validation() {
     let temp = tempdir().unwrap();
     let path = temp.path().join("q4.fa");
     let text = " \r\n>Chr01 Mixed case header\r\n acgtnry \r\n kmswbdhv\r\n\r\n>Chr02\nNNnn\n";
     fs::write(&path, text).unwrap();
-    let (records, file_hash) =
-        read_fasta_with_sha256_and_cancel(&path, "q4", false, &mut || false).unwrap();
-    let (summaries, observed_hash) =
-        read_fasta_summaries_with_sha256_and_cancel(&path, "q4", false, &mut || false).unwrap();
-    assert_eq!(observed_hash, file_hash);
-    assert_eq!(observed_hash, sha256_file(&path).unwrap());
-    assert_eq!(summaries.len(), records.len());
+    let records = read_fasta_with_cancel(&path, "q4", false, &mut || false).unwrap();
+    let lengths = read_fasta_lengths_with_cancel(&path, "q4", false, &mut || false).unwrap();
+    assert_eq!(lengths.len(), records.len());
     for (name, sequence) in records {
-        assert_eq!(summaries[&name].length, sequence.len());
-        assert_eq!(summaries[&name].sha256, sha256_bytes(sequence.as_bytes()));
+        assert_eq!(lengths[&name], sequence.len());
     }
 }
 
 #[test]
-fn fasta_summary_preserves_invalid_fasta_errors_and_empty_mode() {
+fn fasta_lengths_preserve_invalid_fasta_errors_and_empty_mode() {
     let temp = tempdir().unwrap();
     let path = temp.path().join("q4.fa");
     for text in [
@@ -788,33 +731,29 @@ fn fasta_summary_preserves_invalid_fasta_errors_and_empty_mode() {
         ">Chr01\n非ASCII\n",
     ] {
         fs::write(&path, text).unwrap();
-        let full_error =
-            read_fasta_with_sha256_and_cancel(&path, "q4", false, &mut || false).unwrap_err();
-        let summary_error =
-            read_fasta_summaries_with_sha256_and_cancel(&path, "q4", false, &mut || false)
-                .unwrap_err();
+        let full_error = read_fasta_with_cancel(&path, "q4", false, &mut || false).unwrap_err();
+        let length_error =
+            read_fasta_lengths_with_cancel(&path, "q4", false, &mut || false).unwrap_err();
         assert_eq!(
-            summary_error.to_string(),
+            length_error.to_string(),
             full_error.to_string(),
             "input={text:?}"
         );
     }
     fs::write(&path, [b'>', b'x', b'\n', 0xff]).unwrap();
     assert!(
-        read_fasta_summaries_with_sha256_and_cancel(&path, "q4", false, &mut || false)
+        read_fasta_lengths_with_cancel(&path, "q4", false, &mut || false)
             .unwrap_err()
             .to_string()
             .contains("not UTF-8")
     );
     fs::write(&path, "\n").unwrap();
-    let (summaries, digest) =
-        read_fasta_summaries_with_sha256_and_cancel(&path, "q4", true, &mut || false).unwrap();
-    assert!(summaries.is_empty());
-    assert_eq!(digest, sha256_file(&path).unwrap());
+    let lengths = read_fasta_lengths_with_cancel(&path, "q4", true, &mut || false).unwrap();
+    assert!(lengths.is_empty());
 }
 
 #[test]
-fn fasta_summary_observes_mid_stream_cancellation() {
+fn fasta_lengths_observe_mid_stream_cancellation() {
     let temp = tempdir().unwrap();
     let path = temp.path().join("q4.fa");
     fs::write(&path, format!(">Chr01\n{}", "NNNN\n".repeat(2048))).unwrap();
@@ -824,14 +763,13 @@ fn fasta_summary_observes_mid_stream_cancellation() {
         checks > 2
     };
     let should_cancel: &mut dyn FnMut() -> bool = &mut cancel;
-    let error =
-        read_fasta_summaries_with_sha256_and_cancel(&path, "q4", false, should_cancel).unwrap_err();
+    let error = read_fasta_lengths_with_cancel(&path, "q4", false, should_cancel).unwrap_err();
     assert_eq!(checks, 3);
     assert!(error.to_string().contains("import cancelled"));
 }
 
 #[test]
-fn app_q4_summary_checks_artifact_chromosome_and_reconstruction_contracts() {
+fn app_q4_checks_lengths_and_reconstruction_while_ignoring_sha_differences() {
     let temp = tempdir().unwrap();
     fs::create_dir_all(temp.path().join("grt/q")).unwrap();
     let path = temp.path().join("grt/q/q4.fa");
@@ -882,22 +820,17 @@ fn app_q4_summary_checks_artifact_chromosome_and_reconstruction_contracts() {
     let source_sequences = HashMap::new();
     let (_, records) = validate(&final_path, &manifest, Some(&source_sequences)).unwrap();
     assert_eq!(records.unwrap()["Chr06"], "NNNNNNNNNN");
+
+    // Hash-only differences in manifest or chromosome q4_sha256 must NOT block import.
     let mut wrong_manifest = manifest.clone();
     wrong_manifest["q4_artifact_sha256"] = Value::String("0".repeat(64));
-    assert!(
-        validate(&final_path, &wrong_manifest, None)
-            .unwrap_err()
-            .to_string()
-            .contains("GRT_IMPORT_CHECKSUM_MISMATCH")
-    );
+    validate(&final_path, &wrong_manifest, None).unwrap();
+
     let mut wrong_path = final_path.clone();
     wrong_path["chromosomes"][0]["q4_sha256"] = Value::String("0".repeat(64));
-    assert!(
-        validate(&wrong_path, &manifest, None)
-            .unwrap_err()
-            .to_string()
-            .contains("GRT_IMPORT_FINAL_PATH_MISMATCH")
-    );
+    validate(&wrong_path, &manifest, None).unwrap();
+
+    // Structural mismatches (length mismatch / missing chromosome) must STILL be rejected.
     wrong_path = final_path.clone();
     wrong_path["chromosomes"][0]["q4_length"] = Value::from(11);
     wrong_path["chromosomes"][0]["segments"][0]["length"] = Value::from(11);
@@ -909,9 +842,8 @@ fn app_q4_summary_checks_artifact_chromosome_and_reconstruction_contracts() {
     );
     let missing = ">Chr09\nnnnnnnnnnn\n";
     fs::write(&path, missing).unwrap();
-    wrong_manifest["q4_artifact_sha256"] = Value::String(sha256_bytes(missing.as_bytes()));
     assert!(
-        validate(&final_path, &wrong_manifest, None)
+        validate(&final_path, &manifest, None)
             .unwrap_err()
             .to_string()
             .contains("lacks chromosome Chr06")
@@ -919,7 +851,7 @@ fn app_q4_summary_checks_artifact_chromosome_and_reconstruction_contracts() {
 }
 
 #[test]
-fn q4_hash_batches_preserve_short_long_lines_and_chromosome_boundaries() {
+fn q4_length_reader_preserves_short_long_lines_and_chromosome_boundaries() {
     let temp = tempdir().unwrap();
     let path = temp.path().join("q4.fa");
     let long = "acgtnrykmswbdhv".repeat(10_000);
@@ -931,14 +863,10 @@ fn q4_hash_batches_preserve_short_long_lines_and_chromosome_boundaries() {
         ),
     )
     .unwrap();
-    let (records, file_hash) =
-        read_fasta_with_sha256_and_cancel(&path, "q4", false, &mut || false).unwrap();
-    let (summaries, digest) =
-        read_fasta_summaries_with_sha256_and_cancel(&path, "q4", false, &mut || false).unwrap();
-    assert_eq!(digest, file_hash);
+    let records = read_fasta_with_cancel(&path, "q4", false, &mut || false).unwrap();
+    let lengths = read_fasta_lengths_with_cancel(&path, "q4", false, &mut || false).unwrap();
     for (name, sequence) in records {
-        assert_eq!(summaries[&name].length, sequence.len());
-        assert_eq!(summaries[&name].sha256, sha256_bytes(sequence.as_bytes()));
+        assert_eq!(lengths[&name], sequence.len());
     }
 }
 

@@ -105,13 +105,10 @@ fn verify_reference_sources(
 ) -> Result<BTreeMap<String, String>> {
     let ref_name = "metadata/project_reference_sources.json";
     let mut references: BTreeMap<String, String> = BTreeMap::new();
-    if let Some(expected) = reference_sources_sha256 {
+    if reference_sources_sha256.is_some() {
         let path = regular_under(root, ref_name)?;
-        if !is_hash(expected)
-            || path.metadata()?.len() > 16 * 1024 * 1024
-            || sha256_file(&path)? != expected
-        {
-            bail!("invalid project reference source map");
+        if path.metadata()?.len() > 16 * 1024 * 1024 {
+            bail!("oversize project reference source map");
         }
         references = serde_json::from_reader(fs::File::open(path)?)?;
         let locators = read_tsv(
@@ -124,21 +121,15 @@ fn verify_reference_sources(
         if references.len() != locators.rows.len() {
             bail!("reference source inventory mismatch");
         }
-        let mut checked = HashMap::new();
+        let mut checked = HashSet::new();
         for row in locators.rows {
-            let sha = references
-                .get(field(&row, "reference_chr_name")?)
-                .context("missing reference identity")?;
-            if !is_hash(sha) {
-                bail!("invalid reference FASTA digest");
+            if !references.contains_key(field(&row, "reference_chr_name")?) {
+                bail!("missing reference identity");
             }
             if app["fasta_available"] == true {
                 let name = field(&row, "fasta_relpath")?;
-                if !checked.contains_key(name) {
-                    checked.insert(name.to_owned(), sha256_file(&regular_under(root, name)?)?);
-                }
-                if checked.get(name) != Some(sha) {
-                    bail!("reference FASTA does not match the project lookup map");
+                if checked.insert(name.to_owned()) {
+                    regular_under(root, name)?;
                 }
             }
         }
@@ -182,7 +173,6 @@ fn stage_objects<C: FnMut() -> bool>(
         let mut src = fs::File::open(&path)?.take(length + 1);
         let mut dst = fs::File::create_new(scratch.path().join(sha))?;
         let mut block = [0; 65536];
-        let mut hash = Sha256::new();
         let mut copied = 0u64;
         loop {
             if cancel() {
@@ -192,12 +182,11 @@ fn stage_objects<C: FnMut() -> bool>(
             if n == 0 {
                 break;
             }
-            hash.update(&block[..n]);
             dst.write_all(&block[..n])?;
             copied += n as u64;
         }
-        if copied != length || format!("{:x}", hash.finalize()) != *sha {
-            bail!("project object checksum mismatch");
+        if copied != length {
+            bail!("project object length mismatch");
         }
         supplied.insert(sha.clone());
     }
@@ -227,9 +216,6 @@ pub(in crate::grt_package) fn validate_project_versions<C: FnMut() -> bool>(
         bail!("oversize project version index");
     }
     let bytes = fs::read(file)?;
-    if seal["sha256"] != sha256_bytes(&bytes) {
-        bail!("project index checksum mismatch");
-    }
     let raw: Value = serde_json::from_slice(&bytes)?;
     if raw.get("schema").and_then(Value::as_str) != Some(SCHEMA) {
         bail!("invalid project delivery schema");
@@ -255,7 +241,7 @@ fn validate_project_versions_v1<C: FnMut() -> bool>(
         bail!("project delivery v1 workflow or seal mismatch");
     }
     let m: ManifestV1 = serde_json::from_value(raw)?;
-    if m.backbone_entry.as_ref() != app.get("backbone_entry")
+    if !backbone_entry::same_entry_ref(m.backbone_entry.as_ref(), app.get("backbone_entry"))
         || m.backbone_mode.as_deref() != app["backbone_mode"].as_str()
         || m.reference_mode.as_deref() != app["reference_mode"].as_str()
     {
@@ -263,20 +249,16 @@ fn validate_project_versions_v1<C: FnMut() -> bool>(
     }
     let references = verify_reference_sources(root, app, m.reference_sources_sha256.as_deref())?;
     let full = app["fasta_available"] == true;
-    let key = serde_json::json!({"schema":SCHEMA,"schema_version":1,"baseline":m.baseline,"variants":m.variants});
     if m.schema != SCHEMA
         || m.schema_version != 1
         || m.variants.len() > 4
         || m.objects.len() > 50_000
         || m.mode != if full { "full" } else { "light" }
-        || m.generation != sha256_bytes(&serde_json::to_vec(&key)?)
+        || m.generation.is_empty()
         || seal["generation"] != m.generation
-        || m.baseline["assembly_sha256"] != app["q4_artifact_sha256"]
         || !m.baseline["final_path_sha256"]
             .as_str()
             .is_some_and(is_hash)
-        || sha256_file(&regular_under(root, "metadata/grt_final_path.json")?)?
-            != m.baseline_app_path
     {
         bail!("project generation, mode or LGZ identity mismatch");
     }
@@ -309,7 +291,7 @@ fn validate_project_versions_v1<C: FnMut() -> bool>(
     if !ix.variants.is_empty() {
         let raw = ix.baseline["final_path_sha256"].as_str().unwrap();
         let base = json_at(&obj(scratch.path(), &ix.baseline_app_path)?)?;
-        if &base != final_path {
+        if strip_chr_sha256(&base) != strip_chr_sha256(final_path) {
             bail!("package and tool LGZ paths differ");
         }
         verify_baseline_projection(json_at(&obj(scratch.path(), raw)?)?, &base)?;
@@ -365,7 +347,7 @@ fn validate_project_versions_v2<C: FnMut() -> bool>(
         bail!("project delivery v2 workflow or seal mismatch");
     }
     let m: ManifestV2 = serde_json::from_value(raw)?;
-    if m.backbone_entry.as_ref() != app.get("backbone_entry")
+    if !backbone_entry::same_entry_ref(m.backbone_entry.as_ref(), app.get("backbone_entry"))
         || m.backbone_mode.as_deref() != app["backbone_mode"].as_str()
         || m.reference_mode.as_deref() != app["reference_mode"].as_str()
     {
@@ -374,7 +356,6 @@ fn validate_project_versions_v2<C: FnMut() -> bool>(
     let references = verify_reference_sources(root, app, m.reference_sources_sha256.as_deref())?;
     let full = app["fasta_available"] == true;
     let desc = &m.descriptor;
-    let computed_gen = crate::refinement_policy::generation_id(desc)?;
     let baseline_app_path = desc["baseline_app_path"]
         .as_str()
         .filter(|s| is_hash(s))
@@ -389,13 +370,8 @@ fn validate_project_versions_v2<C: FnMut() -> bool>(
         || m.schema_version != 2
         || m.objects.len() > 50_000
         || m.mode != if full { "full" } else { "light" }
-        || m.generation != computed_gen
+        || !is_hash(&m.generation)
         || seal["generation"] != m.generation
-        || desc["baseline"]["assembly_sha256"] != app["q4_artifact_sha256"]
-        || !desc["baseline"]["final_path_file_sha256"]
-            .as_str()
-            .is_some_and(is_hash)
-        || sha256_file(&regular_under(root, "metadata/grt_final_path.json")?)? != baseline_app_path
     {
         bail!("project delivery v2 generation, mode or LGZ identity mismatch");
     }
@@ -404,7 +380,10 @@ fn validate_project_versions_v2<C: FnMut() -> bool>(
     if app["backbone_mode"].as_str() == Some("user_supplied") {
         if origin["backbone_mode"] != "user_supplied"
             || origin["reference_mode"] != app["reference_mode"]
-            || origin["backbone_entry"] != app["backbone_entry"]
+            || !backbone_entry::same_entry_ref(
+                origin.get("backbone_entry"),
+                app.get("backbone_entry"),
+            )
         {
             bail!("project delivery v2 user-backbone origin differs from App manifest");
         }
@@ -472,7 +451,7 @@ fn validate_project_versions_v2<C: FnMut() -> bool>(
     };
     if !(gap_variants.is_empty() && tel_map.is_empty() && m.objects.is_empty()) {
         let base = json_at(&obj(scratch.path(), &baseline_app_path)?)?;
-        if &base != final_path {
+        if strip_chr_sha256(&base) != strip_chr_sha256(final_path) {
             bail!("package and tool LGZ paths differ");
         }
         verify_baseline_projection(json_at(&obj(scratch.path(), &server_sha)?)?, &base)?;

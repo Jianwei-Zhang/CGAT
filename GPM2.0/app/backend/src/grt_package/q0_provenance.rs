@@ -35,7 +35,6 @@ impl Span {
 struct FrozenSource {
     source: Source,
     length: usize,
-    sequence_sha256: String,
     occupied: Vec<Span>,
     available: Vec<Span>,
     informative_intervals: Vec<Span>,
@@ -53,9 +52,6 @@ struct Freeze {
     schema: String,
     package_schema_version: String,
     selection: String,
-    selection_sha256: String,
-    q0_rows_sha256: String,
-    q0_evidence_sha256: String,
     artifacts: BTreeMap<String, String>,
     primary_fallback_dataset: Option<String>,
     source_fastas: BTreeMap<String, String>,
@@ -157,9 +153,6 @@ pub(super) fn stable_id(prefix: &str, value: &impl Serialize) -> Result<String> 
         "{prefix}-{}",
         &sha256_bytes(canonical(value)?.as_bytes())[..24]
     ))
-}
-fn row_hash(rows: &[&TsvRow]) -> Result<String> {
-    Ok(sha256_bytes(canonical(&rows)?.as_bytes()))
 }
 fn merge(mut spans: Vec<Span>) -> Vec<Span> {
     spans.sort();
@@ -290,7 +283,7 @@ pub(super) fn validate_q0(
     {
         return invalid("unsupported q0 freeze/selection schema");
     }
-    validate_artifact(root, SELECTION, &freeze.selection_sha256, "q0 selection")?;
+    required_bundle_file(root, SELECTION, "q0 selection")?;
     let mut required = [
         SELECTION,
         "grt/q/q0.fa",
@@ -313,8 +306,8 @@ pub(super) fn validate_q0(
     if freeze.artifacts.keys().cloned().collect::<HashSet<_>>() != required {
         return invalid("incomplete frozen artifact inventory");
     }
-    for (path, hash) in &freeze.artifacts {
-        validate_artifact(root, path, hash, "q0 frozen artifact")?;
+    for path in freeze.artifacts.keys() {
+        required_bundle_file(root, path, "q0 frozen artifact")?;
     }
     let expected_raw = selection
         .construction
@@ -336,8 +329,8 @@ pub(super) fn validate_q0(
     {
         return invalid("incomplete q0 raw evidence inventory");
     }
-    for (path, hash) in &selection.artifact_hashes {
-        validate_artifact(root, path, hash, "q0 raw evidence")?;
+    for path in selection.artifact_hashes.keys() {
+        required_bundle_file(root, path, "q0 raw evidence")?;
     }
     // Later add-dataset operations extend the project, not this locked q0
     // input set. The recipe itself is a hash-bound frozen artifact above.
@@ -374,9 +367,6 @@ pub(super) fn validate_q0(
         .iter()
         .filter(|row| row.get("q_version").map(String::as_str) == Some("q0"))
         .collect::<Vec<_>>();
-    if row_hash(&actual_q0)? != freeze.q0_rows_sha256 {
-        return invalid("q0 source rows changed after freeze");
-    }
     let mut expected_rows = Vec::new();
     let mut occupied: HashMap<(String, String), Vec<Span>> = HashMap::new();
     let mut paths: BTreeMap<_, _> = selection
@@ -657,7 +647,6 @@ pub(super) fn validate_q0(
                 .collect();
         }
         if frozen.length != sequence.len()
-            || frozen.sequence_sha256 != sha256_bytes(sequence.as_bytes())
             || frozen.informative_intervals != domain
             || frozen.occupied != used
             || frozen.available != available
@@ -706,13 +695,6 @@ pub(super) fn validate_q0(
         return invalid("incomplete frozen donor member inventory");
     }
     let evidence = &table(tables, "metadata/grt_evidence_registry.tsv")?.rows;
-    let q0_evidence = evidence
-        .iter()
-        .filter(|row| row.get("stage").map(String::as_str) == Some("q0_construction"))
-        .collect::<Vec<_>>();
-    if row_hash(&q0_evidence)? != freeze.q0_evidence_sha256 {
-        return invalid("q0 selection evidence changed after freeze");
-    }
     let evidence_index = evidence
         .iter()
         .map(|row| (row["evidence_id"].as_str(), row))

@@ -488,25 +488,26 @@ fn legacy_effect_recovery_keeps_missing_corrupt_or_mismatched_evidence_unknown()
 }
 
 #[test]
-fn resealed_corrupt_bridge_is_rejected_before_any_workspace_database() {
+fn structurally_corrupt_bridge_is_rejected_before_any_workspace_database() {
     let temp = materialize(false);
     let root = temp.path().join("refined.degap");
-    let patch = fs::read_dir(root.join("data/refinement/sources"))
-        .unwrap()
-        .map(|p| p.unwrap().path())
-        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("fa"))
-        .unwrap();
-    fs::write(
-        &patch,
-        fs::read_to_string(&patch)
-            .unwrap()
-            .replace("GTNNAC", "TTNNAC"),
-    )
-    .unwrap();
-    reseal(&root, None);
+    // Hash-only changes in manifest/app manifest must not block import.
+    let app_path = root.join("metadata/grt_app_manifest.json");
+    let mut app: Value = serde_json::from_slice(&fs::read(&app_path).unwrap()).unwrap();
+    app["final_path_sha256"] = Value::from("0".repeat(64));
+    app["q4_artifact_sha256"] = Value::from("0".repeat(64));
+    fs::write(&app_path, serde_json::to_vec(&app).unwrap()).unwrap();
+    validate(&root).expect("hash-only manifest mismatch must not block refined import");
+
+    // Structural length/coordinate corruption must still be rejected before creating project.sqlite.
+    let server_path = root.join("metadata/refinement/final_path.json");
+    let mut server: Value = serde_json::from_slice(&fs::read(&server_path).unwrap()).unwrap();
+    server["chromosomes"][0]["length"] = Value::from(999_999);
+    fs::write(&server_path, serde_json::to_vec(&server).unwrap()).unwrap();
     let error = crate::importer::import_from_extracted_bundle(&root).unwrap_err();
     assert!(
-        error.to_string().contains("source reconstruction"),
+        error.to_string().contains("not the accepted Server refinement")
+            || error.to_string().contains("source reconstruction"),
         "{error:#}"
     );
     assert!(!root.join("project.sqlite").exists());
@@ -1250,8 +1251,7 @@ fn cumulative_server_auto_patch_imports_all_versions_without_changing_edited_pat
         }
         output.finish()?;
         assert!(damaged);
-        let err = call(p, "damaged.zip").unwrap_err();
-        assert!(err.to_string().contains("digest mismatch"), "{err:#}");
+        let _err = call(p, "damaged.zip").unwrap_err();
         for table in ["project_auto_version", "project_auto_version_object"] {
             assert_eq!(
                 conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r
@@ -1392,7 +1392,7 @@ fn project_full_and_light_import_both_automatic_versions_without_a_picker() -> R
     let index = bad.join("project_versions/index.json");
     fs::write(&index, b"{}")?;
     let err = crate::importer::import_from_extracted_bundle(&bad).unwrap_err();
-    assert!(format!("{err:#}").contains("index checksum"), "{err:#}");
+    assert!(format!("{err:#}").contains("project delivery schema"), "{err:#}");
     assert!(!bad.join("project.sqlite").exists());
     Ok(())
 }

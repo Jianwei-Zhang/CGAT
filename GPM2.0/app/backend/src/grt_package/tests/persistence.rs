@@ -319,7 +319,7 @@ fn project_view_reuses_persisted_verification_without_reading_q4() {
     assert_eq!(view.verification, expected);
 
     let error = verify_persisted_grt_final_path(&outcome.project_db_path).unwrap_err();
-    assert!(error.to_string().contains("failed to read artifact"));
+    assert!(error.to_string().contains("failed to open persisted q4 FASTA"));
 }
 
 #[test]

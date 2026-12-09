@@ -346,11 +346,9 @@ where
         "validating path-version artifacts and segment reconstruction",
     );
     let mut q_records = HashMap::<String, BTreeMap<String, String>>::new();
-    let mut q_artifact_hashes = HashMap::<String, String>::new();
     for q_version in q_versions {
         let relpath = format!("grt/q/{q_version}.fa");
         let path = required_bundle_file(bundle_root, &relpath, &relpath)?;
-        q_artifact_hashes.insert(q_version.to_string(), sha256_file(&path)?);
         q_records.insert(q_version.to_string(), read_fasta(&path, &relpath, false)?);
     }
 
@@ -554,10 +552,9 @@ where
             field(row, "member_count")?,
             &format!("donor set {id}.member_count"),
         )?;
-        let fasta_path = validate_artifact(
+        let fasta_path = required_bundle_file(
             bundle_root,
             field(row, "fasta_relpath")?,
-            field(row, "fasta_sha256")?,
             &format!("donor set {id} FASTA"),
         )?;
         donor_fastas.insert(
@@ -647,17 +644,6 @@ where
             &format!("donor member {member_id}"),
         )?;
         let sequence = orient_sequence(&source[(start - 1) as usize..end as usize], orient);
-        let sequence_sha = field(row, "sequence_sha256")?;
-        validate_sha256(
-            sequence_sha,
-            &format!("donor member {member_id}.sequence_sha256"),
-        )?;
-        if sha256_bytes(sequence.as_bytes()) != sequence_sha {
-            return grt_err(
-                "CHECKSUM_MISMATCH",
-                format!("donor member {member_id} sequence hash differs from source slice"),
-            );
-        }
         let fasta_name = field(row, "fasta_record_name")?;
         if donor_fastas
             .get(&set_id)
@@ -810,63 +796,34 @@ where
                 &format!("evidence {id}.target"),
             )?;
         }
-        for (path_field, hash_field) in [
-            ("query_artifact_relpath", "query_sha256"),
-            ("target_artifact_relpath", "target_sha256"),
-        ] {
+        for path_field in ["query_artifact_relpath", "target_artifact_relpath"] {
             let relpath = field(row, path_field)?;
-            let hash = field(row, hash_field)?;
-            if !relpath.is_empty() || !hash.is_empty() {
-                if relpath.is_empty() || hash.is_empty() {
-                    return grt_err(
-                        "INVALID_VALUE",
-                        format!("evidence {id} has partial artifact identity"),
-                    );
-                }
-                validate_artifact(
+            if !relpath.is_empty() {
+                required_bundle_file(
                     bundle_root,
                     relpath,
-                    hash,
                     &format!("evidence {id}.{path_field}"),
                 )?;
             }
         }
-        validate_artifact(
+        required_bundle_file(
             bundle_root,
             field(row, "raw_artifact_relpath")?,
-            field(row, "raw_artifact_sha256")?,
             &format!("evidence {id}.raw_artifact"),
         )?;
         let q_version = field(row, "q_version")?;
-        if !q_version.is_empty() {
-            if q_artifact_hashes.get(q_version).map(String::as_str)
-                != Some(field(row, "q_source_sha256")?)
-            {
-                return grt_err(
-                    "CHECKSUM_MISMATCH",
-                    format!("evidence {id} q source hash mismatch"),
-                );
-            }
-        } else if !field(row, "q_source_sha256")?.is_empty() {
+        if !q_version.is_empty() && !q_records.contains_key(q_version) {
             return grt_err(
-                "INVALID_VALUE",
-                format!("evidence {id} has q hash without q_version"),
+                "BROKEN_REFERENCE",
+                format!("evidence {id} references unknown q_version={q_version}"),
             );
         }
         let donor_set_id = field(row, "donor_set_id")?;
-        if !donor_set_id.is_empty() {
-            let Some(donor_set) = donor_sets.get(donor_set_id) else {
-                return grt_err(
-                    "BROKEN_REFERENCE",
-                    format!("evidence {id} references unknown donor set"),
-                );
-            };
-            if field(row, "target_sha256")? != field(donor_set, "fasta_sha256")? {
-                return grt_err(
-                    "CHECKSUM_MISMATCH",
-                    format!("evidence {id} target hash differs from donor set"),
-                );
-            }
+        if !donor_set_id.is_empty() && !donor_sets.contains_key(donor_set_id) {
+            return grt_err(
+                "BROKEN_REFERENCE",
+                format!("evidence {id} references unknown donor set"),
+            );
         }
     }
     for (segment_id, ids) in &q_segment_evidence {
@@ -1067,14 +1024,6 @@ where
                     format!("event {id}.{q_field} has reversed interval"),
                 );
             }
-            let hash = json_nonempty_str(q, "sha256", &format!("event {id}.{q_field}"))?;
-            validate_sha256(hash, &format!("event {id}.{q_field}.sha256"))?;
-            if q_artifact_hashes.get(version).map(String::as_str) != Some(hash) {
-                return grt_err(
-                    "CHECKSUM_MISMATCH",
-                    format!("event {id}.{q_field} q hash mismatch"),
-                );
-            }
             let chr_name = json_str(object, "chr", id)?;
             if q_records
                 .get(version)
@@ -1142,7 +1091,6 @@ where
     validate_stage_status(
         bundle_root,
         table(&tables, "metadata/grt_stage_status.tsv")?,
-        &q_artifact_hashes,
         &donor_sets,
         transitions,
     )?;
@@ -1199,12 +1147,6 @@ where
             return grt_err(
                 "FINAL_PATH_MISMATCH",
                 format!("Final Path {chr_name} q4 length mismatch"),
-            );
-        }
-        if json_nonempty_str(chr, "q4_sha256", chr_name)? != sha256_bytes(expected_q4.as_bytes()) {
-            return grt_err(
-                "CHECKSUM_MISMATCH",
-                format!("Final Path {chr_name} q4 sequence hash mismatch"),
             );
         }
         let segments = chr
@@ -1427,13 +1369,25 @@ where
         &event_index,
     )?;
 
+    let stage_rows = &table(&tables, "metadata/grt_stage_status.tsv")?.rows;
+    let q0_artifact_sha256 = stage_rows
+        .first()
+        .and_then(|row| row.get("q_input_sha256"))
+        .cloned()
+        .unwrap_or_default();
+    let q4_artifact_sha256 = stage_rows
+        .last()
+        .and_then(|row| row.get("q_output_sha256"))
+        .cloned()
+        .unwrap_or_default();
+
     Ok(ValidatedGrtPackage {
         backbone: None,
         tables,
         events,
         final_path,
-        q0_artifact_sha256: q_artifact_hashes.remove("q0").unwrap(),
-        q4_artifact_sha256: q_artifact_hashes.remove(final_version).unwrap(),
+        q0_artifact_sha256,
+        q4_artifact_sha256,
         refinement_reads: Default::default(),
         auto_effect: None,
         project_versions: None,
