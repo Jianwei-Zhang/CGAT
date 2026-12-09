@@ -22,6 +22,7 @@ import refinement_path as rp
 import refinement_publication as pub
 from post_lgz_degap import digest as real_digest
 from refinement_path import Edit, PathError
+import refinement_recipes
 from refinement_recipes import Invocation
 from refinement_sources import FastaCatalog
 from refinement_tools import fingerprint
@@ -389,13 +390,14 @@ class G1PathAndPublicationDebloatTests(unittest.TestCase):
 
 class G2LrUnitsDebloatTests(unittest.TestCase):
     def test_best_match_uses_bounded_parallel_sort_512m_and_is_deterministic(self):
-        with mock.patch.dict(os.environ, {"GPM_TASK_THREADS": "1"}):
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("OMP_NUM_THREADS", "GPM_TASK_THREADS")}
+        with mock.patch.dict(os.environ, {**clean_env, "GPM_TASK_THREADS": "1"}, clear=True):
             self.assertEqual(lr_units._sort_parallelism(), 1)
-        with mock.patch.dict(os.environ, {"GPM_TASK_THREADS": "3"}):
+        with mock.patch.dict(os.environ, {**clean_env, "GPM_TASK_THREADS": "3"}, clear=True):
             self.assertEqual(lr_units._sort_parallelism(), 3)
-        with mock.patch.dict(os.environ, {"GPM_TASK_THREADS": "32"}):
+        with mock.patch.dict(os.environ, {**clean_env, "GPM_TASK_THREADS": "32"}, clear=True):
             self.assertEqual(lr_units._sort_parallelism(), 4)
-        with mock.patch.dict(os.environ, {"GPM_TASK_THREADS": "invalid"}):
+        with mock.patch.dict(os.environ, {**clean_env, "GPM_TASK_THREADS": "invalid"}, clear=True):
             val = lr_units._sort_parallelism()
             self.assertGreaterEqual(val, 1)
             self.assertLessEqual(val, 4)
@@ -428,10 +430,17 @@ class G2LrUnitsDebloatTests(unittest.TestCase):
 
             out_par = base / "out_par.txt"
             out_seq = base / "out_seq.txt"
-            with mock.patch.dict(os.environ, {"GPM_TASK_THREADS": "3"}), mock.patch.object(lr_units.subprocess, "run", side_effect=spy_run):
+            with (
+                mock.patch.dict(os.environ, {**clean_env, "GPM_TASK_THREADS": "3"}, clear=True),
+                mock.patch.object(lr_units, "_execution_memory_limit_bytes", return_value=None),
+                mock.patch.object(lr_units.subprocess, "run", side_effect=spy_run),
+            ):
                 with out_par.open("wb") as stream:
                     lr_units.best_match(script, src, target=1, stdout=stream)
-            with mock.patch.dict(os.environ, {"GPM_TASK_THREADS": "1"}):
+            with (
+                mock.patch.dict(os.environ, {**clean_env, "GPM_TASK_THREADS": "1"}, clear=True),
+                mock.patch.object(lr_units, "_execution_memory_limit_bytes", return_value=None),
+            ):
                 with out_seq.open("wb") as stream:
                     lr_units.best_match(script, src, target=1, stdout=stream)
 
@@ -441,9 +450,110 @@ class G2LrUnitsDebloatTests(unittest.TestCase):
             self.assertIn("-t:", cmd)
             self.assertIn("-k1,1", cmd)
             self.assertEqual(cmd[cmd.index("-S") + 1], "512M")
+            self.assertEqual(Path(cmd[cmd.index("-T") + 1]).parent, src.parent)
             self.assertIn("--parallel=3", cmd)
             self.assertEqual(seen_envs[0].get("LC_ALL"), "C")
             self.assertEqual(out_par.read_bytes(), out_seq.read_bytes())
+
+    def test_sort_parallelism_precedence_affinity_memory_clamp_and_recipe_env(self):
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("OMP_NUM_THREADS", "GPM_TASK_THREADS")}
+
+        # 1. Precedence: smaller positive int when both OMP_NUM_THREADS & GPM_TASK_THREADS are set.
+        with mock.patch.dict(os.environ, {**clean_env, "OMP_NUM_THREADS": "1", "GPM_TASK_THREADS": "4"}, clear=True):
+            self.assertEqual(lr_units._sort_parallelism(), 1)
+        with mock.patch.dict(os.environ, {**clean_env, "OMP_NUM_THREADS": "4", "GPM_TASK_THREADS": "2"}, clear=True):
+            self.assertEqual(lr_units._sort_parallelism(), 2)
+        with mock.patch.dict(os.environ, {**clean_env, "OMP_NUM_THREADS": "3"}, clear=True):
+            self.assertEqual(lr_units._sort_parallelism(), 3)
+        with mock.patch.dict(os.environ, {**clean_env, "OMP_NUM_THREADS": "0", "GPM_TASK_THREADS": "2"}, clear=True):
+            self.assertEqual(lr_units._sort_parallelism(), 2)
+
+        # 2. Fallback to sched_getaffinity(0) before os.cpu_count(), clamped to 1..4.
+        with (
+            mock.patch.dict(os.environ, clean_env, clear=True),
+            mock.patch.object(os, "sched_getaffinity", return_value={0, 1}),
+            mock.patch.object(os, "cpu_count", return_value=128),
+        ):
+            self.assertEqual(lr_units._sort_parallelism(), 2)
+        with (
+            mock.patch.dict(os.environ, clean_env, clear=True),
+            mock.patch.object(os, "sched_getaffinity", return_value=set(range(16))),
+            mock.patch.object(os, "cpu_count", return_value=128),
+        ):
+            self.assertEqual(lr_units._sort_parallelism(), 4)
+        with (
+            mock.patch.dict(os.environ, clean_env, clear=True),
+            mock.patch.object(os, "sched_getaffinity", side_effect=OSError("unsupported")),
+            mock.patch.object(os, "cpu_count", return_value=3),
+        ):
+            self.assertEqual(lr_units._sort_parallelism(), 3)
+
+        # 3. Finite execution_memory_limit() clamping vs default 512M.
+        from lgz_core import q0_regional_execution as qre
+
+        with mock.patch.object(qre, "execution_memory_limit", return_value=512 * 1024 * 1024):
+            self.assertEqual(lr_units._sort_buffer_arg(2), "128M")
+        with mock.patch.object(qre, "execution_memory_limit", return_value=2 * 1024**3):
+            self.assertEqual(lr_units._sort_buffer_arg(2), "256M")
+        with mock.patch.object(qre, "execution_memory_limit", return_value=8 * 1024**3):
+            self.assertEqual(lr_units._sort_buffer_arg(2), "512M")
+        with mock.patch.object(qre, "execution_memory_limit", return_value=None):
+            self.assertEqual(lr_units._sort_buffer_arg(2), "512M")
+
+        # best_match forwards clamped -S buffer and preserves -T tmp under source.parent.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            script = base / "echo_batch.pl"
+            script.write_text("while (<>) { print $_; }\n")
+            src = base / "hits.txt"
+            src.write_text("R2:1\tx\nR1:1\ty\n")
+            seen_cmds: list[list[str]] = []
+            real_run = subprocess.run
+
+            def spy_run(cmd, *args, **kwargs):
+                if cmd and cmd[0] == "sort":
+                    seen_cmds.append(list(cmd))
+                return real_run(cmd, *args, **kwargs)
+
+            with (
+                mock.patch.dict(os.environ, {**clean_env, "OMP_NUM_THREADS": "1", "GPM_TASK_THREADS": "4"}, clear=True),
+                mock.patch.object(qre, "execution_memory_limit", return_value=2 * 1024**3),
+                mock.patch.object(lr_units.subprocess, "run", side_effect=spy_run),
+            ):
+                with (base / "out.txt").open("wb") as stream:
+                    lr_units.best_match(script, src, target=1, stdout=stream)
+            self.assertEqual(len(seen_cmds), 1)
+            cmd = seen_cmds[0]
+            self.assertEqual(cmd[cmd.index("-S") + 1], "256M")
+            self.assertIn("--parallel=1", cmd)
+            self.assertEqual(Path(cmd[cmd.index("-T") + 1]).parent, src.parent)
+
+        # 4. refinement_recipes.make_invocation sets GPM_TASK_THREADS alongside OMP_NUM_THREADS.
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            prefix = base / "prefix"
+            (prefix / "bin").mkdir(parents=True)
+            for tool_bin in ("LR_Gapcloser.sh", "bash", "python"):
+                p = prefix / "bin" / tool_bin
+                p.write_text("#!/bin/sh\nexit 0\n")
+                p.chmod(0o755)
+            baseline = base / "baseline.fa"
+            baseline.write_text(">chr1\nAAAA\n")
+            reads = base / "reads.fa"
+            reads.write_text(">r1\nAAAA\n")
+            native_dir = base / "native"
+            native_dir.mkdir()
+            with mock.patch.dict(os.environ, {**clean_env, "GPM_TASK_THREADS": "8"}, clear=True):
+                inv = refinement_recipes.make_invocation(
+                    "lrgapcloser",
+                    baseline,
+                    {"hifi": [str(reads)], "ont": []},
+                    native_dir,
+                    threads=2,
+                    prefix=prefix,
+                )
+            self.assertEqual(inv.environment["OMP_NUM_THREADS"], "2")
+            self.assertEqual(inv.environment["GPM_TASK_THREADS"], "2")
 
     def _setup_lr_store(self, root: Path, run_id: str, *, large_fasta: bool = False):
         base = root / "04_refinement/04_lrgapcloser"

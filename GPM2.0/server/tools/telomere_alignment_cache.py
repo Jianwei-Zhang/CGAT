@@ -847,12 +847,44 @@ def _close_pigz_resources(proc: subprocess.Popen[bytes]) -> None:
                 pass
 
 
-class _PigzDecompressStream:
-    """Zero-spool streaming gzip reader backed by parallel `pigz -dc`."""
+def _verify_sam_gzip_zero_padding_only(sam_path: Path) -> None:
+    """Confirm trailing bytes after a gzip member are strictly zero padding, matching gzip.GzipFile."""
+    fd = _open_regular_nofollow(sam_path, "cached SAM artifact")
+    try:
+        with os.fdopen(fd, "rb", closefd=True) as raw:
+            fd = -1
+            raw.seek(0, os.SEEK_END)
+            if raw.tell() < 1:
+                raise AlignmentCacheError(f"cached SAM artifact is empty: {sam_path}")
+            raw.seek(-1, os.SEEK_END)
+            if raw.read(1) != b"\x00":
+                raise AlignmentCacheError(
+                    f"cached SAM gzip has corrupt non-zero trailing bytes after trailer: {sam_path}"
+                )
+            raw.seek(0)
+            try:
+                with gzip.GzipFile(fileobj=raw, mode="rb") as stream:
+                    while stream.read(_CHUNK_SIZE):
+                        pass
+            except (OSError, EOFError, gzip.BadGzipFile) as exc:
+                raise AlignmentCacheError(
+                    f"cached SAM gzip has corrupt trailing bytes after trailer: {sam_path}: {exc}"
+                ) from exc
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
-    def __init__(self, proc: subprocess.Popen[bytes]) -> None:
+
+class _PigzDecompressStream:
+    """Zero-spool streaming gzip reader backed by parallel `pigz -dc -v`."""
+
+    def __init__(self, proc: subprocess.Popen[bytes], *, sam_path: Path | None = None) -> None:
         assert proc.stdout is not None
         self._proc = proc
+        self._sam_path = sam_path
         self._stdout = proc.stdout
         self._stderr = proc.stderr
         self._eof = False
@@ -878,10 +910,14 @@ class _PigzDecompressStream:
                     pass
         rc = self._proc.wait()
         self._finalizer.detach()
-        if rc != 0:
-            detail = err_bytes.decode("utf-8", errors="replace").strip()
-            suffix = f": {detail}" if detail else ""
-            raise AlignmentCacheError(f"cached SAM pigz decompression failed with exit code {rc}{suffix}")
+        if rc == 0:
+            return
+        detail = err_bytes.decode("utf-8", errors="replace").strip()
+        if "trailing junk" in detail.lower() and self._sam_path is not None:
+            _verify_sam_gzip_zero_padding_only(self._sam_path)
+            return
+        suffix = f": {detail}" if detail else ""
+        raise AlignmentCacheError(f"cached SAM pigz decompression failed with exit code {rc}{suffix}")
 
     def read(self, size: int = -1) -> bytes:
         if self._closed or self._eof:
@@ -1011,7 +1047,7 @@ def _open_fast_sam_stream(
             if pigz_bin:
                 pigz_threads = max(1, min(int(threads), 4))
                 proc = subprocess.Popen(
-                    [pigz_bin, "-dc", "-p", str(pigz_threads)],
+                    [pigz_bin, "-dc", "-v", "-p", str(pigz_threads)],
                     executable=pigz_bin,
                     stdin=fd,
                     stdout=subprocess.PIPE,
@@ -1019,7 +1055,7 @@ def _open_fast_sam_stream(
                 )
                 os.close(fd)
                 fd = -1
-                return _PigzDecompressStream(proc)
+                return _PigzDecompressStream(proc, sam_path=sam_path)
             raw = os.fdopen(fd, "rb", closefd=True)
             fd = -1
             return _OwnedGzipStream(raw)
