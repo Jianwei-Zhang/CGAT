@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import multiprocessing
 import os
 import random
+import runpy
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from collections import defaultdict
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from unittest import mock
 
@@ -323,15 +326,206 @@ class AlgorithmicParityTests(unittest.TestCase):
             self.assertEqual(loc.profiles[("ds", "q4")]["arms"][0]["identity_ppm"], 995_000)
             self.assertEqual(loc.profiles[("ds", "q5")]["arms"][0]["identity_ppm"], 900_000)
 
+    def test_compete_equal_rank_tie_groups_n_arms_gt_16_bit_exact(self):
+        """[P1-1] Exact tie-group order parity with c7169bd0 when n_arms > 16 and tie groups share min(_rank)."""
+        qlen = 4 * M
+        rows = [
+            # A1 on chr1A: q_lo=0, q_hi=590_000, support=100_000, id=995_000
+            (0, 10_000, "+", "chr1A", 1_000_000, 1_010_000, 60, False, False, 10_000, 995_000),
+            (500_000, 590_000, "+", "chr1A", 1_500_000, 1_590_000, 60, False, False, 90_000, 995_000),
+            # A2 on chr1A: q_lo=0, q_hi=290_000, support=100_000, id=995_000 (10kb overlap with A1 < 50kb)
+            (0, 10_000, "+", "chr1A", 20_000_000, 20_010_000, 60, False, False, 10_000, 995_000),
+            (200_000, 290_000, "+", "chr1A", 20_200_000, 20_290_000, 60, False, False, 90_000, 995_000),
+            # B1 on chr1B ties with A1; B2 on chr2B ties with A2
+            (500_000, 590_000, "+", "chr1B", 5_000_000, 5_090_000, 60, False, False, 90_000, 995_000),
+            (200_000, 290_000, "+", "chr2B", 6_000_000, 6_090_000, 60, False, False, 90_000, 995_000),
+        ]
+        # Plus 13 disjoint 60 kb arms -> n_arms = 17 > 16
+        for idx in range(13):
+            qs = 700_000 + idx * 200_000
+            qe = qs + 60_000
+            t = f"chr{idx + 3}A"
+            rows.append((qs, qe, "+", t, 1_000_000, 1_060_000, 60, False, False, 60_000, 995_000))
+
+        profile = rl.classify_contig("ds", "q_p1_1", qlen, rows, multipart=False)
+        self.assertEqual(len(profile.arms), 17)
+        self.assertEqual(
+            [locus["chrs"] for locus in profile.loci[:2]],
+            [["chr1A", "chr1B"], ["chr1A", "chr2B"]],
+        )
+
+        # Also compare full document + canonical digest against the exact c7169bd0 unsorted-pair _compete
+        def _baseline_compete(arms, shadows, multipart):
+            margin = int(rl.COMP_ID_MARGIN * rl.PPM)
+            ties = []
+            for i, a in enumerate(arms):
+                for b in arms[i + 1:]:
+                    if a.t == b.t:
+                        continue
+                    shared = rl._intersect_bp(a.intervals, b.intervals)
+                    if shared <= 0 or shared < rl.CO_MAPPING_OVERLAP * min(a.support, b.support):
+                        continue
+                    region = rl._intersection(a.intervals, b.intervals)
+                    ida = rl._arm_identity_in_region(a, region)
+                    idb = rl._arm_identity_in_region(b, region)
+                    if ida - idb > margin:
+                        b.status = "beaten"
+                    elif idb - ida > margin:
+                        a.status = "beaten"
+                    else:
+                        ties.append((a, b))
+            groups = []
+            parent = {}
+
+            def find(x):
+                while parent.get(x, x) != x:
+                    x = parent[x]
+                return x
+
+            for a, b in ties:
+                if a.status == "survivor" and b.status == "survivor":
+                    parent[find(id(b))] = find(id(a))
+            members = defaultdict(list)
+            for a, b in ties:
+                for x in (a, b):
+                    if x.status == "survivor":
+                        members[find(id(x))].append(x)
+            for root in sorted(members, key=lambda r: min(rl._rank(x) for x in members[r])):
+                uniq = sorted({id(x): x for x in members[root]}.values(), key=rl._rank)
+                if len({x.t for x in uniq}) > 1:
+                    for x in uniq:
+                        x.tie_group = len(groups)
+                    groups.append(uniq)
+            return groups
+
+        with mock.patch.object(rl, "_compete", side_effect=_baseline_compete):
+            baseline_profile = rl.classify_contig("ds", "q_p1_1", qlen, rows, multipart=False)
+
+        axes = sorted({r[rl.T] for r in rows})
+        loc_new = rl.ReferenceLocality(rl.build_document({("ds", "q_p1_1"): profile.doc()}, axes, {}))
+        loc_old = rl.ReferenceLocality(rl.build_document({("ds", "q_p1_1"): baseline_profile.doc()}, axes, {}))
+        self.assertEqual(loc_new.payload, loc_old.payload)
+        self.assertEqual(loc_new.digest, loc_old.digest)
+
+    def test_arm_zero_width_single_row_identity_is_zero(self):
+        """[P2-3] Zero-width 1-row synthetic block matches c7169bd0 identity == 0."""
+        blk = rl._Block("chr1A", "+")
+        blk.add((100, 100, "+", "chr1A", 500, 500, 60, False, False, 0, 995_000))
+        arm = rl._arm(blk)
+        self.assertEqual(arm.support, 0)
+        self.assertEqual(arm.identity, 0)
+
 
 class ParallelAndPerfTests(unittest.TestCase):
-    def test_resolve_workers_respects_args_and_env(self):
-        self.assertEqual(rl._resolve_workers(1), 1)
-        self.assertEqual(rl._resolve_workers(4), 4)
-        self.assertEqual(rl._resolve_workers(999), rl.MAX_WORKERS)
-        with mock.patch.dict(os.environ, {"GPM_TASK_THREADS": "3"}, clear=False):
-            self.assertLessEqual(rl._resolve_workers(None), 3)
-            self.assertGreaterEqual(rl._resolve_workers(None), 1)
+    def test_resolve_workers_respects_args_affinity_and_safe_default(self):
+        """[P1-3] Clamp explicit threads by sched_getaffinity and default threads=None to 1."""
+        with mock.patch.object(rl, "_available_cpus", return_value=8):
+            self.assertEqual(rl._resolve_workers(1), 1)
+            self.assertEqual(rl._resolve_workers(4), 4)
+            self.assertEqual(rl._resolve_workers(999), 8)
+        with mock.patch.object(rl, "_available_cpus", return_value=2):
+            self.assertEqual(rl._resolve_workers(8), 2)
+            self.assertEqual(rl._resolve_workers(999), 2)
+        with mock.patch.object(rl, "_available_cpus", return_value=32):
+            self.assertEqual(rl._resolve_workers(999), rl.MAX_WORKERS)
+        # When threads is None and GPM_TASK_THREADS / GPM_RUN_THREADS are unset, MUST return 1
+        # even if OMP_NUM_THREADS is set.
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("GPM_TASK_THREADS", "GPM_RUN_THREADS")}
+        clean_env["OMP_NUM_THREADS"] = "16"
+        with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch.object(rl, "_available_cpus", return_value=16):
+            self.assertEqual(rl._resolve_workers(None), 1)
+        with mock.patch.dict(os.environ, {**clean_env, "GPM_TASK_THREADS": "6"}, clear=True), mock.patch.object(
+            rl, "_available_cpus", return_value=4
+        ):
+            self.assertEqual(rl._resolve_workers(None), 4)
+        with mock.patch.dict(os.environ, {**clean_env, "GPM_RUN_THREADS": "3"}, clear=True), mock.patch.object(
+            rl, "_available_cpus", return_value=8
+        ):
+            self.assertEqual(rl._resolve_workers(None), 3)
+
+    def test_spawn_context_headroom_cap_and_broken_pool_fallback(self):
+        """[P0-1] Verify PARALLEL_MIN_ROWS=100k, spawn context, headroom cap, and clean BrokenProcessPool/OSError fallback."""
+        self.assertEqual(rl.PARALLEL_MIN_ROWS, 100_000)
+
+        # Headroom cap behavior
+        with mock.patch("server.tools.lgz_core.job_headroom.live_headroom", return_value=(300 << 20, "cgroup")):
+            self.assertEqual(rl._headroom_worker_cap(8), 1)
+        with mock.patch("server.tools.lgz_core.job_headroom.live_headroom", return_value=(768 << 20, "cgroup")):
+            self.assertEqual(rl._headroom_worker_cap(8), 3)
+        with mock.patch("server.tools.lgz_core.job_headroom.live_headroom", return_value=(None, "unknown")), mock.patch.dict(
+            os.environ, {"CCS_JOB_ID": "12345"}, clear=False
+        ):
+            self.assertEqual(rl._headroom_worker_cap(8), 1)
+
+        # Build a lightweight synthetic dataset with >= 100k rows across 10 contigs
+        expected = {f"c{i}": 100_000 for i in range(10)}
+        base_rows = {
+            f"c{i}": [
+                (0, 50_000, "+", "chr1A", 0, 50_000, 60, False, False, 50_000, 995_000)
+                for _ in range(10_000)
+            ]
+            for i in range(10)
+        }
+        serial_expected = rl._classify_dataset_contigs(
+            "ds", expected, {k: list(v) for k, v in base_rows.items()}, False, {}, workers=1
+        )
+
+        # 1. Low headroom (< 2 workers) must run serially with zero ProcessPoolExecutor creation
+        with mock.patch.object(rl, "_headroom_worker_cap", return_value=1), mock.patch.object(
+            rl, "ProcessPoolExecutor", side_effect=AssertionError("pool must not start under low headroom")
+        ):
+            res_low = rl._classify_dataset_contigs(
+                "ds", expected, {k: list(v) for k, v in base_rows.items()}, False, {}, workers=4
+            )
+        self.assertEqual(res_low, serial_expected)
+
+        # 2. BrokenProcessPool / OSError mid-run must kill+join live procs and finish remaining contigs serially
+        for exc_cls in (BrokenProcessPool, OSError):
+            fake_proc = mock.MagicMock()
+            fake_proc.is_alive.return_value = True
+            seen_ctx = []
+
+            class FailingExecutor:
+                def __init__(self, *, max_workers, mp_context):
+                    seen_ctx.append(mp_context)
+                    self._processes = {1: fake_proc}
+                    self.shutdown_called = False
+
+                def map(self, fn, batches):
+                    # Yield first batch then crash
+                    yield fn(batches[0])
+                    raise exc_cls("simulated worker crash")
+
+                def shutdown(self, wait=True, cancel_futures=False):
+                    self.shutdown_called = True
+
+            with mock.patch.object(rl, "_headroom_worker_cap", return_value=4), mock.patch.object(
+                rl, "ProcessPoolExecutor", FailingExecutor
+            ):
+                res_fallback = rl._classify_dataset_contigs(
+                    "ds", expected, {k: list(v) for k, v in base_rows.items()}, False, {}, workers=4
+                )
+            self.assertEqual(res_fallback, serial_expected)
+            self.assertEqual(len(seen_ctx), 1)
+            self.assertEqual(seen_ctx[0].get_start_method(), "spawn")
+            fake_proc.kill.assert_called_once()
+            fake_proc.join.assert_called_once()
+
+    def test_assign_chr_groups_is_spawn_import_safe(self):
+        """[P1-4] Importing assign_chr_groups.py (as package or __mp_main__) has zero side effects."""
+        import importlib
+
+        tool_path = Path(__file__).resolve().parents[1] / "tools" / "assign_chr_groups.py"
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GPM_FAST_")}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            mod = importlib.import_module("server.tools.assign_chr_groups")
+            self.assertTrue(callable(mod.main))
+            with mock.patch.object(sys, "path", [str(tool_path.parent), *sys.path]):
+                ns = runpy.run_path(str(tool_path), run_name="__mp_main__")
+        self.assertIn("main", ns)
+        self.assertTrue(callable(ns["main"]))
+        self.assertIn("write_self_batch_scripts", ns)
+        self.assertIn("resolve_assignment_policy", ns)
 
     def test_polyploid_stress_serial_vs_parallel_bit_exact_and_fast(self):
         with tempfile.TemporaryDirectory() as d:
@@ -558,6 +752,41 @@ class CacheReuseTests(unittest.TestCase):
                 strict_cuts = rl.workspace_locality(root, lengths, ["chr1", "chr2"], inputs, cuts=cuts, threads=1)
             self.assertEqual(spliced.payload, strict_cuts.payload)
             self.assertEqual(spliced.digest, strict_cuts.digest)
+
+    def test_workspace_locality_axes_none_and_corrupt_cuts_cache_overwrite(self):
+        """[P2-1, P2-2, P2-3] Handle axes=None cleanly, overwrite corrupt/stale cache on cuts miss, and leave no tmp files."""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            lengths, axes, inputs, _paf_path = _setup_workspace(root, layout_v2=True)
+            cache_file = rl.locality_cache_path(root)
+
+            # [P2-1] axes=None works end-to-end without TypeError
+            loc_none = rl.workspace_locality(root, lengths, None, inputs, threads=1)
+            self.assertEqual(loc_none.document["axes"], sorted(axes))
+            self.assertIsNone(rl.write_locality_cache(root, loc_none, lengths, None, {"ds": "0" * 64}, {"ds": {}}))
+            self.assertIsNone(rl._load_locality_cache(root, lengths, None, {}, {}, {}))
+
+            # [P2-2] Corrupt cache on disk MUST be overwritten on workspace_locality(..., cuts=non_empty) miss
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            cache_file.write_text("{corrupt json", encoding="utf-8")
+            cuts = {("ds", "c_chimera"): [(1_300_000, 1_300_000)]}
+            first_cuts = rl.workspace_locality(root, lengths, axes, inputs, cuts=cuts, threads=1)
+            # Second call with same cuts MUST now hit the overwritten cache!
+            with mock.patch.object(rl, "build_reference_locality", side_effect=AssertionError("expected cache hit after overwrite")):
+                second_cuts = rl.workspace_locality(root, lengths, axes, inputs, cuts=cuts, threads=1)
+            self.assertEqual(first_cuts.payload, second_cuts.payload)
+            self.assertEqual(first_cuts.digest, second_cuts.digest)
+
+            # [P2-3] Atomic mkstemp leaves no temporary files behind
+            leftover = [p.name for p in cache_file.parent.iterdir() if ".tmp." in p.name]
+            self.assertEqual(leftover, [])
+
+            # Also verify a valid base cache (cuts == []) IS preserved when a cuts call misses due to different axes
+            rl.workspace_locality(root, lengths, axes, inputs, cuts=None, threads=1)
+            base_bytes = cache_file.read_bytes()
+            sub_axes = ["chr1A", "chr2A"]
+            rl.workspace_locality(root, lengths, sub_axes, inputs, cuts=cuts, threads=1)
+            self.assertEqual(cache_file.read_bytes(), base_bytes)
 
 
 if __name__ == "__main__":

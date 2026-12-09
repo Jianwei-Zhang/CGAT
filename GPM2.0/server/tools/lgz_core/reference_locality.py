@@ -27,9 +27,11 @@ import os
 import re
 import shlex
 import stat
+import tempfile
 from bisect import bisect_left, bisect_right, insort
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
 from hashlib import sha256
 from operator import itemgetter
@@ -44,8 +46,9 @@ KERNEL = "reference_locality_kernel_v1"
 LOCALITY_CACHE_SCHEMA = "cgat.reference-locality-cache.v1"
 LOCALITY_CACHE_RELPATH = "grt/cache/reference_locality.v1.json"
 MAX_WORKERS = 16
-PARALLEL_MIN_ROWS = 20_000
+PARALLEL_MIN_ROWS = 100_000
 PARALLEL_MIN_CONTIGS = 8
+WORKER_RESERVE_BYTES = 256 << 20  # 256 MiB per spawned worker
 _CHAIN_BUCKET_THRESHOLD = 24
 _CHAIN_BUCKET_SIZE = 1_000_000
 JUMP_FLOOR = 1_000_000
@@ -929,7 +932,10 @@ def _arm(block):
     if len(rows) == 1:
         r = rows[0]
         qs, qe = r[QS], r[QE]
-        return Arm(block.t, block.strand, ((qs, qe),), (r,), qe - qs, r[ID], qs, qe, r[TS], r[TE], r[WIN])
+        return Arm(
+            block.t, block.strand, ((qs, qe),), (r,), qe - qs,
+            r[ID] if qe > qs else 0, qs, qe, r[TS], r[TE], r[WIN],
+        )
     ivs = []
     total_id = weight = 0
     r_lo = rows[0][TS]
@@ -968,13 +974,18 @@ def _compete(arms, shadows, multipart):
     ties = []
     n_arms = len(arms)
     if n_arms > 1:
-        ordered = sorted(arms, key=lambda x: (x.q_lo, x.q_hi)) if n_arms > 16 else arms
         is_sorted = n_arms > 16
+        ordered = (
+            sorted(enumerate(arms), key=lambda item: (item[1].q_lo, item[1].q_hi))
+            if is_sorted
+            else list(enumerate(arms))
+        )
+        raw_ties = []
         for i in range(n_arms - 1):
-            a = ordered[i]
+            ia, a = ordered[i]
             a_lo, a_hi, a_t, a_sup = a.q_lo, a.q_hi, a.t, a.support
             for j in range(i + 1, n_arms):
-                b = ordered[j]
+                ib, b = ordered[j]
                 if is_sorted and b.q_lo >= a_hi:
                     break
                 if a_t == b.t:
@@ -997,7 +1008,11 @@ def _compete(arms, shadows, multipart):
                 elif idb - ida > margin:
                     a.status = "beaten"
                 else:
-                    ties.append((a, b))
+                    raw_ties.append((ia, ib, a, b) if ia < ib else (ib, ia, b, a))
+        if raw_ties:
+            if is_sorted:
+                raw_ties.sort(key=itemgetter(0, 1))
+            ties = [(a, b) for _, _, a, b in raw_ties]
     if multipart and shadows and arms:
         # A multi-part index only knows MAPQ within each part: an untrusted
         # row of comparable identity on another chromosome is a cross-part
@@ -1614,15 +1629,40 @@ def _available_cpus():
 
 
 def _resolve_workers(threads=None):
+    avail = _available_cpus()
     if threads is not None:
         parsed = _parse_positive_int(threads)
-        return max(1, min(parsed or 1, MAX_WORKERS))
-    avail = _available_cpus()
-    for env_name in ("GPM_TASK_THREADS", "GPM_RUN_THREADS", "OMP_NUM_THREADS"):
+        return max(1, min(parsed or 1, avail, MAX_WORKERS))
+    for env_name in ("GPM_TASK_THREADS", "GPM_RUN_THREADS"):
         parsed = _parse_positive_int(os.environ.get(env_name))
         if parsed is not None:
             return max(1, min(parsed, avail, MAX_WORKERS))
-    return max(1, min(avail, MAX_WORKERS))
+    return 1
+
+
+def _headroom_worker_cap(requested):
+    """Bound spawned worker count using live cgroup/host headroom (256 MiB per worker)."""
+    if requested < 2:
+        return requested
+    try:
+        from . import job_headroom
+        try:
+            from long_cigar_recovery.ordinary_resource_grant import cgroup_envelopes
+        except ModuleNotFoundError:
+            from ..long_cigar_recovery.ordinary_resource_grant import cgroup_envelopes
+        room, _ = job_headroom.live_headroom(*cgroup_envelopes())
+        if room is None:
+            if any(
+                k in os.environ
+                for k in ("CCS_JOB_ID", "GPM_JOB_MEMORY_PROBE", "SLURM_JOB_ID", "LSB_JOBID", "PBS_JOBID")
+            ):
+                return 1
+            room = job_headroom.host_available()
+    except Exception:
+        return 1
+    if room is None or room < WORKER_RESERVE_BYTES:
+        return 1
+    return max(1, min(requested, room // WORKER_RESERVE_BYTES))
 
 
 def _classify_contig_batch(batch):
@@ -1773,46 +1813,63 @@ def _classify_dataset_contigs(ds, expected, rows, multipart, cuts, workers):
         and not multiprocessing.current_process().daemon
     )
     if use_parallel:
-        # LPT scheduling: heaviest contigs first to avoid straggler tails.
-        non_empty.sort(key=lambda q: (-len(rows[q]), q))
-        target_batch_rows = max(2_000, total_rows // (workers * 4))
-        batches = []
-        cur_batch = []
-        cur_rows = 0
-        for q in non_empty:
-            q_rows = rows.pop(q)
-            n_q = len(q_rows)
-            item = (ds, q, expected[q], q_rows, multipart, cuts.get((ds, q), ()))
-            if cur_batch and (cur_rows + n_q > target_batch_rows or len(cur_batch) >= 256):
+        pool_workers = _headroom_worker_cap(min(workers, len(non_empty)))
+        if pool_workers >= 2:
+            # LPT scheduling: heaviest contigs first to avoid straggler tails.
+            non_empty.sort(key=lambda q: (-len(rows[q]), q))
+            target_batch_rows = max(2_000, total_rows // (pool_workers * 4))
+            batches = []
+            cur_batch = []
+            cur_rows = 0
+            for q in non_empty:
+                q_rows = rows.pop(q)
+                n_q = len(q_rows)
+                item = (ds, q, expected[q], q_rows, multipart, cuts.get((ds, q), ()))
+                if cur_batch and (cur_rows + n_q > target_batch_rows or len(cur_batch) >= 256):
+                    batches.append(cur_batch)
+                    cur_batch = [item]
+                    cur_rows = n_q
+                else:
+                    cur_batch.append(item)
+                    cur_rows += n_q
+            if cur_batch:
                 batches.append(cur_batch)
-                cur_batch = [item]
-                cur_rows = n_q
-            else:
-                cur_batch.append(item)
-                cur_rows += n_q
-        if cur_batch:
-            batches.append(cur_batch)
-        pool_workers = min(workers, len(batches))
-        if pool_workers > 1:
-            mp_ctx = multiprocessing.get_context("fork") if "fork" in multiprocessing.get_all_start_methods() else None
-            try:
-                kwargs = {"max_workers": pool_workers}
-                if mp_ctx is not None:
-                    kwargs["mp_context"] = mp_ctx
-                with ProcessPoolExecutor(**kwargs) as executor:
+            pool_workers = min(pool_workers, len(batches))
+            if pool_workers >= 2:
+                mp_ctx = multiprocessing.get_context("spawn")
+                executor = None
+                try:
+                    executor = ProcessPoolExecutor(max_workers=pool_workers, mp_context=mp_ctx)
                     for batch_result in executor.map(_classify_contig_batch, batches):
                         for q, doc in batch_result:
                             profiles[q] = doc
-                return profiles
-            except (OSError, PermissionError):
-                for batch in batches:
-                    for q, doc in _classify_contig_batch(batch):
-                        profiles[q] = doc
-                return profiles
-        for batch in batches:
-            for q, doc in _classify_contig_batch(batch):
-                profiles[q] = doc
-        return profiles
+                except (OSError, PermissionError, BrokenProcessPool, MemoryError, RuntimeError):
+                    if executor is not None:
+                        procs = list((getattr(executor, "_processes", None) or {}).values())
+                        for proc in procs:
+                            try:
+                                if proc.is_alive():
+                                    proc.kill()
+                            except Exception:
+                                pass
+                        for proc in procs:
+                            try:
+                                proc.join(timeout=5)
+                            except Exception:
+                                pass
+                finally:
+                    if executor is not None:
+                        try:
+                            executor.shutdown(wait=True, cancel_futures=True)
+                        except Exception:
+                            pass
+            for batch in batches:
+                for ds_i, q, length, q_rows, mp_flag, q_cuts in batch:
+                    if q not in profiles:
+                        profiles[q] = classify_contig(
+                            ds_i, q, length, q_rows, multipart=mp_flag, cuts=q_cuts,
+                        ).doc()
+            return profiles
 
     for q in sorted(non_empty):
         profiles[q] = classify_contig(
@@ -1933,7 +1990,7 @@ def locality_cache_path(root):
 
 def write_locality_cache(root, locality, lengths, axes, paf_digests, scopes, *, cuts=None):
     """Atomically write a hash-bound workspace locality cache under grt/cache/ (skipped in strict mode)."""
-    if _is_strict_verify():
+    if _is_strict_verify() or axes is None:
         return None
     if not paf_digests or not scopes:
         return None
@@ -1966,25 +2023,74 @@ def write_locality_cache(root, locality, lengths, axes, paf_digests, scopes, *, 
         "locality_sha256": doc_sha,
         "locality_document": doc,
     }
-    tmp = None
+    tmp_path = None
     try:
         dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}.{id(envelope)}")
-        tmp.write_text(canonical_json(envelope) + "\n", encoding="utf-8", newline="")
-        os.replace(tmp, dest)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.tmp.", dir=dest.parent)
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+                handle.write(canonical_json(envelope) + "\n")
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        os.replace(tmp_path, dest)
+        tmp_path = None
         return dest
     except OSError:
-        if tmp is not None:
+        if tmp_path is not None:
             try:
-                tmp.unlink(missing_ok=True)
+                tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
         return None
 
 
+def _has_valid_base_cache(root, lengths, digests, scopes):
+    """Return True only when an existing cache file is a valid base (cuts == []) cache for current inputs."""
+    try:
+        path = locality_cache_path(root)
+        st = os.lstat(path)
+    except Exception:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    try:
+        data = json.loads(path.read_bytes())
+    except (OSError, ValueError, TypeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    if (
+        data.get("schema") != LOCALITY_CACHE_SCHEMA
+        or data.get("kernel") != KERNEL
+        or data.get("parameters") != PARAMETERS
+        or data.get("cuts") != []
+        or data.get("lengths_sha256") != _lengths_sha256(lengths)
+    ):
+        return False
+    ds_keys = sorted({ds for ds, _ in lengths})
+    expected_ds = {ds: {"paf_sha256": digests[ds], "scope": scopes[ds]} for ds in ds_keys}
+    if data.get("datasets") != expected_ds:
+        return False
+    doc = data.get("locality_document")
+    expected_loc_sha = data.get("locality_sha256")
+    if (
+        not isinstance(doc, dict)
+        or not isinstance(expected_loc_sha, str)
+        or doc.get("schema") != SCHEMA
+        or doc.get("kernel") != KERNEL
+        or doc.get("parameters") != PARAMETERS
+        or not isinstance(doc.get("contigs"), list)
+    ):
+        return False
+    actual_sha = sha256((canonical_json(doc) + "\n").encode("utf-8")).hexdigest()
+    return actual_sha == expected_loc_sha
+
+
 def _load_locality_cache(root, lengths, axes, pafs, digests, scopes, *, cuts=None):
     """Load and cryptographically verify workspace locality cache; return None on any mismatch."""
-    if _is_strict_verify():
+    if _is_strict_verify() or axes is None:
         return None
     try:
         path = locality_cache_path(root)
@@ -2145,16 +2251,12 @@ def workspace_locality(root, lengths, axes, inputs, *, cuts=None, threads=None):
         pafs, lengths, axes, scopes=scopes, cuts=cuts, paf_digests=digests, threads=threads,
     )
     if not _is_strict_verify():
-        # Populate reusable base cache on miss; avoid clobbering an existing base cache with a cuts-specific one.
+        # Populate reusable base cache on miss; only preserve an existing cache
+        # when it is a valid base (cuts == []) cache for current (lengths, digests, scopes).
         if not _normalize_cuts(cuts):
             write_locality_cache(root, locality, lengths, axes, digests, scopes, cuts=None)
-        else:
-            try:
-                has_cache = locality_cache_path(root).is_file()
-            except Exception:
-                has_cache = True
-            if not has_cache:
-                write_locality_cache(root, locality, lengths, axes, digests, scopes, cuts=cuts)
+        elif not _has_valid_base_cache(root, lengths, digests, scopes):
+            write_locality_cache(root, locality, lengths, axes, digests, scopes, cuts=cuts)
     return locality
 
 

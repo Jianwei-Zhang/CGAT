@@ -29,7 +29,9 @@ class AssignmentProjectionTests(unittest.TestCase):
             if isinstance(it, ast.IfExp):
                 it = it.body
             return isinstance(it, ast.Name) and it.id == "dataset_order"
-        loops=[n for n in tree.body if isinstance(n,ast.For) and isinstance(n.target,ast.Name)
+        main_fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main"), None)
+        body = main_fn.body if main_fn is not None else tree.body
+        loops=[n for n in body if isinstance(n,ast.For) and isinstance(n.target,ast.Name)
                and n.target.id=="dataset_name" and over_datasets(n)]
         if len(helpers)!=2 or len(loops)<2:raise AssertionError("Server assignment structure changed; review projection")
         cls.code=compile(ast.Module(body=helpers+loops[:2],type_ignores=[]),str(source),"exec")
