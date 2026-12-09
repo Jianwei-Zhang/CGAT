@@ -12,6 +12,7 @@ import { invokeCommand, listenBackendEvent, getPendingBackendCommands, pickDirec
 import { fetchHpcCapabilities, fetchManagedEnvStatus } from "./services/hpc-web-client.js";
 import { refreshHpcJobsState } from "./ui/pages/hpc-jobs-page.js";
 import { refreshHpcProjectsState, refreshSelfUpdateInStore } from "./ui/pages/hpc-projects-page.js";
+import { mountHpcPreflightGate } from "./ui/shell/hpc-preflight-gate.js";
 import { openUpdateDialog } from "./ui/shell/app-update-panel.js";
 import "./styles/app-update.css";
 import { bindShellSelects } from "./ui/shell/shell-select-runtime.js";
@@ -381,6 +382,7 @@ settingsController = bindSettings(app, store);
 bindGlobalSettingsShortcut(() => settingsController);
 void listenBackendEvent("gpm-open-settings", () => settingsController?.open?.()).catch(() => {});
 if (isHpcWebRuntime()) {
+  mountHpcPreflightGate(store);
   void fetchHpcCapabilities()
     .then(caps => {
       store.setState({ hpcCapabilities: caps });

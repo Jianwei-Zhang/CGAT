@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { isTauriRuntime, isHpcWebRuntime, isNativeDesktopTauri, invokeCommand } from "../backend-api.js";
 import { renderHpcJobsPage } from "../../ui/pages/hpc-jobs-page.js";
 import { renderHpcProjectsPage } from "../../ui/pages/hpc-projects-page.js";
+import { evaluatePreflightGate, renderPreflightGate } from "../../ui/shell/hpc-preflight-gate.js";
 import { renderManualRefinementCard } from "../../ui/pages/assembly/manual-refinement-card.js";
 
 test("backend-api routes RPC to gpm-web when window.__GPM_WEB_RUNTIME__ is active", async () => {
@@ -344,6 +345,60 @@ test("hpc-projects-page renders unified Add Project, plant/animal groups, Mode A
   assert.match(html, /data-hpc-jc-tel="degap"/);
   assert.match(html, /终止并重新提交/);
   assert.match(html, /发现新版本 CGAT 2\.0\.25/);
+});
+
+test("hpc-preflight-gate blocks until manager, cgat-server env, and tool are ready and latest", () => {
+  // 1) All ready & up to date -> gate renders nothing (allows entering page directly)
+  const readyEval = evaluatePreflightGate(
+    {
+      hasCondaManager: true,
+      preferredManager: "micromamba",
+      envManagers: [{ name: "micromamba", version: "2.10.0" }],
+      installed: true,
+      syncStatus: "up_to_date",
+      needsUpdate: false,
+      drift: { installedSpecSha256: "d823f50b12345678", missingCommands: [] },
+    },
+    { currentVersion: "2.0.24", latestVersion: "2.0.24", hasUpdate: false },
+    "2.0.24",
+  );
+  assert.equal(readyEval.allReady, true);
+  assert.equal(renderPreflightGate({ checking: false, evaluation: readyEval }, "zh"), "");
+
+  // 2) Missing micromamba & cgat-server -> blocking modal with 3 rows and Install enabled
+  const missingEval = evaluatePreflightGate(
+    { hasCondaManager: false, installed: false, syncStatus: "missing", needsUpdate: false },
+    { currentVersion: "2.0.24", latestVersion: "2.0.24", hasUpdate: false },
+    "2.0.24",
+  );
+  assert.equal(missingEval.allReady, false);
+  assert.equal(missingEval.needsInstall, true);
+  assert.equal(missingEval.needsUpdate, false);
+  const missingHtml = renderPreflightGate({ checking: false, evaluation: missingEval }, "zh");
+  assert.match(missingHtml, /data-hpc-preflight-gate/);
+  assert.match(missingHtml, /data-hpc-gate-row="manager"/);
+  assert.match(missingHtml, /data-hpc-gate-row="env"/);
+  assert.match(missingHtml, /data-hpc-gate-row="tool"/);
+  assert.match(missingHtml, /data-hpc-gate-install\s*>/);
+
+  // 3) Outdated env & tool update -> Update enabled
+  const outdatedEval = evaluatePreflightGate(
+    {
+      hasCondaManager: true,
+      preferredManager: "micromamba",
+      installed: true,
+      syncStatus: "outdated",
+      needsUpdate: true,
+      drift: { reasons: ["规格已过期"] },
+    },
+    { currentVersion: "2.0.24", latestVersion: "2.0.25", hasUpdate: true },
+    "2.0.24",
+  );
+  assert.equal(outdatedEval.allReady, false);
+  assert.equal(outdatedEval.needsUpdate, true);
+  const outdatedHtml = renderPreflightGate({ checking: false, evaluation: outdatedEval }, "zh");
+  assert.match(outdatedHtml, /data-hpc-gate-update\s*>/);
+  assert.match(outdatedHtml, /v2\.0\.24 → v2\.0\.25/);
 });
 
 test("manual-refinement-card renders direct HPC cluster submit button only in hpc-web mode", () => {
