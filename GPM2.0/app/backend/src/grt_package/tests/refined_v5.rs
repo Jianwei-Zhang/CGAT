@@ -506,7 +506,9 @@ fn structurally_corrupt_bridge_is_rejected_before_any_workspace_database() {
     fs::write(&server_path, serde_json::to_vec(&server).unwrap()).unwrap();
     let error = crate::importer::import_from_extracted_bundle(&root).unwrap_err();
     assert!(
-        error.to_string().contains("not the accepted Server refinement")
+        error
+            .to_string()
+            .contains("not the accepted Server refinement")
             || error.to_string().contains("source reconstruction"),
         "{error:#}"
     );
@@ -1392,7 +1394,10 @@ fn project_full_and_light_import_both_automatic_versions_without_a_picker() -> R
     let index = bad.join("project_versions/index.json");
     fs::write(&index, b"{}")?;
     let err = crate::importer::import_from_extracted_bundle(&bad).unwrap_err();
-    assert!(format!("{err:#}").contains("project delivery schema"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("project delivery schema"),
+        "{err:#}"
+    );
     assert!(!bad.join("project.sqlite").exists());
     Ok(())
 }

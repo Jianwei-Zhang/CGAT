@@ -83,9 +83,7 @@ fn verify_baseline_projection(mut server: Value, app: &Value) -> Result<()> {
         .as_array_mut()
         .context("missing baseline chromosomes")?
     {
-        let obj = chr
-            .as_object_mut()
-            .context("invalid original chromosome")?;
+        let obj = chr.as_object_mut().context("invalid original chromosome")?;
         obj.remove("display_evidence");
         obj.remove("q4_sha256");
         for segment in obj
@@ -124,10 +122,7 @@ fn verify_baseline_projection(mut server: Value, app: &Value) -> Result<()> {
 }
 fn strip_chr_sha256(path: &Value) -> Value {
     let mut cleaned = path.clone();
-    if let Some(chrs) = cleaned
-        .get_mut("chromosomes")
-        .and_then(Value::as_array_mut)
-    {
+    if let Some(chrs) = cleaned.get_mut("chromosomes").and_then(Value::as_array_mut) {
         for chr in chrs {
             if let Some(obj) = chr.as_object_mut() {
                 obj.remove("q4_sha256");

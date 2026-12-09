@@ -1115,8 +1115,12 @@ mod tests {
         }))
         .unwrap();
 
-        let cuts = breakpoints::bound_fences(true, root, &tables, &sources, &freeze, &selection).unwrap();
-        assert_eq!(cuts.get(&("DS1".into(), "ptg12".into())), Some(&vec![[20_000, 45_000]]));
+        let cuts =
+            breakpoints::bound_fences(true, root, &tables, &sources, &freeze, &selection).unwrap();
+        assert_eq!(
+            cuts.get(&("DS1".into(), "ptg12".into())),
+            Some(&vec![[20_000, 45_000]])
+        );
     }
     #[test]
     fn canonical_hashes_escape_unicode_like_python() {

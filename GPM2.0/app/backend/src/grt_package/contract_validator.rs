@@ -799,11 +799,7 @@ where
         for path_field in ["query_artifact_relpath", "target_artifact_relpath"] {
             let relpath = field(row, path_field)?;
             if !relpath.is_empty() {
-                required_bundle_file(
-                    bundle_root,
-                    relpath,
-                    &format!("evidence {id}.{path_field}"),
-                )?;
+                required_bundle_file(bundle_root, relpath, &format!("evidence {id}.{path_field}"))?;
             }
         }
         required_bundle_file(

@@ -760,10 +760,7 @@ pub(super) fn validate_stage_status(
             );
         }
         if field(row, "status")? != "success" {
-            return grt_err(
-                "INVALID_VALUE",
-                format!("stage {stage} did not succeed"),
-            );
+            return grt_err("INVALID_VALUE", format!("stage {stage} did not succeed"));
         }
         let donor_set_id = field(row, "donor_set_id")?;
         if !donor_set_id.is_empty() && !donor_sets.contains_key(donor_set_id) {

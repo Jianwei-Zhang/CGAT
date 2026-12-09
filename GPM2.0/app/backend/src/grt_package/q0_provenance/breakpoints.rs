@@ -95,8 +95,8 @@ pub(super) fn bound_fences(
         Ok(())
     };
     let mut seen_review_status: HashSet<((String, String), String)> = HashSet::new();
-    let mut parent_rows: HashMap<(String, String), Vec<([usize; 2], bool, bool, bool)>> =
-        HashMap::new();
+    type ReviewedRow = ([usize; 2], bool, bool, bool);
+    let mut parent_rows: HashMap<(String, String), Vec<ReviewedRow>> = HashMap::new();
     for review in &selection.construction.breakpoint_reviews {
         if !new {
             return invalid("legacy selection cannot declare forbidden junctions");
@@ -142,11 +142,12 @@ pub(super) fn bound_fences(
                 {
                     return invalid("unknown witness contig");
                 }
-                let distinct_source = if !w.fasta_sha256.is_empty() && !j.source_fasta_sha256.is_empty() {
-                    w.fasta_sha256 != j.source_fasta_sha256
-                } else {
-                    w.dataset != j.dataset
-                };
+                let distinct_source =
+                    if !w.fasta_sha256.is_empty() && !j.source_fasta_sha256.is_empty() {
+                        w.fasta_sha256 != j.source_fasta_sha256
+                    } else {
+                        w.dataset != j.dataset
+                    };
                 let witness_id = if !w.fasta_sha256.is_empty() {
                     w.fasta_sha256.as_str()
                 } else {
@@ -209,10 +210,7 @@ pub(super) fn bound_fences(
         if rows.windows(2).any(|p| p[0].0[1] >= p[1].0[0]) {
             return invalid("invalid reviewed misjoin decision");
         }
-        let cross_ok = rows
-            .iter()
-            .filter(|row| !row.1)
-            .all(|row| row.2);
+        let cross_ok = rows.iter().filter(|row| !row.1).all(|row| row.2);
         let mut admitted = Vec::new();
         for (edge, same_target, j_admissible, claimed_admitted) in rows {
             let expected_admitted = j_admissible && (same_target || cross_ok);
@@ -234,6 +232,7 @@ pub(super) fn bound_fences(
 mod tests {
     use super::*;
 
+    #[allow(clippy::too_many_arguments)]
     fn eval_case(
         kind: Option<&str>,
         right_target: &str,
@@ -248,7 +247,11 @@ mod tests {
         let root = dir.path();
         std::fs::create_dir_all(root.join("data/reference")).unwrap();
         std::fs::create_dir_all(root.join("data/datasets")).unwrap();
-        std::fs::write(root.join("data/reference/ref.fa"), ">chr1\nACGT\n>chr2\nACGT\n").unwrap();
+        std::fs::write(
+            root.join("data/reference/ref.fa"),
+            ">chr1\nACGT\n>chr2\nACGT\n",
+        )
+        .unwrap();
         for ds in ["DS1", "DS2", "DS3"] {
             std::fs::write(root.join(format!("data/datasets/{ds}.fa")), ">c\nACGT\n").unwrap();
         }
@@ -367,17 +370,19 @@ mod tests {
             cuts.get(&("DS1".into(), "ptg12".into())),
             Some(&vec![[40_000, 42_000]])
         );
-        assert!(eval_case(
-            Some(INTERNAL_COLLAPSE_KIND),
-            "chr1",
-            1,
-            12,
-            12,
-            1,
-            10,
-            "protected",
-        )
-        .is_err());
+        assert!(
+            eval_case(
+                Some(INTERNAL_COLLAPSE_KIND),
+                "chr1",
+                1,
+                12,
+                12,
+                1,
+                10,
+                "protected",
+            )
+            .is_err()
+        );
 
         // 2. Heterozygous deletion (5 spans vs 10 controls) -> protected!
         let het_cuts = eval_case(
@@ -392,17 +397,19 @@ mod tests {
         )
         .unwrap();
         assert!(het_cuts.is_empty());
-        assert!(eval_case(
-            Some(INTERNAL_COLLAPSE_KIND),
-            "chr1",
-            5,
-            10,
-            10,
-            5,
-            5,
-            "certified_misjoin",
-        )
-        .is_err());
+        assert!(
+            eval_case(
+                Some(INTERNAL_COLLAPSE_KIND),
+                "chr1",
+                5,
+                10,
+                10,
+                5,
+                5,
+                "certified_misjoin",
+            )
+            .is_err()
+        );
 
         // 3. Weak controls with 1 span (lc=6, rc=12 -> min < 10) -> protected!
         let weak_cuts = eval_case(
@@ -417,17 +424,19 @@ mod tests {
         )
         .unwrap();
         assert!(weak_cuts.is_empty());
-        assert!(eval_case(
-            Some(INTERNAL_COLLAPSE_KIND),
-            "chr1",
-            1,
-            6,
-            12,
-            6,
-            6,
-            "certified_misjoin",
-        )
-        .is_err());
+        assert!(
+            eval_case(
+                Some(INTERNAL_COLLAPSE_KIND),
+                "chr1",
+                1,
+                6,
+                12,
+                6,
+                6,
+                "certified_misjoin",
+            )
+            .is_err()
+        );
 
         // 4. Cross-chromosome translocation with 1 span and 20 controls -> still protected!
         let trans_cuts = eval_case(None, "chr2", 1, 20, 20, 10, 10, "protected").unwrap();

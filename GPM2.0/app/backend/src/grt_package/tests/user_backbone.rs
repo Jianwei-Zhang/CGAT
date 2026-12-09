@@ -256,10 +256,8 @@ fn resealed_contradictions_are_not_valid_projects() -> Result<()> {
 fn hash_only_metadata_differences_do_not_block_full_or_light_delivery_validation() -> Result<()> {
     for mode in ["light", "full"] {
         let t = tempdir()?;
-        tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(fixture(
-            mode,
-        ))?))
-        .unpack(t.path())?;
+        tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(fixture(mode))?))
+            .unpack(t.path())?;
         let root = t.path().join("job");
 
         // Mutate every SHA-256 verification field in grt_app_manifest.json and grt_final_path.json,
@@ -295,11 +293,9 @@ fn hash_only_metadata_differences_do_not_block_full_or_light_delivery_validation
             fs::write(&index_path, serde_json::to_vec_pretty(&index)?)?;
         }
 
-        validate_grt_delivery_package_with_progress_and_cancel(
-            &root,
-            &mut |_, _| {},
-            &mut || false,
-        )
+        validate_grt_delivery_package_with_progress_and_cancel(&root, &mut |_, _| {}, &mut || {
+            false
+        })
         .with_context(|| format!("hash-only mutations should pass for {mode} delivery"))?;
     }
     Ok(())
