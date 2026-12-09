@@ -240,3 +240,48 @@ class DeliveryArchiveTests(unittest.TestCase):
                 embed_report_in_delivery_archives(server, paths)
             self.assertEqual([path.read_bytes() for path in paths], original)
             self.assertFalse(list(root.glob('.*.tmp')))
+
+    def test_pigz_defaults_to_level_1_and_honors_or_rejects_compress_level_env(self):
+        from delivery_archive import ARCHIVE_COMPRESS_LEVEL_ENV, archive_compress_level
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            staging = root / 'sample'
+            staging.mkdir()
+            (staging / 'payload.fa').write_bytes(b'>chr1\n' + b'ACGT' * 4096 + b'\n')
+            output = root / 'sample.tar.gz'
+            real_pigz = shutil.which('pigz')
+            self.assertIsNotNone(real_pigz)
+            seen_argv = []
+            real_popen = __import__('subprocess').Popen
+
+            def record_popen(cmd, *args, **kwargs):
+                seen_argv.append(list(cmd))
+                return real_popen(cmd, *args, **kwargs)
+
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop(ARCHIVE_COMPRESS_LEVEL_ENV, None)
+                self.assertEqual(archive_compress_level(), '1')
+                with patch('delivery_archive.subprocess.Popen', side_effect=record_popen):
+                    sha = create_archive(staging, output, 'tar.gz', 2)
+                self.assertEqual(sha, hashlib.sha256(output.read_bytes()).hexdigest())
+                self.assertEqual(seen_argv[-1][:4], [real_pigz, '-1', '-p', '2'])
+                validate_tar_archive(output, {'sample/payload.fa'})
+
+            for configured in ('3', '6', '9'):
+                with patch.dict(os.environ, {ARCHIVE_COMPRESS_LEVEL_ENV: configured}):
+                    self.assertEqual(archive_compress_level(), configured)
+                    with patch('delivery_archive.subprocess.Popen', side_effect=record_popen):
+                        sha = create_archive(staging, output, 'tar.gz', 2)
+                    self.assertEqual(sha, hashlib.sha256(output.read_bytes()).hexdigest())
+                    self.assertEqual(seen_argv[-1][:4], [real_pigz, f'-{configured}', '-p', '2'])
+                    validate_tar_archive(output, {'sample/payload.fa'})
+
+            previous_bytes = output.read_bytes()
+            for invalid in ('0', '10', '-1', 'fast', '1.5', '   '):
+                with self.subTest(invalid=invalid), patch.dict(os.environ, {ARCHIVE_COMPRESS_LEVEL_ENV: invalid}):
+                    with self.assertRaisesRegex(ValueError, ARCHIVE_COMPRESS_LEVEL_ENV):
+                        archive_compress_level()
+                    with self.assertRaisesRegex(ValueError, ARCHIVE_COMPRESS_LEVEL_ENV):
+                        create_archive(staging, output, 'tar.gz', 2)
+                    self.assertEqual(output.read_bytes(), previous_bytes)

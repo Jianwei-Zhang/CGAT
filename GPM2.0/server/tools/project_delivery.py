@@ -22,6 +22,10 @@ from refinement_policy import (
 from refinement_reports import safe_file
 from refinement_tools import fingerprint
 from run_orchestration import sha256_file
+try:
+    from runtime_verification import strict_verify, verify_sealed_file
+except ModuleNotFoundError:
+    from .runtime_verification import strict_verify, verify_sealed_file
 
 SCHEMA = "cgat.project-delivery"
 VERSION_DIR = "project_versions"
@@ -121,7 +125,36 @@ def _copy_archive_objects(archive, staging, output, withheld, candidates, expect
     return locators
 
 
-def project_payload(staging, mode, baseline, patch=None, *, patch_sha=None, reference_sources=None):
+def _match_staged_candidate(archive, staging, name, sha, checked_names, known_hashes, use_known):
+    if name == APP or not (staging / name).is_file():
+        return False
+    target = safe_file(staging, name)
+    try:
+        expected_size = archive.getinfo("objects/" + sha).file_size
+    except KeyError:
+        expected_size = None
+    if expected_size is not None and target.stat().st_size != expected_size:
+        return False
+    if name not in checked_names:
+        known = known_hashes.get(name) if (use_known and known_hashes) else None
+        if isinstance(known, str) and re.fullmatch("[0-9a-f]{64}", known):
+            checked_names[name] = known
+        else:
+            checked_names[name] = sha256_file(target)
+    return checked_names[name] == sha
+
+
+def project_payload(
+    staging,
+    mode,
+    baseline,
+    patch=None,
+    *,
+    patch_sha=None,
+    reference_sources=None,
+    known_hashes=None,
+    patch_stamp=None,
+):
     """Extend an isolated LGZ staging tree (NOT a live workspace or its source files)."""
     if mode not in ("full", "light"):
         raise PublicationError("invalid project package kind")
@@ -137,10 +170,28 @@ def project_payload(staging, mode, baseline, patch=None, *, patch_sha=None, refe
     output = staging / VERSION_DIR
     output.mkdir(exist_ok=False)
     origin_desc, backbone_fields = _staging_origin(staging, app, final_origin)
-    app_base_sha = sha256_file(app_base)
+    use_known = not strict_verify()
+    known_app_base = known_hashes.get(FINAL_PATH) if (use_known and known_hashes) else None
+    if isinstance(known_app_base, str) and re.fullmatch("[0-9a-f]{64}", known_app_base):
+        app_base_sha = known_app_base
+    else:
+        app_base_sha = sha256_file(app_base)
 
     if patch is not None:
-        if patch.is_symlink() or sha256_file(patch) != _checked_hash(patch_sha):
+        expected_patch_sha = _checked_hash(patch_sha)
+        if patch.is_symlink():
+            raise PublicationError("project delivery requires the committed automatic patch")
+        if use_known and patch_stamp is not None:
+            if not verify_sealed_file(
+                patch,
+                expected_patch_sha,
+                stamp=patch_stamp,
+                allow_symlink=False,
+                check_header=True,
+                hasher=sha256_file,
+            ):
+                raise PublicationError("project delivery requires the committed automatic patch")
+        elif sha256_file(patch) != expected_patch_sha:
             raise PublicationError("project delivery requires the committed automatic patch")
         with zipfile.ZipFile(patch) as archive:
             index = json.loads(archive.read(PATCH_INDEX).decode("utf-8"))
@@ -160,11 +211,10 @@ def project_payload(staging, mode, baseline, patch=None, *, patch_sha=None, refe
                 for variant in variants.values():
                     light = json.loads(archive.read("objects/" + _checked_hash(variant["light_manifest"])))
                     for name, sha in light["files"].items():
-                        if sha not in candidates and name != APP and (staging / name).is_file():
-                            if name not in checked_names:
-                                checked_names[name] = sha256_file(safe_file(staging, name))
-                            if checked_names[name] == sha:
-                                candidates[sha] = name
+                        if sha not in candidates and _match_staged_candidate(
+                            archive, staging, name, sha, checked_names, known_hashes, use_known
+                        ):
+                            candidates[sha] = name
                 locators = _copy_archive_objects(archive, staging, output, withheld, candidates, None)
                 manifest = {
                     "schema": SCHEMA,
@@ -199,11 +249,10 @@ def project_payload(staging, mode, baseline, patch=None, *, patch_sha=None, refe
                     for name, sha in light["files"].items():
                         _checked_hash(sha)
                         required_meta.add(sha)
-                        if sha not in candidates and name != APP and (staging / name).is_file():
-                            if name not in checked_names:
-                                checked_names[name] = sha256_file(safe_file(staging, name))
-                            if checked_names[name] == sha:
-                                candidates[sha] = name
+                        if sha not in candidates and _match_staged_candidate(
+                            archive, staging, name, sha, checked_names, known_hashes, use_known
+                        ):
+                            candidates[sha] = name
                     for seq_sha in variant["accepted_sequence_objects"]:
                         all_sequences.add(_checked_hash(seq_sha))
                 for tver in (descriptor.get("tel_versions") or {}).values():
