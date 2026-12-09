@@ -356,9 +356,17 @@ class Step3Minimap2ScreenEndToEndTests(unittest.TestCase):
                     validate_contract(root, publication=True)
                     facade_validate(root, publication=True, runtime=True)
 
-            # Exact resume hits stage cache without recomputing.
+            # Exact resume hits stage cache without recomputing under unset, auto, and forced minimap2 (even with high min_bp).
             resumed = self._run_tool(root, "lgz_step3.py")
             self.assertIn("LGZ step3 cache hit:", resumed.stdout)
+            resumed_auto = self._run_tool(root, "lgz_step3.py", env={"GPM_LGZ_SCREEN_ALIGNER": "auto"})
+            self.assertIn("LGZ step3 cache hit:", resumed_auto.stdout)
+            resumed_forced = self._run_tool(
+                root,
+                "lgz_step3.py",
+                env={"GPM_LGZ_SCREEN_ALIGNER": "minimap2", "GPM_LGZ_MM2_SCREEN_MIN_BP": "999999999"},
+            )
+            self.assertIn("LGZ step3 cache hit:", resumed_forced.stdout)
 
     def test_nucmer_env_fallback_recovers_identically_and_preserves_legacy_contract(self):
         with tempfile.TemporaryDirectory() as directory:
