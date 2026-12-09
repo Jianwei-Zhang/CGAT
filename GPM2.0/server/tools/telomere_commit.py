@@ -1,19 +1,71 @@
 """One journal for details, catalog links, report, bundle and completion. Pointer last."""
 
 import re
-from refinement_commit import layout_and_lock, inventory, sync_tree, read_json
+from refinement_commit import layout_and_lock, inventory, matches as dir_matches, sync_tree, read_json
 from run_orchestration import sha256_file
+from runtime_verification import file_stat_stamp, output_header, strict_verify, verify_sealed_file
 from workspace_migration import durable_json, rename_synced, ensure_directory, sync_directories
 
 HOME = ".runtime/telomere"
+_HEX64_RE = re.compile(r"^[a-f0-9]{64}$")
 
 
-def identity(path):
+def _capture_stamps(path):
+    if path.is_symlink():
+        return None
+    if path.is_dir():
+        return {
+            p.relative_to(path).as_posix(): file_stat_stamp(p)
+            for p in sorted(path.rglob("*"))
+            if p.is_file() and not p.is_symlink()
+        }
+    if path.is_file():
+        return file_stat_stamp(path)
+    return None
+
+
+def _entry_matches(path, expected, *, stamps=None, fast=False):
+    if not fast or strict_verify():
+        return identity(path) == expected
+    if expected is None:
+        return not path.exists() and not path.is_symlink()
+    if path.is_symlink():
+        raise ValueError("linked publication entry: " + str(path))
+    if isinstance(expected, dict):
+        return dir_matches(path, expected, fast=True, stamps=stamps if isinstance(stamps, dict) else None)
+    if isinstance(expected, str):
+        return path.is_file() and verify_sealed_file(
+            path,
+            expected,
+            stamp=stamps if isinstance(stamps, list) else None,
+            strict=False,
+            check_header=True,
+            allow_symlink=False,
+            hasher=sha256_file,
+        )
+    return False
+
+
+def identity(path, *, precomputed=None):
     if path.is_symlink():
         raise ValueError("linked publication entry: " + str(path))
     if path.is_dir():
+        if isinstance(precomputed, dict) and precomputed and not strict_verify():
+            validated = {}
+            for rel, sha in precomputed.items():
+                if not isinstance(rel, str) or not isinstance(sha, str) or not _HEX64_RE.fullmatch(sha):
+                    continue
+                target = path / rel
+                if not target.is_symlink() and target.is_file() and target.stat().st_size > 0:
+                    output_header(target)
+                    validated[rel] = sha
+            return inventory(path, precomputed=validated)
         return inventory(path)
     if path.is_file():
+        if isinstance(precomputed, str) and _HEX64_RE.fullmatch(precomputed) and not strict_verify():
+            if path.stat().st_size > 0:
+                output_header(path)
+                return precomputed
         return sha256_file(path)
     if path.exists():
         raise ValueError("nonregular publication entry")
@@ -71,17 +123,21 @@ class Transaction:
         self.home = layout.path(f"{HOME}/transactions/{batch}")
         self.home.mkdir(parents=True, exist_ok=False)
         self.entries = []
+        self._stage_stamps = []
 
-    def add(self, relative, staging, expected=None):
+    def add(self, relative, staging, expected=None, *, known_hashes=None):
         target = self.layout.path(relative)
         ensure_directory(target.parent)
-        if identity(target) != expected or any(e["path"] == relative for e in self.entries):
+        fast = not strict_verify()
+        if not _entry_matches(target, expected, fast=fast) or any(e["path"] == relative for e in self.entries):
             raise ValueError("unowned or duplicate publication target: " + relative)
-        nxt = identity(staging)
+        nxt = identity(staging, precomputed=known_hashes)
         if nxt is None:
             raise ValueError("missing staged publication")
+        stamps = _capture_stamps(staging)
         rename_synced(staging, self.home / f"new-{len(self.entries)}")
         self.entries.append(dict(path=relative, previous=expected, next=nxt))
+        self._stage_stamps.append(stamps)
 
     def commit(self, check=lambda: None):
         layout_and_lock(self.layout.root, self.lock)
@@ -92,18 +148,30 @@ class Transaction:
         pointer = dict(transaction=self.batch, sha256=sha256_file(journal))
         pending = self.layout.path(HOME + "/publishing.json")
         durable_json(pending, pointer)
+        fast = not strict_verify()
         try:
             for i, e in enumerate(self.entries):
                 target = self.layout.path(e["path"])
                 stage = self.home / f"new-{i}"
-                if identity(target) != e["previous"] or identity(stage) != e["next"]:
+                stamps = self._stage_stamps[i] if i < len(self._stage_stamps) else None
+                if not _entry_matches(target, e["previous"], fast=fast) or not _entry_matches(
+                    stage, e["next"], stamps=stamps, fast=fast
+                ):
                     raise ValueError("staged or previous publication changed")
                 if target.exists():
                     rename_synced(target, self.home / f"old-{i}")
                 rename_synced(stage, target)
             layout_and_lock(self.layout.root, self.lock)
             check()
-            if any(identity(self.layout.path(e["path"])) != e["next"] for e in self.entries):
+            if any(
+                not _entry_matches(
+                    self.layout.path(e["path"]),
+                    e["next"],
+                    stamps=(self._stage_stamps[i] if i < len(self._stage_stamps) else None),
+                    fast=fast,
+                )
+                for i, e in enumerate(self.entries)
+            ):
                 raise ValueError("publication changed during commit")
             durable_json(self.home / "committed.json", pointer)
         except BaseException:

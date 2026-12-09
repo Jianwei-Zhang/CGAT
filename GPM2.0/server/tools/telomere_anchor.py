@@ -23,6 +23,10 @@ from refinement_policy import (
     canonical_utf8_json,
 )
 from run_orchestration import sha256_file
+try:
+    from runtime_verification import FAST_STAT_MIN_BYTES, strict_verify
+except ModuleNotFoundError:
+    from .runtime_verification import FAST_STAT_MIN_BYTES, strict_verify
 from telomere_admission import molecule_count, score
 from telomere_path import Genome
 
@@ -290,20 +294,26 @@ def certify_parent_anchors(
     if list(by_chr.keys()) != list(parent_genome.records.keys()):
         raise ValueError("parent final_path.json chromosome inventory differs from parent FASTA")
 
+    total_genome_bp = sum(n for _, n, _ in parent_genome.records.values())
+    fast_sha_reuse = (not strict_verify()) and (total_genome_bp >= FAST_STAT_MIN_BYTES)
+
     cert_chroms: list[dict[str, Any]] = []
     for chrom, (_, n, _) in parent_genome.records.items():
         c = by_chr[chrom]
         declared_len = c.get("length") if "length" in c else c.get("q4_length")
         if declared_len != n:
             raise ValueError(f"parent final_path.json length {declared_len} != FASTA length {n} for {chrom}")
-        # Stream chromosome uppercase DNA SHA-256 in bounded 1 MiB chunks.
-        h = hashlib.sha256()
-        for off in range(0, n, 1 << 20):
-            h.update(parent_genome.seq(chrom, off, min(n, off + (1 << 20))).upper())
-        chr_sha = h.hexdigest()
         declared_sha = c.get("sha256") if "sha256" in c else c.get("q4_sha256")
-        if declared_sha is not None and declared_sha != chr_sha:
-            raise ValueError(f"parent final_path.json sha256 disagrees with parent FASTA for {chrom}")
+        if fast_sha_reuse and isinstance(declared_sha, str) and bool(SHA256_RE.fullmatch(declared_sha)):
+            chr_sha = declared_sha
+        else:
+            # Stream chromosome uppercase DNA SHA-256 in bounded 1 MiB chunks.
+            h = hashlib.sha256()
+            for off in range(0, n, 1 << 20):
+                h.update(parent_genome.seq(chrom, off, min(n, off + (1 << 20))).upper())
+            chr_sha = h.hexdigest()
+            if declared_sha is not None and declared_sha != chr_sha:
+                raise ValueError(f"parent final_path.json sha256 disagrees with parent FASTA for {chrom}")
         segments = c["segments"]
         cert_chroms.append(
             {

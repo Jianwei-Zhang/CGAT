@@ -1,5 +1,6 @@
 """Disk-backed, case-preserving FASTA views and deterministic terminal splices."""
 
+import hashlib
 import mmap
 import re
 import shutil
@@ -84,3 +85,33 @@ def write_assembly(parent, additions, output):
                 out.write(parent.seq(name, start, min(n, start + 65536)) + b"\n")
             if right:
                 out.write(right + b"\n")
+
+
+def write_assembly_and_sha256(parent, additions, output):
+    """Write assembly FASTA and compute exact SHA-256 hex digest in one streaming pass."""
+    h = hashlib.sha256()
+    if not additions:
+        with parent.path.open("rb") as src, open(output, "xb") as out:
+            while chunk := src.read(BLOCK):
+                h.update(chunk)
+                out.write(chunk)
+        return h.hexdigest()
+    with open(output, "xb") as out:
+        for name, (_, n, header) in parent.records.items():
+            line = header + b"\n"
+            h.update(line)
+            out.write(line)
+            left, right = (additions.get(name + "." + side, b"") for side in "LR")
+            if left:
+                part = left + b"\n"
+                h.update(part)
+                out.write(part)
+            for start in range(0, n, 65536):
+                part = parent.seq(name, start, min(n, start + 65536)) + b"\n"
+                h.update(part)
+                out.write(part)
+            if right:
+                part = right + b"\n"
+                h.update(part)
+                out.write(part)
+    return h.hexdigest()

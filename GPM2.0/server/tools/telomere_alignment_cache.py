@@ -822,6 +822,220 @@ class _HashingReader:
         return self._hasher.hexdigest()
 
 
+def _resolve_pigz(env: dict[str, str] | None = None) -> str | None:
+    if env is not None and env.get("PATH") is not None:
+        return shutil.which("pigz", path=env["PATH"])
+    return shutil.which("pigz")
+
+
+def _close_pigz_resources(proc: subprocess.Popen[bytes]) -> None:
+    for pipe in (proc.stdout, proc.stdin, proc.stderr):
+        if pipe is not None and not pipe.closed:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+
+class _PigzDecompressStream:
+    """Zero-spool streaming gzip reader backed by parallel `pigz -dc`."""
+
+    def __init__(self, proc: subprocess.Popen[bytes]) -> None:
+        assert proc.stdout is not None
+        self._proc = proc
+        self._stdout = proc.stdout
+        self._stderr = proc.stderr
+        self._eof = False
+        self._checked_exit = False
+        self._closed = False
+        self._finalizer = weakref.finalize(self, _close_pigz_resources, proc)
+
+    def _check_exit(self) -> None:
+        if self._checked_exit:
+            return
+        self._checked_exit = True
+        err_bytes = b""
+        try:
+            if self._stderr is not None and not self._stderr.closed:
+                err_bytes = self._stderr.read(4096)
+        except OSError:
+            pass
+        for pipe in (self._stdout, self._stderr):
+            if pipe is not None and not pipe.closed:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        rc = self._proc.wait()
+        self._finalizer.detach()
+        if rc != 0:
+            detail = err_bytes.decode("utf-8", errors="replace").strip()
+            suffix = f": {detail}" if detail else ""
+            raise AlignmentCacheError(f"cached SAM pigz decompression failed with exit code {rc}{suffix}")
+
+    def read(self, size: int = -1) -> bytes:
+        if self._closed or self._eof:
+            return b""
+        data = self._stdout.read(size)
+        if size is None or size < 0 or (size > 0 and not data):
+            self._eof = True
+            self._check_exit()
+        return data
+
+    def readline(self, size: int = -1) -> bytes:
+        if self._closed or self._eof:
+            return b""
+        line = self._stdout.readline(size)
+        if size != 0 and not line:
+            self._eof = True
+            self._check_exit()
+        return line
+
+    def fileno(self) -> int:
+        return self._stdout.fileno()
+
+    def readable(self) -> bool:
+        return True
+
+    def __iter__(self) -> Iterator[bytes]:
+        while True:
+            chunk = self.read(_CHUNK_SIZE)
+            if not chunk:
+                break
+            yield chunk
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._eof and not self._checked_exit:
+            self._check_exit()
+        else:
+            self._finalizer()
+
+    def __enter__(self) -> "_PigzDecompressStream":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
+def _close_owned_gzip_resources(gz: gzip.GzipFile, raw: BinaryIO) -> None:
+    try:
+        gz.close()
+    except OSError:
+        pass
+    try:
+        raw.close()
+    except OSError:
+        pass
+
+
+class _OwnedGzipStream:
+    """Zero-spool Python gzip fallback stream that closes its underlying nofollow fd."""
+
+    def __init__(self, raw: BinaryIO) -> None:
+        self._raw = raw
+        self._gz = gzip.GzipFile(mode="rb", fileobj=raw)
+        self._closed = False
+        self._finalizer = weakref.finalize(self, _close_owned_gzip_resources, self._gz, raw)
+
+    def read(self, size: int = -1) -> bytes:
+        if self._closed:
+            return b""
+        try:
+            return self._gz.read(size)
+        except (OSError, EOFError, gzip.BadGzipFile) as exc:
+            raise AlignmentCacheError(f"cached SAM gzip decompression failed: {exc}") from exc
+
+    def readline(self, size: int = -1) -> bytes:
+        if self._closed:
+            return b""
+        try:
+            return self._gz.readline(size)
+        except (OSError, EOFError, gzip.BadGzipFile) as exc:
+            raise AlignmentCacheError(f"cached SAM gzip decompression failed: {exc}") from exc
+
+    def readable(self) -> bool:
+        return True
+
+    def __iter__(self) -> Iterator[bytes]:
+        while True:
+            chunk = self.read(_CHUNK_SIZE)
+            if not chunk:
+                break
+            yield chunk
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._finalizer()
+
+    def __enter__(self) -> "_OwnedGzipStream":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
+def _open_fast_sam_stream(
+    sam_path: Path,
+    *,
+    compressed: bool,
+    expected_stored_bytes: int = 0,
+    threads: int = 4,
+):
+    """Open a validated zero-spool SAM stream using parallel `pigz -dc` or direct fd."""
+    fd = _open_regular_nofollow(sam_path, "cached SAM artifact")
+    try:
+        st = os.fstat(fd)
+        if st.st_size <= 0:
+            raise AlignmentCacheError(f"cached SAM artifact is empty: {sam_path}")
+        if expected_stored_bytes > 0 and st.st_size != expected_stored_bytes:
+            raise AlignmentCacheError("cached SAM stored byte length mismatch")
+        head = os.pread(fd, 4, 0)
+        if compressed:
+            if not head.startswith(b"\x1f\x8b"):
+                raise AlignmentCacheError("cached SAM gzip header magic mismatch")
+            pigz_bin = _resolve_pigz()
+            if pigz_bin:
+                pigz_threads = max(1, min(int(threads), 4))
+                proc = subprocess.Popen(
+                    [pigz_bin, "-dc", "-p", str(pigz_threads)],
+                    executable=pigz_bin,
+                    stdin=fd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                os.close(fd)
+                fd = -1
+                return _PigzDecompressStream(proc)
+            raw = os.fdopen(fd, "rb", closefd=True)
+            fd = -1
+            return _OwnedGzipStream(raw)
+        if not (head[:3] in (b"@HD", b"@SQ") and (len(head) < 4 or head[3:4] == b"\t")):
+            raise AlignmentCacheError("invalid cached SAM header")
+        raw = os.fdopen(fd, "rb", closefd=True)
+        fd = -1
+        return raw
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def _close_stream_resources(snapshot: BinaryIO, reservation: _SpoolReservation | None) -> None:
     try:
         snapshot.close()
@@ -1046,11 +1260,17 @@ class CachedSamResult:
     cache_root: Path | None = None
     min_free_bytes: int | None = None
     max_cache_bytes: int | None = None
+    threads: int = 4
 
     def open_stream(self):
-        """Authenticate stored and logical SAM bytes upfront and return an immutable snapshot stream."""
+        """Authenticate stored and logical SAM bytes upfront in strict mode; zero-spool validated stream otherwise."""
         if not strict_verify():
-            return gzip.open(self.sam_path, "rb") if self.compressed else self.sam_path.open("rb")
+            return _open_fast_sam_stream(
+                self.sam_path,
+                compressed=self.compressed,
+                expected_stored_bytes=self.stored_bytes,
+                threads=self.threads,
+            )
         resolved_root = self.cache_root
         if resolved_root is None and self.sam_path.parent != self.sam_path:
             candidate = self.sam_path.parent.parent
@@ -1586,9 +1806,10 @@ class TelomereAlignmentCache:
 
         artifact = receipt["artifact"]
         sam_name = artifact["filename"]
+        stream_threads = max(1, min(int(expected_binding.get("threads", 4)), 4))
         if not strict_verify():
             path = entry_dir / sam_name
-            if not path.is_file() or path.stat().st_size != artifact["stored_bytes"]:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size != artifact["stored_bytes"]:
                 raise AlignmentCacheError("cached SAM missing or resized")
             with (gzip.open(path, "rb") if artifact["compressed"] else path.open("rb")) as src:
                 if src.read(3) not in (b"@HD", b"@SQ"):
@@ -1600,7 +1821,7 @@ class TelomereAlignmentCache:
             return CachedSamResult(expected_key, path, artifact["compressed"], artifact["uncompressed_sha256"],
                                    artifact["stored_sha256"], receipt_path, receipt_sha, reused,
                                    artifact["uncompressed_bytes"], artifact["stored_bytes"], self.cache_root,
-                                   self.min_free_bytes, self.max_cache_bytes)
+                                   self.min_free_bytes, self.max_cache_bytes, stream_threads)
         expected_entries = {"producer.json", sam_name, ".durable"}
         actual_entries = {p.name for p in entry_dir.iterdir()}
         if actual_entries != expected_entries:
@@ -1665,6 +1886,7 @@ class TelomereAlignmentCache:
             cache_root=self.cache_root,
             min_free_bytes=self.min_free_bytes,
             max_cache_bytes=self.max_cache_bytes,
+            threads=stream_threads,
         )
 
     def _stream_stderr_to_log(
@@ -1731,9 +1953,11 @@ class TelomereAlignmentCache:
         err_token = uuid.uuid4().hex
         mm_err_path = log_path.parent / f".tel-cache-mm-{err_token}.stderr"
         st_err_path = log_path.parent / f".tel-cache-st-{err_token}.stderr"
+        pigz_err_path = log_path.parent / f".tel-cache-pigz-{err_token}.stderr"
 
         p_mm: subprocess.Popen[bytes] | None = None
         p_st: subprocess.Popen[bytes] | None = None
+        p_pigz: subprocess.Popen[bytes] | None = None
         writer_thread: threading.Thread | None = None
         writer_error: list[BaseException] = []
         validator = _SamStreamValidator() if strict_verify() else _SamEdges()
@@ -1784,30 +2008,113 @@ class TelomereAlignmentCache:
                 with sam_stage.open("xb") as raw_out:
                     stored_writer = _HashingWriter(raw_out, max_bytes=max_entry_bytes)
                     if self.compress:
-                        gz_out = gzip.GzipFile(
-                            filename="",
-                            mode="wb",
-                            fileobj=stored_writer,  # type: ignore[arg-type]
-                            mtime=0,
-                            compresslevel=self.compresslevel,
-                        )
-                        try:
-                            while True:
-                                chunk = p_st.stdout.read(_CHUNK_SIZE)
-                                if not chunk:
-                                    break
-                                uncompressed_hasher.update(chunk)
-                                validator.feed(chunk)
-                                gz_out.write(chunk)
-                        finally:
+                        pigz_bin = _resolve_pigz(proc_env)
+                        if pigz_bin:
+                            pigz_threads = max(1, min(int(binding.get("threads", 1)), 4))
+                            pigz_reader_error: list[BaseException] = []
+                            rc_pigz = 0
+                            with pigz_err_path.open("wb") as pigz_err:
+                                p_pigz = subprocess.Popen(
+                                    [pigz_bin, f"-{self.compresslevel}", "-n", "-p", str(pigz_threads), "-c"],
+                                    executable=pigz_bin,
+                                    cwd=cwd,
+                                    stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE,
+                                    stderr=pigz_err,
+                                    env=proc_env,
+                                )
+                                assert p_pigz.stdin is not None and p_pigz.stdout is not None
+
+                                def _drain_pigz() -> None:
+                                    assert p_pigz is not None and p_pigz.stdout is not None
+                                    try:
+                                        while True:
+                                            comp_chunk = p_pigz.stdout.read(_CHUNK_SIZE)
+                                            if not comp_chunk:
+                                                break
+                                            stored_writer.write(comp_chunk)
+                                    except BaseException as exc:
+                                        pigz_reader_error.append(exc)
+                                        try:
+                                            p_pigz.stdout.close()
+                                        except OSError:
+                                            pass
+                                        try:
+                                            p_pigz.terminate()
+                                        except OSError:
+                                            pass
+
+                                pigz_reader = threading.Thread(target=_drain_pigz, daemon=True)
+                                pigz_reader.start()
+                                feed_exc: BaseException | None = None
+                                try:
+                                    while True:
+                                        chunk = p_st.stdout.read(_CHUNK_SIZE)
+                                        if not chunk:
+                                            break
+                                        uncompressed_hasher.update(chunk)
+                                        validator.feed(chunk)
+                                        try:
+                                            p_pigz.stdin.write(chunk)
+                                        except (BrokenPipeError, OSError):
+                                            break
+                                except BaseException as exc:
+                                    feed_exc = exc
+                                    raise
+                                finally:
+                                    try:
+                                        p_pigz.stdin.close()
+                                    except (BrokenPipeError, OSError):
+                                        pass
+                                    if feed_exc is not None and p_pigz.poll() is None:
+                                        try:
+                                            p_pigz.terminate()
+                                        except OSError:
+                                            pass
+                                    pigz_reader.join()
+                                    try:
+                                        p_pigz.stdout.close()
+                                    except OSError:
+                                        pass
+                                    rc_pigz = p_pigz.wait()
+                            if pigz_reader_error:
+                                raise pigz_reader_error[0]
+                            if rc_pigz != 0:
+                                detail = ""
+                                try:
+                                    if pigz_err_path.is_file():
+                                        detail = pigz_err_path.read_text(encoding="utf-8", errors="replace").strip()
+                                except OSError:
+                                    pass
+                                suffix = f": {detail}" if detail else ""
+                                raise RuntimeError(
+                                    f"telomere alignment cache producer pigz failed with exit code {rc_pigz}{suffix}"
+                                )
+                        else:
+                            gz_out = gzip.GzipFile(
+                                filename="",
+                                mode="wb",
+                                fileobj=stored_writer,  # type: ignore[arg-type]
+                                mtime=0,
+                                compresslevel=self.compresslevel,
+                            )
                             try:
-                                gz_out.close()
-                            except CacheQuotaError:
-                                raise
-                            except OSError as exc:
-                                if _is_space_error(exc):
-                                    raise CacheQuotaError(f"ran out of disk space closing gzip stream: {exc}") from exc
-                                raise
+                                while True:
+                                    chunk = p_st.stdout.read(_CHUNK_SIZE)
+                                    if not chunk:
+                                        break
+                                    uncompressed_hasher.update(chunk)
+                                    validator.feed(chunk)
+                                    gz_out.write(chunk)
+                            finally:
+                                try:
+                                    gz_out.close()
+                                except CacheQuotaError:
+                                    raise
+                                except OSError as exc:
+                                    if _is_space_error(exc):
+                                        raise CacheQuotaError(f"ran out of disk space closing gzip stream: {exc}") from exc
+                                    raise
                     else:
                         while True:
                             chunk = p_st.stdout.read(_CHUNK_SIZE)
@@ -1840,7 +2147,7 @@ class TelomereAlignmentCache:
             raise
         finally:
             active_exc = sys.exc_info()[1]
-            for proc in (p_st, p_mm):
+            for proc in (p_pigz, p_st, p_mm):
                 if proc is not None:
                     for pipe in (proc.stdout, proc.stdin, proc.stderr):
                         if pipe is not None and not pipe.closed:
@@ -1858,6 +2165,7 @@ class TelomereAlignmentCache:
                                 proc.wait(timeout=5)
                             except (OSError, subprocess.SubprocessError):
                                 pass
+            pigz_err_path.unlink(missing_ok=True)
             try:
                 self._stream_stderr_to_log(
                     log_path=log_path,
