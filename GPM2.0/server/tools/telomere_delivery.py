@@ -178,6 +178,8 @@ def verify(path):
                             raise ValueError("addition mismatch")
                 elif desc["additions"]:
                     raise ValueError("missing patches")
+                elif asm_sha != parent_sha:
+                    raise ValueError("delivered FASTA cannot be reconstructed")
             return m
         with Genome(tmp / parent_sha, tmp) as genome:
             for key, v in m["variants"].items():

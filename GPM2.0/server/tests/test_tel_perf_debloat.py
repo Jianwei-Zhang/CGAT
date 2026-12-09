@@ -17,6 +17,12 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
+TESTS_DIR = Path(__file__).resolve().parent
+TOOLS_DIR = TESTS_DIR.parent / "tools"
+for _path in (str(TOOLS_DIR), str(TESTS_DIR)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+
 import runtime_verification as rv
 from run_orchestration import sha256_file
 import telomere_alignment_cache as tac
@@ -254,6 +260,52 @@ class TestT1AlignmentCachePerf(Case):
             with self.assertRaises(AlignmentCacheError):
                 with res_gz.open_stream() as s_strict:
                     s_strict.read(1)
+
+    def test_t1_pigz_dc_v_trailing_garbage_parity(self):
+        pigz_bin = shutil.which("pigz")
+        self.assertIsNotNone(pigz_bin, "pigz must be available in test environment")
+        sam = self._sample_sam(40)
+        gz_payload = gzip.compress(sam, compresslevel=1, mtime=0)
+
+        # 1. Clean .sam.gz passes with zero extra I/O and invokes pigz -dc -v.
+        clean_path = self.dir / "clean.sam.gz"
+        clean_path.write_bytes(gz_payload)
+        seen_cmds: list[list[str]] = []
+        orig_popen = tac.subprocess.Popen
+
+        def spy_popen(cmd, *args, **kwargs):
+            seen_cmds.append(list(cmd))
+            return orig_popen(cmd, *args, **kwargs)
+
+        with patch("telomere_alignment_cache.subprocess.Popen", side_effect=spy_popen):
+            with tac._open_fast_sam_stream(clean_path, compressed=True, threads=2) as stream:
+                self.assertIsInstance(stream, _PigzDecompressStream)
+                self.assertEqual(stream.read(), sam)
+        self.assertEqual(len(seen_cmds), 1)
+        self.assertEqual(seen_cmds[0][1:], ["-dc", "-v", "-p", "2"])
+
+        # 2. Zero-padded .sam.gz (legal trailing NUL bytes only) is accepted.
+        zero_pad_path = self.dir / "zero_padded.sam.gz"
+        zero_pad_path.write_bytes(gz_payload + b"\x00" * 16)
+        with tac._open_fast_sam_stream(zero_pad_path, compressed=True, threads=2) as stream:
+            self.assertIsInstance(stream, _PigzDecompressStream)
+            self.assertEqual(stream.read(), sam)
+
+        # 3. Arbitrary non-zero trailing garbage is rejected with AlignmentCacheError.
+        corrupt_path = self.dir / "trailing_corrupt.sam.gz"
+        corrupt_path.write_bytes(gz_payload + b"CORRUPT")
+        with self.assertRaises(AlignmentCacheError):
+            with tac._open_fast_sam_stream(corrupt_path, compressed=True, threads=2) as stream:
+                self.assertIsInstance(stream, _PigzDecompressStream)
+                _ = stream.read()
+
+        # 4. Zero-ended trailing garbage (...CORRUPT\x00\x00\x00\x00) is also rejected!
+        zero_ended_corrupt_path = self.dir / "trailing_corrupt_zero_end.sam.gz"
+        zero_ended_corrupt_path.write_bytes(gz_payload + b"CORRUPT\x00\x00\x00\x00")
+        with self.assertRaises(AlignmentCacheError):
+            with tac._open_fast_sam_stream(zero_ended_corrupt_path, compressed=True, threads=2) as stream:
+                self.assertIsInstance(stream, _PigzDecompressStream)
+                _ = stream.read()
 
 
 class TestT2BatchHardlinkAndStreamHash(Case):
@@ -589,6 +641,14 @@ class TestT4DeliveryScratchAndFastVerify(Case):
                     data = encode_delivery(m)
                 zout.writestr(item.filename, data)
         self.assertGreaterEqual(tampered_zip.stat().st_size, rv.FAST_STAT_MIN_BYTES)
+        # Fast mode (>=1 MiB, non-strict) also catches 0-edit assembly_sha256 != parent_sha at zero extra I/O!
+        with patch.dict(os.environ, {"CGAT_STRICT_VERIFY": "0"}):
+            with (
+                patch("telomere_delivery.Genome", side_effect=AssertionError("must not rebuild in fast mode")),
+                patch("telomere_delivery.write_assembly", side_effect=AssertionError("must not rebuild in fast mode")),
+            ):
+                with self.assertRaisesRegex(ValueError, "delivered FASTA cannot be reconstructed"):
+                    verify_delivery(tampered_zip)
         with patch.dict(os.environ, {"CGAT_STRICT_VERIFY": "1"}):
             with self.assertRaisesRegex(ValueError, "cannot be reconstructed"):
                 verify_delivery(tampered_zip)

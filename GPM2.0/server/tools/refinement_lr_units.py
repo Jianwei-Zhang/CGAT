@@ -66,16 +66,75 @@ def gate(request,iteration,body):
 
 
 def _sort_parallelism() -> int:
-    raw = os.environ.get("GPM_TASK_THREADS")
-    threads = None
-    if raw:
-        try:
-            threads = int(raw)
-        except ValueError:
-            threads = None
-    if threads is None or threads < 1:
-        threads = os.cpu_count() or 1
+    candidates: list[int] = []
+    for key in ("OMP_NUM_THREADS", "GPM_TASK_THREADS"):
+        raw = os.environ.get(key)
+        if raw:
+            try:
+                value = int(raw)
+            except ValueError:
+                continue
+            if value >= 1:
+                candidates.append(value)
+    if candidates:
+        threads = min(candidates)
+    else:
+        threads = None
+        if hasattr(os, "sched_getaffinity"):
+            try:
+                threads = len(os.sched_getaffinity(0))
+            except OSError:
+                threads = None
+        if threads is None or threads < 1:
+            threads = os.cpu_count() or 1
     return max(1, min(4, threads))
+
+
+def _execution_memory_limit_bytes(threads: int) -> int | None:
+    """Query finite cgroup/scheduler memory limit defensively without breaking standalone imports."""
+    try:
+        import run_resources as _run_resources
+    except ModuleNotFoundError:
+        try:
+            from . import run_resources as _run_resources
+        except (ImportError, ModuleNotFoundError):
+            _run_resources = None
+    except Exception:
+        _run_resources = None
+    fn = getattr(_run_resources, "execution_memory_limit", None) if _run_resources is not None else None
+    if fn is None:
+        try:
+            from lgz_core.q0_regional_execution import execution_memory_limit as fn
+        except ModuleNotFoundError:
+            try:
+                from .lgz_core.q0_regional_execution import execution_memory_limit as fn
+            except (ImportError, ModuleNotFoundError):
+                fn = None
+        except Exception:
+            fn = None
+    if fn is None:
+        return None
+    try:
+        limit = fn(threads)
+    except TypeError:
+        try:
+            limit = fn()
+        except Exception:
+            return None
+    except Exception:
+        return None
+    if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0:
+        return limit
+    return None
+
+
+def _sort_buffer_arg(threads: int | None = None) -> str:
+    parallel = _sort_parallelism() if threads is None else max(1, int(threads))
+    limit_bytes = _execution_memory_limit_bytes(parallel)
+    if limit_bytes is not None and limit_bytes > 0:
+        buf_mib = min(512, max(128, (limit_bytes // (1024 * 1024)) // 8))
+        return f"{buf_mib}M"
+    return "512M"
 
 
 def best_match(script, source, target=256 << 20, *, stdout=None):
@@ -89,7 +148,8 @@ def best_match(script, source, target=256 << 20, *, stdout=None):
     with tempfile.TemporaryDirectory(prefix='.lr-best-', dir=source.parent) as tmp:
         ordered, batch = Path(tmp)/'ordered', Path(tmp)/'batch'
         parallel = _sort_parallelism()
-        subprocess.run(['sort', '-s', '-t:', '-k1,1', '-S', '512M', f'--parallel={parallel}',
+        sort_buf = _sort_buffer_arg(parallel)
+        subprocess.run(['sort', '-s', '-t:', '-k1,1', '-S', sort_buf, f'--parallel={parallel}',
                         '-T', tmp, '-o', ordered, '--', source], env={**os.environ, 'LC_ALL':'C'}, check=True)
         with ordered.open('rb') as rows, batch.open('w+b') as part:
             previous = None

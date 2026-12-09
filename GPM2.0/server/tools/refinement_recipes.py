@@ -243,7 +243,7 @@ def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir:
         native_safe_path(path)
     environment = dict(os.environ)
     environment.update(LC_ALL="C", LANG="C", PATH=str(prefix / "bin") + os.pathsep + environment.get("PATH", ""),
-                       PYTHONDONTWRITEBYTECODE="1", OMP_NUM_THREADS=str(threads),
+                       PYTHONDONTWRITEBYTECODE="1", OMP_NUM_THREADS=str(threads), GPM_TASK_THREADS=str(threads),
                        OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1", NUMEXPR_NUM_THREADS="1")
     for key in ("PYTHONPATH", "PYTHONHOME"):
         environment.pop(key, None)

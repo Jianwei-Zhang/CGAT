@@ -450,7 +450,15 @@ class SelfAlignmentBatchesSpeedupTests(unittest.TestCase):
             root = Path(tmp)
             for rel in ("metadata", "runs/chr_Chr1/ds1_vs_self", "runs/chr_Chr1/datasets", ".prepare_lib/tools"):
                 (root / rel).mkdir(parents=True, exist_ok=True)
-            shutil.copy2(TOOLS_DIR / "self_alignment_batches.py", root / ".prepare_lib/tools/self_alignment_batches.py")
+            for mod in (
+                "self_alignment_batches.py",
+                "runtime_verification.py",
+                "project_minimap.py",
+                "minimap2_diagnostics.py",
+                "run_orchestration.py",
+                "workspace_layout.py",
+            ):
+                shutil.copy2(TOOLS_DIR / mod, root / ".prepare_lib/tools" / mod)
 
             (root / "metadata/prepare_options.tsv").write_text(
                 "key\tvalue\nalignment_engine\tminimap2\nthreads\t2\nminimap_preset\tasm5\n"
