@@ -27,6 +27,7 @@ import re
 import shlex
 import shutil
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from alignment_tasks import MANIFEST, Q0_MANIFEST, query_profile, query_threads, write_manifest
@@ -34,6 +35,7 @@ from alignment_tasks import MANIFEST, Q0_MANIFEST, query_profile, query_threads,
 
 THREAD_ARGUMENT = object()
 SELF_BATCH_BASES = 20_000_000
+_FILE_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
 
 
 def quote_command_arg(value):
@@ -180,8 +182,89 @@ def write_single_record_fasta(path, name, sequence):
         handle.write(f">{name}\n{sequence}\n")
 
 
-def write_self_pair_inputs(run_dir, source_fasta):
-    records = read_fasta_records(source_fasta)
+def _materialize_identical_fasta(src: Path, dst: Path, *, allow_hardlink: bool = True) -> None:
+    if os.path.abspath(src) == os.path.abspath(dst):
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        dst.unlink()
+    except FileNotFoundError:
+        pass
+    if allow_hardlink:
+        try:
+            os.link(src, dst)
+            return
+        except OSError:
+            pass
+    shutil.copyfile(src, dst)
+
+
+def _query_threads_from_lengths(seq_lengths: list[int], engine: str, budget: int) -> int:
+    if engine != "minimap2":
+        return budget
+    return max(1, min(budget, len(seq_lengths)))
+
+
+def _query_profile_from_lengths(seq_lengths: list[int], fasta: Path) -> tuple[int, float]:
+    total = sum(seq_lengths)
+    if not seq_lengths or total < 1:
+        raise ValueError(f"query FASTA has no non-empty records: {fasta}")
+    return total, max(seq_lengths) / total
+
+
+def _cached_sha256_file(path: Path) -> str:
+    resolved = Path(path).resolve()
+    st = resolved.stat()
+    key = (str(resolved), st.st_size, st.st_mtime_ns)
+    digest = _FILE_SHA256_CACHE.get(key)
+    if digest is None:
+        digest = sha256_file(resolved)
+        _FILE_SHA256_CACHE[key] = digest
+    return digest
+
+
+def _resolve_minimap2() -> Path:
+    minimap2 = Path(shutil.which("minimap2") or "")
+    if not minimap2.is_file():
+        fail("minimap2 is unavailable while preparing self-alignment batches")
+    return minimap2.resolve()
+
+
+def _scan_dataset_n_regions(ordered_records: list[tuple[str, str]]) -> list[tuple[str, int, int, int]]:
+    rows: list[tuple[str, int, int, int]] = []
+    for seq_name, sequence in ordered_records:
+        for start_bp, end_bp, length_bp in iter_n_regions(sequence):
+            rows.append((seq_name, start_bp, end_bp, length_bp))
+    return rows
+
+
+def _run_partition_writes_and_n_scans(write_jobs, n_scan_datasets, max_workers: int):
+    worker_count = max(1, int(max_workers))
+    total_tasks = len(write_jobs) + len(n_scan_datasets)
+    if worker_count <= 1 or total_tasks <= 1:
+        for fn, args in write_jobs:
+            fn(*args)
+        return {
+            dataset_name: _scan_dataset_n_regions(ordered_records)
+            for dataset_name, ordered_records in n_scan_datasets
+        }
+    with ThreadPoolExecutor(max_workers=min(worker_count, total_tasks)) as executor:
+        write_futures = [executor.submit(fn, *args) for fn, args in write_jobs]
+        scan_futures = [
+            (dataset_name, executor.submit(_scan_dataset_n_regions, ordered_records))
+            for dataset_name, ordered_records in n_scan_datasets
+        ]
+        for future in write_futures:
+            future.result()
+        return {
+            dataset_name: future.result()
+            for dataset_name, future in scan_futures
+        }
+
+
+def write_self_pair_inputs(run_dir, source_fasta, records=None):
+    if records is None:
+        records = read_fasta_records(source_fasta)
     if len(records) < 2:
         return None
     names = [name for name, _sequence in records]
@@ -249,11 +332,33 @@ for line_number, raw in enumerate(sys.stdin.buffer, start=1):
     return target_path, query_path, mapping_path, restore_path
 
 
-def iter_n_regions(sequence):
-    # Scan in the regex engine rather than one Python iteration per base.
+def iter_n_regions(sequence, _pattern=re.compile(r"[Nn]+")):
+    # Scan with C-level str.find (memchr) and a precompiled run matcher.
     # Keep every mixed-case N run and the existing 1-based inclusive coordinates.
-    for match in re.finditer(r"[Nn]+", sequence):
-        yield match.start() + 1, match.end(), match.end() - match.start()
+    pos_u = sequence.find("N")
+    pos_l = sequence.find("n")
+    if pos_u == -1:
+        pos = pos_l
+        while pos != -1:
+            end = _pattern.match(sequence, pos).end()
+            yield pos + 1, end, end - pos
+            pos = sequence.find("n", end)
+        return
+    if pos_l == -1:
+        pos = pos_u
+        while pos != -1:
+            end = _pattern.match(sequence, pos).end()
+            yield pos + 1, end, end - pos
+            pos = sequence.find("N", end)
+        return
+    while pos_u != -1 or pos_l != -1:
+        pos = pos_u if (pos_l == -1 or (pos_u != -1 and pos_u < pos_l)) else pos_l
+        end = _pattern.match(sequence, pos).end()
+        yield pos + 1, end, end - pos
+        if pos_u != -1 and pos_u < end:
+            pos_u = sequence.find("N", end)
+        if pos_l != -1 and pos_l < end:
+            pos_l = sequence.find("n", end)
 
 
 def write_run_command_script(
@@ -318,21 +423,25 @@ def write_self_batch_scripts(
     self_min_chain_score,
     self_minimizers,
     mapper_policy=None,
+    *,
+    tool_sha256=None,
+    batch_runner_sha256=None,
 ):
     target_lengths = fasta_lengths(target_fasta)
     target_bases = sum(target_lengths.values())
     if target_bases >= 8_000_000_000:
         fail(f"self alignment target requires a multipart Minimap2 index: {target_fasta}")
-    minimap2 = Path(shutil.which("minimap2") or "")
-    if not minimap2.is_file():
-        fail("minimap2 is unavailable while preparing self-alignment batches")
+    if tool_sha256 is None:
+        tool_sha256 = _cached_sha256_file(_resolve_minimap2())
+    if batch_runner_sha256 is None:
+        batch_runner_sha256 = _cached_sha256_file(batch_runner)
     identities = {
-        "tool": sha256_file(minimap2.resolve()),
+        "tool": tool_sha256,
         "target": fast_digest(target_fasta),
         "query": fast_digest(query_fasta),
         "name_map": sha256_file(name_map),
         "restore": sha256_file(restore_script),
-        "batch_runner": sha256_file(batch_runner),
+        "batch_runner": batch_runner_sha256,
     }
     index_key = json_identity(
         {"tool": identities["tool"], "target": identities["target"], "preset": minimap_preset}
@@ -406,12 +515,13 @@ def write_self_batch_scripts(
             encoding="utf-8",
         )
         batch_commands.append(command)
-        total, largest_fraction = query_profile(batch_query)
+        batch_lengths = [len(sequence) for _name, sequence in group]
+        total, largest_fraction = _query_profile_from_lengths(batch_lengths, batch_query)
         work = total * target_bases
         task_rows.append(
             (
                 command,
-                query_threads(batch_query, "minimap2", int(threads)),
+                _query_threads_from_lengths(batch_lengths, "minimap2", int(threads)),
                 work,
                 work,
                 largest_fraction,
@@ -757,11 +867,14 @@ reference_chr_dir = workspace_join(work_root, "data", "reference", "chrs")
 if reference_chr_dir.exists():
     shutil.rmtree(reference_chr_dir)
 reference_chr_dir.mkdir(parents=True, exist_ok=True)
+fasta_write_jobs = []
 for chr_name in reference_chr_names:
     chr_sequence = reference_by_name.get(chr_name)
     if chr_sequence is None:
         fail(f"missing reference sequence for {chr_name}")
-    write_single_record_fasta(reference_chr_dir / f"{chr_name}.fa", chr_name, chr_sequence)
+    fasta_write_jobs.append(
+        (write_single_record_fasta, (reference_chr_dir / f"{chr_name}.fa", chr_name, chr_sequence))
+    )
 
 reference_locator_path = metadata_dir / "reference_chr_locator.tsv"
 with reference_locator_path.open("w", encoding="utf-8", newline="") as handle:
@@ -790,7 +903,7 @@ for chr_name in reference_chr_names:
         ordered_records = dataset_info["ordered_records"]
         assert isinstance(ordered_records, list)
         partition_fasta = chr_partition_dir / f"{dataset_name}.fa"
-        write_selected_fasta(partition_fasta, ordered_records, selected_names)
+        fasta_write_jobs.append((write_selected_fasta, (partition_fasta, ordered_records, selected_names)))
         relpath = partition_fasta.relative_to(work_root).as_posix()
         for seq_name, _sequence in ordered_records:
             if seq_name in selected_names and (dataset_name, seq_name) not in source_locator_map:
@@ -806,10 +919,20 @@ for dataset_name in dataset_order:
     unassigned_names = {seq_name for seq_name, _sequence in ordered_records if seq_name not in assigned_names}
     if unassigned_names:
         unplaced_fasta = partition_unplaced_root / f"{dataset_name}.fa"
-        write_selected_fasta(unplaced_fasta, ordered_records, unassigned_names)
+        fasta_write_jobs.append((write_selected_fasta, (unplaced_fasta, ordered_records, unassigned_names)))
         relpath = unplaced_fasta.relative_to(work_root).as_posix()
         for seq_name in unassigned_names:
             source_locator_map[(dataset_name, seq_name)] = relpath
+
+n_scan_datasets = [
+    (dataset_name, dataset_infos[dataset_name]["ordered_records"])
+    for dataset_name in dataset_order
+]
+n_regions_by_dataset = _run_partition_writes_and_n_scans(
+    fasta_write_jobs,
+    n_scan_datasets,
+    max_workers=min(max(1, int(threads)), 16),
+)
 
 source_locator_path = metadata_dir / "source_seq_locator.tsv"
 with source_locator_path.open("w", encoding="utf-8", newline="") as handle:
@@ -830,12 +953,12 @@ with n_region_path.open("w", encoding="utf-8", newline="") as handle:
     writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
     writer.writerow(["dataset_name", "seq_name", "start_bp", "end_bp", "length_bp"])
     for dataset_name in dataset_order:
-        dataset_info = dataset_infos[dataset_name]
-        ordered_records = dataset_info["ordered_records"]
-        assert isinstance(ordered_records, list)
-        for seq_name, sequence in ordered_records:
-            for start_bp, end_bp, length_bp in iter_n_regions(sequence):
-                writer.writerow([dataset_name, seq_name, start_bp, end_bp, length_bp])
+        for seq_name, start_bp, end_bp, length_bp in n_regions_by_dataset[dataset_name]:
+            writer.writerow([dataset_name, seq_name, start_bp, end_bp, length_bp])
+
+batch_runner_path = workspace_join(work_root, ".lib/tools/self_alignment_batches.py")
+cached_self_tool_sha256 = None
+cached_batch_runner_sha256 = None
 
 for chr_name in reference_chr_names:
     chr_run_dir = runs_dir / f"chr_{chr_name}"
@@ -846,6 +969,7 @@ for chr_name in reference_chr_names:
     previous_operations = generated_operation_dirs(chr_run_dir, work_root)
 
     selected_dataset_fastas = []
+    selected_records_by_dataset = {}
     for dataset_name in dataset_order:
         selected_names = selected_by_chr_dataset.get(chr_name, {}).get(dataset_name, set())
         if not selected_names:
@@ -853,8 +977,16 @@ for chr_name in reference_chr_names:
         dataset_info = dataset_infos[dataset_name]
         ordered_records = dataset_info["ordered_records"]
         assert isinstance(ordered_records, list)
+        selected_records_by_dataset[dataset_name] = [
+            (seq_name, sequence) for seq_name, sequence in ordered_records if seq_name in selected_names
+        ]
+        partition_fasta = partition_chr_root / chr_name / f"{dataset_name}.fa"
         output_fasta = datasets_dir / f"{dataset_name}.fa"
-        write_selected_fasta(output_fasta, ordered_records, selected_names)
+        _materialize_identical_fasta(
+            partition_fasta,
+            output_fasta,
+            allow_hardlink=(dataset_name != "derived_ctg"),
+        )
         selected_dataset_fastas.append((dataset_name, output_fasta))
 
     selected_dataset_fastas.sort(key=lambda item: item[0])
@@ -865,30 +997,42 @@ for chr_name in reference_chr_names:
     expanded_tasks = {}
     if not skip_self:
         for dataset_name, output_fasta in selected_dataset_fastas:
-            if len(read_fasta_records(output_fasta)) < 2:
+            selected_records = selected_records_by_dataset[dataset_name]
+            if len(selected_records) < 2:
                 continue
             run_dir = chr_run_dir / f"{dataset_name}_vs_self"
             run_dir.mkdir(parents=True, exist_ok=True)
-            self_inputs = write_self_pair_inputs(run_dir, output_fasta)
+            self_inputs = write_self_pair_inputs(run_dir, output_fasta, records=selected_records)
             assert self_inputs is not None
             target_fasta, query_fasta, name_map, restore_script = self_inputs
+            if cached_self_tool_sha256 is None:
+                cached_self_tool_sha256 = _cached_sha256_file(_resolve_minimap2())
+                cached_batch_runner_sha256 = _cached_sha256_file(batch_runner_path)
             command_path, batch_tasks = write_self_batch_scripts(
                 run_dir,
                 target_fasta,
                 query_fasta,
                 name_map,
                 restore_script,
-                workspace_join(work_root, ".lib/tools/self_alignment_batches.py"),
+                batch_runner_path,
                 threads=threads,
                 minimap_preset=minimap_preset,
                 mapper_policy=mapper_policy,
                 self_min_chain_score=self_min_chain_score,
                 self_minimizers=self_minimizers,
+                tool_sha256=cached_self_tool_sha256,
+                batch_runner_sha256=cached_batch_runner_sha256,
             )
             command_paths.append(command_path)
             expanded_tasks[command_path] = batch_tasks
 
+    dataset_byte_sizes = {
+        dataset_name: output_fasta.stat().st_size
+        for dataset_name, output_fasta in selected_dataset_fastas
+    }
+    right_profile_cache = {}
     for left_index, (left_name, left_fasta) in enumerate(selected_dataset_fastas):
+        left_size = dataset_byte_sizes[left_name]
         for right_name, right_fasta in selected_dataset_fastas[left_index + 1 :]:
             run_dir = chr_run_dir / f"{left_name}_vs_{right_name}"
             run_dir.mkdir(parents=True, exist_ok=True)
@@ -904,10 +1048,18 @@ for chr_name in reference_chr_names:
                 mapper_policy=mapper_policy,
             )
             command_paths.append(command_path)
-            task_caps[command_path] = query_threads(right_fasta, "minimap2", int(threads))
-            task_priorities[command_path] = left_fasta.stat().st_size * right_fasta.stat().st_size
-            total, largest_fraction = query_profile(right_fasta)
-            task_profiles[command_path] = (total * left_fasta.stat().st_size, largest_fraction)
+            right_size = dataset_byte_sizes[right_name]
+            cached_profile = right_profile_cache.get(right_name)
+            if cached_profile is None:
+                seq_lengths = [len(sequence) for _seq_name, sequence in selected_records_by_dataset[right_name]]
+                q_threads = _query_threads_from_lengths(seq_lengths, "minimap2", int(threads))
+                total, largest_fraction = _query_profile_from_lengths(seq_lengths, right_fasta)
+                cached_profile = (q_threads, total, largest_fraction)
+                right_profile_cache[right_name] = cached_profile
+            q_threads, total, largest_fraction = cached_profile
+            task_caps[command_path] = q_threads
+            task_priorities[command_path] = left_size * right_size
+            task_profiles[command_path] = (total * left_size, largest_fraction)
 
     q0_command_paths = list(command_paths)
     alignment_inputs = []
