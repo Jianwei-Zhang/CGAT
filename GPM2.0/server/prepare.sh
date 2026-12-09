@@ -18,7 +18,7 @@ source "${SCRIPT_DIR}/lib/workspace_paths.sh"
 WORK_ROOT="$(pwd)/gpm_server"
 THREADS="10"
 ARCHIVE_FORMAT="tar.gz"
-MINIMAP_PRESET="asm5"
+MINIMAP_PRESET="asm10"
 MINIMAP_BATCH="1G"
 MINIMAP_FILTER="0.005"
 if [[ ${GPM_REPLAY_REFERENCE_ONLY_FILTER:-0} == 1 ]]; then MINIMAP_FILTER="default"; fi
@@ -100,7 +100,7 @@ Behavior:
   - Supports -o/--out to choose another work root
   - Supports --score/-s to set the chr assignment coverage threshold, default: 60
   - Uses Minimap2 for reference/pairwise alignments; MUMmer --maxmatch for cen repeats
-  - Supports --minimap-preset, default: asm5
+  - Supports --minimap-preset, default: asm10
   - Initial-reference mapping: -K/--minimap-batch defaults to 1G; try 500M if memory is insufficient (not a RAM limit)
   - Supports --threads/-t to choose the total compute-thread budget, default: 10
   - Independent reference and chromosome-local alignments share this budget

@@ -573,7 +573,7 @@ class LocusEvidence:
                         flag = flags.pop(0)
                         if flag in (">", "2>"):
                             break
-                        if flag in ("-N", "-x", "-f", "-o", "-t", "-I") and flags:
+                        if flag in ("-N", "-x", "-f", "-o", "-t", "-I", "-K") and flags:
                             value = flags.pop(0)
                             if flag == "-N":
                                 if not value.isdecimal():

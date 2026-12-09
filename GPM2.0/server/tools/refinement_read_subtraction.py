@@ -997,8 +997,8 @@ def resolve_platform_subtraction_modes(
 
 
 def find_verified_terminal_safe_pool(
-    conversion: dict,
-    baseline: Path,
+    conversion: dict | Path | str,
+    baseline: Path | str,
     platform: str,
     *,
     policy: dict | None = None,
@@ -1014,13 +1014,16 @@ def find_verified_terminal_safe_pool(
         return None
     try:
         read_store, read_sub = _load_degap_modules()
-        parent_fasta = Path(conversion["fasta"]).resolve(strict=True)
+        raw_parent = conversion["fasta"] if isinstance(conversion, dict) else conversion
+        parent_fasta = Path(raw_parent).resolve(strict=True)
         parent_dir = parent_fasta.parent
         conversion_json = parent_dir / "conversion.json"
         parent_fai = Path(str(parent_fasta) + ".fai")
         baseline_resolved = Path(baseline).resolve(strict=True)
         if (
-            conversion_json.is_symlink()
+            parent_fasta.is_symlink()
+            or not parent_fasta.is_file()
+            or conversion_json.is_symlink()
             or not conversion_json.is_file()
             or parent_fai.is_symlink()
             or not parent_fai.is_file()
@@ -1164,7 +1167,13 @@ def find_verified_terminal_safe_residual(
       ``allow_step3_reuse=True``),
     - exact mapper policy & binary identity match,
     - non-empty verified residual FASTA (``filtered_<platform>.fa``) + ``.fai``,
-    - verified ``terminal_safe`` proof (100% of chromosome-end terminal reads provably retained).
+    - verified ``terminal_safe`` metadata present on the receipt.
+
+    NOTE: ``filtered_<platform>.fa`` is NOT lossless for secondary terminal alignments
+    (``tp:A:S`` within 50 kb of a chromosome end on reads whose primary alignment is deep
+    interior). Lossless telomere alignment consumers (``TelomereAlignmentCache``, ``teloclip``,
+    ``telocomp``) MUST use :func:`find_verified_terminal_safe_pool` (``pool_kind="terminal_safe"``),
+    never this residual FASTA helper.
 
     Returns ``None`` cleanly (zero errors, zero ReadSubtraction execution) when no matching
     verified residual pool exists.

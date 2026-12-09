@@ -13,15 +13,18 @@ import json
 from pathlib import Path
 import re
 import shutil
+import stat
 import tempfile
 
 try:
     from workspace_layout import WorkspaceLayout, TOOL_DIRECTORIES, workspace_join, relative_path
     from run_orchestration import sha256_file as digest
     from runtime_verification import (
+        FAST_STAT_MIN_BYTES,
         fast_digest,
         load_donor_freeze_seal,
         load_stage_checkpoint_seal,
+        output_header,
         stat_stamp_matches,
         strict_verify,
         verify_sealed_file,
@@ -37,9 +40,11 @@ except ModuleNotFoundError:
     from .workspace_layout import WorkspaceLayout, TOOL_DIRECTORIES, workspace_join, relative_path
     from .run_orchestration import sha256_file as digest
     from .runtime_verification import (
+        FAST_STAT_MIN_BYTES,
         fast_digest,
         load_donor_freeze_seal,
         load_stage_checkpoint_seal,
+        output_header,
         stat_stamp_matches,
         strict_verify,
         verify_sealed_file,
@@ -61,6 +66,29 @@ SCHEMA = "cgat.refinement-app-delivery"
 STRIP_SEGMENT = ("evidence_ids", "evidenceIds", "eventId", "source_card_key", "sourceCardKey")
 FAST_VERIFY_MIN_BYTES = 16 * 1024 * 1024
 _SEQUENCE_SUFFIXES = frozenset({".fa", ".fasta", ".fna", ".fq", ".fastq"})
+def _stat_v1_digest(path: Path) -> str | None:
+    if path.is_symlink():
+        return None
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size < FAST_STAT_MIN_BYTES:
+        return None
+    return hashlib.sha256(f"stat-v1:{st.st_size}:{st.st_mtime_ns}".encode()).hexdigest()
+
+
+def _matches_legacy_stat_v1(path: Path, expected: str) -> bool:
+    token = _stat_v1_digest(path)
+    if token is None or token != expected:
+        return False
+    try:
+        output_header(path)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -302,7 +330,10 @@ def _load_catalog(root, result, private):
     for row in provenance["execution"].get("recipe", {}).get("reads", []):
         if not row.get("not_consumed"):
             read_path = Path(row["path"])
-            matched = (digest(read_path) == row["sha256"]) if strict else (fast_digest(read_path) == row["sha256"] or digest(read_path) == row["sha256"])
+            if strict:
+                matched = digest(read_path) == row["sha256"] or _matches_legacy_stat_v1(read_path, row["sha256"])
+            else:
+                matched = fast_digest(read_path) == row["sha256"] or digest(read_path) == row["sha256"]
             if not matched:
                 raise BundleError("consumed refinement reads changed before delivery")
     _, rows = read_table(final_dir / "sources.tsv")

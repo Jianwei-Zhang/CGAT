@@ -9,6 +9,7 @@ try:
         FAST_STAT_MIN_BYTES,
         fast_digest,
         file_stat_stamp,
+        output_header,
         stat_stamp_matches,
         strict_verify,
         verify_sealed_file,
@@ -19,6 +20,7 @@ except ModuleNotFoundError:
         FAST_STAT_MIN_BYTES,
         fast_digest,
         file_stat_stamp,
+        output_header,
         stat_stamp_matches,
         strict_verify,
         verify_sealed_file,
@@ -31,6 +33,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 try:
     from minimap2_diagnostics import cigar_assertion_hint, log_tail
@@ -74,18 +77,45 @@ def exclusive_lock(path: Path):
         yield
 
 
+def _stat_v1_digest(path: Path) -> str | None:
+    if path.is_symlink():
+        return None
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size < FAST_STAT_MIN_BYTES:
+        return None
+    return hashlib.sha256(f"stat-v1:{st.st_size}:{st.st_mtime_ns}".encode()).hexdigest()
+
+
+def _matches_legacy_stat_v1(path: Path, expected: str) -> bool:
+    token = _stat_v1_digest(path)
+    if token is None or token != expected:
+        return False
+    try:
+        output_header(path)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def _matches_digest(path: Path, expected: str, *, stamp=None) -> bool:
     if not path.is_file():
         return False
     size = path.stat().st_size
     if strict_verify() or size < FAST_STAT_MIN_BYTES:
-        return sha256(path) == expected
+        if sha256(path) == expected:
+            return True
+        if strict_verify() and size >= FAST_STAT_MIN_BYTES and _matches_legacy_stat_v1(path, expected):
+            return True
+        return False
     if stamp is not None:
         return stat_stamp_matches(path, stamp) and verify_sealed_file(
             path, expected, stamp=stamp, strict=False, check_header=True, hasher=sha256
         )
     if fast_digest(path) == expected:
-        return True
+        return _matches_legacy_stat_v1(path, expected)
     return verify_sealed_file(path, expected, strict=False, check_header=True, hasher=sha256)
 
 
@@ -118,7 +148,7 @@ def publish(
         {
             "key": key,
             "outputs": {
-                name: resolved_digests[name] if name in resolved_digests else fast_digest(directory / name)
+                name: resolved_digests[name] if name in resolved_digests else sha256(directory / name)
                 for name in names
             },
             "output_stamps": {name: file_stat_stamp(directory / name) for name in names},
