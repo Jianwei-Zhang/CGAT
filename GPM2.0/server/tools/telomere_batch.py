@@ -6,6 +6,7 @@ import re
 import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import sys
 import uuid
@@ -17,6 +18,7 @@ from workspace_layout import WorkspaceLayout
 from refinement_commit import layout_and_lock, inventory
 from refinement_tools import fingerprint
 from run_orchestration import sha256_file
+from runtime_verification import strict_verify
 from workspace_migration import durable_json
 from telomere_anchor import (
     build_portable_tel_artifacts,
@@ -28,7 +30,7 @@ from telomere_baseline import resolve, census, scan
 from telomere_admission import admit
 from telomere_catalog import current, valid_key, catalog_rows
 from telomere_commit import Transaction, identity, recover
-from telomere_path import Genome, write_assembly
+from telomere_path import Genome, write_assembly, write_assembly_and_sha256
 from telomere_recipes import execute
 from project_minimap import project_policy
 from refinement_presets import defaults as default_degap, effective as effective_degap
@@ -37,7 +39,21 @@ from telomere_tools import resolve as resolve_tool_runtime, _normalize_telomere_
 from refinement_policy import canonical_utf8_json
 
 
-def materialize(directory, patch, parent, lineage, key, accepted, decisions, rules, rows, recipe, attempt):
+def materialize(
+    directory,
+    patch,
+    parent,
+    lineage,
+    key,
+    accepted,
+    decisions,
+    rules,
+    rows,
+    recipe,
+    attempt,
+    *,
+    assembly_sha_out=None,
+):
     directory.mkdir()
     patch.parent.mkdir(parents=True, exist_ok=False)
     desc = {}
@@ -72,11 +88,36 @@ def materialize(directory, patch, parent, lineage, key, accepted, decisions, rul
         for record in desc.values():
             f.write("addition\t" + record["id"] + "\t" + record["sha256"] + "\n")
     table(directory / "ends.tsv", rows)
-    write_assembly(parent, accepted, directory / "assembly.fa")
     assembly_path = directory / "assembly.fa"
-    if not assembly_path.is_file() or assembly_path.stat().st_size <= 0:
-        raise ValueError("delivered assembly is missing or empty")
-    with Genome(assembly_path, directory) as result:
+    if not accepted:
+        parent_path = Path(parent.path)
+        if parent_path.is_symlink() or not parent_path.is_file():
+            raise ValueError("parent assembly is missing or symlinked")
+        parent_size = parent_path.stat().st_size
+        if parent_size <= 0:
+            raise ValueError("parent assembly is empty")
+        declared_sha = lineage.get("assembly_sha256")
+        if not isinstance(declared_sha, str) or not re.fullmatch(r"[a-f0-9]{64}", declared_sha):
+            raise ValueError("lineage missing valid parent assembly_sha256")
+        try:
+            os.link(parent_path, assembly_path)
+        except OSError:
+            shutil.copyfile(parent_path, assembly_path)
+        if not assembly_path.is_file() or assembly_path.stat().st_size != parent_size:
+            raise ValueError("delivered assembly is missing or empty")
+        assembly_sha = sha256_file(assembly_path) if strict_verify() else declared_sha
+    else:
+        assembly_sha = write_assembly_and_sha256(parent, accepted, assembly_path)
+        if not assembly_path.is_file() or assembly_path.stat().st_size <= 0:
+            raise ValueError("delivered assembly is missing or empty")
+    if assembly_sha_out is not None:
+        assembly_sha_out["assembly.fa"] = assembly_sha
+    reuse_parent_view = (
+        not accepted
+        and not strict_verify()
+        and assembly_path.stat().st_size == Path(parent.path).stat().st_size
+    )
+    with (nullcontext(parent) if reuse_parent_view else Genome(assembly_path, directory)) as result:
         signals = scan(result, rules)
         for c, (_, n, header) in parent.records.items():
             l = len(accepted.get(c + ".L", b""))
@@ -353,6 +394,7 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
     base = lineage["parent_id"]
     variants = {}
     variant_meta = {}
+    variant_assembly_shas = {}
     accepted_by_tool = {}
     tools = {}
     all_rows = []
@@ -588,9 +630,23 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
                         f"04_refinement/automatic/telomere/{base}/{tool}/04_accepted/{attempt}/patches.fa"
                     )
                     rows = end_rows(batch, lineage, tool, counts, native_status, decisions)
+                    known_sha = {}
                     desc = materialize(
-                        final, patch, parent, lineage, key, accepted, decisions, rules, rows, recipe, attempt
+                        final,
+                        patch,
+                        parent,
+                        lineage,
+                        key,
+                        accepted,
+                        decisions,
+                        rules,
+                        rows,
+                        recipe,
+                        attempt,
+                        assembly_sha_out=known_sha,
                     )
+                    if "assembly.fa" in known_sha:
+                        variant_assembly_shas[key] = known_sha["assembly.fa"]
                     durable_json(
                         job / "invocation.json",
                         dict(
@@ -671,11 +727,22 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
             expected = prior["inventory"] if prior else None
             direct = temp / name
             os.link(final / "assembly.fa", direct)
-            tx.add(rel, final, expected)
+            known_sha = variant_assembly_shas.get(key)
+            tx.add(
+                rel,
+                final,
+                expected,
+                known_hashes=({"assembly.fa": known_sha} if known_sha else None),
+            )
             inv = tx.entries[-1]["next"]
             sha = inv["files"]["assembly.fa"]
             _inspect_entry(layout, name, sha, direct)
-            tx.add("05_final/" + name, direct, expected["files"]["assembly.fa"] if expected else None)
+            tx.add(
+                "05_final/" + name,
+                direct,
+                expected["files"]["assembly.fa"] if expected else None,
+                known_hashes=sha,
+            )
             tool_name, attempt_id, decisions_map, desc_map, recipe_map, n_status, patch_file = variant_meta[key]
             patch_sha = sha256_file(patch_file) if desc_map else None
             portable = build_portable_tel_artifacts(
