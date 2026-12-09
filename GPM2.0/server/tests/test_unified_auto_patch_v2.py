@@ -290,6 +290,7 @@ class UnifiedAutoPatchV2Tests(unittest.TestCase):
 
             # Gap completion receipt validation still passes after unified Gap+Tel advance!
             validate_auto_patch(layout, gap_only_sha)
+            tel1_sha = publish_auto_patch(root, lock)
 
             # Inspect unified <prefix>.auto.patch.zip v2 + Full + Light!
             patch_zip = root / "07_delivery/job.auto.patch.zip"
@@ -381,6 +382,13 @@ class UnifiedAutoPatchV2Tests(unittest.TestCase):
             self.assertEqual(tel_attempts["teloclip"]["origin"], "retained_same_parent")
             self.assertNotIn("tel:telocomp", pidx2["descriptor"]["active_versions"])
             self.assertIn("tel:degap", pidx2["descriptor"]["active_versions"])
+            # Resumed-run regression: after tel-run-2 supersedes tel-run-1 for the same gap_fp,
+            # BOTH gap_only_sha AND tel1_sha remain valid for compaction!
+            tel2_sha = publish_auto_patch(root, lock)
+            self.assertNotEqual(tel2_sha, tel1_sha)
+            validate_auto_patch(layout, gap_only_sha)
+            validate_auto_patch(layout, tel1_sha)
+            validate_auto_patch(layout, tel2_sha)
 
     def test_v1_telomere_collection_verify_and_verified_conversion_to_v2(self):
         """Historical v1 .telomere.<batch>.zip verification and verified v1->v2 conversion stay intact."""

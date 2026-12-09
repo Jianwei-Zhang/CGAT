@@ -648,7 +648,7 @@ def publish_auto_patch(root, lock, *, gap_batch=None):
         return actual
 
     supersedes = set(state.get('supersedes_gap_only') or []) if state.get('gap_tools_fingerprint') == gap_fp else set()
-    if actual is not None and state.get('gap_tools_fingerprint') == gap_fp and not state.get('has_tel') and tel_info is not None:
+    if actual is not None and state.get('gap_tools_fingerprint') == gap_fp and tel_info is not None:
         supersedes.add(actual)
 
     ensure_directory(target.parent)
