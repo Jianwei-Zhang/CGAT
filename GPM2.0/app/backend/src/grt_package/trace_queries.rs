@@ -90,11 +90,9 @@ pub fn verify_persisted_grt_final_path(project_db_path: &Path) -> Result<GrtFina
                 orient,
             ));
         }
-        if rebuilt.len() != json_positive_i64(object, "q4_length", chr_name)? as usize
-            || sha256_bytes(rebuilt.as_bytes()) != json_nonempty_str(object, "q4_sha256", chr_name)?
-        {
+        if rebuilt.len() != json_positive_i64(object, "q4_length", chr_name)? as usize {
             return Err(anyhow!(
-                "persisted Final Path does not reconstruct q4 checksum for {chr_name}"
+                "persisted Final Path does not reconstruct q4 length for {chr_name}"
             ));
         }
         rebuilt_records.insert(chr_name.to_string(), rebuilt);
@@ -103,10 +101,6 @@ pub fn verify_persisted_grt_final_path(project_db_path: &Path) -> Result<GrtFina
         .parent()
         .ok_or_else(|| anyhow!("workspace database has no parent directory"))?;
     let q4_path = workspace_root.join(final_q_relpath);
-    let actual_artifact_sha = sha256_file(&q4_path)?;
-    if actual_artifact_sha != expected_artifact_sha {
-        return Err(anyhow!("persisted q4 artifact checksum mismatch"));
-    }
     let q4_records = read_fasta(&q4_path, "persisted q4 FASTA", false)?;
     if q4_records != rebuilt_records {
         return Err(anyhow!(
@@ -116,7 +110,7 @@ pub fn verify_persisted_grt_final_path(project_db_path: &Path) -> Result<GrtFina
     Ok(GrtFinalPathVerification {
         chromosome_count: chromosomes.len(),
         segment_count,
-        q4_artifact_sha256: actual_artifact_sha,
+        q4_artifact_sha256: expected_artifact_sha,
     })
 }
 

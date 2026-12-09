@@ -10,13 +10,11 @@ pub(super) struct Review {
 #[derive(Deserialize)]
 pub(super) struct Certificate {
     schema: String,
-    reference_sha256: String,
     junctions: Vec<Value>,
 }
 #[derive(Deserialize)]
 struct Assay {
     libraries: Vec<String>,
-    evidence_sha256: String,
     powered: bool,
     credible_spans: usize,
     left_controls: usize,
@@ -28,6 +26,7 @@ struct Assay {
 struct Witness {
     dataset: String,
     method: String,
+    #[serde(default)]
     fasta_sha256: String,
     left_contig: String,
     right_contig: String,
@@ -36,8 +35,8 @@ struct Witness {
 struct Junction {
     dataset: String,
     contig: String,
+    #[serde(default)]
     source_fasta_sha256: String,
-    paf_sha256: String,
     shared_junction: bool,
     assay: Assay,
     opposing_assemblies: Vec<Witness>,
@@ -67,10 +66,9 @@ pub(super) fn bound_fences(
         if !new || cert.schema != "lgz_q0_reviewed_breakpoints_v1" {
             return invalid("unknown breakpoint certificate");
         }
-        validate_artifact(
+        required_bundle_file(
             root,
             field(one_row(tables, "metadata/reference.tsv")?, "fasta_relpath")?,
-            &cert.reference_sha256,
             "certificate reference",
         )?;
         for j in &cert.junctions {
@@ -80,12 +78,12 @@ pub(super) fn bound_fences(
         }
     }
     let mut checked = HashSet::new();
-    let mut check_fasta = |ds: &str, digest: &str| -> Result<()> {
+    let mut check_fasta = |ds: &str| -> Result<()> {
         let Some(path) = freeze.source_fastas.get(ds) else {
             return invalid("unknown witness dataset");
         };
-        if checked.insert((ds.to_owned(), digest.to_owned())) {
-            validate_artifact(root, path, digest, "certificate source")?;
+        if checked.insert(ds.to_owned()) {
+            required_bundle_file(root, path, "certificate source")?;
         }
         Ok(())
     };
@@ -114,42 +112,38 @@ pub(super) fn bound_fences(
             {
                 return invalid("invalid certificate source or axes");
             }
-            check_fasta(&j.dataset, &j.source_fasta_sha256)?;
-            if selection
-                .construction
-                .evidence
-                .get(&j.dataset)
-                .and_then(|e| e["artifact"].as_str())
-                .and_then(|p| selection.artifact_hashes.get(p))
-                != Some(&j.paf_sha256)
-            {
-                return invalid("certificate PAF mismatch");
-            }
+            check_fasta(&j.dataset)?;
             let mut methods = HashSet::new();
-            let mut digests = HashSet::new();
+            let mut witness_keys = HashSet::new();
             for w in &j.opposing_assemblies {
-                check_fasta(&w.dataset, &w.fasta_sha256)?;
+                check_fasta(&w.dataset)?;
                 if [&w.left_contig, &w.right_contig]
                     .iter()
                     .any(|q| !sources.contains_key(&(w.dataset.clone(), (*q).clone())))
                 {
                     return invalid("unknown witness contig");
                 }
+                let distinct_source = if !w.fasta_sha256.is_empty() && !j.source_fasta_sha256.is_empty() {
+                    w.fasta_sha256 != j.source_fasta_sha256
+                } else {
+                    w.dataset != j.dataset
+                };
+                let witness_id = if !w.fasta_sha256.is_empty() {
+                    w.fasta_sha256.as_str()
+                } else {
+                    w.dataset.as_str()
+                };
                 if !w.method.is_empty()
                     && w.left_contig != w.right_contig
-                    && w.fasta_sha256 != j.source_fasta_sha256
+                    && distinct_source
                     && !methods.contains(&w.method)
-                    && !digests.contains(&w.fasta_sha256)
+                    && !witness_keys.contains(witness_id)
                 {
                     methods.insert(&w.method);
-                    digests.insert(&w.fasta_sha256);
+                    witness_keys.insert(witness_id);
                 }
             }
             let z = &j.assay;
-            validate_sha256(&z.evidence_sha256, "breakpoint assay")?;
-            for lib in &z.libraries {
-                validate_sha256(lib, "breakpoint library")?;
-            }
             if z.libraries.is_empty() {
                 return invalid("missing assay libraries");
             }

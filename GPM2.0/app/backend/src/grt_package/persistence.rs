@@ -161,7 +161,12 @@ pub(crate) fn persist_grt_package(
         let chr_name = json_str(object, "chr", "Final Path chromosome")?;
         tx.execute(
             "INSERT INTO grt_final_path_chr (chr, q4_length, q4_sha256, chromosome_json) VALUES (?1, ?2, ?3, ?4)",
-            params![chr_name, json_positive_i64(object, "q4_length", chr_name)?, json_str(object, "q4_sha256", chr_name)?, serde_json::to_string(chromosome)?],
+            params![
+                chr_name,
+                json_positive_i64(object, "q4_length", chr_name)?,
+                object.get("q4_sha256").and_then(Value::as_str).unwrap_or(""),
+                serde_json::to_string(chromosome)?
+            ],
         ).context("failed to persist LGZ Final Path chromosome")?;
         for (offset, segment) in object["segments"].as_array().unwrap().iter().enumerate() {
             let segment_object = segment.as_object().unwrap();

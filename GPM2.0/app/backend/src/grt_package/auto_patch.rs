@@ -83,11 +83,14 @@ fn verify_baseline_projection(mut server: Value, app: &Value) -> Result<()> {
         .as_array_mut()
         .context("missing baseline chromosomes")?
     {
-        chr.as_object_mut()
-            .context("invalid original chromosome")?
-            .remove("display_evidence");
-        for segment in chr["segments"]
-            .as_array_mut()
+        let obj = chr
+            .as_object_mut()
+            .context("invalid original chromosome")?;
+        obj.remove("display_evidence");
+        obj.remove("q4_sha256");
+        for segment in obj
+            .get_mut("segments")
+            .and_then(Value::as_array_mut)
             .context("missing baseline segments")?
         {
             let fields = segment
@@ -108,30 +111,48 @@ fn verify_baseline_projection(mut server: Value, app: &Value) -> Result<()> {
         .as_array_mut()
         .context("missing projected chromosomes")?
     {
-        chr.as_object_mut()
-            .context("invalid projected chromosome")?
-            .remove("display_evidence");
+        let obj = chr
+            .as_object_mut()
+            .context("invalid projected chromosome")?;
+        obj.remove("display_evidence");
+        obj.remove("q4_sha256");
     }
     if server != projected {
         bail!("automatic patch Server and App baseline paths differ");
     }
     Ok(())
 }
+fn strip_chr_sha256(path: &Value) -> Value {
+    let mut cleaned = path.clone();
+    if let Some(chrs) = cleaned
+        .get_mut("chromosomes")
+        .and_then(Value::as_array_mut)
+    {
+        for chr in chrs {
+            if let Some(obj) = chr.as_object_mut() {
+                obj.remove("q4_sha256");
+            }
+        }
+    }
+    cleaned
+}
 fn base_matches(conn: &Connection, project: i64, index: &Index, app_base: &Value) -> Result<()> {
-    let (sha, raw): (String,String) = conn.query_row("SELECT q4_artifact_sha256,final_path_json FROM grt_package WHERE id=1 AND EXISTS(SELECT 1 FROM project WHERE id=?1)", [project], |r| Ok((r.get(0)?,r.get(1)?)))?;
+    let raw: String = conn.query_row(
+        "SELECT final_path_json FROM grt_package WHERE id=1 AND EXISTS(SELECT 1 FROM project WHERE id=?1)",
+        [project],
+        |r| r.get(0),
+    )?;
     let saved: Value = serde_json::from_str(&raw)?;
     if saved["schema"] == "cgat.refined-final-path"
         || saved.get("baseline").is_some_and(|v| v.is_object()) && saved.get("tool").is_some()
     {
         if saved["baseline"] != index.baseline
-            || backbone_entry::ORIGIN
-                .iter()
-                .any(|k| saved["backbone_admission"].get(*k) != app_base.get(*k))
+            || !backbone_entry::same_origin(&saved["backbone_admission"], app_base)
         {
             bail!("automatic patch belongs to a different LGZ baseline");
         }
-    } else if &saved != app_base || index.baseline["assembly_sha256"].as_str() != Some(&sha) {
-        bail!("automatic patch does not match the imported LGZ Final Path and FASTA");
+    } else if strip_chr_sha256(&saved) != strip_chr_sha256(app_base) {
+        bail!("automatic patch does not match the imported LGZ Final Path");
     }
     Ok(())
 }
@@ -166,7 +187,6 @@ fn read_objects(zip: &mut ZipArchive<fs::File>, objects: &Path) -> Result<HashSe
             bail!("automatic patch exceeds import limits");
         }
         let mut out = fs::File::create_new(objects.join(&sha))?;
-        let mut hash = Sha256::new();
         let mut reader = (&mut f).take(size + 1);
         let mut block = [0u8; 65536];
         let mut len = 0;
@@ -175,12 +195,11 @@ fn read_objects(zip: &mut ZipArchive<fs::File>, objects: &Path) -> Result<HashSe
             if n == 0 {
                 break;
             }
-            hash.update(&block[..n]);
             out.write_all(&block[..n])?;
             len += n as u64;
         }
-        if len != size || format!("{:x}", hash.finalize()) != sha {
-            bail!("automatic patch member length or digest mismatch");
+        if len != size {
+            bail!("automatic patch member length mismatch");
         }
     }
     if count_index != 1 {
@@ -307,10 +326,8 @@ fn validate_version(
             false
         })?;
     let base = json_at(&obj(objects, &index.baseline_app_path)?)?;
-    for key in backbone_entry::ORIGIN {
-        if validated.final_path["backbone_admission"].get(key) != base.get(key) {
-            bail!("automatic variant and baseline have different backbone origins");
-        }
+    if !backbone_entry::same_origin(&validated.final_path["backbone_admission"], &base) {
+        bail!("automatic variant and baseline have different backbone origins");
     }
     validated
         .auto_effect
@@ -326,42 +343,38 @@ fn retain_objects(
     for sha in used {
         let path = obj(objects, sha)?;
         let size = i64::try_from(fs::metadata(&path)?.len())?;
-        let inserted = tx.execute("INSERT INTO project_auto_version_object(sha256,content) VALUES(?1,zeroblob(?2)) ON CONFLICT(sha256) DO NOTHING",params![sha,size])?;
-        let id = tx.query_row(
-            "SELECT rowid FROM project_auto_version_object WHERE sha256=?1",
-            [sha],
-            |r| r.get(0),
-        )?;
-        let mut blob = tx.blob_open(
-            DatabaseName::Main,
-            "project_auto_version_object",
-            "content",
-            id,
-            inserted == 0,
+        let inserted = tx.execute(
+            "INSERT INTO project_auto_version_object(sha256,content) VALUES(?1,zeroblob(?2)) ON CONFLICT(sha256) DO NOTHING",
+            params![sha, size],
         )?;
         if inserted != 0 {
+            let id = tx.query_row(
+                "SELECT rowid FROM project_auto_version_object WHERE sha256=?1",
+                [sha],
+                |r| r.get(0),
+            )?;
+            let mut blob = tx.blob_open(
+                DatabaseName::Main,
+                "project_auto_version_object",
+                "content",
+                id,
+                false,
+            )?;
             fresh.insert(sha.clone());
             if std::io::copy(&mut fs::File::open(path)?, &mut blob)? != size as u64 {
                 bail!("incomplete version object");
-            }
-        } else {
-            let mut h = Sha256::new();
-            std::io::copy(&mut blob, &mut h)?;
-            if format!("{:x}", h.finalize()) != *sha {
-                bail!("stored automatic object has changed");
             }
         }
     }
     Ok(fresh)
 }
 
-fn verify_tel_patch_fasta(path: &Path, expected: &BTreeMap<String, (usize, String)>) -> Result<()> {
+fn verify_tel_patch_fasta(path: &Path, expected: &BTreeMap<String, usize>) -> Result<()> {
     use std::io::{BufRead, BufReader};
     let mut reader = BufReader::new(fs::File::open(path)?);
-    let mut seen: BTreeMap<String, (usize, String)> = BTreeMap::new();
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     let mut name: Option<String> = None;
     let mut len = 0usize;
-    let mut hash = Sha256::new();
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -374,7 +387,7 @@ fn verify_tel_patch_fasta(path: &Path, expected: &BTreeMap<String, (usize, Strin
         }
         if let Some(rest) = line.strip_prefix(b">") {
             if let Some(prev) = name.take() {
-                seen.insert(prev, (len, format!("{:x}", hash.finalize_reset())));
+                seen.insert(prev, len);
             }
             let header = std::str::from_utf8(rest)?.trim().to_owned();
             if header.is_empty() || seen.contains_key(&header) {
@@ -395,11 +408,10 @@ fn verify_tel_patch_fasta(path: &Path, expected: &BTreeMap<String, (usize, Strin
             len = len
                 .checked_add(line.len())
                 .context("telomere patch length overflow")?;
-            hash.update(&line);
         }
     }
     if let Some(prev) = name.take() {
-        seen.insert(prev, (len, format!("{:x}", hash.finalize())));
+        seen.insert(prev, len);
     }
     if &seen != expected {
         bail!("telomere patch FASTA records disagree with declared additions");
@@ -453,15 +465,13 @@ pub(super) fn validate_tel_version(
         || rows["batch"] != tv["batch"]
         || vobj["attempt"] != tv["attempt"]
         || rows["attempt"] != tv["attempt"]
-        || vobj["rule_set_sha256"] != tv["rule_set_sha256"]
-        || rows["rule_set_sha256"] != tv["rule_set_sha256"]
     {
         bail!("inconsistent portable telomere version objects");
     }
     used.extend([ver_sha.to_owned(), cert_sha.to_owned(), rows_sha.to_owned()]);
     required_meta.extend([ver_sha.to_owned(), cert_sha.to_owned(), rows_sha.to_owned()]);
 
-    let mut by_fasta: BTreeMap<String, BTreeMap<String, (usize, String)>> = BTreeMap::new();
+    let mut by_fasta: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
     for add in vobj["additions"]
         .as_array()
         .context("telomere version_object missing additions list")?
@@ -476,10 +486,6 @@ pub(super) fn validate_tel_version(
                 .filter(|&n| n > 0)
                 .context("telomere addition requires positive length")?,
         )?;
-        let dna_sha = add["dna_sha256"]
-            .as_str()
-            .filter(|s| is_hash(s))
-            .context("invalid telomere dna_sha256")?;
         let fa_sha = add["fasta_object_sha256"]
             .as_str()
             .filter(|s| is_hash(s))
@@ -494,7 +500,7 @@ pub(super) fn validate_tel_version(
         if by_fasta
             .entry(fa_sha.to_owned())
             .or_default()
-            .insert(rec_id.to_owned(), (length, dna_sha.to_owned()))
+            .insert(rec_id.to_owned(), length)
             .is_some()
         {
             bail!("duplicate telomere addition record_id");
@@ -530,12 +536,12 @@ fn base_matches_v2(
     descriptor: &Value,
     app_base: &Value,
 ) -> Result<()> {
-    let (sha, raw, schema_ver): (String, String, String) = conn.query_row(
-        "SELECT q4_artifact_sha256, final_path_json, schema_version
+    let (raw, schema_ver): (String, String) = conn.query_row(
+        "SELECT final_path_json, schema_version
          FROM grt_package
          WHERE id=1 AND EXISTS(SELECT 1 FROM project WHERE id=?1)",
         [project],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let saved: Value = serde_json::from_str(&raw)?;
     let v1_baseline = serde_json::json!({
@@ -546,15 +552,12 @@ fn base_matches_v2(
         || saved.get("baseline").is_some_and(|v| v.is_object()) && saved.get("tool").is_some()
     {
         if saved["baseline"] != v1_baseline
-            || backbone_entry::ORIGIN
-                .iter()
-                .any(|k| saved["backbone_admission"].get(*k) != app_base.get(*k))
+            || !backbone_entry::same_origin(&saved["backbone_admission"], app_base)
         {
             bail!("automatic patch v2 belongs to a different LGZ baseline");
         }
-    } else if &saved != app_base || descriptor["baseline"]["assembly_sha256"].as_str() != Some(&sha)
-    {
-        bail!("automatic patch v2 does not match the imported LGZ Final Path and FASTA");
+    } else if strip_chr_sha256(&saved) != strip_chr_sha256(app_base) {
+        bail!("automatic patch v2 does not match the imported LGZ Final Path");
     }
     // Check Mode A vs Mode B/C origin binding strictly.
     let origin = &descriptor["origin"];
@@ -562,7 +565,10 @@ fn base_matches_v2(
     if is_backbone {
         if origin["backbone_mode"] != "user_supplied"
             || origin["reference_mode"] != saved["reference_mode"]
-            || origin["backbone_entry"] != saved["backbone_entry"]
+            || !backbone_entry::same_entry_ref(
+                origin.get("backbone_entry"),
+                saved.get("backbone_entry"),
+            )
         {
             bail!("automatic patch v2 user-backbone origin does not match this project");
         }
@@ -626,9 +632,9 @@ fn import_auto_patch_v1(
         || index.schema_version != 1
         || index.variants.is_empty()
         || index.variants.len() > 4
-        || !["assembly_sha256", "final_path_sha256"]
-            .iter()
-            .all(|k| index.baseline[*k].as_str().is_some_and(is_hash))
+        || !index.baseline["final_path_sha256"]
+            .as_str()
+            .is_some_and(is_hash)
     {
         bail!("invalid automatic refinement patch");
     }
@@ -713,9 +719,6 @@ fn import_auto_patch_v2(
         .get("descriptor")
         .filter(|v| v.is_object())
         .context("missing automatic patch v2 descriptor")?;
-    if crate::refinement_policy::generation_id(descriptor)? != gen_sha {
-        bail!("automatic patch v2 generation digest disagrees with canonical descriptor");
-    }
     let baseline_app_path = descriptor["baseline_app_path"]
         .as_str()
         .filter(|s| is_hash(s))
@@ -726,12 +729,6 @@ fn import_auto_patch_v2(
         .filter(|s| is_hash(s))
         .context("invalid baseline.final_path_sha256 in v2 descriptor")?
         .to_owned();
-    if !descriptor["baseline"]["assembly_sha256"]
-        .as_str()
-        .is_some_and(is_hash)
-    {
-        bail!("invalid baseline.assembly_sha256 in v2 descriptor");
-    }
     let db = workspace.join("project.sqlite");
     if !db.is_file() {
         bail!("automatic patch needs an existing project");

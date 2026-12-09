@@ -66,17 +66,11 @@ pub(super) fn read_tsv(
 }
 
 pub(super) fn read_json(bundle_root: &Path, relpath: &str) -> Result<Value> {
-    let (value, _) = read_json_with_raw(bundle_root, relpath)?;
-    Ok(value)
-}
-
-pub(super) fn read_json_with_raw(bundle_root: &Path, relpath: &str) -> Result<(Value, String)> {
     let path = required_bundle_file(bundle_root, relpath, relpath)?;
     let raw = fs::read_to_string(&path)
         .map_err(|error| grt_anyhow("INVALID_JSON", format!("cannot read {relpath}: {error}")))?;
-    let value = serde_json::from_str(&raw)
-        .map_err(|error| grt_anyhow("INVALID_JSON", format!("{relpath}: {error}")))?;
-    Ok((value, raw))
+    serde_json::from_str(&raw)
+        .map_err(|error| grt_anyhow("INVALID_JSON", format!("{relpath}: {error}")))
 }
 
 pub(super) fn read_jsonl(bundle_root: &Path, relpath: &str) -> Result<Vec<Value>> {
@@ -113,35 +107,6 @@ pub(super) fn read_fasta(
     read_fasta_with_cancel(path, label, allow_empty, &mut || false)
 }
 
-/// Streams a FASTA through SHA-256 while it is parsed. Callers that need both
-/// the records and the file digest read a multi-gigabyte q artifact once
-/// instead of once to parse and again to hash.
-struct Sha256Reader<R> {
-    inner: R,
-    digest: Sha256,
-}
-
-impl<R> Sha256Reader<R> {
-    fn new(inner: R) -> Self {
-        Self {
-            inner,
-            digest: Sha256::new(),
-        }
-    }
-
-    fn finish(self) -> String {
-        format!("{:x}", self.digest.finalize())
-    }
-}
-
-impl<R: std::io::Read> std::io::Read for Sha256Reader<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let read = self.inner.read(buffer)?;
-        self.digest.update(&buffer[..read]);
-        Ok(read)
-    }
-}
-
 fn open_fasta_reader(path: &Path, label: &str) -> Result<fs::File> {
     fs::File::open(path)
         .map_err(|error| grt_anyhow("INVALID_FASTA", format!("failed to open {label}: {error}")))
@@ -149,7 +114,7 @@ fn open_fasta_reader(path: &Path, label: &str) -> Result<fs::File> {
 
 // Keep FASTA entry points concrete and non-inlined. Otherwise the desktop's
 // generic cancellation callback makes its opt-level=0 crate instantiate the
-// per-base parser/hash loops, bypassing this backend's opt-level override.
+// per-base parser loops, bypassing this backend's opt-level override.
 // Dynamic dispatch happens only at cancellation checkpoints, not per base.
 #[inline(never)]
 pub(super) fn read_fasta_with_cancel(
@@ -163,98 +128,25 @@ pub(super) fn read_fasta_with_cancel(
     read_fasta_records(&mut reader, label, allow_empty, should_cancel)
 }
 
+/// App import needs chromosome names and lengths (plus FASTA grammar validation),
+/// not gigabytes of sequence strings or redundant SHA-256 digests.
 #[inline(never)]
-pub(super) fn read_fasta_with_sha256_and_cancel(
+pub(super) fn read_fasta_lengths_with_cancel(
     path: &Path,
     label: &str,
     allow_empty: bool,
     should_cancel: &mut dyn FnMut() -> bool,
-) -> Result<(BTreeMap<String, String>, String)> {
-    let mut reader = std::io::BufReader::with_capacity(
-        1024 * 1024,
-        Sha256Reader::new(open_fasta_reader(path, label)?),
-    );
-    let records = read_fasta_records(&mut reader, label, allow_empty, should_cancel)?;
-    Ok((records, reader.into_inner().finish()))
-}
-
-/// App import needs lengths and normalized chromosome digests, not gigabytes
-/// of sequence strings. Both readers use the same FASTA grammar and errors.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct FastaRecordSummary {
-    pub(super) length: usize,
-    pub(super) sha256: String,
-}
-
-// FASTA lines are often only 60-80 bases. Hashing each line independently
-// spends most debug time in tiny digest updates; batch normalized bases while
-// preserving the raw file digest and the common parser's validation grammar.
-const FASTA_HASH_BATCH_BYTES: usize = 64 * 1024;
-
-struct FastaSummaryBuilder {
-    length: usize,
-    digest: Sha256,
-    pending: Vec<u8>,
-}
-
-impl Default for FastaSummaryBuilder {
-    fn default() -> Self {
-        Self {
-            length: 0,
-            digest: Sha256::new(),
-            pending: Vec::with_capacity(FASTA_HASH_BATCH_BYTES),
-        }
-    }
-}
-
-impl FastaSummaryBuilder {
-    fn append(&mut self, line: &str) {
-        self.length += line.len();
-        if line.len() >= FASTA_HASH_BATCH_BYTES {
-            self.flush();
-            self.digest.update(line.as_bytes());
-        } else {
-            self.pending.extend_from_slice(line.as_bytes());
-            if self.pending.len() >= FASTA_HASH_BATCH_BYTES {
-                self.flush();
-            }
-        }
-    }
-
-    fn flush(&mut self) {
-        self.digest.update(&self.pending);
-        self.pending.clear();
-    }
-
-    fn finish(mut self) -> FastaRecordSummary {
-        self.flush();
-        FastaRecordSummary {
-            length: self.length,
-            sha256: format!("{:x}", self.digest.finalize()),
-        }
-    }
-}
-
-#[inline(never)]
-pub(super) fn read_fasta_summaries_with_sha256_and_cancel(
-    path: &Path,
-    label: &str,
-    allow_empty: bool,
-    should_cancel: &mut dyn FnMut() -> bool,
-) -> Result<(BTreeMap<String, FastaRecordSummary>, String)> {
-    let mut reader = std::io::BufReader::with_capacity(
-        1024 * 1024,
-        Sha256Reader::new(open_fasta_reader(path, label)?),
-    );
-    let records = read_fasta_records_into(
+) -> Result<BTreeMap<String, usize>> {
+    let mut reader =
+        std::io::BufReader::with_capacity(1024 * 1024, open_fasta_reader(path, label)?);
+    read_fasta_records_into(
         &mut reader,
         label,
         allow_empty,
         should_cancel,
-        FastaSummaryBuilder::append,
-        FastaSummaryBuilder::finish,
-    )?;
-    Ok((records, reader.into_inner().finish()))
+        |length: &mut usize, line| *length += line.len(),
+        |length| length,
+    )
 }
 
 pub(super) fn read_fasta_records<R, C>(
@@ -478,40 +370,13 @@ pub(super) fn validate_relpath(relpath: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn validate_artifact(
-    bundle_root: &Path,
-    relpath: &str,
-    expected: &str,
-    label: &str,
-) -> Result<PathBuf> {
-    validate_sha256(expected, &format!("{label}.sha256"))?;
-    let path = required_bundle_file(bundle_root, relpath, label)?;
-    let actual = sha256_file(&path)?;
-    if actual != expected {
-        return grt_err(
-            "CHECKSUM_MISMATCH",
-            format!("{label} expected {expected}, got {actual}"),
-        );
-    }
-    Ok(path)
-}
-
+#[cfg(test)]
 pub(super) fn sha256_file(path: &Path) -> Result<String> {
-    sha256_file_with_cancel(path, &mut || false)
-}
-
-pub(super) fn sha256_file_with_cancel<C>(path: &Path, should_cancel: &mut C) -> Result<String>
-where
-    C: FnMut() -> bool,
-{
     let mut file = fs::File::open(path)
         .with_context(|| format!("failed to read artifact {}", path.display()))?;
     let mut digest = Sha256::new();
     let mut buffer = vec![0_u8; 1024 * 1024];
     loop {
-        if should_cancel() {
-            bail!("import cancelled");
-        }
         let bytes_read = std::io::Read::read(&mut file, &mut buffer)
             .with_context(|| format!("failed to read artifact {}", path.display()))?;
         if bytes_read == 0 {
@@ -524,20 +389,6 @@ where
 
 pub(super) fn sha256_bytes(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
-}
-
-pub(super) fn validate_sha256(value: &str, label: &str) -> Result<()> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return grt_err(
-            "INVALID_VALUE",
-            format!("{label} must be a lowercase SHA-256"),
-        );
-    }
-    Ok(())
 }
 
 pub(super) fn reverse_complement(sequence: &str) -> String {

@@ -1,5 +1,6 @@
 //! Optional measured-source capability; no remote path or environment probing.
 use super::*;
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 
 const PROJECTION: &str = "metadata/refinement/source_evidence.json";
@@ -405,7 +406,7 @@ pub(super) fn validate<C>(
     tables: &HashMap<&'static str, TsvTable>,
     manifest: &Value,
     server: &Value,
-    observed: &BTreeMap<String, String>,
+    observed: &BTreeSet<String>,
     cancel: &mut C,
 ) -> Result<HashMap<String, Value>>
 where
@@ -425,63 +426,62 @@ where
     if text(capability, "file")? != PROJECTION {
         return fail("unexpected source evidence capability path");
     }
-    validate_artifact(
-        root,
-        PROJECTION,
-        text(capability, "sha256")?,
-        "source evidence projection",
-    )?;
+    required_bundle_file(root, PROJECTION, "source evidence projection")?;
     let proof = read_json(root, PROJECTION)?;
     let recipe = &proof["recipe"];
     if proof["schema"] != "cgat.refinement-source-evidence-projection"
         || proof["schema_version"] != 1
         || recipe["schema"] != "cgat.refinement-source-evidence-recipe"
         || recipe["schema_version"] != 1
-        || text(&proof, "generation_sha256")?
-            != sha256_bytes(q0_provenance::canonical(recipe)?.as_bytes())
         || recipe["tool"] != manifest["tool"]
         || recipe["run_id"] != manifest["run_id"]
-        || recipe["provenance_sha256"] != manifest["provenance_sha256"]
     {
         return fail("source evidence recipe/generation differs from accepted refinement");
     }
-    validate_sha256(
-        text(&proof, "source_receipt_sha256")?,
-        "source evidence receipt",
-    )?;
-    let files: BTreeMap<String, String> = serde_json::from_value(proof["files"].clone())?;
-    for (name, sha) in &files {
-        validate_sha256(sha, "measured source artifact")?;
-        if observed.get(name) != Some(sha) {
-            return fail("delivered source measurement changed or is missing");
+    let files: BTreeSet<String> = proof["files"]
+        .as_object()
+        .context("source evidence files must be an object")?
+        .keys()
+        .cloned()
+        .collect();
+    for name in &files {
+        validate_relpath(name, "measured source artifact")?;
+        if !observed.contains(name) {
+            return fail("delivered source measurement is missing");
         }
     }
-    let frozen: BTreeMap<String, String> =
-        serde_json::from_value(recipe["annotation_files"].clone())?;
-    for (name, sha) in &frozen {
-        validate_sha256(sha, "frozen source annotation input")?;
-        if name != "cen/library.fa" && observed.get(name) != Some(sha) {
-            return fail("delivered annotation rules differ from measured snapshot");
+    let frozen: BTreeSet<String> = recipe["annotation_files"]
+        .as_object()
+        .context("source evidence annotation_files must be an object")?
+        .keys()
+        .cloned()
+        .collect();
+    for name in &frozen {
+        validate_relpath(name, "frozen source annotation input")?;
+        if name != "cen/library.fa" && !observed.contains(name) {
+            return fail("delivered annotation rules are missing");
         }
     }
     let report = read_json(root, "report/manifest.json")?;
-    let report_files: BTreeMap<String, String> = serde_json::from_value(report["files"].clone())?;
-    let actual_report: BTreeMap<String, String> = observed
+    let report_files: BTreeSet<String> = report["files"]
+        .as_object()
+        .context("report manifest files must be an object")?
+        .keys()
+        .cloned()
+        .collect();
+    let actual_report: BTreeSet<String> = observed
         .iter()
-        .filter_map(|(name, sha)| {
+        .filter_map(|name| {
             name.strip_prefix("report/")
                 .filter(|name| *name != "manifest.json")
-                .map(|name| (name.into(), sha.clone()))
+                .map(Into::into)
         })
         .collect();
     if report["schema"] != "cgat.refinement-report"
         || report["schema_version"] != 1
         || report_files != actual_report
-        || report["binding"]["provenance_sha256"] != manifest["provenance_sha256"]
-        || report["binding"]["source_evidence_receipt_sha256"] != proof["source_receipt_sha256"]
-        || report["binding"]["source_evidence_generation_sha256"] != proof["generation_sha256"]
     {
-        return fail("report and measured-source provenance differ");
+        return fail("report and measured-source inventory differ");
     }
     let summary = read_json(root, "report/summary.json")?;
     if summary["source_evidence"]["sources"] != proof["sources"] {
@@ -496,12 +496,22 @@ where
             return fail("invalid/duplicate accepted source catalog");
         }
         if text(row, "origin")?.starts_with("refinement:") {
-            patches.insert(key, serde_json::json!({"dataset": row["dataset"], "contig": row["contig"], "length": row["length"], "fasta_sha256": row["fasta_sha256"]}));
+            patches.insert(
+                key,
+                serde_json::json!({"dataset": row["dataset"], "contig": row["contig"], "length": row["length"]}),
+            );
         }
     }
     let mut declared = BTreeMap::new();
     for row in array(recipe, "patch_sources")? {
-        if declared.insert(source(row)?, row.clone()).is_some() {
+        let key = source(row)?;
+        if declared
+            .insert(
+                key,
+                serde_json::json!({"dataset": row["dataset"], "contig": row["contig"], "length": row["length"]}),
+            )
+            .is_some()
+        {
             return fail("duplicate measured patch source");
         }
     }
@@ -517,16 +527,6 @@ where
         )?,
         "measured reference",
     )?;
-    let fasta = field(reference, "fasta_relpath")?;
-    validate_sha256(
-        text(recipe, "reference_sha256")?,
-        "measured original reference",
-    )?;
-    if root.join(fasta).is_file()
-        && observed.get(fasta).map(String::as_str) != Some(text(recipe, "reference_sha256")?)
-    {
-        return fail("delivered reference differs from measured original reference");
-    }
     let mut datasets: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
     for ((dataset, contig), row) in &patches {
         datasets
@@ -536,7 +536,7 @@ where
     }
     let mut hits = HashMap::new();
     for (dataset, queries) in datasets {
-        if !files.contains_key(&format!("runs/{dataset}_vs_ref/result.paf")) {
+        if !files.contains(&format!("runs/{dataset}_vs_ref/result.paf")) {
             return fail("measured patch reference PAF is missing");
         }
         for (contig, records) in paf_hits(root, &dataset, &queries, &reference_records, cancel)? {
@@ -592,7 +592,6 @@ where
         let annotations = serde_json::json!({"tel": if !enabled("tel")? { "disabled" } else if tel_rules.is_empty() { "no_rules" } else { "scanned" },
             "cen": if !enabled("cen")? { "disabled" } else if cen_entries.iter().any(|row| row.get("chr_name").is_some_and(|name| name == "*" || name == chromosome)) { "scanned" } else { "no_chr_library" }});
         if row["length"] != patch["length"]
-            || row["fasta_sha256"] != patch["fasta_sha256"]
             || text(row, "ref_alignment_status")? != status
             || number(row, "reference_hits")? != total
             || number(row, "hits_on_chromosome")? != on_chr
@@ -601,10 +600,10 @@ where
         {
             return fail("source status does not describe delivered measurements");
         }
-        if enabled("tel")? && !files.contains_key(&format!("tel/chr_{chromosome}/{}.tsv", key.0)) {
+        if enabled("tel")? && !files.contains(&format!("tel/chr_{chromosome}/{}.tsv", key.0)) {
             return fail("scanned patch telomere table is missing");
         }
-        if enabled("cen")? && !files.contains_key(&format!("cen/chr_{chromosome}/marks.tsv")) {
+        if enabled("cen")? && !files.contains(&format!("cen/chr_{chromosome}/marks.tsv")) {
             return fail("patch centromere scan state has no marks table");
         }
         placements.insert(

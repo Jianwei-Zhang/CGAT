@@ -466,10 +466,6 @@ where
                 format!("App Final Path references unknown chromosome {chr_name}"),
             );
         }
-        validate_sha256(
-            json_nonempty_str(chr, "q4_sha256", chr_name)?,
-            &format!("App Final Path {chr_name}.q4_sha256"),
-        )?;
         let segments = chr
             .get("segments")
             .and_then(Value::as_array)
@@ -618,36 +614,27 @@ where
     let q4_path = bundle_root.join(final_relpath);
     if fasta_available {
         if source_sequences.is_none() {
-            // Official App deliveries are closed over Final Path and q4 hashes.
-            // Validate the same FASTA grammar and both levels of SHA-256 while
-            // retaining only O(chromosomes) summaries, not O(genome) strings.
-            let (summaries, observed_hash) = read_fasta_summaries_with_sha256_and_cancel(
+            // Validate FASTA grammar and chromosome lengths in O(chromosomes) memory
+            // without redundant SHA-256 re-hashing of multi-GB assemblies.
+            let lengths = read_fasta_lengths_with_cancel(
                 &required_bundle_file(bundle_root, final_relpath, "App final FASTA")?,
                 "App q4 FASTA",
                 false,
                 should_cancel,
             )?;
-            if observed_hash != json_nonempty_str(manifest, "q4_artifact_sha256", "App manifest")? {
-                return grt_err(
-                    "CHECKSUM_MISMATCH",
-                    "App q4 artifact checksum differs from manifest",
-                );
-            }
             for chromosome in chromosomes {
                 if should_cancel() {
                     bail!("import cancelled");
                 }
                 let chr = chromosome.as_object().unwrap();
                 let name = json_str(chr, "chr", "App Final Path chromosome")?;
-                let summary = summaries.get(name).ok_or_else(|| {
+                let length = lengths.get(name).copied().ok_or_else(|| {
                     grt_anyhow(
                         "FINAL_PATH_MISMATCH",
                         format!("App q4 FASTA lacks chromosome {name}"),
                     )
                 })?;
-                if summary.length != final_lengths[name]
-                    || summary.sha256 != json_str(chr, "q4_sha256", name)?
-                {
+                if length != final_lengths[name] {
                     return grt_err(
                         "FINAL_PATH_MISMATCH",
                         format!("App q4 FASTA differs from Final Path for {name}"),
@@ -656,21 +643,13 @@ where
             }
             return Ok((final_lengths, None));
         }
-        // Reconstruction callers still need the actual sequences. Parsing and
-        // artifact hashing share one pass here too.
-        let (records, q4_observed_sha256) = read_fasta_with_sha256_and_cancel(
+        // Reconstruction callers still need the actual sequences.
+        let records = read_fasta_with_cancel(
             &required_bundle_file(bundle_root, final_relpath, "App final FASTA")?,
             "App q4 FASTA",
             false,
             should_cancel,
         )?;
-        if q4_observed_sha256 != json_nonempty_str(manifest, "q4_artifact_sha256", "App manifest")?
-        {
-            return grt_err(
-                "CHECKSUM_MISMATCH",
-                "App q4 artifact checksum differs from manifest",
-            );
-        }
         for chromosome in chromosomes {
             if should_cancel() {
                 bail!("import cancelled");
@@ -683,9 +662,7 @@ where
                     format!("App q4 FASTA lacks chromosome {name}"),
                 )
             })?;
-            if sequence.len() != final_lengths[name]
-                || sha256_bytes(sequence.as_bytes()) != json_str(chr, "q4_sha256", name)?
-            {
+            if sequence.len() != final_lengths[name] {
                 return grt_err(
                     "FINAL_PATH_MISMATCH",
                     format!("App q4 FASTA differs from Final Path for {name}"),
@@ -769,7 +746,6 @@ pub(super) fn expected_stage_transitions(
 pub(super) fn validate_stage_status(
     bundle_root: &Path,
     table: &TsvTable,
-    q_hashes: &HashMap<String, String>,
     donor_sets: &HashMap<String, &TsvRow>,
     transitions: &[(&str, &str, &str)],
 ) -> Result<()> {
@@ -783,13 +759,10 @@ pub(super) fn validate_stage_status(
                 format!("stage transition must be {stage}:{input}->{output}"),
             );
         }
-        if field(row, "status")? != "success"
-            || q_hashes.get(*input).map(String::as_str) != Some(field(row, "q_input_sha256")?)
-            || q_hashes.get(*output).map(String::as_str) != Some(field(row, "q_output_sha256")?)
-        {
+        if field(row, "status")? != "success" {
             return grt_err(
-                "CHECKSUM_MISMATCH",
-                format!("stage {stage} q transition checksum mismatch"),
+                "INVALID_VALUE",
+                format!("stage {stage} did not succeed"),
             );
         }
         let donor_set_id = field(row, "donor_set_id")?;
@@ -799,10 +772,9 @@ pub(super) fn validate_stage_status(
                 format!("stage {stage} references unknown donor set"),
             );
         }
-        validate_artifact(
+        required_bundle_file(
             bundle_root,
             field(row, "checkpoint_relpath")?,
-            field(row, "checkpoint_sha256")?,
             &format!("stage {stage} checkpoint"),
         )?;
     }

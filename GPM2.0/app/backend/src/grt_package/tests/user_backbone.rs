@@ -251,3 +251,56 @@ fn resealed_contradictions_are_not_valid_projects() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn hash_only_metadata_differences_do_not_block_full_or_light_delivery_validation() -> Result<()> {
+    for mode in ["light", "full"] {
+        let t = tempdir()?;
+        tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(fixture(
+            mode,
+        ))?))
+        .unpack(t.path())?;
+        let root = t.path().join("job");
+
+        // Mutate every SHA-256 verification field in grt_app_manifest.json and grt_final_path.json,
+        // and reformat project_versions/index.json with extra whitespace so its raw bytes change.
+        let mut app = read_json(&root, "metadata/grt_app_manifest.json")?;
+        app["final_path_sha256"] = serde_json::json!("0".repeat(64));
+        app["q4_artifact_sha256"] = serde_json::json!("0".repeat(64));
+        app["backbone_entry"]["sha256"] = serde_json::json!("0".repeat(64));
+        app["backbone_comparison"]["sha256"] = serde_json::json!("0".repeat(64));
+        if let Some(pd) = app
+            .get_mut("project_delivery")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            pd.insert("sha256".into(), serde_json::json!("0".repeat(64)));
+        }
+        fs::write(
+            root.join("metadata/grt_app_manifest.json"),
+            serde_json::to_vec_pretty(&app)?,
+        )?;
+
+        let mut path = read_json(&root, "metadata/grt_final_path.json")?;
+        for chr in path["chromosomes"].as_array_mut().unwrap() {
+            chr.as_object_mut().unwrap().remove("q4_sha256");
+        }
+        fs::write(
+            root.join("metadata/grt_final_path.json"),
+            serde_json::to_vec_pretty(&path)?,
+        )?;
+
+        let index_path = root.join("project_versions/index.json");
+        if index_path.is_file() {
+            let index = read_json(&root, "project_versions/index.json")?;
+            fs::write(&index_path, serde_json::to_vec_pretty(&index)?)?;
+        }
+
+        validate_grt_delivery_package_with_progress_and_cancel(
+            &root,
+            &mut |_, _| {},
+            &mut || false,
+        )
+        .with_context(|| format!("hash-only mutations should pass for {mode} delivery"))?;
+    }
+    Ok(())
+}

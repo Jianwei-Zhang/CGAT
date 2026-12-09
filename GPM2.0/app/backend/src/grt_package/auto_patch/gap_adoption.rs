@@ -265,16 +265,6 @@ pub(in crate::grt_package) fn adopt(
         };
         let mut edits = Vec::new();
         for (id, list) in gaps {
-            let chr_sha = original["q4_sha256"]
-                .as_str()
-                .filter(|s| is_hash(s))
-                .context("missing original chromosome digest")?;
-            for c in &list {
-                let bytes = q0_provenance::canonical(&(&chr, chr_sha, c.gap_start, c.gap_end))?;
-                if c.gap != format!("gap-{}", &sha256_bytes(bytes.as_bytes())[..24]) {
-                    bail!("automatic Gap does not belong to this LGZ chromosome");
-                }
-            }
             if prior.contains(&id) {
                 for c in &list {
                     note(&mut review, c, "already_filled");
