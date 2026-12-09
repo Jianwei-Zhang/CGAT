@@ -29,6 +29,7 @@ except ModuleNotFoundError:
 
 RECIPE = "cgat.reads-to-fasta.v2"
 _FAST_STAT_MIN_BYTES = 1024 * 1024  # 1 MiB
+_PIGZ_MIN_INPUT_BYTES = 64 * 1024  # 64 KiB: avoid subprocess fork overhead on tiny fixtures
 _IO_BUFFER_BYTES = 4 * 1024 * 1024  # 4 MiB
 _BAD_SEQ_STR = re.compile(r"[^ACGTRYSWKMBDHVN]")
 _BAD_QUAL_STR = re.compile(r"[^\x21-\x7e]")
@@ -315,7 +316,65 @@ def read_records(stream):
         raise ToolError("reads file is empty or not FASTA/FASTQ")
 
 
-def prepare_fasta(inputs: list[str], destination_root: Path) -> dict:
+def _pigz_writer_threads(threads: int | None = None) -> int:
+    if threads is not None:
+        detected = int(threads)
+    else:
+        raw_granted = (os.environ.get("CGAT_REFINE_GRANTED_CPU") or "").strip()
+        if raw_granted.isascii() and raw_granted.isdecimal() and int(raw_granted) >= 1:
+            detected = int(raw_granted)
+        else:
+            try:
+                detected = len(os.sched_getaffinity(0))
+            except (AttributeError, OSError):
+                detected = os.cpu_count() or 1
+    return max(1, min(detected, 4))
+
+
+@contextmanager
+def _open_gzip_writer(path: Path, *, threads: int | None = None, use_pigz: bool = True):
+    """Stream-compress into a deterministic gzip file using pigz -1 -n when available."""
+    pigz = shutil.which("pigz") if use_pigz else None
+    with path.open("xb", buffering=_IO_BUFFER_BYTES) as raw_mapping:
+        if pigz:
+            pigz_threads = _pigz_writer_threads(threads)
+            proc = subprocess.Popen(
+                [pigz, "-1", "-n", "-p", str(pigz_threads)],
+                stdin=subprocess.PIPE,
+                stdout=raw_mapping,
+                stderr=subprocess.PIPE,
+                bufsize=_IO_BUFFER_BYTES,
+            )
+            assert proc.stdin is not None
+            finished_cleanly = False
+            try:
+                yield proc.stdin
+                if not proc.stdin.closed:
+                    proc.stdin.flush()
+                finished_cleanly = True
+            finally:
+                try:
+                    if not proc.stdin.closed:
+                        proc.stdin.close()
+                except OSError:
+                    pass
+                if not finished_cleanly and proc.poll() is None:
+                    proc.terminate()
+                stderr_data = proc.stderr.read() if proc.stderr is not None else b""
+                if proc.stderr is not None:
+                    proc.stderr.close()
+                rc = proc.wait()
+                if finished_cleanly and rc != 0:
+                    msg = stderr_data.decode("utf-8", errors="replace").strip()
+                    raise ToolError(f"failed to compress {path.name} with pigz: {msg or f'exit {rc}'}")
+            return
+        # Fixed gzip header makes the derived mapping content deterministic.
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_mapping, mtime=0, compresslevel=1) as compressed:
+            with io.BufferedWriter(compressed, buffer_size=1 << 20) as buffered:
+                yield buffered
+
+
+def prepare_fasta(inputs: list[str], destination_root: Path, *, threads: int | None = None) -> dict:
     """Combine a selected technology's files once, under the caller's workspace lock.
 
     Cache identity binds input bytes, paths/order, conversion recipe and outputs.
@@ -370,34 +429,33 @@ def prepare_fasta(inputs: list[str], destination_root: Path) -> dict:
     with tempfile.TemporaryDirectory(prefix=".reads-", dir=destination_root) as temporary:
         temporary = Path(temporary)
         reads_count, bases = 0, 0
+        use_pigz = sum(info["size"] for info in input_stats.values()) >= _PIGZ_MIN_INPUT_BYTES
         with (temporary / fasta_name).open("xb", buffering=_IO_BUFFER_BYTES) as output, (temporary / index_name).open("xb", buffering=_IO_BUFFER_BYTES) as index:
-            with (temporary / "read_ids.tsv.gz").open("xb", buffering=_IO_BUFFER_BYTES) as raw_mapping:
-                # Fixed gzip header makes the derived mapping content deterministic.
-                with gzip.GzipFile(filename="", mode="wb", fileobj=raw_mapping, mtime=0, compresslevel=1) as compressed:
-                    with io.TextIOWrapper(io.BufferedWriter(compressed, buffer_size=1 << 20), encoding="utf-8", newline="") as mapping:
-                        writer = csv.writer(mapping, delimiter="\t", lineterminator="\n")
-                        writer.writerow(("converted_id", "input_index", "record_index", "original_id"))
-                        key_prefix = key[:16]
-                        offset = 0
-                        for input_index, path in enumerate(paths, 1):
-                            count = 0
-                            with _open_reads_binary(path) as stream:
-                                for count, (original_id, sequence) in enumerate(_read_records_binary(stream), 1):
-                                    record_id = f"cgat_{key_prefix}_{input_index}_{count}"
-                                    rid_bytes = record_id.encode("ascii")
-                                    seq_len = len(sequence)
-                                    hdr_bytes = b">" + rid_bytes + b"\n"
-                                    output.write(hdr_bytes)
-                                    offset += len(hdr_bytes)
-                                    output.write(sequence)
-                                    output.write(b"\n")
-                                    index.write(f"{record_id}\t{seq_len}\t{offset}\t{seq_len}\t{seq_len + 1}\n".encode("ascii"))
-                                    offset += seq_len + 1
-                                    writer.writerow((record_id, input_index, count, original_id))
-                                    reads_count += 1
-                                    bases += seq_len
-                            if count == 0:
-                                raise ToolError(f"reads file has no records: {path}")
+            with _open_gzip_writer(temporary / "read_ids.tsv.gz", threads=threads, use_pigz=use_pigz) as compressed_bin:
+                with io.TextIOWrapper(compressed_bin, encoding="utf-8", newline="") as mapping:
+                    writer = csv.writer(mapping, delimiter="\t", lineterminator="\n")
+                    writer.writerow(("converted_id", "input_index", "record_index", "original_id"))
+                    key_prefix = key[:16]
+                    offset = 0
+                    for input_index, path in enumerate(paths, 1):
+                        count = 0
+                        with _open_reads_binary(path) as stream:
+                            for count, (original_id, sequence) in enumerate(_read_records_binary(stream), 1):
+                                record_id = f"cgat_{key_prefix}_{input_index}_{count}"
+                                rid_bytes = record_id.encode("ascii")
+                                seq_len = len(sequence)
+                                hdr_bytes = b">" + rid_bytes + b"\n"
+                                output.write(hdr_bytes)
+                                offset += len(hdr_bytes)
+                                output.write(sequence)
+                                output.write(b"\n")
+                                index.write(f"{record_id}\t{seq_len}\t{offset}\t{seq_len}\t{seq_len + 1}\n".encode("ascii"))
+                                offset += seq_len + 1
+                                writer.writerow((record_id, input_index, count, original_id))
+                                reads_count += 1
+                                bases += seq_len
+                        if count == 0:
+                            raise ToolError(f"reads file has no records: {path}")
             if output.tell() != offset:
                 raise ToolError("internal FASTA offset accounting mismatch")
         if any(file_identity(path) != expected for path, expected in identities.items()):

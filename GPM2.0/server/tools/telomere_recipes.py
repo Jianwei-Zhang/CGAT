@@ -35,6 +35,7 @@ from project_minimap import project_policy, mapping_flags
 from refinement_presets import effective as effective_degap, needs_degap_parts
 from refinement_read_subtraction import (
     find_verified_terminal_safe_pool,
+    find_verified_terminal_safe_residual,
     prepare_read_subtraction_for_conversions,
 )
 from refinement_reads import prepare_degap_parts, shared_cache
@@ -607,6 +608,13 @@ def execute(
                     policy=policy,
                     allow_step3_reuse=True,
                     threads=max(1, threads - 3),
+                ) or find_verified_terminal_safe_residual(
+                    conv,
+                    Path(parent.path),
+                    kind,
+                    policy=policy,
+                    allow_step3_reuse=True,
+                    threads=max(1, threads - 3),
                 )
                 pre_sigs = {
                     "ref_fasta": _source_signature(job / "ref.fa"),
@@ -685,6 +693,27 @@ def execute(
                     "reused": cached.reused,
                 }
             else:
+                direct_reads_path = conv["fasta"]
+                if active_cache is None and tool in {"teloclip", "telocomp"}:
+                    residual_spec = find_verified_terminal_safe_residual(
+                        conv,
+                        Path(parent.path),
+                        kind,
+                        policy=policy,
+                        allow_step3_reuse=True,
+                        threads=max(1, threads - 3),
+                    )
+                    if residual_spec is not None:
+                        direct_reads_path = str(residual_spec["output_fasta"])
+                        read_subtraction[kind] = {
+                            "mode": residual_spec["mode"],
+                            "receipt_path": str(residual_spec["receipt_path"]),
+                            "receipt_sha256": residual_spec["read_subtraction_receipt_sha256"],
+                            "output_fasta": str(residual_spec["output_fasta"]),
+                            "baseline_sha256": residual_spec["baseline_sha256"],
+                            "motif": None,
+                            "reused_from_step3": bool(residual_spec["reused_from_step3"]),
+                        }
                 pipeline = [
                     [
                         mapper,
@@ -696,7 +725,7 @@ def execute(
                         "-t",
                         str(max(1, threads - 3)),
                         "ref.fa",
-                        conv["fasta"],
+                        direct_reads_path,
                     ],
                     [sam, "view", "-h", "-L", "targets.bed", "-"],
                     filt,
