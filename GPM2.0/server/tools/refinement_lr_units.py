@@ -25,6 +25,7 @@ try:
     from refinement_tools import fingerprint
     from post_lgz_degap import digest,stat_key,atomic_json
     from refinement_path import PathError
+    from runtime_verification import FAST_STAT_MIN_BYTES, strict_verify
     from workspace_migration import sync_directories
 except ModuleNotFoundError:
     from .workspace_layout import automatic_dir, native_request_root
@@ -32,6 +33,7 @@ except ModuleNotFoundError:
     from .refinement_tools import fingerprint
     from .post_lgz_degap import digest,stat_key,atomic_json
     from .refinement_path import PathError
+    from .runtime_verification import FAST_STAT_MIN_BYTES, strict_verify
     from .workspace_migration import sync_directories
 
 OWNER = "native_owner.json"
@@ -63,6 +65,19 @@ def gate(request,iteration,body):
             'if [ "$cgat_lr_state" -eq 1 ]; then\n'+body+"\n"+callback("commit")+"\nfi\n")
 
 
+def _sort_parallelism() -> int:
+    raw = os.environ.get("GPM_TASK_THREADS")
+    threads = None
+    if raw:
+        try:
+            threads = int(raw)
+        except ValueError:
+            threads = None
+    if threads is None or threads < 1:
+        threads = os.cpu_count() or 1
+    return max(1, min(4, threads))
+
+
 def best_match(script, source, target=256 << 20, *, stdout=None):
     """The native vote uses all tags of one read (field before the first colon)."""
     source = Path(source)
@@ -73,7 +88,8 @@ def best_match(script, source, target=256 << 20, *, stdout=None):
         return
     with tempfile.TemporaryDirectory(prefix='.lr-best-', dir=source.parent) as tmp:
         ordered, batch = Path(tmp)/'ordered', Path(tmp)/'batch'
-        subprocess.run(['sort', '-s', '-t:', '-k1,1', '-S', '128M', '--parallel=1',
+        parallel = _sort_parallelism()
+        subprocess.run(['sort', '-s', '-t:', '-k1,1', '-S', '512M', f'--parallel={parallel}',
                         '-T', tmp, '-o', ordered, '--', source], env={**os.environ, 'LC_ALL':'C'}, check=True)
         with ordered.open('rb') as rows, batch.open('w+b') as part:
             previous = None
@@ -257,10 +273,26 @@ class LrUnits:
         cached = self.find(key,binding)
         if cached is None: return 1
         receipt,producer = cached
+        strict = strict_verify()
+        restored_verified = {}
         for name,destination in self.outputs(number).items():
-            shutil.copyfile(receipt.parent/name,destination)
-            if digest(destination) != producer["artifacts"][name]: raise PathError("LR replayed output differs from its producer")
-        self.publish(number,begin,producer= cached)
+            source = receipt.parent/name
+            before = stat_key(source)
+            linked = False
+            if not strict and before[2] >= FAST_STAT_MIN_BYTES:
+                try:
+                    os.link(source,destination)
+                    linked = True
+                except OSError:
+                    shutil.copyfile(source,destination)
+            else:
+                shutil.copyfile(source,destination)
+            if linked and not strict and stat_key(destination) == before and stat_key(source) == before:
+                pass
+            elif digest(destination) != producer["artifacts"][name]:
+                raise PathError("LR replayed output differs from its producer")
+            restored_verified[name] = (producer["artifacts"][name], stat_key(destination))
+        self.publish(number,begin,producer=cached,verified_outputs=None if strict else restored_verified)
         print(f"[CGAT LR ITERATION REUSED] iteration={number}",flush=True)
         return 0
 
@@ -270,40 +302,94 @@ class LrUnits:
         print(f"[CGAT LR ITERATION COMPLETE] iteration={number}",flush=True)
         return 0
 
-    def publish(self,number,begin,*,producer=None):
+    def publish(self,number,begin,*,producer=None,verified_outputs=None):
+        strict = strict_verify()
         binding,identities = self.input_data(number)
         if binding != begin["binding"] or identities != begin["identities"]:
             raise PathError("LR processing stage consumed changing inputs")
         key = fingerprint(binding)
         temporary = self.directory/("incomplete-"+key+"-"+uuid.uuid4().hex); temporary.mkdir()
-        result = output_result(self.outputs(number),self.request["chromosomes"])
-        artifacts,origin = {},None
-        for name,path in self.outputs(number).items():
-            fact,before = file_fact(path)
-            try: os.link(path,temporary/name)
-            except OSError: shutil.copyfile(path,temporary/name)
-            if digest(temporary/name) != fact["sha256"] or stat_key(path)[:4] != before[:4]:
+        output_paths = self.outputs(number)
+        precomputed_facts = {}
+        if (not strict and producer is not None and verified_outputs is not None
+                and all(name in verified_outputs
+                        and stat_key(output_paths[name]) == verified_outputs[name][1]
+                        for name in OUTPUTS)):
+            result = producer[1]["result"]
+            for name in OUTPUTS:
+                precomputed_facts[name] = verified_outputs[name]
+        elif not strict:
+            result, precomputed_facts = _output_result_and_facts(output_paths,self.request["chromosomes"])
+        else:
+            result = output_result(output_paths,self.request["chromosomes"])
+        artifacts,origin,verified_stats = {},None,{}
+        for name,path in output_paths.items():
+            if not strict and name in precomputed_facts:
+                expected_sha, before = precomputed_facts[name]
+                if stat_key(path) != before:
+                    raise PathError("LR iteration output changed while sealing")
+            else:
+                fact,before = file_fact(path)
+                expected_sha = fact["sha256"]
+            target = temporary/name
+            linked = False
+            try:
+                os.link(path,target)
+                linked = True
+            except OSError:
+                shutil.copyfile(path,target)
+            if linked and not strict and stat_key(target) == before and stat_key(path) == before:
+                pass
+            elif digest(target) != expected_sha or stat_key(path)[:4] != before[:4]:
                 raise PathError("LR iteration output changed while sealing")
-            artifacts[name] = fact["sha256"]
+            artifacts[name] = expected_sha
+            verified_stats[name] = (expected_sha, stat_key(target))
         if producer:
             receipt,previous = producer
             shutil.copyfile(receipt,temporary/"producer.json")
             if checked_json(self.root,temporary/"producer.json") != previous or previous["result"] != result:
                 raise PathError("LR original producer changed during replay")
+            producer_sha = digest(temporary/"producer.json")
             origin = {"run_id":previous["run_id"],"receipt":receipt.relative_to(self.root).as_posix(),
-                      "receipt_sha256":digest(temporary/"producer.json")}
-            artifacts["producer.json"] = origin["receipt_sha256"]
+                      "receipt_sha256":producer_sha}
+            artifacts["producer.json"] = producer_sha
+            verified_stats["producer.json"] = (producer_sha, stat_key(temporary/"producer.json"))
         value = {"schema":SCHEMA,"schema_version":1,"status":"completed","tool":"lrgapcloser","run_id":self.run_id,
                  "key":key,"binding":binding,"origin":origin,"result":result,"artifacts":artifacts,
                  "execution":{"computed":producer is None,"returncode":0,"seconds":time.monotonic()-begin["started"],
                               "producer_seconds":producer[1]["execution"]["seconds"] if producer else None}}
-        validate_bundle(self.root,temporary/RECEIPT,value,self.request["chromosomes"],receipt_required=False)
+        validate_bundle(
+            self.root,temporary/RECEIPT,value,self.request["chromosomes"],
+            receipt_required=False,
+            verified_artifacts=None if strict else verified_stats,
+            verified_result=None if strict else result,
+        )
         for name in artifacts:
             with (temporary/name).open("rb") as stream: os.fsync(stream.fileno())
         seal(temporary/RECEIPT,value)
         final = self.directory/key
         if final.exists() or final.is_symlink(): raise PathError("LR iteration completed twice")
         os.rename(temporary,final); sync_directories(self.directory)
+
+
+def _output_result_and_facts(files, names):
+    try:
+        from refinement_native_checkpoint import fasta_facts
+    except ModuleNotFoundError:
+        from .refinement_native_checkpoint import fasta_facts
+    fasta_sha, records, fasta_before = fasta_facts(files["gapclosed.fasta"], names)
+    info_path = files["info_filter2"]
+    info_fact, info_before = file_fact(info_path)
+    with info_path.open() as stream:
+        rows = sum(bool(line.strip()) for line in stream)
+    if stat_key(info_path) != info_before:
+        raise PathError("LR iteration output changed while sealing")
+    result = {"outcome":"completed_iteration","assembly":records,"info_rows":rows,"info_sha256":info_fact["sha256"]}
+    facts = {
+        "gapclosed.fasta": (fasta_sha, fasta_before),
+        "info_filter2": (info_fact["sha256"], info_before),
+    }
+    return result, facts
 
 
 def output_result(files,names):
@@ -316,16 +402,26 @@ def output_result(files,names):
     return {"outcome":"completed_iteration","assembly":records,"info_rows":rows,"info_sha256":digest(files["info_filter2"])}
 
 
-def validate_bundle(root,receipt,value,names,*,receipt_required=True):
+def validate_bundle(root,receipt,value,names,*,receipt_required=True,verified_artifacts=None,verified_result=None):
     expected = set(OUTPUTS)|({"producer.json"} if value["origin"] else set())
     if set(value["artifacts"]) != expected or value["execution"].get("returncode") != 0:
         raise PathError("LR terminal iteration artifact/exit closure is incomplete")
-    files = []
+    strict = strict_verify()
+    files, outputs_verified = [], True
     for name,sha in value["artifacts"].items():
         path = owned(root,receipt.parent/name)
-        if digest(path) != sha: raise PathError("LR unit artifact changed")
+        entry = None if (strict or verified_artifacts is None) else verified_artifacts.get(name)
+        if entry is not None and entry[0] == sha and stat_key(path) == entry[1]:
+            pass
+        else:
+            if name in OUTPUTS:
+                outputs_verified = False
+            if digest(path) != sha: raise PathError("LR unit artifact changed")
         files.append(path)
-    if output_result({name:receipt.parent/name for name in OUTPUTS},names) != value["result"]:
+    if not strict and verified_result is not None and verified_artifacts is not None and outputs_verified:
+        if verified_result != value["result"]:
+            raise PathError("LR unit output no longer reproduces its result")
+    elif output_result({name:receipt.parent/name for name in OUTPUTS},names) != value["result"]:
         raise PathError("LR unit output no longer reproduces its result")
     if value["origin"]:
         origin = value["origin"]; previous = checked_json(root,receipt.parent/"producer.json")
@@ -384,9 +480,14 @@ def capture_units(root,run_id,code,*,required=False):
         number = unit["iteration"]; actual.append(number)
         files += validate_bundle(root,receipt,value,request["chromosomes"])
         consumed = {"gapclosed.fasta":output/f"iteration-{number}/gapclosed.fasta","info_filter2":output/f"iteration-{number}/tmp/info_filter2"}
+        strict = strict_verify()
         for name,path in consumed.items():
             path = owned(root,path)
-            if digest(path) != value["artifacts"][name]: raise PathError("LR consumed iteration output changed")
+            sealed_copy = receipt.parent/name
+            if not strict and stat_key(path) == stat_key(sealed_copy):
+                pass
+            elif digest(path) != value["artifacts"][name]:
+                raise PathError("LR consumed iteration output changed")
             files.append(path)
     if actual != iterations or not actual: raise PathError("LR units do not cover every completed iteration")
     return list(dict.fromkeys(files))

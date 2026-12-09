@@ -17,9 +17,9 @@ import re
 from typing import Iterable, Protocol
 
 try:
-    from runtime_verification import RuntimeIdentity
+    from runtime_verification import FAST_STAT_MIN_BYTES, RuntimeIdentity, strict_verify
 except ModuleNotFoundError:
-    from .runtime_verification import RuntimeIdentity
+    from .runtime_verification import FAST_STAT_MIN_BYTES, RuntimeIdentity, strict_verify
 
 BLOCK = 1024 * 1024
 SCHEMA = "cgat.refined-final-path"
@@ -270,10 +270,13 @@ def build_final_path(baseline: dict, catalog: Catalog, edits: list[Edit], *, too
              "baseline": {"final_path_sha256": identity(baseline), "assembly_sha256": baseline_artifact_sha256},
              "recipe_sha256": recipe_sha256, "original_gaps": [asdict(gap) for gap in gaps],
              "edits": [], "chromosomes": []}
+    total_baseline_bp = sum(record["length"] for record in records.values())
+    allow_untouched_fast = (not strict_verify()) and total_baseline_bp >= FAST_STAT_MIN_BYTES
     all_segment_ids = set()
     for name, record in records.items():
+        chr_edits = grouped[name]
         cursor, output_cursor, segments, lifts = 0, 0, [], []
-        for edit in sorted(grouped[name], key=lambda row: (row.start, row.end, row.edit_id)):
+        for edit in sorted(chr_edits, key=lambda row: (row.start, row.end, row.edit_id)):
             if edit.start < cursor:
                 raise PathError("overlapping refinement edits require explicit joint normalization")
             retained = path_slice(record["segments"], cursor, edit.start)
@@ -299,34 +302,57 @@ def build_final_path(baseline: dict, catalog: Catalog, edits: list[Edit], *, too
                           "output_start": output_cursor, "output_end": output_cursor + record["length"] - cursor})
         if not segments:
             raise PathError("refinement cannot remove an entire chromosome")
-        length, sha256 = 0, hashlib.sha256()
-        for segment in segments:
-            if segment["segment_id"] in all_segment_ids:
-                raise PathError("duplicate output segment identity")
-            all_segment_ids.add(segment["segment_id"])
-            segment["output_start"] = length
-            for block in segment_blocks(segment, catalog):
-                sha256.update(block)
-                length += len(block)
-            segment["output_end"] = length
-        final["chromosomes"].append({"chr": name, "length": length, "sha256": sha256.hexdigest(),
+        if (not chr_edits and allow_untouched_fast
+                and integer(record.get("length"), minimum=1)
+                and isinstance(record.get("sha256"), str)
+                and re.fullmatch(r"[0-9a-f]{64}", record["sha256"])):
+            length = 0
+            for segment in segments:
+                if segment["segment_id"] in all_segment_ids:
+                    raise PathError("duplicate output segment identity")
+                all_segment_ids.add(segment["segment_id"])
+                seg_length = segment.get("length")
+                if not integer(seg_length, minimum=1):
+                    raise PathError("invalid path segment length")
+                segment["output_start"] = length
+                length += seg_length
+                segment["output_end"] = length
+            if length != record["length"]:
+                raise PathError("Final Path untouched chromosome length mismatch")
+            chr_sha256 = record["sha256"]
+        else:
+            length, sha256 = 0, hashlib.sha256()
+            for segment in segments:
+                if segment["segment_id"] in all_segment_ids:
+                    raise PathError("duplicate output segment identity")
+                all_segment_ids.add(segment["segment_id"])
+                segment["output_start"] = length
+                for block in segment_blocks(segment, catalog):
+                    sha256.update(block)
+                    length += len(block)
+                segment["output_end"] = length
+            chr_sha256 = sha256.hexdigest()
+        final["chromosomes"].append({"chr": name, "length": length, "sha256": chr_sha256,
                                      "segments": segments, "coordinate_lift": lifts})
     return final
 
 
-def write_assembly(final_path: dict, catalog: Catalog, destination: Path, *, remaining=None) -> None:
+def write_assembly(final_path: dict, catalog: Catalog, destination: Path, *, remaining=None) -> str:
     """Write only reconstructed path sequence; caller atomically publishes staging."""
     if final_path.get("schema") != SCHEMA or final_path.get("schema_version") != VERSION:
         raise PathError("unsupported refined Final Path")
     # If requested, collect residual N intervals from the same verified output blocks.
     edit_gaps = {e["edit_id"]: e["gap_ids"] for e in final_path["edits"]} if remaining is not None else {}
+    file_sha = hashlib.sha256()
     # Exclusive creation ensures this function cannot overwrite a previous result.
     with destination.open("xb") as stream:
         for chromosome in final_path["chromosomes"]:
             name = chromosome["chr"]
             if not name or re.search(r"\s|[\x00-\x1f\x7f]", name):
                 raise PathError("invalid chromosome name")
-            stream.write(b">" + name.encode("utf-8") + b"\n")
+            header = b">" + name.encode("utf-8") + b"\n"
+            stream.write(header)
+            file_sha.update(header)
             intervals = []
             length, sha256, pending = 0, hashlib.sha256(), b""
             for segment in chromosome["segments"]:
@@ -338,18 +364,23 @@ def write_assembly(final_path: dict, catalog: Catalog, destination: Path, *, rem
                     data = pending + block
                     stop = len(data) // 60 * 60
                     if stop:
-                        stream.write(b"\n".join(data[index:index + 60] for index in range(0, stop, 60)) + b"\n")
+                        chunk = b"\n".join(data[index:index + 60] for index in range(0, stop, 60)) + b"\n"
+                        stream.write(chunk)
+                        file_sha.update(chunk)
                     pending = data[stop:]
                     length += len(block)
                     sha256.update(block)
                 if segment.get("output_end") != length:
                     raise PathError("Final Path segment output length mismatch")
             if pending:
-                stream.write(pending + b"\n")
+                tail = pending + b"\n"
+                stream.write(tail)
+                file_sha.update(tail)
             if length != chromosome["length"] or sha256.hexdigest() != chromosome["sha256"]:
                 raise PathError("Final Path changed during reconstruction")
             if remaining is not None:
                 remaining.extend(_attribute_n_runs(chromosome, intervals, final_path["original_gaps"], edit_gaps))
+    return file_sha.hexdigest()
 
 
 def lift_interval(chromosome: dict, start: int, end: int) -> tuple[int, int] | None:

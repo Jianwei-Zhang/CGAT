@@ -24,6 +24,7 @@ try:
     from refinement_tools import fingerprint
     from refinement_path import PathError
     from run_orchestration import OrchestrationContractError
+    from runtime_verification import FAST_STAT_MIN_BYTES, strict_verify
     from workspace_migration import sync_directories
 except ModuleNotFoundError:
     from .refinement_short_island import validate_receipt
@@ -33,6 +34,7 @@ except ModuleNotFoundError:
     from .refinement_tools import fingerprint
     from .refinement_path import PathError
     from .run_orchestration import OrchestrationContractError
+    from .runtime_verification import FAST_STAT_MIN_BYTES, strict_verify
     from .workspace_migration import sync_directories
 
 NO_FILL = "Job execution completed but did not produce expected results"
@@ -58,7 +60,7 @@ def family_artifact_name(name):
     return isinstance(name, str) and (name in FAMILY_FILES or (Path(name).name == name and "\\" not in name and name.endswith(".final.fa")))
 
 
-def family_result(directory):
+def family_result(directory, *, verified_artifacts=None):
     """Read the pinned upstream terminal manifest, not heuristic log strings."""
     path = directory / FAMILY
     if path.is_symlink() or not path.is_file():
@@ -80,11 +82,17 @@ def family_result(directory):
             status != "closed" or integration != "junction-integration.fa"
             or not {integration, "junction-evidence.json"} <= set(artifacts)))):
         raise PathError("DEGAP family junction artifacts disagree")
+    strict = strict_verify()
     for name, sha in artifacts.items():
         if not family_artifact_name(name):
             raise PathError("unexpected DEGAP family artifact role")
         source = directory / name
-        if source.is_symlink() or not source.is_file() or digest(source) != sha:
+        if source.is_symlink() or not source.is_file():
+            raise PathError("DEGAP family artifact changed: " + name)
+        entry = None if (strict or verified_artifacts is None) else verified_artifacts.get("outputs/" + name)
+        if entry is not None and entry[0] == sha and stat_key(source) == entry[1]:
+            continue
+        if digest(source) != sha:
             raise PathError("DEGAP family artifact changed: " + name)
     validate_receipt(value)
     bridge = value.get("bridge") or {}
@@ -102,17 +110,17 @@ def family_result(directory):
     return value
 
 
-def output_names(directory):
+def output_names(directory, *, verified_artifacts=None):
     if (directory / FAMILY).is_file():
-        return sorted({FAMILY, *LOGS, *family_result(directory)["artifacts"]})
+        return sorted({FAMILY, *LOGS, *family_result(directory, verified_artifacts=verified_artifacts)["artifacts"]})
     return [name for name in LOGS if (directory / name).exists() or (directory / name).is_symlink()] + sorted(path.name for path in directory.glob("*.final.fa"))
 
 
-def outcome(directory, result, *, selected=None, family=False):
+def outcome(directory, result, *, selected=None, family=False, verified_artifacts=None):
     if not terminal(result):
         raise PathError("DEGAP nonterminal child cannot be sealed")
     if family:
-        value = family_result(directory)
+        value = family_result(directory, verified_artifacts=verified_artifacts)
         closed = value["status"] == "closed"
         if closed != (result["status"] == "success") or (not closed and result.get("error") != "Family search ended: " + value["status"]):
             raise PathError("DEGAP family state disagrees with scheduler outcome")
@@ -363,7 +371,8 @@ class DegapUnits:
         temporary.mkdir()
         seal(temporary / "attempt.json", {"binding": binding, "job_dir": str(directory), "event": "child_started"})
         cached, started = self.find(key, binding), time.monotonic()
-        origin, original_seconds = None, None
+        strict = strict_verify()
+        origin, original_seconds, restored_verified = None, None, {}
         if cached is None:
             native_result = _ORIGINAL(executor, job_info)
             seal(temporary / "native_result.json", native_result)
@@ -377,13 +386,27 @@ class DegapUnits:
                 raise PathError("DEGAP unit producer changed during restore")
             for name in producer["outputs"]:
                 source = owned(self.root, receipt.parent / "outputs" / name)
-                shutil.copyfile(source, directory / name)
-                if digest(directory / name) != producer["artifacts"]["outputs/" + name]:
+                target = directory / name
+                before = stat_key(source)
+                linked = False
+                if not strict and before[2] >= FAST_STAT_MIN_BYTES:
+                    try:
+                        os.link(source, target)
+                        linked = True
+                    except OSError:
+                        shutil.copyfile(source, target)
+                else:
+                    shutil.copyfile(source, target)
+                if linked and not strict and stat_key(target) == before and stat_key(source) == before:
+                    pass
+                elif digest(target) != producer["artifacts"]["outputs/" + name]:
                     raise PathError("DEGAP restored consumer changed")
+                restored_verified["outputs/" + name] = (producer["artifacts"]["outputs/" + name], stat_key(target))
             original_seconds = producer["native_result"]["elapsed_time"]
             native_result = {**producer["native_result"], "job_name": job["job_name"], "job_dir": str(directory),
                              "elapsed_time": time.monotonic() - started}
-            result = outcome(directory, native_result, family=job["direction"] == "bidirectional")
+            result = outcome(directory, native_result, family=job["direction"] == "bidirectional",
+                             verified_artifacts=None if strict else restored_verified)
             if result != producer["result"]:
                 raise PathError("DEGAP restored native consumer differs from producer")
             origin = {"run_id": producer["run_id"], "receipt": receipt.relative_to(self.root).as_posix(),
@@ -391,25 +414,47 @@ class DegapUnits:
         if any((path.exists() or path.is_symlink()) if before is None else stat_key(path) != before
                for path, before in identities.items()):
             raise PathError("DEGAP prepared input changed during child execution")
-        outputs, artifacts = output_names(directory), {}
+        outputs = output_names(directory, verified_artifacts=None if (strict or cached is None) else restored_verified)
+        artifacts, verified_stats = {}, {}
         (temporary / "outputs").mkdir()
         for name in outputs:
             source = owned(self.root, directory / name)
-            fact, before = file_fact(source)
+            rel = "outputs/" + name
+            if cached is not None and not strict and rel in restored_verified and stat_key(source) == restored_verified[rel][1]:
+                expected_sha, before = restored_verified[rel]
+            else:
+                fact, before = file_fact(source)
+                expected_sha = fact["sha256"]
             target = temporary / "outputs" / name
-            shutil.copyfile(source, target)
-            if digest(target) != fact["sha256"] or stat_key(source) != before:
+            linked = False
+            if not strict and before[2] >= FAST_STAT_MIN_BYTES:
+                try:
+                    os.link(source, target)
+                    linked = True
+                except OSError:
+                    shutil.copyfile(source, target)
+            else:
+                shutil.copyfile(source, target)
+            if linked and not strict and stat_key(target) == before and stat_key(source) == before:
+                pass
+            elif digest(target) != expected_sha or stat_key(source) != before:
                 raise PathError("DEGAP child output changed while sealing")
-            artifacts["outputs/" + name] = fact["sha256"]
+            artifacts[rel] = expected_sha
+            verified_stats[rel] = (expected_sha, stat_key(target))
         if origin:
             artifacts["producer.json"] = origin["receipt_sha256"]
+            verified_stats["producer.json"] = (origin["receipt_sha256"], stat_key(temporary / "producer.json"))
         value = {"schema": SCHEMA, "schema_version": 1, "status": "completed", "tool": "degap", "run_id": self.run_id,
                  "key": key, "binding": binding, "origin": origin, "native_result": native_result, "result": result,
                  "outputs": outputs, "consumed_job": directory.relative_to(self.root).as_posix(), "artifacts": artifacts,
                  "execution": {"computed": origin is None, "seconds": time.monotonic() - started,
                                "producer_seconds": original_seconds if origin else native_result["elapsed_time"]}}
         # A bundle must reproduce the native consumer before it becomes reusable.
-        validate_bundle(self.root, temporary / RECEIPT, value, receipt_required=False)
+        validate_bundle(
+            self.root, temporary / RECEIPT, value,
+            receipt_required=False,
+            verified_artifacts=None if strict else verified_stats,
+        )
         for relative in artifacts:
             with (temporary / relative).open("rb") as stream:
                 os.fsync(stream.fileno())
@@ -429,7 +474,7 @@ class DegapUnits:
                                                      "receipt": (destination / RECEIPT).relative_to(self.root).as_posix()}}
 
 
-def validate_bundle(root, receipt, value, *, receipt_required=True):
+def validate_bundle(root, receipt, value, *, receipt_required=True, verified_artifacts=None):
     unit = value["binding"]["unit"]
     owner = value["run_id"]
     if not isinstance(owner, str) or not re.fullmatch(r"[0-9a-f]{32}", owner):
@@ -451,17 +496,24 @@ def validate_bundle(root, receipt, value, *, receipt_required=True):
     expected = {"outputs/" + name for name in outputs} | ({"producer.json"} if value["origin"] else set())
     if set(value["artifacts"]) != expected or not terminal(value["native_result"]):
         raise PathError("DEGAP unit artifacts/result are incomplete")
-    artifacts = []
+    strict = strict_verify()
+    artifacts, checked_stats = [], {}
     for name, sha in value["artifacts"].items():
         path = owned(root, receipt.parent / name)
-        if digest(path) != sha:
-            raise PathError("DEGAP unit artifact changed")
+        entry = None if (strict or verified_artifacts is None) else verified_artifacts.get(name)
+        if entry is not None and entry[0] == sha and stat_key(path) == entry[1]:
+            checked_stats[name] = entry
+        else:
+            if digest(path) != sha:
+                raise PathError("DEGAP unit artifact changed")
+            checked_stats[name] = (sha, stat_key(path))
         artifacts.append(path)
     saved_output = receipt.parent / "outputs"
-    if family and set(outputs) != {FAMILY, *LOGS, *family_result(saved_output)["artifacts"]}:
+    fam_verified = None if strict else checked_stats
+    if family and set(outputs) != {FAMILY, *LOGS, *family_result(saved_output, verified_artifacts=fam_verified)["artifacts"]}:
         raise PathError("DEGAP family terminal outputs are incomplete")
     preferred = value["result"]["analysis"]["selected"]
-    if outcome(saved_output, value["native_result"], selected=preferred, family=family) != value["result"]:
+    if outcome(saved_output, value["native_result"], selected=preferred, family=family, verified_artifacts=fam_verified) != value["result"]:
         raise PathError("DEGAP unit does not reproduce its native terminal consumer")
     if value["origin"]:
         producer = checked_json(root, receipt.parent / "producer.json")
@@ -522,12 +574,20 @@ def capture_units(root, run_id, code, *, required=False):
                 or value["native_result"].get("job_name") != unit["job_name"] or value["native_result"].get("job_dir") != str(directory)):
             raise PathError("DEGAP native result leaves its consumer job")
         artifacts += validate_bundle(root, receipt, value)
+        strict = strict_verify()
+        consumed_verified = {}
         for name in value["outputs"]:
             path = owned(root, directory / name)
-            if digest(path) != value["artifacts"]["outputs/" + name]:
+            sealed_copy = receipt.parent / "outputs" / name
+            expected_sha = value["artifacts"]["outputs/" + name]
+            if not strict and stat_key(path) == stat_key(sealed_copy):
+                pass
+            elif digest(path) != expected_sha:
                 raise PathError("DEGAP consumed native child output changed")
+            consumed_verified["outputs/" + name] = (expected_sha, stat_key(path))
             artifacts.append(path)
-        if outcome(directory, value["native_result"], family=row["unit"]["configuration"].get("direction") == "bidirectional") != value["result"]:
+        if outcome(directory, value["native_result"], family=row["unit"]["configuration"].get("direction") == "bidirectional",
+                   verified_artifacts=None if strict else consumed_verified) != value["result"]:
             raise PathError("DEGAP native consumer no longer selects the sealed result")
     return list(dict.fromkeys(artifacts))
 
