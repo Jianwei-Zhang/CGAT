@@ -544,7 +544,7 @@ def _prewarm_read_subtraction(root: Path, layout: WorkspaceLayout, final: dict, 
     """Pre-warm shared ReadSubtraction once at full batch threads before parallel tools spawn."""
     if "CGAT_RESOURCE_BROKER" in os.environ:
         return
-    sub_tools = [t for t in selected if t in ("degap", "tgsgapcloser")]
+    sub_tools = [t for t in selected if t in ("degap", "tgsgapcloser", "lrgapcloser")]
     if not sub_tools:
         return
     chroms = final.get("chromosomes") or ()
@@ -565,7 +565,7 @@ def _prewarm_read_subtraction(root: Path, layout: WorkspaceLayout, final: dict, 
         sub_mode = degap_params.get("read_subtraction", "auto")
         if sub_mode not in ("shadow", "auto"):
             return
-        prep_tool = "degap" if "degap" in sub_tools else "tgsgapcloser"
+        prep_tool = "degap" if "degap" in sub_tools else sub_tools[0]
         baseline_fasta = layout.path(final["q4_relpath"])
         with bounded_affinity(threads):
             pre_reads = prepare_native_reads(

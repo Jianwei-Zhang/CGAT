@@ -1065,12 +1065,15 @@ def find_verified_terminal_safe_pool(
             or b.get("conversion_key") != conversion_key
             or b.get("conversion_sha256") != conversion_sha
             or b.get("platform") != platform
+            or b.get("mode") != "auto"
             or b.get("policy") != normalized_policy
             or b.get("engine_sha256") != engine_sha
             or b.get("minimap2") != mapper_identity
         ):
             continue
-        if receipt.get("index_parts") != 1 or receipt.get("fail_closed_reason") is not None:
+        if receipt.get("mode") != "auto" or receipt.get("index_parts") != 1 or receipt.get("fail_closed_reason") is not None:
+            continue
+        if "status" in receipt and receipt.get("status") != "completed":
             continue
         if receipt.get("options", {}).get("minimap_filter") != want_filter:
             continue
@@ -1130,6 +1133,220 @@ def find_verified_terminal_safe_pool(
                 "read_subtraction_policy": dict(normalized_policy),
                 "reads": int(ts_info.get("reads") or 0),
                 "bp": int(ts_info.get("bp") or 0),
+            }
+        except Exception:
+            continue
+        if is_exact:
+            exact_match = spec
+            break
+        if ancestry_match is None:
+            ancestry_match = spec
+    return exact_match or ancestry_match
+
+
+def find_verified_terminal_safe_residual(
+    conversion: dict | Path | str,
+    baseline_fasta: Path | str,
+    platform: str | None = None,
+    *,
+    policy: dict | None = None,
+    allow_step3_reuse: bool = True,
+    threads: int = 8,
+) -> dict | None:
+    """Strictly read-only lookup for an already-computed verified ReadSubtraction residual FASTA.
+
+    Returns a verified ``pool_kind="filtered"`` spec dict ONLY when an existing
+    ``<converted_dir>/subtracted/<key>/read-subtraction.json`` passes all fail-closed checks:
+    - ``mode == "auto"`` (never ``shadow`` or ``off``) and not degraded (``index_parts == 1``,
+      ``fail_closed_reason is None``; if ``status`` is present it must be ``"completed"``),
+    - exact parent converted FASTA & ``conversion.json`` seal match,
+    - exact baseline SHA-256 match (or verified Step3->Step4 gap-interior-only ancestry when
+      ``allow_step3_reuse=True``),
+    - exact mapper policy & binary identity match,
+    - non-empty verified residual FASTA (``filtered_<platform>.fa``) + ``.fai``,
+    - verified ``terminal_safe`` proof (100% of chromosome-end terminal reads provably retained).
+
+    Returns ``None`` cleanly (zero errors, zero ReadSubtraction execution) when no matching
+    verified residual pool exists.
+    """
+    if platform is not None and platform not in ("hifi", "ont"):
+        return None
+    try:
+        _, read_sub = _load_degap_modules()
+        raw_parent = conversion["fasta"] if isinstance(conversion, dict) else conversion
+        parent_fasta = Path(raw_parent).resolve(strict=True)
+        parent_dir = parent_fasta.parent
+        conversion_json = parent_dir / "conversion.json"
+        parent_fai = Path(str(parent_fasta) + ".fai")
+        baseline_resolved = Path(baseline_fasta).resolve(strict=True)
+        if (
+            parent_fasta.is_symlink()
+            or not parent_fasta.is_file()
+            or conversion_json.is_symlink()
+            or not conversion_json.is_file()
+            or baseline_resolved.is_symlink()
+            or not baseline_resolved.is_file()
+        ):
+            return None
+        sub_root = parent_dir / "subtracted"
+        if sub_root.is_symlink() or not sub_root.is_dir():
+            return None
+        normalized_policy = dict(policy) if isinstance(policy, dict) else {}
+        raw_filter = normalized_policy.get("minimap_filter")
+        want_filter = (
+            read_sub._normalize_minimap_filter(raw_filter)
+            if raw_filter is not None and str(raw_filter).strip()
+            else None
+        )
+        conversion_key = parent_dir.name
+        conversion_sha = sha256_file(conversion_json)
+        baseline_sha = _resolve_baseline_sha256(baseline_resolved)
+        engine_sha = sha256_file(DEGAP_CORE_BIN / "ReadSubtraction.py")
+        mapper_identity = _minimap2_identity()
+        is_strict = strict_verify()
+        parent_fai_ok = not parent_fai.is_symlink() and parent_fai.is_file()
+        parent_fai_sha = sha256_file(parent_fai) if parent_fai_ok else None
+    except Exception:
+        return None
+
+    exact_match = None
+    ancestry_match = None
+    for cand in sorted(sub_root.iterdir()):
+        if cand.name.startswith(".") or cand.is_symlink() or not cand.is_dir():
+            continue
+        binding_path = cand / "cache-binding.json"
+        receipt_path = cand / "read-subtraction.json"
+        saved_binding = _read_regular_json(binding_path)
+        receipt = _read_regular_json(receipt_path)
+        if saved_binding is None or receipt is None:
+            continue
+        b = saved_binding.get("binding") or {}
+        cand_platform = b.get("platform")
+        if cand_platform not in ("hifi", "ont"):
+            continue
+        if platform is not None and cand_platform != platform:
+            continue
+        if (
+            b.get("schema") != CACHE_SCHEMA
+            or b.get("conversion_key") != conversion_key
+            or b.get("conversion_sha256") != conversion_sha
+            or b.get("mode") != "auto"
+            or b.get("policy") != normalized_policy
+            or b.get("engine_sha256") != engine_sha
+            or b.get("minimap2") != mapper_identity
+        ):
+            continue
+        if (
+            receipt.get("mode") != "auto"
+            or receipt.get("platform") != cand_platform
+            or receipt.get("index_parts") != 1
+            or receipt.get("fail_closed_reason") is not None
+        ):
+            continue
+        if "status" in receipt and receipt.get("status") != "completed":
+            continue
+        if receipt.get("options", {}).get("minimap_filter") != want_filter:
+            continue
+        out_info = receipt.get("output_fasta")
+        fai_info = receipt.get("output_fai")
+        ts_info = receipt.get("terminal_safe")
+        if (
+            not isinstance(out_info, dict)
+            or not out_info.get("path")
+            or not isinstance(out_info.get("sha256"), str)
+            or len(out_info["sha256"]) != 64
+            or not isinstance(fai_info, dict)
+            or not fai_info.get("path")
+            or not isinstance(fai_info.get("sha256"), str)
+            or len(fai_info["sha256"]) != 64
+            or not isinstance(ts_info, dict)
+            or not ts_info.get("path")
+            or not isinstance(ts_info.get("sha256"), str)
+            or len(ts_info["sha256"]) != 64
+        ):
+            continue
+        ts_dist = ts_info.get("distance_bp")
+        if type(ts_dist) is not int or ts_dist < DEFAULT_END_UNTOUCHED_BP:
+            continue
+        out_path = Path(out_info["path"])
+        fai_path = Path(fai_info["path"])
+        ts_path = Path(ts_info["path"])
+        if (
+            out_path.is_symlink()
+            or not out_path.is_file()
+            or out_path.stat().st_size <= 0
+            or out_path.resolve() == parent_fasta
+            or fai_path.is_symlink()
+            or not fai_path.is_file()
+            or ts_path.is_symlink()
+            or not ts_path.is_file()
+        ):
+            continue
+        counts = receipt.get("counts") or {}
+        if int(counts.get("output_reads") or 0) <= 0:
+            continue
+        cand_b_sha = b.get("baseline_sha256")
+        cand_b_raw = b.get("baseline_path")
+        if not isinstance(cand_b_sha, str) or len(cand_b_sha) != 64:
+            continue
+        is_exact = cand_b_sha == baseline_sha
+        if not is_exact:
+            if not allow_step3_reuse or not isinstance(cand_b_raw, str) or not cand_b_raw:
+                continue
+            cand_b_path = Path(cand_b_raw)
+            if cand_b_path.is_symlink() or not cand_b_path.is_file():
+                continue
+            try:
+                if _resolve_baseline_sha256(cand_b_path) != cand_b_sha:
+                    continue
+            except OSError:
+                continue
+            ok_anc, _ = verify_step3_to_step4_ancestry(
+                baseline_resolved,
+                cand_b_sha,
+                step3_baseline=cand_b_path,
+                step3_depth_summary=receipt.get("depth_summary"),
+                min_untouched_end_bp=DEFAULT_END_UNTOUCHED_BP,
+                audit_paralogs=True,
+                threads=threads,
+            )
+            if not ok_anc:
+                continue
+        try:
+            _verify_dir_no_symlinks(cand)
+            receipt_sha = sha256_file(receipt_path)
+            if saved_binding.get("receipt_sha256") != receipt_sha:
+                continue
+            read_sub.verify(
+                receipt,
+                platform=cand_platform,
+                output=out_path,
+                parent=parent_fasta,
+                baseline=baseline_resolved if is_exact else Path(cand_b_raw),
+                strict=is_strict,
+                verified_baseline_sha256=cand_b_sha,
+            )
+            spec = {
+                "pool_kind": "filtered",
+                "platform": cand_platform,
+                "mode": "auto",
+                "output_fasta": out_path,
+                "output_fasta_sha256": str(out_info["sha256"]),
+                "output_fai": fai_path,
+                "output_fai_sha256": str(fai_info["sha256"]),
+                "receipt_path": receipt_path,
+                "read_subtraction_receipt_sha256": receipt_sha,
+                "read_subtraction_policy": dict(normalized_policy),
+                "baseline_sha256": cand_b_sha,
+                "reused_from_step3": not is_exact,
+                "ids_gz_path": ts_path,
+                "ids_gz_sha256": str(ts_info["sha256"]),
+                "parent_fai_path": parent_fai if parent_fai_ok else None,
+                "parent_fai_sha256": parent_fai_sha,
+                "reads": int(counts.get("output_reads") or 0),
+                "bp": int(counts.get("output_bp") or 0),
+                "terminal_safe_reads": int(ts_info.get("reads") or 0),
+                "terminal_safe_bp": int(ts_info.get("bp") or 0),
             }
         except Exception:
             continue

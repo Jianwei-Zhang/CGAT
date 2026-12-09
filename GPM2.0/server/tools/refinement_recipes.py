@@ -407,6 +407,7 @@ def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir:
             if "tag_partitions" in overrides:
                 parameters["tag_partitions"] = overrides["tag_partitions"]
             recipe["parameters"] = parameters
+            lr_reads_path = paths[0]
             if read_subtraction:
                 recipe["read_subtraction"] = {
                     kind: {
@@ -419,12 +420,27 @@ def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir:
                     }
                     for kind, info in sorted(read_subtraction.items())
                 }
+                sub_info = read_subtraction.get(inputs["mode"])
+                if isinstance(sub_info, dict) and sub_info.get("mode") == "auto":
+                    parent_fa = sub_info.get("parent_fasta")
+                    out_fa_raw = sub_info.get("output_fasta")
+                    if parent_fa and out_fa_raw:
+                        out_fa = Path(out_fa_raw)
+                        if (
+                            Path(lr_reads_path).resolve() == Path(parent_fa).resolve()
+                            and not out_fa.is_symlink()
+                            and out_fa.is_file()
+                            and out_fa.stat().st_size > 0
+                        ):
+                            native_safe_path(out_fa)
+                            lr_reads_path = str(out_fa)
+                            inputs["selected"][inputs["mode"]] = [lr_reads_path]
             driver = (jobs_dir or native_dir.parent) / "native_driver.sh"
             native_safe_path(driver)
             environment["CGAT_LR_PROGRAM_DIR"] = str(prefix / "bin")
             recipe["driver_patch"] = definition["driver_patch"]
             recipe["driver_environment"] = {"CGAT_LR_PROGRAM_DIR": str(prefix / "bin")}
-            command = [bash, "-e", "-o", "pipefail", str(driver), "-i", str(baseline), "-l", paths[0],
+            command = [bash, "-e", "-o", "pipefail", str(driver), "-i", str(baseline), "-l", lr_reads_path,
                        "-s", parameters[inputs["mode"] + "_platform"], "-t", str(threads),
                        "-n", str(parameters["tag_partitions"]), "-r", str(parameters["iterations"]), "-o", str(native_dir)]
             outputs = ("iteration-1/gapclosed.fasta",)  # Native may stop early when no Ns remain.
