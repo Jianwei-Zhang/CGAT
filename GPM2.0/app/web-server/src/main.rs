@@ -1,6 +1,7 @@
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -9,10 +10,12 @@ use tokio::sync::broadcast;
 
 use gpm_next_web::auth::{AuthManager, is_loopback_host, validate_bind_policy};
 use gpm_next_web::fs_browse::expand_tilde;
+use gpm_next_web::projects::ProjectStore;
 use gpm_next_web::rpc::WorkspaceWriteLocks;
 use gpm_next_web::scheduler::detect_environment;
 use gpm_next_web::scheduler::jobs::JobManager;
 use gpm_next_web::scheduler::profiles::ProfileStore;
+use gpm_next_web::self_update::check_self_update;
 use gpm_next_web::server::{AppState, build_router};
 
 #[derive(Debug, Parser)]
@@ -138,10 +141,37 @@ async fn main() -> Result<()> {
     )?);
     Arc::clone(&jobs).spawn_background_poller();
 
+    let projects = ProjectStore::open(&cgat_home)?;
+    let latest_update = Arc::new(Mutex::new(None));
+    // Background periodic version check -> pushes `gpm-hpc://self-update-available` via WebSocket
+    {
+        let cache = Arc::clone(&latest_update);
+        let tx = event_tx.clone();
+        let current_ver = env!("CARGO_PKG_VERSION").to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            loop {
+                let ver = current_ver.clone();
+                if let Ok(status) = tokio::task::spawn_blocking(move || check_self_update(&ver)).await {
+                    if let Ok(mut guard) = cache.lock() {
+                        *guard = Some(status.clone());
+                    }
+                    if status.has_update
+                        && let Ok(payload) = serde_json::to_value(&status)
+                    {
+                        let _ = tx.send(("gpm-hpc://self-update-available".to_string(), payload));
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+            }
+        });
+    }
     let auth = AuthManager::new(cli.token, cli.no_auth);
     let state = AppState {
         auth: auth.clone(),
         jobs,
+        projects,
+        latest_update,
         event_tx,
         write_locks: WorkspaceWriteLocks::default(),
         cgat_home: cgat_home.clone(),

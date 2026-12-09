@@ -234,8 +234,9 @@ install_from_archive() {
   fi
 
   mkdir -p "$PREFIX/bin/linux-${ARCH}"
-  cp -f "$payload_root/bin/gpm-web" "$PREFIX/bin/linux-${ARCH}/gpm-web"
-  chmod +x "$PREFIX/bin/linux-${ARCH}/gpm-web"
+  cp -f "$payload_root/bin/gpm-web" "$PREFIX/bin/linux-${ARCH}/gpm-web.new"
+  chmod +x "$PREFIX/bin/linux-${ARCH}/gpm-web.new"
+  mv -f "$PREFIX/bin/linux-${ARCH}/gpm-web.new" "$PREFIX/bin/linux-${ARCH}/gpm-web"
   if [[ -d "$payload_root/server" ]]; then
     rm -rf "$PREFIX/server"
     cp -a "$payload_root/server" "$PREFIX/server"

@@ -4,6 +4,8 @@ pub mod fs_browse;
 pub mod job_reports;
 pub mod manual_refinement;
 pub mod pipeline;
+pub mod projects;
 pub mod rpc;
 pub mod scheduler;
+pub mod self_update;
 pub mod server;

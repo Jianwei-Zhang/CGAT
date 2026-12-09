@@ -74,14 +74,18 @@ export function renderAppShell(state) {
 
   const showJobs = isHpcWebRuntime() || Boolean(state.hpcCapabilities);
   const activeJobs = (state.hpcJobs?.jobs || []).filter(j => !["succeeded", "failed", "cancelled"].includes(j.state)).length;
+  const hasSelfUpdate = Boolean(state.hpcSelfUpdate?.hasUpdate);
+  const projectNavLabel = isHpcWebRuntime()
+    ? (locale === "en" ? "Projects" : "项目库")
+    : labels.workspaceRoute;
 
   return `
     <div class="desktop-shell">
       <nav class="panel app-nav">
         <nav class="route-nav">
-          <button class="route-button" data-route="importer">${labels.workspaceRoute}</button>
+          <button class="route-button" data-route="importer">${projectNavLabel}</button>
           <button class="route-button" data-route="assembly">${labels.assembly}</button>
-          ${showJobs ? `<button class="route-button" data-route="jobs">${labels.jobs}<span class="nav-job-badge" data-hpc-job-badge ${activeJobs ? "" : "hidden"}>${activeJobs}</span></button>` : ""}
+          ${showJobs ? `<button class="route-button" data-route="jobs">${labels.jobs}<span class="nav-job-badge" data-hpc-job-badge ${activeJobs ? "" : "hidden"}>${activeJobs}</span>${hasSelfUpdate ? `<span class="nav-job-badge" title="${locale === "en" ? "Update available" : "有新版本"}">NEW</span>` : ""}</button>` : ""}
         </nav>
         ${renderAssemblyNavigation(state)}
         <div class="nav-session-controls">

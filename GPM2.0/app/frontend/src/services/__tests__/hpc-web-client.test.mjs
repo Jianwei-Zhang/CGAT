@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import { isTauriRuntime, isHpcWebRuntime, isNativeDesktopTauri, invokeCommand } from "../backend-api.js";
 import { renderHpcJobsPage } from "../../ui/pages/hpc-jobs-page.js";
+import { renderHpcProjectsPage } from "../../ui/pages/hpc-projects-page.js";
 import { renderManualRefinementCard } from "../../ui/pages/assembly/manual-refinement-card.js";
 
 test("backend-api routes RPC to gpm-web when window.__GPM_WEB_RUNTIME__ is active", async () => {
@@ -284,6 +285,65 @@ test("hpc-jobs-page renders raw-data pipeline wizard and environment/VCS manager
   assert.match(outdatedHtml, /data-hpc-env-action="update_env"/);
   assert.match(outdatedHtml, /指纹 deadbeef → a1b2c3d4/);
   assert.match(outdatedHtml, /hifiasm/);
+});
+
+test("hpc-projects-page renders unified Add Project, plant/animal groups, Mode A/B/C raw data, single-job lock, and self-update push banner", () => {
+  const html = renderHpcProjectsPage({
+    locale: "zh",
+    hpcSelfUpdate: {
+      currentVersion: "2.0.24",
+      latestVersion: "2.0.25",
+      hasUpdate: true,
+      source: "139-mirror",
+      notes: "Bugfixes",
+    },
+    hpcJobs: {
+      profiles: [{ id: "auto-donau", name: "Donau Default", kind: "donau", isDefault: true, cpus: 16 }],
+    },
+    hpcProjects: {
+      loaded: true,
+      groups: [
+        { id: "plant", name: "植物组", parentId: "" },
+        { id: "animal", name: "动物组", parentId: "" },
+      ],
+      projects: [
+        {
+          id: "rice-1",
+          name: "Rice_ZS97",
+          groupId: "plant",
+          origin: "new",
+          mode: "A",
+          projectDir: "/home/u/.cgat/projects/rice-1",
+          rawDataDir: "/home/u/.cgat/projects/rice-1/raw_data",
+          runDir: "/home/u/.cgat/projects/rice-1/run",
+          inputStagingMode: "symlink",
+          referenceFasta: "/data/ref.fa",
+          backboneFasta: "",
+          denovoAssemblies: ["/data/asm1.fa"],
+          hifiReads: ["/data/hifi.fq.gz"],
+          ontReads: [],
+          jobConfig: { gapTools: ["degap"], telomereTools: ["degap"] },
+        },
+      ],
+      activeJobByProjectId: {
+        "rice-1": { id: "srv-abc123", state: "running" },
+      },
+      latestJobByProjectId: {},
+      workspaceReadyByProjectId: {},
+      selectedProjectId: "rice-1",
+    },
+  });
+  assert.match(html, /添加项目/);
+  assert.match(html, /植物组/);
+  assert.match(html, /动物组/);
+  assert.match(html, /draggable="true"/);
+  assert.match(html, /模式 A/);
+  assert.match(html, /模式 B/);
+  assert.match(html, /模式 C/);
+  assert.match(html, /DEGAP 2\.0 \(默认\)/);
+  assert.match(html, /DEGAP TelSeeker \(默认\)/);
+  assert.match(html, /终止并用新配置重新提交/);
+  assert.match(html, /收到更新推送：发现新版 CGAT v2\.0\.25/);
 });
 
 test("manual-refinement-card renders direct HPC cluster submit button only in hpc-web mode", () => {

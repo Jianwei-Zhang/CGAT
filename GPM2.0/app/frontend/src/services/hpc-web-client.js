@@ -261,3 +261,68 @@ export function buildJobReportUrl(jobId, reportId = "") {
   const base = `/api/jobs/${encodeURIComponent(jobId)}/report`;
   return reportId ? `${base}?id=${encodeURIComponent(reportId)}` : base;
 }
+
+export function fetchHpcProjects() {
+  return requestJson("/api/projects", { method: "GET" });
+}
+
+export function createHpcProject(payload) {
+  return requestJson("/api/projects", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateHpcProject(projectId, payload) {
+  return requestJson(`/api/projects/${encodeURIComponent(projectId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteHpcProject(projectId, deleteFiles = false) {
+  return requestJson(
+    `/api/projects/${encodeURIComponent(projectId)}?deleteFiles=${deleteFiles ? "true" : "false"}`,
+    { method: "DELETE" },
+  );
+}
+
+export function previewHpcProjectJob(projectId, payload = {}) {
+  return requestJson(`/api/projects/${encodeURIComponent(projectId)}/preview`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function submitHpcProjectJob(projectId, payload = {}) {
+  return requestJson(`/api/projects/${encodeURIComponent(projectId)}/submit`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function saveHpcProjectGroup(payload) {
+  return requestJson("/api/project-groups", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteHpcProjectGroup(groupId) {
+  return requestJson(`/api/project-groups/${encodeURIComponent(groupId)}`, {
+    method: "DELETE",
+  });
+}
+
+export function fetchSelfUpdateStatus(force = false) {
+  return requestJson(`/api/self-update/status${force ? "?force=1" : ""}`, {
+    method: "GET",
+  });
+}
+
+export function applySelfUpdate(payload = {}) {
+  return requestJson("/api/self-update/apply", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}

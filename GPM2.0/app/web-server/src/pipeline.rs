@@ -225,33 +225,49 @@ pub fn build_pipeline_spec(
             args.push(out_dir.to_string_lossy().into_owned());
             (JobKind::ServerResume, run_sh.clone())
         }
-    } else if mode == "backbone" {
+    } else if matches!(mode.as_str(), "backbone" | "mode_b" | "mode_c" | "b" | "c") {
+        let is_mode_c = matches!(mode.as_str(), "mode_c" | "c");
+        let is_mode_b = matches!(mode.as_str(), "mode_b" | "b");
         let backbone = req.backbone_fasta.trim();
         if backbone.is_empty() {
             bail!("骨架模式必须提供初始骨架 FASTA (--backbone)");
         }
-        if assemblies.is_empty() && hifi.is_empty() && ont.is_empty() {
+        if is_mode_b && assemblies.is_empty() {
+            bail!("模式 B 必须至少提供 1 个 De novo / 供体组装 FASTA (--ds)");
+        }
+        if is_mode_c && hifi.is_empty() && ont.is_empty() {
+            bail!("模式 C 必须至少提供 HiFi 或 ONT 读段之一 (--hifi / --ont)");
+        }
+        if !is_mode_b && !is_mode_c && assemblies.is_empty() && hifi.is_empty() && ont.is_empty() {
             bail!("骨架精修模式必须至少提供供体组装 (--ds) 或 HiFi/ONT 原始测序读段");
         }
         let bb_src = expand_tilde(backbone).to_string_lossy().into_owned();
         let bb_use = stage_one("backbone", 0, &bb_src);
         args.push("--backbone".into());
         args.push(bb_use);
-        if !staged_assemblies.is_empty() {
+        if !is_mode_c && !staged_assemblies.is_empty() {
             args.push("--ds".into());
             args.extend(staged_assemblies.iter().cloned());
+        }
+        if !req.reference_fasta.trim().is_empty() {
+            let ref_src = expand_tilde(req.reference_fasta.trim())
+                .to_string_lossy()
+                .into_owned();
+            let ref_use = stage_one("ref", 0, &ref_src);
+            args.push("--ref".into());
+            args.push(ref_use);
         }
         args.push("--out".into());
         args.push(out_dir.to_string_lossy().into_owned());
         (JobKind::ServerPipeline, run_sh.clone())
     } else {
-        // Default: De novo assembly mode (--ref + --ds)
+        // Default: Mode A (--ref + --ds)
         let ref_fa = req.reference_fasta.trim();
         if ref_fa.is_empty() {
-            bail!("De novo 模式必须提供参考基因组 FASTA (--ref)");
+            bail!("模式 A（参考引导从头构建）必须提供参考基因组 FASTA (--ref)");
         }
         if assemblies.is_empty() {
-            bail!("De novo 模式必须至少提供一个组装 FASTA (--ds)");
+            bail!("模式 A 必须至少提供一个 De novo 组装 FASTA (--ds)");
         }
         let ref_src = expand_tilde(ref_fa).to_string_lossy().into_owned();
         let ref_use = stage_one("ref", 0, &ref_src);

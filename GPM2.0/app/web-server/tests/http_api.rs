@@ -7,6 +7,7 @@ use tokio::sync::broadcast;
 use tower::ServiceExt;
 
 use gpm_next_web::auth::AuthManager;
+use gpm_next_web::projects::ProjectStore;
 use gpm_next_web::rpc::WorkspaceWriteLocks;
 use gpm_next_web::scheduler::detect_environment;
 use gpm_next_web::scheduler::jobs::JobManager;
@@ -26,12 +27,15 @@ fn build_test_app() -> (axum::Router, tempfile::TempDir, String) {
     let profiles = ProfileStore::load_or_init(&cfg, &env).unwrap();
     let (event_tx, _) = broadcast::channel(64);
     let jobs = Arc::new(JobManager::open(&cfg, profiles, env, event_tx.clone()).unwrap());
+    let projects = ProjectStore::open(&cfg).unwrap();
     let token = "test-secret-token-42".to_string();
     let auth = AuthManager::new(Some(token.clone()), false);
 
     let state = AppState {
         auth,
         jobs,
+        projects,
+        latest_update: Arc::new(std::sync::Mutex::new(None)),
         event_tx,
         write_locks: WorkspaceWriteLocks::default(),
         cgat_home: cfg,

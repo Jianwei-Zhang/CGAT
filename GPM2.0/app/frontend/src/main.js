@@ -11,6 +11,7 @@ import { createAppUpdater, updateWorkBusy } from "./services/app-update.js";
 import { invokeCommand, listenBackendEvent, getPendingBackendCommands, pickDirectoryPath, isHpcWebRuntime } from "./services/backend-api.js";
 import { fetchHpcCapabilities, fetchManagedEnvStatus } from "./services/hpc-web-client.js";
 import { refreshHpcJobsState } from "./ui/pages/hpc-jobs-page.js";
+import { refreshHpcProjectsState, refreshSelfUpdateInStore } from "./ui/pages/hpc-projects-page.js";
 import { openUpdateDialog } from "./ui/shell/app-update-panel.js";
 import "./styles/app-update.css";
 import { bindShellSelects } from "./ui/shell/shell-select-runtime.js";
@@ -382,8 +383,14 @@ if (isHpcWebRuntime()) {
     .then(caps => {
       store.setState({ hpcCapabilities: caps });
       void refreshHpcJobsState(store);
+      void refreshHpcProjectsState(store);
+      void refreshSelfUpdateInStore(store, false);
     })
     .catch(() => {});
+  void listenBackendEvent("gpm-hpc://self-update-available", ({ payload }) => {
+    if (!payload) return;
+    store.setState({ hpcSelfUpdate: payload });
+  }).catch(() => {});
   void listenBackendEvent("gpm-hpc://job-update", ({ payload }) => {
     if (!payload?.id) return;
     const prev = store.getState().hpcJobs || { jobs: [] };
@@ -403,6 +410,9 @@ if (isHpcWebRuntime()) {
           store.setState({ hpcJobs: { ...cur, managedEnv } });
         })
         .catch(() => {});
+    }
+    if (payload.metadata?.projectId && (!prevJob || prevJob.state !== payload.state)) {
+      void refreshHpcProjectsState(store);
     }
   }).catch(() => {});
   void listenBackendEvent("gpm-hpc://manual-refinement-imported", ({ payload }) => {

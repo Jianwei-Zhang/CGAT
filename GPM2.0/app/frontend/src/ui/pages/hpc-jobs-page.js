@@ -1,10 +1,12 @@
 import {
+  applySelfUpdate,
   buildJobReportUrl,
   cancelHpcJob,
   deleteSchedulerProfile,
   detectSchedulers,
   fetchHpcJobProgress,
   fetchManagedEnvStatus,
+  fetchSelfUpdateStatus,
   importManualRefinementFromJob,
   inspectServerWorkspace,
   linkServerWorkspace,
@@ -17,6 +19,7 @@ import {
   runManagedEnvAction,
   runSchedulerDryRun,
   saveSchedulerProfile,
+  submitHpcProjectJob,
   submitRawPipeline,
 } from "../../services/hpc-web-client.js";
 import { importExtractedBundle, importZipBundle } from "../../services/workflow-api.js";
@@ -36,10 +39,16 @@ const SCHEDULER_KINDS = [
 ];
 
 const GAP_TOOL_OPTIONS = [
-  { value: "degap", label: "DEGAP 2.0" },
+  { value: "degap", label: "DEGAP 2.0 (默认)" },
   { value: "tgsgapcloser", label: "TGS-GapCloser" },
   { value: "quartet", label: "quarTeT" },
   { value: "lrgapcloser", label: "LR_Gapcloser" },
+];
+
+const TEL_TOOL_OPTIONS = [
+  { value: "degap", label: "DEGAP TelSeeker (默认)" },
+  { value: "teloclip", label: "Teloclip" },
+  { value: "telocomp", label: "Telocomp" },
 ];
 
 function escapeHtml(value) {
@@ -350,6 +359,20 @@ export function renderHpcJobsPage(state) {
         </div>
       </section>
 
+      ${state.hpcSelfUpdate?.hasUpdate && state.hpcSelfUpdate?.latestVersion ? `
+        <section class="hpc-preflight-banner is-info" data-hpc-self-update-banner>
+          <div class="hpc-preflight-body">
+            <div class="hpc-preflight-title">
+              <strong>${isEn ? `New CGAT Web Release: v${escapeHtml(state.hpcSelfUpdate.latestVersion)}` : `收到版本推送更新：CGAT v${escapeHtml(state.hpcSelfUpdate.latestVersion)}（当前 v${escapeHtml(state.hpcSelfUpdate.currentVersion)}）`}</strong>
+              <span class="hpc-pill hpc-pill-info">${escapeHtml(state.hpcSelfUpdate.source)}</span>
+            </div>
+            ${state.hpcSelfUpdate.notes ? `<div class="hpc-preflight-reasons"><span>${escapeHtml(state.hpcSelfUpdate.notes.slice(0, 180))}</span></div>` : ""}
+          </div>
+          <div class="hpc-profile-actions">
+            <button type="button" class="button primary" data-hpc-apply-self-update>${isEn ? "Update Online Now" : "一键在线更新 CGAT"}</button>
+          </div>
+        </section>
+      ` : ""}
       ${renderPreFlightEnvBanner(hpc, isEn)}
 
       <div class="hpc-subnav">
@@ -799,6 +822,8 @@ function renderEnvironmentTab(hpc, isEn) {
         ` : ""}
 
         <div class="hpc-profile-actions">
+          <button type="button" class="button ghost" data-hpc-check-self-update>${isEn ? "Check CGAT Online Update" : "检查 CGAT 在线新版本"}</button>
+          <button type="button" class="button primary" data-hpc-apply-self-update>${isEn ? "Online Update CGAT (139 Mirror -> GitHub)" : "在线一键更新 CGAT（优先 139 镜像源）"}</button>
           <button type="button" class="button ghost" data-hpc-env-action="update">${isEn ? "Update Server Release (update.sh)" : "更新 Server 发行版 (update.sh)"}</button>
           ${m?.gitStatus?.isGitRepo ? `
             <button type="button" class="button ghost" data-hpc-env-action="git_pull" ${m.gitStatus.dirty ? "disabled" : ""}>
@@ -901,6 +926,7 @@ function renderJobsAndSchedulersTab(hpc, isEn) {
                     ${stateBadge(job.state, isEn)}
                   </div>
                   <div class="hpc-env-meta">
+                    ${job.metadata?.projectName ? `<span class="hpc-pill hpc-pill-info" title="${escapeHtml(job.metadata.projectId || "")}">📁 ${escapeHtml(job.metadata.projectName)}${job.metadata?.projectMode ? ` · 模式 ${escapeHtml(job.metadata.projectMode)}` : ""}</span>` : ""}
                     <span>${escapeHtml(kindLabel(job.kind, isEn))}</span>
                     <span>${escapeHtml(job.schedulerKind.toUpperCase())}${job.externalJobId ? ` #${escapeHtml(job.externalJobId)}` : ""}</span>
                   </div>
@@ -1015,6 +1041,12 @@ function renderJobDetail(job, hpc, isEn) {
   const canRetryManualImport = job.kind === "manual_refinement"
     && (job.state === "succeeded" || (job.state === "failed" && job.exitCode === 1))
     && autoImportStatus !== "imported";
+  const projectId = job.metadata?.projectId || "";
+  const projectName = job.metadata?.projectName || "";
+  const projectMode = job.metadata?.projectMode || "";
+  const jobCfg = job.metadata?.jobConfig || { gapTools: ["degap"], telomereTools: ["degap"] };
+  const profiles = hpc.profiles || [];
+  const selectedProfileId = jobCfg.profileId || job.profileId || profiles.find((p) => p.isDefault)?.id || profiles[0]?.id || "";
   const progress = hpc.progressByJobId?.[job.id] || null;
   const reports = progress?.reports || [{
     id: "default",
@@ -1030,6 +1062,7 @@ function renderJobDetail(job, hpc, isEn) {
       <div>
         <strong>${escapeHtml(job.title)}</strong>
         <div class="hpc-env-meta">
+          ${projectId ? `<button type="button" class="hpc-pill hpc-pill-info hpc-clickable-pill" data-hpc-jump-project="${escapeHtml(projectId)}">📁 ${isEn ? "Project:" : "所属项目："} ${escapeHtml(projectName || projectId)}${projectMode ? `（模式 ${escapeHtml(projectMode)}）` : ""} ↗</button>` : ""}
           <span>ID: ${escapeHtml(job.id)}</span>
           ${job.externalJobId ? `<span>${escapeHtml(job.schedulerKind.toUpperCase())}: #${escapeHtml(job.externalJobId)}</span>` : ""}
           <span>Profile: ${escapeHtml(job.profileName)}</span>
@@ -1041,10 +1074,64 @@ function renderJobDetail(job, hpc, isEn) {
         ${isTerminal ? `<a class="button primary hpc-mini-link" href="${escapeHtml(reports[0].url)}" target="_blank" rel="noopener" data-hpc-report-link>${isEn ? "Full Process Report" : "查看全过程报告"}</a>` : ""}
         ${canRetryManualImport ? `<button type="button" class="button primary" data-hpc-import-mref-job="${escapeHtml(job.id)}">${isEn ? "Verify & Import Results" : "校验并回流结果"}</button>` : ""}
         ${canOpenWorkspace ? `<button type="button" class="button primary" data-hpc-open-job-ws="${escapeHtml(job.serverWorkspaceRoot)}">${isEn ? "Open as GPM Project" : "直接打开为 GPM 项目"}</button>` : ""}
-        ${!isTerminal ? `<button type="button" class="button ghost" data-hpc-cancel-job="${escapeHtml(job.id)}">${isEn ? "Cancel Job" : "取消作业"}</button>` : ""}
+        ${!isTerminal ? `<button type="button" class="button ghost" data-hpc-cancel-job="${escapeHtml(job.id)}">${isEn ? "Terminate Job" : "终止作业"}</button>` : ""}
       </div>
     </div>
     ${renderCompactProgressBar(job, progress, isEn)}
+    ${projectId ? `
+      <details class="hpc-reconfig-box" data-hpc-job-reconfig>
+        <summary>${isEn ? "Modify Submission Params & Refinement Tools / Resubmit for this Project" : "修改该项目的作业提交参数与精修工具（支持终止后重新提交）"}</summary>
+        <form class="hpc-form-grid" data-hpc-job-resubmit-form="${escapeHtml(projectId)}" data-hpc-job-active="${!isTerminal ? "1" : "0"}">
+          <div class="hpc-field">
+            <label>${isEn ? "Scheduler Profile" : "调度配置 (Profile)"}</label>
+            <select name="profileId">
+              ${profiles.map((p) => `<option value="${escapeHtml(p.id)}" ${p.id === selectedProfileId ? "selected" : ""}>${escapeHtml(p.name)} [${escapeHtml(p.kind.toUpperCase())}]</option>`).join("")}
+            </select>
+          </div>
+          <div class="hpc-field">
+            <label>${isEn ? "Queue Override" : "队列（留空用默认）"}</label>
+            <input name="queue" value="${escapeHtml(jobCfg.queue || "")}" placeholder="normal / x86 / arm" />
+          </div>
+          <div class="hpc-field">
+            <label>${isEn ? "CPUs / Threads" : "CPU 核数 (-t)"}</label>
+            <input type="number" min="1" max="512" name="cpus" value="${escapeHtml(jobCfg.cpus ?? "")}" placeholder="16" />
+          </div>
+          <div class="hpc-field">
+            <label>${isEn ? "Memory GB (0=auto)" : "内存 GB (0=自动)"}</label>
+            <input type="number" min="0" max="4096" name="memoryGb" value="${escapeHtml(jobCfg.memoryGb ?? "")}" placeholder="0" />
+          </div>
+          <div class="hpc-field">
+            <label>${isEn ? "Walltime" : "运行时长"}</label>
+            <input name="walltime" value="${escapeHtml(jobCfg.walltime ?? "")}" placeholder="24:00:00" />
+          </div>
+          <div class="hpc-field">
+            <label>${isEn ? "Extra Args" : "额外参数"}</label>
+            <input name="extraArgs" value="${escapeHtml(jobCfg.extraArgs || "")}" />
+          </div>
+          <div class="hpc-field is-full">
+            <label>${isEn ? "Gap Refinement Tools" : "Gap 填补精修工具（默认 degap）"}</label>
+            <div class="hpc-checkbox-row">
+              ${GAP_TOOL_OPTIONS.map((t) => `<label class="hpc-check-chip"><input type="checkbox" name="gapTools" value="${t.value}" ${(jobCfg.gapTools || ["degap"]).includes(t.value) ? "checked" : ""} />${escapeHtml(t.label)}</label>`).join("")}
+            </div>
+          </div>
+          <div class="hpc-field is-full">
+            <label>${isEn ? "Telomere Refinement Tools" : "端粒延伸精修工具（默认 degap）"}</label>
+            <div class="hpc-checkbox-row">
+              ${TEL_TOOL_OPTIONS.map((t) => `<label class="hpc-check-chip"><input type="checkbox" name="telomereTools" value="${t.value}" ${(jobCfg.telomereTools || ["degap"]).includes(t.value) ? "checked" : ""} />${escapeHtml(t.label)}</label>`).join("")}
+            </div>
+          </div>
+          <div class="hpc-field is-full">
+            <div class="hpc-profile-actions">
+              <button type="submit" class="button primary">
+                ${!isTerminal
+                  ? (isEn ? "Terminate Current & Resubmit with New Config" : "终止当前作业并用新配置重新提交")
+                  : (isEn ? "Save New Config & Resubmit Project" : "保存新配置并重新提交作业")}
+              </button>
+            </div>
+          </div>
+        </form>
+      </details>
+    ` : ""}
     ${reports.length > 1 ? `
       <div class="hpc-tabs">
         ${reports.map((r) => `<a class="button ghost hpc-mini-link" href="${escapeHtml(r.url)}" target="_blank" rel="noopener">${escapeHtml(r.title)}</a>`).join("")}
@@ -1240,7 +1327,7 @@ async function loadSelectedJobLog(store, jobId, stream = "stdout") {
   }
 }
 
-async function openServerWorkspacePath(store, chosen) {
+export async function openServerWorkspacePath(store, chosen) {
   const state = store.getState();
   const isEn = state.locale === "en";
   patchHpcState(store, {
@@ -1350,6 +1437,58 @@ export function bindHpcJobsPage(host, store) {
     const current = getHpcState(state);
     const draft = current.pipelineDraft || defaultPipelineDraft();
     const isEn = state.locale === "en";
+
+    const jumpProjBtn = event.target.closest("[data-hpc-jump-project]");
+    if (jumpProjBtn) {
+      const pid = jumpProjBtn.dataset.hpcJumpProject;
+      const prevProj = state.hpcProjects || {};
+      store.setState({
+        activeRoute: "importer",
+        hpcProjects: { ...prevProj, selectedProjectId: pid },
+      });
+      return;
+    }
+
+    if (event.target.closest("[data-hpc-check-self-update]")) {
+      try {
+        const status = await fetchSelfUpdateStatus(true);
+        store.setState({ hpcSelfUpdate: status });
+        await requestAppNotice(
+          status.hasUpdate
+            ? (isEn ? `New version v${status.latestVersion} available (${status.source})!` : `检测到新版 CGAT v${status.latestVersion}（来源：${status.source}），可点击「一键在线更新 CGAT」。`)
+            : (status.error || (isEn ? `Already on latest version (v${status.currentVersion}).` : `当前已是最新版本（v${status.currentVersion}）。`)),
+          { locale: state.locale },
+        );
+      } catch (err) {
+        patchHpcState(store, { error: err?.message || String(err) });
+      }
+      return;
+    }
+
+    if (event.target.closest("[data-hpc-apply-self-update]")) {
+      const ok = await requestAppConfirm(
+        isEn
+          ? "Download and atomically update CGAT / gpm-web now? Running cluster jobs will not be interrupted."
+          : "确定立即在线下载并原子更新 CGAT / gpm-web 吗？（正在集群或后台运行的计算作业不受影响）",
+        { locale: state.locale },
+      );
+      if (!ok) return;
+      try {
+        const res = await applySelfUpdate({ source: "auto" });
+        const job = res.job;
+        const nextJobs = [job, ...(current.jobs || []).filter((j) => j.id !== job.id)];
+        patchHpcState(store, {
+          activeTab: "jobs",
+          jobs: nextJobs,
+          selectedJobId: job.id,
+          error: "",
+        });
+        void loadSelectedJobLog(store, job.id, "stdout");
+      } catch (err) {
+        patchHpcState(store, { error: err?.message || String(err) });
+      }
+      return;
+    }
 
     const tabBtn = event.target.closest("[data-hpc-tab]");
     if (tabBtn) {
@@ -1708,6 +1847,53 @@ export function bindHpcJobsPage(host, store) {
           custom: nextKind === "custom" ? (current.editingProfile.custom || defaultCustomConfig()) : null,
         },
       });
+    }
+  });
+
+  root.addEventListener("submit", async (event) => {
+    const resubmitForm = event.target.closest("[data-hpc-job-resubmit-form]");
+    if (!resubmitForm) return;
+    event.preventDefault();
+    const state = store.getState();
+    const current = getHpcState(state);
+    const isEn = state.locale === "en";
+    const projectId = resubmitForm.dataset.hpcJobResubmitForm;
+    const isActive = resubmitForm.dataset.hpcJobActive === "1";
+    if (isActive) {
+      const ok = await requestAppConfirm(
+        isEn
+          ? "Terminate the current active job and resubmit this project with the updated configuration?"
+          : "确定先终止当前正在运行/排队的作业，并用修改后的参数重新提交该项目吗？",
+        { locale: state.locale },
+      );
+      if (!ok) return;
+    }
+    const fd = new FormData(resubmitForm);
+    const cpusRaw = String(fd.get("cpus") || "").trim();
+    const memRaw = String(fd.get("memoryGb") || "").trim();
+    const wallRaw = String(fd.get("walltime") || "").trim();
+    const jobConfig = {
+      profileId: String(fd.get("profileId") || "").trim(),
+      queue: String(fd.get("queue") || "").trim(),
+      cpus: cpusRaw ? Number(cpusRaw) : null,
+      memoryGb: memRaw !== "" ? Number(memRaw) : null,
+      walltime: wallRaw || null,
+      gapTools: fd.getAll("gapTools").map(String),
+      telomereTools: fd.getAll("telomereTools").map(String),
+      extraArgs: String(fd.get("extraArgs") || "").trim(),
+    };
+    try {
+      const res = await submitHpcProjectJob(projectId, {
+        jobConfig,
+        cancelExistingAndResubmit: isActive,
+      });
+      const job = res.job;
+      const nextJobs = [job, ...(current.jobs || []).filter((j) => j.id !== job.id)];
+      patchHpcState(store, { jobs: nextJobs, selectedJobId: job.id, error: "" });
+      void loadSelectedJobLog(store, job.id, "stdout");
+      void loadJobProgress(store, job.id);
+    } catch (err) {
+      patchHpcState(store, { error: err?.message || String(err) });
     }
   });
 

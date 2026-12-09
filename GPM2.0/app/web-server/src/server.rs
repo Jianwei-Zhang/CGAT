@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::{
     Json, Router,
@@ -25,14 +25,23 @@ use crate::fs_browse::{FsListRequest, inspect_server_workspace, list_directory};
 use crate::job_reports::{inspect_job_progress, render_job_report_html};
 use crate::manual_refinement::{SubmitManualRefinementRequest, submit_manual_refinement_job};
 use crate::pipeline::{RawPipelineRequest, preview_pipeline, submit_pipeline};
+use crate::projects::{
+    CreateProjectRequest, ProjectJobConfig, ProjectStore, ProjectSubmitRequest,
+    UpdateProjectRequest, UpsertGroupRequest, preview_project_job, submit_project_job,
+};
 use crate::rpc::{AppHandle, WorkspaceWriteLocks, execute_rpc};
 use crate::scheduler::SchedulerProfile;
 use crate::scheduler::jobs::JobManager;
+use crate::self_update::{
+    SelfUpdateApplyRequest, SelfUpdateStatus, check_self_update, submit_self_update_job,
+};
 
 #[derive(Clone)]
 pub struct AppState {
     pub auth: AuthManager,
     pub jobs: Arc<JobManager>,
+    pub projects: ProjectStore,
+    pub latest_update: Arc<Mutex<Option<SelfUpdateStatus>>>,
     pub event_tx: broadcast::Sender<(String, Value)>,
     pub write_locks: WorkspaceWriteLocks,
     pub cgat_home: PathBuf,
@@ -122,6 +131,23 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/jobs/{id}/cancel", post(jobs_cancel_handler))
         .route("/api/env/status", get(env_status_handler))
         .route("/api/env/action", post(env_action_handler))
+        .route("/api/self-update/status", get(self_update_status_handler))
+        .route("/api/self-update/apply", post(self_update_apply_handler))
+        .route(
+            "/api/projects",
+            get(projects_list_handler).post(projects_create_handler),
+        )
+        .route(
+            "/api/projects/{id}",
+            axum::routing::patch(projects_update_handler).delete(projects_delete_handler),
+        )
+        .route("/api/projects/{id}/preview", post(projects_preview_handler))
+        .route("/api/projects/{id}/submit", post(projects_submit_handler))
+        .route("/api/project-groups", post(project_groups_upsert_handler))
+        .route(
+            "/api/project-groups/{id}",
+            delete(project_groups_delete_handler),
+        )
         .route("/api/pipeline/preview", post(pipeline_preview_handler))
         .route("/api/pipeline/submit", post(pipeline_submit_handler))
         .route(
@@ -587,6 +613,196 @@ async fn links_upsert_handler(
     {
         Ok(Ok(link)) => (StatusCode::OK, Json(json!({ "link": link }))).into_response(),
         Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, "LINK_WRITE_ERROR", format!("{err:#}")),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteProjectQuery {
+    #[serde(default)]
+    delete_files: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ProjectPreviewRequest {
+    #[serde(default)]
+    job_config: Option<ProjectJobConfig>,
+    #[serde(default)]
+    confirm_move: bool,
+}
+
+async fn projects_list_handler(State(state): State<AppState>) -> Response {
+    let projects = state.projects.clone();
+    let jobs = Arc::clone(&state.jobs);
+    match tokio::task::spawn_blocking(move || projects.snapshot(&jobs)).await {
+        Ok(Ok(snap)) => (StatusCode::OK, Json(snap)).into_response(),
+        Ok(Err(err)) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "PROJECTS_LIST_ERROR", format!("{err:#}")),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
+    }
+}
+
+async fn projects_create_handler(
+    State(state): State<AppState>,
+    Json(req): Json<CreateProjectRequest>,
+) -> Response {
+    let projects = state.projects.clone();
+    match tokio::task::spawn_blocking(move || projects.create_project(req)).await {
+        Ok(Ok(project)) => (StatusCode::OK, Json(json!({ "project": project }))).into_response(),
+        Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, "PROJECT_CREATE_ERROR", format!("{err:#}")),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
+    }
+}
+
+async fn projects_update_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateProjectRequest>,
+) -> Response {
+    let projects = state.projects.clone();
+    match tokio::task::spawn_blocking(move || projects.update_project(&id, req)).await {
+        Ok(Ok(project)) => (StatusCode::OK, Json(json!({ "project": project }))).into_response(),
+        Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, "PROJECT_UPDATE_ERROR", format!("{err:#}")),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
+    }
+}
+
+async fn projects_delete_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<DeleteProjectQuery>,
+) -> Response {
+    let projects = state.projects.clone();
+    match tokio::task::spawn_blocking(move || projects.delete_project(&id, query.delete_files)).await {
+        Ok(Ok(())) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, "PROJECT_DELETE_ERROR", format!("{err:#}")),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
+    }
+}
+
+async fn projects_preview_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<ProjectPreviewRequest>,
+) -> Response {
+    let projects = state.projects.clone();
+    let jobs = Arc::clone(&state.jobs);
+    let srv = state.server_root.clone();
+    let ws = state.workspace_root.clone();
+    let raw = state.raw_data_root.clone();
+    match tokio::task::spawn_blocking(move || {
+        preview_project_job(
+            &projects,
+            &id,
+            req.job_config,
+            req.confirm_move,
+            srv.as_deref(),
+            &ws,
+            &raw,
+            &jobs,
+        )
+    })
+    .await
+    {
+        Ok(Ok(preview)) => (StatusCode::OK, Json(preview)).into_response(),
+        Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, "PROJECT_PREVIEW_ERROR", format!("{err:#}")),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
+    }
+}
+
+async fn projects_submit_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<ProjectSubmitRequest>,
+) -> Response {
+    let projects = state.projects.clone();
+    let jobs = Arc::clone(&state.jobs);
+    let srv = state.server_root.clone();
+    let ws = state.workspace_root.clone();
+    let raw = state.raw_data_root.clone();
+    match tokio::task::spawn_blocking(move || {
+        submit_project_job(&projects, &id, &req, srv.as_deref(), &ws, &raw, &jobs)
+    })
+    .await
+    {
+        Ok(Ok((project, job))) => {
+            (StatusCode::OK, Json(json!({ "project": project, "job": job }))).into_response()
+        }
+        Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, "PROJECT_SUBMIT_ERROR", format!("{err:#}")),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
+    }
+}
+
+async fn project_groups_upsert_handler(
+    State(state): State<AppState>,
+    Json(req): Json<UpsertGroupRequest>,
+) -> Response {
+    let projects = state.projects.clone();
+    match tokio::task::spawn_blocking(move || projects.upsert_group(req)).await {
+        Ok(Ok(group)) => (StatusCode::OK, Json(json!({ "group": group }))).into_response(),
+        Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, "GROUP_SAVE_ERROR", format!("{err:#}")),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
+    }
+}
+
+async fn project_groups_delete_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let projects = state.projects.clone();
+    match tokio::task::spawn_blocking(move || projects.delete_group(&id)).await {
+        Ok(Ok(())) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+        Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, "GROUP_DELETE_ERROR", format!("{err:#}")),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct SelfUpdateStatusQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn self_update_status_handler(
+    State(state): State<AppState>,
+    Query(query): Query<SelfUpdateStatusQuery>,
+) -> Response {
+    if !query.force
+        && let Ok(guard) = state.latest_update.lock()
+        && let Some(cached) = guard.clone()
+    {
+        return (StatusCode::OK, Json(cached)).into_response();
+    }
+    let version = state.version.clone();
+    let cache = Arc::clone(&state.latest_update);
+    let event_tx = state.event_tx.clone();
+    match tokio::task::spawn_blocking(move || check_self_update(&version)).await {
+        Ok(status) => {
+            if let Ok(mut guard) = cache.lock() {
+                *guard = Some(status.clone());
+            }
+            if status.has_update
+                && let Ok(payload) = serde_json::to_value(&status)
+            {
+                let _ = event_tx.send(("gpm-hpc://self-update-available".to_string(), payload));
+            }
+            (StatusCode::OK, Json(status)).into_response()
+        }
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "SELF_UPDATE_ERROR", err.to_string()),
+    }
+}
+
+async fn self_update_apply_handler(
+    State(state): State<AppState>,
+    Json(req): Json<SelfUpdateApplyRequest>,
+) -> Response {
+    let jobs = Arc::clone(&state.jobs);
+    let cgat_home = state.cgat_home.clone();
+    match tokio::task::spawn_blocking(move || submit_self_update_job(&jobs, &cgat_home, &req)).await {
+        Ok(Ok(job)) => (StatusCode::OK, Json(json!({ "job": job }))).into_response(),
+        Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, "SELF_UPDATE_ERROR", format!("{err:#}")),
         Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
     }
 }

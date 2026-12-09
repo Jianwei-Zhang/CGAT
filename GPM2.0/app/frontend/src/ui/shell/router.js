@@ -5,6 +5,8 @@ import { bindAssemblyPage, renderAssemblyPage, syncAssemblySubviewTools, syncAss
 import { bindImporterPage } from "../pages/importer-page.js";
 import { bindProjectExportPage, renderProjectExportPage, releaseProjectOverviewPreview, releaseProjectPathOverview } from "../pages/project-export-page.js";
 import { bindHpcJobsPage, renderHpcJobsPage } from "../pages/hpc-jobs-page.js";
+import { bindHpcProjectsPage, renderHpcProjectsPage } from "../pages/hpc-projects-page.js";
+import { isHpcWebRuntime } from "../../services/hpc-web-client.js";
 import { getMessages, t } from "../i18n/index.js";
 import {
   buildAssemblyDomCacheKey,
@@ -80,7 +82,8 @@ function renderRoute(root, store) {
     }
     rememberAssemblyDom(host, state);
   }
-  const renderer = routeRenderers[state.activeRoute];
+  const useHpcProjects = state.activeRoute === "importer" && isHpcWebRuntime();
+  const renderer = useHpcProjects ? renderHpcProjectsPage : routeRenderers[state.activeRoute];
   const shellMessages = getMessages(state, "shell");
   if (!renderer) {
     host.innerHTML = `<p>${escapeHtml(t(state, "shell.routeNotFound", { route: state.activeRoute }))}</p>`;
@@ -101,7 +104,7 @@ function renderRoute(root, store) {
     if (!restoredAssemblyDom) {
       host.innerHTML = renderer(state);
       setRouteHostDataset(host, state.activeRoute, nextAssemblyDomCacheKey);
-      const binder = routeBinders[state.activeRoute];
+      const binder = useHpcProjects ? bindHpcProjectsPage : routeBinders[state.activeRoute];
       if (binder) {
         binder(host, store);
       }

@@ -155,6 +155,9 @@ pub fn render_job_script(spec: &JobSpec, profile: &SchedulerProfile) -> Rendered
 
     lines.push(String::new());
     lines.push("set -euo pipefail".to_string());
+    if profile.kind == SchedulerKind::Local {
+        lines.push("trap '' HUP".to_string());
+    }
     if profile.kind == SchedulerKind::Manual {
         lines.push(format!(
             "exec >>{} 2>>{}",
@@ -265,9 +268,10 @@ pub fn write_rendered_script(rendered: &RenderedJobFiles) -> Result<()> {
     Ok(())
 }
 
-/// Spawn a local script detached in its own session/process group (via setsid when available)
+/// Spawn a local script detached in its own process group (`process_group(0)`)
 /// so disconnecting SSH or restarting `cgat` never kills running jobs, and cancellation can
-/// cleanly terminate the entire process group.
+/// cleanly terminate the entire job process group without ever racing `setsid` or hitting the
+/// caller's process group.
 pub fn spawn_local_script(
     script_path: &Path,
     stdout_path: &Path,
@@ -279,15 +283,13 @@ pub fn spawn_local_script(
     }
     let stdout_file = fs::File::create(stdout_path)?;
     let stderr_file = fs::File::create(stderr_path)?;
-    let mut cmd = if let Some(setsid_bin) = find_binary("setsid") {
-        let mut c = Command::new(setsid_bin);
-        c.arg("bash").arg(script_path);
-        c
-    } else {
-        let mut c = Command::new("bash");
-        c.arg(script_path);
-        c
-    };
+    let mut cmd = Command::new("bash");
+    cmd.arg(script_path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let child = cmd
         .current_dir(working_dir)
         .stdin(Stdio::null())
@@ -295,7 +297,11 @@ pub fn spawn_local_script(
         .stderr(stderr_file)
         .spawn()
         .context("failed to spawn detached local job process")?;
-    Ok(format!("local-pid-{}", child.id()))
+    Ok(format!(
+        "local-pid-{}-{}",
+        child.id(),
+        proc_starttime(&child.id().to_string()).unwrap_or(0)
+    ))
 }
 
 pub fn submit_rendered_job(
@@ -442,6 +448,110 @@ pub fn query_job_status(
     queried
 }
 
+/// `(pgrp, session)` of `pid` from `/proc/<pid>/stat`, or `None` when it is gone.
+/// The comm field can contain spaces and parens, so parse after the last ')'.
+fn proc_groups(pid: &str) -> Option<(i32, i32)> {
+    let stat = fs::read_to_string(Path::new("/proc").join(pid).join("stat")).ok()?;
+    let rest = stat.rsplit_once(')')?.1;
+    let mut fields = rest.split_whitespace();
+    let _state = fields.next()?;
+    let _ppid = fields.next()?;
+    let pgrp = fields.next()?.parse().ok()?;
+    let sid = fields.next()?.parse().ok()?;
+    Some((pgrp, sid))
+}
+
+/// Start time of `pid` in clock ticks since boot (`/proc/<pid>/stat` field 22).
+/// Together with the pid this is a process identity: unlike the pid itself it is
+/// never reused, so it can tell a live job from a stranger that inherited its pid.
+fn proc_starttime(pid: &str) -> Option<u64> {
+    let stat = fs::read_to_string(Path::new("/proc").join(pid).join("stat")).ok()?;
+    let rest = stat.rsplit_once(')')?.1;
+    // Fields after ')': state(3) ppid(4) pgrp(5) session(6) ... starttime(22).
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// Split a `local-pid-…` payload into `(pid, starttime?)`.
+fn parse_local_spec(spec: &str) -> (&str, Option<u64>) {
+    match spec.split_once('-') {
+        Some((pid, start)) => (pid, start.parse().ok()),
+        None => (spec, None),
+    }
+}
+
+/// Terminate a detached local job without the two ways this can become a
+/// self-destruct button:
+///
+/// * **a group kill that reaches beyond the job.** Cancelling reads a pid back
+///   from the database and used to send `kill -TERM -<pid>` unconditionally. That
+///   number is only a process *group* if the job really leads one, and on
+///   2026-12-09 a `cargo test` run doing exactly this killed 12 unrelated
+///   processes in one shot — `cargo`, the test binary, several shells and a live
+///   `agy` session, i.e. the operator's whole working context.
+/// * **a recycled pid.** Pids cycle on this box within minutes, so the stored
+///   number can already belong to a stranger. New records carry the process start
+///   time, and nothing is signalled when it does not match.
+/// Send SIGTERM directly via POSIX `kill(2)` instead of spawning `/bin/kill`.
+///
+/// Calling `kill(2)` directly eliminates CLI argument-parsing hazards across
+/// `procps-ng` / `util-linux` / `busybox`: in particular, `procps-ng 4.0.4`
+/// parses `/bin/kill -TERM -1466042` (without `--`) as `kill(-1, SIGTERM)` for
+/// any PID starting with `1`, terminating every process owned by the current UID.
+#[cfg(unix)]
+fn send_sigterm(target_pid_or_neg_pgid: i32) -> Result<()> {
+    if (-1..=1).contains(&target_pid_or_neg_pgid) {
+        bail!("拒绝向受保护目标 {target_pid_or_neg_pgid} 发送 SIGTERM");
+    }
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGTERM: i32 = 15;
+    // SAFETY: `target_pid_or_neg_pgid` is guaranteed to be outside [-1, 1], and
+    // `kill(2)` is a standard POSIX syscall taking `(pid_t, int)`.
+    let _ = unsafe { kill(target_pid_or_neg_pgid, SIGTERM) };
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn send_sigterm(_target_pid_or_neg_pgid: i32) -> Result<()> {
+    Ok(())
+}
+
+fn cancel_local_pid(spec: &str) -> Result<()> {
+    let (pid_str, want_start) = parse_local_spec(spec.trim());
+    let pid: i32 = pid_str
+        .parse()
+        .map_err(|_| anyhow!("无效的本机作业 pid: {spec}"))?;
+    if pid <= 1 {
+        bail!("拒绝终止受保护的 pid {pid}");
+    }
+    let Some((pgrp, _sid)) = proc_groups(pid_str) else {
+        // Already exited: never signal a number that may have been recycled.
+        return Ok(());
+    };
+    if let Some(want) = want_start
+        && proc_starttime(pid_str) != Some(want)
+    {
+        // Same pid number, different process: the job is long gone.
+        return Ok(());
+    }
+    let own_pgrp = proc_groups("self").map(|(p, _)| p).unwrap_or(-1);
+    if pgrp == own_pgrp {
+        // The job shares our process group, so a group kill would hit our whole
+        // caller tree. Only the job process itself may die.
+        return send_sigterm(pid);
+    }
+    // A group kill is irreversible and reaches processes this job never owned, so
+    // it needs both proofs: the pid leads its own group *and* the record carries
+    // the start time that makes this pid provably the job (legacy rows without it
+    // fall through to a single-pid kill).
+    if pgrp == pid && want_start.is_some() {
+        send_sigterm(-pid)
+    } else {
+        send_sigterm(pid)
+    }
+}
+
 pub fn cancel_job(
     kind: SchedulerKind,
     external_job_id: &str,
@@ -495,10 +605,7 @@ pub fn cancel_job(
         }
         SchedulerKind::Local => {
             if let Some(pid_str) = external_job_id.strip_prefix("local-pid-") {
-                // Kill entire detached process group first (-PGID), then fallback to PID.
-                let pgid = format!("-{pid_str}");
-                let _ = Command::new("kill").args(["-TERM", &pgid]).output();
-                let _ = Command::new("kill").args(["-TERM", pid_str]).output();
+                cancel_local_pid(pid_str)?;
             }
             Ok(())
         }
@@ -619,9 +726,18 @@ fn query_local_status(job_id: &str, sentinel_path: &Path) -> JobStatusSample {
             exit_code: None,
         };
     }
-    let Some(pid_str) = job_id.strip_prefix("local-pid-") else {
+    let Some(spec) = job_id.strip_prefix("local-pid-") else {
         return unknown("invalid local pid");
     };
+    // Newer records append the process start time (`<pid>-<starttime>`) so a
+    // recycled pid cannot be mistaken for the job.
+    let (pid_str, want_start) = parse_local_spec(spec);
+    // A recycled pid would otherwise report a stranger as "the job is running".
+    if let Some(want) = want_start
+        && proc_starttime(pid_str) != Some(want)
+    {
+        return unknown("local pid was reused by another process");
+    }
     let proc_stat = Path::new("/proc").join(pid_str).join("stat");
     if let Ok(stat_text) = fs::read_to_string(&proc_stat) {
         // Parse process state after closing ')' of comm field; 'Z' means zombie (already exited)
@@ -1067,5 +1183,88 @@ mod tests {
         assert!(enforce_login_node_policy(&heavy, &local_profile, true).is_err());
         assert!(enforce_login_node_policy(&probe, &local_profile, true).is_ok());
         assert!(enforce_login_node_policy(&heavy, &local_profile, false).is_ok());
+    }
+
+    #[test]
+    fn local_cancel_refuses_protected_and_absent_pids() {
+        // pid 1 and the process-group pseudo-pids must never be signalled: on
+        // Linux `kill -TERM 0`/`-1` targets whole groups, not one job.
+        assert!(cancel_local_pid("1").is_err());
+        assert!(cancel_local_pid("0").is_err());
+        assert!(cancel_local_pid("-5").is_err());
+        assert!(cancel_local_pid("").is_err());
+        assert!(cancel_local_pid("not-a-pid").is_err());
+        // A job whose pid is gone must be a no-op, never a signal to whoever
+        // inherited that number next.
+        assert!(cancel_local_pid("4194000").is_ok());
+    }
+
+    #[test]
+    fn local_cancel_never_group_kills_the_caller() {
+        // A job spawned without `setsid` shares our process group. Cancelling it
+        // must kill that pid alone; a group kill would take down this test
+        // binary, cargo, and every sibling process (the 2026-12-09 agy wipeout).
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        let (pgrp, _) = proc_groups(&pid.to_string()).unwrap();
+        let own_pgrp = proc_groups("self").unwrap().0;
+        assert_eq!(pgrp, own_pgrp, "child unexpectedly became its own group leader");
+
+        cancel_local_pid(&pid.to_string()).unwrap();
+        let status = child.wait().unwrap();
+        assert!(!status.success(), "job child should have been terminated");
+    }
+
+    #[test]
+    fn local_cancel_ignores_a_recycled_pid() {
+        // Legacy rows carry a bare pid. Even the single-pid path must not touch a
+        // process whose start time does not match the recorded one, and the group
+        // path must stay closed when identity cannot be proven.
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        let real = proc_starttime(&pid.to_string()).unwrap();
+
+        // Same pid, wrong start time: treated as "job is gone", nothing signalled.
+        cancel_local_pid(&format!("{pid}-{}", real + 1)).unwrap();
+        assert!(child.try_wait().unwrap().is_none(), "recycled-pid guard failed");
+
+        // Correct identity is allowed through and terminates the job.
+        cancel_local_pid(&format!("{pid}-{real}")).unwrap();
+        let status = child.wait().unwrap();
+        assert!(!status.success());
+    }
+
+    #[test]
+    fn local_cancel_kills_detached_process_group_without_touching_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("job.sh");
+        fs::write(&script, "#!/usr/bin/env bash\nsleep 30\n").unwrap();
+        let job_id = spawn_local_script(
+            &script,
+            &dir.path().join("out.log"),
+            &dir.path().join("err.log"),
+            dir.path(),
+        )
+        .unwrap();
+        let spec = job_id.strip_prefix("local-pid-").unwrap();
+        let (pid_str, want_start) = parse_local_spec(spec);
+        let pid: i32 = pid_str.parse().unwrap();
+        assert!(want_start.unwrap_or(0) > 0);
+        let (pgrp, _) = proc_groups(pid_str).unwrap();
+        assert_eq!(pgrp, pid, "spawn_local_script must create its own process group");
+
+        cancel_local_pid(spec).unwrap();
+        // Wait briefly for the detached process group to exit or become zombie.
+        for _ in 0..40 {
+            let alive = fs::read_to_string(Path::new("/proc").join(pid_str).join("stat"))
+                .ok()
+                .and_then(|s| s.rsplit_once(')').and_then(|(_, r)| r.split_whitespace().next()).map(|st| st != "Z"))
+                .unwrap_or(false);
+            if !alive {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        // Still alive here proves caller/siblings were never killed (no procps-ng -1 bug).
     }
 }

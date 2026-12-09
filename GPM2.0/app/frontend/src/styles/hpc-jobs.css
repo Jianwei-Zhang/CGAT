@@ -869,3 +869,240 @@
   flex-direction: column;
   gap: 4px;
 }
+
+/* Unified HPC Project Library Center */
+.hpc-projects-page {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  height: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.hpc-proj-shell {
+  display: grid;
+  grid-template-columns: 290px minmax(0, 1fr);
+  gap: 14px;
+  flex: 1;
+  min-height: 0;
+}
+
+@media (max-width: 960px) {
+  .hpc-proj-shell {
+    grid-template-columns: 1fr;
+    overflow: auto;
+  }
+}
+
+.hpc-proj-sidebar {
+  border: 1px solid var(--border-default, #cbd5e1);
+  border-radius: 10px;
+  background: var(--surface-card, #fff);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.hpc-proj-sidebar-top {
+  display: flex;
+  gap: 6px;
+}
+
+.hpc-add-proj-btn {
+  flex: 1;
+}
+
+.hpc-proj-search {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-default, #cbd5e1);
+  background: var(--surface-panel, #fff);
+  color: var(--text-primary, #0f172a);
+  font-size: 12px;
+}
+
+.hpc-proj-hint-small {
+  font-size: 11px;
+  color: var(--text-muted, #64748b);
+}
+
+.hpc-lib-groups {
+  flex: 1;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hpc-lib-group {
+  border: 1px solid var(--border-subtle, #e2e8f0);
+  border-radius: 8px;
+  background: var(--surface-subtle, #f8fafc);
+  padding: 8px;
+  transition: border-color 0.15s, background-color 0.15s;
+}
+
+.hpc-lib-group.is-drop-target {
+  border-color: var(--theme-blue-line, #3b82f6);
+  background: var(--theme-blue-surface, #eff6ff);
+}
+
+.hpc-lib-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  margin-bottom: 6px;
+}
+
+.hpc-icon-mini {
+  border: none;
+  background: transparent;
+  color: var(--text-muted, #64748b);
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 4px;
+}
+
+.hpc-icon-mini:hover {
+  background: var(--surface-muted, #e2e8f0);
+  color: var(--text-primary, #0f172a);
+}
+
+.hpc-lib-group-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.hpc-lib-empty {
+  font-size: 11px;
+  color: var(--text-muted, #94a3b8);
+  padding: 4px 6px;
+  text-align: center;
+  border: 1px dashed var(--border-subtle, #e2e8f0);
+  border-radius: 6px;
+}
+
+.hpc-lib-proj {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: var(--surface-card, #fff);
+  cursor: pointer;
+  font-size: 12.5px;
+}
+
+.hpc-lib-proj:hover {
+  border-color: var(--border-default, #cbd5e1);
+}
+
+.hpc-lib-proj.is-selected {
+  border-color: var(--accent, #2563eb);
+  box-shadow: 0 0 0 1px var(--accent, #2563eb);
+}
+
+.hpc-lib-proj-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.hpc-lib-proj-main strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hpc-lib-proj-badges {
+  display: flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.hpc-mode-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #fff;
+  background: #2563eb;
+  flex-shrink: 0;
+}
+
+.hpc-mode-tag.mode-B {
+  background: #7c3aed;
+}
+
+.hpc-mode-tag.mode-C {
+  background: #0d9488;
+}
+
+.hpc-proj-main {
+  min-height: 0;
+  overflow: auto;
+}
+
+.hpc-proj-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-bottom: 16px;
+}
+
+.hpc-proj-empty-card {
+  align-items: flex-start;
+  padding: 24px;
+}
+
+.hpc-add-modal {
+  width: min(520px, 94vw);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px;
+}
+
+.hpc-clickable-pill {
+  cursor: pointer;
+}
+
+.hpc-clickable-pill:hover {
+  filter: brightness(0.95);
+}
+
+.hpc-reconfig-box {
+  border: 1px solid var(--border-default, #cbd5e1);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--surface-card, #fff);
+}
+
+.hpc-reconfig-box summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--theme-blue-ink, #1e40af);
+}
+
+.hpc-reconfig-box[open] summary {
+  margin-bottom: 10px;
+}
