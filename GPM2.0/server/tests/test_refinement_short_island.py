@@ -735,3 +735,137 @@ class ShortIslandTests(unittest.TestCase):
             seal(self.root, {**m, **corrupt})
             with self.assertRaises(ValueError):
                 family_result(self.root)
+
+    def test_step2_micro_fragment_prune_upstream_downstream_and_rejection(self):
+        def make_prune(pass_name, kept_intervals, *, replaced=None, event_id=None):
+            return {
+                "event_id": event_id or f"prune-{pass_name}",
+                "chr": "chr1",
+                "stage": "step2",
+                "action": "filter_component",
+                "status": "accepted",
+                "reason": "pruned_isolated_micro_fragment",
+                "source": None,
+                "edit": {
+                    "operation": "retain_components",
+                    "pass": pass_name,
+                    "kept_intervals": kept_intervals,
+                    "connector_length": 100,
+                    "replaced_source_segments": replaced or [],
+                },
+            }
+
+        def build_shifted_ctx(f, extra_upstream_bp, extra_events):
+            base = copy.deepcopy(f.base)
+            sel = copy.deepcopy(f.ctx.selection)
+            path = sel["construction"]["searches"]["chr1"]["path"]
+            pid = path["slices"][1]["placement_id"]
+            mounted = path["slices"][1]["interval"]["end"]
+            path["slices"][0]["interval"]["end"] = 3000 + extra_upstream_bp
+            sid = stable_id("q0-source", ["chr1", 1, pid, 0, mounted])
+            base["chromosomes"][0]["segments"][2]["evidence_ids"] = [
+                stable_id("ev-q0-selection", [sid, "selector"])
+            ]
+            events = copy.deepcopy(f.ctx.events)
+            events[0]["q_before"]["start"] += extra_upstream_bp
+            events[0]["q_before"]["end"] += extra_upstream_bp
+            events[0]["edit"]["input_start"] += extra_upstream_bp
+            events[0]["edit"]["input_end"] += extra_upstream_bp
+            events[1]["edit"]["q0_protection"]["retained_components"] = [
+                [3101 + extra_upstream_bp, 3100 + extra_upstream_bp + len(f.stub)]
+            ]
+            events.extend(extra_events)
+            return replace(
+                f.ctx,
+                final_path=base,
+                baseline_path_sha256=identity(base),
+                selection=sel,
+                events=events,
+            )
+
+        # 1.2 kb short island UPSTREAM of a pruned <1 kb micro-fragment (pre_round2 and post_round2).
+        for pass_name in ("pre_round2", "post_round2"):
+            with self.subTest(position="upstream_of_prune", pass_name=pass_name):
+                f = Fixture(self.root / f"up-{pass_name}", length=1200)
+                prune = make_prune(
+                    pass_name,
+                    [[1, 5500], [6301, 8000]],
+                    replaced=[{"dataset_name": "old", "contig_name": "micro", "source_start": 1, "source_end": 600}],
+                )
+                ctx = replace(f.ctx, events=f.ctx.events + [prune])
+                edits, rejected = f.admit(ctx=ctx)
+                self.assertFalse(rejected)
+                self.assertEqual(len(edits), 1)
+                self.assertEqual(edits[0].evidence["short_island_bridge"]["step2_filter_event_id"], "filter")
+
+        # 1.2 kb short island DOWNSTREAM of a pruned <1 kb micro-fragment (pre_round2 and post_round2).
+        for pass_name in ("pre_round2", "post_round2"):
+            with self.subTest(position="downstream_of_prune", pass_name=pass_name):
+                f = Fixture(self.root / f"down-{pass_name}", length=1200)
+                # Removing [1001, 1800] (100N + 600bp micro + 100N) and rejoining with 100N shifts downstream by -700 bp.
+                prune = make_prune(
+                    pass_name,
+                    [[1, 1000], [1801, 8100]],
+                    replaced=[{"dataset_name": "old", "contig_name": "micro", "source_start": 1, "source_end": 600}],
+                )
+                ctx = build_shifted_ctx(f, 700, [prune])
+                edits, rejected = f.admit(ctx=ctx)
+                self.assertFalse(rejected)
+                self.assertEqual(len(edits), 1)
+                self.assertEqual(edits[0].evidence["short_island_bridge"]["step2_filter_event_id"], "filter")
+
+        # Combined pre_round2 (-700 bp) -> round2 refill (+200 bp) -> post_round2 (-600 bp) = net -1100 bp.
+        with self.subTest(position="combined_pre_round2_refill_post_round2"):
+            f = Fixture(self.root / "combined", length=1200)
+            pre = make_prune("pre_round2", [[1, 1000], [1801, 9000]])
+            round2_refill = {
+                "event_id": "refill-r2",
+                "chr": "chr1",
+                "stage": "step2",
+                "action": "refill",
+                "status": "accepted",
+                "source": {"dataset": "donor", "contig": "d1", "start": 1, "end": 300},
+                "edit": {
+                    "operation": "replace_interval",
+                    "input_coordinate_space": "step2_corrected_1_based_closed",
+                    "input_start": 2001,
+                    "input_end": 2100,
+                },
+            }
+            post = make_prune("post_round2", [[1, 2500], [3201, 9200]])
+            ctx = build_shifted_ctx(f, 1100, [pre, round2_refill, post])
+            edits, rejected = f.admit(ctx=ctx)
+            self.assertFalse(rejected)
+            self.assertEqual(len(edits), 1)
+
+        # Negative cases: pruned stub itself, out-of-kept interval, duplicate pass, bad pass, wrong shift.
+        f = Fixture(self.root / "rejections", length=1200)
+        for label, extra_bp, extra_events in (
+            (
+                "stub_in_replaced_source_segments",
+                0,
+                [
+                    make_prune(
+                        "pre_round2",
+                        [[1, 5500], [6301, 8000]],
+                        replaced=[{"dataset_name": "old", "contig_name": "stub", "source_start": 1, "source_end": 1200}],
+                    )
+                ],
+            ),
+            ("island_outside_kept_intervals", 0, [make_prune("pre_round2", [[1, 3000], [5001, 7400]])]),
+            (
+                "duplicate_pre_round2",
+                0,
+                [
+                    make_prune("pre_round2", [[1, 5500], [6301, 8000]], event_id="p1"),
+                    make_prune("pre_round2", [[1, 5500], [6301, 8000]], event_id="p2"),
+                ],
+            ),
+            ("unknown_pass_name", 0, [make_prune("mid_round2", [[1, 5500], [6301, 8000]])]),
+            ("unshifted_downstream_coordinate_mismatch", 700, [make_prune("post_round2", [[1, 5500], [6301, 8100]])]),
+        ):
+            with self.subTest(rejection=label):
+                ctx = build_shifted_ctx(f, extra_bp, extra_events)
+                edits, rejected = f.admit(ctx=ctx)
+                self.assertFalse(edits)
+                self.assertEqual(rejected[0]["island_reason"], "island_not_proven_trim_residual")

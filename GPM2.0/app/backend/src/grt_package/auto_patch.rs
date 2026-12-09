@@ -530,7 +530,7 @@ pub(super) fn validate_tel_version(
     Ok(())
 }
 
-fn base_matches_v2(
+pub(super) fn base_matches_v2(
     conn: &Connection,
     project: i64,
     descriptor: &Value,
@@ -563,12 +563,13 @@ fn base_matches_v2(
     let origin = &descriptor["origin"];
     let is_backbone = matches!(schema_ver.as_str(), "6" | "7");
     if is_backbone {
+        let saved_origin = if saved.get("backbone_admission").is_some() {
+            &saved["backbone_admission"]
+        } else {
+            &saved
+        };
         if origin["backbone_mode"] != "user_supplied"
-            || origin["reference_mode"] != saved["reference_mode"]
-            || !backbone_entry::same_entry_ref(
-                origin.get("backbone_entry"),
-                saved.get("backbone_entry"),
-            )
+            || !backbone_entry::same_origin(origin, saved_origin)
         {
             bail!("automatic patch v2 user-backbone origin does not match this project");
         }

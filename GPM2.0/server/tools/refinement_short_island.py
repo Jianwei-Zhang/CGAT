@@ -363,6 +363,33 @@ def _project(interval, operations):
     return a + shift, b + shift
 
 
+def _project_kept(interval, event):
+    """Project an untouched interval through one retain_components event."""
+    if event["status"] != "accepted":
+        return interval
+    edit = event.get("edit") or {}
+    if edit.get("operation") != "retain_components":
+        return
+    connector = edit.get("connector_length")
+    kept = edit.get("kept_intervals")
+    if type(connector) is not int or connector < 0 or not isinstance(kept, list) or not kept:
+        return
+    x, y = interval
+    pos = prev = 0
+    projected = None
+    for item in kept:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            return
+        left, right = item
+        if type(left) is not int or type(right) is not int or not prev < left <= right:
+            return
+        if left - 1 <= x and y <= right:
+            projected = (pos + x - left + 1, pos + y - left + 1)
+        pos += right - left + 1 + connector
+        prev = right
+    return projected
+
+
 def lineage(ctx, edit, region, catalog, island):
     chrom = edit.chromosome
     segments = next(c["segments"] for c in ctx.final_path["chromosomes"] if c["chr"] == chrom)
@@ -395,7 +422,7 @@ def lineage(ctx, edit, region, catalog, island):
     require(old == island, "original source slice differs from baseline")
     sources = catalog.source_rows({(src["dataset"], src["contig"])})
     phase = [[], [], [], []]  # Q0 structural, Q1 structural, first refill, second refill
-    clips, filters, terminals = [], [], {}
+    clips, filters, prunes, terminals = [], [], {}, {}
     for e in ctx.events:
         donor = e.get("source") or {}
         if (
@@ -408,18 +435,32 @@ def lineage(ctx, edit, region, catalog, island):
         if e["chr"] != chrom:
             continue
         op = e.get("edit", {})
+        if e["status"] in {"accepted", "superseded"}:
+            for removed_slice in op.get("replaced_source_segments", []):
+                if (
+                    (removed_slice.get("dataset_name"), removed_slice.get("contig_name")) == (src["dataset"], src["contig"])
+                    and removed_slice["source_start"] <= src["end"]
+                    and src["start"] <= removed_slice["source_end"]
+                ):
+                    return
         if e["stage"] == "step2" and e["action"] == "filter_component":
-            filters.append(e)
+            if e.get("reason") == "pruned_isolated_micro_fragment":
+                pass_name = op.get("pass")
+                if (
+                    e["status"] != "accepted"
+                    or op.get("operation") != "retain_components"
+                    or pass_name not in {"pre_round2", "post_round2"}
+                    or pass_name in prunes
+                    or not filters
+                    or (pass_name == "pre_round2" and (phase[3] or "post_round2" in prunes))
+                ):
+                    return
+                prunes[pass_name] = e
+            else:
+                filters.append(e)
             continue
         if e["status"] not in {"accepted", "superseded"}:
             continue
-        for removed_slice in op.get("replaced_source_segments", []):
-            if (
-                (removed_slice.get("dataset_name"), removed_slice.get("contig_name")) == (src["dataset"], src["contig"])
-                and removed_slice["source_start"] <= src["end"]
-                and src["start"] <= removed_slice["source_end"]
-            ):
-                return
         if e["stage"] == "step3":
             side = op.get("terminal")
             if (
@@ -449,6 +490,8 @@ def lineage(ctx, edit, region, catalog, island):
         elif e["stage"] == "step2" and space == "q1_1_based_closed" and op["replacement_kind"] in {"none", "gap"}:
             phase[1].append((x, y, op["replacement_length"]))
         elif e["stage"] == "step2" and e["action"] == "refill" and space == "step2_corrected_1_based_closed" and donor:
+            if filters and "post_round2" in prunes:
+                return
             phase[3 if filters else 2].append((x, y, donor["end"] - donor["start"] + 1))
         else:
             return
@@ -470,20 +513,22 @@ def lineage(ctx, edit, region, catalog, island):
         or (ctx.protection_id and p["authorization_id"] != ctx.protection_id)
     ):
         return
-    if f["status"] == "accepted":
-        pos = 0
-        for left, right in f["edit"]["kept_intervals"]:
-            if left - 1 <= x and y <= right:
-                interval = (pos + x - left + 1, pos + y - left + 1)
-                break
-            pos += right - left + 1 + f["edit"]["connector_length"]
-        else:
+    interval = _project_kept(interval, f)
+    if interval is None:
+        return
+    if "pre_round2" in prunes:
+        interval = _project_kept(interval, prunes["pre_round2"])
+        if interval is None:
             return
     # Unknown coordinate shifts after the filter are not permission to assume
     # that a similarly sized protected component was the Final Path island.
     q2 = _project(interval, phase[3])
     if not q2:
         return
+    if "post_round2" in prunes:
+        q2 = _project_kept(q2, prunes["post_round2"])
+        if q2 is None:
+            return
     cut, added = terminals.get("5prime", (0, 0))
     if cut > q2[0] or ("3prime" in terminals and terminals["3prime"][0] < q2[1]):
         return

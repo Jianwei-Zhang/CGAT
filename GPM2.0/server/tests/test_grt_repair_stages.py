@@ -1656,7 +1656,7 @@ def fasta(path):
     return records
 
 args = sys.argv[1:]
-out = args[args.index('-o') + 1]
+out = args[args.index('-o') + 1] if '-o' in args else None
 target_path = args[-2]
 if Path(target_path).suffix == '.mmi':
     target_path = Path(target_path).read_text().splitlines()[1]
@@ -1671,6 +1671,8 @@ if queries and queries[0][0].startswith('validate__'):
     stage = 'step1_validation'
 elif 'step2_refill' in query_path:
     stage = 'step2_refill'
+elif '-x' in args and args[args.index('-x') + 1] == 'asm5' and out is None:
+    stage = 'step2_screen' if '/step2/' in query_path else 'step1_screen'
 with open(os.environ['FAKE_GRT_MINIMAP_LOG'], 'a', encoding='utf-8') as handle:
     handle.write(stage + '\n')
 
@@ -1707,10 +1709,51 @@ elif stage == 'step2_refill' and queries:
             f'{name}\t{qlen}\t0\t{qlen}\t+\t{target_name}\t{target_length}'
             f'\t{start}\t{end}\t{qlen}\t{qlen}\t60\tcg:Z:{qlen}M'
         )
+elif stage in ('step1_screen', 'step2_screen') and queries:
+    query_name, query_sequence = queries[0]
+    gap = re.search(r'N{100,}', query_sequence)
+    if gap and targets:
+        manifest = Path(target_path).with_suffix('.manifest.tsv')
+        target_records = dict(targets)
+        if manifest.exists():
+            with manifest.open(encoding='utf-8', newline='') as handle:
+                rows = list(csv.DictReader(handle, delimiter='\t'))
+            ref_name = next(row['fasta_record_name'] for row in rows if row['contig_name'] == 's_unplaced')
+        else:
+            ref_name = query_name if query_name in target_records else next(iter(target_records))
+        ref_length = len(target_records[ref_name])
+        query_length = len(query_sequence)
+        if stage == 'step1_screen':
+            left_end = gap.start()
+            left_start = left_end - 9999
+            right_start = gap.end() + 1
+            right_end = right_start + 9999
+            if left_start >= 1 and right_end <= query_length:
+                lines.append(
+                    f'{query_name}\t{query_length}\t{left_start - 1}\t{left_end}\t+\t{ref_name}\t{ref_length}'
+                    f'\t0\t10000\t9900\t10000\t60\tcg:Z:10000M'
+                )
+                lines.append(
+                    f'{query_name}\t{query_length}\t{right_start - 1}\t{right_end}\t+\t{ref_name}\t{ref_length}'
+                    f'\t10200\t20200\t9900\t10000\t60\tcg:Z:10000M'
+                )
+        else:
+            query_start = max(1, gap.start() - 4999)
+            query_end = min(query_length, query_start + 9999)
+            query_start = query_end - 9999
+            if query_start >= 1 and query_start <= gap.start() + 1 <= query_end:
+                lines.append(
+                    f'{query_name}\t{query_length}\t{query_start - 1}\t{query_end}\t+\t{ref_name}\t{ref_length}'
+                    f'\t35000\t45000\t9800\t10000\t60\tcg:Z:10000M'
+                )
 
-with open(out, 'w', encoding='utf-8', newline='') as handle:
+if out is None:
     if lines:
-        handle.write('\n'.join(lines) + '\n')
+        sys.stdout.write('\n'.join(lines) + '\n')
+else:
+    with open(out, 'w', encoding='utf-8', newline='') as handle:
+        if lines:
+            handle.write('\n'.join(lines) + '\n')
 ''',
         )
         nucmer = self.write_executable(
@@ -1919,8 +1962,13 @@ else:
                     if mode != 'direct':
                         auth.fences = {SourceKey('support','s_unplaced'): [(31000,31000)]}
                     return auth
-                with patch.dict(os.environ, FAKE_GRT_MINIMAP_LOG=str(root/'minimap.log'),
-                                FAKE_GRT_MUMMER_LOG=str(root/'mummer.log')), \
+                env_patch = {
+                    'FAKE_GRT_MINIMAP_LOG': str(root/'minimap.log'),
+                    'FAKE_GRT_MUMMER_LOG': str(root/'mummer.log'),
+                }
+                if mode != 'direct':
+                    env_patch['GPM_LGZ_SCREEN_ALIGNER'] = 'nucmer'
+                with patch.dict(os.environ, env_patch), \
                      patch.object(mummer,'STEP1_SCREEN_GUARD_BP',0), \
                      patch.object(mummer,'PATCH_MAX_ANCHOR_DISTANCE',10000), \
                      patch.object(mummer,'CORRECTION_SEARCH_RANGE',0), \
