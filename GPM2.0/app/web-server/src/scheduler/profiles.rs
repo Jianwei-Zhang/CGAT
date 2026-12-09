@@ -12,6 +12,8 @@ use super::{CustomSchedulerConfig, EnvironmentCapabilities, SchedulerKind, Sched
 #[serde(rename_all = "camelCase")]
 struct ProfilesFile {
     #[serde(default)]
+    configured: bool,
+    #[serde(default)]
     profiles: Vec<SchedulerProfile>,
 }
 
@@ -19,6 +21,7 @@ struct ProfilesFile {
 pub struct ProfileStore {
     path: PathBuf,
     profiles: Arc<Mutex<Vec<SchedulerProfile>>>,
+    configured: Arc<Mutex<bool>>,
 }
 
 impl ProfileStore {
@@ -26,25 +29,39 @@ impl ProfileStore {
         fs::create_dir_all(config_dir)
             .with_context(|| format!("failed to create config dir {}", config_dir.display()))?;
         let path = config_dir.join("scheduler_profiles.toml");
-        let mut profiles = if path.is_file() {
+        let (mut profiles, mut configured) = if path.is_file() {
             let raw = fs::read_to_string(&path)
                 .with_context(|| format!("failed to read {}", path.display()))?;
             let parsed: ProfilesFile = toml::from_str(&raw)
                 .with_context(|| format!("invalid TOML in {}", path.display()))?;
-            parsed.profiles
+            let inferred_configured = parsed.configured
+                || parsed
+                    .profiles
+                    .iter()
+                    .find(|p| p.is_default)
+                    .or_else(|| parsed.profiles.first())
+                    .map(|p| p.kind.is_cluster())
+                    .unwrap_or(false);
+            (parsed.profiles, inferred_configured)
         } else {
-            Vec::new()
+            (Vec::new(), false)
         };
 
         if profiles.is_empty() {
             profiles = seed_default_profiles(env);
-            save_profiles_file(&path, &profiles)?;
+            configured = env.default_scheduler.is_cluster();
+            save_profiles_file(&path, &profiles, configured)?;
         }
 
         Ok(Self {
             path,
             profiles: Arc::new(Mutex::new(profiles)),
+            configured: Arc::new(Mutex::new(configured)),
         })
+    }
+
+    pub fn is_configured(&self) -> bool {
+        *self.configured.lock().expect("profile store configured mutex poisoned")
     }
 
     pub fn list(&self) -> Vec<SchedulerProfile> {
@@ -103,7 +120,12 @@ impl ProfileStore {
         {
             first.is_default = true;
         }
-        save_profiles_file(&self.path, &guard)?;
+        let mut cfg = self
+            .configured
+            .lock()
+            .expect("profile store configured mutex poisoned");
+        *cfg = true;
+        save_profiles_file(&self.path, &guard, *cfg)?;
         Ok(profile)
     }
 
@@ -118,7 +140,11 @@ impl ProfileStore {
             {
                 first.is_default = true;
             }
-            save_profiles_file(&self.path, &guard)?;
+            let cfg = *self
+                .configured
+                .lock()
+                .expect("profile store configured mutex poisoned");
+            save_profiles_file(&self.path, &guard, cfg)?;
         }
         Ok(removed)
     }
@@ -128,8 +154,9 @@ impl ProfileStore {
     }
 }
 
-fn save_profiles_file(path: &Path, profiles: &[SchedulerProfile]) -> Result<()> {
+fn save_profiles_file(path: &Path, profiles: &[SchedulerProfile], configured: bool) -> Result<()> {
     let content = toml::to_string_pretty(&ProfilesFile {
+        configured,
         profiles: profiles.to_vec(),
     })
     .context("failed to serialize scheduler profiles TOML")?;
@@ -275,7 +302,38 @@ mod tests {
 
         // Reload from disk
         let reloaded = ProfileStore::load_or_init(dir.path(), &env).unwrap();
+        assert!(reloaded.is_configured());
         assert!(reloaded.get(&custom.id).is_some());
         assert!(reloaded.delete(&custom.id).unwrap());
+    }
+
+    #[test]
+    fn configured_flag_distinguishes_detected_cluster_vs_unconfigured_standalone() {
+        let mut standalone_env = detect_environment(None);
+        standalone_env.default_scheduler = SchedulerKind::Local;
+        standalone_env.is_cluster_environment = false;
+        standalone_env.detected_schedulers.clear();
+
+        let dir1 = tempfile::tempdir().unwrap();
+        let store1 = ProfileStore::load_or_init(dir1.path(), &standalone_env).unwrap();
+        assert!(!store1.is_configured());
+
+        // Choosing manual/empty marks configured=true and persists across reload
+        let mut manual = store1.default_profile().unwrap();
+        manual.kind = SchedulerKind::Manual;
+        manual.name = "暂不配置（手动命令）".into();
+        store1.upsert(manual).unwrap();
+        assert!(store1.is_configured());
+        let reloaded1 = ProfileStore::load_or_init(dir1.path(), &standalone_env).unwrap();
+        assert!(reloaded1.is_configured());
+        assert_eq!(reloaded1.default_profile().unwrap().kind, SchedulerKind::Manual);
+
+        // Detected cluster scheduler auto-marks configured=true
+        let mut cluster_env = standalone_env;
+        cluster_env.default_scheduler = SchedulerKind::Lsf;
+        cluster_env.is_cluster_environment = true;
+        let dir2 = tempfile::tempdir().unwrap();
+        let store2 = ProfileStore::load_or_init(dir2.path(), &cluster_env).unwrap();
+        assert!(store2.is_configured());
     }
 }

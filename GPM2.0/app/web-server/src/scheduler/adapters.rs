@@ -1014,16 +1014,20 @@ pub fn expand_custom_template(
     out = out.replace("{{walltime}}", &shell_quote(profile.walltime.trim()));
     out = out.replace("{{account}}", &shell_quote(profile.account.trim()));
     if let Some(s) = script {
-        out = out.replace("{{script}}", &shell_quote(s));
+        let qs = shell_quote(s);
+        out = out.replace("{{script}}", &qs).replace("{script}", &qs);
     }
     if let Some(id) = job_id {
-        out = out.replace("{{job_id}}", &shell_quote(id));
+        let qid = shell_quote(id);
+        out = out.replace("{{job_id}}", &qid).replace("{job_id}", &qid);
     }
     if let Some(o) = stdout {
-        out = out.replace("{{stdout}}", &shell_quote(o));
+        let qo = shell_quote(o);
+        out = out.replace("{{stdout}}", &qo).replace("{stdout}", &qo);
     }
     if let Some(e) = stderr {
-        out = out.replace("{{stderr}}", &shell_quote(e));
+        let qe = shell_quote(e);
+        out = out.replace("{{stderr}}", &qe).replace("{stderr}", &qe);
     }
     out
 }

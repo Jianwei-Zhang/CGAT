@@ -518,6 +518,25 @@ function renderProjectDetail(project, state, projState, isEn) {
           </label>
         </div>
 
+        ${(() => {
+          const effectiveProfile = profiles.find((p) => p.id === jc.profileId)
+            || profiles.find((p) => p.isDefault)
+            || profiles[0]
+            || null;
+          if (effectiveProfile?.kind !== "manual") return "";
+          return `
+            <div class="hpc-manual-cmd-box" data-hpc-manual-cmd-box>
+              <div class="hpc-manual-cmd-head">
+                <span>${isEn ? "Manual Submit Command (scheduler left empty)" : "手动提交命令（当前调度器已留空）"}</span>
+                <button type="button" class="button ghost hpc-btn-xs" data-hpc-open-scheduler-config>
+                  ${isEn ? "Configure Scheduler" : "配置调度器"}
+                </button>
+              </div>
+              <input type="text" data-hpc-jc="customSubmitCmd" value="${escapeHtml(jc.customSubmitCmd || "")}" placeholder="${isEn ? "e.g. sbatch {{script}} or bsub -q normal < {{script}} (leave blank to generate script only)" : "例如：sbatch {{script}} 或 bsub -q normal < {{script}}（留空则仅生成脚本）"}" />
+            </div>
+          `;
+        })()}
+
         <div class="hpc-refine-row">
           <div class="hpc-refine-group">
             <span class="hpc-refine-label">${isEn ? "Gap" : "空缺精修"}</span>
@@ -792,6 +811,16 @@ export function bindHpcProjectsPage(host, store) {
     if (event.target.closest("[data-hpc-goto-env]")) {
       const prevJobs = state.hpcJobs || {};
       store.setState({ activeRoute: "jobs", hpcJobs: { ...prevJobs, activeTab: "env" } });
+      return;
+    }
+
+    if (event.target.closest("[data-hpc-open-scheduler-config]")) {
+      if (typeof globalThis.__CGAT_OPEN_SCHEDULER_CONFIG__ === "function") {
+        globalThis.__CGAT_OPEN_SCHEDULER_CONFIG__();
+      } else {
+        const prevJobs = state.hpcJobs || {};
+        store.setState({ activeRoute: "jobs", hpcJobs: { ...prevJobs, activeTab: "profiles" } });
+      }
       return;
     }
 

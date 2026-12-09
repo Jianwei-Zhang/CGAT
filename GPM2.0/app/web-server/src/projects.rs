@@ -12,7 +12,7 @@ use crate::fs_browse::{expand_tilde, inspect_server_workspace};
 use crate::pipeline::{PipelinePreviewResponse, RawPipelineRequest, build_pipeline_spec};
 use crate::scheduler::adapters::render_job_script;
 use crate::scheduler::jobs::JobManager;
-use crate::scheduler::{JobRecord, SchedulerProfile};
+use crate::scheduler::{JobRecord, SchedulerKind, SchedulerProfile};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,6 +42,8 @@ pub struct ProjectJobConfig {
     pub telomere_tools: Vec<String>,
     #[serde(default)]
     pub extra_args: String,
+    #[serde(default)]
+    pub custom_submit_cmd: String,
 }
 
 fn default_gap_tools() -> Vec<String> {
@@ -63,6 +65,7 @@ impl Default for ProjectJobConfig {
             gap_tools: default_gap_tools(),
             telomere_tools: default_tel_tools(),
             extra_args: String::new(),
+            custom_submit_cmd: String::new(),
         }
     }
 }
@@ -747,6 +750,13 @@ fn apply_project_profile_overrides(
     }
     if let Some(ref wt) = cfg.walltime {
         profile.walltime = wt.trim().to_string();
+    }
+    let manual_cmd = cfg.custom_submit_cmd.trim();
+    if profile.kind == SchedulerKind::Manual && !manual_cmd.is_empty() {
+        profile.kind = SchedulerKind::Custom;
+        let mut custom = profile.custom.unwrap_or_default();
+        custom.submit_cmd = manual_cmd.to_string();
+        profile.custom = Some(custom);
     }
     profile
 }

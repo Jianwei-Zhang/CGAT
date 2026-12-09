@@ -287,6 +287,8 @@ async fn scheduler_detect_handler(State(state): State<AppState>) -> Json<Value> 
     Json(json!({
         "environment": state.jobs.environment(),
         "profilesPath": state.jobs.profiles().path().to_string_lossy(),
+        "schedulerConfigured": state.jobs.profiles().is_configured(),
+        "defaultProfile": state.jobs.profiles().default_profile(),
     }))
 }
 
@@ -294,7 +296,15 @@ async fn scheduler_redetect_handler(State(state): State<AppState>) -> Response {
     let jobs = Arc::clone(&state.jobs);
     let srv = state.server_root.clone();
     match tokio::task::spawn_blocking(move || jobs.redetect_environment(srv.as_deref())).await {
-        Ok(env) => (StatusCode::OK, Json(json!({ "environment": env }))).into_response(),
+        Ok(env) => (
+            StatusCode::OK,
+            Json(json!({
+                "environment": env,
+                "schedulerConfigured": state.jobs.profiles().is_configured(),
+                "defaultProfile": state.jobs.profiles().default_profile(),
+            })),
+        )
+            .into_response(),
         Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
     }
 }
@@ -303,6 +313,8 @@ async fn scheduler_list_profiles(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "items": state.jobs.profiles().list(),
         "profilesPath": state.jobs.profiles().path().to_string_lossy(),
+        "schedulerConfigured": state.jobs.profiles().is_configured(),
+        "defaultProfile": state.jobs.profiles().default_profile(),
     }))
 }
 
@@ -311,7 +323,16 @@ async fn scheduler_upsert_profile(
     Json(profile): Json<SchedulerProfile>,
 ) -> Response {
     match state.jobs.profiles().upsert(profile) {
-        Ok(saved) => (StatusCode::OK, Json(json!({ "profile": saved, "items": state.jobs.profiles().list() }))).into_response(),
+        Ok(saved) => (
+            StatusCode::OK,
+            Json(json!({
+                "profile": saved,
+                "items": state.jobs.profiles().list(),
+                "schedulerConfigured": state.jobs.profiles().is_configured(),
+                "defaultProfile": state.jobs.profiles().default_profile(),
+            })),
+        )
+            .into_response(),
         Err(err) => error_response(StatusCode::BAD_REQUEST, "PROFILE_INVALID", format!("{err:#}")),
     }
 }

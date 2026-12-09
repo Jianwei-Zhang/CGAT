@@ -455,6 +455,88 @@ test("hpc-preflight-gate spins while checking, requires spec alignment, and show
   assert.match(failHtml, /data-hpc-gate-copy-error/);
   assert.match(failHtml, /https:\/\/github\.com\/Jianwei-Zhang\/CGAT\/issues\/new\?/);
   assert.match(failHtml, /libmamba Could not solve/);
+
+  // 5) Row 4: detected cluster scheduler auto-passes with edit trigger
+  const okEnv = {
+    hasCondaManager: true,
+    preferredManager: "micromamba",
+    envManagers: [{ name: "micromamba", version: "2.10.0" }],
+    installed: true,
+    syncStatus: "up_to_date",
+    needsUpdate: false,
+    drift: { expectedSpecSha256: "93417bd1", installedSpecSha256: "93417bd1", missingCommands: [] },
+  };
+  const okTool = { currentVersion: "2.0.24", latestVersion: "2.0.24", hasUpdate: false };
+  const lsfEval = evaluatePreflightGate(okEnv, okTool, "2.0.24", {
+    envChecked: true,
+    toolChecked: true,
+    schedulerChecked: true,
+    schedulerInfo: {
+      configured: true,
+      environment: {
+        defaultScheduler: "lsf",
+        detectedSchedulers: [{ kind: "lsf", queues: ["normal", "high"] }],
+      },
+      defaultProfile: { id: "auto-lsf", kind: "lsf", queue: "normal", cpus: 16, isDefault: true },
+    },
+  });
+  assert.equal(lsfEval.allReady, true);
+  assert.equal(lsfEval.rows.length, 4);
+  const lsfHtml = renderPreflightGate({ dismissed: false, evaluation: lsfEval }, "zh");
+  assert.match(lsfHtml, /已识别 IBM LSF \(bsub\) · 队列 normal/);
+  assert.match(lsfHtml, /data-hpc-gate-edit-scheduler/);
+
+  // 6) Row 4: unrecognized standalone host prompts once with Leave Empty + Configure actions
+  const unconfEval = evaluatePreflightGate(okEnv, okTool, "2.0.24", {
+    envChecked: true,
+    toolChecked: true,
+    schedulerChecked: true,
+    schedulerInfo: {
+      configured: false,
+      environment: { defaultScheduler: "local", detectedSchedulers: [] },
+      defaultProfile: { id: "auto-local", kind: "local", isDefault: true },
+    },
+  });
+  assert.equal(unconfEval.allReady, false);
+  assert.equal(unconfEval.actionMode, "configure_scheduler");
+  const unconfHtml = renderPreflightGate({ dismissed: false, evaluation: unconfEval }, "zh");
+  assert.match(unconfHtml, /data-hpc-gate-scheduler-skip/);
+  assert.match(unconfHtml, /仅服务于后续作业提交/);
+
+  // 7) Row 4: left empty (manual) counts as confirmed so user enters cleanly
+  const manualEval = evaluatePreflightGate(okEnv, okTool, "2.0.24", {
+    envChecked: true,
+    toolChecked: true,
+    schedulerChecked: true,
+    schedulerInfo: {
+      configured: true,
+      environment: { defaultScheduler: "local", detectedSchedulers: [] },
+      defaultProfile: { id: "manual-external", kind: "manual", isDefault: true },
+    },
+  });
+  assert.equal(manualEval.allReady, true);
+  const manualHtml = renderPreflightGate({ dismissed: false, evaluation: manualEval }, "zh");
+  assert.match(manualHtml, /已留空（提交作业时需手动填写命令）/);
+
+  // 8) Inline scheduler editor view renders all 4 modes and manual note
+  const editorHtml = renderPreflightGate(
+    {
+      dismissed: false,
+      schedulerEditorOpen: true,
+      schedulerInfo: {
+        environment: { defaultScheduler: "lsf", detectedSchedulers: [{ kind: "lsf", queues: ["normal", "high"] }] },
+        defaultProfile: { id: "auto-lsf", kind: "lsf", queue: "normal" },
+      },
+      schedulerDraft: { mode: "manual", clusterKind: "lsf", queue: "normal", cpus: 16 },
+    },
+    "zh",
+  );
+  assert.match(editorHtml, /data-hpc-gate-scheduler-editor/);
+  assert.match(editorHtml, /data-hpc-gate-sched-mode="cluster"/);
+  assert.match(editorHtml, /data-hpc-gate-sched-mode="local"/);
+  assert.match(editorHtml, /data-hpc-gate-sched-mode="custom"/);
+  assert.match(editorHtml, /data-hpc-gate-sched-mode="manual"/);
+  assert.match(editorHtml, /后续提交作业时需要您手动写下提交命令/);
 });
 
 test("manual-refinement-card renders direct HPC cluster submit button only in hpc-web mode", () => {
