@@ -66,11 +66,17 @@ pub(super) fn read_tsv(
 }
 
 pub(super) fn read_json(bundle_root: &Path, relpath: &str) -> Result<Value> {
+    let (value, _) = read_json_with_raw(bundle_root, relpath)?;
+    Ok(value)
+}
+
+pub(super) fn read_json_with_raw(bundle_root: &Path, relpath: &str) -> Result<(Value, String)> {
     let path = required_bundle_file(bundle_root, relpath, relpath)?;
-    let bytes = fs::read(&path)
+    let raw = fs::read_to_string(&path)
         .map_err(|error| grt_anyhow("INVALID_JSON", format!("cannot read {relpath}: {error}")))?;
-    serde_json::from_slice(&bytes)
-        .map_err(|error| grt_anyhow("INVALID_JSON", format!("{relpath}: {error}")))
+    let value = serde_json::from_str(&raw)
+        .map_err(|error| grt_anyhow("INVALID_JSON", format!("{relpath}: {error}")))?;
+    Ok((value, raw))
 }
 
 pub(super) fn read_jsonl(bundle_root: &Path, relpath: &str) -> Result<Vec<Value>> {

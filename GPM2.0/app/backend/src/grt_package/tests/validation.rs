@@ -1,6 +1,7 @@
 use super::test_support::*;
 use crate::grt_package::delivery_validator::{
-    validate_app_final_path_manifest_hash, validate_app_source_fasta_paths,
+    canonicalize_app_final_path_raw, validate_app_final_path_manifest_hash,
+    validate_app_final_path_manifest_hash_from_raw, validate_app_source_fasta_paths,
 };
 use crate::grt_package::parsing::{
     FastaRecordSummary, read_fasta_summaries_with_sha256_and_cancel, read_fasta_with_cancel,
@@ -149,6 +150,73 @@ fn validates_app_final_path_manifest_canonical_hash() {
         validate_app_final_path_manifest_hash(&final_path, tampered_manifest.as_object().unwrap())
             .unwrap_err();
     assert!(error.to_string().contains("GRT_IMPORT_HASH_MISMATCH"));
+}
+
+#[test]
+fn validates_app_final_path_manifest_hash_with_exact_float_roundtrip_and_python_canonicalization() {
+    // Regression for 06_Mishima-AB degap variant: `20 / 22 = 0.9090909090909091`.
+    // Without `serde_json/float_roundtrip`, `serde_json::from_str` parses this literal 1 ULP
+    // higher (`0.9090909090909092`), diverging from Python `json.dumps(..., sort_keys=True,
+    // separators=(",", ":"))`.
+    let raw_final_path = r#"{
+  "workflow": "gpm_grt_app_precomputed_v2",
+  "chromosomes": [
+    {
+      "segments": [
+        {
+          "segment_id": "seg-1",
+          "alt_fraction": 0.9090909090909091,
+          "alt_reads": 20,
+          "identity": 1.0,
+          "percent_identity": 95.0
+        }
+      ],
+      "chr": "NC_141021.1"
+    }
+  ]
+}"#;
+    let canonical = canonicalize_app_final_path_raw(raw_final_path).unwrap();
+    assert_eq!(
+        std::str::from_utf8(&canonical).unwrap(),
+        r#"{"chromosomes":[{"chr":"NC_141021.1","segments":[{"alt_fraction":0.9090909090909091,"alt_reads":20,"identity":1.0,"percent_identity":95.0,"segment_id":"seg-1"}]}],"workflow":"gpm_grt_app_precomputed_v2"}"#
+    );
+    let manifest = serde_json::json!({
+        "final_path_sha256": "a273270f220c8b75b935e66b33bb68c8161016a52f0d644a0bdf5a91bc72a99a"
+    });
+    validate_app_final_path_manifest_hash_from_raw(raw_final_path, manifest.as_object().unwrap())
+        .unwrap();
+
+    // Integrity check must remain strict: even a 1-ULP modification must still be rejected.
+    let tampered_raw = raw_final_path.replace("0.9090909090909091", "0.9090909090909092");
+    let error = validate_app_final_path_manifest_hash_from_raw(
+        &tampered_raw,
+        manifest.as_object().unwrap(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("GRT_IMPORT_HASH_MISMATCH"));
+}
+
+#[test]
+fn canonicalizes_python_float_boundaries_and_ascii_escapes() {
+    let raw = r#"{
+  "z_label": "chr一🧬\u007f\u0000\b\f\n\r\t\"\\/",
+  "a_floats": [0.0, -0.0, 1.0, 95.0, 1e-4, 9.999999999999999e-5, 1e-5, 1.5e-5, 2.9802322387695312e-08, 1e15, 1e16, 1.23e16, 5e-324, 1.7976931348623157e+308, 0.9090909090909091],
+  "b_neg_zero_int": -0
+}"#;
+    let canonical = canonicalize_app_final_path_raw(raw).unwrap();
+    assert_eq!(
+        std::str::from_utf8(&canonical).unwrap(),
+        r#"{"a_floats":[0.0,-0.0,1.0,95.0,0.0001,9.999999999999999e-05,1e-05,1.5e-05,2.9802322387695312e-08,1000000000000000.0,1e+16,1.23e+16,5e-324,1.7976931348623157e+308,0.9090909090909091],"b_neg_zero_int":0,"z_label":"chr\u4e00\ud83e\uddec\u007f\u0000\b\f\n\r\t\"\\/"}"#
+    );
+    let manifest = serde_json::json!({
+        "final_path_sha256": "7991c0dbafcb129238107290981565ad8c55f16a2cbc32a54b10e09affccf627"
+    });
+    validate_app_final_path_manifest_hash_from_raw(raw, manifest.as_object().unwrap()).unwrap();
+
+    // Malformed or non-finite JSON must be rejected.
+    assert!(canonicalize_app_final_path_raw(r#"{"a": 1} trailing"#).is_err());
+    assert!(canonicalize_app_final_path_raw(r#"{"a": 1e400}"#).is_err());
+    assert!(canonicalize_app_final_path_raw(r#"{"a": "\ud800"}"#).is_err());
 }
 
 #[test]
