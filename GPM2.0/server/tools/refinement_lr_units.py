@@ -136,8 +136,11 @@ def launch(root,invocation,paths,record,native_binding):
                "python":str(Path(invocation.environment["CGAT_LR_PROGRAM_DIR"])/"python"),"helpers":helpers,
                "source_sha256":invocation.recipe["driver_patch"]["after_sha256"],"driver_patch":PATCH_ID,
                "session":{"native_binding":native_binding,"threads":record["threads"],"helpers":helpers}}
+    lr_windows = native_binding.get("lr_windows")
     names = native_binding.get("chromosome_names")
-    if names:
+    if lr_windows and lr_windows.get("windows"):
+        request["chromosomes"] = sorted(w["native_name"] for w in lr_windows["windows"])
+    elif names:
         request["chromosomes"] = sorted(names.values())
     else:
         try:

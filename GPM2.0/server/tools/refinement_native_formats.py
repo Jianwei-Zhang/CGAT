@@ -57,24 +57,85 @@ class ReadLookup:
         for path, queries in grouped.items():
             ids = {q["id"] for q in queries if "id" in q}
             ordinals = {q["ordinal"] for q in queries if "ordinal" in q}
-            with Path(str(path) + ".fai").open() as stream:
-                for ordinal, line in enumerate(stream, 1):
-                    fields = line.rstrip("\n").split("\t")
-                    if len(fields) < 5:
-                        raise TraceError("converted reads FAI is malformed")
-                    name = fields[0]
-                    if name in ids or ordinal in ordinals:
-                        values = tuple(map(int, fields[1:5]))
-                        if values[0] <= 0 or values[2] <= 0 or values[3] < values[2]:
-                            raise TraceError("converted reads FAI has invalid lengths")
-                        entry = (name, *values)
-                        if name in ids:
-                            self.records[path, name] = entry
-                        if ordinal in ordinals:
-                            self.records[path, ordinal] = entry
+            fai_path = Path(str(path) + ".fai")
+            if fai_path.is_file():
+                with fai_path.open() as stream:
+                    for ordinal, line in enumerate(stream, 1):
+                        fields = line.rstrip("\n").split("\t")
+                        if len(fields) < 5:
+                            raise TraceError("converted reads FAI is malformed")
+                        name = fields[0]
+                        if name in ids or ordinal in ordinals:
+                            values = tuple(map(int, fields[1:5]))
+                            if values[0] <= 0 or values[2] <= 0 or values[3] < values[2]:
+                                raise TraceError("converted reads FAI has invalid lengths")
+                            entry = (name, *values)
+                            if name in ids:
+                                self.records[path, name] = entry
+                            if ordinal in ordinals:
+                                self.records[path, ordinal] = entry
+            else:
+                self.records.update(self._index_fasta(path, ids, ordinals))
             for query in queries:
                 if (path, query.get("id", query.get("ordinal"))) not in self.records:
                     raise TraceError("native read identity is absent from the actual converted input")
+
+    @staticmethod
+    def _index_fasta(path, ids, ordinals):
+        """Stream FASTA when a sidecar .fai is absent, indexing only requested records."""
+        found = {}
+        ordinal = 0
+        name = None
+        keep = False
+        offset = length = bases = width = 0
+        saw_short = False
+
+        def finish():
+            if not keep or name is None:
+                return
+            if length <= 0 or bases <= 0 or width < bases:
+                raise TraceError("converted reads FASTA has invalid lengths")
+            entry = (name, length, offset, bases, width)
+            if name in ids:
+                found[path, name] = entry
+            if ordinal in ordinals:
+                found[path, ordinal] = entry
+
+        with path.open("rb") as stream:
+            while True:
+                line = stream.readline()
+                if not line:
+                    break
+                if line.startswith(b">"):
+                    finish()
+                    ordinal += 1
+                    fields = line[1:].split()
+                    if not fields:
+                        raise TraceError("converted reads FASTA has an empty header")
+                    name = fields[0].decode("utf-8")
+                    keep = (name in ids) or (ordinal in ordinals)
+                    offset = stream.tell()
+                    length = bases = width = 0
+                    saw_short = False
+                elif keep:
+                    stripped = line.rstrip(b"\r\n")
+                    if not stripped:
+                        continue
+                    if bases == 0:
+                        bases = len(stripped)
+                        width = len(line)
+                    elif saw_short or len(stripped) > bases:
+                        raise TraceError("converted reads FASTA has inconsistent line wrapping without .fai")
+                    elif len(stripped) < bases:
+                        saw_short = True
+                    elif len(line) != width:
+                        if len(line) == bases:
+                            saw_short = True
+                        else:
+                            raise TraceError("converted reads FASTA has inconsistent line endings without .fai")
+                    length += len(stripped)
+            finish()
+        return found
 
     def fetch(self, request, start, end, strand):
         path = Path(request["path"]).resolve()
@@ -120,28 +181,41 @@ class ReadLookup:
 
 TGS_WINDOW_FLANK_BP = 500_000
 ENV_TGS_WINDOW_FLANK_BP = "CGAT_TGS_WINDOW_FLANK_BP"
+LR_WINDOW_FLANK_BP = TGS_WINDOW_FLANK_BP
+ENV_LR_WINDOW_FLANK_BP = "CGAT_LR_WINDOW_FLANK_BP"
+
+
+def _window_flank_bp(env_var: str, default: int) -> int:
+    raw = os.environ.get(env_var)
+    if raw is None or not raw.strip():
+        return default
+    text = raw.strip()
+    if not text.isascii() or not text.isdecimal():
+        raise TraceError(f"{env_var} must be a non-negative integer")
+    return int(text)
 
 
 def tgs_window_flank_bp() -> int:
     """Flank width (bp) on each side of every gap for localized TGS-GapCloser windows."""
-    raw = os.environ.get(ENV_TGS_WINDOW_FLANK_BP)
-    if raw is None or not raw.strip():
-        return TGS_WINDOW_FLANK_BP
-    text = raw.strip()
-    if not text.isascii() or not text.isdecimal():
-        raise TraceError(f"{ENV_TGS_WINDOW_FLANK_BP} must be a non-negative integer")
-    return int(text)
+    return _window_flank_bp(ENV_TGS_WINDOW_FLANK_BP, TGS_WINDOW_FLANK_BP)
 
 
-def plan_tgs_windows(baseline, gaps, *, flank_bp: int | None = None) -> dict | None:
-    """Plan merged +/-flank_bp windows around gaps when they strictly shrink the TGS input.
+def lr_window_flank_bp() -> int:
+    """Flank width (bp) on each side of every gap for localized LR_Gapcloser windows."""
+    return _window_flank_bp(ENV_LR_WINDOW_FLANK_BP, LR_WINDOW_FLANK_BP)
 
-    Returns None when windowing is disabled (flank_bp == 0), there are no gaps, or
-    merged windows cover 100% of baseline bases (transparent whole-chromosome fallback).
-    """
-    flank = tgs_window_flank_bp() if flank_bp is None else int(flank_bp)
+
+def _plan_gap_windows(
+    baseline,
+    gaps,
+    *,
+    flank: int,
+    label: str,
+    prefix: str,
+    schema: str,
+) -> dict | None:
     if flank < 0:
-        raise TraceError("TGS window flank width must be non-negative")
+        raise TraceError(f"{label} window flank width must be non-negative")
     if flank == 0 or not gaps:
         return None
     by_chr = defaultdict(list)
@@ -177,7 +251,7 @@ def plan_tgs_windows(baseline, gaps, *, flank_bp: int | None = None) -> dict | N
         return None
     windows = [
         {
-            "native_name": f"cgat_tgs_w{idx:06d}",
+            "native_name": f"{prefix}{idx:06d}",
             "chromosome": chrom,
             "start": lo,
             "end": hi,
@@ -186,7 +260,7 @@ def plan_tgs_windows(baseline, gaps, *, flank_bp: int | None = None) -> dict | N
         for idx, (chrom, lo, hi) in enumerate(raw_windows, 1)
     ]
     return {
-        "schema": "cgat.tgs-gap-windows",
+        "schema": schema,
         "schema_version": 1,
         "flank_bp": flank,
         "total_baseline_bp": total_baseline_bp,
@@ -196,14 +270,56 @@ def plan_tgs_windows(baseline, gaps, *, flank_bp: int | None = None) -> dict | N
     }
 
 
-def project_tgs_window_traces(window_plan: dict, window_traces: dict, baseline, window_result_index):
-    """Project verified window-local TGS traces back onto full original chromosome coordinates."""
+def plan_tgs_windows(baseline, gaps, *, flank_bp: int | None = None) -> dict | None:
+    """Plan merged +/-flank_bp windows around gaps when they strictly shrink the TGS input.
+
+    Returns None when windowing is disabled (flank_bp == 0), there are no gaps, or
+    merged windows cover 100% of baseline bases (transparent whole-chromosome fallback).
+    """
+    flank = tgs_window_flank_bp() if flank_bp is None else int(flank_bp)
+    return _plan_gap_windows(
+        baseline,
+        gaps,
+        flank=flank,
+        label="TGS",
+        prefix="cgat_tgs_w",
+        schema="cgat.tgs-gap-windows",
+    )
+
+
+def plan_lr_windows(baseline, gaps, *, flank_bp: int | None = None) -> dict | None:
+    """Plan merged +/-flank_bp windows around gaps when they strictly shrink the LR input.
+
+    Returns None when windowing is disabled (flank_bp == 0), there are no gaps, or
+    merged windows cover 100% of baseline bases (transparent whole-chromosome fallback).
+    """
+    flank = lr_window_flank_bp() if flank_bp is None else int(flank_bp)
+    return _plan_gap_windows(
+        baseline,
+        gaps,
+        flank=flank,
+        label="LR",
+        prefix="cgat_lr_w",
+        schema="cgat.lr-gap-windows",
+    )
+
+
+def _project_gap_window_traces(
+    window_plan: dict,
+    window_traces: dict,
+    baseline,
+    window_result_index,
+    *,
+    label: str,
+    window_key: str,
+    offset_key: str,
+):
     windows = window_plan.get("windows")
     if not isinstance(windows, list) or not windows:
-        raise TraceError("empty TGS window plan")
+        raise TraceError(f"empty {label} window plan")
     expected_names = {w["native_name"] for w in windows}
     if set(window_traces) != expected_names or set(window_result_index.records) != expected_names:
-        raise TraceError("TGS window traces do not match the planned windows")
+        raise TraceError(f"{label} window traces do not match the planned windows")
     by_chr = defaultdict(list)
     for w in windows:
         by_chr[w["chromosome"]].append(w)
@@ -223,7 +339,7 @@ def project_tgs_window_traces(window_plan: dict, window_traces: dict, baseline, 
         for w in chr_windows:
             wname, wstart, wend = w["native_name"], w["start"], w["end"]
             if not cursor <= wstart < wend <= chr_len or wend - wstart != w["length"]:
-                raise TraceError(f"invalid or overlapping TGS window on {chrom}: {wname}")
+                raise TraceError(f"invalid or overlapping {label} window on {chrom}: {wname}")
             if wstart > cursor:
                 seg_len = wstart - cursor
                 projected.append(retained(cursor, wstart))
@@ -232,17 +348,17 @@ def project_tgs_window_traces(window_plan: dict, window_traces: dict, baseline, 
             w_trace = window_traces[wname]
             w_res_len = window_result_index.records[wname][0]
             if sum(piece["length"] for piece in w_trace) != w_res_len:
-                raise TraceError(f"TGS window trace length mismatch: {wname}")
+                raise TraceError(f"{label} window trace length mismatch: {wname}")
             for piece in w_trace:
                 shifted = copy.deepcopy(piece)
                 if shifted["kind"] == "baseline":
                     if not (0 <= shifted["start"] and shifted["start"] + shifted["length"] <= w["length"]):
-                        raise TraceError(f"TGS window baseline piece exceeds window bounds: {wname}")
+                        raise TraceError(f"{label} window baseline piece exceeds window bounds: {wname}")
                     shifted["start"] += wstart
                 shifted["evidence"] = {
                     **(shifted.get("evidence") or {}),
-                    "tgs_window": wname,
-                    "tgs_window_offset": wstart,
+                    window_key: wname,
+                    offset_key: wstart,
                 }
                 projected.append(shifted)
             spans.append(("window", wname, 0, w_res_len, out_cursor, out_cursor + w_res_len))
@@ -256,6 +372,32 @@ def project_tgs_window_traces(window_plan: dict, window_traces: dict, baseline, 
         traces[chrom] = projected
         composite_spans[chrom] = spans
     return traces, composite_spans
+
+
+def project_tgs_window_traces(window_plan: dict, window_traces: dict, baseline, window_result_index):
+    """Project verified window-local TGS traces back onto full original chromosome coordinates."""
+    return _project_gap_window_traces(
+        window_plan,
+        window_traces,
+        baseline,
+        window_result_index,
+        label="TGS",
+        window_key="tgs_window",
+        offset_key="tgs_window_offset",
+    )
+
+
+def project_lr_window_traces(window_plan: dict, window_traces: dict, baseline, window_result_index):
+    """Project verified window-local LR traces back onto full original chromosome coordinates."""
+    return _project_gap_window_traces(
+        window_plan,
+        window_traces,
+        baseline,
+        window_result_index,
+        label="LR",
+        window_key="lr_window",
+        offset_key="lr_window_offset",
+    )
 
 
 def tgs_rows(path, store=None):

@@ -407,6 +407,18 @@ def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir:
             if "tag_partitions" in overrides:
                 parameters["tag_partitions"] = overrides["tag_partitions"]
             recipe["parameters"] = parameters
+            if read_subtraction:
+                recipe["read_subtraction"] = {
+                    kind: {
+                        "mode": info["mode"],
+                        "receipt_sha256": info["receipt_sha256"],
+                        "output_fasta": info["output_fasta"],
+                        "baseline_sha256": info["baseline_sha256"],
+                        "motif": info.get("motif"),
+                        "reused_from_step3": bool(info.get("reused_from_step3")),
+                    }
+                    for kind, info in sorted(read_subtraction.items())
+                }
             driver = (jobs_dir or native_dir.parent) / "native_driver.sh"
             native_safe_path(driver)
             environment["CGAT_LR_PROGRAM_DIR"] = str(prefix / "bin")

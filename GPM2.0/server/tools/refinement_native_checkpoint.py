@@ -256,6 +256,7 @@ def binding(invocation, recipe, paths, input_hashes):
             "baseline_sha256": recipe["baseline_sha256"], "baseline_final_path_sha256": recipe["baseline_final_path_sha256"],
             "baseline_source_files": recipe["baseline_source_files"],
             **({'bridge_pool': {'sha256':recipe['bridge_pool']['sha256'], 'members_sha256':fingerprint(recipe['bridge_pool']['members'])}} if recipe.get('bridge_pool') else {}),
+            **({"lr_windows": recipe["lr_windows"]} if recipe.get("lr_windows") else {}),
             "native_input_sha256": recipe.get("native_input_sha256", recipe["baseline_sha256"]),
             "chromosome_names": recipe.get("chromosome_names"),
             "conversions": recipe.get("conversions", {}),

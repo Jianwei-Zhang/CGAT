@@ -41,6 +41,8 @@ try:
         apply_lr_round,
         plan_tgs_windows,
         project_tgs_window_traces,
+        plan_lr_windows,
+        project_lr_window_traces,
     )
     from refinement_native_checkpoint import execute as execute_native, quartet_empty_outcome
 except ModuleNotFoundError:
@@ -66,6 +68,8 @@ except ModuleNotFoundError:
         apply_lr_round,
         plan_tgs_windows,
         project_tgs_window_traces,
+        plan_lr_windows,
+        project_lr_window_traces,
     )
     from .refinement_native_checkpoint import execute as execute_native, quartet_empty_outcome
 
@@ -93,10 +97,10 @@ class NamedGenome:
 
 
 class WindowedResultGenome:
-    """Composite full-chromosome genome backed by baseline spans and verified TGS window outputs."""
+    """Composite full-chromosome genome backed by baseline spans and verified native window outputs."""
     def __init__(self, baseline, window_index, composite_spans):
         if set(baseline.records) != set(composite_spans):
-            raise TraceError("windowed TGS result does not cover every baseline chromosome")
+            raise TraceError("windowed native result does not cover every baseline chromosome")
         self.baseline = baseline
         self.window_index = window_index
         self.spans = composite_spans
@@ -156,11 +160,11 @@ class WindowedResultGenome:
             raise TraceError(f"windowed edit has no backing span on {name}")
         kind, src_name, src_start, _, out_start, out_end = spans[idx]
         if kind != "window" or not (out_start <= begin < end <= out_end):
-            raise TraceError(f"windowed TGS edit crosses window boundary on {name}:{begin}-{end}")
+            raise TraceError(f"windowed native edit crosses window boundary on {name}:{begin}-{end}")
         return src_name, src_start + (begin - out_start), src_start + (end - out_start)
 
 
-def write_tgs_window_baseline(baseline, window_plan, input_directory):
+def write_window_baseline(baseline, window_plan, input_directory):
     path = input_directory / "baseline.fa"
     with path.open("xb") as stream:
         for window in window_plan["windows"]:
@@ -171,7 +175,12 @@ def write_tgs_window_baseline(baseline, window_plan, input_directory):
     return path
 
 
-def rebind_windowed_edits(edits, result_genome: WindowedResultGenome, native_dataset: str) -> list:
+write_tgs_window_baseline = write_window_baseline
+
+
+def rebind_windowed_edits(edits, result_genome: WindowedResultGenome, native_dataset: str, *, tool: str = "tgsgapcloser") -> list:
+    window_key = "lr_window" if tool == "lrgapcloser" else "tgs_window"
+    interval_key = "lr_window_native_interval" if tool == "lrgapcloser" else "tgs_window_native_interval"
     rebound = []
     for edit in edits:
         if edit.replacement is None:
@@ -184,7 +193,7 @@ def rebind_windowed_edits(edits, result_genome: WindowedResultGenome, native_dat
             result_genome.window_index.blocks(wname, local_start, local_end),
         ):
             if comp_block.upper() != win_block.upper():
-                raise TraceError(f"windowed TGS edit sequence disagrees with native window {wname}")
+                raise TraceError(f"windowed native edit sequence disagrees with native window {wname}")
         replacement = {
             "dataset": native_dataset,
             "contig": wname,
@@ -194,8 +203,8 @@ def rebind_windowed_edits(edits, result_genome: WindowedResultGenome, native_dat
         }
         evidence = {
             **edit.evidence,
-            "tgs_window": wname,
-            "tgs_window_native_interval": [local_start, local_end],
+            window_key: wname,
+            interval_key: [local_start, local_end],
         }
         rebound.append(replace(edit, replacement=replacement, evidence=evidence))
     return rebound
@@ -207,7 +216,7 @@ def _windowed_native_summary(baseline_payload: dict, window_plan: dict, result_g
         wname = window["native_name"]
         sealed = window_native_assembly.get(wname)
         if not isinstance(sealed, dict) or sealed.get("length") != result_genome.window_index.records[wname][0]:
-            raise TraceError(f"windowed TGS native assembly summary mismatch for {wname}")
+            raise TraceError(f"windowed native assembly summary mismatch for {wname}")
     baseline_by_chr = {row["chr"]: row for row in baseline_payload["chromosomes"]}
     skipped = set(window_plan.get("skipped_chromosomes") or ())
     summary = {}
@@ -370,7 +379,7 @@ def _stage(root, tool, groups, threads, run_id):
             identities[parent / relative] = stat_key(parent / relative)
     read_subtraction = {}
     effective_prepared = {kind: list(paths) for kind, paths in prepared["prepared"].items()}
-    if tool == "tgsgapcloser" and not skip:
+    if tool in {"tgsgapcloser", "lrgapcloser"} and not skip:
         read_subtraction = _prepare_tgs_read_subtraction(root, baseline, baseline_path, prepared, selection, gaps, threads)
         for kind, sub in read_subtraction.items():
             receipt_path = Path(sub["receipt_path"])
@@ -388,13 +397,13 @@ def _stage(root, tool, groups, threads, run_id):
     windows_file = None
     if skip:
         actual_input, original_to_native = baseline.path, {name: name for name in baseline.records}
-    elif tool == "tgsgapcloser":
-        window_plan = plan_tgs_windows(baseline, gaps)
+    elif tool in {"tgsgapcloser", "lrgapcloser"}:
+        window_plan = plan_tgs_windows(baseline, gaps) if tool == "tgsgapcloser" else plan_lr_windows(baseline, gaps)
         if window_plan is not None:
-            actual_input = write_tgs_window_baseline(baseline, window_plan, paths["01_inputs"])
+            actual_input = write_window_baseline(baseline, window_plan, paths["01_inputs"])
             original_to_native = {name: name for name in baseline.records}
             atomic_json(paths["01_inputs"] / "chromosome_names.json", {"original_to_native": original_to_native})
-            windows_file = paths["01_inputs"] / "tgs_windows.json"
+            windows_file = paths["01_inputs"] / ("tgs_windows.json" if tool == "tgsgapcloser" else "lr_windows.json")
             atomic_json(windows_file, window_plan)
             identities[windows_file] = stat_key(windows_file)
         else:
@@ -433,7 +442,7 @@ def _stage(root, tool, groups, threads, run_id):
             for kind, sub in sorted(read_subtraction.items())
         }
     if window_plan is not None:
-        recipe["tgs_windows"] = window_plan
+        recipe["tgs_windows" if tool == "tgsgapcloser" else "lr_windows"] = window_plan
     atomic_json(paths["01_inputs"] / "recipe.json", recipe)
     invocation_record = {"tool": tool, "run_id": run_id, "command": list(invocation.command), "cwd": str(invocation.cwd),
                          "threads": threads, "recipe_sha256": fingerprint(recipe), "status": "running",
@@ -496,7 +505,7 @@ def _stage(root, tool, groups, threads, run_id):
             if tool == "lrgapcloser":
                 maximum = lock["tools"][tool]["parameters"]["iterations"]
                 iterations = [i for i in range(1, maximum + 1) if (native_directory / f"iteration-{i}/gapclosed.fasta").is_file()]
-                if iterations != list(range(1, len(iterations) + 1)):
+                if not iterations or iterations != list(range(1, len(iterations) + 1)):
                     raise TraceError("LR_Gapcloser iterations are incomplete")
                 row_files = [native_directory / f"iteration-{i}/tmp/info_filter2" for i in iterations]
                 for number, row_file in enumerate(row_files, 1):
@@ -506,22 +515,48 @@ def _stage(root, tool, groups, threads, run_id):
                         if native_artifacts.get(relative) != digest(artifact) or stat_key(artifact) != before:
                             raise TraceError("LR_Gapcloser evidence changed or was not sealed at native completion")
                         identities.setdefault(artifact, before)
-                rounds, lookup = parse_lr_rows(row_files, native_to_original, files[0])
-                previous = baseline
-                for number, rows in enumerate(rounds, 1):
-                    path = native_directory / f"iteration-{number}/gapclosed.fasta"
-                    index = IndexedFasta(path, catalog.index_directory / f"lr-round-{number}.fa")
-                    native = NamedGenome(index, original_to_native)
-                    store = CandidateStore(paths["04_accepted"] / f"native-round-{number}.fa", catalog,
-                                           f"native_lr_{run_id}_{number}", tool)
-                    try:
-                        traces = apply_lr_round(traces, rows, baseline, previous, native_to_original, lookup, store, number)
-                        store.finish()
-                    finally:
-                        store.close()
+                if window_plan is not None:
+                    window_baseline = IndexedFasta(actual_input, catalog.index_directory / "window-baseline.fa")
+                    window_names = {w["native_name"]: w["native_name"] for w in window_plan["windows"]}
+                    window_traces = {wname: [retained(0, row[0])] for wname, row in window_baseline.records.items()}
+                    rounds, lookup = parse_lr_rows(row_files, window_names, files[0])
+                    previous = window_baseline
+                    final_window_index = None
+                    for number, rows in enumerate(rounds, 1):
+                        path = native_directory / f"iteration-{number}/gapclosed.fasta"
+                        window_round_index = IndexedFasta(path, catalog.index_directory / f"lr-round-{number}.fa")
+                        native = NamedGenome(window_round_index, window_names)
+                        store = CandidateStore(paths["04_accepted"] / f"native-round-{number}.fa", catalog,
+                                               f"native_lr_{run_id}_{number}", tool)
+                        try:
+                            window_traces = apply_lr_round(window_traces, rows, window_baseline, previous, window_names, lookup, store, number)
+                            store.finish()
+                        finally:
+                            store.close()
+                        for wname in window_traces:
+                            verify_trace(window_traces[wname], wname, window_baseline, catalog, native)
+                        previous, result_file, final_window_index = native, path, window_round_index
+                    traces, composite_spans = project_lr_window_traces(window_plan, window_traces, baseline, final_window_index)
+                    result_genome = WindowedResultGenome(baseline, final_window_index, composite_spans)
                     for name in traces:
-                        verify_trace(traces[name], name, baseline, catalog, native)
-                    previous, result_file, result_genome = native, path, native
+                        verify_trace(traces[name], name, baseline, catalog, result_genome)
+                else:
+                    rounds, lookup = parse_lr_rows(row_files, native_to_original, files[0])
+                    previous = baseline
+                    for number, rows in enumerate(rounds, 1):
+                        path = native_directory / f"iteration-{number}/gapclosed.fasta"
+                        index = IndexedFasta(path, catalog.index_directory / f"lr-round-{number}.fa")
+                        native = NamedGenome(index, original_to_native)
+                        store = CandidateStore(paths["04_accepted"] / f"native-round-{number}.fa", catalog,
+                                               f"native_lr_{run_id}_{number}", tool)
+                        try:
+                            traces = apply_lr_round(traces, rows, baseline, previous, native_to_original, lookup, store, number)
+                            store.finish()
+                        finally:
+                            store.close()
+                        for name in traces:
+                            verify_trace(traces[name], name, baseline, catalog, native)
+                        previous, result_file, result_genome = native, path, native
             elif tool == "tgsgapcloser" and window_plan is not None:
                 result_file = native_directory / invocation.required_outputs[0]
                 window_baseline = IndexedFasta(actual_input, catalog.index_directory / "window-baseline.fa")
@@ -571,7 +606,7 @@ def _stage(root, tool, groups, threads, run_id):
             )
             edits, rejected = normalized_edits(tool, traces, baseline, result_genome, gaps, native_dataset=dataset,
                                               native_names=original_to_native, job=native_directory.relative_to(root).as_posix())
-            edits = rebind_windowed_edits(edits, result_genome, dataset)
+            edits = rebind_windowed_edits(edits, result_genome, dataset, tool=tool)
         else:
             for original, native_name in original_to_native.items():
                 catalog.register(dataset, native_name, result_file, origin="native:" + tool)
