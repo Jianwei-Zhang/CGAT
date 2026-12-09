@@ -30,11 +30,14 @@ except ModuleNotFoundError:
 
 try:
     from run_orchestration import file_signature, fingerprint
+    from runtime_verification import FAST_STAT_MIN_BYTES, strict_verify
 except ModuleNotFoundError:
     from .run_orchestration import file_signature, fingerprint
+    from .runtime_verification import FAST_STAT_MIN_BYTES, strict_verify
 
 _LEGACY_STATISTICS_ALGORITHM = "fasta-length-n50-n-gap100-v1"
 STATISTICS_ALGORITHM = _LEGACY_STATISTICS_ALGORITHM
+PAF_SUMMARY_ALGORITHM = "paf-query-union-v1"
 try:
     from server_report_q0 import MODE as Q0_MODE, collect_q0_decisions, is_evidence_guided
 except ModuleNotFoundError:
@@ -90,9 +93,6 @@ def sequence_stats(root: Path, path: Path, *, gap_positions=False, short_masks=F
         return None
     before = file_signature(path)
     relative = path.relative_to(root).as_posix()
-    # This always establishes actual content in the current process, even when
-    # persistent metadata agrees. It can reuse an earlier checkpoint hash read.
-    current_sha = digest(path)
     algorithm = STATISTICS_ALGORITHM + ("+gap-intervals-v1" if gap_positions else "")
     prefix = "reference-gap-intervals:" if gap_positions else ""
     if short_masks:
@@ -103,14 +103,32 @@ def sequence_stats(root: Path, path: Path, *, gap_positions=False, short_masks=F
     if cache.parent.is_symlink() or not cache.parent.resolve().is_relative_to(root.resolve()):
         raise ValueError("report statistics cache escapes its workspace")
     saved = _read_statistics_cache(cache)
-    source = {"path": relative, "sha256": current_sha}
+    use_fast_stamp = (not strict_verify()) and (before[3] >= FAST_STAT_MIN_BYTES)
+    stamp_list = list(before)
+    current_sha = None
     value = None
-    if (isinstance(saved, dict) and saved.get("schema") == 1
-            and saved.get("algorithm") == algorithm
-            and saved.get("source") == source
-            and _statistics_match(saved.get("stats"), current_sha)
-            and saved.get("stats_sha256") == fingerprint(saved["stats"])):
-        value = saved["stats"]
+
+    saved_source = saved.get("source") if isinstance(saved, dict) else None
+    saved_sha = saved_source.get("sha256") if isinstance(saved_source, dict) else None
+    saved_valid = (
+        isinstance(saved, dict)
+        and saved.get("schema") == 1
+        and saved.get("algorithm") == algorithm
+        and isinstance(saved_source, dict)
+        and saved_source.get("path") == relative
+        and isinstance(saved_sha, str)
+        and _statistics_match(saved.get("stats"), saved_sha)
+        and saved.get("stats_sha256") == fingerprint(saved["stats"])
+    )
+    if saved_valid:
+        if use_fast_stamp and saved.get("source_stamp") == stamp_list:
+            if file_signature(path) != before:
+                raise ValueError(f"FASTA changed during report statistics: {path}")
+            return saved["stats"]
+        current_sha = digest(path)
+        if saved_sha == current_sha:
+            value = saved["stats"]
+
     if value is None and saved is None and algorithm == _LEGACY_STATISTICS_ALGORITHM:
         # Adopt only the previous known statistics contract and verify its
         # content binding. Archived reports stay immutable. This avoids one
@@ -120,20 +138,30 @@ def sequence_stats(root: Path, path: Path, *, gap_positions=False, short_masks=F
         candidates = [workspace_join(root, "report/statistics", f"{legacy_key}.json")]
         candidates += sorted((workspace_join(root, ".report_history")).glob(f"*/statistics/{legacy_key}.json"), reverse=True)[:8]
         for candidate in candidates:
-            if not candidate.resolve().is_relative_to(root.resolve()):
+            if not candidate.is_file() or not candidate.resolve().is_relative_to(root.resolve()):
                 continue
             old = _read_statistics_cache(candidate)
+            if not isinstance(old, dict) or not isinstance(old.get("sha256"), str):
+                continue
+            if current_sha is None:
+                current_sha = digest(path)
             if _statistics_match(old, current_sha):
                 value = old
                 break
+
     if value is None:
         kwargs = {"gap_positions": True} if gap_positions else {}
         if short_masks:
             kwargs["short_masks"] = True
         value = fasta_stats(path, **kwargs)
-    if file_signature(path) != before or not _statistics_match(value, current_sha):
+        if current_sha is None and isinstance(value, dict) and isinstance(value.get("sha256"), str):
+            current_sha = value["sha256"]
+
+    if file_signature(path) != before or current_sha is None or not _statistics_match(value, current_sha):
         raise ValueError(f"FASTA changed during report statistics: {path}")
+    source = {"path": relative, "sha256": current_sha}
     record = {"schema": 1, "algorithm": algorithm, "source": source,
+              "source_stamp": stamp_list,
               "stats_sha256": fingerprint(value), "stats": value}
     if saved != record:
         write_json(cache, record)
@@ -238,6 +266,66 @@ def paf_summary(path: Path) -> dict:
                         "coverage_percent": round(100 * covered / max(lengths[name], 1), 3)})
     return {"available": True, "alignment_count": count,
             "aligned_query_count": len(queries), "queries": queries}
+
+
+def _paf_summary_valid(value) -> bool:
+    if (not isinstance(value, dict) or value.get("available") is not True
+            or type(value.get("alignment_count")) is not int or value["alignment_count"] < 0
+            or type(value.get("aligned_query_count")) is not int or value["aligned_query_count"] < 0
+            or not isinstance(value.get("queries"), list)
+            or value["aligned_query_count"] != len(value["queries"])):
+        return False
+    for row in value["queries"]:
+        if (not isinstance(row, dict)
+                or not isinstance(row.get("sequence"), str)
+                or type(row.get("length_bp")) is not int or row["length_bp"] < 0
+                or type(row.get("aligned_bp")) is not int or row["aligned_bp"] < 0
+                or not isinstance(row.get("coverage_percent"), (int, float))
+                or isinstance(row.get("coverage_percent"), bool)):
+            return False
+    return True
+
+
+def cached_paf_summary(root: Path, path: Path) -> dict:
+    """Stamp-cached persistent summary of a workspace PAF under .run_all/report-statistics/."""
+    if not path.is_file():
+        return {"available": False, "alignment_count": None}
+    before = file_signature(path)
+    try:
+        relative = path.relative_to(root).as_posix()
+    except ValueError:
+        relative = path.resolve().relative_to(root.resolve()).as_posix()
+    key = hashlib.sha256(relative.encode()).hexdigest()
+    cache = workspace_join(root, ".run_all/report-statistics", f"paf-{key}.json")
+    if cache.parent.is_symlink() or not cache.parent.resolve().is_relative_to(root.resolve()):
+        raise ValueError("report statistics cache escapes its workspace")
+    stamp_list = list(before)
+    saved = _read_statistics_cache(cache)
+    if (not strict_verify()
+            and isinstance(saved, dict)
+            and saved.get("schema") == 1
+            and saved.get("algorithm") == PAF_SUMMARY_ALGORITHM
+            and saved.get("source") == {"path": relative}
+            and saved.get("source_stamp") == stamp_list
+            and _paf_summary_valid(saved.get("stats"))
+            and saved.get("stats_sha256") == fingerprint(saved["stats"])):
+        if file_signature(path) != before:
+            raise ValueError(f"PAF changed during report statistics: {path}")
+        return saved["stats"]
+    value = paf_summary(path)
+    if file_signature(path) != before or not _paf_summary_valid(value):
+        raise ValueError(f"PAF changed during report statistics: {path}")
+    record = {
+        "schema": 1,
+        "algorithm": PAF_SUMMARY_ALGORITHM,
+        "source": {"path": relative},
+        "source_stamp": stamp_list,
+        "stats_sha256": fingerprint(value),
+        "stats": value,
+    }
+    if saved != record:
+        write_json(cache, record)
+    return value
 
 
 def collect_assignment(root: Path, input_data: dict) -> dict:
@@ -552,7 +640,7 @@ def collect_unit(root: Path, unit_id: str, input_data: dict) -> dict:
     if unit_id.startswith("ref:"):
         name = unit_id.split(":", 1)[1]
         relative = f"runs/{name}_vs_ref/result.paf"
-        stats = paf_summary(local_path(root, relative))
+        stats = cached_paf_summary(root, local_path(root, relative))
         source = next((row for row in input_data.get("datasets", []) if row["name"] == name and row["role"] != "reference"), {})
         total = (source.get("stats") or {}).get("sequence_count")
         stats["unaligned_query_count"] = total - stats["aligned_query_count"] if total is not None and stats["available"] else None
@@ -604,7 +692,7 @@ def collect_unit(root: Path, unit_id: str, input_data: dict) -> dict:
         return {"summary": {"alignment_task_count": len(paths),
                             "self_alignment": "not_enabled" if options(root).get("skip_self") == "true" else "enabled"},
                 "tables": {"alignments": {"available": True, "rows": [
-                    {"task": path.parent.name, **{k: v for k, v in paf_summary(path).items() if k != "queries"}}
+                    {"task": path.parent.name, **{k: v for k, v in cached_paf_summary(root, path).items() if k != "queries"}}
                     for path in paths]},
                     **annotation_tables}}
     if unit_id == "finalize_evidence":

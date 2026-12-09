@@ -13,6 +13,7 @@ except ModuleNotFoundError:  # Imported through server.tools.
     from .run_resources import execution_threads
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import contextlib
 import gzip
@@ -24,6 +25,7 @@ import struct
 import subprocess
 import tarfile
 import tempfile
+import threading
 
 
 def archive_options(root: Path) -> tuple[str, int]:
@@ -262,22 +264,86 @@ def create_archive(staging: Path, output: Path, format_name: str, threads: int) 
 
 
 
+def _terminate_process(proc: subprocess.Popen) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def _copy_tar_members(archive, destination, source: Path, prefix: str) -> None:
+    for member in archive:
+        if member.name.rstrip("/") == prefix.rstrip("/") or member.name.startswith(prefix):
+            raise ValueError(f"delivery archive already contains a report: {source}")
+        if not (member.isfile() or member.isdir()):
+            raise ValueError(f"unsupported delivery archive member: {member.name}")
+        content = archive.extractfile(member) if member.isfile() else None
+        try:
+            destination.addfile(member, content)
+        finally:
+            if content is not None:
+                content.close()
+
+
+def _default_decompress_threads(threads: int | None = None) -> int:
+    if threads is not None:
+        return max(1, min(int(threads), 4))
+    available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    return max(1, min(available, 4))
+
+
 def attach_tar_report(source: Path, output: Path, root: Path, report_files: list[Path], threads: int) -> str:
     prefix = f"{root.name}/report/"
+    pigz = shutil.which("pigz")
+    decompress_threads = _default_decompress_threads(threads)
 
     def populate(destination):
-        with tarfile.open(source, "r|gz") as archive:
-            for member in archive:
-                if member.name.rstrip("/") == prefix.rstrip("/") or member.name.startswith(prefix):
-                    raise ValueError(f"delivery archive already contains a report: {source}")
-                if not (member.isfile() or member.isdir()):
-                    raise ValueError(f"unsupported delivery archive member: {member.name}")
-                content = archive.extractfile(member) if member.isfile() else None
+        if pigz is not None:
+            if not source.exists():
+                raise FileNotFoundError(source)
+            with tempfile.TemporaryFile() as errors:
+                proc = subprocess.Popen(
+                    [pigz, "-dc", "-p", str(decompress_threads), str(source)],
+                    stdout=subprocess.PIPE,
+                    stderr=errors,
+                )
                 try:
-                    destination.addfile(member, content)
+                    with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
+                        _copy_tar_members(archive, destination, source, prefix)
+                    while proc.stdout.read(1024 * 1024):
+                        pass
+                    proc.stdout.close()
+                    code = proc.wait()
+                    if code != 0:
+                        errors.seek(0)
+                        msg = errors.read(8192).decode(errors="replace").strip()
+                        raise gzip.BadGzipFile(f"pigz exited {code} decompressing {source}: {msg}")
+                except BaseException as exc:
+                    with contextlib.suppress(OSError):
+                        proc.stdout.close()
+                    if isinstance(exc, (tarfile.ReadError, EOFError)):
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            _terminate_process(proc)
+                        if proc.returncode and proc.returncode > 0:
+                            errors.seek(0)
+                            msg = errors.read(8192).decode(errors="replace").strip()
+                            raise gzip.BadGzipFile(
+                                f"pigz exited {proc.returncode} decompressing {source}: {msg}"
+                            ) from exc
+                    else:
+                        _terminate_process(proc)
+                    raise
                 finally:
-                    if content is not None:
-                        content.close()
+                    with contextlib.suppress(OSError):
+                        proc.stdout.close()
+        else:
+            with tarfile.open(source, "r|gz") as archive:
+                _copy_tar_members(archive, destination, source, prefix)
         for path in report_files:
             destination.add(path, arcname=prefix + path.relative_to(workspace_join(root, "report")).as_posix())
 
@@ -296,12 +362,78 @@ class _DigestReader:
         return data
 
 
-def validate_tar_archive(path: Path, required: set[str]) -> str:
-    with path.open("rb") as raw:
-        reader = _DigestReader(raw)
-        with gzip.GzipFile(fileobj=reader, mode="rb") as stream:
-            _validate_tar_members(stream, required)
-        return reader.sha.hexdigest()
+def validate_tar_archive(path: Path, required: set[str], threads: int | None = None) -> str:
+    pigz = shutil.which("pigz")
+    if pigz is None:
+        with path.open("rb") as raw:
+            reader = _DigestReader(raw)
+            with gzip.GzipFile(fileobj=reader, mode="rb") as stream:
+                _validate_tar_members(stream, required)
+            return reader.sha.hexdigest()
+
+    decompress_threads = _default_decompress_threads(threads)
+    sha = hashlib.sha256()
+    cancel = threading.Event()
+    with path.open("rb") as raw, tempfile.TemporaryFile() as errors:
+        proc = subprocess.Popen(
+            [pigz, "-dc", "-p", str(decompress_threads)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=errors,
+        )
+
+        def feed() -> None:
+            broken = False
+            try:
+                while not cancel.is_set():
+                    chunk = raw.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    sha.update(chunk)
+                    if not broken:
+                        try:
+                            proc.stdin.write(chunk)
+                        except BrokenPipeError:
+                            broken = True
+            finally:
+                with contextlib.suppress(OSError):
+                    proc.stdin.close()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            feeder = pool.submit(feed)
+            try:
+                _validate_tar_members(proc.stdout, required)
+                proc.stdout.close()
+                feeder.result()
+                code = proc.wait()
+                if code != 0:
+                    errors.seek(0)
+                    msg = errors.read(8192).decode(errors="replace").strip()
+                    raise gzip.BadGzipFile(f"pigz exited {code} validating {path}: {msg}")
+            except BaseException as exc:
+                cancel.set()
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+                if isinstance(exc, (tarfile.ReadError, EOFError)):
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        _terminate_process(proc)
+                else:
+                    _terminate_process(proc)
+                try:
+                    feeder.result()
+                except Exception:
+                    pass
+                if isinstance(exc, (tarfile.ReadError, EOFError)) and proc.returncode and proc.returncode > 0:
+                    errors.seek(0)
+                    msg = errors.read(8192).decode(errors="replace").strip()
+                    raise gzip.BadGzipFile(f"pigz exited {proc.returncode} validating {path}: {msg}") from exc
+                raise
+            finally:
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
+    return sha.hexdigest()
 
 
 def _validate_tar_members(stream, required):
