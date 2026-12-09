@@ -304,3 +304,135 @@ fn hash_only_metadata_differences_do_not_block_full_or_light_delivery_validation
     }
     Ok(())
 }
+
+#[test]
+fn base_matches_v2_accepts_schema_7_backbone_admission_and_rejects_mismatches() -> Result<()> {
+    let conn = rusqlite::Connection::open_in_memory()?;
+    conn.execute_batch(
+        "CREATE TABLE project (id INTEGER PRIMARY KEY);
+         CREATE TABLE grt_package (id INTEGER PRIMARY KEY, final_path_json TEXT NOT NULL, schema_version TEXT NOT NULL);
+         INSERT INTO project (id) VALUES (1);",
+    )?;
+
+    let baseline = serde_json::json!({
+        "final_path_sha256": "a".repeat(64),
+        "assembly_sha256": "b".repeat(64),
+    });
+    let admission = serde_json::json!({
+        "backbone_mode": "user_supplied",
+        "reference_mode": "self_backbone",
+        "backbone_entry": {"relpath": "metadata/backbone_entry.json", "sha256": "c".repeat(64)},
+        "policy": "user_backbone_structural_n100_v1",
+    });
+    let saved_v7 = serde_json::json!({
+        "schema": "cgat.refined-final-path",
+        "baseline": baseline,
+        "backbone_admission": admission,
+        "chromosomes": [],
+    });
+    conn.execute(
+        "INSERT INTO grt_package (id, final_path_json, schema_version) VALUES (1, ?1, '7')",
+        [serde_json::to_string(&saved_v7)?],
+    )?;
+
+    let app_base_v7 = serde_json::json!({
+        "backbone_mode": "user_supplied",
+        "reference_mode": "self_backbone",
+        "backbone_entry": {"relpath": "metadata/backbone_entry.json"},
+        "chromosomes": [],
+    });
+    let valid_v7_descriptor = serde_json::json!({
+        "baseline": {
+            "final_path_sha256": "a".repeat(64),
+            "assembly_sha256": "b".repeat(64),
+        },
+        "origin": {
+            "mode": "C",
+            "backbone_mode": "user_supplied",
+            "reference_mode": "self_backbone",
+            "backbone_entry": {"relpath": "metadata/backbone_entry.json"},
+        },
+    });
+    auto_patch::base_matches_v2(&conn, 1, &valid_v7_descriptor, &app_base_v7)
+        .context("valid v2 patch on Schema 7 user-backbone project should match")?;
+
+    // Mismatched reference_mode, backbone_entry, or Mode A origin must be rejected.
+    for (label, bad_origin) in [
+        (
+            "wrong_reference_mode",
+            serde_json::json!({
+                "mode": "B",
+                "backbone_mode": "user_supplied",
+                "reference_mode": "external",
+                "backbone_entry": {"relpath": "metadata/backbone_entry.json"},
+            }),
+        ),
+        (
+            "wrong_backbone_entry",
+            serde_json::json!({
+                "mode": "C",
+                "backbone_mode": "user_supplied",
+                "reference_mode": "self_backbone",
+                "backbone_entry": {"relpath": "metadata/other_entry.json"},
+            }),
+        ),
+        (
+            "missing_backbone_entry",
+            serde_json::json!({
+                "mode": "C",
+                "backbone_mode": "user_supplied",
+                "reference_mode": "self_backbone",
+            }),
+        ),
+        (
+            "mode_a_origin",
+            serde_json::json!({
+                "mode": "A",
+                "backbone_mode": "reference_guided",
+                "reference_mode": "reference_guided",
+            }),
+        ),
+    ] {
+        let mut desc = valid_v7_descriptor.clone();
+        desc["origin"] = bad_origin;
+        let err = auto_patch::base_matches_v2(&conn, 1, &desc, &app_base_v7)
+            .expect_err(&format!("expected rejection for {label}"));
+        assert!(
+            format!("{err:#}").contains("user-backbone origin does not match"),
+            "{label}: unexpected error: {err:#}"
+        );
+    }
+
+    // Schema 6 (top-level origin fields, no backbone_admission) still matches and rejects mismatches.
+    conn.execute(
+        "UPDATE grt_package SET final_path_json = ?1, schema_version = '6' WHERE id = 1",
+        [serde_json::to_string(&app_base_v7)?],
+    )?;
+    auto_patch::base_matches_v2(&conn, 1, &valid_v7_descriptor, &app_base_v7)
+        .context("valid v2 patch on Schema 6 user-backbone project should match")?;
+    let mut wrong_v6 = valid_v7_descriptor.clone();
+    wrong_v6["origin"]["reference_mode"] = serde_json::json!("external");
+    assert!(auto_patch::base_matches_v2(&conn, 1, &wrong_v6, &app_base_v7).is_err());
+
+    // Schema 5 Mode A rejects Mode B/C origin and accepts Mode A origin.
+    let saved_v5 = serde_json::json!({
+        "schema": "cgat.refined-final-path",
+        "baseline": baseline,
+        "chromosomes": [],
+    });
+    let app_base_v5 = serde_json::json!({"chromosomes": []});
+    conn.execute(
+        "UPDATE grt_package SET final_path_json = ?1, schema_version = '5' WHERE id = 1",
+        [serde_json::to_string(&saved_v5)?],
+    )?;
+    assert!(auto_patch::base_matches_v2(&conn, 1, &valid_v7_descriptor, &app_base_v5).is_err());
+    let mut mode_a_desc = valid_v7_descriptor.clone();
+    mode_a_desc["origin"] = serde_json::json!({
+        "mode": "A",
+        "backbone_mode": "reference_guided",
+        "reference_mode": "reference_guided",
+    });
+    auto_patch::base_matches_v2(&conn, 1, &mode_a_desc, &app_base_v5)
+        .context("valid Mode A v2 patch on Schema 5 project should match")?;
+    Ok(())
+}
