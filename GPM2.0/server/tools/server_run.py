@@ -10,6 +10,7 @@ except ModuleNotFoundError:
 
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 try:
     from runtime_verification import strict_verify
@@ -24,7 +25,7 @@ from pathlib import Path
 
 from job_final_catalog import record_early_failure
 from run_all_runner import RunnerError, WorkspaceLock, breakpoint_tail, load_plan, new_run_id, run_locked_plan
-from run_orchestration import OrchestrationContractError, atomic_write_json
+from run_orchestration import OrchestrationContractError, atomic_write_json, sha256_file
 from run_resources import RESOURCE_OPTIONS, update_resources
 from long_cigar_recovery.minimap_options import batch_size, seed_fraction
 from refinement_config import OPTIONS as GAP_OPTIONS, TYPED_READ_OPTIONS, save_request, ensure_plan, resolve as resolve_refinement, preflight as refinement_preflight
@@ -119,6 +120,29 @@ def input_identities(options: dict) -> dict:
             stat = path.stat()
             identities[str(path)] = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
     return identities
+
+
+def _science_hash_workers(options: dict) -> int:
+    raw = options.get("--threads", [[None]])[-1][0]
+    try:
+        budget = int(raw) if raw is not None else (os.cpu_count() or 1)
+    except (TypeError, ValueError):
+        budget = 1
+    return min(max(1, budget), 8)
+
+
+def _hash_science_inputs(options: dict, *, keys=("--backbone", "--ds", "--ref"), max_workers: int | None = None) -> dict[str, str]:
+    unique_paths = list(dict.fromkeys(
+        group[-1] for key in keys for group in options.get(key, [])
+    ))
+    if not unique_paths:
+        return {}
+    workers = _science_hash_workers(options) if max_workers is None else max(1, int(max_workers))
+    if workers <= 1 or len(unique_paths) <= 1:
+        return {path: sha256_file(Path(path)) for path in unique_paths}
+    with ThreadPoolExecutor(max_workers=min(workers, len(unique_paths))) as executor:
+        futures = [(path, executor.submit(sha256_file, Path(path))) for path in unique_paths]
+        return {path: future.result() for path, future in futures}
 
 
 def check_resume_options(requested: dict, saved: dict, identities: dict, *, breakpoint=False) -> None:
@@ -289,11 +313,23 @@ def _execute(argv: list[str], server_source: Path) -> int:
         if saved:
             check_resume_options(options, saved["options"], saved["inputs"], breakpoint=bool(from_stage))
             if "--backbone" in saved["options"]:
-                from run_orchestration import sha256_file
-                for key in (("--backbone", "--ds", "--ref") if strict_verify() and not from_stage else ()):
-                    for group in options.get(key, []):
-                        if sha256_file(Path(group[-1])) != saved["science_sha256"][group[-1]]:
-                            raise RunnerError(f"{key} content changed; use a new -o workspace")
+                if strict_verify() and not from_stage:
+                    saved_hashes = saved.get("science_sha256")
+                    checked = [
+                        (key, group[-1])
+                        for key in ("--backbone", "--ds", "--ref")
+                        for group in options.get(key, [])
+                    ]
+                    if checked:
+                        if not isinstance(saved_hashes, dict):
+                            raise RunnerError(f"{checked[0][0]} missing science_sha256 receipt; use a new -o workspace")
+                        for key, path in checked:
+                            if path not in saved_hashes:
+                                raise RunnerError(f"{key} missing science_sha256 receipt; use a new -o workspace")
+                        current_hashes = _hash_science_inputs(options)
+                        for key, path in checked:
+                            if current_hashes[path] != saved_hashes[path]:
+                                raise RunnerError(f"{key} content changed; use a new -o workspace")
                 if ready:
                     from backbone_entry import verify, entry
                     if strict_verify() and not from_stage:
@@ -333,8 +369,10 @@ def _execute(argv: list[str], server_source: Path) -> int:
                 saved = {"schema_version": 1, "minimap_filter_scope": "project", "prepared": False, "argv": absolute_argv,
                          "options": {key: value for key, value in options.items() if key not in REFINEMENT_OPTIONS}, "inputs": input_identities(options)}
                 if "--backbone" in options:
-                    from run_orchestration import sha256_file
-                    saved["science_sha256"] = {group[-1]:sha256_file(Path(group[-1])) for key in ("--backbone", "--ds", "--ref") for group in options.get(key, [])}
+                    # Kept populated for non-strict launches because backbone_entry.py:103
+                    # and user_backbone_prepare.py:139 unconditionally verify launch.json's
+                    # science_sha256; hash unique inputs concurrently to cut wall time.
+                    saved["science_sha256"] = _hash_science_inputs(options)
                 atomic_write_json(manifest_path, saved)
             prepare_argv = saved["argv"]
             # Replay an interrupted launch without its retired scheduling hint.
