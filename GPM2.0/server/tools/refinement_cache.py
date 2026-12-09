@@ -88,6 +88,12 @@ _COMPAT_RUNTIME_SHAS = {
     }),
 }
 
+_COMPAT_TOOL_REVISIONS = {
+    "degap": frozenset({
+        "f33576f6b0f3ed74470233bcc563be6d1ffa392a",
+    }),
+}
+
 
 def checked_artifact(root, relative, expected):
     if not isinstance(relative, str) or not relative or Path(relative).is_absolute() or ".." in Path(relative).parts:
@@ -124,8 +130,9 @@ def validate_candidate(root, tool, groups, directory, runtime, lock):
             return None
         definition = lock["tools"][tool]
         recorded_runtime = recipe.get("runtime_sha256")
+        recorded_revision = recipe.get("revision")
         if (recipe.get("name", recipe.get("schema")) != definition["recipe"]
-                or recipe.get("revision") != definition["revision"]
+                or (recorded_revision != definition["revision"] and recorded_revision not in _COMPAT_TOOL_REVISIONS.get(tool, ()))
                 or (recorded_runtime != fingerprint(runtime) and recorded_runtime not in _COMPAT_RUNTIME_SHAS.get(tool, ()))):
             return None
         if tool == "degap" and recipe.get("extension_parameters") != effective_degap(root):
