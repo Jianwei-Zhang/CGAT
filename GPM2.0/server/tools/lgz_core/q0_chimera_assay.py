@@ -78,11 +78,14 @@ class ChimeraConfig:
     max_bracket_bp: int = 10_000
     max_identity_drop: float = FOREIGN_ID_DROP_MAX
     min_exclusive_fraction: float = 0.50
+    min_intra_ref_jump_bp: int = 500_000
+    min_intra_arm_bp: int | None = None
     witness_ref_tol_bp: int = 250_000
     min_witness_arm_bp: int = 50_000
     shared_ref_tol_bp: int = 500_000
     shared_q_gap_max_bp: int = 250_000
     min_shared_arm_bp: int = 100_000
+    min_same_contig_witness_sep_bp: int = 500_000
 
 
 @dataclass(frozen=True)
@@ -177,6 +180,14 @@ class CandidateJunction:
         a, b = self.bracket
         return b - a
 
+    @property
+    def is_intra_chromosomal(self) -> bool:
+        return self.left_target == self.right_target
+
+    @property
+    def ref_jump_bp(self) -> int | None:
+        return abs(self.right_ref_edge - self.left_ref_edge) if self.is_intra_chromosomal else None
+
 
 @dataclass(frozen=True)
 class SkippedCandidate:
@@ -210,6 +221,7 @@ class OpposingWitness:
     right_dist_bp: int
     left_arm_bp: int
     right_arm_bp: int
+    collinear_separation_bp: int | None = None
 
 
 @dataclass(frozen=True)
@@ -912,6 +924,12 @@ def _filter_nonredundant_blocks(
     for cand in ranked:
         if any(other.q_start <= cand.q_start and cand.q_end <= other.q_end for other in kept):
             continue
+        same_chr_ivs = [iv for other in kept if other.target == cand.target for iv in other.q_ivs]
+        if same_chr_ivs:
+            base = covered_bp(same_chr_ivs)
+            union = covered_bp(same_chr_ivs + list(cand.q_ivs))
+            if (union - base) < cand.q_cov * min_exclusive_fraction:
+                continue
         kept.append(cand)
     kept.sort(key=lambda b: (b.q_start, b.q_end, b.target, b.strand))
     return kept
@@ -942,9 +960,10 @@ def discover_chimera_candidates(
     config: ChimeraConfig | None = None,
     parsed_paf: tuple[dict[str, list[PafHit]], dict[str, list[tuple[int, int, bool]]]] | None = None,
 ) -> tuple[list[CandidateJunction], list[SkippedCandidate]]:
-    """Stage 1: Discover candidate cross-chromosome chimeric junctions from one PAF."""
+    """Stage 1: Discover cross-chromosome and large-jump intra-chromosomal candidates from one PAF."""
     cfg = config or ChimeraConfig()
-    min_subblock = min(cfg.min_arm_bp, cfg.min_subblock_bp)
+    min_intra_arm = cfg.min_arm_bp if cfg.min_intra_arm_bp is None else cfg.min_intra_arm_bp
+    min_subblock = min(cfg.min_arm_bp, min_intra_arm, cfg.min_subblock_bp)
     trusted_by_contig, all_primary_spans = (
         parsed_paf
         if parsed_paf is not None
@@ -982,15 +1001,53 @@ def discover_chimera_candidates(
             if arm_cov >= cfg.min_arm_bp:
                 major_arms.append((seg[0].target, arm_cov, seg))
 
-        if len(major_arms) < 2:
-            continue
-
-        contig_cands: list[CandidateJunction] = []
+        raw_pairs: list[tuple[str, int, CollinearBlock, str, int, CollinearBlock]] = []
         for (lt, lcov, lseg), (rt, rcov, rseg) in zip(major_arms, major_arms[1:]):
             if lt == rt:
                 continue
-            left_blk = lseg[-1]
-            right_blk = rseg[0]
+            raw_pairs.append((lt, lcov, lseg[-1], rt, rcov, rseg[0]))
+
+        # Also inspect large-jump intra-chromosomal discontinuities within each chromosome run.
+        for seg in chr_segments:
+            if len(seg) < 2:
+                continue
+            target = seg[0].target
+            locus_clusters: list[list[CollinearBlock]] = [[seg[0]]]
+            for blk in seg[1:]:
+                prev = locus_clusters[-1][-1]
+                if abs(blk.ref_at_q_start - prev.ref_at_q_end) >= cfg.min_intra_ref_jump_bp:
+                    locus_clusters.append([blk])
+                else:
+                    locus_clusters[-1].append(blk)
+            if len(locus_clusters) < 2:
+                continue
+            cluster_covs = [covered_bp(iv for b in cl for iv in b.q_ivs) for cl in locus_clusters]
+            for (lcl, lcov), (rcl, rcov) in zip(
+                zip(locus_clusters, cluster_covs),
+                zip(locus_clusters[1:], cluster_covs[1:]),
+            ):
+                if lcov < min_intra_arm or rcov < min_intra_arm:
+                    continue
+                left_blk = lcl[-1]
+                right_blk = rcl[0]
+                if abs(right_blk.ref_at_q_start - left_blk.ref_at_q_end) < cfg.min_intra_ref_jump_bp:
+                    continue
+                raw_pairs.append((target, lcov, left_blk, target, rcov, right_blk))
+
+        if not raw_pairs:
+            continue
+
+        raw_pairs.sort(
+            key=lambda row: (
+                min(row[2].q_end, row[5].q_start),
+                max(row[2].q_end, row[5].q_start),
+                row[0],
+                row[3],
+            )
+        )
+
+        contig_cands: list[CandidateJunction] = []
+        for lt, lcov, left_blk, rt, rcov, right_blk in raw_pairs:
             left_edge = left_blk.q_end
             right_edge = right_blk.q_start
             a, b = sorted((left_edge, right_edge))
@@ -1122,6 +1179,8 @@ def _dataset_shares_junction(
         right_blocks = [b for b in blocks if b.target == candidate.right_target]
         for lb in left_blocks:
             for rb in right_blocks:
+                if lb is rb:
+                    continue
                 if (
                     lb.strand == candidate.left_strand
                     and rb.strand == candidate.right_strand
@@ -1172,18 +1231,19 @@ def _best_opposing_contig_for_arm(
         if not blocks:
             continue
 
-        other_chr_hits = [h for h in hits if h.target == other_target and (h.al == 0 or h.identity >= min_id)]
-        if other_chr_hits:
-            other_blocks = _build_collinear_blocks(
-                other_chr_hits,
-                min_identity=min_id,
-                min_block_bp=cfg.min_witness_arm_bp,
-            )
-            if any(
-                b.r_start - cfg.shared_ref_tol_bp <= other_ref_edge <= b.r_end + cfg.shared_ref_tol_bp
-                for b in other_blocks
-            ):
-                continue
+        if target != other_target:
+            other_chr_hits = [h for h in hits if h.target == other_target and (h.al == 0 or h.identity >= min_id)]
+            if other_chr_hits:
+                other_blocks = _build_collinear_blocks(
+                    other_chr_hits,
+                    min_identity=min_id,
+                    min_block_bp=cfg.min_witness_arm_bp,
+                )
+                if any(
+                    b.r_start - cfg.shared_ref_tol_bp <= other_ref_edge <= b.r_end + cfg.shared_ref_tol_bp
+                    for b in other_blocks
+                ):
+                    continue
 
         best_blk: CollinearBlock | None = None
         best_blk_key: tuple | None = None
@@ -1227,6 +1287,13 @@ def _best_opposing_contig_for_arm(
 
         ctg_len = other_lengths[contig]
         q_pos = max(0, min(ctg_len, q_pos))
+        if target == other_target and any(
+            ob is not best_blk
+            and ob.r_start - cfg.shared_ref_tol_bp <= other_ref_edge <= ob.r_end + cfg.shared_ref_tol_bp
+            and ob.q_start - cfg.shared_q_gap_max_bp <= q_pos <= ob.q_end + cfg.shared_q_gap_max_bp
+            for ob in blocks
+        ):
+            continue
         rank_key = (
             1 if span_margin > 0 else 0,
             min(span_margin, flank_cap),
@@ -1300,9 +1367,16 @@ def assess_opposing_assemblies(
             continue
         l_ctg, l_qpos, l_len, l_margin, l_dist, l_bp = left_hit
         r_ctg, r_qpos, r_len, r_margin, r_dist, r_bp = right_hit
+        collinear_sep: int | None = None
         if l_ctg == r_ctg:
-            shared_datasets.append(other_ds)
-            continue
+            if not candidate.is_intra_chromosomal:
+                shared_datasets.append(other_ds)
+                continue
+            sep = abs(l_qpos - r_qpos)
+            if sep < cfg.min_same_contig_witness_sep_bp or sep <= cfg.shared_q_gap_max_bp:
+                shared_datasets.append(other_ds)
+                continue
+            collinear_sep = sep
 
         witness = OpposingWitness(
             dataset=other_ds,
@@ -1319,6 +1393,7 @@ def assess_opposing_assemblies(
             right_dist_bp=r_dist,
             left_arm_bp=l_bp,
             right_arm_bp=r_bp,
+            collinear_separation_bp=collinear_sep,
         )
         score_key = (
             min(min(l_margin, flank_cap), min(r_margin, flank_cap)),
@@ -1350,25 +1425,30 @@ def assess_opposing_assemblies(
 def select_proposed_parent_assessments(
     assessments: Sequence[OpposingAssessment],
 ) -> list[OpposingAssessment]:
-    """Select all candidate switches on parent contigs with >= 1 opposing-consensus switch.
+    """Select candidate switches requiring Stage 3 read assay.
 
     Returns ``[]`` when zero candidates pass Stage 1+2 opposing consensus, enabling a
     zero-overhead short-circuit before touching any raw HiFi read files.
-    When a parent contig IS proposed, ALL candidate switches on that parent are kept
-    so ``q0_breakpoints.review()`` preserves strict parent-atomicity.
+    When a parent contig has any proposed cross-chromosome switch, ALL cross-chromosome
+    switches on that parent are kept so ``q0_breakpoints.review()`` preserves strict
+    cross-chromosome parent-atomicity. Intra-chromosomal switches are selected when
+    they individually achieve opposing consensus so shared biological inversions do
+    not trigger unnecessary read assay or veto unrelated cross-chromosome cuts.
     """
-    proposed_parents = {
+    proposed_cross_parents = {
         (a.candidate.dataset, a.candidate.contig)
         for a in assessments
-        if a.has_opposing_consensus
+        if a.has_opposing_consensus and not a.candidate.is_intra_chromosomal
     }
-    if not proposed_parents:
-        return []
-    return [
+    selected = [
         a
         for a in assessments
-        if (a.candidate.dataset, a.candidate.contig) in proposed_parents
+        if (
+            (not a.candidate.is_intra_chromosomal and (a.candidate.dataset, a.candidate.contig) in proposed_cross_parents)
+            or (a.candidate.is_intra_chromosomal and a.has_opposing_consensus)
+        )
     ]
+    return selected
 
 
 # ---------------------------------------------------------------------------
@@ -2604,6 +2684,11 @@ def build_breakpoint_certificate(
                     "fasta_sha256": fasta_hashes[w.dataset],
                     "left_contig": w.left_contig,
                     "right_contig": w.right_contig,
+                    **(
+                        {"collinear_separation_bp": int(w.collinear_separation_bp)}
+                        if (w.left_contig == w.right_contig and w.collinear_separation_bp is not None)
+                        else {}
+                    ),
                 }
                 for w in assessment.opposing_witnesses
             ],

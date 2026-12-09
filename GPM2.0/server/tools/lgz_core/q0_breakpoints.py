@@ -8,6 +8,7 @@ from .q0_sources import Interval, Q0EvidenceError
 SCHEMA = "lgz_q0_reviewed_breakpoints_v1"
 CONSTRUCTION = "lgz_q0_dataset_backbone_v2"
 SELECTOR = "cgat-coverage-backbone-v3"
+MIN_INTRA_WITNESS_SEPARATION_BP = 500_000
 
 
 def require(condition, message):
@@ -35,13 +36,13 @@ def review(document, reference_hash, fasta_hashes, paf_hashes, lengths, referenc
         )
         left, right = item["left"], item["right"]
         require(
-            left["target"] != right["target"]
-            and all(
+            all(
                 z["target"] in references and z["strand"] in ("+", "-") and type(z["edge"]) is int
                 for z in (left, right)
             ),
             "invalid arm",
         )
+        same_target = left["target"] == right["target"]
         a, b = sorted((left["edge"], right["edge"]))
         require(0 < a <= b < lengths[key], "boundary outside source")
         methods, assemblies = set(), set()
@@ -53,6 +54,13 @@ def review(document, reference_hash, fasta_hashes, paf_hashes, lengths, referenc
                 (other, witness["left_contig"]) in lengths and (other, witness["right_contig"]) in lengths,
                 "witness contig absent from original assembly",
             )
+            sep = witness.get("collinear_separation_bp")
+            if sep is not None:
+                require(type(sep) is int and sep >= 0, "invalid witness collinear separation")
+            distinct_or_separated = (
+                witness["left_contig"] != witness["right_contig"]
+                or (same_target and sep is not None and sep >= MIN_INTRA_WITNESS_SEPARATION_BP)
+            )
             if (
                 digest != fasta_hashes[ds]
                 and digest not in assemblies
@@ -60,7 +68,7 @@ def review(document, reference_hash, fasta_hashes, paf_hashes, lengths, referenc
                 and witness["method"]
                 and witness["left_contig"]
                 and witness["right_contig"]
-                and witness["left_contig"] != witness["right_contig"]
+                and distinct_or_separated
             ):
                 methods.add(witness["method"])
                 assemblies.add(digest)
@@ -102,17 +110,40 @@ def review(document, reference_hash, fasta_hashes, paf_hashes, lengths, referenc
     for key, rows in sorted(groups.items()):
         rows.sort(key=lambda row: row[:2])
         require(all(l[1] < r[0] for l, r in zip(rows, rows[1:])), "overlapping or duplicate boundary")
-        accepted = all(row[2] for row in rows)
-        diagnostics.append(
-            dict(
-                dataset=key[0],
-                contig=key[1],
-                status="certified_misjoin" if accepted else "protected",
-                junctions=[row[3] for row in rows],
+        # Preserve strict parent-atomicity across cross-chromosome junctions on a parent,
+        # while allowing independent biological intra-chromosomal rearrangements (protected)
+        # to remain uncut without vetoing certified misjoins elsewhere on the same contig.
+        cross_rows = [row for row in rows if row[3]["left"]["target"] != row[3]["right"]["target"]]
+        cross_ok = all(row[2] for row in cross_rows)
+        admitted_rows = [
+            row
+            for row in rows
+            if row[2] and (row[3]["left"]["target"] == row[3]["right"]["target"] or cross_ok)
+        ]
+        rejected_rows = [
+            row
+            for row in rows
+            if not (row[2] and (row[3]["left"]["target"] == row[3]["right"]["target"] or cross_ok))
+        ]
+        if admitted_rows:
+            diagnostics.append(
+                dict(
+                    dataset=key[0],
+                    contig=key[1],
+                    status="certified_misjoin",
+                    junctions=[row[3] for row in admitted_rows],
+                )
             )
-        )
-        if accepted:
-            cuts[key] = [(row[0], row[1]) for row in rows]
+            cuts[key] = [(row[0], row[1]) for row in admitted_rows]
+        if rejected_rows:
+            diagnostics.append(
+                dict(
+                    dataset=key[0],
+                    contig=key[1],
+                    status="protected",
+                    junctions=[row[3] for row in rejected_rows],
+                )
+            )
     return cuts, diagnostics
 
 

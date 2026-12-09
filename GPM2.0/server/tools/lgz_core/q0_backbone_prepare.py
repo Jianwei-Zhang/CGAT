@@ -1,4 +1,5 @@
 """Construct the default Q0 directly from existing dataset-to-reference PAFs."""
+from bisect import bisect_right
 import csv
 import re
 from collections import defaultdict
@@ -18,6 +19,33 @@ FOREIGN_ID_DROP_MAX = 0.04
 
 def covered_bp(intervals):
     return sum(end - start + 1 for start, end in merged_intervals((s+1, e) for s, e in intervals))
+
+
+def _merge_half_open(intervals):
+    ordered = sorted((s, e) for s, e in intervals if s < e)
+    merged = []
+    for s, e in ordered:
+        if merged and s <= merged[-1][1]:
+            if e > merged[-1][1]:
+                merged[-1] = (merged[-1][0], e)
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _spans_covered_by(spans, merged_cov):
+    if not spans or not merged_cov:
+        return False
+    starts = [iv[0] for iv in merged_cov]
+    any_nonempty = False
+    for s, e in spans:
+        if s >= e:
+            continue
+        any_nonempty = True
+        idx = bisect_right(starts, s) - 1
+        if idx < 0 or e > merged_cov[idx][1]:
+            return False
+    return any_nonempty
 
 
 def _trusted_hit(mq, is_window=False):
@@ -225,7 +253,7 @@ def dataset_paths(
                 if row_index is not None and trusted:
                     indexed[key, t, st].append((qs, qe, pos))
     for review in reviews:
-        if review["dataset"] == ds and review["contig"] in split:
+        if review["dataset"] == ds and review["status"] == "certified_misjoin" and review["contig"] in split:
             for cut in review["junctions"]:
                 for side in ("left", "right"):
                     z = cut[side]
@@ -253,21 +281,31 @@ def dataset_paths(
     result = {}
     for t in refs:
         parts, raw, oriented = [], [], []
+        oriented_merged = []
+        mounted_blocks = []  # (blk_start, blk_end, parent_key, parent_st)
         spill = penalty = 0
         shadow = []
         previous_end = -1
+
+        def supported(name, strand):
+            return [
+                h
+                for h in queries[name]
+                if (h[3], h[2]) == (t, strand) and _trusted_hit(h[6], h[7])
+            ]
+
         for start, end, q, st in sorted(placed[t], key=lambda row: (row[0], -row[1], row[2])):
+            enclosing = None
             if end <= previous_end:
+                enclosing = parts[-1]
+            else:
+                for b_start, b_end, parent, direction in mounted_blocks:
+                    if b_start <= start and end <= b_end:
+                        enclosing = (parent, direction)
+                        break
+            if enclosing is not None:
                 if internal is not None:
-                    parent, direction = parts[-1]
-
-                    def supported(name, strand):
-                        return [
-                            h
-                            for h in queries[name]
-                            if (h[3], h[2]) == (t, strand) and _trusted_hit(h[6], h[7])
-                        ]
-
+                    parent, direction = enclosing
                     hits = supported(parent, direction)
                     host = [h[4:6] for h in hits]
                     candidate = [h[4:6] for h in supported(q, st)]
@@ -287,8 +325,17 @@ def dataset_paths(
                             )
                         )
                 continue
+            cand_hits = supported(q, st)
+            cand_spans = [h[4:6] for h in cand_hits]
+            if parts and _spans_covered_by(cand_spans, oriented_merged):
+                continue
             previous_end = end
             parts.append((q, st))
+            if cand_hits:
+                for blk in merge_collinear_blocks([(h[0], h[1], h[4], h[5]) for h in cand_hits], st):
+                    b_start, b_end = blk[2], blk[3]
+                    if (b_start, b_end) == (start, end) or covered_bp(blk[5]) * 2 >= max(1, b_end - b_start):
+                        mounted_blocks.append((b_start, b_end, q, st))
             trusted = [h for h in queries[q] if _trusted_hit(h[6], h[7])]
             off = _foreign_spill_bp(trusted, t)
             spill += off
@@ -301,6 +348,8 @@ def dataset_paths(
                     raw.append(hit[4:6])
                     if hit[2] == st and _trusted_hit(hit[6], hit[7]):
                         oriented.append(hit[4:6])
+            if cand_spans:
+                oriented_merged = _merge_half_open(oriented_merged + cand_spans)
         n_gaps = (
             sum(sum(i.start < hi and lo < i.end for i in informative[ds, q]) - 1 for (q, lo, hi), _ in parts)
             if informative
