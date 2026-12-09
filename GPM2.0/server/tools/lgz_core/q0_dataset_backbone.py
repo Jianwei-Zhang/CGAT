@@ -24,7 +24,13 @@ class PathScore:
 # whereas fragmented pericentromeric shard piles create hard-to-close internal
 # gaps that should not displace intact 0-2 gap backbones.
 # Compare *differences*: a fragmented but much more complete assembly can still win.
+# Cap the gap disqualification budget at MAX_GAP_PENALTY (5% of chromosome length,
+# i.e. 5 gap-equivalents at GAP_SCALE=100) so an assembly with a large >5% collapse/
+# deletion can never disqualify a substantially more complete assembly merely by
+# having many fewer gaps.
 GAP_SCALE = 100
+MAX_GAP_PENALTY = 0.05
+_MAX_GAP_PENALTY_GAPS = int(round(MAX_GAP_PENALTY * GAP_SCALE))
 
 
 def select(paths, ref_length):
@@ -34,9 +40,11 @@ def select(paths, ref_length):
         return paths[0]
 
     # A simpler path disqualifies this one only when each extra gap buys
-    # <= 1/GAP_SCALE (1%) of the chromosome on average. No dataset has a veto.
+    # <= 1/GAP_SCALE (1%) of the chromosome on average, capped at MAX_GAP_PENALTY (5%).
+    # No dataset has a veto.
     viable = [p for p in nonempty if not any(
-        q.gaps < p.gaps and (p.oriented - q.oriented) * GAP_SCALE <= (p.gaps - q.gaps) * ref_length
+        q.gaps < p.gaps
+        and (p.oriented - q.oriented) * GAP_SCALE <= min(p.gaps - q.gaps, _MAX_GAP_PENALTY_GAPS) * ref_length
         for q in nonempty)]
     best = max(p.oriented for p in viable)
     # Integer, inclusive 1% band; min is stable in original dataset order.
@@ -51,7 +59,11 @@ def guarded_select(paths, ref_length):
     loss = (baseline.oriented - scored.oriented) * 100
     extra_gaps = scored.gaps - baseline.gaps
     net_gain = baseline.penalty - scored.penalty - (baseline.oriented - scored.oriented)
-    clean_gain = baseline.penalty > 0 and scored.penalty == 0 and GAP_SCALE * net_gain > ref_length * extra_gaps
+    clean_gain = (
+        baseline.penalty > 0
+        and scored.penalty == 0
+        and GAP_SCALE * net_gain > ref_length * min(extra_gaps, _MAX_GAP_PENALTY_GAPS)
+    )
     reason = (
         "coverage_loss_gt_5pp"
         if loss > 5 * ref_length

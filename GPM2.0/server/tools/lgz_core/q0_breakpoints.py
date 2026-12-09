@@ -9,6 +9,9 @@ SCHEMA = "lgz_q0_reviewed_breakpoints_v1"
 CONSTRUCTION = "lgz_q0_dataset_backbone_v2"
 SELECTOR = "cgat-coverage-backbone-v3"
 MIN_INTRA_WITNESS_SEPARATION_BP = 500_000
+MAX_BRACKET_BP = 10_000
+MAX_INTERNAL_COLLAPSE_BRACKET_BP = 50_000
+INTERNAL_COLLAPSE_KIND = "internal_collapse_deletion"
 
 
 def require(condition, message):
@@ -43,6 +46,14 @@ def review(document, reference_hash, fasta_hashes, paf_hashes, lengths, referenc
             "invalid arm",
         )
         same_target = left["target"] == right["target"]
+        kind = item.get("kind")
+        is_internal_collapse = kind == INTERNAL_COLLAPSE_KIND
+        if is_internal_collapse:
+            require(
+                same_target and left["strand"] == right["strand"],
+                "internal collapse must stay on same chromosome and strand",
+            )
+        max_bracket = MAX_INTERNAL_COLLAPSE_BRACKET_BP if is_internal_collapse else MAX_BRACKET_BP
         a, b = sorted((left["edge"], right["edge"]))
         require(0 < a <= b < lengths[key], "boundary outside source")
         methods, assemblies = set(), set()
@@ -103,7 +114,7 @@ def review(document, reference_hash, fasta_hashes, paf_hashes, lengths, referenc
             and min(lc, rc) >= 5
             and min(la, ra) >= 3
             and len(methods) >= 2
-            and b - a <= 10_000
+            and b - a <= max_bracket
         )
         groups[key].append((a, b, admit, item))
     cuts = {}

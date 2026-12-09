@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from statistics import median
 
 from .common import Q_GAP_LENGTH, reverse_complement, stable_id, merged_intervals
-from .q0_dataset_backbone import PathScore, guarded_select
+from .q0_dataset_backbone import PathScore, guarded_select, select
 from .q0_breakpoints import arms, clip_hit, CONSTRUCTION, SELECTOR, require
 from .q0_sources import merged_intervals as merge_source_intervals
 from .q0_sources import Interval, Q0EvidenceError, SourceKey, split_source
@@ -19,6 +19,11 @@ FOREIGN_PENALTY_MIN_BP = 1_000_000
 FOREIGN_ID_DROP_MAX = 0.04
 REDUNDANT_TAIL_MAX_CONTIG_BP = 500_000
 REDUNDANT_TAIL_MIN_NEW_REF_BP = 50_000
+HYBRID_SLOT_MIN_REF_BP = 1_000_000
+HYBRID_SLOT_MIN_GAIN_BP = 500_000
+HYBRID_SLOT_MIN_GAIN_FRAC = 0.40
+HYBRID_SLOT_MAX_FLANK_OVERLAP_BP = 250_000
+HYBRID_SLOT_MAX_FLANK_OVERLAP_FRAC = 0.25
 SECONDARY_REF_TOKENS = frozenset(
     {
         'un', 'chrun', 'unplaced', 'alt',
@@ -344,6 +349,7 @@ def dataset_paths(
     cuts=None,
     reviews=(),
     spill_details=None,
+    slot_catalog=None,
 ):
     queries = defaultdict(list)
     indexed = defaultdict(list)
@@ -410,6 +416,7 @@ def dataset_paths(
         parts, raw, oriented = [], [], []
         oriented_merged = []
         mounted_blocks = []  # (blk_start, blk_end, parent_key, parent_st)
+        mounted_entries = []  # (start, end, q_key, st, cand_spans)
         spill = penalty = 0
         shadow = []
         previous_end = -1
@@ -421,7 +428,8 @@ def dataset_paths(
                 if (h[3], h[2]) == (t, strand) and _trusted_hit(h[6], h[7])
             ]
 
-        for start, end, q, st in sorted(placed[t], key=lambda row: (row[0], -row[1], row[2])):
+        ordered_placed = sorted(placed[t], key=lambda row: (row[0], -row[1], row[2]))
+        for start, end, q, st in ordered_placed:
             enclosing = None
             if end <= previous_end:
                 enclosing = parts[-1]
@@ -467,6 +475,8 @@ def dataset_paths(
                     continue
             previous_end = end
             parts.append((q, st))
+            if slot_catalog is not None:
+                mounted_entries.append((start, end, q, st, cand_spans))
             if cand_hits:
                 for blk in merge_collinear_blocks([(h[0], h[1], h[4], h[5]) for h in cand_hits], st):
                     b_start, b_end = blk[2], blk[3]
@@ -505,6 +515,21 @@ def dataset_paths(
             else 0
         )
         result[t] = PathScore(ds, tuple(parts), covered_bp(raw), covered_bp(oriented), n_gaps, spill, penalty, tuple(shadow))
+        if slot_catalog is not None:
+            placed_entries = []
+            for start, end, q, st in ordered_placed:
+                c_hits = supported(q, st)
+                c_spans = [h[4:6] for h in c_hits]
+                c_raw = [h[4:6] for h in queries[q] if h[3] == t]
+                c_trusted = [h for h in queries[q] if _trusted_hit(h[6], h[7])]
+                has_foreign = any(h[3] != t for h in c_trusted)
+                placed_entries.append((start, end, q, st, c_spans, c_raw, c_trusted if has_foreign else None))
+            slot_catalog[t] = dict(
+                mounted=mounted_entries,
+                placed=placed_entries,
+                oriented_merged=oriented_merged,
+                raw_spans=raw,
+            )
     return result
 
 
@@ -516,8 +541,9 @@ def _apply_shared_spill_immunity(pools, spill_details, primary):
     consistent within 2x, treat that translocation/NOR as a real biological difference
     and exempt it from ``penalty`` while preserving transparent ``spill`` reporting.
     """
+    exempt_by_ds = {pool[next(iter(primary))].ds: {} for pool in pools} if primary else {}
     if len(pools) < 2:
-        return
+        return exempt_by_ds
     for t in primary:
         ds_chr_bp = {}
         for pool in pools:
@@ -546,6 +572,7 @@ def _apply_shared_spill_immunity(pools, spill_details, primary):
                         break
             if not exempt:
                 continue
+            exempt_by_ds.setdefault(ds, {})[t] = exempt
             new_penalty = 0
             for on_q_ivs, on_q_cov, qualifying_by_chr, _ in entries:
                 remaining_ivs = [
@@ -558,6 +585,259 @@ def _apply_shared_spill_immunity(pools, spill_details, primary):
                     new_penalty += rem_off
             if new_penalty != pool[t].penalty:
                 pool[t] = replace(pool[t], penalty=new_penalty)
+    return exempt_by_ds
+
+
+def _component_internal_gaps(ds, q_key, informative):
+    if not informative:
+        return 0
+    q, lo, hi = q_key
+    return max(0, sum(i.start < hi and lo < i.end for i in informative[ds, q]) - 1)
+
+
+def _component_unexempt_spill(trusted_hits, target, exempt_foreign):
+    if not trusted_hits:
+        return 0, 0
+    on_q_ivs, on_q_cov, qualifying_by_chr = _foreign_spill_qualifying(trusted_hits, target)
+    if not qualifying_by_chr:
+        return 0, 0
+    all_ivs = [iv for ivs in qualifying_by_chr.values() for iv in ivs]
+    total_off = covered_bp(on_q_ivs + all_ivs) - on_q_cov
+    rem_ivs = [iv for f_chr, ivs in qualifying_by_chr.items() if f_chr not in exempt_foreign for iv in ivs]
+    rem_off = (covered_bp(on_q_ivs + rem_ivs) - on_q_cov) if rem_ivs else 0
+    return total_off, rem_off
+
+
+def hybrid_slot_backfill(
+    chrom,
+    ref_length,
+    primary_path,
+    slot_catalog,
+    informative,
+    exempt_foreign_by_ds=None,
+    occupied_by_source=None,
+    dataset_order=None,
+    *,
+    min_slot_ref_bp=HYBRID_SLOT_MIN_REF_BP,
+    min_gain_bp=HYBRID_SLOT_MIN_GAIN_BP,
+    min_gain_frac=HYBRID_SLOT_MIN_GAIN_FRAC,
+):
+    """Fill >= min_slot_ref_bp uncovered reference slots in ``primary_path`` from auxiliary datasets.
+
+    Strictly inserts intact auxiliary contigs into open reference slots without splitting or
+    replacing any segment covered by ``primary_path``, enforcing slot-margin bounds,
+    foreign-spill hygiene, redundant-tail pruning, minimum net Ref gain, and cross-chromosome
+    source non-overlap.
+    """
+    primary_ds = primary_path.ds
+    base_components = [(primary_ds, q, st) for q, st in primary_path.components]
+    primary_entry = slot_catalog.get(primary_ds, {}).get(chrom)
+    if not primary_entry or not primary_entry["mounted"]:
+        return base_components, [], primary_path
+
+    mounted = primary_entry["mounted"]
+    slots = []  # (insert_idx, slot_kind, slot_start, slot_end, prev_seg_start, next_seg_end)
+    if mounted[0][0] >= min_slot_ref_bp:
+        slots.append((0, "terminal_left", 0, mounted[0][0], 0, mounted[0][1]))
+    running_start, running_end = mounted[0][0], mounted[0][1]
+    for idx in range(1, len(mounted)):
+        seg_start, seg_end = mounted[idx][0], mounted[idx][1]
+        if seg_start - running_end >= min_slot_ref_bp:
+            slots.append((idx, "interior", running_end, seg_start, running_start, seg_end))
+        if seg_end > running_end:
+            running_start, running_end = seg_start, seg_end
+    if ref_length - running_end >= min_slot_ref_bp:
+        slots.append((len(mounted), "terminal_right", running_end, ref_length, running_start, ref_length))
+    if not slots:
+        return base_components, [], primary_path
+
+    ordered_ds = list(dataset_order) if dataset_order is not None else list(slot_catalog.keys())
+    exempt_foreign_by_ds = exempt_foreign_by_ds or {}
+    local_occupied = defaultdict(list)
+    if occupied_by_source:
+        for key, ivs in occupied_by_source.items():
+            local_occupied[key].extend(ivs)
+    for _, _, q_key, _, _ in mounted:
+        local_occupied[(primary_ds, q_key[0])].append(Interval(q_key[1], q_key[2]))
+
+    cur_oriented_merged = list(primary_entry["oriented_merged"])
+    cur_raw_spans = list(primary_entry["raw_spans"])
+    insertions = defaultdict(list)  # insert_idx -> [(aux_ds, q_key, st), ...]
+    hybrid_slots = []
+    total_added_internal_gaps = 0
+    total_added_spill = 0
+    min_gain_pct = int(round(min_gain_frac * 100))
+
+    for insert_idx, slot_kind, slot_start, slot_end, prev_seg_start, next_seg_end in slots:
+        slot_width = slot_end - slot_start
+        slot_uncovered = _uncovered_bp([(slot_start, slot_end)], cur_oriented_merged)
+        if slot_uncovered < min_gain_bp or slot_uncovered * 100 < min_gain_pct * slot_width:
+            continue
+        max_flank = min(500_000, max(HYBRID_SLOT_MAX_FLANK_OVERLAP_BP, slot_width // 10))
+        best_rank = None
+        best_payload = None
+
+        for ds_idx, aux_ds in enumerate(ordered_ds):
+            if aux_ds == primary_ds:
+                continue
+            aux_entry = slot_catalog.get(aux_ds, {}).get(chrom)
+            if not aux_entry or not aux_entry["placed"]:
+                continue
+            aux_exempt = exempt_foreign_by_ds.get(aux_ds, {}).get(chrom, set())
+            slot_cov = list(cur_oriented_merged)
+            chosen = []
+            prev_end = -1
+            total_overlap_bp = 0
+            added_raw = []
+            added_oriented = []
+            added_internal_gaps = 0
+            added_spill = 0
+
+            for c_start, c_end, q_key, st, c_spans, c_raw, c_trusted in aux_entry["placed"]:
+                if not c_spans:
+                    continue
+                dom = Interval(q_key[1], q_key[2])
+                if any(dom.intersection(iv) for iv in local_occupied.get((aux_ds, q_key[0]), ())):
+                    continue
+                left_over = 0 if slot_kind == "terminal_left" else max(0, slot_start - c_start)
+                right_over = 0 if slot_kind == "terminal_right" else max(0, c_end - slot_end)
+                if left_over > max_flank or right_over > max_flank:
+                    continue
+                if slot_kind != "terminal_left" and c_start < prev_seg_start:
+                    continue
+                if slot_kind != "terminal_right" and c_end > next_seg_end:
+                    continue
+                c_ref_bp = covered_bp(c_spans)
+                if c_ref_bp <= 0:
+                    continue
+                in_slot_spans = [
+                    (max(s, slot_start), min(e, slot_end))
+                    for s, e in c_spans
+                    if min(e, slot_end) > max(s, slot_start)
+                ]
+                if not in_slot_spans:
+                    continue
+                in_slot_bp = covered_bp(in_slot_spans)
+                outside_slot_bp = c_ref_bp - in_slot_bp
+                if outside_slot_bp > c_ref_bp * HYBRID_SLOT_MAX_FLANK_OVERLAP_FRAC:
+                    continue
+                overlap_with_primary = c_ref_bp - _uncovered_bp(c_spans, cur_oriented_merged)
+                if overlap_with_primary > max_flank:
+                    continue
+                if c_end <= prev_end:
+                    continue
+                if _spans_covered_by(c_spans, slot_cov):
+                    continue
+                new_in_slot = _uncovered_bp(in_slot_spans, slot_cov)
+                if new_in_slot <= 0:
+                    continue
+                if (q_key[2] - q_key[1]) < REDUNDANT_TAIL_MAX_CONTIG_BP:
+                    new_ref_bp = _uncovered_bp(c_spans, slot_cov)
+                    if new_ref_bp < REDUNDANT_TAIL_MIN_NEW_REF_BP and new_ref_bp * 5 < c_ref_bp:
+                        continue
+                off_bp, unexempt_bp = _component_unexempt_spill(c_trusted, chrom, aux_exempt)
+                if unexempt_bp >= FOREIGN_PENALTY_MIN_BP:
+                    continue
+                prev_end = c_end
+                chosen.append((c_start, c_end, q_key, st))
+                slot_cov = _merge_half_open(slot_cov + c_spans)
+                total_overlap_bp += overlap_with_primary
+                added_raw.extend(c_raw)
+                added_oriented.extend(c_spans)
+                added_internal_gaps += _component_internal_gaps(aux_ds, q_key, informative)
+                added_spill += off_bp
+
+            if not chosen:
+                continue
+            chosen_in_slot = [
+                (max(s, slot_start), min(e, slot_end))
+                for s, e in added_oriented
+                if min(e, slot_end) > max(s, slot_start)
+            ]
+            slot_gain_bp = _uncovered_bp(chosen_in_slot, cur_oriented_merged)
+            if slot_gain_bp < min_gain_bp or slot_gain_bp * 100 < min_gain_pct * slot_width:
+                continue
+            added_gaps = len(chosen) + added_internal_gaps
+            rank = (-slot_gain_bp, added_gaps, len(chosen), total_overlap_bp, ds_idx)
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                best_payload = (
+                    aux_ds,
+                    chosen,
+                    slot_gain_bp,
+                    added_gaps,
+                    added_internal_gaps,
+                    added_spill,
+                    added_raw,
+                    added_oriented,
+                )
+
+        if best_payload is None:
+            continue
+        (
+            best_aux_ds,
+            chosen,
+            slot_gain_bp,
+            added_gaps,
+            added_internal_gaps,
+            added_spill,
+            added_raw,
+            added_oriented,
+        ) = best_payload
+        for c_start, c_end, q_key, st in chosen:
+            insertions[insert_idx].append((best_aux_ds, q_key, st))
+            local_occupied[(best_aux_ds, q_key[0])].append(Interval(q_key[1], q_key[2]))
+        cur_oriented_merged = _merge_half_open(cur_oriented_merged + added_oriented)
+        cur_raw_spans.extend(added_raw)
+        total_added_internal_gaps += added_internal_gaps
+        total_added_spill += added_spill
+        hybrid_slots.append(
+            dict(
+                slot_kind=slot_kind,
+                ref_start=slot_start,
+                ref_end=slot_end,
+                slot_width_bp=slot_width,
+                donor_dataset=best_aux_ds,
+                contigs=[
+                    dict(
+                        contig=q_key[0],
+                        start=q_key[1],
+                        end=q_key[2],
+                        orientation=st,
+                        ref_start=c_start,
+                        ref_end=c_end,
+                    )
+                    for c_start, c_end, q_key, st in chosen
+                ],
+                net_ref_gain_bp=slot_gain_bp,
+                added_gaps=added_gaps,
+            )
+        )
+
+    if not hybrid_slots:
+        return base_components, [], primary_path
+
+    merged_components = []
+    for idx, comp in enumerate(base_components):
+        if idx in insertions:
+            merged_components.extend(insertions[idx])
+        merged_components.append(comp)
+    if len(base_components) in insertions:
+        merged_components.extend(insertions[len(base_components)])
+
+    new_oriented = sum(e - s for s, e in cur_oriented_merged)
+    new_footprint = covered_bp(cur_raw_spans)
+    hybrid_score = PathScore(
+        primary_ds,
+        tuple((q_key, st) for _, q_key, st in merged_components),
+        new_footprint,
+        new_oriented,
+        primary_path.internal_gaps + total_added_internal_gaps,
+        primary_path.spill + total_added_spill,
+        primary_path.penalty,
+        primary_path.shadow,
+    )
+    return merged_components, hybrid_slots, hybrid_score
 
 
 @dataclass
@@ -580,6 +860,7 @@ def build_backbone(
     internal = []
     indices = {ds: {} for ds in pafs}
     spill_details = {ds: {} for ds in pafs}
+    slot_catalog = {ds: {} for ds in pafs}
     pools = [
         dataset_paths(
             ds,
@@ -593,10 +874,12 @@ def build_backbone(
             cuts,
             reviews,
             spill_details=spill_details[ds],
+            slot_catalog=slot_catalog[ds],
         )
         for ds, paf in pafs.items()
     ]
-    _apply_shared_spill_immunity(pools, spill_details, primary)
+    exempt_foreign_by_ds = _apply_shared_spill_immunity(pools, spill_details, primary)
+    dataset_order = list(pafs.keys())
     records, searches, occupied = {}, {}, []
     decisions = dict(
         schema=CONSTRUCTION,
@@ -650,19 +933,77 @@ def build_backbone(
             previous = span
 
     for t, length in primary.items():
-        p, diagnostics = guarded_select([pool[t] for pool in pools], length)
+        raw_candidates = [pool[t] for pool in pools]
+        best_raw_oriented = max((cand.oriented for cand in raw_candidates), default=0)
+        raw_leader = select(raw_candidates, length)
+        hybrid_plans = {}
+        eval_candidates = []
+        for cand in raw_candidates:
+            if (
+                len(pools) >= 2
+                and cand.components
+                and cand.gaps < raw_leader.gaps
+                and best_raw_oriented > 0
+                and cand.oriented * 2 >= best_raw_oriented
+            ):
+                merged_comps, h_slots, h_score = hybrid_slot_backfill(
+                    t,
+                    length,
+                    cand,
+                    slot_catalog,
+                    informative,
+                    exempt_foreign_by_ds=exempt_foreign_by_ds,
+                    occupied_by_source=occupancy,
+                    dataset_order=dataset_order,
+                )
+                if (
+                    h_slots
+                    and (h_score.oriented - cand.oriented) < cand.oriented
+                    and select([cand, h_score], length) is h_score
+                ):
+                    hybrid_plans[cand.ds] = (merged_comps, h_slots, h_score)
+                    eval_candidates.append(h_score)
+                    continue
+            eval_candidates.append(cand)
+
+        p, diagnostics = guarded_select(eval_candidates, length)
+        if p.ds in hybrid_plans:
+            final_components, winner_hybrid_slots, final_score = hybrid_plans[p.ds]
+        elif len(pools) >= 2 and p.components:
+            final_components, winner_hybrid_slots, final_score = hybrid_slot_backfill(
+                t,
+                length,
+                p,
+                slot_catalog,
+                informative,
+                exempt_foreign_by_ds=exempt_foreign_by_ds,
+                occupied_by_source=occupancy,
+                dataset_order=dataset_order,
+            )
+            if winner_hybrid_slots and (final_score.oriented - p.oriented) >= p.oriented:
+                final_components = [(p.ds, q, st) for q, st in p.components]
+                winner_hybrid_slots = []
+                final_score = p
+        else:
+            final_components = [(p.ds, q, st) for q, st in p.components]
+            winner_hybrid_slots = []
+            final_score = p
+
         slices, joins, pieces = [], [], []
-        for q, st in p.components:
-            append_component(t, p.ds, q, st, slices, joins)
-            seq = sequences[p.ds, q[0]][q[1] : q[2]]
+        for comp_ds, q, st in final_components:
+            append_component(t, comp_ds, q, st, slices, joins)
+            seq = sequences[comp_ds, q[0]][q[1] : q[2]]
             pieces.append(seq if st == "+" else reverse_complement(seq))
-        searches[t] = dict(
+        search_entry = dict(
             dataset=p.ds,
             selection=diagnostics,
-            raw_ref_bp=p.footprint,
-            oriented_ref_bp=p.oriented,
+            raw_ref_bp=final_score.footprint,
+            oriented_ref_bp=final_score.oriented,
             path=dict(slices=slices, joins=joins) if slices else None,
         )
+        if winner_hybrid_slots:
+            search_entry["hybrid_slots"] = winner_hybrid_slots
+        searches[t] = search_entry
         if pieces:
             records[t] = ("N" * Q_GAP_LENGTH).join(pieces)
     if not records:

@@ -46,17 +46,19 @@ class Q0SelectorContinuityTests(unittest.TestCase):
             self.assertIs(win, ds1)
             self.assertIsNone(diag["reverted"])
 
-    def test_02_zs11_a01_protects_one_gap_backbone(self):
-        # 02_ZS11 A01: 1-gap 41.54 Mb vs 21-gap verkko assembly 46.75 Mb.
+    def test_02_zs11_a01_gap_penalty_cap_rejects_large_collapse_without_cut(self):
+        # 02_ZS11 A01 without HiFi cut: 1-gap 41.54 Mb (85.8%) vs 21-gap verkko 46.75 Mb (96.6%).
+        # Coverage diff (+10.8-11.1%) exceeds MAX_GAP_PENALTY (5%), so the fragmented complete
+        # assembly MUST win instead of silently dropping a 5 Mb internal collapse.
         ref_len = 47_000_000
         ds1 = PathScore("DS1", _components(2, "ds1_"), 41_540_000, 41_540_000)
         ds3 = PathScore("DS3_verkko", _components(22, "ds3_"), 46_750_000, 46_750_000)
         self.assertEqual((ds1.gaps, ds3.gaps), (1, 21))
 
         for pool in ([ds1, ds3], [ds3, ds1]):
-            self.assertIs(select(pool, ref_len), ds1)
+            self.assertIs(select(pool, ref_len), ds3)
             win, diag = guarded_select(pool, ref_len)
-            self.assertIs(win, ds1)
+            self.assertIs(win, ds3)
             self.assertIsNone(diag["reverted"])
 
     def test_genuinely_more_complete_multi_contig_assembly_still_wins(self):

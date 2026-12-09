@@ -22,6 +22,11 @@ struct Assay {
     left_alternative: usize,
     right_alternative: usize,
 }
+const MIN_INTRA_WITNESS_SEPARATION_BP: usize = 500_000;
+const MAX_BRACKET_BP: usize = 10_000;
+const MAX_INTERNAL_COLLAPSE_BRACKET_BP: usize = 50_000;
+const INTERNAL_COLLAPSE_KIND: &str = "internal_collapse_deletion";
+
 #[derive(Deserialize)]
 struct Witness {
     dataset: String,
@@ -30,6 +35,7 @@ struct Witness {
     fasta_sha256: String,
     left_contig: String,
     right_contig: String,
+    collinear_separation_bp: Option<usize>,
 }
 #[derive(Deserialize)]
 struct Junction {
@@ -37,6 +43,7 @@ struct Junction {
     contig: String,
     #[serde(default)]
     source_fasta_sha256: String,
+    kind: Option<String>,
     shared_junction: bool,
     assay: Assay,
     opposing_assemblies: Vec<Witness>,
@@ -87,24 +94,36 @@ pub(super) fn bound_fences(
         }
         Ok(())
     };
-    let mut cuts = HashMap::new();
+    let mut seen_review_status: HashSet<((String, String), String)> = HashSet::new();
+    let mut parent_rows: HashMap<(String, String), Vec<([usize; 2], bool, bool, bool)>> =
+        HashMap::new();
     for review in &selection.construction.breakpoint_reviews {
         if !new {
             return invalid("legacy selection cannot declare forbidden junctions");
         }
+        if !matches!(review.status.as_str(), "certified_misjoin" | "protected") {
+            return invalid("invalid reviewed misjoin decision");
+        }
         let key = (review.dataset.clone(), review.contig.clone());
-        let mut edges = Vec::new();
-        let mut admissible = true;
+        if !sources.contains_key(&key)
+            || !seen_review_status.insert((key.clone(), review.status.clone()))
+        {
+            return invalid("unknown or duplicate breakpoint source");
+        }
+        let claimed_admitted = review.status == "certified_misjoin";
+        let mut review_edges = Vec::new();
         for value in &review.junctions {
             if !remaining.remove(&canonical(value)?) {
                 return invalid("review not bound to certificate");
             }
             let j: Junction = serde_json::from_value(value.clone())?;
             let (a, b) = (j.left.edge.min(j.right.edge), j.left.edge.max(j.right.edge));
+            let same_target = j.left.target == j.right.target;
+            let is_internal_collapse = j.kind.as_deref() == Some(INTERNAL_COLLAPSE_KIND);
             if (&j.dataset, &j.contig) != (&review.dataset, &review.contig)
                 || a == 0
                 || sources.get(&key).is_none_or(|s| b >= s.len())
-                || j.left.target == j.right.target
+                || (is_internal_collapse && (!same_target || j.left.strand != j.right.strand))
                 || [&j.left, &j.right].iter().any(|arm| {
                     !matches!(arm.strand.as_str(), "+" | "-")
                         || !selection.construction.searches.contains_key(&arm.target)
@@ -133,8 +152,12 @@ pub(super) fn bound_fences(
                 } else {
                     w.dataset.as_str()
                 };
+                let distinct_or_separated = w.left_contig != w.right_contig
+                    || (same_target
+                        && w.collinear_separation_bp
+                            .is_some_and(|sep| sep >= MIN_INTRA_WITNESS_SEPARATION_BP));
                 if !w.method.is_empty()
-                    && w.left_contig != w.right_contig
+                    && distinct_or_separated
                     && distinct_source
                     && !methods.contains(&w.method)
                     && !witness_keys.contains(witness_id)
@@ -147,35 +170,56 @@ pub(super) fn bound_fences(
             if z.libraries.is_empty() {
                 return invalid("missing assay libraries");
             }
-            admissible &= !j.shared_junction
+            let max_bracket = if is_internal_collapse {
+                MAX_INTERNAL_COLLAPSE_BRACKET_BP
+            } else {
+                MAX_BRACKET_BP
+            };
+            let j_admissible = !j.shared_junction
                 && z.powered
                 && z.credible_spans == 0
                 && z.left_controls.min(z.right_controls) >= 5
                 && z.left_alternative.min(z.right_alternative) >= 3
                 && methods.len() >= 2
-                && b - a <= 10_000;
-            edges.push([a, b]);
+                && b - a <= max_bracket;
+            review_edges.push([a, b]);
+            parent_rows.entry(key.clone()).or_default().push((
+                [a, b],
+                same_target,
+                j_admissible,
+                claimed_admitted,
+            ));
         }
-        if edges.is_empty()
-            || edges.windows(2).any(|p| p[0][1] >= p[1][0])
-            || review.status
-                != (if admissible {
-                    "certified_misjoin"
-                } else {
-                    "protected"
-                })
-        {
+        if review_edges.is_empty() || review_edges.windows(2).any(|p| p[0][1] >= p[1][0]) {
             return invalid("invalid reviewed misjoin decision");
-        }
-        if !admissible {
-            edges.clear();
-        }
-        if !sources.contains_key(&key) || cuts.insert(key, edges).is_some() {
-            return invalid("unknown or duplicate breakpoint source");
         }
     }
     if !remaining.is_empty() {
         return invalid("incomplete breakpoint review");
+    }
+    let mut cuts = HashMap::new();
+    for (key, mut rows) in parent_rows {
+        rows.sort_by_key(|row| row.0);
+        if rows.windows(2).any(|p| p[0].0[1] >= p[1].0[0]) {
+            return invalid("invalid reviewed misjoin decision");
+        }
+        let cross_ok = rows
+            .iter()
+            .filter(|row| !row.1)
+            .all(|row| row.2);
+        let mut admitted = Vec::new();
+        for (edge, same_target, j_admissible, claimed_admitted) in rows {
+            let expected_admitted = j_admissible && (same_target || cross_ok);
+            if claimed_admitted != expected_admitted {
+                return invalid("invalid reviewed misjoin decision");
+            }
+            if expected_admitted {
+                admitted.push(edge);
+            }
+        }
+        if !admitted.is_empty() {
+            cuts.insert(key, admitted);
+        }
     }
     Ok(cuts)
 }

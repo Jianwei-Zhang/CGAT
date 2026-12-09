@@ -967,6 +967,156 @@ mod tests {
                 .path
                 .is_none()
         );
+        // Additive hybrid_slots metadata must be accepted cleanly without breaking Search deserialization.
+        let with_hybrid: Search = serde_json::from_str(
+            r#"{"dataset":"DS1","path":null,"hybrid_slots":[{"slot_kind":"interior","ref_start":18400000,"ref_end":23370000,"donor_dataset":"DS3"}]}"#,
+        )
+        .unwrap();
+        assert!(with_hybrid.path.is_none());
+    }
+
+    #[test]
+    fn bound_fences_accepts_internal_collapse_deletion_and_mixed_parent_reviews() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("data/reference")).unwrap();
+        std::fs::create_dir_all(root.join("data/datasets")).unwrap();
+        std::fs::write(root.join("data/reference/ref.fa"), ">chr1\nACGT\n").unwrap();
+        for ds in ["DS1", "DS2", "DS3"] {
+            std::fs::write(root.join(format!("data/datasets/{ds}.fa")), ">c\nACGT\n").unwrap();
+        }
+        let mut tables: HashMap<&'static str, TsvTable> = HashMap::new();
+        let mut ref_row = TsvRow::new();
+        ref_row.insert("fasta_relpath".into(), "data/reference/ref.fa".into());
+        tables.insert(
+            "metadata/reference.tsv",
+            TsvTable {
+                rows: vec![ref_row],
+            },
+        );
+        let mut sources = HashMap::new();
+        sources.insert(("DS1".into(), "ptg12".into()), "A".repeat(100_000));
+        sources.insert(("DS2".into(), "vk_t2t".into()), "C".repeat(100_000));
+        sources.insert(("DS3".into(), "fl_l".into()), "G".repeat(10_000));
+        sources.insert(("DS3".into(), "fl_r".into()), "T".repeat(10_000));
+
+        let collapse_j = json!({
+            "dataset": "DS1",
+            "contig": "ptg12",
+            "source_fasta_sha256": "1".repeat(64),
+            "kind": "internal_collapse_deletion",
+            "left": {"target": "chr1", "strand": "+", "edge": 20_000},
+            "right": {"target": "chr1", "strand": "+", "edge": 45_000},
+            "shared_junction": false,
+            "opposing_assemblies": [
+                {
+                    "dataset": "DS2",
+                    "method": "verkko",
+                    "fasta_sha256": "2".repeat(64),
+                    "left_contig": "vk_t2t",
+                    "right_contig": "vk_t2t",
+                    "collinear_separation_bp": 4_970_000
+                },
+                {
+                    "dataset": "DS3",
+                    "method": "flye",
+                    "fasta_sha256": "3".repeat(64),
+                    "left_contig": "fl_l",
+                    "right_contig": "fl_r"
+                }
+            ],
+            "assay": {
+                "libraries": ["a".repeat(64)],
+                "powered": true,
+                "credible_spans": 0,
+                "left_controls": 8,
+                "right_controls": 8,
+                "left_alternative": 5,
+                "right_alternative": 5
+            }
+        });
+        let protected_sv_j = json!({
+            "dataset": "DS1",
+            "contig": "ptg12",
+            "source_fasta_sha256": "1".repeat(64),
+            "kind": "internal_collapse_deletion",
+            "left": {"target": "chr1", "strand": "+", "edge": 70_000},
+            "right": {"target": "chr1", "strand": "+", "edge": 72_000},
+            "shared_junction": false,
+            "opposing_assemblies": [
+                {
+                    "dataset": "DS2",
+                    "method": "verkko",
+                    "fasta_sha256": "2".repeat(64),
+                    "left_contig": "vk_t2t",
+                    "right_contig": "vk_t2t",
+                    "collinear_separation_bp": 1_500_000
+                },
+                {
+                    "dataset": "DS3",
+                    "method": "flye",
+                    "fasta_sha256": "3".repeat(64),
+                    "left_contig": "fl_l",
+                    "right_contig": "fl_r"
+                }
+            ],
+            "assay": {
+                "libraries": ["a".repeat(64)],
+                "powered": true,
+                "credible_spans": 4,
+                "left_controls": 8,
+                "right_controls": 8,
+                "left_alternative": 0,
+                "right_alternative": 0
+            }
+        });
+        let freeze: Freeze = serde_json::from_value(json!({
+            "schema": "lgz_q0_donor_freeze_v3",
+            "package_schema_version": "4",
+            "selection": SELECTION,
+            "artifacts": {},
+            "primary_fallback_dataset": null,
+            "source_fastas": {
+                "DS1": "data/datasets/DS1.fa",
+                "DS2": "data/datasets/DS2.fa",
+                "DS3": "data/datasets/DS3.fa"
+            },
+            "sources": [],
+            "members": []
+        }))
+        .unwrap();
+        let selection: Selection = serde_json::from_value(json!({
+            "schema": "lgz_q0_selection_artifact_v1",
+            "artifact_hashes": {},
+            "construction": {
+                "schema": "lgz_q0_dataset_backbone_v2",
+                "selector_identity": "cgat-coverage-backbone-v3",
+                "certificate": {
+                    "schema": "lgz_q0_reviewed_breakpoints_v1",
+                    "junctions": [collapse_j, protected_sv_j]
+                },
+                "breakpoint_reviews": [
+                    {
+                        "dataset": "DS1",
+                        "contig": "ptg12",
+                        "status": "certified_misjoin",
+                        "junctions": [collapse_j]
+                    },
+                    {
+                        "dataset": "DS1",
+                        "contig": "ptg12",
+                        "status": "protected",
+                        "junctions": [protected_sv_j]
+                    }
+                ],
+                "searches": {"chr1": {"path": null}},
+                "evidence": {}
+            }
+        }))
+        .unwrap();
+
+        let cuts = breakpoints::bound_fences(true, root, &tables, &sources, &freeze, &selection).unwrap();
+        assert_eq!(cuts.get(&("DS1".into(), "ptg12".into())), Some(&vec![[20_000, 45_000]]));
     }
     #[test]
     fn canonical_hashes_escape_unicode_like_python() {
