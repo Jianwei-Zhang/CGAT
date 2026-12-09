@@ -409,6 +409,27 @@ test("hpc-preflight-gate spins while checking, requires spec alignment, and show
   const driftHtml = renderPreflightGate({ dismissed: false, evaluation: driftEval }, "zh");
   assert.match(driftHtml, /data-hpc-gate-action="update"/);
   assert.match(driftHtml, /deadbeef → a1b2c3d4/);
+
+  // 4) Failure state shows error diagnostics panel + copy + GitHub Issue link
+  const failHtml = renderPreflightGate(
+    {
+      dismissed: false,
+      evaluation: missingEval,
+      failureInfo: {
+        step: "install_cgat_server",
+        summary: "cgat-server 环境安装失败（状态：failed）",
+        logText: "libmamba Could not solve for environment specs",
+        runtimeVersion: "2.0.24",
+        arch: "x86_64",
+        hostname: "mn02",
+      },
+    },
+    "zh",
+  );
+  assert.match(failHtml, /data-hpc-gate-failure-panel/);
+  assert.match(failHtml, /data-hpc-gate-copy-error/);
+  assert.match(failHtml, /https:\/\/github\.com\/Jianwei-Zhang\/CGAT\/issues\/new\?/);
+  assert.match(failHtml, /libmamba Could not solve/);
 });
 
 test("manual-refinement-card renders direct HPC cluster submit button only in hpc-web mode", () => {

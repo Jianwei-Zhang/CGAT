@@ -261,7 +261,11 @@
       "version": "2.4.6"
     },
     "matplotlib-base": {
-      "version": "3.11.2"
+      "version": "3.11.2",
+      "versions_by_arch": {
+        "linux-64": "3.10.9",
+        "linux-aarch64": "3.11.2"
+      }
     },
     "scipy": {
       "version": "1.17.1"

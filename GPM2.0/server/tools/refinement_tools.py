@@ -148,7 +148,11 @@ def package_receipt(prefix, name, definition, architecture):
     if len(records) != 1:
         raise ToolError(f"expected exactly one installed conda package: {name}")
     record = records[0]
-    expected_version = pin["version"] if pin else definition["version"]
+    expected_version = (
+        pin["version"]
+        if pin
+        else definition.get("versions_by_arch", {}).get(architecture, definition["version"])
+    )
     if record.get("version") != expected_version:
         raise ToolError(f"{name} differs from pinned version {expected_version}; rerun install.sh")
     if pin and (record.get("build") != pin["build"] or record.get("sha256") != pin["sha256"]):

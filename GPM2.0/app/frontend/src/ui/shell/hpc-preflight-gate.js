@@ -9,12 +9,35 @@ import {
   runManagedEnvAction,
 } from "../../services/hpc-web-client.js";
 
+const GITHUB_NEW_ISSUE_BASE = "https://github.com/Jianwei-Zhang/CGAT/issues/new";
+
 function escapeHtml(value) {
   return String(value ?? "")
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;");
+}
+
+export function buildPreflightFailureIssueUrl({ step, summary, logText, runtimeVersion, arch, hostname }) {
+  const title = `[HPC Web] Startup ${step || "setup"} failed: ${String(summary || "unknown error").slice(0, 80)}`;
+  const tail = String(logText || "").trim().slice(-2400);
+  const body = [
+    "### Summary",
+    String(summary || "Preflight installation/update failed."),
+    "",
+    "### Environment",
+    `- CGAT Web Version: ${runtimeVersion || "unknown"}`,
+    `- Step: ${step || "unknown"}`,
+    `- Arch / Host: ${arch || "unknown"} / ${hostname || "unknown"}`,
+    "",
+    "### Error Log",
+    "```text",
+    tail || "(no log output)",
+    "```",
+  ].join("\n");
+  const url = `${GITHUB_NEW_ISSUE_BASE}?title=${encodeURIComponent(title)}&body=${encodeURIComponent(body)}`;
+  return { title, body, url };
 }
 
 /**
@@ -181,6 +204,8 @@ export function renderPreflightGate(gateState, locale = "zh") {
   const runningLabel = gateState?.runningLabel || "";
   const logText = gateState?.logText || "";
   const errorText = gateState?.error || "";
+  const failureInfo = gateState?.failureInfo || null;
+  const copiedFeedback = Boolean(gateState?.copiedFeedback);
   const busy = Boolean(runningStep || evaluation.checkingAny);
 
   const badgeFor = (row) => {
@@ -237,12 +262,23 @@ export function renderPreflightGate(gateState, locale = "zh") {
   } else if (evaluation.checkingAny) {
     primaryBtnHtml = `<button type="button" class="button ghost" disabled>${isEn ? "Checking…" : "正在检查…"}</button>`;
   } else if (evaluation.actionMode === "install") {
-    primaryBtnHtml = `<button type="button" class="button project-primary" data-hpc-gate-action="install">${isEn ? "Install" : "安装"}</button>`;
+    primaryBtnHtml = `<button type="button" class="button project-primary" data-hpc-gate-action="install">${failureInfo ? (isEn ? "Retry Install" : "重试安装") : (isEn ? "Install" : "安装")}</button>`;
   } else if (evaluation.actionMode === "update") {
-    primaryBtnHtml = `<button type="button" class="button project-primary" data-hpc-gate-action="update">${isEn ? "Update" : "更新"}</button>`;
+    primaryBtnHtml = `<button type="button" class="button project-primary" data-hpc-gate-action="update">${failureInfo ? (isEn ? "Retry Update" : "重试更新") : (isEn ? "Update" : "更新")}</button>`;
   } else if (evaluation.actionMode === "install_and_update") {
-    primaryBtnHtml = `<button type="button" class="button project-primary" data-hpc-gate-action="install_and_update">${isEn ? "Install & Update" : "安装并更新"}</button>`;
+    primaryBtnHtml = `<button type="button" class="button project-primary" data-hpc-gate-action="install_and_update">${failureInfo ? (isEn ? "Retry" : "重试") : (isEn ? "Install & Update" : "安装并更新")}</button>`;
   }
+
+  const issuePack = failureInfo
+    ? buildPreflightFailureIssueUrl({
+        step: failureInfo.step,
+        summary: failureInfo.summary,
+        logText: failureInfo.logText || logText,
+        runtimeVersion: failureInfo.runtimeVersion,
+        arch: failureInfo.arch,
+        hostname: failureInfo.hostname,
+      })
+    : null;
 
   return `
     <div class="hpc-gate-overlay${closing ? " is-closing" : ""}" role="dialog" aria-modal="true" aria-labelledby="hpc-gate-title" data-hpc-preflight-gate>
@@ -268,7 +304,29 @@ export function renderPreflightGate(gateState, locale = "zh") {
           }).join("")}
         </div>
 
-        ${errorText ? `<div class="spp-error hpc-gate-error">${escapeHtml(errorText)}</div>` : ""}
+        ${failureInfo ? `
+          <section class="hpc-gate-failure-panel" role="alert" data-hpc-gate-failure-panel>
+            <div class="hpc-gate-failure-head">
+              <strong>${isEn ? "Setup Failed" : "安装 / 更新失败"}</strong>
+              <span class="hpc-pill hpc-pill-err">${escapeHtml(failureInfo.step || "error")}</span>
+            </div>
+            <p class="hpc-gate-failure-summary">${escapeHtml(failureInfo.summary || errorText)}</p>
+            <pre class="hpc-log-pre hpc-gate-fail-pre">${escapeHtml(String(failureInfo.logText || logText || errorText).slice(-3000))}</pre>
+            <div class="hpc-gate-failure-help">
+              <span>${isEn
+                ? "You can copy this error report and submit it to GitHub Issues — we will address it promptly."
+                : "您可以复制下方报错信息并提交到 GitHub Issue，我们会尽快排查处理。"}</span>
+              <div class="hpc-gate-failure-actions">
+                <button type="button" class="button ghost" data-hpc-gate-copy-error>
+                  ${copiedFeedback ? (isEn ? "✓ Copied" : "✓ 已复制") : (isEn ? "Copy Error" : "复制报错")}
+                </button>
+                <a class="button primary" href="${escapeHtml(issuePack.url)}" target="_blank" rel="noopener" data-hpc-gate-github-issue>
+                  ${isEn ? "Submit GitHub Issue ↗" : "提交 GitHub Issue ↗"}
+                </a>
+              </div>
+            </div>
+          </section>
+        ` : (errorText ? `<div class="spp-error hpc-gate-error">${escapeHtml(errorText)}</div>` : "")}
 
         ${restartRequired ? `
           <div class="hpc-gate-notice">
@@ -278,7 +336,7 @@ export function renderPreflightGate(gateState, locale = "zh") {
           </div>
         ` : ""}
 
-        ${(runningLabel || logText) ? `
+        ${(!failureInfo && (runningLabel || logText)) ? `
           <div class="hpc-gate-log-box">
             <div class="hpc-gate-log-head">
               <span>${escapeHtml(runningLabel || (isEn ? "Output" : "执行日志"))}</span>
@@ -323,9 +381,26 @@ export function mountHpcPreflightGate(store) {
     runningJobId: "",
     logText: "",
     error: "",
+    failureInfo: null,
+    copiedFeedback: false,
     restartRequired: false,
     closing: false,
     dismissed: false,
+  };
+
+  const setFailure = (step, summary, logTextOverride = "") => {
+    const env = store.getState().hpcJobs?.environment || store.getState().hpcCapabilities?.environment || {};
+    const runtimeVersion = globalThis.window?.__GPM_WEB_RUNTIME__?.version || "";
+    state.error = summary;
+    state.failureInfo = {
+      step,
+      summary,
+      logText: logTextOverride || state.logText || summary,
+      runtimeVersion,
+      arch: env.arch || "",
+      hostname: env.hostname || "",
+    };
+    state.copiedFeedback = false;
   };
 
   let activeRunToken = 0;
@@ -412,6 +487,7 @@ export function mountHpcPreflightGate(store) {
     state.envChecked = false;
     state.toolChecked = false;
     state.error = "";
+    state.failureInfo = null;
     recompute();
     render();
 
@@ -424,7 +500,7 @@ export function mountHpcPreflightGate(store) {
       })
       .catch((err) => {
         state.envChecked = true;
-        state.error = err?.message || String(err);
+        setFailure("check_env", err?.message || String(err));
         recompute();
         render();
       });
@@ -463,7 +539,7 @@ export function mountHpcPreflightGate(store) {
         state.runningStep = "";
         state.runningJobId = "";
         if (finalJob?.state !== "succeeded") {
-          state.error = `任务执行未成功（${finalJob?.state || "unknown"}），请查看上方日志。`;
+          setFailure(state.runningStep || "env_install", `任务执行未成功（${finalJob?.state || "unknown"}），请查看下方报错日志。`);
         }
         state.managedEnv = await fetchManagedEnvStatus().catch(() => state.managedEnv);
         state.selfUpdate = await fetchSelfUpdateStatus(false).catch(() => state.selfUpdate);
@@ -476,6 +552,7 @@ export function mountHpcPreflightGate(store) {
   const runRemediation = async () => {
     const runToken = ++activeRunToken;
     state.error = "";
+    state.failureInfo = null;
     state.logText = "";
     try {
       // 1) Install micromamba if missing
@@ -488,7 +565,7 @@ export function mountHpcPreflightGate(store) {
         const job = await waitForJob(res.job.id, runToken);
         if (runToken !== activeRunToken) return;
         if (job?.state !== "succeeded") {
-          state.error = `micromamba 安装失败（状态：${job?.state || "unknown"}），请查看日志后重试。`;
+          setFailure("install_micromamba", `micromamba 安装失败（状态：${job?.state || "unknown"}）`);
           state.runningStep = "";
           render();
           return;
@@ -517,7 +594,10 @@ export function mountHpcPreflightGate(store) {
         const job = await waitForJob(res.job.id, runToken);
         if (runToken !== activeRunToken) return;
         if (job?.state !== "succeeded") {
-          state.error = `cgat-server 环境${isUpdate ? "更新" : "安装"}失败（状态：${job?.state || "unknown"}），请查看日志后重试。`;
+          setFailure(
+            isUpdate ? "update_env" : "install_cgat_server",
+            `cgat-server 环境${isUpdate ? "更新" : "安装"}失败（状态：${job?.state || "unknown"}）`,
+          );
           state.runningStep = "";
           render();
           return;
@@ -538,7 +618,7 @@ export function mountHpcPreflightGate(store) {
         const job = await waitForJob(res.job.id, runToken);
         if (runToken !== activeRunToken) return;
         if (job?.state !== "succeeded") {
-          state.error = `CGAT 在线更新失败（状态：${job?.state || "unknown"}），请查看日志后重试。`;
+          setFailure("self_update", `CGAT 在线更新失败（状态：${job?.state || "unknown"}）`);
           state.runningStep = "";
           render();
           return;
@@ -553,13 +633,42 @@ export function mountHpcPreflightGate(store) {
       state.selfUpdate = await fetchSelfUpdateStatus(false).catch(() => state.selfUpdate);
       recompute();
     } catch (err) {
+      setFailure(state.runningStep || "setup", err?.message || String(err));
       state.runningStep = "";
-      state.error = err?.message || String(err);
     }
     render();
   };
 
   container.addEventListener("click", (event) => {
+    if (event.target.closest("[data-hpc-gate-copy-error]") && state.failureInfo) {
+      const pack = buildPreflightFailureIssueUrl({
+        ...state.failureInfo,
+        logText: state.failureInfo.logText || state.logText,
+      });
+      const text = `${pack.title}\n\n${pack.body}`;
+      const done = () => {
+        state.copiedFeedback = true;
+        render();
+        setTimeout(() => {
+          state.copiedFeedback = false;
+          render();
+        }, 2000);
+      };
+      if (globalThis.navigator?.clipboard?.writeText) {
+        void globalThis.navigator.clipboard.writeText(text).then(done).catch(() => {});
+      } else {
+        try {
+          const ta = doc.createElement("textarea");
+          ta.value = text;
+          doc.body.append(ta);
+          ta.select();
+          doc.execCommand?.("copy");
+          ta.remove();
+          done();
+        } catch {}
+      }
+      return;
+    }
     if (event.target.closest("[data-hpc-gate-recheck]")) {
       void checkAll(true);
       return;
