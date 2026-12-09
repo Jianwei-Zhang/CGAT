@@ -233,8 +233,10 @@ pub fn render_job_script(spec: &JobSpec, profile: &SchedulerProfile) -> Rendered
     }
 
     lines.push(String::new());
-    lines.push("# --- GPM Job Payload ---".to_string());
+    lines.push("# --- GPM Job Payload (subshell isolates inner EXIT traps from sentinel) ---".to_string());
+    lines.push("(".to_string());
     lines.push(spec.body_commands.trim_end().to_string());
+    lines.push(")".to_string());
     lines.push(String::new());
 
     RenderedJobFiles {
@@ -1278,5 +1280,46 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         // Still alive here proves caller/siblings were never killed (no procps-ng -1 bug).
+    }
+
+    #[test]
+    fn payload_exit_trap_does_not_clobber_outer_sentinel_trap() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = JobSpec {
+            id: "trap-iso".into(),
+            kind: crate::scheduler::JobKind::EnvInstall,
+            title: "trap isolation".into(),
+            job_name: "gpm_trap_iso".into(),
+            working_dir: dir.path().to_path_buf(),
+            script_dir: dir.path().to_path_buf(),
+            body_commands: "trap 'echo inner-exit' EXIT\necho ok\n".into(),
+            project_workspace_root: None,
+            server_workspace_root: None,
+            metadata: serde_json::json!({}),
+        };
+        let profile = SchedulerProfile {
+            id: "local".into(),
+            name: "Local".into(),
+            kind: SchedulerKind::Local,
+            is_default: true,
+            queue: String::new(),
+            cpus: 1,
+            memory_gb: 0,
+            walltime: String::new(),
+            account: String::new(),
+            arch_hint: "x86_64".into(),
+            conda_env: String::new(),
+            setup_commands: vec![],
+            extra_directives: vec![],
+            custom: None,
+            allow_local_on_cluster: true,
+        };
+        let rendered = render_job_script(&spec, &profile);
+        write_rendered_script(&rendered).unwrap();
+        let status = Command::new("bash").arg(&rendered.script_path).status().unwrap();
+        assert!(status.success());
+        let sample = read_sentinel(Path::new(&rendered.sentinel_path)).unwrap();
+        assert_eq!(sample.state, JobState::Succeeded);
+        assert_eq!(sample.exit_code, Some(0));
     }
 }

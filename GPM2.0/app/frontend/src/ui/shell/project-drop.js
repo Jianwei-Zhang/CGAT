@@ -1,4 +1,4 @@
-import { invokeCommand, isTauriRuntime } from "../../services/backend-api.js";
+import { invokeCommand, isNativeDesktopTauri } from "../../services/backend-api.js";
 import { createProjectDropController, projectDropCopy } from "../../services/project-drop-controller.js";
 import { flushAssemblyProjectState } from "../pages/assembly-page.js";
 import { runImportExtractedFlow, runOpenWorkspaceFlow } from "../pages/importer-page.js";
@@ -41,7 +41,7 @@ export async function bindProjectDrop(root, store, { subscribe } = {}) {
   let unlisten = () => {};
   try {
     if (subscribe) unlisten = await subscribe(handle);
-    else if (isTauriRuntime()) {
+    else if (isNativeDesktopTauri()) {
       const current = globalThis.window.__TAURI__.webviewWindow?.getCurrentWebviewWindow?.();
       if (!current?.onDragDropEvent) throw new Error("native drag/drop API unavailable");
       unlisten = await current.onDragDropEvent(handle);

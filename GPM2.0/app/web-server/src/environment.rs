@@ -475,9 +475,9 @@ download_one() {{
   local url="$1"
   echo "  -> 尝试下载: $url"
   if command -v curl >/dev/null 2>&1; then
-    curl --fail --location --connect-timeout 15 --max-time 180 --silent --show-error "$url" --output "$ARCHIVE"
+    curl --fail --location --connect-timeout 10 --max-time 180 --silent "$url" --output "$ARCHIVE" 2>/dev/null
   elif command -v wget >/dev/null 2>&1; then
-    wget --timeout=20 --tries=2 -q -O "$ARCHIVE" "$url"
+    wget --timeout=15 --tries=2 -q -O "$ARCHIVE" "$url" 2>/dev/null
   else
     echo "ERROR: 系统缺少 curl 或 wget，无法下载 micromamba。" >&2
     return 1
@@ -492,6 +492,7 @@ URLS+=(
   "https://riceome.hzau.edu.cn/cgat/downloads/micromamba/micromamba-${{PLATFORM}}.tar.bz2"
   "https://micro.mamba.pm/api/micromamba/${{PLATFORM}}/latest"
   "https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-${{PLATFORM}}.tar.bz2"
+  "https://ghproxy.net/https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-${{PLATFORM}}.tar.bz2"
 )
 
 DOWNLOADED=0

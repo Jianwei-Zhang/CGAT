@@ -210,7 +210,8 @@ echo "[1/3] 正在获取最新在线安装脚本（优先 139 镜像源 -> GitHu
 DOWNLOADED=0
 for url in \
   "https://riceome.hzau.edu.cn/cgat/downloads/install-gpm-web.sh" \
-  "https://raw.githubusercontent.com/Jianwei-Zhang/CGAT/master/GPM2.0/scripts/install-gpm-web.sh"; do
+  "https://raw.githubusercontent.com/Jianwei-Zhang/CGAT/master/GPM2.0/scripts/install-gpm-web.sh" \
+  "https://ghproxy.net/https://raw.githubusercontent.com/Jianwei-Zhang/CGAT/master/GPM2.0/scripts/install-gpm-web.sh"; do
   if curl -fsSL --connect-timeout 8 --max-time 30 "$url" -o "$TMP_SCRIPT" 2>/dev/null; then
     if head -n 1 "$TMP_SCRIPT" | grep -q "^#!"; then
       echo "  -> 获取成功: $url"
