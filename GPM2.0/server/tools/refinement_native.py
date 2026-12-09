@@ -35,6 +35,7 @@ try:
     from refinement_publication import verify_baseline, prepare_publication
     from refinement_path import BLOCK, PathError
     from refinement_degap import materialize_patches, stage_degap
+    from refinement_admission import filter_tandem_repeat_collapses
     from refinement_native_trace import retained, verify_trace, normalized_edits, CLOSED_GAP_POLICY, closed_gap_edits, filter_unanchored_lr_edits, TraceError
     from refinement_native_formats import (
         CandidateStore,
@@ -62,6 +63,7 @@ except ModuleNotFoundError:
     from .refinement_publication import verify_baseline, prepare_publication
     from .refinement_path import BLOCK, PathError
     from .refinement_degap import materialize_patches, stage_degap
+    from .refinement_admission import filter_tandem_repeat_collapses
     from .refinement_native_trace import retained, verify_trace, normalized_edits, CLOSED_GAP_POLICY, closed_gap_edits, filter_unanchored_lr_edits, TraceError
     from .refinement_native_formats import (
         CandidateStore,
@@ -919,6 +921,8 @@ def _stage(root, tool, groups, threads, run_id):
         edits, withheld = closed_gap_edits(edits, gaps, catalog, tool=tool)
         edits, unanchored = filter_unanchored_lr_edits(edits, tool=tool)
         rejected.extend(unanchored)
+        edits, collapsed = filter_tandem_repeat_collapses(edits, baseline, catalog, tool=tool)
+        rejected.extend(collapsed)
         edits = materialize_patches(edits, catalog, paths["04_accepted"], tool=tool)
     catalog.verify_unchanged()
     verify_directory_links(runtime)
