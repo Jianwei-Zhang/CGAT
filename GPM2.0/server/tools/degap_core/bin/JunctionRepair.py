@@ -53,7 +53,7 @@ def operations(cs):
             yield "D", len(text), 0, text, ""
 
 
-def paf_records(path, *, window=None):
+def paf_records(path, *, window=None, require_cs=True):
     win_lo, win_hi = window if window is not None else (None, None)
     with open(path) as stream:
         for line in stream:
@@ -69,18 +69,28 @@ def paf_records(path, *, window=None):
                 raise ValueError("Inconsistent junction PAF coordinates")
             if win_lo is not None and (te < win_lo or ts > win_hi):
                 continue
-            tags = {item.split(":", 2)[0]: item.split(":", 2)[2]
-                    for item in row[12:] if item.count(":") >= 2}
-            cs = tags.get("cs")
-            if not cs:
-                raise ValueError("Junction PAF lacks its required cs alignment")
-            ops = list(operations(cs))
-            if sum(x[1] for x in ops) != te-ts or sum(x[2] for x in ops) != qe-qs:
-                raise ValueError("Junction cs does not reconstruct PAF spans")
+            if require_cs:
+                tags = {item.split(":", 2)[0]: item.split(":", 2)[2]
+                        for item in row[12:] if item.count(":") >= 2}
+                cs = tags.get("cs")
+                if not cs:
+                    raise ValueError("Junction PAF lacks its required cs alignment")
+                ops = list(operations(cs))
+                if sum(x[1] for x in ops) != te-ts or sum(x[2] for x in ops) != qe-qs:
+                    raise ValueError("Junction cs does not reconstruct PAF spans")
+                primary = tags.get("tp", "P") == "P"
+            else:
+                primary = True
+                for item in row[12:]:
+                    if item.startswith("tp:"):
+                        parts = item.split(":", 2)
+                        if len(parts) == 3:
+                            primary = parts[2] == "P"
+                ops = None
             yield {"name": row[0], "qlen": qlen, "qs": qs, "qe": qe,
                    "strand": row[4], "target": row[5], "tlen": tlen, "ts": ts, "te": te,
                    "mapq": mapq, "identity": matches / block if block else 0,
-                   "primary": tags.get("tp", "P") == "P", "ops": ops}
+                   "primary": primary, "ops": ops}
 
 
 def _extract_fasta_subset(source, destination, keep_ids):
@@ -493,12 +503,14 @@ class BoundaryVerifier:
             if candidates.exists():
                 candidates.unlink()
 
-    def _align(self, root, name, reference, queries, preset, source_hash=None):
+    def _align(self, root, name, reference, queries, preset, source_hash=None, *, include_cs=True):
         if not self.tool:
             raise FileNotFoundError("minimap2 is required for checked junction boundaries")
         path, receipt = root/(name+".paf"), root/(name+".json")
-        command = [self.tool, "-x", preset, "-c", "--cs=long", "--secondary=no",
-                   "-t", str(getattr(self.base, "thread", 1)), str(reference), str(queries)]
+        command = [self.tool, "-x", preset, "-c"]
+        if include_cs:
+            command.append("--cs=long")
+        command.extend(["--secondary=no", "-t", str(getattr(self.base, "thread", 1)), str(reference), str(queries)])
         from FamilyTools import stat_fingerprint
         current_source = stat_fingerprint(queries)
         if source_hash and current_source != source_hash:
@@ -515,7 +527,7 @@ class BoundaryVerifier:
         if "[ERROR]" in (root/(name+".stderr.log")).read_text(errors="replace"):
             raise RuntimeError("minimap2 reported a junction alignment error")
         # Validate before publishing a completion receipt. Empty PAF is valid absence of evidence.
-        for _ in paf_records(pending):
+        for _ in paf_records(pending, require_cs=include_cs):
             pass
         pending.replace(path)
         atomic_json(receipt, {"identity": identity, "sha256": digest(path)})
@@ -635,13 +647,18 @@ class BoundaryVerifier:
                 seam_ref.write_text(">seam\n" + seam_draft[win_lo:win_hi] + "\n")
                 seam_hits = set()
                 for platform, path, checksum in self.sources:
+                    if len(seam_hits) >= 2:
+                        break
                     paf = self._align(root, "seam-" + platform, seam_ref, path,
-                                      "map-hifi" if platform == "hifi" else "map-ont", checksum)
-                    for r in paf_records(paf):
+                                      "map-hifi" if platform == "hifi" else "map-ont", checksum,
+                                      include_cs=False)
+                    for r in paf_records(paf, require_cs=False):
                         if (r["primary"] and r["mapq"] >= self.policy["min_mapq"]
                                 and r["identity"] >= 0.92
                                 and r["ts"] <= seam_rel - 500 and r["te"] >= seam_rel + 500):
                             seam_hits.add((platform, r["name"]))
+                            if len(seam_hits) >= 2:
+                                break
                 if len(seam_hits) < 2:
                     return None, "insufficient_spanning_reads_for_medium_overlap"
             summary.update(mode="overlap", gap_length=-trim, overlap_trim=trim)
