@@ -25,12 +25,18 @@ import sys
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import tempfile
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Mapping
+
+try:
+    from runtime_verification import strict_verify
+except ModuleNotFoundError:
+    from .runtime_verification import strict_verify
 
 
 try:
@@ -59,6 +65,166 @@ try:
     from run_orchestration import sha256_file
 except ModuleNotFoundError:
     from .run_orchestration import sha256_file
+
+
+def _stat_signature(path: Path) -> tuple[int, int, int, int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _scan_fasta_lengths(path: Path) -> tuple[list[str], dict[str, int]]:
+    """Stream FASTA record order and lengths without retaining sequence bases in RAM."""
+    if not path.is_file():
+        fail(f"FASTA is missing: {path}")
+    order: list[str] = []
+    lengths: dict[str, int] = {}
+    name: str | None = None
+    cur_len = 0
+    with path.open(encoding="utf-8") as handle:
+        for line_number, raw_line in enumerate(handle, start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith(">"):
+                if name is not None:
+                    order.append(name)
+                    lengths[name] = cur_len
+                name = line[1:].split()[0]
+                if not name or name in lengths:
+                    fail(f"empty or duplicate FASTA ID at {path}:{line_number}: {name!r}")
+                cur_len = 0
+            else:
+                if name is None:
+                    fail(f"sequence appears before FASTA header at {path}:{line_number}")
+                cur_len += len(line)
+    if name is not None:
+        order.append(name)
+        lengths[name] = cur_len
+    if not order:
+        fail(f"FASTA has no records: {path}")
+    return order, lengths
+
+
+def read_reference_lengths(
+    server_dir: Path,
+    reference: Mapping[str, str],
+    reference_fasta: Path,
+) -> tuple[list[str], dict[str, int]]:
+    """Read reference chromosome order and lengths in O(1) from a fresh .fai, else stream FASTA."""
+    if not reference_fasta.is_file():
+        fail(f"FASTA is missing: {reference_fasta}")
+    candidates: list[Path] = []
+    fai_rel = reference.get("fai_relpath")
+    if fai_rel:
+        candidates.append(workspace_join(server_dir, fai_rel))
+    sidecar = reference_fasta.with_name(reference_fasta.name + ".fai")
+    if sidecar not in candidates:
+        candidates.append(sidecar)
+    try:
+        ref_stat = reference_fasta.stat()
+    except OSError:
+        return _scan_fasta_lengths(reference_fasta)
+    for fai_path in candidates:
+        if not fai_path.is_file():
+            continue
+        try:
+            fai_stat = fai_path.stat()
+            if fai_stat.st_size <= 0 or fai_stat.st_mtime_ns < ref_stat.st_mtime_ns:
+                continue
+            order: list[str] = []
+            lengths: dict[str, int] = {}
+            valid = True
+            with fai_path.open(encoding="utf-8") as handle:
+                for raw_line in handle:
+                    line = raw_line.rstrip("\r\n")
+                    if not line:
+                        valid = False
+                        break
+                    parts = line.split("\t")
+                    if len(parts) < 5:
+                        valid = False
+                        break
+                    name = parts[0]
+                    length = int(parts[1])
+                    offset = int(parts[2])
+                    linebases = int(parts[3])
+                    linewidth = int(parts[4])
+                    if (
+                        not name
+                        or any(ch.isspace() for ch in name)
+                        or name in lengths
+                        or length <= 0
+                        or offset < 0
+                        or linebases <= 0
+                        or linewidth < linebases
+                    ):
+                        valid = False
+                        break
+                    order.append(name)
+                    lengths[name] = length
+            if valid and order:
+                return order, lengths
+        except (OSError, UnicodeError, ValueError):
+            continue
+    return _scan_fasta_lengths(reference_fasta)
+
+
+def _hash_unique_paths(
+    paths: Iterable[Path],
+    *,
+    max_workers: int = 1,
+    precomputed: Mapping[Path, str] | None = None,
+) -> dict[Path, str]:
+    """Hash unique resolved paths once, bounded-parallel when multiple files need hashing."""
+    digests: dict[Path, str] = {}
+    if precomputed:
+        for key, digest in precomputed.items():
+            digests[Path(key).resolve()] = digest
+    pending: list[tuple[Path, Path]] = []
+    seen: set[Path] = set(digests)
+    for path in paths:
+        resolved = path.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            pending.append((resolved, path))
+    if not pending:
+        return digests
+    workers = min(max(1, int(max_workers)), 8, len(pending))
+    if workers == 1:
+        for resolved, path in pending:
+            digests[resolved] = sha256_file(path)
+        return digests
+    pool = ThreadPoolExecutor(max_workers=workers)
+    futures = {}
+    try:
+        futures = {pool.submit(sha256_file, path): resolved for resolved, path in pending}
+        for future in as_completed(futures):
+            digests[futures[future]] = future.result()
+    except BaseException:
+        for future in futures:
+            future.cancel()
+        raise
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+    return digests
+
+
+def path_hashes(
+    paths: Iterable[Path],
+    root: Path,
+    *,
+    precomputed_hashes: Mapping[Path, str] | None = None,
+    max_workers: int = 1,
+) -> dict[str, str]:
+    ordered = sorted(paths, key=lambda value: value.as_posix())
+    digests = _hash_unique_paths(ordered, max_workers=max_workers, precomputed=precomputed_hashes)
+    return {
+        path.relative_to(root).as_posix(): digests[path.resolve()]
+        for path in ordered
+    }
 
 
 def parse_merqury_qv(path: Path) -> dict[str, float]:
@@ -925,10 +1091,8 @@ def _prepare(args: argparse.Namespace, workers) -> None:
     support_datasets = dataset_order[1:]
     sequences: dict[tuple[str, str], str] = {}
     source_rank: dict[tuple[str, str], tuple[str, str]] = {}
-    dataset_hashes: dict[str, str] = {}
     for dataset_index, dataset in enumerate(datasets):
         fasta_path = workspace_join(server_dir, dataset["fasta_relpath"])
-        dataset_hashes[dataset["dataset_name"]] = sha256_file(fasta_path)
         for contig_index, (contig_name, sequence) in enumerate(read_fasta(fasta_path)):
             key = (dataset["dataset_name"], contig_name)
             if key in sequences:
@@ -937,25 +1101,36 @@ def _prepare(args: argparse.Namespace, workers) -> None:
             source_rank[key] = key
 
     locator_keys: set[tuple[str, str]] = set()
-    locator_fasta_cache: dict[str, dict[str, str]] = {}
+    locator_relpaths: dict[str, list[tuple[str, str]]] = {}
     for row in source_locators:
         key = (row["dataset_name"], row["seq_name"])
         if key in locator_keys or key not in sequences:
             fail(f"duplicate or unknown source locator: {key[0]}:{key[1]}")
         locator_keys.add(key)
-        relpath = row["fasta_relpath"]
-        if relpath not in locator_fasta_cache:
-            locator_fasta_cache[relpath] = dict(read_fasta(workspace_join(server_dir, relpath)))
-        if locator_fasta_cache[relpath].get(key[1]) != sequences[key]:
-            fail(f"source locator sequence differs from dataset FASTA: {key[0]}:{key[1]}")
+        locator_relpaths.setdefault(row["fasta_relpath"], []).append(key)
     if locator_keys != set(sequences):
         missing = sorted(set(sequences) - locator_keys)
         fail(f"source locators do not cover every initial source: {missing}")
 
+    if strict_verify():
+        for relpath, keys_for_file in locator_relpaths.items():
+            records = dict(read_fasta(workspace_join(server_dir, relpath)))
+            for key in keys_for_file:
+                if records.get(key[1]) != sequences[key]:
+                    fail(f"source locator sequence differs from dataset FASTA: {key[0]}:{key[1]}")
+            del records
+    else:
+        for relpath in locator_relpaths:
+            loc_path = workspace_join(server_dir, relpath)
+            try:
+                st = loc_path.stat()
+            except OSError:
+                fail(f"FASTA is missing: {loc_path}")
+            if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+                fail(f"source locator FASTA is missing or empty: {loc_path}")
+
     reference_fasta = workspace_join(server_dir, reference["fasta_relpath"])
-    reference_records = read_fasta(reference_fasta)
-    chromosome_order = [name for name, _sequence in reference_records]
-    reference_lengths = {name: len(seq) for name, seq in reference_records}
+    chromosome_order, reference_lengths = read_reference_lengths(server_dir, reference, reference_fasta)
     reads = [path.resolve() for path in args.reads]
     for path in reads:
         if not path.is_file() or not os.access(path, os.R_OK):
@@ -1002,7 +1177,7 @@ def _prepare(args: argparse.Namespace, workers) -> None:
         metadata_dir / "source_seq_locator.tsv",
         reference_fasta,
         *[workspace_join(server_dir, row["fasta_relpath"]) for row in datasets],
-        *[workspace_join(server_dir, relpath) for relpath in locator_fasta_cache],
+        *[workspace_join(server_dir, relpath) for relpath in locator_relpaths],
         *paf_paths.values(),
         *[p.parent/"command.sh" for p in paf_paths.values() if (p.parent/"command.sh").is_file()],
         # Locality-pinned recipes also bind the production wrapper receipt.
@@ -1016,18 +1191,15 @@ def _prepare(args: argparse.Namespace, workers) -> None:
         input_files.append(server_dir / 'assembly_report.txt')
     if (workspace_join(server_dir, "tel", "rules.tsv")).is_file():
         input_files.append(workspace_join(server_dir, "tel", "rules.tsv"))
-    # Only paths/IDs are consumed below; release duplicate FASTA bases before fork.
-    del locator_fasta_cache, reference_records
+    del locator_relpaths
     input_identity = []
     input_stamps = {}
-    input_sha256: dict[Path, str] = {}
+    hash_workers = min(max(1, execution_threads(args.threads)), 8)
+    input_sha256 = _hash_unique_paths(input_files, max_workers=hash_workers)
     for path in input_files:
         resolved_path = path.resolve()
         label = path.relative_to(server_dir).as_posix() if path.is_relative_to(server_dir) else str(path)
-        digest = input_sha256.get(resolved_path)
-        if digest is None:
-            digest = sha256_file(path)
-            input_sha256[resolved_path] = digest
+        digest = input_sha256[resolved_path]
         input_identity.append({"path": label, "sha256": digest})
         st = path.stat()
         input_stamps[label] = [st.st_size, st.st_mtime_ns]
@@ -1035,6 +1207,7 @@ def _prepare(args: argparse.Namespace, workers) -> None:
         row["dataset_name"]: input_sha256[workspace_join(server_dir, row["fasta_relpath"]).resolve()]
         for row in datasets
     }
+    dataset_hashes = dict(dataset_fasta_hashes)
     dataset_paf_hashes = {ds: input_sha256[p.resolve()] for ds, p in paf_paths.items()}
     certificate = None
     if cert_path is not None:
@@ -1188,8 +1361,20 @@ def _prepare(args: argparse.Namespace, workers) -> None:
         progress("writing Q0 and freezing ordinary and telomere donors")
         q_records = list(construction.records.items())
         q0_path = stage_grt / "q" / "q0.fa"
-        write_fasta(q0_path, q_records)
-        q_rows, evidence_rows = stage_selection(server_dir, stage_root, construction, datasets, assignments)
+        q0_hash = write_fasta_and_sha256(q0_path, q_records)
+        q0_sig = _stat_signature(q0_path)
+        stage_precomputed: dict[Path, tuple[tuple[int, int, int, int, int] | None, str]] = {
+            path: (_stat_signature(path), digest) for path, digest in input_sha256.items()
+        }
+        stage_precomputed[q0_path.resolve()] = (q0_sig, q0_hash)
+        q_rows, evidence_rows = stage_selection(
+            server_dir,
+            stage_root,
+            construction,
+            datasets,
+            assignments,
+            precomputed_hashes=stage_precomputed,
+        )
         occupied = source_occupancy(construction)
         available = unoccupied(informative, occupied, cuts)
         q_used_keys = {(source.dataset, source.contig) for source, intervals in occupied.items() if intervals}
@@ -1303,7 +1488,7 @@ def _prepare(args: argparse.Namespace, workers) -> None:
             manifest_relpath = f"grt/donors/{donor_set_id}.manifest.tsv"
             fasta_path = workspace_join(stage_root, fasta_relpath)
             manifest_path = workspace_join(stage_root, manifest_relpath)
-            write_fasta(fasta_path, fasta_records)
+            fasta_sha256 = write_fasta_and_sha256(fasta_path, fasta_records)
             write_tsv(manifest_path, DONOR_MEMBER_FIELDS, member_rows)
             return (
                 {
@@ -1311,21 +1496,37 @@ def _prepare(args: argparse.Namespace, workers) -> None:
                     "donor_kind": kind,
                     "manifest_relpath": manifest_relpath,
                     "fasta_relpath": fasta_relpath,
-                    "fasta_sha256": sha256_file(fasta_path),
+                    "fasta_sha256": fasta_sha256,
                     "member_count": len(member_rows),
                 },
                 member_rows,
             )
 
-        ordinary_set, ordinary_members = build_donor_set("ordinary", ordinary_keys)
-        telomere_set, telomere_members = build_donor_set("telomere", telomere_keys)
+        (stage_root / "grt" / "donors").mkdir(parents=True, exist_ok=True)
+        if execution_threads(args.threads) >= 2:
+            with ThreadPoolExecutor(max_workers=2) as donor_pool:
+                ordinary_future = donor_pool.submit(build_donor_set, "ordinary", ordinary_keys)
+                telomere_future = donor_pool.submit(build_donor_set, "telomere", telomere_keys)
+                ordinary_set, ordinary_members = ordinary_future.result()
+                telomere_set, telomere_members = telomere_future.result()
+        else:
+            ordinary_set, ordinary_members = build_donor_set("ordinary", ordinary_keys)
+            telomere_set, telomere_members = build_donor_set("telomere", telomere_keys)
         donor_sets = [ordinary_set, telomere_set]
         donor_members = ordinary_members + telomere_members
         ordinary_fragments = donor_fragment_rows(
             str(ordinary_set["donor_set_id"]), ordinary_members, sequences
         )
 
-        q0_hash = sha256_file(q0_path)
+        q0_selection_path = stage_metadata / "grt_q0_selection.json"
+        q0_selection_hash = sha256_file(q0_selection_path)
+        stage_precomputed[q0_selection_path.resolve()] = (_stat_signature(q0_selection_path), q0_selection_hash)
+        for donor_set in donor_sets:
+            donor_fasta_path = workspace_join(stage_root, str(donor_set["fasta_relpath"]))
+            stage_precomputed[donor_fasta_path.resolve()] = (
+                _stat_signature(donor_fasta_path),
+                str(donor_set["fasta_sha256"]),
+            )
         recipe_id = stable_id(
             "recipe",
             {
@@ -1336,7 +1537,7 @@ def _prepare(args: argparse.Namespace, workers) -> None:
                 "donor_set_id": ordinary_set["donor_set_id"],
                 "tel_donor_set_id": telomere_set["donor_set_id"],
                 "q0_sha256": q0_hash,
-                "q0_selection_sha256": sha256_file(stage_metadata / "grt_q0_selection.json"),
+                "q0_selection_sha256": q0_selection_hash,
             },
         )
 
@@ -1446,9 +1647,28 @@ def _prepare(args: argparse.Namespace, workers) -> None:
             ["tool", "version", "executable"],
             tool_rows,
         )
-        freeze_manifest(stage_root, construction, sequences, datasets, donor_sets, donor_members, available, evidence_rows, digests, informative)
+        frozen_payload = freeze_manifest(
+            stage_root,
+            construction,
+            sequences,
+            datasets,
+            donor_sets,
+            donor_members,
+            available,
+            evidence_rows,
+            digests,
+            informative,
+            precomputed_hashes=stage_precomputed,
+        )
         try:
-            validate_prepared_q0(stage_root, source_root=server_dir, expected=construction, workers=workers, log=progress)
+            validate_prepared_q0(
+                stage_root,
+                source_root=server_dir,
+                expected=construction,
+                workers=workers,
+                log=progress,
+                source_lengths={k: len(v) for k, v in sequences.items()},
+            )
         except Q0EvidenceError as exc:
             fail(f"q0/donor freeze validation failed: {exc}")
         if publication_identity() != fingerprint_payload["q0_publication_identity"]:
@@ -1467,7 +1687,18 @@ def _prepare(args: argparse.Namespace, workers) -> None:
         )
 
         owned = sorted(stage_grt.rglob("*"))
-        output_hashes = path_hashes([*metadata_outputs, *(p for p in owned if p.is_file())], stage_root)
+        output_precomputed: dict[Path, str] = {
+            q0_path.resolve(): q0_hash,
+            q0_selection_path.resolve(): q0_selection_hash,
+        }
+        for rel, digest in frozen_payload.get("artifacts", {}).items():
+            output_precomputed[workspace_join(stage_root, rel).resolve()] = str(digest)
+        output_hashes = path_hashes(
+            [*metadata_outputs, *(p for p in owned if p.is_file())],
+            stage_root,
+            precomputed_hashes=output_precomputed,
+            max_workers=hash_workers,
+        )
         required_directories = [p.relative_to(stage_root).as_posix() for p in owned if p.is_dir()]
         checkpoint = {
             "workflow": WORKFLOW,

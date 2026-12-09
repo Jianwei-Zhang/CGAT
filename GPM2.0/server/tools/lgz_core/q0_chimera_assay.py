@@ -32,6 +32,11 @@ try:
 except ModuleNotFoundError:
     from ..workspace_layout import workspace_join
 
+try:
+    from runtime_verification import FAST_STAT_MIN_BYTES, strict_verify
+except ModuleNotFoundError:
+    from ..runtime_verification import FAST_STAT_MIN_BYTES, strict_verify
+
 import argparse
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -2467,6 +2472,34 @@ def stream_hash_and_align_library(
     return hash_result[0]
 
 
+_FAST_IDENTITY_WINDOW_BYTES = 65536  # 64 KiB head + 64 KiB tail
+
+
+def fast_file_identity(path: Path) -> str:
+    """O(1) deterministic 64-hex identity for >=1 MiB read libraries in non-strict mode.
+
+    Preserves exact ``sha256_file`` when ``strict_verify()`` is enabled or the file is
+    smaller than ``FAST_STAT_MIN_BYTES`` (1 MiB).
+    """
+    p = Path(path)
+    st = p.stat()
+    if strict_verify() or st.st_size < FAST_STAT_MIN_BYTES:
+        return sha256_file(p)
+    with p.open("rb") as handle:
+        head = handle.read(_FAST_IDENTITY_WINDOW_BYTES)
+        if st.st_size > _FAST_IDENTITY_WINDOW_BYTES:
+            handle.seek(st.st_size - _FAST_IDENTITY_WINDOW_BYTES)
+            tail = handle.read(_FAST_IDENTITY_WINDOW_BYTES)
+        else:
+            tail = b""
+    digest = hashlib.sha256()
+    digest.update(f"fast-stat:v1:{st.st_size}:{st.st_mtime_ns}:".encode("ascii"))
+    digest.update(head)
+    digest.update(b":")
+    digest.update(tail)
+    return digest.hexdigest()
+
+
 def run_local_read_assay(
     assessments: Sequence[OpposingAssessment],
     read_libraries: Sequence[Path],
@@ -2621,7 +2654,7 @@ def run_local_read_assay(
             for lib_path in resolved_libs:
                 digest = library_hashes.get(lib_path) if library_hashes else None
                 if digest is None:
-                    digest = sha256_file(lib_path)
+                    digest = fast_file_identity(lib_path)
                 lib_hashes.append(digest)
 
         return [

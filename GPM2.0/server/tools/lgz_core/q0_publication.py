@@ -17,6 +17,7 @@ from dataclasses import asdict
 import hashlib
 import json
 from pathlib import Path
+from typing import Mapping
 
 try:
     from runtime_verification import (
@@ -179,19 +180,48 @@ def q0_rows(decisions, assignments):
     return canonical_rows(result, Q_SEGMENT_FIELDS)
 
 
-def stage_selection(server_dir, stage_root, construction, datasets, assignments):
+def _path_stat_sig(path: Path) -> tuple[int, int, int, int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _resolve_sha256(path: Path, precomputed_hashes: Mapping[Path, object] | None = None) -> str:
+    if precomputed_hashes:
+        resolved = path.resolve()
+        entry = precomputed_hashes.get(resolved)
+        if entry is None:
+            entry = precomputed_hashes.get(path)
+        if isinstance(entry, str):
+            return entry
+        if isinstance(entry, tuple) and len(entry) == 2:
+            expected_sig, digest = entry
+            if isinstance(digest, str) and expected_sig is not None and _path_stat_sig(resolved) == expected_sig:
+                return digest
+    return sha256_file(path)
+
+
+def stage_selection(server_dir, stage_root, construction, datasets, assignments, *, precomputed_hashes=None):
     artifacts = {record.get("artifact") or record.get("catalog")
                  for record in construction.decisions["evidence"].values()}
     artifacts.discard(None)
     envelope = {"schema": SELECTION_SCHEMA, "construction": construction.decisions,
-                "artifact_hashes": {name: sha256_file(artifact_path(server_dir, name)) for name in sorted(artifacts)}}
+                "artifact_hashes": {
+                    name: _resolve_sha256(artifact_path(server_dir, name), precomputed_hashes)
+                    for name in sorted(artifacts)
+                }}
     selection_path = workspace_join(stage_root, SELECTION)
     write_json(selection_path, envelope)
     selection_hash = sha256_file(selection_path)
     rows = q0_rows(construction.decisions, assignments)
     dataset_paths = {row["dataset_name"]: row["fasta_relpath"] for row in datasets}
-    source_hashes = {name: sha256_file(artifact_path(server_dir, relative)) for name, relative in dataset_paths.items()}
-    q0_hash = sha256_file(workspace_join(stage_root, "grt/q/q0.fa"))
+    source_hashes = {
+        name: _resolve_sha256(artifact_path(server_dir, relative), precomputed_hashes)
+        for name, relative in dataset_paths.items()
+    }
+    q0_hash = _resolve_sha256(workspace_join(stage_root, "grt/q/q0.fa"), precomputed_hashes)
     evidence = []
     for row in rows:
         if row["segment_kind"] != "source":
@@ -216,7 +246,20 @@ def stage_selection(server_dir, stage_root, construction, datasets, assignments)
     return rows, evidence
 
 
-def freeze_manifest(stage_root, construction, sequences, datasets, donor_sets, members, available, evidence_rows, digests, informative):
+def freeze_manifest(
+    stage_root,
+    construction,
+    sequences,
+    datasets,
+    donor_sets,
+    members,
+    available,
+    evidence_rows,
+    digests,
+    informative,
+    *,
+    precomputed_hashes=None,
+):
     occupied = source_occupancy(construction)
     cuts = cut_map(construction.decisions)
     source_rows = [{"forbidden_edges": [list(pair) for pair in cuts.get(key, ())],"source": asdict(SourceKey(*key)), "length": len(sequence),
@@ -240,12 +283,15 @@ def freeze_manifest(stage_root, construction, sequences, datasets, donor_sets, m
     immutable_paths.extend(row[field] for row in donor_sets for field in ("fasta_relpath", "manifest_relpath"))
     payload = {"schema": FREEZE_SCHEMA, "package_schema_version": PACKAGE_SCHEMA_VERSION,
                "scope": "q0_donor_freeze", "publication_identity": publication_identity(),
-               "selection": SELECTION, "selection_sha256": sha256_file(workspace_join(stage_root, SELECTION)),
+               "selection": SELECTION, "selection_sha256": _resolve_sha256(workspace_join(stage_root, SELECTION), precomputed_hashes),
                "q0_rows_sha256": row_hash(read_tsv(workspace_join(stage_root, "metadata/grt_q_segments.tsv"), Q_SEGMENT_FIELDS), Q_SEGMENT_FIELDS),
                "q0_evidence_sha256": row_hash(evidence_rows, EVIDENCE_FIELDS),
                "sources": source_rows, "members": member_rows,
                "source_fastas": {row["dataset_name"]: row["fasta_relpath"] for row in datasets},
-               "artifacts": {name: sha256_file(workspace_join(stage_root, name)) for name in sorted(set(immutable_paths))}}
+               "artifacts": {
+                   name: _resolve_sha256(workspace_join(stage_root, name), precomputed_hashes)
+                   for name in sorted(set(immutable_paths))
+               }}
     if construction.decisions.get("primary_fallback"):
         payload["primary_fallback_dataset"] = construction.decisions["primary_fallback"]["dataset"]
     write_json(workspace_join(stage_root, FREEZE), payload)
@@ -358,6 +404,7 @@ def validate_prepared_q0(
     workers=None,
     log=lambda _: None,
     verify_mode: str = "fast",
+    source_lengths: Mapping[tuple[str, str], int] | None = None,
 ):
     """Check a serialized freeze and reconstruct q0. This is not q4 delivery validation."""
     if verify_mode not in {"fast", "strict"}:
@@ -365,7 +412,13 @@ def validate_prepared_q0(
     if verify_mode == "strict" and not strict_verify():
         with strict_audit():
             return validate_prepared_q0(
-                root, source_root=source_root, expected=expected, workers=workers, log=log, verify_mode="strict"
+                root,
+                source_root=source_root,
+                expected=expected,
+                workers=workers,
+                log=log,
+                verify_mode="strict",
+                source_lengths=source_lengths,
             )
     effective_strict = (verify_mode == "strict") or strict_verify()
     root = root.resolve()
@@ -452,8 +505,16 @@ def validate_prepared_q0(
             resolve(relative), digest, strict=(not fast_staged), check_header=True, hasher=sha256_file
         ):
             raise Q0EvidenceError(f"q0 raw alignment evidence changed: {relative}")
-    sources = open_sources((dataset, resolve(relative), None) for dataset, relative in frozen["source_fastas"].items())
-    if len(frozen["sources"]) != len(sources) or {(r["source"]["dataset"], r["source"]["contig"]) for r in frozen["sources"]} != set(sources):
+    if fast_staged and source_lengths is not None:
+        for relative in frozen["source_fastas"].values():
+            if not resolve(relative).is_file():
+                raise Q0EvidenceError(f"q0 source FASTA is missing: {relative}")
+        lengths_by_key = dict(source_lengths)
+        sources = None
+    else:
+        sources = open_sources((dataset, resolve(relative), None) for dataset, relative in frozen["source_fastas"].items())
+        lengths_by_key = {k: len(v) for k, v in sources.items()}
+    if len(frozen["sources"]) != len(lengths_by_key) or {(r["source"]["dataset"], r["source"]["contig"]) for r in frozen["sources"]} != set(lengths_by_key):
         raise Q0EvidenceError("q0 freeze sources do not cover original FASTAs")
     fallback = decisions.get("primary_fallback")
     if fallback is not None or "primary_fallback_dataset" in frozen:
@@ -464,7 +525,7 @@ def validate_prepared_q0(
         for item in fallback["records"]:
             source = SourceKey(**item["source"])
             if (source.dataset != primary or item["record"] != stable_id("q0-primary", [primary, source.contig])
-                    or item["length"] != len(sources[(primary,source.contig)])):
+                    or item["length"] != lengths_by_key[(primary, source.contig)]):
                 raise Q0EvidenceError("primary scaffold is not the complete original source record")
     actual_occupied = defaultdict(list)
     by_source, informative = {}, {}
@@ -472,13 +533,13 @@ def validate_prepared_q0(
         for row in frozen["sources"]:
             source = SourceKey(**row["source"])
             key = (source.dataset, source.contig)
-            if row["length"] != len(sources[key]):
+            if row["length"] != lengths_by_key[key]:
                 raise Q0EvidenceError("q0 frozen source changed")
             informative[key] = tuple(Interval(**i) for i in row["informative_intervals"])
             by_source[source] = row
         cuts = cut_map(decisions) if current else {}
         if current:
-            validate_arm_index(decisions, cuts, {k: len(v) for k, v in sources.items()}, resolve)
+            validate_arm_index(decisions, cuts, lengths_by_key, resolve)
             for key, row in by_source.items():
                 require(row["forbidden_edges"] == [list(z) for z in cuts.get((key.dataset, key.contig), ())], "freeze fences changed")
         assignments = read_tsv(resolve("metadata/chr_assignments.tsv"), CHR_ASSIGNMENT_FIELDS)
@@ -496,7 +557,7 @@ def validate_prepared_q0(
                 continue
             source = SourceKey(row["dataset_name"], row["contig_name"])
             interval = Interval(int(row["source_start"]) - 1, int(row["source_end"]))
-            if interval.end > len(sources[(source.dataset, source.contig)]) or interval.length != length:
+            if interval.end > lengths_by_key[(source.dataset, source.contig)] or interval.length != length:
                 raise Q0EvidenceError("q0 source mapping exceeds original FASTA")
             if any(interval.intersection(other) for other in actual_occupied[source]):
                 raise Q0EvidenceError("q0 repeats an occupied source interval")
@@ -508,7 +569,7 @@ def validate_prepared_q0(
                 if join["kind"] == "input_assembly_gap":
                     source, interval = SourceKey(**join["gap_source"]), Interval(**join["gap_interval"])
                     if (
-                        interval.end > len(sources[(source.dataset, source.contig)])
+                        interval.end > lengths_by_key[(source.dataset, source.contig)]
                         or interval.length != join["n_bp"]
                         or any(interval.intersection(i) for i in actual_occupied[source])
                     ):
@@ -555,7 +616,7 @@ def validate_prepared_q0(
             seen.add(key)
             if (
                 member["source_start"] != "1"
-                or member["source_end"] != str(len(sources[(source.dataset, source.contig)]))
+                or member["source_end"] != str(lengths_by_key[(source.dataset, source.contig)])
                 or member["orientation"] != "+"
                 or member["sequence_sha256"] != by_source[source]["sequence_sha256"]
             ):
