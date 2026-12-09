@@ -65,6 +65,7 @@ from pathlib import Path
 try:
     from lgz_core.repair_mummer import (
         _mm2_screen_min_bp,
+        effective_mm2_screen_min_bp,
         minimap2_screen_parameters,
         mummer_partition_workers,
         paf_to_mummer_coords,
@@ -83,6 +84,7 @@ try:
 except ModuleNotFoundError:  # Imported as server.tools.grt_step3.
     from .lgz_core.repair_mummer import (
         _mm2_screen_min_bp,
+        effective_mm2_screen_min_bp,
         minimap2_screen_parameters,
         mummer_partition_workers,
         paf_to_mummer_coords,
@@ -1883,7 +1885,7 @@ def run_step3(
             {
                 "screen_aligner_v2": {
                     "aligner": "minimap2",
-                    "min_bp": _mm2_screen_min_bp(),
+                    "min_bp": effective_mm2_screen_min_bp(),
                 }
             }
             if screen_aligner == "minimap2"

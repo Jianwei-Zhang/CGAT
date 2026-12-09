@@ -414,7 +414,7 @@ class MummerJobMemoryTests(unittest.TestCase):
             try:
                 for _ in range(100):
                     gate._refresh_live(force=True)
-                    if gate.live_pool_rss >= 60 << 20 and (root/'pid').exists():
+                    if gate.live_pool_rss >= 60 << 20 and (root/'pid').exists() and (root/'pid').read_text().strip():
                         break
                     time.sleep(0.02)
                 self.assertFalse(f.done())
@@ -1799,6 +1799,200 @@ for tname, tlen in t_recs:
                     "query_sha256": ident["query_sha256"],
                 }
                 validate_mummer_projection(self.server, ev_row, proj, {}, validate_art)
+
+
+class RealMinimap2Step12ScreenEquivalenceTests(unittest.TestCase):
+    """Real minimap2 vs nucmer micro-fixture equivalence across Step1 and Step2 gap-screen."""
+
+    @classmethod
+    def setUpClass(cls):
+        selected = os.environ.get("GPM_TEST_MUMMER_BIN")
+        cls.nucmer_bins = {
+            name: str(Path(selected) / name) if selected else shutil.which(name)
+            for name in ("nucmer", "delta-filter", "show-coords")
+        }
+        cls.minimap2_bin = shutil.which("minimap2")
+        if not cls.minimap2_bin or not all(v and Path(v).is_file() for v in cls.nucmer_bins.values()):
+            raise unittest.SkipTest("real minimap2 / MUMmer4 tools are not installed")
+
+    def test_step1_and_step2_default_and_auto_select_minimap2_and_match_nucmer_on_real_micro_fixture(self):
+        from server.tests.test_q0_admission import dna
+        from server.tools.lgz_core import step1_engine
+        from server.tools.lgz_core.common import reverse_complement
+        from server.tools.lgz_core.contract.validator import validate_mummer_projection
+
+        prefix = dna(20_000, 9101)
+        left_anchor = dna(18_000, 9102)
+        right_anchor = dna(18_000, 9103)
+        suffix = dna(34_000, 9104)
+        query_seq = prefix + left_anchor + ("N" * 100) + right_anchor + suffix
+
+        donor_fwd_seq = dna(4_000, 9105) + left_anchor + dna(3_000, 9106) + right_anchor + dna(4_000, 9107)
+        donor_rev_seq = reverse_complement(
+            dna(4_000, 9108) + left_anchor + dna(3_000, 9109) + right_anchor + dna(4_000, 9110)
+        )
+        donor_empty_seq = dna(25_000, 9111)
+        donor_records = {
+            "donor_fwd": donor_fwd_seq,
+            "donor_rev": donor_rev_seq,
+            "donor_empty": donor_empty_seq,
+        }
+
+        tools = {name: engine.executable_identity(path) for name, path in self.nucmer_bins.items()}
+        minimap_tool = engine.executable_identity(self.minimap2_bin)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            server = Path(tmp) / "server"
+            (server / "metadata").mkdir(parents=True)
+            donor_fa = server / "metadata/d0.fa"
+            engine.write_fasta(donor_fa, list(donor_records.items()))
+            donor_set = {
+                "donor_set_id": "d0-real-mm2-test",
+                "fasta_relpath": "metadata/d0.fa",
+                "fasta_sha256": engine.sha256_file(donor_fa),
+            }
+            member_rows = [
+                {
+                    "donor_set_id": donor_set["donor_set_id"],
+                    "member_id": f"m-{name}",
+                    "dataset_name": "support",
+                    "contig_name": name,
+                    "source_start": "1",
+                    "source_end": str(len(seq)),
+                    "orientation": "+",
+                    "fasta_record_name": name,
+                    "sequence_sha256": engine.sha256_ascii(seq),
+                }
+                for name, seq in donor_records.items()
+            ]
+            members_by_record = {row["fasta_record_name"]: row for row in member_rows}
+            sample = engine.job_headroom.Sample(16 << 30, "fixture", 16 << 30, 16 << 30, "fixture", 16 << 30)
+
+            with (
+                patch.object(engine, "PATCH_MAX_ANCHOR_DISTANCE", 15_000),
+                patch.object(engine, "STEP1_SCREEN_GUARD_BP", 5_000),
+                patch.object(engine, "CORRECTION_SEARCH_RANGE", 10_000),
+                patch.object(engine, "mummer_memory_sample", return_value=sample),
+                patch.dict(os.environ, {"GPM_MUMMER_GATE_MODE": "legacy"}, clear=False),
+            ):
+                for stage in ("step1", "step2"):
+                    with self.subTest(stage=stage):
+                        def run_collect(label: str, env_updates: dict[str, str | None]):
+                            dest = server / f"{stage}-{label}"
+                            dest.mkdir()
+                            with patch.dict(os.environ, {}, clear=False):
+                                for k, v in env_updates.items():
+                                    if v is None:
+                                        os.environ.pop(k, None)
+                                    else:
+                                        os.environ[k] = v
+                                rows, ids, tasks = engine.collect_mummer(
+                                    server, dest, f"{stage}-{label}", stage, f"qsrc-{stage}",
+                                    ["Chr01"], {"Chr01": query_seq}, [], donor_set, member_rows,
+                                    tools, 1, target_kind="correction", mummer_scope="gap-screen",
+                                    execution_profile="optimized", minimap_tool=minimap_tool,
+                                )
+                            return dest, rows, ids, tasks
+
+                        # 1) Default (unset env) selects minimap2 -x asm5.
+                        dest_def, rows_def, ids_def, tasks_def = run_collect(
+                            "default", {"GPM_LGZ_SCREEN_ALIGNER": None, "GPM_LGZ_MM2_SCREEN_MIN_BP": None}
+                        )
+                        self.assertEqual(tasks_def[0]["effective_scope"], "gap-screen")
+                        wrapper_def = next((dest_def / "mummer/by_chr").iterdir())
+                        cp_def = json.loads((wrapper_def / "cache.json").read_text(encoding="utf-8"))
+                        self.assertEqual(cp_def["fingerprint_payload"]["screen_aligner_v2"]["aligner"], "minimap2")
+                        self.assertEqual(cp_def["fingerprint_payload"]["screen_aligner_v2"]["min_bp"], 0)
+                        nucmer_cmd_def = (wrapper_def / "nucmer.command.txt").read_text(encoding="utf-8")
+                        self.assertIn("skipped: screen_aligner=minimap2_v2", nucmer_cmd_def)
+                        self.assertIn("-x asm5", nucmer_cmd_def)
+                        self.assertIn("skipped: screen_aligner=minimap2_v2", (wrapper_def / "delta_filter.command.txt").read_text(encoding="utf-8"))
+                        self.assertIn("skipped: screen_aligner=minimap2_v2", (wrapper_def / "show_coords.command.txt").read_text(encoding="utf-8"))
+
+                        # Validate contract projection binding on real minimap2 screen output.
+                        def validate_art(relpath, expected_sha, _label):
+                            p = server / relpath
+                            self.assertEqual(engine.sha256_file(p), expected_sha)
+                            return p
+                        for row in rows_def:
+                            ident, proj = engine.mummer_evidence(ids_def["Chr01"], {"left_line": row["line_number"]})
+                            ev_row = {
+                                "evidence_id": f"ev-{stage}-{row['ref_record']}-{row['line_number']}",
+                                "stage": stage,
+                                "target_chr": "Chr01",
+                                "q_source_sha256": f"qsrc-{stage}",
+                                "raw_artifact_relpath": ident["coords_relpath"],
+                                "raw_artifact_sha256": ident["coords_sha256"],
+                                "query_artifact_relpath": ident["query_relpath"],
+                                "query_sha256": ident["query_sha256"],
+                            }
+                            validate_mummer_projection(server, ev_row, proj, {}, validate_art)
+
+                        # 2) Explicit GPM_LGZ_SCREEN_ALIGNER=auto hits the exact same minimap2 cache key.
+                        _dest_auto, rows_auto, _ids_auto, tasks_auto = run_collect(
+                            "auto", {"GPM_LGZ_SCREEN_ALIGNER": "auto", "GPM_LGZ_MM2_SCREEN_MIN_BP": None}
+                        )
+                        self.assertEqual(tasks_auto[0]["cache_key"], tasks_def[0]["cache_key"])
+                        self.assertEqual(rows_auto, rows_def)
+
+                        # 3) Forced GPM_LGZ_SCREEN_ALIGNER=minimap2 with high min_bp normalizes min_bp=0 and hits cache.
+                        _dest_forced, rows_forced, _ids_forced, tasks_forced = run_collect(
+                            "forced-mm2",
+                            {"GPM_LGZ_SCREEN_ALIGNER": "minimap2", "GPM_LGZ_MM2_SCREEN_MIN_BP": "999999999"},
+                        )
+                        self.assertEqual(tasks_forced[0]["cache_key"], tasks_def[0]["cache_key"])
+                        self.assertEqual(rows_forced, rows_def)
+
+                        # 4) Explicit GPM_LGZ_SCREEN_ALIGNER=nucmer cleanly runs real nucmer with distinct provenance.
+                        dest_nuc, rows_nuc, _ids_nuc, tasks_nuc = run_collect(
+                            "nucmer", {"GPM_LGZ_SCREEN_ALIGNER": "nucmer", "GPM_LGZ_MM2_SCREEN_MIN_BP": None}
+                        )
+                        self.assertEqual(tasks_nuc[0]["effective_scope"], "gap-screen")
+                        self.assertNotEqual(tasks_nuc[0]["cache_key"], tasks_def[0]["cache_key"])
+                        wrapper_nuc = next((dest_nuc / "mummer/by_chr").iterdir())
+                        cp_nuc = json.loads((wrapper_nuc / "cache.json").read_text(encoding="utf-8"))
+                        self.assertNotIn("screen_aligner_v2", cp_nuc["fingerprint_payload"])
+                        nucmer_cmd_nuc = (wrapper_nuc / "nucmer.command.txt").read_text(encoding="utf-8")
+                        self.assertNotIn("skipped: screen_aligner=minimap2_v2", nucmer_cmd_nuc)
+                        self.assertIn("--maxmatch", nucmer_cmd_nuc)
+
+                        # 5) Exact coordinate/orientation/record equivalence between real minimap2 and real nucmer.
+                        def coords_signature(rows):
+                            return sorted(
+                                (
+                                    row["ref_record"],
+                                    row["orientation"],
+                                    int(row["ref_min"]),
+                                    int(row["ref_max"]),
+                                    int(row["query_min"]),
+                                    int(row["query_max"]),
+                                )
+                                for row in rows
+                            )
+
+                        sig_mm2 = coords_signature(rows_def)
+                        sig_nuc = coords_signature(rows_nuc)
+                        self.assertEqual(len(sig_mm2), 4)
+                        self.assertEqual(sig_mm2, sig_nuc)
+                        self.assertEqual({row["ref_record"] for row in rows_def}, {"donor_fwd", "donor_rev"})
+                        self.assertTrue(all(float(row["identity"]) >= 0.999 for row in rows_def))
+
+                        if stage == "step1":
+                            gaps = engine.gap_objects("Chr01", "q0", query_seq)
+                            cands_mm2, _ = step1_engine.build_step1_candidates(
+                                gaps, rows_def, members_by_record, donor_records
+                            )
+                            cands_nuc, _ = step1_engine.build_step1_candidates(
+                                gaps, rows_nuc, members_by_record, donor_records
+                            )
+                            def cand_sig(cands):
+                                return sorted(
+                                    (c["source_contig"], c["orientation"], c["patch_start"], c["patch_end"], c["outcome"])
+                                    for c in cands
+                                )
+                            self.assertEqual(cand_sig(cands_mm2), cand_sig(cands_nuc))
+                            self.assertEqual(len(cands_mm2), 2)
+                            self.assertTrue(all(c["outcome"] == "candidate" for c in cands_mm2))
 
 
 if __name__ == "__main__":

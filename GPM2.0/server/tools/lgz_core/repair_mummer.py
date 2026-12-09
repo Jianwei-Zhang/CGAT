@@ -58,6 +58,11 @@ def _mm2_screen_min_bp() -> int:
     return value
 
 
+def effective_mm2_screen_min_bp() -> int:
+    """Effective min_bp recorded in screen_aligner_v2 fingerprints (0 when forced to minimap2)."""
+    return 0 if os.environ.get("GPM_LGZ_SCREEN_ALIGNER", "") == "minimap2" else _mm2_screen_min_bp()
+
+
 def screen_aligner_for_partition(partition_bp: int, minimap_tool: dict[str, str] | None) -> str:
     mode = os.environ.get("GPM_LGZ_SCREEN_ALIGNER", "")
     if mode not in ("", "auto", "minimap2", "nucmer"):
@@ -1972,11 +1977,7 @@ def cached_mummer_chromosome(
         screen_aligner_for_partition(sum(len(seq) for _name, seq in part), minimap_tool) == "minimap2"
         for part in active
     )
-    mm2_screen_min_bp = (
-        (0 if os.environ.get("GPM_LGZ_SCREEN_ALIGNER", "") == "minimap2" else _mm2_screen_min_bp())
-        if mm2_screen_active
-        else None
-    )
+    mm2_screen_min_bp = effective_mm2_screen_min_bp() if mm2_screen_active else None
     def decode(directory):
         if direct:
             return parse_projected_wrapper(directory, header, active, members_by_record, donor_lengths, q_sequence,
