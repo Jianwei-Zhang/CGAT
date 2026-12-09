@@ -46,6 +46,7 @@ for p in (str(TESTS), str(TOOLS)):
         sys.path.insert(0, p)
 
 import refinement_batch as batch
+import refinement_cache as ref_cache
 import refinement_lr_units as lr_units
 import refinement_native as native
 import refinement_native_checkpoint as checkpoint
@@ -1040,6 +1041,257 @@ class LrReadSubtractionAndCombinedTests(unittest.TestCase):
         self.assertEqual(
             (Path(res["staging"]) / "assembly.fa").read_bytes(),
             (Path(off_res["staging"]) / "assembly.fa").read_bytes(),
+        )
+
+
+@unittest.skipUnless(
+    shutil.which("samtools") and shutil.which("minimap2"),
+    "real samtools and minimap2 required for window read prefilter tests",
+)
+class LrWindowReadPrefilterTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.root = self.base / "workspace"
+        self.runtime = {"lock_sha256": fingerprint(load_lock())}
+
+        rng = random.Random(20261209)
+        dna = lambda n: "".join(rng.choices("ACGT", k=n))
+        # Tiny synthetic genome (~9.1 kb):
+        # - chr_nogap (4000 bp, 0 gaps) -> skipped by windowing
+        # - chr_gap (5100 bp, 100 bp gap at [2500, 2600)) -> flank=1000 => window [1500, 3600)
+        self.chr_nogap = dna(4000)
+        self.chr_gap = dna(2500) + ("N" * 100) + dna(2500)
+        self.fill_seq = "GATTACACGATCGATTACAA"
+        self.decoy_1 = self.chr_nogap[200:1200]
+        self.decoy_2 = self.chr_gap[0:1000]  # off-window region of chr_gap
+        self.gap_read = self.chr_gap[2000:2500] + self.fill_seq + self.chr_gap[2600:3100]
+        self.decoy_3 = self.chr_nogap[2200:3200]
+        self.reads_records = [
+            ("decoy_1", self.decoy_1),
+            ("decoy_2", self.decoy_2),
+            ("gap_bridge", self.gap_read),
+            ("decoy_3", self.decoy_3),
+        ]
+        self.groups, self.genome, _ = _build_multi_chr_workspace(
+            self.root,
+            {"chr_nogap": self.chr_nogap, "chr_gap": self.chr_gap},
+            self.reads_records,
+        )
+
+    def _run_lr(self, fake_run, *, extra_env=None, run_id=None):
+        env = {"CGAT_DEGAP_READ_SUBTRACTION": "off", **(extra_env or {})}
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch("refinement_native_checkpoint._run_native", side_effect=fake_run),
+            mock.patch("refinement_native_checkpoint.launch", side_effect=lambda r, inv, *a: (inv.command, None)),
+            mock.patch.object(native, "validate_runtime", return_value=self.runtime),
+            mock.patch.object(native, "materialize_native_driver", return_value=None),
+        ):
+            return native.stage_refinement(self.root, "lrgapcloser", self.groups, 2, run_id=run_id)
+
+    def test_end_to_end_prefilter_drops_decoys_and_matches_unprefiltered_byte_for_byte(self):
+        seen_cmds = []
+
+        def fake_lr(command, **kwargs):
+            seen_cmds.append(list(command))
+            inp = Path(command[command.index("-i") + 1])
+            reads = Path(command[command.index("-l") + 1])
+            out = Path(command[max(i for i, v in enumerate(command) if v == "-o") + 1])
+            read_items = list(_read_fasta(reads).items())
+            gap_ord = next(idx for idx, (_, seq) in enumerate(read_items, 1) if self.fill_seq in seq)
+            contig = next(iter(_read_fasta(inp)))
+            # Slice 5 bp left flank + fill_seq + 5 bp right flank inside gap_read (500 bp left flank).
+            _simulate_lr_iterations(inp, reads, out, [
+                [{
+                    "contig": contig,
+                    "gap_index": 0,
+                    "read_ordinal": gap_ord,
+                    "read_start": 496,
+                    "read_end": 500 + len(self.fill_seq) + 5,
+                    "strand": "+",
+                    "left_ext": 5,
+                    "right_ext": 5,
+                }],
+            ])
+            return 0, None
+
+        # 1. Prefiltered windowed run (MIN_BYTES=0 forces prefiltering on tiny fixture).
+        pref_run_id = "a" * 32
+        pref_res = self._run_lr(
+            fake_lr,
+            extra_env={
+                "CGAT_LR_WINDOW_FLANK_BP": "1000",
+                "CGAT_LR_WINDOW_READ_PREFILTER": "1",
+                "CGAT_LR_WINDOW_PREFILTER_MIN_BYTES": "0",
+            },
+            run_id=pref_run_id,
+        )
+        pref_cmd = seen_cmds[0]
+        pref_reads_path = Path(pref_cmd[pref_cmd.index("-l") + 1])
+        self.assertEqual(pref_reads_path.name, "lr_prefiltered_reads.fa")
+        self.assertTrue(pref_reads_path.is_file())
+        self.assertTrue(Path(str(pref_reads_path) + ".fai").is_file())
+        pref_reads = _read_fasta(pref_reads_path)
+        self.assertEqual(len(pref_reads), 1)
+        self.assertEqual(next(iter(pref_reads.values())), self.gap_read)
+
+        recipe = pref_res["provenance"]["execution"]["recipe"]
+        self.assertIn("lr_read_prefilter", recipe)
+        meta = recipe["lr_read_prefilter"]
+        self.assertEqual(meta["schema"], "cgat.lr-window-read-prefilter")
+        self.assertEqual(meta["schema_version"], 1)
+        self.assertEqual(meta["mode"], "hifi")
+        self.assertEqual(meta["preset"], "map-hifi")
+        self.assertEqual(meta["total_reads"], 4)
+        self.assertEqual(meta["kept_reads"], 1)
+        self.assertEqual(meta["kept_bp"], len(self.gap_read))
+        self.assertEqual(Path(meta["output_fasta"]).resolve(), pref_reads_path.resolve())
+        receipt_path = Path(meta["receipt_path"])
+        self.assertEqual(receipt_path.name, "lr_window_prefilter.json")
+        self.assertTrue(receipt_path.is_file())
+        self.assertEqual(json.loads(receipt_path.read_text())["kept_reads"], 1)
+
+        # Verify ReadLookup resolves ordinal 1 cleanly via generated .fai.
+        lookup = formats.ReadLookup([{"path": pref_reads_path, "ordinal": 1}])
+        fetched, origin = lookup.fetch({"path": pref_reads_path, "ordinal": 1}, 496, 500 + len(self.fill_seq) + 5, "+")
+        self.assertEqual(fetched.decode("ascii"), self.chr_gap[2495:2500] + self.fill_seq + self.chr_gap[2600:2605])
+        self.assertEqual(origin["native_read_ordinal"], 1)
+
+        # Verify cache guard in refinement_cache.validate_candidate!
+        staging_dir = Path(pref_res["staging"])
+        lock = load_lock()
+        with mock.patch.dict(os.environ, {"CGAT_LR_WINDOW_READ_PREFILTER": "1"}, clear=False):
+            hit = ref_cache.validate_candidate(self.root, "lrgapcloser", self.groups, staging_dir, self.runtime, lock)
+            self.assertIsNotNone(hit)
+            self.assertEqual(hit["run_id"], pref_run_id)
+        for off_val in ("0", "off", "false", "no"):
+            with mock.patch.dict(os.environ, {"CGAT_LR_WINDOW_READ_PREFILTER": off_val}, clear=False):
+                miss = ref_cache.validate_candidate(self.root, "lrgapcloser", self.groups, staging_dir, self.runtime, lock)
+                self.assertIsNone(miss, f"expected cache miss for CGAT_LR_WINDOW_READ_PREFILTER={off_val}")
+
+        # 2. Unprefiltered windowed run (CGAT_LR_WINDOW_READ_PREFILTER=0) -> byte-identical assembly.fa!
+        unpref_res = self._run_lr(
+            fake_lr,
+            extra_env={
+                "CGAT_LR_WINDOW_FLANK_BP": "1000",
+                "CGAT_LR_WINDOW_READ_PREFILTER": "0",
+                "CGAT_LR_WINDOW_PREFILTER_MIN_BYTES": "0",
+            },
+            run_id="b" * 32,
+        )
+        unpref_cmd = seen_cmds[1]
+        unpref_reads_path = Path(unpref_cmd[unpref_cmd.index("-l") + 1])
+        self.assertNotEqual(unpref_reads_path.name, "lr_prefiltered_reads.fa")
+        self.assertEqual(len(_read_fasta(unpref_reads_path)), 4)
+        self.assertNotIn("lr_read_prefilter", unpref_res["provenance"]["execution"]["recipe"])
+
+        self.assertEqual(
+            (Path(pref_res["staging"]) / "assembly.fa").read_bytes(),
+            (Path(unpref_res["staging"]) / "assembly.fa").read_bytes(),
+        )
+        self.assertEqual(pref_res["provenance"]["counts"], {"closed": 1, "partial": 0, "unfilled": 0, "rejected": 0})
+        self.assertEqual(pref_res["provenance"]["counts"], unpref_res["provenance"]["counts"])
+        assembled = _read_fasta(Path(pref_res["staging"]) / "assembly.fa")
+        self.assertEqual(assembled["chr_nogap"], self.chr_nogap)
+        self.assertEqual(assembled["chr_gap"], self.chr_gap[:2500] + self.fill_seq + self.chr_gap[2600:])
+
+    def test_prefilter_zero_match_all_match_disable_and_min_bytes_fallbacks(self):
+        in_dir = self.base / "prefilter_unit"
+        in_dir.mkdir()
+        window_fa = in_dir / "baseline.fa"
+        _write_fasta(window_fa, [("cgat_lr_w000001", self.chr_gap[1500:3600])])
+
+        # 1. Zero-match fallback: only off-window decoys -> returns None, never writes empty FASTA.
+        zero_fa = in_dir / "zero_reads.fa"
+        _write_fasta(zero_fa, [("d1", self.decoy_1), ("d2", self.decoy_3)])
+        with mock.patch.dict(os.environ, {"CGAT_LR_WINDOW_PREFILTER_MIN_BYTES": "0"}, clear=False):
+            os.environ.pop("CGAT_LR_WINDOW_READ_PREFILTER", None)
+            res_zero = native._prefilter_lr_window_reads(window_fa, zero_fa, "hifi", in_dir, 2)
+        self.assertIsNone(res_zero)
+        self.assertFalse((in_dir / "lr_prefiltered_reads.fa").exists())
+
+        # 2. All-match fallback: every read matches window -> returns None, avoids duplicate FASTA.
+        all_fa = in_dir / "all_reads.fa"
+        _write_fasta(all_fa, [("m1", self.gap_read), ("m2", self.chr_gap[1600:2400])])
+        with mock.patch.dict(os.environ, {"CGAT_LR_WINDOW_PREFILTER_MIN_BYTES": "0"}, clear=False):
+            os.environ.pop("CGAT_LR_WINDOW_READ_PREFILTER", None)
+            res_all = native._prefilter_lr_window_reads(window_fa, all_fa, "hifi", in_dir, 2)
+        self.assertIsNone(res_all)
+        self.assertFalse((in_dir / "lr_prefiltered_reads.fa").exists())
+
+        # 3. Explicit disable via CGAT_LR_WINDOW_READ_PREFILTER=0 / off / false -> skips prefiltering cleanly.
+        mixed_fa = in_dir / "mixed_reads.fa"
+        # Use multi-line wrapped FASTA to also verify wrapped .fai generation below.
+        with mixed_fa.open("w", encoding="utf-8", newline="\n") as out:
+            out.write(">d1 extra desc\n")
+            for i in range(0, len(self.decoy_1), 80):
+                out.write(self.decoy_1[i : i + 80] + "\n")
+            out.write(">gap_r wrapped\n")
+            for i in range(0, len(self.gap_read), 80):
+                out.write(self.gap_read[i : i + 80] + "\n")
+        for off_val in ("0", "off", "false", "NO"):
+            with mock.patch.dict(
+                os.environ,
+                {"CGAT_LR_WINDOW_READ_PREFILTER": off_val, "CGAT_LR_WINDOW_PREFILTER_MIN_BYTES": "0"},
+                clear=False,
+            ):
+                self.assertIsNone(native._prefilter_lr_window_reads(window_fa, mixed_fa, "hifi", in_dir, 2))
+        self.assertFalse((in_dir / "lr_prefiltered_reads.fa").exists())
+
+        # 4. Default min_bytes (16 MiB) skips tiny synthetic files cleanly.
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CGAT_LR_WINDOW_READ_PREFILTER", None)
+            os.environ.pop("CGAT_LR_WINDOW_PREFILTER_MIN_BYTES", None)
+            self.assertIsNone(native._prefilter_lr_window_reads(window_fa, mixed_fa, "hifi", in_dir, 2))
+
+        # 5. Wrapped FASTA + ONT preset produces valid .fai matching ReadLookup slice.
+        with mock.patch.dict(os.environ, {"CGAT_LR_WINDOW_PREFILTER_MIN_BYTES": "0"}, clear=False):
+            os.environ.pop("CGAT_LR_WINDOW_READ_PREFILTER", None)
+            res_ont = native._prefilter_lr_window_reads(window_fa, mixed_fa, "ont", in_dir, 2)
+        self.assertIsNotNone(res_ont)
+        self.assertEqual(res_ont["mode"], "ont")
+        self.assertEqual(res_ont["preset"], "map-ont")
+        self.assertEqual(res_ont["kept_reads"], 1)
+        self.assertEqual(res_ont["total_reads"], 2)
+        out_fa = Path(res_ont["output_fasta"])
+        out_fai = Path(str(out_fa) + ".fai")
+        self.assertTrue(out_fai.is_file())
+        fai_fields = out_fai.read_text(encoding="utf-8").strip().split("\t")
+        self.assertEqual(fai_fields[0], "gap_r")
+        self.assertEqual(int(fai_fields[1]), len(self.gap_read))
+        self.assertEqual(int(fai_fields[3]), 80)
+        self.assertEqual(int(fai_fields[4]), 81)
+        lookup = formats.ReadLookup([{"path": out_fa, "ordinal": 1}])
+        seq, _ = lookup.fetch({"path": out_fa, "ordinal": 1}, 75, 165, "+")
+        self.assertEqual(seq.decode("ascii"), self.gap_read[74:165])
+
+        # 6. Invalid CGAT_LR_WINDOW_PREFILTER_MIN_BYTES raises ToolError.
+        for bad in ("-1", "abc"):
+            with mock.patch.dict(os.environ, {"CGAT_LR_WINDOW_PREFILTER_MIN_BYTES": bad}, clear=False):
+                with self.assertRaises(native.ToolError):
+                    native._prefilter_lr_window_reads(window_fa, mixed_fa, "hifi", in_dir, 2)
+
+        # 7. Missing minimap2 returns None cleanly; unknown mode returns None cleanly.
+        with mock.patch.dict(os.environ, {"CGAT_LR_WINDOW_PREFILTER_MIN_BYTES": "0"}, clear=False):
+            with mock.patch.object(native, "_find_prefilter_minimap2", return_value=None):
+                self.assertIsNone(native._prefilter_lr_window_reads(window_fa, mixed_fa, "hifi", in_dir, 2))
+            self.assertIsNone(native._prefilter_lr_window_reads(window_fa, mixed_fa, "mixed", in_dir, 2))
+
+        # 8. Nonzero minimap2 exit raises ToolError with stderr detail.
+        bad_mm = in_dir / "bad_minimap2"
+        bad_mm.write_text("#!/bin/sh\necho 'boom stderr' >&2\nexit 7\n", encoding="utf-8")
+        bad_mm.chmod(0o755)
+        with mock.patch.dict(os.environ, {"CGAT_LR_WINDOW_PREFILTER_MIN_BYTES": "0"}, clear=False):
+            with mock.patch.object(native, "_find_prefilter_minimap2", return_value=str(bad_mm)):
+                with self.assertRaisesRegex(native.ToolError, r"rc=7.*boom stderr"):
+                    native._prefilter_lr_window_reads(window_fa, mixed_fa, "hifi", in_dir, 2)
+
+    def test_refinement_cache_compat_adapter_sha_preserves_pre_prefilter_native(self):
+        self.assertIn(
+            "9017a9f29db75410063ce146c0aa63a448705dba21b6c5247245727c776fa54e",
+            ref_cache._COMPAT_ADAPTER_SHAS["refinement_native.py"],
         )
 
 

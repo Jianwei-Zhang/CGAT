@@ -10,10 +10,13 @@ from bisect import bisect_right
 from dataclasses import replace
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import threading
 import uuid
 import time
 from datetime import datetime, timezone
@@ -75,6 +78,11 @@ except ModuleNotFoundError:
 
 
 TGS_READ_SUBTRACTION_MIN_CHR_BP = 200_000
+ENV_LR_WINDOW_READ_PREFILTER = "CGAT_LR_WINDOW_READ_PREFILTER"
+LR_WINDOW_PREFILTER_MIN_READ_BYTES = 16 * 1024 * 1024
+ENV_LR_WINDOW_PREFILTER_MIN_BYTES = "CGAT_LR_WINDOW_PREFILTER_MIN_BYTES"
+_LR_PREFILTER_DISABLED_VALUES = frozenset({"0", "off", "false", "no"})
+_LR_PREFILTER_STDERR_LIMIT = 4096
 
 
 ADAPTER_FILES = ("refinement_native.py", "refinement_native_formats.py", "refinement_native_trace.py",
@@ -266,6 +274,234 @@ def _prepare_tgs_read_subtraction(root, baseline, baseline_path, prepared, selec
     )
 
 
+def _lr_prefilter_min_bytes() -> int:
+    raw = os.environ.get(ENV_LR_WINDOW_PREFILTER_MIN_BYTES)
+    if raw is None or not raw.strip():
+        return LR_WINDOW_PREFILTER_MIN_READ_BYTES
+    text = raw.strip()
+    if not text.isascii() or not text.isdecimal():
+        raise ToolError(f"{ENV_LR_WINDOW_PREFILTER_MIN_BYTES} must be a non-negative integer")
+    return int(text)
+
+
+def _find_prefilter_minimap2() -> str | None:
+    prefix_bin = Path(sys.prefix) / "bin/minimap2"
+    if prefix_bin.is_file() and os.access(prefix_bin, os.X_OK):
+        return str(prefix_bin)
+    found = shutil.which("minimap2")
+    if found and Path(found).is_file() and os.access(found, os.X_OK):
+        return found
+    return None
+
+
+def _prefilter_lr_window_reads(
+    actual_input: Path,
+    source_fasta: Path,
+    mode: str,
+    input_directory: Path,
+    threads: int,
+) -> dict | None:
+    """Stream minimap2 against the gap-window baseline and extract all reads with any alignment hit."""
+    raw_enabled = os.environ.get(ENV_LR_WINDOW_READ_PREFILTER)
+    if raw_enabled is not None and raw_enabled.strip().lower() in _LR_PREFILTER_DISABLED_VALUES:
+        return None
+    min_bytes = _lr_prefilter_min_bytes()
+    if not source_fasta.is_file() or source_fasta.stat().st_size < min_bytes:
+        return None
+    minimap2_bin = _find_prefilter_minimap2()
+    if minimap2_bin is None:
+        return None
+    if mode == "hifi":
+        preset = "map-hifi"
+    elif mode == "ont":
+        preset = "map-ont"
+    else:
+        return None
+
+    cmd = [
+        minimap2_bin,
+        "-x",
+        preset,
+        "-t",
+        str(max(1, threads)),
+        "--secondary=no",
+        str(actual_input),
+        str(source_fasta),
+    ]
+    matched_ids: set[bytes] = set()
+    stderr_tail = bytearray()
+
+    def _drain_stderr(stream):
+        try:
+            while True:
+                chunk = stream.read(4096)
+                if not chunk:
+                    break
+                if len(chunk) >= _LR_PREFILTER_STDERR_LIMIT:
+                    stderr_tail[:] = chunk[-_LR_PREFILTER_STDERR_LIMIT:]
+                else:
+                    stderr_tail.extend(chunk)
+                    excess = len(stderr_tail) - _LR_PREFILTER_STDERR_LIMIT
+                    if excess > 0:
+                        del stderr_tail[:excess]
+        finally:
+            stream.close()
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdout is not None and proc.stderr is not None
+    stderr_thread = threading.Thread(target=_drain_stderr, args=(proc.stderr,), daemon=True)
+    stderr_thread.start()
+    try:
+        try:
+            for line in proc.stdout:
+                stripped = line.rstrip(b"\r\n")
+                if not stripped:
+                    continue
+                qname = stripped.split(b"\t", 1)[0]
+                if qname:
+                    matched_ids.add(qname)
+        finally:
+            proc.stdout.close()
+        returncode = proc.wait()
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        stderr_thread.join(timeout=5.0)
+        raise
+    stderr_thread.join()
+
+    if returncode != 0:
+        detail = stderr_tail.decode("utf-8", errors="replace").strip()
+        raise ToolError(f"LR window read prefilter minimap2 failed (rc={returncode}): {detail}")
+
+    if not matched_ids:
+        print("[LR PREFILTER] 0 reads matched window baseline; falling back to unprefiltered reads", flush=True)
+        return None
+
+    output_fasta = input_directory / "lr_prefiltered_reads.fa"
+    output_fai = input_directory / "lr_prefiltered_reads.fa.fai"
+    nonce = f"{os.getpid()}.{uuid.uuid4().hex}"
+    tmp_fasta = input_directory / f".lr_prefiltered_reads.{nonce}.tmp"
+    tmp_fai = input_directory / f".lr_prefiltered_reads.fai.{nonce}.tmp"
+
+    total_reads = 0
+    kept_reads = 0
+    kept_bp = 0
+    keep = False
+    written_bytes = 0
+    fai_valid = True
+    rec_name: bytes | None = None
+    rec_offset = 0
+    rec_len = 0
+    rec_bases = 0
+    rec_width = 0
+    rec_saw_short = False
+
+    def _flush_fai_record(fai_stream):
+        nonlocal fai_valid
+        if rec_name is None:
+            return
+        if rec_len <= 0 or rec_bases <= 0 or rec_width < rec_bases:
+            fai_valid = False
+            return
+        if fai_valid:
+            try:
+                name_str = rec_name.decode("utf-8")
+            except UnicodeDecodeError:
+                fai_valid = False
+                return
+            fai_stream.write(f"{name_str}\t{rec_len}\t{rec_offset}\t{rec_bases}\t{rec_width}\n")
+
+    try:
+        with source_fasta.open("rb") as src, tmp_fasta.open("wb") as fa_out, tmp_fai.open(
+            "w", encoding="utf-8", newline="\n"
+        ) as fai_out:
+            for line in src:
+                if line.startswith(b">"):
+                    if keep:
+                        _flush_fai_record(fai_out)
+                    total_reads += 1
+                    parts = line[1:].split(None, 1)
+                    rid = parts[0] if parts else b""
+                    keep = bool(rid) and (rid in matched_ids)
+                    if keep:
+                        fa_out.write(line)
+                        written_bytes += len(line)
+                        kept_reads += 1
+                        rec_name = rid
+                        rec_offset = written_bytes
+                        rec_len = 0
+                        rec_bases = 0
+                        rec_width = 0
+                        rec_saw_short = False
+                    else:
+                        rec_name = None
+                elif keep:
+                    fa_out.write(line)
+                    written_bytes += len(line)
+                    stripped = line.rstrip(b"\r\n")
+                    clean = line.strip()
+                    kept_bp += len(clean)
+                    if not stripped or clean != stripped:
+                        fai_valid = False
+                    else:
+                        n_bases = len(stripped)
+                        rec_len += n_bases
+                        if rec_bases == 0:
+                            rec_bases = n_bases
+                            rec_width = len(line)
+                        elif rec_saw_short or n_bases > rec_bases:
+                            fai_valid = False
+                        elif n_bases < rec_bases:
+                            rec_saw_short = True
+                        elif len(line) != rec_width:
+                            if len(line) == rec_bases:
+                                rec_saw_short = True
+                            else:
+                                fai_valid = False
+            if keep:
+                _flush_fai_record(fai_out)
+
+        if kept_reads == 0 or kept_reads >= total_reads:
+            tmp_fasta.unlink(missing_ok=True)
+            tmp_fai.unlink(missing_ok=True)
+            return None
+
+        os.replace(tmp_fasta, output_fasta)
+        if fai_valid:
+            os.replace(tmp_fai, output_fai)
+        else:
+            tmp_fai.unlink(missing_ok=True)
+    except BaseException:
+        tmp_fasta.unlink(missing_ok=True)
+        tmp_fai.unlink(missing_ok=True)
+        raise
+
+    print(
+        f"[LR PREFILTER] mode={mode} preset={preset} kept={kept_reads}/{total_reads} reads "
+        f"({kept_bp / 1e6:.1f} Mb) -> {output_fasta.name}",
+        flush=True,
+    )
+    receipt_path = input_directory / "lr_window_prefilter.json"
+    receipt = {
+        "schema": "cgat.lr-window-read-prefilter",
+        "schema_version": 1,
+        "mode": mode,
+        "preset": preset,
+        "window_baseline_sha256": digest(actual_input),
+        "source_fasta": str(source_fasta),
+        "source_sha256": fast_digest(source_fasta),
+        "output_fasta": str(output_fasta),
+        "output_sha256": fast_digest(output_fasta),
+        "total_reads": total_reads,
+        "kept_reads": kept_reads,
+        "kept_bp": kept_bp,
+    }
+    atomic_json(receipt_path, receipt)
+    return {**receipt, "receipt_path": str(receipt_path)}
+
+
 def native_baseline(tool, baseline, input_directory):
     mapping = {name: name for name in baseline.records}
     path = baseline.path
@@ -395,6 +631,7 @@ def _stage(root, tool, groups, threads, run_id):
                 effective_prepared[kind] = [str(out_fa)]
     window_plan = None
     windows_file = None
+    lr_read_prefilter = None
     if skip:
         actual_input, original_to_native = baseline.path, {name: name for name in baseline.records}
     elif tool in {"tgsgapcloser", "lrgapcloser"}:
@@ -406,6 +643,25 @@ def _stage(root, tool, groups, threads, run_id):
             windows_file = paths["01_inputs"] / ("tgs_windows.json" if tool == "tgsgapcloser" else "lr_windows.json")
             atomic_json(windows_file, window_plan)
             identities[windows_file] = stat_key(windows_file)
+            if tool == "lrgapcloser":
+                mode_key = selection["mode"]
+                if len(effective_prepared.get(mode_key) or ()) == 1:
+                    lr_read_prefilter = _prefilter_lr_window_reads(
+                        actual_input,
+                        Path(effective_prepared[mode_key][0]),
+                        mode_key,
+                        paths["01_inputs"],
+                        threads,
+                    )
+                    if lr_read_prefilter is not None:
+                        effective_prepared[mode_key] = [lr_read_prefilter["output_fasta"]]
+                        pref_fa = Path(lr_read_prefilter["output_fasta"])
+                        pref_receipt = Path(lr_read_prefilter["receipt_path"])
+                        identities[pref_fa] = stat_key(pref_fa)
+                        identities[pref_receipt] = stat_key(pref_receipt)
+                        pref_fai = Path(str(pref_fa) + ".fai")
+                        if pref_fai.is_file():
+                            identities[pref_fai] = stat_key(pref_fai)
         else:
             actual_input, original_to_native = native_baseline(tool, baseline, paths["01_inputs"])
     else:
@@ -443,6 +699,8 @@ def _stage(root, tool, groups, threads, run_id):
         }
     if window_plan is not None:
         recipe["tgs_windows" if tool == "tgsgapcloser" else "lr_windows"] = window_plan
+    if lr_read_prefilter is not None:
+        recipe["lr_read_prefilter"] = lr_read_prefilter
     atomic_json(paths["01_inputs"] / "recipe.json", recipe)
     invocation_record = {"tool": tool, "run_id": run_id, "command": list(invocation.command), "cwd": str(invocation.cwd),
                          "threads": threads, "recipe_sha256": fingerprint(recipe), "status": "running",
@@ -469,6 +727,14 @@ def _stage(root, tool, groups, threads, run_id):
         identities[names_file] = stat_key(names_file)
         if windows_file is not None:
             input_hashes[str(windows_file)] = digest(windows_file)
+        if lr_read_prefilter is not None:
+            pref_fa = Path(lr_read_prefilter["output_fasta"])
+            pref_receipt = Path(lr_read_prefilter["receipt_path"])
+            input_hashes[str(pref_fa)] = fast_digest(pref_fa)
+            input_hashes[str(pref_receipt)] = digest(pref_receipt)
+            pref_fai = Path(str(pref_fa) + ".fai")
+            if pref_fai.is_file():
+                input_hashes[str(pref_fai)] = fast_digest(pref_fai)
         for conversion in prepared["conversions"].values():
             parent = Path(conversion["fasta"]).parent
             for relative in (*conversion["outputs"], "conversion.json"):
