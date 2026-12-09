@@ -382,6 +382,7 @@ settingsController = bindSettings(app, store);
 bindGlobalSettingsShortcut(() => settingsController);
 void listenBackendEvent("gpm-open-settings", () => settingsController?.open?.()).catch(() => {});
 if (isHpcWebRuntime()) {
+  globalThis.__CGAT_OPEN_SCHEDULER_SETTINGS__ = () => settingsController?.open?.("scheduler");
   mountHpcPreflightGate(store);
   void fetchHpcCapabilities()
     .then(caps => {
@@ -790,6 +791,16 @@ function bindSettings(root, storeRef) {
       browser?.style?.removeProperty("--project-sidebar-width");
       browser?.classList?.remove("is-sidebar-collapsed");
       window.dispatchEvent(new Event("gpm-next:route-refresh"));
+    },
+    onSchedulerProfilesChange: ({ environment, profiles }) => {
+      const prevJobs = storeRef.getState().hpcJobs || {};
+      storeRef.setState({
+        hpcJobs: {
+          ...prevJobs,
+          environment: environment || prevJobs.environment,
+          profiles: profiles || prevJobs.profiles,
+        },
+      });
     },
   });
 }

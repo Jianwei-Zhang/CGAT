@@ -22,8 +22,11 @@ import {
   resolveEffectiveTrackBaseColors,
 } from "../../services/track-colors.js";
 import { importParserWorkerChoices, recommendedImportParserWorkers } from "../../services/import-parallelism.js";
+import { isHpcWebRuntime } from "../../services/hpc-web-client.js";
+import { bindSchedulerSettingsPanel, renderSchedulerSettingsPanel } from "./hpc-scheduler-settings.js";
 
 export const SETTINGS_TABS = Object.freeze(["general", "appearance", "editing", "updates"]);
+const HPC_WEB_SETTINGS_TABS = Object.freeze(["general", "scheduler", "appearance", "editing", "updates"]);
 const HISTORY_PRESETS = Object.freeze([0, 50, 100, 200]);
 
 export const APP_SETTINGS_COPY = {
@@ -32,6 +35,7 @@ export const APP_SETTINGS_COPY = {
     close: "关闭",
     categories: "设置分类",
     general: "常规",
+    scheduler: "作业调度",
     generalDesc: "语言、启动行为与新项目导入默认偏好。",
     generalStartupGroup: "语言与启动",
     generalWorkspaceGroup: "导入与工作区",
@@ -127,6 +131,7 @@ export const APP_SETTINGS_COPY = {
     close: "Close",
     categories: "Settings Categories",
     general: "General",
+    scheduler: "Job Scheduler",
     generalDesc: "Language, startup behavior, and default import preferences.",
     generalStartupGroup: "Language & Startup",
     generalWorkspaceGroup: "Import & Workspace",
@@ -221,6 +226,7 @@ export const APP_SETTINGS_COPY = {
 
 const TAB_ICONS = {
   general: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a13.5 13.5 0 0 1 0 18"/><path d="M12 3a13.5 13.5 0 0 0 0 18"/></svg>`,
+  scheduler: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01"/><path d="M7 16.5h.01"/><path d="M11 7.5h6"/><path d="M11 16.5h6"/></svg>`,
   appearance: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>`,
   editing: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>`,
   updates: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>`,
@@ -336,7 +342,9 @@ function renderTrackColorsGroup(copy, trackColors) {
 
 export function renderSettingsContent(locale, settings = getAppSettings(), activeTab = "general", context = {}) {
   const c = APP_SETTINGS_COPY[locale === "en" ? "en" : "zh"];
-  const currentTab = SETTINGS_TABS.includes(activeTab) ? activeTab : "general";
+  const hpcWeb = Boolean(context.hpcWeb ?? isHpcWebRuntime());
+  const visibleTabs = hpcWeb ? HPC_WEB_SETTINGS_TABS : SETTINGS_TABS;
+  const currentTab = visibleTabs.includes(activeTab) ? activeTab : "general";
   const capacity = settings.historyCapacity ?? 0;
   const isPresetCapacity = HISTORY_PRESETS.includes(capacity);
   const recommendedWorkers = recommendedImportParserWorkers();
@@ -355,8 +363,8 @@ export function renderSettingsContent(locale, settings = getAppSettings(), activ
     ? c.confirmationsCount.replace("{count}", skippedCount)
     : c.confirmationsNone;
 
-  const tabLabels = { general: c.general, appearance: c.display, editing: c.history, updates: c.updates };
-  const nav = SETTINGS_TABS.map(id => {
+  const tabLabels = { general: c.general, scheduler: c.scheduler, appearance: c.display, editing: c.history, updates: c.updates };
+  const nav = visibleTabs.map(id => {
     const active = id === currentTab;
     return `<button type="button" role="tab" id="settings-tab-${id}" class="settings-nav-item${active ? " is-active" : ""}" data-settings-tab="${id}" aria-selected="${active}" aria-controls="settings-panel-${id}" tabindex="${active ? "0" : "-1"}"><span class="settings-nav-icon" aria-hidden="true">${TAB_ICONS[id]}</span><span class="settings-nav-label">${tabLabels[id]}</span>${id === "updates" ? `<span class="settings-nav-dot" data-settings-update-dot hidden aria-label="${c.updateAvailableBadge}"></span>` : ""}</button>`;
   }).join("");
@@ -418,6 +426,8 @@ export function renderSettingsContent(locale, settings = getAppSettings(), activ
             </div>
           </div>
         </section>
+
+        ${hpcWeb ? `<section class="settings-section" role="tabpanel" id="settings-panel-scheduler" data-settings-panel="scheduler" data-settings-scheduler aria-labelledby="settings-scheduler-title"${currentTab !== "scheduler" ? " hidden" : ""}>${renderSchedulerSettingsPanel(locale, context.schedulerState || {})}</section>` : ""}
 
         <section class="settings-section" role="tabpanel" id="settings-panel-appearance" data-settings-panel="appearance" aria-labelledby="settings-appearance-title"${currentTab !== "appearance" ? " hidden" : ""}>
           <header class="settings-panel-header"><h3 id="settings-appearance-title">${c.display}</h3><p class="settings-panel-desc">${c.displayDesc}</p></header>
@@ -581,6 +591,7 @@ export function bindAppSettings(root, {
   onLanguageChange = () => {},
   onPickDirectory = null,
   onLayoutReset = () => {},
+  onSchedulerProfilesChange = () => {},
   getRuntimeMode = () => "",
   updater = null,
 } = {}) {
@@ -589,8 +600,10 @@ export function bindAppSettings(root, {
   let activeDialog = null;
 
   const open = (initialTab = "general") => {
+    const hpcWeb = isHpcWebRuntime();
+    const visibleTabs = hpcWeb ? HPC_WEB_SETTINGS_TABS : SETTINGS_TABS;
     if (activeDialog) {
-      if (SETTINGS_TABS.includes(initialTab)) {
+      if (visibleTabs.includes(initialTab)) {
         activeDialog.querySelector?.(`[data-settings-tab="${initialTab}"]`)?.click?.();
       }
       activeDialog.focus?.();
@@ -604,12 +617,13 @@ export function bindAppSettings(root, {
 
     const labels = () => APP_SETTINGS_COPY[getLocale() === "en" ? "en" : "zh"];
     const historyInput = () => dialog.querySelector("[name=historyCapacity]");
-    let activeTab = SETTINGS_TABS.includes(initialTab) ? initialTab : "general";
+    let activeTab = visibleTabs.includes(initialTab) ? initialTab : "general";
 
     const updateContext = () => ({
       updateState: updater?.getState?.() || {},
       runtimeMode: getRuntimeMode?.() || "",
       skippedConfirmations: skippedConfirmationCount(),
+      hpcWeb,
     });
 
     const refreshUpdate = () => {
@@ -633,11 +647,13 @@ export function bindAppSettings(root, {
     };
 
     let disposeSelects;
+    let schedulerController = null;
     const render = () => {
       disposeSelects?.();
       dialog.innerHTML = renderSettingsContent(getLocale(), getAppSettings(), activeTab, updateContext());
       disposeSelects = bindShellSelects(dialog);
       refreshUpdate();
+      schedulerController?.refresh?.();
     };
 
     const unsubscribeUpdate = updater?.subscribe?.(refreshUpdate);
@@ -663,7 +679,7 @@ export function bindAppSettings(root, {
     };
 
     const activateTab = (nextTab, { focus = false } = {}) => {
-      if (!SETTINGS_TABS.includes(nextTab)) return;
+      if (!visibleTabs.includes(nextTab)) return;
       activeTab = nextTab;
       dialog.querySelectorAll("[data-settings-tab]").forEach(button => {
         const active = button.dataset.settingsTab === activeTab;
@@ -804,9 +820,17 @@ export function bindAppSettings(root, {
     };
 
     render();
+    if (hpcWeb) {
+      schedulerController = bindSchedulerSettingsPanel(dialog, {
+        getLocale,
+        onStatus: (msg, err) => status(msg, err),
+        onProfilesChanged: onSchedulerProfilesChange,
+      });
+    }
     document.body.append(dialog);
     dialog.addEventListener("close", () => {
       disposeSelects?.();
+      schedulerController?.dispose?.();
       unsubscribeUpdate?.();
       activeDialog = null;
       dialog.remove();
@@ -868,20 +892,20 @@ export function bindAppSettings(root, {
     dialog.addEventListener("keydown", event => {
       const tabButton = event.target.closest?.("[data-settings-tab]");
       if (tabButton) {
-        const index = SETTINGS_TABS.indexOf(tabButton.dataset.settingsTab);
+        const index = visibleTabs.indexOf(tabButton.dataset.settingsTab);
         if (index >= 0) {
           if (event.key === "ArrowDown" || event.key === "ArrowRight") {
             event.preventDefault();
-            activateTab(SETTINGS_TABS[(index + 1) % SETTINGS_TABS.length], { focus: true });
+            activateTab(visibleTabs[(index + 1) % visibleTabs.length], { focus: true });
           } else if (event.key === "ArrowUp" || event.key === "ArrowLeft") {
             event.preventDefault();
-            activateTab(SETTINGS_TABS[(index - 1 + SETTINGS_TABS.length) % SETTINGS_TABS.length], { focus: true });
+            activateTab(visibleTabs[(index - 1 + visibleTabs.length) % visibleTabs.length], { focus: true });
           } else if (event.key === "Home") {
             event.preventDefault();
-            activateTab(SETTINGS_TABS[0], { focus: true });
+            activateTab(visibleTabs[0], { focus: true });
           } else if (event.key === "End") {
             event.preventDefault();
-            activateTab(SETTINGS_TABS.at(-1), { focus: true });
+            activateTab(visibleTabs.at(-1), { focus: true });
           }
         }
         return;

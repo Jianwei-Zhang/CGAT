@@ -815,7 +815,9 @@ export function bindHpcProjectsPage(host, store) {
     }
 
     if (event.target.closest("[data-hpc-open-scheduler-config]")) {
-      if (typeof globalThis.__CGAT_OPEN_SCHEDULER_CONFIG__ === "function") {
+      if (typeof globalThis.__CGAT_OPEN_SCHEDULER_SETTINGS__ === "function") {
+        globalThis.__CGAT_OPEN_SCHEDULER_SETTINGS__();
+      } else if (typeof globalThis.__CGAT_OPEN_SCHEDULER_CONFIG__ === "function") {
         globalThis.__CGAT_OPEN_SCHEDULER_CONFIG__();
       } else {
         const prevJobs = state.hpcJobs || {};

@@ -5,6 +5,8 @@ import { isTauriRuntime, isHpcWebRuntime, isNativeDesktopTauri, invokeCommand } 
 import { renderHpcJobsPage } from "../../ui/pages/hpc-jobs-page.js";
 import { renderHpcProjectsPage } from "../../ui/pages/hpc-projects-page.js";
 import { evaluatePreflightGate, renderPreflightGate } from "../../ui/shell/hpc-preflight-gate.js";
+import { renderSettingsContent } from "../../ui/shell/app-settings-panel.js";
+import { renderSchedulerSettingsPanel } from "../../ui/shell/hpc-scheduler-settings.js";
 import { renderManualRefinementCard } from "../../ui/pages/assembly/manual-refinement-card.js";
 
 test("backend-api routes RPC to gpm-web when window.__GPM_WEB_RUNTIME__ is active", async () => {
@@ -571,4 +573,53 @@ test("manual-refinement-card renders direct HPC cluster submit button only in hp
   } finally {
     globalThis.window = prevWindow;
   }
+});
+
+test("app-settings exposes Job Scheduler tab only in hpc-web mode with cluster, local, custom, and empty modes", () => {
+  // Desktop mode must NOT expose scheduler tab
+  const desktopSettings = renderSettingsContent("zh", undefined, "general", { hpcWeb: false });
+  assert.doesNotMatch(desktopSettings, /data-settings-tab="scheduler"/);
+  assert.doesNotMatch(desktopSettings, /id="settings-panel-scheduler"/);
+
+  // HPC Web mode exposes scheduler tab with full profile & custom controls
+  const webSettings = renderSettingsContent("zh", undefined, "scheduler", {
+    hpcWeb: true,
+    schedulerState: {
+      environment: {
+        hostname: "mn02",
+        arch: "x86_64",
+        defaultScheduler: "lsf",
+        detectedSchedulers: [{ kind: "lsf", queues: ["normal", "high"] }],
+      },
+      profiles: [
+        { id: "auto-lsf", name: "IBM LSF · normal", kind: "lsf", queue: "normal", cpus: 16, isDefault: true },
+        { id: "custom-gpu", name: "GPU 自定义", kind: "custom", isDefault: false, custom: { submitCmd: "sbatch {{script}}" } },
+      ],
+      selectedId: "auto-lsf",
+    },
+  });
+  assert.match(webSettings, /data-settings-tab="scheduler"[^>]*aria-selected="true"/);
+  assert.match(webSettings, /id="settings-panel-scheduler"/);
+  assert.match(webSettings, /IBM LSF \(bsub\)/);
+  assert.match(webSettings, /data-settings-sched-new/);
+  assert.match(webSettings, /data-settings-sched-pick-queue="normal"/);
+  assert.match(webSettings, /data-settings-sched-mode="custom"/);
+  assert.match(webSettings, /data-settings-sched-mode="manual"/);
+
+  // Custom & manual modes render expected inputs/notices
+  const customPanel = renderSchedulerSettingsPanel("zh", {
+    environment: { hostname: "srv1", arch: "x86_64", detectedSchedulers: [] },
+    profiles: [],
+    draft: { mode: "custom", submitCmd: "my_sub {{script}}", isNew: true, isDefault: true, cpus: 8, memoryGb: 0 },
+  });
+  assert.match(customPanel, /data-settings-sched-field="submitCmd"/);
+  assert.match(customPanel, /my_sub \{\{script\}\}/);
+
+  const emptyPanel = renderSchedulerSettingsPanel("zh", {
+    environment: { hostname: "srv1", arch: "x86_64", detectedSchedulers: [] },
+    profiles: [],
+    draft: { mode: "manual", isNew: false, isDefault: true, cpus: 16, memoryGb: 0 },
+  });
+  assert.match(emptyPanel, /暂不配置调度系统（留空）/);
+  assert.match(emptyPanel, /手动写下提交命令/);
 });
