@@ -347,8 +347,15 @@ test("hpc-projects-page renders unified Add Project, plant/animal groups, Mode A
   assert.match(html, /发现新版本 CGAT 2\.0\.25/);
 });
 
-test("hpc-preflight-gate blocks until manager, cgat-server env, and tool are ready and latest", () => {
-  // 1) All ready & up to date -> gate renders nothing (allows entering page directly)
+test("hpc-preflight-gate spins while checking, requires spec alignment, and shows single action button", () => {
+  // 0) Checking state renders spinners on every row
+  const checkingEval = evaluatePreflightGate(null, null, "2.0.24", { envChecked: false, toolChecked: false });
+  assert.equal(checkingEval.checkingAny, true);
+  assert.equal(checkingEval.allReady, false);
+  const checkingHtml = renderPreflightGate({ dismissed: false, evaluation: checkingEval }, "zh");
+  assert.match(checkingHtml, /hpc-gate-spinner/);
+
+  // 1) All ready & spec aligned -> allReady=true, dismissed renders empty
   const readyEval = evaluatePreflightGate(
     {
       hasCondaManager: true,
@@ -357,48 +364,51 @@ test("hpc-preflight-gate blocks until manager, cgat-server env, and tool are rea
       installed: true,
       syncStatus: "up_to_date",
       needsUpdate: false,
-      drift: { installedSpecSha256: "d823f50b12345678", missingCommands: [] },
+      drift: {
+        expectedSpecSha256: "d823f50b12345678",
+        installedSpecSha256: "d823f50b12345678",
+        missingCommands: [],
+      },
     },
     { currentVersion: "2.0.24", latestVersion: "2.0.24", hasUpdate: false },
     "2.0.24",
   );
   assert.equal(readyEval.allReady, true);
-  assert.equal(renderPreflightGate({ checking: false, evaluation: readyEval }, "zh"), "");
+  assert.equal(renderPreflightGate({ dismissed: true, evaluation: readyEval }, "zh"), "");
 
-  // 2) Missing micromamba & cgat-server -> blocking modal with 3 rows and Install enabled
+  // 2) Missing micromamba & cgat-server -> single bottom-right Install button
   const missingEval = evaluatePreflightGate(
     { hasCondaManager: false, installed: false, syncStatus: "missing", needsUpdate: false },
     { currentVersion: "2.0.24", latestVersion: "2.0.24", hasUpdate: false },
     "2.0.24",
   );
   assert.equal(missingEval.allReady, false);
-  assert.equal(missingEval.needsInstall, true);
-  assert.equal(missingEval.needsUpdate, false);
-  const missingHtml = renderPreflightGate({ checking: false, evaluation: missingEval }, "zh");
-  assert.match(missingHtml, /data-hpc-preflight-gate/);
-  assert.match(missingHtml, /data-hpc-gate-row="manager"/);
-  assert.match(missingHtml, /data-hpc-gate-row="env"/);
-  assert.match(missingHtml, /data-hpc-gate-row="tool"/);
-  assert.match(missingHtml, /data-hpc-gate-install\s*>/);
+  assert.equal(missingEval.actionMode, "install");
+  const missingHtml = renderPreflightGate({ dismissed: false, evaluation: missingEval }, "zh");
+  assert.match(missingHtml, /data-hpc-gate-action="install"/);
 
-  // 3) Outdated env & tool update -> Update enabled
-  const outdatedEval = evaluatePreflightGate(
+  // 3) Spec SHA mismatch -> flagged as outdated with single Update button
+  const driftEval = evaluatePreflightGate(
     {
       hasCondaManager: true,
       preferredManager: "micromamba",
       installed: true,
       syncStatus: "outdated",
       needsUpdate: true,
-      drift: { reasons: ["规格已过期"] },
+      drift: {
+        expectedSpecSha256: "a1b2c3d499999999",
+        installedSpecSha256: "deadbeef11111111",
+        missingCommands: [],
+      },
     },
-    { currentVersion: "2.0.24", latestVersion: "2.0.25", hasUpdate: true },
+    { currentVersion: "2.0.24", latestVersion: "2.0.24", hasUpdate: false },
     "2.0.24",
   );
-  assert.equal(outdatedEval.allReady, false);
-  assert.equal(outdatedEval.needsUpdate, true);
-  const outdatedHtml = renderPreflightGate({ checking: false, evaluation: outdatedEval }, "zh");
-  assert.match(outdatedHtml, /data-hpc-gate-update\s*>/);
-  assert.match(outdatedHtml, /v2\.0\.24 → v2\.0\.25/);
+  assert.equal(driftEval.allReady, false);
+  assert.equal(driftEval.actionMode, "update");
+  const driftHtml = renderPreflightGate({ dismissed: false, evaluation: driftEval }, "zh");
+  assert.match(driftHtml, /data-hpc-gate-action="update"/);
+  assert.match(driftHtml, /deadbeef → a1b2c3d4/);
 });
 
 test("manual-refinement-card renders direct HPC cluster submit button only in hpc-web mode", () => {

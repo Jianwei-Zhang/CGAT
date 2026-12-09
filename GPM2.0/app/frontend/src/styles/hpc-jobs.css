@@ -1415,6 +1415,35 @@
   padding: 20px;
   background: rgba(15, 23, 42, 0.72);
   backdrop-filter: blur(6px);
+  opacity: 1;
+  transition: opacity 220ms ease;
+}
+
+.hpc-gate-overlay.is-closing {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.hpc-gate-spinner {
+  display: inline-block;
+  width: 16px;
+  height: 16px;
+  border: 2px solid rgba(59, 130, 246, 0.24);
+  border-top-color: var(--accent, #3b82f6);
+  border-radius: 50%;
+  animation: hpc-gate-spin 0.75s linear infinite;
+}
+
+@keyframes hpc-gate-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.hpc-gate-ready-hint {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #10b981;
 }
 
 .hpc-gate-dialog {

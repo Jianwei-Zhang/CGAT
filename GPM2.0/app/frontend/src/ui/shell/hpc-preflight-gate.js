@@ -17,155 +17,252 @@ function escapeHtml(value) {
     .replaceAll('"', "&quot;");
 }
 
-export function evaluatePreflightGate(managedEnv, selfUpdate, runtimeVersion = "") {
-  const hasManager = Boolean(managedEnv?.hasCondaManager);
-  const preferredMgr = managedEnv?.preferredManager || "";
-  const mgrTool = (managedEnv?.envManagers || []).find((t) => t.name === preferredMgr)
-    || (managedEnv?.envManagers || []).find((t) => ["micromamba", "mamba", "conda"].includes(t.name));
-  const mgrVer = mgrTool?.version ? String(mgrTool.version).trim() : "";
+/**
+ * Evaluate each preflight row independently so rows can transition from
+ * spinning ("checking") -> green check ("ready") or action-needed ("missing" / "outdated")
+ * as each backend probe resolves.
+ */
+export function evaluatePreflightGate(
+  managedEnv,
+  selfUpdate,
+  runtimeVersion = "",
+  { envChecked = managedEnv != null, toolChecked = selfUpdate != null } = {},
+) {
+  // Row 1: Environment manager (micromamba / mamba / conda)
+  let rowManager;
+  if (!envChecked) {
+    rowManager = {
+      id: "manager",
+      labelZh: "环境管理工具 (micromamba)",
+      labelEn: "Environment Manager (micromamba)",
+      ok: false,
+      status: "checking",
+      detailZh: "检测中…",
+      detailEn: "Checking…",
+    };
+  } else {
+    const hasManager = Boolean(managedEnv?.hasCondaManager);
+    const preferredMgr = managedEnv?.preferredManager || "";
+    const mgrTool = (managedEnv?.envManagers || []).find((t) => t.name === preferredMgr)
+      || (managedEnv?.envManagers || []).find((t) => ["micromamba", "mamba", "conda"].includes(t.name));
+    const mgrVer = mgrTool?.version ? String(mgrTool.version).trim() : "";
+    rowManager = {
+      id: "manager",
+      labelZh: "环境管理工具 (micromamba)",
+      labelEn: "Environment Manager (micromamba)",
+      ok: hasManager,
+      status: hasManager ? "ready" : "missing",
+      detailZh: hasManager ? `${preferredMgr || mgrTool?.name || "conda"}${mgrVer ? ` · ${mgrVer}` : ""}` : "未安装",
+      detailEn: hasManager ? `${preferredMgr || mgrTool?.name || "conda"}${mgrVer ? ` · ${mgrVer}` : ""}` : "Not installed",
+    };
+  }
 
-  const rowManager = {
-    id: "manager",
-    labelZh: "环境管理工具 (micromamba)",
-    labelEn: "Environment Manager (micromamba)",
-    ok: hasManager,
-    status: hasManager ? "ready" : "missing",
-    detailZh: hasManager ? `${preferredMgr || mgrTool?.name || "conda"}${mgrVer ? ` · ${mgrVer}` : ""}` : "未安装",
-    detailEn: hasManager ? `${preferredMgr || mgrTool?.name || "conda"}${mgrVer ? ` · ${mgrVer}` : ""}` : "Not installed",
-  };
+  // Row 2: CGAT runtime environment (exists AND aligned with latest conda-spec.txt)
+  let rowEnv;
+  if (!envChecked) {
+    rowEnv = {
+      id: "env",
+      labelZh: "CGAT 运行环境 (cgat-server)",
+      labelEn: "CGAT Runtime Environment (cgat-server)",
+      ok: false,
+      status: "checking",
+      detailZh: "检测存在与版本对齐…",
+      detailEn: "Checking existence & spec alignment…",
+    };
+  } else {
+    const envInstalled = Boolean(managedEnv?.installed);
+    const envNeedsUpdate = Boolean(managedEnv?.needsUpdate);
+    const syncStatus = String(managedEnv?.syncStatus || (envInstalled ? "up_to_date" : "missing"));
+    const drift = managedEnv?.drift || {};
+    const expectedSha = drift.expectedSpecSha256 ? String(drift.expectedSpecSha256) : "";
+    const installedSha = drift.installedSpecSha256 ? String(drift.installedSpecSha256) : "";
+    const specAligned = !expectedSha || (installedSha && installedSha === expectedSha);
+    const envOk = envInstalled
+      && !envNeedsUpdate
+      && syncStatus === "up_to_date"
+      && specAligned
+      && !(drift.missingCommands || []).length;
 
-  const envInstalled = Boolean(managedEnv?.installed);
-  const envNeedsUpdate = Boolean(managedEnv?.needsUpdate);
-  const syncStatus = String(managedEnv?.syncStatus || (envInstalled ? "up_to_date" : "missing"));
-  const missingCmds = managedEnv?.drift?.missingCommands || [];
-  const envOk = envInstalled
-    && !envNeedsUpdate
-    && (syncStatus === "up_to_date" || (syncStatus === "unmanaged" && missingCmds.length === 0));
-  const envStatus = envOk ? "ready" : (!envInstalled ? "missing" : "outdated");
-  const shortSha = managedEnv?.drift?.installedSpecSha256
-    ? String(managedEnv.drift.installedSpecSha256).slice(0, 8)
-    : "";
-  const envDetailZh = envOk
-    ? (shortSha ? `最新 (${shortSha})` : "已就绪")
-    : !envInstalled
-      ? "未安装"
-      : (managedEnv?.drift?.reasons?.[0] || "与最新规格不一致，需更新");
-  const envDetailEn = envOk
-    ? (shortSha ? `Up to date (${shortSha})` : "Ready")
-    : !envInstalled
-      ? "Not installed"
-      : (managedEnv?.drift?.reasons?.[0] || "Update required");
+    const envStatus = envOk ? "ready" : (!envInstalled ? "missing" : "outdated");
+    const shortExp = expectedSha.slice(0, 8);
+    const shortInst = installedSha.slice(0, 8);
+    let detailZh;
+    let detailEn;
+    if (envOk) {
+      detailZh = shortInst ? `已对齐最新 (${shortInst})` : "已对齐最新";
+      detailEn = shortInst ? `Aligned (${shortInst})` : "Aligned";
+    } else if (!envInstalled) {
+      detailZh = "未安装";
+      detailEn = "Not installed";
+    } else if (shortInst && shortExp && shortInst !== shortExp) {
+      detailZh = `规格未对齐 (${shortInst} → ${shortExp})`;
+      detailEn = `Spec drift (${shortInst} → ${shortExp})`;
+    } else if ((drift.missingCommands || []).length > 0) {
+      detailZh = `缺少 ${drift.missingCommands.length} 个依赖命令`;
+      detailEn = `Missing ${drift.missingCommands.length} tools`;
+    } else {
+      detailZh = drift.reasons?.[0] || "未与最新环境对齐，需更新";
+      detailEn = drift.reasons?.[0] || "Not aligned with latest spec";
+    }
 
-  const rowEnv = {
-    id: "env",
-    labelZh: "CGAT 运行环境 (cgat-server)",
-    labelEn: "CGAT Runtime Environment (cgat-server)",
-    ok: envOk,
-    status: envStatus,
-    detailZh: envDetailZh,
-    detailEn: envDetailEn,
-  };
+    rowEnv = {
+      id: "env",
+      labelZh: "CGAT 运行环境 (cgat-server)",
+      labelEn: "CGAT Runtime Environment (cgat-server)",
+      ok: envOk,
+      status: envStatus,
+      detailZh,
+      detailEn,
+    };
+  }
 
-  const curVer = selfUpdate?.currentVersion || runtimeVersion || "";
-  const hasToolUpdate = Boolean(selfUpdate?.hasUpdate);
-  const rowTool = {
-    id: "tool",
-    labelZh: "CGAT 工具版本",
-    labelEn: "CGAT Tool Version",
-    ok: !hasToolUpdate,
-    status: hasToolUpdate ? "outdated" : "ready",
-    detailZh: hasToolUpdate
-      ? `v${curVer} → v${selfUpdate.latestVersion}`
-      : (curVer ? `最新 v${curVer}` : "最新"),
-    detailEn: hasToolUpdate
-      ? `v${curVer} → v${selfUpdate.latestVersion}`
-      : (curVer ? `Latest v${curVer}` : "Latest"),
-  };
+  // Row 3: CGAT Web / CLI tool version
+  let rowTool;
+  if (!toolChecked) {
+    rowTool = {
+      id: "tool",
+      labelZh: "CGAT 工具版本",
+      labelEn: "CGAT Tool Version",
+      ok: false,
+      status: "checking",
+      detailZh: "检查最新版本…",
+      detailEn: "Checking latest release…",
+    };
+  } else {
+    const curVer = selfUpdate?.currentVersion || runtimeVersion || "";
+    const hasToolUpdate = Boolean(selfUpdate?.hasUpdate);
+    rowTool = {
+      id: "tool",
+      labelZh: "CGAT 工具版本",
+      labelEn: "CGAT Tool Version",
+      ok: !hasToolUpdate,
+      status: hasToolUpdate ? "outdated" : "ready",
+      detailZh: hasToolUpdate
+        ? `v${curVer} → v${selfUpdate.latestVersion}`
+        : (curVer ? `最新 v${curVer}` : "最新"),
+      detailEn: hasToolUpdate
+        ? `v${curVer} → v${selfUpdate.latestVersion}`
+        : (curVer ? `Latest v${curVer}` : "Latest"),
+    };
+  }
 
   const rows = [rowManager, rowEnv, rowTool];
+  const checkingAny = rows.some((r) => r.status === "checking");
+  const needsInstall = !rowManager.ok && rowManager.status === "missing" || rowEnv.status === "missing";
+  const needsUpdate = rowEnv.status === "outdated" || rowTool.status === "outdated";
+  const actionMode = needsInstall && needsUpdate
+    ? "install_and_update"
+    : needsInstall
+      ? "install"
+      : needsUpdate
+        ? "update"
+        : "none";
+
   return {
-    allReady: rows.every((r) => r.ok),
-    needsInstall: !rowManager.ok || rowEnv.status === "missing",
-    needsUpdate: rowEnv.status === "outdated" || !rowTool.ok,
+    checkingAny,
+    allReady: !checkingAny && rows.every((r) => r.ok),
+    needsInstall,
+    needsUpdate,
+    actionMode,
     rows,
   };
 }
 
 export function renderPreflightGate(gateState, locale = "zh") {
   const isEn = locale === "en";
-  const checking = Boolean(gateState?.checking);
-  const evaluation = gateState?.evaluation || null;
-  const restartRequired = Boolean(gateState?.restartRequired);
-
-  if (!checking && evaluation?.allReady && !restartRequired) {
+  if (gateState?.dismissed && !gateState?.restartRequired) {
     return "";
   }
 
+  const evaluation = gateState?.evaluation || evaluatePreflightGate(null, null, "", { envChecked: false, toolChecked: false });
+  const restartRequired = Boolean(gateState?.restartRequired);
+  const closing = Boolean(gateState?.closing);
   const runningStep = gateState?.runningStep || "";
   const runningLabel = gateState?.runningLabel || "";
   const logText = gateState?.logText || "";
   const errorText = gateState?.error || "";
-  const busy = Boolean(runningStep || checking);
-  const rows = evaluation?.rows || [
-    { id: "manager", labelZh: "环境管理工具 (micromamba)", labelEn: "Environment Manager (micromamba)", ok: false, status: "checking", detailZh: "检测中…", detailEn: "Checking…" },
-    { id: "env", labelZh: "CGAT 运行环境 (cgat-server)", labelEn: "CGAT Runtime Environment (cgat-server)", ok: false, status: "checking", detailZh: "检测中…", detailEn: "Checking…" },
-    { id: "tool", labelZh: "CGAT 工具版本", labelEn: "CGAT Tool Version", ok: false, status: "checking", detailZh: "检测中…", detailEn: "Checking…" },
-  ];
+  const busy = Boolean(runningStep || evaluation.checkingAny);
 
-  const pillFor = (row) => {
+  const badgeFor = (row) => {
     const active =
       (runningStep === "install_micromamba" && row.id === "manager") ||
       ((runningStep === "install" || runningStep === "update_env") && row.id === "env") ||
       (runningStep === "self_update" && row.id === "tool");
     if (active) {
+      const updating = runningStep === "update_env" || runningStep === "self_update";
       return {
         cls: "hpc-pill-info",
-        text: runningStep === "update_env" || runningStep === "self_update"
-          ? (isEn ? "Updating…" : "更新中…")
-          : (isEn ? "Installing…" : "安装中…"),
-        icon: "●",
-        iconCls: "is-running",
+        text: updating ? (isEn ? "Updating…" : "更新中…") : (isEn ? "Installing…" : "安装中…"),
+        iconHtml: `<span class="hpc-gate-spinner" aria-hidden="true"></span>`,
       };
     }
     if (row.status === "checking") {
-      return { cls: "", text: isEn ? "Checking…" : "检测中…", icon: "○", iconCls: "is-pending" };
+      return {
+        cls: "",
+        text: isEn ? "Checking…" : "检测中…",
+        iconHtml: `<span class="hpc-gate-spinner" aria-hidden="true"></span>`,
+      };
     }
     if (row.ok) {
       return {
         cls: "hpc-pill-ok",
-        text: row.id === "manager" ? (isEn ? "Ready" : "已就绪") : (isEn ? "Latest" : "最新"),
-        icon: "✓",
-        iconCls: "is-ok",
+        text: row.id === "manager" ? (isEn ? "Ready" : "已就绪") : (isEn ? "Latest" : "已对齐最新"),
+        iconHtml: `<span class="hpc-gate-icon is-ok" aria-hidden="true">✓</span>`,
       };
     }
     if (row.status === "missing") {
-      return { cls: "hpc-pill-err", text: isEn ? "Not Installed" : "未安装", icon: "!", iconCls: "is-err" };
+      return {
+        cls: "hpc-pill-err",
+        text: isEn ? "Not Installed" : "未安装",
+        iconHtml: `<span class="hpc-gate-icon is-err" aria-hidden="true">!</span>`,
+      };
     }
-    return { cls: "hpc-pill-warn", text: isEn ? "Update Needed" : "需更新", icon: "↑", iconCls: "is-warn" };
+    return {
+      cls: "hpc-pill-warn",
+      text: isEn ? "Update Needed" : "需更新",
+      iconHtml: `<span class="hpc-gate-icon is-warn" aria-hidden="true">↑</span>`,
+    };
   };
 
-  const canInstall = !busy && Boolean(evaluation?.needsInstall);
-  const canUpdate = !busy && Boolean(evaluation?.needsUpdate);
+  let primaryBtnHtml = "";
+  if (restartRequired) {
+    primaryBtnHtml = `<button type="button" class="button project-primary" data-hpc-gate-reload>${isEn ? "Refresh Page" : "刷新页面"}</button>`;
+  } else if (evaluation.allReady) {
+    primaryBtnHtml = `<span class="hpc-gate-ready-hint">${isEn ? "All checks passed, entering…" : "全部检查通过，正在进入…"}</span>`;
+  } else if (runningStep) {
+    const label = runningStep === "update_env" || runningStep === "self_update"
+      ? (isEn ? "Updating…" : "更新中…")
+      : (isEn ? "Installing…" : "安装中…");
+    primaryBtnHtml = `<button type="button" class="button project-primary" data-hpc-gate-action disabled>${label}</button>`;
+  } else if (evaluation.checkingAny) {
+    primaryBtnHtml = `<button type="button" class="button ghost" disabled>${isEn ? "Checking…" : "正在检查…"}</button>`;
+  } else if (evaluation.actionMode === "install") {
+    primaryBtnHtml = `<button type="button" class="button project-primary" data-hpc-gate-action="install">${isEn ? "Install" : "安装"}</button>`;
+  } else if (evaluation.actionMode === "update") {
+    primaryBtnHtml = `<button type="button" class="button project-primary" data-hpc-gate-action="update">${isEn ? "Update" : "更新"}</button>`;
+  } else if (evaluation.actionMode === "install_and_update") {
+    primaryBtnHtml = `<button type="button" class="button project-primary" data-hpc-gate-action="install_and_update">${isEn ? "Install & Update" : "安装并更新"}</button>`;
+  }
 
   return `
-    <div class="hpc-gate-overlay" role="dialog" aria-modal="true" aria-labelledby="hpc-gate-title" data-hpc-preflight-gate>
+    <div class="hpc-gate-overlay${closing ? " is-closing" : ""}" role="dialog" aria-modal="true" aria-labelledby="hpc-gate-title" data-hpc-preflight-gate>
       <div class="hpc-gate-dialog">
         <header class="hpc-gate-header">
-          <h3 id="hpc-gate-title">${isEn ? "CGAT Startup Environment Check" : "CGAT 环境与版本检查"}</h3>
+          <h3 id="hpc-gate-title">${isEn ? "CGAT Preflight Check" : "CGAT 启动环境检查"}</h3>
           <p class="hpc-gate-subtitle">${isEn
-            ? "All tools and environments must be installed and up to date before entering."
-            : "环境工具、运行环境与工具版本全部就绪且为最新后，将自动进入页面。"}</p>
+            ? "Entering automatically once all checks turn green."
+            : "全部检查通过且与最新版本对齐后将自动进入页面。"}</p>
         </header>
 
         <div class="hpc-gate-list" role="list">
-          ${rows.map((row) => {
-            const p = pillFor(row);
+          ${evaluation.rows.map((row) => {
+            const b = badgeFor(row);
             return `
               <div class="hpc-gate-row" role="listitem" data-hpc-gate-row="${escapeHtml(row.id)}" data-status="${escapeHtml(row.status)}">
-                <span class="hpc-gate-icon ${p.iconCls}" aria-hidden="true">${p.icon}</span>
+                ${b.iconHtml}
                 <span class="hpc-gate-name">${escapeHtml(isEn ? row.labelEn : row.labelZh)}</span>
-                <span class="hpc-gate-detail">${escapeHtml(isEn ? row.detailEn : row.detailZh)}</span>
-                <span class="hpc-pill ${p.cls}">${escapeHtml(p.text)}</span>
+                <span class="hpc-gate-detail" title="${escapeHtml(isEn ? row.detailEn : row.detailZh)}">${escapeHtml(isEn ? row.detailEn : row.detailZh)}</span>
+                <span class="hpc-pill ${b.cls}">${escapeHtml(b.text)}</span>
               </div>
             `;
           }).join("")}
@@ -176,15 +273,15 @@ export function renderPreflightGate(gateState, locale = "zh") {
         ${restartRequired ? `
           <div class="hpc-gate-notice">
             ${isEn
-              ? "CGAT binary has been updated on disk. Please restart the `cgat` command on the server and refresh this page."
-              : "CGAT 新版本已下载并完成原子替换，请在服务器重启 `cgat` 进程后刷新本页面。"}
+              ? "CGAT binary updated on disk. Please restart `cgat` on the server, then click Refresh."
+              : "新版 CGAT 已写入磁盘，请在服务器重启 `cgat` 进程后点击「刷新页面」。"}
           </div>
         ` : ""}
 
         ${(runningLabel || logText) ? `
           <div class="hpc-gate-log-box">
             <div class="hpc-gate-log-head">
-              <span>${escapeHtml(runningLabel || (isEn ? "Execution Output" : "执行日志"))}</span>
+              <span>${escapeHtml(runningLabel || (isEn ? "Output" : "执行日志"))}</span>
               ${runningStep ? `<span class="hpc-pill hpc-pill-info">${isEn ? "Running" : "执行中"}</span>` : ""}
             </div>
             <pre class="hpc-log-pre hpc-gate-log-pre" data-hpc-gate-log>${escapeHtml(logText || (isEn ? "Waiting for output…" : "正在等待日志输出…"))}</pre>
@@ -192,20 +289,11 @@ export function renderPreflightGate(gateState, locale = "zh") {
         ` : ""}
 
         <footer class="hpc-gate-footer">
-          <button type="button" class="button ghost" data-hpc-gate-recheck ${busy ? "disabled" : ""}>
+          <button type="button" class="button ghost" data-hpc-gate-recheck ${busy || closing ? "disabled" : ""}>
             ${isEn ? "Re-check" : "重新检测"}
           </button>
           <div class="hpc-gate-actions">
-            ${restartRequired ? `
-              <button type="button" class="button project-primary" data-hpc-gate-reload>${isEn ? "Refresh Page" : "刷新页面"}</button>
-            ` : `
-              <button type="button" class="button ${canUpdate ? "project-primary" : "ghost"}" data-hpc-gate-update ${canUpdate ? "" : "disabled"}>
-                ${isEn ? "Update" : "更新"}
-              </button>
-              <button type="button" class="button ${canInstall ? "project-primary" : "ghost"}" data-hpc-gate-install ${canInstall ? "" : "disabled"}>
-                ${isEn ? "Install" : "安装"}
-              </button>
-            `}
+            ${primaryBtnHtml}
           </div>
         </footer>
       </div>
@@ -225,19 +313,23 @@ export function mountHpcPreflightGate(store) {
   }
 
   const state = {
-    checking: true,
+    envChecked: false,
+    toolChecked: false,
     managedEnv: null,
     selfUpdate: null,
-    evaluation: null,
+    evaluation: evaluatePreflightGate(null, null, "", { envChecked: false, toolChecked: false }),
     runningStep: "",
     runningLabel: "",
     runningJobId: "",
     logText: "",
     error: "",
     restartRequired: false,
+    closing: false,
+    dismissed: false,
   };
 
   let activeRunToken = 0;
+  let closeTimer = null;
 
   const render = () => {
     const locale = store.getState().locale || "zh";
@@ -248,16 +340,40 @@ export function mountHpcPreflightGate(store) {
     }
   };
 
-  const syncStoreAndEvaluate = (managedEnv, selfUpdate) => {
-    state.managedEnv = managedEnv;
-    state.selfUpdate = selfUpdate;
+  const recompute = () => {
     const runtimeVersion = globalThis.window?.__GPM_WEB_RUNTIME__?.version || "";
-    state.evaluation = evaluatePreflightGate(managedEnv, selfUpdate, runtimeVersion);
-    const prevJobs = store.getState().hpcJobs || {};
-    store.setState({
-      hpcJobs: { ...prevJobs, managedEnv },
-      hpcSelfUpdate: selfUpdate,
+    state.evaluation = evaluatePreflightGate(state.managedEnv, state.selfUpdate, runtimeVersion, {
+      envChecked: state.envChecked,
+      toolChecked: state.toolChecked,
     });
+    if (state.managedEnv) {
+      const prevJobs = store.getState().hpcJobs || {};
+      store.setState({ hpcJobs: { ...prevJobs, managedEnv: state.managedEnv } });
+    }
+    if (state.selfUpdate) {
+      store.setState({ hpcSelfUpdate: state.selfUpdate });
+    }
+    if (state.evaluation.allReady && !state.restartRequired && !state.runningStep) {
+      if (!state.dismissed && !state.closing) {
+        clearTimeout(closeTimer);
+        // Brief pause so user clearly sees all 3 rows turn from spinner to green ✓ before auto-closing
+        closeTimer = setTimeout(() => {
+          state.closing = true;
+          render();
+          closeTimer = setTimeout(() => {
+            state.dismissed = true;
+            state.closing = false;
+            render();
+          }, 220);
+        }, 420);
+      }
+    } else {
+      clearTimeout(closeTimer);
+      state.closing = false;
+      if (!state.evaluation.allReady || state.restartRequired) {
+        state.dismissed = false;
+      }
+    }
   };
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -289,58 +405,79 @@ export function mountHpcPreflightGate(store) {
   };
 
   const checkAll = async (forceUpdateCheck = false) => {
-    state.checking = true;
+    clearTimeout(closeTimer);
+    state.closing = false;
+    state.dismissed = false;
+    state.envChecked = false;
+    state.toolChecked = false;
     state.error = "";
+    recompute();
     render();
-    try {
-      const [managedEnv, selfUpdate] = await Promise.all([
-        fetchManagedEnvStatus(),
-        fetchSelfUpdateStatus(forceUpdateCheck).catch(() => null),
-      ]);
-      syncStoreAndEvaluate(managedEnv, selfUpdate);
-      state.checking = false;
 
-      // If an environment install/update job is already running on the server (e.g. after page reload),
-      // attach to it automatically so the user sees live progress instead of starting a duplicate.
-      if (!state.evaluation.allReady && !state.runningStep) {
-        const recent = await listHpcJobs(20).catch(() => ({ jobs: [] }));
-        const inFlight = (recent?.jobs || []).find(
-          (j) =>
-            !["succeeded", "failed", "cancelled"].includes(j.state) &&
-            ["env_install", "server_update"].includes(j.kind),
-        );
-        if (inFlight) {
-          const runToken = ++activeRunToken;
-          state.runningStep = inFlight.metadata?.envAction || (inFlight.kind === "server_update" ? "self_update" : "install");
-          state.runningLabel = inFlight.title || "正在执行环境任务…";
-          state.runningJobId = inFlight.id;
-          render();
-          const finalJob = await waitForJob(inFlight.id, runToken);
-          state.runningStep = "";
-          state.runningJobId = "";
-          if (finalJob?.state !== "succeeded") {
-            state.error = `任务执行未成功（${finalJob?.state || "unknown"}），请查看上方日志。`;
-          }
-          const [m2, u2] = await Promise.all([
-            fetchManagedEnvStatus().catch(() => state.managedEnv),
-            fetchSelfUpdateStatus(false).catch(() => state.selfUpdate),
-          ]);
-          syncStoreAndEvaluate(m2, u2);
+    const envPromise = fetchManagedEnvStatus()
+      .then((managedEnv) => {
+        state.managedEnv = managedEnv;
+        state.envChecked = true;
+        recompute();
+        render();
+      })
+      .catch((err) => {
+        state.envChecked = true;
+        state.error = err?.message || String(err);
+        recompute();
+        render();
+      });
+
+    const toolPromise = fetchSelfUpdateStatus(forceUpdateCheck)
+      .then((selfUpdate) => {
+        state.selfUpdate = selfUpdate;
+        state.toolChecked = true;
+        recompute();
+        render();
+      })
+      .catch(() => {
+        state.selfUpdate = null;
+        state.toolChecked = true;
+        recompute();
+        render();
+      });
+
+    await Promise.all([envPromise, toolPromise]);
+
+    // Auto-attach if an env install/update job is already running on the server
+    if (!state.evaluation.allReady && !state.runningStep) {
+      const recent = await listHpcJobs(20).catch(() => ({ jobs: [] }));
+      const inFlight = (recent?.jobs || []).find(
+        (j) =>
+          !["succeeded", "failed", "cancelled"].includes(j.state) &&
+          ["env_install", "server_update"].includes(j.kind),
+      );
+      if (inFlight) {
+        const runToken = ++activeRunToken;
+        state.runningStep = inFlight.metadata?.envAction || (inFlight.kind === "server_update" ? "self_update" : "install");
+        state.runningLabel = inFlight.title || "正在执行环境任务…";
+        state.runningJobId = inFlight.id;
+        render();
+        const finalJob = await waitForJob(inFlight.id, runToken);
+        state.runningStep = "";
+        state.runningJobId = "";
+        if (finalJob?.state !== "succeeded") {
+          state.error = `任务执行未成功（${finalJob?.state || "unknown"}），请查看上方日志。`;
         }
+        state.managedEnv = await fetchManagedEnvStatus().catch(() => state.managedEnv);
+        state.selfUpdate = await fetchSelfUpdateStatus(false).catch(() => state.selfUpdate);
+        recompute();
+        render();
       }
-    } catch (err) {
-      state.checking = false;
-      state.error = err?.message || String(err);
     }
-    render();
   };
 
-  const runInstallSequence = async () => {
+  const runRemediation = async () => {
     const runToken = ++activeRunToken;
     state.error = "";
     state.logText = "";
     try {
-      // Step 1: install micromamba if missing
+      // 1) Install micromamba if missing
       if (!state.managedEnv?.hasCondaManager) {
         state.runningStep = "install_micromamba";
         state.runningLabel = "正在安装环境管理工具 (micromamba)…";
@@ -355,18 +492,23 @@ export function mountHpcPreflightGate(store) {
           render();
           return;
         }
-        const m1 = await fetchManagedEnvStatus();
-        syncStoreAndEvaluate(m1, state.selfUpdate);
+        state.managedEnv = await fetchManagedEnvStatus();
+        recompute();
+        render();
       }
 
-      // Step 2: install cgat-server environment if missing
-      if (state.managedEnv?.hasCondaManager && !state.managedEnv?.installed) {
-        state.runningStep = "install";
-        state.runningLabel = "正在安装 CGAT 运行环境 (cgat-server)…";
+      // 2) Install or update cgat-server environment to align with latest spec
+      const envRow = state.evaluation.rows.find((r) => r.id === "env");
+      if (state.managedEnv?.hasCondaManager && envRow && !envRow.ok) {
+        const isUpdate = envRow.status === "outdated";
+        state.runningStep = isUpdate ? "update_env" : "install";
+        state.runningLabel = isUpdate
+          ? "正在将 cgat-server 环境更新至最新规格…"
+          : "正在安装 CGAT 运行环境 (cgat-server)…";
         state.logText = "";
         render();
         const res = await runManagedEnvAction({
-          action: "install",
+          action: isUpdate ? "update_env" : "install",
           manager: "auto",
           runOnLocal: true,
         });
@@ -374,60 +516,20 @@ export function mountHpcPreflightGate(store) {
         const job = await waitForJob(res.job.id, runToken);
         if (runToken !== activeRunToken) return;
         if (job?.state !== "succeeded") {
-          state.error = `cgat-server 环境安装失败（状态：${job?.state || "unknown"}），请查看日志后重试。`;
+          state.error = `cgat-server 环境${isUpdate ? "更新" : "安装"}失败（状态：${job?.state || "unknown"}），请查看日志后重试。`;
           state.runningStep = "";
           render();
           return;
         }
-      }
-
-      state.runningStep = "";
-      state.runningLabel = "";
-      state.runningJobId = "";
-      const [mFinal, uFinal] = await Promise.all([
-        fetchManagedEnvStatus(),
-        fetchSelfUpdateStatus(false).catch(() => state.selfUpdate),
-      ]);
-      syncStoreAndEvaluate(mFinal, uFinal);
-    } catch (err) {
-      state.runningStep = "";
-      state.error = err?.message || String(err);
-    }
-    render();
-  };
-
-  const runUpdateSequence = async () => {
-    const runToken = ++activeRunToken;
-    state.error = "";
-    state.logText = "";
-    try {
-      // 1) Update cgat-server environment if outdated/incomplete
-      if (state.managedEnv?.installed && state.managedEnv?.needsUpdate) {
-        state.runningStep = "update_env";
-        state.runningLabel = "正在更新 cgat-server 运行环境…";
+        state.managedEnv = await fetchManagedEnvStatus();
+        recompute();
         render();
-        const res = await runManagedEnvAction({
-          action: "update_env",
-          manager: "auto",
-          runOnLocal: true,
-        });
-        state.runningJobId = res.job.id;
-        const job = await waitForJob(res.job.id, runToken);
-        if (runToken !== activeRunToken) return;
-        if (job?.state !== "succeeded") {
-          state.error = `cgat-server 环境更新失败（状态：${job?.state || "unknown"}），请查看日志后重试。`;
-          state.runningStep = "";
-          render();
-          return;
-        }
-        const m1 = await fetchManagedEnvStatus();
-        syncStoreAndEvaluate(m1, state.selfUpdate);
       }
 
-      // 2) Update CGAT Web tool if new version available
+      // 3) Online self-update CGAT tool if newer version exists
       if (state.selfUpdate?.hasUpdate) {
         state.runningStep = "self_update";
-        state.runningLabel = `正在在线更新 CGAT 到 v${state.selfUpdate.latestVersion}…`;
+        state.runningLabel = `正在更新 CGAT 至 v${state.selfUpdate.latestVersion}…`;
         state.logText = "";
         render();
         const res = await applySelfUpdate({ source: "auto" });
@@ -446,11 +548,9 @@ export function mountHpcPreflightGate(store) {
       state.runningStep = "";
       state.runningLabel = "";
       state.runningJobId = "";
-      const [mFinal, uFinal] = await Promise.all([
-        fetchManagedEnvStatus().catch(() => state.managedEnv),
-        fetchSelfUpdateStatus(true).catch(() => state.selfUpdate),
-      ]);
-      syncStoreAndEvaluate(mFinal, uFinal);
+      state.managedEnv = await fetchManagedEnvStatus().catch(() => state.managedEnv);
+      state.selfUpdate = await fetchSelfUpdateStatus(false).catch(() => state.selfUpdate);
+      recompute();
     } catch (err) {
       state.runningStep = "";
       state.error = err?.message || String(err);
@@ -463,12 +563,8 @@ export function mountHpcPreflightGate(store) {
       void checkAll(true);
       return;
     }
-    if (event.target.closest("[data-hpc-gate-install]")) {
-      void runInstallSequence();
-      return;
-    }
-    if (event.target.closest("[data-hpc-gate-update]")) {
-      void runUpdateSequence();
+    if (event.target.closest("[data-hpc-gate-action]")) {
+      void runRemediation();
       return;
     }
     if (event.target.closest("[data-hpc-gate-reload]")) {
@@ -476,7 +572,7 @@ export function mountHpcPreflightGate(store) {
     }
   });
 
-  // Re-evaluate if backend pushes a self-update notification later
+  // If backend pushes a new version notification later, re-show the gate cleanly
   let lastLocale = store.getState().locale;
   let lastPush = store.getState().hpcSelfUpdate;
   store.subscribe((nextState) => {
@@ -484,14 +580,17 @@ export function mountHpcPreflightGate(store) {
       lastLocale = nextState.locale;
       render();
     }
-    if (nextState.hpcSelfUpdate && nextState.hpcSelfUpdate !== lastPush && !state.checking && !state.runningStep) {
+    if (
+      nextState.hpcSelfUpdate &&
+      nextState.hpcSelfUpdate !== lastPush &&
+      state.envChecked &&
+      state.toolChecked &&
+      !state.runningStep
+    ) {
       lastPush = nextState.hpcSelfUpdate;
-      if (state.managedEnv) {
-        const runtimeVersion = globalThis.window?.__GPM_WEB_RUNTIME__?.version || "";
-        state.selfUpdate = nextState.hpcSelfUpdate;
-        state.evaluation = evaluatePreflightGate(state.managedEnv, state.selfUpdate, runtimeVersion);
-        render();
-      }
+      state.selfUpdate = nextState.hpcSelfUpdate;
+      recompute();
+      render();
     }
   });
 
