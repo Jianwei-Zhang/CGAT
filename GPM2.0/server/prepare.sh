@@ -399,6 +399,11 @@ write_reference_segments_metadata() {
 
 collect_reference_chr_names() {
   local ref_fa="$1"
+  local ref_fai="${ref_fa}.fai"
+  if [[ -s "$ref_fai" && ! "$ref_fa" -nt "$ref_fai" ]]; then
+    awk -F '\t' '$1 != "" { print $1 }' "$ref_fai"
+    return 0
+  fi
   awk '
     /^>/ {
       name = substr($0, 2)
@@ -406,6 +411,102 @@ collect_reference_chr_names() {
       print name
     }
   ' "$ref_fa"
+}
+
+stage_datasets_parallel() {
+  local max_workers="$THREADS"
+  if (( max_workers > 6 )); then
+    max_workers=6
+  fi
+  if (( max_workers < 1 )); then
+    max_workers=1
+  fi
+
+  local -a fifo_pids=()
+  local active_count=0
+  local stage_rc=0
+  local use_wait_n=false
+  if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 3) )); then
+    use_wait_n=true
+  fi
+
+  local i ds_name ds_src ds_dst worker_pid rc
+  for i in "${!DATASET_NAMES[@]}"; do
+    ds_name="${DATASET_NAMES[$i]}"
+    ds_src="${DATASET_SRCS[$i]}"
+    ds_dst="$(cgat_workspace_path "${WORK_ROOT}" "data/datasets/${ds_name}.fa")"
+    (
+      trap - EXIT
+      set -euo pipefail
+      child_pid=""
+      cleanup_worker() {
+        if [[ -n "$child_pid" ]]; then
+          if command -v pkill >/dev/null 2>&1; then
+            pkill -P "$child_pid" 2>/dev/null || true
+          fi
+          kill "$child_pid" 2>/dev/null || true
+        fi
+        exit 143
+      }
+      trap cleanup_worker TERM INT
+      materialize_fasta_input "$ds_src" "$ds_dst" &
+      child_pid=$!
+      wait "$child_pid"
+      ensure_fai "$ds_dst" &
+      child_pid=$!
+      wait "$child_pid"
+    ) &
+    worker_pid=$!
+    fifo_pids+=("$worker_pid")
+    active_count=$((active_count + 1))
+
+    if (( active_count >= max_workers )); then
+      rc=0
+      if [[ "$use_wait_n" == "true" ]]; then
+        wait -n || rc=$?
+      else
+        wait "${fifo_pids[0]}" || rc=$?
+        fifo_pids=("${fifo_pids[@]:1}")
+      fi
+      active_count=$((active_count - 1))
+      if (( rc != 0 )); then
+        stage_rc="$rc"
+        break
+      fi
+    fi
+  done
+
+  if (( stage_rc == 0 )); then
+    if [[ "$use_wait_n" == "true" ]]; then
+      while (( active_count > 0 )); do
+        rc=0
+        wait -n || rc=$?
+        active_count=$((active_count - 1))
+        if (( rc != 0 )); then
+          stage_rc="$rc"
+          break
+        fi
+      done
+    else
+      for worker_pid in "${fifo_pids[@]}"; do
+        rc=0
+        wait "$worker_pid" || rc=$?
+        if (( rc != 0 )); then
+          stage_rc="$rc"
+          break
+        fi
+      done
+    fi
+  fi
+
+  if (( stage_rc != 0 )); then
+    local pid
+    for pid in $(jobs -p); do
+      kill "$pid" 2>/dev/null || true
+    done
+    wait 2>/dev/null || true
+    die "Dataset staging/indexing failed (exit code ${stage_rc})"
+  fi
 }
 
 write_package_metadata() {
@@ -1097,7 +1198,22 @@ if [[ -n "$BACKBONE" ]]; then
 fi
 REF_DST="$(cgat_workspace_path "${WORK_ROOT}" "data/reference/${REF_NAME}.fa")"
 materialize_fasta_input "$REF_SRC" "$REF_DST"
-ensure_fai "$REF_DST"
+ref_segments_dst="$(cgat_workspace_path "${WORK_ROOT}" "metadata/reference_segments.tsv")"
+if (( THREADS >= 2 )); then
+  ( trap - EXIT; set -euo pipefail; ensure_fai "$REF_DST" ) &
+  ref_fai_pid=$!
+  ( trap - EXIT; set -euo pipefail; write_reference_segments_metadata "$REF_DST" "$ref_segments_dst" ) &
+  ref_seg_pid=$!
+  ref_fai_rc=0
+  ref_seg_rc=0
+  wait "$ref_fai_pid" || ref_fai_rc=$?
+  wait "$ref_seg_pid" || ref_seg_rc=$?
+  (( ref_fai_rc == 0 )) || die "Failed to index reference FASTA: $REF_DST"
+  (( ref_seg_rc == 0 )) || die "Failed to scan reference segments: $REF_DST"
+else
+  ensure_fai "$REF_DST"
+  write_reference_segments_metadata "$REF_DST" "$ref_segments_dst"
+fi
 
 {
   printf 'reference_name\tspecies_name\tassembly_label\tfasta_relpath\tfai_relpath\n'
@@ -1108,8 +1224,6 @@ ensure_fai "$REF_DST"
     "data/reference/${REF_NAME}.fa" \
     "data/reference/${REF_NAME}.fa.fai"
 } > "$(cgat_workspace_path "${WORK_ROOT}" "metadata/reference.tsv")"
-
-write_reference_segments_metadata "$REF_DST" "$(cgat_workspace_path "${WORK_ROOT}" "metadata/reference_segments.tsv")"
 REFINEMENT_CONFIG_ARGS=(--configure-prepare --server-dir "$WORK_ROOT")
 if [[ "${#HIFI_SRCS[@]}" -gt 0 ]]; then REFINEMENT_CONFIG_ARGS+=(--hifi "${HIFI_SRCS[@]}"); fi
 if [[ "${#ONT_SRCS[@]}" -gt 0 ]]; then REFINEMENT_CONFIG_ARGS+=(--ont "${ONT_SRCS[@]}"); fi
@@ -1146,19 +1260,16 @@ write_prepare_options_metadata \
   "$self_alignment_scope" \
   "$cross_alignment_scope"
 
+stage_datasets_parallel
+
 {
   printf 'dataset_name\tassembler\tassembler_version\tfasta_relpath\tfai_relpath\tself_alignment_available\n'
   for i in "${!DATASET_NAMES[@]}"; do
     ds_name="${DATASET_NAMES[$i]}"
-    ds_src="${DATASET_SRCS[$i]}"
-    ds_dst="$(cgat_workspace_path "${WORK_ROOT}" "data/datasets/${ds_name}.fa")"
     self_alignment_available="true"
     if [[ "$SKIP_SELF" == "true" ]]; then
       self_alignment_available="false"
     fi
-
-    materialize_fasta_input "$ds_src" "$ds_dst"
-    ensure_fai "$ds_dst"
 
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
       "$ds_name" \

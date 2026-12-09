@@ -14,6 +14,7 @@ import json
 import os
 import selectors
 import signal
+import stat
 import statistics
 import subprocess
 import time
@@ -43,16 +44,55 @@ class AlignmentPlan:
     checkpoint_without_tasks: bool
 
 
+def _fai_record_lengths(fasta: Path) -> list[int] | None:
+    """Return per-record base lengths from a fresh regular `<fasta>.fai`, or None to fall back."""
+    fai = fasta.with_name(f"{fasta.name}.fai")
+    try:
+        fasta_stat = fasta.stat()
+        fai_stat = fai.stat()
+    except OSError:
+        return None
+    if (not stat.S_ISREG(fai_stat.st_mode)
+            or fai_stat.st_size < 1
+            or fai_stat.st_mtime_ns < fasta_stat.st_mtime_ns):
+        return None
+    lengths: list[int] = []
+    try:
+        with fai.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                stripped = line.rstrip("\r\n")
+                if not stripped:
+                    return None
+                cols = stripped.split("\t")
+                if len(cols) < 2 or not cols[0]:
+                    return None
+                length = int(cols[1])
+                if length < 0:
+                    return None
+                lengths.append(length)
+    except (OSError, UnicodeError, ValueError):
+        return None
+    return lengths or None
+
+
 def query_threads(fasta: Path, engine: str, budget: int) -> int:
     if engine != "minimap2":
         return budget
     # Minimap2 distributes query records, not pieces of a single chromosome.
+    lengths = _fai_record_lengths(fasta)
+    if lengths is not None:
+        return max(1, min(budget, len(lengths)))
     with fasta.open("rb") as handle:
         count = sum(line.startswith(b">") for line in handle)
     return max(1, min(budget, count))
 
 
 def query_profile(fasta: Path) -> tuple[int, float]:
+    lengths = _fai_record_lengths(fasta)
+    if lengths is not None:
+        total = sum(lengths)
+        if total >= 1:
+            return total, max(lengths) / total
     lengths = []
     with fasta.open("rb") as handle:
         for line in handle:

@@ -72,6 +72,92 @@ LGZ_CACHE_MARKERS = {
 
 STAGE_CACHE_MARKERS = {**LGZ_CACHE_MARKERS, "degap_gapfill": ("DEGAP gapfill cache hit:",)}
 
+REF_MAX_CONCURRENT_ENV = "GPM_REF_MAX_CONCURRENT"
+REF_MAX_CONCURRENT_CAP = 4
+REF_THREADS_PER_WORKER = 8
+REF_MIN_RSS_BYTES = 2 * (1 << 30)
+REF_RSS_MULTIPLIER = 10
+REF_HEADROOM_FRACTION = 0.80
+
+
+def _reference_fasta_size_bytes(server_dir: Path) -> int | None:
+    ref_tsv = workspace_join(server_dir, "metadata/reference.tsv")
+    if not ref_tsv.is_file():
+        return None
+    try:
+        with ref_tsv.open(newline="", encoding="utf-8") as handle:
+            row = next(csv.DictReader(handle, delimiter="\t"), None)
+        if not row or not row.get("fasta_relpath"):
+            return None
+        ref_path = workspace_join(server_dir, row["fasta_relpath"])
+        if not ref_path.is_file():
+            return None
+        size = ref_path.stat().st_size
+        return size if size > 0 else None
+    except (OSError, UnicodeError, csv.Error, ValueError):
+        return None
+
+
+def _discover_memory_headroom_bytes() -> int | None:
+    """Return conservative scheduler-agnostic available memory headroom bytes, or None if unknown."""
+    try:
+        from dynamic_resources import discover_sample
+    except ImportError:
+        try:
+            from .dynamic_resources import discover_sample
+        except ImportError:
+            return None
+    try:
+        sample = discover_sample()
+    except (OSError, ValueError, RuntimeError):
+        return None
+    if sample is None:
+        return None
+    candidates = [
+        value for value in (
+            getattr(sample, "own", None),
+            getattr(sample, "bound", None),
+            getattr(sample, "host", None),
+            getattr(sample, "limit", None),
+        )
+        if type(value) is int and value >= 0
+    ]
+    if not candidates:
+        return None
+    room = min(candidates)
+    return room if room > 0 else 0
+
+
+def ref_concurrency_limit(
+    pending_count: int,
+    thread_budget: int,
+    ref_size_bytes: int | None,
+    headroom_bytes: int | None,
+    *,
+    env: dict[str, str] | None = None,
+) -> int:
+    """Compute conservative memory-safe concurrency K for consecutive `ref:*` units."""
+    if pending_count <= 1 or thread_budget < 2:
+        return 1
+    source_env = os.environ if env is None else env
+    override_raw = source_env.get(REF_MAX_CONCURRENT_ENV, "").strip()
+    if override_raw:
+        if (not override_raw.isascii() or not override_raw.isdecimal()
+                or int(override_raw) < 1):
+            raise RunnerError(f"invalid {REF_MAX_CONCURRENT_ENV}: {override_raw!r}")
+        return max(1, min(pending_count, thread_budget, int(override_raw)))
+    if ref_size_bytes is None or ref_size_bytes < 1:
+        return 1
+    if headroom_bytes is None or headroom_bytes < 1:
+        return 1
+    est_per_proc = max(REF_MIN_RSS_BYTES, int(ref_size_bytes * REF_RSS_MULTIPLIER))
+    usable_bytes = int(headroom_bytes * REF_HEADROOM_FRACTION)
+    mem_cap = usable_bytes // est_per_proc
+    if mem_cap < 2:
+        return 1
+    cpu_cap = max(1, thread_budget // REF_THREADS_PER_WORKER)
+    return max(1, min(pending_count, REF_MAX_CONCURRENT_CAP, mem_cap, cpu_cap))
+
 class RunnerError(RuntimeError):
     """Raised for an invalid plan, lock, or execution state."""
 
@@ -514,7 +600,26 @@ class Runner:
             self.refinement_stop_timer = None
         self.refinement_child = None
 
-    def _run_alignment_group(self, units: list[PlanUnit], plans: dict[str, AlignmentPlan], threads: int) -> int:
+    def _ref_concurrency(self, pending_count: int, budget: int) -> int:
+        if pending_count <= 1 or budget < 2:
+            return 1
+        env = {**os.environ, **self.child_environment}
+        if env.get(REF_MAX_CONCURRENT_ENV, "").strip():
+            return ref_concurrency_limit(pending_count, budget, None, None, env=env)
+        ref_size = _reference_fasta_size_bytes(self.server_dir)
+        if ref_size is None:
+            return 1
+        headroom = _discover_memory_headroom_bytes()
+        return ref_concurrency_limit(pending_count, budget, ref_size, headroom, env=env)
+
+    def _run_alignment_group(
+        self,
+        units: list[PlanUnit],
+        plans: dict[str, AlignmentPlan],
+        threads: int,
+        *,
+        ref_max_concurrent: int | None = None,
+    ) -> int:
         """Run independent leaf commands; publish checkpoints per original unit."""
         budget = _available_threads(threads)
         by_id = {unit.unit_id: unit for unit in units}
@@ -572,18 +677,23 @@ class Runner:
             tasks.extend(unit_tasks)
         if not tasks:
             return 0
-        exclusive_ref = units[0].unit_id.startswith("ref:")
-        if exclusive_ref:
-            # Only this DS is admitted. Ignore the prepared query-count CPU cap,
-            # not the allocation affinity, task lifecycle or checkpoint contract.
-            assert len(units) == 1
-            tasks = [replace(task, max_threads=budget, max_concurrent=1) for task in tasks]
-        dispatcher = AdaptiveDispatcher() if not exclusive_ref and any(
+        is_ref_group = units[0].unit_id.startswith("ref:")
+        effective_ref_k = 1
+        if is_ref_group:
+            effective_ref_k = max(1, min(len(tasks), budget, ref_max_concurrent or 1))
+            if effective_ref_k == 1:
+                # Only this DS is admitted. Ignore the prepared query-count CPU cap,
+                # not the allocation affinity, task lifecycle or checkpoint contract.
+                tasks = [replace(task, max_threads=budget, max_concurrent=1) for task in tasks]
+            else:
+                tasks = [replace(task, max_threads=budget, max_concurrent=effective_ref_k) for task in tasks]
+        dispatcher = AdaptiveDispatcher() if not is_ref_group and any(
             task.largest_fraction is not None for task in tasks
         ) else None
         allocations = {}
         peak_rss: dict[str, float] = {}
-        self._event("PARALLEL", None, f"alignment_tasks={len(tasks)} thread_budget={budget}")
+        ref_tag = f" ref_max_concurrent={effective_ref_k}" if is_ref_group and effective_ref_k > 1 else ""
+        self._event("PARALLEL", None, f"alignment_tasks={len(tasks)} thread_budget={budget}{ref_tag}")
 
         def start(task, allocation):
             unit = by_id[task.unit_id]
@@ -871,20 +981,48 @@ class Runner:
                     if first_plan is not None:
                         group = [unit]
                         plans = {unit.unit_id: first_plan}
-                        # Admit only the current reference dataset; other stages share the pool.
-                        for candidate in (() if kind == "ref" else self.units[unit_index + 1:]):
-                            if self.from_stage is not None:
-                                break
-                            if candidate.unit_id.split(":", 1)[0] != kind:
-                                break
-                            candidate_plan = load_task_plan(self.server_dir, candidate.unit_id, candidate.command_relpath)
-                            if candidate_plan is None:
-                                break
-                            group.append(candidate)
-                            plans[candidate.unit_id] = candidate_plan
+                        ref_max_concurrent = None
+                        group_threads = int(threads) if threads != "unknown" else 1
+                        if kind == "ref":
+                            if self.from_stage is None:
+                                ref_candidates = [unit]
+                                ref_plans = {unit.unit_id: first_plan}
+                                for candidate in self.units[unit_index + 1:]:
+                                    if candidate.unit_id.split(":", 1)[0] != "ref":
+                                        break
+                                    candidate_plan = load_task_plan(
+                                        self.server_dir, candidate.unit_id, candidate.command_relpath
+                                    )
+                                    if candidate_plan is None:
+                                        break
+                                    ref_candidates.append(candidate)
+                                    ref_plans[candidate.unit_id] = candidate_plan
+                                ref_max_concurrent = self._ref_concurrency(
+                                    len(ref_candidates), _available_threads(group_threads)
+                                )
+                                if ref_max_concurrent >= 2:
+                                    group = ref_candidates
+                                    plans = ref_plans
+                            else:
+                                ref_max_concurrent = 1
+                        else:
+                            for candidate in self.units[unit_index + 1:]:
+                                if self.from_stage is not None:
+                                    break
+                                if candidate.unit_id.split(":", 1)[0] != kind:
+                                    break
+                                candidate_plan = load_task_plan(
+                                    self.server_dir, candidate.unit_id, candidate.command_relpath
+                                )
+                                if candidate_plan is None:
+                                    break
+                                group.append(candidate)
+                                plans[candidate.unit_id] = candidate_plan
                         from contextlib import nullcontext
                         with telemetry.phase(unit.unit_id, "alignment_group") if telemetry else nullcontext() as phase:
-                            result = self._run_alignment_group(group, plans, int(threads))
+                            result = self._run_alignment_group(
+                                group, plans, group_threads, ref_max_concurrent=ref_max_concurrent
+                            )
                             if phase and result:
                                 phase["status"] = "interrupted" if self.received_signal else "failed"
                         handled.update(candidate.unit_id for candidate in group)
