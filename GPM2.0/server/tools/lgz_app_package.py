@@ -416,12 +416,59 @@ def write_manifest(staging_root: Path, package_mode: str, include_fasta: bool, f
 OPTIONAL_METADATA = ("reference_segments.tsv", "annotation_library_snapshot.json", "degap_gapfill.json")
 
 
-def delivered_alignment_policy(sidecar: Path, staged_paf: Path, *, source_paf: Path | None = None, input_stamps=None) -> dict:
+def _outer_ref_alignment_seals(source_root: Path) -> tuple[dict[Path, list[int]], dict[Path, str]]:
+    """Collect (size, mtime_ns) stamps (and any recorded hashes) from succeeded outer ref:* checkpoints."""
+    stamps: dict[Path, list[int]] = {}
+    hashes: dict[Path, str] = {}
+    cp_dir = workspace_join(source_root, ".run_all/checkpoints")
+    if not cp_dir.is_dir() or cp_dir.is_symlink():
+        return stamps, hashes
+    for cp_path in sorted(cp_dir.glob("*.json")):
+        if cp_path.is_symlink() or not cp_path.is_file():
+            continue
+        try:
+            cp = json.loads(cp_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(cp, dict) or cp.get("status") != "success" or cp.get("kind") != "reference_alignment":
+            continue
+        outputs = cp.get("outputs")
+        if not isinstance(outputs, list):
+            continue
+        for entry in outputs:
+            if not isinstance(entry, dict):
+                continue
+            rel = entry.get("path")
+            if not isinstance(rel, str) or not rel.endswith("result.paf"):
+                continue
+            target = (Path(rel) if Path(rel).is_absolute() else workspace_join(source_root, rel)).resolve()
+            size = entry.get("size")
+            mtime_ns = entry.get("mtime_ns")
+            if (
+                type(size) is int
+                and type(mtime_ns) is int
+                and size >= 0
+            ):
+                stamps.setdefault(target, [size, mtime_ns])
+            sha = entry.get("sha256")
+            if isinstance(sha, str) and len(sha) == 64:
+                hashes.setdefault(target, sha)
+    return stamps, hashes
+
+
+def delivered_alignment_policy(
+    sidecar: Path,
+    staged_paf: Path,
+    *,
+    source_paf: Path | None = None,
+    input_stamps=None,
+    input_hashes=None,
+) -> dict:
     """Keep optional execution policy, bound to the bytes actually delivered."""
     try:
-        from runtime_verification import verify_sealed_file
+        from runtime_verification import strict_verify, verify_sealed_file
     except ModuleNotFoundError:
-        from .runtime_verification import verify_sealed_file
+        from .runtime_verification import strict_verify, verify_sealed_file
     limit = 64 * 1024 * 1024
     if sidecar.is_symlink() or not sidecar.is_file() or sidecar.stat().st_size > limit:
         raise ValueError("invalid/oversized alignment policy receipt")
@@ -433,7 +480,17 @@ def delivered_alignment_policy(sidecar: Path, staged_paf: Path, *, source_paf: P
             or not isinstance(value.get("policy"), str) or not value["policy"]):
         raise ValueError("alignment policy does not bind the delivered complete PAF")
     expected_sha = value.get("output_sha256")
-    stamp = input_stamps.get(source_paf.resolve()) if (input_stamps and source_paf is not None) else None
+    if strict_verify():
+        if not verify_sealed_file(staged_paf, expected_sha, strict=True, check_header=True, hasher=sha256_file):
+            raise ValueError("alignment policy does not bind the delivered complete PAF")
+        return value
+    source_resolved = source_paf.resolve() if source_paf is not None else None
+    sealed_sha = input_hashes.get(source_resolved) if (input_hashes and source_resolved is not None) else None
+    if sealed_sha is not None and sealed_sha != expected_sha:
+        if not verify_sealed_file(staged_paf, expected_sha, strict=True, check_header=True, hasher=sha256_file):
+            raise ValueError("alignment policy does not bind the delivered complete PAF")
+        return value
+    stamp = input_stamps.get(source_resolved) if (input_stamps and source_resolved is not None) else None
     if source_paf is not None and stamp is not None:
         if (
             not verify_sealed_file(source_paf, expected_sha, stamp=stamp, check_header=True, hasher=sha256_file)
@@ -554,15 +611,32 @@ def build(source_root: Path, staging_root: Path, include_fasta: bool, *, include
             load_donor_freeze_seal,
             load_stage_checkpoint_seal,
             resolve_sealed_sha256,
+            strict_verify,
         )
     except ModuleNotFoundError:
         from .runtime_verification import (
             load_donor_freeze_seal,
             load_stage_checkpoint_seal,
             resolve_sealed_sha256,
+            strict_verify,
         )
-    freeze_seal = load_donor_freeze_seal(source_root, hasher=sha256_file)
-    in_stamps = freeze_seal["input_stamps"] if freeze_seal is not None else {}
+    freeze_seal = load_donor_freeze_seal(source_root, hasher=sha256_file) if not strict_verify() else None
+    finalize_seal = load_stage_checkpoint_seal(source_root, "finalize", hasher=sha256_file) if not strict_verify() else None
+    in_stamps: dict[Path, list[int]] = {}
+    in_hashes: dict[Path, str] = {}
+    if not strict_verify():
+        for seal in (freeze_seal, finalize_seal):
+            if seal is None:
+                continue
+            in_stamps.update(seal["input_stamps"])
+            in_stamps.update(seal["output_stamps"])
+            in_hashes.update(seal["input_hashes"])
+            in_hashes.update(seal["output_hashes"])
+        outer_stamps, outer_hashes = _outer_ref_alignment_seals(source_root)
+        for path_key, stamp in outer_stamps.items():
+            in_stamps.setdefault(path_key, stamp)
+        for path_key, sha in outer_hashes.items():
+            in_hashes.setdefault(path_key, sha)
     alignment_policies = []
     for result in sorted((workspace_join(source_root, "runs")).rglob("result.paf")):
         relpath = Path("runs") / result.relative_to(workspace_join(source_root, "runs"))
@@ -573,7 +647,13 @@ def build(source_root: Path, staging_root: Path, include_fasta: bool, *, include
         if sidecar.exists() or sidecar.is_symlink():
             alignment_policies.append({
                 "result_paf": relpath.as_posix(),
-                "policy": delivered_alignment_policy(sidecar, target, source_paf=result, input_stamps=in_stamps),
+                "policy": delivered_alignment_policy(
+                    sidecar,
+                    target,
+                    source_paf=result,
+                    input_stamps=in_stamps,
+                    input_hashes=in_hashes,
+                ),
             })
     if alignment_policies:
         (workspace_join(staging_root, "metadata/alignment_provenance.json")).write_text(json.dumps(
@@ -590,11 +670,35 @@ def build(source_root: Path, staging_root: Path, include_fasta: bool, *, include
         copy_file(source_root, staging_root, final_relpath)
         if (workspace_join(source_root, final_relpath + ".fai")).is_file():
             copy_file(source_root, staging_root, final_relpath + ".fai")
-    finalize_seal = load_stage_checkpoint_seal(source_root, "finalize", hasher=sha256_file)
     q4_hash = resolve_sealed_sha256(q4_source, seal=finalize_seal, hasher=sha256_file)
     project_locator_paths(staging_root)
-    from server_source_identity import original_bindings, write_map
-    write_map(staging_root, original_bindings(source_root, source_lengths) if server_sources is None else server_sources)
+    from server_source_identity import original_bindings, read_rows as read_source_rows, write_map
+    if server_sources is not None:
+        bindings = server_sources
+    elif not strict_verify() and freeze_seal is not None:
+        try:
+            from workspace_layout import relative_path
+        except ModuleNotFoundError:
+            from .workspace_layout import relative_path
+        cached_digests: dict[Path, str] = {}
+        bindings = []
+        for row in read_source_rows(layout.path("metadata/source_seq_locator.tsv")):
+            key = row["dataset_name"], row["seq_name"]
+            source = layout.path(relative_path(row["fasta_relpath"]))
+            resolved_src = source.resolve(strict=True)
+            digest_hex = cached_digests.get(resolved_src)
+            if digest_hex is None:
+                digest_hex = resolve_sealed_sha256(source, seal=freeze_seal, hasher=sha256_file)
+                cached_digests[resolved_src] = digest_hex
+            bindings.append({
+                "dataset": key[0],
+                "contig": key[1],
+                "length": source_lengths[key],
+                "fasta_sha256": digest_hex,
+            })
+    else:
+        bindings = original_bindings(source_root, source_lengths)
+    write_map(staging_root, bindings)
     if app_schema == "6":
         for rel in ("metadata/backbone_entry.json", "metadata/backbone_comparison.json"):
             copy_file(source_root, staging_root, rel)

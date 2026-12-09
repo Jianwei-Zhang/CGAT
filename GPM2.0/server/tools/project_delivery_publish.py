@@ -68,6 +68,35 @@ def _identity(path, record=None):
     return sha256_file(path) if path.exists() else None
 
 
+def _recover_identity(path, *records):
+    if path.is_symlink() or path.exists() and not path.is_file():
+        raise PublicationError(f"expected a regular project delivery file: {path}")
+    if not path.exists():
+        return None
+    if not strict_verify():
+        st = path.stat()
+        matched = {
+            record["sha256"]
+            for record in records
+            if isinstance(record, dict)
+            and (st.st_size, st.st_mtime_ns) == (record.get("size_bytes"), record.get("mtime_ns"))
+            and isinstance(record.get("sha256"), str)
+        }
+        if len(matched) == 1:
+            return next(iter(matched))
+    return sha256_file(path)
+
+
+def _verify_backup(source: Path, expected_sha: str, record=None) -> bool:
+    if source.is_symlink() or not source.is_file():
+        return False
+    if not strict_verify() and isinstance(record, dict):
+        expected_size = record.get("size_bytes")
+        if isinstance(expected_size, int) and not isinstance(expected_size, bool) and expected_size >= 0:
+            return source.stat().st_size == expected_size
+    return _identity(source) == expected_sha
+
+
 def _names(layout, fmt):
     if fmt not in ("zip", "tar.gz") or not layout.result_prefix:
         raise PublicationError("invalid project delivery format or layout")
@@ -103,17 +132,19 @@ def _recover(home, dest, names):
             raise PublicationError("missing project recovery directory")
         new = _checked_receipt(tx["new"], names)
         old = _checked_receipt(tx["old"], names)
+        old_files = (tx.get("old") or {}).get("files", {})
+        new_files = (tx.get("new") or {}).get("files", {})
         if prior != tx["new"]:
             for key, name in names.items():
                 target = dest / name
-                seen = _identity(target)
+                seen = _recover_identity(target, old_files.get(key), new_files.get(key))
                 if seen == old.get(key):
                     continue
                 if seen != new.get(key) or seen is None:
                     raise PublicationError(f"project archive changed during recovery: {name}")
                 if key in old:
                     source = backup / key
-                    if _identity(source) != old[key]:
+                    if not _verify_backup(source, old[key], old_files.get(key)):
                         raise PublicationError("old project archive backup does not verify")
                     # Keep the recovery inode available even if another crash interrupts rollback.
                     with tempfile.TemporaryDirectory(dir=backup) as tmp:
@@ -191,6 +222,9 @@ def _sealed_stage_inventory(layout, stage: Path, freeze_seal, finalize_seal, bas
         if finalize_seal is not None and src_resolved in finalize_seal["output_hashes"]:
             expected_sha = finalize_seal["output_hashes"][src_resolved]
             expected_stamp = finalize_seal["output_stamps"].get(src_resolved)
+        elif finalize_seal is not None and src_resolved in finalize_seal["input_hashes"]:
+            expected_sha = finalize_seal["input_hashes"][src_resolved]
+            expected_stamp = finalize_seal["input_stamps"].get(src_resolved)
         elif freeze_seal is not None:
             if src_resolved in freeze_seal["input_hashes"]:
                 expected_sha = freeze_seal["input_hashes"][src_resolved]
@@ -240,9 +274,13 @@ def publish_pair(root, lock, stages, patch, patch_sha):
     gap_variants = {}
     tel_versions = {}
     tel_batch = None
+    patch_stamp = None
+    key = None
     if patch is not None:
-        if _identity(patch) != patch_sha or not patch_sha:
+        if _identity(patch, (prev or {}).get("files", {}).get("auto")) != patch_sha or not patch_sha:
             raise PublicationError("project delivery automatic patch identity changed")
+        patch_st = patch.stat()
+        patch_stamp = [patch_st.st_size, patch_st.st_mtime_ns]
         with zipfile.ZipFile(patch) as archive:
             patch_index = json.loads(archive.read(PATCH_INDEX).decode("utf-8"))
         version = patch_index.get("schema_version")
@@ -264,19 +302,24 @@ def publish_pair(root, lock, stages, patch, patch_sha):
             raise PublicationError(f"unsupported automatic patch schema_version: {version!r}")
     elif patch_sha is not None or prev and "auto" in prev["files"]:
         raise PublicationError("missing previously committed automatic patch")
-    else:
-        app_base_sha = sha256_file(stages["full"] / FINAL_PATH)
-        key = generation_v2(baseline_only_descriptor(baseline, app_base_sha, _origin_descriptor(layout)))
 
     # Report timestamps do not make a new scientific generation. Baseline input/metadata
     # drift, however, cannot be silently adopted under the old immutable version.
     freeze_seal = load_donor_freeze_seal(layout.root, hasher=sha256_file) if not strict_verify() else None
     finalize_seal = load_stage_checkpoint_seal(layout.root, "finalize", hasher=sha256_file) if not strict_verify() else None
     stage_stats_before = {mode: _stage_tree_stats(stage) for mode, stage in stages.items()} if not strict_verify() else None
-    inputs = {
-        mode: fingerprint(_sealed_stage_inventory(layout, stage, freeze_seal, finalize_seal, baseline["assembly_sha256"]))
+    stage_inventories = {
+        mode: _sealed_stage_inventory(layout, stage, freeze_seal, finalize_seal, baseline["assembly_sha256"])
         for mode, stage in stages.items()
     }
+    inputs = {mode: fingerprint(inv) for mode, inv in stage_inventories.items()}
+    if key is None:
+        app_base_sha = (
+            stage_inventories["full"][FINAL_PATH]
+            if (not strict_verify() and FINAL_PATH in stage_inventories["full"])
+            else sha256_file(stages["full"] / FINAL_PATH)
+        )
+        key = generation_v2(baseline_only_descriptor(baseline, app_base_sha, _origin_descriptor(layout)))
     if prev and prev["inputs"] != inputs:
         raise PublicationError("LGZ delivery payload changed since this job was published")
     if prev and prev["generation"] == key:
@@ -305,7 +348,16 @@ def publish_pair(root, lock, stages, patch, patch_sha):
             with tempfile.TemporaryDirectory(dir=pending) as scratch:
                 staged = Path(scratch) / layout.root.name
                 shutil.copytree(stage, staged, copy_function=os.link, symlinks=True)
-                manifest = project_payload(staged, mode, baseline, patch, patch_sha=patch_sha, reference_sources=reference_sources)
+                manifest = project_payload(
+                    staged,
+                    mode,
+                    baseline,
+                    patch,
+                    patch_sha=patch_sha,
+                    reference_sources=reference_sources,
+                    known_hashes=stage_inventories[mode] if not strict_verify() else None,
+                    patch_stamp=patch_stamp if not strict_verify() else None,
+                )
                 if manifest["generation"] != key:
                     raise PublicationError("Full and Light do not represent the same project generation")
                 _stage_final_report(layout.root, staged, report, report_files)
@@ -315,7 +367,13 @@ def publish_pair(root, lock, stages, patch, patch_sha):
                 files[mode] = {"file": names[mode], "size_bytes": archive.stat().st_size, "sha256": proof.sha256, "mtime_ns": archive.stat().st_mtime_ns}
         if patch is not None:
             os.link(patch, pending / names["auto"])
-            files["auto"] = {"file": names["auto"], "size_bytes": patch.stat().st_size, "sha256": patch_sha}
+            patch_st = patch.stat()
+            files["auto"] = {
+                "file": names["auto"],
+                "size_bytes": patch_st.st_size,
+                "sha256": patch_sha,
+                "mtime_ns": patch_st.st_mtime_ns,
+            }
         if strict_verify():
             if {m: fingerprint(inventory(s)["files"]) for m, s in stages.items()} != inputs:
                 raise PublicationError("LGZ staging changed during project archive construction")

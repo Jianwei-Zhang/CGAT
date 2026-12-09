@@ -192,13 +192,30 @@ class _CountWritten:
         return written
 
 
+DEFAULT_ARCHIVE_COMPRESS_LEVEL = "1"
+ARCHIVE_COMPRESS_LEVEL_ENV = "GPM_ARCHIVE_COMPRESS_LEVEL"
+
+
+def archive_compress_level() -> str:
+    raw = os.environ.get(ARCHIVE_COMPRESS_LEVEL_ENV)
+    if raw is None or raw == "":
+        return DEFAULT_ARCHIVE_COMPRESS_LEVEL
+    level = raw.strip()
+    if level not in {"1", "2", "3", "4", "5", "6", "7", "8", "9"}:
+        raise ValueError(
+            f"invalid {ARCHIVE_COMPRESS_LEVEL_ENV}={raw!r}; expected an integer from 1 to 9"
+        )
+    return level
+
+
 def _write_tar_gz(output: Path, threads: int, populate) -> str:
+    level = archive_compress_level()
     pigz = shutil.which("pigz")
     if pigz is None:
         raise RuntimeError("pigz is required for tar.gz delivery; run server/install.sh or select --archive-format zip")
     with compressed_output(output) as (handle, digest), tempfile.TemporaryFile() as errors:
         process = subprocess.Popen(
-            [pigz, "-6", "-p", str(threads), "-c"], stdin=subprocess.PIPE, stdout=handle, stderr=errors,
+            [pigz, f"-{level}", "-p", str(threads), "-c"], stdin=subprocess.PIPE, stdout=handle, stderr=errors,
         )
         try:
             counted = _CountWritten(process.stdin)
