@@ -227,7 +227,19 @@ class Stage1CandidateDiscoveryTests(unittest.TestCase):
             paf.write_text("\n".join(rows) + "\n", encoding="utf-8")
 
             cands, skipped = discover_chimera_candidates("DS2_hifiasm", paf, refs, lengths)
-            self.assertEqual(skipped, [])
+            self.assertEqual(len(skipped), 1)
+            self.assertEqual(
+                (
+                    skipped[0].contig,
+                    skipped[0].left_target,
+                    skipped[0].left_strand,
+                    skipped[0].right_target,
+                    skipped[0].right_strand,
+                    skipped[0].bracket_bp,
+                    skipped[0].reason,
+                ),
+                ("ptg000031l", "NC_141024.2", "+", "NC_141024.2", "-", 69068, "bracket_exceeds_limit"),
+            )
             self.assertEqual(len(cands), 2)
 
             c6, c31 = cands
@@ -305,6 +317,47 @@ class Stage1CandidateDiscoveryTests(unittest.TestCase):
             self.assertEqual((cands[0].right_target, cands[0].right_strand), ("chr2", "+"))
             self.assertEqual(cands[1].bracket, (10_000_000, 10_002_000))
             self.assertEqual((cands[1].left_target, cands[1].left_strand), ("chr2", "-"))
+
+    def test_intrachromosomal_large_jump_discovery_and_small_jump_filter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paf = Path(tmp) / "intra.paf"
+            refs = {"NC_141024.2": 81_415_375, "NC_141036.1": 61_199_468}
+            lengths = {
+                "ptg000051l": 3_807_558,
+                "ptg000031l_tight": 31_678_158,
+                "small_inv": 4_000_000,
+            }
+            rows = [
+                # ptg000051l: same-strand 30 Mb jump on NC_141024.2 with 575 bp bracket
+                "ptg000051l\t3807558\t23450\t2345924\t-\tNC_141024.2\t81415375\t76970381\t79292861\t2322416\t2322529\t60\tcg:Z:2322474=",
+                "ptg000051l\t3807558\t2346499\t3803423\t-\tNC_141024.2\t81415375\t45491823\t46982161\t1456325\t1490732\t60\tcg:Z:1456924=",
+                # ptg000031l_tight: cross-chr junction + intra-chr strand-flip 20.7 Mb jump (2 kb bracket)
+                "ptg000031l_tight\t31678158\t49\t16893425\t-\tNC_141036.1\t61199468\t44297026\t61184998\t16884174\t16897007\t60\tcg:Z:16893376=",
+                "ptg000031l_tight\t31678158\t16891291\t20259859\t+\tNC_141024.2\t81415375\t35378116\t38774184\t3360000\t3368568\t60\tcg:Z:3368568=",
+                "ptg000031l_tight\t31678158\t20261859\t31678158\t-\tNC_141024.2\t81415375\t48057469\t59446923\t11400000\t11416299\t60\tcg:Z:11416299=",
+                # small_inv: adjacent local opposite-strand junction with ref_jump=100 kb (< 500 kb) -> ignored
+                "small_inv\t4000000\t0\t2000000\t+\tNC_141024.2\t81415375\t10000000\t12000000\t1999000\t2000000\t60\tcg:Z:2000000=",
+                "small_inv\t4000000\t2000500\t4000000\t-\tNC_141024.2\t81415375\t10100000\t12099500\t1998000\t1999500\t60\tcg:Z:1999500=",
+            ]
+            paf.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+            cands, skipped = discover_chimera_candidates("DS2_hifiasm", paf, refs, lengths)
+            self.assertEqual(skipped, [])
+            self.assertEqual(len(cands), 3)
+            by_key = {(c.contig, c.left_target, c.right_target): c for c in cands}
+
+            c51 = by_key[("ptg000051l", "NC_141024.2", "NC_141024.2")]
+            self.assertTrue(c51.is_intra_chromosomal)
+            self.assertEqual((c51.left_edge, c51.right_edge, c51.bracket_bp), (2345924, 2346499, 575))
+            self.assertEqual((c51.left_ref_edge, c51.right_ref_edge), (76970381, 46982161))
+            self.assertGreater(c51.ref_jump_bp, 29_000_000)
+
+            c31_cross = by_key[("ptg000031l_tight", "NC_141036.1", "NC_141024.2")]
+            c31_intra = by_key[("ptg000031l_tight", "NC_141024.2", "NC_141024.2")]
+            self.assertFalse(c31_cross.is_intra_chromosomal)
+            self.assertTrue(c31_intra.is_intra_chromosomal)
+            self.assertEqual((c31_intra.left_edge, c31_intra.right_edge, c31_intra.bracket_bp), (20259859, 20261859, 2000))
+            self.assertEqual((c31_intra.left_strand, c31_intra.right_strand), ("+", "-"))
 
 
 class Stage2OpposingAndSharedTests(unittest.TestCase):
@@ -405,6 +458,70 @@ class Stage2OpposingAndSharedTests(unittest.TestCase):
             self.assertTrue(res_shared.shared_junction)
             self.assertEqual(res_shared.shared_datasets, ("DS_nextdenovo",))
             self.assertFalse(res_shared.has_opposing_consensus)
+
+    def test_intrachromosomal_opposing_t2t_witness_and_shared_sv_veto(self):
+        from server.tools.lgz_core.q0_chimera_assay import select_proposed_parent_assessments
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            refs = {"chr1": 80_000_000, "chr2": 40_000_000}
+            # DS_hifiasm: ptg51 has intra-chr jump chr1[70M..72M -] -> chr1[40M..42M -] (bracket 500 bp)
+            paf_hi = root / "hi.paf"
+            paf_hi.write_text(
+                "ptg51\t4000500\t0\t2000000\t-\tchr1\t80000000\t70000000\t72000000\t1999000\t2000000\t60\tcg:Z:2000000=\n"
+                "ptg51\t4000500\t2000500\t4000500\t-\tchr1\t80000000\t40000000\t42000000\t1999000\t2000000\t60\tcg:Z:2000000=\n",
+                encoding="utf-8",
+            )
+            # DS_verkko: single continuous T2T contig covering all 80 Mb of chr1 collinearly!
+            paf_vk = root / "vk.paf"
+            paf_vk.write_text(
+                "vk_t2t\t80000000\t0\t80000000\t+\tchr1\t80000000\t0\t80000000\t79950000\t80000000\t60\tcg:Z:80000000=\n",
+                encoding="utf-8",
+            )
+            # DS_flye: two separate normal contigs covering 40M..45M and 68M..74M
+            paf_fl = root / "fl.paf"
+            paf_fl.write_text(
+                "fl_up\t5000000\t0\t5000000\t+\tchr1\t80000000\t40000000\t45000000\t4995000\t5000000\t60\tcg:Z:5000000=\n"
+                "fl_dn\t6000000\t0\t6000000\t+\tchr1\t80000000\t68000000\t74000000\t5995000\t6000000\t60\tcg:Z:6000000=\n",
+                encoding="utf-8",
+            )
+            lens = {
+                "DS_hifiasm": {"ptg51": 4_000_500},
+                "DS_verkko": {"vk_t2t": 80_000_000},
+                "DS_flye": {"fl_up": 5_000_000, "fl_dn": 6_000_000},
+            }
+            hits = {
+                ds: parse_dataset_paf(ds, p, refs, lens[ds], keep_cigar=True)[0]
+                for ds, p in (("DS_hifiasm", paf_hi), ("DS_verkko", paf_vk), ("DS_flye", paf_fl))
+            }
+            methods = {"DS_hifiasm": "hifiasm", "DS_verkko": "verkko", "DS_flye": "flye"}
+            cands, _ = discover_chimera_candidates("DS_hifiasm", paf_hi, refs, lens["DS_hifiasm"])
+            self.assertEqual(len(cands), 1)
+            cand = cands[0]
+
+            res = assess_opposing_assemblies(cand, dataset_methods=methods, dataset_hits=hits, dataset_lengths=lens)
+            self.assertFalse(res.shared_junction)
+            self.assertTrue(res.has_opposing_consensus)
+            self.assertEqual(res.distinct_opposing_methods, ("flye", "verkko"))
+            vk_w = next(w for w in res.opposing_witnesses if w.dataset == "DS_verkko")
+            self.assertEqual((vk_w.left_contig, vk_w.right_contig), ("vk_t2t", "vk_t2t"))
+            self.assertEqual(vk_w.collinear_separation_bp, 28_000_000)
+
+            # Shared reverse-complement intra-chr rearrangement in DS_nextdenovo -> shared_junction=True veto!
+            paf_nd = root / "nd.paf"
+            paf_nd.write_text(
+                "nd_sv\t4000000\t0\t2000000\t+\tchr1\t80000000\t40000000\t42000000\t1998000\t2000000\t60\tcg:Z:2000000=\n"
+                "nd_sv\t4000000\t2000000\t4000000\t+\tchr1\t80000000\t70000000\t72000000\t1998000\t2000000\t60\tcg:Z:2000000=\n",
+                encoding="utf-8",
+            )
+            lens["DS_nextdenovo"] = {"nd_sv": 4_000_000}
+            hits["DS_nextdenovo"] = parse_dataset_paf("DS_nextdenovo", paf_nd, refs, lens["DS_nextdenovo"], keep_cigar=True)[0]
+            methods["DS_nextdenovo"] = "nextdenovo"
+            res_shared = assess_opposing_assemblies(cand, dataset_methods=methods, dataset_hits=hits, dataset_lengths=lens)
+            self.assertTrue(res_shared.shared_junction)
+            self.assertEqual(res_shared.shared_datasets, ("DS_nextdenovo",))
+            self.assertFalse(res_shared.has_opposing_consensus)
+            self.assertEqual(select_proposed_parent_assessments([res_shared]), [])
 
 
 class Stage3ScoringAndRepeatBreakerTests(unittest.TestCase):
@@ -1100,6 +1217,162 @@ class EndToEndMinimap2AndCLITests(unittest.TestCase):
                 text=True,
             )
             self.assertNotEqual(res_prec.returncode, 0)
+
+    def test_intrachromosomal_misjoin_vs_real_inversion_and_unpowered_end_to_end(self):
+        """Real minimap2 end-to-end verification for intra-chromosomal junctions:
+        1. Certified misjoin (credible_spans=0, powered, 2 independent opposing methods incl. T2T contig) -> cut!
+        2. Real biological intra-chromosomal inversion (credible_spans > 0) -> protected uncut!
+        3. Unpowered read assay (insufficient read depth) -> fail-closed protected uncut!
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "intra_ws"
+            chr_len = 1_200_000
+            chr1_seq = _fast_dna(chr_len, 5151)
+            # Arm 1: chr1[100k..220k] (+), Arm 2: RC(chr1[800k..920k]) (-) -> ref_jump = 700 kb, bracket = 1000 bp
+            arm1 = chr1_seq[100_000:220_000]
+            arm2_ref = chr1_seq[800_000:920_000]
+            spacer = _fast_dna(1_000, 5152)
+            misjoin_seq = arm1 + spacer + reverse_complement(arm2_ref)
+            qlen = len(misjoin_seq)
+
+            ref_fa = root / "data/reference/ref.fa"
+            write_fasta(ref_fa, [("chr1", chr1_seq)])
+            _write_fai(ref_fa)
+            ds1_fa = root / "data/datasets/DS1_hifiasm.fa"
+            ds2_fa = root / "data/datasets/DS2_verkko.fa"
+            ds3_fa = root / "data/datasets/DS3_flye.fa"
+            write_fasta(ds1_fa, [("ptg000051l", misjoin_seq)])
+            _write_fai(ds1_fa)
+            # DS2_verkko: single continuous T2T contig spanning all of chr1
+            write_fasta(ds2_fa, [("vk_chr1_t2t", chr1_seq)])
+            _write_fai(ds2_fa)
+            # DS3_flye: two distinct normal contigs spanning the left and right loci
+            write_fasta(
+                ds3_fa,
+                [("fl_left", chr1_seq[0:400_000]), ("fl_right", chr1_seq[700_000:1_100_000])],
+            )
+            _write_fai(ds3_fa)
+
+            def write_paf(ds_name: str, lines: list[str]) -> None:
+                p = root / "runs" / f"{ds_name}_vs_ref" / "result.paf"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            write_paf(
+                "DS1_hifiasm",
+                [
+                    f"ptg000051l\t{qlen}\t0\t120000\t+\tchr1\t{chr_len}\t100000\t220000\t120000\t120000\t60\tcg:Z:120000=",
+                    f"ptg000051l\t{qlen}\t121000\t241000\t-\tchr1\t{chr_len}\t800000\t920000\t120000\t120000\t60\tcg:Z:120000=",
+                ],
+            )
+            write_paf(
+                "DS2_verkko",
+                [f"vk_chr1_t2t\t{chr_len}\t0\t{chr_len}\t+\tchr1\t{chr_len}\t0\t{chr_len}\t{chr_len}\t{chr_len}\t60\tcg:Z:{chr_len}="],
+            )
+            write_paf(
+                "DS3_flye",
+                [
+                    f"fl_left\t400000\t0\t400000\t+\tchr1\t{chr_len}\t0\t400000\t400000\t400000\t60\tcg:Z:400000=",
+                    f"fl_right\t400000\t0\t400000\t+\tchr1\t{chr_len}\t700000\t1100000\t400000\t400000\t60\tcg:Z:400000=",
+                ],
+            )
+
+            meta = root / "metadata"
+            meta.mkdir(parents=True, exist_ok=True)
+            (meta / "reference.tsv").write_text(
+                "fasta_relpath\tfai_relpath\n"
+                "data/reference/ref.fa\tdata/reference/ref.fa.fai\n",
+                encoding="utf-8",
+            )
+            (meta / "datasets.tsv").write_text(
+                "dataset_name\tfasta_relpath\tfai_relpath\tassembler\n"
+                "DS1_hifiasm\tdata/datasets/DS1_hifiasm.fa\tdata/datasets/DS1_hifiasm.fa.fai\thifiasm\n"
+                "DS2_verkko\tdata/datasets/DS2_verkko.fa\tdata/datasets/DS2_verkko.fa.fai\tverkko\n"
+                "DS3_flye\tdata/datasets/DS3_flye.fa\tdata/datasets/DS3_flye.fa.fai\tflye\n",
+                encoding="utf-8",
+            )
+
+            cfg = ChimeraConfig(
+                min_arm_bp=100_000,
+                min_subblock_bp=50_000,
+                min_intra_ref_jump_bp=500_000,
+                min_same_contig_witness_sep_bp=500_000,
+                witness_ref_tol_bp=50_000,
+                min_witness_arm_bp=20_000,
+                shared_ref_tol_bp=50_000,
+                min_shared_arm_bp=20_000,
+            )
+
+            # 1. Reads from true reference chr1 (no spanning reads across misjoin, controls & alts supported)
+            misjoin_ivs: list[tuple[str, int, int, str]] = []
+            for i in range(8):
+                off = i * 400
+                st = "+" if i % 2 == 0 else "-"
+                # Left controls near chr1:205_000 (ptg:105_000)
+                misjoin_ivs.append(("chr1", 198_000 + off, 213_000 + off, st))
+                # Right controls near chr1:905_000 (ptg:136_000 on '-')
+                misjoin_ivs.append(("chr1", 898_000 + off, 913_000 + off, st))
+                # Left alternative spanning chr1:220_000
+                misjoin_ivs.append(("chr1", 212_000 + off, 227_000 + off, st))
+                # Right alternative spanning chr1:920_000
+                misjoin_ivs.append(("chr1", 912_000 + off, 927_000 + off, st))
+            reads_misjoin = _sample_reads({"chr1": chr1_seq}, misjoin_ivs, Path(tmp) / "HiFi_intra_misjoin.fa")
+            cert_m, rep_m = generate_q0_breakpoints_certificate(
+                root,
+                [reads_misjoin],
+                preset="map-hifi",
+                threads=2,
+                work_dir=Path(tmp) / "work_intra_misjoin",
+                chimera_config=cfg,
+            )
+            assert cert_m is not None
+            self.assertEqual(rep_m["admitted_contigs"], {"DS1_hifiasm:ptg000051l": [[120_000, 121_000]]})
+            j_m = cert_m["junctions"][0]
+            self.assertEqual((j_m["left"]["target"], j_m["right"]["target"]), ("chr1", "chr1"))
+            self.assertEqual(j_m["assay"]["credible_spans"], 0)
+            self.assertTrue(j_m["assay"]["powered"])
+
+            # 2. True biological intra-chromosomal inversion: reads span across ptg[120k..121k] -> PROTECTED UNCUT!
+            bio_ivs = [
+                ("ptg", 98_000 + i * 300, 113_000 + i * 300, "+") for i in range(8)
+            ] + [
+                ("ptg", 128_000 + i * 300, 143_000 + i * 300, "-") for i in range(8)
+            ] + [
+                ("ptg", 113_000 + i * 300, 128_000 + i * 300, "+" if i % 2 == 0 else "-") for i in range(8)
+            ]
+            reads_bio = _sample_reads({"ptg": misjoin_seq}, bio_ivs, Path(tmp) / "HiFi_intra_bio.fa")
+            cert_b, rep_b = generate_q0_breakpoints_certificate(
+                root,
+                [reads_bio],
+                preset="map-hifi",
+                threads=2,
+                work_dir=Path(tmp) / "work_intra_bio",
+                chimera_config=cfg,
+            )
+            assert cert_b is not None
+            self.assertGreater(cert_b["junctions"][0]["assay"]["credible_spans"], 0)
+            self.assertEqual(rep_b["admitted_contigs"], {})
+            self.assertEqual(rep_b["review_diagnostics"][0]["status"], "protected")
+
+            # 3. Unpowered read assay (only 2 reads on each side, below min_controls=5) -> FAIL-CLOSED PROTECTED!
+            low_ivs = [
+                ("chr1", 198_000 + i * 400, 213_000 + i * 400, "+") for i in range(2)
+            ] + [
+                ("chr1", 898_000 + i * 400, 913_000 + i * 400, "-") for i in range(2)
+            ]
+            reads_low = _sample_reads({"chr1": chr1_seq}, low_ivs, Path(tmp) / "HiFi_intra_low.fa")
+            cert_u, rep_u = generate_q0_breakpoints_certificate(
+                root,
+                [reads_low],
+                preset="map-hifi",
+                threads=2,
+                work_dir=Path(tmp) / "work_intra_unpowered",
+                chimera_config=cfg,
+            )
+            assert cert_u is not None
+            self.assertFalse(cert_u["junctions"][0]["assay"]["powered"])
+            self.assertEqual(rep_u["admitted_contigs"], {})
+            self.assertEqual(rep_u["review_diagnostics"][0]["status"], "protected")
 
 
 if __name__ == "__main__":

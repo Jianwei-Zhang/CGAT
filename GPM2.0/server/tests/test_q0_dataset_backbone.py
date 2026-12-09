@@ -139,3 +139,69 @@ class BackboneTests(unittest.TestCase):
             (18_402_000, 39_140_000, '+', 'A01', 23_370_000, 44_100_000, 60),
         ]
         self.assertEqual(place_contig(hits, 39_140_000), ('A01', '+', 0, 44_100_000))
+
+    def test_wrapped_contig_secondary_block_prunes_enclosed_backtracking_contig(self):
+        # Mirrors 06_Mishima-AB NC_141024.2: ptg000048c has two same-strand '-' blocks
+        # covering [38.77M, 42.80M] and [42.80M, 45.30M]. ptg000063l at [44.81M, 44.88M]
+        # is 100% enclosed inside ptg000048c's second block and must be pruned, along with
+        # any contig straddling the seam [42.75M, 42.85M], while ptg000060l extending past
+        # 45.30M to 45.49M must be retained.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paf = root / 'ref.paf'
+            paf.write_text(
+                'ptg000028l\t2000\t0\t2000\t-\tNC_141024.2\t81415375\t0\t35418319\t2000\t2000\t60\n'
+                'ptg000048c\t6525\t0\t4023\t-\tNC_141024.2\t81415375\t38774214\t42797361\t4023\t4023\t60\n'
+                'ptg000048c\t6525\t4003\t6525\t-\tNC_141024.2\t81415375\t42797361\t45301534\t2500\t2522\t60\n'
+                'seam_dup\t100\t0\t100\t-\tNC_141024.2\t81415375\t42750000\t42850000\t100\t100\t60\n'
+                'ptg000063l\t71\t0\t71\t-\tNC_141024.2\t81415375\t44807982\t44878976\t71\t71\t60\n'
+                'ptg000060l\t232\t0\t221\t+\tNC_141024.2\t81415375\t45264776\t45485633\t221\t221\t60\n'
+            )
+            seq = {
+                ('ds', 'ptg000028l'): 'A' * 2000,
+                ('ds', 'ptg000048c'): 'C' * 6525,
+                ('ds', 'seam_dup'): 'T' * 100,
+                ('ds', 'ptg000063l'): 'G' * 71,
+                ('ds', 'ptg000060l'): 'A' * 232,
+            }
+            result = build_backbone(root, {'NC_141024.2': 81_415_375}, {'ds': paf}, seq, set(seq))
+            placed = [s['source']['contig'] for s in result.decisions['searches']['NC_141024.2']['path']['slices']]
+            self.assertEqual(placed, ['ptg000028l', 'ptg000048c', 'ptg000060l'])
+            self.assertEqual(result.decisions['internal_candidates'], [])
+
+    def test_secondary_block_with_internal_hole_records_internal_candidate_without_mounting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paf = root / 'ref.paf'
+            # host has primary [0, 600] and dense secondary [1000, 1200] with an internal hole [1080, 1120]
+            # (80% covered >= 50% density). filler covers [1075, 1125], filling the 40 bp hole.
+            paf.write_text(
+                'host\t800\t0\t600\t-\tchr\t2000\t0\t600\t600\t600\t60\n'
+                'host\t800\t720\t800\t-\tchr\t2000\t1000\t1080\t80\t80\t60\n'
+                'host\t800\t600\t680\t-\tchr\t2000\t1120\t1200\t80\t80\t60\n'
+                'filler\t50\t0\t50\t+\tchr\t2000\t1075\t1125\t50\t50\t60\n'
+            )
+            seq = {('ds', 'host'): 'A' * 800, ('ds', 'filler'): 'G' * 50}
+            result = build_backbone(root, {'chr': 2000}, {'ds': paf}, seq, set(seq))
+            placed = [s['source']['contig'] for s in result.decisions['searches']['chr']['path']['slices']]
+            self.assertEqual(placed, ['host'])
+            self.assertEqual(len(result.decisions['internal_candidates']), 1)
+            ic = result.decisions['internal_candidates'][0]
+            self.assertEqual((ic['contig'], ic['enclosing_contig'], ic['additional_ref_bp']), ('filler', 'host', 40))
+
+    def test_sparse_distant_repeat_pair_does_not_swallow_legitimate_intermediate_contig(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paf = root / 'ref.paf'
+            # host has primary [0, 10M] plus two tiny 5 kb same-strand repeats spanning a 55 kb hull
+            # (density 10kb/55kb < 50%): legitimate 40 kb contig inside [50.005M, 50.045M] must stay.
+            paf.write_text(
+                'host\t1000\t0\t980\t+\tchr\t60000000\t0\t10000000\t980\t980\t60\n'
+                'host\t1000\t980\t985\t+\tchr\t60000000\t50000000\t50005000\t5\t5\t60\n'
+                'host\t1000\t990\t995\t+\tchr\t60000000\t50050000\t50055000\t5\t5\t60\n'
+                'legit\t400\t0\t400\t+\tchr\t60000000\t50005000\t50045000\t400\t400\t60\n'
+            )
+            seq = {('ds', 'host'): 'A' * 1000, ('ds', 'legit'): 'C' * 400}
+            result = build_backbone(root, {'chr': 60_000_000}, {'ds': paf}, seq, set(seq))
+            placed = [s['source']['contig'] for s in result.decisions['searches']['chr']['path']['slices']]
+            self.assertEqual(placed, ['host', 'legit'])

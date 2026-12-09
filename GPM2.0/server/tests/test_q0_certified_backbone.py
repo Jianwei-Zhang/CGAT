@@ -99,6 +99,73 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaises(Q0EvidenceError):
             check(x)
 
+    def test_intrachromosomal_certificate_validation_and_mixed_parent_protection(self):
+        from server.tools.lgz_core.q0_publication import cut_map
+
+        hashes = {d: d * 64 for d in "abc"}
+        doc = certificate(hashes, "d" * 64, "f" * 64)
+        j0 = doc["junctions"][0]
+        j0["left"] = dict(target="chr1", strand="-", edge=2000)
+        j0["right"] = dict(target="chr1", strand="-", edge=2004)
+        # Witness "b" uses a single continuous T2T contig with collinear_separation_bp >= 500_000;
+        # witness "c" uses two distinct contigs.
+        j0["opposing_assemblies"][0]["left_contig"] = "t2t"
+        j0["opposing_assemblies"][0]["right_contig"] = "t2t"
+        j0["opposing_assemblies"][0]["collinear_separation_bp"] = 1_000_000
+
+        lengths = {
+            ("a", "fusion"): 6000,
+            ("b", "t2t"): 2_000_000,
+            ("c", "left"): 100,
+            ("c", "right"): 100,
+        }
+
+        def check(x):
+            return review(x, "f" * 64, hashes, {"a": "d" * 64}, lengths, {"chr1", "chr2"})
+
+        cuts, diags = check(doc)
+        self.assertEqual(cuts, {("a", "fusion"): [(2000, 2004)]})
+        self.assertEqual([d["status"] for d in diags], ["certified_misjoin"])
+        self.assertEqual(cut_map({"breakpoint_reviews": diags}), cuts)
+
+        # Single-contig witness without sufficient collinear_separation_bp is not counted as opposing.
+        too_close = copy.deepcopy(doc)
+        too_close["junctions"][0]["opposing_assemblies"][0]["collinear_separation_bp"] = 100_000
+        self.assertEqual(check(too_close)[0], {})
+
+        missing_sep = copy.deepcopy(doc)
+        del missing_sep["junctions"][0]["opposing_assemblies"][0]["collinear_separation_bp"]
+        self.assertEqual(check(missing_sep)[0], {})
+
+        # Real biological intra-chromosomal inversion (credible_spans > 0 or shared_junction) stays uncut.
+        for mutate in (
+            lambda j: j["assay"].update(credible_spans=5),
+            lambda j: j.update(shared_junction=True),
+            lambda j: j["assay"].update(powered=False),
+        ):
+            bio = copy.deepcopy(doc)
+            mutate(bio["junctions"][0])
+            c, d = check(bio)
+            self.assertEqual(c, {})
+            self.assertEqual([row["status"] for row in d], ["protected"])
+
+        # Mixed parent: certified cross-chromosome chimera + protected biological intra-chr inversion
+        # on the same contig cuts ONLY the cross-chromosome misjoin and keeps the inversion intact.
+        mixed = copy.deepcopy(doc)
+        cross = copy.deepcopy(doc["junctions"][0])
+        cross["left"] = dict(target="chr2", strand="-", edge=1000)
+        cross["right"] = dict(target="chr1", strand="+", edge=1004)
+        cross["opposing_assemblies"][0] = dict(
+            dataset="b", method="b", fasta_sha256=hashes["b"], left_contig="t2t", right_contig="other"
+        )
+        lengths[("b", "other")] = 100
+        mixed["junctions"][0]["assay"]["credible_spans"] = 12  # protected biological intra-chr SV
+        mixed["junctions"].append(cross)
+        m_cuts, m_diags = check(mixed)
+        self.assertEqual(m_cuts, {("a", "fusion"): [(1000, 1004)]})
+        self.assertEqual([row["status"] for row in m_diags], ["certified_misjoin", "protected"])
+        self.assertEqual(cut_map({"breakpoint_reviews": m_diags}), m_cuts)
+
     def test_indels_project_on_both_strands_and_missing_partial_cigar_fails(self):
         for strand, lo, hi in (("+", 3, 8), ("-", 2, 7)):
             hit = (0, 10, strand, "ref", 10, 20, 60, False)
@@ -197,6 +264,66 @@ class PublicationTests(unittest.TestCase):
             (root / FREEZE).write_text(json.dumps(freeze))
             with self.assertRaisesRegex(Q0EvidenceError, "fences"):
                 validate_prepared_q0(root)
+
+    def test_intrachromosomal_certified_split_places_both_arms_in_reference_order(self):
+        # Mirrors 06_Mishima-AB ptg000051l: one contig fuses a distal '-' segment [8000, 10000)
+        # to an upstream '-' segment [2000, 3500) on the SAME chromosome chr1, with mid_ctg
+        # sitting between them at [4000, 7000). Cutting the certified intra-chromosomal misjoin
+        # places arm2 at [2000, 3500), mid_ctg at [4000, 7000), and arm1 at [8000, 10000).
+        with tempfile.TemporaryDirectory() as directory:
+            f = EvidenceFixture({"chr1": 10_000})
+            seg_distal = dna(2000, 101)
+            seg_mid = dna(3000, 102)
+            seg_upstream = dna(1500, 103)
+            misjoin_seq = reverse_complement(seg_distal) + "TTTT" + reverse_complement(seg_upstream)
+            misjoin = f.source("ptg51", misjoin_seq, "a")
+            mid = f.source("mid", seg_mid, "a")
+            f.ref(misjoin, (0, 2000), (8000, 10_000), chromosome="chr1", strand="-")
+            f.ref(misjoin, (2004, 3504), (2000, 3500), chromosome="chr1", strand="-")
+            f.ref(mid, (0, 3000), (4000, 7000), chromosome="chr1", strand="+")
+            for seed, ds in enumerate(["b", "c"]):
+                f.source("left", dna(600, 200 + seed), ds)
+                f.source("right", dna(600, 210 + seed), ds)
+            root = complete_workspace(f, Path(directory), unassign={misjoin})
+            (root / "metadata/reference_chr_locator.tsv").write_text(
+                "reference_chr_name\tfasta_relpath\nchr1\tdata/reference/ref.fa\n"
+            )
+            (root / "metadata/source_seq_n_regions.tsv").write_text(
+                "dataset_name\tseq_name\tstart_bp\tend_bp\tlength_bp\n"
+            )
+            hashes = {d: sha256_file(root / f"data/datasets/{d}.fa") for d in "abc"}
+            doc = certificate(
+                hashes,
+                sha256_file(root / "runs/a_vs_ref/result.paf"),
+                sha256_file(root / "data/reference/ref.fa"),
+            )
+            doc["junctions"][0]["contig"] = "ptg51"
+            doc["junctions"][0]["left"] = dict(target="chr1", strand="-", edge=2000)
+            doc["junctions"][0]["right"] = dict(target="chr1", strand="-", edge=2004)
+            cert = root.parent / "intra_reviewed.json"
+            cert.write_text(json.dumps(doc))
+            command = [sys.executable, "-B", str(TOOL), "--server-dir", str(root), "--threads", "1"]
+            subprocess.run([*command, "--q0-breakpoints", str(cert)], check=True, capture_output=True, text=True)
+
+            freeze = validate_prepared_q0(root)
+            row = next(
+                r for r in freeze["sources"] if r["source"]["dataset"] == "a" and r["source"]["contig"] == "ptg51"
+            )
+            self.assertEqual(row["forbidden_edges"], [[2000, 2004]])
+            self.assertEqual(row["occupied"], [dict(start=0, end=2000), dict(start=2004, end=3504)])
+
+            sel = json.loads((root / SELECTION).read_bytes())
+            slices = sel["construction"]["searches"]["chr1"]["path"]["slices"]
+            self.assertEqual(
+                [(s["source"]["contig"], s["interval"]["start"], s["interval"]["end"], s["orientation"]) for s in slices],
+                [
+                    ("ptg51", 2004, 3504, "-"),
+                    ("mid", 0, 3000, "+"),
+                    ("ptg51", 0, 2000, "-"),
+                ],
+            )
+            expected_q0 = seg_upstream + ("N" * 100) + seg_mid + ("N" * 100) + seg_distal
+            self.assertEqual(dict(read_fasta(root / "grt/q/q0.fa")), {"chr1": expected_q0})
 
 
 class ComponentScoringTests(unittest.TestCase):
