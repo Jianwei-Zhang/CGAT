@@ -9,14 +9,17 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import os
 from pathlib import Path
 
 try:
     from refinement_path import build_final_path, inspect_baseline, lift_interval, write_assembly, PathError
     from post_lgz_degap import digest, stat_key, IndexedFasta
+    from runtime_verification import FAST_STAT_MIN_BYTES, strict_verify, verify_sealed_file
 except ModuleNotFoundError:
     from .refinement_path import build_final_path, inspect_baseline, lift_interval, write_assembly, PathError
     from .post_lgz_degap import digest, stat_key, IndexedFasta
+    from .runtime_verification import FAST_STAT_MIN_BYTES, strict_verify, verify_sealed_file
 
 
 def write_json(path: Path, payload):
@@ -58,10 +61,103 @@ def trace_source_keys(value):
             yield from trace_source_keys(child)
 
 
+def _verify_sealed_input(path: Path, expected_sha, *, strict: bool) -> bool:
+    if not isinstance(expected_sha, str):
+        return False
+    if strict:
+        return digest(path) == expected_sha
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return False
+    if size < FAST_STAT_MIN_BYTES:
+        return digest(path) == expected_sha
+    return verify_sealed_file(
+        path,
+        expected_sha,
+        strict=False,
+        min_bytes=FAST_STAT_MIN_BYTES,
+        check_header=True,
+        allow_symlink=True,
+        hasher=digest,
+    )
+
+
+def _expected_assembly_fasta_bytes(final_path: dict) -> int:
+    total = 0
+    for chromosome in final_path["chromosomes"]:
+        length = chromosome["length"]
+        total += 1 + len(chromosome["chr"].encode("utf-8")) + 1 + length + (length + 59) // 60
+    return total
+
+
+def _is_canonical_60bp_baseline(baseline_fasta: Path, final_path: dict) -> bool:
+    """Confirm baseline_fasta matches write_assembly's exact 60-bp uppercase FASTA layout."""
+    chromosomes = final_path.get("chromosomes") or []
+    if not chromosomes or len(chromosomes) > 512:
+        return False
+    if baseline_fasta.is_symlink() or not baseline_fasta.is_file():
+        return False
+    try:
+        size = baseline_fasta.stat().st_size
+    except OSError:
+        return False
+    if size < FAST_STAT_MIN_BYTES or size != _expected_assembly_fasta_bytes(final_path):
+        return False
+    try:
+        with baseline_fasta.open("rb") as stream:
+            offset = 0
+            for chromosome in chromosomes:
+                expected_header = b">" + chromosome["chr"].encode("utf-8") + b"\n"
+                length = chromosome["length"]
+                stream.seek(offset)
+                if stream.readline(len(expected_header) + 16) != expected_header:
+                    return False
+                line1_len = min(60, length)
+                line1 = stream.readline(64)
+                if len(line1) != line1_len + 1 or not line1.endswith(b"\n") or b"\r" in line1:
+                    return False
+                seq1 = line1[:-1]
+                if seq1 != seq1.upper():
+                    return False
+                if length > 60:
+                    line2_len = min(60, length - 60)
+                    line2 = stream.readline(64)
+                    if len(line2) != line2_len + 1 or not line2.endswith(b"\n") or b"\r" in line2:
+                        return False
+                    seq2 = line2[:-1]
+                    if seq2 != seq2.upper():
+                        return False
+                chr_bytes = len(expected_header) + length + (length + 59) // 60
+                if length > 120:
+                    last_len = ((length - 1) % 60) + 1
+                    stream.seek(offset + chr_bytes - (last_len + 1))
+                    last_line = stream.readline(64)
+                    if len(last_line) != last_len + 1 or not last_line.endswith(b"\n") or b"\r" in last_line:
+                        return False
+                    last_seq = last_line[:-1]
+                    if last_seq != last_seq.upper():
+                        return False
+                offset += chr_bytes
+    except OSError:
+        return False
+    return offset == size
+
+
+def _copy_exclusive_and_sha256(source: Path, destination: Path, chunk_size: int = 1024 * 1024) -> str:
+    hasher = hashlib.sha256()
+    with source.open("rb") as src, destination.open("xb") as dst:
+        while chunk := src.read(chunk_size):
+            hasher.update(chunk)
+            dst.write(chunk)
+    return hasher.hexdigest()
+
+
 def prepare_publication(staging: Path, baseline: dict, baseline_fasta: Path, catalog,
                         edits: list, execution: dict, rejected: list[dict]) -> dict:
+    strict = strict_verify()
     if (execution.get("status") != "success" or not execution.get("run_id")
-            or execution.get("baseline_sha256") != digest(baseline_fasta)):
+            or not _verify_sealed_input(baseline_fasta, execution.get("baseline_sha256"), strict=strict)):
         raise PathError("publication requires a successful baseline-bound native execution")
     artifacts = execution.get("artifacts")
     if not isinstance(artifacts, dict) or not artifacts:
@@ -73,7 +169,7 @@ def prepare_publication(staging: Path, baseline: dict, baseline_fasta: Path, cat
         if Path(relative).is_absolute() or ".." in Path(relative).parts or not path.resolve().is_relative_to(catalog.root.resolve()):
             raise PathError("native evidence is outside the workspace")
         before = stat_key(path)
-        if digest(path) != sha256 or stat_key(path) != before:
+        if not _verify_sealed_input(path, sha256, strict=strict) or stat_key(path) != before:
             raise PathError("native evidence changed before publication")
         input_identities[path] = before
     staging.mkdir(parents=True, exist_ok=False)
@@ -90,8 +186,34 @@ def prepare_publication(staging: Path, baseline: dict, baseline_fasta: Path, cat
                 or any(actual[name] != (row["length"], row["sha256"])
                        for name, row in expected.items() if name not in projected)):
             raise PathError("normalized Final Path does not reproduce the fully admitted native result")
+    assembly_path = staging / "assembly.fa"
     remaining = []
-    write_assembly(final, catalog, staging / "assembly.fa", remaining=remaining)
+    if not edits and not strict and _is_canonical_60bp_baseline(baseline_fasta, final):
+        try:
+            os.link(baseline_fasta, assembly_path)
+        except OSError:
+            assembly_sha = _copy_exclusive_and_sha256(baseline_fasta, assembly_path)
+            if (assembly_sha != execution["baseline_sha256"]
+                    or stat_key(baseline_fasta) != input_identities[baseline_fasta]):
+                raise PathError("publication inputs changed")
+        else:
+            if (stat_key(baseline_fasta) != input_identities[baseline_fasta]
+                    or stat_key(assembly_path) != input_identities[baseline_fasta]):
+                raise PathError("publication inputs changed")
+            assembly_sha = execution["baseline_sha256"]
+        remaining.extend(
+            {
+                "chromosome": gap["chromosome"],
+                "start": gap["start"],
+                "end": gap["end"],
+                "original_gap_ids": [gap["gap_id"]],
+                "attribution": "single",
+            }
+            for gap in final["original_gaps"]
+        )
+    else:
+        assembly_sha = write_assembly(final, catalog, assembly_path, remaining=remaining)
+    assembly_stat = stat_key(assembly_path)
     write_json(staging / "final_path.json", final)
     source_keys = {(r["dataset"], r["contig"]) for r in catalog.manifest_rows(final)}
     for edit in edits:
@@ -129,6 +251,10 @@ def prepare_publication(staging: Path, baseline: dict, baseline_fasta: Path, cat
     bridges = [{"edit_id": edit.edit_id, "evidence": edit.evidence["bridge"],
                 **({"short_island_bridge": edit.evidence["short_island_bridge"]} if "short_island_bridge" in edit.evidence else {})}
                for edit in edits if "bridge" in edit.evidence]
+    if strict or not isinstance(assembly_sha, str) or stat_key(assembly_path) != assembly_stat:
+        final_assembly_sha = digest(assembly_path)
+    else:
+        final_assembly_sha = assembly_sha
     provenance = {"schema": "cgat.refinement-publication", "schema_version": 1, "tool": execution["tool"],
                   "run_id": execution["run_id"], "status": ("native_" + execution["native_outcome"]
                       if execution.get("native_outcome") in {"no_candidates", "no_eligible_gaps", "no_eligible_flanks", "no_remaining_gaps"}
@@ -142,7 +268,8 @@ def prepare_publication(staging: Path, baseline: dict, baseline_fasta: Path, cat
                   "sequence_validation": "reconstructed_from_sources",
                   "evidence_policy": "changed coordinate evidence must be rebuilt; retained evidence requires coordinate lift",
                   "biological_accuracy_validated": False,
-                  "artifacts": {name: digest(staging / name) for name in ("assembly.fa", "final_path.json", "sources.tsv", "remaining_gaps.tsv")}}
+                  "artifacts": {"assembly.fa": final_assembly_sha,
+                                **{name: digest(staging / name) for name in ("final_path.json", "sources.tsv", "remaining_gaps.tsv")}}}
     catalog.verify_unchanged()
     if any(stat_key(path) != value for path, value in input_identities.items()):
         raise PathError("publication inputs changed")
