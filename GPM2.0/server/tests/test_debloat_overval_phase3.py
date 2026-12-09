@@ -349,6 +349,9 @@ class SelfBatchTelomereAndRefinementFastTests(unittest.TestCase):
 
             with mock.patch.object(sab, "sha256", side_effect=spy_sab):
                 sab.publish(d, "k1", ("target.mmi", "index.stderr.log"))
+            self.assertEqual(hashed_names.count("target.mmi"), 1)
+            hashed_names.clear()
+            with mock.patch.object(sab, "sha256", side_effect=spy_sab):
                 self.assertTrue(sab.valid_outputs(d, "k1", ("target.mmi", "index.stderr.log")))
             self.assertNotIn("target.mmi", hashed_names)
 

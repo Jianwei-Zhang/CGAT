@@ -945,10 +945,10 @@ class _PigzDecompressStream:
 
     def __iter__(self) -> Iterator[bytes]:
         while True:
-            chunk = self.read(_CHUNK_SIZE)
-            if not chunk:
+            line = self.readline()
+            if not line:
                 break
-            yield chunk
+            yield line
 
     def close(self) -> None:
         if self._closed:
@@ -1007,10 +1007,10 @@ class _OwnedGzipStream:
 
     def __iter__(self) -> Iterator[bytes]:
         while True:
-            chunk = self.read(_CHUNK_SIZE)
-            if not chunk:
+            line = self.readline()
+            if not line:
                 break
-            yield chunk
+            yield line
 
     def close(self) -> None:
         if not self._closed:
@@ -1098,10 +1098,10 @@ class _AuthenticatedSamStream:
 
     def __iter__(self) -> Iterator[bytes]:
         while True:
-            chunk = self._snapshot.read(_CHUNK_SIZE)
-            if not chunk:
+            line = self._snapshot.readline()
+            if not line:
                 break
-            yield chunk
+            yield line
 
     def close(self) -> None:
         if not self._closed:

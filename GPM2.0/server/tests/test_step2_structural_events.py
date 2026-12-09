@@ -201,8 +201,9 @@ def generated_dovetail_package(parent, *, pair_evidence=True, stage0=False, mixe
     from server.tools.lgz_core.contract.validator import validate_contract
 
     parent = Path(parent)
-    span = 6000 + overlap
-    placed = span + 6000
+    flank = 6000 if overlap <= 350000 else 50000
+    span = flank + overlap
+    placed = span + flank
     declined = distinct or not pair_evidence or rival or overlap > 350000
     size = placed + 16000 if mixed else placed
     tail_end = size
@@ -215,15 +216,15 @@ def generated_dovetail_package(parent, *, pair_evidence=True, stage0=False, mixe
         seq = seq[:tail_end] + "N"*100 + seq[tail_end+100:]
     f.reference_sequences = {"chr1": seq}
     a = f.source("left", seq[:span], "assembly")
-    right = seq[6000:placed]
+    right = seq[flank:placed]
     right = right[:2000] + ("C" if right[2000] == "A" else "A") + right[2001:]
     b = f.source("right", reverse_complement(right), "assembly")
     f.ref(a, (0, span), (0, span))
-    f.ref(b, (0, span), (6000, placed), strand="-")
+    f.ref(b, (0, span), (flank, placed), strand="-")
     if distinct:
         rival_key = f.source('right_other', reverse_complement(right), 'assembly')
-        f.ref(rival_key, (0, span), (6000, placed), strand='-')
-        f.pair(a, rival_key, (6000, span), (6000, span), strand='-')
+        f.ref(rival_key, (0, span), (flank, placed), strand='-')
+        f.pair(a, rival_key, (flank, span), (flank, span), strand='-')
     if mixed:
         tail = f.source("tail", seq[placed + 200:tail_end], "assembly")
         f.ref(tail, (0, tail_end - placed - 200), (placed + 200, tail_end))
@@ -255,9 +256,11 @@ def generated_dovetail_package(parent, *, pair_evidence=True, stage0=False, mixe
     tools["show_coords"].write_text('#!/bin/sh\n[ "$1" = --version ] && echo controlled\nexit 0\n')
     pair_rows = []
     if pair_evidence:
+        win = min(span, 400000)
+        win_lead = win - overlap
         for offset in (0, 1) if rival else (0,):
             n = overlap - offset
-            pair_rows.append(f'left\t{span}\t{6000 + offset}\t{span}\t-\tright\t{span}\t6000\t{span - offset}'
+            pair_rows.append(f'left\t{win}\t{win_lead + offset}\t{win}\t-\tright\t{win}\t{win_lead}\t{win - offset}'
                              f'\t{n - 1}\t{n}\t0\tcg:Z:{n}M\n')
     tools["minimap2"].write_text(f"""#!/usr/bin/env python3
 import sys

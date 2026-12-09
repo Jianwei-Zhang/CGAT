@@ -378,7 +378,7 @@
         "tools/server_source_identity.py": "84223cef3ee5747f7049011e0f1e7fc440639e6ec7ce200842033c78565fa1d3",
         "tools/tel_scan.py": "2c7b7f1e8d37f9339acbca22d9daaab09f9a70bd3ffee04e161f481b549c01e2",
         "tools/telomere_admission.py": "1aef213092b6dd1eb4fa03f7084e1257fb9901c84bb0185d045aa8707d8127d2",
-        "tools/telomere_alignment_cache.py": "e0e85a4fbefa20ada74e50d030f4c1d829ef85c6558796b30837b318b7e5951c",
+        "tools/telomere_alignment_cache.py": "046b5d4d84a9cf05d5d2cb89ba4be579e16ed08f5d6eb23d9d7e62a9f3d49eb4",
         "tools/telomere_anchor.py": "c96651e94f82bcfa4085aae0c9849b55308c009d1bf8a9a56f49960d40fd223f",
         "tools/telomere_baseline.py": "f0e50862c020b8fefa44815d09635627bb153128de0eef200b09e9213d5dbd3c",
         "tools/telomere_batch.py": "b903c628d3826962c0e9a11258292e675534ef6f4a2b6636124e6a51af7a6321",
