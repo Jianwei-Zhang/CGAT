@@ -56,31 +56,15 @@ Usage:
   bash server/prepare.sh \
     --ref [<reference_name>] <reference_fasta_path> \
     --ds [<dataset_name>] <dataset_fasta_path> \
+    [-b|--backbone <chromosomes.fa>] \
     [-o|--out <gpm_server_output_dir>] \
-    [--score|-s <chr_assignment_min_coverage_percent>] \
-    [--minimap-preset asm10|asm5] \
-    [-K|--minimap-batch <bases>] \
-    [-f|--minimap-filter <fraction>] \
     [--threads|-t <thread_budget>] \
-    [--archive-format tar.gz|zip] \
-    [--skip-self] \
-    [--chr-assignment-policy v1|v2] \
-    [--donor-policy v1|v2] \
-    [--donor-scope pool|global] \
-    [--tel <motif> <min_repeat>] \
-    [--cen <centromere_repeat_fasta>] \
-    [--cen-min-len <min_supported_region_bp>] \
-    [--cen-min-identity <min_identity_percent>] \
     [--hifi <reads_file> ...] \
     [--ont <reads_file> ...] \
-    [--tel-tools all|none|CSV] \
-    [--gap-tools all|none|CSV] \
-    [--lgz-qc-memory-gb <memory_gb>] \
-    [--lgz-kmer-size <kmer_size>] \
-    [--max-fill <bp>] \
-    [--lgz-execution-profile optimized|baseline] \
-    [--lgz-step1-mummer-scope gap-screen|full] \
-    [--lgz-step2-mummer-scope gap-screen|full] \
+    [--gap-tools|-gt all|none|CSV] \
+    [--tel-tools|-tt all|none|CSV] \
+    [--tel <motif> <min_repeat>] \
+    [--cen <centromere_repeat_fasta>] \
     [--ds [<dataset_name>] <dataset_fasta_path> ...]
 
 Example:
@@ -88,7 +72,8 @@ Example:
     --ref /path/to/rice_IRGSP_1_0.fa \
     --ds /path/to/hifi.fa \
     --ds /path/to/flye.fa \
-    --score 60
+    --hifi /path/to/hifi.fq.gz \
+    -t 32
 
 Behavior:
   - Alternative: -b / --backbone <chromosomes.fa> (pre-filtered; every record is a target).
@@ -96,57 +81,21 @@ Behavior:
     Optional --ref is a comparison genome, not the working chromosome axis.
   - --ref and --ds accept either <name> <fasta> or just <fasta>
   - When name is omitted, derives it from the FASTA basename, removes .gz and one .fa/.fasta/.fna suffix, and replaces runs outside A-Z, a-z, 0-9, dot, underscore, and hyphen with _
-  - Uses default work root: ./gpm_server under the current working directory
-  - Supports -o/--out to choose another work root
-  - Supports --score/-s to set the chr assignment coverage threshold, default: 60
-  - Uses Minimap2 for reference/pairwise alignments; MUMmer --maxmatch for cen repeats
-  - Supports --minimap-preset, default: asm10
-  - Initial-reference mapping: -K/--minimap-batch defaults to 1G; try 500M if memory is insufficient (not a RAM limit)
+  - Uses default work root: ./gpm_server under the current working directory; use -o/--out to choose another work root
   - Supports --threads/-t to choose the total compute-thread budget, default: 10
-  - Independent reference and chromosome-local alignments share this budget
-  - Default delivery: tar.gz compressed with pigz using the thread budget; --archive-format zip keeps ZIP output
+  - Accepts plain or gzip-compressed FASTA inputs (.fa/.fasta/.fna[.gz])
   - Official and user-local tel/cen libraries are enabled automatically and frozen into the project
-  - Repeatable --tel <motif> <min_repeat> adds one-run rules to both libraries
-  - --cen <centromere_repeat_fasta> adds one-run repeats; headers do not bind chromosomes
-  - --cen-min-identity filters hits; --cen-min-len filters merged candidate support (defaults: 80%, 10000 bp)
+  - Repeatable --tel <motif> <min_repeat> adds one-run telomere rules
+  - --cen <centromere_repeat_fasta> adds one-run centromere repeats; headers do not bind chromosomes
   - Manage local entries with library.sh list/add-tel/add-cen/remove; updates leave local/ unchanged
-  - The first --ds remains project-primary metadata; q0 is selected across all initial datasets using alignment evidence
   - --hifi and/or --ont register post-LGZ refinement reads; each accepts multiple files and can repeat
-  - --gap-tools / -gt (alias --gapfill-tools): all, none, or CSV; default degap with reads.
-  - --tel-tools / -tt (alias --telomere-tools): all, none, or CSV; default degap (DEGAP TelSeeker; alias telseeker) on first typed reads in a project-output v2 workspace without tool flags.
-  - --gapfill-tools chooses independent refinement tools (default: DEGAP with reads; no reads: LGZ-only)
-  - Reads do not filter q0 or rank LGZ donors in new workspaces; original LGZ outputs stay unchanged
-  - --max-fill sets the Step2 optimized refill length limit in bp, default: 1000000
-  - Legacy --grt-* options remain accepted aliases for --lgz-* options
-  - LGZ defaults: optimized execution, direct gap-window gap-screen Step1 and Step2
-  - --lgz-execution-profile baseline restores legacy scheduling and per-chromosome refill
-  - Q0 selects one assembly backbone per chromosome using existing dataset-to-reference alignments.
-  - --lgz-step1-mummer-scope full / --lgz-step2-mummer-scope full restore the complete MUMmer alignment scope
-  - Project-wide -f/--minimap-filter defaults to 0.005; an override may change alignments. No automatic calibration for new projects.
-  - Discovers minimap2, nucmer, delta-filter, and show-coords from PATH and records their resolved paths
+  - --gap-tools / -gt (alias --gapfill-tools): all, none, or CSV; default degap with reads (no reads: LGZ-only)
+  - --tel-tools / -tt (alias --telomere-tools): all, none, or CSV; default degap (DEGAP TelSeeker; alias telseeker) with reads
   - No reads: LGZ-only; later append with bash run_all.sh --hifi reads.fq.gz [--ont reads.fq.gz]
-  - --reads, --reads-type and --reads-qc are legacy resume options, not accepted for new preparation
-  - Generates staged chromosome-partitioned run commands
-  - --skip-self is allowed only when no chr group requires same-dataset candidate alignments
-  - New workspaces pin --chr-assignment-policy v2, --donor-policy v2 (donor_locus_policy_v2) and
-    --donor-scope pool (safe_donor_pool_v2); pass v1/global to pin the historical behaviour
-  - Accepts plain FASTA inputs such as .fa/.fasta/.fna
-  - Accepts gzip-compressed FASTA inputs such as .fa.gz/.fasta.gz/.fna.gz
-  - Normalizes reference/assembly FASTA under 01_inputs/; refinement reads remain separate typed inputs
-  - Creates .fai with samtools faidx when missing
-  - Stores reference, dataset, package and track-order metadata under .runtime/metadata/
-  - Generates 02_alignments/*/command.sh, .runtime/run_all/plan.tsv, and <work_root>/run_all.sh
   - LGZ failures stop execution; refinement tools fail independently, retain successful deliveries, and return aggregate nonzero
-  - run_all.sh writes live progress and current status under <work_root>/.runtime/logs/
-  - run_all.sh holds an exclusive workspace lock while active
   - Open <work_root>/06_report/report.html for the overview, LGZ process and per-tool refinement reports
-  - New jobs: take <output-name>.lgz.fa and <output-name>.<tool>.fa directly from 05_final/; see results.tsv for current/previous publications
-  - Embeds each finalized process report in its delivery archives; no separate report ZIP is created
-  - Generates package/export helpers under .runtime/commands/
-  - run_all.sh is staged as: vs_ref -> chr assignment helper -> chr-local q0 alignments -> q0 supplementary evidence -> LGZ q0/D0/Dtel -> LGZ Step1 -> LGZ Step2 -> LGZ telomere/q3 finalization -> per-chr commands -> LGZ evidence/package validation -> refinement -> project Full/Light delivery
-  - New jobs have one <output-name>.full and one <output-name>.light archive in 07_delivery/; automatic tools are imported together.
-  - --skip-self conflicts with multiple same-dataset q0 candidates; assignment/evidence preparation stops with an error
-  - Prints all generated staged commands to the terminal for manual copy/paste
+  - Take <output-name>.lgz.fa and <output-name>.<tool>.fa directly from 05_final/; see results.tsv for publications
+  - Delivery archives (<output-name>.full.tar.gz and <output-name>.light.tar.gz) are written to 07_delivery/
 EOF
 }
 

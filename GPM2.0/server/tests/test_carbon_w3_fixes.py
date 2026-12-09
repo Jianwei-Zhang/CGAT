@@ -59,7 +59,7 @@ class P0PresetAndKFlagTests(unittest.TestCase):
     def test_prepare_default_preset_is_asm10_and_downstream_policies_enabled(self):
         text = PREPARE_SH.read_text(encoding="utf-8")
         self.assertIn('MINIMAP_PRESET="asm10"', text)
-        self.assertIn("default: asm10", text)
+        self.assertNotIn("default: asm5", text)
         self.assertTrue(q0_regional_discovery.enabled({"chr1": 100_000_000}, "asm10"))
         self.assertFalse(q0_regional_discovery.enabled({"chr1": 100_000_000}, "asm5"))
         work = q0_cigar_policy.ChainWork(chains=10, weak_chains=0, weak_span_product=0)

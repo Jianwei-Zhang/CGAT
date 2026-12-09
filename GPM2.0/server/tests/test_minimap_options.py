@@ -104,13 +104,12 @@ write_alignment_command_script "$1/self.sh" "$1" target.fa query.fa true
                 command=(root/name).read_text()
                 self.assertNotIn("-K",command);self.assertIn("-f 0.01",command)
 
-    def test_help_describes_default_batch_and_explicit_fast_filter(self):
+    def test_help_hides_internal_minimap_tuning_flags(self):
         result=subprocess.run(["bash",str(TOOLS.parent/"prepare.sh"),"--help"],text=True,capture_output=True,check=True)
-        self.assertIn("defaults to 1G",result.stdout)
-        self.assertIn("500M",result.stdout)
-        self.assertIn("may change alignments",result.stdout)
-        self.assertIn("defaults to 0.005",result.stdout)
-        self.assertIn("No automatic calibration",result.stdout)
+        for hidden in ("--minimap-preset", "--minimap-batch", "-K", "--minimap-filter", "-f "):
+            self.assertNotIn(hidden, result.stdout)
+        for visible in ("--ref", "--ds", "--backbone", "--out", "--threads", "--hifi", "--ont", "--gap-tools", "--tel-tools", "--tel", "--cen"):
+            self.assertIn(visible, result.stdout)
 
     def test_incremental_reference_inherits_frozen_filter_and_persisted_k(self):
         # No user config is introduced: these are the existing prepared metadata

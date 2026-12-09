@@ -66,15 +66,49 @@ def _make_fake_minimap2(path: Path, paf_body: str) -> Path:
 
 
 class PrepareDefaultPresetTests(unittest.TestCase):
-    def test_help_reports_default_asm10(self):
+    def test_help_hides_internal_and_legacy_flags_while_keeping_core_cli(self):
         result = subprocess.run(
             ["bash", str(PREPARE_SH), "--help"],
             capture_output=True,
             text=True,
             check=True,
         )
-        self.assertIn("default: asm10", result.stdout)
-        self.assertNotIn("default: asm5", result.stdout)
+        for hidden in (
+            "--minimap-preset",
+            "--minimap-batch",
+            "--minimap-filter",
+            "--score",
+            "--max-fill",
+            "--from-stage",
+            "--strict-verify",
+            "--archive-format",
+            "--skip-self",
+            "--chr-assignment-policy",
+            "--donor-policy",
+            "--donor-scope",
+            "--lgz-execution-profile",
+            "--lgz-step1-mummer-scope",
+            "--lgz-step2-mummer-scope",
+            "--lgz-kmer-size",
+            "--lgz-qc-memory-gb",
+            "--cen-min-len",
+            "--cen-min-identity",
+        ):
+            self.assertNotIn(hidden, result.stdout)
+        for visible in (
+            "--ref",
+            "--ds",
+            "-b|--backbone",
+            "-o|--out",
+            "--threads|-t",
+            "--hifi",
+            "--ont",
+            "--gap-tools|-gt",
+            "--tel-tools|-tt",
+            "--tel",
+            "--cen",
+        ):
+            self.assertIn(visible, result.stdout)
 
     def test_prepare_defaults_to_asm10_and_honors_explicit_asm5(self):
         for tool in ("samtools", "minimap2", "nucmer", "delta-filter", "show-coords", "zip", "gzip"):

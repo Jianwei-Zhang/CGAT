@@ -260,10 +260,7 @@ def _execute(argv: list[str], server_source: Path) -> int:
         print(result.stdout.replace("server/prepare.sh", "server/run.sh"))
         print("run.sh prepares once and automatically executes the full workflow.\n"
               "Resume: rerun the same command, or bash server/run.sh -o <workspace>.\n"
-              "Direct breakpoint: --from-stage <unit or alias> (also --resume-from); --skip-upstream-checks is the default.\n"
-              "Deep verification: --strict-verify or CGAT_STRICT_VERIFY=1.\n"
               "Resume with a new thread budget: bash server/run.sh -o <workspace> --threads 64\n"
-              "Change only the Step2 refill limit: bash server/run.sh -o <workspace> --max-fill 2000000\n"
               "Append refinement: bash server/run.sh -o <workspace> --hifi reads.fq.gz [--ont ont.fq.gz]\n"
               "Select stages: --gap-tools / -gt and --tel-tools / -tt; both default to degap with reads; each takes all, none, or CSV")
         return result.returncode
