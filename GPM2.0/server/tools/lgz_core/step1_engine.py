@@ -25,8 +25,8 @@ from .structural_support import OverlapSupport, ReferenceSupport, POLICY as SOUR
 from .donor_assignment_policy import LOCALITY_NAME
 from .stage_io import locality_identity
 from .repair_mummer import (
-    build_donor_scope, collect_mummer, mummer_evidence, resolver_execution,
-    lgz_mummer_parameters,
+    build_donor_scope, collect_mummer, mummer_evidence, mummer_screen_provenance,
+    resolver_execution, lgz_mummer_parameters, step12_screen_aligner_fingerprint,
 )
 from .repair_runtime import (
     execution_context,
@@ -740,6 +740,7 @@ def run_step1(
         "mummer_parameters": lgz_mummer_parameters(threads),
         "mummer_scope": mummer_scope,
         "window_policy": WINDOW_POLICY if mummer_scope == "gap-screen" else None,
+        **step12_screen_aligner_fingerprint(mummer_scope, donor_members, minimap),
         "execution_profile": execution_profile,
         "execution_helper_sha256": EXECUTION_HELPER_SHA256 if execution_profile == "optimized" else None,
         "validation_parameters": {
@@ -1064,6 +1065,9 @@ def run_step1(
             candidate["evidence_ids"] = [mummer_evidence_id, validation_evidence_id] if has_validation else [mummer_evidence_id]
             candidate["evidence_id"] = candidate["evidence_ids"][-1]
             mummer_identity, projection = mummer_evidence(mummer_identities[str(candidate["chr"])], candidate)
+            screen_tool, screen_version, screen_preset, screen_params = mummer_screen_provenance(
+                mummer_identity, projection, tools, minimap, threads
+            )
             evidence_rows.append(
                 evidence_row(
                     evidence_id=mummer_evidence_id,
@@ -1078,10 +1082,10 @@ def run_step1(
                     target_relpath=donor_set["fasta_relpath"],
                     target_sha256=donor_set["fasta_sha256"],
                     candidate=candidate,
-                    tool="nucmer/delta-filter/show-coords",
-                    tool_version=" | ".join(tools[name]["version"] for name in ("nucmer", "delta-filter", "show-coords")),
-                    preset="nucmer-maxmatch-c1000-l100;delta-filter-l10000;show-coords-r-l",
-                    parameters={**lgz_mummer_parameters(threads), **projection},
+                    tool=screen_tool,
+                    tool_version=screen_version,
+                    preset=screen_preset,
+                    parameters={**screen_params, **projection},
                     raw_relpath=mummer_identity["coords_relpath"],
                     raw_sha256=mummer_identity["coords_sha256"],
                     coordinate_system="mummer_1_based_closed",
