@@ -41,9 +41,9 @@ except ModuleNotFoundError:
         verify_sealed_file,
     )
 
-# Pre-Phase-3 and pre-TGS-speedup hashes for adapter files whose already-completed
-# publications remain scientifically valid, preserving refinement cache hits on live
-# workspaces (e.g. completed DEGAP/quarTeT/LR/TGS runs on 180).
+# Pre-Phase-3, pre-TGS-speedup, pre-DEGAP-terminal-N-fix, and pre-LR-speedup hashes
+# for adapter files whose already-completed publications remain scientifically valid,
+# preserving refinement cache hits on live workspaces (e.g. completed DEGAP/quarTeT/LR/TGS runs on 180).
 _COMPAT_ADAPTER_SHAS = {
     "refinement_read_subtraction.py": frozenset({
         "5b84e851073f9130b54517ddab31a5317946af7227b0e62bab591326065b948d",
@@ -51,14 +51,40 @@ _COMPAT_ADAPTER_SHAS = {
     "refinement_tgs_units.py": frozenset({
         "21e611b504c175c3a5b5bacd88033a800359d0d444a2df97a3366bcb6ed6eebc",
     }),
+    "refinement_degap_units.py": frozenset({
+        "029f2dcb35c49a5397d52b4e60032d7b98bd7aade67ff9e1d80d471d86eae749",
+    }),
+    "refinement_lr_units.py": frozenset({
+        "96812685c792e96853d14f53aa10e6a1723ed361c17055d6bbf3a96d42c62bbf",
+    }),
+    "refinement_native_checkpoint.py": frozenset({
+        "6ae005fe6281952050ed26e91d8f6b260099e742467e39ca1607c51f8bf6bf44",
+    }),
     "refinement_recipes.py": frozenset({
         "dc2af1392814d1dd881c3863bb1d9e44514efcb9a97f88d6e0598369cb4ccaef",
+        "d5596ae7d5dc053a78af64e565dc35787d8409940ef992abd43c02251d0bf8b6",
     }),
     "refinement_native.py": frozenset({
         "5eb25680e26e610e43029fbdb69423fc5fd940e6acfe339a24497ce878200bd1",
+        "f611209eed9f529f9f43bdd4bdd7b9f1ee73b6ea4d0d68a548aa9d815d84781e",
     }),
     "refinement_native_formats.py": frozenset({
         "4e8acf285832e21a2b571e1b50377d98207722ba0376bc857d6f6afc2f4feb61",
+        "83e51328803c5a131bc3cadc9ee0be691a08b4d1acacf30c89404257ede2ac12",
+    }),
+}
+
+# Pre-16263207 (DEGAP terminal-N-run skip lock bump) runtime receipt SHAs whose
+# tgsgapcloser/quartet binaries are bit-identical and completed DEGAP runs remain valid.
+_COMPAT_RUNTIME_SHAS = {
+    "degap": frozenset({
+        "ef81e8ff40d8e559596b9e7bf1d3a3fbe364ed29fa350a90143cb10443178433",
+    }),
+    "tgsgapcloser": frozenset({
+        "dbed70423757b07c6889aa0f5297a045bcee9eebdd3388cc30a123e2693910b9",
+    }),
+    "quartet": frozenset({
+        "c8958e7583752908828d1ec505b1f5e7f3f729b20643021d36d738e62c4ed7b2",
     }),
 }
 
@@ -97,16 +123,20 @@ def validate_candidate(root, tool, groups, directory, runtime, lock):
         if fingerprint(recipe) != execution.get("recipe_sha256") or state.get("recipe_sha256") != execution["recipe_sha256"]:
             return None
         definition = lock["tools"][tool]
+        recorded_runtime = recipe.get("runtime_sha256")
         if (recipe.get("name", recipe.get("schema")) != definition["recipe"]
-                or recipe.get("revision") != definition["revision"] or recipe.get("runtime_sha256") != fingerprint(runtime)):
+                or recipe.get("revision") != definition["revision"]
+                or (recorded_runtime != fingerprint(runtime) and recorded_runtime not in _COMPAT_RUNTIME_SHAS.get(tool, ()))):
             return None
         if tool == "degap" and recipe.get("extension_parameters") != effective_degap(root):
             return None
-        if tool == "tgsgapcloser":
-            raw_flank = os.environ.get("CGAT_TGS_WINDOW_FLANK_BP")
+        if tool in {"tgsgapcloser", "lrgapcloser"}:
+            flank_env = "CGAT_TGS_WINDOW_FLANK_BP" if tool == "tgsgapcloser" else "CGAT_LR_WINDOW_FLANK_BP"
+            win_key = "tgs_windows" if tool == "tgsgapcloser" else "lr_windows"
+            raw_flank = os.environ.get(flank_env)
             if raw_flank is not None and raw_flank.strip():
                 want_flank = int(raw_flank.strip())
-                rec_win = recipe.get("tgs_windows")
+                rec_win = recipe.get(win_key)
                 if want_flank == 0 and rec_win is not None:
                     return None
                 if want_flank > 0 and isinstance(rec_win, dict) and rec_win.get("flank_bp") != want_flank:
