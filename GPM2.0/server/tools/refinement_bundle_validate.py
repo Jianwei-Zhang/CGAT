@@ -14,6 +14,7 @@ try:
     from refinement_path import segment_blocks
     from refinement_tools import fingerprint
     from run_orchestration import sha256_file as digest
+    from runtime_verification import strict_verify
 except ModuleNotFoundError:
     from .refinement_bundle import (BundleError, SCHEMA, MANIFEST, SERVER_PATH, FINAL_FASTA,
                                     PACKAGE_VERSION, PATH_VERSION, read_table, verify_projection)
@@ -21,9 +22,11 @@ except ModuleNotFoundError:
     from .refinement_path import segment_blocks
     from .refinement_tools import fingerprint
     from .run_orchestration import sha256_file as digest
+    from .runtime_verification import strict_verify
 
 BLOCK = 1024 * 1024
 DNA = re.compile(br"[^ACGTRYSWKMBDHVNacgtryswkmbdhvn]")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class DeliveryCatalog:
@@ -98,7 +101,7 @@ class DeliveryCatalog:
         return data
 
 
-def validate_payload(root, *, full=None):
+def validate_payload(root, *, full=None, known_files=None):
     root = Path(root).resolve()
     manifest = json.loads(safe_file(root, MANIFEST).read_text())
     version = "7" if (root / "metadata/backbone_entry.json").is_file() else PACKAGE_VERSION
@@ -109,28 +112,42 @@ def validate_payload(root, *, full=None):
     available = manifest["package_mode"] == "full"
     if full is not None and available != full:
         raise BundleError("refined delivery has the wrong full/light mode")
+    reuse_files = known_files if (known_files and not strict_verify()) else {}
     observed = {}
     identities = {}
     for path in root.rglob("*"):
         if path.is_symlink() or not (path.is_file() or path.is_dir()):
             raise BundleError("refined delivery contains an unsupported file")
-        if path.is_file() and path.relative_to(root).as_posix() != MANIFEST:
-            identities[path] = stat_key(path)
-            observed[path.relative_to(root).as_posix()] = digest(path)
+        if path.is_file():
+            rel = path.relative_to(root).as_posix()
+            if rel != MANIFEST:
+                st_key = stat_key(path)
+                identities[path] = st_key
+                known = reuse_files.get(rel)
+                if (
+                    isinstance(known, tuple)
+                    and len(known) == 2
+                    and known[1] == st_key
+                    and isinstance(known[0], str)
+                    and _SHA256_RE.fullmatch(known[0])
+                ):
+                    observed[rel] = known[0]
+                else:
+                    observed[rel] = digest(path)
     if observed != manifest.get("files"):
         raise BundleError("refined delivery file inventory/hash mismatch")
     if not available and any(Path(name).suffix.lower() in {".fa", ".fasta", ".fna", ".fq", ".fastq"} for name in observed):
         raise BundleError("light delivery unexpectedly includes sequence files")
     server = json.loads(safe_file(root, SERVER_PATH).read_text())
     projected = json.loads(safe_file(root, "metadata/grt_final_path.json").read_text())
-    if digest(root / SERVER_PATH) != manifest["server_final_path_sha256"]:
+    if observed.get(SERVER_PATH) != manifest["server_final_path_sha256"]:
         raise BundleError("authoritative refined path hash mismatch")
     if (server.get("schema") != "cgat.refined-final-path" or server.get("schema_version") != 1
             or server.get("tool") != manifest.get("tool") or server.get("baseline") != manifest.get("baseline")):
         raise BundleError("refinement manifest and Server path disagree")
     verify_projection(server, projected)
     provenance = json.loads(safe_file(root, "metadata/refinement/provenance.json").read_text())
-    if (digest(root / "metadata/refinement/provenance.json") != manifest["provenance_sha256"]
+    if (observed.get("metadata/refinement/provenance.json") != manifest["provenance_sha256"]
             or provenance.get("tool") != manifest["tool"] or provenance.get("run_id") != manifest["run_id"]
             or provenance.get("artifacts", {}).get("final_path.json") != manifest["server_final_path_sha256"]
             or provenance.get("execution", {}).get("status") != "success"):
@@ -151,8 +168,9 @@ def validate_payload(root, *, full=None):
     if version == "7":
         from backbone_entry import origin
         from backbone_comparison import INDEX
+        safe_file(root, INDEX)
         if (any(app.get(k) != v for k,v in origin(root).items()) or
-                app.get("backbone_comparison") != {"relpath":INDEX, "sha256":digest(safe_file(root, INDEX))}):
+                app.get("backbone_comparison") != {"relpath":INDEX, "sha256":observed.get(INDEX)}):
             raise BundleError("User backbone provenance mismatch in refined delivery")
     expected_lengths = {row["chr"]: row["length"] for row in server["chromosomes"]}
     if (app.get("schema_version") != version or app.get("fasta_available") is not available
@@ -228,8 +246,10 @@ def validate_payload(root, *, full=None):
         if chromosome["chr"] in assemblies:
             raise BundleError("duplicate refined chromosome")
         assemblies[chromosome["chr"]] = {"length": length, "sha256": chromosome["sha256"]}
-    if available and digest(safe_file(root, FINAL_FASTA)) != provenance["artifacts"]["assembly.fa"]:
-        raise BundleError("delivered final FASTA differs from admitted assembly")
+    if available:
+        safe_file(root, FINAL_FASTA)
+        if observed.get(FINAL_FASTA) != provenance["artifacts"]["assembly.fa"]:
+            raise BundleError("delivered final FASTA differs from admitted assembly")
     if any(stat_key(path) != expected for path, expected in identities.items()):
         raise BundleError("refined delivery changed during validation")
     return {"tool": manifest["tool"], "run_id": manifest["run_id"], "mode": manifest["package_mode"],

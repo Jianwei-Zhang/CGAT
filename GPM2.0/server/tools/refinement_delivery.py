@@ -4,31 +4,52 @@ from __future__ import annotations
 import json
 import gzip
 import copy
+import os
 from pathlib import Path, PurePosixPath
 import shutil
 import stat
+import subprocess
 import tarfile
 import tempfile
 import zipfile
 
 try:
-    from refinement_bundle import build_full, build_light, BundleError, write_json, MANIFEST, read_table
+    from refinement_bundle import (
+        build_full,
+        build_light,
+        BundleError,
+        write_json,
+        MANIFEST,
+        read_table,
+        _expected_assembly_fasta_bytes,
+    )
     from refinement_bundle_validate import validate_payload
     from refinement_reports import safe_file
     from refinement_tools import fingerprint
     from run_orchestration import sha256_file as digest
+    from runtime_verification import strict_verify, verify_sealed_file
     from delivery_archive import archive_options, create_archive
     from workspace_layout import WorkspaceLayout, TOOL_DIRECTORIES
 except ModuleNotFoundError:
-    from .refinement_bundle import build_full, build_light, BundleError, write_json, MANIFEST, read_table
+    from .refinement_bundle import (
+        build_full,
+        build_light,
+        BundleError,
+        write_json,
+        MANIFEST,
+        read_table,
+        _expected_assembly_fasta_bytes,
+    )
     from .refinement_bundle_validate import validate_payload
     from .refinement_reports import safe_file
     from .refinement_tools import fingerprint
     from .run_orchestration import sha256_file as digest
+    from .runtime_verification import strict_verify, verify_sealed_file
     from .delivery_archive import archive_options, create_archive
     from .workspace_layout import WorkspaceLayout, TOOL_DIRECTORIES
 
 SCHEMA = "cgat.refinement-delivery-archives"
+FAST_VERIFY_MIN_BYTES = 16 * 1024 * 1024
 _VALIDATED = {}
 # Serialization and its source/path helpers have a revision independent of the
 # native/admission recipe. Updating these must refresh delivery, not the science.
@@ -68,6 +89,42 @@ def delivery_generation(root, result, report):
             "generators": {name: digest(Path(__file__).with_name(name)) for name in GENERATOR_FILES}}
 
 
+def _scratch_parent(directory: Path) -> Path | None:
+    parent = directory.parent
+    if parent.is_dir() and os.access(parent, os.W_OK):
+        return parent
+    return None
+
+
+def _read_fai_lengths(fai_path: Path) -> dict[str, int]:
+    lengths = {}
+    for line in fai_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        fields = line.split("\t")
+        if len(fields) < 2 or not fields[0] or fields[0] in lengths:
+            raise BundleError("invalid FASTA index for project tool source")
+        length = int(fields[1])
+        if length <= 0:
+            raise BundleError("invalid FASTA index length for project tool source")
+        lengths[fields[0]] = length
+    return lengths
+
+
+def _extract_tar_stream(raw_stream, member) -> None:
+    with tarfile.open(fileobj=raw_stream, mode="r|") as stream:
+        for item in stream:
+            path = member(item.name)
+            if not (item.isfile() or item.isdir()):
+                raise BundleError("refined tar contains links or special files")
+            if item.isdir():
+                path.mkdir(parents=True, exist_ok=True)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with stream.extractfile(item) as source, path.open("xb") as output:
+                    shutil.copyfileobj(source, output, 1024 * 1024)
+
+
 def _extract(archive, target):
     """Extract only single-root regular files/dirs; never use extractall()."""
     seen, roots = set(), set()
@@ -98,21 +155,50 @@ def _extract(archive, target):
                     with stream.open(item) as source, path.open("xb") as output:
                         shutil.copyfileobj(source, output, 1024 * 1024)
     elif archive.name.endswith(".tar.gz"):
-        with gzip.open(archive, "rb") as compressed:
-            with tarfile.open(fileobj=compressed, mode="r|") as stream:
-                for item in stream:
-                    path = member(item.name)
-                    if not (item.isfile() or item.isdir()):
-                        raise BundleError("refined tar contains links or special files")
-                    if item.isdir():
-                        path.mkdir(parents=True, exist_ok=True)
-                    else:
-                        path.parent.mkdir(parents=True, exist_ok=True)
-                        with stream.extractfile(item) as source, path.open("xb") as output:
-                            shutil.copyfileobj(source, output, 1024 * 1024)
-            # Consume the gzip trailer too; a valid tar prefix is not enough.
-            while compressed.read(1024 * 1024):
-                pass
+        decompressor = shutil.which("pigz") or shutil.which("gzip")
+        if decompressor:
+            proc = subprocess.Popen(
+                [decompressor, "-dc", str(archive)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                assert proc.stdout is not None and proc.stderr is not None
+                try:
+                    _extract_tar_stream(proc.stdout, member)
+                    # Consume the full stream so the decompressor checks the gzip trailer/CRC.
+                    while proc.stdout.read(1024 * 1024):
+                        pass
+                except (tarfile.ReadError, EOFError) as exc:
+                    proc.stdout.close()
+                    stderr_bytes = proc.stderr.read()
+                    proc.stderr.close()
+                    rc = proc.wait()
+                    if rc != 0:
+                        detail = stderr_bytes.decode("utf-8", "replace").strip()
+                        raise gzip.BadGzipFile(f"{Path(decompressor).name} failed (exit {rc}): {detail}") from exc
+                    raise
+                proc.stdout.close()
+                stderr_bytes = proc.stderr.read()
+                proc.stderr.close()
+                rc = proc.wait()
+                if rc != 0:
+                    detail = stderr_bytes.decode("utf-8", "replace").strip()
+                    raise gzip.BadGzipFile(f"{Path(decompressor).name} failed (exit {rc}): {detail}")
+            finally:
+                if proc.stdout is not None and not proc.stdout.closed:
+                    proc.stdout.close()
+                if proc.stderr is not None and not proc.stderr.closed:
+                    proc.stderr.close()
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+        else:
+            with gzip.open(archive, "rb") as compressed:
+                _extract_tar_stream(compressed, member)
+                # Consume the gzip trailer too; a valid tar prefix is not enough.
+                while compressed.read(1024 * 1024):
+                    pass
     else:
         raise BundleError("unsupported refinement archive extension")
     if len(roots) != 1:
@@ -143,23 +229,70 @@ def _validate_project_view(directory, final, definition):
             or proof["final_path_sha256"] != digest(final / "final_path.json")
             or proof["provenance_sha256"] != digest(final / "provenance.json")
             or any(proof[k] != gen[k] for k in ("provenance_sha256", "report_manifest_sha256", "source_evidence_receipt_sha256"))
-            or digest(safe_file(final, "sources.tsv")) != provenance["artifacts"]["sources.tsv"]
-            or digest(safe_file(final, "assembly.fa")) != provenance["artifacts"]["assembly.fa"]):
+            or digest(safe_file(final, "sources.tsv")) != provenance["artifacts"]["sources.tsv"]):
         raise BundleError("project tool projection no longer binds the admitted sources, report and final")
-    with tempfile.TemporaryDirectory(prefix="cgat-project-source-check-") as scratch:
-        catalog = FastaCatalog(root, Path(scratch) / "indexes")
+    assembly_path = safe_file(final, "assembly.fa")
+    assembly_size = assembly_path.stat().st_size
+    expected_assembly_size = _expected_assembly_fasta_bytes(server)
+    total_bp = sum(int(row["length"]) for row in server["chromosomes"])
+    use_fast = (not strict_verify()) and (assembly_size >= FAST_VERIFY_MIN_BYTES or total_bp >= FAST_VERIFY_MIN_BYTES)
+    if use_fast:
+        if (
+            assembly_size != expected_assembly_size
+            or not verify_sealed_file(
+                assembly_path,
+                provenance["artifacts"]["assembly.fa"],
+                min_bytes=FAST_VERIFY_MIN_BYTES,
+                check_header=True,
+                allow_symlink=False,
+                hasher=digest,
+            )
+        ):
+            raise BundleError("project tool projection no longer binds the admitted sources, report and final")
         _, rows = read_table(final / "sources.tsv")
+        verified_sources = set()
+        fai_cache: dict[Path, dict[str, int] | None] = {}
         for row in rows:
             source = layout.path(row["fasta_path"]) if row["path_scope"] == "workspace" else Path(row["fasta_path"])
-            catalog.register(row["dataset"], row["contig"], source, origin=row["origin"])
-            if (catalog.files[source.resolve()]["sha256"] != row["fasta_sha256"]
-                    or catalog.length(row["dataset"],row["contig"]) != int(row["length"])):
+            if source.is_symlink() or not source.is_file():
                 raise BundleError("changed project tool FASTA source")
-        fasta = Path(scratch) / "verified.fa"
-        write_assembly(server, catalog, fasta)
-        if (digest(fasta) != provenance["artifacts"]["assembly.fa"]
-                or any(stat_key(p) != record["identity"] for p, record in catalog.files.items())):
-            raise BundleError("project view cannot reconstruct the admitted FASTA")
+            source_key = (source, row["fasta_sha256"])
+            if source_key not in verified_sources:
+                if not verify_sealed_file(
+                    source,
+                    row["fasta_sha256"],
+                    min_bytes=FAST_VERIFY_MIN_BYTES,
+                    check_header=True,
+                    allow_symlink=False,
+                    hasher=digest,
+                ):
+                    raise BundleError("changed project tool FASTA source")
+                verified_sources.add(source_key)
+            if source not in fai_cache:
+                fai = Path(str(source) + ".fai")
+                if fai.is_symlink():
+                    raise BundleError("changed project tool FASTA source")
+                fai_cache[source] = _read_fai_lengths(fai) if fai.is_file() else None
+            fai_lengths = fai_cache[source]
+            if fai_lengths is not None and fai_lengths.get(row["contig"]) != int(row["length"]):
+                raise BundleError("changed project tool FASTA source")
+    else:
+        if digest(assembly_path) != provenance["artifacts"]["assembly.fa"]:
+            raise BundleError("project tool projection no longer binds the admitted sources, report and final")
+        with tempfile.TemporaryDirectory(prefix="cgat-project-source-check-", dir=_scratch_parent(directory)) as scratch:
+            catalog = FastaCatalog(root, Path(scratch) / "indexes")
+            _, rows = read_table(final / "sources.tsv")
+            for row in rows:
+                source = layout.path(row["fasta_path"]) if row["path_scope"] == "workspace" else Path(row["fasta_path"])
+                catalog.register(row["dataset"], row["contig"], source, origin=row["origin"])
+                if (catalog.files[source.resolve()]["sha256"] != row["fasta_sha256"]
+                        or catalog.length(row["dataset"], row["contig"]) != int(row["length"])):
+                    raise BundleError("changed project tool FASTA source")
+            fasta = Path(scratch) / "verified.fa"
+            write_assembly(server, catalog, fasta)
+            if (digest(fasta) != provenance["artifacts"]["assembly.fa"]
+                    or any(stat_key(p) != record["identity"] for p, record in catalog.files.items())):
+                raise BundleError("project view cannot reconstruct the admitted FASTA")
     return {**proof, "schema":"cgat.refinement-delivery-validation", "schema_version":1,
             "validator":"cgat.project-tool-view-and-bound-sources.v1", "modes":["full","light"],
             "generation_sha256":fingerprint(gen)}
@@ -171,11 +304,14 @@ def validate_delivery(directory, final):
     if definition.get("schema") == "cgat.project-tool-projection":
         return _validate_project_view(directory, final, definition)
     path_file = safe_file(final, "final_path.json")
+    path_sha = digest(path_file)
+    prov_file = safe_file(final, "provenance.json")
+    prov_sha = digest(prov_file)
     server = json.loads(path_file.read_text())
-    provenance = json.loads(safe_file(final, "provenance.json").read_text())
+    provenance = json.loads(prov_file.read_text())
     if (definition.get("schema") != SCHEMA or definition.get("schema_version") != 1
             or definition.get("tool") != server["tool"] or definition.get("run_id") != provenance["run_id"]
-            or definition.get("server_final_path_sha256") != digest(path_file)
+            or definition.get("server_final_path_sha256") != path_sha
             or set(definition.get("archives", {})) != {"full", "light"}):
         raise BundleError("refinement archive set does not bind the current admitted result")
     files = {"delivery.json"}
@@ -193,10 +329,10 @@ def validate_delivery(directory, final):
     if generation is not None and (not isinstance(generation, dict)
             or generation.get("schema") != "cgat.refinement-delivery-generation"
             or generation.get("schema_version") != 1
-            or generation.get("provenance_sha256") != digest(final / "provenance.json")
+            or generation.get("provenance_sha256") != prov_sha
             or generation.get("archive_format") not in {"zip", "tar.gz"}):
         raise BundleError("refinement delivery generation does not bind this provenance")
-    identity = tuple(hashes) + (digest(path_file), digest(final / "provenance.json"), provenance["run_id"], fingerprint(definition),
+    identity = tuple(hashes) + (path_sha, prov_sha, provenance["run_id"], fingerprint(definition),
                                digest(Path(__file__)), fingerprint({name: digest(Path(__file__).parent / name) for name in VALIDATOR_FILES}))
     # A process-local content cache avoids decompressing the exact same two
     # archives again after their filesystem rename in a publication transaction.
@@ -205,12 +341,12 @@ def validate_delivery(directory, final):
     proofs = []
     for mode in ("full", "light"):
         source = safe_file(directory, definition["archives"][mode]["file"])
-        with tempfile.TemporaryDirectory(prefix="cgat-refined-archive-check-") as temp:
+        with tempfile.TemporaryDirectory(prefix="cgat-refined-archive-check-", dir=_scratch_parent(directory)) as temp:
             payload = _extract(source, Path(temp))
             proof = validate_payload(payload, full=mode == "full")
-            if proof["tool"] != server["tool"] or proof["run_id"] != provenance["run_id"] or proof["final_path_sha256"] != digest(path_file):
+            if proof["tool"] != server["tool"] or proof["run_id"] != provenance["run_id"] or proof["final_path_sha256"] != path_sha:
                 raise BundleError("archived App payload is not this admitted refinement")
-            if proof["provenance_sha256"] != digest(final / "provenance.json"):
+            if proof["provenance_sha256"] != prov_sha:
                 raise BundleError("archived App payload has different admitted provenance")
             if generation is not None and (proof["report_manifest_sha256"] != generation.get("report_manifest_sha256")
                     or proof.get("source_evidence_receipt_sha256") != generation.get("source_evidence_receipt_sha256")
@@ -225,7 +361,7 @@ def validate_delivery(directory, final):
         raise BundleError("full and light archives describe different refined sequences")
     proof = {"schema": "cgat.refinement-delivery-validation", "schema_version": 1,
              "validator": "cgat.refinement-archive-and-sources.v1", "tool": server["tool"], "run_id": provenance["run_id"],
-             "modes": ["full", "light"], "final_path_sha256": digest(path_file), "assemblies": proofs[0]["assemblies"],
+             "modes": ["full", "light"], "final_path_sha256": path_sha, "assemblies": proofs[0]["assemblies"],
              "provenance_sha256": proofs[0]["provenance_sha256"],
              "report_manifest_sha256": proofs[0]["report_manifest_sha256"],
              "source_evidence_receipt_sha256": proofs[0].get("source_evidence_receipt_sha256"),
@@ -257,14 +393,16 @@ def build_delivery(root, result, report):
         temporary = Path(temporary)
         bundle_name = root.name + "." + tool
         full, light = temporary / "full" / bundle_name, temporary / "light" / bundle_name
-        build_full(root, result, report, full)
+        full_file_stats = {}
+        build_full(root, result, report, full, file_stats=full_file_stats)
         build_light(full, light)
         archive_set = temporary / "archives"
         archive_set.mkdir()
         if layout.project_delivery:
             # Verify the real Full and Light contracts while both views exist, but retain
             # only the small Light evidence for adding this tool to the project generation.
-            full_proof, light_proof = validate_payload(full,full=True), validate_payload(light,full=False)
+            full_proof = validate_payload(full, full=True, known_files=full_file_stats)
+            light_proof = validate_payload(light, full=False)
             if ({k:v for k,v in full_proof.items() if k != "mode"}
                     != {k:v for k,v in light_proof.items() if k != "mode"}):
                 raise BundleError("tool Full and Light disagree on admitted result or evidence")
