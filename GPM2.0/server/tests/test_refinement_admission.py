@@ -10,8 +10,49 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from server.tools.refinement_admission import degap_proposal, degap_family_proposal, exclude_conflicts
-from server.tools.refinement_path import Gap
+from server.tools.refinement_admission import (
+    TANDEM_REPEAT_COLLAPSE,
+    assess_tandem_repeat_collapse,
+    degap_proposal,
+    degap_family_proposal,
+    exclude_conflicts,
+    filter_tandem_repeat_collapses,
+)
+from server.tools.refinement_path import Edit, Gap
+
+
+# Exact 1,061 bp QuarTeT fill and 500 bp baseline flanks from 04_maize_LH244 chr2:685521-685621.
+MAIZE_CHR2_685521_FILL = (
+    "TAGTAGTAGTAGTAGTAGTAGTAGTTAGTAGTAGTAGTAGTAGTAGTAGTTAGTAGTAGTAGTAGTAGTAGTAGTAGTAGTAGTAGTAGTAGTAGTAGTAGTAGTAGTAG"
+    "TAGTAGTAGTATAGTAGTAGTAGTAGTAGTAGTAGTAGGAGTAGTAGTAGTAGTAGTAGTAGTAGTAGTAGTAGTAGGAGCAGTAGTAGTAGTAGGAGCAGTAGTAGTAG"
+    "TAGGAGCAGTAGTAGTAGTAGTAGTAGGAGCAGTAGTAGTAGTAGTAGTAGTAGTAGTAGTTAGTAGTAGTAGTAGTAGTAGTAGTAGTAGTAGTAGTAGTAGTAGTAGT"
+    "AGCAGTAGTAGTAGTAGCAGTAGGAGCAGTAGGAGTAGGAGCAGTAGGAGCAGCAGTAGGAGCAGTAGTAGGAGTAGGAGCAGTAGGAGCAGTAGTAGTAGGAGCAGTAG"
+    "TAGCAGCAGTAGTAGGAGCAGTAGTAGTAGGAGGAGTAGTAGCAGCAGTAGTAGGAGGAGTAGTAGTAGTAGGAGCAGTAGTAGCAGCAGTAGTAGGAGCAGTAGTAGTA"
+    "GTAGGAGCAGTAGTAGTAGGAGCAGTAGTAGGAGCAGCAGTAGTAGTAGGAGCAGTAGTAGCAGCAGTAGTAGGAGCAGCAGTAGTAGTAGGAGCAGTAGTAGCAGCAGT"
+    "AGTAGGAGCAGCAGTAGTAGGAGCAGTAGTAGTAGTAGTAGTAGTAGGAGCAGCAGTAGTAGGAGCAGCAGTAGTAGTAGTAGTAGTAGGAGCAGCAGTAGTAGGAGCAG"
+    "CAGTAGTAGTAGGAGCAGTAGTAGTAGTAGTAGTAGTAGTAGTAGGAGCAGCAGTAGTAGGAGCAGCAGCAGCAGCAGCAAGCAGTAGCAGTAGTAGCAGTAGCAGCAG"
+    "TAGCAGCAGCAAGCAGCAGCAGCAGCAGCAGGGTAGCAGCGGTAGCAGCGGTAGTAGTAGCAGCAGCAGCAGCAGCAAGTAGTAGCAGTAGTAGCAGTAGTAGTAGTA"
+    "GTAGTAGTAGTAGCAGTAGTAGCAGCAGCAAGTAGTAGTAGTAGCAGTAGTAGTAGTAGTAGTAGTAGTAGTAG"
+)
+MAIZE_CHR2_685521_LFLANK = (
+    "CTACTACTACGACTACTACAGACCTACTACGACTACATTACTAACTACTACTAACGAGACTAAACATACTACAAGTAACAAGTCTCTTACTACTACGACTAGCTAAAA"
+    "CTACTTACTACTGACTAGAACTACAACTACTACTACTACTACTACTACTACTACTACTACTTACTACTAATTCTACTACTACTACTCTACAACTACTTACTACGTACT"
+    "ACTAAGTCTAGTACAATACTACTACTACTACTACTAATACTCTACTACTACTACAACTACTACTTACTACTAACTACTCACAACAACTACTACTACTATACTTACTAC"
+    "TACTACTACTACTACTACTAATACTACAACTACTAACTAACTACTACTACTACGAATACTACAACTACTACCTACTACTACTAACCTCACTACAACTATCTACTACTT"
+    "ACACTACTACACACAACTACAAACTACTACTACTACTACTACTACTACTACTATCTACGACTACTACA"
+)
+MAIZE_CHR2_685521_RFLANK = "TAG" * 166 + "TA"
+
+
+class _MemoryCatalog:
+    def __init__(self, seqs):
+        self.seqs = {k: v.encode("ascii") for k, v in seqs.items()}
+
+    def length(self, dataset, contig):
+        return len(self.seqs[(dataset, contig)])
+
+    def fetch(self, dataset, contig, start, end):
+        return self.seqs[(dataset, contig)][start:end]
 
 
 class Genome:
@@ -224,6 +265,143 @@ class RefinementAdmissionTests(unittest.TestCase):
         )
         self.assertIsNone(bad_edit)
         self.assertEqual(bad_reason, "unproven_native_overlap")
+
+    def test_real_04_maize_chr2_685521_microsatellite_collapse_rejected(self):
+        self.assertEqual(len(MAIZE_CHR2_685521_FILL), 1061)
+        result = assess_tandem_repeat_collapse(
+            MAIZE_CHR2_685521_FILL,
+            MAIZE_CHR2_685521_LFLANK,
+            MAIZE_CHR2_685521_RFLANK,
+            tool="quartet",
+        )
+        self.assertTrue(result["reject"])
+        self.assertEqual(result["reason"], TANDEM_REPEAT_COLLAPSE)
+        self.assertEqual(result["fill_length_bp"], 1061)
+        self.assertEqual(result["fill"]["dominant_period"], 3)
+        self.assertGreaterEqual(result["fill"]["top10_5mer_fraction"], 0.80)
+        self.assertEqual(result["shared_motif_flanks"], 2)
+        self.assertIn("intrinsic_str_or_low_complexity", result["triggers"])
+        self.assertIn("shared_motif_tandem_flank_slippage", result["triggers"])
+
+    def test_various_tandem_and_microsatellite_collapses_rejected(self):
+        import random
+
+        rng = random.Random(20261209)
+        dna = lambda n: "".join(rng.choices("ACGT", k=n))
+        unique_flank = dna(1000)
+
+        # 1. Homopolymer (A)n
+        res_hom = assess_tandem_repeat_collapse("A" * 200, unique_flank, unique_flank, tool="quartet")
+        self.assertTrue(res_hom["reject"])
+        self.assertEqual(res_hom["reason"], TANDEM_REPEAT_COLLAPSE)
+
+        # 2. Dinucleotide (AT)n
+        res_dinuc = assess_tandem_repeat_collapse("AT" * 300, "AT" * 250, "AT" * 250, tool="tgsgapcloser")
+        self.assertTrue(res_dinuc["reject"])
+        self.assertEqual(res_dinuc["fill"]["dominant_period"], 2)
+
+        # 3. Internal telomeric repeat (TTTAGGG)n collapse
+        res_tel = assess_tandem_repeat_collapse("TTTAGGG" * 120, unique_flank, unique_flank, tool="quartet")
+        self.assertTrue(res_tel["reject"])
+        self.assertEqual(res_tel["fill"]["dominant_period"], 7)
+
+        # 4. 20 bp tandem monomer collapse with ~5% point mutations
+        monomer20 = dna(20)
+        arr20 = list(monomer20 * 30)
+        for i in range(5, len(arr20), 21):
+            arr20[i] = "A" if arr20[i] != "A" else "C"
+        res_m20 = assess_tandem_repeat_collapse("".join(arr20), unique_flank, unique_flank, tool="quartet")
+        self.assertTrue(res_m20["reject"])
+        self.assertEqual(res_m20["fill"]["dominant_period"], 20)
+
+        # 5. 45 bp tandem monomer collapse with ~5% point mutations
+        monomer45 = dna(45)
+        arr45 = list(monomer45 * 25)
+        for i in range(7, len(arr45), 22):
+            arr45[i] = "G" if arr45[i] != "G" else "T"
+        res_m45 = assess_tandem_repeat_collapse("".join(arr45), unique_flank, unique_flank, tool="lrgapcloser")
+        self.assertTrue(res_m45["reject"])
+        self.assertEqual(res_m45["fill"]["dominant_period"], 45)
+
+        # 6. One-sided unique anchor ending in microsatellite against tandem flank -> still rejected
+        one_sided = dna(300) + ("TAG" * 400)
+        res_one = assess_tandem_repeat_collapse(one_sided, unique_flank, "TAG" * 300, tool="quartet")
+        self.assertTrue(res_one["reject"])
+        self.assertEqual(res_one["reason"], TANDEM_REPEAT_COLLAPSE)
+
+    def test_normal_unique_and_anchored_microsatellite_fills_accepted(self):
+        import random
+
+        rng = random.Random(20261210)
+        dna = lambda n: "".join(rng.choices("ACGT", k=n))
+        biased_dna = lambda n, w: "".join(rng.choices("ACGT", weights=w, k=n))
+        lflank, rflank = dna(1500), dna(1500)
+
+        # Short (150 bp), medium (2 kb), and long (15 kb) unique DNA fills
+        for fill in (dna(150), dna(2000), dna(15000)):
+            res = assess_tandem_repeat_collapse(fill, lflank, rflank, tool="quartet")
+            self.assertFalse(res["reject"], msg=f"False positive on unique fill len={len(fill)}: {res}")
+
+        # Moderately GC-rich (68% GC) and AT-rich (68% AT) normal unique DNA fills
+        for weights in ((16, 34, 34, 16), (34, 16, 16, 34)):
+            fill = biased_dna(2000, weights)
+            res = assess_tandem_repeat_collapse(fill, lflank, rflank, tool="tgsgapcloser")
+            self.assertFalse(res["reject"], msg=f"False positive on biased unique fill: {res}")
+
+        # Short internal microsatellite flanked by substantial unique non-repetitive anchors on both sides
+        anchored_short = dna(500) + ("AT" * 150) + dna(500)
+        res_anch1 = assess_tandem_repeat_collapse(anchored_short, lflank, rflank, tool="quartet")
+        self.assertFalse(res_anch1["reject"])
+        self.assertTrue(res_anch1.get("anchored_unique_ends"))
+
+        anchored_long_str = dna(400) + ("TAG" * 300) + dna(400)
+        res_anch2 = assess_tandem_repeat_collapse(anchored_long_str, lflank, rflank, tool="quartet")
+        self.assertFalse(res_anch2["reject"])
+        self.assertTrue(res_anch2.get("anchored_unique_ends"))
+
+    def test_filter_respects_degap_certified_locus_proof_but_rejects_uncertified(self):
+        baseline_seq = MAIZE_CHR2_685521_LFLANK + ("N" * 100) + MAIZE_CHR2_685521_RFLANK
+        g0 = len(MAIZE_CHR2_685521_LFLANK)
+        g1 = g0 + 100
+        baseline = Genome("chr2", baseline_seq)
+        catalog = _MemoryCatalog({("patch", "fill1"): MAIZE_CHR2_685521_FILL})
+        rep = {"dataset": "patch", "contig": "fill1", "start": 1, "end": len(MAIZE_CHR2_685521_FILL), "orientation": "+"}
+
+        # Uncertified quartet edit -> rejected
+        q_edit = Edit("quartet-1", "quartet", "chr2", g0, g1, rep, ("gap-1",), "native/q", {"method": "validated_native_trace"})
+        kept, rej = filter_tandem_repeat_collapses([q_edit], baseline, catalog, tool="quartet")
+        self.assertEqual(kept, [])
+        self.assertEqual(len(rej), 1)
+        self.assertEqual(rej[0]["reason"], TANDEM_REPEAT_COLLAPSE)
+        self.assertEqual(rej[0]["gap_ids"], ["gap-1"])
+        self.assertEqual(rej[0]["collapse_metrics"]["fill_length_bp"], 1061)
+
+        # Certified DEGAP multi-molecule locus-proven spanning consensus -> respected and accepted
+        certified_ev = {
+            "method": "sealed_family_junction",
+            "bridge": {
+                "bridge_method": "spanning_read_consensus",
+                "confidence_tier": "multi_molecule",
+                "support_reads": 4,
+                "polish_method": "anchored_poa",
+                "assessment": {
+                    "decision": "pass",
+                    "severe_dispersion": False,
+                    "locus_proof": {"molecules": [{"molecule_id": "m1"}, {"molecule_id": "m2"}]},
+                },
+            },
+        }
+        d_edit = Edit("degap-1", "degap", "chr2", g0, g1, rep, ("gap-1",), "native/d", certified_ev)
+        kept_d, rej_d = filter_tandem_repeat_collapses([d_edit], baseline, catalog, tool="degap")
+        self.assertEqual(kept_d, [d_edit])
+        self.assertEqual(rej_d, [])
+
+        # Uncertified DEGAP edit (no locus_proof) -> rejected
+        uncert_d = Edit("degap-2", "degap", "chr2", g0, g1, rep, ("gap-1",), "native/d2", {"method": "exact_anchors_gap_repair"})
+        kept_u, rej_u = filter_tandem_repeat_collapses([uncert_d], baseline, catalog, tool="degap")
+        self.assertEqual(kept_u, [])
+        self.assertEqual(len(rej_u), 1)
+        self.assertEqual(rej_u[0]["reason"], TANDEM_REPEAT_COLLAPSE)
 
 
 if __name__ == "__main__":

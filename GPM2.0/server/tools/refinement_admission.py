@@ -5,14 +5,26 @@ Exact anchors establish where an edit applies, not biological correctness.
 """
 from __future__ import annotations
 
+from collections import Counter
+import re
 from typing import Protocol
 
 try:
-    from refinement_short_island import diagnostic, short_island, SLIPPAGE
-    from refinement_path import BLOCK, Edit, Gap, identity
+    from refinement_short_island import diagnostic, short_island, SLIPPAGE, POLISHED
+    from refinement_path import BLOCK, Edit, Gap, identity, slice_source, source_blocks
 except ModuleNotFoundError:
-    from .refinement_short_island import diagnostic, short_island, SLIPPAGE
-    from .refinement_path import BLOCK, Edit, Gap, identity
+    from .refinement_short_island import diagnostic, short_island, SLIPPAGE, POLISHED
+    from .refinement_path import BLOCK, Edit, Gap, identity, slice_source, source_blocks
+
+TANDEM_REPEAT_COLLAPSE = "suspect_tandem_repeat_collapse"
+MIN_COLLAPSE_CHECK_BP = 80
+MAX_COLLAPSE_PERIOD = 60
+COLLAPSE_FLANK_BP = 2000
+COLLAPSE_WINDOW_BP = 400
+COLLAPSE_ANCHOR_BP = 250
+_MAX_FULL_INSPECT_BP = 64000
+_SAMPLE_SLICE_BP = 10000
+_STR_COMP = str.maketrans("ACGT", "TGCA")
 
 
 class Genome(Protocol):
@@ -356,4 +368,450 @@ def preserve_joint_sources(edits, baseline, catalog, gaps, *, island_context=Non
                                     start=start, end=end, replacement=replacement, gap_ids=gap_ids,
                                     evidence={**edit.evidence, "parent_native_edit_id": edit.edit_id,
                                               "unchanged_internal_islands_retained": True}))
+    accepted, collapsed = filter_tandem_repeat_collapses(accepted, baseline, catalog, tool="degap")
+    rejected.extend(collapsed)
+    return accepted, rejected
+
+
+def _canonical_5mer_counts(seq: str) -> Counter:
+    raw = Counter(seq[i : i + 5] for i in range(len(seq) - 4))
+    canon: Counter = Counter()
+    for word, count in raw.items():
+        rev = word.translate(_STR_COMP)[::-1]
+        canon[word if word <= rev else rev] += count
+    return canon
+
+
+def _best_period_identity(seq: str, *, max_period: int = MAX_COLLAPSE_PERIOD) -> tuple[int, float, float]:
+    """Return (best_period, periodic_self_identity, base_homogeneity) via bit-parallel shifts."""
+    m = len(seq)
+    if m == 0:
+        return 0, 0.0, 0.0
+    bg = sum((seq.count(base) / m) ** 2 for base in "ACGT")
+    max_lag = min(max_period, m // 3)
+    if max_lag < 1:
+        return 0, 0.0, bg
+    masks = [int.from_bytes(bytes(ch == base for ch in seq), "little") for base in "ACGT"]
+    bit_count = getattr(int, "bit_count", None)
+    best_lag, best_id = 0, -1.0
+    for lag in range(1, max_lag + 1):
+        shift = 8 * lag
+        if bit_count is not None:
+            matches = sum(bit_count(mask & (mask >> shift)) for mask in masks)
+        else:
+            matches = sum(bin(mask & (mask >> shift)).count("1") for mask in masks)
+        ident = matches / (m - lag)
+        # Prefer the smallest primitive period when multiples tie within 2%.
+        if ident > best_id + 0.02:
+            best_id, best_lag = ident, lag
+    return best_lag, best_id, bg
+
+
+def _window_repeat_metrics(seq: str, *, max_period: int = MAX_COLLAPSE_PERIOD) -> dict:
+    m = len(seq)
+    if m < 20:
+        return {
+            "length": m,
+            "base_homogeneity": 0.0,
+            "top10_5mer_fraction": 0.0,
+            "distinct_15mer_ratio": 1.0,
+            "best_period": 0,
+            "best_period_identity": 0.0,
+            "repetitive": False,
+        }
+    c5 = Counter(seq[i : i + 5] for i in range(m - 4))
+    n5 = m - 4
+    top10_5 = sum(v for _, v in c5.most_common(10)) / n5
+    if m >= 15:
+        n15 = m - 14
+        u15 = len({seq[i : i + 15] for i in range(n15)}) / n15
+    else:
+        u15 = 1.0
+    best_p, best_id, bg = _best_period_identity(seq, max_period=max_period)
+    excess = best_id - bg
+    is_rep = (
+        bg >= 0.65
+        or top10_5 >= 0.70
+        or (1 <= best_p <= 12 and best_id >= 0.72 and (excess >= 0.25 or bg >= 0.45))
+        or (13 <= best_p <= max_period and best_id >= 0.75 and excess >= 0.35)
+    )
+    return {
+        "length": m,
+        "base_homogeneity": bg,
+        "top10_5mer_fraction": top10_5,
+        "distinct_15mer_ratio": u15,
+        "best_period": best_p,
+        "best_period_identity": best_id,
+        "repetitive": is_rep,
+    }
+
+
+def _sample_windows(seq: str, *, window_bp: int = COLLAPSE_WINDOW_BP, max_windows: int = 25) -> list[str]:
+    n = len(seq)
+    if n <= window_bp:
+        return [seq]
+    step = max(1, window_bp // 2)
+    starts = list(range(0, n - window_bp + 1, step))
+    if starts[-1] != n - window_bp:
+        starts.append(n - window_bp)
+    if len(starts) > max_windows:
+        # Evenly pick max_windows indices including both ends.
+        picked = sorted({int(round(i * (len(starts) - 1) / (max_windows - 1))) for i in range(max_windows)})
+        starts = [starts[idx] for idx in picked]
+    return [seq[s : s + window_bp] for s in starts]
+
+
+def sequence_repeat_profile(seq: str, *, max_period: int = MAX_COLLAPSE_PERIOD) -> dict:
+    """Compute deterministic low-complexity, STR, and tandem-periodicity profile."""
+    clean = seq.upper()
+    n = len(clean)
+    if n < 20:
+        return {
+            "length": n,
+            "base_homogeneity": 0.0,
+            "top10_5mer_fraction": 0.0,
+            "distinct_5mer_ratio": 1.0,
+            "distinct_15mer_ratio": 1.0,
+            "repetitive_window_fraction": 0.0,
+            "dominant_period": 0,
+            "median_period_identity": 0.0,
+            "median_period_excess": 0.0,
+            "top_canon_5mers": (),
+        }
+    # For very long sequences, compute global k-mer stats on bounded left/mid/right slices.
+    if n > 18000:
+        mid = max(0, (n - 6000) // 2)
+        kmer_parts = [clean[:6000], clean[mid : mid + 6000], clean[-6000:]]
+    else:
+        kmer_parts = [clean]
+    c5: Counter = Counter()
+    canon5: Counter = Counter()
+    total5 = 0
+    k15_set: set[str] = set()
+    total15 = 0
+    for part in kmer_parts:
+        m = len(part)
+        if m >= 5:
+            pc5 = Counter(part[i : i + 5] for i in range(m - 4))
+            c5.update(pc5)
+            total5 += m - 4
+            for word, count in pc5.items():
+                rev = word.translate(_STR_COMP)[::-1]
+                canon5[word if word <= rev else rev] += count
+        if m >= 15:
+            k15_set.update(part[i : i + 15] for i in range(m - 14))
+            total15 += m - 14
+    top10_5 = sum(v for _, v in c5.most_common(10)) / max(1, total5)
+    u5 = len(c5) / max(1, min(1024, total5))
+    u15 = len(k15_set) / max(1, total15) if total15 else 1.0
+    sample_text = "".join(kmer_parts)
+    bg_global = sum((sample_text.count(b) / len(sample_text)) ** 2 for b in "ACGT")
+
+    windows = _sample_windows(clean)
+    win_stats = [_window_repeat_metrics(w, max_period=max_period) for w in windows]
+    rep_frac = sum(1 for w in win_stats if w["repetitive"]) / len(win_stats)
+    periods = [w["best_period"] for w in win_stats if w["best_period"] > 0]
+    if periods:
+        dom_period = Counter(periods).most_common(1)[0][0]
+    else:
+        dom_period = 0
+    ids_sorted = sorted(w["best_period_identity"] for w in win_stats)
+    exc_sorted = sorted(w["best_period_identity"] - w["base_homogeneity"] for w in win_stats)
+    med_id = ids_sorted[len(ids_sorted) // 2]
+    med_exc = exc_sorted[len(exc_sorted) // 2]
+    top_canon = tuple(word for word, _ in canon5.most_common(12))
+    return {
+        "length": n,
+        "base_homogeneity": round(bg_global, 4),
+        "top10_5mer_fraction": round(top10_5, 4),
+        "distinct_5mer_ratio": round(u5, 4),
+        "distinct_15mer_ratio": round(u15, 4),
+        "repetitive_window_fraction": round(rep_frac, 4),
+        "dominant_period": dom_period,
+        "median_period_identity": round(med_id, 4),
+        "median_period_excess": round(med_exc, 4),
+        "top_canon_5mers": top_canon,
+    }
+
+
+def _is_clean_unique_window(seq: str) -> bool:
+    if len(seq) < COLLAPSE_ANCHOR_BP:
+        return False
+    m = _window_repeat_metrics(seq)
+    return (
+        m["base_homogeneity"] < 0.45
+        and m["top10_5mer_fraction"] < 0.35
+        and m["distinct_15mer_ratio"] >= 0.80
+        and m["best_period_identity"] < 0.65
+    )
+
+
+def _has_unique_end_anchors(seq: str, *, anchor_bp: int = COLLAPSE_ANCHOR_BP) -> bool:
+    """Return True if both left and right fill ends contain a clean unique >=250 bp anchor."""
+    n = len(seq)
+    if n < 2 * anchor_bp:
+        return False
+    step = max(1, anchor_bp // 2)
+    left_zone = seq[: min(n // 2, 1000)]
+    right_zone = seq[max(n // 2, n - 1000) :]
+
+    def _zone_has_clean(zone: str) -> bool:
+        if len(zone) < anchor_bp:
+            return False
+        starts = list(range(0, len(zone) - anchor_bp + 1, step))
+        if starts[-1] != len(zone) - anchor_bp:
+            starts.append(len(zone) - anchor_bp)
+        return any(_is_clean_unique_window(zone[s : s + anchor_bp]) for s in starts)
+
+    return _zone_has_clean(left_zone) and _zone_has_clean(right_zone)
+
+
+def _assess_flank(flank_seq: str, side: str, fill_top_canon: set[str], fill_period: int) -> dict:
+    clean = flank_seq.upper()
+    match = re.search(r"[ACGT]+$", clean) if side == "left" else re.match(r"[ACGT]+", clean)
+    adj = match.group(0) if match else ""
+    if len(adj) < 60:
+        return {
+            "length": len(adj),
+            "repetitive": False,
+            "shares_motif": False,
+            "shared_5mer_fraction": 0.0,
+            "top10_5mer_fraction": 0.0,
+            "dominant_period": 0,
+            "median_period_identity": 0.0,
+        }
+    tip = adj[-500:] if side == "left" else adj[:500]
+    broad = adj[-COLLAPSE_FLANK_BP:] if side == "left" else adj[:COLLAPSE_FLANK_BP]
+    candidates = [tip] if len(broad) == len(tip) else [tip, broad]
+
+    best_rep = False
+    best_shared_frac = 0.0
+    best_top10 = 0.0
+    best_period = 0
+    best_pid = 0.0
+    shares = False
+    for sub in candidates:
+        prof = sequence_repeat_profile(sub)
+        sub_rep = (
+            prof["repetitive_window_fraction"] >= 0.50
+            or prof["top10_5mer_fraction"] >= 0.50
+            or (prof["dominant_period"] > 0 and prof["median_period_identity"] >= 0.72 and prof["median_period_excess"] >= 0.25)
+        )
+        c5 = _canonical_5mer_counts(sub)
+        total = max(1, sum(c5.values()))
+        shared_frac = sum(v for k, v in c5.items() if k in fill_top_canon) / total if fill_top_canon else 0.0
+        fp = prof["dominant_period"]
+        period_compat = (
+            fill_period > 0
+            and fp > 0
+            and (abs(fill_period - fp) <= 1 or fill_period % fp == 0 or fp % fill_period == 0)
+        )
+        sub_shares = sub_rep and (shared_frac >= 0.35 or (period_compat and shared_frac >= 0.20))
+        best_rep = best_rep or sub_rep
+        shares = shares or sub_shares
+        if shared_frac > best_shared_frac:
+            best_shared_frac = shared_frac
+        if prof["top10_5mer_fraction"] > best_top10:
+            best_top10 = prof["top10_5mer_fraction"]
+        if prof["median_period_identity"] > best_pid:
+            best_pid = prof["median_period_identity"]
+            best_period = fp
+    return {
+        "length": len(adj),
+        "repetitive": best_rep,
+        "shares_motif": shares,
+        "shared_5mer_fraction": round(best_shared_frac, 4),
+        "top10_5mer_fraction": round(best_top10, 4),
+        "dominant_period": best_period,
+        "median_period_identity": round(best_pid, 4),
+    }
+
+
+def _has_certified_unique_span(edit: Edit) -> bool:
+    """Respect DEGAP multi-molecule locus-proven spanning consensus bridges."""
+    if edit.tool != "degap":
+        return False
+    ev = edit.evidence or {}
+    if ev.get("method") == "short_island_bridge" and isinstance(ev.get("short_island_bridge"), dict):
+        return True
+    bridge = ev.get("bridge")
+    if not isinstance(bridge, dict):
+        return False
+    assessment = bridge.get("assessment")
+    if not isinstance(assessment, dict):
+        return False
+    proof = assessment.get("locus_proof")
+    return (
+        bridge.get("bridge_method") == "spanning_read_consensus"
+        and bridge.get("confidence_tier") == "multi_molecule"
+        and type(bridge.get("support_reads")) is int
+        and bridge["support_reads"] >= 2
+        and bridge.get("polish_method") in POLISHED
+        and assessment.get("decision") == "pass"
+        and assessment.get("severe_dispersion") is False
+        and isinstance(proof, dict)
+        and isinstance(proof.get("molecules"), list)
+        and len(proof["molecules"]) >= 2
+    )
+
+
+def assess_tandem_repeat_collapse(
+    fill_seq: str,
+    left_flank: str = "",
+    right_flank: str = "",
+    *,
+    tool: str = "",
+    certified_span: bool = False,
+) -> dict:
+    """Assess whether an inserted gap-fill sequence is an unverified tandem-repeat / STR collapse."""
+    clean = fill_seq.upper()
+    n = len(clean)
+    if certified_span:
+        return {"reject": False, "reason": None, "bypass": "certified_multi_read_span", "fill_length_bp": n, "tool": tool}
+    if n < MIN_COLLAPSE_CHECK_BP:
+        return {"reject": False, "reason": None, "bypass": "below_min_length", "fill_length_bp": n, "tool": tool}
+    if any(ch not in "ACGT" for ch in clean):
+        return {"reject": False, "reason": None, "bypass": "contains_non_acgt", "fill_length_bp": n, "tool": tool}
+
+    anchored_unique_ends = _has_unique_end_anchors(clean)
+    if anchored_unique_ends:
+        return {
+            "reject": False,
+            "reason": None,
+            "bypass": "anchored_unique_ends",
+            "fill_length_bp": n,
+            "anchored_unique_ends": True,
+            "tool": tool,
+        }
+
+    prof = sequence_repeat_profile(clean)
+    fill_top_canon = set(prof["top_canon_5mers"])
+    l_info = _assess_flank(left_flank, "left", fill_top_canon, prof["dominant_period"])
+    r_info = _assess_flank(right_flank, "right", fill_top_canon, prof["dominant_period"])
+
+    rep_flanks = int(l_info["repetitive"]) + int(r_info["repetitive"])
+    shared_flanks = int(l_info["shares_motif"]) + int(r_info["shares_motif"])
+
+    # Trigger 1: Fill itself is overwhelmingly homopolymer / STR / tandem monomer.
+    intrinsic_str = (
+        prof["repetitive_window_fraction"] >= 0.70
+        and (prof["top10_5mer_fraction"] >= 0.65 or prof["base_homogeneity"] >= 0.65)
+    )
+    intrinsic_monomer = (
+        prof["repetitive_window_fraction"] >= 0.70
+        and 1 <= prof["dominant_period"] <= MAX_COLLAPSE_PERIOD
+        and prof["median_period_identity"] >= 0.75
+        and (
+            (prof["dominant_period"] <= 12 and (prof["median_period_excess"] >= 0.25 or prof["base_homogeneity"] >= 0.45))
+            or (prof["dominant_period"] >= 13 and prof["median_period_excess"] >= 0.40)
+        )
+    )
+
+    # Trigger 2: Tandem-flank slippage bridge (moderately noisy repeat fill flanked by same tandem motif).
+    flank_slippage = (
+        (prof["repetitive_window_fraction"] >= 0.50 or (prof["top10_5mer_fraction"] >= 0.50 and prof["distinct_15mer_ratio"] <= 0.65))
+        and shared_flanks >= 1
+        and (
+            rep_flanks == 2
+            or shared_flanks == 2
+            or (
+                prof["repetitive_window_fraction"] >= 0.60
+                and any(
+                    f["shares_motif"] and (f["top10_5mer_fraction"] >= 0.55 or f["median_period_identity"] >= 0.75)
+                    for f in (l_info, r_info)
+                )
+            )
+        )
+    )
+
+    triggers = []
+    if intrinsic_str:
+        triggers.append("intrinsic_str_or_low_complexity")
+    if intrinsic_monomer:
+        triggers.append("intrinsic_tandem_periodicity")
+    if flank_slippage:
+        triggers.append("shared_motif_tandem_flank_slippage")
+
+    reject = bool(triggers)
+    return {
+        "reject": reject,
+        "reason": TANDEM_REPEAT_COLLAPSE if reject else None,
+        "triggers": triggers,
+        "tool": tool,
+        "fill_length_bp": n,
+        "anchored_unique_ends": False,
+        "fill": {k: v for k, v in prof.items() if k != "top_canon_5mers"},
+        "left_flank": l_info,
+        "right_flank": r_info,
+        "repetitive_flanks": rep_flanks,
+        "shared_motif_flanks": shared_flanks,
+    }
+
+
+def _extract_fill_sample(replacement: dict, catalog) -> bytes:
+    length = replacement["end"] - replacement["start"] + 1
+    if length <= _MAX_FULL_INSPECT_BP:
+        return b"".join(source_blocks(replacement, catalog)).upper()
+    mid_offset = max(0, (length - _SAMPLE_SLICE_BP) // 2)
+    slices = (
+        slice_source(replacement, 0, _SAMPLE_SLICE_BP),
+        slice_source(replacement, mid_offset, mid_offset + _SAMPLE_SLICE_BP),
+        slice_source(replacement, length - _SAMPLE_SLICE_BP, length),
+    )
+    return b"".join(block.upper() for part in slices for block in source_blocks(part, catalog))
+
+
+def filter_tandem_repeat_collapses(
+    edits: list[Edit],
+    baseline: Genome,
+    catalog,
+    *,
+    tool: str | None = None,
+    flank_bp: int = COLLAPSE_FLANK_BP,
+) -> tuple[list[Edit], list[dict]]:
+    """Reject uncertified gap fills dominated by tandem repeats / microsatellites."""
+    if not edits:
+        return edits, []
+    accepted, rejected = [], []
+    for edit in edits:
+        if edit.replacement is None:
+            accepted.append(edit)
+            continue
+        fill_len = edit.replacement["end"] - edit.replacement["start"] + 1
+        if fill_len < MIN_COLLAPSE_CHECK_BP or _has_certified_unique_span(edit):
+            accepted.append(edit)
+            continue
+        raw_fill = _extract_fill_sample(edit.replacement, catalog)
+        if b"N" in raw_fill:
+            accepted.append(edit)
+            continue
+        chrom = edit.chromosome
+        chr_len = baseline.records[chrom][0]
+        l_start = max(0, edit.start - flank_bp)
+        r_end = min(chr_len, edit.end + flank_bp)
+        left_flank = baseline.fetch(chrom, l_start, edit.start).upper().decode("ascii", "replace") if edit.start > l_start else ""
+        right_flank = baseline.fetch(chrom, edit.end, r_end).upper().decode("ascii", "replace") if r_end > edit.end else ""
+        assessment = assess_tandem_repeat_collapse(
+            raw_fill.decode("ascii", "replace"),
+            left_flank,
+            right_flank,
+            tool=tool or edit.tool,
+            certified_span=False,
+        )
+        if assessment["reject"]:
+            assessment["fill_length_bp"] = fill_len
+            entry = {
+                "edit_id": edit.edit_id,
+                "gap_ids": list(edit.gap_ids),
+                "native_job": edit.native_job,
+                "chromosome": chrom,
+                "baseline_interval": [edit.start, edit.end],
+                "reason": TANDEM_REPEAT_COLLAPSE,
+                "collapse_metrics": assessment,
+            }
+            if "native_interval" in edit.evidence:
+                entry["native_interval"] = edit.evidence["native_interval"]
+            rejected.append(entry)
+        else:
+            accepted.append(edit)
     return accepted, rejected

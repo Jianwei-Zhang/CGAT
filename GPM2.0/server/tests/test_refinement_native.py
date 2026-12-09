@@ -15,9 +15,9 @@ from refinement_tools import fingerprint, load_lock
 from workspace_layout import initialize_workspace, TOOL_DIRECTORIES
 
 
-def workspace(root, *, gap=100, name="chr1"):
+def workspace(root, *, gap=100, name="chr1", left_flank="AAAA", right_flank="CCCC", read_seq="AAAAGTCCCC"):
     layout = initialize_workspace(root)
-    sequence = "AAAA" + "N" * gap + "CCCC"
+    sequence = left_flank + "N" * gap + right_flank
     source = layout.path("data/datasets/original.fa")
     source.parent.mkdir(parents=True)
     source.write_text(">original\n" + sequence + "\n")
@@ -33,7 +33,7 @@ def workspace(root, *, gap=100, name="chr1"):
     metadata.write_text(json.dumps(payload))
     layout.path("metadata/source_seq_locator.tsv").write_text("dataset_name\tseq_name\tfasta_relpath\nold\toriginal\tdata/datasets/original.fa\n")
     reads = root / "hifi.fq"
-    reads.write_text("@r\nAAAAGTCCCC\n+\nIIIIIIIIII\n")
+    reads.write_text(f"@r\n{read_seq}\n+\n{'I' * len(read_seq)}\n")
     return {"hifi": [str(reads)], "ont": []}, genome, metadata
 
 
@@ -232,6 +232,165 @@ class NativeStageTests(unittest.TestCase):
             self.assertEqual(result["provenance"]["status"], "native_no_eligible_gaps")
             self.assertFalse(result["provenance"]["execution"]["native_executed"])
             self.assertFalse((root / "01_inputs/03_reads/converted").exists())
+
+    def test_quartet_rejects_real_04_maize_chr2_685521_tandem_collapse_end_to_end(self):
+        from test_refinement_admission import (
+            MAIZE_CHR2_685521_FILL,
+            MAIZE_CHR2_685521_LFLANK,
+            MAIZE_CHR2_685521_RFLANK,
+        )
+        import refinement_reports as reports
+
+        lf, rf, fill = MAIZE_CHR2_685521_LFLANK, MAIZE_CHR2_685521_RFLANK, MAIZE_CHR2_685521_FILL
+        full_read = lf + fill + rf
+        l_len, f_len, r_len = len(lf), len(fill), len(rf)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "workspace"
+            groups, genome, _ = workspace(root, gap=100, name="chr2", left_flank=lf, right_flank=rf, read_seq=full_read)
+
+            def fake_quartet(command, **kwargs):
+                if Path(command[0]).name == "samtools":
+                    return self.real_run(command, **kwargs)
+                output = Path(kwargs["cwd"])
+                reads = Path(command[command.index("-g") + 1])
+                rid = reads.read_text().splitlines()[0][1:]
+                src = str(reads) + "@" + rid
+                (output / "quartet.genome.filled.fasta").write_text(f">chr2\n{full_read}\n")
+                (output / "quartet.genome.filled.detail").write_text(
+                    f"# native detail\nchr2\t1\tClosed\t{src}\t{l_len + 1}-{l_len + f_len}\t{f_len}\t+\t1.0\n"
+                )
+                (output / "quartet.genome.filled.modified.agp").write_text(
+                    f"chr2\t1\t{l_len}\t1\tP\tchr2\t1\t{l_len}\t+\n"
+                    f"chr2\t{l_len + 1}\t{l_len + f_len}\t2\tW\t{src}\t{l_len + 1}\t{l_len + f_len}\t+\n"
+                    f"chr2\t{l_len + f_len + 1}\t{l_len + f_len + r_len}\t3\tP\tchr2\t{l_len + 101}\t{l_len + 100 + r_len}\t+\n"
+                )
+                return subprocess.CompletedProcess(command, 0)
+
+            with mock.patch.object(native.subprocess, "run", side_effect=fake_quartet):
+                result = native.stage_refinement(root, "quartet", groups, 1)
+            stage = Path(result["staging"])
+            p = result["provenance"]
+            self.assertEqual(p["accepted_edit_count"], 0)
+            self.assertEqual(p["status"], "completed_zero_accepted")
+            self.assertEqual(p["counts"], {"closed": 0, "partial": 0, "rejected": 1, "unfilled": 0})
+            self.assertEqual(len(p["rejected_candidates"]), 1)
+            rej = p["rejected_candidates"][0]
+            self.assertEqual(rej["reason"], "suspect_tandem_repeat_collapse")
+            self.assertEqual(rej["collapse_metrics"]["fill_length_bp"], 1061)
+            self.assertEqual(rej["collapse_metrics"]["fill"]["dominant_period"], 3)
+            self.assertEqual(rej["collapse_metrics"]["shared_motif_flanks"], 2)
+            # Original baseline N-gap must remain completely intact and no patch materialized.
+            self.assertEqual(
+                b"".join((stage / "assembly.fa").read_bytes().splitlines()[1:]),
+                b"".join(genome.read_bytes().splitlines()[1:]),
+            )
+            self.assertFalse(list((root / "04_refinement").rglob("patches.fa")))
+            # Portable report must render cleanly with the new rejection reason.
+            report = reports.build_tool_report(root, result)
+            report_dir = Path(report["directory"])
+            self.assertTrue(Path(report["report"]).is_file())
+            rendered_html = "\n".join(p.read_text(encoding="utf-8") for p in sorted(report_dir.rglob("*.html")))
+            self.assertIn("suspect_tandem_repeat_collapse", rendered_html)
+
+    def test_quartet_accepts_unique_and_anchored_microsatellite_fills_end_to_end(self):
+        import random
+
+        rng = random.Random(20261211)
+        dna = lambda n: "".join(rng.choices("ACGT", k=n))
+        lf, rf = dna(600), dna(600)
+        cases = [
+            ("unique_1kb", dna(1000)),
+            ("anchored_internal_str", dna(400) + ("AT" * 150) + dna(400)),
+        ]
+        for label, fill in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / "workspace"
+                full_read = lf + fill + rf
+                l_len, f_len, r_len = len(lf), len(fill), len(rf)
+                groups, _, _ = workspace(root, gap=100, name="chr1", left_flank=lf, right_flank=rf, read_seq=full_read)
+
+                def fake_quartet(command, **kwargs):
+                    if Path(command[0]).name == "samtools":
+                        return self.real_run(command, **kwargs)
+                    output = Path(kwargs["cwd"])
+                    reads = Path(command[command.index("-g") + 1])
+                    rid = reads.read_text().splitlines()[0][1:]
+                    src = str(reads) + "@" + rid
+                    (output / "quartet.genome.filled.fasta").write_text(f">chr1\n{full_read}\n")
+                    (output / "quartet.genome.filled.detail").write_text(
+                        f"# native detail\nchr1\t1\tClosed\t{src}\t{l_len + 1}-{l_len + f_len}\t{f_len}\t+\t1.0\n"
+                    )
+                    (output / "quartet.genome.filled.modified.agp").write_text(
+                        f"chr1\t1\t{l_len}\t1\tP\tchr1\t1\t{l_len}\t+\n"
+                        f"chr1\t{l_len + 1}\t{l_len + f_len}\t2\tW\t{src}\t{l_len + 1}\t{l_len + f_len}\t+\n"
+                        f"chr1\t{l_len + f_len + 1}\t{l_len + f_len + r_len}\t3\tP\tchr1\t{l_len + 101}\t{l_len + 100 + r_len}\t+\n"
+                    )
+                    return subprocess.CompletedProcess(command, 0)
+
+                with mock.patch.object(native.subprocess, "run", side_effect=fake_quartet):
+                    result = native.stage_refinement(root, "quartet", groups, 1)
+                p = result["provenance"]
+                self.assertEqual(p["accepted_edit_count"], 1)
+                self.assertEqual(p["counts"], {"closed": 1, "partial": 0, "rejected": 0, "unfilled": 0})
+                self.assertEqual(p["rejected_candidates"], [])
+                self.assertEqual(
+                    b"".join((Path(result["staging"]) / "assembly.fa").read_bytes().splitlines()[1:]),
+                    full_read.encode("ascii"),
+                )
+
+    def test_tgs_and_lr_reject_microsatellite_collapse_end_to_end(self):
+        lf = "AT" * 300
+        rf = "AT" * 300
+        fill = "AT" * 250
+        full_seq = lf + fill + rf
+        l_len, f_len, r_len = len(lf), len(fill), len(rf)
+        for tool in ("tgsgapcloser", "lrgapcloser"):
+            with self.subTest(tool=tool), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / "workspace"
+                groups, genome, _ = workspace(root, gap=100, name="chr1", left_flank=lf, right_flank=rf, read_seq=full_seq)
+
+                def fake_collapse(command, **kwargs):
+                    if Path(command[0]).name == "samtools":
+                        return self.real_run(command, **kwargs)
+                    if tool == "tgsgapcloser":
+                        output = Path(command[command.index("--output") + 1]).parent
+                        (output / "tgs.scaff_seqs").write_text(f">chr1\n{full_seq}\n")
+                        (output / "tgs.name_map").write_text("1\tchr1\n")
+                        first = f"1\t+\t100\t{l_len}\t1\t1\t1\n"
+                        second = f"2\t+\t0\t{r_len}\t{l_len + 101}\t2\t1\n"
+                        (output / "tgs.orignial_scaff_infos").write_text(">scaffold 1\n" + first + second)
+                        (output / "tgs.updated_scaff_infos").write_text(
+                            f">scaffold 1\n1\t+\t{f_len}\t{l_len}\t1\t1\t1\tONT_FILL={fill}\n" + second
+                        )
+                        (output / "tgs.gap_fill_detail").write_text(
+                            f">chr1\n1\t{l_len}\tS\t1\t{l_len}\n"
+                            f"{l_len + 1}\t{l_len + f_len}\tF\n"
+                            f"{l_len + f_len + 1}\t{l_len + f_len + r_len}\tS\t{l_len + 101}\t{l_len + 100 + r_len}\n"
+                        )
+                    else:
+                        output = Path(command[max(i for i, value in enumerate(command) if value == "-o") + 1])
+                        input_fasta = Path(command[command.index("-i") + 1])
+                        name = input_fasta.read_text().splitlines()[0][1:]
+                        folder = output / "iteration-1/tmp"
+                        folder.mkdir(parents=True)
+                        (output / "iteration-1/gapclosed.fasta").write_text(f">{name}\n{full_seq}\n")
+                        (folder / "info_filter2").write_text(
+                            f"{name}(:{l_len + 1}-{l_len + 100}\tLR1(:{l_len}-{l_len + f_len + 1}(:+\t{name}(:{l_len}-{l_len + 101}\n"
+                        )
+                    return subprocess.CompletedProcess(command, 0)
+
+                with mock.patch.object(native.subprocess, "run", side_effect=fake_collapse):
+                    result = native.stage_refinement(root, tool, groups, 1)
+                stage = Path(result["staging"])
+                p = result["provenance"]
+                self.assertEqual(p["accepted_edit_count"], 0)
+                self.assertEqual(p["counts"], {"closed": 0, "partial": 0, "rejected": 1, "unfilled": 0})
+                self.assertEqual(p["rejected_candidates"][0]["reason"], "suspect_tandem_repeat_collapse")
+                self.assertEqual(
+                    b"".join((stage / "assembly.fa").read_bytes().splitlines()[1:]),
+                    b"".join(genome.read_bytes().splitlines()[1:]),
+                )
+                self.assertFalse(list((root / "04_refinement").rglob("patches.fa")))
 
 
 if __name__ == "__main__":
