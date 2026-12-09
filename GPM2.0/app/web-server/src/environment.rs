@@ -584,6 +584,142 @@ fn build_manager_path_prelude(cgat_home: &Path, server_root: Option<&Path>) -> S
     lines.join("\n")
 }
 
+pub fn build_env_install_script(
+    prelude: &str,
+    server_root: &Path,
+    install_script: &Path,
+    manager_arg: &str,
+    tel_arg: &str,
+) -> String {
+    let srv_q = shell_quote(&server_root.to_string_lossy());
+    let script_q = shell_quote(&install_script.to_string_lossy());
+    format!(
+        r#"{prelude}
+SERVER_ROOT={srv_q}
+INSTALL_SCRIPT={script_q}
+ARCH="$(uname -m)"
+case "$ARCH" in
+  x86_64|amd64)
+    PLATFORM="linux-64"
+    SPEC_FILE="${{SERVER_ROOT}}/cgat-server.conda-spec.txt"
+    ;;
+  aarch64|arm64)
+    PLATFORM="linux-aarch64"
+    SPEC_FILE="${{SERVER_ROOT}}/cgat-server.linux-aarch64.conda-spec.txt"
+    ;;
+  *)
+    PLATFORM=""
+    SPEC_FILE="${{SERVER_ROOT}}/cgat-server.conda-spec.txt"
+    ;;
+esac
+
+try_prepacked_mirror() {{
+  [[ "${{CGAT_SKIP_ENV_MIRROR:-0}}" == "1" ]] && return 1
+  [[ -n "$PLATFORM" && -f "$SPEC_FILE" ]] || return 1
+  [[ -n "${{MAMBA_ROOT_PREFIX:-}}" ]] || return 1
+  command -v curl >/dev/null 2>&1 || return 1
+
+  local spec_sha=""
+  if command -v sha256sum >/dev/null 2>&1; then
+    spec_sha="$(sha256sum "$SPEC_FILE" | awk '{{print $1}}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    spec_sha="$(shasum -a 256 "$SPEC_FILE" | awk '{{print $1}}')"
+  fi
+  [[ -n "$spec_sha" ]] || return 1
+  local sha8="${{spec_sha:0:8}}"
+  local pack_name="cgat-server-${{PLATFORM}}-${{sha8}}.tar.gz"
+  local bases=()
+  [[ -n "${{CGAT_ENV_MIRROR_BASE:-}}" ]] && bases+=("${{CGAT_ENV_MIRROR_BASE}}")
+  bases+=("https://riceome.hzau.edu.cn/cgat/downloads/envs")
+
+  local base="" sha_line="" expected_pack_sha=""
+  for b in "${{bases[@]}}"; do
+    echo "[镜像加速] 检查预打包环境: ${{b}}/${{pack_name}}"
+    if sha_line="$(curl --fail --location --connect-timeout 8 --max-time 20 --silent "${{b}}/${{pack_name}}.sha256" 2>/dev/null)"; then
+      expected_pack_sha="$(printf '%s\n' "$sha_line" | awk '{{print $1}}' | head -n 1)"
+      if [[ "${{#expected_pack_sha}}" -eq 64 ]]; then
+        base="$b"
+        break
+      fi
+    fi
+  done
+  [[ -n "$base" ]] || {{ echo "[镜像加速] 未找到对应规格 (${{sha8}}) 的预打包环境，自动回退在线解析安装..."; return 1; }}
+
+  mkdir -p "${{MAMBA_ROOT_PREFIX}}/envs"
+  local tmp_dir=""
+  tmp_dir="$(mktemp -d "${{MAMBA_ROOT_PREFIX}}/.cgat-env-pack.XXXXXX")"
+  local archive="${{tmp_dir}}/${{pack_name}}"
+  local stage_env="${{MAMBA_ROOT_PREFIX}}/envs/cgat-server.new.$$"
+  local target_env="${{MAMBA_ROOT_PREFIX}}/envs/cgat-server"
+  local backup_env="${{MAMBA_ROOT_PREFIX}}/envs/cgat-server.bak.$$"
+
+  echo "[1/4] 从校内镜像下载预打包环境 ${{pack_name}} ..."
+  if ! curl --fail --location --connect-timeout 15 --max-time 900 --silent "$base/${{pack_name}}" --output "$archive" 2>/dev/null; then
+    echo "[镜像加速] 下载失败，回退在线解析安装..."
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+
+  echo "[2/4] 校验 SHA-256 完整性..."
+  local actual_sha=""
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual_sha="$(sha256sum "$archive" | awk '{{print $1}}')"
+  else
+    actual_sha="$(shasum -a 256 "$archive" | awk '{{print $1}}')"
+  fi
+  if [[ "$actual_sha" != "$expected_pack_sha" ]]; then
+    echo "[镜像加速] SHA-256 校验不一致，回退在线解析安装..."
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+
+  echo "[3/4] 解压并重定位环境路径 (${{target_env}}) ..."
+  mkdir -p "$stage_env"
+  if ! tar -xzf "$archive" -C "$stage_env"; then
+    echo "[镜像加速] 解压失败，回退在线解析安装..."
+    rm -rf "$stage_env" "$tmp_dir"
+    return 1
+  fi
+  rm -rf "$tmp_dir"
+
+  if [[ -x "${{stage_env}}/bin/conda-unpack" ]]; then
+    "${{stage_env}}/bin/conda-unpack" || {{ rm -rf "$stage_env"; return 1; }}
+  fi
+
+  mkdir -p "${{stage_env}}/conda-meta"
+  printf 'key\tvalue\nschema_version\t1\nenvironment_name\tcgat-server\n' > "${{stage_env}}/conda-meta/cgat-server-owner.tsv"
+  printf 'key\tvalue\nschema_version\t1\nenvironment_name\tcgat-server\nspec_sha256\t%s\nmanager\tmicromamba\nmanager_path\t%s\nverified_at_utc\t%s\n' \
+    "$spec_sha" "$(command -v micromamba || command -v mamba || command -v conda || echo micromamba)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    > "${{stage_env}}/conda-meta/cgat-server-state.tsv"
+
+  if [[ -d "$target_env" ]]; then
+    mv "$target_env" "$backup_env"
+  fi
+  mv "$stage_env" "$target_env"
+
+  echo "[4/4] 校验 cgat-server 全部工具与依赖 (install.sh --check)..."
+  if bash "$INSTALL_SCRIPT" --check{manager_arg}; then
+    rm -rf "$backup_env"
+    echo "CGAT 运行环境已通过 139 校内预打包镜像极速部署并校验通过 (${{sha8}})！"
+    return 0
+  else
+    echo "[镜像加速] 预打包环境校验未通过，恢复并回退在线解析安装..."
+    rm -rf "$target_env"
+    [[ -d "$backup_env" ]] && mv "$backup_env" "$target_env"
+    return 1
+  fi
+}}
+
+if try_prepacked_mirror; then
+  exit 0
+fi
+
+echo "正在通过包管理器在线解析并安装 cgat-server..."
+bash "$INSTALL_SCRIPT"{manager_arg}{tel_arg}
+"#
+    )
+}
+
 pub fn submit_environment_action(
     jobs: &JobManager,
     server_root: Option<&Path>,
@@ -679,15 +815,11 @@ pub fn submit_environment_action(
             } else {
                 "第二步：安装 cgat-server 运行环境 (install.sh)".to_string()
             };
+            let body = build_env_install_script(&prelude, srv, &script, &manager_arg, &tel_arg);
             (
                 JobKind::EnvInstall,
                 title,
-                format!(
-                    "{prelude}\nbash {}{}{}",
-                    shell_quote(&script.to_string_lossy()),
-                    manager_arg,
-                    tel_arg
-                ),
+                body,
                 srv.to_path_buf(),
             )
         }
@@ -1127,6 +1259,21 @@ mod tests {
         assert!(script.contains("/home/u/.cgat/micromamba"));
         assert!(script.contains("riceome.hzau.edu.cn/cgat/downloads/micromamba"));
         assert!(script.contains("micro.mamba.pm/api/micromamba"));
+    }
+
+    #[test]
+    fn builds_env_install_script_with_139_mirror_fast_path_and_fallback() {
+        let script = build_env_install_script(
+            "export MAMBA_ROOT_PREFIX='/home/u/.cgat/micromamba'",
+            Path::new("/home/u/bin/GPM_Web/server"),
+            Path::new("/home/u/bin/GPM_Web/server/install.sh"),
+            "",
+            "",
+        );
+        assert!(script.contains("https://riceome.hzau.edu.cn/cgat/downloads/envs"));
+        assert!(script.contains("conda-unpack"));
+        assert!(script.contains("cgat-server-owner.tsv"));
+        assert!(script.contains("--check"));
     }
 
     #[test]
