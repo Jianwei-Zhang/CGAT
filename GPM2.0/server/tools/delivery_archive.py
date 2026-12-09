@@ -295,6 +295,35 @@ def _default_decompress_threads(threads: int | None = None) -> int:
     return max(1, min(available, 4))
 
 
+def _verify_gzip_zero_padding_only(path: Path) -> None:
+    """Confirm trailing bytes after a gzip member are strictly zero padding, matching gzip.GzipFile."""
+    with path.open("rb") as raw:
+        raw.seek(0, os.SEEK_END)
+        if raw.tell() < 1:
+            raise gzip.BadGzipFile(f"empty gzip archive: {path}")
+        raw.seek(-1, os.SEEK_END)
+        if raw.read(1) != b"\x00":
+            raise gzip.BadGzipFile(f"corrupt non-zero trailing bytes after gzip trailer: {path}")
+        raw.seek(0)
+        with gzip.GzipFile(fileobj=raw, mode="rb") as stream:
+            while stream.read(1024 * 1024):
+                pass
+
+
+def check_pigz_decompress_exit(path: Path, code: int, msg: str, action: str) -> None:
+    """Reject corrupt gzip streams and non-zero trailing garbage while permitting legal zero padding."""
+    if code == 0:
+        try:
+            validate_frame(path, "tar.gz")
+        except ValueError as exc:
+            raise gzip.BadGzipFile(f"invalid tar.gz frame {action} {path}: {exc}") from exc
+        return
+    if "trailing junk" in msg.lower():
+        _verify_gzip_zero_padding_only(path)
+        return
+    raise gzip.BadGzipFile(f"pigz exited {code} {action} {path}: {msg}")
+
+
 def attach_tar_report(source: Path, output: Path, root: Path, report_files: list[Path], threads: int) -> str:
     prefix = f"{root.name}/report/"
     pigz = shutil.which("pigz")
@@ -306,7 +335,7 @@ def attach_tar_report(source: Path, output: Path, root: Path, report_files: list
                 raise FileNotFoundError(source)
             with tempfile.TemporaryFile() as errors:
                 proc = subprocess.Popen(
-                    [pigz, "-dc", "-p", str(decompress_threads), str(source)],
+                    [pigz, "-dc", "-v", "-p", str(decompress_threads), str(source)],
                     stdout=subprocess.PIPE,
                     stderr=errors,
                 )
@@ -317,10 +346,9 @@ def attach_tar_report(source: Path, output: Path, root: Path, report_files: list
                         pass
                     proc.stdout.close()
                     code = proc.wait()
-                    if code != 0:
-                        errors.seek(0)
-                        msg = errors.read(8192).decode(errors="replace").strip()
-                        raise gzip.BadGzipFile(f"pigz exited {code} decompressing {source}: {msg}")
+                    errors.seek(0)
+                    msg = errors.read(8192).decode(errors="replace").strip()
+                    check_pigz_decompress_exit(source, code, msg, "decompressing")
                 except BaseException as exc:
                     with contextlib.suppress(OSError):
                         proc.stdout.close()
@@ -342,8 +370,11 @@ def attach_tar_report(source: Path, output: Path, root: Path, report_files: list
                     with contextlib.suppress(OSError):
                         proc.stdout.close()
         else:
-            with tarfile.open(source, "r|gz") as archive:
-                _copy_tar_members(archive, destination, source, prefix)
+            with gzip.GzipFile(source, "rb") as stream:
+                with tarfile.open(fileobj=stream, mode="r|") as archive:
+                    _copy_tar_members(archive, destination, source, prefix)
+                while stream.read(1024 * 1024):
+                    pass
         for path in report_files:
             destination.add(path, arcname=prefix + path.relative_to(workspace_join(root, "report")).as_posix())
 
@@ -376,7 +407,7 @@ def validate_tar_archive(path: Path, required: set[str], threads: int | None = N
     cancel = threading.Event()
     with path.open("rb") as raw, tempfile.TemporaryFile() as errors:
         proc = subprocess.Popen(
-            [pigz, "-dc", "-p", str(decompress_threads)],
+            [pigz, "-dc", "-v", "-p", str(decompress_threads)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=errors,
@@ -406,10 +437,9 @@ def validate_tar_archive(path: Path, required: set[str], threads: int | None = N
                 proc.stdout.close()
                 feeder.result()
                 code = proc.wait()
-                if code != 0:
-                    errors.seek(0)
-                    msg = errors.read(8192).decode(errors="replace").strip()
-                    raise gzip.BadGzipFile(f"pigz exited {code} validating {path}: {msg}")
+                errors.seek(0)
+                msg = errors.read(8192).decode(errors="replace").strip()
+                check_pigz_decompress_exit(path, code, msg, "validating")
             except BaseException as exc:
                 cancel.set()
                 with contextlib.suppress(OSError):

@@ -1374,13 +1374,7 @@ def _validate_receipt_dict(receipt: object) -> dict:
         ):
             raise AlignmentCacheError("producer receipt v2 has invalid subset_pool binding")
         pool_kind = sp.get("pool_kind")
-        if pool_kind == "terminal_safe":
-            if not _is_hex64(sp.get("parent_fai_sha256")):
-                raise AlignmentCacheError("producer receipt v2 has invalid subset_pool binding")
-        elif pool_kind == "filtered":
-            if not _is_hex64(sp.get("output_fasta_sha256")):
-                raise AlignmentCacheError("producer receipt v2 has invalid subset_pool binding")
-        else:
+        if pool_kind != "terminal_safe" or not _is_hex64(sp.get("parent_fai_sha256")):
             raise AlignmentCacheError("producer receipt v2 has invalid subset_pool binding")
     elif "subset_pool" in binding:
         raise AlignmentCacheError("producer receipt v1 must not contain subset_pool")
@@ -2321,13 +2315,7 @@ class TelomereAlignmentCache:
             digests[label] = sha
             sizes[label] = size
 
-        residual_stat_guard: tuple[Path, tuple[int, int, int, int, int, int]] | None = None
-
         def verify_sources_unchanged(phase: str, *, verify_digests: bool = True) -> None:
-            if residual_stat_guard is not None:
-                res_p, expected_res_ident = residual_stat_guard
-                if res_p.is_symlink() or not res_p.is_file() or _file_identity(res_p) != expected_res_ident:
-                    raise AlignmentCacheError(f"subset_residual_fasta changed during {phase}: {res_p}")
             if not strict_verify():
                 return
             for label, (path, expected_ident) in identities.items():
@@ -2345,9 +2333,9 @@ class TelomereAlignmentCache:
         index_size_arg = single_part_index_size_arg(_fai_total_bp(actual_fai, sizes["ref_fasta"]))
         if subset_spec is None and reuse_read_subtraction:
             try:
-                from refinement_read_subtraction import find_verified_terminal_safe_residual
+                from refinement_read_subtraction import find_verified_terminal_safe_pool
             except ModuleNotFoundError:
-                from .refinement_read_subtraction import find_verified_terminal_safe_residual
+                from .refinement_read_subtraction import find_verified_terminal_safe_pool
             baseline_lookup = actual_ref
             raw_parent = parent_lineage.get("parent_path")
             if isinstance(raw_parent, str) and raw_parent:
@@ -2363,7 +2351,7 @@ class TelomereAlignmentCache:
                                 baseline_lookup = cand_parent
                     except OSError:
                         pass
-            subset_spec = find_verified_terminal_safe_residual(
+            subset_spec = find_verified_terminal_safe_pool(
                 actual_reads,
                 baseline_lookup,
                 platform,
@@ -2376,9 +2364,8 @@ class TelomereAlignmentCache:
         reads_operand = reads_arg
         estimated_reads_bytes = sizes["converted_fasta"]
         if subset_spec is not None:
-            if not isinstance(subset_spec, dict) or subset_spec.get("pool_kind") not in ("terminal_safe", "filtered"):
+            if not isinstance(subset_spec, dict) or subset_spec.get("pool_kind") != "terminal_safe":
                 raise AlignmentCacheError("unsupported subset_spec for telomere alignment cache")
-            pool_kind = subset_spec["pool_kind"]
             ids_gz_path = Path(subset_spec["ids_gz_path"])
             if ids_gz_path.is_symlink() or not ids_gz_path.is_file():
                 raise AlignmentCacheError(f"invalid subset ids_gz_path: {ids_gz_path}")
@@ -2391,55 +2378,23 @@ class TelomereAlignmentCache:
                 raise AlignmentCacheError("subset_spec missing valid read_subtraction provenance")
             identities["subset_ids_gz"] = (ids_gz_path, ids_ident)
             digests["subset_ids_gz"] = ids_sha
-            if pool_kind == "terminal_safe":
-                parent_fai_path = Path(subset_spec["parent_fai_path"])
-                if parent_fai_path.is_symlink() or not parent_fai_path.is_file():
-                    raise AlignmentCacheError(f"invalid subset parent_fai_path: {parent_fai_path}")
-                pfai_ident, pfai_sha, _ = _fingerprint_source(parent_fai_path, "subset_parent_fai", allow_symlink=False)
-                if subset_spec.get("parent_fai_sha256") and pfai_sha != subset_spec["parent_fai_sha256"]:
-                    raise AlignmentCacheError("subset_parent_fai SHA-256 mismatch")
-                identities["subset_parent_fai"] = (parent_fai_path, pfai_ident)
-                digests["subset_parent_fai"] = pfai_sha
-                subset_binding = {
-                    "pool_kind": "terminal_safe",
-                    "ids_gz_sha256": ids_sha,
-                    "parent_fai_sha256": pfai_sha,
-                    "read_subtraction_receipt_sha256": rs_receipt_sha,
-                    "read_subtraction_policy": dict(rs_policy),
-                }
-                subset_stream = (actual_reads, parent_fai_path, ids_gz_path)
-                reads_operand = "-"
-            else:
-                residual_fasta = Path(subset_spec["output_fasta"])
-                if residual_fasta.is_symlink() or not residual_fasta.is_file():
-                    raise AlignmentCacheError(f"invalid subset output_fasta: {residual_fasta}")
-                res_ident = _file_identity(residual_fasta)
-                if res_ident[2] <= 0:
-                    raise AlignmentCacheError(f"empty subset output_fasta: {residual_fasta}")
-                expected_res_sha = subset_spec.get("output_fasta_sha256")
-                if not _is_hex64(expected_res_sha):
-                    raise AlignmentCacheError("subset_spec missing valid output_fasta_sha256")
-                if strict_verify() or res_ident[2] < (64 << 20):
-                    res_ident, res_sha, res_size = _fingerprint_source(
-                        residual_fasta, "subset_residual_fasta", allow_symlink=False
-                    )
-                    if res_sha != expected_res_sha:
-                        raise AlignmentCacheError("subset_residual_fasta SHA-256 mismatch")
-                    identities["subset_residual_fasta"] = (residual_fasta, res_ident)
-                    digests["subset_residual_fasta"] = res_sha
-                else:
-                    res_sha = expected_res_sha
-                    res_size = res_ident[2]
-                    residual_stat_guard = (residual_fasta, res_ident)
-                subset_binding = {
-                    "pool_kind": "filtered",
-                    "output_fasta_sha256": res_sha,
-                    "ids_gz_sha256": ids_sha,
-                    "read_subtraction_receipt_sha256": rs_receipt_sha,
-                    "read_subtraction_policy": dict(rs_policy),
-                }
-                reads_operand = str(residual_fasta)
-                estimated_reads_bytes = res_size
+            parent_fai_path = Path(subset_spec["parent_fai_path"])
+            if parent_fai_path.is_symlink() or not parent_fai_path.is_file():
+                raise AlignmentCacheError(f"invalid subset parent_fai_path: {parent_fai_path}")
+            pfai_ident, pfai_sha, _ = _fingerprint_source(parent_fai_path, "subset_parent_fai", allow_symlink=False)
+            if subset_spec.get("parent_fai_sha256") and pfai_sha != subset_spec["parent_fai_sha256"]:
+                raise AlignmentCacheError("subset_parent_fai SHA-256 mismatch")
+            identities["subset_parent_fai"] = (parent_fai_path, pfai_ident)
+            digests["subset_parent_fai"] = pfai_sha
+            subset_binding = {
+                "pool_kind": "terminal_safe",
+                "ids_gz_sha256": ids_sha,
+                "parent_fai_sha256": pfai_sha,
+                "read_subtraction_receipt_sha256": rs_receipt_sha,
+                "read_subtraction_policy": dict(rs_policy),
+            }
+            subset_stream = (actual_reads, parent_fai_path, ids_gz_path)
+            reads_operand = "-"
         minimap2_argv = [
             mapper_arg,
             "-ax",

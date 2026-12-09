@@ -262,7 +262,7 @@ def _run_partition_writes_and_n_scans(write_jobs, n_scan_datasets, max_workers: 
         }
 
 
-def write_self_pair_inputs(run_dir, source_fasta, records=None):
+def write_self_pair_inputs(run_dir, source_fasta, records=None, *, digests_out=None):
     if records is None:
         records = read_fasta_records(source_fasta)
     if len(records) < 2:
@@ -287,18 +287,27 @@ def write_self_pair_inputs(run_dir, source_fasta, records=None):
     mapping_path = run_dir / "self_name_map.tsv"
     restore_path = run_dir / "restore_self_paf.py"
 
-    with target_path.open("w", encoding="utf-8") as target_handle, query_path.open(
-        "w", encoding="utf-8"
-    ) as query_handle, mapping_path.open("w", encoding="utf-8", newline="") as mapping_handle:
+    target_hasher = hashlib.sha256()
+    query_hasher = hashlib.sha256()
+    mapping_hasher = hashlib.sha256()
+    with target_path.open("wb") as target_handle, query_path.open(
+        "wb"
+    ) as query_handle, mapping_path.open("wb") as mapping_handle:
         for name, sequence in records:
             rank = rank_by_name[name]
             target_name = f"gpm_pair_{rank:0{width}d}a"
             query_name = f"gpm_pair_{rank:0{width}d}b"
-            target_handle.write(f">{target_name}\n{sequence}\n")
-            query_handle.write(f">{query_name}\n{sequence}\n")
-            mapping_handle.write(f"{target_name}\t{name}\n{query_name}\t{name}\n")
+            target_chunk = f">{target_name}\n{sequence}\n".encode("utf-8")
+            query_chunk = f">{query_name}\n{sequence}\n".encode("utf-8")
+            mapping_chunk = f"{target_name}\t{name}\n{query_name}\t{name}\n".encode("utf-8")
+            target_handle.write(target_chunk)
+            target_hasher.update(target_chunk)
+            query_handle.write(query_chunk)
+            query_hasher.update(query_chunk)
+            mapping_handle.write(mapping_chunk)
+            mapping_hasher.update(mapping_chunk)
 
-    restore_path.write_text(
+    restore_bytes = (
         r"""#!/usr/bin/env python3
 import sys
 from pathlib import Path
@@ -326,9 +335,14 @@ for line_number, raw in enumerate(sys.stdin.buffer, start=1):
     if fields[0] == fields[5]:
         raise SystemExit(f"same-contig self alignment survived at PAF row {line_number}")
     sys.stdout.buffer.write(b"\t".join(fields) + b"\n")
-""",
-        encoding="utf-8",
-    )
+"""
+    ).encode("utf-8")
+    restore_path.write_bytes(restore_bytes)
+    if digests_out is not None:
+        digests_out["target"] = target_hasher.hexdigest()
+        digests_out["query"] = query_hasher.hexdigest()
+        digests_out["name_map"] = mapping_hasher.hexdigest()
+        digests_out["restore"] = hashlib.sha256(restore_bytes).hexdigest()
     return target_path, query_path, mapping_path, restore_path
 
 
@@ -426,6 +440,10 @@ def write_self_batch_scripts(
     *,
     tool_sha256=None,
     batch_runner_sha256=None,
+    target_sha256=None,
+    query_sha256=None,
+    name_map_sha256=None,
+    restore_sha256=None,
 ):
     target_lengths = fasta_lengths(target_fasta)
     target_bases = sum(target_lengths.values())
@@ -437,10 +455,10 @@ def write_self_batch_scripts(
         batch_runner_sha256 = _cached_sha256_file(batch_runner)
     identities = {
         "tool": tool_sha256,
-        "target": fast_digest(target_fasta),
-        "query": fast_digest(query_fasta),
-        "name_map": sha256_file(name_map),
-        "restore": sha256_file(restore_script),
+        "target": target_sha256 if target_sha256 is not None else sha256_file(target_fasta),
+        "query": query_sha256 if query_sha256 is not None else sha256_file(query_fasta),
+        "name_map": name_map_sha256 if name_map_sha256 is not None else sha256_file(name_map),
+        "restore": restore_sha256 if restore_sha256 is not None else sha256_file(restore_script),
         "batch_runner": batch_runner_sha256,
     }
     index_key = json_identity(
@@ -475,11 +493,14 @@ def write_self_batch_scripts(
         directory = batch_root / f"batch-{index:05d}"
         directory.mkdir(parents=True, exist_ok=True)
         batch_query = directory / "query.fa"
-        with batch_query.open("w", encoding="utf-8") as handle:
+        batch_hasher = hashlib.sha256()
+        with batch_query.open("wb") as handle:
             for name, sequence in group:
-                handle.write(f">{name}\n{sequence}\n")
+                chunk = f">{name}\n{sequence}\n".encode("utf-8")
+                handle.write(chunk)
+                batch_hasher.update(chunk)
         entries = [{"name": name, "length": len(sequence)} for name, sequence in group]
-        query_hash = fast_digest(batch_query)
+        query_hash = batch_hasher.hexdigest()
         key = json_identity(
             {
                 "tool": identities["tool"],
@@ -1002,7 +1023,10 @@ for chr_name in reference_chr_names:
                 continue
             run_dir = chr_run_dir / f"{dataset_name}_vs_self"
             run_dir.mkdir(parents=True, exist_ok=True)
-            self_inputs = write_self_pair_inputs(run_dir, output_fasta, records=selected_records)
+            self_digests = {}
+            self_inputs = write_self_pair_inputs(
+                run_dir, output_fasta, records=selected_records, digests_out=self_digests
+            )
             assert self_inputs is not None
             target_fasta, query_fasta, name_map, restore_script = self_inputs
             if cached_self_tool_sha256 is None:
@@ -1022,6 +1046,10 @@ for chr_name in reference_chr_names:
                 self_minimizers=self_minimizers,
                 tool_sha256=cached_self_tool_sha256,
                 batch_runner_sha256=cached_batch_runner_sha256,
+                target_sha256=self_digests["target"],
+                query_sha256=self_digests["query"],
+                name_map_sha256=self_digests["name_map"],
+                restore_sha256=self_digests["restore"],
             )
             command_paths.append(command_path)
             expanded_tasks[command_path] = batch_tasks

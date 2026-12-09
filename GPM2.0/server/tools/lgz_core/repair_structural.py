@@ -1323,6 +1323,8 @@ def guideless_inputs(root, freeze_cp):
 
 _COMPAT_BATCH_RUNNER_SHAS = frozenset({
     "915a56b2e307a2ed6c9bb1c2ac116b9dcaa7f15823ae3f79e746242581e7bc71",
+    "330730916f39c0485f5139ddaeeb81a42a77bc49a4de0951fb13a7bf29509a8a",
+    "3bd8cc419708cb751d3ea9fafe3343f999be83794a464b392e536c1edd2c1e99",
 })
 
 

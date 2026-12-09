@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Focused unit tests for prepare.sh asm5 default and self_alignment_batches.py speedups."""
+"""Focused unit tests for prepare.sh preset defaults and self_alignment_batches.py speedups."""
 
 from __future__ import annotations
 
@@ -66,17 +66,17 @@ def _make_fake_minimap2(path: Path, paf_body: str) -> Path:
 
 
 class PrepareDefaultPresetTests(unittest.TestCase):
-    def test_help_reports_default_asm5(self):
+    def test_help_reports_default_asm10(self):
         result = subprocess.run(
             ["bash", str(PREPARE_SH), "--help"],
             capture_output=True,
             text=True,
             check=True,
         )
-        self.assertIn("default: asm5", result.stdout)
-        self.assertNotIn("default: asm10", result.stdout)
+        self.assertIn("default: asm10", result.stdout)
+        self.assertNotIn("default: asm5", result.stdout)
 
-    def test_prepare_defaults_to_asm5_and_honors_explicit_asm10(self):
+    def test_prepare_defaults_to_asm10_and_honors_explicit_asm5(self):
         for tool in ("samtools", "minimap2", "nucmer", "delta-filter", "show-coords", "zip", "gzip"):
             if not shutil.which(tool):
                 self.skipTest(f"prepare.sh test requires {tool}")
@@ -112,19 +112,19 @@ class PrepareDefaultPresetTests(unittest.TestCase):
             )
             self.assertEqual(res_default.returncode, 0, res_default.stdout + res_default.stderr)
             opts_default = _read_options(workspace_join(out_default, "metadata/prepare_options.tsv"))
-            self.assertEqual(opts_default["minimap_preset"], "asm5")
+            self.assertEqual(opts_default["minimap_preset"], "asm10")
             ref_cmd_default = workspace_join(out_default, "runs/ds1_vs_ref/command.sh").read_text(
                 encoding="utf-8"
             )
-            self.assertIn("minimap2 -c -x asm5", ref_cmd_default)
-            self.assertNotIn("long_cigar_recovery/server_alignment.py", ref_cmd_default)
+            self.assertIn("long_cigar_recovery/server_alignment.py", ref_cmd_default)
+            self.assertIn("--preset asm10", ref_cmd_default)
             assign_default = workspace_join(out_default, "assign_chr_groups.sh").read_text(
                 encoding="utf-8"
             )
-            self.assertIn("GPM_FAST_MINIMAP_PRESET=asm5", assign_default)
+            self.assertIn("GPM_FAST_MINIMAP_PRESET=asm10", assign_default)
 
-            out_asm10 = root / "ws_asm10"
-            res_asm10 = subprocess.run(
+            out_asm5 = root / "ws_asm5"
+            res_asm5 = subprocess.run(
                 [
                     "bash",
                     str(PREPARE_SH),
@@ -135,30 +135,30 @@ class PrepareDefaultPresetTests(unittest.TestCase):
                     "ds1",
                     str(ds),
                     "--minimap-preset",
-                    "asm10",
+                    "asm5",
                     "--threads",
                     "2",
                     "--archive-format",
                     "zip",
                     "-o",
-                    str(out_asm10),
+                    str(out_asm5),
                 ],
                 capture_output=True,
                 text=True,
                 timeout=60,
             )
-            self.assertEqual(res_asm10.returncode, 0, res_asm10.stdout + res_asm10.stderr)
-            opts_asm10 = _read_options(workspace_join(out_asm10, "metadata/prepare_options.tsv"))
-            self.assertEqual(opts_asm10["minimap_preset"], "asm10")
-            ref_cmd_asm10 = workspace_join(out_asm10, "runs/ds1_vs_ref/command.sh").read_text(
+            self.assertEqual(res_asm5.returncode, 0, res_asm5.stdout + res_asm5.stderr)
+            opts_asm5 = _read_options(workspace_join(out_asm5, "metadata/prepare_options.tsv"))
+            self.assertEqual(opts_asm5["minimap_preset"], "asm5")
+            ref_cmd_asm5 = workspace_join(out_asm5, "runs/ds1_vs_ref/command.sh").read_text(
                 encoding="utf-8"
             )
-            self.assertIn("long_cigar_recovery/server_alignment.py", ref_cmd_asm10)
-            self.assertIn("--preset asm10", ref_cmd_asm10)
-            assign_asm10 = workspace_join(out_asm10, "assign_chr_groups.sh").read_text(
+            self.assertIn("minimap2 -c -x asm5", ref_cmd_asm5)
+            self.assertNotIn("long_cigar_recovery/server_alignment.py", ref_cmd_asm5)
+            assign_asm5 = workspace_join(out_asm5, "assign_chr_groups.sh").read_text(
                 encoding="utf-8"
             )
-            self.assertIn("GPM_FAST_MINIMAP_PRESET=asm10", assign_asm10)
+            self.assertIn("GPM_FAST_MINIMAP_PRESET=asm5", assign_asm5)
 
 
 class SelfAlignmentBatchesSpeedupTests(unittest.TestCase):

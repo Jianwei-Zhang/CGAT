@@ -374,17 +374,18 @@ class TelomereAlignmentCacheResidualReuseTests(unittest.TestCase):
         self.assertEqual(sub_entry["counts"]["subtracted"], 1)
         self.assertEqual(sub_entry["counts"]["output_reads"], 2)
 
-        # 3. Now reuse_read_subtraction=True automatically maps filtered_ont.fa with honest KEY_SCHEMA_V2 provenance!
+        # 3. Now reuse_read_subtraction=True automatically routes exclusively through lossless
+        #    terminal_safe indexed streaming (pool_kind="terminal_safe", never pool_kind="filtered")!
         res_v2 = cache.get_or_produce(**self.common, reuse_read_subtraction=True)
         self.assertFalse(res_v2.reused)
         self.assertNotEqual(res_v2.key, res_v1.key)
         r2 = json.loads(res_v2.producer_receipt_path.read_text(encoding="utf-8"))
         self.assertEqual(r2["binding"]["schema"], align_cache.KEY_SCHEMA_V2)
-        self.assertEqual(r2["binding"]["minimap2_argv"][-1], sub_entry["output_fasta"])
+        self.assertEqual(r2["binding"]["minimap2_argv"][-1], "-")
         sp = r2["binding"]["subset_pool"]
-        self.assertEqual(sp["pool_kind"], "filtered")
+        self.assertEqual(sp["pool_kind"], "terminal_safe")
         self.assertEqual(sp["read_subtraction_receipt_sha256"], sub_entry["receipt_sha256"])
-        self.assertEqual(sp["output_fasta_sha256"], sha256_file(Path(sub_entry["output_fasta"])))
+        self.assertEqual(sp["parent_fai_sha256"], sha256_file(Path(self.conv["fasta"] + ".fai")))
         align_cache.validate_producer_receipt(res_v2.producer_receipt_path, res_v2.producer_receipt_sha256)
 
         # 4. Subsequent call hits v2 cache directly!
@@ -392,7 +393,7 @@ class TelomereAlignmentCacheResidualReuseTests(unittest.TestCase):
         self.assertTrue(res_v2_hit.reused)
         self.assertEqual(res_v2_hit.key, res_v2.key)
 
-        # 5. Terminal alignments from residual FASTA match full-library v1 exactly!
+        # 5. Terminal alignments from lossless terminal_safe pool match full-library v1 exactly!
         def sam_records(res):
             with res.open_stream() as st:
                 return [line.decode("utf-8").split("\t")[:10] for line in st.read().splitlines() if not line.startswith(b"@")]
@@ -400,10 +401,18 @@ class TelomereAlignmentCacheResidualReuseTests(unittest.TestCase):
         self.assertEqual(sam_records(res_v2), sam_records(res_v1))
         self.assertEqual(len(sam_records(res_v2)), 2)
 
-        # 6. Tampered residual spec fails closed with AlignmentCacheError.
-        bad_spec = read_sub_mod.find_verified_terminal_safe_residual(self.conv, self.ref_fa, "ont", policy=self.policy)
+        # 6. Passing non-lossless pool_kind="filtered" fails closed with AlignmentCacheError.
+        filtered_spec = read_sub_mod.find_verified_terminal_safe_residual(
+            self.conv, self.ref_fa, "ont", policy=self.policy
+        )
+        self.assertIsNotNone(filtered_spec)
+        with self.assertRaisesRegex(align_cache.AlignmentCacheError, "unsupported subset_spec"):
+            cache.get_or_produce(**self.common, subset_spec=filtered_spec)
+
+        # 7. Tampered terminal_safe spec fails closed with AlignmentCacheError.
+        bad_spec = read_sub_mod.find_verified_terminal_safe_pool(self.conv, self.ref_fa, "ont", policy=self.policy)
         self.assertIsNotNone(bad_spec)
-        bad_spec["output_fasta_sha256"] = "0" * 64
+        bad_spec["ids_gz_sha256"] = "0" * 64
         with self.assertRaisesRegex(align_cache.AlignmentCacheError, "SHA-256 mismatch"):
             cache.get_or_produce(**self.common, subset_spec=bad_spec)
 

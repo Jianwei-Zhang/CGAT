@@ -28,7 +28,7 @@ try:
     from refinement_tools import fingerprint
     from run_orchestration import sha256_file as digest
     from runtime_verification import strict_verify, verify_sealed_file
-    from delivery_archive import archive_options, create_archive
+    from delivery_archive import archive_options, check_pigz_decompress_exit, create_archive
     from workspace_layout import WorkspaceLayout, TOOL_DIRECTORIES
 except ModuleNotFoundError:
     from .refinement_bundle import (
@@ -45,7 +45,7 @@ except ModuleNotFoundError:
     from .refinement_tools import fingerprint
     from .run_orchestration import sha256_file as digest
     from .runtime_verification import strict_verify, verify_sealed_file
-    from .delivery_archive import archive_options, create_archive
+    from .delivery_archive import archive_options, check_pigz_decompress_exit, create_archive
     from .workspace_layout import WorkspaceLayout, TOOL_DIRECTORIES
 
 SCHEMA = "cgat.refinement-delivery-archives"
@@ -157,8 +157,10 @@ def _extract(archive, target):
     elif archive.name.endswith(".tar.gz"):
         decompressor = shutil.which("pigz") or shutil.which("gzip")
         if decompressor:
+            is_pigz = Path(decompressor).name == "pigz"
+            cmd = [decompressor, "-dc", "-v", str(archive)] if is_pigz else [decompressor, "-dc", str(archive)]
             proc = subprocess.Popen(
-                [decompressor, "-dc", str(archive)],
+                cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
@@ -182,8 +184,10 @@ def _extract(archive, target):
                 stderr_bytes = proc.stderr.read()
                 proc.stderr.close()
                 rc = proc.wait()
-                if rc != 0:
-                    detail = stderr_bytes.decode("utf-8", "replace").strip()
+                detail = stderr_bytes.decode("utf-8", "replace").strip()
+                if is_pigz:
+                    check_pigz_decompress_exit(archive, rc, detail, "extracting")
+                elif rc != 0:
                     raise gzip.BadGzipFile(f"{Path(decompressor).name} failed (exit {rc}): {detail}")
             finally:
                 if proc.stdout is not None and not proc.stdout.closed:
