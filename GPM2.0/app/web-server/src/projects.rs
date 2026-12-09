@@ -203,6 +203,10 @@ pub struct WorkspaceReadyInfo {
     pub suggested_open_path: Option<String>,
     pub kind: String,
     pub summary: String,
+    pub is_cgat_out: bool,
+    pub delivery_count: usize,
+    pub final_fasta_count: usize,
+    pub has_report_html: bool,
 }
 
 #[derive(Clone)]
@@ -266,10 +270,38 @@ impl ProjectStore {
     }
 
     pub fn snapshot(&self, jobs: &JobManager) -> Result<ProjectCatalogSnapshot> {
-        let catalog = {
+        let mut catalog = {
             let _guard = self.lock.lock().expect("project store lock poisoned");
             self.read_unlocked()?
         };
+        let mut hydrated_any = false;
+        for project in &mut catalog.projects {
+            if project.origin == "existing"
+                && project.reference_fasta.is_empty()
+                && project.backbone_fasta.is_empty()
+                && project.denovo_assemblies.is_empty()
+                && project.hifi_reads.is_empty()
+                && project.ont_reads.is_empty()
+            {
+                let discovered = discover_cgat_out_inputs(Path::new(&project.run_dir));
+                if discovered.has_any() {
+                    if let Some(m) = discovered.inferred_mode {
+                        project.mode = m;
+                    }
+                    project.reference_fasta = discovered.reference_fasta;
+                    project.backbone_fasta = discovered.backbone_fasta;
+                    project.denovo_assemblies = discovered.denovo_assemblies;
+                    project.hifi_reads = discovered.hifi_reads;
+                    project.ont_reads = discovered.ont_reads;
+                    let _ = write_project_manifest(project);
+                    hydrated_any = true;
+                }
+            }
+        }
+        if hydrated_any {
+            let _guard = self.lock.lock().expect("project store lock poisoned");
+            let _ = write_catalog_atomic(&self.catalog_path, &catalog);
+        }
         let all_jobs = jobs.list_jobs(500).unwrap_or_default();
         let mut active_by_project: HashMap<String, JobRecord> = HashMap::new();
         let mut latest_by_project: HashMap<String, JobRecord> = HashMap::new();
@@ -296,11 +328,17 @@ impl ProjectStore {
         let mut workspace_ready = HashMap::new();
         for project in &catalog.projects {
             let run_path = Path::new(&project.run_dir);
-            if run_path.is_dir()
+            if run_path.exists()
                 && let Ok(inspected) = inspect_server_workspace(run_path)
             {
                 let can_open = inspected.suggested_open_path.is_some()
                     && inspected.kind != "plain_directory";
+                let effective_dir = Path::new(&inspected.path);
+                let has_report_html = effective_dir.join("06_report").join("report.html").is_file();
+                let is_cgat_out = inspected.has_run_all
+                    || effective_dir.join(".runtime").join("workspace.json").is_file()
+                    || effective_dir.join("01_inputs").is_dir()
+                    || effective_dir.join("07_delivery").is_dir();
                 workspace_ready.insert(
                     project.id.clone(),
                     WorkspaceReadyInfo {
@@ -308,6 +346,10 @@ impl ProjectStore {
                         suggested_open_path: inspected.suggested_open_path,
                         kind: inspected.kind,
                         summary: inspected.summary,
+                        is_cgat_out,
+                        delivery_count: inspected.delivery_archives.len(),
+                        final_fasta_count: inspected.final_fastas.len(),
+                        has_report_html,
                     },
                 );
             }
@@ -409,7 +451,7 @@ impl ProjectStore {
             if !p.exists() {
                 bail!("所选已有项目路径不存在: {}", p.display());
             }
-            Some(p)
+            Some(resolve_existing_project_path(&p))
         } else {
             None
         };
@@ -418,11 +460,22 @@ impl ProjectStore {
         if name.is_empty()
             && let Some(ref p) = existing_expanded
         {
-            name = p
+            let raw_name = p
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("existing_project")
-                .to_string();
+                .unwrap_or("existing_project");
+            // If user pointed into `.../SomeSpecies/cgat-out`, use parent folder name `SomeSpecies`.
+            if raw_name.eq_ignore_ascii_case("cgat-out")
+                && let Some(parent_name) = p.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str())
+            {
+                name = parent_name.to_string();
+            } else {
+                name = raw_name
+                    .trim_end_matches(".tar.gz")
+                    .trim_end_matches(".tgz")
+                    .trim_end_matches(".zip")
+                    .to_string();
+            }
         }
         if name.is_empty() {
             bail!("请输入项目名称");
@@ -449,22 +502,33 @@ impl ProjectStore {
             fs::create_dir_all(&run_dir)?;
         }
 
+        let discovered = if origin == "existing" {
+            discover_cgat_out_inputs(&run_dir)
+        } else {
+            DiscoveredCgatOutInputs::default()
+        };
+        let final_mode = if origin == "existing" {
+            discovered.inferred_mode.unwrap_or(mode)
+        } else {
+            mode
+        };
+
         let now = chrono::Utc::now().to_rfc3339();
         let project = HpcProject {
             id: id.clone(),
             name,
             group_id,
             origin,
-            mode,
+            mode: final_mode,
             project_dir: project_dir.to_string_lossy().into_owned(),
             raw_data_dir: raw_data_dir.to_string_lossy().into_owned(),
             run_dir: run_dir.to_string_lossy().into_owned(),
             input_staging_mode: staging_mode,
-            reference_fasta: String::new(),
-            backbone_fasta: String::new(),
-            denovo_assemblies: vec![],
-            hifi_reads: vec![],
-            ont_reads: vec![],
+            reference_fasta: discovered.reference_fasta,
+            backbone_fasta: discovered.backbone_fasta,
+            denovo_assemblies: discovered.denovo_assemblies,
+            hifi_reads: discovered.hifi_reads,
+            ont_reads: discovered.ont_reads,
             cen_fasta: String::new(),
             job_config: ProjectJobConfig::default(),
             created_at: now.clone(),
@@ -798,6 +862,124 @@ pub fn submit_project_job(
     Ok((project, record))
 }
 
+fn resolve_existing_project_path(raw: &Path) -> PathBuf {
+    let canonical = fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
+    if canonical.is_dir() {
+        let is_direct_workspace = canonical.join("run_all.sh").is_file()
+            || canonical.join(".runtime").join("workspace.json").is_file()
+            || canonical.join("07_delivery").is_dir()
+            || canonical.join("01_inputs").is_dir()
+            || canonical.join("gpm.db").is_file()
+            || canonical.join(".gpm").join("gpm.db").is_file();
+        if !is_direct_workspace && canonical.join("cgat-out").is_dir() {
+            return canonical.join("cgat-out");
+        }
+    }
+    canonical
+}
+
+#[derive(Debug, Default)]
+struct DiscoveredCgatOutInputs {
+    inferred_mode: Option<String>,
+    reference_fasta: String,
+    backbone_fasta: String,
+    denovo_assemblies: Vec<String>,
+    hifi_reads: Vec<String>,
+    ont_reads: Vec<String>,
+}
+
+impl DiscoveredCgatOutInputs {
+    fn has_any(&self) -> bool {
+        !self.reference_fasta.is_empty()
+            || !self.backbone_fasta.is_empty()
+            || !self.denovo_assemblies.is_empty()
+            || !self.hifi_reads.is_empty()
+            || !self.ont_reads.is_empty()
+    }
+}
+
+fn is_fasta_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let lower = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    [".fa", ".fasta", ".fna", ".fa.gz", ".fasta.gz", ".fna.gz"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn list_sorted_fastas(dir: &Path) -> Vec<String> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return vec![];
+    };
+    let mut files: Vec<String> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| is_fasta_file(p))
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    files.sort();
+    files
+}
+
+fn discover_cgat_out_inputs(run_dir: &Path) -> DiscoveredCgatOutInputs {
+    let mut out = DiscoveredCgatOutInputs::default();
+    if !run_dir.is_dir() {
+        return out;
+    }
+    let inputs_dir = run_dir.join("01_inputs");
+    let ref_fastas = list_sorted_fastas(&inputs_dir.join("01_reference"));
+    if let Some(first_ref) = ref_fastas.first() {
+        out.reference_fasta = first_ref.clone();
+    }
+    for bb_dir in [
+        inputs_dir.join("01_backbone"),
+        inputs_dir.join("backbone"),
+    ] {
+        let bb_fastas = list_sorted_fastas(&bb_dir);
+        if let Some(first_bb) = bb_fastas.first() {
+            out.backbone_fasta = first_bb.clone();
+            break;
+        }
+    }
+    out.denovo_assemblies = list_sorted_fastas(&inputs_dir.join("02_assemblies"));
+
+    // Read HiFi / ONT paths from `.runtime/refinement/config.json` (authoritative CGAT v2 layout)
+    let refine_cfg = run_dir.join(".runtime").join("refinement").join("config.json");
+    if let Ok(raw) = fs::read_to_string(&refine_cfg)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(groups) = val.get("groups").and_then(|g| g.as_object())
+    {
+        if let Some(arr) = groups.get("hifi").and_then(|v| v.as_array()) {
+            out.hifi_reads = dedup_clean(
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect(),
+            );
+        }
+        if let Some(arr) = groups.get("ont").and_then(|v| v.as_array()) {
+            out.ont_reads = dedup_clean(
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect(),
+            );
+        }
+    }
+
+    if !out.backbone_fasta.is_empty() && out.denovo_assemblies.is_empty() {
+        out.inferred_mode = Some("C".into());
+    } else if !out.backbone_fasta.is_empty() {
+        out.inferred_mode = Some("B".into());
+    } else if !out.reference_fasta.is_empty() || !out.denovo_assemblies.is_empty() {
+        out.inferred_mode = Some("A".into());
+    }
+    out
+}
+
 fn normalize_origin(s: &str) -> Result<String> {
     match s.trim().to_ascii_lowercase().as_str() {
         "" | "new" => Ok("new".into()),
@@ -995,5 +1177,61 @@ mod tests {
         let j1_after = jobs.get_job(&job1.id).unwrap().unwrap();
         assert_eq!(j1_after.state, crate::scheduler::JobState::Cancelled);
         let _ = jobs.cancel_job(&job2.id);
+    }
+
+    #[test]
+    fn imports_completed_cgat_out_and_hydrates_inputs_and_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProjectStore::open(dir.path()).unwrap();
+        let mut env = detect_environment(None);
+        env.is_cluster_environment = false;
+        env.default_scheduler = SchedulerKind::Local;
+        let profiles = ProfileStore::load_or_init(dir.path(), &env).unwrap();
+        let (tx, _rx) = broadcast::channel(32);
+        let jobs = JobManager::open(dir.path(), profiles, env, tx).unwrap();
+
+        // Simulate a parent folder containing a finished `cgat-out/` workspace
+        let wrapper = dir.path().join("Rice_MH63");
+        let cgat_out = wrapper.join("cgat-out");
+        fs::create_dir_all(cgat_out.join("01_inputs/01_reference")).unwrap();
+        fs::create_dir_all(cgat_out.join("01_inputs/02_assemblies")).unwrap();
+        fs::create_dir_all(cgat_out.join(".runtime/refinement")).unwrap();
+        fs::create_dir_all(cgat_out.join("06_report")).unwrap();
+        fs::create_dir_all(cgat_out.join("07_delivery")).unwrap();
+        fs::write(cgat_out.join(".runtime/workspace.json"), r#"{"state":"ready"}"#).unwrap();
+        fs::write(cgat_out.join("01_inputs/01_reference/MH63.fa"), ">c1\nACGT\n").unwrap();
+        fs::write(cgat_out.join("01_inputs/02_assemblies/asm1.fa"), ">a1\nACGT\n").unwrap();
+        fs::write(cgat_out.join("01_inputs/02_assemblies/asm2.fa"), ">a2\nACGT\n").unwrap();
+        fs::write(
+            cgat_out.join(".runtime/refinement/config.json"),
+            r#"{"groups":{"hifi":["/data/hifi.fq.gz"],"ont":[]}}"#,
+        )
+        .unwrap();
+        fs::write(cgat_out.join("06_report/report.html"), "<html>ok</html>").unwrap();
+        fs::write(cgat_out.join("07_delivery/MH63.full.tar.gz"), "fake").unwrap();
+
+        let proj = store
+            .create_project(CreateProjectRequest {
+                name: String::new(),
+                group_id: "plant".into(),
+                origin: "existing".into(),
+                mode: "A".into(),
+                existing_path: wrapper.to_string_lossy().into_owned(),
+                input_staging_mode: "symlink".into(),
+            })
+            .unwrap();
+        assert_eq!(proj.name, "Rice_MH63");
+        assert_eq!(proj.mode, "A");
+        assert!(proj.run_dir.ends_with("cgat-out"));
+        assert!(proj.reference_fasta.ends_with("MH63.fa"));
+        assert_eq!(proj.denovo_assemblies.len(), 2);
+        assert_eq!(proj.hifi_reads, vec!["/data/hifi.fq.gz".to_string()]);
+
+        let snap = store.snapshot(&jobs).unwrap();
+        let ready = snap.workspace_ready_by_project_id.get(&proj.id).unwrap();
+        assert!(ready.can_open_assembly);
+        assert!(ready.is_cgat_out);
+        assert!(ready.has_report_html);
+        assert_eq!(ready.delivery_count, 1);
     }
 }

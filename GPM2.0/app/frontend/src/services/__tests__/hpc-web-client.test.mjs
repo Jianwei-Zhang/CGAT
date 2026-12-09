@@ -340,10 +340,10 @@ test("hpc-projects-page renders unified Add Project, plant/animal groups, Mode A
   assert.match(html, /模式 A/);
   assert.match(html, /模式 B/);
   assert.match(html, /模式 C/);
-  assert.match(html, /DEGAP 2\.0 \(默认\)/);
-  assert.match(html, /DEGAP TelSeeker \(默认\)/);
-  assert.match(html, /终止并用新配置重新提交/);
-  assert.match(html, /收到更新推送：发现新版 CGAT v2\.0\.25/);
+  assert.match(html, /data-hpc-jc-gap="degap"/);
+  assert.match(html, /data-hpc-jc-tel="degap"/);
+  assert.match(html, /终止并重新提交/);
+  assert.match(html, /发现新版本 CGAT 2\.0\.25/);
 });
 
 test("manual-refinement-card renders direct HPC cluster submit button only in hpc-web mode", () => {

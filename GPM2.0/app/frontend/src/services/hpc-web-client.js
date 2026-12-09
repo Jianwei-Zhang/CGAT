@@ -301,6 +301,10 @@ export function submitHpcProjectJob(projectId, payload = {}) {
   });
 }
 
+export function buildProjectReportUrl(projectId) {
+  return `/api/projects/${encodeURIComponent(projectId)}/report`;
+}
+
 export function saveHpcProjectGroup(payload) {
   return requestJson("/api/project-groups", {
     method: "POST",

@@ -230,12 +230,46 @@ pub fn list_directory(
 }
 
 pub fn inspect_server_workspace(path: &Path) -> Result<ServerWorkspaceInspection> {
+    if path.is_file() {
+        let lower = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if lower.ends_with(".zip") || lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+            let p_str = path.to_string_lossy().into_owned();
+            return Ok(ServerWorkspaceInspection {
+                path: p_str.clone(),
+                kind: "delivery_archive".to_string(),
+                has_run_all: false,
+                has_gpm_db: false,
+                is_extracted_bundle: false,
+                delivery_archives: vec![p_str.clone()],
+                extracted_bundle_candidates: vec![],
+                final_fastas: vec![],
+                suggested_open_path: Some(p_str),
+                summary: "交付压缩包，可原地导入打开".to_string(),
+            });
+        }
+        bail!("不是有效目录或交付压缩包: {}", path.display());
+    }
     if !path.is_dir() {
         bail!("不是有效目录: {}", path.display());
     }
-    let has_run_all = path.join("run_all.sh").is_file();
+    let has_run_all = path.join("run_all.sh").is_file()
+        || path.join(".runtime").join("workspace.json").is_file();
     let has_gpm_db = path.join("gpm.db").is_file() || path.join(".gpm").join("gpm.db").is_file();
     let is_extracted_bundle = looks_like_bundle_root(path);
+
+    // If user picked a parent directory containing a standard `cgat-out/` run folder, inspect it transparently.
+    if !has_run_all
+        && !has_gpm_db
+        && !is_extracted_bundle
+        && !path.join("07_delivery").is_dir()
+        && path.join("cgat-out").is_dir()
+    {
+        return inspect_server_workspace(&path.join("cgat-out"));
+    }
 
     let mut delivery_archives = Vec::new();
     let mut extracted_bundle_candidates = Vec::new();

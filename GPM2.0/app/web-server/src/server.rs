@@ -143,6 +143,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/projects/{id}/preview", post(projects_preview_handler))
         .route("/api/projects/{id}/submit", post(projects_submit_handler))
+        .route("/api/projects/{id}/report", get(projects_report_handler))
         .route("/api/project-groups", post(project_groups_upsert_handler))
         .route(
             "/api/project-groups/{id}",
@@ -804,6 +805,25 @@ async fn self_update_apply_handler(
         Ok(Ok(job)) => (StatusCode::OK, Json(json!({ "job": job }))).into_response(),
         Ok(Err(err)) => error_response(StatusCode::BAD_REQUEST, "SELF_UPDATE_ERROR", format!("{err:#}")),
         Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "RUNTIME_ERROR", err.to_string()),
+    }
+}
+
+async fn projects_report_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Ok(Some(project)) = state.projects.get_project(&id) else {
+        return error_response(StatusCode::NOT_FOUND, "NOT_FOUND", "项目不存在".into());
+    };
+    let report_path = PathBuf::from(&project.run_dir)
+        .join("06_report")
+        .join("report.html");
+    if !report_path.is_file() {
+        return error_response(StatusCode::NOT_FOUND, "REPORT_NOT_FOUND", "尚未生成 06_report/report.html".into());
+    }
+    match fs::read_to_string(&report_path) {
+        Ok(html) => (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], Html(html)).into_response(),
+        Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "REPORT_READ_ERROR", err.to_string()),
     }
 }
 
