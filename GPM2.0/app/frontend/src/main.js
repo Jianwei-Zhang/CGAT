@@ -76,6 +76,8 @@ const store = createStore({
     directOpenBusy: false,
     directOpenMessage: "",
   },
+  hpcProjects: null,
+  hpcSelfUpdate: null,
   session: {
     workspacePath: "",
     projectName: "",
@@ -443,16 +445,33 @@ if (getAppSettings().restoreLastWorkspace !== false) {
 
 let lastRoute = store.getState().activeRoute;
 let lastHpcJobs = store.getState().hpcJobs;
+let lastHpcProjects = store.getState().hpcProjects;
+let lastHpcSelfUpdate = store.getState().hpcSelfUpdate;
 let lastSessionWorkspacePath = normalizeWorkspacePath(store.getState().session.workspacePath);
 let lastSessionProjectName = store.getState().session.projectName;
 store.subscribe((nextState) => {
   if (nextState.activeRoute !== lastRoute) {
     lastRoute = nextState.activeRoute;
     renderCurrentRoute(app, store);
-  } else if (nextState.activeRoute === "jobs" && nextState.hpcJobs !== lastHpcJobs) {
+  } else if (
+    nextState.activeRoute === "jobs" &&
+    (nextState.hpcJobs !== lastHpcJobs ||
+      nextState.hpcSelfUpdate !== lastHpcSelfUpdate ||
+      nextState.hpcProjects !== lastHpcProjects)
+  ) {
+    renderCurrentRoute(app, store);
+  } else if (
+    nextState.activeRoute === "importer" &&
+    isHpcWebRuntime() &&
+    (nextState.hpcProjects !== lastHpcProjects ||
+      nextState.hpcSelfUpdate !== lastHpcSelfUpdate ||
+      (nextState.hpcJobs !== lastHpcJobs && !nextState.hpcProjects?.addModalOpen))
+  ) {
     renderCurrentRoute(app, store);
   }
   lastHpcJobs = nextState.hpcJobs;
+  lastHpcProjects = nextState.hpcProjects;
+  lastHpcSelfUpdate = nextState.hpcSelfUpdate;
   const nextWorkspacePath = normalizeWorkspacePath(nextState.session.workspacePath);
   if (nextWorkspacePath && nextWorkspacePath !== lastSessionWorkspacePath) {
     appendWorkspaceHistory(nextWorkspacePath, nextState.session.projectName);
@@ -481,6 +500,10 @@ function syncSessionHeader(state) {
     ).length;
     badge.textContent = String(activeCount);
     badge.hidden = activeCount === 0;
+  }
+  const updateBadge = document.querySelector("[data-hpc-self-update-badge]");
+  if (updateBadge) {
+    updateBadge.hidden = !state.hpcSelfUpdate?.hasUpdate;
   }
   document.querySelectorAll(".route-button").forEach(button => {
     const needsProject = ["projectPreview", "assembly", "projectExport"].includes(button.dataset.route);

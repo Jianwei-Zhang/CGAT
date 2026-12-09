@@ -741,7 +741,7 @@ export function bindHpcProjectsPage(host, store) {
       return;
     }
 
-    if (event.target.closest("[data-hpc-close-add-modal]")) {
+    if (event.target.closest("[data-hpc-close-add-modal]") || event.target.matches("[data-hpc-modal-backdrop]")) {
       patchProjState(store, { addModalOpen: false });
       return;
     }
@@ -986,14 +986,20 @@ export function bindHpcProjectsPage(host, store) {
   root.addEventListener("input", (event) => {
     const target = event.target;
     if (target.matches("[data-hpc-proj-search]")) {
-      patchProjState(store, { searchQuery: target.value });
+      const ps = getProjState(store.getState());
+      const q = target.value;
+      ps.searchQuery = q;
+      const needle = q.trim().toLowerCase();
+      root.querySelectorAll("[data-hpc-proj-select]").forEach((el) => {
+        const text = (el.textContent || "").toLowerCase();
+        el.hidden = Boolean(needle && !text.includes(needle));
+      });
       return;
     }
     if (target.matches("[data-hpc-add-input]")) {
       const ps = getProjState(store.getState());
-      patchProjState(store, {
-        addDraft: { ...(ps.addDraft || {}), [target.dataset.hpcAddInput]: target.value },
-      });
+      if (!ps.addDraft) ps.addDraft = {};
+      ps.addDraft[target.dataset.hpcAddInput] = target.value;
     }
   });
 
@@ -1002,9 +1008,8 @@ export function bindHpcProjectsPage(host, store) {
     const project = getCurrentProject();
     if (target.matches("[data-hpc-add-input]")) {
       const ps = getProjState(store.getState());
-      patchProjState(store, {
-        addDraft: { ...(ps.addDraft || {}), [target.dataset.hpcAddInput]: target.value },
-      });
+      if (!ps.addDraft) ps.addDraft = {};
+      ps.addDraft[target.dataset.hpcAddInput] = target.value;
       return;
     }
     if (!project) return;
@@ -1049,7 +1054,11 @@ export function bindHpcProjectsPage(host, store) {
   addForm?.addEventListener("submit", async (event) => {
     event.preventDefault();
     const ps = getProjState(store.getState());
-    const d = ps.addDraft || {};
+    const d = { ...(ps.addDraft || {}) };
+    addForm.querySelectorAll("[data-hpc-add-input]").forEach((el) => {
+      const key = el.dataset.hpcAddInput;
+      if (key) d[key] = el.value;
+    });
     const origin = ps.addModalTab === "existing" ? "existing" : "new";
     try {
       const res = await createHpcProject({

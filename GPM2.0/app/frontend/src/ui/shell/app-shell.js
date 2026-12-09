@@ -85,7 +85,7 @@ export function renderAppShell(state) {
         <nav class="route-nav">
           <button class="route-button" data-route="importer">${projectNavLabel}</button>
           <button class="route-button" data-route="assembly">${labels.assembly}</button>
-          ${showJobs ? `<button class="route-button" data-route="jobs">${labels.jobs}<span class="nav-job-badge" data-hpc-job-badge ${activeJobs ? "" : "hidden"}>${activeJobs}</span>${hasSelfUpdate ? `<span class="nav-job-badge" title="${locale === "en" ? "Update available" : "有新版本"}">NEW</span>` : ""}</button>` : ""}
+          ${showJobs ? `<button class="route-button" data-route="jobs">${labels.jobs}<span class="nav-job-badge" data-hpc-job-badge ${activeJobs ? "" : "hidden"}>${activeJobs}</span><span class="nav-job-badge" data-hpc-self-update-badge ${hasSelfUpdate ? "" : "hidden"} title="${locale === "en" ? "Update available" : "有新版本"}">NEW</span></button>` : ""}
         </nav>
         ${renderAssemblyNavigation(state)}
         <div class="nav-session-controls">
