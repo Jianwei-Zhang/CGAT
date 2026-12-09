@@ -11,11 +11,12 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import tempfile
 from collections import defaultdict
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Mapping
 
 try:
     from runtime_verification import FAST_STAT_MIN_BYTES, strict_verify
@@ -25,6 +26,128 @@ except ModuleNotFoundError:
 from .common import *
 from .stage_schema import *
 from .source_store import open_sources
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _link_or_copy(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> str | os.PathLike[str]:
+    """Hardlink regular files when possible; fall back to copy2 on symlinks or OSError."""
+    try:
+        st = os.lstat(src)
+    except OSError:
+        return shutil.copy2(src, dst)
+    if stat.S_ISREG(st.st_mode):
+        try:
+            os.link(src, dst)
+            return dst
+        except OSError:
+            pass
+    return shutil.copy2(src, dst)
+
+
+def copytree_hardlink(src: Path | str, dst: Path | str) -> Path:
+    """Copy a directory tree using hardlinks for regular files, falling back to copy2."""
+    return Path(shutil.copytree(src, dst, copy_function=_link_or_copy))
+
+
+def read_cache_output_hashes(cache_dir: Path | str) -> dict[str, str]:
+    """Read validated 64-hex output_hashes from cache_dir/cache.json; return {} if unavailable."""
+    checkpoint_path = Path(cache_dir) / "cache.json"
+    if not checkpoint_path.is_file():
+        return {}
+    try:
+        payload = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError, TypeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    raw_hashes = payload.get("output_hashes")
+    if not isinstance(raw_hashes, dict):
+        return {}
+    return {
+        key: value
+        for key, value in raw_hashes.items()
+        if isinstance(key, str) and isinstance(value, str) and _SHA256_HEX_RE.fullmatch(value)
+    }
+
+
+def cached_or_sha256(path: Path | str, output_hashes: Mapping[str, str], name: str) -> str:
+    """Reuse a verified cache.json output hash unless CGAT_STRICT_VERIFY=1 or missing."""
+    file_path = Path(path)
+    if not strict_verify():
+        digest = output_hashes.get(name)
+        if isinstance(digest, str) and _SHA256_HEX_RE.fullmatch(digest) and file_path.is_file():
+            return digest
+    return sha256_file(file_path)
+
+
+def _parse_fai_record_names(fasta_path: Path, fai_path: Path) -> set[str] | None:
+    try:
+        ref_st = fasta_path.stat()
+        fai_st = fai_path.stat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(fai_st.st_mode) or fai_st.st_mtime_ns < ref_st.st_mtime_ns:
+        return None
+    names: set[str] = set()
+    try:
+        with fai_path.open("r", encoding="utf-8") as handle:
+            for raw in handle:
+                line = raw.rstrip("\r\n")
+                if not line:
+                    continue
+                fields = line.split("\t")
+                if len(fields) < 2:
+                    return None
+                name = fields[0]
+                if not name or any(ch.isspace() for ch in name) or name in names:
+                    return None
+                try:
+                    length = int(fields[1])
+                except ValueError:
+                    return None
+                if length <= 0:
+                    return None
+                names.add(name)
+    except (OSError, UnicodeError):
+        return None
+    return names or None
+
+
+def fasta_record_names(fasta_path: Path | str, fai_path: Path | str | None = None) -> set[str]:
+    """Return FASTA sequence names via fresh .fai in O(1), falling back to a streaming header scan."""
+    fasta_path = Path(fasta_path)
+    if not fasta_path.is_file():
+        fail(f"FASTA is missing: {fasta_path}")
+    candidates: list[Path] = []
+    if fai_path is not None:
+        candidates.append(Path(fai_path))
+    default_fai = fasta_path.with_name(fasta_path.name + ".fai")
+    if default_fai not in candidates:
+        candidates.append(default_fai)
+    for candidate in candidates:
+        names = _parse_fai_record_names(fasta_path, candidate)
+        if names is not None:
+            return names
+    seen: set[str] = set()
+    has_header = False
+    with fasta_path.open("rb") as handle:
+        for line_number, raw_line in enumerate(handle, start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith(b">"):
+                parts = line[1:].split()
+                name = parts[0].decode("utf-8") if parts else ""
+                if not name or name in seen:
+                    fail(f"empty or duplicate FASTA ID at {fasta_path}:{line_number}: {name!r}")
+                seen.add(name)
+                has_header = True
+            elif not has_header:
+                fail(f"sequence appears before FASTA header at {fasta_path}:{line_number}")
+    if not seen:
+        fail(f"FASTA has no records: {fasta_path}")
+    return seen
 
 def read_single(path: Path, header: list[str] | None = None) -> dict[str, str]:
     rows = read_tsv(path, header)
@@ -138,8 +261,10 @@ def load_assignment_policy(root, frozen, stage, sources):
             )
         if sha256_bytes(scoped) != expected:
             fail("original prepare assignment input cannot be verified")
-        ref = read_single(workspace_join(root, "metadata/reference.tsv"))["fasta_relpath"]
-        axes = {name for name, seq in read_fasta(workspace_join(root, ref))}
+        ref_row = read_single(workspace_join(root, "metadata/reference.tsv"))
+        ref_path = workspace_join(root, ref_row["fasta_relpath"])
+        fai_rel = ref_row.get("fai_relpath") or ""
+        axes = fasta_record_names(ref_path, workspace_join(root, fai_rel) if fai_rel else None)
     else:
         axes = binding["axes"]
     cls = policy_class(binding)
