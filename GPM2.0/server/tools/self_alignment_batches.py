@@ -42,6 +42,8 @@ from pathlib import Path
 
 
 INDEX_LIMIT_BASES = 8_000_000_000
+INDEX_MAX_THREADS = 8
+STREAM_CHUNK_BYTES = 1024 * 1024
 OUTPUTS = ("raw.paf", "result.paf", "stderr.log")
 
 
@@ -103,12 +105,22 @@ def valid_outputs(directory: Path, key: str, names: tuple[str, ...]) -> bool:
         return False
 
 
-def publish(directory: Path, key: str, names: tuple[str, ...]) -> None:
+def publish(
+    directory: Path,
+    key: str,
+    names: tuple[str, ...],
+    *,
+    digests: dict[str, str] | None = None,
+) -> None:
+    resolved_digests = digests or {}
     atomic_json(
         directory / "complete.json",
         {
             "key": key,
-            "outputs": {name: fast_digest(directory / name) for name in names},
+            "outputs": {
+                name: resolved_digests[name] if name in resolved_digests else fast_digest(directory / name)
+                for name in names
+            },
             "output_stamps": {name: file_stat_stamp(directory / name) for name in names},
         },
     )
@@ -160,6 +172,129 @@ def validate_raw(path: Path, queries: dict[str, int], targets: dict[str, int]) -
                 raise ValueError(f"PAF row is missing strand or CIGAR: {path}")
 
 
+def _manifest_query_lengths(entries: object) -> dict[str, int] | None:
+    if not isinstance(entries, list) or not entries:
+        return None
+    lengths: dict[str, int] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return None
+        name = entry.get("name")
+        length = entry.get("length")
+        if (
+            not isinstance(name, str)
+            or not name
+            or name in lengths
+            or type(length) is not int
+            or length < 1
+        ):
+            return None
+        lengths[name] = length
+    return lengths
+
+
+def load_self_name_map(path: Path) -> dict[bytes, bytes]:
+    mapping: dict[bytes, bytes] = {}
+    for raw in path.read_bytes().splitlines():
+        if not raw:
+            continue
+        if b"\t" not in raw:
+            raise ValueError(f"invalid self-alignment name map row: {path}")
+        alias, original = raw.split(b"\t", 1)
+        if alias in mapping:
+            raise ValueError(f"duplicate self-alignment alias: {alias!r}")
+        mapping[alias] = original
+    return mapping
+
+
+def validate_and_restore_raw(
+    raw_path: Path,
+    result_path: Path,
+    queries: dict[str, int],
+    targets: dict[str, int],
+    name_map_path: Path,
+) -> tuple[str, str]:
+    mapping = load_self_name_map(name_map_path)
+    query_info: dict[bytes, tuple[int, int, bytes | None]] = {}
+    for rank, (name, length) in enumerate(queries.items()):
+        encoded = name.encode("utf-8")
+        query_info[encoded] = (rank, length, mapping.get(encoded))
+    target_info: dict[bytes, tuple[int, bytes | None]] = {}
+    for name, length in targets.items():
+        encoded = name.encode("utf-8")
+        target_info[encoded] = (length, mapping.get(encoded))
+
+    raw_hasher = hashlib.sha256()
+    result_hasher = hashlib.sha256()
+    previous = -1
+    out_chunks: list[bytes] = []
+    out_buffered = 0
+
+    with raw_path.open("rb", buffering=STREAM_CHUNK_BYTES) as raw_handle, result_path.open(
+        "wb", buffering=STREAM_CHUNK_BYTES
+    ) as result_handle:
+        for line_number, raw_line in enumerate(raw_handle, start=1):
+            raw_hasher.update(raw_line)
+            fields = raw_line.rstrip(b"\r\n").split(b"\t")
+            field_count = len(fields)
+            if field_count < 12:
+                raise ValueError(f"unexpected or incomplete PAF row: {raw_path}")
+            qname = fields[0]
+            tname = fields[5]
+            q_entry = query_info.get(qname)
+            t_entry = target_info.get(tname)
+            if q_entry is None or t_entry is None:
+                raise ValueError(f"unexpected or incomplete PAF row: {raw_path}")
+            rank, expected_qlen, restored_q = q_entry
+            if rank < previous:
+                raise ValueError(f"query order changed in PAF: {raw_path}")
+            previous = rank
+            expected_tlen, restored_t = t_entry
+            query_length = int(fields[1])
+            target_length = int(fields[6])
+            if query_length != expected_qlen or target_length != expected_tlen:
+                raise ValueError(f"PAF sequence length changed: {raw_path}")
+            if not 0 <= int(fields[2]) <= int(fields[3]) <= query_length:
+                raise ValueError(f"invalid PAF query coordinates: {raw_path}")
+            if not 0 <= int(fields[7]) <= int(fields[8]) <= target_length:
+                raise ValueError(f"invalid PAF target coordinates: {raw_path}")
+            strand = fields[4]
+            has_cigar = field_count > 12 and (
+                fields[-1].startswith(b"cg:Z:")
+                or any(fields[i].startswith(b"cg:Z:") for i in range(12, field_count - 1))
+            )
+            if (strand != b"+" and strand != b"-") or not has_cigar:
+                raise ValueError(f"PAF row is missing strand or CIGAR: {raw_path}")
+            if restored_q is None:
+                raise ValueError(
+                    f"unknown self-alignment alias at PAF row {line_number}: {qname!r}"
+                )
+            if restored_t is None:
+                raise ValueError(
+                    f"unknown self-alignment alias at PAF row {line_number}: {tname!r}"
+                )
+            if restored_q == restored_t:
+                raise ValueError(
+                    f"same-contig self alignment survived at PAF row {line_number}"
+                )
+            fields[0] = restored_q
+            fields[5] = restored_t
+            out_line = b"\t".join(fields) + b"\n"
+            out_chunks.append(out_line)
+            out_buffered += len(out_line)
+            if out_buffered >= STREAM_CHUNK_BYTES:
+                block = b"".join(out_chunks)
+                result_handle.write(block)
+                result_hasher.update(block)
+                out_chunks.clear()
+                out_buffered = 0
+        if out_chunks:
+            block = b"".join(out_chunks)
+            result_handle.write(block)
+            result_hasher.update(block)
+    return raw_hasher.hexdigest(), result_hasher.hexdigest()
+
+
 def require_identity(manifest: dict, key: str, path: Path) -> None:
     expected = manifest["identities"][key]
     if not _matches_digest(path, expected):
@@ -189,7 +324,7 @@ def ensure_index(manifest: dict, tool: Path, target: Path, cache: Path, threads:
             subprocess.run(
                 [
                     str(tool), "-x", manifest["preset"], "-I", "8G", "-t",
-                    str(max(1, min(2, threads))), "-d", str(temporary), str(target),
+                    str(max(1, min(INDEX_MAX_THREADS, threads))), "-d", str(temporary), str(target),
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=stderr,
@@ -232,16 +367,22 @@ def merge_if_complete(manifest_path: Path, manifest: dict) -> bool:
                 return False
             sources.append(directory / "result.paf")
         temporary = output.with_name(output.name + ".tmp")
+        digest = hashlib.sha256()
         with temporary.open("wb") as destination:
             for source in sources:
                 with source.open("rb") as handle:
-                    shutil.copyfileobj(handle, destination)
+                    while True:
+                        block = handle.read(STREAM_CHUNK_BYTES)
+                        if not block:
+                            break
+                        destination.write(block)
+                        digest.update(block)
         os.replace(temporary, output)
         atomic_json(
             marker,
             {
                 "manifest_sha256": sha256(manifest_path),
-                "result_sha256": fast_digest(output),
+                "result_sha256": digest.hexdigest(),
                 "result_stamp": file_stat_stamp(output),
                 "batches": len(sources),
             },
@@ -280,9 +421,13 @@ def run_batch(manifest_path: Path, batch_index: int) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     if not _matches_digest(query, batch["query_sha256"]):
         raise ValueError(f"self-alignment query batch changed: {query}")
-    query_lengths = fasta_lengths(query)
-    if list(query_lengths) != [entry["name"] for entry in batch["entries"]]:
-        raise ValueError(f"self-alignment query batch order changed: {query}")
+    manifest_lengths = None if strict_verify() else _manifest_query_lengths(batch.get("entries"))
+    if manifest_lengths is not None:
+        query_lengths = manifest_lengths
+    else:
+        query_lengths = fasta_lengths(query)
+        if list(query_lengths) != [entry["name"] for entry in batch["entries"]]:
+            raise ValueError(f"self-alignment query batch order changed: {query}")
     with exclusive_lock(directory / "batch.lock"):
         if valid_outputs(directory, batch["key"], OUTPUTS):
             print(f"SELF_BATCH_CACHE_HIT {batch_index + 1}/{len(manifest['batches'])}", flush=True)
@@ -310,17 +455,17 @@ def run_batch(manifest_path: Path, batch_index: int) -> None:
             if hint:
                 print(f"{hint} Evidence: {attempt}", file=sys.stderr)
             raise
-        validate_raw(attempt / "raw.paf", query_lengths, target_lengths)
-        with (attempt / "raw.paf").open("rb") as raw, (attempt / "result.paf").open("wb") as result:
-            subprocess.run(
-                [sys.executable, str(restore), str(name_map)],
-                stdin=raw,
-                stdout=result,
-                check=True,
-            )
+        raw_sha, result_sha = validate_and_restore_raw(
+            attempt / "raw.paf", attempt / "result.paf", query_lengths, target_lengths, name_map
+        )
         for name in OUTPUTS:
             os.replace(attempt / name, directory / name)
-        publish(directory, batch["key"], OUTPUTS)
+        publish(
+            directory,
+            batch["key"],
+            OUTPUTS,
+            digests={"raw.paf": raw_sha, "result.paf": result_sha},
+        )
         print(
             f"SELF_BATCH_COMMITTED {batch_index + 1}/{len(manifest['batches'])} "
             f"threads={min(threads, len(query_lengths))}",
