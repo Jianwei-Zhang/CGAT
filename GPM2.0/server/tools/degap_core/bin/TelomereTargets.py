@@ -597,7 +597,7 @@ def paf_to_coords(source, dest, *, offset=0, window_len=None, full_ref_len=None)
 class Minimap2TelomereAligner:
     """Receipt-verified minimap2 alignment adapter for telomere target searches."""
 
-    def __init__(self, directory, edge, *, preset="map-ont", read_type=None, threads=1,
+    def __init__(self, directory, edge, *, preset=None, read_type=None, threads=1,
                  secondary_num=5, max_occ=100, tools=None):
         if type(edge) is not int or edge < 0:
             raise ValueError("edge must be a nonnegative integer")

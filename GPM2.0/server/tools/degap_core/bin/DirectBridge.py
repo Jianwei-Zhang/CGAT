@@ -2343,7 +2343,9 @@ def _extract_fasta_records_via_fai(path, wanted_ids, check_duplicate_ids):
         dup_bytes = {w.encode("utf-8") for w in check_duplicate_ids}
         matches = []
         seen_wanted = set()
-        last_parts = None
+        row_count = 0
+        max_expected_end = 0
+        max_nl_pad = 0
         with fai.open("rb") as f_fai:
             for raw_line in f_fai:
                 line = raw_line.strip()
@@ -2352,7 +2354,27 @@ def _extract_fasta_records_via_fai(path, wanted_ids, check_duplicate_ids):
                 parts = line.split(b"\t")
                 if len(parts) < 5 or not parts[0]:
                     return None
-                last_parts = parts
+                seq_len = int(parts[1])
+                seq_off = int(parts[2])
+                line_bases = int(parts[3])
+                line_bytes = int(parts[4])
+                if (
+                    seq_len < 0
+                    or seq_off <= 0
+                    or line_bases <= 0
+                    or line_bytes < line_bases
+                    or seq_off > src_st.st_size
+                ):
+                    return None
+                full_lines, rem = divmod(seq_len, line_bases)
+                nl_pad = line_bytes - line_bases
+                row_end = seq_off + full_lines * line_bytes + (rem + nl_pad if rem else 0)
+                if row_end > src_st.st_size + nl_pad + 4:
+                    return None
+                if row_end >= max_expected_end:
+                    max_expected_end = row_end
+                    max_nl_pad = nl_pad
+                row_count += 1
                 raw_name = parts[0]
                 if raw_name in wanted_bytes:
                     name_str = raw_name.decode("utf-8")
@@ -2360,27 +2382,13 @@ def _extract_fasta_records_via_fai(path, wanted_ids, check_duplicate_ids):
                         if raw_name in dup_bytes:
                             raise ValueError("Duplicate bridge molecule ID: " + name_str)
                         continue
-                    seq_len = int(parts[1])
-                    seq_off = int(parts[2])
-                    line_bases = int(parts[3])
-                    line_bytes = int(parts[4])
-                    if seq_len < 0 or seq_off <= 0 or line_bases <= 0 or line_bytes < line_bases:
-                        return None
                     seen_wanted.add(raw_name)
                     matches.append((name_str, seq_len, seq_off, line_bases, line_bytes))
-        if last_parts is None or len(seen_wanted) != len(wanted_bytes):
+        if row_count == 0 or len(seen_wanted) != len(wanted_bytes):
             return None
-        # Verify the .fai reaches the end of the FASTA so a truncated .fai cannot hide trailing duplicates.
-        last_len = int(last_parts[1])
-        last_off = int(last_parts[2])
-        last_lb = int(last_parts[3])
-        last_lby = int(last_parts[4])
-        if last_len < 0 or last_off <= 0 or last_lb <= 0 or last_lby < last_lb or last_off > src_st.st_size:
-            return None
-        full_lines, rem = divmod(last_len, last_lb)
-        nl_pad = last_lby - last_lb
-        end_off = last_off + full_lines * last_lby + (rem + nl_pad if rem else 0)
-        if abs(src_st.st_size - end_off) > nl_pad + 4:
+        # Verify the .fai reaches the end of the FASTA (and no unsorted row exceeds EOF)
+        # so a truncated or malformed .fai cannot hide trailing duplicates.
+        if abs(src_st.st_size - max_expected_end) > max_nl_pad + 4:
             return None
 
         results = {}
@@ -2911,6 +2919,30 @@ def _filter_repeat_tail_rows(found, alternatives):
         ]
 
 
+def _has_same_side_overlap(read_hits, idx, ratio_num):
+    """Return True if another same-side hit overlaps read_hits[idx] by >=50% with nmatch2 >= ratio_num/100 * nmatch."""
+    qs1, qe1, nm1, _mq1, gap1, side1, _strand1, _ng1, _ov1, _sp1, _ql1, ts1, te1 = read_hits[idx]
+    qspan1 = qe1 - qs1
+    if qspan1 <= 0:
+        return False
+    thresh = nm1 * ratio_num
+    for j, h2 in enumerate(read_hits):
+        if j == idx or h2[5] != side1:
+            continue
+        # Compete against same-side hits on other gaps or distinct repeat loci within the same wing,
+        # without letting exact duplicate FASTA records (identical target placement) self-suppress.
+        if h2[4] == gap1 and h2[11] == ts1 and h2[12] == te1:
+            continue
+        qs2, qe2, nm2 = h2[0], h2[1], h2[2]
+        qspan2 = qe2 - qs2
+        if qspan2 <= 0:
+            continue
+        ov = min(qe1, qe2) - max(qs1, qs2)
+        if ov > 0 and ov * 2 >= min(qspan1, qspan2) and nm2 * 100 >= thresh:
+            return True
+    return False
+
+
 def _accepts_kwarg(fn, name):
     try:
         sig = inspect.signature(fn)
@@ -2997,10 +3029,11 @@ def scan(
             return qualified_single_part[key]
 
         # Pass 1: single combined wings_LR.fa pass so each multi-100 GB read pool is scanned ONCE.
-        # Retain up to 5 secondary chains (-p 0.2) so reads spanning paralogous or negative-gap
-        # overlapping L/R wings of the SAME gap emit both w{i}L and w{i}R hits; Pass 2 then
-        # evaluates wings_L.fa and wings_R.fa independently for exact original L/R MAPQ semantics.
-        p1_extra = ("--secondary=yes", "-N", "5", "-p", "0.2")
+        # Retain up to 10 secondary chains (-p 0.2) so reads spanning adjacent <=101 kb interior
+        # contigs (shared w{i}R/w{i+1}L), paralogous wings, or negative-gap overlapping L/R wings
+        # emit all qualifying hits; query-interval-local same-side competition then filters candidates
+        # before Pass 2 evaluates wings_L.fa and wings_R.fa independently for exact L/R MAPQ semantics.
+        p1_extra = ("--secondary=yes", "-N", "10", "-p", "0.2")
         pass1_chunks = None
         if parallel and base_single_part_ok and thread_budget >= QUERY_CHUNK_MIN_THREADS:
             pool_bytes = _stat_file_bytes(pool)
@@ -3064,13 +3097,13 @@ def scan(
 
         p1_chunk_res = pass1_chunks["scratch_token"] if pass1_chunks is not None else None
         p1_wave_res = None
-        side_seen = defaultdict(lambda: defaultdict(dict))
-        best_span_by_side = defaultdict(lambda: {"L": {}, "R": {}})
+        p1_hits_by_read = defaultdict(list)
         one_side_cap = max(0, int(MAX_ONE_SIDE_STRONG_PER_WING))
         one_side_by_wing = defaultdict(dict)
         collect_polish = _polish_candidates is not None and platform != "external"
         polish_cap = max(0, int(MAX_POLISH_CANDIDATES_PER_GAP))
-        polish_hints_by_gap = defaultdict(dict) if collect_polish else None
+        polish_side_cap = max(1, polish_cap // 2) if polish_cap > 0 else 0
+        polish_hints_by_wing = defaultdict(dict) if collect_polish else None
         try:
             p1_wave_res = _run_minimap2_wave(
                 p1_jobs,
@@ -3099,40 +3132,36 @@ def scan(
                     strand = f[4]
                     tname = f[5]
                     tlen, ts, te = int(f[6]), int(f[7]), int(f[8])
+                    nmatch = int(f[9])
                     mq = int(f[11])
                     span = min(qe - qs, te - ts)
                     gap, side, _ = names[tname]
                     if demux_paf is not None:
                         demux_paf[side].append(line.encode("utf-8"))
-                    if 0 <= mq < 255 and span >= 1800:
-                        prev = side_seen[qname][(gap, strand)].get(side)
-                        if prev is None or (mq, span) > prev:
-                            side_seen[qname][(gap, strand)][side] = (mq, span)
-                        prev_sp = best_span_by_side[qname][side].get(gap, 0)
-                        if span > prev_sp:
-                            best_span_by_side[qname][side][gap] = span
-                    if (
-                        platform != "external"
-                        and one_side_cap > 0
-                        and 45 <= mq < 255
-                        and span >= 4500
-                        and qlen >= 12000
-                    ):
+                    if 0 <= mq < 255 and span >= 500:
                         near_gap = (tlen - te <= edge) if side == "L" else (ts <= edge)
                         overhang = (
                             (qlen - qe if strand == "+" else qs)
                             if side == "L"
                             else (qs if strand == "+" else qlen - qe)
                         )
-                        if near_gap and overhang >= 4500:
-                            _record_top_k(
-                                one_side_by_wing[(gap, side)],
-                                qname,
-                                (mq, overhang, span, qlen),
-                                one_side_cap,
+                        if span >= 1800:
+                            p1_hits_by_read[qname].append(
+                                (qs, qe, nmatch, mq, gap, side, strand, near_gap, overhang, span, qlen, ts, te)
                             )
-                    if collect_polish and polish_cap > 0 and 20 <= mq < 255 and span >= 500:
-                        _record_top_k(polish_hints_by_gap[gap], qname, (span, mq), polish_cap)
+                        if (
+                            collect_polish
+                            and polish_side_cap > 0
+                            and mq >= 20
+                            and near_gap
+                            and overhang >= 500
+                        ):
+                            _record_top_k(
+                                polish_hints_by_wing[(gap, side)],
+                                qname,
+                                (overhang, mq, span),
+                                polish_side_cap,
+                            )
             if demux_paf is not None:
                 paf_out["screen_L.paf"] = b"".join(demux_paf["L"])
                 paf_out["screen_R.paf"] = b"".join(demux_paf["R"])
@@ -3152,32 +3181,38 @@ def scan(
             _SCRATCH_BUDGET.release(p1_chunk_res)
 
         dual_side_hits = set()
-        for q, gap_sides in side_seen.items():
-            q_best = best_span_by_side[q]
-            l_spans = q_best["L"]
-            r_spans = q_best["R"]
-            for (gap, _strand), sides in gap_sides.items():
-                if len(sides) != 2:
-                    continue
-                mq_l, sp_l = sides["L"]
-                mq_r, sp_r = sides["R"]
-                if min(mq_l, mq_r) >= 10 and max(mq_l, mq_r) >= 20:
-                    dual_side_hits.add(q)
+        for qname, read_hits in p1_hits_by_read.items():
+            gap_strand_flags = defaultdict(lambda: {"L": [False, False], "R": [False, False]})
+            for idx, h in enumerate(read_hits):
+                _qs, _qe, _nm, mq, gap, side, strand, near_gap, overhang, span, qlen, _ts, _te = h
+                unamb_85 = mq >= 20 or not _has_same_side_overlap(read_hits, idx, 85)
+                if mq >= 10 or unamb_85:
+                    flags = gap_strand_flags[(gap, strand)][side]
+                    flags[0] = True
+                    if mq >= 20 or unamb_85:
+                        flags[1] = True
+                if (
+                    platform != "external"
+                    and one_side_cap > 0
+                    and span >= 4500
+                    and qlen >= 12000
+                    and near_gap
+                    and overhang >= 4500
+                ):
+                    if mq >= 45 or (unamb_85 and not _has_same_side_overlap(read_hits, idx, 70)):
+                        _record_top_k(
+                            one_side_by_wing[(gap, side)],
+                            qname,
+                            (mq, overhang, span, qlen),
+                            one_side_cap,
+                        )
+            for sides in gap_strand_flags.values():
+                l_qual, l_strong = sides["L"]
+                r_qual, r_strong = sides["R"]
+                if l_qual and r_qual and (l_strong or r_strong):
+                    dual_side_hits.add(qname)
                     break
-                # Paralogous/overlapping L & R wings of the same gap can lower Pass-1 MAPQ
-                # under combined wings_LR.fa; accept when `gap` is uniquely dominant on both
-                # sides so Pass-2 evaluates independent wings_L.fa / wings_R.fa MAPQ.
-                l_dom = sp_l == max(l_spans.values()) and not any(
-                    g2 != gap and sp2 >= int(sp_l * 0.85) for g2, sp2 in l_spans.items()
-                )
-                r_dom = sp_r == max(r_spans.values()) and not any(
-                    g2 != gap and sp2 >= int(sp_r * 0.85) for g2, sp2 in r_spans.items()
-                )
-                if l_dom and r_dom:
-                    dual_side_hits.add(q)
-                    break
-        side_seen.clear()
-        best_span_by_side.clear()
+        p1_hits_by_read.clear()
 
         one_side_strong = set()
         for bucket in one_side_by_wing.values():
@@ -3187,11 +3222,11 @@ def scan(
 
         dual_ids = dual_side_hits | one_side_strong
         polish_hint_ids = set()
-        if polish_hints_by_gap is not None:
-            for bucket in polish_hints_by_gap.values():
-                _prune_top_k_dict(bucket, polish_cap)
+        if polish_hints_by_wing is not None:
+            for bucket in polish_hints_by_wing.values():
+                _prune_top_k_dict(bucket, polish_side_cap)
                 polish_hint_ids.update(bucket)
-            polish_hints_by_gap.clear()
+            polish_hints_by_wing.clear()
 
         extract_ids = dual_ids | polish_hint_ids
         if not extract_ids:
@@ -3909,7 +3944,7 @@ def scan_libraries(
     can_defer = _accepts_kwarg(scan, "_defer_repeat_tail_filter")
     can_cancel = _accepts_kwarg(scan, "_cancel")
     can_polish = _polish_candidates is not None and _accepts_kwarg(scan, "_polish_candidates")
-    if len(pools) == 1 or not parallel or total_threads <= 1 or (defer_filter and not can_defer):
+    if len(pools) <= 1 or not parallel or total_threads < len(pools) or (defer_filter and not can_defer):
         for platform, pool in pools:
             kwargs = {"baseline": baseline, "alternatives": alternatives}
             if not parallel:
@@ -4363,7 +4398,111 @@ def _is_verified_read_subtracted_pool(path):
         return False
 
 
-def _select_polish_hits_from_paf(paf, names, exclude_ids_by_gap, allowed_gaps, already_ids_by_gap, existing_counts):
+def _draft_coverage_status(
+    draft_len,
+    intervals,
+    *,
+    min_depth=3,
+    min_covered_frac=0.90,
+    max_uncovered_span=1000,
+):
+    """Return (coverage_complete, low_depth_intervals) over [0, draft_len] via sweep-line."""
+    if draft_len <= 0:
+        return True, []
+    events = []
+    for ts, te in intervals:
+        lo = max(0, min(draft_len, int(ts)))
+        hi = max(0, min(draft_len, int(te)))
+        if hi > lo:
+            events.append((lo, 1))
+            events.append((hi, -1))
+    if not events:
+        return False, [(0, draft_len)]
+    events.sort()
+    depth = 0
+    prev = 0
+    bases_ge_min = 0
+    max_zero_span = 0
+    cur_zero_len = 0
+    low_intervals = []
+
+    def _consume(start, end, d):
+        nonlocal bases_ge_min, max_zero_span, cur_zero_len
+        seg = end - start
+        if seg <= 0:
+            return
+        if d >= min_depth:
+            bases_ge_min += seg
+        else:
+            if low_intervals and low_intervals[-1][1] == start:
+                low_intervals[-1] = (low_intervals[-1][0], end)
+            else:
+                low_intervals.append((start, end))
+        if d == 0:
+            cur_zero_len += seg
+            if cur_zero_len > max_zero_span:
+                max_zero_span = cur_zero_len
+        else:
+            cur_zero_len = 0
+
+    i = 0
+    n = len(events)
+    while i < n:
+        pos = events[i][0]
+        if pos > prev:
+            _consume(prev, pos, depth)
+        while i < n and events[i][0] == pos:
+            depth += events[i][1]
+            i += 1
+        prev = pos
+    if prev < draft_len:
+        _consume(prev, draft_len, depth)
+
+    complete = (
+        max_zero_span <= max_uncovered_span
+        and bases_ge_min * 100 >= draft_len * int(round(min_covered_frac * 100))
+    )
+    return complete, low_intervals
+
+
+def _intervals_overlap_bp(read_ivls, target_ivls):
+    """Return total overlapping bp between read_ivls and sorted disjoint target_ivls."""
+    if not read_ivls or not target_ivls:
+        return 0
+    merged = []
+    for s, e in sorted(read_ivls):
+        if e <= s:
+            continue
+        if merged and s <= merged[-1][1]:
+            if e > merged[-1][1]:
+                merged[-1] = (merged[-1][0], e)
+        else:
+            merged.append((s, e))
+    total = 0
+    i = j = 0
+    while i < len(merged) and j < len(target_ivls):
+        rs, re_ = merged[i]
+        ts, te = target_ivls[j]
+        ov = min(re_, te) - max(rs, ts)
+        if ov > 0:
+            total += ov
+        if re_ <= te:
+            i += 1
+        else:
+            j += 1
+    return total
+
+
+def _select_polish_hits_from_paf(
+    paf,
+    names,
+    exclude_ids_by_gap,
+    allowed_gaps,
+    already_ids_by_gap,
+    existing_counts,
+    *,
+    low_cov_by_gap=None,
+):
     """Parse one polish-recruitment PAF and choose up to remaining slots (<=60) per allowed gap."""
     by_read = defaultdict(list)
     with paf.open() as stream:
@@ -4372,28 +4511,51 @@ def _select_polish_hits_from_paf(paf, names, exclude_ids_by_gap, allowed_gaps, a
             mq = int(f[11])
             if 20 <= mq < 255:
                 g, _blen = names[f[5]]
-                by_read[f[0]].append((g, int(f[10]), mq))
+                ts, te = int(f[7]), int(f[8])
+                by_read[f[0]].append((g, int(f[10]), mq, ts, te))
     wanted_by_gap = defaultdict(list)
+    read_intervals = {}
     for rid, hits in by_read.items():
-        gaps_hit = {g for g, _, _ in hits}
+        gaps_hit = {h[0] for h in hits}
         if len(gaps_hit) == 1:
-            g, span, mq = max(hits, key=lambda x: (x[1], x[2]))
+            g, span, mq, _ts, _te = max(hits, key=lambda x: (x[1], x[2]))
             if g not in allowed_gaps:
                 continue
             if rid in exclude_ids_by_gap.get(g, set()) or rid in already_ids_by_gap.get(g, set()):
                 continue
-            wanted_by_gap[g].append((span, mq, rid))
+            ivls = [(h[3], h[4]) for h in hits if h[4] > h[3]]
+            read_intervals[(g, rid)] = ivls
+            low_ivls = (low_cov_by_gap or {}).get(g)
+            uncov_bp = _intervals_overlap_bp(ivls, low_ivls) if low_ivls else 0
+            wanted_by_gap[g].append((1 if uncov_bp > 0 else 0, uncov_bp, span, mq, rid))
     wanted_ids = set()
     chosen_per_gap = {}
+    chosen_intervals_by_gap = {}
     for g, items in wanted_by_gap.items():
-        slots = max(0, 60 - existing_counts.get(g, 0))
-        if slots <= 0:
+        cur_n = existing_counts.get(g, 0)
+        free_slots = max(0, 60 - cur_n)
+        low_ivls = (low_cov_by_gap or {}).get(g)
+        if low_ivls and free_slots < 30:
+            replace_cap = min(30 - free_slots, max(0, cur_n - 30))
+        else:
+            replace_cap = 0
+        if free_slots <= 0 and replace_cap <= 0:
             continue
-        top = [rid for _, _, rid in sorted(items, reverse=True)[:slots]]
+        top = []
+        used_replace = 0
+        for has_uncov, _uncov_bp, _span, _mq, rid in sorted(items, reverse=True):
+            if len(top) < free_slots:
+                top.append(rid)
+            elif has_uncov and used_replace < replace_cap:
+                top.append(rid)
+                used_replace += 1
+            else:
+                break
         if top:
             chosen_per_gap[g] = set(top)
+            chosen_intervals_by_gap[g] = {rid: read_intervals[(g, rid)] for rid in top}
             wanted_ids.update(top)
-    return wanted_ids, chosen_per_gap
+    return wanted_ids, chosen_per_gap, chosen_intervals_by_gap
 
 
 def _recruit_polishing_pointers(
@@ -4412,13 +4574,15 @@ def _recruit_polishing_pointers(
     Fast two-stage recruitment:
     1) Candidate-first: map the already-extracted compact Pass-1 candidate records against
        drafts.fa (<5 s, zero full-pool scan, reusing known byte offsets directly).
-    2) Residual fallback: only for gaps still below MIN_POLISH_RECRUIT_READS (30), map the
+    2) Residual fallback: for gaps still below MIN_POLISH_RECRUIT_READS (30) OR with incomplete
+       draft coverage (<90% bases at depth >=3 or any uncovered span >1000 bp), map the
        active residual pool (`working_pools` when provided, else `pools`) and extract only
        the chosen offsets via O(1) .fai seek / fast binary scanner. Never re-scans an
        unsubtracted 200+ GB parent FASTA when `working_pools` is a verified read-subtracted
        residual pool.
     """
     result = defaultdict(list)
+    result_intervals = defaultdict(list)  # gap -> list[list[(ts, te)]] aligned with result[g]
     active = {g: seq for g, seq in drafts.items() if seq and _top_kmer_fraction(seq) < REPEAT_TOP_KMER_FRAC}
     if not active or not pools:
         return result
@@ -4469,7 +4633,7 @@ def _recruit_polishing_pointers(
                         for g, rset in recruited_ids.items()
                     }
                     existing_counts = {g: len(rows) for g, rows in result.items()}
-                    wanted_ids, chosen_per_gap = _select_polish_hits_from_paf(
+                    wanted_ids, chosen_per_gap, chosen_ivls = _select_polish_hits_from_paf(
                         paf,
                         names,
                         exclude_ids_by_gap,
@@ -4480,6 +4644,7 @@ def _recruit_polishing_pointers(
                     if not wanted_ids:
                         continue
                     for g, rset in chosen_per_gap.items():
+                        g_ivls = chosen_ivls.get(g, {})
                         for rid in sorted(rset):
                             if rid in records and len(result[g]) < 60:
                                 seq, off = records[rid]
@@ -4492,11 +4657,28 @@ def _recruit_polishing_pointers(
                                 if from_working:
                                     entry["pool"] = "working"
                                 result[g].append(entry)
+                                result_intervals[g].append(g_ivls.get(rid, []))
                                 recruited_ids[g].add((platform, rid))
 
-        # Stage 2: Fallback ONLY for gaps still below MIN_POLISH_RECRUIT_READS.
+        # Stage 2: Fallback for gaps below MIN_POLISH_RECRUIT_READS OR with incomplete draft coverage.
         min_needed = max(0, int(MIN_POLISH_RECRUIT_READS))
-        needy_gaps = {g for g in active if len(result[g]) < min_needed}
+        cov_min_depth = min(3, max(1, min_needed)) if min_needed > 0 else 0
+        needy_gaps = set()
+        low_cov_by_gap = {}
+        for g, seq in active.items():
+            flat_ivls = [iv for ivs in result_intervals[g] for iv in ivs]
+            if len(result[g]) < min_needed:
+                needy_gaps.add(g)
+                if cov_min_depth > 0:
+                    _ok, low_ivls = _draft_coverage_status(len(seq), flat_ivls, min_depth=cov_min_depth)
+                    if low_ivls:
+                        low_cov_by_gap[g] = low_ivls
+            elif cov_min_depth > 0:
+                cov_ok, low_ivls = _draft_coverage_status(len(seq), flat_ivls, min_depth=cov_min_depth)
+                if not cov_ok:
+                    needy_gaps.add(g)
+                    if low_ivls:
+                        low_cov_by_gap[g] = low_ivls
         if not needy_gaps:
             return result
 
@@ -4529,20 +4711,23 @@ def _recruit_polishing_pointers(
                     for g, rset in recruited_ids.items()
                 }
                 existing_counts = {g: len(rows) for g, rows in result.items()}
-                wanted_ids, chosen_per_gap = _select_polish_hits_from_paf(
+                wanted_ids, chosen_per_gap, chosen_ivls = _select_polish_hits_from_paf(
                     paf,
                     names,
                     exclude_ids_by_gap,
                     target_gaps,
                     already_plat,
                     existing_counts,
+                    low_cov_by_gap=low_cov_by_gap,
                 )
                 if not wanted_ids:
                     continue
                 extracted = _extract_fasta_records(pool, wanted_ids, check_duplicate_ids=frozenset())
                 for g, rset in chosen_per_gap.items():
+                    g_ivls = chosen_ivls.get(g, {})
+                    new_items = []
                     for rid in sorted(rset):
-                        if rid in extracted and len(result[g]) < 60:
+                        if rid in extracted:
                             seq, off = extracted[rid]
                             entry = dict(
                                 platform=platform,
@@ -4552,8 +4737,44 @@ def _recruit_polishing_pointers(
                             )
                             if tag_working:
                                 entry["pool"] = "working"
+                            new_items.append((rid, entry, g_ivls.get(rid, [])))
+                    if not new_items:
+                        continue
+                    overflow = len(result[g]) + len(new_items) - 60
+                    if overflow > 0:
+                        n_cur = len(result[g])
+                        keep = max(0, 60 - len(new_items))
+                        if keep == 0:
+                            result[g].clear()
+                            result_intervals[g].clear()
+                        elif keep < n_cur:
+                            iv_list = result_intervals[g]
+                            order = sorted(
+                                range(n_cur),
+                                key=lambda i: (
+                                    sum(s + e for s, e in iv_list[i]) / (2 * len(iv_list[i]))
+                                    if iv_list[i]
+                                    else 0.0
+                                ),
+                            )
+                            keep_set = {order[int(k * n_cur / keep)] for k in range(keep)}
+                            result[g] = [result[g][i] for i in range(n_cur) if i in keep_set]
+                            result_intervals[g] = [iv_list[i] for i in range(n_cur) if i in keep_set]
+                        recruited_ids[g] = {(e["platform"], e["id"]) for e in result[g]}
+                    for rid, entry, ivs in new_items:
+                        if len(result[g]) < 60:
                             result[g].append(entry)
+                            result_intervals[g].append(ivs)
                             recruited_ids[g].add((platform, rid))
+                    if g in low_cov_by_gap and cov_min_depth > 0:
+                        flat_ivls = [iv for ivs in result_intervals[g] for iv in ivs]
+                        cov_ok, low_ivls = _draft_coverage_status(
+                            len(active[g]), flat_ivls, min_depth=cov_min_depth
+                        )
+                        if cov_ok or not low_ivls:
+                            low_cov_by_gap.pop(g, None)
+                        else:
+                            low_cov_by_gap[g] = low_ivls
 
         _scan_pool_wave(stage2_pools, needy_gaps, stage2_from_working, "polish_recruit")
 
