@@ -1,17 +1,22 @@
 import hashlib
 import json
+from pathlib import Path
 from unittest.mock import patch
 
 from telomere_fixture import Case, RULES, BODY
-from telomere_batch import run, _can_reuse_published_batch
+from telomere_alignment_cache import CacheQuotaError
+from telomere_baseline import scan
+from telomere_batch import run, _can_reuse_published_batch, execute_consumer, native_worker
 from telomere_config import HOME, save
 from telomere_report import overlay
 from post_lgz_telomere_refinement import validate_completion
 from refinement_commit import inventory
 from refinement_tools import fingerprint
 from run_orchestration import sha256_file
+from workspace_layout import initialize_workspace
 from workspace_migration import durable_json
-from job_final_catalog import _encode, OWNERS
+from run_all_runner import WorkspaceLock
+from job_final_catalog import _encode, _owned_entry, OWNERS
 
 
 class Batch(Case):
@@ -215,3 +220,306 @@ class Batch(Case):
         pointer_v1 = {"batch": batch_id, "sha256": sha256_file(proof_path)}
         durable_json(self.layout.path(f"{HOME}/current.json"), pointer_v1)
         self.assertFalse(validate_completion(self.layout.root, "run1")[0])
+
+    def _setup_batch_fixture(self, selected="all", *, run_id="run1", skip=None, layout=None):
+        layout = layout or self.layout
+        parent_dir = layout.path("05_final/00_lgz")
+        parent_dir.mkdir(parents=True, exist_ok=True)
+        genome = parent_dir / "assembly.fa"
+        genome.write_bytes(b">chr1\n" + BODY + b"\n")
+        for name in ("provenance.json", "final_path.json", "sources.tsv"):
+            (parent_dir / name).write_text("{}", encoding="utf-8")
+        sha = sha256_file(genome)
+        cat_name = layout.result_prefix + ".lgz.fa"
+        _owned_entry(layout, cat_name, sha, source=genome)
+        cat_bytes = _encode([["lgz", "g", "published", "baseline", "0", cat_name, sha, "tx"]])
+        _owned_entry(layout, "results.tsv", hashlib.sha256(cat_bytes).hexdigest(), contents=cat_bytes)
+        overview = layout.path("06_report/report.html")
+        overview.parent.mkdir(parents=True, exist_ok=True)
+        overview.write_text("<main>fixture\n</main>", encoding="utf-8")
+        durable_json(
+            layout.path(".runtime/refinement/completions/g.json"),
+            {"overview_files": {"06_report/report.html": sha256_file(overview)}},
+        )
+        reads = self.dir / f"reads_{run_id}.fa"
+        reads.write_text(">r1\nACGT\n", encoding="utf-8")
+        req = save(layout.root, {"--telomere-tools": [[selected]]}, run_id, {"hifi": [str(reads)], "ont": []})
+        lineage = {
+            "parent_id": "lgz",
+            "parent_tx": "1" * 64,
+            "parent_metrics": {},
+            "considered": {},
+            "assembly_sha256": sha,
+            "path_sha256": sha256_file(parent_dir / "final_path.json"),
+            "provenance_sha256": sha256_file(parent_dir / "provenance.json"),
+            "lgz_sha256": sha,
+        }
+        base_seal = {str(genome): sha}
+
+        def fake_census(_layout, _q3, parent):
+            before = scan(parent, RULES)
+            return RULES, {
+                "motif": "TTAGGG",
+                "targets": [] if skip else ["chr1.R"],
+                "q3": before,
+                "before": before,
+                "discordant": [],
+                "q3_status": {k: "unresolved" for k in before},
+                "skip": skip,
+                "counts": {"TTAGGG": 1},
+            }
+
+        return parent_dir, lineage, base_seal, req, fake_census
+
+    def test_prewarm_and_two_phase_gives_degap_full_threads_and_passes_cache_threads(self):
+        parent_dir, lineage, base_seal, req, fake_census = self._setup_batch_fixture("all")
+        phases = []
+
+        def fake_supervise(temp, tool_list, threads, width, prepare, finish, verify, **kwargs):
+            phase_tasks = {}
+            slots = threads // width
+            for tool in tool_list:
+                attempt = hashlib.md5(f"{tool}-phase".encode()).hexdigest()
+                task, cached = prepare(tool, attempt)
+                if task is None:
+                    finish(tool, cached, None, reused=True)
+                    phase_tasks[tool] = {"reused": True}
+                else:
+                    eff_threads = max(1, slots - task.get("helpers", 0))
+                    job = Path(task["job"])
+                    (job / "native-started").touch()
+                    phase_tasks[tool] = {
+                        "task": dict(task),
+                        "effective_threads": eff_threads,
+                        "width": width,
+                    }
+                    result = [str(parent_dir / "assembly.fa"), "completed", {}, {"threads": eff_threads}]
+                    finish(tool, result, None, reused=False)
+            phases.append({"tools": list(tool_list), "width": width, "tasks": phase_tasks})
+
+        with (
+            patch("telomere_batch.resolve", return_value=(parent_dir, lineage, dict(base_seal))),
+            patch("telomere_batch.census", side_effect=fake_census),
+            patch(
+                "telomere_batch.prewarm_alignment_cache",
+                return_value={"warmed": True, "threads": 6, "platforms": {"hifi": {"key": "k", "reused": False}}},
+            ) as mock_prewarm,
+            patch("telomere_batch.supervise", side_effect=fake_supervise),
+        ):
+            code = run(self.layout, self.lock, req, 8, max_parallel_tools=3)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(mock_prewarm.call_count, 1)
+        self.assertEqual(mock_prewarm.call_args.args[4], 8)
+        self.assertEqual(len(phases), 2)
+        # Phase 1: cached teloclip + telocomp with shared alignment_cache_threads=6
+        self.assertEqual(phases[0]["tools"], ["teloclip", "telocomp"])
+        self.assertEqual(phases[0]["width"], 2)
+        for consumer in ("teloclip", "telocomp"):
+            self.assertTrue(phases[0]["tasks"][consumer]["task"]["share_alignments"])
+            self.assertEqual(phases[0]["tasks"][consumer]["task"]["alignment_cache_threads"], 6)
+        # Phase 2: degap runs alone with width=1 and FULL 8 threads (not 8 // 3 = 2)!
+        self.assertEqual(phases[1]["tools"], ["degap"])
+        self.assertEqual(phases[1]["width"], 1)
+        self.assertEqual(phases[1]["tasks"]["degap"]["effective_threads"], 8)
+        self.assertNotIn("alignment_cache_threads", phases[1]["tasks"]["degap"]["task"])
+
+    def test_prewarm_quota_error_falls_back_gracefully_without_cache_key_mismatch(self):
+        parent_dir, lineage, base_seal, req, fake_census = self._setup_batch_fixture("all")
+        phases = []
+
+        def fake_supervise(temp, tool_list, threads, width, prepare, finish, verify, **kwargs):
+            phase_tasks = {}
+            for tool in tool_list:
+                attempt = hashlib.md5(f"{tool}-fb".encode()).hexdigest()
+                task, cached = prepare(tool, attempt)
+                job = Path(task["job"])
+                (job / "native-started").touch()
+                phase_tasks[tool] = dict(task)
+                finish(tool, [str(parent_dir / "assembly.fa"), "completed", {}, {}], None, reused=False)
+            phases.append({"tools": list(tool_list), "width": width, "tasks": phase_tasks})
+
+        with (
+            patch("telomere_batch.resolve", return_value=(parent_dir, lineage, dict(base_seal))),
+            patch("telomere_batch.census", side_effect=fake_census),
+            patch("telomere_batch.prewarm_alignment_cache", side_effect=CacheQuotaError("quota exceeded")) as mock_prewarm,
+            patch("telomere_batch.supervise", side_effect=fake_supervise),
+        ):
+            code = run(self.layout, self.lock, req, 8, max_parallel_tools=3)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(mock_prewarm.call_count, 1)
+        # Single fallback supervise phase; no alignment_cache_threads override passed!
+        self.assertEqual(len(phases), 1)
+        self.assertEqual(phases[0]["tools"], ["degap", "teloclip", "telocomp"])
+        for tool in ("degap", "teloclip", "telocomp"):
+            self.assertNotIn("alignment_cache_threads", phases[0]["tasks"][tool])
+
+    def test_single_tool_and_skip_runs_do_not_prewarm(self):
+        for idx, (selected, skip) in enumerate(
+            [("teloclip", None), ("degap", None), ("degap,teloclip", None), ("all", "already_complete")]
+        ):
+            with self.subTest(selected=selected, skip=skip):
+                sub_layout = initialize_workspace(
+                    self.dir / f"single_ws_{idx}", job_outputs=True, project_delivery=True
+                )
+                sub_lock = WorkspaceLock(sub_layout.root, f"single-owner-{idx}")
+                sub_lock.acquire()
+                self.addCleanup(sub_lock.release)
+                parent_dir, lineage, base_seal, req, fake_census = self._setup_batch_fixture(
+                    selected, run_id=f"single-{idx}", skip=skip, layout=sub_layout
+                )
+
+                def fake_supervise(temp, tool_list, threads, width, prepare, finish, verify, **kwargs):
+                    for tool in tool_list:
+                        attempt = hashlib.md5(f"{tool}-{idx}".encode()).hexdigest()
+                        task, _ = prepare(tool, attempt)
+                        Path(task["job"], "native-started").touch()
+                        finish(tool, [str(parent_dir / "assembly.fa"), "completed", {}, {}], None, reused=False)
+
+                def fake_execute(
+                    tool,
+                    layout,
+                    job,
+                    parent,
+                    counts,
+                    groups,
+                    threads,
+                    *,
+                    alignment_cache=None,
+                    parent_lineage=None,
+                    alignment_cache_threads=None,
+                ):
+                    (job / "native-started").touch()
+                    return parent.path, "completed", {}, {"threads": threads}
+
+                with (
+                    patch("telomere_batch.resolve", return_value=(parent_dir, lineage, dict(base_seal))),
+                    patch("telomere_batch.census", side_effect=fake_census),
+                    patch("telomere_batch.prewarm_alignment_cache", side_effect=AssertionError("must not prewarm")) as mock_prewarm,
+                    patch("telomere_batch.supervise", side_effect=fake_supervise),
+                    patch("telomere_batch.execute", side_effect=fake_execute),
+                ):
+                    code = run(sub_layout, sub_lock, req, 8, max_parallel_tools=2)
+                self.assertEqual(code, 0)
+                mock_prewarm.assert_not_called()
+
+    def test_interrupted_resume_reuses_native_completion_and_gives_degap_full_threads(self):
+        parent_dir, lineage, base_seal, req1, fake_census = self._setup_batch_fixture("all", run_id="run-int-1")
+        req2 = save(self.layout.root, {"--telomere-tools": [["all"]]}, "run-int-2", req1["groups"])
+
+        run1_origins = {}
+
+        def interrupt_on_degap(temp, tool_list, threads, width, prepare, finish, verify, **kwargs):
+            for tool in tool_list:
+                attempt = hashlib.md5(f"run1-{tool}".encode()).hexdigest()
+                task, cached = prepare(tool, attempt)
+                if tool == "degap":
+                    Path(task["job"], "native-started").touch()
+                    raise KeyboardInterrupt("simulated kill during degap")
+                Path(task["job"], "native-started").touch()
+                run1_origins[tool] = attempt
+                finish(tool, [str(parent_dir / "assembly.fa"), "completed", {}, {"threads": threads}], None, reused=False)
+
+        with (
+            patch("telomere_batch.resolve", return_value=(parent_dir, lineage, dict(base_seal))),
+            patch("telomere_batch.census", side_effect=fake_census),
+            patch(
+                "telomere_batch.prewarm_alignment_cache",
+                return_value={"warmed": True, "threads": 6, "platforms": {"hifi": {"key": "k", "reused": False}}},
+            ) as prewarm_run1,
+            patch("telomere_batch.supervise", side_effect=interrupt_on_degap),
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                run(self.layout, self.lock, req1, 8, max_parallel_tools=3)
+        self.assertEqual(prewarm_run1.call_count, 1)
+
+        resume_phases = []
+
+        def resume_supervise(temp, tool_list, threads, width, prepare, finish, verify, **kwargs):
+            slots = threads // width
+            phase_info = {}
+            for tool in tool_list:
+                attempt = hashlib.md5(f"run2-{tool}".encode()).hexdigest()
+                task, cached = prepare(tool, attempt)
+                if task is None:
+                    phase_info[tool] = {"reused": True}
+                    finish(tool, cached, None, reused=True)
+                else:
+                    eff_threads = max(1, slots - task.get("helpers", 0))
+                    Path(task["job"], "native-started").touch()
+                    phase_info[tool] = {"reused": False, "effective_threads": eff_threads}
+                    finish(tool, [str(parent_dir / "assembly.fa"), "completed", {}, {"threads": eff_threads}], None, reused=False)
+            resume_phases.append({"tools": list(tool_list), "width": width, "info": phase_info})
+
+        with (
+            patch("telomere_batch.resolve", return_value=(parent_dir, lineage, dict(base_seal))),
+            patch("telomere_batch.census", side_effect=fake_census),
+            patch("telomere_batch.prewarm_alignment_cache", side_effect=AssertionError("consumers already reusable")),
+            patch("telomere_batch.supervise", side_effect=resume_supervise),
+        ):
+            code = run(self.layout, self.lock, req2, 8, max_parallel_tools=3)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(len(resume_phases), 2)
+        self.assertEqual(resume_phases[0]["tools"], ["teloclip", "telocomp"])
+        self.assertTrue(resume_phases[0]["info"]["teloclip"]["reused"])
+        self.assertTrue(resume_phases[0]["info"]["telocomp"]["reused"])
+        self.assertEqual(resume_phases[1]["tools"], ["degap"])
+        self.assertEqual(resume_phases[1]["width"], 1)
+        self.assertEqual(resume_phases[1]["info"]["degap"]["effective_threads"], 8)
+
+        pointer = json.loads(self.layout.path(f"{HOME}/current.json").read_bytes())
+        proof = json.loads(self.layout.path(f"{HOME}/batch-publication/{pointer['batch']}.json").read_bytes())
+        for consumer in ("teloclip", "telocomp"):
+            self.assertEqual(proof["tools"][consumer]["reused_from"], run1_origins[consumer])
+            self.assertFalse(proof["tools"][consumer]["native_executed"])
+        self.assertTrue(proof["tools"]["degap"]["native_executed"])
+
+    def test_execute_consumer_forwards_alignment_cache_threads(self):
+        seen = []
+
+        def fake_exec(tool, layout, job, parent, counts, groups, threads, *, alignment_cache=None, parent_lineage=None, alignment_cache_threads=None):
+            seen.append((tool, alignment_cache is not None, alignment_cache_threads))
+            return Path("/tmp/p.fa"), "completed", {}, {}
+
+        with patch("telomere_batch.execute", fake_exec):
+            execute_consumer("teloclip", self.layout, self.dir, None, {}, {}, 4, True, {}, alignment_cache_threads=30)
+            execute_consumer("teloclip", self.layout, self.dir, None, {}, {}, 4, True, {}, alignment_cache_threads=None)
+            execute_consumer("teloclip", self.layout, self.dir, None, {}, {}, 4, False, {}, alignment_cache_threads=30)
+
+        self.assertEqual(seen, [("teloclip", True, 30), ("teloclip", True, None), ("teloclip", False, None)])
+
+        # Also verify native_worker forwards alignment_cache_threads from task payload.
+        parent_fa = self.dir / "nw_parent.fa"
+        parent_fa.write_bytes(b">chr1\n" + BODY + b"\n")
+        nw_seen = []
+
+        def fake_nw_exec(tool, layout, job, parent, counts, groups, threads, *, alignment_cache=None, parent_lineage=None, alignment_cache_threads=None):
+            nw_seen.append((tool, threads, alignment_cache is not None, alignment_cache_threads))
+            return parent.path, "completed", {}, {}
+
+        nw_cwd = self.dir / "nw_cwd"
+        nw_cwd.mkdir()
+        orig_cwd = Path.cwd()
+        import os
+        try:
+            os.chdir(nw_cwd)
+            with patch("telomere_batch.execute", fake_nw_exec):
+                native_worker(
+                    {
+                        "root": str(self.layout.root),
+                        "tool": "telocomp",
+                        "threads": 13,
+                        "parent": str(parent_fa),
+                        "job": str(self.dir / "nw_job"),
+                        "counts": {},
+                        "groups": {"hifi": [], "ont": []},
+                        "share_alignments": True,
+                        "lineage": {},
+                        "alignment_cache_threads": 30,
+                    }
+                )
+        finally:
+            os.chdir(orig_cwd)
+        self.assertEqual(nw_seen, [("telocomp", 13, True, 30)])

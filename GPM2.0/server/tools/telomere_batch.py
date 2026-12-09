@@ -31,7 +31,7 @@ from telomere_admission import admit
 from telomere_catalog import current, valid_key, catalog_rows
 from telomere_commit import Transaction, identity, recover
 from telomere_path import Genome, write_assembly, write_assembly_and_sha256
-from telomere_recipes import execute
+from telomere_recipes import execute, prewarm_alignment_cache
 from project_minimap import project_policy
 from refinement_presets import defaults as default_degap, effective as effective_degap
 from telomere_report import end_rows, table, write, overlay, extract_batch
@@ -155,25 +155,51 @@ def native_worker(task):
     """Open a private read-only parent view; return proposals, never publish."""
     root, tool, threads = Path(task["root"]), task["tool"], task["threads"]
     with Genome(task["parent"], Path.cwd()) as genome:
-        path, status, evidence, recipe = execute_consumer(tool, WorkspaceLayout.detect(root), Path(task["job"]),
-                                                          genome, task["counts"], task["groups"], threads,
-                                                          task["share_alignments"], task["lineage"])
+        path, status, evidence, recipe = execute_consumer(
+            tool,
+            WorkspaceLayout.detect(root),
+            Path(task["job"]),
+            genome,
+            task["counts"],
+            task["groups"],
+            threads,
+            task["share_alignments"],
+            task["lineage"],
+            alignment_cache_threads=task.get("alignment_cache_threads"),
+        )
         for row in evidence.values():
             if "extension" in row:
                 row["extension"] = row["extension"].decode("ascii")
         return [str(path), status, evidence, recipe]
 
 
-def execute_consumer(tool, layout, job, parent, counts, groups, threads, share, lineage):
+def execute_consumer(
+    tool,
+    layout,
+    job,
+    parent,
+    counts,
+    groups,
+    threads,
+    share,
+    lineage,
+    *,
+    alignment_cache_threads=None,
+):
     options = {}
-    if share and "alignment_cache" in inspect.signature(execute).parameters:
+    params = inspect.signature(execute).parameters
+    if share and "alignment_cache" in params:
         try:
             from telomere_alignment_cache import TelomereAlignmentCache
         except ImportError:
             pass
         else:
-            options.update(alignment_cache=TelomereAlignmentCache(layout.path(".runtime/telomere/alignment_cache")),
-                           parent_lineage=lineage)
+            options.update(
+                alignment_cache=TelomereAlignmentCache(layout.path(".runtime/telomere/alignment_cache")),
+                parent_lineage=lineage,
+            )
+            if alignment_cache_threads is not None and "alignment_cache_threads" in params:
+                options["alignment_cache_threads"] = alignment_cache_threads
     return execute(tool, layout, job, parent, counts, groups, threads, **options)
 
 
@@ -491,8 +517,7 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
         def job_path(tool, attempt):
             return layout.path(f"04_refinement/automatic/telomere/{base}/{tool}/02_jobs/{attempt}")
 
-        def prepare(tool, attempt):
-            start(tool, attempt)
+        def _find_reusable_native(tool):
             for prior in histories:
                 old = prior["tools"].get(tool, {})
                 if old.get("status") != "native_completed":
@@ -500,25 +525,56 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
                 origin = old["attempt"]
                 if not re.fullmatch(r"[a-f0-9]{32}", origin):
                     raise ValueError("invalid interrupted origin")
-                path = job_path(tool, origin)/"native-completion.json"
+                path = job_path(tool, origin) / "native-completion.json"
                 if not path.is_file():
                     continue
                 receipt = json.loads(path.read_bytes())
                 result = receipt["result"]
-                if (job_path(tool, origin).parents[1]/"04_accepted"/origin).exists():
+                if (job_path(tool, origin).parents[1] / "04_accepted" / origin).exists():
                     continue  # never overwrite an existing accepted stage
                 proposal_path = Path(result[0])
-                if (receipt.get("origin") != origin or receipt.get("tool") != tool
-                        or receipt.get("input_sha256") != input_sha
-                        or not proposal_path.is_file() or proposal_path.stat().st_size <= 0):
+                if (
+                    receipt.get("origin") != origin
+                    or receipt.get("tool") != tool
+                    or receipt.get("input_sha256") != input_sha
+                    or not proposal_path.is_file()
+                    or proposal_path.stat().st_size <= 0
+                ):
                     continue
+                return origin, result
+            return None
+
+        def _has_reusable_native(tool):
+            try:
+                return _find_reusable_native(tool) is not None
+            except (OSError, ValueError, KeyError, TypeError):
+                return False
+
+        share_alignment_pair = not counts["skip"] and {"teloclip", "telocomp"}.issubset(ordered)
+        prewarmed_cache_threads = None
+
+        def prepare(tool, attempt):
+            start(tool, attempt)
+            reusable = _find_reusable_native(tool)
+            if reusable is not None:
+                origin, result = reusable
                 tools[tool].update(attempt=origin, reused_from=origin)
                 return None, result
             job = job_path(tool, attempt)
             job.mkdir(parents=True, exist_ok=False)
-            return dict(root=str(layout.root), groups=groups, counts=counts, helpers=3 if tool != "degap" else 0,
-                        parent=str(parent.path), job=str(job), lineage=lineage,
-                        share_alignments=tool != "degap" and {"teloclip", "telocomp"}.issubset(ordered)), None
+            task = dict(
+                root=str(layout.root),
+                groups=groups,
+                counts=counts,
+                helpers=3 if tool != "degap" else 0,
+                parent=str(parent.path),
+                job=str(job),
+                lineage=lineage,
+                share_alignments=tool != "degap" and share_alignment_pair,
+            )
+            if tool != "degap" and prewarmed_cache_threads is not None:
+                task["alignment_cache_threads"] = prewarmed_cache_threads
+            return task, None
 
         def finish(tool, result, error, reused):
             record = tools[tool]
@@ -572,10 +628,82 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
             except Exception as exc:
                 print(f"[TELOMERE] ReadSubtraction prewarm skipped ({exc}); tools will proceed normally.", flush=True)
 
+        all_consumers_reusable = share_alignment_pair and all(
+            _has_reusable_native(consumer) for consumer in ("teloclip", "telocomp")
+        )
+        if (
+            share_alignment_pair
+            and not all_consumers_reusable
+            and "CGAT_RESOURCE_BROKER" not in os.environ
+            and "alignment_cache" in inspect.signature(execute).parameters
+        ):
+            try:
+                with bounded_affinity(threads):
+                    prewarm_info = prewarm_alignment_cache(
+                        layout,
+                        parent,
+                        counts,
+                        groups,
+                        threads,
+                        parent_lineage=lineage,
+                        work_dir=temp,
+                    )
+                if prewarm_info.get("warmed") and prewarm_info.get("threads"):
+                    prewarmed_cache_threads = prewarm_info["threads"]
+                    print(
+                        f"[TELOMERE] Shared alignment cache prewarmed "
+                        f"(threads={prewarmed_cache_threads}, platforms={','.join(sorted(prewarm_info['platforms']))}).",
+                        flush=True,
+                    )
+            except Exception as exc:
+                prewarmed_cache_threads = None
+                print(
+                    f"[TELOMERE] Shared alignment cache prewarm skipped ({exc}); tools will proceed normally.",
+                    flush=True,
+                )
+
+        two_phase_degap = (
+            share_alignment_pair
+            and "degap" in ordered
+            and (prewarmed_cache_threads is not None or all_consumers_reusable)
+        )
+
         if supervised:
             try:
-                supervise(temp, ordered, threads, width, prepare, finish, verify,
-                          family="tel", batch=batch, parent_variant=base, intervals=intervals)
+                if two_phase_degap:
+                    cached_tools = [t for t in ordered if t in ("teloclip", "telocomp")]
+                    remaining_tools = [t for t in ordered if t not in ("teloclip", "telocomp")]
+                    if cached_tools:
+                        supervise(
+                            temp,
+                            cached_tools,
+                            threads,
+                            min(width, len(cached_tools)),
+                            prepare,
+                            finish,
+                            verify,
+                            family="tel",
+                            batch=batch,
+                            parent_variant=base,
+                            intervals=intervals,
+                        )
+                    if remaining_tools:
+                        supervise(
+                            temp,
+                            remaining_tools,
+                            threads,
+                            min(width, len(remaining_tools)),
+                            prepare,
+                            finish,
+                            verify,
+                            family="tel",
+                            batch=batch,
+                            parent_variant=base,
+                            intervals=intervals,
+                        )
+                else:
+                    supervise(temp, ordered, threads, width, prepare, finish, verify,
+                              family="tel", batch=batch, parent_variant=base, intervals=intervals)
             except KeyboardInterrupt:
                 for tool, record in tools.items():
                     if tool not in outcomes:
@@ -607,8 +735,16 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
                         job.mkdir(parents=True, exist_ok=False)
                         with bounded_affinity(threads):
                             proposal, native_status, evidence, recipe = execute_consumer(
-                                tool, layout, job, parent, counts, groups, threads,
-                                tool != "degap" and {"teloclip", "telocomp"}.issubset(ordered), lineage
+                                tool,
+                                layout,
+                                job,
+                                parent,
+                                counts,
+                                groups,
+                                threads,
+                                tool != "degap" and share_alignment_pair,
+                                lineage,
+                                alignment_cache_threads=prewarmed_cache_threads if tool != "degap" else None,
                             )
                     else:
                         result, error = outcomes.pop(tool)

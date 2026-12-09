@@ -41,7 +41,9 @@ from telomere_recipes import (
     _cleanup_consumer_partials,
     _persist_durable_producer_receipt,
     _run_consumer_pipeline,
+    alignment_cache_producer_threads,
     execute as execute_tel_recipe,
+    prewarm_alignment_cache,
     verify_committed_bam_pair,
 )
 from workspace_layout import initialize_workspace
@@ -2125,6 +2127,145 @@ class TestTelomereAlignmentCache(Case):
         # Subsequent capped open MUST succeed!
         with handle.open_stream() as s:
             self.assertTrue(s.read().startswith(b"@HD"))
+
+    def test_prewarm_alignment_cache_key_exact_match_for_teloclip_and_telocomp(self):
+        self.assertEqual(alignment_cache_producer_threads(1), 1)
+        self.assertEqual(alignment_cache_producer_threads(2), 1)
+        self.assertEqual(alignment_cache_producer_threads(3), 2)
+        self.assertEqual(alignment_cache_producer_threads(4), 2)
+        self.assertEqual(alignment_cache_producer_threads(8), 6)
+        self.assertEqual(alignment_cache_producer_threads(32), 30)
+        for bad in (0, -2, True, "8"):
+            with self.assertRaises(ValueError):
+                alignment_cache_producer_threads(bad)
+
+        clip_home, comp_home = self._build_realistic_consumer_overlays()
+        fake_lock = {
+            "tools": {
+                "teloclip": {"recipe": "cgat.tel.clip.additions.v1"},
+                "telocomp": {"recipe": "cgat.tel.comp.max.v1"},
+            }
+        }
+        census = {"motif": "TTAGGG", "targets": ["chr1.L", "chr1.R", "chr2.L"]}
+        groups = {"hifi": [str(self.raw_reads)], "ont": []}
+        pysam_mod = _samtools_pysam_shim(self.samtools)
+        orig_run = subprocess.run
+
+        def intercept_telocomp_driver(cmd, **kwargs):
+            if any("telomere_telocomp.py" in str(a) for a in cmd):
+                self._run_bam_driven_telocomp_builder(Path(kwargs["cwd"]))
+                return subprocess.CompletedProcess(cmd, 0)
+            return orig_run(cmd, **kwargs)
+
+        def fake_runtime_path(_prefix, tool, _lock):
+            return clip_home if tool == "teloclip" else comp_home
+
+        for strict_mode in ("0", "1"):
+            with self.subTest(strict_verify=strict_mode):
+                parent_fa = self.dir / f"parent_prewarm_{strict_mode}.fa"
+                parent_fa.write_bytes(self.ref_bytes)
+                parent = self.stack.enter_context(Genome(parent_fa, self.dir))
+
+                invocations_log = self.dir / f"mm2_calls_{strict_mode}.log"
+                counting_mm2 = _write_executable(
+                    self.dir / f"counting_minimap2_{strict_mode}.sh",
+                    "#!/bin/sh\n"
+                    f"if [ \"$1\" != \"--version\" ]; then echo \"$*\" >> {invocations_log}; fi\n"
+                    f"exec {self.minimap2} \"$@\"\n",
+                )
+                cache = TelomereAlignmentCache(self.dir / f"prewarm_cache_{strict_mode}")
+                work_dir = self.dir / f"prewarm_work_{strict_mode}"
+                work_dir.mkdir()
+
+                with (
+                    patch.dict(os.environ, CGAT_STRICT_VERIFY=strict_mode),
+                    patch("telomere_recipes._resolve_mapping_binaries", return_value=(str(self.samtools), str(counting_mm2))),
+                    patch("telomere_recipes.resolve", side_effect=lambda t: {"tool": t, "schema": "cgat.telomere-runtime.v1"}),
+                    patch("telomere_recipes.load_lock", return_value=fake_lock),
+                    patch("telomere_recipes.runtime_path", side_effect=fake_runtime_path),
+                    patch("telomere_recipes.prepare_native_reads", return_value={"conversions": {"hifi": self.conv}}),
+                    patch("telomere_recipes.subprocess.run", side_effect=intercept_telocomp_driver),
+                    patch.dict(sys.modules, {"pysam": pysam_mod}),
+                ):
+                    info = prewarm_alignment_cache(
+                        self.layout,
+                        parent,
+                        census,
+                        groups,
+                        8,
+                        parent_lineage=self.lineage,
+                        work_dir=work_dir,
+                        alignment_cache=cache,
+                    )
+                    self.assertTrue(info["warmed"])
+                    self.assertEqual(info["threads"], 6)
+                    self.assertFalse(info["platforms"]["hifi"]["reused"])
+                    # Prewarm temp dir must be cleaned up completely.
+                    self.assertEqual(list(work_dir.iterdir()), [])
+                    calls_after_prewarm = invocations_log.read_text(encoding="utf-8").splitlines()
+                    self.assertEqual(len(calls_after_prewarm), 1)
+                    self.assertIn("-t 6", calls_after_prewarm[0])
+
+                    clip_job = self.layout.path(f"04_refinement/automatic/telomere/lgz/teloclip/02_jobs/prewarm_{strict_mode}")
+                    clip_job.mkdir(parents=True)
+                    clip_prop, clip_status, clip_ev, clip_meta = execute_tel_recipe(
+                        "teloclip",
+                        self.layout,
+                        clip_job,
+                        parent,
+                        census,
+                        groups,
+                        4,
+                        alignment_cache=cache,
+                        parent_lineage=self.lineage,
+                        alignment_cache_threads=info["threads"],
+                    )
+                    comp_job = self.layout.path(f"04_refinement/automatic/telomere/lgz/telocomp/02_jobs/prewarm_{strict_mode}")
+                    comp_job.mkdir(parents=True)
+                    comp_prop, comp_status, comp_ev, comp_meta = execute_tel_recipe(
+                        "telocomp",
+                        self.layout,
+                        comp_job,
+                        parent,
+                        census,
+                        groups,
+                        4,
+                        alignment_cache=cache,
+                        parent_lineage=self.lineage,
+                        alignment_cache_threads=info["threads"],
+                    )
+                    self.assertEqual(clip_status, "completed")
+                    self.assertEqual(comp_status, "completed")
+                    self.assertTrue(clip_meta["shared_alignment_producers"]["hifi"]["reused"])
+                    self.assertTrue(comp_meta["shared_alignment_producers"]["hifi"]["reused"])
+                    self.assertEqual(
+                        clip_meta["shared_alignment_producers"]["hifi"]["producer_receipt_sha256"],
+                        comp_meta["shared_alignment_producers"]["hifi"]["producer_receipt_sha256"],
+                    )
+                    # ZERO extra minimap2 runs after prewarm!
+                    self.assertEqual(len(invocations_log.read_text(encoding="utf-8").splitlines()), 1)
+                    with Genome(clip_prop, self.dir) as cand_clip, Genome(comp_prop, self.dir) as cand_comp:
+                        _, clip_acc = admit(parent, cand_clip, clip_ev, census["targets"], RULES)
+                        _, comp_acc = admit(parent, cand_comp, comp_ev, census["targets"], RULES)
+                    self.assertEqual(set(clip_acc), {"chr1.L", "chr1.R"})
+                    self.assertEqual(set(comp_acc), {"chr1.L", "chr1.R"})
+
+                    # Invalid alignment_cache_threads fails closed.
+                    bad_job = self.layout.path(f"04_refinement/automatic/telomere/lgz/teloclip/02_jobs/bad_t_{strict_mode}")
+                    bad_job.mkdir(parents=True)
+                    with self.assertRaises(ValueError):
+                        execute_tel_recipe(
+                            "teloclip",
+                            self.layout,
+                            bad_job,
+                            parent,
+                            census,
+                            groups,
+                            4,
+                            alignment_cache=cache,
+                            parent_lineage=self.lineage,
+                            alignment_cache_threads=0,
+                        )
 
 
 if __name__ == "__main__":

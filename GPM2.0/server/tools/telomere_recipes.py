@@ -55,6 +55,142 @@ from workspace_migration import durable_json, sync_directories
 BAM_READY_SCHEMA = "cgat.telomere-bam-ready.v1"
 
 
+def alignment_cache_producer_threads(threads: int) -> int:
+    """Compute minimap2 thread count for shared TelomereAlignmentCache prewarm."""
+    if type(threads) is not int or threads < 1:
+        raise ValueError(f"threads must be a positive integer, got {threads!r}")
+    if threads >= 4:
+        return max(1, threads - 2)
+    return max(1, threads - 1)
+
+
+def _resolve_mapping_binaries() -> tuple[str, str]:
+    prefix_sam = Path(sys.prefix) / "bin/samtools"
+    prefix_mapper = Path(sys.prefix) / "bin/minimap2"
+    sam = str(prefix_sam) if prefix_sam.is_file() else (shutil.which("samtools") or str(prefix_sam))
+    mapper = str(prefix_mapper) if prefix_mapper.is_file() else (shutil.which("minimap2") or str(prefix_mapper))
+    return sam, mapper
+
+
+def _write_targets_bed(bed_path: Path, parent, targets) -> None:
+    with bed_path.open("x") as out:
+        for k in targets:
+            c, s = k.rsplit(".", 1)
+            n = parent.records[c][1]
+            a, b = (0, min(n, 50000)) if s == "L" else (max(0, n - 50000), n)
+            out.write(f"{c}\t{a}\t{b}\n")
+
+
+def prewarm_alignment_cache(
+    layout,
+    parent,
+    census,
+    groups,
+    threads,
+    *,
+    parent_lineage=None,
+    work_dir: Path,
+    alignment_cache=None,
+) -> dict:
+    """Pre-populate shared TelomereAlignmentCache once at full node thread budget.
+
+    Stages ref.fa (hardlinked/copied with preserved mtime, never symlinked),
+    ref.fa.fai, and targets.bed in an isolated temporary directory so the
+    computed cache key and minimap2/samtools argv are bit-exact to teloclip
+    and telocomp consumers.
+    """
+    cache_threads = alignment_cache_producer_threads(threads)
+    prepared = prepare_native_reads("teloclip", groups, shared_cache(layout))
+    conversions = prepared.get("conversions") or {}
+    if not conversions:
+        return {"warmed": False, "threads": None, "platforms": {}}
+
+    active_cache = (
+        alignment_cache
+        if isinstance(alignment_cache, TelomereAlignmentCache)
+        else TelomereAlignmentCache(
+            Path(alignment_cache) if alignment_cache is not None else layout.path(".runtime/telomere/alignment_cache")
+        )
+    )
+    policy = project_policy(layout.root)
+    targets = list(census["targets"])
+    sam, mapper = _resolve_mapping_binaries()
+
+    prewarm_dir = Path(work_dir) / f"align-prewarm-{uuid.uuid4().hex}"
+    prewarm_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
+    try:
+        ref_fa = prewarm_dir / "ref.fa"
+        parent_path = Path(parent.path)
+        linked = False
+        if not parent_path.is_symlink():
+            try:
+                os.link(parent_path, ref_fa)
+                linked = True
+            except OSError:
+                linked = False
+        if not linked:
+            shutil.copy2(parent_path, ref_fa)
+
+        proc_env = {**os.environ, "MPLCONFIGDIR": str(prewarm_dir / "mpl"), "OPENBLAS_NUM_THREADS": "1"}
+        log = prewarm_dir / "commands.log"
+        faidx_cmd = (sam, "faidx", "ref.fa")
+        with log.open("ab") as out:
+            out.write((shlex.join(list(map(str, faidx_cmd))) + "\n").encode())
+            out.flush()
+            subprocess.run(
+                faidx_cmd,
+                cwd=prewarm_dir,
+                check=True,
+                stdout=out,
+                stderr=subprocess.STDOUT,
+                env=proc_env,
+            )
+        ref_fai = prewarm_dir / "ref.fa.fai"
+        targets_bed = prewarm_dir / "targets.bed"
+        _write_targets_bed(targets_bed, parent, targets)
+        effective_lineage = (
+            dict(parent_lineage)
+            if parent_lineage is not None
+            else {
+                "parent_path": str(parent_path.resolve()),
+                "reference_fai_sha256": sha256_file(ref_fai),
+            }
+        )
+
+        platforms = {}
+        for kind, conv in conversions.items():
+            subset_spec = find_verified_terminal_safe_pool(
+                conv,
+                parent_path,
+                kind,
+                policy=policy,
+                allow_step3_reuse=True,
+                threads=cache_threads,
+            )
+            cached = active_cache.get_or_produce(
+                ref_fasta=ref_fa,
+                ref_fai=ref_fai,
+                targets_bed=targets_bed,
+                converted_fasta=Path(conv["fasta"]),
+                conversion_binding=conv["binding"],
+                platform=kind,
+                mapper=Path(mapper),
+                samtools=Path(sam),
+                mapper_policy=policy,
+                threads=cache_threads,
+                parent_lineage=effective_lineage,
+                target_ends=targets,
+                cwd=prewarm_dir,
+                log_path=log,
+                env=proc_env,
+                subset_spec=subset_spec,
+            )
+            platforms[kind] = {"key": cached.key, "reused": cached.reused}
+        return {"warmed": True, "threads": cache_threads, "platforms": platforms}
+    finally:
+        shutil.rmtree(prewarm_dir, ignore_errors=True)
+
+
 def bind_reads(evidence, conversions):
     wanted = {r for c in evidence.values() for r in c["reads"]}
     found = {}
@@ -471,7 +607,12 @@ def execute(
     alignment_cache=None,
     use_shared_cache=None,
     parent_lineage=None,
+    alignment_cache_threads=None,
 ):
+    if alignment_cache_threads is not None and (
+        type(alignment_cache_threads) is not int or alignment_cache_threads < 1
+    ):
+        raise ValueError(f"alignment_cache_threads must be a positive integer, got {alignment_cache_threads!r}")
     runtime = resolve(tool)
     lock = load_lock()
     home = runtime_path(Path(sys.prefix), tool, lock)
@@ -559,17 +700,9 @@ def execute(
         from telomere_teloclip import TeloclipProjection
 
         index_size_arg = single_part_index_size_arg(sum(n for _, n, _ in parent.records.values()))
-        prefix_sam = Path(sys.prefix) / "bin/samtools"
-        prefix_mapper = Path(sys.prefix) / "bin/minimap2"
-        sam = str(prefix_sam) if prefix_sam.is_file() else (shutil.which("samtools") or str(prefix_sam))
-        mapper = str(prefix_mapper) if prefix_mapper.is_file() else (shutil.which("minimap2") or str(prefix_mapper))
+        sam, mapper = _resolve_mapping_binaries()
         run(sam, "faidx", "ref.fa")
-        with (job / "targets.bed").open("x") as out:
-            for k in targets:
-                c, s = k.rsplit(".", 1)
-                n = parent.records[c][1]
-                a, b = (0, min(n, 50000)) if s == "L" else (max(0, n - 50000), n)
-                out.write(f"{c}\t{a}\t{b}\n")
+        _write_targets_bed(job / "targets.bed", parent, targets)
         effective_lineage = None
         if active_cache is not None and tool in {"teloclip", "telocomp"}:
             effective_lineage = (
@@ -598,6 +731,9 @@ def execute(
             cached = None
             sam_stream = None
             if active_cache is not None and tool in {"teloclip", "telocomp"}:
+                cache_threads = (
+                    alignment_cache_threads if alignment_cache_threads is not None else max(1, threads - 3)
+                )
                 mapper_resolved = Path(mapper).resolve()
                 sam_resolved = Path(sam).resolve()
                 subset_spec = find_verified_terminal_safe_pool(
@@ -606,7 +742,7 @@ def execute(
                     kind,
                     policy=policy,
                     allow_step3_reuse=True,
-                    threads=max(1, threads - 3),
+                    threads=cache_threads,
                 )
                 pre_sigs = {
                     "ref_fasta": _source_signature(job / "ref.fa"),
@@ -627,7 +763,7 @@ def execute(
                         mapper=Path(mapper),
                         samtools=Path(sam),
                         mapper_policy=policy,
-                        threads=max(1, threads - 3),
+                        threads=cache_threads,
                         parent_lineage=effective_lineage,
                         target_ends=list(targets),
                         cwd=job,
