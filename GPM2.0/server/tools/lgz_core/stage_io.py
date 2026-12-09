@@ -270,11 +270,12 @@ def load_assignment_policy(root, frozen, stage, sources):
     cls = policy_class(binding)
     pins = prepare.get("locality_policy") or {}
     scoped = pins.get("donor_scope_policy") == SCOPE_POLICY
+    doc = snapshot(rows, lengths, axes)
+    policy = cls(doc, None) if cls is LocusAssignmentPolicy else cls(doc)
+    policy.locality_threads = None
     loader = None
     if cls is LocusAssignmentPolicy or scoped:
-        loader = _locality_loader(root, stage, prepare, lengths, axes, frozen, checkpoint)
-    doc = snapshot(rows, lengths, axes)
-    policy = cls(doc, loader) if cls is LocusAssignmentPolicy else cls(doc)
+        loader = _locality_loader(root, stage, prepare, lengths, axes, frozen, checkpoint, policy=policy)
     policy.locality_loader = loader
     if scoped:
         from .repair_mummer import donor_scope_mode
@@ -314,7 +315,7 @@ def load_assignment_policy(root, frozen, stage, sources):
     return policy
 
 
-def _locality_loader(root, stage, prepare, lengths, axes, frozen, checkpoint):
+def _locality_loader(root, stage, prepare, lengths, axes, frozen, checkpoint, *, policy=None):
     """Step1 recomputes from hash-bound PAFs; later stages read Step1's bound snapshot."""
     from .donor_assignment_policy import locality_snapshot
 
@@ -324,7 +325,8 @@ def _locality_loader(root, stage, prepare, lengths, axes, frozen, checkpoint):
         if stage == "step1":
             cuts = {(r["source"]["dataset"], r["source"]["contig"]): [tuple(e) for e in r["forbidden_edges"]]
                     for r in frozen["sources"] if r.get("forbidden_edges")}
-            return workspace_locality(root, lengths, list(axes), prepare["inputs"], cuts=cuts)
+            threads = getattr(policy, "locality_threads", None) if policy is not None else None
+            return workspace_locality(root, lengths, list(axes), prepare["inputs"], cuts=cuts, threads=threads)
         logical = locality_snapshot("step1")
         path = workspace_join(root, logical)
         cp = checkpoint("step1")

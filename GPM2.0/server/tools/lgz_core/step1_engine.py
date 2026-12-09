@@ -726,6 +726,7 @@ def run_step1(
     authorization = source_authorization or SourceAuthorization.load(server_dir, sources, stage="step1")
     if authorization.assignment_policy:
         authorization.assignment_policy.paths = input_paths
+        authorization.assignment_policy.locality_threads = execution_threads(threads)
     authorization.validate_paths(input_paths)
     if repair_mode not in REPAIR_MODES:
         fail(f"unsupported Step1 repair mode: {repair_mode}")

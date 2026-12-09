@@ -815,7 +815,11 @@ for dataset_name in dataset_order if assignment_policy == "v1" else ():
 if assignment_policy == "v2":
     # One arm-level locality profile per contig; the 9-column contract and the
     # partition FASTAs both come from its group projection (Mount <= Group).
-    from lgz_core.reference_locality import build_reference_locality, receipt_scope
+    from lgz_core.reference_locality import (
+        build_reference_locality,
+        receipt_scope,
+        write_locality_cache,
+    )
 
     v2_pafs = {}
     for dataset_name in dataset_order:
@@ -826,14 +830,26 @@ if assignment_policy == "v2":
     reference_total = sum(len(sequence) for sequence in reference_by_name.values())
     v2_order = [(dataset_name, seq_name) for dataset_name in dataset_order
                 for seq_name, _sequence in dataset_infos[dataset_name]["ordered_records"]]
+    v2_lengths = {key: max(len(dataset_infos[key[0]]["records_by_name"][key[1]]), 1) for key in v2_order}
+    v2_axes = {name: len(sequence) for name, sequence in reference_records}
+    v2_scopes = {ds: receipt_scope(path.parent, reference_fasta, reference_total) for ds, path in v2_pafs.items()}
+    v2_paf_digests = {}
     try:
         locality = build_reference_locality(
-            v2_pafs, {key: max(len(dataset_infos[key[0]]["records_by_name"][key[1]]), 1) for key in v2_order},
-            {name: len(sequence) for name, sequence in reference_records},
-            scopes={ds: receipt_scope(path.parent, reference_fasta, reference_total) for ds, path in v2_pafs.items()},
+            v2_pafs,
+            v2_lengths,
+            v2_axes,
+            scopes=v2_scopes,
+            threads=max(1, int(threads)),
+            computed_digests_out=v2_paf_digests,
         )
     except ValueError as exc:
         fail(f"chr_assignment_policy v2 cannot classify reference locality: {exc}")
+    if len(v2_paf_digests) == len(v2_pafs) and all(
+        receipt_scope(path.parent, reference_fasta, reference_total, paf_sha256=v2_paf_digests[ds]) == v2_scopes[ds]
+        for ds, path in v2_pafs.items()
+    ):
+        write_locality_cache(work_root, locality, v2_lengths, v2_axes, v2_paf_digests, v2_scopes)
     assignment_rows = locality.group_rows(threshold, v2_order)
     for row in assignment_rows:
         selected_by_chr_dataset.setdefault(row["assigned_chr_name"], {}).setdefault(

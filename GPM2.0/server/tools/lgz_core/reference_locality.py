@@ -22,12 +22,17 @@ into Q0 ``forbidden_edges`` and never used to cut source FASTA.
 from __future__ import annotations
 
 import json
+import multiprocessing
+import os
 import re
 import shlex
-from bisect import bisect_right
+import stat
+from bisect import bisect_left, bisect_right, insort
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from hashlib import sha256
+from operator import itemgetter
 from pathlib import Path
 
 from .common import canonical_json
@@ -36,6 +41,13 @@ from .q0_breakpoints import arms as certified_arms
 
 SCHEMA = "reference_locality_v1"
 KERNEL = "reference_locality_kernel_v1"
+LOCALITY_CACHE_SCHEMA = "cgat.reference-locality-cache.v1"
+LOCALITY_CACHE_RELPATH = "grt/cache/reference_locality.v1.json"
+MAX_WORKERS = 16
+PARALLEL_MIN_ROWS = 20_000
+PARALLEL_MIN_CONTIGS = 8
+_CHAIN_BUCKET_THRESHOLD = 24
+_CHAIN_BUCKET_SIZE = 1_000_000
 JUMP_FLOOR = 1_000_000
 COMP_ID_MARGIN = 0.01
 CO_MAPPING_OVERLAP = 0.50
@@ -258,6 +270,10 @@ def receipt_scope(run_dir, reference_path, reference_bases, *, paf_sha256=None):
 
 # Compact row: qs, qe, strand, t, ts, te, mq, window, inversion, block, ident_ppm
 QS, QE, ST, T, TS, TE, MQ, WIN, INV, BLOCK, ID = range(11)
+_ROW_ORDER_KEY = itemgetter(QS, QE, T, ST, TS, TE, MQ, WIN, INV, BLOCK, ID)
+_CHAIN_ROW_KEY = itemgetter(QS, QE, TS, TE, ST, MQ)
+_WINDOW_ROW_KEY = itemgetter(T, QS, QE, TS)
+_STRAND_BYTES = {b"+": "+", b"-": "-"}
 
 
 def _tag(rest, name):
@@ -268,31 +284,58 @@ def _tag(rest, name):
     return rest[at + 1 + len(name): end if end >= 0 else len(rest)]
 
 
+def _tag_tail(tail, name, tab_name):
+    if tail.startswith(name):
+        start = len(name)
+    else:
+        at = tail.find(tab_name)
+        if at < 0:
+            return None
+        start = at + len(tab_name)
+    end = tail.find(b"\t", start)
+    if end >= 0:
+        return tail[start:end]
+    val = tail[start:]
+    if val and val[-1] in (10, 13):
+        return val.rstrip(b"\r\n")
+    return val
+
+
 def parse_paf_row(raw):
-    fields = raw.rstrip(b"\r\n").split(b"\t", 12)
+    fields = raw.split(b"\t", 12)
     if len(fields) < 12:
         raise LocalityError("PAF requires twelve mandatory columns")
-    rest = b"\t" + fields[12] if len(fields) > 12 else b""
     matches, block = int(fields[9]), int(fields[10])
     ident = None
-    for name in (b"de:f:", b"dv:f:"):
-        value = _tag(rest, name)
+    if len(fields) > 12:
+        tail = fields[12]
+        value = _tag_tail(tail, b"de:f:", b"\tde:f:")
+        if value is None:
+            value = _tag_tail(tail, b"dv:f:", b"\tdv:f:")
         if value is not None:
             try:
                 ident = 1.0 - float(value)
             except ValueError:
                 ident = None
-            break
+        tp = _tag_tail(tail, b"tp:A:", b"\ttp:A:")
+        inv = tp == b"I"
+        window = tail.startswith(b"zw:Z:gpm_window_") or (b"\tzw:Z:gpm_window_" in tail)
+    else:
+        inv = False
+        window = False
     if ident is None:
         ident = matches / block if block > 0 else 0.0
-    tp = _tag(rest, b"tp:A:")
-    window = b"\tzw:Z:gpm_window_" in rest
+    t_str = fields[5].decode()
+    st_bytes = fields[4]
+    st_str = _STRAND_BYTES.get(st_bytes)
+    if st_str is None:
+        st_str = st_bytes.decode()
     return (
         fields[0].decode(),
         int(fields[1]),
-        (int(fields[2]), int(fields[3]), fields[4].decode(), fields[5].decode(), int(fields[7]),
-         int(fields[8]), int(fields[11]), window, tp == b"I", block, int(round(max(0.0, min(1.0, ident)) * PPM))),
-        fields[5].decode(),
+        (int(fields[2]), int(fields[3]), st_str, t_str, int(fields[7]),
+         int(fields[8]), int(fields[11]), window, inv, block, int(round(max(0.0, min(1.0, ident)) * PPM))),
+        t_str,
         int(fields[6]),
     )
 
@@ -301,30 +344,85 @@ def union_bp(intervals):
     total = right = 0
     for start, end in sorted(intervals):
         if end > right:
-            total += end - max(start, right)
+            total += end - (start if start > right else right)
             right = end
     return total
 
 
 def merged(intervals):
+    ordered = sorted(intervals)
+    if not ordered:
+        return []
     out = []
-    for start, end in sorted(intervals):
-        if out and start <= out[-1][1]:
-            out[-1][1] = max(out[-1][1], end)
+    cur_s, cur_e = ordered[0]
+    for start, end in ordered[1:]:
+        if start <= cur_e:
+            if end > cur_e:
+                cur_e = end
         else:
-            out.append([start, end])
-    return [tuple(x) for x in out]
+            out.append((cur_s, cur_e))
+            cur_s, cur_e = start, end
+    out.append((cur_s, cur_e))
+    return out
 
 
 def _intersection(a, b):
-    """Shared intervals of two merged interval lists (linear two-pointer sweep)."""
+    """Shared intervals of two merged interval lists (linear two-pointer or bisect sweep)."""
+    na, nb = len(a), len(b)
+    if not na or not nb or a[0][0] >= b[-1][1] or b[0][0] >= a[-1][1]:
+        return []
+    if na == 1 and nb == 1:
+        lo = a[0][0] if a[0][0] > b[0][0] else b[0][0]
+        hi = a[0][1] if a[0][1] < b[0][1] else b[0][1]
+        return [(lo, hi)] if lo < hi else []
+    if na == 1 and nb > 8:
+        alo, ahi = a[0]
+        lo_idx, hi_idx = 0, nb
+        while lo_idx < hi_idx:
+            mid = (lo_idx + hi_idx) >> 1
+            if b[mid][1] <= alo:
+                lo_idx = mid + 1
+            else:
+                hi_idx = mid
+        out = []
+        j = lo_idx
+        while j < nb and b[j][0] < ahi:
+            b0, b1 = b[j]
+            lo = alo if alo > b0 else b0
+            hi = ahi if ahi < b1 else b1
+            if lo < hi:
+                out.append((lo, hi))
+            j += 1
+        return out
+    if nb == 1 and na > 8:
+        blo, bhi = b[0]
+        lo_idx, hi_idx = 0, na
+        while lo_idx < hi_idx:
+            mid = (lo_idx + hi_idx) >> 1
+            if a[mid][1] <= blo:
+                lo_idx = mid + 1
+            else:
+                hi_idx = mid
+        out = []
+        i = lo_idx
+        while i < na and a[i][0] < bhi:
+            a0, a1 = a[i]
+            lo = a0 if a0 > blo else blo
+            hi = a1 if a1 < bhi else bhi
+            if lo < hi:
+                out.append((lo, hi))
+            i += 1
+        return out
     i = j = 0
     out = []
-    while i < len(a) and j < len(b):
-        lo, hi = max(a[i][0], b[j][0]), min(a[i][1], b[j][1])
+    while i < na and j < nb:
+        a0, a1 = a[i]
+        b0, b1 = b[j]
+        lo = a0 if a0 > b0 else b0
+        hi = a1 if a1 < b1 else b1
         if lo < hi:
             out.append((lo, hi))
-        if a[i][1] < b[j][1]:
+        if a1 < b1:
             i += 1
         else:
             j += 1
@@ -332,14 +430,71 @@ def _intersection(a, b):
 
 
 def _intersect_bp(a, b):
-    return sum(hi - lo for lo, hi in _intersection(a, b))
+    na, nb = len(a), len(b)
+    if not na or not nb or a[0][0] >= b[-1][1] or b[0][0] >= a[-1][1]:
+        return 0
+    if na == 1 and nb == 1:
+        lo = a[0][0] if a[0][0] > b[0][0] else b[0][0]
+        hi = a[0][1] if a[0][1] < b[0][1] else b[0][1]
+        return hi - lo if lo < hi else 0
+    if na == 1 and nb > 8:
+        alo, ahi = a[0]
+        lo_idx, hi_idx = 0, nb
+        while lo_idx < hi_idx:
+            mid = (lo_idx + hi_idx) >> 1
+            if b[mid][1] <= alo:
+                lo_idx = mid + 1
+            else:
+                hi_idx = mid
+        total = 0
+        j = lo_idx
+        while j < nb and b[j][0] < ahi:
+            b0, b1 = b[j]
+            lo = alo if alo > b0 else b0
+            hi = ahi if ahi < b1 else b1
+            if lo < hi:
+                total += hi - lo
+            j += 1
+        return total
+    if nb == 1 and na > 8:
+        blo, bhi = b[0]
+        lo_idx, hi_idx = 0, na
+        while lo_idx < hi_idx:
+            mid = (lo_idx + hi_idx) >> 1
+            if a[mid][1] <= blo:
+                lo_idx = mid + 1
+            else:
+                hi_idx = mid
+        total = 0
+        i = lo_idx
+        while i < na and a[i][0] < bhi:
+            a0, a1 = a[i]
+            lo = a0 if a0 > blo else blo
+            hi = a1 if a1 < bhi else bhi
+            if lo < hi:
+                total += hi - lo
+            i += 1
+        return total
+    i = j = total = 0
+    while i < na and j < nb:
+        a0, a1 = a[i]
+        b0, b1 = b[j]
+        lo = a0 if a0 > b0 else b0
+        hi = a1 if a1 < b1 else b1
+        if lo < hi:
+            total += hi - lo
+        if a1 < b1:
+            i += 1
+        else:
+            j += 1
+    return total
 
 
 class _SpanIndex:
     """O(log N) lookup of merged spans (bisect over sorted starts)."""
 
-    def __init__(self, intervals):
-        self.intervals = merged(intervals)
+    def __init__(self, intervals, *, already_merged=False):
+        self.intervals = list(intervals) if already_merged else merged(intervals)
         self.starts = [a for a, _ in self.intervals]
 
     def covers(self, lo, hi):
@@ -347,11 +502,20 @@ class _SpanIndex:
         return i >= 0 and self.intervals[i][1] >= hi
 
     def overlap(self, lo, hi):
-        i = max(0, bisect_right(self.starts, lo) - 1)
+        intervals = self.intervals
+        n_iv = len(intervals)
+        if not n_iv:
+            return 0
+        i = bisect_right(self.starts, lo) - 1
+        if i < 0:
+            i = 0
         total = 0
-        while i < len(self.intervals) and self.intervals[i][0] < hi:
-            a, b = self.intervals[i]
-            total += max(0, min(b, hi) - max(a, lo))
+        while i < n_iv and intervals[i][0] < hi:
+            a, b = intervals[i]
+            ov_lo = a if a > lo else lo
+            ov_hi = b if b < hi else hi
+            if ov_hi > ov_lo:
+                total += ov_hi - ov_lo
             i += 1
         return total
 
@@ -390,56 +554,351 @@ def _compatible(block, row):
     return jump if jump <= limit else None
 
 
+class _StrandChainIndex:
+    """Exact diagonal-bucketed block index for one (target, strand)."""
+
+    __slots__ = ("is_plus", "entries", "bucketed", "buckets", "bucket_min_fqe", "keys", "global_min_fqe")
+
+    def __init__(self, is_plus: bool):
+        self.is_plus = is_plus
+        # Entry format: [block, block_id, f_qe, diag, n_rows]
+        self.entries = []
+        self.bucketed = False
+        self.buckets = {}
+        self.bucket_min_fqe = {}
+        self.keys = []
+        self.global_min_fqe = 1 << 62
+
+    def _enable_buckets(self):
+        self.bucketed = True
+        buckets = self.buckets
+        min_fqe = self.bucket_min_fqe
+        bsize = _CHAIN_BUCKET_SIZE
+        for entry in self.entries:
+            bk = entry[3] // bsize
+            fqe = entry[2]
+            if bk not in buckets:
+                buckets[bk] = [entry]
+                min_fqe[bk] = fqe
+            else:
+                buckets[bk].append(entry)
+                if fqe < min_fqe[bk]:
+                    min_fqe[bk] = fqe
+        self.keys = sorted(buckets)
+
+    def add_existing(self, block, block_id: int):
+        last = block.frontier
+        fqe = last[QE]
+        diag = (last[TE] - fqe) if self.is_plus else (last[TS] + fqe)
+        entry = [block, block_id, fqe, diag, len(block.rows)]
+        self.entries.append(entry)
+        if fqe < self.global_min_fqe:
+            self.global_min_fqe = fqe
+        if self.bucketed:
+            bk = diag // _CHAIN_BUCKET_SIZE
+            if bk not in self.buckets:
+                self.buckets[bk] = [entry]
+                self.bucket_min_fqe[bk] = fqe
+                insort(self.keys, bk)
+            else:
+                self.buckets[bk].append(entry)
+                if fqe < self.bucket_min_fqe[bk]:
+                    self.bucket_min_fqe[bk] = fqe
+        elif len(self.entries) > _CHAIN_BUCKET_THRESHOLD:
+            self._enable_buckets()
+        return entry
+
+    def append_to_entry(self, entry, row):
+        block = entry[0]
+        block.rows.append(row)
+        entry[4] = len(block.rows)
+        if block.frontier is None or row[QE] > block.frontier[QE]:
+            block.frontier = row
+            new_fqe = row[QE]
+            new_diag = (row[TE] - new_fqe) if self.is_plus else (row[TS] + new_fqe)
+            old_diag = entry[3]
+            entry[2] = new_fqe
+            entry[3] = new_diag
+            if new_fqe < self.global_min_fqe:
+                self.global_min_fqe = new_fqe
+            if self.bucketed:
+                bsize = _CHAIN_BUCKET_SIZE
+                old_bk = old_diag // bsize
+                new_bk = new_diag // bsize
+                if new_bk != old_bk:
+                    old_list = self.buckets[old_bk]
+                    old_list.remove(entry)
+                    if not old_list:
+                        del self.buckets[old_bk]
+                        del self.bucket_min_fqe[old_bk]
+                        del self.keys[bisect_left(self.keys, old_bk)]
+                    if new_bk not in self.buckets:
+                        self.buckets[new_bk] = [entry]
+                        self.bucket_min_fqe[new_bk] = new_fqe
+                        insort(self.keys, new_bk)
+                    else:
+                        self.buckets[new_bk].append(entry)
+                        if new_fqe < self.bucket_min_fqe[new_bk]:
+                            self.bucket_min_fqe[new_bk] = new_fqe
+                elif new_fqe < self.bucket_min_fqe[old_bk]:
+                    self.bucket_min_fqe[old_bk] = new_fqe
+
+    def find_best(self, qs, qe, d_row, inv_len, best_jump, best_neg_len, best_id, best_entry, best_index):
+        if not self.entries:
+            return best_jump, best_neg_len, best_id, best_entry, best_index
+        max_fqe = qs + MERGE_DIST
+        jfloor = JUMP_FLOOR
+        if not self.bucketed:
+            for e in self.entries:
+                f_qe = e[2]
+                if f_qe > max_fqe:
+                    continue
+                jump = d_row - e[3]
+                if jump < 0:
+                    jump = -jump
+                if best_entry is not None and jump > best_jump:
+                    continue
+                qgap = qs - f_qe
+                limit = (qgap << 1) if qgap > 0 else 0
+                if limit < jfloor:
+                    limit = jfloor
+                if inv_len > limit:
+                    limit = inv_len
+                if jump <= limit:
+                    neg_len = -e[4]
+                    bid = e[1]
+                    if (best_entry is None
+                            or jump < best_jump
+                            or (jump == best_jump and (neg_len < best_neg_len or (neg_len == best_neg_len and bid < best_id)))):
+                        best_jump, best_neg_len, best_id, best_entry, best_index = jump, neg_len, bid, e, self
+            return best_jump, best_neg_len, best_id, best_entry, best_index
+
+        max_qgap = qs - self.global_min_fqe
+        global_limit = (max_qgap << 1) if max_qgap > 0 else 0
+        if global_limit < jfloor:
+            global_limit = jfloor
+        if inv_len > global_limit:
+            global_limit = inv_len
+        bsize = _CHAIN_BUCKET_SIZE
+        b0 = d_row // bsize
+        keys = self.keys
+        buckets = self.buckets
+        min_fqe_map = self.bucket_min_fqe
+        n_keys = len(keys)
+        idx = bisect_left(keys, b0)
+
+        # Scan right from b0 (including b0 if present).
+        r = idx
+        while r < n_keys:
+            bk = keys[r]
+            min_dist = (bk * bsize - d_row) if bk > b0 else 0
+            if min_dist > global_limit or (best_entry is not None and min_dist > best_jump):
+                break
+            bk_fqe = min_fqe_map[bk]
+            if bk_fqe <= max_fqe:
+                bk_qgap = qs - bk_fqe
+                bk_limit = (bk_qgap << 1) if bk_qgap > 0 else 0
+                if bk_limit < jfloor:
+                    bk_limit = jfloor
+                if inv_len > bk_limit:
+                    bk_limit = inv_len
+                if min_dist <= bk_limit:
+                    for e in buckets[bk]:
+                        f_qe = e[2]
+                        if f_qe > max_fqe:
+                            continue
+                        jump = d_row - e[3]
+                        if jump < 0:
+                            jump = -jump
+                        if best_entry is not None and jump > best_jump:
+                            continue
+                        qgap = qs - f_qe
+                        limit = (qgap << 1) if qgap > 0 else 0
+                        if limit < jfloor:
+                            limit = jfloor
+                        if inv_len > limit:
+                            limit = inv_len
+                        if jump <= limit:
+                            neg_len = -e[4]
+                            bid = e[1]
+                            if (best_entry is None
+                                    or jump < best_jump
+                                    or (jump == best_jump and (neg_len < best_neg_len or (neg_len == best_neg_len and bid < best_id)))):
+                                best_jump, best_neg_len, best_id, best_entry, best_index = jump, neg_len, bid, e, self
+            r += 1
+
+        # Scan left from b0 - 1.
+        left = idx - 1
+        while left >= 0:
+            bk = keys[left]
+            min_dist = d_row - ((bk + 1) * bsize - 1)
+            if min_dist > global_limit or (best_entry is not None and min_dist > best_jump):
+                break
+            bk_fqe = min_fqe_map[bk]
+            if bk_fqe <= max_fqe:
+                bk_qgap = qs - bk_fqe
+                bk_limit = (bk_qgap << 1) if bk_qgap > 0 else 0
+                if bk_limit < jfloor:
+                    bk_limit = jfloor
+                if inv_len > bk_limit:
+                    bk_limit = inv_len
+                if min_dist <= bk_limit:
+                    for e in buckets[bk]:
+                        f_qe = e[2]
+                        if f_qe > max_fqe:
+                            continue
+                        jump = d_row - e[3]
+                        if jump < 0:
+                            jump = -jump
+                        if best_entry is not None and jump > best_jump:
+                            continue
+                        qgap = qs - f_qe
+                        limit = (qgap << 1) if qgap > 0 else 0
+                        if limit < jfloor:
+                            limit = jfloor
+                        if inv_len > limit:
+                            limit = inv_len
+                        if jump <= limit:
+                            neg_len = -e[4]
+                            bid = e[1]
+                            if (best_entry is None
+                                    or jump < best_jump
+                                    or (jump == best_jump and (neg_len < best_neg_len or (neg_len == best_neg_len and bid < best_id)))):
+                                best_jump, best_neg_len, best_id, best_entry, best_index = jump, neg_len, bid, e, self
+            left -= 1
+
+        return best_jump, best_neg_len, best_id, best_entry, best_index
+
+
 def chain_blocks(rows):
     """SV-tolerant collinear chaining (split on jumps > max(1 Mb, 2*qgap) or untagged strand flips)."""
+    if not rows:
+        return []
     blocks = []
     by_target = defaultdict(list)
-    for row in sorted(rows, key=lambda r: (r[T], r[QS], r[QE], r[TS], r[TE], r[ST], r[MQ])):
+    for row in rows:
         by_target[row[T]].append(row)
     for target in sorted(by_target):
+        t_rows = by_target[target]
+        t_rows.sort(key=_CHAIN_ROW_KEY)
         open_blocks = []
-        for row in by_target[target]:
-            best = None
-            for block in open_blocks:
-                jump = _compatible(block, row)
-                if jump is not None:
-                    key = (jump, -len(block.rows))
-                    if best is None or key < best[0]:
-                        best = (key, block)
-            if best is None:
-                block = _Block(target, row[ST])
-                block.add(row)
+        plus_idx = _StrandChainIndex(True)
+        minus_idx = _StrandChainIndex(False)
+        for row in t_rows:
+            qs = row[QS]
+            qe = row[QE]
+            st = row[ST]
+            inv = row[INV]
+            inv_len = (qe - qs) if inv else 0
+            best_jump = best_neg_len = best_id = 0
+            best_entry = best_index = None
+            if st == "+" or inv:
+                best_jump, best_neg_len, best_id, best_entry, best_index = plus_idx.find_best(
+                    qs, qe, row[TS] - qs, inv_len, best_jump, best_neg_len, best_id, best_entry, best_index,
+                )
+            if st == "-" or inv:
+                best_jump, best_neg_len, best_id, best_entry, best_index = minus_idx.find_best(
+                    qs, qe, row[TE] + qs, inv_len, best_jump, best_neg_len, best_id, best_entry, best_index,
+                )
+            if best_entry is None:
+                block = _Block(target, st, [row], row)
+                bid = len(open_blocks)
                 open_blocks.append(block)
+                if st == "+":
+                    plus_idx.add_existing(block, bid)
+                else:
+                    minus_idx.add_existing(block, bid)
             else:
-                best[1].add(row)
+                best_index.append_to_entry(best_entry, row)
         blocks.extend(open_blocks)
     return blocks
 
 
 def attach_window_rows(blocks, window_rows):
     """Window rows may extend existing native arms, never mint a new arm."""
-    for row in sorted(window_rows, key=lambda r: (r[T], r[QS], r[QE], r[TS])):
-        best = None
-        for block in blocks:
-            jump = _compatible(block, row)
-            if jump is not None and (best is None or (jump, -len(block.rows)) < best[0]):
-                best = ((jump, -len(block.rows)), block)
-        if best is not None:
-            best[1].add(row)
+    if not window_rows or not blocks:
+        return
+    indices = {}
+    for bid, block in enumerate(blocks):
+        pair = indices.get(block.t)
+        if pair is None:
+            pair = (_StrandChainIndex(True), _StrandChainIndex(False))
+            indices[block.t] = pair
+        (pair[0] if block.strand == "+" else pair[1]).add_existing(block, bid)
+    for row in sorted(window_rows, key=_WINDOW_ROW_KEY):
+        pair = indices.get(row[T])
+        if pair is None:
+            continue
+        qs = row[QS]
+        qe = row[QE]
+        st = row[ST]
+        inv = row[INV]
+        inv_len = (qe - qs) if inv else 0
+        best_jump = best_neg_len = best_id = 0
+        best_entry = best_index = None
+        if st == "+" or inv:
+            best_jump, best_neg_len, best_id, best_entry, best_index = pair[0].find_best(
+                qs, qe, row[TS] - qs, inv_len, best_jump, best_neg_len, best_id, best_entry, best_index,
+            )
+        if st == "-" or inv:
+            best_jump, best_neg_len, best_id, best_entry, best_index = pair[1].find_best(
+                qs, qe, row[TE] + qs, inv_len, best_jump, best_neg_len, best_id, best_entry, best_index,
+            )
+        if best_entry is not None:
+            best_index.append_to_entry(best_entry, row)
 
 
-def _identity(rows, region=None):
-    index = _SpanIndex(region) if region is not None else None
+def _identity_merged(rows, merged_region):
+    index = _SpanIndex(merged_region, already_merged=True)
     total = weight = 0
     for row in rows:
-        if index is None:
-            w = row[QE] - row[QS]
-        else:
-            w = index.overlap(row[QS], row[QE])
+        w = index.overlap(row[QS], row[QE])
         if w > 0:
             total += w * row[ID]
             weight += w
     return (total // weight) if weight else 0
+
+
+def _identity(rows, region=None):
+    if region is None:
+        total = weight = 0
+        for row in rows:
+            w = row[QE] - row[QS]
+            if w > 0:
+                total += w * row[ID]
+                weight += w
+        return (total // weight) if weight else 0
+    index = _SpanIndex(region)
+    total = weight = 0
+    for row in rows:
+        w = index.overlap(row[QS], row[QE])
+        if w > 0:
+            total += w * row[ID]
+            weight += w
+    return (total // weight) if weight else 0
+
+
+def _arm_identity_in_region(arm, region):
+    if len(region) == 1:
+        rlo, rhi = region[0]
+        if rlo <= arm.q_lo and arm.q_hi <= rhi:
+            return arm.identity
+        total = weight = 0
+        for row in arm.rows:
+            lo = row[QS]
+            hi = row[QE]
+            if lo < rlo:
+                lo = rlo
+            if hi > rhi:
+                hi = rhi
+            if hi > lo:
+                w = hi - lo
+                total += w * row[ID]
+                weight += w
+        return (total // weight) if weight else 0
+    if len(region) == len(arm.intervals) and tuple(region) == arm.intervals:
+        return arm.identity
+    return _identity_merged(arm.rows, region)
 
 
 @dataclass
@@ -466,10 +925,37 @@ class Arm:
 
 
 def _arm(block):
-    intervals = tuple(merged((r[QS], r[QE]) for r in block.rows))
-    return Arm(block.t, block.strand, intervals, tuple(block.rows), sum(b - a for a, b in intervals),
-               _identity(block.rows), min(r[QS] for r in block.rows), max(r[QE] for r in block.rows),
-               min(r[TS] for r in block.rows), max(r[TE] for r in block.rows), all(r[WIN] for r in block.rows))
+    rows = block.rows
+    if len(rows) == 1:
+        r = rows[0]
+        qs, qe = r[QS], r[QE]
+        return Arm(block.t, block.strand, ((qs, qe),), (r,), qe - qs, r[ID], qs, qe, r[TS], r[TE], r[WIN])
+    ivs = []
+    total_id = weight = 0
+    r_lo = rows[0][TS]
+    r_hi = rows[0][TE]
+    win_only = True
+    for r in rows:
+        qs, qe = r[QS], r[QE]
+        ivs.append((qs, qe))
+        w = qe - qs
+        if w > 0:
+            total_id += w * r[ID]
+            weight += w
+        ts, te = r[TS], r[TE]
+        if ts < r_lo:
+            r_lo = ts
+        if te > r_hi:
+            r_hi = te
+        if not r[WIN]:
+            win_only = False
+    intervals = tuple(merged(ivs))
+    support = sum(b - a for a, b in intervals)
+    return Arm(
+        block.t, block.strand, intervals, tuple(rows), support,
+        (total_id // weight) if weight else 0,
+        intervals[0][0], intervals[-1][1], r_lo, r_hi, win_only,
+    )
 
 
 def _rank(arm):
@@ -480,34 +966,63 @@ def _compete(arms, shadows, multipart):
     """Paired-identity competition on shared query bases across chromosomes."""
     margin = int(COMP_ID_MARGIN * PPM)
     ties = []
-    for i, a in enumerate(arms):
-        for b in arms[i + 1:]:
-            if a.t == b.t:
-                continue
-            shared = _intersect_bp(a.intervals, b.intervals)
-            if shared <= 0 or shared < CO_MAPPING_OVERLAP * min(a.support, b.support):
-                continue
-            region = _intersection(a.intervals, b.intervals)
-            ida, idb = _identity(a.rows, region), _identity(b.rows, region)
-            if ida - idb > margin:
-                b.status = "beaten"
-            elif idb - ida > margin:
-                a.status = "beaten"
-            else:
-                ties.append((a, b))
-    if multipart:
+    n_arms = len(arms)
+    if n_arms > 1:
+        ordered = sorted(arms, key=lambda x: (x.q_lo, x.q_hi)) if n_arms > 16 else arms
+        is_sorted = n_arms > 16
+        for i in range(n_arms - 1):
+            a = ordered[i]
+            a_lo, a_hi, a_t, a_sup = a.q_lo, a.q_hi, a.t, a.support
+            for j in range(i + 1, n_arms):
+                b = ordered[j]
+                if is_sorted and b.q_lo >= a_hi:
+                    break
+                if a_t == b.t:
+                    continue
+                need = CO_MAPPING_OVERLAP * (a_sup if a_sup < b.support else b.support)
+                ov_hi = a_hi if a_hi < b.q_hi else b.q_hi
+                ov_lo = a_lo if a_lo > b.q_lo else b.q_lo
+                if ov_hi - ov_lo < need:
+                    continue
+                region = _intersection(a.intervals, b.intervals)
+                if not region:
+                    continue
+                shared = sum(hi - lo for lo, hi in region)
+                if shared <= 0 or shared < need:
+                    continue
+                ida = _arm_identity_in_region(a, region)
+                idb = _arm_identity_in_region(b, region)
+                if ida - idb > margin:
+                    b.status = "beaten"
+                elif idb - ida > margin:
+                    a.status = "beaten"
+                else:
+                    ties.append((a, b))
+    if multipart and shadows and arms:
         # A multi-part index only knows MAPQ within each part: an untrusted
         # row of comparable identity on another chromosome is a cross-part
         # repeat, so the region abstains instead of trusting the MAPQ.
+        shadows_desc = sorted(shadows, key=lambda s: -s.support)
         for arm in arms:
-            for shadow in shadows:
-                if shadow.t == arm.t:
+            need = CO_MAPPING_OVERLAP * arm.support
+            a_lo, a_hi, a_t = arm.q_lo, arm.q_hi, arm.t
+            for shadow in shadows_desc:
+                if shadow.support < need:
+                    break
+                if shadow.t == a_t:
                     continue
-                shared = _intersect_bp(arm.intervals, shadow.intervals)
-                if shared and shared >= CO_MAPPING_OVERLAP * arm.support:
-                    region = _intersection(arm.intervals, shadow.intervals)
-                    if _identity(shadow.rows, region) >= _identity(arm.rows, region) - margin:
+                ov_hi = a_hi if a_hi < shadow.q_hi else shadow.q_hi
+                ov_lo = a_lo if a_lo > shadow.q_lo else shadow.q_lo
+                if ov_hi - ov_lo < need:
+                    continue
+                region = _intersection(arm.intervals, shadow.intervals)
+                if not region:
+                    continue
+                shared = sum(hi - lo for lo, hi in region)
+                if shared and shared >= need:
+                    if _arm_identity_in_region(shadow, region) >= _arm_identity_in_region(arm, region) - margin:
                         arm.status = "shadowed"
+                        break
     groups = []
     parent = {}
 
@@ -580,20 +1095,72 @@ def _chr_summary(rows, n):
                 anchor_start=_weighted_median(anchors))
 
 
-def mount_targets(rows, length, cuts=()):
+def _place_contig_target(rows, length, *, trusted_only=False):
+    """Exact target chromosome selected by ``place_contig`` without collinear block merging."""
+    by_target = defaultdict(list)
+    by_target_strand = defaultdict(lambda: defaultdict(list))
+    for r in rows:
+        if not trusted_only:
+            mq = r[MQ]
+            if not ((10 <= mq < 255) or (mq == 255 and r[WIN])):
+                continue
+        iv = (r[QS], r[QE])
+        t = r[T]
+        by_target[t].append(iv)
+        by_target_strand[t][r[ST]].append(iv)
+    if not by_target:
+        return None
+    best_target = -1
+    winner = None
+    tie = False
+    for t, ivs in by_target.items():
+        score = union_bp(ivs)
+        if score > best_target:
+            best_target = score
+            winner = t
+            tie = False
+        elif score == best_target:
+            tie = True
+    if tie or 2 * best_target <= length:
+        return None
+    best_strand = -1
+    strand_tie = False
+    for ivs in by_target_strand[winner].values():
+        score = union_bp(ivs)
+        if score > best_strand:
+            best_strand = score
+            strand_tie = False
+        elif score == best_strand:
+            strand_tie = True
+    if strand_tie:
+        return None
+    return winner
+
+
+def mount_targets(rows, length, cuts=(), *, _trusted_only=False):
     """Exactly ``place_contig`` per certified arm (query clipping only decides the target)."""
-    hits = [(r[QS], r[QE], r[ST], r[T], r[TS], r[TE], r[MQ], r[WIN]) for r in rows]
+    if not rows:
+        return []
     targets = set()
-    for arm in certified_arms(length, list(cuts)) if cuts else ():
-        clipped = [(max(h[0], arm.start), min(h[1], arm.end), *h[2:]) for h in hits
-                   if max(h[0], arm.start) < min(h[1], arm.end)]
-        located = place_contig(clipped, arm.end - arm.start)
-        if located:
-            targets.add(located[0])
-    if not cuts:
-        located = place_contig(hits, length)
-        if located:
-            targets.add(located[0])
+    if cuts:
+        trusted_rows = rows if _trusted_only else [r for r in rows if (10 <= r[MQ] < 255) or (r[MQ] == 255 and r[WIN])]
+        if not trusted_rows:
+            return []
+        for arm in certified_arms(length, list(cuts)):
+            a_start, a_end = arm.start, arm.end
+            clipped = []
+            for r in trusted_rows:
+                qs = r[QS] if r[QS] > a_start else a_start
+                qe = r[QE] if r[QE] < a_end else a_end
+                if qs < qe:
+                    clipped.append((qs, qe, r[ST], r[T], r[TS], r[TE], r[MQ], r[WIN]))
+            located = _place_contig_target(clipped, a_end - a_start, trusted_only=True)
+            if located is not None:
+                targets.add(located)
+    else:
+        located = _place_contig_target(rows, length, trusted_only=_trusted_only)
+        if located is not None:
+            targets.add(located)
     return sorted(targets)
 
 
@@ -609,14 +1176,32 @@ def _loci_and_junctions(survivors, groups, n):
     for a in survivors:
         if id(a) not in grouped:
             loci.append(dict(chrs=[a.t], kind="exclusive", intervals=list(a.intervals), roles=[a.role]))
-    events = sorted({0, n, *(p for locus in loci for iv in locus["intervals"] for p in iv)})
-    indexes = [_SpanIndex(locus["intervals"]) for locus in loci]
+    starts_at = defaultdict(list)
+    ends_at = defaultdict(list)
+    coord_set = {0, n}
+    for i, locus in enumerate(loci):
+        for a, b in locus["intervals"]:
+            coord_set.add(a)
+            coord_set.add(b)
+            if a < b:
+                starts_at[a].append(i)
+                ends_at[b].append(i)
+    events = sorted(coord_set)
+    active = set()
     runs = []
-    for lo, hi in zip(events, events[1:]):
+    for k in range(len(events) - 1):
+        lo = events[k]
+        hi = events[k + 1]
+        if lo in ends_at:
+            for idx in ends_at[lo]:
+                active.discard(idx)
+        if lo in starts_at:
+            for idx in starts_at[lo]:
+                active.add(idx)
         if lo >= hi:
             continue
-        owners = [i for i, index in enumerate(indexes) if index.covers(lo, hi)]
-        label = owners[0] if len(owners) == 1 else (None if not owners else -1)
+        n_act = len(active)
+        label = next(iter(active)) if n_act == 1 else (None if n_act == 0 else -1)
         if runs and runs[-1][2] == label:
             runs[-1][1] = hi
         else:
@@ -632,12 +1217,24 @@ def _loci_and_junctions(survivors, groups, n):
         locus["cores"] = []
     bounds = [0, *[p for j in junctions for p in j], n]
     zone_edges = [(bounds[k], bounds[k + 1]) for k in range(0, len(bounds), 2)]
+    owned_idx = 0
+    n_owned = len(owned)
     for zlo, zhi in zone_edges:
-        inside = [r for r in owned if zlo <= r[0] and r[1] <= zhi]
-        if not inside:
+        while owned_idx < n_owned and owned[owned_idx][0] < zlo:
+            owned_idx += 1
+        first_run = None
+        last_run = None
+        scan = owned_idx
+        while scan < n_owned and owned[scan][1] <= zhi:
+            if first_run is None:
+                first_run = owned[scan]
+            last_run = owned[scan]
+            scan += 1
+        owned_idx = scan
+        if first_run is None:
             continue
-        owner = inside[0][2]
-        clo, chi = inside[0][0], inside[-1][1]
+        owner = first_run[2]
+        clo, chi = first_run[0], last_run[1]
         if clo - zlo <= EDGE_SLACK_BP and zlo == 0:
             clo = 0
         if zhi - chi <= EDGE_SLACK_BP and zhi == n:
@@ -650,32 +1247,91 @@ def _loci_and_junctions(survivors, groups, n):
     return loci, junctions
 
 
+def _build_pruned_shadows(untrusted_rows, live):
+    """Build only shadow arms on chromosomes capable of meeting CO_MAPPING_OVERLAP for some live arm."""
+    if not untrusted_rows or not live:
+        return []
+    by_chr = defaultdict(list)
+    for r in untrusted_rows:
+        by_chr[r[T]].append(r)
+    shadows = []
+    for chrom, c_rows in by_chr.items():
+        min_other = None
+        for arm in live:
+            if arm.t != chrom:
+                if min_other is None or arm.support < min_other:
+                    min_other = arm.support
+        if min_other is None:
+            continue
+        need = CO_MAPPING_OVERLAP * min_other
+        raw_bp = 0
+        for r in c_rows:
+            raw_bp += r[QE] - r[QS]
+        if raw_bp < need:
+            continue
+        if union_bp((r[QS], r[QE]) for r in c_rows) < need:
+            continue
+        for block in chain_blocks(c_rows):
+            b_raw = 0
+            for r in block.rows:
+                b_raw += r[QE] - r[QS]
+            if b_raw < need:
+                continue
+            shadow = _arm(block)
+            if shadow.support >= need:
+                shadows.append(shadow)
+    return shadows
+
+
 def classify_contig(dataset, contig, length, rows, *, multipart=False, cuts=()):
-    rows = sorted(rows, key=lambda r: (r[QS], r[QE], r[T], r[ST], r[TS], r[TE], r[MQ], r[WIN], r[INV], r[BLOCK], r[ID]))
+    if not rows:
+        return LocalityProfile(dataset, contig, length, "unaligned", [], [], [], [], [], [], {})
+    rows = sorted(rows, key=_ROW_ORDER_KEY)
     hit_chrs = sorted({r[T] for r in rows})
-    mount = mount_targets(rows, length, cuts)
-    trusted = [r for r in rows if _trusted_hit(r[MQ], r[WIN])]
-    native = [r for r in trusted if not r[WIN]]
+    trusted = []
+    native = []
+    window_trusted = []
+    untrusted_native = [] if multipart else None
+    for r in rows:
+        mq = r[MQ]
+        win = r[WIN]
+        if (10 <= mq < 255) or (mq == 255 and win):
+            trusted.append(r)
+            if win:
+                window_trusted.append(r)
+            else:
+                native.append(r)
+        elif multipart and not win:
+            untrusted_native.append(r)
+    mount = mount_targets(trusted, length, cuts, _trusted_only=True)
     if native:
         blocks = chain_blocks(native)
-        attach_window_rows(blocks, [r for r in trusted if r[WIN]])
+        if window_trusted:
+            attach_window_rows(blocks, window_trusted)
     else:
         blocks = chain_blocks(trusted)
     arms = sorted((_arm(b) for b in blocks), key=_rank)
-    shadows = [_arm(b) for b in chain_blocks([r for r in rows if not r[WIN] and not _trusted_hit(r[MQ], False)])] if multipart else []
     # Duplicate same-chromosome alignments of one locus are absorbed by the larger.
-    for i, a in enumerate(arms):
-        for b in arms[:i]:
-            if b.status == "survivor" and a.t == b.t and _intersect_bp(a.intervals, b.intervals) >= CO_MAPPING_OVERLAP * a.support:
+    survivors_by_chr = defaultdict(list)
+    for a in arms:
+        need = CO_MAPPING_OVERLAP * a.support
+        a_lo, a_hi = a.q_lo, a.q_hi
+        absorbed = False
+        for b in survivors_by_chr[a.t]:
+            ov_hi = a_hi if a_hi < b.q_hi else b.q_hi
+            ov_lo = a_lo if a_lo > b.q_lo else b.q_lo
+            if (need <= 0 or ov_hi - ov_lo >= need) and _intersect_bp(a.intervals, b.intervals) >= need:
                 a.status = "absorbed"
+                absorbed = True
                 break
+        if not absorbed:
+            survivors_by_chr[a.t].append(a)
     live = [a for a in arms if a.status == "survivor"]
+    shadows = _build_pruned_shadows(untrusted_native, live) if multipart else []
     groups = _compete(live, shadows, multipart)
     survivors = sorted((a for a in live if a.status == "survivor"), key=_rank)
     cls = None
-    if not rows:
-        cls = "unaligned"
-    elif not survivors or survivors[0].support < MIN_PRIMARY_ARM_BP:
+    if not survivors or survivors[0].support < MIN_PRIMARY_ARM_BP:
         cls = "short_or_repeat_abstain"
     primary = survivors[0] if survivors else None
     if primary is not None:
@@ -933,11 +1589,250 @@ def build_document(profiles, axes, datasets):
         parameters=PARAMETERS,
         axes=list(axes),
         datasets={ds: datasets[ds] for ds in sorted(datasets)},
-        contigs=[profiles[key].doc() for key in sorted(profiles)],
+        contigs=[
+            profiles[key].doc() if hasattr(profiles[key], "doc") else profiles[key]
+            for key in sorted(profiles)
+        ],
     )
 
 
-def build_reference_locality(pafs, lengths, axes, *, scopes=None, cuts=None, paf_digests=None):
+def _parse_positive_int(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed >= 1 else None
+
+
+def _available_cpus():
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return max(1, os.cpu_count() or 1)
+
+
+def _resolve_workers(threads=None):
+    if threads is not None:
+        parsed = _parse_positive_int(threads)
+        return max(1, min(parsed or 1, MAX_WORKERS))
+    avail = _available_cpus()
+    for env_name in ("GPM_TASK_THREADS", "GPM_RUN_THREADS", "OMP_NUM_THREADS"):
+        parsed = _parse_positive_int(os.environ.get(env_name))
+        if parsed is not None:
+            return max(1, min(parsed, avail, MAX_WORKERS))
+    return max(1, min(avail, MAX_WORKERS))
+
+
+def _classify_contig_batch(batch):
+    return [
+        (q, classify_contig(ds, q, length, q_rows, multipart=multipart, cuts=cuts).doc())
+        for ds, q, length, q_rows, multipart, cuts in batch
+    ]
+
+
+def _stream_paf_rows(path, expected, axis_set, axis_lengths, ds, *, compute_digest=False, subset_only=False):
+    """Stream one PAF file with pre-filtering, interned names, and optional exact SHA-256."""
+    rows = defaultdict(list)
+    observed = set()
+    expected_b = {q.encode("utf-8"): (q, n) for q, n in expected.items()}
+    if axis_set is not None:
+        axis_b = {
+            t.encode("utf-8"): (t, axis_lengths[t] if axis_lengths is not None else None)
+            for t in axis_set
+        }
+        axis_cache = None
+    else:
+        axis_b = None
+        axis_cache = {}
+    strand_map = _STRAND_BYTES
+    hasher = sha256() if compute_digest else None
+
+    def process_line(raw):
+        if not raw:
+            return
+        b0 = raw[0]
+        if b0 == 35:
+            return
+        if b0 <= 32 and not raw.strip():
+            return
+        if subset_only:
+            tab0 = raw.find(b"\t")
+            if tab0 < 0:
+                return
+            q_info = expected_b.get(raw[:tab0])
+            if q_info is None:
+                return
+            fields = raw.split(b"\t", 12)
+            if len(fields) < 12:
+                raise LocalityError("PAF requires twelve mandatory columns")
+        else:
+            fields = raw.split(b"\t", 12)
+            if len(fields) < 12:
+                raise LocalityError("PAF requires twelve mandatory columns")
+            q_info = expected_b.get(fields[0])
+            if q_info is None:
+                return
+        if axis_b is not None:
+            t_info = axis_b.get(fields[5])
+            if t_info is None:
+                return
+            t, expected_tl = t_info
+        else:
+            tb = fields[5]
+            t = axis_cache.get(tb)
+            if t is None:
+                t = tb.decode()
+                axis_cache[tb] = t
+            expected_tl = None
+        q, expected_ql = q_info
+        observed.add(t)
+        ql = int(fields[1])
+        tl = int(fields[6])
+        if ql != expected_ql or (expected_tl is not None and tl != expected_tl):
+            raise LocalityError(f"PAF length differs from FASTA: {ds}:{q} vs {t}")
+        st = strand_map.get(fields[4])
+        if st is None:
+            return
+        qs = int(fields[2])
+        qe = int(fields[3])
+        if not (0 <= qs < qe <= ql):
+            return
+        ts = int(fields[7])
+        te = int(fields[8])
+        matches = int(fields[9])
+        block = int(fields[10])
+        mq = int(fields[11])
+        ident = None
+        if len(fields) > 12:
+            tail = fields[12]
+            value = _tag_tail(tail, b"de:f:", b"\tde:f:")
+            if value is None:
+                value = _tag_tail(tail, b"dv:f:", b"\tdv:f:")
+            if value is not None:
+                try:
+                    ident = 1.0 - float(value)
+                except ValueError:
+                    ident = None
+            tp = _tag_tail(tail, b"tp:A:", b"\ttp:A:")
+            inv = tp == b"I"
+            window = tail.startswith(b"zw:Z:gpm_window_") or (b"\tzw:Z:gpm_window_" in tail)
+        else:
+            inv = False
+            window = False
+        if ident is None:
+            ident = matches / block if block > 0 else 0.0
+        rows[q].append((
+            qs, qe, st, t, ts, te, mq, window, inv, block,
+            int(round(max(0.0, min(1.0, ident)) * PPM)),
+        ))
+
+    with Path(path).open("rb") as stream:
+        if hasher is not None:
+            buf = b""
+            while True:
+                chunk = stream.read(1 << 20)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+                lines = (buf + chunk).split(b"\n")
+                buf = lines.pop()
+                for raw in lines:
+                    process_line(raw)
+            if buf:
+                process_line(buf)
+        else:
+            for raw in stream:
+                process_line(raw)
+    return rows, observed, (hasher.hexdigest() if hasher is not None else None)
+
+
+def _classify_dataset_contigs(ds, expected, rows, multipart, cuts, workers):
+    """Classify all contigs of one dataset (serial or deterministic LPT multicore)."""
+    profiles = {}
+    non_empty = []
+    total_rows = 0
+    for q, length in expected.items():
+        q_rows = rows.get(q)
+        if not q_rows:
+            profiles[q] = dict(
+                dataset=ds, contig=q, length=length, cls="unaligned",
+                arms=[], others=[], junctions=[], loci=[], mount=[], hit_chrs=[], summary={},
+            )
+        else:
+            non_empty.append(q)
+            total_rows += len(q_rows)
+    if not non_empty:
+        return profiles
+
+    use_parallel = (
+        workers > 1
+        and total_rows >= PARALLEL_MIN_ROWS
+        and len(non_empty) >= PARALLEL_MIN_CONTIGS
+        and not multiprocessing.current_process().daemon
+    )
+    if use_parallel:
+        # LPT scheduling: heaviest contigs first to avoid straggler tails.
+        non_empty.sort(key=lambda q: (-len(rows[q]), q))
+        target_batch_rows = max(2_000, total_rows // (workers * 4))
+        batches = []
+        cur_batch = []
+        cur_rows = 0
+        for q in non_empty:
+            q_rows = rows.pop(q)
+            n_q = len(q_rows)
+            item = (ds, q, expected[q], q_rows, multipart, cuts.get((ds, q), ()))
+            if cur_batch and (cur_rows + n_q > target_batch_rows or len(cur_batch) >= 256):
+                batches.append(cur_batch)
+                cur_batch = [item]
+                cur_rows = n_q
+            else:
+                cur_batch.append(item)
+                cur_rows += n_q
+        if cur_batch:
+            batches.append(cur_batch)
+        pool_workers = min(workers, len(batches))
+        if pool_workers > 1:
+            mp_ctx = multiprocessing.get_context("fork") if "fork" in multiprocessing.get_all_start_methods() else None
+            try:
+                kwargs = {"max_workers": pool_workers}
+                if mp_ctx is not None:
+                    kwargs["mp_context"] = mp_ctx
+                with ProcessPoolExecutor(**kwargs) as executor:
+                    for batch_result in executor.map(_classify_contig_batch, batches):
+                        for q, doc in batch_result:
+                            profiles[q] = doc
+                return profiles
+            except (OSError, PermissionError):
+                for batch in batches:
+                    for q, doc in _classify_contig_batch(batch):
+                        profiles[q] = doc
+                return profiles
+        for batch in batches:
+            for q, doc in _classify_contig_batch(batch):
+                profiles[q] = doc
+        return profiles
+
+    for q in sorted(non_empty):
+        profiles[q] = classify_contig(
+            ds, q, expected[q], rows.pop(q, ()),
+            multipart=multipart, cuts=cuts.get((ds, q), ()),
+        ).doc()
+    return profiles
+
+
+def build_reference_locality(
+    pafs,
+    lengths,
+    axes,
+    *,
+    scopes=None,
+    cuts=None,
+    paf_digests=None,
+    threads=None,
+    computed_digests_out=None,
+):
     """Stream each dataset PAF once; classify every frozen source contig.
 
     ``pafs``: {dataset: Path}; ``lengths``: {(dataset, contig): length};
@@ -950,35 +1845,31 @@ def build_reference_locality(pafs, lengths, axes, *, scopes=None, cuts=None, paf
     observed = set()
     scopes = scopes or {}
     cuts = cuts or {}
+    workers = _resolve_workers(threads)
     profiles = {}
     datasets = {}
     by_dataset = defaultdict(dict)
     for (ds, q), n in lengths.items():
         by_dataset[ds][q] = n
+    compute_digest = computed_digests_out is not None
     for ds in sorted(by_dataset):
         expected = by_dataset[ds]
-        rows = defaultdict(list)
         path = pafs.get(ds)
         if path is not None:
-            with Path(path).open("rb") as stream:
-                for raw in stream:
-                    if not raw.strip() or raw.startswith(b"#"):
-                        continue
-                    q, ql, row, t, tl = parse_paf_row(raw)
-                    if q not in expected or (axis_set is not None and t not in axis_set):
-                        continue
-                    observed.add(t)
-                    if ql != expected[q] or (axis_lengths is not None and tl != axis_lengths[t]):
-                        raise LocalityError(f"PAF length differs from FASTA: {ds}:{q} vs {t}")
-                    if row[ST] not in ("+", "-") or not 0 <= row[QS] < row[QE] <= ql:
-                        continue
-                    rows[q].append(row)
+            rows, ds_observed, digest_hex = _stream_paf_rows(
+                path, expected, axis_set, axis_lengths, ds, compute_digest=compute_digest,
+            )
+            observed.update(ds_observed)
+            if compute_digest and digest_hex is not None:
+                computed_digests_out[ds] = digest_hex
+        else:
+            rows = defaultdict(list)
         default_parts = _size_parts(sum(axis_lengths.values())) if axis_lengths else 1
         scope = scopes.get(ds) or _scope("unspecified", None, 0, default_parts, None, "no_receipt")
         datasets[ds] = dict(scope=scope, **({"paf_sha256": paf_digests[ds]} if paf_digests and ds in paf_digests else {}))
-        for q in sorted(expected):
-            profiles[ds, q] = classify_contig(ds, q, expected[q], rows.pop(q, ()), multipart=bool(scope["multipart"]),
-                                              cuts=cuts.get((ds, q), ()))
+        ds_profiles = _classify_dataset_contigs(ds, expected, rows, bool(scope["multipart"]), cuts, workers)
+        for q, doc in ds_profiles.items():
+            profiles[ds, q] = doc
     return ReferenceLocality(build_document(profiles, axis_names if axis_names is not None else sorted(observed), datasets))
 
 
@@ -1008,7 +1899,213 @@ def reference_length_total(path):
     return sum(reference_lengths(path).values())
 
 
-def workspace_locality(root, lengths, axes, inputs, *, cuts=None):
+def _is_strict_verify():
+    try:
+        from runtime_verification import strict_verify
+    except ModuleNotFoundError:
+        try:
+            from ..runtime_verification import strict_verify
+        except (ImportError, ModuleNotFoundError):
+            return os.environ.get("CGAT_STRICT_VERIFY") == "1"
+    return strict_verify()
+
+
+def _lengths_sha256(lengths):
+    payload = canonical_json([[ds, q, int(n)] for (ds, q), n in sorted(lengths.items())]).encode("utf-8")
+    return sha256(payload).hexdigest()
+
+
+def _normalize_cuts(cuts):
+    if not cuts:
+        return []
+    out = []
+    for (ds, q), edges in sorted(cuts.items()):
+        if edges:
+            out.append([ds, q, [[int(a), int(b)] for a, b in edges]])
+    return out
+
+
+def locality_cache_path(root):
+    from .stage_io import workspace_join
+
+    return workspace_join(Path(root), LOCALITY_CACHE_RELPATH)
+
+
+def write_locality_cache(root, locality, lengths, axes, paf_digests, scopes, *, cuts=None):
+    """Atomically write a hash-bound workspace locality cache under grt/cache/ (skipped in strict mode)."""
+    if _is_strict_verify():
+        return None
+    if not paf_digests or not scopes:
+        return None
+    try:
+        dest = locality_cache_path(root)
+    except Exception:
+        return None
+    if dest.is_symlink():
+        return None
+    ds_keys = sorted({ds for ds, _ in lengths})
+    if any(ds not in paf_digests or ds not in scopes for ds in ds_keys):
+        return None
+    doc = dict(locality.document)
+    doc["datasets"] = {ds: dict(scope=scopes[ds], paf_sha256=paf_digests[ds]) for ds in ds_keys}
+    doc_bytes = (canonical_json(doc) + "\n").encode("utf-8")
+    doc_sha = sha256(doc_bytes).hexdigest()
+    axis_lengths = dict(axes) if isinstance(axes, dict) else None
+    envelope = {
+        "schema": LOCALITY_CACHE_SCHEMA,
+        "kernel": KERNEL,
+        "parameters": PARAMETERS,
+        "axes": list(axes),
+        "axis_lengths": axis_lengths,
+        "lengths_sha256": _lengths_sha256(lengths),
+        "datasets": {
+            ds: {"paf_sha256": paf_digests[ds], "scope": scopes[ds]}
+            for ds in ds_keys
+        },
+        "cuts": _normalize_cuts(cuts),
+        "locality_sha256": doc_sha,
+        "locality_document": doc,
+    }
+    tmp = None
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}.{id(envelope)}")
+        tmp.write_text(canonical_json(envelope) + "\n", encoding="utf-8", newline="")
+        os.replace(tmp, dest)
+        return dest
+    except OSError:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return None
+
+
+def _load_locality_cache(root, lengths, axes, pafs, digests, scopes, *, cuts=None):
+    """Load and cryptographically verify workspace locality cache; return None on any mismatch."""
+    if _is_strict_verify():
+        return None
+    try:
+        path = locality_cache_path(root)
+    except Exception:
+        return None
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    try:
+        data = json.loads(path.read_bytes())
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if (
+        data.get("schema") != LOCALITY_CACHE_SCHEMA
+        or data.get("kernel") != KERNEL
+        or data.get("parameters") != PARAMETERS
+    ):
+        return None
+    if data.get("lengths_sha256") != _lengths_sha256(lengths):
+        return None
+    req_axes = list(axes)
+    cached_axes = data.get("axes")
+    if (
+        not isinstance(cached_axes, list)
+        or len(cached_axes) != len(req_axes)
+        or set(cached_axes) != set(req_axes)
+    ):
+        return None
+    if isinstance(axes, dict) and data.get("axis_lengths") != dict(axes):
+        return None
+    ds_keys = sorted({ds for ds, _ in lengths})
+    expected_ds = {ds: {"paf_sha256": digests[ds], "scope": scopes[ds]} for ds in ds_keys}
+    if data.get("datasets") != expected_ds:
+        return None
+    doc = data.get("locality_document")
+    expected_loc_sha = data.get("locality_sha256")
+    if (
+        not isinstance(doc, dict)
+        or not isinstance(expected_loc_sha, str)
+        or doc.get("schema") != SCHEMA
+        or doc.get("kernel") != KERNEL
+        or doc.get("parameters") != PARAMETERS
+        or not isinstance(doc.get("contigs"), list)
+    ):
+        return None
+    expected_keys = sorted(lengths.keys())
+    try:
+        doc_keys = [(c["dataset"], c["contig"]) for c in doc["contigs"]]
+    except (KeyError, TypeError):
+        return None
+    if doc_keys != expected_keys:
+        return None
+
+    cached_cuts = data.get("cuts")
+    req_cuts = _normalize_cuts(cuts)
+    expected_doc_datasets = {ds: dict(scope=scopes[ds], paf_sha256=digests[ds]) for ds in ds_keys}
+
+    if cached_cuts == req_cuts and doc.get("axes") == req_axes and doc.get("datasets") == expected_doc_datasets:
+        try:
+            locality = ReferenceLocality(doc)
+        except (ValueError, LocalityError):
+            return None
+        if locality.digest != expected_loc_sha:
+            return None
+        return locality
+
+    actual_cached_sha = sha256((canonical_json(doc) + "\n").encode("utf-8")).hexdigest()
+    if actual_cached_sha != expected_loc_sha:
+        return None
+
+    if cached_cuts == req_cuts:
+        doc = dict(doc)
+        doc["axes"] = req_axes
+        doc["datasets"] = expected_doc_datasets
+        try:
+            return ReferenceLocality(doc)
+        except (ValueError, LocalityError):
+            return None
+
+    if cached_cuts == [] and req_cuts:
+        cut_by_ds = defaultdict(dict)
+        cut_edges = {}
+        for ds, q, edges in req_cuts:
+            if (ds, q) in lengths:
+                cut_by_ds[ds][q] = lengths[ds, q]
+                cut_edges[(ds, q)] = [tuple(e) for e in edges]
+        updated = {}
+        axis_set = set(req_axes)
+        axis_lengths = dict(axes) if isinstance(axes, dict) else None
+        for ds in sorted(cut_by_ds):
+            sub_expected = cut_by_ds[ds]
+            sub_rows, _, _ = _stream_paf_rows(
+                pafs[ds], sub_expected, axis_set, axis_lengths, ds, subset_only=True,
+            )
+            multipart = bool(scopes[ds]["multipart"])
+            for q in sorted(sub_expected):
+                updated[(ds, q)] = classify_contig(
+                    ds, q, sub_expected[q], sub_rows.pop(q, ()),
+                    multipart=multipart, cuts=cut_edges[(ds, q)],
+                ).doc()
+        doc = dict(doc)
+        doc["axes"] = req_axes
+        doc["datasets"] = expected_doc_datasets
+        if updated:
+            doc["contigs"] = [
+                updated.get((c["dataset"], c["contig"]), c) for c in doc["contigs"]
+            ]
+        try:
+            return ReferenceLocality(doc)
+        except (ValueError, LocalityError):
+            return None
+
+    return None
+
+
+def workspace_locality(root, lengths, axes, inputs, *, cuts=None, threads=None):
     """Recompute the locality from hash-bound prepare inputs (never from unbound files)."""
     from .q0_sources import Q0EvidenceError
     from .stage_io import read_single, sha256_file, workspace_join
@@ -1039,7 +2136,26 @@ def workspace_locality(root, lengths, axes, inputs, *, cuts=None):
             raise Q0EvidenceError(f"reference mapper receipt is not bound by prepare: {ds}")
         scopes[ds] = receipt_scope(paf.parent, refpath, total, paf_sha256=digest)
         pafs[ds], digests[ds] = paf, digest
-    return build_reference_locality(pafs, lengths, axes, scopes=scopes, cuts=cuts, paf_digests=digests)
+
+    cached = _load_locality_cache(root, lengths, axes, pafs, digests, scopes, cuts=cuts)
+    if cached is not None:
+        return cached
+
+    locality = build_reference_locality(
+        pafs, lengths, axes, scopes=scopes, cuts=cuts, paf_digests=digests, threads=threads,
+    )
+    if not _is_strict_verify():
+        # Populate reusable base cache on miss; avoid clobbering an existing base cache with a cuts-specific one.
+        if not _normalize_cuts(cuts):
+            write_locality_cache(root, locality, lengths, axes, digests, scopes, cuts=None)
+        else:
+            try:
+                has_cache = locality_cache_path(root).is_file()
+            except Exception:
+                has_cache = True
+            if not has_cache:
+                write_locality_cache(root, locality, lengths, axes, digests, scopes, cuts=cuts)
+    return locality
 
 
 def _pair(candidate, lo_key, hi_key):
