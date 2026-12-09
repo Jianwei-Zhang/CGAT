@@ -24,8 +24,8 @@ from .stage_cache import materialize_chromosome_alignment, plan_chromosome_align
 from .donor_assignment_policy import LOCALITY_NAME
 from .stage_io import locality_identity
 from .repair_mummer import (
-    build_donor_scope, collect_mummer, mummer_evidence,
-    lgz_mummer_parameters,
+    build_donor_scope, collect_mummer, mummer_evidence, mummer_screen_provenance,
+    lgz_mummer_parameters, step12_screen_aligner_fingerprint,
 )
 from .repair_runtime import (
     execution_context,
@@ -37,6 +37,278 @@ from .repair_structural import (
     correction_usage_rows,
     promote_direct_source_overlap_merges,
 )
+
+
+MIN_ISOLATED_MICRO_FRAGMENT_BP = 1000
+ISOLATED_MICRO_FRAGMENT_PRUNE_POLICY = "isolated_micro_fragment_prune_v1"
+
+
+def _is_protected_micro_fragment(segment: dict[str, object]) -> bool:
+    return bool(
+        segment.get("locked")
+        or segment.get("protected_anchor")
+        or segment.get("centromere")
+        or segment.get("telomere")
+    )
+
+
+def replay_micro_fragment_prune_records(
+    input_records: dict[str, str],
+    events: list[dict[str, object]],
+) -> dict[str, str]:
+    event_by_chr = {str(event["chr"]): event for event in events}
+    output: dict[str, str] = {}
+    for chromosome, sequence in input_records.items():
+        event = event_by_chr.get(chromosome)
+        if event is None or event["status"] != "accepted":
+            output[chromosome] = sequence
+            continue
+        kept = event["edit"]["kept_intervals"]
+        output[chromosome] = ("N" * int(event["edit"]["connector_length"])).join(
+            sequence[int(interval[0]) - 1 : int(interval[1])] for interval in kept
+        )
+    return output
+
+
+def prune_isolated_micro_fragments(
+    run_id: str,
+    chromosome_order: list[str],
+    input_paths: dict[str, list[dict[str, object]]],
+    input_records: dict[str, str],
+    q_input_sha256: str,
+    sources: dict[tuple[str, str], str],
+    *,
+    pass_name: str,
+    stage: str = "step2",
+    q_input_version: str = "q1",
+    q_output_version: str = "q2",
+    min_fragment_bp: int = MIN_ISOLATED_MICRO_FRAGMENT_BP,
+) -> tuple[dict[str, list[dict[str, object]]], dict[str, str], list[dict[str, object]]]:
+    """Remove strictly interior <1 kb non-gap segments flanked by gaps on both sides.
+
+    Coalesces each collapsed ``gap + (<1 kb seq) + gap`` span (including
+    consecutive isolated micro-fragments) into a single canonical 100-N gap
+    segment while preserving ``origin_object_ids`` and untouched gaps elsewhere.
+    """
+    output_paths: dict[str, list[dict[str, object]]] = {}
+    output_records: dict[str, str] = {}
+    prototypes: list[dict[str, object]] = []
+    for chromosome in chromosome_order:
+        path = input_paths[chromosome]
+        sequence = input_records[chromosome]
+        spans: list[tuple[int, int]] = []
+        cursor = 0
+        for segment in path:
+            length = int(segment["length"])
+            spans.append((cursor, cursor + length))
+            cursor += length
+        if cursor != len(sequence):
+            fail(f"Step2 micro-fragment prune path length disagrees with sequence for {chromosome}")
+
+        pruned_set = {
+            index
+            for index in range(1, len(path) - 1)
+            if path[index]["segment_kind"] != "gap"
+            and int(path[index]["length"]) < min_fragment_bp
+            and path[index - 1]["segment_kind"] == "gap"
+            and path[index + 1]["segment_kind"] == "gap"
+            and not _is_protected_micro_fragment(path[index])
+        }
+        while pruned_set:
+            retained_seq = [
+                index
+                for index, segment in enumerate(path)
+                if segment["segment_kind"] != "gap" and index not in pruned_set
+            ]
+            if len(retained_seq) < 2:
+                pruned_set.clear()
+                break
+            first_seq, last_seq = retained_seq[0], retained_seq[-1]
+            interior = {index for index in pruned_set if first_seq < index < last_seq}
+            if interior == pruned_set:
+                break
+            pruned_set = interior
+
+        if not pruned_set:
+            output_paths[chromosome] = [dict(segment) for segment in path]
+            output_records[chromosome] = sequence
+            continue
+
+        collapsed = [False] * len(path)
+        for index in sorted(pruned_set):
+            collapsed[index] = True
+            left = index - 1
+            while left >= 0 and path[left]["segment_kind"] == "gap":
+                collapsed[left] = True
+                left -= 1
+            right = index + 1
+            while right < len(path) and path[right]["segment_kind"] == "gap":
+                collapsed[right] = True
+                right += 1
+        if collapsed[0] or collapsed[-1]:
+            fail(f"Step2 micro-fragment prune attempted to collapse chromosome terminus for {chromosome}")
+
+        working_segment_ids = [
+            str(row["segment_id"])
+            for row in q_rows_for_paths(
+                f"step2_micro_prune_{pass_name}", [chromosome], {chromosome: path}
+            )
+        ]
+        new_path: list[dict[str, object]] = []
+        kept_intervals: list[list[int]] = []
+        removed_intervals: list[list[int]] = []
+        replaced_source_segments: list[dict[str, object]] = []
+        pruned_micro_fragments: list[dict[str, object]] = []
+        out_cursor = 0
+        idx = 0
+        while idx < len(path):
+            is_collapsed = collapsed[idx]
+            run_end = idx
+            while run_end + 1 < len(path) and collapsed[run_end + 1] == is_collapsed:
+                run_end += 1
+            if not is_collapsed:
+                kept_intervals.append([spans[idx][0] + 1, spans[run_end][1]])
+                for pos in range(idx, run_end + 1):
+                    new_path.append(dict(path[pos]))
+                out_cursor += spans[run_end][1] - spans[idx][0]
+            else:
+                origin_object_ids = list(
+                    dict.fromkeys(
+                        str(object_id)
+                        for pos in range(idx, run_end + 1)
+                        for object_id in path[pos].get("origin_object_ids", [])
+                    )
+                )
+                merged_gap_start = out_cursor + 1
+                merged_gap_end = out_cursor + FILTER_CONNECTOR_LENGTH
+                connector: dict[str, object] = {
+                    "segment_kind": "gap",
+                    "length": FILTER_CONNECTOR_LENGTH,
+                    "dataset_name": "",
+                    "contig_name": "",
+                    "source_start": None,
+                    "source_end": None,
+                    "orientation": "",
+                    "source_card_key": "",
+                    "evidence_ids": [],
+                }
+                if origin_object_ids:
+                    connector["origin_object_ids"] = origin_object_ids
+                new_path.append(connector)
+                out_cursor += FILTER_CONNECTOR_LENGTH
+                for pos in range(idx, run_end + 1):
+                    if pos not in pruned_set:
+                        continue
+                    seg = path[pos]
+                    seg_start0, seg_end0 = spans[pos]
+                    removed_intervals.append([seg_start0 + 1, seg_end0])
+                    pruned_micro_fragments.append(
+                        {
+                            "segment_id": working_segment_ids[pos],
+                            "segment_index": pos,
+                            "segment_kind": str(seg["segment_kind"]),
+                            "dataset_name": str(seg.get("dataset_name", "")),
+                            "contig_name": str(seg.get("contig_name", "")),
+                            "source_start": None if seg.get("source_start") is None else int(seg["source_start"]),
+                            "source_end": None if seg.get("source_end") is None else int(seg["source_end"]),
+                            "orientation": str(seg.get("orientation", "")),
+                            "source_card_key": str(seg.get("source_card_key", "")),
+                            "length": int(seg["length"]),
+                            "working_start": seg_start0 + 1,
+                            "working_end": seg_end0,
+                            "merged_gap_start": merged_gap_start,
+                            "merged_gap_end": merged_gap_end,
+                            "merged_origin_object_ids": list(origin_object_ids),
+                        }
+                    )
+                    if seg["segment_kind"] == "source":
+                        replaced_source_segments.append(
+                            {
+                                "segment_kind": "source",
+                                "dataset_name": str(seg["dataset_name"]),
+                                "contig_name": str(seg["contig_name"]),
+                                "source_start": int(seg["source_start"]),
+                                "source_end": int(seg["source_end"]),
+                                "orientation": str(seg["orientation"]),
+                                "source_card_key": str(seg.get("source_card_key", "")),
+                                "evidence_ids": [str(value) for value in seg.get("evidence_ids", [])],
+                                "length": int(seg["length"]),
+                            }
+                        )
+            idx = run_end + 1
+
+        output_paths[chromosome] = new_path
+        output_records[chromosome] = path_sequence(new_path, sources)
+        prototypes.append(
+            {
+                "chr": chromosome,
+                "kept": kept_intervals,
+                "removed": removed_intervals,
+                "replaced_source_segments": replaced_source_segments,
+                "pruned_micro_fragments": pruned_micro_fragments,
+            }
+        )
+
+    if not prototypes:
+        return output_paths, output_records, []
+
+    q_output_bytes = bytearray()
+    for chromosome in chromosome_order:
+        q_output_bytes.extend(f">{chromosome}\n".encode("utf-8"))
+        for start in range(0, len(output_records[chromosome]), 80):
+            q_output_bytes.extend((output_records[chromosome][start : start + 80] + "\n").encode("utf-8"))
+    q_output_sha256 = sha256_bytes(bytes(q_output_bytes))
+    events: list[dict[str, object]] = []
+    for prototype in prototypes:
+        chromosome = str(prototype["chr"])
+        object_id = stable_id(
+            "micro-fragment-prune",
+            [run_id, pass_name, chromosome, prototype["kept"], prototype["removed"]],
+            22,
+        )
+        events.append(
+            {
+                "run_id": run_id,
+                "event_id": stable_id("event", [run_id, stage, object_id], 24),
+                "stage": stage,
+                "chr": chromosome,
+                "object_id": object_id,
+                "action": "filter_component",
+                "status": "accepted",
+                "reason": "pruned_isolated_micro_fragment",
+                "q_before": {
+                    "version": q_input_version,
+                    "start": 1,
+                    "end": len(input_records[chromosome]),
+                    "sha256": q_input_sha256,
+                },
+                "q_after": {
+                    "version": q_output_version,
+                    "start": 1,
+                    "end": len(output_records[chromosome]),
+                    "sha256": q_output_sha256,
+                },
+                "source": None,
+                "evidence_ids": [],
+                "usage_ids": [],
+                "source_card_key": "",
+                "final_path_segment_id": "",
+                "edit": {
+                    "operation": "retain_components",
+                    "policy": ISOLATED_MICRO_FRAGMENT_PRUNE_POLICY,
+                    "pass": pass_name,
+                    "min_isolated_micro_fragment_bp": min_fragment_bp,
+                    "kept_intervals": prototype["kept"],
+                    "removed_intervals": prototype["removed"],
+                    "connector_length": FILTER_CONNECTOR_LENGTH,
+                    "replaced_source_segments": prototype["replaced_source_segments"],
+                    "pruned_micro_fragments": prototype["pruned_micro_fragments"],
+                },
+            }
+        )
+    if replay_micro_fragment_prune_records(input_records, events) != output_records:
+        fail(f"{stage} micro-fragment prune events ({pass_name}) do not deterministically reconstruct {q_output_version}")
+    return output_paths, output_records, events
 
 
 def attach_gap_origins(
@@ -585,6 +857,8 @@ def replay_step2(
     sources: dict[tuple[str, str], str],
     filter_events: list[dict[str, object]] | None = None,
     second_refill_events: list[dict[str, object]] | None = None,
+    pre_round2_prune_events: list[dict[str, object]] | None = None,
+    post_round2_prune_events: list[dict[str, object]] | None = None,
 ) -> dict[str, str]:
     corrections_by_chr: dict[str, list[dict[str, object]]] = defaultdict(list)
     for event in correction_events:
@@ -645,7 +919,12 @@ def replay_step2(
         if filter_events is not None
         else round1
     )
-    return replay_refills(filtered, second_refill_events or [])
+    if pre_round2_prune_events:
+        filtered = replay_micro_fragment_prune_records(filtered, pre_round2_prune_events)
+    round2 = replay_refills(filtered, second_refill_events or [])
+    if post_round2_prune_events:
+        round2 = replay_micro_fragment_prune_records(round2, post_round2_prune_events)
+    return round2
 
 
 
@@ -880,6 +1159,7 @@ def run_step2(
         "mummer_parameters": lgz_mummer_parameters(threads),
         "mummer_scope": mummer_scope,
         "window_policy": WINDOW_POLICY if mummer_scope == "gap-screen" else None,
+        **step12_screen_aligner_fingerprint(mummer_scope, donor_members, minimap),
         "execution_profile": execution_profile,
         "execution_helper_sha256": EXECUTION_HELPER_SHA256 if execution_profile == "optimized" else None,
         "correction_parameters": {
@@ -910,6 +1190,12 @@ def run_step2(
             "post_round1_filter_min_component_length": MIN_COMPONENT_LENGTH,
             "q0_filter_protection": "frozen_source_intersections_v1" if authorization.q0_intervals else "no_selection_proof",
             "post_round1_filter_connector_length": FILTER_CONNECTOR_LENGTH,
+        },
+        "isolated_micro_fragment_prune": {
+            "policy": ISOLATED_MICRO_FRAGMENT_PRUNE_POLICY,
+            "min_bp": MIN_ISOLATED_MICRO_FRAGMENT_BP,
+            "connector_length": FILTER_CONNECTOR_LENGTH,
+            "passes": ["pre_round2", "post_round2"],
         },
         "consumed_intervals_sha256": json_hash(consumed),
     }
@@ -1005,6 +1291,9 @@ def run_step2(
             candidate["evidence_id"] = evidence_id
             candidate["evidence_ids"] = [evidence_id]
             identity, projection = mummer_evidence(mummer_identities[str(candidate["chr"])], candidate)
+            screen_tool, screen_version, screen_preset, screen_params = mummer_screen_provenance(
+                identity, projection, tools, minimap, threads
+            )
             correction_evidence.append(evidence_row(
                     evidence_id=evidence_id,
                     stage="step2",
@@ -1018,11 +1307,11 @@ def run_step2(
                     target_relpath=donor_set["fasta_relpath"],
                     target_sha256=donor_set["fasta_sha256"],
                     candidate=candidate,
-                    tool="nucmer/delta-filter/show-coords",
-                    tool_version=" | ".join(tools[name]["version"] for name in ("nucmer", "delta-filter", "show-coords")),
-                    preset="nucmer-maxmatch-c1000-l100;delta-filter-l10000;show-coords-r-l",
+                    tool=screen_tool,
+                    tool_version=screen_version,
+                    preset=screen_preset,
                     parameters={
-                        **lgz_mummer_parameters(threads),
+                        **screen_params,
                         **fingerprint_payload["correction_parameters"], **projection,
                         "source_structural_support": candidate.get("source_structural_support"),
                         "source_overlap_support": candidate.get("source_overlap_support"),
@@ -1172,9 +1461,36 @@ def run_step2(
             refill_usage,
             refill_evidence,
         )
+        (
+            pre_round2_paths,
+            pre_round2_records,
+            pre_round2_prune_events,
+        ) = prune_isolated_micro_fragments(
+            run_id,
+            chromosome_order,
+            filter_paths_result,
+            filter_records,
+            q_input_sha256,
+            sources,
+            pass_name="pre_round2",
+            stage="step2",
+            q_input_version="q1",
+            q_output_version="q2",
+        )
+        if pre_round2_prune_events:
+            authorization.validate_paths(pre_round2_paths)
+            pruned_pre_count = sum(
+                len(event["edit"]["pruned_micro_fragments"])
+                for event in pre_round2_prune_events
+            )
+            print(
+                f"LGZ step2 micro-fragment prune pre_round2: pruned={pruned_pre_count}, "
+                f"chromosomes={len(pre_round2_prune_events)}",
+                flush=True,
+            )
 
         filtered_q_rows = q_rows_for_paths(
-            "q1_corrected_filtered", chromosome_order, filter_paths_result
+            "q1_corrected_filtered", chromosome_order, pre_round2_paths
         )
         (
             round2_gaps,
@@ -1187,7 +1503,7 @@ def run_step2(
             artifact_relpath,
             q_input_sha256,
             chromosome_order,
-            filter_records,
+            pre_round2_records,
             filtered_q_rows,
             donor_set,
             donor_members,
@@ -1200,7 +1516,7 @@ def run_step2(
             execution_profile=execution_profile,
         )
         attach_gap_origins_from_paths(
-            filter_paths_result,
+            pre_round2_paths,
             round2_gaps,
             gaps,
         )
@@ -1224,7 +1540,7 @@ def run_step2(
         round2_candidates = arbitrate(
             round2_candidates,
             [*consumed, *accepted_correction_intervals, *round1_consumed],
-            source_guard=authorization.frame(filter_paths_result, donor_set["donor_set_id"], "q1_corrected_filtered"),
+            source_guard=authorization.frame(pre_round2_paths, donor_set["donor_set_id"], "q1_corrected_filtered"),
         )
         for candidate in round2_candidates:
             if candidate["outcome"] == "accepted":
@@ -1271,8 +1587,8 @@ def run_step2(
             "q1",
             "q2",
             chromosome_order,
-            filter_paths_result,
-            filter_records,
+            pre_round2_paths,
+            pre_round2_records,
             round2_gaps,
             round2_candidates,
             assignments,
@@ -1286,6 +1602,39 @@ def run_step2(
         refill_by_origin_round2 = finalize_refill_origins(
             round2_events, round2_gaps
         )
+        (
+            output_paths,
+            output_records,
+            post_round2_prune_events,
+        ) = prune_isolated_micro_fragments(
+            run_id,
+            chromosome_order,
+            output_paths,
+            output_records,
+            q_input_sha256,
+            sources,
+            pass_name="post_round2",
+            stage="step2",
+            q_input_version="q1",
+            q_output_version="q2",
+        )
+        if post_round2_prune_events:
+            authorization.validate_paths(output_paths)
+            mark_refills_removed_by_filter(
+                round2_events,
+                post_round2_prune_events,
+                round2_usage,
+                round2_evidence,
+            )
+            pruned_post_count = sum(
+                len(event["edit"]["pruned_micro_fragments"])
+                for event in post_round2_prune_events
+            )
+            print(
+                f"LGZ step2 micro-fragment prune post_round2: pruned={pruned_post_count}, "
+                f"chromosomes={len(post_round2_prune_events)}",
+                flush=True,
+            )
         late_events, late_evidence = [], []
         if authorization.assignment_policy:
             excluded = {str(c["object_id"]) for c in correction_candidates if c["outcome"] == "accepted"}
@@ -1295,6 +1644,9 @@ def run_step2(
                     if str(g["object_id"]) in accepted:
                         excluded.add(str(g["origin"]["object_id"]))
                         excluded.update(str(cid) for cid in g["origin"].get("coalesced_object_ids", []))
+            for pe in (*pre_round2_prune_events, *post_round2_prune_events):
+                for frag in pe["edit"]["pruned_micro_fragments"]:
+                    excluded.update(str(cid) for cid in frag.get("merged_origin_object_ids", []))
             late_events, late_evidence = late_dovetails(
                 server_dir,
                 temporary,
@@ -1366,12 +1718,15 @@ def run_step2(
         retained_events = reconcile_refill_rounds(
             chromosome_order, round1_paths, output_paths, q_output_sha256,
             refill_events, refill_usage, refill_evidence, round2_events, round2_usage,
+            extra_following_events=[*pre_round2_prune_events, *post_round2_prune_events],
         )
         events = [
             *correction_events,
             *refill_events,
             *filter_events,
+            *pre_round2_prune_events,
             *round2_events,
+            *post_round2_prune_events,
             *retained_events,
         ]
         flatten_event_supersession(events)
@@ -1405,6 +1760,8 @@ def run_step2(
             sources,
             filter_events,
             round2_events,
+            pre_round2_prune_events=pre_round2_prune_events,
+            post_round2_prune_events=post_round2_prune_events,
         )
         suppressed = []
         for event, evidence in zip(late_events, late_evidence, strict=True):
@@ -1741,11 +2098,12 @@ def retain_source_fragments(
             candidate["chr"] != event["chr"]
             or replacement.get("status") != "accepted"
             or replacement.get("chr") != event["chr"]
-            or edit.get("operation") != "replace_interval"
+            or edit.get("operation") not in {"replace_interval", "retain_components"}
         ):
             continue
         if (
-            not preserve_input_locus
+            edit.get("operation") == "replace_interval"
+            and not preserve_input_locus
             and edit.get("input_coordinate_space") == "q1_1_based_closed"
             and candidate["q_before"].get("version") == step2["q_input_version"]
             and candidate["q_before"].get("sha256") == step2["q_input_sha256"]
@@ -1872,14 +2230,17 @@ def reconcile_refill_rounds(
     refill_evidence: list[dict[str, object]],
     round2_events: list[dict[str, object]],
     round2_usage: list[dict[str, object]],
+    *,
+    extra_following_events: list[dict[str, object]] | None = None,
 ) -> list[dict[str, object]]:
     """Reconcile round1 donor sequence trimmed/replaced by round2 flank edits."""
     rows = q_rows_for_paths("q2", chromosome_order, round1_paths)
     final_rows = q_rows_for_paths("q2", chromosome_order, output_paths)
     prior = {"events": refill_events, "usage_rows": refill_usage,
              "evidence_rows": refill_evidence}
+    initial_events = [*round2_events, *(extra_following_events or ())]
     following = {
-        "events": list(round2_events), "usage_rows": round2_usage, "q_rows": final_rows,
+        "events": list(initial_events), "usage_rows": round2_usage, "q_rows": final_rows,
         "q_input_version": "q2", "q_output_version": "q2",
         "q_output_sha256": q_output_sha256,
     }
@@ -1891,7 +2252,7 @@ def reconcile_refill_rounds(
             event, [row for row in rows if row["chr"] == event["chr"]], prior,
             following, preserve_input_locus=True,
         )
-    return following["events"][len(round2_events):]
+    return following["events"][len(initial_events):]
 
 
 def reconcile_step1_events_with_step2(

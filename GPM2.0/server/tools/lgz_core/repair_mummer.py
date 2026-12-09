@@ -63,6 +63,70 @@ def effective_mm2_screen_min_bp() -> int:
     return 0 if os.environ.get("GPM_LGZ_SCREEN_ALIGNER", "") == "minimap2" else _mm2_screen_min_bp()
 
 
+def step12_screen_aligner_fingerprint(
+    mummer_scope: str,
+    donor_members: list[dict[str, str]],
+    minimap_tool: dict[str, str] | None,
+) -> dict[str, object]:
+    """Return ``screen_aligner_v2`` stage-checkpoint binding when minimap2 screen is active."""
+    if mummer_scope != "gap-screen":
+        return {}
+    lengths = [
+        max(0, int(row["source_end"]) - int(row["source_start"]) + 1)
+        for row in donor_members
+    ]
+    large = [n for n in lengths if n >= MUMMER_LARGE_TARGET_BP]
+    small = sorted((n for n in lengths if n < MUMMER_LARGE_TARGET_BP), reverse=True)
+    chunks: list[int] = []
+    cur = 0
+    for n in small:
+        if cur and cur + n > MUMMER_SMALL_CHUNK_BP:
+            chunks.append(cur)
+            cur = 0
+        cur += n
+    if cur:
+        chunks.append(cur)
+    part_sizes = [*large, *chunks] or [0]
+    if not any(screen_aligner_for_partition(bp, minimap_tool) == "minimap2" for bp in part_sizes):
+        return {}
+    return {
+        "screen_aligner_v2": {
+            "aligner": "minimap2",
+            "min_bp": effective_mm2_screen_min_bp(),
+            "parameters": minimap2_screen_parameters(),
+        }
+    }
+
+
+def mummer_screen_provenance(
+    identity: dict[str, object],
+    projection: dict[str, object],
+    tools: dict[str, dict[str, str]],
+    minimap: dict[str, str],
+    threads: int,
+) -> tuple[str, str, str, dict[str, object]]:
+    """Return truthful (tool, tool_version, preset, parameters) for a Step1/Step2 screen anchor."""
+    binding = projection.get("mummer_window_projection") if isinstance(projection, dict) else None
+    aligner = "nucmer"
+    if isinstance(binding, dict) and binding.get("raw_query_kind") == "gap_windows":
+        partition_aligners = identity.get("partition_aligners")
+        if isinstance(partition_aligners, dict):
+            aligner = str(partition_aligners.get(binding.get("partition"), "nucmer"))
+    if aligner == "minimap2":
+        return (
+            "minimap2",
+            minimap["version"],
+            "minimap2-asm5-screen-v2",
+            {"screen_aligner": "minimap2", "screen_version": 2, **minimap2_screen_parameters()},
+        )
+    return (
+        "nucmer/delta-filter/show-coords",
+        " | ".join(tools[name]["version"] for name in ("nucmer", "delta-filter", "show-coords")),
+        "nucmer-maxmatch-c1000-l100;delta-filter-l10000;show-coords-r-l",
+        lgz_mummer_parameters(threads),
+    )
+
+
 def screen_aligner_for_partition(partition_bp: int, minimap_tool: dict[str, str] | None) -> str:
     mode = os.environ.get("GPM_LGZ_SCREEN_ALIGNER", "")
     if mode not in ("", "auto", "minimap2", "nucmer"):
@@ -2344,9 +2408,20 @@ def collect_mummer(
             path = destination / 'screen_windows.json'
             manifest = json.loads(path.read_text())
             identity['projection'] = (sha256_file(path), manifest['partitions'], manifest['full_query_sha256'])
+            identity['partition_aligners'] = {
+                entry['partition']: (
+                    'nucmer'
+                    if entry['kind'] != 'gap_windows'
+                    else screen_aligner_for_partition(
+                        sum(len(seq) for _name, seq in local_partitions[entry['partition'] - 1]),
+                        minimap_tool,
+                    )
+                )
+                for entry in manifest['partitions']
+            }
         return chromosome_alignments, identity, {
             "chr": chromosome, "chromosome_key": chromosome_key,
-            "cache_key": cache_dir.name, **{k:v for k,v in identity.items() if k != "projection"},
+            "cache_key": cache_dir.name, **{k:v for k,v in identity.items() if k not in ("projection", "partition_aligners")},
             **(receipt if mummer_scope == "gap-screen" else {}),
         }
 
