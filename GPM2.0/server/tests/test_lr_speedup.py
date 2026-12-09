@@ -1293,6 +1293,59 @@ class LrWindowReadPrefilterTests(unittest.TestCase):
             "9017a9f29db75410063ce146c0aa63a448705dba21b6c5247245727c776fa54e",
             ref_cache._COMPAT_ADAPTER_SHAS["refinement_native.py"],
         )
+        self.assertIn(
+            "1c91beb7449610ba35116be1db9f57dca8a2e0a087dd1aeb13d8fd085cb73333",
+            ref_cache._COMPAT_ADAPTER_SHAS["refinement_native.py"],
+        )
+
+    def test_prefilter_rejects_short_low_ratio_noise_and_enforces_max_keep_ratio(self):
+        in_dir = self.base / "prefilter_filter_unit"
+        in_dir.mkdir()
+        window_fa = in_dir / "baseline.fa"
+        _write_fasta(window_fa, [("cgat_lr_w000001", self.chr_gap[1500:3600])])
+        reads_fa = in_dir / "reads.fa"
+        _write_fasta(reads_fa, [
+            ("noise_short", self.decoy_1),
+            ("noise_low_ratio", self.decoy_2),
+            ("true_hit", self.gap_read),
+            ("decoy_extra", self.decoy_3),
+        ])
+        # Fake minimap2 emitting: (1) short 60bp seed hit, (2) low-ratio 100/2000 hit, (3) valid 950/1000 hit
+        fake_mm = in_dir / "fake_minimap2"
+        fake_mm.write_text(
+            "#!/bin/sh\n"
+            "printf 'noise_short\\t1000\\t0\\t60\\t+\\tcgat_lr_w000001\\t2100\\t0\\t60\\t60\\t60\\t20\\n'\n"
+            "printf 'noise_low_ratio\\t2000\\t0\\t2000\\t+\\tcgat_lr_w000001\\t2100\\t0\\t2000\\t100\\t2000\\t10\\n'\n"
+            "printf 'true_hit\\t1020\\t0\\t1000\\t+\\tcgat_lr_w000001\\t2100\\t500\\t1500\\t950\\t1000\\t60\\n'\n",
+            encoding="utf-8",
+        )
+        fake_mm.chmod(0o755)
+        with mock.patch.dict(os.environ, {"CGAT_LR_WINDOW_PREFILTER_MIN_BYTES": "0"}, clear=False):
+            os.environ.pop("CGAT_LR_WINDOW_READ_PREFILTER", None)
+            with mock.patch.object(native, "_find_prefilter_minimap2", return_value=str(fake_mm)):
+                res = native._prefilter_lr_window_reads(window_fa, reads_fa, "hifi", in_dir, 2)
+        self.assertIsNotNone(res)
+        self.assertEqual(res["kept_reads"], 1)
+        self.assertEqual(list(_read_fasta(Path(res["output_fasta"])).keys()), ["true_hit"])
+
+        # Max keep ratio guard: 3/4 (75% > 65%) falls back to None without writing lr_prefiltered_reads.fa!
+        in_dir2 = self.base / "prefilter_ratio_guard"
+        in_dir2.mkdir()
+        fake_mm2 = in_dir2 / "fake_minimap2"
+        fake_mm2.write_text(
+            "#!/bin/sh\n"
+            "printf 'noise_short\\t1000\\t0\\t1000\\t+\\tcgat_lr_w000001\\t2100\\t0\\t1000\\t950\\t1000\\t60\\n'\n"
+            "printf 'noise_low_ratio\\t1000\\t0\\t1000\\t+\\tcgat_lr_w000001\\t2100\\t0\\t1000\\t950\\t1000\\t60\\n'\n"
+            "printf 'true_hit\\t1020\\t0\\t1000\\t+\\tcgat_lr_w000001\\t2100\\t500\\t1500\\t950\\t1000\\t60\\n'\n",
+            encoding="utf-8",
+        )
+        fake_mm2.chmod(0o755)
+        with mock.patch.dict(os.environ, {"CGAT_LR_WINDOW_PREFILTER_MIN_BYTES": "0"}, clear=False):
+            os.environ.pop("CGAT_LR_WINDOW_READ_PREFILTER", None)
+            with mock.patch.object(native, "_find_prefilter_minimap2", return_value=str(fake_mm2)):
+                res2 = native._prefilter_lr_window_reads(window_fa, reads_fa, "hifi", in_dir2, 2)
+        self.assertIsNone(res2)
+        self.assertFalse((in_dir2 / "lr_prefiltered_reads.fa").exists())
 
 
 if __name__ == "__main__":

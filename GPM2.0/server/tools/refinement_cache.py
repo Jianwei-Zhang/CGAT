@@ -68,6 +68,7 @@ _COMPAT_ADAPTER_SHAS = {
         "5eb25680e26e610e43029fbdb69423fc5fd940e6acfe339a24497ce878200bd1",
         "f611209eed9f529f9f43bdd4bdd7b9f1ee73b6ea4d0d68a548aa9d815d84781e",
         "9017a9f29db75410063ce146c0aa63a448705dba21b6c5247245727c776fa54e",
+        "1c91beb7449610ba35116be1db9f57dca8a2e0a087dd1aeb13d8fd085cb73333",
     }),
     "refinement_native_formats.py": frozenset({
         "4e8acf285832e21a2b571e1b50377d98207722ba0376bc857d6f6afc2f4feb61",

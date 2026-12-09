@@ -81,6 +81,7 @@ TGS_READ_SUBTRACTION_MIN_CHR_BP = 200_000
 ENV_LR_WINDOW_READ_PREFILTER = "CGAT_LR_WINDOW_READ_PREFILTER"
 LR_WINDOW_PREFILTER_MIN_READ_BYTES = 16 * 1024 * 1024
 ENV_LR_WINDOW_PREFILTER_MIN_BYTES = "CGAT_LR_WINDOW_PREFILTER_MIN_BYTES"
+LR_WINDOW_PREFILTER_MAX_KEEP_RATIO = 0.65
 _LR_PREFILTER_DISABLED_VALUES = frozenset({"0", "off", "false", "no"})
 _LR_PREFILTER_STDERR_LIMIT = 4096
 
@@ -313,11 +314,20 @@ def _prefilter_lr_window_reads(
         return None
     if mode == "hifi":
         preset = "map-hifi"
+        base_min_nmatch = 1000
+        short_qlen_frac = 0.40
+        short_min_floor = 200
+        min_match_ratio = 0.70
     elif mode == "ont":
         preset = "map-ont"
+        base_min_nmatch = 500
+        short_qlen_frac = 0.25
+        short_min_floor = 150
+        min_match_ratio = 0.35
     else:
         return None
 
+    minimap2_extra = ["-m", "300", "-f", "0.005"]
     cmd = [
         minimap2_bin,
         "-x",
@@ -325,6 +335,7 @@ def _prefilter_lr_window_reads(
         "-t",
         str(max(1, threads)),
         "--secondary=no",
+        *minimap2_extra,
         str(actual_input),
         str(source_fasta),
     ]
@@ -357,8 +368,22 @@ def _prefilter_lr_window_reads(
                 stripped = line.rstrip(b"\r\n")
                 if not stripped:
                     continue
-                qname = stripped.split(b"\t", 1)[0]
-                if qname:
+                cols = stripped.split(b"\t")
+                if len(cols) < 11:
+                    continue
+                qname = cols[0]
+                if not qname:
+                    continue
+                try:
+                    qlen = int(cols[1])
+                    nmatch = int(cols[9])
+                    alen = int(cols[10])
+                except ValueError:
+                    continue
+                if alen <= 0:
+                    continue
+                req_nmatch = min(base_min_nmatch, max(short_min_floor, int(short_qlen_frac * qlen)))
+                if nmatch >= req_nmatch and (nmatch / alen) >= min_match_ratio:
                     matched_ids.add(qname)
         finally:
             proc.stdout.close()
@@ -463,9 +488,16 @@ def _prefilter_lr_window_reads(
             if keep:
                 _flush_fai_record(fai_out)
 
-        if kept_reads == 0 or kept_reads >= total_reads:
+        if kept_reads == 0 or kept_reads >= total_reads or (kept_reads / total_reads) > LR_WINDOW_PREFILTER_MAX_KEEP_RATIO:
             tmp_fasta.unlink(missing_ok=True)
             tmp_fai.unlink(missing_ok=True)
+            if kept_reads > 0 and kept_reads < total_reads:
+                print(
+                    f"[LR PREFILTER] skipped: kept={kept_reads}/{total_reads} "
+                    f"({100.0 * kept_reads / total_reads:.1f}% > {100.0 * LR_WINDOW_PREFILTER_MAX_KEEP_RATIO:.0f}%); "
+                    "falling back to unprefiltered reads",
+                    flush=True,
+                )
             return None
 
         os.replace(tmp_fasta, output_fasta)
@@ -489,6 +521,10 @@ def _prefilter_lr_window_reads(
         "schema_version": 1,
         "mode": mode,
         "preset": preset,
+        "minimap2_flags": list(minimap2_extra),
+        "min_nmatch": base_min_nmatch,
+        "min_match_ratio": min_match_ratio,
+        "max_keep_ratio": LR_WINDOW_PREFILTER_MAX_KEEP_RATIO,
         "window_baseline_sha256": digest(actual_input),
         "source_fasta": str(source_fasta),
         "source_sha256": fast_digest(source_fasta),
