@@ -682,20 +682,31 @@ try_prepacked_mirror() {{
   fi
   rm -rf "$tmp_dir"
 
-  if [[ -x "${{stage_env}}/bin/conda-unpack" ]]; then
-    "${{stage_env}}/bin/conda-unpack" || {{ rm -rf "$stage_env"; return 1; }}
-  fi
-
-  mkdir -p "${{stage_env}}/conda-meta"
-  printf 'key\tvalue\nschema_version\t1\nenvironment_name\tcgat-server\n' > "${{stage_env}}/conda-meta/cgat-server-owner.tsv"
-  printf 'key\tvalue\nschema_version\t1\nenvironment_name\tcgat-server\nspec_sha256\t%s\nmanager\tmicromamba\nmanager_path\t%s\nverified_at_utc\t%s\n' \
-    "$spec_sha" "$(command -v micromamba || command -v mamba || command -v conda || echo micromamba)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    > "${{stage_env}}/conda-meta/cgat-server-state.tsv"
-
   if [[ -d "$target_env" ]]; then
     mv "$target_env" "$backup_env"
   fi
   mv "$stage_env" "$target_env"
+
+  # Run conda-unpack AT the final target_env path using the env's own Python 3
+  # (never system /usr/bin/python which is Python 2.7 on CentOS 7).
+  if [[ -f "${{target_env}}/bin/conda-unpack" && -x "${{target_env}}/bin/python" ]]; then
+    "${{target_env}}/bin/python" "${{target_env}}/bin/conda-unpack" || {{
+      rm -rf "$target_env"
+      [[ -d "$backup_env" ]] && mv "$backup_env" "$target_env"
+      return 1
+    }}
+  fi
+
+  mkdir -p "${{target_env}}/conda-meta"
+  printf 'key\tvalue\nschema_version\t1\nenvironment_name\tcgat-server\n' > "${{target_env}}/conda-meta/cgat-server-owner.tsv"
+  printf 'key\tvalue\nschema_version\t1\nenvironment_name\tcgat-server\nspec_sha256\t%s\nmanager\tmicromamba\nmanager_path\t%s\nverified_at_utc\t%s\n' \
+    "$spec_sha" "$(command -v micromamba || command -v mamba || command -v conda || echo micromamba)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    > "${{target_env}}/conda-meta/cgat-server-state.tsv"
+
+  # Refresh refinement runtime receipt for the relocated prefix before --check.
+  if [[ -x "${{target_env}}/bin/python" && -f "${{SERVER_ROOT}}/tools/refinement_tools.py" ]]; then
+    "${{target_env}}/bin/python" -B "${{SERVER_ROOT}}/tools/refinement_tools.py" --install >/dev/null 2>&1 || true
+  fi
 
   echo "[4/4] 校验 cgat-server 全部工具与依赖 (install.sh --check)..."
   if bash "$INSTALL_SCRIPT" --check{manager_arg}; then
