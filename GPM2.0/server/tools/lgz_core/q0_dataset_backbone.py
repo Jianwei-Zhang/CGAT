@@ -18,9 +18,13 @@ class PathScore:
         return max(0, len(self.components) - 1) + self.internal_gaps
 
 
-# Charge one chromosome percentage point per four additional reported gaps.
-# Compare *differences*: a fragmented but much more complete assembly can win.
-GAP_SCALE = 400
+# Each additional reported gap must buy strictly more than 1% (1/100) of
+# chromosome reference coverage on average (matching the 1% tie-break band below).
+# Downstream LGZ Step1/2/3 can patch missing ends/arms from other donors,
+# whereas fragmented pericentromeric shard piles create hard-to-close internal
+# gaps that should not displace intact 0-2 gap backbones.
+# Compare *differences*: a fragmented but much more complete assembly can still win.
+GAP_SCALE = 100
 
 
 def select(paths, ref_length):
@@ -30,7 +34,7 @@ def select(paths, ref_length):
         return paths[0]
 
     # A simpler path disqualifies this one only when each extra gap buys
-    # <= 1/400 of the chromosome on average. No dataset has a veto.
+    # <= 1/GAP_SCALE (1%) of the chromosome on average. No dataset has a veto.
     viable = [p for p in nonempty if not any(
         q.gaps < p.gaps and (p.oriented - q.oriented) * GAP_SCALE <= (p.gaps - q.gaps) * ref_length
         for q in nonempty)]
