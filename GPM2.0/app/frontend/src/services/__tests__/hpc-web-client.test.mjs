@@ -347,7 +347,7 @@ test("hpc-projects-page renders unified Add Project, plant/animal groups, Mode A
   assert.match(html, /发现新版本 CGAT 2\.0\.25/);
 
   // Empty library shows only ONE Add Project button (in the right pane, not sidebar)
-  // and simplified Add Project modal omits Mode/Staging, has inline New Group, and clean Existing tab.
+  // and simplified Add Project modal uses single-row searchable/creatable Group Combobox.
   const emptyModalHtml = renderHpcProjectsPage({
     locale: "zh",
     hpcProjects: {
@@ -356,11 +356,15 @@ test("hpc-projects-page renders unified Add Project, plant/animal groups, Mode A
       projects: [],
       addModalOpen: true,
       addModalTab: "existing",
+      addGroupComboOpen: true,
+      addGroupComboQuery: "真菌组",
       addDraft: { name: "", groupId: "", existingPath: "" },
     },
   });
   assert.equal((emptyModalHtml.match(/data-hpc-open-add-modal/g) || []).length, 1);
-  assert.match(emptyModalHtml, /data-hpc-add-group-toggle/);
+  assert.match(emptyModalHtml, /data-hpc-combo-toggle/);
+  assert.match(emptyModalHtml, /data-hpc-combo-search/);
+  assert.match(emptyModalHtml, /创建「真菌组」/);
   assert.match(emptyModalHtml, /data-hpc-add-pick-existing/);
   assert.doesNotMatch(emptyModalHtml, /data-hpc-add-pick-archive/);
   assert.doesNotMatch(emptyModalHtml, /\/ cgat-out/);

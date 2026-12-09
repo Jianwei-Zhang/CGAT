@@ -75,8 +75,9 @@ function getProjState(state) {
       searchQuery: "",
       addModalOpen: false,
       addModalTab: "new",
-      addGroupInlineOpen: false,
-      addGroupInlineName: "",
+      addGroupComboOpen: false,
+      addGroupComboQuery: "",
+      sidebarAddingGroup: false,
       addDraft: {
         name: "",
         groupId: "",
@@ -267,6 +268,13 @@ function renderSidebarTree(projState, isEn) {
         </div>
         <div class="project-recent-list">
           <div class="library-tree" role="tree">
+            ${projState.sidebarAddingGroup ? `
+              <div class="library-folder-row is-renaming hpc-sidebar-new-group" data-hpc-sidebar-new-group>
+                <span class="library-chevron is-empty"></span>
+                ${projectIcon("folder", "library-icon-closed")}
+                <input type="text" class="library-inline-rename-input" data-hpc-sidebar-new-group-input placeholder="${isEn ? "New group name, Enter…" : "输入分库名称，回车创建…"}" maxlength="80" autocomplete="off" spellcheck="false" />
+              </div>
+            ` : ""}
             ${buckets.map((b) => {
               const isCollapsed = !query && collapsed.has(b.id);
               const hasItems = b.items.length > 0;
@@ -571,7 +579,18 @@ function renderAddProjectModal(projState, isEn) {
   const tab = projState.addModalTab || "new";
   const d = projState.addDraft || {};
   const groups = projState.groups || [];
-  const inlineGroupOpen = Boolean(projState.addGroupInlineOpen);
+  const comboOpen = Boolean(projState.addGroupComboOpen);
+  const comboQuery = String(projState.addGroupComboQuery || "");
+  const trimmedQ = comboQuery.trim();
+  const selectedGroup = groups.find((g) => g.id === d.groupId) || null;
+  const selectedLabel = selectedGroup ? selectedGroup.name : (isEn ? "Unassigned" : "未分组");
+  const exactExists = Boolean(
+    trimmedQ && groups.some((g) => g.name.toLowerCase() === trimmedQ.toLowerCase()),
+  );
+  const allOptions = [
+    { id: "", name: isEn ? "Unassigned" : "未分组", system: true },
+    ...groups.map((g) => ({ id: g.id, name: g.name, system: false })),
+  ];
   return `
     <div class="modal-overlay" data-hpc-modal-backdrop>
       <form class="modal-dialog hpc-add-modal" data-hpc-add-form autocomplete="off">
@@ -601,20 +620,48 @@ function renderAddProjectModal(projState, isEn) {
 
         <div class="hpc-field">
           <label>${isEn ? "Group" : "分库"}</label>
-          <div class="hpc-input-row">
-            <select data-hpc-add-input="groupId">
-              <option value="" ${!d.groupId ? "selected" : ""}>${isEn ? "Unassigned" : "未分组"}</option>
-              ${groups.map((g) => `<option value="${escapeHtml(g.id)}" ${d.groupId === g.id ? "selected" : ""}>${escapeHtml(g.name)}</option>`).join("")}
-            </select>
-            <button type="button" class="button ghost" data-hpc-add-group-toggle>+ ${isEn ? "New Group" : "新建分库"}</button>
+          <div class="hpc-group-combo${comboOpen ? " is-open" : ""}" data-hpc-group-combo>
+            <button type="button" class="hpc-combo-trigger" data-hpc-combo-toggle aria-haspopup="listbox" aria-expanded="${comboOpen}">
+              <span class="hpc-combo-value">
+                ${projectIcon(selectedGroup ? "folder" : "inbox")}
+                <span>${escapeHtml(selectedLabel)}</span>
+              </span>
+              <span class="hpc-combo-caret" aria-hidden="true">▾</span>
+            </button>
+            ${comboOpen ? `
+              <div class="hpc-combo-popover" data-hpc-combo-popover>
+                <div class="hpc-combo-search-wrap">
+                  ${projectIcon("search", "hpc-combo-search-icon")}
+                  <input type="text" class="hpc-combo-search" data-hpc-combo-search value="${escapeHtml(comboQuery)}" placeholder="${isEn ? "Search or type new group name…" : "搜索或输入新分库名…"}" maxlength="80" autocomplete="off" spellcheck="false" />
+                </div>
+                <div class="hpc-combo-list" role="listbox" data-hpc-combo-list>
+                  ${allOptions.map((opt) => {
+                    const selected = (d.groupId || "") === opt.id;
+                    const visible = !trimmedQ || opt.name.toLowerCase().includes(trimmedQ.toLowerCase());
+                    return `
+                      <button type="button" role="option" aria-selected="${selected}"
+                              class="hpc-combo-option${selected ? " is-selected" : ""}"
+                              data-hpc-combo-option="${escapeHtml(opt.id)}"
+                              data-hpc-combo-label="${escapeHtml(opt.name)}"
+                              ${visible ? "" : "hidden"}>
+                        <span class="hpc-combo-check" aria-hidden="true">${selected ? "✓" : ""}</span>
+                        ${projectIcon(opt.system ? "inbox" : "folder")}
+                        <span>${escapeHtml(opt.name)}</span>
+                      </button>
+                    `;
+                  }).join("")}
+                </div>
+                <div class="hpc-combo-footer">
+                  <button type="button" class="hpc-combo-create" data-hpc-combo-create ${exactExists ? "hidden" : ""}>
+                    ${projectIcon("plus")}
+                    <span data-hpc-combo-create-label>${trimmedQ
+                      ? (isEn ? `Create "${escapeHtml(trimmedQ)}"` : `创建「${escapeHtml(trimmedQ)}」`)
+                      : (isEn ? "Type a name above to create a group" : "输入名称新建分库")}</span>
+                  </button>
+                </div>
+              </div>
+            ` : ""}
           </div>
-          ${inlineGroupOpen ? `
-            <div class="hpc-input-row" style="margin-top:6px;">
-              <input type="text" data-hpc-add-group-name value="${escapeHtml(projState.addGroupInlineName || "")}" placeholder="${isEn ? "Enter new group name…" : "输入新分库名称…"}" />
-              <button type="button" class="button primary" data-hpc-add-group-save>${isEn ? "Add" : "确定"}</button>
-              <button type="button" class="button ghost" data-hpc-add-group-cancel>${isEn ? "Cancel" : "取消"}</button>
-            </div>
-          ` : ""}
         </div>
 
         <footer class="project-dialog-actions">
@@ -665,6 +712,21 @@ export function bindHpcProjectsPage(host, store) {
   }
   if (!store.getState().hpcJobs?.loaded && !store.getState().hpcJobs?.loading) {
     void refreshHpcJobsState(store);
+  }
+
+  // Auto-focus inline inputs when opened
+  const comboSearchEl = root.querySelector("[data-hpc-combo-search]");
+  if (comboSearchEl) {
+    comboSearchEl.focus();
+  }
+  const sidebarNewGroupInput = root.querySelector("[data-hpc-sidebar-new-group-input]");
+  if (sidebarNewGroupInput) {
+    sidebarNewGroupInput.focus();
+    sidebarNewGroupInput.addEventListener("blur", () => {
+      if (!sidebarNewGroupInput.value.trim()) {
+        patchProjState(store, { sidebarAddingGroup: false });
+      }
+    });
   }
 
   const getCurrentProject = () => {
@@ -770,8 +832,8 @@ export function bindHpcProjectsPage(host, store) {
       patchProjState(store, {
         addModalOpen: true,
         addModalTab: "new",
-        addGroupInlineOpen: false,
-        addGroupInlineName: "",
+        addGroupComboOpen: false,
+        addGroupComboQuery: "",
         addDraft: { name: "", groupId: "", existingPath: "" },
         error: "",
       });
@@ -779,38 +841,60 @@ export function bindHpcProjectsPage(host, store) {
     }
 
     if (event.target.closest("[data-hpc-close-add-modal]") || event.target.matches("[data-hpc-modal-backdrop]")) {
-      patchProjState(store, { addModalOpen: false, addGroupInlineOpen: false, addGroupInlineName: "" });
+      patchProjState(store, { addModalOpen: false, addGroupComboOpen: false, addGroupComboQuery: "" });
+      return;
+    }
+
+    // Close open group combobox popover if user clicks elsewhere inside the modal
+    if (
+      ps.addGroupComboOpen
+      && !event.target.closest("[data-hpc-group-combo]")
+      && !event.target.closest("button[type='submit']")
+      && !event.target.closest("[data-hpc-add-tab]")
+      && !event.target.closest("[data-hpc-add-pick-existing]")
+    ) {
+      patchProjState(store, { addDraft: readLiveAddDraft(), addGroupComboOpen: false, addGroupComboQuery: "" });
       return;
     }
 
     const addTab = event.target.closest("[data-hpc-add-tab]");
     if (addTab) {
-      patchProjState(store, { addModalTab: addTab.dataset.hpcAddTab, addDraft: readLiveAddDraft() });
-      return;
-    }
-
-    if (event.target.closest("[data-hpc-add-group-toggle]")) {
       patchProjState(store, {
+        addModalTab: addTab.dataset.hpcAddTab,
+        addGroupComboOpen: false,
+        addGroupComboQuery: "",
         addDraft: readLiveAddDraft(),
-        addGroupInlineOpen: !ps.addGroupInlineOpen,
-        addGroupInlineName: "",
       });
       return;
     }
 
-    if (event.target.closest("[data-hpc-add-group-cancel]")) {
+    if (event.target.closest("[data-hpc-combo-toggle]")) {
       patchProjState(store, {
         addDraft: readLiveAddDraft(),
-        addGroupInlineOpen: false,
-        addGroupInlineName: "",
+        addGroupComboOpen: !ps.addGroupComboOpen,
+        addGroupComboQuery: "",
       });
       return;
     }
 
-    if (event.target.closest("[data-hpc-add-group-save]")) {
-      const nameInput = root.querySelector("[data-hpc-add-group-name]");
-      const newGroupName = String(nameInput?.value ?? ps.addGroupInlineName ?? "").trim();
-      if (!newGroupName) return;
+    const comboOption = event.target.closest("[data-hpc-combo-option]");
+    if (comboOption) {
+      const draft = readLiveAddDraft();
+      patchProjState(store, {
+        addDraft: { ...draft, groupId: comboOption.dataset.hpcComboOption ?? "" },
+        addGroupComboOpen: false,
+        addGroupComboQuery: "",
+      });
+      return;
+    }
+
+    if (event.target.closest("[data-hpc-combo-create]")) {
+      const searchEl = root.querySelector("[data-hpc-combo-search]");
+      const newGroupName = String(searchEl?.value ?? ps.addGroupComboQuery ?? "").trim();
+      if (!newGroupName) {
+        searchEl?.focus();
+        return;
+      }
       const draft = readLiveAddDraft();
       try {
         const res = await saveHpcProjectGroup({ name: newGroupName, parentId: "" });
@@ -821,8 +905,8 @@ export function bindHpcProjectsPage(host, store) {
         patchProjState(store, {
           groups: nextGroups,
           addDraft: { ...draft, groupId: createdGroup?.id || draft.groupId || "" },
-          addGroupInlineOpen: false,
-          addGroupInlineName: "",
+          addGroupComboOpen: false,
+          addGroupComboQuery: "",
           error: "",
         });
       } catch (err) {
@@ -861,15 +945,7 @@ export function bindHpcProjectsPage(host, store) {
     }
 
     if (event.target.closest("[data-hpc-add-group]")) {
-      const name = globalThis.prompt?.(isEn ? "New group name:" : "新建分库名称（如：植物组、动物组）：");
-      if (name && name.trim()) {
-        try {
-          await saveHpcProjectGroup({ name: name.trim(), parentId: "" });
-          await refreshHpcProjectsState(store);
-        } catch (err) {
-          patchProjState(store, { error: err?.message || String(err) });
-        }
-      }
+      patchProjState(store, { sidebarAddingGroup: true });
       return;
     }
 
@@ -1073,11 +1149,52 @@ export function bindHpcProjectsPage(host, store) {
   });
 
   root.addEventListener("keydown", async (event) => {
-    if (event.key !== "Enter") return;
     const input = event.target;
-    if (input?.matches?.("[data-hpc-add-group-name]")) {
+    if (event.key === "Escape") {
+      if (input?.matches?.("[data-hpc-combo-search]") || input?.closest?.("[data-hpc-group-combo]")) {
+        event.preventDefault();
+        const ps = getProjState(store.getState());
+        patchProjState(store, { addGroupComboOpen: false, addGroupComboQuery: "", addDraft: { ...(ps.addDraft || {}) } });
+        return;
+      }
+      if (input?.matches?.("[data-hpc-sidebar-new-group-input]")) {
+        event.preventDefault();
+        patchProjState(store, { sidebarAddingGroup: false });
+        return;
+      }
+    }
+    if (event.key !== "Enter") return;
+    if (input?.matches?.("[data-hpc-sidebar-new-group-input]")) {
       event.preventDefault();
-      root.querySelector("[data-hpc-add-group-save]")?.click();
+      const name = input.value.trim();
+      if (!name) {
+        patchProjState(store, { sidebarAddingGroup: false });
+        return;
+      }
+      try {
+        await saveHpcProjectGroup({ name, parentId: "" });
+        patchProjState(store, { sidebarAddingGroup: false });
+        await refreshHpcProjectsState(store);
+      } catch (err) {
+        patchProjState(store, { sidebarAddingGroup: false, error: err?.message || String(err) });
+      }
+      return;
+    }
+    if (input?.matches?.("[data-hpc-combo-search]")) {
+      event.preventDefault();
+      const q = input.value.trim();
+      const ps = getProjState(store.getState());
+      const groups = ps.groups || [];
+      const exact = groups.find((g) => g.name.toLowerCase() === q.toLowerCase());
+      if (exact) {
+        patchProjState(store, {
+          addDraft: { ...(ps.addDraft || {}), groupId: exact.id },
+          addGroupComboOpen: false,
+          addGroupComboQuery: "",
+        });
+      } else if (q) {
+        root.querySelector("[data-hpc-combo-create]")?.click();
+      }
       return;
     }
     if (!input?.matches?.("[data-hpc-proj-add-input]")) return;
@@ -1104,9 +1221,30 @@ export function bindHpcProjectsPage(host, store) {
       });
       return;
     }
-    if (target.matches("[data-hpc-add-group-name]")) {
+    if (target.matches("[data-hpc-combo-search]")) {
       const ps = getProjState(store.getState());
-      ps.addGroupInlineName = target.value;
+      const isEn = store.getState().locale === "en";
+      const q = target.value;
+      ps.addGroupComboQuery = q;
+      const trimmed = q.trim();
+      const needle = trimmed.toLowerCase();
+      let exactMatch = false;
+      root.querySelectorAll("[data-hpc-combo-option]").forEach((opt) => {
+        const lbl = String(opt.dataset.hpcComboLabel || "");
+        const lower = lbl.toLowerCase();
+        opt.hidden = Boolean(needle && !lower.includes(needle));
+        if (needle && lower === needle && opt.dataset.hpcComboOption) {
+          exactMatch = true;
+        }
+      });
+      const createBtn = root.querySelector("[data-hpc-combo-create]");
+      const createLabel = root.querySelector("[data-hpc-combo-create-label]");
+      if (createBtn) createBtn.hidden = exactMatch;
+      if (createLabel) {
+        createLabel.textContent = trimmed
+          ? (isEn ? `Create "${trimmed}"` : `创建「${trimmed}」`)
+          : (isEn ? "Type a name above to create a group" : "输入名称新建分库");
+      }
       return;
     }
     if (target.matches("[data-hpc-add-input]")) {
@@ -1200,6 +1338,8 @@ export function bindHpcProjectsPage(host, store) {
       });
       patchProjState(store, {
         addModalOpen: false,
+        addGroupComboOpen: false,
+        addGroupComboQuery: "",
         selectedProjectId: res.project.id,
         error: "",
       });
