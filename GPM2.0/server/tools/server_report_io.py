@@ -8,6 +8,7 @@ except ModuleNotFoundError:
 
 
 import csv
+import hashlib
 import json
 import os
 import re
@@ -21,6 +22,9 @@ except ModuleNotFoundError:
     from .run_orchestration import sha256_file
 
 SCHEMA = "cgat_server_report_v1"
+_ASCII_WS = b" \t\r\n\x0b\x0c"
+_N_SPLIT_RE = re.compile(rb"N+|[^N]+")
+_FASTA_CHUNK_BYTES = 1024 * 1024
 
 
 def now() -> str:
@@ -73,12 +77,13 @@ def local_path(root: Path, relative: str) -> Path:
 
 
 def fasta_stats(path: Path, *, gap_positions=False, short_masks=False) -> dict | None:
-    """Stream FASTA; N runs span physical lines. Never retain whole sequences."""
+    """Stream FASTA in binary chunks; N runs span physical lines. Never retain whole sequences."""
     if not path.is_file():
         return None
     records = []
     current = None
     n_run = 0
+    hasher = hashlib.sha256()
 
     def finish_gap(end):
         nonlocal n_run
@@ -91,32 +96,98 @@ def fasta_stats(path: Path, *, gap_positions=False, short_masks=False) -> dict |
             current["short_mask_count"] += 1
         n_run = 0
 
-    with path.open(encoding="ascii") as handle:
-        for raw in handle:
-            if raw.startswith(">"):
-                finish_gap(current["length_bp"] if current else 0)
-                name = raw[1:].split()[0]
-                current = {"sequence": name, "length_bp": 0, "n_bp": 0,
-                           "gap_count": 0, "gap_bp": 0}
-                if short_masks:
-                    current["short_mask_count"] = 0
-                if gap_positions:
-                    current["gap_intervals"] = []
-                records.append(current)
+    def start_header(header_line: bytes):
+        nonlocal current
+        finish_gap(current["length_bp"] if current else 0)
+        name = header_line[1:].split()[0].decode("ascii")
+        current = {"sequence": name, "length_bp": 0, "n_bp": 0,
+                   "gap_count": 0, "gap_bp": 0}
+        if short_masks:
+            current["short_mask_count"] = 0
+        if gap_positions:
+            current["gap_intervals"] = []
+        records.append(current)
+
+    def feed_sequence(raw_seq: bytes):
+        nonlocal n_run
+        seq_bytes = raw_seq.translate(None, _ASCII_WS)
+        if not seq_bytes:
+            return
+        if current is None:
+            raise ValueError(f"FASTA sequence has no header: {path}")
+        if b"N" not in seq_bytes and b"n" not in seq_bytes:
+            if n_run:
+                finish_gap(current["length_bp"])
+            current["length_bp"] += len(seq_bytes)
+            return
+        upper = seq_bytes.upper()
+        offset = current["length_bp"]
+        current["length_bp"] += len(upper)
+        n_count = upper.count(b"N")
+        current["n_bp"] += n_count
+        if n_count == len(upper):
+            n_run += n_count
+            return
+        for match in _N_SPLIT_RE.finditer(upper):
+            if upper[match.start()] == 78:  # ord("N")
+                n_run += match.end() - match.start()
+            elif n_run:
+                finish_gap(offset + match.start())
+
+    at_line_start = True
+    in_header = False
+    header_buf = bytearray()
+
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(_FASTA_CHUNK_BYTES)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            if not chunk.isascii():
+                chunk.decode("ascii")
+            if not in_header and b">" not in chunk:
+                feed_sequence(chunk)
+                at_line_start = chunk.endswith(b"\n")
                 continue
-            sequence = "".join(raw.split()).upper()
-            if not sequence:
-                continue
-            if current is None:
-                raise ValueError(f"FASTA sequence has no header: {path}")
-            offset = current["length_bp"]
-            current["length_bp"] += len(sequence)
-            current["n_bp"] += sequence.count("N")
-            for match in re.finditer(r"N+|[^N]+", sequence):
-                if match[0][0] == "N":
-                    n_run += len(match[0])
+            pos = 0
+            limit = len(chunk)
+            while pos < limit:
+                if in_header:
+                    nl = chunk.find(b"\n", pos)
+                    if nl == -1:
+                        header_buf.extend(chunk[pos:])
+                        pos = limit
+                    else:
+                        header_buf.extend(chunk[pos:nl])
+                        start_header(bytes(header_buf))
+                        header_buf.clear()
+                        in_header = False
+                        at_line_start = True
+                        pos = nl + 1
+                elif at_line_start and chunk[pos] == 62:  # ord(">")
+                    nl = chunk.find(b"\n", pos)
+                    if nl == -1:
+                        in_header = True
+                        header_buf.extend(chunk[pos:])
+                        pos = limit
+                    else:
+                        start_header(chunk[pos:nl])
+                        at_line_start = True
+                        pos = nl + 1
                 else:
-                    finish_gap(offset + match.start())
+                    nxt = chunk.find(b"\n>", pos)
+                    if nxt == -1:
+                        feed_sequence(chunk[pos:])
+                        at_line_start = chunk.endswith(b"\n")
+                        pos = limit
+                    else:
+                        feed_sequence(chunk[pos:nxt + 1])
+                        at_line_start = True
+                        pos = nxt + 1
+    if in_header:
+        start_header(bytes(header_buf))
+        header_buf.clear()
     finish_gap(current["length_bp"] if current else 0)
     lengths = sorted((row["length_bp"] for row in records), reverse=True)
     total = sum(lengths)
@@ -132,7 +203,7 @@ def fasta_stats(path: Path, *, gap_positions=False, short_masks=False) -> dict |
             "gap_count": sum(row["gap_count"] for row in records),
             "gap_bp": sum(row["gap_bp"] for row in records), "n50_bp": n50,
             "gap_definition": "maximal consecutive N/n runs of at least 100 bp",
-            "sha256": digest(path), "sequences": records}
+            "sha256": hasher.hexdigest(), "sequences": records}
 
 
 def layout_descriptor(layout):
