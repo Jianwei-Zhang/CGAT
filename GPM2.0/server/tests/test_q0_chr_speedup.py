@@ -1,0 +1,504 @@
+#!/usr/bin/env python3
+"""Focused unit tests for prepare.sh asm5 default and self_alignment_batches.py speedups."""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+SERVER_DIR = Path(__file__).resolve().parents[1]
+TOOLS_DIR = SERVER_DIR / "tools"
+PREPARE_SH = SERVER_DIR / "prepare.sh"
+
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import runtime_verification as rv  # noqa: E402
+import self_alignment_batches as sab  # noqa: E402
+from lgz_core import repair_common, repair_structural  # noqa: E402
+from run_outer_checkpoints import OuterCheckpointManager  # noqa: E402
+from workspace_layout import workspace_join  # noqa: E402
+
+
+def _load_assign_functions() -> dict[str, object]:
+    source = (TOOLS_DIR / "assign_chr_groups.py").read_text(encoding="utf-8")
+    prefix, marker, _rest = source.partition(
+        '\nwork_root = Path(os.environ["GPM_FAST_WORK_ROOT"])'
+    )
+    if not marker:
+        raise AssertionError("cannot isolate assign_chr_groups function definitions")
+    namespace: dict[str, object] = {}
+    exec(compile(prefix, "assign_chr_groups.py", "exec"), namespace)
+    namespace["SELF_BATCH_BASES"] = 20
+    return namespace
+
+
+def _read_options(path: Path) -> dict[str, str]:
+    with path.open(newline="", encoding="utf-8") as handle:
+        return {row["key"]: row["value"] for row in csv.DictReader(handle, delimiter="\t")}
+
+
+def _make_fake_minimap2(path: Path, paf_body: str) -> Path:
+    script = (
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "args = sys.argv[1:]\n"
+        "if '-d' in args:\n"
+        "    idx = args[args.index('-d') + 1]\n"
+        "    with open(idx, 'wb') as fh:\n"
+        "        fh.write(b'MMI2')\n"
+        "    sys.stderr.write('[M::mm_idx_stat] distinct minimizers: 42\\n')\n"
+        "    sys.exit(0)\n"
+        f"sys.stdout.write({paf_body!r})\n"
+    )
+    path.write_text(script, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+class PrepareDefaultPresetTests(unittest.TestCase):
+    def test_help_reports_default_asm5(self):
+        result = subprocess.run(
+            ["bash", str(PREPARE_SH), "--help"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("default: asm5", result.stdout)
+        self.assertNotIn("default: asm10", result.stdout)
+
+    def test_prepare_defaults_to_asm5_and_honors_explicit_asm10(self):
+        for tool in ("samtools", "minimap2", "nucmer", "delta-filter", "show-coords", "zip", "gzip"):
+            if not shutil.which(tool):
+                self.skipTest(f"prepare.sh test requires {tool}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ref = root / "ref.fa"
+            ds = root / "ds1.fa"
+            ref.write_text(">chr1\n" + "ACGT" * 50 + "\n", encoding="utf-8")
+            ds.write_text(">ctg1\n" + "ACGT" * 50 + "\n", encoding="utf-8")
+
+            out_default = root / "ws_default"
+            res_default = subprocess.run(
+                [
+                    "bash",
+                    str(PREPARE_SH),
+                    "--ref",
+                    "myref",
+                    str(ref),
+                    "--ds",
+                    "ds1",
+                    str(ds),
+                    "--threads",
+                    "2",
+                    "--archive-format",
+                    "zip",
+                    "-o",
+                    str(out_default),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(res_default.returncode, 0, res_default.stdout + res_default.stderr)
+            opts_default = _read_options(workspace_join(out_default, "metadata/prepare_options.tsv"))
+            self.assertEqual(opts_default["minimap_preset"], "asm5")
+            ref_cmd_default = workspace_join(out_default, "runs/ds1_vs_ref/command.sh").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("minimap2 -c -x asm5", ref_cmd_default)
+            self.assertNotIn("long_cigar_recovery/server_alignment.py", ref_cmd_default)
+            assign_default = workspace_join(out_default, "assign_chr_groups.sh").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("GPM_FAST_MINIMAP_PRESET=asm5", assign_default)
+
+            out_asm10 = root / "ws_asm10"
+            res_asm10 = subprocess.run(
+                [
+                    "bash",
+                    str(PREPARE_SH),
+                    "--ref",
+                    "myref",
+                    str(ref),
+                    "--ds",
+                    "ds1",
+                    str(ds),
+                    "--minimap-preset",
+                    "asm10",
+                    "--threads",
+                    "2",
+                    "--archive-format",
+                    "zip",
+                    "-o",
+                    str(out_asm10),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(res_asm10.returncode, 0, res_asm10.stdout + res_asm10.stderr)
+            opts_asm10 = _read_options(workspace_join(out_asm10, "metadata/prepare_options.tsv"))
+            self.assertEqual(opts_asm10["minimap_preset"], "asm10")
+            ref_cmd_asm10 = workspace_join(out_asm10, "runs/ds1_vs_ref/command.sh").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("long_cigar_recovery/server_alignment.py", ref_cmd_asm10)
+            self.assertIn("--preset asm10", ref_cmd_asm10)
+            assign_asm10 = workspace_join(out_asm10, "assign_chr_groups.sh").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("GPM_FAST_MINIMAP_PRESET=asm10", assign_asm10)
+
+
+class SelfAlignmentBatchesSpeedupTests(unittest.TestCase):
+    def test_validate_and_restore_matches_restore_script_byte_for_byte(self):
+        ns = _load_assign_functions()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source.fa"
+            source.write_text(">ctgA\nACGTACGTAC\n>ctgB\nTTTTGGGGCC\n>ctgC\nAAAACCCCGG\n", encoding="utf-8")
+            target, query, name_map, restore = ns["write_self_pair_inputs"](root, source)
+            queries = sab.fasta_lengths(query)
+            targets = sab.fasta_lengths(target)
+            q_names = list(queries)
+            t_names = list(targets)
+
+            raw_paf = root / "raw.paf"
+            raw_content = (
+                f"{q_names[0]}\t10\t0\t10\t+\t{t_names[1]}\t10\t0\t10\t10\t10\t60\ttp:A:P\tcg:Z:10M\r\n"
+                f"{q_names[0]}\t10\t1\t9\t-\t{t_names[2]}\t10\t1\t9\t8\t8\t60\tcg:Z:8M\tnm:i:0\n"
+                f"{q_names[1]}\t10\t0\t8\t+\t{t_names[2]}\t10\t2\t10\t8\t8\t60\ttp:A:P\tcg:Z:8M\n"
+            )
+            raw_paf.write_bytes(raw_content.encode("utf-8"))
+
+            fused_out = root / "fused.paf"
+            raw_sha, result_sha = sab.validate_and_restore_raw(
+                raw_paf, fused_out, queries, targets, name_map
+            )
+            expected = subprocess.run(
+                [sys.executable, str(restore), str(name_map)],
+                input=raw_paf.read_bytes(),
+                capture_output=True,
+                check=True,
+            ).stdout
+            self.assertEqual(fused_out.read_bytes(), expected)
+            self.assertEqual(raw_sha, sab.sha256(raw_paf))
+            self.assertEqual(result_sha, sab.sha256(fused_out))
+
+            # Empty raw.paf must also succeed cleanly.
+            empty_raw = root / "empty.raw.paf"
+            empty_res = root / "empty.result.paf"
+            empty_raw.write_bytes(b"")
+            e_raw_sha, e_res_sha = sab.validate_and_restore_raw(
+                empty_raw, empty_res, queries, targets, name_map
+            )
+            self.assertEqual(empty_res.read_bytes(), b"")
+            self.assertEqual(e_raw_sha, rv.EMPTY_SHA256)
+            self.assertEqual(e_res_sha, rv.EMPTY_SHA256)
+
+    def test_validate_and_restore_rejects_invalid_rows_and_aliases(self):
+        queries = {"q1": 100, "q2": 100}
+        targets = {"t1": 100, "t2": 100}
+        valid_map = "q1\tctg1\nt1\tctg1\nq2\tctg2\nt2\tctg2\n"
+
+        bad_cases = [
+            ("too_few_fields", "q1\t100\t0\t50\t+\tt2\t100\t0\t50\t50\t50\n", valid_map),
+            ("unknown_query", "q9\t100\t0\t50\t+\tt2\t100\t0\t50\t50\t50\t60\tcg:Z:50M\n", valid_map),
+            ("unknown_target", "q1\t100\t0\t50\t+\tt9\t100\t0\t50\t50\t50\t60\tcg:Z:50M\n", valid_map),
+            (
+                "out_of_order_query",
+                "q2\t100\t0\t50\t+\tt1\t100\t0\t50\t50\t50\t60\tcg:Z:50M\n"
+                "q1\t100\t0\t50\t+\tt2\t100\t0\t50\t50\t50\t60\tcg:Z:50M\n",
+                valid_map,
+            ),
+            ("wrong_qlen", "q1\t99\t0\t50\t+\tt2\t100\t0\t50\t50\t50\t60\tcg:Z:50M\n", valid_map),
+            ("wrong_tlen", "q1\t100\t0\t50\t+\tt2\t101\t0\t50\t50\t50\t60\tcg:Z:50M\n", valid_map),
+            ("bad_qcoords", "q1\t100\t60\t50\t+\tt2\t100\t0\t50\t50\t50\t60\tcg:Z:50M\n", valid_map),
+            ("bad_tcoords", "q1\t100\t0\t50\t+\tt2\t100\t0\t105\t50\t50\t60\tcg:Z:50M\n", valid_map),
+            ("bad_strand", "q1\t100\t0\t50\t*\tt2\t100\t0\t50\t50\t50\t60\tcg:Z:50M\n", valid_map),
+            ("missing_cigar", "q1\t100\t0\t50\t+\tt2\t100\t0\t50\t50\t50\t60\ttp:A:P\n", valid_map),
+            ("same_contig_self", "q1\t100\t0\t50\t+\tt1\t100\t0\t50\t50\t50\t60\tcg:Z:50M\n", valid_map),
+            ("missing_query_alias", "q1\t100\t0\t50\t+\tt2\t100\t0\t50\t50\t50\t60\tcg:Z:50M\n", "t2\tctg2\n"),
+            ("missing_target_alias", "q1\t100\t0\t50\t+\tt2\t100\t0\t50\t50\t50\t60\tcg:Z:50M\n", "q1\tctg1\n"),
+            (
+                "duplicate_alias",
+                "q1\t100\t0\t50\t+\tt2\t100\t0\t50\t50\t50\t60\tcg:Z:50M\n",
+                valid_map + "q1\tctg_other\n",
+            ),
+        ]
+        for label, raw_text, map_text in bad_cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                raw_path = root / "raw.paf"
+                res_path = root / "result.paf"
+                map_path = root / "name_map.tsv"
+                raw_path.write_text(raw_text, encoding="utf-8")
+                map_path.write_text(map_text, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    sab.validate_and_restore_raw(raw_path, res_path, queries, targets, map_path)
+
+    def test_ensure_index_uses_up_to_8_threads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target.fa"
+            target.write_text(">t1\nACGTACGT\n", encoding="utf-8")
+            fake_tool = root / "minimap2"
+            fake_tool.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_tool.chmod(0o755)
+            manifest = {
+                "preset": "asm5",
+                "identities": {
+                    "tool": sab.sha256(fake_tool),
+                    "target": sab.fast_digest(target),
+                },
+            }
+            for requested, expected in ((1, "1"), (4, "4"), (8, "8"), (32, "8")):
+                with self.subTest(threads=requested):
+                    cache = root / f"cache_{requested}"
+                    seen_cmds: list[list[str]] = []
+
+                    def fake_run(cmd, **kwargs):
+                        seen_cmds.append(list(cmd))
+                        out_idx = Path(cmd[cmd.index("-d") + 1])
+                        out_idx.write_bytes(b"MMI2")
+                        kwargs["stderr"].write(b"[M::mm_idx_stat] distinct minimizers: 10\n")
+                        return subprocess.CompletedProcess(cmd, 0)
+
+                    with patch.object(sab.subprocess, "run", side_effect=fake_run):
+                        sab.ensure_index(manifest, fake_tool, target, cache, requested)
+                    self.assertEqual(len(seen_cmds), 1)
+                    cmd = seen_cmds[0]
+                    self.assertEqual(cmd[cmd.index("-t") + 1], expected)
+
+    def test_run_batch_skips_restore_subprocess_and_query_fasta_rescan_and_checks_restore_identity(self):
+        ns = _load_assign_functions()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_dir = root / "ds_vs_self"
+            run_dir.mkdir()
+            source = root / "source.fa"
+            source.write_text(">ctg1\n" + "ACGT" * 6 + "\n>ctg2\n" + "TGCA" * 6 + "\n", encoding="utf-8")
+            target, query, name_map, restore = ns["write_self_pair_inputs"](run_dir, source)
+            paf_row = "gpm_pair_000000001b\t24\t0\t24\t+\tgpm_pair_000000002a\t24\t0\t24\t24\t24\t60\tcg:Z:24M\n"
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            _make_fake_minimap2(fake_bin / "minimap2", paf_row)
+
+            env = {
+                **os.environ,
+                "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
+                "GPM_TASK_THREADS": "2",
+            }
+            with patch.dict(os.environ, env, clear=True):
+                ns["write_self_batch_scripts"](
+                    run_dir,
+                    target,
+                    query,
+                    name_map,
+                    restore,
+                    TOOLS_DIR / "self_alignment_batches.py",
+                    threads="2",
+                    minimap_preset="asm5",
+                    self_min_chain_score=200,
+                    self_minimizers=100,
+                )
+                manifest_path = run_dir / "self_batch_manifest.json"
+                real_run = subprocess.run
+                spawned: list[list[str]] = []
+
+                def spy_run(cmd, *args, **kwargs):
+                    spawned.append([str(part) for part in cmd])
+                    return real_run(cmd, *args, **kwargs)
+
+                with (
+                    patch.object(sab.subprocess, "run", side_effect=spy_run),
+                    patch.object(sab, "fasta_lengths", side_effect=AssertionError("must not rescan query.fa")) as _,
+                ):
+                    sab.run_batch(manifest_path, 0)
+
+                # Subprocess calls should only be minimap2 (index + align), never python restore_self_paf.py.
+                self.assertEqual(len(spawned), 2)
+                self.assertTrue(all(Path(cmd[0]).name == "minimap2" for cmd in spawned))
+                self.assertFalse(any("restore_self_paf.py" in " ".join(cmd) for cmd in spawned))
+
+                batch0 = run_dir / "batches/batch-00000"
+                self.assertEqual(
+                    (batch0 / "result.paf").read_text(encoding="utf-8"),
+                    "ctg1\t24\t0\t24\t+\tctg2\t24\t0\t24\t24\t24\t60\tcg:Z:24M\n",
+                )
+                complete = json.loads((batch0 / "complete.json").read_text(encoding="utf-8"))
+                self.assertEqual(complete["outputs"]["raw.paf"], sab.sha256(batch0 / "raw.paf"))
+                self.assertEqual(complete["outputs"]["result.paf"], sab.sha256(batch0 / "result.paf"))
+                self.assertTrue(sab.valid_outputs(batch0, json.loads(manifest_path.read_text())["batches"][0]["key"], sab.OUTPUTS))
+                with rv.strict_audit():
+                    self.assertTrue(sab.valid_outputs(batch0, json.loads(manifest_path.read_text())["batches"][0]["key"], sab.OUTPUTS))
+
+                # Strict mode must still rescan query.fa via fasta_lengths.
+                with rv.strict_audit(), patch.object(sab, "fasta_lengths", wraps=sab.fasta_lengths) as spy_fl:
+                    sab.run_batch(manifest_path, 0)
+                    spy_fl.assert_called_once()
+
+                # Tampering with restore_self_paf.py must still be rejected by require_identity.
+                restore.write_text("# tampered\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "self-alignment input changed"):
+                    sab.run_batch(manifest_path, 0)
+
+    def test_merge_if_complete_stream_hashes_without_readback_and_passes_fast_and_strict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            row = "ctg1\t1000\t0\t1000\t+\tctg2\t1000\t0\t1000\t1000\t1000\t60\tcg:Z:1000M\n"
+            # Make merged output exceed FAST_STAT_MIN_BYTES (1 MiB) to test fast vs strict paths.
+            chunk = row * ((rv.FAST_STAT_MIN_BYTES // len(row)) // 2 + 20)
+            batches = []
+            for idx in range(2):
+                bdir = root / f"batch-{idx}"
+                bdir.mkdir()
+                (bdir / "raw.paf").write_text(chunk, encoding="utf-8")
+                (bdir / "result.paf").write_text(chunk, encoding="utf-8")
+                (bdir / "stderr.log").write_text("", encoding="utf-8")
+                key = f"k-{idx}"
+                sab.publish(
+                    bdir,
+                    key,
+                    sab.OUTPUTS,
+                    digests={
+                        "raw.paf": hashlib.sha256(chunk.encode("utf-8")).hexdigest(),
+                        "result.paf": hashlib.sha256(chunk.encode("utf-8")).hexdigest(),
+                    },
+                )
+                batches.append({"directory": str(bdir), "key": key})
+
+            output = root / "result.paf"
+            manifest = {"output": str(output), "batches": batches}
+            manifest_path = root / "self_batch_manifest.json"
+            sab.atomic_json(manifest_path, manifest)
+
+            with patch.object(sab, "fast_digest", side_effect=AssertionError("merge must not call fast_digest on output")):
+                self.assertTrue(sab.merge_if_complete(manifest_path, manifest))
+
+            marker = json.loads((root / "self_batch_result.json").read_text(encoding="utf-8"))
+            expected_sha = hashlib.sha256((chunk * 2).encode("utf-8")).hexdigest()
+            self.assertEqual(marker["result_sha256"], expected_sha)
+            self.assertGreaterEqual(output.stat().st_size, rv.FAST_STAT_MIN_BYTES)
+
+            # Fast cache hit must not re-hash >=1 MiB merged output.
+            real_sha = sab.sha256
+            hashed: list[str] = []
+
+            def spy_sha(p: Path) -> str:
+                hashed.append(p.name)
+                return real_sha(p)
+
+            with patch.object(sab, "sha256", side_effect=spy_sha):
+                self.assertTrue(sab.merge_if_complete(manifest_path, manifest))
+            self.assertNotIn("result.paf", hashed)
+
+            # Strict audit also passes because result_sha256 is the exact byte SHA-256.
+            with rv.strict_audit():
+                self.assertTrue(sab.merge_if_complete(manifest_path, manifest))
+
+    def test_trusted_self_route_and_outer_checkpoint_accept_optimized_self_batches(self):
+        if not shutil.which("minimap2"):
+            self.skipTest("requires minimap2")
+        ns = _load_assign_functions()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel in ("metadata", "runs/chr_Chr1/ds1_vs_self", "runs/chr_Chr1/datasets", ".prepare_lib/tools"):
+                (root / rel).mkdir(parents=True, exist_ok=True)
+            shutil.copy2(TOOLS_DIR / "self_alignment_batches.py", root / ".prepare_lib/tools/self_alignment_batches.py")
+
+            (root / "metadata/prepare_options.tsv").write_text(
+                "key\tvalue\nalignment_engine\tminimap2\nthreads\t2\nminimap_preset\tasm5\n"
+                "skip_self\tfalse\ntel_enabled\tfalse\ncen_enabled\tfalse\n",
+                encoding="utf-8",
+            )
+            (root / "metadata/chr_assignments.tsv").write_text("dataset\tcontig\tchr\n", encoding="utf-8")
+            (root / "metadata/track_member_orders.tsv").write_text("chr\tdataset\tcontig\n", encoding="utf-8")
+
+            chr_dir = root / "runs/chr_Chr1"
+            self_dir = chr_dir / "ds1_vs_self"
+            ds_fa = chr_dir / "datasets/ds1.fa"
+            ds_fa.write_text(
+                ">c1\nACGTACGTACGTACGTACGTACGT\n>c2\nTTTTACGTACGTACGTAAAAACGT\n",
+                encoding="utf-8",
+            )
+            target, query, name_map, restore = ns["write_self_pair_inputs"](self_dir, ds_fa)
+            _master, tasks = ns["write_self_batch_scripts"](
+                self_dir,
+                target,
+                query,
+                name_map,
+                restore,
+                root / ".prepare_lib/tools/self_alignment_batches.py",
+                threads="2",
+                minimap_preset="asm5",
+                self_min_chain_score=10,
+                self_minimizers=1,
+            )
+            env = {**os.environ, "GPM_TASK_THREADS": "2"}
+            for cmd, *_ in tasks:
+                subprocess.run(["bash", str(cmd)], check=True, env=env, capture_output=True, text=True)
+
+            result_paf = self_dir / "result.paf"
+            manifest_path = self_dir / "self_batch_manifest.json"
+            self.assertTrue(result_paf.is_file())
+            self.assertTrue((self_dir / "self_batch_result.json").is_file())
+
+            desc = chr_dir / "q0_alignment_inputs.json"
+            desc.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "chromosome": "Chr1",
+                        "alignments": [
+                            {
+                                "kind": "self",
+                                "query_dataset": "ds1",
+                                "target_dataset": "ds1",
+                                "run_dir": "runs/chr_Chr1/ds1_vs_self",
+                                "paf": "runs/chr_Chr1/ds1_vs_self/result.paf",
+                            }
+                        ],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # 1) Verify repair_structural._trusted_self_route accepts the manifest + result.paf.
+            matrix = {
+                manifest_path: repair_common.sha256_file(manifest_path),
+                result_paf: repair_common.sha256_file(result_paf),
+                desc: repair_common.sha256_file(desc),
+            }
+            route = repair_structural._trusted_self_route(root, matrix, desc, result_paf)
+            self.assertIsNotNone(route)
+            self.assertEqual(route["kind"], "bound_self")
+            self.assertEqual(route["paf_sha256"], matrix[result_paf])
+
+            # 2) Verify OuterCheckpointManager prepares, commits, and validates q0_chr:Chr1.
+            (chr_dir / "q0_command.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            (chr_dir / "q0_generated_command.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            (chr_dir / "q0_alignment_tasks.json").write_text(
+                json.dumps({"version": 3, "tasks": []}) + "\n", encoding="utf-8"
+            )
+            mgr = OuterCheckpointManager(root)
+            prepared = mgr.prepare("q0_chr:Chr1", "runs/chr_Chr1/q0_command.sh")
+            mgr.commit(prepared)
+            valid, reason = mgr.validate(prepared)
+            self.assertTrue(valid, f"OuterCheckpointManager rejected q0_chr:Chr1: {reason}")
+
+
+if __name__ == "__main__":
+    unittest.main()
