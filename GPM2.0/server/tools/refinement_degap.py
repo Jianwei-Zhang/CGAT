@@ -21,7 +21,7 @@ try:
     from refinement_reads import shared_cache, prepare_degap_parts
     from workspace_layout import automatic_dir, WorkspaceLayout, workspace_join
     from post_lgz_degap import IndexedFasta, check_environment, digest, stat_key, atomic_json, read_groups
-    from runtime_verification import fast_digest
+    from runtime_verification import fast_digest, strict_verify
     from refinement_path import identity, source_blocks, PathError
     from refinement_sources import FastaCatalog, unused_bridge_pool
     from refinement_admission import degap_proposal, degap_family_proposal, exclude_conflicts, preserve_joint_sources
@@ -39,7 +39,7 @@ except ModuleNotFoundError:
     from .refinement_reads import shared_cache, prepare_degap_parts
     from .workspace_layout import automatic_dir, WorkspaceLayout, workspace_join
     from .post_lgz_degap import IndexedFasta, check_environment, digest, stat_key, atomic_json, read_groups
-    from .runtime_verification import fast_digest
+    from .runtime_verification import fast_digest, strict_verify
     from .refinement_path import identity, source_blocks, PathError
     from .refinement_sources import FastaCatalog, unused_bridge_pool
     from .refinement_admission import degap_proposal, degap_family_proposal, exclude_conflicts, preserve_joint_sources
@@ -436,6 +436,10 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
     edits, rejected, candidate_artifacts = [], [], {}
     diagnostics = []
     unfilled = no_fill_diagnostics(root, paths["03_native"], rows, native_artifacts)
+    accepted_baseline_hashes = {recipe["baseline_sha256"]}
+    if not strict_verify():
+        _bstat = baseline_path.resolve().stat()
+        accepted_baseline_hashes.add(hashlib.sha256(f"stat-v1:{_bstat.st_size}:{_bstat.st_mtime_ns}".encode()).hexdigest())
     for index, row in enumerate(rows):
         covered = [gap.gap_id for gap in gaps if gap.chromosome == row.get("chromosome")
                    and type(row.get("gap_start")) is int and type(row.get("gap_end")) is int
@@ -444,7 +448,7 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
         receipt = row.get("bridge") or row.get("diagnostic_bridge") or {}
         assessment = receipt.get("assessment") or {}
         locus = assessment.get("locus_proof")
-        if locus and (locus["baseline_sha256"] != recipe["baseline_sha256"] or locus["chromosome"] != row["chromosome"]
+        if locus and (locus["baseline_sha256"] not in accepted_baseline_hashes or locus["chromosome"] != row["chromosome"]
                       or locus["gap_span0"] != [row["gap_start"] - 1, row["gap_end"]]):
             raise PathError("DEGAP locus proof belongs to a different baseline or gap")
         if assessment and row.get("report_direction") != "bidirectional":

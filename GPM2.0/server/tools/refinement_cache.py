@@ -51,6 +51,9 @@ _COMPAT_ADAPTER_SHAS = {
     "refinement_tgs_units.py": frozenset({
         "21e611b504c175c3a5b5bacd88033a800359d0d444a2df97a3366bcb6ed6eebc",
     }),
+    "refinement_degap.py": frozenset({
+        "1c2456042f1df6264943df582ea3ce6c0b75f26bfea1632c00083b431abb8e87",
+    }),
     "refinement_degap_units.py": frozenset({
         "029f2dcb35c49a5397d52b4e60032d7b98bd7aade67ff9e1d80d471d86eae749",
     }),
