@@ -31,13 +31,8 @@ from workspace_layout import workspace_join  # noqa: E402
 
 def _load_assign_functions() -> dict[str, object]:
     source = (TOOLS_DIR / "assign_chr_groups.py").read_text(encoding="utf-8")
-    prefix, marker, _rest = source.partition(
-        '\nwork_root = Path(os.environ["GPM_FAST_WORK_ROOT"])'
-    )
-    if not marker:
-        raise AssertionError("cannot isolate assign_chr_groups function definitions")
-    namespace: dict[str, object] = {}
-    exec(compile(prefix, "assign_chr_groups.py", "exec"), namespace)
+    namespace: dict[str, object] = {"__name__": "assign_chr_groups"}
+    exec(compile(source, "assign_chr_groups.py", "exec"), namespace)
     namespace["SELF_BATCH_BASES"] = 20
     return namespace
 

@@ -22,13 +22,11 @@ from compare_small_fixtures import relation_signature, write_fasta
 
 def assignment_definitions(server):
     path = server / "tools/assign_chr_groups.py"
-    source = path.read_text().split('\nwork_root = Path(os.environ["GPM_FAST_WORK_ROOT"])', 1)
-    if len(source) != 2:
-        raise wa.ExperimentError("production assignment module boundary changed; audit adapter first")
+    source = path.read_text()
     sys.path.insert(0, str(server / "tools"))
     try:
         namespace = {"__name__": "experimental_assignment_definitions"}
-        exec(compile(source[0], str(path), "exec"), namespace)
+        exec(compile(source, str(path), "exec"), namespace)
         return namespace
     finally:
         sys.path.pop(0)

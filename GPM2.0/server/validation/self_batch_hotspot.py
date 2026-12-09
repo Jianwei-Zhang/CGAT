@@ -23,14 +23,9 @@ def sha256(path: Path) -> str:
 
 def load_assign_functions(tools: Path):
     source = (tools / "assign_chr_groups.py").read_text(encoding="utf-8")
-    prefix, marker, _rest = source.partition(
-        '\nwork_root = Path(os.environ["GPM_FAST_WORK_ROOT"])'
-    )
-    if not marker:
-        raise RuntimeError("cannot isolate assignment compiler functions")
-    namespace = {}
+    namespace = {"__name__": "assign_chr_groups"}
     sys.path.insert(0, str(tools))
-    exec(compile(prefix, "assign_chr_groups.py", "exec"), namespace)
+    exec(compile(source, "assign_chr_groups.py", "exec"), namespace)
     namespace["SELF_BATCH_BASES"] = 250_000
     namespace["threads"] = "4"
     return namespace
