@@ -73,6 +73,7 @@ try:
     )
     from lgz_core import *
     from lgz_core.common import *
+    from lgz_core.stage_io import cached_or_sha256, copytree_hardlink, read_cache_output_hashes
     from lgz_core.source_intervals import SourceAuthorization, attach_authorizations
     from lgz_core.mummer import (
         command_identity,
@@ -92,6 +93,7 @@ except ModuleNotFoundError:  # Imported as server.tools.grt_step3.
     )
     from .lgz_core import *
     from .lgz_core.common import *
+    from .lgz_core.stage_io import cached_or_sha256, copytree_hardlink, read_cache_output_hashes
     from .lgz_core.source_intervals import SourceAuthorization, attach_authorizations
     from .lgz_core.mummer import (
         command_identity,
@@ -1974,7 +1976,8 @@ def run_step3(
             )
             destination = temporary / "mummer" / "by_terminal" / str(identity["terminal_key"])
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(cache_dir, destination)
+            copytree_hardlink(cache_dir, destination)
+            cache_hashes = read_cache_output_hashes(cache_dir)
             query_relpath = (
                 f"{artifact_relpath}/mummer/by_terminal/{identity['terminal_key']}/query.fa"
             )
@@ -2018,9 +2021,13 @@ def run_step3(
             )
             row["candidate_count"] = len(terminal_candidates)
             row["mummer_query_relpath"] = query_relpath
-            row["mummer_query_sha256"] = sha256_file(destination / "query.fa")
+            row["mummer_query_sha256"] = cached_or_sha256(
+                destination / "query.fa", cache_hashes, "query.fa"
+            )
             row["mummer_coords_relpath"] = coords_relpath
-            row["mummer_coords_sha256"] = sha256_file(destination / "result.coords")
+            row["mummer_coords_sha256"] = cached_or_sha256(
+                destination / "result.coords", cache_hashes, "result.coords"
+            )
             row["query_offset0"] = int(identity["query_offset0"])
             for candidate in terminal_candidates:
                 candidate["screen_aligner"] = row["screen_aligner"]
@@ -2052,7 +2059,8 @@ def run_step3(
             )
             destination = temporary / "minimap" / "by_candidate" / candidate_key
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(cache_dir, destination)
+            copytree_hardlink(cache_dir, destination)
+            cache_hashes = read_cache_output_hashes(cache_dir)
             candidate["minimap_query_relpath"] = (
                 f"{artifact_relpath}/minimap/by_candidate/{candidate_key}/query.fa"
             )
@@ -2062,9 +2070,15 @@ def run_step3(
             candidate["minimap_paf_relpath"] = (
                 f"{artifact_relpath}/minimap/by_candidate/{candidate_key}/result.paf"
             )
-            candidate["minimap_query_sha256"] = sha256_file(destination / "query.fa")
-            candidate["minimap_target_sha256"] = sha256_file(destination / "target.fa")
-            candidate["minimap_paf_sha256"] = sha256_file(destination / "result.paf")
+            candidate["minimap_query_sha256"] = cached_or_sha256(
+                destination / "query.fa", cache_hashes, "query.fa"
+            )
+            candidate["minimap_target_sha256"] = cached_or_sha256(
+                destination / "target.fa", cache_hashes, "target.fa"
+            )
+            candidate["minimap_paf_sha256"] = cached_or_sha256(
+                destination / "result.paf", cache_hashes, "result.paf"
+            )
             candidate["minimap_evidence_id"] = stable_id(
                 "ev-step3-minimap", candidate["candidate_id"], 22
             )

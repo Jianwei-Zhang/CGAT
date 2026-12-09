@@ -23,7 +23,12 @@ from .source_store import IndexedSourceCatalog, LazyDonorRecords
 from .source_intervals import SourceAuthorization, attach_authorizations
 from .structural_support import OverlapSupport, ReferenceSupport, POLICY as SOURCE_SUPPORT_POLICY
 from .donor_assignment_policy import LOCALITY_NAME
-from .stage_io import locality_identity
+from .stage_io import (
+    cached_or_sha256,
+    copytree_hardlink,
+    locality_identity,
+    read_cache_output_hashes,
+)
 from .repair_mummer import (
     build_donor_scope, collect_mummer, mummer_evidence, mummer_screen_provenance,
     resolver_execution, lgz_mummer_parameters, step12_screen_aligner_fingerprint,
@@ -140,20 +145,27 @@ def cached_validation_alignment(
     donor_set: dict[str, str],
     minimap: dict[str, str],
     threads: int,
+    *,
+    donor_fragment_index_sha256: str | None = None,
 ) -> tuple[Path, bool, str]:
     execution = resolver_execution.get()
     args = (server_dir, chromosome, q_source_sha256, q_sequence, query_records, query_map, donor_set, minimap)
     if execution is not None:
         key = stable_id('resolver', [chromosome, q_source_sha256, list(query_map)])
         return execution.validation(len(q_sequence), sum(len(seq) for _, seq in query_records), key,
-                                    _validation_alignment, (*args, 1, 1, execution))
-    return _validation_alignment(*args, threads, execution_threads(threads), None)
+                                    _validation_alignment, (*args, 1, 1, execution, donor_fragment_index_sha256))
+    return _validation_alignment(*args, threads, execution_threads(threads), None, donor_fragment_index_sha256)
 
 
 def _validation_alignment(server_dir, chromosome, q_source_sha256, q_sequence, query_records,
-                          query_map, donor_set, minimap, threads, native_threads, execution):
+                          query_map, donor_set, minimap, threads, native_threads, execution,
+                          donor_fragment_index_sha256=None):
     query_payload = fasta_bytes(query_records)
     target_payload = fasta_bytes([(chromosome, q_sequence)])
+    if donor_fragment_index_sha256 is None:
+        donor_fragment_index_sha256 = sha256_file(
+            workspace_join(server_dir, "metadata/grt_donor_fragments.tsv")
+        )
     parameters = {
         "preset": MINIMAP_PRESET,
         "cigar": True,
@@ -177,9 +189,7 @@ def _validation_alignment(server_dir, chromosome, q_source_sha256, q_sequence, q
         "target_sha256": sha256_bytes(target_payload),
         "donor_set_id": donor_set["donor_set_id"],
         "donor_target_sha256": donor_set["fasta_sha256"],
-        "donor_fragment_index_sha256": sha256_file(
-            workspace_join(server_dir, "metadata/grt_donor_fragments.tsv")
-        ),
+        "donor_fragment_index_sha256": donor_fragment_index_sha256,
         "tool": command_identity(minimap),
         "parameters": parameters,
     }
@@ -254,6 +264,10 @@ def _validation_alignment(server_dir, chromosome, q_source_sha256, q_sequence, q
         if not paf_path.is_file():
             fail(f"minimap2 did not create candidate-validation PAF for {chromosome}")
         parse_validation_paf(paf_path, query_map, chromosome, len(q_sequence))
+        known_input_hashes = {
+            "queries.fa": fingerprint_payload["query_sha256"],
+            "target.fa": fingerprint_payload["target_sha256"],
+        }
         checkpoint = {
             "workflow": WORKFLOW,
             "engine_version": ENGINE_VERSION,
@@ -263,7 +277,10 @@ def _validation_alignment(server_dir, chromosome, q_source_sha256, q_sequence, q
             "status": "success",
             "input_fingerprint": fingerprint,
             "fingerprint_payload": fingerprint_payload,
-            "output_hashes": {name: sha256_file(temporary / name) for name in output_names},
+            "output_hashes": {
+                name: cached_or_sha256(temporary / name, known_input_hashes, name)
+                for name in output_names
+            },
         }
         (temporary / "cache.json").write_text(
             json.dumps(checkpoint, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
@@ -718,6 +735,9 @@ def run_step1(
     if execution_profile not in EXECUTION_PROFILES:
         fail(f"unsupported execution profile: {execution_profile}")
     precedence = stage0_mode() if authorization.assignment_policy else None
+    donor_fragment_index_sha256 = sha256_file(
+        workspace_join(server_dir, "metadata/grt_donor_fragments.tsv")
+    )
     fingerprint_payload = {
         "workflow": WORKFLOW,
         "engine_version": ENGINE_VERSION,
@@ -733,9 +753,7 @@ def run_step1(
         "q_segments_sha256": json_hash(input_q_rows),
         "donor_set_id": donor_set["donor_set_id"],
         "donor_target_sha256": donor_set["fasta_sha256"],
-        "donor_fragment_index_sha256": sha256_file(
-            workspace_join(server_dir, "metadata/grt_donor_fragments.tsv")
-        ),
+        "donor_fragment_index_sha256": donor_fragment_index_sha256,
         "tools": {name: command_identity(value) for name, value in {**tools, "minimap2": minimap}.items()},
         "mummer_parameters": lgz_mummer_parameters(threads),
         "mummer_scope": mummer_scope,
@@ -843,8 +861,11 @@ def run_step1(
                 queries, mapping = build_validation_queries(patches, donor_records)
                 paf = []
                 if queries:
-                    cached, _, _ = cached_validation_alignment(server_dir, chromosome, q_input_sha256,
-                        input_records[chromosome], queries, mapping, donor_set, minimap, threads)
+                    cached, _, _ = cached_validation_alignment(
+                        server_dir, chromosome, q_input_sha256,
+                        input_records[chromosome], queries, mapping, donor_set, minimap, threads,
+                        donor_fragment_index_sha256=donor_fragment_index_sha256,
+                    )
                     paf = parse_validation_paf(cached/'result.paf', mapping, chromosome, len(input_records[chromosome]))
                 validate_step1_candidates(patches, paf, members_by_record, rejected)
                 reject_candidates_spanning_other_gaps(patches, gaps, rejected)
@@ -905,11 +926,13 @@ def run_step1(
                 donor_set,
                 minimap,
                 threads,
+                donor_fragment_index_sha256=donor_fragment_index_sha256,
             )
             print(f"LGZ step1 validation {chromosome}: {'cache hit' if cache_hit else 'computed'}")
             destination = temporary / "validation" / "by_chr" / chromosome_key
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(cache_dir, destination)
+            copytree_hardlink(cache_dir, destination)
+            cache_hashes = read_cache_output_hashes(cache_dir)
             validation_rows.extend(
                 parse_validation_paf(
                     destination / "result.paf",
@@ -920,11 +943,11 @@ def run_step1(
             )
             validation_identities[chromosome] = {
                 "query_relpath": f"{artifact_relpath}/validation/by_chr/{chromosome_key}/queries.fa",
-                "query_sha256": sha256_file(destination / "queries.fa"),
+                "query_sha256": cached_or_sha256(destination / "queries.fa", cache_hashes, "queries.fa"),
                 "target_relpath": f"{artifact_relpath}/validation/by_chr/{chromosome_key}/target.fa",
-                "target_sha256": sha256_file(destination / "target.fa"),
+                "target_sha256": cached_or_sha256(destination / "target.fa", cache_hashes, "target.fa"),
                 "raw_relpath": f"{artifact_relpath}/validation/by_chr/{chromosome_key}/result.paf",
-                "raw_sha256": sha256_file(destination / "result.paf"),
+                "raw_sha256": cached_or_sha256(destination / "result.paf", cache_hashes, "result.paf"),
             }
         validate_step1_candidates(candidates, validation_rows, members_by_record, rejections)
         cuts.protect_seams(candidates)

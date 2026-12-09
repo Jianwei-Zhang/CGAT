@@ -22,7 +22,12 @@ from .structural_support import OverlapSupport, ReferenceSupport, POLICY as SOUR
 from .refill_batch import RefillBatchAlignment
 from .stage_cache import materialize_chromosome_alignment, plan_chromosome_alignment
 from .donor_assignment_policy import LOCALITY_NAME
-from .stage_io import locality_identity
+from .stage_io import (
+    cached_or_sha256,
+    copytree_hardlink,
+    locality_identity,
+    read_cache_output_hashes,
+)
 from .repair_mummer import (
     build_donor_scope, collect_mummer, mummer_evidence, mummer_screen_provenance,
     lgz_mummer_parameters, step12_screen_aligner_fingerprint,
@@ -409,6 +414,7 @@ def write_refill_projection(
     query_map: dict[str, tuple[dict[str, object], str]],
     *,
     chromosome_sha256: str | None = None,
+    query_sha256: str | None = None,
 ) -> Path:
     """Freeze the real pre-edit path used by these flank queries, not q1/q2."""
     queries = {}
@@ -422,7 +428,7 @@ def write_refill_projection(
     payload = {
         "schema_version": "grt_refill_flank_projection_v1",
         "chr": chromosome,
-        "query_sha256": sha256_file(destination / "flanks.fa"),
+        "query_sha256": query_sha256 or sha256_file(destination / "flanks.fa"),
         "q_chromosome_sha256": chromosome_sha256 or sha256_bytes(sequence.encode("ascii")),
         "q_length": len(sequence),
         "queries": queries,
@@ -452,6 +458,7 @@ def run_refill_alignment(
     round_name: str = "round1",
     max_fill_length: int = REFILL_MAX_LENGTH,
     execution_profile: str = DEFAULT_EXECUTION_PROFILE,
+    chromosome_sha256_cache: dict[tuple[str, int, int], str] | None = None,
 ) -> tuple[
     list[dict[str, object]],
     list[dict[str, object]],
@@ -506,8 +513,20 @@ def run_refill_alignment(
         if not flanks:
             continue
         query_subset = {name: query_map[name] for name, _seq in flanks}
+        seq = records[chromosome]
+        cache_key = (chromosome, id(seq), len(seq))
+        if (
+            not strict_verify()
+            and chromosome_sha256_cache is not None
+            and cache_key in chromosome_sha256_cache
+        ):
+            q_chromosome_sha256 = chromosome_sha256_cache[cache_key]
+        else:
+            q_chromosome_sha256 = sha256_bytes(seq.encode("ascii"))
+            if chromosome_sha256_cache is not None:
+                chromosome_sha256_cache[cache_key] = q_chromosome_sha256
         plan = plan_chromosome_alignment(
-            server_dir, stage, chromosome, q_source_sha256, sha256_bytes(records[chromosome].encode("ascii")),
+            server_dir, stage, chromosome, q_source_sha256, q_chromosome_sha256,
             rows_by_chr[chromosome], flanks, query_subset, donor_set, target_lengths, minimap, parameters, "step12",
         )
         plans[chromosome] = (plan, query_subset)
@@ -527,10 +546,12 @@ def run_refill_alignment(
             )
             print(f"LGZ step2 refill {round_name} {chromosome}: {'cache hit' if cache_hit else 'computed'}")
             destination = round_dir / "by_chr" / chromosome_key
-            shutil.copytree(cache_dir, destination)
+            copytree_hardlink(cache_dir, destination)
+            cache_hashes = read_cache_output_hashes(cache_dir)
             projection = write_refill_projection(
                 destination, chromosome, records[chromosome], rows_by_chr[chromosome], flanks, query_subset,
                 chromosome_sha256=plan.payload["q_chromosome_sha256"],
+                query_sha256=cached_or_sha256(destination / "flanks.fa", cache_hashes, "flanks.fa"),
             )
             paf = destination / "result.paf"
             with paf.open("rb") as raw:
@@ -541,7 +562,7 @@ def run_refill_alignment(
                 "query_relpath": f"{prefix}/flanks.fa",
                 "query_sha256": plan.payload["flank_query_sha256"],
                 "raw_relpath": f"{prefix}/result.paf",
-                "raw_sha256": sha256_file(paf),
+                "raw_sha256": cached_or_sha256(paf, cache_hashes, "result.paf"),
                 "flank_projection_relpath": f"{prefix}/flank_projection.json",
                 "flank_projection_sha256": sha256_file(projection),
             }
@@ -1356,6 +1377,7 @@ def run_step2(
         internal_q_rows = q_rows_for_paths("q1_corrected", chromosome_order, corrected_paths)
         # Write directly to the disk-backed, unpublished stage directory, never TMPDIR.
         rejection_table = RejectionTable(REJECTION_FIELDS, temporary / "refill_rejections.tsv")
+        chromosome_sha256_cache: dict[tuple[str, int, int], str] = {}
         corrected_gaps, refill_candidates, refill_artifacts, _ = run_refill_alignment(
             server_dir,
             temporary,
@@ -1373,6 +1395,7 @@ def run_step2(
             rejection_table=rejection_table,
             max_fill_length=refill_max_length,
             execution_profile=execution_profile,
+            chromosome_sha256_cache=chromosome_sha256_cache,
         )
         attach_gap_origins(corrected_gaps, gap_origins)
         annotate_gap_path_origins(corrected_paths, corrected_gaps)
@@ -1492,6 +1515,21 @@ def run_step2(
         filtered_q_rows = q_rows_for_paths(
             "q1_corrected_filtered", chromosome_order, pre_round2_paths
         )
+        modified_between_rounds = (
+            {str(event["chr"]) for event in refill_events if event["status"] == "accepted"}
+            | {str(event["chr"]) for event in filter_events if event["status"] == "accepted"}
+            | {str(event["chr"]) for event in pre_round2_prune_events}
+        )
+        for chromosome in chromosome_order:
+            if chromosome in modified_between_rounds:
+                continue
+            old_seq = corrected_records[chromosome]
+            new_seq = pre_round2_records[chromosome]
+            old_key = (chromosome, id(old_seq), len(old_seq))
+            if old_key in chromosome_sha256_cache and len(new_seq) == len(old_seq):
+                chromosome_sha256_cache[(chromosome, id(new_seq), len(new_seq))] = (
+                    chromosome_sha256_cache[old_key]
+                )
         (
             round2_gaps,
             round2_candidates,
@@ -1514,6 +1552,7 @@ def run_step2(
             rejection_table=rejection_table,
             max_fill_length=refill_max_length,
             execution_profile=execution_profile,
+            chromosome_sha256_cache=chromosome_sha256_cache,
         )
         attach_gap_origins_from_paths(
             pre_round2_paths,
