@@ -1,0 +1,1351 @@
+"""Tests for internal collapse/deletion HiFi assay, gap penalty cap, and hybrid large-slot backfill."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+# Report CLI modules use the installed tools directory as their import root.
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+
+from server.tests.test_q0_chimera_assay import _fast_dna, _sample_reads, _write_fai
+from server.tests.test_q0_publication import TOOL, complete_workspace
+from server.tests.test_q0_admission import EvidenceFixture
+from server.tools import report_q0_tracks, server_report_q0
+from server.tools.lgz_core import q0_chimera_assay
+from server.tools.lgz_core.common import Q_GAP_LENGTH, read_fasta, reverse_complement, sha256_file, write_fasta
+from server.tools.lgz_core.q0_backbone_prepare import (
+    HYBRID_SLOT_MIN_GAIN_BP,
+    HYBRID_SLOT_MIN_REF_BP,
+    build_backbone,
+)
+from server.tools.lgz_core.q0_breakpoints import (
+    CONSTRUCTION,
+    INTERNAL_COLLAPSE_KIND,
+    MAX_INTERNAL_COLLAPSE_BRACKET_BP,
+    SCHEMA,
+    SELECTOR,
+    review,
+)
+from server.tools.lgz_core.q0_chimera_assay import (
+    ChimeraConfig,
+    INTERNAL_JUMP_MAX_Q_GAP_BP,
+    INTERNAL_JUMP_MIN_REF_GAP_BP,
+    analyze_workspace_pafs,
+    assess_opposing_assemblies,
+    discover_chimera_candidates,
+    generate_q0_breakpoints_certificate,
+    parse_dataset_paf,
+)
+from server.tools.lgz_core.q0_dataset_backbone import (
+    GAP_SCALE,
+    MAX_GAP_PENALTY,
+    PathScore,
+    guarded_select,
+    select,
+)
+from server.tools.lgz_core.q0_publication import FREEZE, SELECTION, validate_prepared_q0
+from server.tools.lgz_core.q0_sources import Interval
+from server.tools.server_report_io import fasta_stats
+from server.tools.workspace_layout import WorkspaceLayout
+
+
+class _VirtualSeq:
+    """Memory-light deterministic sequence stub supporting len/slicing/strip for 50 Mb scale tests."""
+
+    def __init__(self, length: int, base: str = "A") -> None:
+        self._length = length
+        self._base = base
+
+    def __len__(self) -> int:
+        return self._length
+
+    def __getitem__(self, item):
+        if isinstance(item, slice):
+            start, stop, step = item.indices(self._length)
+            return self._base * max(0, (stop - start + (step - 1 if step > 0 else step + 1)) // step)
+        return self._base
+
+    def strip(self, chars: str | None = None) -> str:
+        return "" if (chars and self._base in chars) else self._base
+
+
+def _components(count: int, prefix: str = "c") -> tuple[str, ...]:
+    return tuple(f"{prefix}{i}" for i in range(count))
+
+
+class InternalCollapseDiscoveryAndOpposingTests(unittest.TestCase):
+    def test_internal_collapse_discovered_across_large_arms_both_strands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paf = Path(tmp) / "ds1.paf"
+            refs = {"A01": 48_420_000, "A02": 30_000_000}
+            lengths = {"ptg000012l": 39_140_000, "ptg_minus": 1_220_000}
+            rows = [
+                # Mirrors 02_ZS11 A01 ptg000012l: 18.40 Mb + 20.74 Mb across a 4.97 Mb collapse (+ strand).
+                # merge_collinear_blocks() merges these into one block; internal-collapse detection MUST catch it.
+                "ptg000012l\t39140000\t0\t18400000\t+\tA01\t48420000\t0\t18400000\t18390000\t18400000\t60\tcg:Z:18400000=",
+                "ptg000012l\t39140000\t18402000\t39140000\t+\tA01\t48420000\t23370000\t44108000\t20720000\t20738000\t60\tcg:Z:20738000=",
+                # Reverse '-' strand internal collapse with 20 kb query gap (<= 50 kb) and 300 kb arms (>= 250 kb).
+                "ptg_minus\t1220000\t0\t600000\t-\tA02\t30000000\t12000000\t12600000\t599500\t600000\t60\tcg:Z:600000=",
+                "ptg_minus\t1220000\t620000\t1220000\t-\tA02\t30000000\t9000000\t9600000\t599500\t600000\t60\tcg:Z:600000=",
+            ]
+            paf.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+            cands, skipped = discover_chimera_candidates("DS1_hifiasm", paf, refs, lengths)
+            self.assertEqual(skipped, [])
+            self.assertEqual(len(cands), 2)
+            by_ctg = {c.contig: c for c in cands}
+
+            c12 = by_ctg["ptg000012l"]
+            self.assertEqual(c12.kind, INTERNAL_COLLAPSE_KIND)
+            self.assertTrue(c12.is_internal_collapse)
+            self.assertTrue(c12.is_intra_chromosomal)
+            self.assertEqual((c12.left_target, c12.right_target), ("A01", "A01"))
+            self.assertEqual((c12.left_strand, c12.right_strand), ("+", "+"))
+            self.assertEqual((c12.left_edge, c12.right_edge, c12.bracket_bp), (18_400_000, 18_402_000, 2_000))
+            self.assertEqual(c12.skipped_ref_interval, (18_400_000, 23_370_000))
+
+            cm = by_ctg["ptg_minus"]
+            self.assertEqual(cm.kind, INTERNAL_COLLAPSE_KIND)
+            self.assertEqual((cm.left_strand, cm.right_strand), ("-", "-"))
+            self.assertEqual((cm.left_edge, cm.right_edge, cm.bracket_bp), (600_000, 620_000, 20_000))
+            self.assertEqual(cm.skipped_ref_interval, (9_600_000, 12_000_000))
+
+    def test_internal_collapse_negative_controls_and_organelle_exclusion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paf = root / "runs" / "DS1_hifiasm_vs_ref" / "result.paf"
+            paf.parent.mkdir(parents=True)
+            refs = {"A01": 40_000_000, "chrM": 5_000_000}
+            lengths = {
+                "small_jump_800k": 1_000_000,
+                "wide_qgap_80k": 1_080_000,
+                "real_insertion_2m": 3_000_000,
+                "unaligned_repeat_2m": 3_000_000,
+                "tiny_flank_200k": 1_200_000,
+                "low_mapq": 1_000_000,
+                "organelle_jump": 1_000_000,
+            }
+            rows = [
+                # 1. Small < 1 Mb ref jump (800 kb) with 500 kb arms (< 1 Mb intra arm threshold too) -> ignored
+                "small_jump_800k\t1000000\t0\t500000\t+\tA01\t40000000\t1000000\t1500000\t499500\t500000\t60\tcg:Z:500000=",
+                "small_jump_800k\t1000000\t501000\t1000000\t+\tA01\t40000000\t2300000\t2799000\t498500\t499000\t60\tcg:Z:499000=",
+                # 2. Query gap 80 kb > 50 kb limit -> ignored
+                "wide_qgap_80k\t1080000\t0\t500000\t+\tA01\t40000000\t1000000\t1500000\t499500\t500000\t60\tcg:Z:500000=",
+                "wide_qgap_80k\t1080000\t580000\t1080000\t+\tA01\t40000000\t3500000\t4000000\t499500\t500000\t60\tcg:Z:500000=",
+                # 3. Real 2 Mb insertion in query (ref_gap = 0) -> ignored
+                "real_insertion_2m\t3000000\t0\t500000\t+\tA01\t40000000\t5000000\t5500000\t499500\t500000\t60\tcg:Z:500000=",
+                "real_insertion_2m\t3000000\t2500000\t3000000\t+\tA01\t40000000\t5500000\t6000000\t499500\t500000\t60\tcg:Z:500000=",
+                # 4. 2 Mb unaligned centromere in BOTH query and ref (q_gap = 2M, ref_gap = 2M) -> ignored
+                "unaligned_repeat_2m\t3000000\t0\t500000\t+\tA01\t40000000\t10000000\t10500000\t499500\t500000\t60\tcg:Z:500000=",
+                "unaligned_repeat_2m\t3000000\t2500000\t3000000\t+\tA01\t40000000\t12500000\t13000000\t499500\t500000\t60\tcg:Z:500000=",
+                # 5. Flanking block < 250 kb (200 kb) -> ignored
+                "tiny_flank_200k\t1200000\t0\t1000000\t+\tA01\t40000000\t15000000\t16000000\t999000\t1000000\t60\tcg:Z:1000000=",
+                "tiny_flank_200k\t1200000\t1000000\t1200000\t+\tA01\t40000000\t19000000\t19200000\t199500\t200000\t60\tcg:Z:200000=",
+                # 6. Low MAPQ (< 10) -> ignored
+                "low_mapq\t1000000\t0\t500000\t+\tA01\t40000000\t20000000\t20500000\t499500\t500000\t5\tcg:Z:500000=",
+                "low_mapq\t1000000\t500000\t1000000\t+\tA01\t40000000\t23000000\t23500000\t499500\t500000\t60\tcg:Z:500000=",
+                # 7. Organelle chromosome chrM -> excluded by secondary_refs
+                "organelle_jump\t1000000\t0\t500000\t+\tchrM\t5000000\t100000\t600000\t499500\t500000\t60\tcg:Z:500000=",
+                "organelle_jump\t1000000\t500000\t1000000\t+\tchrM\t5000000\t2600000\t3100000\t499500\t500000\t60\tcg:Z:500000=",
+            ]
+            paf.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+            stage12 = analyze_workspace_pafs(
+                root,
+                datasets=[{"dataset_name": "DS1_hifiasm", "assembler": "hifiasm"}],
+                reference_lengths=refs,
+                paf_paths={"DS1_hifiasm": paf},
+                dataset_lengths={"DS1_hifiasm": lengths},
+            )
+            self.assertEqual(stage12["excluded_references"], ["chrM"])
+            self.assertEqual(stage12["candidates"], [])
+
+    def test_internal_collapse_opposing_consensus_requires_skipped_interval_coverage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            refs = {"A01": 48_420_000}
+            # DS1_hifiasm skips [18.40M, 23.37M] (4.97 Mb)
+            paf_ds1 = root / "ds1.paf"
+            paf_ds1.write_text(
+                "ptg12\t39140000\t0\t18400000\t+\tA01\t48420000\t0\t18400000\t18390000\t18400000\t60\tcg:Z:18400000=\n"
+                "ptg12\t39140000\t18402000\t39140000\t+\tA01\t48420000\t23370000\t44108000\t20720000\t20738000\t60\tcg:Z:20738000=\n",
+                encoding="utf-8",
+            )
+            # DS2_verkko: single continuous contig spanning [15M, 28M] (covers 100% of skipped interval)
+            paf_ds2 = root / "ds2.paf"
+            paf_ds2.write_text(
+                "vk_span\t13000000\t0\t13000000\t+\tA01\t48420000\t15000000\t28000000\t12990000\t13000000\t60\tcg:Z:13000000=\n",
+                encoding="utf-8",
+            )
+            # DS3_flye: two contigs covering [17M, 21M] + [21.2M, 25M] (covers 4.77 Mb = 96% of skipped interval)
+            paf_ds3 = root / "ds3.paf"
+            paf_ds3.write_text(
+                "fl_1\t4000000\t0\t4000000\t+\tA01\t48420000\t17000000\t21000000\t3995000\t4000000\t60\tcg:Z:4000000=\n"
+                "fl_2\t3800000\t0\t3800000\t+\tA01\t48420000\t21200000\t25000000\t3795000\t3800000\t60\tcg:Z:3800000=\n",
+                encoding="utf-8",
+            )
+            # DS4_canu: covers ONLY the flanks [15M, 18.45M] + [23.32M, 27M] -> only 100 kb (< 50% and < 1 Mb) inside skipped!
+            paf_ds4 = root / "ds4.paf"
+            paf_ds4.write_text(
+                "cn_l\t3450000\t0\t3450000\t+\tA01\t48420000\t15000000\t18450000\t3445000\t3450000\t60\tcg:Z:3450000=\n"
+                "cn_r\t3680000\t0\t3680000\t+\tA01\t48420000\t23320000\t27000000\t3675000\t3680000\t60\tcg:Z:3680000=\n",
+                encoding="utf-8",
+            )
+            # DS5_nextdenovo: shares the EXACT same 4.97 Mb deletion -> biological SV veto!
+            paf_ds5 = root / "ds5.paf"
+            paf_ds5.write_text(
+                "nd_del\t10000000\t0\t5000000\t+\tA01\t48420000\t13400000\t18400000\t4995000\t5000000\t60\tcg:Z:5000000=\n"
+                "nd_del\t10000000\t5000000\t10000000\t+\tA01\t48420000\t23370000\t28370000\t4995000\t5000000\t60\tcg:Z:5000000=\n",
+                encoding="utf-8",
+            )
+
+            lens = {
+                "DS1_hifiasm": {"ptg12": 39_140_000},
+                "DS2_verkko": {"vk_span": 13_000_000},
+                "DS3_flye": {"fl_1": 4_000_000, "fl_2": 3_800_000},
+                "DS4_canu": {"cn_l": 3_450_000, "cn_r": 3_680_000},
+                "DS5_nextdenovo": {"nd_del": 10_000_000},
+            }
+            hits = {
+                ds: parse_dataset_paf(ds, p, refs, lens[ds], keep_cigar=True)[0]
+                for ds, p in (
+                    ("DS1_hifiasm", paf_ds1),
+                    ("DS2_verkko", paf_ds2),
+                    ("DS3_flye", paf_ds3),
+                    ("DS4_canu", paf_ds4),
+                    ("DS5_nextdenovo", paf_ds5),
+                )
+            }
+            methods = {
+                "DS1_hifiasm": "hifiasm",
+                "DS2_verkko": "verkko",
+                "DS3_flye": "flye",
+                "DS4_canu": "canu",
+                "DS5_nextdenovo": "nextdenovo",
+            }
+            cand = discover_chimera_candidates("DS1_hifiasm", paf_ds1, refs, lens["DS1_hifiasm"])[0][0]
+
+            # DS2 + DS3 both cover >= 50% of skipped interval -> opposing consensus achieved!
+            res_ok = assess_opposing_assemblies(
+                cand,
+                dataset_methods={k: methods[k] for k in ("DS1_hifiasm", "DS2_verkko", "DS3_flye")},
+                dataset_hits={k: hits[k] for k in ("DS1_hifiasm", "DS2_verkko", "DS3_flye")},
+                dataset_lengths={k: lens[k] for k in ("DS1_hifiasm", "DS2_verkko", "DS3_flye")},
+            )
+            self.assertTrue(res_ok.has_opposing_consensus)
+            self.assertEqual(res_ok.distinct_opposing_methods, ("flye", "verkko"))
+            vk_w = next(w for w in res_ok.opposing_witnesses if w.dataset == "DS2_verkko")
+            self.assertEqual(vk_w.collinear_separation_bp, 4_970_000)
+            self.assertEqual(vk_w.skipped_ref_cov_bp, 4_970_000)
+
+            # DS2 + DS4 (flanks only, 100 kb inside skipped interval) -> only 1 valid opposing method -> NO consensus!
+            res_flanks_only = assess_opposing_assemblies(
+                cand,
+                dataset_methods={k: methods[k] for k in ("DS1_hifiasm", "DS2_verkko", "DS4_canu")},
+                dataset_hits={k: hits[k] for k in ("DS1_hifiasm", "DS2_verkko", "DS4_canu")},
+                dataset_lengths={k: lens[k] for k in ("DS1_hifiasm", "DS2_verkko", "DS4_canu")},
+            )
+            self.assertFalse(res_flanks_only.has_opposing_consensus)
+            self.assertEqual(res_flanks_only.distinct_opposing_methods, ("verkko",))
+
+            # Adding DS5_nextdenovo sharing the same 4.97 Mb deletion -> shared_junction=True veto!
+            res_shared = assess_opposing_assemblies(
+                cand,
+                dataset_methods={k: methods[k] for k in ("DS1_hifiasm", "DS2_verkko", "DS3_flye", "DS5_nextdenovo")},
+                dataset_hits={k: hits[k] for k in ("DS1_hifiasm", "DS2_verkko", "DS3_flye", "DS5_nextdenovo")},
+                dataset_lengths={k: lens[k] for k in ("DS1_hifiasm", "DS2_verkko", "DS3_flye", "DS5_nextdenovo")},
+            )
+            self.assertTrue(res_shared.shared_junction)
+            self.assertEqual(res_shared.shared_datasets, ("DS5_nextdenovo",))
+            self.assertFalse(res_shared.has_opposing_consensus)
+
+
+class InternalCollapseSinglePassHiFiAssayTests(unittest.TestCase):
+    def test_single_pass_hifi_assay_bundles_chimera_and_collapse_and_protects_true_sv(self):
+        """Real minimap2 single-pass test:
+        1. Bundles BOTH a cross-chromosome chimera AND an internal_collapse_deletion into ONE
+           minimap2 streaming pass (stream_hash_and_align_library called exactly once!).
+        2. Collapse disproved by HiFi reads -> ADMITTED cut with kind='internal_collapse_deletion'.
+        3. True biological deletion spanned by HiFi reads -> REJECTED cut ('protected', uncut!).
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "ws"
+            chr1_len = 2_000_000
+            chr2_len = 600_000
+            chr1_seq = _fast_dna(chr1_len, 9101)
+            chr2_seq = _fast_dna(chr2_len, 9102)
+
+            # Contig 1: internal collapse skipping chr1[350k..1_550k] (1.20 Mb >= 1 Mb) with 1 kb spacer
+            collapse_arm1 = chr1_seq[50_000:350_000]  # 300 kb
+            collapse_arm2 = chr1_seq[1_550_000:1_850_000]  # 300 kb
+            collapse_spacer = _fast_dna(1_000, 9103)
+            collapse_seq = collapse_arm1 + collapse_spacer + collapse_arm2
+            collapse_len = len(collapse_seq)  # 601_000
+
+            # Contig 2: cross-chromosome chimera chr1[50k..350k] + chr2[100k..400k]
+            chim_spacer = _fast_dna(500, 9104)
+            chim_seq = chr1_seq[50_000:350_000] + chim_spacer + chr2_seq[100_000:400_000]
+            chim_len = len(chim_seq)  # 600_500
+
+            ref_fa = root / "data/reference/ref.fa"
+            write_fasta(ref_fa, [("chr1", chr1_seq), ("chr2", chr2_seq)])
+            _write_fai(ref_fa)
+
+            ds1_fa = root / "data/datasets/DS1_hifiasm.fa"
+            ds2_fa = root / "data/datasets/DS2_verkko.fa"
+            ds3_fa = root / "data/datasets/DS3_flye.fa"
+            write_fasta(ds1_fa, [("ptg_collapse", collapse_seq), ("ptg_chim", chim_seq)])
+            _write_fai(ds1_fa)
+            write_fasta(ds2_fa, [("vk_chr1", chr1_seq), ("vk_chr2", chr2_seq)])
+            _write_fai(ds2_fa)
+            write_fasta(
+                ds3_fa,
+                [
+                    ("fl_c1_a", chr1_seq[0:1_000_000]),
+                    ("fl_c1_b", chr1_seq[950_000:2_000_000]),
+                    ("fl_c2", chr2_seq),
+                ],
+            )
+            _write_fai(ds3_fa)
+
+            def write_paf(ds_name: str, lines: list[str]) -> None:
+                p = root / "runs" / f"{ds_name}_vs_ref" / "result.paf"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            write_paf(
+                "DS1_hifiasm",
+                [
+                    f"ptg_collapse\t{collapse_len}\t0\t300000\t+\tchr1\t{chr1_len}\t50000\t350000\t300000\t300000\t60\tcg:Z:300000=",
+                    f"ptg_collapse\t{collapse_len}\t301000\t601000\t+\tchr1\t{chr1_len}\t1550000\t1850000\t300000\t300000\t60\tcg:Z:300000=",
+                    f"ptg_chim\t{chim_len}\t0\t300000\t+\tchr1\t{chr1_len}\t50000\t350000\t300000\t300000\t60\tcg:Z:300000=",
+                    f"ptg_chim\t{chim_len}\t300500\t600500\t+\tchr2\t{chr2_len}\t100000\t400000\t300000\t300000\t60\tcg:Z:300000=",
+                ],
+            )
+            write_paf(
+                "DS2_verkko",
+                [
+                    f"vk_chr1\t{chr1_len}\t0\t{chr1_len}\t+\tchr1\t{chr1_len}\t0\t{chr1_len}\t{chr1_len}\t{chr1_len}\t60\tcg:Z:{chr1_len}=",
+                    f"vk_chr2\t{chr2_len}\t0\t{chr2_len}\t+\tchr2\t{chr2_len}\t0\t{chr2_len}\t{chr2_len}\t{chr2_len}\t60\tcg:Z:{chr2_len}=",
+                ],
+            )
+            write_paf(
+                "DS3_flye",
+                [
+                    f"fl_c1_a\t1000000\t0\t1000000\t+\tchr1\t{chr1_len}\t0\t1000000\t1000000\t1000000\t60\tcg:Z:1000000=",
+                    f"fl_c1_b\t1050000\t0\t1050000\t+\tchr1\t{chr1_len}\t950000\t2000000\t1050000\t1050000\t60\tcg:Z:1050000=",
+                    f"fl_c2\t{chr2_len}\t0\t{chr2_len}\t+\tchr2\t{chr2_len}\t0\t{chr2_len}\t{chr2_len}\t{chr2_len}\t60\tcg:Z:{chr2_len}=",
+                ],
+            )
+
+            meta = root / "metadata"
+            meta.mkdir(parents=True, exist_ok=True)
+            (meta / "reference.tsv").write_text(
+                "fasta_relpath\tfai_relpath\n"
+                "data/reference/ref.fa\tdata/reference/ref.fa.fai\n",
+                encoding="utf-8",
+            )
+            (meta / "datasets.tsv").write_text(
+                "dataset_name\tfasta_relpath\tfai_relpath\tassembler\n"
+                "DS1_hifiasm\tdata/datasets/DS1_hifiasm.fa\tdata/datasets/DS1_hifiasm.fa.fai\thifiasm\n"
+                "DS2_verkko\tdata/datasets/DS2_verkko.fa\tdata/datasets/DS2_verkko.fa.fai\tverkko\n"
+                "DS3_flye\tdata/datasets/DS3_flye.fa\tdata/datasets/DS3_flye.fa.fai\tflye\n",
+                encoding="utf-8",
+            )
+
+            cfg = ChimeraConfig(
+                min_arm_bp=250_000,
+                min_subblock_bp=100_000,
+                internal_jump_min_ref_gap_bp=1_000_000,
+                internal_jump_min_block_bp=250_000,
+                internal_jump_max_q_gap_bp=50_000,
+            )
+
+            # Scenario A: Reads from true reference chr1 + chr2 -> BOTH chimera AND collapse disproved in 1 pass!
+            ref_read_ivs: list[tuple[str, int, int, str]] = []
+            for i in range(8):
+                off = i * 400
+                st = "+" if i % 2 == 0 else "-"
+                # Left control (chr1:335k) & altL spanning chr1:350k
+                ref_read_ivs.append(("chr1", 328_000 + off, 343_000 + off, st))
+                ref_read_ivs.append(("chr1", 342_000 + off, 357_000 + off, st))
+                # Collapse right control (chr1:1_565k) & altR spanning chr1:1_550k
+                ref_read_ivs.append(("chr1", 1_558_000 + off, 1_573_000 + off, st))
+                ref_read_ivs.append(("chr1", 1_542_000 + off, 1_557_000 + off, st))
+                # Chimera right control (chr2:115k) & altR spanning chr2:100k
+                ref_read_ivs.append(("chr2", 108_000 + off, 123_000 + off, st))
+                ref_read_ivs.append(("chr2", 92_000 + off, 107_000 + off, st))
+
+            reads_disprove = _sample_reads(
+                {"chr1": chr1_seq, "chr2": chr2_seq},
+                ref_read_ivs,
+                Path(tmp) / "HiFi_disprove.fa",
+            )
+            with mock.patch.object(
+                q0_chimera_assay,
+                "stream_hash_and_align_library",
+                wraps=q0_chimera_assay.stream_hash_and_align_library,
+            ) as stream_spy:
+                cert_d, rep_d = generate_q0_breakpoints_certificate(
+                    root,
+                    [reads_disprove],
+                    preset="map-hifi",
+                    threads=2,
+                    work_dir=Path(tmp) / "work_disprove",
+                    chimera_config=cfg,
+                    short_circuit_no_opposing=True,
+                )
+                # CRITICAL: single streaming pass over HiFi reads for BOTH candidates!
+                self.assertEqual(stream_spy.call_count, 1)
+
+            assert cert_d is not None
+            self.assertEqual(rep_d["proposed_count"], 2)
+            self.assertEqual(
+                rep_d["admitted_contigs"],
+                {
+                    "DS1_hifiasm:ptg_chim": [[300_000, 300_500]],
+                    "DS1_hifiasm:ptg_collapse": [[300_000, 301_000]],
+                },
+            )
+            j_collapse = next(j for j in cert_d["junctions"] if j["contig"] == "ptg_collapse")
+            self.assertEqual(j_collapse["kind"], INTERNAL_COLLAPSE_KIND)
+            self.assertEqual(j_collapse["assay"]["credible_spans"], 0)
+            self.assertTrue(j_collapse["assay"]["powered"])
+
+            # Scenario B: True biological deletion — HiFi reads cleanly span ptg_collapse[300k..301k] -> REJECT cut!
+            sv_ivs: list[tuple[str, int, int, str]] = []
+            for i in range(8):
+                off = i * 400
+                st = "+" if i % 2 == 0 else "-"
+                sv_ivs.append(("ptg_collapse", 278_000 + off, 293_000 + off, st))
+                sv_ivs.append(("ptg_collapse", 308_000 + off, 323_000 + off, st))
+                sv_ivs.append(("ptg_collapse", 293_000 + off, 308_000 + off, st))
+                # Keep chimera disproved to verify both coexist cleanly in one pass
+                sv_ivs.append(("chr1", 328_000 + off, 343_000 + off, st))
+                sv_ivs.append(("chr1", 342_000 + off, 357_000 + off, st))
+                sv_ivs.append(("chr2", 108_000 + off, 123_000 + off, st))
+                sv_ivs.append(("chr2", 92_000 + off, 107_000 + off, st))
+
+            reads_true_sv = _sample_reads(
+                {"ptg_collapse": collapse_seq, "chr1": chr1_seq, "chr2": chr2_seq},
+                sv_ivs,
+                Path(tmp) / "HiFi_true_sv.fa",
+            )
+            cert_sv, rep_sv = generate_q0_breakpoints_certificate(
+                root,
+                [reads_true_sv],
+                preset="map-hifi",
+                threads=2,
+                work_dir=Path(tmp) / "work_true_sv",
+                chimera_config=cfg,
+                short_circuit_no_opposing=True,
+            )
+            assert cert_sv is not None
+            j_sv = next(j for j in cert_sv["junctions"] if j["contig"] == "ptg_collapse")
+            self.assertGreater(j_sv["assay"]["credible_spans"], 0)
+            # Only chimera is cut; true biological deletion contig is preserved untouched!
+            self.assertEqual(rep_sv["admitted_contigs"], {"DS1_hifiasm:ptg_chim": [[300_000, 300_500]]})
+            diag_collapse = next(d for d in rep_sv["review_diagnostics"] if d["contig"] == "ptg_collapse")
+            self.assertEqual(diag_collapse["status"], "protected")
+
+    def test_stream_hash_and_align_library_passes_integer_repeat_seed_cap_f_100(self):
+        """Verify stream_hash_and_align_library() passes '-f', '100' to minimap2."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_mm2 = root / "fake_minimap2.sh"
+            argv_log = root / "mm2_argv.txt"
+            fake_mm2.write_text(
+                f"#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > {argv_log}\ncat >/dev/null\n",
+                encoding="utf-8",
+            )
+            fake_mm2.chmod(0o755)
+            reads = root / "reads.fa"
+            reads.write_text(">r1\n" + "ACGT" * 500 + "\n", encoding="utf-8")
+            target = root / "targets.fa"
+            target.write_text(">t1\n" + "ACGT" * 500 + "\n", encoding="utf-8")
+            out_paf = root / "out.paf"
+
+            digest = q0_chimera_assay.stream_hash_and_align_library(
+                reads,
+                target,
+                out_paf,
+                preset="map-hifi",
+                threads=2,
+                minimap2_bin=str(fake_mm2),
+            )
+            self.assertEqual(digest, sha256_file(reads))
+            recorded = argv_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("-f", recorded)
+            f_idx = recorded.index("-f")
+            self.assertLess(f_idx + 1, len(recorded))
+            self.assertEqual(recorded[f_idx + 1], "100")
+
+
+class GapPenaltyCapTests(unittest.TestCase):
+    def test_max_gap_penalty_cap_benchmarks_and_boundary(self):
+        self.assertEqual(GAP_SCALE, 100)
+        self.assertEqual(MAX_GAP_PENALTY, 0.05)
+
+        # 1. 07_mhaESC CM115055.1: 0.9% cov diff, 0g vs 9g -> picks 0g
+        ref_55 = 151_000_000
+        p55_0g = PathScore("DS1", _components(1, "a_"), int(ref_55 * 0.976), int(ref_55 * 0.976))
+        p55_9g = PathScore("DS4", _components(10, "b_"), int(ref_55 * 0.985), int(ref_55 * 0.985))
+        self.assertIs(select([p55_0g, p55_9g], ref_55), p55_0g)
+        self.assertIs(select([p55_9g, p55_0g], ref_55), p55_0g)
+
+        # 2. 07_mhaESC CM115057.1: 1.3% cov diff, 2g vs 16g -> picks 2g
+        ref_57 = 142_500_000
+        p57_2g = PathScore("DS1", _components(3, "a_"), int(ref_57 * 0.947), int(ref_57 * 0.947))
+        p57_16g = PathScore("DS4", _components(17, "b_"), int(ref_57 * 0.960), int(ref_57 * 0.960))
+        self.assertIs(select([p57_2g, p57_16g], ref_57), p57_2g)
+        self.assertIs(select([p57_16g, p57_2g], ref_57), p57_2g)
+
+        # 3. 02_ZS11 A01 without HiFi cut: 10.9% cov diff (85.8% 1g vs 96.7% 21g) -> picks 96.7% backbone!
+        ref_a01 = 48_420_000
+        a01_1g = PathScore("DS1", _components(2, "a_"), int(ref_a01 * 0.858), int(ref_a01 * 0.858))
+        a01_21g = PathScore("DS3", _components(22, "b_"), int(ref_a01 * 0.967), int(ref_a01 * 0.967))
+        self.assertIs(select([a01_1g, a01_21g], ref_a01), a01_21g)
+        self.assertIs(select([a01_21g, a01_1g], ref_a01), a01_21g)
+
+        # 4. Exact 5.00% vs 5.01% cap boundary for +20 gaps
+        ref_b = 100_000
+        low_gap = PathScore("low", _components(1, "l_"), 90_000, 90_000)
+        at_cap = PathScore("at_cap", _components(21, "c_"), 95_000, 95_000)
+        over_cap = PathScore("over_cap", _components(21, "o_"), 95_001, 95_001)
+        self.assertIs(select([low_gap, at_cap], ref_b), low_gap)
+        self.assertIs(select([low_gap, over_cap], ref_b), over_cap)
+        win, diag = guarded_select([low_gap, over_cap], ref_b)
+        self.assertIs(win, over_cap)
+        self.assertIsNone(diag["reverted"])
+
+
+class HybridSlotBackfillAndContractTests(unittest.TestCase):
+    def test_zs11_a01_without_cut_vs_with_cut_and_hybrid_slot_backfill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ref_len = 48_420_000
+            refs = {"A01": ref_len}
+
+            # DS1: ptg000012l (18.40M + 20.73M skipping [18.40M, 23.37M]) + ptg_tail ([46.00M, 48.42M])
+            # Total DS1 raw coverage = 41.55 Mb (85.8%)
+            paf_ds1 = root / "ds1.paf"
+            paf_ds1.write_text(
+                f"ptg000012l\t39132000\t0\t18400000\t+\tA01\t{ref_len}\t0\t18400000\t18390000\t18400000\t60\tcg:Z:18400000=\n"
+                f"ptg000012l\t39132000\t18402000\t39132000\t+\tA01\t{ref_len}\t23370000\t44100000\t20720000\t20730000\t60\tcg:Z:20730000=\n"
+                f"ptg_tail\t2420000\t0\t2420000\t+\tA01\t{ref_len}\t46000000\t48420000\t2419000\t2420000\t60\tcg:Z:2420000=\n",
+                encoding="utf-8",
+            )
+
+            # DS3 (verkko): 22 contigs (21 gaps) covering ~46.80 Mb (96.7%), including clean contigs inside
+            # [18.40M, 23.37M] (2 contigs) and [44.10M, 46.00M] (1 contig).
+            ds3_rows = []
+            ds3_seqs = {}
+            # 9 contigs across [0, 18.0M] (each 1.9M, 100k gap)
+            for i in range(9):
+                rs = i * 2_000_000
+                re_ = rs + 1_900_000
+                name = f"vk_left_{i}"
+                ds3_seqs[("DS3", name)] = _VirtualSeq(1_900_000, "C")
+                ds3_rows.append(
+                    f"{name}\t1900000\t0\t1900000\t+\tA01\t{ref_len}\t{rs}\t{re_}\t1899000\t1900000\t60\tcg:Z:1900000="
+                )
+            # Slot 1 contigs: [18.40M, 20.90M] and [20.95M, 23.37M] (net 4.92 Mb inside [18.40M, 23.37M])
+            for name, rs, re_ in (
+                ("vk_slot1_a", 18_400_000, 20_900_000),
+                ("vk_slot1_b", 20_950_000, 23_370_000),
+            ):
+                ln = re_ - rs
+                ds3_seqs[("DS3", name)] = _VirtualSeq(ln, "G")
+                ds3_rows.append(f"{name}\t{ln}\t0\t{ln}\t+\tA01\t{ref_len}\t{rs}\t{re_}\t{ln - 1000}\t{ln}\t60\tcg:Z:{ln}=")
+            # 9 contigs across [23.4M, 44.0M]
+            for i in range(9):
+                rs = 23_400_000 + i * 2_300_000
+                re_ = min(44_050_000, rs + 2_250_000)
+                ln = re_ - rs
+                name = f"vk_mid_{i}"
+                ds3_seqs[("DS3", name)] = _VirtualSeq(ln, "C")
+                ds3_rows.append(f"{name}\t{ln}\t0\t{ln}\t+\tA01\t{ref_len}\t{rs}\t{re_}\t{ln - 1000}\t{ln}\t60\tcg:Z:{ln}=")
+            # Slot 2 contig: [44.10M, 45.95M] (1.85 Mb inside [44.10M, 46.00M])
+            ds3_seqs[("DS3", "vk_slot2")] = _VirtualSeq(1_850_000, "T")
+            ds3_rows.append(
+                f"vk_slot2\t1850000\t0\t1850000\t+\tA01\t{ref_len}\t44100000\t45950000\t1849000\t1850000\t60\tcg:Z:1850000="
+            )
+            # Tail contig: [46.00M, 48.42M]
+            ds3_seqs[("DS3", "vk_tail")] = _VirtualSeq(2_420_000, "C")
+            ds3_rows.append(
+                f"vk_tail\t2420000\t0\t2420000\t+\tA01\t{ref_len}\t46000000\t48420000\t2419000\t2420000\t60\tcg:Z:2420000="
+            )
+            paf_ds3 = root / "ds3.paf"
+            paf_ds3.write_text("\n".join(ds3_rows) + "\n", encoding="utf-8")
+
+            seqs = {
+                ("DS1", "ptg000012l"): _VirtualSeq(39_132_000, "A"),
+                ("DS1", "ptg_tail"): _VirtualSeq(2_420_000, "A"),
+                **ds3_seqs,
+            }
+            informative = {k: (Interval(0, len(v)),) for k, v in seqs.items()}
+
+            # Case 1: WITHOUT HiFi cut -> ptg000012l is uncut -> [18.40M, 23.37M] cannot be split/filled ->
+            # DS1 reaches only 43.40M (89.6%) vs DS3's 46.80M (96.7%, +7.1% > 5%) -> DS3 WINS!
+            built_uncut = build_backbone(
+                root, refs, {"DS1": paf_ds1, "DS3": paf_ds3}, seqs, set(seqs), informative=informative
+            )
+            self.assertEqual(built_uncut.decisions["searches"]["A01"]["dataset"], "DS3")
+
+            # Case 2: WITH HiFi cut of DS1:ptg000012l at (18_400_000, 18_402_000) ->
+            # Both [18.40M, 23.37M] AND [44.10M, 46.00M] open as >= 1 Mb slots ->
+            # DS1 arms + DS3 slot fills wins with 5 gaps and ~99.8% coverage!
+            built_cut = build_backbone(
+                root,
+                refs,
+                {"DS1": paf_ds1, "DS3": paf_ds3},
+                seqs,
+                set(seqs),
+                informative=informative,
+                cuts={("DS1", "ptg000012l"): [(18_400_000, 18_402_000)]},
+            )
+            search = built_cut.decisions["searches"]["A01"]
+            self.assertEqual(search["dataset"], "DS1")
+            self.assertGreater(search["oriented_ref_bp"], 47_500_000)
+            slices = search["path"]["slices"]
+            self.assertEqual(
+                [(s["source"]["dataset"], s["source"]["contig"]) for s in slices],
+                [
+                    ("DS1", "ptg000012l"),
+                    ("DS3", "vk_slot1_a"),
+                    ("DS3", "vk_slot1_b"),
+                    ("DS1", "ptg000012l"),
+                    ("DS3", "vk_slot2"),
+                    ("DS1", "ptg_tail"),
+                ],
+            )
+            # Primary arms are untouched exact cut intervals
+            self.assertEqual(slices[0]["interval"], {"start": 0, "end": 18_400_000})
+            self.assertEqual(slices[3]["interval"], {"start": 18_402_000, "end": 39_132_000})
+            self.assertEqual(len(search["hybrid_slots"]), 2)
+            self.assertEqual(search["hybrid_slots"][0]["slot_kind"], "interior")
+            self.assertEqual(search["hybrid_slots"][0]["donor_dataset"], "DS3")
+            self.assertEqual(search["hybrid_slots"][0]["ref_start"], 18_400_000)
+            self.assertEqual(search["hybrid_slots"][0]["ref_end"], 23_370_000)
+            self.assertEqual(search["hybrid_slots"][1]["ref_start"], 44_100_000)
+            self.assertEqual(search["hybrid_slots"][1]["ref_end"], 46_000_000)
+
+    def test_terminal_arm_backfill_hygiene_and_cross_chr_non_overlap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            refs = {"chr1": 15_000_000, "chr2": 10_000_000}
+
+            # DS1 on chr1:
+            # - Missing left terminal arm [0, 2.0M] (2.0 Mb >= 1 Mb) -> SHOULD be backfilled!
+            # - Main arm 1 [2.0M, 8.0M]
+            # - Small interior gap [8.0M, 8.8M] (800 kb < 1 Mb) -> MUST NOT be backfilled!
+            # - Main arm 2 [8.8M, 13.0M]
+            # - Missing right terminal arm [13.0M, 15.0M] (2.0 Mb >= 1 Mb) -> ONLY noisy/overlapping/chimeric aux -> MUST NOT be backfilled!
+            paf_ds1 = root / "ds1.paf"
+            paf_ds1.write_text(
+                "c1_a\t6000000\t0\t6000000\t+\tchr1\t15000000\t2000000\t8000000\t5995000\t6000000\t60\tcg:Z:6000000=\n"
+                "c1_b\t4200000\t0\t4200000\t+\tchr1\t15000000\t8800000\t13000000\t4195000\t4200000\t60\tcg:Z:4200000=\n"
+                "c2_main\t9800000\t0\t9800000\t+\tchr2\t10000000\t0\t9800000\t9795000\t9800000\t60\tcg:Z:9800000=\n",
+                encoding="utf-8",
+            )
+            # DS2:
+            # - Left arm [0, 1.8M] in 2 contigs (gain 1.75M, 2 contigs)
+            # - Small gap filler [8.0M, 8.8M] (should be ignored because slot < 1 Mb!)
+            # - Right arm: huge overlapping contig [10.0M, 15.0M] (overlaps primary by 3 Mb > max_flank -> REJECT!)
+            #   plus tiny 400 kb fragment [13.5M, 13.9M] (< 500 kb and < 40% -> REJECT!)
+            paf_ds2 = root / "ds2.paf"
+            paf_ds2.write_text(
+                "d2_l1\t900000\t0\t900000\t+\tchr1\t15000000\t0\t900000\t899000\t900000\t60\tcg:Z:900000=\n"
+                "d2_l2\t850000\t0\t850000\t+\tchr1\t15000000\t950000\t1800000\t849000\t850000\t60\tcg:Z:850000=\n"
+                "d2_small\t800000\t0\t800000\t+\tchr1\t15000000\t8000000\t8800000\t799000\t800000\t60\tcg:Z:800000=\n"
+                "d2_overlap\t5000000\t0\t5000000\t+\tchr1\t15000000\t10000000\t15000000\t4995000\t5000000\t60\tcg:Z:5000000=\n"
+                "d2_tiny\t400000\t0\t400000\t+\tchr1\t15000000\t13500000\t13900000\t399000\t400000\t60\tcg:Z:400000=\n",
+                encoding="utf-8",
+            )
+            # DS3:
+            # - Left arm [0, 1.75M] in 1 single clean contig (TIES DS2 on gain 1.75M, WINS tie-break on fewer gaps!)
+            # - Right arm [13.0M, 14.9M] has a 1.5 Mb unexempted foreign spill to chr2 -> REJECTED by foreign-spill hygiene!
+            paf_ds3 = root / "ds3.paf"
+            paf_ds3.write_text(
+                "d3_l_single\t1750000\t0\t1750000\t+\tchr1\t15000000\t0\t1750000\t1749000\t1750000\t60\tcg:Z:1750000=\n"
+                "d3_r_chim\t3400000\t0\t1900000\t+\tchr1\t15000000\t13000000\t14900000\t1899000\t1900000\t60\tcg:Z:1900000=\n"
+                "d3_r_chim\t3400000\t1900000\t3400000\t+\tchr2\t10000000\t0\t1500000\t1499000\t1500000\t60\tcg:Z:1500000=\n",
+                encoding="utf-8",
+            )
+
+            seqs = {
+                ("DS1", "c1_a"): _VirtualSeq(6_000_000, "A"),
+                ("DS1", "c1_b"): _VirtualSeq(4_200_000, "A"),
+                ("DS1", "c2_main"): _VirtualSeq(9_800_000, "A"),
+                ("DS2", "d2_l1"): _VirtualSeq(900_000, "C"),
+                ("DS2", "d2_l2"): _VirtualSeq(850_000, "C"),
+                ("DS2", "d2_small"): _VirtualSeq(800_000, "C"),
+                ("DS2", "d2_overlap"): _VirtualSeq(5_000_000, "C"),
+                ("DS2", "d2_tiny"): _VirtualSeq(400_000, "C"),
+                ("DS3", "d3_l_single"): _VirtualSeq(1_750_000, "G"),
+                ("DS3", "d3_r_chim"): _VirtualSeq(3_400_000, "G"),
+            }
+            informative = {k: (Interval(0, len(v)),) for k, v in seqs.items()}
+
+            built = build_backbone(
+                root,
+                refs,
+                {"DS1": paf_ds1, "DS2": paf_ds2, "DS3": paf_ds3},
+                seqs,
+                set(seqs),
+                informative=informative,
+            )
+            search = built.decisions["searches"]["chr1"]
+            self.assertEqual(search["dataset"], "DS1")
+            slices = search["path"]["slices"]
+            self.assertEqual(
+                [(s["source"]["dataset"], s["source"]["contig"]) for s in slices],
+                [("DS3", "d3_l_single"), ("DS1", "c1_a"), ("DS1", "c1_b")],
+            )
+            self.assertEqual(len(search["hybrid_slots"]), 1)
+            slot0 = search["hybrid_slots"][0]
+            self.assertEqual(slot0["slot_kind"], "terminal_left")
+            self.assertEqual(slot0["donor_dataset"], "DS3")
+            self.assertEqual(slot0["net_ref_gain_bp"], 1_750_000)
+            self.assertEqual(slot0["added_gaps"], 1)
+
+            # Verify zero cross-chromosome double-occupancy across all occupied_intervals
+            seen_keys = set()
+            for row in built.decisions["occupied_intervals"]:
+                key = (row["source"]["dataset"], row["source"]["contig"])
+                self.assertNotIn(key, seen_keys)
+                seen_keys.add(key)
+
+    def test_end_to_end_certified_collapse_cut_and_hybrid_slot_passes_publication_and_tracks(self):
+        """Real lgz_prepare_inputs CLI end-to-end verification:
+        - Certified internal_collapse_deletion cut on DS1_hifiasm (1.20 Mb skipped Ref interval)
+        - Hybrid slot backfill from DS3_verkko filling the freshly opened 1.20 Mb slot
+        - Strict validate_prepared_q0, report_q0_tracks, and server_report_q0 all pass!
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            ref_len = 2_900_000
+            f = EvidenceFixture({"chr1": ref_len})
+            arm1_seq = _fast_dna(750_000, 7701)
+            slot_seq = _fast_dna(1_200_000, 7702)
+            arm2_seq = _fast_dna(750_000, 7703)
+            spacer = _fast_dna(1_000, 7704)
+
+            # DS1_hifiasm: collapsed contig skipping [750k, 1_950k) (1.20 Mb >= 1 Mb)
+            ds1_ctg = f.source("ptg000012l", arm1_seq + spacer + arm2_seq, "DS1_hifiasm")
+            f.ref(ds1_ctg, (0, 750_000), (0, 750_000), chromosome="chr1", strand="+")
+            f.ref(ds1_ctg, (751_000, 1_501_000), (1_950_000, 2_700_000), chromosome="chr1", strand="+")
+
+            # DS2_flye: 10 contigs (9 gaps) covering [0, 2_700_000]
+            ds2_parts = []
+            for i in range(10):
+                lo = i * 270_000
+                hi = lo + 265_000
+                piece_seq = _fast_dna(hi - lo, 7800 + i)
+                s = f.source(f"fl_{i}", piece_seq, "DS2_flye")
+                f.ref(s, (0, hi - lo), (lo, hi), chromosome="chr1", strand="+")
+                ds2_parts.append(s)
+
+            # DS3_verkko: 11 contigs (10 gaps) overall, WITH one clean 1.20 Mb contig covering [750k, 1_950k)
+            for i in range(5):
+                lo = i * 150_000
+                hi = lo + 145_000
+                s = f.source(f"vk_l_{i}", _fast_dna(hi - lo, 7900 + i), "DS3_verkko")
+                f.ref(s, (0, hi - lo), (lo, hi), chromosome="chr1", strand="+")
+            vk_slot = f.source("vk_slot_fill", slot_seq, "DS3_verkko")
+            f.ref(vk_slot, (0, 1_200_000), (750_000, 1_950_000), chromosome="chr1", strand="+")
+            for i in range(5):
+                lo = 1_950_000 + i * 150_000
+                hi = lo + 145_000
+                s = f.source(f"vk_r_{i}", _fast_dna(hi - lo, 7950 + i), "DS3_verkko")
+                f.ref(s, (0, hi - lo), (lo, hi), chromosome="chr1", strand="+")
+
+            root = complete_workspace(f, Path(tmp), unassign={ds1_ctg})
+            (root / "metadata/reference_chr_locator.tsv").write_text(
+                "reference_chr_name\tfasta_relpath\nchr1\tdata/reference/ref.fa\n",
+                encoding="utf-8",
+            )
+            (root / "metadata/source_seq_n_regions.tsv").write_text(
+                "dataset_name\tseq_name\tstart_bp\tend_bp\tlength_bp\n",
+                encoding="utf-8",
+            )
+
+            hashes = {
+                ds: sha256_file(root / f"data/datasets/{ds}.fa")
+                for ds in ("DS1_hifiasm", "DS2_flye", "DS3_verkko")
+            }
+            cert_doc = {
+                "schema": SCHEMA,
+                "reference_sha256": sha256_file(root / "data/reference/ref.fa"),
+                "junctions": [
+                    {
+                        "dataset": "DS1_hifiasm",
+                        "contig": "ptg000012l",
+                        "source_fasta_sha256": hashes["DS1_hifiasm"],
+                        "paf_sha256": sha256_file(root / "runs/DS1_hifiasm_vs_ref/result.paf"),
+                        "kind": INTERNAL_COLLAPSE_KIND,
+                        "left": {"target": "chr1", "strand": "+", "edge": 750_000},
+                        "right": {"target": "chr1", "strand": "+", "edge": 751_000},
+                        "shared_junction": False,
+                        "opposing_assemblies": [
+                            {
+                                "dataset": "DS2_flye",
+                                "method": "flye",
+                                "fasta_sha256": hashes["DS2_flye"],
+                                "left_contig": "fl_2",
+                                "right_contig": "fl_7",
+                            },
+                            {
+                                "dataset": "DS3_verkko",
+                                "method": "verkko",
+                                "fasta_sha256": hashes["DS3_verkko"],
+                                "left_contig": "vk_slot_fill",
+                                "right_contig": "vk_slot_fill",
+                                "collinear_separation_bp": 1_200_000,
+                            },
+                        ],
+                        "assay": {
+                            "libraries": ["a" * 64],
+                            "evidence_sha256": "b" * 64,
+                            "powered": True,
+                            "credible_spans": 0,
+                            "left_controls": 8,
+                            "right_controls": 8,
+                            "left_alternative": 6,
+                            "right_alternative": 6,
+                        },
+                    }
+                ],
+            }
+            cert_path = root.parent / "collapse_cert.json"
+            cert_path.write_text(json.dumps(cert_doc), encoding="utf-8")
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(TOOL),
+                    "--server-dir",
+                    str(root),
+                    "--threads",
+                    "1",
+                    "--q0-breakpoints",
+                    str(cert_path),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+
+            # 1. Verify exact Q0 sequence assembly: DS1 arm1 + N100 + DS3 vk_slot_fill + N100 + DS1 arm2
+            q0_records = dict(read_fasta(root / "grt/q/q0.fa"))
+            expected_q0 = arm1_seq + ("N" * Q_GAP_LENGTH) + slot_seq + ("N" * Q_GAP_LENGTH) + arm2_seq
+            self.assertEqual(q0_records["chr1"], expected_q0)
+
+            # 2. Strict publication validation passes!
+            freeze = validate_prepared_q0(root, verify_mode="strict")
+            self.assertEqual(freeze["schema"], "lgz_q0_donor_freeze_v3")
+
+            # 3. Verify selection provenance schema stays compatible and records hybrid_slots cleanly
+            sel = json.loads((root / SELECTION).read_text(encoding="utf-8"))
+            construction = sel["construction"]
+            self.assertEqual(construction["schema"], CONSTRUCTION)
+            self.assertEqual(construction["selector_identity"], SELECTOR)
+            search = construction["searches"]["chr1"]
+            self.assertEqual(search["dataset"], "DS1_hifiasm")
+            self.assertEqual(len(search["hybrid_slots"]), 1)
+            self.assertEqual(search["hybrid_slots"][0]["donor_dataset"], "DS3_verkko")
+
+            # 4. Verify server_report_q0 and report_q0_tracks accept multi-dataset chromosome paths!
+            q0_stats = fasta_stats(root / "grt/q/q0.fa")
+            ref_stats = fasta_stats(root / "data/reference/ref.fa")
+            q0_report = server_report_q0.collect_q0_decisions(root, q0_stats=q0_stats)
+            self.assertEqual(q0_report["summary"]["selected_datasets"], 2)
+            chr_row = q0_report["tables"]["q0_chromosomes"]["rows"][0]
+            self.assertEqual(
+                chr_row["source_bp_by_dataset"],
+                {"DS1_hifiasm": 1_500_000, "DS3_verkko": 1_200_000},
+            )
+            tracks = report_q0_tracks.bound_tracks(
+                WorkspaceLayout.detect(root),
+                q0_report,
+                report_q0_tracks.references(ref_stats),
+                q0_stats,
+            )
+            assert tracks is not None
+            self.assertEqual(len(tracks), 1)
+            self.assertEqual(tracks[0]["length_bp"], len(expected_q0))
+            source_datasets = [p["dataset"] for p in tracks[0]["parts"] if p["kind"] == "source"]
+            self.assertEqual(source_datasets, ["DS1_hifiasm", "DS3_verkko", "DS1_hifiasm"])
+
+    def test_p1_b1_fragmented_shard_pile_backfill_is_never_injected_post_select(self):
+        """P1-B1 regression: 20 fragmented 60 kb shards covering 1.1 Mb (44%) of a 2.5 Mb slot
+        on a 100 Mb chromosome (+1.1% cov for +20 gaps) fail select() gap-efficiency gating and
+        must NEVER be re-injected after guarded_select (neither on a lower-gap winner nor on raw_leader).
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ref_len = 100_000_000
+            refs = {"chr1": ref_len}
+
+            # DS1: 2 components (1 gap), 97.0 Mb oriented, with one 2.5 Mb interior slot [50.0M, 52.5M]
+            paf_ds1 = root / "ds1.paf"
+            paf_ds1.write_text(
+                f"d1_left\t50000000\t0\t50000000\t+\tchr1\t{ref_len}\t0\t50000000\t49990000\t50000000\t60\tcg:Z:50000000=\n"
+                f"d1_right\t47000000\t0\t47000000\t+\tchr1\t{ref_len}\t52500000\t99500000\t46990000\t47000000\t60\tcg:Z:47000000=\n",
+                encoding="utf-8",
+            )
+
+            # DS2: 20 fragmented 60 kb shards inside [50.0M, 52.5M] (total 1.20 Mb, net 1.10+ Mb >= 500 kb & >= 40%)
+            # plus fragmented flanking pieces (total 98.2 Mb, 24 gaps -> loses to DS1's 1 gap under 5% cap,
+            # so DS1 has fewer gaps than raw_leader if DS2 were ahead, AND when DS1 IS raw_leader!).
+            ds2_rows: list[str] = []
+            ds2_seqs: dict[tuple[str, str], _VirtualSeq] = {}
+            for i in range(20):
+                rs = 50_050_000 + i * 115_000
+                re_ = rs + 60_000
+                name = f"d2_shard_{i:02d}"
+                ds2_seqs[("DS2", name)] = _VirtualSeq(60_000, "C")
+                ds2_rows.append(
+                    f"{name}\t60000\t0\t60000\t+\tchr1\t{ref_len}\t{rs}\t{re_}\t59950\t60000\t60\tcg:Z:60000="
+                )
+            paf_ds2 = root / "ds2.paf"
+            paf_ds2.write_text("\n".join(ds2_rows) + "\n", encoding="utf-8")
+
+            # DS3: higher-gap dataset (10 gaps, 98.5 Mb) so DS1 (1 gap) has cand.gaps < raw_leader.gaps
+            # if DS3 were ahead, and loses to DS1 (+1.5% <= 5% cap).
+            ds3_rows: list[str] = []
+            ds3_seqs: dict[tuple[str, str], _VirtualSeq] = {}
+            for i in range(11):
+                rs = i * 9_000_000
+                re_ = min(ref_len, rs + 8_950_000)
+                ln = re_ - rs
+                name = f"d3_ctg_{i:02d}"
+                ds3_seqs[("DS3", name)] = _VirtualSeq(ln, "G")
+                ds3_rows.append(
+                    f"{name}\t{ln}\t0\t{ln}\t+\tchr1\t{ref_len}\t{rs}\t{re_}\t{ln - 1000}\t{ln}\t60\tcg:Z:{ln}="
+                )
+            paf_ds3 = root / "ds3.paf"
+            paf_ds3.write_text("\n".join(ds3_rows) + "\n", encoding="utf-8")
+
+            seqs = {
+                ("DS1", "d1_left"): _VirtualSeq(50_000_000, "A"),
+                ("DS1", "d1_right"): _VirtualSeq(47_000_000, "A"),
+                **ds2_seqs,
+                **ds3_seqs,
+            }
+            informative = {k: (Interval(0, len(v)),) for k, v in seqs.items()}
+
+            built = build_backbone(
+                root,
+                refs,
+                {"DS1": paf_ds1, "DS2": paf_ds2, "DS3": paf_ds3},
+                seqs,
+                set(seqs),
+                informative=informative,
+            )
+            search = built.decisions["searches"]["chr1"]
+            self.assertEqual(search["dataset"], "DS1")
+            self.assertNotIn("hybrid_slots", search)
+            slices = search["path"]["slices"]
+            self.assertEqual(
+                [(s["source"]["dataset"], s["source"]["contig"]) for s in slices],
+                [("DS1", "d1_left"), ("DS1", "d1_right")],
+            )
+            self.assertEqual(search["oriented_ref_bp"], 97_000_000)
+            alt_ds1 = next(a for a in search["selection"]["alternatives"] if a["dataset"] == "DS1")
+            self.assertEqual(alt_ds1["components"], 2)
+            self.assertEqual(alt_ds1["gaps"], 1)
+            self.assertEqual(alt_ds1["oriented_ref_bp"], 97_000_000)
+
+    def test_p2_b1_manual_breakpoints_targeting_excluded_secondary_ref_fails_early(self):
+        """P2-B1: Manual --q0-breakpoints referencing excluded chrUn must fail early in lgz_prepare_inputs."""
+        with tempfile.TemporaryDirectory() as tmp:
+            f = EvidenceFixture({"chr1": 1_000_000, "chrUn_001": 100_000})
+            c1 = f.source("ctg1", _fast_dna(600_000, 8101), "DS1_hifiasm")
+            f.ref(c1, (0, 600_000), (0, 600_000), chromosome="chr1", strand="+")
+            c2 = f.source("vk1", _fast_dna(600_000, 8102), "DS2_verkko")
+            f.ref(c2, (0, 600_000), (0, 600_000), chromosome="chr1", strand="+")
+            c3 = f.source("fl1", _fast_dna(600_000, 8103), "DS3_flye")
+            f.ref(c3, (0, 600_000), (0, 600_000), chromosome="chr1", strand="+")
+
+            root = complete_workspace(f, Path(tmp))
+            hashes = {
+                ds: sha256_file(root / f"data/datasets/{ds}.fa")
+                for ds in ("DS1_hifiasm", "DS2_verkko", "DS3_flye")
+            }
+            bad_cert = {
+                "schema": SCHEMA,
+                "reference_sha256": sha256_file(root / "data/reference/ref.fa"),
+                "junctions": [
+                    {
+                        "dataset": "DS1_hifiasm",
+                        "contig": "ctg1",
+                        "source_fasta_sha256": hashes["DS1_hifiasm"],
+                        "paf_sha256": sha256_file(root / "runs/DS1_hifiasm_vs_ref/result.paf"),
+                        "left": {"target": "chr1", "strand": "+", "edge": 300_000},
+                        "right": {"target": "chrUn_001", "strand": "+", "edge": 301_000},
+                        "shared_junction": False,
+                        "opposing_assemblies": [
+                            {
+                                "dataset": "DS2_verkko",
+                                "method": "verkko",
+                                "fasta_sha256": hashes["DS2_verkko"],
+                                "left_contig": "vk1",
+                                "right_contig": "vk1",
+                            },
+                            {
+                                "dataset": "DS3_flye",
+                                "method": "flye",
+                                "fasta_sha256": hashes["DS3_flye"],
+                                "left_contig": "fl1",
+                                "right_contig": "fl1",
+                            },
+                        ],
+                        "assay": {
+                            "libraries": ["a" * 64],
+                            "evidence_sha256": "b" * 64,
+                            "powered": True,
+                            "credible_spans": 0,
+                            "left_controls": 8,
+                            "right_controls": 8,
+                            "left_alternative": 5,
+                            "right_alternative": 5,
+                        },
+                    }
+                ],
+            }
+            cert_path = root.parent / "chrun_cert.json"
+            cert_path.write_text(json.dumps(bad_cert), encoding="utf-8")
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(TOOL),
+                    "--server-dir",
+                    str(root),
+                    "--threads",
+                    "1",
+                    "--q0-breakpoints",
+                    str(cert_path),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("invalid arm", proc.stderr + proc.stdout)
+
+
+class CentromericCollapseAndAllelicHiFiGateTests(unittest.TestCase):
+    def _review_junction(
+        self,
+        *,
+        kind: str | None,
+        right_target: str,
+        spans: int,
+        lc: int,
+        rc: int,
+        la: int,
+        ra: int,
+    ):
+        ref_hash = "0" * 64
+        fa_hashes = {"DS1": "1" * 64, "DS2": "2" * 64, "DS3": "3" * 64}
+        paf_hashes = {"DS1": "4" * 64, "DS2": "5" * 64, "DS3": "6" * 64}
+        lengths = {
+            ("DS1", "ptg12"): 100_000,
+            ("DS2", "vk1"): 100_000,
+            ("DS2", "vk2"): 100_000,
+            ("DS3", "fl1"): 100_000,
+            ("DS3", "fl2"): 100_000,
+        }
+        doc = {
+            "schema": SCHEMA,
+            "reference_sha256": ref_hash,
+            "junctions": [
+                {
+                    "dataset": "DS1",
+                    "contig": "ptg12",
+                    "source_fasta_sha256": fa_hashes["DS1"],
+                    "paf_sha256": paf_hashes["DS1"],
+                    **({"kind": kind} if kind is not None else {}),
+                    "left": {"target": "chr1", "strand": "+", "edge": 40_000},
+                    "right": {"target": right_target, "strand": "+", "edge": 42_000},
+                    "shared_junction": False,
+                    "opposing_assemblies": [
+                        {
+                            "dataset": "DS2",
+                            "method": "verkko",
+                            "fasta_sha256": fa_hashes["DS2"],
+                            "left_contig": "vk1",
+                            "right_contig": "vk2",
+                        },
+                        {
+                            "dataset": "DS3",
+                            "method": "flye",
+                            "fasta_sha256": fa_hashes["DS3"],
+                            "left_contig": "fl1",
+                            "right_contig": "fl2",
+                        },
+                    ],
+                    "assay": {
+                        "libraries": ["a" * 64],
+                        "evidence_sha256": "b" * 64,
+                        "powered": True,
+                        "credible_spans": spans,
+                        "left_controls": lc,
+                        "right_controls": rc,
+                        "left_alternative": la,
+                        "right_alternative": ra,
+                    },
+                }
+            ],
+        }
+        return review(doc, ref_hash, fa_hashes, paf_hashes, lengths, {"chr1", "chr2"})
+
+    def test_review_centromeric_collapse_vs_het_deletion_weak_controls_and_translocation(self):
+        # 1. Centromeric internal_collapse_deletion: 1 span vs 12 controls, one-sided alt (la=1, ra=10) -> ADMITTED!
+        cuts_ok, diags_ok = self._review_junction(
+            kind=INTERNAL_COLLAPSE_KIND, right_target="chr1", spans=1, lc=12, rc=12, la=1, ra=10
+        )
+        self.assertEqual(cuts_ok, {("DS1", "ptg12"): [(40_000, 42_000)]})
+        self.assertEqual(diags_ok[0]["status"], "certified_misjoin")
+
+        # 2. Heterozygous deletion control: 5 spans vs 10 controls -> REJECTED (protected)!
+        cuts_het, diags_het = self._review_junction(
+            kind=INTERNAL_COLLAPSE_KIND, right_target="chr1", spans=5, lc=10, rc=10, la=5, ra=5
+        )
+        self.assertEqual(cuts_het, {})
+        self.assertEqual(diags_het[0]["status"], "protected")
+
+        # 3. Single spanning read with weak controls (lc=6, rc=12 -> min < 10) -> REJECTED (protected)!
+        cuts_weak, diags_weak = self._review_junction(
+            kind=INTERNAL_COLLAPSE_KIND, right_target="chr1", spans=1, lc=6, rc=12, la=6, ra=6
+        )
+        self.assertEqual(cuts_weak, {})
+        self.assertEqual(diags_weak[0]["status"], "protected")
+
+        # 4. Cross-chromosome translocation with spans=1, lc=20, rc=20 -> STILL REJECTED (protected)!
+        cuts_tr, diags_tr = self._review_junction(
+            kind=None, right_target="chr2", spans=1, lc=20, rc=20, la=10, ra=10
+        )
+        self.assertEqual(cuts_tr, {})
+        self.assertEqual(diags_tr[0]["status"], "protected")
+
+        # 5. Cross-chromosome translocation with spans=0, one-sided alt (la=1, ra=10) -> STILL REJECTED (protected)!
+        cuts_tr_alt, diags_tr_alt = self._review_junction(
+            kind=None, right_target="chr2", spans=0, lc=20, rc=20, la=1, ra=10
+        )
+        self.assertEqual(cuts_tr_alt, {})
+        self.assertEqual(diags_tr_alt[0]["status"], "protected")
+
+    def test_allelic_hifi_is_span_tightening_preserves_short_synthetic_and_ont(self):
+        from server.tools.lgz_core.q0_chimera_assay import ReadAlignment, TargetSpec, score_junction_alignments
+
+        spec = TargetSpec(
+            candidate_index=0,
+            junc_id="cand0__junc",
+            junc_len=104_000,
+            local_a=50_000,
+            local_b=52_000,
+            alt_left_id=None,
+            alt_left_len=0,
+            local_alt_left=0,
+            alt_left_source=None,
+            alt_right_id=None,
+            alt_right_len=0,
+            local_alt_right=0,
+            alt_right_source=None,
+        )
+        # 1. Homeologous 15 kb HiFi read with 95% identity (< 0.985) -> NOT a credible span
+        r_div = ReadAlignment("r_div", 15_000, 0, 15_000, "+", "cand0__junc", 104_000, 44_000, 59_000, 14_250, 15_000, 60)
+        # 2. 15 kb HiFi read with short 1 kb left anchor (< 2 kb for qlen >= 10 kb) -> NOT a credible span
+        r_anch = ReadAlignment("r_anch", 15_000, 0, 15_000, "+", "cand0__junc", 104_000, 49_000, 64_000, 14_950, 15_000, 60)
+        # 3. 15 kb HiFi read with 10% clip (> 5%) -> NOT a credible span
+        r_clip = ReadAlignment("r_clip", 15_000, 1_500, 15_000, "+", "cand0__junc", 104_000, 44_000, 57_500, 13_450, 13_500, 60)
+        m_rej = score_junction_alignments(
+            spec, [r_div, r_anch, r_clip], library_hashes=["a" * 64], library_presets=["map-hifi"]
+        )
+        self.assertEqual(m_rej.credible_spans, 0)
+
+        # 4. True allelic 15 kb HiFi read (99.3% identity, 6 kb anchor, 0% clip) -> credible_spans == 1
+        r_true = ReadAlignment("r_true", 15_000, 0, 15_000, "+", "cand0__junc", 104_000, 44_000, 59_000, 14_900, 15_000, 60)
+        m_true = score_junction_alignments(
+            spec, [r_true], library_hashes=["a" * 64], library_presets=["map-hifi"]
+        )
+        self.assertEqual(m_true.credible_spans, 1)
+
+        # 5. Compact synthetic < 10 kb HiFi read with 600 bp anchor (>= 500 bp) -> still credible_spans == 1
+        r_short = ReadAlignment("r_short", 3_200, 0, 3_200, "+", "cand0__junc", 104_000, 49_400, 52_600, 3_190, 3_200, 60)
+        m_short = score_junction_alignments(
+            spec, [r_short], library_hashes=["a" * 64], library_presets=["map-hifi"]
+        )
+        self.assertEqual(m_short.credible_spans, 1)
+
+        # 6. ONT 15 kb read with 85% identity, 600 bp anchor, 20% clip -> ONT thresholds unchanged (credible_spans == 1)
+        r_ont = ReadAlignment("r_ont", 15_000, 3_000, 15_000, "+", "cand0__junc", 104_000, 49_400, 61_400, 10_200, 12_000, 60)
+        m_ont = score_junction_alignments(
+            spec, [r_ont], library_hashes=["a" * 64], library_presets=["map-ont"]
+        )
+        self.assertEqual(m_ont.credible_spans, 1)
+
+    def test_centromeric_collapse_200kb_low_complexity_left_shoulder_and_one_chimeric_span(self):
+        """Real minimap2 end-to-end simulation of 02_ZS11 A01 centromeric internal collapse:
+        - 200 kb tandem satellite left shoulder immediately before breakpoint (low complexity < 0.35)
+        - Unique cis-control sequence 225 kb outward on the left arm (rescued via cand0__ctrlL)
+        - 1 chimeric spanning read vs 12 cis-controls on each side (>= 10x depletion)
+        - One-sided alternative support (la <= 1 on centromeric edge, ra >= 10 on unique right edge)
+        -> ADMITTED ('certified_misjoin'), whereas a 5-span heterozygous deletion is REJECTED ('protected').
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "cen_ws"
+            chr1_len = 2_200_000
+            chr1_base = _fast_dna(chr1_len, 9401)
+
+            # Embed a 200 kb tandem 176 bp centromeric satellite array at chr1[300k..500k]
+            monomer = _fast_dna(176, 9402)
+            sat_200k = (monomer * (200_000 // 176 + 2))[:200_000]
+            chr1_seq = chr1_base[:300_000] + sat_200k + chr1_base[500_000:]
+
+            # DS1_hifiasm: ptg_cen spans chr1[200k..500k] (100k unique + 200k satellite!) + 1k spacer + chr1[1_700k..2_000k]
+            # Skipped Ref interval: chr1[500k..1_700k] (1.20 Mb >= 1 Mb).
+            # Breakpoint on ptg_cen is [300_000, 301_000]; unique left cis-control sits at ptg_cen[50k..100k] (offset 225k).
+            arm1 = chr1_seq[200_000:500_000]  # 300 kb (last 200 kb is satellite)
+            spacer = _fast_dna(1_000, 9403)
+            arm2 = chr1_seq[1_700_000:2_000_000]  # 300 kb unique
+            ptg_seq = arm1 + spacer + arm2
+            ptg_len = len(ptg_seq)  # 601_000
+
+            ref_fa = root / "data/reference/ref.fa"
+            write_fasta(ref_fa, [("chr1", chr1_seq)])
+            _write_fai(ref_fa)
+            ds1_fa = root / "data/datasets/DS1_hifiasm.fa"
+            ds2_fa = root / "data/datasets/DS2_verkko.fa"
+            ds3_fa = root / "data/datasets/DS3_flye.fa"
+            write_fasta(ds1_fa, [("ptg_cen", ptg_seq)])
+            _write_fai(ds1_fa)
+            write_fasta(ds2_fa, [("vk_chr1", chr1_seq)])
+            _write_fai(ds2_fa)
+            write_fasta(
+                ds3_fa,
+                [("fl_1", chr1_seq[:1_150_000]), ("fl_2", chr1_seq[1_100_000:])],
+            )
+            _write_fai(ds3_fa)
+
+            def write_paf(ds_name: str, lines: list[str]) -> None:
+                p = root / "runs" / f"{ds_name}_vs_ref" / "result.paf"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            write_paf(
+                "DS1_hifiasm",
+                [
+                    f"ptg_cen\t{ptg_len}\t0\t300000\t+\tchr1\t{chr1_len}\t200000\t500000\t300000\t300000\t60\tcg:Z:300000=",
+                    f"ptg_cen\t{ptg_len}\t301000\t601000\t+\tchr1\t{chr1_len}\t1700000\t2000000\t300000\t300000\t60\tcg:Z:300000=",
+                ],
+            )
+            write_paf(
+                "DS2_verkko",
+                [f"vk_chr1\t{chr1_len}\t0\t{chr1_len}\t+\tchr1\t{chr1_len}\t0\t{chr1_len}\t{chr1_len}\t{chr1_len}\t60\tcg:Z:{chr1_len}="],
+            )
+            write_paf(
+                "DS3_flye",
+                [
+                    f"fl_1\t1150000\t0\t1150000\t+\tchr1\t{chr1_len}\t0\t1150000\t1150000\t1150000\t60\tcg:Z:1150000=",
+                    f"fl_2\t1100000\t0\t1100000\t+\tchr1\t{chr1_len}\t1100000\t2200000\t1100000\t1100000\t60\tcg:Z:1100000=",
+                ],
+            )
+            meta = root / "metadata"
+            meta.mkdir(parents=True, exist_ok=True)
+            (meta / "reference.tsv").write_text(
+                "fasta_relpath\tfai_relpath\ndata/reference/ref.fa\tdata/reference/ref.fa.fai\n",
+                encoding="utf-8",
+            )
+            (meta / "datasets.tsv").write_text(
+                "dataset_name\tfasta_relpath\tfai_relpath\tassembler\n"
+                "DS1_hifiasm\tdata/datasets/DS1_hifiasm.fa\tdata/datasets/DS1_hifiasm.fa.fai\thifiasm\n"
+                "DS2_verkko\tdata/datasets/DS2_verkko.fa\tdata/datasets/DS2_verkko.fa.fai\tverkko\n"
+                "DS3_flye\tdata/datasets/DS3_flye.fa\tdata/datasets/DS3_flye.fa.fai\tflye\n",
+                encoding="utf-8",
+            )
+
+            cfg = ChimeraConfig(
+                min_arm_bp=250_000,
+                min_subblock_bp=100_000,
+                internal_jump_min_ref_gap_bp=1_000_000,
+                internal_jump_min_block_bp=250_000,
+                internal_jump_max_q_gap_bp=50_000,
+            )
+
+            # 12 outward left cis-control reads around chr1:275_000 (ptg:75_000 = a - 225_000),
+            # 12 right control reads around chr1:1_716_000 (ptg:316_000 = b + 15_000),
+            # 10 right-alternative reads spanning chr1:1_700_000 (0 left-alt reads on centromeric edge!),
+            # PLUS 1 single chimeric read spanning ptg[293_000..308_000]!
+            cen_ivs: list[tuple[str, int, int, str]] = []
+            for i in range(12):
+                off = i * 350
+                st = "+" if i % 2 == 0 else "-"
+                cen_ivs.append(("chr1", 267_000 + off, 282_000 + off, st))
+                cen_ivs.append(("chr1", 1_708_000 + off, 1_723_000 + off, st))
+            for i in range(10):
+                off = i * 350
+                st = "+" if i % 2 == 0 else "-"
+                cen_ivs.append(("chr1", 1_692_000 + off, 1_707_000 + off, st))
+            cen_ivs.append(("ptg_cen", 293_000, 308_000, "+"))
+
+            reads_cen = _sample_reads(
+                {"chr1": chr1_seq, "ptg_cen": ptg_seq},
+                cen_ivs,
+                Path(tmp) / "HiFi_cen_collapse.fa",
+            )
+            cert, report = generate_q0_breakpoints_certificate(
+                root,
+                [reads_cen],
+                preset="map-hifi",
+                threads=2,
+                work_dir=Path(tmp) / "work_cen",
+                chimera_config=cfg,
+                short_circuit_no_opposing=True,
+            )
+            assert cert is not None
+            self.assertEqual(report["admitted_contigs"], {"DS1_hifiasm:ptg_cen": [[300_000, 301_000]]})
+            assay = cert["junctions"][0]["assay"]
+            self.assertTrue(assay["powered"])
+            self.assertLessEqual(assay["credible_spans"], 1)
+            self.assertGreaterEqual(assay["left_controls"], 10)
+            self.assertGreaterEqual(assay["right_controls"], 10)
+            self.assertEqual(assay["left_alternative"], 0)
+            self.assertGreaterEqual(assay["right_alternative"], 6)
+            self.assertIsNone(report["assessments"][0]["assay"]["repeat_breaker_reason"])
+
+            # Now simulate a heterozygous deletion: 5 spanning reads across ptg[293k..308k] -> MUST BE PROTECTED!
+            het_ivs = list(cen_ivs) + [
+                ("ptg_cen", 293_000 + i * 300, 308_000 + i * 300, "+" if i % 2 == 0 else "-")
+                for i in range(1, 5)
+            ]
+            reads_het = _sample_reads(
+                {"chr1": chr1_seq, "ptg_cen": ptg_seq},
+                het_ivs,
+                Path(tmp) / "HiFi_cen_het.fa",
+            )
+            cert_h, report_h = generate_q0_breakpoints_certificate(
+                root,
+                [reads_het],
+                preset="map-hifi",
+                threads=2,
+                work_dir=Path(tmp) / "work_cen_het",
+                chimera_config=cfg,
+                short_circuit_no_opposing=True,
+            )
+            assert cert_h is not None
+            self.assertGreaterEqual(cert_h["junctions"][0]["assay"]["credible_spans"], 2)
+            self.assertEqual(report_h["admitted_contigs"], {})
+            self.assertEqual(report_h["review_diagnostics"][0]["status"], "protected")
+
+
+if __name__ == "__main__":
+    unittest.main()

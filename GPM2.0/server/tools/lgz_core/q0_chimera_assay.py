@@ -59,12 +59,20 @@ from .common import canonical_json, read_tsv, sha256_bytes, sha256_file
 from .q0_backbone_prepare import (
     FOREIGN_BLOCK_MIN_BP,
     FOREIGN_ID_DROP_MAX,
+    MERGE_DIST,
     _trusted_hit,
     covered_bp,
     merge_collinear_blocks,
     secondary_refs,
 )
-from .q0_breakpoints import SCHEMA, arms, review
+from .q0_breakpoints import (
+    INTERNAL_COLLAPSE_KIND,
+    MAX_BRACKET_BP,
+    MAX_INTERNAL_COLLAPSE_BRACKET_BP,
+    SCHEMA,
+    arms,
+    review,
+)
 from .q0_sources import Q0EvidenceError
 from .source_store import open_sources
 
@@ -73,6 +81,12 @@ from .source_store import open_sources
 # Configuration & data structures
 # ---------------------------------------------------------------------------
 
+INTERNAL_JUMP_MAX_Q_GAP_BP = MAX_INTERNAL_COLLAPSE_BRACKET_BP
+INTERNAL_JUMP_MIN_REF_GAP_BP = 1_000_000
+INTERNAL_JUMP_MIN_BLOCK_BP = FOREIGN_BLOCK_MIN_BP
+INTERNAL_JUMP_MIN_OPPOSING_REF_FRAC = 0.50
+INTERNAL_JUMP_MIN_OPPOSING_REF_BP = 1_000_000
+
 
 @dataclass(frozen=True)
 class ChimeraConfig:
@@ -80,11 +94,16 @@ class ChimeraConfig:
 
     min_arm_bp: int = 1_000_000
     min_subblock_bp: int = FOREIGN_BLOCK_MIN_BP
-    max_bracket_bp: int = 10_000
+    max_bracket_bp: int = MAX_BRACKET_BP
     max_identity_drop: float = FOREIGN_ID_DROP_MAX
     min_exclusive_fraction: float = 0.50
     min_intra_ref_jump_bp: int = 500_000
     min_intra_arm_bp: int | None = None
+    internal_jump_max_q_gap_bp: int = INTERNAL_JUMP_MAX_Q_GAP_BP
+    internal_jump_min_ref_gap_bp: int = INTERNAL_JUMP_MIN_REF_GAP_BP
+    internal_jump_min_block_bp: int = INTERNAL_JUMP_MIN_BLOCK_BP
+    internal_jump_min_opposing_ref_frac: float = INTERNAL_JUMP_MIN_OPPOSING_REF_FRAC
+    internal_jump_min_opposing_ref_bp: int = INTERNAL_JUMP_MIN_OPPOSING_REF_BP
     witness_ref_tol_bp: int = 250_000
     min_witness_arm_bp: int = 50_000
     shared_ref_tol_bp: int = 500_000
@@ -100,14 +119,17 @@ class AssayConfig:
     flank_bp: int = 35_000
     min_anchor_bp: int = 1_000
     min_span_anchor_bp: int = 500
+    hifi_min_span_anchor_bp: int = 2_000
+    hifi_long_read_min_bp: int = 10_000
     control_offset_bp: int = 15_000
     min_alt_advantage_bp: int = 500
     hifi_min_identity: float = 0.95
-    hifi_min_span_identity: float = 0.90
+    hifi_min_span_identity: float = 0.985
     ont_min_identity: float = 0.85
     ont_min_span_identity: float = 0.80
     max_clip_fraction: float = 0.15
     max_span_clip_fraction: float = 0.25
+    hifi_max_span_clip_fraction: float = 0.05
     edge_slack_bp: int = 500
     breakpoint_clip_tol_bp: int = 1_000
     min_controls_powered: int = 5
@@ -117,6 +139,10 @@ class AssayConfig:
     min_shoulder_complexity: float = 0.35
     min_shoulder_valid_fraction: float = 0.50
     max_cross_shoulder_overlap: float = 0.50
+    outward_control_max_dist_bp: int = 250_000
+    outward_control_step_bp: int = 25_000
+    outward_control_window_bp: int = 50_000
+    outward_control_min_complexity: float = 0.50
     max_candidate_hits: int = 25_000
     max_control_depth: int = 500
     stream_chunk_bytes: int = 16 << 20
@@ -175,6 +201,7 @@ class CandidateJunction:
     right_ref_edge: int
     right_arm_bp: int
     primary_identity: float
+    kind: str = "translocation"
 
     @property
     def bracket(self) -> tuple[int, int]:
@@ -190,8 +217,19 @@ class CandidateJunction:
         return self.left_target == self.right_target
 
     @property
+    def is_internal_collapse(self) -> bool:
+        return self.kind == INTERNAL_COLLAPSE_KIND
+
+    @property
     def ref_jump_bp(self) -> int | None:
         return abs(self.right_ref_edge - self.left_ref_edge) if self.is_intra_chromosomal else None
+
+    @property
+    def skipped_ref_interval(self) -> tuple[int, int] | None:
+        if not self.is_internal_collapse:
+            return None
+        lo, hi = sorted((self.left_ref_edge, self.right_ref_edge))
+        return (lo, hi) if hi > lo else None
 
 
 @dataclass(frozen=True)
@@ -227,6 +265,7 @@ class OpposingWitness:
     left_arm_bp: int
     right_arm_bp: int
     collinear_separation_bp: int | None = None
+    skipped_ref_cov_bp: int | None = None
 
 
 @dataclass(frozen=True)
@@ -296,6 +335,12 @@ class TargetSpec:
     right_shoulder_complexity: float = 1.0
     cross_shoulder_overlap: float = 0.0
     pre_breaker_reason: str | None = None
+    ctrl_left_id: str | None = None
+    ctrl_left_len: int = 0
+    local_ctrl_left: int = 0
+    ctrl_right_id: str | None = None
+    ctrl_right_len: int = 0
+    local_ctrl_right: int = 0
 
 
 @dataclass(frozen=True)
@@ -832,11 +877,82 @@ def parse_dataset_paf(
     return trusted_by_contig, all_primary_spans
 
 
+def _can_merge_blocks_no_large_skip(left, right, strand: str, min_ref_gap_bp: int) -> bool:
+    r_gap = right[2] - left[3]
+    q_gap = (right[0] - left[1]) if strand == "+" else (left[0] - right[1])
+    if r_gap >= min_ref_gap_bp and r_gap - max(0, q_gap) >= min_ref_gap_bp:
+        return False
+    limit = max(MERGE_DIST, min(left[6], right[6]))
+    return r_gap >= -limit and q_gap >= -limit and abs(r_gap - q_gap) <= limit
+
+
+def _merge_collinear_blocks_no_large_skip(spans, strand: str, min_ref_gap_bp: int):
+    """Merge collinear hits without bridging across >= min_ref_gap_bp reference collapses."""
+    ordered = sorted(spans, key=lambda row: (row[2], row[3], row[0], row[1]))
+    blocks = []  # [qs, qe, rs, re, q_ivs, r_ivs, q_cov]
+    for qs, qe, rs, re in ordered:
+        cand = [qs, qe, rs, re, [(qs, qe)], [(rs, re)], qe - qs]
+        best_idx = None
+        best_key = None
+        for idx in range(len(blocks) - 1, -1, -1):
+            block = blocks[idx]
+            if _can_merge_blocks_no_large_skip(block, cand, strand, min_ref_gap_bp):
+                r_gap = rs - block[3]
+                q_gap = (qs - block[1]) if strand == "+" else (block[0] - qe)
+                key = (-block[6], abs(r_gap - q_gap), abs(r_gap))
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_idx = idx
+        if best_idx is not None:
+            block = blocks[best_idx]
+            block[0] = min(block[0], qs)
+            block[1] = max(block[1], qe)
+            block[2] = min(block[2], rs)
+            block[3] = max(block[3], re)
+            block[4].append((qs, qe))
+            block[5].append((rs, re))
+            block[6] = covered_bp(block[4])
+        else:
+            blocks.append(cand)
+    changed = True
+    while changed and len(blocks) > 1:
+        changed = False
+        blocks.sort(key=lambda block: (block[2], -block[3]))
+        merged = []
+        for block in blocks:
+            best_idx = None
+            best_key = None
+            for idx in range(len(merged) - 1, -1, -1):
+                left = merged[idx]
+                if _can_merge_blocks_no_large_skip(left, block, strand, min_ref_gap_bp):
+                    r_gap = block[2] - left[3]
+                    q_gap = (block[0] - left[1]) if strand == "+" else (left[0] - block[1])
+                    key = (-left[6], abs(r_gap - q_gap), abs(r_gap))
+                    if best_key is None or key < best_key:
+                        best_key = key
+                        best_idx = idx
+            if best_idx is not None:
+                left = merged[best_idx]
+                left[0] = min(left[0], block[0])
+                left[1] = max(left[1], block[1])
+                left[2] = min(left[2], block[2])
+                left[3] = max(left[3], block[3])
+                left[4].extend(block[4])
+                left[5].extend(block[5])
+                left[6] = covered_bp(left[4])
+                changed = True
+            else:
+                merged.append(block)
+        blocks = merged
+    return blocks
+
+
 def _build_collinear_blocks(
     hits: Sequence[PafHit],
     *,
     min_identity: float,
     min_block_bp: int,
+    max_ref_skip_bp: int | None = None,
 ) -> list[CollinearBlock]:
     by_axis: dict[tuple[str, str], list[PafHit]] = defaultdict(list)
     for h in hits:
@@ -853,7 +969,12 @@ def _build_collinear_blocks(
             ref_for_qs[h.qs].append(h.rs if strand == "+" else h.re)
             ref_for_qe[h.qe].append(h.re if strand == "+" else h.rs)
 
-        for raw in merge_collinear_blocks(spans, strand):
+        raw_blocks = (
+            _merge_collinear_blocks_no_large_skip(spans, strand, max_ref_skip_bp)
+            if max_ref_skip_bp is not None
+            else merge_collinear_blocks(spans, strand)
+        )
+        for raw in raw_blocks:
             q_start, q_end, r_start, r_end, q_ivs, r_ivs, q_cov = raw
             if q_cov < min_block_bp:
                 continue
@@ -984,60 +1105,119 @@ def discover_chimera_candidates(
         _, on_id = _primary_identity_for_contig(hits)
         min_id = max(0.0, on_id - cfg.max_identity_drop)
         blocks = _build_collinear_blocks(hits, min_identity=min_id, min_block_bp=min_subblock)
-        if len(blocks) < 2:
-            continue
-        nonredundant = _filter_nonredundant_blocks(
-            blocks,
-            min_exclusive_fraction=cfg.min_exclusive_fraction,
+        nonredundant = (
+            _filter_nonredundant_blocks(
+                blocks,
+                min_exclusive_fraction=cfg.min_exclusive_fraction,
+            )
+            if len(blocks) >= 2
+            else []
         )
-        if len(nonredundant) < 2:
-            continue
 
-        chr_segments: list[list[CollinearBlock]] = []
-        for blk in nonredundant:
-            if chr_segments and chr_segments[-1][-1].target == blk.target:
-                chr_segments[-1].append(blk)
-            else:
-                chr_segments.append([blk])
-
-        major_arms: list[tuple[str, int, list[CollinearBlock]]] = []
-        for seg in chr_segments:
-            arm_cov = covered_bp(iv for b in seg for iv in b.q_ivs)
-            if arm_cov >= cfg.min_arm_bp:
-                major_arms.append((seg[0].target, arm_cov, seg))
-
-        raw_pairs: list[tuple[str, int, CollinearBlock, str, int, CollinearBlock]] = []
-        for (lt, lcov, lseg), (rt, rcov, rseg) in zip(major_arms, major_arms[1:]):
-            if lt == rt:
-                continue
-            raw_pairs.append((lt, lcov, lseg[-1], rt, rcov, rseg[0]))
-
-        # Also inspect large-jump intra-chromosomal discontinuities within each chromosome run.
-        for seg in chr_segments:
-            if len(seg) < 2:
-                continue
-            target = seg[0].target
-            locus_clusters: list[list[CollinearBlock]] = [[seg[0]]]
-            for blk in seg[1:]:
-                prev = locus_clusters[-1][-1]
-                if abs(blk.ref_at_q_start - prev.ref_at_q_end) >= cfg.min_intra_ref_jump_bp:
-                    locus_clusters.append([blk])
+        raw_pairs: list[tuple[str, int, CollinearBlock, str, int, CollinearBlock, str]] = []
+        if len(nonredundant) >= 2:
+            chr_segments: list[list[CollinearBlock]] = []
+            for blk in nonredundant:
+                if chr_segments and chr_segments[-1][-1].target == blk.target:
+                    chr_segments[-1].append(blk)
                 else:
-                    locus_clusters[-1].append(blk)
-            if len(locus_clusters) < 2:
-                continue
-            cluster_covs = [covered_bp(iv for b in cl for iv in b.q_ivs) for cl in locus_clusters]
-            for (lcl, lcov), (rcl, rcov) in zip(
-                zip(locus_clusters, cluster_covs),
-                zip(locus_clusters[1:], cluster_covs[1:]),
-            ):
-                if lcov < min_intra_arm or rcov < min_intra_arm:
+                    chr_segments.append([blk])
+
+            major_arms: list[tuple[str, int, list[CollinearBlock]]] = []
+            for seg in chr_segments:
+                arm_cov = covered_bp(iv for b in seg for iv in b.q_ivs)
+                if arm_cov >= cfg.min_arm_bp:
+                    major_arms.append((seg[0].target, arm_cov, seg))
+
+            for (lt, lcov, lseg), (rt, rcov, rseg) in zip(major_arms, major_arms[1:]):
+                if lt == rt:
                     continue
-                left_blk = lcl[-1]
-                right_blk = rcl[0]
-                if abs(right_blk.ref_at_q_start - left_blk.ref_at_q_end) < cfg.min_intra_ref_jump_bp:
+                raw_pairs.append((lt, lcov, lseg[-1], rt, rcov, rseg[0], "translocation"))
+
+            # Also inspect large-jump intra-chromosomal discontinuities within each chromosome run.
+            for seg in chr_segments:
+                if len(seg) < 2:
                     continue
-                raw_pairs.append((target, lcov, left_blk, target, rcov, right_blk))
+                target = seg[0].target
+                locus_clusters: list[list[CollinearBlock]] = [[seg[0]]]
+                for blk in seg[1:]:
+                    prev = locus_clusters[-1][-1]
+                    if abs(blk.ref_at_q_start - prev.ref_at_q_end) >= cfg.min_intra_ref_jump_bp:
+                        locus_clusters.append([blk])
+                    else:
+                        locus_clusters[-1].append(blk)
+                if len(locus_clusters) < 2:
+                    continue
+                cluster_covs = [covered_bp(iv for b in cl for iv in b.q_ivs) for cl in locus_clusters]
+                for (lcl, lcov), (rcl, rcov) in zip(
+                    zip(locus_clusters, cluster_covs),
+                    zip(locus_clusters[1:], cluster_covs[1:]),
+                ):
+                    if lcov < min_intra_arm or rcov < min_intra_arm:
+                        continue
+                    left_blk = lcl[-1]
+                    right_blk = rcl[0]
+                    if abs(right_blk.ref_at_q_start - left_blk.ref_at_q_end) < cfg.min_intra_ref_jump_bp:
+                        continue
+                    raw_pairs.append((target, lcov, left_blk, target, rcov, right_blk, "intra_rearrangement"))
+
+        # Detect same-chromosome, same-strand internal large reference jumps (collapse/deletion)
+        # without letting merge_collinear_blocks swallow >= 1 Mb reference skips into one block.
+        collapse_blocks = _build_collinear_blocks(
+            hits,
+            min_identity=min_id,
+            min_block_bp=cfg.internal_jump_min_block_bp,
+            max_ref_skip_bp=cfg.internal_jump_min_ref_gap_bp,
+        )
+        if len(collapse_blocks) >= 2:
+            collapse_nr = _filter_nonredundant_blocks(
+                collapse_blocks,
+                min_exclusive_fraction=cfg.min_exclusive_fraction,
+            )
+            existing_pair_idx: dict[tuple[str, str, int, str, str, int], int] = {
+                (lt, lb.strand, lb.q_end, rt, rb.strand, rb.q_start): idx
+                for idx, (lt, _, lb, rt, _, rb, _) in enumerate(raw_pairs)
+            }
+            for left_blk, right_blk in zip(collapse_nr, collapse_nr[1:]):
+                if left_blk.target != right_blk.target or left_blk.strand != right_blk.strand:
+                    continue
+                if left_blk.q_cov < cfg.internal_jump_min_block_bp or right_blk.q_cov < cfg.internal_jump_min_block_bp:
+                    continue
+                q_gap = right_blk.q_start - left_blk.q_end
+                if abs(q_gap) > cfg.internal_jump_max_q_gap_bp:
+                    continue
+                ref_gap = (
+                    (right_blk.ref_at_q_start - left_blk.ref_at_q_end)
+                    if left_blk.strand == "+"
+                    else (left_blk.ref_at_q_end - right_blk.ref_at_q_start)
+                )
+                if ref_gap < cfg.internal_jump_min_ref_gap_bp:
+                    continue
+                pair_key = (
+                    left_blk.target,
+                    left_blk.strand,
+                    left_blk.q_end,
+                    right_blk.target,
+                    right_blk.strand,
+                    right_blk.q_start,
+                )
+                prior_idx = existing_pair_idx.get(pair_key)
+                if prior_idx is not None:
+                    lt, lcov, lb, rt, rcov, rb, _ = raw_pairs[prior_idx]
+                    raw_pairs[prior_idx] = (lt, lcov, lb, rt, rcov, rb, INTERNAL_COLLAPSE_KIND)
+                else:
+                    existing_pair_idx[pair_key] = len(raw_pairs)
+                    raw_pairs.append(
+                        (
+                            left_blk.target,
+                            left_blk.q_cov,
+                            left_blk,
+                            right_blk.target,
+                            right_blk.q_cov,
+                            right_blk,
+                            INTERNAL_COLLAPSE_KIND,
+                        )
+                    )
 
         if not raw_pairs:
             continue
@@ -1052,11 +1232,12 @@ def discover_chimera_candidates(
         )
 
         contig_cands: list[CandidateJunction] = []
-        for lt, lcov, left_blk, rt, rcov, right_blk in raw_pairs:
+        for lt, lcov, left_blk, rt, rcov, right_blk, kind in raw_pairs:
             left_edge = left_blk.q_end
             right_edge = right_blk.q_start
             a, b = sorted((left_edge, right_edge))
             bracket_bp = b - a
+            max_bracket = cfg.internal_jump_max_q_gap_bp if kind == INTERNAL_COLLAPSE_KIND else cfg.max_bracket_bp
             if not (0 < a <= b < qlen):
                 skipped.append(
                     SkippedCandidate(
@@ -1075,7 +1256,7 @@ def discover_chimera_candidates(
                     )
                 )
                 continue
-            if bracket_bp > cfg.max_bracket_bp:
+            if bracket_bp > max_bracket:
                 skipped.append(
                     SkippedCandidate(
                         dataset=ds,
@@ -1126,6 +1307,7 @@ def discover_chimera_candidates(
                 right_ref_edge=right_blk.ref_at_q_start,
                 right_arm_bp=rcov,
                 primary_identity=on_id,
+                kind=kind,
             )
             contig_cands.append(cand)
 
@@ -1177,7 +1359,12 @@ def _dataset_shares_junction(
         _, on_id = _primary_identity_for_contig(hits)
         min_id = max(0.0, on_id - cfg.max_identity_drop)
         rel_hits = [h for h in hits if h.target in target_set]
-        blocks = _build_collinear_blocks(rel_hits, min_identity=min_id, min_block_bp=min_shared)
+        blocks = _build_collinear_blocks(
+            rel_hits,
+            min_identity=min_id,
+            min_block_bp=min_shared,
+            max_ref_skip_bp=cfg.internal_jump_min_ref_gap_bp if candidate.is_internal_collapse else None,
+        )
         if len(blocks) < 2:
             continue
         left_blocks = [b for b in blocks if b.target == candidate.left_target]
@@ -1314,6 +1501,31 @@ def _best_opposing_contig_for_arm(
     return best_choice[1] if best_choice is not None else None
 
 
+def _dataset_skipped_ref_coverage(
+    target: str,
+    skip_lo: int,
+    skip_hi: int,
+    other_hits_by_contig: Mapping[str, list[PafHit]],
+    cfg: ChimeraConfig,
+) -> int:
+    """Measure reference bp in ``[skip_lo, skip_hi)`` covered by trusted good-identity hits."""
+    spans: list[tuple[int, int]] = []
+    for hits in other_hits_by_contig.values():
+        target_hits = [h for h in hits if h.target == target]
+        if not target_hits:
+            continue
+        _, on_id = _primary_identity_for_contig(hits)
+        min_id = max(0.0, on_id - cfg.max_identity_drop)
+        for h in target_hits:
+            if h.al > 0 and h.identity < min_id:
+                continue
+            lo = max(h.rs, skip_lo)
+            hi = min(h.re, skip_hi)
+            if lo < hi:
+                spans.append((lo, hi))
+    return covered_bp(spans)
+
+
 def assess_opposing_assemblies(
     candidate: CandidateJunction,
     *,
@@ -1347,6 +1559,26 @@ def assess_opposing_assemblies(
         if _dataset_shares_junction(candidate, other_hits, cfg):
             shared_datasets.append(other_ds)
             continue
+
+        skipped_cov_bp: int | None = None
+        if candidate.is_internal_collapse:
+            skip_iv = candidate.skipped_ref_interval
+            if skip_iv is None:
+                continue
+            skip_lo, skip_hi = skip_iv
+            skip_len = skip_hi - skip_lo
+            skipped_cov_bp = _dataset_skipped_ref_coverage(
+                candidate.left_target,
+                skip_lo,
+                skip_hi,
+                other_hits,
+                cfg,
+            )
+            if (
+                skipped_cov_bp < cfg.internal_jump_min_opposing_ref_bp
+                and skipped_cov_bp < skip_len * cfg.internal_jump_min_opposing_ref_frac
+            ):
+                continue
 
         left_hit = _best_opposing_contig_for_arm(
             candidate.left_target,
@@ -1399,6 +1631,7 @@ def assess_opposing_assemblies(
             left_arm_bp=l_bp,
             right_arm_bp=r_bp,
             collinear_separation_bp=collinear_sep,
+            skipped_ref_cov_bp=skipped_cov_bp,
         )
         score_key = (
             min(min(l_margin, flank_cap), min(r_margin, flank_cap)),
@@ -1493,6 +1726,86 @@ def _select_best_alt_witness(
     )
 
 
+def _find_outward_cis_control(
+    cand: CandidateJunction,
+    side: str,
+    *,
+    arm_bound: int,
+    cfg: AssayConfig,
+    sequences: Mapping[tuple[str, str], object] | None,
+    fasta_paths: Mapping[str, Path],
+    fai_paths: Mapping[str, Path | None] | None,
+    fai_cache: dict[Path, dict[str, _FaiEntry]],
+) -> tuple[str, int] | None:
+    """Step outward along the same contig arm to locate a unique cis-control window.
+
+    Bounded by ``cfg.outward_control_max_dist_bp`` and ``arm_bound`` (contig end or
+    nearest neighbouring candidate bracket on the same contig). Returns
+    ``(window_seq, local_midpoint)`` or ``None`` if no unique window is found.
+    """
+    a, b = cand.bracket
+    step = max(1, int(cfg.outward_control_step_bp))
+    max_dist = int(cfg.outward_control_max_dist_bp)
+    if max_dist < step:
+        return None
+    win_bp = max(
+        2 * cfg.min_anchor_bp,
+        min(int(cfg.outward_control_window_bp), 2 * int(cfg.flank_bp)),
+    )
+    half_win = win_bp // 2
+    min_half = max(cfg.complexity_k, cfg.min_anchor_bp)
+
+    for offset in range(step, max_dist + 1, step):
+        if side == "left":
+            center = a - offset
+            if center - arm_bound < min_half:
+                break
+            w_start = max(arm_bound, center - half_win)
+            w_end = min(a, center + half_win)
+        else:
+            center = b + offset
+            if arm_bound - center < min_half:
+                break
+            w_start = max(b, center - half_win)
+            w_end = min(arm_bound, center + half_win)
+
+        local_mid = center - w_start
+        if local_mid < min_half or (w_end - center) < min_half:
+            continue
+
+        w_seq = _slice_sequence(
+            cand.dataset,
+            cand.contig,
+            w_start,
+            w_end,
+            sequences=sequences,
+            fasta_paths=fasta_paths,
+            fai_paths=fai_paths,
+            fai_cache=fai_cache,
+        )
+        if len(w_seq) != (w_end - w_start):
+            continue
+
+        left_sh_len = min(cfg.shoulder_bp, local_mid)
+        right_sh_len = min(cfg.shoulder_bp, len(w_seq) - local_mid)
+        if left_sh_len < min_half or right_sh_len < min_half:
+            continue
+        l_comp, l_valid, _ = _shoulder_kmer_profile(
+            w_seq[local_mid - left_sh_len : local_mid], cfg.complexity_k
+        )
+        r_comp, r_valid, _ = _shoulder_kmer_profile(
+            w_seq[local_mid : local_mid + right_sh_len], cfg.complexity_k
+        )
+        if (
+            l_valid >= cfg.min_shoulder_valid_fraction
+            and r_valid >= cfg.min_shoulder_valid_fraction
+            and l_comp >= cfg.outward_control_min_complexity
+            and r_comp >= cfg.outward_control_min_complexity
+        ):
+            return w_seq, local_mid
+    return None
+
+
 def build_local_assay_targets(
     assessments: Sequence[OpposingAssessment],
     target_fasta: Path,
@@ -1507,12 +1820,22 @@ def build_local_assay_targets(
     Applies Layer 1 of the repeat circuit breaker: candidates whose flanking shoulders
     lack unique sequence complexity are NOT written into ``target_fasta`` (preventing
     minimap2 satellite stalls) and are marked with ``pre_breaker_reason``.
+    For ``internal_collapse_deletion`` candidates whose proximal shoulder sits inside a
+    centromeric/satellite array (with low cross-shoulder overlap), probes outward along
+    the same contig arm for a unique cis-control window (``cand{idx}__ctrlL`` /
+    ``cand{idx}__ctrlR``).
     """
     cfg = assay_config or AssayConfig()
     flank = cfg.flank_bp
     fai_cache: dict[Path, dict[str, _FaiEntry]] = {}
     specs: list[TargetSpec] = []
     target_fasta.parent.mkdir(parents=True, exist_ok=True)
+
+    brackets_by_contig: dict[tuple[str, str], list[tuple[int, int, int]]] = defaultdict(list)
+    for idx, assessment in enumerate(assessments):
+        cand = assessment.candidate
+        ca, cb = cand.bracket
+        brackets_by_contig[(cand.dataset, cand.contig)].append((idx, ca, cb))
 
     with target_fasta.open("w", encoding="utf-8", newline="") as out:
         for idx, assessment in enumerate(assessments):
@@ -1535,6 +1858,75 @@ def build_local_assay_targets(
             junc_id = f"cand{idx}__junc"
 
             l_comp, r_comp, x_ovl, pre_reason = assess_flank_uniqueness(j_seq, local_a, local_b, cfg)
+            ctrl_left_id: str | None = None
+            ctrl_left_len = 0
+            local_ctrl_left = 0
+            ctrl_left_seq: str | None = None
+            ctrl_right_id: str | None = None
+            ctrl_right_len = 0
+            local_ctrl_right = 0
+            ctrl_right_seq: str | None = None
+
+            if (
+                pre_reason == "low_complexity_repeat_flank"
+                and cand.is_internal_collapse
+                and x_ovl < cfg.max_cross_shoulder_overlap
+            ):
+                same_ctg = brackets_by_contig[(cand.dataset, cand.contig)]
+                left_bound = max((ob for j, _oa, ob in same_ctg if j != idx and ob <= a), default=0)
+                right_bound = min(
+                    (oa for j, oa, _ob in same_ctg if j != idx and oa >= b),
+                    default=cand.contig_length,
+                )
+                need_left = l_comp < cfg.min_shoulder_complexity
+                need_right = r_comp < cfg.min_shoulder_complexity
+                rescued = True
+                if need_left:
+                    found_l = _find_outward_cis_control(
+                        cand,
+                        "left",
+                        arm_bound=left_bound,
+                        cfg=cfg,
+                        sequences=sequences,
+                        fasta_paths=fasta_paths,
+                        fai_paths=fai_paths,
+                        fai_cache=fai_cache,
+                    )
+                    if found_l is None:
+                        rescued = False
+                    else:
+                        ctrl_left_seq, local_ctrl_left = found_l
+                        ctrl_left_id = f"cand{idx}__ctrlL"
+                        ctrl_left_len = len(ctrl_left_seq)
+                if rescued and need_right:
+                    found_r = _find_outward_cis_control(
+                        cand,
+                        "right",
+                        arm_bound=right_bound,
+                        cfg=cfg,
+                        sequences=sequences,
+                        fasta_paths=fasta_paths,
+                        fai_paths=fai_paths,
+                        fai_cache=fai_cache,
+                    )
+                    if found_r is None:
+                        rescued = False
+                    else:
+                        ctrl_right_seq, local_ctrl_right = found_r
+                        ctrl_right_id = f"cand{idx}__ctrlR"
+                        ctrl_right_len = len(ctrl_right_seq)
+                if rescued:
+                    pre_reason = None
+                else:
+                    ctrl_left_id = None
+                    ctrl_left_len = 0
+                    local_ctrl_left = 0
+                    ctrl_left_seq = None
+                    ctrl_right_id = None
+                    ctrl_right_len = 0
+                    local_ctrl_right = 0
+                    ctrl_right_seq = None
+
             if pre_reason is not None:
                 specs.append(
                     TargetSpec(
@@ -1562,6 +1954,16 @@ def build_local_assay_targets(
             out.write(f">{junc_id}\n")
             for pos in range(0, len(j_seq), 80):
                 out.write(j_seq[pos : pos + 80] + "\n")
+
+            if ctrl_left_id and ctrl_left_seq:
+                out.write(f">{ctrl_left_id}\n")
+                for pos in range(0, len(ctrl_left_seq), 80):
+                    out.write(ctrl_left_seq[pos : pos + 80] + "\n")
+
+            if ctrl_right_id and ctrl_right_seq:
+                out.write(f">{ctrl_right_id}\n")
+                for pos in range(0, len(ctrl_right_seq), 80):
+                    out.write(ctrl_right_seq[pos : pos + 80] + "\n")
 
             alt_left_id: str | None = None
             alt_left_len = 0
@@ -1636,6 +2038,12 @@ def build_local_assay_targets(
                     right_shoulder_complexity=r_comp,
                     cross_shoulder_overlap=x_ovl,
                     pre_breaker_reason=None,
+                    ctrl_left_id=ctrl_left_id,
+                    ctrl_left_len=ctrl_left_len,
+                    local_ctrl_left=local_ctrl_left,
+                    ctrl_right_id=ctrl_right_id,
+                    ctrl_right_len=ctrl_right_len,
+                    local_ctrl_right=local_ctrl_right,
                 )
             )
     return specs
@@ -1829,6 +2237,16 @@ def score_junction_alignments(
         and spec.local_alt_right >= anchor
         and (spec.alt_right_len - spec.local_alt_right) >= anchor
     )
+    ctrlL_out_ok = bool(
+        spec.ctrl_left_id
+        and spec.local_ctrl_left >= anchor
+        and (spec.ctrl_left_len - spec.local_ctrl_left) >= anchor
+    )
+    ctrlR_out_ok = bool(
+        spec.ctrl_right_id
+        and spec.local_ctrl_right >= anchor
+        and (spec.ctrl_right_len - spec.local_ctrl_right) >= anchor
+    )
 
     by_read: dict[tuple[int, str], list[ReadAlignment]] = defaultdict(list)
     relevant_targets = {spec.junc_id}
@@ -1836,6 +2254,10 @@ def score_junction_alignments(
         relevant_targets.add(spec.alt_left_id)
     if spec.alt_right_id:
         relevant_targets.add(spec.alt_right_id)
+    if spec.ctrl_left_id:
+        relevant_targets.add(spec.ctrl_left_id)
+    if spec.ctrl_right_id:
+        relevant_targets.add(spec.ctrl_right_id)
 
     relevant_count = 0
     for aln in alignments:
@@ -1849,33 +2271,45 @@ def score_junction_alignments(
         breaker_reason = "excessive_hit_saturation"
 
     credible_spans = 0
-    left_controls = 0
-    right_controls = 0
+    proximal_left_controls = 0
+    proximal_right_controls = 0
+    outward_left_controls = 0
+    outward_right_controls = 0
     left_alternative = 0
     right_alternative = 0
     evidence_rows: list[tuple] = []
 
     for (lib_idx, read_id), group in sorted(by_read.items()):
         preset = library_presets[lib_idx] if lib_idx < len(library_presets) else "map-hifi"
-        min_id = cfg.ont_min_identity if preset == "map-ont" else cfg.hifi_min_identity
-        min_span_id = cfg.ont_min_span_identity if preset == "map-ont" else cfg.hifi_min_span_identity
+        is_ont = preset == "map-ont"
+        min_id = cfg.ont_min_identity if is_ont else cfg.hifi_min_identity
+        min_span_id = cfg.ont_min_span_identity if is_ont else cfg.hifi_min_span_identity
+        comp_min_id = min(min_id, min_span_id)
+        span_max_clip = cfg.max_span_clip_fraction if is_ont else cfg.hifi_max_span_clip_fraction
 
         junc_hits = [h for h in group if h.target_id == spec.junc_id]
         altL_hits = [h for h in group if spec.alt_left_id and h.target_id == spec.alt_left_id]
         altR_hits = [h for h in group if spec.alt_right_id and h.target_id == spec.alt_right_id]
+        ctrlL_hits = [h for h in group if spec.ctrl_left_id and h.target_id == spec.ctrl_left_id]
+        ctrlR_hits = [h for h in group if spec.ctrl_right_id and h.target_id == spec.ctrl_right_id]
 
-        best_junc_nm = max((h.nm for h in junc_hits if h.identity >= min_span_id), default=0)
-        best_altL_nm = max((h.nm for h in altL_hits if h.identity >= min_span_id), default=0)
-        best_altR_nm = max((h.nm for h in altR_hits if h.identity >= min_span_id), default=0)
+        best_junc_nm = max((h.nm for h in junc_hits if h.identity >= comp_min_id), default=0)
+        best_altL_nm = max((h.nm for h in altL_hits if h.identity >= comp_min_id), default=0)
+        best_altR_nm = max((h.nm for h in altR_hits if h.identity >= comp_min_id), default=0)
         best_alt_nm = max(best_altL_nm, best_altR_nm)
 
         is_span = False
         for h in junc_hits:
+            req_span_anchor = (
+                max(span_anchor, cfg.hifi_min_span_anchor_bp)
+                if (not is_ont and h.qlen >= cfg.hifi_long_read_min_bp)
+                else span_anchor
+            )
             if (
                 h.identity >= min_span_id
-                and h.ts <= spec.local_a - span_anchor
-                and h.te >= spec.local_b + span_anchor
-                and _clip_ok(h, cfg.max_span_clip_fraction, cfg.edge_slack_bp)
+                and h.ts <= spec.local_a - req_span_anchor
+                and h.te >= spec.local_b + req_span_anchor
+                and _clip_ok(h, span_max_clip, cfg.edge_slack_bp)
                 and h.nm >= best_alt_nm - cfg.min_alt_advantage_bp
             ):
                 is_span = True
@@ -1898,7 +2332,7 @@ def score_junction_alignments(
                         spec.local_b + cfg.breakpoint_clip_tol_bp
                     )
                     if lclip <= clip_budget and (near_break or rclip <= clip_budget):
-                        left_controls += 1
+                        proximal_left_controls += 1
                         break
 
         if ctrl_R is not None and qlen >= min_capable_len:
@@ -1914,8 +2348,30 @@ def score_junction_alignments(
                         spec.local_b + cfg.breakpoint_clip_tol_bp
                     )
                     if rclip <= clip_budget and (near_break or lclip <= clip_budget):
-                        right_controls += 1
+                        proximal_right_controls += 1
                         break
+
+        if ctrlL_out_ok and qlen >= min_capable_len:
+            for h in ctrlL_hits:
+                if (
+                    h.identity >= min_id
+                    and h.ts <= spec.local_ctrl_left - anchor
+                    and h.te >= spec.local_ctrl_left + anchor
+                    and _clip_ok(h, cfg.max_clip_fraction, cfg.edge_slack_bp)
+                ):
+                    outward_left_controls += 1
+                    break
+
+        if ctrlR_out_ok and qlen >= min_capable_len:
+            for h in ctrlR_hits:
+                if (
+                    h.identity >= min_id
+                    and h.ts <= spec.local_ctrl_right - anchor
+                    and h.te >= spec.local_ctrl_right + anchor
+                    and _clip_ok(h, cfg.max_clip_fraction, cfg.edge_slack_bp)
+                ):
+                    outward_right_controls += 1
+                    break
 
         if not is_span:
             shift = bracket_bp + 2 * cfg.breakpoint_clip_tol_bp
@@ -2006,13 +2462,24 @@ def score_junction_alignments(
                     )
                 )
 
+    left_controls = (
+        max(proximal_left_controls, outward_left_controls)
+        if ctrlL_out_ok
+        else proximal_left_controls
+    )
+    right_controls = (
+        max(proximal_right_controls, outward_right_controls)
+        if ctrlR_out_ok
+        else proximal_right_controls
+    )
+
     if breaker_reason is None and max(left_controls, right_controls) > cfg.max_control_depth:
         breaker_reason = "excessive_control_depth"
 
     powered = (
         breaker_reason is None
-        and ctrl_L is not None
-        and ctrl_R is not None
+        and (ctrl_L is not None or ctrlL_out_ok)
+        and (ctrl_R is not None or ctrlR_out_ok)
         and min(left_controls, right_controls) >= cfg.min_controls_powered
     )
     evidence_payload = {
@@ -2256,6 +2723,8 @@ def stream_hash_and_align_library(
         "-x",
         preset,
         "-c",
+        "-f",
+        "100",
         "-m",
         str(max(40, min_chain_score)),
         "-s",
@@ -2561,6 +3030,12 @@ def run_local_read_assay(
             if spec.alt_right_id:
                 valid_targets.add(spec.alt_right_id)
                 specs_by_target[spec.alt_right_id] = spec
+            if spec.ctrl_left_id:
+                valid_targets.add(spec.ctrl_left_id)
+                specs_by_target[spec.ctrl_left_id] = spec
+            if spec.ctrl_right_id:
+                valid_targets.add(spec.ctrl_right_id)
+                specs_by_target[spec.ctrl_right_id] = spec
 
         all_alignments: list[ReadAlignment] = []
         total_hits_by_cand: dict[int, int] = defaultdict(int)
@@ -2614,7 +3089,11 @@ def run_local_read_assay(
                     max_hits_per_candidate=cfg.max_candidate_hits,
                     specs_by_target=specs_by_target,
                     min_al=min_span_len,
-                    min_identity=cfg.ont_min_span_identity if is_ont else cfg.hifi_min_span_identity,
+                    min_identity=(
+                        min(cfg.ont_min_identity, cfg.ont_min_span_identity)
+                        if is_ont
+                        else min(cfg.hifi_min_identity, cfg.hifi_min_span_identity)
+                    ),
                     assay_config=cfg,
                 )
                 return streamed_digest, lib_alns, lib_counts
@@ -2709,6 +3188,7 @@ def build_breakpoint_certificate(
                 "strand": cand.right_strand,
                 "edge": int(cand.right_edge),
             },
+            **({"kind": INTERNAL_COLLAPSE_KIND} if cand.is_internal_collapse else {}),
             "shared_junction": bool(assessment.shared_junction),
             "opposing_assemblies": [
                 {
@@ -2728,14 +3208,24 @@ def build_breakpoint_certificate(
             "assay": metrics.to_certificate_dict(),
         }
         if only_admitted:
+            max_bracket = MAX_INTERNAL_COLLAPSE_BRACKET_BP if cand.is_internal_collapse else MAX_BRACKET_BP
+            spans_ok = (metrics.credible_spans == 0) or (
+                cand.is_internal_collapse
+                and metrics.credible_spans <= 1
+                and min(metrics.left_controls, metrics.right_controls) >= 10
+            )
+            alt_ok = (min(metrics.left_alternative, metrics.right_alternative) >= 3) or (
+                cand.is_internal_collapse
+                and max(metrics.left_alternative, metrics.right_alternative) >= 6
+            )
             admit = (
                 not item["shared_junction"]
-                and metrics.credible_spans == 0
+                and spans_ok
                 and metrics.powered
                 and min(metrics.left_controls, metrics.right_controls) >= 5
-                and min(metrics.left_alternative, metrics.right_alternative) >= 3
+                and alt_ok
                 and len({w.method for w in assessment.opposing_witnesses}) >= 2
-                and cand.bracket_bp <= 10_000
+                and cand.bracket_bp <= max_bracket
             )
             if not admit:
                 continue
@@ -3018,7 +3508,7 @@ def generate_q0_breakpoints_certificate(
         fa_hashes,
         p_hashes,
         flat_lengths,
-        set(ref_lens),
+        set(stage12["primary_references"]),
     )
 
     report = {

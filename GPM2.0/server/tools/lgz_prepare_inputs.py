@@ -44,7 +44,7 @@ try:
     from lgz_core.common import *
     from lgz_core.q0_freeze_workers import scheduling
     from lgz_core.q0_sources import Q0EvidenceError, SourceKey
-    from lgz_core.q0_backbone_prepare import build_backbone
+    from lgz_core.q0_backbone_prepare import build_backbone, secondary_refs
     from lgz_core.q0_chimera_assay import discover_hifi_reads, generate_q0_breakpoints_certificate
     from lgz_core.q0_publication import (PACKAGE_SCHEMA_VERSION, publication_identity, source_occupancy,
         LEGACY_FREEZE, review, source_profile, unoccupied, stage_selection, freeze_manifest, validate_prepared_q0)
@@ -53,7 +53,7 @@ except ModuleNotFoundError:  # Imported as server.tools.grt_prepare_inputs.
     from .lgz_core.common import *
     from .lgz_core.q0_freeze_workers import scheduling
     from .lgz_core.q0_sources import Q0EvidenceError, SourceKey
-    from .lgz_core.q0_backbone_prepare import build_backbone
+    from .lgz_core.q0_backbone_prepare import build_backbone, secondary_refs
     from .lgz_core.q0_chimera_assay import discover_hifi_reads, generate_q0_breakpoints_certificate
     from .lgz_core.q0_publication import (PACKAGE_SCHEMA_VERSION, publication_identity, source_occupancy,
         LEGACY_FREEZE, review, source_profile, unoccupied, stage_selection, freeze_manifest, validate_prepared_q0)
@@ -1262,13 +1262,17 @@ def _prepare(args: argparse.Namespace, workers) -> None:
                     )
             finally:
                 shutil.rmtree(auto_work_dir, ignore_errors=True)
+    excluded_refs = secondary_refs(server_dir, reference_lengths)
+    primary_reference_lengths = {
+        t: n for t, n in reference_lengths.items() if t not in excluded_refs
+    }
     cuts, reviews = review(
         certificate,
         input_sha256[reference_fasta.resolve()],
         dataset_fasta_hashes,
         dataset_paf_hashes,
         {k: len(v) for k, v in sequences.items()},
-        reference_lengths,
+        primary_reference_lengths,
     )
     assignment_policy = AssignmentPolicy(snapshot(assignments, {k: len(v) for k,v in sequences.items()}, reference_lengths))
     fingerprint_payload = {
