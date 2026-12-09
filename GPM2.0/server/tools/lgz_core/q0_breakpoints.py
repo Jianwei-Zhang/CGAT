@@ -107,12 +107,14 @@ def review(document, reference_hash, fasta_hashes, paf_hashes, lengths, referenc
             "invalid evidence assessment",
         )
         spans, lc, rc, la, ra = counts
+        spans_ok = (spans == 0) or (is_internal_collapse and spans <= 1 and min(lc, rc) >= 10)
+        alt_ok = (min(la, ra) >= 3) or (is_internal_collapse and max(la, ra) >= 6)
         admit = (
             not item["shared_junction"]
-            and not spans
+            and spans_ok
             and assay["powered"]
             and min(lc, rc) >= 5
-            and min(la, ra) >= 3
+            and alt_ok
             and len(methods) >= 2
             and b - a <= max_bracket
         )

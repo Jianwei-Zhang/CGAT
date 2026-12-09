@@ -935,17 +935,19 @@ def build_backbone(
     for t, length in primary.items():
         raw_candidates = [pool[t] for pool in pools]
         best_raw_oriented = max((cand.oriented for cand in raw_candidates), default=0)
-        raw_leader = select(raw_candidates, length)
+        raw_winner, _ = guarded_select(raw_candidates, length)
         hybrid_plans = {}
+        attempted_hybrid: set[str] = set()
         eval_candidates = []
         for cand in raw_candidates:
             if (
                 len(pools) >= 2
                 and cand.components
-                and cand.gaps < raw_leader.gaps
+                and cand.gaps <= raw_winner.gaps
                 and best_raw_oriented > 0
                 and cand.oriented * 2 >= best_raw_oriented
             ):
+                attempted_hybrid.add(cand.ds)
                 merged_comps, h_slots, h_score = hybrid_slot_backfill(
                     t,
                     length,
@@ -969,7 +971,7 @@ def build_backbone(
         p, diagnostics = guarded_select(eval_candidates, length)
         if p.ds in hybrid_plans:
             final_components, winner_hybrid_slots, final_score = hybrid_plans[p.ds]
-        elif len(pools) >= 2 and p.components:
+        elif len(pools) >= 2 and p.components and p.ds not in attempted_hybrid:
             final_components, winner_hybrid_slots, final_score = hybrid_slot_backfill(
                 t,
                 length,
@@ -980,7 +982,10 @@ def build_backbone(
                 occupied_by_source=occupancy,
                 dataset_order=dataset_order,
             )
-            if winner_hybrid_slots and (final_score.oriented - p.oriented) >= p.oriented:
+            if winner_hybrid_slots and (
+                (final_score.oriented - p.oriented) >= p.oriented
+                or select([p, final_score], length) is not final_score
+            ):
                 final_components = [(p.ds, q, st) for q, st in p.components]
                 winner_hybrid_slots = []
                 final_score = p

@@ -119,14 +119,17 @@ class AssayConfig:
     flank_bp: int = 35_000
     min_anchor_bp: int = 1_000
     min_span_anchor_bp: int = 500
+    hifi_min_span_anchor_bp: int = 2_000
+    hifi_long_read_min_bp: int = 10_000
     control_offset_bp: int = 15_000
     min_alt_advantage_bp: int = 500
     hifi_min_identity: float = 0.95
-    hifi_min_span_identity: float = 0.90
+    hifi_min_span_identity: float = 0.985
     ont_min_identity: float = 0.85
     ont_min_span_identity: float = 0.80
     max_clip_fraction: float = 0.15
     max_span_clip_fraction: float = 0.25
+    hifi_max_span_clip_fraction: float = 0.05
     edge_slack_bp: int = 500
     breakpoint_clip_tol_bp: int = 1_000
     min_controls_powered: int = 5
@@ -136,6 +139,10 @@ class AssayConfig:
     min_shoulder_complexity: float = 0.35
     min_shoulder_valid_fraction: float = 0.50
     max_cross_shoulder_overlap: float = 0.50
+    outward_control_max_dist_bp: int = 250_000
+    outward_control_step_bp: int = 25_000
+    outward_control_window_bp: int = 50_000
+    outward_control_min_complexity: float = 0.50
     max_candidate_hits: int = 25_000
     max_control_depth: int = 500
     stream_chunk_bytes: int = 16 << 20
@@ -328,6 +335,12 @@ class TargetSpec:
     right_shoulder_complexity: float = 1.0
     cross_shoulder_overlap: float = 0.0
     pre_breaker_reason: str | None = None
+    ctrl_left_id: str | None = None
+    ctrl_left_len: int = 0
+    local_ctrl_left: int = 0
+    ctrl_right_id: str | None = None
+    ctrl_right_len: int = 0
+    local_ctrl_right: int = 0
 
 
 @dataclass(frozen=True)
@@ -1713,6 +1726,86 @@ def _select_best_alt_witness(
     )
 
 
+def _find_outward_cis_control(
+    cand: CandidateJunction,
+    side: str,
+    *,
+    arm_bound: int,
+    cfg: AssayConfig,
+    sequences: Mapping[tuple[str, str], object] | None,
+    fasta_paths: Mapping[str, Path],
+    fai_paths: Mapping[str, Path | None] | None,
+    fai_cache: dict[Path, dict[str, _FaiEntry]],
+) -> tuple[str, int] | None:
+    """Step outward along the same contig arm to locate a unique cis-control window.
+
+    Bounded by ``cfg.outward_control_max_dist_bp`` and ``arm_bound`` (contig end or
+    nearest neighbouring candidate bracket on the same contig). Returns
+    ``(window_seq, local_midpoint)`` or ``None`` if no unique window is found.
+    """
+    a, b = cand.bracket
+    step = max(1, int(cfg.outward_control_step_bp))
+    max_dist = int(cfg.outward_control_max_dist_bp)
+    if max_dist < step:
+        return None
+    win_bp = max(
+        2 * cfg.min_anchor_bp,
+        min(int(cfg.outward_control_window_bp), 2 * int(cfg.flank_bp)),
+    )
+    half_win = win_bp // 2
+    min_half = max(cfg.complexity_k, cfg.min_anchor_bp)
+
+    for offset in range(step, max_dist + 1, step):
+        if side == "left":
+            center = a - offset
+            if center - arm_bound < min_half:
+                break
+            w_start = max(arm_bound, center - half_win)
+            w_end = min(a, center + half_win)
+        else:
+            center = b + offset
+            if arm_bound - center < min_half:
+                break
+            w_start = max(b, center - half_win)
+            w_end = min(arm_bound, center + half_win)
+
+        local_mid = center - w_start
+        if local_mid < min_half or (w_end - center) < min_half:
+            continue
+
+        w_seq = _slice_sequence(
+            cand.dataset,
+            cand.contig,
+            w_start,
+            w_end,
+            sequences=sequences,
+            fasta_paths=fasta_paths,
+            fai_paths=fai_paths,
+            fai_cache=fai_cache,
+        )
+        if len(w_seq) != (w_end - w_start):
+            continue
+
+        left_sh_len = min(cfg.shoulder_bp, local_mid)
+        right_sh_len = min(cfg.shoulder_bp, len(w_seq) - local_mid)
+        if left_sh_len < min_half or right_sh_len < min_half:
+            continue
+        l_comp, l_valid, _ = _shoulder_kmer_profile(
+            w_seq[local_mid - left_sh_len : local_mid], cfg.complexity_k
+        )
+        r_comp, r_valid, _ = _shoulder_kmer_profile(
+            w_seq[local_mid : local_mid + right_sh_len], cfg.complexity_k
+        )
+        if (
+            l_valid >= cfg.min_shoulder_valid_fraction
+            and r_valid >= cfg.min_shoulder_valid_fraction
+            and l_comp >= cfg.outward_control_min_complexity
+            and r_comp >= cfg.outward_control_min_complexity
+        ):
+            return w_seq, local_mid
+    return None
+
+
 def build_local_assay_targets(
     assessments: Sequence[OpposingAssessment],
     target_fasta: Path,
@@ -1727,12 +1820,22 @@ def build_local_assay_targets(
     Applies Layer 1 of the repeat circuit breaker: candidates whose flanking shoulders
     lack unique sequence complexity are NOT written into ``target_fasta`` (preventing
     minimap2 satellite stalls) and are marked with ``pre_breaker_reason``.
+    For ``internal_collapse_deletion`` candidates whose proximal shoulder sits inside a
+    centromeric/satellite array (with low cross-shoulder overlap), probes outward along
+    the same contig arm for a unique cis-control window (``cand{idx}__ctrlL`` /
+    ``cand{idx}__ctrlR``).
     """
     cfg = assay_config or AssayConfig()
     flank = cfg.flank_bp
     fai_cache: dict[Path, dict[str, _FaiEntry]] = {}
     specs: list[TargetSpec] = []
     target_fasta.parent.mkdir(parents=True, exist_ok=True)
+
+    brackets_by_contig: dict[tuple[str, str], list[tuple[int, int, int]]] = defaultdict(list)
+    for idx, assessment in enumerate(assessments):
+        cand = assessment.candidate
+        ca, cb = cand.bracket
+        brackets_by_contig[(cand.dataset, cand.contig)].append((idx, ca, cb))
 
     with target_fasta.open("w", encoding="utf-8", newline="") as out:
         for idx, assessment in enumerate(assessments):
@@ -1755,6 +1858,75 @@ def build_local_assay_targets(
             junc_id = f"cand{idx}__junc"
 
             l_comp, r_comp, x_ovl, pre_reason = assess_flank_uniqueness(j_seq, local_a, local_b, cfg)
+            ctrl_left_id: str | None = None
+            ctrl_left_len = 0
+            local_ctrl_left = 0
+            ctrl_left_seq: str | None = None
+            ctrl_right_id: str | None = None
+            ctrl_right_len = 0
+            local_ctrl_right = 0
+            ctrl_right_seq: str | None = None
+
+            if (
+                pre_reason == "low_complexity_repeat_flank"
+                and cand.is_internal_collapse
+                and x_ovl < cfg.max_cross_shoulder_overlap
+            ):
+                same_ctg = brackets_by_contig[(cand.dataset, cand.contig)]
+                left_bound = max((ob for j, _oa, ob in same_ctg if j != idx and ob <= a), default=0)
+                right_bound = min(
+                    (oa for j, oa, _ob in same_ctg if j != idx and oa >= b),
+                    default=cand.contig_length,
+                )
+                need_left = l_comp < cfg.min_shoulder_complexity
+                need_right = r_comp < cfg.min_shoulder_complexity
+                rescued = True
+                if need_left:
+                    found_l = _find_outward_cis_control(
+                        cand,
+                        "left",
+                        arm_bound=left_bound,
+                        cfg=cfg,
+                        sequences=sequences,
+                        fasta_paths=fasta_paths,
+                        fai_paths=fai_paths,
+                        fai_cache=fai_cache,
+                    )
+                    if found_l is None:
+                        rescued = False
+                    else:
+                        ctrl_left_seq, local_ctrl_left = found_l
+                        ctrl_left_id = f"cand{idx}__ctrlL"
+                        ctrl_left_len = len(ctrl_left_seq)
+                if rescued and need_right:
+                    found_r = _find_outward_cis_control(
+                        cand,
+                        "right",
+                        arm_bound=right_bound,
+                        cfg=cfg,
+                        sequences=sequences,
+                        fasta_paths=fasta_paths,
+                        fai_paths=fai_paths,
+                        fai_cache=fai_cache,
+                    )
+                    if found_r is None:
+                        rescued = False
+                    else:
+                        ctrl_right_seq, local_ctrl_right = found_r
+                        ctrl_right_id = f"cand{idx}__ctrlR"
+                        ctrl_right_len = len(ctrl_right_seq)
+                if rescued:
+                    pre_reason = None
+                else:
+                    ctrl_left_id = None
+                    ctrl_left_len = 0
+                    local_ctrl_left = 0
+                    ctrl_left_seq = None
+                    ctrl_right_id = None
+                    ctrl_right_len = 0
+                    local_ctrl_right = 0
+                    ctrl_right_seq = None
+
             if pre_reason is not None:
                 specs.append(
                     TargetSpec(
@@ -1782,6 +1954,16 @@ def build_local_assay_targets(
             out.write(f">{junc_id}\n")
             for pos in range(0, len(j_seq), 80):
                 out.write(j_seq[pos : pos + 80] + "\n")
+
+            if ctrl_left_id and ctrl_left_seq:
+                out.write(f">{ctrl_left_id}\n")
+                for pos in range(0, len(ctrl_left_seq), 80):
+                    out.write(ctrl_left_seq[pos : pos + 80] + "\n")
+
+            if ctrl_right_id and ctrl_right_seq:
+                out.write(f">{ctrl_right_id}\n")
+                for pos in range(0, len(ctrl_right_seq), 80):
+                    out.write(ctrl_right_seq[pos : pos + 80] + "\n")
 
             alt_left_id: str | None = None
             alt_left_len = 0
@@ -1856,6 +2038,12 @@ def build_local_assay_targets(
                     right_shoulder_complexity=r_comp,
                     cross_shoulder_overlap=x_ovl,
                     pre_breaker_reason=None,
+                    ctrl_left_id=ctrl_left_id,
+                    ctrl_left_len=ctrl_left_len,
+                    local_ctrl_left=local_ctrl_left,
+                    ctrl_right_id=ctrl_right_id,
+                    ctrl_right_len=ctrl_right_len,
+                    local_ctrl_right=local_ctrl_right,
                 )
             )
     return specs
@@ -2049,6 +2237,16 @@ def score_junction_alignments(
         and spec.local_alt_right >= anchor
         and (spec.alt_right_len - spec.local_alt_right) >= anchor
     )
+    ctrlL_out_ok = bool(
+        spec.ctrl_left_id
+        and spec.local_ctrl_left >= anchor
+        and (spec.ctrl_left_len - spec.local_ctrl_left) >= anchor
+    )
+    ctrlR_out_ok = bool(
+        spec.ctrl_right_id
+        and spec.local_ctrl_right >= anchor
+        and (spec.ctrl_right_len - spec.local_ctrl_right) >= anchor
+    )
 
     by_read: dict[tuple[int, str], list[ReadAlignment]] = defaultdict(list)
     relevant_targets = {spec.junc_id}
@@ -2056,6 +2254,10 @@ def score_junction_alignments(
         relevant_targets.add(spec.alt_left_id)
     if spec.alt_right_id:
         relevant_targets.add(spec.alt_right_id)
+    if spec.ctrl_left_id:
+        relevant_targets.add(spec.ctrl_left_id)
+    if spec.ctrl_right_id:
+        relevant_targets.add(spec.ctrl_right_id)
 
     relevant_count = 0
     for aln in alignments:
@@ -2069,33 +2271,45 @@ def score_junction_alignments(
         breaker_reason = "excessive_hit_saturation"
 
     credible_spans = 0
-    left_controls = 0
-    right_controls = 0
+    proximal_left_controls = 0
+    proximal_right_controls = 0
+    outward_left_controls = 0
+    outward_right_controls = 0
     left_alternative = 0
     right_alternative = 0
     evidence_rows: list[tuple] = []
 
     for (lib_idx, read_id), group in sorted(by_read.items()):
         preset = library_presets[lib_idx] if lib_idx < len(library_presets) else "map-hifi"
-        min_id = cfg.ont_min_identity if preset == "map-ont" else cfg.hifi_min_identity
-        min_span_id = cfg.ont_min_span_identity if preset == "map-ont" else cfg.hifi_min_span_identity
+        is_ont = preset == "map-ont"
+        min_id = cfg.ont_min_identity if is_ont else cfg.hifi_min_identity
+        min_span_id = cfg.ont_min_span_identity if is_ont else cfg.hifi_min_span_identity
+        comp_min_id = min(min_id, min_span_id)
+        span_max_clip = cfg.max_span_clip_fraction if is_ont else cfg.hifi_max_span_clip_fraction
 
         junc_hits = [h for h in group if h.target_id == spec.junc_id]
         altL_hits = [h for h in group if spec.alt_left_id and h.target_id == spec.alt_left_id]
         altR_hits = [h for h in group if spec.alt_right_id and h.target_id == spec.alt_right_id]
+        ctrlL_hits = [h for h in group if spec.ctrl_left_id and h.target_id == spec.ctrl_left_id]
+        ctrlR_hits = [h for h in group if spec.ctrl_right_id and h.target_id == spec.ctrl_right_id]
 
-        best_junc_nm = max((h.nm for h in junc_hits if h.identity >= min_span_id), default=0)
-        best_altL_nm = max((h.nm for h in altL_hits if h.identity >= min_span_id), default=0)
-        best_altR_nm = max((h.nm for h in altR_hits if h.identity >= min_span_id), default=0)
+        best_junc_nm = max((h.nm for h in junc_hits if h.identity >= comp_min_id), default=0)
+        best_altL_nm = max((h.nm for h in altL_hits if h.identity >= comp_min_id), default=0)
+        best_altR_nm = max((h.nm for h in altR_hits if h.identity >= comp_min_id), default=0)
         best_alt_nm = max(best_altL_nm, best_altR_nm)
 
         is_span = False
         for h in junc_hits:
+            req_span_anchor = (
+                max(span_anchor, cfg.hifi_min_span_anchor_bp)
+                if (not is_ont and h.qlen >= cfg.hifi_long_read_min_bp)
+                else span_anchor
+            )
             if (
                 h.identity >= min_span_id
-                and h.ts <= spec.local_a - span_anchor
-                and h.te >= spec.local_b + span_anchor
-                and _clip_ok(h, cfg.max_span_clip_fraction, cfg.edge_slack_bp)
+                and h.ts <= spec.local_a - req_span_anchor
+                and h.te >= spec.local_b + req_span_anchor
+                and _clip_ok(h, span_max_clip, cfg.edge_slack_bp)
                 and h.nm >= best_alt_nm - cfg.min_alt_advantage_bp
             ):
                 is_span = True
@@ -2118,7 +2332,7 @@ def score_junction_alignments(
                         spec.local_b + cfg.breakpoint_clip_tol_bp
                     )
                     if lclip <= clip_budget and (near_break or rclip <= clip_budget):
-                        left_controls += 1
+                        proximal_left_controls += 1
                         break
 
         if ctrl_R is not None and qlen >= min_capable_len:
@@ -2134,8 +2348,30 @@ def score_junction_alignments(
                         spec.local_b + cfg.breakpoint_clip_tol_bp
                     )
                     if rclip <= clip_budget and (near_break or lclip <= clip_budget):
-                        right_controls += 1
+                        proximal_right_controls += 1
                         break
+
+        if ctrlL_out_ok and qlen >= min_capable_len:
+            for h in ctrlL_hits:
+                if (
+                    h.identity >= min_id
+                    and h.ts <= spec.local_ctrl_left - anchor
+                    and h.te >= spec.local_ctrl_left + anchor
+                    and _clip_ok(h, cfg.max_clip_fraction, cfg.edge_slack_bp)
+                ):
+                    outward_left_controls += 1
+                    break
+
+        if ctrlR_out_ok and qlen >= min_capable_len:
+            for h in ctrlR_hits:
+                if (
+                    h.identity >= min_id
+                    and h.ts <= spec.local_ctrl_right - anchor
+                    and h.te >= spec.local_ctrl_right + anchor
+                    and _clip_ok(h, cfg.max_clip_fraction, cfg.edge_slack_bp)
+                ):
+                    outward_right_controls += 1
+                    break
 
         if not is_span:
             shift = bracket_bp + 2 * cfg.breakpoint_clip_tol_bp
@@ -2226,13 +2462,24 @@ def score_junction_alignments(
                     )
                 )
 
+    left_controls = (
+        max(proximal_left_controls, outward_left_controls)
+        if ctrlL_out_ok
+        else proximal_left_controls
+    )
+    right_controls = (
+        max(proximal_right_controls, outward_right_controls)
+        if ctrlR_out_ok
+        else proximal_right_controls
+    )
+
     if breaker_reason is None and max(left_controls, right_controls) > cfg.max_control_depth:
         breaker_reason = "excessive_control_depth"
 
     powered = (
         breaker_reason is None
-        and ctrl_L is not None
-        and ctrl_R is not None
+        and (ctrl_L is not None or ctrlL_out_ok)
+        and (ctrl_R is not None or ctrlR_out_ok)
         and min(left_controls, right_controls) >= cfg.min_controls_powered
     )
     evidence_payload = {
@@ -2783,6 +3030,12 @@ def run_local_read_assay(
             if spec.alt_right_id:
                 valid_targets.add(spec.alt_right_id)
                 specs_by_target[spec.alt_right_id] = spec
+            if spec.ctrl_left_id:
+                valid_targets.add(spec.ctrl_left_id)
+                specs_by_target[spec.ctrl_left_id] = spec
+            if spec.ctrl_right_id:
+                valid_targets.add(spec.ctrl_right_id)
+                specs_by_target[spec.ctrl_right_id] = spec
 
         all_alignments: list[ReadAlignment] = []
         total_hits_by_cand: dict[int, int] = defaultdict(int)
@@ -2836,7 +3089,11 @@ def run_local_read_assay(
                     max_hits_per_candidate=cfg.max_candidate_hits,
                     specs_by_target=specs_by_target,
                     min_al=min_span_len,
-                    min_identity=cfg.ont_min_span_identity if is_ont else cfg.hifi_min_span_identity,
+                    min_identity=(
+                        min(cfg.ont_min_identity, cfg.ont_min_span_identity)
+                        if is_ont
+                        else min(cfg.hifi_min_identity, cfg.hifi_min_span_identity)
+                    ),
                     assay_config=cfg,
                 )
                 return streamed_digest, lib_alns, lib_counts
@@ -2952,12 +3209,21 @@ def build_breakpoint_certificate(
         }
         if only_admitted:
             max_bracket = MAX_INTERNAL_COLLAPSE_BRACKET_BP if cand.is_internal_collapse else MAX_BRACKET_BP
+            spans_ok = (metrics.credible_spans == 0) or (
+                cand.is_internal_collapse
+                and metrics.credible_spans <= 1
+                and min(metrics.left_controls, metrics.right_controls) >= 10
+            )
+            alt_ok = (min(metrics.left_alternative, metrics.right_alternative) >= 3) or (
+                cand.is_internal_collapse
+                and max(metrics.left_alternative, metrics.right_alternative) >= 6
+            )
             admit = (
                 not item["shared_junction"]
-                and metrics.credible_spans == 0
+                and spans_ok
                 and metrics.powered
                 and min(metrics.left_controls, metrics.right_controls) >= 5
-                and min(metrics.left_alternative, metrics.right_alternative) >= 3
+                and alt_ok
                 and len({w.method for w in assessment.opposing_witnesses}) >= 2
                 and cand.bracket_bp <= max_bracket
             )
@@ -3242,7 +3508,7 @@ def generate_q0_breakpoints_certificate(
         fa_hashes,
         p_hashes,
         flat_lengths,
-        set(ref_lens),
+        set(stage12["primary_references"]),
     )
 
     report = {
