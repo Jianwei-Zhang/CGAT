@@ -3,7 +3,7 @@ import gzip
 import hashlib
 import json
 import os
-from FamilyTools import content_hash, drop_file_cache, _STAT_FINGERPRINT_MIN_BYTES
+from FamilyTools import content_hash, drop_file_cache, full_stat_fingerprint, read_digest, _STAT_FINGERPRINT_MIN_BYTES
 from pathlib import Path
 
 from Bio.SeqIO.FastaIO import SimpleFastaParser
@@ -25,7 +25,7 @@ def options(args):
 def _digest(paths, *, chunks=False, raw=False):
     digest = hashlib.sha256()
     for i, path in enumerate(paths):
-        opener = gzip.open if raw and str(path).lower().endswith('.gz') else open
+        opener = gzip.open if raw and str(path).lower().endswith(('.gz', '.bgz')) else open
         with opener(path, 'rt') as stream:
             first = stream.read(1)
             stream.seek(0)
@@ -61,7 +61,7 @@ def _check_large_artifact(path, expected_stats=None):
         with path.open('rb') as stream:
             if stream.read(1) != b'>':
                 raise ValueError(f'Malformed prepared FASTA: {path}')
-    elif suffix == '.gz':
+    elif suffix in ('.gz', '.bgz'):
         with path.open('rb') as stream:
             if stream.read(2) != b'\x1f\x8b':
                 raise ValueError(f'Malformed prepared gzip artifact: {path}')
@@ -76,17 +76,60 @@ def _validate_manifest_parts(fasta, parts, output, *, seal_sha256, expected_read
         raise ValueError('Invalid or changed prepared FASTA parts')
     split = json.loads(manifest_path.read_text())
     files = sorted(directory.glob('*.fa*'))
-    fast_parts = (not strict) and fasta.stat().st_size >= _STAT_FINGERPRINT_MIN_BYTES
     expected_chunks = (int(expected_reads) + 99999) // 100000 if int(expected_reads) > 0 else 0
+    outputs = split.get('outputs')
     if (split.get('schema') != 'cgat.degap-parts.v1' or split.get('size') != 100000 or
             split.get('conversion_sha256') != seal_sha256 or
             expected_chunks <= 0 or
+            not isinstance(outputs, dict) or
             len(files) != expected_chunks or
-            set(split['outputs']) != {p.name for p in files} or
-            any(p.is_symlink() or p.suffix not in ('.fa', '.fasta') or not p.is_file() or
-                (p.stat().st_size <= 0 if fast_parts else content_hash(p) != split['outputs'][p.name])
-                for p in files)):
+            set(outputs) != {p.name for p in files}):
         raise ValueError('Invalid or changed prepared FASTA parts')
+    digest_mode = split.get('digest_mode')
+    if digest_mode not in (None, 'sha256', 'stat-v2'):
+        raise ValueError('Invalid or changed prepared FASTA parts')
+    total_size = 0
+    for p in files:
+        if p.is_symlink() or p.suffix not in ('.fa', '.fasta') or not p.is_file():
+            raise ValueError('Invalid or changed prepared FASTA parts')
+        st = p.stat()
+        if st.st_size <= 0:
+            raise ValueError('Invalid or changed prepared FASTA parts')
+        with p.open('rb') as stream:
+            if stream.read(1) != b'>':
+                raise ValueError('Invalid or changed prepared FASTA parts')
+        total_size += st.st_size
+    if 'total_bytes' in split:
+        if type(split['total_bytes']) is not int or split['total_bytes'] != fasta.stat().st_size or total_size != split['total_bytes']:
+            raise ValueError('Invalid or changed prepared FASTA parts')
+    if strict:
+        sha_map = split.get('sha256_outputs') if digest_mode == 'stat-v2' else outputs
+        if not isinstance(sha_map, dict) or set(sha_map) != {p.name for p in files}:
+            raise ValueError('Invalid or changed prepared FASTA parts')
+        for p in files:
+            if content_hash(p) != sha_map[p.name]:
+                raise ValueError('Invalid or changed prepared FASTA parts')
+            if digest_mode == 'stat-v2':
+                actual_fast = content_hash(p) if p.stat().st_size < _STAT_FINGERPRINT_MIN_BYTES else full_stat_fingerprint(p)
+                if actual_fast != outputs[p.name]:
+                    raise ValueError('Invalid or changed prepared FASTA parts')
+    else:
+        for p in files:
+            recorded = outputs[p.name]
+            size = p.stat().st_size
+            if digest_mode == 'stat-v2':
+                actual = content_hash(p) if size < _STAT_FINGERPRINT_MIN_BYTES else full_stat_fingerprint(p)
+                if actual != recorded:
+                    raise ValueError('Invalid or changed prepared FASTA parts')
+            elif digest_mode == 'sha256':
+                if content_hash(p) != recorded:
+                    raise ValueError('Invalid or changed prepared FASTA parts')
+            else:
+                if size < _STAT_FINGERPRINT_MIN_BYTES:
+                    if content_hash(p) != recorded:
+                        raise ValueError('Invalid or changed prepared FASTA parts')
+                elif recorded != read_digest(p) and recorded != content_hash(p):
+                    raise ValueError('Invalid or changed prepared FASTA parts')
     return {'parts': str(directory), 'parts_manifest_sha256': content_hash(manifest_path)}
 
 
@@ -160,14 +203,28 @@ def validate(kind, raw, fasta, parts, output, manifest=None, *, baseline=None):
             verify(receipt, platform=kind, output=fasta, baseline=baseline, strict=strict)
             parent = Path(receipt['parent_fasta']['path'])
             info = {'path':str(fasta), 'parent_fasta':str(parent), 'manifest_sha256':content_hash(manifest)}
-            if (parent.parent/'conversion.json').is_file():
-                original = _from_manifest(raw, parent, None, output, parent.parent/'conversion.json')
+            original = None
+            parent_conv_path = parent.parent / 'conversion.json'
+            if parent_conv_path.is_file():
+                original = _from_manifest(raw, parent, None, output, parent_conv_path)
                 info['id_prefix'] = original['id_prefix']
             elif raw and _digest([parent]) != _digest(raw if isinstance(raw,(tuple,list)) else [raw], raw=True):
                 raise ValueError('Subtraction parent does not match raw input')
             if parts:
                 parts_dir = Path(parts).resolve(strict=True)
-                if (parts_dir / 'parts.json').is_file():
+                is_shadow_parent = (receipt.get('mode') == 'shadow' and fasta == parent.resolve(strict=True))
+                if is_shadow_parent:
+                    if original is not None and (parts_dir / 'parts.json').is_file():
+                        parent_reads = int(json.loads(parent_conv_path.read_text())['reads'])
+                        info.update(_validate_manifest_parts(
+                            fasta, parts_dir, output,
+                            seal_sha256=original['manifest_sha256'],
+                            expected_reads=parent_reads,
+                            strict=strict,
+                        ))
+                    else:
+                        info['parts'] = validate(kind, None, fasta, parts, output)['parts']
+                elif (parts_dir / 'parts.json').is_file():
                     expected_reads = int((receipt.get('counts') or {}).get('output_reads') or 0)
                     info.update(_validate_manifest_parts(
                         fasta, parts_dir, output,

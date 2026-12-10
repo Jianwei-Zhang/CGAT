@@ -73,9 +73,9 @@ def preprocess_reads_files(hifi_reads, ont_reads, out, data_type, external=None)
         formats = set()
         for path in files:
             lower = path.lower()
-            if lower.endswith(('.fastq', '.fastq.gz', '.fq', '.fq.gz')):
+            if lower.endswith(('.fastq', '.fastq.gz', '.fastq.bgz', '.fq', '.fq.gz', '.fq.bgz')):
                 formats.add('fastq')
-            elif lower.endswith(('.fasta', '.fasta.gz', '.fa', '.fa.gz', '.fna', '.fna.gz')):
+            elif lower.endswith(('.fasta', '.fasta.gz', '.fasta.bgz', '.fa', '.fa.gz', '.fa.bgz', '.fna', '.fna.gz', '.fna.bgz')):
                 formats.add('fasta')
             else:
                 raise ValueError(f"Unsupported file format: {path}")

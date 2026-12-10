@@ -226,6 +226,26 @@ def stat_fingerprint(path):
     return hashlib.sha256(f"stat-v1:{st.st_size}:{st.st_mtime_ns}".encode()).hexdigest()
 
 
+def file_stat_identity(path):
+    """Return full POSIX stat identity (size, mtime_ns, ctime_ns, dev, ino) to detect same-size/mtime replacements."""
+    st = os.stat(path)
+    return {
+        "size": st.st_size,
+        "mtime_ns": st.st_mtime_ns,
+        "ctime_ns": st.st_ctime_ns,
+        "dev": st.st_dev,
+        "ino": st.st_ino,
+    }
+
+
+def full_stat_fingerprint(path):
+    """Fast (< 0.1 ms) 64-hex stat fingerprint binding (size, mtime_ns, ctime_ns, dev, ino)."""
+    st = os.stat(path)
+    return hashlib.sha256(
+        f"stat-v2:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}:{st.st_dev}:{st.st_ino}".encode()
+    ).hexdigest()
+
+
 def fast_file_fingerprint(path):
     """Internal cache key: exact SHA-256 for <1 MiB files, fast (size, mtime_ns) for >=1 MiB."""
     resolved = Path(path).resolve()

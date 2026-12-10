@@ -892,6 +892,12 @@ def execute(
         recipe_meta["shared_alignment_producers"] = shared_alignment_producers
     if degap_params is not None:
         recipe_meta["degap_presets"] = degap_params
+    if tool == "degap":
+        degap_defn = lock["tools"]["degap"]
+        recipe_meta["degap_engine"] = {
+            "revision": degap_defn["revision"],
+            "source_sha256": degap_defn["source"]["sha256"],
+        }
     if read_subtraction:
         recipe_meta["read_subtraction"] = {
             kind: {

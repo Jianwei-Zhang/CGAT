@@ -262,6 +262,8 @@ class Batch(Case):
         new_1mb = presets.defaults_telomere(include_env=False)
         self.assertEqual(new_1mb["max_extension_bp"], 1000000)
 
+        from telomere_batch import _current_degap_engine_identity
+
         def write_prov(saved_presets):
             durable_json(
                 details_dir / "provenance.json",
@@ -274,6 +276,7 @@ class Batch(Case):
                         "mapper_policy": {"preset": "test"},
                         "target_ends": ["chr1.L"],
                         "degap_presets": saved_presets,
+                        "degap_engine": _current_degap_engine_identity(),
                     },
                 },
             )

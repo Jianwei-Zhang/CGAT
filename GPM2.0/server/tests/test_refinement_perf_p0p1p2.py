@@ -330,11 +330,33 @@ class CGATPerfP2AndReuseTests(unittest.TestCase):
             groups = {"hifi": [str(read_file)], "ont": []}
             lock = load_lock()
 
+            from refinement_tools import tool_runtime_sha256
+
+            def _make_runtime_receipt(degap_rev, degap_manifest):
+                return {
+                    "schema": "cgat.refinement-runtime",
+                    "schema_version": 1,
+                    "platform": "linux-64",
+                    "tools": {
+                        "degap": {"revision": degap_rev, "manifest_sha256": degap_manifest},
+                        "quartet": {"revision": lock["tools"]["quartet"]["revision"], "files_sha256": {"q.py": "a" * 64}},
+                        "tgsgapcloser": {"revision": lock["tools"]["tgsgapcloser"]["revision"], "files_sha256": {"t.py": "b" * 64}},
+                        "lrgapcloser": {"revision": lock["tools"]["lrgapcloser"]["revision"], "files_sha256": {"l.py": "c" * 64}},
+                    },
+                    "dependencies": {dep: {"version": "1.0", "sha256": "d" * 64} for dep in lock["dependencies"]},
+                }
+
+            runtime_2c32 = _make_runtime_receipt("bb21b307359184796c89c459870ccf2aa92f9e2e", "6" * 64)
+            runtime_now = _make_runtime_receipt(
+                lock["tools"]["degap"]["revision"], lock["tools"]["degap"]["manifest_sha256"]
+            )
+
             for tool, code in (("quartet", "03_quartet"), ("tgsgapcloser", "02_tgsgapcloser"), ("lrgapcloser", "04_lrgapcloser")):
                 run_id = hashlib.sha256(tool.encode()).hexdigest()[:32]
                 defn = lock["tools"][tool]
-                runtime = {"tool": tool, "lock_sha256": fingerprint(lock)}
-                rt_sha = fingerprint(runtime)
+                # Exact 2c32af65 per-tool runtime digest (computed from pre-bump degap runtime!)
+                rt_sha_2c32 = tool_runtime_sha256(runtime_2c32, tool)
+                self.assertEqual(rt_sha_2c32, tool_runtime_sha256(runtime_now, tool))
 
                 # Build adapter_sources using pre-edit SHAs for edited files and current SHAs for untouched ones.
                 adapter_sources = {
@@ -346,7 +368,7 @@ class CGATPerfP2AndReuseTests(unittest.TestCase):
                     "tool": tool,
                     "version": defn["version"],
                     "revision": defn["revision"],
-                    "runtime_sha256": rt_sha,
+                    "runtime_sha256": rt_sha_2c32,
                     "parameters": defn.get("parameters", {}),
                     "packaging_patches": defn.get("patches", []),
                     **({"driver_patch": defn["driver_patch"]} if tool == "lrgapcloser" else {}),
@@ -407,9 +429,9 @@ class CGATPerfP2AndReuseTests(unittest.TestCase):
                     "provenance_sha256": sha256_file(prov_path),
                 }))
 
-                with patch.object(ref_cache, "equivalent_tool_runtime_sha256s", return_value=frozenset({rt_sha})):
-                    hit = ref_cache.validate_candidate(root, tool, groups, pub_dir, runtime, lock)
-                self.assertIsNotNone(hit, f"{tool} failed 0s native reuse after P0/P1/P2 edit!")
+                # Unmocked production validate_candidate() must hit 0s cache reuse!
+                hit = ref_cache.validate_candidate(root, tool, groups, pub_dir, runtime_now, lock)
+                self.assertIsNotNone(hit, f"{tool} failed unmocked 0s native reuse after P0/P1/P2 edit!")
                 self.assertTrue(hit["cache_hit"])
 
         # 3. Published teloclip + telocomp batch still hits 0s cache reuse after gapfill.default.toml change.
@@ -466,6 +488,493 @@ class CGATPerfP2AndReuseTests(unittest.TestCase):
             }
             request = {"selected": ["teloclip", "telocomp"], "groups": {"hifi": [alias], "ont": []}}
             self.assertTrue(telomere_batch._can_reuse_published_batch(layout, request, lineage, seal, counts, state))
+
+
+class CGATRound2ReviewFixTests(unittest.TestCase):
+    """Regression tests closing all CGAT-side P1/P2 findings from independent review."""
+
+    def test_p1_1_large_parts_truncation_and_manifest_tamper_fail_closed_in_cgat_and_degap(self):
+        degap_bin = str(TOOLS_DIR / "degap_core" / "bin")
+        if degap_bin not in sys.path:
+            sys.path.insert(0, degap_bin)
+        import ExternalReads as degap_ext
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            conv_dir = root / "converted" / ("a" * 64)
+            conv_dir.mkdir(parents=True)
+            big_fa = conv_dir / "reads_aaaaaaaaaaaaaaaa.fa"
+            # >= 1 MiB single-record normalized FASTA
+            big_fa.write_text(">cgat_aaaaaaaaaaaaaaaa_1_1\n" + ("ACGT" * 280_000) + "\n")
+            seal = "b" * 64
+
+            def fake_seqkit(cmd, check=True, **_kw):
+                out_dir = Path(cmd[cmd.index("-O") + 1])
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / "reads.part_001.fa").write_bytes(big_fa.read_bytes())
+
+            with patch.object(ref_reads.subprocess, "run", side_effect=fake_seqkit):
+                parts_dir = ref_reads.prepare_degap_parts_for_pool(
+                    big_fa, 1, seal, expected_fasta_sha=sha256_file(big_fa)
+                )
+            self.assertEqual(parts_dir, conv_dir / "degap-parts-v1")
+            manifest = parts_dir / "parts.json"
+            chunk = parts_dir / "chunk-00000001.fa"
+            orig_manifest_bytes = manifest.read_bytes()
+            orig_chunk_bytes = chunk.read_bytes()
+            rec = json.loads(orig_manifest_bytes)
+            self.assertEqual(rec["digest_mode"], "stat-v2")
+
+            # Warm cache hit succeeds in BOTH CGAT and DEGAP ExternalReads
+            with patch.object(ref_reads.subprocess, "run", side_effect=AssertionError("must reuse")):
+                self.assertEqual(ref_reads.prepare_degap_parts_for_pool(big_fa, 1, seal), parts_dir)
+            out_dir = root / "job_out"
+            out_dir.mkdir()
+            degap_ext._validate_manifest_parts(big_fa, parts_dir, out_dir, seal_sha256=seal, expected_reads=1, strict=False)
+
+            # (a) Altering ONLY a digest value in parts.json fails closed in BOTH CGAT and DEGAP!
+            manifest.chmod(0o644)
+            bad_rec = dict(rec, outputs={chunk.name: "0" * 64})
+            manifest.write_text(json.dumps(bad_rec))
+            with self.assertRaises(ToolError):
+                ref_reads.prepare_degap_parts_for_pool(big_fa, 1, seal)
+            with self.assertRaisesRegex(ValueError, "Invalid or changed prepared FASTA parts"):
+                degap_ext._validate_manifest_parts(big_fa, parts_dir, out_dir, seal_sha256=seal, expected_reads=1, strict=False)
+            manifest.write_bytes(orig_manifest_bytes)
+
+            # (b) Truncating the cached shard to a non-empty FASTA prefix fails closed in BOTH CGAT and DEGAP!
+            chunk.chmod(0o644)
+            chunk.write_bytes(b">cgat_aaaaaaaaaaaaaaaa_1_1\nACGT\n")
+            with self.assertRaises(ToolError):
+                ref_reads.prepare_degap_parts_for_pool(big_fa, 1, seal)
+            with self.assertRaisesRegex(ValueError, "Invalid or changed prepared FASTA parts"):
+                degap_ext._validate_manifest_parts(big_fa, parts_dir, out_dir, seal_sha256=seal, expected_reads=1, strict=False)
+
+            # (c) Corrupted initial split (wrong bytes) fails closed on initial build!
+            bad_conv = root / "converted" / ("c" * 64)
+            bad_conv.mkdir(parents=True)
+            bad_fa = bad_conv / "reads_cccccccccccccccc.fa"
+            bad_fa.write_bytes(orig_chunk_bytes)
+
+            def broken_seqkit(cmd, check=True, **_kw):
+                out_dir2 = Path(cmd[cmd.index("-O") + 1])
+                out_dir2.mkdir(parents=True, exist_ok=True)
+                (out_dir2 / "reads.part_001.fa").write_bytes(b">cgat_cccccccccccccccc_1_1\nACGT\n")
+
+            with patch.object(ref_reads.subprocess, "run", side_effect=broken_seqkit):
+                with self.assertRaises(ToolError):
+                    ref_reads.prepare_degap_parts_for_pool(bad_fa, 1, seal, expected_fasta_sha=sha256_file(bad_fa))
+
+    def test_p1_2_end_to_end_cgat_args_to_degap_external_reads_for_shadow_and_auto_gapfiller_and_telseeker(self):
+        degap_bin = str(TOOLS_DIR / "degap_core" / "bin")
+        if degap_bin not in sys.path:
+            sys.path.insert(0, degap_bin)
+        import ExternalReads as degap_ext
+        import ReadSubtraction as degap_rs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw_ont = root / "ont.fq"
+            raw_ont.write_text("@r1\nACGTACGTACGTACGTACGT\n+\nIIIIIIIIIIIIIIIIIIII\n")
+            conv_root = root / "data" / "reads" / "converted"
+            conv = ref_reads.prepare_fasta([str(raw_ont)], conv_root)
+            parent_fa = Path(conv["fasta"])
+
+            def fake_seqkit(cmd, check=True, **_kw):
+                src = Path(cmd[2]).resolve()
+                out_dir = Path(cmd[cmd.index("-O") + 1])
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / "reads.part_001.fa").write_bytes(src.read_bytes())
+
+            with patch.object(ref_reads.subprocess, "run", side_effect=fake_seqkit):
+                parent_parts = ref_reads.prepare_degap_parts(conv)
+            conv["parts"] = str(parent_parts)
+
+            baseline = root / "baseline.fa"
+            baseline.write_text(">chr1\n" + ("A" * 100) + "\n")
+
+            # Build BOTH shadow and auto read-subtraction receipts
+            shadow_dir = parent_fa.parent / "subtracted" / "shadow_case"
+            shadow_dir.mkdir(parents=True)
+            shadow_receipt = shadow_dir / "read-subtraction.json"
+            shadow_receipt.write_text(json.dumps({
+                "schema": degap_rs.SCHEMA,
+                "mode": "shadow",
+                "platform": "ont",
+                "parent_fasta": {"path": str(parent_fa.resolve()), "size": parent_fa.stat().st_size, "sha256": sha256_file(parent_fa)},
+                "output_fasta": {"path": str(parent_fa.resolve()), "size": parent_fa.stat().st_size, "sha256": sha256_file(parent_fa)},
+                "counts": {"total": 1, "retained": 1, "subtracted": 0, "output_reads": 1, "output_bp": 20},
+            }))
+            shadow_info = {
+                "mode": "shadow",
+                "output_fasta": str(parent_fa),
+                "receipt_path": str(shadow_receipt),
+                "receipt_sha256": sha256_file(shadow_receipt),
+                "baseline_fasta": str(baseline),
+                "baseline_sha256": sha256_file(baseline),
+            }
+
+            auto_dir = parent_fa.parent / "subtracted" / "auto_case"
+            auto_dir.mkdir(parents=True)
+            auto_fa = auto_dir / "filtered_ont.fa"
+            auto_fa.write_bytes(parent_fa.read_bytes())
+            auto_receipt = auto_dir / "read-subtraction.json"
+            auto_receipt.write_text(json.dumps({
+                "schema": degap_rs.SCHEMA,
+                "mode": "auto",
+                "platform": "ont",
+                "parent_fasta": {"path": str(parent_fa.resolve()), "size": parent_fa.stat().st_size, "sha256": sha256_file(parent_fa)},
+                "output_fasta": {"path": str(auto_fa.resolve()), "size": auto_fa.stat().st_size, "sha256": sha256_file(auto_fa)},
+                "counts": {"total": 1, "retained": 1, "subtracted": 0, "output_reads": 1, "output_bp": 20},
+            }))
+            auto_info = {
+                "mode": "auto",
+                "output_fasta": str(auto_fa),
+                "receipt_path": str(auto_receipt),
+                "receipt_sha256": sha256_file(auto_receipt),
+                "baseline_fasta": str(baseline),
+                "baseline_sha256": sha256_file(baseline),
+            }
+            with patch.object(ref_reads.subprocess, "run", side_effect=fake_seqkit):
+                auto_parts = ref_reads.prepare_degap_parts_for_subtraction(auto_info)
+            auto_info["parts"] = str(auto_parts)
+
+            def _extract_flag(cmd_list, flag):
+                idx = cmd_list.index(flag)
+                return cmd_list[idx + 1]
+
+            def _check_validated(cmd_list, expected_parts_dir):
+                fa_arg = _extract_flag(cmd_list, "--prepared-ont-fasta")
+                parts_arg = _extract_flag(cmd_list, "--prepared-ont-parts")
+                man_arg = _extract_flag(cmd_list, "--prepared-ont-manifest")
+                self.assertEqual(Path(parts_arg).resolve(), Path(expected_parts_dir).resolve())
+                with patch.object(degap_rs, "verify", return_value=None):
+                    info = degap_ext.validate(
+                        "ont", [str(raw_ont)], fa_arg, parts_arg, root / "degap_out", man_arg, baseline=baseline
+                    )
+                self.assertEqual(Path(info["parts"]).resolve(), Path(expected_parts_dir).resolve())
+
+            lock = load_lock()
+            native_dir = root / "native"
+            native_dir.mkdir()
+            for mode_name, sub_info, expected_parts in (
+                ("shadow", shadow_info, parent_parts),
+                ("auto", auto_info, auto_parts),
+            ):
+                # GapFiller invocation -> ExternalReads.validate()
+                gf_inv = make_invocation(
+                    "degap",
+                    baseline,
+                    {"hifi": [], "ont": [str(raw_ont)]},
+                    native_dir,
+                    4,
+                    runtime={"lock_sha256": fingerprint(lock)},
+                    lock=lock,
+                    shared_degap={"ont": conv},
+                    read_subtraction={"ont": sub_info},
+                    degap_parameters={**presets.defaults(include_env=False), "kmer_mode": "on"},
+                )
+                _check_validated(gf_inv.command, expected_parts)
+
+                # TelSeeker invocation -> ExternalReads.validate()
+                ts_out = root / f"ts_{mode_name}"
+                ts_out.mkdir()
+                ts_cmd, _, _ = post_lgz_telseeker.invocation(
+                    root, ts_out, baseline, "TTTAGGG",
+                    {"prepared": {"ont": [str(raw_ont)]}, "conversions": {"ont": conv}},
+                    1, 4, 1, 3,
+                    degap_parameters={**presets.defaults_telomere(include_env=False), "kmer_mode": "on"},
+                    read_subtraction={"ont": sub_info},
+                )
+                _check_validated(ts_cmd, expected_parts)
+
+    def test_p1_6_custom_user_toml_40gb_does_not_reuse_2c32af65_telseeker_while_teloclip_telocomp_reuse(self):
+        from telomere_config import HOME, save
+        from telomere_fixture import BODY, RULES
+        from telomere_baseline import scan
+        from telomere_path import Genome
+        from workspace_layout import initialize_workspace
+        from workspace_migration import durable_json
+        from refinement_commit import inventory
+        from run_all_runner import WorkspaceLock
+        from telomere_report import overlay
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "ws_p16"
+            layout = initialize_workspace(root, job_outputs=True, project_delivery=True)
+            ws_lock = WorkspaceLock(layout.root, "p16")
+            ws_lock.acquire()
+            try:
+                # Install a custom user-edited gapfill.toml keeping explicit kmer_auto_max_gb = 40.0
+                installed = Path(tmp) / "installed_server"
+                (installed / "tools").mkdir(parents=True)
+                (installed / "run.sh").write_text("#!/bin/sh\n")
+                custom_toml = b"[degap]\nkmer_auto_max_gb = 40.0\n\n[degap.telomere]\nkmer_auto_max_gb = 40.0\n"
+                (installed / "tools" / "gapfill.toml").write_bytes(custom_toml)
+                binding = layout.path(".prepare_lib/server-tools.path")
+                binding.parent.mkdir(parents=True, exist_ok=True)
+                binding.write_text(str(installed) + "\n", encoding="utf-8")
+                presets.sync_workspace(layout.root)
+                eff = presets.effective_telomere(layout.root)
+                self.assertEqual(eff["kmer_auto_max_gb"], 40.0)
+
+                from job_final_catalog import _encode, _owned_entry
+
+                parent_dir = layout.path("05_final/00_lgz")
+                parent_dir.mkdir(parents=True, exist_ok=True)
+                parent_fa = parent_dir / "assembly.fa"
+                parent_fa.write_bytes(b">chr1\n" + BODY + b"\n")
+                for name in ("provenance.json", "final_path.json", "sources.tsv"):
+                    (parent_dir / name).write_text("{}", encoding="utf-8")
+                parent_sha = sha256_file(parent_fa)
+                cat_name = layout.result_prefix + ".lgz.fa"
+                _owned_entry(layout, cat_name, parent_sha, source=parent_fa)
+                cat_bytes = _encode([["lgz", "g", "published", "baseline", "0", cat_name, parent_sha, "tx"]])
+                _owned_entry(layout, "results.tsv", hashlib.sha256(cat_bytes).hexdigest(), contents=cat_bytes)
+                overview = layout.path("06_report/report.html")
+                overview.parent.mkdir(parents=True, exist_ok=True)
+                overview.write_text("<main>fixture\n</main>", encoding="utf-8")
+                durable_json(
+                    layout.path(".runtime/refinement/completions/g.json"),
+                    {"overview_files": {"06_report/report.html": sha256_file(overview)}},
+                )
+                reads = Path(tmp) / "hifi.fq"
+                reads.write_text("@r1\nACGTACGT\n+\nIIIIIIII\n")
+                req1 = save(layout.root, {"--telomere-tools": [["all"]]}, "run1", {"hifi": [str(reads)], "ont": []})
+                req2 = save(layout.root, {"--telomere-tools": [["all"]]}, "run2", {"hifi": [str(reads)], "ont": []})
+                lineage = {
+                    "parent_id": "lgz",
+                    "parent_tx": "1" * 64,
+                    "parent_metrics": {},
+                    "considered": {"degap": "no_remaining_gaps"},
+                    "assembly_sha256": parent_sha,
+                    "path_sha256": sha256_file(parent_dir / "final_path.json"),
+                    "provenance_sha256": sha256_file(parent_dir / "provenance.json"),
+                    "lgz_sha256": parent_sha,
+                }
+                base_seal = {str(parent_fa): parent_sha}
+
+                def fake_census(_layout, _q3, parent_obj):
+                    before = scan(parent_obj, RULES)
+                    targets = sorted(k for k, v in before.items() if not v["present"])
+                    return RULES, {
+                        "skip": None,
+                        "motif": RULES[0]["motif"],
+                        "q3": before,
+                        "before": before,
+                        "discordant": [],
+                        "targets": targets,
+                        "q3_status": {k: "unresolved" for k in before},
+                        "counts": {RULES[0]["motif"]: 1},
+                    }
+
+                # Run 1: publish genuine batch with all 3 tools under OLD 2c32af65 DEGAP engine identity
+                # and custom user gapfill.toml (explicit kmer_auto_max_gb = 40.0)!
+                old_2c32_engine = {"revision": "bb21b307359184796c89c459870ccf2aa92f9e2e", "source_sha256": "6" * 64}
+                run1_executed = []
+
+                def run1_execute(tool, _layout, job, parent_obj, counts_arg, _groups, _threads, **_kw):
+                    run1_executed.append(tool)
+                    (job / "native-started").touch()
+                    recipe = {
+                        "runtime_sha256": hashlib.sha256(f"old-2c32-rt-{tool}".encode()).hexdigest(),
+                        "mapper_policy": {"preset": "test"},
+                        "target_ends": list(counts_arg["targets"]),
+                    }
+                    if tool == "degap":
+                        recipe["degap_presets"] = presets.effective_telomere(_layout.root)
+                    else:
+                        (job / "mapping.json").write_text(json.dumps({"motif": RULES[0]["motif"], "targets": list(counts_arg["targets"])}))
+                    return (parent_obj.path, "completed", {}, recipe)
+
+                with (
+                    patch("telomere_batch._current_degap_engine_identity", return_value=old_2c32_engine),
+                    patch("telomere_batch.resolve", return_value=(parent_dir, lineage, dict(base_seal))),
+                    patch("telomere_batch.census", side_effect=fake_census),
+                    patch("telomere_batch.project_policy", return_value={"preset": "test"}),
+                    patch("telomere_batch.execute", side_effect=run1_execute),
+                    patch("telomere_batch.prewarm_alignment_cache", return_value={"warmed": False}),
+                ):
+                    self.assertEqual(telomere_batch.run(layout, ws_lock, req1, 1), 0)
+                self.assertEqual(set(run1_executed), {"degap", "teloclip", "telocomp"})
+
+                cur_path = layout.path(f"{HOME}/current.json")
+                cur = json.loads(cur_path.read_bytes())
+                proof_path = layout.path(f"{HOME}/batch-publication/{cur['batch']}.json")
+                proof = json.loads(proof_path.read_bytes())
+
+                # Also verify a legacy 2c32af65 recipe with NO degap_engine field at all fails closed!
+                self.assertFalse(telomere_batch._degap_engine_matches({
+                    "runtime_sha256": hashlib.sha256(b"old-2c32-rt-degap").hexdigest(),
+                    "degap_presets": eff,
+                }))
+                self.assertFalse(telomere_batch._degap_engine_matches({"degap_presets": eff}))
+
+                with Genome(parent_fa, Path(tmp)) as g:
+                    _, counts = fake_census(layout, None, g)
+
+                # 1. Published-batch fast path MUST reject reusing old 2c32af65 degap even with unchanged 40 GiB TOML!
+                with patch("telomere_batch.project_policy", return_value={"preset": "test"}):
+                    self.assertFalse(telomere_batch._can_reuse_published_batch(layout, req2, lineage, proof["seal"], counts, proof))
+                    # Yet a published teloclip + telocomp batch still hits the published-batch fast path!
+                    req_nondegap = save(layout.root, {"--telomere-tools": [["teloclip,telocomp"]]}, "run_nd", {"hifi": [str(reads)], "ont": []})
+                    proof_nondegap = {
+                        **proof,
+                        "tools": {k: v for k, v in proof["tools"].items() if k != "degap"},
+                        "immutable_variants": {k: v for k, v in proof["immutable_variants"].items() if k != "tel-lgz-degap"},
+                    }
+                    self.assertTrue(telomere_batch._can_reuse_published_batch(layout, req_nondegap, lineage, proof["seal"], counts, proof_nondegap))
+
+                # 2. Running telomere_batch.run() for all tools MUST re-run ONLY degap natively (0 launches for teloclip/telocomp)!
+                executed_tools = []
+
+                def run2_execute(tool, _layout, job, parent_obj, counts_arg, _groups, _threads, **_kw):
+                    executed_tools.append(tool)
+                    (job / "native-started").touch()
+                    return (
+                        parent_obj.path,
+                        "completed",
+                        {},
+                        {
+                            "mapper_policy": {"preset": "test"},
+                            "target_ends": list(counts_arg["targets"]),
+                            "degap_presets": presets.effective_telomere(_layout.root),
+                        },
+                    )
+
+                with (
+                    patch("telomere_batch.resolve", return_value=(parent_dir, lineage, dict(base_seal))),
+                    patch("telomere_batch.census", side_effect=fake_census),
+                    patch("telomere_batch.project_policy", return_value={"preset": "test"}),
+                    patch("telomere_batch.execute", side_effect=run2_execute),
+                    patch("telomere_batch.prewarm_alignment_cache", side_effect=AssertionError("must not prewarm when teloclip/telocomp reused")),
+                ):
+                    self.assertEqual(telomere_batch.run(layout, ws_lock, req2, 1), 0)
+                self.assertEqual(executed_tools, ["degap"])
+            finally:
+                ws_lock.release()
+
+    def test_p2_1_prepare_ont_quality_cache_dir_refuses_ancestor_and_leaf_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_reads = root / "real_reads"
+            (real_reads / "converted" / "k1").mkdir(parents=True)
+            fa = real_reads / "converted" / "k1" / "reads_k1.fa"
+            fa.write_text(">r1\nACGT\n")
+
+            # Linked reads parent
+            link_reads = root / "link_reads"
+            link_reads.symlink_to(real_reads)
+            with self.assertRaises(ToolError):
+                ref_reads.prepare_ont_quality_cache_dir({"fasta": str(link_reads / "converted" / "k1" / "reads_k1.fa")})
+
+            # Linked converted root
+            alt_reads = root / "alt_reads"
+            alt_reads.mkdir()
+            (alt_reads / "converted").symlink_to(real_reads / "converted")
+            with self.assertRaises(ToolError):
+                ref_reads.prepare_ont_quality_cache_dir({"fasta": str(alt_reads / "converted" / "k1" / "reads_k1.fa")})
+
+            # Linked FASTA file
+            link_fa = real_reads / "converted" / "k1" / "link.fa"
+            link_fa.symlink_to(fa)
+            with self.assertRaises(ToolError):
+                ref_reads.prepare_ont_quality_cache_dir({"fasta": str(link_fa)})
+
+    def test_p2_5_strict_verify_reuses_actual_2c32af65_conversion_receipt_without_id_churn(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "raw.fq"
+            raw.write_text("@r1\nACGTACGT\n+\nIIIIIIII\n")
+            conv_root = root / "converted"
+            conv_root.mkdir()
+
+            # Construct an ACTUAL 2c32af65-format conversion directory using 2c32af65 refinement_reads.py SHA!
+            old_converter_sha = "9185dc6496a06a4b0287e2f5c1083b92d74b372749dbd447f0ea49d57c1d02f1"
+            binding_2c32 = {
+                "recipe": ref_reads.RECIPE,
+                "converter_sha256": old_converter_sha,
+                "inputs": [{"path": str(raw.resolve()), "sha256": sha256_file(raw)}],
+                "id_recipe": "cgat_<binding16>_<input_index>_<record_index>",
+            }
+            key_2c32 = fingerprint(binding_2c32)
+            dest_2c32 = conv_root / key_2c32
+            dest_2c32.mkdir()
+            fa_name = f"reads_{key_2c32[:16]}.fa"
+            fai_name = fa_name + ".fai"
+            rid = f"cgat_{key_2c32[:16]}_1_1"
+            (dest_2c32 / fa_name).write_text(f">{rid}\nACGTACGT\n")
+            (dest_2c32 / fai_name).write_text(f"{rid}\t8\t{len(rid) + 2}\t8\t9\n")
+            with gzip.GzipFile(dest_2c32 / "read_ids.tsv.gz", "wb", mtime=0) as gz:
+                gz.write(f"converted_id\tinput_index\trecord_index\toriginal_id\n{rid}\t1\t1\tr1\n".encode("utf-8"))
+            receipt_2c32 = {
+                "schema": "cgat.refinement-reads",
+                "schema_version": 1,
+                "binding": binding_2c32,
+                "reads": 1,
+                "bases": 8,
+                "outputs": {
+                    n: sha256_file(dest_2c32 / n) for n in (fa_name, fai_name, "read_ids.tsv.gz")
+                },
+            }
+            (dest_2c32 / "conversion.json").write_text(json.dumps(receipt_2c32, sort_keys=True, indent=2) + "\n")
+
+            with patch.dict(os.environ, {"CGAT_STRICT_VERIFY": "1"}):
+                res = ref_reads.prepare_fasta([str(raw)], conv_root)
+            self.assertTrue(res["cache_hit"])
+            self.assertEqual(Path(res["fasta"]), dest_2c32 / fa_name)
+            self.assertEqual(res["binding"]["converter_sha256"], old_converter_sha)
+
+            # Tampered 2c32af65 artifact under CGAT_STRICT_VERIFY=1 still fails closed!
+            (dest_2c32 / fa_name).write_text(f">{rid}\nTTTTTTTT\n")
+            with patch.dict(os.environ, {"CGAT_STRICT_VERIFY": "1"}):
+                with self.assertRaises(ToolError):
+                    ref_reads.prepare_fasta([str(raw)], conv_root)
+
+    def test_p2_6_missing_residual_pool_or_missing_output_reads_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing_fa = root / "missing.fa"
+            empty_sha = hashlib.sha256(b"").hexdigest()
+
+            # Missing file with reads_count == 0 MUST fail closed (never return None!)
+            with self.assertRaises(ToolError):
+                ref_reads.prepare_degap_parts_for_pool(missing_fa, 0, "a" * 64)
+
+            # Valid existing 0-byte file with reads_count == 0 returns None
+            zero_fa = root / "zero.fa"
+            zero_fa.write_bytes(b"")
+            self.assertIsNone(ref_reads.prepare_degap_parts_for_pool(zero_fa, 0, "a" * 64, expected_fasta_sha=empty_sha))
+
+            # Missing counts.output_reads in subtraction receipt MUST fail closed!
+            receipt_missing_cnt = root / "r_missing_cnt.json"
+            receipt_missing_cnt.write_text(json.dumps({
+                "schema": "degap.read-subtraction.v1",
+                "mode": "auto",
+                "output_fasta": {"path": str(zero_fa.resolve()), "sha256": empty_sha},
+                "counts": {"total": 5},
+            }))
+            with self.assertRaises(ToolError):
+                ref_reads.prepare_degap_parts_for_subtraction({
+                    "receipt_path": str(receipt_missing_cnt),
+                    "receipt_sha256": sha256_file(receipt_missing_cnt),
+                    "output_fasta": str(zero_fa),
+                })
+
+            # Receipt with output_reads == 0 pointing to missing file MUST fail closed!
+            receipt_missing_fa = root / "r_missing_fa.json"
+            receipt_missing_fa.write_text(json.dumps({
+                "schema": "degap.read-subtraction.v1",
+                "mode": "auto",
+                "output_fasta": {"path": str(missing_fa.resolve()), "sha256": empty_sha},
+                "counts": {"output_reads": 0},
+            }))
+            with self.assertRaises(ToolError):
+                ref_reads.prepare_degap_parts_for_subtraction({
+                    "receipt_path": str(receipt_missing_fa),
+                    "receipt_sha256": sha256_file(receipt_missing_fa),
+                    "output_fasta": str(missing_fa),
+                })
 
 
 if __name__ == "__main__":
