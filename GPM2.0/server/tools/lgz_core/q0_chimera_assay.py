@@ -67,6 +67,7 @@ from .q0_backbone_prepare import (
 )
 from .q0_breakpoints import (
     INTERNAL_COLLAPSE_KIND,
+    INTRA_REARRANGEMENT_KIND,
     MAX_BRACKET_BP,
     MAX_INTERNAL_COLLAPSE_BRACKET_BP,
     MIN_INTRA_WITNESS_SEPARATION_BP,
@@ -225,12 +226,20 @@ class CandidateJunction:
         return self.kind == INTERNAL_COLLAPSE_KIND
 
     @property
+    def is_intra_rearrangement(self) -> bool:
+        return self.kind == INTRA_REARRANGEMENT_KIND
+
+    @property
+    def is_wide_intra(self) -> bool:
+        return self.is_internal_collapse or self.is_intra_rearrangement
+
+    @property
     def ref_jump_bp(self) -> int | None:
         return abs(self.right_ref_edge - self.left_ref_edge) if self.is_intra_chromosomal else None
 
     @property
     def skipped_ref_interval(self) -> tuple[int, int] | None:
-        if not self.is_internal_collapse:
+        if not self.is_wide_intra:
             return None
         lo, hi = sorted((self.left_ref_edge, self.right_ref_edge))
         return (lo, hi) if hi > lo else None
@@ -405,6 +414,44 @@ def discover_hifi_reads(
             continue
         p = Path(item)
         resolved.append(p.resolve() if p.is_absolute() else (root / p).resolve())
+    return resolved
+
+
+def discover_ont_reads(
+    server_dir: Path,
+    explicit_ont: Sequence[Path] = (),
+) -> list[Path]:
+    """Return ONT read files from ``explicit_ont`` or ``.runtime/refinement/config.json``.
+
+    Used exclusively as a targeted fallback for wide-bracket (``> 10 kb``) intra-chromosomal
+    misjoin candidates that cannot be spanned by shorter HiFi reads.
+    """
+    if explicit_ont:
+        return [Path(p).resolve() for p in explicit_ont]
+    config_path = Path(server_dir).resolve() / ".runtime" / "refinement" / "config.json"
+    if not config_path.is_file():
+        return []
+    try:
+        payload = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(payload, dict):
+        return []
+    groups = payload.get("groups")
+    if not isinstance(groups, dict):
+        return []
+    raw_ont = groups.get("ont")
+    if not isinstance(raw_ont, list):
+        return []
+    resolved: list[Path] = []
+    root = Path(server_dir).resolve()
+    for item in raw_ont:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        p = Path(item)
+        resolved_p = p.resolve() if p.is_absolute() else (root / p).resolve()
+        if resolved_p.is_file():
+            resolved.append(resolved_p)
     return resolved
 
 
@@ -1435,7 +1482,15 @@ def discover_chimera_candidates(
             right_edge = right_blk.q_start
             a, b = sorted((left_edge, right_edge))
             bracket_bp = b - a
-            max_bracket = cfg.internal_jump_max_q_gap_bp if kind == INTERNAL_COLLAPSE_KIND else cfg.max_bracket_bp
+            allow_wide_intra = (
+                kind == INTERNAL_COLLAPSE_KIND
+                or (
+                    kind == INTRA_REARRANGEMENT_KIND
+                    and abs(right_blk.ref_at_q_start - left_blk.ref_at_q_end)
+                    >= cfg.internal_jump_min_ref_gap_bp
+                )
+            )
+            max_bracket = cfg.internal_jump_max_q_gap_bp if allow_wide_intra else cfg.max_bracket_bp
             if not (0 < a <= b < qlen):
                 skipped.append(
                     SkippedCandidate(
@@ -1764,7 +1819,9 @@ def assess_opposing_assemblies(
             continue
 
         skipped_cov_bp: int | None = None
-        if candidate.is_internal_collapse:
+        if candidate.is_internal_collapse or (
+            candidate.is_intra_rearrangement and candidate.bracket_bp > cfg.max_bracket_bp
+        ):
             skip_iv = candidate.skipped_ref_interval
             if skip_iv is None:
                 continue
@@ -2072,8 +2129,13 @@ def build_local_assay_targets(
         for idx, assessment in enumerate(assessments):
             cand = assessment.candidate
             a, b = cand.bracket
-            j_start = max(0, a - flank)
-            j_end = min(cand.contig_length, b + flank)
+            local_flank = (
+                max(flank, cand.bracket_bp + 25_000)
+                if (cand.is_wide_intra and cand.bracket_bp > MAX_BRACKET_BP)
+                else flank
+            )
+            j_start = max(0, a - local_flank)
+            j_end = min(cand.contig_length, b + local_flank)
             j_seq = _slice_sequence(
                 cand.dataset,
                 cand.contig,
@@ -2099,9 +2161,12 @@ def build_local_assay_targets(
             ctrl_right_seq: str | None = None
 
             if (
-                pre_reason == "low_complexity_repeat_flank"
-                and cand.is_internal_collapse
+                cand.is_wide_intra
                 and x_ovl < cfg.max_cross_shoulder_overlap
+                and (
+                    pre_reason == "low_complexity_repeat_flank"
+                    or (pre_reason is None and cand.bracket_bp > MAX_BRACKET_BP)
+                )
             ):
                 same_ctg = brackets_by_contig[(cand.dataset, cand.contig)]
                 left_bound = max((ob for j, _oa, ob in same_ctg if j != idx and ob <= a), default=0)
@@ -2109,8 +2174,9 @@ def build_local_assay_targets(
                     (oa for j, oa, _ob in same_ctg if j != idx and oa >= b),
                     default=cand.contig_length,
                 )
-                need_left = l_comp < cfg.min_shoulder_complexity
-                need_right = r_comp < cfg.min_shoulder_complexity
+                is_rescue = pre_reason == "low_complexity_repeat_flank"
+                need_left = (l_comp < cfg.min_shoulder_complexity) if is_rescue else True
+                need_right = (r_comp < cfg.min_shoulder_complexity) if is_rescue else True
                 rescued = True
                 if need_left:
                     found_l = _find_outward_cis_control(
@@ -2124,7 +2190,8 @@ def build_local_assay_targets(
                         fai_cache=fai_cache,
                     )
                     if found_l is None:
-                        rescued = False
+                        if is_rescue:
+                            rescued = False
                     else:
                         ctrl_left_seq, local_ctrl_left = found_l
                         ctrl_left_id = f"cand{idx}__ctrlL"
@@ -2141,22 +2208,24 @@ def build_local_assay_targets(
                         fai_cache=fai_cache,
                     )
                     if found_r is None:
-                        rescued = False
+                        if is_rescue:
+                            rescued = False
                     else:
                         ctrl_right_seq, local_ctrl_right = found_r
                         ctrl_right_id = f"cand{idx}__ctrlR"
                         ctrl_right_len = len(ctrl_right_seq)
-                if rescued:
-                    pre_reason = None
-                else:
-                    ctrl_left_id = None
-                    ctrl_left_len = 0
-                    local_ctrl_left = 0
-                    ctrl_left_seq = None
-                    ctrl_right_id = None
-                    ctrl_right_len = 0
-                    local_ctrl_right = 0
-                    ctrl_right_seq = None
+                if is_rescue:
+                    if rescued:
+                        pre_reason = None
+                    else:
+                        ctrl_left_id = None
+                        ctrl_left_len = 0
+                        local_ctrl_left = 0
+                        ctrl_left_seq = None
+                        ctrl_right_id = None
+                        ctrl_right_len = 0
+                        local_ctrl_right = 0
+                        ctrl_right_seq = None
 
             if pre_reason is not None:
                 specs.append(
@@ -2316,6 +2385,15 @@ def _is_locus_relevant_hit(
 ) -> bool:
     """Filter out short/low-identity interspersed TE fragments embedded inside off-locus reads."""
     if aln.al < min_al or aln.identity < min_identity:
+        return False
+    if (
+        spec is not None
+        and aln.target_id == spec.junc_id
+        and (spec.local_b - spec.local_a) > 2 * cfg.breakpoint_clip_tol_bp
+        and aln.ts > spec.local_a + cfg.breakpoint_clip_tol_bp
+        and aln.te < spec.local_b - cfg.breakpoint_clip_tol_bp
+    ):
+        # Strictly interior repeat-pocket alignment cannot span or control either arm.
         return False
     if _clip_ok(aln, cfg.max_span_clip_fraction, cfg.edge_slack_bp):
         return True
@@ -3428,7 +3506,7 @@ def build_breakpoint_certificate(
                 "strand": cand.right_strand,
                 "edge": int(cand.right_edge),
             },
-            **({"kind": INTERNAL_COLLAPSE_KIND} if cand.is_internal_collapse else {}),
+            **({"kind": cand.kind} if cand.is_wide_intra else {}),
             "shared_junction": bool(assessment.shared_junction),
             "opposing_assemblies": [
                 {
@@ -3480,6 +3558,7 @@ def build_breakpoint_certificate(
             admit = is_junction_admitted(
                 read_evidence=read_evidence,
                 is_internal_collapse=cand.is_internal_collapse,
+                is_intra_rearrangement=cand.is_intra_rearrangement,
                 shared_junction=bool(item["shared_junction"]),
                 opposing_method_count=len(opposing_methods),
                 powered=bool(metrics.powered),
@@ -3672,6 +3751,7 @@ def generate_q0_breakpoints_certificate(
     short_circuit_no_opposing: bool = False,
     minimap2_bin: str | None = None,
     samtools_bin: str = "samtools",
+    ont_reads: Sequence[Path] = (),
 ) -> tuple[dict[str, object] | None, dict[str, object]]:
     """Run Stages 1-3 end-to-end and return ``(certificate_doc_or_None, report_dict)``.
 
@@ -3772,6 +3852,38 @@ def generate_q0_breakpoints_certificate(
         if selected
         else []
     )
+    if selected and ont_reads:
+        ont_fallback_indices = [
+            i
+            for i, (assessment, metrics) in enumerate(zip(selected, assays))
+            if (
+                not metrics.powered
+                and assessment.candidate.is_wide_intra
+                and assessment.candidate.bracket_bp > MAX_BRACKET_BP
+                and not assessment.shared_junction
+                and len(assessment.distinct_opposing_methods) >= 2
+            )
+        ]
+        if ont_fallback_indices:
+            ont_work_dir = (work_dir / "ont_wide_bracket") if work_dir is not None else None
+            ont_assays = run_local_read_assay(
+                [selected[i] for i in ont_fallback_indices],
+                ont_reads,
+                fasta_paths=fa_paths,
+                fai_paths=fai_map,
+                sequences=sequences,
+                library_hashes=library_hashes,
+                preset="map-ont",
+                threads=threads,
+                memory_gb=memory_gb,
+                work_dir=ont_work_dir,
+                assay_config=acfg,
+                minimap2_bin=resolved_mm2 or "minimap2",
+                samtools_bin=samtools_bin,
+            )
+            for orig_idx, ont_metrics in zip(ont_fallback_indices, ont_assays):
+                if ont_metrics.powered:
+                    assays[orig_idx] = ont_metrics
     cert = build_breakpoint_certificate(
         selected,
         assays,

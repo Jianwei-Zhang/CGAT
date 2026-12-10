@@ -417,7 +417,7 @@ def dataset_paths(
                     row_index[q] = rows
     result = {}
     for t in refs:
-        parts, raw, oriented = [], [], []
+        parts, raw, oriented, trusted_any = [], [], [], []
         oriented_merged = []
         mounted_blocks = []  # (blk_start, blk_end, parent_key, parent_st)
         mounted_entries = []  # (start, end, q_key, st, cand_spans)
@@ -509,8 +509,10 @@ def dataset_paths(
             for hit in queries[q]:
                 if hit[3] == t:
                     raw.append(hit[4:6])
-                    if hit[2] == st and _trusted_hit(hit[6], hit[7]):
-                        oriented.append(hit[4:6])
+                    if _trusted_hit(hit[6], hit[7]):
+                        trusted_any.append(hit[4:6])
+                        if hit[2] == st:
+                            oriented.append(hit[4:6])
             if cand_spans:
                 oriented_merged = _merge_half_open(oriented_merged + cand_spans)
         n_gaps = (
@@ -532,6 +534,7 @@ def dataset_paths(
                 mounted=mounted_entries,
                 placed=placed_entries,
                 oriented_merged=oriented_merged,
+                trusted_merged=_merge_half_open(oriented_merged + trusted_any),
                 raw_spans=raw,
             )
     return result
@@ -783,6 +786,9 @@ def hybrid_slot_backfill(
         local_occupied[(primary_ds, q_key[0])].append(Interval(q_key[1], q_key[2]))
 
     cur_oriented_merged = list(primary_entry["oriented_merged"])
+    cur_trusted_merged = _merge_half_open(
+        list(primary_entry.get("trusted_merged") or cur_oriented_merged)
+    )
     cur_raw_spans = list(primary_entry["raw_spans"])
     insertions = defaultdict(list)  # insert_idx -> [(aux_ds, q_key, st), ...]
     hybrid_slots = []
@@ -792,7 +798,7 @@ def hybrid_slot_backfill(
 
     for insert_idx, slot_kind, slot_start, slot_end, prev_seg_start, next_seg_end in slots:
         slot_width = slot_end - slot_start
-        slot_uncovered = _uncovered_bp([(slot_start, slot_end)], cur_oriented_merged)
+        slot_uncovered = _uncovered_bp([(slot_start, slot_end)], cur_trusted_merged)
         if slot_uncovered < min_gain_bp or slot_uncovered * 100 < min_gain_pct * slot_width:
             continue
         max_flank = min(500_000, max(HYBRID_SLOT_MAX_FLANK_OVERLAP_BP, slot_width // 10))
@@ -806,7 +812,7 @@ def hybrid_slot_backfill(
             if not aux_entry or not aux_entry["placed"]:
                 continue
             aux_exempt = exempt_foreign_by_ds.get(aux_ds, {}).get(chrom, set())
-            slot_cov = list(cur_oriented_merged)
+            slot_cov = list(cur_trusted_merged)
             chosen = []
             prev_end = -1
             total_overlap_bp = 0
@@ -843,7 +849,7 @@ def hybrid_slot_backfill(
                 outside_slot_bp = c_ref_bp - in_slot_bp
                 if outside_slot_bp > c_ref_bp * HYBRID_SLOT_MAX_FLANK_OVERLAP_FRAC:
                     continue
-                overlap_with_primary = c_ref_bp - _uncovered_bp(c_spans, cur_oriented_merged)
+                overlap_with_primary = c_ref_bp - _uncovered_bp(c_spans, cur_trusted_merged)
                 if overlap_with_primary > max_flank:
                     continue
                 if c_end <= prev_end:
@@ -876,7 +882,7 @@ def hybrid_slot_backfill(
                 for s, e in added_oriented
                 if min(e, slot_end) > max(s, slot_start)
             ]
-            slot_gain_bp = _uncovered_bp(chosen_in_slot, cur_oriented_merged)
+            slot_gain_bp = _uncovered_bp(chosen_in_slot, cur_trusted_merged)
             if slot_gain_bp < min_gain_bp or slot_gain_bp * 100 < min_gain_pct * slot_width:
                 continue
             added_gaps = len(chosen) + added_internal_gaps
@@ -921,6 +927,7 @@ def hybrid_slot_backfill(
             insertions[insert_idx].append((best_aux_ds, q_key, st))
             local_occupied[(best_aux_ds, q_key[0])].append(Interval(q_key[1], q_key[2]))
         cur_oriented_merged = _merge_half_open(cur_oriented_merged + added_oriented)
+        cur_trusted_merged = _merge_half_open(cur_trusted_merged + added_oriented)
         cur_raw_spans.extend(added_raw)
         total_added_internal_gaps += added_internal_gaps
         total_added_spill += added_spill

@@ -28,18 +28,26 @@ from server.tools.lgz_core.q0_backbone_prepare import (
 from server.tools.lgz_core.q0_breakpoints import (
     CONSTRUCTION,
     INTERNAL_COLLAPSE_KIND,
+    INTRA_REARRANGEMENT_KIND,
     MAX_INTERNAL_COLLAPSE_BRACKET_BP,
     SCHEMA,
     SELECTOR,
     review,
 )
 from server.tools.lgz_core.q0_chimera_assay import (
+    AssayConfig,
+    AssayMetrics,
     ChimeraConfig,
     INTERNAL_JUMP_MAX_Q_GAP_BP,
     INTERNAL_JUMP_MIN_REF_GAP_BP,
+    ReadAlignment,
+    TargetSpec,
+    _is_locus_relevant_hit,
     analyze_workspace_pafs,
     assess_opposing_assemblies,
     discover_chimera_candidates,
+    discover_hifi_reads,
+    discover_ont_reads,
     generate_q0_breakpoints_certificate,
     parse_dataset_paf,
 )
@@ -1562,6 +1570,164 @@ class HybridSlotContinuityRankingTests(unittest.TestCase):
             extra_informative={("DS_SCAFF1", "scaff1"): scaff1_segments},
         )
         self.assertEqual(search_vs_single["hybrid_slots"][0]["donor_dataset"], "DS_SINGLE")
+
+    def test_hybrid_slot_skips_interval_already_covered_by_opposite_strand_arm(self):
+        """Opposite-strand trusted arm carried on a mounted contig must block duplicate backfill."""
+        ref_len = 64_000_000
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            refs = {"chr4": ref_len}
+            # DS_MAIN mirrors 06_Mishima-AB NC_141024.2:
+            # - m_left covers [0, 35.0M) on '-'
+            # - m_mid covers [39.0M, 48.0M) on '-'
+            # - m_carry covers [48.0M, 59.0M) on '-' (primary) AND carries [35.2M, 38.8M) on '+'
+            # - terminal [59.0M, 64.0M) is genuinely missing and MUST still be filled by aux_term
+            paf_main = root / "ds_main.paf"
+            paf_main.write_text(
+                f"m_left\t35000000\t0\t35000000\t-\tchr4\t{ref_len}\t0\t35000000\t34990000\t35000000\t60\tcg:Z:35000000=\n"
+                f"m_mid\t9000000\t0\t9000000\t-\tchr4\t{ref_len}\t39000000\t48000000\t8990000\t9000000\t60\tcg:Z:9000000=\n"
+                f"m_carry\t14600000\t0\t3600000\t+\tchr4\t{ref_len}\t35200000\t38800000\t3590000\t3600000\t60\tcg:Z:3600000=\n"
+                f"m_carry\t14600000\t3600000\t14600000\t-\tchr4\t{ref_len}\t48000000\t59000000\t10990000\t11000000\t60\tcg:Z:11000000=\n",
+                encoding="utf-8",
+            )
+            paf_aux = root / "ds_aux.paf"
+            paf_aux.write_text(
+                f"aux_dup\t3600000\t0\t3600000\t-\tchr4\t{ref_len}\t35200000\t38800000\t3590000\t3600000\t60\tcg:Z:3600000=\n"
+                f"aux_term\t4900000\t0\t4900000\t+\tchr4\t{ref_len}\t59000000\t63900000\t4890000\t4900000\t60\tcg:Z:4900000=\n",
+                encoding="utf-8",
+            )
+            pafs = {"DS_MAIN": paf_main, "DS_AUX": paf_aux}
+            seqs = {
+                ("DS_MAIN", "m_left"): _VirtualSeq(35_000_000, "A"),
+                ("DS_MAIN", "m_mid"): _VirtualSeq(9_000_000, "A"),
+                ("DS_MAIN", "m_carry"): _VirtualSeq(14_600_000, "A"),
+                ("DS_AUX", "aux_dup"): _VirtualSeq(3_600_000, "C"),
+                ("DS_AUX", "aux_term"): _VirtualSeq(4_900_000, "C"),
+            }
+            informative = {k: (Interval(0, len(v)),) for k, v in seqs.items()}
+            built = build_backbone(root, refs, pafs, seqs, set(seqs), informative=informative)
+            search = built.decisions["searches"]["chr4"]
+            self.assertEqual(search["dataset"], "DS_MAIN")
+            hslots = search.get("hybrid_slots") or []
+            # Only the genuinely missing terminal_right slot [59M, 64M) is filled;
+            # the [35M, 39M) interior slot already covered by m_carry's '+' arm is NOT duplicated!
+            self.assertEqual(len(hslots), 1)
+            self.assertEqual(hslots[0]["slot_kind"], "terminal_right")
+            self.assertEqual([c["contig"] for c in hslots[0]["contigs"]], ["aux_term"])
+
+
+class WideBracketIntraAndOntFallbackTests(unittest.TestCase):
+    """Tests for wide-bracket intra-rearrangement discovery, interior pocket filtering, and ONT fallback."""
+
+    def test_wide_bracket_opposite_strand_intra_rearrangement_and_review(self):
+        self.assertEqual(MAX_INTERNAL_COLLAPSE_BRACKET_BP, 75_000)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paf = root / "ds_hifi.paf"
+            refs = {"chr4": 82_000_000}
+            lengths = {"ptg000031l": 31_680_000}
+            # Mirrors 06_Mishima-AB NC_141024.2 ptg000031l: 3.37 Mb (+) -> 38 kb gap -> 11.38 Mb (-) jumping 9.3 Mb
+            paf.write_text(
+                "ptg000031l\t31680000\t16890000\t20260000\t+\tchr4\t82000000\t35380000\t38770000\t3360000\t3370000\t60\tcg:Z:3370000=\n"
+                "ptg000031l\t31680000\t20298000\t31680000\t-\tchr4\t82000000\t48060000\t59442000\t11370000\t11382000\t60\tcg:Z:11382000=\n",
+                encoding="utf-8",
+            )
+            cands, skipped = discover_chimera_candidates("DS2_hifiasm", paf, refs, lengths)
+            self.assertEqual(skipped, [])
+            self.assertEqual(len(cands), 1)
+            c = cands[0]
+            self.assertEqual(c.kind, INTRA_REARRANGEMENT_KIND)
+            self.assertTrue(c.is_intra_rearrangement)
+            self.assertTrue(c.is_wide_intra)
+            self.assertEqual(c.bracket_bp, 38_000)
+            self.assertEqual(c.skipped_ref_interval, (38_770_000, 48_060_000))
+
+            # Validate certificate review admits wide-bracket intra_rearrangement with 2 opposing methods + powered ONT
+            h_ref = "0" * 64
+            h_fa = {"DS2_hifiasm": "1" * 64, "DS1_verkko": "2" * 64, "DS4_flye": "3" * 64}
+            h_paf = {"DS2_hifiasm": "4" * 64}
+            cert = {
+                "schema": SCHEMA,
+                "reference_sha256": h_ref,
+                "junctions": [
+                    {
+                        "dataset": "DS2_hifiasm",
+                        "contig": "ptg000031l",
+                        "source_fasta_sha256": h_fa["DS2_hifiasm"],
+                        "paf_sha256": h_paf["DS2_hifiasm"],
+                        "kind": INTRA_REARRANGEMENT_KIND,
+                        "left": {"target": "chr4", "strand": "+", "edge": 20_260_000},
+                        "right": {"target": "chr4", "strand": "-", "edge": 20_298_000},
+                        "shared_junction": False,
+                        "opposing_assemblies": [
+                            {"dataset": "DS1_verkko", "method": "verkko", "fasta_sha256": h_fa["DS1_verkko"], "left_contig": "vk1", "right_contig": "vk2"},
+                            {"dataset": "DS4_flye", "method": "flye", "fasta_sha256": h_fa["DS4_flye"], "left_contig": "fl1", "right_contig": "fl2"},
+                        ],
+                        "assay": {
+                            "libraries": ["a" * 64],
+                            "evidence_sha256": "b" * 64,
+                            "powered": True,
+                            "credible_spans": 0,
+                            "left_controls": 20,
+                            "right_controls": 15,
+                            "left_alternative": 0,
+                            "right_alternative": 12,
+                        },
+                    }
+                ],
+            }
+            all_lens = {
+                ("DS2_hifiasm", "ptg000031l"): 31_680_000,
+                ("DS1_verkko", "vk1"): 5_000_000,
+                ("DS1_verkko", "vk2"): 5_000_000,
+                ("DS4_flye", "fl1"): 5_000_000,
+                ("DS4_flye", "fl2"): 5_000_000,
+            }
+            cuts, _ = review(cert, h_ref, h_fa, h_paf, all_lens, {"chr4"})
+            self.assertEqual(cuts, {("DS2_hifiasm", "ptg000031l"): [(20_260_000, 20_298_000)]})
+
+    def test_discover_ont_reads_and_interior_pocket_filter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_dir = root / ".runtime" / "refinement"
+            cfg_dir.mkdir(parents=True)
+            hifi = root / "hifi.fq.gz"
+            ont = root / "ont.fq.gz"
+            hifi.write_bytes(b"h")
+            ont.write_bytes(b"o")
+            (cfg_dir / "config.json").write_text(
+                json.dumps({"groups": {"hifi": [str(hifi)], "ont": [str(ont)]}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(discover_hifi_reads(root), [hifi.resolve()])
+            self.assertEqual(discover_ont_reads(root), [ont.resolve()])
+
+        cfg = AssayConfig()
+        spec = TargetSpec(
+            candidate_index=0,
+            junc_id="cand0__junc",
+            junc_len=264_000,
+            local_a=100_000,
+            local_b=164_000,
+            alt_left_id=None,
+            alt_left_len=0,
+            local_alt_left=0,
+            alt_left_source=None,
+            alt_right_id=None,
+            alt_right_len=0,
+            local_alt_right=0,
+            alt_right_source=None,
+            left_shoulder_complexity=0.8,
+            right_shoulder_complexity=0.8,
+            cross_shoulder_overlap=0.0,
+            pre_breaker_reason=None,
+        )
+        interior_noise = ReadAlignment("r_sat", 10_000, 0, 10_000, "+", "cand0__junc", 264_000, 125_000, 135_000, 9_500, 10_000, 60)
+        true_span = ReadAlignment("r_span", 80_000, 0, 80_000, "+", "cand0__junc", 264_000, 92_000, 172_000, 76_000, 80_000, 60)
+        left_arm = ReadAlignment("r_left", 70_000, 0, 70_000, "+", "cand0__junc", 264_000, 30_000, 100_000, 66_000, 70_000, 60)
+        self.assertFalse(_is_locus_relevant_hit(interior_noise, spec, min_al=1_000, min_identity=0.80, cfg=cfg))
+        self.assertTrue(_is_locus_relevant_hit(true_span, spec, min_al=1_000, min_identity=0.80, cfg=cfg))
+        self.assertTrue(_is_locus_relevant_hit(left_arm, spec, min_al=1_000, min_identity=0.80, cfg=cfg))
 
 
 if __name__ == "__main__":

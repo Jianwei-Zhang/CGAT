@@ -45,7 +45,11 @@ try:
     from lgz_core.q0_freeze_workers import scheduling
     from lgz_core.q0_sources import Q0EvidenceError, SourceKey
     from lgz_core.q0_backbone_prepare import build_backbone, secondary_refs
-    from lgz_core.q0_chimera_assay import discover_hifi_reads, generate_q0_breakpoints_certificate
+    from lgz_core.q0_chimera_assay import (
+        discover_hifi_reads,
+        discover_ont_reads,
+        generate_q0_breakpoints_certificate,
+    )
     from lgz_core.q0_publication import (PACKAGE_SCHEMA_VERSION, publication_identity, source_occupancy,
         LEGACY_FREEZE, review, source_profile, unoccupied, stage_selection, freeze_manifest, validate_prepared_q0)
 except ModuleNotFoundError:  # Imported as server.tools.grt_prepare_inputs.
@@ -54,7 +58,11 @@ except ModuleNotFoundError:  # Imported as server.tools.grt_prepare_inputs.
     from .lgz_core.q0_freeze_workers import scheduling
     from .lgz_core.q0_sources import Q0EvidenceError, SourceKey
     from .lgz_core.q0_backbone_prepare import build_backbone, secondary_refs
-    from .lgz_core.q0_chimera_assay import discover_hifi_reads, generate_q0_breakpoints_certificate
+    from .lgz_core.q0_chimera_assay import (
+        discover_hifi_reads,
+        discover_ont_reads,
+        generate_q0_breakpoints_certificate,
+    )
     from .lgz_core.q0_publication import (PACKAGE_SCHEMA_VERSION, publication_identity, source_occupancy,
         LEGACY_FREEZE, review, source_profile, unoccupied, stage_selection, freeze_manifest, validate_prepared_q0)
 
@@ -1221,6 +1229,7 @@ def _prepare(args: argparse.Namespace, workers) -> None:
         if hifi_reads:
             auto_work_dir = Path(tempfile.mkdtemp(prefix=".lgz_chimera_assay.", dir=server_dir.parent))
             try:
+                ont_reads = discover_ont_reads(server_dir)
                 generated_cert, assay_report = generate_q0_breakpoints_certificate(
                     server_dir,
                     hifi_reads,
@@ -1248,6 +1257,7 @@ def _prepare(args: argparse.Namespace, workers) -> None:
                     work_dir=auto_work_dir,
                     short_circuit_no_opposing=True,
                     minimap2_bin=explicit_minimap2,
+                    ont_reads=ont_reads,
                 )
             except (Q0EvidenceError, OSError, ValueError) as exc:
                 print(f"LGZ prepare phase: auto HiFi chimera assay skipped: {exc}", flush=True)
