@@ -2567,6 +2567,7 @@ def _is_locus_relevant_hit(
     min_identity: float,
     cfg: AssayConfig,
     is_ont: bool = False,
+    pair_shifted_ok: bool = False,
 ) -> bool:
     """Filter out off-locus TE fragments and non-scoring flank hits before saturation capping."""
     if aln.al < min_al or aln.identity < min_identity:
@@ -2600,6 +2601,10 @@ def _is_locus_relevant_hit(
             ):
                 return False
         elif aln.target_id == spec.junc_id:
+            if pair_shifted_ok:
+                # Clipped junc hit paired with a winning shifted_span alt hit must be
+                # kept so score_junction_alignments sees best_junc_nm >= anchor.
+                return True
             ctrl_l, ctrl_r = _proximal_control_points(spec, cfg)
             near_junction = aln.ts <= spec.local_b + tol and aln.te >= spec.local_a - tol
             on_ctrl_l = (
@@ -2620,28 +2625,28 @@ def _is_locus_relevant_hit(
                 return False
         elif spec.alt_left_id and aln.target_id == spec.alt_left_id:
             shift = bracket_bp + 2 * tol
-            alt_prox = shift if aln.qlen >= min_capable_len else min(shift, 10_000)
             direct_span = (
                 aln.ts <= spec.local_alt_left - anchor
                 and aln.te >= spec.local_alt_left + anchor
             )
             shifted_ok = (
-                aln.ts < spec.local_alt_left + alt_prox
-                and aln.te > spec.local_alt_left - alt_prox
+                (pair_shifted_ok or aln.qlen >= min_capable_len)
+                and aln.ts < spec.local_alt_left + shift
+                and aln.te > spec.local_alt_left - shift
                 and (aln.te - aln.ts) >= 2 * anchor
             )
             if not (direct_span or shifted_ok):
                 return False
         elif spec.alt_right_id and aln.target_id == spec.alt_right_id:
             shift = bracket_bp + 2 * tol
-            alt_prox = shift if aln.qlen >= min_capable_len else min(shift, 10_000)
             direct_span = (
                 aln.ts <= spec.local_alt_right - anchor
                 and aln.te >= spec.local_alt_right + anchor
             )
             shifted_ok = (
-                aln.ts < spec.local_alt_right + alt_prox
-                and aln.te > spec.local_alt_right - alt_prox
+                (pair_shifted_ok or aln.qlen >= min_capable_len)
+                and aln.ts < spec.local_alt_right + shift
+                and aln.te > spec.local_alt_right - shift
                 and (aln.te - aln.ts) >= 2 * anchor
             )
             if not (direct_span or shifted_ok):
@@ -2691,6 +2696,77 @@ def parse_assay_paf(
     cfg = assay_config or AssayConfig()
     rows: list[ReadAlignment] = []
     counts_by_cand: dict[int, int] = defaultdict(int)
+    apply_filter = min_al > 0 or min_identity > 0.0
+
+    def _flush_read_group(group: list[ReadAlignment]) -> None:
+        if not group:
+            return
+        # Determine per-candidate whether this read has a valid shifted-span alt winner
+        # (best_junc_nm >= anchor AND alt.nm >= best_junc_nm + min_alt_advantage_bp).
+        # Consecutive read-grouped evaluation is O(1) RAM and 100% lossless for
+        # shifted_span while dropping off-locus LTR reads hitting shared flank copies.
+        shifted_winner_cands: set[int] = set()
+        if apply_filter and specs_by_target:
+            junc_nm_by_cand: dict[int, int] = {}
+            alt_hits_by_cand: dict[int, list[tuple[ReadAlignment, TargetSpec]]] = defaultdict(list)
+            for h in group:
+                if h.al < min_al or h.identity < min_identity:
+                    continue
+                spec = specs_by_target.get(h.target_id)
+                if spec is None:
+                    continue
+                cidx = spec.candidate_index
+                if h.target_id == spec.junc_id:
+                    if h.nm > junc_nm_by_cand.get(cidx, 0):
+                        junc_nm_by_cand[cidx] = h.nm
+                elif (spec.alt_left_id and h.target_id == spec.alt_left_id) or (
+                    spec.alt_right_id and h.target_id == spec.alt_right_id
+                ):
+                    alt_hits_by_cand[cidx].append((h, spec))
+            for cidx, jnm in junc_nm_by_cand.items():
+                if jnm < cfg.min_anchor_bp:
+                    continue
+                for ah, spec in alt_hits_by_cand.get(cidx, ()):
+                    if ah.nm < jnm + cfg.min_alt_advantage_bp:
+                        continue
+                    shift = (spec.local_b - spec.local_a) + 2 * cfg.breakpoint_clip_tol_bp
+                    local_alt = (
+                        spec.local_alt_left
+                        if (spec.alt_left_id and ah.target_id == spec.alt_left_id)
+                        else spec.local_alt_right
+                    )
+                    if (
+                        ah.ts < local_alt + shift
+                        and ah.te > local_alt - shift
+                        and (ah.te - ah.ts) >= 2 * cfg.min_anchor_bp
+                    ):
+                        shifted_winner_cands.add(cidx)
+                        break
+
+        for aln in group:
+            target_id = aln.target_id
+            cand_prefix = target_id.split("__", 1)[0]
+            cand_idx = int(cand_prefix[4:]) if cand_prefix.startswith("cand") and cand_prefix[4:].isdigit() else -1
+            if apply_filter:
+                spec = specs_by_target.get(target_id) if specs_by_target else None
+                cidx_key = spec.candidate_index if spec is not None else cand_idx
+                if not _is_locus_relevant_hit(
+                    aln,
+                    spec,
+                    min_al=min_al,
+                    min_identity=min_identity,
+                    cfg=cfg,
+                    is_ont=is_ont,
+                    pair_shifted_ok=(cidx_key in shifted_winner_cands),
+                ):
+                    continue
+            counts_by_cand[cand_idx] += 1
+            if max_hits_per_candidate is not None and counts_by_cand[cand_idx] > max_hits_per_candidate:
+                continue
+            rows.append(aln)
+
+    cur_read_id: str | None = None
+    cur_group: list[ReadAlignment] = []
     with paf_path.open("r", encoding="utf-8") as stream:
         for line in stream:
             if not line.strip():
@@ -2716,16 +2792,12 @@ def parse_assay_paf(
                 mq=int(parts[11]),
                 library_idx=library_idx,
             )
-            if min_al > 0 or min_identity > 0.0:
-                spec = specs_by_target.get(target_id) if specs_by_target else None
-                if not _is_locus_relevant_hit(aln, spec, min_al=min_al, min_identity=min_identity, cfg=cfg, is_ont=is_ont):
-                    continue
-            cand_prefix = target_id.split("__", 1)[0]
-            cand_idx = int(cand_prefix[4:]) if cand_prefix.startswith("cand") and cand_prefix[4:].isdigit() else -1
-            counts_by_cand[cand_idx] += 1
-            if max_hits_per_candidate is not None and counts_by_cand[cand_idx] > max_hits_per_candidate:
-                continue
-            rows.append(aln)
+            if cur_read_id is not None and aln.read_id != cur_read_id:
+                _flush_read_group(cur_group)
+                cur_group = []
+            cur_read_id = aln.read_id
+            cur_group.append(aln)
+    _flush_read_group(cur_group)
     return rows, dict(counts_by_cand)
 
 
@@ -4490,12 +4562,7 @@ def generate_q0_breakpoints_certificate(
         if (selected and ont_reads)
         else set()
     )
-    non_direct_hifi = [i for i in range(len(selected)) if i not in direct_ont_set]
-    # When a HiFi pass must already run for non-wide candidates, include
-    # direct_ont_set candidates in the same HiFi pass at negligible cost so
-    # HiFi supplies Q30 altL/altR evidence (and immediate span protection) and
-    # lets the ONT fallback raise its read-length filter to span/control length.
-    hifi_indices = list(range(len(selected))) if (non_direct_hifi and read_libraries) else []
+    hifi_indices = [i for i in range(len(selected)) if i not in direct_ont_set] if read_libraries else []
     assays_opt: list[AssayMetrics | None] = [None] * len(selected)
     if hifi_indices:
         hifi_assays = run_local_read_assay(

@@ -729,6 +729,13 @@ class Stage3ScoringAndRepeatBreakerTests(unittest.TestCase):
             for i in range(4):
                 lines.append(f"altL_{i}\t15000\t0\t15000\t+\tcand0__altL\t100000\t42000\t57000\t14500\t15000\t60")
                 lines.append(f"altR_{i}\t15000\t0\t15000\t+\tcand0__altR\t100000\t42000\t57000\t14500\t15000\t60")
+            # Genuine wide-bracket shifted_span altR read (+20 kb away from local_alt_right=50k,
+            # paired with a shorter junc hit so altR wins by >=500 bp — 06 ptg000031l regression!)
+            lines.append("shift_altR_0\t20000\t0\t20000\t+\tcand0__altR\t100000\t65000\t85000\t18500\t20000\t60")
+            lines.append("shift_altR_0\t20000\t0\t10000\t+\tcand0__junc\t153000\t118000\t128000\t9200\t10000\t60")
+            # Equal-score off-locus LTR read hitting both junc and altL far from breakpoint (no +500 advantage)
+            lines.append("ltr_tie_0\t15000\t0\t15000\t+\tcand0__altL\t100000\t10000\t25000\t14200\t15000\t0")
+            lines.append("ltr_tie_0\t15000\t0\t15000\t+\tcand0__junc\t153000\t10000\t25000\t14200\t15000\t0")
             paf.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
             alns, counts = parse_assay_paf(
@@ -740,8 +747,8 @@ class Stage3ScoringAndRepeatBreakerTests(unittest.TestCase):
                 min_identity=0.80,
                 is_ont=True,
             )
-            self.assertEqual(counts.get(0, 0), 14)
-            self.assertEqual(len(alns), 14)
+            self.assertEqual(counts.get(0, 0), 16)
+            self.assertEqual(len(alns), 16)
             m = score_junction_alignments(
                 spec,
                 alns,
@@ -751,7 +758,7 @@ class Stage3ScoringAndRepeatBreakerTests(unittest.TestCase):
             )
             self.assertIsNone(m.repeat_breaker_reason)
             self.assertEqual((m.left_controls, m.right_controls), (3, 3))
-            self.assertEqual((m.left_alternative, m.right_alternative), (4, 4))
+            self.assertEqual((m.left_alternative, m.right_alternative), (4, 5))
 
     def test_merge_hifi_and_ont_metrics_combines_alt_controls_and_preserves_spans(self):
         from server.tools.lgz_core.q0_chimera_assay import AssayMetrics, _merge_hifi_and_ont_metrics
