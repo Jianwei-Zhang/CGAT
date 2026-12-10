@@ -1,6 +1,7 @@
 """Local editable refinement settings, separate from the authenticated tool lock."""
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -15,6 +16,11 @@ except ModuleNotFoundError:
 
 FILENAME = 'gapfill.toml'
 TEMPLATE = Path(__file__).with_name('gapfill.default.toml')
+_LEGACY_DEFAULT_TEMPLATE_SHAS = frozenset({
+    '241455fb2c6300c5c95d2e63acd4e12e3a95542cc6bb53c1d0760645cbeb8bd8',  # 31dc2399be
+    'eeab8d1a85e215fbd027ac46a72e2410716bb00ce58259ec29d0d72437694ad3',  # 65642b4e2e
+    '30d9b29779828fb611dce7877760ad61834081edb9d36272a13503c87d7581b7',  # 605cfe2c20
+})
 LIMITS = {'max_extension_rounds': '--MaximumExtensionRound', 'max_extension_bp': '--MaximumExtensionLength'}
 KMER_MODES = ('auto', 'on', 'off')
 READ_SUBTRACTION_MODES = ('off', 'shadow', 'auto')
@@ -190,11 +196,15 @@ def effective(root):
     return _merge(base, parse(data, path) if data is not None else {})
 
 
+def _is_legacy_default_template(data):
+    return data is not None and hashlib.sha256(data).hexdigest() in _LEGACY_DEFAULT_TEMPLATE_SHAS
+
+
 def effective_telomere(root):
     path = workspace_file(WorkspaceLayout.detect(root))
     data = regular_bytes(path)
     base = defaults_telomere(include_env=False)
-    if data is None:
+    if data is None or _is_legacy_default_template(data):
         return apply_env_overrides(base)
     user_gap, user_tel = parse_sections(data, path)
     merged = _merge_layer(base, user_gap)
@@ -217,7 +227,7 @@ def sync_workspace(root):
     path = installed / 'tools' / FILENAME
     data = regular_bytes(path)
     source = path
-    if data is None:
+    if data is None or _is_legacy_default_template(data):
         data = TEMPLATE.read_bytes()
         source = TEMPLATE
     user_gap, _ = parse_sections(data, source)
