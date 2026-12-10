@@ -26,6 +26,10 @@ _SHORT_TOOL = {
 from report_q0_tracks import GAP_KINDS as _GAP_KINDS
 
 
+def _sv_final(sv):
+    return (sv or {}).get("q3") or (sv or {}).get("q4") or {}
+
+
 def _calc_n50(lengths):
     vals = sorted((int(x) for x in lengths if x and x > 0), reverse=True)
     if not vals:
@@ -695,7 +699,7 @@ def _build_stage_tracks(vm, chr_order, colors, winning_v, winning_tool_rec, tel_
     q0_rows = _from_q0_scene() or _from_vt("q0")
     q1_rows = _from_stage_paths("q1") or _from_vt("q1")
     q2_rows = _from_stage_paths("q2") or _from_vt("q2")
-    q3_rows = _from_stage_paths("q3") or _from_vt("q3") or _from_chromosomes()
+    q3_rows = _from_stage_paths("q3") or _from_vt("q3") or _from_vt("q4") or _from_chromosomes()
     final_rows = _from_final()
     if not auto and not q3_rows and final_rows:
         q3_rows = final_rows
@@ -715,7 +719,11 @@ def _build_stage_tracks(vm, chr_order, colors, winning_v, winning_tool_rec, tel_
     q0_g = (sv.get("q0") or {}).get("gap_count")
     q1_g = (sv.get("q1") or {}).get("gap_count")
     q2_g = (sv.get("q2") or {}).get("gap_count")
-    q3_g = (sv.get("q3") or {}).get("gap_count")
+    q3_g = _sv_final(sv).get("gap_count")
+    if q0_g is None and q0_rows:
+        q0_g = sum(int(r.get("gaps") or 0) for r in q0_rows.values())
+    if q3_g is None and q3_rows:
+        q3_g = sum(int(r.get("gaps") or 0) for r in q3_rows.values())
 
     tel_ran = bool((tel_ref or {}).get("ran"))
     has_gap_refine = bool(auto)
@@ -1040,7 +1048,7 @@ def _svg_gap_combo(vm, sv, versions, tools, winning_v, fstats, auto, eo=None):
     mode = (eo or {}).get("entry_mode") or "A"
     base_stages = []
     if mode == "C":
-        rec = sv.get("q0") or sv.get("q3") or {}
+        rec = sv.get("q0") or _sv_final(sv) or {}
         g = rec.get("gap_count")
         gbp = rec.get("gap_bp") if rec.get("gap_bp") is not None else rec.get("n_bp")
         if g is not None:
@@ -1048,14 +1056,36 @@ def _svg_gap_combo(vm, sv, versions, tools, winning_v, fstats, auto, eo=None):
     else:
         bb_zh = "挂载骨架" if mode == "A" else "自备骨架"
         for k, l_zh, l_en in (("q0", bb_zh, "Backbone"), ("q3", "LGZ 整合", "LGZ")):
-            rec = sv.get(k) or {}
+            rec = _sv_final(sv) if k == "q3" else (sv.get(k) or {})
             g = rec.get("gap_count")
             gbp = rec.get("gap_bp") if rec.get("gap_bp") is not None else rec.get("n_bp")
             if g is not None:
                 base_stages.append((l_zh, l_en, int(g), int(gbp or 0)))
 
+    original_loci = (vm.get("refinement_summary") or {}).get("original_loci") or []
+    loci_total = len(original_loci)
+    if not base_stages:
+        lgz_chrs = (vm.get("lgz_summary") or {}).get("chromosomes") or []
+        if lgz_chrs and all(isinstance(c, dict) and isinstance(c.get("remaining_gap_count"), int) for c in lgz_chrs):
+            chr_g = sum(c["remaining_gap_count"] for c in lgz_chrs)
+            chr_gbp = sum(
+                max(0, int(s.get("end") or 0) - int(s.get("start") or 0))
+                for c in lgz_chrs
+                for s in c.get("segments") or []
+                if isinstance(s, dict) and s.get("kind") in _GAP_KINDS
+            )
+            lbl_zh, lbl_en = ("自备骨架", "Backbone") if mode == "C" else ("LGZ 整合", "LGZ")
+            base_stages.append((lbl_zh, lbl_en, int(chr_g), int(chr_gbp)))
+        elif loci_total > 0:
+            loci_bp = sum(
+                max(0, int(g.get("end") or 0) - int(g.get("start") or 0))
+                for g in original_loci
+                if isinstance(g, dict)
+            )
+            lbl_zh, lbl_en = ("自备骨架", "Backbone") if mode == "C" else ("LGZ 整合", "LGZ")
+            base_stages.append((lbl_zh, lbl_en, int(loci_total), int(loci_bp)))
+
     by_tool = {t["tool"]: t for t in tools}
-    loci_total = len((vm.get("refinement_summary") or {}).get("original_loci") or [])
     base_end_g = base_stages[-1][2] if base_stages else None
     tool_branches = []
     if auto and (versions or tools):
@@ -1263,16 +1293,16 @@ def _svg_contig_continuity(stages, sv, fstats, auto, eo=None, tel_ref=None):
         mode = (eo or {}).get("entry_mode") or "A"
         tel_ran = bool((tel_ref or {}).get("ran"))
         if mode == "C":
-            v = (sv.get("q0") or sv.get("q3") or {}).get("n50_bp")
+            v = (sv.get("q0") or _sv_final(sv)).get("n50_bp")
             if v:
                 items.append(("自备骨架", "Backbone", int(v), None, not (auto or tel_ran)))
         else:
             bb_zh = "挂载骨架" if mode == "A" else "自备骨架"
             for k, l_zh, l_en in (("q0", bb_zh, "Backbone"), ("q3", "LGZ 整合", "LGZ")):
-                v = (sv.get(k) or {}).get("n50_bp")
+                v = (_sv_final(sv) if k == "q3" else (sv.get(k) or {})).get("n50_bp")
                 if v:
                     items.append((l_zh, l_en, int(v), None, k == "q3" and not (auto or tel_ran)))
-        fin_n50 = (fstats or {}).get("n50_bp") or (sv.get("q3") or {}).get("n50_bp") or (sv.get("q0") or {}).get("n50_bp")
+        fin_n50 = (fstats or {}).get("n50_bp") or _sv_final(sv).get("n50_bp") or (sv.get("q0") or {}).get("n50_bp")
         if auto and fin_n50:
             items.append(("补洞精修", "Gap Refine", int(fin_n50), None, not tel_ran))
         if tel_ran and fin_n50:
@@ -1281,7 +1311,7 @@ def _svg_contig_continuity(stages, sv, fstats, auto, eo=None, tel_ref=None):
     if not items:
         return '<p class="muted" style="margin:.5rem 0">' + bi("暂无连续性统计数据。", "No continuity data.") + "</p>", ""
 
-    scaf_n50 = (fstats or {}).get("n50_bp") or (sv.get("q3") or {}).get("n50_bp") or (sv.get("q0") or {}).get("n50_bp") or 0
+    scaf_n50 = (fstats or {}).get("n50_bp") or _sv_final(sv).get("n50_bp") or (sv.get("q0") or {}).get("n50_bp") or 0
     max_v = max([1, *(x[2] for x in items), scaf_n50 if use_contig else 0])
     y_top = max_v * 1.15
 
@@ -1333,7 +1363,7 @@ def _svg_contig_continuity(stages, sv, fstats, auto, eo=None, tel_ref=None):
         else:
             meta = f'<span class="ov-chart-meta">Contig N50 {_fmt_compact_bp(v1)}</span>'
     elif scaf_n50:
-        n90 = (sv.get("q3") or {}).get("n90_bp")
+        n90 = _sv_final(sv).get("n90_bp")
         txt = f"N50 {_fmt_compact_bp(scaf_n50)}" + (f" · N90 {_fmt_compact_bp(n90)}" if n90 else "")
         meta = f'<span class="ov-chart-meta">{esc(txt)}</span>'
     return "".join(svg), meta
@@ -1371,7 +1401,7 @@ def _svg_donuts(sv, fstats, tel_info, lgz, colors, auto, eo=None, chr_order=None
     mode = (eo or {}).get("entry_mode") or "A"
 
     q0_g = (sv.get("q0") or {}).get("gap_count")
-    q3_g = (sv.get("q3") or {}).get("gap_count")
+    q3_g = _sv_final(sv).get("gap_count")
     fin_g = fstats["gaps"] if fstats else q3_g
     if q0_g is None:
         q0_g = q3_g if q3_g is not None else (fin_g or 0)
@@ -1440,7 +1470,7 @@ def _svg_donuts(sv, fstats, tel_info, lgz, colors, auto, eo=None, chr_order=None
         if cen_n:
             cap3_zh, cap3_en = f"着丝粒 {cen_n}/{cn or 0}", f"Cen {cen_n}/{cn or 0}"
         else:
-            tot_bp = (fstats or {}).get("total_bp") or (sv.get("q3") or {}).get("length_bp") or 0
+            tot_bp = (fstats or {}).get("total_bp") or _sv_final(sv).get("length_bp") or 0
             cap3_zh, cap3_en = fmt_bp_short(tot_bp), fmt_bp_short(tot_bp)
 
     titles = [
@@ -1506,8 +1536,8 @@ def _svg_donuts(sv, fstats, tel_info, lgz, colors, auto, eo=None, chr_order=None
     if sel_bp and in_bp > 0:
         anc = min(100.0, 100.0 * sel_bp / in_bp)
         meta_bits.append(bi(f"锚定 {anc:.1f}%", f"Anchored {anc:.1f}%"))
-    tot_fin_bp = (fstats or {}).get("total_bp") or (sv.get("q3") or {}).get("length_bp") or 0
-    fin_nbp = (fstats or {}).get("gap_bp") if fstats is not None else (sv.get("q3") or {}).get("n_bp")
+    tot_fin_bp = (fstats or {}).get("total_bp") or _sv_final(sv).get("length_bp") or 0
+    fin_nbp = (fstats or {}).get("gap_bp") if fstats is not None else _sv_final(sv).get("n_bp")
     if tot_fin_bp > 0 and fin_nbp is not None:
         npct = 100.0 * fin_nbp / tot_fin_bp
         meta_bits.append(f"N {npct:.2f}%")
@@ -4145,8 +4175,8 @@ def overview_summary_card(vm):
         + [int(row["len"]) for st in stages if st["rows"] for row in st["rows"].values()]
     )
 
-    chr_n = len(chr_order) or (sv.get("q3") or {}).get("sequence_count") or 0
-    tot_bp = (fstats or {}).get("total_bp") or (sv.get("q3") or {}).get("length_bp") or 0
+    chr_n = len(chr_order) or _sv_final(sv).get("sequence_count") or 0
+    tot_bp = (fstats or {}).get("total_bp") or _sv_final(sv).get("length_bp") or 0
     head_bits = []
     if chr_n:
         head_bits.append(bi(f"{chr_n} 条染色体", f"{chr_n} chrs"))

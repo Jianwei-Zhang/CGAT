@@ -3,10 +3,10 @@ from __future__ import annotations
 
 try:
     from backbone_report import intake_overview
-    from workspace_layout import workspace_join
+    from workspace_layout import WorkspaceLayout, workspace_join
 except ModuleNotFoundError:
     from .backbone_report import intake_overview
-    from .workspace_layout import workspace_join
+    from .workspace_layout import WorkspaceLayout, workspace_join
 
 
 from collections import Counter, defaultdict
@@ -471,7 +471,15 @@ def final_summary(root: Path, report_root: Path) -> dict:
         if q0 is None:
             for relative in manifest.get("steps", []):
                 record = read_json(local_path(report_root, relative), {})
-                if (record.get("stage_id") in LGZ_PREPARE_IDS or record.get("stage_id") == "backbone_q0") and record.get("status") == "success":
+                is_usable_prepare = (
+                    record.get("status") == "success"
+                    or (
+                        record.get("status") == "skipped"
+                        and record.get("not_executed_reason") == "upstream_of_breakpoint"
+                        and bool(record.get("facts_source_run_id"))
+                    )
+                )
+                if (record.get("stage_id") in LGZ_PREPARE_IDS or record.get("stage_id") == "backbone_q0") and is_usable_prepare:
                     if record.get("run_id") != manifest["run_id"] or record.get("schema_version") != SCHEMA:
                         raise ValueError("q0 snapshot belongs to another invocation or schema")
                     facts = record.get("facts", {})
@@ -731,6 +739,174 @@ collect_grt_result = collect_lgz_result
 
 # Compatibility constants; persisted values remain unchanged.
 GRT_STAGES = LGZ_STAGES
+
+
+def _read_regular_json(layout: WorkspaceLayout, logical: str):
+    """Read a workspace JSON file only if it is a regular non-symlink file inside the workspace."""
+    try:
+        path = layout.path(logical)
+    except ValueError:
+        return None
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        return read_json(path)
+    except (OSError, ValueError):
+        return None
+
+
+def _checkpoint_hash(checkpoint: dict, layout: WorkspaceLayout, logical: str) -> str | None:
+    hashes = checkpoint.get("output_hashes")
+    if not isinstance(hashes, dict):
+        return None
+    physical_rel = layout.relative(logical)
+    value = hashes.get(physical_rel) if physical_rel in hashes else hashes.get(logical)
+    return value if isinstance(value, str) and value else None
+
+
+def read_cached_sequence_stats(
+    root: Path, logical: str, expected_sha: str | None = None, *, layout: WorkspaceLayout | None = None,
+) -> dict | None:
+    """Read an existing SHA-verified sequence statistics cache entry without opening any FASTA."""
+    layout = layout or WorkspaceLayout.detect(root)
+    relative = layout.relative(logical)
+    cache_root = layout.path(".run_all/report-statistics")
+    if cache_root.is_symlink() or not cache_root.is_dir() or not cache_root.resolve().is_relative_to(layout.root):
+        return None
+    for prefix, algorithm in (
+        ("reference-gap-intervals:", STATISTICS_ALGORITHM + "+gap-intervals-v1"),
+        ("reference-gap-intervals:short-masks:", STATISTICS_ALGORITHM + "+gap-intervals-v1+short-masks-v1"),
+        ("short-masks:", STATISTICS_ALGORITHM + "+short-masks-v1"),
+        ("", STATISTICS_ALGORITHM),
+    ):
+        key = hashlib.sha256((prefix + relative).encode()).hexdigest()
+        saved = _read_statistics_cache(cache_root / f"{key}.json")
+        if not isinstance(saved, dict) or saved.get("schema") != 1 or saved.get("algorithm") != algorithm:
+            continue
+        source = saved.get("source")
+        if not isinstance(source, dict) or source.get("path") != relative:
+            continue
+        sha = source.get("sha256")
+        if not isinstance(sha, str) or (expected_sha and sha != expected_sha):
+            continue
+        stats_val = saved.get("stats")
+        if _statistics_match(stats_val, sha) and saved.get("stats_sha256") == fingerprint(stats_val):
+            return stats_val
+    return None
+
+
+def has_committed_lgz_completion(root: Path, *, layout: WorkspaceLayout | None = None) -> bool:
+    """Return True iff the workspace has authoritative published LGZ completion proofs (no FASTA reads)."""
+    layout = layout or WorkspaceLayout.detect(root)
+    final_path = _read_regular_json(layout, "metadata/grt_final_path.json")
+    if not isinstance(final_path, dict) or not final_path.get("chromosomes"):
+        return False
+    if layout.version == 2:
+        baseline = _read_regular_json(layout, ".runtime/refinement/lgz_baseline.json")
+        if (
+            isinstance(baseline, dict)
+            and baseline.get("schema") == "cgat.lgz-baseline-publication"
+            and baseline.get("state") == "committed"
+        ):
+            return True
+    for ck_rel in ("grt/checkpoints/finalize.json", "grt/checkpoints/step3.json",
+                   "grt/checkpoints/step4_telomere.json", "grt/checkpoints/backbone_baseline.json"):
+        ck = _read_regular_json(layout, ck_rel)
+        if isinstance(ck, dict) and ck.get("status") == "success":
+            return True
+    return False
+
+
+def lgz_snapshot_matches_workspace(root: Path, snapshot: dict, *, layout: WorkspaceLayout | None = None) -> bool:
+    """Verify a candidate LGZ snapshot against current workspace published proofs without opening FASTAs."""
+    if not isinstance(snapshot, dict) or snapshot.get("available") is not True:
+        return False
+    final_path = snapshot.get("final_path")
+    if not isinstance(final_path, dict) or not isinstance(final_path.get("chromosomes"), list) or not final_path["chromosomes"]:
+        return False
+    sv = snapshot.get("sequence_versions")
+    if not isinstance(sv, dict) or not sv:
+        return False
+    final_q = snapshot.get("final_q_version") or ("q3" if "q3" in sv else "q4")
+    final_stats = sv.get(final_q)
+    if not isinstance(final_stats, dict) or not final_stats:
+        return False
+    final_sha = final_stats.get("sha256") if isinstance(final_stats.get("sha256"), str) else None
+    q0_sha = (sv.get("q0") or {}).get("sha256") if isinstance(sv.get("q0"), dict) else None
+
+    layout = layout or WorkspaceLayout.detect(root)
+    matched_proofs = 0
+
+    # 1. Committed v2 LGZ baseline publication receipt.
+    if layout.version == 2:
+        baseline = _read_regular_json(layout, ".runtime/refinement/lgz_baseline.json")
+        if isinstance(baseline, dict):
+            if (
+                baseline.get("schema") == "cgat.lgz-baseline-publication"
+                and baseline.get("state") == "committed"
+            ):
+                binding = baseline.get("binding") or {}
+                expected_asm = binding.get("assembly_sha256")
+                if expected_asm:
+                    if not final_sha or final_sha != expected_asm:
+                        return False
+                    matched_proofs += 1
+                committed_fp = _read_regular_json(layout, "05_final/00_lgz/final_path.json")
+                if committed_fp is not None:
+                    if committed_fp != final_path:
+                        return False
+                    matched_proofs += 1
+
+    # 2. Published metadata/grt_final_path.json.
+    fp_path = layout.path("metadata/grt_final_path.json")
+    if fp_path.exists() or fp_path.is_symlink():
+        current_fp = _read_regular_json(layout, "metadata/grt_final_path.json")
+        if not isinstance(current_fp, dict) or current_fp != final_path:
+            return False
+        matched_proofs += 1
+
+    # 3. Committed LGZ completion checkpoints (finalize, step3/step4_telomere, backbone_baseline).
+    completion_ck_rels = ["grt/checkpoints/finalize.json", "grt/checkpoints/backbone_baseline.json"]
+    if final_q == "q3":
+        completion_ck_rels.append("grt/checkpoints/step3.json")
+    elif final_q == "q4":
+        completion_ck_rels.append("grt/checkpoints/step4_telomere.json")
+    for ck_rel in completion_ck_rels:
+        ck_path = layout.path(ck_rel)
+        if not ck_path.exists() and not ck_path.is_symlink():
+            continue
+        ck = _read_regular_json(layout, ck_rel)
+        if not isinstance(ck, dict) or ck.get("status") != "success":
+            return False
+        expected_q_sha = _checkpoint_hash(ck, layout, f"grt/q/{final_q}.fa")
+        if expected_q_sha:
+            if not final_sha or final_sha != expected_q_sha:
+                return False
+            matched_proofs += 1
+        expected_fp_sha = _checkpoint_hash(ck, layout, "metadata/grt_final_path.json")
+        if expected_fp_sha and fp_path.is_file() and not fp_path.is_symlink():
+            if digest(fp_path) != expected_fp_sha:
+                return False
+            matched_proofs += 1
+
+    # 4. Intermediate LGZ stage checkpoints (donor_freeze, step1, step2) when present.
+    stage_checks = [("donor_freeze", "q0", q0_sha)]
+    for stage, qv in (("step1", "q1"), ("step2", "q2")):
+        q_sha = (sv.get(qv) or {}).get("sha256") if isinstance(sv.get(qv), dict) else None
+        stage_checks.append((stage, qv, q_sha))
+    for stage, qv, snap_sha in stage_checks:
+        ck_rel = f"grt/checkpoints/{stage}.json"
+        ck_path = layout.path(ck_rel)
+        if not ck_path.exists() and not ck_path.is_symlink():
+            continue
+        ck = _read_regular_json(layout, ck_rel)
+        if not isinstance(ck, dict) or ck.get("status") not in (None, "success"):
+            return False
+        expected_sha = _checkpoint_hash(ck, layout, f"grt/q/{qv}.fa")
+        if expected_sha and snap_sha and snap_sha != expected_sha:
+            return False
+
+    return matched_proofs > 0
 
 
 def optional_resource_profile(layout, run_id, batch=None, *, detached=False):
