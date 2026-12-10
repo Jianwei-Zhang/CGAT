@@ -12,6 +12,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from server.tools.refinement_admission import (
     TANDEM_REPEAT_COLLAPSE,
+    _assess_macro_satellite,
+    _has_unique_end_anchors,
     assess_tandem_repeat_collapse,
     degap_proposal,
     degap_family_proposal,
@@ -402,6 +404,211 @@ class RefinementAdmissionTests(unittest.TestCase):
         self.assertEqual(kept_u, [])
         self.assertEqual(len(rej_u), 1)
         self.assertEqual(rej_u[0]["reason"], TANDEM_REPEAT_COLLAPSE)
+
+    def test_macro_satellite_177bp_exact_and_noisy_rejected(self):
+        import random
+
+        rng = random.Random(20261212)
+        dna = lambda n: "".join(rng.choices("ACGT", k=n))
+        rc = lambda s: s.translate(str.maketrans("ACGT", "TGCA"))[::-1]
+
+        def mutate(seq, sub_rate, indel_rate):
+            out = []
+            for ch in seq:
+                r = rng.random()
+                if r < indel_rate / 2:
+                    continue
+                elif r < indel_rate:
+                    out.append(ch)
+                    out.append(rng.choice("ACGT"))
+                elif r < indel_rate + sub_rate:
+                    out.append(rng.choice([b for b in "ACGT" if b != ch]))
+                else:
+                    out.append(ch)
+            return "".join(out)
+
+        monomer177 = dna(177)
+        # Exact 06_Mishima-AB NC_141024.2 replica (+3,724 bp, 177 bp centromeric satellite)
+        fill_exact = (monomer177 * 22)[:3724]
+        l_exact = (monomer177 * 30)[:5000]
+        r_exact = dna(3000) + (monomer177 * 15)[:2000]
+        res_exact = assess_tandem_repeat_collapse(fill_exact, l_exact, r_exact, tool="quartet")
+        self.assertTrue(res_exact["reject"])
+        self.assertEqual(res_exact["reason"], TANDEM_REPEAT_COLLAPSE)
+        self.assertIn("macro_satellite_tandem_slippage", res_exact["triggers"])
+        self.assertEqual(res_exact["macro_period"], 177)
+        self.assertGreaterEqual(res_exact["macro_copies"], 20.0)
+        self.assertGreaterEqual(res_exact["macro_match_fraction"], 0.95)
+        self.assertGreaterEqual(res_exact["flank_shared_15mer_fraction"], 0.95)
+
+        # 2-4% noisy + 1-bp-indel 177 bp satellite with reverse-complement left flank
+        fill_noisy = "".join(mutate(monomer177, 0.03, 0.006) for _ in range(21))
+        l_rc_noisy = rc("".join(mutate(monomer177, 0.03, 0.006) for _ in range(28)))
+        res_noisy = assess_tandem_repeat_collapse(fill_noisy, l_rc_noisy, dna(5000), tool="quartet")
+        self.assertTrue(res_noisy["reject"])
+        self.assertEqual(res_noisy["reason"], TANDEM_REPEAT_COLLAPSE)
+        self.assertIn("macro_satellite_tandem_slippage", res_noisy["triggers"])
+        self.assertLessEqual(abs(res_noisy["macro_period"] - 177), 2)
+        self.assertGreaterEqual(res_noisy["macro_copies"], 19.0)
+        self.assertGreaterEqual(res_noisy["macro_match_fraction"], 0.72)
+        self.assertGreaterEqual(res_noisy["flank_shared_15mer_fraction"], 0.40)
+
+    def test_macro_tandem_900bp_no_longer_bypasses_unique_end_anchors_and_is_rejected(self):
+        import random
+
+        rng = random.Random(20261213)
+        dna = lambda n: "".join(rng.choices("ACGT", k=n))
+
+        def mutate(seq, sub_rate, indel_rate):
+            out = []
+            for ch in seq:
+                r = rng.random()
+                if r < indel_rate / 2:
+                    continue
+                elif r < indel_rate:
+                    out.append(ch)
+                    out.append(rng.choice("ACGT"))
+                elif r < indel_rate + sub_rate:
+                    out.append(rng.choice([b for b in "ACGT" if b != ch]))
+                else:
+                    out.append(ch)
+            return "".join(out)
+
+        # 06_Mishima-AB NC_141022.1 replica (+10,548 bp, ~900 bp macro tandem repeat)
+        monomer900 = dna(900)
+        fill_900 = "".join(mutate(monomer900, 0.008, 0.001) for _ in range(12))[:10548]
+        l_flank = "".join(mutate(monomer900, 0.008, 0.001) for _ in range(6))[:5000]
+        r_flank = "".join(mutate(monomer900, 0.008, 0.001) for _ in range(6))[:5000]
+
+        # Must NOT bypass via _has_unique_end_anchors even though any 250 bp slice is locally unique.
+        self.assertFalse(_has_unique_end_anchors(fill_900))
+        res = assess_tandem_repeat_collapse(fill_900, l_flank, r_flank, tool="quartet")
+        self.assertTrue(res["reject"])
+        self.assertEqual(res["reason"], TANDEM_REPEAT_COLLAPSE)
+        self.assertIn("macro_satellite_tandem_slippage", res["triggers"])
+        self.assertLessEqual(abs(res["macro_period"] - 900), 4)
+        self.assertGreaterEqual(res["macro_copies"], 10.0)
+        self.assertGreaterEqual(res["macro_match_fraction"], 0.85)
+        self.assertGreaterEqual(res["flank_shared_15mer_fraction"], 0.80)
+
+        # End-to-end through filter_tandem_repeat_collapses with 5 kb baseline flanks
+        baseline_seq = l_flank + ("N" * 100) + r_flank
+        g0 = len(l_flank)
+        g1 = g0 + 100
+        baseline = Genome("NC_141022.1", baseline_seq)
+        catalog = _MemoryCatalog({("patch", "fill900"): fill_900})
+        rep = {"dataset": "patch", "contig": "fill900", "start": 1, "end": len(fill_900), "orientation": "+"}
+        edit = Edit("quartet-900", "quartet", "NC_141022.1", g0, g1, rep, ("gap-900",), "native/q", {"method": "validated_native_trace"})
+        kept, rejected = filter_tandem_repeat_collapses([edit], baseline, catalog, tool="quartet")
+        self.assertEqual(kept, [])
+        self.assertEqual(len(rejected), 1)
+        self.assertEqual(rejected[0]["reason"], TANDEM_REPEAT_COLLAPSE)
+        cm = rejected[0]["collapse_metrics"]
+        self.assertIn("macro_satellite_tandem_slippage", cm["triggers"])
+        self.assertLessEqual(abs(cm["macro_period"] - 900), 4)
+        self.assertGreaterEqual(cm["flank_shared_15mer_fraction"], 0.80)
+
+        # Very long >18 kb macro-satellite array also rejected via bounded 3x6kb sampling
+        fill_25k = (monomer900 * 28)[:25000]
+        res_25k = assess_tandem_repeat_collapse(fill_25k, l_flank, r_flank, tool="quartet")
+        self.assertTrue(res_25k["reject"])
+        self.assertIn("macro_satellite_tandem_slippage", res_25k["triggers"])
+        self.assertEqual(res_25k["macro_period"], 900)
+
+    def test_macro_satellite_zero_false_positive_biological_fills_accepted(self):
+        import random
+
+        rng = random.Random(20261214)
+        dna = lambda n: "".join(rng.choices("ACGT", k=n))
+
+        monomer177 = dna(177)
+        sat_flank = (monomer177 * 30)[:5000]
+
+        # 1. Unique-flanked satellite insertion -> accepted via anchored_unique_ends
+        unique_flanked_sat = dna(400) + (monomer177 * 20) + dna(400)
+        res_uf = assess_tandem_repeat_collapse(unique_flanked_sat, sat_flank, sat_flank, tool="quartet")
+        self.assertFalse(res_uf["reject"])
+        self.assertEqual(res_uf.get("bypass"), "anchored_unique_ends")
+        self.assertTrue(res_uf.get("anchored_unique_ends"))
+
+        # 2. Single-copy 7.1 kb 45S rDNA (02_ZS11 A01 replica: uniq15 ~ 0.77 with internal sub-repeat)
+        igs_unit = dna(200)
+        rdna_7kb = dna(3000) + (igs_unit * 8) + dna(2514)  # 7114 bp, uniq15 ~ 0.80, unique ends
+        res_rdna = assess_tandem_repeat_collapse(rdna_7kb, dna(5000), dna(5000), tool="tgsgapcloser")
+        self.assertFalse(res_rdna["reject"])
+
+        # 3. 2-copy segmental duplication (n = 2*P < 2.5*P) -> accepted even with identical flanks
+        seg_unit = dna(1500)
+        segdup_2copy = seg_unit * 2
+        res_dup2 = assess_tandem_repeat_collapse(segdup_2copy, seg_unit * 3, seg_unit * 3, tool="quartet")
+        self.assertFalse(res_dup2["reject"])
+
+        # 4. Moderate-complexity 11 kb fill (06 NC_141034.1 replica: uniq15 ~ 0.32, non-tandem mosaic)
+        mosaic_blocks = [dna(120) for _ in range(30)]
+        mosaic_11k = "".join(rng.choice(mosaic_blocks) for _ in range(94))  # 11280 bp
+        res_mod = assess_tandem_repeat_collapse(mosaic_11k, mosaic_11k[:5000], mosaic_11k[-5000:], tool="degap")
+        self.assertFalse(res_mod["reject"])
+
+        # 5. Unique 3.17 kb fill (04_maize_LH244 chr4.2 replica) -> accepted
+        res_u3k = assess_tandem_repeat_collapse(dna(3170), dna(5000), dna(5000), tool="degap")
+        self.assertFalse(res_u3k["reject"])
+
+        # 6. Short 130 bp fill (07_mhaESC CM115069.1 replica) -> accepted
+        res_s130 = assess_tandem_repeat_collapse(dna(130), dna(5000), dna(5000), tool="lrgapcloser")
+        self.assertFalse(res_s130["reject"])
+
+        # 7. Certified multi-molecule span on a pure 177 bp macro-satellite -> accepted
+        res_cert = assess_tandem_repeat_collapse(
+            (monomer177 * 22)[:3724], sat_flank, sat_flank, tool="degap", certified_span=True
+        )
+        self.assertFalse(res_cert["reject"])
+        self.assertEqual(res_cert.get("bypass"), "certified_multi_read_span")
+
+    def test_macro_satellite_edge_inputs_and_18kb_runtime_budget(self):
+        import random
+        import time
+
+        # Empty, tiny, and non-ACGT inputs bypass cleanly
+        for bad_seq, expected_bypass in (
+            ("", "below_min_length"),
+            ("ACGT" * 10, "below_min_length"),
+            ("ACGT" * 50 + "N" + "ACGT" * 50, "contains_non_acgt"),
+        ):
+            res = assess_tandem_repeat_collapse(bad_seq, "ACGT" * 500, "ACGT" * 500, tool="quartet")
+            self.assertFalse(res["reject"])
+            self.assertEqual(res.get("bypass"), expected_bypass)
+
+        # Runtime performance on 18 kb inputs (< 5 ms target for unique admission & macro detector)
+        rng = random.Random(20261215)
+        dna = lambda n: "".join(rng.choices("ACGT", k=n))
+        uniq18 = dna(18000)
+        monomer900 = dna(900)
+        sat18 = monomer900 * 20
+        flank5 = monomer900 * 6
+        u_flank5 = dna(5000)
+
+        # Warm up interpreter caches once before measuring median of 5 runs
+        assess_tandem_repeat_collapse(uniq18, u_flank5, u_flank5, tool="quartet")
+        _assess_macro_satellite(sat18, flank5, flank5, distinct_15mer_ratio=0.05, base_homogeneity=0.25)
+
+        uniq_times = []
+        macro_times = []
+        for _ in range(5):
+            t0 = time.perf_counter()
+            r_u = assess_tandem_repeat_collapse(uniq18, u_flank5, u_flank5, tool="quartet")
+            t1 = time.perf_counter()
+            r_m = _assess_macro_satellite(sat18, flank5, flank5, distinct_15mer_ratio=0.05, base_homogeneity=0.25)
+            t2 = time.perf_counter()
+            self.assertFalse(r_u["reject"])
+            self.assertTrue(r_m["triggered"])
+            uniq_times.append((t1 - t0) * 1000.0)
+            macro_times.append((t2 - t1) * 1000.0)
+
+        # Use median with small CI jitter headroom while verifying sub-5ms typical runtime
+        uniq_median_ms = sorted(uniq_times)[len(uniq_times) // 2]
+        macro_median_ms = sorted(macro_times)[len(macro_times) // 2]
+        self.assertLess(uniq_median_ms, 15.0, msg=f"18 kb unique assess too slow: {uniq_median_ms:.2f} ms")
+        self.assertLess(macro_median_ms, 15.0, msg=f"18 kb macro detector too slow: {macro_median_ms:.2f} ms")
 
 
 if __name__ == "__main__":

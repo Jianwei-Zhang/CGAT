@@ -20,8 +20,13 @@ TANDEM_REPEAT_COLLAPSE = "suspect_tandem_repeat_collapse"
 MIN_COLLAPSE_CHECK_BP = 80
 MAX_COLLAPSE_PERIOD = 60
 COLLAPSE_FLANK_BP = 2000
+MACRO_FLANK_BP = 5000
 COLLAPSE_WINDOW_BP = 400
 COLLAPSE_ANCHOR_BP = 250
+MACRO_MIN_PERIOD = 13
+MACRO_MAX_PERIOD = 5000
+MACRO_MAX_DISTINCT_15MER_RATIO = 0.65
+MACRO_MIN_COPIES = 2.5
 _MAX_FULL_INSPECT_BP = 64000
 _SAMPLE_SLICE_BP = 10000
 _STR_COMP = str.maketrans("ACGT", "TGCA")
@@ -461,6 +466,14 @@ def _sample_windows(seq: str, *, window_bp: int = COLLAPSE_WINDOW_BP, max_window
     return [seq[s : s + window_bp] for s in starts]
 
 
+def _bounded_sample_parts(seq: str) -> list[str]:
+    n = len(seq)
+    if n > 18000:
+        mid = max(0, (n - 6000) // 2)
+        return [seq[:6000], seq[mid : mid + 6000], seq[-6000:]]
+    return [seq]
+
+
 def sequence_repeat_profile(seq: str, *, max_period: int = MAX_COLLAPSE_PERIOD) -> dict:
     """Compute deterministic low-complexity, STR, and tandem-periodicity profile."""
     clean = seq.upper()
@@ -479,11 +492,7 @@ def sequence_repeat_profile(seq: str, *, max_period: int = MAX_COLLAPSE_PERIOD) 
             "top_canon_5mers": (),
         }
     # For very long sequences, compute global k-mer stats on bounded left/mid/right slices.
-    if n > 18000:
-        mid = max(0, (n - 6000) // 2)
-        kmer_parts = [clean[:6000], clean[mid : mid + 6000], clean[-6000:]]
-    else:
-        kmer_parts = [clean]
+    kmer_parts = _bounded_sample_parts(clean)
     c5: Counter = Counter()
     canon5: Counter = Counter()
     total5 = 0
@@ -547,7 +556,7 @@ def _is_clean_unique_window(seq: str) -> bool:
 
 
 def _has_unique_end_anchors(seq: str, *, anchor_bp: int = COLLAPSE_ANCHOR_BP) -> bool:
-    """Return True if both left and right fill ends contain a clean unique >=250 bp anchor."""
+    """Return True if both fill ends contain a >=250 bp anchor unique both locally and across the fill."""
     n = len(seq)
     if n < 2 * anchor_bp:
         return False
@@ -555,15 +564,285 @@ def _has_unique_end_anchors(seq: str, *, anchor_bp: int = COLLAPSE_ANCHOR_BP) ->
     left_zone = seq[: min(n // 2, 1000)]
     right_zone = seq[max(n // 2, n - 1000) :]
 
-    def _zone_has_clean(zone: str) -> bool:
+    def _zone_starts(zone: str) -> list[int]:
         if len(zone) < anchor_bp:
-            return False
+            return []
         starts = list(range(0, len(zone) - anchor_bp + 1, step))
         if starts[-1] != len(zone) - anchor_bp:
             starts.append(len(zone) - anchor_bp)
-        return any(_is_clean_unique_window(zone[s : s + anchor_bp]) for s in starts)
+        return starts
 
-    return _zone_has_clean(left_zone) and _zone_has_clean(right_zone)
+    def _first_clean(zone: str, starts: list[int]) -> tuple[int, str] | None:
+        for idx, s in enumerate(starts):
+            w = zone[s : s + anchor_bp]
+            if _is_clean_unique_window(w):
+                return idx, w
+        return None
+
+    l_starts = _zone_starts(left_zone)
+    l_first = _first_clean(left_zone, l_starts)
+    if l_first is None:
+        return False
+    r_starts = _zone_starts(right_zone)
+    r_first = _first_clean(right_zone, r_starts)
+    if r_first is None:
+        return False
+
+    # A locally clean 250 bp window is NOT a valid unique anchor if its 15-mers
+    # are repeated across the fill (e.g. a >=250 bp macro-satellite monomer array).
+    k15_counts = Counter(
+        part[i : i + 15]
+        for part in _bounded_sample_parts(seq)
+        for i in range(len(part) - 14)
+    )
+
+    def _is_globally_unique(win: str) -> bool:
+        n15 = len(win) - 14
+        if n15 <= 0:
+            return False
+        uniq = sum(1 for i in range(n15) if k15_counts[win[i : i + 15]] == 1)
+        return (uniq / n15) >= 0.80
+
+    def _zone_has_global_unique(zone: str, starts: list[int], first: tuple[int, str]) -> bool:
+        first_idx, first_win = first
+        if _is_globally_unique(first_win):
+            return True
+        for s in starts[first_idx + 1 :]:
+            w = zone[s : s + anchor_bp]
+            if _is_clean_unique_window(w) and _is_globally_unique(w):
+                return True
+        return False
+
+    return _zone_has_global_unique(left_zone, l_starts, l_first) and _zone_has_global_unique(right_zone, r_starts, r_first)
+
+
+def _extract_adjacent_acgt(flank_seq: str, side: str, max_bp: int) -> str:
+    clean = flank_seq.upper()
+    match = re.search(r"[ACGT]+$", clean) if side == "left" else re.match(r"[ACGT]+", clean)
+    adj = match.group(0) if match else ""
+    if not adj:
+        return ""
+    return adj[-max_bp:] if side == "left" else adj[:max_bp]
+
+
+def _macro_period_match(parts: list[str], period: int) -> tuple[float, float]:
+    """Return (mean_block_identity, high_block_fraction) at lag `period` with local indel tolerance."""
+    tol = min(6, max(2, period // 250))
+    valid_parts = [p for p in parts if len(p) >= period + 15]
+    if not valid_parts:
+        return 0.0, 0.0
+    blocks_per_part = max(1, 24 // len(valid_parts))
+    scores: list[float] = []
+    for part in valid_parts:
+        m = len(part)
+        block_len = min(50, max(15, m - period - tol))
+        eff_tol = min(tol, max(0, m - period - block_len))
+        max_start = m - period - eff_tol - block_len
+        if max_start < 0:
+            continue
+        if max_start == 0:
+            starts = [0]
+        else:
+            n_pts = min(blocks_per_part, max_start + 1)
+            if n_pts == 1:
+                starts = [0]
+            else:
+                starts = [int(round(k * max_start / (n_pts - 1))) for k in range(n_pts)]
+        offsets = [0]
+        for d in range(1, eff_tol + 1):
+            offsets.append(d)
+            offsets.append(-d)
+        for i in starts:
+            a = part[i : i + block_len]
+            best = 0
+            base_j = i + period
+            for off in offsets:
+                j = base_j + off
+                if j < 0 or j + block_len > m:
+                    continue
+                b = part[j : j + block_len]
+                matches = sum(x == y for x, y in zip(a, b))
+                if matches > best:
+                    best = matches
+                    if best == block_len:
+                        break
+            scores.append(best / block_len)
+    if not scores:
+        return 0.0, 0.0
+    mean_id = sum(scores) / len(scores)
+    high_frac = sum(1 for s in scores if s >= 0.70) / len(scores)
+    return mean_id, high_frac
+
+
+def _flank_shared_15mer_fraction(
+    flank_seq: str,
+    side: str,
+    fill_rep_canon: set[str],
+    fill_rep_both: set[str],
+) -> float:
+    if not fill_rep_canon:
+        return 0.0
+    adj = _extract_adjacent_acgt(flank_seq, side, MACRO_FLANK_BP)
+    if len(adj) < 60:
+        return 0.0
+    rc_adj = adj.translate(_STR_COMP)[::-1]
+    n15 = len(adj) - 14
+    flank_both = {adj[i : i + 15] for i in range(n15)}
+    flank_both.update(rc_adj[i : i + 15] for i in range(n15))
+    fill_cov = len(fill_rep_canon & flank_both) / len(fill_rep_canon)
+
+    tip_cov = 0.0
+    tip = adj[-500:] if side == "left" else adj[:500]
+    if len(tip) >= 100:
+        tip_n15 = len(tip) - 14
+        tip_hits = sum(1 for i in range(tip_n15) if tip[i : i + 15] in fill_rep_both)
+        if tip_hits >= 45:
+            tip_cov = tip_hits / tip_n15
+    return max(fill_cov, tip_cov)
+
+
+def _assess_macro_satellite(
+    clean: str,
+    left_flank: str,
+    right_flank: str,
+    *,
+    distinct_15mer_ratio: float,
+    base_homogeneity: float,
+) -> dict:
+    """Detect O(N) macro-satellite / long-monomer (>=13..5000 bp) tandem slippage."""
+    empty = {
+        "triggered": False,
+        "macro_period": 0,
+        "macro_copies": 0.0,
+        "macro_match_fraction": 0.0,
+        "flank_shared_15mer_fraction": 0.0,
+    }
+    n = len(clean)
+    if n < MIN_COLLAPSE_CHECK_BP or distinct_15mer_ratio > MACRO_MAX_DISTINCT_15MER_RATIO:
+        return empty
+
+    parts = _bounded_sample_parts(clean)
+    delta_counts = [0] * (MACRO_MAX_PERIOD + 1)
+    last_pos: dict[str, int] = {}
+    lp_get = last_pos.get
+    rep_global: set[str] = set()
+    rep_add = rep_global.add
+    # Separate slice coordinates by a stride > MACRO_MAX_PERIOD so a single dict
+    # tracks global repetition while preventing cross-slice spacing artifacts.
+    part_stride = 100000
+    for p_idx, part in enumerate(parts):
+        m = len(part)
+        if m < 15:
+            continue
+        base = p_idx * part_stride
+        for i in range(m - 14):
+            km = part[i : i + 15]
+            pos = base + i
+            prev = lp_get(km)
+            if prev is not None:
+                rep_add(km)
+                delta = pos - prev
+                if MACRO_MIN_PERIOD <= delta <= MACRO_MAX_PERIOD:
+                    delta_counts[delta] += 1
+            last_pos[km] = pos
+
+    if len(rep_global) < 10:
+        return empty
+
+    nonzero_deltas = [
+        (cnt, d)
+        for d, cnt in enumerate(delta_counts)
+        if cnt > 0 and n >= MACRO_MIN_COPIES * d
+    ]
+    if not nonzero_deltas:
+        return empty
+    nonzero_deltas.sort(reverse=True)
+    top_deltas = [d for _, d in nonzero_deltas[:250]]
+
+    scored_peaks: list[tuple[int, int]] = []
+    for d in top_deltas:
+        bin_r = 2 if d < 750 else 4
+        lo = max(MACRO_MIN_PERIOD, d - bin_r)
+        hi = min(MACRO_MAX_PERIOD, d + bin_r)
+        weight = sum(delta_counts[lo : hi + 1])
+        scored_peaks.append((weight, d))
+    scored_peaks.sort(key=lambda item: (-item[0], item[1]))
+
+    candidates: list[int] = []
+    for _, d in scored_peaks:
+        sep = max(6, d // 20)
+        if all(abs(d - existing) > sep for existing in candidates):
+            candidates.append(d)
+            if len(candidates) >= 5:
+                break
+    primary = candidates[0]
+    for div in (2, 3, 4):
+        sub = round(primary / div)
+        if sub >= MACRO_MIN_PERIOD and n >= MACRO_MIN_COPIES * sub:
+            lo = max(MACRO_MIN_PERIOD, sub - 4)
+            hi = min(MACRO_MAX_PERIOD, sub + 4)
+            if any(delta_counts[lo : hi + 1]) and all(
+                abs(sub - existing) > max(4, sub // 20) for existing in candidates
+            ):
+                candidates.append(sub)
+
+    evaluated: list[tuple[int, float, float]] = []
+    for p in candidates:
+        mean_id, high_frac = _macro_period_match(parts, p)
+        evaluated.append((p, mean_id, high_frac))
+
+    passing = [
+        (p, mean_id, high_frac)
+        for p, mean_id, high_frac in evaluated
+        if mean_id >= 0.72 and (mean_id - base_homogeneity) >= 0.35 and high_frac >= 0.70
+    ]
+    if passing:
+        best_p, best_mean, best_high = max(passing, key=lambda item: (item[1], -item[0]))
+        for q, q_mean, _ in sorted(passing, key=lambda item: item[0]):
+            if q >= best_p:
+                break
+            mult = round(best_p / q)
+            if mult >= 2 and abs(best_p - mult * q) <= max(2, mult * 2):
+                if q_mean >= best_mean - 0.05 and q_mean >= 0.75:
+                    best_p, best_mean = q, q_mean
+                    break
+        period_ok = True
+    else:
+        best_p, best_mean, _ = max(evaluated, key=lambda item: (item[1], -item[0]))
+        period_ok = False
+
+    copies = n / best_p if best_p > 0 else 0.0
+    if not period_ok:
+        return {
+            "triggered": False,
+            "macro_period": best_p,
+            "macro_copies": round(copies, 2),
+            "macro_match_fraction": round(best_mean, 4),
+            "flank_shared_15mer_fraction": 0.0,
+        }
+
+    fill_rep_canon: set[str] = set()
+    fill_rep_both: set[str] = set(rep_global)
+    for km in rep_global:
+        rc = km.translate(_STR_COMP)[::-1]
+        fill_rep_both.add(rc)
+        fill_rep_canon.add(km if km <= rc else rc)
+
+    left_shared = _flank_shared_15mer_fraction(left_flank, "left", fill_rep_canon, fill_rep_both)
+    right_shared = _flank_shared_15mer_fraction(right_flank, "right", fill_rep_canon, fill_rep_both)
+    flank_shared = max(left_shared, right_shared)
+
+    flank_ok = (
+        flank_shared >= 0.40
+        or (distinct_15mer_ratio <= 0.12 and best_mean >= 0.75 and flank_shared >= 0.25)
+    )
+    return {
+        "triggered": bool(flank_ok),
+        "macro_period": best_p,
+        "macro_copies": round(copies, 2),
+        "macro_match_fraction": round(best_mean, 4),
+        "flank_shared_15mer_fraction": round(flank_shared, 4),
+    }
 
 
 def _assess_flank(flank_seq: str, side: str, fill_top_canon: set[str], fill_period: int) -> dict:
@@ -724,6 +1003,24 @@ def assess_tandem_repeat_collapse(
         )
     )
 
+    # Trigger 3: Macro-satellite / long-monomer tandem slippage (13..5000 bp monomers).
+    if intrinsic_str or intrinsic_monomer:
+        macro_info = {
+            "triggered": False,
+            "macro_period": 0,
+            "macro_copies": 0.0,
+            "macro_match_fraction": 0.0,
+            "flank_shared_15mer_fraction": 0.0,
+        }
+    else:
+        macro_info = _assess_macro_satellite(
+            clean,
+            left_flank,
+            right_flank,
+            distinct_15mer_ratio=prof["distinct_15mer_ratio"],
+            base_homogeneity=prof["base_homogeneity"],
+        )
+
     triggers = []
     if intrinsic_str:
         triggers.append("intrinsic_str_or_low_complexity")
@@ -731,6 +1028,8 @@ def assess_tandem_repeat_collapse(
         triggers.append("intrinsic_tandem_periodicity")
     if flank_slippage:
         triggers.append("shared_motif_tandem_flank_slippage")
+    if macro_info["triggered"]:
+        triggers.append("macro_satellite_tandem_slippage")
 
     reject = bool(triggers)
     return {
@@ -745,6 +1044,10 @@ def assess_tandem_repeat_collapse(
         "right_flank": r_info,
         "repetitive_flanks": rep_flanks,
         "shared_motif_flanks": shared_flanks,
+        "macro_period": macro_info["macro_period"],
+        "macro_copies": macro_info["macro_copies"],
+        "macro_match_fraction": macro_info["macro_match_fraction"],
+        "flank_shared_15mer_fraction": macro_info["flank_shared_15mer_fraction"],
     }
 
 
@@ -767,7 +1070,7 @@ def filter_tandem_repeat_collapses(
     catalog,
     *,
     tool: str | None = None,
-    flank_bp: int = COLLAPSE_FLANK_BP,
+    flank_bp: int = MACRO_FLANK_BP,
 ) -> tuple[list[Edit], list[dict]]:
     """Reject uncertified gap fills dominated by tandem repeats / microsatellites."""
     if not edits:
