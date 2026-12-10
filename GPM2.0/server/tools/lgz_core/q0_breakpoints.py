@@ -14,6 +14,10 @@ MAX_INTERNAL_COLLAPSE_BRACKET_BP = 75_000
 INTERNAL_COLLAPSE_KIND = "internal_collapse_deletion"
 INTRA_REARRANGEMENT_KIND = "intra_rearrangement"
 WIDE_TRANSLOCATION_KIND = "wide_bracket_translocation"
+ULTRA_WIDE_BRACKET_BP = 30_000
+ULTRA_WIDE_MIN_CONTROLS_EACH = 3
+ULTRA_WIDE_MIN_CONTROLS_TOTAL = 6
+ULTRA_WIDE_MIN_ALT_EACH = 10
 
 # Cross-chromosome junctions carrying two large collinear arms are admitted on raw-read
 # evidence alone. Assembly agreement is not independent corroboration, so requiring two
@@ -42,7 +46,17 @@ def is_junction_admitted(
     """Single source of truth for per-junction admission shared by producer and validator."""
     is_wide_bracket = is_internal_collapse or is_intra_rearrangement or is_wide_translocation
     max_bracket = MAX_INTERNAL_COLLAPSE_BRACKET_BP if is_wide_bracket else MAX_BRACKET_BP
-    if bracket_bp > max_bracket or not powered or min(left_controls, right_controls) < 5:
+    ultra_wide_controls_ok = (
+        is_wide_bracket
+        and not read_evidence
+        and bracket_bp > ULTRA_WIDE_BRACKET_BP
+        and credible_spans == 0
+        and min(left_controls, right_controls) >= ULTRA_WIDE_MIN_CONTROLS_EACH
+        and (left_controls + right_controls) >= ULTRA_WIDE_MIN_CONTROLS_TOTAL
+        and min(left_alternative, right_alternative) >= ULTRA_WIDE_MIN_ALT_EACH
+    )
+    controls_ok = (min(left_controls, right_controls) >= 5) or ultra_wide_controls_ok
+    if bracket_bp > max_bracket or not powered or not controls_ok:
         return False
     if read_evidence:
         # Agreeing assemblies are not dissent: the read assay alone decides this join.

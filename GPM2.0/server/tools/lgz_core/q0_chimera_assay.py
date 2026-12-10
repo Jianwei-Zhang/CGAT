@@ -74,6 +74,10 @@ from .q0_breakpoints import (
     MIN_READ_EVIDENCE_ARM_BP,
     READ_EVIDENCE_ADMISSION,
     SCHEMA,
+    ULTRA_WIDE_BRACKET_BP,
+    ULTRA_WIDE_MIN_ALT_EACH,
+    ULTRA_WIDE_MIN_CONTROLS_EACH,
+    ULTRA_WIDE_MIN_CONTROLS_TOTAL,
     WIDE_TRANSLOCATION_KIND,
     arms,
     is_junction_admitted,
@@ -2962,11 +2966,23 @@ def score_junction_alignments(
     if breaker_reason is None and max(left_controls, right_controls) > cfg.max_control_depth:
         breaker_reason = "excessive_control_depth"
 
+    has_ont_lib = any(p == "map-ont" for p in library_presets)
+    ultra_wide_ont_powered = (
+        has_ont_lib
+        and bracket_bp > ULTRA_WIDE_BRACKET_BP
+        and credible_spans == 0
+        and min(left_controls, right_controls) >= ULTRA_WIDE_MIN_CONTROLS_EACH
+        and (left_controls + right_controls) >= ULTRA_WIDE_MIN_CONTROLS_TOTAL
+        and min(left_alternative, right_alternative) >= ULTRA_WIDE_MIN_ALT_EACH
+    )
     powered = (
         breaker_reason is None
         and (ctrl_L is not None or ctrlL_out_ok)
         and (ctrl_R is not None or ctrlR_out_ok)
-        and min(left_controls, right_controls) >= cfg.min_controls_powered
+        and (
+            min(left_controls, right_controls) >= cfg.min_controls_powered
+            or ultra_wide_ont_powered
+        )
     )
     evidence_payload = {
         "spec": asdict(spec),
