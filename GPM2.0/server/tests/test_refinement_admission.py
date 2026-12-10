@@ -11,6 +11,9 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from server.tools.refinement_admission import (
+    MACRO_EXACT_MATCH_FRACTION,
+    MACRO_EXACT_MAX_DISTINCT_15MER_RATIO,
+    MACRO_HOMOGENIZED_DISTINCT_15MER_RATIO,
     MACRO_MAX_DISTINCT_15MER_RATIO,
     TANDEM_REPEAT_COLLAPSE,
     _assess_macro_satellite,
@@ -654,45 +657,107 @@ class RefinementAdmissionTests(unittest.TestCase):
         self.assertGreaterEqual(res_826["macro_match_fraction"], 0.90)
         self.assertGreaterEqual(res_826["flank_shared_15mer_fraction"], 0.90)
 
-    def test_macro_distinct_15mer_ratio_boundary_precision(self):
-        """Homogenized macro-satellite below 0.22 triggers; diverged VNTR above 0.22 passes."""
+    def test_exact_low_copy_and_long_monomer_macro_satellites_rejected_while_2copy_accepted(self):
+        """Regression for exact 3-4-copy and long-monomer satellite arrays vs 2-copy duplications."""
         import random
 
-        self.assertEqual(MACRO_MAX_DISTINCT_15MER_RATIO, 0.22)
-        rng = random.Random(20261222)
-        dna = lambda n: "".join(rng.choices("ACGT", k=n))
+        for period, copies, min_u15 in (
+            (826, 3, 0.30),
+            (826, 4, 0.24),
+            (4500, 20, 0.24),
+        ):
+            monomer = "".join(random.Random(42).choices("ACGT", k=period))
+            fill = monomer * copies
+            flank = (monomer * 8)[:5000]
+            self.assertFalse(_has_unique_end_anchors(fill))
+            res = assess_tandem_repeat_collapse(fill, flank, flank, tool="quartet")
+            self.assertTrue(res["reject"], msg=f"Exact {period} bp x {copies} was not rejected: {res}")
+            self.assertEqual(res["reason"], TANDEM_REPEAT_COLLAPSE)
+            self.assertEqual(res["triggers"], ["macro_satellite_tandem_slippage"])
+            self.assertGreaterEqual(res["fill"]["distinct_15mer_ratio"], min_u15)
+            self.assertEqual(res["macro_period"], period)
+            self.assertGreaterEqual(res["macro_match_fraction"], 0.99)
+            self.assertGreaterEqual(res["flank_shared_15mer_fraction"], 0.99)
 
-        def mutate(seq, sub_rate):
-            return "".join(
-                rng.choice([b for b in "ACGT" if b != ch]) if rng.random() < sub_rate else ch
+        # 2-copy exact duplication (copies = 2.0 < MACRO_MIN_COPIES = 2.5) must remain accepted.
+        monomer_826 = "".join(random.Random(42).choices("ACGT", k=826))
+        flank_826 = (monomer_826 * 8)[:5000]
+        res_2copy = assess_tandem_repeat_collapse(monomer_826 * 2, flank_826, flank_826, tool="quartet")
+        self.assertFalse(res_2copy["reject"], msg=f"Exact 826 bp x 2 duplication rejected: {res_2copy}")
+        self.assertIsNone(res_2copy["reason"])
+        self.assertEqual(res_2copy["triggers"], [])
+
+    def test_macro_distinct_15mer_ratio_boundary_precision(self):
+        """Verify both branches of the macro-satellite homogenization gate cleanly."""
+        import random
+
+        self.assertEqual(MACRO_MAX_DISTINCT_15MER_RATIO, 0.65)
+        self.assertEqual(MACRO_HOMOGENIZED_DISTINCT_15MER_RATIO, 0.22)
+        self.assertEqual(MACRO_EXACT_MATCH_FRACTION, 0.90)
+        self.assertEqual(MACRO_EXACT_MAX_DISTINCT_15MER_RATIO, 0.45)
+
+        def make_mutator(seed):
+            rng = random.Random(seed)
+            dna = lambda n: "".join(rng.choices("ACGT", k=n))
+            mut = lambda seq, rate: "".join(
+                rng.choice([b for b in "ACGT" if b != ch]) if rng.random() < rate else ch
                 for ch in seq
             )
+            return rng, dna, mut
 
-        m300 = dna(300)
-        # Just below 0.22 (~0.18-0.21) -> must reject via macro_satellite_tandem_slippage
-        fill_below = "".join(mutate(m300, 0.009) for _ in range(18))[:5400]
-        flank_below = "".join(mutate(m300, 0.009) for _ in range(17))[:5000]
-        self.assertFalse(_has_unique_end_anchors(fill_below))
-        res_below = assess_tandem_repeat_collapse(fill_below, flank_below, flank_below, tool="quartet")
-        self.assertGreaterEqual(res_below["fill"]["distinct_15mer_ratio"], 0.18)
-        self.assertLessEqual(res_below["fill"]["distinct_15mer_ratio"], 0.21)
-        self.assertTrue(res_below["reject"])
-        self.assertEqual(res_below["reason"], TANDEM_REPEAT_COLLAPSE)
-        self.assertEqual(res_below["triggers"], ["macro_satellite_tandem_slippage"])
+        # 1. Branch 1 (u15 <= 0.22 with moderate match < 0.90) -> REJECTED
+        rng1, dna1, mut1 = make_mutator(20261224)
+        anc150 = dna1(150)
+        sub5 = [mut1(anc150, 0.09) for _ in range(5)]
+        fill_b1 = "".join(rng1.choice(sub5) for _ in range(60))
+        flank_b1 = "".join(rng1.choice(sub5) for _ in range(34))
+        self.assertFalse(_has_unique_end_anchors(fill_b1))
+        res_b1 = assess_tandem_repeat_collapse(fill_b1, flank_b1, flank_b1, tool="quartet")
+        self.assertLessEqual(res_b1["fill"]["distinct_15mer_ratio"], MACRO_HOMOGENIZED_DISTINCT_15MER_RATIO)
+        self.assertLess(res_b1["macro_match_fraction"], MACRO_EXACT_MATCH_FRACTION)
+        self.assertTrue(res_b1["reject"])
+        self.assertEqual(res_b1["reason"], TANDEM_REPEAT_COLLAPSE)
+        self.assertEqual(res_b1["triggers"], ["macro_satellite_tandem_slippage"])
 
-        # Just above 0.22 (~0.26-0.35) -> must pass even with identical 300 bp period and shared flanks
-        fill_above = "".join(mutate(m300, 0.017) for _ in range(18))[:5400]
-        flank_above = "".join(mutate(m300, 0.017) for _ in range(17))[:5000]
-        self.assertFalse(_has_unique_end_anchors(fill_above))
-        mean300, high300 = _macro_period_match(_bounded_sample_parts(fill_above), 300)
-        self.assertGreaterEqual(mean300, 0.90)
-        self.assertGreaterEqual(high300, 0.70)
-        res_above = assess_tandem_repeat_collapse(fill_above, flank_above, flank_above, tool="quartet")
-        self.assertGreaterEqual(res_above["fill"]["distinct_15mer_ratio"], 0.26)
-        self.assertLessEqual(res_above["fill"]["distinct_15mer_ratio"], 0.35)
-        self.assertFalse(res_above["reject"])
-        self.assertIsNone(res_above["reason"])
-        self.assertEqual(res_above["triggers"], [])
+        # 2. Diverged VNTR failing both branches (0.22 < u15 <= 0.45 AND match < 0.90) -> ACCEPTED
+        rng2, dna2, mut2 = make_mutator(20261223)
+        anc200 = dna2(200)
+        sub14 = [mut2(anc200, 0.08) for _ in range(14)]
+        fill_div = "".join(mut2(rng2.choice(sub14), 0.005) for _ in range(45))
+        flank_div = "".join(mut2(rng2.choice(sub14), 0.005) for _ in range(25))
+        self.assertFalse(_has_unique_end_anchors(fill_div))
+        res_div = assess_tandem_repeat_collapse(fill_div, flank_div, flank_div, tool="quartet")
+        self.assertGreater(res_div["fill"]["distinct_15mer_ratio"], MACRO_HOMOGENIZED_DISTINCT_15MER_RATIO)
+        self.assertLessEqual(res_div["fill"]["distinct_15mer_ratio"], MACRO_EXACT_MAX_DISTINCT_15MER_RATIO)
+        self.assertLess(res_div["macro_match_fraction"], MACRO_EXACT_MATCH_FRACTION)
+        self.assertFalse(res_div["reject"])
+        self.assertIsNone(res_div["reason"])
+        self.assertEqual(res_div["triggers"], [])
+
+        # 3. Branch 2 PASS (0.22 < u15 <= 0.45 AND match >= 0.90) -> REJECTED
+        m300 = dna2(300)
+        fill_b2_in = "".join(mut2(m300, 0.017) for _ in range(18))[:5400]
+        flank_b2_in = "".join(mut2(m300, 0.017) for _ in range(17))[:5000]
+        self.assertFalse(_has_unique_end_anchors(fill_b2_in))
+        res_b2_in = assess_tandem_repeat_collapse(fill_b2_in, flank_b2_in, flank_b2_in, tool="quartet")
+        self.assertGreater(res_b2_in["fill"]["distinct_15mer_ratio"], MACRO_HOMOGENIZED_DISTINCT_15MER_RATIO)
+        self.assertLessEqual(res_b2_in["fill"]["distinct_15mer_ratio"], MACRO_EXACT_MAX_DISTINCT_15MER_RATIO)
+        self.assertGreaterEqual(res_b2_in["macro_match_fraction"], MACRO_EXACT_MATCH_FRACTION)
+        self.assertTrue(res_b2_in["reject"])
+        self.assertEqual(res_b2_in["reason"], TANDEM_REPEAT_COLLAPSE)
+        self.assertEqual(res_b2_in["triggers"], ["macro_satellite_tandem_slippage"])
+
+        # 4. Branch 2 UPPER BOUND (u15 > 0.45 even with match >= 0.90) -> ACCEPTED
+        fill_b2_out = "".join(mut2(m300, 0.036) for _ in range(18))[:5400]
+        flank_b2_out = "".join(mut2(m300, 0.036) for _ in range(17))[:5000]
+        self.assertFalse(_has_unique_end_anchors(fill_b2_out))
+        res_b2_out = assess_tandem_repeat_collapse(fill_b2_out, flank_b2_out, flank_b2_out, tool="quartet")
+        self.assertGreater(res_b2_out["fill"]["distinct_15mer_ratio"], MACRO_EXACT_MAX_DISTINCT_15MER_RATIO)
+        self.assertLessEqual(res_b2_out["fill"]["distinct_15mer_ratio"], MACRO_MAX_DISTINCT_15MER_RATIO)
+        self.assertGreaterEqual(res_b2_out["macro_match_fraction"], MACRO_EXACT_MATCH_FRACTION)
+        self.assertFalse(res_b2_out["reject"])
+        self.assertIsNone(res_b2_out["reason"])
+        self.assertEqual(res_b2_out["triggers"], [])
 
     def test_macro_satellite_edge_inputs_and_18kb_runtime_budget(self):
         import random
