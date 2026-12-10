@@ -16,8 +16,9 @@ import sys
 try:
     from workspace_layout import automatic_dir, TOOL_DIRECTORIES, WorkspaceLayout, workspace_join
     from post_lgz_degap import digest
+    from project_minimap import project_policy
     from refinement_tools import load_lock, validate_runtime, fingerprint, equivalent_tool_runtime_sha256s
-    from refinement_recipes import select_reads
+    from refinement_recipes import select_reads, filtered_options
     from refinement_degap import ADAPTER_FILES as DEGAP_FILES
     from refinement_presets import effective as effective_degap
     from refinement_native import ADAPTER_FILES as NATIVE_FILES
@@ -30,8 +31,9 @@ try:
 except ModuleNotFoundError:
     from .workspace_layout import automatic_dir, TOOL_DIRECTORIES, WorkspaceLayout, workspace_join
     from .post_lgz_degap import digest
+    from .project_minimap import project_policy
     from .refinement_tools import load_lock, validate_runtime, fingerprint, equivalent_tool_runtime_sha256s
-    from .refinement_recipes import select_reads
+    from .refinement_recipes import select_reads, filtered_options
     from .refinement_degap import ADAPTER_FILES as DEGAP_FILES
     from .refinement_presets import effective as effective_degap
     from .refinement_native import ADAPTER_FILES as NATIVE_FILES
@@ -100,6 +102,48 @@ _COMPAT_TOOL_REVISIONS = {
     }),
 }
 
+_LEGACY_DEGAP_LOCK_PARAMETERS = {
+    "junction_policy": "bounded-read-backed-v4",
+    "max_flank_replacement_bp": 2000,
+}
+
+
+def _locked_recipe_matches(root, tool, selected_reads, recipe, execution, definition):
+    if recipe.get("version") != definition["version"]:
+        return False
+    if tool == "degap":
+        return recipe.get("lock_parameters", _LEGACY_DEGAP_LOCK_PARAMETERS) == definition.get("parameters", {})
+    skipped = execution.get("native_outcome") in {"no_remaining_gaps", "no_eligible_gaps"}
+    if skipped:
+        if recipe.get("parameters") != definition.get("parameters", {}):
+            return False
+        if "packaging_patches" in recipe and recipe["packaging_patches"] != definition.get("patches", []):
+            return False
+        if tool == "lrgapcloser" and "driver_patch" in recipe and recipe["driver_patch"] != definition.get("driver_patch"):
+            return False
+        return True
+    if recipe.get("packaging_patches", []) != definition.get("patches", []):
+        return False
+    if tool == "lrgapcloser":
+        if recipe.get("driver_patch") != definition.get("driver_patch"):
+            return False
+        expected_params = dict(definition.get("parameters", {}))
+    elif tool == "quartet":
+        fraction = project_policy(root).get("minimap_filter")
+        expected_params = dict(definition.get("parameters", {}))
+        if fraction:
+            expected_params["minimap"] = filtered_options(expected_params.get("minimap", "-x asm5"), fraction)
+    elif tool == "tgsgapcloser":
+        fraction = project_policy(root).get("minimap_filter")
+        mode = selected_reads["mode"]
+        expected_params = dict(definition.get("parameters", {}))
+        mode_params = dict(expected_params[mode])
+        mode_params["minimap"] = filtered_options(mode_params["minimap"], fraction)
+        expected_params[mode] = mode_params
+    else:
+        expected_params = dict(definition.get("parameters", {}))
+    return recipe.get("parameters") == expected_params
+
 
 def checked_artifact(root, relative, expected):
     if not isinstance(relative, str) or not relative or Path(relative).is_absolute() or ".." in Path(relative).parts:
@@ -110,7 +154,7 @@ def checked_artifact(root, relative, expected):
     return verify_sealed_file(path, expected)
 
 
-def validate_candidate(root, tool, groups, directory, runtime, lock):
+def validate_candidate(root, tool, groups, directory, runtime, lock, *, prefix=None):
     try:
         provenance_file = directory / "provenance.json"
         if provenance_file.is_symlink() or not provenance_file.resolve().is_relative_to(root):
@@ -137,13 +181,16 @@ def validate_candidate(root, tool, groups, directory, runtime, lock):
         definition = lock["tools"][tool]
         recorded_runtime = recipe.get("runtime_sha256")
         recorded_revision = recipe.get("revision")
+        resolved_prefix = Path(prefix or getattr(runtime, "_prefix", None) or sys.prefix).resolve()
         accepted_runtimes = (
-            equivalent_tool_runtime_sha256s(Path(sys.prefix).resolve(), runtime, tool)
+            equivalent_tool_runtime_sha256s(resolved_prefix, runtime, tool)
             | _COMPAT_RUNTIME_SHAS.get(tool, frozenset())
         )
+        selected_reads = select_reads(tool, groups)
         if (recipe.get("name", recipe.get("schema")) != definition["recipe"]
                 or (recorded_revision != definition["revision"] and recorded_revision not in _COMPAT_TOOL_REVISIONS.get(tool, ()))
-                or recorded_runtime not in accepted_runtimes):
+                or recorded_runtime not in accepted_runtimes
+                or not _locked_recipe_matches(root, tool, selected_reads, recipe, execution, definition)):
             return None
         if tool == "degap" and recipe.get("extension_parameters") != effective_degap(root):
             return None
@@ -200,7 +247,7 @@ def validate_candidate(root, tool, groups, directory, runtime, lock):
         if baseline.get("backbone_mode") == "user_supplied":
             from backbone_refinement import binding
             if provenance.get("backbone_admission") != binding(root): return None
-        selection = select_reads(tool, groups)["selected"]
+        selection = selected_reads["selected"]
         requested = [(kind, path) for kind in ("hifi", "ont") for path in selection[kind]]
         saved = recipe.get("reads", [])
         if requested != [(row["technology"], row["path"]) for row in saved]:
@@ -256,7 +303,7 @@ def validate_candidate(root, tool, groups, directory, runtime, lock):
         return None
 
 
-def find_completed(root, tool, groups):
+def find_completed(root, tool, groups, *, prefix=None):
     root = Path(root).resolve()
     code = TOOL_DIRECTORIES[tool]
     published = WorkspaceLayout.detect(root).path(f"05_final/{code}")
@@ -265,11 +312,11 @@ def find_completed(root, tool, groups):
     if not candidates:
         return None
     lock = load_lock()
-    runtime = validate_runtime(lock=lock, tool=tool)
+    runtime = validate_runtime(prefix=prefix, lock=lock, tool=tool)
     # Prefer the already published matching result; otherwise choose a stable
     # matching receipt. Never rank by gap count, genome size or apparent quality.
     for directory in candidates:
-        result = validate_candidate(root, tool, groups, directory, runtime, lock)
+        result = validate_candidate(root, tool, groups, directory, runtime, lock, prefix=prefix)
         if result:
             result["already_published"] = False
             if directory == published:

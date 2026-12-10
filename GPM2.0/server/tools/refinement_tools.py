@@ -50,6 +50,10 @@ class ToolError(ValueError):
     pass
 
 
+class _ReceiptDict(dict):
+    """Detailed runtime receipt dict carrying its validated environment prefix."""
+
+
 def digest(path):
     # Stable-content memo is process-local, never a persistent stat-only cache.
     # Shared orchestration avoids re-reading the same packages for each tool.
@@ -496,7 +500,8 @@ def validate_runtime(prefix=None, lock=None, tool=None):
         raise ToolError("unknown refinement tool")
     if strict_verify():
         saved = _normalized(_select(json.loads(path.read_bytes()), tool))
-        actual = collect_receipt(prefix, lock, tool)
+        actual = _ReceiptDict(collect_receipt(prefix, lock, tool))
+        actual._prefix = prefix
         if saved != actual:
             raise ToolError("refinement runtime receipt is stale or its content changed; rerun install.sh")
     else:
@@ -510,6 +515,7 @@ def validate_runtime(prefix=None, lock=None, tool=None):
             _check_entrypoint(prefix, lock, name, saved)
         actual = RuntimeIdentity(deepcopy(saved), index["digests"][tool or "all"])
         actual._tool_digests = dict(index.get("tool_digests") or {})
+        actual._prefix = prefix
     expected = (prefix / "bin/samtools").resolve()
     located = shutil.which("samtools")
     if not expected.is_file() or not os.access(expected, os.X_OK) or not located or Path(located).resolve() != expected:
@@ -590,7 +596,8 @@ def _archive_prior_receipt(prefix, target):
     for relative in ("share", "share/cgat-refinement", RECEIPTS_DIR):
         if (prefix / relative).is_symlink():
             raise ToolError("refinement runtime receipt archive directory must not be a symlink")
-    backup = safe_path(prefix, f"{RECEIPTS_DIR}/{old['lock_sha256']}.json")
+    normalized_old = _normalized(old)
+    backup = safe_path(prefix, f"{RECEIPTS_DIR}/{old['lock_sha256']}-{fingerprint(normalized_old)[:16]}.json")
     if backup.is_symlink():
         raise ToolError("refinement runtime receipt backup must not be a symlink")
     if backup.exists():
@@ -600,7 +607,7 @@ def _archive_prior_receipt(prefix, target):
             existing = json.loads(backup.read_bytes())
         except ValueError as error:
             raise ToolError("refinement runtime receipt backup was altered") from error
-        if not _is_valid_receipt(existing) or _normalized(existing) != _normalized(old):
+        if not _is_valid_receipt(existing) or _normalized(existing) != normalized_old:
             raise ToolError("refinement runtime receipt backup was altered")
         return
     backup.parent.mkdir(parents=True, exist_ok=True)

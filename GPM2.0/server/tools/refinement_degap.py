@@ -293,7 +293,9 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
             identities[path] = before
             reads_manifest.append({"technology": kind, "path": str(path), "sha256": sha256})
     parameters = effective_degap(root)
-    recipe = {"schema": RECIPE, "tool": "degap", "extension_parameters": parameters, "version": lock["tools"]["degap"]["version"], "revision": PIN,
+    recipe = {"schema": RECIPE, "tool": "degap", "extension_parameters": parameters,
+              "lock_parameters": lock["tools"]["degap"].get("parameters", {}),
+              "version": lock["tools"]["degap"]["version"], "revision": PIN,
               "engine_manifest_sha256": identity(engine_manifest), "runtime_sha256": identity(runtime),
               "tool_lock_sha256": identity(lock), "reads": reads_manifest,
               "baseline_source_files": catalog.baseline_bindings(), "baseline_sha256": digest(baseline_fasta), "baseline_final_path_sha256": baseline_digest,
@@ -410,10 +412,11 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
         input_hashes = {row["path"]: row["sha256"] for row in reads_manifest}
         input_hashes.update(dependencies)
         input_hashes[str(baseline_fasta)] = recipe["baseline_sha256"]
+        resolved_prefix = Path(getattr(runtime, "_prefix", None) or sys.prefix).resolve()
         completion = execute_native(root, native_invocation, recipe, paths, invocation, identities, verify_inputs,
                                     chromosomes=set(fasta.records), parameters=lock["tools"]["degap"].get("parameters", {}),
                                     input_hashes=input_hashes, prepared_files=[path for values in groups.values() for path in values],
-                                    equivalent_runtime_sha256s=equivalent_tool_runtime_sha256s(Path(sys.prefix).resolve(), runtime, "degap"))
+                                    equivalent_runtime_sha256s=equivalent_tool_runtime_sha256s(resolved_prefix, runtime, "degap"))
         native_artifacts.update(completion["result"]["artifacts"])
         native_summary = completion["result"]["native_assembly"]
         native_report = paths["03_native"] / "03.gap_filling/gap_filling_results.json"

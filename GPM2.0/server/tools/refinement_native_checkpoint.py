@@ -521,6 +521,8 @@ def find_completed(root, tool, native_binding, current_inputs, *, equivalent_run
                 actual = current_inputs.get(name)
                 if actual is None:
                     actual = digest(path) if strict_verify() else fast_digest(path)
+                    if actual != sha and not strict_verify():
+                        actual = digest(path)
                 if actual != sha or stat_key(path) != before:
                     raise PathError("native completion input changed")
                 identities[path] = before
