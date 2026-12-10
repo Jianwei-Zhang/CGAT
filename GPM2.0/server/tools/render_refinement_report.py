@@ -9,7 +9,9 @@ from collections import Counter, defaultdict
 from html import escape
 import hashlib
 import json
+import math
 from pathlib import Path
+import re
 from urllib.parse import quote
 
 try:
@@ -410,6 +412,23 @@ details.tree-node[open]>summary .tree-caret{transform:rotate(90deg)}
 .card-head h2{margin:0;font-size:1rem;font-family:var(--font-mono)}
 .reason-list{margin:.3rem 0;padding-left:1.15rem}
 .reason-list li{margin:.18rem 0;overflow-wrap:anywhere}
+.collapse-gate-box{margin:.65rem 0;padding:.72rem .88rem;border:1px solid var(--tone-err-line);border-left:3px solid var(--gen-rejected);border-radius:var(--radius-sm);background:var(--surface-subtle)}
+.collapse-gate-head{display:flex;align-items:center;justify-content:space-between;gap:.45rem .7rem;flex-wrap:wrap;margin-bottom:.42rem}
+.collapse-gate-title{display:inline-flex;align-items:center;gap:.42rem;flex-wrap:wrap;font-size:.86rem;font-weight:700;color:var(--text-primary)}
+.collapse-gate-desc{margin:0 0 .45rem;font-size:.82rem;line-height:1.5;color:var(--text-secondary)}
+.collapse-kpi-row{display:flex;flex-wrap:wrap;gap:.4rem .48rem;margin:.45rem 0}
+.collapse-kpi{display:inline-flex;flex-direction:column;gap:.06rem;padding:.28rem .58rem;border-radius:var(--radius-sm);border:1px solid var(--border-default);background:var(--surface-panel);min-width:92px}
+.collapse-kpi.is-alert{border-color:var(--tone-err-line);background:var(--tone-err-bg)}
+.collapse-kpi.is-warn{border-color:var(--tone-warn-line);background:var(--tone-warn-bg)}
+.collapse-kpi small{font-size:.71rem;color:var(--text-muted);line-height:1.2}
+.collapse-kpi b{font-size:.82rem;color:var(--text-primary);font-weight:700;font-variant-numeric:tabular-nums;line-height:1.3}
+.collapse-kpi.is-alert b{color:var(--tone-err-ink)}
+.collapse-kpi.is-warn b{color:var(--tone-warn-ink)}
+.collapse-trigger-list{margin:.45rem 0;padding-left:1.1rem;display:flex;flex-direction:column;gap:.3rem;font-size:.81rem;line-height:1.48;color:var(--text-secondary)}
+.collapse-trigger-list li{overflow-wrap:anywhere}
+.collapse-trigger-tag{display:inline-flex;align-items:center;padding:.06rem .44rem;margin-right:.4rem;border-radius:999px;border:1px solid var(--tone-err-line);background:var(--tone-err-bg);color:var(--tone-err-ink);font-size:.73rem;font-weight:600}
+.collapse-svg-wrap{margin:.55rem 0 .15rem;padding:.45rem .55rem;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--surface-panel);overflow-x:auto}
+.collapse-svg-wrap svg{display:block;width:100%;max-width:860px;height:auto}
 .error-box{border:1px solid var(--tone-err-line);background:var(--tone-err-bg);color:var(--tone-err-ink);border-radius:var(--radius-sm);padding:.65rem .85rem;font-family:var(--font-mono);font-size:.83rem;white-space:pre-wrap;overflow-wrap:anywhere;margin:.45rem 0}
 .pager{display:flex;flex-wrap:wrap;gap:.35rem;align-items:center;margin:.45rem 0}
 .pager a{padding:.2rem .55rem;border:1px solid var(--border-default);border-radius:var(--radius-sm);background:var(--surface-panel);font-size:.82rem}
@@ -1135,24 +1154,498 @@ def render_retained_flanks(rows):
     )
 
 
+REJECTION_REASON_DESCRIPTIONS = {
+    "suspect_tandem_repeat_collapse": (
+        "门禁判定为未证实的串联重复/卫星滑移坍塌（假阳性风险），保留原缺口",
+        "Admission gate flagged an unverified tandem/satellite repeat slippage collapse (false-positive risk); original gap retained",
+    ),
+    "repeat_slippage_unresolved_length": (
+        "重复区插入长度未定，保留原缺口",
+        "Repeat insertion length unresolved; original gap retained",
+    ),
+    "island_not_proven_trim_residual": ("未证实为修剪残段", "Clipped source remnant not established"),
+    "island_no_independent_consensus": ("独立分子共识不足", "Insufficient independent consensus"),
+    "island_locus_not_unique": ("缺少全基因组唯一定位证据", "Genome-wide unique placement not established"),
+    "short_island_bridge": ("共识序列替换已核实的短残段", "Consensus replaced a verified short remnant"),
+    "gap_and_flank_cannot_be_separated": (
+        "无法可靠区分缺口补丁和已有组装序列",
+        "Gap and original sequence could not be separated reliably",
+    ),
+    "projected_gap_unchanged": (
+        "保留原侧翼后缺口未变化",
+        "Gap unchanged after retaining original flanks",
+    ),
+    "incomplete_gap_kept_original": (
+        "候选仍含未闭合的残余 N 碱基，保留原 Gap",
+        "Candidate still contained unresolved N bases; original gap retained",
+    ),
+    "unanchored_partial_closure": (
+        "候选未同时锚定左右两翼（单侧局部填补或无桥接拼接），未采用",
+        "Candidate was not anchored to both flanks (one-sided partial fill or unbridged join)",
+    ),
+    "unproven_native_overlap": ("未能验证末端同源重叠", "Proposed native overlap could not be verified"),
+    "overlap_crosses_another_gap": ("重叠区跨越了另一个原始缺口", "Proposed overlap crossed another original gap"),
+    "flank_replacement_exceeds_policy_limit": (
+        "接缝侧翼替换长度超出安全上限，未采纳",
+        "Junction flank replacement exceeded safety policy limit",
+    ),
+    "native_anchor_absent": ("候选中找不到对应的侧翼锚点", "Required flank anchor was absent in candidate"),
+    "native_anchor_not_unique": ("候选中的侧翼锚点不唯一", "Flank anchor was not unique in candidate"),
+    "native_anchors_do_not_reconstruct_baseline": (
+        "候选侧翼未能精确还原原路径",
+        "Native flank anchors did not reconstruct baseline",
+    ),
+    "native_junction_exterior_does_not_reconstruct_baseline": (
+        "接缝外围序列未与原路径吻合",
+        "Junction exteriors did not match baseline",
+    ),
+    "native_integration_slice_disagrees_with_full_candidate": (
+        "取用切片与完整原生候选不一致",
+        "Integration slice disagreed with full native candidate",
+    ),
+    "candidate_shorter_than_anchors": ("候选长度短于必需侧翼锚点", "Candidate was shorter than required flank anchors"),
+    "candidate_has_no_filled_bases": ("候选没有非 N 填补碱基", "Candidate supplied no non-N filled bases"),
+    "candidate_does_not_change_baseline": ("候选与原路径完全相同", "Candidate did not change baseline"),
+    "conflicting_native_proposals": ("同一位点存在冲突原生提案，未采纳", "Conflicting native proposals overlapped locus"),
+    "missing_native_candidate": ("原生结果缺少候选序列", "Native result lacked candidate sequence"),
+    "candidate_outside_native_attempt_or_missing": (
+        "位点超出原生尝试范围或未产出候选",
+        "Locus outside native attempt or candidate missing",
+    ),
+    "native_change_not_bound_to_an_original_gap": (
+        "原生修改无法归属到原始缺口",
+        "Native change could not be bound to an original gap",
+    ),
+}
+
+COLLAPSE_TRIGGER_LABELS = {
+    "intrinsic_str_or_low_complexity": ("低复杂度 / STR 重复", "Low-complexity / STR repeat"),
+    "intrinsic_tandem_periodicity": ("内部串联周期重复", "Intrinsic tandem periodicity"),
+    "shared_motif_tandem_flank_slippage": ("侧翼共享重复基序滑移", "Shared-motif flank slippage"),
+    "macro_satellite_tandem_slippage": ("宏卫星周期滑移坍塌", "Macro-satellite tandem slippage"),
+}
+
+
+def _clean_trigger_str(value):
+    if not isinstance(value, str):
+        return None
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", value).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned[:80] if cleaned else None
+
+
+def _safe_float(value, *, lo=None, hi=None):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    num = float(value)
+    if not math.isfinite(num):
+        return None
+    if lo is not None and num < lo:
+        return None
+    if hi is not None and num > hi:
+        return None
+    return num
+
+
+def _safe_int(value, *, allow_zero=False):
+    if type(value) is not int:
+        return None
+    if value < 0 or (not allow_zero and value == 0):
+        return None
+    return value
+
+
+def _normalize_collapse_metrics(cm):
+    """Defensively normalize legacy STR and macro-satellite collapse_metrics dicts."""
+    if not isinstance(cm, dict):
+        return None
+    fill = cm.get("fill") if isinstance(cm.get("fill"), dict) else {}
+    macro = cm.get("macro") if isinstance(cm.get("macro"), dict) else {}
+
+    def _first(fn, vals):
+        for v in vals:
+            res = fn(v)
+            if res is not None:
+                return res
+        return None
+
+    fill_len = _first(lambda v: _safe_int(v, allow_zero=True), (cm.get("fill_length_bp"), fill.get("length")))
+    dom_period = _first(_safe_int, (fill.get("dominant_period"), cm.get("dominant_period")))
+    period_id = _first(
+        lambda v: _safe_float(v, lo=0.0, hi=1.0),
+        (fill.get("median_period_identity"), fill.get("period_identity"), cm.get("period_identity")),
+    )
+    distinct_15 = _first(lambda v: _safe_float(v, lo=0.0, hi=1.0), (fill.get("distinct_15mer_ratio"), cm.get("distinct_15mer_ratio")))
+    rep_win = _first(lambda v: _safe_float(v, lo=0.0, hi=1.0), (fill.get("repetitive_window_fraction"), cm.get("repetitive_window_fraction")))
+    base_hom = _first(lambda v: _safe_float(v, lo=0.0, hi=1.0), (fill.get("base_homogeneity"), cm.get("base_homogeneity")))
+    top10_5 = _first(lambda v: _safe_float(v, lo=0.0, hi=1.0), (fill.get("top10_5mer_fraction"), cm.get("top10_5mer_fraction")))
+
+    macro_period = _first(_safe_int, (cm.get("macro_period"), macro.get("macro_period"), macro.get("period"), fill.get("macro_period")))
+    macro_copies = _first(
+        lambda v: _safe_float(v, lo=0.0),
+        (cm.get("macro_copies"), macro.get("macro_copies"), macro.get("copies"), fill.get("macro_copies")),
+    )
+    macro_match = _first(
+        lambda v: _safe_float(v, lo=0.0, hi=1.0),
+        (
+            cm.get("macro_match_fraction"),
+            cm.get("macro_identity"),
+            macro.get("macro_match_fraction"),
+            macro.get("macro_identity"),
+            macro.get("match_fraction"),
+            macro.get("identity"),
+            fill.get("macro_match_fraction"),
+            fill.get("macro_identity"),
+        ),
+    )
+    flank_15 = _first(
+        lambda v: _safe_float(v, lo=0.0, hi=1.0),
+        (cm.get("flank_shared_15mer_fraction"), macro.get("flank_shared_15mer_fraction"), fill.get("flank_shared_15mer_fraction")),
+    )
+
+    trigs = []
+    if isinstance(cm.get("triggers"), (list, tuple)):
+        seen = set()
+        for item in cm["triggers"]:
+            t = _clean_trigger_str(item)
+            if t and t not in seen:
+                seen.add(t)
+                trigs.append(t)
+                if len(trigs) >= 16:
+                    break
+
+    flanks = {}
+    flank_15_vals = []
+    for side in ("left_flank", "right_flank"):
+        f = cm.get(side)
+        if not isinstance(f, dict):
+            continue
+        f_out = {}
+        for bk in ("repetitive", "shares_motif"):
+            if isinstance(f.get(bk), bool):
+                f_out[bk] = f[bk]
+        fp = _safe_int(f.get("dominant_period"))
+        if fp is not None:
+            f_out["dominant_period"] = fp
+        s5 = _safe_float(f.get("shared_5mer_fraction"), lo=0.0, hi=1.0)
+        if s5 is not None:
+            f_out["shared_5mer_fraction"] = s5
+        s15 = _safe_float(f.get("shared_15mer_fraction"), lo=0.0, hi=1.0)
+        if s15 is not None:
+            f_out["shared_15mer_fraction"] = s15
+            flank_15_vals.append(s15)
+        if f_out:
+            flanks[side] = f_out
+
+    if flank_15 is None and flank_15_vals:
+        flank_15 = max(flank_15_vals)
+
+    rep_flanks = _safe_int(cm.get("repetitive_flanks"), allow_zero=True)
+    shared_flanks = _safe_int(cm.get("shared_motif_flanks"), allow_zero=True)
+
+    is_macro = macro_period is not None
+    eff_period = macro_period if is_macro else dom_period
+    eff_copies = macro_copies if macro_copies is not None else (
+        round(fill_len / eff_period, 1) if (fill_len is not None and eff_period) else None
+    )
+    eff_ident = macro_match if macro_match is not None else period_id
+
+    info = {
+        "fill_length_bp": fill_len,
+        "triggers": trigs,
+        "is_macro": is_macro,
+        "period": eff_period,
+        "dominant_period": dom_period,
+        "copies": eff_copies,
+        "identity": eff_ident,
+        "period_identity": period_id,
+        "distinct_15mer_ratio": distinct_15,
+        "repetitive_window_fraction": rep_win,
+        "base_homogeneity": base_hom,
+        "top10_5mer_fraction": top10_5,
+        "flank_shared_15mer_fraction": flank_15,
+        "left_flank": flanks.get("left_flank"),
+        "right_flank": flanks.get("right_flank"),
+        "repetitive_flanks": rep_flanks,
+        "shared_motif_flanks": shared_flanks,
+    }
+    has_any = any(
+        info[k] is not None
+        for k in ("fill_length_bp", "period", "identity", "distinct_15mer_ratio", "repetitive_window_fraction", "left_flank", "right_flank")
+    ) or bool(trigs)
+    return info if has_any else None
+
+
+def _fmt_pct(val):
+    return f"{val * 100:.1f}%" if val is not None else None
+
+
+def _collapse_flank_summary(info):
+    lf, rf = info.get("left_flank"), info.get("right_flank")
+
+    def _side(f, lbl):
+        if not f:
+            return f"{lbl} 未记录", f"{lbl} N/A"
+        frac = _fmt_pct(f.get("shared_15mer_fraction")) or _fmt_pct(f.get("shared_5mer_fraction"))
+        suffix = f" ({frac})" if frac else ""
+        if f.get("shares_motif"):
+            return f"{lbl} 共享重复{suffix}", f"{lbl} shared{suffix}"
+        if f.get("repetitive"):
+            return f"{lbl} 重复侧翼{suffix}", f"{lbl} repetitive{suffix}"
+        return f"{lbl} 正常", f"{lbl} unique"
+
+    if not lf and not rf:
+        f15 = _fmt_pct(info.get("flank_shared_15mer_fraction"))
+        if f15:
+            return f"侧翼共享 15-mer {f15}", f"Flank shared 15-mer {f15}"
+        if info.get("shared_motif_flanks") is not None:
+            n = info["shared_motif_flanks"]
+            return f"{n}/2 侧翼共享基序", f"{n}/2 flanks share motif"
+        return None
+    l_zh, l_en = _side(lf, "L")
+    r_zh, r_en = _side(rf, "R")
+    return f"{l_zh} · {r_zh}", f"{l_en} · {r_en}"
+
+
+def _collapse_trigger_explain(code, info):
+    period = info.get("period")
+    copies = info.get("copies")
+    ident = _fmt_pct(info.get("identity"))
+    f15 = _fmt_pct(info.get("flank_shared_15mer_fraction"))
+    p_txt = f"{period:,} bp" if period else ""
+    c_txt = f"~{copies:.1f}" if copies is not None else ""
+
+    if code == "macro_satellite_tandem_slippage":
+        det_zh = "，".join(x for x in (f"{c_txt} 拷贝" if c_txt else "", f"自相似 {ident}" if ident else "") if x)
+        det_en = ", ".join(x for x in (f"{c_txt} copies" if c_txt else "", f"{ident} self-identity" if ident else "") if x)
+        return (
+            f"检测到{' ' + p_txt + ' ' if p_txt else ''}宏卫星周期重复{'（' + det_zh + '）' if det_zh else ''}，"
+            f"且与邻近侧翼共享高比例重复 15-mer{'（' + f15 + '）' if f15 else ''}，缺少独立多分子认证，存在拷贝数滑移假阳性风险。",
+            f"Detected{' ' + p_txt if p_txt else ''} macro-satellite tandem periodicity{' (' + det_en + ')' if det_en else ''} "
+            f"sharing high repeat 15-mer overlap{' (' + f15 + ')' if f15 else ''} with adjacent flank(s) without independent multi-molecule proof; high copy-number slippage false-positive risk.",
+        )
+    if code == "intrinsic_tandem_periodicity":
+        dp = f"{info['dominant_period']:,} bp" if info.get("dominant_period") else p_txt
+        pi = _fmt_pct(info.get("period_identity")) or ident
+        return (
+            f"填补序列呈{' ' + dp + ' ' if dp else ''}内部串联周期重复{'（周期自相似 ' + pi + '）' if pi else ''}，缺少独立跨越分子认证，易发生拷贝数坍塌或扩增滑移。",
+            f"Fill sequence exhibits strong{' ' + dp if dp else ''} internal tandem periodicity{' (' + pi + ' period self-identity)' if pi else ''} without independent spanning-molecule proof; prone to copy-number collapse or slippage.",
+        )
+    if code == "intrinsic_str_or_low_complexity":
+        bits_zh, bits_en = [], []
+        if _fmt_pct(info.get("repetitive_window_fraction")):
+            bits_zh.append(f"重复窗口 {_fmt_pct(info['repetitive_window_fraction'])}")
+            bits_en.append(f"{_fmt_pct(info['repetitive_window_fraction'])} repetitive windows")
+        if _fmt_pct(info.get("top10_5mer_fraction")):
+            bits_zh.append(f"Top-10 5-mer {_fmt_pct(info['top10_5mer_fraction'])}")
+            bits_en.append(f"top-10 5-mer {_fmt_pct(info['top10_5mer_fraction'])}")
+        if _fmt_pct(info.get("base_homogeneity")):
+            bits_zh.append(f"碱基均质度 {_fmt_pct(info['base_homogeneity'])}")
+            bits_en.append(f"base homogeneity {_fmt_pct(info['base_homogeneity'])}")
+        return (
+            f"填补序列主要由均聚物、短串联重复 (STR) 或极低复杂度 k-mer 构成{'（' + '，'.join(bits_zh) + '）' if bits_zh else ''}，缺少唯一序列锚定。",
+            f"Fill sequence is dominated by homopolymers, short tandem repeats (STR), or low-complexity k-mers{' (' + ', '.join(bits_en) + ')' if bits_en else ''} without unique sequence anchors.",
+        )
+    if code == "shared_motif_tandem_flank_slippage":
+        fs = _collapse_flank_summary(info)
+        return (
+            f"填补序列与邻近侧翼共享串联重复基序{'（' + fs[0] + '）' if fs else ''}，且缺少独立多分子跨越认证，存在侧翼滑移错接假阳性风险。",
+            f"Fill sequence shares tandem repeat motifs with adjacent flank(s){' (' + fs[1] + ')' if fs else ''} without independent multi-molecule span proof; high flank-slippage false-positive risk.",
+        )
+    return f"触发门禁拦截规则：{code}", f"Gate interception rule triggered: {code}"
+
+
+def _svg_bi_text(attrs, zh, en):
+    attr_str = " ".join(f'{k}="{esc(str(v))}"' for k, v in attrs.items())
+    return f'<text {attr_str}><tspan class="t-zh">{esc(zh)}</tspan><tspan class="t-en">{esc(en)}</tspan></text>'
+
+
+def svg_collapse_schematic(info, uid="0"):
+    pat_id = "col-hatch-" + hashlib.sha256(str(uid).encode()).hexdigest()[:12]
+    fill_len = info.get("fill_length_bp")
+    is_macro = bool(info.get("is_macro"))
+    period = info.get("period")
+    copies = info.get("copies")
+    ident = _fmt_pct(info.get("identity"))
+    lf = info.get("left_flank") or {}
+    rf = info.get("right_flank") or {}
+    l_rep = bool(lf.get("repetitive") or lf.get("shares_motif"))
+    r_rep = bool(rf.get("repetitive") or rf.get("shares_motif"))
+    l_frac = _fmt_pct(lf.get("shared_15mer_fraction")) or _fmt_pct(lf.get("shared_5mer_fraction"))
+    r_frac = _fmt_pct(rf.get("shared_15mer_fraction")) or _fmt_pct(rf.get("shared_5mer_fraction"))
+
+    l_sub_zh = f"共享重复 {l_frac}" if (lf.get("shares_motif") and l_frac) else ("共享重复" if lf.get("shares_motif") else ("重复侧翼" if lf.get("repetitive") else "非重复侧翼"))
+    l_sub_en = f"Shared repeat {l_frac}" if (lf.get("shares_motif") and l_frac) else ("Shared repeat" if lf.get("shares_motif") else ("Repetitive flank" if lf.get("repetitive") else "Unique flank"))
+    r_sub_zh = f"共享重复 {r_frac}" if (rf.get("shares_motif") and r_frac) else ("共享重复" if rf.get("shares_motif") else ("重复侧翼" if rf.get("repetitive") else "非重复侧翼"))
+    r_sub_en = f"Shared repeat {r_frac}" if (rf.get("shares_motif") and r_frac) else ("Shared repeat" if rf.get("shares_motif") else ("Repetitive flank" if rf.get("repetitive") else "Unique flank"))
+
+    c_str = f"~{copies:.1f}×" if copies is not None else "×N"
+    p_str = f"{period:,} bp" if period else ("macro" if is_macro else "STR")
+    top_zh = f"⇄ 拷贝数滑移区：{c_str} × {p_str}" + (f"（{fill_len:,} bp）" if fill_len is not None else "") + (f" · 自相似 {ident}" if ident else "")
+    top_en = f"⇄ Slippery tandem array: {c_str} × {p_str}" + (f" ({fill_len:,} bp)" if fill_len is not None else "") + (f" · {ident} self-id" if ident else "")
+
+    arr_x, arr_w = 198, 464
+    raw_n = round(copies) if copies is not None else 6
+    truncated = raw_n > 9
+    shown = 8 if truncated else max(4, min(9, raw_n))
+    inner_x, inner_w, gap_w = arr_x + 10, arr_w - 20, 4.0
+    ellip_w = 26.0 if truncated else 0.0
+    block_w = (inner_w - ellip_w - gap_w * (shown - (0 if truncated else 1))) / shown
+    split_at = shown // 2 if truncated else shown
+
+    blocks_svg = []
+    cx = float(inner_x)
+    for k in range(shown):
+        if truncated and k == split_at:
+            blocks_svg.append(f'<text x="{cx + ellip_w / 2:.1f}" y="90" text-anchor="middle" font-size="13" font-weight="700" fill="var(--tone-err-ink)">…</text>')
+            cx += ellip_w + gap_w
+        is_alt = k % 2 == 1
+        col = "var(--gen-patch)" if is_alt else "var(--gen-rejected)"
+        op = ".26" if is_alt else ".18"
+        bw = max(18.0, block_w)
+        tip = f"Repeat unit {k + 1}" + (f" · {period:,} bp" if period else "")
+        blocks_svg.append(
+            f'<rect x="{cx:.1f}" y="69" width="{bw:.1f}" height="34" rx="3" fill="{col}" opacity="{op}" stroke="{col}" stroke-width="1.2">'
+            f'<title>{esc(tip)}</title></rect>'
+        )
+        if bw >= 36 and period:
+            blocks_svg.append(f'<text x="{cx + bw / 2:.1f}" y="89.5" text-anchor="middle" font-size="9" font-weight="600" fill="var(--text-primary)">{esc(f"{period:,}bp")}</text>')
+        elif bw >= 22:
+            blocks_svg.append(f'<text x="{cx + bw / 2:.1f}" y="89.5" text-anchor="middle" font-size="9" font-weight="600" fill="var(--text-primary)">R{k + 1}</text>')
+        cx += bw + gap_w
+
+    foot_zh = (
+        "长周期宏卫星串联重复且缺少独立多分子认证 → 拦截高风险假阳性，保留原始 N 缺口"
+        if is_macro else
+        "未证实串联重复/侧翼滑移坍塌且缺少独立多分子认证 → 拦截假阳性，保留原始 N 缺口"
+    )
+    foot_en = (
+        "Macro-satellite tandem array without multi-molecule proof → false-positive risk intercepted; original N-gap retained"
+        if is_macro else
+        "Unverified tandem-repeat / flank-slippage collapse without multi-molecule proof → intercepted; original N-gap retained"
+    )
+
+    parts = [
+        '<svg viewBox="0 0 860 168" role="img" aria-label="Tandem repeat slippage gate schematic">',
+        f'<defs><pattern id="{esc(pat_id)}" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">'
+        '<line x1="0" y1="0" x2="0" y2="7" stroke="var(--gen-patch)" stroke-width="2.2" opacity=".65"/></pattern></defs>',
+        _svg_bi_text({"x": 16, "y": 21, "font-size": "10.5", "font-weight": "700", "fill": "var(--text-secondary)"}, "串联重复/侧翼滑移拦截示意", "Tandem-Repeat / Flank-Slippage Gate Schematic"),
+        '<rect x="622" y="6" width="222" height="22" rx="11" fill="var(--tone-err-bg)" stroke="var(--tone-err-line)" stroke-width="1"/>',
+        _svg_bi_text({"x": 733, "y": 20.5, "text-anchor": "middle", "font-size": "10", "font-weight": "700", "fill": "var(--tone-err-ink)"}, "⊘ 门禁拦截 · 保留原 Gap", "⊘ Gate Intercepted · Gap Retained"),
+        '<rect x="16" y="66" width="154" height="40" rx="4" fill="var(--ds-0)" opacity=".18" stroke="var(--ds-0)" stroke-width="1.5"/>',
+        (f'<rect x="16" y="66" width="154" height="40" rx="4" fill="url(#{esc(pat_id)})"/>' if l_rep else ""),
+        _svg_bi_text({"x": 93, "y": 90, "text-anchor": "middle", "font-size": "11", "font-weight": "700", "fill": "var(--text-primary)"}, "左翼 · Left Flank", "Left Flank"),
+        _svg_bi_text({"x": 93, "y": 122, "text-anchor": "middle", "font-size": "9.5", "font-weight": "600" if l_rep else "500", "fill": "var(--tone-warn-ink)" if l_rep else "var(--text-muted)"}, l_sub_zh, l_sub_en),
+        '<rect x="690" y="66" width="154" height="40" rx="4" fill="var(--ds-3)" opacity=".18" stroke="var(--ds-3)" stroke-width="1.5"/>',
+        (f'<rect x="690" y="66" width="154" height="40" rx="4" fill="url(#{esc(pat_id)})"/>' if r_rep else ""),
+        _svg_bi_text({"x": 767, "y": 90, "text-anchor": "middle", "font-size": "11", "font-weight": "700", "fill": "var(--text-primary)"}, "右翼 · Right Flank", "Right Flank"),
+        _svg_bi_text({"x": 767, "y": 122, "text-anchor": "middle", "font-size": "9.5", "font-weight": "600" if r_rep else "500", "fill": "var(--tone-warn-ink)" if r_rep else "var(--text-muted)"}, r_sub_zh, r_sub_en),
+        '<line x1="170" y1="86" x2="198" y2="86" stroke="var(--gen-rejected)" stroke-width="1.8" stroke-dasharray="4 3"/>',
+        '<line x1="662" y1="86" x2="690" y2="86" stroke="var(--gen-rejected)" stroke-width="1.8" stroke-dasharray="4 3"/>',
+        f'<rect x="{arr_x}" y="60" width="{arr_w}" height="52" rx="5" fill="var(--tone-warn-bg)" stroke="var(--gen-rejected)" stroke-width="1.6" stroke-dasharray="5 3"/>',
+        f'<path d="M{arr_x + 6} 56 V49 H{arr_x + arr_w - 6} V56" fill="none" stroke="var(--gen-rejected)" stroke-width="1.3" stroke-dasharray="3 2"/>',
+        _svg_bi_text({"x": arr_x + arr_w // 2, "y": 43, "text-anchor": "middle", "font-size": "10", "font-weight": "700", "fill": "var(--tone-err-ink)"}, top_zh, top_en),
+        *blocks_svg,
+        _svg_bi_text({"x": 430, "y": 152, "text-anchor": "middle", "font-size": "9.8", "font-weight": "500", "fill": "var(--text-secondary)"}, foot_zh, foot_en),
+        "</svg>",
+    ]
+    return "".join(parts)
+
+
+def render_collapse_evidence_box(candidate, *, uid="0"):
+    """Render bilingual gate-rejection evidence box + SVG when candidate has collapse_metrics."""
+    if not isinstance(candidate, dict):
+        return ""
+    cms = []
+    if isinstance(candidate.get("collapse_metrics"), dict):
+        cms.append(candidate["collapse_metrics"])
+    for prop in candidate.get("edits") or ():
+        if isinstance(prop, dict) and isinstance(prop.get("collapse_metrics"), dict):
+            cms.append(prop["collapse_metrics"])
+    if not cms:
+        return ""
+
+    blocks = []
+    reason_code = candidate.get("reason") if isinstance(candidate.get("reason"), str) and candidate.get("reason") else "suspect_tandem_repeat_collapse"
+    zh_desc, en_desc = REJECTION_REASON_DESCRIPTIONS.get(
+        reason_code,
+        REJECTION_REASON_DESCRIPTIONS["suspect_tandem_repeat_collapse"],
+    )
+    for idx, cm in enumerate(cms):
+        info = _normalize_collapse_metrics(cm)
+        if not info:
+            continue
+        kpis = []
+        if info["fill_length_bp"] is not None:
+            kpis.append((bi("候选填补长度", "Candidate fill"), f'{info["fill_length_bp"]:,} bp', ""))
+        if info["period"] is not None:
+            if info["is_macro"]:
+                kpis.append((bi("宏卫星周期", "Macro period"), bi(f'{info["period"]:,} bp (宏卫星)', f'{info["period"]:,} bp (macro)'), "is-alert"))
+            else:
+                kpis.append((bi("主导周期", "Dominant period"), f'{info["period"]:,} bp', "is-alert"))
+        if info["copies"] is not None:
+            kpis.append((bi("估算拷贝", "Est. copies"), f'~{info["copies"]:.1f}×', "is-alert"))
+        if _fmt_pct(info["identity"]):
+            kpis.append((bi("周期自相似率", "Self-identity"), _fmt_pct(info["identity"]), "is-alert"))
+        if _fmt_pct(info["distinct_15mer_ratio"]):
+            tone = "is-warn" if info["distinct_15mer_ratio"] <= 0.35 else ""
+            kpis.append((bi("15-mer 唯一度", "15-mer uniqueness"), _fmt_pct(info["distinct_15mer_ratio"]), tone))
+        if _fmt_pct(info["repetitive_window_fraction"]):
+            tone = "is-warn" if info["repetitive_window_fraction"] >= 0.5 else ""
+            kpis.append((bi("重复窗口占比", "Repetitive windows"), _fmt_pct(info["repetitive_window_fraction"]), tone))
+        fs = _collapse_flank_summary(info)
+        if fs:
+            has_shared = bool(
+                (info.get("left_flank") or {}).get("shares_motif")
+                or (info.get("right_flank") or {}).get("shares_motif")
+                or (info.get("shared_motif_flanks") or 0) > 0
+                or (info.get("flank_shared_15mer_fraction") is not None and info["flank_shared_15mer_fraction"] >= 0.25)
+            )
+            kpis.append((bi("侧翼重复匹配", "Flank repeat match"), bi(fs[0], fs[1]), "is-warn" if has_shared else ""))
+
+        kpi_html = (
+            '<div class="collapse-kpi-row">'
+            + "".join(
+                f'<div class="collapse-kpi{" " + tone if tone else ""}"><small>{lbl}</small><b>{val if "<span " in str(val) else esc(str(val))}</b></div>'
+                for lbl, val, tone in kpis
+            )
+            + "</div>"
+        ) if kpis else ""
+
+        trig_items = []
+        for code in info["triggers"]:
+            if code in COLLAPSE_TRIGGER_LABELS:
+                t_zh, t_en = COLLAPSE_TRIGGER_LABELS[code]
+                tag_html = f'<span class="collapse-trigger-tag">{bi(t_zh, t_en)}</span>'
+            else:
+                tag_html = f'<span class="collapse-trigger-tag">{esc(code)}</span>'
+            e_zh, e_en = _collapse_trigger_explain(code, info)
+            trig_items.append(f"<li>{tag_html}{bi(e_zh, e_en)}</li>")
+        trig_html = ('<ul class="collapse-trigger-list">' + "".join(trig_items) + "</ul>") if trig_items else ""
+
+        svg_html = '<div class="collapse-svg-wrap">' + svg_collapse_schematic(info, uid=f"{uid}-{idx}") + "</div>"
+        blocks.append(
+            '<div class="collapse-gate-box">'
+            '<div class="collapse-gate-head">'
+            '<div class="collapse-gate-title">'
+            + bi("门禁拦截依据", "Admission Gate Rejection Evidence")
+            + badge_bi("重复滑移/假阳性拦截", "Repeat-collapse rejected", "err")
+            + "</div>"
+            + f"<code>{esc(reason_code)}</code>"
+            + "</div>"
+            + f'<p class="collapse-gate-desc">{bi(zh_desc, en_desc)}</p>'
+            + kpi_html
+            + trig_html
+            + svg_html
+            + "</div>"
+        )
+    return "".join(blocks)
+
+
 def _summarize_reasons_html(rows, *, empty_zh="无记录", empty_en="None recorded"):
     if not rows:
         return '<p class="muted">' + bi(empty_zh, empty_en) + '</p>'
-    descriptions = {
-        'repeat_slippage_unresolved_length': ('重复区插入长度未定，保留原缺口', 'Repeat insertion length unresolved; original gap retained'),
-        'island_not_proven_trim_residual': ('未证实为修剪残段', 'Clipped source remnant not established'),
-        'island_no_independent_consensus': ('独立分子共识不足', 'Insufficient independent consensus'),
-        'island_locus_not_unique': ('缺少全基因组唯一定位证据', 'Genome-wide unique placement not established'),
-        'short_island_bridge': ('共识序列替换已核实的短残段', 'Consensus replaced a verified short remnant'),
-        "gap_and_flank_cannot_be_separated": (
-            "无法可靠区分缺口补丁和已有组装序列",
-            "Gap and original sequence could not be separated reliably",
-        ),
-        "projected_gap_unchanged": (
-            "保留原侧翼后缺口未变化",
-            "Gap unchanged after retaining original flanks",
-        ),
-    }
+    descriptions = REJECTION_REASON_DESCRIPTIONS
     items = []
     for row in rows:
         reasons = extract_recorded_reasons(row)
@@ -1169,7 +1662,7 @@ def _summarize_reasons_html(rows, *, empty_zh="无记录", empty_en="None record
             for k, v in reasons:
                 if isinstance(v, str) and v in descriptions:
                     zh_d, en_d = descriptions[v]
-                    r_bits.append(f'<b>{esc(k)}</b>: {bi(zh_d, en_d)}')
+                    r_bits.append(f'<b>{esc(k)}</b>: {bi(zh_d, en_d)} <code>{esc(v)}</code>')
                 else:
                     r_bits.append(f'<b>{esc(k)}</b>: {esc(v)}')
             parts.append(" · ".join(r_bits))
@@ -1408,7 +1901,14 @@ def render_tool_pages(summary, provenance, final, assets, *, page_size=PAGE_SIZE
                 + '</span></div></div>'
             )
             if g_reasons:
-                card += '<ul class="reason-list">' + "".join(f'<li><b>{esc(k)}</b>: {esc(v)}</li>' for k, v in g_reasons) + '</ul>'
+                g_items = []
+                for k, v in g_reasons:
+                    if isinstance(v, str) and v in REJECTION_REASON_DESCRIPTIONS:
+                        zh_d, en_d = REJECTION_REASON_DESCRIPTIONS[v]
+                        g_items.append(f'<li><b>{esc(k)}</b>: {bi(zh_d, en_d)} <code>{esc(v)}</code></li>')
+                    else:
+                        g_items.append(f'<li><b>{esc(k)}</b>: {esc(v)}</li>')
+                card += '<ul class="reason-list">' + "".join(g_items) + '</ul>'
             job_link_html = (
                 " ".join(link("../native.html#" + gap_anchor(str(job["job_name"])), job["job_name"], cls="link-pill") for job in g_jobs)
                 or link("../native.html", bi("原生诊断", "Native diagnostics"), cls="link-pill", raw=True)
@@ -1445,6 +1945,8 @@ def render_tool_pages(summary, provenance, final, assets, *, page_size=PAGE_SIZE
                 card += render_retained_flanks(flanks)
             if g_rejected:
                 card += '<h3>' + bi("未接纳候选", "Not accepted") + '</h3>' + _summarize_reasons_html(g_rejected)
+                for rej_idx, rej_cand in enumerate(g_rejected):
+                    card += render_collapse_evidence_box(rej_cand, uid=f"{gap_anchor(gid)}-{rej_idx}")
             raw_bundle = {"gap": gap, "accepted_edits": g_edits, "rejected_candidates": g_rejected, "native_gaps": g_native}
             card += disclosure(bi("原始记录 JSON", "Raw JSON"), '<pre>' + json_text(raw_bundle) + '</pre>')
             card += '</section>'

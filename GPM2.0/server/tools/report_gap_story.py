@@ -6,6 +6,7 @@ read paths or candidate sequences, or treat a missing native report as no hit.
 from collections import defaultdict
 import hashlib
 import json
+import math
 import re
 
 from report_inventory import SHA, file_href, physical
@@ -259,9 +260,19 @@ def gap_evidence(rows, tool, prov, final):
             proposals = r.get("edits") or [r]
             for proposal in proposals:
                 before = proposal.get("baseline_interval")
+                cm_raw = proposal.get("collapse_metrics") if isinstance(proposal.get("collapse_metrics"), dict) else (
+                    r.get("collapse_metrics") if isinstance(r.get("collapse_metrics"), dict) else None
+                )
+                reason_vals = (
+                    r.get("island_reason"),
+                    r.get("detail"),
+                    r.get("reason"),
+                    proposal.get("reason") if isinstance(proposal, dict) else None,
+                    cm_raw.get("reason") if cm_raw else None,
+                )
                 cand = dict(before=span(before, empty=True) if before is not None else None,
                             source=source(proposal.get("replacement")),
-                            reason=next((v for v in (r.get("island_reason"), r.get("detail"), r.get("reason")) if v in REASONS), None),
+                            reason=next((v for v in reason_vals if v in REASONS), None),
                             gap_ids=[k for k in r.get("gap_ids", []) if k in known])
                 c_res = proposal.get("residual_n_bp")
                 if not (type(c_res) is int and c_res >= 0):
@@ -277,6 +288,9 @@ def gap_evidence(rows, tool, prov, final):
                 c_sup = proposal.get("support") if proposal.get("support") is not None else r.get("support")
                 if type(c_sup) is int and c_sup >= 0:
                     cand["support"] = c_sup
+                collapse_summary = compact_collapse_metrics(cm_raw)
+                if collapse_summary:
+                    cand["collapse"] = collapse_summary
                 candidates.append(cand)
         residual = g.get("candidate_residual_n_bp")
         if residual is not None and (type(residual) is not int or residual < 0): raise ValueError("invalid residual N count")
@@ -289,7 +303,168 @@ def gap_evidence(rows, tool, prov, final):
     return out
 
 
-REASONS = {"repeat_slippage_unresolved_length", "island_not_proven_trim_residual", "island_no_independent_consensus", "island_locus_not_unique",
+def _sanitize_trigger(value):
+    if not isinstance(value, str):
+        return None
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", value).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned[:80] if cleaned else None
+
+
+def _finite_float(value, digits=4, *, lo=None, hi=None):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    num = float(value)
+    if not math.isfinite(num):
+        return None
+    if lo is not None and num < lo:
+        return None
+    if hi is not None and num > hi:
+        return None
+    return round(num, digits)
+
+
+def _int_val(value, *, allow_zero=False, hi=None):
+    if type(value) is not int:
+        return None
+    if value < 0 or (not allow_zero and value == 0):
+        return None
+    if hi is not None and value > hi:
+        return None
+    return value
+
+
+def _first_present(getter, values):
+    for raw in values:
+        val = getter(raw)
+        if val is not None:
+            return val
+    return None
+
+
+def compact_collapse_metrics(cm):
+    """Extract a bounded, JSON-safe summary from collapse_metrics (STR + macro-satellite)."""
+    if not isinstance(cm, dict):
+        return None
+    fill = cm.get("fill") if isinstance(cm.get("fill"), dict) else {}
+    macro = cm.get("macro") if isinstance(cm.get("macro"), dict) else {}
+    out = {}
+
+    fill_len = _first_present(
+        lambda v: _int_val(v, allow_zero=True),
+        (cm.get("fill_length_bp"), fill.get("length")),
+    )
+    if fill_len is not None:
+        out["fill_length_bp"] = fill_len
+
+    raw_triggers = cm.get("triggers")
+    if isinstance(raw_triggers, (list, tuple)):
+        seen, trigs = set(), []
+        for item in raw_triggers:
+            t = _sanitize_trigger(item)
+            if t and t not in seen:
+                seen.add(t)
+                trigs.append(t)
+                if len(trigs) >= 16:
+                    break
+        if trigs:
+            out["triggers"] = trigs
+
+    dom_p = _first_present(_int_val, (fill.get("dominant_period"), cm.get("dominant_period")))
+    if dom_p is not None:
+        out["dominant_period"] = dom_p
+
+    p_id = _first_present(
+        lambda v: _finite_float(v, 4, lo=0.0, hi=1.0),
+        (fill.get("median_period_identity"), fill.get("period_identity"), cm.get("period_identity")),
+    )
+    if p_id is not None:
+        out["period_identity"] = p_id
+
+    for key in ("distinct_15mer_ratio", "repetitive_window_fraction", "base_homogeneity", "top10_5mer_fraction"):
+        val = _first_present(
+            lambda v: _finite_float(v, 4, lo=0.0, hi=1.0),
+            (fill.get(key), cm.get(key)),
+        )
+        if val is not None:
+            out[key] = val
+
+    # Optional macro-satellite fields (top-level, under macro, or under fill)
+    macro_p = _first_present(
+        _int_val,
+        (cm.get("macro_period"), macro.get("macro_period"), macro.get("period"), fill.get("macro_period")),
+    )
+    if macro_p is not None:
+        out["macro_period"] = macro_p
+
+    macro_copies = _first_present(
+        lambda v: _finite_float(v, 2, lo=0.0),
+        (cm.get("macro_copies"), macro.get("macro_copies"), macro.get("copies"), fill.get("macro_copies")),
+    )
+    if macro_copies is not None:
+        out["macro_copies"] = macro_copies
+
+    macro_match = _first_present(
+        lambda v: _finite_float(v, 4, lo=0.0, hi=1.0),
+        (
+            cm.get("macro_match_fraction"),
+            cm.get("macro_identity"),
+            macro.get("macro_match_fraction"),
+            macro.get("macro_identity"),
+            macro.get("match_fraction"),
+            macro.get("identity"),
+            fill.get("macro_match_fraction"),
+            fill.get("macro_identity"),
+        ),
+    )
+    if macro_match is not None:
+        out["macro_match_fraction"] = macro_match
+
+    flank_15 = _first_present(
+        lambda v: _finite_float(v, 4, lo=0.0, hi=1.0),
+        (
+            cm.get("flank_shared_15mer_fraction"),
+            macro.get("flank_shared_15mer_fraction"),
+            fill.get("flank_shared_15mer_fraction"),
+        ),
+    )
+
+    flank_15_vals = []
+    for side in ("left_flank", "right_flank"):
+        f = cm.get(side)
+        if not isinstance(f, dict):
+            continue
+        f_out = {}
+        for bkey in ("repetitive", "shares_motif"):
+            if isinstance(f.get(bkey), bool):
+                f_out[bkey] = f[bkey]
+        fp = _int_val(f.get("dominant_period"))
+        if fp is not None:
+            f_out["dominant_period"] = fp
+        s5 = _finite_float(f.get("shared_5mer_fraction"), 4, lo=0.0, hi=1.0)
+        if s5 is not None:
+            f_out["shared_5mer_fraction"] = s5
+        s15 = _finite_float(f.get("shared_15mer_fraction"), 4, lo=0.0, hi=1.0)
+        if s15 is not None:
+            f_out["shared_15mer_fraction"] = s15
+            flank_15_vals.append(s15)
+        if f_out:
+            out[side] = f_out
+
+    if flank_15 is None and flank_15_vals:
+        flank_15 = max(flank_15_vals)
+    if flank_15 is not None:
+        out["flank_shared_15mer_fraction"] = flank_15
+
+    for fkey in ("repetitive_flanks", "shared_motif_flanks"):
+        fv = _int_val(cm.get(fkey), allow_zero=True, hi=2)
+        if fv is not None:
+            out[fkey] = fv
+
+    return out or None
+
+
+REASONS = {"suspect_tandem_repeat_collapse", "repeat_slippage_unresolved_length", "island_not_proven_trim_residual", "island_no_independent_consensus", "island_locus_not_unique",
            "incomplete_gap_kept_original", "unanchored_partial_closure", "native_change_not_bound_to_an_original_gap", "projected_gap_unchanged",
            "native_anchor_absent", "native_anchor_not_unique", "gap_and_flank_cannot_be_separated",
            "missing_native_candidate", "candidate_shorter_than_anchors", "native_anchors_do_not_reconstruct_baseline",
