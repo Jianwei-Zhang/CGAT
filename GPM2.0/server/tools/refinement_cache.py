@@ -80,6 +80,10 @@ _COMPAT_ADAPTER_SHAS = {
         "4e8acf285832e21a2b571e1b50377d98207722ba0376bc857d6f6afc2f4feb61",
         "83e51328803c5a131bc3cadc9ee0be691a08b4d1acacf30c89404257ede2ac12",
     }),
+    "refinement_presets.py": frozenset({
+        "f2625c6c950013659479a90a82e4454bb888f5a05ba551ba39de27e18258f2f2",
+        "6d3016b80c0231158b89fc04b7811166b94d5859dfedf932bf48d82b0f530071",
+    }),
 }
 
 # Pre-16263207 (DEGAP terminal-N-run skip lock bump) runtime receipt SHAs whose

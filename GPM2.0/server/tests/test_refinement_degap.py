@@ -114,6 +114,45 @@ class DegapRefinedPublicationTests(unittest.TestCase):
             self.assertEqual(provenance["counts"]["unfilled"], 1)
             self.assertFalse(list(root.rglob("patches.fa")))
 
+    def test_compat_refinement_presets_sha_preserves_existing_gapfiller_cache_hit(self):
+        import refinement_cache as cache
+
+        for compat_sha in (
+            "f2625c6c950013659479a90a82e4454bb888f5a05ba551ba39de27e18258f2f2",
+            "6d3016b80c0231158b89fc04b7811166b94d5859dfedf932bf48d82b0f530071",
+        ):
+            with self.subTest(compat_sha=compat_sha), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / "workspace"
+                groups, _, _ = self.make_workspace(root)
+                result = self.run_candidate(root, groups, "AAAAGTCCCC")
+                staging = Path(result["staging"])
+                prov_path = staging / "provenance.json"
+                final_path = staging / "final_path.json"
+                prov = json.loads(prov_path.read_text())
+                final = json.loads(final_path.read_text())
+                prov["execution"]["recipe"]["adapter_sources"]["refinement_presets.py"] = compat_sha
+                new_rsha = fingerprint(prov["execution"]["recipe"])
+                prov["execution"]["recipe_sha256"] = new_rsha
+                final["recipe_sha256"] = new_rsha
+                final_bytes = json.dumps(final, indent=2, sort_keys=True).encode()
+                final_path.write_bytes(final_bytes)
+                prov["artifacts"]["final_path.json"] = hashlib.sha256(final_bytes).hexdigest()
+                prov_bytes = json.dumps(prov, indent=2, sort_keys=True).encode()
+                prov_path.write_bytes(prov_bytes)
+                inv_path = root / "04_refinement/01_degap/02_jobs" / result["run_id"] / "invocation.json"
+                inv = json.loads(inv_path.read_text())
+                inv["recipe_sha256"] = new_rsha
+                inv["provenance_sha256"] = hashlib.sha256(prov_bytes).hexdigest()
+                inv_path.write_text(json.dumps(inv, indent=2, sort_keys=True))
+
+                with mock.patch.object(
+                    cache, "validate_runtime", return_value={"lock_sha256": fingerprint(load_lock())}
+                ):
+                    hit = cache.find_completed(root, "degap", groups)
+                self.assertIsNotNone(hit)
+                self.assertTrue(hit["cache_hit"])
+                self.assertEqual(hit["run_id"], result["run_id"])
+
     def test_zero_exit_with_missing_native_assembly_is_incomplete(self):
         real_run = subprocess.run
         def native(command, **kwargs):

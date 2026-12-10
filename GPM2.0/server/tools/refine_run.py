@@ -20,7 +20,12 @@ from post_lgz_refinement import run_child_group
 from refinement_degap import verify_engine
 from refinement_native_checkpoint import capture, fasta_facts
 from refinement_path import PathError
-from refinement_presets import degap_args, effective as degap_preset, merge_overrides
+from refinement_presets import (
+    degap_args,
+    effective as degap_preset,
+    effective_telomere as degap_telomere_preset,
+    merge_overrides,
+)
 from refinement_recipes import make_invocation, materialize_native_driver, prepare_native_reads, select_reads
 from refinement_tools import ToolError, fingerprint, load_lock, validate_runtime, verify_directory_links
 from run_resources import execution_threads, prepared_resources
@@ -195,7 +200,11 @@ def run_tool(layout, batch_dir, locus, tool, seeds, prepared, groups, reads_bind
     identities = {**safe_input_paths(layout, seeds, prepared), **read_ids}
     definition = lock["tools"][tool]
     override_params = dict(tool_override) if isinstance(tool_override, dict) else {}
-    profile = merge_overrides(degap_preset(layout.root), override_params) if tool == "degap" else None
+    if tool == "degap":
+        base_preset = degap_preset(layout.root) if locus["kind"] == "gap" else degap_telomere_preset(layout.root)
+        profile = merge_overrides(base_preset, override_params)
+    else:
+        profile = None
     if profile is not None:
         # Manual refinement operates on a local locus/endpoint seed, never a whole-genome baseline.
         profile["read_subtraction"] = "off"

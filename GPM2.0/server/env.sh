@@ -461,9 +461,28 @@ main() {
     die "environment '$ENV_NAME' is missing one or more required commands"
   fi
   # The editable file is local installation state, not a signed source file.
-  if [[ -w "$SCRIPT_DIR/tools" && ! -e "$SCRIPT_DIR/tools/gapfill.toml" && ! -L "$SCRIPT_DIR/tools/gapfill.toml" ]]; then
-    (set -o noclobber; cat "$SCRIPT_DIR/tools/gapfill.default.toml" > "$SCRIPT_DIR/tools/gapfill.toml") \
-      || [[ -f "$SCRIPT_DIR/tools/gapfill.toml" ]] || die "could not initialize local gapfill settings"
+  if [[ -w "$SCRIPT_DIR/tools" && ! -L "$SCRIPT_DIR/tools/gapfill.toml" ]]; then
+    if [[ ! -e "$SCRIPT_DIR/tools/gapfill.toml" ]]; then
+      (set -o noclobber; cat "$SCRIPT_DIR/tools/gapfill.default.toml" > "$SCRIPT_DIR/tools/gapfill.toml") \
+        || [[ -f "$SCRIPT_DIR/tools/gapfill.toml" ]] || die "could not initialize local gapfill settings"
+    elif [[ -f "$SCRIPT_DIR/tools/gapfill.toml" ]]; then
+      case "$(sha256_file "$SCRIPT_DIR/tools/gapfill.toml")" in
+        241455fb2c6300c5c95d2e63acd4e12e3a95542cc6bb53c1d0760645cbeb8bd8|\
+        eeab8d1a85e215fbd027ac46a72e2410716bb00ce58259ec29d0d72437694ad3|\
+        30d9b29779828fb611dce7877760ad61834081edb9d36272a13503c87d7581b7)
+          local gapfill_tmp
+          gapfill_tmp="$(mktemp "$SCRIPT_DIR/tools/.gapfill.toml.XXXXXX")" \
+            || die "could not allocate temporary gapfill settings file"
+          if cat "$SCRIPT_DIR/tools/gapfill.default.toml" > "$gapfill_tmp" \
+             && mv -f "$gapfill_tmp" "$SCRIPT_DIR/tools/gapfill.toml"; then
+            :
+          else
+            rm -f "$gapfill_tmp"
+            die "could not refresh unedited legacy gapfill settings"
+          fi
+          ;;
+      esac
+    fi
   fi
   write_state_marker "$state_marker" "$spec_sha256"
   print_usage_summary "install"

@@ -396,6 +396,63 @@ class RefineTests(unittest.TestCase):
                                 prefix=prefix, runtime=runtime, lock=lock, tool_parameters=valid_params["quartet"])
         self.assertEqual(q_inv.command[q_inv.command.index("--minimapoption") + 1], "-x asm10")
 
+    def test_refine_run_uses_telomere_preset_for_telseeker_ctg_and_gap_preset_for_gap(self):
+        import refine_run
+        import refinement_presets as presets
+        from refinement_tools import fingerprint, load_lock
+
+        lock = load_lock()
+        runtime = {"lock_sha256": fingerprint(lock)}
+        ws_cfg = presets.workspace_file(self.layout)
+        ws_cfg.parent.mkdir(parents=True, exist_ok=True)
+        ws_cfg.write_bytes(b"[degap]\nmax_extension_bp = 500000\n\n[degap.telomere]\nmax_extension_bp = 1234567\n")
+
+        read = self.home / "reads.fa"
+        read.write_text(">r1\nACGT\n")
+        groups = {"hifi": [str(read)], "ont": []}
+        batch_dir = self.layout.path("04_refinement/manual/test-batch")
+        seeds = batch_dir / "01_inputs/seeds/tel-1"
+        seeds.mkdir(parents=True)
+        ep = seeds / "endpoint.fa"
+        ep.write_text(">endpoint\n" + "A" * 100 + "\n")
+        prepared = {"sources": {}, "files": {"endpoint.fa": sha256_file(ep)}}
+        locus = {"id": "tel-1", "kind": "tel_right", "motif": "TTTAGGG"}
+
+        captured = {}
+
+        def fake_child(command, **_kw):
+            captured["command"] = list(command)
+            out_dir = Path(command[command.index("--out") + 1])
+            status_path = out_dir / "result/status.tsv"
+            status_path.parent.mkdir(parents=True, exist_ok=True)
+            status_path.write_text("ctg_id\tend\tstatus\tstop_reason\nendpoint\tR\tfailed\tno_candidate\n")
+            return 0
+
+        with (
+            patch.object(refine_run, "prepare_native_reads", return_value={"prepared": groups}),
+            patch.object(refine_run, "run_child_group", side_effect=fake_child),
+        ):
+            row, *_ = refine_run.run_tool(
+                self.layout, batch_dir, locus, "degap", seeds, prepared, groups, [], {}, 2, lock, runtime
+            )
+        self.assertEqual(row["status"], "no_candidate")
+        cmd = captured["command"]
+        self.assertEqual(cmd[cmd.index("--mode") + 1], "telseeker_ctg")
+        self.assertEqual(cmd[cmd.index("--MaximumExtensionLength") + 1], "1234567")
+
+        # Removing [degap.telomere] falls back to packaged 1 Mb default for telseeker_ctg while gap stays 500k.
+        ws_cfg.unlink()
+        captured.clear()
+        with (
+            patch.object(refine_run, "prepare_native_reads", return_value={"prepared": groups}),
+            patch.object(refine_run, "run_child_group", side_effect=fake_child),
+        ):
+            refine_run.run_tool(
+                self.layout, batch_dir, locus, "degap", seeds, prepared, groups, [], {}, 2, lock, runtime
+            )
+        self.assertEqual(captured["command"][captured["command"].index("--MaximumExtensionLength") + 1], "1000000")
+        self.assertEqual(presets.effective(self.layout.root)["max_extension_bp"], 500000)
+
 
 if __name__ == "__main__":
     unittest.main()

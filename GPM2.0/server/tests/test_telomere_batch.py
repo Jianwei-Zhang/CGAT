@@ -221,6 +221,421 @@ class Batch(Case):
         durable_json(self.layout.path(f"{HOME}/current.json"), pointer_v1)
         self.assertFalse(validate_completion(self.layout.root, "run1")[0])
 
+    def test_telseeker_preset_change_invalidates_500k_and_reuses_1mb_with_sync(self):
+        import refinement_presets as presets
+
+        reads = self.dir / "reads_preset.fq"
+        reads.write_text("@r1\nACGT\n+\nIIII\n", encoding="utf-8")
+        groups = {"hifi": [str(reads)], "ont": []}
+        req1 = save(self.layout.root, {"--telomere-tools": [["degap"]]}, "preset-run1", groups)
+        req2 = save(self.layout.root, {"--telomere-tools": [["degap"]]}, "preset-run2", groups)
+
+        parent_dir = self.layout.path("05_final/00_lgz")
+        parent_dir.mkdir(parents=True, exist_ok=True)
+        (parent_dir / "assembly.fa").write_bytes(b">chr1\n" + BODY + b"\n")
+        lineage = {
+            "parent_id": "lgz",
+            "parent_tx": "1" * 64,
+            "parent_metrics": {},
+            "considered": {"degap": "no_remaining_gaps"},
+            "assembly_sha256": sha256_file(parent_dir / "assembly.fa"),
+            "path_sha256": "2" * 64,
+            "provenance_sha256": "3" * 64,
+            "lgz_sha256": sha256_file(parent_dir / "assembly.fa"),
+        }
+        base_seal = {str(parent_dir / "assembly.fa"): lineage["assembly_sha256"]}
+        rst = reads.stat()
+        full_seal = {**base_seal, str(reads): {"size": rst.st_size, "mtime_ns": rst.st_mtime_ns}}
+        batch_id = "c" * 32
+        attempt_id = "d" * 32
+        key = "tel-lgz-degap"
+
+        report_dir = self.layout.path("06_report/04_telomere/" + batch_id)
+        report_dir.mkdir(parents=True, exist_ok=True)
+        (report_dir / "summary.json").write_text("{}\n", encoding="utf-8")
+        report_inv = inventory(report_dir)
+
+        details_dir = self.layout.path("05_final/details/telomere/" + key)
+        details_dir.mkdir(parents=True, exist_ok=True)
+        (details_dir / "assembly.fa").write_bytes(b">chr1\n" + BODY + b"\n")
+        old_500k = {**presets.defaults_telomere(include_env=False), "max_extension_bp": 500000}
+        new_1mb = presets.defaults_telomere(include_env=False)
+        self.assertEqual(new_1mb["max_extension_bp"], 1000000)
+
+        def write_prov(saved_presets):
+            durable_json(
+                details_dir / "provenance.json",
+                {
+                    "schema": "cgat.telomere-provenance.v1",
+                    "key": key,
+                    "parent": lineage,
+                    "attempt": attempt_id,
+                    "recipe": {
+                        "mapper_policy": {"preset": "test"},
+                        "target_ends": ["chr1.L"],
+                        "degap_presets": saved_presets,
+                    },
+                },
+            )
+
+        write_prov(old_500k)
+        details_inv = inventory(details_dir)
+        fasta_name = self.layout.result_prefix + "." + key + ".fa"
+        fasta_path = self.layout.path("05_final/" + fasta_name)
+        fasta_path.write_bytes((details_dir / "assembly.fa").read_bytes())
+        fasta_sha = details_inv["files"]["assembly.fa"]
+
+        imm_rel = f"{HOME}/publications/{batch_id}/{key}"
+        imm_dir = self.layout.path(imm_rel)
+        imm_dir.mkdir(parents=True, exist_ok=True)
+        (imm_dir / "provenance.json").write_bytes((details_dir / "provenance.json").read_bytes())
+        imm_inv = inventory(imm_dir)
+
+        catalog_row = [key, attempt_id, "published", "unchanged_from_parent", "0", fasta_name, fasta_sha, batch_id]
+        overview_path = self.layout.path("06_report/report.html")
+        overview_path.parent.mkdir(parents=True, exist_ok=True)
+        overview_path.write_text(overlay("<html><body><main>ok</main></body></html>", batch_id, {"tools": []}), encoding="utf-8")
+
+        proof = {
+            "schema": "cgat.telomere-batch.v2",
+            "batch": batch_id,
+            "request_sha256": fingerprint(req1),
+            "run_id": "preset-run1",
+            "parent": lineage,
+            "seal": full_seal,
+            "report": "06_report/04_telomere/" + batch_id,
+            "report_files": report_inv,
+            "collection": None,
+            "archive_sha256": None,
+            "anchor_certified": True,
+            "immutable_variants": {
+                key: {
+                    "tool": "degap",
+                    "attempt": attempt_id,
+                    "dir": imm_rel,
+                    "inventory": imm_inv,
+                    "patch_rel": None,
+                    "patch_sha256": None,
+                    "has_anchor_certificate": True,
+                    "output_fasta_sha256": fasta_sha,
+                }
+            },
+            "catalog": {key: catalog_row},
+            "publications": {
+                key: {
+                    "transaction": batch_id,
+                    "attempt": attempt_id,
+                    "tool": "degap",
+                    "inventory": details_inv,
+                    "parent": lineage,
+                    "immutable_dir": imm_rel,
+                    "immutable_inventory": imm_inv,
+                    "patch_sha256": None,
+                    "has_anchor_certificate": True,
+                }
+            },
+            "tools": {"degap": {"status": "published", "attempt": attempt_id, "native_executed": True, "accepted": 0}},
+            "exit_code": 0,
+        }
+        counts = {"skip": None, "targets": ["chr1.L"]}
+
+        with patch("telomere_batch.project_policy", return_value={"preset": "test"}):
+            # Old 500k TelSeeker publication is invalidated against 1 Mb default.
+            self.assertFalse(_can_reuse_published_batch(self.layout, req2, lineage, full_seal, counts, proof))
+            # Publication matching 1 Mb default is reused.
+            write_prov(new_1mb)
+            self.assertTrue(_can_reuse_published_batch(self.layout, req2, lineage, full_seal, counts, proof))
+
+        # Standalone telomere_batch.run() calls sync_workspace() so installed tools/gapfill.toml updates take effect.
+        sub_layout = initialize_workspace(
+            self.dir / "sync_ws", job_outputs=True, project_delivery=True
+        )
+        sub_lock = WorkspaceLock(sub_layout.root, "sync-owner")
+        sub_lock.acquire()
+        self.addCleanup(sub_lock.release)
+        p_dir, p_lineage, p_seal, p_req1, p_census = self._setup_batch_fixture(
+            "degap", run_id="sync-run1", layout=sub_layout
+        )
+        p_req2 = save(sub_layout.root, {"--telomere-tools": [["degap"]]}, "sync-run2", p_req1["groups"])
+        p_req3 = save(sub_layout.root, {"--telomere-tools": [["degap"]]}, "sync-run3", p_req1["groups"])
+        p_req4 = save(sub_layout.root, {"--telomere-tools": [["degap"]]}, "sync-run4", p_req1["groups"])
+
+        installed = self.dir / "installed"
+        (installed / "tools").mkdir(parents=True)
+        (installed / "run.sh").touch()
+        binding = sub_layout.path(".prepare_lib/server-tools.path")
+        binding.parent.mkdir(parents=True, exist_ok=True)
+        binding.write_text(str(installed) + "\n", encoding="utf-8")
+
+        seen_presets = []
+
+        def fake_execute(tool, layout, job, parent, counts_arg, groups_arg, threads, **_kw):
+            eff = presets.effective_telomere(layout.root)
+            seen_presets.append(eff)
+            (job / "native-started").touch()
+            return (
+                parent.path,
+                "completed",
+                {},
+                {
+                    "mapper_policy": {"preset": "test"},
+                    "target_ends": list(counts_arg["targets"]),
+                    "degap_presets": eff,
+                },
+            )
+
+        with (
+            patch("telomere_batch.resolve", return_value=(p_dir, p_lineage, dict(p_seal))),
+            patch("telomere_batch.census", side_effect=p_census),
+            patch("telomere_batch.project_policy", return_value={"preset": "test"}),
+            patch("telomere_batch.execute", side_effect=fake_execute),
+        ):
+            # Run 1: no installed gapfill.toml -> syncs template; TelSeeker gets 1 Mb, GapFiller stays 500k
+            self.assertEqual(run(sub_layout, sub_lock, p_req1, 1), 0)
+            self.assertEqual(len(seen_presets), 1)
+            self.assertEqual(seen_presets[-1]["max_extension_bp"], 1000000)
+            self.assertEqual(presets.effective(sub_layout.root)["max_extension_bp"], 500000)
+
+            # Run 2: unchanged config -> cache hit (execute is not called again)
+            self.assertEqual(run(sub_layout, sub_lock, p_req2, 1), 0)
+            self.assertEqual(len(seen_presets), 1)
+
+            # Run 3: edit installed tools/gapfill.toml -> sync invalidates reuse and applies 1.5 Mb to TelSeeker only
+            (installed / "tools/gapfill.toml").write_bytes(b"[degap.telomere]\nmax_extension_bp = 1500000\n")
+            self.assertEqual(run(sub_layout, sub_lock, p_req3, 1), 0)
+            self.assertEqual(len(seen_presets), 2)
+            self.assertEqual(seen_presets[-1]["max_extension_bp"], 1500000)
+            self.assertEqual(presets.effective(sub_layout.root)["max_extension_bp"], 500000)
+
+            # Run 4: invalid [degap.telomere] fails closed before execute
+            (installed / "tools/gapfill.toml").write_bytes(b"[degap.telomere]\nunknown = 1\n")
+            with self.assertRaisesRegex(ValueError, "gapfill.toml"):
+                run(sub_layout, sub_lock, p_req4, 1)
+            self.assertEqual(len(seen_presets), 2)
+
+    def test_published_batch_reuses_teloclip_telocomp_in_zero_seconds_when_degap_upgrades_500k_to_1mb(self):
+        import refinement_presets as presets
+
+        parent_dir, lineage, base_seal, req1, fake_census = self._setup_batch_fixture("all", run_id="sol-run1")
+        req2 = save(self.layout.root, {"--telomere-tools": [["all"]]}, "sol-run2", req1["groups"])
+        req3 = save(self.layout.root, {"--telomere-tools": [["all"]]}, "sol-run3", req1["groups"])
+        req4 = save(self.layout.root, {"--telomere-tools": [["all"]]}, "sol-run4", req1["groups"])
+
+        old_500k = {**presets.defaults_telomere(include_env=False), "max_extension_bp": 500000}
+        # Start with workspace pinned to 500k (simulating pre-1Mb 03_Solanum publication).
+        ws_cfg = presets.workspace_file(self.layout)
+        ws_cfg.parent.mkdir(parents=True, exist_ok=True)
+        ws_cfg.write_bytes(b"[degap]\nmax_extension_bp = 500000\n")
+
+        run1_origins = {}
+
+        def supervise_run1(temp, tool_list, threads, width, prepare, finish, verify, **kwargs):
+            for tool in tool_list:
+                attempt = hashlib.md5(f"sol1-{tool}".encode()).hexdigest()
+                task, cached = prepare(tool, attempt)
+                self.assertIsNotNone(task)
+                job = Path(task["job"])
+                (job / "native-started").touch()
+                run1_origins[tool] = attempt
+                recipe = {
+                    "mapper_policy": {"preset": "test"},
+                    "target_ends": ["chr1.R"],
+                    "threads": threads,
+                }
+                if tool == "degap":
+                    recipe["degap_presets"] = dict(old_500k)
+                else:
+                    (job / "mapping.json").write_text(json.dumps({"motif": "TTAGGG", "targets": ["chr1.R"]}))
+                finish(tool, [str(parent_dir / "assembly.fa"), "completed", {}, recipe], None, reused=False)
+
+        with (
+            patch("telomere_batch.resolve", return_value=(parent_dir, lineage, dict(base_seal))),
+            patch("telomere_batch.census", side_effect=fake_census),
+            patch("telomere_batch.project_policy", return_value={"preset": "test"}),
+            patch(
+                "telomere_batch.prewarm_alignment_cache",
+                return_value={"warmed": True, "threads": 6, "platforms": {"hifi": {"key": "k", "reused": False}}},
+            ),
+            patch("telomere_batch.supervise", side_effect=supervise_run1),
+        ):
+            self.assertEqual(run(self.layout, self.lock, req1, 8, max_parallel_tools=3), 0)
+
+        # Simulate legacy 03_Solanum state: batches/{batch1}.json lacks native_input_sha256,
+        # native-completion.json has a legacy input_sha256, and 04_accepted/{origin} ALREADY exists.
+        pointer1 = json.loads(self.layout.path(f"{HOME}/current.json").read_bytes())
+        journal1 = self.layout.path(f"{HOME}/batches/{pointer1['batch']}.json")
+        jdata = json.loads(journal1.read_bytes())
+        jdata.pop("native_input_sha256", None)
+        jdata.pop("native_inputs", None)
+        durable_json(journal1, jdata)
+        for tool, origin in run1_origins.items():
+            self.assertTrue(
+                self.layout.path(f"04_refinement/automatic/telomere/lgz/{tool}/04_accepted/{origin}/patches.fa").is_file()
+            )
+            nc = self.layout.path(f"04_refinement/automatic/telomere/lgz/{tool}/02_jobs/{origin}/native-completion.json")
+            nc_data = json.loads(nc.read_bytes())
+            nc_data["input_sha256"] = "0" * 64  # legacy sha from old inputs schema
+            durable_json(nc, nc_data)
+
+        # Upgrade workspace to 1 Mb default (remove explicit 500k override).
+        ws_cfg.unlink()
+
+        run2_phases = []
+
+        def supervise_run2(temp, tool_list, threads, width, prepare, finish, verify, **kwargs):
+            info = {}
+            for tool in tool_list:
+                attempt = hashlib.md5(f"sol2-{tool}".encode()).hexdigest()
+                task, cached = prepare(tool, attempt)
+                if task is None:
+                    info[tool] = {"reused": True}
+                    finish(tool, cached, None, reused=True)
+                else:
+                    self.assertEqual(tool, "degap", f"{tool} should have been reused in 0s")
+                    job = Path(task["job"])
+                    (job / "native-started").touch()
+                    eff = presets.effective_telomere(self.layout.root)
+                    info[tool] = {"reused": False, "width": width, "max_extension_bp": eff["max_extension_bp"]}
+                    recipe = {
+                        "mapper_policy": {"preset": "test"},
+                        "target_ends": ["chr1.R"],
+                        "degap_presets": eff,
+                    }
+                    finish(tool, [str(parent_dir / "assembly.fa"), "completed", {}, recipe], None, reused=False)
+            run2_phases.append({"tools": list(tool_list), "width": width, "info": info})
+
+        with (
+            patch("telomere_batch.resolve", return_value=(parent_dir, lineage, dict(base_seal))),
+            patch("telomere_batch.census", side_effect=fake_census),
+            patch("telomere_batch.project_policy", return_value={"preset": "test"}),
+            patch("telomere_batch.prewarm_alignment_cache", side_effect=AssertionError("must skip prewarm when consumers reusable")),
+            patch("telomere_batch.supervise", side_effect=supervise_run2),
+        ):
+            self.assertEqual(run(self.layout, self.lock, req2, 8, max_parallel_tools=3), 0)
+
+        # Phase 1 reused teloclip & telocomp in 0s; Phase 2 ran degap alone with width=1 at 1,000,000 bp.
+        self.assertEqual(len(run2_phases), 2)
+        self.assertEqual(run2_phases[0]["tools"], ["teloclip", "telocomp"])
+        self.assertTrue(run2_phases[0]["info"]["teloclip"]["reused"])
+        self.assertTrue(run2_phases[0]["info"]["telocomp"]["reused"])
+        self.assertEqual(run2_phases[1]["tools"], ["degap"])
+        self.assertEqual(run2_phases[1]["width"], 1)
+        self.assertEqual(run2_phases[1]["info"]["degap"]["max_extension_bp"], 1000000)
+
+        pointer2 = json.loads(self.layout.path(f"{HOME}/current.json").read_bytes())
+        proof2 = json.loads(self.layout.path(f"{HOME}/batch-publication/{pointer2['batch']}.json").read_bytes())
+        for consumer in ("teloclip", "telocomp"):
+            self.assertEqual(proof2["tools"][consumer]["reused_from"], run1_origins[consumer])
+            self.assertNotEqual(proof2["tools"][consumer]["attempt"], run1_origins[consumer])
+            self.assertFalse(proof2["tools"][consumer]["native_executed"])
+        self.assertTrue(proof2["tools"]["degap"]["native_executed"])
+        self.assertTrue(validate_completion(self.layout.root, "sol-run2")[0])
+
+        # Run 3 with unchanged 1 Mb config hits full batch cache reuse (0 supervise calls).
+        with (
+            patch("telomere_batch.resolve", return_value=(parent_dir, lineage, dict(base_seal))),
+            patch("telomere_batch.census", side_effect=fake_census),
+            patch("telomere_batch.project_policy", return_value={"preset": "test"}),
+            patch("telomere_batch.supervise", side_effect=AssertionError("must hit batch cache")),
+        ):
+            self.assertEqual(run(self.layout, self.lock, req3, 8, max_parallel_tools=3), 0)
+        self.assertTrue(validate_completion(self.layout.root, "sol-run3")[0])
+
+        # Run 4 after editing [degap.telomere] to 1.5 Mb STILL reuses teloclip & telocomp via chained reused_from!
+        ws_cfg.write_bytes(b"[degap.telomere]\nmax_extension_bp = 1500000\n")
+        run4_executed = []
+
+        def supervise_run4(temp, tool_list, threads, width, prepare, finish, verify, **kwargs):
+            for tool in tool_list:
+                attempt = hashlib.md5(f"sol4-{tool}".encode()).hexdigest()
+                task, cached = prepare(tool, attempt)
+                if task is None:
+                    finish(tool, cached, None, reused=True)
+                else:
+                    run4_executed.append(tool)
+                    Path(task["job"], "native-started").touch()
+                    recipe = {
+                        "mapper_policy": {"preset": "test"},
+                        "target_ends": ["chr1.R"],
+                        "degap_presets": presets.effective_telomere(self.layout.root),
+                    }
+                    finish(tool, [str(parent_dir / "assembly.fa"), "completed", {}, recipe], None, reused=False)
+
+        with (
+            patch("telomere_batch.resolve", return_value=(parent_dir, lineage, dict(base_seal))),
+            patch("telomere_batch.census", side_effect=fake_census),
+            patch("telomere_batch.project_policy", return_value={"preset": "test"}),
+            patch("telomere_batch.prewarm_alignment_cache", side_effect=AssertionError("consumers still reusable")),
+            patch("telomere_batch.supervise", side_effect=supervise_run4),
+        ):
+            self.assertEqual(run(self.layout, self.lock, req4, 8, max_parallel_tools=3), 0)
+        self.assertEqual(run4_executed, ["degap"])
+
+    def test_interrupted_resume_rejects_stale_500k_degap_native_completion_under_1mb(self):
+        import refinement_presets as presets
+
+        parent_dir, lineage, base_seal, req1, fake_census = self._setup_batch_fixture("degap,teloclip", run_id="int-500k-1")
+        req2 = save(self.layout.root, {"--telomere-tools": [["degap,teloclip"]]}, "int-500k-2", req1["groups"])
+
+        ws_cfg = presets.workspace_file(self.layout)
+        ws_cfg.parent.mkdir(parents=True, exist_ok=True)
+        ws_cfg.write_bytes(b"[degap]\nmax_extension_bp = 500000\n")
+
+        def interrupt_after_degap(temp, tool_list, threads, width, prepare, finish, verify, **kwargs):
+            for tool in tool_list:
+                attempt = hashlib.md5(f"stale1-{tool}".encode()).hexdigest()
+                task, _ = prepare(tool, attempt)
+                Path(task["job"], "native-started").touch()
+                if tool == "degap":
+                    recipe = {
+                        "mapper_policy": {"preset": "test"},
+                        "target_ends": ["chr1.R"],
+                        "degap_presets": presets.effective_telomere(self.layout.root),
+                    }
+                    finish(tool, [str(parent_dir / "assembly.fa"), "completed", {}, recipe], None, reused=False)
+                else:
+                    raise KeyboardInterrupt("simulated kill during teloclip")
+
+        with (
+            patch("telomere_batch.resolve", return_value=(parent_dir, lineage, dict(base_seal))),
+            patch("telomere_batch.census", side_effect=fake_census),
+            patch("telomere_batch.project_policy", return_value={"preset": "test"}),
+            patch("telomere_batch.supervise", side_effect=interrupt_after_degap),
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                run(self.layout, self.lock, req1, 8, max_parallel_tools=2)
+
+        # Upgrade to 1 Mb default before resuming.
+        ws_cfg.unlink()
+        resumed = {}
+
+        def resume_supervise(temp, tool_list, threads, width, prepare, finish, verify, **kwargs):
+            for tool in tool_list:
+                attempt = hashlib.md5(f"stale2-{tool}".encode()).hexdigest()
+                task, cached = prepare(tool, attempt)
+                resumed[tool] = {"reused": task is None}
+                if task is None:
+                    finish(tool, cached, None, reused=True)
+                else:
+                    Path(task["job"], "native-started").touch()
+                    recipe = {"mapper_policy": {"preset": "test"}, "target_ends": ["chr1.R"]}
+                    if tool == "degap":
+                        eff = presets.effective_telomere(self.layout.root)
+                        resumed[tool]["max_extension_bp"] = eff["max_extension_bp"]
+                        recipe["degap_presets"] = eff
+                    finish(tool, [str(parent_dir / "assembly.fa"), "completed", {}, recipe], None, reused=False)
+
+        with (
+            patch("telomere_batch.resolve", return_value=(parent_dir, lineage, dict(base_seal))),
+            patch("telomere_batch.census", side_effect=fake_census),
+            patch("telomere_batch.project_policy", return_value={"preset": "test"}),
+            patch("telomere_batch.supervise", side_effect=resume_supervise),
+        ):
+            self.assertEqual(run(self.layout, self.lock, req2, 8, max_parallel_tools=2), 0)
+
+        self.assertFalse(resumed["degap"]["reused"])
+        self.assertEqual(resumed["degap"]["max_extension_bp"], 1000000)
+
     def _setup_batch_fixture(self, selected="all", *, run_id="run1", skip=None, layout=None):
         layout = layout or self.layout
         parent_dir = layout.path("05_final/00_lgz")

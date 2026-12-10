@@ -1,8 +1,10 @@
 # CGAT Server: edit the local tools/gapfill.toml, not this packaged template.
 # If tools/gapfill.toml does not exist, create it by copying this file.
+# You can edit [degap] (gap filling) and/or [degap.telomere] (telomere extension) independently.
 # The next DEGAP run snapshots the installed file into the prepared workspace.
-# 不加命令行参数。请编辑安装目录中的 tools/gapfill.toml，不改此模板。
-# 工作区副本在开始 DEGAP 时自动对齐；安装目录不可用时，沿用最后保存的副本。
+# 不加命令行参数。请复制本模板为安装目录中的 tools/gapfill.toml 后编辑，不改此模板。
+# 可分别调整 [degap]（补洞）与 [degap.telomere]（端粒延伸）参数；未在 [degap.telomere] 单独指定的项继承 [degap]。
+# 工作区副本在开始 DEGAP（含端粒延伸）时自动对齐；安装目录不可用时，沿用最后保存的副本。
 
 [degap]
 # Per gap, left and right share this many attempts, including unsuccessful attempts.
@@ -21,3 +23,10 @@ kmer_filter = true
 # "on" forces k-mer screening (with automatic direct fallback on <3 hits), "off" disables k-mer screening.
 kmer_mode = "auto"
 kmer_auto_max_gb = 40.0
+
+[degap.telomere]
+# TelSeeker-specific overrides (defaults to 1 Mb extension budget, matching DEGAP2.0 TelSeeker).
+# Settings omitted here inherit from [degap].
+# TelSeeker 端粒延伸专用覆盖项（默认单端最大累计延伸 1 Mb，与 DEGAP2.0 TelSeeker 保持一致）；未列出的项继承 [degap]。
+max_extension_rounds = 10
+max_extension_bp = 1000000

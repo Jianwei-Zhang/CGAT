@@ -62,7 +62,7 @@ class StandaloneTests(unittest.TestCase):
                 self.assertIn(option, cmd)
             self.assertNotIn('--prepared-hifi-parts', cmd)
             self.assertEqual(cmd[cmd.index('--kmer-mode')+1], 'auto')
-            self.assertEqual(cmd[cmd.index('--MaximumExtensionLength')+1], '500000')
+            self.assertEqual(cmd[cmd.index('--MaximumExtensionLength')+1], '1000000')
             self.assertEqual(cmd[cmd.index('--MaximumExtensionRound')+1], '10')
             part3=self.out/'native/part3.integration.results'; part3.mkdir(parents=True)
             (part3/'check_part2_jobs.csv').write_text('Chr_end,Extended\nchr.R,yes\n')

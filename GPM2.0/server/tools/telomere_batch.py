@@ -33,7 +33,11 @@ from telomere_commit import Transaction, identity, recover
 from telomere_path import Genome, write_assembly, write_assembly_and_sha256
 from telomere_recipes import execute, prewarm_alignment_cache
 from project_minimap import project_policy
-from refinement_presets import defaults as default_degap, effective as effective_degap
+from refinement_presets import (
+    defaults_telomere as default_degap,
+    effective_telomere as effective_degap,
+    sync_workspace,
+)
 from telomere_report import end_rows, table, write, overlay, extract_batch
 from telomere_tools import resolve as resolve_tool_runtime, _normalize_telomere_receipt
 from refinement_policy import canonical_utf8_json
@@ -411,6 +415,8 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
                 telemetry.end(telemetry.begin(unit, "blocked_parent", batch=batch), "skipped", "not_run")
         durable_json(progress, dict(status="blocked_parent", request_sha256=rid, error=str(e)))
         raise
+    if any(canonical_tool(t) == "degap" for t in request["selected"]):
+        sync_workspace(layout.root)
     state = current(layout) or {}
     catalog = {r[0]: r for r in catalog_rows(layout)}
     published = dict(state.get("publications", {}))
@@ -488,15 +494,63 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
                                                or "CGAT_REFINE_ATTEMPT_TIMEOUT" in os.environ)
         if any(t in ordered for t in ("teloclip", "telocomp")):
             width = min(width, max(1, threads // 4))
+        policy = project_policy(layout.root) if not counts["skip"] else {}
+        current_degap = effective_degap(layout.root) if (not counts["skip"] and "degap" in ordered) else None
         outcomes, intervals = {}, {}
-        inputs = dict(seal=seal, reads=read_manifests, aliases=aliases, parent=lineage, census=counts,
-                      rules=rules, threads=threads, width=width, groups=groups)
+        inputs = dict(
+            seal=seal,
+            reads=read_manifests,
+            aliases=aliases,
+            parent=lineage,
+            census=counts,
+            rules=rules,
+            groups=groups,
+            mapper_policy=policy,
+        )
         input_sha = fingerprint(inputs)
+        legacy_input_sha = fingerprint(
+            dict(
+                seal=seal,
+                reads=read_manifests,
+                aliases=aliases,
+                parent=lineage,
+                census=counts,
+                rules=rules,
+                threads=threads,
+                width=width,
+                groups=groups,
+            )
+        )
         histories = []
+        published_histories = []
         for journal in sorted(progress.parent.glob("*.json")) if not counts["skip"] else ():
-            prior = json.loads(journal.read_bytes())
-            if prior.get("status") in ("interrupted", "running") and prior.get("native_input_sha256") == input_sha:
+            try:
+                prior = json.loads(journal.read_bytes())
+            except (OSError, ValueError):
+                continue
+            if not isinstance(prior, dict):
+                continue
+            prior_sha = prior.get("native_input_sha256")
+            if prior_sha not in (input_sha, legacy_input_sha):
+                continue
+            if prior.get("status") in ("interrupted", "running"):
                 histories.append(prior)
+            elif prior.get("status") in ("published", "partial_failure"):
+                published_histories.append(prior)
+        published_state_compatible = False
+        if (
+            not counts["skip"]
+            and state
+            and state.get("schema") == "cgat.telomere-batch.v2"
+            and state.get("parent") == lineage
+            and state.get("seal") == seal
+        ):
+            try:
+                validate_read_binding(layout, request, state)
+            except (OSError, ValueError, KeyError, TypeError):
+                published_state_compatible = False
+            else:
+                published_state_compatible = True
         supervised |= bool(histories)
 
         def final_metrics(exc_type, exc, tb):
@@ -517,31 +571,93 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
         def job_path(tool, attempt):
             return layout.path(f"04_refinement/automatic/telomere/{base}/{tool}/02_jobs/{attempt}")
 
+        def _validate_reusable_completion(tool, origin, *, require_input_sha=False, require_strict_recipe=False):
+            if not isinstance(origin, str) or not re.fullmatch(r"[a-f0-9]{32}", origin):
+                raise ValueError("invalid interrupted origin")
+            job_dir = job_path(tool, origin)
+            path = job_dir / "native-completion.json"
+            if not path.is_file():
+                return None
+            receipt = json.loads(path.read_bytes())
+            if receipt.get("schema") not in (None, "cgat.tel-native-completion.v1"):
+                return None
+            if receipt.get("origin") != origin or receipt.get("tool") != tool:
+                return None
+            if require_input_sha and receipt.get("input_sha256") not in (input_sha, legacy_input_sha):
+                return None
+            result = receipt.get("result")
+            if not isinstance(result, list) or len(result) != 4:
+                return None
+            proposal_raw, _native_status, evidence, recipe = result
+            if not isinstance(proposal_raw, str) or not isinstance(evidence, dict) or not isinstance(recipe, dict):
+                return None
+            if require_strict_recipe:
+                if recipe.get("mapper_policy") != policy or recipe.get("target_ends") != counts["targets"]:
+                    return None
+            else:
+                if "mapper_policy" in recipe and recipe.get("mapper_policy") != policy:
+                    return None
+                if "target_ends" in recipe and recipe.get("target_ends") != counts["targets"]:
+                    return None
+            if tool == "degap":
+                if recipe.get("degap_presets") != current_degap:
+                    return None
+            mapping_path = job_dir / "mapping.json"
+            if mapping_path.is_file():
+                mapping = json.loads(mapping_path.read_bytes())
+                if mapping.get("motif") != counts.get("motif") or mapping.get("targets") != counts["targets"]:
+                    return None
+            proposal_path = Path(proposal_raw)
+            if not proposal_path.is_file() or proposal_path.stat().st_size <= 0:
+                return None
+            if proposal_path != parent.path and not proposal_path.resolve(strict=True).is_relative_to(
+                job_dir.resolve(strict=True)
+            ):
+                return None
+            already_accepted = (job_dir.parents[1] / "04_accepted" / origin).exists()
+            return origin, result, already_accepted
+
         def _find_reusable_native(tool):
             for prior in histories:
-                old = prior["tools"].get(tool, {})
+                old = (prior.get("tools") or {}).get(tool, {})
                 if old.get("status") != "native_completed":
                     continue
-                origin = old["attempt"]
-                if not re.fullmatch(r"[a-f0-9]{32}", origin):
-                    raise ValueError("invalid interrupted origin")
-                path = job_path(tool, origin) / "native-completion.json"
-                if not path.is_file():
+                origin = old.get("reused_from") or old.get("attempt")
+                candidate = _validate_reusable_completion(
+                    tool,
+                    origin,
+                    require_input_sha=not bool(old.get("reused_from")),
+                    require_strict_recipe=(
+                        prior.get("native_input_sha256") != input_sha or bool(old.get("reused_from"))
+                    ),
+                )
+                if candidate is not None:
+                    return candidate
+            if published_state_compatible:
+                old = (state.get("tools") or {}).get(tool, {})
+                if old.get("status") == "published":
+                    origin = old.get("reused_from") or old.get("attempt")
+                    candidate = _validate_reusable_completion(
+                        tool,
+                        origin,
+                        require_input_sha=False,
+                        require_strict_recipe=True,
+                    )
+                    if candidate is not None:
+                        return candidate
+            for prior in published_histories:
+                old = (prior.get("tools") or {}).get(tool, {})
+                if old.get("status") not in ("published", "native_completed"):
                     continue
-                receipt = json.loads(path.read_bytes())
-                result = receipt["result"]
-                if (job_path(tool, origin).parents[1] / "04_accepted" / origin).exists():
-                    continue  # never overwrite an existing accepted stage
-                proposal_path = Path(result[0])
-                if (
-                    receipt.get("origin") != origin
-                    or receipt.get("tool") != tool
-                    or receipt.get("input_sha256") != input_sha
-                    or not proposal_path.is_file()
-                    or proposal_path.stat().st_size <= 0
-                ):
-                    continue
-                return origin, result
+                origin = old.get("reused_from") or old.get("attempt")
+                candidate = _validate_reusable_completion(
+                    tool,
+                    origin,
+                    require_input_sha=not bool(old.get("reused_from")),
+                    require_strict_recipe=True,
+                )
+                if candidate is not None:
+                    return candidate
             return None
 
         def _has_reusable_native(tool):
@@ -557,8 +673,11 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
             start(tool, attempt)
             reusable = _find_reusable_native(tool)
             if reusable is not None:
-                origin, result = reusable
-                tools[tool].update(attempt=origin, reused_from=origin)
+                origin, result, already_accepted = reusable
+                if already_accepted:
+                    tools[tool].update(reused_from=origin)
+                else:
+                    tools[tool].update(attempt=origin, reused_from=origin)
                 return None, result
             job = job_path(tool, attempt)
             job.mkdir(parents=True, exist_ok=False)
@@ -578,7 +697,7 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
 
         def finish(tool, result, error, reused):
             record = tools[tool]
-            origin = record["attempt"]
+            origin = record.get("reused_from") or record["attempt"]
             job = job_path(tool, origin)
             record["native_executed"] = not reused and (job/"native-started").is_file()
             if not error and not reused:
@@ -708,7 +827,10 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
                 for tool, record in tools.items():
                     if tool not in outcomes:
                         record["status"] = "interrupted"
-                        record["native_executed"] = (job_path(tool, record["attempt"])/"native-started").is_file()
+                        record["native_executed"] = (
+                            not bool(record.get("reused_from"))
+                            and (job_path(tool, record["attempt"]) / "native-started").is_file()
+                        )
                     else:
                         _, error = outcomes[tool]
                         record["status"] = "failed" if error else "native_completed"
@@ -730,31 +852,77 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
                     record.update(status=counts["skip"])
                     native_status = counts["skip"]
                 else:
-                    job = job_path(tool, attempt)
+                    job_origin = record.get("reused_from") or attempt
+                    job = job_path(tool, job_origin)
                     if not supervised:
-                        job.mkdir(parents=True, exist_ok=False)
-                        with bounded_affinity(threads):
-                            proposal, native_status, evidence, recipe = execute_consumer(
-                                tool,
-                                layout,
-                                job,
-                                parent,
-                                counts,
-                                groups,
-                                threads,
-                                tool != "degap" and share_alignment_pair,
-                                lineage,
-                                alignment_cache_threads=prewarmed_cache_threads if tool != "degap" else None,
+                        reusable = _find_reusable_native(tool)
+                        if reusable is not None:
+                            origin, result, already_accepted = reusable
+                            if already_accepted:
+                                record.update(reused_from=origin)
+                            else:
+                                record.update(attempt=origin, reused_from=origin)
+                                attempt = origin
+                            job = job_path(tool, origin)
+                            proposal, native_status, raw_evidence, recipe = result
+                            proposal = Path(proposal)
+                            evidence = {
+                                k: (
+                                    {**v, "extension": v["extension"].encode("ascii")}
+                                    if isinstance(v.get("extension"), str)
+                                    else dict(v)
+                                )
+                                for k, v in raw_evidence.items()
+                            }
+                        else:
+                            job.mkdir(parents=True, exist_ok=False)
+                            with bounded_affinity(threads):
+                                proposal, native_status, evidence, recipe = execute_consumer(
+                                    tool,
+                                    layout,
+                                    job,
+                                    parent,
+                                    counts,
+                                    groups,
+                                    threads,
+                                    tool != "degap" and share_alignment_pair,
+                                    lineage,
+                                    alignment_cache_threads=prewarmed_cache_threads if tool != "degap" else None,
+                                )
+                            if proposal != parent.path and not proposal.resolve(strict=True).is_relative_to(job):
+                                raise ValueError("proposal outside native attempt")
+                            serialized_evidence = {
+                                k: (
+                                    {**v, "extension": v["extension"].decode("ascii")}
+                                    if isinstance(v.get("extension"), bytes)
+                                    else dict(v)
+                                )
+                                for k, v in evidence.items()
+                            }
+                            durable_json(
+                                job / "native-completion.json",
+                                dict(
+                                    schema="cgat.tel-native-completion.v1",
+                                    origin=attempt,
+                                    tool=tool,
+                                    input_sha256=input_sha,
+                                    result=[str(proposal), native_status, serialized_evidence, recipe],
+                                ),
                             )
                     else:
                         result, error = outcomes.pop(tool)
                         if error:
                             raise error
-                        proposal, native_status, evidence, recipe = result
+                        proposal, native_status, raw_evidence, recipe = result
                         proposal = Path(proposal)
-                        for row in evidence.values():
-                            if "extension" in row:
-                                row["extension"] = row["extension"].encode("ascii")
+                        evidence = {
+                            k: (
+                                {**v, "extension": v["extension"].encode("ascii")}
+                                if isinstance(v.get("extension"), str)
+                                else dict(v)
+                            )
+                            for k, v in raw_evidence.items()
+                        }
                     record.update(native_executed=not bool(record.get("reused_from")), native_status=native_status)
                     if proposal == parent.path:
                         decisions, accepted = admit(parent, parent, evidence, counts["targets"], rules)
@@ -783,17 +951,19 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
                     )
                     if "assembly.fa" in known_sha:
                         variant_assembly_shas[key] = known_sha["assembly.fa"]
-                    durable_json(
-                        job / "invocation.json",
-                        dict(
-                            status="staged",
-                            attempt=attempt,
-                            parent=lineage,
-                            request_sha256=rid,
-                            recipe=recipe,
-                            provenance_sha256=sha256_file(final / "provenance.json"),
-                        ),
+                    invocation_dir = job_path(tool, attempt)
+                    invocation_dir.mkdir(parents=True, exist_ok=True)
+                    invocation_payload = dict(
+                        status="staged",
+                        attempt=attempt,
+                        parent=lineage,
+                        request_sha256=rid,
+                        recipe=recipe,
+                        provenance_sha256=sha256_file(final / "provenance.json"),
                     )
+                    if record.get("reused_from"):
+                        invocation_payload["reused_from"] = record["reused_from"]
+                    durable_json(invocation_dir / "invocation.json", invocation_payload)
                     variants[key] = (final, patch)
                     accepted_by_tool[tool] = dict(accepted)
                     variant_meta[key] = (tool, attempt, decisions, desc, recipe, native_status, patch)
@@ -805,7 +975,9 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
                 )
                 record.update(
                     status="failed",
-                    native_executed=bool(job and (job / "native-started").is_file()),
+                    native_executed=bool(
+                        not record.get("reused_from") and job and (job / "native-started").is_file()
+                    ),
                     error_type=type(e).__name__,
                 )
                 native_status = "failed"
@@ -826,9 +998,11 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
         native_dirs = {}
         for stored_tool in request["selected"]:
             c_tool = canonical_tool(stored_tool)
-            if c_tool == "degap" and tools.get("degap", {}).get("attempt"):
+            degap_record = tools.get("degap") or {}
+            degap_origin = degap_record.get("reused_from") or degap_record.get("attempt")
+            if c_tool == "degap" and degap_origin:
                 cand_native = layout.path(
-                    f"04_refinement/automatic/telomere/{base}/degap/02_jobs/{tools['degap']['attempt']}/native"
+                    f"04_refinement/automatic/telomere/{base}/degap/02_jobs/{degap_origin}/native"
                 )
                 if cand_native.is_dir():
                     native_dirs["degap"] = cand_native
@@ -1025,7 +1199,10 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
                 else "failed"
                 if code
                 else counts["skip"] or "published",
+                parent=lineage,
                 tools=tools,
+                native_inputs=inputs,
+                native_input_sha256=input_sha,
                 request_sha256=rid,
             ),
         )
