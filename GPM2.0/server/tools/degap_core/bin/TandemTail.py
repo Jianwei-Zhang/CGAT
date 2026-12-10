@@ -7,12 +7,20 @@ from collections import Counter
 from functools import lru_cache
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import tempfile
+import threading
 
 CAP = 20000
 DNA = frozenset("ACGT")
 POLICY = "terminal-tandem-v1"
+_KMER_LEN = 31
+_RG_BATCH_BYTES = 64 << 20
+_RG_BATCH_LINES = 65536
 
 
 def rc(s):
@@ -253,62 +261,320 @@ def genomic_unique(path, words, chromosome=None, *, locations=False):
     return {w for w in words if min(w, rc(w)) in unique}
 
 
+def _iter_fasta_blocks(path):
+    with Path(path).open() as f:
+        buf = []
+        size = 0
+        carry = ""
+        offset = 0
+        at_line = True
+        header = False
+        name = None
+        while True:
+            chunk = f.readline(1 << 20)
+            new_header = at_line and chunk.startswith(">")
+            if at_line:
+                header = new_header
+            at_line = chunk.endswith("\n")
+            if not chunk or new_header or size >= 1 << 20:
+                if buf:
+                    s = carry + "".join(buf)
+                    yield name, offset - len(carry), s
+                    offset += size
+                    carry = s[-30:]
+                    buf = []
+                    size = 0
+                if not chunk:
+                    break
+                if new_header:
+                    carry = ""
+                    offset = 0
+                    name = chunk[1:].split()[0]
+                    continue
+            if not header:
+                text = chunk.strip().upper()
+                buf.append(text)
+                size += len(text)
+
+
+def _sanitize_ascii_line(s):
+    """Ensure 1-to-1 byte/char offsets for rg -b without shifting any ACGT base."""
+    if s.isascii() and "\n" not in s and "\r" not in s:
+        return s
+    return "".join(ch if ch.isascii() and ch not in "\r\n" else "?" for ch in s)
+
+
+def _merge_intervals(intervals):
+    intervals.sort()
+    merged = [intervals[0]]
+    for lo, hi in intervals[1:]:
+        prev_lo, prev_hi = merged[-1]
+        if lo <= prev_hi + 1:
+            if hi > prev_hi:
+                merged[-1] = (prev_lo, hi)
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def _record_block_hits(name, start, s, intervals, active, lookup, counts, on_target, chromosome):
+    if not active:
+        return
+    for lo, hi in intervals:
+        for q in range(lo, hi + 1):
+            word = s[q : q + _KMER_LEN]
+            if word in active:
+                key = lookup[word]
+                counts[key] += 1
+                if chromosome is None or chromosome == name:
+                    on_target[key] = (word, name, start + q)
+                if counts[key] >= 2:
+                    active.difference_update((key, rc(key)))
+                    if not active:
+                        return
+
+
+def _write_patterns_file(pat_path, active):
+    fd = os.open(pat_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(("\n".join(sorted(active)) + "\n").encode("ascii"))
+
+
+def _scan_batch_rg(rg_bin, pat_path, batch, active, lookup, counts, on_target, chromosome):
+    """Run rg -F as a 100%-recall, zero-false-negative prefilter over a batch of ASCII blocks.
+
+    Every occurrence of any active 31-mer in a block must intersect at least one
+    non-overlapping match [p, p+31) reported by rg -F -o, so coalescing
+    [max(0, p-30), min(len(s)-31, p+30)] and checking each offset once is
+    mathematically exact (including overlapping and repeated occurrences).
+    Fails closed with RuntimeError on any launch, I/O, exit-code, or parse error.
+    """
+    line_offsets = []
+    off = 0
+    for _, _, s in batch:
+        line_offsets.append(off)
+        off += len(s) + 1
+
+    cmd = [
+        rg_bin,
+        "--no-config",
+        "--text",
+        "-j",
+        "1",
+        "-F",
+        "-n",
+        "-b",
+        "-o",
+        "--no-filename",
+        "--color=never",
+        "-f",
+        str(pat_path),
+        "-",
+    ]
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except OSError as exc:
+        raise RuntimeError(f"Failed to launch rg for locus census: {exc}") from exc
+
+    write_exc = []
+    broken_pipe = False
+
+    def _feed():
+        nonlocal broken_pipe
+        try:
+            assert proc.stdin is not None
+            for _, _, s in batch:
+                proc.stdin.write(s.encode("ascii"))
+                proc.stdin.write(b"\n")
+            proc.stdin.flush()
+        except BrokenPipeError:
+            broken_pipe = True
+        except BaseException as exc:
+            write_exc.append(exc)
+        finally:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except BrokenPipeError:
+                    broken_pipe = True
+                except OSError as exc:
+                    if not write_exc:
+                        write_exc.append(exc)
+
+    stderr_chunks = []
+    stderr_len = 0
+
+    def _drain_stderr():
+        nonlocal stderr_len
+        try:
+            assert proc.stderr is not None
+            while True:
+                chunk = proc.stderr.read(8192)
+                if not chunk:
+                    break
+                if stderr_len < 65536:
+                    keep = chunk[: 65536 - stderr_len]
+                    stderr_chunks.append(keep)
+                    stderr_len += len(keep)
+        except OSError:
+            pass
+        finally:
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
+
+    feeder = threading.Thread(target=_feed, daemon=True)
+    err_reader = threading.Thread(target=_drain_stderr, daemon=True)
+    feeder.start()
+    err_reader.start()
+
+    pad = _KMER_LEN - 1
+    intervals_by_line = {}
+    unsorted_lines = set()
+    parse_error = None
+
+    try:
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            parts = raw.split(b":", 2)
+            if len(parts) != 3 or not (parts[0].isdigit() and parts[1].isdigit()):
+                parse_error = f"Unexpected rg output line: {raw[:120]!r}"
+                break
+            matched = parts[2].rstrip(b"\r\n")
+            if len(matched) != _KMER_LEN:
+                parse_error = f"Unexpected rg match payload length {len(matched)}: {raw[:120]!r}"
+                break
+            ln = int(parts[0]) - 1
+            boff = int(parts[1])
+            if not 0 <= ln < len(batch):
+                parse_error = f"rg line index {ln} out of range [0, {len(batch)})"
+                break
+            s = batch[ln][2]
+            max_start = len(s) - _KMER_LEN
+            pos = boff - line_offsets[ln]
+            if not 0 <= pos <= max_start:
+                parse_error = f"rg byte offset {pos} out of range [0, {max_start}]"
+                break
+            lo = 0 if pos <= pad else pos - pad
+            hi = max_start if pos + pad >= max_start else pos + pad
+            cur = intervals_by_line.get(ln)
+            if cur is None:
+                intervals_by_line[ln] = [(lo, hi)]
+            elif lo >= cur[-1][0] and lo <= cur[-1][1] + 1:
+                if hi > cur[-1][1]:
+                    cur[-1] = (cur[-1][0], hi)
+            elif lo > cur[-1][1] + 1:
+                cur.append((lo, hi))
+            else:
+                cur.append((lo, hi))
+                unsorted_lines.add(ln)
+        if parse_error is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+            proc.kill()
+        ret = proc.wait()
+    except BaseException:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        feeder.join()
+        err_reader.join()
+
+    stderr_bytes = b"".join(stderr_chunks)
+    if write_exc:
+        exc = write_exc[0]
+        if isinstance(exc, OSError):
+            raise RuntimeError(f"Failed streaming FASTA batch to rg: {exc}") from exc
+        raise exc
+    if parse_error is not None:
+        raise RuntimeError(parse_error)
+    if ret not in (0, 1):
+        err_msg = stderr_bytes.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"rg failed during locus census (exit {ret}): {err_msg or 'no stderr'}")
+    if broken_pipe:
+        raise RuntimeError("rg closed stdin early before reading full FASTA batch")
+
+    for ln in sorted(intervals_by_line):
+        if not active:
+            break
+        intervals = intervals_by_line[ln]
+        if ln in unsorted_lines:
+            intervals = _merge_intervals(intervals)
+        name, start, s = batch[ln]
+        _record_block_hits(name, start, s, intervals, active, lookup, counts, on_target, chromosome)
+
+
 @lru_cache(maxsize=12)
 def _census(path, stamp, keys, chromosome):
     # Cache only bounded batches, not reference sequences. Chunk overlap is 30
     # bases, so each 31-mer start is counted exactly once, even at line wraps.
+    Path(path).stat()
     counts = Counter()
     on_target = {}
     lookup = {s: w for w in keys for s in (w, rc(w))}
     active = set(lookup)
+    if not active:
+        return {}
 
-    def blocks():
-        with Path(path).open() as f:
-            buf = []
-            size = 0
-            carry = ""
-            offset = 0
-            at_line = True
-            header = False
-            name = None
-            while True:
-                chunk = f.readline(1 << 20)
-                new_header = at_line and chunk.startswith(">")
-                if at_line:
-                    header = new_header
-                at_line = chunk.endswith("\n")
-                if not chunk or new_header or size >= 1 << 20:
-                    if buf:
-                        s = carry + "".join(buf)
-                        yield name, offset - len(carry), s
-                        offset += size
-                        carry = s[-30:]
-                        buf = []
-                        size = 0
-                    if not chunk:
-                        break
-                    if new_header:
-                        carry = ""
-                        offset = 0
-                        name = chunk[1:].split()[0]
-                        continue
-                if not header:
-                    text = chunk.strip().upper()
-                    buf.append(text)
-                    size += len(text)
+    rg_bin = shutil.which("rg")
+    if rg_bin is None:
+        raise FileNotFoundError(
+            "ripgrep ('rg') is required for TandemTail._census() but was not found on PATH"
+        )
 
-    for name, start, s in blocks():
-        for word in tuple(active):
-            pos = s.find(word)
-            if pos >= 0:
-                key = lookup[word]
-                counts[key] += 1 + int(s.find(word, pos + 1) >= 0)
-                if chromosome is None or chromosome == name:
-                    on_target[key] = (word, name, start + pos)
-                if counts[key] >= 2:
-                    active.difference_update((key, rc(key)))
-        if not active:
-            break
+    with tempfile.TemporaryDirectory(prefix="tandem_census_") as tmpdir:
+        pat_path = Path(tmpdir) / "patterns.txt"
+        written_count = None
+        batch = []
+        batch_bytes = 0
+
+        def _flush():
+            nonlocal written_count, batch_bytes
+            if not batch or not active:
+                batch.clear()
+                batch_bytes = 0
+                return
+            if written_count != len(active):
+                _write_patterns_file(pat_path, active)
+                written_count = len(active)
+            _scan_batch_rg(rg_bin, pat_path, batch, active, lookup, counts, on_target, chromosome)
+            batch.clear()
+            batch_bytes = 0
+
+        for name, start, s in _iter_fasta_blocks(path):
+            if len(s) < _KMER_LEN:
+                continue
+            line = _sanitize_ascii_line(s)
+            batch.append((name, start, line))
+            batch_bytes += len(line) + 1
+            if batch_bytes >= _RG_BATCH_BYTES or len(batch) >= _RG_BATCH_LINES:
+                _flush()
+                if not active:
+                    break
+
+        if batch and active:
+            _flush()
+
     return {w: coord for w, coord in on_target.items() if counts[w] == 1}
 
 

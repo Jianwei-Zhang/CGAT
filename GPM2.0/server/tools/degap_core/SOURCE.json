@@ -40,7 +40,7 @@
     "bin/ReadSubtraction.py": "7d7279d6623ea3ba6e22d36ed721a5696340f1125a0ec6e23ec0c3f04ee90389",
     "bin/ReportStyle.py": "ab056c074f5907becbfae605eed21822627d5328d18cbd83727b35bfb4d2a377",
     "bin/ResourceLeaseClient.py": "17d27c2fde79ee7a1f897d2a1b9a32418586a1a3b409f1e34220c0c8cb9c5bf7",
-    "bin/TandemTail.py": "f8a5aaf6e8273728ca1e72e3c0786575a12c732d73a53b3883f0ce285124a030",
+    "bin/TandemTail.py": "d42c80a1222847871468f0f9c89935192395c8a4ca858a55cf280ec40a5911f3",
     "bin/TelSeeker.py": "84a3bd384ca3900e37c1acd9ac5de0c2fccbab7423b27f5d51f6c8ceb7bb013d",
     "bin/TelSeekerCheck.py": "11bcc2fcfde6c983426e218e224326a1918982ad588ed5d11973fddf816e2f99",
     "bin/TelSeekerCtg.py": "83cec748ff54a0d3a67c6879b410a115da5f2426d36163e2418c7bc66c71a38e",
@@ -58,6 +58,6 @@
     "environment.yml": "8bdc2cf1c077ba273a81912b92f9e8fc03f53d4d93b2b49896db99521350c7a8"
   },
   "repository": "https://github.com/Jianwei-Zhang/DEGAP",
-  "revision": "8345e72fc7fa39cbb4f46e46baa01be94aecc38f",
+  "revision": "be9e063bfe2559ae9d40772aa5983d41e7d58a7e",
   "schema": "gpm.degap.runtime.v1"
 }
