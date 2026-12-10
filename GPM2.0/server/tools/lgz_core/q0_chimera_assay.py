@@ -2541,6 +2541,25 @@ def _clip_ok(aln: ReadAlignment, max_clip_fraction: float, edge_slack_bp: int) -
     return (lclip + rclip) <= budget
 
 
+def _proximal_control_points(spec: TargetSpec, cfg: AssayConfig) -> tuple[int | None, int | None]:
+    """Compute proximal left/right control positions on ``spec.junc_id``."""
+    anchor = cfg.min_anchor_bp
+    ctrl_l: int | None = None
+    if spec.local_a >= 2 * anchor:
+        ctrl_l = max(
+            anchor,
+            min(spec.local_a - anchor, spec.local_a - min(cfg.control_offset_bp, spec.local_a // 2)),
+        )
+    ctrl_r: int | None = None
+    right_space = spec.junc_len - spec.local_b
+    if right_space >= 2 * anchor:
+        ctrl_r = spec.local_b + max(
+            anchor,
+            min(right_space - anchor, min(cfg.control_offset_bp, right_space // 2)),
+        )
+    return ctrl_l, ctrl_r
+
+
 def _is_locus_relevant_hit(
     aln: ReadAlignment,
     spec: TargetSpec | None,
@@ -2550,7 +2569,7 @@ def _is_locus_relevant_hit(
     cfg: AssayConfig,
     is_ont: bool = False,
 ) -> bool:
-    """Filter out short/low-identity interspersed TE fragments embedded inside off-locus reads."""
+    """Filter out off-locus TE fragments and non-scoring flank hits before saturation capping."""
     if aln.al < min_al or aln.identity < min_identity:
         return False
     if (
@@ -2562,6 +2581,72 @@ def _is_locus_relevant_hit(
     ):
         # Strictly interior repeat-pocket alignment cannot span or control either arm.
         return False
+    if spec is not None:
+        anchor = cfg.min_anchor_bp
+        bracket_bp = spec.local_b - spec.local_a
+        min_capable_len = bracket_bp + 2 * anchor
+        tol = cfg.breakpoint_clip_tol_bp
+        if spec.ctrl_left_id and aln.target_id == spec.ctrl_left_id:
+            if not (
+                aln.qlen >= min_capable_len
+                and aln.ts <= spec.local_ctrl_left - anchor
+                and aln.te >= spec.local_ctrl_left + anchor
+            ):
+                return False
+        elif spec.ctrl_right_id and aln.target_id == spec.ctrl_right_id:
+            if not (
+                aln.qlen >= min_capable_len
+                and aln.ts <= spec.local_ctrl_right - anchor
+                and aln.te >= spec.local_ctrl_right + anchor
+            ):
+                return False
+        elif aln.target_id == spec.junc_id:
+            ctrl_l, ctrl_r = _proximal_control_points(spec, cfg)
+            near_junction = aln.ts <= spec.local_b + tol and aln.te >= spec.local_a - tol
+            on_ctrl_l = (
+                ctrl_l is not None
+                and aln.qlen >= min_capable_len
+                and aln.ts <= ctrl_l - anchor
+                and aln.te >= ctrl_l + anchor
+                and aln.te <= spec.local_b + tol
+            )
+            on_ctrl_r = (
+                ctrl_r is not None
+                and aln.qlen >= min_capable_len
+                and aln.ts <= ctrl_r - anchor
+                and aln.te >= ctrl_r + anchor
+                and aln.ts >= spec.local_a - tol
+            )
+            if not (near_junction or on_ctrl_l or on_ctrl_r):
+                return False
+        elif spec.alt_left_id and aln.target_id == spec.alt_left_id:
+            shift = bracket_bp + 2 * tol
+            alt_prox = shift if aln.qlen >= min_capable_len else min(shift, 10_000)
+            direct_span = (
+                aln.ts <= spec.local_alt_left - anchor
+                and aln.te >= spec.local_alt_left + anchor
+            )
+            shifted_ok = (
+                aln.ts < spec.local_alt_left + alt_prox
+                and aln.te > spec.local_alt_left - alt_prox
+                and (aln.te - aln.ts) >= 2 * anchor
+            )
+            if not (direct_span or shifted_ok):
+                return False
+        elif spec.alt_right_id and aln.target_id == spec.alt_right_id:
+            shift = bracket_bp + 2 * tol
+            alt_prox = shift if aln.qlen >= min_capable_len else min(shift, 10_000)
+            direct_span = (
+                aln.ts <= spec.local_alt_right - anchor
+                and aln.te >= spec.local_alt_right + anchor
+            )
+            shifted_ok = (
+                aln.ts < spec.local_alt_right + alt_prox
+                and aln.te > spec.local_alt_right - alt_prox
+                and (aln.te - aln.ts) >= 2 * anchor
+            )
+            if not (direct_span or shifted_ok):
+                return False
     # Relax synthetic-edge clipping for ONT control targets only. In particular,
     # do not admit new alt competitors that could suppress a credible span.
     slack = cfg.edge_slack_bp
@@ -2695,19 +2780,7 @@ def score_junction_alignments(
     bracket_bp = spec.local_b - spec.local_a
     min_capable_len = bracket_bp + 2 * anchor
 
-    ctrl_L: int | None = None
-    if spec.local_a >= 2 * anchor:
-        ctrl_L = max(
-            anchor,
-            min(spec.local_a - anchor, spec.local_a - min(cfg.control_offset_bp, spec.local_a // 2)),
-        )
-    ctrl_R: int | None = None
-    right_space = spec.junc_len - spec.local_b
-    if right_space >= 2 * anchor:
-        ctrl_R = spec.local_b + max(
-            anchor,
-            min(right_space - anchor, min(cfg.control_offset_bp, right_space // 2)),
-        )
+    ctrl_L, ctrl_R = _proximal_control_points(spec, cfg)
 
     altL_spans = bool(
         spec.alt_left_id
@@ -3018,6 +3091,74 @@ def score_junction_alignments(
         cross_shoulder_overlap=spec.cross_shoulder_overlap,
         total_candidate_hits=total_hits,
         outward_control_rescued=spec.outward_control_rescued,
+    )
+
+
+def _merge_hifi_and_ont_metrics(
+    hifi: AssayMetrics,
+    ont: AssayMetrics,
+    *,
+    bracket_bp: int,
+    cfg: AssayConfig,
+) -> AssayMetrics:
+    """Combine HiFi alternative/span evidence with ONT span/control evidence."""
+    if hifi.repeat_breaker_reason is not None or ont.repeat_breaker_reason is not None:
+        return ont
+    credible_spans = hifi.credible_spans + ont.credible_spans
+    left_controls = max(hifi.left_controls, ont.left_controls)
+    right_controls = max(hifi.right_controls, ont.right_controls)
+    left_alternative = max(hifi.left_alternative, ont.left_alternative)
+    right_alternative = max(hifi.right_alternative, ont.right_alternative)
+    breaker_reason: str | None = None
+    if max(left_controls, right_controls) > cfg.max_control_depth:
+        breaker_reason = "excessive_control_depth"
+    ultra_wide_ont_powered = (
+        bracket_bp > ULTRA_WIDE_BRACKET_BP
+        and credible_spans == 0
+        and min(left_controls, right_controls) >= ULTRA_WIDE_MIN_CONTROLS_EACH
+        and (left_controls + right_controls) >= ULTRA_WIDE_MIN_CONTROLS_TOTAL
+        and min(left_alternative, right_alternative) >= ULTRA_WIDE_MIN_ALT_EACH
+    )
+    powered = (
+        breaker_reason is None
+        and (
+            min(left_controls, right_controls) >= cfg.min_controls_powered
+            or ultra_wide_ont_powered
+        )
+    )
+    merged_libs = tuple(dict.fromkeys((*hifi.libraries, *ont.libraries)))
+    merged_payload = {
+        "schema": "cgat.q0_chimera_assay_merged_hifi_ont.v1",
+        "hifi_evidence_sha256": hifi.evidence_sha256,
+        "ont_evidence_sha256": ont.evidence_sha256,
+        "libraries": list(merged_libs),
+        "repeat_breaker_reason": breaker_reason,
+        "counts": {
+            "credible_spans": credible_spans,
+            "left_controls": left_controls,
+            "right_controls": right_controls,
+            "left_alternative": left_alternative,
+            "right_alternative": right_alternative,
+            "powered": powered,
+        },
+    }
+    return AssayMetrics(
+        libraries=merged_libs,
+        evidence_sha256=sha256_bytes(canonical_json(merged_payload).encode("utf-8")),
+        powered=powered,
+        credible_spans=credible_spans,
+        left_controls=left_controls,
+        right_controls=right_controls,
+        left_alternative=left_alternative,
+        right_alternative=right_alternative,
+        alt_left_source=ont.alt_left_source or hifi.alt_left_source,
+        alt_right_source=ont.alt_right_source or hifi.alt_right_source,
+        repeat_breaker_reason=breaker_reason,
+        left_shoulder_complexity=ont.left_shoulder_complexity,
+        right_shoulder_complexity=ont.right_shoulder_complexity,
+        cross_shoulder_overlap=ont.cross_shoulder_overlap,
+        total_candidate_hits=hifi.total_candidate_hits + ont.total_candidate_hits,
+        outward_control_rescued=ont.outward_control_rescued or hifi.outward_control_rescued,
     )
 
 
@@ -4343,7 +4484,12 @@ def generate_q0_breakpoints_certificate(
         if (selected and ont_reads)
         else set()
     )
-    hifi_indices = [i for i in range(len(selected)) if i not in direct_ont_set]
+    non_direct_hifi = [i for i in range(len(selected)) if i not in direct_ont_set]
+    # When a HiFi pass must already run for non-wide candidates, include
+    # direct_ont_set candidates in the same HiFi pass at negligible cost so
+    # HiFi supplies Q30 altL/altR evidence (and immediate span protection) and
+    # lets the ONT fallback raise its read-length filter to span/control length.
+    hifi_indices = list(range(len(selected))) if (non_direct_hifi and read_libraries) else []
     assays_opt: list[AssayMetrics | None] = [None] * len(selected)
     if hifi_indices:
         hifi_assays = run_local_read_assay(
@@ -4369,10 +4515,21 @@ def generate_q0_breakpoints_certificate(
             i
             for i, assessment in enumerate(selected)
             if (
-                i in direct_ont_set
+                (
+                    i in direct_ont_set
+                    and (
+                        assays_opt[i] is None
+                        or (
+                            not assays_opt[i].powered
+                            and assays_opt[i].credible_spans == 0
+                            and assays_opt[i].repeat_breaker_reason is None
+                        )
+                    )
+                )
                 or (
                     assays_opt[i] is not None
                     and not assays_opt[i].powered
+                    and assays_opt[i].credible_spans == 0
                     and assays_opt[i].repeat_breaker_reason is None
                     and assessment.candidate.is_wide_bracket
                     and (
@@ -4392,11 +4549,27 @@ def generate_q0_breakpoints_certificate(
                 selected[i].candidate.bracket_bp + 2 * span_anchor
                 for i in ont_fallback_indices
             )
-            ont_min_read_len = (
-                min(min_span_capable, acfg.ont_fallback_min_read_len)
-                if acfg.ont_fallback_min_read_len > 0
-                else 0
+            all_have_hifi_alt = all(
+                assays_opt[i] is not None
+                and assays_opt[i].repeat_breaker_reason is None
+                and min(assays_opt[i].left_alternative, assays_opt[i].right_alternative)
+                >= (
+                    ULTRA_WIDE_MIN_ALT_EACH
+                    if selected[i].candidate.bracket_bp > ULTRA_WIDE_BRACKET_BP
+                    else 3
+                )
+                for i in ont_fallback_indices
             )
+            if acfg.ont_fallback_min_read_len > 0:
+                if all_have_hifi_alt:
+                    ont_min_read_len = max(
+                        acfg.ont_fallback_min_read_len,
+                        int(0.85 * min_span_capable),
+                    )
+                else:
+                    ont_min_read_len = min(min_span_capable, acfg.ont_fallback_min_read_len)
+            else:
+                ont_min_read_len = 0
             ont_assays = run_local_read_assay(
                 [selected[i] for i in ont_fallback_indices],
                 ont_reads,
@@ -4414,7 +4587,23 @@ def generate_q0_breakpoints_certificate(
                 min_read_len=ont_min_read_len,
             )
             for orig_idx, ont_metrics in zip(ont_fallback_indices, ont_assays):
-                if assays_opt[orig_idx] is None or ont_metrics.powered:
+                existing = assays_opt[orig_idx]
+                if existing is None:
+                    assays_opt[orig_idx] = ont_metrics
+                elif (
+                    ont_metrics.powered
+                    and existing.credible_spans == 0
+                    and ont_metrics.repeat_breaker_reason is None
+                ):
+                    assays_opt[orig_idx] = ont_metrics
+                elif existing.repeat_breaker_reason is None and ont_metrics.repeat_breaker_reason is None:
+                    assays_opt[orig_idx] = _merge_hifi_and_ont_metrics(
+                        existing,
+                        ont_metrics,
+                        bracket_bp=selected[orig_idx].candidate.bracket_bp,
+                        cfg=acfg,
+                    )
+                elif ont_metrics.powered:
                     assays_opt[orig_idx] = ont_metrics
     assays = [m for m in assays_opt if m is not None]
     cert = build_breakpoint_certificate(

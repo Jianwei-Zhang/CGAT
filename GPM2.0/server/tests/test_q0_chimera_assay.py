@@ -679,6 +679,126 @@ class Stage3ScoringAndRepeatBreakerTests(unittest.TestCase):
             self.assertEqual(counts.get(0, 0), 10)
             self.assertEqual(len(alns), 10)
 
+    def test_non_scoring_flank_ltr_hits_do_not_saturate_wide_bracket_controls(self):
+        from server.tools.lgz_core.q0_chimera_assay import parse_assay_paf
+
+        # 53 kb wide bracket (04_maize_LH244 ptg000019l geometry): min_capable_len = 55_000
+        spec = TargetSpec(
+            candidate_index=0,
+            junc_id="cand0__junc",
+            junc_len=153_000,
+            local_a=50_000,
+            local_b=103_000,
+            alt_left_id="cand0__altL",
+            alt_left_len=100_000,
+            local_alt_left=50_000,
+            alt_left_source="DS3:c1",
+            alt_right_id="cand0__altR",
+            alt_right_len=100_000,
+            local_alt_right=50_000,
+            alt_right_source="DS3:c2",
+            ctrl_left_id="cand0__ctrlL",
+            ctrl_left_len=150_000,
+            local_ctrl_left=75_000,
+            ctrl_right_id="cand0__ctrlR",
+            ctrl_right_len=150_000,
+            local_ctrl_right=75_000,
+        )
+        valid_targets = {
+            spec.junc_id,
+            spec.alt_left_id,
+            spec.alt_right_id,
+            spec.ctrl_left_id,
+            spec.ctrl_right_id,
+        }
+        specs_by_target = {tid: spec for tid in valid_targets}
+        with tempfile.TemporaryDirectory() as tmp:
+            paf = Path(tmp) / "maize_ltr.paf"
+            lines = []
+            # 120 full-length 15 kb maize LTR reads hitting non-scoring flank regions
+            # (far from local_alt, too short for ctrlL/ctrlR, off-junction on junc).
+            for i in range(40):
+                lines.append(f"ltr_altL_{i}\t15000\t0\t15000\t+\tcand0__altL\t100000\t5000\t20000\t14200\t15000\t0")
+                lines.append(f"ltr_ctrlL_{i}\t15000\t0\t15000\t+\tcand0__ctrlL\t150000\t65000\t80000\t14200\t15000\t0")
+                lines.append(f"ltr_junc_{i}\t15000\t0\t15000\t+\tcand0__junc\t153000\t5000\t20000\t14200\t15000\t0")
+            # Genuine >=55 kb ultra-long ONT control reads appearing AFTER all LTR noise
+            for i in range(3):
+                lines.append(f"ul_ctrlL_{i}\t60000\t0\t60000\t+\tcand0__ctrlL\t150000\t45000\t105000\t54000\t60000\t60")
+                lines.append(f"ul_ctrlR_{i}\t60000\t0\t60000\t+\tcand0__ctrlR\t150000\t45000\t105000\t54000\t60000\t60")
+            # Genuine direct altL/altR reads
+            for i in range(4):
+                lines.append(f"altL_{i}\t15000\t0\t15000\t+\tcand0__altL\t100000\t42000\t57000\t14500\t15000\t60")
+                lines.append(f"altR_{i}\t15000\t0\t15000\t+\tcand0__altR\t100000\t42000\t57000\t14500\t15000\t60")
+            paf.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            alns, counts = parse_assay_paf(
+                paf,
+                valid_targets,
+                max_hits_per_candidate=25,
+                specs_by_target=specs_by_target,
+                min_al=1_000,
+                min_identity=0.80,
+                is_ont=True,
+            )
+            self.assertEqual(counts.get(0, 0), 14)
+            self.assertEqual(len(alns), 14)
+            m = score_junction_alignments(
+                spec,
+                alns,
+                library_hashes=["o" * 64],
+                library_presets=["map-ont"],
+                total_hits_override=counts.get(0, 0),
+            )
+            self.assertIsNone(m.repeat_breaker_reason)
+            self.assertEqual((m.left_controls, m.right_controls), (3, 3))
+            self.assertEqual((m.left_alternative, m.right_alternative), (4, 4))
+
+    def test_merge_hifi_and_ont_metrics_combines_alt_controls_and_preserves_spans(self):
+        from server.tools.lgz_core.q0_chimera_assay import AssayMetrics, _merge_hifi_and_ont_metrics
+
+        cfg = AssayConfig()
+        hifi = AssayMetrics(
+            libraries=("h" * 64,),
+            evidence_sha256="1" * 64,
+            powered=False,
+            credible_spans=0,
+            left_controls=0,
+            right_controls=0,
+            left_alternative=35,
+            right_alternative=28,
+        )
+        ont = AssayMetrics(
+            libraries=("o" * 64,),
+            evidence_sha256="2" * 64,
+            powered=False,
+            credible_spans=0,
+            left_controls=3,
+            right_controls=2,
+            left_alternative=1,
+            right_alternative=0,
+        )
+        merged = _merge_hifi_and_ont_metrics(hifi, ont, bracket_bp=53_073, cfg=cfg)
+        self.assertTrue(merged.powered)
+        self.assertEqual((merged.left_controls, merged.right_controls), (3, 2))
+        self.assertEqual((merged.left_alternative, merged.right_alternative), (35, 28))
+        self.assertEqual(merged.credible_spans, 0)
+        self.assertEqual(merged.libraries, ("h" * 64, "o" * 64))
+
+        # Any ONT span read must be preserved and prevent ultra-wide powering
+        ont_span = AssayMetrics(
+            libraries=("o" * 64,),
+            evidence_sha256="3" * 64,
+            powered=False,
+            credible_spans=1,
+            left_controls=3,
+            right_controls=2,
+            left_alternative=0,
+            right_alternative=0,
+        )
+        merged_span = _merge_hifi_and_ont_metrics(hifi, ont_span, bracket_bp=53_073, cfg=cfg)
+        self.assertEqual(merged_span.credible_spans, 1)
+        self.assertFalse(merged_span.powered)
+
 
 class Section5StreamingAndScalingTests(unittest.TestCase):
     def test_bgzf_header_detection_and_memory_aware_k_scaling(self):
