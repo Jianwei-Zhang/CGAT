@@ -32,6 +32,7 @@ from server.tools.lgz_core.q0_breakpoints import (
     MAX_INTERNAL_COLLAPSE_BRACKET_BP,
     SCHEMA,
     SELECTOR,
+    WIDE_TRANSLOCATION_KIND,
     review,
 )
 from server.tools.lgz_core.q0_chimera_assay import (
@@ -50,6 +51,7 @@ from server.tools.lgz_core.q0_chimera_assay import (
     discover_ont_reads,
     generate_q0_breakpoints_certificate,
     parse_dataset_paf,
+    read_evidence_eligible,
 )
 from server.tools.lgz_core.q0_dataset_backbone import (
     GAP_SCALE,
@@ -1640,7 +1642,7 @@ class WideBracketIntraAndOntFallbackTests(unittest.TestCase):
             self.assertTrue(c.is_intra_rearrangement)
             self.assertTrue(c.is_wide_intra)
             self.assertEqual(c.bracket_bp, 38_000)
-            self.assertEqual(c.skipped_ref_interval, (38_770_000, 48_060_000))
+            self.assertEqual(c.skipped_ref_interval, (38_770_000, 59_442_000))
 
             # Validate certificate review admits wide-bracket intra_rearrangement with 2 opposing methods + powered ONT
             h_ref = "0" * 64
@@ -1728,6 +1730,81 @@ class WideBracketIntraAndOntFallbackTests(unittest.TestCase):
         self.assertFalse(_is_locus_relevant_hit(interior_noise, spec, min_al=1_000, min_identity=0.80, cfg=cfg))
         self.assertTrue(_is_locus_relevant_hit(true_span, spec, min_al=1_000, min_identity=0.80, cfg=cfg))
         self.assertTrue(_is_locus_relevant_hit(left_arm, spec, min_al=1_000, min_identity=0.80, cfg=cfg))
+
+    def test_minus_strand_reordering_and_wide_bracket_translocation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paf = root / "ds2.paf"
+            refs = {"CM113954.1": 6_300_000, "chr4": 280_000_000, "chr6": 204_000_000}
+            lengths = {"ptg000019l_05": 2_615_000, "ptg000019l_04": 50_542_000}
+            paf.write_text(
+                # Mirrors 05_Dm_nT2T CM113954.1 ptg000019l: minus-strand same-strand teleport (64.1 kb gap, 2.14 Mb jump)
+                "ptg000019l_05\t2615000\t282832\t912905\t-\tCM113954.1\t6300000\t0\t633362\t629000\t633500\t60\tcg:Z:633500=\n"
+                "ptg000019l_05\t2615000\t976995\t2451558\t-\tCM113954.1\t6300000\t2769937\t4187556\t1460000\t1474700\t60\tcg:Z:1474700=\n"
+                # Mirrors 04_maize_LH244 chr4-chr6 ptg000019l: 16.98 Mb chr4 + 53.1 kb pocket + 32.7 Mb chr6
+                "ptg000019l_04\t50542000\t0\t16980026\t+\tchr4\t280000000\t3434\t16951713\t16900000\t16980000\t60\tcg:Z:16980000=\n"
+                "ptg000019l_04\t50542000\t17033099\t49734612\t-\tchr6\t204000000\t38143471\t70835630\t32680000\t32701900\t60\tcg:Z:32701900=\n",
+                encoding="utf-8",
+            )
+            cands, skipped = discover_chimera_candidates("DS2_hifiasm", paf, refs, lengths)
+            self.assertEqual(skipped, [])
+            by_ctg = {c.contig: c for c in cands}
+            self.assertIn("ptg000019l_05", by_ctg)
+            self.assertIn("ptg000019l_04", by_ctg)
+
+            c05 = by_ctg["ptg000019l_05"]
+            self.assertEqual(c05.kind, INTRA_REARRANGEMENT_KIND)
+            self.assertEqual(c05.bracket_bp, 64_090)
+
+            c04 = by_ctg["ptg000019l_04"]
+            self.assertEqual(c04.kind, WIDE_TRANSLOCATION_KIND)
+            self.assertTrue(c04.is_wide_translocation)
+            self.assertTrue(c04.is_wide_bracket)
+            self.assertFalse(read_evidence_eligible(c04))
+            self.assertEqual(c04.bracket_bp, 53_073)
+
+            h_ref = "0" * 64
+            h_fa = {"DS2_hifiasm": "1" * 64, "DS3_nextdenovo": "2" * 64, "DS4_verkko": "3" * 64}
+            h_paf = {"DS2_hifiasm": "4" * 64}
+            cert = {
+                "schema": SCHEMA,
+                "reference_sha256": h_ref,
+                "junctions": [
+                    {
+                        "dataset": "DS2_hifiasm",
+                        "contig": "ptg000019l_04",
+                        "source_fasta_sha256": h_fa["DS2_hifiasm"],
+                        "paf_sha256": h_paf["DS2_hifiasm"],
+                        "kind": WIDE_TRANSLOCATION_KIND,
+                        "left": {"target": "chr4", "strand": "+", "edge": 16_980_026},
+                        "right": {"target": "chr6", "strand": "-", "edge": 17_033_099},
+                        "shared_junction": False,
+                        "opposing_assemblies": [
+                            {"dataset": "DS3_nextdenovo", "method": "nextdenovo", "fasta_sha256": h_fa["DS3_nextdenovo"], "left_contig": "nd1", "right_contig": "nd2"},
+                            {"dataset": "DS4_verkko", "method": "verkko", "fasta_sha256": h_fa["DS4_verkko"], "left_contig": "vk1", "right_contig": "vk2"},
+                        ],
+                        "assay": {
+                            "libraries": ["a" * 64],
+                            "evidence_sha256": "b" * 64,
+                            "powered": True,
+                            "credible_spans": 0,
+                            "left_controls": 18,
+                            "right_controls": 22,
+                            "left_alternative": 0,
+                            "right_alternative": 14,
+                        },
+                    }
+                ],
+            }
+            all_lens = {
+                ("DS2_hifiasm", "ptg000019l_04"): 50_542_000,
+                ("DS3_nextdenovo", "nd1"): 5_000_000,
+                ("DS3_nextdenovo", "nd2"): 5_000_000,
+                ("DS4_verkko", "vk1"): 5_000_000,
+                ("DS4_verkko", "vk2"): 5_000_000,
+            }
+            cuts, _ = review(cert, h_ref, h_fa, h_paf, all_lens, {"chr4", "chr6"})
+            self.assertEqual(cuts, {("DS2_hifiasm", "ptg000019l_04"): [(16_980_026, 17_033_099)]})
 
 
 if __name__ == "__main__":

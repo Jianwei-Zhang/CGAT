@@ -74,6 +74,7 @@ from .q0_breakpoints import (
     MIN_READ_EVIDENCE_ARM_BP,
     READ_EVIDENCE_ADMISSION,
     SCHEMA,
+    WIDE_TRANSLOCATION_KIND,
     arms,
     is_junction_admitted,
     review,
@@ -230,8 +231,16 @@ class CandidateJunction:
         return self.kind == INTRA_REARRANGEMENT_KIND
 
     @property
+    def is_wide_translocation(self) -> bool:
+        return self.kind == WIDE_TRANSLOCATION_KIND
+
+    @property
     def is_wide_intra(self) -> bool:
         return self.is_internal_collapse or self.is_intra_rearrangement
+
+    @property
+    def is_wide_bracket(self) -> bool:
+        return self.is_wide_intra or self.is_wide_translocation
 
     @property
     def ref_jump_bp(self) -> int | None:
@@ -1436,8 +1445,17 @@ def discover_chimera_candidates(
                     if left_blk.strand == "+"
                     else (left_blk.ref_at_q_end - right_blk.ref_at_q_start)
                 )
-                if ref_gap < cfg.internal_jump_min_ref_gap_bp:
-                    continue
+                if ref_gap >= cfg.internal_jump_min_ref_gap_bp:
+                    jump_kind = INTERNAL_COLLAPSE_KIND
+                else:
+                    left_lo = min(left_blk.ref_at_q_start, left_blk.ref_at_q_end)
+                    left_hi = max(left_blk.ref_at_q_start, left_blk.ref_at_q_end)
+                    right_lo = min(right_blk.ref_at_q_start, right_blk.ref_at_q_end)
+                    right_hi = max(right_blk.ref_at_q_start, right_blk.ref_at_q_end)
+                    inter_gap = max(0, max(left_lo, right_lo) - min(left_hi, right_hi))
+                    if inter_gap < cfg.internal_jump_min_ref_gap_bp:
+                        continue
+                    jump_kind = INTRA_REARRANGEMENT_KIND
                 pair_key = (
                     left_blk.target,
                     left_blk.strand,
@@ -1449,7 +1467,7 @@ def discover_chimera_candidates(
                 prior_idx = existing_pair_idx.get(pair_key)
                 if prior_idx is not None:
                     lt, lcov, lb, rt, rcov, rb, _ = raw_pairs[prior_idx]
-                    raw_pairs[prior_idx] = (lt, lcov, lb, rt, rcov, rb, INTERNAL_COLLAPSE_KIND)
+                    raw_pairs[prior_idx] = (lt, lcov, lb, rt, rcov, rb, jump_kind)
                 else:
                     existing_pair_idx[pair_key] = len(raw_pairs)
                     raw_pairs.append(
@@ -1460,7 +1478,7 @@ def discover_chimera_candidates(
                             right_blk.target,
                             right_blk.q_cov,
                             right_blk,
-                            INTERNAL_COLLAPSE_KIND,
+                            jump_kind,
                         )
                     )
 
@@ -1482,15 +1500,23 @@ def discover_chimera_candidates(
             right_edge = right_blk.q_start
             a, b = sorted((left_edge, right_edge))
             bracket_bp = b - a
-            allow_wide_intra = (
-                kind == INTERNAL_COLLAPSE_KIND
+            if (
+                kind == "translocation"
+                and bracket_bp > cfg.max_bracket_bp
+                and bracket_bp <= cfg.internal_jump_max_q_gap_bp
+                and lcov >= cfg.min_arm_bp
+                and rcov >= cfg.min_arm_bp
+            ):
+                kind = WIDE_TRANSLOCATION_KIND
+            allow_wide = (
+                kind in {INTERNAL_COLLAPSE_KIND, WIDE_TRANSLOCATION_KIND}
                 or (
                     kind == INTRA_REARRANGEMENT_KIND
                     and abs(right_blk.ref_at_q_start - left_blk.ref_at_q_end)
                     >= cfg.internal_jump_min_ref_gap_bp
                 )
             )
-            max_bracket = cfg.internal_jump_max_q_gap_bp if allow_wide_intra else cfg.max_bracket_bp
+            max_bracket = cfg.internal_jump_max_q_gap_bp if allow_wide else cfg.max_bracket_bp
             if not (0 < a <= b < qlen):
                 skipped.append(
                     SkippedCandidate(
@@ -1933,7 +1959,7 @@ def read_evidence_eligible(candidate: CandidateJunction, config: ChimeraConfig |
     max_bracket = min(cfg.max_bracket_bp, MAX_BRACKET_BP)
     return (
         not candidate.is_intra_chromosomal
-        and not candidate.is_internal_collapse
+        and not candidate.is_wide_bracket
         and candidate.left_arm_bp >= arm_floor
         and candidate.right_arm_bp >= arm_floor
         and candidate.left_arm_bp <= candidate.left_edge
@@ -2131,7 +2157,7 @@ def build_local_assay_targets(
             a, b = cand.bracket
             local_flank = (
                 max(flank, cand.bracket_bp + 25_000)
-                if (cand.is_wide_intra and cand.bracket_bp > MAX_BRACKET_BP)
+                if (cand.is_wide_bracket and cand.bracket_bp > MAX_BRACKET_BP)
                 else flank
             )
             j_start = max(0, a - local_flank)
@@ -2161,7 +2187,7 @@ def build_local_assay_targets(
             ctrl_right_seq: str | None = None
 
             if (
-                cand.is_wide_intra
+                cand.is_wide_bracket
                 and x_ovl < cfg.max_cross_shoulder_overlap
                 and (
                     pre_reason == "low_complexity_repeat_flank"
@@ -3506,7 +3532,7 @@ def build_breakpoint_certificate(
                 "strand": cand.right_strand,
                 "edge": int(cand.right_edge),
             },
-            **({"kind": cand.kind} if cand.is_wide_intra else {}),
+            **({"kind": cand.kind} if cand.is_wide_bracket else {}),
             "shared_junction": bool(assessment.shared_junction),
             "opposing_assemblies": [
                 {
@@ -3559,6 +3585,7 @@ def build_breakpoint_certificate(
                 read_evidence=read_evidence,
                 is_internal_collapse=cand.is_internal_collapse,
                 is_intra_rearrangement=cand.is_intra_rearrangement,
+                is_wide_translocation=cand.is_wide_translocation,
                 shared_junction=bool(item["shared_junction"]),
                 opposing_method_count=len(opposing_methods),
                 powered=bool(metrics.powered),
@@ -3858,7 +3885,7 @@ def generate_q0_breakpoints_certificate(
             for i, (assessment, metrics) in enumerate(zip(selected, assays))
             if (
                 not metrics.powered
-                and assessment.candidate.is_wide_intra
+                and assessment.candidate.is_wide_bracket
                 and assessment.candidate.bracket_bp > MAX_BRACKET_BP
                 and not assessment.shared_junction
                 and len(assessment.distinct_opposing_methods) >= 2

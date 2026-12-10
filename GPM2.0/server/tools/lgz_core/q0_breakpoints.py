@@ -13,6 +13,7 @@ MAX_BRACKET_BP = 10_000
 MAX_INTERNAL_COLLAPSE_BRACKET_BP = 75_000
 INTERNAL_COLLAPSE_KIND = "internal_collapse_deletion"
 INTRA_REARRANGEMENT_KIND = "intra_rearrangement"
+WIDE_TRANSLOCATION_KIND = "wide_bracket_translocation"
 
 # Cross-chromosome junctions carrying two large collinear arms are admitted on raw-read
 # evidence alone. Assembly agreement is not independent corroboration, so requiring two
@@ -27,6 +28,7 @@ def is_junction_admitted(
     read_evidence: bool,
     is_internal_collapse: bool,
     is_intra_rearrangement: bool = False,
+    is_wide_translocation: bool = False,
     shared_junction: bool,
     opposing_method_count: int,
     powered: bool,
@@ -38,14 +40,14 @@ def is_junction_admitted(
     bracket_bp: int,
 ) -> bool:
     """Single source of truth for per-junction admission shared by producer and validator."""
-    is_wide_intra = is_internal_collapse or is_intra_rearrangement
-    max_bracket = MAX_INTERNAL_COLLAPSE_BRACKET_BP if is_wide_intra else MAX_BRACKET_BP
+    is_wide_bracket = is_internal_collapse or is_intra_rearrangement or is_wide_translocation
+    max_bracket = MAX_INTERNAL_COLLAPSE_BRACKET_BP if is_wide_bracket else MAX_BRACKET_BP
     if bracket_bp > max_bracket or not powered or min(left_controls, right_controls) < 5:
         return False
     if read_evidence:
         # Agreeing assemblies are not dissent: the read assay alone decides this join.
         return (
-            not is_wide_intra
+            not is_wide_bracket
             and credible_spans == 0
             and min(left_alternative, right_alternative) >= 3
         )
@@ -53,7 +55,7 @@ def is_junction_admitted(
         is_internal_collapse and credible_spans <= 1 and min(left_controls, right_controls) >= 10
     )
     alt_ok = (min(left_alternative, right_alternative) >= 3) or (
-        is_wide_intra and max(left_alternative, right_alternative) >= 6
+        is_wide_bracket and max(left_alternative, right_alternative) >= 6
     )
     return not shared_junction and spans_ok and alt_ok and opposing_method_count >= 2
 
@@ -93,6 +95,7 @@ def review(document, reference_hash, fasta_hashes, paf_hashes, lengths, referenc
         kind = item.get("kind")
         is_internal_collapse = kind == INTERNAL_COLLAPSE_KIND
         is_intra_rearrangement = kind == INTRA_REARRANGEMENT_KIND
+        is_wide_translocation = kind == WIDE_TRANSLOCATION_KIND
         if is_internal_collapse:
             require(
                 same_target and left["strand"] == right["strand"],
@@ -102,6 +105,11 @@ def review(document, reference_hash, fasta_hashes, paf_hashes, lengths, referenc
             require(
                 same_target,
                 "intra rearrangement must stay on same chromosome",
+            )
+        elif is_wide_translocation:
+            require(
+                not same_target,
+                "wide bracket translocation must span distinct chromosomes",
             )
         a, b = sorted((left["edge"], right["edge"]))
         require(0 < a <= b < lengths[key], "boundary outside source")
@@ -113,7 +121,7 @@ def review(document, reference_hash, fasta_hashes, paf_hashes, lengths, referenc
         read_evidence = admission == READ_EVIDENCE_ADMISSION
         if read_evidence:
             require(
-                not same_target and not is_internal_collapse,
+                not same_target and not is_internal_collapse and not is_wide_translocation,
                 "read-evidence admission needs two large cross-chromosome arms",
             )
             arms_bp = item.get("arms_bp")
@@ -193,6 +201,7 @@ def review(document, reference_hash, fasta_hashes, paf_hashes, lengths, referenc
             read_evidence=read_evidence,
             is_internal_collapse=is_internal_collapse,
             is_intra_rearrangement=is_intra_rearrangement,
+            is_wide_translocation=is_wide_translocation,
             shared_junction=item["shared_junction"],
             opposing_method_count=len(methods),
             powered=assay["powered"],
