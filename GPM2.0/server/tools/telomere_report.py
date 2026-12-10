@@ -201,6 +201,7 @@ const bucketMeta={
 };
 const q3Map={
   already_present:['精修前已有端粒','Present Pre-Refine'],
+  recovered:['LGZ Step 3 已补齐','Recovered in LGZ Step 3'],
   extended:['LGZ Step 3 已延伸','Extended in LGZ Step 3'],
   missing:['精修前缺失待补','Missing Pre-Refine'],
   unresolved:['精修前未解决','Unresolved Pre-Refine'],

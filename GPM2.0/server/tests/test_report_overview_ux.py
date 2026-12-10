@@ -512,6 +512,226 @@ class ReportOverviewUXTests(unittest.TestCase):
         self.assertNotIn("q3 → Telomere", ov_html)
         self.assertNotIn("基线 (q3)", ov_html)
 
+    def test_p1_1_lgz_step3_recovered_telomeres_across_overview_and_telomere_reports(self):
+        vm = workspace(self.parent / "p1_1_recovered", "success")
+        _attach_q0_tracks(vm)
+        lgz = vm["lgz_summary"]
+        # Real LGZ Step 3 uses "recovered" (never "extended")
+        from render_overview_summary import _telomere_summary
+        ts_summary = _telomere_summary(
+            {
+                "terminal_scene": [
+                    {"chr": "chr1", "ends": {"5prime": {"state": "recovered"}, "3prime": {"state": "already_present"}}},
+                    {"chr": "chr2", "ends": {"5prime": {"state": "unresolved"}, "3prime": {"state": "already_present"}}},
+                ]
+            },
+            ["chr1", "chr2"],
+        )
+        self.assertEqual((ts_summary["present"], ts_summary["extended"], ts_summary["missing"]), (2, 1, 1))
+        for row in lgz.get("chromosomes") or []:
+            if row.get("chromosome") == "chr1":
+                row["telomeres"] = {"5prime": "recovered", "3prime": "already_present"}
+            elif row.get("chromosome") == "chr2":
+                row["telomeres"] = {"5prime": "unresolved", "3prime": "already_present"}
+
+        batch = "1" * 32
+        comp = _make_tel_comparison(batch, accepted=0)
+        # chr1.L was recovered in LGZ Step 3 -> present before post-LGZ telomere refine, not targeted
+        comp["census"]["before"]["chr1.L"]["present"] = True
+        comp["census"]["before"]["chr1.L"]["matched_rule_ids"] = ["plant"]
+        comp["census"]["q3_status"]["chr1.L"] = "recovered"
+        comp["census"]["targets"] = ["chr2.L"]
+        comp["ends"][0].update({
+            "q3_status": "recovered",
+            "parent_present": True,
+            "target": False,
+            "decision": "not_targeted",
+            "reason": "not_targeted",
+            "final_present": True,
+        })
+        # degap extends chr2.L
+        comp["ends"][2].update({
+            "q3_status": "unresolved",
+            "native_status": "extended",
+            "native_delta_bp": 2800,
+            "accepted_delta_bp": 2800,
+            "decision": "accepted",
+            "reason": "accepted",
+            "support_tier": "multi_molecule",
+            "distinct_molecules": 3,
+            "after_rule_ids": "plant",
+            "final_present": True,
+            "evidence_id": "chr2.L",
+        })
+        comp["tools"]["degap"].update({"status": "published", "new_positive": 1, "final_positive": 4, "accepted_bp": 2800})
+        comp["accepted_by_end"] = {"chr2.L": ["degap"]}
+        comp["server_default_by_end"] = {"chr2.L": "degap"}
+
+        vm["telomere_batch"] = batch
+        vm["telomere_summary"] = comp
+        html = render_overview(vm)
+        self._assert_js_valid(html)
+
+        ov_chunk = html.split('id="assembly-overview"', 1)[1].split("</section>", 1)[0]
+        sdata = _extract_stage_json(html)
+        # LGZ Integration subtitle counts "recovered" (+1 端粒 / +1 tel)
+        self.assertIn("+1 端粒", ov_chunk)
+        self.assertIn("+1 tel", ov_chunk)
+        # Pre- and post-Telomere-Refine rails encode LGZ "recovered" as 2 (never 0 / is-miss)
+        self.assertEqual(sdata["stages"]["q3"]["tel"]["chr1"], [2, 1])
+        self.assertEqual(sdata["stages"]["q3"]["tel"]["chr2"], [0, 1])
+        self.assertEqual(sdata["stages"]["gap_refine"]["tel"]["chr1"], [2, 1])
+        self.assertEqual(sdata["stages"]["gap_refine"]["tel"]["chr2"], [0, 1])
+        self.assertEqual(sdata["stages"]["final"]["tel"]["chr1"], [2, 1])
+        self.assertEqual(sdata["stages"]["final"]["tel"]["chr2"], [2, 1])
+        self.assertEqual(sdata["tel"]["chr1"], [2, 1])
+        self.assertEqual(sdata["tel"]["chr2"], [2, 1])
+        # Initial SSR rail for chr1 has is-ext and no is-miss
+        chr1_row = ov_chunk.split('data-ov-chr="chr1"', 1)[1].split("</details>", 1)[0]
+        self.assertIn("ov-tel is-ext", chr1_row)
+        self.assertNotIn("ov-tel is-miss", chr1_row)
+        # Donut 2 reflects all 4/4 ends (2 already_present + 1 recovered + 1 extended)
+        donut_svg = ov_chunk.split('aria-label="Completeness gauges"', 1)[1].split("</svg>", 1)[0]
+        self.assertIn(">4/4<", donut_svg)
+        self.assertIn(">100%<", donut_svg)
+        self.assertIn("补齐 +2 · 双端 2/2", donut_svg)
+        self.assertIn("+2 ext · 2/2 both", donut_svg)
+
+        # Telomere standalone reports and overview overlay map q3_status == "recovered"
+        tool_html = render_tool_telomere_report(
+            "degap", comp["parent"], comp["census"], comp["tools"]["degap"], comp["ends"],
+            batch=batch, sibling_tools=["degap"],
+        )
+        cmp_html = render_telomere_comparison_report(comp)
+        self._assert_js_valid(tool_html)
+        self._assert_js_valid(cmp_html)
+        for rep in (tool_html, cmp_html, html):
+            self.assertIn("LGZ Step 3 已补齐", rep)
+            self.assertIn("Recovered in LGZ Step 3", rep)
+
+    def test_p1_2_skipped_telomere_batch_on_lgz_only_uses_non_refined_title(self):
+        for case_name, skip_val, tool_status in (
+            ("skip_canonical", "skipped_no_canonical_hits", "skipped_no_canonical_hits"),
+            ("skip_tool_prefix_only", None, "skipped_no_unresolved_ends"),
+            ("skip_all_positive", "all_ends_already_positive", "all_ends_already_positive"),
+        ):
+            vm = workspace(self.parent / f"p1_2_{case_name}", "lgz_only")
+            _attach_q0_tracks(vm)
+            ws_name = vm["meta"]["workspace_name"]
+            batch = "2" * 32
+            comp = _make_tel_comparison(batch, accepted=0, skip=skip_val)
+            comp["tools"]["degap"]["status"] = tool_status
+            comp["tools"]["degap"]["new_positive"] = 0
+            comp["accepted_by_end"] = {}
+            comp["server_default_by_end"] = {}
+            vm["telomere_batch"] = batch
+            vm["telomere_summary"] = comp
+
+            html = render_overview(vm)
+            self._assert_js_valid(html)
+            self.assertIn(f"CGAT 自动化基因组组装报告：{ws_name}", html, msg=case_name)
+            self.assertIn("CGAT Automated Genome Assembly Report: ", html, msg=case_name)
+            self.assertNotIn("CGAT 自动化基因组组装与精修报告", html, msg=case_name)
+            self.assertNotIn("Refinement Report", html, msg=case_name)
+            ov_chunk = html.split('id="assembly-overview"', 1)[1].split("</section>", 1)[0]
+            self.assertIn("LGZ-only", ov_chunk, msg=case_name)
+            self.assertEqual(_extract_stepper_keys(html), ["q0", "q3"], msg=case_name)
+
+    def test_p1_3_mode_c_gap_refine_no_telomere_leak_and_donut2_reflects_telomere_refine(self):
+        batch = "3" * 32
+        # Mode C: LGZ skipped -> terminal_scene=None & chromosomes[*].telomeres={}
+        vm_c = workspace(self.parent / "p1_3_mode_c", "success")
+        _attach_q0_tracks(vm_c)
+        vm_c.pop("entry_overview", None)
+        vm_c["backbone_entry"] = {
+            "schema": "cgat.backbone-entry.v1",
+            "backbone_mode": "user_supplied",
+            "entry_mode": "C",
+            "reference_mode": "self_backbone",
+            "target_order": ["chr1", "chr2"],
+            "donor_datasets": [],
+            "records": [{"id": "chr1", "length": 50_000}, {"id": "chr2", "length": 40_000}],
+        }
+        vm_c["lgz_summary"]["terminal_scene"] = None
+        for row in vm_c["lgz_summary"].get("chromosomes") or []:
+            row["telomeres"] = {}
+        vm_c["telomere_batch"] = batch
+        vm_c["telomere_summary"] = _make_tel_comparison(batch, accepted=1)
+
+        html_c = render_overview(vm_c)
+        self._assert_js_valid(html_c)
+        sdata_c = _extract_stage_json(html_c)
+        self.assertEqual(sdata_c["order"], ["q0", "gap_refine", "final"])
+        # gap_refine carries explicit pre-telomere-refine [0, 1] markers (zero leak of green 2!)
+        self.assertEqual(sdata_c["stages"]["gap_refine"]["tel"], {"chr1": [0, 1], "chr2": [0, 1]})
+        self.assertEqual(sdata_c["stages"]["final"]["tel"], {"chr1": [2, 1], "chr2": [0, 1]})
+        self.assertEqual(sdata_c["tel"], {"chr1": [2, 1], "chr2": [0, 1]})
+        # Donut 2 reflects post-Telomere-Refine 3/4 (75%), NOT "未扫描 / Not scanned"
+        ov_c = html_c.split('id="assembly-overview"', 1)[1].split("</section>", 1)[0]
+        donut_c = ov_c.split('aria-label="Completeness gauges"', 1)[1].split("</svg>", 1)[0]
+        self.assertNotIn("未扫描", donut_c)
+        self.assertNotIn("Not scanned", donut_c)
+        self.assertIn(">3/4<", donut_c)
+        self.assertIn(">75%<", donut_c)
+        self.assertIn("补齐 +1 · 双端 1/2", donut_c)
+        self.assertIn("+1 ext · 1/2 both", donut_c)
+
+        # Mode A & Mode B: Donut 2 updates from pre-refine 2/4 (50%) to post-Telomere-Refine 4/4 (100%)
+        for mode_code in ("A", "B"):
+            vm_ab = workspace(self.parent / f"p1_3_mode_{mode_code}", "success")
+            _attach_q0_tracks(vm_ab)
+            for row in vm_ab["lgz_summary"].get("chromosomes") or []:
+                row["telomeres"] = {"5prime": "missing", "3prime": "already_present"}
+            if mode_code == "B":
+                vm_ab.pop("entry_overview", None)
+                vm_ab["backbone_entry"] = {
+                    "schema": "cgat.backbone-entry.v1",
+                    "backbone_mode": "user_supplied",
+                    "entry_mode": "B",
+                    "reference_mode": "self_backbone",
+                    "target_order": ["chr1", "chr2"],
+                    "donor_datasets": ["hifiasm"],
+                    "records": [{"id": "chr1", "length": 50_000}, {"id": "chr2", "length": 40_000}],
+                }
+            vm_ab["telomere_batch"] = batch
+            vm_ab["telomere_summary"] = _make_tel_comparison(batch, accepted=2)
+            html_ab = render_overview(vm_ab)
+            self._assert_js_valid(html_ab)
+            ov_ab = html_ab.split('id="assembly-overview"', 1)[1].split("</section>", 1)[0]
+            donut_ab = ov_ab.split('aria-label="Completeness gauges"', 1)[1].split("</svg>", 1)[0]
+            self.assertIn(">4/4<", donut_ab, msg=f"Mode {mode_code}")
+            self.assertIn(">100%<", donut_ab, msg=f"Mode {mode_code}")
+            self.assertIn("补齐 +2 · 双端 2/2", donut_ab, msg=f"Mode {mode_code}")
+            self.assertIn("+2 ext · 2/2 both", donut_ab, msg=f"Mode {mode_code}")
+
+    def test_p2_1_zero_gap_baseline_does_not_plot_lgz_branch_in_gap_combo(self):
+        vm = workspace(self.parent / "p2_1_zero_gap", "success")
+        _attach_q0_tracks(vm)
+        # Simulate 0-gap baseline where gap refinement short-circuits with status == "no_remaining_gaps"
+        vm["lgz_summary"]["sequence_versions"]["q3"]["gap_count"] = 0
+        vm["lgz_summary"]["sequence_versions"]["q3"]["gap_bp"] = 0
+        vm["lgz_summary"]["sequence_versions"]["q3"]["n_bp"] = 0
+        for t in vm["refinement_summary"]["tools"]:
+            t["gap_decisions"] = {}
+            t["counts"] = {"closed": 0, "partial": 0, "rejected": 0, "unfilled": 0}
+        base_fv = deepcopy(vm["final_versions"][0])
+        base_fv["tool"] = "lgz"
+        base_fv["edits"] = None
+        for tr in (base_fv.get("tracks") or {}).values():
+            if isinstance(tr, dict):
+                tr["gap_count"] = 0
+                tr["segments"] = [s for s in (tr.get("segments") or []) if s.get("kind") != "gap"]
+        vm["final_versions"] = [base_fv]
+        self.assertEqual([v["tool"] for v in vm["final_versions"]], ["lgz"])
+
+        html = render_overview(vm)
+        self._assert_js_valid(html)
+        ov_chunk = html.split('id="assembly-overview"', 1)[1].split("</section>", 1)[0]
+        gap_svg = ov_chunk.split('aria-label="Gap trajectory"', 1)[1].split("</svg>", 1)[0]
+        self.assertNotIn("★ lgz", gap_svg)
+        self.assertNotIn(">lgz ", gap_svg)
+        self.assertIn("DEGAP", gap_svg)
+
 
 if __name__ == "__main__":
     unittest.main()

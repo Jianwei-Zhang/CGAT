@@ -156,6 +156,42 @@ def _final_track_stats(v, tool_rec):
     }
 
 
+_TEL_EXTENDED_STATES = ("extended", "accepted", "added", "recovered")
+_TEL_PRESENT_STATES = ("already_present",) + _TEL_EXTENDED_STATES
+
+
+def _summarize_tel_per_chr(per_chr, chr_order):
+    if not per_chr:
+        return {"available": False, "present": 0, "extended": 0, "missing": 0, "total": 0, "both": 0, "chr_total": 0, "per_chr": {}}
+    names = [c for c in chr_order if c in per_chr] or list(per_chr.keys())
+    present = extended = missing = both = 0
+    for cname in names:
+        s5, s3 = per_chr.get(cname, (None, None))
+        ok = 0
+        for st in (s5, s3):
+            if st == "already_present":
+                present += 1
+                ok += 1
+            elif st in _TEL_EXTENDED_STATES:
+                extended += 1
+                ok += 1
+            else:
+                missing += 1
+        if ok == 2:
+            both += 1
+    total = present + extended + missing
+    return {
+        "available": total > 0,
+        "present": present,
+        "extended": extended,
+        "missing": missing,
+        "total": total,
+        "both": both,
+        "chr_total": len(names),
+        "per_chr": per_chr,
+    }
+
+
 def _telomere_summary(lgz, chr_order):
     tscene = lgz.get("terminal_scene")
     chrs = lgz.get("chromosomes") or []
@@ -174,35 +210,7 @@ def _telomere_summary(lgz, chr_order):
             tels = row.get("telomeres") or {}
             if cname and tels:
                 per_chr[cname] = (tels.get("5prime"), tels.get("3prime"))
-    if not per_chr:
-        return {"available": False, "present": 0, "extended": 0, "missing": 0, "total": 0, "both": 0, "chr_total": 0, "per_chr": {}}
-    names = [c for c in chr_order if c in per_chr] or list(per_chr.keys())
-    present = extended = missing = both = 0
-    for cname in names:
-        s5, s3 = per_chr.get(cname, (None, None))
-        ok = 0
-        for st in (s5, s3):
-            if st == "already_present":
-                present += 1
-                ok += 1
-            elif st in ("extended", "accepted", "added"):
-                extended += 1
-                ok += 1
-            else:
-                missing += 1
-        if ok == 2:
-            both += 1
-    total = present + extended + missing
-    return {
-        "available": total > 0,
-        "present": present,
-        "extended": extended,
-        "missing": missing,
-        "total": total,
-        "both": both,
-        "chr_total": len(names),
-        "per_chr": per_chr,
-    }
+    return _summarize_tel_per_chr(per_chr, chr_order)
 
 
 def _centromere_map(lgz):
@@ -251,13 +259,15 @@ def _telomere_refinement_info(vm, tel_info, chr_order):
 
     if tel_summary is None:
         if tel_batch:
+            base_per_chr = dict((tel_info or {}).get("per_chr") or {})
             return {
                 "ran": True,
                 "skipped": False,
                 "winning_tool": None,
                 "winning_tool_name": None,
                 "new_positive": 0,
-                "per_chr": dict((tel_info or {}).get("per_chr") or {}),
+                "before_per_chr": base_per_chr,
+                "per_chr": dict(base_per_chr),
                 "has_batch": True,
             }
         return {
@@ -266,6 +276,7 @@ def _telomere_refinement_info(vm, tel_info, chr_order):
             "winning_tool": None,
             "winning_tool_name": None,
             "new_positive": 0,
+            "before_per_chr": {},
             "per_chr": {},
             "has_batch": False,
         }
@@ -274,18 +285,25 @@ def _telomere_refinement_info(vm, tel_info, chr_order):
     skip_reason = census.get("skip")
     tools_map = tel_summary.get("tools") if isinstance(tel_summary.get("tools"), dict) else {}
     skip_statuses = {"skipped", "not_requested", "all_ends_already_positive", "no_consensus_motif"}
-    all_skipped = bool(tools_map) and all(
-        str((rec or {}).get("status") or "").strip().lower() in skip_statuses
+    top_status = str(tel_summary.get("status") or "").strip().lower()
+    top_skipped = bool(top_status) and (top_status in skip_statuses or top_status.startswith("skipped"))
+    tool_statuses = [
+        str((rec or {}).get("status") or "").strip().lower()
         for rec in tools_map.values()
         if isinstance(rec, dict)
+    ]
+    all_skipped = bool(tool_statuses) and all(
+        (st in skip_statuses or st.startswith("skipped"))
+        for st in tool_statuses
     )
-    if skip_reason or all_skipped:
+    if skip_reason or top_skipped or all_skipped:
         return {
             "ran": False,
             "skipped": True,
             "winning_tool": None,
             "winning_tool_name": None,
             "new_positive": 0,
+            "before_per_chr": {},
             "per_chr": {},
             "has_batch": bool(tel_batch),
         }
@@ -299,6 +317,7 @@ def _telomere_refinement_info(vm, tel_info, chr_order):
             "winning_tool": None,
             "winning_tool_name": None,
             "new_positive": 0,
+            "before_per_chr": {},
             "per_chr": {},
             "has_batch": False,
         }
@@ -355,17 +374,30 @@ def _telomere_refinement_info(vm, tel_info, chr_order):
             winning_tool = min(acc_by_tool.keys(), key=lambda k: (-len(acc_by_tool[k]), _t_rank(k), k))
             new_positive = len(acc_by_tool[winning_tool])
 
-    # Build post-telomere-refinement per-chromosome telomere state map
-    per_chr = {c: list(pair) for c, pair in ((tel_info or {}).get("per_chr") or {}).items()}
+    # Build pre-telomere-refinement baseline map (LGZ Step 3 merged with census["before"])
+    before_per_chr = {c: list(pair) for c, pair in ((tel_info or {}).get("per_chr") or {}).items()}
     before_map = census.get("before") if isinstance(census.get("before"), dict) else {}
     for ek, b_rec in before_map.items():
         if "." not in ek or not isinstance(b_rec, dict):
             continue
         cname, side = ek.rsplit(".", 1)
-        pair = per_chr.setdefault(cname, [None, None])
+        pair = before_per_chr.setdefault(cname, [None, None])
         idx = 0 if side == "L" else (1 if side == "R" else None)
-        if idx is not None and pair[idx] is None:
+        if idx is None:
+            continue
+        cur = pair[idx]
+        if cur is None:
             pair[idx] = "already_present" if b_rec.get("present") else "missing"
+        elif b_rec.get("present") and cur not in _TEL_PRESENT_STATES:
+            pair[idx] = "already_present"
+    for r in ends_rows:
+        if not isinstance(r, dict) or not r.get("chrom") or not r.get("side"):
+            continue
+        cname, side = r["chrom"], r["side"]
+        pair = before_per_chr.setdefault(cname, [None, None])
+        idx = 0 if side == "L" else (1 if side == "R" else None)
+        if idx is not None and pair[idx] is None and r.get("parent_present") is not None:
+            pair[idx] = "already_present" if r.get("parent_present") else "missing"
 
     extended_ends = set()
     for ek, tk in server_default.items():
@@ -384,6 +416,16 @@ def _telomere_refinement_info(vm, tel_info, chr_order):
         if "." not in ek:
             continue
         cname, side = ek.rsplit(".", 1)
+        bpair = before_per_chr.setdefault(cname, [None, None])
+        idx = 0 if side == "L" else (1 if side == "R" else None)
+        if idx is not None and bpair[idx] is None:
+            bpair[idx] = "missing"
+
+    per_chr = {c: list(pair) for c, pair in before_per_chr.items()}
+    for ek in extended_ends:
+        if "." not in ek:
+            continue
+        cname, side = ek.rsplit(".", 1)
         pair = per_chr.setdefault(cname, [None, None])
         idx = 0 if side == "L" else (1 if side == "R" else None)
         if idx is not None:
@@ -395,9 +437,15 @@ def _telomere_refinement_info(vm, tel_info, chr_order):
         "winning_tool": winning_tool,
         "winning_tool_name": _TEL_DISPLAY.get(winning_tool, winning_tool) if winning_tool else None,
         "new_positive": new_positive,
+        "before_per_chr": {c: (p[0], p[1]) for c, p in before_per_chr.items()},
         "per_chr": {c: (p[0], p[1]) for c, p in per_chr.items()},
         "has_batch": bool(tel_batch),
     }
+
+
+def telomere_refinement_ran(vm):
+    """Return True iff post-LGZ / post-gap telomere refinement actually ran (not skipped)."""
+    return bool(_telomere_refinement_info(vm or {}, None, []).get("ran"))
 
 
 def _entry_topology_banner(vm, eo, auto, tel_ref=None):
@@ -978,8 +1026,8 @@ def _render_rail_html(segs, domain, tel_pair=None, show_tel=False, cen_marks=Non
         s5, s3 = tel_pair
         end_pct = 100.0 * (segs[-1][1] if segs else 0) / domain
         for side, st, pos in (("5′", s5, 0.0), ("3′", s3, end_pct)):
-            ok = st in ("already_present", "extended", "accepted", "added")
-            cls = "ov-tel is-ext" if st in ("extended", "accepted", "added") else ("ov-tel is-ok" if ok else "ov-tel is-miss")
+            ok = st in _TEL_PRESENT_STATES
+            cls = "ov-tel is-ext" if st in _TEL_EXTENDED_STATES else ("ov-tel is-ok" if ok else "ov-tel is-miss")
             tip = f"{side} telomere: {st or 'missing'}"
             parts.append(f'<span class="{cls}" style="left:{pos:.6g}%" title="{esc(tip)}"></span>')
     return "".join(parts)
@@ -1012,7 +1060,12 @@ def _svg_gap_combo(vm, sv, versions, tools, winning_v, fstats, auto, eo=None):
     tool_branches = []
     if auto and (versions or tools):
         win_tool = winning_v["tool"] if winning_v else None
-        iter_items = versions if versions else [{"tool": t["tool"], "tracks": None, "edits": None} for t in tools]
+        non_lgz_versions = [v for v in (versions or []) if v.get("tool") != "lgz"]
+        iter_items = (
+            non_lgz_versions
+            if non_lgz_versions
+            else [{"tool": t["tool"], "tracks": None, "edits": None} for t in tools if t.get("tool") != "lgz"]
+        )
         for v in iter_items:
             t = v["tool"]
             trec = by_tool.get(t)
@@ -4272,14 +4325,15 @@ def overview_summary_card(vm):
     def _encode_tel_map(tmap):
         return {
             cname: [
-                2 if s5 in ("extended", "accepted", "added") else (1 if s5 == "already_present" else 0),
-                2 if s3 in ("extended", "accepted", "added") else (1 if s3 == "already_present" else 0),
+                2 if s5 in _TEL_EXTENDED_STATES else (1 if s5 == "already_present" else 0),
+                2 if s3 in _TEL_EXTENDED_STATES else (1 if s3 == "already_present" else 0),
             ]
             for cname, (s5, s3) in (tmap or {}).items()
         }
 
     final_tel_map = (tel_ref.get("per_chr") if tel_ran and tel_ref.get("per_chr") else tel_info["per_chr"]) if tel_available_any else {}
-    lgz_tel_encoded = _encode_tel_map(tel_info["per_chr"]) if tel_info["available"] else {}
+    pre_tel_map = (tel_ref.get("before_per_chr") if tel_ran and tel_ref.get("before_per_chr") else tel_info["per_chr"]) if tel_available_any else {}
+    pre_tel_encoded = _encode_tel_map(pre_tel_map) if pre_tel_map else {}
 
     stage_payload = {
         "domain": domain,
@@ -4301,7 +4355,7 @@ def overview_summary_card(vm):
                 **(
                     {"tel": _encode_tel_map(st["tel_per_chr"])}
                     if st.get("tel_per_chr")
-                    else ({"tel": lgz_tel_encoded} if (tel_ran and st["show_tel"] and lgz_tel_encoded) else {})
+                    else ({"tel": pre_tel_encoded} if (tel_ran and st["show_tel"] and pre_tel_encoded) else {})
                 ),
                 "rows": {
                     cname: {"l": fmt_bp_short(r["len"]), "bp": int(r["len"]), "g": r["gaps"], "s": r["segs"]}
@@ -4318,7 +4372,12 @@ def overview_summary_card(vm):
     # P2: 2x2 Key Metrics grid (Gap Count & Length, Contig Continuity, Structural Completeness, Runtime & Resources)
     c1_svg, c1_meta = _svg_gap_combo(vm, sv, versions, tools, winning_v, fstats, auto, eo)
     c2_svg, c2_meta = _svg_contig_continuity(stages, sv, fstats, auto, eo, tel_ref=tel_ref)
-    c3_svg, c3_meta = _svg_donuts(sv, fstats, tel_info, lgz, colors, auto, eo, chr_order=chr_order)
+    final_tel_info = (
+        _summarize_tel_per_chr(tel_ref.get("per_chr"), chr_order)
+        if (tel_ran and tel_ref.get("per_chr"))
+        else tel_info
+    )
+    c3_svg, c3_meta = _svg_donuts(sv, fstats, final_tel_info, lgz, colors, auto, eo, chr_order=chr_order)
     rt_card = _runtime_card_html(vm)
 
     p2_html = (

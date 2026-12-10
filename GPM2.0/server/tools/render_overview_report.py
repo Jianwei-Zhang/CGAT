@@ -7,7 +7,7 @@ import re
 try:
     from render_final_story import final_card
     from render_gap_story import gap_card
-    from render_overview_summary import entry_mode_badge_html, overview_summary_card
+    from render_overview_summary import entry_mode_badge_html, overview_summary_card, telomere_refinement_ran
     from render_terminal_story import terminal_card
     from render_repair_story import repair_card, DIALOG
     from render_path_story import (
@@ -30,7 +30,7 @@ try:
 except ModuleNotFoundError:
     from .render_final_story import final_card
     from .render_gap_story import gap_card
-    from .render_overview_summary import entry_mode_badge_html, overview_summary_card
+    from .render_overview_summary import entry_mode_badge_html, overview_summary_card, telomere_refinement_ran
     from .render_terminal_story import terminal_card
     from .render_repair_story import repair_card, DIALOG
     from .render_path_story import (
@@ -566,8 +566,7 @@ def render_overview(vm):
     )
     has_refinement = bool(
         (vm.get("refinement_summary") or {}).get("tools")
-        or vm.get("telomere_batch")
-        or vm.get("telomere_summary")
+        or telomere_refinement_ran(vm)
         or (vm.get("manual_summary") or {}).get("batches")
     )
     if has_refinement:
