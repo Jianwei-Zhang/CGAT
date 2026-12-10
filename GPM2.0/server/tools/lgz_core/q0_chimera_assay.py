@@ -73,6 +73,7 @@ from .q0_breakpoints import (
     MIN_INTRA_WITNESS_SEPARATION_BP,
     MIN_READ_EVIDENCE_ARM_BP,
     READ_EVIDENCE_ADMISSION,
+    READ_FIRST_ADMISSION,
     SCHEMA,
     ULTRA_WIDE_BRACKET_BP,
     ULTRA_WIDE_MIN_ALT_EACH,
@@ -1982,21 +1983,19 @@ def read_evidence_eligible(candidate: CandidateJunction, config: ChimeraConfig |
 def select_proposed_parent_assessments(
     assessments: Sequence[OpposingAssessment],
     config: ChimeraConfig | None = None,
+    *,
+    read_first: bool = False,
 ) -> list[OpposingAssessment]:
     """Select candidate switches requiring Stage 3 read assay.
 
-    Returns ``[]`` when zero candidates pass Stage 1+2 opposing consensus or qualify
-    for large-arm cross-chromosome read-evidence admission, enabling a zero-overhead
-    short-circuit before touching any raw HiFi read files.
-    When a parent contig has any proposed cross-chromosome switch, ALL cross-chromosome
-    switches on that parent are kept so ``q0_breakpoints.review()`` preserves strict
-    cross-chromosome parent-atomicity. Intra-chromosomal switches are selected when
-    they individually achieve opposing consensus so shared biological inversions do
-    not trigger unnecessary read assay or veto unrelated cross-chromosome cuts.
-    Cross-chromosome switches with both collinear arms ``>= max(min_arm_bp, 1 Mb)`` are
-    always selected: assembly agreement is not independent evidence, so those joins are
-    decided by raw-read support alone.
+    When ``read_first=True`` (raw HiFi/ONT reads were supplied), every Stage 1
+    candidate proceeds to Stage 3 raw-read verification so reads—not shared-assembly
+    heuristics—adjudicate the junction. When ``read_first=False`` (no raw reads or
+    DS-only selection), Stage 2 opposing consensus and large-arm cross-chromosome
+    eligibility gate selection.
     """
+    if read_first:
+        return list(assessments)
     proposed_cross_parents = {
         (a.candidate.dataset, a.candidate.contig)
         for a in assessments
@@ -4117,6 +4116,7 @@ def build_breakpoint_certificate(
     paf_hashes: Mapping[str, str],
     only_admitted: bool = False,
     config: ChimeraConfig | None = None,
+    read_first: bool = False,
 ) -> dict[str, object]:
     """Emit a deterministic, hash-bound ``lgz_q0_reviewed_breakpoints_v1`` certificate."""
     if len(assessments) != len(assays):
@@ -4127,6 +4127,9 @@ def build_breakpoint_certificate(
     for assessment, metrics in zip(assessments, assays):
         cand = assessment.candidate
         read_evidence = read_evidence_eligible(cand, cfg)
+        read_first_admission = bool(
+            read_first and not read_evidence and not assessment.has_opposing_consensus
+        )
         item = {
             "dataset": cand.dataset,
             "contig": cand.contig,
@@ -4164,6 +4167,8 @@ def build_breakpoint_certificate(
         if read_evidence:
             item["admission"] = READ_EVIDENCE_ADMISSION
             item["arms_bp"] = {"left": int(cand.left_arm_bp), "right": int(cand.right_arm_bp)}
+        elif read_first_admission:
+            item["admission"] = READ_FIRST_ADMISSION
 
         admit = True
         if only_admitted:
@@ -4193,6 +4198,7 @@ def build_breakpoint_certificate(
                     seen_digests.add(digest)
             admit = is_junction_admitted(
                 read_evidence=read_evidence,
+                read_first_admission=read_first_admission,
                 is_internal_collapse=cand.is_internal_collapse,
                 is_intra_rearrangement=cand.is_intra_rearrangement,
                 is_wide_translocation=cand.is_wide_translocation,
@@ -4431,9 +4437,10 @@ def generate_q0_breakpoints_certificate(
         flank_cap=acfg.flank_bp,
         keep_cigar=True,
     )
+    has_reads = bool(read_libraries or ont_reads)
     all_assessments: list[OpposingAssessment] = stage12["assessments"]
     selected = (
-        select_proposed_parent_assessments(all_assessments, chimera_config)
+        select_proposed_parent_assessments(all_assessments, chimera_config, read_first=has_reads)
         if short_circuit_no_opposing
         else all_assessments
     )
@@ -4477,8 +4484,7 @@ def generate_q0_breakpoints_certificate(
             if (
                 assessment.candidate.is_wide_bracket
                 and assessment.candidate.bracket_bp > acfg.ont_direct_min_bracket_bp
-                and not assessment.shared_junction
-                and len(assessment.distinct_opposing_methods) >= 2
+                and (has_reads or (not assessment.shared_junction and len(assessment.distinct_opposing_methods) >= 2))
             )
         }
         if (selected and ont_reads)
@@ -4537,8 +4543,7 @@ def generate_q0_breakpoints_certificate(
                         or assays_opt[i].outward_control_rescued
                         or assessment.candidate.bracket_bp >= 5_000
                     )
-                    and not assessment.shared_junction
-                    and len(assessment.distinct_opposing_methods) >= 2
+                    and (has_reads or (not assessment.shared_junction and len(assessment.distinct_opposing_methods) >= 2))
                 )
             )
         ]
@@ -4614,6 +4619,7 @@ def generate_q0_breakpoints_certificate(
         paf_hashes=p_hashes,
         only_admitted=only_admitted,
         config=chimera_config,
+        read_first=has_reads,
     )
 
     flat_lengths = {(ds, ctg): length for ds, ctg_map in ds_lens.items() for ctg, length in ctg_map.items()}

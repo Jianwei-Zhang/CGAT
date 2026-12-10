@@ -24,12 +24,14 @@ ULTRA_WIDE_MIN_ALT_EACH = 10
 # opposing assembler methods would let a shared or single-source misjoin stand; instead the
 # Stage 3 read assay must find zero spanning reads with powered controls and alternatives.
 READ_EVIDENCE_ADMISSION = "cross_chromosome_large_arm_read_evidence_v1"
+READ_FIRST_ADMISSION = "raw_read_first_evidence_v1"
 MIN_READ_EVIDENCE_ARM_BP = 1_000_000
 
 
 def is_junction_admitted(
     *,
     read_evidence: bool,
+    read_first_admission: bool = False,
     is_internal_collapse: bool,
     is_intra_rearrangement: bool = False,
     is_wide_translocation: bool = False,
@@ -46,6 +48,17 @@ def is_junction_admitted(
     """Single source of truth for per-junction admission shared by producer and validator."""
     is_wide_bracket = is_internal_collapse or is_intra_rearrangement or is_wide_translocation
     max_bracket = MAX_INTERNAL_COLLAPSE_BRACKET_BP if is_wide_bracket else MAX_BRACKET_BP
+    if read_first_admission:
+        # Raw reads were supplied: adjudicate strictly by powered raw-read evidence
+        # without letting shared_junction or low opposing-assembly count veto, and
+        # without relaxing the >=5/5 control floor.
+        return (
+            bracket_bp <= max_bracket
+            and powered
+            and min(left_controls, right_controls) >= 5
+            and credible_spans == 0
+            and min(left_alternative, right_alternative) >= 3
+        )
     ultra_wide_controls_ok = (
         is_wide_bracket
         and not read_evidence
@@ -129,10 +142,12 @@ def review(document, reference_hash, fasta_hashes, paf_hashes, lengths, referenc
         require(0 < a <= b < lengths[key], "boundary outside source")
         admission = item.get("admission")
         require(
-            admission is None or (type(admission) is str and admission == READ_EVIDENCE_ADMISSION),
+            admission is None
+            or (type(admission) is str and admission in {READ_EVIDENCE_ADMISSION, READ_FIRST_ADMISSION}),
             "unknown admission mode",
         )
         read_evidence = admission == READ_EVIDENCE_ADMISSION
+        read_first_admission = admission == READ_FIRST_ADMISSION
         if read_evidence:
             require(
                 not same_target and not is_internal_collapse and not is_wide_translocation,
@@ -213,6 +228,7 @@ def review(document, reference_hash, fasta_hashes, paf_hashes, lengths, referenc
         spans, lc, rc, la, ra = counts
         admit = is_junction_admitted(
             read_evidence=read_evidence,
+            read_first_admission=read_first_admission,
             is_internal_collapse=is_internal_collapse,
             is_intra_rearrangement=is_intra_rearrangement,
             is_wide_translocation=is_wide_translocation,

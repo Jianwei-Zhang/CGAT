@@ -628,6 +628,83 @@ class ReadEvidenceCertificateTests(unittest.TestCase):
                 with self.assertRaises(Q0EvidenceError):
                     self._review(cert)
 
+    def test_read_first_admission_adjudicates_shared_and_low_opposing_strictly_by_reads(self):
+        from server.tools.lgz_core.q0_breakpoints import (
+            INTRA_REARRANGEMENT_KIND,
+            READ_FIRST_ADMISSION,
+            WIDE_TRANSLOCATION_KIND,
+        )
+
+        # Shared wide-bracket intra-chromosomal rearrangement (e.g. 06 ptg000048c geometry)
+        shared_intra = _candidate(
+            contig_length=6_525_683,
+            left_target="chr6",
+            right_target="chr6",
+            left_edge=4_023_130,
+            right_edge=4_003_550,
+            left_arm_bp=4_000_000,
+            right_arm_bp=2_500_000,
+            kind=INTRA_REARRANGEMENT_KIND,
+        )
+        assess_shared = _assessment(shared_intra, shared=True, witnesses=())
+
+        # DS-only mode (no reads) skips shared intra; read-first mode selects it for Stage 3
+        self.assertEqual(select_proposed_parent_assessments([assess_shared], read_first=False), [])
+        self.assertEqual(select_proposed_parent_assessments([assess_shared], read_first=True), [assess_shared])
+
+        def _mk_assay(**kw):
+            return AssayMetrics(libraries=(EVIDENCE,), evidence_sha256=EVIDENCE, **kw)
+
+        # Strictly powered 0-span assay cuts even when shared_junction=True
+        cert_cut = build_breakpoint_certificate(
+            [assess_shared],
+            [_mk_assay(powered=True, credible_spans=0, left_controls=6, right_controls=7, left_alternative=12, right_alternative=9)],
+            reference_sha256=EVIDENCE,
+            fasta_hashes={"DS1_test2": EVIDENCE},
+            paf_hashes={"DS1_test2": EVIDENCE},
+            read_first=True,
+        )
+        self.assertEqual(cert_cut["junctions"][0]["admission"], READ_FIRST_ADMISSION)
+        cuts, diags = self._review(cert_cut, contig_length=6_525_683)
+        self.assertEqual(cuts, {("DS1_test2", "chr6"): [(4_003_550, 4_023_130)]})
+        self.assertEqual(diags[0]["status"], "certified_misjoin")
+
+        # Spanning ONT read (e.g. real biological circular/tandem SV) protects it uncut
+        cert_bio = build_breakpoint_certificate(
+            [assess_shared],
+            [_mk_assay(powered=True, credible_spans=5, left_controls=6, right_controls=7, left_alternative=0, right_alternative=2)],
+            reference_sha256=EVIDENCE,
+            fasta_hashes={"DS1_test2": EVIDENCE},
+            paf_hashes={"DS1_test2": EVIDENCE},
+            read_first=True,
+        )
+        cuts_bio, diags_bio = self._review(cert_bio, contig_length=6_525_683)
+        self.assertEqual(cuts_bio, {})
+        self.assertEqual(diags_bio[0]["status"], "protected")
+
+        # Relaxed ultra-wide 2/2 floor must NOT apply to READ_FIRST_ADMISSION (strict >=5/5 required)
+        wide_low_opp = _candidate(
+            contig_length=10_000_000,
+            left_target="chr6",
+            right_target="chr4",
+            left_edge=5_000_000,
+            right_edge=5_040_000,
+            left_arm_bp=5_000_000,
+            right_arm_bp=4_960_000,
+            kind=WIDE_TRANSLOCATION_KIND,
+        )
+        cert_weak = build_breakpoint_certificate(
+            [_assessment(wide_low_opp, shared=False, witnesses=())],
+            [_mk_assay(powered=True, credible_spans=0, left_controls=3, right_controls=4, left_alternative=25, right_alternative=20)],
+            reference_sha256=EVIDENCE,
+            fasta_hashes={"DS1_test2": EVIDENCE},
+            paf_hashes={"DS1_test2": EVIDENCE},
+            read_first=True,
+        )
+        cuts_weak, diags_weak = self._review(cert_weak, contig_length=10_000_000)
+        self.assertEqual(cuts_weak, {})
+        self.assertEqual(diags_weak[0]["status"], "protected")
+
 
 if __name__ == "__main__":
     unittest.main()
