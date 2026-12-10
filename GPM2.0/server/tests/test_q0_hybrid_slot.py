@@ -1405,40 +1405,52 @@ class HybridSlotContinuityRankingTests(unittest.TestCase):
             built = build_backbone(root, refs, pafs, seqs, set(seqs), informative=informative)
             return built.decisions["searches"]["chr1"]
 
-    def test_constants_and_single_intact_79pct_beats_13_fragment_95pct_donor(self):
-        self.assertEqual(HYBRID_SLOT_GAP_PENALTY_PCT, 2)
-        self.assertEqual(HYBRID_SLOT_MAX_GAP_PENALTY_PCT, 20)
+    def test_constants_and_single_intact_92pct_beats_13_fragment_95pct_while_79pct_does_not(self):
+        self.assertEqual(HYBRID_SLOT_GAP_PENALTY_PCT, 1)
+        self.assertEqual(HYBRID_SLOT_MAX_GAP_PENALTY_PCT, 5)
 
-        # Single intact contig: 14.16 Mb / 17.87 Mb = 79.24%, 1 gap -> penalty 0, effective 14_160_000
-        intact = ("DS_INTACT", [("intact_0", self.SLOT_START, self.SLOT_START + 14_160_000, 14_160_000)])
         # 13-fragment donor: 13 * 1.30 Mb = 16.90 Mb / 17.87 Mb = 94.57%, 13 gaps ->
-        # extra_gaps = 12, capped at 20% = 3_574_000 bp penalty, effective = 13_326_000 < 14_160_000
+        # extra_gaps = 12, capped at 5% = 893_500 bp penalty -> effective = 16_006_500
         frag13_items = []
         for i in range(13):
             rs = self.SLOT_START + i * 1_375_000
             re_ = rs + 1_300_000
             frag13_items.append((f"f13_{i:02d}", rs, re_, 1_300_000))
         frag13 = ("DS_FRAG13", frag13_items)
+        expected_cap_pen = HYBRID_SLOT_MAX_GAP_PENALTY_PCT * self.SLOT_WIDTH // 100
 
-        for order in ([frag13, intact], [intact, frag13]):
+        # 1. Single intact contig covering 92% (16.44 Mb): 16_440_000 > 16_006_500 -> intact WINS!
+        intact_92 = ("DS_INTACT92", [("intact_92", self.SLOT_START, self.SLOT_START + 16_440_000, 16_440_000)])
+        for order in ([frag13, intact_92], [intact_92, frag13]):
             search = self._run_slot_competition(order)
             self.assertEqual(search["dataset"], "DS_MAIN")
             self.assertEqual(len(search["hybrid_slots"]), 1)
             slot0 = search["hybrid_slots"][0]
-            self.assertEqual(slot0["donor_dataset"], "DS_INTACT")
-            self.assertEqual(slot0["net_ref_gain_bp"], 14_160_000)
+            self.assertEqual(slot0["donor_dataset"], "DS_INTACT92")
+            self.assertEqual(slot0["net_ref_gain_bp"], 16_440_000)
             self.assertEqual(slot0["gap_penalty_bp"], 0)
-            self.assertEqual(slot0["effective_slot_gain_bp"], 14_160_000)
+            self.assertEqual(slot0["effective_slot_gain_bp"], 16_440_000)
             self.assertEqual(slot0["added_gaps"], 1)
 
-    def test_multi_contig_95pct_still_beats_incomplete_56pct_single_contig_with_20pct_cap(self):
-        # Severely incomplete 1-contig donor: 56% of 17.87 Mb = 10_007_200 bp, 1 gap
-        incomplete_56 = (
-            "DS_INC56",
-            [("inc56_0", self.SLOT_START, self.SLOT_START + 10_007_200, 10_007_200)],
-        )
+        # 2. Single intact contig covering only 79% (14.16 Mb, missing 2.74 Mb = 15.3% of the arm):
+        # 5% cap ensures we NEVER sacrifice 15.3% of a chromosome arm to save gaps -> 95% donor WINS!
+        intact_79 = ("DS_INTACT79", [("intact_79", self.SLOT_START, self.SLOT_START + 14_160_000, 14_160_000)])
+        for order in ([frag13, intact_79], [intact_79, frag13]):
+            search = self._run_slot_competition(order)
+            slot0 = search["hybrid_slots"][0]
+            self.assertEqual(slot0["donor_dataset"], "DS_FRAG13")
+            self.assertEqual(slot0["net_ref_gain_bp"], 16_900_000)
+            self.assertEqual(slot0["gap_penalty_bp"], expected_cap_pen)
+            self.assertEqual(slot0["effective_slot_gain_bp"], 16_900_000 - expected_cap_pen)
+            self.assertEqual(slot0["added_gaps"], 13)
+
+    def test_multi_contig_95pct_cap_saturation_at_5pct(self):
         # 5-contig high-coverage donor: 5 * 3_395_300 = 16_976_500 bp (95.0%), 5 gaps ->
-        # extra_gaps = 4 -> 8% penalty = 1_429_600 -> effective = 15_546_900 > 10_007_200
+        # extra_gaps = 4 -> 4% penalty = 714_800 -> effective = 16_261_700 > 15_189_500 (85% single)
+        incomplete_85 = (
+            "DS_INC85",
+            [("inc85_0", self.SLOT_START, self.SLOT_START + 15_189_500, 15_189_500)],
+        )
         five_items = []
         for i in range(5):
             rs = self.SLOT_START + i * 3_570_000
@@ -1446,8 +1458,8 @@ class HybridSlotContinuityRankingTests(unittest.TestCase):
             five_items.append((f"c5_{i}", rs, re_, 3_395_300))
         five_donor = ("DS_FIVE", five_items)
 
-        expected_five_pen = 8 * self.SLOT_WIDTH // 100
-        for order in ([incomplete_56, five_donor], [five_donor, incomplete_56]):
+        expected_five_pen = 4 * self.SLOT_WIDTH // 100
+        for order in ([incomplete_85, five_donor], [five_donor, incomplete_85]):
             search = self._run_slot_competition(order)
             self.assertEqual(search["dataset"], "DS_MAIN")
             slot0 = search["hybrid_slots"][0]
@@ -1457,13 +1469,9 @@ class HybridSlotContinuityRankingTests(unittest.TestCase):
             self.assertEqual(slot0["effective_slot_gain_bp"], 16_976_500 - expected_five_pen)
             self.assertEqual(slot0["added_gaps"], 5)
 
-        # Also directly verify the 20% cap saturation: a 15-contig 95% donor (extra_gaps=14, would be 28%
-        # uncapped) is capped at 20% (3_574_000 bp) -> effective 13_401_500 > 12_509_000 (70% single contig),
-        # whereas uncapped 28% would drop it to 11_971_900 < 12_509_000.
-        incomplete_70 = (
-            "DS_INC70",
-            [("inc70_0", self.SLOT_START, self.SLOT_START + 12_509_000, 12_509_000)],
-        )
+        # Directly verify 5% cap saturation: a 15-contig 95% donor (extra_gaps=14, would be 14%
+        # uncapped) is capped at 5% (893_500 bp) -> effective 16_082_000 > 15_189_500 (85% single),
+        # whereas uncapped 14% would drop it to 14_473_700 < 15_189_500.
         fifteen_items = []
         for i in range(15):
             rs = self.SLOT_START + i * 1_190_000
@@ -1472,7 +1480,7 @@ class HybridSlotContinuityRankingTests(unittest.TestCase):
         fifteen_donor = ("DS_FIFTEEN", fifteen_items)
         expected_cap_pen = HYBRID_SLOT_MAX_GAP_PENALTY_PCT * self.SLOT_WIDTH // 100
 
-        for order in ([incomplete_70, fifteen_donor], [fifteen_donor, incomplete_70]):
+        for order in ([incomplete_85, fifteen_donor], [fifteen_donor, incomplete_85]):
             search = self._run_slot_competition(order)
             slot0 = search["hybrid_slots"][0]
             self.assertEqual(slot0["donor_dataset"], "DS_FIFTEEN")
@@ -1502,13 +1510,13 @@ class HybridSlotContinuityRankingTests(unittest.TestCase):
 
     def test_internal_n_gaps_on_single_scaffold_penalized_identically_to_multi_contig_breaks(self):
         # Single scaffolded contig covering 16.90 Mb with 12 internal N-gaps (13 informative segments)
-        # -> added_gaps = 1 + 12 = 13, capped 20% penalty (3_574_000 bp) -> loses to 14.16 Mb intact contig.
+        # -> added_gaps = 1 + 12 = 13, capped 5% penalty (893_500 bp) -> effective 16_006_500 < 16.44 Mb intact.
         scaff12_len = 16_900_000
         scaff12 = ("DS_SCAFF12", [("scaff12", self.SLOT_START, self.SLOT_START + scaff12_len, scaff12_len)])
         scaff12_segments = tuple(
             Interval(i * 1_300_000, i * 1_300_000 + 1_299_000) for i in range(13)
         )
-        intact = ("DS_INTACT", [("intact_0", self.SLOT_START, self.SLOT_START + 14_160_000, 14_160_000)])
+        intact = ("DS_INTACT92", [("intact_92", self.SLOT_START, self.SLOT_START + 16_440_000, 16_440_000)])
 
         for order in ([scaff12, intact], [intact, scaff12]):
             search = self._run_slot_competition(
@@ -1516,7 +1524,7 @@ class HybridSlotContinuityRankingTests(unittest.TestCase):
                 extra_informative={("DS_SCAFF12", "scaff12"): scaff12_segments},
             )
             slot0 = search["hybrid_slots"][0]
-            self.assertEqual(slot0["donor_dataset"], "DS_INTACT")
+            self.assertEqual(slot0["donor_dataset"], "DS_INTACT92")
             self.assertEqual(slot0["added_gaps"], 1)
 
         # Verify exact penalty parity between a 1-contig donor with 1 internal N-gap and a 2-contig donor
