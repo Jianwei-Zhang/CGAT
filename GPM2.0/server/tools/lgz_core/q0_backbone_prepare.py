@@ -26,6 +26,8 @@ HYBRID_SLOT_MIN_GAIN_BP = 500_000
 HYBRID_SLOT_MIN_GAIN_FRAC = 0.40
 HYBRID_SLOT_MAX_FLANK_OVERLAP_BP = 250_000
 HYBRID_SLOT_MAX_FLANK_OVERLAP_FRAC = 0.25
+HYBRID_SLOT_GAP_PENALTY_PCT = 2
+HYBRID_SLOT_MAX_GAP_PENALTY_PCT = 20
 SECONDARY_REF_TOKENS = frozenset(
     {
         'un', 'chrun', 'unplaced', 'alt',
@@ -878,13 +880,22 @@ def hybrid_slot_backfill(
             if slot_gain_bp < min_gain_bp or slot_gain_bp * 100 < min_gain_pct * slot_width:
                 continue
             added_gaps = len(chosen) + added_internal_gaps
-            rank = (-slot_gain_bp, added_gaps, len(chosen), total_overlap_bp, ds_idx)
+            extra_gaps = max(0, added_gaps - 1)
+            gap_penalty_bp = (
+                min(extra_gaps * HYBRID_SLOT_GAP_PENALTY_PCT, HYBRID_SLOT_MAX_GAP_PENALTY_PCT)
+                * slot_width
+                // 100
+            )
+            effective_slot_gain = slot_gain_bp - gap_penalty_bp
+            rank = (-effective_slot_gain, added_gaps, len(chosen), -slot_gain_bp, total_overlap_bp, ds_idx)
             if best_rank is None or rank < best_rank:
                 best_rank = rank
                 best_payload = (
                     aux_ds,
                     chosen,
                     slot_gain_bp,
+                    gap_penalty_bp,
+                    effective_slot_gain,
                     added_gaps,
                     added_internal_gaps,
                     added_spill,
@@ -898,6 +909,8 @@ def hybrid_slot_backfill(
             best_aux_ds,
             chosen,
             slot_gain_bp,
+            gap_penalty_bp,
+            effective_slot_gain,
             added_gaps,
             added_internal_gaps,
             added_spill,
@@ -930,6 +943,8 @@ def hybrid_slot_backfill(
                     for c_start, c_end, q_key, st in chosen
                 ],
                 net_ref_gain_bp=slot_gain_bp,
+                gap_penalty_bp=gap_penalty_bp,
+                effective_slot_gain_bp=effective_slot_gain,
                 added_gaps=added_gaps,
             )
         )
