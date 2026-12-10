@@ -1,7 +1,9 @@
 """Construct the default Q0 directly from existing dataset-to-reference PAFs."""
 from bisect import bisect_right
 import csv
+from pathlib import Path
 import re
+import stat
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from statistics import median
@@ -533,16 +535,134 @@ def dataset_paths(
     return result
 
 
-def _apply_shared_spill_immunity(pools, spill_details, primary):
+def _extract_pool_contig_names(pool):
+    """Extract unique contig names from a dataset's chromosome path pool."""
+    names = []
+    seen = set()
+    for path in pool.values():
+        for comp in path.components:
+            if isinstance(comp, tuple) and len(comp) == 2:
+                key = comp[0]
+                name = key[0] if isinstance(key, tuple) and key else key
+            else:
+                name = comp
+            if isinstance(name, str) and name and name not in seen:
+                seen.add(name)
+                names.append(name)
+    return names
+
+
+def _assembler_metadata_by_ds(root):
+    """Best-effort read of explicit ``assembler`` metadata from ``datasets.tsv``."""
+    try:
+        root_path = Path(root).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return {}
+    try:
+        from workspace_layout import LayoutError, workspace_join
+    except (ImportError, ModuleNotFoundError):
+        try:
+            from ..workspace_layout import LayoutError, workspace_join
+        except (ImportError, ModuleNotFoundError):
+            LayoutError = ValueError
+            workspace_join = None
+    if workspace_join is not None:
+        try:
+            datasets_tsv = workspace_join(root_path, "metadata", "datasets.tsv")
+        except (LayoutError, OSError, ValueError):
+            return {}
+    else:
+        datasets_tsv = root_path / "metadata" / "datasets.tsv"
+    try:
+        rel_parts = datasets_tsv.relative_to(root_path).parts
+    except ValueError:
+        return {}
+    cur = root_path
+    for part in rel_parts:
+        cur = cur / part
+        try:
+            if cur.is_symlink():
+                return {}
+        except OSError:
+            return {}
+    try:
+        if not stat.S_ISREG(datasets_tsv.lstat().st_mode):
+            return {}
+        if not datasets_tsv.resolve().is_relative_to(root_path):
+            return {}
+    except (OSError, RuntimeError):
+        return {}
+    assemblers = {}
+    try:
+        with datasets_tsv.open("r", encoding="utf-8", newline="") as stream:
+            def _clean_lines():
+                for line in stream:
+                    if "\x00" in line:
+                        raise csv.Error("NUL byte in datasets.tsv")
+                    if line.strip() and not line.lstrip().startswith("#"):
+                        yield line
+
+            for row in csv.DictReader(_clean_lines(), delimiter="\t"):
+                ds = (row.get("dataset_name") or "").strip()
+                asm = (row.get("assembler") or "").strip()
+                if ds and asm:
+                    assemblers[ds] = asm
+    except (OSError, UnicodeError, csv.Error):
+        return {}
+    return assemblers
+
+
+def _apply_shared_spill_immunity(
+    pools,
+    spill_details,
+    primary,
+    *,
+    contig_names_by_ds=None,
+    assembler_by_ds=None,
+):
     """Exempt multi-assembly confirmed foreign-chromosome spills from path penalties.
 
-    When >= 2 distinct datasets independently exhibit a >= FOREIGN_PENALTY_MIN_BP
-    collinear spill from chromosome ``t`` to the same ``foreign_chr`` with sizes
-    consistent within 2x, treat that translocation/NOR as a real biological difference
-    and exempt it from ``penalty`` while preserving transparent ``spill`` reporting.
+    When >= 2 datasets from distinct normalized assembler methods independently exhibit
+    a >= FOREIGN_PENALTY_MIN_BP collinear spill from chromosome ``t`` to the same
+    ``foreign_chr`` with sizes consistent within 2x, treat that translocation/NOR as a
+    real biological difference and exempt it from ``penalty`` while preserving
+    transparent ``spill`` reporting.
     """
     exempt_by_ds = {pool[next(iter(primary))].ds: {} for pool in pools} if primary else {}
-    if len(pools) < 2:
+    if len(pools) < 2 or not primary:
+        return exempt_by_ds
+    # Local import avoids circular import with q0_chimera_assay (which imports helpers from this module).
+    from .q0_chimera_assay import infer_assembler_method
+
+    first_t = next(iter(primary))
+    asm_map = assembler_by_ds or {}
+    ds_method = {}
+    for pool in pools:
+        ds = pool[first_t].ds
+        asm = asm_map.get(ds, "")
+        supplied_cnames = contig_names_by_ds.get(ds) if contig_names_by_ds is not None else None
+        if supplied_cnames:
+            method = infer_assembler_method(
+                ds,
+                assembler=asm,
+                contig_names=list(supplied_cnames),
+            )
+            if method != "hifiasm":
+                pool_cnames = _extract_pool_contig_names(pool)
+                if pool_cnames and infer_assembler_method(
+                    ds,
+                    assembler=asm,
+                    contig_names=pool_cnames,
+                ) == "hifiasm":
+                    method = "hifiasm"
+        else:
+            method = infer_assembler_method(
+                ds,
+                assembler=asm,
+                contig_names=_extract_pool_contig_names(pool),
+            )
+        ds_method[ds] = method
+    if len(set(ds_method.values())) < 2:
         return exempt_by_ds
     for t in primary:
         ds_chr_bp = {}
@@ -564,7 +684,7 @@ def _apply_shared_spill_immunity(pools, spill_details, primary):
                 if a < FOREIGN_PENALTY_MIN_BP:
                     continue
                 for other_ds, other_totals in ds_chr_bp.items():
-                    if other_ds == ds:
+                    if other_ds == ds or ds_method[other_ds] == ds_method[ds]:
                         continue
                     b = other_totals.get(f_chr, 0)
                     if b >= FOREIGN_PENALTY_MIN_BP and min(a, b) * 2 >= max(a, b):
@@ -847,7 +967,17 @@ class Backbone:
 
 
 def build_backbone(
-    root, refs, pafs, sequences, eligible, informative=None, *, cuts=None, reviews=(), certificate=None
+    root,
+    refs,
+    pafs,
+    sequences,
+    eligible,
+    informative=None,
+    *,
+    cuts=None,
+    reviews=(),
+    certificate=None,
+    assembler_by_ds=None,
 ):
     cuts = cuts or {}
     if informative is None:
@@ -878,7 +1008,19 @@ def build_backbone(
         )
         for ds, paf in pafs.items()
     ]
-    exempt_foreign_by_ds = _apply_shared_spill_immunity(pools, spill_details, primary)
+    by_ds_len = {ds: [] for ds in pafs}
+    for ds, q in sequences:
+        if ds in by_ds_len:
+            by_ds_len[ds].append((-len(sequences[ds, q]), q))
+    contig_names_by_ds = {ds: [q for _, q in sorted(items)] for ds, items in by_ds_len.items()}
+    resolved_assemblers = assembler_by_ds if assembler_by_ds is not None else _assembler_metadata_by_ds(root)
+    exempt_foreign_by_ds = _apply_shared_spill_immunity(
+        pools,
+        spill_details,
+        primary,
+        contig_names_by_ds=contig_names_by_ds,
+        assembler_by_ds=resolved_assemblers,
+    )
     dataset_order = list(pafs.keys())
     records, searches, occupied = {}, {}, []
     decisions = dict(
