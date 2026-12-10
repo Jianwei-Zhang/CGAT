@@ -56,9 +56,11 @@ _COMPAT_ADAPTER_SHAS = {
     }),
     "refinement_degap.py": frozenset({
         "1c2456042f1df6264943df582ea3ce6c0b75f26bfea1632c00083b431abb8e87",
+        "df23875040736c4928fe4ec77f793a704e1598ed8944fee26bb4f692160d7755",
     }),
     "refinement_degap_units.py": frozenset({
         "029f2dcb35c49a5397d52b4e60032d7b98bd7aade67ff9e1d80d471d86eae749",
+        "251258c9339ff719429292d1a356c03a2698a52c37849f8b7ce326bde57f96d9",
     }),
     "refinement_lr_units.py": frozenset({
         "96812685c792e96853d14f53aa10e6a1723ed361c17055d6bbf3a96d42c62bbf",
@@ -66,9 +68,13 @@ _COMPAT_ADAPTER_SHAS = {
     "refinement_native_checkpoint.py": frozenset({
         "6ae005fe6281952050ed26e91d8f6b260099e742467e39ca1607c51f8bf6bf44",
     }),
+    "refinement_reads.py": frozenset({
+        "9185dc6496a06a4b0287e2f5c1083b92d74b372749dbd447f0ea49d57c1d02f1",
+    }),
     "refinement_recipes.py": frozenset({
         "dc2af1392814d1dd881c3863bb1d9e44514efcb9a97f88d6e0598369cb4ccaef",
         "d5596ae7d5dc053a78af64e565dc35787d8409940ef992abd43c02251d0bf8b6",
+        "c562e5c1743065dc256f4af6443134de6e3c2bd0f8f7af1ba089825d9c2639e6",
     }),
     "refinement_native.py": frozenset({
         "5eb25680e26e610e43029fbdb69423fc5fd940e6acfe339a24497ce878200bd1",
@@ -83,6 +89,7 @@ _COMPAT_ADAPTER_SHAS = {
     "refinement_presets.py": frozenset({
         "f2625c6c950013659479a90a82e4454bb888f5a05ba551ba39de27e18258f2f2",
         "6d3016b80c0231158b89fc04b7811166b94d5859dfedf932bf48d82b0f530071",
+        "93a68f13c4ab802fc0cb0c25bc712fe4fdf96ec2456bc8492cc6abd7cd9f2dac",
     }),
 }
 

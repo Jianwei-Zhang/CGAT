@@ -49,7 +49,7 @@ def prepare_context(base, overlap_contract):
     # Quality changes must invalidate assembly/checkpoint reuse even when the
     # normalized FASTA is unchanged. Build the shared quality index lazily.
     if "ont" in platforms:
-        from ONTAssemblyReads import original_ont, source_contract
+        from ONTAssemblyReads import original_ont, resolve_quality_cache_dir, source_contract
         base.ont_quality_sources = source_contract(original_ont(base))
         receipt = Path(base.out) / 'processed_reads' / 'manifest.json'
         if receipt.is_file():
@@ -58,7 +58,7 @@ def prepare_context(base, overlap_contract):
             if prefix:
                 for source in base.ont_quality_sources:
                     source['id_prefix'] = prefix
-        base.ont_quality_cache = str(Path(base.out).resolve() / "ont-quality-cache")
+        base.ont_quality_cache = str(resolve_quality_cache_dir(base))
         for source in base.ont_quality_sources:
             files[source["path"]] = source["sha256"]
     if getattr(base, "kmer_filter", False):

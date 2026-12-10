@@ -1552,6 +1552,8 @@ def prepare_base_object(chr_end: str, work_path: Path, out_dir: Path,
     base.MaximumExtensionLength = max_extension_length
     base.original_hifi_reads = original_hifi
     base.original_ont_reads = original_ont
+    env_ont_cache = (os.environ.get('DEGAP_ONT_QUALITY_CACHE') or '').strip()
+    base.ont_quality_cache = str(Path(env_ont_cache).resolve()) if env_ont_cache else str((out_dir / 'ont-quality-cache').resolve())
     
     # Set file paths
     base.out = str(work_path / 'extension')

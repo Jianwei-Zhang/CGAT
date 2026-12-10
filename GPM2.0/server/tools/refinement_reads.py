@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import csv
+import fcntl
 import gzip
 import hashlib
 import io
@@ -492,71 +493,157 @@ def shared_cache(layout):
     return cache
 
 
+def prepare_ont_quality_cache_dir(ont_conversion: dict) -> Path:
+    """Return a validated species-level shared ONT quality cache directory alongside converted ONT FASTA."""
+    if not isinstance(ont_conversion, dict) or not ont_conversion.get("fasta"):
+        raise ToolError("ONT quality cache requires a converted ONT FASTA record")
+    fasta = Path(ont_conversion["fasta"])
+    parent = fasta.parent
+    if parent.is_symlink() or not parent.is_dir():
+        raise ToolError("Refusing linked or missing converted ONT cache directory")
+    cache_dir = parent / "ont-quality-cache-v1"
+    if cache_dir.is_symlink():
+        raise ToolError("Refusing linked ONT quality cache directory")
+    if cache_dir.exists() and not cache_dir.is_dir():
+        raise ToolError("ONT quality cache path exists and is not a directory")
+    cache_dir.mkdir(exist_ok=True)
+    if cache_dir.is_symlink() or not cache_dir.is_dir():
+        raise ToolError("Refusing linked ONT quality cache directory")
+    return cache_dir.resolve()
+
+
+def prepare_degap_parts_for_pool(
+    fasta_path: Path | str,
+    reads_count: int,
+    seal_sha256: str,
+    *,
+    expected_fasta_sha: str | None = None,
+    cache_dir_name: str = 'degap-parts-v1',
+) -> Path | None:
+    """Split a sealed FASTA pool into reusable 100k-read DEGAP shards under an exclusive flock."""
+    if type(reads_count) is not int or reads_count < 0:
+        raise ToolError(f'Invalid DEGAP pool read count: {reads_count!r}')
+    if not isinstance(cache_dir_name, str) or not cache_dir_name or Path(cache_dir_name).name != cache_dir_name:
+        raise ToolError(f'Invalid DEGAP parts cache directory name: {cache_dir_name!r}')
+    fasta = Path(fasta_path)
+    if fasta.is_symlink():
+        raise ToolError('linked DEGAP pool FASTA')
+    if reads_count == 0:
+        if fasta.is_file() and fasta.stat().st_size > 0:
+            raise ToolError('DEGAP pool reports 0 reads but FASTA is non-empty')
+        return None
+    if not fasta.is_file() or fasta.stat().st_size <= 0:
+        raise ToolError(f'Missing or empty DEGAP pool FASTA: {fasta}')
+    parent = fasta.parent
+    if parent.is_symlink() or not parent.is_dir():
+        raise ToolError('linked DEGAP cache directory')
+    destination = parent / cache_dir_name
+    lock_path = parent / f'.{cache_dir_name}.lock'
+    if destination.is_symlink() or lock_path.is_symlink():
+        raise ToolError('linked DEGAP cache directory')
+
+    expected_chunks = (reads_count + 99999) // 100000
+    strict = _strict_verify()
+    fast_parts = (not strict) and fasta.stat().st_size >= _FAST_STAT_MIN_BYTES
+
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if destination.is_symlink():
+            raise ToolError('linked DEGAP cache directory')
+        if not destination.exists():
+            with tempfile.TemporaryDirectory(dir=parent, prefix='.split-') as work:
+                work = Path(work)
+                alias = work / 'reads.fa'
+                alias.symlink_to(fasta)
+                chunks = work / 'parts'
+                subprocess.run(['seqkit', 'split', str(alias), '-O', str(chunks), '--by-size',
+                                '100000', '--two-pass', '-w', '0'], check=True)
+                files = sorted(chunks.glob('*.fa*'), key=lambda p: int(p.stem.rsplit('_', 1)[1]))
+                if len(files) != expected_chunks:
+                    raise ToolError('Incomplete DEGAP split')
+                outputs = {}
+                if fast_parts:
+                    for index, path in enumerate(files, 1):
+                        name = f'chunk-{index:08d}.fa'
+                        target = chunks / name
+                        path.rename(target)
+                        if not _check_artifact_fast(target):
+                            raise ToolError(f'Malformed DEGAP split chunk: {name}')
+                        outputs[name] = _fast_digest(target)
+                else:
+                    combined = hashlib.sha256()
+                    for index, path in enumerate(files, 1):
+                        sha = hashlib.sha256()
+                        with path.open('rb') as stream:
+                            for block in iter(lambda: stream.read(4*1024**2), b''):
+                                combined.update(block)
+                                sha.update(block)
+                        name = f'chunk-{index:08d}.fa'
+                        path.rename(chunks / name)
+                        outputs[name] = sha.hexdigest()
+                    if expected_fasta_sha is not None and combined.hexdigest() != expected_fasta_sha:
+                        raise ToolError('DEGAP split does not reproduce normalized FASTA')
+                receipt = dict(schema='cgat.degap-parts.v1', size=100000, conversion_sha256=seal_sha256, outputs=outputs)
+                (chunks / 'parts.json').write_text(json.dumps(receipt, sort_keys=True) + '\n')
+                for product in chunks.iterdir():
+                    product.chmod(product.stat().st_mode & ~0o222)
+                chunks.rename(destination)
+        else:
+            if not destination.is_dir():
+                raise ToolError('Invalid DEGAP parts directory')
+            manifest = destination / 'parts.json'
+            if manifest.is_symlink() or not manifest.is_file():
+                raise ToolError('Invalid DEGAP parts receipt')
+            receipt = json.loads(manifest.read_text())
+            files = sorted(p for p in destination.iterdir() if p != manifest)
+            bad_parts = (
+                any(p.is_symlink() or not p.is_file() or p.stat().st_size <= 0 or p.name != f'chunk-{i:08d}.fa'
+                    for i, p in enumerate(files, 1))
+                if fast_parts
+                else (
+                    any(p.is_symlink() or not p.is_file() or p.name != f'chunk-{i:08d}.fa'
+                        for i, p in enumerate(files, 1))
+                    or {p.name: sha256_file(p) for p in files} != receipt['outputs']
+                )
+            )
+            if (receipt.get('schema') != 'cgat.degap-parts.v1' or receipt.get('size') != 100000 or
+                    receipt.get('conversion_sha256') != seal_sha256 or len(files) != expected_chunks or
+                    set(receipt.get('outputs', {})) != {p.name for p in files} or bad_parts):
+                raise ToolError('Existing DEGAP parts changed; preserve them for inspection')
+        return destination
+    finally:
+        os.close(fd)
+
+
 def prepare_degap_parts(conversion):
     fasta = Path(conversion['fasta'])
-    parent = fasta.parent
-    destination = parent / 'degap-parts-v1'
-    seal = sha256_file(parent / 'conversion.json')
-    strict = _strict_verify()
-    fast_parts = (not strict) and fasta.is_file() and fasta.stat().st_size >= _FAST_STAT_MIN_BYTES
-    if destination.is_symlink():
-        raise ToolError('linked DEGAP cache directory')
-    if not destination.exists():
-        with tempfile.TemporaryDirectory(dir=parent, prefix='.split-') as work:
-            work = Path(work)
-            alias = work / 'reads.fa'
-            alias.symlink_to(fasta)
-            chunks = work / 'parts'
-            subprocess.run(['seqkit', 'split', str(alias), '-O', str(chunks), '--by-size',
-                            '100000', '--two-pass', '-w', '0'], check=True)
-            files = sorted(chunks.glob('*.fa*'), key=lambda p: int(p.stem.rsplit('_', 1)[1]))
-            if len(files) != (conversion['reads'] + 99999)//100000:
-                raise ToolError('Incomplete DEGAP split')
-            outputs = {}
-            if fast_parts:
-                for index, path in enumerate(files, 1):
-                    name = f'chunk-{index:08d}.fa'
-                    target = chunks / name
-                    path.rename(target)
-                    if not _check_artifact_fast(target):
-                        raise ToolError(f'Malformed DEGAP split chunk: {name}')
-                    outputs[name] = _fast_digest(target)
-            else:
-                combined = hashlib.sha256()
-                for index, path in enumerate(files, 1):
-                    sha = hashlib.sha256()
-                    with path.open('rb') as stream:
-                        for block in iter(lambda: stream.read(4*1024**2), b''):
-                            combined.update(block)
-                            sha.update(block)
-                    name = f'chunk-{index:08d}.fa'
-                    path.rename(chunks/name)
-                    outputs[name] = sha.hexdigest()
-                if combined.hexdigest() != conversion['outputs'][fasta.name]:
-                    raise ToolError('DEGAP split does not reproduce normalized FASTA')
-            receipt = dict(schema='cgat.degap-parts.v1', size=100000, conversion_sha256=seal, outputs=outputs)
-            (chunks/'parts.json').write_text(json.dumps(receipt, sort_keys=True) + '\n')
-            for product in chunks.iterdir():
-                product.chmod(product.stat().st_mode & ~0o222)
-            chunks.rename(destination)
-    else:
-        manifest = destination / 'parts.json'
-        if manifest.is_symlink() or not manifest.is_file():
-            raise ToolError('Invalid DEGAP parts receipt')
-        receipt = json.loads(manifest.read_text())
-        files = sorted(p for p in destination.iterdir() if p != manifest)
-        bad_parts = (
-            any(p.is_symlink() or not p.is_file() or p.stat().st_size <= 0 or p.name != f'chunk-{i:08d}.fa'
-                for i, p in enumerate(files, 1))
-            if fast_parts
-            else (
-                any(p.is_symlink() or not p.is_file() or p.name != f'chunk-{i:08d}.fa'
-                    for i, p in enumerate(files, 1))
-                or {p.name: sha256_file(p) for p in files} != receipt['outputs']
-            )
-        )
-        if (receipt.get('schema') != 'cgat.degap-parts.v1' or receipt.get('size') != 100000 or
-                receipt.get('conversion_sha256') != seal or len(files) != (conversion['reads']+99999)//100000 or
-                set(receipt.get('outputs', {})) != {p.name for p in files} or bad_parts):
-            raise ToolError('Existing DEGAP parts changed; preserve them for inspection')
-    return destination
+    seal = sha256_file(fasta.parent / 'conversion.json')
+    return prepare_degap_parts_for_pool(
+        fasta,
+        int(conversion['reads']),
+        seal,
+        expected_fasta_sha=conversion['outputs'][fasta.name],
+        cache_dir_name='degap-parts-v1',
+    )
+
+
+def prepare_degap_parts_for_subtraction(sub_info: dict) -> Path | None:
+    """Prepare or reuse cached degap-parts-v1 alongside a verified ReadSubtraction pool."""
+    receipt_path = Path(sub_info['receipt_path'])
+    if receipt_path.is_symlink() or not receipt_path.is_file():
+        raise ToolError(f'Missing read-subtraction receipt: {receipt_path}')
+    seal = sha256_file(receipt_path)
+    if seal != sub_info['receipt_sha256']:
+        raise ToolError(f'Tampered read-subtraction receipt: {receipt_path}')
+    receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
+    counts = receipt.get('counts') or {}
+    reads_count = int(counts.get('output_reads') or 0)
+    expected_sha = (receipt.get('output_fasta') or {}).get('sha256')
+    return prepare_degap_parts_for_pool(
+        Path(sub_info['output_fasta']),
+        reads_count,
+        seal,
+        expected_fasta_sha=expected_sha,
+        cache_dir_name='degap-parts-v1',
+    )

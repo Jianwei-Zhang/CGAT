@@ -67,6 +67,29 @@ def _check_large_artifact(path, expected_stats=None):
                 raise ValueError(f'Malformed prepared gzip artifact: {path}')
 
 
+def _validate_manifest_parts(fasta, parts, output, *, seal_sha256, expected_reads, strict):
+    directory = Path(parts).resolve(strict=True)
+    if directory.is_relative_to(output.resolve()):
+        raise ValueError('Expected external parts directory')
+    manifest_path = directory / 'parts.json'
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise ValueError('Invalid or changed prepared FASTA parts')
+    split = json.loads(manifest_path.read_text())
+    files = sorted(directory.glob('*.fa*'))
+    fast_parts = (not strict) and fasta.stat().st_size >= _STAT_FINGERPRINT_MIN_BYTES
+    expected_chunks = (int(expected_reads) + 99999) // 100000 if int(expected_reads) > 0 else 0
+    if (split.get('schema') != 'cgat.degap-parts.v1' or split.get('size') != 100000 or
+            split.get('conversion_sha256') != seal_sha256 or
+            expected_chunks <= 0 or
+            len(files) != expected_chunks or
+            set(split['outputs']) != {p.name for p in files} or
+            any(p.is_symlink() or p.suffix not in ('.fa', '.fasta') or not p.is_file() or
+                (p.stat().st_size <= 0 if fast_parts else content_hash(p) != split['outputs'][p.name])
+                for p in files)):
+        raise ValueError('Invalid or changed prepared FASTA parts')
+    return {'parts': str(directory), 'parts_manifest_sha256': content_hash(manifest_path)}
+
+
 def _from_manifest(raw, fasta, parts, output, manifest):
     strict = os.environ.get('CGAT_STRICT_VERIFY') == '1'
     receipt = json.loads(Path(manifest).read_text())
@@ -110,21 +133,12 @@ def _from_manifest(raw, fasta, parts, output, manifest):
             raise ValueError(f'Changed prepared artifact: {path}')
     info = {'path': str(fasta), 'manifest_sha256': content_hash(manifest), 'id_prefix': 'cgat_' + key[:16]}
     if parts:
-        directory = Path(parts).resolve(strict=True)
-        if directory.is_relative_to(output.resolve()):
-            raise ValueError('Expected external parts directory')
-        split = json.loads((directory / 'parts.json').read_text())
-        files = sorted(directory.glob('*.fa*'))
-        fast_parts = (not strict) and fasta.stat().st_size >= _STAT_FINGERPRINT_MIN_BYTES
-        if (split.get('schema') != 'cgat.degap-parts.v1' or split.get('size') != 100000 or
-                split.get('conversion_sha256') != info['manifest_sha256'] or
-                len(files) != (receipt['reads'] + 99999)//100000 or
-                set(split['outputs']) != {p.name for p in files} or
-                any(p.is_symlink() or p.suffix not in ('.fa', '.fasta') or not p.is_file() or
-                    (p.stat().st_size <= 0 if fast_parts else content_hash(p) != split['outputs'][p.name])
-                    for p in files)):
-            raise ValueError('Invalid or changed prepared FASTA parts')
-        info.update(parts=str(directory), parts_manifest_sha256=content_hash(directory / 'parts.json'))
+        info.update(_validate_manifest_parts(
+            fasta, parts, output,
+            seal_sha256=info['manifest_sha256'],
+            expected_reads=receipt['reads'],
+            strict=strict,
+        ))
     return info
 
 
@@ -152,7 +166,17 @@ def validate(kind, raw, fasta, parts, output, manifest=None, *, baseline=None):
             elif raw and _digest([parent]) != _digest(raw if isinstance(raw,(tuple,list)) else [raw], raw=True):
                 raise ValueError('Subtraction parent does not match raw input')
             if parts:
-                info['parts'] = validate(kind, None, fasta, parts, output)['parts']
+                parts_dir = Path(parts).resolve(strict=True)
+                if (parts_dir / 'parts.json').is_file():
+                    expected_reads = int((receipt.get('counts') or {}).get('output_reads') or 0)
+                    info.update(_validate_manifest_parts(
+                        fasta, parts_dir, output,
+                        seal_sha256=info['manifest_sha256'],
+                        expected_reads=expected_reads,
+                        strict=strict,
+                    ))
+                else:
+                    info['parts'] = validate(kind, None, fasta, parts, output)['parts']
             return info
         return _from_manifest(raw, fasta, parts, output, manifest)
     digest = _digest([fasta])

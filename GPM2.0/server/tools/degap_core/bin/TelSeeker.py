@@ -634,7 +634,10 @@ class TelSeeker:
             # Inherit stdout/stderr so long jobs are visible live and the parent
             # does not retain every round log in RAM until Part2 exits.
             import subprocess
-            subprocess.run(cmd, check=True)
+            env = os.environ.copy()
+            if not (env.get('DEGAP_ONT_QUALITY_CACHE') or '').strip():
+                env['DEGAP_ONT_QUALITY_CACHE'] = str((self.out / 'ont-quality-cache').resolve())
+            subprocess.run(cmd, check=True, env=env)
 
             print(f"\n[Step 2/4] Chromosome end extension complete ✓")
             print()
