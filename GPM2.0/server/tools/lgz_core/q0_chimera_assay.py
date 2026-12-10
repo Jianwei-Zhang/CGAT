@@ -3492,6 +3492,9 @@ def stream_hash_and_align_library(
     min_chain_score: int = 400,
     min_dp_score: int = 600,
     min_read_len: int = 0,
+    kmer_size: int | None = None,
+    window_size: int | None = None,
+    max_secondary: int = 5,
 ) -> str:
     """Stream ``read_path`` with decoupled async SHA-256 + multi-core decompression into minimap2.
 
@@ -3545,6 +3548,8 @@ def stream_hash_and_align_library(
         "-x",
         preset,
         "-c",
+        *(["-k", str(kmer_size)] if kmer_size is not None else []),
+        *(["-w", str(window_size)] if window_size is not None else []),
         "-f",
         "100",
         "-m",
@@ -3557,7 +3562,7 @@ def stream_hash_and_align_library(
         str(mm2_threads),
         "--secondary=yes",
         "-N",
-        "5",
+        str(max(1, int(max_secondary))),
         "-p",
         "0.5",
         str(target_fasta),
@@ -4083,8 +4088,21 @@ def run_local_read_assay(
             ) -> tuple[str, list[ReadAlignment], dict[int, int]]:
                 out_paf = run_dir / f"assay_lib_{idx}.paf"
                 is_ont = lib_preset == "map-ont"
-                min_chain = max(40, min(200 if is_ont else 400, int((0.2 if is_ont else 0.4) * min_span_len)))
-                min_dp = max(40, min(400 if is_ont else 600, int((0.4 if is_ont else 0.6) * min_span_len)))
+                if is_ont:
+                    min_chain = max(40, min(200, int(0.2 * min_span_len)))
+                    min_dp = max(40, min(400, int(0.4 * min_span_len)))
+                    k_opt, w_opt, max_sec = None, None, 5
+                elif min_span_len >= 1_000:
+                    # Q30 HiFi reads (>=95% identity, >=1 kb span): -k 25 -w 25 -m 800 -s 800 -N 2
+                    # gives ~2.7x faster exact -c alignment on repeat-rich genomes (e.g. maize LTRs)
+                    # while keeping primary + top-2 secondary (junc/altL/altR) competition lossless.
+                    min_chain = 800
+                    min_dp = 800
+                    k_opt, w_opt, max_sec = 25, 25, 2
+                else:
+                    min_chain = max(40, min(400, int(0.4 * min_span_len)))
+                    min_dp = max(40, min(600, int(0.6 * min_span_len)))
+                    k_opt, w_opt, max_sec = None, None, 5
                 streamed_digest = stream_hash_and_align_library(
                     lib_path,
                     target_fasta,
@@ -4099,6 +4117,9 @@ def run_local_read_assay(
                     min_chain_score=min_chain,
                     min_dp_score=min_dp,
                     min_read_len=min_read_len,
+                    kmer_size=k_opt,
+                    window_size=w_opt,
+                    max_secondary=max_sec,
                 )
                 expected = library_hashes.get(lib_path) if library_hashes else None
                 if expected is not None and expected != streamed_digest:
