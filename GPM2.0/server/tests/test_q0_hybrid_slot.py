@@ -1987,6 +1987,8 @@ class WideBracketIntraAndOntFallbackTests(unittest.TestCase):
                 )
                 # HiFi pass (unpowered) + ONT fallback pass (powered) = 2 calls!
                 self.assertEqual(stream_spy.call_count, 2)
+                self.assertEqual(stream_spy.call_args_list[0].kwargs.get("min_read_len", 0), 0)
+                self.assertEqual(stream_spy.call_args_list[1].kwargs.get("min_read_len"), 10_586)
 
             assert cert is not None
             self.assertEqual(
@@ -2183,6 +2185,120 @@ class WideBracketIntraAndOntFallbackTests(unittest.TestCase):
             )
             self.assertFalse(m_lc.powered)
             self.assertEqual(m_lc.repeat_breaker_reason, "homologous_repeat_shoulders")
+
+    def test_ont_fallback_short_read_prefilter_preserves_full_sha_and_drops_short_reads(self):
+        """Streaming min_read_len pre-filter (both Python fallback and sibling seqkit path)
+        must drop reads shorter than min_read_len before minimap2 while preserving the exact
+        SHA-256 of the full raw read file and passing min_read_len during ONT fallback.
+        """
+        import gzip
+        import shlex
+        import stat
+        from server.tools.lgz_core.q0_chimera_assay import (
+            _FastxLengthFilter,
+            stream_hash_and_align_library,
+        )
+
+        # 1. Incremental _FastxLengthFilter handles arbitrary chunk splits for both FASTQ & multi-line FASTA
+        fq_raw = (
+            b"@short_fq\n" + (b"A" * 50) + b"\n+\n" + (b"I" * 50) + b"\n"
+            b"@long_fq\n" + (b"C" * 120) + b"\n+\n" + (b"I" * 120) + b"\n"
+        )
+        flt_fq = _FastxLengthFilter(100)
+        chunks_fq = [flt_fq.feed(fq_raw[i : i + 17]) for i in range(0, len(fq_raw), 17)]
+        chunks_fq.append(flt_fq.flush())
+        filtered_fq = b"".join(chunks_fq)
+        self.assertNotIn(b"@short_fq", filtered_fq)
+        self.assertIn(b"@long_fq", filtered_fq)
+
+        fa_raw = (
+            b">short_fa\n" + (b"A" * 40) + b"\n" + (b"G" * 40) + b"\n"
+            b">long_fa\n" + (b"T" * 60) + b"\n" + (b"C" * 60) + b"\n"
+        )
+        flt_fa = _FastxLengthFilter(100)
+        chunks_fa = [flt_fa.feed(fa_raw[i : i + 13]) for i in range(0, len(fa_raw), 13)]
+        chunks_fa.append(flt_fa.flush())
+        filtered_fa = b"".join(chunks_fa)
+        self.assertNotIn(b">short_fa", filtered_fa)
+        self.assertIn(b">long_fa", filtered_fa)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target_fa = root / "target.fa"
+            target_fa.write_text(">t1\n" + ("A" * 200) + "\n", encoding="utf-8")
+
+            # Fake minimap2 that records exact stdin bytes received into a capture file
+            seen_py = root / "seen_py.txt"
+            fake_mm2 = root / "bin_py" / "minimap2"
+            fake_mm2.parent.mkdir(parents=True, exist_ok=True)
+            fake_mm2.write_text(
+                f"#!/bin/sh\ncat > {shlex.quote(str(seen_py))}\n",
+                encoding="utf-8",
+            )
+            fake_mm2.chmod(fake_mm2.stat().st_mode | stat.S_IXUSR)
+
+            # Test both uncompressed FASTQ and gzipped FASTA via Python fallback (no seqkit)
+            raw_fq = root / "reads.fq"
+            raw_fq.write_bytes(fq_raw)
+            gz_fa = root / "reads.fa.gz"
+            with gzip.open(gz_fa, "wb") as gz_out:
+                gz_out.write(fa_raw)
+
+            with mock.patch.object(q0_chimera_assay, "_resolve_seqkit", return_value=None):
+                digest_fq = stream_hash_and_align_library(
+                    raw_fq,
+                    target_fa,
+                    root / "out_fq.paf",
+                    preset="map-ont",
+                    threads=2,
+                    minimap2_bin=str(fake_mm2),
+                    min_read_len=100,
+                )
+                self.assertEqual(digest_fq, sha256_file(raw_fq))
+                self.assertEqual(seen_py.read_bytes(), filtered_fq)
+
+                digest_gz = stream_hash_and_align_library(
+                    gz_fa,
+                    target_fa,
+                    root / "out_gz.paf",
+                    preset="map-ont",
+                    threads=2,
+                    minimap2_bin=str(fake_mm2),
+                    min_read_len=100,
+                )
+                self.assertEqual(digest_gz, sha256_file(gz_fa))
+                self.assertEqual(seen_py.read_bytes(), filtered_fa)
+
+            # Test sibling seqkit resolution & invocation path (uses fake seqkit next to fake minimap2)
+            seen_sk = root / "seen_sk.txt"
+            sk_args = root / "sk_args.txt"
+            bin_sk = root / "bin_sk"
+            bin_sk.mkdir(parents=True, exist_ok=True)
+            fake_mm2_sk = bin_sk / "minimap2"
+            fake_mm2_sk.write_text(
+                f"#!/bin/sh\ncat > {shlex.quote(str(seen_sk))}\n",
+                encoding="utf-8",
+            )
+            fake_mm2_sk.chmod(fake_mm2_sk.stat().st_mode | stat.S_IXUSR)
+            fake_seqkit = bin_sk / "seqkit"
+            fake_seqkit.write_text(
+                f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {shlex.quote(str(sk_args))}\ncat\n",
+                encoding="utf-8",
+            )
+            fake_seqkit.chmod(fake_seqkit.stat().st_mode | stat.S_IXUSR)
+
+            digest_sk = stream_hash_and_align_library(
+                raw_fq,
+                target_fa,
+                root / "out_sk.paf",
+                preset="map-ont",
+                threads=16,
+                minimap2_bin=str(fake_mm2_sk),
+                min_read_len=15_000,
+            )
+            self.assertEqual(digest_sk, sha256_file(raw_fq))
+            self.assertEqual(seen_sk.read_bytes(), fq_raw)
+            self.assertEqual(sk_args.read_text(encoding="utf-8").splitlines(), ["seq", "-m", "15000", "-j", "2"])
 
 
 if __name__ == "__main__":

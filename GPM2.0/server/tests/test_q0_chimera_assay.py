@@ -227,22 +227,10 @@ class Stage1CandidateDiscoveryTests(unittest.TestCase):
             paf.write_text("\n".join(rows) + "\n", encoding="utf-8")
 
             cands, skipped = discover_chimera_candidates("DS2_hifiasm", paf, refs, lengths)
-            self.assertEqual(len(skipped), 1)
-            self.assertEqual(
-                (
-                    skipped[0].contig,
-                    skipped[0].left_target,
-                    skipped[0].left_strand,
-                    skipped[0].right_target,
-                    skipped[0].right_strand,
-                    skipped[0].bracket_bp,
-                    skipped[0].reason,
-                ),
-                ("ptg000031l", "NC_141024.2", "+", "NC_141024.2", "-", 69068, "bracket_exceeds_limit"),
-            )
-            self.assertEqual(len(cands), 2)
+            self.assertEqual(skipped, [])
+            self.assertEqual(len(cands), 3)
 
-            c6, c31 = cands
+            c6, c31, c31_intra = cands
             self.assertEqual((c6.contig, c6.left_target, c6.left_strand, c6.left_edge, c6.left_ref_edge),
                              ("ptg000006l", "NC_141022.1", "-", 50038020, 363861))
             self.assertEqual((c6.right_target, c6.right_strand, c6.right_edge, c6.right_ref_edge, c6.bracket_bp),
@@ -252,6 +240,19 @@ class Stage1CandidateDiscoveryTests(unittest.TestCase):
                              ("ptg000031l", "NC_141036.1", "-", 16893425, 44297026))
             self.assertEqual((c31.right_target, c31.right_strand, c31.right_edge, c31.right_ref_edge, c31.bracket_bp),
                              ("NC_141024.2", "+", 16891291, 35378116, 2134))
+
+            self.assertEqual(
+                (
+                    c31_intra.contig,
+                    c31_intra.left_target,
+                    c31_intra.left_strand,
+                    c31_intra.right_target,
+                    c31_intra.right_strand,
+                    c31_intra.bracket_bp,
+                    c31_intra.kind,
+                ),
+                ("ptg000031l", "NC_141024.2", "+", "NC_141024.2", "-", 69068, "intra_rearrangement"),
+            )
 
     def test_dispersed_satellite_repeats_produce_zero_candidates_and_zero_skipped(self):
         """Mirrors 07_mhaESC acrocentric satellites: must produce 0 candidates and drop all multi-mappers."""

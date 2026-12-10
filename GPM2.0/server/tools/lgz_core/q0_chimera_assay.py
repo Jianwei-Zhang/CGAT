@@ -151,6 +151,8 @@ class AssayConfig:
     outward_control_min_complexity: float = 0.50
     max_candidate_hits: int = 25_000
     max_control_depth: int = 500
+    ont_fallback_min_read_len: int = 15_000
+    ont_direct_min_bracket_bp: int = 30_000
     stream_chunk_bytes: int = 16 << 20
     stream_queue_chunks: int = 4
 
@@ -3135,6 +3137,96 @@ def _send_sentinel(
                     pass
 
 
+def _resolve_seqkit(minimap2_bin: str) -> str | None:
+    """Resolve ``seqkit`` from minimap2's sibling bin directory first, then ``PATH``."""
+    try:
+        sibling = Path(minimap2_bin).resolve().parent / "seqkit"
+        if _is_executable_file(sibling):
+            return str(sibling)
+    except OSError:
+        pass
+    found = shutil.which("seqkit")
+    return str(Path(found).resolve()) if found else None
+
+
+class _FastxLengthFilter:
+    """Incremental streaming FASTA/FASTQ length filter (fallback when ``seqkit`` is absent)."""
+
+    def __init__(self, min_len: int) -> None:
+        self.min_len = max(0, int(min_len))
+        self._mode: str | None = None  # "fastq" | "fasta"
+        self._partial = b""
+        self._fq_buf: list[bytes] = []
+        self._fa_header: bytes | None = None
+        self._fa_lines: list[bytes] = []
+        self._fa_len = 0
+
+    def _process_line(self, line: bytes, out: list[bytes]) -> None:
+        if self._mode is None:
+            stripped = line.lstrip()
+            if not stripped:
+                return
+            if stripped.startswith(b"@"):
+                self._mode = "fastq"
+            elif stripped.startswith(b">"):
+                self._mode = "fasta"
+            else:
+                out.append(line)
+                return
+
+        if self._mode == "fastq":
+            self._fq_buf.append(line)
+            if len(self._fq_buf) == 4:
+                seq_line = self._fq_buf[1]
+                if len(seq_line.rstrip(b"\r\n")) >= self.min_len:
+                    out.extend(self._fq_buf)
+                self._fq_buf.clear()
+            return
+
+        # FASTA mode (supports single- and multi-line records)
+        if line.startswith(b">"):
+            if self._fa_header is not None and self._fa_len >= self.min_len:
+                out.append(self._fa_header)
+                out.extend(self._fa_lines)
+            self._fa_header = line
+            self._fa_lines = []
+            self._fa_len = 0
+        elif self._fa_header is not None:
+            self._fa_lines.append(line)
+            self._fa_len += len(line.rstrip(b"\r\n"))
+
+    def feed(self, chunk: bytes) -> bytes:
+        if self.min_len <= 0 or not chunk:
+            return chunk
+        data = self._partial + chunk
+        lines = data.splitlines(keepends=True)
+        if lines and not lines[-1].endswith(b"\n"):
+            self._partial = lines.pop()
+        else:
+            self._partial = b""
+        out: list[bytes] = []
+        for line in lines:
+            self._process_line(line, out)
+        return b"".join(out)
+
+    def flush(self) -> bytes:
+        if self.min_len <= 0:
+            return b""
+        out: list[bytes] = []
+        if self._partial:
+            self._process_line(self._partial, out)
+            self._partial = b""
+        if self._mode == "fasta" and self._fa_header is not None:
+            if self._fa_len >= self.min_len:
+                out.append(self._fa_header)
+                out.extend(self._fa_lines)
+            self._fa_header = None
+            self._fa_lines = []
+            self._fa_len = 0
+        self._fq_buf.clear()
+        return b"".join(out)
+
+
 def stream_hash_and_align_library(
     read_path: Path,
     target_fasta: Path,
@@ -3149,12 +3241,15 @@ def stream_hash_and_align_library(
     queue_chunks: int = 4,
     min_chain_score: int = 400,
     min_dp_score: int = 600,
+    min_read_len: int = 0,
 ) -> str:
     """Stream ``read_path`` with decoupled async SHA-256 + multi-core decompression into minimap2.
 
     Uses ``-c`` for exact base-level identity (``nm / al``), ``-m`` / ``-s`` to reject
     short dispersed SINE/LINE repeat seeds before DP alignment, and memory-aware ``-K``
-    batch sizing.
+    batch sizing. When ``min_read_len > 0``, filters shorter reads before ``minimap2``
+    (via ``seqkit seq -m`` when available, or a streaming Python FASTA/FASTQ fallback)
+    while still computing the exact SHA-256 of the full raw read file.
     Auto-selects the fastest available decompressor (``bgzip -@`` for BGZF,
     ``rapidgzip -P`` / ``igzip`` / ``pigz`` / ``gzip`` / Python ``zlib`` for gzip,
     ``samtools fasta -@`` for BAM/CRAM, or direct streaming for uncompressed FASTA/FASTQ).
@@ -3166,6 +3261,7 @@ def stream_hash_and_align_library(
 
     mm2_err_path = out_paf.with_suffix(".mm2.stderr.log")
     stage_err_path = out_paf.with_suffix(".stage.stderr.log")
+    filter_err_path = out_paf.with_suffix(".filter.stderr.log")
     batch_size = choose_minimap2_batch_size(memory_gb)
 
     with read_path.open("rb") as probe:
@@ -3180,6 +3276,19 @@ def stream_hash_and_align_library(
         samtools_bin=samtools_bin,
     )
     use_python_zlib = mode_name == "zlib"
+
+    min_len = max(0, int(min_read_len))
+    filter_cmd: list[str] | None = None
+    use_python_filter = False
+    if min_len > 0:
+        seqkit_bin = _resolve_seqkit(mm2)
+        if seqkit_bin is not None:
+            filter_threads = min(2, max(1, int(threads) // 8))
+            if mm2_threads > filter_threads:
+                mm2_threads = max(1, mm2_threads - filter_threads)
+            filter_cmd = [seqkit_bin, "seq", "-m", str(min_len), "-j", str(filter_threads)]
+        else:
+            use_python_filter = True
 
     mm2_cmd = [
         mm2,
@@ -3209,6 +3318,7 @@ def stream_hash_and_align_library(
         assert stage_cmd is not None
         hash_errors: list[BaseException] = []
         hash_result: list[str] = []
+        filter_errors: list[BaseException] = []
 
         def _file_hash_worker() -> None:
             h = hashlib.sha256()
@@ -3224,9 +3334,17 @@ def stream_hash_and_align_library(
                 hash_errors.append(exc)
 
         hash_thread = threading.Thread(target=_file_hash_worker, name="chimera-sha256", daemon=True)
+        filter_thread: threading.Thread | None = None
         stage_proc: subprocess.Popen[bytes] | None = None
+        filter_proc: subprocess.Popen[bytes] | None = None
         mm2_proc: subprocess.Popen[bytes] | None = None
-        with out_paf.open("wb") as paf_out, mm2_err_path.open("wb") as mm2_err, stage_err_path.open("wb") as stage_err:
+        filter_rc = 0
+        with (
+            out_paf.open("wb") as paf_out,
+            mm2_err_path.open("wb") as mm2_err,
+            stage_err_path.open("wb") as stage_err,
+            filter_err_path.open("wb") as filter_err,
+        ):
             try:
                 hash_thread.start()
                 stage_proc = subprocess.Popen(
@@ -3234,31 +3352,110 @@ def stream_hash_and_align_library(
                     stdout=subprocess.PIPE,
                     stderr=stage_err,
                 )
-                mm2_proc = subprocess.Popen(
-                    mm2_cmd,
-                    stdin=stage_proc.stdout,
-                    stdout=paf_out,
-                    stderr=mm2_err,
-                )
                 assert stage_proc.stdout is not None
-                stage_proc.stdout.close()
+                if filter_cmd is not None:
+                    filter_proc = subprocess.Popen(
+                        filter_cmd,
+                        stdin=stage_proc.stdout,
+                        stdout=subprocess.PIPE,
+                        stderr=filter_err,
+                    )
+                    stage_proc.stdout.close()
+                    assert filter_proc.stdout is not None
+                    mm2_proc = subprocess.Popen(
+                        mm2_cmd,
+                        stdin=filter_proc.stdout,
+                        stdout=paf_out,
+                        stderr=mm2_err,
+                    )
+                    filter_proc.stdout.close()
+                elif use_python_filter:
+                    mm2_proc = subprocess.Popen(
+                        mm2_cmd,
+                        stdin=subprocess.PIPE,
+                        stdout=paf_out,
+                        stderr=mm2_err,
+                    )
+                    assert mm2_proc.stdin is not None
+                    src_pipe = stage_proc.stdout
+                    dst_pipe = mm2_proc.stdin
+
+                    def _py_filter_pump() -> None:
+                        flt = _FastxLengthFilter(min_len)
+                        broken = False
+                        try:
+                            while True:
+                                buf = src_pipe.read(chunk_bytes)
+                                if not buf:
+                                    break
+                                if broken:
+                                    continue
+                                out_bytes = flt.feed(buf)
+                                if out_bytes:
+                                    try:
+                                        dst_pipe.write(out_bytes)
+                                    except BrokenPipeError:
+                                        broken = True
+                            if not broken:
+                                tail = flt.flush()
+                                if tail:
+                                    try:
+                                        dst_pipe.write(tail)
+                                    except BrokenPipeError:
+                                        pass
+                        except BaseException as exc:
+                            filter_errors.append(exc)
+                        finally:
+                            try:
+                                src_pipe.close()
+                            except OSError:
+                                pass
+                            try:
+                                dst_pipe.close()
+                            except OSError:
+                                pass
+
+                    filter_thread = threading.Thread(
+                        target=_py_filter_pump, name="chimera-lenfilter", daemon=True
+                    )
+                    filter_thread.start()
+                else:
+                    mm2_proc = subprocess.Popen(
+                        mm2_cmd,
+                        stdin=stage_proc.stdout,
+                        stdout=paf_out,
+                        stderr=mm2_err,
+                    )
+                    stage_proc.stdout.close()
+
                 mm2_rc = mm2_proc.wait()
+                if filter_thread is not None:
+                    filter_thread.join()
+                filter_rc = filter_proc.wait() if filter_proc is not None else 0
                 stage_rc = stage_proc.wait()
             except BaseException:
-                for proc in (stage_proc, mm2_proc):
+                for proc in (stage_proc, filter_proc, mm2_proc):
                     if proc is not None and proc.poll() is None:
                         proc.kill()
                         proc.wait()
                 raise
             finally:
+                if filter_thread is not None and filter_thread.is_alive():
+                    filter_thread.join()
                 if hash_thread.is_alive():
                     hash_thread.join()
 
         if hash_errors:
             raise hash_errors[0]
+        if filter_errors:
+            raise filter_errors[0]
         if stage_rc != 0:
             raise Q0EvidenceError(
                 f"read streaming stage ({mode_name}) failed ({stage_rc}) for {read_path.name}: {_tail_text(stage_err_path)}"
+            )
+        if filter_rc != 0:
+            raise Q0EvidenceError(
+                f"read length filter failed ({filter_rc}) for {read_path.name}: {_tail_text(filter_err_path)}"
             )
         if mm2_rc != 0:
             raise Q0EvidenceError(
@@ -3274,11 +3471,21 @@ def stream_hash_and_align_library(
     abort_event = threading.Event()
     hash_errors = []
     pipe_errors: list[BaseException] = []
+    filter_errors = []
     hash_result = []
 
-    with read_path.open("rb") as src, out_paf.open("wb") as paf_out, mm2_err_path.open("wb") as mm2_err, stage_err_path.open("wb") as stage_err:
+    with (
+        read_path.open("rb") as src,
+        out_paf.open("wb") as paf_out,
+        mm2_err_path.open("wb") as mm2_err,
+        stage_err_path.open("wb") as stage_err,
+        filter_err_path.open("wb") as filter_err,
+    ):
         stage_proc = None
+        filter_proc = None
         mm2_proc = None
+        filter_thread = None
+        filter_rc = 0
         try:
             if stage_cmd is not None:
                 stage_proc = subprocess.Popen(
@@ -3287,25 +3494,111 @@ def stream_hash_and_align_library(
                     stdout=subprocess.PIPE,
                     stderr=stage_err,
                 )
-                mm2_proc = subprocess.Popen(
-                    mm2_cmd,
-                    stdin=stage_proc.stdout,
-                    stdout=paf_out,
-                    stderr=mm2_err,
-                )
                 assert stage_proc.stdout is not None
-                stage_proc.stdout.close()
+                if filter_cmd is not None:
+                    filter_proc = subprocess.Popen(
+                        filter_cmd,
+                        stdin=stage_proc.stdout,
+                        stdout=subprocess.PIPE,
+                        stderr=filter_err,
+                    )
+                    stage_proc.stdout.close()
+                    assert filter_proc.stdout is not None
+                    mm2_proc = subprocess.Popen(
+                        mm2_cmd,
+                        stdin=filter_proc.stdout,
+                        stdout=paf_out,
+                        stderr=mm2_err,
+                    )
+                    filter_proc.stdout.close()
+                elif use_python_filter:
+                    mm2_proc = subprocess.Popen(
+                        mm2_cmd,
+                        stdin=subprocess.PIPE,
+                        stdout=paf_out,
+                        stderr=mm2_err,
+                    )
+                    assert mm2_proc.stdin is not None
+                    src_pipe = stage_proc.stdout
+                    dst_pipe = mm2_proc.stdin
+
+                    def _py_stage_filter_pump() -> None:
+                        flt = _FastxLengthFilter(min_len)
+                        broken = False
+                        try:
+                            while True:
+                                buf = src_pipe.read(chunk_bytes)
+                                if not buf:
+                                    break
+                                if broken:
+                                    continue
+                                out_bytes = flt.feed(buf)
+                                if out_bytes:
+                                    try:
+                                        dst_pipe.write(out_bytes)
+                                    except BrokenPipeError:
+                                        broken = True
+                            if not broken:
+                                tail = flt.flush()
+                                if tail:
+                                    try:
+                                        dst_pipe.write(tail)
+                                    except BrokenPipeError:
+                                        pass
+                        except BaseException as exc:
+                            filter_errors.append(exc)
+                            abort_event.set()
+                        finally:
+                            try:
+                                src_pipe.close()
+                            except OSError:
+                                pass
+                            try:
+                                dst_pipe.close()
+                            except OSError:
+                                pass
+
+                    filter_thread = threading.Thread(
+                        target=_py_stage_filter_pump, name="chimera-lenfilter", daemon=True
+                    )
+                    filter_thread.start()
+                else:
+                    mm2_proc = subprocess.Popen(
+                        mm2_cmd,
+                        stdin=stage_proc.stdout,
+                        stdout=paf_out,
+                        stderr=mm2_err,
+                    )
+                    stage_proc.stdout.close()
                 sink = stage_proc.stdin
             else:
-                mm2_proc = subprocess.Popen(
-                    mm2_cmd,
-                    stdin=subprocess.PIPE,
-                    stdout=paf_out,
-                    stderr=mm2_err,
-                )
-                sink = mm2_proc.stdin
+                if filter_cmd is not None:
+                    filter_proc = subprocess.Popen(
+                        filter_cmd,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=filter_err,
+                    )
+                    assert filter_proc.stdout is not None
+                    mm2_proc = subprocess.Popen(
+                        mm2_cmd,
+                        stdin=filter_proc.stdout,
+                        stdout=paf_out,
+                        stderr=mm2_err,
+                    )
+                    filter_proc.stdout.close()
+                    sink = filter_proc.stdin
+                else:
+                    mm2_proc = subprocess.Popen(
+                        mm2_cmd,
+                        stdin=subprocess.PIPE,
+                        stdout=paf_out,
+                        stderr=mm2_err,
+                    )
+                    sink = mm2_proc.stdin
 
             assert sink is not None
+            inline_py_filter = use_python_filter and stage_cmd is None
 
             def _hash_worker() -> None:
                 h = hashlib.sha256()
@@ -3323,6 +3616,7 @@ def stream_hash_and_align_library(
             def _pipe_worker() -> None:
                 broken = False
                 decomp = zlib.decompressobj(16 + zlib.MAX_WBITS) if use_python_zlib else None
+                flt = _FastxLengthFilter(min_len) if inline_py_filter else None
                 try:
                     while True:
                         item = pipe_q.get()
@@ -3331,17 +3625,18 @@ def stream_hash_and_align_library(
                         if broken:
                             continue
                         try:
-                            if decomp is not None:
-                                out_bytes = decomp.decompress(item)
-                                if out_bytes:
-                                    sink.write(out_bytes)
-                            else:
-                                sink.write(item)
+                            out_bytes = decomp.decompress(item) if decomp is not None else item
+                            if flt is not None and out_bytes:
+                                out_bytes = flt.feed(out_bytes)
+                            if out_bytes:
+                                sink.write(out_bytes)
                         except BrokenPipeError:
                             broken = True
-                    if decomp is not None and not broken:
+                    if not broken:
                         try:
-                            tail = decomp.flush()
+                            tail = decomp.flush() if decomp is not None else b""
+                            if flt is not None:
+                                tail = (flt.feed(tail) if tail else b"") + flt.flush()
                             if tail:
                                 sink.write(tail)
                         except BrokenPipeError:
@@ -3379,21 +3674,32 @@ def stream_hash_and_align_library(
                 pipe_thread.join()
 
             mm2_rc = mm2_proc.wait()
+            if filter_thread is not None:
+                filter_thread.join()
+            filter_rc = filter_proc.wait() if filter_proc is not None else 0
             stage_rc = stage_proc.wait() if stage_proc is not None else 0
         except BaseException:
-            for proc in (stage_proc, mm2_proc):
+            for proc in (stage_proc, filter_proc, mm2_proc):
                 if proc is not None and proc.poll() is None:
                     proc.kill()
                     proc.wait()
+            if filter_thread is not None and filter_thread.is_alive():
+                filter_thread.join()
             raise
 
     if hash_errors:
         raise hash_errors[0]
     if pipe_errors:
         raise pipe_errors[0]
+    if filter_errors:
+        raise filter_errors[0]
     if stage_rc != 0:
         raise Q0EvidenceError(
             f"read streaming stage ({mode_name}) failed ({stage_rc}) for {read_path.name}: {_tail_text(stage_err_path)}"
+        )
+    if filter_rc != 0:
+        raise Q0EvidenceError(
+            f"read length filter failed ({filter_rc}) for {read_path.name}: {_tail_text(filter_err_path)}"
         )
     if mm2_rc != 0:
         raise Q0EvidenceError(
@@ -3447,6 +3753,7 @@ def run_local_read_assay(
     assay_config: AssayConfig | None = None,
     minimap2_bin: str = "minimap2",
     samtools_bin: str = "samtools",
+    min_read_len: int = 0,
 ) -> list[AssayMetrics]:
     """Stage 3: Run concurrent single-pass streaming local minimap2 read assay for all candidates."""
     if not assessments:
@@ -3541,6 +3848,7 @@ def run_local_read_assay(
                     queue_chunks=cfg.stream_queue_chunks,
                     min_chain_score=min_chain,
                     min_dp_score=min_dp,
+                    min_read_len=min_read_len,
                 )
                 expected = library_hashes.get(lib_path) if library_hashes else None
                 if expected is not None and expected != streamed_digest:
@@ -3982,9 +4290,25 @@ def generate_q0_breakpoints_certificate(
     if selected and not resolved_mm2:
         raise Q0EvidenceError("minimap2 executable not found")
 
-    assays = (
-        run_local_read_assay(
-            selected,
+    direct_ont_set = (
+        {
+            i
+            for i, assessment in enumerate(selected)
+            if (
+                assessment.candidate.is_wide_bracket
+                and assessment.candidate.bracket_bp > acfg.ont_direct_min_bracket_bp
+                and not assessment.shared_junction
+                and len(assessment.distinct_opposing_methods) >= 2
+            )
+        }
+        if (selected and ont_reads)
+        else set()
+    )
+    hifi_indices = [i for i in range(len(selected)) if i not in direct_ont_set]
+    assays_opt: list[AssayMetrics | None] = [None] * len(selected)
+    if hifi_indices:
+        hifi_assays = run_local_read_assay(
+            [selected[i] for i in hifi_indices],
             read_libraries,
             fasta_paths=fa_paths,
             fai_paths=fai_map,
@@ -3998,28 +4322,42 @@ def generate_q0_breakpoints_certificate(
             minimap2_bin=resolved_mm2 or "minimap2",
             samtools_bin=samtools_bin,
         )
-        if selected
-        else []
-    )
+        for orig_idx, hifi_metrics in zip(hifi_indices, hifi_assays):
+            assays_opt[orig_idx] = hifi_metrics
+
     if selected and ont_reads:
         ont_fallback_indices = [
             i
-            for i, (assessment, metrics) in enumerate(zip(selected, assays))
+            for i, assessment in enumerate(selected)
             if (
-                not metrics.powered
-                and metrics.repeat_breaker_reason is None
-                and assessment.candidate.is_wide_bracket
-                and (
-                    assessment.candidate.bracket_bp > MAX_BRACKET_BP
-                    or metrics.outward_control_rescued
-                    or assessment.candidate.bracket_bp >= 5_000
+                i in direct_ont_set
+                or (
+                    assays_opt[i] is not None
+                    and not assays_opt[i].powered
+                    and assays_opt[i].repeat_breaker_reason is None
+                    and assessment.candidate.is_wide_bracket
+                    and (
+                        assessment.candidate.bracket_bp > MAX_BRACKET_BP
+                        or assays_opt[i].outward_control_rescued
+                        or assessment.candidate.bracket_bp >= 5_000
+                    )
+                    and not assessment.shared_junction
+                    and len(assessment.distinct_opposing_methods) >= 2
                 )
-                and not assessment.shared_junction
-                and len(assessment.distinct_opposing_methods) >= 2
             )
         ]
         if ont_fallback_indices:
             ont_work_dir = (work_dir / "ont_wide_bracket") if work_dir is not None else None
+            span_anchor = min(acfg.min_anchor_bp, acfg.min_span_anchor_bp)
+            min_span_capable = min(
+                selected[i].candidate.bracket_bp + 2 * span_anchor
+                for i in ont_fallback_indices
+            )
+            ont_min_read_len = (
+                min(min_span_capable, acfg.ont_fallback_min_read_len)
+                if acfg.ont_fallback_min_read_len > 0
+                else 0
+            )
             ont_assays = run_local_read_assay(
                 [selected[i] for i in ont_fallback_indices],
                 ont_reads,
@@ -4034,10 +4372,12 @@ def generate_q0_breakpoints_certificate(
                 assay_config=acfg,
                 minimap2_bin=resolved_mm2 or "minimap2",
                 samtools_bin=samtools_bin,
+                min_read_len=ont_min_read_len,
             )
             for orig_idx, ont_metrics in zip(ont_fallback_indices, ont_assays):
-                if ont_metrics.powered:
-                    assays[orig_idx] = ont_metrics
+                if assays_opt[orig_idx] is None or ont_metrics.powered:
+                    assays_opt[orig_idx] = ont_metrics
+    assays = [m for m in assays_opt if m is not None]
     cert = build_breakpoint_certificate(
         selected,
         assays,
