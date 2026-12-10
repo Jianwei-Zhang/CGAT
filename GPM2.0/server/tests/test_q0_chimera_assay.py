@@ -809,6 +809,7 @@ class Stage3ScoringAndRepeatBreakerTests(unittest.TestCase):
     def test_wide_bracket_outward_control_centers_away_from_breakpoint_and_ont_control_clip(self):
         from server.tools.lgz_core.q0_chimera_assay import (
             CandidateJunction,
+            _find_nonhomologous_outward_cis_controls,
             _find_outward_cis_control,
             score_junction_alignments,
         )
@@ -850,6 +851,14 @@ class Stage3ScoringAndRepeatBreakerTests(unittest.TestCase):
         self.assertEqual(mid_l, 75_000)
         self.assertEqual(len(w_r), 150_000)
         self.assertEqual(mid_r, 75_000)
+
+        # Paired non-homologous outward control rescue (triggered by homologous_repeat_shoulders)
+        # must also prefer centered (75k, 75k) over uncentered (25k, 25k) in the breakpoint shadow.
+        paired = _find_nonhomologous_outward_cis_controls(
+            cand, left_bound=0, right_bound=len(seq), cfg=cfg, sequences=seqs, fasta_paths={}, fai_paths=None, fai_cache={}
+        )
+        assert paired is not None
+        self.assertEqual((paired[0][1], paired[1][1]), (75_000, 75_000))
 
         # Short arm fallback (< half_win) must still locate an outward control without failing.
         short_cand = CandidateJunction(

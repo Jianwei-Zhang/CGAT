@@ -2229,12 +2229,21 @@ def _find_nonhomologous_outward_cis_controls(
         return None
 
     pairs = [
-        (l_off + r_off, max(l_off, r_off), l_off, r_off, l_idx, r_idx)
-        for l_idx, (l_off, _ls, _lm, _lk) in enumerate(left_cands)
-        for r_idx, (r_off, _rs, _rm, _rk) in enumerate(right_cands)
+        (
+            (0 if min(l_mid, len(l_seq) - l_mid) >= (len(l_seq) // 2 - 1) else 1)
+            + (0 if min(r_mid, len(r_seq) - r_mid) >= (len(r_seq) // 2 - 1) else 1),
+            l_off + r_off,
+            max(l_off, r_off),
+            l_off,
+            r_off,
+            l_idx,
+            r_idx,
+        )
+        for l_idx, (l_off, l_seq, l_mid, _lk) in enumerate(left_cands)
+        for r_idx, (r_off, r_seq, r_mid, _rk) in enumerate(right_cands)
     ]
     pairs.sort()
-    for _sum_off, _max_off, _l_off, _r_off, l_idx, r_idx in pairs:
+    for _uncentered, _sum_off, _max_off, _l_off, _r_off, l_idx, r_idx in pairs:
         _lo, l_seq, l_mid, l_kmers = left_cands[l_idx]
         _ro, r_seq, r_mid, r_kmers = right_cands[r_idx]
         if _kmer_cross_overlap(l_kmers, r_kmers) < cfg.max_cross_shoulder_overlap:
