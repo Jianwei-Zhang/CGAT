@@ -327,8 +327,11 @@ class ModeBCReportUITests(unittest.TestCase):
                 self.assertIn('data-comparison-mode="external"', html)
                 self.assertIn("外部参考对照：Zm-B73-v5", html)
                 self.assertIn("External comparison: Zm-B73-v5", html)
-                self.assertIn("从头合成 Q0 (按 Mode B 跳过)", html)
-                self.assertIn("自备骨架 Q0 → LGZ 精修基线", html)
+                self.assertIn('data-topo-group="lgz"', html)
+                self.assertIn("Step 1 局部补洞", html)
+                self.assertIn("Step 2 结构修补", html)
+                self.assertIn("Step 3 端粒补齐", html)
+                self.assertIn("自备骨架 → LGZ 整合", html)
 
                 # 2. Mode B accurate 01 Input Data (no Reference mislabel, no duplicate cgat_backbone primary)
                 inp_chunk = html.split('id="inputs"', 1)[1].split("</section>", 1)[0]
@@ -399,12 +402,12 @@ class ModeBCReportUITests(unittest.TestCase):
                     self.assertIn("Mode C · Direct Backbone Refinement (No LGZ)", html)
                     self.assertIn('data-comparison-mode="self_backbone"', html)
                     self.assertIn("自身骨架坐标对照（非外部独立验证）", html)
-                    self.assertIn("LGZ 组装修补 (按 Mode C 跳过)", html)
+                    self.assertIn("LGZ 整合 (按 Mode C 跳过)", html)
 
-                    # 2. P1 rail has Input Backbone (no misleading q1/q2/q3 LGZ buttons or LGZ-only badge)
+                    # 2. P1 rail has User Backbone Input (no misleading q1/q2/q3 LGZ buttons or LGZ-only badge)
                     ov_chunk = html.split('id="assembly-overview"', 1)[1].split("</section>", 1)[0]
-                    self.assertIn("初始骨架", ov_chunk)
-                    self.assertIn("Input Backbone", ov_chunk)
+                    self.assertIn("自备骨架输入", ov_chunk)
+                    self.assertIn("User Backbone Input", ov_chunk)
                     self.assertNotIn("LGZ-only", ov_chunk)
                     self.assertNotIn('data-ov-stage="q1"', ov_chunk)
                     self.assertNotIn('data-ov-stage="q2"', ov_chunk)
@@ -561,13 +564,13 @@ class ModeBCReportUITests(unittest.TestCase):
                 self.assertNotIn("初始骨架 / Input backbone", out_html)
                 self.assertIn('id="backbone-entry-mode"', out_html)
                 if mode == "C":
-                    self.assertIn("Mode C Direct Input Backbone", out_html)
+                    self.assertIn("Mode C Direct User Backbone", out_html)
                     self.assertIn("Mode C · 自备骨架直通精修入口（跳过 LGZ）", out_html)
-                    self.assertIn("Direct Input Backbone Baseline (LGZ Steps 1–3 Skipped)", out_html)
+                    self.assertIn("Direct User Backbone Baseline (LGZ Steps 1–3 Skipped)", out_html)
                     self.assertIn("Initial backbone comparison, not independent reference validation", out_html)
                 else:
-                    self.assertIn("Mode B User Backbone + Donor LGZ Baseline", out_html)
-                    self.assertIn("Mode B · 自备骨架 + 供体 LGZ 修补入口", out_html)
+                    self.assertIn("Mode B User Backbone + LGZ Integration Baseline", out_html)
+                    self.assertIn("Mode B · 自备骨架 + LGZ 整合入口", out_html)
                     self.assertIn("External comparison reference: ExtGenome", out_html)
 
     def test_real_server_run_mode_b_and_mode_c_html_outputs(self):
@@ -595,7 +598,7 @@ class ModeBCReportUITests(unittest.TestCase):
                     ("final-path", "08"),
                 ],
             )
-            self.assertIn("Mode B · 自备骨架 + 供体 LGZ 修补入口", lgz_b)
+            self.assertIn("Mode B · 自备骨架 + LGZ 整合入口", lgz_b)
 
         with tempfile.TemporaryDirectory() as tmp_c:
             root_c = job(Path(tmp_c), mode="C", external=False)

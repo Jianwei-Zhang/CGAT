@@ -200,11 +200,12 @@ const bucketMeta={
   rejected:['未通过准入','Rejected','is-err'],
 };
 const q3Map={
-  already_present:['Q3 已有端粒','Present in q3'],
-  extended:['LGZ Step3 已延伸','Extended in LGZ step3'],
-  missing:['Q3 缺失待补','Missing in q3'],
-  unresolved:['Q3 未解决','Unresolved in q3'],
-  absent:['Q3 未检出','Absent in q3'],
+  already_present:['精修前已有端粒','Present Pre-Refine'],
+  recovered:['LGZ Step 3 已补齐','Recovered in LGZ Step 3'],
+  extended:['LGZ Step 3 已延伸','Extended in LGZ Step 3'],
+  missing:['精修前缺失待补','Missing Pre-Refine'],
+  unresolved:['精修前未解决','Unresolved Pre-Refine'],
+  absent:['精修前未检出','Absent Pre-Refine'],
 };
 const tierMap={
   multi_molecule:['多分子独立佐证','Multi-molecule corroborated'],
@@ -305,7 +306,7 @@ function renderMatrix(){
   const thead=node('thead'), htr=node('tr');
   const thC=node('th');thC.append(bi('染色体','Chromosome'));
   const thS=node('th');thS.append(bi('末端','End'));
-  const thB=node('th');thB.append(bi('基线 (q3)','Baseline (q3)'));
+  const thB=node('th');thB.append(bi('精修前状态','Pre-Refinement Status'));
   htr.append(thC,thS,thB);
   tools.forEach(t=>{
     const th=node('th','is-tool');
@@ -403,7 +404,7 @@ function buildTelSvg(endObj,rec,toolInfo){
   svg.append(defs);
 
   // Track labels
-  svg.append(svgEl('text',{x:10,y:40,'font-size':'11.5','font-weight':'600',fill:'var(--text-secondary)'},zh?'q3 / 输入基线端':'q3 / Input end'));
+  svg.append(svgEl('text',{x:10,y:40,'font-size':'11.5','font-weight':'600',fill:'var(--text-secondary)'},zh?'精修前基线端':'Pre-refine end'));
   svg.append(svgEl('text',{x:10,y:96,'font-size':'11.5','font-weight':'600',fill:'var(--text-secondary)'},toolInfo?toolInfo.name:(zh?'工具原生证据':'Native evidence')));
   svg.append(svgEl('text',{x:10,y:152,'font-size':'11.5','font-weight':'600',fill:'var(--text-primary)'},zh?'交付端':'Delivered end'));
 
@@ -669,7 +670,8 @@ function openTelInspector(panel,chrName,side,preferredTool){
     // Structured KV grid
     const kv=node('div','tel-ov-kv-grid');
     addKv(kv,'判定结论 (decision)','Admission decision',`${rec.decision||'—'} · ${rec.native_status||'—'}`);
-    addKv(kv,'端粒状态 (q3 → final)','Telomere state (q3 → final)',`${q3Code} → ${rec.final_present===true?'+':(rec.final_present===false?'−':'—')}`);
+    const finMark=rec.final_present===true?'+':(rec.final_present===false?'−':'—');
+    addKv(kv,'端粒状态 (精修前 → 精修后)','Telomere state (Pre-Refine → Final)',bi(`${q3Pair[0]} → ${finMark}`,`${q3Pair[1]} → ${finMark}`));
     addKv(kv,'原生 / 采纳变化','Native / Admitted Δbp',`${nTxt}  /  ${aTxt}`);
     const supVal=rec.distinct_molecules!=null?`${fmt(rec.distinct_molecules)} (${rec.support_tier||'—'})`:(rec.support_tier||'—');
     addKv(kv,'分子支持 / 分级','Molecule support / Tier',supVal);
@@ -797,8 +799,8 @@ def _render_overview_card(
             "端粒精修",
             "Telomere Refinement",
             body,
-            sub_zh="q3 → Telomere",
-            sub_en="q3 → Telomere",
+            sub_zh="精修前基线 → 端粒精修",
+            sub_en="Pre-Refine Baseline → Telomere Refine",
         )
 
     census = comp.get("census") or {}
@@ -1051,8 +1053,8 @@ def _render_overview_card(
         "端粒精修",
         "Telomere Refinement",
         body,
-        sub_zh="q3 → Telomere",
-        sub_en="q3 → Telomere",
+        sub_zh="精修前基线 → 端粒精修",
+        sub_en="Pre-Refine Baseline → Telomere Refine",
         right=right_note,
     )
 

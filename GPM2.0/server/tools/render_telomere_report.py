@@ -66,11 +66,12 @@ REASON_EXPLANATIONS: dict[str, tuple[str, str]] = {
 }
 
 Q3_STATUS_LABELS: dict[str, tuple[str, str]] = {
-    "already_present": ("Q3 已有端粒", "Present in q3"),
-    "extended": ("LGZ Step3 已延伸", "Extended in LGZ step3"),
-    "missing": ("Q3 缺失待补", "Missing in q3"),
-    "unresolved": ("Q3 未解决", "Unresolved in q3"),
-    "absent": ("Q3 未检出", "Absent in q3"),
+    "already_present": ("精修前已有端粒", "Present Pre-Refine"),
+    "recovered": ("LGZ Step 3 已补齐", "Recovered in LGZ Step 3"),
+    "extended": ("LGZ Step 3 已延伸", "Extended in LGZ Step 3"),
+    "missing": ("精修前缺失待补", "Missing Pre-Refine"),
+    "unresolved": ("精修前未解决", "Unresolved Pre-Refine"),
+    "absent": ("精修前未检出", "Absent Pre-Refine"),
 }
 
 SUPPORT_TIER_LABELS: dict[str, tuple[str, str]] = {
@@ -395,7 +396,7 @@ TELOMERE_INSPECTOR_JS = r"""<script data-cgat-ui="1">
       detailPane.appendChild(svgBox);
 
       const kv=document.createElement('div');kv.className='tel-kv-grid';
-      addKv(kv,'Q3 初始状态 (q3_status)','Q3 initial status (q3_status)',`${zh?rec.q3_zh:rec.q3_en} (${rec.q3_status||'—'})`);
+      addKv(kv,'精修前状态','Pre-Refinement Status',`${zh?rec.q3_zh:rec.q3_en} (${rec.q3_status||'—'})`);
       addKv(kv,'父本端粒存在 / 待补目标','Parent motif / Target',`${rec.parent_present?(zh?'父本阳性':'Parent +'):(zh?'父本缺失':'Parent −')} · ${rec.target?(zh?'待修补目标':'Target end'):(zh?'非目标端':'Non-target')}`);
       addKv(kv,'规则匹配 (before → after)','Matched rules (before → after)',`${rec.before_rule_ids||'∅'} → ${rec.after_rule_ids||'∅'}`);
       addKv(kv,'原生延伸 vs 准入延伸','Native vs Admitted Δ bp',`${fmtSigned(rec.native_delta_bp)}  /  ${fmtSigned(rec.accepted_delta_bp)}`);
@@ -648,7 +649,7 @@ def render_tool_telomere_report(
         f'<div class="tel-kpi-card"><div class="tel-kpi-lbl">{bi("总染色体端数 (2N)", "Total Ends (2N)")}</div>'
         f'<div class="tel-kpi-val">{fmt_int(total_ends)}</div>'
         f'<div class="tel-kpi-sub">{bi(f"{len(chrom_order)} 条染色体双端", f"{len(chrom_order)} chromosomes (L/R)")}</div></div>'
-        f'<div class="tel-kpi-card"><div class="tel-kpi-lbl">{bi("Q3 待修补目标端数", "Q3 Target Ends")}</div>'
+        f'<div class="tel-kpi-card"><div class="tel-kpi-lbl">{bi("待修补目标端数", "Target Ends to Extend")}</div>'
         f'<div class="tel-kpi-val is-accent">{fmt_int(target_ends)}</div>'
         f'<div class="tel-kpi-sub">{bi(f"父本原有阳性 {before_pos} 端", f"{before_pos} already positive in parent")}</div></div>'
         f'<div class="tel-kpi-card"><div class="tel-kpi-lbl">{bi(f"{disp} 原生延伸端数", "Native Extended Ends")}</div>'
@@ -788,7 +789,7 @@ def render_tool_telomere_report(
         + '<div class="tel-table-wrap"><table class="tel-table"><thead><tr>'
         + f'<th>{bi("染色体", "Chr")}</th>'
         + f'<th>{bi("端点", "End")}</th>'
-        + f'<th>{bi("Q3 初始状态", "Q3 Status")}</th>'
+        + f'<th>{bi("精修前状态", "Pre-Refinement Status")}</th>'
         + f'<th>{bi("CGAT 准入结果", "Decision")}</th>'
         + f'<th>{bi("原生 Δ bp", "Native Δ bp")}</th>'
         + f'<th>{bi("采纳 Δ bp", "Admitted Δ bp")}</th>'
@@ -1025,7 +1026,7 @@ def render_telomere_comparison_report(
         + '<div class="tel-table-wrap"><table class="tel-table"><thead><tr>'
         + f'<th>{bi("染色体", "Chr")}</th>'
         + f'<th>{bi("端点", "End")}</th>'
-        + f'<th>{bi("Q3 初始状态", "Q3 Status")}</th>'
+        + f'<th>{bi("精修前状态", "Pre-Refinement Status")}</th>'
         + tool_ths
         + f'<th>{bi("默认推荐采纳", "Server Default")}</th>'
         + "</tr></thead><tbody>"
@@ -1077,13 +1078,13 @@ def render_zero_gap_degap_report(
         + "</div>"
         + callout(
             bi(
-                "上游 LGZ 骨架（q3）内部连续未知碱基缺口（≥100 N）数量已为 0，DEGAP (GapFiller) 已核验零缺口基线并保持原序列不变，无需启动原生补洞任务。",
-                "Upstream LGZ assembly (q3) already has 0 internal gaps (≥100 N); DEGAP (GapFiller) verified the zero-gap baseline and preserved the input assembly without native gap-filling tasks.",
+                "上游 LGZ 整合结果内部连续未知碱基缺口（≥100 N）数量已为 0，DEGAP (GapFiller) 已核验零缺口基线并保持原序列不变，无需启动原生补洞任务。",
+                "Upstream LGZ integrated assembly already has 0 internal gaps (≥100 N); DEGAP (GapFiller) verified the zero-gap baseline and preserved the input assembly without native gap-filling tasks.",
             ),
             tone="ok",
         )
         + '<div class="tel-kpi-grid" style="grid-template-columns:repeat(3,minmax(0,1fr))">'
-        + f'<div class="tel-kpi-card"><div class="tel-kpi-lbl">{bi("原始待补 Gap 数", "Original Remaining Gaps")}</div><div class="tel-kpi-val is-ok">0</div><div class="tel-kpi-sub">{bi("LGZ q3 基线已闭合全部内部缺口", "All internal gaps closed in LGZ q3")}</div></div>'
+        + f'<div class="tel-kpi-card"><div class="tel-kpi-lbl">{bi("原始待补 Gap 数", "Original Remaining Gaps")}</div><div class="tel-kpi-val is-ok">0</div><div class="tel-kpi-sub">{bi("LGZ 整合基线已闭合全部内部缺口", "All internal gaps closed in LGZ baseline")}</div></div>'
         + f'<div class="tel-kpi-card"><div class="tel-kpi-lbl">{bi("原生补洞执行状态", "Native Execution")}</div><div class="tel-kpi-val">{esc(status)}</div><div class="tel-kpi-sub">{bi("按零缺口短路策略跳过冗余计算", "Skipped redundant native run")}</div></div>'
         + f'<div class="tel-kpi-card"><div class="tel-kpi-lbl">{bi("序列变更", "Sequence Edits")}</div><div class="tel-kpi-val">0 bp</div><div class="tel-kpi-sub">{bi("100% 保持上游已验证序列", "100% upstream assembly retained")}</div></div>'
         + "</div></section>"
