@@ -11,11 +11,12 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 
 try:
     from workspace_layout import automatic_dir, TOOL_DIRECTORIES, WorkspaceLayout, workspace_join
     from post_lgz_degap import digest
-    from refinement_tools import load_lock, validate_runtime, fingerprint
+    from refinement_tools import load_lock, validate_runtime, fingerprint, equivalent_tool_runtime_sha256s
     from refinement_recipes import select_reads
     from refinement_degap import ADAPTER_FILES as DEGAP_FILES
     from refinement_presets import effective as effective_degap
@@ -29,7 +30,7 @@ try:
 except ModuleNotFoundError:
     from .workspace_layout import automatic_dir, TOOL_DIRECTORIES, WorkspaceLayout, workspace_join
     from .post_lgz_degap import digest
-    from .refinement_tools import load_lock, validate_runtime, fingerprint
+    from .refinement_tools import load_lock, validate_runtime, fingerprint, equivalent_tool_runtime_sha256s
     from .refinement_recipes import select_reads
     from .refinement_degap import ADAPTER_FILES as DEGAP_FILES
     from .refinement_presets import effective as effective_degap
@@ -136,9 +137,13 @@ def validate_candidate(root, tool, groups, directory, runtime, lock):
         definition = lock["tools"][tool]
         recorded_runtime = recipe.get("runtime_sha256")
         recorded_revision = recipe.get("revision")
+        accepted_runtimes = (
+            equivalent_tool_runtime_sha256s(Path(sys.prefix).resolve(), runtime, tool)
+            | _COMPAT_RUNTIME_SHAS.get(tool, frozenset())
+        )
         if (recipe.get("name", recipe.get("schema")) != definition["recipe"]
                 or (recorded_revision != definition["revision"] and recorded_revision not in _COMPAT_TOOL_REVISIONS.get(tool, ()))
-                or (recorded_runtime != fingerprint(runtime) and recorded_runtime not in _COMPAT_RUNTIME_SHAS.get(tool, ()))):
+                or recorded_runtime not in accepted_runtimes):
             return None
         if tool == "degap" and recipe.get("extension_parameters") != effective_degap(root):
             return None

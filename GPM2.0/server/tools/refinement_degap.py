@@ -27,7 +27,7 @@ try:
     from refinement_admission import degap_proposal, degap_family_proposal, exclude_conflicts, preserve_joint_sources
     from refinement_native_trace import CLOSED_GAP_POLICY, closed_gap_edits
     from refinement_publication import prepare_publication, verify_baseline
-    from refinement_tools import validate_runtime, load_lock, verify_directory_links
+    from refinement_tools import validate_runtime, load_lock, verify_directory_links, equivalent_tool_runtime_sha256s
     from refinement_recipes import make_invocation, prepare_native_reads, _conversion_flight
     from refinement_presets import effective as effective_degap, needs_degap_parts
     from refinement_read_subtraction import prepare_read_subtraction_for_conversions, resolve_workspace_telomere_motif
@@ -45,7 +45,7 @@ except ModuleNotFoundError:
     from .refinement_admission import degap_proposal, degap_family_proposal, exclude_conflicts, preserve_joint_sources
     from .refinement_native_trace import CLOSED_GAP_POLICY, closed_gap_edits
     from .refinement_publication import prepare_publication, verify_baseline
-    from .refinement_tools import validate_runtime, load_lock, verify_directory_links
+    from .refinement_tools import validate_runtime, load_lock, verify_directory_links, equivalent_tool_runtime_sha256s
     from .refinement_recipes import make_invocation, prepare_native_reads, _conversion_flight
     from .refinement_presets import effective as effective_degap, needs_degap_parts
     from .refinement_read_subtraction import prepare_read_subtraction_for_conversions, resolve_workspace_telomere_motif
@@ -412,7 +412,8 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
         input_hashes[str(baseline_fasta)] = recipe["baseline_sha256"]
         completion = execute_native(root, native_invocation, recipe, paths, invocation, identities, verify_inputs,
                                     chromosomes=set(fasta.records), parameters=lock["tools"]["degap"].get("parameters", {}),
-                                    input_hashes=input_hashes, prepared_files=[path for values in groups.values() for path in values])
+                                    input_hashes=input_hashes, prepared_files=[path for values in groups.values() for path in values],
+                                    equivalent_runtime_sha256s=equivalent_tool_runtime_sha256s(Path(sys.prefix).resolve(), runtime, "degap"))
         native_artifacts.update(completion["result"]["artifacts"])
         native_summary = completion["result"]["native_assembly"]
         native_report = paths["03_native"] / "03.gap_filling/gap_filling_results.json"

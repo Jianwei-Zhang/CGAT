@@ -29,7 +29,7 @@ try:
     from runtime_verification import fast_digest
     from workspace_layout import automatic_dir, WorkspaceLayout, TOOL_DIRECTORIES, workspace_join
     from post_lgz_degap import IndexedFasta, atomic_json, digest, stat_key
-    from refinement_tools import load_lock, validate_runtime, fingerprint, source_location, ToolError, verify_directory_links
+    from refinement_tools import load_lock, validate_runtime, fingerprint, source_location, ToolError, verify_directory_links, equivalent_tool_runtime_sha256s
     from refinement_recipes import Invocation, make_invocation, prepare_native_reads, select_reads, materialize_native_driver
     from refinement_sources import FastaCatalog
     from refinement_publication import verify_baseline, prepare_publication
@@ -57,7 +57,7 @@ except ModuleNotFoundError:
     from .runtime_verification import fast_digest
     from .workspace_layout import automatic_dir, WorkspaceLayout, TOOL_DIRECTORIES, workspace_join
     from .post_lgz_degap import IndexedFasta, atomic_json, digest, stat_key
-    from .refinement_tools import load_lock, validate_runtime, fingerprint, source_location, ToolError, verify_directory_links
+    from .refinement_tools import load_lock, validate_runtime, fingerprint, source_location, ToolError, verify_directory_links, equivalent_tool_runtime_sha256s
     from .refinement_recipes import Invocation, make_invocation, prepare_native_reads, select_reads, materialize_native_driver
     from .refinement_sources import FastaCatalog
     from .refinement_publication import verify_baseline, prepare_publication
@@ -800,7 +800,8 @@ def _stage(root, tool, groups, threads, run_id):
                               else set(original_to_native.values()))
         completion = execute_native(root, invocation, recipe, paths, invocation_record, identities, verify_inputs,
                                     chromosomes=native_chromosomes, parameters=lock["tools"][tool]["parameters"],
-                                    input_hashes=input_hashes, prepared_files=files, driver_factory=materialize_native_driver)
+                                    input_hashes=input_hashes, prepared_files=files, driver_factory=materialize_native_driver,
+                                    equivalent_runtime_sha256s=equivalent_tool_runtime_sha256s(Path(sys.prefix).resolve(), runtime, tool))
         native_directory = paths["03_native"] / "output" if tool == "lrgapcloser" else paths["03_native"]
         native_artifacts.update(completion["result"]["artifacts"])
         native_executed, returncode = not completion["reused"], completion["execution"]["returncode"]
