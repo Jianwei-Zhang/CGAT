@@ -28,7 +28,6 @@ MACRO_MAX_PERIOD = 5000
 MACRO_MAX_DISTINCT_15MER_RATIO = 0.65
 MACRO_HOMOGENIZED_DISTINCT_15MER_RATIO = 0.22
 MACRO_EXACT_MATCH_FRACTION = 0.90
-MACRO_EXACT_MAX_DISTINCT_15MER_RATIO = 0.45
 MACRO_MIN_COPIES = 2.5
 _MAX_FULL_INSPECT_BP = 64000
 _SAMPLE_SLICE_BP = 10000
@@ -817,10 +816,7 @@ def _assess_macro_satellite(
     copies = n / best_p if best_p > 0 else 0.0
     homogenized = (
         distinct_15mer_ratio <= MACRO_HOMOGENIZED_DISTINCT_15MER_RATIO
-        or (
-            best_mean >= MACRO_EXACT_MATCH_FRACTION
-            and distinct_15mer_ratio <= MACRO_EXACT_MAX_DISTINCT_15MER_RATIO
-        )
+        or best_mean >= MACRO_EXACT_MATCH_FRACTION
     )
     if not period_ok or not homogenized:
         return {

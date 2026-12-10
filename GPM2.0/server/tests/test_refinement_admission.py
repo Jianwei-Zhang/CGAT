@@ -12,7 +12,6 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from server.tools.refinement_admission import (
     MACRO_EXACT_MATCH_FRACTION,
-    MACRO_EXACT_MAX_DISTINCT_15MER_RATIO,
     MACRO_HOMOGENIZED_DISTINCT_15MER_RATIO,
     MACRO_MAX_DISTINCT_15MER_RATIO,
     TANDEM_REPEAT_COLLAPSE,
@@ -687,6 +686,39 @@ class RefinementAdmissionTests(unittest.TestCase):
         self.assertIsNone(res_2copy["reason"])
         self.assertEqual(res_2copy["triggers"], [])
 
+    def test_short_period_fractional_copy_exact_macro_satellites_rejected(self):
+        """Regression for short-period fractional-copy exact arrays (>=2.5 copies, u15 > 0.45)."""
+        import random
+
+        monomer = "".join(random.Random(42).choices("ACGT", k=40))
+        flank = monomer * 125
+        baseline_seq = flank + ("N" * 100) + flank
+        g0, g1 = len(flank), len(flank) + 100
+        baseline = Genome("chr1", baseline_seq)
+
+        for fill_len, expected_u15 in ((100, 0.4651), (102, 0.4545), (103, 0.4494)):
+            fill = (monomer * 3)[:fill_len]
+            self.assertFalse(_has_unique_end_anchors(fill))
+
+            res = assess_tandem_repeat_collapse(fill, flank, flank, tool="quartet")
+            self.assertTrue(res["reject"], msg=f"Exact 40 bp fill len={fill_len} was not rejected: {res}")
+            self.assertEqual(res["reason"], TANDEM_REPEAT_COLLAPSE)
+            self.assertEqual(res["triggers"], ["macro_satellite_tandem_slippage"])
+            self.assertAlmostEqual(res["fill"]["distinct_15mer_ratio"], expected_u15, places=4)
+            self.assertEqual(res["macro_period"], 40)
+            self.assertEqual(res["macro_match_fraction"], 1.0)
+            self.assertEqual(res["flank_shared_15mer_fraction"], 1.0)
+
+            contig = f"fill40_{fill_len}"
+            catalog = _MemoryCatalog({("patch", contig): fill})
+            rep = {"dataset": "patch", "contig": contig, "start": 1, "end": fill_len, "orientation": "+"}
+            edit = Edit(f"quartet-{contig}", "quartet", "chr1", g0, g1, rep, (f"gap-{fill_len}",), "native/q", {"method": "validated_native_trace"})
+            kept, rejected = filter_tandem_repeat_collapses([edit], baseline, catalog, tool="quartet")
+            self.assertEqual(kept, [])
+            self.assertEqual(len(rejected), 1)
+            self.assertEqual(rejected[0]["reason"], TANDEM_REPEAT_COLLAPSE)
+            self.assertEqual(rejected[0]["collapse_metrics"]["triggers"], ["macro_satellite_tandem_slippage"])
+
     def test_macro_distinct_15mer_ratio_boundary_precision(self):
         """Verify both branches of the macro-satellite homogenization gate cleanly."""
         import random
@@ -694,7 +726,6 @@ class RefinementAdmissionTests(unittest.TestCase):
         self.assertEqual(MACRO_MAX_DISTINCT_15MER_RATIO, 0.65)
         self.assertEqual(MACRO_HOMOGENIZED_DISTINCT_15MER_RATIO, 0.22)
         self.assertEqual(MACRO_EXACT_MATCH_FRACTION, 0.90)
-        self.assertEqual(MACRO_EXACT_MAX_DISTINCT_15MER_RATIO, 0.45)
 
         def make_mutator(seed):
             rng = random.Random(seed)
@@ -719,7 +750,7 @@ class RefinementAdmissionTests(unittest.TestCase):
         self.assertEqual(res_b1["reason"], TANDEM_REPEAT_COLLAPSE)
         self.assertEqual(res_b1["triggers"], ["macro_satellite_tandem_slippage"])
 
-        # 2. Diverged VNTR failing both branches (0.22 < u15 <= 0.45 AND match < 0.90) -> ACCEPTED
+        # 2. Diverged VNTR failing both branches (u15 > 0.22 AND match < 0.90) -> ACCEPTED
         rng2, dna2, mut2 = make_mutator(20261223)
         anc200 = dna2(200)
         sub14 = [mut2(anc200, 0.08) for _ in range(14)]
@@ -728,36 +759,22 @@ class RefinementAdmissionTests(unittest.TestCase):
         self.assertFalse(_has_unique_end_anchors(fill_div))
         res_div = assess_tandem_repeat_collapse(fill_div, flank_div, flank_div, tool="quartet")
         self.assertGreater(res_div["fill"]["distinct_15mer_ratio"], MACRO_HOMOGENIZED_DISTINCT_15MER_RATIO)
-        self.assertLessEqual(res_div["fill"]["distinct_15mer_ratio"], MACRO_EXACT_MAX_DISTINCT_15MER_RATIO)
         self.assertLess(res_div["macro_match_fraction"], MACRO_EXACT_MATCH_FRACTION)
         self.assertFalse(res_div["reject"])
         self.assertIsNone(res_div["reason"])
         self.assertEqual(res_div["triggers"], [])
 
-        # 3. Branch 2 PASS (0.22 < u15 <= 0.45 AND match >= 0.90) -> REJECTED
+        # 3. Branch 2 PASS (u15 > 0.22 AND match >= 0.90) -> REJECTED
         m300 = dna2(300)
         fill_b2_in = "".join(mut2(m300, 0.017) for _ in range(18))[:5400]
         flank_b2_in = "".join(mut2(m300, 0.017) for _ in range(17))[:5000]
         self.assertFalse(_has_unique_end_anchors(fill_b2_in))
         res_b2_in = assess_tandem_repeat_collapse(fill_b2_in, flank_b2_in, flank_b2_in, tool="quartet")
         self.assertGreater(res_b2_in["fill"]["distinct_15mer_ratio"], MACRO_HOMOGENIZED_DISTINCT_15MER_RATIO)
-        self.assertLessEqual(res_b2_in["fill"]["distinct_15mer_ratio"], MACRO_EXACT_MAX_DISTINCT_15MER_RATIO)
         self.assertGreaterEqual(res_b2_in["macro_match_fraction"], MACRO_EXACT_MATCH_FRACTION)
         self.assertTrue(res_b2_in["reject"])
         self.assertEqual(res_b2_in["reason"], TANDEM_REPEAT_COLLAPSE)
         self.assertEqual(res_b2_in["triggers"], ["macro_satellite_tandem_slippage"])
-
-        # 4. Branch 2 UPPER BOUND (u15 > 0.45 even with match >= 0.90) -> ACCEPTED
-        fill_b2_out = "".join(mut2(m300, 0.036) for _ in range(18))[:5400]
-        flank_b2_out = "".join(mut2(m300, 0.036) for _ in range(17))[:5000]
-        self.assertFalse(_has_unique_end_anchors(fill_b2_out))
-        res_b2_out = assess_tandem_repeat_collapse(fill_b2_out, flank_b2_out, flank_b2_out, tool="quartet")
-        self.assertGreater(res_b2_out["fill"]["distinct_15mer_ratio"], MACRO_EXACT_MAX_DISTINCT_15MER_RATIO)
-        self.assertLessEqual(res_b2_out["fill"]["distinct_15mer_ratio"], MACRO_MAX_DISTINCT_15MER_RATIO)
-        self.assertGreaterEqual(res_b2_out["macro_match_fraction"], MACRO_EXACT_MATCH_FRACTION)
-        self.assertFalse(res_b2_out["reject"])
-        self.assertIsNone(res_b2_out["reason"])
-        self.assertEqual(res_b2_out["triggers"], [])
 
     def test_macro_satellite_edge_inputs_and_18kb_runtime_budget(self):
         import random
