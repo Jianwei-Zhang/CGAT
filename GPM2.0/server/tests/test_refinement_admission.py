@@ -11,9 +11,12 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from server.tools.refinement_admission import (
+    MACRO_MAX_DISTINCT_15MER_RATIO,
     TANDEM_REPEAT_COLLAPSE,
     _assess_macro_satellite,
+    _bounded_sample_parts,
     _has_unique_end_anchors,
+    _macro_period_match,
     assess_tandem_repeat_collapse,
     degap_proposal,
     degap_family_proposal,
@@ -441,13 +444,15 @@ class RefinementAdmissionTests(unittest.TestCase):
         self.assertGreaterEqual(res_exact["macro_match_fraction"], 0.95)
         self.assertGreaterEqual(res_exact["flank_shared_15mer_fraction"], 0.95)
 
-        # 2-4% noisy + 1-bp-indel 177 bp satellite with reverse-complement left flank
-        fill_noisy = "".join(mutate(monomer177, 0.03, 0.006) for _ in range(21))
-        l_rc_noisy = rc("".join(mutate(monomer177, 0.03, 0.006) for _ in range(28)))
+        # Realistic homogenized satellite noise (~0.6% sub + 0.2% 1-bp indel; distinct_15mer_ratio ~ 0.14)
+        # with reverse-complement left flank.
+        fill_noisy = "".join(mutate(monomer177, 0.006, 0.002) for _ in range(21))
+        l_rc_noisy = rc("".join(mutate(monomer177, 0.006, 0.002) for _ in range(28)))
         res_noisy = assess_tandem_repeat_collapse(fill_noisy, l_rc_noisy, dna(5000), tool="quartet")
         self.assertTrue(res_noisy["reject"])
         self.assertEqual(res_noisy["reason"], TANDEM_REPEAT_COLLAPSE)
-        self.assertIn("macro_satellite_tandem_slippage", res_noisy["triggers"])
+        self.assertEqual(res_noisy["triggers"], ["macro_satellite_tandem_slippage"])
+        self.assertLessEqual(res_noisy["fill"]["distinct_15mer_ratio"], 0.20)
         self.assertLessEqual(abs(res_noisy["macro_period"] - 177), 2)
         self.assertGreaterEqual(res_noisy["macro_copies"], 19.0)
         self.assertGreaterEqual(res_noisy["macro_match_fraction"], 0.72)
@@ -563,6 +568,131 @@ class RefinementAdmissionTests(unittest.TestCase):
         )
         self.assertFalse(res_cert["reject"])
         self.assertEqual(res_cert.get("bypass"), "certified_multi_read_span")
+
+    def test_diverged_92bp_vntr_biological_fill_preserved(self):
+        """Regression for 06_Mishima-AB NC_141034.1:23777688 diverged 92 bp VNTR (~11.3 kb, u15 ~ 0.325)."""
+        import random
+
+        rng = random.Random(20261220)
+        dna = lambda n: "".join(rng.choices("ACGT", k=n))
+
+        def mutate(seq, sub_rate):
+            return "".join(
+                rng.choice([b for b in "ACGT" if b != ch]) if rng.random() < sub_rate else ch
+                for ch in seq
+            )
+
+        anc92 = dna(92)
+        sub_monomers = [mutate(anc92, 0.08) for _ in range(18)]
+        vntr_fill = "".join(mutate(rng.choice(sub_monomers), 0.015) for _ in range(123))[:11287]
+        vntr_lflank = "".join(mutate(rng.choice(sub_monomers), 0.015) for _ in range(55))[:5000]
+        vntr_rflank = "".join(mutate(rng.choice(sub_monomers), 0.015) for _ in range(55))[:5000]
+
+        # Must exercise the calibrated distinct_15mer_ratio gate rather than bypassing via unique end anchors.
+        self.assertFalse(_has_unique_end_anchors(vntr_fill))
+        mean92, high92 = _macro_period_match(_bounded_sample_parts(vntr_fill), 92)
+        self.assertGreaterEqual(mean92, 0.80)
+        self.assertLessEqual(mean92, 0.86)
+        self.assertGreaterEqual(high92, 0.70)
+
+        res = assess_tandem_repeat_collapse(vntr_fill, vntr_lflank, vntr_rflank, tool="quartet")
+        self.assertFalse(res["reject"], msg=f"Diverged biological 92 bp VNTR over-rejected: {res}")
+        self.assertIsNone(res["reason"])
+        self.assertEqual(res["triggers"], [])
+        self.assertGreaterEqual(res["fill"]["distinct_15mer_ratio"], 0.28)
+        self.assertLessEqual(res["fill"]["distinct_15mer_ratio"], 0.38)
+
+        # End-to-end admission filter must keep this biological VNTR fill.
+        baseline_seq = vntr_lflank + ("N" * 100) + vntr_rflank
+        g0, g1 = len(vntr_lflank), len(vntr_lflank) + 100
+        baseline = Genome("NC_141034.1", baseline_seq)
+        catalog = _MemoryCatalog({("patch", "vntr92"): vntr_fill})
+        rep = {"dataset": "patch", "contig": "vntr92", "start": 1, "end": len(vntr_fill), "orientation": "+"}
+        edit = Edit("quartet-vntr92", "quartet", "NC_141034.1", g0, g1, rep, ("gap-vntr92",), "native/q", {"method": "validated_native_trace"})
+        kept, rejected = filter_tandem_repeat_collapses([edit], baseline, catalog, tool="quartet")
+        self.assertEqual(kept, [edit])
+        self.assertEqual(rejected, [])
+
+    def test_homogenized_176bp_and_826bp_macro_satellites_still_rejected(self):
+        """Regression for 06_Mishima-AB true false positives: 176 bp x 21 and 826 bp x 12.8 satellites."""
+        import random
+
+        rng = random.Random(20261221)
+        dna = lambda n: "".join(rng.choices("ACGT", k=n))
+
+        def mutate(seq, sub_rate):
+            return "".join(
+                rng.choice([b for b in "ACGT" if b != ch]) if rng.random() < sub_rate else ch
+                for ch in seq
+            )
+
+        # 1. 176 bp x 21.16 homogenized centromeric satellite (NC_141024.2 replica, u15 in [0.05, 0.09])
+        m176 = dna(176)
+        fill_176 = "".join(mutate(m176, 0.001) for _ in range(22))[:3724]
+        flank_176 = "".join(mutate(m176, 0.001) for _ in range(30))[:5000]
+        res_176 = assess_tandem_repeat_collapse(fill_176, flank_176, flank_176, tool="quartet")
+        self.assertTrue(res_176["reject"])
+        self.assertEqual(res_176["reason"], TANDEM_REPEAT_COLLAPSE)
+        self.assertEqual(res_176["triggers"], ["macro_satellite_tandem_slippage"])
+        self.assertGreaterEqual(res_176["fill"]["distinct_15mer_ratio"], 0.05)
+        self.assertLessEqual(res_176["fill"]["distinct_15mer_ratio"], 0.09)
+        self.assertEqual(res_176["macro_period"], 176)
+        self.assertGreaterEqual(res_176["macro_match_fraction"], 0.90)
+        self.assertGreaterEqual(res_176["flank_shared_15mer_fraction"], 0.90)
+
+        # 2. 826 bp x 12.77 homogenized macro-monomer satellite (NC_141022.1 replica, u15 in [0.08, 0.15])
+        m826 = dna(826)
+        fill_826 = "".join(mutate(m826, 0.0025) for _ in range(13))[:10548]
+        flank_826 = "".join(mutate(m826, 0.0025) for _ in range(7))[:5000]
+        res_826 = assess_tandem_repeat_collapse(fill_826, flank_826, flank_826, tool="quartet")
+        self.assertTrue(res_826["reject"])
+        self.assertEqual(res_826["reason"], TANDEM_REPEAT_COLLAPSE)
+        self.assertEqual(res_826["triggers"], ["macro_satellite_tandem_slippage"])
+        self.assertGreaterEqual(res_826["fill"]["distinct_15mer_ratio"], 0.08)
+        self.assertLessEqual(res_826["fill"]["distinct_15mer_ratio"], 0.15)
+        self.assertEqual(res_826["macro_period"], 826)
+        self.assertGreaterEqual(res_826["macro_match_fraction"], 0.90)
+        self.assertGreaterEqual(res_826["flank_shared_15mer_fraction"], 0.90)
+
+    def test_macro_distinct_15mer_ratio_boundary_precision(self):
+        """Homogenized macro-satellite below 0.22 triggers; diverged VNTR above 0.22 passes."""
+        import random
+
+        self.assertEqual(MACRO_MAX_DISTINCT_15MER_RATIO, 0.22)
+        rng = random.Random(20261222)
+        dna = lambda n: "".join(rng.choices("ACGT", k=n))
+
+        def mutate(seq, sub_rate):
+            return "".join(
+                rng.choice([b for b in "ACGT" if b != ch]) if rng.random() < sub_rate else ch
+                for ch in seq
+            )
+
+        m300 = dna(300)
+        # Just below 0.22 (~0.18-0.21) -> must reject via macro_satellite_tandem_slippage
+        fill_below = "".join(mutate(m300, 0.009) for _ in range(18))[:5400]
+        flank_below = "".join(mutate(m300, 0.009) for _ in range(17))[:5000]
+        self.assertFalse(_has_unique_end_anchors(fill_below))
+        res_below = assess_tandem_repeat_collapse(fill_below, flank_below, flank_below, tool="quartet")
+        self.assertGreaterEqual(res_below["fill"]["distinct_15mer_ratio"], 0.18)
+        self.assertLessEqual(res_below["fill"]["distinct_15mer_ratio"], 0.21)
+        self.assertTrue(res_below["reject"])
+        self.assertEqual(res_below["reason"], TANDEM_REPEAT_COLLAPSE)
+        self.assertEqual(res_below["triggers"], ["macro_satellite_tandem_slippage"])
+
+        # Just above 0.22 (~0.26-0.35) -> must pass even with identical 300 bp period and shared flanks
+        fill_above = "".join(mutate(m300, 0.017) for _ in range(18))[:5400]
+        flank_above = "".join(mutate(m300, 0.017) for _ in range(17))[:5000]
+        self.assertFalse(_has_unique_end_anchors(fill_above))
+        mean300, high300 = _macro_period_match(_bounded_sample_parts(fill_above), 300)
+        self.assertGreaterEqual(mean300, 0.90)
+        self.assertGreaterEqual(high300, 0.70)
+        res_above = assess_tandem_repeat_collapse(fill_above, flank_above, flank_above, tool="quartet")
+        self.assertGreaterEqual(res_above["fill"]["distinct_15mer_ratio"], 0.26)
+        self.assertLessEqual(res_above["fill"]["distinct_15mer_ratio"], 0.35)
+        self.assertFalse(res_above["reject"])
+        self.assertIsNone(res_above["reason"])
+        self.assertEqual(res_above["triggers"], [])
 
     def test_macro_satellite_edge_inputs_and_18kb_runtime_budget(self):
         import random
