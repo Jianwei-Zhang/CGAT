@@ -529,10 +529,16 @@ class ReportOverviewUXTests(unittest.TestCase):
         )
         self.assertEqual((ts_summary["present"], ts_summary["extended"], ts_summary["missing"]), (2, 1, 1))
         for row in lgz.get("chromosomes") or []:
+            row["remaining_gap_count"] = 0
             if row.get("chromosome") == "chr1":
                 row["telomeres"] = {"5prime": "recovered", "3prime": "already_present"}
             elif row.get("chromosome") == "chr2":
                 row["telomeres"] = {"5prime": "unresolved", "3prime": "already_present"}
+        for fv in vm.get("final_versions") or []:
+            for tr in (fv.get("tracks") or {}).values():
+                if isinstance(tr, dict):
+                    tr["gap_count"] = 0
+                    tr["segments"] = [s for s in (tr.get("segments") or []) if s.get("kind") != "gap"]
 
         batch = "1" * 32
         comp = _make_tel_comparison(batch, accepted=0)
@@ -590,6 +596,11 @@ class ReportOverviewUXTests(unittest.TestCase):
         chr1_row = ov_chunk.split('data-ov-chr="chr1"', 1)[1].split("</details>", 1)[0]
         self.assertIn("ov-tel is-ext", chr1_row)
         self.assertNotIn("ov-tel is-miss", chr1_row)
+        # Structural Completeness header T2T count includes gap-free chr1 with LGZ Step 3 "recovered" telomere
+        sc_card = ov_chunk.split("Structural Completeness", 1)[1].split("</article>", 1)[0]
+        sc_head = sc_card.split("</div>", 1)[0]
+        self.assertIn("T2T 2/2", sc_head)
+        self.assertNotIn("T2T 1/2", sc_head)
         # Donut 2 reflects all 4/4 ends (2 already_present + 1 recovered + 1 extended)
         donut_svg = ov_chunk.split('aria-label="Completeness gauges"', 1)[1].split("</svg>", 1)[0]
         self.assertIn(">4/4<", donut_svg)

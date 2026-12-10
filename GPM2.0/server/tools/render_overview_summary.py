@@ -1486,8 +1486,8 @@ def _svg_donuts(sv, fstats, tel_info, lgz, colors, auto, eo=None, chr_order=None
         rlen = int((refs.get(cname) or {}).get("length_bp") or 0)
         ratio = (100.0 * clen / rlen) if rlen > 0 else None
         tpair = tel_info["per_chr"].get(cname) if tel_info["available"] else None
-        ok5 = bool(tpair and tpair[0] in ("already_present", "extended", "accepted", "added"))
-        ok3 = bool(tpair and tpair[1] in ("already_present", "extended", "accepted", "added"))
+        ok5 = bool(tpair and tpair[0] in _TEL_PRESENT_STATES)
+        ok3 = bool(tpair and tpair[1] in _TEL_PRESENT_STATES)
         is_t2t = (cgaps == 0) and (not tel_info["available"] or (ok5 and ok3))
         cov_items.append((ratio, is_t2t))
     if cov_items:
