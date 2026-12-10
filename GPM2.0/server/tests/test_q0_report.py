@@ -158,7 +158,7 @@ class Q0ReportTests(unittest.TestCase):
         session.save()
         write_json(session.report / "final_summary.json", final_summary(root, session.report))
         html = render(session.report).read_text()
-        self.assertIn("q0 中有 1 个参考 chr 未构建", html)
+        self.assertIn("挂载骨架中有 1 个参考 chr 未构建", html)
         self.assertIn('id="q0-construction"', html)
 
     def test_corrupt_or_missing_selection_never_falls_back_to_primary(self):
@@ -179,7 +179,7 @@ class Q0ReportTests(unittest.TestCase):
         self.assertFalse(summary.get("available", False))
         write_json(session.report / "final_summary.json", summary)
         text = render(session.report).read_text()
-        self.assertIn("尚无成功发布的 q0 构建摘要", text)
+        self.assertIn("尚无成功发布的挂载骨架构建摘要", text)
         self.assertNotIn("原始主组装", text)
 
     def test_successful_snapshot_and_offline_render_do_not_reread_mutated_q0(self):

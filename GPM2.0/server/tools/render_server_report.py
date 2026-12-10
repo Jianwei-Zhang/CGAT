@@ -76,7 +76,7 @@ LABELS = {
     "q0_candidate_admission": "候选准入过程记录", "unplaced_component_count": "未准入的逻辑区段数",
     "ambiguous_interval_count": "歧义区间数", "evidence_count": "证据记录数",
     "q0_chromosomes": "各 chr 的构建范围", "q0_source_composition": "各 chr 的来源构成",
-    "q0_retained_joins": "q0 最终保留的连接", "q0_reference_unrepresented": "参考未被选中锚点覆盖的范围",
+    "q0_retained_joins": "挂载骨架最终保留的连接", "q0_reference_unrepresented": "参考未被选中锚点覆盖的范围",
     "q0_source_unrepresented": "候选来源未被路径表示的范围", "q0_search": "有界搜索记录（不是修补计数）",
     "selected_chromosomes": "已有路径的 chr 数", "not_constructed_chromosomes": "未构建的 chr 数",
     "selected_datasets": "实际采用的 ds 数", "selected_source_bp": "来源片段长度 / bp",
@@ -137,11 +137,35 @@ METHODS = {
     "prepare": "记录原始文件身份与统计。",
     "assign": "按参考比对分配染色体与顺序。",
     "degap_gapfill": "使用 reads 补剩余内部 gap，保留原 LGZ 结果。",
-    **dict.fromkeys(PREPARE_IDS, "构建 q0 并锁定供体。"),
-    "step1": "补丁验证与分支选择，生成 q1。",
-    "step2": "结构修正与优化填补，生成 q2。",
-    "step3": "端粒检查与延伸，生成 q3 / Final Path。",
+    **dict.fromkeys(PREPARE_IDS, "构建染色体挂载骨架并准备候选组装。"),
+    "step1": "LGZ Step 1 · 局部补洞（补丁验证与分支选择）。",
+    "step2": "LGZ Step 2 · 结构修补（结构修正与优化填补）。",
+    "step3": "LGZ Step 3 · 端粒补齐（端粒检查与延伸，输出 LGZ 整合结果）。",
 }
+
+VERSION_LABELS = {
+    "q0": "挂载骨架",
+    "q1": "LGZ Step 1 · 局部补洞",
+    "q2": "LGZ Step 2 · 结构修补",
+    "q3": "LGZ Step 3 · 端粒补齐",
+    "q4": "Final Path",
+}
+
+VERSION_COMPACT = {
+    "q0": "挂载骨架",
+    "q1": "LGZ Step 1",
+    "q2": "LGZ Step 2",
+    "q3": "LGZ Step 3",
+    "q4": "Final Path",
+}
+
+
+def version_label(version: str, *, compact: bool = False, user_backbone: bool = False) -> str:
+    key = str(version or "")
+    if key == "q0" and user_backbone:
+        return "自备骨架"
+    table = VERSION_COMPACT if compact else VERSION_LABELS
+    return table.get(key, key)
 
 
 def label(value) -> str:
@@ -225,11 +249,12 @@ def compact_number(value) -> str:
     return f"{value:,}"
 
 
-def sequence_snapshot(version: str, stats: dict | None) -> str:
+def sequence_snapshot(version: str, stats: dict | None, *, user_backbone: bool = False) -> str:
+    disp = version_label(version, compact=True, user_backbone=user_backbone)
     if not stats:
-        return f'<strong>{esc(version)}</strong><span class="muted">尚不可用</span>'
+        return f'<strong>{esc(disp)}</strong><span class="muted">尚不可用</span>'
     return (
-        f'<strong>{esc(version)}</strong><span>{esc(compact_number(stats.get("length_bp")))} · '
+        f'<strong>{esc(disp)}</strong><span>{esc(compact_number(stats.get("length_bp")))} · '
         f'{esc(display(stats.get("sequence_count")))} 条 · {esc(display(stats.get("gap_count")))} Gap</span>'
     )
 
@@ -283,13 +308,17 @@ def pipeline_map_html(records: list[dict], input_facts: dict, final: dict) -> st
     q0 = prepare_record.get("facts", {}).get("sequence_versions", {}).get("q0", {})
     q_final = final.get("sequence_versions", {}).get(final.get("final_q_version", "q4")) or {}
     assigned = assignment.get("facts", {}).get("summary", {}).get("assigned_unique_contigs")
-    chain = "q0 → q1 → q2 → q3" if final.get("final_q_version") == "q3" else "q0 → q1 → q2 → q3 → q4"
+    chain = (
+        "挂载骨架 → LGZ Step 1 → Step 2 → Step 3"
+        if final.get("final_q_version") == "q3"
+        else "挂载骨架 → LGZ Step 1–3 → Final"
+    )
     stages = [
         ("原始输入", f"{len(datasets)} 组 FASTA", "#inputs"),
         ("参考比对", f"{len(refs)} 任务", "#process"),
         ("染色体归属", f"{display(assigned)} contigs", "#process"),
-        ("构建 q0", f"{display(q0.get('gap_count'))} Gap", "#q0-construction" if final.get("q0_construction") else "#results"),
-        ("LGZ 修复", chain, "#grt-flow"),
+        ("挂载骨架", f"{display(q0.get('gap_count'))} Gap", "#q0-construction" if final.get("q0_construction") else "#results"),
+        ("LGZ 整合", chain, "#grt-flow"),
         ("Final Path", f"{compact_number(q_final.get('length_bp'))}", "#results"),
         ("证据交付", f"{display(final.get('process_summary', {}).get('event_count'))} 事件", "#delivery"),
     ]
@@ -326,17 +355,18 @@ def svg_evolution_html(order: list[str], stats_by_version: dict) -> str:
     pts = []
     for idx, ver in enumerate(order):
         st = stats_by_version[ver] or {}
+        v_disp = version_label(ver, compact=True)
         cx = pl + step_x * (idx + 0.5)
         lb, n5 = int(st.get("length_bp") or 0), int(st.get("n50_bp") or 0)
         lh, nh = ph * lb / max_len, ph * n5 / max_len
-        parts.append(f'<rect x="{cx - bar_w - 2:.1f}" y="{pt + ph - lh:.1f}" width="{bar_w:.1f}" height="{max(2.0, lh):.1f}" rx="2" fill="var(--source)" opacity=".88"><title>{esc(ver)} Length: {lb:,} bp</title></rect>')
-        parts.append(f'<rect x="{cx + 2:.1f}" y="{pt + ph - nh:.1f}" width="{bar_w:.1f}" height="{max(2.0, nh):.1f}" rx="2" fill="var(--telomere)" opacity=".88"><title>{esc(ver)} N50: {n5:,} bp</title></rect>')
-        parts.append(f'<text x="{cx:.1f}" y="{h - 17}" text-anchor="middle" fill="var(--ink)" font-size="11.5" font-weight="600">{esc(ver)}</text>')
+        parts.append(f'<rect x="{cx - bar_w - 2:.1f}" y="{pt + ph - lh:.1f}" width="{bar_w:.1f}" height="{max(2.0, lh):.1f}" rx="2" fill="var(--source)" opacity=".88"><title>{esc(v_disp)} Length: {lb:,} bp</title></rect>')
+        parts.append(f'<rect x="{cx + 2:.1f}" y="{pt + ph - nh:.1f}" width="{bar_w:.1f}" height="{max(2.0, nh):.1f}" rx="2" fill="var(--telomere)" opacity=".88"><title>{esc(v_disp)} N50: {n5:,} bp</title></rect>')
+        parts.append(f'<text x="{cx:.1f}" y="{h - 17}" text-anchor="middle" fill="var(--ink)" font-size="11.5" font-weight="600">{esc(v_disp)}</text>')
         parts.append(f'<text x="{cx:.1f}" y="{h - 3}" text-anchor="middle" fill="var(--muted)" font-size="10">{esc(compact_number(lb))}</text>')
         g = st.get("gap_count")
         if isinstance(g, int):
             gy = pt + ph - (ph * g / max_gap if max_gap > 0 else 0)
-            pts.append((cx, gy, ver, g))
+            pts.append((cx, gy, v_disp, g))
     if len(pts) >= 2:
         d = " ".join(f"{'M' if i == 0 else 'L'}{x:.1f},{y:.1f}" for i, (x, y, _, _) in enumerate(pts))
         parts.append(f'<path d="{d}" fill="none" stroke="var(--gap)" stroke-width="2" stroke-linecap="round"/>')
@@ -395,7 +425,7 @@ def lgz_flow_html(grt: list[dict], final: dict) -> str:
     order = [v for v in ("q0", "q0r1", "q0f", "q1", "q2", "q3", "q4") if v in stats_by_version]
     if not order:
         return '<p class="note">LGZ 序列版本尚不可用。</p>'
-    chain = " → ".join(order)
+    chain = " → ".join(version_label(v, compact=True) for v in order)
     return (
         f'<div class="grt-flow" id="grt-flow"><span class="muted">版本序列：<b>{esc(chain)}</b></span></div>'
         + svg_evolution_html(order, stats_by_version)
@@ -423,7 +453,7 @@ def outcome_summary_html(final: dict) -> str:
         f'<span>端粒 <b>{esc(telomere_value)}</b></span>'
         f'<span>T2T 结构条件（已输出序列） <b>{esc(t2t_text)}</b></span>'
         '</div>'
-        '<p class="note" style="margin-top:0">Gap 数净变化 = Final Path − q0；减少不等于真实缺失序列闭合。</p>'
+        '<p class="note" style="margin-top:0">Gap 数净变化 = Final Path − 挂载骨架；减少不等于真实缺失序列闭合。</p>'
     )
 
 
@@ -807,7 +837,7 @@ def render(root: Path) -> Path:
 
     def stats_table(name, versions):
         rows = [
-            {"sequence": version, **{key: value.get(key) for key in ("sequence_count", "length_bp", "n_bp", "gap_count", "gap_bp", "n50_bp")}}
+            {"sequence": version_label(version, user_backbone=bool(b_mode)), **{key: value.get(key) for key in ("sequence_count", "length_bp", "n_bp", "gap_count", "gap_bp", "n50_bp")}}
             for version, value in versions.items() if value
         ]
         if not rows:
@@ -823,9 +853,9 @@ def render(root: Path) -> Path:
 
     def q0_summary_html(value):
         if not value:
-            return '<p class="note">本次运行尚无成功发布的 q0 构建摘要。</p>'
+            return '<p class="note">本次运行尚无成功发布的挂载骨架构建摘要。</p>'
         if value.get("mode") == "user_supplied":
-            return "<p>" + bi("初始骨架：按输入顺序保留全部染色体，未运行从头构建。", "Input backbone: all chromosomes retained in FASTA order; no de novo scaffolding.") + "</p>" + key_values(value["summary"])
+            return "<p>" + bi("自备骨架：按输入顺序保留全部染色体，未运行从头挂载。", "User backbone: all chromosomes retained in FASTA order; no de novo backbone mounting.") + "</p>" + key_values(value["summary"])
         summary = dict(value["summary"])
         summary["qc"] = label(summary.get("qc"))
         core_keys = ("selected_chromosomes", "not_constructed_chromosomes", "selected_datasets", "selected_source_bp", "input_gap_joins", "unknown_joins", "sequence_overlap_joins")
@@ -836,7 +866,7 @@ def render(root: Path) -> Path:
             detail_inner += data_table(name, tbl.get("rows", []), tbl.get("available", False), tbl)
         detail_inner += notes([f"来源：{value.get('source')} · SHA-256 {value.get('source_sha256')}"])
         return (
-            f'<details class="block"><summary>多组装候选 → q0（{display(core.get("selected_chromosomes"))} chr · {compact_number(core.get("selected_source_bp"))} · {len(value.get("tables", {}))} 张明细表）</summary>'
+            f'<details class="block"><summary>多组装候选 → 挂载骨架（{display(core.get("selected_chromosomes"))} chr · {compact_number(core.get("selected_source_bp"))} · {len(value.get("tables", {}))} 张明细表）</summary>'
             + key_values(core) + detail_inner + '</details>'
         )
 
@@ -900,25 +930,28 @@ def render(root: Path) -> Path:
     b_mode = b_cfg.get("entry_mode") if b_cfg.get("backbone_mode") == "user_supplied" or b_cfg.get("entry_mode") in ("B", "C") else None
     direct_backbone = b_mode == "C"
     if b_mode == "C":
-        baseline_title = bi("Mode C · 初始骨架直通基线", "Mode C · Direct Input Backbone")
-        tab_title = "Mode C Direct Input Backbone"
-        tab_title_zh = f'{manifest["workspace_name"]} · Mode C 初始骨架直通基线'
-        tab_title_en = f'{manifest["workspace_name"]} · Mode C Direct Input Backbone'
+        baseline_title = bi("Mode C · 自备骨架直通基线", "Mode C · Direct User Backbone")
+        mode_note_html = ""
+        tab_title = "Mode C Direct User Backbone"
+        tab_title_zh = f'{manifest["workspace_name"]} · Mode C 自备骨架直通基线'
+        tab_title_en = f'{manifest["workspace_name"]} · Mode C Direct User Backbone'
     elif b_mode == "B":
-        baseline_title = bi("Mode B · 自备骨架 + 供体 LGZ 基线", "Mode B · User Backbone + Donor LGZ Baseline")
-        tab_title = "Mode B User Backbone + Donor LGZ Baseline"
-        tab_title_zh = f'{manifest["workspace_name"]} · Mode B 自备骨架 + 供体 LGZ 基线'
-        tab_title_en = f'{manifest["workspace_name"]} · Mode B User Backbone + Donor LGZ Baseline'
+        baseline_title = bi("Mode B · 自备骨架 + LGZ 整合基线", "Mode B · User Backbone + LGZ Integration Baseline")
+        mode_note_html = ""
+        tab_title = "Mode B User Backbone + LGZ Integration Baseline"
+        tab_title_zh = f'{manifest["workspace_name"]} · Mode B 自备骨架 + LGZ 整合基线'
+        tab_title_en = f'{manifest["workspace_name"]} · Mode B User Backbone + LGZ Integration Baseline'
     else:
-        baseline_title = bi("LGZ 基线（非精修结果）", "LGZ Baseline (Non-Refined)")
-        tab_title = "LGZ 基线"
-        tab_title_zh = ""
-        tab_title_en = ""
+        baseline_title = bi("CGAT 自动化组装基线报告", "CGAT Automated Assembly Baseline Report")
+        mode_note_html = bi("LGZ 基线（未精修）", "LGZ Baseline (Unrefined)") + " · "
+        tab_title = "CGAT Automated Assembly Baseline Report"
+        tab_title_zh = f'{manifest["workspace_name"]} · CGAT 自动化组装基线报告'
+        tab_title_en = f'{manifest["workspace_name"]} · CGAT Automated Assembly Baseline Report'
     header_html = (
         '<header><div class="header-inner">'
         '<div class="header-title-row"><div>'
         f'<h1>{esc(manifest["workspace_name"])} · {baseline_title}</h1>'
-        f'<p>Run <code>{esc(manifest["run_id"])}</code> · {completed_stages}/{len(records)} {bi("阶段", "stages")} · {bi(f"缓存 {cached_stages}", f"cached {cached_stages}")}'
+        f'<p>{mode_note_html}Run <code>{esc(manifest["run_id"])}</code> · {completed_stages}/{len(records)} {bi("阶段", "stages")} · {bi(f"缓存 {cached_stages}", f"cached {cached_stages}")}'
         + (f' · {esc(manifest.get("ended_at"))}' if manifest.get("ended_at") else "") + '</p></div>'
         '<div class="wb-controls">'
         '<button type="button" class="ctrl-btn" data-lang-btn="zh">中文</button>'
@@ -944,16 +977,16 @@ def render(root: Path) -> Path:
         n_chrs = len(cfg.get("target_order") or cfg.get("records") or ())
         donors = cfg.get("donor_datasets") or []
         if b_mode == "C":
-            b_head = bi("Mode C · 自备骨架直通精修入口（跳过 LGZ）", "Mode C · Direct Input Backbone Intake (No LGZ)")
+            b_head = bi("Mode C · 自备骨架直通精修入口（跳过 LGZ）", "Mode C · Direct User Backbone Intake (No LGZ)")
             b_desc = bi(
-                f"按输入顺序完整冻结自备骨架（{n_chrs} 条染色体）作为直通基线，跳过从头 Q0 合成与 LGZ Steps 1–3 供体组装修补（无外部供体组装），保留 < 100 bp 短 N 掩码并将连续 ≥100 bp N 结构缺口直通交付下游长读长精修。",
-                f"Freezes user-supplied chromosomes ({n_chrs} chromosomes) in input order as the direct baseline, skipping de novo Q0 synthesis and LGZ Steps 1–3 donor assembly repair (no donor assemblies), preserving < 100 bp short-N masks and handing ≥100 bp N structural gaps directly to read-based refinement.",
+                f"按输入顺序完整冻结自备骨架（{n_chrs} 条染色体）作为直通基线，跳过从头挂载骨架与 LGZ Steps 1–3 供体整合修补（无外部供体组装），保留 < 100 bp 短 N 掩码并将连续 ≥100 bp N 结构缺口直通交付下游长读长精修。",
+                f"Freezes user-supplied chromosomes ({n_chrs} chromosomes) in input order as the direct baseline, skipping de novo backbone mounting and LGZ Steps 1–3 donor integration (no donor assemblies), preserving < 100 bp short-N masks and handing ≥100 bp N structural gaps directly to read-based refinement.",
             )
         else:
-            b_head = bi("Mode B · 自备骨架 + 供体 LGZ 修补入口", "Mode B · User Backbone + Donor LGZ Intake")
+            b_head = bi("Mode B · 自备骨架 + LGZ 整合入口", "Mode B · User Backbone + LGZ Integration Intake")
             b_desc = bi(
-                f"按输入顺序固定自备骨架（{n_chrs} 条染色体）作为 Q0 基线（跳过从头染色体聚类与多源 Q0 合成），将 {len(donors)} 个显式供体组装（--ds）映射至骨架染色体并执行 LGZ Steps 1–3 局部与结构修补（Q0 → Q3）。",
-                f"Preserves user-supplied chromosomes ({n_chrs} chromosomes) in input order as the Q0 baseline (skipping de novo clustering and multi-source Q0 synthesis), maps {len(donors)} explicit --ds donor assembly dataset(s) onto backbone chromosomes, and executes LGZ Steps 1–3 repair (Q0 → Q3).",
+                f"按输入顺序固定自备骨架（{n_chrs} 条染色体）作为初始骨架基线（跳过从头染色体聚类与多源骨架挂载），将 {len(donors)} 个显式组装（--ds）映射至骨架染色体并执行 LGZ Steps 1–3 整合修补（局部补洞 → 结构修补 → 端粒补齐）。",
+                f"Preserves user-supplied chromosomes ({n_chrs} chromosomes) in input order as the backbone baseline (skipping de novo clustering and multi-source backbone mounting), maps {len(donors)} explicit --ds assembly dataset(s) onto backbone chromosomes, and executes LGZ Steps 1–3 integration (Local Gap Filling → Structural Repair → Telomere Recovery).",
             )
         b_cmp = (
             bi(f"外部比较参考：{cmp_lbl}（独立于自备骨架工作坐标轴）。", f"External comparison reference: {cmp_lbl} (independent of working backbone axis).")
@@ -968,16 +1001,16 @@ def render(root: Path) -> Path:
     )
     if q0_construction and q0_construction.get("summary", {}).get("not_constructed_chromosomes", 0):
         count = q0_construction["summary"]["not_constructed_chromosomes"]
-        body += f'<p class="warn">q0 中有 {esc(display(count))} 个参考 chr 未构建；以下结构条件仅针对已输出序列。<a href="#q0-construction">查看构建范围</a></p>'
+        body += f'<p class="warn">挂载骨架中有 {esc(display(count))} 个参考 chr 未构建；以下结构条件仅针对已输出序列。<a href="#q0-construction">查看构建范围</a></p>'
     body += '<details class="block"><summary>过程阶段索引</summary>' + pipeline_map_html(records, input_facts, final) + '</details></section>'
 
     evo_h3 = (
-        bi("初始骨架直通基线（跳过 LGZ Steps 1–3）", "Direct Input Backbone Baseline (LGZ Steps 1–3 Skipped)")
+        bi("自备骨架直通基线（跳过 LGZ Steps 1–3）", "Direct User Backbone Baseline (LGZ Steps 1–3 Skipped)")
         if b_mode == "C"
         else (
-            bi("自备骨架 Q0 → LGZ 基线演化 (Q0 → Q3)", "User Backbone Q0 → LGZ Baseline Evolution (Q0 → Q3)")
+            bi("自备骨架 → LGZ 整合演化（Steps 1–3）", "User Backbone → LGZ Integration Evolution (Steps 1–3)")
             if b_mode == "B"
-            else bi("q0 → Final Path 演化", "q0 → Final Path Evolution")
+            else bi("挂载骨架 → LGZ 整合演化（Steps 1–3）", "Backbone → LGZ Integration Evolution (Steps 1–3)")
         )
     )
     body += '<section id="results"><h2>' + bi("染色体组成与版本演化", "Chromosomes & Evolution") + "</h2>"

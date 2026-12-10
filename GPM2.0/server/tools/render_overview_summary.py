@@ -233,7 +233,174 @@ def entry_mode_badge_html(eo):
     return f'<span class="{cls}" data-entry-mode="{esc(mode)}">{lbl}</span>'
 
 
-def _entry_topology_banner(vm, eo, auto):
+_TEL_ORDER = ("degap", "teloclip", "telocomp")
+_TEL_DISPLAY = {
+    "degap": "DEGAP",
+    "teloclip": "Teloclip",
+    "telocomp": "TeloComp",
+}
+
+
+def _telomere_refinement_info(vm, tel_info, chr_order):
+    """Extract post-LGZ / post-gap telomere refinement execution status and results from vm."""
+    tel_summary = vm.get("telomere_summary")
+    if not isinstance(tel_summary, dict):
+        alt = vm.get("telomere")
+        tel_summary = alt if isinstance(alt, dict) else None
+    tel_batch = vm.get("telomere_batch")
+
+    if tel_summary is None:
+        if tel_batch:
+            return {
+                "ran": True,
+                "skipped": False,
+                "winning_tool": None,
+                "winning_tool_name": None,
+                "new_positive": 0,
+                "per_chr": dict((tel_info or {}).get("per_chr") or {}),
+                "has_batch": True,
+            }
+        return {
+            "ran": False,
+            "skipped": False,
+            "winning_tool": None,
+            "winning_tool_name": None,
+            "new_positive": 0,
+            "per_chr": {},
+            "has_batch": False,
+        }
+
+    census = tel_summary.get("census") if isinstance(tel_summary.get("census"), dict) else {}
+    skip_reason = census.get("skip")
+    tools_map = tel_summary.get("tools") if isinstance(tel_summary.get("tools"), dict) else {}
+    skip_statuses = {"skipped", "not_requested", "all_ends_already_positive", "no_consensus_motif"}
+    all_skipped = bool(tools_map) and all(
+        str((rec or {}).get("status") or "").strip().lower() in skip_statuses
+        for rec in tools_map.values()
+        if isinstance(rec, dict)
+    )
+    if skip_reason or all_skipped:
+        return {
+            "ran": False,
+            "skipped": True,
+            "winning_tool": None,
+            "winning_tool_name": None,
+            "new_positive": 0,
+            "per_chr": {},
+            "has_batch": bool(tel_batch),
+        }
+
+    ends_rows = tel_summary.get("ends") if isinstance(tel_summary.get("ends"), list) else []
+    ran = bool(tools_map or ends_rows or tel_batch)
+    if not ran:
+        return {
+            "ran": False,
+            "skipped": False,
+            "winning_tool": None,
+            "winning_tool_name": None,
+            "new_positive": 0,
+            "per_chr": {},
+            "has_batch": False,
+        }
+
+    def _t_rank(tk):
+        k = str(tk or "").lower()
+        return _TEL_ORDER.index(k) if k in _TEL_ORDER else len(_TEL_ORDER)
+
+    server_default = tel_summary.get("server_default_by_end") if isinstance(tel_summary.get("server_default_by_end"), dict) else {}
+    accepted_by_end = tel_summary.get("accepted_by_end") if isinstance(tel_summary.get("accepted_by_end"), dict) else {}
+
+    winning_tool = None
+    new_positive = 0
+    if server_default:
+        counts_by_tool = {}
+        for _, tk in server_default.items():
+            if tk:
+                k = str(tk).lower()
+                counts_by_tool[k] = counts_by_tool.get(k, 0) + 1
+        if counts_by_tool:
+            new_positive = sum(counts_by_tool.values())
+            winning_tool = min(counts_by_tool.keys(), key=lambda k: (-counts_by_tool[k], _t_rank(k), k))
+    if new_positive == 0 and tools_map:
+        scored = []
+        for tk, rec in tools_map.items():
+            if not isinstance(rec, dict):
+                continue
+            st = str(rec.get("status") or "").lower()
+            if st in ("failed", "interrupted", "invalidated"):
+                continue
+            np_val = rec.get("new_positive")
+            if isinstance(np_val, int) and np_val > 0:
+                scored.append((np_val, str(tk).lower()))
+        if scored:
+            scored.sort(key=lambda r: (-r[0], _t_rank(r[1]), r[1]))
+            new_positive, winning_tool = scored[0]
+    if new_positive == 0 and accepted_by_end:
+        counts_by_tool = {}
+        for _, tlist in accepted_by_end.items():
+            if isinstance(tlist, list) and tlist:
+                best = min((str(x).lower() for x in tlist if x), key=lambda k: (_t_rank(k), k), default=None)
+                if best:
+                    counts_by_tool[best] = counts_by_tool.get(best, 0) + 1
+        if counts_by_tool:
+            new_positive = sum(counts_by_tool.values())
+            winning_tool = min(counts_by_tool.keys(), key=lambda k: (-counts_by_tool[k], _t_rank(k), k))
+    if new_positive == 0 and ends_rows:
+        acc_by_tool = {}
+        for r in ends_rows:
+            if isinstance(r, dict) and r.get("decision") == "accepted" and r.get("chrom") and r.get("side"):
+                k = str(r.get("tool") or "").lower()
+                acc_by_tool.setdefault(k, set()).add(f"{r['chrom']}.{r['side']}")
+        if acc_by_tool:
+            winning_tool = min(acc_by_tool.keys(), key=lambda k: (-len(acc_by_tool[k]), _t_rank(k), k))
+            new_positive = len(acc_by_tool[winning_tool])
+
+    # Build post-telomere-refinement per-chromosome telomere state map
+    per_chr = {c: list(pair) for c, pair in ((tel_info or {}).get("per_chr") or {}).items()}
+    before_map = census.get("before") if isinstance(census.get("before"), dict) else {}
+    for ek, b_rec in before_map.items():
+        if "." not in ek or not isinstance(b_rec, dict):
+            continue
+        cname, side = ek.rsplit(".", 1)
+        pair = per_chr.setdefault(cname, [None, None])
+        idx = 0 if side == "L" else (1 if side == "R" else None)
+        if idx is not None and pair[idx] is None:
+            pair[idx] = "already_present" if b_rec.get("present") else "missing"
+
+    extended_ends = set()
+    for ek, tk in server_default.items():
+        if tk:
+            extended_ends.add(ek)
+    if not extended_ends and accepted_by_end:
+        for ek, tlist in accepted_by_end.items():
+            if tlist:
+                extended_ends.add(ek)
+    if not extended_ends and ends_rows:
+        for r in ends_rows:
+            if isinstance(r, dict) and r.get("decision") == "accepted" and r.get("chrom") and r.get("side"):
+                if not winning_tool or str(r.get("tool") or "").lower() == winning_tool:
+                    extended_ends.add(f"{r['chrom']}.{r['side']}")
+    for ek in extended_ends:
+        if "." not in ek:
+            continue
+        cname, side = ek.rsplit(".", 1)
+        pair = per_chr.setdefault(cname, [None, None])
+        idx = 0 if side == "L" else (1 if side == "R" else None)
+        if idx is not None:
+            pair[idx] = "extended"
+
+    return {
+        "ran": True,
+        "skipped": False,
+        "winning_tool": winning_tool,
+        "winning_tool_name": _TEL_DISPLAY.get(winning_tool, winning_tool) if winning_tool else None,
+        "new_positive": new_positive,
+        "per_chr": {c: (p[0], p[1]) for c, p in per_chr.items()},
+        "has_batch": bool(tel_batch),
+    }
+
+
+def _entry_topology_banner(vm, eo, auto, tel_ref=None):
     mode = eo["entry_mode"]
     pills = [entry_mode_badge_html(eo)]
     if eo["is_user_backbone"]:
@@ -252,55 +419,74 @@ def _entry_topology_banner(vm, eo, auto):
                 + "</span>"
             )
 
-    has_refinement = bool(auto or vm.get("telomere_batch"))
-    ref_node = (
-        ("is-done", "读长缺口/端粒精修 ✓", "Read Gap/Telomere Refinement ✓")
-        if has_refinement
-        else (
-            ("is-opt", "读长缺口/端粒精修 (未启用)", "Read Gap/Telomere Refinement (not requested)")
-            if mode in ("B", "C")
-            else ("is-opt", "读长缺口/端粒精修 (LGZ-only)", "Read Gap/Telomere Refinement (LGZ-only)")
+    tel_ran = bool((tel_ref or {}).get("ran")) if tel_ref is not None else bool(vm.get("telomere_batch"))
+    has_tel_sec = bool((tel_ref or {}).get("has_batch")) if tel_ref is not None else bool(vm.get("telomere_batch"))
+
+    def _node(scls, zh, en, href=None):
+        inner = bi(zh, en)
+        if href:
+            return f'<a class="ov-topo-node {scls}" href="{esc(href)}">{inner}</a>'
+        return f'<span class="ov-topo-node {scls}">{inner}</span>'
+
+    def _lgz_group(skipped=False):
+        if skipped:
+            return f'<span class="ov-topo-node is-skip" data-topo-group="lgz-skipped">{bi("LGZ 整合 (按 Mode C 跳过)", "LGZ Integration (skipped in Mode C)")}</span>'
+        sub_defs = (
+            ("#first-repair", "Step 1 局部补洞", "Step 1 Local Gap Filling"),
+            ("#structural-repair", "Step 2 结构修补", "Step 2 Structural Repair"),
+            ("#terminal-process", "Step 3 端粒补齐", "Step 3 Telomere Recovery"),
         )
-    )
+        subs_html = []
+        for s_idx, (shref, szh, sen) in enumerate(sub_defs):
+            if s_idx > 0:
+                subs_html.append('<span class="ov-topo-sub-arr" aria-hidden="true">→</span>')
+            subs_html.append(f'<a class="ov-topo-sub" href="{shref}">{bi(szh, sen)}</a>')
+        return (
+            '<div class="ov-topo-group is-done" data-topo-group="lgz">'
+            f'<span class="ov-topo-group-head">{bi("LGZ 整合", "LGZ Integration")}</span>'
+            f'<span class="ov-topo-subs">{"".join(subs_html)}</span>'
+            "</div>"
+        )
+
+    flow_items = [_node("is-done", "输入", "Input", "#inputs")]
     if mode == "C":
-        topo_steps = [
-            ("is-done", "自备骨架载入 ✓", "User Backbone Intake ✓"),
-            ("is-skip", "LGZ 组装修补 (按 Mode C 跳过)", "LGZ Assembly Repair (skipped in Mode C)"),
-            ref_node,
-            ("is-done", "最终交付 ✓", "Final Delivery ✓"),
-        ]
+        flow_items.append(_node("is-done", "自备骨架", "User Backbone", "#backbone-baseline"))
+        flow_items.append(_lgz_group(skipped=True))
     elif mode == "B":
-        topo_steps = [
-            ("is-done", "自备骨架载入 ✓", "User Backbone Intake ✓"),
-            ("is-skip", "从头合成 Q0 (按 Mode B 跳过)", "De Novo Q0 Synthesis (skipped in Mode B)"),
-            ("is-done", "供体映射 + LGZ 修补 (Q0→Q3) ✓", "Donor Mapping + LGZ Repair (Q0→Q3) ✓"),
-            ref_node,
-            ("is-done", "最终交付 ✓", "Final Delivery ✓"),
-        ]
+        flow_items.append(_node("is-done", "自备骨架", "User Backbone", "#alignment-q0"))
+        flow_items.append(_lgz_group(skipped=False))
     else:
-        topo_steps = [
-            ("is-done", "参考比对与分组 ✓", "Ref Alignment & Grouping ✓"),
-            ("is-done", "多源草图构建 Q0 ✓", "De Novo Q0 Synthesis ✓"),
-            ("is-done", "LGZ 组装修补 (Q0→Q3) ✓", "LGZ Assembly Repair (Q0→Q3) ✓"),
-            ref_node,
-            ("is-done", "最终交付 ✓", "Final Delivery ✓"),
-        ]
+        flow_items.append(_node("is-done", "挂载骨架", "Backbone", "#alignment-q0"))
+        flow_items.append(_lgz_group(skipped=False))
+
+    if auto:
+        flow_items.append(_node("is-done", "补洞精修", "Gap Refine", "#auto-refinement"))
+    if tel_ran:
+        flow_items.append(
+            _node(
+                "is-done",
+                "端粒精修",
+                "Telomere Refine",
+                "#telomere-refinement" if has_tel_sec else "#final-path",
+            )
+        )
+    flow_items.append(_node("is-final", "最终路径", "Final Path", "#final-path"))
 
     topo_nodes = []
-    for idx, (scls, zh, en) in enumerate(topo_steps):
+    for idx, item_html in enumerate(flow_items):
         if idx > 0:
             topo_nodes.append('<span class="ov-topo-arr" aria-hidden="true">→</span>')
-        topo_nodes.append(f'<span class="ov-topo-node {scls}">{bi(zh, en)}</span>')
+        topo_nodes.append(item_html)
 
     return (
         f'<div class="ov-topo-banner" data-overview-topology="{esc(mode)}">'
         f'<div class="ov-topo-pills">{"".join(pills)}</div>'
-        f'<div class="ov-topo-strip" role="list" aria-label="Pipeline topology">{"".join(topo_nodes)}</div>'
+        f'<nav class="ov-topo-strip" aria-label="Pipeline topology">{"".join(topo_nodes)}</nav>'
         "</div>"
     )
 
 
-def _build_stage_tracks(vm, chr_order, colors, winning_v, winning_tool_rec, tel_info, auto, eo=None):
+def _build_stage_tracks(vm, chr_order, colors, winning_v, winning_tool_rec, tel_info, auto, eo=None, tel_ref=None):
     lgz = vm["lgz_summary"]
     sv = lgz.get("sequence_versions") or {}
     vt = lgz.get("version_tracks") or {}
@@ -483,28 +669,54 @@ def _build_stage_tracks(vm, chr_order, colors, winning_v, winning_tool_rec, tel_
     q2_g = (sv.get("q2") or {}).get("gap_count")
     q3_g = (sv.get("q3") or {}).get("gap_count")
 
+    tel_ran = bool((tel_ref or {}).get("ran"))
+    has_gap_refine = bool(auto)
+    has_any_refine = has_gap_refine or tel_ran
+
     q0_sub_zh, q0_sub_en = _delta_pill(q0_g, None)
-    q1_sub_zh, q1_sub_en = _delta_pill(q1_g, q0_g)
-    q2_sub_zh, q2_sub_en = _delta_pill(q2_g, q1_g)
-    if tel_info["available"]:
-        ok_t = tel_info["present"] + tel_info["extended"]
-        tot_t = tel_info["total"]
+
+    # Cumulative Backbone -> LGZ Steps 1-3 summary subtitle & tooltip
+    lgz_gap_zh, lgz_gap_en = _delta_pill(q3_g, q0_g)
+    if tel_info["available"] and tel_info["extended"] > 0:
         ext_t = tel_info["extended"]
-        if ext_t > 0:
-            q3_sub_zh = f"+{ext_t} 端粒 · {ok_t}/{tot_t}"
-            q3_sub_en = f"+{ext_t} tel · {ok_t}/{tot_t}"
+        if q3_g is not None:
+            q3_sub_zh = f"{lgz_gap_zh} · +{ext_t} 端粒"
+            q3_sub_en = f"{lgz_gap_en} · +{ext_t} tel"
         else:
-            q3_sub_zh = f"{ok_t}/{tot_t} 端粒"
-            q3_sub_en = f"{ok_t}/{tot_t} tel"
+            ok_t = tel_info["present"] + ext_t
+            q3_sub_zh = f"+{ext_t} 端粒 · {ok_t}/{tel_info['total']}"
+            q3_sub_en = f"+{ext_t} tel · {ok_t}/{tel_info['total']}"
+    elif q3_g is not None:
+        q3_sub_zh, q3_sub_en = lgz_gap_zh, lgz_gap_en
+    elif tel_info["available"]:
+        ok_t = tel_info["present"] + tel_info["extended"]
+        q3_sub_zh = f"{ok_t}/{tel_info['total']} 端粒"
+        q3_sub_en = f"{ok_t}/{tel_info['total']} tel"
     else:
-        q3_sub_zh, q3_sub_en = _delta_pill(q3_g, q2_g)
+        q3_sub_zh, q3_sub_en = ("—", "—")
+
+    step_chain_bits = []
+    for lbl_s, g_s in (("Backbone", q0_g), ("Step 1", q1_g), ("Step 2", q2_g), ("Step 3", q3_g)):
+        if g_s is not None:
+            step_chain_bits.append(f"{lbl_s}: {g_s}")
+    lgz_tip_zh = (
+        f"LGZ Steps 1–3 整合（{' → '.join(step_chain_bits)} Gap）"
+        if step_chain_bits
+        else "LGZ Steps 1–3 整合（局部补洞 → 结构修补 → 端粒补齐）"
+    )
+    lgz_tip_en = (
+        f"LGZ Steps 1–3 Integration ({' → '.join(step_chain_bits)} gaps)"
+        if step_chain_bits
+        else "LGZ Steps 1–3 Integration (Local Gap Filling → Structural Repair → Telomere Recovery)"
+    )
 
     mode = (eo or {}).get("entry_mode") or "A"
+    base_rows = q0_rows or q3_rows
+    base_g = q0_g if q0_g is not None else q3_g
+
     if mode == "C":
-        base_rows = q0_rows or q3_rows
-        base_g = q0_g if q0_g is not None else q3_g
         base_sub_zh, base_sub_en = _delta_pill(base_g, None)
-        if not auto and tel_info["available"]:
+        if not has_any_refine and tel_info["available"]:
             ok_t = tel_info["present"] + tel_info["extended"]
             tot_t = tel_info["total"]
             base_sub_zh = f"{ok_t}/{tot_t} 端粒"
@@ -512,101 +724,230 @@ def _build_stage_tracks(vm, chr_order, colors, winning_v, winning_tool_rec, tel_
         stages = [
             {
                 "key": "q0",
-                "tag": "Input" if auto else "Final",
-                "zh": "初始骨架",
-                "en": "Input Backbone",
+                "tag": "Backbone",
+                "tag_zh": "自备骨架",
+                "tag_en": "Backbone",
+                "zh": "自备骨架输入" if has_any_refine else "自备骨架输入（最终）",
+                "en": "User Backbone Input" if has_any_refine else "User Backbone Input (Final)",
                 "sub_zh": base_sub_zh,
                 "sub_en": base_sub_en,
-                "href": "#backbone-baseline" if auto else "#final-path",
-                "jump_zh": "02 自备骨架直通基线" if auto else "03 最终路径",
-                "jump_en": "02 Direct Backbone Baseline" if auto else "03 Final Path",
-                "show_tel": not auto,
-                "is_final": not auto,
+                "tip_zh": "自备骨架输入（Mode C 直通基线）",
+                "tip_en": "User Backbone Input (Mode C Direct Baseline)",
+                "href": "#backbone-baseline" if has_any_refine else "#final-path",
+                "jump_zh": "02 自备骨架直通基线" if has_any_refine else "03 最终路径",
+                "jump_en": "02 Direct Backbone Baseline" if has_any_refine else "03 Final Path",
+                "show_tel": not has_any_refine,
+                "is_final": not has_any_refine,
                 "rows": base_rows,
             }
         ]
     elif mode == "B":
+        is_lgz_final = not has_any_refine
         stages = [
             {
-                "key": "q0", "tag": "Q0", "zh": "自备骨架 Q0", "en": "User Backbone Q0",
-                "sub_zh": q0_sub_zh, "sub_en": q0_sub_en,
-                "href": "#alignment-q0", "jump_zh": "03 自备骨架基线 (Q0)", "jump_en": "03 User Backbone Baseline (Q0)",
-                "show_tel": False, "is_final": False, "rows": q0_rows,
-            },
-            {
-                "key": "q1", "tag": "Q1", "zh": "局部修补", "en": "Local Repair",
-                "sub_zh": q1_sub_zh, "sub_en": q1_sub_en,
-                "href": "#first-repair", "jump_zh": "04 局部修补", "jump_en": "04 Local Repair",
-                "show_tel": False, "is_final": False, "rows": q1_rows,
-            },
-            {
-                "key": "q2", "tag": "Q2", "zh": "结构修复", "en": "Structural Repair",
-                "sub_zh": q2_sub_zh, "sub_en": q2_sub_en,
-                "href": "#structural-repair", "jump_zh": "05 结构修复", "jump_en": "05 Structural Repair",
-                "show_tel": False, "is_final": False, "rows": q2_rows,
+                "key": "q0",
+                "tag": "Backbone",
+                "tag_zh": "自备骨架",
+                "tag_en": "Backbone",
+                "zh": "自备骨架",
+                "en": "User Backbone",
+                "sub_zh": q0_sub_zh,
+                "sub_en": q0_sub_en,
+                "tip_zh": "自备骨架基线",
+                "tip_en": "User Backbone Baseline",
+                "href": "#alignment-q0",
+                "jump_zh": "03 自备骨架基线",
+                "jump_en": "03 User Backbone Baseline",
+                "show_tel": False,
+                "is_final": False,
+                "rows": q0_rows,
             },
             {
                 "key": "q3",
-                "tag": "LGZ" if auto else "Final",
-                "zh": "LGZ 精修基线" if auto else "LGZ 最终路径",
-                "en": "LGZ Baseline" if auto else "LGZ Final Path",
-                "sub_zh": q3_sub_zh, "sub_en": q3_sub_en,
-                "href": "#terminal-process" if auto else "#final-path",
-                "jump_zh": "06 端粒处理" if auto else "08 最终路径",
-                "jump_en": "06 Telomere Processing" if auto else "08 Final Path",
-                "show_tel": True, "is_final": not auto, "rows": q3_rows,
+                "tag": "LGZ",
+                "tag_zh": "LGZ 整合",
+                "tag_en": "LGZ",
+                "zh": "LGZ 整合（最终）" if is_lgz_final else "LGZ 整合",
+                "en": "LGZ Integration (Final)" if is_lgz_final else "LGZ Integration",
+                "sub_zh": q3_sub_zh,
+                "sub_en": q3_sub_en,
+                "tip_zh": lgz_tip_zh,
+                "tip_en": lgz_tip_en,
+                "href": "#final-path" if is_lgz_final else "#terminal-process",
+                "jump_zh": "08 最终路径" if is_lgz_final else "06 LGZ Step 3 · 端粒补齐",
+                "jump_en": "08 Final Path" if is_lgz_final else "06 LGZ Step 3 · Telomere Recovery",
+                "show_tel": True,
+                "is_final": is_lgz_final,
+                "rows": q3_rows,
             },
         ]
     else:
+        is_lgz_final = not has_any_refine
         stages = [
             {
-                "key": "q0", "tag": "q0", "zh": "初始路径", "en": "Initial Path",
-                "sub_zh": q0_sub_zh, "sub_en": q0_sub_en,
-                "href": "#alignment-q0", "jump_zh": "03 初始路径", "jump_en": "03 Initial Path",
-                "show_tel": False, "is_final": False, "rows": q0_rows,
-            },
-            {
-                "key": "q1", "tag": "q1", "zh": "局部修补", "en": "Local Repair",
-                "sub_zh": q1_sub_zh, "sub_en": q1_sub_en,
-                "href": "#first-repair", "jump_zh": "04 局部修补", "jump_en": "04 Local Repair",
-                "show_tel": False, "is_final": False, "rows": q1_rows,
-            },
-            {
-                "key": "q2", "tag": "q2", "zh": "结构修复", "en": "Structural Repair",
-                "sub_zh": q2_sub_zh, "sub_en": q2_sub_en,
-                "href": "#structural-repair", "jump_zh": "05 结构修复", "jump_en": "05 Structural Repair",
-                "show_tel": False, "is_final": False, "rows": q2_rows,
+                "key": "q0",
+                "tag": "Backbone",
+                "tag_zh": "挂载骨架",
+                "tag_en": "Backbone",
+                "zh": "染色体挂载骨架",
+                "en": "Chromosome Backbone",
+                "sub_zh": q0_sub_zh,
+                "sub_en": q0_sub_en,
+                "tip_zh": "染色体挂载骨架（多源初始组装）",
+                "tip_en": "Chromosome Backbone (initial multi-source mounting)",
+                "href": "#alignment-q0",
+                "jump_zh": "03 染色体挂载骨架",
+                "jump_en": "03 Chromosome Backbone",
+                "show_tel": False,
+                "is_final": False,
+                "rows": q0_rows,
             },
             {
                 "key": "q3",
-                "tag": "q3" if auto else "Final",
-                "zh": "端粒处理" if auto else "最终路径",
-                "en": "Telomere Processing" if auto else "Final Path",
-                "sub_zh": q3_sub_zh, "sub_en": q3_sub_en,
-                "href": "#terminal-process" if auto else "#final-path",
-                "jump_zh": "06 端粒处理" if auto else "07 最终路径",
-                "jump_en": "06 Telomere Processing" if auto else "07 Final Path",
-                "show_tel": True, "is_final": not auto, "rows": q3_rows,
+                "tag": "LGZ",
+                "tag_zh": "LGZ 整合",
+                "tag_en": "LGZ",
+                "zh": "LGZ 整合（最终）" if is_lgz_final else "LGZ 整合",
+                "en": "LGZ Integration (Final)" if is_lgz_final else "LGZ Integration",
+                "sub_zh": q3_sub_zh,
+                "sub_en": q3_sub_en,
+                "tip_zh": lgz_tip_zh,
+                "tip_en": lgz_tip_en,
+                "href": "#final-path" if is_lgz_final else "#terminal-process",
+                "jump_zh": "07 最终路径" if is_lgz_final else "06 LGZ Step 3 · 端粒补齐",
+                "jump_en": "07 Final Path" if is_lgz_final else "06 LGZ Step 3 · Telomere Recovery",
+                "show_tel": True,
+                "is_final": is_lgz_final,
+                "rows": q3_rows,
             },
         ]
 
-    if auto and winning_v:
-        fstats = _final_track_stats(winning_v, winning_tool_rec)
-        fg = fstats["gaps"]
-        tname = "LGZ" if winning_v["tool"] == "lgz" else NAMES.get(winning_v["tool"], winning_v["tool"])
-        prev_g_ref = (q0_g if q0_g is not None else q3_g) if mode == "C" else q3_g
-        if prev_g_ref is not None:
-            diff = fg - prev_g_ref
-            fsub_zh = f"{diff} Gap · 剩 {fg}" if diff < 0 else f"剩 {fg} Gap"
-            fsub_en = f"{diff} · {fg} left" if diff < 0 else f"{fg} left"
+    prev_g_ref = base_g if mode == "C" else q3_g
+    gap_after_refine = prev_g_ref
+    gap_rows = final_rows or q3_rows or base_rows
+
+    if has_gap_refine:
+        is_gap_final = not tel_ran
+        fstats = _final_track_stats(winning_v, winning_tool_rec) if (winning_v and winning_v.get("tracks")) else None
+        fg = fstats["gaps"] if fstats is not None else prev_g_ref
+        gap_after_refine = fg
+        win_tool = winning_v.get("tool") if isinstance(winning_v, dict) else None
+        closed_n = 0
+        if win_tool and win_tool != "lgz":
+            decs = (winning_tool_rec or {}).get("gap_decisions") or {}
+            cnts = (winning_tool_rec or {}).get("counts") or {}
+            if decs:
+                closed_n = sum(1 for d in decs.values() if d.get("state") == "closed")
+            elif cnts:
+                closed_n = int(cnts.get("closed") or 0)
+            else:
+                closed_n = int((winning_v or {}).get("edits") or 0)
+            if prev_g_ref is not None and fg is not None and fg < prev_g_ref:
+                closed_n = max(closed_n, prev_g_ref - fg)
+
+        if win_tool and win_tool != "lgz" and closed_n > 0:
+            tname = NAMES.get(win_tool, win_tool)
+            g_zh = f"补洞精修 · {tname}"
+            g_en = f"Gap Refine · {tname}"
+            if prev_g_ref is not None and fg is not None:
+                diff = fg - prev_g_ref
+                if diff < 0:
+                    fsub_zh = f"{diff} Gap · 剩 {fg}"
+                    fsub_en = f"{diff} · {fg} left"
+                else:
+                    fsub_zh = f"闭合 {closed_n} · 剩 {fg} Gap"
+                    fsub_en = f"{closed_n} closed · {fg} left"
+            else:
+                fsub_zh = f"闭合 {closed_n} Gap"
+                fsub_en = f"{closed_n} closed"
         else:
-            fsub_zh = f"剩 {fg} Gap"
-            fsub_en = f"{fg} gaps"
+            g_zh = "补洞精修（最终）" if is_gap_final else "补洞精修"
+            g_en = "Gap Refine (Final)" if is_gap_final else "Gap Refine"
+            if mode == "C":
+                fsub_zh = "已执行 · 维持骨架基线"
+                fsub_en = "Executed · backbone retained"
+            else:
+                fsub_zh = "已执行 · 维持 LGZ 基线"
+                fsub_en = "Executed · LGZ retained"
+
+        if is_gap_final:
+            gap_href = "#final-path"
+            gap_jump_zh = "08 最终路径"
+            gap_jump_en = "08 Final Path"
+        else:
+            gap_href = "#auto-refinement"
+            gap_jump_zh = "07a 补洞精修" if mode == "A" else "07 补洞精修"
+            gap_jump_en = "07a Gap Refinement" if mode == "A" else "07 Gap Refinement"
+
         stages.append({
-            "key": "final", "tag": "Final", "zh": f"最终路径 · {tname}", "en": f"Final · {tname}",
-            "sub_zh": fsub_zh, "sub_en": fsub_en,
-            "href": "#final-path", "jump_zh": "08 最终路径", "jump_en": "08 Final Path",
-            "show_tel": True, "is_final": True, "rows": final_rows or q3_rows,
+            "key": "final" if is_gap_final else "gap_refine",
+            "tag": "Gap Refine",
+            "tag_zh": "补洞精修",
+            "tag_en": "Gap Refine",
+            "zh": g_zh,
+            "en": g_en,
+            "sub_zh": fsub_zh,
+            "sub_en": fsub_en,
+            "tip_zh": g_zh + ("（最终）" if is_gap_final and "最终" not in g_zh else ""),
+            "tip_en": g_en + (" (Final)" if is_gap_final and "(Final)" not in g_en else ""),
+            "href": gap_href,
+            "jump_zh": gap_jump_zh,
+            "jump_en": gap_jump_en,
+            "show_tel": True,
+            "is_final": is_gap_final,
+            "rows": gap_rows,
+        })
+
+    if tel_ran:
+        tel_new = int((tel_ref or {}).get("new_positive") or 0)
+        tel_tname = (tel_ref or {}).get("winning_tool_name")
+        if tel_new > 0 and tel_tname:
+            t_zh = f"端粒精修 · {tel_tname}"
+            t_en = f"Telomere Refine · {tel_tname}"
+            tel_word = "telomere" if tel_new == 1 else "telomeres"
+            if gap_after_refine is not None:
+                gap_word = "gap" if gap_after_refine == 1 else "gaps"
+                tsub_zh = f"+{tel_new} 端粒 · 剩 {gap_after_refine} Gap"
+                tsub_en = f"+{tel_new} {tel_word} · {gap_after_refine} {gap_word} left"
+            else:
+                tsub_zh = f"+{tel_new} 端粒"
+                tsub_en = f"+{tel_new} {tel_word}"
+        elif tel_new > 0:
+            t_zh = "端粒精修（最终）"
+            t_en = "Telomere Refine (Final)"
+            tel_word = "telomere" if tel_new == 1 else "telomeres"
+            if gap_after_refine is not None:
+                gap_word = "gap" if gap_after_refine == 1 else "gaps"
+                tsub_zh = f"+{tel_new} 端粒 · 剩 {gap_after_refine} Gap"
+                tsub_en = f"+{tel_new} {tel_word} · {gap_after_refine} {gap_word} left"
+            else:
+                tsub_zh = f"+{tel_new} 端粒"
+                tsub_en = f"+{tel_new} {tel_word}"
+        else:
+            t_zh = "端粒精修（最终）"
+            t_en = "Telomere Refine (Final)"
+            tsub_zh = "已执行 · 维持基线"
+            tsub_en = "Executed · baseline retained"
+
+        has_tel_sec = bool((tel_ref or {}).get("has_batch"))
+        stages.append({
+            "key": "final",
+            "tag": "Tel Refine",
+            "tag_zh": "端粒精修",
+            "tag_en": "Tel Refine",
+            "zh": t_zh,
+            "en": t_en,
+            "sub_zh": tsub_zh,
+            "sub_en": tsub_en,
+            "tip_zh": t_zh + ("（最终）" if "最终" not in t_zh else ""),
+            "tip_en": t_en + (" (Final)" if "(Final)" not in t_en else ""),
+            "href": "#telomere-refinement" if has_tel_sec else "#final-path",
+            "jump_zh": "07b 端粒精修" if has_tel_sec else "08 最终路径",
+            "jump_en": "07b Telomere Refinement" if has_tel_sec else "08 Final Path",
+            "show_tel": True,
+            "is_final": True,
+            "rows": gap_rows,
+            "tel_per_chr": (tel_ref or {}).get("per_chr") or tel_info["per_chr"],
         })
 
     default_key = stages[-1]["key"]
@@ -647,10 +988,6 @@ def _render_rail_html(segs, domain, tel_pair=None, show_tel=False, cen_marks=Non
 def _svg_gap_combo(vm, sv, versions, tools, winning_v, fstats, auto, eo=None):
     """Chart 1: Combined Gap count trajectory (line + tool branches) & Gap total bp (background bars)."""
     W, H = 460, 176
-    has_branches = bool(auto and versions)
-    pad_l, pad_r, pad_t, pad_b = 34, 118 if has_branches else 34, 24, 26
-    plot_w = W - pad_l - pad_r
-    plot_h = H - pad_t - pad_b
 
     mode = (eo or {}).get("entry_mode") or "A"
     base_stages = []
@@ -659,27 +996,27 @@ def _svg_gap_combo(vm, sv, versions, tools, winning_v, fstats, auto, eo=None):
         g = rec.get("gap_count")
         gbp = rec.get("gap_bp") if rec.get("gap_bp") is not None else rec.get("n_bp")
         if g is not None:
-            base_stages.append(("Input", int(g), int(gbp or 0)))
+            base_stages.append(("自备骨架", "Backbone", int(g), int(gbp or 0)))
     else:
-        lbl_map = {"q0": "Q0", "q1": "Q1", "q2": "Q2", "q3": "LGZ"} if mode == "B" else {}
-        for k in ("q0", "q1", "q2", "q3"):
+        bb_zh = "挂载骨架" if mode == "A" else "自备骨架"
+        for k, l_zh, l_en in (("q0", bb_zh, "Backbone"), ("q3", "LGZ 整合", "LGZ")):
             rec = sv.get(k) or {}
             g = rec.get("gap_count")
             gbp = rec.get("gap_bp") if rec.get("gap_bp") is not None else rec.get("n_bp")
             if g is not None:
-                base_stages.append((lbl_map.get(k, k), int(g), int(gbp or 0)))
+                base_stages.append((l_zh, l_en, int(g), int(gbp or 0)))
 
     by_tool = {t["tool"]: t for t in tools}
     loci_total = len((vm.get("refinement_summary") or {}).get("original_loci") or [])
+    base_end_g = base_stages[-1][2] if base_stages else None
     tool_branches = []
-    if has_branches:
+    if auto and (versions or tools):
         win_tool = winning_v["tool"] if winning_v else None
-        for v in versions:
+        iter_items = versions if versions else [{"tool": t["tool"], "tracks": None, "edits": None} for t in tools]
+        for v in iter_items:
             t = v["tool"]
             trec = by_tool.get(t)
             st = _final_track_stats(v, trec) if v.get("tracks") else None
-            if st is None:
-                continue
             decs = (trec or {}).get("gap_decisions") or {}
             cnts = (trec or {}).get("counts") or {}
             if decs:
@@ -689,14 +1026,25 @@ def _svg_gap_combo(vm, sv, versions, tools, winning_v, fstats, auto, eo=None):
                 closed = int(cnts.get("closed") or 0)
                 denom = loci_total or sum(int(cnts.get(x) or 0) for x in ("closed", "partial", "rejected", "unfilled"))
             else:
-                closed = v.get("edits") or 0
+                closed = int(v.get("edits") or 0)
                 denom = loci_total
+            if st is not None:
+                gaps_val = st["gaps"]
+                gap_bp_val = st["gap_bp"]
+            elif base_end_g is not None:
+                gaps_val = max(0, base_end_g - closed)
+                gap_bp_val = 0
+            elif cnts:
+                gaps_val = sum(int(cnts.get(x) or 0) for x in ("partial", "rejected", "unfilled"))
+                gap_bp_val = 0
+            else:
+                continue
             tool_branches.append({
                 "tool": t,
                 "name": _SHORT_TOOL.get(t, NAMES.get(t, t)),
                 "full_name": NAMES.get(t, t),
-                "gaps": st["gaps"],
-                "gap_bp": st["gap_bp"],
+                "gaps": gaps_val,
+                "gap_bp": gap_bp_val,
                 "closed": closed,
                 "denom": denom,
                 "winner": t == win_tool,
@@ -704,10 +1052,14 @@ def _svg_gap_combo(vm, sv, versions, tools, winning_v, fstats, auto, eo=None):
             })
         tool_branches.sort(key=lambda r: (0 if r["winner"] else 1, r["gaps"], r["order"]))
 
+    pad_l, pad_r, pad_t, pad_b = 34, 118 if tool_branches else 34, 24, 26
+    plot_w = W - pad_l - pad_r
+    plot_h = H - pad_t - pad_b
+
     if not base_stages and not tool_branches:
         return '<p class="muted" style="margin:.5rem 0">' + bi("暂无阶段 Gap 数据。", "No stage gap data.") + "</p>", ""
 
-    all_cnt = [g for _, g, _ in base_stages] + [b["gaps"] for b in tool_branches]
+    all_cnt = [g for _, _, g, _ in base_stages] + [b["gaps"] for b in tool_branches]
     max_cnt = max(all_cnt) if all_cnt else 1
     if max_cnt <= 0:
         max_cnt = 4
@@ -716,7 +1068,7 @@ def _svg_gap_combo(vm, sv, versions, tools, winning_v, fstats, auto, eo=None):
         step += 1
     y_top = step * 4
 
-    bar_bps = [bp for _, _, bp in base_stages]
+    bar_bps = [bp for _, _, _, bp in base_stages]
     if tool_branches:
         bar_bps.append(tool_branches[0]["gap_bp"])
     max_bp = max([1, *bar_bps])
@@ -763,15 +1115,15 @@ def _svg_gap_combo(vm, sv, versions, tools, winning_v, fstats, auto, eo=None):
         if bh >= 14:
             svg.append(f'<text x="{xs[i]:.1f}" y="{base_y - 4:.1f}" text-anchor="middle" class="ov-bar-bp">{esc(_fmt_compact_bp(bp))}</text>')
 
-    # Foreground LGZ polyline (q0..q3)
+    # Foreground LGZ polyline (Backbone -> LGZ)
     if base_stages:
-        poly_coords = [(xs[i], y_cnt(g)) for i, (_, g, _) in enumerate(base_stages)]
+        poly_coords = [(xs[i], y_cnt(g)) for i, (_, _, g, _) in enumerate(base_stages)]
         pts_str = " ".join(f"{x:.1f},{y:.1f}" for x, y in poly_coords)
         svg.append(f'<polyline points="{pts_str}" fill="none" stroke="var(--brand)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>')
 
-    # Multi-tool branches from q3 to Final
+    # Multi-tool branches from LGZ/Backbone to Gap Refine
     if tool_branches and base_stages:
-        x0, y0 = xs[len(base_stages) - 1], y_cnt(base_stages[-1][1])
+        x0, y0 = xs[len(base_stages) - 1], y_cnt(base_stages[-1][2])
         x1 = xs[-1]
         for b in reversed(tool_branches):
             y1 = y_cnt(b["gaps"])
@@ -810,21 +1162,23 @@ def _svg_gap_combo(vm, sv, versions, tools, winning_v, fstats, auto, eo=None):
                 svg.append(f'<circle cx="{x1:.1f}" cy="{y1:.1f}" r="2.7" fill="var(--surface-panel)" stroke="var(--border-strong)" stroke-width="1.4"><title>{esc(b["full_name"])}: {b["gaps"]} gaps, closed {b["closed"]}/{b["denom"]}</title></circle>')
                 svg.append(f'<text x="{x1 + 10:.1f}" y="{ly + 3:.1f}" class="ov-lbl-sub">{esc(b["name"])} {b["gaps"]}{esc(cl_str)}</text>')
 
-    for i, (lbl, g, _) in enumerate(base_stages):
+    for i, (l_zh, l_en, g, _) in enumerate(base_stages):
         x, y = xs[i], y_cnt(g)
-        svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3.2" fill="var(--brand)" stroke="var(--surface-panel)" stroke-width="1.4"><title>{esc(lbl)}: {g} gaps</title></circle>')
+        svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3.2" fill="var(--brand)" stroke="var(--surface-panel)" stroke-width="1.4"><title>{esc(l_en)}: {g} gaps</title></circle>')
         svg.append(f'<text x="{x:.1f}" y="{y - 7:.1f}" text-anchor="middle" class="ov-val-txt">{g}</text>')
-        svg.append(f'<text x="{x:.1f}" y="{H - 8}" text-anchor="middle" class="ov-ax-lbl">{esc(lbl)}</text>')
+        svg.append(f'<text x="{x:.1f}" y="{H - 8}" text-anchor="middle" class="ov-ax-lbl t-zh">{esc(l_zh)}</text>')
+        svg.append(f'<text x="{x:.1f}" y="{H - 8}" text-anchor="middle" class="ov-ax-lbl t-en">{esc(l_en)}</text>')
 
     if tool_branches:
-        svg.append(f'<text x="{xs[-1]:.1f}" y="{H - 8}" text-anchor="middle" class="ov-ax-lbl is-win">Final</text>')
+        svg.append(f'<text x="{xs[-1]:.1f}" y="{H - 8}" text-anchor="middle" class="ov-ax-lbl is-win t-zh">补洞精修</text>')
+        svg.append(f'<text x="{xs[-1]:.1f}" y="{H - 8}" text-anchor="middle" class="ov-ax-lbl is-win t-en">Gap Refine</text>')
 
     svg.append("</svg>")
 
     meta_bits = []
     if base_stages:
-        s_g = base_stages[0][1]
-        e_g = tool_branches[0]["gaps"] if tool_branches else base_stages[-1][1]
+        s_g = base_stages[0][2]
+        e_g = tool_branches[0]["gaps"] if tool_branches else base_stages[-1][2]
         meta_bits.append(f"{s_g} → {e_g}")
     if len(bar_bps) >= 2 and bar_bps[0] > 0:
         d_bp = bar_bps[-1] - bar_bps[0]
@@ -835,7 +1189,7 @@ def _svg_gap_combo(vm, sv, versions, tools, winning_v, fstats, auto, eo=None):
     return "".join(svg), meta
 
 
-def _svg_contig_continuity(stages, sv, fstats, auto, eo=None):
+def _svg_contig_continuity(stages, sv, fstats, auto, eo=None, tel_ref=None):
     """Chart 2: Gap-split Contig N50 leap & block count reduction across stages (with Scaffold N50 reference line)."""
     W, H = 460, 176
     pad_l, pad_r, pad_t, pad_b = 44, 18, 24, 34
@@ -849,29 +1203,33 @@ def _svg_contig_continuity(stages, sv, fstats, auto, eo=None):
         res = _contig_continuity(st["rows"])
         if res is not None:
             cn50, ccnt = res
-            items.append((st["tag"], cn50, ccnt, st["is_final"]))
+            items.append((st.get("tag_zh") or st["tag"], st.get("tag_en") or st["tag"], cn50, ccnt, st["is_final"]))
 
     if not items:
         use_contig = False
         mode = (eo or {}).get("entry_mode") or "A"
+        tel_ran = bool((tel_ref or {}).get("ran"))
         if mode == "C":
             v = (sv.get("q0") or sv.get("q3") or {}).get("n50_bp")
             if v:
-                items.append(("Input", int(v), None, not auto))
+                items.append(("自备骨架", "Backbone", int(v), None, not (auto or tel_ran)))
         else:
-            lbl_map = {"q0": "Q0", "q1": "Q1", "q2": "Q2", "q3": "LGZ"} if mode == "B" else {}
-            for k in ("q0", "q1", "q2", "q3"):
+            bb_zh = "挂载骨架" if mode == "A" else "自备骨架"
+            for k, l_zh, l_en in (("q0", bb_zh, "Backbone"), ("q3", "LGZ 整合", "LGZ")):
                 v = (sv.get(k) or {}).get("n50_bp")
                 if v:
-                    items.append((lbl_map.get(k, k), int(v), None, False))
-        if auto and fstats and fstats.get("n50_bp"):
-            items.append(("Final", int(fstats["n50_bp"]), None, True))
+                    items.append((l_zh, l_en, int(v), None, k == "q3" and not (auto or tel_ran)))
+        fin_n50 = (fstats or {}).get("n50_bp") or (sv.get("q3") or {}).get("n50_bp") or (sv.get("q0") or {}).get("n50_bp")
+        if auto and fin_n50:
+            items.append(("补洞精修", "Gap Refine", int(fin_n50), None, not tel_ran))
+        if tel_ran and fin_n50:
+            items.append(("端粒精修", "Tel Refine", int(fin_n50), None, True))
 
     if not items:
         return '<p class="muted" style="margin:.5rem 0">' + bi("暂无连续性统计数据。", "No continuity data.") + "</p>", ""
 
     scaf_n50 = (fstats or {}).get("n50_bp") or (sv.get("q3") or {}).get("n50_bp") or (sv.get("q0") or {}).get("n50_bp") or 0
-    max_v = max([1, *(x[1] for x in items), scaf_n50 if use_contig else 0])
+    max_v = max([1, *(x[2] for x in items), scaf_n50 if use_contig else 0])
     y_top = max_v * 1.15
 
     def y_pos(val):
@@ -895,17 +1253,18 @@ def _svg_contig_continuity(stages, sv, fstats, auto, eo=None):
     n = len(items)
     slot = plot_w / max(1, n)
     bw = min(34.0, slot * 0.48)
-    for i, (lbl, val, cnt, is_fin) in enumerate(items):
+    for i, (l_zh, l_en, val, cnt, is_fin) in enumerate(items):
         cx = pad_l + slot * (i + 0.5)
         y = y_pos(val)
         bh = max(3.0, base_y - y)
         col = "var(--gen-closed)" if is_fin else "var(--brand)"
         op = ".92" if is_fin else ".8"
-        tip = f"{lbl}: {'Contig' if use_contig else 'Scaffold'} N50 {val:,} bp" + (f" ({cnt} blocks)" if cnt else "")
+        tip = f"{l_en}: {'Contig' if use_contig else 'Scaffold'} N50 {val:,} bp" + (f" ({cnt} blocks)" if cnt else "")
         svg.append(f'<rect x="{cx - bw / 2:.1f}" y="{y:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="2.5" fill="{col}" opacity="{op}"><title>{esc(tip)}</title></rect>')
         svg.append(f'<text x="{cx:.1f}" y="{y - 5:.1f}" text-anchor="middle" class="ov-val-txt">{esc(_fmt_compact_bp(val))}</text>')
         lcls = "ov-ax-lbl is-win" if is_fin else "ov-ax-lbl"
-        svg.append(f'<text x="{cx:.1f}" y="{base_y + 13:.1f}" text-anchor="middle" class="{lcls}">{esc(lbl)}</text>')
+        svg.append(f'<text x="{cx:.1f}" y="{base_y + 13:.1f}" text-anchor="middle" class="{lcls} t-zh">{esc(l_zh)}</text>')
+        svg.append(f'<text x="{cx:.1f}" y="{base_y + 13:.1f}" text-anchor="middle" class="{lcls} t-en">{esc(l_en)}</text>')
         if cnt is not None:
             svg.append(f'<text x="{cx:.1f}" y="{base_y + 25:.1f}" text-anchor="middle" class="ov-ax-txt t-zh">{cnt}段</text>')
             svg.append(f'<text x="{cx:.1f}" y="{base_y + 25:.1f}" text-anchor="middle" class="ov-ax-txt t-en">{cnt} ctgs</text>')
@@ -913,8 +1272,8 @@ def _svg_contig_continuity(stages, sv, fstats, auto, eo=None):
     svg.append("</svg>")
 
     meta = ""
-    if use_contig and len(items) >= 2 and items[0][1] > 0:
-        v0, v1 = items[0][1], items[-1][1]
+    if use_contig and len(items) >= 2 and items[0][2] > 0:
+        v0, v1 = items[0][2], items[-1][2]
         pct = round(100 * (v1 - v0) / v0)
         if pct > 0:
             meta = f'<span class="ov-chart-meta is-ok">Contig N50 {_fmt_compact_bp(v0)} → {_fmt_compact_bp(v1)} (+{pct}%)</span>'
@@ -1521,7 +1880,7 @@ _RP_ENTRY_LABELS = {
 _RP_GROUPS = (
     ("prepare", "准备", "Prepare", "var(--ds-5)"),
     ("alignment", "比对", "Alignment", "var(--ds-0)"),
-    ("q0", "Q0", "Q0", "var(--ds-2)"),
+    ("q0", "挂载骨架", "Backbone", "var(--ds-2)"),
     ("lgz", "LGZ", "LGZ", "var(--ds-1)"),
     ("gap", "补洞", "Gap", "var(--gen-closed)"),
     ("tel", "端粒", "Telomere", "var(--ds-3)"),
@@ -1535,7 +1894,7 @@ _RP_FILTER_PILLS = (
     ("all", "全部", "All"),
     ("prepare", "准备", "Prepare"),
     ("alignment", "比对", "Alignment"),
-    ("q0", "Q0", "Q0"),
+    ("q0", "挂载骨架", "Backbone"),
     ("lgz", "LGZ", "LGZ"),
     ("gap", "补洞", "Gap"),
     ("tel", "端粒", "Telomere"),
@@ -2574,10 +2933,10 @@ def _rp_legacy_manual_section(vm):
 _RP_FINE_UNITS = (
     ("prepare", "准备", "Prepare", "prepare"),
     ("alignment", "比对", "Alignment", "alignment"),
-    ("q0", "Q0 构建", "Q0 Build", "q0"),
-    ("step1", "LGZ Step1", "LGZ Step1", "lgz"),
-    ("step2", "LGZ Step2", "LGZ Step2", "lgz"),
-    ("step3", "LGZ Step3", "LGZ Step3", "lgz"),
+    ("q0", "挂载骨架", "Backbone", "q0"),
+    ("step1", "LGZ Step 1", "LGZ Step 1", "lgz"),
+    ("step2", "LGZ Step 2", "LGZ Step 2", "lgz"),
+    ("step3", "LGZ Step 3", "LGZ Step 3", "lgz"),
     ("lgz_finalize", "LGZ 归档", "LGZ Finalize", "lgz"),
     ("gap.degap", "补洞·DEGAP", "Gap·DEGAP", "gap"),
     ("gap.quartet", "补洞·QuarTeT", "Gap·QuarTeT", "gap"),
@@ -3497,7 +3856,7 @@ def _runtime_bar_html(vm):
         return ""
     buckets = [
         ("alignment", "比对分组", "Align", "var(--ds-0)"),
-        ("q0", "q0 构建", "q0", "var(--ds-5)"),
+        ("q0", "挂载骨架", "Backbone", "var(--ds-5)"),
         ("lgz", "LGZ 修补", "LGZ", "var(--ds-1)"),
         ("refinement", "自动精修", "Refine", "var(--gen-closed)"),
         ("delivery", "打包交付", "Package", "var(--border-strong)"),
@@ -3721,8 +4080,11 @@ def overview_summary_card(vm):
 
     eo = resolve_entry_overview(vm)
     tel_info = _telomere_summary(lgz, chr_order)
+    tel_ref = _telomere_refinement_info(vm, tel_info, chr_order)
     cen_map = _centromere_map(lgz)
-    stages, default_key = _build_stage_tracks(vm, chr_order, colors, winning_v, winning_tool_rec, tel_info, auto, eo)
+    stages, default_key = _build_stage_tracks(
+        vm, chr_order, colors, winning_v, winning_tool_rec, tel_info, auto, eo, tel_ref=tel_ref
+    )
 
     domain = max(
         [1]
@@ -3736,24 +4098,55 @@ def overview_summary_card(vm):
     if chr_n:
         head_bits.append(bi(f"{chr_n} 条染色体", f"{chr_n} chrs"))
         head_bits.append(esc(fmt_bp_short(tot_bp)))
+    tel_ran = bool(tel_ref.get("ran"))
+    gap_label_h = (
+        NAMES.get(winning_v["tool"], winning_v["tool"])
+        if (auto and winning_v and winning_v.get("tool") and winning_v["tool"] != "lgz")
+        else None
+    )
+    tel_label_h = tel_ref.get("winning_tool_name") if tel_ran else None
     if eo["entry_mode"] == "C":
-        if auto and winning_v:
-            tname_h = NAMES.get(winning_v["tool"], winning_v["tool"])
-            head_bits.append(bi(f"初始骨架 + {tname_h}", f"Input Backbone + {tname_h}"))
+        if auto and tel_ran:
+            head_bits.append(bi("自备骨架 + 补洞/端粒精修", "User Backbone + Gap/Tel Refine"))
+        elif auto:
+            g_zh = gap_label_h or "补洞精修"
+            g_en = gap_label_h or "Gap Refine"
+            head_bits.append(bi(f"自备骨架 + {g_zh}", f"User Backbone + {g_en}"))
+        elif tel_ran:
+            t_zh = tel_label_h or "端粒精修"
+            t_en = tel_label_h or "Telomere Refine"
+            head_bits.append(bi(f"自备骨架 + {t_zh}", f"User Backbone + {t_en}"))
         else:
-            head_bits.append(bi("初始骨架（跳过 LGZ）", "Input Backbone (No LGZ)"))
+            head_bits.append(bi("自备骨架（跳过 LGZ）", "User Backbone (No LGZ)"))
     elif eo["entry_mode"] == "B":
-        if auto and winning_v:
-            tname_h = NAMES.get(winning_v["tool"], winning_v["tool"])
-            head_bits.append(bi(f"自备骨架 Q0 → LGZ 精修基线 + {tname_h}", f"User Backbone Q0 → LGZ Baseline + {tname_h}"))
+        if auto and tel_ran:
+            head_bits.append(bi("自备骨架 → LGZ 整合 + 补洞/端粒精修", "User Backbone → LGZ Integration + Gap/Tel Refine"))
+        elif auto:
+            g_zh = gap_label_h or "补洞精修"
+            g_en = gap_label_h or "Gap Refine"
+            head_bits.append(bi(f"自备骨架 → LGZ 整合 + {g_zh}", f"User Backbone → LGZ Integration + {g_en}"))
+        elif tel_ran:
+            t_zh = tel_label_h or "端粒精修"
+            t_en = tel_label_h or "Telomere Refine"
+            head_bits.append(bi(f"自备骨架 → LGZ 整合 + {t_zh}", f"User Backbone → LGZ Integration + {t_en}"))
         else:
-            head_bits.append(bi("自备骨架 Q0 → LGZ 精修基线", "User Backbone Q0 → LGZ Baseline"))
-    elif auto and winning_v:
-        head_bits.append(esc("LGZ + " + NAMES.get(winning_v["tool"], winning_v["tool"])))
+            head_bits.append(bi("自备骨架 → LGZ 整合", "User Backbone → LGZ Integration"))
+    elif auto and tel_ran:
+        head_bits.append(bi("LGZ 整合 + 补洞/端粒精修", "LGZ + Gap/Tel Refine"))
+    elif auto:
+        if gap_label_h:
+            head_bits.append(esc("LGZ + " + gap_label_h))
+        else:
+            head_bits.append(bi("LGZ 整合 + 补洞精修", "LGZ + Gap Refine"))
+    elif tel_ran:
+        if tel_label_h:
+            head_bits.append(esc("LGZ + " + tel_label_h))
+        else:
+            head_bits.append(bi("LGZ 整合 + 端粒精修", "LGZ + Telomere Refine"))
     else:
         head_bits.append("LGZ-only")
     head_right = f'<span class="ov-head-meta">{" · ".join(head_bits)}</span>'
-    topo_banner = _entry_topology_banner(vm, eo, auto)
+    topo_banner = _entry_topology_banner(vm, eo, auto, tel_ref=tel_ref)
 
     # P1: Stepper with animated flow connectors + single-rail stage view (zoomable & expandable)
     active_idx = next((idx for idx, st in enumerate(stages) if st["key"] == default_key), len(stages) - 1)
@@ -3769,11 +4162,15 @@ def overview_summary_card(vm):
             + (" is-done" if done else "")
             + (" is-final" if st["is_final"] else "")
         )
+        tip_zh = st.get("tip_zh") or st["zh"]
+        tip_en = st.get("tip_en") or st["en"]
+        tip_attr = f' title="{esc(tip_zh if tip_zh == tip_en else f"{tip_zh} / {tip_en}")}"'
+        step_badge = bi("最终", "Final") if st["is_final"] else esc(str(i + 1))
         step_btns.append(
             f'<button type="button" class="{cls}" '
             f'data-ov-stage="{esc(st["key"])}" data-ov-idx="{i}" aria-pressed="{"true" if active else "false"}"'
-            f'{"" if has_rows else " disabled"}>'
-            f'<span class="ov-step-top"><span class="ov-step-tag">{esc(st["tag"])}</span>'
+            f'{tip_attr}{"" if has_rows else " disabled"}>'
+            f'<span class="ov-step-top"><span class="ov-step-tag">{step_badge}</span>'
             f'<span class="ov-step-name">{bi(st["zh"], st["en"])}</span></span>'
             f'<span class="ov-step-sub">{bi(st["sub_zh"], st["sub_en"])}</span>'
             f"</button>"
@@ -3804,7 +4201,8 @@ def overview_summary_card(vm):
     ]
     legend_bits.append('<span class="legend-item"><i class="swatch" style="background:var(--gen-closed)"></i>' + bi("修补 / 闭合", "Repaired") + "</span>")
     legend_bits.append('<span class="legend-item"><i class="swatch is-orig-gap"></i>Gap</span>')
-    if tel_info["available"]:
+    tel_available_any = bool(tel_info["available"] or (tel_ran and tel_ref.get("per_chr")))
+    if tel_available_any:
         legend_bits.append('<span class="legend-item"><i class="ov-tel-swatch"></i>' + bi("端粒", "Tel") + "</span>")
 
     ruler = (
@@ -3825,9 +4223,10 @@ def overview_summary_card(vm):
         clen = r["len"] if r else 0
         cgaps = r["gaps"] if r else 0
         segs = r["segs"] if r else []
+        active_tel_map = active_stage.get("tel_per_chr") or tel_info["per_chr"]
         rail = _render_rail_html(
             segs, domain,
-            tel_pair=tel_info["per_chr"].get(cname),
+            tel_pair=active_tel_map.get(cname),
             show_tel=active_stage["show_tel"],
             cen_marks=cen_map.get(cname),
         )
@@ -3870,6 +4269,18 @@ def overview_summary_card(vm):
     else:
         p1_tracks = '<p class="muted" style="margin:.4rem 0">' + bi("当前摘要未附带分阶段片段坐标。", "Per-stage segment coordinates were not recorded.") + "</p>"
 
+    def _encode_tel_map(tmap):
+        return {
+            cname: [
+                2 if s5 in ("extended", "accepted", "added") else (1 if s5 == "already_present" else 0),
+                2 if s3 in ("extended", "accepted", "added") else (1 if s3 == "already_present" else 0),
+            ]
+            for cname, (s5, s3) in (tmap or {}).items()
+        }
+
+    final_tel_map = (tel_ref.get("per_chr") if tel_ran and tel_ref.get("per_chr") else tel_info["per_chr"]) if tel_available_any else {}
+    lgz_tel_encoded = _encode_tel_map(tel_info["per_chr"]) if tel_info["available"] else {}
+
     stage_payload = {
         "domain": domain,
         "active": default_key,
@@ -3877,9 +4288,21 @@ def overview_summary_card(vm):
         "ref": ref_lens,
         "stages": {
             st["key"]: {
-                "tag": st["tag"], "zh": st["zh"], "en": st["en"],
-                "href": st["href"], "jump_zh": st["jump_zh"], "jump_en": st["jump_en"],
-                "show_tel": st["show_tel"], "is_final": st["is_final"],
+                "tag": st["tag"],
+                "tag_zh": st.get("tag_zh") or st["tag"],
+                "tag_en": st.get("tag_en") or st["tag"],
+                "zh": st["zh"],
+                "en": st["en"],
+                "href": st["href"],
+                "jump_zh": st["jump_zh"],
+                "jump_en": st["jump_en"],
+                "show_tel": st["show_tel"],
+                "is_final": st["is_final"],
+                **(
+                    {"tel": _encode_tel_map(st["tel_per_chr"])}
+                    if st.get("tel_per_chr")
+                    else ({"tel": lgz_tel_encoded} if (tel_ran and st["show_tel"] and lgz_tel_encoded) else {})
+                ),
                 "rows": {
                     cname: {"l": fmt_bp_short(r["len"]), "bp": int(r["len"]), "g": r["gaps"], "s": r["segs"]}
                     for cname, r in (st["rows"] or {}).items()
@@ -3887,20 +4310,14 @@ def overview_summary_card(vm):
             }
             for st in stages if st["rows"]
         },
-        "tel": {
-            cname: [
-                2 if s5 in ("extended", "accepted", "added") else (1 if s5 == "already_present" else 0),
-                2 if s3 in ("extended", "accepted", "added") else (1 if s3 == "already_present" else 0),
-            ]
-            for cname, (s5, s3) in tel_info["per_chr"].items()
-        } if tel_info["available"] else {},
+        "tel": _encode_tel_map(final_tel_map),
         "cen": {cname: [[a, b] for a, b in marks] for cname, marks in cen_map.items()},
     }
     payload_json = json.dumps(stage_payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
 
     # P2: 2x2 Key Metrics grid (Gap Count & Length, Contig Continuity, Structural Completeness, Runtime & Resources)
     c1_svg, c1_meta = _svg_gap_combo(vm, sv, versions, tools, winning_v, fstats, auto, eo)
-    c2_svg, c2_meta = _svg_contig_continuity(stages, sv, fstats, auto, eo)
+    c2_svg, c2_meta = _svg_contig_continuity(stages, sv, fstats, auto, eo, tel_ref=tel_ref)
     c3_svg, c3_meta = _svg_donuts(sv, fstats, tel_info, lgz, colors, auto, eo, chr_order=chr_order)
     rt_card = _runtime_card_html(vm)
 
@@ -3917,10 +4334,10 @@ def overview_summary_card(vm):
     )
 
     p1_sub_note = (
-        f' <span class="story-sub">{bi("自备骨架 Q0 → LGZ 精修基线", "User Backbone Q0 → LGZ Baseline")}</span>'
+        f' <span class="story-sub">{bi("自备骨架 → LGZ 整合", "User Backbone → LGZ Integration")}</span>'
         if eo["entry_mode"] == "B"
         else (
-            f' <span class="story-sub">{bi("初始骨架 → 直通精修", "Input Backbone → Direct Refinement")}</span>'
+            f' <span class="story-sub">{bi("自备骨架 → 直通精修", "User Backbone → Direct Refinement")}</span>'
             if eo["entry_mode"] == "C"
             else ""
         )
@@ -3957,13 +4374,22 @@ STYLE = """<style>
 .ov-mode-pill.is-mode-c{background:var(--tone-ok-bg);border-color:var(--tone-ok-line);color:var(--tone-ok-ink)}
 .ov-cmp-pill.is-external{background:var(--tone-info-bg);border-color:var(--tone-info-line);color:var(--tone-info-ink)}
 .ov-cmp-pill.is-self{background:var(--surface-muted);border-color:var(--border-default);color:var(--text-secondary);font-weight:500}
-.ov-topo-banner{display:flex;align-items:center;justify-content:space-between;gap:.5rem .9rem;flex-wrap:wrap;margin:0 0 .85rem;padding:.52rem .75rem;border:1px solid var(--border-subtle);border-radius:var(--radius);background:var(--surface-subtle)}
+.ov-topo-banner{display:flex;align-items:center;justify-content:space-between;gap:.55rem .9rem;flex-wrap:wrap;margin:0 0 .85rem;padding:.55rem .78rem;border:1px solid var(--border-subtle);border-radius:var(--radius);background:var(--surface-subtle)}
 .ov-topo-pills{display:inline-flex;align-items:center;gap:.4rem;flex-wrap:wrap}
-.ov-topo-strip{display:inline-flex;align-items:center;gap:.32rem .42rem;flex-wrap:wrap;font-size:var(--text-xs)}
-.ov-topo-node{display:inline-flex;align-items:center;padding:2px 7px;border-radius:4px;border:1px solid var(--border-subtle);background:var(--surface-panel);color:var(--text-primary);font-weight:500;white-space:nowrap}
+.ov-topo-strip{display:inline-flex;align-items:center;gap:.32rem .4rem;flex-wrap:wrap;font-size:var(--text-xs)}
+.ov-topo-node{display:inline-flex;align-items:center;padding:2.5px 8px;border-radius:5px;border:1px solid var(--border-subtle);background:var(--surface-panel);color:var(--text-primary);font-weight:500;white-space:nowrap;text-decoration:none;transition:border-color .14s ease,background .14s ease,color .14s ease}
 .ov-topo-node.is-done{border-color:var(--tone-ok-line);background:var(--tone-ok-bg);color:var(--tone-ok-ink)}
+.ov-topo-node.is-final{border-color:var(--gen-closed);background:var(--tone-ok-bg);color:var(--tone-ok-ink);font-weight:650}
 .ov-topo-node.is-skip{border-style:dashed;border-color:var(--border-default);background:transparent;color:var(--text-muted)}
 .ov-topo-node.is-opt{border-color:var(--border-subtle);background:var(--surface-panel);color:var(--text-muted)}
+a.ov-topo-node:hover{border-color:var(--brand);background:var(--brand-soft);color:var(--brand);text-decoration:none}
+a.ov-topo-node.is-final:hover{border-color:var(--gen-closed);background:var(--gen-closed);color:#fff;text-decoration:none}
+.ov-topo-group{display:inline-flex;align-items:center;gap:.36rem;flex-wrap:wrap;padding:2.5px 6px;border-radius:6px;border:1px solid var(--tone-ok-line);background:var(--tone-ok-bg)}
+.ov-topo-group-head{font-weight:650;font-size:var(--text-xs);color:var(--tone-ok-ink);padding:0 3px;white-space:nowrap}
+.ov-topo-subs{display:inline-flex;align-items:center;gap:.2rem;flex-wrap:wrap}
+.ov-topo-sub{display:inline-flex;align-items:center;padding:1.5px 6px;border-radius:4px;border:1px solid var(--border-subtle);background:var(--surface-panel);color:var(--text-secondary);font-size:11px;font-weight:500;white-space:nowrap;text-decoration:none;transition:border-color .14s ease,background .14s ease,color .14s ease}
+a.ov-topo-sub:hover{border-color:var(--brand);background:var(--brand-soft);color:var(--brand);text-decoration:none}
+.ov-topo-sub-arr{color:var(--border-strong);font-family:var(--font-mono);font-size:10px;user-select:none}
 .ov-topo-arr{color:var(--border-strong);font-family:var(--font-mono);font-size:11px;user-select:none}
 .ov-subblock+.ov-subblock{margin-top:1.05rem;padding-top:.95rem;border-top:1px solid var(--border-subtle)}
 .ov-sub-head{display:flex;align-items:center;justify-content:space-between;gap:.5rem 1rem;flex-wrap:wrap;margin:0 0 .55rem}
@@ -4315,7 +4741,7 @@ function biEl(zh,en){
   const s2=document.createElement('span');s2.className='t-en';s2.textContent=en;
   f.append(s1,s2);return f;
 }
-function fillRail(rail,cname,info,showTel){
+function fillRail(rail,cname,info,showTel,stageTel){
   const frag=document.createDocumentFragment();
   const segs=(info&&info.s)||[];
   for(const seg of segs){
@@ -4327,7 +4753,7 @@ function fillRail(rail,cname,info,showTel){
   if(showTel){
     const cens=(data.cen||{})[cname]||[];
     for(const m of cens){frag.appendChild(mk('ov-cen',100*m[0]/domain,Math.max(0.35,100*(m[1]-m[0])/domain),null,'Candidate centromere'));}
-    const tp=(data.tel||{})[cname];
+    const tp=(stageTel&&stageTel[cname])||(data.tel||{})[cname];
     if(tp){
       const endPct=segs.length?100*segs[segs.length-1][1]/domain:0;
       const defs=[['5′',tp[0],0],['3′',tp[1],endPct]];
@@ -4381,13 +4807,14 @@ function renderDetail(detailsEl){
     row.dataset.ovStageRow=k;
     const lbl=document.createElement('div');lbl.className='ov-stage-lbl';
     const left=document.createElement('span');left.className='ov-stage-lbl-l';
-    const tag=document.createElement('span');tag.className='ov-stage-lbl-tag';tag.textContent=st.tag||k;
+    const tag=document.createElement('span');tag.className='ov-stage-lbl-tag';
+    if(st.tag_zh||st.tag_en){tag.append(biEl(st.tag_zh||st.tag||k,st.tag_en||st.tag||k));}else{tag.textContent=st.tag||k;}
     const nm=document.createElement('span');nm.className='ov-stage-lbl-name';nm.append(biEl(st.zh||k,st.en||k));
     left.append(tag,nm);
     const gap=document.createElement('small');gap.className='ov-chr-gap'+(info.g===0?' is-zero':'');gap.textContent=String(info.g)+'G';
     lbl.append(left,gap);
     const rail=document.createElement('div');rail.className='ov-rail';
-    fillRail(rail,cname,info,!!st.show_tel);
+    fillRail(rail,cname,info,!!st.show_tel,st.tel||null);
     row.append(lbl,rail);
     frag.append(row);
   }
@@ -4436,7 +4863,7 @@ function applyStage(key){
       covEl.title='Assembly / Ref: '+info.bp.toLocaleString('en-US')+' / '+rlen.toLocaleString('en-US')+' bp ('+pct.toFixed(1)+'%)';
     }
     if(gapEl){gapEl.textContent=String(info.g)+'G';gapEl.classList.toggle('is-zero',info.g===0);}
-    if(rail)fillRail(rail,cname,info,!!st.show_tel);
+    if(rail)fillRail(rail,cname,info,!!st.show_tel,st.tel||null);
     for(const sr of row.querySelectorAll('[data-ov-stage-row]')){
       sr.classList.toggle('is-current',sr.dataset.ovStageRow===key);
     }
@@ -4451,7 +4878,7 @@ document.addEventListener('toggle',e=>{
 }
 })();(()=>{
 const CSV_HDR=['profile_version','invocation_id','attempt_id','unit_id','stage_group','status','execution','product','start_s','end_s','wall_s','cpu_s','avg_effective_cores','peak_effective_cores','peak_tree_rss_bytes','single_process_max_rss_bytes','peak_storage_bytes','peak_scratch_bytes','delivery_bytes','requested_threads','memory_limit_gib','cpu_meter','rss_meter','storage_basis','quality','flags'];
-const GRP_LBL={prepare:['准备','Prepare'],alignment:['比对','Alignment'],q0:['Q0','Q0'],lgz:['LGZ','LGZ'],gap:['补洞','Gap'],tel:['端粒','Telomere'],delivery:['交付','Delivery'],parallel:['并行重叠','Parallel'],other:['其他','Other']};
+const GRP_LBL={prepare:['准备','Prepare'],alignment:['比对','Alignment'],q0:['挂载骨架','Backbone'],lgz:['LGZ','LGZ'],gap:['补洞','Gap'],tel:['端粒','Telomere'],delivery:['交付','Delivery'],parallel:['并行重叠','Parallel'],other:['其他','Other']};
 function mkBi(zh,en){
   const f=document.createDocumentFragment();
   const s1=document.createElement('span');s1.className='t-zh';s1.textContent=zh;
@@ -4535,7 +4962,7 @@ function initProfile(root){
   const fineHost=root.querySelector('[data-rt-stage-fine="1"]');
   if(fineHost&&Array.isArray(payload.sf)&&payload.sf.length){
     const sf=payload.sf;
-    const fineMeta={prepare:['准备','Prepare','prepare'],alignment:['比对','Alignment','alignment'],q0:['Q0 构建','Q0 Build','q0'],step1:['LGZ Step1','LGZ Step1','lgz'],step2:['LGZ Step2','LGZ Step2','lgz'],step3:['LGZ Step3','LGZ Step3','lgz'],lgz_finalize:['LGZ 归档','LGZ Finalize','lgz'],'gap.degap':['补洞·DEGAP','Gap·DEGAP','gap'],'gap.quartet':['补洞·QuarTeT','Gap·QuarTeT','gap'],'gap.tgsgapcloser':['补洞·TGS','Gap·TGS','gap'],'gap.lrgapcloser':['补洞·LR','Gap·LR','gap'],'tel.telseeker':['端粒·DEGAP','Tel·DEGAP','tel'],'tel.teloclip':['端粒·Teloclip','Tel·Teloclip','tel'],'tel.telocomp':['端粒·TeloComp','Tel·TeloComp','tel'],delivery:['打包交付','Delivery','delivery']};
+    const fineMeta={prepare:['准备','Prepare','prepare'],alignment:['比对','Alignment','alignment'],q0:['挂载骨架','Backbone','q0'],step1:['LGZ Step 1','LGZ Step 1','lgz'],step2:['LGZ Step 2','LGZ Step 2','lgz'],step3:['LGZ Step 3','LGZ Step 3','lgz'],lgz_finalize:['LGZ 归档','LGZ Finalize','lgz'],'gap.degap':['补洞·DEGAP','Gap·DEGAP','gap'],'gap.quartet':['补洞·QuarTeT','Gap·QuarTeT','gap'],'gap.tgsgapcloser':['补洞·TGS','Gap·TGS','gap'],'gap.lrgapcloser':['补洞·LR','Gap·LR','gap'],'tel.telseeker':['端粒·DEGAP','Tel·DEGAP','tel'],'tel.teloclip':['端粒·Teloclip','Tel·Teloclip','tel'],'tel.telocomp':['端粒·TeloComp','Tel·TeloComp','tel'],delivery:['打包交付','Delivery','delivery']};
     const grpCol={prepare:'var(--ds-5)',alignment:'var(--ds-0)',q0:'var(--ds-2)',lgz:'var(--ds-1)',gap:'var(--gen-closed)',tel:'var(--ds-3)',delivery:'var(--border-strong)',parallel:'var(--ds-4)',other:'var(--text-muted)'};
     const esc=s=>String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
     const fg=v=>v==null?'—':(v===0?'0G':(v>=100?v.toFixed(0)+'G':(v>=10?v.toFixed(1)+'G':v.toFixed(2)+'G')));

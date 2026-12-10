@@ -96,8 +96,8 @@ def _run_notices(vm):
     warn_unconst = (
         callout(
             bi(
-                f"q0 中有 {unconst:,} 条参考染色体未构建，以下仅展示已输出序列。",
-                f"{unconst:,} reference chromosome(s) not constructed in q0.",
+                f"挂载骨架中有 {unconst:,} 条参考染色体未构建，以下仅展示已输出序列。",
+                f"{unconst:,} reference chromosome(s) not constructed in the chromosome backbone.",
             ),
             tone="warn",
         )
@@ -564,16 +564,30 @@ def render_overview(vm):
         '<path fill="var(--logo-navy)" d="M5 7 6 8H4Z"/>'
         '</svg></span>'
     )
+    has_refinement = bool(
+        (vm.get("refinement_summary") or {}).get("tools")
+        or vm.get("telomere_batch")
+        or vm.get("telomere_summary")
+        or (vm.get("manual_summary") or {}).get("batches")
+    )
+    if has_refinement:
+        title_prefix_zh = "CGAT 自动化基因组组装与精修报告："
+        title_prefix_en = "CGAT Automated Genome Assembly & Refinement Report: "
+    else:
+        title_prefix_zh = "CGAT 自动化基因组组装报告："
+        title_prefix_en = "CGAT Automated Genome Assembly Report: "
+    title_zh = f"{title_prefix_zh}{ws_name}"
+    title_en = f"{title_prefix_en}{ws_name}"
     title_html = (
         '<span class="cgat-heading-prefix">'
-        '<span class="t-zh">CGAT Server 报告：</span>'
-        '<span class="t-en">CGAT Server Report: </span>'
+        f'<span class="t-zh">{esc(title_prefix_zh)}</span>'
+        f'<span class="t-en">{esc(title_prefix_en)}</span>'
         '</span>'
         f'<span class="cgat-heading-project" title="{esc(ws_name)}">{esc(ws_name)}</span>'
     )
     html = workbench_page(
-        f"CGAT Server 报告：{ws_name}",
-        f"CGAT Server Report: {ws_name}",
+        title_zh,
+        title_en,
         body,
         title_html=title_html,
         brand_html=brand_icon,
@@ -582,7 +596,7 @@ def render_overview(vm):
         header_time_raw=True,
         badge_html_str=hdr_badge,
         sidebar_items=None,
-        page_title_plain=f"CGAT Server 报告：{ws_name}",
+        page_title_plain=title_zh,
     )
     batches=vm['manual_summary']['batches']
     if batches:

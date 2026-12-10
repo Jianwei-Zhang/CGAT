@@ -1162,7 +1162,7 @@ global.document = {
 new Function(process.env.RT_SCRIPT)();
 assert.ok(fineHost.innerHTML.includes('data-rt-stage-chart="fine"'), 'missing fine SVG');
 assert.ok(fineHost.innerHTML.includes('viewBox="0 0 960 '), 'missing 960 viewBox');
-assert.ok(fineHost.innerHTML.includes('LGZ Step1'), 'missing fine LGZ Step1 row');
+assert.ok(fineHost.innerHTML.includes('LGZ Step 1'), 'missing fine LGZ Step 1 row');
 assert.ok(fineHost.innerHTML.includes('T)'), 'missing OS threads annotation in fine SVG');
 console.log('FINE_STAGE_SVG_OK');
 """
