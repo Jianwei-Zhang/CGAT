@@ -1,7 +1,9 @@
 """Tests for internal collapse/deletion HiFi assay, gap penalty cap, and hybrid large-slot backfill."""
 from __future__ import annotations
 
+from dataclasses import replace
 import json
+import random
 from pathlib import Path
 import subprocess
 import sys
@@ -1622,6 +1624,146 @@ class HybridSlotContinuityRankingTests(unittest.TestCase):
 
 class WideBracketIntraAndOntFallbackTests(unittest.TestCase):
     """Tests for wide-bracket intra-rearrangement discovery, interior pocket filtering, and ONT fallback."""
+
+    def test_adaptive_junction_flank_powers_proximal_ont_controls(self):
+        rng = random.Random(378)
+        seqs = {("asm", "q"): "".join(rng.choices("ACGT", k=400_000))}
+        witnesses = []
+        for ds in ("verkko", "flye"):
+            for name in ("L", "R"):
+                seqs[ds, name] = "".join(rng.choices("ACGT", k=100_000))
+            witnesses.append(q0_chimera_assay.OpposingWitness(
+                ds, ds, "L", "R", 50_000, 50_000, 100_000, 100_000,
+                50_000, 50_000, 0, 0, 50_000, 50_000,
+            ))
+        cand = q0_chimera_assay.CandidateJunction(
+            "asm", "q", 400_000, "chr", "+", 150_000, 350_000, 150_000,
+            "chr", "-", 188_000, 2_000_000, 212_000, .99, INTRA_REARRANGEMENT_KIND,
+        )
+        assessment = q0_chimera_assay.OpposingAssessment(cand, "hifi", False, (), tuple(witnesses))
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "targets.fa"
+            def build(width, cfg):
+                a = replace(assessment, candidate=replace(cand, right_edge=cand.left_edge + width))
+                spec, = build_local_assay_targets([a], target, fasta_paths={}, sequences=seqs,
+                                                   assay_config=cfg)
+                return spec
+
+            for width, cfg, flank in (
+                (10_000, AssayConfig(), 35_000),
+                (75_000, AssayConfig(), 100_000),
+                (75_000, AssayConfig(wide_bracket_max_flank_bp=80_000), 80_000),
+                (38_000, AssayConfig(wide_bracket_flank_margin_bp=5_000), 43_000),
+            ):
+                with self.subTest(width=width, flank=flank):
+                    spec = build(width, cfg)
+                    self.assertEqual((spec.local_a, spec.junc_len - spec.local_b), (flank, flank))
+                    self.assertEqual((spec.alt_left_len, spec.alt_right_len), (70_000, 70_000))
+                    if width == 75_000:
+                        self.assertEqual((spec.ctrl_left_len, spec.ctrl_right_len), (150_000, 150_000))
+            # Five 45 kb molecules entirely on each arm and three on each alternative;
+            # none crosses the 38 kb bracket. Use actual target slices and exact alignments.
+            spec = build(cand.bracket_bp, AssayConfig())
+            self.assertEqual((spec.local_a, spec.junc_len - spec.local_b), (63_000, 63_000))
+            records = []
+            targets = dict(read_fasta(target))
+            for side, name, start, count in (
+                ("L", spec.junc_id, spec.local_a - 50_000, 5),
+                ("R", spec.junc_id, spec.local_b + 5_000, 5),
+                ("altL", spec.alt_left_id, 10_000, 3),
+                ("altR", spec.alt_right_id, 10_000, 3),
+            ):
+                for i in range(count):
+                    records.append((f"{side}{i}", targets[name][start + i : start + i + 45_000]))
+            reads, paf = Path(tmp) / "ont.fa", Path(tmp) / "exact.paf"
+            write_fasta(reads, records)
+            digest = q0_chimera_assay.stream_hash_and_align_library(reads, target, paf, preset="map-ont", threads=1)
+            alns, _ = q0_chimera_assay.parse_assay_paf(paf, set(targets), min_al=1000, min_identity=.80,
+                                                       specs_by_target=dict.fromkeys(targets, spec))
+            # Isolate the proximal path even when the same reads also align to
+            # a partially overlapping outward-control window.
+            proximal = [h for h in alns if h.target_id not in (spec.ctrl_left_id, spec.ctrl_right_id)]
+            metrics = score_junction_alignments(spec, proximal, library_hashes=[digest], library_presets=["map-ont"])
+            self.assertTrue(metrics.powered)
+            self.assertEqual((metrics.credible_spans, metrics.left_controls, metrics.right_controls,
+                              metrics.left_alternative, metrics.right_alternative), (0, 5, 5, 3, 3))
+            hashes = {"asm": "1" * 64, "verkko": "2" * 64, "flye": "3" * 64}
+            paf_hashes = {"asm": "4" * 64}
+            cert = q0_chimera_assay.build_breakpoint_certificate(
+                [assessment], [metrics], reference_sha256="0" * 64, fasta_hashes=hashes, paf_hashes=paf_hashes,
+            )
+            cuts, diagnostics = review(cert, "0" * 64, hashes, paf_hashes,
+                                       {key: len(seq) for key, seq in seqs.items()}, {"chr"})
+            self.assertEqual(cuts, {("asm", "q"): [cand.bracket]})
+            self.assertEqual(diagnostics[0]["status"], "certified_misjoin")
+
+    def test_wide_outward_controls_accept_noisy_ont_at_synthetic_edges_only(self):
+        seq = "".join(random.Random(17).choices("ACGT", k=450_000))
+        cand = q0_chimera_assay.CandidateJunction(
+            "asm", "q", len(seq), "chr", "+", 200_000, 350_000, 200_000,
+            "chr", "-", 238_000, 2_000_000, 212_000, .99, INTRA_REARRANGEMENT_KIND,
+        )
+        a = q0_chimera_assay.OpposingAssessment(cand, "hifi", False, (), ())
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "windows.fa"
+            spec, = build_local_assay_targets([a], target, fasta_paths={}, sequences={("asm", "q"): seq})
+            windows = dict(read_fasta(target))
+            self.assertEqual(windows[spec.ctrl_left_id], seq[74_000:200_000])
+            self.assertEqual(windows[spec.ctrl_right_id], seq[238_000:364_000])
+            self.assertEqual((spec.local_ctrl_left, spec.local_ctrl_right), (101_000, 25_000))
+            # Each 100 kb molecule has a 41 kb target-edge overhang. Include
+            # both orientations, the inclusive 2 kb boundary and two near misses.
+            rows = []
+            for name, strand, start, end in ((spec.ctrl_left_id, "+", 65_000, 124_000),
+                                             (spec.ctrl_right_id, "-", 2_000, 61_000)):
+                for i in range(7):
+                    delta = (1 if strand == "-" else -1) if i == 5 else 0
+                    nm = 47_199 if i == 6 else 47_200  # 0.80 * 59 kb
+                    rows.append(f"{name}{i}\t100000\t0\t59000\t{strand}\t{name}\t126000\t"
+                                f"{start + delta}\t{end + delta}\t{nm}\t59000\t60")
+            # This junction hit would span under 2 kb slack but not the original
+            # span clip budget. The ONT control relaxation must not change that test.
+            rows.append(f"overhang\t220000\t70000\t220000\t+\t{spec.junc_id}\t{spec.junc_len}"
+                        "\t1500\t151500\t147000\t150000\t60")
+            paf = Path(tmp) / "controls.paf"
+            paf.write_text("\n".join(rows) + "\n")
+            hits, _ = q0_chimera_assay.parse_assay_paf(
+                paf, set(windows), min_al=1000, min_identity=.80,
+                specs_by_target=dict.fromkeys(windows, spec), is_ont=True,
+            )
+            self.assertEqual(len(hits), 11)
+            metrics = score_junction_alignments(spec, hits, library_hashes=["a" * 64], library_presets=["map-ont"])
+            self.assertTrue(metrics.powered)
+            self.assertEqual((metrics.credible_spans, metrics.left_controls, metrics.right_controls), (0, 5, 5))
+            strict_hits, _ = q0_chimera_assay.parse_assay_paf(
+                paf, set(windows), min_al=1000, min_identity=.80, specs_by_target=dict.fromkeys(windows, spec),
+            )
+            self.assertEqual(strict_hits, [])  # HiFi retains 500 bp edge slack
+
+    def test_exact_assay_preserves_seed_poor_ont_span(self):
+        # The central 2.6 kb seeds a chain. DP can extend into the error-rich tails.
+        # A filter on the unextended query interval alone can discard a real span.
+        ref = "".join(random.Random(25).choices("ACGT", k=71_000))
+        query = list(ref[27_500:43_500])
+        substitution = str.maketrans("ACGT", "CGTA")
+        for i in range(0, len(query), 10):
+            if not 6700 <= i < 9300:
+                query[i] = query[i].translate(substitution)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tgt, reads, paf = root / "target.fa", root / "ont.fa", root / "out.paf"
+            spec = TargetSpec(0, "cand0__junc", len(ref), 35_000, 36_000,
+                              None, 0, 0, None, None, 0, 0, None)
+            write_fasta(tgt, [(spec.junc_id, ref)])
+            write_fasta(reads, [("ont-span", "".join(query))])
+            digest = q0_chimera_assay.stream_hash_and_align_library(
+                reads, tgt, paf, preset="map-ont", threads=1, min_chain_score=200, min_dp_score=400,
+            )
+            alns, _ = q0_chimera_assay.parse_assay_paf(paf, {spec.junc_id}, min_al=1000, min_identity=.80,
+                                                       specs_by_target={spec.junc_id: spec})
+            metrics = score_junction_alignments(spec, alns, library_hashes=[digest], library_presets=["map-ont"])
+            self.assertEqual(metrics.credible_spans, 1)
+            self.assertEqual(metrics.libraries, (sha256_file(reads),))
 
     def test_wide_bracket_opposite_strand_intra_rearrangement_and_review(self):
         self.assertEqual(MAX_INTERNAL_COLLAPSE_BRACKET_BP, 75_000)

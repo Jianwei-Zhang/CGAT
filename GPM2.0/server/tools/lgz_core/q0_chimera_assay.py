@@ -131,7 +131,7 @@ class AssayConfig:
     min_alt_advantage_bp: int = 500
     hifi_min_identity: float = 0.95
     hifi_min_span_identity: float = 0.985
-    ont_min_identity: float = 0.85
+    ont_min_identity: float = 0.80
     ont_min_span_identity: float = 0.80
     max_clip_fraction: float = 0.15
     max_span_clip_fraction: float = 0.25
@@ -155,6 +155,9 @@ class AssayConfig:
     ont_direct_min_bracket_bp: int = 30_000
     stream_chunk_bytes: int = 16 << 20
     stream_queue_chunks: int = 4
+    wide_bracket_max_flank_bp: int = 100_000
+    wide_bracket_flank_margin_bp: int = 25_000
+    ont_edge_slack_bp: int = 2_000
 
 
 @dataclass(frozen=True)
@@ -2070,6 +2073,10 @@ def _iter_outward_cis_controls(
         2 * cfg.min_anchor_bp,
         min(int(cfg.outward_control_window_bp), 2 * int(cfg.flank_bp)),
     )
+    wide = cand.bracket_bp > MAX_BRACKET_BP
+    if wide:
+        win_bp = max(2 * cfg.min_anchor_bp, cfg.outward_control_window_bp,
+                     min(2 * (cand.bracket_bp + cfg.wide_bracket_flank_margin_bp), 150_000))
     half_win = win_bp // 2
     min_half = max(cfg.complexity_k, cfg.min_anchor_bp)
 
@@ -2078,14 +2085,19 @@ def _iter_outward_cis_controls(
             center = a - offset
             if center - arm_bound < min_half:
                 break
-            w_start = max(arm_bound, center - half_win)
-            w_end = min(a, center + half_win)
+            lo, hi = arm_bound, a
         else:
             center = b + offset
             if arm_bound - center < min_half:
                 break
-            w_start = max(b, center - half_win)
-            w_end = min(arm_bound, center + half_win)
+            lo, hi = b, arm_bound
+        if wide:
+            # Slide the window, not the control site: keep the full runway where
+            # the arm allows, without crossing this or a neighbouring bracket.
+            w_start = max(lo, min(center - half_win, hi - win_bp))
+            w_end = min(hi, w_start + win_bp)
+        else:
+            w_start, w_end = max(lo, center - half_win), min(hi, center + half_win)
 
         local_mid = center - w_start
         if local_mid < min_half or (w_end - center) < min_half:
@@ -2252,13 +2264,14 @@ def build_local_assay_targets(
         for idx, assessment in enumerate(assessments):
             cand = assessment.candidate
             a, b = cand.bracket
-            local_flank = (
-                max(flank, cand.bracket_bp + 25_000)
-                if (cand.is_wide_bracket and cand.bracket_bp > MAX_BRACKET_BP)
-                else flank
-            )
-            j_start = max(0, a - local_flank)
-            j_end = min(cand.contig_length, b + local_flank)
+            junc_flank = flank
+            if cand.bracket_bp > MAX_BRACKET_BP:
+                # Cap extra runway for span-capable reads, not the configured base flank.
+                extra_runway = min(cand.bracket_bp + cfg.wide_bracket_flank_margin_bp,
+                                   cfg.wide_bracket_max_flank_bp)
+                junc_flank = max(flank, extra_runway)
+            j_start = max(0, a - junc_flank)
+            j_end = min(cand.contig_length, b + junc_flank)
             j_seq = _slice_sequence(
                 cand.dataset,
                 cand.contig,
@@ -2531,6 +2544,7 @@ def _is_locus_relevant_hit(
     min_al: int,
     min_identity: float,
     cfg: AssayConfig,
+    is_ont: bool = False,
 ) -> bool:
     """Filter out short/low-identity interspersed TE fragments embedded inside off-locus reads."""
     if aln.al < min_al or aln.identity < min_identity:
@@ -2544,13 +2558,18 @@ def _is_locus_relevant_hit(
     ):
         # Strictly interior repeat-pocket alignment cannot span or control either arm.
         return False
-    if _clip_ok(aln, cfg.max_span_clip_fraction, cfg.edge_slack_bp):
+    # Relax synthetic-edge clipping for ONT control targets only. In particular,
+    # do not admit new alt competitors that could suppress a credible span.
+    slack = cfg.edge_slack_bp
+    if is_ont and spec and aln.target_id in (spec.junc_id, spec.ctrl_left_id, spec.ctrl_right_id):
+        slack = cfg.ont_edge_slack_bp
+    if _clip_ok(aln, cfg.max_span_clip_fraction, slack):
         return True
     if spec is None:
         return False
     # Allow one-sided clipping ONLY when the clipped end terminates at a candidate breakpoint!
-    lclip, rclip = _unexplained_clips(aln, cfg.edge_slack_bp)
-    budget = max(cfg.edge_slack_bp, int(round(cfg.max_span_clip_fraction * aln.qlen)))
+    lclip, rclip = _unexplained_clips(aln, slack)
+    budget = max(slack, int(round(cfg.max_span_clip_fraction * aln.qlen)))
     tol = cfg.breakpoint_clip_tol_bp
     if aln.target_id == spec.junc_id:
         near_left_end = (spec.local_a - tol) <= aln.ts <= (spec.local_b + tol)
@@ -2578,6 +2597,7 @@ def parse_assay_paf(
     min_al: int = 0,
     min_identity: float = 0.0,
     assay_config: AssayConfig | None = None,
+    is_ont: bool = False,
 ) -> tuple[list[ReadAlignment], dict[int, int]]:
     """Parse PAF rows while filtering off-locus TE fragments and bounding per-candidate memory."""
     cfg = assay_config or AssayConfig()
@@ -2610,7 +2630,7 @@ def parse_assay_paf(
             )
             if min_al > 0 or min_identity > 0.0:
                 spec = specs_by_target.get(target_id) if specs_by_target else None
-                if not _is_locus_relevant_hit(aln, spec, min_al=min_al, min_identity=min_identity, cfg=cfg):
+                if not _is_locus_relevant_hit(aln, spec, min_al=min_al, min_identity=min_identity, cfg=cfg, is_ont=is_ont):
                     continue
             cand_prefix = target_id.split("__", 1)[0]
             cand_idx = int(cand_prefix[4:]) if cand_prefix.startswith("cand") and cand_prefix[4:].isdigit() else -1
@@ -2776,7 +2796,8 @@ def score_junction_alignments(
             credible_spans += 1
 
         qlen = group[0].qlen
-        clip_budget = max(cfg.edge_slack_bp, int(round(cfg.max_clip_fraction * qlen)))
+        control_slack = cfg.ont_edge_slack_bp if is_ont else cfg.edge_slack_bp
+        control_clip_budget = max(control_slack, int(round(cfg.max_clip_fraction * qlen)))
         if ctrl_L is not None and qlen >= min_capable_len:
             for h in junc_hits:
                 if (
@@ -2785,11 +2806,11 @@ def score_junction_alignments(
                     and h.te >= ctrl_L + anchor
                     and h.te <= spec.local_b + cfg.breakpoint_clip_tol_bp
                 ):
-                    lclip, rclip = _unexplained_clips(h, cfg.edge_slack_bp)
+                    lclip, rclip = _unexplained_clips(h, control_slack)
                     near_break = (spec.local_a - cfg.breakpoint_clip_tol_bp) <= h.te <= (
                         spec.local_b + cfg.breakpoint_clip_tol_bp
                     )
-                    if lclip <= clip_budget and (near_break or rclip <= clip_budget):
+                    if lclip <= control_clip_budget and (near_break or rclip <= control_clip_budget):
                         proximal_left_controls += 1
                         break
 
@@ -2801,11 +2822,11 @@ def score_junction_alignments(
                     and h.te >= ctrl_R + anchor
                     and h.ts >= spec.local_a - cfg.breakpoint_clip_tol_bp
                 ):
-                    lclip, rclip = _unexplained_clips(h, cfg.edge_slack_bp)
+                    lclip, rclip = _unexplained_clips(h, control_slack)
                     near_break = (spec.local_a - cfg.breakpoint_clip_tol_bp) <= h.ts <= (
                         spec.local_b + cfg.breakpoint_clip_tol_bp
                     )
-                    if rclip <= clip_budget and (near_break or lclip <= clip_budget):
+                    if rclip <= control_clip_budget and (near_break or lclip <= control_clip_budget):
                         proximal_right_controls += 1
                         break
 
@@ -2815,7 +2836,7 @@ def score_junction_alignments(
                     h.identity >= min_id
                     and h.ts <= spec.local_ctrl_left - anchor
                     and h.te >= spec.local_ctrl_left + anchor
-                    and _clip_ok(h, cfg.max_clip_fraction, cfg.edge_slack_bp)
+                    and _clip_ok(h, cfg.max_clip_fraction, control_slack)
                 ):
                     outward_left_controls += 1
                     break
@@ -2826,12 +2847,13 @@ def score_junction_alignments(
                     h.identity >= min_id
                     and h.ts <= spec.local_ctrl_right - anchor
                     and h.te >= spec.local_ctrl_right + anchor
-                    and _clip_ok(h, cfg.max_clip_fraction, cfg.edge_slack_bp)
+                    and _clip_ok(h, cfg.max_clip_fraction, control_slack)
                 ):
                     outward_right_controls += 1
                     break
 
         if not is_span:
+            clip_budget = max(cfg.edge_slack_bp, int(round(cfg.max_clip_fraction * qlen)))
             shift = bracket_bp + 2 * cfg.breakpoint_clip_tol_bp
             if altL_spans:
                 for h in altL_hits:
@@ -3859,6 +3881,7 @@ def run_local_read_assay(
                     library_idx=idx,
                     max_hits_per_candidate=cfg.max_candidate_hits,
                     specs_by_target=specs_by_target,
+                    is_ont=is_ont,
                     min_al=min_span_len,
                     min_identity=(
                         min(cfg.ont_min_identity, cfg.ont_min_span_identity)
