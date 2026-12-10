@@ -5,6 +5,7 @@ from pathlib import Path
 
 from server.tools.lgz_core.q0_backbone_prepare import (
     _apply_shared_spill_immunity,
+    _assembler_metadata_by_ds,
     _foreign_spill_bp,
     _foreign_spill_by_target,
     _uncovered_bp,
@@ -553,6 +554,156 @@ class SharedForeignSpillImmunityTests(unittest.TestCase):
         self.assertEqual(exempt_meta, {'DS_A': {}, 'DS_B': {}})
         self.assertEqual(p_a['chr12'].penalty, 66_530_000)
         self.assertEqual(p_b['chr12'].penalty, 66_530_000)
+
+    def test_p1_1_prepended_small_unplaced_contigs_and_near_t2t_pool_fallback(self):
+        """P1-1: Length-sorted contig_names_by_ds (Case A) and pool_cnames fallback (Case B)."""
+        chr12 = 'GWHFILF00000012.1'
+        chr05 = 'GWHFILF00000005.1'
+        refs = {chr12: 68_553_000, chr05: 70_000_000}
+
+        def _run_case(ds2_seqs, *, assembler_by_ds=None):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                paf_ds2 = root / 'ds2.paf'
+                paf_ds4 = root / 'ds4.paf'
+                paf_ds3 = root / 'ds3.paf'
+                paf_ds2.write_text(
+                    f'h1tg000009l\t136764477\t0\t68500000\t+\t{chr12}\t68553000\t0\t68500000\t68450000\t68500000\t60\n'
+                    f'h1tg000009l\t136764477\t70234477\t136764477\t+\t{chr05}\t70000000\t0\t66530000\t66480000\t66530000\t60\n'
+                )
+                paf_ds4.write_text(
+                    f'ptg000009l\t136764477\t0\t68500000\t+\t{chr12}\t68553000\t0\t68500000\t68450000\t68500000\t60\n'
+                    f'ptg000009l\t136764477\t70234477\t136764477\t+\t{chr05}\t70000000\t0\t66530000\t66480000\t66530000\t60\n'
+                )
+                paf_ds3.write_text(
+                    f'ctg000001\t68220000\t0\t68220000\t+\t{chr12}\t68553000\t0\t68220000\t68180000\t68220000\t60\n'
+                )
+                seqs = {}
+                seqs.update(ds2_seqs)
+                seqs[('DS4_output_prefix.bp.p_ctg', 'ptg000009l')] = _VirtualSeq(136_764_477)
+                seqs[('DS3_nextdenovo', 'ctg000001')] = _VirtualSeq(68_220_000)
+                informative = {k: (Interval(0, len(v)),) for k, v in seqs.items()}
+                built = build_backbone(
+                    root,
+                    refs,
+                    {
+                        'DS2_hap12': paf_ds2,
+                        'DS4_output_prefix.bp.p_ctg': paf_ds4,
+                        'DS3_nextdenovo': paf_ds3,
+                    },
+                    seqs,
+                    set(seqs),
+                    informative=informative,
+                    assembler_by_ds=assembler_by_ds,
+                )
+                alts = {
+                    row['dataset']: row
+                    for row in built.decisions['searches'][chr12]['selection']['alternatives']
+                }
+                return built.decisions['searches'][chr12]['dataset'], alts
+
+        # Case A: 120 small 5 kb unplaced_* contigs inserted ahead of 119 large h1tg* contigs.
+        ds2_case_a = {
+            ('DS2_hap12', f'unplaced_{i:04d}'): _VirtualSeq(5_000) for i in range(120)
+        }
+        for i in range(1, 120):
+            length = 136_764_477 if i == 9 else 2_000_000
+            ds2_case_a[('DS2_hap12', f'h1tg{i:06d}l')] = _VirtualSeq(length)
+        winner_a, alts_a = _run_case(ds2_case_a)
+        self.assertEqual(alts_a['DS2_hap12']['penalty_bp'], 66_530_000)
+        self.assertEqual(alts_a['DS4_output_prefix.bp.p_ctg']['penalty_bp'], 66_530_000)
+        self.assertEqual(winner_a, 'DS3_nextdenovo')
+
+        # Case B: 12 megabase h1tg* contigs + 180 small 5 kb unplaced_* contigs (h1tg < 50% of top 200,
+        # but mounted pool is 100% h1tg*).
+        ds2_case_b = {
+            ('DS2_hap12', f'unplaced_{i:04d}'): _VirtualSeq(5_000) for i in range(180)
+        }
+        for i in range(1, 13):
+            length = 136_764_477 if i == 9 else 50_000_000
+            ds2_case_b[('DS2_hap12', f'h1tg{i:06d}l')] = _VirtualSeq(length)
+        winner_b, alts_b = _run_case(ds2_case_b)
+        self.assertEqual(alts_b['DS2_hap12']['penalty_bp'], 66_530_000)
+        self.assertEqual(alts_b['DS4_output_prefix.bp.p_ctg']['penalty_bp'], 66_530_000)
+        self.assertEqual(winner_b, 'DS3_nextdenovo')
+
+        # Explicit known assembler still takes priority over pool_cnames h1tg* heuristic.
+        _, alts_override = _run_case(ds2_case_b, assembler_by_ds={'DS2_hap12': 'verkko'})
+        self.assertEqual(alts_override['DS2_hap12']['penalty_bp'], 0)
+        self.assertEqual(alts_override['DS4_output_prefix.bp.p_ctg']['penalty_bp'], 0)
+
+    def test_p1_2_assembler_metadata_rejects_symlinks_and_layout_error(self):
+        """P1-2: Never follow symlinks or bypass LayoutError into legacy v1 fallback."""
+        with tempfile.TemporaryDirectory() as tmp_root, tempfile.TemporaryDirectory() as tmp_ext:
+            ext = Path(tmp_ext)
+            outside_tsv = ext / 'outside.tsv'
+            outside_tsv.write_text('dataset_name\tassembler\nDS1\tsnooped_external_value\n', encoding='utf-8')
+            (ext / 'datasets.tsv').write_text('dataset_name\tassembler\nDS1\tsnooped_dir_value\n', encoding='utf-8')
+
+            # 1. Symlinked metadata/datasets.tsv pointing outside root.
+            root1 = Path(tmp_root) / 'case_symlink_file'
+            (root1 / 'metadata').mkdir(parents=True)
+            (root1 / 'metadata' / 'datasets.tsv').symlink_to(outside_tsv)
+            self.assertEqual(_assembler_metadata_by_ds(root1), {})
+
+            # 2. Symlinked metadata/ directory pointing outside root.
+            root2 = Path(tmp_root) / 'case_symlink_dir'
+            root2.mkdir(parents=True)
+            (root2 / 'metadata').symlink_to(ext, target_is_directory=True)
+            self.assertEqual(_assembler_metadata_by_ds(root2), {})
+
+            # 3. Symlinked .runtime triggering LayoutError while legacy metadata/datasets.tsv exists.
+            root3 = Path(tmp_root) / 'case_symlink_runtime'
+            (root3 / 'metadata').mkdir(parents=True)
+            (root3 / 'metadata' / 'datasets.tsv').write_text(
+                'dataset_name\tassembler\nDS1\tbypassed_layout_error\n',
+                encoding='utf-8',
+            )
+            (root3 / '.runtime').symlink_to(ext, target_is_directory=True)
+            self.assertEqual(_assembler_metadata_by_ds(root3), {})
+
+            # 4. Clean regular metadata/datasets.tsv inside root still reads properly.
+            root4 = Path(tmp_root) / 'case_clean'
+            (root4 / 'metadata').mkdir(parents=True)
+            (root4 / 'metadata' / 'datasets.tsv').write_text(
+                'dataset_name\tassembler\nDS1\thifiasm\n',
+                encoding='utf-8',
+            )
+            self.assertEqual(_assembler_metadata_by_ds(root4), {'DS1': 'hifiasm'})
+
+    def test_p2_1_assembler_metadata_comments_blank_lines_and_malformed_bytes(self):
+        """P2-1: Filter blank/# comment lines and fail closed on invalid UTF-8 / NUL bytes."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            meta = root / 'metadata'
+            meta.mkdir()
+            tsv = meta / 'datasets.tsv'
+
+            # Leading blank lines & # comment lines still parse cleanly.
+            tsv.write_text(
+                '\n'
+                '   \n'
+                '# generated by pipeline\n'
+                '  # indented comment\n'
+                'dataset_name\tassembler\n'
+                '\n'
+                '# mid-file comment\n'
+                'DS_A\thifiasm\n',
+                encoding='utf-8',
+            )
+            self.assertEqual(_assembler_metadata_by_ds(root), {'DS_A': 'hifiasm'})
+
+            # Invalid UTF-8 bytes return {} without crashing.
+            tsv.write_bytes(b'dataset_name\tassembler\nDS_A\t\xff\xfe\n')
+            self.assertEqual(_assembler_metadata_by_ds(root), {})
+
+            # Embedded NUL bytes return {} without crashing.
+            tsv.write_bytes(b'dataset_name\tassembler\nDS_A\thifi\x00asm\n')
+            self.assertEqual(_assembler_metadata_by_ds(root), {})
+
+            # Oversized CSV field (> default 128 KiB csv.field_size_limit) triggers csv.Error -> {}.
+            tsv.write_text('dataset_name\tassembler\nDS_A\t' + ('a' * 200_000) + '\n', encoding='utf-8')
+            self.assertEqual(_assembler_metadata_by_ds(root), {})
 
 
 class SecondaryRefsOrganelleAndOutlierTests(unittest.TestCase):

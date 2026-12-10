@@ -1,7 +1,9 @@
 """Construct the default Q0 directly from existing dataset-to-reference PAFs."""
 from bisect import bisect_right
 import csv
+from pathlib import Path
 import re
+import stat
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from statistics import median
@@ -553,24 +555,59 @@ def _extract_pool_contig_names(pool):
 def _assembler_metadata_by_ds(root):
     """Best-effort read of explicit ``assembler`` metadata from ``datasets.tsv``."""
     try:
+        root_path = Path(root).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return {}
+    try:
+        from workspace_layout import LayoutError, workspace_join
+    except (ImportError, ModuleNotFoundError):
         try:
-            from workspace_layout import workspace_join
-        except ModuleNotFoundError:
-            from ..workspace_layout import workspace_join
-        datasets_tsv = workspace_join(root, "metadata", "datasets.tsv")
-    except Exception:
-        datasets_tsv = root / "metadata" / "datasets.tsv"
-    if not datasets_tsv.is_file():
+            from ..workspace_layout import LayoutError, workspace_join
+        except (ImportError, ModuleNotFoundError):
+            LayoutError = ValueError
+            workspace_join = None
+    if workspace_join is not None:
+        try:
+            datasets_tsv = workspace_join(root_path, "metadata", "datasets.tsv")
+        except (LayoutError, OSError, ValueError):
+            return {}
+    else:
+        datasets_tsv = root_path / "metadata" / "datasets.tsv"
+    try:
+        rel_parts = datasets_tsv.relative_to(root_path).parts
+    except ValueError:
+        return {}
+    cur = root_path
+    for part in rel_parts:
+        cur = cur / part
+        try:
+            if cur.is_symlink():
+                return {}
+        except OSError:
+            return {}
+    try:
+        if not stat.S_ISREG(datasets_tsv.lstat().st_mode):
+            return {}
+        if not datasets_tsv.resolve().is_relative_to(root_path):
+            return {}
+    except (OSError, RuntimeError):
         return {}
     assemblers = {}
     try:
-        with datasets_tsv.open(encoding="utf-8") as stream:
-            for row in csv.DictReader(stream, delimiter="\t"):
+        with datasets_tsv.open("r", encoding="utf-8", newline="") as stream:
+            def _clean_lines():
+                for line in stream:
+                    if "\x00" in line:
+                        raise csv.Error("NUL byte in datasets.tsv")
+                    if line.strip() and not line.lstrip().startswith("#"):
+                        yield line
+
+            for row in csv.DictReader(_clean_lines(), delimiter="\t"):
                 ds = (row.get("dataset_name") or "").strip()
                 asm = (row.get("assembler") or "").strip()
                 if ds and asm:
                     assemblers[ds] = asm
-    except OSError:
+    except (OSError, UnicodeError, csv.Error):
         return {}
     return assemblers
 
@@ -602,15 +639,29 @@ def _apply_shared_spill_immunity(
     ds_method = {}
     for pool in pools:
         ds = pool[first_t].ds
-        if contig_names_by_ds is not None and contig_names_by_ds.get(ds):
-            cnames = list(contig_names_by_ds[ds])
+        asm = asm_map.get(ds, "")
+        supplied_cnames = contig_names_by_ds.get(ds) if contig_names_by_ds is not None else None
+        if supplied_cnames:
+            method = infer_assembler_method(
+                ds,
+                assembler=asm,
+                contig_names=list(supplied_cnames),
+            )
+            if method != "hifiasm":
+                pool_cnames = _extract_pool_contig_names(pool)
+                if pool_cnames and infer_assembler_method(
+                    ds,
+                    assembler=asm,
+                    contig_names=pool_cnames,
+                ) == "hifiasm":
+                    method = "hifiasm"
         else:
-            cnames = _extract_pool_contig_names(pool)
-        ds_method[ds] = infer_assembler_method(
-            ds,
-            assembler=asm_map.get(ds, ""),
-            contig_names=cnames,
-        )
+            method = infer_assembler_method(
+                ds,
+                assembler=asm,
+                contig_names=_extract_pool_contig_names(pool),
+            )
+        ds_method[ds] = method
     if len(set(ds_method.values())) < 2:
         return exempt_by_ds
     for t in primary:
@@ -957,10 +1008,11 @@ def build_backbone(
         )
         for ds, paf in pafs.items()
     ]
-    contig_names_by_ds = {ds: [] for ds in pafs}
+    by_ds_len = {ds: [] for ds in pafs}
     for ds, q in sequences:
-        if ds in contig_names_by_ds:
-            contig_names_by_ds[ds].append(q)
+        if ds in by_ds_len:
+            by_ds_len[ds].append((-len(sequences[ds, q]), q))
+    contig_names_by_ds = {ds: [q for _, q in sorted(items)] for ds, items in by_ds_len.items()}
     resolved_assemblers = assembler_by_ds if assembler_by_ds is not None else _assembler_metadata_by_ds(root)
     exempt_foreign_by_ds = _apply_shared_spill_immunity(
         pools,
