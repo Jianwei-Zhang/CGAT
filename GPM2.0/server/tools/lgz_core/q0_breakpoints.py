@@ -13,6 +13,47 @@ MAX_BRACKET_BP = 10_000
 MAX_INTERNAL_COLLAPSE_BRACKET_BP = 50_000
 INTERNAL_COLLAPSE_KIND = "internal_collapse_deletion"
 
+# Cross-chromosome junctions carrying two large collinear arms are admitted on raw-read
+# evidence alone. Assembly agreement is not independent corroboration, so requiring two
+# opposing assembler methods would let a shared or single-source misjoin stand; instead the
+# Stage 3 read assay must find zero spanning reads with powered controls and alternatives.
+READ_EVIDENCE_ADMISSION = "cross_chromosome_large_arm_read_evidence_v1"
+MIN_READ_EVIDENCE_ARM_BP = 1_000_000
+
+
+def is_junction_admitted(
+    *,
+    read_evidence: bool,
+    is_internal_collapse: bool,
+    shared_junction: bool,
+    opposing_method_count: int,
+    powered: bool,
+    credible_spans: int,
+    left_controls: int,
+    right_controls: int,
+    left_alternative: int,
+    right_alternative: int,
+    bracket_bp: int,
+) -> bool:
+    """Single source of truth for per-junction admission shared by producer and validator."""
+    max_bracket = MAX_INTERNAL_COLLAPSE_BRACKET_BP if is_internal_collapse else MAX_BRACKET_BP
+    if bracket_bp > max_bracket or not powered or min(left_controls, right_controls) < 5:
+        return False
+    if read_evidence:
+        # Agreeing assemblies are not dissent: the read assay alone decides this join.
+        return (
+            not is_internal_collapse
+            and credible_spans == 0
+            and min(left_alternative, right_alternative) >= 3
+        )
+    spans_ok = (credible_spans == 0) or (
+        is_internal_collapse and credible_spans <= 1 and min(left_controls, right_controls) >= 10
+    )
+    alt_ok = (min(left_alternative, right_alternative) >= 3) or (
+        is_internal_collapse and max(left_alternative, right_alternative) >= 6
+    )
+    return not shared_junction and spans_ok and alt_ok and opposing_method_count >= 2
+
 
 def require(condition, message):
     if not condition:
@@ -53,9 +94,41 @@ def review(document, reference_hash, fasta_hashes, paf_hashes, lengths, referenc
                 same_target and left["strand"] == right["strand"],
                 "internal collapse must stay on same chromosome and strand",
             )
-        max_bracket = MAX_INTERNAL_COLLAPSE_BRACKET_BP if is_internal_collapse else MAX_BRACKET_BP
         a, b = sorted((left["edge"], right["edge"]))
         require(0 < a <= b < lengths[key], "boundary outside source")
+        admission = item.get("admission")
+        require(
+            admission is None or (type(admission) is str and admission == READ_EVIDENCE_ADMISSION),
+            "unknown admission mode",
+        )
+        read_evidence = admission == READ_EVIDENCE_ADMISSION
+        if read_evidence:
+            require(
+                not same_target and not is_internal_collapse,
+                "read-evidence admission needs two large cross-chromosome arms",
+            )
+            arms_bp = item.get("arms_bp")
+            require(
+                isinstance(arms_bp, dict) and set(arms_bp.keys()) == {"left", "right"},
+                "read-evidence admission requires arms_bp with exact left/right keys",
+            )
+            left_arm = arms_bp["left"]
+            right_arm = arms_bp["right"]
+            contig_len = lengths[key]
+            require(
+                type(left_arm) is int
+                and type(right_arm) is int
+                and left_arm >= MIN_READ_EVIDENCE_ARM_BP
+                and right_arm >= MIN_READ_EVIDENCE_ARM_BP
+                and left_arm <= left["edge"]
+                and right_arm <= contig_len - right["edge"]
+                and left_arm <= contig_len
+                and right_arm <= contig_len
+                and left_arm + right_arm <= contig_len + max(0, left["edge"] - right["edge"]),
+                "read-evidence admission needs two large cross-chromosome arms within contig bounds",
+            )
+        elif "arms_bp" in item:
+            raise Q0EvidenceError("q0 breakpoint: arms_bp only belongs to read-evidence admission")
         methods, assemblies = set(), set()
         for witness in item["opposing_assemblies"]:
             other = witness["dataset"]
@@ -107,16 +180,18 @@ def review(document, reference_hash, fasta_hashes, paf_hashes, lengths, referenc
             "invalid evidence assessment",
         )
         spans, lc, rc, la, ra = counts
-        spans_ok = (spans == 0) or (is_internal_collapse and spans <= 1 and min(lc, rc) >= 10)
-        alt_ok = (min(la, ra) >= 3) or (is_internal_collapse and max(la, ra) >= 6)
-        admit = (
-            not item["shared_junction"]
-            and spans_ok
-            and assay["powered"]
-            and min(lc, rc) >= 5
-            and alt_ok
-            and len(methods) >= 2
-            and b - a <= max_bracket
+        admit = is_junction_admitted(
+            read_evidence=read_evidence,
+            is_internal_collapse=is_internal_collapse,
+            shared_junction=item["shared_junction"],
+            opposing_method_count=len(methods),
+            powered=assay["powered"],
+            credible_spans=spans,
+            left_controls=lc,
+            right_controls=rc,
+            left_alternative=la,
+            right_alternative=ra,
+            bracket_bp=b - a,
         )
         groups[key].append((a, b, admit, item))
     cuts = {}
