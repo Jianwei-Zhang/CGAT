@@ -450,10 +450,39 @@ def capture(root, tool, run_id, native_directory, invocation, code, log, chromos
     return result, identities
 
 
-def find_completed(root, tool, native_binding, current_inputs):
+def _bindings_equivalent(saved_binding, native_binding, accepted_runtimes):
+    if saved_binding == native_binding:
+        return True
+    if not isinstance(saved_binding, dict) or not isinstance(native_binding, dict):
+        return False
+    if saved_binding.keys() != native_binding.keys():
+        return False
+    saved_runtime = saved_binding.get("runtime_sha256")
+    if saved_runtime not in accepted_runtimes:
+        return False
+    for key, expected in native_binding.items():
+        if key == "runtime_sha256":
+            continue
+        actual = saved_binding[key]
+        if key == "native_recipe":
+            if not isinstance(actual, dict) or not isinstance(expected, dict) or actual.keys() != expected.keys():
+                return False
+            for rkey, rexpected in expected.items():
+                if rkey == "runtime_sha256":
+                    if actual[rkey] != saved_runtime or actual[rkey] not in accepted_runtimes:
+                        return False
+                elif actual[rkey] != rexpected:
+                    return False
+        elif actual != expected:
+            return False
+    return True
+
+
+def find_completed(root, tool, native_binding, current_inputs, *, equivalent_runtime_sha256s=None):
     layout = WorkspaceLayout.detect(root)
-    key = fingerprint(native_binding)
+    accepted_runtimes = {native_binding["runtime_sha256"]} | set(equivalent_runtime_sha256s or ())
     parent = layout.path("04_refinement/" + TOOL_DIRECTORIES[tool] + "/02_jobs")
+    equivalent_match = None
     for receipt in sorted(parent.glob("*/" + NAME)):
         try:
             run_id = receipt.parent.name
@@ -462,9 +491,11 @@ def find_completed(root, tool, native_binding, current_inputs):
             checked_file(root, receipt, prefixes=[layout.relative(f"04_refinement/{TOOL_DIRECTORIES[tool]}/02_jobs/{run_id}")])
             value = json.loads(receipt.read_text())
             checksum = value.pop("payload_sha256")
+            saved_binding = value.get("binding")
             if (checksum != fingerprint(value) or value.get("schema") != SCHEMA or value.get("schema_version") != 1
                     or value.get("status") != "completed" or value.get("tool") != tool or value.get("run_id") != run_id
-                    or value.get("binding") != native_binding or value.get("native_key") != key):
+                    or not _bindings_equivalent(saved_binding, native_binding, accepted_runtimes)
+                    or value.get("native_key") != fingerprint(saved_binding)):
                 continue
             expected_native = layout.relative(f"04_refinement/{TOOL_DIRECTORIES[tool]}/03_native/{run_id}")
             expected_paths = {name: str(layout.path(f"04_refinement/{TOOL_DIRECTORIES[tool]}/{name}/{run_id}"))
@@ -490,6 +521,8 @@ def find_completed(root, tool, native_binding, current_inputs):
                 actual = current_inputs.get(name)
                 if actual is None:
                     actual = digest(path) if strict_verify() else fast_digest(path)
+                    if actual != sha and not strict_verify():
+                        actual = digest(path)
                 if actual != sha or stat_key(path) != before:
                     raise PathError("native completion input changed")
                 identities[path] = before
@@ -497,18 +530,23 @@ def find_completed(root, tool, native_binding, current_inputs):
             identities[receipt] = stat_key(receipt)
             sha = digest(receipt)
             result = {**value["result"], "artifacts": {**value["result"]["artifacts"], relative: sha}}
-            return {**value, "result": result, "reused": True, "receipt": relative, "receipt_sha256": sha, "identities": identities}
+            candidate = {**value, "result": result, "reused": True, "receipt": relative, "receipt_sha256": sha, "identities": identities}
+            if saved_binding == native_binding:
+                return candidate
+            if equivalent_match is None:
+                equivalent_match = candidate
         except (OSError, ValueError, KeyError, TypeError):
             continue
-    return None
+    return equivalent_match
 
 
 def execute(root, invocation, recipe, paths, record, identities, verify_inputs, *, chromosomes, parameters,
-            input_hashes, prepared_files, driver_factory=None):
+            input_hashes, prepared_files, driver_factory=None, equivalent_runtime_sha256s=None):
     root = Path(root).resolve()
     verify_inputs()
     native_binding = binding(invocation, recipe, paths, input_hashes)
-    cached = find_completed(root, invocation.tool, native_binding, input_hashes)
+    cached = find_completed(root, invocation.tool, native_binding, input_hashes,
+                            equivalent_runtime_sha256s=equivalent_runtime_sha256s)
     marker = paths["02_jobs"] / "invocation.json"
     validator = fingerprint({name: digest(Path(__file__).with_name(name)) for name in
                              ("refinement_native_checkpoint.py", "refinement_native_units.py", "refinement_degap_units.py", "refinement_tgs_units.py", "refinement_lr_units.py")})

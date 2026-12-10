@@ -18,6 +18,7 @@ except ModuleNotFoundError:
     from .runtime_verification import RuntimeIdentity, strict_verify
 from pathlib import Path, PurePosixPath
 import platform
+import re
 import shutil
 import sys
 import tarfile
@@ -27,6 +28,8 @@ import urllib.request
 LOCK_PATH = Path(__file__).resolve().parents[1] / "contracts/refinement-tools.lock.json"
 TOOLS = ("degap", "tgsgapcloser", "quartet", "lrgapcloser")
 RECEIPT = "conda-meta/cgat-refinement-runtime.json"
+RECEIPTS_DIR = "share/cgat-refinement/receipts"
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 TOOL_DEPENDENCIES = {
     "degap": ("python", "samtools", "minimap2", "biopython", "pysam", "numpy", "matplotlib-base",
               "scipy", "hifiasm", "seqkit", "parallel", "ripgrep", "perl"),
@@ -45,6 +48,10 @@ main()
 
 class ToolError(ValueError):
     pass
+
+
+class _ReceiptDict(dict):
+    """Detailed runtime receipt dict carrying its validated environment prefix."""
 
 
 def digest(path):
@@ -269,6 +276,57 @@ def _normalized(saved):
                         for group in ("tools", "dependencies")}}
 
 
+def _is_valid_receipt(value):
+    return (
+        isinstance(value, dict)
+        and value.get("schema") == "cgat.refinement-runtime"
+        and value.get("schema_version") == 1
+        and isinstance(value.get("platform"), str) and bool(value["platform"])
+        and isinstance(value.get("lock_sha256"), str) and bool(_SHA256_RE.fullmatch(value["lock_sha256"]))
+        and isinstance(value.get("tools"), dict)
+        and isinstance(value.get("dependencies"), dict)
+    )
+
+
+def _has_tool_receipt(runtime, tool):
+    if not isinstance(runtime, dict) or tool not in TOOL_DEPENDENCIES:
+        return False
+    tools_map = runtime.get("tools")
+    deps_map = runtime.get("dependencies")
+    if not isinstance(tools_map, dict) or tool not in tools_map or not isinstance(deps_map, dict):
+        return False
+    return all(dep in deps_map for dep in TOOL_DEPENDENCIES[tool])
+
+
+def tool_runtime_identity(runtime, tool):
+    """Project only the tool-scoped runtime identity, omitting cross-tool lock_sha256."""
+    if tool not in TOOL_DEPENDENCIES:
+        raise ToolError("unknown refinement tool")
+    if not _has_tool_receipt(runtime, tool):
+        return dict(runtime) if isinstance(runtime, dict) else runtime
+    return {
+        "schema": runtime.get("schema"),
+        "schema_version": runtime.get("schema_version"),
+        "platform": runtime.get("platform"),
+        "tools": {tool: strip_source_backed_pyc(runtime["tools"][tool])},
+        "dependencies": {
+            dep: strip_source_backed_pyc(runtime["dependencies"][dep])
+            for dep in TOOL_DEPENDENCIES[tool]
+        },
+    }
+
+
+def tool_runtime_sha256(runtime, tool):
+    """SHA-256 of the tool-scoped runtime identity, preserving full inventory hashes for RuntimeIdentity."""
+    if tool not in TOOL_DEPENDENCIES:
+        raise ToolError("unknown refinement tool")
+    if isinstance(runtime, RuntimeIdentity):
+        cached = getattr(runtime, "_tool_digests", None)
+        if isinstance(cached, dict) and tool in cached:
+            return cached[tool]
+    return fingerprint(tool_runtime_identity(runtime, tool))
+
+
 def _receipt_stamp(st):
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
@@ -278,22 +336,138 @@ def _runtime_index(saved):
     compact = {**saved, **{group: {k: {key: value for key, value in row.items() if key != "files_sha256"}
                                     for k, row in saved[group].items()} for group in ("tools", "dependencies")}}
     digests = {"all": fingerprint(saved)}
+    tool_digests = {}
     for name in saved["tools"]:
         digests[name] = fingerprint(_select(saved, name))
-    return {"compact": compact, "digests": digests}
+        if _has_tool_receipt(saved, name):
+            tool_digests[name] = tool_runtime_sha256(saved, name)
+    return {"compact": compact, "digests": digests, "tool_digests": tool_digests}
 
 
 @lru_cache(maxsize=8)
 def _read_index(path, stamp):
     try:
         index = json.loads(path.with_suffix(".index.json").read_bytes())
-        if index["stamp"] == list(stamp):
+        if index.get("stamp") == list(stamp) and isinstance(index.get("tool_digests"), dict):
             return index
-    except FileNotFoundError:
+    except (FileNotFoundError, ValueError):
         pass
     # Older installations have only the detailed receipt. Build a read-only,
     # process-local index once per revision; no install rights are required.
     return _runtime_index(_normalized(json.loads(path.read_bytes())))
+
+
+@lru_cache(maxsize=32)
+def _read_receipt_cached(path_str, stamp):
+    try:
+        value = json.loads(Path(path_str).read_bytes())
+    except (OSError, ValueError):
+        return None
+    return value if _is_valid_receipt(value) else None
+
+
+def _receipts_directory(prefix):
+    for relative in ("share", "share/cgat-refinement", RECEIPTS_DIR):
+        candidate = prefix / relative
+        if candidate.is_symlink():
+            return None
+    directory = prefix / RECEIPTS_DIR
+    return directory if directory.is_dir() else None
+
+
+def _archived_receipt_entries(prefix, directory):
+    entries = []
+    try:
+        candidates = sorted(directory.glob("*.json"))
+    except OSError:
+        return ()
+    for entry in candidates:
+        try:
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            if not entry.resolve().is_relative_to(prefix):
+                continue
+            entries.append((str(entry), _receipt_stamp(entry.stat())))
+        except OSError:
+            continue
+    return tuple(entries)
+
+
+def _match_archived_receipts(entries, tool, current_identity, current_tool_sha):
+    matched = set()
+    for entry_str, stamp in entries:
+        old = _read_receipt_cached(entry_str, stamp)
+        if old is None or not _has_tool_receipt(old, tool):
+            continue
+        old_selected = _select(old, tool)
+        old_identity = tool_runtime_identity(old_selected, tool)
+        if current_identity is not None:
+            is_equal = old_identity == current_identity
+        elif current_tool_sha is not None:
+            is_equal = fingerprint(old_identity) == current_tool_sha
+        else:
+            is_equal = False
+        if is_equal:
+            matched.add(fingerprint(old_selected))
+            matched.add(fingerprint(_select(_normalized(old), tool)))
+    return frozenset(matched)
+
+
+@lru_cache(maxsize=32)
+def _equivalent_for_live_receipt(prefix_str, tool, runtime_fp, live_stamp, entries):
+    live = _read_receipt_cached(str(Path(prefix_str) / RECEIPT), live_stamp)
+    if live is None or not _has_tool_receipt(live, tool):
+        return None
+    live_selected = _select(live, tool)
+    live_norm_selected = _select(_normalized(live), tool)
+    if runtime_fp not in {fingerprint(live_selected), fingerprint(live_norm_selected)}:
+        return None
+    current_identity = tool_runtime_identity(live_selected, tool)
+    return _match_archived_receipts(entries, tool, current_identity, None)
+
+
+def equivalent_tool_runtime_sha256s(prefix, runtime, tool) -> frozenset[str]:
+    """Return runtime receipt digests cryptographically equivalent for this tool.
+
+    Always includes fingerprint(runtime) and tool_runtime_sha256(runtime, tool).
+    When runtime is a real receipt, scans prior archived receipts under
+    prefix/share/cgat-refinement/receipts/ and includes a prior per-tool digest
+    only when platform, tools[tool], and every dependency in TOOL_DEPENDENCIES[tool]
+    match bit-for-bit after stripping source-backed __pycache__/*.pyc entries.
+    """
+    if tool not in TOOL_DEPENDENCIES:
+        raise ToolError("unknown refinement tool")
+    prefix = Path(prefix or sys.prefix).resolve()
+    runtime_fp = fingerprint(runtime)
+    tool_sha = tool_runtime_sha256(runtime, tool)
+    accepted = {runtime_fp, tool_sha}
+    if not _has_tool_receipt(runtime, tool):
+        return frozenset(accepted)
+    receipts_dir = _receipts_directory(prefix)
+    if receipts_dir is None:
+        return frozenset(accepted)
+    entries = _archived_receipt_entries(prefix, receipts_dir)
+    if not entries:
+        return frozenset(accepted)
+    if isinstance(runtime, RuntimeIdentity):
+        live_path = prefix / RECEIPT
+        if not live_path.is_symlink() and live_path.is_file():
+            try:
+                live_stamp = _receipt_stamp(live_path.stat())
+            except OSError:
+                live_stamp = None
+            if live_stamp is not None:
+                matched = _equivalent_for_live_receipt(str(prefix), tool, runtime_fp, live_stamp, entries)
+                if matched is not None:
+                    accepted.update(matched)
+                    return frozenset(accepted)
+        cached_digests = getattr(runtime, "_tool_digests", None)
+        if isinstance(cached_digests, dict) and tool in cached_digests:
+            accepted.update(_match_archived_receipts(entries, tool, None, cached_digests[tool]))
+        return frozenset(accepted)
+    current_identity = tool_runtime_identity(runtime, tool)
+    accepted.update(_match_archived_receipts(entries, tool, current_identity, None))
+    return frozenset(accepted)
 
 
 def _check_entrypoint(prefix, lock, name, saved):
@@ -326,7 +500,8 @@ def validate_runtime(prefix=None, lock=None, tool=None):
         raise ToolError("unknown refinement tool")
     if strict_verify():
         saved = _normalized(_select(json.loads(path.read_bytes()), tool))
-        actual = collect_receipt(prefix, lock, tool)
+        actual = _ReceiptDict(collect_receipt(prefix, lock, tool))
+        actual._prefix = prefix
         if saved != actual:
             raise ToolError("refinement runtime receipt is stale or its content changed; rerun install.sh")
     else:
@@ -339,6 +514,8 @@ def validate_runtime(prefix=None, lock=None, tool=None):
         for name in ((tool,) if tool else TOOLS):
             _check_entrypoint(prefix, lock, name, saved)
         actual = RuntimeIdentity(deepcopy(saved), index["digests"][tool or "all"])
+        actual._tool_digests = dict(index.get("tool_digests") or {})
+        actual._prefix = prefix
     expected = (prefix / "bin/samtools").resolve()
     located = shutil.which("samtools")
     if not expected.is_file() or not os.access(expected, os.X_OK) or not located or Path(located).resolve() != expected:
@@ -403,6 +580,40 @@ def install_source(prefix, definition, archive=None):
     source_receipt(prefix, definition)
 
 
+def _archive_prior_receipt(prefix, target):
+    if target.is_symlink():
+        raise ToolError("refinement runtime receipt must not be a symlink")
+    if target.exists() and not target.is_file():
+        raise ToolError("refinement runtime receipt must be a regular file")
+    if not target.is_file():
+        return
+    try:
+        old = json.loads(target.read_bytes())
+    except (OSError, ValueError):
+        return
+    if not _is_valid_receipt(old):
+        return
+    for relative in ("share", "share/cgat-refinement", RECEIPTS_DIR):
+        if (prefix / relative).is_symlink():
+            raise ToolError("refinement runtime receipt archive directory must not be a symlink")
+    normalized_old = _normalized(old)
+    backup = safe_path(prefix, f"{RECEIPTS_DIR}/{old['lock_sha256']}-{fingerprint(normalized_old)[:16]}.json")
+    if backup.is_symlink():
+        raise ToolError("refinement runtime receipt backup must not be a symlink")
+    if backup.exists():
+        if not backup.is_file():
+            raise ToolError("refinement runtime receipt backup must be a regular file")
+        try:
+            existing = json.loads(backup.read_bytes())
+        except ValueError as error:
+            raise ToolError("refinement runtime receipt backup was altered") from error
+        if not _is_valid_receipt(existing) or _normalized(existing) != normalized_old:
+            raise ToolError("refinement runtime receipt backup was altered")
+        return
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    _write_receipt(backup, old)
+
+
 def install_runtime(prefix=None, lock=None, archive=None):
     prefix = Path(prefix or sys.prefix).resolve()
     lock = lock or load_lock()
@@ -411,6 +622,7 @@ def install_runtime(prefix=None, lock=None, archive=None):
     install_source(prefix, lock["tools"]["quartet"], archive)
     receipt = collect_receipt(prefix, lock)
     target = prefix / RECEIPT
+    _archive_prior_receipt(prefix, target)
     stamp = _write_receipt(target, receipt)
     _write_receipt(target.with_suffix(".index.json"), {"stamp": stamp, **_runtime_index(receipt)})
     return receipt

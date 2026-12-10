@@ -29,7 +29,7 @@ try:
     from runtime_verification import fast_digest
     from workspace_layout import automatic_dir, WorkspaceLayout, TOOL_DIRECTORIES, workspace_join
     from post_lgz_degap import IndexedFasta, atomic_json, digest, stat_key
-    from refinement_tools import load_lock, validate_runtime, fingerprint, source_location, ToolError, verify_directory_links
+    from refinement_tools import load_lock, validate_runtime, fingerprint, source_location, ToolError, verify_directory_links, equivalent_tool_runtime_sha256s
     from refinement_recipes import Invocation, make_invocation, prepare_native_reads, select_reads, materialize_native_driver
     from refinement_sources import FastaCatalog
     from refinement_publication import verify_baseline, prepare_publication
@@ -57,7 +57,7 @@ except ModuleNotFoundError:
     from .runtime_verification import fast_digest
     from .workspace_layout import automatic_dir, WorkspaceLayout, TOOL_DIRECTORIES, workspace_join
     from .post_lgz_degap import IndexedFasta, atomic_json, digest, stat_key
-    from .refinement_tools import load_lock, validate_runtime, fingerprint, source_location, ToolError, verify_directory_links
+    from .refinement_tools import load_lock, validate_runtime, fingerprint, source_location, ToolError, verify_directory_links, equivalent_tool_runtime_sha256s
     from .refinement_recipes import Invocation, make_invocation, prepare_native_reads, select_reads, materialize_native_driver
     from .refinement_sources import FastaCatalog
     from .refinement_publication import verify_baseline, prepare_publication
@@ -89,6 +89,7 @@ _LR_PREFILTER_STDERR_LIMIT = 4096
 
 
 ADAPTER_FILES = ("refinement_native.py", "refinement_native_formats.py", "refinement_native_trace.py",
+                 "refinement_admission.py", "refinement_presets.py", "refinement_read_subtraction.py",
                  "refinement_path.py", "refinement_sources.py", "refinement_publication.py",
                  "refinement_degap.py", "refinement_recipes.py", "refinement_reads.py", "refinement_tools.py", "refinement_native_checkpoint.py",
                  "refinement_native_units.py", "refinement_native_runner.py", "refinement_degap_units.py", "refinement_tgs_units.py", "refinement_lr_units.py")
@@ -297,6 +298,130 @@ def _find_prefilter_minimap2() -> str | None:
     return None
 
 
+def _link_or_copy2_atomic(source: Path, destination: Path) -> None:
+    nonce = f"{os.getpid()}.{uuid.uuid4().hex}"
+    tmp = destination.parent / f".{destination.name}.{nonce}.tmp"
+    try:
+        try:
+            os.link(source, tmp)
+        except OSError:
+            shutil.copy2(source, tmp)
+        os.replace(tmp, destination)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _reuse_prior_lr_prefilter(input_directory: Path, expected_fields: dict) -> dict | None:
+    """Reuse a verified sibling attempt's LR prefiltered reads without re-running minimap2."""
+    if not re.fullmatch(r"[0-9a-f]{32}", input_directory.name):
+        return None
+    inputs_parent = input_directory.parent
+    if inputs_parent.is_symlink() or not inputs_parent.is_dir():
+        return None
+    jobs_parent = inputs_parent.parent / "02_jobs"
+    candidates = []
+    try:
+        siblings = sorted(inputs_parent.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return None
+    for prior_dir in siblings:
+        if prior_dir.name == input_directory.name or not re.fullmatch(r"[0-9a-f]{32}", prior_dir.name):
+            continue
+        if prior_dir.is_symlink() or not prior_dir.is_dir():
+            continue
+        prior_receipt = prior_dir / "lr_window_prefilter.json"
+        if prior_receipt.is_symlink() or not prior_receipt.is_file():
+            continue
+        has_completion = (jobs_parent / prior_dir.name / "native_complete.json").is_file()
+        candidates.append((0 if has_completion else 1, prior_dir.name, has_completion, prior_dir))
+    candidates.sort()
+    max_keep_ratio = expected_fields["max_keep_ratio"]
+    for _, prior_run_id, has_completion, prior_dir in candidates:
+        prior_receipt = prior_dir / "lr_window_prefilter.json"
+        prior_fa = prior_dir / "lr_prefiltered_reads.fa"
+        prior_fai = prior_dir / "lr_prefiltered_reads.fa.fai"
+        try:
+            if prior_fa.is_symlink() or not prior_fa.is_file() or prior_fai.is_symlink():
+                continue
+            raw_receipt = prior_receipt.read_bytes()
+            prior_meta = json.loads(raw_receipt)
+            if not isinstance(prior_meta, dict):
+                continue
+            if any(prior_meta.get(key) != value for key, value in expected_fields.items()):
+                continue
+            total_reads = prior_meta.get("total_reads")
+            kept_reads = prior_meta.get("kept_reads")
+            kept_bp = prior_meta.get("kept_bp")
+            if (type(total_reads) is not int or type(kept_reads) is not int or type(kept_bp) is not int
+                    or kept_reads <= 0 or kept_reads >= total_reads
+                    or (kept_reads / total_reads) > max_keep_ratio or kept_bp < 0):
+                continue
+            expected_out_sha = prior_meta.get("output_sha256")
+            if not isinstance(expected_out_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_out_sha):
+                continue
+            fa_fast = fast_digest(prior_fa)
+            matched_fast = fa_fast == expected_out_sha
+            matched_exact = False
+            if not matched_fast:
+                if digest(prior_fa) != expected_out_sha:
+                    continue
+                matched_exact = True
+            expected_fai_sha = prior_meta.get("output_fai_sha256")
+            if expected_fai_sha is not None:
+                if (not isinstance(expected_fai_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_fai_sha)
+                        or not prior_fai.is_file() or digest(prior_fai) != expected_fai_sha):
+                    continue
+            output_fasta = input_directory / "lr_prefiltered_reads.fa"
+            output_fai = input_directory / "lr_prefiltered_reads.fa.fai"
+            receipt_path = input_directory / "lr_window_prefilter.json"
+            _link_or_copy2_atomic(prior_fa, output_fasta)
+            if prior_fai.is_file():
+                _link_or_copy2_atomic(prior_fai, output_fai)
+            is_new_format = prior_meta.get("output_fasta") == "@01_inputs/lr_prefiltered_reads.fa"
+            if is_new_format or has_completion:
+                if not matched_exact and fast_digest(output_fasta) != expected_out_sha:
+                    output_fasta.unlink(missing_ok=True)
+                    output_fai.unlink(missing_ok=True)
+                    continue
+                nonce = f"{os.getpid()}.{uuid.uuid4().hex}"
+                tmp_receipt = input_directory / f".lr_window_prefilter.{nonce}.tmp"
+                try:
+                    tmp_receipt.write_bytes(raw_receipt)
+                    os.replace(tmp_receipt, receipt_path)
+                except BaseException:
+                    tmp_receipt.unlink(missing_ok=True)
+                    raise
+                receipt = prior_meta
+            else:
+                exact_fa_sha = expected_out_sha if matched_exact else digest(output_fasta)
+                exact_fai_sha = digest(output_fai) if output_fai.is_file() else None
+                receipt = {
+                    **expected_fields,
+                    "output_fasta": "@01_inputs/lr_prefiltered_reads.fa",
+                    "output_sha256": exact_fa_sha,
+                    **({"output_fai_sha256": exact_fai_sha} if exact_fai_sha is not None else {}),
+                    "total_reads": total_reads,
+                    "kept_reads": kept_reads,
+                    "kept_bp": kept_bp,
+                }
+                atomic_json(receipt_path, receipt)
+            print(
+                f"[LR PREFILTER] reused from run={prior_run_id} mode={expected_fields['mode']} "
+                f"kept={kept_reads}/{total_reads} reads ({kept_bp / 1e6:.1f} Mb) -> {output_fasta.name}",
+                flush=True,
+            )
+            return {
+                **receipt,
+                "output_fasta": str(output_fasta),
+                "receipt_path": str(receipt_path),
+                "reused_from_run_id": prior_run_id,
+            }
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return None
+
+
 def _prefilter_lr_window_reads(
     actual_input: Path,
     source_fasta: Path,
@@ -310,9 +435,6 @@ def _prefilter_lr_window_reads(
         return None
     min_bytes = _lr_prefilter_min_bytes()
     if not source_fasta.is_file() or source_fasta.stat().st_size < min_bytes:
-        return None
-    minimap2_bin = _find_prefilter_minimap2()
-    if minimap2_bin is None:
         return None
     if mode == "hifi":
         preset = "map-hifi"
@@ -330,6 +452,29 @@ def _prefilter_lr_window_reads(
         return None
 
     minimap2_extra = ["-m", "300", "-f", "0.005"]
+    window_baseline_sha256 = digest(actual_input)
+    source_sha256 = fast_digest(source_fasta)
+    expected_fields = {
+        "schema": "cgat.lr-window-read-prefilter",
+        "schema_version": 1,
+        "mode": mode,
+        "preset": preset,
+        "minimap2_flags": list(minimap2_extra),
+        "min_nmatch": base_min_nmatch,
+        "min_match_ratio": min_match_ratio,
+        "max_keep_ratio": LR_WINDOW_PREFILTER_MAX_KEEP_RATIO,
+        "window_baseline_sha256": window_baseline_sha256,
+        "source_fasta": str(source_fasta),
+        "source_sha256": source_sha256,
+    }
+    reused = _reuse_prior_lr_prefilter(input_directory, expected_fields)
+    if reused is not None:
+        return reused
+
+    minimap2_bin = _find_prefilter_minimap2()
+    if minimap2_bin is None:
+        return None
+
     cmd = [
         minimap2_bin,
         "-x",
@@ -424,6 +569,8 @@ def _prefilter_lr_window_reads(
     rec_bases = 0
     rec_width = 0
     rec_saw_short = False
+    fasta_hasher = hashlib.sha256()
+    fai_hasher = hashlib.sha256()
 
     def _flush_fai_record(fai_stream):
         nonlocal fai_valid
@@ -438,7 +585,9 @@ def _prefilter_lr_window_reads(
             except UnicodeDecodeError:
                 fai_valid = False
                 return
-            fai_stream.write(f"{name_str}\t{rec_len}\t{rec_offset}\t{rec_bases}\t{rec_width}\n")
+            fai_line = f"{name_str}\t{rec_len}\t{rec_offset}\t{rec_bases}\t{rec_width}\n"
+            fai_stream.write(fai_line)
+            fai_hasher.update(fai_line.encode("utf-8"))
 
     try:
         with source_fasta.open("rb") as src, tmp_fasta.open("wb") as fa_out, tmp_fai.open(
@@ -454,6 +603,7 @@ def _prefilter_lr_window_reads(
                     keep = bool(rid) and (rid in matched_ids)
                     if keep:
                         fa_out.write(line)
+                        fasta_hasher.update(line)
                         written_bytes += len(line)
                         kept_reads += 1
                         rec_name = rid
@@ -466,6 +616,7 @@ def _prefilter_lr_window_reads(
                         rec_name = None
                 elif keep:
                     fa_out.write(line)
+                    fasta_hasher.update(line)
                     written_bytes += len(line)
                     stripped = line.rstrip(b"\r\n")
                     clean = line.strip()
@@ -518,26 +669,19 @@ def _prefilter_lr_window_reads(
         flush=True,
     )
     receipt_path = input_directory / "lr_window_prefilter.json"
+    output_sha256 = fasta_hasher.hexdigest()
+    output_fai_sha256 = fai_hasher.hexdigest() if fai_valid else None
     receipt = {
-        "schema": "cgat.lr-window-read-prefilter",
-        "schema_version": 1,
-        "mode": mode,
-        "preset": preset,
-        "minimap2_flags": list(minimap2_extra),
-        "min_nmatch": base_min_nmatch,
-        "min_match_ratio": min_match_ratio,
-        "max_keep_ratio": LR_WINDOW_PREFILTER_MAX_KEEP_RATIO,
-        "window_baseline_sha256": digest(actual_input),
-        "source_fasta": str(source_fasta),
-        "source_sha256": fast_digest(source_fasta),
-        "output_fasta": str(output_fasta),
-        "output_sha256": fast_digest(output_fasta),
+        **expected_fields,
+        "output_fasta": "@01_inputs/lr_prefiltered_reads.fa",
+        "output_sha256": output_sha256,
+        **({"output_fai_sha256": output_fai_sha256} if output_fai_sha256 is not None else {}),
         "total_reads": total_reads,
         "kept_reads": kept_reads,
         "kept_bp": kept_bp,
     }
     atomic_json(receipt_path, receipt)
-    return {**receipt, "receipt_path": str(receipt_path)}
+    return {**receipt, "output_fasta": str(output_fasta), "receipt_path": str(receipt_path)}
 
 
 def native_baseline(tool, baseline, input_directory):
@@ -768,11 +912,11 @@ def _stage(root, tool, groups, threads, run_id):
         if lr_read_prefilter is not None:
             pref_fa = Path(lr_read_prefilter["output_fasta"])
             pref_receipt = Path(lr_read_prefilter["receipt_path"])
-            input_hashes[str(pref_fa)] = fast_digest(pref_fa)
+            input_hashes[str(pref_fa)] = lr_read_prefilter["output_sha256"]
             input_hashes[str(pref_receipt)] = digest(pref_receipt)
             pref_fai = Path(str(pref_fa) + ".fai")
             if pref_fai.is_file():
-                input_hashes[str(pref_fai)] = fast_digest(pref_fai)
+                input_hashes[str(pref_fai)] = lr_read_prefilter.get("output_fai_sha256") or fast_digest(pref_fai)
         for conversion in prepared["conversions"].values():
             parent = Path(conversion["fasta"]).parent
             for relative in (*conversion["outputs"], "conversion.json"):
@@ -798,9 +942,11 @@ def _stage(root, tool, groups, threads, run_id):
                         input_hashes[file] = fast_digest(Path(file))
         native_chromosomes = ({w["native_name"] for w in window_plan["windows"]} if window_plan is not None
                               else set(original_to_native.values()))
+        resolved_prefix = Path(getattr(runtime, "_prefix", None) or sys.prefix).resolve()
         completion = execute_native(root, invocation, recipe, paths, invocation_record, identities, verify_inputs,
                                     chromosomes=native_chromosomes, parameters=lock["tools"][tool]["parameters"],
-                                    input_hashes=input_hashes, prepared_files=files, driver_factory=materialize_native_driver)
+                                    input_hashes=input_hashes, prepared_files=files, driver_factory=materialize_native_driver,
+                                    equivalent_runtime_sha256s=equivalent_tool_runtime_sha256s(resolved_prefix, runtime, tool))
         native_directory = paths["03_native"] / "output" if tool == "lrgapcloser" else paths["03_native"]
         native_artifacts.update(completion["result"]["artifacts"])
         native_executed, returncode = not completion["reused"], completion["execution"]["returncode"]
