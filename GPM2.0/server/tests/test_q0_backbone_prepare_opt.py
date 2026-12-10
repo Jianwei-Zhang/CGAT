@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 from server.tools.lgz_core.q0_backbone_prepare import (
+    _apply_shared_spill_immunity,
     _foreign_spill_bp,
     _foreign_spill_by_target,
     _uncovered_bp,
@@ -12,7 +13,28 @@ from server.tools.lgz_core.q0_backbone_prepare import (
     place_contig,
     secondary_refs,
 )
+from server.tools.lgz_core.q0_dataset_backbone import PathScore
 from server.tools.lgz_core.q0_sources import Interval
+
+
+class _VirtualSeq:
+    """Memory-light deterministic sequence stub supporting len/slicing/strip."""
+
+    def __init__(self, length: int, base: str = 'A') -> None:
+        self._length = length
+        self._base = base
+
+    def __len__(self) -> int:
+        return self._length
+
+    def __getitem__(self, item):
+        if isinstance(item, slice):
+            start, stop, step = item.indices(self._length)
+            return self._base * max(0, (stop - start + (step - 1 if step > 0 else step + 1)) // step)
+        return self._base
+
+    def strip(self, chars=None) -> str:
+        return '' if (chars and self._base in chars) else self._base
 
 
 class InversionSafePlacementTests(unittest.TestCase):
@@ -262,6 +284,275 @@ class SharedForeignSpillImmunityTests(unittest.TestCase):
             self.assertEqual(alts['ds1']['penalty_bp'], 3_000_000)
             self.assertEqual(alts['ds2']['penalty_bp'], 0)
             self.assertEqual(built.decisions['searches']['chr6']['dataset'], 'ds2')
+
+    def test_solanum_chr12_same_hifiasm_hap12_and_p_ctg_no_mutual_exemption(self):
+        """Regression for 03_Solanum GWHFILF00000012.1 (chr12):
+        DS2_hap12 (h1tg000009l) and DS4_output_prefix.bp.p_ctg (ptg000009l) are both hifiasm
+        outputs and must NOT mutually exempt each other's 66.53 Mb chimera; clean DS3_nextdenovo wins.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paf_ds2 = root / 'ds2.paf'
+            paf_ds4 = root / 'ds4.paf'
+            paf_ds3 = root / 'ds3.paf'
+            chr12 = 'GWHFILF00000012.1'
+            chr05 = 'GWHFILF00000005.1'
+            refs = {chr12: 68_553_000, chr05: 70_000_000}
+
+            paf_ds2.write_text(
+                f'h1tg000009l\t136764477\t0\t68500000\t+\t{chr12}\t68553000\t0\t68500000\t68450000\t68500000\t60\n'
+                f'h1tg000009l\t136764477\t70234477\t136764477\t+\t{chr05}\t70000000\t0\t66530000\t66480000\t66530000\t60\n'
+            )
+            paf_ds4.write_text(
+                f'ptg000009l\t136764477\t0\t68500000\t+\t{chr12}\t68553000\t0\t68500000\t68450000\t68500000\t60\n'
+                f'ptg000009l\t136764477\t70234477\t136764477\t+\t{chr05}\t70000000\t0\t66530000\t66480000\t66530000\t60\n'
+            )
+            paf_ds3.write_text(
+                f'ctg000001\t68220000\t0\t68220000\t+\t{chr12}\t68553000\t0\t68220000\t68180000\t68220000\t60\n'
+            )
+            seqs = {
+                ('DS2_hap12', 'h1tg000009l'): _VirtualSeq(136_764_477),
+                ('DS4_output_prefix.bp.p_ctg', 'ptg000009l'): _VirtualSeq(136_764_477),
+                ('DS3_nextdenovo', 'ctg000001'): _VirtualSeq(68_220_000),
+            }
+            informative = {k: (Interval(0, len(v)),) for k, v in seqs.items()}
+            built = build_backbone(
+                root,
+                refs,
+                {
+                    'DS2_hap12': paf_ds2,
+                    'DS4_output_prefix.bp.p_ctg': paf_ds4,
+                    'DS3_nextdenovo': paf_ds3,
+                },
+                seqs,
+                set(seqs),
+                informative=informative,
+            )
+            alts = {
+                row['dataset']: row
+                for row in built.decisions['searches'][chr12]['selection']['alternatives']
+            }
+            self.assertEqual(alts['DS2_hap12']['spill_bp'], 66_530_000)
+            self.assertEqual(alts['DS2_hap12']['penalty_bp'], 66_530_000)
+            self.assertEqual(alts['DS4_output_prefix.bp.p_ctg']['spill_bp'], 66_530_000)
+            self.assertEqual(alts['DS4_output_prefix.bp.p_ctg']['penalty_bp'], 66_530_000)
+            self.assertEqual(alts['DS3_nextdenovo']['spill_bp'], 0)
+            self.assertEqual(alts['DS3_nextdenovo']['penalty_bp'], 0)
+            self.assertEqual(built.decisions['searches'][chr12]['dataset'], 'DS3_nextdenovo')
+
+    def test_same_assembler_generic_hap1_hap2_without_hifiasm_tokens_no_mutual_exemption(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paf_h1 = root / 'h1.paf'
+            paf_h2 = root / 'h2.paf'
+            paf_flye = root / 'flye.paf'
+            refs = {'chr1': 30_000_000, 'chr2': 30_000_000}
+
+            paf_h1.write_text(
+                'ctg1\t30000000\t0\t20000000\t+\tchr1\t30000000\t0\t20000000\t19980000\t20000000\t60\n'
+                'ctg1\t30000000\t20000000\t30000000\t+\tchr2\t30000000\t0\t10000000\t9980000\t10000000\t60\n'
+            )
+            paf_h2.write_text(
+                'ctg2\t30000000\t0\t20000000\t+\tchr1\t30000000\t0\t20000000\t19980000\t20000000\t60\n'
+                'ctg2\t30000000\t20000000\t30000000\t+\tchr2\t30000000\t0\t10000000\t9980000\t10000000\t60\n'
+            )
+            paf_flye.write_text(
+                'fl_1\t19900000\t0\t19900000\t+\tchr1\t30000000\t0\t19900000\t19880000\t19900000\t60\n'
+            )
+            seqs = {
+                ('DS1_hap1', 'ctg1'): _VirtualSeq(30_000_000),
+                ('DS2_hap2', 'ctg2'): _VirtualSeq(30_000_000),
+                ('DS3_flye', 'fl_1'): _VirtualSeq(19_900_000),
+            }
+            informative = {k: (Interval(0, len(v)),) for k, v in seqs.items()}
+            built = build_backbone(
+                root,
+                refs,
+                {'DS1_hap1': paf_h1, 'DS2_hap2': paf_h2, 'DS3_flye': paf_flye},
+                seqs,
+                set(seqs),
+                informative=informative,
+            )
+            alts = {
+                row['dataset']: row
+                for row in built.decisions['searches']['chr1']['selection']['alternatives']
+            }
+            self.assertEqual(alts['DS1_hap1']['penalty_bp'], 10_000_000)
+            self.assertEqual(alts['DS2_hap2']['penalty_bp'], 10_000_000)
+            self.assertEqual(alts['DS3_flye']['penalty_bp'], 0)
+            self.assertEqual(built.decisions['searches']['chr1']['dataset'], 'DS3_flye')
+
+    def test_cross_assembler_true_translocations_preserved(self):
+        # Case A (04_maize_LH244 chr6 pattern): DS1_test2 + DS2_hifiasm -> distinct methods -> exempt.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paf_a = root / 'a.paf'
+            paf_b = root / 'b.paf'
+            refs = {'chr6': 30_000_000, 'chr9': 30_000_000}
+            paf_a.write_text(
+                'ctg1\t40000000\t0\t23020000\t+\tchr6\t30000000\t0\t23020000\t23000000\t23020000\t60\n'
+                'ctg1\t40000000\t23020000\t40000000\t+\tchr9\t30000000\t0\t16980000\t16960000\t16980000\t60\n'
+            )
+            paf_b.write_text(
+                'ptg000001l\t40000000\t0\t23030000\t+\tchr6\t30000000\t0\t23030000\t23010000\t23030000\t60\n'
+                'ptg000001l\t40000000\t23030000\t40000000\t+\tchr9\t30000000\t0\t16970000\t16950000\t16970000\t60\n'
+            )
+            seqs = {
+                ('DS1_test2', 'ctg1'): _VirtualSeq(40_000_000),
+                ('DS2_hifiasm', 'ptg000001l'): _VirtualSeq(40_000_000),
+            }
+            informative = {k: (Interval(0, len(v)),) for k, v in seqs.items()}
+            built = build_backbone(
+                root,
+                refs,
+                {'DS1_test2': paf_a, 'DS2_hifiasm': paf_b},
+                seqs,
+                set(seqs),
+                informative=informative,
+            )
+            alts = {
+                row['dataset']: row
+                for row in built.decisions['searches']['chr6']['selection']['alternatives']
+            }
+            self.assertEqual(alts['DS1_test2']['penalty_bp'], 0)
+            self.assertEqual(alts['DS2_hifiasm']['penalty_bp'], 0)
+
+        # Case B (05_Dm_nT2T CM113949.1 pattern): DS6_hap1 (h1tg...) + DS8_verkko -> hifiasm vs verkko -> exempt.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paf_h = root / 'h.paf'
+            paf_v = root / 'v.paf'
+            refs = {'CM113949.1': 30_000_000, 'CM113950.1': 30_000_000}
+            paf_h.write_text(
+                'h1tg000001l\t30000000\t0\t20000000\t+\tCM113949.1\t30000000\t0\t20000000\t19980000\t20000000\t60\n'
+                'h1tg000001l\t30000000\t20000000\t30000000\t+\tCM113950.1\t30000000\t0\t10000000\t9980000\t10000000\t60\n'
+            )
+            paf_v.write_text(
+                'unassigned-0000001\t30000000\t0\t20000000\t+\tCM113949.1\t30000000\t0\t20000000\t19980000\t20000000\t60\n'
+                'unassigned-0000001\t30000000\t20000000\t30000000\t+\tCM113950.1\t30000000\t0\t10000000\t9980000\t10000000\t60\n'
+            )
+            seqs = {
+                ('DS6_hap1', 'h1tg000001l'): _VirtualSeq(30_000_000),
+                ('DS8_verkko', 'unassigned-0000001'): _VirtualSeq(30_000_000),
+            }
+            informative = {k: (Interval(0, len(v)),) for k, v in seqs.items()}
+            built = build_backbone(
+                root,
+                refs,
+                {'DS6_hap1': paf_h, 'DS8_verkko': paf_v},
+                seqs,
+                set(seqs),
+                informative=informative,
+            )
+            alts = {
+                row['dataset']: row
+                for row in built.decisions['searches']['CM113949.1']['selection']['alternatives']
+            }
+            self.assertEqual(alts['DS6_hap1']['penalty_bp'], 0)
+            self.assertEqual(alts['DS8_verkko']['penalty_bp'], 0)
+
+    def test_three_dataset_mix_two_hifiasm_plus_one_verkko_grants_exemption_to_all_three(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paf_ds2 = root / 'ds2.paf'
+            paf_ds4 = root / 'ds4.paf'
+            paf_ds3 = root / 'ds3.paf'
+            refs = {'chr1': 30_000_000, 'chr2': 30_000_000}
+            paf_ds2.write_text(
+                'h1tg000001l\t30000000\t0\t20000000\t+\tchr1\t30000000\t0\t20000000\t19980000\t20000000\t60\n'
+                'h1tg000001l\t30000000\t20000000\t30000000\t+\tchr2\t30000000\t0\t10000000\t9980000\t10000000\t60\n'
+            )
+            paf_ds4.write_text(
+                'ptg000001l\t30000000\t0\t20000000\t+\tchr1\t30000000\t0\t20000000\t19980000\t20000000\t60\n'
+                'ptg000001l\t30000000\t20000000\t30000000\t+\tchr2\t30000000\t0\t10000000\t9980000\t10000000\t60\n'
+            )
+            paf_ds3.write_text(
+                'vk_1\t30000000\t0\t20000000\t+\tchr1\t30000000\t0\t20000000\t19980000\t20000000\t60\n'
+                'vk_1\t30000000\t20000000\t30000000\t+\tchr2\t30000000\t0\t10000000\t9980000\t10000000\t60\n'
+            )
+            seqs = {
+                ('DS2_hap12', 'h1tg000001l'): _VirtualSeq(30_000_000),
+                ('DS4_output_prefix.bp.p_ctg', 'ptg000001l'): _VirtualSeq(30_000_000),
+                ('DS3_verkko', 'vk_1'): _VirtualSeq(30_000_000),
+            }
+            informative = {k: (Interval(0, len(v)),) for k, v in seqs.items()}
+            built = build_backbone(
+                root,
+                refs,
+                {
+                    'DS2_hap12': paf_ds2,
+                    'DS4_output_prefix.bp.p_ctg': paf_ds4,
+                    'DS3_verkko': paf_ds3,
+                },
+                seqs,
+                set(seqs),
+                informative=informative,
+            )
+            alts = {
+                row['dataset']: row
+                for row in built.decisions['searches']['chr1']['selection']['alternatives']
+            }
+            self.assertEqual(alts['DS2_hap12']['penalty_bp'], 0)
+            self.assertEqual(alts['DS4_output_prefix.bp.p_ctg']['penalty_bp'], 0)
+            self.assertEqual(alts['DS3_verkko']['penalty_bp'], 0)
+
+    def test_direct_apply_shared_spill_immunity_fallback_contig_name_extraction(self):
+        primary = {'chr12': 68_553_000, 'chr05': 70_000_000}
+        entry = ([(0, 68_500_000)], 68_500_000, {'chr05': [(70_234_477, 136_764_477)]}, {'chr05': 66_530_000})
+
+        # Direct call WITHOUT contig_names_by_ds: fallback extracts h1tg000009l & ptg000009l -> both hifiasm -> NO exemption!
+        p_hap12 = {
+            'chr12': PathScore('DS2_hap12', ((('h1tg000009l', 0, 136_764_477), '+'),), 68_500_000, 68_500_000, 0, 66_530_000, 66_530_000),
+            'chr05': PathScore('DS2_hap12', (), 0, 0),
+        }
+        p_pctg = {
+            'chr12': PathScore('DS4_output_prefix.bp.p_ctg', ((('ptg000009l', 0, 136_764_477), '+'),), 68_500_000, 68_500_000, 0, 66_530_000, 66_530_000),
+            'chr05': PathScore('DS4_output_prefix.bp.p_ctg', (), 0, 0),
+        }
+        spill_same = {
+            'DS2_hap12': {'chr12': [entry]},
+            'DS4_output_prefix.bp.p_ctg': {'chr12': [entry]},
+        }
+        exempt_same = _apply_shared_spill_immunity([p_hap12, p_pctg], spill_same, primary)
+        self.assertEqual(exempt_same, {'DS2_hap12': {}, 'DS4_output_prefix.bp.p_ctg': {}})
+        self.assertEqual(p_hap12['chr12'].penalty, 66_530_000)
+        self.assertEqual(p_pctg['chr12'].penalty, 66_530_000)
+
+        # Direct call WITHOUT contig_names_by_ds: DS6_hap1 (h1tg...) + DS8_verkko (vk_1) -> distinct -> exemption GRANTED!
+        p_h1 = {
+            'chr12': PathScore('DS6_hap1', ((('h1tg000001l', 0, 136_764_477), '+'),), 68_500_000, 68_500_000, 0, 66_530_000, 66_530_000),
+            'chr05': PathScore('DS6_hap1', (), 0, 0),
+        }
+        p_vk = {
+            'chr12': PathScore('DS8_verkko', ((('vk_1', 0, 136_764_477), '+'),), 68_500_000, 68_500_000, 0, 66_530_000, 66_530_000),
+            'chr05': PathScore('DS8_verkko', (), 0, 0),
+        }
+        spill_diff = {'DS6_hap1': {'chr12': [entry]}, 'DS8_verkko': {'chr12': [entry]}}
+        exempt_diff = _apply_shared_spill_immunity([p_h1, p_vk], spill_diff, primary)
+        self.assertEqual(exempt_diff['DS6_hap1'], {'chr12': {'chr05'}})
+        self.assertEqual(exempt_diff['DS8_verkko'], {'chr12': {'chr05'}})
+        self.assertEqual(p_h1['chr12'].penalty, 0)
+        self.assertEqual(p_vk['chr12'].penalty, 0)
+
+        # Explicit assembler_by_ds overrides generic names/contigs to collapse same-assembler datasets.
+        p_a = {
+            'chr12': PathScore('DS_A', ((('scf1', 0, 136_764_477), '+'),), 68_500_000, 68_500_000, 0, 66_530_000, 66_530_000),
+            'chr05': PathScore('DS_A', (), 0, 0),
+        }
+        p_b = {
+            'chr12': PathScore('DS_B', ((('scf2', 0, 136_764_477), '+'),), 68_500_000, 68_500_000, 0, 66_530_000, 66_530_000),
+            'chr05': PathScore('DS_B', (), 0, 0),
+        }
+        spill_meta = {'DS_A': {'chr12': [entry]}, 'DS_B': {'chr12': [entry]}}
+        exempt_meta = _apply_shared_spill_immunity(
+            [p_a, p_b],
+            spill_meta,
+            primary,
+            assembler_by_ds={'DS_A': 'hifiasm', 'DS_B': 'hifiasm'},
+        )
+        self.assertEqual(exempt_meta, {'DS_A': {}, 'DS_B': {}})
+        self.assertEqual(p_a['chr12'].penalty, 66_530_000)
+        self.assertEqual(p_b['chr12'].penalty, 66_530_000)
 
 
 class SecondaryRefsOrganelleAndOutlierTests(unittest.TestCase):
