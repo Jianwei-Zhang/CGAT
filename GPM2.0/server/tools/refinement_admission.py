@@ -26,6 +26,8 @@ COLLAPSE_ANCHOR_BP = 250
 MACRO_MIN_PERIOD = 13
 MACRO_MAX_PERIOD = 5000
 MACRO_MAX_DISTINCT_15MER_RATIO = 0.65
+MACRO_HOMOGENIZED_DISTINCT_15MER_RATIO = 0.22
+MACRO_EXACT_MATCH_FRACTION = 0.90
 MACRO_MIN_COPIES = 2.5
 _MAX_FULL_INSPECT_BP = 64000
 _SAMPLE_SLICE_BP = 10000
@@ -812,7 +814,11 @@ def _assess_macro_satellite(
         period_ok = False
 
     copies = n / best_p if best_p > 0 else 0.0
-    if not period_ok:
+    homogenized = (
+        distinct_15mer_ratio <= MACRO_HOMOGENIZED_DISTINCT_15MER_RATIO
+        or best_mean >= MACRO_EXACT_MATCH_FRACTION
+    )
+    if not period_ok or not homogenized:
         return {
             "triggered": False,
             "macro_period": best_p,
