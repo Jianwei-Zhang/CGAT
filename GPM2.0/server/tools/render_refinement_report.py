@@ -1247,17 +1247,26 @@ def _safe_float(value, *, lo=None, hi=None):
     return num
 
 
-def _safe_int(value, *, allow_zero=False):
+def _safe_int(value, *, allow_zero=False, hi=None):
     if type(value) is not int:
         return None
     if value < 0 or (not allow_zero and value == 0):
         return None
+    if hi is not None and value > hi:
+        return None
     return value
+
+
+def _pos_float(value, *, hi=None):
+    val = _safe_float(value, lo=0.0, hi=hi)
+    return val if (val is not None and val > 0) else None
 
 
 def _normalize_collapse_metrics(cm):
     """Defensively normalize legacy STR and macro-satellite collapse_metrics dicts."""
     if not isinstance(cm, dict):
+        return None
+    if cm.get("reject") is False or cm.get("bypass"):
         return None
     fill = cm.get("fill") if isinstance(cm.get("fill"), dict) else {}
     macro = cm.get("macro") if isinstance(cm.get("macro"), dict) else {}
@@ -1280,29 +1289,6 @@ def _normalize_collapse_metrics(cm):
     base_hom = _first(lambda v: _safe_float(v, lo=0.0, hi=1.0), (fill.get("base_homogeneity"), cm.get("base_homogeneity")))
     top10_5 = _first(lambda v: _safe_float(v, lo=0.0, hi=1.0), (fill.get("top10_5mer_fraction"), cm.get("top10_5mer_fraction")))
 
-    macro_period = _first(_safe_int, (cm.get("macro_period"), macro.get("macro_period"), macro.get("period"), fill.get("macro_period")))
-    macro_copies = _first(
-        lambda v: _safe_float(v, lo=0.0),
-        (cm.get("macro_copies"), macro.get("macro_copies"), macro.get("copies"), fill.get("macro_copies")),
-    )
-    macro_match = _first(
-        lambda v: _safe_float(v, lo=0.0, hi=1.0),
-        (
-            cm.get("macro_match_fraction"),
-            cm.get("macro_identity"),
-            macro.get("macro_match_fraction"),
-            macro.get("macro_identity"),
-            macro.get("match_fraction"),
-            macro.get("identity"),
-            fill.get("macro_match_fraction"),
-            fill.get("macro_identity"),
-        ),
-    )
-    flank_15 = _first(
-        lambda v: _safe_float(v, lo=0.0, hi=1.0),
-        (cm.get("flank_shared_15mer_fraction"), macro.get("flank_shared_15mer_fraction"), fill.get("flank_shared_15mer_fraction")),
-    )
-
     trigs = []
     if isinstance(cm.get("triggers"), (list, tuple)):
         seen = set()
@@ -1313,6 +1299,38 @@ def _normalize_collapse_metrics(cm):
                 trigs.append(t)
                 if len(trigs) >= 16:
                     break
+
+    macro_period = _first(_safe_int, (cm.get("macro_period"), macro.get("macro_period"), macro.get("period"), fill.get("macro_period")))
+    is_macro = bool(macro_period is not None and (not trigs or "macro_satellite_tandem_slippage" in trigs))
+    macro_copies = (
+        _first(
+            _pos_float,
+            (cm.get("macro_copies"), macro.get("macro_copies"), macro.get("copies"), fill.get("macro_copies")),
+        )
+        if is_macro
+        else None
+    )
+    macro_match = (
+        _first(
+            lambda v: _pos_float(v, hi=1.0),
+            (
+                cm.get("macro_match_fraction"),
+                cm.get("macro_identity"),
+                macro.get("macro_match_fraction"),
+                macro.get("macro_identity"),
+                macro.get("match_fraction"),
+                macro.get("identity"),
+                fill.get("macro_match_fraction"),
+                fill.get("macro_identity"),
+            ),
+        )
+        if is_macro
+        else None
+    )
+    flank_15 = _first(
+        lambda v: _pos_float(v, hi=1.0),
+        (cm.get("flank_shared_15mer_fraction"), macro.get("flank_shared_15mer_fraction"), fill.get("flank_shared_15mer_fraction")),
+    )
 
     flanks = {}
     flank_15_vals = []
@@ -1333,22 +1351,28 @@ def _normalize_collapse_metrics(cm):
         s15 = _safe_float(f.get("shared_15mer_fraction"), lo=0.0, hi=1.0)
         if s15 is not None:
             f_out["shared_15mer_fraction"] = s15
-            flank_15_vals.append(s15)
+            if s15 > 0:
+                flank_15_vals.append(s15)
         if f_out:
             flanks[side] = f_out
 
     if flank_15 is None and flank_15_vals:
         flank_15 = max(flank_15_vals)
 
-    rep_flanks = _safe_int(cm.get("repetitive_flanks"), allow_zero=True)
-    shared_flanks = _safe_int(cm.get("shared_motif_flanks"), allow_zero=True)
+    rep_flanks = _safe_int(cm.get("repetitive_flanks"), allow_zero=True, hi=2)
+    shared_flanks = _safe_int(cm.get("shared_motif_flanks"), allow_zero=True, hi=2)
 
-    is_macro = macro_period is not None
     eff_period = macro_period if is_macro else dom_period
-    eff_copies = macro_copies if macro_copies is not None else (
-        round(fill_len / eff_period, 1) if (fill_len is not None and eff_period) else None
+    eff_copies = (
+        macro_copies
+        if (is_macro and macro_copies is not None and macro_copies > 0)
+        else (round(fill_len / eff_period, 1) if (fill_len is not None and eff_period) else None)
     )
-    eff_ident = macro_match if macro_match is not None else period_id
+    eff_ident = (
+        macro_match
+        if (is_macro and macro_match is not None and macro_match > 0)
+        else period_id
+    )
 
     info = {
         "fill_length_bp": fill_len,
@@ -1371,7 +1395,17 @@ def _normalize_collapse_metrics(cm):
     }
     has_any = any(
         info[k] is not None
-        for k in ("fill_length_bp", "period", "identity", "distinct_15mer_ratio", "repetitive_window_fraction", "left_flank", "right_flank")
+        for k in (
+            "fill_length_bp",
+            "period",
+            "identity",
+            "distinct_15mer_ratio",
+            "repetitive_window_fraction",
+            "flank_shared_15mer_fraction",
+            "left_flank",
+            "right_flank",
+            "shared_motif_flanks",
+        )
     ) or bool(trigs)
     return info if has_any else None
 
@@ -1395,7 +1429,8 @@ def _collapse_flank_summary(info):
         return f"{lbl} 正常", f"{lbl} unique"
 
     if not lf and not rf:
-        f15 = _fmt_pct(info.get("flank_shared_15mer_fraction"))
+        f15_val = info.get("flank_shared_15mer_fraction")
+        f15 = _fmt_pct(f15_val) if (f15_val is not None and f15_val > 0) else None
         if f15:
             return f"侧翼共享 15-mer {f15}", f"Flank shared 15-mer {f15}"
         if info.get("shared_motif_flanks") is not None:
@@ -1411,7 +1446,8 @@ def _collapse_trigger_explain(code, info):
     period = info.get("period")
     copies = info.get("copies")
     ident = _fmt_pct(info.get("identity"))
-    f15 = _fmt_pct(info.get("flank_shared_15mer_fraction"))
+    f15_val = info.get("flank_shared_15mer_fraction")
+    f15 = _fmt_pct(f15_val) if (f15_val is not None and f15_val > 0) else None
     p_txt = f"{period:,} bp" if period else ""
     c_txt = f"~{copies:.1f}" if copies is not None else ""
 

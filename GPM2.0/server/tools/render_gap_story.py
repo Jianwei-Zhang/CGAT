@@ -306,6 +306,7 @@ STYLE = '''<style>
 .story-zoom-stage .gap-mark{height:18px}
 .story-zoom-stage .gap-mark.st-closed{height:22px;top:-2px;min-width:8px}
 .story-zoom-stage .gap-mark.st-retained,.story-zoom-stage .gap-mark.st-unknown{min-width:7px}
+.story-zoom-stage .gap-mark.is-gate-rejected{height:20px;top:-1px;min-width:9px}
 @media (max-width:760px){
   .gap-axis,.gap-row{grid-template-columns:108px minmax(0,1fr);gap:.45rem;padding-left:.65rem;padding-right:.65rem}
   .story-zoom-stage .gap-axis,.story-zoom-stage .gap-row{grid-template-columns:136px minmax(0,1fr);gap:0;padding:0}
@@ -336,10 +337,11 @@ function svgBiText(atts,zh,en){
 }
 function collapseEff(col){
   const fillLen=typeof col.fill_length_bp==='number'?col.fill_length_bp:null;
-  const isMacro=typeof col.macro_period==='number'&&col.macro_period>0;
+  const trigs=Array.isArray(col.triggers)?col.triggers:[];
+  const isMacro=typeof col.macro_period==='number'&&col.macro_period>0&&(!trigs.length||trigs.includes('macro_satellite_tandem_slippage'));
   const period=isMacro?col.macro_period:(typeof col.dominant_period==='number'&&col.dominant_period>0?col.dominant_period:null);
-  const copies=(typeof col.macro_copies==='number'&&col.macro_copies>0)?col.macro_copies:((fillLen&&period)?+(fillLen/period).toFixed(1):null);
-  const ident=typeof col.macro_match_fraction==='number'?col.macro_match_fraction:(typeof col.period_identity==='number'?col.period_identity:null);
+  const copies=(isMacro&&typeof col.macro_copies==='number'&&col.macro_copies>0)?col.macro_copies:((fillLen&&period)?+(fillLen/period).toFixed(1):null);
+  const ident=(isMacro&&typeof col.macro_match_fraction==='number'&&col.macro_match_fraction>0)?col.macro_match_fraction:(typeof col.period_identity==='number'?col.period_identity:null);
   return {fillLen,isMacro,period,copies,ident};
 }
 function collapseCand(att){
@@ -366,7 +368,7 @@ function flankSummaryText(col){
     return [lbl+' 正常',lbl+' unique'];
   };
   if(!lf&&!rf){
-    const f15=fmtPct(col.flank_shared_15mer_fraction);
+    const f15=(typeof col.flank_shared_15mer_fraction==='number'&&col.flank_shared_15mer_fraction>0)?fmtPct(col.flank_shared_15mer_fraction):null;
     if(f15)return [`侧翼共享 15-mer ${f15}`,`Flank shared 15-mer ${f15}`];
     if(typeof col.shared_motif_flanks==='number')return [`${col.shared_motif_flanks}/2 侧翼共享基序`,`${col.shared_motif_flanks}/2 flanks share motif`];
     return null;
@@ -379,7 +381,7 @@ function triggerExplain(code,col){
   const pTxt=period?`${fmt(period)} bp`:'';
   const cTxt=copies!=null?`~${copies.toFixed(1)}`:'';
   const iTxt=fmtPct(ident)||'';
-  const f15=fmtPct(col.flank_shared_15mer_fraction);
+  const f15=(typeof col.flank_shared_15mer_fraction==='number'&&col.flank_shared_15mer_fraction>0)?fmtPct(col.flank_shared_15mer_fraction):null;
   if(code==='macro_satellite_tandem_slippage'){
     const detZh=[cTxt?cTxt+' 拷贝':'',iTxt?'自相似 '+iTxt:''].filter(Boolean).join('，');
     const detEn=[cTxt?cTxt+' copies':'',iTxt?iTxt+' self-identity':''].filter(Boolean).join(', ');

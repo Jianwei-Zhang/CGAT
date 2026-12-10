@@ -342,9 +342,16 @@ def _first_present(getter, values):
     return None
 
 
+def _pos_float(value, digits=4, *, hi=None):
+    val = _finite_float(value, digits, lo=0.0, hi=hi)
+    return val if (val is not None and val > 0) else None
+
+
 def compact_collapse_metrics(cm):
     """Extract a bounded, JSON-safe summary from collapse_metrics (STR + macro-satellite)."""
     if not isinstance(cm, dict):
+        return None
+    if cm.get("reject") is False or cm.get("bypass"):
         return None
     fill = cm.get("fill") if isinstance(cm.get("fill"), dict) else {}
     macro = cm.get("macro") if isinstance(cm.get("macro"), dict) else {}
@@ -358,8 +365,9 @@ def compact_collapse_metrics(cm):
         out["fill_length_bp"] = fill_len
 
     raw_triggers = cm.get("triggers")
+    trigs = []
     if isinstance(raw_triggers, (list, tuple)):
-        seen, trigs = set(), []
+        seen = set()
         for item in raw_triggers:
             t = _sanitize_trigger(item)
             if t and t not in seen:
@@ -389,39 +397,39 @@ def compact_collapse_metrics(cm):
         if val is not None:
             out[key] = val
 
-    # Optional macro-satellite fields (top-level, under macro, or under fill)
+    # Optional macro-satellite fields (active only when macro_period > 0 and macro trigger active or absent)
     macro_p = _first_present(
         _int_val,
         (cm.get("macro_period"), macro.get("macro_period"), macro.get("period"), fill.get("macro_period")),
     )
-    if macro_p is not None:
+    is_macro = bool(macro_p is not None and (not trigs or "macro_satellite_tandem_slippage" in trigs))
+    if is_macro:
         out["macro_period"] = macro_p
+        macro_copies = _first_present(
+            lambda v: _pos_float(v, 2),
+            (cm.get("macro_copies"), macro.get("macro_copies"), macro.get("copies"), fill.get("macro_copies")),
+        )
+        if macro_copies is not None:
+            out["macro_copies"] = macro_copies
 
-    macro_copies = _first_present(
-        lambda v: _finite_float(v, 2, lo=0.0),
-        (cm.get("macro_copies"), macro.get("macro_copies"), macro.get("copies"), fill.get("macro_copies")),
-    )
-    if macro_copies is not None:
-        out["macro_copies"] = macro_copies
-
-    macro_match = _first_present(
-        lambda v: _finite_float(v, 4, lo=0.0, hi=1.0),
-        (
-            cm.get("macro_match_fraction"),
-            cm.get("macro_identity"),
-            macro.get("macro_match_fraction"),
-            macro.get("macro_identity"),
-            macro.get("match_fraction"),
-            macro.get("identity"),
-            fill.get("macro_match_fraction"),
-            fill.get("macro_identity"),
-        ),
-    )
-    if macro_match is not None:
-        out["macro_match_fraction"] = macro_match
+        macro_match = _first_present(
+            lambda v: _pos_float(v, 4, hi=1.0),
+            (
+                cm.get("macro_match_fraction"),
+                cm.get("macro_identity"),
+                macro.get("macro_match_fraction"),
+                macro.get("macro_identity"),
+                macro.get("match_fraction"),
+                macro.get("identity"),
+                fill.get("macro_match_fraction"),
+                fill.get("macro_identity"),
+            ),
+        )
+        if macro_match is not None:
+            out["macro_match_fraction"] = macro_match
 
     flank_15 = _first_present(
-        lambda v: _finite_float(v, 4, lo=0.0, hi=1.0),
+        lambda v: _pos_float(v, 4, hi=1.0),
         (
             cm.get("flank_shared_15mer_fraction"),
             macro.get("flank_shared_15mer_fraction"),
@@ -447,13 +455,14 @@ def compact_collapse_metrics(cm):
         s15 = _finite_float(f.get("shared_15mer_fraction"), 4, lo=0.0, hi=1.0)
         if s15 is not None:
             f_out["shared_15mer_fraction"] = s15
-            flank_15_vals.append(s15)
+            if s15 > 0:
+                flank_15_vals.append(s15)
         if f_out:
             out[side] = f_out
 
     if flank_15 is None and flank_15_vals:
         flank_15 = max(flank_15_vals)
-    if flank_15 is not None:
+    if flank_15 is not None and flank_15 > 0:
         out["flank_shared_15mer_fraction"] = flank_15
 
     for fkey in ("repetitive_flanks", "shared_motif_flanks"):

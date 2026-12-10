@@ -16,8 +16,10 @@ for p in (str(TOOLS), str(TESTS)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from render_gap_story import SCRIPT as GAP_STORY_SCRIPT, gap_card
+from render_gap_story import SCRIPT as GAP_STORY_SCRIPT, STYLE as GAP_STORY_STYLE, gap_card
 from render_refinement_report import (
+    _collapse_flank_summary,
+    _normalize_collapse_metrics,
     _summarize_reasons_html,
     render_collapse_evidence_box,
     render_tool_pages,
@@ -624,6 +626,428 @@ console.log('COLLAPSE_MODAL_DOM_OK');
         self.assertEqual(render_collapse_evidence_box({"reason": "unproven_native_overlap"}), "")
         self.assertEqual(render_collapse_evidence_box({"collapse_metrics": "bad"}), "")
         self.assertEqual(render_collapse_evidence_box({"collapse_metrics": {"fill_length_bp": True}}), "")
+
+    def test_p1_1_zero_and_untriggered_macro_metrics_do_not_corrupt_str_or_flank_slippage(self):
+        # Sub-case A: STR dict matching b6a093a8 producer shape with top-level zero macro_* fields
+        str_b6a = {
+            "reject": True,
+            "reason": "suspect_tandem_repeat_collapse",
+            "triggers": ["intrinsic_str_or_low_complexity", "intrinsic_tandem_periodicity"],
+            "fill_length_bp": 1064,
+            "fill": {
+                "length": 1064,
+                "dominant_period": 8,
+                "median_period_identity": 1.0,
+                "distinct_15mer_ratio": 0.015,
+                "repetitive_window_fraction": 1.0,
+                "base_homogeneity": 0.75,
+                "top10_5mer_fraction": 0.99,
+            },
+            "macro_period": 0,
+            "macro_copies": 0.0,
+            "macro_match_fraction": 0.0,
+            "flank_shared_15mer_fraction": 0.0,
+            "repetitive_flanks": 0,
+            "shared_motif_flanks": 0,
+        }
+        col_a = compact_collapse_metrics(str_b6a)
+        self.assertEqual(col_a["dominant_period"], 8)
+        self.assertAlmostEqual(col_a["period_identity"], 1.0)
+        self.assertNotIn("macro_period", col_a)
+        self.assertNotIn("macro_copies", col_a)
+        self.assertNotIn("macro_match_fraction", col_a)
+        self.assertNotIn("flank_shared_15mer_fraction", col_a)
+
+        norm_a = _normalize_collapse_metrics(str_b6a)
+        self.assertFalse(norm_a["is_macro"])
+        self.assertEqual(norm_a["period"], 8)
+        self.assertAlmostEqual(norm_a["copies"], 133.0)
+        self.assertAlmostEqual(norm_a["identity"], 1.0)
+        self.assertIsNone(norm_a["flank_shared_15mer_fraction"])
+
+        html_a = render_collapse_evidence_box(
+            {"reason": "suspect_tandem_repeat_collapse", "collapse_metrics": str_b6a}, uid="subcase-a"
+        )
+        self.assertIn("8 bp", html_a)
+        self.assertIn("~133.0×", html_a)
+        self.assertIn("100.0%", html_a)
+        self.assertNotRegex(html_a, r"(?<!\d)0\.0%")
+        self.assertNotIn("~0.0×", html_a)
+        self.assertNotIn("(macro)", html_a)
+
+        # Sub-case B: Flank-slippage-only rejection with non-zero untriggered diagnostic macro_* peak
+        flank_b = {
+            "reject": True,
+            "reason": "suspect_tandem_repeat_collapse",
+            "triggers": ["shared_motif_tandem_flank_slippage"],
+            "fill_length_bp": 1200,
+            "fill": {
+                "length": 1200,
+                "dominant_period": 4,
+                "median_period_identity": 0.806,
+                "distinct_15mer_ratio": 0.12,
+                "repetitive_window_fraction": 0.92,
+            },
+            "macro_period": 68,
+            "macro_copies": 47.94,
+            "macro_match_fraction": 0.6817,
+            "flank_shared_15mer_fraction": 0.0,
+            "repetitive_flanks": 2,
+            "shared_motif_flanks": 2,
+        }
+        col_b = compact_collapse_metrics(flank_b)
+        self.assertEqual(col_b["dominant_period"], 4)
+        self.assertAlmostEqual(col_b["period_identity"], 0.806)
+        self.assertNotIn("macro_period", col_b)
+        self.assertNotIn("macro_copies", col_b)
+        self.assertNotIn("macro_match_fraction", col_b)
+        self.assertNotIn("flank_shared_15mer_fraction", col_b)
+
+        norm_b = _normalize_collapse_metrics(flank_b)
+        self.assertFalse(norm_b["is_macro"])
+        self.assertEqual(norm_b["period"], 4)
+        self.assertAlmostEqual(norm_b["copies"], 300.0)
+        self.assertAlmostEqual(norm_b["identity"], 0.806)
+        self.assertIsNone(norm_b["flank_shared_15mer_fraction"])
+
+        html_b = render_collapse_evidence_box(
+            {"reason": "suspect_tandem_repeat_collapse", "collapse_metrics": flank_b}, uid="subcase-b"
+        )
+        self.assertIn("4 bp", html_b)
+        self.assertIn("~300.0×", html_b)
+        self.assertIn("80.6%", html_b)
+        self.assertIn("2/2 flanks share motif", html_b)
+        self.assertNotIn("68 bp", html_b)
+        self.assertNotIn("(macro)", html_b)
+        self.assertNotIn("~47.9×", html_b)
+        self.assertNotIn("68.2%", html_b)
+        self.assertNotIn("Flank shared 15-mer 0.0%", html_b)
+
+        # Synthetic minimal macro fixture WITHOUT triggers still activates macro mode
+        synth_macro = {
+            "fill_length_bp": 3540,
+            "macro_period": 177,
+            "macro_copies": 20.0,
+            "macro_match_fraction": 0.95,
+        }
+        col_m = compact_collapse_metrics(synth_macro)
+        self.assertEqual(col_m["macro_period"], 177)
+        self.assertAlmostEqual(col_m["macro_copies"], 20.0)
+        self.assertAlmostEqual(col_m["macro_match_fraction"], 0.95)
+        norm_m = _normalize_collapse_metrics(synth_macro)
+        self.assertTrue(norm_m["is_macro"])
+        self.assertEqual(norm_m["period"], 177)
+        self.assertAlmostEqual(norm_m["copies"], 20.0)
+        self.assertAlmostEqual(norm_m["identity"], 0.95)
+
+    @unittest.skipUnless(shutil.which("node"), "node required for JS DOM defense-in-depth verification")
+    def test_p1_1_and_p2_2_frontend_js_collapse_eff_and_flank_fallback(self):
+        # Pass raw/uncompacted collapse dicts directly into the JS frontend to verify defense-in-depth in collapseEff & flankSummaryText
+        raw_str_col = {
+            "fill_length_bp": 1064,
+            "triggers": ["intrinsic_str_or_low_complexity", "intrinsic_tandem_periodicity"],
+            "dominant_period": 8,
+            "period_identity": 1.0,
+            "macro_period": 0,
+            "macro_copies": 0.0,
+            "macro_match_fraction": 0.0,
+            "flank_shared_15mer_fraction": 0.0,
+            "shared_motif_flanks": 0,
+        }
+        raw_flank_col = {
+            "fill_length_bp": 1200,
+            "triggers": ["shared_motif_tandem_flank_slippage"],
+            "dominant_period": 4,
+            "period_identity": 0.806,
+            "macro_period": 68,
+            "macro_copies": 47.94,
+            "macro_match_fraction": 0.6817,
+            "flank_shared_15mer_fraction": 0.0,
+            "shared_motif_flanks": 2,
+        }
+        vm = {
+            "lgz_summary": {
+                "chromosomes": [{"chromosome": "chr1", "length_bp": 50000}],
+                "inputs": {"assemblies": [{"name": "hifiasm"}]},
+            },
+            "refinement_summary": {
+                "gap_matrix": {"total_gap_count": 2},
+                "original_loci": [
+                    {"gap_id": "g-sub-a", "chromosome": "chr1", "start": 5000, "end": 5200},
+                    {"gap_id": "g-sub-b", "chromosome": "chr1", "start": 15000, "end": 15200},
+                ],
+                "tools": [
+                    {
+                        "tool": "tgsgapcloser",
+                        "status": "published",
+                        "publication_verified": True,
+                        "gap_decisions": {
+                            "g-sub-a": {
+                                "state": "retained",
+                                "edits": [],
+                                "candidates": [
+                                    {
+                                        "before": [5000, 5200],
+                                        "source": None,
+                                        "reason": "suspect_tandem_repeat_collapse",
+                                        "gap_ids": ["g-sub-a"],
+                                        "collapse": raw_str_col,
+                                    }
+                                ],
+                                "incomplete": False,
+                                "residual_n_bp": None,
+                            },
+                            "g-sub-b": {
+                                "state": "retained",
+                                "edits": [],
+                                "candidates": [
+                                    {
+                                        "before": [15000, 15200],
+                                        "source": None,
+                                        "reason": "suspect_tandem_repeat_collapse",
+                                        "gap_ids": ["g-sub-b"],
+                                        "collapse": raw_flank_col,
+                                    }
+                                ],
+                                "incomplete": False,
+                                "residual_n_bp": None,
+                            },
+                        },
+                    }
+                ],
+            },
+        }
+        html = gap_card(vm)
+        gap_data = re.search(r'<script type="application/json" id="auto-gap-data">(.*?)</script>', html).group(1)
+        gap_script = re.search(r'<script data-cgat-ui="1" data-gap-story-ui="1">(.*?)</script>', html, re.S).group(1)
+
+        harness = r"""
+const payload = JSON.parse(process.argv[1]);
+function makeEl(tag, ns=null) {
+  const el = {
+    tagName: tag.toUpperCase(),
+    namespaceURI: ns || 'http://www.w3.org/1999/xhtml',
+    attributes: {}, style: {}, dataset: {}, children: [], listeners: {},
+    _className: '', _text: '', hidden: false, type: '', href: '', target: '', rel: '', title: '',
+    get className() { return this._className; },
+    set className(v) { this._className = String(v || ''); },
+    classList: {
+      add(...cs) { const s = new Set(el._className.split(/\s+/).filter(Boolean)); cs.forEach(c => s.add(c)); el._className = [...s].join(' '); },
+      remove(...cs) { const s = new Set(el._className.split(/\s+/).filter(Boolean)); cs.forEach(c => s.delete(c)); el._className = [...s].join(' '); },
+    },
+    get textContent() {
+      if (this.children.length === 0) return this._text;
+      return this._text + this.children.map(c => c.textContent).join('');
+    },
+    set textContent(v) { this.children = []; this._text = String(v ?? ''); },
+    get childElementCount() { return this.children.filter(c => c.tagName !== '#TEXT').length; },
+    append(...nodes) {
+      for (const n of nodes) {
+        if (typeof n === 'string') this.children.push({ tagName: '#TEXT', textContent: n, children: [] });
+        else if (n) this.children.push(n);
+      }
+    },
+    replaceChildren(...nodes) { this.children = []; this._text = ''; this.append(...nodes); },
+    setAttribute(k, v) {
+      const sv = String(v);
+      this.attributes[k] = sv;
+      if (k === 'class') this._className = sv;
+      if (k === 'id') this.id = sv;
+      if (k.startsWith('data-')) {
+        const camel = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+        this.dataset[camel] = sv;
+      }
+    },
+    getAttribute(k) { return this.attributes[k]; },
+    hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k); },
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+    click() { (this.listeners['click'] || []).forEach(fn => fn({ target: this })); },
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+    querySelectorAll(sel) {
+      const out = [];
+      const match = (n) => {
+        if (!n || n.tagName === '#TEXT') return false;
+        if (sel.startsWith('#')) return n.id === sel.slice(1);
+        if (sel.startsWith('.')) return (n._className || '').split(/\s+/).includes(sel.slice(1));
+        const m = sel.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/);
+        if (m) {
+          const [, attr, val] = m;
+          const camel = attr.startsWith('data-') ? attr.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase()) : null;
+          const actual = attr in n.attributes ? n.attributes[attr] : (camel && camel in n.dataset ? String(n.dataset[camel]) : undefined);
+          return val === undefined ? actual !== undefined : actual === val;
+        }
+        return n.tagName.toLowerCase() === sel.toLowerCase();
+      };
+      const walk = (n) => { for (const c of n.children || []) { if (match(c)) out.push(c); walk(c); } };
+      walk(this);
+      return out;
+    },
+  };
+  return el;
+}
+const byId = {}, docListeners = {};
+global.document = {
+  documentElement: { dataset: { lang: 'en' } },
+  createElement: (t) => makeEl(t),
+  createElementNS: (ns, t) => makeEl(t, ns),
+  createTextNode: (txt) => ({ tagName: '#TEXT', textContent: String(txt), children: [] }),
+  getElementById: (id) => byId[id] || null,
+  addEventListener: (t, fn) => { (docListeners[t] ||= []).push(fn); },
+};
+const gapStory = makeEl('div'); gapStory.id = 'auto-gap-story';
+const gTabs = makeEl('div'); gTabs.setAttribute('data-gap-tool-tabs', '');
+const gRows = makeEl('div'); gRows.setAttribute('data-gap-rows', '');
+const gTrk = makeEl('div'); gTrk.setAttribute('data-gap-panel', 'track'); gTrk.append(gRows);
+const gMat = makeEl('div'); gMat.setAttribute('data-gap-panel', 'matrix'); gMat.hidden = true;
+const viewMatBtn = makeEl('button'); viewMatBtn.setAttribute('data-gap-view', 'matrix');
+gapStory.append(gTabs, gTrk, gMat, viewMatBtn);
+byId['auto-gap-story'] = gapStory;
+const gapDataEl = makeEl('script'); gapDataEl.textContent = payload.gapData; byId['auto-gap-data'] = gapDataEl;
+const gapSeed = makeEl('template'); gapSeed.content = { firstElementChild: makeEl('svg', 'svg-ns') }; byId['gap-svg-seed'] = gapSeed;
+
+new Function(payload.gapScript)();
+
+const panel = makeEl('dialog');
+const titleEl = makeEl('b'); titleEl.id = 'path-event-title';
+const insp = makeEl('div'); insp.setAttribute('data-gap-inspector', '');
+panel.append(titleEl, insp);
+
+function openGap(gi) {
+  const btn = makeEl('button');
+  btn.dataset.storyOpen = 'auto-gap-inspector';
+  btn.dataset.gapChr = '0';
+  btn.dataset.gapIndex = String(gi);
+  btn.dataset.toolIndex = '0';
+  btn.attributes['data-tool-index'] = '0';
+  (docListeners['cgat-story-open'] || []).forEach(fn => fn({ target: panel, detail: { button: btn } }));
+  return insp.textContent;
+}
+
+// Sub-case A: STR with raw 0.0 macro_* fields -> 8 bp, ~133.0×, 100.0%, never 0.0% / ~0.0×
+const txtA = openGap(0);
+if (!txtA.includes('8 bp')) throw new Error('Sub-case A missing 8 bp: ' + txtA);
+if (!txtA.includes('~133.0×')) throw new Error('Sub-case A missing ~133.0x: ' + txtA);
+if (!txtA.includes('100.0%')) throw new Error('Sub-case A missing 100.0%: ' + txtA);
+if (/(?<!\d)0\.0%/.test(txtA) || txtA.includes('~0.0×') || txtA.includes('(macro)')) {
+  throw new Error('Sub-case A corrupted by 0.0 macro_* fields: ' + txtA);
+}
+
+// Sub-case B: flank-slippage with untriggered macro_period=68 & flank_shared_15mer_fraction=0.0 -> 4 bp, 80.6%, 2/2 flanks share motif
+const txtB = openGap(1);
+if (!txtB.includes('4 bp')) throw new Error('Sub-case B missing 4 bp: ' + txtB);
+if (!txtB.includes('80.6%')) throw new Error('Sub-case B missing 80.6%: ' + txtB);
+if (!txtB.includes('~300.0×')) throw new Error('Sub-case B missing ~300.0x: ' + txtB);
+if (!txtB.includes('2/2 flanks share motif')) throw new Error('Sub-case B missing shared_motif_flanks fallback: ' + txtB);
+if (txtB.includes('68 bp') || txtB.includes('(macro)') || txtB.includes('68.2%') || txtB.includes('~47.9×')) {
+  throw new Error('Sub-case B misclassified as macro-satellite: ' + txtB);
+}
+if (txtB.includes('Flank shared 15-mer 0.0%')) {
+  throw new Error('Sub-case B 0.0% flank_shared_15mer_fraction shadowed shared_motif_flanks: ' + txtB);
+}
+
+console.log('FRONTEND_P1_P2_DOM_OK');
+"""
+        proc = subprocess.run(
+            ["node", "-e", harness, json.dumps({"gapData": gap_data, "gapScript": gap_script})],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"node harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        self.assertIn("FRONTEND_P1_P2_DOM_OK", proc.stdout)
+
+    def test_p2_1_ignores_non_rejected_or_bypassed_diagnostic_collapse_metrics(self):
+        diag_false = {
+            "reject": False,
+            "reason": None,
+            "fill_length_bp": 480,
+            "fill": {"length": 480, "dominant_period": 6, "median_period_identity": 0.9},
+        }
+        diag_bypass = {
+            "bypass": "anchored_unique_ends",
+            "fill_length_bp": 640,
+            "fill": {"length": 640, "dominant_period": 8, "median_period_identity": 0.95},
+        }
+        self.assertIsNone(compact_collapse_metrics(diag_false))
+        self.assertIsNone(compact_collapse_metrics(diag_bypass))
+        self.assertIsNone(_normalize_collapse_metrics(diag_false))
+        self.assertIsNone(_normalize_collapse_metrics(diag_bypass))
+        self.assertEqual(
+            render_collapse_evidence_box({"reason": "unproven_native_overlap", "collapse_metrics": diag_false}),
+            "",
+        )
+        self.assertEqual(
+            render_collapse_evidence_box({"reason": "unproven_native_overlap", "collapse_metrics": diag_bypass}),
+            "",
+        )
+
+        # Ensure gap_evidence does NOT attach `collapse` for a non-collapse rejection carrying reject=False diagnostics
+        rows = [{"chromosome": "chr1", "gap_id": "g-diag", "start": 1000, "end": 1100, "tools": {"degap": "rejected"}}]
+        final = {"original_gaps": rows, "edits": []}
+        prov = {
+            "gap_outcomes": [{**rows[0], "status": "rejected", "edit_ids": []}],
+            "rejected_candidates": [
+                {
+                    "gap_ids": ["g-diag"],
+                    "baseline_interval": [1000, 1100],
+                    "reason": "unproven_native_overlap",
+                    "collapse_metrics": diag_false,
+                }
+            ],
+        }
+        ev = gap_evidence(rows, "degap", prov, final)
+        cand = ev["g-diag"]["candidates"][0]
+        self.assertEqual(cand["reason"], "unproven_native_overlap")
+        self.assertNotIn("collapse", cand)
+
+    def test_p2_2_flank_bounds_zero_fallback_and_zoom_css_specificity(self):
+        # 1. repetitive_flanks=99 & shared_motif_flanks=99 rejected via hi=2 in both report & refinement normalizers
+        bad_flanks = {
+            "reject": True,
+            "fill_length_bp": 500,
+            "repetitive_flanks": 99,
+            "shared_motif_flanks": 99,
+            "flank_shared_15mer_fraction": 0.0,
+        }
+        col_bad = compact_collapse_metrics(bad_flanks)
+        self.assertNotIn("repetitive_flanks", col_bad)
+        self.assertNotIn("shared_motif_flanks", col_bad)
+        self.assertNotIn("flank_shared_15mer_fraction", col_bad)
+
+        norm_bad = _normalize_collapse_metrics(bad_flanks)
+        self.assertIsNone(norm_bad["repetitive_flanks"])
+        self.assertIsNone(norm_bad["shared_motif_flanks"])
+        self.assertIsNone(norm_bad["flank_shared_15mer_fraction"])
+        html_bad = render_collapse_evidence_box(
+            {"reason": "suspect_tandem_repeat_collapse", "collapse_metrics": bad_flanks}, uid="bad-flanks"
+        )
+        self.assertNotIn("99/2", html_bad)
+
+        # 2. flank_shared_15mer_fraction=0.0 does not shadow valid shared_motif_flanks=1 fallback
+        fallback_cm = {
+            "reject": True,
+            "fill_length_bp": 500,
+            "flank_shared_15mer_fraction": 0.0,
+            "shared_motif_flanks": 1,
+        }
+        norm_fb = _normalize_collapse_metrics(fallback_cm)
+        self.assertIsNone(norm_fb["flank_shared_15mer_fraction"])
+        self.assertEqual(norm_fb["shared_motif_flanks"], 1)
+        self.assertEqual(
+            _collapse_flank_summary({"flank_shared_15mer_fraction": 0.0, "shared_motif_flanks": 1}),
+            ("1/2 侧翼共享基序", "1/2 flanks share motif"),
+        )
+        html_fb = render_collapse_evidence_box(
+            {"reason": "suspect_tandem_repeat_collapse", "collapse_metrics": fallback_cm}, uid="fb-flanks"
+        )
+        self.assertIn("1/2 flanks share motif", html_fb)
+        self.assertNotIn("Flank shared 15-mer 0.0%", html_fb)
+
+        # 3. Zoom-stage .gap-mark.is-gate-rejected CSS rule present and ordered after .st-retained/.st-unknown
+        zoom_rule = ".story-zoom-stage .gap-mark.is-gate-rejected{height:20px;top:-1px;min-width:9px}"
+        retained_rule = ".story-zoom-stage .gap-mark.st-retained,.story-zoom-stage .gap-mark.st-unknown{min-width:7px}"
+        self.assertIn(zoom_rule, GAP_STORY_STYLE)
+        self.assertGreater(GAP_STORY_STYLE.index(zoom_rule), GAP_STORY_STYLE.index(retained_rule))
 
 
 if __name__ == "__main__":
