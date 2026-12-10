@@ -32,7 +32,7 @@ import subprocess
 import sys
 import uuid
 from project_minimap import project_policy, mapping_flags
-from refinement_presets import effective as effective_degap, needs_degap_parts
+from refinement_presets import effective_telomere as effective_degap, needs_degap_parts
 from refinement_read_subtraction import (
     find_verified_terminal_safe_pool,
     prepare_read_subtraction_for_conversions,

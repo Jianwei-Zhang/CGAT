@@ -21,7 +21,12 @@ import sys
 if __package__:
     from . import lgz_step3 as q3
     from .project_minimap import project_policy
-    from .refinement_presets import defaults, degap_args, effective as effective_degap, needs_degap_parts
+    from .refinement_presets import (
+        defaults_telomere as defaults,
+        degap_args,
+        effective_telomere as effective_degap,
+        needs_degap_parts,
+    )
     from .refinement_read_subtraction import prepare_read_subtraction_for_conversions
     from .refinement_reads import prepare_degap_parts
     from .refinement_recipes import _conversion_flight, native_safe_path, prepare_native_reads, worker_limit
@@ -30,7 +35,12 @@ if __package__:
 else:
     import lgz_step3 as q3
     from project_minimap import project_policy
-    from refinement_presets import defaults, degap_args, effective as effective_degap, needs_degap_parts
+    from refinement_presets import (
+        defaults_telomere as defaults,
+        degap_args,
+        effective_telomere as effective_degap,
+        needs_degap_parts,
+    )
     from refinement_read_subtraction import prepare_read_subtraction_for_conversions
     from refinement_reads import prepare_degap_parts
     from refinement_recipes import _conversion_flight, native_safe_path, prepare_native_reads, worker_limit

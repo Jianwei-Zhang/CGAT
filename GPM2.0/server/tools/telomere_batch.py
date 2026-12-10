@@ -33,7 +33,11 @@ from telomere_commit import Transaction, identity, recover
 from telomere_path import Genome, write_assembly, write_assembly_and_sha256
 from telomere_recipes import execute, prewarm_alignment_cache
 from project_minimap import project_policy
-from refinement_presets import defaults as default_degap, effective as effective_degap
+from refinement_presets import (
+    defaults_telomere as default_degap,
+    effective_telomere as effective_degap,
+    sync_workspace,
+)
 from telomere_report import end_rows, table, write, overlay, extract_batch
 from telomere_tools import resolve as resolve_tool_runtime, _normalize_telomere_receipt
 from refinement_policy import canonical_utf8_json
@@ -411,6 +415,8 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
                 telemetry.end(telemetry.begin(unit, "blocked_parent", batch=batch), "skipped", "not_run")
         durable_json(progress, dict(status="blocked_parent", request_sha256=rid, error=str(e)))
         raise
+    if any(canonical_tool(t) == "degap" for t in request["selected"]):
+        sync_workspace(layout.root)
     state = current(layout) or {}
     catalog = {r[0]: r for r in catalog_rows(layout)}
     published = dict(state.get("publications", {}))
