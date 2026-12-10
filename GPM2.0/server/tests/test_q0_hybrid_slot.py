@@ -19,6 +19,8 @@ from server.tools import report_q0_tracks, server_report_q0
 from server.tools.lgz_core import q0_chimera_assay
 from server.tools.lgz_core.common import Q_GAP_LENGTH, read_fasta, reverse_complement, sha256_file, write_fasta
 from server.tools.lgz_core.q0_backbone_prepare import (
+    HYBRID_SLOT_GAP_PENALTY_PCT,
+    HYBRID_SLOT_MAX_GAP_PENALTY_PCT,
     HYBRID_SLOT_MIN_GAIN_BP,
     HYBRID_SLOT_MIN_REF_BP,
     build_backbone,
@@ -1345,6 +1347,213 @@ class CentromericCollapseAndAllelicHiFiGateTests(unittest.TestCase):
             self.assertGreaterEqual(cert_h["junctions"][0]["assay"]["credible_spans"], 2)
             self.assertEqual(report_h["admitted_contigs"], {})
             self.assertEqual(report_h["review_diagnostics"][0]["status"], "protected")
+
+
+class HybridSlotContinuityRankingTests(unittest.TestCase):
+    """Tests for capped continuity penalty in hybrid_slot_backfill() donor ranking."""
+
+    REF_LEN = 50_000_000
+    SLOT_START = 16_000_000
+    SLOT_END = 33_870_000
+    SLOT_WIDTH = SLOT_END - SLOT_START  # 17_870_000 bp (17.87 Mb)
+
+    def _run_slot_competition(
+        self,
+        donors: list[tuple[str, list[tuple[str, int, int, int]]]],
+        *,
+        extra_informative: dict[tuple[str, str], tuple[Interval, ...]] | None = None,
+    ) -> dict:
+        """Build a 50 Mb chr1 where DS_MAIN leaves a 17.87 Mb interior slot [16.00M, 33.87M).
+
+        ``donors`` is a list of ``(dataset_name, [(contig_name, ref_start, ref_end, contig_len), ...])``.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            refs = {"chr1": self.REF_LEN}
+            paf_main = root / "ds_main.paf"
+            left_len = self.SLOT_START
+            right_len = self.REF_LEN - self.SLOT_END
+            paf_main.write_text(
+                f"m_left\t{left_len}\t0\t{left_len}\t+\tchr1\t{self.REF_LEN}\t0\t{self.SLOT_START}\t{left_len - 1000}\t{left_len}\t60\tcg:Z:{left_len}=\n"
+                f"m_right\t{right_len}\t0\t{right_len}\t+\tchr1\t{self.REF_LEN}\t{self.SLOT_END}\t{self.REF_LEN}\t{right_len - 1000}\t{right_len}\t60\tcg:Z:{right_len}=\n",
+                encoding="utf-8",
+            )
+            pafs: dict[str, Path] = {"DS_MAIN": paf_main}
+            seqs: dict[tuple[str, str], _VirtualSeq] = {
+                ("DS_MAIN", "m_left"): _VirtualSeq(left_len, "A"),
+                ("DS_MAIN", "m_right"): _VirtualSeq(right_len, "A"),
+            }
+            for ds_idx, (ds_name, items) in enumerate(donors):
+                base = ("C", "G", "T")[ds_idx % 3]
+                rows: list[str] = []
+                for ctg_name, rs, re_, ctg_len in items:
+                    span = re_ - rs
+                    seqs[(ds_name, ctg_name)] = _VirtualSeq(ctg_len, base)
+                    rows.append(
+                        f"{ctg_name}\t{ctg_len}\t0\t{span}\t+\tchr1\t{self.REF_LEN}\t{rs}\t{re_}\t{span - 1000}\t{span}\t60\tcg:Z:{span}="
+                    )
+                paf_path = root / f"{ds_name}.paf"
+                paf_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+                pafs[ds_name] = paf_path
+
+            informative: dict[tuple[str, str], tuple[Interval, ...]] = {
+                k: (Interval(0, len(v)),) for k, v in seqs.items()
+            }
+            if extra_informative:
+                informative.update(extra_informative)
+
+            built = build_backbone(root, refs, pafs, seqs, set(seqs), informative=informative)
+            return built.decisions["searches"]["chr1"]
+
+    def test_constants_and_single_intact_79pct_beats_13_fragment_95pct_donor(self):
+        self.assertEqual(HYBRID_SLOT_GAP_PENALTY_PCT, 2)
+        self.assertEqual(HYBRID_SLOT_MAX_GAP_PENALTY_PCT, 20)
+
+        # Single intact contig: 14.16 Mb / 17.87 Mb = 79.24%, 1 gap -> penalty 0, effective 14_160_000
+        intact = ("DS_INTACT", [("intact_0", self.SLOT_START, self.SLOT_START + 14_160_000, 14_160_000)])
+        # 13-fragment donor: 13 * 1.30 Mb = 16.90 Mb / 17.87 Mb = 94.57%, 13 gaps ->
+        # extra_gaps = 12, capped at 20% = 3_574_000 bp penalty, effective = 13_326_000 < 14_160_000
+        frag13_items = []
+        for i in range(13):
+            rs = self.SLOT_START + i * 1_375_000
+            re_ = rs + 1_300_000
+            frag13_items.append((f"f13_{i:02d}", rs, re_, 1_300_000))
+        frag13 = ("DS_FRAG13", frag13_items)
+
+        for order in ([frag13, intact], [intact, frag13]):
+            search = self._run_slot_competition(order)
+            self.assertEqual(search["dataset"], "DS_MAIN")
+            self.assertEqual(len(search["hybrid_slots"]), 1)
+            slot0 = search["hybrid_slots"][0]
+            self.assertEqual(slot0["donor_dataset"], "DS_INTACT")
+            self.assertEqual(slot0["net_ref_gain_bp"], 14_160_000)
+            self.assertEqual(slot0["gap_penalty_bp"], 0)
+            self.assertEqual(slot0["effective_slot_gain_bp"], 14_160_000)
+            self.assertEqual(slot0["added_gaps"], 1)
+
+    def test_multi_contig_95pct_still_beats_incomplete_56pct_single_contig_with_20pct_cap(self):
+        # Severely incomplete 1-contig donor: 56% of 17.87 Mb = 10_007_200 bp, 1 gap
+        incomplete_56 = (
+            "DS_INC56",
+            [("inc56_0", self.SLOT_START, self.SLOT_START + 10_007_200, 10_007_200)],
+        )
+        # 5-contig high-coverage donor: 5 * 3_395_300 = 16_976_500 bp (95.0%), 5 gaps ->
+        # extra_gaps = 4 -> 8% penalty = 1_429_600 -> effective = 15_546_900 > 10_007_200
+        five_items = []
+        for i in range(5):
+            rs = self.SLOT_START + i * 3_570_000
+            re_ = rs + 3_395_300
+            five_items.append((f"c5_{i}", rs, re_, 3_395_300))
+        five_donor = ("DS_FIVE", five_items)
+
+        expected_five_pen = 8 * self.SLOT_WIDTH // 100
+        for order in ([incomplete_56, five_donor], [five_donor, incomplete_56]):
+            search = self._run_slot_competition(order)
+            self.assertEqual(search["dataset"], "DS_MAIN")
+            slot0 = search["hybrid_slots"][0]
+            self.assertEqual(slot0["donor_dataset"], "DS_FIVE")
+            self.assertEqual(slot0["net_ref_gain_bp"], 16_976_500)
+            self.assertEqual(slot0["gap_penalty_bp"], expected_five_pen)
+            self.assertEqual(slot0["effective_slot_gain_bp"], 16_976_500 - expected_five_pen)
+            self.assertEqual(slot0["added_gaps"], 5)
+
+        # Also directly verify the 20% cap saturation: a 15-contig 95% donor (extra_gaps=14, would be 28%
+        # uncapped) is capped at 20% (3_574_000 bp) -> effective 13_401_500 > 12_509_000 (70% single contig),
+        # whereas uncapped 28% would drop it to 11_971_900 < 12_509_000.
+        incomplete_70 = (
+            "DS_INC70",
+            [("inc70_0", self.SLOT_START, self.SLOT_START + 12_509_000, 12_509_000)],
+        )
+        fifteen_items = []
+        for i in range(15):
+            rs = self.SLOT_START + i * 1_190_000
+            re_ = rs + 1_131_700
+            fifteen_items.append((f"c15_{i:02d}", rs, re_, 1_131_700))
+        fifteen_donor = ("DS_FIFTEEN", fifteen_items)
+        expected_cap_pen = HYBRID_SLOT_MAX_GAP_PENALTY_PCT * self.SLOT_WIDTH // 100
+
+        for order in ([incomplete_70, fifteen_donor], [fifteen_donor, incomplete_70]):
+            search = self._run_slot_competition(order)
+            slot0 = search["hybrid_slots"][0]
+            self.assertEqual(slot0["donor_dataset"], "DS_FIFTEEN")
+            self.assertEqual(slot0["gap_penalty_bp"], expected_cap_pen)
+            self.assertEqual(slot0["effective_slot_gain_bp"], 16_975_500 - expected_cap_pen)
+            self.assertEqual(slot0["added_gaps"], 15)
+
+    def test_single_contig_16_85mb_beats_two_contig_16_90mb_by_continuity(self):
+        single = ("DS_SINGLE", [("s1", self.SLOT_START, self.SLOT_START + 16_850_000, 16_850_000)])
+        two = (
+            "DS_TWO",
+            [
+                ("t1", self.SLOT_START, self.SLOT_START + 8_450_000, 8_450_000),
+                ("t2", self.SLOT_START + 8_550_000, self.SLOT_START + 17_000_000, 8_450_000),
+            ],
+        )
+
+        for order in ([two, single], [single, two]):
+            search = self._run_slot_competition(order)
+            self.assertEqual(search["dataset"], "DS_MAIN")
+            slot0 = search["hybrid_slots"][0]
+            self.assertEqual(slot0["donor_dataset"], "DS_SINGLE")
+            self.assertEqual(slot0["net_ref_gain_bp"], 16_850_000)
+            self.assertEqual(slot0["gap_penalty_bp"], 0)
+            self.assertEqual(slot0["effective_slot_gain_bp"], 16_850_000)
+            self.assertEqual(slot0["added_gaps"], 1)
+
+    def test_internal_n_gaps_on_single_scaffold_penalized_identically_to_multi_contig_breaks(self):
+        # Single scaffolded contig covering 16.90 Mb with 12 internal N-gaps (13 informative segments)
+        # -> added_gaps = 1 + 12 = 13, capped 20% penalty (3_574_000 bp) -> loses to 14.16 Mb intact contig.
+        scaff12_len = 16_900_000
+        scaff12 = ("DS_SCAFF12", [("scaff12", self.SLOT_START, self.SLOT_START + scaff12_len, scaff12_len)])
+        scaff12_segments = tuple(
+            Interval(i * 1_300_000, i * 1_300_000 + 1_299_000) for i in range(13)
+        )
+        intact = ("DS_INTACT", [("intact_0", self.SLOT_START, self.SLOT_START + 14_160_000, 14_160_000)])
+
+        for order in ([scaff12, intact], [intact, scaff12]):
+            search = self._run_slot_competition(
+                order,
+                extra_informative={("DS_SCAFF12", "scaff12"): scaff12_segments},
+            )
+            slot0 = search["hybrid_slots"][0]
+            self.assertEqual(slot0["donor_dataset"], "DS_INTACT")
+            self.assertEqual(slot0["added_gaps"], 1)
+
+        # Verify exact penalty parity between a 1-contig donor with 1 internal N-gap and a 2-contig donor
+        # of identical 16.90 Mb slot gain (both must have added_gaps=2 and identical penalty/effective gain).
+        scaff1_len = 16_900_000
+        scaff1 = ("DS_SCAFF1", [("scaff1", self.SLOT_START, self.SLOT_START + scaff1_len, scaff1_len)])
+        scaff1_segments = (Interval(0, 8_449_000), Interval(8_450_000, scaff1_len))
+        two = (
+            "DS_TWO",
+            [
+                ("t1", self.SLOT_START, self.SLOT_START + 8_450_000, 8_450_000),
+                ("t2", self.SLOT_START + 8_550_000, self.SLOT_START + 17_000_000, 8_450_000),
+            ],
+        )
+
+        search_scaff1 = self._run_slot_competition(
+            [scaff1],
+            extra_informative={("DS_SCAFF1", "scaff1"): scaff1_segments},
+        )
+        search_two = self._run_slot_competition([two])
+        slot_scaff1 = search_scaff1["hybrid_slots"][0]
+        slot_two = search_two["hybrid_slots"][0]
+        expected_one_extra_pen = HYBRID_SLOT_GAP_PENALTY_PCT * self.SLOT_WIDTH // 100
+        self.assertEqual(slot_scaff1["added_gaps"], 2)
+        self.assertEqual(slot_two["added_gaps"], 2)
+        self.assertEqual(slot_scaff1["gap_penalty_bp"], expected_one_extra_pen)
+        self.assertEqual(slot_scaff1["gap_penalty_bp"], slot_two["gap_penalty_bp"])
+        self.assertEqual(slot_scaff1["effective_slot_gain_bp"], 16_900_000 - expected_one_extra_pen)
+        self.assertEqual(slot_scaff1["effective_slot_gain_bp"], slot_two["effective_slot_gain_bp"])
+
+        # And a gapless 16.85 Mb single contig beats the 1-internal-N-gap 16.90 Mb scaffold.
+        single = ("DS_SINGLE", [("s1", self.SLOT_START, self.SLOT_START + 16_850_000, 16_850_000)])
+        search_vs_single = self._run_slot_competition(
+            [scaff1, single],
+            extra_informative={("DS_SCAFF1", "scaff1"): scaff1_segments},
+        )
+        self.assertEqual(search_vs_single["hybrid_slots"][0]["donor_dataset"], "DS_SINGLE")
 
 
 if __name__ == "__main__":
