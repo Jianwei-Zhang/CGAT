@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 try:
     from project_minimap import project_policy
     from refinement_short_island import IslandContext, census, read_locators, diagnostic
-    from refinement_reads import shared_cache, prepare_degap_parts
+    from refinement_reads import shared_cache, prepare_degap_parts, prepare_degap_parts_for_subtraction
     from workspace_layout import automatic_dir, WorkspaceLayout, workspace_join
     from post_lgz_degap import IndexedFasta, check_environment, digest, stat_key, atomic_json, read_groups
     from runtime_verification import fast_digest, strict_verify
@@ -36,7 +36,7 @@ try:
 except ModuleNotFoundError:
     from .project_minimap import project_policy
     from .refinement_short_island import IslandContext, census, read_locators, diagnostic
-    from .refinement_reads import shared_cache, prepare_degap_parts
+    from .refinement_reads import shared_cache, prepare_degap_parts, prepare_degap_parts_for_subtraction
     from .workspace_layout import automatic_dir, WorkspaceLayout, workspace_join
     from .post_lgz_degap import IndexedFasta, check_environment, digest, stat_key, atomic_json, read_groups
     from .runtime_verification import fast_digest, strict_verify
@@ -322,7 +322,13 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
     if gaps and shared:
         cache_root = shared_cache(layout)
         for kind, conversion in shared.items():
-            if kind in read_subtraction and read_subtraction[kind].get("mode") == "auto":
+            sub = read_subtraction.get(kind)
+            if sub and sub.get("mode") == "auto":
+                sub_fasta = Path(sub["output_fasta"])
+                if needs_degap_parts(parameters, sub_fasta):
+                    parts_dir = prepare_degap_parts_for_subtraction(sub)
+                    if parts_dir is not None:
+                        sub["parts"] = str(parts_dir)
                 continue
             fasta_path = Path(conversion['fasta'])
             if needs_degap_parts(parameters, fasta_path):
@@ -354,6 +360,10 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
                     if extra_path.is_file():
                         identities[extra_path] = stat_key(extra_path)
                         dependencies[str(extra_path)] = fast_digest(extra_path)
+            if sub.get('parts'):
+                for part_path in sorted(Path(sub['parts']).iterdir()):
+                    identities[part_path] = stat_key(part_path)
+                    dependencies[str(part_path)] = fast_digest(part_path)
     recipe['shared_reads'] = {k:v for k,v in dependencies.items() if not pool or k != pool['path']}
     if read_subtraction:
         recipe['read_subtraction'] = {
@@ -373,7 +383,8 @@ def _stage_degap(root: Path, groups: dict, threads: int, *, run_id: str) -> dict
                                         runtime=runtime, lock=lock, project_root=root, jobs_dir=paths["02_jobs"],
                                         degap_parameters=parameters, shared_degap=shared, bridge_pool=pool,
                                         read_subtraction=read_subtraction or None,
-                                        read_subtraction_override=("off" if gaps and shared else None))
+                                        read_subtraction_override=("off" if gaps and shared else None),
+                                        ont_cache_root=(shared_cache(layout) if shared else None))
     # This reader validates native terminal receipts as well as downstream edits.
     # Reuse a native completion only under the same reader and lineage bindings.
     native_invocation = replace(native_invocation, recipe={**native_invocation.recipe,

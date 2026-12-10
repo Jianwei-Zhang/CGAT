@@ -39,7 +39,7 @@ from refinement_presets import (
     sync_workspace,
 )
 from telomere_report import end_rows, table, write, overlay, extract_batch
-from telomere_tools import resolve as resolve_tool_runtime, _normalize_telomere_receipt
+from telomere_tools import load_lock as load_telomere_lock, resolve as resolve_tool_runtime, _normalize_telomere_receipt
 from refinement_policy import canonical_utf8_json
 
 
@@ -211,6 +211,39 @@ def _matching_tool_runtime(tool, saved_sha):
     return isinstance(saved_sha, str) and bool(saved_sha)
 
 
+def _current_degap_engine_identity():
+    defn = load_telomere_lock()["tools"]["degap"]
+    return {
+        "revision": defn["revision"],
+        "source_sha256": defn["source"]["sha256"],
+    }
+
+
+def _degap_engine_matches(recipe):
+    """Fail closed for old/unbound DEGAP TelSeeker engine results even if user presets are unchanged."""
+    if not isinstance(recipe, dict):
+        return False
+    expected = _current_degap_engine_identity()
+    saved_engine = recipe.get("degap_engine")
+    saved_rt = recipe.get("runtime_sha256")
+    if saved_engine is not None:
+        if saved_engine != expected:
+            return False
+        if saved_rt is not None:
+            try:
+                if saved_rt != fingerprint(resolve_tool_runtime("degap")):
+                    return False
+            except Exception:
+                return False
+        return True
+    if not isinstance(saved_rt, str) or not saved_rt:
+        return False
+    try:
+        return saved_rt == fingerprint(resolve_tool_runtime("degap"))
+    except Exception:
+        return False
+
+
 def _producer_receipts_match(layout, recipe):
     return isinstance(recipe, dict)
 
@@ -368,6 +401,8 @@ def _can_reuse_published_batch(layout, request, lineage, seal, counts, state):
             ):
                 return False
             if tool == "degap":
+                if not _degap_engine_matches(recipe):
+                    return False
                 current_degap = effective_degap(layout.root)
                 saved_degap = recipe.get("degap_presets")
                 if saved_degap is not None:
@@ -600,6 +635,8 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
                 if "target_ends" in recipe and recipe.get("target_ends") != counts["targets"]:
                     return None
             if tool == "degap":
+                if not _degap_engine_matches(recipe):
+                    return None
                 if recipe.get("degap_presets") != current_degap:
                     return None
             mapping_path = job_dir / "mapping.json"
@@ -704,6 +741,8 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
                 proposal = Path(result[0])
                 if proposal != parent.path and not proposal.resolve(strict=True).is_relative_to(job):
                     raise ValueError("proposal outside native attempt")
+                if tool == "degap" and isinstance(result[3], dict):
+                    result[3].setdefault("degap_engine", _current_degap_engine_identity())
                 path = job/"native-completion.json"
                 durable_json(path, dict(schema="cgat.tel-native-completion.v1", origin=origin, tool=tool,
                                         input_sha256=input_sha, result=result))
@@ -891,6 +930,8 @@ def run(layout, lock, request, threads, *, integrated=True, max_parallel_tools=N
                                 )
                             if proposal != parent.path and not proposal.resolve(strict=True).is_relative_to(job):
                                 raise ValueError("proposal outside native attempt")
+                            if tool == "degap" and isinstance(recipe, dict):
+                                recipe.setdefault("degap_engine", _current_degap_engine_identity())
                             serialized_evidence = {
                                 k: (
                                     {**v, "extension": v["extension"].decode("ascii")}

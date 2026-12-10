@@ -7,6 +7,7 @@ ROUNDS = 'MaximumExtensionRound'
 LENGTH = 'MaximumExtensionLength'
 DEFAULT_ROUNDS = 10
 DEFAULT_LENGTH = 500_000
+DEFAULT_KMER_AUTO_MAX_GB = 4.0
 
 
 def extension_limit(value):
@@ -32,13 +33,13 @@ def add_kmer_mode(parser, switches):
     switches.add_argument('--kmer-mode', choices=('auto', 'on', 'off'), default=argparse.SUPPRESS,
                           help='auto uses direct mapping for pools up to --kmer-auto-max-gb; default: on')
     parser.add_argument('--kmer-auto-max-gb', type=nonnegative_size, default=argparse.SUPPRESS,
-                        help='per-platform direct mapping threshold in GiB (default: 40)')
+                        help='per-platform direct mapping threshold in GiB (default: 4)')
 
 
 def use_kmers(options, path):
     mode = options.get('kmer_mode')
     if mode == 'auto':
-        return Path(path).stat().st_size > options.get('kmer_auto_max_gb', 40.) * 2**30
+        return Path(path).stat().st_size > options.get('kmer_auto_max_gb', DEFAULT_KMER_AUTO_MAX_GB) * 2**30
     return mode == 'on' if mode else options.get('kmer_filter', True)
 
 

@@ -37,7 +37,7 @@ from refinement_read_subtraction import (
     find_verified_terminal_safe_pool,
     prepare_read_subtraction_for_conversions,
 )
-from refinement_reads import prepare_degap_parts, shared_cache
+from refinement_reads import prepare_degap_parts, prepare_degap_parts_for_subtraction, shared_cache
 from refinement_recipes import _conversion_flight, prepare_native_reads
 from refinement_tools import fingerprint
 from run_orchestration import sha256_file
@@ -679,7 +679,13 @@ def execute(
         if prepared.get("conversions"):
             cache_root = shared_cache(layout)
             for kind, conversion in prepared["conversions"].items():
-                if kind in read_subtraction and read_subtraction[kind].get("mode") == "auto":
+                sub = read_subtraction.get(kind)
+                if sub and sub.get("mode") == "auto":
+                    sub_fasta = Path(sub["output_fasta"])
+                    if needs_degap_parts(degap_params, sub_fasta):
+                        parts_dir = prepare_degap_parts_for_subtraction(sub)
+                        if parts_dir is not None:
+                            sub["parts"] = str(parts_dir)
                     continue
                 fasta_path = Path(conversion["fasta"])
                 if needs_degap_parts(degap_params, fasta_path):
@@ -695,6 +701,7 @@ def execute(
             threads,
             degap_parameters=degap_params,
             read_subtraction=read_subtraction,
+            cache_root=shared_cache(layout),
         )
     else:
         from telomere_teloclip import TeloclipProjection
@@ -886,6 +893,12 @@ def execute(
         recipe_meta["shared_alignment_producers"] = shared_alignment_producers
     if degap_params is not None:
         recipe_meta["degap_presets"] = degap_params
+    if tool == "degap":
+        degap_defn = lock["tools"]["degap"]
+        recipe_meta["degap_engine"] = {
+            "revision": degap_defn["revision"],
+            "source_sha256": degap_defn["source"]["sha256"],
+        }
     if read_subtraction:
         recipe_meta["read_subtraction"] = {
             kind: {

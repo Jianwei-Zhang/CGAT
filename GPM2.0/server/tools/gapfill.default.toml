@@ -19,10 +19,13 @@ max_extension_bp = 500000
 # true 开启候选 reads 的 k-mer 过滤；false 关闭。
 kmer_filter = true
 
-# K-mer filtering policy: "auto" uses direct minimap2 up to kmer_auto_max_gb GiB per library,
-# "on" forces k-mer screening (with automatic direct fallback on <3 hits), "off" disables k-mer screening.
+# K-mer filtering policy: "auto" uses direct minimap2 for pools <= kmer_auto_max_gb GiB (default 4.0 GiB)
+# and fast rg K-mer screening for larger pools (with automatic direct minimap2 fallback on <3 hits);
+# "on" forces k-mer screening, "off" disables k-mer screening.
+# K-mer 过滤策略："auto" 在单平台池 <= kmer_auto_max_gb GiB（默认 4.0 GiB）时直接 minimap2 比对，
+# 超过阈值时启用高速 rg K-mer 预筛（命中 <3 条 reads 时自动回退直接比对）；"on" 强制开启，"off" 关闭。
 kmer_mode = "auto"
-kmer_auto_max_gb = 40.0
+kmer_auto_max_gb = 4.0
 
 [degap.telomere]
 # TelSeeker-specific overrides (defaults to 1 Mb extension budget, matching DEGAP2.0 TelSeeker).

@@ -73,9 +73,9 @@ def preprocess_reads_files(hifi_reads, ont_reads, out, data_type, external=None)
         formats = set()
         for path in files:
             lower = path.lower()
-            if lower.endswith(('.fastq', '.fastq.gz', '.fq', '.fq.gz')):
+            if lower.endswith(('.fastq', '.fastq.gz', '.fastq.bgz', '.fq', '.fq.gz', '.fq.bgz')):
                 formats.add('fastq')
-            elif lower.endswith(('.fasta', '.fasta.gz', '.fa', '.fa.gz', '.fna', '.fna.gz')):
+            elif lower.endswith(('.fasta', '.fasta.gz', '.fasta.bgz', '.fa', '.fa.gz', '.fa.bgz', '.fna', '.fna.gz', '.fna.bgz')):
                 formats.add('fasta')
             else:
                 raise ValueError(f"Unsupported file format: {path}")
@@ -110,9 +110,9 @@ def preprocess_reads_files(hifi_reads, ont_reads, out, data_type, external=None)
 def convert_extension_fasta_to_fastq(extension_fasta, original_fastq, output_fastq):
     """Compatibility helper with genuine source qualities and sequence checks."""
     from pathlib import Path
-    from ONTAssemblyReads import restore_fastq, source_contract
+    from ONTAssemblyReads import resolve_quality_cache_dir, restore_fastq, source_contract
     return restore_fastq(extension_fasta, source_contract(original_fastq), output_fastq,
-                         Path(output_fastq).parent / "ont-quality-cache")
+                         resolve_quality_cache_dir(default_out=Path(output_fastq).parent))
 
 
 def usage():
@@ -144,7 +144,7 @@ def usage():
 	print ("                                 GapFiller defaults: 10 attempts and 500000 bp; other modes unchanged")
 	print ("\nK-mer Filtering Options:")
 	print ("--kmer_filter / --no-kmer-filter        On by default in all modes; use --no-kmer-filter to disable")
-	print ("--kmer-mode auto|on|off --kmer-auto-max-gb N  auto: direct mapping below or at N GiB per library (40 by default)")
+	print ("--kmer-mode auto|on|off --kmer-auto-max-gb N  auto: direct mapping below or at N GiB per library (4 by default)")
 	print ("--kmer_size | -ks num            K-mer size for filtering reads (default: 41, only used when --kmer_filter is enabled)")
 	print ("--kmer_num | -kn num             Number of k-mers to use for filtering (default: 20, only used when --kmer_filter is enabled)")
 	print ("\nMode Options:")
@@ -249,6 +249,7 @@ def getoptions():
 	parser.add_argument("--bridge-plan", help=argparse.SUPPRESS)
 	parser.add_argument("--tandem-baseline", help="Complete original assembly FASTA for locus-verified tandem diagnostics")
 	parser.add_argument("--read-bridge-plan", help=argparse.SUPPRESS)
+	parser.add_argument("--ont-quality-cache", help="Shared directory for indexed ONT quality cache (overrides DEGAP_ONT_QUALITY_CACHE)")
 	ExternalReads.add_options(parser)
 	args = parser.parse_args()
 	resolve_defaults(args, gapfill=args.mode == "gapfiller")
@@ -525,6 +526,9 @@ def getoptions():
 		sys.exit()
 
 parameter, kparameters, resume_params, external, routing = getoptions()
+if routing.get("ont_quality_cache"):
+    from ONTAssemblyReads import validate_quality_cache_path
+    os.environ["DEGAP_ONT_QUALITY_CACHE"] = str(validate_quality_cache_path(routing["ont_quality_cache"]))
 
 #parameter: mode,remove,thread,reads,out,seqleft,seqright,flag,edge,filterDepthHifi,filterDepthOnt,MaximumExtensionLength,MaximumExtensionRound,data_type,ont_reads
 
@@ -822,8 +826,14 @@ for kind in platforms:
     original_reads_info['working_'+kind] = pool
     policy[kind] = bool(Path(pool).stat().st_size) and use_kmers(routing, pool)
     idx = Path(out)/(kind+'_reads.idx')
-    if (external.get(kind, {}).get('parts') and parameter[0].startswith('telseeker') and not idx.exists()):
-        # Explicit legacy parts retain the SQLite path exposed to native callers.
+    if (
+        external.get(kind, {}).get('parts')
+        and not external.get(kind, {}).get('parent_fasta')
+        and parameter[0].startswith('telseeker')
+        and not idx.exists()
+        and Path(pool).stat().st_size <= 64 * 1024 * 1024
+    ):
+        # Explicit legacy small-fixture parts retain the SQLite path exposed to native callers.
         SeqIO.index_db(str(idx), [pool], 'fasta').close()
     handles[kind] = open_store(pool, out, kind, legacy_path=Path(out)/'reads.idx' if len(platforms)==1 else None)
     paths[kind] = str(idx if idx.exists() else Path(out)/'reads.idx' if len(platforms)==1 and (Path(out)/'reads.idx').exists() else pool)

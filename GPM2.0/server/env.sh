@@ -469,7 +469,8 @@ main() {
       case "$(sha256_file "$SCRIPT_DIR/tools/gapfill.toml")" in
         241455fb2c6300c5c95d2e63acd4e12e3a95542cc6bb53c1d0760645cbeb8bd8|\
         eeab8d1a85e215fbd027ac46a72e2410716bb00ce58259ec29d0d72437694ad3|\
-        30d9b29779828fb611dce7877760ad61834081edb9d36272a13503c87d7581b7)
+        30d9b29779828fb611dce7877760ad61834081edb9d36272a13503c87d7581b7|\
+        2db9198426360661e62e46cff04ba9b2f6b75a1e1b9e52a704be2df77014c564)
           local gapfill_tmp
           gapfill_tmp="$(mktemp "$SCRIPT_DIR/tools/.gapfill.toml.XXXXXX")" \
             || die "could not allocate temporary gapfill settings file"

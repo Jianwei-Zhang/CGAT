@@ -49,7 +49,7 @@ def prepare_context(base, overlap_contract):
     # Quality changes must invalidate assembly/checkpoint reuse even when the
     # normalized FASTA is unchanged. Build the shared quality index lazily.
     if "ont" in platforms:
-        from ONTAssemblyReads import original_ont, source_contract
+        from ONTAssemblyReads import original_ont, resolve_quality_cache_dir, source_contract
         base.ont_quality_sources = source_contract(original_ont(base))
         receipt = Path(base.out) / 'processed_reads' / 'manifest.json'
         if receipt.is_file():
@@ -58,7 +58,7 @@ def prepare_context(base, overlap_contract):
             if prefix:
                 for source in base.ont_quality_sources:
                     source['id_prefix'] = prefix
-        base.ont_quality_cache = str(Path(base.out).resolve() / "ont-quality-cache")
+        base.ont_quality_cache = str(resolve_quality_cache_dir(base))
         for source in base.ont_quality_sources:
             files[source["path"]] = source["sha256"]
     if getattr(base, "kmer_filter", False):
@@ -99,6 +99,7 @@ def prepare_context(base, overlap_contract):
         "no_kmer_fallback": os.environ.get("DEGAP_NO_KMER_FALLBACK") == "1",
         "assembly_policy": assembly_policy(), "rough_reader": SCAN_POLICY, "shard_order": shard_order,
         "driver": "family-gap-v2-tandem", "files": files, "tools": tools, "overlap": overlap_contract,
+        "ont_quality_sources": copy.deepcopy(getattr(base, "ont_quality_sources", None)) if "ont" in platforms else None,
         "code": {name: content_hash(Path(__file__).parent / name) for name in code_files},
         "parameters": {name: getattr(base, name, None) for name in
                        ("data_type", "seedLen", "hifiSeedLen", "ontSeedLen", "edge", "thread",

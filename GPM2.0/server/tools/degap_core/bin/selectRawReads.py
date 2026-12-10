@@ -179,7 +179,7 @@ class selectRawReads(object):
 				# Determine input format
 				if (("processed_reads" in self.reads) and self.reads.endswith((".fa", ".fasta"))):
 					reads_format = 'fasta'
-				elif self.reads.endswith((".fastq", ".fq", ".fastq.gz", ".fq.gz")):
+				elif self.reads.lower().endswith((".fastq", ".fq", ".fastq.gz", ".fq.gz", ".fastq.bgz", ".fq.bgz")):
 					reads_format = 'fastq'
 				else:
 					reads_format = 'fasta'
@@ -313,7 +313,7 @@ class selectRawReads(object):
 		if 'processed_reads' in self.ont_reads and self.ont_reads.endswith(('.fa', '.fasta')):
 			ont_format = 'fasta'
 			print("Using FASTA format for converted ONT reads")
-		elif self.ont_reads.endswith(('.fastq', '.fq', '.fastq.gz', '.fq.gz')):
+		elif self.ont_reads.lower().endswith(('.fastq', '.fq', '.fastq.gz', '.fq.gz', '.fastq.bgz', '.fq.bgz')):
 			ont_format = 'fastq'
 			print("Using FASTQ format for original ONT reads")
 		else:

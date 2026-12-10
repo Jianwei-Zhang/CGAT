@@ -511,6 +511,9 @@ class JobManager:
             cmd_parts.append('    --tandem-baseline ' + shlex.quote(str(self.gap_config['genome_file'])) + ' ' + chr(92))
         if getattr(self, '_has_prepared_reads', False):
             cmd_parts.append("    --read-bridge-plan " + shlex.quote(str(job_dir.resolve() / 'read-bridge-plan.json')) + " " + chr(92))
+        if self.degap_params.get('ont_quality_cache'):
+            from ONTAssemblyReads import validate_quality_cache_path
+            cmd_parts.append("    --ont-quality-cache " + shlex.quote(str(validate_quality_cache_path(self.degap_params['ont_quality_cache']))) + " " + chr(92))
         for option in format_options(self.degap_params):
             cmd_parts.append("    " + shlex.join(option) + " \\")
 
@@ -1090,6 +1093,16 @@ class JobExecutor:
                 env['DEGAP_SCAN_RUNTIME'] = self.runtime_dir
             if self.total_cpu:
                 env['DEGAP_GAP_BUDGET'] = str(Path(self.runtime_dir) / 'budget')
+        cache_dir = (getattr(self, 'job_config', None) or {}).get('degap_params', {}).get('ont_quality_cache')
+        if cache_dir:
+            from ONTAssemblyReads import validate_quality_cache_path
+            env['DEGAP_ONT_QUALITY_CACHE'] = str(validate_quality_cache_path(cache_dir))
+        elif (env.get('DEGAP_ONT_QUALITY_CACHE') or '').strip():
+            from ONTAssemblyReads import validate_quality_cache_path
+            env['DEGAP_ONT_QUALITY_CACHE'] = str(validate_quality_cache_path(env['DEGAP_ONT_QUALITY_CACHE'].strip()))
+        else:
+            raw_default = os.path.join(str(self.main_output_dir), 'ont-quality-cache')
+            env['DEGAP_ONT_QUALITY_CACHE'] = raw_default if os.path.isabs(raw_default) else os.path.join(os.getcwd(), raw_default)
         return env
 
     def _publish_remaining(self, remaining):
@@ -1632,6 +1645,7 @@ Note: This script requires preprocessing and gap detection to be completed first
     add_options(parser, parser, gapfill=True)
     parser.add_argument('--kmer_size', '-ks', type=int, help='K-mer size for filtering (default: 41)')
     parser.add_argument('--kmer_num', '-kn', type=int, help='Number of k-mers for filtering (default: 20)')
+    parser.add_argument('--ont-quality-cache', help='Shared directory for indexed ONT quality cache')
 
     args = parser.parse_args()
     cli_threads(args.thread)
@@ -1657,7 +1671,8 @@ Note: This script requires preprocessing and gap detection to be completed first
             'MaximumExtensionRound': args.MaximumExtensionRound,
             'kmer_filter': args.kmer_filter,
             'kmer_size': args.kmer_size,
-            'kmer_num': args.kmer_num
+            'kmer_num': args.kmer_num,
+            **({'ont_quality_cache': str(__import__('ONTAssemblyReads').validate_quality_cache_path(args.ont_quality_cache))} if args.ont_quality_cache else {}),
             # Note: -j parameter removed, parallel control unified under -t parameter
         }
 

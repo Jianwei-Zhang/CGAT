@@ -1552,6 +1552,13 @@ def prepare_base_object(chr_end: str, work_path: Path, out_dir: Path,
     base.MaximumExtensionLength = max_extension_length
     base.original_hifi_reads = original_hifi
     base.original_ont_reads = original_ont
+    env_ont_cache = (os.environ.get('DEGAP_ONT_QUALITY_CACHE') or '').strip()
+    if env_ont_cache:
+        from ONTAssemblyReads import validate_quality_cache_path
+        base.ont_quality_cache = str(validate_quality_cache_path(env_ont_cache))
+    else:
+        raw_default = os.path.join(str(out_dir), 'ont-quality-cache')
+        base.ont_quality_cache = raw_default if os.path.isabs(raw_default) else os.path.join(os.getcwd(), raw_default)
     
     # Set file paths
     base.out = str(work_path / 'extension')

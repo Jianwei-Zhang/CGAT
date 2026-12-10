@@ -30,12 +30,12 @@ class RefinementPresetTests(unittest.TestCase):
                 'max_extension_bp': 500000,
                 'kmer_filter': True,
                 'kmer_mode': 'auto',
-                'kmer_auto_max_gb': 40.0,
+                'kmer_auto_max_gb': 4.0,
                 'read_subtraction': 'auto',
             },
         )
         self.assertEqual(degap.command[degap.command.index('--kmer-mode') + 1], 'auto')
-        self.assertEqual(degap.command[degap.command.index('--kmer-auto-max-gb') + 1], '40.0')
+        self.assertEqual(degap.command[degap.command.index('--kmer-auto-max-gb') + 1], '4.0')
         self.assertNotIn('--kmer_filter', degap.command)
         for option, expected in (('--MaximumExtensionRound', '10'), ('--MaximumExtensionLength', '500000')):
             self.assertEqual(degap.command[degap.command.index(option) + 1], expected)
@@ -64,7 +64,7 @@ class RefinementPresetTests(unittest.TestCase):
                 'max_extension_bp': 500000,
                 'kmer_filter': False,
                 'kmer_mode': 'off',
-                'kmer_auto_max_gb': 40.0,
+                'kmer_auto_max_gb': 4.0,
                 'read_subtraction': 'auto',
             }
             self.assertEqual(presets.sync_workspace(root), expected)
@@ -110,7 +110,7 @@ class RefinementPresetTests(unittest.TestCase):
         self.assertEqual(tel_defaults['max_extension_rounds'], 10)
         self.assertEqual(tel_defaults['kmer_mode'], 'auto')
         self.assertTrue(tel_defaults['kmer_filter'])
-        self.assertEqual(tel_defaults['kmer_auto_max_gb'], 40.0)
+        self.assertEqual(tel_defaults['kmer_auto_max_gb'], 4.0)
         self.assertEqual(tel_defaults['read_subtraction'], 'auto')
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -246,6 +246,40 @@ class RefinementPresetTests(unittest.TestCase):
             'kmer_mode = "auto"\n'
             'kmer_auto_max_gb = 40.0\n'
         )
+        legacy_2c32af65 = (
+            '# CGAT Server: edit the local tools/gapfill.toml, not this packaged template.\n'
+            '# If tools/gapfill.toml does not exist, create it by copying this file.\n'
+            '# You can edit [degap] (gap filling) and/or [degap.telomere] (telomere extension) independently.\n'
+            '# The next DEGAP run snapshots the installed file into the prepared workspace.\n'
+            '# 不加命令行参数。请复制本模板为安装目录中的 tools/gapfill.toml 后编辑，不改此模板。\n'
+            '# 可分别调整 [degap]（补洞）与 [degap.telomere]（端粒延伸）参数；未在 [degap.telomere] 单独指定的项继承 [degap]。\n'
+            '# 工作区副本在开始 DEGAP（含端粒延伸）时自动对齐；安装目录不可用时，沿用最后保存的副本。\n'
+            '\n'
+            '[degap]\n'
+            '# Per gap, left and right share this many attempts, including unsuccessful attempts.\n'
+            '# 每处缺口左右合计；正常失败也计数。使用正整数，或 "unlimited" 取消此限制。\n'
+            'max_extension_rounds = 10\n'
+            '\n'
+            '# A cumulative budget in bp, not a gap-size filter. The last complete attempt may cross it.\n'
+            '# 使用正整数（bp），或 "unlimited"。仅在一次尝试完成后检查预算，最后一轮可能越过它。\n'
+            'max_extension_bp = 500000\n'
+            '\n'
+            '# true enables candidate-read k-mer filtering before alignment; false disables it.\n'
+            '# true 开启候选 reads 的 k-mer 过滤；false 关闭。\n'
+            'kmer_filter = true\n'
+            '\n'
+            '# K-mer filtering policy: "auto" uses direct minimap2 up to kmer_auto_max_gb GiB per library,\n'
+            '# "on" forces k-mer screening (with automatic direct fallback on <3 hits), "off" disables k-mer screening.\n'
+            'kmer_mode = "auto"\n'
+            'kmer_auto_max_gb = 40.0\n'
+            '\n'
+            '[degap.telomere]\n'
+            '# TelSeeker-specific overrides (defaults to 1 Mb extension budget, matching DEGAP2.0 TelSeeker).\n'
+            '# Settings omitted here inherit from [degap].\n'
+            '# TelSeeker 端粒延伸专用覆盖项（默认单端最大累计延伸 1 Mb，与 DEGAP2.0 TelSeeker 保持一致）；未列出的项继承 [degap]。\n'
+            'max_extension_rounds = 10\n'
+            'max_extension_bp = 1000000\n'
+        )
         legacy_blobs = {
             '241455fb2c6300c5c95d2e63acd4e12e3a95542cc6bb53c1d0760645cbeb8bd8': legacy_header.encode('utf-8'),
             'eeab8d1a85e215fbd027ac46a72e2410716bb00ce58259ec29d0d72437694ad3': (
@@ -257,6 +291,7 @@ class RefinementPresetTests(unittest.TestCase):
             '30d9b29779828fb611dce7877760ad61834081edb9d36272a13503c87d7581b7': (
                 legacy_header + legacy_kmer_auto
             ).encode('utf-8'),
+            '2db9198426360661e62e46cff04ba9b2f6b75a1e1b9e52a704be2df77014c564': legacy_2c32af65.encode('utf-8'),
         }
         self.assertEqual(set(legacy_blobs), set(presets._LEGACY_DEFAULT_TEMPLATE_SHAS))
         for expected_sha, blob in legacy_blobs.items():
@@ -269,10 +304,12 @@ class RefinementPresetTests(unittest.TestCase):
                 copy = presets.workspace_file(layout)
                 copy.parent.mkdir(parents=True, exist_ok=True)
 
-                # 1. Standalone/offline workspace holding an unedited legacy snapshot still gets 1 Mb for TelSeeker
+                # 1. Standalone/offline workspace holding an unedited legacy snapshot still gets 1 Mb for TelSeeker and 4.0 GiB kmer_auto_max_gb
                 copy.write_bytes(blob)
                 self.assertEqual(presets.effective(root)['max_extension_bp'], 500000)
+                self.assertEqual(presets.effective(root)['kmer_auto_max_gb'], 4.0)
                 self.assertEqual(presets.effective_telomere(root)['max_extension_bp'], 1000000)
+                self.assertEqual(presets.effective_telomere(root)['kmer_auto_max_gb'], 4.0)
 
                 # 2. sync_workspace() upgrades an unedited legacy installed/tools/gapfill.toml to current TEMPLATE
                 binding = layout.path('.prepare_lib/server-tools.path')
@@ -282,18 +319,23 @@ class RefinementPresetTests(unittest.TestCase):
                 (installed / 'run.sh').touch()
                 installed_cfg = installed / 'tools/gapfill.toml'
                 installed_cfg.write_bytes(blob)
-                self.assertEqual(presets.sync_workspace(root)['max_extension_bp'], 500000)
+                synced = presets.sync_workspace(root)
+                self.assertEqual(synced['max_extension_bp'], 500000)
+                self.assertEqual(synced['kmer_auto_max_gb'], 4.0)
                 self.assertEqual(copy.read_bytes(), presets.TEMPLATE.read_bytes())
                 self.assertEqual(installed_cfg.read_bytes(), blob)  # never mutates installation
                 self.assertEqual(presets.effective_telomere(root)['max_extension_bp'], 1000000)
+                self.assertEqual(presets.effective_telomere(root)['kmer_auto_max_gb'], 4.0)
 
-        # 3. Genuine user-edited [degap] max_extension_bp = 500000 (different digest) still overrides BOTH
+        # 3. Genuine user-edited [degap] max_extension_bp = 500000 / kmer_auto_max_gb = 25.0 still overrides BOTH
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / 'workspace'
             workspace(root)
             layout = presets.WorkspaceLayout.detect(root)
             copy = presets.workspace_file(layout)
             copy.parent.mkdir(parents=True, exist_ok=True)
-            copy.write_bytes(b'# user explicit cap\n[degap]\nmax_extension_bp = 500000\n')
+            copy.write_bytes(b'# user explicit cap\n[degap]\nmax_extension_bp = 500000\nkmer_auto_max_gb = 25.0\n')
             self.assertEqual(presets.effective(root)['max_extension_bp'], 500000)
+            self.assertEqual(presets.effective(root)['kmer_auto_max_gb'], 25.0)
             self.assertEqual(presets.effective_telomere(root)['max_extension_bp'], 500000)
+            self.assertEqual(presets.effective_telomere(root)['kmer_auto_max_gb'], 25.0)

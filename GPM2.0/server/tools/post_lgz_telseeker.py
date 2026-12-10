@@ -28,7 +28,11 @@ if __package__:
         needs_degap_parts,
     )
     from .refinement_read_subtraction import prepare_read_subtraction_for_conversions
-    from .refinement_reads import prepare_degap_parts
+    from .refinement_reads import (
+        prepare_degap_parts,
+        prepare_degap_parts_for_subtraction,
+        prepare_ont_quality_cache_dir,
+    )
     from .refinement_recipes import _conversion_flight, native_safe_path, prepare_native_reads, worker_limit
     from .refinement_tools import fingerprint
     from .workspace_layout import WorkspaceLayout
@@ -42,7 +46,11 @@ else:
         needs_degap_parts,
     )
     from refinement_read_subtraction import prepare_read_subtraction_for_conversions
-    from refinement_reads import prepare_degap_parts
+    from refinement_reads import (
+        prepare_degap_parts,
+        prepare_degap_parts_for_subtraction,
+        prepare_ont_quality_cache_dir,
+    )
     from refinement_recipes import _conversion_flight, native_safe_path, prepare_native_reads, worker_limit
     from refinement_tools import fingerprint
     from workspace_layout import WorkspaceLayout
@@ -218,7 +226,7 @@ def scan_ends(fasta, ends, rules):
 
 
 def invocation(run, out, genome, motif, prepared, target_count, threads, work, remove, *,
-               degap_parameters=None, read_subtraction=None):
+               degap_parameters=None, read_subtraction=None, cache_root=None):
     work = worker_limit("TELSEEKER", threads, work)
     if min(target_count, threads, work) < 1 or remove not in (1, 2, 3):
         raise ValueError('Invalid TelSeeker resource/retention budget')
@@ -255,7 +263,7 @@ def invocation(run, out, genome, motif, prepared, target_count, threads, work, r
         if sub:
             fasta = Path(sub['output_fasta'])
             manifest = Path(sub['receipt_path'])
-            parts_dir = conversion.get('parts') if sub['mode'] != 'auto' else None
+            parts_dir = sub.get('parts') if sub['mode'] == 'auto' else conversion.get('parts')
         else:
             fasta = Path(conversion['fasta'])
             manifest = Path(conversion.get('manifest') or (fasta.parent / 'conversion.json'))
@@ -269,6 +277,10 @@ def invocation(run, out, genome, motif, prepared, target_count, threads, work, r
         command.extend(['--' + kind, *raw])
         for key, path in items:
             command.extend([f'--prepared-{kind}-{key}', str(path)])
+    if 'ont' in prepared.get('conversions', {}):
+        ont_cache_dir = prepare_ont_quality_cache_dir(prepared['conversions']['ont'], cache_root=cache_root)
+        native_safe_path(ont_cache_dir)
+        env['DEGAP_ONT_QUALITY_CACHE'] = str(ont_cache_dir)
     recipe = {**policy, 'workers': workers, 'threads_per_worker': per_worker, 'degap_presets': params}
     if read_subtraction:
         recipe['read_subtraction'] = {
@@ -352,7 +364,13 @@ def evaluate_locked(run, out, scratch, reads, *, threads=8, work=None, remove=1)
         )
         if prepared.get('conversions'):
             for kind, conversion in prepared['conversions'].items():
-                if kind in read_subtraction and read_subtraction[kind].get('mode') == 'auto':
+                sub = read_subtraction.get(kind)
+                if sub and sub.get('mode') == 'auto':
+                    sub_fasta = Path(sub['output_fasta'])
+                    if needs_degap_parts(params, sub_fasta):
+                        parts_dir = prepare_degap_parts_for_subtraction(sub)
+                        if parts_dir is not None:
+                            sub['parts'] = str(parts_dir)
                     continue
                 fasta_path = Path(conversion['fasta'])
                 if needs_degap_parts(params, fasta_path):
@@ -361,7 +379,7 @@ def evaluate_locked(run, out, scratch, reads, *, threads=8, work=None, remove=1)
         (out / 'target_ends.txt').write_text(''.join(end + '\n' for end in targets))
         cmd, env, recipe = invocation(
             run, out, genome, motif, prepared, len(targets), threads, work, remove,
-            degap_parameters=params, read_subtraction=read_subtraction,
+            degap_parameters=params, read_subtraction=read_subtraction, cache_root=cache,
         )
         recipe['argv'] = cmd
         with (out / 'native.log').open('x') as log:

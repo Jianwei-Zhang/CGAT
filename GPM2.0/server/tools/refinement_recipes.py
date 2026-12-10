@@ -22,10 +22,12 @@ import tempfile
 
 try:
     from project_minimap import project_policy
+    from refinement_reads import prepare_ont_quality_cache_dir
     from refinement_tools import TOOLS, ToolError, load_lock, source_location, validate_runtime, fingerprint
     from refinement_presets import defaults as default_degap, degap_args, merge_overrides, needs_degap_parts
 except ModuleNotFoundError:
     from .project_minimap import project_policy
+    from .refinement_reads import prepare_ont_quality_cache_dir
     from .refinement_tools import TOOLS, ToolError, load_lock, source_location, validate_runtime, fingerprint
     from .refinement_presets import defaults as default_degap, degap_args, merge_overrides, needs_degap_parts
 
@@ -221,7 +223,8 @@ def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir:
                     *, prefix: Path | None = None, runtime: dict | None = None, lock=None, jobs_dir: Path | None = None,
                     shared_degap=None, bridge_pool=None, project_root: Path | None = None, degap_parameters: dict | None = None,
                     tool_parameters: dict | None = None, include_degap_parts: bool | None = None,
-                    read_subtraction: dict | None = None, read_subtraction_override: str | None = None) -> Invocation:
+                    read_subtraction: dict | None = None, read_subtraction_override: str | None = None,
+                    ont_cache_root: Path | None = None) -> Invocation:
     if "CGAT_RESOURCE_BROKER" in os.environ:
         raise ToolError("native invocation requires the attempt lease owner")
     prefix = Path(prefix or sys.prefix).resolve()
@@ -324,7 +327,7 @@ def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir:
             if sub_info:
                 fasta = Path(sub_info["output_fasta"])
                 manifest = Path(sub_info["receipt_path"])
-                parts_dir = conversion.get("parts") if sub_info["mode"] != "auto" else None
+                parts_dir = sub_info.get("parts") if sub_info["mode"] == "auto" else conversion.get("parts")
             else:
                 fasta = Path(conversion["fasta"])
                 manifest = Path(conversion.get("manifest") or (fasta.parent / "conversion.json"))
@@ -343,6 +346,10 @@ def make_invocation(tool: str, baseline: Path, prepared_reads: dict, native_dir:
             for key, path in items:
                 native_safe_path(path)
                 command.extend([f"--prepared-{kind}-{key}", str(path)])
+        if shared_degap and "ont" in shared_degap:
+            ont_cache_dir = prepare_ont_quality_cache_dir(shared_degap["ont"], cache_root=ont_cache_root)
+            native_safe_path(ont_cache_dir)
+            environment["DEGAP_ONT_QUALITY_CACHE"] = str(ont_cache_dir)
         outputs = ("03.gap_filling/gap_filling_results.json", "04.genome_integration/genome.filled.fasta")
         cwd = native_dir.parent
     elif tool == "quartet":

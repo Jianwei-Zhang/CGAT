@@ -987,10 +987,10 @@ class FindExtensionContigs(object):
 
 	def _convert_extension_fasta_to_fastq(self, extension_fasta, original_fastq, output_fastq):
 		"""Compatibility entry: never invent qualities or join solely by ID."""
-		from ONTAssemblyReads import restore_fastq, source_contract
+		from ONTAssemblyReads import resolve_quality_cache_dir, restore_fastq, source_contract, working_ont
 		base = self.extensionReads.roundInput.elongation.base
 		return restore_fastq(extension_fasta, source_contract(original_fastq), output_fastq,
-		                     Path(base.out) / 'ont-quality-cache')
+		                     resolve_quality_cache_dir(base), working_fasta=working_ont(base))
 
 	def combineMixedExtensionReads(self, output_file):
 		"""

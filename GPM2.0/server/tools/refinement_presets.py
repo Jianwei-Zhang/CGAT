@@ -20,6 +20,7 @@ _LEGACY_DEFAULT_TEMPLATE_SHAS = frozenset({
     '241455fb2c6300c5c95d2e63acd4e12e3a95542cc6bb53c1d0760645cbeb8bd8',  # 31dc2399be
     'eeab8d1a85e215fbd027ac46a72e2410716bb00ce58259ec29d0d72437694ad3',  # 65642b4e2e
     '30d9b29779828fb611dce7877760ad61834081edb9d36272a13503c87d7581b7',  # 605cfe2c20
+    '2db9198426360661e62e46cff04ba9b2f6b75a1e1b9e52a704be2df77014c564',  # 2c32af65 (40.0 GiB default)
 })
 LIMITS = {'max_extension_rounds': '--MaximumExtensionRound', 'max_extension_bp': '--MaximumExtensionLength'}
 KMER_MODES = ('auto', 'on', 'off')
@@ -193,7 +194,9 @@ def effective(root):
     path = workspace_file(WorkspaceLayout.detect(root))
     data = regular_bytes(path)
     base = defaults(include_env=False)
-    return _merge(base, parse(data, path) if data is not None else {})
+    if data is None or _is_legacy_default_template(data):
+        return apply_env_overrides(base)
+    return _merge(base, parse(data, path))
 
 
 def _is_legacy_default_template(data):
@@ -261,7 +264,7 @@ def needs_degap_parts(values, pool_path=None) -> bool:
         path = Path(pool_path)
         if not path.is_file():
             return False
-        threshold = float(values.get('kmer_auto_max_gb', 40.0)) * (2 ** 30)
+        threshold = float(values.get('kmer_auto_max_gb', 4.0)) * (2 ** 30)
         return path.stat().st_size > threshold
     return True
 

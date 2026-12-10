@@ -36,8 +36,11 @@ class SingleRound:
         self.base = base
         from ResourceLeaseClient import assembly_policy
         from FamilyTools import SCAN_POLICY
-        self.context = dict(context, assembly_policy=assembly_policy(), rough_reader=SCAN_POLICY,
-                            launch_helper=file_hash(Path(__file__).with_name("ResourceLeaseClient.py")))
+        merged_context = dict(context, assembly_policy=assembly_policy(), rough_reader=SCAN_POLICY,
+                              launch_helper=file_hash(Path(__file__).with_name("ResourceLeaseClient.py")))
+        if "ont_quality_sources" not in merged_context and getattr(base, "ont_quality_sources", None) is not None:
+            merged_context["ont_quality_sources"] = copy.deepcopy(base.ont_quality_sources)
+        self.context = merged_context
         self.shared_cache = Path(shared_cache) if shared_cache is not None else None
 
     def _elongation(self, family, directory):

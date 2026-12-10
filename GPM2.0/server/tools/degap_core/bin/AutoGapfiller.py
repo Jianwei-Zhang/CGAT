@@ -14,6 +14,7 @@ AutoGapfiller v2.0 - Main Pipeline Script
 作者：DEGAPv2 Team
 """
 
+import os
 import sys
 from ResourceLeaseClient import positive, cli_threads
 import OutputRetention
@@ -380,6 +381,9 @@ class AutoGapfiller:
         effective_read_sub = getattr(self, 'effective_read_subtraction', None)
         if 'read_subtraction' not in params and effective_read_sub is not None:
             params['read_subtraction'] = effective_read_sub
+        if getattr(self.args, 'ont_quality_cache', None):
+            from ONTAssemblyReads import validate_quality_cache_path
+            params['ont_quality_cache'] = str(validate_quality_cache_path(self.args.ont_quality_cache))
         if self.args.kmer_size is not None:
             params['kmer_size'] = self.args.kmer_size
         if self.args.kmer_num is not None:
@@ -629,6 +633,8 @@ For more information, visit: https://github.com/your-repo/DEGAPv2
                               'Example: 0.2 means keep reads with depth >= 0.2*avgdepth and depth <= (2-0.2)*avgdepth')
     advanced.add_argument('--edge', type=int, default=500,
                          help='Edge length for misassembly detection (default: 500)')
+    advanced.add_argument('--ont-quality-cache',
+                         help='Shared directory for indexed ONT quality cache (overrides DEGAP_ONT_QUALITY_CACHE)')
     advanced.add_argument('--remove', type=int, choices=[1, 2, 3], default=2,
                          help=OutputRetention.HELP)
     
