@@ -2442,10 +2442,10 @@ class WideBracketIntraAndOntFallbackTests(unittest.TestCase):
             self.assertEqual(seen_sk.read_bytes(), fq_raw)
             self.assertEqual(sk_args.read_text(encoding="utf-8").splitlines(), ["seq", "-m", "15000", "-j", "2"])
 
-    def test_ultra_wide_ont_control_floor_3_each_6_total_with_strong_bilateral_alt(self):
+    def test_ultra_wide_ont_control_floor_2_each_4_total_with_strong_bilateral_alt(self):
         """For >30 kb wide-bracket ONT assays with 0 spans and strong bilateral alternatives
-        (>=10 each) + 2 opposing methods, 3/4 ultra-long controls (sum>=6) must be powered and
-        admitted, while <=30 kb, HiFi-only, weak-alt, 1-span, or <3 controls remain rejected.
+        (>=10 each) + 2 opposing methods, 2/2 ultra-long controls (sum>=4) must be powered and
+        admitted, while <=30 kb, HiFi-only, weak-alt, 1-span, or <2 controls remain rejected.
         """
         from server.tools.lgz_core.q0_breakpoints import is_junction_admitted
 
@@ -2468,11 +2468,11 @@ class WideBracketIntraAndOntFallbackTests(unittest.TestCase):
             local_alt_right=35_000,
             alt_right_source=("DS4_flye", "fl1", 500_000),
         )
-        # 3 left controls (>=40,010 bp), 4 right controls (>=40,010 bp), 12 altL, 10 altR, 0 spans
+        # 2 left controls (>=40,010 bp), 2 right controls (>=40,010 bp), 12 altL, 10 altR, 0 spans
         alns = []
-        for i in range(3):
+        for i in range(2):
             alns.append(ReadAlignment(f"lc{i}", 45_000, 0, 45_000, "+", "cand0__junc", junc_len, 18_000, flank, 40_000, 45_000, 60))
-        for i in range(4):
+        for i in range(2):
             alns.append(ReadAlignment(f"rc{i}", 45_000, 0, 45_000, "+", "cand0__junc", junc_len, flank + bracket, flank + bracket + 45_000, 40_000, 45_000, 60))
         for i in range(12):
             alns.append(ReadAlignment(f"al{i}", 20_000, 0, 20_000, "+", "cand0__altL", 70_000, 25_000, 45_000, 18_000, 20_000, 60))
@@ -2481,7 +2481,7 @@ class WideBracketIntraAndOntFallbackTests(unittest.TestCase):
 
         m_ont = score_junction_alignments(spec, alns, library_hashes=["a" * 64], library_presets=["map-ont"])
         self.assertTrue(m_ont.powered)
-        self.assertEqual((m_ont.credible_spans, m_ont.left_controls, m_ont.right_controls), (0, 3, 4))
+        self.assertEqual((m_ont.credible_spans, m_ont.left_controls, m_ont.right_controls), (0, 2, 2))
         self.assertEqual((m_ont.left_alternative, m_ont.right_alternative), (12, 10))
         self.assertTrue(
             is_junction_admitted(
@@ -2501,7 +2501,7 @@ class WideBracketIntraAndOntFallbackTests(unittest.TestCase):
             )
         )
 
-        # Negative 1: HiFi-only with 3/4 controls must stay unpowered!
+        # Negative 1: HiFi-only with 2/2 controls must stay unpowered!
         m_hifi = score_junction_alignments(spec, alns, library_hashes=["a" * 64], library_presets=["map-hifi"])
         self.assertFalse(m_hifi.powered)
 
@@ -2516,17 +2516,17 @@ class WideBracketIntraAndOntFallbackTests(unittest.TestCase):
             is_junction_admitted(
                 read_evidence=False, is_internal_collapse=False, is_intra_rearrangement=True,
                 shared_junction=False, opposing_method_count=2, powered=True,
-                credible_spans=0, left_controls=3, right_controls=4,
+                credible_spans=0, left_controls=2, right_controls=2,
                 left_alternative=12, right_alternative=9, bracket_bp=bracket,
             )
         )
 
-        # Negative 3: 1 spanning read or <=30 kb bracket or <3 controls each must stay rejected!
+        # Negative 3: 1 spanning read or <=30 kb bracket or <2 controls each must stay rejected!
         self.assertFalse(
             is_junction_admitted(
                 read_evidence=False, is_internal_collapse=False, is_intra_rearrangement=True,
                 shared_junction=False, opposing_method_count=2, powered=True,
-                credible_spans=1, left_controls=3, right_controls=4,
+                credible_spans=1, left_controls=2, right_controls=2,
                 left_alternative=26, right_alternative=15, bracket_bp=bracket,
             )
         )
@@ -2534,7 +2534,7 @@ class WideBracketIntraAndOntFallbackTests(unittest.TestCase):
             is_junction_admitted(
                 read_evidence=False, is_internal_collapse=False, is_intra_rearrangement=True,
                 shared_junction=False, opposing_method_count=2, powered=True,
-                credible_spans=0, left_controls=3, right_controls=4,
+                credible_spans=0, left_controls=2, right_controls=2,
                 left_alternative=26, right_alternative=15, bracket_bp=25_000,
             )
         )
@@ -2542,7 +2542,7 @@ class WideBracketIntraAndOntFallbackTests(unittest.TestCase):
             is_junction_admitted(
                 read_evidence=False, is_internal_collapse=False, is_intra_rearrangement=True,
                 shared_junction=False, opposing_method_count=2, powered=True,
-                credible_spans=0, left_controls=2, right_controls=5,
+                credible_spans=0, left_controls=1, right_controls=5,
                 left_alternative=26, right_alternative=15, bracket_bp=bracket,
             )
         )

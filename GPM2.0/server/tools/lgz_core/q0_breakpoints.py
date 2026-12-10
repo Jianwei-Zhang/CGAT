@@ -15,8 +15,8 @@ INTERNAL_COLLAPSE_KIND = "internal_collapse_deletion"
 INTRA_REARRANGEMENT_KIND = "intra_rearrangement"
 WIDE_TRANSLOCATION_KIND = "wide_bracket_translocation"
 ULTRA_WIDE_BRACKET_BP = 30_000
-ULTRA_WIDE_MIN_CONTROLS_EACH = 3
-ULTRA_WIDE_MIN_CONTROLS_TOTAL = 6
+ULTRA_WIDE_MIN_CONTROLS_EACH = 2
+ULTRA_WIDE_MIN_CONTROLS_TOTAL = 4
 ULTRA_WIDE_MIN_ALT_EACH = 10
 
 # Cross-chromosome junctions carrying two large collinear arms are admitted on raw-read
