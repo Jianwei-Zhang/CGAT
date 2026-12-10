@@ -9,7 +9,7 @@ with unchanged chromosome ends and matching telomere motif.
 """
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, deque
 import importlib
 import json
 import os
@@ -66,6 +66,7 @@ DEGAP_CORE_BIN = Path(__file__).resolve().parent / "degap_core" / "bin"
 DEFAULT_MIXED_MIN_HIFI_DEPTH = 15.0
 DEFAULT_PARALOG_MIN_ALN_BP = 500
 DEFAULT_PARALOG_MIN_IDENTITY = 0.85
+DEFAULT_TERMINAL_PARALOG_WINDOW_BP = 100_000
 DEFAULT_END_UNTOUCHED_BP = 50_000
 DEFAULT_MAX_TOTAL_EDIT_FRAC = 0.005
 
@@ -196,6 +197,117 @@ def _extract_fasta_slices(fasta_path: Path, slices_by_chr: dict[str, list[tuple[
     return out
 
 
+def _validate_terminal_window_bp(terminal_window_bp: int | None) -> int | None:
+    if terminal_window_bp is None:
+        return None
+    if type(terminal_window_bp) is not int or terminal_window_bp <= 0:
+        raise ValueError(
+            f"terminal_window_bp must be None or a positive integer, got {terminal_window_bp!r}"
+        )
+    return terminal_window_bp
+
+
+def _write_terminal_window_targets(
+    fasta_path: Path,
+    out_path: Path,
+    *,
+    terminal_window_bp: int,
+    pad_bp: int,
+) -> dict[str, tuple[str, int, int]]:
+    """Stream ``fasta_path`` once and write only chromosome-end slices to ``out_path``.
+
+    Maintains only ``head`` (first ``slice_bp`` bases) and a rolling ``tail`` deque (last
+    ``slice_bp`` bases) per chromosome so peak RAM stays O(2 * slice_bp) regardless of
+    chromosome length. Returns ``{target_id: (chrom_name, full_tlen, slice_start)}``.
+    """
+    slice_bp = terminal_window_bp + pad_bp
+    double_slice_bp = 2 * slice_bp
+    target_map: dict[str, tuple[str, int, int]] = {}
+    next_id = 0
+
+    cur_name: str | None = None
+    total_len = 0
+    head_chunks: list[str] = []
+    head_len = 0
+    tail_chunks: deque[str] = deque()
+    tail_len = 0
+
+    def flush(out_handle) -> None:
+        nonlocal next_id
+        if cur_name is None or total_len == 0:
+            return
+        head_str = "".join(head_chunks)
+        if total_len <= double_slice_bp:
+            if total_len <= slice_bp:
+                full_seq = head_str
+            else:
+                tail_str = "".join(tail_chunks)
+                if len(tail_str) > slice_bp:
+                    tail_str = tail_str[-slice_bp:]
+                overlap = double_slice_bp - total_len
+                full_seq = head_str + tail_str[overlap:]
+            tid = f"t{next_id}"
+            next_id += 1
+            target_map[tid] = (cur_name, total_len, 0)
+            out_handle.write(f">{tid}\n{full_seq}\n")
+        else:
+            tail_str = "".join(tail_chunks)
+            if len(tail_str) > slice_bp:
+                tail_str = tail_str[-slice_bp:]
+            left_tid = f"t{next_id}"
+            next_id += 1
+            target_map[left_tid] = (cur_name, total_len, 0)
+            out_handle.write(f">{left_tid}\n{head_str}\n")
+
+            right_tid = f"t{next_id}"
+            next_id += 1
+            right_start = total_len - slice_bp
+            target_map[right_tid] = (cur_name, total_len, right_start)
+            out_handle.write(f">{right_tid}\n{tail_str}\n")
+
+    with Path(fasta_path).open("r", encoding="utf-8") as in_handle, out_path.open("w", encoding="utf-8") as out_handle:
+        for raw_line in in_handle:
+            if raw_line.startswith(">"):
+                flush(out_handle)
+                header = raw_line[1:].strip()
+                if not header:
+                    raise ValueError(f"malformed empty FASTA header in {fasta_path}")
+                cur_name = header.split()[0]
+                total_len = 0
+                head_chunks = []
+                head_len = 0
+                tail_chunks.clear()
+                tail_len = 0
+                continue
+            seq_chunk = raw_line.strip()
+            if not seq_chunk:
+                continue
+            if cur_name is None:
+                raise ValueError(f"FASTA sequence data before first header in {fasta_path}")
+            chunk_len = len(seq_chunk)
+            total_len += chunk_len
+            if head_len < slice_bp:
+                need = slice_bp - head_len
+                if chunk_len <= need:
+                    head_chunks.append(seq_chunk)
+                    head_len += chunk_len
+                else:
+                    head_chunks.append(seq_chunk[:need])
+                    head_len = slice_bp
+            if chunk_len >= slice_bp:
+                tail_chunks.clear()
+                tail_chunks.append(seq_chunk[-slice_bp:])
+                tail_len = slice_bp
+            else:
+                tail_chunks.append(seq_chunk)
+                tail_len += chunk_len
+                while tail_len - len(tail_chunks[0]) >= slice_bp:
+                    tail_len -= len(tail_chunks.popleft())
+        flush(out_handle)
+
+    return target_map
+
+
 def audit_inserted_sequence_paralogs(
     step3_baseline: Path,
     step4_baseline: Path,
@@ -205,8 +317,10 @@ def audit_inserted_sequence_paralogs(
     min_aln_bp: int = DEFAULT_PARALOG_MIN_ALN_BP,
     min_identity: float = DEFAULT_PARALOG_MIN_IDENTITY,
     margin_bp: int = 100_000,
+    terminal_window_bp: int | None = DEFAULT_TERMINAL_PARALOG_WINDOW_BP,
 ) -> tuple[bool, list[tuple[str, int, int]]]:
-    """Audit Step3->Step4 inserted sequences against B3 for internal paralogous copies (< 2s)."""
+    """Audit Step3->Step4 inserted sequences against B3 (terminal windows by default, or full B3 when ``terminal_window_bp=None``)."""
+    terminal_window_bp = _validate_terminal_window_bp(terminal_window_bp)
     slices_by_chr: dict[str, list[tuple[str, int, int]]] = {}
     for chrom in final_path.get("chromosomes") or ():
         cname = chrom.get("chr")
@@ -239,6 +353,26 @@ def audit_inserted_sequence_paralogs(
                     handle.write(f">{label}\n{seq}\n")
         if ins_fa.stat().st_size == 0:
             return True, []
+
+        target_map: dict[str, tuple[str, int, int]] | None = None
+        if terminal_window_bp is not None:
+            target_fa = Path(work) / "terminal_targets.fa"
+            pad_bp = max(int(min_aln_bp), 10_000)
+            try:
+                target_map = _write_terminal_window_targets(
+                    step3_baseline,
+                    target_fa,
+                    terminal_window_bp=terminal_window_bp,
+                    pad_bp=pad_bp,
+                )
+            except (OSError, UnicodeDecodeError, ValueError):
+                return False, [("step3_baseline_unreadable", 0, 0)]
+            if not target_map:
+                return False, [("step3_baseline_empty", 0, 0)]
+            target_arg = str(target_fa)
+        else:
+            target_arg = str(step3_baseline)
+
         cmd = [
             mapper,
             "-x",
@@ -248,7 +382,7 @@ def audit_inserted_sequence_paralogs(
             "50",
             "-t",
             str(max(1, min(int(threads), 8))),
-            str(step3_baseline),
+            target_arg,
             str(ins_fa),
         ]
         try:
@@ -272,8 +406,18 @@ def audit_inserted_sequence_paralogs(
                 block_len = int(cols[10])
             except ValueError:
                 continue
-            if block_len >= min_aln_bp and (matches / block_len) >= min_identity:
-                paralogs.append((tname, max(0, ts - margin_bp), min(tlen, te + margin_bp)))
+            if block_len > 0 and block_len >= min_aln_bp and (matches / block_len) >= min_identity:
+                if target_map is not None:
+                    target_info = target_map.get(tname)
+                    if target_info is None:
+                        return False, [("minimap2_unknown_target", 0, 0)]
+                    chrom_name, full_tlen, slice_start = target_info
+                    abs_ts = slice_start + ts
+                    abs_te = slice_start + te
+                    if abs_ts < terminal_window_bp or abs_te > full_tlen - terminal_window_bp:
+                        paralogs.append((chrom_name, max(0, abs_ts - margin_bp), min(full_tlen, abs_te + margin_bp)))
+                else:
+                    paralogs.append((tname, max(0, ts - margin_bp), min(tlen, te + margin_bp)))
     return (len(paralogs) == 0), paralogs
 
 
@@ -339,6 +483,7 @@ def verify_step3_to_step4_ancestry(
     min_untouched_end_bp: int = DEFAULT_END_UNTOUCHED_BP,
     max_total_edit_frac: float = DEFAULT_MAX_TOTAL_EDIT_FRAC,
     audit_paralogs: bool = True,
+    terminal_window_bp: int | None = DEFAULT_TERMINAL_PARALOG_WINDOW_BP,
     threads: int = 8,
 ) -> tuple[bool, str]:
     """Verify Step4 baseline is identical to Step3 baseline or differs ONLY by gap-interior edits.
@@ -346,6 +491,7 @@ def verify_step3_to_step4_ancestry(
     Returns ``(True, reason)`` iff Step3's read-subtraction classification is provably safe
     to reuse for Step4 without re-running whole-genome alignment; otherwise ``(False, reason)``.
     """
+    terminal_window_bp = _validate_terminal_window_bp(terminal_window_bp)
     baseline = Path(step4_baseline).resolve(strict=True)
     if baseline.is_symlink() or not baseline.is_file():
         return False, "invalid_step4_baseline"
@@ -548,6 +694,7 @@ def verify_step3_to_step4_ancestry(
             baseline,
             final_path,
             threads=threads,
+            terminal_window_bp=terminal_window_bp,
         )
         if not paralog_ok:
             return False, "inserted_sequence_paralog_detected"

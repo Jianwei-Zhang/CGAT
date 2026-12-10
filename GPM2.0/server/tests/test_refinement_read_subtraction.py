@@ -1251,5 +1251,483 @@ class P0AndP1OptimizationTests(unittest.TestCase):
         self.assertEqual(len(sam_records(res_v2)), 2)
 
 
+class TerminalWindowParalogAuditTests(unittest.TestCase):
+    def setUp(self):
+        import random
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.rng = random.Random(20261210)
+
+        # 500 kb chromosome with an interior 100 bp gap at [300_000, 300_100].
+        # Left 100 kb window: [0, 100_000)
+        # Left pad buffer: [100_000, 110_000)
+        # Deep interior: [110_000, 390_000)
+        # Right pad buffer: [390_000, 400_000)
+        # Right 100 kb window: [400_000, 500_000)
+        self.chr1_seq = (
+            "".join(self.rng.choices("ACGT", k=300_000))
+            + ("N" * 100)
+            + "".join(self.rng.choices("ACGT", k=199_900))
+        )
+        self.assertEqual(len(self.chr1_seq), 500_000)
+
+        self.b3 = self.base / "b3.fa"
+        # Write wrapped 80 bp FASTA to match production genomes.
+        self._write_wrapped_fasta(self.b3, [("chr1", self.chr1_seq)])
+        self.b3_sha = sha256_file(self.b3)
+
+    @staticmethod
+    def _write_wrapped_fasta(path: Path, records: list[tuple[str, str]], width: int = 80) -> None:
+        with path.open("w", encoding="utf-8") as handle:
+            for name, seq in records:
+                handle.write(f">{name}\n")
+                for idx in range(0, len(seq), width):
+                    handle.write(seq[idx : idx + width] + "\n")
+
+    def _write_pub(
+        self,
+        name: str,
+        *,
+        b3_path: Path,
+        b3_records: list[tuple[str, str]],
+        edit_chr: str,
+        edit_start: int,
+        edit_end: int,
+        inserted_seq: str,
+    ) -> tuple[Path, dict]:
+        pub = self.base / name
+        pub.mkdir(parents=True, exist_ok=True)
+        b3_sha = sha256_file(b3_path)
+        b4_records: list[tuple[str, str]] = []
+        chrom_entries: list[dict] = []
+        for cname, cseq in b3_records:
+            clen = len(cseq)
+            if cname == edit_chr:
+                b4_seq = cseq[:edit_start] + inserted_seq + cseq[edit_end:]
+                b4_len = len(b4_seq)
+                rep_len = len(inserted_seq)
+                lifts = [
+                    {
+                        "kind": "retained",
+                        "baseline_start": 0,
+                        "baseline_end": edit_start,
+                        "output_start": 0,
+                        "output_end": edit_start,
+                    },
+                    {
+                        "kind": "replacement",
+                        "edit_id": "edit-1",
+                        "baseline_start": edit_start,
+                        "baseline_end": edit_end,
+                        "output_start": edit_start,
+                        "output_end": edit_start + rep_len,
+                    },
+                    {
+                        "kind": "retained",
+                        "baseline_start": edit_end,
+                        "baseline_end": clen,
+                        "output_start": edit_start + rep_len,
+                        "output_end": b4_len,
+                    },
+                ]
+                b4_records.append((cname, b4_seq))
+                chrom_entries.append(
+                    {
+                        "chr": cname,
+                        "length": b4_len,
+                        "sha256": hashlib.sha256(b4_seq.encode()).hexdigest(),
+                        "coordinate_lift": lifts,
+                    }
+                )
+            else:
+                b4_records.append((cname, cseq))
+                chrom_entries.append(
+                    {
+                        "chr": cname,
+                        "length": clen,
+                        "sha256": hashlib.sha256(cseq.encode()).hexdigest(),
+                        "coordinate_lift": [
+                            {
+                                "kind": "retained",
+                                "baseline_start": 0,
+                                "baseline_end": clen,
+                                "output_start": 0,
+                                "output_end": clen,
+                            }
+                        ],
+                    }
+                )
+        b4_path = pub / "assembly.fa"
+        self._write_wrapped_fasta(b4_path, b4_records)
+        baseline_obj = {"final_path_sha256": "0" * 64, "assembly_sha256": b3_sha}
+        final_path = {
+            "schema": "cgat.refined-final-path",
+            "schema_version": 1,
+            "tool": "degap",
+            "baseline": baseline_obj,
+            "original_gaps": [
+                {"gap_id": "gap-1", "chromosome": edit_chr, "start": edit_start, "end": edit_end}
+            ],
+            "edits": [
+                {
+                    "edit_id": "edit-1",
+                    "chromosome": edit_chr,
+                    "start": edit_start,
+                    "end": edit_end,
+                    "gap_ids": ["gap-1"],
+                }
+            ],
+            "chromosomes": chrom_entries,
+        }
+        fp_path = pub / "final_path.json"
+        fp_path.write_text(json.dumps(final_path, sort_keys=True, indent=2), encoding="utf-8")
+        prov = {
+            "schema": "cgat.refinement-publication",
+            "schema_version": 1,
+            "tool": "degap",
+            "baseline": baseline_obj,
+            "artifacts": {
+                "assembly.fa": sha256_file(b4_path),
+                "final_path.json": sha256_file(fp_path),
+            },
+        }
+        (pub / "provenance.json").write_text(json.dumps(prov, sort_keys=True, indent=2), encoding="utf-8")
+        return b4_path, final_path
+
+    def test_streaming_terminal_target_extractor_edge_cases(self):
+        # Covers wrapped multi-line, lowercase/uppercase, empty lines, short contig (< window),
+        # mid contig (slice < L < 2*slice), exact boundary (L == 2*slice), just above boundary (L == 2*slice + 1).
+        win = 100
+        pad = 20
+        slice_bp = win + pad  # 120; 2*slice_bp = 240
+        seq_short = "".join(self.rng.choices("acgtACGT", k=80))
+        seq_mid = "".join(self.rng.choices("acgtACGT", k=175))
+        seq_exact = "".join(self.rng.choices("acgtACGT", k=2 * slice_bp))
+        seq_split = "".join(self.rng.choices("acgtACGT", k=2 * slice_bp + 1))
+
+        in_fa = self.base / "edge_cases.fa"
+        lines = ["\n", ">short:1|a desc\n"]
+        for i in range(0, len(seq_short), 17):
+            lines.append(seq_short[i : i + 17] + "\n")
+            if i == 17:
+                lines.append("   \n")
+        lines.append("\n>mid.contig\n")
+        for i in range(0, len(seq_mid), 23):
+            lines.append(seq_mid[i : i + 23] + "\n")
+        lines.append(">exact_2slice\n")
+        for i in range(0, len(seq_exact), 19):
+            lines.append(seq_exact[i : i + 19] + "\n")
+        lines.append(">split_2slice_plus_1\n")
+        for i in range(0, len(seq_split), 29):
+            lines.append(seq_split[i : i + 29] + "\n")
+        in_fa.write_text("".join(lines), encoding="utf-8")
+
+        out_fa = self.base / "targets.fa"
+        tmap = read_sub_mod._write_terminal_window_targets(
+            in_fa, out_fa, terminal_window_bp=win, pad_bp=pad
+        )
+
+        # Parse emitted synthetic targets
+        emitted: dict[str, str] = {}
+        cur = None
+        for line in out_fa.read_text(encoding="utf-8").splitlines():
+            if line.startswith(">"):
+                cur = line[1:].strip()
+                emitted[cur] = ""
+            elif cur is not None:
+                emitted[cur] += line.strip()
+
+        self.assertEqual(len(tmap), 5)
+        self.assertEqual(tmap["t0"], ("short:1|a", len(seq_short), 0))
+        self.assertEqual(emitted["t0"], seq_short)
+        self.assertEqual(tmap["t1"], ("mid.contig", len(seq_mid), 0))
+        self.assertEqual(emitted["t1"], seq_mid)
+        self.assertEqual(tmap["t2"], ("exact_2slice", len(seq_exact), 0))
+        self.assertEqual(emitted["t2"], seq_exact)
+        self.assertEqual(tmap["t3"], ("split_2slice_plus_1", len(seq_split), 0))
+        self.assertEqual(emitted["t3"], seq_split[:slice_bp])
+        self.assertEqual(tmap["t4"], ("split_2slice_plus_1", len(seq_split), len(seq_split) - slice_bp))
+        self.assertEqual(emitted["t4"], seq_split[-slice_bp:])
+
+    def test_terminal_window_bp_fail_closed_validation_and_missing_b3(self):
+        b4, fp = self._write_pub(
+            "pub_val",
+            b3_path=self.b3,
+            b3_records=[("chr1", self.chr1_seq)],
+            edit_chr="chr1",
+            edit_start=300_000,
+            edit_end=300_100,
+            inserted_seq=self.chr1_seq[200_000:202_000],
+        )
+        for bad in (0, -1, -100_000, True, False, 1.5, "100000"):
+            with self.assertRaises(ValueError, msg=f"audit_inserted_sequence_paralogs must reject {bad!r}"):
+                read_sub_mod.audit_inserted_sequence_paralogs(
+                    self.b3, b4, fp, terminal_window_bp=bad
+                )
+            with self.assertRaises(ValueError, msg=f"verify_step3_to_step4_ancestry must reject {bad!r}"):
+                read_sub_mod.verify_step3_to_step4_ancestry(
+                    b4, self.b3_sha, step3_baseline=self.b3, terminal_window_bp=bad
+                )
+
+        # Missing / unreadable step3_baseline fails closed
+        ok_missing, hits_missing = read_sub_mod.audit_inserted_sequence_paralogs(
+            self.base / "does_not_exist.fa", b4, fp
+        )
+        self.assertFalse(ok_missing)
+        self.assertEqual(hits_missing[0][0], "step3_baseline_unreadable")
+
+        empty_b3 = self.base / "empty_b3.fa"
+        empty_b3.write_text("", encoding="utf-8")
+        ok_empty, hits_empty = read_sub_mod.audit_inserted_sequence_paralogs(empty_b3, b4, fp)
+        self.assertFalse(ok_empty)
+        self.assertEqual(hits_empty[0][0], "step3_baseline_empty")
+
+    @unittest.skipUnless(shutil.which("minimap2"), "requires minimap2")
+    def test_interior_paralog_allowed_default_and_rejected_when_full_genome(self):
+        # Insert 2 kb copy of deep interior chr1[200_000:202_000] into gap at chr1:300_000..300_100.
+        b4, _ = self._write_pub(
+            "pub_interior_paralog",
+            b3_path=self.b3,
+            b3_records=[("chr1", self.chr1_seq)],
+            edit_chr="chr1",
+            edit_start=300_000,
+            edit_end=300_100,
+            inserted_seq=self.chr1_seq[200_000:202_000],
+        )
+        # Default terminal_window_bp=100_000 allows deep-interior paralog
+        ok_def, reason_def = read_sub_mod.verify_step3_to_step4_ancestry(
+            b4, self.b3_sha, step3_baseline=self.b3
+        )
+        self.assertTrue(ok_def, reason_def)
+        self.assertEqual(reason_def, "gap_interior_only_edits")
+
+        # Explicit terminal_window_bp=None preserves whole-genome audit and rejects it
+        ok_full, reason_full = read_sub_mod.verify_step3_to_step4_ancestry(
+            b4, self.b3_sha, step3_baseline=self.b3, terminal_window_bp=None
+        )
+        self.assertFalse(ok_full)
+        self.assertEqual(reason_full, "inserted_sequence_paralog_detected")
+
+    @unittest.skipUnless(shutil.which("minimap2"), "requires minimap2")
+    def test_left_right_terminal_boundary_straddling_and_pad_buffer_paralogs(self):
+        # 1. Left terminal paralog chr1[80_000:81_000] -> REJECTED
+        b4_left, fp_left = self._write_pub(
+            "pub_left_term",
+            b3_path=self.b3,
+            b3_records=[("chr1", self.chr1_seq)],
+            edit_chr="chr1",
+            edit_start=300_000,
+            edit_end=300_100,
+            inserted_seq=self.chr1_seq[80_000:81_000],
+        )
+        ok_l, reason_l = read_sub_mod.verify_step3_to_step4_ancestry(
+            b4_left, self.b3_sha, step3_baseline=self.b3
+        )
+        self.assertFalse(ok_l)
+        self.assertEqual(reason_l, "inserted_sequence_paralog_detected")
+        ok_la, hits_la = read_sub_mod.audit_inserted_sequence_paralogs(self.b3, b4_left, fp_left)
+        self.assertFalse(ok_la)
+        self.assertEqual(hits_la[0][0], "chr1")
+
+        # 2. Right terminal paralog chr1[420_000:421_000] -> REJECTED with full-chromosome coordinates!
+        b4_right, fp_right = self._write_pub(
+            "pub_right_term",
+            b3_path=self.b3,
+            b3_records=[("chr1", self.chr1_seq)],
+            edit_chr="chr1",
+            edit_start=300_000,
+            edit_end=300_100,
+            inserted_seq=self.chr1_seq[420_000:421_000],
+        )
+        ok_r, reason_r = read_sub_mod.verify_step3_to_step4_ancestry(
+            b4_right, self.b3_sha, step3_baseline=self.b3
+        )
+        self.assertFalse(ok_r)
+        self.assertEqual(reason_r, "inserted_sequence_paralog_detected")
+        ok_ra, hits_ra = read_sub_mod.audit_inserted_sequence_paralogs(
+            self.b3, b4_right, fp_right, margin_bp=0
+        )
+        self.assertFalse(ok_ra)
+        self.assertEqual(hits_ra[0][0], "chr1")
+        self.assertGreaterEqual(hits_ra[0][1], 419_900)
+        self.assertLessEqual(hits_ra[0][2], 421_100)
+
+        # 3. Boundary-straddling paralogs (proving pad_bp prevents boundary truncation blind spots):
+        #    Left boundary: chr1[99_500:100_500]; Right boundary: chr1[399_500:400_500]
+        for label, seg in (
+            ("pub_straddle_left", self.chr1_seq[99_500:100_500]),
+            ("pub_straddle_right", self.chr1_seq[399_500:400_500]),
+        ):
+            b4_s, _ = self._write_pub(
+                label,
+                b3_path=self.b3,
+                b3_records=[("chr1", self.chr1_seq)],
+                edit_chr="chr1",
+                edit_start=300_000,
+                edit_end=300_100,
+                inserted_seq=seg,
+            )
+            ok_s, reason_s = read_sub_mod.verify_step3_to_step4_ancestry(
+                b4_s, self.b3_sha, step3_baseline=self.b3
+            )
+            self.assertFalse(ok_s, f"{label} should be rejected")
+            self.assertEqual(reason_s, "inserted_sequence_paralog_detected")
+
+        # 4. Just-outside-boundary paralogs inside pad_bp buffer -> ALLOWED!
+        #    Left pad: chr1[101_000:102_500]; Right pad: chr1[397_500:399_000]
+        for label, seg in (
+            ("pub_pad_left", self.chr1_seq[101_000:102_500]),
+            ("pub_pad_right", self.chr1_seq[397_500:399_000]),
+        ):
+            b4_p, _ = self._write_pub(
+                label,
+                b3_path=self.b3,
+                b3_records=[("chr1", self.chr1_seq)],
+                edit_chr="chr1",
+                edit_start=300_000,
+                edit_end=300_100,
+                inserted_seq=seg,
+            )
+            ok_p, reason_p = read_sub_mod.verify_step3_to_step4_ancestry(
+                b4_p, self.b3_sha, step3_baseline=self.b3
+            )
+            self.assertTrue(ok_p, f"{label} should be allowed, got {reason_p}")
+            self.assertEqual(reason_p, "gap_interior_only_edits")
+
+    @unittest.skipUnless(shutil.which("minimap2"), "requires minimap2")
+    def test_short_chromosome_and_special_character_names_without_collision(self):
+        # Short chromosome (150 kb <= 2*(100kb+10kb)) + special chars ':', '|', '.' in chromosome names
+        short_name = "chr_short:1-150k|hap1.v2"
+        long_name = "chr_long:1-500k|hap1.v2"
+        short_seq = "".join(self.rng.choices("ACGT", k=150_000))
+        records = [(long_name, self.chr1_seq), (short_name, short_seq)]
+        b3_multi = self.base / "b3_multi.fa"
+        self._write_wrapped_fasta(b3_multi, records)
+        b3_multi_sha = sha256_file(b3_multi)
+
+        # Insert 1 kb sequence matching middle of short chromosome (74_500..75_500) -> caught!
+        b4_short_par, fp_short_par = self._write_pub(
+            "pub_short_par",
+            b3_path=b3_multi,
+            b3_records=records,
+            edit_chr=long_name,
+            edit_start=300_000,
+            edit_end=300_100,
+            inserted_seq=short_seq[74_500:75_500],
+        )
+        ok_sp, reason_sp = read_sub_mod.verify_step3_to_step4_ancestry(
+            b4_short_par, b3_multi_sha, step3_baseline=b3_multi
+        )
+        self.assertFalse(ok_sp)
+        self.assertEqual(reason_sp, "inserted_sequence_paralog_detected")
+        ok_spa, hits_spa = read_sub_mod.audit_inserted_sequence_paralogs(
+            b3_multi, b4_short_par, fp_short_par, margin_bp=0
+        )
+        self.assertFalse(ok_spa)
+        self.assertEqual(hits_spa[0][0], short_name)
+        self.assertGreaterEqual(hits_spa[0][1], 74_400)
+        self.assertLessEqual(hits_spa[0][2], 75_600)
+
+        # Deep-interior paralog on special-char long chromosome -> allowed!
+        b4_long_int, _ = self._write_pub(
+            "pub_long_int_special",
+            b3_path=b3_multi,
+            b3_records=records,
+            edit_chr=long_name,
+            edit_start=300_000,
+            edit_end=300_100,
+            inserted_seq=self.chr1_seq[220_000:222_000],
+        )
+        ok_li, reason_li = read_sub_mod.verify_step3_to_step4_ancestry(
+            b4_long_int, b3_multi_sha, step3_baseline=b3_multi
+        )
+        self.assertTrue(ok_li, reason_li)
+
+    @unittest.skipUnless(shutil.which("minimap2"), "requires minimap2")
+    def test_end_to_end_step3_to_step4_reuse_with_deep_interior_paralog_insertion(self):
+        # End-to-end with real minimap2: Step3 runs ReadSubtraction once; Step4 inserts a 2 kb
+        # deep-interior paralog (chr1[200_000:202_000]) at chr1:300_000..300_100 and reuses Step3's
+        # ReadSubtraction cache in BOTH prepare_read_subtraction and find_verified_terminal_safe_pool
+        # with ZERO second ReadSubtraction run!
+        raw_reads = self.base / "e2e_hifi.fa"
+        raw_reads.write_text(
+            f">term_left\n{'TTTAGGG' * 30}{self.chr1_seq[0:4000]}\n"
+            f">term_right\n{self.chr1_seq[496_000:500_000]}{'CCCTAAA' * 30}\n"
+            f">deep_interior\n{self.chr1_seq[150_000:155_000]}\n",
+            encoding="utf-8",
+        )
+        conv = refinement_reads.prepare_fasta([str(raw_reads)], self.base / "e2e_conv")
+        policy = {"minimap_filter": "0.005"}
+
+        _, read_sub = read_sub_mod._load_degap_modules()
+        with mock.patch.object(read_sub, "run", wraps=read_sub.run) as spy_run:
+            step3_entry = read_sub_mod.prepare_read_subtraction(
+                conv,
+                self.b3,
+                "hifi",
+                mode="auto",
+                threads=2,
+                policy=policy,
+                motif="TTTAGGG",
+                allow_step3_reuse=False,
+            )
+            self.assertFalse(step3_entry["cache_hit"])
+            self.assertFalse(step3_entry["reused_from_step3"])
+            self.assertEqual(spy_run.call_count, 1)
+
+            b4_paralog_interior, _ = self._write_pub(
+                "pub_e2e_interior_paralog",
+                b3_path=self.b3,
+                b3_records=[("chr1", self.chr1_seq)],
+                edit_chr="chr1",
+                edit_start=300_000,
+                edit_end=300_100,
+                inserted_seq=self.chr1_seq[200_000:202_000],
+            )
+            step4_entry = read_sub_mod.prepare_read_subtraction(
+                conv,
+                b4_paralog_interior,
+                "hifi",
+                mode="auto",
+                threads=2,
+                policy=policy,
+                motif="TTTAGGG",
+                allow_step3_reuse=True,
+            )
+            self.assertTrue(step4_entry["cache_hit"])
+            self.assertTrue(step4_entry["reused_from_step3"])
+            self.assertEqual(step4_entry["reuse_reason"], "gap_interior_only_edits")
+            self.assertEqual(step4_entry["receipt_sha256"], step3_entry["receipt_sha256"])
+            self.assertEqual(spy_run.call_count, 1, "Step4 must NOT rerun whole-genome ReadSubtraction")
+
+            ts_spec = read_sub_mod.find_verified_terminal_safe_pool(
+                conv,
+                b4_paralog_interior,
+                "hifi",
+                policy=policy,
+                allow_step3_reuse=True,
+                threads=2,
+            )
+            self.assertIsNotNone(ts_spec)
+            self.assertEqual(ts_spec["pool_kind"], "terminal_safe")
+            self.assertEqual(ts_spec["read_subtraction_receipt_sha256"], step3_entry["receipt_sha256"])
+            self.assertEqual(spy_run.call_count, 1)
+
+            res_spec = read_sub_mod.find_verified_terminal_safe_residual(
+                conv,
+                b4_paralog_interior,
+                "hifi",
+                policy=policy,
+                allow_step3_reuse=True,
+                threads=2,
+            )
+            self.assertIsNotNone(res_spec)
+            self.assertTrue(res_spec["reused_from_step3"])
+            self.assertEqual(res_spec["read_subtraction_receipt_sha256"], step3_entry["receipt_sha256"])
+            self.assertEqual(spy_run.call_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
