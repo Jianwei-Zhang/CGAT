@@ -707,8 +707,21 @@ def execute_batch(root, groups, threads, *, tools=None, batch_id=None, max_paral
         if supervised:
             if width > 1:
                 _prewarm_read_subtraction(root, layout, final, selected, groups, threads)
-            supervise(target.parent, selected, threads, width, prepare, finish, verify,
-                      family="gap", batch=batch_id, intervals=intervals)
+            two_phase_degap = (
+                width > 1
+                and "degap" in selected
+                and len(selected) > 1
+                and "CGAT_RESOURCE_BROKER" not in os.environ
+            )
+            if two_phase_degap:
+                fast_tools = [t for t in selected if t != "degap"]
+                supervise(target.parent, fast_tools, threads, min(width, len(fast_tools)),
+                          prepare, finish, verify, family="gap", batch=batch_id, intervals=intervals)
+                supervise(target.parent, ["degap"], threads, 1,
+                          prepare, finish, verify, family="gap", batch=batch_id, intervals=intervals)
+            else:
+                supervise(target.parent, selected, threads, width, prepare, finish, verify,
+                          family="gap", batch=batch_id, intervals=intervals)
         for tool in selected:
             record = batch["tools"][tool]
             attempt = record.get("request_attempt") or uuid.uuid4().hex

@@ -299,7 +299,7 @@
         "tools/refine_report.py": "c8d98eaa857279c8acd327f063f7f343817da0bdab887353c7e0735df5d9a951",
         "tools/refine_run.py": "0f52f2dae85d69d7e70661769e7cc7b7fb71afcd6ef82b6cd84fa00d3ab3ef7a",
         "tools/refinement_admission.py": "0095866d3c34a43d9cfeece72173129b03d0aa92b279ae56412f4dad2c0f1b9a",
-        "tools/refinement_batch.py": "a674698cfdcc0b107f168033b0642dc0b86ac0bfa29cc88a3e0ceb91cedfb672",
+        "tools/refinement_batch.py": "3ee402845e8e4bd9a6acf92300495356dea02089d129be4a1f5f8f004dd09fb5",
         "tools/refinement_bundle.py": "30f9e586753c2656e0a598b92574063287a07434f6a25031879e07ac395a6758",
         "tools/refinement_bundle_validate.py": "d468ba082331eb4b13019c62d3569fc28b9c4dec9bafda56f9c740f2f6099f0a",
         "tools/refinement_cache.py": "0459fca46e039bde6fdd4efe6e71ad984eb49abb3073808bfd45c62abd8cb313",
